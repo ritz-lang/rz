@@ -1,0 +1,282 @@
+# test/test_prism_window.ritz - platform/prism and platform/window: the
+# editor as a window on a Prism display.
+#
+# A FakeDisplay stands in for the compositor: the tests queue its events
+# (Configure, keys, Close), step the window, and read back what was
+# committed, where, and the pixels it left in the buffer.
+
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.termsession { Key }
+
+import angelo.mono { Face, MonoFont }
+import angelo.pixel { opaque_rgb }
+import prism.protocol.event { KeyCode, Modifiers }
+
+import core.buffer { Buffer }
+import core.editor { Editor, editor_new, editor_open }
+import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.screen { Size }
+import platform.harland { HarlandArgs, harland_args }
+import platform.desktop { run_granted_window }
+import platform.prism { EditorWindow, WindowEnd, typed_keys }
+import platform.raster { Palette }
+import platform.window { Band, Canvas, grid_for }
+import test.support.display { FakeDisplay, close_request, configure, key_input, press, release, tap }
+import test.support.font { repo_font }
+
+const FACE_PX: i64 = 16
+const W: u32 = 400
+const H: u32 = 240
+
+# No files: every load is NotFound, every save works.
+struct NoFiles
+    saves: i64
+
+impl FileStore for NoFiles
+    fn load(self: @&NoFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        Err(LoadError.NotFound)
+
+    fn save(self: @&NoFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        self.saves += 1
+        Ok(())
+
+    fn list(self: @&NoFiles, limit: i64) -> PathList
+        path_list_new()
+
+    fn journal_recover(self: @&NoFiles, path: StrView) -> Result<Vec<u8>, JournalError>
+        Err(JournalError.Missing)
+
+    fn journal_write(self: @&NoFiles, path: StrView, data: [u8]) -> Result<(), JournalError>
+        Ok(())
+
+    fn journal_remove(self: @&NoFiles, path: StrView) -> Result<(), JournalError>
+        Ok(())
+
+# `ed` in a W x H window drawing in `face`.
+fn window(face: Face, ed: Editor) -> EditorWindow<FakeDisplay, NoFiles>
+    let canvas: Canvas = Canvas.new(face, Palette.dark(), 1, 1)
+    EditorWindow.new(FakeDisplay.new(W, H), canvas, ed, NoFiles { saves: 0 })
+
+fn line_of(ed: @Editor, l: i64) -> StrView
+    strview_from_bytes(ed.buf().line(l))
+
+# ============================================================================
+# Keys
+# ============================================================================
+
+[[test]]
+fn test_typed_keys_types_a_letter_with_shift_as_its_capital() -> i32
+    let keys: Vec<Key> = typed_keys(key_input(KeyCode.A, Modifiers.none().with_shift(), true))
+    assert keys.len() == 1, "one key"
+    assert keys.get(0).eq(Key.Char('A' as u32)), "a capital A"
+    0
+
+[[test]]
+fn test_typed_keys_types_escape_and_ctrl_letters_as_the_console_reads_them() -> i32
+    let esc: Vec<Key> = typed_keys(key_input(KeyCode.Escape, Modifiers.none(), true))
+    assert esc.len() == 1 and esc.get(0).eq(Key.Escape), "a lone Escape, with no timeout to wait"
+    let ctrl: Vec<Key> = typed_keys(key_input(KeyCode.W, Modifiers.none().with_ctrl(), true))
+    assert ctrl.len() == 1 and ctrl.get(0).eq(Key.Ctrl('w')), "Ctrl-W"
+    0
+
+[[test]]
+fn test_typed_keys_a_modifier_alone_is_no_key() -> i32
+    let keys: Vec<Key> = typed_keys(key_input(KeyCode.ShiftLeft, Modifiers.none(), true))
+    assert keys.len() == 0, "Shift types nothing"
+    0
+
+[[test]]
+fn test_window_types_keys_into_the_editor_and_ignores_releases() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    win.display.push(tap(KeyCode.I))
+    win.display.push(release(KeyCode.I))
+    win.display.push(tap(KeyCode.H))
+    win.display.push(release(KeyCode.H))
+    win.display.push(tap(KeyCode.I))
+    win.display.push(tap(KeyCode.Escape))
+    win.drain()
+    assert line_of(win.editor(), 0).eq("hi"), "i enters Insert, h and i are typed, a release types nothing"
+    0
+
+# ============================================================================
+# Frames
+# ============================================================================
+
+[[test]]
+fn test_grid_for_fits_whole_cells_and_keeps_the_least_grid() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    let fit: Size = grid_for(10 * face.cell_w() + 1, 6 * face.cell_h() + 1, face)
+    assert fit.rows == 6 and fit.cols == 10, "whole cells only"
+    let tiny: Size = grid_for(1, 1, face)
+    assert tiny.rows == 3 and tiny.cols == 10, "the least grid the editor lays out"
+    0
+
+[[test]]
+fn test_canvas_holds_a_size_from_the_display_to_its_bounds() -> i32
+    var font: MonoFont = repo_font()
+    var canvas: Canvas = Canvas.new(font.face(FACE_PX), Palette.dark(), 1, 1)
+    canvas.resize(1 << 40, 2)
+    assert canvas.width() == 16384, "no wider than the widest frame"
+    assert canvas.height() == 2, "the height as given"
+    canvas.resize(-5, -1)
+    assert canvas.width() == 0 and canvas.height() == 0, "a negative size is none"
+    0
+
+[[test]]
+fn test_window_first_frame_commits_the_whole_surface_in_paper_and_text() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "XXXX\n".as_bytes()))
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 1, "one commit"
+    assert win.display.damaged(0, 0, W as i64, H as i64), "all of the surface"
+    let paper: u32 = opaque_rgb(Palette.dark().bg)
+    assert win.display.pixel(W as i64 - 1, H as i64 - 1) == paper, "past the grid is paper"
+    var inked: bool = false
+    for y in 0..face.cell_h()
+        for x in 0..4 * face.cell_w()
+            if win.display.pixel(x, y) != paper
+                inked = true
+    assert inked, "the first line's text is drawn"
+    0
+
+[[test]]
+fn test_window_with_nothing_new_commits_nothing() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    let _first = win.present()
+    win.display.release()
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 1, "no second commit"
+    0
+
+[[test]]
+fn test_window_commits_only_the_rows_a_key_changed() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_open("note.txt", "abc\ndef\nghi\njkl\n".as_bytes()))
+    let _first = win.present()
+    win.display.release()
+    win.display.push(tap(KeyCode.J))
+    win.drain()
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 2, "a second commit"
+    assert win.display.damage_top(1) == 0, "from the row the cursor left"
+    assert win.display.damage_height(1) < H as i64, "not the whole surface"
+    0
+
+[[test]]
+fn test_window_waits_for_its_buffer_and_then_commits_the_frame() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_open("note.txt", "abc\ndef\n".as_bytes()))
+    let _first = win.present()
+    win.display.push(tap(KeyCode.J))
+    win.drain()
+    assert win.present().is_none(), "a busy buffer is no failure"
+    assert win.display.commits() == 1, "nothing committed while the buffer is the compositor's"
+    win.display.release()
+    assert win.present().is_none(), "the display is there"
+    assert win.display.commits() == 2, "the frame that waited"
+    0
+
+[[test]]
+fn test_window_configure_resizes_acks_and_redraws_everything() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(FACE_PX)
+    var win = window(face, editor_new())
+    let _first = win.present()
+    win.display.regrant(600, 300)
+    win.display.push(configure(600, 300, 7))
+    win.drain()
+    assert win.display.acked() == 7, "the Configure is acknowledged"
+    assert win.canvas().width() == 600 and win.canvas().height() == 300, "the frame fits the surface"
+    let _second = win.present()
+    assert win.display.damaged(1, 0, 600, 300), "all of the new surface"
+    let grid: Size = win.canvas().grid_size()
+    assert grid.rows as i64 == 300 / face.cell_h(), "the editor's rows fit"
+    0
+
+[[test]]
+fn test_window_a_closed_display_ends_the_window() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    win.display.close_connection()
+    match win.present()
+        Some(end) =>
+            match end
+                WindowEnd.Lost => pass
+                WindowEnd.Quit =>
+                    assert false, "lost, not quit"
+        None =>
+            assert false, "the window ends"
+    0
+
+[[test]]
+fn test_window_a_buffer_too_small_for_its_size_is_not_written() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    win.display.shrink(16)
+    assert win.present().is_none(), "no failure"
+    assert win.display.commits() == 0, "nothing committed from a buffer that can't hold its rows"
+    0
+
+# ============================================================================
+# Close
+# ============================================================================
+
+[[test]]
+fn test_window_close_with_nothing_unsaved_quits() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    win.display.push(close_request())
+    win.drain()
+    assert win.display.close_acks() == 1, "the close is answered at once"
+    assert win.editor().quit, "the editor quits"
+    0
+
+[[test]]
+fn test_window_close_with_an_unsaved_edit_keeps_editing_and_says_why() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_open("note.txt", "abc\n".as_bytes()))
+    win.display.push(tap(KeyCode.X))
+    win.display.push(close_request())
+    win.drain()
+    assert win.display.close_acks() == 1, "the close is answered"
+    let ed: @Editor = win.editor()
+    assert not ed.quit, "the edit is not thrown away"
+    assert ed.message.as_view().starts_with("E37"), "E37, as :q says it"
+    0
+
+[[test]]
+fn test_window_run_ends_at_quit_and_gives_the_surface_back() -> i32
+    var font: MonoFont = repo_font()
+    var win = window(font.face(FACE_PX), editor_new())
+    win.display.push(press(KeyCode.Semicolon, Modifiers.none().with_shift()))
+    win.display.push(tap(KeyCode.Q))
+    win.display.push(tap(KeyCode.Enter))
+    match win.run()
+        WindowEnd.Quit => pass
+        WindowEnd.Lost =>
+            assert false, ":q quits"
+    assert win.display.destroyed(), "the surface is given back"
+    0
+
+# ============================================================================
+# The granted connection
+# ============================================================================
+
+[[test]]
+fn test_run_granted_window_without_a_grant_leaves_the_editor_to_the_console() -> i32
+    var p: Pipe = pipe().unwrap()
+    let _ = p.write.close()
+    let argv: [2]StrView = ["buddhafinger", "note.txt"]
+    let args: HarlandArgs = harland_args(span_from_ptr<StrView>(@argv[0], 2)).unwrap()
+    assert run_granted_window(@p.read, @args).is_none(), "no endpoint was sent: the console edits"
+    0

@@ -1,16 +1,22 @@
-# test_session_launches.ritz - the launcher's direct-launch choices reach the
-# session as `launch <id>` control requests, in order, and only those.
+# test_session_launches.ritz - the launcher's direct-launch and file choices
+# reach the session as `launch <id>` and `open <path>` control requests, in
+# order, and only those; with no control channel they run in a pane.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.input { InputEvent, EV_KEY, KEY_PRESS, KEY_RELEASE }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import broker.registry { Registry, builtin_registry }
+import broker.request { ControlRequest }
+import index.indexer { IndexConfig }
+
 import session.desk { Session }
-import session.launches { forward_direct_launches, send_launch }
+import session.launches { command_for, forward_launches, send_launch }
 import session.tile { tile_rect }
+import session.tiling { MAX_DESKTOP_PANES }
 import session.workspace { Workspace }
-import term.control { ControlPort, RelayError }
+import term.control { ControlChannel, ControlPort, RelayError }
 import term.font { MonoFont, ScreenFaces }
 import types.picture { Picture }
 import test.support.faces { repo_font }
@@ -23,11 +29,23 @@ const KEY_ALT: u16 = 56
 const KEY_GRAVE: u16 = 41
 const KEY_ENTER: u16 = 28
 const KEY_I: u16 = 23
-const KEY_M: u16 = 50
 const KEY_G: u16 = 34
 const KEY_V: u16 = 47
 const KEY_E: u16 = 18
 const KEY_W: u16 = 17
+const KEY_M: u16 = 50
+const KEY_R: u16 = 19
+const KEY_P: u16 = 25
+const KEY_O: u16 = 24
+const KEY_T: u16 = 20
+const KEY_X: u16 = 45
+const KEY_DOT: u16 = 52
+# The package's own files the file search is pointed at, from the package
+# dir a test runs in, and the one it finds.
+const FIXTURES: StrView = "test/golden"
+const REPORT: StrView = "test/golden/report.txt"
+# How many pumps a test allows the index to walk FIXTURES.
+const INDEX_PUMPS: i64 = 16
 
 # A control channel that records what it was sent, or refuses everything.
 struct Recorder
@@ -61,6 +79,17 @@ fn launch_image_viewer(ws: @&Workspace)
         tap(ws, code)
     tap(ws, KEY_ENTER)
 
+# Open the launcher, type `report.txt` and let the index answer: the file
+# row, the first, since no app or program is named anything like it.
+fn find_the_report(ws: @&Workspace)
+    ws.key_event(key(KEY_ALT, KEY_PRESS))
+    tap(ws, KEY_GRAVE)
+    ws.key_event(key(KEY_ALT, KEY_RELEASE))
+    for code in [KEY_R, KEY_E, KEY_P, KEY_O, KEY_R, KEY_T, KEY_DOT, KEY_T, KEY_X, KEY_T]
+        tap(ws, code)
+    for _ in 0..INDEX_PUMPS
+        let _changed: bool = ws.pump()
+
 fn desktop(faces: ScreenFaces) -> Workspace
     let wallpaper: Picture = Picture.solid(W, H, WALLPAPER)
     Workspace.single(Session.pane(tile_rect(W, H), faces), wallpaper, W, H)
@@ -79,9 +108,9 @@ fn test_a_direct_launch_chosen_in_the_launcher_reaches_the_session() -> i32
     var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
     launch_image_viewer(@&ws)
     var control: Recorder = Recorder.new(false)
-    assert forward_direct_launches(@&ws, @&control) == 1, "one launch queued"
+    assert forward_launches(@&ws, @&control) == 1, "one launch queued"
     assert control.sent[0].as_view().eq("launch imgview"), "by registry id"
-    assert forward_direct_launches(@&ws, @&control) == 0, "the queue is drained"
+    assert forward_launches(@&ws, @&control) == 0, "the queue is drained"
     0
 
 [[test]]
@@ -89,7 +118,7 @@ fn test_nothing_chosen_sends_nothing() -> i32
     var font: MonoFont = repo_font()
     var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
     var control: Recorder = Recorder.new(false)
-    assert forward_direct_launches(@&ws, @&control) == 0, "no choice, no request"
+    assert forward_launches(@&ws, @&control) == 0, "no choice, no request"
     assert control.sent.len() == 0, "nothing on the channel"
     0
 
@@ -99,7 +128,81 @@ fn test_a_refused_launch_is_dropped_not_retried() -> i32
     var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
     launch_image_viewer(@&ws)
     var control: Recorder = Recorder.new(true)
-    assert forward_direct_launches(@&ws, @&control) == 0, "the session took none"
+    assert forward_launches(@&ws, @&control) == 0, "the session took none"
     var open: Recorder = Recorder.new(false)
-    assert forward_direct_launches(@&ws, @&open) == 0, "and the request is not queued again"
+    assert forward_launches(@&ws, @&open) == 0, "and the request is not queued again"
+    0
+
+[[test]]
+fn test_a_file_found_in_the_launcher_reaches_the_session_as_an_open() -> i32
+    var font: MonoFont = repo_font()
+    var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
+    ws.index_files(IndexConfig.new().with_root(FIXTURES))
+    find_the_report(@&ws)
+    tap(@&ws, KEY_ENTER)
+    var control: Recorder = Recorder.new(false)
+    assert forward_launches(@&ws, @&control) == 1, "one request"
+    var line: String = String.from("open ")
+    line.push_str(REPORT)
+    assert control.sent[0].as_view().eq(line.as_view()), "the file, for the app registered for it"
+    0
+
+[[test]]
+fn test_with_no_control_channel_a_launch_runs_in_a_new_pane() -> i32
+    var font: MonoFont = repo_font()
+    var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
+    let before: i64 = ws.pane_count()
+    launch_image_viewer(@&ws)
+    var none: ControlChannel = ControlChannel.none()
+    assert forward_launches(@&ws, @&none) == 0, "nothing reached a session"
+    assert ws.pane_count() == before + 1, "the app runs in a pane of its own"
+    assert ws.take_launch().is_none(), "and is not queued again"
+    0
+
+[[test]]
+fn test_command_for_runs_an_app_by_id_and_opens_a_file_with_its_handler() -> i32
+    let apps: Registry = builtin_registry().unwrap()
+    let launch: ControlRequest = ControlRequest.Launch { app: String.from("doom") }
+    match command_for(@apps, @launch)
+        Some(line) =>
+            assert line.as_view().eq("/bin/doom"), "the app's program"
+        None =>
+            assert false, "doom is registered"
+    let open: ControlRequest = ControlRequest.Open { path: String.from("/share/doom/e1m1.wad"), app: None }
+    match command_for(@apps, @open)
+        Some(line) =>
+            assert line.as_view().eq("/bin/doom /share/doom/e1m1.wad"), "the handler on the file"
+        None =>
+            assert false, "a .wad opens in doom"
+    let chosen: ControlRequest = ControlRequest.Open { path: String.from("/home/a.wad"), app: Some(String.from("buddhafinger")) }
+    match command_for(@apps, @chosen)
+        Some(line) =>
+            assert line.as_view().eq("/bin/buddhafinger /home/a.wad"), "the chosen app over the handler"
+        None =>
+            assert false, "buddhafinger is registered"
+    let spaced: ControlRequest = ControlRequest.Open { path: String.from("/home/my notes.txt"), app: None }
+    match command_for(@apps, @spaced)
+        Some(line) =>
+            assert line.as_view().eq("/bin/buddhafinger '/home/my notes.txt'"), "a path with a space is one word"
+        None =>
+            assert false, "a .txt opens in buddhafinger"
+    0
+
+[[test]]
+fn test_command_for_names_nothing_for_an_unknown_app_or_an_unhandled_file() -> i32
+    let apps: Registry = builtin_registry().unwrap()
+    let unknown: ControlRequest = ControlRequest.Launch { app: String.from("nope") }
+    assert command_for(@apps, @unknown).is_none(), "no such app"
+    let orphan: ControlRequest = ControlRequest.Open { path: String.from("/etc/hostname"), app: None }
+    assert command_for(@apps, @orphan).is_none(), "nothing opens a file with no extension"
+    0
+
+[[test]]
+fn test_run_in_pane_fills_the_desktop_and_then_refuses() -> i32
+    var font: MonoFont = repo_font()
+    var ws: Workspace = desktop(ScreenFaces.from_font(@&font))
+    while ws.pane_count() < MAX_DESKTOP_PANES
+        assert ws.run_in_pane("true"), "room for another pane"
+    assert not ws.run_in_pane("true"), "a full desktop runs nothing more"
+    assert ws.pane_count() == MAX_DESKTOP_PANES, "and opens no pane"
     0

@@ -1,0 +1,212 @@
+# platform/prism.ritz - the editor as a window on the Prism desktop.
+#
+# An EditorWindow keeps an editor's frame on a display surface (the one
+# platform/desktop opens on the connection prism-session grants):
+# platform/window's Canvas draws it, and each frame is copied whole into an
+# idle buffer the display grants and committed with the band of rows that
+# changed since the last commit.
+#
+# A key arrives as a key code with modifiers. It is typed as the bytes a
+# terminal sends for it (prism's key_bytes) and decoded as the console
+# decodes them (platform/harland's keys_in), so the editor gets the keys it
+# gets in a pane. The compositor's Close is answered at once and then asks
+# the editor to close, which pending edits refuse as `:q` does.
+#
+# This file speaks the display's vocabulary (its Rect, its buffers);
+# platform/window speaks the editor's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { strview_from_bytes }
+import ritzlib.termsession { Key }
+import ritzlib.time { duration_ms }
+
+import prism.input.key_event { KeyBytes, key_bytes }
+import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput }
+import prism.types.rect { Rect }
+
+import core.editor { Editor, handle_key, handle_timeout }
+import core.files { FileStore }
+import core.mappings { MAP_TIMEOUT_MS }
+import platform.harland { keys_in }
+import platform.window { Band, Canvas }
+
+# How long a window with nothing to do parks on the display.
+const IDLE_MS: i64 = 10
+const RGBA_BYTES: i64 = 4
+
+# Why the window's loop ended.
+pub enum WindowEnd
+    Quit        # the editor quit; its surface is given back
+    Lost        # the display connection or the surface is gone
+
+# An editor and the files it reads and writes, `F`, framed on display `D`'s
+# surface.
+pub struct EditorWindow<D: DisplayPort, F: FileStore>
+    display: D
+    canvas: Canvas
+    ed: Editor
+    files: F
+    due: Option<Band>           # the rows drawn and not yet committed
+    stale: bool                 # an event may have changed what the editor shows
+    keyed_at: Instant           # when the last key arrived, for a pending mapping
+
+impl<D: DisplayPort, F: FileStore> EditorWindow<D, F>
+    # `ed` on `display`'s configured surface, drawn on `canvas`, which is
+    # resized to the surface. The whole frame is due at the first present.
+    pub fn new(display: D, canvas: Canvas, ed: Editor, files: F) -> EditorWindow<D, F>
+        var window = EditorWindow {
+            display: display,
+            canvas: canvas,
+            ed: ed,
+            files: files,
+            due: None,
+            stale: true,
+            keyed_at: Instant.now(),
+        }
+        let size = window.display.size()
+        window.fit(size.width as i64, size.height as i64)
+        window
+
+    # The editor, as the keys have left it.
+    pub fn editor(self: @EditorWindow<D, F>) -> @Editor
+        @self.ed
+
+    # The frame the window last drew.
+    pub fn canvas(self: @EditorWindow<D, F>) -> @Canvas
+        @self.canvas
+
+    # Apply one display event to the editor. A Close is answered at once
+    # and only asks the editor to close.
+    pub fn handle(self: @&EditorWindow<D, F>, event: DisplayEvent)
+        self.stale = true
+        match event
+            DisplayEvent.Configure(c) =>
+                self.fit(c.width as i64, c.height as i64)
+                self.display.ack_configure(c.serial)
+            DisplayEvent.Key(k) => self.key(k)
+            DisplayEvent.Close =>
+                self.display.ack_close()
+                self.ed.close_request()
+            DisplayEvent.Focus(_) => pass
+            DisplayEvent.FrameCallback(_) => pass
+            DisplayEvent.BufferRelease(_) => pass
+
+    # Apply every event the display has.
+    pub fn drain(self: @&EditorWindow<D, F>)
+        loop
+            match self.display.poll()
+                Some(event) => self.handle(event)
+                None => return
+
+    # Draw the editor's frame when an event may have changed it, and commit
+    # what the display has not seen. Some(Lost) when the display is gone; a
+    # frame no buffer is free for stays due.
+    pub fn present(self: @&EditorWindow<D, F>) -> Option<WindowEnd>
+        if self.stale
+            self.stale = false
+            match self.canvas.paint(@&self.ed)
+                Some(band) => self.mark(band)
+                None => pass
+        let band: Band = match self.due
+            Some(b) => b
+            None => return None
+        let buffer: Buffer = match self.display.acquire()
+            Some(b) => b
+            None => return None
+        if not copy_frame(@self.canvas, @buffer)
+            return None
+        var damage: Vec<Rect> = vec_new<Rect>()
+        let width: u32 = self.canvas.width() as u32
+        damage.push(Rect.new(0, band.top as i32, width, band.height as u32))
+        match self.display.commit(buffer.id(), span_from_vec(@damage))
+            Ok(_) =>
+                self.due = None
+                None
+            Err(e) =>
+                match e
+                    DisplayError.Busy | DisplayError.NoBuffer => None
+                    DisplayError.NoDisplay | DisplayError.Closed => Some(WindowEnd.Lost)
+
+    # Edit until the editor quits or the display goes: events as they
+    # arrive, a frame whenever they leave one due. A quit gives the surface
+    # back.
+    pub fn run(self: @&EditorWindow<D, F>) -> WindowEnd
+        loop
+            self.drain()
+            self.expire_mapping()
+            if self.ed.quit
+                self.display.destroy_surface()
+                return WindowEnd.Quit
+            match self.present()
+                Some(end) => return end
+                None => pass
+            self.display.wait(duration_ms(IDLE_MS))
+
+    # The surface is `width` x `height`: the canvas fits it and all of it
+    # is due.
+    fn fit(self: @&EditorWindow<D, F>, width: i64, height: i64)
+        self.canvas.resize(width, height)
+        self.mark(Band { top: 0, height: self.canvas.height() })
+
+    # `band` is drawn and due, with whatever was due already.
+    fn mark(self: @&EditorWindow<D, F>, band: Band)
+        self.due = match self.due
+            Some(before) => Some(spanning(before, band))
+            None => Some(band)
+
+    # A press or repeat types its key; a release types nothing.
+    fn key(self: @&EditorWindow<D, F>, k: KeyInput)
+        if not k.pressed
+            return
+        for key in typed_keys(k)
+            handle_key<F>(@&self.ed, @&self.files, key)
+        self.keyed_at = Instant.now()
+
+    # Keys that may still become a mapping wait MAP_TIMEOUT_MS for the next.
+    fn expire_mapping(self: @&EditorWindow<D, F>)
+        if self.ed.keys_waiting() and self.keyed_at.elapsed().as_millis() >= MAP_TIMEOUT_MS
+            handle_timeout<F>(@&self.ed, @&self.files)
+            self.stale = true
+
+# The keys a terminal would deliver for `k`: none for a key that types
+# nothing (a modifier alone, a function key the legacy encoding lacks).
+pub fn typed_keys(k: KeyInput) -> Vec<Key>
+    let typed: KeyBytes = key_bytes(k.code, k.mods)
+    if typed.len == 0
+        return vec_new<Key>()
+    let bytes: Span<u8> = Span<u8> { ptr: @typed.bytes[0], len: typed.len }
+    keys_in(strview_from_bytes(bytes))
+
+# The band from the higher top of `a` and `b` to the lower bottom.
+fn spanning(a: Band, b: Band) -> Band
+    let top: i64 = if a.top < b.top then a.top else b.top
+    let a_end: i64 = a.top + a.height
+    let b_end: i64 = b.top + b.height
+    let bottom: i64 = if a_end > b_end then a_end else b_end
+    Band { top: top, height: bottom - top }
+
+# Copy the canvas into `buffer`: the part of the frame the buffer holds.
+# False, nothing written, when the buffer's geometry is not one its bytes
+# can hold: the server's word for its own memory is checked, by division so
+# no size it sends can overflow the check.
+fn copy_frame(canvas: @Canvas, buffer: @Buffer) -> bool
+    let width: i64 = buffer.width()
+    let height: i64 = buffer.height()
+    let stride: i64 = buffer.stride()
+    let dst: Span<u8> = buffer.pixels()
+    if width <= 0 or height <= 0 or stride <= 0 or width > stride / RGBA_BYTES
+        return false
+    if height > dst.len / stride
+        return false
+    let src: Span<u8> = canvas.pixels()
+    let src_stride: i64 = canvas.width() * RGBA_BYTES
+    let w: i64 = if width < canvas.width() then width else canvas.width()
+    let h: i64 = if height < canvas.height() then height else canvas.height()
+    let row: i64 = w * RGBA_BYTES
+    for y in 0..h
+        let target: Span<u8> = dst.slice(y * stride, y * stride + row)
+        let _ = target.copy_from(src.slice(y * src_stride, y * src_stride + row))
+    true

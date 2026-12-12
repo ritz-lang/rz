@@ -1,0 +1,183 @@
+# test/support/display: a fake Prism display for the window tests.
+#
+# One granted buffer, a queue of server events, and a record of what the
+# client did with them: each commit's damage, the Configure it acknowledged,
+# its answers to Close and whether it gave the surface back. A switch makes
+# every commit fail as a display that went away would.
+#
+# The display's vocabulary (its Buffer, Rect, Size) stays in this file, so a
+# test that also speaks the editor's (core.buffer's Buffer, core.screen's
+# Size) sees one type of each name.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+
+import prism.protocol.event { KeyCode, Modifiers }
+import prism.term.display { Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, SurfaceConfigure }
+import prism.types.hints { SizeHints }
+import prism.types.rect { Rect, Size }
+
+const RGBA_BYTES: i64 = 4
+
+# `code` pressed with `mods` held, or released.
+pub fn key_input(code: KeyCode, mods: Modifiers, pressed: bool) -> KeyInput
+    KeyInput { code: code, mods: mods, pressed: pressed, repeat: false }
+
+# The server's key event for `code` pressed with `mods`.
+pub fn press(code: KeyCode, mods: Modifiers) -> DisplayEvent
+    DisplayEvent.Key(key_input(code, mods, true))
+
+# `code` pressed with no modifier.
+pub fn tap(code: KeyCode) -> DisplayEvent
+    press(code, Modifiers.none())
+
+pub fn release(code: KeyCode) -> DisplayEvent
+    DisplayEvent.Key(key_input(code, Modifiers.none(), false))
+
+# The server sizes the surface `width` x `height`, as Configure `serial`.
+pub fn configure(width: u32, height: u32, serial: u32) -> DisplayEvent
+    DisplayEvent.Configure(SurfaceConfigure { width: width, height: height, scale: 1, serial: serial })
+
+# The compositor asks the client to close.
+pub fn close_request() -> DisplayEvent
+    DisplayEvent.Close
+
+pub struct FakeDisplay
+    width: u32
+    height: u32
+    stride: i64
+    pixels: Vec<u8>
+    events: Vec<DisplayEvent>
+    next: i64
+    busy: bool                  # the buffer is the compositor's until a release
+    gone: bool                  # every commit fails: the display closed
+    damage: Vec<Rect>           # each commit's first damage rect, in order
+    acked: u32                  # the Configure serial last acknowledged, 0 for none
+    close_acks: i64
+    destroyed: bool
+
+impl FakeDisplay
+    # A `width` x `height` surface with one idle buffer and no events.
+    pub fn new(width: u32, height: u32) -> FakeDisplay
+        let stride: i64 = width as i64 * RGBA_BYTES
+        FakeDisplay {
+            width: width,
+            height: height,
+            stride: stride,
+            pixels: vec_zeroed<u8>(stride * height as i64),
+            events: vec_new<DisplayEvent>(),
+            next: 0,
+            busy: false,
+            gone: false,
+            damage: vec_new<Rect>(),
+            acked: 0,
+            close_acks: 0,
+            destroyed: false,
+        }
+
+    # Queue a server event for a later poll.
+    pub fn push(self: @&FakeDisplay, event: DisplayEvent)
+        self.events.push(event)
+
+    # From now on every commit fails with Closed.
+    pub fn close_connection(self: @&FakeDisplay)
+        self.gone = true
+
+    # The surface is now `width` x `height`, its buffer granted afresh.
+    pub fn regrant(self: @&FakeDisplay, width: u32, height: u32)
+        self.width = width
+        self.height = height
+        self.stride = width as i64 * RGBA_BYTES
+        self.pixels = vec_zeroed<u8>(self.stride * height as i64)
+        self.busy = false
+
+    # The compositor is done with the buffer: the client may draw again.
+    pub fn release(self: @&FakeDisplay)
+        self.busy = false
+
+    pub fn commits(self: @FakeDisplay) -> i64
+        self.damage.len()
+
+    # Whether commit `i` (the first is 0) damaged exactly the rows from
+    # `y`, `height` of them, across the whole `width` from x 0.
+    pub fn damaged(self: @FakeDisplay, i: i64, y: i64, width: i64, height: i64) -> bool
+        let r: Rect = self.damage.get(i)
+        r.x == 0 and r.y as i64 == y and r.width as i64 == width and r.height as i64 == height
+
+    # The first row commit `i` damaged, and how many.
+    pub fn damage_top(self: @FakeDisplay, i: i64) -> i64
+        self.damage.get(i).y as i64
+
+    pub fn damage_height(self: @FakeDisplay, i: i64) -> i64
+        self.damage.get(i).height as i64
+
+    # Truncate the buffer's bytes to `len`, as a server that got its sizes
+    # wrong might grant it.
+    pub fn shrink(self: @&FakeDisplay, len: i64)
+        self.pixels.truncate(len)
+
+    pub fn acked(self: @FakeDisplay) -> u32
+        self.acked
+
+    pub fn close_acks(self: @FakeDisplay) -> i64
+        self.close_acks
+
+    pub fn destroyed(self: @FakeDisplay) -> bool
+        self.destroyed
+
+    # The buffer's pixel at (x, y) as 0xAABBGGRR, its bytes in memory order.
+    pub fn pixel(self: @FakeDisplay, x: i64, y: i64) -> u32
+        let at: i64 = y * self.stride + x * RGBA_BYTES
+        let r: u32 = self.pixels.get(at) as u32
+        let g: u32 = self.pixels.get(at + 1) as u32
+        let b: u32 = self.pixels.get(at + 2) as u32
+        let a: u32 = self.pixels.get(at + 3) as u32
+        r | (g << 8) | (b << 16) | (a << 24)
+
+impl DisplayPort for FakeDisplay
+    fn size(self: @FakeDisplay) -> Size
+        Size.new(self.width, self.height)
+
+    fn acquire(self: @&FakeDisplay) -> Option<Buffer>
+        if self.busy
+            return None
+        Some(Buffer.new(1, self.width as i64, self.height as i64, self.stride, span_from_vec(@self.pixels)))
+
+    fn commit(self: @&FakeDisplay, buffer: u32, damage: [Rect]) -> Result<(), DisplayError>
+        if self.gone
+            return Err(DisplayError.Closed)
+        if self.busy
+            return Err(DisplayError.Busy)
+        self.busy = true
+        if damage.len > 0
+            self.damage.push(damage[0])
+        Ok(())
+
+    fn poll(self: @&FakeDisplay) -> Option<DisplayEvent>
+        if self.next >= self.events.len()
+            return None
+        let event: DisplayEvent = self.events.get(self.next)
+        self.next += 1
+        Some(event)
+
+    fn wait(self: @&FakeDisplay, timeout: Duration)
+        pass
+
+    fn ack_configure(self: @&FakeDisplay, serial: u32)
+        self.acked = serial
+
+    fn set_title(self: @&FakeDisplay, title: StrView)
+        pass
+
+    fn set_size_hint(self: @&FakeDisplay, hints: SizeHints)
+        pass
+
+    fn ack_close(self: @&FakeDisplay)
+        self.close_acks += 1
+
+    fn destroy_surface(self: @&FakeDisplay)
+        self.destroyed = true

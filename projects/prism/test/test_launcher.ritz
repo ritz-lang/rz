@@ -3,6 +3,7 @@
 # session to launch. A second group paints it through its panel host.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
@@ -12,6 +13,9 @@ import iris.ui.app { Effect }
 import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.testui { TestUi }
+import index.file_index { FileKind }
+import index.launcher { FileSearch }
+import index.protocol { FileResult, SearchReply }
 import launcher.executables { Executables }
 import broker.registry { Registry, builtin_registry, parse_registry }
 import protocol.event { KeyCode, Modifiers }
@@ -45,6 +49,25 @@ fn opened() -> TestUi<Launcher, Msg>
 [[test_helper]]
 fn rows(ui: @TestUi<Launcher, Msg>) -> i64
     ui.count(Role.Choice)
+
+# The index's answer: a file at each of `paths` that is not empty, and a
+# directory at `dir` when it is not.
+fn found_with(paths: [2]StrView, dir: StrView) -> SearchReply
+    var results: Vec<FileResult> = vec_new<FileResult>()
+    for i in 0..paths.len
+        if not paths[i].is_empty()
+            results.push(FileResult.new(string_from(paths[i]), FileKind.File))
+    if not dir.is_empty()
+        results.push(FileResult.new(string_from(dir), FileKind.Dir))
+    SearchReply.Results(results)
+
+fn found(paths: [2]StrView) -> SearchReply
+    found_with(paths, "")
+
+# The index answers the launcher's current file search with `paths`.
+fn answer(ui: @&TestUi<Launcher, Msg>, paths: [2]StrView)
+    let generation: i64 = ui.app().file_search().generation()
+    ui.ui_send(Msg.FilesFound(generation, found(paths)))
 
 [[test]]
 fn test_opening_lists_every_app_and_focuses_the_field() -> i32
@@ -160,7 +183,8 @@ fn test_only_a_window_of_a_long_list_is_on_show() -> i32
 fn test_launch_items_lists_an_app_by_name_with_its_program() -> i32
     let apps: Registry = builtin_registry().unwrap()
     let bin: Executables = programs(["grab", "rzsh", "", ""])
-    let items: Vec<LaunchItem> = launch_items("term", @apps, @bin)
+    let files: FileSearch = FileSearch.new()
+    let items: Vec<LaunchItem> = launch_items("term", @apps, @bin, @files)
     assert items.len() >= 2, "the app, then the query as a command"
     assert items[0].label().eq("Terminal")
     assert items[0].command().eq("/bin/rzsh"), "the terminal row is a shell"
@@ -175,7 +199,8 @@ fn test_launch_items_lists_an_app_by_name_with_its_program() -> i32
 fn test_launch_items_offers_a_program_by_its_name() -> i32
     let apps: Registry = builtin_registry().unwrap()
     let bin: Executables = programs(["grab", "rzsh", "", ""])
-    let items: Vec<LaunchItem> = launch_items("grab", @apps, @bin)
+    let files: FileSearch = FileSearch.new()
+    let items: Vec<LaunchItem> = launch_items("grab", @apps, @bin, @files)
     assert items[0].label().eq("grab")
     assert items[0].command().eq("grab")
     0
@@ -221,4 +246,72 @@ fn test_shift_types_the_upper_case_letter() -> i32
     let _opened: Effect = p.send(Msg.Open)
     let _typed: Effect = p.key(KeyCode.A, shift)
     assert p.app().query().eq("A"), "Shift+A types A"
+    0
+
+# ============================================================================
+# Files
+# ============================================================================
+
+[[test]]
+fn test_typing_asks_for_the_files_and_lists_them_before_the_command_line() -> i32
+    var ui: TestUi<Launcher, Msg> = opened()
+    ui.type_text("e1m1")
+    let search: @FileSearch = ui.app().file_search()
+    assert search.is_pending(), "the field's text went to the index"
+    assert search.prefix().eq("e1m1"), "for what was typed"
+    answer(@&ui, ["/share/doom/e1m1.wad", ""])
+    assert ui.find(Role.Choice, "e1m1.wad").is_some(), "the file is a row, by its name"
+    assert ui.app().hits() == 2, "the file, then the text as a command"
+    assert ui.app().command_of(0).eq("/share/doom/e1m1.wad"), "the file comes first"
+    assert ui.app().command_of(1).eq("e1m1"), "the text runs last"
+    0
+
+[[test]]
+fn test_enter_on_a_file_asks_the_session_to_open_it() -> i32
+    var ui: TestUi<Launcher, Msg> = opened()
+    ui.type_text("e1m1")
+    answer(@&ui, ["/share/doom/e1m1.wad", ""])
+    assert ui.press(Key.Enter).requests("open", "/share/doom/e1m1.wad"), "the file, for the session to open"
+    0
+
+[[test]]
+fn test_an_answer_to_an_older_search_lists_nothing() -> i32
+    var ui: TestUi<Launcher, Msg> = opened()
+    ui.type_text("e")
+    let stale: i64 = ui.app().file_search().generation()
+    ui.type_text("1")
+    ui.ui_send(Msg.FilesFound(stale, found(["/share/doom/e1m1.wad", ""])))
+    assert ui.find(Role.Choice, "e1m1.wad").is_none(), "the answer is for `e`, not `e1`"
+    assert ui.app().file_search().is_pending(), "the current search still waits"
+    0
+
+[[test]]
+fn test_launch_items_puts_files_after_the_programs() -> i32
+    let apps: Registry = builtin_registry().unwrap()
+    let bin: Executables = programs(["grab", "rzsh", "", ""])
+    var files: FileSearch = FileSearch.new()
+    let generation: i64 = files.issue("grab")
+    assert files.apply(generation, found(["/home/grab.txt", "/var/grab.log"])), "the answer applies"
+    let items: Vec<LaunchItem> = launch_items("grab", @apps, @bin, @files)
+    assert items[0].command().eq("grab"), "the program first"
+    assert items[0].path().is_none(), "a program opens no file"
+    match items[1].path()
+        Some(path) =>
+            assert path.eq("/home/grab.txt"), "then each file, in the index's order"
+        None =>
+            assert false, "a file row"
+    assert items[1].label().eq("grab.txt"), "named by its last part"
+    assert items[2].command().eq("/var/grab.log"), "the second file"
+    assert items[items.len() - 1].command().eq("grab"), "the text runs last"
+    0
+
+[[test]]
+fn test_a_directory_the_index_found_is_not_a_row() -> i32
+    var ui: TestUi<Launcher, Msg> = opened()
+    ui.type_text("doom")
+    let generation: i64 = ui.app().file_search().generation()
+    ui.ui_send(Msg.FilesFound(generation, found_with(["/share/doom/e1m1.wad", ""], "/share/doom")))
+    assert ui.find(Role.Choice, "e1m1.wad").is_some(), "the file is listed"
+    for i in 0..ui.app().hits()
+        assert not ui.app().command_of(i).eq("/share/doom"), "no row opens the directory"
     0

@@ -14,7 +14,12 @@
 # Alt+Shift+Q logs out. A console with no input device types the chords
 # after a Ctrl-A: Enter opens a terminal and Q logs out. Alt+` shows
 # the launcher over the tiles; while it is up it takes every key but a
-# chord, and what it launches runs in a new pane on the shown desktop.
+# chord, and what it launches runs in a new pane on the shown desktop. A
+# registered app that is its own display client, and a file the launcher
+# found, go to prism-session as a `launch` or `open` control request
+# (`session.launches`). The resident file index (`index.indexer`) starts at
+# the launcher's first showing, walks a bounded step at a time in `pump` and
+# answers the launcher's file search.
 # Keys that reach a pane are encoded with the kitty keyboard flags its
 # program pushed (`input.key_event` encode_key): a program that asked for
 # them also gets repeats, releases and the modifier keys themselves. The
@@ -44,6 +49,10 @@ import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
 import launcher.executables { Executables, PATH_DIR }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
+import broker.request { ControlRequest }
+import index.indexer { IndexConfig, IndexStatus, Indexer }
+import index.launcher { FileSearch }
+import index.protocol { SearchReply, SearchRequest }
 import pump { DRAIN_BUDGET, Drained, drain }
 import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
@@ -66,7 +75,7 @@ import types.id { SurfaceId }
 import types.picture { Picture }
 import types.rect { Point, Rect }
 import wm.iris_panel { Panel, panel_paint }
-import wm.launcher { LAUNCH_APP, Launcher, Msg }
+import wm.launcher { LAUNCH_APP, OPEN_FILE, Launcher, Msg }
 import wm.layout { Place }
 import wm.splits { SplitDir }
 
@@ -74,6 +83,11 @@ import wm.splits { SplitDir }
 const SHELL_READ_CHUNK: i64 = 4096
 # The console byte that arms a chord, as tmux's prefix: Ctrl-A.
 const CHORD_PREFIX: u8 = 0x01
+
+# How many entries the file index walks per pump, and the most files a
+# search lists.
+const INDEX_BUDGET: i64 = 256
+const FILE_ROWS: i64 = 8
 
 # The resize steps an arrow moves a border with Shift held.
 const RESIZE_SHIFT_STEPS: i64 = 4
@@ -125,7 +139,8 @@ pub struct Workspace
     grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
     launcher: Panel<Launcher, Msg>
-    direct_launches: Vec<String>    # registry ids the launcher chose, not yet sent on
+    launches: Vec<ControlRequest>   # what the launcher chose for prism-session, not yet sent on
+    indexer: Indexer        # the files the launcher finds
     osd: LayoutOsd          # the layout's name, just after a cycle
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     faces: ScreenFaces      # what every pane and overlay draws text with
@@ -192,7 +207,8 @@ impl Workspace
                 Launcher.new(session_apps(), listed_programs()),
                 faces.for_width(width), width, height
             ),
-            direct_launches: vec_new<String>(),
+            launches: vec_new<ControlRequest>(),
+            indexer: Indexer.new(IndexConfig.defaults()),
             osd: LayoutOsd.new(),
             wallpaper: wallpaper,
             faces: faces,
@@ -369,37 +385,82 @@ impl Workspace
         let _left: bool = self.tiling.leave_resize()
         self.redraw(Chrome.Whole)
 
-    # One key for the launcher while it is up. A launch opens a pane for its
-    # command while the desktop has room, and is otherwise ignored.
+    # One key for the launcher while it is up. An app that is its own client
+    # and a file are queued for prism-session; a command opens a pane while
+    # the desktop has room, and is otherwise ignored.
     fn key_to_launcher(self: @&Workspace, key: KeyCode)
         let mods: Modifiers = self.router.current_modifiers()
         match self.launcher.key(key, mods)
             Effect.None => pass
             Effect.Close => self.launcher_closed()
             Effect.Request(request) =>
+                let target: String = String.from(request.target())
                 if request.action().eq(LAUNCH_APP)
                     self.launcher_closed()
-                    self.direct_launches.push(String.from(request.target()))
-                else if self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
+                    self.launches.push(ControlRequest.Launch { app: target })
+                else if request.action().eq(OPEN_FILE)
                     self.launcher_closed()
-                    self.launch(request.target())
+                    self.launches.push(ControlRequest.Open { path: target, app: None })
+                else if self.has_room()
+                    self.launcher_closed()
+                    self.launch(target.as_view())
         self.dirty = true
 
-    # The registry id of the next app the launcher chose that is its own
-    # display client, or None. The session sends each one to prism-session
-    # as a `launch <id>` control request.
-    pub fn take_direct_launch(self: @&Workspace) -> Option<String>
-        if self.direct_launches.len() == 0
+    # The next request the launcher queued for prism-session, oldest first,
+    # or None.
+    pub fn take_launch(self: @&Workspace) -> Option<ControlRequest>
+        if self.launches.len() == 0
             return None
-        let id: String = self.direct_launches[0].clone()
-        self.direct_launches.remove_at(0)
-        Some(id)
+        Some(self.launches.remove(0))
 
-    # Alt+`: show the launcher with every app listed, or put it away.
+    # Run the `rzsh -c` line `command` in a new pane on the shown desktop.
+    # False when the desktop has no room for another pane.
+    pub fn run_in_pane(self: @&Workspace, command: StrView) -> bool
+        if not self.has_room()
+            return false
+        self.launch(command)
+        self.dirty = true
+        true
+
+    # The registered apps the launcher ranks and the desktop runs.
+    pub fn apps(self: @Workspace) -> @Registry
+        self.launcher.app().apps()
+
+    # Index `config`'s roots from now on, in place of the ones indexed so
+    # far; the walk starts at the launcher's next showing.
+    pub fn index_files(self: @&Workspace, config: IndexConfig)
+        self.indexer = Indexer.new(config)
+
+    fn has_room(self: @Workspace) -> bool
+        self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
+
+    # Walk the next step of the file index, and answer the launcher's file
+    # search once the index can. True when the launcher's rows changed.
+    fn pump_index(self: @&Workspace) -> bool
+        let _walked: i64 = self.indexer.pump(INDEX_BUDGET)
+        if not self.launcher.is_shown() or not self.launcher.app().file_search().is_pending()
+            return false
+        match self.indexer.status()
+            IndexStatus.Ready => pass
+            IndexStatus.Empty | IndexStatus.Building => return false
+        let search: @FileSearch = self.launcher.app().file_search()
+        let generation: i64 = search.generation()
+        let request: SearchRequest = SearchRequest.new(search.prefix(), FILE_ROWS)
+        let reply: SearchReply = self.indexer.reply(@request)
+        # The boot gate presses Enter on a file row once this line says the
+        # row is listed.
+        print("prism: launcher files for {request.prefix()}: {reply.count()}\n")
+        let _shown: Effect = self.launcher.send(Msg.FilesFound(generation, reply))
+        self.dirty = true
+        true
+
+    # Alt+`: show the launcher with every app listed, or put it away. Its
+    # first showing starts the file index.
     fn toggle_launcher(self: @&Workspace)
         if self.launcher.is_shown()
             self.launcher_closed()
         else
+            self.indexer.start()
             let _opened: Effect = self.launcher.send(Msg.Open)
             self.launcher.set_shown(true)
             self.dirty = true
@@ -509,9 +570,10 @@ impl Workspace
         self.dirty = true
 
     # Read every running shell's ready output into its pane, a burst at a
-    # time, and answer a query it asked. True when any pane changed.
+    # time, and answer a query it asked; walk the file index a step. True
+    # when any pane or the launcher changed.
     pub fn pump(self: @&Workspace) -> bool
-        var changed: bool = false
+        var changed: bool = self.pump_index()
         var buf: [SHELL_READ_CHUNK]u8
         let chunk: Span<u8> = @buf
         for j in 0..self.terminals.len()

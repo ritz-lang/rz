@@ -7,7 +7,10 @@ screen, modes and the first-release commands), the Linux save, the Linux
 event loop, lexical colors and the ritz-lsp client are in: `buddhafinger
 [FILE]` edits FILE on the terminal on stdin.
 On Harland, `buddhafinger [--rows N] [--cols N] [FILE]` edits it on the
-serial console (AGAST #4833).
+serial console (AGAST #4833), or in a terminal pane on the Prism desktop.
+Started by prism-session (the launcher's Buddhafinger row, or a file the
+launcher found), it is a window of its own: a Prism display client drawing
+the editor's cells in pixels.
 
 ## Pickers
 
@@ -218,9 +221,18 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   `save_contract` (the cases every `FileStore` passes, generic over a disk
   fixture: Linux runs them in `test_save.ritz`, Harland in
   `bf-save-contract`).
+  `window` (`Canvas`: the editor's frame as a window's RGBA pixels, the
+  grid fitted to the window and rastered by `raster`, and the band of rows
+  each frame changed), `prism` (`EditorWindow`: an editor on a Prism
+  display surface, its keys typed as a terminal would send them and decoded
+  as the console decodes them, each frame committed with its damage, the
+  compositor's Close refused while an edit is unsaved) and `desktop` (the
+  window opened on the display connection prism-session grants on stdin,
+  with Harland's saves; nothing when stdin is a terminal).
 - `src/main.ritz`: the `buddhafinger` binary, `platform/linux`'s `run_editor`
   on stdin. `src/main_harland.ritz`: the Harland one
-  (`build/debug/buddhafinger.harland.elf`), `platform/harland` only.
+  (`build/debug/buddhafinger.harland.elf`): `platform/desktop` when
+  prism-session granted a display, `platform/harland` otherwise.
   `src/main_save_contract.ritz`: `bf-save-contract`, the save contract on
   Harland (`run`, `prepare`, `fault`, `check` TAG, on `/var/contract-TAG-*`).
 - `bench/`: the performance benchmarks (AGAST #5276), on ritzunit's BN1

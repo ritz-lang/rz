@@ -433,12 +433,16 @@ listing is `src/launcher/executables.ritz`.
 
 ### File search
 
-A resident `prism-index` walks a bounded set of roots (`/bin`, `/test`,
-`/home`, `/var` — configurable) at startup, and refreshes on demand or on
-a timer. Harland has no inotify, so the index is explicitly refreshed
-rather than watched. The launcher sends `Search(prefix, limit)` and applies
-results as they arrive. A missing index is not an error: the launcher
-falls back to apps and `PATH`.
+The launcher's host holds the file index (`src/index/indexer.ritz`): on
+the desktop that is the session's workspace, which starts the walk the
+first time Alt+` shows the launcher and walks a bounded number of entries
+per turn over a bounded set of roots (`/bin`, `/test`, `/home`, `/var`,
+`/share`). Harland has no inotify, so the index is explicitly refreshed
+rather than watched. Each change to the field issues a `Search(prefix,
+limit)` with a generation (`src/index/launcher.ritz`); the host answers it
+once the index is built and the launcher applies the answer to the search
+it is for. A missing or building index is not an error: the launcher keeps
+its apps and `PATH`, and its files join the rows when the answer comes.
 
 ### What Enter does
 
@@ -446,8 +450,8 @@ falls back to apps and `PATH`.
 |---|---|
 | App | `prism-session` spawns it; GUI apps get a display connection, terminal apps get a pty |
 | Executable | spawn in a new terminal pane |
-| Directory | new terminal pane with that cwd |
-| File | `prism-open PATH` |
+| Directory | not listed |
+| File | the session-control request `open PATH`: `prism-session` spawns the app registered for it. The single-process desktop, with no `prism-session`, runs that app on the file in a new pane |
 | Command line with arguments or no match | new terminal pane running the line |
 
 `Ctrl+Enter` on a file opens the **"Open with"** chooser instead of the

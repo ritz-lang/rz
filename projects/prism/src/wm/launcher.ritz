@@ -1,12 +1,18 @@
-# The launcher: a resident floating panel that runs a command by name.
+# The launcher: a resident floating panel that runs a command or opens a
+# file by name.
 #
 # prism-session starts it once and Alt+` shows or hides it; while it is up it
 # holds the keyboard, so typing goes to its one field. It is an Iris app: the
 # state below, the screen `view` draws from it, and `update`, the one place
 # either changes. It has no spawn authority. Enter asks prism-session to
-# launch a command through `Effect.Request`, and the session decides whether
-# and what to start.
+# launch a command or open a file through `Effect.Request`, and the session
+# decides whether and what to start.
+#
+# Each change to the field also starts a file search (index.launcher's
+# FileSearch). The launcher never waits for it: its host answers from the
+# file index with `Msg.FilesFound`, and the files join the rows then.
 
+import ritzlib.fs { path_basename }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.string { String }
@@ -19,6 +25,9 @@ import iris.ui.app { App, Effect, Request }
 import iris.ui.key { Key }
 import iris.ui.node { Node, Role, column, row, spacer, text, text_field }
 import iris.ui.window { Window, rows_around }
+import index.file_index { FileKind }
+import index.launcher { FileSearch }
+import index.protocol { FileResult, SearchReply }
 import launcher.executables { Executables }
 import launcher.rank { Pick, rank }
 import term.terminal { RZSH }
@@ -30,20 +39,34 @@ const MAX_QUERY: i64 = 256
 const HINT: StrView = "type a command"
 
 # What a launch request asks of the session: run a command line in a new
-# pane, or start a registered app that is its own display client by its id.
+# pane, start a registered app that is its own display client by its id, or
+# open a file in the app registered for it.
 pub const LAUNCH_COMMAND: StrView = "launch"
 pub const LAUNCH_APP: StrView = "launch-app"
+pub const OPEN_FILE: StrView = "open"
 
-# A result the launcher lists: what it is called, and the command line
-# prism-session runs when it is chosen.
+# What choosing a row asks the session for.
+pub enum LaunchAction
+    Run             # run the row's command line in a new pane
+    App(String)     # start the registered app with this id, its own client
+    Open            # open the file the row's command names
+
+# A result the launcher lists: what it is called, the command line
+# prism-session runs or the file it opens, and which of those it is.
 pub struct LaunchItem
     label: String
     command: String
-    direct: Option<String>      # the registry id of an app that is its own client
+    action: LaunchAction
 
 impl LaunchItem
     pub fn new(label: StrView, command: StrView) -> LaunchItem
-        LaunchItem { label: String.from(label), command: String.from(command), direct: None }
+        let action: LaunchAction = LaunchAction.Run
+        LaunchItem { label: String.from(label), command: String.from(command), action: action }
+
+    # The row for the file at `path`: its name, then where it is.
+    pub fn file(path: StrView) -> LaunchItem
+        let name: String = String.from(path_basename(path))
+        LaunchItem { label: name, command: String.from(path), action: LaunchAction.Open }
 
     # The row for a registered app: a `direct` one is launched by its id, a
     # `pane` one by its command line. The terminal client is the pane
@@ -53,16 +76,23 @@ impl LaunchItem
         let command: StrView = if exec.eq(TERMINAL_PROGRAM) then RZSH else exec
         var item: LaunchItem = LaunchItem.new(app.name.as_view(), command)
         match app.launch
-            Direct => item.direct = Some(app.id.clone())
+            Direct => item.action = LaunchAction.App(app.id.clone())
             Pane => pass
         item
 
     # The registry id the session launches this row by, or None for a row
-    # that runs as a command line in a pane.
+    # that runs a command line or opens a file.
     pub fn direct(self: @LaunchItem) -> Option<StrView>
-        match self.direct
-            Some(id) => Some(id.as_view())
-            None => None
+        match self.action
+            LaunchAction.App(id) => Some(id.as_view())
+            LaunchAction.Run | LaunchAction.Open => None
+
+    # The file this row opens, or None for a row that runs something.
+    pub fn path(self: @LaunchItem) -> Option<StrView>
+        match self.action
+            LaunchAction.Open => Some(self.command.as_view())
+            LaunchAction.Run => None
+            LaunchAction.App(_) => None
 
     pub fn label(self: @LaunchItem) -> StrView
         self.label.as_view()
@@ -71,21 +101,42 @@ impl LaunchItem
         self.command.as_view()
 
 # The rows for `query`, best first: registered apps, then the programs in
-# /bin, then the text itself as a command line.
-pub fn launch_items(query: StrView, apps: @Registry, programs: @Executables) -> Vec<LaunchItem>
+# /bin, then the files (not directories) `files` found, then the text itself
+# as a command line.
+pub fn launch_items(
+    query: StrView, apps: @Registry, programs: @Executables, files: @FileSearch
+) -> Vec<LaunchItem>
     var items: Vec<LaunchItem> = vec_new<LaunchItem>()
+    var filed: bool = false
     for pick in rank(query, apps, programs)
         match pick
             Pick.App(app) => items.push(LaunchItem.of_app(app))
             Pick.Executable(name) => items.push(LaunchItem.new(name, name))
-            Pick.RunInTerminal(line) => items.push(LaunchItem.new(line, line))
+            Pick.RunInTerminal(line) =>
+                push_files(@&items, files)
+                filed = true
+                items.push(LaunchItem.new(line, line))
+    if not filed
+        push_files(@&items, files)
     items
+
+# A row for each file `files` holds, in its order. A directory has no app
+# to open it in, so it is not listed.
+fn push_files(items: @&Vec<LaunchItem>, files: @FileSearch)
+    for i in 0..files.count()
+        match files.result(i)
+            Some(found) =>
+                match found.kind()
+                    FileKind.File => items.push(LaunchItem.file(found.path()))
+                    FileKind.Dir => pass
+            None => pass
 
 # The launcher's whole state: what it searches, the field, the ranked hits
 # and the active row.
 pub struct Launcher
     apps: Registry
     programs: Executables
+    files: FileSearch
     query: String
     hits: Vec<LaunchItem>
     active: i64
@@ -93,6 +144,7 @@ pub struct Launcher
 pub enum Msg
     Open                    # Alt+`: start again with every app listed
     QueryChanged(String)
+    FilesFound(i64, SearchReply)    # the index's answer to the file search of that generation
     Move(i64)               # +1 down, -1 up, wrapping
     Run                     # Enter on the active row
     Choose(i64)             # a row clicked
@@ -103,6 +155,7 @@ impl Launcher
         Launcher {
             apps: apps,
             programs: programs,
+            files: FileSearch.new(),
             query: String.new(),
             hits: vec_new<LaunchItem>(),
             active: 0
@@ -124,11 +177,23 @@ impl Launcher
             return ""
         self.hits[i].command()
 
-    # Lists what `text` finds, the best first.
+    # The apps the launcher ranks, and the session opens files with.
+    pub fn apps(self: @Launcher) -> @Registry
+        @self.apps
+
+    # The file search for the field's text, for the host to answer.
+    pub fn file_search(self: @Launcher) -> @FileSearch
+        @self.files
+
+    # Lists what `text` finds, the best first, and asks for its files.
     fn search(self: @&Launcher, text: String)
         self.query = text
-        self.hits = launch_items(self.query.as_view(), @self.apps, @self.programs)
+        let _generation: i64 = self.files.issue(self.query.as_view())
+        self.relist()
         self.active = 0
+
+    fn relist(self: @&Launcher)
+        self.hits = launch_items(self.query.as_view(), @self.apps, @self.programs, @self.files)
 
 fn on_query(text: String) -> Msg
     Msg.QueryChanged(text)
@@ -173,6 +238,12 @@ impl App<Msg> for Launcher
             QueryChanged(text) =>
                 self.search(text)
                 Effect.None
+            FilesFound(generation, reply) =>
+                if self.files.apply(generation, reply)
+                    self.relist()
+                    if self.active >= self.hits.len()
+                        self.active = 0
+                Effect.None
             Move(by) =>
                 let n: i64 = self.hits.len()
                 if n > 0
@@ -183,13 +254,17 @@ impl App<Msg> for Launcher
             Dismiss => Effect.Close
 
 impl Launcher
-    # Asks the session to run row `i`'s command, or the field's text when
-    # nothing is listed. An empty command asks for nothing.
+    # Asks the session to run row `i`'s command or open its file, or to run
+    # the field's text when nothing is listed. An empty command asks for
+    # nothing.
     fn launch(self: @Launcher, i: i64) -> Effect
         let listed: bool = i >= 0 and i < self.hits.len()
         if listed
             match self.hits[i].direct()
                 Some(id) => return Effect.Request(Request.new(LAUNCH_APP, id))
+                None => pass
+            match self.hits[i].path()
+                Some(path) => return Effect.Request(Request.new(OPEN_FILE, path))
                 None => pass
         let command: StrView = if listed then self.hits[i].command() else self.query.as_view()
         if command.len == 0

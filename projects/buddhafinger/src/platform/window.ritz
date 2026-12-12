@@ -1,0 +1,127 @@
+# platform/window.ritz - the editor's frame as a window's pixels.
+#
+# A Canvas holds one frame of the editor as tight premultiplied RGBA8888
+# rows the size of a window: the cell grid core/paint composes, rastered by
+# platform/raster in one face, over the palette's paper where the grid does
+# not reach. Each paint returns the band of pixel rows that changed, for the
+# window's commit. It holds no connection to a display: platform/prism
+# copies the frame into the buffers the display grants.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+
+import angelo.mono { Face }
+import angelo.pixel { opaque_rgb }
+import angelo.surface { Surface, row_bytes }
+
+import core.editor { Editor }
+import core.paint { Painter, painter_new }
+import core.screen { Caret, Size }
+import platform.raster { Palette, Raster }
+
+# The least grid the editor lays out: a text row, the status and the
+# message line, and a few columns. A window too small for it shows the
+# grid's top-left corner.
+const MIN_ROWS: i64 = 3
+const MIN_COLS: i64 = 10
+# The widest and tallest frame a canvas holds, in pixels: a size the
+# display sends past it is drawn at this, so no size can overflow the
+# frame's byte count.
+const MAX_SIDE: i64 = 16384
+
+# A run of whole pixel rows: `top` and the `height` rows below it.
+pub struct Band
+    top: i64
+    height: i64
+
+# One window's frame of the editor, and what draws it.
+pub struct Canvas
+    painter: Painter
+    raster: Raster
+    face: Face
+    paper: u32                  # the palette's background, as a pixel
+    pixels: Vec<u8>             # tight rows, row_bytes(width) apart
+    width: i64
+    height: i64
+
+impl Canvas
+    # A `width` x `height` frame of paper in `palette`, drawing cells in
+    # `face`, whose MonoFont must outlive the canvas. Nothing is rastered
+    # until the first paint.
+    pub fn new(face: Face, palette: Palette, width: i64, height: i64) -> Canvas
+        var painter: Painter = painter_new(grid_for(width, height, face))
+        painter.set_truecolor(true)
+        var canvas = Canvas {
+            painter: painter,
+            raster: Raster.new(face, palette),
+            face: face,
+            paper: opaque_rgb(palette.bg),
+            pixels: vec_zeroed<u8>(0),
+            width: 0,
+            height: 0,
+        }
+        canvas.resize(width, height)
+        canvas
+
+    # The window is now `width` x `height`, each held to 0..MAX_SIDE: the
+    # frame is all paper again and the grid fits the new size; the next
+    # paint rasters every row.
+    pub fn resize(self: @&Canvas, width: i64, height: i64)
+        let w: i64 = side(width)
+        let h: i64 = side(height)
+        self.pixels = vec_zeroed<u8>(row_bytes(w) * h)
+        self.width = w
+        self.height = h
+        self.surface().fill(0, 0, w, h, self.paper)
+        self.painter.resize(grid_for(w, h, self.face))
+        self.raster.invalidate()
+
+    # Compose `ed`'s frame and raster what changed into the pixels. The band
+    # of rows repainted, or None when the frame is as it was.
+    pub fn paint(self: @&Canvas, ed: @&Editor) -> Option<Band>
+        let caret: Caret = self.painter.frame(ed, "", "")
+        let out: Surface = self.surface()
+        let rows: Vec<i64> = self.raster.paint(self.painter.grid(), caret, @out)
+        if rows.len() == 0
+            return None
+        let cell_h: i64 = self.face.cell_h()
+        let top: i64 = rows.get(0) * cell_h
+        let below: i64 = (rows.get(rows.len() - 1) + 1) * cell_h
+        let bottom: i64 = if below < self.height then below else self.height
+        if bottom <= top
+            return None
+        Some(Band { top: top, height: bottom - top })
+
+    # The frame: `height` rows of `width` pixels, row_bytes(width) apart.
+    pub fn pixels(self: @Canvas) -> Span<u8>
+        span_from_vec<u8>(@self.pixels)
+
+    pub fn width(self: @Canvas) -> i64
+        self.width
+
+    pub fn height(self: @Canvas) -> i64
+        self.height
+
+    # The grid the editor is laid out on.
+    pub fn grid_size(self: @Canvas) -> Size
+        grid_for(self.width, self.height, self.face)
+
+    fn surface(self: @Canvas) -> Surface
+        Surface.new(self.pixels(), self.width, self.height, row_bytes(self.width))
+
+# `n` held to 0..MAX_SIDE.
+fn side(n: i64) -> i64
+    if n < 0
+        return 0
+    if n > MAX_SIDE then MAX_SIDE else n
+
+# The grid of `face`'s cells a `width` x `height` window holds, and at
+# least MIN_ROWS x MIN_COLS.
+pub fn grid_for(width: i64, height: i64, face: Face) -> Size
+    let rows: i64 = height / face.cell_h()
+    let cols: i64 = width / face.cell_w()
+    Size {
+        rows: (if rows > MIN_ROWS then rows else MIN_ROWS) as i32,
+        cols: (if cols > MIN_COLS then cols else MIN_COLS) as i32,
+    }

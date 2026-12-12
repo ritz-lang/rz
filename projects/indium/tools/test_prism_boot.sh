@@ -612,6 +612,10 @@ CHORD_MARKERS=(
     "LAUNCHER Alt+\` showed the launcher"
     "LAUNCHER term + Enter ran Terminal in a new tiled pane"
     "LAUNCHER Escape put it away, the pane is whole"
+    "FIND e1m1 listed DOOM's WAD in the launcher"
+    "OPEN Enter on e1m1.wad started DOOM"
+    "OPEN DOOM plays the WAD it was given: STBAR under the view"
+    "OPEN Ctrl-C ended DOOM and closed its pane"
 )
 
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }

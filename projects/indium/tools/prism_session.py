@@ -167,6 +167,18 @@ POINTER_B = (24000, 22000)
 POINTER_PARK = (32767, 32767)
 LAUNCH_TERMINAL = "t e r m down up ret"
 ESCAPE = "esc"
+# Find and open: Alt+` and `e1m1` find DOOM's WAD in the
+# launcher's file index, /share/doom/e1m1.wad; Enter opens it in the app the
+# registry names for a .wad, DOOM, which takes the frame from the pane the
+# desktop runs it in. NEW GAME shows the status bar drawn from the WAD's own
+# STBAR lump, so the file DOOM loaded is the one found. Ctrl-C ends DOOM and
+# its pane closes. The session prints FIND_LISTED once the index has answered
+# the search; without a serial log the index gets FIND_SETTLE_S.
+FIND_WAD = "e 1 m 1"
+FIND_LISTED = re.compile(r"prism: launcher files for e1m1: [1-9]")
+FIND_SETTLE_S = 3.0
+FIND_TIMEOUT_S = 30.0
+OPEN_TIMEOUT_S = 40.0
 
 
 def alt_desktop(desktop: int) -> str:
@@ -2465,6 +2477,7 @@ def watch(args: argparse.Namespace) -> int:
     ctrl_at = 0.0
     # The DOOM scenario: when its phase began, and the pictures seen.
     phase_at = 0.0
+    open_at = 0.0
     doom_sigs: set[int] = set()
     walk_held_s = DOOM_WALK_S
     doom_bar_seen = False
@@ -3148,8 +3161,77 @@ def watch(args: argparse.Namespace) -> int:
                 if not launcher_shown(width, height, rgb) and terminal_ready(lines):
                     save(shots, "launcher-escape", shot, text)
                     print("LAUNCHER Escape put it away, the pane is whole")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_GRAVE))
+                    phase = "find-shown"
+                time.sleep(0.1)
+                continue
+            if phase == "find-shown":
+                if launcher_shown(width, height, rgb):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(FIND_WAD))
+                    phase_at = time.monotonic()
+                    phase = "find-listed"
+                time.sleep(0.1)
+                continue
+            if phase == "find-listed":
+                waited = time.monotonic() - phase_at
+                if tail is None:
+                    listed = waited >= FIND_SETTLE_S
+                else:
+                    listed = any(FIND_LISTED.match(line) for _, line in tail.lines())
+                if listed:
+                    save(shots, "find-listed", shot, text)
+                    print("FIND e1m1 listed DOOM's WAD in the launcher")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+                    open_at = phase_at = time.monotonic()
+                    phase = "open-menu"
+                elif waited >= FIND_TIMEOUT_S:
+                    save(shots, "find-unlisted", shot, text)
+                    why = "the launcher listed no file for e1m1: the file index did not answer"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "open-menu":
+                # The pane is tiled and starts DOOM, whose menu then covers
+                # the desktop: no prompt, no launcher and no solid frame.
+                if launcher_shown(width, height, rgb) or terminal_ready(lines) \
+                        or frame_is_solid(width, height, rgb):
+                    phase_at = time.monotonic()
+                elif time.monotonic() - phase_at >= DOOM_MENU_SETTLE_S:
+                    save(shots, "open-menu", shot, text)
+                    print("OPEN Enter on e1m1.wad started DOOM")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DOOM_NEW_GAME))
+                    open_at = time.monotonic()
+                    phase = "open-game"
+                if phase == "open-menu" and time.monotonic() - open_at >= OPEN_TIMEOUT_S:
+                    save(shots, "open-none", shot, text)
+                    why = "Enter on the e1m1.wad row did not start DOOM"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "open-game":
+                if doom_bar_shown(width, height, rgb):
+                    save(shots, "open-game", shot, text)
+                    print("OPEN DOOM plays the WAD it was given: STBAR under the view")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    open_at = time.monotonic()
+                    phase = "open-exit"
+                elif time.monotonic() - open_at >= OPEN_TIMEOUT_S:
+                    save(shots, "open-no-game", shot, text)
+                    why = "DOOM opened from the launcher showed no game with the WAD's status bar"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "open-exit":
+                rects = tiled_rects("rows", 1, width, height)
+                if terminal_ready(lines) and tiles_problem(width, height, rgb, "rows", rects, 0) is None:
+                    save(shots, "open-exit", shot, text)
+                    print("OPEN Ctrl-C ended DOOM and closed its pane")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
+                elif time.monotonic() - open_at >= OPEN_TIMEOUT_S:
+                    save(shots, "open-stuck", shot, text)
+                    why = "Ctrl-C did not end DOOM and give the desktop back its one pane"
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "tab-command":
