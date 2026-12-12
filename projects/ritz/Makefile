@@ -209,10 +209,19 @@ TOOLS_RATCHETS_NODES = tools/test_project_root_hygiene.py::test_no_merge_or_edit
 # is capped by the cgroup memory limit (AGAST #5076): two pools of 24 workers
 # at 250-450 MB each OOM-killed a 5G room.  See tools/job_sizing.py.
 RATCHETS_J ?= $(shell $(PYTHON) tools/job_sizing.py ratchets)
-.PHONY: tools-ratchets tools-ratchets-tools tools-ratchets-ritz0
-TOOLS_RATCHETS_HALVES = tools-ratchets-tools tools-ratchets-ritz0
+.PHONY: tools-ratchets tools-ratchets-tools tools-ratchets-ritz0 tools-ratchets-dup
+TOOLS_RATCHETS_HALVES = tools-ratchets-tools tools-ratchets-ritz0 tools-ratchets-dup
 tools-ratchets:
-	@$(MAKE) --no-print-directory -j2 --output-sync=target $(TOOLS_RATCHETS_HALVES)
+	@$(MAKE) --no-print-directory -j3 --output-sync=target $(TOOLS_RATCHETS_HALVES)
+
+# The duplicate pins (tools/duplicate_pins.toml, AGAST #6232), ~5 s measured
+# 2026-12-12.  Only tools-unit ran them (test_check_duplicates.py), so a .ritz
+# diff's smoke and `train.sh precheck` passed and the gate failed ~45 min later
+# (train 3: deckard 52>50, http 12>11).  A half of
+# tools-ratchets, so every plan has it and train-precheck inherits it.
+tools-ratchets-dup:
+	@echo "=== Checking the duplicate pins ==="
+	@$(PYTHON) tools/check_duplicates.py --check
 
 tools-ratchets-tools:
 	@echo "=== Running tools/ source-reading ratchets (-n $(RATCHETS_J)) ==="
@@ -237,7 +246,7 @@ suite-count:
 	@$(PYTHON) tools/check_suite_count.py
 
 train-precheck:
-	@$(MAKE) --no-print-directory -k -j3 --output-sync=target $(TOOLS_RATCHETS_HALVES) suite-count
+	@$(MAKE) --no-print-directory -k -j4 --output-sync=target $(TOOLS_RATCHETS_HALVES) suite-count
 
 # ritz1's measurements: modules, sizes, import graph and cycles, where each
 # check runs, long functions.  Printed, never committed (AGAST #3896: a block

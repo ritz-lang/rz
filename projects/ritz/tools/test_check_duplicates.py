@@ -106,3 +106,15 @@ def test_findings_rows_pins_and_counts():
     have = cd.counts(cd.findings(cd.read_tree(cd.REPO)))
     assert cd.breaches(have, cd.load_pins()) == []
     assert cd.main(["--check"]) == 0
+
+    # Wired into the gates: a half of tools-ratchets (so every smoke plan has
+    # it), and train-precheck runs every half.
+    import re
+
+    make = (Path(__file__).resolve().parent.parent / "Makefile").read_text()
+    halves = re.search(r"^TOOLS_RATCHETS_HALVES = (.*)$", make, re.M).group(1).split()
+    assert "tools-ratchets-dup" in halves
+    recipe = re.search(r"^tools-ratchets-dup:\n((?:\t.*\n)+)", make, re.M).group(1)
+    assert "tools/check_duplicates.py --check" in recipe
+    precheck = re.search(r"^train-precheck:\n((?:\t.*\n)+)", make, re.M).group(1)
+    assert "$(TOOLS_RATCHETS_HALVES)" in precheck and "-k" in precheck.split()
