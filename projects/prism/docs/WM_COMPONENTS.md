@@ -248,14 +248,22 @@ agreed":
    user a force-quit, and prism-session ends the process only if the user
    takes it.
 4. **A second close click while the app's prompt shows** offers the
-   force-quit too.
+   force-quit too. An app that dismisses its prompt and stays open asks
+   the host for `cancel-close` (`Effect.Request`); the host acks again, and
+   a second `CloseAcked` makes the WM forget the request, so a later click
+   only asks again.
 5. The WM never kills an app on its own. An app waiting at a prompt has
    acked; it is not hung, however long the user leaves it.
 
 T3 (#5843) builds the runner's side (`src/apphost/run.ritz`) and the WM's
 timer (`src/wm/closing.ritz`); T2's close button sends the `Close`. The ack
 is client op 15, `CloseAck u32 surface`; prismd forwards it to the WM
-connection as server op 16, `CloseAcked`.
+connection as server op 16, `CloseAcked`. T3b (#6318) wires them: `Chrome`
+holds the `Closing` tracker (`handle_chrome`, `chrome_close_acked`,
+`chrome_expire_closes`, offers go out through `ChromeSink.offer_force_quit`),
+`DisplayClient.take_close_acked` hands the WM its acks, and the desktop sends
+the launcher's direct choices to the session as `launch <id>`
+(`session/launches.ritz`).
 
 ## 6. Worked example: the calculator
 

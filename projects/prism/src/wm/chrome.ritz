@@ -25,6 +25,7 @@ import iris.ui.node { Node, Truncate, button, row, text }
 import types.frame { Frame }
 import types.id { SurfaceId }
 import types.rect { Rect }
+import wm.closing { CloseOffer, Closing }
 import wm.layout { Place, SurfaceSink }
 
 # How thick the focus ring is, in pixels: the stroke Iris rings a focused
@@ -48,6 +49,9 @@ pub trait ChromeSink
     fn set_frame(self: @&Self, surface: SurfaceId, frame: Frame)
     # Send `surface`'s client Close.
     fn close(self: @&Self, surface: SurfaceId)
+    # Offer the user a force-quit of `surface`'s client. Nothing ends the
+    # process until the user takes it.
+    fn offer_force_quit(self: @&Self, surface: SurfaceId)
 
 # One window split into its strip and its client.
 pub struct Framed
@@ -117,11 +121,12 @@ impl App<WmMsg> for TitleStrip
 pub struct Chrome
     theme: Theme
     strips: Vec<TitleStrip>
+    closing: Closing            # the close requests awaiting an ack
 
 impl Chrome
     # No windows yet, drawn in `theme`.
     pub fn new(theme: Theme) -> Chrome
-        Chrome { theme: theme, strips: vec_new<TitleStrip>() }
+        Chrome { theme: theme, strips: vec_new<TitleStrip>(), closing: Closing.new() }
 
     # Give `surface` a strip titled `title`; a window that has one is
     # retitled, as a client's SetTitle does.
@@ -138,11 +143,25 @@ impl Chrome
 
     # Drop `surface`'s strip. True when it had one.
     pub fn remove(self: @&Chrome, surface: SurfaceId) -> bool
+        self.closing.gone(surface.raw() as u32)
         match self.index_of(surface)
             Some(i) =>
                 self.strips.remove_at(i)
                 true
             None => false
+
+    # `surface`'s client answered its Close (server op 16, CloseAcked).
+    pub fn close_acked(self: @&Chrome, surface: SurfaceId)
+        self.closing.acked(surface.raw() as u32)
+
+    # The windows whose Close has gone unanswered for CLOSE_ACK_TIMEOUT_MS at
+    # `now_ms`, each reported once: the ones to offer a force-quit.
+    pub fn hung_closes(self: @&Chrome, now_ms: i64) -> Vec<SurfaceId>
+        let raw: Vec<u32> = self.closing.expired(now_ms)
+        var hung: Vec<SurfaceId> = vec_new<SurfaceId>()
+        for i in 0..raw.len()
+            hung.push(SurfaceId.new(raw.get(i) as u64))
+        hung
 
     # How many windows have a strip.
     pub fn count(self: @Chrome) -> i64
@@ -190,13 +209,19 @@ pub fn arrange_chrome<S: SurfaceSink + ChromeSink>(
             None => false
         sink.set_frame(window.surface, chrome.frame_for(is_focused))
 
-# Act on a strip's message: a close sends the window's client Close. A
+# Act on a strip's message at `now_ms`: a close sends the window's client
+# Close and starts the ack clock. A second close on a window that has
+# acked is at its prompt: it offers the force-quit and sends nothing. A
 # window with no strip is gone already, and gets nothing.
-pub fn handle_chrome<S: ChromeSink>(chrome: @&Chrome, msg: WmMsg, sink: @&S)
+pub fn handle_chrome<S: ChromeSink>(chrome: @&Chrome, msg: WmMsg, now_ms: i64, sink: @&S)
     match msg
-        Close(surface) =>
-            match chrome.index_of(surface)
-                Some(i) =>
-                    let _ignored: Effect = chrome.strips[i].update(msg)
-                    sink.close(surface)
-                None => pass
+        Close(surface) => request_close(chrome, surface, now_ms, sink)
+
+fn request_close<S: ChromeSink>(chrome: @&Chrome, surface: SurfaceId, now_ms: i64, sink: @&S)
+    let i: i64 = match chrome.index_of(surface)
+        Some(found) => found
+        None => return
+    let _ignored: Effect = chrome.strips[i].update(WmMsg.Close(surface))
+    match chrome.closing.request(surface.raw() as u32, now_ms)
+        CloseOffer.Nothing => sink.close(surface)
+        CloseOffer.ForceQuit => sink.offer_force_quit(surface)

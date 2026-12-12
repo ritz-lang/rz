@@ -18,6 +18,7 @@ import types.rect { Rect, Size }
 import wm.chrome {
     Chrome, ChromeSink, Framed, TitleStrip, WmMsg, arrange_chrome, framed, handle_chrome,
 }
+import wm.closing { CLOSE_ACK_TIMEOUT_MS }
 import wm.layout { Place, Preset, SurfaceSink, Toplevel, Tree }
 
 const SCREEN_W: u32 = 1280
@@ -30,6 +31,7 @@ enum Call
     HideStrip(u64)
     SetFrame(u64, Frame)
     Close(u64)
+    ForceQuit(u64)
 
 struct Recorder
     calls: Vec<Call>
@@ -54,6 +56,9 @@ impl ChromeSink for Recorder
 
     fn close(self: @&Recorder, surface: SurfaceId)
         self.calls.push(Call.Close(surface.raw()))
+
+    fn offer_force_quit(self: @&Recorder, surface: SurfaceId)
+        self.calls.push(Call.ForceQuit(surface.raw()))
 
 fn screen() -> Rect
     Rect.new(0, 0, SCREEN_W, SCREEN_H)
@@ -291,7 +296,7 @@ fn test_chrome_close_sends_the_window_its_close() -> i32
     chrome.add(SurfaceId.new(7), "Calculator")
     chrome.add(SurfaceId.new(8), "Terminal")
     var sink: Recorder = Recorder.new()
-    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), @&sink)
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 0, @&sink)
     assert sink.calls.len() == 1, "one message"
     match sink.calls.get(0)
         Close(raw) =>
@@ -306,7 +311,7 @@ fn test_chrome_close_sends_the_window_its_close() -> i32
 fn test_chrome_close_of_an_unknown_window_sends_nothing() -> i32
     var chrome: Chrome = Chrome.new(Theme.default())
     var sink: Recorder = Recorder.new()
-    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(9)), @&sink)
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(9)), 0, @&sink)
     assert sink.calls.len() == 0, "no window, no Close"
     0
 
@@ -332,4 +337,83 @@ fn test_chrome_add_again_retitles_the_window() -> i32
         None =>
             assert false, "the window has a strip"
     assert chrome.title(SurfaceId.new(8)).is_none(), "no strip, no title"
+    0
+
+# Offer the force-quit for every Close that went unanswered.
+[[test_helper]]
+fn expire_closes(chrome: @&Chrome, now_ms: i64, sink: @&Recorder)
+    let hung: Vec<SurfaceId> = chrome.hung_closes(now_ms)
+    for i in 0..hung.len()
+        sink.offer_force_quit(hung.get(i))
+
+[[test_helper]]
+fn is_force_quit(call: Call, want: u64) -> bool
+    match call
+        ForceQuit(raw) => raw == want
+        _ => false
+
+[[test]]
+fn test_chrome_silent_client_is_offered_the_force_quit_after_the_timeout() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Calculator")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 100, @&sink)
+    expire_closes(@&chrome, 100 + CLOSE_ACK_TIMEOUT_MS - 1, @&sink)
+    assert sink.calls.len() == 1, "nothing offered before the timeout"
+    expire_closes(@&chrome, 100 + CLOSE_ACK_TIMEOUT_MS, @&sink)
+    assert sink.calls.len() == 2, "the offer"
+    assert is_force_quit(sink.calls.get(1), 7), "for the silent window"
+    expire_closes(@&chrome, 100 + 10 * CLOSE_ACK_TIMEOUT_MS, @&sink)
+    assert sink.calls.len() == 2, "offered once"
+    0
+
+[[test]]
+fn test_chrome_acked_client_is_never_offered_the_force_quit_by_the_clock() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Editor")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 0, @&sink)
+    chrome.close_acked(SurfaceId.new(7))
+    expire_closes(@&chrome, 600000, @&sink)
+    assert sink.calls.len() == 1, "only the Close: a prompt is not a hang"
+    0
+
+[[test]]
+fn test_chrome_second_close_at_a_prompt_offers_the_force_quit_without_a_second_close() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Editor")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 0, @&sink)
+    chrome.close_acked(SurfaceId.new(7))
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 5000, @&sink)
+    assert sink.calls.len() == 2, "a Close, then an offer"
+    assert is_force_quit(sink.calls.get(1), 7), "the force-quit"
+    0
+
+[[test]]
+fn test_chrome_dismissed_prompt_does_not_offer_the_force_quit_on_the_next_close() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Editor")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 0, @&sink)
+    chrome.close_acked(SurfaceId.new(7))
+    chrome.close_acked(SurfaceId.new(7))
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 9000, @&sink)
+    assert sink.calls.len() == 2, "two Closes"
+    match sink.calls.get(1)
+        Close(raw) =>
+            assert raw == 7, "the second click asks again"
+        _ =>
+            assert false, "a Close, not an offer"
+    0
+
+[[test]]
+fn test_chrome_remove_forgets_the_pending_close() -> i32
+    var chrome: Chrome = Chrome.new(Theme.default())
+    chrome.add(SurfaceId.new(7), "Calculator")
+    var sink: Recorder = Recorder.new()
+    handle_chrome(@&chrome, WmMsg.Close(SurfaceId.new(7)), 0, @&sink)
+    let _ = chrome.remove(SurfaceId.new(7))
+    expire_closes(@&chrome, 60000, @&sink)
+    assert sink.calls.len() == 1, "a window that went has nothing to force-quit"
     0
