@@ -132,6 +132,17 @@ def temp_root(expr: rast.Expr) -> Optional[rast.Expr]:
     return expr if isinstance(expr, TEMP_ROOTS) else None
 
 
+# A literal is a temporary too: `@` of one is lent to the call it is passed
+# straight to, and is refused anywhere else (LANGUAGE_SPEC §13).
+LITERAL_TEMPS = (rast.StructLit, rast.ArrayLit)
+
+
+def lent_root(expr: rast.Expr) -> Optional[rast.Expr]:
+    """The temporary an `@expr` argument lends: temp_root's, or the literal
+    `expr` is."""
+    return expr if isinstance(expr, LITERAL_TEMPS) else temp_root(expr)
+
+
 def _render_lent(expr: rast.Expr) -> str:
     """`expr` as written, for naming a lent argument (`@make(5)`, AGAST
     #3215). Names, integers, calls, fields, elements and `@` / `@&` print
@@ -152,6 +163,8 @@ def _render_lent(expr: rast.Expr) -> str:
         return f"{_render_lent(expr.expr)}.{expr.field}"
     if isinstance(expr, rast.Index):
         return f"{_render_lent(expr.expr)}[{_render_lent(expr.index)}]"
+    if isinstance(expr, rast.StructLit):
+        return f"{expr.name} {{ .. }}"
     return ".."
 
 
@@ -11748,7 +11761,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         lends = False
         for arg in expr.args:
             if (isinstance(arg, rast.UnaryOp) and arg.op in self._ADDR_OPS_ALL
-                    and temp_root(arg.operand) is not None):
+                    and lent_root(arg.operand) is not None):
                 arg.lent_arg = True
                 lends = True
         if not lends:
@@ -11772,7 +11785,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for arg in call.args:
             # `@mkp()` of a `*R` call is the place it points at: no temporary.
             if getattr(arg, 'lent_arg', False) and not isinstance(
-                    self._infer_ritz_type(temp_root(arg.operand)), (rast.PtrType, rast.RefType)):
+                    self._infer_ritz_type(lent_root(arg.operand)), (rast.PtrType, rast.RefType)):
                 raise EmitError(ref_rules.lent_temp_escapes(_render_lent(arg)), arg.span)
 
     def _lend_temp_slot(self, call: rast.Expr, val: ir.Value) -> ir.Value:
@@ -12512,15 +12525,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return ptr
             else:
                 # Any other operand is a value: a pointer is its own address,
-                # an array literal's `[N]T` is built in a slot (`f(@[x])`),
-                # and anything else (`@(a + 1)`, `@S { .. }`) has none.
+                # a literal passed straight to a call is lent from a slot
+                # (`f(@[x])`, `f(@S { .. })`), and anything else
+                # (`@(a + 1)`) has none.
+                if isinstance(expr.operand, LITERAL_TEMPS):
+                    if not getattr(expr, 'lent_arg', False):
+                        raise EmitError(ref_rules.ADDR_OF_LIT_TEMP, expr.span)
+                    return self._lend_temp_slot(expr.operand, self._emit_expr(expr.operand))
                 operand = self._emit_expr(expr.operand)
                 if isinstance(operand.type, ir.PointerType):
                     return operand
-                if isinstance(expr.operand, rast.ArrayLit):
-                    slot = self._alloca_in_entry_block(operand.type, "array.lit")
-                    self.builder.store(operand, slot)
-                    return slot
                 raise EmitError(ref_rules.ADDR_OF_VALUE, expr.span)
 
         operand = self._emit_expr(expr.operand)

@@ -142,8 +142,12 @@ MUT_SELF_ON_TEMP = "a method that writes `self` can't take a call's temporary: b
 # argument, where the temporary lives until that call returns.
 ADDR_OF_TEMP = "`@` of a call's temporary outlives it: bind the call to a local first, or pass it straight to a call"
 
-# `@(a + 1)`, `@S { n: 1 }`: a value that is no place, and no call's
-# temporary either (ritz1: "cannot take address").
+# `@S { n: 1 }`, `@[1, 2]`: a literal is a temporary too, lent only to the
+# call it is passed straight to; anywhere else it outlives it.
+ADDR_OF_LIT_TEMP = "`@` of a literal's temporary outlives it: bind the literal to a local first, or pass it straight to a call"
+
+# `@(a + 1)`: a value that is no place, and no temporary either (ritz1:
+# "cannot take address").
 ADDR_OF_VALUE = "cannot take the address of a value with no place: bind it to a local first"
 
 # `@N` of a `const N: i32`: a const scalar is inlined at every use, so it has

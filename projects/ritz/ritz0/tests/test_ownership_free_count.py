@@ -1083,6 +1083,39 @@ pub fn main() -> i32
 """, 22, {}),
 
     # `@&`: the callee's write is what the drop sees (ORDER gets 7).
+    # A struct literal lent to a call drops when the call returns, as a
+    # call's result does: `look` runs before the drop, DROPS after.
+    "lent_lit_fn_arg": (LENT + """\
+fn f() -> i32
+    return look(@Tracked { id: 1 }) * 10 + DROPS
+
+pub fn main() -> i32
+    return f() * 10 + DROPS
+""", 111, {}),
+
+    "lent_lit_method_arg": (METHODS + LENT + """\
+fn f() -> i32
+    var s = Sink { n: 0 }
+    return s.look(@Tracked { id: 2 }) * 10 + DROPS
+
+pub fn main() -> i32
+    return f() * 10 + DROPS
+""", 211, {}),
+
+    # What `set` writes through `@&` is what drops: ORDER sees id 7.
+    "lent_lit_mut_arg": (LENT + """\
+pub fn main() -> i32
+    set(@&Tracked { id: 1 })
+    return ORDER * 10 + DROPS
+""", 71, {}),
+
+    # The inner literal drops as `look` returns, before `both` runs.
+    "lent_lit_nested": (LENT + """\
+pub fn main() -> i32
+    let n = both(@Tracked { id: 1 }, look(@Tracked { id: 2 }))
+    return n * 100 + ORDER
+""", 121, {}),
+
     "lent_temp_mut_arg": (LENT + """\
 pub fn main() -> i32
     set(@&make(1))
@@ -3394,6 +3427,11 @@ pub fn main() -> i32
     let w = Wrap.of(@&make(2))
     return 0
 """, "@&make(2)", 2, 21),
+    # A struct literal lent to a call is as temporary as a call's result.
+    "lent_lit_returned_ref_read": ("""\
+pub fn main() -> i32
+    return id(@Tracked { id: 5 }).id
+""", "@Tracked { .. }", 2, 15),
 }
 
 

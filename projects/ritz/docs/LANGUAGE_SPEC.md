@@ -6245,6 +6245,33 @@ fn main() -> i32
     c.n
 ```
 
+A struct or array literal is a temporary by the same rule: `@` or `@&` of one
+passed straight to a call, `sum(@Point { x: 1, y: 2 })` or `total(@[1, 2, 3])`,
+lends it until that call returns, when it is dropped. Anywhere else it is an
+error: bind the literal to a local first.
+
+```ritz
+struct Point
+    x: i32
+    y: i32
+
+fn sum(p: @Point) -> i32
+    p.x + p.y
+
+fn main() -> i32
+    sum(@Point { x: 1, y: 2 }) - 3
+```
+
+```ritz expect-error="`@` of a literal's temporary outlives it: bind the literal to a local first, or pass it straight to a call"
+struct Point
+    x: i32
+    y: i32
+
+fn main() -> i32
+    let p: @Point = @Point { x: 1, y: 2 }
+    p.x - 1
+```
+
 A call whose result is a reference or pointer (`@T`, `@&T`, `*T`, or a struct,
 tuple or enum holding one) can't take a lent temporary at all: the temporary is
 dropped as the call returns, so the result would point at a dropped value. This
