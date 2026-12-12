@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot Harland under OVMF with NVMe disks only, no virtio-blk (AGAST #1850).
+# Boot Harland under OVMF with NVMe disks only, no virtio-blk.
 #
 # Two QEMU NVMe controllers, in this PCI order:
 #   harland-root  the initramfs (a TAR in a qcow2), block device 0;
@@ -14,14 +14,14 @@
 # splits, each part through a PRP list) and logs
 #   [nvme] <serial> nsid <N>: <sectors> sectors, LBA 1-200 fnv1a=<decimal>, <B>-byte LBAs
 #
-# NVME_LBA_SIZE=4096 (AGAST #4088) gives both controllers 4 KiB logical
+# NVME_LBA_SIZE=4096 gives both controllers 4 KiB logical
 # blocks (QEMU logical_block_size=4096): the driver translates 512-byte
 # sectors to native LBAs and read-modify-writes unaligned writes (goliath's
 # block store writes a one-sector header). It must log "4096-byte LBAs", so this variant
 # cannot pass on a QEMU that ignored the option. It also sets mdts=2 (16 KiB
 # per command), so long transfers split at the controller's limit.
 #
-# It boots three times. The guard boot (AGAST #4883) has no \harland\storage-format
+# It boots three times. The guard boot has no \harland\storage-format
 # option and stops once persistent storage reports: harland-data holds data
 # that is not a goliath image, so kfs must log
 #   kfs: block device 1 holds data that is not a goliath image; not using it
@@ -36,8 +36,8 @@
 #   - the initramfs loaded from harland-root and init's Tier-1 suite reports
 #     ALL TESTS PASSED (the fs layer mounted from NVMe, unchanged);
 #   - persistent storage came up on harland-data: after the boot a slot
-#     header holds "GOLIATHB" (AGAST #1881) naming a "GOLIATHS" image (a boot
-#     saves the boot record and then the /var writes, #4321, so one or both
+#     header holds "GOLIATHB" naming a "GOLIATHS" image (a boot saves the
+#     boot record and then the /var writes, so one or both
 #     slot headers and their images are on the disk);
 #   - the sectors around those writes still hold the pattern: those after the
 #     images up to sector 15, and sector 1 unless the second slot header went
@@ -46,8 +46,7 @@
 #   - the kernel took no exception;
 #   - this ESP has no \harland\net-selftest boot option, so the kernel
 #     skipped the pre-init network self-tests and never probed a NIC
-#     (AGAST #4335: a broken driver on real hardware must not keep init
-#     from starting).
+#     (a broken driver on real hardware must not keep init from starting).
 #
 # The fault boot then formats a fresh copy of the pattern disk with
 # \harland\fault-nvme set: the driver gives up on the first write just
@@ -116,8 +115,8 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -212,7 +211,7 @@ check_storage() {
     local serial="$1"
     # The goliath image on harland-data: every valid slot header and the
     # sectors its image occupies ("ok <sectors>"), or what is wrong. A boot
-    # saves more than once (the boot record, then sync, #4321), so both slot
+    # saves more than once (the boot record, then sync), so both slot
     # headers and both places a save puts a small image are goliath's: sector
     # 2-3 and, ahead of the image in use, 4-5.
     local layout
@@ -298,7 +297,7 @@ check_no_exception "$GUARD" "$SERIAL"
 # This ESP has no \harland\net-selftest marker, so the kernel must skip the
 # pre-init network self-tests and leave the NIC (and its driver probes:
 # netdev_init tries virtio-net, then the ENA path that panicked on EC2
-# Nitro) alone until init is up (AGAST #4335).
+# Nitro) alone until init is up.
 if grep -aqF "[net] Network self-tests skipped" "$SERIAL"; then
     echo "PASS: network self-tests skipped without the boot option"
 else
@@ -318,7 +317,7 @@ else
     rc=1
 fi
 # The NVMe Flush command the block store orders its image and slot header
-# with (AGAST #4835): every namespace's announce issues one.
+# with: every namespace's announce issues one.
 if grep -aqE "\[nvme\] harland-data nsid [0-9]+: .*-byte LBAs, flush ok" "$SERIAL"; then
     echo "PASS: harland-data completed an NVMe Flush"
 else

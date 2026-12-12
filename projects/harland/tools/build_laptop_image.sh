@@ -1,6 +1,5 @@
 #!/bin/bash
-# Build the Harland laptop boot stick (AGAST #5294, for #4870's Acer
-# A315-24PT first boot).
+# Build the Harland laptop boot stick (for the Acer A315-24PT first boot).
 #
 # The image is what `dd` or Etcher writes to a USB stick: a protective MBR,
 # a GPT and one FAT32 EFI System Partition holding BOOTX64.EFI at the
@@ -10,7 +9,7 @@
 # needs no storage driver.
 #
 # It consumes the OS layer projects/indium/tools/build_os.sh stages in
-# out/<compiler>/<profile>/ (AGAST #5062); the same files every boot test
+# out/<compiler>/<profile>/; the same files every boot test
 # boots, so the rehearsal and CI see what Aaron writes.
 #
 # Usage: tools/build_laptop_image.sh [OUT.img] [SIZE_MIB]

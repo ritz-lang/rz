@@ -31,7 +31,7 @@ TREES = ["kernel/src", "boot/src"]
 # Always-0 fns that keep `-> i32`, each with why. The ratchet test fails on
 # one not listed here, and on an entry that is no longer always-0.
 ALLOWED = {
-    # Its shape is #1887's (kernel_main's structure).
+    # Kept for kernel_main's structure.
     "kernel_main": "#1887",
 }
 

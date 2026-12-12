@@ -1,6 +1,6 @@
 #!/bin/bash
-# Boot harland with no serial port and read its framebuffer console (AGAST
-# #4868): the Acer laptop has no UART, so the kernel log, rzsh and the panic
+# Boot harland with no serial port and read its framebuffer console: the Acer
+# laptop has no UART, so the kernel log, rzsh and the panic
 # screen must reach the screen, and a missing COM1 must not hang the boot.
 #
 # QEMU gets `-serial none` (no 16550 at 0x3F8: its ports read 0xFF, as on
@@ -10,8 +10,8 @@
 #
 #   console  init_interactive as /bin/init. The screen must show rzsh's
 #            `rzsh> ` prompt, and then CPU 0 must go idle (HLT=1): rzsh is
-#            blocked in read(0), which before #4868 spun for ever on LSR's
-#            floating data-ready bit, feeding 0xFF into the line discipline.
+#            blocked in read(0), and must not spin on LSR's floating
+#            data-ready bit, feeding 0xFF into the line discipline.
 #            Then it types `ls --color /`: the directories must be drawn in
 #            the palette's bright blue (`01;34`, bold blue), the SGR colours
 #            read back from the screendump. No panic on screen.
@@ -60,7 +60,7 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build

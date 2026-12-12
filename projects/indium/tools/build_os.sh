@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Build the OS layer once for one compiler, into out/<compiler>/<profile>/,
-# and write its MANIFEST (AGAST #5062).
+# and write its MANIFEST.
 #
 #   build_os.sh [COMPILER]
 #
 # The OS layer is the harland kernel ELF, BOOTX64.EFI, HWINV.EFI and the
 # staged initramfs packages (indium, rzsh, prism, harland/system, buddhafinger,
 # ritz/ritz1, ritz-lsp) in out/initramfs (/bin) and out/initramfs-test
-# (/test, the fixtures init's Tier-1 suite spawns; AGAST #5092). It is built
+# (/test, the fixtures init's Tier-1 suite spawns). It is built
 # ONCE per compiler per gate; every boot
 # step then consumes out/<compiler>/<profile>/ read-only and refuses it when
 # the MANIFEST does not name this tree (os_build.py check, sourced through
 # harland/tools/os_out.sh).
 #
 # It also builds projects/dns's host-side `fixture`, the hermetic DNS server
-# the dig boot runs on the host (AGAST #5123), and projects/goliath's CLI,
+# the dig boot runs on the host, and projects/goliath's CLI,
 # which the selfbuild boot reads the guest's /var disk image with.
 #
 # A build with nothing to do prints one summary line and exits 0: the MANIFEST
@@ -28,7 +28,7 @@
 # so an edit is built rather than answered with its commit's image. The
 # builder image has no git, so `rz-builder os` passes it in). Exit 0 built or
 # already up to date; 1 a build failed, or the tree changed while it built;
-# 3 a toolchain binary is missing (rz's EXIT_SETUP, AGAST #1845).
+# 3 a toolchain binary is missing (rz's EXIT_SETUP).
 
 set -u
 
@@ -71,7 +71,7 @@ fi
 # Build the kernel + loader (harland.elf, BOOTX64.EFI, HWINV.EFI) and every
 # package with a Harland [[bin]]. indium_build.py plans the image and
 # builds each package with COMPILER; a package's `[indium] compiler` pin
-# overrides ritz0 (buddhafinger, AGAST #4834).
+# overrides ritz0 (buddhafinger).
 echo "=== Building the OS layer with $COMPILER ==="
 (cd "$ROOT_DIR" && ./rz build harland --compiler "$COMPILER")
 brc=$?
@@ -94,8 +94,7 @@ COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 
 # The dig boot's hermetic DNS server is a host program, not part of the
-# image, but the boot consumes it, so the gate's one build produces it here
-# (AGAST #5123).
+# image, but the boot consumes it, so the gate's one build produces it here.
 (cd "$ROOT_DIR" && ./rz build dns --compiler "$COMPILER") \
     || { echo "FAIL: building the DNS fixture failed"; exit 1; }
 

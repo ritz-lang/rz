@@ -79,7 +79,7 @@ def test_shell_image_packs_the_dev_box_inputs():
         assert want in out, f"Indium image is missing {want}:\n{out}"
     # /bin holds programs only: the link inputs and razm's reference object
     # are /lib's, where a person at the prompt does not mistake one for a
-    # tool or link the kernel's isr_stubs into a program (AGAST #5488).
+    # tool or link the kernel's isr_stubs into a program.
     for name in ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o"):
         assert f":/bin/{name}" not in out, f"{name} is staged in /bin:\n{out}"
     # /src/rz and /share/ritzlib are the src layer, staged by its one owner.

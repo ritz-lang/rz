@@ -10,10 +10,10 @@
 #   ./tools/mkiso.sh --clean      # Remove ISO build files
 #
 # Every Harland [[bin]] the Indium plan ships must build: a missing
-# binary (rzsh, say) fails the build instead of leaving a thinner image
-# (AGAST #1871). RZ_CLI, PKGS_ROOT, KERNEL_ELF and BUILD_DIR may be set in the
-# environment; projects/ritz/tools/test_harland_userland.py uses them to run
-# this script against fake packages.
+# binary (rzsh, say) fails the build instead of leaving a thinner image.
+# RZ_CLI, PKGS_ROOT, KERNEL_ELF and BUILD_DIR may be set in the environment;
+# projects/ritz/tools/test_harland_userland.py uses them to run this script
+# against fake packages.
 
 set -e
 
@@ -101,7 +101,7 @@ mkdir -p "$ISO_DIR/boot/grub"
 # Copy kernel
 cp "$KERNEL_ELF" "$ISO_DIR/boot/harland.elf"
 
-# The initramfs as a multiboot2 module (AGAST #4258): GRUB loads the raw TAR
+# The initramfs as a multiboot2 module: GRUB loads the raw TAR
 # into RAM and the kernel unpacks it from the module tag, so the ISO boots
 # with no virtio-blk disk. initramfs.qcow2 stays for `make run-iso`.
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
@@ -117,7 +117,7 @@ set timeout=0
 set default=0
 
 # Load GOP/VBE drivers so GRUB can honour the kernel's multiboot2
-# framebuffer request (#2143)
+# framebuffer request
 insmod all_video
 
 menuentry "Indium (Harland Kernel)" {

@@ -1,5 +1,5 @@
 #!/bin/bash
-# q35 PS/2 keyboard into rzsh (AGAST #4869).
+# q35 PS/2 keyboard into rzsh.
 #
 # present: the default i8042 (no virtio-keyboard). Once rzsh is up, the QEMU
 # monitor sendkey's "psok" one letter at a time. The serial log must show
@@ -49,8 +49,8 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 

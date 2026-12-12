@@ -1,15 +1,15 @@
 #!/bin/bash
 # Boot an interactive initramfs and drive a scripted rzsh session over its
-# serial console (AGAST #4252): the first interactive Indium prompt.
+# serial console: the first interactive Indium prompt.
 #
 # This uses the same userspace as `make -C projects/indium shell`: every Harland
 # [[bin]] (indium/tools/indium_build.py) with indium's /bin/init, on a virtio-blk disk, and
 # `make shell`'s command line, `-- mode=shell`, in the ESP's harland/cmdline:
 # init reads it at /sys/boot/cmdline and starts rzsh. harland's own
-# BOOTX64.EFI under OVMF. It also carries what a guest build reads at fixed paths
-# (AGAST #5094, #5110): /lib/ritz_start.o, /lib/linker_pie.ld and
-# /share/ritzlib, so the session's `rz build hello` runs the guest's own
-# toolchain. tools/shell_session.py connects COM1 to a unix socket and plays:
+# BOOTX64.EFI under OVMF. It also carries what a guest build reads at fixed paths:
+# /lib/ritz_start.o, /lib/linker_pie.ld and /share/ritzlib, so the session's
+# `rz build hello` runs the guest's own toolchain. tools/shell_session.py
+# connects COM1 to a unix socket and plays:
 #
 #   wait for `rzsh> `, then type
 #     echo hi          -> hi
@@ -20,17 +20,17 @@
 #     relative paths   -> `cat etc/hostname`, `cd etc`, `cd ..`, `cat ./motd`,
 #                         `cat ../etc/hostname` from /bin, `mkdir x; cd x;
 #                         pwd` and more: shell_session.py's PATH_SESSION
-#                         (AGAST #4776; userspace resolves, the kernel takes
-#                         absolute paths only)
+#                         (userspace resolves, the kernel takes absolute
+#                         paths only)
 #     echo after-cat   -> after-cat (the shell survives a child's exit)
-#     rz --version     -> rz 0.1.0 (AGAST #5126)
+#     rz --version     -> rz 0.1.0
 #     rz --help        -> the usage text
 #     cd /test/rz-workspace; rz list
 #                      -> the fixture workspace staged there: "Projects (3):",
 #                         then alpha, beta and hello (rz0's table layout)
 #     rz build hello   -> the guest's ritz1_bootstrap -> rllvm -> rld builds
 #                         projects/hello/build/debug/hello, exit 0
-#     rz run hello     -> Hello, world!, exit 0 (AGAST #5110)
+#     rz run hello     -> Hello, world!, exit 0
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
 #                         exited with code 0, powering off", "[fde] block
 #                         keys wiped before poweroff", in that order, and
@@ -42,10 +42,10 @@
 # wiped before reboot" and then "[reboot] resetting ...", and with
 # -no-reboot QEMU exits by itself with status 0.
 #
-# rzsh is init's child, so its exit wakes init's sys_wait (#1882's
-# per-process table); init's shell mode reports it and returns, and init's own
-# exit is an ACPI power-off (#2755). Before #1882 the kernel took rzsh's exit
-# as init's and "[init] Shell exited" never appeared: that now fails.
+# rzsh is init's child, so its exit wakes init's sys_wait (the per-process
+# table); init's shell mode reports it and returns, and init's own exit is
+# an ACPI power-off. A kernel that takes rzsh's exit as init's never shows
+# "[init] Shell exited", and the test fails.
 #
 # Usage: tools/test_shell_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -92,7 +92,7 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -102,7 +102,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
-# What a guest build reads at fixed image paths (AGAST #5094, #5110): the
+# What a guest build reads at fixed image paths: the
 # Harland runtime shim, the PIE linker script, and ritzlib's sources. `make
 # shell` stages the same three for the same reason.
 SHIM="$ROOT_DIR/projects/ritz/runtime/ritz_start.harland.x86_64.o"

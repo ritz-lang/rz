@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot Harland under OVMF with an xHCI controller and a USB keyboard
-# (QEMU -device qemu-xhci -device usb-kbd), AGAST #4887, docs/USB.md
+# (QEMU -device qemu-xhci -device usb-kbd), docs/USB.md
 # "Tests": the xHCI bring-up boot.
 #
 # The initramfs is on the ESP beside the kernel (as test_esp_initramfs_boot.sh
@@ -9,10 +9,10 @@
 # an MSI-X vector aimed at the BSP); the keyboard then enumerates on events
 # alone: port reset, Enable Slot, Address Device, the device and
 # configuration descriptors, SET_CONFIGURATION. With no boot option a
-# controller with MSI-X never polls (#4891's fallback is for one with no
+# controller with MSI-X never polls (the polling fallback is for one with no
 # working vector), so every step proves an MSI-X interrupt reached the BSP.
 #
-# Two controllers (AGAST #4889, docs/USB.md "Hot-plug"). The first, hc0,
+# Two controllers (docs/USB.md "Hot-plug"). The first, hc0,
 # has two keyboards: usb-kbd at its default high speed, and one with
 # usb_version=1 at full speed (EP0's size read from the device descriptor's
 # first 8 bytes before the rest). The second, hc1, has one keyboard, and the
@@ -33,10 +33,10 @@
 #   - init's Tier-1 suite reports ALL TESTS PASSED;
 #   - the kernel took no exception and did not panic.
 #
-# keyboard (AGAST #4888, docs/USB.md "Data path"): one usb-kbd on q35 with
+# keyboard (docs/USB.md "Data path"): one usb-kbd on q35 with
 # the PS/2 controller off and `-serial none`, so the USB keyboard is the
 # only way in and the framebuffer the only way out. There are two
-# controllers and the keyboard is on the second (AGAST #4889: chungus's
+# controllers and the keyboard is on the second (chungus's
 # keyboard can be on any of its three). init_interactive runs rzsh;
 # tools/fbcon_screen.py reads the screen over QMP and types with send-key
 # once each step's text is on screen. Passes only if:
@@ -48,13 +48,13 @@
 #     interrupt's) and `echo $?` then shows 130;
 #   - Caps Lock (with its LED report) types `echo ABc` as typed;
 #   - a key held 1.2 s repeats (the BSP tick's typematic repeat);
-#   - hot-plug (AGAST #4889): after QMP device_del of the keyboard its keys
+#   - hot-plug: after QMP device_del of the keyboard its keys
 #     are released and its port is detached (endpoints stopped, Disable
 #     Slot completed), and after device_add it is ready again and
 #     `echo back` types;
 #   - no panic or exception on screen.
 #
-# keyboard-msi and keyboard-poll (AGAST #4891, docs/USB.md "Polling
+# keyboard-msi and keyboard-poll (docs/USB.md "Polling
 # fallback"): the keyboard boot with the boot option \harland\usb-no-msix
 # (each controller on plain MSI, as the X99's MSI-only Intel xHCI) or
 # \harland\usb-poll (no vector: the BSP's tick polls each controller).
@@ -64,7 +64,7 @@
 # controller is seen running any other way, `echo hi` types, and Ctrl-C
 # kills `/test/spin` ($? = 130: on the poll, the kill is the tick's).
 #
-# keyboard-hub (AGAST #4890, docs/USB.md "Hubs"): the keyboard boot with
+# keyboard-hub (docs/USB.md "Hubs"): the keyboard boot with
 # the keyboard behind a hub, QEMU's usb-hub (a full-speed hub, 8 ports) on
 # the second controller's root port 1 and usb-kbd on its port 1. Passes
 # only if:
@@ -137,8 +137,8 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # The initramfs ships every Harland [[bin]] by rule
 # (indium/tools/indium_build.py; indium docs/DISTRIBUTION.md section 5).
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -161,9 +161,9 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-# The enumerate boot fails its second controller once (AGAST #4889).
+# The enumerate boot fails its second controller once.
 [ "$MODE" = enumerate ] && : > "$ESP/harland/fault-usb"
-# The fallback boots (AGAST #4891): plain MSI, or the BSP tick's poll.
+# The fallback boots: plain MSI, or the BSP tick's poll.
 [ "$MODE" = keyboard-msi ] && : > "$ESP/harland/usb-no-msix"
 [ "$MODE" = keyboard-poll ] && : > "$ESP/harland/usb-poll"
 
@@ -175,9 +175,8 @@ fi
 
 if [ "$KBD" = 1 ]; then
     # Each --send waits for its text on screen, then types. `/test/spin`
-    # (AGAST #5092: fixtures live in /test) prints one line and computes in
-    # ring 3 until killed; the prompt after its ^C is the one `echo $?` is
-    # typed at.
+    # prints one line and computes in ring 3 until killed; the prompt after
+    # its ^C is the one `echo $?` is typed at.
     # The keyboard-ready line names how its controller is serviced: the
     # line that proves the boot option took. (Each controller's "running"
     # line comes earlier and can scroll by between screenshots.)

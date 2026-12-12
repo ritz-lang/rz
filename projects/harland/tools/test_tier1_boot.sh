@@ -1,42 +1,42 @@
 #!/bin/bash
 # Boot Harland with the indium userspace under OVMF and check init's Tier-1
-# suite (#2132). Every Tier-1 test spawns a child that prints and exits, so
+# suite. Every Tier-1 test spawns a child that prints and exits, so
 # this covers the blocking spawn -> child exit -> parent resume path.
 #
 # Two boots, both with the initramfs on a virtio-blk disk and a modern-only
-# virtio-keyboard-pci (no I/O BAR, AGAST #3438):
+# virtio-keyboard-pci (no I/O BAR):
 #   native  OVMF -> Harland's own BOOTX64.EFI -> kernel.elf. The suite must
 #           report ALL TESTS PASSED. Its virtio-blk is modern-only
-#           (disable-legacy=on, AGAST #3576), so the initramfs is read over
+#           (disable-legacy=on), so the initramfs is read over
 #           the MMIO transport, and offers 1024-entry queues: the driver must
 #           cap the queue at the 256 its rings hold ("queue 256").
 #   grub    OVMF -> standalone GRUB-EFI -> multiboot2 harland.elf. The
-#           kernel takes its framebuffer from the multiboot2 framebuffer tag
-#           (#2143). The display driver must come up and the suite must also
+#           kernel takes its framebuffer from the multiboot2 framebuffer tag.
+#           The display driver must come up and the suite must also
 #           report ALL TESTS PASSED. Its virtio-blk is QEMU's default
 #           transitional device, so the legacy I/O-port path stays covered.
-# Each boot's suite also runs two busy children side by side (#3629): their
+# Each boot's suite also runs two busy children side by side: their
 # progress lines must interleave, which only timer preemption does.
 # Each boot also injects `sendkey a` through the QEMU monitor once the kernel
 # logs "[OK] VirtIO input device"; the key must reach the kernel's input queue
 # ("[virtio-input] event type=1 code=30 value=1") and init's input check.
-# init's exit powers the machine off (#2755): after the verdict QEMU must
+# init's exit powers the machine off: after the verdict QEMU must
 # exit by itself, with status 0, instead of hanging until it is stopped.
 #
 # The native boot's second virtio-blk disk (the persistent store) answers every
-# request 100 ms late. A spin-count poll gave up after ~40 ms of TCG time, and
-# far less on a loaded host (AGAST #4078), so the store must still come up.
+# request 100 ms late, past where a spin-count poll would give up (~40 ms of
+# TCG time, far less on a loaded host), and the store must still come up.
 #
-# The native ESP also carries \harland\klog-dump (AGAST #1885): the kernel
+# The native ESP also carries \harland\klog-dump: the kernel
 # then writes its crash ring buffer to serial just before it starts init. The
 # dump must be exactly the kernel's serial output up to that point, starting
 # at its first banner: every boot message, numbers included, reached the ring.
 #
 # Every boot's RTC is QEMU's host UTC (-rtc base=utc), and the CMOS read must
-# log a Unix time within a few seconds of the host's (wall_clock, AGAST
-# #5172): CLOCK_REALTIME is a real date, not time since boot.
+# log a Unix time within a few seconds of the host's (wall_clock):
+# CLOCK_REALTIME is a real date, not time since boot.
 #
-# Every boot runs in the kernel's boot-test mode (AGAST #1887): the native
+# Every boot runs in the kernel's boot-test mode: the native
 # ESP carries \harland\boot-test and the grub boots pass `boot-test` on the
 # multiboot2 cmdline. The kernel then runs its self-tests before init, one
 # "[boot-test] PASS|FAIL <name>" line each and a "[boot-test] N passed, M
@@ -45,11 +45,11 @@
 # hardware) run no self-tests.
 #
 # The grub boot's second virtio-blk disk is a real, blank qcow2 that a third
-# boot, grub-reboot, boots again (AGAST #1881): the kernel's namespace is
+# boot, grub-reboot, boots again: the kernel's namespace is
 # goliath, restored from that disk's goliath image at boot, and each boot
 # counts itself in /var/boots and saves the image. The first boot must log
 # "boot 1" and the reboot "boot 2": what one boot saved, the next one loaded.
-# indium's tmp_test (AGAST #4957) writes, reads, lists and removes files in
+# indium's tmp_test writes, reads, lists and removes files in
 # the kernel's RAM-only /tmp on every boot, and leaves one there; the reboot
 # must find it gone ("empty after a reboot").
 #
@@ -69,15 +69,15 @@
 #        (tools/accel.sh).
 #        kvm: only the native ESP, and only under KVM. The
 #             host CPU usually has PCID and INVPCID, so this is the run that
-#             exercises the tagged-TLB path (AGAST #4878): it also checks
+#             exercises the tagged-TLB path: it also checks
 #             the mailbox round trip and the owner-side unmap verdicts. It
 #             requires the "sysret" self-test's non-canonical return RIP to
 #             fault in ring 0 ("... CS 8"): only an IRETQ that checks the RIP
-#             (KVM, hardware) takes #4610's syscall_exit_iret fixup, and TCG
-#             never does (AGAST #4612). Two boots of one blank qcow2 storage
-#             disk, kvm and kvm-reboot: boot 1 and boot 2 of its image, and
-#             the second must find /tmp empty of what the first left (AGAST
-#             #4957). Skipped (exit 0, "SKIP (kvm): <why>")
+#             (KVM, hardware) takes the syscall_exit_iret fixup, and TCG
+#             never does. Two boots of one blank qcow2 storage disk, kvm and
+#             kvm-reboot: boot 1 and boot 2 of its image, and the second must
+#             find /tmp empty of what the first left. Skipped (exit 0,
+#             "SKIP (kvm): <why>")
 #             where /dev/kvm is absent, can't be opened read-write, or QEMU's
 #             KVM accelerator fails to start; never part of `all`.
 #        ACCEL=kvm|tcg  the accelerator for native, grub and all (default:
@@ -93,24 +93,24 @@
 #        POWEROFF_WAIT=N seconds QEMU gets to power off after the verdict
 #                       (default 15)
 #        QEMU_MEM=SIZE  guest RAM (default 2G; 512M puts every pmm page under
-#                       the low 1 GiB identity map, AGAST #3530; above 4G each
-#                       boot must also pass high_memory, AGAST #4183)
+#                       the low 1 GiB identity map; above 4G each boot must
+#                       also pass high_memory)
 #        QEMU_SMP=SPEC  QEMU -smp (default 4). The kernel's per-CPU syscall
-#                       stack self-test (AGAST #4192) must see every CPU, so
+#                       stack self-test must see every CPU, so
 #                       `QEMU_SMP=2` runs the acceptance boot at two CPUs.
 #                       Every AP must also answer the mailbox ping round
-#                       trip (AGAST #4879); at 1 CPU the kernel says it has
-#                       no AP to ping. Every AP must also serve the
-#                       owner-side unmap and the kernel-half one (AGAST
-#                       #4880); at 1 CPU the kernel says it has no AP for it.
+#                       trip; at 1 CPU the kernel says it has no AP to ping.
+#                       Every AP must also serve the owner-side unmap and the
+#                       kernel-half one; at 1 CPU the kernel says it has no AP
+#                       for it.
 #        QEMU_CPU=SPEC  QEMU -cpu (default host under KVM, Haswell-v1 under
 #                       TCG). `,+rdseed` and
 #                       `,-rdrand,-rdseed` select the both-present and
-#                       no-entropy paths (AGAST #5596).
+#                       no-entropy paths.
 #        ENTROPY_EXPECT=none|both  require that entropy verdict; unset, a CPU
 #                       with both instructions disabled must report none and
 #                       any other CPU a present source.
-#        COMPILER=NAME  ritz0, ritz1_bootstrap or ritz1 (AGAST #1848): boot
+#        COMPILER=NAME  ritz0, ritz1_bootstrap or ritz1: boot
 #                       out/NAME/<profile>/, built by build_os.sh unless
 #                       SKIP_BUILD=1, and refuse an image any other compiler
 #                       built (the OS MANIFEST names it).
@@ -118,7 +118,7 @@
 # Exit: 0 = pass; 1 = a boot failed (panic, exception, failed suite, no
 #       verdict before the timeout, or a failed build); 2 = bad usage;
 #       3 = a required tool is missing: a SETUP ERROR, not a regression.
-#       3 is rz's and ci_local.py's EXIT_SETUP (AGAST #1845): CI runs this
+#       3 is rz's and ci_local.py's EXIT_SETUP: CI runs this
 #       in main.yml's build-all job, and ci_local must read a host without
 #       QEMU as "not verified here", never as a pass or a regression.
 
@@ -188,7 +188,7 @@ if [ "$MODE" != native ]; then
     [ -d /usr/lib/grub/x86_64-efi ] || setup_error "GRUB x86_64-efi modules not found (grub-efi-amd64-bin)"
 fi
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # os_out.sh resolves KERNEL_ELF, LOADER_EFI and INITRAMFS_BIN (the staged
 # initramfs packages, indium's init.elf among them), builds the image unless
@@ -199,7 +199,7 @@ os_out_build
 
 [ -f "$INITRAMFS_BIN/init.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/init.elf"; exit 1; }
 
-# AGAST #4308: no kernel function may keep data below %rsp. An interrupt or
+# No kernel function may keep data below %rsp. An interrupt or
 # exception on the current stack (IST 0) would clobber it.
 python3 "$HARLAND_DIR/tools/check_no_red_zone.py" "$KERNEL_ELF" || exit 1
 
@@ -213,7 +213,7 @@ WORK="$(mktemp -d)"
 # else $XDG_RUNTIME_DIR, else /tmp; a full or unwritable one is skipped.
 . "$ROOT_DIR/projects/ritz/tools/sock_dir.sh"
 # The QEMU monitor sockets' dir (<name>-mon.sock): a socket path past
-# sun_path's 107 bytes stops QEMU from starting at all (AGAST #4177).  Sized
+# sun_path's 107 bytes stops QEMU from starting at all.  Sized
 # for a boot name of up to 15 bytes (native, grub).
 SOCK_DIR="$(sock_dir rz_tier1_mon. 123456789012345-mon.sock)" || exit 1
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK" "$SOCK_DIR"' EXIT
@@ -269,7 +269,7 @@ boot() {
             send_key "$SOCK_DIR/$name-mon.sock" a 2>/dev/null && key_sent=1
         fi
         # Stamp the host's clock the second the kernel logs the RTC's wall
-        # clock (AGAST #5172): wall_clock compares the guest's epoch with it.
+        # clock: wall_clock compares the guest's epoch with it.
         if [ ! -e "$WORK/$name.rtc-host" ] && grep -aq "\[rtc\] CMOS wall clock" "$serial"; then
             date +%s > "$WORK/$name.rtc-host"
         fi
@@ -278,7 +278,7 @@ boot() {
         kill -0 "$pid" 2>/dev/null || { verdict=1; break; }
     done
     local elapsed=$((SECONDS - start))
-    # init's exit powers the machine off through ACPI (#2755), so after the
+    # init's exit powers the machine off through ACPI, so after the
     # verdict QEMU should exit by itself; give it POWEROFF_WAIT seconds, then
     # stop it. Its exit status is 0 only for a guest power-off (124: timeout
     # stopped it, 143: we did); powered_off checks it.
@@ -355,7 +355,7 @@ PY
 }
 
 # key_received NAME: pass only if the injected key reached the kernel's input
-# queue and init read it back (AGAST #3438).
+# queue and init read it back.
 key_received() {
     local log="$WORK/$1.log" ok=0
     grep -aq "\[OK\] VirtIO input device" "$log" || { echo "FAIL ($1): virtio-keyboard-pci did not come up"; ok=1; }
@@ -369,7 +369,7 @@ key_received() {
 
 # The wall clock may be a few seconds off the host's: QEMU's RTC tracks host
 # UTC (-rtc base=utc), but the host time is stamped by the boot loop's one-
-# second poll after the kernel logs the line (AGAST #5172).
+# second poll after the kernel logs the line.
 RTC_TOLERANCE_S=5
 
 # wall_clock NAME: pass only if the kernel logged the CMOS RTC's Unix time and
@@ -410,7 +410,7 @@ blk_transport() {
 }
 
 # slow_disk NAME: pass only if the persistent store came up on the second
-# virtio-blk disk, whose every request takes 100 ms (AGAST #4078).
+# virtio-blk disk, whose every request takes 100 ms.
 slow_disk() {
     if grep -aq "\[OK\] Persistent storage" "$WORK/$1.log"; then
         echo "PASS ($1): persistent storage came up on a disk with 100 ms request latency"
@@ -423,7 +423,7 @@ slow_disk() {
 
 # ring_holds_boot NAME: pass only if the kernel's ring dump (the
 # \harland\klog-dump boot option) holds its whole serial log up to the dump,
-# byte for byte, from the first banner on (AGAST #1885).
+# byte for byte, from the first banner on.
 ring_holds_boot() {
     python3 - "$WORK/$1.log" "$1" <<'PY'
 import sys
@@ -453,13 +453,11 @@ PY
 }
 
 # The kernel self-tests every boot-test boot must pass (postinit.ritz's
-# boot_self_tests and boot_process_tests). channel-close and
-# channel-debug-print were skipped as page faults until AGAST #1887; the
-# gate now requires both.
+# boot_self_tests and boot_process_tests).
 BOOT_TESTS="cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user isolated-core"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
-# the log (before any ring dump, which repeats it) with 0 failed, no test logged FAIL, and every BOOT_TESTS name
-# logged PASS (AGAST #1887).
+# the log (before any ring dump, which repeats it) with 0 failed, no test
+# logged FAIL, and every BOOT_TESTS name logged PASS.
 boot_tests_passed() {
     python3 - "$WORK/$1.log" "$1" $BOOT_TESTS <<'PY'
 import re, sys
@@ -547,8 +545,8 @@ entropy_source_ok() {
 # print the first one: the 20 boot lines before it and up to 40 after, the
 # register dump or panic message included. A panic before init has no suite
 # output for boot's tail to show, and its message is no EXCEPTION line:
-# printing only an EXCEPTION..CR2 range left a grub-reboot panic as a bare
-# FAIL line (AGAST #4856).
+# printing only an EXCEPTION..CR2 range would leave a panic as a bare FAIL
+# line.
 no_exception() {
     local log="$WORK/$1.log" first
     first="$(grep -anE "EXCEPTION|KERNEL PANIC" "$log" | head -1)"
@@ -565,7 +563,7 @@ no_exception() {
 }
 
 # powered_off NAME: pass only if init exited and QEMU then exited by itself
-# (ACPI S5 power-off) instead of hanging until it was stopped (#2755).
+# (ACPI S5 power-off) instead of hanging until it was stopped.
 powered_off() {
     local log="$WORK/$1.log" qrc
     qrc="$(cat "$WORK/$1.qemu-rc" 2>/dev/null)"
@@ -581,17 +579,17 @@ powered_off() {
 }
 
 # preempted NAME: pass only if the kernel calibrated its LAPIC tick and init's
-# two /test/busy children (Tier-1 `preempt`, #3629) both ran side by side with
+# two /test/busy children (Tier-1 `preempt`) both ran side by side with
 # their progress lines interleaved. Neither child makes a syscall between
 # lines, so without timer preemption the first runs to its end before the
 # second starts: A..A..B..B, exactly two runs.
 #
-# The bar is 6 runs, not 10 (AGAST #4438). The run count is a relative-speed
+# The bar is 6 runs, not 10. The run count is a relative-speed
 # measure: 16 lines alternating gives 16 runs, but a loaded host may give each
 # child two steps per timeslice, pairing the lines ABBAABBA... for 9 runs
-# (#4438's CI failure: 9 runs, preemption healthy). The genuine failure shapes
-# are 2 runs (no preemption) and 4 (#4332's starved child, caught by the
-# ratio below). 6 sits between them: two clear of 4, three below the measured
+# (seen in CI: 9 runs, preemption healthy). The genuine failure shapes are
+# 2 runs (no preemption) and 4 (a starved child, caught by the ratio
+# below). 6 sits between them: two clear of 4, three below the measured
 # CI tail of 9, seven below the 13..16 healthy pair (39 boots, load 2..23).
 # The ratio check is the primary invariant: it measures preemption directly
 # and is scale-invariant under host load.
@@ -618,21 +616,21 @@ if runs < 6:
     print(f"FAIL ({name}): busy children barely interleaved, not preempted each step ({order}, {runs} runs)")
     sys.exit(1)
 # The interleave count is timing-sensitive, so also read the scheduler's own
-# counters (AGAST #4332). A healthy pair preempts on almost every timer tick
+# counters. A healthy pair preempts on almost every timer tick
 # that interrupts ring 3, so the tick:preemption ratio is ~1.1..1.5 whichever
-# compiler built kernel and userland. The bug left one child running alone
-# for hundreds of ticks (911 ticks, 195 preemptions, ratio 4.7) while the fix
-# gives 356/233 (1.5). Measured over 39 boots at load 2..23 (AGAST #4438):
+# compiler built kernel and userland. A starved child runs alone for
+# hundreds of ticks (911 ticks, 195 preemptions, ratio 4.7) where a healthy
+# pair gives 356/233 (1.5). Measured over 39 boots at load 2..23:
 # 1.10..1.23. The ratio is scale-invariant: a loaded host slows the
 # guest and inflates ticks and preemptions together. 3 leaves margin on both
 # sides, and the run count above must pass as well, so neither a lone green
 # boot nor a lucky preemption can wave the regression through.
 # The ticks are the contended ones, those that found two or more processes
-# runnable (proc/sched.ritz, AGAST #4832): the boot's total also counts
-# every tick a Tier-1 program spends alone, waiting on the 100 ms disk say,
-# which no scheduler can preempt on. Counted against all ticks, the ratio
-# grew with the suite (2.96 once #4830's /var test joined it) until a test
-# that changed nothing in the scheduler failed it.
+# runnable (proc/sched.ritz): the boot's total also counts every tick a
+# Tier-1 program spends alone, waiting on the 100 ms disk say, which no
+# scheduler can preempt on. Counted against all ticks, the ratio grows with
+# the suite (2.96 with the /var write test in it), and a test that changes
+# nothing in the scheduler would fail it.
 sched = re.search(r"\[sched\] (\d+) ticks, (\d+) switches, (\d+) preemptions, (\d+) contended ticks", text)
 if not sched:
     print(f"FAIL ({name}): no [sched] tick/preemption counters to check the preempt path")
@@ -656,7 +654,7 @@ mem_mib() {
 
 # high_memory NAME: with more than 4 GiB of guest RAM, pmm must count more
 # than 4 GiB free and the kernel's above-4G self-test must pass: it takes
-# pages from the top of RAM and touches them through the physmap (#4183).
+# pages from the top of RAM and touches them through the physmap.
 high_memory() {
     local log="$WORK/$1.log" free_mb
     free_mb="$(grep -aoE 'Free pages: +[0-9]+ \([0-9]+ MB\)' "$log" | head -1 | sed -E 's/.*\(([0-9]+) MB\)/\1/')"
@@ -673,7 +671,7 @@ high_memory() {
 }
 
 # persisted NAME N: pass only if boot NAME restored the goliath image the
-# boot before saved, so this is boot N of the storage disk (#1881).
+# boot before saved, so this is boot N of the storage disk.
 persisted() {
     local got
     got="$(grep -aoE '\[OK\] Persistent storage \(goliath image: boot [0-9]+' "$WORK/$1.log" | head -1 | grep -oE '[0-9]+$')"
@@ -687,10 +685,10 @@ persisted() {
 }
 
 # image_entries: print the paths of the goliath tree the storage disk holds.
-# The kernel saves only the persistent subtree (/var, #4321), so the tree's
+# The kernel saves only the persistent subtree (/var), so the tree's
 # root is that subtree's contents: no /bin, /etc or any other initramfs file.
 # goliath_disk.py is the one host-side decoder of the disk format (a chain of
-# images since #6090); its exit status is this function's.
+# images); its exit status is this function's.
 image_entries() {
     local raw rc
     raw="$(mktemp)" || return 1
@@ -702,7 +700,7 @@ image_entries() {
 }
 
 # saved_subtree NAME: pass only if the image the boot saved holds the
-# persistent /var subtree and no initramfs content (#4321). Boot 1 wrote
+# persistent /var subtree and no initramfs content. Boot 1 wrote
 # /var/x, so the subtree's keys must be /boots and /x — no /bin.
 saved_subtree() {
     local out
@@ -737,7 +735,7 @@ all_passed() {
 }
 
 # write_empty NAME: pass only if indium's write_empty_test checked /var as
-# well as /tmp (AGAST #4830). Its exit code already fails the suite; this
+# well as /tmp. Its exit code already fails the suite; this
 # stops a boot whose storage disk came up from passing on the /tmp leg alone.
 write_empty() {
     if grep -aq "\[write_empty_test\] PASS: /tmp and /var" "$WORK/$1.log"; then
@@ -749,8 +747,8 @@ write_empty() {
     return 1
 }
 
-# stat_ok NAME: pass only if indium's stat_test checked /var as well as /tmp
-# (AGAST #4832): stat/fstat's size, mtime and mode, and open(O_CREAT)'s
+# stat_ok NAME: pass only if indium's stat_test checked /var as well as
+# /tmp: stat/fstat's size, mtime and mode, and open(O_CREAT)'s
 # mode. Its exit code already fails the suite; this stops a boot whose
 # storage disk came up from passing on the /tmp leg alone.
 stat_ok() {
@@ -776,8 +774,8 @@ fsync_ok() {
     return 1
 }
 
-# dir_ok NAME: pass only if indium's dir_test listed /var as well as /tmp
-# (AGAST #4947): ritzlib.fs dir_open / DirIter over O_DIRECTORY and
+# dir_ok NAME: pass only if indium's dir_test listed /var as well as
+# /tmp: ritzlib.fs dir_open / DirIter over O_DIRECTORY and
 # getdents64. As stat_ok: the /tmp leg alone doesn't pass a boot with storage.
 dir_ok() {
     if grep -aq "\[dir_test\] PASS: /tmp and /var" "$WORK/$1.log"; then
@@ -789,8 +787,8 @@ dir_ok() {
     return 1
 }
 
-# sys_ok NAME: pass only if indium's /test/sys_test reported PASS (AGAST
-# #5096): /sys's proc, klog, cpu, mem and pci (with each device's bound
+# sys_ok NAME: pass only if indium's /test/sys_test reported PASS: /sys's
+# proc, klog, cpu, mem and pci (with each device's bound
 # driver) read through open/stat/getdents64, and the read-only rule refused
 # a write, create, unlink and rename. Its exit code already fails the suite;
 # this names the tree in the boot's own checks, as stat_ok does.
@@ -805,7 +803,7 @@ sys_ok() {
 }
 
 # spread_ok NAME: pass only if indium's /test/spread_test reported PASS
-# (AGAST #5941, harland docs/SMP_USER.md §5): six busy loops spawned at once
+# (harland docs/SMP_USER.md §5): six busy loops spawned at once
 # were homed over every started CPU, and each was killed where it ran.
 spread_ok() {
     local line
@@ -819,11 +817,12 @@ spread_ok() {
     return 1
 }
 
-# tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed (AGAST #4957):
+# tmp_ok NAME [rebooted]: pass only if indium's tmp_test passed:
 # TMPDIR=/tmp, /tmp a 01777 directory, and a file written, read, listed,
-# removed and renamed there (rename: AGAST #4959). With `rebooted` (a second boot of the same storage disk), it
-# must also have found the file the boot before left in /tmp gone: /tmp is
-# RAM, and no save carries it. Its exit code already fails the suite.
+# removed and renamed there. With `rebooted` (a second boot of the same
+# storage disk), it must also have found the file the boot before left in
+# /tmp gone: /tmp is RAM, and no save carries it. Its exit code already
+# fails the suite.
 tmp_ok() {
     local want="[tmp_test] PASS: /tmp write, read, list, remove, rename"
     [ "${2:-}" = rebooted ] && want="$want; empty after a reboot"
@@ -839,7 +838,7 @@ tmp_ok() {
 # net_nodev NAME: pass only if init ran nettools' ping, udp-send and
 # udp-recv and each exited 19 (-Errno.NoDev): a Tier-1 boot runs no ring-2
 # service, so NetAttach answers NoDev and each tool ends before it publishes
-# a request (AGAST #4751, docs/RING2_NET.md "Ring-3 tools"). The kernel must
+# a request (docs/RING2_NET.md "Ring-3 tools"). The kernel must
 # also have declared all three net calls: an undeclared number logs
 # "[syscall] unknown" and answers NoSys, which is not the spec's answer.
 net_nodev() {
@@ -861,7 +860,7 @@ net_nodev() {
     return $rc
 }
 
-# smp_stacks NAME: pass only if the kernel proved (AGAST #4192) that every
+# smp_stacks NAME: pass only if the kernel proved that every
 # CPU -smp starts was inside a ring-3 SYSCALL at once, each on its own per-CPU
 # stack and with its own saved user frame. The self-test runs after
 # ap_boot_all and before init, so it is in every boot's log.
@@ -889,7 +888,7 @@ smp_stacks() {
 }
 
 # mbox_round_trip NAME: pass only if every AP -smp starts answered the BSP's
-# pings over its mailbox from its idle loop (AGAST #4879, docs/SMP_USER.md
+# pings over its mailbox from its idle loop (docs/SMP_USER.md
 # §6): one "[mbox] round trip OK: cpu K answered 64 pings" line per AP, K
 # distinct (the crash-ring dump repeats each line). At one CPU there is no
 # AP, and the kernel must say "[mbox] no APs to ping" instead.
@@ -920,10 +919,10 @@ mbox_round_trip() {
 
 # tlb_owner_unmap NAME: pass only if every AP -smp starts unmapped a page
 # from a space it had loaded, on the BSP's UNMAP request, and saw a
-# kernel-half unmap (AGAST #4880, docs/SMP_USER.md §3, §6): per AP one
+# kernel-half unmap (docs/SMP_USER.md §3, §6): per AP one
 # "[tlb] owner unmap OK: cpu K saw the unmap" and one "[tlb] kernel invlpg
 # OK: cpu K saw the unmap" line, K distinct, and no FAIL. With PCID
-# (AGAST #4878) each AP must also pass "[tlb] lazy reload OK: cpu K saw the
+# each AP must also pass "[tlb] lazy reload OK: cpu K saw the
 # unmap": it keeps tagged entries after it drops the space, and the
 # load-time generation check must drop them before it reads the remapped
 # page (without PCID the drop's CR3 load flushes and it passes too). At one
@@ -962,8 +961,8 @@ tlb_owner_unmap() {
     return 1
 }
 
-# smp_user NAME: pass only if user processes ran pinned to an AP (AGAST
-# #4881, docs/SMP_USER.md §6; the boot carries \harland\smp-user or the
+# smp_user NAME: pass only if user processes ran pinned to an AP
+# (docs/SMP_USER.md §6; the boot carries \harland\smp-user or the
 # `smp-user` word). With APs, one on the BSP and one on the last AP (index
 # NCPUS - 1) each made 100000 forwarded and 100000 local test syscalls at
 # once, every count exact: "[smp-user] concurrent syscalls OK: cpu0 100000
@@ -1042,8 +1041,8 @@ smp_user() {
 }
 
 # sysret_ring0 NAME: pass only if the "sysret" self-test's non-canonical
-# return RIP faulted in ring 0 at syscall_exit_iret (CS 8), the path #4610's
-# fixup covers and TCG never takes (AGAST #4612).
+# return RIP faulted in ring 0 at syscall_exit_iret (CS 8), the path its
+# fixup covers and TCG never takes.
 sysret_ring0() {
     local line
     line="$(grep -a '\[sysret\] SYSRETQ fast path OK' "$WORK/$1.log" | head -1 | tr -d '\r')"
@@ -1070,9 +1069,9 @@ if [ "$MODE" != grub ]; then
 fi
 
 if [ "$MODE" = kvm ]; then
-    # The native ESP under KVM (AGAST #4612): the boot self-tests, with the
+    # The native ESP under KVM: the boot self-tests, with the
     # non-canonical return RIP's fault taken in ring 0 at syscall_exit_iret.
-    # A real storage disk booted twice (AGAST #4957): what boot 1 left in
+    # A real storage disk booted twice: what boot 1 left in
     # /tmp must be gone in boot 2, while its /var survives.
     # -o size=, so the image is the last argument, as the boot tests' qemu-img
     # stubs (projects/ritz/tools/test_ci_*_boot.py) expect: a trailing 64M
@@ -1085,8 +1084,8 @@ if [ "$MODE" = kvm ]; then
         "${KVM_STORAGE[@]}" || rc=1
     boot_tests_passed kvm || rc=1
     wall_clock kvm || rc=1
-    # The host CPU is where PCID/INVPCID can actually be enabled (AGAST
-    # #4878): the owner-side unmap and the kernel-half flush are the proof,
+    # The host CPU is where PCID/INVPCID can actually be enabled: the
+    # owner-side unmap and the kernel-half flush are the proof,
     # and the mailbox round trip is what serves them. They run on every
     # boot; check their verdicts here, where the tagged path is live.
     mbox_round_trip kvm || rc=1
@@ -1158,7 +1157,7 @@ EOF
              -device "virtio-blk-pci,drive=storage")
     boot grub "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     # The framebuffer must come from the multiboot2 tag, not just be absent
-    # and tolerated (#2143).
+    # and tolerated.
     if grep -aq "\[OK\] Display driver" "$WORK/grub.log"; then
         grep -aA1 "\[OK\] Display driver" "$WORK/grub.log" | grep -a "Resolution" | sed 's/^ */      grub framebuffer: /'
     else
