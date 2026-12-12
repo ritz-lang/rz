@@ -13,13 +13,14 @@ import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.ipc { Message, recv }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, Watch, recv }
 import ritzlib.pcm { PcmStream, pcm_open }
 import ritzlib.result { Result }
 import ritzlib.shm { Shm }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 
 import imaging.image { Image }
 import media.clock { Clock }
@@ -40,9 +41,10 @@ const OUTPUT_RATE: i64 = 48000
 const BYTES_PER_SAMPLE: i64 = 2
 const MICROS_PER_MILLI: i64 = 1000
 const POLL_MS: i64 = 1
-# How many 1 ms polls to wait for the server: the connect, the buffer, a
-# frame's callback. Seconds of a loaded host, short enough to fail a stuck boot.
-const RETRIES: i64 = 4000
+# How long to wait for the server: the connect, the buffer, a frame's
+# callback. Seconds of a loaded host, short enough to fail a stuck boot.
+const REPLY_MS: i64 = 4000
+const RETRIES: i64 = REPLY_MS / POLL_MS
 const EXIT_FAILED: i32 = 1
 const EXIT_USAGE: i32 = 2
 
@@ -96,10 +98,16 @@ impl AudioOut for StreamOut
 # The screen: a Prism surface
 # ============================================================================
 
-# The server's next message, waiting up to RETRIES polls. TimedOut when
-# none comes; the channel's errno when it fails.
+# The server's next message, parked on the endpoint for up to REPLY_MS: a
+# poll would sleep whole scheduler ticks, and a frame's callback read a tick
+# late puts it a tick behind its audio. TimedOut when none comes; the
+# channel's or the wait's errno when either fails.
 fn next_message(from: @CapHandle, msg: @&Message) -> Result<ServerMessage, Errno>
-    for _ in 0..RETRIES
+    var watch: Watch = Watch.new()
+    if not watch.add_endpoint(from)
+        unreachable("a new watch has room for an endpoint")
+    let start: Instant = Instant.now()
+    loop
         match recv(from, msg)
             Ok(got) =>
                 match read_server(msg, got.len())
@@ -107,9 +115,17 @@ fn next_message(from: @CapHandle, msg: @&Message) -> Result<ServerMessage, Errno
                     Err(_) => print("vidz: a message that is not a display frame\n")
             Err(e) =>
                 match e
-                    Again => sleep_ms(POLL_MS)
+                    Again => park(@watch, @start)?
                     _ => return Err(e)
-    Err(Errno.TimedOut)
+
+# Park on `watch` until it wakes or REPLY_MS from `start` has passed:
+# TimedOut once it has.
+fn park(watch: @Watch, start: @Instant) -> Result<(), Errno>
+    let left: i64 = REPLY_MS - start.elapsed().as_millis()
+    if left <= 0
+        return Err(Errno.TimedOut)
+    watch.wait(duration_ms(left))?
+    Ok(())
 
 # Send Connect until the granted endpoint answers: init's grant follows the
 # spawn, so the first sends may be refused with Perm.

@@ -21,13 +21,17 @@ seek) come when vidz moves into an Iris window.
 The audio output is the master clock (`media.clock.AvSync`). The player
 keeps 250 ms of audio queued ahead of the play position, reading the audio
 packets as the queue drains, and asks the clock about each video frame in
-turn: it waits while the frame is not due, shows it once it is, and drops it
-once the next frame is due too. The output's first frame is media time 0.
+turn: it decodes the frame while it is not due, shows it once it is, and
+drops it once the next frame is due too. The output's first frame is media
+time 0. A frame is sent as far ahead of its time as the screen has been
+taking to put one up, smoothed and at most half a frame, so it is on screen
+when its audio plays.
 
 | Module | API |
 |---|---|
 | `vidz.player` | `player_open(src, out) -> Result<Player, PlayError>`; `play(@&player, @&screen, @&log) -> Result<Summary, PlayError>`; the traits `AudioOut` (queue, queued, wait, finish; with `media.clock.Clock`), `Screen` (show) and `PlayLog` (shown, dropped) |
 | `vidz.pcm_feed` | `PcmFeed.new(@format)`: 8- or 16-bit PCM at any rate the resampler takes, mono or stereo, to 48 kHz stereo s16 (`push`, `flush`) |
+| `vidz.latency` | `ShowLatency.new(max_lead_us)`: `record(us)` each show's time, `lead_us()` how early to send the next frame |
 | `vidz.frame` | `blit(@image, pixels, stride)` into a surface buffer; `frame_sum(@image)`, the checksum the gate compares |
 
 `src/main.ritz` is the Harland program: the HD Audio `PcmStream` as the
