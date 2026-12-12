@@ -1,0 +1,147 @@
+# The grant line between a user session and prism-session.
+#
+# A session runs in its own job and cannot grant into prismd, so it asks
+# prism-session, which can, for each of its processes' display connections.
+# authd makes the line when the session starts (authd lib/seat.ritz). The
+# session sends Connect for a process it started and Revoke when it is
+# done with it; prism-session answers each Connect with Granted, naming the
+# handle the process's end of the connection landed at in its table, or
+# Refused with the errno. Request ids are the session's own.
+#
+# A message is one op byte and fixed little-endian fields; decode checks
+# each op's exact length before it reads a field.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The ipc message type every grant-line frame travels under ('P' 'G').
+pub const MSG_GRANT: u32 = 0x5047
+
+# A display connection the session asks for one of its processes.
+pub struct GrantRequest
+    id: u32             # the session's name for the connection
+    client: u32         # the pid that gets the connection
+    fullscreen: bool    # a layer surface it creates covers the output
+    wm: bool            # it holds the WM authority
+
+# What crosses the grant line.
+pub enum GrantMessage
+    Connect(GrantRequest)       # session -> prism-session
+    Revoke(u32)                 # session -> prism-session: the request id
+    Granted(u32, u64)           # prism-session -> session: the id, the client's packed handle
+    Refused(u32, u32)           # prism-session -> session: the id, the errno's number
+
+# Why a frame is not a grant-line message.
+pub enum GrantError
+    BufferTooSmall
+    Short               # no op byte
+    BadLength           # the frame is not its op's length
+    UnknownOp           # the first byte is no grant operation
+    BadBool             # a flag byte is neither zero nor one
+
+impl GrantError
+    # A sentence for a log.
+    pub fn describe(self: GrantError) -> StrView
+        match self
+            BufferTooSmall => "the buffer is too small"
+            Short => "no grant message"
+            BadLength => "the frame is not its operation's length"
+            UnknownOp => "no grant message has that operation"
+            BadBool => "a flag byte is neither zero nor one"
+
+# A grant-line op byte.
+enum GrantOp: u8
+    Connect = 1
+    Revoke = 2
+    Granted = 3
+    Refused = 4
+
+impl GrantOp
+    # The whole frame's length: the op byte and its fields.
+    fn frame_len(self: GrantOp) -> i64
+        match self
+            Connect => 11       # id u32, client u32, fullscreen u8, wm u8
+            Revoke => 5         # id u32
+            Granted => 13       # id u32, handle u64
+            Refused => 9        # id u32, errno u32
+
+impl GrantMessage
+    # The message written at the start of `out`: how many bytes.
+    pub fn encode(self: GrantMessage, out: [u8]) -> Result<i64, GrantError>
+        let op: GrantOp = match self
+            Connect(_) => GrantOp.Connect
+            Revoke(_) => GrantOp.Revoke
+            Granted(_, _) => GrantOp.Granted
+            Refused(_, _) => GrantOp.Refused
+        let need: i64 = op.frame_len()
+        if out.len < need
+            return Err(GrantError.BufferTooSmall)
+        out[0] = op as u8
+        match self
+            Connect(r) =>
+                endian_write_u32_le(out, 1, r.id)
+                endian_write_u32_le(out, 5, r.client)
+                out[9] = flag_byte(r.fullscreen)
+                out[10] = flag_byte(r.wm)
+            Revoke(id) => endian_write_u32_le(out, 1, id)
+            Granted(id, handle) =>
+                endian_write_u32_le(out, 1, id)
+                endian_write_u64_le(out, 5, handle)
+            Refused(id, errno) =>
+                endian_write_u32_le(out, 1, id)
+                endian_write_u32_le(out, 5, errno)
+        Ok(need)
+
+    # The message as one MSG_GRANT ipc message in `out`.
+    pub fn put(self: GrantMessage, out: @&Message) -> Result<(), GrantError>
+        let payload: [u8] = @out.payload
+        let n: i64 = self.encode(payload[0..MSG_MAX_PAYLOAD])?
+        out.set_msg_type(MSG_GRANT)
+        out.set_payload_len(n)
+        Ok(())
+
+# The grant-line message `frame` holds, all of it.
+pub fn decode_grant(frame: [u8]) -> Result<GrantMessage, GrantError>
+    if frame.len < 1
+        return Err(GrantError.Short)
+    let op: GrantOp = match GrantOp.from(frame[0])
+        Some(o) => o
+        None => return Err(GrantError.UnknownOp)
+    if frame.len != op.frame_len()
+        return Err(GrantError.BadLength)
+    let id: u32 = endian_read_u32_le(frame, 1)
+    match op
+        Connect =>
+            Ok(GrantMessage.Connect(GrantRequest {
+                id: id,
+                client: endian_read_u32_le(frame, 5),
+                fullscreen: flag(frame[9])?,
+                wm: flag(frame[10])?,
+            }))
+        Revoke => Ok(GrantMessage.Revoke(id))
+        Granted => Ok(GrantMessage.Granted(id, endian_read_u64_le(frame, 5)))
+        Refused => Ok(GrantMessage.Refused(id, endian_read_u32_le(frame, 5)))
+
+# The grant-line message in the first `len` payload bytes of `msg`. A
+# message of another type, or a length outside the payload, is not one.
+pub fn read_grant(msg: @Message, len: i64) -> Result<GrantMessage, GrantError>
+    if msg.msg_type() != MSG_GRANT
+        return Err(GrantError.UnknownOp)
+    if len < 0 or len > MSG_MAX_PAYLOAD
+        return Err(GrantError.BadLength)
+    let payload: [u8] = @msg.payload
+    decode_grant(payload[0..len])
+
+fn flag_byte(b: bool) -> u8
+    if b then 1 else 0
+
+# A flag byte: zero or one, anything else BadBool.
+fn flag(byte: u8) -> Result<bool, GrantError>
+    match byte
+        0 => Ok(false)
+        1 => Ok(true)
+        _ => Err(GrantError.BadBool)

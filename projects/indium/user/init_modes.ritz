@@ -4,16 +4,14 @@
 # init_prism are these modes as their own /bin/init, for the boot images that
 # still install one.
 #
-# image-optional: /bin/prismd /bin/prism-session
-# The split session's display server and session broker; init starts them
-# when the image carries them and falls back to prism_session when either is
-# absent.
+# image-optional: /bin/prismd
+# mode=prismd's display server: init stops when the image lacks it.
 
 import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import ritzlib.boot_progress_sys { boot_progress_set }
 import ritzlib.cap {
-    CapHandle, ChannelPair, channel_create, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_SEND,
-    CAP_RIGHT_RECV,
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    CAP_RIGHT_SEND, CAP_RIGHT_RECV,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -39,10 +37,10 @@ import svc_restart { Restarts, Verdict, restarts_new }
 # process that maps the frame and reads the keyboard, and POWER into the
 # console shell.
 const INIT_POWER_HANDLE: u64 = (1 << 32) | 0
-const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
-const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
+pub const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
+pub const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
 # The root job, every right: the seventh insert (index 6, generation 7).
-const INIT_ROOT_JOB_HANDLE: u64 = (7 << 32) | 6
+pub const INIT_ROOT_JOB_HANDLE: u64 = (7 << 32) | 6
 # CHANNEL, NAMESPACE and RESOLVER, every right: the third, fourth and fifth
 # inserts. init seeds them into svcd, which narrows each to what a
 # service's manifest grants.
@@ -51,6 +49,7 @@ const INIT_NAMESPACE_HANDLE: u64 = (4 << 32) | 3
 const INIT_RESOLVER_HANDLE: u64 = (5 << 32) | 4
 
 const SVCD_PATH: StrView = "/bin/svcd"
+pub const AUTHD_PATH: StrView = "/bin/authd"
 
 # How long prismd gets to map the frame and enter its loop before init
 # starts the terminal. prismd waits up to 500 ms for the display grant
@@ -59,13 +58,8 @@ const SVCD_PATH: StrView = "/bin/svcd"
 # init falls back to the v1 session rather than hang.
 const READY_WAIT_MS: i64 = 700
 const READY_POLL_MS: i64 = 10
-
-# How long prism-session gets to hear prismd's Ready and start the greeter
-# before init counts the split session as up. A broker that exits inside
-# this window never reached the user, and init runs the v1 session instead.
-const BROKER_START_WAIT_MS: i64 = 3000
-# How often init looks at the split session's two processes once it is up.
-const SUPERVISE_POLL_MS: i64 = 100
+# How long mode=prismd's server gets to stop after its client has gone.
+const PRISMD_STOP_WAIT_MS: i64 = 2000
 
 # Seed init's DISPLAY handle into `cmd`'s child at seed index 0.
 fn seed_display(cmd: @&Command) -> Result<(), Errno>
@@ -86,7 +80,7 @@ fn start(path: StrView) -> Result<Child, Errno>
 
 # Give `source` to `pid` with `rights`. False when the kernel refuses; the
 # caller decides whether that ends the boot path.
-fn grant(source: CapHandle, pid: i32, rights: u32, what: StrView) -> bool
+pub fn grant(source: CapHandle, pid: i32, rights: u32, what: StrView) -> bool
     match source.grant(pid as u32, rights)
         Ok(_) => true
         Err(e) =>
@@ -95,7 +89,7 @@ fn grant(source: CapHandle, pid: i32, rights: u32, what: StrView) -> bool
 
 # Stop and reap a child init started but cannot use. A child already reaped
 # makes kill and wait fail, which is what this wants.
-fn stop(child: @&Child)
+pub fn stop(child: @&Child)
     match child.kill()
         Ok(_) => pass
         Err(_) => pass
@@ -105,7 +99,7 @@ fn stop(child: @&Child)
 
 # The child's exit code once it has exited; None while it runs, or when the
 # kernel cannot say.
-fn exit_code(child: @&Child) -> Option<i32>
+pub fn exit_code(child: @&Child) -> Option<i32>
     match child.try_wait()
         Ok(state) => state
         Err(_) => None
@@ -115,7 +109,7 @@ fn exit_code(child: @&Child) -> Option<i32>
 # still running after that window is up. prismd's Ready goes to
 # prism-session on the broker channel, not to init, so this liveness window
 # is init's gate.
-fn wait_ready(server: @&Child) -> bool
+pub fn wait_ready(server: @&Child) -> bool
     match exit_within(server, READY_WAIT_MS)
         Some(code) =>
             print("[init_prism] prismd exited {code} before it was ready\n")
@@ -124,7 +118,7 @@ fn wait_ready(server: @&Child) -> bool
 
 # The child's exit code if it exits within `window_ms`; None when it is
 # still running at the end of the window.
-fn exit_within(child: @&Child, window_ms: i64) -> Option<i32>
+pub fn exit_within(child: @&Child, window_ms: i64) -> Option<i32>
     var waited: i64 = 0
     while waited < window_ms
         match exit_code(child)
@@ -169,22 +163,21 @@ fn start_display_server(path: StrView) -> Result<Child, Errno>
 # one step per service started, and the session ready after the last. A
 # refused call only costs the splash its bar, so it is logged, not fatal.
 const PRISM_SERVICES: i64 = 2
-const PRISM_V2_SERVICES: i64 = 3
 
-struct BootSteps
+pub struct BootSteps
     started: i64
     services: i64
 
 impl BootSteps
-    fn plan(services: i64) -> BootSteps
+    pub fn plan(services: i64) -> BootSteps
         report(0, KERNEL_STEPS + services + 1)
         BootSteps { started: 0, services: services }
 
-    fn service_started(self: @&BootSteps)
+    pub fn service_started(self: @&BootSteps)
         self.started += 1
         report(BootProgress.service_step(self.started), 0)
 
-    fn session_ready(self: @BootSteps)
+    pub fn session_ready(self: @BootSteps)
         report(KERNEL_STEPS + self.services + 1, 0)
 
 fn report(step: i64, total: i64)
@@ -195,7 +188,7 @@ fn report(step: i64, total: i64)
 # Start the name service every mode a user works in needs: without it, each
 # lookup through the process's resolver capability fails. resolvd waits for
 # netd itself and supervises its own restarts, so init does not wait for it.
-fn start_resolvd()
+pub fn start_resolvd()
     match start("/bin/resolvd")
         Ok(_) => print("[init] resolvd started\n")
         Err(e) => print("[init] resolvd did not start (errno {e.code()})\n")
@@ -236,7 +229,7 @@ pub fn shell_mode() -> i32
 # Start the v1 single-process session (prism_session: splash, login,
 # terminal) and wait for it. init keeps the frame's last contents when the
 # session exits; it does not power off.
-fn run_session(steps: @&BootSteps)
+pub fn run_session(steps: @&BootSteps)
     print("\n[init_prism] starting Indium...\n")
     match start_display_server("/bin/prism_session")
         Ok(started) =>
@@ -248,94 +241,11 @@ fn run_session(steps: @&BootSteps)
                 Err(e) => print("[init_prism] lost /bin/prism_session (errno {e.code()})\n")
         Err(e) => print("[init_prism] failed to run /bin/prism_session (errno {e.code()})\n")
 
-# Drop both ends of a channel the split session never handed over. A copy
-# already granted dies with the child it was given to; this releases init's.
-fn drop_pair(pair: @ChannelPair)
+# Drop init's own ends of a channel. The copies it granted or seeded stay
+# with the processes holding them.
+pub fn drop_pair(pair: @ChannelPair)
     let _ = pair.endpoint_a.close()
     let _ = pair.endpoint_b.close()
-
-# Run the v2 split session until it fails or ends: prismd owns the frame
-# and input and outlives every client; prism-session is the spawn authority
-# that runs the greeter and, after a login, the user's terminal, and brings
-# the greeter back when the session ends. init gives each one end of the
-# broker channel between them and keeps neither. Returns when a binary, a
-# grant or a start-up window is missing, or when either process exits;
-# every child started here is stopped, and the channel dropped, by then.
-fn run_split_session(steps: @&BootSteps)
-    let pair: ChannelPair = match channel_create()
-        Ok(p) => p
-        Err(e) =>
-            print("[init_prism] no broker channel for the split session (errno {e.code()})\n")
-            return
-
-    let server_args: [2]StrView = ["/bin/prismd", "--broker"]
-    var server: Fed = match start_fed_args("/bin/prismd", @server_args)
-        Ok(f) => f
-        Err(e) =>
-            print("[init_prism] /bin/prismd did not start (errno {e.code()})\n")
-            drop_pair(@pair)
-            return
-
-    # The input device and the display are found by kind; the broker's end
-    # goes down prismd's stdin (projects/prism/src/prismd/handles).
-    let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
-    let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
-    let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
-    let granted: bool = grant(input, server.child.pid(), CAP_RIGHT_READ, "input") and
-        grant(display, server.child.pid(), CAP_RIGHT_WRITE, "display")
-    let handed: bool = hand_over(pair.endpoint_a, @&server, rights, "prismd's broker channel")
-    if not granted or not handed or not wait_ready(@&server.child)
-        stop(@&server.child)
-        drop_pair(@pair)
-        return
-    steps.service_started()
-
-    var broker: Fed = match start_fed("/bin/prism-session")
-        Ok(f) => f
-        Err(e) =>
-            print("[init_prism] /bin/prism-session did not start (errno {e.code()})\n")
-            stop(@&server.child)
-            drop_pair(@pair)
-            return
-    let what: StrView = "prism-session's broker channel"
-    let broker_handed: bool = hand_over(pair.endpoint_b, @&broker, rights, what)
-    # The children hold the channel now; init keeps no end, so the channel
-    # closes with the last of them.
-    drop_pair(@pair)
-    if not broker_handed
-        stop(@&broker.child)
-        stop(@&server.child)
-        return
-
-    match exit_within(@&broker.child, BROKER_START_WAIT_MS)
-        Some(code) =>
-            print("[init_prism] prism-session exited {code} before the greeter was up\n")
-            stop(@&server.child)
-            return
-        None =>
-            print("[init_prism] the split session is up\n")
-            steps.service_started()
-            steps.session_ready()
-    supervise(@&server.child, @&broker.child)
-
-# Wait until prismd or prism-session exits, then stop the other. Neither
-# exits while the session works: prism-session brings the greeter back
-# after every logout, and prismd serves whichever client it is handed.
-fn supervise(server: @&Child, broker: @&Child)
-    loop
-        match exit_code(broker)
-            Some(code) =>
-                print("[init_prism] prism-session exited {code}\n")
-                stop(server)
-                return
-            None => pass
-        match exit_code(server)
-            Some(code) =>
-                print("[init_prism] prismd exited {code}\n")
-                stop(broker)
-                return
-            None => pass
-        sleep_ms(SUPERVISE_POLL_MS)
 
 # mode=prism (and the laptop stick's mode=prism-session): resolvd, then the
 # v1 Prism desktop, tiled terminals on the wallpaper under the ALT chords. It
@@ -349,18 +259,6 @@ pub fn prism_mode() -> i32
     run_session(@&steps)
     stay_alive()
 
-# mode=prism-v2: resolvd, then the split session, with the v1 desktop as the
-# fallback whenever the split one fails or ends: prismd or prism-session
-# missing from the image, a refused grant, or either process exiting.
-pub fn prism_v2_mode() -> i32
-    var steps: BootSteps = BootSteps.plan(PRISM_V2_SERVICES)
-    start_resolvd()
-    steps.service_started()
-    run_split_session(@&steps)
-    print("[init_prism] the split session failed; running the v1 session\n")
-    run_session(@&steps)
-    stay_alive()
-
 # A grant lands wherever the child's table has room, and a running child
 # may already be adding entries, so init promises no slot. Each prismd and
 # client program starts with a pipe on stdin, and once its endpoint is granted init
@@ -368,19 +266,19 @@ pub fn prism_v2_mode() -> i32
 # Input and display are found by kind at the syscall and need no handover.
 
 # A child started with the pipe init hands its endpoint over on.
-struct Fed
+pub struct Fed
     child: Child
     feed: Fd
 
 # Spawn `path` with no arguments, reading its stdin from a new pipe whose
 # write end init keeps.
-fn start_fed(path: StrView) -> Result<Fed, Errno>
+pub fn start_fed(path: StrView) -> Result<Fed, Errno>
     let args: [1]StrView = [path]
     start_fed_args(path, @args)
 
 # Spawn `path` with `args` (args[0] is the program's name), reading its
 # stdin from a new pipe whose write end init keeps.
-fn start_fed_args(path: StrView, args: Span<StrView>) -> Result<Fed, Errno>
+pub fn start_fed_args(path: StrView, args: Span<StrView>) -> Result<Fed, Errno>
     var p: Pipe = pipe()?
     var cmd: Command = command(path, args)
     cmd.stdin_from(@p.read)
@@ -395,12 +293,12 @@ fn start_fed_args(path: StrView, args: Span<StrView>) -> Result<Fed, Errno>
 # Give `source` to `fed`'s child and send it the handle it landed at. The
 # pipe closes either way, so a child whose grant failed reads EOF, not
 # nothing.
-fn hand_over(source: CapHandle, fed: @&Fed, rights: u32, what: StrView) -> bool
+pub fn hand_over(source: CapHandle, fed: @&Fed, rights: u32, what: StrView) -> bool
     let sent: bool = grant_and_send(source, fed, rights, what)
     let _ = fed.feed.close()
     sent
 
-fn grant_and_send(source: CapHandle, fed: @Fed, rights: u32, what: StrView) -> bool
+pub fn grant_and_send(source: CapHandle, fed: @Fed, rights: u32, what: StrView) -> bool
     let granted: CapHandle = match source.grant(fed.child.pid() as u32, rights)
         Ok(h) => h
         Err(e) =>
@@ -452,8 +350,7 @@ pub fn prismd_mode(client_cmd: RunCommand) -> i32
 
     # init keeps no copy of either end: the channel closes when both
     # processes have let go.
-    let _ = pair.endpoint_a.close()
-    let _ = pair.endpoint_b.close()
+    drop_pair(@pair)
     if not granted
         print("[init_prismd] a capability did not reach its child\n")
         stop(@&client.child)
@@ -464,16 +361,11 @@ pub fn prismd_mode(client_cmd: RunCommand) -> i32
     match client.child.wait()
         Ok(code) => print("[init_prismd] client exited {code}\n")
         Err(e) => print("[init_prismd] lost the client (errno {e.code()})\n")
-    # prismd stops on the client's DISCONNECT, which it reads on its next
-    # 16 ms tick; give it a few before deciding it is stuck.
-    sleep_ms(100)
-    # prismd stops when its client disconnects; if it did not, stop it.
-    match server.child.try_wait()
-        Ok(state) =>
-            match state
-                Some(code) => print("[init_prismd] prismd exited {code}\n")
-                None => stop_server(@&server.child)
-        Err(_) => stop_server(@&server.child)
+    # prismd stops once its client has gone, on its next 16 ms tick; a busy
+    # machine gets PRISMD_STOP_WAIT_MS before init decides it is stuck.
+    match exit_within(@&server.child, PRISMD_STOP_WAIT_MS)
+        Some(code) => print("[init_prismd] prismd exited {code}\n")
+        None => stop_server(@&server.child)
     0
 
 fn stop_server(child: @&Child)
@@ -557,7 +449,23 @@ fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     print("[init] svcd started (pid {child.pid()})\n")
     child.wait()
 
+# authd's command line `args`, holding the capabilities
+# projects/authd/lib/seat.ritz's AUTHD_SEED_* lists first, in that order:
+# the users job, NAMESPACE, CHANNEL, RESOLVER and its end of the login
+# channel. A display's seat seeds its two after these. authd runs in
+# init's job and holds nothing else.
+pub fn authd_command(args: Span<StrView>, users: @Job, login: @CapHandle) -> Result<Command, Errno>
+    var cmd: Command = command(AUTHD_PATH, args)
+    cmd.exact_caps()
+    let users_handle: CapHandle = users.handle()
+    cmd.seed_cap(@users_handle)?
+    for packed in [INIT_NAMESPACE_HANDLE, INIT_CHANNEL_HANDLE, INIT_RESOLVER_HANDLE]
+        let handle: CapHandle = CapHandle.from_packed(packed)
+        cmd.seed_cap(@handle)?
+    cmd.seed_cap(login)?
+    Ok(cmd)
+
 # Sleep, not spin, so the CPU goes idle with the frame on screen.
-fn stay_alive() -> i32
+pub fn stay_alive() -> i32
     while true
         sleep_ms(1000)

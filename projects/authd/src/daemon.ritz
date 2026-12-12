@@ -1,0 +1,198 @@
+# daemon: authd, the service on Harland.
+#
+#     authd [--store DIR] (--prism | --console)
+#
+# init starts it with the capabilities lib/seat.ritz lists, AUTHD_SEED_*.
+# It answers each request on its login channel (lib/serve.ritz); a login
+# starts a session (lib/session_host.ritz). On a display it serves the seat
+# line too: the seat's Hello, and SessionEnded once a session's job has
+# ended. Requests are served one at a time, so a login's Argon2id work and
+# a refusal's delay hold up the next request, never the answer to this one.
+
+import ritzlib.cap { CapHandle, seeded_handle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, Watch, recv, send }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import cryptosec.argon2 { Argon2Params }
+
+import lib.authd { Authd, JobId, authd_new }
+import lib.seat { AUTHD_SEED_CHANNEL, AUTHD_SEED_LOGIN, AUTHD_SEED_NAMESPACE, AUTHD_SEED_RESOLVER }
+import lib.seat { AUTHD_SEED_SEAT_JOB, AUTHD_SEED_SEAT_LINE, AUTHD_SEED_USERS, MSG_AUTHD }
+import lib.seat { SeatMessage, read_seat }
+import lib.serve { serve }
+import lib.session_host { Seat, SessionHost }
+import lib.store { AccountStore }
+
+const DEFAULT_STORE: StrView = "/etc/authd"
+# How often a quiet service looks for sessions that have ended.
+const REAP_POLL_MS: i64 = 100
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+
+# Where the logins come from.
+enum SeatKind
+    Prism
+    Console
+
+# What the command line asks for.
+struct Options
+    store: StrView
+    seat: SeatKind
+
+# The options `args` give; None for anything else.
+fn parse_options(args: Span<StrView>) -> Option<Options>
+    var store: StrView = DEFAULT_STORE
+    var seat: Option<SeatKind> = None
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.eq("--prism")
+            seat = Some(SeatKind.Prism)
+        else if arg.eq("--console")
+            seat = Some(SeatKind.Console)
+        else if arg.eq("--store") and i + 1 < args.len
+            i += 1
+            store = args[i]
+        else
+            return None
+        i += 1
+    match seat
+        Some(s) => Some(Options { store: store, seat: s })
+        None => None
+
+pub fn main(args: Span<StrView>) -> i32
+    let options: Options = match parse_options(args)
+        Some(o) => o
+        None =>
+            eprint("usage: authd [--store DIR] (--prism | --console)\n")
+            return EXIT_USAGE
+    let store: AccountStore = match AccountStore.open(options.store)
+        Ok(s) => s
+        Err(e) =>
+            eprint("authd: {options.store}: {e.describe().as_view()}\n")
+            return EXIT_FAILED
+    let accounts: i64 = store.len()
+    let seat: Option<Seat> = match options.seat
+        Prism =>
+            let line: CapHandle = seeded_handle(AUTHD_SEED_SEAT_LINE)
+            Some(Seat.new(line, seeded_handle(AUTHD_SEED_SEAT_JOB)))
+        Console => None
+    let host = SessionHost.new(
+        Job.from_handle(seeded_handle(AUTHD_SEED_USERS)),
+        seeded_handle(AUTHD_SEED_NAMESPACE),
+        seeded_handle(AUTHD_SEED_CHANNEL),
+        seeded_handle(AUTHD_SEED_RESOLVER),
+        seat,
+    )
+    var authd: Authd<SessionHost> = authd_new<SessionHost>(host, store, Argon2Params.new())
+    print("authd: serving {accounts} accounts\n")
+    serve_forever(@&authd, seeded_handle(AUTHD_SEED_LOGIN))
+
+# Answer requests, the seat and ended sessions until the login channel
+# closes.
+fn serve_forever(authd: @&Authd<SessionHost>, login: CapHandle) -> i32
+    var msg: Message = Message.new(MSG_AUTHD)
+    loop
+        var watch: Watch = Watch.new()
+        watch.add_endpoint(@login)
+        let seat_line: Option<CapHandle> = authd.host().seat_line()
+        match seat_line
+            Some(line) => watch.add_endpoint(@line)
+            None => pass
+        match watch.wait(duration_ms(REAP_POLL_MS))
+            Ok(_) => pass
+            Err(e) =>
+                eprint("authd: wait: {e.message()}\n")
+                return EXIT_FAILED
+        if not serve_logins(authd, @login, @&msg)
+            return EXIT_FAILED
+        serve_seat(authd, @&msg)
+        reap_sessions(authd)
+
+# Answer every request waiting on `login`. False once the channel is gone.
+fn serve_logins(authd: @&Authd<SessionHost>, login: @CapHandle, msg: @&Message) -> bool
+    loop
+        let waiting: Option<Received> = match next_request(login, msg)
+            Ok(w) => w
+            Err(_) => return false
+        let got: Received = match waiting
+            Some(r) => r
+            None => return true
+        let n: i64 = got.len()
+        if msg.msg_type() != MSG_AUTHD or n < 0 or n > MSG_MAX_PAYLOAD
+            continue
+        let payload: [u8] = @msg.payload
+        let reply: Vec<u8> = serve(authd, payload[0..n])
+        payload.secure_zero()
+        answer(login, @reply)
+
+# The next request on `login`, received into `msg`; None when none waits.
+fn next_request(login: @CapHandle, msg: @&Message) -> Result<Option<Received>, Errno>
+    match recv(login, msg)
+        Ok(r) => Ok(Some(r))
+        Err(e) =>
+            match e
+                Again => Ok(None)
+                _ =>
+                    eprint("authd: the login channel: {e.message()}\n")
+                    Err(e)
+
+# Send `reply` on `login`. A reply can carry a recovery code, so both
+# copies of it are wiped once it is sent.
+fn answer(login: @CapHandle, reply: @Vec<u8>)
+    let bytes: [u8] = span_from_vec(reply)
+    defer bytes.secure_zero()
+    if bytes.len > MSG_MAX_PAYLOAD
+        eprint("authd: a reply of {bytes.len} bytes does not fit a message\n")
+        return
+    var out: Message = Message.new(MSG_AUTHD)
+    for i in 0..bytes.len
+        out.payload[i] = bytes[i]
+    out.set_payload_len(bytes.len)
+    let sent: Result<(), Errno> = send(login, @out)
+    let copy: [u8] = @out.payload
+    copy.secure_zero()
+    match sent
+        Ok(_) => pass
+        Err(e) => eprint("authd: a reply was not sent: {e.message()}\n")
+
+# Read the seat line: a Hello names the seat's pid.
+fn serve_seat(authd: @&Authd<SessionHost>, msg: @&Message)
+    let line: CapHandle = match authd.host().seat_line()
+        Some(l) => l
+        None => return
+    loop
+        let got: Received = match recv(@line, msg)
+            Ok(r) => r
+            Err(_) => return
+        match read_seat(msg, got.len())
+            Ok(m) => act_on_seat(authd, m, got.sender())
+            Err(e) => eprint("authd: seat line: {e.describe()}\n")
+
+# Act on `message` from the seat, `sender`: only its Hello means anything.
+fn act_on_seat(authd: @&Authd<SessionHost>, message: SeatMessage, sender: u32)
+    match message
+        Hello =>
+            authd.host().seat_said_hello(sender)
+            print("authd: the seat is pid {sender}\n")
+        SessionStarted(_) => eprint("authd: the seat sent SessionStarted\n")
+        SessionEnded(_) => eprint("authd: the seat sent SessionEnded\n")
+
+# Forget each session whose job has ended, and tell the seat.
+fn reap_sessions(authd: @&Authd<SessionHost>)
+    loop
+        let job: JobId = match authd.host().reap_ended()
+            Some(j) => j
+            None => return
+        authd.end_session(job)
+        print("authd: session job {job.value} ended\n")
+        match authd.host().tell_seat(SeatMessage.SessionEnded(job.value))
+            Ok(_) => pass
+            Err(e) => eprint("authd: the seat missed SessionEnded: {e.message()}\n")

@@ -1,0 +1,154 @@
+# seat: the line between authd and a seat, and what authd and a session
+# are spawned holding.
+#
+# A seat is where people log in: prism-session on a display, or the text
+# console. On a display, init gives authd and prism-session the two ends of
+# a seat line. prism-session says Hello on it once, which tells authd its
+# pid, the only process it grants into. When a login starts a session,
+# authd grants prism-session the session's job (GRANT only, so it can hand
+# display connections to the session's processes) and one end of a new
+# line whose other end the session holds, and says SessionStarted with
+# where both landed. When the session's job has ended it says SessionEnded,
+# and the greeter comes back.
+#
+# A message is one op byte and fixed little-endian fields; decode checks
+# each op's exact length before it reads a field.
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The ipc message type of a request or reply on authd's login channel ('A' 'D').
+pub const MSG_AUTHD: u32 = 0x4144
+# The ipc message type of a seat-line message ('A' 'S').
+pub const MSG_SEAT: u32 = 0x4153
+
+# Where authd finds what init seeds it with (Command.seed_cap order): the
+# `users` job it creates sessions under, a NAMESPACE over the whole tree,
+# the CHANNEL capability it makes lines with, a RESOLVER for sessions, and
+# its login channel. On a display, the seat line and GRANT on the seat's
+# job follow.
+pub const AUTHD_SEED_USERS: u32 = 0
+pub const AUTHD_SEED_NAMESPACE: u32 = 1
+pub const AUTHD_SEED_CHANNEL: u32 = 2
+pub const AUTHD_SEED_RESOLVER: u32 = 3
+pub const AUTHD_SEED_LOGIN: u32 = 4
+pub const AUTHD_SEED_SEAT_LINE: u32 = 5
+pub const AUTHD_SEED_SEAT_JOB: u32 = 6
+
+# Where a session finds what authd seeds it with: its own job, the CHANNEL
+# capability, a RESOLVER, and on a display its line to the seat. The
+# filesystem view's mounts follow; a session never names them, the kernel
+# checks every path against all of them.
+pub const SESSION_SEED_JOB: u32 = 0
+pub const SESSION_SEED_CHANNEL: u32 = 1
+pub const SESSION_SEED_RESOLVER: u32 = 2
+pub const SESSION_SEED_SEAT_LINE: u32 = 3
+
+# The longest seat message, in bytes.
+const SEAT_FRAME_MAX: i64 = 29
+
+# A seat message's op byte.
+enum SeatOp: u8
+    Hello = 1
+    Started = 2
+    Ended = 3
+
+impl SeatOp
+    # The whole frame's length: the op byte and its fields.
+    fn frame_len(self: SeatOp) -> i64
+        match self
+            Hello => 1
+            Started => SEAT_FRAME_MAX   # job u64, session pid u32, job handle u64, line handle u64
+            Ended => 9          # job u64
+
+# A session authd started, as the seat is told of it. The handles are
+# where authd's grants landed in the seat's table.
+pub struct NewSession
+    job: u64            # the session's job id
+    session: u32        # the session process's pid
+    job_handle: u64     # GRANT on the session's job
+    line: u64           # the seat's end of the session's line
+
+# What crosses a seat line.
+pub enum SeatMessage
+    Hello               # seat -> authd: this pid is the seat
+    SessionStarted(NewSession)
+    SessionEnded(u64)   # the job id: everything in it has exited
+
+# Why a frame is not a seat message.
+pub enum SeatError
+    BufferTooSmall      # the caller's buffer cannot hold the message
+    Short               # no op byte
+    BadLength           # the frame is not its op's length
+    UnknownOp           # the first byte is no seat operation
+
+impl SeatError
+    # A sentence for a log.
+    pub fn describe(self: SeatError) -> StrView
+        match self
+            BufferTooSmall => "the buffer is too small"
+            Short => "no seat message"
+            BadLength => "the frame is not its operation's length"
+            UnknownOp => "no seat message has that operation"
+
+impl SeatMessage
+    # The message written at the start of `out`: how many bytes.
+    pub fn encode(self: SeatMessage, out: [u8]) -> Result<i64, SeatError>
+        let op: SeatOp = match self
+            Hello => SeatOp.Hello
+            SessionStarted(_) => SeatOp.Started
+            SessionEnded(_) => SeatOp.Ended
+        let need: i64 = op.frame_len()
+        if out.len < need
+            return Err(SeatError.BufferTooSmall)
+        out[0] = op as u8
+        match self
+            Hello => pass
+            SessionStarted(s) =>
+                endian_write_u64_le(out, 1, s.job)
+                endian_write_u32_le(out, 9, s.session)
+                endian_write_u64_le(out, 13, s.job_handle)
+                endian_write_u64_le(out, 21, s.line)
+            SessionEnded(job) => endian_write_u64_le(out, 1, job)
+        Ok(need)
+
+    # The message as one MSG_SEAT ipc message in `out`.
+    pub fn put(self: SeatMessage, out: @&Message) -> Result<(), SeatError>
+        let payload: [u8] = @out.payload
+        let n: i64 = self.encode(payload[0..MSG_MAX_PAYLOAD])?
+        out.set_msg_type(MSG_SEAT)
+        out.set_payload_len(n)
+        Ok(())
+
+# The seat message in the first `len` payload bytes of `msg`. A message of
+# another type, or a length outside the payload, is not one.
+pub fn read_seat(msg: @Message, len: i64) -> Result<SeatMessage, SeatError>
+    if msg.msg_type() != MSG_SEAT
+        return Err(SeatError.UnknownOp)
+    if len < 0 or len > MSG_MAX_PAYLOAD
+        return Err(SeatError.BadLength)
+    let payload: [u8] = @msg.payload
+    decode_seat(payload[0..len])
+
+# The seat message `frame` holds, all of it.
+pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
+    if frame.len < 1
+        return Err(SeatError.Short)
+    let op: SeatOp = match SeatOp.from(frame[0])
+        Some(o) => o
+        None => return Err(SeatError.UnknownOp)
+    if frame.len != op.frame_len()
+        return Err(SeatError.BadLength)
+    match op
+        Hello => Ok(SeatMessage.Hello)
+        Started => Ok(SeatMessage.SessionStarted(NewSession {
+            job: endian_read_u64_le(frame, 1),
+            session: endian_read_u32_le(frame, 9),
+            job_handle: endian_read_u64_le(frame, 13),
+            line: endian_read_u64_le(frame, 21),
+        }))
+        Ended => Ok(SeatMessage.SessionEnded(endian_read_u64_le(frame, 1)))

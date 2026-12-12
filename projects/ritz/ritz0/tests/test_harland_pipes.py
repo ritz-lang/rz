@@ -451,7 +451,7 @@ def test_pipe_and_spawn_io_match_the_native_numbers():
 def test_spawn_io_record_is_mirrored_field_for_field():
     # The kernel copies the caller's SpawnIo by value (sizeof in
     # uptr_check_read) and the userland ritzlib mirror builds it, so the two
-    # definitions must have the same shape: stdio, the cap count and eight
+    # definitions must have the same shape: stdio, the cap count and sixteen
     # packed handles, the job, the environment's count, the flags, then the
     # environment's pointer.
 
@@ -461,11 +461,11 @@ def test_spawn_io_record_is_mirrored_field_for_field():
         assert re.search(
             r"struct SpawnIo\s*\n\s+stdio: SpawnStdio\s*\n\s+caps: SpawnCaps\s*\n\s+job: u64\s*\n\s+envc: i32\s*\n\s+flags: u32\s*\n\s+envp: u64\s*\n", text), name
         assert re.search(
-            r"struct SpawnCaps\s*\n\s+count: u32\s*\n\s+handles: \[8\]u64\s*\n", text), name
-    assert "SPAWN_CAP_MAX: i32 = 8" in kernel
+            r"struct SpawnCaps\s*\n\s+count: u32\s*\n\s+handles: \[16\]u64\s*\n", text), name
+    assert "SPAWN_CAP_MAX: i32 = 16" in kernel
     # ritzlib's limit lives in ritzlib.cap, beside seeded_handle, and
     # command.ritz checks the seed list against it.
-    assert "SPAWN_SEEDS_MAX: u32 = 8" in (RITZLIB / "cap.ritz").read_text()
+    assert "SPAWN_SEEDS_MAX: u32 = 16" in (RITZLIB / "cap.ritz").read_text()
     assert "self.caps.count >= SPAWN_SEEDS_MAX" in lib
 
 

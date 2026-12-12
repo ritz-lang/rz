@@ -191,6 +191,9 @@ EXIT_SETUP = 3
 
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
+# The account the split session's greeter asks for first (test_prism_boot.sh
+# makes it with authd's adduser).
+LOGIN_NAME = "h a r l a n d ret"
 # Typed while the splash is up (AGAST #5463). No session owns the console
 # yet, so these bytes must be dropped: if they were buffered they would land
 # in the login's password field as `*` in place of the placeholder.

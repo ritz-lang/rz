@@ -92,6 +92,7 @@ class Consts:
     field_border: Rgb
     placeholder: str
     denied: str
+    name_prompt: str
 
 
 def load_consts(art_src: Path = ART_SRC, desk_src: Path = DESK_SRC) -> Consts:
@@ -114,6 +115,7 @@ def load_consts(art_src: Path = ART_SRC, desk_src: Path = DESK_SRC) -> Consts:
         field_border=_const_rgb(art, "FIELD_BORDER"),
         placeholder=_const_text(desk, "PLACEHOLDER"),
         denied=_const_text(desk, "DENIED"),
+        name_prompt=_const_text(desk, "NAME_PROMPT"),
     )
 
 

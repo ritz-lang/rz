@@ -257,14 +257,26 @@ mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 # The splash ships pre-decoded, as the image build writes it.
 python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
+# The account the split session's greeter logs in: harland, password
+# harland, in an authd store at /etc/authd. authd's host adduser makes it;
+# the gate's build-all step builds that tool. prism_session.py types the
+# same name and password.
+LOGIN_NAME=harland
+LOGIN_PASSWORD=harland
+ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
+[ -x "$ADDUSER" ] || { echo "FAIL: $ADDUSER is not built (the authd package's host tools)"; exit 1; }
+mkdir -p "$WORK/authd"
+printf '%s\n' "$LOGIN_PASSWORD" | "$ADDUSER" --store "$WORK/authd" "$LOGIN_NAME" >/dev/null \
+    || { echo "FAIL: adduser could not make the $LOGIN_NAME account"; exit 1; }
 # The image every boot packs: the staged /bin and /test, DOOM's map, the
-# splash and the wallpaper. $1 is the tar to write; the rest are more
-# mkinitramfs arguments.
+# splash, the wallpaper and the account store. $1 is the tar to write; the
+# rest are more mkinitramfs arguments.
 pack_initramfs() {
     local out="$1"
     shift
     python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
         --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        --dir "$WORK/authd:/etc/authd" \
         --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
@@ -689,8 +701,8 @@ run_split_stage() {
     out_m1="$(boot_split)" || m1_rc=1
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
-        for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "TAB " "ECHO " \
-                      "CLEAR " "COLOUR " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "SAMEPID " "RELOGIN " \
+        for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "JOB login 1" "JOB login 2" "TAB " "ECHO " \
+                      "CLEAR " "COLOUR " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2

@@ -77,6 +77,16 @@ import indium_build  # noqa: E402
 
 MAKEFILE = INDIUM / "Makefile"
 INIT = INDIUM / "user" / "init_modes.ritz"
+# mode=prism-v2's split session, which init_modes.ritz's helpers start.
+INIT_SPLIT = INDIUM / "user" / "init_split.ritz"
+
+
+def _init_text() -> str:
+    """init's mode modules: the shared helpers and simple modes, then the
+    split session."""
+    return INIT.read_text() + "\n" + INIT_SPLIT.read_text()
+
+
 BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
 HDA_QEMU = INDIUM.parent / "harland" / "tools" / "hda_qemu.sh"
 FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
@@ -299,7 +309,7 @@ def test_shell_and_prism_boot_one_image():
 def _init_fn(signature: str) -> str:
     """The init_modes.ritz function starting at `signature`, up to the next
     top-level item."""
-    text = INIT.read_text()
+    text = _init_text()
     start = text.index(signature)
     end = text.find("\n# ", start)
     return text[start:end if end != -1 else len(text)]
@@ -338,7 +348,7 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
 @pytest.mark.unit
 def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     source = _prism_v2_mode()
-    module = INIT.read_text()
+    module = _init_text()
     # mode=prism-v2 starts prismd as the broker's display server, then
     # prism-session, and falls back to the v1 session when either is not in
     # the image, fails, or exits.
@@ -373,9 +383,9 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
 
 
 def _split_session() -> str:
-    """init_modes.ritz's run_split_session, from its signature to the next
+    """init_split.ritz's run_split_session, from its signature to the next
     top-level item."""
-    text = INIT.read_text()
+    text = _init_text()
     start = text.index("fn run_split_session(")
     end = text.find("\n# ", start)
     return text[start:end if end != -1 else len(text)]
@@ -388,13 +398,13 @@ def test_init_prism_falls_back_when_the_split_session_fails():
     ends the split session. Each stops the other, and prism_v2_mode runs the
     v1 session, instead of leaving a dead screen or the boot log."""
     source = _split_session()
-    module = INIT.read_text()
+    module = _init_text()
     assert "const BROKER_START_WAIT_MS" in module, module
     window = source.find("exit_within(@&broker.child, BROKER_START_WAIT_MS)")
     assert window != -1, "prism-session's start-up window is watched"
     early = source[window:source.find("the split session is up", window)]
     assert "stop(@&server.child)" in early and "return" in early, early
-    assert "supervise(@&server.child, @&broker.child)" in source, source
+    assert "supervise(@&server.child, @&broker.child, @&authd)" in source, source
     supervise = module[module.index("fn supervise("):]
     supervise = supervise[:supervise.index("\n# ")]
     assert "stop(server)" in supervise and "stop(broker)" in supervise, supervise
@@ -648,7 +658,7 @@ def test_dash_background_jobs_are_read_wherever_the_shell_put_them():
 def test_init_prism_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a
     shipped tool, whose output would land on COM1 or delay the first frame."""
-    module = INIT.read_text()
+    module = _init_text()
     for tool in ("/bin/rz", "/bin/ssh", "/bin/ssh-keygen", "/bin/deckard", "/bin/grab"):
         assert f'"{tool}"' not in module, tool
     for gone in ("print_version", "probe(", '"--version"', '"--help"'):
@@ -665,7 +675,7 @@ def test_the_laptop_sticks_mode_word_still_boots_the_desktop():
     boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism-session")' in boot_mode, boot_mode
     assert "PrismSession" not in boot_mode, "one mode, two words"
-    assert "prism_session_mode" not in INIT.read_text()
+    assert "prism_session_mode" not in _init_text()
 
 
 def _image() -> dict:
@@ -759,7 +769,7 @@ def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
                   '"DENIED logout"', '"SAMEPID "', '"RELOGIN "'):
         assert phase in stage, phase
     assert '"running the v1 session" "$WORK/m1-serial.log"' in stage, stage
-    assert "running the v1 session" in INIT.read_text()
+    assert "running the v1 session" in _init_text()
 
 
 @pytest.mark.unit

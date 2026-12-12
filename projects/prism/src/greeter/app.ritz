@@ -2,12 +2,11 @@
 #
 # On the display channel the greeter is an ordinary fullscreen layer client:
 # prismd configures its size, routes it keys and samples the buffers it
-# commits. On the auth channel it asks prism-session to check a password
-# and, once one is accepted, to begin the session. Then it releases both
-# channels and returns HandedOff, and the process exits: the greeter holds
-# no spawn authority, and prism-session starts the session only after it
-# has reaped the greeter. Both channels are traits, so the host tests drive
-# every path.
+# commits. On authd's login channel it logs in the name and password typed.
+# authd starts the session itself, so once a login is in the greeter
+# releases the login channel and returns HandedOff, and the process exits:
+# it holds no spawn authority. Both channels are traits, so the host tests
+# drive every path.
 
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
@@ -17,7 +16,7 @@ import ritzlib.time { Duration, duration_ms }
 
 import ritzlib.boot_progress { BootProgress }
 import ritzlib.boot_progress_sys { boot_progress_read }
-import greeter.core { Greeter, KeyOutcome, copy_area }
+import greeter.core { Greeter, KeyOutcome, LoginAnswer, copy_area }
 import input.key_event { KeyBytes, key_bytes }
 import session.desk { LoginOutcome, Phase }
 import term.display { Buffer, DisplayEvent, DisplayPort, KeyInput }
@@ -37,33 +36,31 @@ pub const SPLASH_STEPS: i64 = 25
 # a key or a frame callback wakes it.
 pub const IDLE_BACKSTOP_MS: i64 = 1000
 
-# Why the auth channel could not carry a request.
+# Why the login channel could not carry a request.
 pub enum PortError
     Send        # the request did not leave
     Receive     # no answer arrived
-    Closed      # prism-session's end is gone
+    Closed      # authd's end is gone
 
 impl PortError
     # A sentence for the console.
     pub fn describe(self: PortError) -> StrView
         match self
-            Send => "the auth request was not sent"
-            Receive => "prism-session did not answer"
-            Closed => "the auth channel is closed"
+            Send => "the login request was not sent"
+            Receive => "authd did not answer"
+            Closed => "the login channel is closed"
 
-# prism-session's end of the auth channel, as the greeter uses it.
-pub trait SessionPort
-    # Ask whether `password` opens the account: Ok(false) is a refusal.
-    fn authenticate(self: @&Self, password: StrView) -> Result<bool, PortError>
-    # Ask prism-session to begin the session for the accepted account.
-    fn begin_session(self: @&Self) -> Result<(), PortError>
-    # Release the auth channel.
+# authd's login channel, as the greeter uses it.
+pub trait LoginPort
+    # Log `name` in with `password`: what authd answered.
+    fn log_in(self: @&Self, name: StrView, password: StrView) -> Result<LoginAnswer, PortError>
+    # Release the login channel.
     fn close(self: @&Self) -> Result<(), PortError>
 
 # Where the greeter's life has reached.
 pub enum Greeting
     Running
-    HandedOff   # prism-session was told to begin the session: exit
+    HandedOff   # someone logged in and authd starts their session: exit
     Closed      # prismd closed the surface: exit without a session
 
 # The greeter and what its display has not been shown yet.
@@ -106,10 +103,10 @@ impl GreeterApp
             Phase.Login => duration_ms(IDLE_BACKSTOP_MS)
             Phase.Terminal => duration_ms(IDLE_BACKSTOP_MS)
 
-# One key from prismd. Only a press types; Enter at the login asks
-# prism-session about the password and acts on its answer.
-fn greet_key<S: SessionPort>(
-    app: @&GreeterApp, session: @&S, input: KeyInput
+# One key from prismd. Only a press types; Enter at the password asks
+# authd to log the name in and acts on its answer.
+fn greet_key<S: LoginPort>(
+    app: @&GreeterApp, port: @&S, input: KeyInput
 ) -> Result<Greeting, PortError>
     if not input.pressed or input.repeat
         return Ok(Greeting.Running)
@@ -119,40 +116,38 @@ fn greet_key<S: SessionPort>(
             KeyOutcome.Ignored => pass
             KeyOutcome.Redraw => pass
             KeyOutcome.Submit =>
-                match check(app, session)?
+                match check(app, port)?
                     Greeting.Running => pass
                     Greeting.HandedOff => return Ok(Greeting.HandedOff)
                     Greeting.Closed => return Ok(Greeting.Closed)
     Ok(Greeting.Running)
 
-# Ask prism-session about the typed password. A refusal stays on the form
-# with the refusal showing; an acceptance begins the session and releases
-# the channel. The password is wiped on every path, a failed channel
-# included.
-fn check<S: SessionPort>(app: @&GreeterApp, session: @&S) -> Result<Greeting, PortError>
-    let accepted: bool = match session.authenticate(app.greeter.password())
-        Ok(answer) => answer
+# Ask authd to log in the typed name with the typed password. A refusal
+# stays on the form with the refusal showing; a login releases the channel.
+# The password is wiped on every path, a failed channel included.
+fn check<S: LoginPort>(app: @&GreeterApp, port: @&S) -> Result<Greeting, PortError>
+    let answer: LoginAnswer = match port.log_in(app.greeter.name(), app.greeter.password())
+        Ok(a) => a
         Err(e) =>
-            let _ = app.greeter.answer(false)
+            let _ = app.greeter.answer(LoginAnswer.Unavailable)
             return Err(e)
-    match app.greeter.answer(accepted)
+    match app.greeter.answer(answer)
         LoginOutcome.Opened =>
-            session.begin_session()?
-            session.close()?
+            port.close()?
             Ok(Greeting.HandedOff)
         LoginOutcome.Denied => Ok(Greeting.Running)
         LoginOutcome.Ignored => Ok(Greeting.Running)
 
 # Apply one event from prismd.
-fn greet_event<D: DisplayPort, S: SessionPort>(
-    app: @&GreeterApp, display: @&D, session: @&S, event: DisplayEvent
+fn greet_event<D: DisplayPort, S: LoginPort>(
+    app: @&GreeterApp, display: @&D, port: @&S, event: DisplayEvent
 ) -> Result<Greeting, PortError>
     match event
         DisplayEvent.Configure(c) =>
             app.greeter.configure(c.width as i64, c.height as i64)
             display.ack_configure(c.serial)
             Ok(Greeting.Running)
-        DisplayEvent.Key(k) => greet_key(app, session, k)
+        DisplayEvent.Key(k) => greet_key(app, port, k)
         DisplayEvent.Close => Ok(Greeting.Closed)
         DisplayEvent.Focus(_) => Ok(Greeting.Running)
         DisplayEvent.FrameCallback(_) => Ok(Greeting.Running)
@@ -196,13 +191,13 @@ pub fn greet_frame<D: DisplayPort>(app: @&GreeterApp, display: @&D) -> bool
         Err(_) => false
 
 # One turn: apply every pending event, then commit what changed.
-pub fn greet_step<D: DisplayPort, S: SessionPort>(
-    app: @&GreeterApp, display: @&D, session: @&S
+pub fn greet_step<D: DisplayPort, S: LoginPort>(
+    app: @&GreeterApp, display: @&D, port: @&S
 ) -> Result<Greeting, PortError>
     loop
         match display.poll()
             Some(event) =>
-                match greet_event(app, display, session, event)?
+                match greet_event(app, display, port, event)?
                     Greeting.Running => pass
                     Greeting.HandedOff => return Ok(Greeting.HandedOff)
                     Greeting.Closed => return Ok(Greeting.Closed)
@@ -220,14 +215,14 @@ fn current_progress() -> BootProgress
 # Run the greeter on a surface already created at the configured size:
 # the splash while the boot progresses, then the login, until it hands off or
 # prismd closes the surface. Between turns it parks on the display.
-pub fn greet<D: DisplayPort, S: SessionPort>(
-    app: @&GreeterApp, display: @&D, session: @&S
+pub fn greet<D: DisplayPort, S: LoginPort>(
+    app: @&GreeterApp, display: @&D, port: @&S
 ) -> Result<Greeting, PortError>
     display.set_title("prism-greeter")
     let shown: Instant = Instant.now()
     loop
         app.splash_at(current_progress(), shown.elapsed().as_millis())
-        match greet_step(app, display, session)?
+        match greet_step(app, display, port)?
             Greeting.Running => display.wait(app.idle_timeout())
             Greeting.HandedOff => return Ok(Greeting.HandedOff)
             Greeting.Closed => return Ok(Greeting.Closed)

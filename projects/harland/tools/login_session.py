@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Drive the console login (init's mode=login) over a guest's serial console.
+
+    login_session.py LOG TIMEOUT -- QEMU_ARGV...
+
+QEMU's first serial port is connected to a unix socket this listens on, as
+shell_session.py does (its Console types a byte at a time). The session:
+
+  1. `login: ` appears: init started authd and /bin/login.
+  2. harland with a wrong password: `Login incorrect`, no sooner than
+     authd's refusal delay (REJECT_DELAY_MS, 1 s) after Enter, and the
+     prompt comes back.
+  3. harland / harland: login reports `login: session job J started`, the
+     session `session: job J console`, and rzsh prompts.
+  4. `pid`: the shell is the pid the session started
+     (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
+     session's filesystem view has no /sys.
+  5. `exit`: authd reports `authd: session job J ended`, and `login: `
+     comes back.
+
+Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
+started.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from shell_session import Console, PROMPT
+
+LOGIN_PROMPT = b"login: "
+PASSWORD_PROMPT = b"password: "
+REFUSAL = b"Login incorrect"
+# authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
+REJECT_DELAY = 1.0
+STARTED = re.compile(rb"login: session job (\d+) started")
+SESSION = re.compile(rb"session: job (\d+) console")
+SHELL = re.compile(rb"session: shell is pid (\d+)")
+PID = re.compile(rb"PID: (\d+)")
+USER = "harland"
+PASSWORD = "harland"
+
+
+def _tail(out: bytes | None) -> str:
+    return (out or b"")[-300:].decode(errors="replace")
+
+
+class Session:
+    def __init__(self, con: Console, timeout: float):
+        self.con = con
+        self.timeout = timeout
+        self.failed = 0
+
+    def check(self, cond: bool, what: str, got: bytes | None = None) -> bool:
+        if cond:
+            print(f"PASS: {what}")
+        else:
+            print(f"FAIL: {what}; got {_tail(got)!r}")
+            self.failed += 1
+        return cond
+
+    def expect(self, marker: bytes) -> bytes | None:
+        return self.con.expect(marker, self.timeout)
+
+    def answer(self, name: str, password: str) -> float | None:
+        """Type name and password at the prompts; the time the password's
+        Enter went out, or None when a prompt did not come."""
+        self.con.type_line(name)
+        if self.expect(PASSWORD_PROMPT) is None:
+            return None
+        self.con.type_bytes(password.encode())
+        self.con.type_bytes(b"\r")
+        return time.monotonic()
+
+    def run(self) -> int:
+        out = self.expect(LOGIN_PROMPT)
+        if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
+            return 1
+
+        sent = self.answer(USER, "wrong-password")
+        if not self.check(sent is not None, "login asks for the password", self.con.buf):
+            return 1
+        out = self.expect(REFUSAL)
+        took = time.monotonic() - sent
+        if not self.check(out is not None, "a wrong password: `Login incorrect`", self.con.buf):
+            return 1
+        self.check(took >= REJECT_DELAY,
+                   f"the refusal came {took:.2f} s after Enter, no sooner than authd's "
+                   f"{REJECT_DELAY:.0f} s delay")
+        self.check(b"wrong-password" not in out, "the password is not echoed", out)
+        out = self.expect(LOGIN_PROMPT)
+        if not self.check(out is not None, "the prompt comes back after a refusal", self.con.buf):
+            return 1
+
+        if not self.check(self.answer(USER, PASSWORD) is not None,
+                          "login asks for the password again", self.con.buf):
+            return 1
+        out = self.expect(PROMPT)
+        if not self.check(out is not None, f"{USER}/{PASSWORD} logs in to an rzsh prompt",
+                          self.con.buf):
+            return 1
+        started = STARTED.search(out)
+        session = SESSION.search(out)
+        shell = SHELL.search(out)
+        self.check(started is not None, "login reports `login: session job J started`", out)
+        self.check(session is not None, "the session reports `session: job J console`", out)
+        job = started.group(1) if started else None
+        if session is not None and job is not None:
+            self.check(session.group(1) == job,
+                       f"the session runs in the job login reported ({job.decode()})", out)
+
+        self.con.type_line("pid")
+        out = self.expect(PROMPT)
+        pid = PID.search(out or b"")
+        if self.check(pid is not None, "`pid` names the shell's pid", out):
+            self.check(shell is not None and shell.group(1) == pid.group(1),
+                       "the shell is the session's child (`session: shell is pid P`)", out)
+            cat = f"cat /sys/proc/{pid.group(1).decode()}/job"
+            self.con.type_line(cat)
+            out = self.expect(PROMPT)
+            self.check(out is not None and b"Operation not permitted" in out,
+                       f"`{cat}`: refused, the session's view has no /sys", out)
+
+        self.con.type_line("exit")
+        ended = f"authd: session job {job.decode() if job else '?'} ended".encode()
+        out = self.expect(ended)
+        self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
+        out = self.expect(LOGIN_PROMPT)
+        self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
+        return 1 if self.failed else 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 4 or argv[2] != "--":
+        print("usage: login_session.py LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
+        return 2
+    log_path, timeout, qemu = argv[0], float(argv[1]), argv[3:]
+    # Under /tmp, as shell_session.py: sun_path holds 107 bytes.
+    sock_dir = tempfile.mkdtemp(prefix="rz_login_", dir=os.environ.get("SOCK_DIR", "/tmp"))
+    sock_path = os.path.join(sock_dir, "con.sock")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock_path)
+    srv.listen(1)
+    srv.settimeout(30)
+    qemu += ["-chardev", f"socket,id=con,path={sock_path}",
+             "-serial", "none",
+             "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
+    try:
+        proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError as e:
+        print(f"SETUP ERROR: could not start QEMU: {e}", file=sys.stderr)
+        return 3
+    try:
+        try:
+            conn, _ = srv.accept()
+        except TimeoutError:
+            err = proc.stderr.read().decode(errors="replace") if proc.poll() is not None else ""
+            print(f"FAIL: QEMU never connected its serial port {err.strip()}")
+            return 1
+        with open(log_path, "wb") as log:
+            return Session(Console(conn, log), timeout).run()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        srv.close()
+        try:
+            os.unlink(sock_path)
+            os.rmdir(sock_dir)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

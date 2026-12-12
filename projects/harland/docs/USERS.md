@@ -171,6 +171,18 @@ session process.
 On the text console, init runs a `login` program in place of rzsh, and it
 uses the same flow.
 
+On a display, the seat is prism-session (`authd/lib/seat.ritz`). init
+gives authd and prism-session the two ends of a seat line, and authd GRANT
+on prism-session's job. With each session it starts, authd grants
+prism-session GRANT on the session's job and one end of a grant line whose
+other end the session holds; the session asks there for each of its
+processes' display connections, and prism-session makes one only for a pid
+the kernel says is in that job. prism-session passes prismd GRANT on the
+job too, for the surface buffers prismd hands those processes. Every capability a session or the seat
+holds for it is a copy of one authd keeps, and revoke cascades, so authd
+revokes them all once the job has ended and tells the seat, which shows the
+greeter again.
+
 ### Kernel prerequisites
 
 These close today's ambient holes, and the model doesn't hold without them:
@@ -196,8 +208,9 @@ path (`..` folded, links followed) against the caller's NAMESPACE entries,
 and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
-authd's `session_view` (`authd/lib/view.ritz`) makes the five mounts a
-session is spawned with, exact-caps.
+authd's `session_view` (`authd/lib/view.ritz`) makes the seven mounts a
+session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
+read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 

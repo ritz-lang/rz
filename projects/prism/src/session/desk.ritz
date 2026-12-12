@@ -20,7 +20,7 @@
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.span { Span }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.term_palette { TERM_CURSOR, TERM_FOREGROUND }
 
@@ -69,6 +69,11 @@ const PROGRESS_FULL: i64 = 10000
 # What the empty field says, dimmed, and what it says after a wrong password.
 pub const PLACEHOLDER: StrView = "password for harland"
 pub const DENIED: StrView = "denied, try again"
+# What the greeter's field asks first, and what it says when authd refuses
+# to try a password, or cannot start the session.
+pub const NAME_PROMPT: StrView = "name"
+pub const THROTTLED: StrView = "too many tries, wait a minute"
+pub const UNAVAILABLE: StrView = "cannot log in now"
 # The terminal sequences the field is written with: the placeholder's dim
 # grey, the refusal's bright red, the plain pen, and the cursor hidden and shown.
 const PEN_DIM: StrView = "\e[90m"
@@ -92,6 +97,11 @@ pub enum Phase
     Splash
     Login
     Terminal
+
+# How the login field shows what is typed.
+pub enum Echo
+    Shown       # as typed: a name
+    Masked      # as `*`: a password
 
 # What `enter` did at the login. The terminal has no line of its own: the
 # shell on the pty owns it.
@@ -158,6 +168,8 @@ pub struct Session
     progress: i64           # the bar's filled share, out of PROGRESS_FULL
     bar_stale: bool         # the bar must be painted again
     field_note: bool        # the field shows the placeholder or the refusal, not stars
+    prompt: String          # what the empty field says, dimmed
+    echo: Echo
 
 impl Session
     # A session for a width-by-height screen drawn with `faces`, showing the
@@ -209,7 +221,9 @@ impl Session
             scenery: scenery,
             progress: 0,
             bar_stale: false,
-            field_note: true
+            field_note: true,
+            prompt: string_from(PLACEHOLDER),
+            echo: Echo.Masked,
         }
         s.reflow()
         s
@@ -424,9 +438,9 @@ impl Session
             Login => self.login_byte(b)
             Terminal => self.cells.scroll(ScrollKey.Bottom)
 
-    # A password byte: backspace rubs out the last one, and each other
-    # visible byte is masked with a `*` in the field. The first one replaces
-    # the placeholder or the refusal.
+    # A byte typed at the login: backspace rubs out the last one, and each
+    # other visible byte is shown, or masked with a `*` while a password is
+    # asked for. The first one replaces the placeholder or the refusal.
     fn login_byte(self: @&Session, b: u8)
         if b == KEY_BS or b == KEY_DEL
             if self.pass.pop()
@@ -441,7 +455,9 @@ impl Session
             self.cells.write(CURSOR_SHOW)
             self.field_note = false
         self.pass.push(b)
-        self.cells.write_byte('*')
+        match self.echo
+            Shown => self.cells.write_byte(b)
+            Masked => self.cells.write_byte('*')
 
     # A byte that may be part of a scroll sequence. A complete one moves the
     # viewport; a run that is no sequence is dropped. The shell still gets
@@ -475,6 +491,28 @@ impl Session
             Login => self.pass.view()
             Splash => ""
             Terminal => ""
+
+    # Ask for something else at the login: `prompt` in the empty field,
+    # dimmed until the first key, and what is typed shown as `echo` says.
+    # What was typed is wiped. Nothing off the login.
+    pub fn ask(self: @&Session, prompt: StrView, echo: Echo)
+        if self.phase != Phase.Login
+            return
+        self.pass.wipe()
+        self.prompt = string_from(prompt)
+        self.echo = echo
+        self.show_note(prompt, PEN_DIM)
+
+    # Say `why` a login was refused, in red in the empty field, and ask
+    # again for `prompt` as `ask` would: the next key replaces the refusal.
+    # Nothing off the login.
+    pub fn refuse(self: @&Session, why: StrView, prompt: StrView, echo: Echo)
+        if self.phase != Phase.Login
+            return
+        self.pass.wipe()
+        self.prompt = string_from(prompt)
+        self.echo = echo
+        self.show_note(why, PEN_RED)
 
     # Open the terminal when the typed password was `accepted`, else show the
     # refusal in an empty field. The password is wiped either way.
@@ -529,13 +567,22 @@ impl Session
                     self.start_guest()
                 rest = rest.skip(1)
 
-    # The empty field: the dim placeholder, or the refusal in red, with the
+    # The empty field: the dim prompt, or the refusal in red, with the
     # cursor hidden until the first key.
     fn layout_login(self: @&Session, denied: bool)
+        if denied
+            self.show_note(DENIED, PEN_RED)
+        else
+            let prompt: String = self.prompt.clone()
+            self.show_note(prompt.as_view(), PEN_DIM)
+
+    # `note` alone in the field, in `pen`, the cursor hidden until the first
+    # key replaces it.
+    fn show_note(self: @&Session, note: StrView, pen: StrView)
         self.place_grid()
         self.cells.clear()
-        self.cells.write(if denied then PEN_RED else PEN_DIM)
-        self.cells.write(if denied then DENIED else PLACEHOLDER)
+        self.cells.write(pen)
+        self.cells.write(note)
         self.cells.write(PEN_PLAIN)
         self.cells.write(CURSOR_HIDE)
         self.field_note = true
@@ -581,7 +628,9 @@ impl Session
             scenery: scenery,
             progress: PROGRESS_FULL,
             bar_stale: false,
-            field_note: false
+            field_note: false,
+            prompt: string_from(PLACEHOLDER),
+            echo: Echo.Masked,
         }
         s.reflow()
         s

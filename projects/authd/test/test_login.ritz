@@ -1,0 +1,298 @@
+# test/test_login.ritz - the console login (src/console_login.ritz) against
+# a fake terminal and a real authd served in-process: the prompts, echo off
+# for the password, each refusal, and waiting for the session to end.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.authd { JobId }
+import lib.client { AuthChannel, AuthClient, CallError, auth_client }
+import lib.local { LocalChannel, local_channel }
+import lib.throttle { MAX_FAILURES }
+import lib.wire { MAX_TEXT, decode_request }
+
+import console_login { Attempt, LineError, LoginEnd, SESSION_POLL_MS, Terminal }
+import console_login { attempt, log_in, read_line, serve_console, wait_for_session }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+# A terminal whose input is a script and whose output is kept.
+struct FakeTerminal
+    input: StrView
+    at: i64
+    out: String
+    echoing: bool
+    hidden: String              # what was read while echo was off
+    paused_ms: i64
+
+fn terminal(input: StrView) -> FakeTerminal
+    FakeTerminal {
+        input: input, at: 0, out: string_new(), echoing: true, hidden: string_new(), paused_ms: 0,
+    }
+
+impl Terminal for FakeTerminal
+    fn write(self: @&FakeTerminal, text: StrView)
+        self.out.push_str(text)
+
+    fn read_byte(self: @&FakeTerminal) -> Option<u8>
+        if self.at >= self.input.len
+            return None
+        let byte: u8 = self.input.get(self.at)
+        self.at += 1
+        if not self.echoing
+            self.hidden.push(byte)
+        Some(byte)
+
+    fn echo_off(self: @&FakeTerminal)
+        self.echoing = false
+
+    fn echo_on(self: @&FakeTerminal)
+        self.echoing = true
+
+    fn pause_ms(self: @&FakeTerminal, ms: i64)
+        self.paused_ms += ms
+
+# authd in-process. A session ends once its owner has been asked about
+# `polls_until_end` times, as though its last process exited meanwhile; with
+# `gone` set, authd stops answering owner_of altogether.
+struct SessionChannel
+    local: LocalChannel<FakeHost>
+    polls: i64
+    polls_until_end: i64
+    gone: bool
+
+impl AuthChannel for SessionChannel
+    fn call(self: @&SessionChannel, request: [u8]) -> Result<Vec<u8>, Errno>
+        match decode_request(request)
+            Ok(r) =>
+                match r
+                    OwnerOf(job) =>
+                        if self.gone
+                            return Err(Errno.Pipe)
+                        self.polls += 1
+                        if self.polls >= self.polls_until_end
+                            self.local.authd().end_session(job)
+                    _ => pass
+            Err(_) => pass
+        self.local.call(request)
+
+# A client of an authd that knows aaron (password hunter2).
+fn client_over(dir: @TempDir) -> AuthClient<SessionChannel>
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let channel = SessionChannel {
+        local: local_channel<FakeHost>(authd), polls: 0, polls_until_end: 4, gone: false,
+    }
+    auth_client<SessionChannel>(channel)
+
+[[test_helper]]
+fn line_of(term: @&FakeTerminal, buf: [u8]) -> StrView
+    match read_line(term, buf)
+        Ok(n) => buf[0..n].as_strview()
+        Err(_) =>
+            assert false, "a line"
+            ""
+
+[[test]]
+fn test_read_line_drops_the_line_ending() -> i32
+    var term = terminal("aaron\nbob\r\n\nlast")
+    var buf: [16]u8 = [0; 16]
+    assert line_of(@&term, @buf).eq("aaron"), "the newline is dropped"
+    assert line_of(@&term, @buf).eq("bob"), "a carriage return before it too"
+    assert line_of(@&term, @buf).eq(""), "an empty line"
+    match read_line(@&term, @buf)
+        Ok(_) =>
+            assert false, "a line with no newline is not a line"
+        Err(e) =>
+            match e
+                Ended => pass
+                TooLong =>
+                    assert false, "Ended"
+    0
+
+[[test]]
+fn test_read_line_refuses_a_line_past_the_buffer() -> i32
+    var term = terminal("abcdef\nok\n")
+    var buf: [4]u8 = [0; 4]
+    match read_line(@&term, @buf)
+        Ok(_) =>
+            assert false, "six bytes do not fit in four"
+        Err(e) =>
+            match e
+                TooLong => pass
+                Ended =>
+                    assert false, "TooLong"
+    assert line_of(@&term, @buf).eq("ok"), "the rest of the long line was dropped"
+    0
+
+[[test]]
+fn test_attempt_logs_in_with_the_password_unechoed() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var term = terminal("aaron\nhunter2\n")
+    match attempt(@&client, @&term)
+        LoggedIn(job) =>
+            assert job.value == 7, "the fake host's first job"
+        _ =>
+            assert false, "logged in"
+    assert term.out.eq("login: password: \n"), "both prompts, and the unechoed Enter ended"
+    assert term.hidden.eq("hunter2\n"), "only the password is read with echo off"
+    assert term.echoing, "echo is back on"
+    0
+
+[[test]]
+fn test_attempt_trims_the_name_and_skips_a_blank_one() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var blank = terminal("  \n")
+    match attempt(@&client, @&blank)
+        Blank => pass
+        _ =>
+            assert false, "a blank name asks again"
+    assert blank.out.eq("login: "), "no password prompt for a blank name"
+    var spaced = terminal(" aaron \nhunter2\n")
+    match attempt(@&client, @&spaced)
+        LoggedIn(_) => pass
+        _ =>
+            assert false, "the name is trimmed"
+    0
+
+[[test]]
+fn test_attempt_reports_each_refusal() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var wrong = terminal("aaron\nnope\n")
+    match attempt(@&client, @&wrong)
+        Refused(e) =>
+            match e
+                Rejected => pass
+                _ =>
+                    assert false, "Rejected"
+        _ =>
+            assert false, "refused"
+    assert wrong.echoing, "echo is back on after a refusal"
+    var nobody = terminal("nobody\nhunter2\n")
+    match attempt(@&client, @&nobody)
+        Refused(e) =>
+            match e
+                Rejected => pass
+                _ =>
+                    assert false, "an unknown name is Rejected too"
+        _ =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_attempt_ends_with_the_input() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var no_name = terminal("")
+    match attempt(@&client, @&no_name)
+        Ended => pass
+        _ =>
+            assert false, "no input"
+    var no_password = terminal("aaron\nhunt")
+    match attempt(@&client, @&no_password)
+        Ended => pass
+        _ =>
+            assert false, "the input ended inside the password"
+    assert no_password.echoing, "echo is back on"
+    0
+
+[[test]]
+fn test_attempt_refuses_a_name_past_the_wire_limit() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var input: String = string_new()
+    for _ in 0..(MAX_TEXT + 1)
+        input.push('a')
+    input.push('\n')
+    var term = terminal(input.as_view())
+    match attempt(@&client, @&term)
+        TooLong => pass
+        _ =>
+            assert false, "TooLong"
+    0
+
+[[test]]
+fn test_log_in_says_login_incorrect_and_asks_again() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var term = terminal("aaron\nnope\n\naaron\nhunter2\n")
+    match log_in(@&client, @&term)
+        Some(job) =>
+            assert job.value == 7, "the session's job"
+        None =>
+            assert false, "logged in on the second try"
+    var expected: String = string_new()
+    expected.push_str("login: password: \nLogin incorrect\n")
+    expected.push_str("login: ")
+    expected.push_str("login: password: \nlogin: session job 7 started\n")
+    assert term.out.eq(expected.as_view()), "refused, a blank line, then the login"
+    0
+
+[[test]]
+fn test_log_in_says_when_the_name_is_throttled() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var script: String = string_new()
+    for _ in 0..(MAX_FAILURES + 1)
+        script.push_str("aaron\nnope\n")
+    var term = terminal(script.as_view())
+    match log_in(@&client, @&term)
+        Some(_) =>
+            assert false, "never logged in"
+        None => pass
+    assert term.out.as_view().contains("Login incorrect\n"), "the early failures"
+    assert term.out.as_view().contains("Too many failed logins; try again later\n"), "the lockout"
+    0
+
+[[test]]
+fn test_wait_for_session_polls_until_authd_forgets_the_job() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var term = terminal("aaron\nhunter2\n")
+    let job: JobId = match log_in(@&client, @&term)
+        Some(j) => j
+        None =>
+            assert false, "logged in"
+            JobId { value: 0 }
+    match wait_for_session(@&client, @&term, job)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the session ended"
+    assert client.channel().polls == 4, "three answers with an owner, then none"
+    assert term.paused_ms == 3 * SESSION_POLL_MS, "a pause after each answer with an owner"
+    0
+
+[[test]]
+fn test_serve_console_reports_each_ending() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    var term = terminal("aaron\nhunter2\n")
+    match serve_console(@&client, @&term)
+        SessionEnded(job) =>
+            assert job.value == 7, "the session's job"
+        _ =>
+            assert false, "SessionEnded"
+    var quiet = terminal("")
+    match serve_console(@&client, @&quiet)
+        InputEnded => pass
+        _ =>
+            assert false, "InputEnded"
+    client.channel().gone = true
+    var lost = terminal("aaron\nhunter2\n")
+    match serve_console(@&client, @&lost)
+        LostAuthd(e) =>
+            match e
+                Channel(_) => pass
+                _ =>
+                    assert false, "the channel failed"
+        _ =>
+            assert false, "LostAuthd"
+    0
