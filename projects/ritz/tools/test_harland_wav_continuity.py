@@ -76,7 +76,7 @@ def _breaks():
     ]
 
 
-def test_continuous_captures_pass(wc, tmp_path):
+def test_continuous_captures_pass_and_each_break_is_found_where_it_was_made(wc, tmp_path, capsys):
     n = 9600
     tone = [0] * 500 + _sine(n) + [0] * 700
     assert _run(wc, tmp_path, "tone", tone, tone, "--frames", str(n)) == 0
@@ -85,9 +85,7 @@ def test_continuous_captures_pass(wc, tmp_path):
     left = [0] * 300 + _sine(m) + [0] * 300
     right = [0] * 300 + _ramp(m) + [0] * 300
     assert _run(wc, tmp_path, "ramp", left, right, "--frames", str(m), "--tolerance", "0") == 0
-
-
-def test_each_break_is_found_where_it_was_made(wc, tmp_path, capsys):
+    capsys.readouterr()
     for name, mode, left, right, extra, said in _breaks():
         assert _run(wc, tmp_path, mode, left, right, *extra) == 1, name
         out = capsys.readouterr().out
