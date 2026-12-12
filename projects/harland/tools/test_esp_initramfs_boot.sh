@@ -10,6 +10,9 @@
 #   reserve  the esp boot's ESP plus \harland\fault-kernel-reserve: the
 #         loader first takes a page of the kernel's physical range itself,
 #         as firmware might, so its claim on the range fails (AGAST #5009).
+#   big   the esp boot with the kernel's .bss padded 6 MiB, so the image ends
+#         past 8 MiB where OVMF keeps ACPI NVS: the loader must place the
+#         higher half elsewhere and map it, and the kernel boot to Tier-1.
 #
 # This is the EC2 Nitro / laptop case: no virtio-blk, so the kernel cannot
 # read a raw TAR disk. BOOTX64.EFI reads the TAR with the UEFI file protocol
@@ -31,11 +34,13 @@
 #   - the kernel took no exception and did not panic;
 #   - reserve: the loader stopped with a FATAL naming the range it could not
 #     reserve, and never jumped to the kernel;
+#   - big: the loader logged that it loaded the higher half elsewhere, and the
+#     padded kernel reached the same verdict;
 #   - all: the esp boot's PMM has within 4 MiB as many free pages as the grub
 #     boot's: the loader reports boot-services pages and its freed scratch
 #     as usable RAM.
 #
-# Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|all]   (default: all)
+# Usage: tools/test_esp_initramfs_boot.sh [esp|grub|reserve|big|all]   (default: all)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
 #        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
@@ -61,7 +66,7 @@ MODE="${1:-all}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-case "$MODE" in esp|grub|reserve|all) ;; *) echo "usage: $0 [esp|grub|reserve|all]" >&2; exit 2 ;; esac
+case "$MODE" in esp|grub|reserve|big|all) ;; *) echo "usage: $0 [esp|grub|reserve|big|all]" >&2; exit 2 ;; esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -193,6 +198,22 @@ if [ "$MODE" = esp ] || [ "$MODE" = all ]; then
         echo "PASS (esp): BOOTX64.EFI reserved the kernel's physical range: $(grep -aoE "$RESERVED_RE" "$WORK/esp-initramfs.log" | head -1)"
     else
         echo "FAIL (esp): BOOTX64.EFI did not log 'Reserved kernel range ...'"
+        rc=1
+    fi
+fi
+
+if [ "$MODE" = big ] || [ "$MODE" = all ]; then
+    ESP="$WORK/esp-big"
+    make_esp "$ESP"
+    python3 -I "$HARLAND_DIR/tools/pad_kernel_bss.py" "$ESP/harland/kernel.elf" $((6 * 1024 * 1024)) \
+        || { echo "FAIL (big): could not pad the kernel's .bss"; exit 1; }
+    boot big "$ESP"
+    check big || rc=1
+    if grep -aqE "loading the higher half elsewhere" "$WORK/big-initramfs.log" \
+            && grep -aqE "Higher half 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ \([1-9][0-9]* pages\) loaded at 0x[0-9A-Fa-f]+" "$WORK/big-initramfs.log"; then
+        echo "PASS (big): the loader placed the higher half elsewhere: $(grep -aoE "Higher half 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ .* loaded at 0x[0-9A-Fa-f]+" "$WORK/big-initramfs.log" | head -1)"
+    else
+        echo "FAIL (big): BOOTX64.EFI did not relocate an image past 8 MiB"
         rc=1
     fi
 fi

@@ -44,6 +44,7 @@ kernel:
 	@# image is a build failure, not something to discover in a boot timeout.
 	@mkdir -p $(BUILD_DIR)
 	@cp build/debug/harland.elf $(KERNEL)
+	@python3 -I tools/kernel_headroom.py build/debug/harland.elf
 	@cp build/debug/BOOTX64.EFI $(BOOTLOADER)
 
 # Build bootable ISO with GRUB (for kernel testing)

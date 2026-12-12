@@ -96,7 +96,12 @@ open(out, "wb").write(bytes({TAR_SIZE}))
 
 RESERVED = r"    Reserved kernel range 0x100000-0x818000 (1816 pages)\n"
 READ_TAR = rf"    Read initramfs: {TAR_SIZE} bytes at 0x7E000000\n"
-LOADER = RESERVED + READ_TAR
+RELOCATED = (
+    r"    Firmware keeps part of 0x100000-0xB42000 (3138 pages) (EFI status 0x800000000000000E): "
+    r"loading the higher half elsewhere\n"
+    r"    Higher half 0x10B000-0xB42000 (2615 pages) loaded at 0x7D6F7000\n"
+)
+LOADER = RESERVED + RELOCATED + READ_TAR
 FROM_MEMORY = (
     rf"[initramfs] Loading from boot memory ({TAR_SIZE} bytes)...\n"
     r"[initramfs] Loaded 32 files from boot memory\n"
@@ -171,6 +176,7 @@ def tree(tmp_path):
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(REPO / ESP_SCRIPT, tools / "test_esp_initramfs_boot.sh")
+    shutil.copy(REPO / "projects/harland/tools/pad_kernel_bss.py", tools / "pad_kernel_bss.py")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace: here, indium's init.
@@ -480,6 +486,16 @@ def test_bad_mode_is_a_usage_error(tree):
     assert r.returncode == 2, r.stdout + r.stderr
 
 
+def _kernel_elf() -> bytes:
+    """An ELF64 header and one PT_LOAD program header: all the pad reads."""
+    import struct
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF" + bytes(12), 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    return ehdr + struct.pack("<IIQQQQQQ", 1, 7, 0, 0x100000, 0x100000, 0, 0x1000, 4096)
+
+
+_KERNEL_ELF = _kernel_elf()
+
+
 def _plant_image(root: Path) -> None:
     """The OS image the boot consumes: out/ritz1/debug/ + MANIFEST (AGAST #5062)."""
     import hashlib
@@ -492,8 +508,10 @@ def _plant_image(root: Path) -> None:
                 "initramfs/rzsh.elf", "initramfs/ritz1_bootstrap.elf",
                 "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
         p = out / rel
-        p.write_bytes(b"\x7fELF")
-        files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()
+        # The big boot pads the kernel's last PT_LOAD, so it needs a real one.
+        body = _KERNEL_ELF if rel == "harland.elf" else b"\x7fELF"
+        p.write_bytes(body)
+        files[rel] = hashlib.sha256(body).hexdigest()
     (out / "MANIFEST").write_text(_json.dumps({
         "version": 1, "compiler": "ritz1", "profile": "debug",
         "source_tree": "", "files": files,

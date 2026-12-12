@@ -38,7 +38,8 @@ import boot_abi.gop { ModeInfo, choose_mode }
 import boot_abi.splash {
     LinearFrame, SPLASH_FILES, SPLASH_FILE_MAX, splash_art, paint_splash, paint_test_pattern
 }
-import boot_abi.load_range { LoadRange, load_range_empty, LOAD_PAGE_SIZE }
+import boot_abi.load_range {
+    LoadRange, ImagePart, load_range_empty, LOAD_PAGE_SIZE, HIGHER_HALF_BASE }
 import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
 import ritzlib.result
@@ -327,7 +328,7 @@ const PTE_HUGE: u64 = 128            # 2MB page
 const PTE_GLOBAL: u64 = 256
 const PTE_NO_EXECUTE: u64 = 0x8000000000000000
 
-const KERNEL_VIRT_BASE: u64 = 0xFFFFFFFF80000000
+const KERNEL_VIRT_BASE: u64 = HIGHER_HALF_BASE
 
 # ============================================================================
 # UEFI Service Calls
@@ -583,11 +584,23 @@ fn memory_to_map_mb() -> u64
         mb = MAX_MAP_GBS * 1024
     return mb
 
+# The 2 MiB chunks of the higher half a relocated image touches, which get
+# 4 KiB page tables of their own. 0 when the image is where it is linked.
+fn high_chunks() -> u64
+    if kernel_high_phys == 0
+        return 0
+    let first: u64 = kernel_high.base() / TWO_MIB
+    let last: u64 = (kernel_high.end() + TWO_MIB - 1) / TWO_MIB
+    last - first
+
 fn allocate_page_tables() -> i32
     note("  Allocating page tables...\n")
-    # PML4, the identity PDPT, the higher-half PDPT, then one PD per GiB.
+    # PML4, the identity PDPT, the higher-half PDPT, one PD per GiB, and for a
+    # relocated image its own higher-half PD and the PTs that map it.
     map_gbs = (memory_to_map_mb() + 1023) / 1024
-    let pages: u64 = 3 + map_gbs
+    var pages: u64 = 3 + map_gbs
+    if kernel_high_phys != 0
+        pages = pages + 1 + high_chunks()
     var addr: u64 = 0
     var status: u64 = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, @addr)
     if status != EFI_SUCCESS
@@ -621,6 +634,35 @@ fn chunk_has_ram(base: u64) -> bool
                 return true
         i = i + 1
     return false
+
+# Map a relocated image: a copy of the first PD (so the boot sections and
+# everything else keep the 0-1 GiB mapping), with the 2 MiB chunks the higher
+# half touches replaced by 4 KiB tables that send its pages to where it was
+# loaded and the rest of those chunks to the physical address they are linked
+# at.
+fn map_relocated_kernel(flags: u64)
+    let hh_pd: u64 = pd_addr + map_gbs * 0x1000
+    let hh_pt: u64 = hh_pd + 0x1000
+    for e in 0..512
+        *((hh_pd + e * 8) as *u64) = *((pd_addr + e * 8) as *u64)
+    let pdpt_hh_510: *u64 = (pdpt_highhalf_addr + 510 * 8) as *u64
+    *pdpt_hh_510 = hh_pd | flags
+
+    let first: u64 = kernel_high.base() / TWO_MIB
+    for c in 0..high_chunks()
+        let pt: u64 = hh_pt + c * 0x1000
+        *((hh_pd + (first + c) * 8) as *u64) = pt | flags
+        for j in 0..512
+            let linked: u64 = (first + c) * TWO_MIB + j * LOAD_PAGE_SIZE
+            var phys: u64 = linked
+            if linked >= kernel_high.base() and linked < kernel_high.end()
+                phys = kernel_high_phys + (linked - kernel_high.base())
+            *((pt + j * 8) as *u64) = phys | flags
+    note("    Higher-half image at ")
+    note_hex(kernel_high_phys)
+    note(" mapped by ")
+    note_udec(high_chunks())
+    note(" page tables\n")
 
 fn setup_page_tables()
     note("  Setting up page tables based on detected memory...\n")
@@ -664,6 +706,8 @@ fn setup_page_tables()
     # The kernel at 0xFFFFFFFF80000000 only needs the first 1GB (where kernel lives)
     let pdpt_hh_510: *u64 = (pdpt_highhalf_addr + 510 * 8) as *u64
     *pdpt_hh_510 = pd_addr | flags
+    if kernel_high_phys != 0
+        map_relocated_kernel(flags)
 
     note("    Identity map: 0-")
     note_udec(mapped_mb)
@@ -1214,11 +1258,11 @@ const BOOT_FILE_MAX: u64 = 0x40000000
 var kernel_header: [4096]u8
 var kernel_range: LoadRange = LoadRange { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 }
 
-# The range the kernel's PT_LOAD segments write, from the first header_len
-# bytes of its file in kernel_header. None if they are no ELF image, its
-# program header table lies past them, or it writes nothing (or past the
-# address space).
-fn kernel_header_range(header_len: u64) -> Option<LoadRange>
+# The range the part of the kernel's PT_LOAD segments writes, from the first
+# header_len bytes of its file in kernel_header. None if they are no ELF
+# image, its program header table lies past them, or the part writes nothing
+# (or past the address space).
+fn kernel_header_range(header_len: u64, part: ImagePart) -> Option<LoadRange>
     if header_len < ELF64_EHDR_SIZE as u64
         return None
     let base: u64 = @kernel_header[0] as u64
@@ -1236,7 +1280,7 @@ fn kernel_header_range(header_len: u64) -> Option<LoadRange>
     var i: u64 = 0
     while i < elf.e_phnum as u64
         let ph: Elf64Phdr = *((base + elf.e_phoff + i * entsize) as *Elf64Phdr)
-        match r.cover(@ph)
+        match r.cover_part(@ph, part)
             Some(next) => r = next
             None => return None
         i = i + 1
@@ -1251,6 +1295,48 @@ fn reserve_kernel_range(r: @LoadRange) -> Result<u64, u64>
     let status: u64 = efi_allocate_pages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, r.pages(), @addr)
     if status != EFI_SUCCESS
         return Err(status)
+    Ok(addr)
+
+# Where the higher-half part of the kernel image lives when firmware would not
+# give up the range it is linked at (OVMF keeps ACPI NVS from 8 MiB): the
+# range as linked, and the physical page it was loaded at instead. 0 when the
+# image sits at its linked addresses.
+var kernel_high: LoadRange = LoadRange { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 }
+var kernel_high_phys: u64 = 0
+
+# The higher half is mapped by a single page directory: 1 GiB at most.
+const HIGHER_HALF_WINDOW: u64 = 0x40000000
+const TWO_MIB: u64 = 0x200000
+
+# Why a kernel image cannot be placed.
+enum RelocateError
+    Layout            # no higher-half part, or one past the window
+    BootRange(u64)    # the boot sections' fixed range, refused with this status
+    NoMemory(u64)     # no contiguous pages for the higher half
+
+# Place the image when its whole linked range is refused: the boot sections
+# stay where they are linked (the entry code runs before paging) and must be
+# claimed; the higher half loads wherever firmware has room and the page
+# tables map it at its linked address.
+fn relocate_kernel(header_len: u64) -> Result<u64, RelocateError>
+    var high: LoadRange = load_range_empty()
+    match kernel_header_range(header_len, ImagePart.HigherHalf)
+        Some(r) => high = r
+        None => return Err(RelocateError.Layout)
+    if high.end() > HIGHER_HALF_WINDOW
+        return Err(RelocateError.Layout)
+    match kernel_header_range(header_len, ImagePart.Boot)
+        Some(boot) =>
+            match reserve_kernel_range(@boot)
+                Ok(_) => pass
+                Err(status) => return Err(RelocateError.BootRange(status))
+        None => return Err(RelocateError.Layout)
+    var addr: u64 = 0
+    let status: u64 = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, high.pages(), @addr)
+    if status != EFI_SUCCESS
+        return Err(RelocateError.NoMemory(status))
+    kernel_high = high
+    kernel_high_phys = addr
     Ok(addr)
 
 fn print_range(r: @LoadRange)
@@ -1463,7 +1549,7 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
             (kfile.close as EfiFn1)(kernel_file)
             (root.close as EfiFn1)(root_file)
             return KernelOnVolume.Refused
-    match kernel_header_range(header_len)
+    match kernel_header_range(header_len, ImagePart.All)
         Some(r) => kernel_range = r
         None =>
             note("FATAL: \\harland\\kernel.elf has no loadable ELF64 segments in its first ")
@@ -1474,7 +1560,35 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
             (root.close as EfiFn1)(root_file)
             return KernelOnVolume.Refused
     fault_kernel_reserve(root_file, @kernel_range)
-    match reserve_kernel_range(@kernel_range)
+    var reserved: Result<u64, u64> = reserve_kernel_range(@kernel_range)
+    match reserved
+        Ok(_) => pass
+        Err(refused) =>
+            note("    Firmware keeps part of ")
+            print_range(@kernel_range)
+            note(" (EFI status ")
+            note_hex(refused)
+            note("): loading the higher half elsewhere\n")
+            match relocate_kernel(header_len)
+                Ok(at) =>
+                    note("    Higher half ")
+                    print_range(@kernel_high)
+                    note(" loaded at ")
+                    note_hex(at)
+                    note("\n")
+                    reserved = Ok(at)
+                Err(why) =>
+                    match why
+                        RelocateError.Layout => note("    no placeable higher-half image\n")
+                        RelocateError.BootRange(st) =>
+                            note("    boot range refused: ")
+                            note_hex(st)
+                            note("\n")
+                        RelocateError.NoMemory(st) =>
+                            note("    no contiguous pages: ")
+                            note_hex(st)
+                            note("\n")
+    match reserved
         Ok(_) => pass
         Err(status) =>
             note("FATAL: cannot reserve the kernel's physical range ")
@@ -1958,7 +2072,9 @@ fn parse_and_load_elf() -> i32
 
             # Copy segment to physical address
             let src: *u8 = kernel_buffer + ph.p_offset
-            let dst: *u8 = ph.p_paddr as *u8
+            var dst: *u8 = ph.p_paddr as *u8
+            if kernel_high_phys != 0 and ph.p_vaddr >= KERNEL_VIRT_BASE
+                dst = (kernel_high_phys + (ph.p_paddr - kernel_high.base())) as *u8
 
             # Copy file contents
             var j: u64 = 0

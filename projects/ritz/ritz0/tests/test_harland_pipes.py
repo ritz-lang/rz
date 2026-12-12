@@ -40,7 +40,7 @@ STR = str(RITZLIB / "str.ritz")
 # The tests' helpers take StrView text (S-TEXT-1): link the span/strview
 # bridges they call, the same way.
 TEXT = [str(RITZLIB / "span.ritz"), str(RITZLIB / "ascii.ritz"), str(RITZLIB / "strview.ritz")]
-PIPE_MODULES = ["fs/pipe.ritz", "syscall/errno.ritz", STR, *TEXT]
+PIPE_MODULES = ["fs/pipe.ritz", "mm/heap.ritz", "syscall/errno.ritz", STR, *TEXT]
 FS_MODULES = [*fdt.FS_MODULES, *(m for m in TEXT if m not in fdt.FS_MODULES)]
 
 

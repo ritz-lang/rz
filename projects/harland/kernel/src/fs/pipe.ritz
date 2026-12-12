@@ -21,12 +21,13 @@
 # got Err(Again) and wakes them after every change. Every syscall that
 # reaches a pipe runs on the BSP (none is SYS_LOCAL: an AP forwards them,
 # docs/SMP_USER.md §2) and those callers hold interrupts off around each
-# call, so the pool needs no lock. It imports nothing but errno, so the host tests
+# call, so the pool needs no lock. It imports nothing but errno and the heap, so the host tests
 # (ritz0/tests/test_harland_pipes.py) compile it as it is.
 
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
+import mm.heap { kalloc, kfree }
 
 # Bytes a pipe buffers: Linux's PIPE_BUF, so a write of at most this many
 # bytes into an empty pipe goes in whole.
@@ -47,29 +48,31 @@ pub struct PipeEnd
     side: PipeSide
 
 struct Pipe
-    used: bool
     head: i64           # index of the oldest buffered byte
     len: i64            # bytes buffered
     readers: i32        # fds on the read end
     writers: i32        # fds on the write end
     buf: [PIPE_CAPACITY]u8
 
-var pipes: [PIPE_MAX]Pipe
+# Each open pipe is one heap allocation; a free slot is null.
+var pipes: [PIPE_MAX]*Pipe
 
 fn pipe_at(pipe: i32) -> *Pipe
-    @pipes[pipe]
+    pipes[pipe]
 
 fn pipe_live(pipe: i32) -> bool
-    pipe >= 0 and pipe < PIPE_MAX and pipe_at(pipe).used
+    pipe >= 0 and pipe < PIPE_MAX and pipes[pipe] != null
 
-# A new pipe with one fd on each end: its number, or Err(NFile) when all
-# PIPE_MAX are open.
+# A new pipe with one fd on each end: its number, Err(NFile) when all
+# PIPE_MAX are open, or Err(NoMem) when the heap can't hold it.
 pub fn pipe_create() -> Result<i32, Errno>
     var i: i32 = 0
     while i < PIPE_MAX
-        let p: *Pipe = pipe_at(i)
-        if not p.used
-            (*p).used = true
+        if pipes[i] == null
+            let p: *Pipe = kalloc(sizeof(Pipe) as u64) as *Pipe
+            if p == null
+                return Err(Errno.NoMem)
+            pipes[i] = p
             (*p).head = 0
             (*p).len = 0
             (*p).readers = 1
@@ -106,9 +109,8 @@ pub fn pipe_release(end: PipeEnd)
         PipeSide.Read => (*p).readers = p.readers - 1
         PipeSide.Write => (*p).writers = p.writers - 1
     if p.readers <= 0 and p.writers <= 0
-        (*p).used = false
-        (*p).len = 0
-        (*p).head = 0
+        pipes[end.pipe] = null
+        kfree(p as *u8)
 
 # The ring's bytes as a span.
 fn pipe_ring(p: *Pipe) -> Span<u8>
@@ -183,7 +185,7 @@ pub fn pipe_count() -> i32
     var n: i32 = 0
     var i: i32 = 0
     while i < PIPE_MAX
-        if pipe_at(i).used
+        if pipes[i] != null
             n = n + 1
         i = i + 1
     n

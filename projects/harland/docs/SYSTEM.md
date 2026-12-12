@@ -51,6 +51,32 @@ are the boot flags (`boot-test`, `klog-dump`, `home-mount`, ...;
 the kernel and init. Userland reads the whole line at `/sys/boot/cmdline`.
 The grammar is in [DISTRIBUTION.md §7.4](../../indium/docs/DISTRIBUTION.md).
 
+### Kernel image
+
+`harland.elf` is built at `-O1` (`[profile.debug]` in `ritz.toml`; set
+`opt-level = 0` there to debug at `-O0`). Every build prints where the image
+ends: `tools/kernel_headroom.py`, run by `make kernel`.
+
+Where the image loads is the loader's choice. The boot sections stay at 1 MiB.
+The higher half (`.text`, `.rodata`, `.data`, `.bss`) loads at its linked
+physical address while firmware lets the loader claim that range. OVMF keeps
+ACPI NVS from physical 8 MiB, so an image that ends past it is refused there:
+the loader then allocates the higher half's pages wherever firmware has room
+and maps them at the same virtual addresses with 4 KiB page tables
+([`../boot/src/main.ritz`](../boot/src/main.ritz), `relocate_kernel`). The
+image is bounded by the 1 GiB window below the kernel heap
+(`kernel/linker.ld`), not by 8 MiB. `tools/test_esp_initramfs_boot.sh big`
+pads `.bss` 6 MiB past the line and boots it under OVMF. The GRUB entry
+loads at the linked address and has no relocation.
+
+Image end, debug `harland.elf`, headroom below physical 8 MiB:
+
+| Step | Image end | Headroom |
+|---|---|---|
+| `-O0`, static tables (train 5) | `0x7fe180` | 7,808 B |
+| `-O1` | `0x6cb180` | 1,265,280 B |
+| ptys and pipes allocated on open | `0x541580` | 2,878,080 B |
+
 ### Processes
 
 | | |

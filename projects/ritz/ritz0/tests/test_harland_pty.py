@@ -34,6 +34,22 @@ LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
 PTY = KERNEL_SRC / "tty" / "pty.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 
+# The kernel heap, as a bump pool: pty.ritz takes a pair's memory from it.
+HEAP_STUB = """\
+var pool: [4194304]u8
+var used: u64 = 0
+
+pub fn kalloc(size: u64) -> *u8
+    let at: u64 = used
+    used = used + ((size + 15) & 0xFFFFFFFFFFFFFFF0)
+    if used > 4194304
+        return 0 as *u8
+    @pool[at]
+
+pub fn kfree(ptr: *u8) -> i32
+    0
+"""
+
 PROGRAM = """\
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
@@ -283,6 +299,8 @@ def test_pty_pair(tmp_path):
     for src, rel in [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
+    (tree / "mm").mkdir(exist_ok=True)
+    (tree / "mm" / "heap.ritz").write_text(HEAP_STUB)
     (tmp_path / "t.ritz").write_text(PROGRAM)
     env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
     # Span.copy_from's memmove is ritzlib/str.ritz's, and the tests' StrView
@@ -290,6 +308,7 @@ def test_pty_pair(tmp_path):
     units = [(tmp_path / "t.ritz", "t", ())] + [
         (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
         [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
+        (tree / "mm" / "heap.ritz", "heap", ("--no-runtime",))] + [
         (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
         for name in ("str.ritz", "span.ritz", "ascii.ritz", "strview.ritz")]
     objs = []
@@ -431,7 +450,7 @@ def test_the_pty_table_is_sized_for_a_desktop():
     allocator that scans it."""
     pty = PTY.read_text()
     assert re.search(r"^pub const PTY_MAX: i32 = 64$", pty, re.M)
-    assert re.search(r"^var g_ptys: \[PTY_MAX\]Pty$", pty, re.M), \
-        "one Pty per pair, indexed by the number pty_create returns"
+    assert re.search(r"^var g_ptys: \[PTY_MAX\]\*Pty$", pty, re.M), \
+        "one Pty per pair, allocated on open, indexed by the number pty_create returns"
     create = _fn(PTY, "pty_create")
     assert "while i < PTY_MAX" in create and "Err(Errno.NFile)" in create

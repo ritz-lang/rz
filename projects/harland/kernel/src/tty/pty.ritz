@@ -36,6 +36,7 @@ import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
+import mm.heap { kalloc, kfree }
 import tty.ldisc { Ldisc }
 
 # Pairs open at once, system-wide. A desktop opens a terminal per window,
@@ -71,7 +72,6 @@ pub struct PtyFg
     root_in: bool
 
 struct Pty
-    used: bool
     ld: Ldisc                   # the slave's line discipline
     out: [4096]u8               # bytes waiting to be read from the master
     out_head: i64
@@ -83,22 +83,26 @@ struct Pty
     fg_pid: u64                 # whose Ctrl-C a write to the master raises
     fg_root_in: bool
 
-var g_ptys: [PTY_MAX]Pty
+# Each open pair is one heap allocation, so the table costs a pointer per
+# slot until a pair is made; a free slot is null.
+var g_ptys: [PTY_MAX]*Pty
 
 fn pty_at(pty: i32) -> *Pty
-    @g_ptys[pty]
+    g_ptys[pty]
 
 fn pty_live(pty: i32) -> bool
-    pty >= 0 and pty < PTY_MAX and pty_at(pty).used
+    pty >= 0 and pty < PTY_MAX and g_ptys[pty] != null
 
-# A new pair with one fd on each end: its number, or Err(NFile) when all
-# PTY_MAX are open.
+# A new pair with one fd on each end: its number, Err(NFile) when all
+# PTY_MAX are open, or Err(NoMem) when the heap can't hold it.
 pub fn pty_create() -> Result<i32, Errno>
     var i: i32 = 0
     while i < PTY_MAX
-        let p: *Pty = pty_at(i)
-        if not p.used
-            (*p).used = true
+        if g_ptys[i] == null
+            let p: *Pty = kalloc(sizeof(Pty) as u64) as *Pty
+            if p == null
+                return Err(Errno.NoMem)
+            g_ptys[i] = p
             p.ld.reset()
             (*p).out_head = 0
             (*p).out_len = 0
@@ -138,9 +142,8 @@ pub fn pty_release(end: PtyEnd)
         PtySide.Master => (*p).masters = p.masters - 1
         PtySide.Slave => (*p).slaves = p.slaves - 1
     if p.masters <= 0 and p.slaves <= 0
-        (*p).used = false
-        (*p).out_len = 0
-        (*p).out_head = 0
+        g_ptys[end.pty] = null
+        kfree(p as *u8)
 
 fn out_put(p: *Pty, c: u8)
     if p.out_len >= PTY_OUT_SIZE
@@ -322,7 +325,7 @@ pub fn pty_count() -> i32
     var n: i32 = 0
     var i: i32 = 0
     while i < PTY_MAX
-        if pty_at(i).used
+        if g_ptys[i] != null
             n = n + 1
         i = i + 1
     n
