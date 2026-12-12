@@ -1,0 +1,354 @@
+# opl: a Yamaha YM3812 (OPL2): nine two-operator FM voices behind its
+# register file, one 48 kHz sample at a time. No tremolo, vibrato or rhythm.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import lib.trig { sin_bam }
+
+pub const OPL_CHANNELS: i64 = 9
+const OPERATORS: i64 = 18
+# The chip's own sample clock, and the rate this emulation is run at.
+const CHIP_RATE: i64 = 49716
+pub const SAMPLE_RATE: i64 = 48000
+
+# A phase is a cycle in 2^28 steps.
+const PHASE_MASK: i64 = 268435455
+const PHASE_TO_BAM: i64 = 4
+const HALF_CYCLE_BIT: i64 = 26
+
+# The envelope is an attenuation in 0.1875 dB steps (512 of them), held with
+# 16 fractional bits; 32 steps halve the amplitude.
+const ATT_STEPS: i64 = 512
+const ATT_FRAC: i64 = 65536
+const ATT_MAX: i64 = 33554432
+const ATT_SILENT: i64 = 480
+const ATT_PER_TL: i64 = 4
+const ATT_PER_SL: i64 = 16
+const SL_LAST: i64 = 15
+const SL_LAST_ATT: i64 = 496
+const GAIN_PER_OCTAVE: i64 = 32
+
+# Attack runs this tenth-thousandths of the decay step, per sample, of the
+# attenuation it still has.
+const ATTACK_PER_DECAY: i64 = 1694
+const RATE_TOP: i64 = 63
+const RATE_FASTEST: i64 = 15
+const KEY_CODE_FNUM_BIT: i64 = 9
+
+const GAIN: [32]i64 = [
+    65536, 64132, 62757, 61413, 60097, 58809, 57549, 56316,
+    55109, 53928, 52773, 51642, 50535, 49452, 48393, 47356,
+    46341, 45348, 44376, 43425, 42495, 41584, 40693, 39821,
+    38968, 38133, 37316, 36516, 35734, 34968, 34219, 33486
+]
+
+# Attenuation gained per sample (of ATT_FRAC) at each effective rate.
+const RATE_STEP: [64]i64 = [
+    0, 11, 13, 15, 18, 21, 25, 30,
+    36, 42, 50, 60, 71, 85, 101, 120,
+    142, 169, 201, 239, 285, 339, 403, 479,
+    569, 677, 805, 958, 1139, 1354, 1611, 1916,
+    2278, 2709, 3222, 3831, 4556, 5418, 6443, 7662,
+    9112, 10836, 12886, 15324, 18224, 21672, 25772, 30649,
+    36447, 43344, 51544, 61297, 72895, 86687, 103089, 122594,
+    145790, 173374, 206178, 245188, 291580, 346749, 412356, 490376
+]
+
+# Frequency multiplier, doubled.
+const MULT2: [16]i64 = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30]
+const KSL_ROM: [16]i64 = [0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64]
+const KSL_SHIFT: [4]i64 = [8, 1, 2, 0]
+const KSL_PER_OCTAVE: i64 = 32
+const KSL_OCTAVES: i64 = 8
+
+# Phase modulation: a full-scale modulator moves the carrier two cycles; the
+# feedback path shifts its sum of two outputs down by (13 - feedback).
+const MOD_SHIFT: i64 = 13
+const FEEDBACK_SHIFT: i64 = 13
+const FEEDBACK_SCALE: i64 = 18
+
+const REG_MODE: i64 = 0x20
+const REG_LEVEL: i64 = 0x40
+const REG_ATTACK: i64 = 0x60
+const REG_SUSTAIN: i64 = 0x80
+const REG_FNUM_LOW: i64 = 0xA0
+const REG_KEY_BLOCK: i64 = 0xB0
+const REG_FEEDBACK: i64 = 0xC0
+const REG_WAVE: i64 = 0xE0
+const REG_LAST_OPERATOR: i64 = 0x15
+
+enum Stage
+    Off
+    Attack
+    Decay
+    Sustain
+    Release
+
+struct Op
+    mult2: i64
+    keyscale_rate: bool
+    sustained: bool             # holds at the sustain level while the key is down
+    ksl: i64
+    level: i64                  # total level, 0.75 dB steps
+    attack: i64
+    decay: i64
+    sustain_level: i64
+    release: i64
+    wave: i64
+    stage: Stage
+    att: i64                    # 16.16 attenuation steps
+    phase: i64
+    step: i64                   # phase gained a sample
+    fixed_att: i64              # level and key scaling, in steps
+    attack_rate: i64            # of the attenuation left, per sample, of ATT_FRAC
+    decay_rate: i64
+    release_rate: i64
+    sustain_att: i64            # 16.16, where decay ends
+    out: i64
+    last: i64                   # the output before `out`, for feedback
+
+struct Voice
+    fnum: i64
+    block: i64
+    keyed: bool
+    feedback: i64
+    additive: bool
+
+fn quiet_op() -> Op
+    Op {
+        mult2: 1, keyscale_rate: false, sustained: false, ksl: 0, level: 0,
+        attack: 0, decay: 0, sustain_level: 0, release: 0, wave: 0,
+        stage: Stage.Off, att: ATT_MAX, phase: 0, step: 0, fixed_att: 0,
+        attack_rate: 0, decay_rate: 0, release_rate: 0, sustain_att: 0,
+        out: 0, last: 0,
+    }
+
+fn silent_voice() -> Voice
+    Voice { fnum: 0, block: 0, keyed: false, feedback: 0, additive: false }
+
+# The effective envelope rate: four a step of the register's rate plus the
+# key scale; a rate of 0 never moves.
+fn effective_rate(rate: i64, key_scale: i64) -> i64
+    if rate == 0
+        return 0
+    let r: i64 = rate * 4 + key_scale
+    if r > RATE_TOP
+        return RATE_TOP
+    r
+
+# The amplitude, 16.16, at `att` attenuation steps.
+fn gain_at(att: i64) -> i64
+    if att >= ATT_SILENT
+        return 0
+    GAIN[att % GAIN_PER_OCTAVE] >> (att / GAIN_PER_OCTAVE)
+
+impl Op
+    # Everything derived from the registers and the voice's pitch.
+    fn refresh(self: @&Op, v: @Voice)
+        let key_code: i64 = (v.block << 1) | ((v.fnum >> KEY_CODE_FNUM_BIT) & 1)
+        let key_scale: i64 = if self.keyscale_rate then key_code else key_code >> 2
+        self.step = ((v.fnum << v.block) * self.mult2 * 128 * CHIP_RATE) / SAMPLE_RATE
+        var ksl: i64 = (KSL_ROM[v.fnum >> 6] << 2) - ((KSL_OCTAVES - v.block) * KSL_PER_OCTAVE)
+        if ksl < 0
+            ksl = 0
+        self.fixed_att = self.level * ATT_PER_TL + (ksl >> KSL_SHIFT[self.ksl])
+        self.decay_rate = RATE_STEP[effective_rate(self.decay, key_scale)]
+        self.release_rate = RATE_STEP[effective_rate(self.release, key_scale)]
+        if self.attack == RATE_FASTEST
+            self.attack_rate = ATT_FRAC
+        else
+            let decay_like: i64 = RATE_STEP[effective_rate(self.attack, key_scale)]
+            self.attack_rate = decay_like * ATTACK_PER_DECAY / 10000
+        var sustain_steps: i64 = self.sustain_level * ATT_PER_SL
+        if self.sustain_level == SL_LAST
+            sustain_steps = SL_LAST_ATT
+        self.sustain_att = sustain_steps * ATT_FRAC
+
+    fn key_on(self: @&Op)
+        self.stage = Stage.Attack
+        self.phase = 0
+
+    fn key_off(self: @&Op)
+        match self.stage
+            Off => pass
+            Attack | Decay | Sustain | Release => self.stage = Stage.Release
+
+    # One sample of envelope.
+    fn advance(self: @&Op)
+        match self.stage
+            Off => pass
+            Attack =>
+                if self.attack_rate >= ATT_FRAC or self.att < ATT_FRAC
+                    self.att = 0
+                    self.stage = Stage.Decay
+                else
+                    self.att -= (self.att * self.attack_rate) / ATT_FRAC
+            Decay =>
+                self.att += self.decay_rate
+                if self.att >= self.sustain_att
+                    self.att = self.sustain_att
+                    self.stage = Stage.Sustain
+            Sustain =>
+                if not self.sustained
+                    self.fade()
+            Release => self.fade()
+        self.phase = (self.phase + self.step) & PHASE_MASK
+
+    fn fade(self: @&Op)
+        self.att += self.release_rate
+        if self.att >= ATT_MAX
+            self.att = ATT_MAX
+            self.stage = Stage.Off
+
+    # The operator's output, 16.16 (full scale is 65536), with its phase moved
+    # by `offset`.
+    fn tone(self: @Op, offset: i64) -> i64
+        let phase: i64 = (self.phase + offset) & PHASE_MASK
+        let s: i64 = sin_bam((phase << PHASE_TO_BAM) as u32) as i64
+        var wave: i64 = s
+        match self.wave
+            1 => wave = if s > 0 then s else 0
+            2 => wave = if s < 0 then 0 - s else s
+            3 =>
+                if ((phase >> HALF_CYCLE_BIT) & 1) != 0
+                    wave = 0
+                else
+                    wave = if s < 0 then 0 - s else s
+            _ => pass
+        var att: i64 = (self.att / ATT_FRAC) + self.fixed_att
+        if att > ATT_STEPS - 1
+            att = ATT_STEPS - 1
+        (wave * gain_at(att)) >> 16
+
+# The chip: write registers, then take samples.
+pub struct Opl2
+    ops: Vec<Op>
+    voices: Vec<Voice>
+
+# The operator a register offset names; None for the gaps in the map.
+fn operator_at(offset: i64) -> Option<i64>
+    if offset < 0 or offset > REG_LAST_OPERATOR or (offset & 7) > 5
+        return None
+    Some((offset / 8) * 6 + (offset & 7))
+
+fn voice_of(op: i64) -> i64
+    (op / 6) * 3 + (op % 3)
+
+fn is_carrier(op: i64) -> bool
+    (op % 6) >= 3
+
+impl Opl2
+    # A chip with every voice off; None when the tables do not fit.
+    pub fn new() -> Option<Opl2>
+        var ops: Vec<Op> = vec_new<Op>()
+        for _ in 0..OPERATORS
+            if not ops.push(quiet_op())
+                return None
+        var voices: Vec<Voice> = vec_new<Voice>()
+        for _ in 0..OPL_CHANNELS
+            if not voices.push(silent_voice())
+                return None
+        Some(Opl2 { ops: ops, voices: voices })
+
+    # Every voice off and every register back at zero.
+    pub fn reset(self: @&Opl2)
+        for i in 0..OPERATORS
+            self.ops.set(i, quiet_op())
+        for i in 0..OPL_CHANNELS
+            self.voices.set(i, silent_voice())
+
+    # Write `value` to register `reg`, as the chip's address and data ports do.
+    pub fn write(self: @&Opl2, reg: i64, value: i64)
+        if reg >= REG_FNUM_LOW and reg <= REG_FEEDBACK + OPL_CHANNELS
+            self.write_voice(reg & 0xF0, reg & 0x0F, value)
+        else
+            self.write_operator(reg, value)
+
+    fn write_operator(self: @&Opl2, reg: i64, value: i64)
+        let which: i64 = match operator_at(reg & 0x1F)
+            Some(n) => n
+            None => return
+        var op: Op = self.ops.get(which)
+        match reg & 0xE0
+            REG_MODE =>
+                op.keyscale_rate = (value & 0x10) != 0
+                op.sustained = (value & 0x20) != 0
+                op.mult2 = MULT2[value & 15]
+            REG_LEVEL =>
+                op.ksl = value >> 6
+                op.level = value & 63
+            REG_ATTACK =>
+                op.attack = value >> 4
+                op.decay = value & 15
+            REG_SUSTAIN =>
+                op.sustain_level = value >> 4
+                op.release = value & 15
+            REG_WAVE => op.wave = value & 3
+            _ => return
+        let v: Voice = self.voices.get(voice_of(which))
+        op.refresh(@v)
+        self.ops.set(which, op)
+
+    fn write_voice(self: @&Opl2, kind: i64, index: i64, value: i64)
+        if index >= OPL_CHANNELS
+            return
+        var v: Voice = self.voices.get(index)
+        let was_keyed: bool = v.keyed
+        match kind
+            REG_FNUM_LOW => v.fnum = (v.fnum & 0x300) | value
+            REG_KEY_BLOCK =>
+                v.fnum = (v.fnum & 0xFF) | ((value & 3) << 8)
+                v.block = (value >> 2) & 7
+                v.keyed = (value & 0x20) != 0
+            REG_FEEDBACK =>
+                v.feedback = (value >> 1) & 7
+                v.additive = (value & 1) != 0
+            _ => return
+        self.voices.set(index, v)
+        let first: i64 = (index / 3) * 6 + (index % 3)
+        for slot in 0..2
+            var op: Op = self.ops.get(first + slot * 3)
+            op.refresh(@v)
+            if v.keyed and not was_keyed
+                op.key_on()
+            if was_keyed and not v.keyed
+                op.key_off()
+            self.ops.set(first + slot * 3, op)
+
+    # Whether any voice is sounding.
+    pub fn sounding(self: @Opl2) -> bool
+        for i in 0..OPERATORS
+            match self.ops.get(i).stage
+                Off => pass
+                Attack | Decay | Sustain | Release => return true
+        false
+
+    # The next sample, every voice summed: 16.16, so a full-scale voice is 65536.
+    pub fn sample(self: @&Opl2) -> i64
+        var sum: i64 = 0
+        for c in 0..OPL_CHANNELS
+            let first: i64 = (c / 3) * 6 + (c % 3)
+            var m: Op = self.ops.get(first)
+            var k: Op = self.ops.get(first + 3)
+            let v: Voice = self.voices.get(c)
+            if is_off(m.stage) and is_off(k.stage)
+                continue
+            m.advance()
+            k.advance()
+            var feedback: i64 = 0
+            if v.feedback > 0
+                feedback = ((m.out + m.last) >> (FEEDBACK_SHIFT - v.feedback)) << FEEDBACK_SCALE
+            m.last = m.out
+            m.out = m.tone(feedback)
+            if v.additive
+                sum += m.out + k.tone(0)
+            else
+                sum += k.tone(m.out << MOD_SHIFT)
+            self.ops.set(first, m)
+            self.ops.set(first + 3, k)
+        sum
+
+fn is_off(s: Stage) -> bool
+    match s
+        Off => true
+        Attack | Decay | Sustain | Release => false

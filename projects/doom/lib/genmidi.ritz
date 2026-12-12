@@ -1,0 +1,118 @@
+# genmidi: the OPL2 instrument bank in a wad's GENMIDI lump: what to write to
+# the chip's registers to play General MIDI program 0..127, and the
+# percussion that follows.
+import ritzlib.endian { endian_read_u16_le }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+const MAGIC: [8]u8 = ['#', 'O', 'P', 'L', '_', 'I', 'I', '#']
+const HEADER: i64 = 8
+const INSTRUMENT_BYTES: i64 = 36
+pub const INSTRUMENTS: i64 = 175
+const BANK_BYTES: i64 = 6308
+
+const FLAG_FIXED_NOTE: i64 = 1
+const FLAG_DOUBLE_VOICE: i64 = 4
+const VOICE_OFFSET: i64 = 4
+const VOICE_BYTES: i64 = 16
+const CARRIER_OFFSET: i64 = 7
+const NOTE_OFFSET_AT: i64 = 14
+
+# First percussion instrument and the note it plays.
+pub const FIRST_PERCUSSION: i64 = 128
+pub const FIRST_PERCUSSION_NOTE: i64 = 35
+
+# Why a lump is not a bank.
+pub enum BankError
+    Truncated
+    BadHeader
+    NoMem
+
+# One operator's register values: 0x20, 0x60, 0x80, 0xE0, then the key
+# scale bits and total level that make up 0x40.
+pub struct Operator
+    tremolo: i64
+    attack: i64
+    sustain: i64
+    waveform: i64
+    scale: i64
+    level: i64
+
+# One voice of an instrument: both operators, the feedback and connection
+# byte (register 0xC0), and the semitones added to the note.
+pub struct Timbre
+    modulator: Operator
+    feedback: i64
+    carrier: Operator
+    note_offset: i64
+
+pub struct Instrument
+    fixed_note: Option<i64>     # the pitch it always plays, when it is fixed
+    double: bool                # sounds `second` as well as `first`
+    fine_tune: i64              # 128 is none
+    first: Timbre
+    second: Timbre
+
+# The instruments of one lump.
+pub struct Bank
+    bytes: Vec<u8>
+
+# A bank with no instruments: every note finds none and stays silent.
+pub fn bank_empty() -> Bank
+    Bank { bytes: vec_new<u8>() }
+
+fn operator_at(buf: [u8], at: i64) -> Operator
+    Operator {
+        tremolo: buf[at] as i64,
+        attack: buf[at + 1] as i64,
+        sustain: buf[at + 2] as i64,
+        waveform: buf[at + 3] as i64,
+        scale: buf[at + 4] as i64,
+        level: buf[at + 5] as i64,
+    }
+
+fn timbre_at(buf: [u8], at: i64) -> Timbre
+    var offset: i64 = endian_read_u16_le(buf, at + NOTE_OFFSET_AT) as i64
+    if offset >= 32768
+        offset -= 65536
+    Timbre {
+        modulator: operator_at(buf, at),
+        feedback: buf[at + 6] as i64,
+        carrier: operator_at(buf, at + CARRIER_OFFSET),
+        note_offset: offset,
+    }
+
+# The bank in a GENMIDI lump (its 8-byte tag, then 175 instruments of 36
+# bytes; the names that follow are not read).
+pub fn bank_from_lump(lump: [u8]) -> Result<Bank, BankError>
+    if lump.len < BANK_BYTES
+        return Err(BankError.Truncated)
+    for i in 0..HEADER
+        if lump[i] != MAGIC[i]
+            return Err(BankError.BadHeader)
+    var bytes: Vec<u8> = vec_with_cap<u8>(BANK_BYTES)
+    for i in 0..BANK_BYTES
+        if not bytes.push(lump[i])
+            return Err(BankError.NoMem)
+    Ok(Bank { bytes: bytes })
+
+impl Bank
+    # Instrument `index`: General MIDI programs 0..127, then percussion for
+    # notes 35.. . None for an index outside the bank, or in an empty one.
+    pub fn instrument(self: @Bank, index: i64) -> Option<Instrument>
+        if index < 0 or index >= INSTRUMENTS or self.bytes.len < BANK_BYTES
+            return None
+        let all: [u8] = span_from_vec<u8>(@self.bytes)
+        let start: i64 = HEADER + index * INSTRUMENT_BYTES
+        let buf: [u8] = all.slice(start, start + INSTRUMENT_BYTES)
+        let flags: i64 = endian_read_u16_le(buf, 0) as i64
+        let fixed: i64 = buf[3] as i64
+        Some(Instrument {
+            fixed_note: if (flags & FLAG_FIXED_NOTE) != 0 then Some(fixed) else None,
+            double: (flags & FLAG_DOUBLE_VOICE) != 0,
+            fine_tune: buf[2] as i64,
+            first: timbre_at(buf, VOICE_OFFSET),
+            second: timbre_at(buf, VOICE_OFFSET + VOICE_BYTES),
+        })

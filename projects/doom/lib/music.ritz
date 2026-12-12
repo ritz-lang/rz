@@ -1,0 +1,381 @@
+# music: a song played through an OPL2 with the wad's GENMIDI voices, one 48
+# kHz mono sample at a time, looping at its end.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.genmidi { Bank, BankError, Instrument, Operator, Timbre, bank_empty, bank_from_lump }
+import lib.genmidi { FIRST_PERCUSSION, FIRST_PERCUSSION_NOTE }
+import lib.opl { OPL_CHANNELS, Opl2, SAMPLE_RATE }
+import lib.song { Event, EventKind, Song, SongError, song_from_lump }
+
+const MIDI_CHANNELS: i64 = 16
+const PERCUSSION: i64 = 9
+const LAST_PERCUSSION_NOTE: i64 = 81
+const GM_PROGRAMS: i64 = 128
+const MICROS: i64 = 1000000
+const LOUDEST: i64 = 127
+const BEND_CENTRE: i64 = 8192
+# A full bend is two semitones; notes are held in 1/256 semitones.
+const BEND_PER_SEMITONE_256: i64 = 16
+const NOTE_FRAC: i64 = 256
+const MAX_NOTE: i64 = 127
+const FINE_TUNE_CENTRE: i64 = 128
+# Fine tuning is 1/32 semitone a step of half the byte.
+const FINE_TUNE_TO_256: i64 = 8
+const INITIAL_VOLUME: i64 = 100
+# The quietest note is this many total-level steps (0.75 dB) below the loudest.
+const QUIET_STEPS: i64 = 48
+const LEVEL_MAX: i64 = 63
+# The voice sum is scaled down so one voice at full scale is a quarter of 16 bits.
+const OUT_SHIFT: i64 = 3
+const OCTAVE_NOTES: i64 = 12
+const MIDDLE_OCTAVE: i64 = 5
+const CHIP_CLOCK: i64 = 49716
+const FNUM_MAX: i64 = 1023
+const BLOCK_MAX: i64 = 7
+const FNUM_BITS: i64 = 20
+const KEY_ON: i64 = 0x20
+const CONNECTION: i64 = 1
+
+# Frequencies of the notes 60..71, in mHz.
+const MIDDLE_OCTAVE_MHZ: [12]i64 = [
+    261626, 277183, 293665, 311127, 329628, 349228, 369994, 391995, 415305, 440000, 466164, 493883
+]
+
+const REG_MODE: i64 = 0x20
+const REG_LEVEL: i64 = 0x40
+const REG_ATTACK: i64 = 0x60
+const REG_SUSTAIN: i64 = 0x80
+const REG_FNUM_LOW: i64 = 0xA0
+const REG_KEY_BLOCK: i64 = 0xB0
+const REG_FEEDBACK: i64 = 0xC0
+const REG_WAVE: i64 = 0xE0
+
+# Why a pair of lumps did not become music.
+pub enum MusicError
+    Song(SongError)
+    Bank(BankError)
+    NoMem
+
+# One chip voice and the note it holds.
+struct Slot
+    channel: i64                # the MIDI channel that owns it
+    note: i64                   # as the song named it
+    sounding: i64               # the note the instrument plays for it
+    keyed: bool
+    age: i64                    # when it started
+    note_256: i64               # pitch sounding, 1/256 semitone
+    timbre: Timbre
+    second: bool                # the instrument's second voice
+    fine_tune: i64
+    loudness: i64
+
+struct Channel
+    program: i64
+    volume: i64
+    bend: i64
+
+fn quiet_operator() -> Operator
+    Operator { tremolo: 0, attack: 0, sustain: 0, waveform: 0, scale: 0, level: LEVEL_MAX }
+
+fn quiet_timbre() -> Timbre
+    Timbre { modulator: quiet_operator(), feedback: 0, carrier: quiet_operator(), note_offset: 0 }
+
+fn idle_slot() -> Slot
+    Slot {
+        channel: 0, note: 0, sounding: 0, keyed: false, age: 0, note_256: 0,
+        timbre: quiet_timbre(), second: false, fine_tune: FINE_TUNE_CENTRE, loudness: 0,
+    }
+
+# The song playing, the voices it has taken, and where it is.
+pub struct Music
+    song: Song
+    bank: Bank
+    chip: Opl2
+    slots: Vec<Slot>
+    channels: Vec<Channel>
+    next: i64                   # the next event to play
+    frames: i64                 # samples rendered since the song (re)started
+    started: i64                # notes started, which orders the voices by age
+    loops: i64                  # times the song has come round
+
+# The chip register offset of voice `slot`'s modulator; the carrier is 3 on.
+fn operator_register(slot: i64) -> i64
+    (slot / 3) * 8 + (slot % 3)
+
+fn midi_note_in_range(n: i64) -> i64
+    if n < 0
+        return 0
+    if n > MAX_NOTE
+        return MAX_NOTE
+    n
+
+# The frequency of whole note `n`, in mHz, by halving or doubling the
+# middle octave.
+fn note_mhz(n: i64) -> i64
+    let octave: i64 = n / OCTAVE_NOTES
+    let base: i64 = MIDDLE_OCTAVE_MHZ[n % OCTAVE_NOTES]
+    if octave >= MIDDLE_OCTAVE
+        return base << (octave - MIDDLE_OCTAVE)
+    base >> (MIDDLE_OCTAVE - octave)
+
+# F-number and block for a pitch in 1/256 semitones: the lowest block whose
+# F-number fits 10 bits.
+fn pitch_registers(note_256: i64) -> (i64, i64)
+    var pitch: i64 = note_256
+    if pitch < 0
+        pitch = 0
+    if pitch > MAX_NOTE * NOTE_FRAC
+        pitch = MAX_NOTE * NOTE_FRAC
+    let whole: i64 = pitch / NOTE_FRAC
+    let frac: i64 = pitch % NOTE_FRAC
+    let low: i64 = note_mhz(whole)
+    let high: i64 = note_mhz(midi_note_in_range(whole + 1))
+    let mhz: i64 = low + (high - low) * frac / NOTE_FRAC
+    for block in 0..=BLOCK_MAX
+        let fnum: i64 = (mhz << (FNUM_BITS - block)) / (CHIP_CLOCK * 1000)
+        if fnum <= FNUM_MAX or block == BLOCK_MAX
+            return (if fnum > FNUM_MAX then FNUM_MAX else fnum, block)
+    (FNUM_MAX, BLOCK_MAX)
+
+impl Music
+    # Nothing playing, with the chip ready. None when memory is short.
+    pub fn silent() -> Option<Music>
+        let chip: Opl2 = Opl2.new()?
+        var slots: Vec<Slot> = vec_new<Slot>()
+        for _ in 0..OPL_CHANNELS
+            if not slots.push(idle_slot())
+                return None
+        var channels: Vec<Channel> = vec_new<Channel>()
+        for _ in 0..MIDI_CHANNELS
+            if not channels.push(Channel { program: 0, volume: INITIAL_VOLUME, bend: BEND_CENTRE })
+                return None
+        Some(Music {
+            song: Song { events: vec_new<Event>(), end_us: 0 },
+            bank: bank_empty(),
+            chip: chip,
+            slots: slots,
+            channels: channels,
+            next: 0,
+            frames: 0,
+            started: 0,
+            loops: 0,
+        })
+
+    # `song` voiced by `bank`, from its start.
+    pub fn with(song: Song, bank: Bank) -> Option<Music>
+        var music: Music = Music.silent()?
+        music.song = song
+        music.bank = bank
+        Some(music)
+
+    # The music in a MUS or MIDI lump, voiced by a GENMIDI lump.
+    pub fn from_lumps(music: [u8], genmidi: [u8]) -> Result<Music, MusicError>
+        let song: Song = match song_from_lump(music)
+            Ok(s) => s
+            Err(e) => return Err(MusicError.Song(e))
+        let bank: Bank = match bank_from_lump(genmidi)
+            Ok(b) => b
+            Err(e) => return Err(MusicError.Bank(e))
+        match Music.with(song, bank)
+            Some(m) => Ok(m)
+            None => Err(MusicError.NoMem)
+
+    # True when there is a song to play.
+    pub fn has_song(self: @Music) -> bool
+        self.song.events.len > 0
+
+    # Times the song has played through and started again.
+    pub fn loops(self: @Music) -> i64
+        self.loops
+
+    # Chip voices sounding or still fading.
+    pub fn voices(self: @Music) -> i64
+        var n: i64 = 0
+        for i in 0..self.slots.len
+            if self.slots.get(i).keyed
+                n += 1
+        n
+
+    # The song from its start with the chip cleared: nothing rings on.
+    pub fn restart(self: @&Music)
+        self.chip.reset()
+        for i in 0..self.slots.len
+            self.slots.set(i, idle_slot())
+        self.rewind()
+
+    # Back to the first event with every note released, so tails fade out.
+    fn rewind(self: @&Music)
+        for i in 0..self.slots.len
+            self.release_slot(i)
+        for i in 0..self.channels.len
+            self.channels.set(i, Channel { program: 0, volume: INITIAL_VOLUME, bend: BEND_CENTRE })
+        self.next = 0
+        self.frames = 0
+
+    # The next mono sample, 16-bit scale at full volume: 0 with no song.
+    # Past the song's last event it goes round again.
+    pub fn sample(self: @&Music) -> i64
+        if not self.has_song()
+            return 0
+        let now: i64 = self.frames * MICROS / SAMPLE_RATE
+        while self.next < self.song.events.len and self.song.events.get(self.next).at <= now
+            self.play(self.song.events.get(self.next))
+            self.next += 1
+        if self.next >= self.song.events.len and now >= self.song.end_us
+            self.loops += 1
+            self.rewind()
+        self.frames += 1
+        self.chip.sample() >> OUT_SHIFT
+
+    fn play(self: @&Music, e: Event)
+        match e.kind
+            NoteOn => self.note_on(e.channel, e.a, e.b)
+            NoteOff => self.note_off(e.channel, e.a)
+            Pitch => self.bend(e.channel, e.a)
+            Program => self.set_program(e.channel, e.a)
+            Volume => self.set_volume(e.channel, e.a)
+            Silence =>
+                for i in 0..self.slots.len
+                    if self.slots.get(i).channel == e.channel
+                        self.release_slot(i)
+            Pan | Tempo => pass
+
+    fn set_program(self: @&Music, channel: i64, program: i64)
+        var c: Channel = self.channels.get(channel)
+        c.program = program
+        self.channels.set(channel, c)
+
+    fn set_volume(self: @&Music, channel: i64, volume: i64)
+        var c: Channel = self.channels.get(channel)
+        c.volume = volume
+        self.channels.set(channel, c)
+        for i in 0..self.slots.len
+            let s: Slot = self.slots.get(i)
+            if s.keyed and s.channel == channel
+                self.write_levels(i, s.timbre, s.loudness * volume / LOUDEST)
+
+    fn bend(self: @&Music, channel: i64, value: i64)
+        var c: Channel = self.channels.get(channel)
+        c.bend = value
+        self.channels.set(channel, c)
+        for i in 0..self.slots.len
+            var s: Slot = self.slots.get(i)
+            if s.keyed and s.channel == channel
+                s.note_256 = self.pitch_of(@s, value)
+                self.slots.set(i, s)
+                self.write_pitch(i, s.note_256, true)
+
+    # The instrument for `note` on `channel`: its program, or percussion.
+    fn instrument_for(self: @Music, channel: i64, note: i64) -> Option<Instrument>
+        if channel == PERCUSSION
+            if note < FIRST_PERCUSSION_NOTE or note > LAST_PERCUSSION_NOTE
+                return None
+            return self.bank.instrument(FIRST_PERCUSSION + note - FIRST_PERCUSSION_NOTE)
+        self.bank.instrument(self.channels.get(channel).program % GM_PROGRAMS)
+
+    # Where a slot's note sounds, in 1/256 semitones, bent by `bend`.
+    fn pitch_of(self: @Music, s: @Slot, bend: i64) -> i64
+        let bent: i64 = (bend - BEND_CENTRE) / BEND_PER_SEMITONE_256
+        var pitch: i64 = (s.sounding + s.timbre.note_offset) * NOTE_FRAC + bent
+        if s.second
+            pitch += (s.fine_tune / 2 - FINE_TUNE_CENTRE / 2) * FINE_TUNE_TO_256
+        pitch
+
+    fn note_on(self: @&Music, channel: i64, note: i64, velocity: i64)
+        let instrument: Instrument = match self.instrument_for(channel, note)
+            Some(i) => i
+            None => return
+        self.note_off(channel, note)
+        let sounds: i64 = if instrument.double then 2 else 1
+        for voice in 0..sounds
+            let timbre: Timbre = if voice == 0 then instrument.first else instrument.second
+            let slot: i64 = self.take_slot()
+            let sounding: i64 = match instrument.fixed_note
+                Some(n) => n
+                None => note
+            self.started += 1
+            var placed: Slot = Slot {
+                channel: channel,
+                note: note,
+                keyed: true,
+                age: self.started,
+                note_256: 0,
+                sounding: sounding,
+                timbre: timbre,
+                second: voice == 1,
+                fine_tune: instrument.fine_tune,
+                loudness: velocity,
+            }
+            placed.note_256 = self.pitch_of(@placed, self.channels.get(channel).bend)
+            self.slots.set(slot, placed)
+            self.write_voice(slot, timbre)
+            self.write_levels(slot, timbre, velocity * self.channels.get(channel).volume / LOUDEST)
+            self.write_pitch(slot, placed.note_256, true)
+
+    fn note_off(self: @&Music, channel: i64, note: i64)
+        for i in 0..self.slots.len
+            let s: Slot = self.slots.get(i)
+            if s.keyed and s.channel == channel and s.note == note
+                self.release_slot(i)
+
+    # The voice to give a new note: the longest up, else the oldest sounding.
+    fn take_slot(self: @Music) -> i64
+        var best: i64 = 0
+        var best_age: i64 = -1
+        for i in 0..self.slots.len
+            let s: Slot = self.slots.get(i)
+            let age: i64 = if s.keyed then s.age + self.started else s.age
+            if best_age < 0 or age < best_age
+                best = i
+                best_age = age
+        best
+
+    fn release_slot(self: @&Music, slot: i64)
+        var s: Slot = self.slots.get(slot)
+        if not s.keyed
+            return
+        s.keyed = false
+        self.slots.set(slot, s)
+        self.write_pitch(slot, s.note_256, false)
+
+    # Programs the voice's operators and feedback.
+    fn write_voice(self: @&Music, slot: i64, t: Timbre)
+        let m: i64 = operator_register(slot)
+        let c: i64 = m + 3
+        self.chip.write(REG_FNUM_LOW + slot, 0)
+        self.chip.write(REG_KEY_BLOCK + slot, 0)
+        self.write_operator(m, t.modulator)
+        self.write_operator(c, t.carrier)
+        self.chip.write(REG_FEEDBACK + slot, t.feedback)
+
+    fn write_operator(self: @&Music, at: i64, op: Operator)
+        self.chip.write(REG_MODE + at, op.tremolo)
+        self.chip.write(REG_ATTACK + at, op.attack)
+        self.chip.write(REG_SUSTAIN + at, op.sustain)
+        self.chip.write(REG_WAVE + at, op.waveform)
+
+    # Total levels for a note of `loud` (0..127): the carrier is quieter
+    # as it is, and so is the modulator when the two are added.
+    fn write_levels(self: @&Music, slot: i64, t: Timbre, loud: i64)
+        let m: i64 = operator_register(slot)
+        let extra: i64 = (LOUDEST - loud) * QUIET_STEPS / LOUDEST
+        self.chip.write(REG_LEVEL + m + 3, t.carrier.scale | quieter(t.carrier.level, extra))
+        if (t.feedback & CONNECTION) != 0
+            self.chip.write(REG_LEVEL + m, t.modulator.scale | quieter(t.modulator.level, extra))
+        else
+            self.chip.write(REG_LEVEL + m, t.modulator.scale | t.modulator.level)
+
+    # Frequency registers; `on` sets the key.
+    fn write_pitch(self: @&Music, slot: i64, note_256: i64, on: bool)
+        let (fnum, block) = pitch_registers(note_256)
+        self.chip.write(REG_FNUM_LOW + slot, fnum & 0xFF)
+        let key: i64 = if on then KEY_ON else 0
+        self.chip.write(REG_KEY_BLOCK + slot, key | (block << 2) | (fnum >> 8))
+
+fn quieter(level: i64, extra: i64) -> i64
+    let total: i64 = level + extra
+    if total > LEVEL_MAX
+        return LEVEL_MAX
+    total

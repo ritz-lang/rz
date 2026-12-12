@@ -1,0 +1,314 @@
+# song: a MUS or standard MIDI lump as channel events in time order.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+const MUS_MAGIC_LEN: i64 = 4
+const MUS_HEADER: i64 = 16
+const MUS_TICKS_PER_SECOND: i64 = 140
+const MUS_PERCUSSION: i64 = 15
+const MIDI_PERCUSSION: i64 = 9
+const MUS_FULL_VELOCITY: i64 = 127
+const MUS_BEND_UNIT: i64 = 64
+const MUS_CHANNELS: i64 = 16
+const MICROS: i64 = 1000000
+
+const SMF_HEADER: i64 = 14
+const SMF_DEFAULT_TEMPO: i64 = 500000
+const SMF_MAX_TRACKS: i64 = 64
+const SMF_SMPTE: i64 = 0x8000
+const SMF_BEND_SHIFT: i64 = 7
+const VLQ_MAX_BYTES: i64 = 4
+
+const CTRL_VOLUME: i64 = 7
+const CTRL_PAN: i64 = 10
+const CTRL_ALL_SOUND_OFF: i64 = 120
+const CTRL_ALL_NOTES_OFF: i64 = 123
+
+const MUS_CTRL_PROGRAM: i64 = 0
+const MUS_CTRL_VOLUME: i64 = 3
+const MUS_CTRL_PAN: i64 = 4
+const MUS_SYS_SOUNDS_OFF: i64 = 10
+const MUS_SYS_NOTES_OFF: i64 = 11
+const MUS_SYS_RESET: i64 = 14
+
+const MUS_RELEASE: i64 = 0
+const MUS_PLAY: i64 = 1
+const MUS_BEND: i64 = 2
+const MUS_SYSTEM: i64 = 3
+const MUS_CONTROLLER: i64 = 4
+const MUS_END_OF_MEASURE: i64 = 5
+const MUS_FINISH: i64 = 6
+
+# Why a lump is not a song.
+pub enum SongError
+    Truncated
+    BadFormat
+    NoMem
+
+# What an event does. `Tempo` exists only while an SMF is read.
+pub enum EventKind: u8
+    NoteOff
+    NoteOn
+    Pitch
+    Program
+    Volume
+    Pan
+    Silence
+    Tempo
+
+# One event on a MIDI channel (percussion on 9) at `at` microseconds. `a` is
+# the note, the 14-bit bend (8192 is centre), the instrument or the 7-bit
+# controller value; `b` is a note's velocity.
+pub struct Event
+    at: i64
+    kind: EventKind
+    channel: i64
+    a: i64
+    b: i64
+
+# A tune: its events, oldest first, and when it ends.
+pub struct Song
+    events: Vec<Event>
+    end_us: i64
+
+# The events of a MUS lump (magic MUS 0x1A) or a standard MIDI file.
+pub fn song_from_lump(lump: [u8]) -> Result<Song, SongError>
+    if lump.len < MUS_MAGIC_LEN
+        return Err(SongError.Truncated)
+    if has_magic(lump, 'M', 'U', 'S', 0x1A)
+        return song_from_mus(lump)
+    if has_magic(lump, 'M', 'T', 'h', 'd')
+        return song_from_midi(lump)
+    Err(SongError.BadFormat)
+
+fn has_magic(buf: [u8], a: u8, b: u8, c: u8, d: u8) -> bool
+    buf[0] == a and buf[1] == b and buf[2] == c and buf[3] == d
+
+fn need(buf: [u8], at: i64, n: i64) -> Result<(), SongError>
+    if at < 0 or n < 0 or at > buf.len or n > buf.len - at
+        return Err(SongError.Truncated)
+    Ok(())
+
+fn byte_at(buf: [u8], at: i64) -> Result<i64, SongError>
+    need(buf, at, 1)?
+    Ok(buf[at] as i64)
+
+# A 7-bit data byte.
+fn data_at(buf: [u8], at: i64) -> Result<i64, SongError>
+    Ok(byte_at(buf, at)? & 127)
+
+fn u16_le(buf: [u8], at: i64) -> Result<i64, SongError>
+    need(buf, at, 2)?
+    Ok((buf[at] as i64) | ((buf[at + 1] as i64) << 8))
+
+fn u16_be(buf: [u8], at: i64) -> Result<i64, SongError>
+    need(buf, at, 2)?
+    Ok(((buf[at] as i64) << 8) | (buf[at + 1] as i64))
+
+fn u32_be(buf: [u8], at: i64) -> Result<i64, SongError>
+    need(buf, at, 4)?
+    let high: i64 = ((buf[at] as i64) << 24) | ((buf[at + 1] as i64) << 16)
+    Ok(high | ((buf[at + 2] as i64) << 8) | (buf[at + 3] as i64))
+
+fn push_event(out: @&Vec<Event>, at: i64, kind: EventKind, ch: i64, a: i64, b: i64) -> Result<(), SongError>
+    if not out.push(Event { at: at, kind: kind, channel: ch, a: a, b: b })
+        return Err(SongError.NoMem)
+    Ok(())
+
+# The MIDI channel for a MUS one: MUS keeps percussion on 15, MIDI on 9.
+fn midi_channel(mus: i64) -> i64
+    if mus == MUS_PERCUSSION
+        return MIDI_PERCUSSION
+    if mus == MIDI_PERCUSSION
+        return MUS_PERCUSSION
+    mus
+
+# A big-endian variable-length quantity at `at`, and the offset after it.
+fn read_vlq(buf: [u8], at: i64) -> Result<(i64, i64), SongError>
+    var value: i64 = 0
+    var i: i64 = at
+    for _ in 0..VLQ_MAX_BYTES
+        let b: i64 = byte_at(buf, i)?
+        i += 1
+        value = value * 128 + (b & 127)
+        if b < 128
+            return Ok((value, i))
+    Err(SongError.BadFormat)
+
+fn song_from_mus(buf: [u8]) -> Result<Song, SongError>
+    if buf.len < MUS_HEADER
+        return Err(SongError.Truncated)
+    var i: i64 = u16_le(buf, 6)?
+    var events: Vec<Event> = vec_new<Event>()
+    var velocity: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for c in 0..MUS_CHANNELS
+        velocity[c] = MUS_FULL_VELOCITY
+    var ticks: i64 = 0
+    while i < buf.len
+        let head: i64 = byte_at(buf, i)?
+        let kind: i64 = (head >> 4) & 7
+        if kind == MUS_FINISH
+            break
+        let at: i64 = ticks * MICROS / MUS_TICKS_PER_SECOND
+        i = read_mus_event(buf, i + 1, head, at, @&velocity, @&events)?
+        if (head & 0x80) != 0
+            let (delay, after) = read_vlq(buf, i)?
+            ticks += delay
+            i = after
+    Ok(Song { events: events, end_us: ticks * MICROS / MUS_TICKS_PER_SECOND })
+
+# The MUS event whose head byte `head` is just before `at`; the offset after
+# its data. `velocity` holds each channel's last note velocity.
+fn read_mus_event(buf: [u8], at: i64, head: i64, time: i64, velocity: @&[16]i64, events: @&Vec<Event>) -> Result<i64, SongError>
+    let mus_channel: i64 = head & 15
+    let channel: i64 = midi_channel(mus_channel)
+    match (head >> 4) & 7
+        MUS_RELEASE =>
+            push_event(events, time, EventKind.NoteOff, channel, data_at(buf, at)?, 0)?
+            Ok(at + 1)
+        MUS_PLAY =>
+            let note: i64 = data_at(buf, at)?
+            var next: i64 = at + 1
+            if (buf[at] & 0x80) != 0
+                velocity[mus_channel] = byte_at(buf, next)? & 127
+                next += 1
+            push_event(events, time, EventKind.NoteOn, channel, note, velocity[mus_channel])?
+            Ok(next)
+        MUS_BEND =>
+            let bend: i64 = byte_at(buf, at)? * MUS_BEND_UNIT
+            push_event(events, time, EventKind.Pitch, channel, bend, 0)?
+            Ok(at + 1)
+        MUS_SYSTEM =>
+            let first: i64 = data_at(buf, at)?
+            let silencing: bool = first == MUS_SYS_SOUNDS_OFF or first == MUS_SYS_NOTES_OFF
+            if silencing or first == MUS_SYS_RESET
+                push_event(events, time, EventKind.Silence, channel, 0, 0)?
+            Ok(at + 1)
+        MUS_CONTROLLER =>
+            let first: i64 = data_at(buf, at)?
+            let value: i64 = data_at(buf, at + 1)?
+            match first
+                MUS_CTRL_PROGRAM => push_event(events, time, EventKind.Program, channel, value, 0)?
+                MUS_CTRL_VOLUME => push_event(events, time, EventKind.Volume, channel, value, 0)?
+                MUS_CTRL_PAN => push_event(events, time, EventKind.Pan, channel, value, 0)?
+                _ => pass
+            Ok(at + 2)
+        MUS_END_OF_MEASURE => Ok(at)
+        _ => Err(SongError.BadFormat)
+
+# One track's events, `at` in ticks, appended to `events`. The offset after
+# the track is `track_end`.
+fn read_track(buf: [u8], start: i64, track_end: i64, events: @&Vec<Event>) -> Result<(), SongError>
+    var i: i64 = start
+    var tick: i64 = 0
+    var running: i64 = 0
+    while i < track_end
+        let (delta, after) = read_vlq(buf, i)?
+        tick += delta
+        i = after
+        var status: i64 = byte_at(buf, i)?
+        if status >= 0x80
+            i += 1
+            running = status
+        else
+            status = running
+        if status < 0x80
+            return Err(SongError.BadFormat)
+        if status == 0xFF
+            let meta: i64 = byte_at(buf, i)?
+            let (len, past) = read_vlq(buf, i + 1)?
+            need(buf, past, len)?
+            if meta == 0x51 and len == 3
+                let high: i64 = ((buf[past] as i64) << 16) | ((buf[past + 1] as i64) << 8)
+                let tempo: i64 = high | (buf[past + 2] as i64)
+                push_event(events, tick, EventKind.Tempo, 0, tempo, 0)?
+            i = past + len
+        else if status == 0xF0 or status == 0xF7
+            let (len, past) = read_vlq(buf, i)?
+            need(buf, past, len)?
+            i = past + len
+        else
+            i = read_channel_event(buf, i, status, tick, events)?
+    Ok(())
+
+# The channel message `status` with its data at `at`; the offset after it.
+fn read_channel_event(buf: [u8], at: i64, status: i64, tick: i64, events: @&Vec<Event>) -> Result<i64, SongError>
+    let kind: i64 = status >> 4
+    let channel: i64 = status & 15
+    let first: i64 = byte_at(buf, at)? & 127
+    if kind == 0xC or kind == 0xD
+        if kind == 0xC
+            push_event(events, tick, EventKind.Program, channel, first, 0)?
+        return Ok(at + 1)
+    let second: i64 = byte_at(buf, at + 1)? & 127
+    match kind
+        0x8 => push_event(events, tick, EventKind.NoteOff, channel, first, 0)?
+        0x9 =>
+            if second == 0
+                push_event(events, tick, EventKind.NoteOff, channel, first, 0)?
+            else
+                push_event(events, tick, EventKind.NoteOn, channel, first, second)?
+        0xB =>
+            if first == CTRL_VOLUME
+                push_event(events, tick, EventKind.Volume, channel, second, 0)?
+            if first == CTRL_PAN
+                push_event(events, tick, EventKind.Pan, channel, second, 0)?
+            if first == CTRL_ALL_SOUND_OFF or first == CTRL_ALL_NOTES_OFF
+                push_event(events, tick, EventKind.Silence, channel, 0, 0)?
+        0xE =>
+            let bend: i64 = (second << SMF_BEND_SHIFT) | first
+            push_event(events, tick, EventKind.Pitch, channel, bend, 0)?
+        _ => pass
+    Ok(at + 2)
+
+fn song_from_midi(buf: [u8]) -> Result<Song, SongError>
+    need(buf, 0, SMF_HEADER)?
+    let tracks: i64 = u16_be(buf, 10)?
+    let division: i64 = u16_be(buf, 12)?
+    if division == 0 or (division & SMF_SMPTE) != 0 or tracks > SMF_MAX_TRACKS
+        return Err(SongError.BadFormat)
+    let first_track: i64 = 8 + u32_be(buf, 4)?
+    var raw: Vec<Event> = vec_new<Event>()
+    var heads: Vec<i64> = vec_new<i64>()
+    var ends: Vec<i64> = vec_new<i64>()
+    var at: i64 = first_track
+    while at + 8 <= buf.len
+        let len: i64 = u32_be(buf, at + 4)?
+        need(buf, at + 8, len)?
+        if has_magic(buf.slice(at, at + 4), 'M', 'T', 'r', 'k')
+            if not heads.push(raw.len)
+                return Err(SongError.NoMem)
+            read_track(buf, at + 8, at + 8 + len, @&raw)?
+            if not ends.push(raw.len)
+                return Err(SongError.NoMem)
+        at = at + 8 + len
+    merge_tracks(@raw, @heads, @ends, division)
+
+# The tracks' events in time order, ties to the earlier track, ticks turned
+# into microseconds by the tempo in force.
+fn merge_tracks(raw: @Vec<Event>, heads: @Vec<i64>, ends: @Vec<i64>, division: i64) -> Result<Song, SongError>
+    var next: Vec<i64> = vec_new<i64>()
+    for t in 0..heads.len
+        if not next.push(heads.get(t))
+            return Err(SongError.NoMem)
+    var events: Vec<Event> = vec_new<Event>()
+    var tempo: i64 = SMF_DEFAULT_TEMPO
+    var last_tick: i64 = 0
+    var us: i64 = 0
+    loop
+        var best: i64 = -1
+        for t in 0..next.len
+            if next.get(t) < ends.get(t)
+                if best < 0 or raw.get(next.get(t)).at < raw.get(next.get(best)).at
+                    best = t
+        if best < 0
+            break
+        let ev: Event = raw.get(next.get(best))
+        next.set(best, next.get(best) + 1)
+        us += (ev.at - last_tick) * tempo / division
+        last_tick = ev.at
+        match ev.kind
+            Tempo => tempo = ev.a
+            NoteOff | NoteOn | Pitch | Program | Volume | Pan | Silence =>
+                push_event(@&events, us, ev.kind, ev.channel, ev.a, ev.b)?
+    Ok(Song { events: events, end_us: us })

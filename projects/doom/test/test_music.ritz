@@ -1,0 +1,452 @@
+# music: a song through the OPL2 and the wad's GENMIDI bank, and the mixer
+# that puts it under the sound effects.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.audio { FULL, Mixer, centred }
+import lib.genmidi { INSTRUMENTS }
+import lib.music { Music, MusicError }
+import lib.opl { SAMPLE_RATE }
+import lib.play { Game, GameKey, game_from_file }
+import lib.sfx { Emitter, Sfx }
+import lib.sim { World, world_from_file }
+import lib.song { Event, EventKind, Song, SongError, song_from_lump }
+import lib.wad { track_name }
+
+const E1M1: StrView = "test/fixtures/e1m1.wad"
+const MAP: StrView = "test/fixtures/map.wad"
+const GENMIDI_BYTES: i64 = 11908
+const TRACK_BYTES: i64 = 50124
+const INSTRUMENT_BYTES: i64 = 36
+
+[[test_helper]]
+fn e1m1() -> World
+    match world_from_file(E1M1)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "e1m1 loads"
+            world_from_file(E1M1).unwrap()
+
+[[test_helper]]
+fn game_of(path: StrView) -> Game
+    match game_from_file(path)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the wad loads"
+            game_from_file(path).unwrap()
+
+# A bank whose instrument 0 is a plain sine: a muted modulator added to a
+# full-level carrier, holding while the key is down. With `double`, both its
+# voices sound.
+fn sine_bank(double: bool) -> Vec<u8>
+    var lump: Vec<u8> = vec_zeroed<u8>(GENMIDI_BYTES)
+    let tag: [8]u8 = ['#', 'O', 'P', 'L', '_', 'I', 'I', '#']
+    for i in 0..8
+        lump.set(i, tag[i])
+    if double
+        lump.set(8, 4)
+    for voice in 0..2
+        let at: i64 = 12 + voice * 16
+        lump.set(at, 0x21)
+        lump.set(at + 1, 0xF0)
+        lump.set(at + 2, 0x0F)
+        lump.set(at + 5, 63)
+        lump.set(at + 6, 1)
+        lump.set(at + 7, 0x21)
+        lump.set(at + 8, 0xF0)
+        lump.set(at + 9, 0x0F)
+    lump
+
+# A MUS lump of `score`.
+fn mus_of(score: @Vec<u8>) -> Vec<u8>
+    var lump: Vec<u8> = vec_new<u8>()
+    let head: [16]u8 = ['M', 'U', 'S', 0x1A, score.len as u8, 0, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    for b in head
+        lump.push(b)
+    for i in 0..score.len
+        lump.push(score.get(i))
+    lump
+
+fn push_all(v: @&Vec<u8>, bytes: [u8])
+    for b in bytes
+        v.push(b)
+
+# The score for `note` at `velocity` on MUS channel `channel`, held 2 s.
+fn held_note(channel: i64, note: i64, velocity: i64) -> Vec<u8>
+    var score: Vec<u8> = vec_new<u8>()
+    let bytes: [6]u8 = [0x90 | (channel as u8), (note | 0x80) as u8, velocity as u8, 0x82, 0x18, 0x60]
+    push_all(@&score, @bytes)
+    mus_of(@score)
+
+[[test_helper]]
+fn music_of(lump: @Vec<u8>, bank: @Vec<u8>) -> Music
+    match Music.from_lumps(span_from_vec<u8>(lump), span_from_vec<u8>(bank))
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the lumps make music"
+            Music.silent().unwrap()
+
+# Rising zero crossings over the next `n` samples.
+fn rises_in(m: @&Music, n: i64) -> i64
+    var rises: i64 = 0
+    var before: i64 = 0
+    for _ in 0..n
+        let s: i64 = m.sample()
+        if before <= 0 and s > 0
+            rises += 1
+        before = s
+    rises
+
+fn peak_of(m: @&Music, n: i64) -> i64
+    var peak: i64 = 0
+    for _ in 0..n
+        var s: i64 = m.sample()
+        if s < 0
+            s = 0 - s
+        if s > peak
+            peak = s
+    peak
+
+fn checksum(m: @&Music, n: i64) -> i64
+    var sum: i64 = 0
+    for i in 0..n
+        sum = (sum *% 31 +% m.sample()) +% i
+    sum
+
+fn same_name(a: [8]u8, b: [8]u8) -> bool
+    for i in 0..8
+        if a[i] != b[i]
+            return false
+    true
+
+[[test_helper]]
+fn count_kind(song: @Song, kind: EventKind) -> i64
+    var n: i64 = 0
+    for i in 0..song.events.len
+        if song.events.get(i).kind == kind
+            n += 1
+    n
+
+[[test]]
+fn test_music_e1m1_track_matches_the_reference_events() -> i32
+    let world: World = e1m1()
+    assert world.music.len == TRACK_BYTES, "the wad's D_E1M1"
+    let song: Song = match song_from_lump(span_from_vec<u8>(@world.music))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "D_E1M1 is a song"
+            song_from_lump(span_from_vec<u8>(@world.music)).unwrap()
+    assert song.events.len == 12200, "events"
+    assert count_kind(@song, EventKind.NoteOn) == 5483, "notes on"
+    assert count_kind(@song, EventKind.NoteOff) == 5483, "notes off"
+    assert count_kind(@song, EventKind.Pitch) == 955, "bends"
+    assert count_kind(@song, EventKind.Program) == 80, "program changes"
+    assert count_kind(@song, EventKind.Volume) == 96, "volumes"
+    assert count_kind(@song, EventKind.Pan) == 103, "pans"
+    assert song.end_us == 130570000, "26114 ticks of 5 ms"
+    let first: Event = song.events.get(0)
+    assert first.kind == EventKind.Pan and first.channel == 0 and first.a == 64 and first.at == 0, "opens with a centred pan"
+    let note: Event = song.events.get(13)
+    assert note.kind == EventKind.NoteOn and note.channel == 0 and note.a == 53 and note.b == 116, "then a note"
+    let last: Event = song.events.get(song.events.len - 1)
+    assert last.at == song.end_us, "the last event ends the song"
+    0
+
+[[test]]
+fn test_music_the_wad_gives_each_map_its_track() -> i32
+    let world: World = e1m1()
+    assert world.genmidi.len == GENMIDI_BYTES, "the bank"
+    let bare: Game = game_of(MAP)
+    assert not bare.mixer.has_music(), "a wad with no track plays none"
+    let full: Game = game_of(E1M1)
+    assert full.mixer.has_music(), "E1M1 has D_E1M1"
+    let e2m3: [8]u8 = ['E', '2', 'M', '3', 0, 0, 0, 0]
+    let want: [8]u8 = ['D', '_', 'E', '2', 'M', '3', 0, 0]
+    assert same_name(track_name(e2m3), want), "episode maps"
+    let map01: [8]u8 = ['M', 'A', 'P', '0', '1', 0, 0, 0]
+    let runnin: [8]u8 = ['D', '_', 'R', 'U', 'N', 'N', 'I', 'N']
+    assert same_name(track_name(map01), runnin), "DOOM II map 1"
+    let map32: [8]u8 = ['M', 'A', 'P', '3', '2', 0, 0, 0]
+    let ultima: [8]u8 = ['D', '_', 'U', 'L', 'T', 'I', 'M', 'A']
+    assert same_name(track_name(map32), ultima), "DOOM II map 32"
+    let map33: [8]u8 = ['M', 'A', 'P', '3', '3', 0, 0, 0]
+    let none: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert same_name(track_name(map33), none), "no 33rd map"
+    0
+
+[[test]]
+fn test_music_refuses_a_bad_song_or_bank() -> i32
+    let world: World = e1m1()
+    let junk: Vec<u8> = vec_zeroed<u8>(20)
+    match Music.from_lumps(span_from_vec<u8>(@junk), span_from_vec<u8>(@world.genmidi))
+        Ok(_) =>
+            assert false, "zeros are no song"
+        Err(e) =>
+            match e
+                Song(s) =>
+                    assert s == SongError.BadFormat, "the song is refused"
+                Bank | NoMem =>
+                    assert false, "it was the song"
+    match Music.from_lumps(span_from_vec<u8>(@world.music), span_from_vec<u8>(@junk))
+        Ok(_) =>
+            assert false, "zeros are no bank"
+        Err(e) =>
+            match e
+                Bank(_) => pass
+                Song | NoMem =>
+                    assert false, "it was the bank"
+    0
+
+[[test]]
+fn test_music_a_note_sounds_at_its_concert_pitch() -> i32
+    let bank: Vec<u8> = sine_bank(false)
+    let a4: Vec<u8> = held_note(0, 69, 127)
+    var m4: Music = music_of(@a4, @bank)
+    let r4: i64 = rises_in(@&m4, SAMPLE_RATE)
+    assert r4 >= 438 and r4 <= 442, "A4 is 440 Hz"
+    let a3: Vec<u8> = held_note(0, 57, 127)
+    var m3: Music = music_of(@a3, @bank)
+    let r3: i64 = rises_in(@&m3, SAMPLE_RATE)
+    assert r3 >= 218 and r3 <= 222, "A3 is 220 Hz"
+    let a6: Vec<u8> = held_note(0, 93, 127)
+    var m6: Music = music_of(@a6, @bank)
+    let r6: i64 = rises_in(@&m6, SAMPLE_RATE)
+    assert r6 >= 1756 and r6 <= 1764, "A6 is 1760 Hz"
+    0
+
+[[test]]
+fn test_music_velocity_sets_the_loudness() -> i32
+    let bank: Vec<u8> = sine_bank(false)
+    let loud: Vec<u8> = held_note(0, 69, 127)
+    var ml: Music = music_of(@loud, @bank)
+    let pl: i64 = peak_of(@&ml, 4800)
+    let soft: Vec<u8> = held_note(0, 69, 64)
+    var ms: Music = music_of(@soft, @bank)
+    let ps: i64 = peak_of(@&ms, 4800)
+    assert pl > 0 and ps > 0, "both sound"
+    assert ps * 2 < pl, "half the velocity is under half the amplitude"
+    0
+
+[[test]]
+fn test_music_pitch_bend_moves_the_note_two_semitones_at_most() -> i32
+    let bank: Vec<u8> = sine_bank(false)
+    var score: Vec<u8> = vec_new<u8>()
+    let bytes: [8]u8 = [0x20, 255, 0x90, 69 | 0x80, 127, 0x82, 0x18, 0x60]
+    push_all(@&score, @bytes)
+    let lump: Vec<u8> = mus_of(@score)
+    var m: Music = music_of(@lump, @bank)
+    let rises: i64 = rises_in(@&m, SAMPLE_RATE)
+    assert rises >= 490 and rises <= 496, "A4 up almost two semitones is about 494 Hz"
+    0
+
+[[test]]
+fn test_music_percussion_plays_its_own_instrument_and_ignores_notes_it_lacks() -> i32
+    let world: World = e1m1()
+    let snare: Vec<u8> = held_note(15, 38, 127)
+    var ms: Music = music_of(@snare, @world.genmidi)
+    assert peak_of(@&ms, 4800) > 0, "note 38 on the percussion channel is a snare"
+    let nothing: Vec<u8> = held_note(15, 10, 127)
+    var mn: Music = music_of(@nothing, @world.genmidi)
+    assert peak_of(@&mn, 4800) == 0, "there is no percussion for note 10"
+    assert mn.voices() == 0, "and no voice taken"
+    0
+
+[[test]]
+fn test_music_ten_notes_take_nine_voices_and_a_double_voice_takes_two() -> i32
+    let bank: Vec<u8> = sine_bank(false)
+    var score: Vec<u8> = vec_new<u8>()
+    for i in 0..9
+        let note: [2]u8 = [0x10, (60 + i) as u8]
+        push_all(@&score, @note)
+    let last: [5]u8 = [0x90, 69, 0x82, 0x18, 0x60]
+    push_all(@&score, @last)
+    let lump: Vec<u8> = mus_of(@score)
+    var m: Music = music_of(@lump, @bank)
+    let _skip: i64 = peak_of(@&m, 10)
+    assert m.voices() == 9, "the chip has nine voices"
+    let both: Vec<u8> = sine_bank(true)
+    let one: Vec<u8> = held_note(0, 69, 127)
+    var md: Music = music_of(@one, @both)
+    let _ring: i64 = peak_of(@&md, 10)
+    assert md.voices() == 2, "a double-voice instrument sounds twice"
+    0
+
+[[test]]
+fn test_music_a_released_note_frees_its_voice_and_the_song_loops() -> i32
+    let bank: Vec<u8> = sine_bank(false)
+    var score: Vec<u8> = vec_new<u8>()
+    let bytes: [8]u8 = [0x90, 69 | 0x80, 127, 35, 0x80, 69, 35, 0x60]
+    push_all(@&score, @bytes)
+    let lump: Vec<u8> = mus_of(@score)
+    var m: Music = music_of(@lump, @bank)
+    assert peak_of(@&m, 12000) > 0, "sounding for a quarter second"
+    assert m.voices() == 1, "held"
+    let _rest: i64 = peak_of(@&m, 12010)
+    assert m.loops() >= 1, "round again after half a second"
+    0
+
+[[test]]
+fn test_music_renders_the_same_samples_every_time() -> i32
+    let world: World = e1m1()
+    var a: Music = music_of(@world.music, @world.genmidi)
+    var b: Music = music_of(@world.music, @world.genmidi)
+    let sum_a: i64 = checksum(@&a, SAMPLE_RATE * 2)
+    assert sum_a == checksum(@&b, SAMPLE_RATE * 2), "the same song, the same samples"
+    var c: Music = music_of(@world.music, @world.genmidi)
+    assert peak_of(@&c, SAMPLE_RATE * 2) > 0, "E1M1 is not silent"
+    0
+
+[[test_helper]]
+fn mixer_of(world: @World) -> Mixer
+    match Mixer.new(@world.sounds)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the mixer fits"
+            Mixer.new(@world.sounds).unwrap()
+
+[[test_helper]]
+fn tuned(world: @World) -> Mixer
+    var mixer: Mixer = mixer_of(world)
+    match mixer.tune(span_from_vec<u8>(@world.music), span_from_vec<u8>(@world.genmidi))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the music loads"
+    mixer
+
+fn eight_pistols(mixer: @&Mixer)
+    for i in 0..8
+        mixer.start(Sfx.Pistol, Emitter.Monster(i), centred())
+
+# `frames` frames of `mixer`, the left channel as signed 16-bit.
+[[test_helper]]
+fn left_of(mixer: @&Mixer, frames: i64) -> Vec<i64>
+    var pcm: Vec<u8> = vec_new<u8>()
+    assert mixer.mix(@&pcm, frames), "the mix fits"
+    var left: Vec<i64> = vec_new<i64>()
+    for i in 0..frames
+        var v: i64 = (pcm.get(i * 4) as i64) | ((pcm.get(i * 4 + 1) as i64) << 8)
+        if v >= 32768
+            v -= 65536
+        left.push(v)
+    left
+
+fn clamped(v: i64) -> i64
+    if v > 32767
+        return 32767
+    if v < -32768
+        return -32768
+    v
+
+[[test]]
+fn test_music_the_mixer_sums_music_and_effects_and_clamps_the_sum() -> i32
+    let world: World = e1m1()
+    let frames: i64 = 12000
+    var music_only: Mixer = tuned(@world)
+    let m: Vec<i64> = left_of(@&music_only, frames)
+    var some: i64 = 0
+    for i in 0..frames
+        if m.get(i) != 0
+            some += 1
+    assert some > 0, "music at the default volume is audible"
+    var raw: Vec<i64> = vec_zeroed<i64>(frames)
+    for _ in 0..8
+        var one: Mixer = mixer_of(@world)
+        one.start(Sfx.Pistol, Emitter.Player, centred())
+        let shot: Vec<i64> = left_of(@&one, frames)
+        for i in 0..frames
+            raw.set(i, raw.get(i) + shot.get(i))
+    var music_full: Mixer = tuned(@world)
+    music_full.set_music_volume(FULL)
+    let mf: Vec<i64> = left_of(@&music_full, frames)
+    var both: Mixer = tuned(@world)
+    both.set_music_volume(FULL)
+    eight_pistols(@&both)
+    let b: Vec<i64> = left_of(@&both, frames)
+    var saturated: i64 = 0
+    var heard: i64 = 0
+    for i in 0..frames
+        assert b.get(i) == clamped(mf.get(i) + raw.get(i)), "the sum, clamped"
+        if mf.get(i) != 0
+            heard += 1
+        if mf.get(i) + raw.get(i) > 32767 or mf.get(i) + raw.get(i) < -32768
+            saturated += 1
+    assert heard > 0, "the music is in the mix"
+    assert saturated > 0, "the sum went past 16 bits and was held there"
+    0
+
+[[test]]
+fn test_music_volume_runs_from_off_to_full_in_steps() -> i32
+    let world: World = e1m1()
+    var mixer: Mixer = tuned(@world)
+    let start: i64 = mixer.music_volume()
+    mixer.music_louder()
+    assert mixer.music_volume() > start, "louder"
+    for _ in 0..20
+        mixer.music_louder()
+    assert mixer.music_volume() == FULL, "no louder than full"
+    for _ in 0..20
+        mixer.music_quieter()
+    assert mixer.music_volume() == 0, "off"
+    let silent: Vec<i64> = left_of(@&mixer, 12000)
+    for i in 0..silent.len
+        assert silent.get(i) == 0, "volume 0 mixes no music"
+    mixer.set_music_volume(0 - 5)
+    assert mixer.music_volume() == 0, "a negative volume is off"
+    0
+
+[[test]]
+fn test_music_a_track_that_is_not_music_silences_the_mixer() -> i32
+    let world: World = e1m1()
+    var mixer: Mixer = tuned(@world)
+    assert mixer.has_music(), "playing"
+    let junk: Vec<u8> = vec_zeroed<u8>(20)
+    match mixer.tune(span_from_vec<u8>(@junk), span_from_vec<u8>(@world.genmidi))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a bad track is not an error"
+    assert not mixer.has_music(), "the old tune stopped"
+    0
+
+[[test]]
+fn test_music_game_keys_set_the_volume_and_new_game_restarts_the_tune() -> i32
+    var game: Game = game_of(E1M1)
+    let start: i64 = game.mixer.music_volume()
+    game.on_key(GameKey.VolumeDown)
+    assert game.mixer.music_volume() < start, "minus"
+    game.on_key(GameKey.VolumeUp)
+    game.on_key(GameKey.VolumeUp)
+    assert game.mixer.music_volume() > start, "plus"
+    var fresh: Game = game_of(E1M1)
+    let first: Vec<i64> = left_of(@&fresh.mixer, 200)
+    var played: Game = game_of(E1M1)
+    let _earlier: Vec<i64> = left_of(@&played.mixer, 6000)
+    played.on_key(GameKey.Enter)
+    let again: Vec<i64> = left_of(@&played.mixer, 200)
+    var heard: i64 = 0
+    for i in 0..200
+        assert again.get(i) == first.get(i), "NEW GAME starts the tune over"
+        if again.get(i) != 0
+            heard += 1
+    assert heard > 0, "and it is not silence"
+    0
+
+[[test]]
+fn test_music_restart_and_hush_stop_the_tune_from_ringing_or_playing() -> i32
+    let world: World = e1m1()
+    var mixer: Mixer = tuned(@world)
+    let _early: Vec<i64> = left_of(@&mixer, 6000)
+    mixer.restart_music()
+    assert mixer.has_music(), "a restart keeps the tune"
+    assert mixer.music_loops() == 0, "and has not come round"
+    match mixer.hush()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "hush fits"
+    assert not mixer.has_music(), "hushed"
+    let quiet: Vec<i64> = left_of(@&mixer, 600)
+    for i in 0..quiet.len
+        assert quiet.get(i) == 0, "nothing plays"
+    0

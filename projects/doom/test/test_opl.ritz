@@ -1,0 +1,162 @@
+# opl: the YM3812 register file, envelopes and phase modulation.
+import ritzlib.option { Option }
+
+import lib.opl { OPL_CHANNELS, Opl2, SAMPLE_RATE }
+
+# Block 4, F-number 577: 577 * 49716 / 2^16 = 437.7 Hz.
+const FNUM_LOW: i64 = 0x41
+const KEY_ON_BLOCK_4_FNUM_HIGH_2: i64 = 0x32
+const KEY_OFF_BLOCK_4_FNUM_HIGH_2: i64 = 0x12
+const FULL_SCALE: i64 = 65536
+const MUTED: i64 = 63
+# What a modulator at total level 63 (47 dB down) still adds to an additive sum.
+const LEAK: i64 = 300
+
+[[test_helper]]
+fn chip() -> Opl2
+    match Opl2.new()
+        Some(c) => c
+        None =>
+            assert false, "the chip fits"
+            Opl2.new().unwrap()
+
+# Voice 0: both operators hold at full level at multiplier 1, sine, and
+# release in a few milliseconds. `additive` sounds both, else the
+# modulator drives the carrier.
+fn program_voice(c: @&Opl2, mod_level: i64, car_level: i64, additive: bool)
+    c.write(0x20, 0x21)
+    c.write(0x40, mod_level)
+    c.write(0x60, 0xF0)
+    c.write(0x80, 0x0F)
+    c.write(0xE0, 0)
+    c.write(0x23, 0x21)
+    c.write(0x43, car_level)
+    c.write(0x63, 0xF0)
+    c.write(0x83, 0x0F)
+    c.write(0xE3, 0)
+    c.write(0xC0, if additive then 1 else 0)
+    c.write(0xA0, FNUM_LOW)
+
+fn key_on(c: @&Opl2)
+    c.write(0xB0, KEY_ON_BLOCK_4_FNUM_HIGH_2)
+
+fn key_off(c: @&Opl2)
+    c.write(0xB0, KEY_OFF_BLOCK_4_FNUM_HIGH_2)
+
+# The largest sample magnitude over the next `n`.
+fn peak_of(c: @&Opl2, n: i64) -> i64
+    var peak: i64 = 0
+    for _ in 0..n
+        var s: i64 = c.sample()
+        if s < 0
+            s = 0 - s
+        if s > peak
+            peak = s
+    peak
+
+# Rising zero crossings over the next `n` samples.
+fn rises_in(c: @&Opl2, n: i64) -> i64
+    var rises: i64 = 0
+    var before: i64 = 0
+    for _ in 0..n
+        let s: i64 = c.sample()
+        if before <= 0 and s > 0
+            rises += 1
+        before = s
+    rises
+
+fn checksum(c: @&Opl2, n: i64) -> i64
+    var sum: i64 = 0
+    for i in 0..n
+        sum = (sum *% 31 +% c.sample()) +% i
+    sum
+
+[[test]]
+fn test_opl_a_keyed_carrier_sings_at_its_pitch() -> i32
+    var c: Opl2 = chip()
+    program_voice(@&c, MUTED, 0, true)
+    key_on(@&c)
+    let rises: i64 = rises_in(@&c, SAMPLE_RATE)
+    assert rises >= 436 and rises <= 439, "437.7 Hz is about 437 cycles in a second"
+    0
+
+[[test]]
+fn test_opl_nothing_sounds_until_a_key_goes_down() -> i32
+    var c: Opl2 = chip()
+    program_voice(@&c, 0, 0, true)
+    assert not c.sounding(), "programmed, not keyed"
+    assert peak_of(@&c, 480) == 0, "silence"
+    key_on(@&c)
+    assert c.sounding(), "keyed"
+    assert peak_of(@&c, 480) > 0, "sound"
+    0
+
+[[test]]
+fn test_opl_a_released_key_fades_to_silence() -> i32
+    var c: Opl2 = chip()
+    program_voice(@&c, MUTED, 0, true)
+    key_on(@&c)
+    assert peak_of(@&c, 4800) >= FULL_SCALE - 1000, "full scale while held"
+    key_off(@&c)
+    let first: i64 = peak_of(@&c, 48)
+    assert first > 0, "still ringing just after the key went up"
+    let _tail: i64 = peak_of(@&c, 24000)
+    assert peak_of(@&c, 4800) == 0, "silent half a second later"
+    assert not c.sounding(), "every envelope has ended"
+    0
+
+[[test]]
+fn test_opl_total_level_attenuates_in_three_quarter_decibels() -> i32
+    var c: Opl2 = chip()
+    program_voice(@&c, MUTED, 8, true)
+    key_on(@&c)
+    let peak: i64 = peak_of(@&c, 4800)
+    assert peak >= FULL_SCALE / 2 and peak <= FULL_SCALE / 2 + LEAK, "8 steps of 0.75 dB is half, plus the leak of the muted modulator"
+    0
+
+[[test]]
+fn test_opl_additive_voices_add_and_fm_voices_modulate() -> i32
+    var plain: Opl2 = chip()
+    program_voice(@&plain, MUTED, 0, true)
+    key_on(@&plain)
+    let one: i64 = peak_of(@&plain, 4800)
+    var both: Opl2 = chip()
+    program_voice(@&both, 0, 0, true)
+    key_on(@&both)
+    let two: i64 = peak_of(@&both, 4800)
+    assert two >= 2 * one - 2000 and two <= 2 * one, "two sines in phase add"
+    var fm: Opl2 = chip()
+    program_voice(@&fm, 0, 0, false)
+    key_on(@&fm)
+    assert peak_of(@&fm, 4800) <= FULL_SCALE, "a carrier is never louder than full scale"
+    var again: Opl2 = chip()
+    program_voice(@&again, 0, 0, false)
+    key_on(@&again)
+    var carrier_only: Opl2 = chip()
+    program_voice(@&carrier_only, MUTED, 0, false)
+    key_on(@&carrier_only)
+    assert checksum(@&again, 4800) != checksum(@&carrier_only, 4800), "the modulator changes the wave"
+    0
+
+[[test]]
+fn test_opl_renders_the_same_samples_every_time() -> i32
+    var a: Opl2 = chip()
+    program_voice(@&a, 0, 4, false)
+    a.write(0xC0, 0x0E)
+    key_on(@&a)
+    var b: Opl2 = chip()
+    program_voice(@&b, 0, 4, false)
+    b.write(0xC0, 0x0E)
+    key_on(@&b)
+    assert checksum(@&a, SAMPLE_RATE / 2) == checksum(@&b, SAMPLE_RATE / 2), "the same writes, the same samples"
+    0
+
+[[test]]
+fn test_opl_voices_are_independent() -> i32
+    var c: Opl2 = chip()
+    program_voice(@&c, MUTED, 0, true)
+    key_on(@&c)
+    assert OPL_CHANNELS == 9, "nine voices"
+    c.write(0xB1, 0x32)
+    assert peak_of(@&c, 480) >= FULL_SCALE - 1000, "an unprogrammed voice adds nothing loud"
+    0

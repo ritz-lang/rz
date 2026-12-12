@@ -3,7 +3,7 @@
 # The committed wad is E1M1 plus the palette, the textures and flats that
 # map uses, every frame of each monster and weapon sprite, the standing
 # frame of each pickup, the status bar's pictures and the game's sound
-# effects. Freedoom is
+# effects, the music of E1M1 and the GENMIDI instrument bank. Freedoom is
 # 3-clause BSD; FREEDOOM-COPYING.txt sits next to the wad. id's doom1.wad
 # is never written here.
 #
@@ -35,6 +35,9 @@ SOUNDS = (
     "DSPODTH1", "DSPODTH2", "DSPODTH3", "DSBGDTH1", "DSBGDTH2", "DSSGTDTH", "DSSGTATK", "DSCLAW",
     "DSFIRSHT", "DSSLOP",
 )
+
+# The music the map plays and the OPL2 patches that voice it.
+MUSIC = ("D_E1M1", "GENMIDI")
 
 # The status bar: its background, the arms panel, the numbers, the keys and
 # every face.
@@ -164,6 +167,8 @@ def build(data: bytes) -> bytes:
     out_lumps.extend(tables)
     for sound in SOUNDS:
         out_lumps.append((sound, lump_bytes(data, lumps, sound)))
+    for music in MUSIC:
+        out_lumps.append((music, lump_bytes(data, lumps, music)))
     seen = {name for name, _blob in out_lumps}
     for pid in sorted(patch_ids):
         if pid < 0 or pid >= len(pnames):

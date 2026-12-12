@@ -2,6 +2,7 @@
 # HDA, each placed by its distance and side from the player as vanilla's
 # S_AdjustSoundParams does.
 import ritzlib.errno { Errno }
+import ritzlib.int_ops { int_clamp }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.option { Option }
 import ritzlib.pcm { PcmStream, pcm_open }
@@ -9,6 +10,7 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
+import lib.music { Music }
 import lib.sfx { Emitter, Noise, SFX_COUNT, Sfx }
 import lib.wad { SoundLump }
 import lib.trig { FRAC, cos_bam, sin_bam }
@@ -194,8 +196,14 @@ struct Voice
     step: i64                   # 16.16 samples a frame
     gains: Gains
 
-# The sounds playing, eight at most, and every clip the wad has.
+# Music is mixed at this share of FULL when nothing else is asked.
+pub const MUSIC_DEFAULT: i64 = 128
+const MUSIC_STEP: i64 = 32
+
+# The sounds playing, eight at most, every clip the wad has, and the music.
 pub struct Mixer
+    music: Music
+    music_volume: i64           # out of FULL
     clips: Vec<Clip>            # by Sfx value; a sound the wad lacks has none
     channels: Vec<Option<Voice>>
     next: i64                   # the channel a ninth sound takes
@@ -222,7 +230,63 @@ impl Mixer
         for _ in 0..CHANNELS
             if not channels.push(None)
                 return Err(AudioError.NoMem)
-        Ok(Mixer { clips: clips, channels: channels, next: 0, started: started })
+        let music: Music = match Music.silent()
+            Some(m) => m
+            None => return Err(AudioError.NoMem)
+        Ok(Mixer {
+            music: music,
+            music_volume: MUSIC_DEFAULT,
+            clips: clips,
+            channels: channels,
+            next: 0,
+            started: started,
+        })
+
+    # Play the track in `music`, voiced by the `genmidi` bank, from the
+    # start and round again at its end; whatever played before stops. A
+    # lump that is no song or no bank leaves the music silent.
+    pub fn tune(self: @&Mixer, music: [u8], genmidi: [u8]) -> Result<(), AudioError>
+        match Music.from_lumps(music, genmidi)
+            Ok(m) =>
+                self.music = m
+                Ok(())
+            Err(e) =>
+                match e
+                    NoMem => Err(AudioError.NoMem)
+                    Song | Bank => self.hush()
+
+    # Stop the music and forget the track.
+    pub fn hush(self: @&Mixer) -> Result<(), AudioError>
+        match Music.silent()
+            Some(m) =>
+                self.music = m
+                Ok(())
+            None => Err(AudioError.NoMem)
+
+    # The music from its start.
+    pub fn restart_music(self: @&Mixer)
+        self.music.restart()
+
+    # True when music is loaded to play.
+    pub fn has_music(self: @Mixer) -> bool
+        self.music.has_song()
+
+    # Times the music has played through and started over.
+    pub fn music_loops(self: @Mixer) -> i64
+        self.music.loops()
+
+    # How loud the music is, out of FULL; 0 is off.
+    pub fn music_volume(self: @Mixer) -> i64
+        self.music_volume
+
+    pub fn set_music_volume(self: @&Mixer, volume: i64)
+        self.music_volume = int_clamp<i64>(volume, 0, FULL)
+
+    pub fn music_louder(self: @&Mixer)
+        self.set_music_volume(self.music_volume + MUSIC_STEP)
+
+    pub fn music_quieter(self: @&Mixer)
+        self.set_music_volume(self.music_volume - MUSIC_STEP)
 
     # True when the wad had this sound.
     pub fn has(self: @Mixer, sfx: Sfx) -> bool
@@ -299,6 +363,9 @@ impl Mixer
                             moved.pos += v.step
                             self.channels.set(c, Some(moved))
                     None => pass
+            let tune: i64 = self.music.sample() * self.music_volume / FULL
+            left += tune
+            right += tune
             if not push_frame(out, left, right)
                 return false
         true
