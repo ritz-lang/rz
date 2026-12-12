@@ -1,20 +1,20 @@
 #!/bin/bash
 # Boot Harland under OVMF on a machine with a CPU whose APIC ID is 256 and
-# check where device interrupts go (AGAST #4233), without and with VT-d
-# (#4316) or AMD-Vi (#4329) interrupt remapping.
+# check where device interrupts go, without and with VT-d or AMD-Vi
+# interrupt remapping.
 #
 # An MSI address and an I/O APIC redirection entry carry an 8-bit APIC ID
-# (0xFF is broadcast). msix_set_entry used to write `lapic_id() & 0xFF`,
-# so an entry set up on APIC ID 256 went to APIC ID 0, 257 to 1, and so
-# on; ioapic_init sent the keyboard (IRQ 1) and COM1 (IRQ 4) to the literal
-# APIC ID 0 rather than the BSP's. Now arch/x86_64/irq_dest.ritz picks a CPU
-# an interrupt message can reach: the CPU itself if its ID is below 255 (or
+# (0xFF is broadcast): an entry written as `lapic_id() & 0xFF` would send
+# APIC ID 256's interrupts to APIC ID 0, 257's to 1, and so on, and the
+# keyboard (IRQ 1) and COM1 (IRQ 4) go to the BSP's APIC ID, which needn't
+# be 0. arch/x86_64/irq_dest.ritz picks a CPU an interrupt message can
+# reach: the CPU itself if its ID is below 255 (or
 # up to 0x7FFF with KVM's extended destination ID), else the BSP, else the
 # first CPU that can be reached, and the kernel logs every CPU it reroutes.
 #
 # The machine: q35, -smp 1,sockets=2,cores=200,maxcpus=400 and one more CPU
 # cold-plugged at socket 1, core 0: the BSP is APIC ID 0 and the AP APIC ID
-# 256, which only x2APIC reaches (#4184). TCG advertises no extended
+# 256, which only x2APIC reaches. TCG advertises no extended
 # destination ID, so APIC ID 256's device interrupts must go to the BSP.
 # QEMU always gives CPU 0 APIC ID 0, so a BSP that isn't APIC ID 0 can't be
 # booted; projects/ritz/ritz0/test_harland_irq_dest.py covers that in
@@ -54,13 +54,13 @@
 #     "interrupt remapping (32-bit APIC IDs)", APIC ID 256 not rerouted, the
 #     I/O APIC's IRQ 1 and 4 remapped (IRTE 1, 4) to the BSP, and the NVMe
 #     vectors set through IRTEs aimed at the BSP;
-#   - vtd / amdvi boot (#4339): the AP's own NVMe I/O vector set up through
+#   - vtd / amdvi boot: the AP's own NVMe I/O vector set up through
 #     an IRTE aimed at APIC ID 256, and the AP's read waited for it and took
 #     it ("[msix] nvme AP 256: ... waited=W, interrupted=I, IRTE h -> APIC ID
 #     256", W and I > 0): the 32-bit destination end to end. And a level-
 #     triggered I/O APIC pin: under AMD-Vi its entry's vector field is the
 #     IRTE handle, so it needs a directed EOI; under VT-d the broadcast does;
-#   - plain boot (#4599): a pxb-pcie expander adds a second root bus at
+#   - plain boot: a pxb-pcie expander adds a second root bus at
 #     0x40 with a root port and a pci-testdev behind it. No bridge on bus 0
 #     leads there, so only the root-bus scan finds it ("[pci] root bus
 #     0000:40: N functions", N >= 2: the root port and the device behind it);
@@ -122,7 +122,7 @@ accel_setup Haswell-v1,+x2apic
 AP_CPU="${ACCEL_ARGS[-1]%%,*}-x86_64-cpu"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -150,7 +150,7 @@ boot() {
     # The IOMMU first: it must exist before the PCI devices it remaps.
     [ "$name" = vtd ] && iommu=(-device intel-iommu,intremap=on,eim=on)
     [ "$name" = amdvi ] && iommu=(-device amd-iommu,intremap=on,xtsup=on)
-    # #4599: a second host bridge whose root bus no bridge on bus 0 leads to.
+    # A second host bridge whose root bus no bridge on bus 0 leads to.
     # Last on the command line: a device without bus= goes on the newest bus.
     [ "$name" = plain ] && pxb=(-device pxb-pcie,id=pxb40,bus_nr=0x40,bus=pcie.0
         -device pcie-root-port,id=rp40,bus=pxb40,chassis=40,slot=0 -device pci-testdev,bus=rp40)
@@ -275,7 +275,7 @@ check() {
         else
             echo "PASS: $P NVMe MSI-X vectors $va and $vi go through IRTEs to the BSP $want_irte"
         fi
-        # #4339: the AP's own I/O vector goes through an IRTE aimed at APIC
+        # The AP's own I/O vector goes through an IRTE aimed at APIC
         # ID 256 (the 32-bit destination), and the AP's read waited for and
         # took that interrupt (nvme_ap_probe):
         # "[msix] nvme AP 256: ... waited=W, interrupted=I, IRTE h -> APIC ID d".
@@ -300,7 +300,7 @@ check() {
         else
             echo "PASS: $P APIC ID $AP_APIC_ID's NVMe vector goes through an IRTE aimed at it, and fired there ($ap_i interrupt(s))"
         fi
-        # #4339: a level-triggered pin. Under AMD-Vi the entry's vector field
+        # A level-triggered pin. Under AMD-Vi the entry's vector field
         # is the IRTE handle, so the LAPIC's EOI broadcast can't match it
         # and the I/O APIC's EOI register must be written ("directed"); VT-d
         # keeps the vector there ("broadcast").
@@ -351,7 +351,7 @@ check() {
         echo "PASS: $P NVMe delivered $n_count MSI-X interrupts, none missed"
     fi
     # q35 has an MCFG: config access moves to ECAM once segment 0 reads the
-    # same through it as through port I/O (AGAST #4582); the MSI-X set-up
+    # same through it as through port I/O; the MSI-X set-up
     # above then ran over ECAM.
     local ecam
     ecam=$(grep -aoE "\[pci\] ECAM matches port I/O on segment 0 \([0-9]+ functions\)" "$SERIAL" | head -1 | grep -oE "[0-9]+ functions")

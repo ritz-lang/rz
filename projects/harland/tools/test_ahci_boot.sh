@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot Harland under OVMF on q35 and exercise the AHCI driver (AGAST #4882, #4884).
+# Boot Harland under OVMF on q35 and exercise the AHCI driver.
 #
 # The ESP is a USB disk (qemu-xhci). The payload disks are ide-hd on ich9-ahci:
 #   ide.0  harland-root, the initramfs qcow2 (block device 0)
@@ -18,9 +18,9 @@
 # image past the two live ones; the pattern must resume and hold through
 # sector 15, which a 4 KiB DMA of a 512-byte write would wipe. The ESP sets
 # \harland\storage-format: the patterned disk is not blank, and without it
-# kfs would leave it alone (AGAST #4883).
+# kfs would leave it alone.
 #
-# MSI (#4885): both boots switch the HBA to its one MSI message and read
+# MSI: both boots switch the HBA to its one MSI message and read
 # harland-data polled and then on the vector; each must log commands that
 # waited and interrupts counted, the same data, and no completion without
 # its interrupt. Boot 2 is q35,kernel-irqchip=split with
@@ -74,8 +74,8 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-240}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 

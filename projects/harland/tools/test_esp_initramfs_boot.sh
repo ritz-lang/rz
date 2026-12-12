@@ -3,13 +3,13 @@
 # the loader refuses to load a kernel it can't claim memory for:
 #
 #   esp   the initramfs is \harland\initramfs.tar on the ESP, beside the
-#         kernel; BOOTX64.EFI hands it over in BootInfo (AGAST #4253).
+#         kernel; BOOTX64.EFI hands it over in BootInfo.
 #   grub  OVMF -> standalone GRUB-EFI -> multiboot2 harland.elf, with the
 #         initramfs loaded by `module2 /boot/initramfs.tar`; the kernel finds
-#         the multiboot2 module tag (type 3) and unpacks it (AGAST #4258).
+#         the multiboot2 module tag (type 3) and unpacks it.
 #   reserve  the esp boot's ESP plus \harland\fault-kernel-reserve: the
 #         loader first takes a page of the kernel's physical range itself,
-#         as firmware might, so its claim on the range fails (AGAST #5009).
+#         as firmware might, so its claim on the range fails.
 #   big   the esp boot with the kernel's .bss padded 6 MiB, so the image ends
 #         past 8 MiB where OVMF keeps ACPI NVS: the loader must place the
 #         higher half elsewhere and map it, and the kernel boot to Tier-1.
@@ -27,7 +27,7 @@
 # Passes only if, for each mode run:
 #   - esp: the loader logged that it read harland\initramfs.tar (its size in
 #     bytes, the same as the file's), and that it reserved the kernel's
-#     physical range before copying the kernel there (AGAST #5009);
+#     physical range before copying the kernel there;
 #   - grub: the kernel booted over multiboot2;
 #   - the kernel loaded the initramfs from boot memory, not from a disk;
 #   - init's Tier-1 suite reports ALL TESTS PASSED;
@@ -93,8 +93,8 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # The initramfs ships every Harland [[bin]] by rule
 # (indium/tools/indium_build.py; indium docs/DISTRIBUTION.md section 5).
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -178,7 +178,7 @@ make_esp() {
     cp "$KERNEL_ELF" "$1/harland/kernel.elf"
 }
 
-# The loader's line for the kernel range it claimed (AGAST #5009).
+# The loader's line for the kernel range it claimed.
 RESERVED_RE='Reserved kernel range 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ \([1-9][0-9]* pages\)'
 
 rc=0

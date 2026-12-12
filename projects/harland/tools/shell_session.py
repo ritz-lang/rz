@@ -171,10 +171,9 @@ def _only(want: str):
     return lambda ls: _listing(ls) == [want]
 
 
-# Relative paths, `.` and `..` (AGAST #4776). The kernel takes absolute paths
+# Relative paths, `.` and `..`. The kernel takes absolute paths
 # only; ritzlib.path resolves them in userspace, in rzsh (cd, ls, a command
-# run by path) and in the programs it spawns (cat, mkdir). The first lines
-# are Aaron's session from the ticket, which failed at `cat etc/hostname`.
+# run by path) and in the programs it spawns (cat, mkdir).
 # Runs from / and ends there.
 PATH_SESSION = [
     ("ls etc", "lists a directory named relative to /",
@@ -226,7 +225,7 @@ SESSION = [
      lambda ls: all(name in _listing(ls) for name in ("cat", "init", "rzsh"))
      and [ln for ln in _listing(ls) if ln not in ("./", "../")]
      == sorted(ln for ln in _listing(ls) if ln not in ("./", "../"))),
-    # The standalone /bin/ls (AGAST #5093), a spawned program, not the
+    # The standalone /bin/ls, a spawned program, not the
     # builtin: its -l long format and -a dot entries on a real image.
     ("/bin/ls -l /bin", "the standalone /bin/ls -l lists /bin in long format",
      lambda ls: any("rzsh" in line and (line.startswith("-") or line.startswith("d"))
@@ -239,7 +238,7 @@ SESSION = [
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",
      lambda ls: "Welcome to Harland!" in ls
      and not any(line.startswith(("[spawn]", "[spawn_args]")) for line in ls)),
-    # /sys, the kernel's read-only view (AGAST #5096): the name is one
+    # /sys, the kernel's read-only view: the name is one
     # value, ls lists the live PCI devices, ps lists the live processes.
     ("cat /sys/proc/1/name", "cat reads init's name from /sys",
      lambda ls: _listing(ls) == ["init"]),
@@ -251,7 +250,7 @@ SESSION = [
      lambda ls: [line for line in ls if line]
      == ["Usage: ping [-6] [-c N] [-i secs] [-W secs] <addr|host>"]),
     # No network service runs in this boot, so ping's first call (NetAttach)
-    # answers NoDev (#4751).
+    # answers NoDev.
     ("ping 1.1.1.1", "reports NetAttach NoDev with no network service",
      lambda ls: [line for line in ls if line]
      == ["ping: NetAttach: Errno.NoDev (no network service) (-19)"]),
@@ -265,7 +264,7 @@ SESSION = [
      lambda ls: any(tok.rstrip("/") == "child" for tok in _listing(ls))),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
-    # `>>` appends (AGAST #5475): the append open keeps the file's old bytes
+    # `>>` appends: the append open keeps the file's old bytes
     # and close writes old then new, rather than replacing the file with the
     # appended run alone.
     ("echo b > /tmp/append-check", "`>` writes a fresh file",
@@ -286,8 +285,8 @@ SESSION = [
     ("env | cat", "a pipeline stage sees the exported variable",
      lambda ls: "RZSH_SEEN=exported" in _listing(ls)
      and not any(line.startswith("RZSH_LOCAL=") for line in ls)),
-    # The coreutils staged by AGAST #5469 do real work on the guest, not
-    # just appear in /bin: sort ranks redirected input, cp copies it, and rm
+    # The staged coreutils do real work on the guest, not just appear in
+    # /bin: sort ranks redirected input, cp copies it, and rm
     # removes the copy.
     ("echo b > /tmp/sortb", "echo writes a line through a `>` redirect",
      _no_error("rzsh:")),
@@ -329,7 +328,7 @@ SESSION = [
      lambda ls: any("Mounted on" in line for line in _listing(ls))
      and any(line.rstrip().endswith(" /") for line in _listing(ls))),
     ("echo $?", "df exits 0", _only("0")),
-    # `rz` on Harland (AGAST #5110, #5126): list, --help and --version run
+    # `rz` on Harland: list, --help and --version run
     # natively, and so do build, run and clean, through the guest's own
     # ritz1_bootstrap -> rllvm -> rld. The fixture workspace is staged at
     # /test/rz-workspace by test_shell_boot.sh; its `hello` package is a
@@ -345,7 +344,7 @@ SESSION = [
      and any(line.startswith("alpha") for line in ls)
      and any(line.startswith("beta") for line in ls)
      and any(line.startswith("hello") for line in ls)),
-    # The build prints the host CLI's progress stream (#5642): a stamped
+    # The build prints the host CLI's progress stream: a stamped
     # `✓ <program>` line per program built, `✗` for a failed step.
     ("rz build hello", "the guest builds the hello package",
      lambda ls: any(line.endswith(")") and "✓ projects/hello/build/debug/hello (" in line
@@ -478,7 +477,7 @@ def reboot_session(con: Console, proc: subprocess.Popen, timeout: float) -> int:
 
 
 # What `exit` prints, in order: rzsh, then init's shell mode back from its
-# sys_wait (#1882), then the kernel as init itself exits, wiping the cipher
+# sys_wait, then the kernel as init itself exits, wiping the cipher
 # keys on its way to ACPI poweroff (fs/key_end.ritz).
 EXIT_MARKERS = (b"Goodbye!", b"[init] Shell exited",
                 b"[exit] init exited with code 0, powering off",
@@ -560,13 +559,13 @@ def tty_session(con: "Console", timeout: float) -> int:
     fails += _ok(out is not None and "still-here" in _lines(out[: -len(PROMPT)]),
                  "rzsh survives Ctrl-C at its prompt", out)
 
-    # Ctrl-C between rzsh's tty_setattr (ISIG back on) and its spawn (#4276).
+    # Ctrl-C between rzsh's tty_setattr (ISIG back on) and its spawn.
     # RZSH_DEBUG_TTY_WINDOW holds rzsh there, in a cooked read(0), so the
     # Ctrl-C lands in rzsh's own syscall every time. rzsh has handed the
-    # console to its children, so the kernel drops it: rzsh is not killed,
-    # and the Enter that ends the read lets it spawn cat. Before #4276 rzsh
-    # died here and init's shell mode printed "[init] Shell exited". Last, as
-    # a failure ends the session.
+    # console to its children, so the kernel drops it: rzsh is not killed
+    # (init's shell mode would print "[init] Shell exited"), and the Enter
+    # that ends the read lets it spawn cat. Last, as a failure ends the
+    # session.
     con.type_line("RZSH_DEBUG_TTY_WINDOW=1")
     con.expect(PROMPT, timeout)
     con.type_line("cat /etc/motd")
@@ -655,11 +654,10 @@ class HostUdp:
         self.sender.close()
 
 
-# The hostfwd's port (AGAST #5013). It used to be probed (bind port 0, read
-# the number, close) and only then handed to QEMU, and the probe's number
-# comes from the kernel's ephemeral range: until slirp bound it, any bind(0)
-# could be handed it, another session's HostUdp listener included, which
-# then got this session's datagram-N feed. A claimed port is below that
+# The hostfwd's port. A port probed with bind(0) comes from the kernel's
+# ephemeral range: until slirp bound it, any bind(0) could be handed it,
+# another session's HostUdp listener included, which would then get this
+# session's datagram-N feed. A claimed port is below that
 # range, so no bind(0) is ever handed it, and is held under a per-port lock
 # until the session ends, so two sessions sharing the lock dir never claim
 # one. HOSTFWD_LOCK_DIR overrides /tmp, like SOCK_DIR.
@@ -770,8 +768,8 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  "`cat /sys/net/eth0/addr6`: a link-local address and a fec0::/64 "
                  "address SLAAC formed from slirp's router advertisement", out)
 
-    # IPv6: the same path over ICMPv6 to slirp's gateway fec0::2 (AGAST
-    # #5392), from the SLAAC address.
+    # IPv6: the same path over ICMPv6 to slirp's gateway fec0::2, from the
+    # SLAAC address.
     con.type_line("ping -6 -c 3 fec0::2 ; echo $?")
     out = con.expect(PROMPT, timeout)
     pinged6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
@@ -807,8 +805,8 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  "`ip -4 neigh`: the gateway 10.0.2.2 with its MAC, REACHABLE, "
                  "and exit 0", out)
 
-    # /sys/net is netd's prefix, served through the kernel's service mount
-    # (AGAST #5097): each cat is one forwarded read, and a ping moves the
+    # /sys/net is netd's prefix, served through the kernel's service mount:
+    # each cat is one forwarded read, and a ping moves the
     # counter. Read before, ping once, read again.
     con.type_line("cat /sys/net/eth0/rx_packets")
     out = con.expect(PROMPT, timeout)
@@ -836,7 +834,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     fails += _ok(out is not None and b"10.0.2.2" in out,
                  "`cat /sys/net/arp` lists the gateway's neighbour", out)
     # /sys/net/tcp is netd's one TCP counter block, generated on read
-    # (AGAST #5370). No TCP traffic has been wired into the loop yet, so
+    # No TCP traffic has been wired into the loop yet, so
     # every value is zero; the file and its keys are what this checks.
     con.type_line("cat /sys/net/tcp")
     out = con.expect(PROMPT, timeout)
@@ -855,7 +853,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     con.type_line("ls -1 /sys/net")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    # resolvd's /sys/net/dns is a mount nested in netd's (AGAST #5134): it is
+    # resolvd's /sys/net/dns is a mount nested in netd's: it is
     # listed once resolvd is up, and the resolvd boot checks it.
     fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs"},
                  "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp and procs", out)
@@ -864,7 +862,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     fails += _ok(entries == {"addr", "addr6", "dns6", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
-    # The parent lists the service's prefix (AGAST #5439): /sys/net is a
+    # The parent lists the service's prefix: /sys/net is a
     # child of /sys that opens, so a listing of /sys must name it, and only
     # children that open. The listing and the lookup read one mount registry.
     con.type_line("ls -1 /sys")
@@ -932,7 +930,7 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     return fails
 
 
-# A paste into a busy reader (AGAST #4831). The console's input queue holds
+# A paste into a busy reader. The console's input queue holds
 # 16 KiB; bytes past it are dropped and counted, and the reader sees the
 # count (TtyAttrs.overruns, termsession's KeyReader.take_overruns).
 # /test/paste_check reads nothing for 3 s after `ready`, then reports what it
@@ -966,7 +964,7 @@ def paste_session(con: "Console", timeout: float) -> int:
     """A paste that fits the queue arrives whole; a larger one is dropped
     past the queue, and the reader is told how much. Returns the failures."""
     fails = 0
-    fit = 8192                              # 8x the 1 KiB queue before #4831
+    fit = 8192                              # half the 16 KiB queue
     got = _paste(con, fit, timeout)
     fails += _ok(got == (fit, sum(_paste_bytes(fit)), 0),
                  f"an {fit}-byte paste into a busy reader arrives whole, no overrun",
@@ -1045,7 +1043,7 @@ def main(argv: list[str]) -> int:
         host = HostUdp(fwd.port)
 
     # Under /tmp, not $TMPDIR: a gate's TMPDIR is deep enough to overrun
-    # sun_path's 107 bytes (AGAST #4177).
+    # sun_path's 107 bytes.
     # SOCK_DIR overrides it where /tmp is private or full (a room's unit).
     sock_dir = tempfile.mkdtemp(prefix="rz_shell_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")

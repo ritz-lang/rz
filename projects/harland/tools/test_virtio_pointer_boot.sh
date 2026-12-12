@@ -11,8 +11,8 @@
 #
 # init reads through ritzlib.input: a PointerTracker folds each packet into a
 # PointerUpdate, and input_axis gives the tablet's range. /test/cap_input_child
-# in the same suite is refused InputPoll and InputRead without CAP_TYPE_INPUT
-# (#5551), and InputAxis too.
+# in the same suite is refused InputPoll and InputRead without CAP_TYPE_INPUT,
+# and InputAxis too.
 #
 # QMP, not the HMP monitor: QEMU 10.2's `mouse_move` queues only relative
 # motion, which the mouse takes even while a tablet is attached. QMP's
@@ -75,7 +75,7 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by projects/indium/tools/build_os.sh.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build

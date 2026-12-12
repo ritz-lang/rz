@@ -62,7 +62,7 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by projects/indium/tools/build_os.sh.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build

@@ -2,7 +2,7 @@
 # Boot Harland with /bin/netd owning a virtio-net behind the IOMMU, and a
 # host fixture on the wire that is the guest's DHCP server (option 42 names
 # an NTP server) and its SNTP server. Checks that netd steps
-# CLOCK_REALTIME to the fixture's known time (AGAST #5288).
+# CLOCK_REALTIME to the fixture's known time.
 #
 #   bash projects/harland/tools/test_ntp_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the ELFs the last run built

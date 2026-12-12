@@ -1,7 +1,6 @@
 #!/bin/bash
 # Boot Harland under OVMF on two CPUs with an NVMe controller and check that
-# an AP-issued NVMe command completes through that AP's own MSI-X vector
-# (AGAST #4220).
+# an AP-issued NVMe command completes through that AP's own MSI-X vector.
 #
 # The kernel boots both CPUs ("AP <id> started!"), and once the APIC is up
 # and the NVMe controllers are in MSI-X mode, the BSP calls the AP through an
@@ -67,8 +66,8 @@ done
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
-# compiler per gate by indium/tools/build_os.sh and consumed read-only here.
+# The OS image in out/<compiler>/<profile>/, built once per compiler per
+# gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -85,7 +84,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
-# with storage-format (AGAST #4883).
+# with storage-format.
 : > "$WORK/esp/harland/storage-format"
 
 # The NVMe disk (16 MiB, 32768 sectors): sector N holds the pattern

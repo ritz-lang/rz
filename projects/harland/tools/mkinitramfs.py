@@ -279,7 +279,7 @@ Goliath filesystem initialized.
 
             # /etc/ssl/certs/ca-certificates.crt and /etc/ssl/cert.pem: the
             # pinned Mozilla trust root bundle cryptosec's ca_store looks for
-            # (cryptosec/certs/README.md, AGAST #6082). Both are plain
+            # (cryptosec/certs/README.md). Both are plain
             # copies of the same file, not a link to it: Harland has no
             # symbolic links. Readable by every user job, not only root
             # (mode fixed at 0644 regardless of how the host checked the
@@ -324,12 +324,12 @@ Goliath filesystem initialized.
                     print(f"    /bin/{bin_name}" + (f" ({src.name})" if src != elf else ""))
                     tar.add(str(src), arcname=f"./bin/{bin_name}", filter=_reproducible)
             # An --init ELF need not come from bin_dir's init.elf: ritz_check
-            # is a /test fixture installed as /bin/init (AGAST #5092).
+            # is a /test fixture installed as /bin/init.
             if init_elf is not None and not init_installed:
                 print(f"    /bin/init ({init_elf.name})")
                 tar.add(str(init_elf), arcname="./bin/init", filter=_reproducible)
 
-            # Add test fixtures (AGAST #5092): /test is init's Tier-1 suite's
+            # Add test fixtures: /test is init's Tier-1 suite's
             # and the boot scripts' home, never /bin's.
             if test_dir is not None and test_dir.exists():
                 print(f"  Adding fixtures from {test_dir}...")
@@ -346,9 +346,9 @@ Goliath filesystem initialized.
                     extra_path.write_text(content)
                     tar.add(str(extra_path), arcname=f".{path}", filter=_reproducible)
 
-            # Host files and directory trees at fixed image paths (AGAST
-            # #5094: the Harland link's runtime shim, linker script and
-            # ritzlib sources).
+            # Host files and directory trees at fixed image paths (the
+            # Harland link's runtime shim, linker script and ritzlib
+            # sources).
             if files or dirs:
                 print("  Adding toolchain files...")
                 _add_extra(tar, list(files), added, directory=False)

@@ -278,7 +278,7 @@ def done_counts(serial: bytes) -> dict[str, dict[str, int]]:
     for owner, sw, cr3, sc, parks in DONE_RE.findall(serial):
         row = out.setdefault(owner.decode(), {})
         row.update(switches=int(sw), cr3=int(cr3), syscalls=int(sc))
-        # A kernel before #4876 logs no parks: leave it out, not 0.
+        # A done line without a parks count: leave it out, not 0.
         if parks:
             row["parks"] = int(parks)
     for owner, req, rep in ECHOES_RE.findall(serial):

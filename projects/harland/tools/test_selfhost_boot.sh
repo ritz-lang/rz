@@ -1,6 +1,6 @@
 #!/bin/bash
 # The self-host image carries the compiler sources and the guest verifies
-# them (AGAST #5233). One boot of the Harland kernel with the OS image plus
+# them. One boot of the Harland kernel with the OS image plus
 # /src/rz (tools/build_selfhost_image.sh) and indium's src_check as /bin/init.
 #
 # src_check recomputes the sha256 of every file under /src/rz and compares it
@@ -58,7 +58,7 @@ fi
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
