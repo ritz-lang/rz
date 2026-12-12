@@ -8,7 +8,7 @@ took #UD at boot. rz now gives such targets the fixed Harland baseline
 (`-march=x86-64-v2 -mno-avx`); this test reads the built image and fails on
 any `%ymm` operand or VEX-encoded `v*` mnemonic.
 
-Needs `build/debug/harland.elf` (`./rz build harland`); skipped without it.
+The test builds the kernel (`./rz build harland`) if it is not current.
 """
 
 import re
@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-ELF = Path(__file__).resolve().parents[3] / "harland" / "build" / "debug" / "harland.elf"
+ROOT = Path(__file__).resolve().parents[4]
+ELF = ROOT / "projects" / "harland" / "build" / "debug" / "harland.elf"
 
 # `v`-prefixed mnemonics that are VMX/SVM or segment checks, not VEX.
 NOT_VEX = re.compile(
@@ -51,8 +52,10 @@ def test_the_guard_flags_vex_and_spares_vmx():
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not ELF.exists(), reason="harland.elf not built")
 def test_kernel_image_has_no_avx_instruction():
+    # `rz build` is incremental: a no-op when the image is current.
+    subprocess.run([str(ROOT / "rz"), "build", "harland"], cwd=ROOT, check=True,
+                   capture_output=True)
     tool = shutil.which("llvm-objdump") or shutil.which("objdump")
     if tool is None:
         pytest.skip("no objdump")
