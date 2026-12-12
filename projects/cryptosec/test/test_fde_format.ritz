@@ -9,8 +9,6 @@
 # leaves both copies untouched.
 
 import ritzlib.endian
-import ritzlib.fd { Fd, SEEK_SET, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC }
-import ritzlib.fs { unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -19,20 +17,22 @@ import ritzlib.span {
 }
 import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
-import ritzlib.testlib {
-    Captured, buf_contains, exec_capture, sandbox_path
-}
+import ritzlib.testlib { Captured, buf_contains, sandbox_path }
 
 import cryptosec.argon2 { Argon2Inputs, Argon2Params }
-import cryptosec.fde_cipher { FdeCipher }
 import cryptosec.fde_format {
-    FormatError, FormatOptions, FormatReport, Overwrite, RecoveryCode,
-    RECOVERY_CODE_CHARS, calibrate_passes, format_volume
+    FormatError, FormatOptions, FormatReport, Overwrite, calibrate_passes, format_volume
 }
 import cryptosec.fde_header
-import cryptosec.fde_unlock { CipherKey, MAX_PASSPHRASE_BYTES, unlock }
+import cryptosec.fde_recovery { RECOVERY_SECRET_BYTES, RECOVERY_TEXT_CHARS, RecoveryCode }
+import cryptosec.fde_unlock { MAX_PASSPHRASE_BYTES, unlock }
 import cryptosec.mem { mem_eq }
 import cryptosec.random { random_test_force_failure }
+
+import test.support.fde_cli {
+    CHEAP_COST, IMAGE_SIZE_TEXT, create_image, exit_code, mount, payload_round_trip,
+    primary_is_blank, printed_code, remove, run_args, run_verb, says
+}
 
 const SECTOR_BYTES: u32 = 512
 const HEADER_SECTORS: u64 = 128
@@ -43,7 +43,6 @@ const ORDER_EVENTS: i64 = 8
 const PASSPHRASE_TEXT: StrView = "correct horse battery staple"
 const OTHER_PASSPHRASE_TEXT: StrView = "a different passphrase"
 const CLI_PASSPHRASE: StrView = "open sesame"
-const FDE_FORMAT_BIN: StrView = "./build/debug/fde_format"
 
 # A device of two header regions and a payload, in memory.
 struct MemoryIo
@@ -225,15 +224,7 @@ fn reported_code(report: FormatReport) -> RecoveryCode
         Some(code) => code
         None =>
             assert false, "the recovery code is reported"
-            RecoveryCode { text: [0; RECOVERY_CODE_CHARS] }
-
-fn is_upper_hex(text: StrView) -> bool
-    for b in text
-        let digit: bool = b >= '0' and b <= '9'
-        let letter: bool = b >= 'A' and b <= 'F'
-        if not digit and not letter
-            return false
-    true
+            RecoveryCode.from_secret([0; RECOVERY_SECRET_BYTES])
 
 # ============================================================================
 # What a fresh format writes
@@ -385,13 +376,21 @@ fn test_fde_format_recovery_slot_is_optional() -> i32
     0
 
 [[test]]
-fn test_fde_format_recovery_code_is_printable_hex() -> i32
+fn test_fde_format_recovery_code_is_a_checked_code() -> i32
     var io: MemoryIo = mem_io()
     let asked: FormatOptions = options_for(PASSPHRASE_TEXT).with_recovery()
     let report: FormatReport = formatted(@&io, @asked)
     let code: RecoveryCode = reported_code(report)
-    assert code.as_view().len == RECOVERY_CODE_CHARS, "64 characters"
-    assert is_upper_hex(code.as_view()), "uppercase hex the user can type"
+    let text = code.text()
+    assert text.as_view().len == RECOVERY_TEXT_CHARS, "eight dashed groups of eight"
+    match RecoveryCode.parse(text.as_view())
+        Ok(typed) =>
+            let got: [u8] = typed.secret()
+            let want: [u8] = code.secret()
+            let same: i32 = mem_eq(@got[0], @want[0], RECOVERY_SECRET_BYTES)
+            assert same == 1, "the text carries the secret"
+        Err(_) =>
+            assert false, "the printed text parses back"
     0
 
 [[test]]
@@ -400,9 +399,15 @@ fn test_fde_format_recovery_code_as_typed_unlocks_the_volume() -> i32
     let asked: FormatOptions = options_for(PASSPHRASE_TEXT).with_recovery()
     let report: FormatReport = formatted(@&io, @asked)
     let code: RecoveryCode = reported_code(report)
+    let printed = code.text()
+    let typed: RecoveryCode = match RecoveryCode.parse(printed.as_view())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the printed text parses back"
+            return 1
     let header: Header = attached(@&io)
     let from_passphrase: [32]u8 = unlocked_key(@header, PASSPHRASE_TEXT, 0)
-    let from_recovery: [32]u8 = unlocked_key(@header, code.as_view(), 1)
+    let from_recovery: [32]u8 = unlocked_key(@header, strview_from_bytes(typed.secret()), 1)
     assert same32(from_passphrase, from_recovery), "both slots open one volume"
     0
 
@@ -662,178 +667,22 @@ fn test_fde_format_calibration_rejects_values_outside_the_slot_limits() -> i32
 # The formatter binary, on a real file, through the Indium contract line
 # ============================================================================
 
-const SECTOR_PATTERN_SEED: i64 = 7
-const MARKED_SECTOR: u64 = 3
-
-fn create_image(path: StrView, bytes: i64) -> bool
-    var file: Fd = match fd_open(path, O_RDWR + O_CREAT + O_TRUNC, 384)
-        Ok(f) => f
-        Err(_) => return false
-    defer file.close()
-    match file.truncate(bytes)
-        Ok(_) => true
-        Err(_) => false
-
-# `fde_format format --volume IMAGE --size DEVICE_BYTES --passphrase-stdin`
+# `fde_format format --volume IMAGE --size IMAGE_BYTES --passphrase-stdin`
 # at the smallest cost, then `extra`, fed `stdin`.
 fn run_formatter(image: StrView, extra: [StrView], stdin: StrView) -> Option<Captured>
     var args: Vec<StrView> = vec_new<StrView>()
-    let base: [12]StrView = [
-        "format", "--volume", image, "--size", "524288", "--passphrase-stdin",
-        "--memory-kib", "64", "--passes", "1", "--lanes", "1"
-    ]
-    for word in base
+    args.push("--size")
+    args.push(IMAGE_SIZE_TEXT)
+    args.push("--passphrase-stdin")
+    let cost: [6]StrView = CHEAP_COST
+    for word in cost
         args.push(word)
     for word in extra
         args.push(word)
-    run_args(span_from_vec<StrView>(@args), stdin)
+    run_verb("format", image, span_from_vec<StrView>(@args), stdin)
 
 fn no_flags() -> [StrView]
     span_empty<StrView>()
-
-fn run_args(args: Span<StrView>, stdin: StrView) -> Option<Captured>
-    match exec_capture(FDE_FORMAT_BIN, args, span_empty<StrView>(), span_from_strview(stdin))
-        Ok(captured) => Some(captured)
-        Err(_) => None
-
-fn exit_code(captured: @Option<Captured>) -> i32
-    match *captured
-        Some(c) => c.status.exit_code
-        None => -1
-
-fn says(captured: @Option<Captured>, text: StrView) -> bool
-    match *captured
-        Some(c) => buf_contains(c.output(), span_from_strview(text))
-        None => false
-
-fn remove(path: StrView)
-    match unlink(path)
-        Ok(_) => pass
-        Err(_) => pass
-
-# The two header copies of the image at `path`, attached as the unlock
-# client attaches them.
-fn read_header(path: StrView) -> Option<Header>
-    var file: Fd = match fd_open(path, O_RDONLY, 0)
-        Ok(f) => f
-        Err(_) => return None
-    defer file.close()
-    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
-    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
-    let pn: i64 = match file.read(@primary)
-        Ok(n) => n
-        Err(_) => return None
-    let backup_offset: i64 = ((DEVICE_SECTORS - HEADER_SECTORS) * SECTOR_BYTES as u64) as i64
-    match file.seek(backup_offset, SEEK_SET)
-        Ok(_) => pass
-        Err(_) => return None
-    let bn: i64 = match file.read(@backup)
-        Ok(n) => n
-        Err(_) => return None
-    let pview: [u8] = @primary
-    let bview: [u8] = @backup
-    match headers_attach(pview.to(pn), bview.to(bn), DEVICE_SECTORS, SECTOR_BYTES)
-        Ok(h) => Some(h)
-        Err(_) => None
-
-# A mounted volume: the payload cipher the unlock client keys, and where
-# the payload starts.
-struct Mounted
-    cipher: FdeCipher
-    first_byte: i64
-
-# Unlock slot `index` of the image with `typed` and key the payload cipher,
-# as the guest does before it attaches the crypt layer.
-fn mount(path: StrView, typed: StrView, index: i64) -> Option<Mounted>
-    let header: Header = read_header(path)?
-    let key: CipherKey = match unlock(span_from_strview(typed), @header, index)
-        Ok(k) => k
-        Err(_) => return None
-    var wide: [64]u8 = [0; 64]
-    let wide_view: [u8] = @wide
-    defer wide_view.secure_zero()
-    match key.copy_to(wide_view.to(32))
-        Ok(_) => pass
-        Err(_) => return None
-    let cipher: FdeCipher = match FdeCipher.new(header.cipher(), wide, header.cipher_volume_id())
-        Ok(c) => c
-        Err(_) => return None
-    let first: u64 = header.payload_first_sector() * SECTOR_BYTES as u64
-    Some(Mounted { cipher: cipher, first_byte: first as i64 })
-
-fn sector_pattern() -> [512]u8
-    var plain: [512]u8 = [0; 512]
-    for i in 0..512
-        plain[i] = (i * SECTOR_PATTERN_SEED + 3) as u8
-    plain
-
-# Write the pattern to payload sector MARKED_SECTOR through one mount, then
-# read it back through a second, independent mount. True when it decrypts
-# to the pattern and the bytes on disk are not the pattern.
-fn payload_round_trip(path: StrView, typed: StrView, index: i64) -> bool
-    var writer: Mounted = match mount(path, typed, index)
-        Some(m) => m
-        None => return false
-    let plain: [512]u8 = sector_pattern()
-    var sector: [512]u8 = plain
-    match writer.cipher.encrypt_sector(MARKED_SECTOR, @sector)
-        Ok(_) => pass
-        Err(_) => return false
-    let offset: i64 = writer.first_byte + MARKED_SECTOR as i64 * SECTOR_BYTES as i64
-    var file: Fd = match fd_open(path, O_RDWR, 0)
-        Ok(f) => f
-        Err(_) => return false
-    defer file.close()
-    match file.seek(offset, SEEK_SET)
-        Ok(_) => pass
-        Err(_) => return false
-    match file.write_all(@sector)
-        Ok(_) => pass
-        Err(_) => return false
-    var reader: Mounted = match mount(path, typed, index)
-        Some(m) => m
-        None => return false
-    var on_disk: [512]u8 = [0; 512]
-    match file.seek(offset, SEEK_SET)
-        Ok(_) => pass
-        Err(_) => return false
-    match file.read(@on_disk)
-        Ok(n) =>
-            if n != 512
-                return false
-        Err(_) => return false
-    let encrypted: bool = mem_eq(@on_disk[0], @plain[0], 512) == 0
-    match reader.cipher.decrypt_sector(MARKED_SECTOR, @on_disk)
-        Ok(_) => pass
-        Err(_) => return false
-    encrypted and mem_eq(@on_disk[0], @plain[0], 512) == 1
-
-# The code after "recovery code: " in the formatter's output, a view into
-# `captured`.
-fn printed_code(captured: @Option<Captured>) -> Option<StrView>
-    match *captured
-        Some(c) =>
-            let out: StrView = strview_from_bytes(c.output())
-            let at: i64 = out.find("recovery code: ")
-            if at < 0
-                return None
-            Some(out.skip(at + 15).take(RECOVERY_CODE_CHARS))
-        None => None
-
-# True when no header magic was written at the image's start.
-fn primary_is_blank(path: StrView) -> bool
-    var file: Fd = match fd_open(path, O_RDONLY, 0)
-        Ok(f) => f
-        Err(_) => return false
-    defer file.close()
-    var head: [8]u8 = [0xFF; 8]
-    match file.read(@head)
-        Ok(_) => pass
-        Err(_) => return false
-    for b in head
-        if b != 0
-            return false
-    true
 
 [[test]]
 fn test_fde_format_cli_volume_mounts_with_its_passphrase() -> i32
@@ -841,8 +690,8 @@ fn test_fde_format_cli_volume_mounts_with_its_passphrase() -> i32
     let path: StrView = image.as_view()
     let created: bool = create_image(path, DEVICE_BYTES)
     let ran: Option<Captured> = run_formatter(path, no_flags(), "open sesame\n")
-    let round_trip: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
-    let wrong: bool = mount(path, OTHER_PASSPHRASE_TEXT, 0).is_some()
+    let round_trip: bool = payload_round_trip(path, span_from_strview(CLI_PASSPHRASE), 0)
+    let wrong: bool = mount(path, span_from_strview(OTHER_PASSPHRASE_TEXT), 0).is_some()
     remove(path)
     assert created, "the image was created"
     assert exit_code(@ran) == 0, "the formatter exits 0"
@@ -861,7 +710,7 @@ fn test_fde_format_cli_takes_the_indium_contract_line_alone() -> i32
         "format", "--volume", path, "--size", "524288", "--passphrase-stdin"
     ]
     let ran: Option<Captured> = run_args(@args, "open sesame\n")
-    let round_trip: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    let round_trip: bool = payload_round_trip(path, span_from_strview(CLI_PASSPHRASE), 0)
     remove(path)
     assert created, "the image was created"
     assert exit_code(@ran) == 0, "the calibrated format exits 0"
@@ -878,9 +727,9 @@ fn test_fde_format_cli_prints_a_recovery_code_only_when_asked() -> i32
     let asked: Option<Captured> = run_formatter(path, @flags, "open sesame\n")
     var code_mounts: bool = false
     match printed_code(@asked)
-        Some(code) => code_mounts = payload_round_trip(path, code, 1)
+        Some(code) => code_mounts = payload_round_trip(path, code.secret(), 1)
         None => pass
-    let passphrase_mounts: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    let passphrase_mounts: bool = payload_round_trip(path, span_from_strview(CLI_PASSPHRASE), 0)
     remove(path)
     assert created, "the image was created"
     assert exit_code(@plain) == 0, "the plain format exits 0"
@@ -897,11 +746,11 @@ fn test_fde_format_cli_refuses_an_existing_header_without_force() -> i32
     let created: bool = create_image(path, DEVICE_BYTES)
     let first: Option<Captured> = run_formatter(path, no_flags(), "open sesame\n")
     let again: Option<Captured> = run_formatter(path, no_flags(), "a different passphrase\n")
-    let kept: bool = payload_round_trip(path, CLI_PASSPHRASE, 0)
+    let kept: bool = payload_round_trip(path, span_from_strview(CLI_PASSPHRASE), 0)
     let force: [1]StrView = ["--force"]
     let forced: Option<Captured> = run_formatter(path, @force, "a different passphrase\n")
-    let replaced: bool = payload_round_trip(path, OTHER_PASSPHRASE_TEXT, 0)
-    let old_gone: bool = mount(path, CLI_PASSPHRASE, 0).is_none()
+    let replaced: bool = payload_round_trip(path, span_from_strview(OTHER_PASSPHRASE_TEXT), 0)
+    let old_gone: bool = mount(path, span_from_strview(CLI_PASSPHRASE), 0).is_none()
     remove(path)
     assert created, "the image was created"
     assert exit_code(@first) == 0, "the blank device formats"

@@ -38,8 +38,15 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
 - An FDE formatter (`fde_format`, binary `fde_format format`): draws the
   master key and volume UUID, writes both header copies and seals a
   passphrase keyslot at a calibrated Argon2id cost, with an optional
-  printed recovery code. The Indium image build calls it
+  printed recovery code (`fde_recovery`). The Indium image build calls it
   (`projects/indium/docs/FDE_IMAGE.md`)
+- FDE credential management in the same binary (`src/fde_cli/`):
+  `add-key`, `change-key` and `remove-key` for passphrase, key-file and
+  recovery-code slots, each authorized by a credential the volume already
+  has (`fde_keyslots`); `check-key` unlocks with one and names its slot;
+  `header-backup` and `header-restore` save the header to an owner-only
+  file and write it back (`fde_backup`). `fde_format <command> --help`
+  lists each command's flags
 - A cipher bench (`bench/fde_cipher.ritz`, `./rz bench cryptosec`) timing
   both payload ciphers on 512-byte sectors
 - Certificate validation

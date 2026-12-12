@@ -189,7 +189,7 @@ class TestWorkspaceManifests:
         pkg = WORKSPACE / "projects" / "cryptosec"
         plan = build.plan_binaries(pkg, _config(pkg))
         assert [(b.name, b.src_path) for b in plan.buildable] == [
-            ("fde_format", pkg / "src" / "fde_format" / "main.ritz")]
+            ("fde_format", pkg / "src" / "fde_cli" / "main.ritz")]
         assert _modules(pkg, plan) == {"cryptosec": sorted(
             str(m.relative_to(pkg)) for m in (pkg / "lib").rglob("*.ritz"))}
 

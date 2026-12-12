@@ -2,10 +2,8 @@
 #
 # A format draws the master key and volume UUID from the CSPRNG, writes both
 # header copies through HeaderIo, and wraps the master key under every
-# credential it is given: the passphrase always, a printed recovery code when
-# asked. A credential is the text typed at the unlock prompt, so the recovery
-# slot is sealed under the code as printed, and a passphrase the unlock client
-# would refuse is refused here.
+# credential it is given: the passphrase always, a recovery code (fde_recovery)
+# when asked. A passphrase the unlock client would refuse is refused here.
 #
 # Nothing is written until both existing copies have been read: a device with
 # a valid header is refused without Overwrite.Force, and one whose keyslots
@@ -13,40 +11,21 @@
 # the only way to the data. The caller supplies the KDF cost; calibrate_passes
 # picks a pass count for a machine and a target time.
 
-import ritzlib.hex { hex_encode_into_upper }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.strview { StrView }
 
 import argon2 { Argon2Error, Argon2Inputs, Argon2Params }
 import fde_header
-import fde_keyslots { KeyslotError, credential_kek }
+import fde_keyslots { KeyslotError, credential_kek, fresh_keyslot }
+import fde_recovery { RecoveryCode, generate_recovery_code }
 import fde_unlock { MAX_PASSPHRASE_BYTES }
-import random { random_bytes }
+import random { SystemCsprng, random_bytes }
 
 # The password calibration measures with; not a secret and never stored.
 const CALIBRATION_PASSWORD: StrView = "fde-format calibration"
-
-# A recovery code is this many random bytes, printed as twice as many
-# uppercase hex digits: 256 bits, within what the unlock prompt takes.
-const RECOVERY_RANDOM_BYTES: i64 = 32
-pub const RECOVERY_CODE_CHARS: i64 = 64
-
-# A recovery code as the user types it, wiped when it is dropped.
-pub struct RecoveryCode
-    text: [RECOVERY_CODE_CHARS]u8
-
-impl Drop for RecoveryCode
-    fn drop(self: @&RecoveryCode)
-        let view: [u8] = @self.text
-        view.secure_zero()
-
-impl RecoveryCode
-    # The code's characters, a view into this value.
-    pub fn as_view(self: @RecoveryCode) -> StrView
-        strview_from_bytes(@self.text)
 
 # What a format does when the device already holds a header.
 pub enum Overwrite
@@ -112,8 +91,8 @@ impl FormatReport
         self.keyslot_count
 
     # The recovery code, present only when it was asked for. Slot 1 opens
-    # under its text exactly as printed. Consumes the report, so the code
-    # has one owner, and it is wiped when that owner drops it.
+    # under its secret. Consumes the report, so the code has one owner, and
+    # it is wiped when that owner drops it.
     pub fn into_recovery_code(self) -> Option<RecoveryCode>
         self.recovery_code
 
@@ -258,11 +237,10 @@ fn fill_random(out: [u8]) -> Result<(), FormatError>
 # derives with a fresh salt and nonce. The KEK is wiped on every path.
 fn seal_slot(header: @Header, index: i64, credential: [u8], master: @MasterKey,
              params: KdfParams) -> Result<Keyslot, FormatError>
-    var salt: [16]u8 = [0; 16]
-    var nonce: [12]u8 = [0; 12]
-    fill_random(@salt)?
-    fill_random(@nonce)?
-    let slot: Keyslot = Keyslot.new(KdfId.Argon2id, salt, params, nonce)
+    var rng: SystemCsprng = SystemCsprng {}
+    let slot: Keyslot = match fresh_keyslot(@&rng, params)
+        Ok(s) => s
+        Err(_) => return Err(FormatError.Random)
     let kek: [32]u8 = match credential_kek(credential, @slot)
         Ok(k) => k
         Err(e) =>
@@ -273,15 +251,11 @@ fn seal_slot(header: @Header, index: i64, credential: [u8], master: @MasterKey,
     defer kek_view.secure_zero()
     header_step(keyslot_seal(kek, master, index, header, @slot))
 
-# A fresh recovery code: random bytes as uppercase hex.
+# A fresh recovery code from the CSPRNG.
 fn draw_recovery_code() -> Result<RecoveryCode, FormatError>
-    var raw: [RECOVERY_RANDOM_BYTES]u8 = [0; RECOVERY_RANDOM_BYTES]
-    let raw_view: [u8] = @raw
-    defer raw_view.secure_zero()
-    fill_random(raw_view)?
-    var code: RecoveryCode = RecoveryCode { text: [0; RECOVERY_CODE_CHARS] }
-    match hex_encode_into_upper(@code.text, raw_view)
-        Ok(_) => Ok(code)
+    var rng: SystemCsprng = SystemCsprng {}
+    match generate_recovery_code(@&rng)
+        Ok(code) => Ok(code)
         Err(_) => Err(FormatError.Random)
 
 # Format the device behind `io`. Reads both copies, refuses per
@@ -326,8 +300,7 @@ pub fn format_volume<T: HeaderIo>(io: @&T,
     var recovery_code: Option<RecoveryCode> = None
     if options.recovery
         let code: RecoveryCode = draw_recovery_code()?
-        let typed: [u8] = span_from_strview(code.as_view())
-        let recovery_slot: Keyslot = seal_slot(@header, 1, typed, @master, options.params)?
+        let recovery_slot: Keyslot = seal_slot(@header, 1, code.secret(), @master, options.params)?
         header = header_step(header.add_slot(recovery_slot))?
         recovery_code = Some(code)
 

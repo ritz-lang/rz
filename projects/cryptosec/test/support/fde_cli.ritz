@@ -1,0 +1,204 @@
+# test/support/fde_cli.ritz - drive the fde_format binary on an image file.
+#
+# Shared by the formatter's and the key manager's CLI tests: make a raw
+# image, run the binary with its stdin, read the exit status and output, and
+# mount the image as the unlock client does to prove which credential opens
+# it. Mounting goes through `unlock_secret`, so a key file mounts like a
+# passphrase.
+
+import ritzlib.fd { Fd, SEEK_SET, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC }
+import ritzlib.fs { unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_contains, exec_capture }
+
+import cryptosec.fde_cipher { FdeCipher }
+import cryptosec.fde_header { Header, headers_attach, HEADER_MAX_BYTES }
+import cryptosec.fde_recovery { RECOVERY_TEXT_CHARS, RecoveryCode }
+import cryptosec.fde_unlock { CipherKey, unlock_secret }
+import cryptosec.mem { mem_eq }
+
+pub const FDE_FORMAT_BIN: StrView = "./build/debug/fde_format"
+pub const IMAGE_BYTES: i64 = 524288
+pub const IMAGE_SIZE_TEXT: StrView = "524288"
+const IMAGE_SECTOR_BYTES: u32 = 512
+const IMAGE_SECTORS: u64 = 1024
+const IMAGE_HEADER_SECTORS: u64 = 128
+const SECTOR_PATTERN_SEED: i64 = 7
+const MARKED_SECTOR: u64 = 3
+const RECOVERY_LABEL: StrView = "recovery code: "
+
+# A zero-filled image of `bytes` at `path`; false when it cannot be made.
+pub fn create_image(path: StrView, bytes: i64) -> bool
+    var file: Fd = match fd_open(path, O_RDWR + O_CREAT + O_TRUNC, 384)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    match file.truncate(bytes)
+        Ok(_) => true
+        Err(_) => false
+
+# `fde_format <args>` fed `stdin`, or None when it could not be run.
+pub fn run_args(args: Span<StrView>, stdin: StrView) -> Option<Captured>
+    match exec_capture(FDE_FORMAT_BIN, args, span_empty<StrView>(), span_from_strview(stdin))
+        Ok(captured) => Some(captured)
+        Err(_) => None
+
+# The smallest Argon2id cost, for a command that seals a keyslot.
+pub const CHEAP_COST: [6]StrView = ["--memory-kib", "64", "--passes", "1", "--lanes", "1"]
+
+# `fde_format <verb> --volume <image>`, then `extra`, fed `stdin`.
+pub fn run_verb(verb: StrView, image: StrView, extra: [StrView], stdin: StrView) -> Option<Captured>
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(verb)
+    args.push("--volume")
+    args.push(image)
+    for word in extra
+        args.push(word)
+    run_args(span_from_vec<StrView>(@args), stdin)
+
+pub fn exit_code(captured: @Option<Captured>) -> i32
+    match *captured
+        Some(c) => c.status.exit_code
+        None => -1
+
+pub fn says(captured: @Option<Captured>, text: StrView) -> bool
+    match *captured
+        Some(c) => buf_contains(c.output(), span_from_strview(text))
+        None => false
+
+pub fn remove(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The two header copies of the image at `path`, attached as the unlock
+# client attaches them.
+pub fn read_header(path: StrView) -> Option<Header>
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return None
+    defer file.close()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pn: i64 = match file.read(@primary)
+        Ok(n) => n
+        Err(_) => return None
+    let backup_sectors: u64 = IMAGE_SECTORS - IMAGE_HEADER_SECTORS
+    let backup_offset: i64 = (backup_sectors * IMAGE_SECTOR_BYTES as u64) as i64
+    match file.seek(backup_offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return None
+    let bn: i64 = match file.read(@backup)
+        Ok(n) => n
+        Err(_) => return None
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), IMAGE_SECTORS, IMAGE_SECTOR_BYTES)
+        Ok(h) => Some(h)
+        Err(_) => None
+
+# A mounted volume: the payload cipher the unlock client keys, and where
+# the payload starts.
+pub struct Mounted
+    cipher: FdeCipher
+    first_byte: i64
+
+# Unlock slot `index` of the image with `secret` and key the payload cipher,
+# as the guest does before it attaches the crypt layer.
+pub fn mount(path: StrView, secret: [u8], index: i64) -> Option<Mounted>
+    let header: Header = read_header(path)?
+    let key: CipherKey = match unlock_secret(secret, @header, index)
+        Ok(k) => k
+        Err(_) => return None
+    var wide: [64]u8 = [0; 64]
+    let wide_view: [u8] = @wide
+    defer wide_view.secure_zero()
+    match key.copy_to(wide_view.to(32))
+        Ok(_) => pass
+        Err(_) => return None
+    let cipher: FdeCipher = match FdeCipher.new(header.cipher(), wide, header.cipher_volume_id())
+        Ok(c) => c
+        Err(_) => return None
+    let first: u64 = header.payload_first_sector() * IMAGE_SECTOR_BYTES as u64
+    Some(Mounted { cipher: cipher, first_byte: first as i64 })
+
+fn sector_pattern() -> [512]u8
+    var plain: [512]u8 = [0; 512]
+    for i in 0..512
+        plain[i] = (i * SECTOR_PATTERN_SEED + 3) as u8
+    plain
+
+# Write the pattern to payload sector MARKED_SECTOR through one mount, then
+# read it back through a second, independent mount. True when it decrypts
+# to the pattern and the bytes on disk are not the pattern.
+pub fn payload_round_trip(path: StrView, secret: [u8], index: i64) -> bool
+    var writer: Mounted = match mount(path, secret, index)
+        Some(m) => m
+        None => return false
+    let plain: [512]u8 = sector_pattern()
+    var sector: [512]u8 = plain
+    match writer.cipher.encrypt_sector(MARKED_SECTOR, @sector)
+        Ok(_) => pass
+        Err(_) => return false
+    let offset: i64 = writer.first_byte + MARKED_SECTOR as i64 * IMAGE_SECTOR_BYTES as i64
+    var file: Fd = match fd_open(path, O_RDWR, 0)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    match file.seek(offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return false
+    match file.write_all(@sector)
+        Ok(_) => pass
+        Err(_) => return false
+    var reader: Mounted = match mount(path, secret, index)
+        Some(m) => m
+        None => return false
+    var on_disk: [512]u8 = [0; 512]
+    match file.seek(offset, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return false
+    match file.read(@on_disk)
+        Ok(n) =>
+            if n != 512
+                return false
+        Err(_) => return false
+    let encrypted: bool = mem_eq(@on_disk[0], @plain[0], 512) == 0
+    match reader.cipher.decrypt_sector(MARKED_SECTOR, @on_disk)
+        Ok(_) => pass
+        Err(_) => return false
+    encrypted and mem_eq(@on_disk[0], @plain[0], 512) == 1
+
+# The recovery code printed after "recovery code: " in the output, parsed
+# as the unlock prompt parses it; None when none was printed or it does not
+# parse.
+pub fn printed_code(captured: @Option<Captured>) -> Option<RecoveryCode>
+    match *captured
+        Some(c) =>
+            let out: StrView = strview_from_bytes(c.output())
+            let at: i64 = out.find(RECOVERY_LABEL)
+            if at >= out.len
+                return None
+            let text: StrView = out.skip(at + RECOVERY_LABEL.len).take(RECOVERY_TEXT_CHARS)
+            match RecoveryCode.parse(text)
+                Ok(code) => Some(code)
+                Err(_) => None
+        None => None
+
+# True when no header magic was written at the image's start.
+pub fn primary_is_blank(path: StrView) -> bool
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return false
+    defer file.close()
+    var head: [8]u8 = [0xFF; 8]
+    match file.read(@head)
+        Ok(_) => pass
+        Err(_) => return false
+    for b in head
+        if b != 0
+            return false
+    true

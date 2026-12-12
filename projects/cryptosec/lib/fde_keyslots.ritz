@@ -16,6 +16,7 @@ import ritzlib.strview { StrView }
 
 import argon2
 import fde_header
+import random { Csprng, CsprngError }
 
 # Why a management operation was refused: the header codec refused a record,
 # or the credential KDF refused its inputs.
@@ -57,6 +58,15 @@ fn derivation_params(params: @KdfParams) -> Argon2Params
     out = out.with_lanes(params.lanes())
     out
 
+# A new slot's KDF material at `params`: a salt and a nonce from `rng`.
+# Err when `rng` fails, and then no slot is made.
+pub fn fresh_keyslot<R: Csprng>(rng: @&R, params: KdfParams) -> Result<Keyslot, CsprngError>
+    var salt: [SALT_BYTES]u8 = [0; SALT_BYTES]
+    var nonce: [NONCE_BYTES]u8 = [0; NONCE_BYTES]
+    rng.fill_secret(@salt)?
+    rng.fill_secret(@nonce)?
+    Ok(Keyslot.new(KdfId.Argon2id, salt, params, nonce))
+
 # The KEK `secret` derives for `slot`, under the salt and cost the slot
 # stores. Err(SlotEmpty) for a record that holds no credential;
 # Err(Derivation) when Argon2id refuses the inputs the slot names.
@@ -85,6 +95,30 @@ fn unwrap_secret(header: @Header, cred: @Credential) -> Result<MasterKey, Keyslo
     let kek_view: [u8] = @kek
     defer kek_view.secure_zero()
     header_result(keyslot_open(kek, cred.index, header, @slot))
+
+# The first live slot `secret` opens, for a caller that holds a credential
+# but not its position. Each live slot costs one Argon2id derivation at its
+# stored cost, and empty records are skipped. Err(SlotAuthenticationFailed)
+# when no slot opens; Err(Derivation) when a slot's stored cost is refused.
+pub fn credential_slot(header: @Header, secret: [u8]) -> Result<i64, KeyslotError>
+    for index in 0..header.keyslot_count()
+        let slot: Keyslot = stored_slot(header, index)?
+        if not slot.is_empty() and opens(header, index, @slot, secret)?
+            return Ok(index)
+    Err(KeyslotError.Header(HeaderError.SlotAuthenticationFailed))
+
+# True when `secret` opens the live `slot` at `index`. The KEK and the
+# master key are wiped before returning.
+fn opens(header: @Header, index: i64, slot: @Keyslot, secret: [u8]) -> Result<bool, KeyslotError>
+    let kek: [32]u8 = credential_kek(secret, slot)?
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    match keyslot_open(kek, index, header, slot)
+        Ok(_) => Ok(true)
+        Err(e) =>
+            match e
+                HeaderError.SlotAuthenticationFailed => Ok(false)
+                _ => Err(KeyslotError.Header(e))
 
 # `master` sealed into `slot` at `index` under the KEK `secret` derives.
 fn seal_secret(

@@ -1,0 +1,123 @@
+# src/fde_cli/main.ritz - create and manage an encrypted FDE volume.
+#
+#     fde_format format --volume PATH [--size BYTES] --passphrase-stdin
+#                       [--force] [--recovery] [cost flags]
+#     fde_format add-key | change-key | remove-key | check-key ...  (keys.ritz)
+#     fde_format header-backup | header-restore ...                 (backup.ritz)
+#
+# The format line is the contract the Indium image build calls
+# (projects/indium/docs/FDE_IMAGE.md). It reads the passphrase as one line
+# from stdin and calls `cryptosec.fde_format`. --force and --recovery are
+# the formatter's policy; --memory-kib, --passes and --lanes fix the
+# Argon2id cost, and when none is given the pass count is calibrated to
+# --target-ms.
+#
+# Nothing secret reaches argv or the output, except a recovery code, which
+# is printed once and only when one is asked for.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.hex { hex_encode_upper }
+import ritzlib.io { eprints, println, prints }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.fde_format { FormatOptions, FormatReport, Overwrite, format_volume }
+import cryptosec.fde_header { KdfParams }
+
+import backup { backup_header, restore_header }
+import cli { add_cost_options, choose_params, device_spec }
+import command {
+    CommandError, EXIT_OK, EXIT_USAGE, cost_step, device_step, run_command, secret_step
+}
+import device { DeviceIo, open_volume }
+import keys { add_key, change_key, check_key, remove_key }
+import secret { Secret, Source, StdinLines, print_recovery_code, read_secret }
+
+fn print_report(volume: StrView, report: @FormatReport)
+    let uuid: [16]u8 = report.volume_uuid()
+    let uuid_text: String = hex_encode_upper(@uuid)
+    let cost: KdfParams = report.params()
+    let memory: u32 = cost.memory_kib()
+    let passes: u32 = cost.passes()
+    let lanes: u32 = cost.lanes()
+    let payload: u64 = report.payload_sectors()
+    let sector: u32 = report.sector_bytes()
+    let slots: i64 = report.keyslot_count()
+    prints("fde_format: formatted ")
+    prints(volume)
+    println("")
+    prints("  volume uuid: ")
+    prints(uuid_text.as_view())
+    println("")
+    print("  payload: {payload} sectors of {sector} bytes\n")
+    print("  argon2id: {memory} KiB, {passes} passes, {lanes} lanes\n")
+    print("  keyslots: {slots}\n")
+
+fn run_format(parsed: @ParsedArgs) -> Result<(), CommandError>
+    if not parsed.switch("passphrase-stdin")
+        return Err(CommandError.Usage(NO_PASSPHRASE))
+    var lines: StdinLines = StdinLines.new()
+    var passphrase: Secret = Secret.new()
+    secret_step(read_secret(Source.Passphrase, @&lines, @&passphrase))?
+    secret_step(lines.finish())?
+
+    var io: DeviceIo = device_step(open_volume(parsed))?
+    let params: KdfParams = cost_step(choose_params(parsed))?
+
+    var options: FormatOptions = FormatOptions.new(passphrase.view(), params)
+    if parsed.switch("force")
+        options = options.with_overwrite(Overwrite.Force)
+    if parsed.switch("recovery")
+        options = options.with_recovery()
+
+    let report: FormatReport = match format_volume(@&io, @options)
+        Ok(r) => r
+        Err(e) => return Err(CommandError.Format(e))
+    print_report(parsed.value("volume").unwrap_or(""), @report)
+    match report.into_recovery_code()
+        Some(code) => print_recovery_code(@code)
+        None => pass
+    Ok(())
+
+fn format(args: Span<StrView>) -> i32
+    var spec: ArgSpec = device_spec("fde_format format",
+        "Create an encrypted FDE volume and a passphrase keyslot")
+    spec.switch('i', "passphrase-stdin", "Read the passphrase as one line from stdin")
+    spec.switch('f', "force", "Replace an existing valid header")
+    spec.switch('r', "recovery", "Create a recovery-code slot and print the code")
+    add_cost_options(@&spec)
+    run_command(spec, args, run_format)
+
+const NO_PASSPHRASE: StrView = "pass --passphrase-stdin: a passphrase comes from stdin, never argv"
+const USAGE: [4]StrView = [
+    "usage: fde_format format --volume PATH [--size BYTES] --passphrase-stdin [options]\n",
+    "       fde_format add-key|change-key|remove-key|check-key --volume PATH <credential> ...\n",
+    "       fde_format header-backup|header-restore --volume PATH --file PATH [options]\n",
+    "       fde_format <command> --help\n"
+]
+
+# Usage on stderr for a bad call; the usage error status.
+fn usage() -> i32
+    for line in USAGE
+        eprints(line)
+    EXIT_USAGE
+
+# Asked for, usage goes to stdout; shown for a bad call, to stderr.
+pub fn main(args: Span<StrView>) -> i32
+    if args.len == 2 and (args[1].eq("--help") or args[1].eq("-h"))
+        for line in USAGE
+            prints(line)
+        return EXIT_OK
+    if args.len < 2
+        return usage()
+    let rest: Span<StrView> = args.from(2)
+    match args[1]
+        "format" => format(rest)
+        "add-key" => add_key(rest)
+        "change-key" => change_key(rest)
+        "remove-key" => remove_key(rest)
+        "check-key" => check_key(rest)
+        "header-backup" => backup_header(rest)
+        "header-restore" => restore_header(rest)
+        _ => usage()

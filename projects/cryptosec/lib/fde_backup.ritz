@@ -1,0 +1,79 @@
+# lib/fde_backup.ritz - save an FDE volume's header and put it back.
+#
+# A backup is the encoded header record, the bytes `Header.encode` writes:
+# every keyslot as it stood, wrapped keys and tags included, and nothing
+# that unwraps them. It restores only onto a device of the geometry it was
+# written for, because the header binds the geometry.
+#
+# Restoring writes the saved record to both copies at a generation past the
+# device's newest, so it outranks whatever is there: the credentials of the
+# backup are the volume's again, including any removed since. A device whose
+# header names another volume, or whose two copies disagree at one
+# generation, is refused unless the caller forces it.
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import fde_format { Overwrite }
+import fde_header
+
+# Why a backup or restore did not happen.
+pub enum BackupError
+    # The header codec refused the backup's bytes or the device.
+    Header(HeaderError)
+    # The device carries a valid header of another volume and the restore
+    # was not forced.
+    OtherVolume
+
+impl BackupError
+    # Stable, human-readable description for logs and error messages.
+    pub fn message(self: BackupError) -> StrView
+        match self
+            BackupError.Header(e) => e.message()
+            BackupError.OtherVolume => "the backup is of another volume"
+
+fn header_step<T>(result: Result<T, HeaderError>) -> Result<T, BackupError>
+    match result
+        Ok(value) => Ok(value)
+        Err(e) => Err(BackupError.Header(e))
+
+# The device's current header encoded into `out`, which must hold
+# HEADER_MAX_BYTES; Ok is the number of bytes written. Err as headers_read,
+# or Err(BufferTooShort) for a smaller `out`.
+pub fn header_backup<T: HeaderIo>(io: @&T, out: [u8]) -> Result<i64, BackupError>
+    let current: Header = header_step(headers_read(io))?
+    header_step(current.encode(out))
+
+# Write the header saved in `backup` to both copies of the device behind
+# `io`, past its newest generation. Ok is the header as written.
+#
+# Err(Header) when `backup` does not parse for this device's geometry, or
+# the device refuses a read or write; Err(OtherVolume) when the device holds
+# a valid header with another volume UUID, and Err(Header(GenerationAmbiguous))
+# when its copies disagree, unless `overwrite` is Force. A torn or missing
+# header on the device is what a restore is for, and is replaced.
+pub fn header_restore<T: HeaderIo>(io: @&T, backup: [u8],
+                                   overwrite: Overwrite) -> Result<Header, BackupError>
+    let saved: Header = header_step(header_parse(backup, io.device_sectors(), io.sector_bytes()))?
+    let refusal: Option<BackupError> = match headers_read(io)
+        Ok(current) =>
+            if same_volume(@current, @saved) then None else Some(BackupError.OtherVolume)
+        Err(e) =>
+            match e
+                HeaderError.NoValidHeader => None
+                HeaderError.Io => return Err(BackupError.Header(e))
+                _ => Some(BackupError.Header(e))
+    match refusal
+        Some(why) =>
+            match overwrite
+                Overwrite.Refuse => return Err(why)
+                Overwrite.Force => pass
+        None => pass
+    header_step(headers_write(io, @saved))
+
+fn same_volume(a: @Header, b: @Header) -> bool
+    let a_uuid: [16]u8 = a.volume_uuid()
+    let b_uuid: [16]u8 = b.volume_uuid()
+    for i in 0..16
+        if a_uuid[i] != b_uuid[i]
+            return false
+    true

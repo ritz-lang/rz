@@ -4338,6 +4338,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 |--------|-----------|-------------|
 | `f.read(buf)` | `fn(buf: Span<u8>) -> Result<i64, Errno>` | Up to `buf.len` bytes; `Ok(0)` at EOF |
 | `f.read_exact(buf)` | `fn(buf: Span<u8>) -> Result<(), Errno>` | Fill all of `buf` across short reads; `Err(Io)` if EOF comes first |
+| `f.read_full(buf)` | `fn(buf: Span<u8>) -> Result<i64, Errno>` | Fill `buf` across short reads or stop at EOF; `Ok` = bytes read, short only at EOF |
 | `f.read_to_end(out)` | `fn(out: @&String) -> Result<i64, Errno>` | Append everything to EOF; `Ok` = bytes appended |
 | `f.write(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | One write(2); may be short |
 | `f.write_all(data)` | `fn(data: Span<u8>) -> Result<(), Errno>` | Retry short writes; `Err(Pipe)` once the reader is gone (SIGPIPE ignored) |

@@ -1,0 +1,106 @@
+# src/fde_cli/backup.ritz - save a volume's header to a file and put it
+# back.
+#
+#     fde_format header-backup  --volume PATH --file OUT
+#     fde_format header-restore --volume PATH --file IN [--force]
+#
+# The backup holds every keyslot as it stood, so it is created owner-only
+# and never over an existing file. A restore makes the backup's credentials
+# the volume's again, removed ones included; it replaces a damaged or
+# missing header, and replaces another volume's header, or copies that
+# disagree, only with --force.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, fd_open }
+import ritzlib.fs { unlink }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import cryptosec.fde_backup { header_backup, header_restore }
+import cryptosec.fde_format { Overwrite }
+import cryptosec.fde_header { Header, HEADER_MAX_BYTES }
+
+import cli { device_spec }
+import command { CommandError, device_step, run_command }
+import device { DeviceIo, open_volume }
+
+# rw------- : the backup carries every wrapped key.
+const OWNER_ONLY: i32 = 384
+const NOT_CREATED: StrView = "cannot create the backup file; it must not exist"
+
+fn backup_path(parsed: @ParsedArgs) -> Result<StrView, CommandError>
+    match parsed.value("file")
+        Some(path) => Ok(path)
+        None => Err(CommandError.Usage("--file is required"))
+
+fn write_durably(out: @Fd, bytes: [u8]) -> Result<(), Errno>
+    out.write_all(bytes)?
+    out.fsync()
+
+# Create `path`, owner-only, holding `bytes`. A file that is there already
+# is refused; one that cannot be written whole is removed.
+fn write_new_file(path: StrView, bytes: [u8]) -> Result<(), CommandError>
+    var out: Fd = match fd_open(path, O_WRONLY | O_CREAT | O_EXCL, OWNER_ONLY)
+        Ok(f) => f
+        Err(_) => return Err(CommandError.BackupFile(NOT_CREATED))
+    defer out.close()
+    match write_durably(@out, bytes)
+        Ok(_) => Ok(())
+        Err(_) =>
+            match unlink(path)
+                Ok(_) => pass
+                Err(_) => pass
+            Err(CommandError.BackupFile("cannot write the backup file"))
+
+# Up to `out.len` bytes of the file at `path`.
+fn read_backup(path: StrView, out: [u8]) -> Result<i64, CommandError>
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return Err(CommandError.BackupFile("cannot open the backup file"))
+    defer file.close()
+    match file.read_full(out)
+        Ok(n) => Ok(n)
+        Err(_) => Err(CommandError.BackupFile("cannot read the backup file"))
+
+fn run_backup(parsed: @ParsedArgs) -> Result<(), CommandError>
+    let path: StrView = backup_path(parsed)?
+    var io: DeviceIo = device_step(open_volume(parsed))?
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let saved_view: [u8] = @saved
+    let len: i64 = match header_backup(@&io, saved_view)
+        Ok(n) => n
+        Err(e) => return Err(CommandError.Backup(e))
+    write_new_file(path, saved_view.to(len))?
+    print("fde_format: saved the header to {path}\n")
+    Ok(())
+
+fn run_restore(parsed: @ParsedArgs) -> Result<(), CommandError>
+    let path: StrView = backup_path(parsed)?
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let saved_view: [u8] = @saved
+    let len: i64 = read_backup(path, saved_view)?
+    var io: DeviceIo = device_step(open_volume(parsed))?
+    let overwrite: Overwrite = if parsed.switch("force") then Overwrite.Force else Overwrite.Refuse
+    let header: Header = match header_restore(@&io, saved_view.to(len), overwrite)
+        Ok(h) => h
+        Err(e) => return Err(CommandError.Backup(e))
+    let generation: u64 = header.generation()
+    let slots: i64 = header.live_keyslot_count()
+    print("fde_format: restored the header, generation {generation}, {slots} keyslots\n")
+    Ok(())
+
+# `fde_format header-backup ARGS`.
+pub fn backup_header(args: Span<StrView>) -> i32
+    var spec: ArgSpec = device_spec("fde_format header-backup",
+        "Save the volume's header, keyslots included, to a new owner-only file")
+    spec.option('o', "file", "PATH", "The backup file to create", None)
+    run_command(spec, args, run_backup)
+
+# `fde_format header-restore ARGS`.
+pub fn restore_header(args: Span<StrView>) -> i32
+    var spec: ArgSpec = device_spec("fde_format header-restore",
+        "Write a saved header back to both copies of the volume")
+    spec.option('o', "file", "PATH", "The backup file to restore", None)
+    spec.switch('f', "force", "Replace another volume's header, or copies that disagree")
+    run_command(spec, args, run_restore)

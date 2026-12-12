@@ -5,9 +5,12 @@
 # device was not written. The restore cases prove a lost copy is rebuilt
 # from the surviving one and that a credential in it still unwraps.
 
+import cryptosec.fde_backup { header_backup, header_restore }
+import cryptosec.fde_format { Overwrite }
 import cryptosec.fde_header
 import cryptosec.fde_keyslots
 import cryptosec.mem { mem_eq }
+import cryptosec.random { Csprng, CsprngError, SystemCsprng }
 import ritzlib.endian
 
 const DEVICE: u64 = 1256
@@ -718,6 +721,28 @@ fn test_headers_restore_rebuilds_a_lost_backup() -> i32
     0
 
 [[test]]
+fn test_headers_read_keeps_the_surviving_copy_and_writes_nothing() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    dev.primary_len = 0
+    let before: i64 = dev.writes
+    match headers_read(@&dev)
+        Ok(h) =>
+            assert h.generation() == 1, "the backup's generation"
+            assert h.live_keyslot_count() == 3, "the backup's keyslots"
+        Err(_) =>
+            assert false, "the backup copy is read"
+    assert dev.writes == before, "a read writes nothing"
+    assert dev.primary_len == 0, "the lost copy is left for a restore"
+    var blank: Device = Device {}
+    match headers_read(@&blank)
+        Err(e) =>
+            assert e.message().eq("no valid header"), "a blank device has none"
+        Ok(_) =>
+            assert false, "nothing parses on a blank device"
+    0
+
+[[test]]
 fn test_headers_restore_refuses_two_lost_copies() -> i32
     var dev: Device = Device {}
     match headers_restore(@&dev)
@@ -761,6 +786,277 @@ fn test_headers_restore_refuses_a_generation_disagreement() -> i32
         Ok(_) =>
             assert false, "the repair needs one record at the newer generation"
     assert dev.writes == before, "an ambiguous restore writes nothing"
+    0
+
+# ============================================================================
+# Credential lookup
+# ============================================================================
+
+# A CSPRNG that has failed.
+struct BrokenRng
+    calls: i64
+
+impl Csprng for BrokenRng
+    fn fill_secret(self: @&BrokenRng, out: [u8]) -> Result<(), CsprngError>
+        self.calls += 1
+        Err(CsprngError.Unavailable)
+
+[[test]]
+fn test_fresh_keyslot_draws_new_material_at_the_cost_given() -> i32
+    var rng: SystemCsprng = SystemCsprng {}
+    let a: Keyslot = match fresh_keyslot(@&rng, cheap_params())
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the system CSPRNG fills a slot"
+            return 1
+    let b: Keyslot = fresh_keyslot(@&rng, cheap_params()).unwrap()
+    assert not a.is_empty(), "the slot names Argon2id"
+    assert a.params().memory_kib() == 8, "the cost given is stored"
+    let a_salt: [16]u8 = a.salt()
+    let b_salt: [16]u8 = b.salt()
+    let a_nonce: [12]u8 = a.nonce()
+    let b_nonce: [12]u8 = b.nonce()
+    assert mem_eq(@a_salt[0], @b_salt[0], 16) == 0, "each slot gets its own salt"
+    assert mem_eq(@a_nonce[0], @b_nonce[0], 12) == 0, "and its own nonce"
+    0
+
+[[test]]
+fn test_fresh_keyslot_refuses_a_failed_csprng() -> i32
+    var rng: BrokenRng = BrokenRng { calls: 0 }
+    match fresh_keyslot(@&rng, cheap_params())
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "no slot is made without random material"
+    assert rng.calls == 1, "it stops at the first failure"
+    0
+
+[[test]]
+fn test_credential_slot_finds_the_slot_a_secret_opens() -> i32
+    let volume: Header = three_credential_header()
+    match credential_slot(@volume, "disk passphrase")
+        Ok(index) =>
+            assert index == 0, "the passphrase is in slot 0"
+        Err(_) =>
+            assert false, "the passphrase opens a slot"
+    match credential_slot(@volume, "recovery code")
+        Ok(index) =>
+            assert index == 2, "the recovery code is in slot 2"
+        Err(_) =>
+            assert false, "the recovery code opens a slot"
+    let gap: Header = volume.remove_slot(1).unwrap()
+    match credential_slot(@gap, "recovery code")
+        Ok(index) =>
+            assert index == 2, "an empty record before it is skipped"
+        Err(_) =>
+            assert false, "the recovery code still opens its slot"
+    0
+
+[[test]]
+fn test_credential_slot_refuses_a_secret_no_slot_opens() -> i32
+    let volume: Header = three_credential_header()
+    match credential_slot(@volume, "not any credential")
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "no slot opens"
+        Ok(_) =>
+            assert false, "a wrong secret names no slot"
+    let gap: Header = volume.remove_slot(1).unwrap()
+    match credential_slot(@gap, "key file bytes")
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "a removed one opens nothing"
+        Ok(_) =>
+            assert false, "a removed credential names no slot"
+    0
+
+# ============================================================================
+# Header backup and restore from a file's bytes
+# ============================================================================
+
+# The backup bytes of `dev`'s current header.
+[[test_helper]]
+fn backed_up(dev: @&Device, out: [u8]) -> i64
+    match header_backup(dev, out)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "a device with a header backs up"
+            0
+
+[[test]]
+fn test_header_backup_brings_back_a_removed_credential() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&dev, @saved)
+    let auth: Credential = Credential.new(0, "disk passphrase")
+    match keyslot_remove(@&dev, @volume, @auth, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "removing the key file succeeds"
+    let view: [u8] = @saved
+    let restored: Header = match header_restore(@&dev, view.to(n), Overwrite.Refuse)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the same volume's backup restores"
+            return 1
+    assert restored.generation() == 3, "the restore is written past the newest generation"
+    let primary: Header = parsed_primary(@dev)
+    let backup: Header = parsed_backup(@dev)
+    assert primary.generation() == 3, "the primary is current"
+    assert backup.generation() == 3, "the backup copy is current"
+    assert_unlocks(@primary, 1, "key file bytes")
+    assert_unlocks(@backup, 1, "key file bytes")
+    0
+
+[[test]]
+fn test_header_restore_rebuilds_a_device_whose_headers_are_gone() -> i32
+    let volume: Header = three_credential_header()
+    var source: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&source, @saved)
+    var wiped: Device = Device {}
+    let view: [u8] = @saved
+    match header_restore(@&wiped, view.to(n), Overwrite.Refuse)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a backup restores onto a device with no header"
+    let primary: Header = parsed_primary(@wiped)
+    assert_unlocks(@primary, 0, "disk passphrase")
+    assert_unlocks(@primary, 2, "recovery code")
+    0
+
+[[test]]
+fn test_header_restore_refuses_another_volume_unless_forced() -> i32
+    let volume: Header = three_credential_header()
+    var source: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&source, @saved)
+    var other_uuid: [16]u8 = sample_uuid()
+    other_uuid[0] = 0xEE
+    let other: Header = Header.format(other_uuid, SECTOR, PAYLOAD,
+                                      CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    var dev: Device = loaded(@with_credential(@other, 0, @slot_template(1, 100), "other"))
+    let before: i64 = dev.writes
+    let view: [u8] = @saved
+    match header_restore(@&dev, view.to(n), Overwrite.Refuse)
+        Err(e) =>
+            assert e.message().eq("the backup is of another volume"), "the uuid differs"
+        Ok(_) =>
+            assert false, "another volume's header is not replaced by default"
+    assert dev.writes == before, "a refused restore writes nothing"
+    match header_restore(@&dev, view.to(n), Overwrite.Force)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a forced restore replaces it"
+    assert_unlocks(@parsed_primary(@dev), 1, "key file bytes")
+    0
+
+[[test]]
+fn test_header_restore_refuses_bytes_that_are_not_a_header() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    let before: i64 = dev.writes
+    let garbage: [64]u8 = [0x41; 64]
+    match header_restore(@&dev, @garbage, Overwrite.Force)
+        Err(e) =>
+            assert e.message().eq("bad magic"), "the codec names the refusal"
+        Ok(_) =>
+            assert false, "garbage is not restored"
+    assert dev.writes == before, "nothing is written"
+    0
+
+[[test]]
+fn test_header_restore_replaces_a_torn_copy() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&dev, @saved)
+    for i in 0..16
+        dev.primary[i] = 0x5A
+    let view: [u8] = @saved
+    match header_restore(@&dev, view.to(n), Overwrite.Refuse)
+        Ok(h) =>
+            assert h.generation() == 2, "written past the surviving copy"
+        Err(_) =>
+            assert false, "a torn copy of the same volume is replaced"
+    assert_unlocks(@parsed_primary(@dev), 0, "disk passphrase")
+    0
+
+# A device whose copies disagree at one generation: `other` in the backup
+# region at the primary's generation.
+[[test_helper]]
+fn ambiguous_device() -> Device
+    let first: Header = three_credential_header()
+    let other: Header = Header.format(sample_uuid(), SECTOR, PAYLOAD,
+                                      CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    var dev: Device = loaded(@first)
+    var bytes: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = other.encode(@bytes).unwrap()
+    endian_write_u64_be(@bytes, 48, 1)
+    for i in 0..n
+        dev.backup[i] = bytes[i]
+    dev.backup_len = n
+    dev
+
+[[test]]
+fn test_header_restore_refuses_disagreeing_copies_unless_forced() -> i32
+    let volume: Header = three_credential_header()
+    var source: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&source, @saved)
+    let view: [u8] = @saved
+    var dev: Device = ambiguous_device()
+    let before: i64 = dev.writes
+    match header_restore(@&dev, view.to(n), Overwrite.Refuse)
+        Err(e) =>
+            assert e.message().eq("ambiguous generation"), "the copies disagree"
+        Ok(_) =>
+            assert false, "two records at one generation are not overwritten by default"
+    assert dev.writes == before, "a refused restore writes nothing"
+    match header_restore(@&dev, view.to(n), Overwrite.Force)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a forced restore settles them"
+    assert_unlocks(@parsed_primary(@dev), 1, "key file bytes")
+    assert_unlocks(@parsed_backup(@dev), 1, "key file bytes")
+    0
+
+[[test]]
+fn test_header_restore_refuses_a_device_it_cannot_read_even_forced() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = backed_up(@&dev, @saved)
+    let before: i64 = dev.writes
+    dev.fail_read = true
+    let view: [u8] = @saved
+    match header_restore(@&dev, view.to(n), Overwrite.Force)
+        Err(e) =>
+            assert e.message().eq("header I/O failed"), "the read failure is reported"
+        Ok(_) =>
+            assert false, "a device that cannot be read is not written"
+    assert dev.writes == before, "nothing is written"
+    0
+
+[[test]]
+fn test_header_backup_refuses_a_buffer_too_short_for_the_header() -> i32
+    let volume: Header = three_credential_header()
+    var dev: Device = loaded(@volume)
+    var small: [32]u8 = [0; 32]
+    match header_backup(@&dev, @small)
+        Err(e) =>
+            assert e.message().eq("buffer too short"), "the header does not fit"
+        Ok(_) =>
+            assert false, "a short buffer holds no backup"
+    0
+
+[[test]]
+fn test_header_backup_refuses_a_device_with_no_header() -> i32
+    var dev: Device = Device {}
+    var saved: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    match header_backup(@&dev, @saved)
+        Err(e) =>
+            assert e.message().eq("no valid header"), "there is nothing to back up"
+        Ok(_) =>
+            assert false, "a blank device has no backup"
     0
 
 # ============================================================================
