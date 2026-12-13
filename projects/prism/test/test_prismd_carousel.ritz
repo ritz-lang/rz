@@ -1,0 +1,250 @@
+# test_prismd_carousel.ritz - offscreen desktop textures and the carousel
+#
+# A carousel switch renders each desktop it shows offscreen, then draws the
+# faces of the desktop cylinder in perspective with the software
+# rasteriser. These tests drive the transforms and the scene on RamFrame.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import backend.scanout { RamFrame }
+import prismd.carousel {
+    CAROUSEL_FRAMES, Carousel, eased, face_shows, face_transform, pullback_at, shortest_steps,
+}
+import prismd.scene {
+    Scene, SurfaceView, BACKGROUND, ROLE_LAYER, ROLE_TOPLEVEL, composite, render_desktop,
+}
+import prismd.switch { Switch, SwitchTo, Transition }
+import prismd.transform { Mat4, Point2 }
+
+const RED: u32 = 0xFF0000FF
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFFFF0000
+const RED_RGB: u32 = 0x00FF0000
+const GREEN_RGB: u32 = 0x0000FF00
+const BLUE_RGB: u32 = 0x000000FF
+
+const W: i64 = 64
+const H: i64 = 32
+const SLACK: f32 = 0.01
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn surface_of(pixels: @Vec<u32>, w: i64, h: i64, role: u32) -> SurfaceView
+    SurfaceView.new(w, h, w, span_from_vec(pixels), role, true)
+
+fn near(a: f32, b: f32) -> bool
+    let d: f32 = a - b
+    d < SLACK and d > -SLACK
+
+[[test_helper]]
+fn lands_at(m: @Mat4, x: f32, y: f32, want_x: f32, want_y: f32) -> bool
+    match m.project_xy(x, y)
+        Some(p) => near(p.x, want_x) and near(p.y, want_y)
+        None => false
+
+[[test]]
+fn test_perspective_keeps_the_screen_plane_and_draws_the_distance_in() -> i32
+    let eye: Mat4 = Mat4.perspective(32.0, 16.0, 100.0)
+    let here: Mat4 = eye.multiply(@Mat4.translation(-32.0, -16.0, 0.0))
+    assert lands_at(@here, 0.0, 0.0, 0.0, 0.0), "the plane at z = 0 is the screen"
+    assert lands_at(@here, 64.0, 32.0, 64.0, 32.0), "pixel for pixel"
+    let away: Mat4 = eye.multiply(@Mat4.translation(-32.0, -16.0, -100.0))
+    assert lands_at(@away, 0.0, 0.0, 16.0, 8.0), "twice as far is half the size, about the centre"
+    assert not away.is_affine(), "a perspective is not affine"
+    assert away.pixel_shift().is_none(), "nor a whole-pixel move"
+    0
+
+[[test]]
+fn test_plane_inverse_undoes_a_perspective_and_matches_invert_2d() -> i32
+    let m: Mat4 = face_transform(1, 0.4, 10.0, 64.0, 32.0)
+    let inv: Mat4 = m.plane_inverse().unwrap()
+    let p: Point2 = m.project_xy(20.0, 10.0).unwrap()
+    assert lands_at(@inv, p.x, p.y, 20.0, 10.0), "back to the surface point"
+    let affine: Mat4 = Mat4.translation(5.0, 7.0, 0.0).multiply(@Mat4.scale(2.0, 3.0, 1.0))
+    let a: Mat4 = affine.plane_inverse().unwrap()
+    let b: Mat4 = affine.invert_2d().unwrap()
+    for col in 0..4
+        for row in 0..4
+            assert near(a.at(col, row), b.at(col, row)), "the affine inverse, element for element"
+    let flat: Mat4 = Mat4.scale(0.0, 1.0, 1.0)
+    assert flat.plane_inverse().is_none(), "an edge-on plane has no inverse"
+    0
+
+[[test]]
+fn test_rotation_y_swings_x_towards_minus_z() -> i32
+    let quarter: Mat4 = Mat4.rotation_y(1.5707963267948966)
+    assert near(quarter.at(0, 0), 0.0) and near(quarter.at(0, 2), -1.0), "x goes to -z"
+    assert near(quarter.at(2, 0), 1.0), "and z to x"
+    assert near(quarter.at(1, 1), 1.0), "y stays"
+    0
+
+[[test]]
+fn test_the_face_in_front_fills_the_screen_pixel_for_pixel() -> i32
+    let m: Mat4 = face_transform(3, 3.0, 0.0, 64.0, 32.0)
+    assert lands_at(@m, 0.0, 0.0, 0.0, 0.0), "top left"
+    assert lands_at(@m, 64.0, 32.0, 64.0, 32.0), "bottom right"
+    assert face_shows(@m, 64.0, 32.0), "it shows"
+    let next: Mat4 = face_transform(4, 3.0, 0.0, 64.0, 32.0)
+    assert not face_shows(@next, 64.0, 32.0), "its neighbour waits just off the screen"
+    let behind: Mat4 = face_transform(8, 3.0, 0.0, 64.0, 32.0)
+    assert not face_shows(@behind, 64.0, 32.0), "the far side faces away"
+    0
+
+[[test]]
+fn test_mid_turn_two_faces_show_in_perspective() -> i32
+    let pull: f32 = pullback_at(0.5, 64.0)
+    assert pull > 0.0, "the cylinder backs off in mid-turn"
+    assert near(pullback_at(0.0, 64.0), 0.0), "not at the start"
+    assert near(pullback_at(1.0, 64.0), 0.0), "nor at the end"
+    let left: Mat4 = face_transform(0, 0.5, pull, 64.0, 32.0)
+    let right: Mat4 = face_transform(1, 0.5, pull, 64.0, 32.0)
+    assert face_shows(@left, 64.0, 32.0) and face_shows(@right, 64.0, 32.0), "both show"
+    let outer_top: Point2 = left.project_xy(0.0, 0.0).unwrap()
+    let outer_bottom: Point2 = left.project_xy(0.0, 32.0).unwrap()
+    let seam_top: Point2 = left.project_xy(64.0, 0.0).unwrap()
+    let seam_bottom: Point2 = left.project_xy(64.0, 32.0).unwrap()
+    let outer: f32 = outer_bottom.y - outer_top.y
+    let seam: f32 = seam_bottom.y - seam_top.y
+    assert outer < seam, "the edge turned away is the shorter"
+    let shared: Point2 = right.project_xy(0.0, 0.0).unwrap()
+    assert near(shared.x, seam_top.x) and near(shared.y, seam_top.y), "the faces meet at a seam"
+    0
+
+[[test]]
+fn test_the_carousel_turns_the_short_way_round() -> i32
+    assert shortest_steps(0, 1) == 1, "one up"
+    assert shortest_steps(0, 9) == -1, "desktop 10 is one down from desktop 1"
+    assert shortest_steps(8, 1) == 3, "up through desktop 10"
+    assert shortest_steps(0, 5) == 5, "half way round goes up"
+    assert shortest_steps(3, 3) == 0, "no travel"
+    let c: Carousel = Carousel.new(0, 9)
+    assert near(c.turn_at(0.5), -0.5), "half way to desktop 10, downward"
+    assert near(eased(0.0), 0.0) and near(eased(1.0), 1.0) and near(eased(0.5), 0.5), "eased ends"
+    assert eased(0.1) < 0.1, "a slow start"
+    0
+
+# Desktop 0 holds a red surface, desktop 1 a green one, and a blue layer
+# in the top-left corner belongs to no desktop.
+struct Fixture
+    red: Vec<u32>
+    green: Vec<u32>
+    blue: Vec<u32>
+
+fn fixture() -> Fixture
+    Fixture { red: solid(W, H, RED), green: solid(W, H, GREEN), blue: solid(2, 2, BLUE) }
+
+[[test_helper]]
+fn scene_of(px: @Fixture) -> Scene
+    var scene = Scene.new(W, H)
+    let red = scene.add_surface(surface_of(@px.red, W, H, ROLE_TOPLEVEL), 0, 0, 0)
+    let green = scene.add_surface(surface_of(@px.green, W, H, ROLE_TOPLEVEL), 0, 0, 0)
+    let _layer = scene.add_surface(surface_of(@px.blue, 2, 2, ROLE_LAYER), 0, 0, 10)
+    assert scene.set_desktop(red, 0), "red joins desktop 1"
+    assert scene.set_desktop(green, 1), "green joins desktop 2"
+    scene
+
+[[test]]
+fn test_render_desktop_paints_one_desktop_at_rest_and_nothing_else() -> i32
+    let px: Fixture = fixture()
+    var scene = scene_of(@px)
+    var frame = RamFrame.new(W, H)
+    render_desktop(@&scene, 1, @&frame)
+    assert frame.pixel(0, 0) == GREEN_RGB, "desktop 2, though desktop 1 is shown, and no layer"
+    assert frame.pixel(W - 1, H - 1) == GREEN_RGB, "all of it"
+    render_desktop(@&scene, 4, @&frame)
+    assert frame.pixel(5, 5) == BACKGROUND, "an empty desktop is the background"
+    assert scene.has_damage(), "rendering offscreen leaves the screen's damage"
+    0
+
+# The number of rows of column `x` that hold `rgb`.
+fn rows_of(frame: @RamFrame, x: i64, rgb: u32) -> i64
+    var n: i64 = 0
+    for y in 0..H
+        if frame.pixel(x, y) == rgb
+            n += 1
+    n
+
+[[test]]
+fn test_a_carousel_switch_draws_the_desktops_in_perspective() -> i32
+    let px: Fixture = fixture()
+    var scene = scene_of(@px)
+    var frame = RamFrame.new(W, H)
+    composite(@&scene, @&frame)
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Carousel))
+    assert switch.running(), "a carousel takes frames"
+    switch.step(@&scene, 0.5)
+    assert scene.turning(), "the faces stand in for the desktops"
+    composite(@&scene, @&frame)
+    assert frame.pixel(W / 4, H / 2) == RED_RGB, "the outgoing desktop on the left"
+    assert frame.pixel(3 * W / 4, H / 2) == GREEN_RGB, "the incoming one on the right"
+    assert frame.pixel(0, 0) == BLUE_RGB, "the layer stays put, over the carousel"
+    assert frame.pixel(W / 2, 0) == BACKGROUND, "the cylinder has backed off"
+    let far: i64 = rows_of(@frame, 8, RED_RGB)
+    assert far < rows_of(@frame, W / 2 - 2, RED_RGB), "the far edge is shorter"
+    assert scene.hit_test(W / 2, H / 2).is_none(), "a turning desktop takes no pointer"
+    switch.step(@&scene, 1.0)
+    assert not switch.running(), "the turn is over"
+    assert not scene.turning(), "the desktops are drawn again"
+    composite(@&scene, @&frame)
+    assert scene.active_desktop() == 1, "desktop 2 is shown"
+    assert frame.pixel(W / 2, 0) == GREEN_RGB, "full screen"
+    assert frame.pixel(0, 0) == BLUE_RGB, "under the layer"
+    0
+
+[[test]]
+fn test_a_carousel_ends_after_carousel_frames() -> i32
+    let px: Fixture = fixture()
+    var scene = scene_of(@px)
+    var switch = Switch.begin(@&scene, SwitchTo.new(9, Transition.Carousel))
+    for i in 0..(CAROUSEL_FRAMES - 1)
+        switch.advance(@&scene)
+    assert switch.running(), "one frame short of the end"
+    assert scene.active_desktop() == 0, "the old desktop is still active"
+    switch.advance(@&scene)
+    assert not switch.running(), "the last frame ends it"
+    assert scene.active_desktop() == 9, "desktop 10 is shown"
+    0
+
+# A W by H surface red on its left half and blue on its right.
+fn two_tone() -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for y in 0..H
+        for x in 0..W
+            v.push(if x < W / 2 then RED else BLUE)
+    v
+
+[[test]]
+fn test_a_face_is_sampled_through_its_homography() -> i32
+    let pixels: Vec<u32> = two_tone()
+    var scene = Scene.new(W, H)
+    let id = scene.add_surface(surface_of(@pixels, W, H, ROLE_TOPLEVEL), 0, 0, 0)
+    assert scene.set_desktop(id, 0), "on desktop 1"
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Carousel))
+    switch.step(@&scene, 0.5)
+    var frame = RamFrame.new(W, H)
+    composite(@&scene, @&frame)
+    let m: Mat4 = face_transform(0, 0.5, pullback_at(0.5, W as f32), W as f32, H as f32)
+    let edge: Point2 = m.project_xy((W / 2) as f32, (H / 2) as f32).unwrap()
+    let x: i64 = edge.x as i64
+    assert frame.pixel(x - 2, H / 2) == RED_RGB, "the red half ends where the transform puts it"
+    assert frame.pixel(x + 2, H / 2) == BLUE_RGB, "and the blue half begins"
+    0
+
+[[test]]
+fn test_a_2d_switch_mid_carousel_takes_the_faces_down() -> i32
+    let px: Fixture = fixture()
+    var scene = scene_of(@px)
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Carousel))
+    switch.step(@&scene, 0.5)
+    assert scene.turning(), "turning"
+    switch = Switch.begin(@&scene, SwitchTo.new(2, Transition.Fade))
+    assert not scene.turning(), "the old carousel's textures are no longer drawn"
+    var frame = RamFrame.new(W, H)
+    composite(@&scene, @&frame)
+    assert frame.pixel(W / 2, H / 2) == RED_RGB, "the fade starts from desktop 1"
+    0

@@ -1,0 +1,172 @@
+# prismd/carousel: the desktop switch that turns the ten desktops on a
+# cylinder.
+#
+# Each desktop is a face of a regular decagon seen from outside, sized so
+# that the face in front fills the screen pixel for pixel. A switch renders
+# each desktop it shows to an offscreen RGBA texture, the first time its
+# face turns towards the viewer, then turns the cylinder the short way
+# round to the incoming desktop, pulling it back from the eye in mid-turn
+# so its neighbours come into view. Each frame hands the scene the faces
+# that face the viewer, as perspective transforms of their textures; the
+# scene's software rasteriser samples them through the inverse homography.
+# The faces of a convex prism seen from outside never overlap, so they need
+# no depth order.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.math.f32 { clamp_f32, max_f32, min_f32 }
+import ritzlib.math.trig { sin, tan }
+import ritzlib.span { span_from_vec }
+
+import api.display_protocol { DESKTOP_COUNT }
+import backend.scanout { RamFrame }
+import prismd.blend { opaque_word }
+import prismd.scene { DesktopFace, Scene, SurfaceView, ROLE_TOPLEVEL, render_desktop }
+import prismd.transform { Mat4, Point2 }
+
+# How many frames a carousel turn takes: half a second at 60 Hz.
+pub const CAROUSEL_FRAMES: i64 = 30
+
+const TURN_RADIANS: f64 = 6.283185307179586
+# The eye's distance from the screen, in screen widths.
+const FOCAL_WIDTHS: f32 = 2.0
+# How far the cylinder backs away from the eye in mid-turn, in widths.
+const PULLBACK_WIDTHS: f32 = 0.75
+# A face whose projected area is below this many pixels is edge-on.
+const MIN_FACE_AREA: f32 = 1.0
+# A face reaching less than this far into the screen only touches its edge.
+const SEAM: f32 = 0.5
+
+# The signed number of desktops from `from` to `to` the short way round
+# the cylinder: -4..5, positive turning towards higher desktops.
+pub fn shortest_steps(from: i64, to: i64) -> i64
+    let ahead: i64 = ((to - from) % DESKTOP_COUNT + DESKTOP_COUNT) % DESKTOP_COUNT
+    if ahead * 2 > DESKTOP_COUNT then ahead - DESKTOP_COUNT else ahead
+
+# The fraction of a switch's travel made at `t` (0..1): smooth at both ends.
+pub fn eased(t: f32) -> f32
+    let c: f32 = clamp_f32(t, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+
+# The distance between the cylinder's axis and a face's centre, for a
+# screen `width` wide.
+fn apothem(width: f32) -> f64
+    (width as f64 / 2.0) / tan(TURN_RADIANS / (2 * DESKTOP_COUNT) as f64)
+
+# How far the cylinder has backed off at `t` (0..1), in pixels: none at
+# either end, the most in mid-turn.
+pub fn pullback_at(t: f32, width: f32) -> f32
+    let c: f32 = clamp_f32(t, 0.0, 1.0)
+    PULLBACK_WIDTHS * width * sin(c as f64 * TURN_RADIANS / 2.0) as f32
+
+# Where desktop `face` is drawn with desktop `turn` (fractional while
+# turning) in front and the cylinder `pullback` pixels back: from the
+# desktop's own pixels to the screen's, perspective included. With
+# `turn == face` and no pullback it is the identity.
+pub fn face_transform(face: i64, turn: f32, pullback: f32, width: f32, height: f32) -> Mat4
+    let cx: f32 = width / 2.0
+    let cy: f32 = height / 2.0
+    let radius: f32 = apothem(width) as f32
+    let angle: f64 = (face as f64 - turn as f64) * TURN_RADIANS / DESKTOP_COUNT as f64
+    let centred: Mat4 = Mat4.translation(-cx, -cy, radius)
+    let turned: Mat4 = Mat4.rotation_y(angle).multiply(@centred)
+    let placed: Mat4 = Mat4.translation(0.0, 0.0, -radius - pullback).multiply(@turned)
+    Mat4.perspective(cx, cy, FOCAL_WIDTHS * width).multiply(@placed)
+
+# True when the `width` by `height` face drawn through `m` shows on a
+# screen of the same size: every corner lies in front of the eye, the
+# corners keep their winding (the face is turned towards the viewer), and
+# the face reaches into the screen by more than a seam.
+pub fn face_shows(m: @Mat4, width: f32, height: f32) -> bool
+    var corners: [4]Point2 = [Point2 { x: 0.0, y: 0.0 }; 4]
+    let xs: [4]f32 = [0.0, width, width, 0.0]
+    let ys: [4]f32 = [0.0, 0.0, height, height]
+    for i in 0..4
+        match m.project_xy(xs[i], ys[i])
+            Some(p) => corners[i] = p
+            None => return false
+    var twice_area: f32 = 0.0
+    var left: f32 = corners[0].x
+    var right: f32 = corners[0].x
+    for i in 0..4
+        let a: Point2 = corners[i]
+        let b: Point2 = corners[(i + 1) % 4]
+        twice_area = twice_area + a.x * b.y - b.x * a.y
+        left = min_f32(left, a.x)
+        right = max_f32(right, a.x)
+    twice_area > 2.0 * MIN_FACE_AREA and left < width - SEAM and right > SEAM
+
+# One desktop rendered offscreen: opaque premultiplied RGBA, a screen's
+# size, row-major.
+struct Texture
+    width: i64
+    height: i64
+    pixels: Vec<u32>
+
+impl Texture
+    # A texture not rendered yet.
+    fn blank() -> Texture
+        Texture { width: 0, height: 0, pixels: vec_new<u32>() }
+
+    # `desktop`'s surfaces at rest on the background, the size of `scene`.
+    fn of_desktop(scene: @&Scene, desktop: i64) -> Texture
+        let w: i64 = scene.width()
+        let h: i64 = scene.height()
+        var frame: RamFrame = RamFrame.new(w, h)
+        render_desktop(scene, desktop, @&frame)
+        var pixels: Vec<u32> = vec_with_cap<u32>(w * h)
+        for px in frame.pixels()
+            pixels.push(opaque_word(px))
+        Texture { width: w, height: h, pixels: pixels }
+
+    fn rendered(self: @Texture) -> bool
+        self.pixels.len() > 0
+
+    # The texture as a surface the scene can draw; it must outlive the frame.
+    fn view(self: @Texture) -> SurfaceView
+        SurfaceView.new(self.width, self.height, self.width, span_from_vec(@self.pixels),
+                        ROLE_TOPLEVEL, true)
+
+# A carousel turn from one desktop to another, and the textures it has
+# rendered so far. The scene draws views of them: the carousel must live
+# until the scene stops turning.
+pub struct Carousel
+    from: i64
+    steps: i64
+    textures: Vec<Texture>      # one per desktop, blank until it shows
+
+impl Carousel
+    # A turn from `from` to `to`, the short way round. Renders nothing yet.
+    pub fn new(from: i64, to: i64) -> Carousel
+        var textures: Vec<Texture> = vec_new<Texture>()
+        for _ in 0..DESKTOP_COUNT
+            textures.push(Texture.blank())
+        Carousel { from: from, steps: shortest_steps(from, to), textures: textures }
+
+    # No turn: what a switch that is not a carousel holds. Allocates nothing.
+    pub fn idle() -> Carousel
+        Carousel { from: 0, steps: 0, textures: vec_new<Texture>() }
+
+    # The desktop in front at `t` (0..1), fractional in mid-turn; it can
+    # leave 0..DESKTOP_COUNT, which the cylinder wraps.
+    pub fn turn_at(self: @Carousel, t: f32) -> f32
+        self.from as f32 + self.steps as f32 * eased(t)
+
+    # Put the faces turned towards the viewer at `t` (0..1) on `scene`,
+    # rendering each desktop the first time it shows.
+    pub fn show(self: @&Carousel, scene: @&Scene, t: f32)
+        if self.textures.len() < DESKTOP_COUNT
+            return
+        let width: f32 = scene.width() as f32
+        let height: f32 = scene.height() as f32
+        let turn: f32 = self.turn_at(t)
+        let pullback: f32 = pullback_at(t, width)
+        var faces: Vec<DesktopFace> = vec_new<DesktopFace>()
+        for desktop in 0..DESKTOP_COUNT
+            let m: Mat4 = face_transform(desktop, turn, pullback, width, height)
+            if not face_shows(@m, width, height)
+                continue
+            if not self.textures[desktop].rendered()
+                self.textures.set(desktop, Texture.of_desktop(scene, desktop))
+            let texture: @Texture = @self.textures[desktop]
+            faces.push(DesktopFace.new(texture.view(), m))
+        scene.set_carousel(faces)

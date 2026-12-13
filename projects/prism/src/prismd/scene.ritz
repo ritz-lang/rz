@@ -27,6 +27,12 @@
 # sprite is the one thing drawn above it. capture() paints the screen as a
 # screenshot must: the scrim where the layer is, never the layer itself.
 #
+# A carousel switch (prismd/carousel) hands the scene faces: each a
+# desktop rendered offscreen, drawn through a perspective transform. While
+# the faces are up no desktop's surfaces are drawn directly; the faces go
+# down on the background and the surfaces on no desktop over them.
+# render_desktop paints one desktop at rest for such a texture.
+#
 # The WM can frame a surface: a ring in a rim colour around it, drawn
 # wherever the surface is (prismd/ring). A surface's damage holds its ring.
 
@@ -112,6 +118,17 @@ pub enum ModalError
     AlreadyModal                # the surface is already modal over a parent
     Cycle                       # the parent is itself modal over the surface
 
+# A desktop's offscreen texture and where a carousel frame draws it.
+pub struct DesktopFace
+    view: SurfaceView
+    transform: Mat4
+
+impl DesktopFace
+    # `view` drawn through `transform`, which may carry perspective. The
+    # caller keeps the pixels alive while the face is up.
+    pub fn new(view: SurfaceView, transform: Mat4) -> DesktopFace
+        DesktopFace { view: view, transform: transform }
+
 # How one desktop's subtree is drawn: the transform applied after each of
 # its surfaces' own, its alpha, and whether it is drawn at all.
 struct DesktopView
@@ -141,6 +158,7 @@ enum Paint
 enum Pass
     Screen
     Capture
+    Desktop(i64)                # one desktop at rest, for its texture
 
 # A visible surface or scrim clipped to one damage region, ready to draw by
 # rows.
@@ -149,6 +167,7 @@ struct Layer
     clip: Rect
     inv: Mat4
     shift: Option<PixelShift>   # rows are read straight from the surface
+    projective: bool            # `inv` needs the divide by w
     fade: u32                   # its desktop's strength, OPAQUE_ALPHA at rest
 
 # The screen, its surfaces and the damage pending for the next frame.
@@ -165,6 +184,8 @@ pub struct Scene
     layers: Vec<Layer>      # the surfaces in the region being composed
     theme: WmTheme
     secure: Option<u64>     # the node on the secure layer
+    faces: Vec<DesktopFace> # a carousel frame's desktops, while it turns
+    turning: bool
 
 impl Scene
     # An empty screen. The first composite repaints all of it.
@@ -189,6 +210,8 @@ impl Scene
             layers: vec_new<Layer>(),
             theme: WmTheme.default(),
             secure: None,
+            faces: vec_new<DesktopFace>(),
+            turning: false,
         }
 
     pub fn width(self: @Scene) -> i64
@@ -596,6 +619,8 @@ impl Scene
         for i in 0..DESKTOP_COUNT
             self.desktops.set(i, DesktopView.at_rest(i == desktop))
         self.active = desktop
+        self.faces.clear()
+        self.turning = false
         match self.focus
             Some(id) =>
                 if not self.takes_input(id)
@@ -604,21 +629,38 @@ impl Scene
         self.damage.damage_all()
 
     # Draw `desktop`'s subtree through `transform` at `alpha`, beside
-    # whatever else is shown: one frame of a switch. The active desktop does
-    # not change. A desktop outside 0..DESKTOP_COUNT is ignored.
+    # whatever else is shown: one frame of a 2D switch, which takes any
+    # carousel faces down. The active desktop does not change. A desktop
+    # outside 0..DESKTOP_COUNT is ignored.
     pub fn set_desktop_view(self: @&Scene, desktop: i64, transform: @Mat4, alpha: f32)
         if desktop < 0 or desktop >= DESKTOP_COUNT
             return
+        self.faces.clear()
+        self.turning = false
         self.desktops.set(desktop, DesktopView { transform: *transform, alpha: alpha, shown: true })
         self.damage.damage_all()
 
+    # Draw `faces` in place of every desktop's surfaces, from the next
+    # composite until show_desktop: one frame of a carousel switch. The
+    # active desktop does not change.
+    pub fn set_carousel(self: @&Scene, faces: Vec<DesktopFace>)
+        self.faces = faces
+        self.turning = true
+        self.damage.damage_all()
+
+    # True while a carousel's faces stand in for the desktops.
+    pub fn turning(self: @Scene) -> bool
+        self.turning
+
     # Where `node` is drawn this frame, or None when it is hidden or its
-    # desktop is not shown.
+    # desktop is not shown: none is while the carousel turns.
     fn placement(self: @Scene, node: @SceneNode) -> Option<Placement>
         if not node.visible
             return None
         match node.desktop
             Some(desktop) =>
+                if self.turning
+                    return None
                 let view: DesktopView = self.desktops.get(desktop)
                 if not view.shown
                     return None
@@ -770,6 +812,14 @@ pub fn capture<S: Scanout>(scene: @&Scene, out: @&S)
     let screen: Rect = Rect.full(scene.width as u32, scene.height as u32)
     composite_region(scene, out, screen, Pass.Capture)
 
+# Paint `desktop` into `out` as it looks shown and at rest: the background
+# and its surfaces, modal scrims and rings, nothing on no desktop and never
+# the secure layer. A desktop's texture for the carousel. The damage is
+# left as it is.
+pub fn render_desktop<S: Scanout>(scene: @&Scene, desktop: i64, out: @&S)
+    let screen: Rect = Rect.full(scene.width as u32, scene.height as u32)
+    composite_region(scene, out, screen, Pass.Desktop(desktop))
+
 # The damage regions as plain rectangles, so the caller can clear the
 # tracker before painting without holding a borrow of it.
 fn damage_rects(scene: @Scene) -> Vec<Rect>
@@ -802,10 +852,23 @@ fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect, pass: Pass
 fn collect_layers(scene: @&Scene, area: Rect, pass: Pass)
     scene.layers.clear()
     let scrim: u32 = scene.theme.scrim_alpha()
+    match pass
+        Pass.Desktop(desktop) =>
+            collect_desktop(scene, area, desktop, scrim)
+            return
+        Pass.Screen => pass
+        Pass.Capture => pass
+    for i in 0..scene.faces.len()
+        let face: @DesktopFace = @scene.faces[i]
+        let placed: Placement = Placement { transform: face.transform, alpha: 1.0 }
+        let _ = push_surface(scene, area, @face.view, placed)
     for i in 0..scene.nodes.len()
         let node: @SceneNode = @scene.nodes[i]
-        if not scene.drawn_late(node)
-            push_in_order(scene, area, node, scrim)
+        if scene.drawn_late(node)
+            continue
+        match scene.placement(node)
+            Some(placed) => push_in_order(scene, area, node, placed, scrim)
+            None => pass
     let secure: SceneNode = match scene.secure_node()
         Some(n) => n
         None => return
@@ -814,23 +877,34 @@ fn collect_layers(scene: @&Scene, area: Rect, pass: Pass)
         Pass.Screen =>
             push_frame(scene, area, @secure)
             let placed: Placement = Placement { transform: secure.transform, alpha: 1.0 }
-            let _ = push_surface(scene, area, @secure, placed)
+            let _ = push_surface(scene, area, @secure.surface, placed)
         Pass.Capture => pass
+        Pass.Desktop(_) => pass
     for i in 0..scene.nodes.len()
         let node: @SceneNode = @scene.nodes[i]
         if node.surface.role != ROLE_CURSOR
             continue
         match scene.placement(node)
             Some(placed) =>
-                let _ = push_surface(scene, area, node, placed)
+                let _ = push_surface(scene, area, @node.surface, placed)
             None => pass
 
-# `node` where its desktop puts it, clipped to `area`, and over it a scrim
-# at `scrim` out of 255 when a modal blocks it.
-fn push_in_order(scene: @&Scene, area: Rect, node: @SceneNode, scrim: u32)
-    let placed: Placement = match scene.placement(node)
-        Some(p) => p
-        None => return
+# The visible surfaces on `desktop`, bottom to top, each where it rests.
+fn collect_desktop(scene: @&Scene, area: Rect, desktop: i64, scrim: u32)
+    for i in 0..scene.nodes.len()
+        let node: @SceneNode = @scene.nodes[i]
+        if not node.visible or scene.is_secure(node.id)
+            continue
+        match node.desktop
+            Some(d) =>
+                if d == desktop
+                    let placed: Placement = Placement { transform: node.transform, alpha: 1.0 }
+                    push_in_order(scene, area, node, placed, scrim)
+            None => pass
+
+# `node` drawn at `placed`, clipped to `area`, and over it a scrim at
+# `scrim` out of 255 when a modal blocks it.
+fn push_in_order(scene: @&Scene, area: Rect, node: @SceneNode, placed: Placement, scrim: u32)
     if placed.alpha <= 0.0
         return
     let bounds: Rect = node_bounds(@node.surface, @placed.transform)
@@ -839,28 +913,33 @@ fn push_in_order(scene: @&Scene, area: Rect, node: @SceneNode, scrim: u32)
             let shown: Ring = if node.has_modal then ring.under_scrim(scrim) else ring
             push_ring(scene, area.intersection(ring.bounds()), shown, fade_of(placed.alpha))
         None => pass
-    let clip: Rect = match push_surface(scene, area, node, placed)
+    let clip: Rect = match push_surface(scene, area, @node.surface, placed)
         Some(c) => c
         None => return
     if node.has_modal
         push_scrim(scene, clip, scrim * fade_of(placed.alpha) / OPAQUE_ALPHA)
 
-# `node` drawn at `placed`, clipped to `area`; the clip, or None when it
-# does not show there.
-fn push_surface(scene: @&Scene, area: Rect, node: @SceneNode, placed: Placement) -> Option<Rect>
+# `surface` drawn at `placed`, clipped to `area`; the clip, or None when
+# it does not show there.
+fn push_surface(scene: @&Scene, area: Rect, surface: @SurfaceView,
+                placed: Placement) -> Option<Rect>
     if placed.alpha <= 0.0
         return None
-    let clip: Rect = area.intersection(node_bounds(@node.surface, @placed.transform))
+    let clip: Rect = area.intersection(node_bounds(surface, @placed.transform))
     if clip.is_empty()
         return None
-    let inv: Mat4 = match placed.transform.invert_2d()
+    let projective: bool = not placed.transform.is_affine()
+    let to_screen: @Mat4 = @placed.transform
+    let inverse = if projective then to_screen.plane_inverse() else to_screen.invert_2d()
+    let inv: Mat4 = match inverse
         Some(m) => m
         None => return None
     scene.layers.push(Layer {
-        paint: Paint.Surface(node.surface),
+        paint: Paint.Surface(*surface),
         clip: clip,
         inv: inv,
         shift: placed.transform.pixel_shift(),
+        projective: projective,
         fade: fade_of(placed.alpha),
     })
     Some(clip)
@@ -890,6 +969,7 @@ fn push_fill(scene: @&Scene, area: Rect, rect: Rect, colour: u32)
         clip: clip,
         inv: Mat4.identity(),
         shift: None,
+        projective: false,
         fade: OPAQUE_ALPHA,
     })
 
@@ -902,6 +982,7 @@ fn push_scrim(scene: @&Scene, clip: Rect, alpha: u32)
         clip: clip,
         inv: Mat4.identity(),
         shift: None,
+        projective: false,
         fade: OPAQUE_ALPHA,
     })
 
@@ -914,6 +995,7 @@ fn push_ring(scene: @&Scene, clip: Rect, ring: Ring, fade: u32)
         clip: clip,
         inv: Mat4.identity(),
         shift: None,
+        projective: false,
         fade: fade,
     })
 
@@ -963,13 +1045,20 @@ fn sample_row(dst: [u32], x: i64, y: i64, surface: @SurfaceView, layer: @Layer)
     let height: f32 = surface.height as f32
     let copy: bool = surface.opaque and layer.fade >= OPAQUE_ALPHA
     for i in 0..dst.len()
-        let p = layer.inv.apply_xy((x + i) as f32 + 0.5, y as f32 + 0.5)
+        let p: Point2 = match plane_point(layer, (x + i) as f32 + 0.5, y as f32 + 0.5)
+            Some(found) => found
+            None => continue
         if p.x < 0.0 or p.y < 0.0 or p.x >= width or p.y >= height
             continue
         match surface.pixel(p.x as i64, p.y as i64)
             Some(src) =>
                 dst[i] = if copy then rgb_of(src) else over(dst[i], faded(src, layer.fade))
             None => continue
+
+# The surface point under screen point (x, y) through `layer`'s inverse;
+# None when a perspective puts it behind the eye.
+fn plane_point(layer: @Layer, x: f32, y: f32) -> Option<Point2>
+    if layer.projective then layer.inv.project_xy(x, y) else Some(layer.inv.apply_xy(x, y))
 
 # `node`'s pixel at screen (x, y) when it is shown and moved by whole
 # pixels only; None otherwise.
@@ -999,18 +1088,20 @@ fn drawn_bounds(node: @SceneNode, transform: @Mat4) -> Rect
 fn node_bounds(surface: @SurfaceView, transform: @Mat4) -> Rect
     area_bounds(Rect.new(0, 0, surface.width as u32, surface.height as u32), transform)
 
-# The screen rectangle the surface-local `area`'s transformed corners cover.
+# The screen rectangle the surface-local `area`'s transformed corners
+# cover; empty when a perspective puts a corner behind the eye.
 fn area_bounds(area: Rect, transform: @Mat4) -> Rect
     let left: f32 = area.x as f32
     let top: f32 = area.y as f32
     let right: f32 = area.right() as f32
     let bottom: f32 = area.bottom() as f32
-    var corners: [4]Point2 = [
-        transform.apply_xy(left, top),
-        transform.apply_xy(right, top),
-        transform.apply_xy(left, bottom),
-        transform.apply_xy(right, bottom),
-    ]
+    let xs: [4]f32 = [left, right, left, right]
+    let ys: [4]f32 = [top, top, bottom, bottom]
+    var corners: [4]Point2 = [Point2 { x: 0.0, y: 0.0 }; 4]
+    for i in 0..4
+        match transform.project_xy(xs[i], ys[i])
+            Some(p) => corners[i] = p
+            None => return Rect.zero()
     var min_x: f32 = corners[0].x
     var min_y: f32 = corners[0].y
     var max_x: f32 = corners[0].x

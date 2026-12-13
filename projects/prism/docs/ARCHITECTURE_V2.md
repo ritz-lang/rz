@@ -363,13 +363,16 @@ Ten workspaces, each with its own tree and focus. Switching sends
   `SetDesktop(surface, desktop)`, and a surface in none (a layer, the
   cursor) is drawn on every desktop;
 - a transition is a transform on the outgoing and incoming subtrees;
-- v1 is a 2D slide/fade;
-- the carousel later renders each visible workspace to an offscreen
-  texture and orbits a cylinder.
+- a 2D slide, fade or both moves the two subtrees' transforms;
+- the carousel (`prismd/carousel.ritz`, the WM's default) renders each
+  workspace it shows to an offscreen RGBA texture, puts the ten on the
+  faces of a decagonal cylinder and turns it the short way round, the
+  faces drawn in perspective by the software rasteriser.
 
 Every scene node carries a 4×4 transform **from the first protocol
-version**, so the carousel needs no wire change. The 2D path uses the
-affine subset.
+version**, so the carousel is one more transition code on the same
+SwitchTo. The 2D path uses the affine subset; a carousel face samples its
+texture through the inverse homography.
 
 ## Terminal
 
