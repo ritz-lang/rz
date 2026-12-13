@@ -486,12 +486,12 @@ class RefChecksMixin:
             return None
         in_place = self._in_place.get(name)
         if in_place is not None and in_place[0] is held:
-            # A payload bound in place is in its scrutinee's place.
+            # A payload with a place is in its scrutinee's place.
             return None if in_place[1] is None else self._local_root(in_place[1])
         return name
 
     def _in_place_origin(self, scrut: rast.Expr) -> Optional[tuple]:
-        """`(place,)` when a match on `scrut` binds its payloads in place
+        """`(place,)` when a match on `scrut` keeps its payloads' places
         (LANGUAGE_SPEC §8.2): the place they are in, None for the caller's.
         None when the match binds copies."""
         if isinstance(scrut, rast.Grouped):
