@@ -1,12 +1,14 @@
-# The guest setup after the argument block: root, working directory, environment.
+# The guest setup after the argument block: root, working directory, environment, binds.
 import ritzlib.result { Result }
+import ritzlib.span { span_empty }
 import ritzlib.strview { StrView }
 
 import lib.memplan { GUEST_BYTES_DEFAULT }
 import lib.args {
-    ArgError, GuestSetup, ENV_CAP, read_arg, read_cwd, read_env, read_env_count, read_launch_path,
-    read_root, write_arg_block, write_launch_path, write_setup,
+    ArgError, Bind, GuestSetup, ENV_CAP, read_arg, read_bind, read_bind_count, read_cwd, read_env,
+    read_env_count, read_launch_path, read_root, write_arg_block, write_launch_path, write_setup,
 }
+import lib.guestpath { BINDS_MAX }
 
 # The page `args`, `exe` and `setup` pack into. Fails the calling test when
 # any part does not fit.
@@ -40,7 +42,9 @@ fn test_setup_reads_back_after_the_args_and_launch_path() -> i32
     var page: [4096]u8 = [0; 4096]
     var args: [2]StrView = ["sh", "-i"]
     var env: [3]StrView = ["HOME=/home/harland", "PATH=/bin", "PS1=alpine:\\w\\$ "]
-    let setup = GuestSetup { root: "/home/.linux/alpine", cwd: "/home/harland", env: @env, memory: GUEST_BYTES_DEFAULT }
+    let setup = GuestSetup {
+        root: "/home/.linux/alpine", cwd: "/home/harland", env: @env, binds: span_empty<Bind>(), memory: GUEST_BYTES_DEFAULT,
+    }
     packed(@page, @args, "/bin/sh", @setup)
     assert text_of(read_arg(@page, 1)).eq("-i"), "argv is intact"
     assert text_of(read_launch_path(@page)).eq("/bin/sh"), "the launch path is intact"
@@ -79,7 +83,9 @@ fn test_read_env_refuses_an_index_past_the_count() -> i32
     var page: [4096]u8 = [0; 4096]
     var args: [1]StrView = ["sh"]
     var env: [1]StrView = ["A=1"]
-    let setup = GuestSetup { root: "", cwd: "/", env: @env, memory: GUEST_BYTES_DEFAULT }
+    let setup = GuestSetup {
+        root: "", cwd: "/", env: @env, binds: span_empty<Bind>(), memory: GUEST_BYTES_DEFAULT,
+    }
     packed(@page, @args, "/bin/sh", @setup)
     match read_env(@page, 1)
         Ok(_) =>
@@ -98,7 +104,9 @@ fn test_write_setup_refuses_too_many_variables_and_a_short_page() -> i32
     for i in 0..17
         many[i] = "A=1"
     assert ENV_CAP == 16, "sixteen variables"
-    let crowded = GuestSetup { root: "", cwd: "/", env: @many, memory: GUEST_BYTES_DEFAULT }
+    let crowded = GuestSetup {
+        root: "", cwd: "/", env: @many, binds: span_empty<Bind>(), memory: GUEST_BYTES_DEFAULT,
+    }
     match write_setup(@page, 0, @crowded)
         Ok(_) =>
             assert false, "seventeen variables are refused"
@@ -109,7 +117,9 @@ fn test_write_setup_refuses_too_many_variables_and_a_short_page() -> i32
                     assert false, "the reason is the count"
     var tiny: [24]u8 = [0; 24]
     var one: [1]StrView = ["A=1"]
-    let small = GuestSetup { root: "/home/.linux/alpine", cwd: "/", env: @one, memory: GUEST_BYTES_DEFAULT }
+    let small = GuestSetup {
+        root: "/home/.linux/alpine", cwd: "/", env: @one, binds: span_empty<Bind>(), memory: GUEST_BYTES_DEFAULT,
+    }
     match write_setup(@tiny, 0, @small)
         Ok(_) =>
             assert false, "the root does not fit 24 bytes"
@@ -118,4 +128,65 @@ fn test_write_setup_refuses_too_many_variables_and_a_short_page() -> i32
                 ArgError.Short => pass
                 ArgError.Count =>
                     assert false, "the reason is the room"
+    0
+
+[[test]]
+fn test_binds_read_back_after_the_environment() -> i32
+    var page: [4096]u8 = [0; 4096]
+    var args: [1]StrView = ["sh"]
+    var env: [1]StrView = ["A=1"]
+    var binds: [2]Bind = [
+        Bind { host: "/island/data", guest: "/data" },
+        Bind { host: "/home", guest: "/home" },
+    ]
+    let setup = GuestSetup {
+        root: "/island/root", cwd: "/", env: @env, binds: @binds, memory: GUEST_BYTES_DEFAULT,
+    }
+    packed(@page, @args, "/bin/sh", @setup)
+    assert text_of(read_env(@page, 0)).eq("A=1"), "the environment is intact"
+    match read_bind_count(@page)
+        Ok(n) =>
+            assert n == 2
+        Err(_) =>
+            assert false, "the count reads"
+    match read_bind(@page, 1)
+        Ok(b) =>
+            assert b.guest.eq("/home"), "the second guest directory"
+            assert b.host.eq("/home"), "the second host directory"
+        Err(_) =>
+            assert false, "the second bind reads"
+    match read_bind(@page, 0)
+        Ok(b) =>
+            assert b.guest.eq("/data"), "the first guest directory"
+            assert b.host.eq("/island/data"), "the first host directory"
+        Err(_) =>
+            assert false, "the first bind reads"
+    match read_bind(@page, 2)
+        Ok(_) =>
+            assert false, "index 2 of two binds"
+        Err(e) =>
+            match e
+                ArgError.Count => pass
+                ArgError.Short =>
+                    assert false, "the reason is the count"
+    0
+
+[[test]]
+fn test_write_setup_refuses_more_binds_than_lxk_keeps() -> i32
+    var page: [4096]u8 = [0; 4096]
+    var many: [9]Bind
+    for i in 0..9
+        many[i] = Bind { host: "/h", guest: "/g" }
+    assert BINDS_MAX == 8, "eight binds"
+    let crowded = GuestSetup {
+        root: "/r", cwd: "/", env: span_empty<StrView>(), binds: @many, memory: GUEST_BYTES_DEFAULT,
+    }
+    match write_setup(@page, 0, @crowded)
+        Ok(_) =>
+            assert false, "nine binds are refused"
+        Err(e) =>
+            match e
+                ArgError.Count => pass
+                ArgError.Short =>
+                    assert false, "the reason is the count"
     0

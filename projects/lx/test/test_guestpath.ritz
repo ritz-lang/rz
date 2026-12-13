@@ -2,11 +2,36 @@
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath {
-    PathBuf, PathError, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute, guest_link_target,
-    host_link_target, host_path, is_bound,
+    Binds, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute,
+    guest_link_target, host_link_target, host_path,
 }
 
 const ROOT: StrView = "/home/.linux/alpine"
+
+# The Alpine root's one bind: the host's /home at the same path.
+[[test_helper]]
+fn home_bind() -> Binds
+    var binds = Binds {}
+    match binds.add("/home", "/home")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "/home binds"
+    binds
+
+# An island's binds: its /data is the host's /island/data, and /data/deep
+# the host's /elsewhere.
+[[test_helper]]
+fn island_binds() -> Binds
+    var binds = Binds {}
+    match binds.add("/data", "/island/data")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "/data binds"
+    match binds.add("/data/deep", "/elsewhere")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "/data/deep binds"
+    binds
 
 # True when `guest_absolute(cwd, path)` is `want`.
 fn absolute_is(cwd: StrView, path: StrView, want: StrView) -> bool
@@ -14,9 +39,9 @@ fn absolute_is(cwd: StrView, path: StrView, want: StrView) -> bool
         Ok(buf) => buf.view().eq(want)
         Err(_) => false
 
-# True when `host_path(root, guest)` is `want`.
-fn on_host_is(root: StrView, guest: StrView, want: StrView) -> bool
-    match host_path(root, guest)
+# True when `host_path(root, binds, guest)` is `want`.
+fn on_host_is(root: StrView, binds: @Binds, guest: StrView, want: StrView) -> bool
+    match host_path(root, binds, guest)
         Ok(buf) => buf.view().eq(want)
         Err(_) => false
 
@@ -50,7 +75,7 @@ fn test_guest_absolute_refuses_a_relative_cwd() -> i32
         Err(e) =>
             match e
                 PathError.NoCwd => pass
-                PathError.TooLong =>
+                _ =>
                     assert false, "the reason is the cwd"
     0
 
@@ -69,38 +94,70 @@ fn test_guest_absolute_refuses_a_path_past_the_guest_cap() -> i32
         Err(e) =>
             match e
                 PathError.TooLong => pass
-                PathError.NoCwd =>
+                _ =>
                     assert false, "the reason is the length"
     0
 
 [[test]]
-fn test_is_bound_names_home_and_nothing_else() -> i32
-    assert is_bound("/home"), "home"
-    assert is_bound("/home/harland/x"), "under home"
-    assert not is_bound("/dev/null"), "dev is the root's own"
-    assert not is_bound("/homely"), "a longer name"
-    assert not is_bound("/etc/passwd"), "etc"
-    assert not is_bound("/"), "the root"
+fn test_binds_add_refuses_the_root_and_past_the_cap() -> i32
+    var binds = Binds {}
+    match binds.add("/a/../", "/x")
+        Ok(_) =>
+            assert false, "a bind over the guest's / is refused"
+        Err(e) =>
+            match e
+                PathError.BindsRoot => pass
+                _ =>
+                    assert false, "the reason is the root"
+    while binds.len < BINDS_MAX
+        match binds.add("/b", "/x")
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "up to the cap"
+                return 1
+    match binds.add("/c", "/x")
+        Ok(_) =>
+            assert false, "one past the cap is refused"
+        Err(e) =>
+            match e
+                PathError.TooManyBinds => pass
+                _ =>
+                    assert false, "the reason is the cap"
+    assert binds.len == BINDS_MAX, "a refused bind is not kept"
     0
 
 [[test]]
 fn test_host_path_puts_the_guest_under_its_root() -> i32
-    assert on_host_is(ROOT, "/bin/sh", "/home/.linux/alpine/bin/sh"), "a root file"
-    assert on_host_is(ROOT, "/", "/home/.linux/alpine"), "the guest root"
+    let home = home_bind()
+    assert on_host_is(ROOT, @home, "/bin/sh", "/home/.linux/alpine/bin/sh"), "a root file"
+    assert on_host_is(ROOT, @home, "/", "/home/.linux/alpine"), "the guest root"
     0
 
 [[test]]
 fn test_host_path_keeps_bound_directories_and_an_unrooted_guest() -> i32
-    assert on_host_is(ROOT, "/home/harland/x", "/home/harland/x"), "home is shared"
-    assert on_host_is(ROOT, "/dev/null", "/home/.linux/alpine/dev/null"), "dev is the root's"
-    assert on_host_is("", "/bin/sh", "/bin/sh"), "no root"
+    let home = home_bind()
+    let none = Binds {}
+    assert on_host_is(ROOT, @home, "/home/harland/x", "/home/harland/x"), "home is shared"
+    assert on_host_is(ROOT, @home, "/dev/null", "/home/.linux/alpine/dev/null"), "dev is the root's"
+    let unbound: StrView = "/home/.linux/alpine/home/harland/x"
+    assert on_host_is(ROOT, @none, "/home/harland/x", unbound), "no bind, no home"
+    assert on_host_is("", @none, "/bin/sh", "/bin/sh"), "no root"
+    0
+
+[[test]]
+fn test_host_path_moves_a_bound_path_to_the_deepest_bind() -> i32
+    let binds = island_binds()
+    assert on_host_is("/island/root", @binds, "/data", "/island/data"), "the bind itself"
+    assert on_host_is("/island/root", @binds, "/data/w", "/island/data/w"), "below it"
+    assert on_host_is("/island/root", @binds, "/data/deep/x", "/elsewhere/x"), "the deeper bind"
+    assert on_host_is("/island/root", @binds, "/database", "/island/root/database"), "a longer name"
     0
 
 [[test]]
 fn test_host_path_refuses_what_does_not_fit() -> i32
     var long: [250]u8 = [0x61; 250]
     let root: StrView = strview_from_bytes(@long)
-    match host_path(root, "/bin/sh")
+    match host_path(root, @Binds {}, "/bin/sh")
         Ok(_) =>
             assert false, "250 bytes of root and 7 of path overflow 256"
         Err(_) => pass
@@ -130,54 +187,73 @@ fn test_path_buf_holds_a_path_up_to_the_cap() -> i32
             assert false, "256 bytes fit"
     0
 
-# True when `host_link_target(root, target)` is `want`.
-fn stored_is(root: StrView, target: StrView, want: StrView) -> bool
-    match host_link_target(root, target)
+# True when `host_link_target(root, binds, target)` is `want`.
+fn stored_is(root: StrView, binds: @Binds, target: StrView, want: StrView) -> bool
+    match host_link_target(root, binds, target)
         Ok(buf) => buf.view().eq(want)
         Err(_) => false
 
 [[test]]
 fn test_host_link_target_places_an_absolute_target_under_the_root() -> i32
-    assert stored_is(ROOT, "/bin/busybox", "/home/.linux/alpine/bin/busybox"), "a root file"
-    assert stored_is(ROOT, "/", "/home/.linux/alpine"), "the guest root"
-    assert stored_is(ROOT, "/bin/../../etc", "/home/.linux/alpine/etc"), "`..` stops at the root"
-    assert stored_is(ROOT, "/home/harland/x", "/home/harland/x"), "home is shared"
-    assert stored_is("", "/bin/busybox", "/bin/busybox"), "no root"
+    let home = home_bind()
+    assert stored_is(ROOT, @home, "/bin/busybox", "/home/.linux/alpine/bin/busybox"), "a root file"
+    assert stored_is(ROOT, @home, "/", "/home/.linux/alpine"), "the guest root"
+    let etc: StrView = "/home/.linux/alpine/etc"
+    assert stored_is(ROOT, @home, "/bin/../../etc", etc), "`..` stops at the root"
+    assert stored_is(ROOT, @home, "/home/harland/x", "/home/harland/x"), "home is shared"
+    assert stored_is("", @Binds {}, "/bin/busybox", "/bin/busybox"), "no root"
+    let binds = island_binds()
+    assert stored_is("/island/root", @binds, "/data/../data/f", "/island/data/f"), "a bound target"
     0
 
 [[test]]
 fn test_host_link_target_keeps_a_relative_target_as_given() -> i32
-    assert stored_is(ROOT, "busybox", "busybox"), "a sibling"
-    assert stored_is(ROOT, "../lib/./x", "../lib/./x"), "not folded"
+    let home = home_bind()
+    assert stored_is(ROOT, @home, "busybox", "busybox"), "a sibling"
+    assert stored_is(ROOT, @home, "../lib/./x", "../lib/./x"), "not folded"
     0
 
 [[test]]
 fn test_host_link_target_refuses_what_does_not_fit() -> i32
     var long: [129]u8 = [0x61; 129]
     long[0] = '/'
-    match host_link_target(ROOT, strview_from_bytes(@long))
+    match host_link_target(ROOT, @Binds {}, strview_from_bytes(@long))
         Ok(_) =>
             assert false, "an absolute target past GUEST_PATH_CAP"
         Err(_) => pass
     var longer: [257]u8 = [0x61; 257]
-    match host_link_target(ROOT, strview_from_bytes(@longer))
+    match host_link_target(ROOT, @Binds {}, strview_from_bytes(@longer))
         Ok(_) =>
             assert false, "a relative target past PATH_BUF_CAP"
         Err(_) => pass
     0
 
+# True when `guest_link_target(root, binds, stored)` is `want`.
+fn seen_is(root: StrView, binds: @Binds, stored: StrView, want: StrView) -> bool
+    match guest_link_target(root, binds, stored)
+        Ok(buf) => buf.view().eq(want)
+        Err(_) => false
+
 [[test]]
 fn test_guest_link_target_takes_the_root_off_what_the_host_stored() -> i32
-    let busybox: StrView = guest_link_target(ROOT, "/home/.linux/alpine/bin/busybox")
-    assert busybox.eq("/bin/busybox"), "a root file"
-    assert guest_link_target(ROOT, "/home/.linux/alpine").eq("/"), "the guest root"
+    let home = home_bind()
+    assert seen_is(ROOT, @home, "/home/.linux/alpine/bin/busybox", "/bin/busybox"), "a root file"
+    assert seen_is(ROOT, @home, "/home/.linux/alpine", "/"), "the guest root"
+    0
+
+[[test]]
+fn test_guest_link_target_moves_a_bound_target_back_to_its_guest_path() -> i32
+    let binds = island_binds()
+    assert seen_is("/island/root", @binds, "/island/data/f", "/data/f"), "under a bind"
+    assert seen_is("/island/root", @binds, "/elsewhere", "/data/deep"), "the deeper bind itself"
     0
 
 [[test]]
 fn test_guest_link_target_keeps_targets_outside_the_root() -> i32
-    assert guest_link_target(ROOT, "/home/harland/x").eq("/home/harland/x"), "home is shared"
-    let sibling: StrView = guest_link_target(ROOT, "/home/.linux/alpinex")
-    assert sibling.eq("/home/.linux/alpinex"), "a sibling of the root"
-    assert guest_link_target(ROOT, "busybox").eq("busybox"), "relative"
-    assert guest_link_target("", "/bin/busybox").eq("/bin/busybox"), "no root"
+    let home = home_bind()
+    assert seen_is(ROOT, @home, "/home/harland/x", "/home/harland/x"), "home is shared"
+    let sibling: StrView = "/home/.linux/alpinex"
+    assert seen_is(ROOT, @Binds {}, sibling, sibling), "a sibling of the root"
+    assert seen_is(ROOT, @home, "busybox", "busybox"), "relative"
+    assert seen_is("", @Binds {}, "/bin/busybox", "/bin/busybox"), "no root"
     0

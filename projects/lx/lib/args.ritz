@@ -4,13 +4,16 @@
 # a NUL. Count 0 is the hello guest: it keeps the fixed stack. At most
 # eight arguments. The launch path follows as a u64 length and its bytes.
 # Then the setup: the root and the working directory, each a u64 length
-# and its bytes, and the environment, a u64 count and records shaped like
-# the arguments. A page with no setup reads as an empty one: the host maps
-# the page zeroed.
+# and its bytes; the environment, a u64 count and records shaped like the
+# arguments; and the binds, a u64 count and, for each, its guest and its
+# host directory, each a u64 length and its bytes. A page with no setup
+# reads as an empty one: the host maps the page zeroed.
 
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.guestpath { BINDS_MAX }
 
 const ARG_CAP: i64 = 8
 
@@ -96,21 +99,35 @@ fn write_text(page: [u8], at: i64, text: StrView) -> Result<i64, ArgError>
         j += 1
     Ok(at + 8 + text.len)
 
+# A guest directory that is a host directory. The views are the caller's.
+pub struct Bind
+    host: StrView           # absolute and normal
+    guest: StrView          # absolute; lxk normalises it
+
 # What a guest starts in besides its argv. The views are the caller's.
 pub struct GuestSetup
     root: StrView           # the host directory that is the guest's `/`; "" for the host's own
     cwd: StrView            # the guest's working directory; "" for `/`
     env: [StrView]          # NAME=value strings, at most ENV_CAP
+    binds: [Bind]           # at most BINDS_MAX
     memory: u64             # guest memory in bytes, at most memplan's GUEST_BYTES_MAX
 
 # Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
-# above ENV_CAP strings. Err(Short) when `page` cannot hold it.
+# above ENV_CAP strings or BINDS_MAX binds. Err(Short) when `page` cannot
+# hold it.
 pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgError>
-    if setup.env.len > ENV_CAP
+    if setup.env.len > ENV_CAP or setup.binds.len > BINDS_MAX
         return Err(ArgError.Count)
     let after_root: i64 = write_text(page, at, setup.root)?
     let after_cwd: i64 = write_text(page, after_root, setup.cwd)?
-    write_records(page, after_cwd, setup.env)?
+    var end: i64 = write_records(page, after_cwd, setup.env)?
+    if end > page.len - 8
+        return Err(ArgError.Short)
+    put_u64(page, end, setup.binds.len as u64)
+    end += 8
+    for bind in setup.binds
+        let after_guest: i64 = write_text(page, end, bind.guest)?
+        end = write_text(page, after_guest, bind.host)?
     Ok(())
 
 # The launch path stored after the arguments. An empty view when that
@@ -237,3 +254,38 @@ pub fn read_arg(page: [u8], index: i64) -> Result<StrView, ArgError>
     let len: i64 = arg_len(page, at)?
     let start: i64 = at + 8
     Ok(strview_from_bytes(page.slice(start, start + len)))
+
+# The offset after the environment records: where the bind count is.
+fn binds_at(page: [u8]) -> Result<i64, ArgError>
+    let at: i64 = env_at(page)?
+    let count: i64 = read_env_count(page)?
+    var end: i64 = at + 8
+    for _ in 0..count
+        let len: i64 = arg_len(page, end)?
+        end += 8 + len + 1
+    Ok(end)
+
+# How many binds there are: 0 when the page ends first. Err(Count) above
+# BINDS_MAX. Errors otherwise as read_env_count.
+pub fn read_bind_count(page: [u8]) -> Result<i64, ArgError>
+    let at: i64 = binds_at(page)?
+    if at < 0 or at > page.len - 8
+        return Ok(0)
+    let n: u64 = read_u64(page, at)
+    if n > (BINDS_MAX as u64)
+        return Err(ArgError.Count)
+    Ok(n as i64)
+
+# Bind `index`. Err(Count) outside the count. Err(Short) when a record
+# runs off the page.
+pub fn read_bind(page: [u8], index: i64) -> Result<Bind, ArgError>
+    let count: i64 = read_bind_count(page)?
+    if index < 0 or index >= count
+        return Err(ArgError.Count)
+    var at: i64 = binds_at(page)? + 8
+    for _ in 0..index
+        let guest_end: i64 = text_end(page, at)?
+        at = text_end(page, guest_end)?
+    let guest: StrView = read_text(page, at)?
+    let host: StrView = read_text(page, text_end(page, at)?)?
+    Ok(Bind { host: host, guest: guest })

@@ -1,0 +1,154 @@
+# islandinit: an lx island over an unpacked tree, in harland's
+# test_lx_island_boot.sh. Init holds the whole tree and does what a
+# container runner does:
+#
+#   1   unpack /island.tar.gz (busybox, /bin/sh a link to it, an
+#       /etc/os-release) into /island/root, as `linux` unpacks Alpine
+#   2   lay out the host's secret, /etc/authd/accounts, and plant links in
+#       the rootfs that lead to it, absolute and by `..`
+#   3   run `lx --root /island/root -v /island/data:/data` busybox sh: the
+#       guest reads its own os-release, is refused the secret every way,
+#       reads the bound /data and writes into it
+#   4   the guest's write is on the host, in /island/data
+#
+# Each step prints `island: ...` on the serial line; a failure is `island:
+# FAIL ...` and exits 1.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { mkdir_all, read_file, symlink, write_file }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
+
+import lib.hostpty { guest_pty }
+import lib.rootfs { unpack_rootfs_gz }
+import lib.transcript { Transcript }
+
+const ARCHIVE: StrView = "/island.tar.gz"
+const ROOT: StrView = "/island/root"
+const DATA: StrView = "/island/data"
+const BIND: StrView = "/island/data:/data"
+const SECRET_DIR: StrView = "/etc/authd"
+const SECRET: StrView = "/etc/authd/accounts"
+const SECRET_TEXT: StrView = "island-secret"
+const BOUND_TEXT: StrView = "island-bound"
+const GUEST_POLLS: i64 = 30000
+
+# The guest's checks, run by its shell in this order. A refusal is
+# printed by the `||` arm; a leak prints the secret, which the boot test
+# looks for.
+const CHECKS: [8]StrView = [
+    "cat /etc/os-release",
+    "cat /../../etc/authd/accounts || echo island: dotdot refused",
+    "cat /escape || echo island: link refused",
+    "cat /up || echo island: relative link refused",
+    "cat /data/r",
+    "echo",
+    "echo island-written > /data/w && echo island: bind written",
+    "echo island: guest done",
+]
+
+# CHECKS as one `sh -c` script.
+fn script() -> String
+    var out: String = string_new()
+    for check in CHECKS
+        if out.len() > 0
+            out.push_str("; ")
+        out.push_str(check)
+    out
+
+fn fail(what: StrView) -> i32
+    eprint("\nisland: FAIL {what}\n")
+    1
+
+fn unpack() -> i32
+    let gz = match read_file(ARCHIVE)
+        Ok(text) => text
+        Err(_) => return fail("no archive")
+    match unpack_rootfs_gz(span_from_strview(gz.as_view()), ROOT)
+        Ok(_) => 0
+        Err(e) => fail(e.describe().as_view())
+
+fn lay_out() -> i32
+    match mkdir_all(SECRET_DIR)
+        Ok(_) => pass
+        Err(_) => return fail("mkdir /etc/authd")
+    match write_file(SECRET, SECRET_TEXT)
+        Ok(_) => pass
+        Err(_) => return fail("write the secret")
+    match symlink(SECRET, "/island/root/escape")
+        Ok(_) => pass
+        Err(_) => return fail("plant /escape")
+    match symlink("../../etc/authd/accounts", "/island/root/up")
+        Ok(_) => pass
+        Err(_) => return fail("plant /up")
+    match mkdir_all(DATA)
+        Ok(_) => pass
+        Err(_) => return fail("mkdir /island/data")
+    match write_file("/island/data/r", BOUND_TEXT)
+        Ok(_) => 0
+        Err(_) => fail("write /island/data/r")
+
+fn close_ends(ends: @&Pipe, pty: @&Pty) -> i32
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match ends.write.close()
+        Ok(_) => pass
+        Err(_) => return fail("pipe")
+    match pty.close_slave()
+        Ok(_) => 0
+        Err(_) => fail("slave")
+
+# Run the island to its exit, its terminal copied to the serial line.
+fn run_island() -> i32
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return fail("pty")
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail("pipe")
+    let checks: String = script()
+    var argv: [9]StrView = [
+        "/bin/lx", "--root", ROOT, "-v", BIND, "/bin/busybox", "sh", "-c", checks.as_view(),
+    ]
+    var cmd: Command = command("/bin/lx", @argv)
+    cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail("spawn lx")
+    if close_ends(@&ends, @&pty) != 0
+        return 1
+    let master: @Fd = pty.master_fd()
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_line(master, "island: guest done", GUEST_POLLS)
+        return fail("the guest did not finish")
+    match child.wait()
+        Ok(code) =>
+            if code != 0
+                return fail("lx exited non-zero")
+        Err(_) => return fail("wait")
+    0
+
+fn check_bind_written() -> i32
+    match read_file("/island/data/w")
+        Ok(text) =>
+            if not text.as_view().eq("island-written\n")
+                return fail("/island/data/w holds other bytes")
+            eprint("\nisland: host sees the bind's write\n")
+            0
+        Err(_) => fail("/island/data/w is not on the host")
+
+pub fn main(args: Span<StrView>) -> i32
+    let _args: Span<StrView> = args
+    eprint("island: start\n")
+    if unpack() != 0 or lay_out() != 0
+        return 1
+    if run_island() != 0 or check_bind_written() != 0
+        return 1
+    eprint("island: all done\n")
+    0

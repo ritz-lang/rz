@@ -5,25 +5,33 @@
 # word. Each command is its own window and its own VM.
 
 import ritzlib.errno
+import ritzlib.gvec { Vec }
 import ritzlib.fs { chdir, cwd, is_file, read_file }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.span { Span, span_empty, span_from_strview }
+import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from }
 
-import lib.args { GuestSetup }
+import lib.args { Bind, GuestSetup }
+import lib.guestpath { PathBuf, guest_absolute, host_path }
+import lib.island { LxRun, parse_lx }
 import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_in_terminal }
-import lib.linuxcmd { LinuxError, ARGV_CAP, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, guest_home }
-import lib.memplan { memory_of_mib, GUEST_BYTES_DEFAULT }
+import lib.linuxcmd {
+    LinuxError, ARGV_CAP, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, alpine_binds, guest_home,
+}
+import lib.memplan { GUEST_BYTES_DEFAULT }
 
 import lib.vmrun { GuestReport, run }
 
-const MEMORY_FLAG: StrView = "--memory"
+# An island's HOME: its root's /root, as a container's.
+const ISLAND_HOME: StrView = "/root"
 
 # The host's own tree, from `/`, with no environment.
 fn plain_setup(memory: u64) -> GuestSetup
-    GuestSetup { root: "", cwd: "", env: span_empty<StrView>(), memory: memory }
+    GuestSetup {
+        root: "", cwd: "", env: span_empty<StrView>(), binds: span_empty<Bind>(), memory: memory,
+    }
 
 # The guest's exit code, or 1 after naming why it did not run.
 fn run_reported(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrView, report: GuestReport) -> i32
@@ -93,28 +101,45 @@ fn boot() -> i32
         Ok(busy) => run_busybox(lxk_text, busy)
         Err(_) => run_hello(lxk_text)
 
-# One Linux ELF, named by an absolute host path in args[0], as a native
-# shell starts a program the kernel refuses as not native. Later words are
-# its argv; with none, the path is argv[0]. It runs in `memory` bytes of
-# guest, in the Alpine root once `linux` has made it, in the caller's
-# directory, with the caller's fds and the terminal handed to it. Its exit
-# code is ours; a failure to start is named, with its fix, and exits 125.
-fn run_file(args: Span<StrView>, memory: u64) -> i32
-    match launch_file(args, memory)
+# One Linux ELF and its arguments, after lx's flags (lib.island): with
+# --root, a guest path in that root, run in an island confined to it and
+# its binds, from its `/`; else an absolute host path, as a native shell
+# starts a program the kernel refuses as not native, in the Alpine root
+# once `linux` has made it, in the caller's directory. With no argument
+# words the path is argv[0]. The caller's fds and terminal are handed to
+# it. Its exit code is ours; a failure to start is named, with its fix,
+# and exits 125.
+fn run_file(args: Span<StrView>) -> i32
+    match launch_file(args)
         Ok(code) => code
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
             EXIT_NOT_STARTED
 
-fn launch_file(args: Span<StrView>, memory: u64) -> Result<i32, LinuxError>
-    let path: StrView = args[0]
-    var only: [1]StrView = [path]
-    let words: Span<StrView> = if args.len > 1 then args.slice(1, args.len) else @only
-    if words.len > ARGV_CAP
-        return Err(LinuxError.TooManyArgs(words.len))
-    let lxk: String = match read_file(LXK_PATH)
-        Ok(text) => text
-        Err(_) => return Err(LinuxError.NoLx(LXK_PATH))
+# argv for the guest: the words after the path, or the path alone.
+fn argv_of(words: Span<StrView>) -> Result<Span<StrView>, LinuxError>
+    let argv: Span<StrView> = if words.len > 1 then words.slice(1, words.len) else words.slice(0, 1)
+    if argv.len > ARGV_CAP
+        return Err(LinuxError.TooManyArgs(argv.len))
+    Ok(argv)
+
+fn read_lxk() -> Result<String, LinuxError>
+    match read_file(LXK_PATH)
+        Ok(text) => Ok(text)
+        Err(_) => Err(LinuxError.NoLx(LXK_PATH))
+
+fn launch_file(args: Span<StrView>) -> Result<i32, LinuxError>
+    let run: LxRun = match parse_lx(args)
+        Ok(r) => r
+        Err(e) => return Err(LinuxError.Island(e))
+    match run.root
+        Some(root) => launch_island(@run, root.view())
+        None => launch_host(@run)
+
+fn launch_host(run: @LxRun) -> Result<i32, LinuxError>
+    let path: StrView = run.words[0]
+    let words: Span<StrView> = argv_of(run.words)?
+    let lxk: String = read_lxk()?
     let elf: String = match read_file(path)
         Ok(text) => text
         Err(e) => return Err(LinuxError.Unreadable(path, e))
@@ -124,19 +149,35 @@ fn launch_file(args: Span<StrView>, memory: u64) -> Result<i32, LinuxError>
     let plan: Launch = plan_launch(path, host_cwd.as_view(), is_file(ROOT_MARK))
     let env: GuestEnv = guest_env(guest_home(env_get("HOME"), host_cwd.as_view()))
     var env_views: [5]StrView = env.views()
-    let setup = GuestSetup { root: plan.root, cwd: plan.cwd, env: @env_views, memory: memory }
+    var home = alpine_binds()
+    let binds: Span<Bind> = if plan.root.len > 0 then @home else span_empty<Bind>()
+    let setup = GuestSetup {
+        root: plan.root, cwd: plan.cwd, env: @env_views, binds: binds, memory: run.memory,
+    }
     run_in_terminal(lxk.as_view(), elf.as_view(), words, plan.exe, @setup)
 
-fn is_path(word: StrView) -> bool
-    word.len > 0 and word.get(0) == '/'
+fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
+    let words: Span<StrView> = argv_of(run.words)?
+    let lxk: String = read_lxk()?
+    let exe: PathBuf = match guest_absolute("/", run.words[0])
+        Ok(p) => p
+        Err(_) => return Err(LinuxError.NotFound(run.words[0]))
+    let elf_path: PathBuf = match host_path(root, @run.binds, exe.view())
+        Ok(p) => p
+        Err(_) => return Err(LinuxError.NotFound(run.words[0]))
+    let elf: String = match read_file(elf_path.view())
+        Ok(text) => text
+        Err(e) => return Err(LinuxError.Unreadable(run.words[0], e))
+    let env: GuestEnv = guest_env(ISLAND_HOME)
+    var env_views: [5]StrView = env.views()
+    let bind_views: Vec<Bind> = run.bind_views()
+    let setup = GuestSetup {
+        root: root, cwd: "/", env: @env_views, binds: span_from_vec<Bind>(@bind_views),
+        memory: run.memory,
+    }
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup)
 
 pub fn main(args: Span<StrView>) -> i32
-    if args.len >= 2 and is_path(args[1])
-        return run_file(args.slice(1, args.len), GUEST_BYTES_DEFAULT)
-    if args.len >= 4 and args[1].eq(MEMORY_FLAG) and is_path(args[3])
-        match memory_of_mib(args[2])
-            Some(bytes) => return run_file(args.slice(3, args.len), bytes)
-            None =>
-                eprint("lx: --memory takes whole MiB, 1 to 1024: {args[2]}\n")
-                return EXIT_NOT_STARTED
+    if args.len >= 2
+        return run_file(args.slice(1, args.len))
     boot()

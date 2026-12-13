@@ -2,26 +2,29 @@
 # the host under the guest's root.
 #
 # `..` is folded by the text alone, before the host follows any link. A guest
-# with a root sees `root` + its path, except under /home, which is the
-# host's own: the user's files keep their path inside.
+# with a root sees `root` + its path, except under a bind: a guest directory
+# that is a host directory of the launcher's choosing, as `-v host:guest`
+# gives one (docs/OCI.md, Run).
 
+import ritzlib.option { Option }
+import ritzlib.path_norm { path_holds }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
-
-# The host directories a rooted guest sees at the same path. Harland has
-# no /dev, so the guest keeps the root's own.
-const BINDS: [1]StrView = ["/home"]
 
 # Why a path could not be built.
 pub enum PathError
     TooLong             # longer than a guest path, or than a PathBuf holds
     NoCwd               # a relative path, and the working directory is not absolute
+    TooManyBinds        # more than BINDS_MAX
+    BindsRoot           # a bind over the guest's `/`, which is the root's
 
 # The longest guest path, as Linux paths are copied in.
 pub const GUEST_PATH_CAP: i64 = 128
 # The longest path a PathBuf holds: a root and a guest path under it.
 pub const PATH_BUF_CAP: i64 = 256
+# The most binds a guest has.
+pub const BINDS_MAX: i64 = 8
 
 # One path kept by value: a task's working directory, the guest's root, a
 # guest path placed on the host.
@@ -109,19 +112,82 @@ pub fn guest_absolute(cwd: StrView, path: StrView) -> Result<PathBuf, PathError>
         return Err(PathError.TooLong)
     Ok(out)
 
-# True when the guest path is at or below a directory the host binds.
-pub fn is_bound(guest: StrView) -> bool
-    for dir in BINDS
-        if guest.starts_with(dir) and (guest.len == dir.len or guest.get(dir.len) == '/')
-            return true
-    false
+# One bind: the guest directory `guest` is the host directory `host`.
+pub struct Bound
+    guest: PathBuf
+    host: PathBuf
 
-# Where the absolute, normalised guest path lives on the host. No root, or
-# a bound directory: the same path. Otherwise `root` + path, and the
-# guest's `/` is `root` itself.
-pub fn host_path(root: StrView, guest: StrView) -> Result<PathBuf, PathError>
+# A guest's binds, at most BINDS_MAX. `Binds {}` is none.
+pub struct Binds
+    at: [BINDS_MAX]Bound
+    len: i64
+
+impl Binds
+    # Bind the guest directory `guest`, normalised, to the host directory
+    # `host`, kept as given. Err(BindsRoot) for the guest's `/`,
+    # Err(TooManyBinds) past BINDS_MAX, Err(TooLong) for a path that does
+    # not fit; the binds are as they were on every Err.
+    pub fn add(self: @&Binds, guest: StrView, host: StrView) -> Result<(), PathError>
+        let dir: PathBuf = guest_absolute("/", guest)?
+        if dir.view().eq("/")
+            return Err(PathError.BindsRoot)
+        if self.len >= BINDS_MAX
+            return Err(PathError.TooManyBinds)
+        let to: PathBuf = PathBuf.from(host)?
+        self.at[self.len] = Bound { guest: dir, host: to }
+        self.len += 1
+        Ok(())
+
+    # The bind whose guest directory holds `guest`, the deepest when two do.
+    fn by_guest(self: @Binds, guest: StrView) -> Option<i64>
+        self.deepest(guest, BindSide.Guest)
+
+    # The bind whose host directory holds `stored`, the deepest when two do.
+    fn by_host(self: @Binds, stored: StrView) -> Option<i64>
+        self.deepest(stored, BindSide.Host)
+
+    fn deepest(self: @Binds, path: StrView, side: BindSide) -> Option<i64>
+        var best: Option<i64> = None
+        var best_len: i64 = -1
+        for k in 0..self.len
+            let dir: StrView = self.at[k].side(side)
+            if dir.len > best_len and path_holds(dir, path)
+                best = Some(k)
+                best_len = dir.len
+        best
+
+# Which directory of a bind a path is matched against.
+enum BindSide
+    Guest
+    Host
+
+impl Bound
+    fn side(self: @Bound, side: BindSide) -> StrView
+        match side
+            Guest => self.guest.view()
+            Host => self.host.view()
+
+# `prefix` followed by `path` with its leading `dir` taken off: the same
+# place under another directory.
+fn moved(prefix: StrView, dir: StrView, path: StrView) -> Result<PathBuf, PathError>
+    var out: PathBuf = PathBuf.from(prefix)?
+    if path.len <= dir.len
+        return Ok(out)
+    let rest: StrView = if dir.eq("/") then path.skip(1) else path.skip(dir.len + 1)
+    if out.len == 0 or out.bytes[out.len - 1] != '/'
+        out.push('/')?
+    out.push_str(rest)?
+    Ok(out)
+
+# Where the absolute, normalised guest path lives on the host. Under a
+# bind: the bind's host directory. No root: the same path. Otherwise
+# `root` + path, and the guest's `/` is `root` itself.
+pub fn host_path(root: StrView, binds: @Binds, guest: StrView) -> Result<PathBuf, PathError>
+    match binds.by_guest(guest)
+        Some(k) => return moved(binds.at[k].host.view(), binds.at[k].guest.view(), guest)
+        None => pass
     var out: PathBuf = PathBuf.empty()
-    if root.len > 0 and not is_bound(guest)
+    if root.len > 0
         out.push_str(root)?
         if guest.eq("/")
             return Ok(out)
@@ -132,19 +198,28 @@ pub fn host_path(root: StrView, guest: StrView) -> Result<PathBuf, PathError>
 # the same file. An absolute target is normalised and placed under the root
 # as host_path does; a relative one is kept as given and is read from the
 # link's directory when followed.
-pub fn host_link_target(root: StrView, target: StrView) -> Result<PathBuf, PathError>
+pub fn host_link_target(
+    root: StrView, binds: @Binds, target: StrView
+) -> Result<PathBuf, PathError>
     if not target.starts_with("/")
         return PathBuf.from(target)
     let guest: PathBuf = guest_absolute("/", target)?
-    host_path(root, guest.view())
+    host_path(root, binds, guest.view())
 
-# A target the host stored, as the guest sees it: under `root` it is a
-# guest path without the root, and anything else is as stored.
-pub fn guest_link_target(root: StrView, stored: StrView) -> StrView
-    if root.len == 0 or not stored.starts_with(root)
-        return stored
-    if stored.len == root.len
-        return "/"
-    if stored.get(root.len) != '/'
-        return stored
-    stored.skip(root.len)
+# A target the host stored, as the guest sees it: under a bind's host
+# directory it is under the bind's guest directory; under `root` it is a
+# guest path without the root, the deeper of the two when both hold it
+# (the Alpine root is below the bound /home); anything else is as stored.
+pub fn guest_link_target(
+    root: StrView, binds: @Binds, stored: StrView
+) -> Result<PathBuf, PathError>
+    let in_root: bool = root.len > 0 and path_holds(root, stored)
+    match binds.by_host(stored)
+        Some(k) =>
+            let host: StrView = binds.at[k].host.view()
+            if not in_root or host.len > root.len
+                return moved(binds.at[k].guest.view(), host, stored)
+        None => pass
+    if in_root
+        return moved("/", root, stored)
+    PathBuf.from(stored)

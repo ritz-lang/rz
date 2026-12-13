@@ -76,6 +76,14 @@ the session must already be able to reach `host`.
 ### Run (C5-C7)
 - The island's root is a NAMESPACE capability narrowed to the container rootfs
   (U5). Bind mounts are additional plain mounts, as USERS.md decided.
+  **In lx now:** `lx --root DIR [-v HOST:GUEST]... PATH ARGS...`
+  (`lx/lib/island.ritz`). Before the guest starts, lx narrows its NAMESPACE
+  capabilities to the root and each bind's host directory and closes the
+  rest, so lxk and a guest's own hypercall alike reach nothing else of the
+  host, by `..` or a link. lxk places guest paths under the root and each
+  bind's guest directory on its host directory (`lx/lib/guestpath.ritz`).
+  `linux`'s Alpine root is an island with `/home` bound. Boot test:
+  `tools/test_lx_island_boot.sh`.
 - lxk synthesizes `/proc`, `/dev` (null, zero, full, random, urandom, tty,
   ptmx and pts) and a minimal `/sys`, plus `/etc/hosts`, `/etc/resolv.conf` and
   `/etc/hostname`.
@@ -88,7 +96,6 @@ the session must already be able to reach `host`.
 | Gap | Where | Card |
 |---|---|---|
 | No sockets; hypercalls do not translate Net* buffers | `lx/`, `kernel/src/vm/svm.ritz` | L6 #6055 |
-| No per-island root; paths go to the host namespace as-is | `lxk.ritz:895` | C5 (needs U5) |
 | epoll, eventfd, timerfd, signalfd, prctl, symlink, setuid/setgid, /dev nodes | lxk dispatch | C6 |
 | 8 tasks, 16 fds, 64 MiB guest, 2 MiB ELF, 8 VMs per boot | `lxk.ritz:183`, `fd.ritz:11`, `layout.ritz`, `svm.ritz:38` | X4 |
 | vCPUs run one after another on one host thread | `lx/src/main.ritz:150` | X3 |

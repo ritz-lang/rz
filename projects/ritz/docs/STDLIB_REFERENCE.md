@@ -2449,6 +2449,7 @@ long name that a later `..` drops takes none.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `path_normalize_into` | `fn(cwd: StrView, path: StrView, buf: [u8]) -> Result<StrView, PathNormError>` | `path` against `cwd` (ignored when `path` is absolute); `Empty`, `BadCwd` or `TooLong` |
+| `path_holds` | `fn(dir: StrView, path: StrView) -> bool` | whether the normal absolute `path` is `dir` or below it, by whole names: `/home` holds `/home/x`, not `/homely` |
 
 ```ritz
 import ritzlib.path_norm

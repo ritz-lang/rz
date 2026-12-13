@@ -1,0 +1,187 @@
+# island: a Linux guest rooted at a host directory, the container's
+# rootfs, with host directories bound into it (docs/OCI.md, Run).
+#
+#     lx [--memory MIB] [--root DIR [-v HOST:GUEST]...] PATH [ARGS...]
+#
+# With a root, lx confines itself before the guest starts: its NAMESPACE
+# capabilities become one narrowed to the root and one per bind's host
+# directory, so neither lxk nor a guest's own hypercall reaches a host path
+# outside them, through `..` or a link included. A bind is a capability
+# the caller already holds: one it cannot reach is refused.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, seeded_handle }
+import ritzlib.cap { CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
+import ritzlib.errno { Errno }
+import ritzlib.fs { stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.args { Bind }
+import lib.guestpath { Binds, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, guest_absolute }
+import lib.memplan { memory_of_mib, GUEST_BYTES_DEFAULT }
+
+const MEMORY_FLAG: StrView = "--memory"
+const ROOT_FLAG: StrView = "--root"
+const BIND_FLAG: StrView = "-v"
+const WHOLE_TREE: StrView = "/"
+# The kernel's capability table size (CAP_TABLE_SIZE): every slot a
+# process can hold a handle in.
+const TABLE_SLOTS: u32 = 128
+# What an island may do in its root and its binds.
+const ISLAND_RIGHTS: u32 = (
+    CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE
+)
+
+# Why lx's words do not name a run, or why the island was not confined.
+pub enum IslandError
+    NoValue(StrView)            # a flag with nothing after it: the flag
+    BadMemory(StrView)          # --memory's text, not whole MiB from 1 to 1024
+    NotAbsolute(StrView)        # a host directory or guest path that does not start at `/`
+    TooLong(StrView)            # a path past GUEST_PATH_CAP
+    WholeTree(StrView)          # a root or bind that is the host's `/`, which confines nothing
+    BadBind(StrView)            # -v's text, not HOST:GUEST
+    TooManyBinds                # more than BINDS_MAX
+    BindsNeedRoot               # -v without --root
+    NoProgram                   # no PATH after the flags
+    UnknownFlag(StrView)        # a word starting `-` before PATH that is no flag of lx's
+    Unreachable(StrView, Errno) # a directory none of lx's capabilities reaches: it, and why
+    Close(Errno)                # a capability outside the island would not close
+    Leaked                      # the whole tree is still reachable once confined
+
+impl IslandError
+    # One line: what went wrong.
+    pub fn describe(self: @IslandError) -> String
+        var out: String = string_new()
+        match self
+            NoValue(flag) => format_into(@&out, "{flag} needs a value")
+            BadMemory(text) => format_into(@&out, "--memory takes whole MiB, 1 to 1024: {text}")
+            NotAbsolute(text) => format_into(@&out, "{text}: not an absolute path")
+            TooLong(text) => format_into(@&out, "{text}: longer than {GUEST_PATH_CAP} bytes")
+            WholeTree(text) => format_into(@&out, "{text}: an island cannot be the whole host tree")
+            BadBind(text) => format_into(@&out, "-v {text}: not HOST:GUEST")
+            TooManyBinds => format_into(@&out, "more than {BINDS_MAX} binds")
+            BindsNeedRoot => format_into(@&out, "-v binds into an island: give --root")
+            NoProgram => format_into(@&out, "no program to run")
+            UnknownFlag(flag) => format_into(@&out, "{flag}: not an lx flag")
+            Unreachable(path, e) =>
+                format_into(@&out, "{path}: this session cannot reach it ({e.message()})")
+            Close(e) => format_into(@&out, "cannot leave the host tree: {e.message()}")
+            Leaked => format_into(@&out, "the host tree is still reachable from the island")
+        out
+
+# What lx's words ask for.
+pub struct LxRun
+    memory: u64                 # guest bytes
+    root: Option<PathBuf>       # the island's root; None for the host's own tree
+    binds: Binds                # only with a root; each host directory absolute and normal
+    words: Span<StrView>        # the program's path, then its arguments: a view of the caller's
+
+impl LxRun
+    # The binds as the guest setup takes them: views of this run.
+    pub fn bind_views(self: @LxRun) -> Vec<Bind>
+        var out: Vec<Bind> = vec_new<Bind>()
+        for k in 0..self.binds.len
+            let bound = @self.binds.at[k]
+            out.push(Bind { host: bound.host.view(), guest: bound.guest.view() })
+        out
+
+# A host directory an island may have, absolute and normal: Err when it
+# is relative, too long, or `/`.
+fn island_dir(text: StrView) -> Result<PathBuf, IslandError>
+    if not text.starts_with("/")
+        return Err(IslandError.NotAbsolute(text))
+    let dir: PathBuf = match guest_absolute(WHOLE_TREE, text)
+        Ok(p) => p
+        Err(_) => return Err(IslandError.TooLong(text))
+    if dir.view().eq(WHOLE_TREE)
+        return Err(IslandError.WholeTree(text))
+    Ok(dir)
+
+# `HOST:GUEST` added to `binds`.
+fn add_bind(binds: @&Binds, text: StrView) -> Result<(), IslandError>
+    let colon: i64 = text.find_byte(':')
+    if colon >= text.len
+        return Err(IslandError.BadBind(text))
+    let host: PathBuf = island_dir(text.take(colon))?
+    let guest: PathBuf = island_dir(text.skip(colon + 1))?
+    match binds.add(guest.view(), host.view())
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                PathError.TooManyBinds => Err(IslandError.TooManyBinds)
+                PathError.BindsRoot => Err(IslandError.WholeTree(text))
+                PathError.TooLong => Err(IslandError.TooLong(text))
+                PathError.NoCwd => Err(IslandError.NotAbsolute(text))
+
+# The value after the flag at `at`. Err(NoValue) when there is none.
+fn value_after(args: Span<StrView>, at: i64) -> Result<StrView, IslandError>
+    if at + 1 >= args.len
+        return Err(IslandError.NoValue(args[at]))
+    Ok(args[at + 1])
+
+# lx's words after its own name: flags, then the program and its
+# arguments. A view of `args` is kept as the words.
+pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
+    var run = LxRun { memory: GUEST_BYTES_DEFAULT, root: None, binds: Binds {}, words: args }
+    var at: i64 = 0
+    while at < args.len and args[at].starts_with("-")
+        let flag: StrView = args[at]
+        if not flag.eq(MEMORY_FLAG) and not flag.eq(ROOT_FLAG) and not flag.eq(BIND_FLAG)
+            return Err(IslandError.UnknownFlag(flag))
+        let value: StrView = value_after(args, at)?
+        if flag.eq(MEMORY_FLAG)
+            run.memory = match memory_of_mib(value)
+                Some(bytes) => bytes
+                None => return Err(IslandError.BadMemory(value))
+        else if flag.eq(ROOT_FLAG)
+            run.root = Some(island_dir(value)?)
+        else
+            add_bind(@&run.binds, value)?
+        at += 2
+    if at >= args.len
+        return Err(IslandError.NoProgram)
+    if run.binds.len > 0 and run.root.is_none()
+        return Err(IslandError.BindsNeedRoot)
+    run.words = args.slice(at, args.len)
+    Ok(run)
+
+# Every NAMESPACE handle in the slots a process starts with. A handle the
+# kernel put in a slot before main is index i, generation i + 1
+# (ritzlib.cap seeded_handle); call this before closing any.
+fn namespaces_held() -> Vec<CapHandle>
+    var held: Vec<CapHandle> = vec_new<CapHandle>()
+    for i in 0..TABLE_SLOTS
+        let h: CapHandle = seeded_handle(i)
+        if h.is_type(CAP_TYPE_NAMESPACE)
+            held.push(h)
+    held
+
+# A handle narrowed to `dir` from the first of `held` that reaches it.
+fn narrowed(held: @Vec<CapHandle>, dir: StrView) -> Result<CapHandle, IslandError>
+    var why: Errno = Errno.Perm
+    for i in 0..held.len()
+        match held[i].narrow_namespace(dir, ISLAND_RIGHTS)
+            Ok(h) => return Ok(h)
+            Err(e) => why = e
+    Err(IslandError.Unreachable(dir, why))
+
+# Confine this process to `root` and the host directories of `binds`,
+# each absolute, normal and not `/`: from here on no path outside them
+# opens, stats or links, whoever asks. Err leaves lx unfit to start the
+# guest, confined or not.
+pub fn confine(root: StrView, binds: [Bind]) -> Result<(), IslandError>
+    let held: Vec<CapHandle> = namespaces_held()
+    narrowed(@held, root)?
+    for bind in binds
+        narrowed(@held, bind.host)?
+    for i in 0..held.len()
+        match held[i].close()
+            Ok(_) => pass
+            Err(e) => return Err(IslandError.Close(e))
+    match stat(WHOLE_TREE)
+        Ok(_) => Err(IslandError.Leaked)
+        Err(_) => Ok(())

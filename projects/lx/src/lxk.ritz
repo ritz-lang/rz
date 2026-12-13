@@ -17,7 +17,10 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.args { read_arg, read_arg_count, read_cwd, read_env, read_env_count, read_launch_path, read_root, ENV_CAP }
+import lib.args {
+    read_arg, read_arg_count, read_bind, read_bind_count, read_cwd, read_env, read_env_count,
+    read_launch_path, read_root, ENV_CAP,
+}
 import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs, SyncPlan, access_of_flags, FD_CAP }
 import lib.fdobj {
     EventFd, EventMode, Obj, ObjError, ObjTable, SIGINFO_BYTES, TimerArm, TimerFd, TimerSetting,
@@ -74,7 +77,7 @@ import lib.linux {
     write_linux_stat, write_sysinfo, write_uname,
 }
 import lib.guestpath {
-    PathBuf, PathError, PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target,
+    Binds, PathBuf, PathError, PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target,
     host_path,
 }
 import lib.load { plan_with, load_bias, Image }
@@ -195,6 +198,7 @@ var g_stat: Stat
 var g_path: [128]u8
 var g_dest: [128]u8
 var g_root: PathBuf
+var g_binds: Binds
 var g_env_store: [2048]u8
 var g_env_lens: [ENV_CAP]i64
 var g_space: [120]u8
@@ -525,7 +529,7 @@ fn keep_path(path: @PathBuf) -> i64
 
 # Where the guest path lives on the host. Err is ENAMETOOLONG.
 fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
-    match host_path(g_root.view(), guest)
+    match host_path(g_root.view(), @g_binds, guest)
         Ok(p) => Ok(p)
         Err(_) => Err(ENAMETOOLONG)
 
@@ -1600,10 +1604,12 @@ fn host_readlink(n: i64, dest: Span<u8>) -> i64
     if got > PATH_BUF_CAP
         return EFAULT
     stored.len = got
-    let seen: StrView = guest_link_target(g_root.view(), stored.view())
+    let seen: PathBuf = match guest_link_target(g_root.view(), @g_binds, stored.view())
+        Ok(p) => p
+        Err(_) => return ENAMETOOLONG
     let k: i64 = if seen.len < dest.len then seen.len else dest.len
     for i in 0..k
-        dest[i] = seen.get(i)
+        dest[i] = seen.bytes[i]
     k
 
 # A link at `link_va`, relative to `dirfd`, holding `target_va`. A
@@ -1615,7 +1621,8 @@ fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
         return target_n
     if target_n == 0
         return ENOENT
-    let target: PathBuf = match host_link_target(g_root.view(), bytes_view(@g_dest, target_n))
+    let asked: StrView = bytes_view(@g_dest, target_n)
+    let target: PathBuf = match host_link_target(g_root.view(), @g_binds, asked)
         Ok(t) => t
         Err(_) => return ENAMETOOLONG
     let n: i64 = resolve_user(dirfd, link_va)
@@ -7163,6 +7170,20 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_cow_used = plan.cow_map_gpa as *u8
     true
 
+# The setup's binds into g_binds. False when one does not read or fit.
+fn adopt_binds(setup_page: Span<u8>) -> bool
+    let count: i64 = match read_bind_count(setup_page)
+        Ok(n) => n
+        Err(_) => return false
+    for i in 0..count
+        let bind = match read_bind(setup_page, i)
+            Ok(b) => b
+            Err(_) => return false
+        match g_binds.add(bind.guest, bind.host)
+            Ok(_) => pass
+            Err(_) => return false
+    true
+
 fn boot_guest() -> i64
     let mail = match mail_read(span_at(MAIL_GPA, MAIL_LEN))
         Ok(m) => m
@@ -7179,6 +7200,8 @@ fn boot_guest() -> i64
     match g_root.set(root)
         Ok(_) => pass
         Err(_) => return stop()
+    if not adopt_binds(setup_page)
+        return stop()
     let file: Span<u8> = span_at(mail.elf_gpa, mail.elf_len as i64)
     let bias: u64 = match load_bias(file, mail.elf_len, USER_LO)
         Some(b) => b
