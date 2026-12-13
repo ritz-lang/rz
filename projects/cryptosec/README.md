@@ -14,7 +14,7 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
 
 ## Features
 
-- SHA-256, SHA-384, SHA-512 hash functions
+- SHA-384 and SHA-512 hash functions (SHA-256 is `ritzlib.sha256`)
 - BLAKE2b-256 and BLAKE3-256, the block hashes behind the id-keyed hash API
   (id 1 and id 2); BLAKE3 is freestanding for the Harland kernel
 - HMAC-SHA256, HMAC-SHA384
@@ -70,7 +70,7 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for content h
 ## Usage
 
 ```ritz
-import cryptosec.sha256
+import ritzlib.sha256 { Sha256 }
 import cryptosec.hmac
 
 # SHA-256 over a byte slice; the digest is a [32]u8.

@@ -6,8 +6,11 @@
 # 64-byte block, then run each block through 64 rounds of the compression
 # function.
 #
-# `sha256_digest` returns the 32 bytes; `sha256_hex` the 64 lowercase digits
-# that `sha256sum` writes.
+# `Sha256` hashes a message fed in pieces; `sha256_digest` returns the 32
+# bytes of one already in hand, `sha256_hex` the 64 lowercase digits that
+# `sha256sum` writes. Every branch and every table index depends only on
+# the message length and the round number, never on the message bytes, so
+# the time it takes reveals nothing of a secret it hashes.
 
 import ritzlib.ascii { ascii_hex_digit }
 import ritzlib.string { String, string_with_cap }
@@ -86,41 +89,86 @@ fn block(h: @&[8]u32, bytes: [u8])
     h[6] = h[6] +% g
     h[7] = h[7] +% hh
 
+# The initial hash value: the fractional parts of the square roots of the
+# first 8 primes (FIPS 180-4 §5.3.3).
+const H0: [8]u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+const BLOCK_BYTES: i64 = 64
+
+# Where the padding's 64-bit message length starts in the last block.
+const LENGTH_AT: i64 = 56
+
+# A streaming SHA-256: `new`, `update` any number of times, `finish`. Plain
+# data, with no heap behind it, so a caller holding a secret can wipe it.
+pub struct Sha256
+    h: [8]u32
+    # The bytes of a block not yet full.
+    pending: [64]u8
+    pending_len: i64
+    # Every byte fed so far.
+    total: u64
+
+impl Sha256
+    # A hasher with nothing fed yet; its finish is the digest of no bytes.
+    pub fn new() -> Sha256
+        Sha256 { h: H0, pending: [0; 64], pending_len: 0, total: 0 }
+
+    # Feed the next `bytes`. Any split gives the same digest as one call.
+    pub fn update(self: @&Sha256, bytes: [u8])
+        self.total = self.total + (bytes.len as u64)
+        var at: i64 = 0
+        if self.pending_len > 0
+            while at < bytes.len and self.pending_len < BLOCK_BYTES
+                self.pending[self.pending_len] = bytes[at]
+                self.pending_len += 1
+                at += 1
+            if self.pending_len < BLOCK_BYTES
+                return
+            block(@&self.h, @self.pending)
+            self.pending_len = 0
+        while bytes.len - at >= BLOCK_BYTES
+            block(@&self.h, bytes.slice(at, at + BLOCK_BYTES))
+            at += BLOCK_BYTES
+        while at < bytes.len
+            self.pending[self.pending_len] = bytes[at]
+            self.pending_len += 1
+            at += 1
+
+    # The digest of every byte fed so far, most significant byte first. It
+    # pads a copy, so the hasher may be fed more and finished again.
+    pub fn finish(self: @Sha256) -> [32]u8
+        var h: [8]u32 = self.h
+        # The pending bytes, 0x80, zeros, then the message's bit length in
+        # the last 8 bytes. Pending bytes at or past LENGTH_AT need a second
+        # block.
+        var tail: [128]u8 = [0; 128]
+        for i in 0..self.pending_len
+            tail[i] = self.pending[i]
+        tail[self.pending_len] = 0x80
+        var tail_len: i64 = BLOCK_BYTES
+        if self.pending_len >= LENGTH_AT
+            tail_len = 2 * BLOCK_BYTES
+        let bits: u64 = self.total *% 8
+        for j in 0..8
+            tail[tail_len - 1 - j] = ((bits >> ((j * 8) as u32)) & 255) as u8
+        let padded: [u8] = @tail
+        block(@&h, padded.slice(0, BLOCK_BYTES))
+        if tail_len > BLOCK_BYTES
+            block(@&h, padded.slice(BLOCK_BYTES, tail_len))
+        var out: [32]u8 = [0; 32]
+        for i in 0..8
+            out[i * 4] = (h[i] >> 24) as u8
+            out[i * 4 + 1] = (h[i] >> 16) as u8
+            out[i * 4 + 2] = (h[i] >> 8) as u8
+            out[i * 4 + 3] = h[i] as u8
+        out
+
 # SHA-256 of `bytes` as its 32-byte digest, most significant byte first.
 pub fn sha256_digest(bytes: [u8]) -> [32]u8
-    # The initial hash value: the fractional parts of the square roots of the
-    # first 8 primes (FIPS 180-4 §5.3.3).
-    var h: [8]u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
-    let n: i64 = bytes.len
-    var off: i64 = 0
-    while off + 64 <= n
-        block(@&h, bytes[off..off + 64])
-        off = off + 64
-    # The tail: the rest, 0x80, zeros, then the message's bit length in the
-    # last 8 bytes.  A tail of 56 bytes or more needs a second block.
-    var tail_buf: [128]u8 = [0; 128]
-    let tail: [u8] = @tail_buf
-    let rest: i64 = n - off
-    for i in 0..rest
-        tail[i] = bytes[off + i]
-    tail[rest] = 0x80
-    var tlen: i64 = 64
-    if rest >= 56
-        tlen = 128
-    let bits: u64 = (n as u64) * 8
-    for j in 0..8
-        tail[tlen - 1 - j] = ((bits >> ((j * 8) as u32)) & 255) as u8
-    block(@&h, tail[0..64])
-    if tlen == 128
-        block(@&h, tail[64..128])
-    var out: [32]u8 = [0; 32]
-    for i in 0..8
-        out[i * 4] = (h[i] >> 24) as u8
-        out[i * 4 + 1] = (h[i] >> 16) as u8
-        out[i * 4 + 2] = (h[i] >> 8) as u8
-        out[i * 4 + 3] = h[i] as u8
-    out
+    var h: Sha256 = Sha256.new()
+    h.update(bytes)
+    h.finish()
 
 # SHA-256 of `text`'s UTF-8 bytes, as 64 lowercase hex digits.  This is the
 # form `sha256sum` writes and a manifest records.

@@ -211,7 +211,7 @@ for f in src/*.ritz; do
 done
 [ "$core" -ge 8 ] && echo "ok: freestanding_core ($core modules)" || fail "freestanding check saw only $core core modules"
 # The whole closure, not just direct imports (AGAST #4227): a kernel that links
-# goliath links every module the core reaches, e.g. blob_id -> cryptosec.sha256
+# goliath links every module the core reaches, e.g. blob_id -> ritzlib.sha256
 # -> ritzlib.strview -> ritzlib.memory -> ritzlib.str. Once #4119 made the
 # ritzlib core freestanding, none of those paths may reach ritzlib.sys, or the
 # kernel links syscall wrappers it never calls.
@@ -229,7 +229,7 @@ elif [ -z "${seen[ritzlib.strview]+x}" ] || [ -z "${seen[ritzlib.memory]+x}" ]; 
 else
     echo "ok: freestanding_closure (${#seen[@]} modules, no ritzlib.sys)"
 fi
-# cryptosec's SHA-256 (BlobIds) is part of that core
-grep -qE '^import ritzlib\.sys\b' ../cryptosec/lib/sha256.ritz && fail "cryptosec/lib/sha256.ritz imports ritzlib.sys"
+# ritzlib's SHA-256 (BlobIds) is part of that core
+grep -qE '^import ritzlib\.sys\b' ../ritz/ritzlib/sha256.ritz && fail "ritzlib/sha256.ritz imports ritzlib.sys"
 
 [ $fails -eq 0 ] || { echo "$fails goliath CLI check(s) failed"; exit 1; }

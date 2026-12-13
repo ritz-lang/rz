@@ -109,7 +109,7 @@ This allows any project to import from any other:
 ```ritz
 import ritzlib.sys           # From ritz/ritzlib/
 import squeeze.gzip          # From squeeze/src/
-import cryptosec.sha256      # From cryptosec/src/
+import cryptosec.sha512      # From cryptosec/lib/
 import valet.http            # From valet/src/
 ```
 

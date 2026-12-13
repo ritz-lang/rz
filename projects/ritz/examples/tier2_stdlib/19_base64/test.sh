@@ -40,4 +40,22 @@ got=$(printf 'hello world\n' | ./base64 -w 4)
 usage_error "base64: invalid number 'abc'" ./base64 -w abc
 usage_error "base64: too many arguments (at most 1): unexpected 'b'" ./base64 a b
 
-echo "ok - 8 base64 scenarios"
+# --- decode, including wrapped input ---
+got=$(printf 'aGVs\nbG8g\nd29y\nbGQK\n' | ./base64 -d)
+[[ "$got" == 'hello world' ]] || fail "decode wrapped: got '$got'"
+
+# --- invalid input is an error, not silent garbage ---
+rc=0; err=$(printf 'aGV*bG8K' | ./base64 -d 2>&1 >/dev/null) || rc=$?
+[[ $rc -eq 1 ]] || fail "decode invalid: expected exit 1, got $rc"
+[[ "$err" == "base64: invalid input: invalid base64 byte 42 at offset 3" ]] || fail "decode invalid: stderr '$err'"
+
+# --- a long input round-trips and wraps like coreutils' base64 ---
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+head -c 100003 /dev/urandom > "$tmp/in"
+./base64 "$tmp/in" > "$tmp/ours"
+if command -v base64 >/dev/null && [[ "$(command -v base64)" != "$PWD/base64" ]]; then
+  command base64 "$tmp/in" | cmp -s - "$tmp/ours" || fail "100003 bytes: output differs from coreutils"
+fi
+./base64 -d "$tmp/ours" | cmp -s - "$tmp/in" || fail "100003 bytes: decode does not round-trip"
+
+echo "ok - 11 base64 scenarios"

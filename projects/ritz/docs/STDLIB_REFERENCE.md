@@ -472,8 +472,10 @@ fn main() -> i32
 CRC-32 (IEEE 802.3) and CRC-32C (Castagnoli), the two reflected 32-bit
 checksums gzip, zip and pack indexes write. Each is a streaming hasher
 (`new`, `update`, `finish`) and a one-shot function; `combine` folds the CRCs
-of two runs into the CRC of their concatenation. The tables are slice by
-eight, and nothing here imports a hosted module.
+of two runs into the CRC of their concatenation. A CRC-32 run of 64 bytes or
+more folds 16 bytes per carry-less multiply (PCLMULQDQ) when the CPU has it;
+the rest, and CRC-32C, use slice-by-eight tables. Nothing here imports a
+hosted module.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -502,14 +504,23 @@ fn main() -> i32
 
 **Module**: `ritzlib.sha256`
 
-SHA-256 (FIPS 180-4), the digest a content manifest, a build cache key or an
-interface signature is checked against. `sha256_digest` returns the 32 bytes;
-`sha256_hex` the 64 lowercase digits `sha256sum` writes.
+SHA-256 (FIPS 180-4), the digest a content manifest, a build cache key, an
+interface signature, a TLS transcript or an HMAC is checked against: the
+workspace's one SHA-256. `Sha256` hashes a message fed in pieces;
+`sha256_digest` returns the 32 bytes of one in hand, `sha256_hex` the 64
+lowercase digits `sha256sum` writes. No branch or table index depends on the
+message bytes, and `Sha256` is plain data a caller can wipe.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `sha256_digest` | `fn(bytes: [u8]) -> [32]u8` | The digest, most significant byte first |
 | `sha256_hex` | `fn(text: StrView) -> String` | The digest of the text's bytes as 64 hex digits |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Sha256.new()` | `fn() -> Sha256` | A hasher with nothing fed |
+| `h.update(...)` | `fn(self: @&Sha256, bytes: [u8])` | Feed the next bytes; any split gives the same digest |
+| `h.finish()` | `fn(self: @Sha256) -> [32]u8` | The digest so far; pads a copy, so `h` may be fed more |
 
 ```ritz
 import ritzlib.sha256
@@ -517,7 +528,11 @@ import ritzlib.string { String }
 
 fn main() -> i32
     let hex: String = sha256_hex("abc")
-    if hex.eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    var h: Sha256 = Sha256.new()
+    h.update("ab".as_bytes())
+    h.update("c".as_bytes())
+    let digest: [32]u8 = h.finish()
+    if hex.eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") and digest[0] == 0xba
         return 0
     1
 ```

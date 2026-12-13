@@ -65,7 +65,7 @@ elided where it is not the point.
 ```ritz
 # object/id: what a repository calls an object, and the hash that names it.
 import cryptosec.sha1 { Sha1 }
-import cryptosec.sha256 { Sha256 }
+import ritzlib.sha256 { Sha256 }
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.result { Result }

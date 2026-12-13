@@ -44,7 +44,6 @@ Squeeze is a pure Ritz implementation with no C dependencies, targeting both cor
 
 ```ritz
 import lib.gzip
-import lib.crc32
 
 # One-shot gzip compression
 var out_len: i64 = 0
@@ -67,15 +66,9 @@ deflate(&deflater, input, input_len, output, &output_len)
 deflate_finish(&deflater)
 ```
 
-```ritz
-import lib.crc32
-
-# Incremental CRC-32 checksum
-var state: u32 = crc32_init()
-state = crc32_update(state, chunk1, len1)
-state = crc32_update(state, chunk2, len2)
-let checksum: u32 = crc32_final(state)
-```
+CRC-32 is ritzlib's (`ritzlib.crc32`: `crc32(bytes)`, or `Crc32.new()`,
+`.update(bytes)`, `.finish()` to stream), which folds long runs with
+PCLMULQDQ.
 
 ## Dependencies
 

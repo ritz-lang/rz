@@ -12,247 +12,92 @@
 #   base64 -d file.b64        # decode base64 file
 #   echo "hello" | base64     # encode from stdin
 
-# ============================================================================
-# Standard library imports
-# ============================================================================
-
-import ritzlib.sys
-import ritzlib.io
-import ritzlib.str
-import ritzlib.gvec
-import ritzlib.option
-import ritzlib.result
-import ritzlib.strview
-import ritzlib.span
 import ritzlib.argspec
-import ritzlib.fmt
+import ritzlib.base64 { Alphabet, base64_decode_lenient, base64_encode_into }
+import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_open, fd_stdin, fd_stdout, O_RDONLY }
+import ritzlib.gvec { Vec }
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys
 
-# ============================================================================
-# Base64 alphabet
-# ============================================================================
+# Input is encoded a whole number of 3-byte groups at a time, so no '=' lands
+# before the last chunk.
+const IN_CHUNK: i64 = 3 * 1024
+const OUT_CHUNK: i64 = 4 * 1024
 
-# ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
-fn b64_encode_char(val: i32) -> u8
-    if val < 26
-        return (val + 65) as u8   # A-Z
-    if val < 52
-        return (val - 26 + 97) as u8  # a-z
-    if val < 62
-        return (val - 52 + '0') as u8  # 0-9
-    if val == '>'
-        return 43  # +
-    return 47      # /
+# Why base64 stopped.
+enum Failure
+    Io(Errno)
+    BadInput(String)            # what the decoder said of the text
 
-fn b64_decode_char(c: u8) -> i32
-    # Returns 0-63 for valid chars, -1 for padding, -2 for invalid/whitespace
-    if c >= 'A' and c <= 'Z'   # A-Z
-        return (c - 65) as i32
-    if c >= 'a' and c <= 'z'  # a-z
-        return (c - 97 + 26) as i32
-    if c >= '0' and c <= '9'   # 0-9
-        return (c - 48 + 52) as i32
-    if c == '+'  # +
-        return 62
-    if c == '/'  # /
-        return 63
-    if c == '='  # =
-        return -1  # padding
-    # Whitespace and other chars
-    return -2
+# Write `encoded` to `out`, a newline after every `wrap_at` characters
+# (0: never); `col` carries the current line's length across calls.
+fn write_wrapped(out: @Fd, encoded: [u8], wrap_at: i64, col: @&i64) -> Result<(), Errno>
+    if wrap_at <= 0
+        return out.write_all(encoded)
+    var at: i64 = 0
+    while at < encoded.len
+        let room: i64 = wrap_at - *col
+        var take: i64 = encoded.len - at
+        if take > room
+            take = room
+        out.write_all(encoded.slice(at, at + take))?
+        at += take
+        *col = *col + take
+        if *col == wrap_at
+            out.write_all("\n".as_bytes())?
+            *col = 0
+    Ok(())
 
-# ============================================================================
-# Encoding
-# ============================================================================
-
-fn encode_fd(f: @Fd, wrap_at: i32) -> i32
-    var buf: [4096]u8
-    var outbuf: [8192]u8
-    var out_len: i64 = 0
-    var col: i32 = 0
-
-    # Leftover bytes from previous read
-    var leftover: [2]u8
-    var leftover_count: i32 = 0
-
+# `input` as padded standard base64 on stdout, ending in a newline unless the
+# input was empty.
+fn encode(input: @Fd, wrap_at: i64) -> Result<(), Errno>
+    let out: Fd = fd_stdout()
+    var buf: [IN_CHUNK]u8 = [0; 3072]
+    var text: [OUT_CHUNK]u8 = [0; 4096]
+    var col: i64 = 0
+    var any: bool = false
     loop
-        let n: i64 = match f.read(Span<u8> { ptr: @buf[0], len: 4096 })
-            Ok(k) => k
-            Err(_) => -1
-        if n < 0
-            return 1
+        let n: i64 = input.read_full(@buf)?
         if n == 0
             break
-
-        var i: i64 = 0
-
-        # First, handle any leftover bytes from previous chunk
-        if leftover_count > 0
-            # Fill up to 3 bytes
-            while leftover_count < 3 and i < n
-                leftover[leftover_count] = buf[i]
-                leftover_count += 1
-                i += 1
-
-            if leftover_count == 3
-                # Encode the 3 bytes
-                let b0: i32 = leftover[0] as i32
-                let b1: i32 = leftover[1] as i32
-                let b2: i32 = leftover[2] as i32
-
-                outbuf[out_len] = b64_encode_char(b0 / 4)
-                out_len += 1
-                outbuf[out_len] = b64_encode_char(((b0 % 4) * 16) + (b1 / 16))
-                out_len += 1
-                outbuf[out_len] = b64_encode_char(((b1 % 16) * 4) + (b2 / 64))
-                out_len += 1
-                outbuf[out_len] = b64_encode_char(b2 % 64)
-                out_len += 1
-
-                col += 4
-                if wrap_at > 0 and col >= wrap_at
-                    outbuf[out_len] = 10
-                    out_len += 1
-                    col = 0
-
-                leftover_count = 0
-
-        # Process remaining bytes in groups of 3
-        while i + 2 < n
-            let b0: i32 = buf[i] as i32
-            let b1: i32 = buf[i + 1] as i32
-            let b2: i32 = buf[i + 2] as i32
-
-            outbuf[out_len] = b64_encode_char(b0 / 4)
-            out_len += 1
-            outbuf[out_len] = b64_encode_char(((b0 % 4) * 16) + (b1 / 16))
-            out_len += 1
-            outbuf[out_len] = b64_encode_char(((b1 % 16) * 4) + (b2 / 64))
-            out_len += 1
-            outbuf[out_len] = b64_encode_char(b2 % 64)
-            out_len += 1
-
-            col += 4
-            if wrap_at > 0 and col >= wrap_at
-                outbuf[out_len] = 10
-                out_len += 1
-                col = 0
-
-            i += 3
-
-            # Flush if buffer getting full
-            if out_len >= 8000
-                fd_stdout().write_all(Span<u8> { ptr: @outbuf[0], len: out_len })
-                out_len = 0
-
-        # Save leftover bytes
-        leftover_count = 0
-        while i < n
-            leftover[leftover_count] = buf[i]
-            leftover_count += 1
-            i += 1
-
-    # Handle final leftover bytes with padding
-    if leftover_count == 1
-        let b0: i32 = leftover[0] as i32
-        outbuf[out_len] = b64_encode_char(b0 / 4)
-        out_len += 1
-        outbuf[out_len] = b64_encode_char((b0 % 4) * 16)
-        out_len += 1
-        outbuf[out_len] = 61  # =
-        out_len += 1
-        outbuf[out_len] = 61  # =
-        out_len += 1
-    else if leftover_count == 2
-        let b0: i32 = leftover[0] as i32
-        let b1: i32 = leftover[1] as i32
-        outbuf[out_len] = b64_encode_char(b0 / 4)
-        out_len += 1
-        outbuf[out_len] = b64_encode_char(((b0 % 4) * 16) + (b1 / 16))
-        out_len += 1
-        outbuf[out_len] = b64_encode_char((b1 % 16) * 4)
-        out_len += 1
-        outbuf[out_len] = 61  # =
-        out_len += 1
-
-    # Final newline
-    if out_len > 0
-        outbuf[out_len] = 10
-        out_len += 1
-        fd_stdout().write_all(Span<u8> { ptr: @outbuf[0], len: out_len })
-
-    return 0
-
-# ============================================================================
-# Decoding
-# ============================================================================
-
-fn decode_fd(f: @Fd) -> i32
-    var buf: [4096]u8
-    var outbuf: [4096]u8
-    var out_len: i64 = 0
-
-    # Accumulate 4 base64 chars
-    var accum: [4]i32
-    var accum_count: i32 = 0
-
-    loop
-        let n: i64 = match f.read(Span<u8> { ptr: @buf[0], len: 4096 })
+        any = true
+        let data: [u8] = @buf
+        let written: i64 = match base64_encode_into(@text, data.slice(0, n), Alphabet.Standard)
             Ok(k) => k
-            Err(_) => -1
-        if n < 0
-            return 1
-        if n == 0
+            Err(_) => unreachable("a 3072-byte chunk encodes to 4096 characters")
+        let encoded: [u8] = @text
+        write_wrapped(@out, encoded.slice(0, written), wrap_at, @&col)?
+        if n < IN_CHUNK
             break
+    if any and (wrap_at <= 0 or col > 0)
+        out.write_all("\n".as_bytes())?
+    Ok(())
 
-        var i: i64 = 0
-        while i < n
-            let c: u8 = buf[i]
-            let val: i32 = b64_decode_char(c)
+# `input`'s base64 text, line breaks and all, decoded to stdout.
+fn decode(input: @Fd) -> Result<(), Failure>
+    var text: String = string_new()
+    match input.read_to_end(@&text)
+        Ok(_) => pass
+        Err(e) => return Err(Failure.Io(e))
+    let bytes: Vec<u8> = match base64_decode_lenient(text.as_view(), Alphabet.Standard)
+        Ok(v) => v
+        Err(e) => return Err(Failure.BadInput(e.describe()))
+    match fd_stdout().write_all(span_from_vec<u8>(@bytes))
+        Ok(_) => Ok(())
+        Err(e) => Err(Failure.Io(e))
 
-            if val == -2
-                # Skip whitespace
-                i += 1
-                continue
-
-            accum[accum_count] = val
-            accum_count += 1
-
-            if accum_count == 4
-                # Decode 4 chars to 3 bytes (or less with padding)
-                let v0: i32 = accum[0]
-                let v1: i32 = accum[1]
-                let v2: i32 = accum[2]
-                let v3: i32 = accum[3]
-
-                # First byte always present
-                outbuf[out_len] = ((v0 * 4) + (v1 / 16)) as u8
-                out_len += 1
-
-                # Second byte if v2 is not padding
-                if v2 != -1
-                    outbuf[out_len] = (((v1 % 16) * 16) + (v2 / 4)) as u8
-                    out_len += 1
-
-                # Third byte if v3 is not padding
-                if v3 != -1
-                    outbuf[out_len] = (((v2 % 4) * 64) + v3) as u8
-                    out_len += 1
-
-                accum_count = 0
-
-                # Flush if buffer getting full
-                if out_len >= 4000
-                    fd_stdout().write_all(Span<u8> { ptr: @outbuf[0], len: out_len })
-                    out_len = 0
-
-            i += 1
-
-    # Flush remaining
-    if out_len > 0
-        fd_stdout().write_all(Span<u8> { ptr: @outbuf[0], len: out_len })
-
-    return 0
+# Print why base64 stopped; the exit status, 1.
+fn report(f: @Failure) -> i32
+    match f
+        Io(e) => eprint("base64: {e.message()}\n")
+        BadInput(why) => eprint("base64: invalid input: {why.as_view()}\n")
+    1
 
 # ============================================================================
 # Main
@@ -287,18 +132,23 @@ fn base64(p: @ParsedArgs, wrap_at: i64) -> i32
             eprint("base64: cannot open file\n")
             return 1
 
-    # Encode or decode
-    var result: i32 = 0
+    var result: Result<(), Failure> = Ok(())
     if p.switch("decode")
-        result = decode_fd(@input)
+        result = decode(@input)
     else
-        result = encode_fd(@input, wrap_at as i32)
+        match encode(@input, wrap_at)
+            Ok(_) => pass
+            Err(e) => result = Err(Failure.Io(e))
 
     # Close file if we opened one (never stdin)
     if input.raw() != STDIN
-        input.close()
+        match input.close()
+            Ok(_) => pass
+            Err(_) => pass
 
-    result
+    match result
+        Ok(_) => 0
+        Err(f) => report(@f)
 
 # -w defaults to 76, so parsed_int only fails on a value that isn't a whole
 # number ("-w abc"), which is a usage error rather than a silent 0 (no wrap).

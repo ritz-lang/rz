@@ -13,8 +13,6 @@ squeeze/
 │   ├── adler32_simd.ritz   # SIMD-accelerated Adler-32
 │   ├── bits.ritz           # Bit stream reader/writer
 │   ├── bytes.ritz          # Byte manipulation utilities
-│   ├── crc32.ritz          # CRC-32 checksum
-│   ├── crc32_simd.ritz     # SIMD-accelerated CRC32 (PCLMULQDQ)
 │   ├── deflate.ritz        # Deflate compression (RFC 1951)
 │   ├── deflate_simd.ritz   # SIMD-accelerated deflate
 │   ├── deflate_stream.ritz # Streaming fixed-Huffman core behind GzipWriter/ZlibWriter
@@ -29,8 +27,6 @@ squeeze/
 │   ├── test_adler32.ritz
 │   ├── test_adler32_simd.ritz
 │   ├── test_bits.ritz
-│   ├── test_crc32.ritz
-│   ├── test_crc32_simd.ritz
 │   ├── test_crossval.ritz  # Cross-validation against system gzip/zlib
 │   ├── test_deflate.ritz
 │   ├── test_deflate_stream_chain.ritz   # Match-path hash inserts head the hashed slot
@@ -230,12 +226,15 @@ When implementing algorithms, cross-reference with:
 
 ### CRC-32
 
+squeeze has no CRC-32 of its own: it uses `ritzlib.crc32` (`Crc32`,
+`crc32`), whose tests are `projects/ritz/ritzlib/tests/test_crc32.ritz`.
+
 ```
 Polynomial: 0xEDB88320 (reflected form of 0x04C11DB7)
 Initial value: 0xFFFFFFFF
 Final XOR: 0xFFFFFFFF
 
-Table-driven for speed (256-entry lookup table)
+Slice by 8 (eight 256-entry tables)
 SIMD: PCLMULQDQ folding + Barrett reduction
 ```
 
@@ -307,7 +306,7 @@ let final = gzip_writer_finish(@writer, @out[0], 65536)
 
 `build.py` has a `-g/--debug` flag documented as "Keep intermediate files
 (.ll, .o) in build/ for debugging". There is no `ritz/ritz` script — the form
-`python3 ritz/ritz build -g lib/crc32` documented here previously exits 2.
+`python3 ritz/ritz build -g lib/adler32` documented here previously exits 2.
 
 **`-g` does not currently produce artifacts for squeeze.** Both of these exit 0
 and print `📁 Debug artifacts kept in build/`, yet
@@ -327,8 +326,7 @@ So the message is a lie and `-g` is not a usable route to inspectable IR for a
 
 ```bash
 cd projects/ritz
-RITZ_PATH=$PWD python3 ritz0/ritz0.py ../squeeze/lib/crc32.ritz -o /tmp/crc32.ll
-# exit 0: "Compiled ../squeeze/lib/crc32.ritz -> /tmp/crc32.ll" (15 KB of IR)
+RITZ_PATH=$PWD python3 ritz0/ritz0.py ../squeeze/lib/adler32.ritz -o /tmp/adler32.ll
 ```
 
 ### Compare with Reference
@@ -340,10 +338,9 @@ gzip -c test.txt > test.txt.gz
 xxd test.txt.gz | tail -1       # CRC32 sits in the gzip trailer
 ```
 
-Then check squeeze's own value against it. The expected constant is already
-asserted in `test/test_crc32.ritz`:
-`crc32("123456789") == 0xCBF43926`. Run `./rz test squeeze` from the monorepo
-root to evaluate it.
+Then check ritzlib's value against it. The expected constant is already
+asserted in `projects/ritz/ritzlib/tests/test_crc32.ritz`:
+`crc32("123456789".as_bytes()) == 0xCBF43926`.
 
 ### GDB Debugging
 
