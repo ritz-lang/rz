@@ -423,9 +423,23 @@ it from the tree it already has. It serves two consumers:
 
 A text field holds a **pre-edit** span: text that is composed but not yet
 committed, drawn underlined at the caret. It gets a protocol with prismd for
-the candidate window's anchor rect. Until the IME milestone, fields take
-committed text only, but the field's state machine has the pre-edit slot from
-day one so adding IME does not change the widget's API.
+the candidate window's anchor rect. The pre-edit lives in the runtime, not
+the app: `text_field`'s API is unchanged, and the app sees only committed
+text through its edit message.
+
+An input method (`iris.ui.compose`) turns key presses into `Composed`
+steps, which `Ui.compose` applies to the focused field: `Pass(key)` is an
+ordinary press, `Preedit(text)` replaces the pre-edit, `Commit(text)` inserts
+at the caret (within `.max_len`) and `Cancel` drops it. Focus leaving the
+field drops its pre-edit. `Ui.candidate_anchor()` is the pre-edit's box in
+physical surface pixels, which the runner sends to prismd as
+`set_text_anchor` whenever it changes, and clears when composing ends.
+
+The first method is the compose key (Right Alt in Prism, `Key.Compose`):
+Compose and two keys make one character, by RFC 1345's mnemonics. A letter
+and `*` is Greek (`l*` λ, `*s` ς), a letter and `=` Cyrillic (`m=` м), and an
+accent before or after a Latin letter puts it on (`'e` é, `u"` ü). Backspace
+takes a key back; Escape or any other named key cancels.
 
 ## 8. The widget set for the first consumers
 

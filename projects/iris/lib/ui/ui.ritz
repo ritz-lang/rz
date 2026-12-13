@@ -8,7 +8,10 @@
 # against the frame into the app's messages; focus, the pressed button and
 # the hovered node live here, kept from frame to frame by each node's
 # identity, its key path. The elements are the accessibility tree: a test
-# finds nodes by role and name and drives them as a user would.
+# finds nodes by role and name and drives them as a user would. An input
+# method's steps (iris.ui.compose) reach the focused field through
+# `compose`: its pre-edit is held here and drawn underlined at the caret
+# until committed, and `candidate_anchor` says where a candidate window goes.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_with_cap }
@@ -17,6 +20,7 @@ import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
 import iris.core.diff { reconcile }
@@ -29,8 +33,10 @@ import iris.core.raster { GlyphMask, GlyphSource, paint_into }
 import iris.core.style { Style }
 import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
 import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
+import iris.ui.preedit { Preedit }
 import iris.ui.node { EditHandler, ImagePlacement, KeyHandler, Node, Role, Truncate, Widget }
 
 # A line box is this many times its type size tall.
@@ -114,6 +120,7 @@ pub struct Ui<M, G>
     root: Option<NodeId>        # None before the first frame
     focus: Option<u64>
     pressed: Option<u64>
+    preedit: Option<Preedit>    # the focused field's, while an input method composes
     paint: PaintList
     pending: Damage             # changed since the last `render`
     whole: bool                 # the next frame repaints everything
@@ -136,6 +143,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             root: None,
             focus: None,
             pressed: None,
+            preedit: None,
             paint: PaintList.new(),
             pending: Damage.none(),
             whole: true
@@ -172,6 +180,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.root = Some(next_root)
         self.elide()
         self.settle_focus()
+        self.drop_stale_preedit()
         self.repaint()
 
     # Each element's index in the frame on show, by its identity.
@@ -255,6 +264,7 @@ impl<M, G: GlyphSource> Ui<M, G>
                 self.pressed = Some(el.id)
                 if el.focusable
                     self.focus = Some(el.id)
+                    self.drop_stale_preedit()
             None => self.pressed = None
         self.repaint()
 
@@ -307,6 +317,62 @@ impl<M, G: GlyphSource> Ui<M, G>
                 if self.elements.len() == 0
                     return None
                 self.bubble(0, key)
+
+    # ---- input methods -------------------------------------------------------
+
+    # One step of an input method: a key it passed is pressed (`key`), a
+    # pre-edit replaces the focused field's, a commit inserts its text at
+    # the caret and sends what the field's text would become, and a cancel
+    # drops the pre-edit. With no text field focused a pre-edit is ignored
+    # and a commit is pressed as its characters' keys, so an app that edits
+    # its own page gets them through `on_key`. Returns the message it made,
+    # if any: for a commit pressed as several keys, the last key's.
+    pub fn compose(self: @&Ui<M, G>, step: Composed) -> Option<M>
+        match step
+            Pass(key) => self.key(key)
+            Preedit(text) =>
+                self.set_preedit(text)
+                None
+            Commit(text) =>
+                self.clear_preedit()
+                match self.focused_index()
+                    Some(f) =>
+                        match self.elements[f].edit
+                            Some(slot) =>
+                                let next: String = self.inserted(f, text.as_view())?
+                                return Some((self.editors[slot].handle)(next))
+                            None => pass
+                    None => pass
+                self.press_each(text.as_view())
+            Cancel =>
+                self.clear_preedit()
+                None
+
+    # Presses the key of each character of `text`; the last message made.
+    fn press_each(self: @&Ui<M, G>, text: StrView) -> Option<M>
+        var last: Option<M> = None
+        let bytes: [u8] = text.as_bytes()
+        var i: i64 = 0
+        while i < bytes.len
+            let unit: Utf8Unit = utf8_unit_at(bytes, i)
+            i += unit.len
+            match self.key(Key.Char(unit.cp))
+                Some(msg) => last = Some(msg)
+                None => pass
+        last
+
+    # The focused field's pre-edit, or None while nothing composes.
+    pub fn preedit(self: @Ui<M, G>) -> Option<StrView>
+        match self.preedit
+            Some(p) => Some(p.text())
+            None => None
+
+    # Where a candidate window is anchored, in physical surface pixels: the
+    # pre-edit's line box from the caret, as wide as the pre-edit (a caret's
+    # width while it is empty). None while nothing composes.
+    pub fn candidate_anchor(self: @Ui<M, G>) -> Option<PixelRect>
+        let r: Rect = self.preedit_box()?
+        Some(PixelRect.covering(@r, self.scale))
 
     # ---- the accessibility tree ----------------------------------------------
 
@@ -588,6 +654,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         if current >= 0
             to = ((current + step) % n + n) % n
         self.focus = Some(self.elements[stops[to]].id)
+        self.drop_stale_preedit()
         self.repaint()
 
     # The message of the first `on_key` handler that wants `key`, asking node
@@ -659,15 +726,66 @@ impl<M, G: GlyphSource> Ui<M, G>
             Char(c) =>
                 if c < 0x20 or c == 0x7F
                     return None
-                var next: String = String.from(now)
-                let _ok: bool = next.push_char(c)
-                match el.limit
-                    Some(most) =>
-                        if next.len() > most
-                            return None
-                    None => pass
-                Some(next)
+                var typed: String = String.new()
+                let _ok: bool = typed.push_char(c)
+                self.inserted(f, typed.as_view())
             _ => None
+
+    # Field `f`'s text with `text` added at the caret, or None when it is
+    # not a field or would go past its limit.
+    fn inserted(self: @Ui<M, G>, f: i64, text: StrView) -> Option<String>
+        let el: @Element<M> = @self.elements[f]
+        let _slot: i64 = el.edit?
+        var next: String = String.from(el.content.as_view())
+        let _ok: bool = next.push_str(text)
+        match el.limit
+            Some(most) =>
+                if next.len() > most
+                    return None
+            None => pass
+        Some(next)
+
+    # Makes `text` the focused field's pre-edit, if a field has focus.
+    fn set_preedit(self: @&Ui<M, G>, text: String)
+        let f: i64 = match self.focused_index()
+            Some(i) => i
+            None => return
+        if self.elements[f].edit.is_none()
+            return
+        let role: TypeRole = self.elements[f].type_role
+        let ink: f32 = self.text_size(text.as_view(), role).width
+        let caret: f32 = self.text_size(CARET, role).width
+        self.preedit = Some(Preedit.new(self.elements[f].id, text, ink, caret))
+        self.repaint()
+
+    fn clear_preedit(self: @&Ui<M, G>)
+        if self.preedit.is_none()
+            return
+        self.preedit = None
+        self.repaint()
+
+    # Drops a pre-edit whose field no longer has focus.
+    fn drop_stale_preedit(self: @&Ui<M, G>)
+        let field: u64 = match self.preedit
+            Some(p) => p.field
+            None => return
+        match self.focused_index()
+            Some(f) =>
+                if self.elements[f].id == field
+                    return
+            None => pass
+        self.preedit = None
+
+    # The focused field's pre-edit box, in logical pixels: from the caret,
+    # one line high, as wide as its text. None while nothing composes.
+    fn preedit_box(self: @Ui<M, G>) -> Option<Rect>
+        let p: @Preedit = match self.preedit
+            Some(at) => @at
+            None => return None
+        let f: i64 = self.focused_index()?
+        let el: @Element<M> = @self.elements[f]
+        let placed: Rect = self.tree.rect(el.layout)?
+        Some(p.box_in(placed.inset(@el.pad), el.ink, self.theme.line_height(el.type_role)))
 
     # Rebuilds the paint list from the frame and the input state and adds
     # what changed to the damage.
@@ -724,10 +842,18 @@ impl<M, G: GlyphSource> Ui<M, G>
                 let hint: String = String.from(el.hint.as_view())
                 list.push(key, inner, PaintOp.Text(hint, Tone.Muted, el.type_role))
         if el.edit.is_some() and self.is_focus(el.id)
-            let at: Rect = Rect {
-                x: inner.x + el.ink, y: inner.y, width: inner.width, height: inner.height
-            }
-            list.push(key, at, PaintOp.Text(String.from(CARET), Tone.Accent, el.type_role))
+            self.paint_caret(list, key, inner, el)
+
+    # The focused field `el`'s pre-edit, if it has one, and its caret after
+    # it, in its text box `inner`.
+    fn paint_caret(self: @Ui<M, G>, list: @&PaintList, key: PaintKey, inner: Rect,
+                   el: @Element<M>)
+        let line: f32 = self.theme.line_height(el.type_role)
+        let x: f32 = match self.preedit
+            Some(p) => p.paint(list, key, inner, el.ink, line, el.type_role)
+            None => inner.x + el.ink
+        let at: Rect = Rect { x: x, y: inner.y, width: inner.width, height: inner.height }
+        list.push(key, at, PaintOp.Text(String.from(CARET), Tone.Accent, el.type_role))
 
 # `shown`'s pixels at its dest, measured from the top-left of `box`, its
 # node's box, and cut to it.

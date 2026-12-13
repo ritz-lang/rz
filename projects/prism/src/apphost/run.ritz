@@ -3,9 +3,11 @@
 #
 # `Host` owns an `App`, its `Ui` and one display surface, and turns what the
 # display sends into what the app sees: a Configure into a layout at that
-# size, a key into a message, a Close into the acknowledgement and then
-# `on_close`. App code sees none of the protocol. `Host.handle` is one event
-# and is what a test drives; `run` is the loop around it.
+# size, a key into a message through the compose key, a Close into the
+# acknowledgement and then `on_close`. Where a field composes text goes to
+# the display as the candidate window's anchor whenever it moves. App code
+# sees none of the protocol. `Host.handle` is one event and is what a test
+# drives; `run` is the loop around it.
 #
 # Close (D4): the host answers `ack_close` at once, before the app's code
 # runs, so the ack proves only that the process is alive and reading. Then
@@ -22,9 +24,11 @@ import ritzlib.time { Duration, duration_ms }
 
 import apphost.surface { Area, copy_into, draw, logical_size }
 import imaging.image { Image }
+import iris.core.pixels { PixelRect }
 import iris.core.raster { GlyphSource }
 import iris.core.theme { Theme }
 import iris.ui.app { App, Effect, Request }
+import iris.ui.compose { ComposeKey }
 import iris.ui.key { Key }
 import iris.ui.size { WindowSizes, window_sizes }
 import iris.ui.ui { Ui }
@@ -57,6 +61,7 @@ pub struct Host<A, M, D, G>
     app: A
     display: D
     ui: Ui<M, G>
+    method: ComposeKey          # the input method keys pass through
     theme: Theme
     images: Vec<Image>          # what the app's image nodes index
     pixels: Vec<u8>             # the frame, tight rows of premultiplied RGBA
@@ -64,6 +69,7 @@ pub struct Host<A, M, D, G>
     height: i64
     scale: u32
     dirty: bool                 # a frame is waiting for a buffer
+    anchor: Option<Rect>        # the candidate anchor the display last heard
 
 impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
     # `app` on the surface `display` holds, laid out at its current size.
@@ -78,13 +84,15 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
             app: app,
             display: display,
             ui: ui,
+            method: ComposeKey.new(),
             theme: theme,
             images: vec_new<Image>(),
             pixels: vec_zeroed<u8>(width * height * TIGHT_BYTES_PER_PIXEL),
             width: width,
             height: height,
             scale: 1,
-            dirty: true
+            dirty: true,
+            anchor: None
         }
 
     # The display, as the app's turns have left it.
@@ -182,16 +190,20 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
         self.dirty = true
         self.display.ack_configure(c.serial)
 
-    # A key press: the message it makes, if any, goes to the app.
+    # A key press: the message it makes, if any, goes to the app. A key the
+    # compose key keeps changes only the pre-edit on show.
     fn key(self: @&Host<A, M, D, G>, input: KeyInput) -> HostStep
         if not input.pressed
             return HostStep.Continue
         let key: Key = match iris_key(input.code, input.mods)
             Some(k) => k
             None => return HostStep.Continue
-        match self.ui.key(key)
+        match self.ui.compose(self.method.feed(key))
             Some(msg) => self.send(msg)
-            None => HostStep.Continue
+            None =>
+                if not self.ui.damage().is_empty()
+                    self.dirty = true
+                HostStep.Continue
 
     # The compositor asks the app to close: acknowledge, then ask the app.
     fn close(self: @&Host<A, M, D, G>) -> HostStep
@@ -220,6 +232,23 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
         if request.action().eq(CANCEL_CLOSE)
             self.display.ack_close()
 
+    # Tells the display where the focused field composes text, if that
+    # moved since it last heard.
+    fn sync_anchor(self: @&Host<A, M, D, G>)
+        let now: Option<Rect> = match self.ui.candidate_anchor()
+            Some(p) => Some(surface_rect(@p))
+            None => None
+        let same: bool = match now
+            Some(r) =>
+                match self.anchor
+                    Some(was) => r.eq(was)
+                    None => false
+            None => self.anchor.is_none()
+        if same
+            return
+        self.anchor = now
+        self.display.set_text_anchor(now)
+
     fn finish(self: @&Host<A, M, D, G>) -> HostStep
         self.display.destroy_surface()
         HostStep.Exit
@@ -227,6 +256,7 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
     # Draws the frame into an idle buffer and commits it. It stays waiting
     # while the display has no buffer; a display that is gone ends the app.
     pub fn present(self: @&Host<A, M, D, G>) -> HostStep
+        self.sync_anchor()
         if not self.dirty
             return HostStep.Continue
         let buffer: Buffer = match self.display.acquire()
@@ -251,6 +281,10 @@ impl<A: App<M>, M, D: DisplayPort, G: GlyphSource> Host<A, M, D, G>
                 match e
                     DisplayError.Busy | DisplayError.NoBuffer => HostStep.Continue
                     DisplayError.NoDisplay | DisplayError.Closed => HostStep.Exit
+
+# `p`, a span of the surface's physical pixels, as the protocol's rect.
+fn surface_rect(p: @PixelRect) -> Rect
+    Rect.new(p.x0 as i32, p.y0 as i32, p.width() as u32, p.height() as u32)
 
 # The size hint the window manager is sent for `sizes`.
 fn hints_from(sizes: WindowSizes) -> SizeHints
