@@ -1,7 +1,8 @@
 # wire: authd's requests and replies as bytes on its channel.
 #
 # A message is a version byte, a kind byte and the kind's fields. Integers
-# are big-endian; a text is a u16 length and its bytes, at most MAX_TEXT.
+# are big-endian; a text is a u16 length and its bytes, at most MAX_TEXT. An
+# optional text is a text, empty for None.
 # The reader checks every length against what is left before reading it,
 # refuses a message with bytes left over, and its decoded texts are views
 # into the message, which must outlive them.
@@ -35,6 +36,7 @@ enum RequestKind: u8
     Passwd = 5
     PublicKey = 6
     Recover = 7
+    SeatLogin = 8
 
 # A reply's kind byte.
 enum ReplyKind: u8
@@ -49,6 +51,7 @@ enum ReplyKind: u8
     Refused = 9
     PublicKey = 10
     NoAccount = 11
+    NeedPhrase = 12
 
 # What authd is asked. Texts view the message they were read from.
 pub enum Request
@@ -59,6 +62,7 @@ pub enum Request
     Passwd(StrView, StrView, StrView)           # name, old password, new password
     PublicKey(StrView)                          # name
     Recover(StrView, StrView, StrView)          # name, recovery code, new password
+    SeatLogin(StrView, StrView, Option<StrView>)    # name, password, the phrase to choose
 
 # Why authd refused a request it understood. Store, hash, entropy and job
 # failures are authd's own trouble and reach a client as Unavailable.
@@ -71,6 +75,7 @@ pub enum Refusal: u8
     Unavailable = 6
     NotPermitted = 7
     BadRecoveryCode = 8         # mistyped: a group does not check, or the length is wrong
+    BadPhrase = 9               # empty, too long, or with a control byte
 
 impl Refusal
     # The refusal in words, for the user who asked.
@@ -84,6 +89,7 @@ impl Refusal
             Unavailable => "authd could not complete the request"
             NotPermitted => "only an administrator may do that"
             BadRecoveryCode => "the recovery code is mistyped"
+            BadPhrase => "not a valid personal phrase"
 
 # authd's answer. Texts view the message they were read from, or the store
 # they were encoded from.
@@ -99,6 +105,7 @@ pub enum Reply
     Refused(Refusal)
     PublicKey(X25519PublicKey)
     NoAccount                   # no account has that name
+    NeedPhrase                  # a seat login of an account with no phrase: choose one
 
 # Why a message did not decode.
 pub enum WireError
@@ -154,6 +161,7 @@ impl Request
                 w.put_text(account.name)?
                 w.put_text(account.display)?
                 w.put_text(account.password)?
+                w.put_optional_text(account.phrase)?
                 w.put_u32(account.bundle.bits)
             Passwd(name, old, new) =>
                 w.header(RequestKind.Passwd as u8)
@@ -168,6 +176,11 @@ impl Request
                 w.put_text(name)?
                 w.put_text(code)?
                 w.put_text(new)?
+            SeatLogin(name, password, phrase) =>
+                w.header(RequestKind.SeatLogin as u8)
+                w.put_text(name)?
+                w.put_text(password)?
+                w.put_optional_text(phrase)?
         Ok(w.out)
 
 # The request in `message`; its texts view `message`.
@@ -195,6 +208,10 @@ pub fn decode_request(message: [u8]) -> Result<Request, WireError>
             let name: StrView = r.read_text()?
             let code: StrView = r.read_text()?
             Request.Recover(name, code, r.read_text()?)
+        SeatLogin =>
+            let name: StrView = r.read_text()?
+            let password: StrView = r.read_text()?
+            Request.SeatLogin(name, password, r.read_optional_text()?)
     r.finish()?
     Ok(request)
 
@@ -209,11 +226,14 @@ fn decode_add_user(r: @&Reader) -> Result<Request, WireError>
     let name: StrView = r.read_text()?
     let display: StrView = r.read_text()?
     let password: StrView = r.read_text()?
+    let phrase: Option<StrView> = r.read_optional_text()?
     let bits: u32 = r.read_u32()?
     let bundle: Bundle = match Bundle.from_bits(bits)
         Some(b) => b
         None => return Err(WireError.BadBundle(bits))
-    let account = NewAccount { name: name, display: display, password: password, bundle: bundle }
+    let account = NewAccount {
+        name: name, display: display, password: password, phrase: phrase, bundle: bundle,
+    }
     Ok(Request.AddUser(admin, account))
 
 impl Reply
@@ -249,6 +269,7 @@ impl Reply
                 let bytes: [KEY_LEN]u8 = key.to_bytes()
                 w.out.push_span(@bytes)
             NoAccount => w.header(ReplyKind.NoAccount as u8)
+            NeedPhrase => w.header(ReplyKind.NeedPhrase as u8)
         Ok(w.out)
 
 # The reply in `message`; its texts view `message`.
@@ -284,6 +305,7 @@ pub fn decode_reply(message: [u8]) -> Result<Reply, WireError>
             view.copy_from(field)
             Reply.PublicKey(X25519PublicKey.from_bytes(bytes))
         NoAccount => Reply.NoAccount
+        NeedPhrase => Reply.NeedPhrase
     r.finish()?
     Ok(reply)
 
@@ -319,6 +341,9 @@ impl Writer
         self.put_u16(t.len as u16)
         self.out.push_view(t)
         Ok(())
+
+    fn put_optional_text(self: @&Writer, t: Option<StrView>) -> Result<(), WireError>
+        self.put_text(t.unwrap_or(""))
 
 # Reads fields off the front of a message, each checked against what is left.
 struct Reader
@@ -364,6 +389,12 @@ impl Reader
             return Err(WireError.TooLong)
         let b: [u8] = self.take(len)?
         Ok(strview_from_bytes(b))
+
+    fn read_optional_text(self: @&Reader) -> Result<Option<StrView>, WireError>
+        let t: StrView = self.read_text()?
+        if t.is_empty()
+            return Ok(None)
+        Ok(Some(t))
 
     fn finish(self: @Reader) -> Result<(), WireError>
         if self.left() != 0

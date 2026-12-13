@@ -1,0 +1,361 @@
+# test/test_phrase.ritz - the personal anti-spoofing phrase: chosen at the
+# seat's first login, kept in the store and handed to the seat with the
+# session. test_sec_authd.ritz holds that no client reads it back.
+
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.account { Bundle, MAX_PHRASE_LEN, NameError, check_phrase }
+import lib.authd { Added, AuthError, Authd, JobId, NewAccount }
+import lib.client { auth_client }
+import lib.local { LocalChannel, local_channel }
+import lib.seat { NewSession, SeatError, SeatMessage, decode_seat }
+import lib.store { AccountStore }
+import lib.wire { Refusal, Reply, Request, decode_reply, decode_request }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+const PHRASE: StrView = "purple elephant at noon"
+
+# A service whose administrator added `aaron`, who has never logged in.
+fn with_aaron(dir: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    authd
+
+# `name`'s phrase as the store saved in `dir` holds it, empty for none.
+[[test_helper]]
+fn saved_phrase(dir: @TempDir, name: StrView) -> String
+    match AccountStore.open(dir.path())
+        Ok(store) =>
+            match store.find(name)
+                Some(a) => string_from(a.phrase().unwrap_or(""))
+                None =>
+                    assert false, "the account is saved"
+                    string_new()
+        Err(_) =>
+            assert false, "the store reopens"
+            string_new()
+
+# The phrase the last session started was handed, empty for none.
+fn handed_over(authd: @&Authd<FakeHost>) -> String
+    match authd.host().last_phrase
+        Some(p) => string_from(p.as_view())
+        None => string_new()
+
+[[test_helper]]
+fn refusal_of(r: Result<JobId, AuthError>) -> AuthError
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            AuthError.Rejected
+        Err(e) => e
+
+# The byte a refused phrase names.
+[[test_helper]]
+fn bad_byte_of(r: Result<(), NameError>) -> u8
+    match r
+        Err(e) =>
+            match e
+                BadByte(b) => b
+                _ =>
+                    assert false, "a bad byte"
+                    0
+        Ok(_) =>
+            assert false, "expected a refusal"
+            0
+
+[[test]]
+fn test_check_phrase_takes_one_printable_line() -> i32
+    assert check_phrase(PHRASE).is_ok(), "words and spaces"
+    match check_phrase("")
+        Err(e) =>
+            match e
+                Empty => pass
+                _ =>
+                    assert false, "an empty phrase is no phrase"
+        Ok(_) =>
+            assert false, "empty"
+    assert bad_byte_of(check_phrase("two\tfields")) == 9, "a tab would split the store's line"
+    let bell: [5]u8 = [0x62, 0x65, 0x6c, 0x6c, 0x07]
+    assert bad_byte_of(check_phrase(strview_from_bytes(@bell))) == 7, "a control byte"
+    assert bad_byte_of(check_phrase("del\x7f")) == 0x7f, "DEL"
+    var longest: [64]u8 = [0x61; 64]
+    assert MAX_PHRASE_LEN == 64, "the limit"
+    assert check_phrase(strview_from_bytes(@longest)).is_ok(), "the longest phrase"
+    var past: [65]u8 = [0x61; 65]
+    match check_phrase(strview_from_bytes(@past))
+        Err(e) =>
+            match e
+                TooLong => pass
+                _ =>
+                    assert false, "one byte past"
+        Ok(_) =>
+            assert false, "too long"
+    0
+
+[[test]]
+fn test_seat_login_asks_for_a_phrase_first_and_starts_nothing() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    match refusal_of(authd.seat_login("aaron", "hunter2", None))
+        NeedPhrase => pass
+        _ =>
+            assert false, "a first login with no phrase asks for one"
+    assert authd.host().last_session.is_none(), "no session started"
+    assert saved_phrase(@dir, "aaron").is_empty(), "nothing saved"
+    0
+
+[[test]]
+fn test_seat_login_sets_saves_and_hands_over_the_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    match authd.seat_login("aaron", "hunter2", Some(PHRASE))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first login with a phrase succeeds"
+    assert saved_phrase(@dir, "aaron").eq(PHRASE), "the phrase is saved"
+    assert handed_over(@&authd).eq(PHRASE), "the session's start sees it"
+    match authd.seat_login("aaron", "hunter2", None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a later login needs no phrase"
+    assert handed_over(@&authd).eq(PHRASE), "the same phrase"
+    0
+
+[[test]]
+fn test_seat_login_never_replaces_a_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    authd.seat_login("aaron", "hunter2", Some(PHRASE)).unwrap()
+    match authd.seat_login("aaron", "hunter2", Some("a phrase a spoofer chose"))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the login itself succeeds"
+    assert saved_phrase(@dir, "aaron").eq(PHRASE), "the first phrase stays"
+    assert handed_over(@&authd).eq(PHRASE), "and is the one handed over"
+    0
+
+[[test]]
+fn test_seat_login_refuses_a_bad_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    match refusal_of(authd.seat_login("aaron", "hunter2", Some("line\nbreak")))
+        BadPhrase(e) =>
+            match e
+                BadByte(b) =>
+                    assert b == 10, "a newline"
+                _ =>
+                    assert false, "BadByte"
+        _ =>
+            assert false, "BadPhrase"
+    assert authd.host().last_session.is_none(), "no session started"
+    assert saved_phrase(@dir, "aaron").is_empty(), "nothing saved"
+    0
+
+[[test]]
+fn test_seat_login_checks_the_password_before_the_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    match refusal_of(authd.seat_login("aaron", "wrong", None))
+        Rejected => pass
+        _ =>
+            assert false, "a wrong password is Rejected, not asked for a phrase"
+    match refusal_of(authd.seat_login("aaron", "wrong", Some(PHRASE)))
+        Rejected => pass
+        _ =>
+            assert false, "Rejected"
+    assert saved_phrase(@dir, "aaron").is_empty(), "a wrong password sets nothing"
+    match refusal_of(authd.seat_login("nobody", "hunter2", None))
+        Rejected => pass
+        _ =>
+            assert false, "an unknown name is Rejected"
+    0
+
+[[test]]
+fn test_console_login_needs_no_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    match authd.login("aaron", "hunter2")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the text console has no trusted prompt to show one"
+    assert authd.host().last_phrase.is_none(), "the session starts with none"
+    0
+
+[[test]]
+fn test_wire_seat_login_and_need_phrase_round_trip() -> i32
+    let bytes: Vec<u8> = Request.SeatLogin("aaron", "pw", Some(PHRASE)).encode().unwrap()
+    match decode_request(span_from_vec(@bytes))
+        Ok(r) =>
+            match r
+                SeatLogin(name, password, phrase) =>
+                    assert name.eq("aaron") and password.eq("pw"), "texts"
+                    assert phrase.unwrap_or("").eq(PHRASE), "the phrase"
+                _ =>
+                    assert false, "a SeatLogin"
+        Err(_) =>
+            assert false, "SeatLogin decodes"
+    let bare: Vec<u8> = Request.SeatLogin("aaron", "pw", None).encode().unwrap()
+    match decode_request(span_from_vec(@bare))
+        Ok(r) =>
+            match r
+                SeatLogin(_, _, phrase) =>
+                    assert phrase.is_none(), "no phrase is None again"
+                _ =>
+                    assert false, "a SeatLogin"
+        Err(_) =>
+            assert false, "SeatLogin decodes"
+    let need: Vec<u8> = Reply.NeedPhrase.encode().unwrap()
+    match decode_reply(span_from_vec(@need))
+        Ok(r) =>
+            match r
+                NeedPhrase => pass
+                _ =>
+                    assert false, "a NeedPhrase"
+        Err(_) =>
+            assert false, "NeedPhrase decodes"
+    let bad: Vec<u8> = Reply.Refused(Refusal.BadPhrase).encode().unwrap()
+    match decode_reply(span_from_vec(@bad))
+        Ok(r) =>
+            match r
+                Refused(why) =>
+                    assert why == Refusal.BadPhrase, "BadPhrase"
+                _ =>
+                    assert false, "a Refused"
+        Err(_) =>
+            assert false, "Refused decodes"
+    0
+
+[[test]]
+fn test_client_seat_login_through_the_wire() -> i32
+    let dir = TempDir.new().unwrap()
+    let authd = with_aaron(@dir)
+    var client = auth_client<LocalChannel<FakeHost>>(local_channel<FakeHost>(authd))
+    match client.seat_login("aaron", "hunter2", None)
+        Err(e) =>
+            match e
+                NeedPhrase => pass
+                _ =>
+                    assert false, "NeedPhrase"
+        Ok(_) =>
+            assert false, "no phrase yet"
+    match client.seat_login("aaron", "hunter2", Some("tab\there"))
+        Err(e) =>
+            match e
+                Refused(why) =>
+                    assert why == Refusal.BadPhrase, "BadPhrase"
+                _ =>
+                    assert false, "Refused"
+        Ok(_) =>
+            assert false, "a bad phrase"
+    match client.seat_login("aaron", "hunter2", Some(PHRASE))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the login with a phrase"
+    0
+
+[[test]]
+fn test_seat_session_started_carries_the_phrase() -> i32
+    let sent = NewSession { job: 5, session: 77, job_handle: 1, line: 2, phrase: Some(PHRASE) }
+    var buf: [128]u8 = [0; 128]
+    let all: [u8] = @buf
+    let n: i64 = SeatMessage.SessionStarted(sent).encode(all).unwrap()
+    match decode_seat(all[0..n])
+        Ok(m) =>
+            match m
+                SessionStarted(s) =>
+                    assert s.job == 5 and s.session == 77, "the fixed fields"
+                    assert s.phrase.unwrap_or("").eq(PHRASE), "the phrase"
+                _ =>
+                    assert false, "SessionStarted"
+        Err(_) =>
+            assert false, "it decodes"
+    let none = NewSession { job: 5, session: 77, job_handle: 1, line: 2, phrase: None }
+    let m: i64 = SeatMessage.SessionStarted(none).encode(all).unwrap()
+    assert m == 30, "the fixed fields and a zero length"
+    match decode_seat(all[0..m])
+        Ok(back) =>
+            match back
+                SessionStarted(s) =>
+                    assert s.phrase.is_none(), "no phrase is None again"
+                _ =>
+                    assert false, "SessionStarted"
+        Err(_) =>
+            assert false, "it decodes"
+    0
+
+[[test]]
+fn test_seat_refuses_a_phrase_it_could_not_show() -> i32
+    var buf: [128]u8 = [0; 128]
+    let all: [u8] = @buf
+    let too_long: [65]u8 = [0x61; 65]
+    let long = NewSession { job: 5, session: 77, job_handle: 1, line: 2,
+                            phrase: Some(strview_from_bytes(@too_long)) }
+    match SeatMessage.SessionStarted(long).encode(all)
+        Err(e) =>
+            assert e == SeatError.BadPhrase, "past MAX_PHRASE_LEN"
+        Ok(_) =>
+            assert false, "too long"
+    let empty = NewSession { job: 5, session: 77, job_handle: 1, line: 2, phrase: Some("") }
+    match SeatMessage.SessionStarted(empty).encode(all)
+        Err(e) =>
+            assert e == SeatError.BadPhrase, "an empty phrase is no phrase"
+        Ok(_) =>
+            assert false, "Some of nothing"
+    let ok = NewSession { job: 5, session: 77, job_handle: 1, line: 2, phrase: Some("abc") }
+    let n: i64 = SeatMessage.SessionStarted(ok).encode(all).unwrap()
+    all[n - 1] = 0x1b
+    match decode_seat(all[0..n])
+        Err(e) =>
+            assert e == SeatError.BadPhrase, "an escape byte"
+        Ok(_) =>
+            assert false, "a control byte in a phrase"
+    all[n - 1] = 0x63
+    all[29] = 4
+    match decode_seat(all[0..n])
+        Err(e) =>
+            assert e == SeatError.BadLength, "a length past the frame"
+        Ok(_) =>
+            assert false, "a phrase length past the end"
+    0
+
+[[test]]
+fn test_add_user_may_choose_the_phrase_up_front() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let kiosk = NewAccount { name: "kiosk", display: "", password: "pw", phrase: Some(PHRASE),
+                             bundle: Bundle.none() }
+    match authd.add_user(as_admin(), kiosk)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an account with its phrase is added"
+    assert saved_phrase(@dir, "kiosk").eq(PHRASE), "saved with it"
+    match authd.seat_login("kiosk", "pw", None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "its first login at the seat needs no phrase"
+    assert handed_over(@&authd).eq(PHRASE), "and hands that one over"
+    0
+
+[[test]]
+fn test_add_user_refuses_a_bad_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let bad = NewAccount { name: "kiosk", display: "", password: "pw", phrase: Some("esc\x1b"),
+                           bundle: Bundle.none() }
+    let added: Result<Added, AuthError> = authd.add_user(as_admin(), bad)
+    match added
+        Err(e) =>
+            match e
+                BadPhrase(_) => pass
+                _ =>
+                    assert false, "BadPhrase"
+        Ok(_) =>
+            assert false, "a phrase with an escape byte"
+    assert authd.store().find("kiosk").is_none(), "nothing added"
+    0

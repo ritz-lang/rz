@@ -1,18 +1,27 @@
 # test/test_sec_authd.ritz - the recovery code and the key requests against
-# a caller with no account: authd's channel before any login.
+# a caller with no account: authd's channel before any login; and the
+# personal phrase, which a client may choose once and never read back.
 
 import ritzlib.fs.temp { TempDir }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.span { span_from_vec }
 
-import lib.authd { Authd, AuthError, REJECT_DELAY_MS }
+import lib.account { Bundle }
+import lib.store { AccountStore }
+
+import lib.authd { Authd, AuthError, JobId, REJECT_DELAY_MS }
 import lib.serve { serve }
 import lib.throttle { MAX_FAILURES }
 import lib.wire { MAX_TEXT, Refusal, Request, decode_reply }
 
 import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+# An account line a forged phrase would add: an administrator, below
+# aaron's, with a hash and keys of its own choosing.
+const FORGED: StrView = "x\nmallory\t1001\t/home/mallory\tpower,clock\t$argon2id$\t\t\t\t\t"
 
 # The recovery code adduser printed for `name`.
 [[test_helper]]
@@ -112,4 +121,60 @@ fn test_serve_survives_a_recovery_code_of_any_shape() -> i32
                     assert false, "a Refused"
         Err(_) =>
             assert false, "serve's reply decodes"
+    0
+
+# A user at the seat, logging in the first time, types a "phrase" that ends
+# its account's line in the store and starts an administrator's.
+[[test]]
+fn test_seat_login_refuses_a_phrase_that_forges_a_store_line() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    match authd.seat_login("aaron", "hunter2", Some(FORGED))
+        Ok(_) =>
+            assert false, "a phrase with a newline is refused"
+        Err(e) =>
+            match e
+                BadPhrase(_) => pass
+                _ =>
+                    assert false, "refused as a bad phrase"
+    match AccountStore.open(dir.path())
+        Ok(store) =>
+            assert store.len() == 2, "the operator and aaron, no one else"
+            assert store.find("mallory").is_none(), "no forged account"
+            match store.find("aaron")
+                Some(a) =>
+                    assert a.phrase().is_none(), "aaron still has no phrase"
+                    assert a.bundle.eq(Bundle.none()), "and no grant"
+                None =>
+                    assert false, "aaron is saved"
+        Err(_) =>
+            assert false, "the store still opens"
+    0
+
+# A client on the login channel, with the password, asks every request an
+# account answers: none of the replies carries the phrase, which only the
+# seat is given.
+[[test]]
+fn test_serve_refuses_to_answer_with_the_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let choose = Request.SeatLogin("aaron", "hunter2", Some("purple elephant"))
+    let first: Vec<u8> = choose.encode().unwrap()
+    let logged: Vec<u8> = serve(@&authd, span_from_vec(@first))
+    assert not logged.as_view().contains("elephant"), "not in the login's reply"
+    let job: JobId = authd.login("aaron", "hunter2").unwrap()
+    let asks: [6]Request = [
+        Request.OwnerOf(job),
+        Request.Verify("aaron", "hunter2"),
+        Request.Login("aaron", "hunter2"),
+        Request.SeatLogin("aaron", "hunter2", None),
+        Request.PublicKey("aaron"),
+        Request.Passwd("aaron", "hunter2", "hunter3"),
+    ]
+    for ask in asks
+        let bytes: Vec<u8> = ask.encode().unwrap()
+        let reply: Vec<u8> = serve(@&authd, span_from_vec(@bytes))
+        assert not reply.as_view().contains("elephant"), "no reply holds the phrase"
     0

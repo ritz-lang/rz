@@ -7,7 +7,7 @@ NAMESPACE that reaches `/etc/authd/`.
 
 | Module | What it is |
 |---|---|
-| `lib/account.ritz` | an account: name, stable id, display name, home, login bundle, password hash, keys |
+| `lib/account.ritz` | an account: name, stable id, display name, home, login bundle, password hash, keys, personal phrase |
 | `lib/password.ritz` | Argon2id hashes (cryptosec) and their PHC string form |
 | `lib/keys.ritz` | an account's X25519 key pair and home key, sealed under the password and the recovery code |
 | `lib/store.ritz` | the store: `/etc/authd/accounts`, saved whole by rename, mode 0600 |
@@ -29,6 +29,19 @@ names cannot evict a running lockout. A login creates a job through the
 kernel has jobs (stage U1), `SystemHost` refuses to create one, so a login is
 `Unavailable` and verify, adduser and passwd work.
 
+## The personal phrase
+
+A login at a seat is `SeatLogin`: a login that also needs the account's
+personal phrase, which the seat's trusted prompt shows so its user can
+tell it from a lookalike (`projects/prism/docs/ELEVATION.md` §5). An
+account with none answers `NeedPhrase`, after the password has checked
+out, and starts nothing; the greeter asks for one and sends it with the
+password again, and authd saves it before the session starts. A phrase is
+1 to 64 bytes with no control byte, and once chosen it is not replaced by
+a later `SeatLogin`. authd hands it only to the seat, in the seat line's
+`SessionStarted`; no reply on the login channel carries it. The text
+console's `Login` needs none: it has no trusted prompt to show one.
+
 ## Keys
 
 Each account has an X25519 key pair and its home dataset's master key
@@ -44,7 +57,7 @@ re-encrypted.
 ## Tools
 
 ```
-printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin] [--display NAME] USER
+printf 'new\nadmin\n' | adduser --store DIR [--as ADMIN] [--admin] [--display NAME] [--phrase PHRASE] USER
 printf 'old\nnew\n' | passwd --store DIR USER
 printf 'RECOVERY-CODE\nnew\n' | passwd --store DIR --recover USER
 ```
@@ -54,6 +67,7 @@ account's, then ADMIN's, and prints the new account's recovery code. Only a mach
 `--as`; every later one needs an administrator's name and password, checked
 and throttled as a login is. Both tools serve their one request
 in-process, so an image's first account can be made before it boots.
-`--admin` gives the POWER and CLOCK bundle.
+`--admin` gives the POWER and CLOCK bundle. `--phrase` chooses the
+personal phrase up front, for an image whose first login is scripted.
 
 `./rz test authd` runs every test on the host.

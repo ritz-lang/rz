@@ -8,14 +8,16 @@
 # authd grants prism-session the session's job (GRANT only, so it can hand
 # display connections to the session's processes) and one end of a new
 # line whose other end the session holds, and says SessionStarted with
-# where both landed. When the session's job has ended it says SessionEnded,
-# and the greeter comes back. To unlock a locked session the seat sends
+# where both landed and the account's personal phrase, which the seat's
+# trusted prompt shows and no session is ever told. When the session's
+# job has ended it says SessionEnded, and the greeter comes back. To unlock a locked session the seat sends
 # Unlock with the password typed, and authd answers UnlockAnswer with
 # whether it opens the account whose login made the job.
 #
 # A message is one op byte and little-endian fields. Every op's are fixed
-# but Unlock's, which ends in a password: a length byte and that many
-# bytes. decode checks each frame's exact length before it reads a field.
+# but Unlock's, which ends in a password, and SessionStarted's, which ends
+# in the phrase: a length byte and that many bytes. decode checks each
+# frame's exact length before it reads a field.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
 import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
@@ -23,6 +25,8 @@ import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.account { check_phrase }
 
 # The ipc message type of a request or reply on authd's login channel ('A' 'D').
 pub const MSG_AUTHD: u32 = 0x4144
@@ -59,6 +63,8 @@ pub const MAX_UNLOCK_PASSWORD: i64 = 255
 # The byte after a frame's op and job id: an Unlock's password length,
 # whose bytes follow it, or an UnlockAnswer's verdict.
 const AFTER_JOB: i64 = 9
+# A SessionStarted's phrase length, after its fixed fields.
+const STARTED_PHRASE_LEN: i64 = 29
 
 # A seat message's op byte.
 enum SeatOp: u8
@@ -70,11 +76,12 @@ enum SeatOp: u8
 
 impl SeatOp
     # The length of the frame up to its variable part: the op byte and its
-    # fixed fields. Every op but Unlock has no variable part.
+    # fixed fields. Only Unlock and Started have a variable part.
     fn fixed_len(self: SeatOp) -> i64
         match self
             Hello => 1
-            Started => 29                   # job u64, pid u32, job handle u64, line handle u64
+            # job u64, pid u32, job handle u64, line handle u64, phrase length u8
+            Started => STARTED_PHRASE_LEN + 1
             Ended => AFTER_JOB              # job u64
             Unlock => AFTER_JOB + 1         # job u64, password length u8
             UnlockAnswer => AFTER_JOB + 1   # job u64, verdict u8
@@ -86,6 +93,7 @@ pub struct NewSession
     session: u32        # the session process's pid
     job_handle: u64     # GRANT on the session's job
     line: u64           # the seat's end of the session's line
+    phrase: Option<StrView>     # the account's personal phrase, viewing the frame or the sender's
 
 # A password to check for a locked session.
 pub struct UnlockAsk
@@ -118,6 +126,7 @@ pub enum SeatError
     UnknownOp           # the first byte is no seat operation
     TooLong             # a password over MAX_UNLOCK_PASSWORD
     BadVerdict          # an UnlockAnswer's verdict byte is no verdict
+    BadPhrase           # a phrase over MAX_PHRASE_LEN, or with a control byte
 
 impl SeatError
     # A sentence for a log.
@@ -129,6 +138,7 @@ impl SeatError
             UnknownOp => "no seat message has that operation"
             TooLong => "the password is too long for a seat message"
             BadVerdict => "no unlock verdict has that value"
+            BadPhrase => "the phrase is too long or has a control byte"
 
 impl SeatMessage
     # The message written at the start of `out`: how many bytes.
@@ -144,6 +154,7 @@ impl SeatMessage
                 if ask.password.len > MAX_UNLOCK_PASSWORD
                     return Err(SeatError.TooLong)
                 op.fixed_len() + ask.password.len
+            SessionStarted(s) => op.fixed_len() + sent_phrase(s.phrase)?.len
             _ => op.fixed_len()
         if out.len < need
             return Err(SeatError.BufferTooSmall)
@@ -155,6 +166,10 @@ impl SeatMessage
                 endian_write_u32_le(out, 9, s.session)
                 endian_write_u64_le(out, 13, s.job_handle)
                 endian_write_u64_le(out, 21, s.line)
+                let phrase: StrView = s.phrase.unwrap_or("")
+                out[STARTED_PHRASE_LEN] = phrase.len as u8
+                for i in 0..phrase.len
+                    out[STARTED_PHRASE_LEN + 1 + i] = phrase.get(i)
             SessionEnded(job) => endian_write_u64_le(out, 1, job)
             Unlock(ask) =>
                 endian_write_u64_le(out, 1, ask.job)
@@ -196,8 +211,8 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
         return Err(SeatError.BadLength)
     let variable: i64 = match op
         Unlock => frame[AFTER_JOB] as i64
+        Started => frame[STARTED_PHRASE_LEN] as i64
         Hello => 0
-        Started => 0
         Ended => 0
         UnlockAnswer => 0
     if frame.len != op.fixed_len() + variable
@@ -209,6 +224,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
             session: endian_read_u32_le(frame, 9),
             job_handle: endian_read_u64_le(frame, 13),
             line: endian_read_u64_le(frame, 21),
+            phrase: received_phrase(strview_from_bytes(frame[STARTED_PHRASE_LEN + 1..frame.len]))?,
         }))
         Ended => Ok(SeatMessage.SessionEnded(endian_read_u64_le(frame, 1)))
         Unlock => Ok(SeatMessage.Unlock(UnlockAsk {
@@ -222,3 +238,21 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
                     verdict: v,
                 }))
                 None => Err(SeatError.BadVerdict)
+
+# The bytes a SessionStarted carries for `phrase`: none for None, else a
+# phrase check_phrase allows, which fits its length byte.
+fn sent_phrase(phrase: Option<StrView>) -> Result<StrView, SeatError>
+    match phrase
+        Some(p) =>
+            match check_phrase(p)
+                Ok(_) => Ok(p)
+                Err(_) => Err(SeatError.BadPhrase)
+        None => Ok("")
+
+# The phrase a SessionStarted's `field` holds: None when it is empty.
+fn received_phrase(field: StrView) -> Result<Option<StrView>, SeatError>
+    if field.is_empty()
+        return Ok(None)
+    match check_phrase(field)
+        Ok(_) => Ok(Some(field))
+        Err(_) => Err(SeatError.BadPhrase)

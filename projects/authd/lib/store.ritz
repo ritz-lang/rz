@@ -3,17 +3,20 @@
 # `<dir>/accounts` is a version line, the next id to hand out, and one line
 # per account, its fields separated by tabs:
 #
-#     authd-accounts 2
+#     authd-accounts 3
 #     next-id 1002
 #     <name> <id> <home> <bundle> <password hash> <public key> <keys sealed
 #         by the password> <keys sealed by the recovery code> <display name>
+#         <personal phrase>
 #
-# in lib/password.ritz's and lib/keys.ritz's stored forms. The display name
-# is last, so it may hold spaces. Ids are never reused: the
-# next id is stored, not derived from the accounts that are left. A save
-# writes `accounts.new`, makes it readable by its owner only and renames it
-# over `accounts`, so a crash leaves the old store or the new one, never
-# half of either.
+# in lib/password.ritz's and lib/keys.ritz's stored forms. No field holds a
+# tab, so the display name and the phrase may hold spaces; the phrase is
+# empty until its user chooses one. A version 2 store, whose lines end at
+# the display name, is read with every phrase empty and saved as version 3.
+# Ids are never reused: the next id is stored, not derived from the
+# accounts that are left. A save writes `accounts.new`, makes it readable
+# by its owner only and renames it over `accounts`, so a crash leaves the
+# old store or the new one, never half of either.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { chmod, path_join, read_file, rename, write_file }
@@ -23,22 +26,23 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID }
-import lib.account { check_display_name, check_name, parse_bundle }
+import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID, NameError }
+import lib.account { check_display_name, check_name, check_phrase, parse_bundle }
 import lib.keys { KeyRecord, encode_public_key, parse_public_key, parse_sealed_keys }
 import lib.password { parse_password_hash }
 
 const STORE_FILE: StrView = "accounts"
 const STORE_TEMP: StrView = "accounts.new"
-const VERSION_LINE: StrView = "authd-accounts 2"
+const VERSION_LINE: StrView = "authd-accounts 3"
+const VERSION_2_LINE: StrView = "authd-accounts 2"
 const NEXT_ID_KEY: StrView = "next-id "
 const OWNER_READ_WRITE: i32 = 384        # 0600
 
 # What is wrong with a line of the store.
 pub enum Corruption
-    NoVersion                   # the first line is not VERSION_LINE
+    NoVersion                   # the first line is no version this store reads
     NoNextId                    # the second line is not `next-id N`
-    MissingField                # fewer than nine tab-separated fields
+    MissingField                # fewer tab-separated fields than the version has
     BadName
     BadId                       # not a u32, below FIRST_ACCOUNT_ID, not yet handed out, or repeated
     DuplicateName
@@ -47,6 +51,7 @@ pub enum Corruption
     BadPublicKey
     BadSealedKeys
     BadDisplayName
+    BadPhrase
 
 impl Corruption
     pub fn message(self: Corruption) -> StrView
@@ -62,6 +67,7 @@ impl Corruption
             BadPublicKey => "a bad public key"
             BadSealedKeys => "bad sealed keys"
             BadDisplayName => "a bad display name"
+            BadPhrase => "a bad personal phrase"
 
 # Why the store could not be read or written.
 pub enum StoreError
@@ -158,7 +164,8 @@ impl AccountStore
             format_into(@&out, "{a.name.as_view()}\t{a.id.value}\t{a.home.as_view()}\t")
             format_into(@&out, "{bundle.as_view()}\t{hash.as_view()}\t{public.as_view()}\t")
             format_into(@&out, "{by_password.as_view()}\t{by_recovery.as_view()}\t")
-            format_into(@&out, "{a.display.as_view()}\n")
+            let phrase: StrView = a.phrase().unwrap_or("")
+            format_into(@&out, "{a.display.as_view()}\t{phrase}\n")
         out
 
     # Write the store to its directory, replacing the saved one whole.
@@ -183,6 +190,7 @@ pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreErr
     var rest: StrView = text
     var line_no: i64 = 0
     var have_next_id: bool = false
+    var version: StoreVersion = StoreVersion.Three
     while not rest.is_empty()
         line_no += 1
         let line: StrView = match rest.split_once('\n')
@@ -194,19 +202,34 @@ pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreErr
                 rest = ""
                 last
         if line_no == 1
-            if not line.eq(VERSION_LINE)
-                return Err(StoreError.Corrupt(line_no, Corruption.NoVersion))
+            version = match store_version(line)
+                Some(v) => v
+                None => return Err(StoreError.Corrupt(line_no, Corruption.NoVersion))
         else if line_no == 2
             store.next_id = parse_next_id(line, line_no)?
             have_next_id = true
         else
-            let account = parse_account(line, line_no, @store)?
+            let account = parse_account(line, line_no, version, @store)?
             store.insert(account)
     if line_no == 0
         return Err(StoreError.Corrupt(1, Corruption.NoVersion))
     if not have_next_id
         return Err(StoreError.Corrupt(2, Corruption.NoNextId))
     Ok(store)
+
+# The layouts of an account line the store reads.
+enum StoreVersion
+    Two                         # ends at the display name: no phrase
+    Three                       # the display name, then the phrase
+
+# The version a store's first line names; None for one this store cannot
+# read.
+fn store_version(line: StrView) -> Option<StoreVersion>
+    if line.eq(VERSION_LINE)
+        return Some(StoreVersion.Three)
+    if line.eq(VERSION_2_LINE)
+        return Some(StoreVersion.Two)
+    None
 
 fn parse_next_id(line: StrView, line_no: i64) -> Result<u32, StoreError>
     if not line.starts_with(NEXT_ID_KEY)
@@ -238,7 +261,8 @@ impl Fields
                 Ok(p.before)
             None => Err(StoreError.Corrupt(self.line_no, Corruption.MissingField))
 
-fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Account, StoreError>
+fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
+                 store: @AccountStore) -> Result<Account, StoreError>
     var fields = Fields { rest: line, line_no: line_no }
     let name: StrView = fields.next()?
     let id_text: StrView = fields.next()?
@@ -248,7 +272,13 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
     let public_text: StrView = fields.next()?
     let by_password_text: StrView = fields.next()?
     let by_recovery_text: StrView = fields.next()?
-    let display: StrView = fields.rest
+    var display: StrView = fields.rest
+    var phrase: StrView = ""
+    match version
+        Two => pass
+        Three =>
+            display = fields.next()?
+            phrase = fields.rest
     match check_name(name)
         Ok(_) => pass
         Err(_) => return corrupt(line_no, Corruption.BadName)
@@ -278,6 +308,9 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
     match check_display_name(display)
         Ok(_) => pass
         Err(_) => return corrupt(line_no, Corruption.BadDisplayName)
+    let chosen: Option<String> = match stored_phrase(phrase)
+        Ok(p) => p
+        Err(_) => return corrupt(line_no, Corruption.BadPhrase)
     Ok(Account {
         id: id,
         name: string_from(name),
@@ -286,7 +319,15 @@ fn parse_account(line: StrView, line_no: i64, store: @AccountStore) -> Result<Ac
         bundle: bundle,
         hash: hash,
         keys: KeyRecord { public: public, by_password: by_password, by_recovery: by_recovery },
+        phrase: chosen,
     })
+
+# The phrase a store field holds: None for an empty field.
+fn stored_phrase(field: StrView) -> Result<Option<String>, NameError>
+    if field.is_empty()
+        return Ok(None)
+    check_phrase(field)?
+    Ok(Some(string_from(field)))
 
 # The error for line `line_no` of the store.
 fn corrupt(line_no: i64, what: Corruption) -> Result<Account, StoreError>

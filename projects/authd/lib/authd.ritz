@@ -15,6 +15,12 @@
 # under its password and its recovery code. Only a session a login created
 # gets them back, from unlock, and only with its account's password. A new
 # password, by passwd or by the recovery code, seals the same keys again.
+#
+# A login at a seat (seat_login) also needs the account's personal phrase,
+# which the seat's trusted prompt shows (projects/prism/docs/ELEVATION.md
+# §5). An account that has none chooses it at that login, once: authd keeps
+# it and hands it only to the seat, with the session it starts, never on
+# the login channel.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -28,6 +34,7 @@ import cryptosec.fde_recovery { RECOVERY_SECRET_BYTES, RecoveryCode, RecoveryErr
 import cryptosec.x25519 { X25519PublicKey }
 
 import lib.account { Account, AccountId, Bundle, NameError, check_display_name, check_name }
+import lib.account { check_phrase }
 import lib.account { home_of }
 import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNonces, SealedKeys }
 import lib.keys { UserKeys }
@@ -69,6 +76,7 @@ pub struct NewAccount
     name: StrView
     display: StrView
     password: StrView
+    phrase: Option<StrView>     # the personal phrase; None: its first seat login chooses it
     bundle: Bundle
 
 # An account just added: its id, and the recovery code its user is shown
@@ -87,6 +95,8 @@ pub enum Verdict
 pub enum AuthError
     BadName(NameError)
     BadDisplayName(NameError)
+    BadPhrase(NameError)
+    NeedPhrase                  # the account has no phrase yet: choose one to log in at a seat
     NameTaken
     EmptyPassword
     NotPermitted                # only an administrator adds an account
@@ -107,6 +117,8 @@ impl AuthError
         match self
             BadName(e) => format_into(@&out, "bad account name: {e.describe().as_view()}")
             BadDisplayName(e) => format_into(@&out, "bad display name: {e.describe().as_view()}")
+            BadPhrase(e) => format_into(@&out, "bad personal phrase: {e.describe().as_view()}")
+            NeedPhrase => out.push_str("choose a personal phrase first")
             NameTaken => out.push_str("that name is taken")
             EmptyPassword => out.push_str("the password is empty")
             NotPermitted => out.push_str("only an administrator may do that")
@@ -179,6 +191,27 @@ impl<H: Host> Authd<H>
     # record that its job is the account's.
     pub fn login(self: @&Authd<H>, name: StrView, password: StrView) -> Result<JobId, AuthError>
         let account: AccountId = self.accepted(name, password)?
+        self.start(account)
+
+    # Log `name` in at a seat, as login does, once the account has its
+    # personal phrase. An account with none takes `phrase` as it, saved
+    # before the session starts; with no `phrase` it is NeedPhrase and
+    # nothing starts. An account's phrase, once chosen, is never replaced
+    # here: a `phrase` given then is ignored.
+    pub fn seat_login(self: @&Authd<H>, name: StrView, password: StrView,
+                      phrase: Option<StrView>) -> Result<JobId, AuthError>
+        let account: AccountId = self.accepted(name, password)?
+        let chosen: bool = match self.store.by_id(account)
+            Some(a) => a.phrase.is_some()
+            None => return Err(AuthError.Rejected)
+        if not chosen
+            match phrase
+                Some(p) => self.set_phrase(name, p)?
+                None => return Err(AuthError.NeedPhrase)
+        self.start(account)
+
+    # Start `account`'s session and record that its job is the account's.
+    fn start(self: @&Authd<H>, account: AccountId) -> Result<JobId, AuthError>
         let started: Result<JobId, Errno> = match self.store.by_id(account)
             Some(a) => self.host.start_session(a)
             None => return Err(AuthError.Rejected)
@@ -216,6 +249,9 @@ impl<H: Host> Authd<H>
         match check_display_name(display)
             Ok(_) => pass
             Err(e) => return Err(AuthError.BadDisplayName(e))
+        let phrase: Option<String> = match account.phrase
+            Some(p) => Some(checked_phrase(p)?)
+            None => None
         if self.store.find(name).is_some()
             return Err(AuthError.NameTaken)
         let hash = self.new_hash(account.password)?
@@ -239,6 +275,7 @@ impl<H: Host> Authd<H>
             bundle: account.bundle,
             hash: hash,
             keys: record,
+            phrase: phrase,
         })
         match self.store.save()
             Ok(_) => Ok(Added { id: id, recovery: recovery })
@@ -368,6 +405,21 @@ impl<H: Host> Authd<H>
             Some(a) => Some(string_from(a.name.as_view()))
             None => None
 
+    # Give `name`, which has no phrase, `phrase`, and save the store; on a
+    # failed save the account is left with none.
+    fn set_phrase(self: @&Authd<H>, name: StrView, phrase: StrView) -> Result<(), AuthError>
+        let chosen: String = checked_phrase(phrase)?
+        match self.store.find_mut(name)
+            Some(a) => a.phrase = Some(chosen)
+            None => return Err(AuthError.Rejected)
+        match self.store.save()
+            Ok(_) => Ok(())
+            Err(e) =>
+                match self.store.find_mut(name)
+                    Some(a) => a.phrase = None
+                    None => pass
+                Err(AuthError.Store(e))
+
     # Give `name` a hash of `new` and `keys` sealed under it, and save the
     # store; on a failed save the account keeps its old password.
     fn set_password(self: @&Authd<H>, name: StrView, keys: @UserKeys,
@@ -436,3 +488,9 @@ impl<H: Host> Authd<H>
         match PasswordHash.new(password, salt, @self.params)
             Ok(h) => Ok(h)
             Err(e) => Err(AuthError.Hash(e))
+
+# `phrase`, owned, if check_phrase allows it.
+fn checked_phrase(phrase: StrView) -> Result<String, AuthError>
+    match check_phrase(phrase)
+        Ok(_) => Ok(string_from(phrase))
+        Err(e) => Err(AuthError.BadPhrase(e))

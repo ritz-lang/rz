@@ -18,7 +18,7 @@ import greeter.app {
     GreeterApp, Greeting, IDLE_BACKSTOP_MS, LoginPort, Msg, PortError, SPLASH_BACKSTOP_MS,
     SPLASH_FADE_MS, SPLASH_POLL_MS, greet_start, greet_turn, greeter_theme,
 }
-import greeter.core { Entry, FieldText, Greeter, LoginAnswer, Look, Verdict }
+import greeter.core { Entry, FieldText, Greeter, LoginAnswer, Look, PHRASE_PROMPT, Verdict }
 import greeter.scene { Scene, backdrop_for }
 import imaging.image { Image, Rgba }
 import iris.core.color { Color }
@@ -50,18 +50,23 @@ const ART_EDGE: i64 = 64
 # The one account the stand-in for authd opens.
 const ACCOUNT: StrView = "harland"
 const ACCOUNT_PASSWORD: StrView = "harland"
+# An account that has never logged in, so has no personal phrase yet.
+const NEWCOMER: StrView = "newcomer"
+const NEWCOMER_PHRASE: StrView = "blue door"
 
 # What the greeter asked of authd, in order.
 enum Asked
     LogIn
     Close
 
-# authd, as far as the greeter can tell: harland's password logs harland in
-# and anything else is refused. It can be told to fail its channel.
+# authd, as far as the greeter can tell: harland's password logs harland in,
+# newcomer's asks for a phrase until one comes with it, and anything else is
+# refused. It can be told to fail its channel.
 struct MockLogin
     asked: Vec<Asked>
     names: Vec<String>
     passwords: Vec<String>
+    phrases: Vec<String>
     fail_next: bool
     logged_in: bool
 
@@ -71,6 +76,7 @@ impl MockLogin
             asked: vec_new<Asked>(),
             names: vec_new<String>(),
             passwords: vec_new<String>(),
+            phrases: vec_new<String>(),
             fail_next: false,
             logged_in: false,
         }
@@ -87,17 +93,31 @@ impl MockLogin
         let sent: @String = @*p
         sent.as_view()
 
+    # The phrase the greeter sent in login `i`, empty for none.
+    fn phrase_at(self: @MockLogin, i: i64) -> StrView
+        let p: *String = self.phrases.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
 impl LoginPort for MockLogin
-    fn log_in(self: @&MockLogin, name: StrView, password: StrView) -> Result<LoginAnswer, PortError>
+    fn log_in(self: @&MockLogin, name: StrView, password: StrView,
+              phrase: Option<StrView>) -> Result<LoginAnswer, PortError>
         self.asked.push(Asked.LogIn)
         self.names.push(string_from(name))
         self.passwords.push(string_from(password))
+        self.phrases.push(string_from(phrase.unwrap_or("")))
         if self.fail_next
             self.fail_next = false
             return Err(PortError.Closed)
         if name.eq(ACCOUNT) and password.eq(ACCOUNT_PASSWORD)
             self.logged_in = true
             return Ok(LoginAnswer.LoggedIn)
+        if name.eq(NEWCOMER) and password.eq(NEWCOMER)
+            match phrase
+                Some(_) =>
+                    self.logged_in = true
+                    return Ok(LoginAnswer.LoggedIn)
+                None => return Ok(LoginAnswer.NeedPhrase)
         Ok(LoginAnswer.Rejected)
 
     fn close(self: @&MockLogin) -> Result<(), PortError>
@@ -279,6 +299,45 @@ fn test_greeter_form_login_opens_and_wipes() -> i32
     let _ = form.type_char('p' as u32)
     assert form.answer(LoginAnswer.LoggedIn) == Verdict.Opened, "someone logged in"
     assert form.password().len() == 0, "the password is wiped"
+    0
+
+[[test]]
+fn test_greeter_form_asks_a_newcomer_for_a_phrase_and_keeps_the_password() -> i32
+    var form: Greeter = Greeter.new()
+    for c in "newcomer"
+        let _ = form.type_char(c as u32)
+    let _ = form.enter()
+    for c in "pw"
+        let _ = form.type_char(c as u32)
+    assert form.phrase().is_none(), "no phrase while the password is asked"
+    assert form.answer(LoginAnswer.NeedPhrase) == Verdict.Choosing, "authd wants a phrase"
+    assert form.field().text.eq(PHRASE_PROMPT), "the field asks for one"
+    assert form.field().look == Look.Prompt, "dimmed until typed"
+    assert form.password().eq("pw"), "the password is kept for the second try"
+    assert form.enter() == Entry.Ignored, "an empty phrase is no phrase"
+    for c in "blue door"
+        let _ = form.type_char(c as u32)
+    assert form.field().text.eq("blue door"), "a phrase shows as typed: no secret from its user"
+    assert form.phrase().unwrap_or("").eq("blue door"), "held as typed"
+    assert form.enter() == Entry.Submit, "Enter sends the name, password and phrase"
+    assert form.answer(LoginAnswer.LoggedIn) == Verdict.Opened, "logged in"
+    assert form.password().len() == 0, "the password is wiped"
+    assert form.phrase().is_none(), "and the phrase"
+    0
+
+[[test]]
+fn test_greeter_form_refusal_at_the_phrase_asks_for_a_name_again() -> i32
+    var form: Greeter = Greeter.new()
+    let _ = form.type_char('n' as u32)
+    let _ = form.enter()
+    let _ = form.type_char('p' as u32)
+    let _ = form.answer(LoginAnswer.NeedPhrase)
+    let _ = form.type_char('x' as u32)
+    assert form.answer(LoginAnswer.Unavailable) == Verdict.Denied, "refused"
+    assert form.password().len() == 0, "the kept password is wiped"
+    assert form.phrase().is_none(), "and the phrase"
+    assert form.field().text.eq(UNAVAILABLE), "the field says why"
+    assert form.enter() == Entry.Ignored, "it asks for a name again"
     0
 
 # ---- the scene --------------------------------------------------------------
@@ -502,6 +561,26 @@ fn test_greeter_channel_failure_wipes_the_password_and_ends() -> i32
     assert failed_closed(ui.app().greeting()), "saying why"
     assert ui.app().form().password().len() == 0, "the password is wiped"
     assert ui.app().port().asked.len() == 1, "the channel is not closed again"
+    0
+
+[[test]]
+fn test_greeter_first_login_chooses_a_phrase_then_hands_off() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, NEWCOMER)
+    let _ = ui.type_text(NEWCOMER)
+    assert not ui.press(Key.Enter).closes(), "asked for a phrase, the greeter stays"
+    assert field_says(@ui).eq(PHRASE_PROMPT), "the field asks for one"
+    assert ui.app().port().phrase_at(0).is_empty(), "the first try had none"
+    let _ = ui.type_text(NEWCOMER_PHRASE)
+    assert field_says(@ui).eq(NEWCOMER_PHRASE), "the phrase as typed"
+    assert ui.press(Key.Enter).closes(), "the login with the phrase closes the greeter"
+    assert is_handed_off(ui.app().greeting()), "handed off"
+    assert ui.app().port().asked.len() == 3, "two logins and the release"
+    assert ui.app().port().name_at(1).eq(NEWCOMER), "the same name"
+    assert ui.app().port().password_at(1).eq(NEWCOMER), "the same password"
+    assert ui.app().port().phrase_at(1).eq(NEWCOMER_PHRASE), "and the phrase"
+    assert ui.app().form().password().len() == 0, "the password is wiped"
     0
 
 # ---- on prismd --------------------------------------------------------------

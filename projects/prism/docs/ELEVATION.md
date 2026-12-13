@@ -63,6 +63,12 @@ Prism:
   matches Ctrl+Alt+Del before any key reaches a surface, and so before the
   WM's grab table. `prismd/notice.ritz` draws the "No request is waiting"
   notice, and a cancel is the `SecureClosed` the broker hears.
+- The personal phrase of §5 is authd's (`authd/lib/account.ritz`): the
+  greeter asks for it at an account's first login (authd's `SeatLogin`
+  answers `NeedPhrase` until one is chosen), authd keeps it in its store
+  and hands it to prism-session alone, in the seat line's
+  `SessionStarted`. The unlock prompt shows it. No reply on the login
+  channel carries it, and a session never holds the seat line.
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
 - `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
@@ -395,8 +401,9 @@ Prism:
   registry `elevate` field, policy, the queue, backoff, the lease timer,
   revocation and the audit log.
 - **B5 `sudo`** (#5993): request, wait, seed into the command, exit status.
-- **B6 the personal phrase** (#5994): set at first login, stored by `authd` (after
-  U2 #5951).
+- **B6 the personal phrase** (#5994): set at first login, stored by `authd`,
+  shown by prism-prompt (§1). Elevation's header carries it the same way
+  once B4 builds it.
 
 U6, the session lock, unlocks through B1 and B3 (`broker/lock.ritz`).
 It is not a card here.

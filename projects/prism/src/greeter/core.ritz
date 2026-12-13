@@ -6,12 +6,22 @@
 # password to authd and gives the form authd's answer. The password lives
 # in a `Secret`, wiped at every answer, and the form only ever shows it
 # as one mask per byte.
+#
+# An account's first login asks for one thing more: authd answers that it
+# needs a personal phrase, the one the trusted prompt will show
+# (docs/ELEVATION.md §5), and the field asks for it, keeping the password
+# for the try that sends both. The phrase shows as typed: it is no secret
+# from its user, only from the apps of the session.
 
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import auth.secret { Secret }
 import session.desk { DENIED, NAME_PROMPT, THROTTLED, UNAVAILABLE }
+
+# What the field asks an account with no personal phrase.
+pub const PHRASE_PROMPT: StrView = "choose your personal phrase"
 
 # What the field shows in place of each typed password byte, as many as a
 # secret holds.
@@ -25,17 +35,19 @@ pub enum LoginAnswer
     Rejected        # no such name, or the wrong password
     Throttled       # too many failures: no password was tried
     Unavailable     # authd could not start the session
+    NeedPhrase      # the password opens the account, which has no phrase yet
 
 # What Enter did.
 pub enum Entry
     Ignored         # nothing was typed
     Asked           # a name was taken: the field asks for its password
-    Submit          # the name and password want checking
+    Submit          # the name and password, and any phrase, want checking
 
 # What authd's answer did to the form.
 pub enum Verdict
     Opened          # someone logged in
     Denied          # the field says why, and asks for a name again
+    Choosing        # the field asks for a personal phrase
 
 # How the field's text is drawn.
 pub enum Look
@@ -52,6 +64,7 @@ pub struct FieldText
 enum Ask
     Name
     Password
+    Phrase
 
 # What the empty field says until the first key.
 enum Note
@@ -62,7 +75,8 @@ enum Note
 pub struct Greeter
     asking: Ask
     name: String            # the name typed at the first step
-    typed: Secret           # what the field holds: the name, then the password
+    typed: Secret           # what the field holds: the name, the password, then the phrase
+    password: Secret        # the password, kept while the phrase is asked
     note: Note
     prompt: String          # what the field asks for
 
@@ -73,6 +87,7 @@ impl Greeter
             asking: Ask.Name,
             name: string_new(),
             typed: Secret.new(),
+            password: Secret.new(),
             note: Note.Asking,
             prompt: string_from(NAME_PROMPT)
         }
@@ -97,6 +112,7 @@ impl Greeter
     pub fn enter(self: @&Greeter) -> Entry
         match self.asking
             Password => Entry.Submit
+            Phrase => if self.typed.len() == 0 then Entry.Ignored else Entry.Submit
             Name =>
                 if self.typed.len() == 0
                     return Entry.Ignored
@@ -117,26 +133,59 @@ impl Greeter
     pub fn password(self: @Greeter) -> StrView
         match self.asking
             Password => self.typed.view()
+            Phrase => self.password.view()
             Name => ""
+
+    # The personal phrase typed so far, viewing the form: valid until the
+    # next key or `answer`. None but while the field asks for one.
+    pub fn phrase(self: @Greeter) -> Option<StrView>
+        match self.asking
+            Phrase => Some(self.typed.view())
+            Name => None
+            Password => None
 
     # What the field asks for.
     pub fn prompt(self: @Greeter) -> StrView
         self.prompt.as_view()
 
-    # Takes authd's answer to the typed name and password. A refusal asks
-    # for a name again, saying why in the field. The password is wiped
-    # either way.
+    # Takes authd's answer to the typed name and password. NeedPhrase keeps
+    # the password and asks for a phrase; a refusal asks for a name again,
+    # saying why in the field. Every other answer wipes the password and
+    # the phrase.
     pub fn answer(self: @&Greeter, answer: LoginAnswer) -> Verdict
-        self.typed.wipe()
         let why: StrView = match answer
-            LoggedIn => return Verdict.Opened
+            NeedPhrase => return self.ask_phrase()
+            LoggedIn =>
+                self.forget()
+                return Verdict.Opened
             Rejected => DENIED
             Throttled => THROTTLED
             Unavailable => UNAVAILABLE
+        self.forget()
         self.note = Note.Refused(why)
+        Verdict.Denied
+
+    # Wipe what was typed and the password kept, and ask for a name.
+    fn forget(self: @&Greeter)
+        self.typed.wipe()
+        self.password.wipe()
         self.asking = Ask.Name
         self.prompt = string_from(NAME_PROMPT)
-        Verdict.Denied
+
+    # Keep the typed password and ask for a phrase. Asked again while the
+    # phrase is, the password kept stays and the phrase is typed afresh.
+    fn ask_phrase(self: @&Greeter) -> Verdict
+        match self.asking
+            Password =>
+                for b in self.typed.view()
+                    let _ = self.password.push(b)
+            Phrase => pass
+            Name => pass
+        self.typed.wipe()
+        self.note = Note.Asking
+        self.asking = Ask.Phrase
+        self.prompt = string_from(PHRASE_PROMPT)
+        Verdict.Choosing
 
     # What the field shows: the prompt or the refusal until a key is typed,
     # then the name as typed or one mask per password byte.
@@ -147,4 +196,5 @@ impl Greeter
                 Refused(why) => FieldText { text: why, look: Look.Refusal }
         match self.asking
             Name => FieldText { text: self.typed.view(), look: Look.Typed }
+            Phrase => FieldText { text: self.typed.view(), look: Look.Typed }
             Password => FieldText { text: MASKS.take(self.typed.len()), look: Look.Typed }

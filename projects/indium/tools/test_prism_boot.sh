@@ -296,13 +296,16 @@ python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$
 # The account the split session's greeter logs in: harland, password
 # harland, in an authd store at /etc/authd. authd's host adduser makes it;
 # the gate's build-all step builds that tool. prism_session.py types the
-# same name and password.
+# same name and password. The account comes with its personal phrase, as a
+# scripted image's does: the greeter asks a first login without one for
+# it, and prism_session.py types no phrase.
 LOGIN_NAME=harland
 LOGIN_PASSWORD=harland
+LOGIN_PHRASE="harland was here"
 ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
 [ -x "$ADDUSER" ] || { echo "FAIL: $ADDUSER is not built (the authd package's host tools)"; exit 1; }
 mkdir -p "$WORK/authd"
-printf '%s\n' "$LOGIN_PASSWORD" | "$ADDUSER" --store "$WORK/authd" "$LOGIN_NAME" >/dev/null \
+printf '%s\n' "$LOGIN_PASSWORD" | "$ADDUSER" --store "$WORK/authd" --phrase "$LOGIN_PHRASE" "$LOGIN_NAME" >/dev/null \
     || { echo "FAIL: adduser could not make the $LOGIN_NAME account"; exit 1; }
 # The image every boot packs: the staged /bin and /test, DOOM's map, the
 # splash, the wallpaper and the account store. $1 is the tar to write; the
