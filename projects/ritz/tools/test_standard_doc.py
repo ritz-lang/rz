@@ -22,6 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from case_table import assert_rows
 from standard_report import RULES
 
 pytestmark = pytest.mark.unit
@@ -146,9 +147,11 @@ def test_the_doc_gate_compiles_the_standard():
     assert "docs/STYLE.md" not in docs
 
 
-@pytest.mark.parametrize("old", ["STYLE.md", "docs/STYLE.md"])
-def test_old_paths_are_pointers(old):
-    text = (RITZ / old).read_text()
-    assert "STANDARD.md" in text
-    assert "```ritz" not in text, f"{old} must not carry code: exactly one normative doc"
-    assert len(text.split("\n")) < 40
+def test_old_paths_are_pointers():
+    def check(old):
+        text = (RITZ / old).read_text()
+        assert "STANDARD.md" in text
+        assert "```ritz" not in text, f"{old} must not carry code: exactly one normative doc"
+        assert len(text.split("\n")) < 40
+
+    assert_rows(check, [(old, (old,)) for old in ("STYLE.md", "docs/STYLE.md")])

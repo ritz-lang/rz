@@ -11,7 +11,8 @@
 #   - the frames on screen at 1, 2 and 3 s of the captured audio are the
 #     frames due then, within one frame, and
 #   - every frame went up within 40 ms of the audio the capture played at
-#     that moment,
+#     that moment, but for host stalls: a frame up to 100 ms late, at most
+#     three in a row (vidz_clip.py's SYNC_TOLERANCE_MS and the stall rule),
 #
 # and the serial log must show vidz played to the end, prismd stopped, and
 # the stream never ran dry. VIDZ_BOOTS boots are each checked in full.

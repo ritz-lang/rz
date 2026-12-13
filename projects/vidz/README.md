@@ -56,5 +56,8 @@ reproduces them exactly, the frame number in binary across the top, and a
 captures the output to a wav, and `vidz_clip.py check` requires the frames
 on screen at 1, 2 and 3 s of the captured audio to be the frames due then,
 within one frame, with their expected checksums, and every frame shown
-within 40 ms of the audio the capture played at that moment.
+within 40 ms of the audio the capture played at that moment. A loaded host
+runs QEMU's audio timer late and the play position then jumps 21-64 ms at
+once, so a frame may read up to 100 ms late, at most three in a row; no
+frame may be early.
 `VIDZ_BOOTS=5` boots five times, each checked.

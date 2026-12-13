@@ -48,7 +48,16 @@ SAMPLES_PER_FRAME = RATE // FPS
 
 CHECK_TIMES_S = (1, 2, 3)          # the frames shown at these media times are checked
 FRAME_TOLERANCE = 1                # ...each within this many frames of the expected one
+# A frame is in sync within SYNC_TOLERANCE_MS of its audio. The audio clock is
+# the HD Audio link position, which QEMU's codec advances in 64-frame steps
+# while the host keeps up, but in 1024-frame (21.3 ms) transfers, two or three
+# at once, when a loaded host runs its timer late: a frame then reads late
+# though the player shows it on the first position past its time. Such a frame is a stall, not a drift, while it
+# is at most STALL_LIMIT_MS late and the player is back in sync within
+# STALL_RUN_FRAMES frames. No stall makes a frame early.
 SYNC_TOLERANCE_MS = 40.0
+STALL_LIMIT_MS = 100.0
+STALL_RUN_FRAMES = 3
 
 # T.81 Annex K.3, table K.3: the luminance DC code lengths, codes 0..11.
 DC_CODES = [
@@ -216,6 +225,29 @@ def read_markers(wav_path):
     return [v for (_, v) in struct.iter_unpack("<hh", data)]
 
 
+def sync_failures(skews):
+    """Why the frames shown, (frame, skew_ms) in the order shown with the skew
+    positive when the frame is late, are not in sync with the audio: one line
+    each, none when they are (SYNC_TOLERANCE_MS, with the stall rule)."""
+    failures = []
+    run = []
+    for frame, skew in skews:
+        if skew < -SYNC_TOLERANCE_MS:
+            failures.append(f"frame {frame} shown {skew:+.1f} ms from its audio, "
+                            f"early by more than {SYNC_TOLERANCE_MS:.0f} ms")
+        elif skew > STALL_LIMIT_MS:
+            failures.append(f"frame {frame} shown {skew:+.1f} ms from its audio, "
+                            f"late by more than a stall's {STALL_LIMIT_MS:.0f} ms")
+        if skew > SYNC_TOLERANCE_MS:
+            run.append(frame)
+            if len(run) == STALL_RUN_FRAMES + 1:
+                failures.append(f"frames {run[0]}..{frame} shown late: more than "
+                                f"{STALL_RUN_FRAMES} in a row over {SYNC_TOLERANCE_MS:.0f} ms")
+        else:
+            run = []
+    return failures
+
+
 def check(serial_path, wav_path):
     shows = read_shows(serial_path)
     if not shows:
@@ -235,7 +267,7 @@ def check(serial_path, wav_path):
             return None
         return (markers[at] - 1) * MARK_STEP * 1000.0 / RATE
 
-    worst = 0.0
+    skews = []
     for frame, played, total in shows:
         expected.setdefault(frame, frame_sum(frame))
         if total != expected[frame]:
@@ -246,13 +278,15 @@ def check(serial_path, wav_path):
             print(f"FAIL: frame {frame} shown at played={played}, past the captured audio")
             rc = 1
             continue
-        skew = audio - frame * 1000.0 / FPS
-        worst = max(worst, abs(skew))
-        if abs(skew) > SYNC_TOLERANCE_MS:
-            print(f"FAIL: frame {frame} shown {skew:+.1f} ms from its audio")
-            rc = 1
-    print(f"vidz: {len(shows)} frames shown of {FRAMES}, worst A/V skew {worst:.1f} ms "
-          f"(limit {SYNC_TOLERANCE_MS:.0f})")
+        skews.append((frame, audio - frame * 1000.0 / FPS))
+    for failure in sync_failures(skews):
+        print(f"FAIL: {failure}")
+        rc = 1
+    worst = max((abs(s) for _, s in skews), default=0.0)
+    late = sum(1 for _, s in skews if s > SYNC_TOLERANCE_MS)
+    print(f"vidz: {len(shows)} frames shown of {FRAMES}, worst A/V skew {worst:.1f} ms, "
+          f"{late} late from a stall (limit {SYNC_TOLERANCE_MS:.0f} ms; a stall "
+          f"{STALL_LIMIT_MS:.0f} ms for {STALL_RUN_FRAMES} frames)")
     for t in CHECK_TIMES_S:
         target = t * RATE // MARK_STEP + 1
         at = next((i for i in range(start, len(markers)) if markers[i] >= target), None)
