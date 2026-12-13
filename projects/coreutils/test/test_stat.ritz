@@ -4,7 +4,7 @@
 # The fixtures, under a fresh sandbox: f (5 bytes, mode 0640), e (empty),
 # d (a directory) and l (a symlink to f).
 
-import ritzlib.fs { FileTime, chmod, lstat, mkdir, path_join, read_link, set_times, symlink }
+import ritzlib.fs { FileTime, chmod, lstat, mkdir, path_join, set_times, symlink }
 import ritzlib.fs { write_file }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_new }
@@ -14,13 +14,17 @@ import ritzlib.time { sleep_ms }
 import coreutils.quote { shell_quote }
 import coreutils.stat { mode_string, stat_collect }
 import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput }
-import test.support.gnu { Run, fresh_dir, matches_gnu, ours_bin, run_gnu }
+import test.support.gnu { Run, fresh_dir, matches_gnu, ours_bin, run_gnu, run_ours, same_run }
 
 const FILE_MODE: i32 = 416                  # 0640
 const DIR_MODE: i32 = 493
-const SETTLE_TRIES: i64 = 1000             # 1 ms apart: a second at most
+const CLOCK_TICK_MS: i64 = 20              # longer than the kernel's timestamp clock tick
+const NANOS_PER_SECOND: i64 = 1000000000
 
 # The sandbox with f, e, d and l in it; its path.
+#
+# Reading l moves its access time, so a comparison with GNU shows l's access
+# time only when neither run reads it: no %N, and no default report.
 [[test_helper]]
 fn stat_tree() -> String
     let root: String = fresh_dir("stat")
@@ -33,29 +37,7 @@ fn stat_tree() -> String
     assert write_file(e.as_view(), "").is_ok(), "e"
     assert mkdir(d.as_view(), DIR_MODE).is_ok(), "d"
     assert symlink("f", l.as_view()).is_ok(), "l"
-    settle_link(l.as_view())
     root
-
-# Whether the access time of the link at `path` is past its change time.
-fn atime_past_ctime(path: StrView) -> bool
-    match lstat(path)
-        Ok(st) =>
-            let same_second: bool = st.st_atime == st.st_ctime
-            st.st_atime > st.st_ctime or (same_second and st.st_atime_ns > st.st_ctime_ns)
-        Err(_) => false
-
-# Read the link at `path` until its access time is past its change time.
-# Under relatime a read moves an access time no later than the change
-# time, so a read in the clock tick that made the link leaves it free to
-# move again, between our run and GNU's.
-[[test_helper]]
-fn settle_link(path: StrView)
-    var tries: i64 = 0
-    while not atime_past_ctime(path) and tries < SETTLE_TRIES
-        assert read_link(path).is_ok(), "the link reads"
-        sleep_ms(1)
-        tries += 1
-    assert atime_past_ctime(path), "the link's access time settles"
 
 # stat's output for `args`, which must succeed.
 [[test_helper]]
@@ -65,17 +47,40 @@ fn stat_ok(args: Span<StrView>) -> String
     assert got.err.as_view().eq(""), "no error"
     got.out
 
-# GNU's stat run once on `args` and thrown away: reading a symlink can move
-# its access time once, and the compared runs must see the same one.
+# The access time of the link at `path`, in nanoseconds since the epoch.
 [[test_helper]]
-fn settle(args: Span<StrView>)
-    let first: Run = run_gnu("stat", args, "")
-    assert first.status >= 0, "GNU's stat ran"
+fn link_atime(path: StrView) -> i64
+    match lstat(path)
+        Ok(st) => st.atime_sec() * NANOS_PER_SECOND + st.atime_nsec()
+        Err(_) =>
+            assert false, "the link stats"
+            0
 
+# A default report with the time on its second Access line replaced by `-`.
+fn without_access_time(report: StrView) -> String
+    var out: String = string_new()
+    var rest: StrView = report
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if line.starts_with("Access: ") and not line.starts_with("Access: (")
+            out.push_str("Access: -")
+        else
+            out.push_str(line)
+        if end < rest.len
+            out.push('\n')
+        rest = rest.skip(end + 1)
+    out
+
+# stat's default report on `args` is GNU's but for the access times, which
+# each run's read of a link moves.
 [[test_helper]]
-fn same_as_gnu(args: Span<StrView>)
-    settle(args)
-    matches_gnu("stat", args, "")
+fn report_matches_gnu_but_access_time(args: Span<StrView>)
+    let ours: Run = run_ours("stat", args, "")
+    let gnu: Run = run_gnu("stat", args, "")
+    let ours_masked: Run = Run { status: ours.status, out: without_access_time(ours.out.as_view()) }
+    let gnu_masked: Run = Run { status: gnu.status, out: without_access_time(gnu.out.as_view()) }
+    same_run(@ours_masked, @gnu_masked)
 
 [[test]]
 fn test_stat_format_directives() -> i32
@@ -166,18 +171,33 @@ fn test_stat_reports_each_missing_file() -> i32
     0
 
 [[test]]
+fn test_stat_reads_a_link_only_for_its_target() -> i32
+    let root: String = stat_tree()
+    let l: String = path_join(root.as_view(), "l")
+    sleep_ms(CLOCK_TICK_MS)
+    let before: i64 = link_atime(l.as_view())
+    let format: [4]StrView = ["stat", "-c", "%n %x %y %F", l.as_view()]
+    assert stat_ok(@format).as_view().ends_with(" symbolic link\n"), "the format"
+    let terse: [3]StrView = ["stat", "-t", l.as_view()]
+    assert stat_ok(@terse).as_view().starts_with(l.as_view()), "the terse line"
+    assert link_atime(l.as_view()) == before, "the link is not read"
+    0
+
+[[test]]
 fn test_stat_default_matches_gnu() -> i32
     let root: String = stat_tree()
     let f: String = path_join(root.as_view(), "f")
     let e: String = path_join(root.as_view(), "e")
     let d: String = path_join(root.as_view(), "d")
     let l: String = path_join(root.as_view(), "l")
-    let files: [5]StrView = [f.as_view(), e.as_view(), d.as_view(), l.as_view(), "/dev/null"]
-    same_as_gnu(@files)
+    let files: [4]StrView = [f.as_view(), e.as_view(), d.as_view(), "/dev/null"]
+    matches_gnu("stat", @files, "")
+    let link: [1]StrView = [l.as_view()]
+    report_matches_gnu_but_access_time(@link)
     let follow: [2]StrView = ["-L", l.as_view()]
-    same_as_gnu(@follow)
-    let terse: [3]StrView = ["-t", f.as_view(), d.as_view()]
-    same_as_gnu(@terse)
+    matches_gnu("stat", @follow, "")
+    let terse: [4]StrView = ["-t", f.as_view(), d.as_view(), l.as_view()]
+    matches_gnu("stat", @terse, "")
     0
 
 [[test]]
@@ -185,17 +205,19 @@ fn test_stat_formats_match_gnu() -> i32
     let root: String = stat_tree()
     let f: String = path_join(root.as_view(), "f")
     let l: String = path_join(root.as_view(), "l")
-    let every: StrView = "%n|%N|%s|%b|%B|%f|%a|%A|%F|%h|%i|%u|%g|%U|%G|%o|%d|%D|%t|%T|%Hd|%Ld|%Hr|%Lr|%r|%x|%X|%y|%Y|%z|%Z|%w|%W|%%|%Q|%"
-    let all: [4]StrView = ["-c", every, f.as_view(), l.as_view()]
-    same_as_gnu(@all)
+    let unread: StrView = "%n|%s|%b|%B|%f|%a|%A|%F|%h|%i|%u|%g|%U|%G|%o|%d|%D|%t|%T|%Hd|%Ld|%Hr|%Lr|%r|%x|%X|%y|%Y|%z|%Z|%w|%W|%%|%Q|%"
+    let all: [4]StrView = ["-c", unread, f.as_view(), l.as_view()]
+    matches_gnu("stat", @all, "")
+    let named: [4]StrView = ["-c", "%N|%n|%F|%y|%z", f.as_view(), l.as_view()]
+    matches_gnu("stat", @named, "")
     let device: [3]StrView = ["-c", "%F %t %T %Hr %Lr %r", "/dev/null"]
-    same_as_gnu(@device)
+    matches_gnu("stat", @device, "")
     let widths: [2]StrView = ["--format=[%-8s][%8i][%08h][%.2n][%5.1F][%-5a][%08n][%05.3s][%-05s]", f.as_view()]
-    same_as_gnu(@widths)
+    matches_gnu("stat", @widths, "")
     let printf: [2]StrView = ["--printf=%s\\n%n\\t\\x41\\101\\\\\\a", f.as_view()]
-    same_as_gnu(@printf)
+    matches_gnu("stat", @printf, "")
     let empty: [3]StrView = ["-c", "", f.as_view()]
-    same_as_gnu(@empty)
+    matches_gnu("stat", @empty, "")
     0
 
 [[test]]
