@@ -1,0 +1,186 @@
+# test_workspace_flick.ritz - the arrow keeps up with a pointer thrown
+# between panes.
+#
+# Motion alone moves the arrow and nothing else; a focus the pointer moved
+# is put on the frame once per paint, however many panes it crossed, and
+# recolours only the rims whose colour changed. Each frame is compared with
+# a whole repaint of the same desktop, so nothing is left behind.
+
+import ritzlib.input {
+    InputEvent, EV_KEY, EV_REL, EV_SYN, KEY_PRESS, KEY_RELEASE, REL_X, REL_Y, SYN_REPORT,
+}
+
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, capture }
+
+import backend.scanout { RamFrame }
+import compositor.cursor { CURSOR_HEIGHT, CURSOR_OUTLINE, CURSOR_WIDTH }
+import session.desk { Session }
+import session.tile { RADIUS, tile_rect }
+import session.workspace { Workspace, workspace_paint, workspace_place_cursor }
+import test.support.counting_frame { CountingFrame }
+import types.picture { Picture }
+import term.font { MonoFont, ScreenFaces }
+import test.support.faces { repo_font }
+
+const W: i64 = 640
+const H: i64 = 400
+const WALLPAPER: u32 = 0x00203040
+
+const KEY_ALT: u16 = 56
+const KEY_TAB: u16 = 15
+const KEY_ENTER: u16 = 28
+const KEY_SPACE: u16 = 57
+
+# Inside the left and the right of two side-by-side panes, at mid height.
+const LEFT_X: i64 = 100
+const RIGHT_X: i64 = 500
+const MID_Y: i64 = 200
+
+const RIGHT: u64 = 2
+
+fn key(code: u16, value: i32) -> InputEvent
+    InputEvent { kind: EV_KEY, code: code, value: value }
+
+fn chord(ws: @&Workspace, code: u16)
+    ws.key_event(key(KEY_ALT, KEY_PRESS))
+    ws.key_event(key(code, KEY_PRESS))
+    ws.key_event(key(code, KEY_RELEASE))
+    ws.key_event(key(KEY_ALT, KEY_RELEASE))
+
+# One relative packet: the motion, then the report that ends it.
+fn move_by(ws: @&Workspace, dx: i64, dy: i64)
+    ws.pointer_event(InputEvent { kind: EV_REL, code: REL_X, value: dx as i32 })
+    ws.pointer_event(InputEvent { kind: EV_REL, code: REL_Y, value: dy as i32 })
+    ws.pointer_event(InputEvent { kind: EV_SYN, code: SYN_REPORT, value: 0 })
+
+# `count` panes opened on one desktop, painted once, the pointer at the
+# top left with its arrow on the frame.
+fn panes(out: @&CountingFrame, faces: ScreenFaces, count: i64) -> Workspace
+    let wallpaper: Picture = Picture.solid(W, H, WALLPAPER)
+    var ws: Workspace = Workspace.single(Session.pane(tile_rect(W, H), faces), wallpaper, W, H)
+    for _ in 1..count
+        chord(@&ws, KEY_ENTER)
+    move_by(@&ws, 1, 1)
+    workspace_paint(@&ws, out)
+    let _motion: bool = ws.take_motion()
+    ws
+
+# The raw id of the focused pane, 0 when the desktop has none.
+fn focus_of(ws: @Workspace) -> u64
+    match ws.focused_surface()
+        Some(s) => s.raw()
+        None => 0
+
+# The frame `ws` paints from nothing, to compare an updated one with.
+fn whole(ws: @&Workspace) -> RamFrame
+    var full = RamFrame.new(W, H)
+    ws.invalidate()
+    workspace_paint(ws, @&full)
+    full
+
+[[test]]
+fn test_a_motion_within_a_pane_moves_only_the_arrow() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out = CountingFrame.new(W, H)
+    var ws: Workspace = panes(@&out, faces, 2)
+    # Into the left pane: the focus follows, and is painted.
+    move_by(@&ws, LEFT_X - 1, MID_Y - 1)
+    workspace_paint(@&ws, @&out)
+    let _entered: bool = ws.take_motion()
+    move_by(@&ws, 20, 10)
+    assert ws.take_motion(), "the pointer moved"
+    assert not ws.take_motion(), "and the motion was taken"
+    assert not ws.needs_paint(), "motion alone repaints nothing"
+    out.written = 0
+    workspace_place_cursor(@&ws, @&out)
+    assert out.written <= 2 * CURSOR_WIDTH * CURSOR_HEIGHT, "the old arrow off, the new one on"
+    assert out.frame.pixel(LEFT_X + 20, MID_Y + 10) == CURSOR_OUTLINE, "the arrow where it went"
+    let full: RamFrame = whole(@&ws)
+    assert out.frame.digest() == full.digest(), "no trail: the frame is a whole repaint's"
+    0
+
+[[test]]
+fn test_a_flick_across_panes_recolours_once_per_paint_and_ends_under_the_pointer() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out = CountingFrame.new(W, H)
+    var ws: Workspace = panes(@&out, faces, 2)
+    move_by(@&ws, LEFT_X - 1, MID_Y - 1)
+    for _ in 0..5
+        move_by(@&ws, RIGHT_X - LEFT_X, 0)
+        move_by(@&ws, LEFT_X - RIGHT_X, 0)
+    move_by(@&ws, RIGHT_X - LEFT_X, 0)
+    assert focus_of(@ws) == RIGHT, "the keys follow the pointer at once"
+    assert ws.needs_paint(), "the moved focus is repainted"
+    out.written = 0
+    workspace_paint(@&ws, @&out)
+    let rims: i64 = 2 * (2 * (W + H) + 4 * RADIUS * RADIUS)
+    assert out.written <= rims + 2 * CURSOR_WIDTH * CURSOR_HEIGHT, "one recolour, not eleven"
+    assert not ws.needs_paint(), "eleven crossings, one paint"
+    let full: RamFrame = whole(@&ws)
+    assert out.frame.digest() == full.digest(), "the rims are the focus's at the end"
+    0
+
+[[test]]
+fn test_a_focus_change_recolours_only_the_rims_that_changed() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out = CountingFrame.new(W, H)
+    var ws: Workspace = panes(@&out, faces, 3)
+    # Vsplit, then Hsplit: three equal rows the width of the screen.
+    chord(@&ws, KEY_SPACE)
+    chord(@&ws, KEY_SPACE)
+    workspace_paint(@&ws, @&out)
+    # The layout's name stays over the tiles for a moment after the cycle,
+    # and every paint writes it: what a paint with nothing new writes.
+    out.written = 0
+    workspace_paint(@&ws, @&out)
+    let idle: i64 = out.written
+    out.written = 0
+    chord(@&ws, KEY_TAB)
+    workspace_paint(@&ws, @&out)
+    # A row's rim is at most its width twice and a third of the height
+    # twice, with its four rounded corners: two of them, not all three.
+    let row_rim: i64 = 2 * W + 2 * (H / 3) + 4 * RADIUS * RADIUS
+    let recoloured: i64 = out.written - idle
+    assert recoloured > 0, "the focus moved"
+    assert recoloured <= 2 * row_rim + 2 * CURSOR_WIDTH * CURSOR_HEIGHT, "two rims, not three"
+    let full: RamFrame = whole(@&ws)
+    assert out.frame.digest() == full.digest(), "the rims-only frame is the whole frame"
+    0
+
+# The flick of the test above, in a child: a mark on stdout, then eleven
+# crossings and one paint. The session logs each retile.
+fn flick_then_paint() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out = CountingFrame.new(W, H)
+    var ws: Workspace = panes(@&out, faces, 2)
+    move_by(@&ws, LEFT_X - 1, MID_Y - 1)
+    workspace_paint(@&ws, @&out)
+    print("-- flick --\n")
+    for _ in 0..5
+        move_by(@&ws, RIGHT_X - LEFT_X, 0)
+        move_by(@&ws, LEFT_X - RIGHT_X, 0)
+    move_by(@&ws, RIGHT_X - LEFT_X, 0)
+    workspace_paint(@&ws, @&out)
+    0
+
+[[test]]
+fn test_a_flick_across_panes_retiles_once_per_paint() -> i32
+    match capture(flick_then_paint)
+        Ok(c) =>
+            assert c.status.exit_code == 0, "the flick ran"
+            let text: StrView = c.output().as_strview()
+            let mark: i64 = text.find("-- flick --")
+            assert mark < text.len, "the mark is on stdout"
+            let after: StrView = text.skip(mark)
+            let retile: StrView = "prism: desktop 1, 2 panes"
+            let first: i64 = after.find(retile)
+            assert first < after.len, "the flick retiled"
+            assert not after.skip(first + retile.len).contains(retile), "once, for eleven crossings"
+        Err(_) =>
+            assert false, "the child ran"
+    0

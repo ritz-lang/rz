@@ -37,17 +37,18 @@ import ritzlib.frame { fb_epoch }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.fs { mkdir }
 import ritzlib.instant { Instant }
+import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.boot_progress { BootProgress }
 import ritzlib.boot_progress_sys { boot_progress_read }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_getpid }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 import ritzlib.timer { CLOCK_REALTIME, clock_gettime }
 
 import auth.account { BUILTIN_ACCOUNT }
@@ -65,7 +66,8 @@ import session.desk { LoginOutcome, Phase, SPLASH, Session, session_paint }
 import session.hold { FrameClock }
 import session.tile { CANVAS }
 import session.launches { forward_launches }
-import session.workspace { Workspace, workspace_paint }
+import session.pointer_lag { FlickReport, POINTER_BUDGET_US, ParkEnd, PointerLag }
+import session.workspace { Workspace, workspace_paint, workspace_place_cursor }
 import term.control { ControlChannel, ControlPort }
 import term.font { MONO_FONT_PATH, MonoFont, ScreenFaces }
 import types.picture { Picture }
@@ -327,9 +329,11 @@ fn run_workspace<C: ControlPort>(
     var frame_at: Instant = started
     var painted_at: Instant = started
     var panda_at: Instant = started
+    var lag: PointerLag = PointerLag.new(POINTER_BUDGET_US)
     loop
         var changed: bool = false
         var streaming: bool = false
+        var moved: bool = false
         let was_held: bool = clock.holds()
         clock.sample(epoch_word())
         if was_held and not clock.holds()
@@ -344,12 +348,20 @@ fn run_workspace<C: ControlPort>(
                     InputPoll.Event(event) =>
                         if follow_display(@&display, event, gop, art)
                             ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
+                            changed = true
                         else if is_pointer_event(event)
+                            # Motion only moves the arrow; what else a
+                            # pointer record changed is in needs_paint.
                             ws.pointer_event(event)
+                            if ws.take_motion()
+                                lag.moved(started.elapsed().as_micros())
+                                moved = true
                         else
                             ws.key_event(event)
-                        changed = true
-                    InputPoll.Empty => break
+                            changed = true
+                    InputPoll.Empty =>
+                        lag.drained(started.elapsed().as_micros())
+                        break
                     InputPoll.NoDevice => break
         else
             # Modifier events are for the client that holds the frame. While
@@ -370,6 +382,11 @@ fn run_workspace<C: ControlPort>(
                                 changed = true
                             Err(_) => pass
                 Err(_) => pass
+        # The arrow goes where the pointer is before the shells are pumped or
+        # anything is repainted, so neither can hold it back.
+        if moved and clock.paint_after_input()
+            workspace_place_cursor(ws, gop)
+            lag.shown(started.elapsed().as_micros())
         if ws.pump()
             changed = true
             streaming = true
@@ -409,8 +426,42 @@ fn run_workspace<C: ControlPort>(
         if changed and clock.paint_after_input() and not paced
             workspace_paint(ws, gop)
             painted_at = Instant.now()
+            lag.shown(started.elapsed().as_micros())
+        match lag.settle(started.elapsed().as_micros())
+            Some(r) => report_flick(r)
+            None => pass
         if not changed
+            let parked: i64 = started.elapsed().as_micros()
+            match idle(keys)
+                Some(how) => lag.parked(parked, started.elapsed().as_micros(), how)
+                None => pass
+
+# Wait IDLE_MS for something to do, woken early by a key or pointer record
+# when the session reads the input device, and say how the wait ended.
+# Without the device, or where the kernel refuses the wait, it sleeps, as a
+# poll loop, and says None.
+fn idle(keys: bool) -> Option<ParkEnd>
+    if not keys
+        sleep_ms(IDLE_MS)
+        return None
+    var watch: Watch = Watch.new()
+    watch.add_input()
+    match watch.wait(duration_ms(IDLE_MS))
+        Ok(woke) => Some(if woke then ParkEnd.Input else ParkEnd.RanOut)
+        Err(_) =>
             sleep_ms(IDLE_MS)
+            None
+
+# One line for a flick that ended: a boot test reads it off COM1.
+fn report_flick(r: FlickReport)
+    let mean: i64 = r.mean_us()
+    let worst: i64 = r.slowest_us
+    let budget: i64 = r.budget_us
+    var line: String = string_new()
+    format_into(@&line, "prism: pointer flick {r.moves} moves, {r.frames} frames, mean {mean}us, ")
+    format_into(@&line, "slowest {worst}us, {r.over} over {budget}us\n")
+    let text: StrView = line.as_view()
+    print("{text}")
 
 # The wall clock's seconds since the epoch, or None before the kernel has
 # read the RTC.

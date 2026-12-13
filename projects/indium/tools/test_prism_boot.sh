@@ -904,6 +904,13 @@ stage_serial() {
                 rc=1
             fi
         done
+        # The flick: 100 pointer moves between two panes at 20 Hz, each
+        # crossing moving the focus. The session's report of it is on COM1
+        # and prism_session.py has held it to the pointer's budget.
+        if ! printf '%s\n' "$out" | grep -qE '^FLICK [0-9]+ moves, '; then
+            echo "FAIL: the session did not report the pointer flick on COM1 (AGAST #6357)" >&2
+            rc=1
+        fi
         frame_large_enough "serial file" "$out" || rc=1
         boot_progress_reached_total "$log" || rc=1
     fi
@@ -922,6 +929,7 @@ stage_serial() {
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$log" | head -1))"
     echo "PASS: Alt+Tab repaints only the two rims"
+    echo "PASS: the arrow kept up with a 20 Hz pointer flick between two panes"
     echo "PASS: rz, ssh, scp, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "Indium first frame, serial file: $(frame_time "$out")s"
 }

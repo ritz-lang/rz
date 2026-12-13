@@ -125,7 +125,8 @@ session (`prism_session`) remains the fallback while `prismd` and `prismterm`
 are in flight, and `mode=prism-session` selects it directly.
 `./rz test prism` covers the session, the GOP mode and pixel packing on a
 memory frame, and the compositor, text and protocol pieces on the mock
-backend.
+backend. How far the desktop's arrow may trail the pointer, and how a boot
+measures it, is in [docs/POINTER.md](docs/POINTER.md).
 
 ## License
 

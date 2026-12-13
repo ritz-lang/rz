@@ -104,6 +104,7 @@ struct Pane
     surface: SurfaceId      # the tiling's name for the pane
     rect: Rect
     shown: bool
+    rim: Option<u32>        # the colour its rim was last painted, None until it is
 
 # A key whose press went to the pane `surface`, so its release goes there.
 struct HeldKey
@@ -162,6 +163,8 @@ pub struct Workspace
     grabbed: bool
     pointer_seen: bool
     hover: Option<SurfaceId>    # the pane the pointer last entered by moving
+    moved: bool             # the pointer moved since take_motion last looked
+    refocused: bool         # the pointer moved the focus; the next paint retiles once
     cursor: Cursor          # the arrow on the frame and what it covers
     panda_on: bool          # the shell asked for the panda window
     shm: *u8                # the ivshmem window, null until mapped
@@ -230,6 +233,8 @@ impl Workspace
             grabbed: false,
             pointer_seen: false,
             hover: None,
+            moved: false,
+            refocused: false,
             cursor: Cursor.new(),
             panda_on: false,
             shm: 0 as *u8,
@@ -243,7 +248,8 @@ impl Workspace
             Some(first) =>
                 let area: Rect = tile_rect(self.width, self.height)
                 self.panes.push(Pane {
-                    session: session, terminal: -1, surface: first, rect: area, shown: true
+                    session: session, terminal: -1, surface: first, rect: area, shown: true,
+                    rim: None,
                 })
                 true
             None => false
@@ -728,12 +734,20 @@ impl Workspace
                 clicked = true
             Released(button) => self.buttons = without_bit(self.buttons, button_bit(button))
             Wheel(_) => pass
-        self.dirty = true
         if clicked
             self.focus_under_pointer()
         else if self.pointer_x != was_x or self.pointer_y != was_y
+            self.moved = true
             self.hover_under_pointer()
         self.deliver_pointer()
+
+    # True when the pointer moved since the last call. Motion alone leaves
+    # the desktop clean: workspace_place_cursor moves the arrow, and every
+    # paint puts it back where the pointer is.
+    pub fn take_motion(self: @&Workspace) -> bool
+        let moved: bool = self.moved
+        self.moved = false
+        moved
 
     # The pane under the pointer: floating panes first, then the tiles.
     fn pane_under_pointer(self: @Workspace) -> Option<SurfaceId>
@@ -769,14 +783,17 @@ impl Workspace
         self.hover = under
         self.focus_pane_under(under)
 
-    # Focus `under`, unless the launcher is up: it holds the keyboard.
+    # Focus `under`, unless the launcher is up: it holds the keyboard. Keys
+    # go to it at once; the chrome follows at the next paint, once however
+    # many panes the pointer crossed before it.
     fn focus_pane_under(self: @&Workspace, under: Option<SurfaceId>)
         if self.launcher.is_shown()
             return
         match under
             Some(surface) =>
                 if self.tiling.focus_on(surface)
-                    self.retile()
+                    self.refocused = true
+                    self.dirty = true
             None => pass
 
     fn deliver_pointer(self: @&Workspace)
@@ -860,7 +877,8 @@ impl Workspace
             terminal: -1,
             surface: surface,
             rect: rect,
-            shown: true
+            shown: true,
+            rim: None,
         })
         self.retile()
         self.redraw(Chrome.Whole)
@@ -1015,6 +1033,9 @@ fn renumber_terminals(w: @&Workspace, gone: i64)
 # over Scanout, and the compiler has no method generics, so it is a free
 # function.
 pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
+    if w.refocused
+        w.refocused = false
+        w.retile()
     cursor_hide(@&w.cursor, out)
     match w.chrome
         Chrome.Whole =>
@@ -1034,6 +1055,13 @@ pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
     w.chrome = Chrome.Clean
     w.clock_stale = false
     w.dirty = false
+
+# Put the arrow where the pointer is and touch nothing else, so it keeps up
+# with the pointer whatever repaint is waiting. Only while the session owns
+# the frame: the arrow it takes off is one it drew there.
+pub fn workspace_place_cursor<S: Scanout>(w: @&Workspace, out: @&S)
+    cursor_hide(@&w.cursor, out)
+    paint_cursor(w, out)
 
 # The clock, when its minute changed since the last paint.
 fn paint_stale_clock<S: Scanout>(w: @Workspace, out: @&S)
@@ -1084,15 +1112,18 @@ fn paint_whole(w: @&Workspace)
     for i in 0..w.panes.len()
         let p: @&Pane = @&*w.panes.get_ptr(i)
         p.session.invalidate()
+        let rim: u32 = rim_of(p, focus)
+        p.rim = if p.shown then Some(rim) else None
         # A pane with a guest paints its own two tiles inside the pane;
         # the outer tile would be wrong beside them.
         if p.shown and not p.session.has_guest()
             let tile: Tile = Tile.from_rect(p.rect)
-            paint_tile_at(@tile, back, rim_of(p, focus), @w.wallpaper)
+            paint_tile_at(@tile, back, rim, @w.wallpaper)
     paint_panes(w, back)
 
-# Each shown pane's rim in its focus colour; a pane with a guest repaints
-# its own split instead. The pixels it wrote.
+# The rim of each shown pane whose focus colour changed since it was
+# painted; a pane with a guest repaints its own split instead. The pixels it
+# wrote.
 fn paint_rims<S: Scanout>(w: @&Workspace, out: @&S) -> i64
     let focus: Option<SurfaceId> = w.tiling.focused()
     var wrote: i64 = 0
@@ -1100,12 +1131,19 @@ fn paint_rims<S: Scanout>(w: @&Workspace, out: @&S) -> i64
         let p: @&Pane = @&*w.panes.get_ptr(i)
         if not p.shown
             continue
+        let rim: u32 = rim_of(p, focus)
+        match p.rim
+            Some(was) =>
+                if was == rim
+                    continue
+            None => pass
+        p.rim = Some(rim)
         if p.session.has_guest()
             p.session.invalidate()
             wrote += p.rect.area() as i64
         else
             let tile: Tile = Tile.from_rect(p.rect)
-            paint_tile_rim(@tile, out, rim_of(p, focus), @w.wallpaper)
+            paint_tile_rim(@tile, out, rim, @w.wallpaper)
             wrote += tile_rim_pixels(@tile)
     wrote
 

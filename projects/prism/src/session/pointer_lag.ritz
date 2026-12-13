@@ -1,0 +1,128 @@
+# How long the arrow trails the pointer, measured where the session runs.
+#
+# A flick is a run of pointer motion with no pause longer than
+# FLICK_QUIET_US. Its latency for one arrow placement is from the last time
+# the session knew the input queue empty before the oldest motion not yet
+# shown, to the moment the arrow is on the frame where the pointer is: an
+# upper bound on how stale the arrow was, since the motion arrived after
+# that. The queue is known empty when a poll finds it so, when a park on it
+# runs out, and at the start of a park that input ended only after
+# PARK_SLOP_US: input already waiting ends a park at once. The kernel's
+# scanout flush comes after this and is not counted. Times are microseconds
+# on any one clock the caller picks.
+
+import ritzlib.option { Option }
+
+# The quiet that ends a flick.
+pub const FLICK_QUIET_US: i64 = 300000
+# The most the arrow may trail the pointer: one frame at 60 Hz.
+pub const POINTER_BUDGET_US: i64 = 16667
+# Longer than a park that input already waiting ends takes to return.
+pub const PARK_SLOP_US: i64 = 1000
+
+# How a park on the input queue ended.
+pub enum ParkEnd
+    Input       # a key or pointer record arrived
+    RanOut      # the wait ran out with the queue empty
+
+# One flick, summed up once it has ended.
+pub struct FlickReport
+    moves: i64              # motions read
+    frames: i64             # times the arrow was put where the pointer was
+    total_us: i64           # every placement's wait, summed
+    slowest_us: i64         # the longest any motion waited to be shown
+    over: i64               # placements later than the budget
+    budget_us: i64
+
+# The flick under way: what it has counted, and what is waiting to be shown.
+pub struct PointerLag
+    budget_us: i64
+    empty_at: i64               # the last poll that found the input queue empty
+    waiting: Option<i64>        # the oldest unshown motion arrived after this
+    last_motion: Option<i64>    # when the flick's latest motion was read
+    moves: i64
+    frames: i64
+    total_us: i64
+    slowest_us: i64
+    over: i64
+
+impl FlickReport
+    # The mean wait of a placement, 0 with none.
+    pub fn mean_us(self: @FlickReport) -> i64
+        if self.frames == 0 then 0 else self.total_us / self.frames
+
+impl PointerLag
+    # A watch with no flick under way, judging placements by `budget_us`.
+    pub fn new(budget_us: i64) -> PointerLag
+        PointerLag {
+            budget_us: budget_us,
+            empty_at: 0,
+            waiting: None,
+            last_motion: None,
+            moves: 0,
+            frames: 0,
+            total_us: 0,
+            slowest_us: 0,
+            over: 0,
+        }
+
+    # The input queue was empty at `now`: what is read later arrived after it.
+    pub fn drained(self: @&PointerLag, now: i64)
+        self.empty_at = now
+
+    # The session parked on the input queue from `start` to `end`, and the
+    # park ended as `how` says.
+    pub fn parked(self: @&PointerLag, start: i64, end: i64, how: ParkEnd)
+        match how
+            RanOut => self.empty_at = end
+            Input =>
+                if end - start >= PARK_SLOP_US
+                    self.empty_at = start
+
+    # A pointer motion was read at `now`.
+    pub fn moved(self: @&PointerLag, now: i64)
+        self.moves += 1
+        self.last_motion = Some(now)
+        if self.waiting.is_none()
+            self.waiting = Some(self.empty_at)
+
+    # The arrow went on the frame at `now`, where the pointer is. A
+    # placement with nothing waiting (a repaint that only put the arrow
+    # back) is not counted.
+    pub fn shown(self: @&PointerLag, now: i64)
+        let since: i64 = match self.waiting
+            Some(t) => t
+            None => return
+        self.waiting = None
+        let lag: i64 = now - since
+        self.frames += 1
+        self.total_us += lag
+        if lag > self.slowest_us
+            self.slowest_us = lag
+        if lag > self.budget_us
+            self.over += 1
+
+    # The report of the flick that ended by `now`, a quiet FLICK_QUIET_US
+    # after its last motion with every motion shown; the watch starts over.
+    # None while a flick runs, or when there was none.
+    pub fn settle(self: @&PointerLag, now: i64) -> Option<FlickReport>
+        let last: i64 = match self.last_motion
+            Some(t) => t
+            None => return None
+        if self.waiting.is_some() or now - last < FLICK_QUIET_US
+            return None
+        let report: FlickReport = FlickReport {
+            moves: self.moves,
+            frames: self.frames,
+            total_us: self.total_us,
+            slowest_us: self.slowest_us,
+            over: self.over,
+            budget_us: self.budget_us,
+        }
+        self.last_motion = None
+        self.moves = 0
+        self.frames = 0
+        self.total_us = 0
+        self.slowest_us = 0
+        self.over = 0
+        Some(report)

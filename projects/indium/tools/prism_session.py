@@ -175,6 +175,22 @@ CURSOR_W, CURSOR_H = 12, 19
 POINTER_A = (8000, 8000)
 POINTER_B = (24000, 22000)
 POINTER_PARK = (32767, 32767)
+# The flick: the pointer thrown between the top and bottom of three rows at
+# FLICK_HZ for FLICK_S, each crossing moving the focus. The session reports
+# it on COM1 once the pointer rests (prism/src/session/pointer_lag.ritz).
+FLICK_HZ = 20
+FLICK_S = 5
+FLICK_MIN_MOVES = FLICK_HZ * FLICK_S // 2
+FLICK_REPORT = re.compile(
+    r"prism: pointer flick (\d+) moves, (\d+) frames, mean (\d+)us, slowest (\d+)us, "
+    r"(\d+) over (\d+)us")
+# The session counts placements over its budget, one 60 Hz frame. A host
+# that deschedules the guest makes a few late, by any amount, whatever the
+# session does; a session that holds the arrow behind its work makes most of
+# them late. The flick passes with at most FLICK_OVER_ALLOWED of its 100
+# (prism/docs/POINTER.md).
+FLICK_OVER_ALLOWED = 10
+FLICK_TIMEOUT_S = 30.0
 LAUNCH_TERMINAL = "t e r m down up ret"
 ESCAPE = "esc"
 # Find and open: Alt+` and `e1m1` find DOOM's WAD in the
@@ -1047,6 +1063,54 @@ def tablet_to(qmp: fbcon_screen.Qmp, at: tuple[int, int]) -> None:
         {"type": "abs", "data": {"axis": "x", "value": at[0]}},
         {"type": "abs", "data": {"axis": "y", "value": at[1]}},
     ])
+
+
+def flick_targets(rects: list[tuple[int, int, int, int]], moves: int) -> list[tuple[int, int]]:
+    """The pixel each move of a flick goes to: the centres of the first and
+    last of `rects` in turn, starting on the first, so an even count of
+    moves ends on the last."""
+    def centre(r: tuple[int, int, int, int]) -> tuple[int, int]:
+        return r[0] + r[2] // 2, r[1] + r[3] // 2
+    ends = (centre(rects[0]), centre(rects[-1]))
+    return [ends[i % 2] for i in range(moves)]
+
+
+def flick(qmp: fbcon_screen.Qmp, width: int, height: int,
+          rects: list[tuple[int, int, int, int]]) -> int:
+    """Flick the pointer between the first and last of `rects` at FLICK_HZ
+    for FLICK_S, each move on its own deadline so a slow QMP reply does not
+    stretch the flick. The moves sent."""
+    targets = flick_targets(rects, FLICK_HZ * FLICK_S)
+    start = time.monotonic()
+    for i, (x, y) in enumerate(targets):
+        wait = start + i / FLICK_HZ - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        pointer_to(qmp, width, height, x, y)
+    return len(targets)
+
+
+def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None:
+    """The session's report of the first flick of at least FLICK_MIN_MOVES
+    moves: (moves, frames, mean us, slowest us, frames over the session's
+    budget, that budget in us), or None before it is on the console."""
+    for line in lines:
+        m = FLICK_REPORT.search(line)
+        if m is not None and int(m.group(1)) >= FLICK_MIN_MOVES:
+            return tuple(int(g) for g in m.groups())
+    return None
+
+
+def flick_verdict(report: tuple[int, int, int, int, int, int]) -> str | None:
+    """Why the flick's report fails, or None when the arrow moved and at most
+    FLICK_OVER_ALLOWED placements were over the session's budget."""
+    moves, frames, mean, slowest, over, budget = report
+    if frames < 1:
+        return f"the arrow never moved in {moves} moves"
+    if over > FLICK_OVER_ALLOWED:
+        return (f"{over} of {frames} arrow placements were over the {budget}us budget, "
+                f"more than {FLICK_OVER_ALLOWED} (slowest {slowest}us, mean {mean}us)")
+    return None
 
 
 def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
@@ -3210,8 +3274,45 @@ def watch(args: argparse.Namespace) -> int:
                         and tiles_problem(width, height, rgb, "rows", rects, 2) is None:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
+                    if has_tablet:
+                        sent = flick(qmp, width, height, rects)
+                        print(f"FLICK sent {sent} moves between the top and bottom rows "
+                              f"at {FLICK_HZ} Hz")
+                        phase_at = time.monotonic()
+                        phase = "flick-settled"
+                    else:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
+                        phase = "chord-ten-kept"
+                time.sleep(0.1)
+                continue
+            # The flick ended on the bottom row, the pane that was focused
+            # before it, so the focus is where the pointer is and the
+            # chords after it find the desktop as they left it. With a
+            # serial log the session's report of the flick must be on it,
+            # inside the pointer's budget.
+            if phase == "flick-settled":
+                rects = tiled_rects("rows", 3, width, height)
+                report = flick_report([line for _, line in tail.lines()]) if tail else None
+                focused = tiles_problem(width, height, rgb, "rows", rects, 2) is None
+                if focused and (tail is None or report is not None):
+                    save(shots, "flick", shot, text)
+                    if report is not None:
+                        moves, frames, mean, slowest, over, budget = report
+                        print(f"FLICK {moves} moves, {frames} arrow frames, mean {mean}us, "
+                              f"slowest {slowest}us, {over} over {budget}us")
+                        problem = flick_verdict(report)
+                        if problem is not None:
+                            why = f"the pointer stuttered in the flick: {problem}"
+                            break
+                    print("FLICK focus ended on the pane under the pointer")
+                    tablet_to(qmp, POINTER_PARK)
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
                     phase = "chord-ten-kept"
+                elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
+                    save(shots, "flick-unsettled", shot, text)
+                    why = ("after the flick the focus was not on the pane under the pointer"
+                           if not focused else "the session never reported the flick")
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "chord-ten-kept":
