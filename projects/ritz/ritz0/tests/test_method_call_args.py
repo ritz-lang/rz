@@ -67,13 +67,10 @@ def _src(line):
     return TYPES + "pub fn main() -> i32\n" + SETUP + f"    {line}\n    0\n"
 
 
-def _wrong(n, fname, want, got):
+def _wrong(n, fname, param, want, got):
     return (f"argument {n} of `{fname}` has the wrong type: "
-            f"Type of #{n} arg mismatch: {want} != {got}")
+            f"parameter `{param}` is declared `{want}` but its argument is a `{got}`")
 
-
-_Q = '%"struct.ritz_module_1.Q"'
-_P = '%"struct.ritz_module_1.P"'
 
 # name: (the call, `^` before the refused token, the message)
 REFUSED = {
@@ -85,12 +82,12 @@ REFUSED = {
     "static_too_many": ("^P.mk(1, 2)", "`mk` called with 2 argument(s) but defined with 1"),
     "static_too_few": ("^P.mk()", "`mk` called with 0 argument(s) but defined with 1"),
     # Type: at the argument.
-    "struct_for_int": ("p.get(^q)", _wrong(2, "get", "i64", _Q)),
-    "static_struct_for_int": ("P.mk(^q)", _wrong(1, "mk", "i64", _Q)),
-    "by_value_self_struct_for_int": ("p.byval(^q)", _wrong(2, "byval", "i64", _Q)),
-    "value_for_pointer": ("p.take(^p)", _wrong(2, "take", f"{_Q}*", _P)),
+    "struct_for_int": ("p.get(^q)", _wrong(2, "get", "k", "i64", "Q")),
+    "static_struct_for_int": ("P.mk(^q)", _wrong(1, "mk", "k", "i64", "Q")),
+    "by_value_self_struct_for_int": ("p.byval(^q)", _wrong(2, "byval", "k", "i64", "Q")),
+    "value_for_pointer": ("p.take(^p)", _wrong(2, "take", "q", "*Q", "P")),
     # An sret method: llvmlite's `#N` counts the slot, the message doesn't.
-    "sret_method": ("p.big(^q)", _wrong(2, "big", "i64", _Q)),
+    "sret_method": ("p.big(^q)", _wrong(2, "big", "k", "i64", "Q")),
     # _emit_call's diagnostics, through the method's def.
     "another_struct": ("p.eat(^p)", "parameter `q` is declared `Q` but its argument is a `P`"),
     "enum_for_int": ("p.sz(^Lo)", ("argument 2 of `sz`: expected u64, found enum 'Lv'; "

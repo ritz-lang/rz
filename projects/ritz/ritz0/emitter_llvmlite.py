@@ -16,7 +16,7 @@ import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar, Dict, Optional, Tuple, List, Union, Set, Iterator
+from typing import ClassVar, Dict, Optional, Tuple, List, Union, Sequence, Set, Iterator
 from llvmlite import ir
 import ritz_ast as rast
 from instance_site import add_notes
@@ -7233,26 +7233,44 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     _LLVMLITE_STORE_MISMATCH = ("cannot store",)
 
     def _store_mismatch_message(self, stmt: rast.Stmt, llvm_msg: str) -> str:
-        """Name the assignment target in front of llvmlite's message.
+        """llvmlite's store complaint in Ritz's words, naming the assignment
+        target: `cannot assign to `p`: cannot store Other to *u8: mismatching
+        types`, as ritz1 says it.  A struct of another type gets #2293's
+        words instead (AGAST #3294)."""
+        if not isinstance(stmt, rast.AssignStmt):
+            return llvm_msg
+        target = stmt.target
+        m = re.fullmatch(r"cannot store (.+) to (.+)\*: mismatching types", llvm_msg.strip())
+        pair = m and self._another_struct_names(m.group(2), m.group(1))
+        if isinstance(target, rast.Ident):
+            if pair:
+                return let_rules.another_struct_assign(target.name, *pair)
+            what = f"`{target.name}`"
+        elif isinstance(target, rast.Field):
+            if pair:
+                return let_rules.another_struct_field(target.field, *pair)
+            what = f"field `{target.field}`"
+        else:
+            return llvm_msg
+        if not m:
+            return f"cannot assign to {what}: {llvm_msg}"
+        value = self._type_spelling(m.group(1), self._infer_ritz_type(stmt.value))
+        slot = self._type_spelling(m.group(2), self._assign_target_ritz_type(target))
+        return f"cannot assign to {what}: cannot store {value} to {slot}: mismatching types"
 
-        The LLVM type spellings are the only useful part of the original and
-        are kept verbatim; this adds who was being assigned to, which is what
-        `cannot store {i8*, i64} to i8**` on its own does not say.  A struct
-        of another type gets #2293's words instead (AGAST #3294).
-        """
-        if isinstance(stmt, rast.AssignStmt):
-            target = stmt.target
-            m = re.fullmatch(r"cannot store (.+) to (.+)\*: mismatching types", llvm_msg.strip())
-            pair = m and self._another_struct_names(m.group(2), m.group(1))
-            if isinstance(target, rast.Ident):
-                if pair:
-                    return let_rules.another_struct_assign(target.name, *pair)
-                return f"cannot assign to `{target.name}`: {llvm_msg}"
-            if isinstance(target, rast.Field):
-                if pair:
-                    return let_rules.another_struct_field(target.field, *pair)
-                return f"cannot assign to field `{target.field}`: {llvm_msg}"
-        return llvm_msg
+    def _assign_target_ritz_type(self, target: rast.Expr) -> Optional[rast.Type]:
+        """The declared type of a local or a struct field being assigned, or
+        None when it isn't known here."""
+        if isinstance(target, rast.Ident):
+            return self.ritz_types.get(target.name)
+        if not isinstance(target, rast.Field):
+            return None
+        base = self._infer_ritz_type(target.expr)
+        while isinstance(base, (rast.PtrType, rast.RefType)):
+            base = base.inner
+        if not isinstance(base, rast.NamedType):
+            return None
+        return dict(self.struct_fields.get(base.name, ())).get(target.field)
 
     def _named_aggregates(self) -> Dict[ir.Type, str]:
         """{LLVM type: name as a diagnostic spells it} of every struct and
@@ -13094,10 +13112,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _call_mismatch_message(self, call: rast.Call, llvm_msg: str) -> str:
         """Rewrite llvmlite's message with the callee's name in front of it."""
         fname = call.func.name if isinstance(call.func, rast.Ident) else "<expression>"
-        return self._arg_mismatch_message(fname, fname, len(call.args), llvm_msg)
+        return self._arg_mismatch_message(fname, fname, len(call.args), llvm_msg, call.args)
 
     def _arg_mismatch_message(self, fname: str, key: str, nargs: int,
-                              llvm_msg: str) -> str:
+                              llvm_msg: str, arg_exprs: Sequence[rast.Expr] = ()) -> str:
         """llvmlite's call complaint `llvm_msg` in Ritz's words, naming the
         callee `fname`.  `key` is its `self.functions` entry, whose def spells
         the parameter types; `nargs` the arguments the call passes, counted
@@ -13118,10 +13136,47 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if pair:
                 return (f"argument {n} of `{fname}` has the wrong type: "
                         f"*{pair[1]} != *{pair[0]}")
-            return (
-                f"argument {n} of `{fname}` has the wrong type: {llvm_msg}"
-            )
+            return (f"argument {n} of `{fname}` has the wrong type: "
+                    + self._arg_kind_message(key, nargs, n, llvm_msg, arg_exprs))
         return f"call to `{fname}`: {llvm_msg}"
+
+    def _arg_kind_message(self, key: str, nargs: int, n: int, llvm_msg: str,
+                          arg_exprs: Sequence[rast.Expr]) -> str:
+        """`parameter `s` is declared `P` but its argument is a float`:
+        argument `n` is of another kind than its parameter, read back from
+        llvmlite's `#n arg mismatch: <param> != <arg>`, in ritz1's words
+        (call_check.ritz cc_kind_error).  `arg_exprs` are the arguments as
+        llvmlite numbers them, when the caller has them."""
+        m = re.search(r"arg mismatch: (.+) != (.+)$", llvm_msg.strip())
+        if not m:
+            return llvm_msg
+        want, got = m.group(1).strip(), m.group(2).strip()
+        param, declared = f"{n}", None
+        fn_entry = self.functions.get(key)
+        if fn_entry is not None:
+            params = fn_entry[1].params
+            if len(params) == nargs and 0 < n <= len(params):
+                param, declared = f"`{params[n - 1].name}`", params[n - 1].type
+        arg = arg_exprs[n - 1] if 0 < n <= len(arg_exprs) else None
+        by_llvm = {str(ty): name for ty, name in self._named_aggregates().items()}
+        if got in by_llvm:
+            found = f"a `{by_llvm[got]}`"
+        elif want not in by_llvm:
+            found = f"a `{self._type_spelling(got, self._infer_ritz_type(arg) if arg else None)}`"
+        elif isinstance(arg, rast.NullLit):
+            found = "`null`"
+        elif isinstance(arg, rast.CStringLit):
+            found = "a `*u8`"
+        elif got.endswith("*"):
+            found = "a pointer"
+        elif got in ("double", "float"):
+            found = "a float"
+        elif got == "i1":
+            found = "a `bool`"
+        else:
+            found = "an integer"
+        return (f"parameter {param} is declared `{self._type_spelling(want, declared)}` "
+                f"but its argument is {found}")
 
     def _enum_arg_message(self, key: str, nargs: int, fname: str, n: int,
                           llvm_msg: str) -> Optional[str]:
@@ -13728,7 +13783,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 at = expr.args[i - lead] if i >= lead else expr.expr
                 msg = f"Type of #{i + 1} arg mismatch: {want} != {arg.type}"
                 raise EmitError(
-                    self._arg_mismatch_message(expr.method, key, len(args), msg),
+                    self._arg_mismatch_message(expr.method, key, len(args), msg,
+                                              [expr.expr] * lead + list(expr.args)),
                     getattr(at, 'span', None) or expr.span) from None
             raise
 
@@ -14773,9 +14829,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 f"future: write `await {fn}(...)`",
                 getattr(stmt, "span", None),
             )
+        found = self._type_spelling(str(actual), self._infer_ritz_type(stmt.value, val))
         raise EmitError(
             f"`{stmt.name}` is declared `{self._format_ritz_type(stmt.type)}` "
-            f"but its initialiser has type `{actual}`",
+            f"but its initialiser has type `{found}`",
             getattr(stmt, "span", None),
         )
 
@@ -14826,9 +14883,40 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise EmitError(let_rules.another_struct_return(*pair), span)
 
     def _format_ritz_type(self, ty: rast.Type) -> str:
-        """Best-effort source spelling of a declared type, for diagnostics."""
+        """Source spelling of a declared type, for diagnostics: a named type
+        by its name (an instance by its mangled one, `Span$i32`, as ritz1
+        names it), a pointer, reference or array by its parts."""
+        if isinstance(ty, rast.PtrType):
+            return "*" + self._format_ritz_type(ty.inner)
+        if isinstance(ty, rast.RefType):
+            return ("@&" if ty.mutable else "@") + self._format_ritz_type(ty.inner)
+        if isinstance(ty, rast.ArrayType):
+            size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
+            return f"[{size}]{self._format_ritz_type(ty.inner)}"
         name = getattr(ty, "name", None)
         return name if isinstance(name, str) else str(ty)
+
+    _LLVM_SCALAR_SPELLING = {"i1": "bool", "double": "f64", "float": "f32"}
+
+    def _type_spelling(self, llvm_text: str, ritz_ty: Optional[rast.Type] = None) -> str:
+        """The type LLVM spells `llvm_text` (`%"struct.m.P"`, `i8**`), as
+        Ritz source does (`P`, `**i8`).  `ritz_ty`, the Ritz type the value
+        or slot was given, wins when it lowers to `llvm_text`: an LLVM
+        integer has no sign, so only it can say `u64` or `*u8`."""
+        llvm_text = llvm_text.strip()
+        if ritz_ty is not None:
+            try:
+                if str(self._ritz_type_to_llvm(ritz_ty)) == llvm_text:
+                    return self._format_ritz_type(ritz_ty)
+            except (EmitError, InternalError):
+                pass
+        base = llvm_text.rstrip("*")
+        stars = "*" * (len(llvm_text) - len(base))
+        by_llvm = {str(ty): name for ty, name in self._named_aggregates().items()}
+        name = by_llvm.get(base) or self._LLVM_SCALAR_SPELLING.get(base)
+        if name is None and re.fullmatch(r"i\d+", base):
+            name = base
+        return stars + name if name is not None else llvm_text
 
     def _vec_elem_type(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
         """Element type of a `Vec<T>` / mangled `Vec$T` type, else None.
@@ -15402,14 +15490,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         ty = left_val.type
         if isinstance(ty, (ir.LiteralStructType, ir.IdentifiedStructType,
                            ir.ArrayType)):
-            type_name = getattr(ty, 'name', None) or str(ty)
+            type_name = self._type_spelling(str(ty))
             hint = ""
             if type_name == 'StrView' or str(type_name).startswith('StrView'):
                 hint = " — use a.eq(b) from ritzlib.strview"
             elif type_name == 'String':
                 hint = " — use a.eq_string(@b) from ritzlib.string"
-            elif any(getattr(t, 'name', None) == type_name
-                     for t, _ in self.enum_types.values()):
+            elif any(t == ty for t, _ in self.enum_types.values()):
                 # A payload-less enum never reaches here (tag comparison
                 # handles it). So this is an enum carrying data, where tag
                 # equality would not be value equality.
