@@ -126,7 +126,7 @@ ARG RITZ1_SHA256
 ARG DEBIAN_FRONTEND=noninteractive
 # python3-minimal alone lacks tomllib, shutil, tempfile and concurrent.futures,
 # which rz imports; libpython3.13-stdlib is the rest of the standard library.
-# libvulkan1: test.sh's `rz build --all` links prism_vk with -lvulkan, and the
+# libvulkan1: test.sh's `rz build --all` links vulkan-samples with -lvulkan, and the
 # base image has no loader. The link resolves `libvulkan.so`, which only the
 # 37 MB -dev package ships; the runtime's `.so.1` plus this symlink is 0.6 MB.
 RUN apt-get update \

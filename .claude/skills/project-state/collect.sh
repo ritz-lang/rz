@@ -72,9 +72,11 @@ LAYERS = {
     # first real graphical workload. jamz: the music player (Media epic).
     # audio, media: decoders and demuxers under jamz. richtext: the document
     # model under rich-text editing. imgview: the image viewer's engine.
-    # panic-panda: the Vulkan demo in a Prism window.
+    # panic-panda: the Vulkan demo in a Prism window. vidz: the video
+    # player. vulkan-samples: the Khronos Vulkan samples on the guest GPU.
     "4 · Desktop": ["prism", "angelo", "iris", "imaging", "doom", "jamz",
-                    "audio", "media", "richtext", "imgview", "panic-panda"],
+                    "audio", "media", "richtext", "imgview", "panic-panda",
+                    "vidz", "vulkan-samples"],
     # buddhafinger: AGAST project 72 (epic #4782), the editor.
     # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes,
     # here until P9/P10 get a row of their own.

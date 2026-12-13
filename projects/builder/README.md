@@ -460,7 +460,7 @@ The standard library modules include `tomllib`, `shutil`, `tempfile`,
 lacks those, so the runtime installs `python3-minimal` plus
 `libpython3.13-stdlib` (Python 3.13; rz0 needs ≥ 3.11 for `tomllib`).
 
-`test.sh`'s `rz build --all` links `prism_vk` with `-lvulkan`, so the runtime
+`test.sh`'s `rz build --all` links `vulkan-samples` with `-lvulkan`, so the runtime
 also installs the loader (`libvulkan1`) and symlinks its `libvulkan.so`;
 `-lvulkan` resolves that name, and only the 37 MB `-dev` package ships it.
 
