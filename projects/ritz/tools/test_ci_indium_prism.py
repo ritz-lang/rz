@@ -257,9 +257,11 @@ def test_prism_target_machine_takes_gop_mode_and_gpu_parameters():
     GOP_HEIGHT raise it. AGAST #6352: the default machine has a VGA device
     and no virtio-gpu, so `vulkan-samples sweep` typed in its terminal gets
     the kernel's ENODEV. GPU=venus boots the gate's Venus device in the VGA
-    device's place, guest RAM on a shared memfd the size of -m (QEMU hands
-    guest blobs to the host as dma-bufs), and a GL window, which a
-    virtio-gpu-gl device needs. QEMU_DISPLAY still overrides the window."""
+    device's place and a GL window, which a virtio-gpu-gl device needs.
+    QEMU_DISPLAY still overrides the window. Guest RAM is not fd-backed:
+    with a memfd behind it, QEMU 10.2.1 crashes freeing a blob that was
+    unmapped (cpr_delete_fd on the blob's nameless region), which the kernel
+    does for every GPU process that exits."""
     r = _make("prism")
     assert r.returncode == 0, r.stderr
     plain = _qemu_line(r.stdout)
@@ -275,9 +277,8 @@ def test_prism_target_machine_takes_gop_mode_and_gpu_parameters():
     qemu = _qemu_line(venus.stdout)
     assert f"-vga none -device {_boot_script_venus_device()}" in qemu, qemu
     assert VIDEO_DEV not in qemu, qemu
-    ram = re.search(r"-m (\S+)", qemu).group(1)
-    assert (f"-object memory-backend-memfd,id=mem,size={ram},share=on "
-            "-machine memory-backend=mem") in qemu, qemu
+    assert "memory-backend-memfd" not in qemu, qemu
+    assert "memory-backend-memfd" not in BOOT_SCRIPT.read_text(), "the vulkan stage's machine"
     assert "-display gtk,gl=on" in qemu, qemu
     headless = _make("prism", extra=("GPU=venus", "QEMU_DISPLAY=-display egl-headless"))
     headless_qemu = _qemu_line(headless.stdout)

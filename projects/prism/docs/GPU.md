@@ -204,13 +204,21 @@ QEMU line is:
 
 ```
 qemu-system-x86_64 -machine q35,accel=kvm -m 2G \
-  -object memory-backend-memfd,id=mem,size=2G,share=on -machine memory-backend=mem \
   -display egl-headless,rendernode=/dev/dri/renderD128 \
   -device virtio-gpu-gl-pci,blob=on,hostmem=1G,venus=on ...
 ```
 
-Shared memfd guest RAM lets QEMU turn guest-memory blobs into dma-bufs
-through udmabuf, which `SET_SCANOUT_BLOB` needs. `rendernode` and
+Guest RAM is not fd-backed. With `-object memory-backend-memfd ...
+-machine memory-backend=mem`, QEMU 10.2.1 segfaults on its RCU thread when
+it frees a blob that was unmapped: `qemu_ram_free` calls `cpr_delete_fd`
+with the name of the blob's region, which is NULL once the region is
+unparented, and `strcmp`s it against the memfd's CPR entry. The kernel
+unmaps and unreferences every blob of a GPU process that exits, so that
+line crashes QEMU at the first exit. Shared memfd RAM is what lets QEMU
+turn guest-memory blobs into dma-bufs through udmabuf for
+`SET_SCANOUT_BLOB`; the kernel presents with the 2D commands today, so
+nothing needs it until the compositor scans out a blob (#5825), which
+needs a QEMU with that fixed first. `rendernode` and
 `VK_LOADER_DRIVERS_SELECT` pin the GPU (`renderD128` is
 the Intel UHD on bangerang; ANV is the Venus reference host driver). Run it
 with NVIDIA as well before claiming the result works on any GPU. huburght

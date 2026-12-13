@@ -200,17 +200,17 @@ PRISM_RAM = 2G
 # The guest's GPU. GPU=vga (the default) is the linear framebuffer above.
 # GPU=venus is the Venus virtio-gpu test_prism_boot.sh's vulkan stage boots
 # (projects/prism/docs/GPU.md), the one `vulkan-samples` needs: without a
-# virtio-gpu every submit is the kernel's ENODEV. It needs guest RAM on a
-# shared memfd, so QEMU can hand guest blobs to the host as dma-bufs, and a
-# GL display; QEMU_DISPLAY overrides the window.
+# virtio-gpu every submit is the kernel's ENODEV. It needs a GL display;
+# QEMU_DISPLAY overrides the window. Guest RAM stays plain: with a memfd
+# behind it, QEMU 10.2.1 crashes freeing a blob the kernel unmapped, as it
+# does for every GPU process that exits (projects/prism/docs/GPU.md).
 GPU ?= vga
 VENUS_WIDTH = 1920
 VENUS_HEIGHT = 1080
 VENUS_HOSTMEM = 1024M
 PRISM_VIDEO_vga = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
 PRISM_VIDEO_venus = -vga none \
-	-device virtio-gpu-gl-pci,edid=on,xres=$(VENUS_WIDTH),yres=$(VENUS_HEIGHT),blob=on,hostmem=$(VENUS_HOSTMEM),venus=on \
-	-object memory-backend-memfd,id=mem,size=$(PRISM_RAM),share=on -machine memory-backend=mem
+	-device virtio-gpu-gl-pci,edid=on,xres=$(VENUS_WIDTH),yres=$(VENUS_HEIGHT),blob=on,hostmem=$(VENUS_HOSTMEM),venus=on
 PRISM_DISPLAY_vga =
 PRISM_DISPLAY_venus = -display gtk,gl=on
 PRISM_VIDEO = $(or $(PRISM_VIDEO_$(GPU)),$(error GPU=$(GPU): use GPU=vga or GPU=venus))

@@ -394,8 +394,12 @@ done
 
 # The vulkan boot: its own ESP, whose image adds the samples' SPIR-V where
 # /bin/vulkan-samples reads it, on a machine whose display is a Venus
-# virtio-gpu (projects/prism/docs/GPU.md, "The gate"). Guest RAM is a shared
-# memfd, so QEMU can hand guest blobs to the host as dma-bufs.
+# virtio-gpu (projects/prism/docs/GPU.md, "The gate").
+# Guest RAM is not fd-backed: with a memfd behind it, QEMU 10.2.1 crashes
+# freeing a blob the kernel unmapped (qemu_ram_free -> cpr_delete_fd on the
+# blob's nameless region), and the kernel unmaps every blob of a GPU process
+# that exits. The kernel presents with 2D commands, not SET_SCANOUT_BLOB,
+# so no guest-memory blob needs a dma-buf.
 VULKAN_ESP="$WORK/vulkan-esp"
 VENUS_HOSTMEM_MIB=1024
 qemu_venus=()
@@ -414,7 +418,6 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     fi
     qemu_venus+=("${qemu_machine[$i]}")
 done
-qemu_venus+=(-object "memory-backend-memfd,id=mem,size=2G,share=on" -machine "memory-backend=mem")
 
 # The same machine with a second virtio-blk-pci disk for /home, the
 # Makefile's PRISM_QEMU shape. The boot volume moves off the
