@@ -6270,10 +6270,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 saved_tail_expected = self.expected_ritz_type
                 self.expected_ritz_type = fn_def.ret_type
                 try:
-                    if fn_def.ret_type is None and isinstance(fn_def.body.expr, rast.If):
-                        # A procedure's tail if/else is a statement.
-                        last_val = (self._emit_if(fn_def.body.expr, discard=True)
-                                    or ir.Constant(self.i32, 0))
+                    if (not self._declares_value(fn_def)
+                            and isinstance(fn_def.body.expr, (rast.If, rast.Match))):
+                        # A procedure's tail if/else or match is a statement.
+                        last_val = self._emit_unread(fn_def.body.expr)
+                        if last_val is None or has_no_value(last_val):
+                            last_val = ir.Constant(self.i32, 0)
                     elif self._is_range_index(fn_def.body.expr):
                         # a Vec slice as a `-> Span<T>` tail is
                         # a view, as after `return`.
@@ -9107,10 +9109,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     def _emit_unread(self, expr: rast.Expr):
         """Emit `expr`, whose value nothing reads.  An `if` in that place,
-        or one that is an arm body of a `match` there, joins no phi: its
-        arms needn't agree on a type."""
+        or one that is an arm body of a `match` there, or a block's last
+        line there, joins no phi: its arms needn't agree on a type."""
         if isinstance(expr, rast.If):
             return self._emit_if(expr, discard=True)
+        if isinstance(expr, rast.Block):
+            return self._emit_block_expr(expr, unread=True)
         if not isinstance(expr, rast.Match):
             return self._emit_expr(expr)
         self._unread_matches.add(id(expr))
@@ -12087,11 +12091,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Return an undefined value - this is never used since we returned
         return ir.Undefined
 
-    def _emit_block_expr(self, block: rast.Block) -> ir.Value:
+    def _emit_block_expr(self, block: rast.Block, unread: bool = False) -> ir.Value:
         """Emit a block expression: { stmts; expr }.
 
         Evaluates all statements and returns the value of the final expression.
-        Used for multiline match arms and other block contexts.
+        Used for multiline match arms and other block contexts.  When nothing
+        reads the block's value (`unread`), its last line is emitted as
+        `_emit_unread` emits it, and its value, if any, is still returned.
         """
         self._push_drop_scope()
         # Emit all statements
@@ -12103,8 +12109,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # from the enclosing value position through the block tail)
         result = ir.Undefined  # Void block
         if block.expr is not None and not self.builder.block.is_terminated:
-            result = self._emit_expr_with_expected_enum(
-                block.expr, getattr(self, '_expected_enum_name', None))
+            if unread:
+                result = self._emit_unread(block.expr)
+                if result is None:
+                    result = ir.Undefined
+            else:
+                result = self._emit_expr_with_expected_enum(
+                    block.expr, getattr(self, '_expected_enum_name', None))
         self._leave_drop_scope()
         return result
 
