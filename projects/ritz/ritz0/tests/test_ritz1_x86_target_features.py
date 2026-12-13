@@ -46,6 +46,7 @@ from test_ritz0_x86_target_features import (
     MASKED_NATIVE,
     OBJ_FLAGS,
     PROGRAM,
+    RITZLIB_SHA256,
     _clang_obj,
     _crash_head,
     _disasm_by_fn,
@@ -269,7 +270,6 @@ def test_intrinsic_fns_honour_masked_native_features(program_ll, tmp_path):
 @pytest.mark.parametrize(
     "name",
     [
-        "sha256",
         "aes",
         "aes_gcm",
     ],
@@ -286,6 +286,20 @@ def test_cryptosec_source_compiles_at_O2_without_march_flags(ritz1_bin, tmp_path
     r = _clang_obj(ll)
     assert r.returncode == 0, (
         f"clang -c -O2 crashed on ritz1's cryptosec/lib/{name}.ritz:\n"
+        f"{_crash_head(r.stderr)}"
+    )
+
+
+# cryptosec/lib/sha256.ritz was merged into ritzlib/sha256.ritz;
+# the ritz0 test's RITZLIB_SHA256 is that one SHA-256.
+def test_ritzlib_sha256_compiles_at_O2_without_march_flags(ritz1_bin, tmp_path,
+                                                          monkeypatch):
+    monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cas"))
+    ll = tmp_path / "sha256.ll"
+    _ritz1(RITZLIB_SHA256, ll)
+    r = _clang_obj(ll)
+    assert r.returncode == 0, (
+        f"clang -c -O2 crashed on ritz1's ritzlib/sha256.ritz:\n"
         f"{_crash_head(r.stderr)}"
     )
 

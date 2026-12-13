@@ -268,7 +268,7 @@ CRYPTOSEC_DEPS = json.dumps(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", ["sha256", "aes", "aes_gcm"])
+@pytest.mark.parametrize("name", ["aes", "aes_gcm"])
 def test_cryptosec_source_compiles_at_O2_without_march_flags(tmp_path, name):
     assert CRYPTOSEC.is_dir(), "projects/cryptosec is tracked; its absence is a broken checkout, not an environment (AGAST #3797)"
     ll = tmp_path / f"{name}.ll"
@@ -277,3 +277,19 @@ def test_cryptosec_source_compiles_at_O2_without_march_flags(tmp_path, name):
     r = _clang_obj(ll)
     assert r.returncode == 0, (
         f"clang -c -O2 crashed on cryptosec/lib/{name}.ritz:\n{_crash_head(r.stderr)}")
+
+
+# The ticket's third crashing source, cryptosec/lib/sha256.ritz, was merged
+# into ritzlib/sha256.ritz, so the one SHA-256 every package
+# links is what has to compile here. ritzlib is part of the compiler's own
+# tree: no --deps, and RITZ_ROOT is its project root.
+RITZLIB_SHA256 = RITZ_ROOT / "ritzlib" / "sha256.ritz"
+
+
+@pytest.mark.integration
+def test_ritzlib_sha256_compiles_at_O2_without_march_flags(tmp_path):
+    ll = tmp_path / "sha256.ll"
+    _ritz0(RITZLIB_SHA256, ll, "--no-runtime", "--project-root", str(RITZ_ROOT))
+    r = _clang_obj(ll)
+    assert r.returncode == 0, (
+        f"clang -c -O2 crashed on ritzlib/sha256.ritz:\n{_crash_head(r.stderr)}")
