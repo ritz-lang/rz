@@ -50,14 +50,14 @@ pytestmark = [pytest.mark.integration]
 # importing ritzlib: ritzlib.fmt.Writer's shape, and Display's one method.
 SHAPE = """\
 struct Writer
-    sink: fn(@&Writer, *u8, i64) -> i64
+    sink: fn(@&Writer, StrView) -> i64
     state: *u8
     fd: i32
     cap: i64
     len: i64
 
 fn raw_write(w: @&Writer, s: StrView) -> i64
-    let n: i64 = (w.sink)(w, s.ptr, s.len)
+    let n: i64 = (w.sink)(w, s)
     if n > 0
         w.len = w.len + n
     n
@@ -201,13 +201,13 @@ pub fn main() -> i32
 WRITER_SINK = """\
 var buf: [256]u8
 
-fn buf_sink(w: @&Writer, data: *u8, len: i64) -> i64
+fn buf_sink(w: @&Writer, data: StrView) -> i64
     let base: *u8 = w.state
     var i: i64 = 0
-    while i < len
-        *(base + w.len + i) = *(data + i)
+    while i < data.len
+        *(base + w.len + i) = *(data.ptr + i)
         i = i + 1
-    len
+    data.len
 
 """
 
@@ -227,6 +227,52 @@ pub fn main() -> i32
     out, err = _run(compiler, tmp_path, "display_writer", program)
     assert out == b"[p=POINT\n!POINT] 14\n", f"{compiler}: {out!r}"
     assert err == b"", f"{compiler}: {err!r}"
+
+
+# The print builtins hand the Writer's sink one view, the bytes and their
+# length in one StrView, never a (ptr, len) pair: an indirect call through a
+# sink of another shape would pass the wrong registers.
+SINK_CALL = {
+    "ritz0": re.compile(r"call i64 %\"[\w.]+\"\(%\"[\w.]*Writer\"\* %[\w.\"]+, %\"StrView\" %"),
+    "ritz1": re.compile(r"call i64 %\.\d+\(ptr %\.\d+, %StrView %\.\d+\)"),
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_the_writer_sink_is_called_with_a_strview(tmp_path, compiler):
+    # No raw_write: the only sink call left is the one writeln lowers to.
+    shape = re.sub(r"fn raw_write\(.*?\n\n", "", SHAPE, flags=re.DOTALL)
+    assert "raw_write" not in shape
+    program = shape + WRITER_SINK + """\
+pub fn main() -> i32
+    var w: Writer = Writer { sink: buf_sink, state: @buf[0] as *u8, fd: -1, cap: 0, len: 0 }
+    writeln(@&w, "n={7}")
+    0
+"""
+    comp, ll, _work = _compile(compiler, tmp_path, "display_sink_abi", program)
+    assert comp.returncode == 0, f"{compiler}:\n{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
+    text = ll.read_text()
+    shape = SINK_CALL["ritz0" if compiler == "ritz0" else "ritz1"]
+    assert shape.search(text), f"{compiler}: no sink call taking a StrView in:\n{text[-4000:]}"
+    assert re.search(r"define internal i64 @\"?__ritz_fmt_line_sink\"?\([^)]*StrView", text) \
+        or "__ritz_fmt_line_sink" not in text, f"{compiler}: line sink not on the StrView ABI"
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_writer_whose_sink_takes_a_raw_pair_is_refused(tmp_path, compiler):
+    program = SHAPE.replace("sink: fn(@&Writer, StrView) -> i64",
+                            "sink: fn(@&Writer, *u8, i64) -> i64").replace(
+        "(w.sink)(w, s)", "(w.sink)(w, s.ptr, s.len)") + POINT + """\
+pub fn main() -> i32
+    let p: Point = Point { x: 3, y: 4 }
+    print("p={p}\\n")
+    0
+"""
+    comp = _compile_only(compiler, tmp_path, "display_raw_sink", program)
+    text = comp.stdout + comp.stderr
+    assert comp.returncode != 0, f"{compiler} accepted a (ptr, len) Writer sink"
+    assert "Traceback" not in text, text
+    assert "fn(@&Writer, StrView) -> i64" in text, text
 
 
 PACKAGE_WRITER = """\

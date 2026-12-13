@@ -997,7 +997,7 @@ count elements as usual, and `data` is a non-null dangling pointer that
 | `v.slice(start, end)` | `fn(start: i64, end: i64) -> Vec<T>` | Copy of `[start, end)`, bounds clamped; copy `T` only, as `get` |
 | `v.clone()` | `fn() -> Vec<T>` | Copy every element; copy `T` only, as `get` |
 | `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap elements (they move, so any `T`); false if either index is out of range |
-| `v.push_bytes(data, len)` | `fn(data: *T, len: i64) -> bool` | Push `len` elements (the print-sink protocol, LANGUAGE_SPEC §2.6) |
+| `v.push_bytes(data)` | `fn(data: Span<T>) -> bool` | `push_span` under the print-sink protocol's name (LANGUAGE_SPEC §2.6) |
 | `v.push_span(data)` | `fn(data: Span<T>) -> bool` | Push every element of a span |
 
 **Line Utilities** (to read a whole fd into a `Vec<u8>`, use `vec_read_all_fd` in [io](#io)):
@@ -2572,8 +2572,9 @@ and `eprint` are builtins ([LANGUAGE_SPEC §2.6](LANGUAGE_SPEC.md)).
 needs. `write_str`, `write_byte`, `write_fill`, `write` and `writeln` return
 `Result<(), Errno>` (AGAST #4930): a write that succeeds took every byte. A
 full span is `NoSpc` and a String that can't grow is `NoMem`, both writing
-nothing; an fd returns the kernel's errno, possibly after a partial write. The raw `w.write(data, len)` that the print
-builtins lower to keeps its count: `len`, or the -errno. `w.len` counts every
+nothing; an fd returns the kernel's errno, possibly after a partial write. The raw `w.write(s)`
+keeps its count: `s.len`, or the -errno, as the sink (`fn(@&Writer, StrView) -> i64`) the
+print builtins call with each piece returns it. `w.len` counts every
 byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
 
 | Function | Signature | Description |
@@ -2590,7 +2591,7 @@ byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `w.write(data, len)` | `fn(data: *u8, len: i64) -> i64` | `len` bytes; `len` or the -errno (the print builtins' ABI) |
+| `w.write(s)` | `fn(s: StrView) -> i64` | Every byte of `s`; `s.len` or the -errno (the sink's count) |
 | `w.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | A view's bytes |
 | `w.write_byte(b)` | `fn(b: u8) -> Result<(), Errno>` | One byte |
 | `w.write_fill(b, n)` | `fn(b: u8, n: i64) -> Result<(), Errno>` | `b`, `n` times; an error may leave a prefix written |

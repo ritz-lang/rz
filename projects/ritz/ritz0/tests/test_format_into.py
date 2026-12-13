@@ -13,9 +13,8 @@ THE FEATURE (LANGUAGE_SPEC "Formatting into a buffer")
 takes the same literal, placeholder grammar and `{{` / `}}` escapes as print,
 and appends each piece to `sink` through `sink.push_bytes(data: Span<u8>)`,
 resolved statically like any method call. `String`, `GrowBuf` and `Writer`
-provide it; `Vec<u8>.push_bytes` still takes `(data: *u8, len: i64)` (#4537
-moved that method into the impl and left the raw pair).
-A user type can too. Unsigned integers format as unsigned.
+and `Vec<T>` provide it, every one taking the Span (#6400 retired the raw
+`(data: *u8, len: i64)` pair `Vec<u8>` kept). A user type can too. Unsigned integers format as unsigned.
 
 ORACLE
 
@@ -205,7 +204,7 @@ def test_escapes(tmp_path: Path):
 
 # Every sink shape: *String, GrowBuf, a *Vec<u8> reached through a struct
 # field (as ritz1's EmitterState.out), and a user type whose push_bytes is an
-# impl method. Nothing else here calls vec_push_bytes<u8>: format_into alone
+# impl method. Nothing else here calls Vec<u8>.push_bytes: format_into alone
 # must make the compiler instantiate it.
 SINKS = PRELUDE + """\
 struct State
@@ -323,6 +322,20 @@ pub fn main() -> i32
     format_into(@&n, "x")
     return 0
 """, "'Nope' has no push_bytes"),
+    # A raw (ptr, len) push_bytes is not the protocol.
+    "raw_push_bytes": ("""\
+struct Raw
+    n: i64
+
+impl Raw
+    fn push_bytes(self: @&Raw, data: *u8, len: i64)
+        self.n = self.n + len
+
+pub fn main() -> i32
+    var r: Raw = Raw { n: 0 }
+    format_into(@&r, "x")
+    return 0
+""", "must take (self, data: Span<u8>)"),
     # A sink by value would append to a copy.
     "by_value": ("""\
 pub fn main() -> i32

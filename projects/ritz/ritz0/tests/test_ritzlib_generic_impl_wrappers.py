@@ -75,7 +75,7 @@ VEC_PRIVATE = {"release", "drop_from"}
 # The operations that were free fns at 60b73372, whose names the twin check
 # below looks for.  Two methods spell a differently named twin: the manual
 # release that was `vec_drop` (the Drop impl owns `drop`) and the Span
-# form of `vec_push_bytes`, which `push_bytes` keeps for the print sink.
+# form of `vec_push_bytes`, which `push_bytes` now forwards to.
 VEC_FREE_TWINS = {
     "drop", "valid", "len", "cap", "is_empty", "grow", "ensure_cap", "push",
     "pop", "get", "get_ptr", "set", "clear", "first", "last", "as_ptr",
@@ -87,9 +87,6 @@ OPTION_METHODS = {"is_some", "is_none", "unwrap_or"}
 # would wrap reads through a pointer, and a move-only value must not be
 # moved out through one.
 OWN_BODY_METHODS = {"unwrap_or"}
-
-# Methods whose raw (data, len) shape is the print-sink protocol.
-PROTOCOL_METHODS = {"push_bytes"}
 
 
 @pytest.mark.unit
@@ -106,13 +103,6 @@ def test_impl_wraps_each_free_fn(path, type_name, prefix, want):
         assert fn.is_pub, f"{type_name}.{name} must be `pub` (#3418)"
         params = [p.name for p in fn.params]
         assert params and params[0] == "self", f"{type_name}.{name} takes self"
-        if name in PROTOCOL_METHODS:
-            # The print-sink protocol (LANGUAGE_SPEC §2.6): the compiler emits
-            # `sink.push_bytes(data: *T, len: i64)`, so the wrapper cannot
-            # forward the Span the free fn now takes.
-            assert params == ["self", "data", "len"], (
-                f"{type_name}.{name}: params {params!r}, want the protocol form")
-            continue
         if name in OWN_BODY_METHODS:
             self_ty = fn.params[0].type
             assert getattr(self_ty, 'name', None) == type_name, (
@@ -141,10 +131,13 @@ def test_impl_vec_holds_each_method():
         assert fn.is_pub, f"Vec.{name} must be `pub` (#3418)"
         params = [p.name for p in fn.params]
         assert params and params[0] == "self", f"Vec.{name} takes self"
-        if name in PROTOCOL_METHODS:
-            assert params == ["self", "data", "len"], (
+        if name == "push_bytes":
+            # The print-sink protocol (LANGUAGE_SPEC §2.6): one Span, no
+            # (data, len) pair.
+            assert params == ["self", "data"], (
                 f"Vec.{name}: params {params!r}, want the print-sink protocol")
-            continue
+            assert getattr(fn.params[1].type, "name", None) == "Span", (
+                f"Vec.{name} takes a Span<T>")
         body = _body_text(path, fn)
         twin = VEC_TWIN_OF.get(name, name)
         if twin in VEC_FREE_TWINS:

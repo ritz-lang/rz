@@ -41,7 +41,9 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     #5522's sys_statx and sys_statfs are two more syscall boundaries, each a
     path and a kernel-filled buffer. #5703's sys_unlinkat (a path) and
     sys_symlinkat (a target and a path) are the confined unlink and symlink.
-    #5890's sys_input_axis is the input_axis(2) range record: 146.
+    #5890's sys_input_axis is the input_axis(2) range record: 146. #6400's
+    print sinks take a view (Vec.push_bytes a Span<T>, Writer.write a
+    StrView), retiring the two compiler-ABI pairs: 144.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -49,10 +51,11 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
                 assert not any(w in line for w in C_STRING_WORDS), f"{name}.ritz: {line}"
     summary = summarise(scan_tree([RITZ_ROOT / "ritzlib" / f"{n}.ritz"
                                    for n in ("string", "strview", "gvec")]))
-    assert summary["raw-ptr-param"] == {"violations": 0, "exempt": 6}
+    assert summary["raw-ptr-param"] == {"violations": 0, "exempt": 5}
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 146}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 144}
+    assert tree["ptr-len-param"] == {"violations": 0, "exempt": 32}
     assert tree["null-return"] == {"violations": 0, "exempt": 9}
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}
