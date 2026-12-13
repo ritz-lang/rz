@@ -106,6 +106,9 @@
 # denied, a PPM framebuffer readback decoded to
 # text, tab/echo/clear/colour assertions, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.
+# Before DOOM the session is locked from the shell: a wrong password leaves
+# it locked, the login password unlocks it, and nothing typed while locked
+# reaches the terminal.
 # init must not have fallen back to the v1 session: a fallback there means
 # the split session failed.
 #
@@ -757,7 +760,7 @@ run_split_stage() {
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
         for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "JOB login 1" "JOB login 2" "TAB " "ECHO " \
-                      "CLEAR " "COLOUR " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
+                      "CLEAR " "COLOUR " "LOCK " "WRONG " "UNLOCK " "NOLEAK " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2

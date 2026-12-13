@@ -5,7 +5,8 @@
 # init starts it with the capabilities lib/seat.ritz lists, AUTHD_SEED_*.
 # It answers each request on its login channel (lib/serve.ritz); a login
 # starts a session (lib/session_host.ritz). On a display it serves the seat
-# line too: the seat's Hello, and SessionEnded once a session's job has
+# line too: the seat's Hello, its Unlock of a locked session, answered
+# with the password's verdict, and SessionEnded once a session's job has
 # ended. Requests are served one at a time, so a login's Argon2id work and
 # a refusal's delay hold up the next request, never the answer to this one.
 
@@ -22,10 +23,10 @@ import ritzlib.time { duration_ms }
 
 import cryptosec.argon2 { Argon2Params }
 
-import lib.authd { Authd, JobId, authd_new }
+import lib.authd { Authd, JobId, Verdict, authd_new }
 import lib.seat { AUTHD_SEED_CHANNEL, AUTHD_SEED_LOGIN, AUTHD_SEED_NAMESPACE, AUTHD_SEED_RESOLVER }
 import lib.seat { AUTHD_SEED_SEAT_JOB, AUTHD_SEED_SEAT_LINE, AUTHD_SEED_USERS, MSG_AUTHD }
-import lib.seat { SeatMessage, read_seat }
+import lib.seat { SeatMessage, UnlockAsk, UnlockReply, UnlockVerdict, read_seat }
 import lib.serve { serve }
 import lib.session_host { Seat, SessionHost }
 import lib.store { AccountStore }
@@ -164,7 +165,9 @@ fn answer(login: @CapHandle, reply: @Vec<u8>)
         Ok(_) => pass
         Err(e) => eprint("authd: a reply was not sent: {e.message()}\n")
 
-# Read the seat line: a Hello names the seat's pid.
+# Read the seat line: a Hello names the seat's pid, an Unlock asks for a
+# password to be checked. A message can carry a password, so each is wiped
+# once it has been acted on.
 fn serve_seat(authd: @&Authd<SessionHost>, msg: @&Message)
     let line: CapHandle = match authd.host().seat_line()
         Some(l) => l
@@ -176,8 +179,11 @@ fn serve_seat(authd: @&Authd<SessionHost>, msg: @&Message)
         match read_seat(msg, got.len())
             Ok(m) => act_on_seat(authd, m, got.sender())
             Err(e) => eprint("authd: seat line: {e.describe()}\n")
+        let payload: [u8] = @msg.payload
+        payload.secure_zero()
 
-# Act on `message` from the seat, `sender`: only its Hello means anything.
+# Act on `message` from the seat, `sender`: its Hello, and an Unlock from
+# the pid that said it.
 fn act_on_seat(authd: @&Authd<SessionHost>, message: SeatMessage, sender: u32)
     match message
         Hello =>
@@ -185,6 +191,28 @@ fn act_on_seat(authd: @&Authd<SessionHost>, message: SeatMessage, sender: u32)
             print("authd: the seat is pid {sender}\n")
         SessionStarted(_) => eprint("authd: the seat sent SessionStarted\n")
         SessionEnded(_) => eprint("authd: the seat sent SessionEnded\n")
+        Unlock(ask) =>
+            if authd.host().is_seat(sender)
+                answer_unlock(authd, ask)
+            else
+                eprint("authd: pid {sender}, not the seat, sent Unlock\n")
+        UnlockAnswer(_) => eprint("authd: the seat sent UnlockAnswer\n")
+
+# Check `ask`'s password for its session and tell the seat the verdict.
+fn answer_unlock(authd: @&Authd<SessionHost>, ask: UnlockAsk)
+    let verdict: UnlockVerdict = match authd.check_session(JobId { value: ask.job }, ask.password)
+        Accepted(_) => UnlockVerdict.Accepted
+        Rejected => UnlockVerdict.Rejected
+        Throttled => UnlockVerdict.Throttled
+    let said: StrView = match verdict
+        Accepted => "accepted"
+        Rejected => "rejected"
+        Throttled => "throttled"
+    print("authd: unlock of job {ask.job} {said}\n")
+    let reply = SeatMessage.UnlockAnswer(UnlockReply { job: ask.job, verdict: verdict })
+    match authd.host().tell_seat(reply)
+        Ok(_) => pass
+        Err(e) => eprint("authd: the seat missed UnlockAnswer: {e.message()}\n")
 
 # Forget each session whose job has ended, and tell the seat.
 fn reap_sessions(authd: @&Authd<SessionHost>)

@@ -9,17 +9,20 @@
 # display connections to the session's processes) and one end of a new
 # line whose other end the session holds, and says SessionStarted with
 # where both landed. When the session's job has ended it says SessionEnded,
-# and the greeter comes back.
+# and the greeter comes back. To unlock a locked session the seat sends
+# Unlock with the password typed, and authd answers UnlockAnswer with
+# whether it opens the account whose login made the job.
 #
-# A message is one op byte and fixed little-endian fields; decode checks
-# each op's exact length before it reads a field.
+# A message is one op byte and little-endian fields. Every op's are fixed
+# but Unlock's, which ends in a password: a length byte and that many
+# bytes. decode checks each frame's exact length before it reads a field.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
 import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
 import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 # The ipc message type of a request or reply on authd's login channel ('A' 'D').
 pub const MSG_AUTHD: u32 = 0x4144
@@ -50,22 +53,31 @@ pub const SESSION_SEED_CHANNEL: u32 = 1
 pub const SESSION_SEED_RESOLVER: u32 = 2
 pub const SESSION_SEED_SEAT_LINE: u32 = 3
 
-# The longest seat message, in bytes.
-const SEAT_FRAME_MAX: i64 = 29
+# The longest password an Unlock carries, in bytes.
+pub const MAX_UNLOCK_PASSWORD: i64 = 255
+
+# The byte after a frame's op and job id: an Unlock's password length,
+# whose bytes follow it, or an UnlockAnswer's verdict.
+const AFTER_JOB: i64 = 9
 
 # A seat message's op byte.
 enum SeatOp: u8
     Hello = 1
     Started = 2
     Ended = 3
+    Unlock = 4
+    UnlockAnswer = 5
 
 impl SeatOp
-    # The whole frame's length: the op byte and its fields.
-    fn frame_len(self: SeatOp) -> i64
+    # The length of the frame up to its variable part: the op byte and its
+    # fixed fields. Every op but Unlock has no variable part.
+    fn fixed_len(self: SeatOp) -> i64
         match self
             Hello => 1
-            Started => SEAT_FRAME_MAX   # job u64, session pid u32, job handle u64, line handle u64
-            Ended => 9          # job u64
+            Started => 29                   # job u64, pid u32, job handle u64, line handle u64
+            Ended => AFTER_JOB              # job u64
+            Unlock => AFTER_JOB + 1         # job u64, password length u8
+            UnlockAnswer => AFTER_JOB + 1   # job u64, verdict u8
 
 # A session authd started, as the seat is told of it. The handles are
 # where authd's grants landed in the seat's table.
@@ -75,11 +87,28 @@ pub struct NewSession
     job_handle: u64     # GRANT on the session's job
     line: u64           # the seat's end of the session's line
 
+# A password to check for a locked session.
+pub struct UnlockAsk
+    job: u64            # the locked session's job id
+    password: StrView   # views the frame it was decoded from, or the sender's text
+
+# authd's answer to an Unlock.
+pub enum UnlockVerdict: u8
+    Accepted = 1        # the password opens the account whose login made the job
+    Rejected = 2        # it does not, or no login made the job
+    Throttled = 3       # too many failures; try again later
+
+pub struct UnlockReply
+    job: u64
+    verdict: UnlockVerdict
+
 # What crosses a seat line.
 pub enum SeatMessage
     Hello               # seat -> authd: this pid is the seat
     SessionStarted(NewSession)
     SessionEnded(u64)   # the job id: everything in it has exited
+    Unlock(UnlockAsk)           # seat -> authd: check this password for the job's session
+    UnlockAnswer(UnlockReply)   # authd -> seat
 
 # Why a frame is not a seat message.
 pub enum SeatError
@@ -87,6 +116,8 @@ pub enum SeatError
     Short               # no op byte
     BadLength           # the frame is not its op's length
     UnknownOp           # the first byte is no seat operation
+    TooLong             # a password over MAX_UNLOCK_PASSWORD
+    BadVerdict          # an UnlockAnswer's verdict byte is no verdict
 
 impl SeatError
     # A sentence for a log.
@@ -96,6 +127,8 @@ impl SeatError
             Short => "no seat message"
             BadLength => "the frame is not its operation's length"
             UnknownOp => "no seat message has that operation"
+            TooLong => "the password is too long for a seat message"
+            BadVerdict => "no unlock verdict has that value"
 
 impl SeatMessage
     # The message written at the start of `out`: how many bytes.
@@ -104,7 +137,14 @@ impl SeatMessage
             Hello => SeatOp.Hello
             SessionStarted(_) => SeatOp.Started
             SessionEnded(_) => SeatOp.Ended
-        let need: i64 = op.frame_len()
+            Unlock(_) => SeatOp.Unlock
+            UnlockAnswer(_) => SeatOp.UnlockAnswer
+        let need: i64 = match self
+            Unlock(ask) =>
+                if ask.password.len > MAX_UNLOCK_PASSWORD
+                    return Err(SeatError.TooLong)
+                op.fixed_len() + ask.password.len
+            _ => op.fixed_len()
         if out.len < need
             return Err(SeatError.BufferTooSmall)
         out[0] = op as u8
@@ -116,6 +156,14 @@ impl SeatMessage
                 endian_write_u64_le(out, 13, s.job_handle)
                 endian_write_u64_le(out, 21, s.line)
             SessionEnded(job) => endian_write_u64_le(out, 1, job)
+            Unlock(ask) =>
+                endian_write_u64_le(out, 1, ask.job)
+                out[AFTER_JOB] = ask.password.len as u8
+                for i in 0..ask.password.len
+                    out[AFTER_JOB + 1 + i] = ask.password.get(i)
+            UnlockAnswer(reply) =>
+                endian_write_u64_le(out, 1, reply.job)
+                out[AFTER_JOB] = reply.verdict as u8
         Ok(need)
 
     # The message as one MSG_SEAT ipc message in `out`.
@@ -136,14 +184,23 @@ pub fn read_seat(msg: @Message, len: i64) -> Result<SeatMessage, SeatError>
     let payload: [u8] = @msg.payload
     decode_seat(payload[0..len])
 
-# The seat message `frame` holds, all of it.
+# The seat message `frame` holds, all of it. An Unlock's password views
+# `frame`.
 pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
     if frame.len < 1
         return Err(SeatError.Short)
     let op: SeatOp = match SeatOp.from(frame[0])
         Some(o) => o
         None => return Err(SeatError.UnknownOp)
-    if frame.len != op.frame_len()
+    if frame.len < op.fixed_len()
+        return Err(SeatError.BadLength)
+    let variable: i64 = match op
+        Unlock => frame[AFTER_JOB] as i64
+        Hello => 0
+        Started => 0
+        Ended => 0
+        UnlockAnswer => 0
+    if frame.len != op.fixed_len() + variable
         return Err(SeatError.BadLength)
     match op
         Hello => Ok(SeatMessage.Hello)
@@ -154,3 +211,14 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
             line: endian_read_u64_le(frame, 21),
         }))
         Ended => Ok(SeatMessage.SessionEnded(endian_read_u64_le(frame, 1)))
+        Unlock => Ok(SeatMessage.Unlock(UnlockAsk {
+            job: endian_read_u64_le(frame, 1),
+            password: strview_from_bytes(frame[AFTER_JOB + 1..frame.len]),
+        }))
+        UnlockAnswer =>
+            match UnlockVerdict.from(frame[AFTER_JOB])
+                Some(v) => Ok(SeatMessage.UnlockAnswer(UnlockReply {
+                    job: endian_read_u64_le(frame, 1),
+                    verdict: v,
+                }))
+                None => Err(SeatError.BadVerdict)

@@ -56,7 +56,8 @@ Prism:
 - prism-prompt (§4.1, `prism_prompt.ritz`, `prompt/`) draws a request's
   header and takes the password over its prompt channel
   (`protocol/prompt.ritz`, `MSG_AUTH`, passwords of at most 255 bytes).
-  prism-session does not start it yet (B4). No screen-capture path exists yet; the scene's
+  prism-session starts it only to unlock a locked session (`broker/lock.ritz`),
+  not yet for elevation (B4). No screen-capture path exists yet; the scene's
   `capture` is the one any path must use.
 - The Secure Attention chord of §5 is in prismd too: `SecureLayer.route_key`
   matches Ctrl+Alt+Del before any key reaches a surface, and so before the
@@ -397,8 +398,8 @@ Prism:
 - **B6 the personal phrase** (#5994): set at first login, stored by `authd` (after
   U2 #5951).
 
-U6 (#5955), the session lock, unlocks through B1 and B3. It is not a card
-here.
+U6, the session lock, unlocks through B1 and B3 (`broker/lock.ritz`).
+It is not a card here.
 - **B7 a QEMU gate** (#5995): `sudo` from a terminal, prompt via the chord, grant,
   the command runs, lease revoked. Negative cases: a client trying to draw
   above the scrim, keys that never reach the pty, a refused DISPLAY request.

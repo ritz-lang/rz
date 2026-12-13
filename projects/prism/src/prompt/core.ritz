@@ -6,8 +6,9 @@
 # and drawn in its own ink. The personal phrase, when the account has one,
 # is drawn in a third. The field is masked. A
 # wrong password allows another try, up to TRIES, and every answer wipes
-# what was typed. The prompt does no I/O: prompt/app.ritz sends the
-# password and feeds back the verdict.
+# what was typed. A locked session's prompt asks until the password is
+# right, and cannot be refused: the lock holds until it is. The prompt does
+# no I/O: prompt/app.ritz sends the password and feeds back the verdict.
 
 import ritzlib.cap {
     CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_EXECUTE, CAP_RIGHT_LIST, CAP_RIGHT_READ,
@@ -19,7 +20,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import backend.scanout { Scanout }
-import protocol.prompt { ElevateKind, Lifetime, MAX_PASSWORD, PromptHeader, Verdict }
+import protocol.prompt { ElevateKind, Lifetime, MAX_PASSWORD, PromptHeader, UnlockHeader, Verdict }
 import term.font { Face, paint_text }
 import types.rect { Size }
 
@@ -46,6 +47,7 @@ const SECONDS_PER_MINUTE: u32 = 60
 const CUT_MARK: StrView = "..."
 const FIELD_LABEL: StrView = "password: "
 const HINT: StrView = "Enter allows, Esc refuses"
+const UNLOCK_HINT: StrView = "Enter unlocks"
 const KEY_BS: u8 = 0x08
 const KEY_DEL: u8 = 0x7F
 const FIRST_PRINTABLE: u8 = 0x20
@@ -61,6 +63,11 @@ pub enum PromptEnd
     Asking      # it wants a password
     Approved    # prism-session accepted one
     Refused     # TRIES wrong passwords, or elevation is locked
+
+# What the password is for.
+enum Purpose
+    Elevate     # an elevation request: TRIES passwords, and Esc refuses
+    Unlock      # a locked session: as many as it takes, and no refusing
 
 # How a line is drawn, and what it is.
 pub enum Look
@@ -124,23 +131,44 @@ pub struct Prompt
     field: PasswordField
     shown_field: String     # the field's line: its label and a star a typed byte
     tries_left: i64
+    purpose: Purpose
     note: String            # why the last password failed; empty once typing starts again
 
 impl Prompt
     # The prompt for `header`, its text copied: the header may view a
     # message that is gone by the time the prompt is drawn.
     pub fn new(header: @PromptHeader) -> Prompt
-        var p: Prompt = Prompt {
+        var p: Prompt = Prompt.empty(Purpose.Elevate)
+        p.lay_out(header)
+        p.show_field()
+        p
+
+    # The prompt of a locked session, its phrase copied.
+    pub fn unlock(header: @UnlockHeader) -> Prompt
+        var p: Prompt = Prompt.empty(Purpose.Unlock)
+        p.add("This session is locked.", Look.Fact)
+        p.add("Type your password to unlock it.", Look.Fact)
+        p.add_phrase(header.phrase)
+        p.show_field()
+        p
+
+    fn empty(purpose: Purpose) -> Prompt
+        Prompt {
             header_text: string_new(),
             header_lines: vec_new<LineSpan>(),
             field: PasswordField.new(),
             shown_field: string_new(),
             tries_left: TRIES,
+            purpose: purpose,
             note: string_new(),
         }
-        p.lay_out(header)
-        p.show_field()
-        p
+
+    # True when the user may refuse the prompt: an elevation request, not
+    # a locked session.
+    pub fn can_cancel(self: @Prompt) -> bool
+        match self.purpose
+            Elevate => true
+            Unlock => false
 
     # The header's lines: the app, what it would get, the rights, the
     # lease, then the reason and the phrase when there are any.
@@ -158,10 +186,15 @@ impl Prompt
             var claim: String = string_new()
             format_into(@&claim, "it says: \"{h.reason}\"")
             self.add(claim.as_view(), Look.Claim)
-        if not h.phrase.is_empty()
-            var phrase: String = string_new()
-            format_into(@&phrase, "your phrase: {h.phrase}")
-            self.add(phrase.as_view(), Look.Phrase)
+        self.add_phrase(h.phrase)
+
+    # The user's phrase, when there is one.
+    fn add_phrase(self: @&Prompt, text: StrView)
+        if text.is_empty()
+            return
+        var phrase: String = string_new()
+        format_into(@&phrase, "your phrase: {text}")
+        self.add(phrase.as_view(), Look.Phrase)
 
     # Append `text`, cut to the panel, as a line of `look`.
     fn add(self: @&Prompt, text: StrView, look: Look)
@@ -201,6 +234,20 @@ impl Prompt
     # Act on prism-session's verdict on the typed password, which is wiped.
     pub fn answer(self: @&Prompt, verdict: Verdict) -> PromptEnd
         self.wipe()
+        match self.purpose
+            Elevate => self.answer_request(verdict)
+            Unlock => self.answer_unlock(verdict)
+
+    # An unlock's verdict: it asks again whatever is wrong.
+    fn answer_unlock(self: @&Prompt, verdict: Verdict) -> PromptEnd
+        self.note.clear()
+        match verdict
+            Accepted => return PromptEnd.Approved
+            Wrong => format_into(@&self.note, "wrong password")
+            Locked => format_into(@&self.note, "too many wrong passwords: wait, then try again")
+        PromptEnd.Asking
+
+    fn answer_request(self: @&Prompt, verdict: Verdict) -> PromptEnd
         match verdict
             Accepted => PromptEnd.Approved
             Locked => PromptEnd.Refused
@@ -238,7 +285,10 @@ impl Prompt
         out.push(Line { text: self.shown_field.as_view(), look: Look.Field })
         if not self.note.is_empty()
             out.push(Line { text: self.note.as_view(), look: Look.Note })
-        out.push(Line { text: HINT, look: Look.Hint })
+        let hint: StrView = match self.purpose
+            Elevate => HINT
+            Unlock => UNLOCK_HINT
+        out.push(Line { text: hint, look: Look.Hint })
         out
 
 

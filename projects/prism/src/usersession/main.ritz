@@ -11,8 +11,10 @@
 # On a display (--prism) it starts the session's programs from the app
 # registry and launches what they ask for on their session-control lines
 # (`broker.session`); each display connection comes from prism-session, on
-# the grant line authd made. On the text console (--console) it runs rzsh
-# on the console it inherited.
+# the grant line authd made. A `lock` request it passes to prism-session on
+# that line, which locks the display until the account's password is typed
+# into the trusted prompt. On the text console (--console) it runs rzsh on
+# the console it inherited.
 #
 # The login ends when the last of its programs exits: the session ends its
 # job, which takes whatever is still running in it, and itself last. authd
@@ -33,7 +35,8 @@ import ritzlib.time { sleep_ms }
 import lib.seat { SESSION_SEED_JOB, SESSION_SEED_SEAT_LINE }
 import broker.io { ControlMessage, ProcessIo }
 import broker.registry { Registry, load_registry }
-import broker.session { AfterExit, Session }
+import broker.request { ControlRequest }
+import broker.session { AfterExit, LaunchError, Session }
 import protocol.control { MSG_CONTROL }
 
 const APPS_PATH: StrView = "/etc/prism/apps.conf"
@@ -141,7 +144,8 @@ fn serve_control(session: @&Session<ProcessIo>)
             Some(m) => answer_control(session, m)
             None => return
 
-# Start the request in `message`, or say why not.
+# Do what `message` asks: lock the session, or start a program; or say
+# why not.
 fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage)
     let pid: i32 = message.pid
     let text: StrView = match message.request
@@ -150,13 +154,30 @@ fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage)
             let why: String = refusal.describe()
             print("session: control request from {pid} refused: {why.as_view()}\n")
             return
-    match session.submit(pid, text)
+    let request: ControlRequest = match session.check(pid, text)
+        Ok(r) => r
+        Err(e) =>
+            refused(pid, e)
+            return
+    if request.is_lock()
+        lock(session)
+        return
+    match session.launch(request)
         Ok(reply) =>
             match session.child(reply.pid)
                 Some(child) =>
                     let app: StrView = child.app.as_view()
                     print("session: launched {app}, pid {reply.pid}\n")
                 None => print("session: launched `{text}`, pid {reply.pid}\n")
-        Err(e) =>
-            let why: String = e.describe()
-            print("session: control request from {pid} refused: {why.as_view()}\n")
+        Err(e) => refused(pid, e)
+
+# Ask prism-session to lock the display.
+fn lock(session: @&Session<ProcessIo>)
+    print("session: locking\n")
+    match session.io().lock_seat()
+        Ok(_) => pass
+        Err(e) => eprint("session: cannot lock: {e.message()}\n")
+
+fn refused(pid: i32, e: LaunchError)
+    let why: String = e.describe()
+    print("session: control request from {pid} refused: {why.as_view()}\n")

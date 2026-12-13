@@ -36,7 +36,22 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   CLEAR   `clear` leaves the screen blank but for one fresh prompt.
   COLOUR  `printf '\033[31mRED\033[0m\n'` draws RED in a red ink: the gate
           samples the glyph pixels of that row and requires red ones.
-  DOOM    `printf "\033]5466;$PRISM_CONTROL_TOKEN;launch doom\007"` in the
+  LOCK    `printf "\033]5466;$PRISM_CONTROL_TOKEN;lock\007"` in the shell
+          asks the session to lock: prismd logs `locked`, prism-session
+          starts an unlock prompt for the login's job, and after the lock
+          prismd puts a connection on its secure layer, which owns the
+          keyboard.
+  NOLEAK  past the prompt's arm delay, `echo LEAKED` and Enter are typed:
+          they go to the prompt, as a password, never to the terminal.
+  WRONG   authd rejects that unlock of the job, no sooner than its
+          REJECT_DELAY_MS, prism-session refuses it, prismd does not
+          unlock, and LEAKED is not on screen.
+  UNLOCK  the login's password: authd accepts, prismd and prism-session
+          both log the unlock.
+  NOLEAK  the terminal's prompt is back, `echo unlocked` prints `unlocked`,
+          and LEAKED is nowhere on screen: no key typed while locked
+          reached the terminal.
+  DOOM   `printf "\033]5466;$PRISM_CONTROL_TOKEN;launch doom\007"` in the
           shell, quoting the token prismterm gave it: prismterm relays
           `launch doom` to the session, which starts /bin/doom on a display
           connection of its own. The serial log must show the session's
@@ -73,7 +88,8 @@ phase, named as its failure would name it.
 
 `prism_m1.py selftest` exercises the ready-line parser, the PPM
 readback/decoder, the text and colour assertions, the second-client verdict,
-the launch and connection parsers and the key encoder without a guest; test_prism_boot.sh runs it before the
+the launch and connection parsers, the lock and unlock parsers and the key
+encoder without a guest; test_prism_boot.sh runs it before the
 live boot.
 
 Exit: 0 pass (watch or selftest); 1 a phase failed or QEMU exited; 3 a
@@ -191,6 +207,8 @@ DOOM_APP = "doom"
 # rzsh expands $PRISM_CONTROL_TOKEN inside double quotes and leaves `\0`
 # for printf.
 DOOM_LAUNCH = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;launch doom\\007"'
+# The shell's request that the session lock, through the same OSC.
+LOCK_COMMAND = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;lock\\007"'
 # DOOM's own line once prismd took its fullscreen surface.
 DOOM_CLIENT_LINE = "doom: a Prism client"
 # The menu's QUIT from play: Escape brings the menu up on NEW GAME, Down
@@ -282,6 +300,83 @@ def new_connection(conns: list[Connection], before: int, pid: int | None) -> Con
         if conn.id != held and (pid is None or conn.pid == pid):
             return conn
     return None
+
+
+# The session lock. prismd's word that it locked and unlocked; the trusted
+# prompt prism-session started for the job, and the connection prismd put on
+# its secure layer (the prompt's surface, which owns the keyboard); authd's
+# verdict on each password typed there; prism-session's refusal or unlock.
+_LOCKED = re.compile(r"prismd: locked\b")
+_UNLOCKED = re.compile(r"prismd: unlocked\b")
+_UNLOCK_PROMPT = re.compile(r"prism-session: unlock prompt pid (\d+) for job (\d+)")
+_SECURE_LAYER = re.compile(r"prismd: connection (\d+) is on the secure layer")
+_UNLOCK_VERDICT = re.compile(r"authd: unlock of job (\d+) (accepted|rejected|throttled)\b")
+_UNLOCK_REFUSED = re.compile(r"prism-session: job (\d+) unlock refused")
+_JOB_UNLOCKED = re.compile(r"prism-session: job (\d+) unlocked")
+# Keys struck in the first 300 ms after the prompt's surface appears are
+# dropped by design; the gate waits this long before it types there.
+LOCK_ARM_S = 1.0
+# Typed while locked: it must reach the prompt, as a wrong password, and
+# never the terminal.
+LEAK_COMMAND = "echo LEAKED"
+LEAK_TEXT = "LEAKED"
+UNLOCKED_COMMAND = "echo unlocked"
+UNLOCKED_TEXT = "unlocked"
+
+
+@dataclass(frozen=True)
+class LockedPrompt:
+    """The lock as the serial log shows it: prismd's locked line, the
+    prompt prism-session started (its pid and job), and the connection
+    prismd put on the secure layer after the lock."""
+
+    locked_at: int
+    pid: int
+    job: int
+    connection: int
+
+
+def locked_prompt(text: str, since: int = 0) -> LockedPrompt | None:
+    """The first lock at or after offset `since`, once its prompt line and a
+    secure-layer line after it are both logged; None until then. A
+    secure-layer line from before the lock (the greeter's) does not count."""
+    locked = _LOCKED.search(text, since)
+    if locked is None:
+        return None
+    prompt = _UNLOCK_PROMPT.search(text, locked.end())
+    secure = _SECURE_LAYER.search(text, locked.end())
+    if prompt is None or secure is None:
+        return None
+    return LockedPrompt(locked.start(), int(prompt.group(1)), int(prompt.group(2)),
+                        int(secure.group(1)))
+
+
+@dataclass(frozen=True)
+class UnlockLog:
+    """What the serial log says of job `job`'s lock after an offset: authd's
+    verdicts in order, prism-session's refusals, and whether prismd and
+    prism-session both unlocked."""
+
+    verdicts: tuple[str, ...]
+    refused: int
+    prismd_unlocked: bool
+    job_unlocked: bool
+
+
+def unlock_log(text: str, job: int, since: int = 0) -> UnlockLog:
+    """The unlock lines for `job` from offset `since` on."""
+    tail = text[since:]
+    return UnlockLog(
+        tuple(m.group(2) for m in _UNLOCK_VERDICT.finditer(tail) if int(m.group(1)) == job),
+        sum(1 for m in _UNLOCK_REFUSED.finditer(tail) if int(m.group(1)) == job),
+        _UNLOCKED.search(tail) is not None,
+        any(int(m.group(1)) == job for m in _JOB_UNLOCKED.finditer(tail)),
+    )
+
+
+def leaked(lines: list[str]) -> bool:
+    """Whether the text typed while locked shows anywhere on the screen."""
+    return any(LEAK_TEXT in line for line in lines)
 
 
 # Typing for commands the high-level key strings do not spell out: the
@@ -580,6 +675,59 @@ def selftest() -> int:
     for keys in (launch_keys, DOOM_QUIT_MENU, type_keys(BACK_COMMAND)):
         fbcon_screen.parse_keys(keys)  # raises if the sequence is malformed
 
+    lock_keys = type_keys(LOCK_COMMAND)
+    if "shift-4" not in lock_keys or not lock_keys.endswith("shift-apostrophe"):
+        print(f"FAIL: selftest lock keys: {lock_keys}")
+        return EXIT_FAIL
+    for keys in (lock_keys + " ret", type_keys(LEAK_COMMAND) + " ret",
+                 type_keys(UNLOCKED_COMMAND) + " ret", prism_session.PASSWORD):
+        fbcon_screen.parse_keys(keys)  # raises if the sequence is malformed
+
+    greeter = "prismd: connection 1 is on the secure layer\n"
+    lock_log = (greeter + "session: locking\nprism-session: job 7 locked\nprismd: locked\n"
+                "prism-session: unlock prompt pid 31 for job 7\nprismd: connection 5 for pid 31\n"
+                "prismd: connection 5 is on the secure layer\n")
+    lock_cases = [
+        ("", None),
+        (greeter + "session: locking\nprismd: locked\n", None),
+        # The greeter's secure-layer line came before the lock: not the prompt's.
+        (greeter + "prismd: locked\nprism-session: unlock prompt pid 31 for job 7\n", None),
+        (lock_log, LockedPrompt(lock_log.index("prismd: locked"), 31, 7, 5)),
+        ("prismd: unlocked\nprism-session: unlock prompt pid 31 for job 7\n"
+         "prismd: connection 5 is on the secure layer\n", None),
+    ]
+    for text, want in lock_cases:
+        got = locked_prompt(text)
+        if got != want:
+            print(f"FAIL: selftest locked prompt {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+    if locked_prompt(lock_log, len(lock_log)) is not None:
+        print("FAIL: selftest a lock before the offset counts")
+        return EXIT_FAIL
+
+    wrong = lock_log + ("authd: unlock of job 8 accepted\nauthd: unlock of job 7 rejected\n"
+                        "prism-session: job 7 unlock refused\n")
+    right = wrong + ("authd: unlock of job 7 accepted\nprismd: unlocked\n"
+                     "prism-session: job 7 unlocked\n")
+    unlock_cases = [
+        (lock_log, 7, UnlockLog((), 0, False, False)),
+        (wrong, 7, UnlockLog(("rejected",), 1, False, False)),
+        (right, 7, UnlockLog(("rejected", "accepted"), 1, True, True)),
+        (right, 8, UnlockLog(("accepted",), 0, True, False)),
+        ("authd: unlock of job 7 throttled\n", 7, UnlockLog(("throttled",), 0, False, False)),
+    ]
+    for text, job, want in unlock_cases:
+        got_log = unlock_log(text, job)
+        if got_log != want:
+            print(f"FAIL: selftest unlock log {text!r} job {job}: got {got_log}, want {want}")
+            return EXIT_FAIL
+    if unlock_log(right, 7, len(wrong)) != UnlockLog(("accepted",), 0, True, True):
+        print("FAIL: selftest unlock log from an offset")
+        return EXIT_FAIL
+    if not leaked(["rzsh> echo LEAKED", "LEAKED"]) or leaked(["rzsh> echo unlocked", "unlocked"]):
+        print("FAIL: selftest leaked text")
+        return EXIT_FAIL
+
     kvm_cases = [
         (["-cpu", "Haswell-v1"], False),
         (["-enable-kvm"], True),
@@ -651,7 +799,7 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, second connection, key budget)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget)")
     return 0
 
 
@@ -1015,6 +1163,96 @@ def _doom(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """LOCK, NOLEAK, WRONG, UNLOCK and NOLEAK: the shell locks the session
+    and the trusted prompt takes the keyboard; a command typed there is a
+    wrong password that leaves it locked, the login's password unlocks it,
+    and the terminal takes keys again without having seen any typed while
+    locked."""
+    serial = state.serial_path
+    job = session_jobs(_serial(serial))[0]
+    since = len(_serial(serial))
+    state.send(qmp, type_keys(LOCK_COMMAND) + " ret")
+    if state.wait(
+        qmp, "prismd to lock the session",
+        lambda _q: _LOCKED.search(_serial(serial), since) is not None,
+    ) is None:
+        return False
+    lock = state.wait(
+        qmp, "the unlock prompt on prismd's secure layer",
+        lambda _q: locked_prompt(_serial(serial), since),
+    )
+    if lock is None:
+        return False
+    if lock.job != job:
+        print(f"FAIL: the unlock prompt is for job {lock.job}, not the session's job {job}")
+        return False
+    print("LOCK the session is locked; the trusted prompt holds the keyboard")
+    print(f"LOCK prompt pid {lock.pid} for job {job} on secure connection {lock.connection}")
+
+    # The prompt drops what is struck before it arms; then everything typed
+    # goes to it, so the command is a password, and a wrong one.
+    time.sleep(LOCK_ARM_S)
+    state.send(qmp, type_keys(LEAK_COMMAND) + " ret")
+    entered = time.monotonic()
+    def answered(_q) -> UnlockLog | None:
+        # A rejection is answered once prism-session refused it too; any
+        # other verdict is the failure, reported as soon as it is logged.
+        log = unlock_log(_serial(serial), job, since)
+        if not log.verdicts or (log.verdicts[0] == "rejected" and not log.refused):
+            return None
+        return log
+
+    refused = state.wait(qmp, f"authd to reject the unlock of job {job}", answered)
+    if refused is None:
+        return False
+    waited_ms = (time.monotonic() - entered) * 1000
+    if refused.verdicts[0] != "rejected":
+        print(f"FAIL: authd's first unlock verdict for job {job} is {refused.verdicts[0]}, not rejected")
+        return False
+    if refused.prismd_unlocked or refused.job_unlocked:
+        print(f"FAIL: a wrong password unlocked job {job}")
+        return False
+    if waited_ms < AUTHD_REJECT_DELAY_MS:
+        print(f"FAIL: the unlock was refused {waited_ms:.0f} ms after Enter, "
+              f"before authd's {AUTHD_REJECT_DELAY_MS} ms delay")
+        return False
+    frame = state.shot(qmp)
+    if frame is None:
+        print("FAIL: no screendump while locked")
+        return False
+    if leaked(frame.screen().lines):
+        print(f"FAIL: `{LEAK_COMMAND}` typed while locked shows on screen")
+        return False
+    print("WRONG a wrong password left the session locked")
+
+    def unlocked(_q) -> bool:
+        log = unlock_log(_serial(serial), job, since)
+        return "accepted" in log.verdicts and log.prismd_unlocked and log.job_unlocked
+
+    state.send(qmp, prism_session.PASSWORD)
+    if state.wait(
+        qmp, f"authd to accept the unlock of job {job} and the session to unlock", unlocked,
+    ) is None:
+        return False
+    print("UNLOCK the login password unlocked the session")
+
+    if state.wait_screen(qmp, "the terminal's prompt after unlock", lambda s: s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(UNLOCKED_COMMAND) + " ret")
+    back = state.wait_screen(
+        qmp, "echo unlocked typed into the terminal after unlock",
+        lambda s: s.has(UNLOCKED_TEXT) and s.prompt_ready(),
+    )
+    if back is None:
+        return False
+    if leaked(back.lines):
+        print(f"FAIL: `{LEAK_COMMAND}`, typed while locked, reached the terminal")
+        return False
+    print("NOLEAK no key typed while locked reached the terminal; it takes keys again")
+    return True
+
+
 def watch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -1055,6 +1293,9 @@ def watch(args: argparse.Namespace) -> int:
         ) is None:
             return EXIT_FAIL
         print("COLOUR printed RED in red ink")
+
+        if not _lock(state, qmp):
+            return EXIT_FAIL
 
         if not _doom(state, qmp):
             return EXIT_FAIL

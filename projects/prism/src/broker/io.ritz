@@ -17,6 +17,11 @@
 # requests (`control_message`). The pipe closes after the grant, so a child
 # waiting on it never waits for a handle that is not coming.
 #
+# prism-session starts prism-prompt itself, not from the registry
+# (`start_prompt`): a display connection, then one end of a fresh prompt
+# channel (protocol.prompt), whose other end it keeps. A user session asks
+# prism-session to lock it on its grant line (`lock_seat`).
+#
 # Revoking a capability revokes every copy granted from it, so this process
 # keeps both ends of each channel it made for as long as the connection or
 # line is in use, and revokes them to end it: the child's and prismd's
@@ -38,7 +43,8 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import broker.bundle { DisplayAccess }
+import broker.bundle { BUFFERS_PER_SURFACE, DisplayAccess }
+import broker.registry { DisplayRole }
 import broker.route { DisplayPeer, GrantLine, Wired }
 import broker.session { BrokerIo }
 import protocol.broker { BrokerMessage }
@@ -78,6 +84,14 @@ struct ControlLine
     endpoint: CapHandle         # this process's end
     theirs: CapHandle           # the end the child's copy was granted from
     connection: i64
+
+# A prism-prompt this process started: its pid, its display connection,
+# and both ends of its prompt channel, the first this process's.
+pub struct PromptChild
+    pid: i32
+    connection: u32
+    channel: CapHandle
+    theirs: CapHandle
 
 # Why a message on a control line is not a request.
 pub enum ControlRefusal
@@ -164,6 +178,78 @@ impl ProcessIo
                 # Empty (Again), or a peer gone until its child is reaped.
                 Err(_) => pass
         None
+
+    # Ask prism-session, on the grant line, to lock this session. Err(NoSys)
+    # for an io with no grant line: only a user session has one.
+    pub fn lock_seat(self: @ProcessIo) -> Result<(), Errno>
+        match self.display
+            Some(route) =>
+                match route
+                    Seat(line) => line.tell(GrantMessage.Lock)
+                    Prismd(_) => Err(Errno.NoSys)
+            None => Err(Errno.NoSys)
+
+    # Start `program` as a trusted prompt with a display connection to
+    # prismd and a prompt channel, nothing else. On an Err nothing of it is
+    # left running or connected.
+    pub fn start_prompt(self: @&ProcessIo, program: StrView) -> Result<PromptChild, Errno>
+        let route: DisplayRoute = match self.display
+            Some(d) => d
+            None => return Err(Errno.NoSys)
+        match route
+            Prismd(_) => pass
+            Seat(_) => return Err(Errno.NoSys)
+        let no_args: [0]StrView = []
+        let pid: i32 = self.spawn(program, @no_args)?
+        match self.hand_prompt(@route, pid)
+            Ok(child) => Ok(child)
+            Err(e) =>
+                let _ = self.kill(pid)
+                let _ = self.reap(pid)
+                Err(e)
+
+    # Take back what `start_prompt` gave `prompt`: its connection and its
+    # channel. The child is reaped as any other, by `reap`.
+    pub fn end_prompt(self: @&ProcessIo, prompt: @PromptChild)
+        let _ = prompt.channel.revoke()
+        let _ = prompt.theirs.revoke()
+        let _ = self.revoke_display(prompt.connection as i64)
+
+    # Grant the prompt `pid` its display connection and its channel's end.
+    fn hand_prompt(self: @&ProcessIo, route: @DisplayRoute, pid: i32) -> Result<PromptChild, Errno>
+        let slot: i64 = match self.slot(pid)
+            Some(s) => s
+            None => return Err(Errno.Srch)
+        let feed: Fd = match self.children[slot].feed
+            Some(f) => f
+            None => return Err(Errno.BadF)
+        let grant: Grant = Grant { pid: pid, feed: feed, id: self.take_connection_id() }
+        let granted: Result<PromptChild, Errno> = self.grant_prompt(route, @grant)
+        self.close_feed(slot)
+        granted
+
+    fn grant_prompt(self: @&ProcessIo, route: @DisplayRoute,
+                    grant: @Grant) -> Result<PromptChild, Errno>
+        let access = DisplayAccess {
+            role: DisplayRole.Toplevel,
+            buffers: BUFFERS_PER_SURFACE,
+            wm: false,
+            fullscreen: false,
+            auth: false,
+            control: false,
+        }
+        let client_end: CapHandle = self.connect(route, grant, @access)?
+        match send_prompt_ends(grant, client_end)
+            Ok(pair) =>
+                Ok(PromptChild {
+                    pid: grant.pid,
+                    connection: grant.id,
+                    channel: pair.endpoint_a,
+                    theirs: pair.endpoint_b,
+                })
+            Err(e) =>
+                let _ = self.disconnect(route, grant.id)
+                Err(e)
 
     # The index of the child with `pid`, or None.
     fn slot(self: @&ProcessIo, pid: i32) -> Option<i64>
@@ -393,6 +479,18 @@ pub fn accept_control(
     match read_control(msg, got.len())
         Ok(text) => Ok(text)
         Err(e) => Err(ControlRefusal.Malformed(e))
+
+# Send the prompt `client_end`, its display connection, then the end of a
+# new prompt channel; the channel, when both went.
+fn send_prompt_ends(grant: @Grant, client_end: CapHandle) -> Result<ChannelPair, Errno>
+    send_handle(@grant.feed, client_end)?
+    let pair: ChannelPair = channel_create()?
+    match hand_end(@pair.endpoint_b, grant)
+        Ok(_) => Ok(pair)
+        Err(e) =>
+            let _ = pair.endpoint_a.revoke()
+            let _ = pair.endpoint_b.revoke()
+            Err(e)
 
 # Revoke both ends of a control line: the child's copy goes with them.
 fn drop_line(line: @ControlLine)

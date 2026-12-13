@@ -152,7 +152,12 @@ and handles:
 - **Lock:** ask prismd to lock. prismd already holds the only INPUT
   capability, so it simply stops routing input to the session's windows and
   shows the trusted prompt. Unlock sends the password to authd. The kernel
-  is not involved.
+  is not involved. In Prism the session sends `Lock` on its grant line;
+  prism-session tells prismd (`Lock` on the broker channel), starts
+  prism-prompt on the secure layer, and passes each password to authd as
+  `Unlock` on the seat line. authd checks it against the account whose login
+  made the job, as a login's is, and opens no keys: the session's stay
+  loaded. Only its `Accepted` unlocks (`prism/src/broker/lock.ritz`).
 
 The same session program serves Prism and the text console. Today's
 prism-session splits into the greeter (an ordinary Prism client) and this
