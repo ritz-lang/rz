@@ -88,6 +88,7 @@ import sema_type
 import diag           # diag_inst_notes_into
 import view_life      # view_life_note_move: where a view's root moves
 import ritzlib.string
+import compile_arena  # compile_new: the checker's state, a fn's OwnedBinds
 
 const OC_INIT_CAP: i32 = 16
 # Deeper than any real struct nesting; stops a malformed recursive type.
@@ -109,11 +110,6 @@ const OC_EV_USE: i32 = 2
 const OC_EV_HEAD: i32 = 3
 const OC_EV_BREAK: i32 = 4
 
-# The snapshots of the move state (oc_snapshot): a header of the count and
-# the field-move log's length, then per live binding moved, its line and
-# column, shadow, fmoved and fshadow.
-const OC_SNAP_INTS: i32 = 6
-const OC_SNAP_HDR: i32 = 2
 
 # A block on the hook stack: one that is a block for the move check (its own
 # scope), or one that isn't: the fn body, held by own_check_begin_fn's scope,
@@ -170,6 +166,30 @@ struct FieldMove
     line: i32
     col: i32
 
+# One live binding's move state, as a snapshot keeps it.
+struct OcSnapBind
+    moved: bool
+    move_line: i32
+    move_col: i32
+    shadow: i32
+    fmoved: i32
+    fshadow: i32
+
+# The move state at one point (oc_snapshot): the field-move log's length then,
+# and each live binding's state, in `live`'s order.  No bindings is the empty
+# snapshot, which restores and joins as nothing.
+struct OcSnap
+    fm_len: i32
+    binds: Vec<OcSnapBind>
+
+# A loop head's view of one live binding (oc_loop_exit): moved there, where,
+# and its moved fields.
+struct OcHead
+    moved: bool
+    move_line: i32
+    move_col: i32
+    fmoved: i32
+
 struct OcState
     module: *Module      # the module any_drop was found for
     has_drop: i32        # 1 when it has an `impl Drop`; -1 not yet known
@@ -197,6 +217,10 @@ struct OcState
     # matches and loops being walked.
     blocks: Vec<i32>
     saved: Vec<i64>
+    # The hook stack's snapshots: an `if`'s states before and after its
+    # then-arm, the arms' state before them and the join of those that fall
+    # through.
+    snaps: Vec<OcSnap>
     body_pending: i32    # the kind the next statement list is (OC_BLOCK_*), or 0
     # How many diagnostics oc_out holds (own_check_flush).
     errors: i32
@@ -214,7 +238,7 @@ var OC_STATE: *OcState = null
 fn oc() -> *OcState
     if OC_STATE != null
         return OC_STATE
-    let o: *OcState = calloc(1, sizeof(OcState)) as *OcState
+    let o: *OcState = compile_new<OcState>()
     OC_STATE = o
     o.loop_base = 0 - 1
     o.match_scrut = 0 - 1
@@ -595,8 +619,7 @@ fn oc_annotate(sm: *Sema, name: StrView)
         return
     var ob: *OwnedBinds = f.own_binds
     if ob == null
-        ob = malloc(sizeof(OwnedBinds)) as *OwnedBinds
-        ob.names = vec_new<StrView>()
+        ob = compile_new<OwnedBinds>()
         f.own_binds = ob
     var i: i32 = 0
     while i < ob.names.len() as i32
@@ -2074,19 +2097,19 @@ fn oc_ev_find(o: *OcState, kind: i32, id: i32, depth: i32) -> *LoopEvent
 
 # Report the recorded use `ev` of `b`, given its state at the loop head
 # (`head`: [moved, line, col, fmoved]).  Returns 1 if it was an error.
-fn oc_report_loop_use(sm: *Sema, ev: *LoopEvent, b: *OcBind, head: *i32) -> bool
+fn oc_report_loop_use(sm: *Sema, ev: *LoopEvent, b: *OcBind, head: @OcHead) -> bool
     let borrow: i32 = ev.a & 1
-    if ev.b != 0 and (((ev.a & 2) != 0 and head[0] == 1) or own_set_and(head[3], ev.e) != 0)
+    if ev.b != 0 and (((ev.a & 2) != 0 and head.moved) or own_set_and(head.fmoved, ev.e) != 0)
         # In a deferred statement: reported at the `defer`.
         oc_error_defer_at(sm, ev.b, ev.f, b)
         return true
-    if (ev.a & 2) != 0 and head[0] == 1
+    if (ev.a & 2) != 0 and head.moved
         if borrow == 1
             oc_error_borrow_at(sm, ev.c, ev.d, b)
         else
-            oc_error_use_at(sm, ev.c, ev.d, b, head[1], head[2])
+            oc_error_use_at(sm, ev.c, ev.d, b, head.move_line, head.move_col)
         return true
-    let hit: i32 = own_set_and(head[3], ev.e)
+    let hit: i32 = own_set_and(head.fmoved, ev.e)
     if hit == 0
         return false
     if borrow == 1
@@ -2103,28 +2126,25 @@ fn oc_loop_exit(sm: *Sema, old: i32)
     let o: *OcState = oc()
     let depth: i32 = o.loop_depth
     let n: i32 = (o.live.len() as i32)
-    var head: *i32 = null
-    if n > 0
-        head = malloc((n as i64) * 16) as *i32
+    var heads: Vec<OcHead> = vec_with_cap<OcHead>(n as i64)
     var i: i32 = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
-        let h: *i32 = head + i * 4
-        h[0] = 0
-        h[3] = 0
+        var h: OcHead = OcHead { moved: false, move_line: 0, move_col: 0, fmoved: 0 }
         if o.last_pop_dead == 0
-            h[3] = b.fmoved
+            h.fmoved = b.fmoved
             if b.moved
-                h[0] = 1
-                h[1] = b.move_line
-                h[2] = b.move_col
+                h.moved = true
+                h.move_line = b.move_line
+                h.move_col = b.move_col
         let hv: *LoopEvent = oc_ev_find(o, OC_EV_HEAD, b.id, depth)
         if hv != null
-            if h[0] == 0 and hv.b == 1
-                h[0] = 1
-                h[1] = hv.c
-                h[2] = hv.d
-            h[3] = own_set_or(h[3], hv.e)
+            if not h.moved and hv.b == 1
+                h.moved = true
+                h.move_line = hv.c
+                h.move_col = hv.d
+            h.fmoved = own_set_or(h.fmoved, hv.e)
+        heads.push(h)
         i += 1
     var j: i32 = 0
     while j < (o.loop_ev.len() as i32)
@@ -2138,7 +2158,7 @@ fn oc_loop_exit(sm: *Sema, old: i32)
                 bi -= 1
             var reported: bool = false
             if bi >= 0
-                reported = oc_report_loop_use(sm, ev, oc_live_at(o, bi), head + bi * 4)
+                reported = oc_report_loop_use(sm, ev, oc_live_at(o, bi), @heads[bi as i64])
             if bi >= 0 and not reported and depth > 1
                 # Still shadowed in the enclosing loop.
                 let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, ev.id, depth)
@@ -2155,21 +2175,21 @@ fn oc_loop_exit(sm: *Sema, old: i32)
     i = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
-        let h: *i32 = head + i * 4
+        let h: OcHead = heads[i as i64]
         let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, b.id, depth)
         let bv: *LoopEvent = oc_ev_find(o, OC_EV_BREAK, b.id, depth)
         var am: bool = false
         var al: i32 = 0
         var ac: i32 = 0
-        var fm: i32 = h[3]
+        var fm: i32 = h.fmoved
         if sv != null and sv.b == 1
             am = true
             al = sv.c
             ac = sv.d
-        else if h[0] == 1
+        else if h.moved
             am = true
-            al = h[1]
-            ac = h[2]
+            al = h.move_line
+            ac = h.move_col
         else if bv != null and bv.b == 1
             am = true
             al = bv.c
@@ -2187,8 +2207,6 @@ fn oc_loop_exit(sm: *Sema, old: i32)
             b.shadow = sv.a
             b.fshadow = sv.f
         i += 1
-    if head != null
-        free(head as *u8)
     var w: i32 = 0
     j = 0
     while j < (o.loop_ev.len() as i32)
@@ -2212,7 +2230,7 @@ fn oc_loop_jump(sm: *Sema, is_continue: i32)
     if oc_scope_is_dead(o) == 1
         return
     let dbase: i32 = o.loop_dstart.get(o.loop_depth as i64)
-    var snap: *i32 = null
+    var snap: OcSnap = oc_snap_empty()
     if (o.defer_stmts.len() as i32) > dbase
         snap = oc_snapshot()
         oc_unwind(sm, dbase)
@@ -2233,9 +2251,7 @@ fn oc_loop_jump(sm: *Sema, is_continue: i32)
                     ev.d = b.move_col
                 ev.e = own_set_or(ev.e, b.fmoved)
         i += 1
-    if snap != null
-        oc_restore(snap)
-        free(snap as *u8)
+    oc_restore(@snap)
 
 # --- Definite initialisation (§13.6) ---------------------------------
 #
@@ -2353,34 +2369,30 @@ fn oc_check_jump_drop(sm: *Sema, stmt: *Stmt)
 # Join the current state with `snap`'s for what is unwritten (ritz0's
 # _keep_unwritten): a part unwritten on either path may be unwritten here.
 # Moves keep their own (older) rule.
-fn oc_keep_unwritten(snap: *i32)
-    if snap == null
-        return
+fn oc_keep_unwritten(snap: @OcSnap)
     let o: *OcState = oc()
-    var n: i32 = snap[0]
-    if n > (o.live.len() as i32)
-        n = (o.live.len() as i32)
+    let n: i32 = oc_snap_reach(o, snap)
     var i: i32 = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
-        let r: *i32 = oc_snap_rec(snap, i)
+        let r: OcSnapBind = snap.binds[i as i64]
         if b.uninit_line != 0
-            if r[0] == 1 and r[1] < 0 and not b.moved
+            if r.moved and r.move_line < 0 and not b.moved
                 b.moved = true
-                b.move_line = r[1]
-                b.move_col = r[2]
+                b.move_line = r.move_line
+                b.move_col = r.move_col
             var back: i32 = 0
             var p: i32 = 0
             while p < oc_path_count(b)
-                if own_set_has(r[4], p) and not own_set_has(b.fmoved, p)
-                    let at: i32 = oc_fm_latest_below(o, b.id, p, snap[1]).unwrap_or(-1)
+                if own_set_has(r.fmoved, p) and not own_set_has(b.fmoved, p)
+                    let at: i32 = oc_fm_latest_below(o, b.id, p, snap.fm_len).unwrap_or(-1)
                     if at >= 0
                         let fr: *FieldMove = o.fm_loc.get_ptr(at as i64)
                         if fr.line < 0
                             back = own_set_or(back, own_set_bit(p))
                 p += 1
             if back != 0
-                oc_fm_repush(o, b.id, back, snap[1], 1)
+                oc_fm_repush(o, b.id, back, snap.fm_len, 1)
                 b.fmoved = own_set_or(b.fmoved, back)
         i += 1
 
@@ -2415,28 +2427,30 @@ fn oc_raw_written(sm: *Sema, e: *Expr)
 
 # --- Snapshots: `if` and arm merges (ritz0's If handling) ---------------------------------
 
-fn oc_snap_rec(snap: *i32, i: i32) -> *i32
-    snap + OC_SNAP_HDR + i * OC_SNAP_INTS
+# The snapshot of no bindings.
+fn oc_snap_empty() -> OcSnap
+    OcSnap { fm_len: 0, binds: vec_new<OcSnapBind>() }
 
-fn oc_snapshot() -> *i32
+fn oc_snapshot() -> OcSnap
     let o: *OcState = oc()
-    if (o.live.len() as i32) == 0
-        return null
-    let snap: *i32 = malloc((((o.live.len() as i32) * OC_SNAP_INTS + OC_SNAP_HDR) * 4) as i64) as *i32
-    snap[0] = (o.live.len() as i32)
-    snap[1] = (o.fm_loc.len() as i32)
-    var i: i32 = 0
-    while i < (o.live.len() as i32)
+    let n: i32 = o.live.len() as i32
+    if n == 0
+        return oc_snap_empty()
+    var snap: OcSnap = OcSnap { fm_len: o.fm_loc.len() as i32,
+        binds: vec_with_cap<OcSnapBind>(n as i64) }
+    for i in 0..n
         let b: *OcBind = oc_live_at(o, i)
-        let r: *i32 = oc_snap_rec(snap, i)
-        r[0] = b.moved as i32
-        r[1] = b.move_line
-        r[2] = b.move_col
-        r[3] = b.shadow
-        r[4] = b.fmoved
-        r[5] = b.fshadow
-        i += 1
+        snap.binds.push(OcSnapBind { moved: b.moved, move_line: b.move_line, move_col: b.move_col,
+            shadow: b.shadow, fmoved: b.fmoved, fshadow: b.fshadow })
     snap
+
+# How many of `snap`'s bindings are still live: the leading ones, as `live`
+# only grows and shrinks at its end.
+fn oc_snap_reach(o: *OcState, snap: @OcSnap) -> i32
+    let n: i32 = snap.binds.len() as i32
+    if n > (o.live.len() as i32)
+        return o.live.len() as i32
+    n
 
 # oc_fm_find answers with the latest record of a path, so a
 # state taken from a snapshot re-records the snapshot's own moves.
@@ -2460,67 +2474,60 @@ fn oc_fm_repush(o: *OcState, id: i32, bits: i32, bound: i32, force: i32)
             oc_fm_push(o, id, r.path, r.line, r.col)
         i += 1
 
-fn oc_restore(snap: *i32)
-    if snap == null
-        return
+fn oc_restore(snap: @OcSnap)
     let o: *OcState = oc()
-    var n: i32 = snap[0]
-    if n > (o.live.len() as i32)
-        n = (o.live.len() as i32)
+    let n: i32 = oc_snap_reach(o, snap)
     var i: i32 = 0
     while i < n
         let b: *OcBind = oc_live_at(o, i)
-        let r: *i32 = oc_snap_rec(snap, i)
-        b.moved = r[0] != 0
-        b.move_line = r[1]
-        b.move_col = r[2]
-        b.shadow = r[3]
-        b.fmoved = r[4]
-        b.fshadow = r[5]
-        oc_fm_repush(o, b.id, b.fmoved, snap[1], 0)
+        let r: OcSnapBind = snap.binds[i as i64]
+        b.moved = r.moved
+        b.move_line = r.move_line
+        b.move_col = r.move_col
+        b.shadow = r.shadow
+        b.fmoved = r.fmoved
+        b.fshadow = r.fshadow
+        oc_fm_repush(o, b.id, b.fmoved, snap.fm_len, 0)
         i += 1
 
 # Paths meet: what `into` holds is moved (shadowed) if it is on either path;
 # a binding moved on both keeps `into`'s move, as ritz0's _join keeps the
 # first path's.
-fn oc_join_snap(o: *OcState, into: *i32, other: *i32)
-    var n: i32 = into[0]
-    if other[0] < n
-        n = other[0]
-    if (o.live.len() as i32) < n
-        n = (o.live.len() as i32)
+fn oc_join_snap(o: *OcState, into: @&OcSnap, other: @OcSnap)
+    var n: i32 = oc_snap_reach(o, into)
+    if (other.binds.len() as i32) < n
+        n = other.binds.len() as i32
     var i: i32 = 0
     while i < n
-        let a: *i32 = oc_snap_rec(into, i)
-        let b: *i32 = oc_snap_rec(other, i)
-        if a[4] != 0 or b[4] != 0
+        let a: *OcSnapBind = into.binds.get_ptr(i as i64)
+        let b: OcSnapBind = other.binds[i as i64]
+        if a.fmoved != 0 or b.fmoved != 0
             let id: i32 = oc_live_at(o, i).id
-            oc_fm_repush(o, id, a[4], into[1], 1)
-            oc_fm_repush(o, id, own_set_minus(b[4], a[4]), other[1], 1)
-        if a[0] == 0 and b[0] == 1
-            a[0] = 1
-            a[1] = b[1]
-            a[2] = b[2]
-        a[3] = a[3] | b[3]
-        a[4] = own_set_or(a[4], b[4])
-        a[5] = own_set_or(a[5], b[5])
+            oc_fm_repush(o, id, a.fmoved, into.fm_len, 1)
+            oc_fm_repush(o, id, own_set_minus(b.fmoved, a.fmoved), other.fm_len, 1)
+        if not a.moved and b.moved
+            a.moved = true
+            a.move_line = b.move_line
+            a.move_col = b.move_col
+        a.shadow = a.shadow | b.shadow
+        a.fmoved = own_set_or(a.fmoved, b.fmoved)
+        a.fshadow = own_set_or(a.fshadow, b.fshadow)
         i += 1
-    into[1] = (o.fm_loc.len() as i32)
+    into.fm_len = o.fm_loc.len() as i32
 
 # Neither arm returned: a binding moved in the then-arm (`after_then`) is
 # moved after the `if` too (the else-arm's state is current).
-fn oc_merge_moved(after_then: *i32)
-    if after_then == null
+fn oc_merge_moved(after_then: @&OcSnap)
+    if after_then.binds.len() == 0
         return
-    let now: *i32 = oc_snapshot()
-    if now == null
+    let now: OcSnap = oc_snapshot()
+    if now.binds.len() == 0
         return
-    oc_join_snap(oc(), after_then, now)
+    oc_join_snap(oc(), after_then, @now)
     oc_restore(after_then)
-    free(now as *u8)
 
 # StmtKind.If, after both arms: settle the move state per ritz0.
-fn oc_if_merge(before: *i32, after_then: *i32, then_dead: i32, has_else: i32, else_dead: i32)
+fn oc_if_merge(before: @OcSnap, after_then: @&OcSnap, then_dead: i32, has_else: i32, else_dead: i32)
     if has_else == 0
         if then_dead == 1
             oc_restore(before)
@@ -2530,32 +2537,19 @@ fn oc_if_merge(before: *i32, after_then: *i32, then_dead: i32, has_else: i32, el
         oc_restore(after_then)
     else if then_dead == 0 and else_dead == 0
         oc_merge_moved(after_then)
-    if before != null
-        free(before as *u8)
-    if after_then != null
-        free(after_then as *u8)
 
-# An arm that falls through joins its state into `*acc`.
-fn oc_arm_join(acc: **i32)
+# An arm that falls through joins its state into `acc`.
+fn oc_arm_join(acc: @&OcSnap)
     let o: *OcState = oc()
     if o.last_pop_dead == 1
         return
-    let now: *i32 = oc_snapshot()
-    if now == null
+    let now: OcSnap = oc_snapshot()
+    if now.binds.len() == 0
         return
-    if *acc == null
+    if acc.binds.len() == 0
         *acc = now
         return
-    oc_join_snap(o, *acc, now)
-    free(now as *u8)
-
-# The arms' result: the join, or (no arm falls through) the last arm's state.
-fn oc_arms_settle(before: *i32, acc: *i32)
-    if acc != null
-        oc_restore(acc)
-        free(acc as *u8)
-    if before != null
-        free(before as *u8)
+    oc_join_snap(o, acc, @now)
 
 # --- Matches ------------------------------------------------------------
 
@@ -2823,11 +2817,9 @@ fn oc_before_ret(sm: *Sema)
     if oc_scope_is_dead(o) == 1
         return
     o.in_ret = 1
-    let snap: *i32 = oc_snapshot()
+    let snap: OcSnap = oc_snapshot()
     oc_unwind(sm, 0)
-    oc_restore(snap)
-    if snap != null
-        free(snap as *u8)
+    oc_restore(@snap)
     o.in_ret = 0
 
 fn oc_defer_error(sm: *Sema, d: *Stmt, msg: StrView)
@@ -3019,12 +3011,12 @@ fn oc_arms_open(sm: *Sema, scrut: *Expr)
     let o: *OcState = oc()
     if scrut != null
         oc_match_begin(sm, scrut)
-    oc_save(o, oc_snapshot() as i64)   # the state before the arms
-    oc_save(o, 0)                      # the join of those that fall through
+    o.snaps.push(oc_snapshot())        # the state before the arms
+    o.snaps.push(oc_snap_empty())      # the join of those that fall through
 
 fn oc_arm_open(sm: *Sema)
     let o: *OcState = oc()
-    oc_restore(o.saved.get(o.saved.len() - 2) as *i32)
+    oc_restore(@o.snaps[o.snaps.len() - 2])
     oc_push_scope()
 
 # The payload binding the arm just bound.
@@ -3047,15 +3039,14 @@ fn oc_arm_value(sm: *Sema, arm: *MatchArm, discard: i32)
 fn oc_arm_close(sm: *Sema)
     let o: *OcState = oc()
     oc_pop_scope(sm)
-    var acc: *i32 = o.saved.get(o.saved.len() - 1) as *i32
-    oc_arm_join(@acc)
-    o.saved.set(o.saved.len() - 1, acc as i64)
+    oc_arm_join(@&o.snaps[o.snaps.len() - 1])
 
 fn oc_arms_close(sm: *Sema, scrut: *Expr)
     let o: *OcState = oc()
-    let acc: *i32 = oc_restore_saved(o) as *i32
-    let before: *i32 = oc_restore_saved(o) as *i32
-    oc_arms_settle(before, acc)
+    # The join, or (no arm falls through) the last arm's state.
+    let acc: OcSnap = o.snaps.pop()
+    oc_restore(@acc)
+    o.snaps.truncate(o.snaps.len() - 1)   # the state before the arms
     if scrut != null
         oc_match_end(sm)
 
@@ -3173,18 +3164,18 @@ fn oc_replay_stmt(sm: *Sema, st: *Stmt)
                 tn = tn.next
         StmtKind.If =>
             oc_replay_expr(sm, st.if_cond)
-            let before: *i32 = oc_snapshot()
+            let before: OcSnap = oc_snapshot()
             oc_replay_block(sm, st.if_then)
             let then_dead: i32 = oc().last_pop_dead
-            let after_then: *i32 = oc_snapshot()
+            var after_then: OcSnap = oc_snapshot()
             var else_dead: i32 = 0
             var has_else: i32 = 0
             if st.if_else != null
                 has_else = 1
-                oc_restore(before)
+                oc_restore(@before)
                 oc_replay_block(sm, st.if_else)
                 else_dead = oc().last_pop_dead
-            oc_if_merge(before, after_then, then_dead, has_else, else_dead)
+            oc_if_merge(@before, @&after_then, then_dead, has_else, else_dead)
         StmtKind.While =>
             oc_replay_expr(sm, st.while_cond)
             oc_replay_loop(sm, st.while_body)
@@ -3250,6 +3241,7 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     o.lent.clear()
     o.blocks.clear()
     o.saved.clear()
+    o.snaps.clear()
     o.last_line = 0
     o.last_col = 0
     f.own_binds = null
@@ -3338,7 +3330,7 @@ pub fn own_check_if_then(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
     if o.mute > 0
         return
-    oc_save(o, oc_snapshot() as i64)
+    o.snaps.push(oc_snapshot())
 
 pub fn own_check_if_else(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
@@ -3346,9 +3338,9 @@ pub fn own_check_if_else(sm: *Sema, st: *Stmt)
         return
     let then_dead: i32 = o.last_pop_dead
     oc_save(o, then_dead as i64)
-    oc_save(o, oc_snapshot() as i64)
+    o.snaps.push(oc_snapshot())
     if st.if_else != null
-        oc_restore(o.saved.get(o.saved.len() - 3) as *i32)
+        oc_restore(@o.snaps[o.snaps.len() - 2])
 
 pub fn own_check_if_end(sm: *Sema, st: *Stmt)
     let o: *OcState = oc()
@@ -3359,10 +3351,10 @@ pub fn own_check_if_end(sm: *Sema, st: *Stmt)
     if st.if_else != null
         has_else = 1
         else_dead = o.last_pop_dead
-    let after_then: *i32 = oc_restore_saved(o) as *i32
+    var after_then: OcSnap = o.snaps.pop()
     let then_dead: i32 = oc_restore_saved(o) as i32
-    let before: *i32 = oc_restore_saved(o) as *i32
-    oc_if_merge(before, after_then, then_dead, has_else, else_dead)
+    let before: OcSnap = o.snaps.pop()
+    oc_if_merge(@before, @&after_then, then_dead, has_else, else_dead)
 
 # Around a loop's body (`while`, `for`, `loop`).
 pub fn own_check_loop_enter(sm: *Sema)
