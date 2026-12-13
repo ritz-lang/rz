@@ -793,12 +793,14 @@ over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 
 `import ritzlib.file_mapping`: a file's bytes mapped as a `Result`, apart
 from `mapping` so a program that maps only anonymous memory imports no
-`ritzlib.fd`. Release the `Span` with `mapping`'s `munmap`.
+`ritzlib.fd`. Release the `Span` with `mapping`'s `munmap`, or hold a
+`MappedFile` (`map_read`), which unmaps itself when dropped.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `mmap_read` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped private and read-only; the fd may be read-only. `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
 | `mmap_shared` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped shared and read-write (a memfd); `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
+| `map_read` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | `mmap_read`'s bytes owned by a `MappedFile`: `.bytes()` reads them, dropping it unmaps them. The form for callers outside ritzlib |
 
 ---
 

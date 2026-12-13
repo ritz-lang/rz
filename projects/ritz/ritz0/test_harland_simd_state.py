@@ -251,8 +251,7 @@ def test_the_boot_gate_preempts_and_traps_a_simd_user_and_runs_aes_ni():
     # and the kernel's poison pair (pxor, pcmpeqd), and of nothing else.
     parse = _code(HARLAND.parent / "razm" / "src" / "parse.ritz")
     assert "reg_from_encoder_name(name)" in parse
-    assert ('const XMM_MNEMONICS: [5]StrView = ["mov", "sqrtsd", "sqrtss", "pxor", "pcmpeqd"]'
-            in parse)
+    assert 'base.eq("mov") or vector_of(base).is_some()' in parse
     assert "is not an operand of" in parse
 
     tier1 = TIER1.read_text()
