@@ -22,6 +22,7 @@ import ritzlib.gvec    # an instance's args, Vec<StrView> (split_mangled_args)
 import ritzlib.option
 import monomorph
 import param_pass    # binding a multi-parameter template's arguments
+import compile_arena
 
 # Resolve the type of the field named by an ExprKind.Member chain rooted at a
 # tracked local: `r.raw` → "Vec$u8", `o.q.a` → "A".  Emits nothing.  Returns
@@ -114,8 +115,8 @@ fn template_member_field(mono: *MonoCtx, m: *Module, sname: StrView, e: *Expr) -
         if find_dollar_sign(f.field_type_name).unwrap_or(-1) <= 0
             return null
         typed = substitute_type_param_in_name(mono, f.field_type_name, tmpl.type_params.name, sname.skip(dollar))
-    let out: *StructField = malloc(sizeof(StructField)) as *StructField
-    memcpy(out as *u8, f as *u8, sizeof(StructField))
+    let out: *StructField = compile_new<StructField>()
+    *out = *f
     out.field_type_name = typed
     out.next = null
     out
@@ -244,7 +245,8 @@ pub fn add_enum_instance(mono: *MonoCtx, m: *Module, name: StrView, dollar_pos: 
         Some(a) => a
         None => return
     let count: i32 = enum_variant_count(mono.pctx, base)
-    let fields: **StructField = malloc((count as i64 + 1) * 8) as **StructField
+    # Kept: the instance's enum names its variants' fields through it.
+    let fields: **StructField = compile_new_n<*StructField>(count as i64 + 1)
     for vi in 0..count
         *(fields + vi) = clone_struct_fields_multi(mono, enum_variant_fields(mono.pctx, base, vi), tp, @args)
     enum_record_instance(mono.pctx, base, name, fields)
@@ -291,8 +293,7 @@ pub fn substitute_params_in_mangled(mono: *MonoCtx, tp: *TypeParam, args: @Vec<S
     if hit == 0
         return name
     # Pass 2: build it.
-    let out: *u8 = malloc(total as i64 + 1) as *u8
-    var o: i32 = 0
+    var out: String = string_with_cap(total as i64)
     pos = 0
     while pos <= name.len
         var end: i32 = pos
@@ -301,31 +302,19 @@ pub fn substitute_params_in_mangled(mono: *MonoCtx, tp: *TypeParam, args: @Vec<S
         let comp: StrView = name.skip(pos).take(end - pos)
         let idx: i32 = type_param_index(tp, comp).unwrap_or(-1)
         if idx >= 0
-            let a: StrView = args.get(idx as i64).skip(1)
-            for j in 0..a.len
-                *(out + o) = a.get(j)
-                o = o + 1
+            out.push_str(args.get(idx as i64).skip(1))
         else
             match piece_param_index(tp, comp)
                 Some(pp) =>
                     # `ptr_A` at A = u8 is `ptr_u8`.
-                    for j in pos..(pos + pp.head)
-                        *(out + o) = name.get(j)
-                        o = o + 1
-                    let pa: StrView = args.get(pp.index as i64).skip(1)
-                    for j in 0..pa.len
-                        *(out + o) = pa.get(j)
-                        o = o + 1
+                    out.push_str(name.skip(pos).take(pp.head))
+                    out.push_str(args.get(pp.index as i64).skip(1))
                 None =>
-                    for j in pos..end
-                        *(out + o) = name.get(j)
-                        o = o + 1
+                    out.push_str(comp)
         if end < name.len
-            *(out + o) = 36
-            o = o + 1
+            out.push('$')
         pos = end + 1
-    *(out + o) = 0
-    strview_from_ptr(out, o as i64)
+    compile_keep(out.as_view())
 
 # Register the generic-struct instantiations named by a fn's signature.
 # Every type kind counts, not just by-value TypeKind.Struct: `v: @&Vec<T>`
@@ -1590,7 +1579,6 @@ fn subst_components(mono: *MonoCtx, name: StrView, type_param: StrView, new_suff
 # tuple over type_param.
 fn tuple_subst(mono: *MonoCtx, name_sv: StrView, type_param_sv: StrView, suffix: StrView) -> StrView
     var type_param_len: i32 = type_param_sv.len as i32
-    let suffix_len: i32 = suffix.len as i32
     let r: *TupleReg = tuple_reg_template(mono.pctx, name_sv, type_param_sv)
     if r == null
         return strview_empty()
@@ -1602,7 +1590,7 @@ fn tuple_subst(mono: *MonoCtx, name_sv: StrView, type_param_sv: StrView, suffix:
     var f: *StructField = r.def.fields
     while e != null and f != null
         var sp: StrView = generic_arg_spelling(e.ga)
-        let nf: *StructField = malloc(sizeof(StructField)) as *StructField
+        let nf: *StructField = compile_new<StructField>()
         *nf = *f
         nf.next = null
         if f.field_type == TypeKind.Struct and f.field_type_name.ptr != null
@@ -1636,10 +1624,7 @@ fn tuple_subst(mono: *MonoCtx, name_sv: StrView, type_param_sv: StrView, suffix:
                 else
                     nf.ptr_pointee = st
             let keep: i32 = (sp.len as i32) - type_param_len
-            let ps: *u8 = malloc((keep + suffix_len) as i64) as *u8
-            memcpy(ps, sp.ptr, keep as i64)
-            memcpy(ps + keep, suffix.ptr + 1, (suffix_len - 1) as i64)
-            sp = StrView { ptr: ps, len: (keep + suffix_len - 1) as i64 }
+            sp = strview_join2(sp.take(keep as i64), suffix.skip(1))
         let ga: *GenericArg = calloc(1, sizeof(GenericArg)) as *GenericArg
         ga.ty = TypeKind.Struct   # only its spelling is read again
         ga.name = sp
@@ -1698,33 +1683,13 @@ fn tuple_elem_points_at(f: *StructField, type_param_sv: StrView) -> i32
 # one-argument suffix "$arg".  The result's name is template.name + suffix.
 fn specialize_fn_one_param(mono: *MonoCtx, m: *Module, template: *FnDef, type_param_name_sv: StrView, suffix: StrView) -> *FnDef
     mono.mono_module = m  # see names_generic_struct
-    # Create a new FnDef with mangled name
-    let mangled_name_len: i32 = (template.name.len as i32) + (suffix.len as i32)
-    let mangled_name: *u8 = malloc(mangled_name_len as i64 + 1) as *u8
-
-    # Copy base name
-    for i in 0..(template.name.len as i32)
-        *(mangled_name + i) = *(template.name.ptr + i)
-
-    # Copy suffix (including the $)
-    for j in 0..(suffix.len as i32)
-        *(mangled_name + (template.name.len as i32) + j) = suffix.get(j)
-    *(mangled_name + mangled_name_len) = 0
-
     # Get the substitution type from suffix
     let subst_type_name: StrView = get_type_name_from_suffix(suffix)
     let subst_type: TypeKind = parse_type_from_suffix(suffix)
 
-    # Clone the function with specialized name
-    # Sized with sizeof(FnDef) — type_params lives at the
-    # tail.  Earlier code used malloc(88), undersizing the struct by one
-    # pointer slot.  In selfhost ritz1 that meant `specialized.type_params =
-    # null` wrote into adjacent heap, leaving type_params junked → emit_module's
-    # `if f.type_params != null` skipped the specialized fn → only `declare`
-    # emitted at the call site, with i64 fallback types.  Cluster of 4+
-    # selfhost asm-fails fixed by widening this allocation.
-    let specialized: *FnDef = malloc(sizeof(FnDef)) as *FnDef
-    specialized.name = StrView { ptr: mangled_name, len: mangled_name_len as i64 }
+    # The clone, named template.name + suffix (the suffix keeps its `$`).
+    let specialized: *FnDef = compile_new<FnDef>()
+    specialized.name = strview_join2(template.name, suffix)
     specialized.params = clone_params_with_suffix(mono, template.params, type_param_name_sv, subst_type, subst_type_name, suffix)
     specialized.return_type = substitute_type(template.return_type, type_param_name_sv, subst_type, subst_type_name)
     specialized.body = clone_body(mono, template.body, type_param_name_sv, subst_type, subst_type_name, suffix)
@@ -1869,7 +1834,7 @@ fn ptr_array_arg_param(name_sv: StrView) -> *Param
 fn array_shape_subst(sh: *ArrayShape, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView) -> *ArrayShape
     if sh == null or not sh.leaf_name.eq(type_param_sv)
         return sh
-    let out: *ArrayShape = malloc(sizeof(ArrayShape)) as *ArrayShape
+    let out: *ArrayShape = compile_new<ArrayShape>()
     *out = *sh
     out.leaf_type = subst_type
     out.leaf_name = subst_name_sv
@@ -1881,7 +1846,7 @@ fn array_shape_subst(sh: *ArrayShape, type_param_sv: StrView, subst_type: TypeKi
 fn array_shape_mangled_subst(mono: *MonoCtx, sh: *ArrayShape, type_param_sv: StrView, suffix_sv: StrView) -> *ArrayShape
     if sh == null or sh.leaf_name.ptr == null or find_dollar_sign(sh.leaf_name).unwrap_or(-1) <= 0
         return sh
-    let out: *ArrayShape = malloc(sizeof(ArrayShape)) as *ArrayShape
+    let out: *ArrayShape = compile_new<ArrayShape>()
     *out = *sh
     out.leaf_name = substitute_type_param_in_name(mono, sh.leaf_name, type_param_sv, suffix_sv)
     return out
@@ -1932,7 +1897,7 @@ fn clone_params_with_suffix(mono: *MonoCtx, params: *Param, type_param_sv: StrVi
     if params == null
         return null
 
-    let cloned: *Param = malloc(sizeof(Param)) as *Param
+    let cloned: *Param = compile_new<Param>()
     cloned.name = params.name
     cloned.param_ty = params.param_ty   # the parsed chain (none mutates it)
     cloned.param_type = substitute_type(params.param_type, type_param_sv, subst_type, subst_name_sv)
@@ -2059,7 +2024,7 @@ fn clone_params_with_suffix(mono: *MonoCtx, params: *Param, type_param_sv: StrVi
 fn clone_fn_sig(mono: *MonoCtx, sig: *FnDef, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView) -> *FnDef
     if sig == null
         return null
-    let c: *FnDef = malloc(sizeof(FnDef)) as *FnDef
+    let c: *FnDef = compile_new<FnDef>()
     c.name = sig.name
     c.params = clone_params_with_suffix(mono, sig.params, type_param_sv, subst_type, subst_name_sv, suffix_sv)
     c.return_type = sig.return_type
@@ -2166,11 +2131,7 @@ pub fn substitute_type_param_in_name(mono: *MonoCtx, name: StrView, type_param: 
         return strview_join2(name, new_suffix)
     else
         # No substitution needed - just copy the name
-        let copy: *u8 = malloc(name.len + 1) as *u8
-        for i in 0..name_len
-            *(copy + i) = name.get(i)
-        *(copy + name_len) = 0
-        return StrView { ptr: copy, len: name.len }
+        return compile_keep(name)
 
 fn clone_body(mono: *MonoCtx, body: *Stmt, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView) -> *Stmt
     if body == null
@@ -2272,8 +2233,8 @@ fn clone_ptr_array_local_elem(s: *Stmt, cloned: *Stmt, type_param_sv: StrView, s
     cloned.var_pointee_array_elem_name = subst_name_sv
 
 fn clone_stmt(mono: *MonoCtx, s: *Stmt, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView) -> *Stmt
-    let cloned: *Stmt = malloc(sizeof(Stmt)) as *Stmt
-    memcpy(cloned as *u8, s as *u8, sizeof(Stmt))
+    let cloned: *Stmt = compile_new<Stmt>()
+    *cloned = *s
     cloned.next = null
 
     let k: StmtKind = s.kind
@@ -2443,8 +2404,8 @@ fn clone_stmt(mono: *MonoCtx, s: *Stmt, type_param_sv: StrView, subst_type: Type
 # `sizeof(T)` with T := subst: one value of the concrete kind,
 # keeping `at`'s span and element count (1 for a bare `T`).
 fn sizeof_subst_operand(at: *Expr, subst_type: TypeKind, subst_name: StrView) -> *Expr
-    let op: *Expr = malloc(sizeof(Expr)) as *Expr
-    memcpy(op as *u8, at as *u8, sizeof(Expr))
+    let op: *Expr = compile_new<Expr>()
+    *op = *at
     if at.kind != ExprKind.TypeOperand
         op.int_val = 1
     op.kind = ExprKind.TypeOperand
@@ -2525,8 +2486,8 @@ fn clone_expr(mono: *MonoCtx, e: *Expr, type_param_sv: StrView, subst_type: Type
         if seen != null
             return seen
 
-    let cloned: *Expr = malloc(sizeof(Expr)) as *Expr
-    memcpy(cloned as *u8, e as *u8, sizeof(Expr))  # see clone_stmt
+    let cloned: *Expr = compile_new<Expr>()
+    *cloned = *e
     cloned.next = null
     if mono.clone_memo_on == 1
         clone_memo_add(mono, e, cloned)
@@ -2675,7 +2636,7 @@ fn clone_expr(mono: *MonoCtx, e: *Expr, type_param_sv: StrView, subst_type: Type
 fn clone_match_arms(mono: *MonoCtx, arms: *MatchArm, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView) -> *MatchArm
     if arms == null
         return null
-    let cloned: *MatchArm = malloc(sizeof(MatchArm)) as *MatchArm
+    let cloned: *MatchArm = compile_new<MatchArm>()
     cloned.pattern_kind = arms.pattern_kind
     cloned.pattern_int = arms.pattern_int
     cloned.pattern_name = arms.pattern_name
@@ -2721,7 +2682,7 @@ fn clone_field_inits(mono: *MonoCtx, fi: *FieldInit, type_param_sv: StrView, sub
     if fi == null
         return null
 
-    let cloned: *FieldInit = malloc(sizeof(FieldInit)) as *FieldInit
+    let cloned: *FieldInit = compile_new<FieldInit>()
     cloned.name = fi.name
     # Clone the value expression (handles nested generic calls/literals)
     cloned.value = clone_expr(mono, fi.value, type_param_sv, subst_type, subst_name_sv, suffix_sv)
@@ -2772,7 +2733,7 @@ fn clone_and_specialize_struct(mono: *MonoCtx, m: *Module, template: *StructDef,
         let args: Vec<StrView> = match mangled_args_of(mono.pctx, m, suffix, count_type_params(template.type_params))
             Some(a) => a
             None => return null
-        let multi: *StructDef = malloc(sizeof(StructDef)) as *StructDef
+        let multi: *StructDef = compile_new<StructDef>()
         multi.name = mangled_name
         multi.fields = clone_struct_fields_multi(mono, template.fields, template.type_params, @args)
         multi.type_params = null
@@ -2791,7 +2752,7 @@ fn clone_and_specialize_struct(mono: *MonoCtx, m: *Module, template: *StructDef,
     let subst_type: TypeKind = parse_type_from_suffix(suffix)
 
     # Clone the struct with specialized name
-    let specialized: *StructDef = malloc(sizeof(StructDef)) as *StructDef
+    let specialized: *StructDef = compile_new<StructDef>()
     specialized.name = mangled_name
     specialized.fields = clone_struct_fields(mono, template.fields, type_param_name, subst_type, subst_type_name, suffix)
     specialized.type_params = null  # Not generic anymore
@@ -2808,10 +2769,10 @@ fn clone_struct_fields(mono: *MonoCtx, fields: *StructField, type_param_sv: StrV
     if fields == null
         return null
 
-    # the whole field, then what substitution rewrites.  Copied
-    # member by member, a member the copy missed (ptr_pointee, so `w.ptr` of
-    # `W$Point` was an untyped pointer any slot took) was malloc's garbage.
-    let cloned: *StructField = malloc(sizeof(StructField)) as *StructField
+    # the whole field, then what substitution rewrites: a member-by-member
+    # copy that missed one (ptr_pointee) left `w.ptr` of `W$Point` an untyped
+    # pointer any slot took.
+    let cloned: *StructField = compile_new<StructField>()
     *cloned = *fields
     cloned.array_shape = array_shape_mangled_subst(mono, fields.array_shape, type_param_sv, suffix_sv)
     # a bare `[2][3]T` leaf is the struct named `T` until
@@ -2893,7 +2854,7 @@ fn clone_struct_fields_multi(mono: *MonoCtx, fields: *StructField, tp: *TypePara
     if fields == null
         return null
 
-    let cloned: *StructField = malloc(sizeof(StructField)) as *StructField
+    let cloned: *StructField = compile_new<StructField>()
     *cloned = *fields   # as clone_struct_fields
     # a bare `[2][3]T` leaf, T one of the parameters.
     let sh: *ArrayShape = fields.array_shape
@@ -2907,7 +2868,7 @@ fn clone_struct_fields_multi(mono: *MonoCtx, fields: *StructField, tp: *TypePara
             # a generic leaf, `[2][3]P<T>` (leaf `P$T`) of a
             # `W<T, U>`, its parameters rewritten as array_elem_type_name's are.
             # Shared as it stood, `W$i64$i32.a` named a `%P$T` no struct is.
-            let msh: *ArrayShape = malloc(sizeof(ArrayShape)) as *ArrayShape
+            let msh: *ArrayShape = compile_new<ArrayShape>()
             *msh = *sh
             let msh_sv: StrView = substitute_params_in_mangled(mono, tp, args, sh.leaf_name)
             msh.leaf_name = msh_sv
@@ -3252,34 +3213,23 @@ fn specialize_wanted_methods(mono: *MonoCtx, m: *Module) -> i32
 fn specialize_impl_method(mono: *MonoCtx, m: *Module, ib: *ImplBlock, method: *FnDef, type_name: StrView, suffix: StrView) -> *FnDef
     let type_name_len: i32 = type_name.len as i32
     let suffix_len: i32 = suffix.len as i32
-    let template: *FnDef = malloc(sizeof(FnDef)) as *FnDef
-    memcpy(template as *u8, method as *u8, sizeof(FnDef))
+    # The method as a generic fn over the impl's parameters; nothing keeps it.
+    var template: FnDef = *method
     template.type_params = ib.type_params
     mono.impl_self_name = strview_join2(type_name, suffix)
-    let specialized: *FnDef = clone_and_specialize_function(mono, m, template, suffix)
+    let specialized: *FnDef = clone_and_specialize_function(mono, m, @template, suffix)
     mono.impl_self_name = strview_empty()
-    free(template as *u8)
     if specialized == null
         return null
     # The attributes are recorded against `method`, not the template copy.
     fn_copy_instance_attrs(mono.pctx, specialized, method)
 
-    let mangled_name_len: i32 = type_name_len + suffix_len + 1 + (method.name.len as i32)
-    let mangled_name: *u8 = malloc(mangled_name_len as i64 + 1) as *u8
-    var pos: i32 = 0
-    for i in 0..type_name_len
-        *(mangled_name + pos) = type_name.get(i)
-        pos = pos + 1
-    for j in 0..suffix_len
-        *(mangled_name + pos) = suffix.get(j)
-        pos = pos + 1
-    *(mangled_name + pos) = 95  # '_'
-    pos = pos + 1
-    for k in 0..(method.name.len as i32)
-        *(mangled_name + pos) = *(method.name.ptr + k)
-        pos = pos + 1
-    *(mangled_name + pos) = 0
-    specialized.name = StrView { ptr: mangled_name, len: mangled_name_len as i64 }
+    var mangled: String = string_with_cap(type_name.len + suffix.len + 1 + method.name.len)
+    mangled.push_str(type_name)
+    mangled.push_str(suffix)
+    mangled.push('_')
+    mangled.push_str(method.name)
+    specialized.name = compile_keep(mangled.as_view())
     # a bare `self` / `self:&` names no type, and impl_block_new
     # names it only in a non-generic impl.  Here it is this instance: the
     # mangled name up to its `_method` tail, e.g. `W$i32`.
