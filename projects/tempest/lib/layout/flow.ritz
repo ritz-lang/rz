@@ -1,0 +1,256 @@
+# flow: a page's boxes laid out through iris.core, and the table
+# `tempest-dump --dump-layout` prints. Each block box becomes two iris
+# columns, its margin box around its border box, and a block that holds
+# only inline content gets one leaf whose `Measure` is the inline
+# formatting context, broken into lines at the width the leaf is given.
+# Margins do not collapse.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import iris.core.geom { Insets, Length, Rect, Size }
+import iris.core.layout { Measure, layout, measure_node }
+import iris.core.paint { PaintKey, PaintList, PaintOp }
+import iris.core.style { Style }
+import iris.core.theme { Tone, TypeRole }
+import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+
+import lib.layout.boxes { BoxKind, BoxTree }
+import lib.layout.inline { Fragment, InlineLayout, LineBox, lay_out_inline }
+import lib.layout.measure { FontMeasure }
+import lib.styles.computed { ComputedStyle, push_number }
+import lib.styles.page { StyledKind, StyledPage }
+
+const INDENT: StrView = "  "
+# The height a page is measured in before its own height is known.
+const UNBOUNDED: f32 = 1000000000.0
+
+# A styled page, its boxes and the font that measures its text: what an
+# inline leaf needs to measure itself.
+pub struct Flow
+    page: StyledPage
+    boxes: BoxTree
+    measure: FontMeasure
+
+impl Measure for Flow
+    fn measure(self: @&Flow, content: i64, available: Size) -> Size
+        let lines: InlineLayout = lay_out_inline(@self.page, @self.boxes, @&self.measure, content,
+                available.width as f64)
+        Size { width: available.width, height: lines.height as f32 }
+
+fn margins(style: @ComputedStyle, basis: f32) -> Insets
+    Insets {
+        top: style.margin_px(0, basis as f64) as f32,
+        right: style.margin_px(1, basis as f64) as f32,
+        bottom: style.margin_px(2, basis as f64) as f32,
+        left: style.margin_px(3, basis as f64) as f32
+    }
+
+fn border_and_padding(style: @ComputedStyle, basis: f32) -> Insets
+    Insets {
+        top: style.border_width[0] as f32 + style.padding_px(0, basis as f64) as f32,
+        right: style.border_width[1] as f32 + style.padding_px(1, basis as f64) as f32,
+        bottom: style.border_width[2] as f32 + style.padding_px(2, basis as f64) as f32,
+        left: style.border_width[3] as f32 + style.padding_px(3, basis as f64) as f32
+    }
+
+# Where each block box went in the iris tree.
+struct Lowered
+    tree: LayoutTree
+    border_box: Vec<Option<NodeId>>     # by box id
+    leaf: Vec<Option<NodeId>>           # the inline leaf of a block that has one
+    root: Option<NodeId>
+
+impl Lowered
+    # The margin-box node of the block `id`, in a container `basis` wide.
+    fn block(self: @&Lowered, flow: @Flow, id: i64, basis: f32) -> NodeId
+        let b = flow.boxes.get(id)
+        let style = @flow.page.styles[b.style]
+        let anonymous: bool = match b.kind
+            Anonymous => true
+            Block | Inline | Text => false
+        var outer_pad: Insets = Insets.none()
+        var inner_pad: Insets = Insets.none()
+        if not anonymous
+            outer_pad = margins(style, basis)
+            inner_pad = border_and_padding(style, basis)
+        let outer: NodeId = self.tree.column(Style.new().pad(outer_pad))
+        var inner_style: Style = Style.new().pad(inner_pad)
+        if not anonymous
+            match style.width
+                Px(w) =>
+                    let border_box_width: f32 = w as f32 + inner_pad.horizontal()
+                    inner_style = inner_style.width(Length.Px(border_box_width))
+                Percent(_) => pass
+                Auto => pass
+        let inner: NodeId = self.tree.column(inner_style)
+        self.tree.add_child(outer, inner)
+        self.border_box[id] = Some(inner)
+        if flow.boxes.holds_inline(id)
+            if b.children.len() > 0
+                let leaf: NodeId = self.tree.leaf(id, Style.new())
+                self.tree.add_child(inner, leaf)
+                self.leaf[id] = Some(leaf)
+            return outer
+        for i in 0..b.children.len()
+            let child: NodeId = self.block(flow, b.children[i], basis)
+            self.tree.add_child(inner, child)
+        outer
+
+# A page laid out at `width`: its boxes' rects.
+pub struct PageLayout
+    flow: Flow
+    lowered: Lowered
+
+impl PageLayout
+    # The height of the laid-out page: its root's margin box.
+    pub fn height(self: @PageLayout) -> f64
+        match self.lowered.root
+            Some(root) =>
+                match self.lowered.tree.rect(root)
+                    Some(r) => r.height as f64
+                    None => 0.0
+            None => 0.0
+
+# `page` laid out `width` px wide, its text measured with `measure`.
+pub fn lay_out_page(page: StyledPage, measure: FontMeasure, width: f64) -> PageLayout
+    let boxes: BoxTree = BoxTree.build(@page)
+    var flow = Flow { page: page, boxes: boxes, measure: measure }
+    let count: i64 = flow.boxes.boxes.len()
+    var lowered = Lowered {
+        tree: layout_tree_new(),
+        border_box: vec_new<Option<NodeId>>(),
+        leaf: vec_new<Option<NodeId>>(),
+        root: None
+    }
+    for _ in 0..count
+        lowered.border_box.push(None)
+        lowered.leaf.push(None)
+    match flow.boxes.root
+        Some(root_box) =>
+            let root: NodeId = lowered.block(@flow, root_box, width as f32)
+            lowered.root = Some(root)
+            let viewport: Size = Size { width: width as f32, height: UNBOUNDED }
+            let height: f32 = measure_node(@&lowered.tree, root, viewport, @&flow).height
+            layout(@&lowered.tree, root, Size { width: width as f32, height: height }, @&flow)
+        None => pass
+    PageLayout { flow: flow, lowered: lowered }
+
+fn push_rect(out: @&String, x: f64, y: f64, width: f64, height: f64)
+    for v in [x, y, width, height]
+        out.push_str(" ")
+        push_number(out, v)
+
+fn indent(out: @&String, depth: i64)
+    for _ in 0..depth
+        out.push_str(INDENT)
+
+impl PageLayout
+    # The border box of the block `id`, None when layout placed none.
+    fn border_rect(self: @PageLayout, id: i64) -> Option<Rect>
+        match self.lowered.border_box[id]
+            Some(node) => self.lowered.tree.rect(node)
+            None => None
+
+    fn label(self: @PageLayout, id: i64) -> StrView
+        let b = self.flow.boxes.get(id)
+        match b.kind
+            Anonymous => "anonymous"
+            Text(_) => "text"
+            Block | Inline =>
+                match self.flow.page.nodes[b.node].kind
+                    Element(tag) => tag
+                    Document | Text => unreachable("a block or inline box is an element's")
+
+    # Each box on a line, indented by its depth: a block's border box, then
+    # for a block of inline content each line box and the fragments on it.
+    pub fn dump(self: @&PageLayout) -> String
+        var out: String = string_new()
+        match self.flow.boxes.root
+            Some(root) => self.dump_block(@&out, root, 0)
+            None => pass
+        out
+
+    fn dump_block(self: @&PageLayout, out: @&String, id: i64, depth: i64)
+        let rect: Rect = match self.border_rect(id)
+            Some(r) => r
+            None => return
+        indent(out, depth)
+        out.push_str("block ")
+        out.push_str(self.label(id))
+        push_rect(out, rect.x as f64, rect.y as f64, rect.width as f64, rect.height as f64)
+        out.push_str("\n")
+        match self.lowered.leaf[id]
+            Some(leaf) =>
+                let at: Rect = self.lowered.tree.rect(leaf).unwrap_or(rect)
+                self.dump_lines(out, id, at, depth + 1)
+            None =>
+                let children = @self.flow.boxes.get(id).children
+                for i in 0..children.len()
+                    self.dump_block(out, (*children)[i], depth + 1)
+
+    fn dump_lines(self: @&PageLayout, out: @&String, id: i64, at: Rect, depth: i64)
+        let lines: InlineLayout = lay_out_inline(@self.flow.page, @self.flow.boxes,
+                @&self.flow.measure, id, at.width as f64)
+        let x0: f64 = at.x as f64
+        let y0: f64 = at.y as f64
+        for i in 0..lines.lines.len()
+            let line = @lines.lines[i]
+            indent(out, depth)
+            out.push_str("line")
+            push_rect(out, x0, y0 + line.y, at.width as f64, line.height)
+            out.push_str("\n")
+            for j in 0..line.fragments.len()
+                let f = @line.fragments[j]
+                indent(out, depth + 1 + f.depth)
+                out.push_str(self.label(f.box_id))
+                push_rect(out, x0 + f.x, y0 + f.y, f.width, f.height)
+                if self.flow.boxes.is_text(f.box_id)
+                    format_into(out, " \"{f.text}\"")
+                out.push_str("\n")
+
+impl PageLayout
+    # What iris.core paints for the page: each block's border where it has
+    # one, as one stroke of its top width, and each run of text in the body
+    # type, its baseline the font's ascent below the fragment's top.
+    pub fn paint(self: @&PageLayout) -> PaintList
+        var list = PaintList.new()
+        match self.flow.boxes.root
+            Some(root) => self.paint_block(@&list, root)
+            None => pass
+        list
+
+    fn paint_block(self: @&PageLayout, list: @&PaintList, id: i64)
+        let rect: Rect = match self.border_rect(id)
+            Some(r) => r
+            None => return
+        let border: f64 = self.flow.page.styles[self.flow.boxes.get(id).style].border_width[0]
+        if border > 0.0
+            list.push(PaintKey.new(id as u64), rect, PaintOp.Border(Tone.Strong, border as f32))
+        match self.lowered.leaf[id]
+            Some(leaf) =>
+                let at: Rect = self.lowered.tree.rect(leaf).unwrap_or(rect)
+                self.paint_lines(list, id, at)
+            None =>
+                let children = @self.flow.boxes.get(id).children
+                for i in 0..children.len()
+                    self.paint_block(list, (*children)[i])
+
+    fn paint_lines(self: @&PageLayout, list: @&PaintList, id: i64, at: Rect)
+        let lines: InlineLayout = lay_out_inline(@self.flow.page, @self.flow.boxes,
+                @&self.flow.measure, id, at.width as f64)
+        for i in 0..lines.lines.len()
+            let line = @lines.lines[i]
+            for j in 0..line.fragments.len()
+                let f = @line.fragments[j]
+                if self.flow.boxes.is_text(f.box_id)
+                    let bounds = Rect {
+                        x: at.x + f.x as f32,
+                        y: at.y + f.y as f32,
+                        width: f.width as f32,
+                        height: f.height as f32
+                    }
+                    let text = PaintOp.Text(string_from(f.text), Tone.Normal, TypeRole.Body)
+                    list.push(PaintKey.new(f.box_id as u64), bounds, text)

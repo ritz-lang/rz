@@ -123,6 +123,43 @@ pub fn page_style_sources(html: StrView) -> Vec<StyleSource>
     parser.tree_builder.sink.sources
 
 # =============================================================================
+# The styled page: the element and text tree with each element's style
+# =============================================================================
+
+# What a node of the styled tree is.
+pub enum StyledKind
+    Document
+    Element(StrView)        # the tag's name, static
+    Text(String)
+
+# A node of the styled tree. `style` indexes the page's styles: an
+# element's own, a text node's parent's.
+pub struct StyledNode
+    kind: StyledKind
+    style: i64
+    children: Vec<i64>
+
+# A page's nodes and computed styles. Node 0 is the document, style 0 the
+# initial style it gives the root element.
+pub struct StyledPage
+    nodes: Vec<StyledNode>
+    styles: Vec<ComputedStyle>
+
+impl StyledPage
+    fn new() -> StyledPage
+        var page = StyledPage { nodes: vec_new<StyledNode>(), styles: vec_new<ComputedStyle>() }
+        page.styles.push(ComputedStyle.initial())
+        let document = StyledNode { kind: StyledKind.Document, style: 0, children: vec_new<i64>() }
+        page.nodes.push(document)
+        page
+
+    fn add(self: @&StyledPage, parent: i64, kind: StyledKind, style: i64) -> i64
+        let id: i64 = self.nodes.len()
+        self.nodes.push(StyledNode { kind: kind, style: style, children: vec_new<i64>() })
+        self.nodes[parent].children.push(id)
+        id
+
+# =============================================================================
 # The cascade over the page
 # =============================================================================
 
@@ -179,6 +216,7 @@ struct Frame
     children: Vec<ElementNames>
     child_infos: Vec<ElementInfo>   # views of `children`, in order
     child_filter: BloomFilter       # this element and its ancestors
+    node: i64                       # its node in the styled tree
 
 impl Frame
     fn link_children(self: @&Frame)
@@ -215,6 +253,7 @@ struct StyleWalk
     initial_lines: Vec<String>
     out: String
     linked_cap: i64                 # the stack's capacity when last linked
+    page: StyledPage
 
 impl StyleWalk
     fn link_frames(self: @&StyleWalk)
@@ -277,6 +316,9 @@ impl StyleWalk
         self.line_start(depth)
         self.write_label(@names)
         self.write_style(@style, depth + 1)
+        let style_id: i64 = self.page.styles.len()
+        self.page.styles.push(style.copy())
+        let node: i64 = self.page.add(self.open_node(), StyledKind.Element(names.tag), style_id)
 
         if event.self_closing != 0
             if depth > 0
@@ -291,8 +333,20 @@ impl StyleWalk
             style: style,
             children: vec_new<ElementNames>(),
             child_infos: vec_new<ElementInfo>(),
-            child_filter: child_filter
+            child_filter: child_filter,
+            node: node
         })
+
+    # The styled-tree node new children go under.
+    fn open_node(self: @StyleWalk) -> i64
+        if self.frames.is_empty()
+            return 0
+        self.frames[self.frames.len() - 1].node
+
+    fn text(self: @&StyleWalk, content: StrView)
+        let parent: i64 = self.open_node()
+        let style: i64 = self.page.nodes[parent].style
+        self.page.add(parent, StyledKind.Text(string_from(content)), style)
 
     fn end(self: @&StyleWalk)
         if self.frames.is_empty()
@@ -316,7 +370,7 @@ impl EventSink for StyleWalk
         self.end()
 
     fn on_text(self: @&StyleWalk, event: @TextEvent)
-        pass
+        self.text(event.content)
 
     fn on_comment(self: @&StyleWalk, event: @CommentEvent)
         pass
@@ -335,6 +389,14 @@ impl EventSink for StyleWalk
 # page's author stylesheets' texts, in cascade order, applied over lexis's
 # user-agent stylesheet.
 pub fn dump_styles(html: StrView, sheets: @Vec<String>) -> String
+    style_walk(html, sheets).out
+
+# `html`'s element and text tree with each element's computed style, styled
+# as dump_styles styles it.
+pub fn styled_page(html: StrView, sheets: @Vec<String>) -> StyledPage
+    style_walk(html, sheets).page
+
+fn style_walk(html: StrView, sheets: @Vec<String>) -> StyleWalk
     var engine = style_engine_new()
     var ua = css_parse(get_default_ua_stylesheet())
     style_engine_add_stylesheet(engine, @ua, ORIGIN_USER_AGENT)
@@ -351,11 +413,12 @@ pub fn dump_styles(html: StrView, sheets: @Vec<String>) -> String
         root_parent: ComputedStyle.initial(),
         initial_lines: initial.lines(),
         out: string_new(),
-        linked_cap: -1
+        linked_cap: -1,
+        page: StyledPage.new()
     }
     var parser = html_parser_new(html, walk)
     html_parser_run(parser)
-    parser.tree_builder.sink.out
+    parser.tree_builder.sink
 
 # =============================================================================
 # A loaded page
@@ -426,6 +489,26 @@ pub fn page_styles<S: Stream>(
     dial: fn(@Endpoint) -> Result<S, StreamError>,
     lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
 ) -> String
+    let sheets = page_sheets<S>(source, target, dial, lookup)
+    dump_styles(source.html.as_view(), @sheets)
+
+# The page `source`, loaded from `target`, styled as page_styles styles it.
+pub fn page_styled<S: Stream>(
+    source: @Source,
+    target: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> StyledPage
+    let sheets = page_sheets<S>(source, target, dial, lookup)
+    styled_page(source.html.as_view(), @sheets)
+
+# The texts of the page's author stylesheets, in cascade order.
+fn page_sheets<S: Stream>(
+    source: @Source,
+    target: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> Vec<String>
     let html: StrView = source.html.as_view()
     let sources = page_style_sources(html)
     var sheets = vec_new<String>()
@@ -437,4 +520,4 @@ pub fn page_styles<S: Stream>(
                 if links < MAX_LINKED_SHEETS
                     links += 1
                     add_linked_sheet<S>(@&sheets, source, target, href.as_view(), dial, lookup)
-    dump_styles(html, @sheets)
+    sheets

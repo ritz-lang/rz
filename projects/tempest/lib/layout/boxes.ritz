@@ -1,0 +1,168 @@
+# boxes: the CSS box tree of a styled page. Each element its `display`
+# makes a box becomes one: block-level elements block boxes, inline-level
+# ones inline boxes, text a text box; `display: none` makes none for the
+# element or anything under it. A block whose children mix the two levels
+# wraps each run of inline children in an anonymous block box, and drops a
+# run that is only collapsible white space.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.styles.page { StyledKind, StyledPage }
+
+# What a box is.
+pub enum BoxKind
+    Block                   # a block-level element's box
+    Anonymous               # a block around a run of inline content among blocks
+    Inline                  # an inline-level element's box: b, i, a, span
+    Text(StrView)           # a text node's text, a view into the styled page
+
+impl BoxKind
+    # True for a box that sits in a block formatting context.
+    pub fn is_block(self: @BoxKind) -> bool
+        match *self
+            Block | Anonymous => true
+            Inline | Text => false
+
+# One box. `node` is its styled-tree node (an anonymous box's is its
+# parent's) and `style` that node's index into the page's styles.
+pub struct CssBox
+    kind: BoxKind
+    node: i64
+    style: i64
+    children: Vec<i64>
+
+# How an element's `display` places it.
+enum Level
+    BlockLevel
+    InlineLevel
+    NoBox
+
+fn level_of(display: StrView) -> Level
+    if display.eq("none")
+        return Level.NoBox
+    if display.eq("inline") or display.eq("inline-block") or display.eq("inline-flex")
+        return Level.InlineLevel
+    Level.BlockLevel
+
+fn is_collapsible_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0C
+
+# The boxes of a page. `root` is the root element's box, None when the page
+# makes no box at all.
+pub struct BoxTree
+    boxes: Vec<CssBox>
+    root: Option<i64>
+
+impl BoxTree
+    # The box tree of `page`.
+    pub fn build(page: @StyledPage) -> BoxTree
+        var tree = BoxTree { boxes: vec_new<CssBox>(), root: None }
+        let document = @page.nodes[0]
+        for i in 0..document.children.len()
+            match tree.element(page, document.children[i])
+                Some(root) =>
+                    tree.root = Some(root)
+                    return tree
+                None => pass
+        tree
+
+    pub fn get(self: @BoxTree, id: i64) -> @CssBox
+        @self.boxes[id]
+
+    # True when `id` is a text box.
+    pub fn is_text(self: @BoxTree, id: i64) -> bool
+        match self.boxes[id].kind
+            Text(_) => true
+            Block | Anonymous | Inline => false
+
+    # True when every child of `id` is inline-level: its content is one
+    # inline formatting context.
+    pub fn holds_inline(self: @BoxTree, id: i64) -> bool
+        let children = @self.boxes[id].children
+        for i in 0..children.len()
+            if self.boxes[(*children)[i]].kind.is_block()
+                return false
+        true
+
+    fn add(self: @&BoxTree, kind: BoxKind, node: i64, style: i64) -> i64
+        let id: i64 = self.boxes.len()
+        self.boxes.push(CssBox { kind: kind, node: node, style: style, children: vec_new<i64>() })
+        id
+
+    # The box of the styled node `node` and its subtree, None when it makes
+    # no box.
+    fn element(self: @&BoxTree, page: @StyledPage, node: i64) -> Option<i64>
+        let style: i64 = page.nodes[node].style
+        match page.nodes[node].kind
+            Text(text) => return Some(self.add(BoxKind.Text(text.as_view()), node, style))
+            Document => return None
+            Element(_) => pass
+        match level_of(page.styles[style].display.as_view())
+            NoBox => None
+            InlineLevel =>
+                let id: i64 = self.add(BoxKind.Inline, node, style)
+                let kids = self.child_boxes(page, node)
+                for i in 0..kids.len()
+                    self.boxes[id].children.push(kids[i])
+                Some(id)
+            BlockLevel =>
+                let id: i64 = self.add(BoxKind.Block, node, style)
+                self.block_children(page, id, node)
+                Some(id)
+
+    fn child_boxes(self: @&BoxTree, page: @StyledPage, node: i64) -> Vec<i64>
+        var kids = vec_new<i64>()
+        let children = @page.nodes[node].children
+        for i in 0..children.len()
+            match self.element(page, (*children)[i])
+                Some(id) => kids.push(id)
+                None => pass
+        kids
+
+    # Gives the block `id` the boxes of `node`'s children, each run of
+    # inline ones in an anonymous block when blocks are among them.
+    fn block_children(self: @&BoxTree, page: @StyledPage, id: i64, node: i64)
+        let kids = self.child_boxes(page, node)
+        var has_block: bool = false
+        for i in 0..kids.len()
+            if self.boxes[kids[i]].kind.is_block()
+                has_block = true
+        if not has_block
+            for i in 0..kids.len()
+                self.boxes[id].children.push(kids[i])
+            return
+        var run = vec_new<i64>()
+        for i in 0..kids.len()
+            if self.boxes[kids[i]].kind.is_block()
+                self.close_run(page, id, @&run)
+                self.boxes[id].children.push(kids[i])
+            else
+                run.push(kids[i])
+        self.close_run(page, id, @&run)
+
+    fn close_run(self: @&BoxTree, page: @StyledPage, parent: i64, run: @&Vec<i64>)
+        if run.is_empty()
+            return
+        if not self.run_is_blank(page, run)
+            let style: i64 = self.boxes[parent].style
+            let anon: i64 = self.add(BoxKind.Anonymous, self.boxes[parent].node, style)
+            for i in 0..run.len()
+                self.boxes[anon].children.push((*run)[i])
+            self.boxes[parent].children.push(anon)
+        run.clear()
+
+    # True when `run` is text boxes of collapsible white space only.
+    fn run_is_blank(self: @BoxTree, page: @StyledPage, run: @Vec<i64>) -> bool
+        for i in 0..run.len()
+            let b = @self.boxes[(*run)[i]]
+            match b.kind
+                Text(text) =>
+                    if not page.styles[b.style].white_space.collapses_spaces()
+                        return false
+                    for byte in text
+                        if not is_collapsible_space(byte)
+                            return false
+                Block | Anonymous | Inline => return false
+        true

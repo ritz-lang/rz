@@ -1,0 +1,195 @@
+# test/test_layout.ritz - block and inline layout over fixture pages.
+#
+# Each page in test/fixtures/layout/<name>.html is laid out at a width and
+# compared with <name>.<width>.txt, its box table: each block's border box,
+# then each line box and the fragments on it, `x y width height` in px. The
+# text is set in JetBrains Mono, whose every glyph advances 0.6em (9.6px at
+# 16px), ascends 1.02em and descends 0.3em, so a 16px line is 19.2px high
+# with its text's content area 21.12px high from 0.96px above the line.
+# The golden image is the nested fixture rasterised through iris.core at
+# 1.0 scale; to accept a deliberate change run with TEMPEST_BLESS=1, look at
+# test/golden/nested.200.png, and commit it.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ritzlib.fs { write_file_bytes }
+import ritzlib.math.round { ceil }
+import ritzlib.os.env { env_get }
+import ritzlib.gvec { vec_zeroed }
+import ritzlib.testlib { buf_eq }
+
+import angelo.font { Font, load_font }
+import imaging.image { Image }
+import imaging.png_decode { png_decode }
+import imaging.png_encode { png_encode }
+import iris.core.paint { Damage, PaintList }
+import iris.core.pixels { PixelBuffer, RGBA_BYTES }
+import iris.core.raster { paint_into }
+import iris.core.text { AngeloFace }
+import iris.core.theme { Theme, TypeRole }
+
+import lib.layout.boxes { BoxKind, BoxTree }
+import lib.layout.flow { PageLayout, lay_out_page }
+import lib.layout.measure { FontMeasure }
+import lib.styles.page { StyleSource, StyledPage, page_style_sources, styled_page }
+
+const FONT: StrView = "../angelo/fonts/JetBrainsMonoNL-Regular.ttf"
+
+[[test_helper]]
+fn fixture_font() -> Font
+    let loaded = load_font(FONT)
+    assert loaded.is_ok(), "the fixture font loads"
+    loaded.unwrap()
+
+fn measure() -> FontMeasure
+    FontMeasure.new(fixture_font())
+
+[[test_helper]]
+fn styled(html: StrView) -> StyledPage
+    let sources = page_style_sources(html)
+    var sheets = vec_new<String>()
+    for i in 0..sources.len()
+        match sources[i]
+            Inline(text) => sheets.push(string_from(text.as_view()))
+            Linked(_) => pass
+    styled_page(html, @sheets)
+
+[[test_helper]]
+fn table(html: StrView, width: f64) -> String
+    var laid: PageLayout = lay_out_page(styled(html), measure(), width)
+    laid.dump()
+
+[[test_helper]]
+fn shows_as(got: StrView, want: StrView) -> bool
+    if not got.eq(want)
+        eprint("    got:\n{got}\n    want:\n{want}\n")
+    got.eq(want)
+
+# The fixture `name` laid out `width` px wide matches its table.
+[[test_helper]]
+fn fixture_layout(name: StrView, width: i64) -> bool
+    var html_path: String = string_new()
+    format_into(@&html_path, "test/fixtures/layout/{name}.html")
+    var txt_path: String = string_new()
+    format_into(@&txt_path, "test/fixtures/layout/{name}.{width}.txt")
+    let html: String = match read_file(html_path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is readable"
+            return false
+    let want: String = match read_file(txt_path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the expected table is readable"
+            return false
+    shows_as(table(html.as_view(), width as f64).as_view(), want.as_view())
+
+[[test]]
+fn test_a_paragraph_wraps_at_a_wide_width() -> i32
+    assert fixture_layout("paragraph", 300)
+    0
+
+[[test]]
+fn test_a_paragraph_wraps_at_a_narrow_width() -> i32
+    assert fixture_layout("paragraph", 120)
+    0
+
+[[test]]
+fn test_nested_inline_boxes_add_their_edges_and_split_across_lines() -> i32
+    assert fixture_layout("nested", 400)
+    assert fixture_layout("nested", 100)
+    0
+
+[[test]]
+fn test_pre_keeps_spaces_and_newlines_and_nowrap_overflows() -> i32
+    assert fixture_layout("pre", 100)
+    0
+
+[[test]]
+fn test_a_list_and_inline_content_among_blocks_get_block_boxes() -> i32
+    assert fixture_layout("list", 300)
+    0
+
+[[test]]
+fn test_display_none_makes_no_box() -> i32
+    let page = styled("<html><body><p>shown</p><p style=\"display: none\">hidden <b>x</b></p></body></html>")
+    let tree = BoxTree.build(@page)
+    var texts: i64 = 0
+    for i in 0..tree.boxes.len()
+        match tree.boxes[i].kind
+            Text(text) =>
+                texts += 1
+                assert text.eq("shown"), "only the shown paragraph's text has a box"
+            Block | Anonymous | Inline => pass
+    assert texts == 1
+    0
+
+[[test]]
+fn test_a_word_wider_than_the_line_overflows_it_alone() -> i32
+    let got = table("<html><body><p>abcdefghij k</p></body></html>", 50.0)
+    assert shows_as(got.as_view(), "block html 0 0 50 70.4\n  block body 0 0 50 70.4\n    block p 0 16 50 38.4\n      line 0 16 50 19.2\n        text 0 15.04 96 21.12 \"abcdefghij\"\n      line 0 35.2 50 19.2\n        text 0 34.24 9.6 21.12 \"k\"\n")
+    0
+
+const GOLDEN: StrView = "test/golden/nested.200.png"
+const GOLDEN_WIDTH: i64 = 200
+const BODY_PX: f32 = 16.0
+
+# The nested fixture painted GOLDEN_WIDTH px wide at 1.0 scale.
+[[test_helper]]
+fn rendered() -> Image
+    let html: String = match read_file("test/fixtures/layout/nested.html")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fixture is readable"
+            return Image { width: 0, height: 0, pixels: vec_new<u8>() }
+    var laid: PageLayout = lay_out_page(styled(html.as_view()), measure(), GOLDEN_WIDTH as f64)
+    let list: PaintList = laid.paint()
+    let w: i64 = GOLDEN_WIDTH
+    let h: i64 = ceil(laid.height()) as i64
+    var bytes: Vec<u8> = vec_zeroed<u8>(w * h * RGBA_BYTES)
+    var glyphs: AngeloFace = AngeloFace.new(fixture_font())
+    let images: Vec<Image> = vec_new<Image>()
+    let theme: Theme = Theme.default().with_type(TypeRole.Body, BODY_PX)
+    match PixelBuffer.lend(bytes[0..bytes.len()], w, h, 1.0)
+        Ok(lent) =>
+            var out: PixelBuffer = lent
+            let all: Damage = Damage.whole(w, h)
+            paint_into(@list, @theme, images[0..images.len()], @&glyphs, @all, @&out)
+        Err(_) =>
+            assert false, "the buffer lends"
+    Image { width: w, height: h, pixels: bytes }
+
+[[test]]
+fn test_a_laid_out_page_rasterises_through_iris_to_its_golden_image() -> i32
+    let img: Image = rendered()
+    match env_get("TEMPEST_BLESS")
+        Some(_) =>
+            match png_encode(@img)
+                Ok(png) =>
+                    assert write_file_bytes(GOLDEN, png[0..png.len()]).is_ok(), "the golden is written"
+                Err(_) =>
+                    assert false, "the render encodes"
+            return 0
+        None => pass
+    match read_file(GOLDEN)
+        Ok(text) =>
+            match png_decode(text.as_view().as_bytes())
+                Ok(golden) =>
+                    assert golden.width == img.width
+                    assert golden.height == img.height
+                    assert buf_eq(golden.bytes(), img.bytes()), "the render matches its golden image"
+                Err(_) =>
+                    assert false, "the golden decodes"
+        Err(_) =>
+            assert false, "the golden is readable"
+    0
+
+[[test]]
+fn test_a_run_of_spaces_across_boxes_collapses_to_one_and_none_starts_a_line() -> i32
+    let got = table("<html><body><p>  a \n\t <b> </b>  b</p></body></html>", 300.0)
+    let want = "block html 0 0 300 51.2\n  block body 0 0 300 51.2\n    block p 0 16 300 19.2\n      line 0 16 300 19.2\n        text 0 15.04 9.6 21.12 \"a\"\n        b 19.2 15.04 0 21.12\n        text 19.2 15.04 9.6 21.12 \"b\"\n"
+    assert shows_as(got.as_view(), want)
+    0
