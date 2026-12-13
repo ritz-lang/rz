@@ -6284,10 +6284,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 saved_tail_expected = self.expected_ritz_type
                 self.expected_ritz_type = fn_def.ret_type
                 try:
-                    if fn_def.ret_type is None and isinstance(fn_def.body.expr, rast.If):
-                        # A procedure's tail if/else is a statement.
-                        last_val = (self._emit_if(fn_def.body.expr, discard=True)
-                                    or ir.Constant(self.i32, 0))
+                    if (fn_def.ret_type is None
+                            and isinstance(fn_def.body.expr, (rast.If, rast.Match))):
+                        # A procedure's tail if/else or match is a statement:
+                        # an arm ending in a unit call beside one ending in
+                        # a value must not be merged into one phi.
+                        last_val = self._emit_unread(fn_def.body.expr)
+                        if last_val is None:
+                            last_val = ir.Constant(self.i32, 0)
                     elif self._is_range_index(fn_def.body.expr):
                         # a Vec slice as a `-> Span<T>` tail is
                         # a view, as after `return`.
@@ -9143,6 +9147,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         arms needn't agree on a type."""
         if isinstance(expr, rast.If):
             return self._emit_if(expr, discard=True)
+        if isinstance(expr, rast.Block):
+            return self._emit_unread_block(expr)
         if not isinstance(expr, rast.Match):
             return self._emit_expr(expr)
         self._unread_matches.add(id(expr))
@@ -9150,6 +9156,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return self._emit_expr(expr)
         finally:
             self._unread_matches.discard(id(expr))
+
+    def _emit_unread_block(self, block: rast.Block):
+        """`_emit_block_expr` for a block nothing reads: its tail is unread
+        too, so an if/else or match ending a multi-line arm merges no value."""
+        self._push_drop_scope()
+        for stmt in block.stmts:
+            if self._emit_stmt(stmt) is True:
+                break
+        result = ir.Undefined
+        if block.expr is not None and not self.builder.block.is_terminated:
+            result = self._emit_unread(block.expr)
+        self._leave_drop_scope()
+        return ir.Undefined if result is None else result
 
     def _emit_arm_body(self, match: rast.Match, body: rast.Expr):
         """A match arm's value; no value when nothing reads the match's."""

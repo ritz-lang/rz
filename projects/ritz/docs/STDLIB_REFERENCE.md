@@ -347,7 +347,8 @@ fn fold(a: u32, b: u32) -> (u32, bool)
 `ParseIntError` names each failure: `NoDigits` (empty, or a bare sign),
 `InvalidDigit(i64)` (the offset of the first byte that is no digit of the
 radix; a `-` for an unsigned `T` is one, at 0), `Overflow` (outside `T`) and
-`InvalidRadix(i64)`.
+`InvalidRadix(i64)`. `e.message()` names one in words, without its payload
+(`invalid digit`), and allocates nothing.
 
 ```ritz
 import ritzlib.int_ops { ParseIntError, parse_int }
@@ -6667,7 +6668,7 @@ Comments are not part of the parsed value, so a rewrite does not preserve
 them. `toml_write` refuses a table nested past 64 levels with
 `TomlWriteError.TooDeep` instead of overflowing the stack, and reports a
 failed append as `TomlWriteError.OutOfMemory`; `out` then holds a partial
-prefix.
+prefix. `e.describe()` renders a `TomlWriteError` as one line (`String`).
 
 ---
 
