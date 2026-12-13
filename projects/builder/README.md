@@ -231,7 +231,7 @@ main.yml's `builder-image` job computes this commit's key before building.
 On a push to main, if `ghcr.io/ritz-lang/rz-builder:src-<key>` is already in
 ghcr (an earlier commit with the same key published it), the job skips
 `test.sh` entirely and retags that image for this commit with `docker buildx
-imagetools create` -- a registry-side operation, seconds, not the ~4 min
+imagetools create` -- a registry-side operation, seconds, not the 20-30 min
 `test.sh` bootstrap. Otherwise it builds and tests as before and publishes
 `:src-<key>` alongside `:<commit>`, so the next commit with this key can take
 the fast path.

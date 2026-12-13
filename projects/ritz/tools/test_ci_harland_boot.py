@@ -132,22 +132,25 @@ def test_tier1_boot_steps_are_found():
     assert len(_tier1_steps()) == 2, [s.get("name") for _, s in _tier1_steps()]
 
 
-@pytest.mark.parametrize(
-    "job,step",
-    [pytest.param(j, s, id=f"{j}:{s.get('name', '')}") for j, s in _tier1_steps()],
-)
-def test_tier1_boot_step_does_not_cut_a_loaded_boot_short(job, step):
+def _check_boot_cap(job: str, step: dict) -> None:
+    cap = (step.get("env") or {}).get("BOOT_TIMEOUT")
+    if cap is None:
+        return
+    assert int(cap) >= _script_default_timeout(), (
+        f"{job}/{step.get('name')}: BOOT_TIMEOUT={cap} cuts a loaded boot short"
+    )
+
+
+def test_tier1_boot_steps_do_not_cut_a_loaded_boot_short():
     """AGAST #5030. BOOT_STALL (a serial log idle 90 s) is what fails a hung
     boot; BOOT_TIMEOUT only bounds one that keeps printing. A gate host under
     load ran the ritz1_bootstrap image's native boot past a 120 s cap at `persist` and
     went red, though the boot was still progressing: on 2 contended cores the
     native boot alone took 204-355 s, every run passing. A step may not cap a
     boot below the script's default, which is sized for a loaded host."""
-    cap = (step.get("env") or {}).get("BOOT_TIMEOUT")
-    if cap is None:
-        return
-    assert int(cap) >= _script_default_timeout(), (
-        f"{job}/{step.get('name')}: BOOT_TIMEOUT={cap} cuts a loaded boot short"
+    assert_rows(
+        _check_boot_cap,
+        [(f"{j}:{s.get('name', '')}", (j, s)) for j, s in _tier1_steps()],
     )
 
 
