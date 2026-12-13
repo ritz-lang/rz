@@ -64,6 +64,19 @@ Heap allocation, slices, strings, line-oriented utilities.
 | 19 | base64 | ✅ | Bit manipulation, encoding/decoding |
 | 20 | xxd | ✅ | Hex formatting, `-r`/`-c`/`-g`/`-p`/`-u` |
 
+The ritzlib text and encoding modules each have an example in
+`examples/tier2_stdlib/`, with a golden `test.sh` every compiler's build passes:
+
+| # | Name | Status | ritzlib modules |
+|---|------|--------|-----------------|
+| 40 | codec | ✅ | `base64`, `hex`: owned and caller-buffer forms, typed errors |
+| 41 | unicode | ✅ | `utf8`, `utf16`: units, the streaming decoder, lone surrogates, WTF-8 |
+| 42 | digest | ✅ | `crc32` (streaming, `combine`), `sha256`, `siphash` |
+| 43 | search | ✅ | `literal_search`, `byte_search` |
+| 44 | shlex | ✅ | `shlex`: POSIX word splitting, quoting, joining |
+| 45 | paths | ✅ | `path`, `path_norm`, `glob` (shell patterns and git's wildmatch) |
+| 46 | url | ✅ | `url`: RFC 3986 parse, normalise, join, percent-encoding |
+
 ---
 
 ## Tier 3: Filesystem (21-30)
