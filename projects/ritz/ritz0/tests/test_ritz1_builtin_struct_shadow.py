@@ -498,8 +498,8 @@ def test_ritz1_builds_no_hardcoded_struct_layouts():
         src = path.read_text()
         rel = path.relative_to(RITZ1_SRC).as_posix()
         # `sizeof(StructDef)`, or a typed allocator's `parser_new<StructDef>`
-        # / `al_new<StructDef>`.
-        for m in re.finditer(r"sizeof\(StructDef\)|\b(?:parser|al)_new(?:_n)?<StructDef>", src):
+        # / `compile_new<StructDef>`.
+        for m in re.finditer(r"sizeof\(StructDef\)|\b(?:parser|compile)_new(?:_n)?<StructDef>", src):
             fn = _enclosing_fn(src, m.start())
             assert fn is not None, f"{rel}: StructDef allocated outside a function"
             found[(rel, fn)] = found.get((rel, fn), 0) + 1

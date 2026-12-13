@@ -134,7 +134,7 @@ def _fn_body(text: str, name: str) -> str:
 def test_read_helpers_append_whole_chunks(path, fn):
     """No `buf.push(chunk[i])` per byte: a read appends its chunk at once."""
     body = _fn_body((SRC / path).read_text(), fn)
-    assert "push_bytes(" in body, body
+    assert re.search(r"push_span\(|push_bytes\(|read_to_end\(", body), body
     assert not re.search(r"\.push\(chunk\[", body), body
 
 

@@ -18,6 +18,7 @@ import ritzlib.strview    # strview_eq (was the local buf_eq)
 import ritzlib.fmt.digits  # fmt_i64_into: tuple and array spellings
 import ritzlib.string     # the array spelling chain
 import ast_expr_syntax   # Split out of this file
+import compile_arena     # the alias table, kept for the compile
 
 pub fn gated_decl_log(ctx: *ParseCtx, name_sv: StrView)
     if not ctx.gated_names.push(name_sv)
@@ -864,8 +865,8 @@ fn type_alias_spell(p: *Parser, name_sv: StrView) -> StrView
     while k <= last
         cap = cap + (*(p.tokens + k)).text.len + 2
         k = k + 1
-    let buf: *u8 = malloc(cap + 1)
-    var n: i64 = 0
+    var spelt: String = string_with_cap(cap)
+    var ok: bool = spelt.cap() >= cap
     k = first
     while k <= last
         let t: *Token = p.tokens + k
@@ -874,13 +875,14 @@ fn type_alias_spell(p: *Parser, name_sv: StrView) -> StrView
             let pc: u8 = prev.text.get(prev.text.len - 1)
             let words: bool = alias_word_char(pc) and alias_word_char(t.text.get(0))
             if words or pc == ',' or alias_tok_arrow(t) or alias_tok_arrow(prev)
-                *(buf + n) = ' '
-                n = n + 1
-        memcpy(buf + n, t.text.ptr, t.text.len)
-        n = n + t.text.len
+                ok = ok and spelt.push(' ')
+        ok = ok and spelt.push_str(t.text)
         k = k + 1
-    *(buf + n) = 0
-    StrView { ptr: buf, len: n }
+    if not ok
+        eprints("error: ritz1: out of memory spelling a type alias\n")
+        sys_exit(70)
+    # The alias table outlives this Parser's arena.
+    compile_keep(spelt.as_view())
 
 # Does replaying this kind need the side-channel state?  Primitive kinds
 # carry everything in the kind itself, and type_spec's primitive
@@ -910,7 +912,7 @@ pub fn type_alias_record(p: *Parser, name_sv: StrView, tr: *TypeRef) -> *TypeRef
     var e: *AliasEntry = type_alias_find(p.ctx, name_sv)
     let existed: bool = e != null
     if e == null
-        e = malloc(sizeof(AliasEntry)) as *AliasEntry
+        e = compile_new<AliasEntry>()
         p.ctx.alias_table.push(e)
     type_decl_log(p.ctx, name_sv)   # A redeclaration too
     e.decl_key = type_note(p.tokens, p.pos, name_sv,
@@ -1555,7 +1557,7 @@ pub fn tuple_reg_find(ctx: *ParseCtx, name_sv: StrView) -> *StructDef
 # Register a tuple monomorphization made (`tuple_i32_i32` from
 # `tuple_T_T`), not yet in any module (tuple_reg_place puts it in one).
 pub fn tuple_reg_add(ctx: *ParseCtx, def: *StructDef, elems: *TupleElem) -> *TupleReg
-    let r: *TupleReg = calloc(1, sizeof(TupleReg)) as *TupleReg
+    let r: *TupleReg = compile_new<TupleReg>()
     r.def = def
     r.elems = elems
     r.next = ctx.tuple_regs
@@ -1596,25 +1598,14 @@ pub fn tuple_struct_def(p: *Parser, name_sv: StrView, elems: *TupleElem) -> *Str
 # The tuple type `(A, B, ...)`: TypeKind.Struct named "tuple_A_B..." in
 # the last_type_name side channel, its StructDef added to p.module the first time.
 pub fn type_tuple(p: *Parser, elems: *TupleElem) -> *TypeRef
-    var total: i32 = 5  # "tuple"
+    var name: String = parser_chain_new(p, 32)
+    parser_chain_push(name, "tuple")
     var cur: *TupleElem = elems
     while cur != null
-        total = total + 1 + (generic_arg_spelling(cur.ga).len as i32)
+        parser_chain_push_byte(name, '_')
+        parser_chain_push(name, generic_arg_spelling(cur.ga))
         cur = cur.next
-    let name: *u8 = parser_new_n<u8>(p, (total + 1) as i64)
-    let tuple_lit: StrView = "tuple"
-    memcpy(name, tuple_lit.ptr, tuple_lit.len)
-    var pos: i32 = 5
-    cur = elems
-    while cur != null
-        *(name + pos) = 95  # '_'
-        pos = pos + 1
-        let spell: StrView = generic_arg_spelling(cur.ga)
-        memcpy(name + pos, spell.ptr, spell.len)
-        pos = pos + (spell.len as i32)
-        cur = cur.next
-    *(name + pos) = 0
-    let name_sv: StrView = StrView { ptr: name, len: pos as i64 }
+    let name_sv: StrView = parser_chain_view(name)
     let spelt: *TupleUse = parser_new<TupleUse>(p)
     spelt.name = name_sv
     spelt.next = p.ctx.tuple_pending

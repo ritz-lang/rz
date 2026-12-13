@@ -37,6 +37,7 @@ import diag          # the error prefix
 import ast_helpers
 import monomorph
 import mono_clone   # cloning
+import compile_arena
 import trait_bound  # impl_trait_args_at: what a generic trait's impl gives (§12.3)
 
 # The type of an expression, as far as this pass can tell.  kind is a TYPE_*;
@@ -737,34 +738,47 @@ fn gi_spell(t: GiType) -> StrView
 # Binding: one slot per type param of the callee.
 # ----------------------------------------------------------------------------
 struct GiBind
-    names: *StrView  # bound spelling, a null ptr when unbound
-    conflict: *i32   # 1 when two arguments bound it differently
-    lit: *i32        # 1 when an integer literal would bind it (to i64)
+    names: Vec<Option<StrView>>  # bound spelling
+    conflict: Vec<bool>          # two arguments bound it differently
+    lit: Vec<bool>               # an integer literal would bind it (to i64)
 
-# `n` unbound slots, for gi_bind_free to release.
-fn gi_bind_init(b: *GiBind, n: i32)
-    b.names = malloc((n as i64) * sizeof(StrView)) as *StrView
-    b.conflict = malloc((n as i64) * 4) as *i32
-    b.lit = malloc((n as i64) * 4) as *i32
-    for i in 0..n
-        *(b.names + i) = strview_empty()
-        *(b.conflict + i) = 0
-        *(b.lit + i) = 0
+# `n` unbound slots.
+fn gi_bind_new(n: i32) -> GiBind
+    let slots: i64 = n as i64
+    var names: Vec<Option<StrView>> = vec_with_cap<Option<StrView>>(slots)
+    while names.len() < slots
+        names.push(None)
+    GiBind { names: names, conflict: vec_zeroed<bool>(slots), lit: vec_zeroed<bool>(slots) }
 
-fn gi_bind_free(b: *GiBind)
-    free(b.names as *u8)
-    free(b.conflict as *u8)
-    free(b.lit as *u8)
+impl GiBind
+    # Slot `i` bound by one spelling, not by none and not by two.
+    fn is_bound_once(self: @GiBind, i: i64) -> bool
+        self.names.get(i).is_some() and not self.conflict.get(i)
 
-fn gi_bind(b: *GiBind, idx: i32, s: StrView)
+    # Slot `i` as is_bound_once says, once an integer literal has bound it
+    # to i64 if nothing else did.
+    fn settle(self: @&GiBind, i: i64) -> bool
+        if self.names.get(i).is_none() and self.lit.get(i)
+            self.names.set(i, Some("i64"))
+        self.is_bound_once(i)
+
+    # The instance `base$a$b`, a binding per slot in param order, for the
+    # rest of the compile: an AST name or a call's suffix keeps it.
+    fn instance_name(self: @GiBind, base: StrView) -> StrView
+        var name: String = string_from(base)
+        for j in 0..self.names.len()
+            name.push('$')
+            name.push_str(self.names.get(j).unwrap_or(strview_empty()))
+        compile_keep(name.as_view())
+
+fn gi_bind(b: @&GiBind, idx: i32, s: StrView)
     if s.ptr == null or s.len <= 0
         return
-    let prev: StrView = *(b.names + idx)
-    if prev.ptr == null
-        *(b.names + idx) = s
-        return
-    if not prev.eq(s)
-        *(b.conflict + idx) = 1
+    match b.names.get(idx)
+        Some(prev) =>
+            if not prev.eq(s)
+                b.conflict.set(idx, true)
+        None => b.names.set(idx, Some(s))
 
 # Match one `$`-component of a param type name, `_`-piece by `_`-piece
 # (`ptr_A`, `arr2_A`, `ptr_ptr_A`), against the argument from `ai`.
@@ -773,7 +787,8 @@ fn gi_bind(b: *GiBind, idx: i32, s: StrView)
 # match exactly, so a component naming no param is a plain comparison.  Like
 # gi_match_mangled, it binds as it goes.  Some(the argument end), or None for
 # no match.
-fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView, ai: i32, b: *GiBind) -> Option<i32>
+fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView, ai: i32,
+                   b: @&GiBind) -> Option<i32>
     var pi: i32 = 0
     var x: i32 = ai
     while pi < p.len
@@ -805,7 +820,8 @@ fn gi_match_pieces(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: S
 # argument's (`Vec$u64`), component by component: a type param's component
 # takes one whole mangled argument (`Vec$u8` in `Vec$Vec$u8`), and any other
 # binds what its `_`-pieces name (`Box2$ptr_A` against `Box2$ptr_u8`).
-fn gi_match_mangled(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView, b: *GiBind)
+fn gi_match_mangled(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: StrView,
+                    b: @&GiBind)
     var pi: i32 = 0
     var ai: i32 = 0
     while pi < p.len
@@ -828,7 +844,8 @@ fn gi_match_mangled(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: StrView, a: 
 
 # A param written `pname` (a struct-ish name: `T`, `Vec$T`) against an
 # argument of type t.
-fn gi_unify_named(ctx: *ParseCtx, m: *Module, tps: *TypeParam, pname_sv: StrView, t: GiType, b: *GiBind)
+fn gi_unify_named(ctx: *ParseCtx, m: *Module, tps: *TypeParam, pname_sv: StrView, t: GiType,
+                  b: @&GiBind)
     let idx: i32 = type_param_index(tps, pname_sv).unwrap_or(-1)
     if idx >= 0
         let s_sv: StrView = gi_spell(t)
@@ -837,7 +854,7 @@ fn gi_unify_named(ctx: *ParseCtx, m: *Module, tps: *TypeParam, pname_sv: StrView
     if t.kind == TypeKind.Struct
         gi_match_mangled(ctx, m, tps, pname_sv, t.name, b)
 
-fn gi_unify_param(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: *Param, t: GiType, b: *GiBind)
+fn gi_unify_param(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: *Param, t: GiType, b: @&GiBind)
     let pk: TypeKind = p.param_type
     if p.param_type_name.ptr == null or p.param_type_name.len <= 0
         return
@@ -921,22 +938,25 @@ fn gi_trait_args_of(mono: *MonoCtx, m: *Module, ty: StrView, trait_sv: StrView) 
 # Conv<T>`) from the impl of its bound type, once that type is bound
 # (§12.3): `get(@s)` is `get<i64, S>` with `impl Conv<i64> for S`.  A
 # parameter already bound keeps its binding; one binding can bind the next.
-fn gi_bind_from_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, b: *GiBind)
+fn gi_bind_from_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, b: @&GiBind)
     var changed: bool = true
     while changed
         changed = false
         var tp: *TypeParam = tps
         var i: i32 = 0
         while tp != null
-            let ty: StrView = *(b.names + i)
-            if ty.ptr != null and gi_bind_param_bounds(mono, m, tps, tp.bounds, ty, b)
-                changed = true
+            match b.names.get(i)
+                Some(ty) =>
+                    if gi_bind_param_bounds(mono, m, tps, tp.bounds, ty, b)
+                        changed = true
+                None => pass
             tp = tp.next
             i = i + 1
 
 # Each generic trait of one parameter's bound, whose type is `ty`, binds
 # what it can.  True if anything was bound.
-fn gi_bind_param_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, bounds: *TraitBound, ty: StrView, b: *GiBind) -> bool
+fn gi_bind_param_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, bounds: *TraitBound,
+                        ty: StrView, b: @&GiBind) -> bool
     var bound_one: bool = false
     var tb: *TraitBound = bounds
     while tb != null
@@ -952,13 +972,14 @@ fn gi_bind_param_bounds(mono: *MonoCtx, m: *Module, tps: *TypeParam, bounds: *Tr
 # A bound's written arguments against the ones its impl gives: each written
 # as a bare parameter that is still unbound is bound.  Some(true) if one
 # was; None when either list doesn't split.
-fn gi_bind_trait_args(mono: *MonoCtx, m: *Module, tps: *TypeParam, tb: *TraitBound, given: StrView, b: *GiBind) -> Option<bool>
+fn gi_bind_trait_args(mono: *MonoCtx, m: *Module, tps: *TypeParam, tb: *TraitBound, given: StrView,
+                      b: @&GiBind) -> Option<bool>
     let want: Vec<StrView> = instance_args(mono.pctx, m, tb.args, tb.arg_count)?
     let got: Vec<StrView> = instance_args(mono.pctx, m, given, tb.arg_count)?
     var bound_one: bool = false
     for j in 0..want.len()
         let idx: i32 = type_param_index(tps, want.get(j).skip(1)).unwrap_or(-1)
-        if idx >= 0 and (*(b.names + idx)).ptr == null
+        if idx >= 0 and b.names.get(idx).is_none()
             gi_bind(b, idx, got.get(j).skip(1))
             bound_one = true
     Some(bound_one)
@@ -970,50 +991,35 @@ fn gi_infer_call(mono: *MonoCtx, m: *Module, e: *Expr)
     if f == null or gi_find_local(e.func_name).is_some()
         return
     let n: i32 = count_type_params(f.type_params)
-    var b: GiBind
-    gi_bind_init(@b, n)
+    var b: GiBind = gi_bind_new(n)
     var p: *Param = f.params
     var arg: *Expr = e.args
     while p != null and arg != null
         if gi_is_int_literal(arg)
             let li: i32 = gi_bare_param_index(f.type_params, p).unwrap_or(-1)
             if li >= 0
-                *(b.lit + li) = 1
+                b.lit.set(li, true)
         else
             match gi_value_type(mono, m, arg)
-                Some(t) => gi_unify_param(mono.pctx, m, f.type_params, p, t, @b)
+                Some(t) => gi_unify_param(mono.pctx, m, f.type_params, p, t, @&b)
                 None => pass
         p = p.next
         arg = arg.next
-    gi_bind_from_bounds(mono, m, f.type_params, @b)
+    gi_bind_from_bounds(mono, m, f.type_params, @&b)
     # The suffix: "$" and each binding, in the callee's param order.
-    var total: i32 = 0
     var tp: *TypeParam = f.type_params
     var i: i32 = 0
-    var failed: i32 = 0
+    var failed: bool = false
     while tp != null
-        if (*(b.names + i)).ptr == null and *(b.lit + i) == 1
-            *(b.names + i) = "i64"
-        if (*(b.names + i)).ptr == null or *(b.conflict + i) == 1
-            if failed == 0
-                gi_error(e, tp, e.func_name)
-            failed = 1
-        total = total + 1 + ((*(b.names + i)).len as i32)
+        if not b.settle(i) and not failed
+            gi_error(e, tp, e.func_name)
+            failed = true
         tp = tp.next
         i = i + 1
-    if failed == 0
-        let buf: *u8 = malloc((total + 1) as i64)
-        var pos: i32 = 0
-        for j in 0..n
-            *(buf + pos) = 36   # '$'
-            let bn: StrView = *(b.names + j)
-            memcpy(buf + pos + 1, bn.ptr, bn.len)
-            pos = pos + 1 + (bn.len as i32)
-        *(buf + pos) = 0
-        e.call_type_suffix = StrView { ptr: buf, len: pos as i64 }
+    if not failed
+        e.call_type_suffix = b.instance_name("")
         # A failed trait bound on an inferred argument is at the call.
         generic_use_note(mono.pctx, e.func_name, e.call_type_suffix, null, e.span, g_gi_file)
-    gi_bind_free(@b)
 
 # ----------------------------------------------------------------------------
 # The walk: statements in order, a let's value before its name is typed, a
@@ -1098,14 +1104,15 @@ fn gi_variant_error(e: *Expr, tp: *TypeParam, name: StrView)
     g_gi_errors = g_gi_errors + 1
 
 # A variant's payload field `f` against its argument `arg`: what it binds.
-fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, arg: *Expr, b: *GiBind)
+fn gi_unify_field(mono: *MonoCtx, m: *Module, tps: *TypeParam, f: *StructField, arg: *Expr,
+                  b: @&GiBind)
     if f.field_type_name.ptr == null or f.field_type_name.len <= 0
         return
     if gi_is_int_literal(arg)
         if f.field_type == TypeKind.Struct
             let li: i32 = type_param_index(tps, f.field_type_name).unwrap_or(-1)
             if li >= 0
-                *(b.lit + li) = 1
+                b.lit.set(li, true)
         return
     let t: GiType = match gi_type_of(mono, m, arg)
         Some(x) => x
@@ -1142,7 +1149,7 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
     if en_sv.eq("Option") or en_sv.eq("Result")
         return   # the builtin constructors'
     var tname: StrView = strview_empty()
-    var refused: i32 = 0   # an error already fired
+    var refused: bool = false   # an error already fired
     if g_gi_ret.len > en_sv.len and g_gi_ret.starts_with(en_sv) and g_gi_ret.get(en_sv.len) == '$'
         tname = g_gi_ret
     else
@@ -1150,39 +1157,24 @@ fn gi_type_variant_let(mono: *MonoCtx, m: *Module, s: *Stmt)
         let n: i32 = count_type_params(tps)
         if n == 0
             return
-        var b: GiBind
-        gi_bind_init(@b, n)
+        var b: GiBind = gi_bind_new(n)
         var f: *StructField = enum_variant_fields(mono.pctx, ei, at.variant)
         var arg: *Expr = args
         while f != null and arg != null
-            gi_unify_field(mono, m, tps, f, arg, @b)
+            gi_unify_field(mono, m, tps, f, arg, @&b)
             f = f.next
             arg = arg.next
         # The name: the enum's, then "$" and each binding in param order.
-        var total: i32 = (en.len as i32)
         var tp: *TypeParam = tps
         var i: i32 = 0
         while tp != null
-            if (*(b.names + i)).ptr == null and *(b.lit + i) == 1
-                *(b.names + i) = "i64"
-            if ((*(b.names + i)).ptr == null or *(b.conflict + i) == 1) and refused == 0
+            if not b.settle(i) and not refused
                 gi_variant_error(init, tp, name)
-                refused = 1
-            total = total + 1 + ((*(b.names + i)).len as i32)
+                refused = true
             tp = tp.next
             i = i + 1
-        if refused == 0
-            let buf: *u8 = malloc((total + 1) as i64)
-            memcpy(buf, en.ptr, en.len)
-            var pos: i32 = (en.len as i32)
-            for j in 0..n
-                *(buf + pos) = 36   # '$'
-                let bn: StrView = *(b.names + j)
-                memcpy(buf + pos + 1, bn.ptr, bn.len)
-                pos = pos + 1 + (bn.len as i32)
-            *(buf + pos) = 0
-            tname = StrView { ptr: buf, len: pos as i64 }
-        gi_bind_free(@b)
+        if not refused
+            tname = b.instance_name(en)
     if tname.len <= 0
         return   # refused
     s.var_declared_type = TypeKind.Struct
@@ -1282,10 +1274,7 @@ fn gi_slot(ctx: *ParseCtx, m: *Module, e: *Expr, sn: StrView)
     let n: i64 = e.ident.len
     if sn.len <= n + 1 or not sn.starts_with(e.ident) or sn.get(n) != '$'
         return
-    let buf: *u8 = malloc(sn.len + 1)
-    memcpy(buf, sn.ptr, sn.len)
-    *(buf + sn.len) = 0
-    e.ident = StrView { ptr: buf, len: sn.len }
+    e.ident = compile_keep(sn)
 
 fn gi_slot_arms(ctx: *ParseCtx, m: *Module, arms: *MatchArm, sn: StrView)
     var arm: *MatchArm = arms
@@ -1462,40 +1451,25 @@ fn gi_struct_lit_error(e: *Expr, st: *StructDef, tp: *TypeParam)
 fn gi_struct_lit_args(mono: *MonoCtx, m: *Module, e: *Expr, st: *StructDef)
     let tps: *TypeParam = st.type_params
     let n: i32 = count_type_params(tps)
-    var b: GiBind
-    gi_bind_init(@b, n)
+    var b: GiBind = gi_bind_new(n)
     var fi: *FieldInit = e.args as *FieldInit
     while fi != null
         let f: *StructField = gi_field_named(st, fi.name)
         if f != null
-            gi_unify_field(mono, m, tps, f, fi.value, @b)
+            gi_unify_field(mono, m, tps, f, fi.value, @&b)
         fi = fi.next
     # The name: the struct's, then "$" and each binding in param order.
-    var total: i32 = e.ident.len as i32
-    var failed: i32 = 0
+    var failed: bool = false
     var tp: *TypeParam = tps
     var i: i32 = 0
     while tp != null
-        if (*(b.names + i)).ptr == null and *(b.lit + i) == 1
-            *(b.names + i) = "i64"
-        if ((*(b.names + i)).ptr == null or *(b.conflict + i) == 1) and failed == 0
+        if not b.settle(i) and not failed
             gi_struct_lit_error(e, st, tp)
-            failed = 1
-        total = total + 1 + ((*(b.names + i)).len as i32)
+            failed = true
         tp = tp.next
         i = i + 1
-    if failed == 0
-        let buf: *u8 = malloc((total + 1) as i64)
-        memcpy(buf, e.ident.ptr, e.ident.len)
-        var pos: i32 = e.ident.len as i32
-        for j in 0..n
-            *(buf + pos) = 36   # '$'
-            let bn: StrView = *(b.names + j)
-            memcpy(buf + pos + 1, bn.ptr, bn.len)
-            pos = pos + 1 + (bn.len as i32)
-        *(buf + pos) = 0
-        e.ident = StrView { ptr: buf, len: pos as i64 }
-    gi_bind_free(@b)
+    if not failed
+        e.ident = b.instance_name(e.ident)
 
 # ----------------------------------------------------------------------------
 # A static call `Type.m(args)` on `impl<T..> Type<T..>` spells no type
@@ -1531,14 +1505,11 @@ fn gi_static_generic(m: *Module, e: *Expr) -> Option<GiMethod>
     None
 
 # The instance `Type$a$b` when every slot of `b` is bound once, else None.
-fn gi_bound_instance(base: StrView, b: *GiBind, n: i32) -> Option<StrView>
-    var name: StrView = base
-    for i in 0..n
-        let bn: StrView = *(b.names + i)
-        if bn.ptr == null or *(b.conflict + i) == 1
+fn gi_bound_instance(base: StrView, b: @GiBind) -> Option<StrView>
+    for i in 0..b.names.len()
+        if not b.is_bound_once(i)
             return None
-        name = strview_join2(strview_join2(name, "$"), bn)
-    Some(name)
+    Some(b.instance_name(base))
 
 # Name the instance static call `e` is on, from its args and `slot` (a
 # mangled struct name, or empty for none), when they bind it.
@@ -1549,25 +1520,23 @@ fn gi_static_method(mono: *MonoCtx, m: *Module, e: *Expr, slot: StrView)
         Some(x) => x
         None => return
     let n: i32 = count_type_params(sm.impl_params)
-    var b: GiBind
-    gi_bind_init(@b, n)
+    var b: GiBind = gi_bind_new(n)
     var p: *Param = sm.f.params
     var arg: *Expr = e.args
     while p != null and arg != null
         if not gi_is_int_literal(arg)
             match gi_value_type(mono, m, arg)
-                Some(t) => gi_unify_param(mono.pctx, m, sm.impl_params, p, t, @b)
+                Some(t) => gi_unify_param(mono.pctx, m, sm.impl_params, p, t, @&b)
                 None => pass
         p = p.next
         arg = arg.next
     let ret: StrView = sm.f.return_type_name
     if slot.len > 0 and sm.f.return_type == TypeKind.Struct and ret.ptr != null and ret.len > 0
         let slot_type: GiType = gi_new(TypeKind.Struct, slot, TypeKind.Void)
-        gi_unify_named(mono.pctx, m, sm.impl_params, ret, slot_type, @b)
-    match gi_bound_instance(e.left.ident, @b, n)
+        gi_unify_named(mono.pctx, m, sm.impl_params, ret, slot_type, @&b)
+    match gi_bound_instance(e.left.ident, @b)
         Some(inst) => e.left.ident = inst
         None => pass
-    gi_bind_free(@b)
 
 fn gi_walk_list(mono: *MonoCtx, m: *Module, list: *Expr)
     var cur: *Expr = list

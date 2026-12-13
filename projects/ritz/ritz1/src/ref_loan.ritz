@@ -35,6 +35,7 @@ import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
 import ritzlib.str     # memset
+import ritzlib.gvec    # Vec: the loans
 
 import ast
 import ast_helpers
@@ -46,6 +47,7 @@ import bool_check     # sbk_method_def, sbk_global
 import deref_field    # df_is_step, df_deref_step_recv
 import ref_check      # rs_ty and friends: Sema's place typing
 import struct_index   # SI_USE_*
+import compile_arena  # compile_new: the loans' Vec
 
 # A loan of a place, held by a binding declared at block depth `depth`.
 # `root` is the place's local's index in Sema's scope, and `place` the borrowed
@@ -60,9 +62,9 @@ struct RefLoan
     # inside `vs`: it can't move the buffer, and stays legal.
     outer: i32
 
-var RL_LOANS: *RefLoan = null
-var RL_COUNT: i32 = 0
-var RL_CAP: i32 = 0
+# The loans held, behind a pointer since a global can't hold a Drop type;
+# made on first use and kept for the compile.
+var RL_LOANS: *Vec<RefLoan> = null
 # The block depth of the statement being walked: the fn body is 1.
 var RL_DEPTH: i32 = 0
 # Call arguments being walked, and the depth of an argument's loan: deeper than
@@ -75,8 +77,13 @@ var RL_LAST_COL: i32 = 0
 
 # --- Blocks --------------------------------------------------------------------
 
+fn rl_loans() -> *Vec<RefLoan>
+    if RL_LOANS == null
+        RL_LOANS = compile_new<Vec<RefLoan>>()
+    RL_LOANS
+
 pub fn ref_loan_begin_fn()
-    RL_COUNT = 0
+    rl_loans().clear()
     RL_DEPTH = 0
     RL_IN_ARGS = 0
     RL_LAST_LINE = 0
@@ -91,45 +98,20 @@ pub fn ref_loan_leave()
     rl_end(RL_DEPTH)
 
 fn rl_end(depth: i32)
-    let loans: *RefLoan = RL_LOANS
-    var kept: i32 = 0
-    for i in 0..RL_COUNT
-        let l: *RefLoan = loans + i
+    let loans: *Vec<RefLoan> = rl_loans()
+    var kept: i64 = 0
+    for i in 0..loans.len()
+        let l: RefLoan = loans[i]
         if l.depth <= depth or l.depth == RL_ARG
-            let to: *RefLoan = loans + kept
-            to.root = l.root
-            to.mutable = l.mutable
-            to.depth = l.depth
-            to.place = l.place
-            to.outer = l.outer
+            loans.set(kept, l)
             kept = kept + 1
-    RL_COUNT = kept
+    loans.truncate(kept)
 
+# The new loan, valid until the next one is added.
 fn rl_add(root: i32, place: *Expr, mutable: i32, depth: i32) -> *RefLoan
-    if RL_COUNT == RL_CAP
-        let cap: i32 = RL_CAP * 2 + 16
-        let grown: *RefLoan = malloc((cap as i64) * sizeof(RefLoan)) as *RefLoan
-        let was: *RefLoan = RL_LOANS
-        for i in 0..RL_COUNT
-            let from: *RefLoan = was + i
-            let to: *RefLoan = grown + i
-            to.root = from.root
-            to.mutable = from.mutable
-            to.depth = from.depth
-            to.place = from.place
-            to.outer = from.outer
-        if RL_LOANS != null
-            free(RL_LOANS as *u8)
-        RL_LOANS = grown
-        RL_CAP = cap
-    let l: *RefLoan = RL_LOANS + RL_COUNT
-    l.root = root
-    l.mutable = mutable
-    l.depth = depth
-    l.place = place
-    l.outer = 0
-    RL_COUNT = RL_COUNT + 1
-    l
+    let loans: *Vec<RefLoan> = rl_loans()
+    loans.push(RefLoan { root: root, mutable: mutable, depth: depth, place: place, outer: 0 })
+    loans.get_ptr(loans.len() - 1)
 
 # The index of the innermost local named `name` in Sema's scope, or None.
 fn rl_local_idx(sm: *Sema, name_sv: StrView) -> Option<i32>
@@ -240,10 +222,10 @@ fn rl_overlap(a0: *Expr, b0: *Expr) -> bool
 # with, or null: an overlapping mutable loan first, else, for a mutable borrow, an
 # overlapping shared one.  As ritz0's MoveChecker._conflict.
 fn rl_conflict(root: i32, place: *Expr, mutable: i32) -> *RefLoan
-    let loans: *RefLoan = RL_LOANS
+    let loans: *Vec<RefLoan> = rl_loans()
     var shared: *RefLoan = null
-    for i in 0..RL_COUNT
-        let l: *RefLoan = loans + i
+    for i in 0..loans.len()
+        let l: *RefLoan = loans.get_ptr(i)
         if l.root == root and rl_overlap(l.place, place) and (l.outer == 0 or rl_depth(place) <= rl_depth(l.place))
             if l.mutable == 1
                 return l
@@ -354,7 +336,7 @@ pub fn rl_param_lends(sm: *Sema, f: *FnDef, p: *Param) -> i32
 # lasts until the call's arguments are done. A free call's first
 # param may be a lent `self` (rl_param_lends).
 fn rl_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
-    let loans: i32 = RL_COUNT
+    let held: i64 = rl_loans().len()
     RL_IN_ARGS = RL_IN_ARGS + 1
     var a: *Expr = a0
     var p: *Param = p0
@@ -368,8 +350,7 @@ fn rl_args(sm: *Sema, a0: *Expr, f: *FnDef, p0: *Param)
         rl_walk(sm, a)
         a = a.next
     RL_IN_ARGS = RL_IN_ARGS - 1
-    if RL_COUNT > loans
-        RL_COUNT = loans
+    rl_loans().truncate(held)
 
 fn rl_walk_list(sm: *Sema, a0: *Expr)
     var a: *Expr = a0

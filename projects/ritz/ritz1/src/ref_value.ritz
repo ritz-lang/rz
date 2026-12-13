@@ -69,6 +69,7 @@ import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
 import ritzlib.str     # memset
+import ritzlib.gvec    # Vec: the tails
 
 import ast
 import ast_helpers
@@ -85,6 +86,7 @@ import let_check          # let_addr_of_own, let_error_addr
 import ownership          # own_type_is_move_only_in, own_start_of
 import ref_check          # RefEnv, RefTy, RsNote and the place queries
 import ref_loan           # rl_param_lends, rl_qualified_variant, rl_expr_*
+import compile_arena      # compile_new: the tails' Vec
 
 # Where the last error was reported: one report per place.
 var RV_LAST_LINE: i32 = 0
@@ -104,9 +106,9 @@ struct RvTail
 
 # The tails of the slots met so far, judged as they're reached (with their
 # arms' bindings in scope).
-var RV_TAILS: *RvTail = null
-var RV_TAIL_COUNT: i32 = 0
-var RV_TAIL_CAP: i32 = 0
+# Behind a pointer since a global can't hold a Drop type; made on first use
+# and kept for the compile.
+var RV_TAILS: *Vec<RvTail> = null
 # The argument rv_args is walking: an `@` that is it is lent to the call.
 var RV_ARG_EXPR: *Expr = null
 # >0 while rv_args judges an argument against its param's slot (LARB R71):
@@ -114,8 +116,7 @@ var RV_ARG_EXPR: *Expr = null
 var RV_IN_ARG: i32 = 0
 # A declaration's root, its type, the reference kind its binding takes, and its
 # initialiser's type, until ref_value_after can give them to the binding.
-var RV_DECL_ROOT: *u8 = null
-var RV_DECL_ROOT_LEN: i32 = 0
+var RV_DECL_ROOT: StrView
 var RV_DECL_TY: RefTy
 var RV_DECL_KIND: TypeKind = TypeKind.Void
 var RV_DECL_REF: RefTy
@@ -852,23 +853,13 @@ fn rv_is_span(slot: *RefTy) -> i32
 
 # --- The tails of a slot -------------------------------------------------------------
 
-fn rv_tail_set(t: *RvTail, e: *Expr, slot: *RefTy)
-    t.e = e
-    t.slot = *slot
+fn rv_tails() -> *Vec<RvTail>
+    if RV_TAILS == null
+        RV_TAILS = compile_new<Vec<RvTail>>()
+    RV_TAILS
 
 fn rv_note(e: *Expr, slot: *RefTy)
-    if RV_TAIL_COUNT == RV_TAIL_CAP
-        let cap: i32 = RV_TAIL_CAP * 2 + 16
-        let grown: *RvTail = malloc((cap as i64) * sizeof(RvTail)) as *RvTail
-        for i in 0..RV_TAIL_COUNT
-            let old: *RvTail = RV_TAILS + i
-            rv_tail_set(grown + i, old.e, @old.slot)
-        if RV_TAILS != null
-            free(RV_TAILS as *u8)
-        RV_TAILS = grown
-        RV_TAIL_CAP = cap
-    rv_tail_set(RV_TAILS + RV_TAIL_COUNT, e, slot)
-    RV_TAIL_COUNT = RV_TAIL_COUNT + 1
+    rv_tails().push(RvTail { e: e, slot: *slot })
 
 fn rv_note_arms(arms: *MatchArm, slot: *RefTy)
     var arm: *MatchArm = arms
@@ -907,8 +898,9 @@ fn rv_note_stmts(list: *Stmt, slot: *RefTy)
 # `e` is about to be reached as a tail: judge it against the slot it was noted
 # for, now its arm's bindings are in scope.
 fn rv_landed(sm: *Sema, e: *Expr)
-    for i in 0..RV_TAIL_COUNT
-        let t: *RvTail = RV_TAILS + i
+    let tails: *Vec<RvTail> = rv_tails()
+    for i in 0..tails.len()
+        let t: *RvTail = tails.get_ptr(i)
         if t.e == e
             rv_into(sm, e, @t.slot)
             return
@@ -1874,13 +1866,13 @@ fn rv_note_decl(sm: *Sema, stmt: *Stmt)
                 n.infer_view = lv_pointee_array_elem_type(lo)
     n.fn_sig = RV_DECL_FN   # set_local_fn_sig
     n.has_fn = 1
-    if RV_DECL_ROOT == null
+    if RV_DECL_ROOT.ptr == null
         return
     # An un-annotated `let` holds the `@T`.  `let n: i64 = @c` is a pointer as an
     # integer: no reference, whatever the binding says.
     let declared: TypeKind = stmt.var_declared_type
     if declared == TypeKind.Void or declared == TypeKind.PtrPtr or ref_is_pointer(declared) or rv_decl_is_span(stmt) == 1
-        n.root = StrView { ptr: RV_DECL_ROOT, len: RV_DECL_ROOT_LEN as i64 }
+        n.root = RV_DECL_ROOT
         n.root_loops = RV_LOOPS
         n.root_pointee = RV_DECL_TY.pointee
         n.root_name = RV_DECL_TY.name
@@ -1913,9 +1905,8 @@ fn rv_before_decl(sm: *Sema, stmt: *Stmt)
     # LARB R57: a Span slot holds a view of the local Vec or String it slices.
     if decl_root_sv.ptr == null and rv_decl_is_span(stmt) == 1
         decl_root_sv = rv_span_view_root(sm, stmt.var_init)
-    RV_DECL_ROOT = decl_root_sv.ptr
-    RV_DECL_ROOT_LEN = decl_root_sv.len as i32
-    if RV_DECL_ROOT != null
+    RV_DECL_ROOT = decl_root_sv
+    if RV_DECL_ROOT.ptr != null
         match rv_referent_ty(sm, stmt.var_init)
             Some(t) => RV_DECL_TY = t
             None => RV_DECL_TY.pointee = TypeKind.Void
@@ -2059,10 +2050,10 @@ pub fn ref_value_begin_fn(sm: *Sema, f: *FnDef)
     RV_LAST_LINE = 0
     RV_LAST_COL = 0
     RV_LOOPS = 0
-    RV_TAIL_COUNT = 0
+    rv_tails().clear()
     RV_ARG_EXPR = null
     RV_IN_ARG = 0
-    RV_DECL_ROOT = null
+    RV_DECL_ROOT = strview_empty()
     rs_notes_clear()
     rv_note_params(sm, f)
     match ref_of_fn(f)
@@ -2194,4 +2185,4 @@ pub fn ref_value_after(sm: *Sema, stmt: *Stmt)
         RV_LOOPS = RV_LOOPS - 1
     if k == StmtKind.VarDecl
         rv_note_decl(sm, stmt)
-    RV_DECL_ROOT = null
+    RV_DECL_ROOT = strview_empty()

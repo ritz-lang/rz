@@ -102,6 +102,10 @@ def test_raw_allocation_is_counted():
     assert row["malloc"] == 1
     assert row["realloc"] == 1
     assert row["free"] == 1
+    # calloc is the same bypass, zeroed.  An Allocator's own method (an
+    # Arena's `a.malloc(n)`, `a.free(p)`) is the owning form and not counted.
+    row = rt.count_file("    let p = calloc(1, 8)\n    let q = a.calloc(1, 8)\n    let r = a.malloc(8)\n    a.free(r)\n")
+    assert (row["calloc"], row["malloc"], row["free"]) == (1, 0, 0)
 
 
 def test_a_string_holding_the_words_is_not_a_call():

@@ -20,7 +20,6 @@ import ritzlib.cstr
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.str
-import ritzlib.fmt.digits
 import ritzlib.gvec
 import ritzlib.memory
 import ritzlib.option
@@ -31,6 +30,7 @@ import ritzlib.strview
 import ritzlib.timer   # RITZ1_PARSE_ONLY's wall clock
 
 # Lexer and parser infrastructure
+import compile_arena   # the `--` output path, kept for the compile
 import tokens_gen
 import lexer
 import ast
@@ -108,12 +108,12 @@ fn read_source_file(path: StrView) -> Vec<u8>
 
     # Read in chunks, each appended whole (not a push per byte).
     var chunk: [4096]u8
-    let chunk_ptr: *u8 = @chunk[0]
+    let room: [u8] = @chunk
     var n: i64 = 1
     while n > 0
-        n = file.read(Span<u8> { ptr: chunk_ptr, len: 4096 }).unwrap_or(0)
+        n = file.read(room).unwrap_or(0)
         if n > 0
-            buf.push_bytes(chunk_ptr, n)
+            buf.push_span(room[0..n])
 
     file.close()
     # Add null terminator
@@ -152,13 +152,6 @@ fn tokenize(ctx: *ParseCtx, path: StrView, src: StrView, tokens: *Vec<Token>) ->
         let kind: i32 = tok.kind
         let line: i32 = tok.line
         let col: i32 = tok.col
-        # For STRING-like tokens, copy string_val to heap (lexer buffer is on stack)
-        let needs_copy: i32 = (kind == TOK_STRING or kind == TOK_CSTRING) as i32
-        let lit: StrView = tok.string_val
-        if needs_copy == 1 and lit.ptr != null and lit.len > 0
-            let heap_str: *u8 = malloc(lit.len)
-            memcpy(heap_str, lit.ptr, lit.len)
-            tok.string_val = StrView { ptr: heap_str, len: lit.len }
         # Always push the token first (moves tok)
         tokens.push(tok)
         # Then check conditions on kind (not tok)
@@ -404,15 +397,13 @@ fn lower_main(ctx: *ParseCtx, m: *Module, path: StrView) -> bool
 
 # Track processed import paths.  A Vec has a Drop impl, and a
 # module-level value of a Drop type is refused: it would never be dropped.
-# So the Vec lives behind a raw pointer that is allocated once and leaked
-# until compiler exit, like the source buffers below.
+# So the Vec lives behind a raw pointer, made once and kept until the
+# compiler exits, like the source buffers below.
 var g_processed: *Vec<String> = null
 
 fn processed_vec() -> *Vec<String>
     if g_processed == null
-        let p: *Vec<String> = malloc(sizeof(Vec<String>)) as *Vec<String>
-        *p = Vec<String> { data: null, len: 0, cap: 0 }
-        g_processed = p
+        g_processed = heap vec_new<String>()
     g_processed
 
 # The texts the AST slices: every lexed source, interface text and generated
@@ -1164,32 +1155,25 @@ fn env_flag(name: StrView) -> bool
         return false
     true
 
-# The offset of each line of buf[0..len) (malloc'd, freed by the caller), and
-# their count in *out_count.  Line n (1-based) starts at starts[n - 1].
-fn line_starts(buf: StrView, out_count: *i32) -> *i64
-    var n: i32 = 1
-    for i in 0..buf.len
-        if buf.get(i) == '\n'
-            n = n + 1
-    let starts: *i64 = malloc((n as i64) * 8) as *i64
-    *starts = 0
-    var k: i32 = 1
+# The offset of each line of `buf`: line n (1-based) starts at starts[n - 1].
+fn line_starts(buf: StrView) -> Vec<i64>
+    var starts: Vec<i64> = vec_new<i64>()
+    starts.push(0)
     for j in 0..buf.len
         if buf.get(j) == '\n'
-            *(starts + k) = j + 1
-            k = k + 1
-    *out_count = n
+            starts.push(j + 1)
     starts
 
 # 1 if line `n` (1-based) of buf, indexed by `starts`, holds `= extern`; 0
 # if not or past the end.
-fn line_has_extern_decl(buf_sv: StrView, starts: *i64, count: i32, n: i32) -> bool
+fn line_has_extern_decl(buf_sv: StrView, starts: @Vec<i64>, n: i64) -> bool
+    let count: i64 = starts.len()
     if n < 1 or n > count
         return false
-    var i: i64 = *(starts + (n - 1))
+    var i: i64 = starts[n - 1]
     var stop: i64 = buf_sv.len
     if n < count
-        stop = *(starts + n) - 1
+        stop = starts[n] - 1
     while i + 8 <= stop
         if buf_sv.slice(i, stop).starts_with("= extern")
             return true
@@ -1203,27 +1187,27 @@ fn line_has_extern_decl(buf_sv: StrView, starts: *i64, count: i32, n: i32) -> bo
 # own line where the text's header ends says `= extern` too.
 struct IfaceLines
     text: StrView
-    text_starts: *i64
-    text_count: i32
+    text_starts: Vec<i64>
     src: StrView
-    src_starts: *i64
-    src_count: i32
+    src_starts: Vec<i64>
 
-fn iface_fix_extern_decl(f: *FnDef, l: *IfaceLines)
+fn iface_fix_extern_decl(f: *FnDef, l: @IfaceLines)
     if not f.extern_decl
         return
-    var n: i32 = f.line
-    while n <= l.text_count and not line_has_extern_decl(l.text, l.text_starts, l.text_count, n)
+    let text_count: i64 = l.text_starts.len()
+    var n: i64 = f.line as i64
+    while n <= text_count and not line_has_extern_decl(l.text, @l.text_starts, n)
         n = n + 1
-    if n > l.text_count
+    if n > text_count
         return
-    if not line_has_extern_decl(l.src, l.src_starts, l.src_count, n)
+    if not line_has_extern_decl(l.src, @l.src_starts, n)
         f.extern_decl = false
 
 fn iface_fix_extern_decls(m: *Module, text: StrView, src: StrView)
-    var l: IfaceLines = IfaceLines { text: text, text_starts: null, text_count: 0, src: src, src_starts: null, src_count: 0 }
-    l.text_starts = line_starts(text, @l.text_count)
-    l.src_starts = line_starts(src, @l.src_count)
+    let text_starts: Vec<i64> = line_starts(text)
+    let src_starts: Vec<i64> = line_starts(src)
+    let l: IfaceLines = IfaceLines { text: text, text_starts: text_starts,
+        src: src, src_starts: src_starts }
     var f: *FnDef = m.functions
     while f != null
         iface_fix_extern_decl(f, @l)
@@ -1235,8 +1219,6 @@ fn iface_fix_extern_decls(m: *Module, text: StrView, src: StrView)
             iface_fix_extern_decl(mt, @l)
             mt = mt.next
         ib = ib.next
-    free(l.text_starts as *u8)
-    free(l.src_starts as *u8)
 
 # Read / tokenize / parse a single import: its stored interface text if
 # there is one, else its source.  Returns a parsed Module, or null on any
@@ -1497,33 +1479,16 @@ fn dep_entry_ok(s: StrView) -> bool
 # `ritz1 -- <input>` output: $TMPDIR/ritz1_dashdash_<pid>.ll, $TMPDIR
 # defaulting to /tmp.  A fixed /tmp name would be written by two
 # concurrent runs on one host (rooms, gates).
-var g_dashdash_out: [4200]u8
-
+# The path is kept for the compile: the output is written at its end.
 fn dashdash_output_path() -> StrView
     var dir: StrView = env_get_or("TMPDIR", strview_empty())
-    if dir.len == 0 or dir.len > 4096
+    if dir.len == 0
         dir = "/tmp"
-    let dst: *u8 = @g_dashdash_out[0]
-    var i: i64 = 0
-    while i < dir.len
-        *(dst + i) = *(dir.ptr + i)
-        i = i + 1
-    let name: StrView = "/ritz1_dashdash_"
-    var k: i64 = 0
-    while k < name.len
-        *(dst + i) = *(name.ptr + k)
-        i = i + 1
-        k = k + 1
-    let pid: [u8] = Span<u8> { ptr: dst + i, len: FMT_DEC_MAX }   # g_dashdash_out has room
-    i = i + fmt_i64_into(pid, sys_getpid() as i64).len
-    let ext: StrView = ".ll"
-    k = 0
-    while k < ext.len
-        *(dst + i) = *(ext.ptr + k)
-        i = i + 1
-        k = k + 1
-    *(dst + i) = 0
-    StrView { ptr: (dst), len: (i) as i64 }
+    var path: String = string_from(dir)
+    path.push_str("/ritz1_dashdash_")
+    path.push_i64(sys_getpid() as i64)
+    path.push_str(".ll")
+    compile_keep(path.as_view())
 
 # `argv` is main's `args`: each view points into the kernel's argv.
 # A path stays a StrView from here on; ritzlib's fd_open and
@@ -2077,21 +2042,18 @@ pub fn main(argv: Span<StrView>) -> i32
     # gets spliced back into the requested output.
     if args.test_table == 1 or args.fuzz_table == 1 or args.bench_table == 1
         return 0
-    var sig_out: *SigData = sig_data_new()
-    if sig_out != null
-        sig_out.source_hash = source_file_hash(src_text)
-        # Stamp the sig with *this* binary's identity.  Without
-        # it the cache is keyed on the source alone, so a rebuilt ritz1 reuses
-        # IR emitted by the compiler it replaced.
-        # and with the target OS, which picks the variants.
-        sig_out.compiler_hash = cache_fp
-        # Take a heap copy of ir.data — sig_data_free() owns the buffer.
-        if ir.len() > 0
-            sig_out.module_ir = sig_copy_view(ir.as_view())
-        # Every file the resolver loaded, with the bytes it parsed.
-        sig_take_deps(sig_out)
-        var sig_path: String = sig_path_from_src(args.input_path)
-        write_sig_file(sig_path.as_view(), sig_out)
-        sig_data_free(sig_out)
+    var sig_out: SigData = sig_data_new()
+    sig_out.source_hash = source_file_hash(src_text)
+    # Stamp the sig with *this* binary's identity.  Without
+    # it the cache is keyed on the source alone, so a rebuilt ritz1 reuses
+    # IR emitted by the compiler it replaced.
+    # and with the target OS, which picks the variants.
+    sig_out.compiler_hash = cache_fp
+    # A copy: `ir` lives on the IR arena.
+    sig_out.module_ir = string_from(ir.as_view())
+    # Every file the resolver loaded, with the bytes it parsed.
+    sig_take_deps(@&sig_out)
+    var sig_path: String = sig_path_from_src(args.input_path)
+    write_sig_file(sig_path.as_view(), @sig_out)
 
     0

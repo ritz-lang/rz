@@ -938,7 +938,7 @@ fn share_and_observe() -> bool
 Generic dynamic array (growable vector). A Vec owns its elements: when it is
 dropped, each element is dropped in index order and then the buffer is freed,
 and `clear`, `truncate` and `set` drop the elements they discard. An element
-leaves only by moving out (`pop`, `remove`, `replace`), so a `Vec<String>`
+leaves only by moving out (`pop`, `remove`, `replace`, `take`), so a `Vec<String>`
 needs no cleanup of its own. For a copy `T` the element loop is skipped
 (`needs_drop<T>()`, LANGUAGE_SPEC §7.10).
 
@@ -977,6 +977,7 @@ struct Vec<T>
 | `v.grow(new_cap)` | `fn(new_cap: i64) -> bool` | Grow to `new_cap`; true when the Vec has the capacity |
 | `v.ensure_cap(needed)` | `fn(needed: i64) -> bool` | Ensure at least `needed` capacity; true on success |
 | `v.clear()` | `fn()` | Drop every element (keeps capacity) |
+| `v.take()` | `fn() -> Vec<T>` | Move every element and the buffer into the Vec returned, leaving `v` empty with no buffer: how a Vec behind a reference hands its contents on |
 | `v.truncate(n)` | `fn(n: i64)` | Keep the first `n` elements and drop the rest (keeps capacity) |
 | `v.remove_at(idx)` | `fn(idx: i64)` | Remove and drop the element at `idx`, shifting later elements down; an index outside `0..len` does nothing |
 | `v.deinit()` | `fn()` | Drop the elements and free the buffer now, for a Vec in raw memory; an owned Vec does this in its `Drop` at scope end |

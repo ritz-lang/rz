@@ -71,7 +71,9 @@ import ritzlib.os.env
 import ritzlib.timer   # clock_gettime: the exe-id memo's write rule
 import ritzlib.fd
 import ritzlib.fs { stat, mkdir, rename, unlink, read_link, path_basename }
+import ritzlib.span { span_from_strview }
 import iface_text   # iface_text_path, iface_text_derive
+import compile_arena   # compile_new: the dependency record
 
 
 # ============================================================================
@@ -551,17 +553,17 @@ fn mkdir_parents(path: StrView)
 # In-memory sig representation
 # ============================================================================
 
-# One recorded import path (a heap copy) and its FNV1a-64.
+# One recorded import path and its FNV1a-64.
 struct SigDep
-    path: StrView
+    path: String
     hash: u64
 
+# One sig file's contents; it owns its text, which drops with it.
 struct SigData
     source_hash:   u64
     # Cached whole-module LLVM IR (the entire output .ll), so the fast path
     # can recreate an output the orchestrator deleted.  Empty = no cache.
-    # Owned: a sig_copy_view copy that sig_data_free frees.
-    module_ir:     StrView
+    module_ir:     String
     # FNV1a-64 of the compiler binary + target OS + import search path that
     # produced `module_ir`.  0 means "unknown" and never matches.
     compiler_hash: u64
@@ -578,85 +580,25 @@ struct SigData
     # cannot vouch for its misses and is never reused.
     has_misses:    i32
 
-# Allocate a fresh empty SigData on the heap.
-pub fn sig_data_new() -> *SigData
-    let sd: *SigData = malloc(sizeof(SigData)) as *SigData
-    if sd == null
-        return null
-    sd.source_hash = 0
-    sd.compiler_hash = 0
-    sd.module_ir = strview_empty()
-    sd.deps = vec_new<SigDep>()
-    sd.has_deps = 0
-    sd.misses = vec_new<SigDep>()
-    sd.has_misses = 0
-    return sd
+# An empty SigData: no hashes, no IR, no record.
+pub fn sig_data_new() -> SigData
+    SigData { source_hash: 0, module_ir: string_new(), compiler_hash: 0,
+        deps: vec_new<SigDep>(), has_deps: 0, misses: vec_new<SigDep>(), has_misses: 0 }
 
-fn sig_data_free_deps(sd: *SigData)
-    var i: i64 = 0
-    while i < sd.deps.len()
-        let p: StrView = sd.deps.get(i).path
-        if p.ptr != null
-            free(p.ptr)
-        i = i + 1
-    sd.deps.deinit()
+impl SigData
+    # Append a dependency, copying `path_sv`.
+    fn add_dep(self: @&SigData, path_sv: StrView, h: u64)
+        self.deps.push(SigDep { path: string_from(path_sv), hash: h })
 
-fn sig_data_free_misses(sd: *SigData)
-    var i: i64 = 0
-    while i < sd.misses.len()
-        let p: StrView = sd.misses.get(i).path
-        if p.ptr != null
-            free(p.ptr)
-        i = i + 1
-    sd.misses.deinit()
-
-# Free SigData and all owned heap allocations.
-pub fn sig_data_free(sd: *SigData)
-    if sd == null
-        return
-    sig_data_free_deps(sd)
-    sig_data_free_misses(sd)
-    if sd.module_ir.ptr != null
-        free(sd.module_ir.ptr)
-    free(sd as *u8)
-
-# A heap copy of `v` with a NUL after its last byte, for a SigData to own
-# (sig_data_free frees it).  Empty (null ptr) when out of memory.
-pub fn sig_copy_view(v: StrView) -> StrView
-    let copy: *u8 = malloc(v.len + 1)
-    if copy == null
-        return strview_empty()
-    memcpy(copy, v.ptr, v.len)
-    *(copy + v.len) = 0
-    StrView { ptr: copy, len: v.len }
-
-# Append a dependency, copying `path_sv`.
-fn sig_data_add_dep(sd: *SigData, path_sv: StrView, h: u64)
-    let copy: StrView = sig_copy_view(path_sv)
-    if copy.ptr == null
-        return
-    if not sd.deps.push(SigDep { path: copy, hash: h })
-        free(copy.ptr)
-
-# Append a missed candidate, copying `path_sv`, unless it is
-# already listed (one import probes the same candidates from every importer).
-# Returns 1 when the path is listed afterwards, 0 if out of memory.
-fn sig_data_add_miss(sd: *SigData, path_sv: StrView) -> bool
-    let h: u64 = fnv1a_bytes(path_sv)
-    var i: i64 = 0
-    while i < sd.misses.len()
-        let d: SigDep = sd.misses.get(i)
-        if d.hash == h
-            if d.path.eq(path_sv)
+    # Append a missed candidate, copying `path_sv`, unless it is already
+    # listed (one import probes the same candidates from every importer).
+    # True when the path is listed afterwards, false if out of memory.
+    fn add_miss(self: @&SigData, path_sv: StrView) -> bool
+        let h: u64 = fnv1a_bytes(path_sv)
+        for i in 0..self.misses.len()
+            if self.misses[i].hash == h and self.misses[i].path.eq(path_sv)
                 return true
-        i = i + 1
-    let copy: StrView = sig_copy_view(path_sv)
-    if copy.ptr == null
-        return false
-    if not sd.misses.push(SigDep { path: copy, hash: h })
-        free(copy.ptr)
-        return false
-    return true
+        self.misses.push(SigDep { path: string_from(path_sv), hash: h })
 
 
 # ============================================================================
@@ -677,26 +619,29 @@ fn sig_data_add_miss(sd: *SigData, path_sv: StrView) -> bool
 # It also calls `dep_record_miss()` for every candidate it probes and misses
 # before a hit.
 
+# Allocated once, on the compile's Arena (a global can't hold a Drop type);
+# dep_record_reset empties it.
 var g_dep_record: *SigData
 # 1 once a miss could not be recorded: the record is then incomplete, and
 # the outgoing sig carries no `import_misses`, so it is never reused.
 var g_miss_lost: i32
 
+# The record, created empty on first use.
+fn dep_record() -> *SigData
+    if g_dep_record == null
+        g_dep_record = compile_new<SigData>()
+    g_dep_record
+
 pub fn dep_record_reset()
     if g_dep_record != null
-        sig_data_free(g_dep_record)
-    g_dep_record = null
+        g_dep_record.deps.clear()
+        g_dep_record.misses.clear()
     g_miss_lost = 0
 
 # Record that import resolution probed `path` and found nothing there.  A
 # relative path is made absolute against the current directory, which is
 # where the resolver's probe looked.
 pub fn dep_record_miss(path: StrView)
-    if g_dep_record == null
-        g_dep_record = sig_data_new()
-        if g_dep_record == null
-            g_miss_lost = 1
-            return
     var abs: String = string_new()
     if path.len == 0 or *(path.ptr) != '/'
         if not push_canonical_path(@abs, ".")
@@ -704,46 +649,28 @@ pub fn dep_record_miss(path: StrView)
             return
         abs.push('/')
     abs.push_str(path)
-    if not sig_data_add_miss(g_dep_record, abs.as_view())
+    if not dep_record().add_miss(abs.as_view())
         g_miss_lost = 1
 
 pub fn dep_record_note(path: StrView, data: StrView)
-    if g_dep_record == null
-        g_dep_record = sig_data_new()
-        if g_dep_record == null
-            return
     var canon: String = string_new()
     if push_canonical_path(@canon, path)
-        sig_data_add_dep(g_dep_record, canon.as_view(), fnv1a_bytes(data))
+        dep_record().add_dep(canon.as_view(), fnv1a_bytes(data))
     else
         # Unresolvable: record it under a path that can never be read back,
         # so the next fast-path check fails closed.
-        sig_data_add_dep(g_dep_record, "", 0)
+        dep_record().add_dep("", 0)
 
 # Move the recorded dependencies into `sd` and mark it as carrying them
 # (a compile with no imports legitimately records none).
-pub fn sig_take_deps(sd: *SigData)
-    sig_data_free_deps(sd)
-    sig_data_free_misses(sd)
+pub fn sig_take_deps(sd: @&SigData)
     sd.has_deps = 1
     sd.has_misses = 1
     if g_miss_lost == 1
         sd.has_misses = 0
-    if g_dep_record == null
-        return
-    # Move the recorded paths (heap copies) into `sd`, then clear the record
-    # without freeing them: SigDep has no Drop, so ownership transfers by a
-    # plain element copy and a clear of the source.
-    var i: i64 = 0
-    while i < g_dep_record.misses.len()
-        sd.misses.push(g_dep_record.misses.get(i))
-        i = i + 1
-    g_dep_record.misses.clear()
-    i = 0
-    while i < g_dep_record.deps.len()
-        sd.deps.push(g_dep_record.deps.get(i))
-        i = i + 1
-    g_dep_record.deps.clear()
+    let record: *SigData = dep_record()
+    sd.misses = record.misses.take()
+    sd.deps = record.deps.take()
 
 
 # ============================================================================
@@ -802,27 +729,24 @@ fn read_fd_to_vec(file: @Fd, size_hint: i64) -> Vec<u8>
 # Sig parsing (read)
 # ============================================================================
 
-# Parse a sig file.  Returns null on missing/corrupt/structurally unexpected —
-# the caller treats null as "no cache, cold start".
-pub fn read_sig_file(sig_path: StrView) -> *SigData
+# Parse a sig file.  None when it is missing, corrupt or structurally
+# unexpected: the caller treats that as "no cache, cold start".
+fn read_sig_file(sig_path: StrView) -> Option<SigData>
     let bytes: Vec<u8> = match read_whole_file(sig_path)
         Some(b) => b
-        None => return null
+        None => return None
     let parsed: Result<Json, JsonError> = json_parse(bytes.as_view())
     match parsed
         Ok(root) => return sig_read_root(@root)
-        Err(e) => return null
+        Err(e) => return None
 
-# The SigData for parsed document `root`, or null if it is not an object.
-fn sig_read_root(root: @Json) -> *SigData
+# The SigData for parsed document `root`, or None if it is not an object.
+fn sig_read_root(root: @Json) -> Option<SigData>
     match *root
         Object(_) => pass
-        _ => return null
+        _ => return None
 
-    let sd: *SigData = sig_data_new()
-    if sd == null
-        return null
-
+    var sd: SigData = sig_data_new()
     sd.source_hash = sig_hex_field(root, "source_hash")
 
     # Absent -> stays 0, and every reuse check fails closed.
@@ -831,22 +755,22 @@ fn sig_read_root(root: @Json) -> *SigData
     match sig_str_field(root, "module_ir")
         Some(ir) =>
             if ir.len > 0
-                sd.module_ir = sig_copy_view(ir)
+                sd.module_ir = string_from(ir)
         None => pass
 
     match root.get_field("import_hashes")
         Some(ih) =>
             if sig_is_object(ih)
-                sig_parse_deps(sd, ih)
+                sig_parse_deps(@&sd, ih)
         None => pass
 
     match root.get_field("import_misses")
         Some(im) =>
             if sig_is_array(im)
-                sig_parse_misses(sd, im)
+                sig_parse_misses(@&sd, im)
         None => pass
 
-    return sd
+    Some(sd)
 
 fn sig_is_object(v: @Json) -> bool
     match *v
@@ -876,7 +800,7 @@ fn sig_hex_field(root: @Json, key: StrView) -> u64
 # Fill `sd`'s missed candidates from the `import_misses` array.  Any entry
 # that is not a non-empty string, or that cannot be stored, leaves the record
 # incomplete (`has_misses == 0`), so the sig is not reused.
-fn sig_parse_misses(sd: *SigData, arr: @Json)
+fn sig_parse_misses(sd: @&SigData, arr: @Json)
     let n: i64 = arr.array_len()
     var i: i64 = 0
     while i < n
@@ -887,7 +811,7 @@ fn sig_parse_misses(sd: *SigData, arr: @Json)
                     Some(s) =>
                         if s.len <= 0
                             return
-                        if not sig_data_add_miss(sd, s)
+                        if not sd.add_miss(s)
                             return
                     None => return
             None => return
@@ -896,7 +820,7 @@ fn sig_parse_misses(sd: *SigData, arr: @Json)
 
 # Fill `sd`'s dependencies from the `import_hashes` object.  An entry that is
 # not a string hash is recorded with hash 0, which no real file matches.
-fn sig_parse_deps(sd: *SigData, obj: @Json)
+fn sig_parse_deps(sd: @&SigData, obj: @Json)
     sd.has_deps = 1
     let members: Span<JsonMember> = obj.members()
     var i: i64 = 0
@@ -906,7 +830,7 @@ fn sig_parse_deps(sd: *SigData, obj: @Json)
         match m.value.get_string()
             Some(s) => h = hex16_to_u64(s)
             None => pass
-        sig_data_add_dep(sd, m.key.as_view(), h)
+        sd.add_dep(m.key.as_view(), h)
         i = i + 1
 
 
@@ -932,7 +856,7 @@ fn emit_hex16_field(buf: *Vec<u8>, key: StrView, h: u64)
     emit_hex16(buf, h)
 
 # Serialize SigData as JSON into a Vec<u8> (indent=2 + trailing newline).
-fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
+fn sig_serialize(sd: @SigData, buf: *Vec<u8>)
     buf.push_view("{\n")
     emit_hex16_field(buf, "  \"source_hash\"", sd.source_hash)
     buf.push_view(",\n")
@@ -941,8 +865,8 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
 
     # Always present (null when empty) so the shape is fixed.
     buf.push_view("  \"module_ir\": ")
-    if sd.module_ir.ptr != null and sd.module_ir.len > 0
-        emit_sig_string(buf, sd.module_ir)
+    if sd.module_ir.len() > 0
+        emit_sig_string(buf, sd.module_ir.as_view())
     else
         let _: bool = buf.push_view("null")
     buf.push_view(",\n")
@@ -954,11 +878,10 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
         buf.push(10)       # '\n'
         var i: i64 = 0
         while i < sd.deps.len()
-            let d: SigDep = sd.deps.get(i)
             buf.push_view("    ")
-            emit_sig_string(buf, d.path)
+            emit_sig_string(buf, sd.deps[i].path.as_view())
             buf.push_view(": ")
-            emit_hex16(buf, d.hash)
+            emit_hex16(buf, sd.deps[i].hash)
             if i + 1 < sd.deps.len()
                 buf.push(44)   # ','
             buf.push(10)
@@ -971,7 +894,7 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
         var j: i64 = 0
         while j < sd.misses.len()
             buf.push_view("\n    ")
-            emit_sig_string(buf, sd.misses.get(j).path)
+            emit_sig_string(buf, sd.misses[j].path.as_view())
             if j + 1 < sd.misses.len()
                 buf.push(44)   # ','
             j = j + 1
@@ -982,8 +905,8 @@ fn sig_serialize(sd: *SigData, buf: *Vec<u8>)
 
 # Atomic write: serialize, then write_file_atomic.  Creates the sig's
 # directory first.  True on success, false on failure.
-pub fn write_sig_file(sig_path: StrView, sd: *SigData) -> bool
-    if sd == null or sig_path.len == 0
+pub fn write_sig_file(sig_path: StrView, sd: @SigData) -> bool
+    if sig_path.len == 0
         return false
     mkdir_parents(sig_path)
     var buf: Vec<u8> = vec_with_cap<u8>(8192)
@@ -1036,17 +959,16 @@ fn dep_text_matches(src: StrView, want: u64) -> bool
 # (`has_deps == 0`) answers 0.  An unreadable or empty dependency, or a
 # changed one whose text can't be derived, also answers 0: failing closed
 # costs one recompile.
-fn sig_deps_unchanged(sd: *SigData) -> bool
+fn sig_deps_unchanged(sd: @SigData) -> bool
     if sd.has_deps == 0
         return false
     var i: i64 = 0
     while i < sd.deps.len()
-        let d: SigDep = sd.deps.get(i)
-        let bytes: Vec<u8> = match read_whole_file(d.path)
+        let bytes: Vec<u8> = match read_whole_file(sd.deps[i].path.as_view())
             Some(b) => b
             None => return false
         let src: StrView = bytes.as_view()
-        let want: u64 = d.hash
+        let want: u64 = sd.deps[i].hash
         var same: bool = false
         if fnv1a_bytes(src) == want
             same = true
@@ -1060,12 +982,12 @@ fn sig_deps_unchanged(sd: *SigData) -> bool
 # 1 when every candidate import resolution missed last time is still missing.
 # A sig with no complete record answers 0.  "Missing" is the
 # resolver's own test: `try_open_import` takes the first candidate that opens.
-fn sig_misses_absent(sd: *SigData) -> bool
+fn sig_misses_absent(sd: @SigData) -> bool
     if sd.has_misses == 0
         return false
     var i: i64 = 0
     while i < sd.misses.len()
-        var file: Fd = fd_open(sd.misses.get(i).path, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
+        var file: Fd = fd_open(sd.misses[i].path.as_view(), O_RDONLY, 0).unwrap_or(fd_adopt(-1))
         if file.valid()
             file.close()
             return false
@@ -1090,37 +1012,32 @@ pub fn check_source_unchanged(src_path: StrView, src_sv: StrView, ll_path: StrVi
     var sig_path: String = sig_path_from_src(src_path)
     if sig_path.is_empty()
         return false
-    let sd: *SigData = read_sig_file(sig_path.as_view())
-    if sd == null
-        return false
+    let sd: SigData = match read_sig_file(sig_path.as_view())
+        Some(read) => read
+        None => return false
 
     let cur: u64 = source_file_hash(src_sv)
     if cur != sd.source_hash
-        sig_data_free(sd)
         return false
 
     # Compiler identity.  `self_fp` is 0 when /proc/self/exe is unreadable and
     # `sd.compiler_hash` is 0 for sigs with no such field, so the explicit
     # `== 0` rejection stops two unknowns from comparing equal.
     if self_fp == 0 or sd.compiler_hash == 0 or sd.compiler_hash != self_fp
-        sig_data_free(sd)
         return false
 
     # Every transitive import must be byte-identical to what was compiled.
-    if not sig_deps_unchanged(sd)
-        sig_data_free(sd)
+    if not sig_deps_unchanged(@sd)
         return false
 
     # ...and must still resolve to those files: no new file may have appeared
     # at a candidate probed before one of them.
-    if not sig_misses_absent(sd)
-        sig_data_free(sd)
+    if not sig_misses_absent(@sd)
         return false
 
     # Everything above vouches for `module_ir`, not for whatever is at
     # `ll_path`; with no IR there is nothing to vouch for.
-    if sd.module_ir.ptr == null or sd.module_ir.len <= 0
-        sig_data_free(sd)
+    if sd.module_ir.is_empty()
         return false
 
     # Path (a): the requested .ll already holds exactly that IR, and is
@@ -1135,23 +1052,20 @@ pub fn check_source_unchanged(src_path: StrView, src_sv: StrView, ll_path: StrVi
     # {mode, ir_hash} for this; ritz1's sig already holds the IR
     # itself, under this mode's fingerprint, so a byte comparison is the same
     # check with nothing extra to keep in step.
-    if file_equals(ll_path, sd.module_ir) == 1
+    if file_equals(ll_path, sd.module_ir.as_view()) == 1
         if ll_not_older(ll_path, src_path)
-            sig_data_free(sd)
             return true
 
     # Path (b): the on-disk .ll is missing, different, or older than the
     # source.  Splice the cached IR to the requested output path.
     var file: Fd = fd_open(ll_path, O_WRONLY + O_CREAT + O_TRUNC, 420).unwrap_or(fd_adopt(-1))
     if file.valid()
-        let wrote: bool = file.write_all(Span<u8> { ptr: sd.module_ir.ptr, len: sd.module_ir.len }).is_ok()
+        let wrote: bool = file.write_all(span_from_strview(sd.module_ir.as_view())).is_ok()
         file.close()
         if wrote
-            sig_data_free(sd)
             return true
 
-    sig_data_free(sd)
-    return false
+    false
 
 # Is the .ll at `ll_path` at least as new as the source at `src_path`?  False
 # when either cannot be stat'ed.

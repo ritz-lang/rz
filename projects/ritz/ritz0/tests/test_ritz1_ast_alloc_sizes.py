@@ -56,18 +56,18 @@ def test_no_literal_sized_stmt_or_expr_allocs():
     )
 
 
-# Either the field itself, or a byte copy of the whole node
+# Either the field itself, or an assignment of the whole node
 # made before any case runs, which includes span.
-def _copies_span(body: str, src: str, node: str) -> bool:
+def _copies_span(body: str, src: str) -> bool:
     field = rf"^\s*cloned\.span\s*=\s*{src}\.span\b"
-    whole = rf"^\s*memcpy\(\s*cloned as \*u8,\s*{src} as \*u8,\s*sizeof\({node}\)\s*\)"
+    whole = rf"^\s*\*cloned\s*=\s*\*{src}\s*$"
     return bool(re.search(field, body, re.M) or re.search(whole, body, re.M))
 
 
 def test_clone_stmt_copies_span():
     """A cloned statement keeps its source position."""
     body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_stmt")   # split from monomorph
-    assert _copies_span(body, "s", "Stmt"), (
+    assert _copies_span(body, "s"), (
         "clone_stmt does not copy s.span into the clone"
     )
 
@@ -75,7 +75,7 @@ def test_clone_stmt_copies_span():
 def test_clone_expr_copies_span():
     """A cloned expression keeps its source position (static half)."""
     body = _fn_body((RITZ1_SRC / "mono_clone.ritz").read_text(), "clone_expr")   # split from monomorph
-    assert _copies_span(body, "e", "Expr"), (
+    assert _copies_span(body, "e"), (
         "clone_expr does not copy e.span into the clone"
     )
 
