@@ -39,13 +39,24 @@ this design fails it on both accelerators: 35 and 100 placements over.
 
 ## How it is measured
 
-The session keeps a `PointerLag`. A placement's latency runs from the last
-moment the session knew the input queue empty before the oldest motion not
-yet shown, to the moment the arrow is on the frame. Input records carry no
-timestamp, so that moment is the bound: a poll that found the queue empty,
-a park that ran out, or the start of a park that input ended after 1 ms
-(input already waiting ends a park at once). The kernel's scanout flush
-comes after the placement and is not counted. A run of motion with no
+The session keeps a `PointerLag`. A placement's latency runs from the first
+moment the session could have known of the oldest motion not yet shown, to
+the moment the arrow is on the frame. Input records carry no timestamp, so
+that moment is a poll that found the queue empty, a park that ran out, or
+the wake from a park that input ended after 1 ms. Input already waiting
+ends a park at once, so a shorter park keeps the poll before it, and
+whatever the session did between that poll and the park counts. A longer
+park was the session idle with nothing to show: the motion arrived during
+it, and the kernel's way from the device to the wake is not the session's
+work. The kernel's scanout flush comes after the placement and is not
+counted.
+
+Timing a woken park from its start instead charged the session for the time
+it slept before the motion came, which the flick's 20 Hz moves land in
+evenly. A park that runs out ends on the guest's 10 ms tick, so it lasts 10
+to 20 ms, and a healthy session's placements spread from 0 to 20 ms with a
+mean near 10: past the budget whenever the motion came late in a park, more
+often the slower the guest. A run of motion with no
 300 ms pause is a flick; when it ends the session logs one line on COM1:
 
 ```text
@@ -88,3 +99,33 @@ but the rims it recoloured. Those are the host's stalls, which the
 allowance above exists for. Under TCG a focus repaint (two rims, the
 panes' damage, two log lines) takes 3 to 5 ms; what is left of a slow
 placement is the emulator's, not the session's.
+
+### Without KVM
+
+GitHub's runners, and toffee (8 threads, no KVM), run the boot under TCG at
+1920x1080 (the `virtio-gpu` stage). Timed from the start of a woken park,
+GitHub gave 18 placements over (mean 10.0 ms, slowest 18.3 ms), failing
+the allowance, and toffee 15 and 4 over (mean 10.0 and 9.8 ms, slowest 20.0
+and 18.5 ms). Splitting toffee's runs showed whose time it was: from
+reading the motion to placing the arrow the session took 1.0 to 1.1 ms on
+average and at most 4.4 ms; the rest was the park before the motion. Timed
+from the wake, the same flicks had none over (slowest 9.6 and 12.8 ms).
+
+| Toffee, TCG, timed from the wake | Placements | Mean | Slowest | Over 16.7 ms |
+|---|---|---|---|---|
+| this design, load 4.4 | 100 of 100 moves | 5.0 ms | 10.8 ms | 0 |
+| this design, load 4.9 | 100 of 100 moves | 4.1 ms | 6.6 ms | 0 |
+| this design, load 3.6 | 100 of 100 moves | 3.4 ms | 5.7 ms | 0 |
+| a whole-frame repaint before each placement | none reported | | | fails |
+| the focus repaint in place of the arrow's path | 100 of 100 moves | 10.0 ms | 49.7 ms | 3 |
+
+A whole-frame repaint takes about half a second under TCG, so with one on
+the pointer's path the flick never settles and the check fails. Painting
+the focus change ahead of the arrow only moves two rims' repaint, 3 to 5
+ms, earlier in the same pass: under TCG that stays inside the allowance.
+
+When toffee is saturated (load 12 to 15 on 8 threads, this room's QEMU at a
+fifth of the default CPU weight) the guest itself crawls: flicks of 36 to
+87 frames for 100 moves, means of 55 to 143 ms, nearly all of it between
+one poll of the queue and the next. No placement rule tells that from a
+session stalled by its own work; the boot test is not meant to pass there.
