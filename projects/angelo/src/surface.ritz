@@ -11,7 +11,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import ritzlib.strview { StrView }
 
-import mono { Face, MonoFont, SMALL_PX }
+import mono { Face, MonoFont, PackedGlyph, SMALL_PX }
 import pixel { mix_premultiplied, opaque_rgb }
 
 # A row starts on a 64-byte boundary: prism's display protocol
@@ -134,39 +134,25 @@ impl Surface
     # Codepoint `c`'s glyph in `face`, in the cell whose top-left corner is
     # (x0, y0), drawn as `look` says over pixels already holding its paper.
     # Only ink is written, clipped to the cell and the surface; a codepoint
-    # the face does not hold draws as U+FFFD. The 15 partial coverage
-    # levels are blended once per glyph, so the per-pixel path neither
-    # blends nor divides.
+    # the face does not hold draws as U+FFFD. The 16 coverage levels are
+    # blended once per glyph and rows without ink are skipped whole, so the
+    # per-pixel path neither blends nor divides.
     pub fn glyph(self: @Surface, face: Face, c: u32, x0: i64, y0: i64, look: Lettering)
         let cell_w: i64 = face.cell_w()
         let cell_h: i64 = face.cell_h()
         let packed = face.glyph(c)
-        let bytes = packed.bytes()
         if x0 < 0 or y0 < 0
             return
         let w: i64 = int_min(cell_w, self.width - x0)
         let h: i64 = int_min(cell_h, self.height - y0)
         if w <= 0 or h <= 0
             return
-        var shades: [COVERAGE_LEVELS]u32
-        for level in 1..COVERAGE_LEVELS
-            shades[level] = mix_premultiplied(look.paper, look.ink, (level * COVERAGE_STEP) as u8)
-        shades[COVERAGE_LEVELS - 1] = look.ink
-        let bold: bool = look.weight == Weight.Bold
-        let first: i64 = packed.first_pixel()
+        let pen = Pen.for_look(look)
         for gy in 0..h
-            let lean: i64 = lean_of(look.slant, gy, cell_h)
-            let row: Span<u32> = self.row_words(y0 + gy, x0, x0 + w)
-            let base: i64 = first + gy * cell_w
-            for gx in 0..w
-                let sx: i64 = gx - lean
-                var level: u8 = coverage_level(bytes, base, sx, cell_w)
-                if bold
-                    let left: u8 = coverage_level(bytes, base, sx - 1, cell_w)
-                    if left > level
-                        level = left
-                if level != 0
-                    row[gx] = shades[level as i64]
+            let glyph_row = GlyphRow.of(packed, gy, cell_w)
+            if not glyph_row.is_blank()
+                let words: Span<u32> = self.row_words(y0 + gy, x0, x0 + w)
+                pen.ink(words, glyph_row, lean_of(look.slant, gy, cell_h))
 
     # The pixels x0..x1 of row `y` as words, red in the low byte as a
     # little-endian load reads the buffer. The caller has clipped the span
@@ -185,14 +171,71 @@ fn lean_of(slant: Slant, gy: i64, cell_h: i64) -> i64
         Slant.Upright => 0
         Slant.Italic => (cell_h / 2 - gy) / ITALIC_RUN
 
-# The coverage level, 0..15, of column `sx` of the glyph row starting at
-# pixel `base` of `bytes`; 0 for a column outside the cell.
-fn coverage_level(bytes: [u8], base: i64, sx: i64, cell_w: i64) -> u8
-    if sx < 0 or sx >= cell_w
-        return 0
-    let at: i64 = base + sx
-    let byte: u8 = bytes[at >> 1]
-    if (at & 1) == 0 then byte >> 4 else byte & 0x0F
+# How a glyph's coverage becomes words: the word each level paints, level 0
+# the paper and the top level the ink, and the weight of the strokes.
+struct Pen
+    shades: [COVERAGE_LEVELS]u32
+    weight: Weight
+
+impl Pen
+    # The pen `look` draws with: its blends computed once, for every pixel
+    # of the glyph to look up.
+    fn for_look(look: Lettering) -> Pen
+        var shades: [COVERAGE_LEVELS]u32
+        for level in 0..COVERAGE_LEVELS
+            shades[level] = mix_premultiplied(look.paper, look.ink, (level * COVERAGE_STEP) as u8)
+        Pen { shades: shades, weight: look.weight }
+
+    # Ink `glyph_row` into `words`, `lean` pixels to the right. Bold, each
+    # pixel takes the stronger of it and its left neighbour, so the stroke
+    # reaches one pixel past the glyph's last column. Clear pixels and
+    # pixels outside `words` are not written.
+    fn ink(self: @Pen, words: Span<u32>, glyph_row: GlyphRow, lean: i64)
+        let bold: bool = self.weight == Weight.Bold
+        let reach: i64 = if bold then glyph_row.width + 1 else glyph_row.width
+        var left: u8 = 0
+        for sx in 0..reach
+            let gx: i64 = sx + lean
+            if gx >= words.len()
+                return
+            let level: u8 = glyph_row.level(sx)
+            var shown: u8 = level
+            if bold and left > shown
+                shown = left
+            left = level
+            if shown != 0 and gx >= 0
+                words[gx] = self.shades[shown as i64]
+
+# One row of a glyph's packed coverage: `width` pixels from pixel `base` of
+# `bytes`, two a byte, the even pixel in the high nibble.
+struct GlyphRow
+    bytes: [u8]
+    base: i64
+    width: i64
+
+impl GlyphRow
+    # Row `gy` of `packed`, a glyph `cell_w` pixels wide.
+    fn of(packed: PackedGlyph, gy: i64, cell_w: i64) -> GlyphRow
+        GlyphRow { bytes: packed.bytes(), base: packed.first_pixel() + gy * cell_w, width: cell_w }
+
+    # The coverage level, 0..15, of column `sx`; 0 past the row's end.
+    # Read once a pixel, so inlined even where the build does not optimise.
+    [[always_inline]]
+    fn level(self: @GlyphRow, sx: i64) -> u8
+        if sx >= self.width
+            return 0
+        let at: i64 = self.base + sx
+        let byte: u8 = self.bytes[at >> 1]
+        if (at & 1) == 0 then byte >> 4 else byte & 0x0F
+
+    # True when no pixel of the row has ink. A byte shared with a
+    # neighbouring row counts, so a row with ink is never called blank.
+    fn is_blank(self: @GlyphRow) -> bool
+        for at in self.base >> 1..((self.base + self.width - 1) >> 1) + 1
+            if self.bytes[at] != 0
+                return false
+        true
+
 # ============================================================================
 # Tests: each checks the painted pixels against Face.coverage, the face's
 # per-pixel lookup, not against this file's scan.
@@ -203,6 +246,8 @@ const INK: u32 = 0xFFFFFFFF
 # prism's copy of the terminal font, from the package dir a test runs in.
 # U+2502, a one-pixel vertical line drawn solid to the cell's edges.
 const LIGHT_VERTICAL: u32 = 0x2502
+# U+2588, inked to every edge of the cell.
+const FULL_BLOCK: u32 = 0x2588
 
 const REPO_FONT_PATH: StrView = "fonts/JetBrainsMonoNL-Regular.ttf"
 
@@ -388,4 +433,53 @@ fn test_surface_move_rows_up_scrolls_and_keeps_the_bottom() -> i32
     assert s.pixel(0, 2) == PAPER, "the last row keeps its pixels"
     s.move_rows_up(3)
     assert s.pixel(0, 0) == INK, "a whole-surface move moves nothing"
+    0
+
+# The word `look` paints at (x, y) of codepoint `c`'s glyph over PAPER,
+# computed pixel by pixel from Face.coverage and mix_premultiplied.
+fn modelled_pixel(face: Face, c: u32, x: i64, y: i64, look: Lettering) -> u32
+    let sx: i64 = x - lean_of(look.slant, y, face.cell_h())
+    var cov: u8 = face.coverage(c, sx, y)
+    if look.weight == Weight.Bold
+        let left: u8 = face.coverage(c, sx - 1, y)
+        if left > cov
+            cov = left
+    if cov == 0 then PAPER else mix_premultiplied(PAPER, look.ink, cov)
+
+# Codepoint `c`'s glyph drawn in `look` on a cell of paper over `pixels`
+# matches modelled_pixel at every pixel.
+[[test_helper]]
+fn assert_paints_as_modelled(pixels: @&Vec<u8>, face: Face, c: u32, look: Lettering)
+    let s = paper_surface(pixels, face.cell_w(), face.cell_h())
+    s.glyph(face, c, 0, 0, look)
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            assert s.pixel(x, y) == modelled_pixel(face, c, x, y, look)
+
+[[test]]
+fn test_surface_glyph_paints_every_look_exactly_as_its_coverage_says() -> i32
+    var font: MonoFont = repo_font()
+    let face: Face = font.face(SMALL_PX)
+    let ink: u32 = 0xFF3080C0
+    let weights: [2]Weight = [Weight.Regular, Weight.Bold]
+    let slants: [2]Slant = [Slant.Upright, Slant.Italic]
+    let glyphs: [6]u32 = ['g' as u32, 'W' as u32, '@' as u32, LIGHT_VERTICAL, FULL_BLOCK, 0xFFFD]
+    var pixels: Vec<u8> = vec_new<u8>()
+    for weight in weights
+        for slant in slants
+            let look = Lettering { paper: PAPER, ink: ink, weight: weight, slant: slant }
+            for c in glyphs
+                assert_paints_as_modelled(@&pixels, face, c, look)
+    0
+
+[[test]]
+fn test_glyph_row_reads_its_own_pixels_only() -> i32
+    let packed: [2]u8 = [0x0F, 0xFF]
+    let row = GlyphRow { bytes: @packed, base: 1, width: 2 }
+    assert row.level(0) == 0x0F, "the odd pixel is the low nibble"
+    assert row.level(1) == 0x0F, "the even pixel is the high nibble"
+    assert row.level(2) == 0, "past the row's end is clear, whatever the byte holds"
+    assert not row.is_blank(), "a row with ink"
+    let clear: [2]u8 = [0x00, 0x00]
+    assert GlyphRow { bytes: @clear, base: 1, width: 2 }.is_blank(), "a row without"
     0

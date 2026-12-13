@@ -97,4 +97,35 @@ for every scrolled line, and the grid's row moves. The glyph blit
 ## Hotspots over 5%
 
 1. **#6310**: `memmove` is a byte loop (51-88% on `cat`, `ls`, `scroll`).
-2. **#6311**: the glyph blit is 25% of `cat`.
+2. **#6311**: the glyph blit was 25% of `cat`. Done: see "The glyph blit"
+   below.
+
+## The glyph blit
+
+`Surface.glyph` (`angelo/src/surface.ritz`) used to read every pixel of a
+cell through a bounds-checked `coverage_level` call (two for bold).
+It now skips a glyph row with no ink after one scan of its bytes
+(`GlyphRow.is_blank`), and reads each remaining pixel's nibble inline
+(`GlyphRow.level` is `[[always_inline]]`, which holds in the debug build the
+image uses). A `Pen` holds the 16 shades, blended once per glyph. The
+pixels painted are unchanged; `surface.ritz`'s tests compare every look
+(regular, bold, italic, bold italic) pixel by pixel against a model built
+from `Face.coverage`.
+
+`cat` under KVM, `profile_term.sh` with `MODES=cat ACCELS=kvm`, one VM at a
+time on the same host:
+
+| | per 1 MiB round | blit share of samples |
+|---|---|---|
+| before | 576 ms | 22% (`coverage_level` 11.8, `Surface.glyph` 8.3, blend 2.2) |
+| after (3 runs) | 481, 502, 492 ms | 13% (`Pen.ink` 5.0, `is_blank` 2.2, blend 3.8, the rest under 1) |
+
+A round is about 15% faster. rprof does not name `Pen.ink` and
+`GlyphRow.is_blank` (they show as `[outside the program]`), so their share
+is read from the `Surface.glyph -> [outside the program]` call edges at
+those lines. The per-glyph blend (`mix_premultiplied`, `div255`: 3.8%) is
+now the largest part of the blit: every cell of a `cat` has the same paper
+and ink, so a renderer that kept its `Pen` across cells would remove it.
+Runs vary by up to 5% on an idle host; a second VM on the host at the same
+time slows a run by 40%, so compare runs taken one at a time.
+
