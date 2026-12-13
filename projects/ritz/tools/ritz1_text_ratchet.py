@@ -9,9 +9,11 @@ hand-written file under ritz1/src, what is left of the old form:
 
     c_literals   `c"..."` literals            (S-TEXT-1: C interop only)
     emit_str     `emit_str(` calls            (the legacy shim)
-    malloc       `malloc(` calls              (AGAST #5048: Vec/Box/Arena, not raw)
+    malloc       `malloc(` calls              (AGAST #5048: Vec/Box/Arena, not raw;
+                 an Allocator's own `a.malloc(` is the owning form, not counted)
     realloc      `realloc(` calls             (AGAST #5048: no hand-grown arrays)
-    free         `free(` calls                (AGAST #5048: an owning type drops)
+    free         `free(` calls                (AGAST #5048: an owning type drops;
+                 `a.free(` likewise not counted)
     u8_params    `*u8` in fn signatures       (S-PTR-1/2: StrView, not a pointer)
     u8_locals    `*u8` declared by a `var`/`let` (AGAST #5044: a view unwrapped
                  to `*u8` in a body; allocator buffers count too)
@@ -53,9 +55,9 @@ COLUMNS = ("c_literals", "emit_str", "malloc", "realloc", "free", "u8_params", "
 
 _FN_LINE = re.compile(r"^\s*(?:pub\s+)?fn\s")
 _EMIT_STR = re.compile(r"\bemit_str\(")
-_MALLOC = re.compile(r"\bmalloc\(")
+_MALLOC = re.compile(r"(?<![.\w])malloc\(")
 _REALLOC = re.compile(r"\brealloc\(")
-_FREE = re.compile(r"\bfree\(")
+_FREE = re.compile(r"(?<![.\w])free\(")
 # `var x: *u8`, `let x: *u8 = ...` or `pub var g: *u8`: the declared type, not
 # a cast, starts with `*u8` (a `;` may chain decls).
 _U8_DECL = re.compile(r"(?:^|;)\s*(?:pub\s+)?(?:var|let)\s+\w+\s*:\s*\*u8\b")

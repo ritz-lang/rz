@@ -53,6 +53,7 @@ SOURCES = \
 	ast \
 	types \
 	diag \
+	compile_arena \
 	ast_helpers \
 	ast_expr_syntax \
 	ast_type_syntax \

@@ -104,6 +104,14 @@ def test_raw_allocation_is_counted():
     assert row["free"] == 1
 
 
+def test_an_allocators_own_method_is_not_raw_allocation():
+    # `a.malloc(n)` / `a.free(p)` go through an Allocator (an Arena's, say),
+    # the owning form the column steers toward; only the bare libc call counts.
+    row = rt.count_file("    let p = a.malloc(8)\n    g_emit_arena.free(p)\n    let q = malloc(8)\n")
+    assert row["malloc"] == 1
+    assert row["free"] == 0
+
+
 def test_a_string_holding_the_words_is_not_a_call():
     row = rt.count_file('    format_into(s, "emit_str(x) is the old form")\n')
     assert row["emit_str"] == 0
