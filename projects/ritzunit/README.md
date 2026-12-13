@@ -290,7 +290,8 @@ integer is ignored):
 
 ```ritz
 import ritzlib.span
-import ritzunit.bench { Bencher, iter_batched, black_box }
+import ritzlib.cpu { black_box }
+import ritzunit.bench { Bencher, iter_batched }
 
 fn sum_100()
     var total: i64 = 0
@@ -319,7 +320,7 @@ fn fill_a_sized_buffer(b: @&Bencher)
 Ritz has no closures, so a routine is a named `fn()`. `b.iter(f)` times `f`
 in batches; `iter_batched(setup, routine)` runs `setup` before each timed
 call, outside the timed span, so making the input is not part of the
-routine's cost. `black_box(x)` passes a value through an inline-asm barrier
+routine's cost. `black_box(x)` (`ritzlib.cpu`) passes a value through an inline-asm barrier
 the optimiser cannot see through.
 
 The driver warms up once, then sizes each sample from a probe call so it

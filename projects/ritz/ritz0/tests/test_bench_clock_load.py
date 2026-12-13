@@ -74,7 +74,8 @@ ritzunit = { path = "RITZUNIT", sources = ["src"] }
 """
 
 BENCH_SOURCE = f"""\
-import ritzunit.bench {{ Bencher, black_box }}
+import ritzlib.cpu {{ black_box }}
+import ritzunit.bench {{ Bencher }}
 
 fn spin()
     var total: i64 = 0

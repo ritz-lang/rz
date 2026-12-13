@@ -345,7 +345,7 @@ def test_apic_x2apic_mode():
     assert "pmm_alloc_contig(CPU_STACK_PAGES)" in _body(percpu, "cpu_stack_alloc"), \
         "per-CPU stacks not from the PMM"
     assert "get_ap_stack_top(i)" in _body(code, "ap_boot_all"), "ap_boot_all does not use the PMM stacks"
-    assert re.search(r"cpuid\(1\)", code) and re.search(r"1 << 21", code), "no CPUID.1:ECX[21] check"
+    assert re.search(r"cpuid\(1, 0\)", code) and re.search(r"1 << 21", code), "no CPUID.1:ECX[21] check"
     assert re.search(r"0x1B\b", code) and re.search(r"1 << 10", code), "x2APIC not enabled via IA32_APIC_BASE"
     assert re.search(r"0x830\b", code), "ICR not written through MSR 0x830"
     assert re.search(r"fn lapic_send_ipi\(dest_apic: u32,", code), "IPI destination still 8 bits"

@@ -277,10 +277,10 @@ def test_rdrand_and_rdseed_gate_on_the_right_cpuid_bits():
     code = _code(RANDOM)
     # CPUID.01H:ECX[30] is RDRAND; CPUID.07H:EBX[18] is RDSEED (with the max
     # basic leaf checked first, so leaf 7 is only asked for when it exists).
-    assert re.search(r"cpuid\((?:0|CPUID_MAX_BASIC)\)", code), "the max basic leaf is CPUID.00H"
-    assert re.search(r"cpuid\((?:1|CPUID_BASIC)\)", code), "RDRAND's feature bit is in CPUID.01H"
+    assert re.search(r"cpuid\((?:0|CPUID_MAX_BASIC), 0\)", code), "the max basic leaf is CPUID.00H"
+    assert re.search(r"cpuid\((?:1|CPUID_BASIC), 0\)", code), "RDRAND's feature bit is in CPUID.01H"
     assert re.search(r"1\s*<<\s*30", code), "RDRAND is CPUID.01H:ECX[30]"
-    assert re.search(r"cpuid\((?:7|CPUID_EXTENDED_FEATURES)\)", code), "RDSEED's feature bit is in CPUID.07H"
+    assert re.search(r"cpuid\((?:7|CPUID_EXTENDED_FEATURES), 0\)", code), "RDSEED's feature bit is in CPUID.07H"
     assert re.search(r"1\s*<<\s*18", code), "RDSEED is CPUID.07H:EBX[18]"
     m = re.search(r"max_leaf\s*:?.*?cpuid", code, re.S)
     assert m, "the max basic leaf gates CPUID.07H"

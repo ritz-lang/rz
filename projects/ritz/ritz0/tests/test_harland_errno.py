@@ -143,7 +143,7 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
         ("uptr_validate_read(0 as *u8, 0)", "0"),
     ]
     _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport mm.uptr\n\n" + PMM_STUB, cases,
-           ["syscall.errno", "mm.uptr", "mm.vmm", "mm.pmm", "sync.spin", *SERIAL])
+           ["syscall.errno", "mm.uptr", "mm.vmm", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
 
 
 @pytest.mark.integration
@@ -182,7 +182,7 @@ pub fn cpu_kick(cpu: i32)
 # The modules a channel program links: the channel, what it allocates from,
 # and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin",
-                   "mm.vmm", "proc.waitset", "proc.table", "proc.runclock", *SERIAL]
+                   "mm.vmm", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", *SERIAL]
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
@@ -308,7 +308,7 @@ ELF_PRELUDE = """\
         return 106
 """
 
-ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "mm.pmm", "sync.spin", *SERIAL]
+ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL]
 
 
 # elf_exec calls into the kernel (extern fns: alloc_user_stack is in

@@ -73,6 +73,14 @@ FINDING_ROWS = {
     "syscall-where-allowed": (
         {"projects/harland/kernel/k.ritz": "fn f()\n    syscall3(1, 2, 3, 4)\n",
          "projects/ritz/ritz1/src/c.ritz": "fn f()\n    asm x86_64:\n        nop\n"}, []),
+    "raw-where-documented": (
+        {"projects/lx/src/lxk.ritz": "fn f()\n    asm x86_64:\n        nop\n",
+         "projects/rllvm/corpus-src/hosted/a.ritz": "fn f()\n    asm x86_64:\n        nop\n",
+         "projects/harland/tier1/src/cap_child.ritz": "fn f()\n    syscall0(1)\n"}, []),
+    "raw-beside-a-documented-file": (
+        {"projects/lx/src/other.ritz": "fn f()\n    asm x86_64:\n        nop\n",
+         "projects/rllvm/corpus-srcx/a.ritz": "fn f()\n    syscall0(1)\n"},
+        [("projects/lx/src/other.ritz", "raw-syscall"), ("projects/rllvm/corpus-srcx/a.ritz", "raw-syscall")]),
     "archive-is-not-counted": (
         {"projects/ritz/docs/archive/x.ritz": "fn f()\n    syscall3(1, 2, 3, 4)\n"}, []),
 }
@@ -102,9 +110,25 @@ def test_findings_rows_pins_and_counts():
     assert cd.slack({"name-family": {"a": 1}, "raw-syscall": {"b": 1}}, pins) == [
         "name-family a: pin 2 can fall to 1"]
 
-    # The real tree: a copy of a ritzlib fn, or a new raw syscall, turns this red.
-    have = cd.counts(cd.findings(cd.read_tree(cd.REPO)))
+    # The raw allowlist: each entry says why, and one with nothing raw left is stale.
+    import raw_allowlist
+
+    for entry, reason in {**raw_allowlist.SYSCALL_PROBES, **raw_allowlist.ASM_ALLOWED}.items():
+        assert len(reason) >= 20, f"{entry}: say why it needs raw access"
+    asm = "fn f()\n    asm x86_64:\n        nop\n"
+    stale = cd.stale_allowed({"projects/lx/src/lxk.ritz": asm,
+                              "projects/harland/inventory/src/main.ritz": "fn f()\n    0\n"})
+    assert "projects/harland/inventory/" in stale, "a directory with no asm left"
+    assert "projects/lx/src/lxk.ritz" not in stale, "still holds its asm"
+
+    # The real tree: a copy of a ritzlib fn, or a new raw syscall, turns this red;
+    # raw access stands only where raw_allowlist.py says why, so nothing is pinned.
+    tree = cd.read_tree(cd.REPO)
+    have = cd.counts(cd.findings(tree))
     assert cd.breaches(have, cd.load_pins()) == []
+    assert have["raw-syscall"] == {}, "every raw site is in raw_allowlist.py"
+    assert cd.stale_allowed(tree) == [], "an allowlist entry that no longer offends goes"
+    assert cd.load_pins()["raw-syscall"] == {}, "the raw-syscall kind is at zero"
     assert cd.main(["--check"]) == 0
 
     # Wired into the gates: a half of tools-ratchets (so every smoke plan has
@@ -118,3 +142,4 @@ def test_findings_rows_pins_and_counts():
     assert "tools/check_duplicates.py --check" in recipe
     precheck = re.search(r"^train-precheck:\n((?:\t.*\n)+)", make, re.M).group(1)
     assert "$(TOOLS_RATCHETS_HALVES)" in precheck and "-k" in precheck.split()
+

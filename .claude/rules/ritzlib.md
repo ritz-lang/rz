@@ -73,7 +73,11 @@ Application code does not call `syscall0`..`syscall6` or
 `__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant
 from `ritzlib/sys.ritz`. `tools/test_raw_syscall.py` (collected by
 `make tools-unit`) fails when a file outside ritzlib newly does either,
-and the allowlist only shrinks.
+and the allowlist only shrinks. Nor does it write `asm`: `ritzlib.cpu`
+holds the TSC, CPUID, `pause` and the optimisation barriers, and
+`tools/check_duplicates.py` fails on an `asm` block outside ritzlib, the
+kernel and the compilers. Both read `tools/raw_allowlist.py`, the
+exceptions with their reasons.
 
 ## The raw boundary
 

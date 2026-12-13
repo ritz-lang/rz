@@ -162,7 +162,7 @@ def _pin_cpuid_gate():
     assert re.search(r"CPUID1_ECX_PCID: u32 = 1 << 17", src)
     assert re.search(r"CPUID7_EBX_INVPCID: u32 = 1 << 10", src)
     detect = _fn_body(src, "vmm_pcid_detect")
-    assert "cpuid(1)" in detect and "cpuid(7)" in detect
+    assert "cpuid(1, 0)" in detect and "cpuid(7, 0)" in detect
     assert "CPUID1_ECX_PCID" in detect and "CPUID7_EBX_INVPCID" in detect
     # And it is only turned on for the boot (BSP) and every AP.
     assert "vmm_enable_pcid()" in _fn_body(src, "vmm_init")

@@ -96,8 +96,8 @@ def test_the_area_is_sized_from_cpuid_after_xcr0_is_set():
     init = _body(_code(SIMD), "simd_init")
     # CPUID.0DH.0:EBX reports the size for the current XCR0, so XCR0 has to
     # be set first; a query before it under-sizes the area.
-    assert init.index("simd_cpu_init()") < init.index("cpuid(0xD)")
-    assert "xsave_area_stride(cpuid(0xD).ebx)" in init
+    assert init.index("simd_cpu_init()") < init.index("cpuid(0xD, 0)")
+    assert "xsave_area_stride(cpuid(0xD, 0).ebx)" in init
     assert "pmm_alloc_contig(pages)" in init
     assert "phys_to_virt(phys)" in init
     xsave = _code(XSAVE)
