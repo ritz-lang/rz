@@ -160,6 +160,12 @@ ALT_TAB = "alt-tab"
 # and Alt+1..Alt+9, Alt+0 show desktops 1..10.
 ALT_ENTER = "alt-ret"
 ALT_SPACE = "alt-spc"
+ALT_SHIFT_TAB = "alt-shift-tab"
+# wm/layout.ritz MASTER_WEIGHT: bento's master beside one equal column.
+BENTO_MASTER_WEIGHT = 2.0
+# How long a held chord's layout must stay put: a second firing lands
+# well inside it, since every edge of the hold is sent at once.
+HELD_SETTLE_S = 1.5
 DESKTOP_COUNT = 10
 ECHO_TEN = "e c h o spc t e n ret"
 # Alt+` shows the launcher over the tiles; `term` then Enter launches the
@@ -955,16 +961,28 @@ def split_rects(
 ) -> list[tuple[int, int, int, int]]:
     """The rects of `count` equal children of one split over `area`, as
     wm/layout.ritz's child_rects divides it."""
+    return weighted_rects(axis, [1.0] * count, area)
+
+
+def weighted_rects(
+    axis: str, weights: list[float], area: tuple[int, int, int, int],
+) -> list[tuple[int, int, int, int]]:
+    """The rects of one split's children over `area`, each taking its
+    weight's share of the length left after the gaps (wm/arena.ritz's `Fr`)."""
     x0, y0, area_w, area_h = area
+    count = len(weights)
     columns = axis == "columns"
     length = area_w if columns else area_h
     gaps = count - 1
     gap = 0 if gaps == 0 else min(GAP, max(length - count, 0) // gaps)
     avail = max(length - gaps * gap, count)
+    total = sum(weights)
     rects = []
     used = 0
-    for i in range(count):
-        end = int(avail * (i + 1) / count + 0.5)
+    share = 0.0
+    for i, weight in enumerate(weights):
+        share += weight
+        end = int(avail * share / total + 0.5)
         start = used + gap * i
         size = end - used
         if columns:
@@ -973,6 +991,19 @@ def split_rects(
             rects.append((x0, y0 + start, area_w, size))
         used = end
     return rects
+
+
+def bento_rects(width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """`bento` over three panes, as wm/layout.ritz builds it: the master
+    beside the other two stacked, at two thirds of the width."""
+    master, right = weighted_rects(
+        "columns", [BENTO_MASTER_WEIGHT, 1.0], tiled_rects("columns", 1, width, height)[0])
+    return [master] + split_rects("rows", 2, right)
+
+
+def full_rects(width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """`full`: the focused pane alone over the whole tile area."""
+    return tiled_rects("columns", 1, width, height)
 
 
 def split_right_rects(width: int, height: int) -> list[tuple[int, int, int, int]]:
@@ -1851,6 +1882,20 @@ def hold_key(qmp: fbcon_screen.Qmp, key: str, seconds: float) -> float:
     time.sleep(seconds)
     key_edge(qmp, key, False)
     return time.monotonic() - start
+
+
+def held_chord_edges(chord: str) -> list[tuple[str, bool]]:
+    """The key edges of `chord` held while its key repeats: each key down, the
+    last made again before any break, as a PS/2 keyboard repeats it, then
+    every key up, the last first."""
+    keys = chord.split("-")
+    return ([(k, True) for k in keys] + [(keys[-1], True)]
+            + [(k, False) for k in reversed(keys)])
+
+
+def hold_chord(qmp: fbcon_screen.Qmp, chord: str) -> None:
+    for key, down in held_chord_edges(chord):
+        key_edge(qmp, key, down)
 
 
 def panda_window(width: int, height: int) -> tuple[int, int, int, int]:
@@ -2757,6 +2802,8 @@ def watch(args: argparse.Namespace) -> int:
     doom_bar_seen = False
     # The chord phases: the desktops Alt+2..Alt+9 still to step through.
     chord_desktops: list[int] = []
+    # When the held chord's layout was first seen, to time how long it holds.
+    held_since: float | None = None
     # The vkcube scenario's recorded cube, and the turn it must still show.
     vk_columns_extent = 0
     vk_spin_at = 0.0
@@ -3268,6 +3315,81 @@ def watch(args: argparse.Namespace) -> int:
                 if tiles_problem(width, height, rgb, "rows", rects, 2) is None:
                     save(shots, "chord-rows", shot, text)
                     print(f"CHORD Alt+Space three rows {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                    phase = "chord-bento"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-bento":
+                rects = bento_rects(width, height)
+                if tiles_problem(width, height, rgb, "rows", rects[1:], 1) is None \
+                        and tiles_problem(width, height, rgb, "columns", rects[:2], -1) is None:
+                    save(shots, "chord-bento", shot, text)
+                    print(f"CHORD Alt+Space bento {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                    phase = "chord-full"
+                time.sleep(0.1)
+                continue
+            # `full` shows the focused pane alone: its accent rim runs along
+            # the top of the whole area, where rows had an unfocused rim.
+            if phase == "chord-full":
+                rects = full_rects(width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 0) is None:
+                    save(shots, "chord-full", shot, text)
+                    print(f"CHORD Alt+Space full {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                    phase = "chord-tiled"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-tiled":
+                rects = split_right_rects(width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 2) is None:
+                    save(shots, "chord-tiled", shot, text)
+                    print(f"CHORD Alt+Space back to tiled {describe_rects(rects)}")
+                    hold_chord(qmp, ALT_SPACE)
+                    held_since = None
+                    phase = "chord-held"
+                time.sleep(0.1)
+                continue
+            # The held Alt+Space must cycle tiled to columns and stop there:
+            # its repeat firing again would show rows.
+            if phase == "chord-held":
+                rects = tiled_rects("columns", 3, width, height)
+                if tiles_problem(width, height, rgb, "rows", tiled_rects("rows", 3, width, height), 2) is None:
+                    save(shots, "chord-held-twice", shot, text)
+                    why = "a held Alt+Space fired again on its repeat: the layout reached rows"
+                    break
+                if tiles_problem(width, height, rgb, "columns", rects, 2) is None:
+                    if held_since is None:
+                        held_since = time.monotonic()
+                    elif time.monotonic() - held_since >= HELD_SETTLE_S:
+                        save(shots, "chord-held", shot, text)
+                        print(f"CHORD held Alt+Space fired once {describe_rects(rects)}")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                        phase = "chord-rows-again"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-rows-again":
+                if tiles_problem(width, height, rgb, "rows", tiled_rects("rows", 3, width, height), 2) is None:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+                    phase = "chord-tab"
+                time.sleep(0.1)
+                continue
+            # Focus wraps: from the last row Alt+Tab reaches the first, and
+            # Alt+Shift+Tab goes back to the last.
+            if phase == "chord-tab":
+                rects = tiled_rects("rows", 3, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 0) is None:
+                    save(shots, "chord-tab", shot, text)
+                    print("CHORD Alt+Tab moved the focus from the last row to the first")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SHIFT_TAB))
+                    phase = "chord-shift-tab"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-shift-tab":
+                rects = tiled_rects("rows", 3, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 2) is None:
+                    save(shots, "chord-shift-tab", shot, text)
+                    print("CHORD Alt+Shift+Tab moved the focus back to the last row")
                     chord_desktops = list(range(2, DESKTOP_COUNT + 1))
                     fbcon_screen.send_keys(
                         qmp, fbcon_screen.parse_keys(alt_desktop(chord_desktops[0])))

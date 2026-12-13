@@ -75,7 +75,10 @@
 # field (KEYLAG login, KEYLAG relogin): all but the slowest under 250 ms on TCG, 100 ms on KVM.
 #
 # The session boots also type the WM chords: Alt+Enter twice
-# tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
+# tiles three columns, Alt+Space cycles them through rows, bento, full and
+# back to tiled, a held Alt+Space whose key is made again before its break
+# cycles once (columns, never rows), Alt+Tab and Alt+Shift+Tab move the
+# accent rim from the last row to the first and back, Alt+2..Alt+9 and Alt+0
 # each show their empty desktop (the indicator's dot is read off the frame),
 # on a machine with the tablet the pointer is moved across the empty desktop
 # 10 by QMP input-send-event and must leave no trail, its old place the
@@ -670,6 +673,12 @@ CHORD_MARKERS=(
     "CHORD Alt+Enter split the right pane"
     "CHORD Alt+Space three columns"
     "CHORD Alt+Space three rows"
+    "CHORD Alt+Space bento"
+    "CHORD Alt+Space full"
+    "CHORD Alt+Space back to tiled"
+    "CHORD held Alt+Space fired once"
+    "CHORD Alt+Tab moved the focus"
+    "CHORD Alt+Shift+Tab moved the focus back"
     "CHORD Alt+2..Alt+9, Alt+0 each showed its empty desktop"
     "CHORD Alt+Enter on desktop 10, one pane fills it"
     "CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied"
