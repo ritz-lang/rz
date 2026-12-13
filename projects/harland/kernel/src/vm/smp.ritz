@@ -1,0 +1,207 @@
+# The VM SMP boot test: two SVM vCPUs, each its own VM, run at once on
+# two CPUs. Each arms its own timer and halts, round after round, through
+# a VmTimer hypercall; meanwhile the BSP allocates and drops a vCPU. Each
+# guest has to count every one of its own wakes: a timer armed for the
+# other vCPU, a host save page shared between the CPUs, or a slot table
+# changed under a run shows up as a short count, a fault or a panic.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+
+import arch.x86_64.apcall { ApCall, ApCallError, AP_CALL_VM_SMP, ap_call_post, ap_call_wait }
+import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
+import arch.x86_64.percpu { cpu_index }
+import klog { klog, klog_dec }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm {
+    PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ACCESSED, PTE_DIRTY,
+    vmm_map_page, vmm_unmap_page, phys_to_virt,
+}
+import proc.table { proc_current_pid }
+import vm.error { VmError }
+import vm.guest { guest_write_timer_page, guest_hyper_op }
+import vm.svm { vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax }
+
+const GUEST_GPA: u64 = 0x100000
+const PAGE: u64 = 4096
+# Two owner pages in the boot owner's mmap region, clear of vm/call.ritz's.
+const USER_BSP: u64 = 0x8020000000
+const USER_AP: u64 = 0x8020001000
+# Many short rounds: each guest spends most of its time exiting and in
+# its hypercall, so the two CPUs' hypercalls overlap.
+const ROUNDS: u8 = 120
+const CYCLES: u32 = 2000
+# vCPUs the BSP makes and drops while both guests run.
+const CHURN: i64 = 8
+
+# The AP's half, handed over before the call and read after its reply.
+var g_ap_vcpu: i64 = 0
+var g_ap_run: i64 = 0
+var g_ap_wakes: i64 = 0
+
+# Why the test did not pass.
+enum SmpError
+    NoAp
+    NoPage
+    Setup(StrView)
+    Refused(StrView, VmError)
+    ApCall
+    Run(StrView, i64)
+    Wakes(StrView, i64)
+
+# One guest's VM, vCPU and owner page.
+struct SmpGuest
+    vm: i64
+    vcpu: i64
+    user: u64
+
+# The AP's half: run the vCPU the BSP made for it. Called from the AP's
+# idle loop by apcall.ritz: 0 when the guest halted with no timer armed.
+# The run's value and the wake count are left for the BSP to report.
+pub fn vm_smp_ap_run() -> i32
+    g_ap_run = vcpu_run(g_ap_vcpu)
+    g_ap_wakes = vcpu_rax(g_ap_vcpu).unwrap_or(-1)
+    if g_ap_run == 0 then 0 else 1
+
+fn first_ap() -> Option<i32>
+    var i: i32 = 0
+    while i < num_cpus as i32 and i < MAX_CPUS
+        if i != cpu_index() and cpu_map_started(i) != 0
+            return Some(i)
+        i = i + 1
+    None
+
+# A page holding the timer guest, mapped at owner address `user`.
+fn guest_page(user: u64) -> Result<(), SmpError>
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        return Err(SmpError.NoPage)
+    let image = span_from_ptr<u8>(phys_to_virt(frame) as *u8, PAGE as i64)
+    if not guest_write_timer_page(image, GUEST_GPA, guest_hyper_op(false), ROUNDS, CYCLES)
+        pmm_free_page(frame)
+        return Err(SmpError.Setup("image"))
+    let flags: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_ACCESSED | PTE_DIRTY
+    if vmm_map_page(user, frame, flags) != 0
+        pmm_free_page(frame)
+        return Err(SmpError.Setup("user map"))
+    Ok(())
+
+fn drop_page(user: u64)
+    let frame: u64 = vmm_unmap_page(user)
+    if frame != 0
+        pmm_free_page(frame)
+
+# A guest at owner address `user`, or nothing left behind.
+fn make_guest(user: u64) -> Result<SmpGuest, SmpError>
+    guest_page(user)?
+    let vm: i64 = match vm_alloc(proc_current_pid())
+        Ok(id) => id
+        Err(e) =>
+            drop_page(user)
+            return Err(SmpError.Refused("vm", e))
+    match guest_vcpu(vm, user)
+        Ok(vcpu) => Ok(SmpGuest { vm: vm, vcpu: vcpu, user: user })
+        Err(e) =>
+            vm_free(vm)
+            drop_page(user)
+            Err(e)
+
+fn guest_vcpu(vm: i64, user: u64) -> Result<i64, SmpError>
+    let vcpu: i64 = match vcpu_alloc(vm)
+        Ok(id) => id
+        Err(e) => return Err(SmpError.Refused("vcpu", e))
+    match vm_map_user(vm, GUEST_GPA, user, PAGE)
+        Ok(_) => Ok(vcpu)
+        Err(e) => Err(SmpError.Refused("vm map", e))
+
+fn end_guest(guest: @SmpGuest)
+    vm_free(guest.vm)
+    drop_page(guest.user)
+
+# Make and drop vCPUs of `vm` while the AP's guest runs.
+fn churn(vm: i64) -> Result<(), SmpError>
+    for _ in 0..CHURN
+        match vcpu_alloc(vm)
+            Ok(id) => vcpu_drop(id)
+            Err(e) => return Err(SmpError.Refused("churn", e))
+    Ok(())
+
+fn wakes_ok(who: StrView, wakes: i64) -> Result<(), SmpError>
+    if wakes != ROUNDS as i64
+        return Err(SmpError.Wakes(who, wakes))
+    Ok(())
+
+fn run_both(bsp: @SmpGuest, ap: @SmpGuest, cpu: i32) -> Result<(), SmpError>
+    g_ap_vcpu = ap.vcpu
+    g_ap_run = -1
+    g_ap_wakes = -1
+    let call: ApCall = ap_call_post(cpu, AP_CALL_VM_SMP)
+    let churned: Result<(), SmpError> = churn(bsp.vm)
+    let ran: i64 = vcpu_run(bsp.vcpu)
+    let answered: Result<(), ApCallError> = ap_call_wait(call)
+    churned?
+    match answered
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                ApCallError.NoAnswer => return Err(SmpError.ApCall)
+                ApCallError.Failed => return Err(SmpError.Run("ap", g_ap_run))
+    if ran != 0
+        return Err(SmpError.Run("bsp", ran))
+    wakes_ok("bsp", vcpu_rax(bsp.vcpu).unwrap_or(-1))?
+    wakes_ok("ap", g_ap_wakes)
+
+fn smp_test() -> Result<(), SmpError>
+    let cpu: i32 = match first_ap()
+        Some(c) => c
+        None => return Err(SmpError.NoAp)
+    # The AP's vCPU takes the lower slot: a lookup that found any vCPU in a
+    # hypercall, not the caller's own, would find it first.
+    let ap: SmpGuest = make_guest(USER_AP)?
+    let bsp: SmpGuest = match make_guest(USER_BSP)
+        Ok(g) => g
+        Err(e) =>
+            end_guest(@ap)
+            return Err(e)
+    let done: Result<(), SmpError> = run_both(@bsp, @ap, cpu)
+    end_guest(@bsp)
+    end_guest(@ap)
+    done
+
+fn report(e: SmpError)
+    klog("[vm-smp] ")
+    match e
+        NoAp => klog("no AP started")
+        NoPage => klog("no page")
+        Setup(what) =>
+            klog("setup: ")
+            klog(what)
+        Refused(what, err) =>
+            klog(what)
+            klog(" refused: errno ")
+            klog_dec(err.errno() as i64)
+        ApCall => klog("the AP did not answer")
+        Run(who, code) =>
+            klog(who)
+            klog(" run ")
+            klog_dec(code)
+        Wakes(who, n) =>
+            klog(who)
+            klog(" counted wakes ")
+            klog_dec(n)
+    klog("\n")
+
+# Two SVM guests on the BSP and an AP at once, each taking all ROUNDS of
+# its own timer, while the BSP allocates. Needs SVM and a started AP.
+pub fn vm_smp_boot_test() -> bool
+    match smp_test()
+        Ok(_) =>
+            klog("[vm-smp] two CPUs each took ")
+            klog_dec(ROUNDS as i64)
+            klog(" of their own timers\n")
+            true
+        Err(e) =>
+            report(e)
+            false

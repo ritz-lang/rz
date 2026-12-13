@@ -98,6 +98,8 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | Smp (254) | the #4192 self-test barrier. Every CPU is spinning in that handler, the BSP included, so a forwarded call would never be served (the survey's point 1) |
 | SmpUserLocal (252) | the smp-user boot test's local half (§6): it bumps only its CPU's own counter. Its forwarded twin, SmpUser (253), bumps a BSP-owned one |
 | NetPublishAsync (236) | posts a one-way, no-reply message to the BSP's mailbox (`sync/mbox.ritz MBOX_NET_PUBLISH`, AGAST #6076) and returns; touches no Net-seat row itself, below |
+| VcpuRun | an SVM guest runs on its owner's CPU: per-CPU host save pages, `g_vm_lock` over the slot tables, and a running vCPU's slot and VM are not freed under it (`vm/svm.ritz`). Its hypercalls that are not `SYS_LOCAL` move the caller to the BSP like a forwarded syscall; VMX moves the whole run there |
+| VmTimer | arms the timer of the caller's own vCPU, found by the caller's hypercall record |
 
 Everything else is forwarded: Exit, the fs and tty syscalls, Spawn/SpawnArgs/SpawnBg/Wait, IPC and channels, CapGrant/CapRevoke, Input, Fb, Drv{MmioMap,DmaAlloc,DmaFree}, the Net seat (NetInfo, NetAddr, NetPublish, NetAttach), ShmMap, Sync, AcpiPoweroff, Reboot.
 

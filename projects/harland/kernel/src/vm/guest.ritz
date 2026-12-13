@@ -133,6 +133,11 @@ fn write_guest(page: [u8], gpa: u64, op: u8) -> bool
     while b < GUEST_WOKE.len
         put(page, GUEST_WOKE_AT + b, GUEST_WOKE[b])
         b += 1
+    put_tables(page, gpa)
+    at == 42 and irq == GUEST_IRQ_AT + 24 and perm == GUEST_PERM_AT + 11
+
+# The timer vector's gate, to GUEST_IRQ_AT, and the flat GDT.
+fn put_tables(page: [u8], gpa: u64)
     put_gate(page, GUEST_IDT_AT + (GUEST_VECTOR as i64) * 8, (gpa + (GUEST_IRQ_AT as u64)) as u32)
     let gdt: i64 = GUEST_GDT_AT
     put(page, gdt + 8, 0xFF)
@@ -143,7 +148,70 @@ fn write_guest(page: [u8], gpa: u64, op: u8) -> bool
     put(page, gdt + 17, 0xFF)
     put(page, gdt + 21, 0x93)
     put(page, gdt + 22, 0xCF)
-    at == 42 and irq == GUEST_IRQ_AT + 24 and perm == GUEST_PERM_AT + 11
+
+# The wake count of the timer guest, a u32 at this page offset.
+pub const GUEST_WAKES_AT: i64 = GUEST_TEXT_AT
+
+# Above this the round count is no imm8 the compare can sign-extend.
+pub const GUEST_ROUNDS_MAX: u8 = 127
+
+# cmp dword [abs32], imm8; jae rel8; jmp rel8; mov eax, [abs32];
+# inc dword [abs32]; add esp, imm8.
+const OP_CMP_MEM_IMM8: [2]u8 = [0x83, 0x3D]
+const OP_JAE8: u8 = 0x73
+const OP_JMP8: u8 = 0xEB
+const OP_LOAD_EAX: u8 = 0xA1
+const OP_INC_MEM: [2]u8 = [0xFF, 0x05]
+const OP_ADD_ESP_IMM8: [2]u8 = [0x83, 0xC4]
+# EFLAGS, CS and EIP: what an interrupt at the same privilege pushes.
+const IRQ_FRAME: u8 = 12
+# Where the timer guest's loop ends: the compare (7), its jump (2), three
+# moves (15), the call (3), the halt (1) and the jump back (2).
+const TIMER_DONE_AT: i64 = 0x1E
+
+# A short jump at `at` to page offset `to`, within 127 bytes of the jump's end.
+fn put_jump(page: [u8], at: i64, op: u8, to: i64) -> i64
+    put(page, at, op)
+    put(page, at + 1, ((to - (at + 2)) & 0xFF) as u8)
+    at + 2
+
+# The page the SMP boot test runs on each vCPU: arm the timer and halt,
+# `rounds` times for `cycles` host TSC ticks each, counting each wake at
+# GUEST_WAKES_AT, then load the count
+# into eax and halt with no timer armed. The wake handler drops its
+# interrupt frame and loops, so it needs no iret, and a halt the backend
+# did not step past is never run again. False when `page` is short, `gpa`
+# cannot hold it, or `rounds` is over GUEST_ROUNDS_MAX.
+pub fn guest_write_timer_page(page: [u8], gpa: u64, op: u8, rounds: u8, cycles: u32) -> bool
+    if page.len < PAGE or not fits(gpa) or rounds > GUEST_ROUNDS_MAX
+        return false
+    page.zero()
+    let wakes: u32 = (gpa + (GUEST_WAKES_AT as u64)) as u32
+    put(page, 0, OP_CMP_MEM_IMM8[0])
+    put(page, 1, OP_CMP_MEM_IMM8[1])
+    put_u32(page, 2, wakes)
+    put(page, 6, rounds)
+    var at: i64 = put_jump(page, 7, OP_JAE8, TIMER_DONE_AT)
+    at = put_mov(page, at, REG_EAX, GUEST_SYS_TIMER)
+    at = put_mov(page, at, REG_EDI, GUEST_VECTOR)
+    at = put_mov(page, at, REG_ESI, cycles)
+    at = put_hyper(page, at, op)
+    at = put_hlt(page, at)
+    at = put_jump(page, at, OP_JMP8, 0)
+    let tail: bool = at == TIMER_DONE_AT
+    put(page, at, OP_LOAD_EAX)
+    put_u32(page, at + 1, wakes)
+    at = put_hlt(page, at + 5)
+    var irq: i64 = GUEST_IRQ_AT
+    put(page, irq, OP_INC_MEM[0])
+    put(page, irq + 1, OP_INC_MEM[1])
+    put_u32(page, irq + 2, wakes)
+    put(page, irq + 6, OP_ADD_ESP_IMM8[0])
+    put(page, irq + 7, OP_ADD_ESP_IMM8[1])
+    put(page, irq + 8, IRQ_FRAME)
+    irq = put_jump(page, irq + 9, OP_JMP8, 0)
+    put_tables(page, gpa)
+    tail and at == TIMER_DONE_AT + 6 and irq == GUEST_IRQ_AT + 11
 
 # Fill `page` with the guest. False when `page` is short of one page or
 # `gpa` is not a page address that can hold it. `gpa` is the guest

@@ -7,11 +7,20 @@
 # hypercall is the owner's syscall, made only from guest CPL 0 and only
 # for a call vm.hcall names: guest-physical buffer addresses are
 # translated through the VM map, then the ordinary handler runs.
+#
+# SVM vCPUs run on the CPU their owner is on, several at once. The host
+# save pages are per CPU; a vCPU's own row is written only by the CPU
+# running it; the slot tables change under g_vm_lock, and a running vCPU's
+# slot and VM are not freed under it. A hypercall that is not SYS_LOCAL
+# moves its caller to the BSP, as a syscall would. VMX runs on the BSP:
+# its VMXON region and current VMCS are the BSP's alone.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 
+import arch.x86_64.cpu_map { MAX_CPUS }
+import arch.x86_64.percpu { cpu_index }
 import io {
     cpuid, rdmsr, wrmsr, rdtsc, disable_interrupts, enable_interrupts,
     interrupts_enabled, compiler_barrier, cpu_pause,
@@ -21,8 +30,10 @@ import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_p
 import mm.uptr { uptr_check_read }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
 import fs.stat { Stat, Timespec }
-import proc.table { proc_current_pid }
-import syscall.dispatch { syscall_dispatch }
+import proc.sched { sched_forward, sched_return_home }
+import proc.table { PROC_BSP_CPU, proc_current_pid, proc_current_slot }
+import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
+import syscall.dispatch { syscall_dispatch, syscall_is_local }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
 import vm.error { VmError }
@@ -79,6 +90,7 @@ const MSR_VM_HSAVE: u32 = 0xC0010117
 const VMCB_MISC1: i64 = 0x0C
 const VMCB_MISC2: i64 = 0x10
 const VMCB_ASID: i64 = 0x58
+const VMCB_TLB_CTL: i64 = 0x5C
 const VMCB_SHADOW: i64 = 0x68
 const VMCB_EXIT: i64 = 0x70
 const VMCB_EXIT_HI: i64 = 0x74
@@ -102,6 +114,12 @@ const SVM_EXIT_VMMCALL: u32 = 0x81
 const SVM_EXIT_NPF: u32 = 0x400
 const SVM_EXIT_INVALID: u32 = 0xFFFFFFFF
 const SVM_EVENT_VALID: u32 = 0x80000000
+
+# TLB_CONTROL: flush every ASID's entries on this VMRUN. All vCPUs share
+# ASID 1, so a CPU flushes whenever the vCPU it enters is not the one that
+# last ran there, or that vCPU last ran elsewhere.
+const TLB_KEEP: u8 = 0
+const TLB_FLUSH_ALL: u8 = 1
 
 # VMCB state save area.
 const VMCB_ES: i64 = 0x400
@@ -167,16 +185,29 @@ struct VcpuObj
     inject_vector: u32
     raise_ud: bool                  # a #UD goes in before any pending interrupt
     launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
+    running: bool                   # inside vcpu_run: its slot and VM stay, no one else writes it
+    last_cpu: i32                   # the CPU it last entered on, -1 before its first entry
+    hyper_caller: u64               # hyper_caller() of its hypercall, NO_CALLER outside one
 
 var g_vm: [VM_CAP]VmObj
 var g_vcpu: [VCPU_CAP]VcpuObj
-var g_host_ready: bool = false
-# Physical page VMLOAD/VMSAVE use to hold the host's syscall MSRs and
-# FS/GS/TR/LDTR while a guest runs. VMRUN does not switch those.
-var g_vmload_host: u64 = 0
-var g_in_guest: bool = false
-var g_run_vcpu: i64 = 0
+# Taken around every change to which slots are used and to `running`.
+# Outermost of the kernel's locks: pmm_lock and klog_lock nest inside it.
+var g_vm_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0],
+}
+# Per CPU: SVME is set and VM_HSAVE_PA names a page. The physical page
+# VMLOAD/VMSAVE use to hold the host's syscall MSRs and FS/GS/TR/LDTR
+# while a guest runs; VMRUN does not switch those.
+var g_host_ready: [MAX_CPUS]bool
+var g_vmload_host: [MAX_CPUS]u64
+# Per CPU: the vCPU slot plus one that last entered there, 0 for none.
+var g_last_vcpu: [MAX_CPUS]i64
 var g_write_bytes: i64 = 0
+
+const NO_CALLER: u64 = 0
+# A hypercall made with no process (a boot test) is the CPU's.
+const CPU_CALLER: u64 = 0x8000000000000000
 
 # SVM wins when it is present, so the measured path never reads a VMX MSR.
 enum Backend
@@ -231,17 +262,34 @@ pub fn vm_present() -> bool
 pub fn vm_hyper_op() -> u8
     guest_hyper_op(on_vmx())
 
-# True while a guest hypercall is inside the owner's syscall.
+# Who makes a hypercall: the process, which may be moved to the BSP and
+# block there while another process runs, or with no process the CPU.
+fn hyper_caller() -> u64
+    if proc_current_slot() >= 0
+        return proc_current_pid()
+    CPU_CALLER | (cpu_index() as u64)
+
+# The vCPU slot whose hypercall the caller is inside, or None.
+fn hypercall_vcpu() -> Option<i64>
+    let me: u64 = hyper_caller()
+    for i in 0..VCPU_CAP
+        if atomic_load(@g_vcpu[i].hyper_caller) == me
+            return Some(i)
+    None
+
+# True while the caller is inside one of its guest's hypercalls.
 pub fn vm_in_guest() -> bool
-    g_in_guest
+    match hypercall_vcpu()
+        Some(_) => true
+        None => false
 
 # Bytes returned by the guest's Write hypercalls since the last reset.
 pub fn vm_guest_writes() -> i64
-    g_write_bytes
+    atomic_load(@g_write_bytes)
 
 # Zero the count `vm_guest_writes` reports.
 pub fn vm_writes_reset()
-    g_write_bytes = 0
+    atomic_store(@g_write_bytes, 0)
 
 # How many VMs this host may hold at once: vm/limits.ritz, from its RAM.
 pub fn vm_limit() -> i64
@@ -270,8 +318,8 @@ fn vcpu_index(id: i64) -> i64
 # that never returns to the run loop (the owner's Exit) leaves no stale
 # in-guest state naming the slot.
 fn vcpu_release(vi: i64)
-    if g_in_guest and g_run_vcpu == vi
-        g_in_guest = false
+    atomic_store(@g_vcpu[vi].hyper_caller, NO_CALLER)
+    g_vcpu[vi].running = false
     pmm_free_page(g_vcpu[vi].vmcb_phys)
     g_vcpu[vi].used = false
     g_vcpu[vi].vmcb_phys = 0
@@ -308,8 +356,12 @@ fn set_seg(base: u64, off: i64, sel: u16, attr: u16)
 fn zero_pages(virt: u64, pages: u64)
     span_from_ptr<u8>(virt as *u8, (pages * VM_PAGE) as i64).zero()
 
+# SVME and the host save pages, on this CPU.
 fn svm_host_on() -> bool
-    if g_host_ready
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= MAX_CPUS
+        return false
+    if g_host_ready[cpu]
         return true
     if not vm_svm_present()
         return false
@@ -324,8 +376,8 @@ fn svm_host_on() -> bool
     if vmload == 0
         return false
     zero_pages(phys_to_virt(vmload), 1)
-    g_vmload_host = vmload
-    g_host_ready = true
+    g_vmload_host[cpu] = vmload
+    g_host_ready[cpu] = true
     true
 
 # Free `pages` pages from physical `first`, one by one, as pmm wants.
@@ -479,6 +531,12 @@ fn free_vm_slot() -> Option<i64>
 # VM_PER_OWNER, NoVmSlot at the host's limit, OutOfPages when pmm cannot
 # give the MSRPM, the table index or the PML4.
 pub fn vm_alloc(owner: u64) -> Result<i64, VmError>
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let made: Result<i64, VmError> = vm_alloc_locked(owner)
+    spin_unlock(@g_vm_lock, g)
+    made
+
+fn vm_alloc_locked(owner: u64) -> Result<i64, VmError>
     if owned_by(owner) >= VM_PER_OWNER
         return Err(VmError.OwnerQuota)
     let i: i64 = match free_vm_slot()
@@ -520,11 +578,26 @@ pub fn vm_alloc(owner: u64) -> Result<i64, VmError>
     Ok(slot_id(i, g_vm[i].generation))
 
 # Release `id`, its vCPUs and their VMCB pages, and its nested-page pool.
-# Its id and its vCPUs' ids die with it. False when `id` is not a live VM.
+# Its id and its vCPUs' ids die with it. False when `id` is not a live VM,
+# or one of its vCPUs is running: only its owner runs one, and the owner
+# frees it on exit (vm_process_end).
 pub fn vm_free(id: i64) -> bool
+    let g: SpinGuard = spin_lock(@g_vm_lock)
     let vm: i64 = vm_index(id)
-    if vm < 0
-        return false
+    let freed: bool = vm >= 0 and not vm_running(id)
+    if freed
+        free_vm(vm, id)
+    spin_unlock(@g_vm_lock, g)
+    freed
+
+fn vm_running(id: i64) -> bool
+    for c in 0..VCPU_CAP
+        if g_vcpu[c].used and g_vcpu[c].vm == id and g_vcpu[c].running
+            return true
+    false
+
+# Free VM slot `vm`, whose id is `id`. The caller holds g_vm_lock.
+fn free_vm(vm: i64, id: i64)
     for c in 0..VCPU_CAP
         if g_vcpu[c].used and g_vcpu[c].vm == id
             vcpu_release(c)
@@ -536,14 +609,16 @@ pub fn vm_free(id: i64) -> bool
     g_vm[vm].dead = true
     g_vm[vm].owner = 0
     g_vm[vm].generation = g_vm[vm].generation +% 1
-    true
 
 # Process `owner` is exiting: free every VM it made, while its pages are
-# still its own (nested tables point at them).
+# still its own (nested tables point at them). A vCPU still marked running
+# is the owner's own run, ended by its Exit hypercall: no CPU is in it.
 pub fn vm_process_end(owner: u64)
+    let g: SpinGuard = spin_lock(@g_vm_lock)
     for i in 0..VM_CAP
         if g_vm[i].used and g_vm[i].owner == owner
-            vm_free(slot_id(i, g_vm[i].generation))
+            free_vm(i, slot_id(i, g_vm[i].generation))
+    spin_unlock(@g_vm_lock, g)
 
 # How many VMs could be made now, all owners together.
 pub fn vm_free_slots() -> i64
@@ -642,6 +717,12 @@ fn free_vcpu_slot() -> Option<i64>
 # NoBackend when SVM or VMX cannot be switched on or the VMCS set up,
 # NoVcpuSlot at the host's limit, OutOfPages without a VMCB page.
 pub fn vcpu_alloc(vm_id: i64) -> Result<i64, VmError>
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let made: Result<i64, VmError> = vcpu_alloc_locked(vm_id)
+    spin_unlock(@g_vm_lock, g)
+    made
+
+fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     if vm_index(vm_id) < 0
         return Err(VmError.NoSuchVm)
     if on_vmx()
@@ -664,6 +745,9 @@ pub fn vcpu_alloc(vm_id: i64) -> Result<i64, VmError>
     g_vcpu[i].inject = false
     g_vcpu[i].raise_ud = false
     g_vcpu[i].launched = false
+    g_vcpu[i].running = false
+    g_vcpu[i].last_cpu = -1
+    atomic_store(@g_vcpu[i].hyper_caller, NO_CALLER)
     g_vcpu[i].timer_vector = 0
     g_vcpu[i].inject_vector = 0
     g_vcpu[i].timer_deadline = 0
@@ -677,18 +761,32 @@ pub fn vcpu_alloc(vm_id: i64) -> Result<i64, VmError>
         fill_vmcb(i)
     Ok(slot_id(i, g_vcpu[i].generation))
 
-# Release one vCPU and its VMCB page. The VM stays.
+# Release one vCPU and its VMCB page. The VM stays. A running vCPU stays.
 pub fn vcpu_drop(id: i64)
+    let g: SpinGuard = spin_lock(@g_vm_lock)
     let vi: i64 = vcpu_index(id)
-    if vi < 0
-        return
-    vcpu_release(vi)
+    if vi >= 0 and not g_vcpu[vi].running
+        vcpu_release(vi)
+    spin_unlock(@g_vm_lock, g)
+
+# The slot of vCPU `id` when it is live and not running: its VMCB may be
+# written then. The caller holds g_vm_lock.
+fn idle_vcpu(id: i64) -> Option<i64>
+    let vi: i64 = vcpu_index(id)
+    if vi < 0 or g_vcpu[vi].running
+        return None
+    Some(vi)
 
 # Probe only: run the vCPU's next entry at CPL 3, its segments at DPL 3.
 pub fn vcpu_probe_cpl3(id: i64) -> bool
-    let vi: i64 = vcpu_index(id)
-    if vi < 0
-        return false
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let done: bool = match idle_vcpu(id)
+        Some(vi) => probe_cpl3(vi)
+        None => false
+    spin_unlock(@g_vm_lock, g)
+    done
+
+fn probe_cpl3(vi: i64) -> bool
     if on_vmx()
         return vmx_current(g_vcpu[vi].vmcb_phys) and vmx_set_cpl3()
     let base: u64 = g_vcpu[vi].vmcb_virt
@@ -701,11 +799,16 @@ pub fn vcpu_probe_cpl3(id: i64) -> bool
     true
 
 # Point the guest at `rip` and keep later maps from moving it. False when
-# the vCPU or its VM is already gone.
+# the vCPU or its VM is already gone, or the vCPU is running.
 pub fn vcpu_set_rip(id: i64, rip: u64) -> bool
-    let vi: i64 = vcpu_index(id)
-    if vi < 0
-        return false
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let done: bool = match idle_vcpu(id)
+        Some(vi) => set_rip(vi, rip)
+        None => false
+    spin_unlock(@g_vm_lock, g)
+    done
+
+fn set_rip(vi: i64, rip: u64) -> bool
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
         return false
@@ -726,11 +829,17 @@ pub fn vcpu_rax(id: i64) -> Option<i64>
         return None
     Some(g_vcpu[vi].gpr[GPR_RAX] as i64)
 
-# Inject `vector` on the next vmrun. False when the vector or the vCPU is not usable.
+# Inject `vector` on the next vmrun. False when the vector or the vCPU is
+# not usable, or the vCPU is running.
 pub fn vcpu_inject(id: i64, vector: u64) -> bool
-    let vi: i64 = vcpu_index(id)
-    if vi < 0
-        return false
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let done: bool = match idle_vcpu(id)
+        Some(vi) => inject(vi, vector)
+        None => false
+    spin_unlock(@g_vm_lock, g)
+    done
+
+fn inject(vi: i64, vector: u64) -> bool
     if vector < 1 or vector > 255
         return false
     let vm: i64 = vm_index(g_vcpu[vi].vm)
@@ -740,15 +849,13 @@ pub fn vcpu_inject(id: i64, vector: u64) -> bool
     g_vcpu[vi].inject_vector = vector as u32
     true
 
-# Arm the running vCPU's one-shot timer. Inval from a normal process:
-# only a hypercall, with g_in_guest set, may arm it.
+# Arm the one-shot timer of the vCPU whose hypercall this is. Inval from
+# a normal process: only a hypercall may arm it.
 pub fn vm_timer_arm(vector: u64, cycles: u64) -> i64
-    if not g_in_guest
-        return Errno.Inval as i64
+    let vi: i64 = match hypercall_vcpu()
+        Some(n) => n
+        None => return Errno.Inval as i64
     if vector < 1 or vector > 255 or cycles == 0
-        return Errno.Inval as i64
-    let vi: i64 = g_run_vcpu
-    if vi < 0 or vi >= VCPU_CAP or not g_vcpu[vi].used
         return Errno.Inval as i64
     var wait: u64 = cycles
     if wait > TIMER_CAP
@@ -937,14 +1044,18 @@ fn hypercall(vi: i64, args: HyperArgs) -> i64
                 match user_buf(vm, a1, a2)
                     Some(user) => a1 = user
                     None => return fault
-    g_in_guest = true
-    g_run_vcpu = vi
+    let away: bool = cpu_index() != PROC_BSP_CPU and not syscall_is_local(nr)
+    if away
+        sched_forward()
+    atomic_store(@g_vcpu[vi].hyper_caller, hyper_caller())
     let result: i64 = syscall_dispatch(nr, a1, a2, a3, a4)
-    g_in_guest = false
+    atomic_store(@g_vcpu[vi].hyper_caller, NO_CALLER)
     # vcpu_run holds interrupts off, so COM1's transmit IRQ cannot empty the ring.
     if nr == (Syscall.Write as u64) and result > 0
-        g_write_bytes += result
+        atomic_fetch_add(@g_write_bytes, result)
         klog_serial_drain()
+    if away
+        sched_return_home()
     result
 
 # What a VMMCALL or VMCALL exit does next.
@@ -984,6 +1095,12 @@ fn end_vm(vm: i64, code: u32, base: u64) -> i64
         return Errno.Fault as i64
     Errno.Io as i64
 
+fn arm_tlb(vi: i64, cpu: i32)
+    let stale: bool = g_vcpu[vi].last_cpu != cpu or g_last_vcpu[cpu] != vi + 1
+    st8(g_vcpu[vi].vmcb_virt, VMCB_TLB_CTL, if stale then TLB_FLUSH_ALL else TLB_KEEP)
+    g_vcpu[vi].last_cpu = cpu
+    g_last_vcpu[cpu] = vi + 1
+
 fn arm_inject(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
     st32(base, VMCB_SHADOW, 0)
@@ -1020,7 +1137,13 @@ fn run_loop(vi: i64) -> i64
     while exits < EXIT_CAP
         exits += 1
         arm_inject(vi)
-        vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0], g_vmload_host)
+        # A forwarded hypercall returns on the home CPU, which may not be
+        # where svm_host_on ran last.
+        if not svm_host_on()
+            return Errno.NoDev as i64
+        let cpu: i32 = cpu_index()
+        arm_tlb(vi, cpu)
+        vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0], g_vmload_host[cpu])
         compiler_barrier()
         let base: u64 = g_vcpu[vi].vmcb_virt
         g_vcpu[vi].gpr[GPR_RAX] = ld64(base, VMCB_RAX)
@@ -1110,26 +1233,54 @@ fn vmx_run_loop(vi: i64) -> i64
 
 # Run until the guest halts with no timer armed. 0 on that halt. Fault
 # when the guest touches memory the map does not name, or when the VM
-# has already ended. Io on any other exit.
+# has already ended. Io on any other exit. Inval when `id` is no live
+# vCPU, Perm when the caller did not make its VM, Busy while it runs on
+# another CPU. SVM runs on the caller's CPU; VMX moves it to the BSP.
 pub fn vcpu_run(id: i64) -> i64
+    let g: SpinGuard = spin_lock(@g_vm_lock)
+    let claimed: Result<i64, Errno> = claim_run(id)
+    spin_unlock(@g_vm_lock, g)
+    let vi: i64 = match claimed
+        Ok(n) => n
+        Err(e) => return e as i64
+    let vmx: bool = on_vmx()
+    if vmx
+        sched_forward()
+    let result: i64 = run_here(vi, vmx)
+    if vmx
+        sched_return_home()
+    let after: SpinGuard = spin_lock(@g_vm_lock)
+    g_vcpu[vi].running = false
+    spin_unlock(@g_vm_lock, after)
+    result
+
+# Mark vCPU `id` running for its VM's owner, or for the kernel itself with
+# no process (a boot test's AP call): its slot. The caller holds g_vm_lock.
+fn claim_run(id: i64) -> Result<i64, Errno>
     let vi: i64 = vcpu_index(id)
     if vi < 0
-        return Errno.Inval as i64
+        return Err(Errno.Inval)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
-        return Errno.Fault as i64
-    if on_vmx()
-        if not vmx_host_on()
+        return Err(Errno.Fault)
+    if proc_current_slot() >= 0 and g_vm[vm].owner != proc_current_pid()
+        return Err(Errno.Perm)
+    if g_vcpu[vi].running
+        return Err(Errno.Busy)
+    g_vcpu[vi].running = true
+    Ok(vi)
+
+# The claimed vCPU `vi`'s run on this CPU, with interrupts off.
+fn run_here(vi: i64, vmx: bool) -> i64
+    if vmx
+        # Only a caller with no process cannot move: a boot test on an AP.
+        if cpu_index() != PROC_BSP_CPU or not vmx_host_on()
             return Errno.NoDev as i64
     else if not svm_host_on()
         return Errno.NoDev as i64
     let were: bool = interrupts_enabled()
     disable_interrupts()
-    var result: i64 = 0
-    if on_vmx()
-        result = vmx_run_loop(vi)
-    else
-        result = run_loop(vi)
+    let result: i64 = if vmx then vmx_run_loop(vi) else run_loop(vi)
     if were
         enable_interrupts()
     result

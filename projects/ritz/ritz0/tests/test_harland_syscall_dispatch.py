@@ -419,7 +419,7 @@ def test_every_declared_syscall_is_dispatched():
 SYS_LOCAL_ALLOWLIST = {
     "Getpid", "Yield", "ShmWait", "ShmNotify", "DrvIrqWait", "DrvNotifyWait",
     "CapInfo", "CapCheck", "CapDerive", "Mmap", "Munmap", "DebugPrint", "Smp",
-    "SmpUserLocal", "GetRandom", "NetPublishAsync",
+    "SmpUserLocal", "GetRandom", "NetPublishAsync", "VcpuRun", "VmTimer",
 }
 
 

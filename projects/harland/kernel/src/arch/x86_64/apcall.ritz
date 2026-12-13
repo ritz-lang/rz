@@ -37,6 +37,10 @@ const AP_CALL_TLB_MAP_B: u32 = 3    # map VA -> B, read
 const AP_CALL_TLB_KREAD: u32 = 4    # read the kernel-half test VA
 const AP_CALL_TLB_DROP: u32 = 5     # load the kernel's PML4 again
 const AP_CALL_TLB_RELOAD: u32 = 6   # load the test PML4 again, read the VA
+# The VM SMP boot test's vCPU on the AP (vm/smp.ritz), while the BSP runs its own.
+pub const AP_CALL_VM_SMP: u32 = 7
+
+extern fn vm_smp_ap_run() -> i32
 
 # How long the BSP waits for an AP to finish one call, and for one AP's pings.
 const AP_CALL_TIMEOUT_US: u64 = 10000000   # 10 s
@@ -66,6 +70,8 @@ pub fn ap_call_run(kind: u32) -> i32
         status = nvme_ap_probe()
     else if kind >= AP_CALL_TLB_LOAD_A and kind <= AP_CALL_TLB_RELOAD
         status = tlb_test_step(kind)
+    else if kind == AP_CALL_VM_SMP
+        status = vm_smp_ap_run()
     if not was_on
         disable_interrupts()
     status
@@ -86,30 +92,49 @@ fn ap_wait_reply(from: i32, kind: u32, tag: u64, deadline: u64) -> Option<MboxMs
             None => cpu_pause()
     None
 
-# Send call `kind` to CPU `cpu` and wait for its CALL_DONE: the callee's
-# status, or None when it did not answer.
-fn ap_call_status(cpu: i32, kind: u32) -> Option<i64>
+# The call in flight on one AP, from ap_call_post to ap_call_wait.
+pub struct ApCall
+    cpu: i32
+    id: u64
+
+# Send call `kind` to CPU `cpu` and return at once. The BSP may work while
+# the AP runs it, touching no row the callee uses; ap_call_wait takes the
+# reply. Still one call in flight.
+pub fn ap_call_post(cpu: i32, kind: u32) -> ApCall
     ap_call_id = ap_call_id + 1
     var call: MboxMsg = mbox_msg(MBOX_CALL)
     call.arg[0] = ap_call_id
     call.arg[1] = kind as u64
     mbox_post(cpu, call)
-    match ap_wait_reply(cpu, MBOX_CALL_DONE, ap_call_id, deadline_after_us(AP_CALL_TIMEOUT_US))
+    ApCall { cpu: cpu, id: ap_call_id }
+
+# The CALL_DONE of `call`: the callee's status, or None when it did not answer.
+fn ap_call_reply(call: ApCall) -> Option<i64>
+    match ap_wait_reply(call.cpu, MBOX_CALL_DONE, call.id, deadline_after_us(AP_CALL_TIMEOUT_US))
         Some(done) => Some(done.arg[1] as i64)
         None =>
             klog("[apcall] AP ")
-            klog_dec(cpu_apic_ids[cpu] as i64)
+            klog_dec(cpu_apic_ids[call.cpu] as i64)
             klog(" did not answer\n")
             None
 
-# Send call `kind` to CPU `cpu` and wait for its CALL_DONE.
-fn ap_call_one(cpu: i32, kind: u32) -> Result<(), ApCallError>
-    match ap_call_status(cpu, kind)
+# Wait for `call`'s CALL_DONE. Failed when the callee returned non-zero.
+pub fn ap_call_wait(call: ApCall) -> Result<(), ApCallError>
+    match ap_call_reply(call)
         Some(status) =>
             if status != 0
                 return Err(ApCallError.Failed)
             Ok(())
         None => Err(ApCallError.NoAnswer)
+
+# Send call `kind` to CPU `cpu` and wait for its CALL_DONE: the callee's
+# status, or None when it did not answer.
+fn ap_call_status(cpu: i32, kind: u32) -> Option<i64>
+    ap_call_reply(ap_call_post(cpu, kind))
+
+# Send call `kind` to CPU `cpu` and wait for its CALL_DONE.
+fn ap_call_one(cpu: i32, kind: u32) -> Result<(), ApCallError>
+    ap_call_wait(ap_call_post(cpu, kind))
 
 # The started CPUs other than this one, by cpu_map index.
 fn is_other_ap(i: i32) -> bool
