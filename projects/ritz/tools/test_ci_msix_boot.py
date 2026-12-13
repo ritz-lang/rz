@@ -67,11 +67,18 @@ ALL_BOOTS = "pc vtd vtd-shell e1000e e1000e-shell e1000e-msi e1000e-msi-shell"
 # The same stubs as test_ci_harland_boot.py (kept local: tools/ test modules
 # don't import each other). The QEMU stub writes $FAKE_SERIAL to the
 # `-serial file:PATH` it was given and idles until killed; every argv goes
-# to $STUB_LOG. The translating boot (an intel-iommu on the command line,
-# gets $FAKE_SERIAL_VTD instead: since the cutover
+# to $STUB_LOG, and its boot volume's harland/cmdline ("(none)" without one)
+# to $STUB_LOG.cmdline, a line a boot. The translating boot (an intel-iommu
+# on the command line, gets $FAKE_SERIAL_VTD instead: since the cutover
 # its NIC has another owner, so its log is its own.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
+for a in "$@"; do
+    case "$a" in *fat:rw:*)
+        cat "${a#*fat:rw:}/harland/cmdline" 2>/dev/null >> "$STUB_LOG.cmdline" \
+            || echo "(none)" >> "$STUB_LOG.cmdline" ;;
+    esac
+done
 # The vtd-shell boot (AGAST #4752): shell_session.py puts the serial port
 # on its unix socket, and NET_GUEST plays rzsh there.
 # The e1000e boots (AGAST #4893) have their own log and banner.
@@ -241,9 +248,11 @@ QEMU_IMG_STUB = """#!/usr/bin/env bash
 for a in "$@"; do last="$a"; done
 : > "$last"
 """
-MKINITRAMFS_STUB = """import sys
+# The mkinitramfs stand-in also keeps its arguments, in $HOME/mkinitramfs.argv.
+MKINITRAMFS_STUB = """import os, sys
 out = sys.argv[sys.argv.index("--output") + 1]
 open(out, "wb").close()
+open(os.path.join(os.environ["HOME"], "mkinitramfs.argv"), "a").write(" ".join(sys.argv[1:]) + "\\n")
 """
 SUITE_PASSED = r"[test] hello ... PASS (exit=0)\n  Results: 10 passed, 0 failed\n  ALL TESTS PASSED\n"
 
@@ -1755,7 +1764,7 @@ def test_the_boot_images_carry_the_driver():
 
 
 @pytest.mark.integration
-def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
+def test_vtd_shell_boots_init_in_shell_mode_with_a_udp_hostfwd(tree):
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (
@@ -1774,6 +1783,14 @@ def test_vtd_shell_boots_init_interactive_with_a_udp_hostfwd(tree):
     # below the ephemeral range, so no bind(0), this session's
     # HostUdp or another's, can be handed the hostfwd's port.
     assert int(port) < _ephemeral_low(), port
+    # Every boot runs the default /bin/init; the shell boots' command line
+    # puts it in shell mode, and the others have none (the Tier-1 suite).
+    cmdlines = (tree["tmp"] / "stub.log.cmdline").read_text().splitlines()
+    shell_boots = {"vtd-shell", "e1000e-shell", "e1000e-msi-shell"}
+    assert cmdlines == [
+        "-- mode=shell" if b in shell_boots else "(none)" for b in ALL_BOOTS.split()
+    ]
+    assert "--init" not in (tree["tmp"] / "mkinitramfs.argv").read_text()
 
 
 def _ephemeral_low() -> int:
@@ -2199,7 +2216,6 @@ def _plant_image(root: Path) -> None:
         "BOOTX64.EFI",
         "HWINV.EFI",
         "initramfs/init.elf",
-        "initramfs/init_interactive.elf",
         "initramfs/rzsh.elf",
         "initramfs/ritz1_bootstrap.elf",
         "initramfs/ritz-lsp.elf",

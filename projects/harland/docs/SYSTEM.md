@@ -222,7 +222,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to
   the display server
-  ([`../../indium/user/init_modes.ritz`](../../indium/user/init_modes.ritz)).
+  ([`../../indium/src/init_modes.ritz`](../../indium/src/init_modes.ritz)).
 - **Device capabilities** (IRQ, MMIO, BLOCK) and SHM/CLOCK objects are made
   only by the kernel. Device capabilities cannot be passed on. That is how
   `/bin/netd` alone owns the NIC.
@@ -436,8 +436,8 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 For QEMU it is a directory per mode; for EC2 it is a GPT disk
 ([`../../indium/tools/mkec2disk.py`](../../indium/tools/mkec2disk.py)).
 
-**Init** ([`../../indium/user/init.ritz`](../../indium/user/init.ritz),
-[`boot_mode.ritz`](../../indium/user/boot_mode.ritz)) reads its words after
+**Init** ([`../../indium/src/init.ritz`](../../indium/src/init.ritz),
+[`boot_mode.ritz`](../../indium/src/boot_mode.ritz)) reads its words after
 `--` and becomes one of these:
 
 | Words | What runs |

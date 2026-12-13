@@ -195,8 +195,9 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
         extra_files: Dict of {path: content} for additional files
         init: Name of the ELF (bin_dir/NAME.elf, else test_dir/NAME.elf) to
               install as /bin/init in place of init.elf, e.g.
-              "init_interactive" for `make shell` (AGAST #4252) or
-              ritz_check for its boot; None: init.elf, the Tier-1 suite.
+              "ritz_check", a /test fixture, as the boot's one program;
+              None: init.elf, which picks its mode from the boot command
+              line.
         test_dir: Directory containing the test fixtures (/test, AGAST
                   #5092). None or a missing directory: no /test entries.
         files: `SRC:DEST` host files to add at image path DEST.
@@ -408,8 +409,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True,
                         help="Output file (.tar or .qcow2)")
     parser.add_argument("--init", metavar="NAME",
-                        help="install BIN_DIR/NAME.elf as /bin/init "
-                             "(e.g. init_interactive: boot to rzsh)")
+                        help="install BIN_DIR/NAME.elf (else TEST_DIR/NAME.elf) "
+                             "as /bin/init (e.g. ritz_check: a /test fixture "
+                             "as the boot's one program)")
     parser.add_argument("--file", action="append", default=[], metavar="SRC:DEST",
                         help="add one host file at image path DEST (repeatable)")
     parser.add_argument("--dir", action="append", default=[], metavar="SRC:DEST",

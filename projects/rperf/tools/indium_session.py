@@ -217,7 +217,7 @@ def main(argv: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 qrc = None
             rc |= _ok(_in_order(tail, EXIT_MARKERS) and qrc == 0,
-                      "`exit`: rzsh returns to init_interactive and the VM powers off",
+                      "`exit`: rzsh returns to init (mode=shell) and the VM powers off",
                       tail)
             return rc
     finally:

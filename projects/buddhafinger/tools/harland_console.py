@@ -7,7 +7,7 @@ One boot per call; tools/test_harland_console.sh boots the sessions below in
 order, the storage disk (the second virtio-blk, /var's goliath image) kept
 across them, so each later boot is a reboot of the one before. It listens on
 a unix socket, starts QEMU with COM1 on it, waits for `rzsh> `, plays
-SESSION and ends with `exit` (rzsh, init_interactive, then the ACPI power-off,
+SESSION and ends with `exit` (rzsh, init's shell mode, then the ACPI power-off,
 which also saves a deferred /var save). Each check prints one `PASS: ...` or
 `FAIL: ...` line; the exit status is 0 when all passed, 1 otherwise, 3 when
 QEMU could not be started.

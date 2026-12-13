@@ -412,6 +412,27 @@ def test_mkec2disk_can_ask_for_the_peer_ping_window(tmp_path):
     assert files["harland/net-responder"] == b""
 
 
+def test_mkec2disk_writes_the_boot_command_line(tmp_path):
+    """--cmdline TEXT is the ESP's harland/cmdline, one line; without it the
+    disk has none."""
+    sys.path.insert(0, str(INDIUM.parent / "harland" / "inventory"))
+    import esp_image
+    import mkec2disk
+
+    efi, kernel, initrd = (tmp_path / n for n in ("BOOTX64.EFI", "kernel.elf", "initramfs.tar"))
+    efi.write_bytes(b"MZ")
+    kernel.write_bytes(b"\x7fELF")
+    initrd.write_bytes(b"t")
+    out = tmp_path / "ec2-boot.img"
+    assert mkec2disk.main([str(out), str(efi), str(kernel), str(initrd), "--size-mib", "64",
+                           "--cmdline", "-- mode=shell"]) == 0
+    files = {k.lower(): v for k, v in esp_image.read_files(out).items()}
+    assert files["harland/cmdline"] == b"-- mode=shell\n"
+    mkec2disk.build(out, efi, kernel, initrd, size_mib=64)
+    files = {k.lower(): v for k, v in esp_image.read_files(out).items()}
+    assert "harland/cmdline" not in files
+
+
 @pytest.mark.integration
 def test_apply_asks_for_the_ping_peer_by_default(env):
     # Without --no-build: the dry run prints the make command it would run.

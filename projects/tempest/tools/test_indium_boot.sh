@@ -60,7 +60,7 @@ os_out_build
 # --all` (or `./rz build dns`), not by this script.
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
 PAGE_SERVER="$TEMPEST_DIR/test/page_server.py"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/resolvd.elf" \
          "$INITRAMFS_BIN/confine.elf" "$INITRAMFS_BIN/tempest-dump.elf" \
          "$FIXTURE" "$PAGE_SERVER"; do
@@ -99,11 +99,12 @@ TOML
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --init init_interactive --file "$WORK/resolve.toml:/etc/resolve.toml" \
+    --file "$WORK/resolve.toml:/etc/resolve.toml" \
     --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
 
 vars=()
 if [ -n "$OVMF_VARS" ]; then

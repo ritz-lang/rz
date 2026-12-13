@@ -64,7 +64,7 @@ FAKELAN="$PROJECTS_DIR/fakelan/build/debug/fakelan"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$PROJECTS_DIR/.." && ./rz build fakelan >/dev/null) || { echo "FAIL: fakelan did not build"; exit 1; }
 fi
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/resolve.elf" \
          "$INITRAMFS_BIN/resolvctl.elf" "$INITRAMFS_BIN/confine.elf" \
          "$INITRAMFS_BIN/ping.elf" "$INITRAMFS_BIN/rzsh.elf" "$FAKELAN"; do
@@ -128,11 +128,12 @@ TOML
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --init init_interactive --file "$WORK/resolve.toml:/etc/resolve.toml" \
+    --file "$WORK/resolve.toml:/etc/resolve.toml" \
     --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
 
 # Boot once on `nic` against a fresh fakelan, so each boot starts from the
 # first lease. Returns 0 when every check passed.

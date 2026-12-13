@@ -64,13 +64,21 @@ IRQ_DEST_SCRIPT = "projects/harland/tools/test_irq_dest_boot.sh"
 
 # The QEMU stub answers `-device help` with $FAKE_DEVICES (qemu-xhci unless
 # the test says otherwise), writes $FAKE_SERIAL to the `-serial file:PATH`
-# it was given, then idles until killed. Every boot argv goes to $STUB_LOG.
+# it was given, then idles until killed. Every boot argv goes to $STUB_LOG,
+# and the boot volume's harland/cmdline ("(none)" without one) to
+# $STUB_LOG.cmdline.
 QEMU_STUB = r"""#!/usr/bin/env bash
 if [ "${1:-}" = "-device" ] && [ "${2:-}" = "help" ]; then
     printf '%b' "${FAKE_DEVICES-name \"qemu-xhci\", bus PCI\n}"
     exit 0
 fi
 echo "$@" >> "$STUB_LOG"
+for a in "$@"; do
+    case "$a" in *fat:rw:*)
+        cat "${a#*fat:rw:}/harland/cmdline" 2>/dev/null >> "$STUB_LOG.cmdline" \
+            || echo "(none)" >> "$STUB_LOG.cmdline" ;;
+    esac
+done
 prev=""
 for a in "$@"; do
     if [ "$prev" = "-serial" ]; then printf '%b' "$FAKE_SERIAL" > "${a#file:}"; fi
@@ -78,9 +86,11 @@ for a in "$@"; do
 done
 sleep 30
 """
-MKINITRAMFS_STUB = """import sys
+# The mkinitramfs stand-in also keeps its arguments, in $HOME/mkinitramfs.argv.
+MKINITRAMFS_STUB = """import os, sys
 out = sys.argv[sys.argv.index("--output") + 1]
 open(out, "wb").write(bytes(512))
+open(os.path.join(os.environ["HOME"], "mkinitramfs.argv"), "a").write(" ".join(sys.argv[1:]) + "\\n")
 """
 
 # The xHCI and USB lines of a real boot (2026-11-27, QEMU 10.2), in order.
@@ -439,12 +449,14 @@ def test_no_tier1_verdict_fails(tree):
     assert "did not report ALL TESTS PASSED" in r.stdout
 
 
-# fbcon_screen.py's stand-in: its argv, one per line, then the exit code
-# the test asks for.
+# fbcon_screen.py's stand-in: its argv, one per line, the boot volume's
+# harland/ listing and command line, then the exit code the test asks for.
 FBCON_STUB = """import os, sys
 open(os.environ["FBCON_ARGV"], "w").write("\\n".join(sys.argv[1:]))
 esp = [a.split("fat:rw:", 1)[1] for a in sys.argv if "fat:rw:" in a][0]
 open(os.environ["FBCON_ARGV"] + ".esp", "w").write("\\n".join(sorted(os.listdir(os.path.join(esp, "harland")))))
+cmdline = os.path.join(esp, "harland", "cmdline")
+open(os.environ["FBCON_ARGV"] + ".cmdline", "w").write(open(cmdline).read() if os.path.exists(cmdline) else "(none)")
 sys.exit(int(os.environ.get("FBCON_RC", "0")))
 """
 
@@ -521,6 +533,26 @@ def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
 
 
 @pytest.mark.integration
+def test_each_boot_volume_says_its_mode_and_the_keyboard_boot_no_fallback(tree):
+    """Every keyboard boot types into rzsh: the default /bin/init, told
+    `mode=shell` by the boot volume's command line. The plain keyboard boot
+    sets no fallback option. The enumeration boot has no command line: no
+    mode word is init's Tier-1 suite."""
+    for mode in ("keyboard", "keyboard-msi", "keyboard-poll", "keyboard-hub"):
+        r, _ = _keyboard_run(tree, mode=mode)
+        assert r.returncode == 0, mode + r.stdout + r.stderr
+        assert (tree["tmp"] / "fbcon.argv.cmdline").read_text() == "-- mode=shell\n", mode
+        assert "--init" not in (tree["tmp"] / "mkinitramfs.argv").read_text(), mode
+        if mode == "keyboard":
+            esp = (tree["tmp"] / "fbcon.argv.esp").read_text().split("\n")
+            assert "usb-no-msix" not in esp and "usb-poll" not in esp
+    r = _run(tree, log(PASSED_LINES))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (tree["tmp"] / "stub.log.cmdline").read_text() == "(none)\n"
+    assert "--init" not in (tree["tmp"] / "mkinitramfs.argv").read_text()
+
+
+@pytest.mark.integration
 def test_keyboard_boot_failure_fails(tree):
     r, _ = _keyboard_run(tree, rc=1)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -590,14 +622,6 @@ def test_fallback_boot_sets_its_option_and_types_on_it(tree, mode):
     opt = ",msi=on" if mode == "keyboard-msi" else ""
     assert qemu.count(f"qemu-xhci,id=xhci0{opt}") == 1
     assert qemu.count(f"qemu-xhci,id=xhci1{opt}") == 1
-
-
-@pytest.mark.integration
-def test_keyboard_boot_sets_no_fallback_option(tree):
-    r, _ = _keyboard_run(tree)
-    assert r.returncode == 0, r.stdout + r.stderr
-    esp = (tree["tmp"] / "fbcon.argv.esp").read_text().split("\n")
-    assert "usb-no-msix" not in esp and "usb-poll" not in esp
 
 
 @pytest.mark.integration
@@ -685,7 +709,7 @@ def _plant_image(root: Path) -> None:
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
-                "initramfs/init.elf", "initramfs/init_interactive.elf",
+                "initramfs/init.elf",
                 "initramfs/rzsh.elf", "initramfs/ritz1_bootstrap.elf",
                 "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
         p = out / rel
