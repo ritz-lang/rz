@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot Harland in mode=services: init starts svcd, the service supervisor
 # (docs/SUPERVISOR.md), which reads the manifests in /etc/services
-# (projects/indium/test/fixtures/services) and starts each service in a job
+# (projects/harland/svc/test/fixtures/services) and starts each service in a job
 # of its own with exactly the capabilities its manifest lists.
 #
 # The supervised service is /test/svc_probe, whose manifest grants the
@@ -31,7 +31,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
-MANIFESTS="$PROJECTS_DIR/indium/test/fixtures/services"
+MANIFESTS="$HARLAND_DIR/svc/test/fixtures/services"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }

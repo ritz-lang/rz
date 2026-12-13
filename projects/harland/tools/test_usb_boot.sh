@@ -37,7 +37,8 @@
 # the PS/2 controller off and `-serial none`, so the USB keyboard is the
 # only way in and the framebuffer the only way out. There are two
 # controllers and the keyboard is on the second (chungus's
-# keyboard can be on any of its three). init_interactive runs rzsh;
+# keyboard can be on any of its three). The boot volume's command line,
+# `-- mode=shell`, has init run rzsh;
 # tools/fbcon_screen.py reads the screen over QMP and types with send-key
 # once each step's text is on screen. Passes only if:
 #   - the keyboard is driven on the second controller (SET_PROTOCOL,
@@ -142,9 +143,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-INIT=init
-[ "$KBD" = 1 ] && INIT=init_interactive
-need_built=("$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$INIT.elf")
+need_built=("$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf")
 [ "$KBD" = 1 ] && need_built+=("$INITRAMFS_BIN/rzsh.elf")
 for f in "${need_built[@]}"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -155,12 +154,13 @@ trap '[ -n "${KEEP_WORK:-}" ] && { cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; c
 mkdir -p "$WORK/bin"
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
-init_arg=()
-[ "$KBD" = 1 ] && init_arg=(--init "$INIT")
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" "${init_arg[@]}" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+# The keyboard boots type into rzsh: init's shell mode. The enumeration
+# boot has no command line, so init runs its Tier-1 suite.
+[ "$KBD" = 1 ] && printf '%s\n' "-- mode=shell" > "$ESP/harland/cmdline"
 # The enumerate boot fails its second controller once.
 [ "$MODE" = enumerate ] && : > "$ESP/harland/fault-usb"
 # The fallback boots: plain MSI, or the BSP tick's poll.

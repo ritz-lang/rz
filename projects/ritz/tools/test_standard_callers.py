@@ -80,8 +80,8 @@ PINS = {
     "http": 0,
     # indium: Harland user programs call the raw boundary where no portable
     # API exists. A process start does not: ritzlib.command's StrView API
-    # (command + Child.wait) is the Harland spawn, so
-    # user/init_prism.ritz starts Prism through it and adds no sys_spawn /
+    # (command + Child.wait) is the Harland spawn, so init's Prism mode
+    # (src/init_modes.ritz) starts Prism through it and adds no sys_spawn /
     # sys_wait.
     "indium": 43,
     "larb": 0,

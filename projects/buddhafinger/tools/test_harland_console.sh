@@ -5,8 +5,8 @@
 #
 # The image is the packaged Indium image (AGAST #4834): every Harland
 # [[bin]] of the workspace, built and staged by indium/tools/indium_build.py
-# as indium's Makefile stages them, with init_interactive as /bin/init (the
-# interactive shell's, tools/test_shell_boot.sh in harland). Buddhafinger's
+# as indium's Makefile stages them, with init in its shell mode (`-- mode=shell`
+# in harland/cmdline, as tools/test_shell_boot.sh in harland). Buddhafinger's
 # ritz.toml pins it to ritz1 (`[indium] compiler`, AGAST #5039), and its
 # Harland ELFs are /bin/buddhafinger and /bin/bf-save-contract
 # (the save contract, platform/save_contract.ritz). tools/harland_console.py plays
@@ -100,7 +100,7 @@ WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 EDITOR_ELF="$INITRAMFS_BIN/buddhafinger.elf"
 CONTRACT_ELF="$INITRAMFS_BIN/bf-save-contract.elf"
-for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init_interactive.elf"; do
+for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init.elf"; do
     [ -f "$f" ] || { echo "FAIL: not in the packaged image: /bin/$(basename "$f" .elf)"; exit 1; }
 done
 # ritz0 can't build the editor (#4813): the stager hands it to ritz1
@@ -131,7 +131,7 @@ for f in "$INITRAMFS_BIN"/*.elf "$INITRAMFS_TEST"/*.elf; do
 done
 [ "$vex" -eq 0 ] || exit 1
 echo "packaged: no /bin or /test ELF has an AVX instruction"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init init_interactive \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 qemu-img create -q -f qcow2 "$WORK/storage.qcow2" 64M || { echo "FAIL: qemu-img create failed"; exit 1; }
 
@@ -141,6 +141,7 @@ esp() {
     mkdir -p "$dir/EFI/BOOT" "$dir/harland"
     cp "$LOADER_EFI" "$dir/EFI/BOOT/BOOTX64.EFI"
     cp "$KERNEL_ELF" "$dir/harland/kernel.elf"
+    printf '%s\n' "-- mode=shell" > "$dir/harland/cmdline"
     [ -n "$1" ] && : > "$dir/harland/$1"
     echo "$dir"
 }

@@ -15,6 +15,8 @@
 # ACCEL=kvm|tcg   the accelerator (default: KVM where it works, else TCG;
 #                 tools/accel.sh)
 # KEEP_WORK=DIR   copy serial.log into DIR
+# SHELL_CMDLINE=S the boot command line (default `-- mode=shell`, as
+#                 tools/test_shell_boot.sh)
 # OVMF_CODE=F     OVMF firmware (default: the usual paths)
 #
 # Exit: 0 pass, 1 a check failed, 3 a required tool or the build is missing.
@@ -31,7 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-SHELL_INIT="${SHELL_INIT:-init_interactive}"
+SHELL_CMDLINE="${SHELL_CMDLINE:--- mode=shell}"
 KEYS="${PS2_KEYS:-psok}"
 
 EXIT_SETUP=3
@@ -54,7 +56,7 @@ fi
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rzsh.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -62,10 +64,11 @@ done
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "$SHELL_CMDLINE" > "$WORK/esp/harland/cmdline"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do

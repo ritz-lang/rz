@@ -4,7 +4,8 @@
 # (tools/splash_screen.py). Two boots, under OVMF with std VGA:
 #
 #   splash   the ESP holds a test splash in every SPLASH_FILES size
-#            (boot_abi/src/splash.ritz) and `quiet` in harland/cmdline.
+#            (boot_abi/src/splash.ritz) and `quiet -- mode=shell` in
+#            harland/cmdline (the kernel's word before `--`, init's after).
 #            A screendump taken before the kernel logs that it is starting
 #            init must show the splash, centred and letterboxed, exactly; so
 #            must one taken after rzsh's prompt is on COM1, and every one in
@@ -27,7 +28,6 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
-SHELL_INIT=init_interactive
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -51,7 +51,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rzsh.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -62,12 +62,12 @@ mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 # No /test fixtures: init's shell mode starts /test/hello_gfx when it is there,
 # and a program that maps the frame owns its pixels; the console is the one
 # that must keep its hands off the splash.
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init "$SHELL_INIT" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 python3 "$SCRIPT_DIR/splash_screen.py" pattern "$WORK/esp/harland" || { echo "FAIL: writing the test splash"; exit 1; }
-printf '%s\n' "quiet" > "$WORK/esp/harland/cmdline"
+printf '%s\n' "quiet -- mode=shell" > "$WORK/esp/harland/cmdline"
 
 # QEMU for one boot in $1, COM1 to its serial.log; the watcher's own
 # arguments come first.

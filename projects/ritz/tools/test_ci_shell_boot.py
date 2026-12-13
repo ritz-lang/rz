@@ -60,7 +60,7 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # With RZSH_DEBUG_TTY_WINDOW=1 set, an external command first prints
 # "rzsh: tty window" and waits in a cooked read: Ctrl-C there is echoed and
 # dropped, Enter runs the command. $FAKE_WINDOW_KILLS=1 is the bug: that
-# Ctrl-C kills rzsh, and init_interactive and the kernel shut down.
+# Ctrl-C kills rzsh, and init's shell mode and the kernel shut down.
 QEMU_STUB = r"""#!/usr/bin/env python3
 import json, os, socket, sys, time
 open(os.environ["STUB_LOG"], "a").write(" ".join(sys.argv[1:]) + "\n")
@@ -568,7 +568,7 @@ def test_exit_without_a_power_off_fails(tree):
 
 
 @pytest.mark.integration
-def test_exit_that_skips_init_interactive_fails(tree):
+def test_exit_that_skips_init_shell_mode_fails(tree):
     """rzsh's exit must return to its parent (#1882), not end init itself."""
     r = _run(tree, env_extra={"FAKE_EXIT": EXIT_AS_INIT})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -577,7 +577,7 @@ def test_exit_that_skips_init_interactive_fails(tree):
 
 @pytest.mark.integration
 def test_init_exit_before_shell_exited_fails(tree):
-    """The order matters: init_interactive reports the shell, then init exits."""
+    """The order matters: init's shell mode reports the shell, then init exits."""
     r = _run(tree, env_extra={"FAKE_EXIT": "Goodbye!\r\n[exit] init exited with code 0, "
                               "powering off\r\n" + KEYS_WIPED + "[init] Shell exited\r\n"})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -709,21 +709,21 @@ def _mkinitramfs(tmp_path, *extra) -> subprocess.CompletedProcess:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     (bin_dir / "init.elf").write_bytes(b"TIER1")
-    (bin_dir / "init_interactive.elf").write_bytes(b"SHELL")
+    (bin_dir / "ritz_check.elf").write_bytes(b"CHECK")
     return subprocess.run([sys.executable, str(REPO / "projects/harland/tools/mkinitramfs.py"),
                            "--bin-dir", str(bin_dir), "--output", str(tmp_path / "i.tar"), *extra],
                           capture_output=True, text=True, timeout=60)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("extra, want", [((), b"TIER1"), (("--init", "init_interactive"), b"SHELL")])
+@pytest.mark.parametrize("extra, want", [((), b"TIER1"), (("--init", "ritz_check"), b"CHECK")])
 def test_mkinitramfs_init_picks_bin_init(tmp_path, extra, want):
     import tarfile
     r = _mkinitramfs(tmp_path, *extra)
     assert r.returncode == 0, r.stdout + r.stderr
     with tarfile.open(tmp_path / "i.tar") as t:
         assert t.extractfile("./bin/init").read() == want
-        assert t.extractfile("./bin/init_interactive").read() == b"SHELL"
+        assert t.extractfile("./bin/ritz_check").read() == b"CHECK"
         assert b"Welcome to Harland!" in t.extractfile("./etc/motd").read()
 
 
@@ -782,9 +782,9 @@ def _plant_image(root: Path) -> None:
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
-                "initramfs/init.elf", "initramfs/init_interactive.elf",
-                "initramfs/rzsh.elf", "initramfs/rz.elf", "initramfs/ritz1_bootstrap.elf",
-                "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
+                "initramfs/init.elf", "initramfs/rzsh.elf", "initramfs/rz.elf",
+                "initramfs/ritz1_bootstrap.elf", "initramfs/ritz-lsp.elf",
+                "initramfs/ritz_check.elf"):
         p = out / rel
         p.write_bytes(b"\x7fELF")
         files[rel] = hashlib.sha256(b"\x7fELF").hexdigest()

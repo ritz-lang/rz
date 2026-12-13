@@ -90,7 +90,7 @@ BOOT_CONSUMERS = tuple(
 
 # Where the guest's programs name an image path, as `"/bin/NAME"`.
 GUEST_SOURCES = (
-    *sorted((INDIUM / "user").glob("*.ritz")),
+    *sorted((INDIUM / "src").glob("*.ritz")),
     HARLAND_TOOLS / "shell_session.py",
     INDIUM_TOOLS / "devbox_smoke.sh",
 )
@@ -314,14 +314,26 @@ def test_the_toolchain_and_cli_ship_under_their_guest_names(plan):
         PROJECTS / "ritz-lsp" / "src" / "diagnostics.ritz").read_text()
 
 
-def test_echo_and_ps_are_coreutils_only(plan):
-    """/bin/echo and /bin/ps have one source each: coreutils builds them and
-    indium builds neither (AGAST #5522)."""
+def test_indium_declares_one_binary_and_each_moved_program_ships_from_its_owner(plan):
+    """Indium is a distribution: its package is init and nothing else. Each
+    mode is a boot word, not a second init; /bin/echo and /bin/ps come from
+    coreutils alone, and the supervisor and its boot tests' checks from
+    harland's svc package, at their old image paths."""
+    assert _harland_bins(INDIUM / "ritz.toml") == ["init"]
+    assert not (INDIUM / "user").exists()
     paths = plan.by_path()
-    for name in ("echo", "ps"):
-        assert (paths[f"/bin/{name}"].package, paths[f"/bin/{name}"].bin) == (
-            "coreutils", name)
-        assert not (INDIUM / "user" / f"{name}.ritz").exists(), name
+    want = {
+        "/bin/init": ("indium", "init"),
+        "/bin/echo": ("coreutils", "echo"),
+        "/bin/ps": ("coreutils", "ps"),
+        "/bin/svcd": ("harland/svc", "svcd"),
+        "/test/svc_probe": ("harland/svc", "svc_probe"),
+        "/test/netd_check": ("harland/svc", "netd_check"),
+    }
+    got = {p: (paths[p].package, paths[p].bin) for p in want if p in paths}
+    assert got == want
+    for gone in ("/bin/init_interactive", "/bin/init_prism"):
+        assert gone not in paths, gone
 
 
 def test_buddhafinger_and_deckard_are_pinned_to_ritz1(plan):

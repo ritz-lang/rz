@@ -450,7 +450,7 @@ def test_no_second_kernel_syscall_table():
 # --- indium user programs speak the same ABI ----------------------
 
 # Indium's own programs, and harland's Tier-1 fixtures.
-USER_DIRS = (RITZ_ROOT.parent / "indium" / "user", RITZ_ROOT.parent / "harland" / "tier1" / "src")
+USER_DIRS = (RITZ_ROOT.parent / "indium" / "src", RITZ_ROOT.parent / "harland" / "tier1" / "src")
 TIER1 = RITZ_ROOT.parent / "harland" / "tier1"
 
 

@@ -22,7 +22,7 @@ deleted rather than wired: preemption needs the calibrated timer of #1883 /
 proc/table.ritz is pure Ritz (only syscall/errno.ritz and proc/runclock.ritz),
 so the behaviour test
 compiles it into a host program and walks init -> rzsh -> script -> command.
-The boot-level check is init's "nested spawn" Tier-1 test (indium/user/
+The boot-level check is init's "nested spawn" Tier-1 test (indium/src/
 init.ritz), run by projects/harland/tools/test_tier1_boot.sh.
 """
 
@@ -61,7 +61,7 @@ RITZ_ROOT = RITZ0_DIR.parent
 PROJECTS = RITZ_ROOT.parent
 HARLAND = PROJECTS / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
-INIT = PROJECTS / "indium" / "user" / "init.ritz"
+INIT = PROJECTS / "indium" / "src" / "init.ritz"
 
 MODULES = ["syscall/errno.ritz", "proc/runclock.ritz", "proc/table.ritz"]
 

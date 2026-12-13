@@ -782,7 +782,8 @@ the plan's names with the names staged before the change.
 
 | Today in `projects/indium/user` | What it is | Goes to |
 |---|---|---|
-| `init_interactive`, `init_prism` | the distribution's inits | one `init` in `projects/indium/src/` with both behaviours as modes (section 7) |
+| `init_interactive`, `init_prism` | the distribution's inits | one `init` in `projects/indium/src/` with both behaviours as modes (section 7); the boot scripts write `-- mode=shell` to the boot volume's `harland/cmdline` instead of installing another init (done) |
+| `svcd`, `svc_probe`, with `svc_manifest`, `svc_restart` | the service supervisor (harland `docs/SUPERVISOR.md`), the service its boot test supervises, and their host tests and manifests | new package `projects/harland/svc`, beside the supervisor's design; init imports `svc.svc_restart` for its own restarts; `/bin/svcd` and `/test/svc_probe` unchanged (done) |
 | `init` (Tier-1 runner), the `/test` fixtures (`hello`, `exitcode`, `seq10`, `spin`, `fd_*`, `mmap_*`, `cap_*`, `pipe_test`, `pty_test`, `tcp_test`, `tcp_serve_test`, `sys_test`, `writefile`, ...), `minimal_syscall`, `portable_getpid` | the kernel's acceptance suite | new package `projects/harland/tier1`, `[indium] dir = "/test"`; the runner becomes `/test/tier1` |
 | `ritz_check`, `src_check`, `paste_check`, `toolchain_check` | inits and fixtures of harland's boot scripts | `projects/harland/tier1`. `toolchain_check` moves from `/bin` to `/test` |
 | `prof`, `prof_target` | the in-OS profiler's runner and the hot spot its boot test profiles | new package `projects/harland/proftools`, beside `prof_abi`; `prof_target` keeps `/test/prof_target` by its install line (done) |
@@ -801,17 +802,15 @@ the plan's names with the names staged before the change.
 After the moves `projects/indium` holds its init, the image definition,
 `tools/`, `docs/`, `iac/` and its tests.
 
-What stays in `projects/indium/user`, and why:
+What `projects/indium/src` holds, and why (the move is done:
+`projects/indium/ritz.toml` declares one binary, `init`):
 
-| File | Why it stays |
+| File | Why it is init's |
 |---|---|
-| `init_interactive.ritz`, `init_prism.ritz` | the distribution's inits; section 7 folds them into one `init` in `projects/indium/src/` |
-| `init_modes.ritz`, `boot_mode.ritz` | the inits' shared plumbing: the boot mode read from the command line, and what each mode starts. They go with the inits to `projects/indium/src/` |
-| `test/test_boot_mode.ritz` | the host test of `boot_mode` |
-
-The Tier-1 runner, `init.ritz`, imports `init_modes` and `boot_mode` too, so
-its move to `projects/harland/tier1` (#5680) puts them where both packages
-can import them.
+| `init.ritz` | PID 1: reads its mode and runs the Tier-1 suite when there is none |
+| `boot_mode.ritz` | the mode, read from the command line's words after `--` (section 7.4); `test/test_boot_mode.ritz` is its host test |
+| `init_modes.ritz`, `init_split.ritz`, `init_login.ritz` | what each mode starts: rzsh, the Prism sessions, prismd, svcd, the console login |
+| `input_check.ritz` | the suite's read of the queued input events, which needs init's bootstrap INPUT capability: no other program holds it |
 
 A follow-on that shortens "adding an app" further: a Harland `[[bin]]` is
 about 12 lines because each restates the triple, `freestanding`,
@@ -966,7 +965,8 @@ the image.
   selected at boot already (`boot-test`, the fault-injection flags;
   `projects/harland/boot_abi/src/handoff.ritz:30-110`).
 - **One `/bin/init`**, indium's. It reads its arguments and becomes what
-  `init_interactive`, `init_prism` or a `--init <program>` image is today.
+  `init_interactive`, `init_prism` or a `--init <program>` image was before
+  section 7.4.
 - A boot that needs different *content* (a broken file, another zoneinfo
   tree) appends a small overlay segment to the shared tar instead of
   packing a new one.
@@ -1056,10 +1056,9 @@ Init arguments (after `--`), read by indium's `init`:
 
 A word init does not read, an unknown mode or suite, or `run=` or `client=` with no
 path is printed (`[init] boot cmdline: WORD: REASON`) and init exits 1,
-which powers off: a typo never boots the wrong mode. `init_interactive`
-and `init_prism` remain as one-line entries calling the same modes
-(`user/init_modes.ritz`) for the boot images that still install them, until
-M7 moves those scripts to a command line.
+which powers off: a typo never boots the wrong mode. Every boot script
+picks its mode this way: there is one init, and no image installs another
+program as `/bin/init` for a mode.
 
 Examples:
 
@@ -1073,8 +1072,9 @@ boot-test klog-dump smp-user -- mode=test suite=tier1
 ```
 
 `run=` replaces every image whose only difference is its init: `--init`
-names `tcp_test`, `ritz_check`, `src_check`, `toolchain_check`, `jamz_boot`,
-`init_interactive` and `init_prism` across the boot scripts today.
+named `tcp_test`, `ritz_check`, `src_check`, `toolchain_check`, `jamz_boot`,
+`init_interactive` and `init_prism` across the boot scripts. The last two
+are gone: those boots write `-- mode=shell` or `-- mode=prism`.
 
 ### 7.5 What it saves
 

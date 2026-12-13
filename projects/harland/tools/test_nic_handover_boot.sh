@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot Harland in mode=services with a virtio-net NIC behind the IOMMU:
 # svcd starts /test/nic_handover twice from the manifests in
-# projects/indium/test/fixtures/services_handover, each holding the NIC's
+# projects/harland/svc/test/fixtures/services_handover, each holding the NIC's
 # DEVICE capability. `give` takes the NIC from the kernel's first netd,
 # brings it up, receives the gateway's ARP answer, freezes the device and
 # records its RX ring's avail and used idx in /tmp; `take` then takes the
@@ -30,7 +30,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
-MANIFESTS="$PROJECTS_DIR/indium/test/fixtures/services_handover"
+MANIFESTS="$PROJECTS_DIR/harland/svc/test/fixtures/services_handover"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
