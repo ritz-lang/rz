@@ -346,3 +346,51 @@ pub fn main() -> i32
     _assert_parity(
         tmp_path, "inferred", program, b"b=true nb=false both=false ok=false\n"
     )
+
+
+# `{*r}` where r refers to a StrView prints the text, as `{r}` does: a
+# parameter, a match-bound Option<@StrView> payload and a `@StrView` field.
+DEREF_VIEW = {
+    "param": """\
+import ritzlib.strview { StrView }
+
+fn show(r: @StrView)
+    print("{r}={*r}\\n")
+
+pub fn main() -> i32
+    let s: StrView = "hi"
+    show(@s)
+    0
+""",
+    "match_payload": """\
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+
+fn lend(r: @StrView) -> Option<@StrView>
+    Some(r)
+
+pub fn main() -> i32
+    let s: StrView = "hi"
+    match lend(@s)
+        Some(r) => print("{r}={*r}\\n")
+        None => pass
+    0
+""",
+    "field": """\
+import ritzlib.strview { StrView }
+
+struct Named
+    name: @StrView
+
+pub fn main() -> i32
+    let s: StrView = "hi"
+    let n = Named { name: @s }
+    print("{n.name}={*n.name}\\n")
+    0
+""",
+}
+
+
+@pytest.mark.parametrize("form", sorted(DEREF_VIEW))
+def test_deref_of_a_view_reference_prints_the_text(tmp_path, form):
+    _assert_parity(tmp_path, f"deref_view_{form}", DEREF_VIEW[form], b"hi=hi\n")

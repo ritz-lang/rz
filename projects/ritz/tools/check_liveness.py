@@ -69,12 +69,6 @@ RITZLIB_ALLOWLIST = {
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",
-    "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
-               "interpreter host objects and Tempest/iris parent back-links "
-               "(AGAST #5247); its first production importer lands with them",
-    "btree.ritz": "the ordered map and set for Deckard's tree entries, "
-                  "references in order and index (BT1, AGAST #5228); its first "
-                  "production importer lands with Deckard",
     "block.ritz": "the storage volume's cipher key (FDE E1.3, AGAST #5600); its "
                   "first production importer is the Harland unlock path",
     "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "
