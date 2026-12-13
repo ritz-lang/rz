@@ -22,6 +22,7 @@ import zoneinfo
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 REPO = Path(__file__).resolve().parents[3]
 ZONES = REPO / "projects" / "harland" / "zoneinfo"
@@ -51,10 +52,7 @@ CATALOG = ["UTC", "America/New_York", "Europe/London", "Asia/Kathmandu",
            "Australia/Lord_Howe"]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("zone, at, want_offset, want_abbr, want_dst", EXPECTED)
-def test_shipped_zone_has_the_recorded_offset(zone, at, want_offset,
-                                              want_abbr, want_dst):
+def _check_offset(zone, at, want_offset, want_abbr, want_dst):
     path = ZONES / zone
     with path.open("rb") as f:
         assert f.read(4) == b"TZif", f"{zone} is not a TZif file"
@@ -65,6 +63,11 @@ def test_shipped_zone_has_the_recorded_offset(zone, at, want_offset,
     assert int(local.utcoffset().total_seconds()) == want_offset, zone
     assert local.tzname() == want_abbr, zone
     assert bool(local.dst()) is want_dst, zone
+
+
+@pytest.mark.unit
+def test_shipped_zone_has_the_recorded_offset():
+    assert_rows(_check_offset, [(f"{row[0]}@{row[1]}", row) for row in EXPECTED])
 
 
 @pytest.mark.unit

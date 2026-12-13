@@ -7,7 +7,7 @@
 # the guest reports the port netd picked and tools/indium_session.py adds a
 # slirp forward to it through QEMU's monitor. Both ends of each direction
 # must report 1048576 bytes, and `rperf --help` must print its usage on
-# stdout and exit 0. tools/cross.sh measures throughput by booting the ELF
+# stdout and exit 0. tools/matrix.py measures by booting the ELF
 # directly as PID 1; this is the installed tool, typed at a shell.
 #
 #   bash projects/rperf/tools/test_indium_boot.sh
