@@ -5,10 +5,12 @@
 # hello's unknown syscall, write and exit come back as hypercalls. Init is
 # pid 1, so exit 0 powers the machine off.
 #
-# KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG on HARLAND_SVM_CPU (accel.sh). The tier-1 list does not name lx.
+# `svm` (the default) runs harland's SVM backend on TCG's HARLAND_SVM_CPU
+# (accel.sh), since a KVM host CPU here has no SVM. `vmx` runs its VMX
+# backend under KVM with the host CPU, and skips without KVM or VMX. The
+# tier-1 list does not name this boot.
 #
-# Usage: tools/test_lx_boot.sh
+# Usage: tools/test_lx_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 300; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
@@ -38,9 +40,19 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
+BACKEND="${1:-svm}"
+case "$BACKEND" in
+    svm|vmx) ;;
+    *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
+esac
+
 . "$SCRIPT_DIR/accel.sh"
-# KVM would pass -cpu host. This machine has no SVM.
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
+if [ "$BACKEND" = svm ]; then
+    # KVM would pass -cpu host, and an Intel host has no SVM.
+    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
+else
+    accel_vmx
+fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"

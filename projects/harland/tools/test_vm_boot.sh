@@ -60,16 +60,7 @@ if [ "$BACKEND" = svm ]; then
     # never run and the boot would log nothing about it.
     accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
 else
-    detect_accel
-    if [ "$ACCEL" != kvm ]; then
-        echo "SKIP: the vmx backend needs KVM ($ACCEL_WHY)"
-        exit 0
-    fi
-    if ! grep -qw vmx /proc/cpuinfo; then
-        echo "SKIP: the vmx backend needs a host CPU with VMX"
-        exit 0
-    fi
-    accel_setup
+    accel_vmx
 fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 

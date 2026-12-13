@@ -37,10 +37,12 @@
 # The image carries Alpine's minirootfs where an Indium image does. Every
 # pty transcript is copied to the serial line.
 #
-# KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt. The tier-1 list does not name this boot.
+# `svm` (the default) runs harland's SVM backend on TCG's HARLAND_SVM_CPU
+# (accel.sh), since a KVM host CPU here has no SVM. `vmx` runs its VMX
+# backend under KVM with the host CPU, and skips without KVM or VMX. The
+# tier-1 list does not name this boot.
 #
-# Usage: tools/test_lx_linux_boot.sh
+# Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds each boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR    the serial logs (written as qemu runs) and the
@@ -94,9 +96,19 @@ for _ in range(3):
 print(" ".join(str(s.getsockname()[1]) for s in held))')
 [ -n "${SERVE_PORT:-}" ] || setup_error "no free ports on 127.0.0.1"
 
+BACKEND="${1:-svm}"
+case "$BACKEND" in
+    svm|vmx) ;;
+    *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
+esac
+
 . "$SCRIPT_DIR/accel.sh"
-# qemu64 does not advertise RDRAND; apk's libcrypto asks getrandom for it.
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+if [ "$BACKEND" = svm ]; then
+    # KVM would pass -cpu host, and an Intel host has no SVM.
+    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+else
+    accel_vmx
+fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"

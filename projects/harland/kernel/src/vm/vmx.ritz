@@ -1,9 +1,12 @@
 # VMX runner for one vCPU.
 #
-# The guest is the same 32-bit, paging-off guest as SVM. EPT is a 4-level
-# table because the host is in long mode, and the exit controls ask for a
-# 64-bit host. The probe did not: it ran in protected mode.
+# The guest starts as the same 32-bit, paging-off guest as SVM, and may
+# turn long mode on itself: the CR0/CR4 bits VMX pins are the host's, the
+# guest's EFER is saved on every exit, and its syscall MSRs are swapped by
+# the MSR areas. EPT is a 4-level table because the host is in long mode,
+# and the exit controls ask for a 64-bit host.
 
+import ritzlib.option { Option }
 import ritzlib.span { span_from_ptr }
 
 import ritzlib.cpu { cpuid }
@@ -11,9 +14,14 @@ import io { rdmsr, wrmsr, read_cr4, write_cr4 }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm { phys_to_virt }
 import vm.map { VM_PAGE }
+import vm.vmx_msr { vmx_msr_pages, vmx_msr_bitmap, vmx_host_msrs, vmx_host_msrs_now, vmx_guest_msrs }
 import vm.vmx_ctl {
     vmx_feature, vmx_adjust, vmx_basic_revision, vmx_guest_cr0,
-    vmx_guest_cr4, vmx_entry_intr, vmx_tss_base,
+    vmx_guest_cr4, vmx_entry_intr, vmx_tss_base, vmx_cr0_mask, vmx_cr4_mask,
+    vmx_ctl_msr, vmx_exit_vector, VMX_SWITCHED_MSRS, VMX_EXC_UD, VMX_F_MSR_BITMAP,
+    VMX_F_EXIT_MSR_STORE, VMX_F_EXIT_MSR_STORE_N, VMX_F_EXIT_MSR_LOAD,
+    VMX_F_EXIT_MSR_LOAD_N, VMX_F_ENTRY_MSR_LOAD, VMX_F_ENTRY_MSR_LOAD_N,
+    VMX_F_EXIT_INTR_INFO,
     VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_RFLAGS_IF, VMX_CPUID_ECX,
     VMX_MSR_FEATURE, VMX_MSR_BASIC, VMX_MSR_PIN, VMX_MSR_PROC, VMX_MSR_EXIT,
     VMX_MSR_ENTRY, VMX_MSR_PROC2, VMX_MSR_CR0_FIXED0, VMX_MSR_CR0_FIXED1,
@@ -88,6 +96,7 @@ struct LaunchIo
 var g_on: bool = false
 var g_revision: u32 = 0
 var g_vmxon: u64 = 0
+var g_basic: u64 = 0
 
 # True when CPUID reports VMX and the secondary controls include EPT, and
 # IA32_FEATURE_CONTROL is not locked with VMX disabled. This does not
@@ -233,7 +242,10 @@ pub fn vmx_host_on() -> bool
         LockedOn => pass
     let cr4: u64 = read_cr4()
     write_cr4(cr4 | VMX_CR4_VMXE)
-    g_revision = vmx_basic_revision(rdmsr(VMX_MSR_BASIC))
+    g_basic = rdmsr(VMX_MSR_BASIC)
+    g_revision = vmx_basic_revision(g_basic)
+    if not vmx_msr_pages()
+        return false
     let page: u64 = pmm_alloc_page()
     if page == 0
         return false
@@ -258,24 +270,38 @@ pub fn vmx_prepare(phys: u64, virt: u64) -> bool
 pub fn vmx_current(phys: u64) -> bool
     vmx_mem(phys, OP_VMPTRLD)
 
+# The word for a pin, primary, exit or entry control: adjusted by the
+# TRUE_* MSR when the CPU has them, whose must-be-1 set is smaller.
 fn control(msr: u32, field: u32, want: u32) -> bool
-    wr(field, vmx_adjust(want, rdmsr(msr)) as u64)
+    wr(field, vmx_adjust(want, rdmsr(vmx_ctl_msr(g_basic, msr))) as u64)
 
-# Pin, primary, secondary, exit and entry controls, plus the EPT pointer.
-pub fn vmx_controls(eptp: u64) -> bool
+# Pin, primary, secondary, exit and entry controls, the EPT pointer, the
+# MSR bitmap and areas of the current VMCS `vmcs`. #UD exits, for VMMCALL.
+pub fn vmx_controls(vmcs: u64, eptp: u64) -> bool
     if not control(VMX_MSR_PIN, VMX_F_PIN, 0)
         return false
     if not control(VMX_MSR_PROC, VMX_F_PROC, VMX_WANT_PROC)
         return false
-    if not control(VMX_MSR_PROC2, VMX_F_PROC2, VMX_WANT_PROC2)
+    # The secondary controls have no TRUE_* MSR.
+    if not wr(VMX_F_PROC2, vmx_adjust(VMX_WANT_PROC2, rdmsr(VMX_MSR_PROC2)) as u64)
         return false
     if not control(VMX_MSR_EXIT, VMX_F_EXIT, VMX_WANT_EXIT)
         return false
     if not control(VMX_MSR_ENTRY, VMX_F_ENTRY, VMX_WANT_ENTRY)
         return false
-    if not wr(VMX_F_EXC, 0) or not wr(VMX_F_PF_MASK, 0) or not wr(VMX_F_PF_MATCH, 0)
+    if not wr(VMX_F_EXC, VMX_EXC_UD) or not wr(VMX_F_PF_MASK, 0) or not wr(VMX_F_PF_MATCH, 0)
         return false
-    if not wr(VMX_F_LINK, VMX_LINK_NONE)
+    if not wr(VMX_F_LINK, VMX_LINK_NONE) or not wr(VMX_F_MSR_BITMAP, vmx_msr_bitmap())
+        return false
+    let area: u64 = match vmx_guest_msrs(vmcs)
+        Some(a) => a
+        None => return false
+    let n: u64 = VMX_SWITCHED_MSRS.len as u64
+    if not wr(VMX_F_EXIT_MSR_STORE, area) or not wr(VMX_F_EXIT_MSR_STORE_N, n)
+        return false
+    if not wr(VMX_F_ENTRY_MSR_LOAD, area) or not wr(VMX_F_ENTRY_MSR_LOAD_N, n)
+        return false
+    if not wr(VMX_F_EXIT_MSR_LOAD, vmx_host_msrs()) or not wr(VMX_F_EXIT_MSR_LOAD_N, n)
         return false
     wr(VMX_F_EPTP, eptp)
 
@@ -300,11 +326,15 @@ impl VmxGuest
             return false
         if not wr(VMX_F_GUEST_CR4, cr4) or not wr(VMX_F_GUEST_RFLAGS, VMX_RFLAGS_1)
             return false
-        if not wr(VMX_F_GUEST_EFER, 0) or not wr(VMX_F_CR0_MASK, 0)
+        # The guest sees, and may write back, its own value in the host's
+        # bits: CR0 as written here, CR4 with none of them set.
+        let cr0_mask: u64 = vmx_cr0_mask(rdmsr(VMX_MSR_CR0_FIXED0), rdmsr(VMX_MSR_CR0_FIXED1))
+        let cr4_mask: u64 = vmx_cr4_mask(rdmsr(VMX_MSR_CR4_FIXED0), rdmsr(VMX_MSR_CR4_FIXED1))
+        if not wr(VMX_F_GUEST_EFER, 0) or not wr(VMX_F_CR0_MASK, cr0_mask)
             return false
-        if not wr(VMX_F_CR4_MASK, 0) or not wr(VMX_F_CR0_READ, cr0)
+        if not wr(VMX_F_CR4_MASK, cr4_mask) or not wr(VMX_F_CR0_READ, cr0)
             return false
-        if not wr(VMX_F_CR4_READ, cr4)
+        if not wr(VMX_F_CR4_READ, 0)
             return false
         if not wr(VMX_F_GUEST_ACTIVITY, 0) or not wr(VMX_F_GUEST_INTR, 0)
             return false
@@ -393,7 +423,10 @@ fn vmx_host_state() -> bool
         return false
     if not wr(VMX_F_HOST_SYS_ESP, rdmsr(VMX_MSR_SYSENTER_ESP))
         return false
-    wr(VMX_F_HOST_SYS_EIP, rdmsr(VMX_MSR_SYSENTER_EIP))
+    if not wr(VMX_F_HOST_SYS_EIP, rdmsr(VMX_MSR_SYSENTER_EIP))
+        return false
+    vmx_host_msrs_now()
+    true
 
 # The guest keeps every register. Callee-saved registers are pushed, and
 # HOST_RSP is that stack: VM-exit reloads RSP and RIP and nothing else.
@@ -510,6 +543,26 @@ pub fn vmx_set_intr(info: u32) -> bool
 # type and valid bit, on the next entry.
 pub fn vmx_set_event(event: u32) -> bool
     wr(VMX_F_ENTRY_INTR, event as u64)
+
+# Where the guest's last exit happened: what a page walk of its RIP needs.
+pub struct VmxSite
+    linear: u64             # CS base plus RIP
+    cr0: u64
+    cr3: u64
+    efer: u64
+
+pub fn vmx_site() -> VmxSite
+    let cs: u64 = vmread(VMX_F_GUEST_CS_BASE as u64)
+    VmxSite {
+        linear: cs +% vmread(VMX_F_GUEST_RIP as u64),
+        cr0: vmread(VMX_F_GUEST_CR0 as u64),
+        cr3: vmread(VMX_F_GUEST_CR3 as u64),
+        efer: vmread(VMX_F_GUEST_EFER as u64),
+    }
+
+# The vector of the exception the last exit reported.
+pub fn vmx_exit_exception() -> u32
+    vmx_exit_vector(vmread(VMX_F_EXIT_INTR_INFO as u64) as u32)
 
 # The guest SS access rights, whose DPL is the guest's CPL.
 pub fn vmx_guest_ss_ar() -> u64

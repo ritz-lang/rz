@@ -5,6 +5,8 @@
 #
 #   accel_setup [TCG_CPU]   KVM where QEMU can start under it, else TCG
 #   accel_tcg REASON        TCG on purpose, REASON saying why
+#   accel_vmx               KVM on a host CPU with VMX, for a guest of
+#                           harland's VMX backend; else SKIP and exit 0
 #
 # Each sets ACCEL (kvm|tcg) and ACCEL_ARGS (the QEMU arguments: `-accel kvm
 # -cpu host`, or `-accel tcg -cpu TCG_CPU`, default Haswell-v1) and prints
@@ -84,6 +86,25 @@ accel_tcg() {
     ACCEL=tcg
     ACCEL_ARGS=(-accel tcg -cpu "${2:-Haswell-v1}")
     echo "boot: TCG ($1)"
+}
+
+# accel_vmx: KVM with the host CPU, so harland finds VMX and runs its
+# guests on its VMX backend. TCG implements no VMX, so without KVM or a
+# host CPU with VMX (CPUINFO stands in for /proc/cpuinfo in tests) the
+# boot is skipped.
+accel_vmx() {
+    if [ -z "${ACCEL:-}" ]; then
+        detect_accel
+    fi
+    if [ "$ACCEL" != kvm ]; then
+        echo "SKIP: the vmx backend needs KVM (${ACCEL_WHY:-ACCEL=$ACCEL})"
+        exit 0
+    fi
+    if ! grep -qw vmx "${CPUINFO:-/proc/cpuinfo}"; then
+        echo "SKIP: the vmx backend needs a host CPU with VMX"
+        exit 0
+    fi
+    accel_setup
 }
 
 # accel_timeout SECONDS: the boot cap for the chosen ACCEL.  A gate sizes

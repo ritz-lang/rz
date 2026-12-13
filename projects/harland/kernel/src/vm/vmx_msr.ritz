@@ -1,0 +1,120 @@
+# The VMX MSR bitmap and MSR areas.
+#
+# VM entry and exit switch EFER and the FS/GS bases through the VMCS, but
+# not the syscall MSRs: a guest's wrmsr of LSTAR would become the host's.
+# The VM-exit MSR-store and VM-entry MSR-load areas keep each vCPU's own,
+# and the VM-exit MSR-load area puts the host's back. The bitmap lets the
+# guest reach those MSRs without an exit and makes every other one exit.
+# VMX runs on the BSP alone, so one host area serves every vCPU.
+
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
+
+import io { rdmsr }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm { phys_to_virt }
+import vm.limits { VCPU_CAP }
+import vm.map { VM_PAGE }
+import vm.vmx_ctl { vmx_msr_read_bit, vmx_msr_write_bit, VMX_SWITCHED_MSRS, VMX_PASS_MSRS }
+
+const BYTE_BITS: i64 = 8
+const ALL_EXIT: u8 = 0xFF
+
+# One entry of an MSR-load or MSR-store area, as the SDM lays it out.
+[[packed]]
+struct MsrEntry
+    index: u32
+    reserved: u32
+    value: u64
+
+# A vCPU's guest MSR area, found by its VMCS.
+struct GuestMsrs
+    vmcs: u64               # physical; 0 for a free row
+    area: u64               # physical
+
+# Physical pages; 0 until vmx_msr_pages makes them.
+var g_msr_bitmap: u64 = 0
+var g_host_msrs: u64 = 0
+var g_guest_msrs: [VCPU_CAP]GuestMsrs
+
+fn clear_bit(bitmap: u64, index: Option<i64>)
+    match index
+        Some(b) =>
+            let p: *u8 = (bitmap + (b / BYTE_BITS) as u64) as *u8
+            let bit: u8 = (1 << (b % BYTE_BITS)) as u8
+            *p = *p & (bit ^ ALL_EXIT)
+        None => pass
+
+# Fill an area at kernel address `virt` with the switched MSRs: each one's
+# index, and its value read now when `now`, else zero.
+fn fill_area(virt: u64, now: bool)
+    let entries: *MsrEntry = virt as *MsrEntry
+    var i: i64 = 0
+    for msr in VMX_SWITCHED_MSRS
+        let value: u64 = if now then rdmsr(msr) else 0
+        *(entries + i) = MsrEntry { index: msr, reserved: 0, value: value }
+        i += 1
+
+fn zeroed_page() -> Option<u64>
+    let page: u64 = pmm_alloc_page()
+    if page == 0
+        return None
+    span_from_ptr<u8>(phys_to_virt(page) as *u8, VM_PAGE as i64).zero()
+    Some(page)
+
+# Make the MSR bitmap and the host area, once. False when pmm has no page.
+pub fn vmx_msr_pages() -> bool
+    if g_msr_bitmap == 0
+        let page: u64 = match zeroed_page()
+            Some(p) => p
+            None => return false
+        let virt: u64 = phys_to_virt(page)
+        span_from_ptr<u8>(virt as *u8, VM_PAGE as i64).fill(ALL_EXIT)
+        for msr in VMX_PASS_MSRS
+            clear_bit(virt, vmx_msr_read_bit(msr))
+            clear_bit(virt, vmx_msr_write_bit(msr))
+        g_msr_bitmap = page
+    if g_host_msrs == 0
+        let page: u64 = match zeroed_page()
+            Some(p) => p
+            None => return false
+        fill_area(phys_to_virt(page), false)
+        g_host_msrs = page
+    true
+
+# The bitmap's physical address, 0 before vmx_msr_pages.
+pub fn vmx_msr_bitmap() -> u64
+    g_msr_bitmap
+
+# The host area's physical address, 0 before vmx_msr_pages.
+pub fn vmx_host_msrs() -> u64
+    g_host_msrs
+
+# Load the host area with the host's values now: KERNEL_GS_BASE follows the
+# process a run is made for, so this runs before every entry.
+pub fn vmx_host_msrs_now()
+    if g_host_msrs != 0
+        fill_area(phys_to_virt(g_host_msrs), true)
+
+# The guest area of the VMCS at `vmcs`, made on first use. None when every
+# row is taken or pmm has no page.
+pub fn vmx_guest_msrs(vmcs: u64) -> Option<u64>
+    var free: i64 = -1
+    for i in 0..VCPU_CAP
+        if g_guest_msrs[i].vmcs == vmcs
+            return Some(g_guest_msrs[i].area)
+        if free < 0 and g_guest_msrs[i].vmcs == 0
+            free = i
+    if free < 0
+        return None
+    let page: u64 = zeroed_page()?
+    fill_area(phys_to_virt(page), false)
+    g_guest_msrs[free] = GuestMsrs { vmcs: vmcs, area: page }
+    Some(page)
+
+# Free the guest area of the VMCS at `vmcs`, if it has one.
+pub fn vmx_release(vmcs: u64)
+    for i in 0..VCPU_CAP
+        if g_guest_msrs[i].vmcs == vmcs
+            pmm_free_page(g_guest_msrs[i].area)
+            g_guest_msrs[i] = GuestMsrs { vmcs: 0, area: 0 }

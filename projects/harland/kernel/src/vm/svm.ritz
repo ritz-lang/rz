@@ -51,11 +51,13 @@ import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bi
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
-    vmx_guest_ss_ar, vmx_set_cpl3,
+    vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, VmxSite,
 }
+import vm.vmx_msr { vmx_release }
+import vm.gwalk { GuestPhys, guest_linear_to_phys, is_vmmcall }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
-    VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL,
+    VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL, VMX_EXIT_EXCEPTION, VMX_VECTOR_UD,
 }
 
 # How many VMs one process may hold at once, so no process takes them all.
@@ -323,6 +325,8 @@ fn vcpu_index(id: i64) -> i64
 fn vcpu_release(vi: i64)
     atomic_store(@g_vcpu[vi].hyper_caller, NO_CALLER)
     g_vcpu[vi].running = false
+    if on_vmx()
+        vmx_release(g_vcpu[vi].vmcb_phys)
     pmm_free_page(g_vcpu[vi].vmcb_phys)
     g_vcpu[vi].used = false
     g_vcpu[vi].vmcb_phys = 0
@@ -706,7 +710,7 @@ fn arm_vmx_vcpu(vi: i64) -> bool
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0
         return false
-    if not vmx_controls(g_vm[vm].nested_cr3)
+    if not vmx_controls(g_vcpu[vi].vmcb_phys, g_vm[vm].nested_cr3)
         return false
     program_vmx(vi)
 
@@ -1184,6 +1188,66 @@ fn vmx_end(vm: i64, reason: u32, fault: bool) -> i64
         return Errno.Fault as i64
     Errno.Io as i64
 
+# A VM's guest-physical memory, read through its map in the owner's
+# address space, which is the one a run is made from.
+struct VmPhys
+    vm: i64
+
+fn owner_bytes(vm: i64, gpa: u64, len: u64) -> Option<u64>
+    let user: u64 = g_vm[vm].map.translate(gpa, len)?
+    if uptr_check_read(user as *u8, len as i64) != 0
+        return None
+    Some(user)
+
+impl GuestPhys for VmPhys
+    fn read_u64(self: @VmPhys, gpa: u64) -> Option<u64>
+        let user: u64 = owner_bytes(self.vm, gpa, 8)?
+        Some(*(user as *u64))
+
+    fn read_u8(self: @VmPhys, gpa: u64) -> Option<u8>
+        let user: u64 = owner_bytes(self.vm, gpa, 1)?
+        Some(*(user as *u8))
+
+const VMMCALL_LEN: u32 = 3
+
+# True when the #UD the guest just took is a VMMCALL: a guest written for
+# SVM makes its hypercalls with it, and an Intel CPU raises #UD.
+fn ud_is_vmmcall(vm: i64) -> bool
+    let site: VmxSite = vmx_site()
+    let mem: VmPhys = VmPhys { vm: vm }
+    var at: [3]u64 = [0; 3]
+    for i in 0..3
+        match guest_linear_to_phys(@mem, site.cr0, site.cr3, site.efer, site.linear +% (i as u64))
+            Some(gpa) => at[i] = gpa
+            None => return false
+    is_vmmcall(@mem, at[0], at[1], at[2])
+
+# What a VMCALL or exception exit asks the run loop for.
+enum VmxTrap
+    Call(u32)           # a hypercall this many bytes long
+    Undefined           # a #UD that is no VMMCALL: it goes back to the guest
+    Unhandled           # any other exception: the VM ends
+
+fn vmx_trap(vm: i64, basic: u32, length: u32) -> VmxTrap
+    if basic == VMX_EXIT_VMCALL
+        return VmxTrap.Call(length)
+    if vmx_exit_exception() != VMX_VECTOR_UD
+        return VmxTrap.Unhandled
+    if ud_is_vmmcall(vm)
+        return VmxTrap.Call(VMMCALL_LEN)
+    VmxTrap.Undefined
+
+# The hypercall of `vi`, `length` bytes long. False when RIP cannot step
+# past it.
+fn vmx_call(vi: i64, length: u32) -> bool
+    match guest_call(vi, vmx_ss_cpl(vmx_guest_ss_ar()))
+        CallStep.Done(result) =>
+            if not vmx_skip(length)
+                return false
+            remember_rax(vi, result)
+        CallStep.Undefined => g_vcpu[vi].raise_ud = true
+    true
+
 # VMCALL and HLT advance by the VMCS instruction length. The VMCS does not
 # hold rax, so a hypercall result is written back only into that register.
 fn vmx_run_loop(vi: i64) -> i64
@@ -1214,13 +1278,13 @@ fn vmx_run_loop(vi: i64) -> i64
         if not step.entered or failed
             return vmx_end(vm, step.reason, false)
         let basic: u32 = step.reason & VMX_EXIT_BASIC
-        if basic == VMX_EXIT_VMCALL
-            match guest_call(vi, vmx_ss_cpl(vmx_guest_ss_ar()))
-                CallStep.Done(result) =>
-                    if not vmx_skip(step.length)
+        if basic == VMX_EXIT_VMCALL or basic == VMX_EXIT_EXCEPTION
+            match vmx_trap(vm, basic, step.length)
+                VmxTrap.Call(length) =>
+                    if not vmx_call(vi, length)
                         return vmx_end(vm, step.reason, false)
-                    remember_rax(vi, result)
-                CallStep.Undefined => g_vcpu[vi].raise_ud = true
+                VmxTrap.Undefined => g_vcpu[vi].raise_ud = true
+                VmxTrap.Unhandled => return vmx_end(vm, step.reason, false)
         else if basic == VMX_EXIT_HLT
             if not vmx_skip(step.length)
                 return vmx_end(vm, step.reason, false)

@@ -5,7 +5,7 @@
 # written into the VMCS. Nothing here launches a guest or records a cost:
 # this host has not executed VMLAUNCH.
 
-
+import ritzlib.option { Option }
 
 # IA32_FEATURE_CONTROL. Bit 0 locks the MSR. Bit 2 allows VMX outside SMX.
 pub const VMX_FEATURE_LOCK: u64 = 1
@@ -16,6 +16,7 @@ pub const VMX_FEATURE_ARM: u64 = 5
 pub const VMX_CR4_VMXE: u64 = 0x2000
 pub const VMX_CR0_GUEST: u64 = 0x31
 pub const VMX_CR0_PG: u64 = 0x80000000
+pub const VMX_CR0_PE: u64 = 1
 pub const VMX_RFLAGS_1: u64 = 2
 pub const VMX_RFLAGS_IF: u64 = 0x200
 
@@ -36,6 +37,29 @@ pub const VMX_MSR_GS_BASE: u32 = 0xC0000101
 pub const VMX_MSR_SYSENTER_CS: u32 = 0x174
 pub const VMX_MSR_SYSENTER_ESP: u32 = 0x175
 pub const VMX_MSR_SYSENTER_EIP: u32 = 0x176
+pub const VMX_MSR_STAR: u32 = 0xC0000081
+pub const VMX_MSR_LSTAR: u32 = 0xC0000082
+pub const VMX_MSR_CSTAR: u32 = 0xC0000083
+pub const VMX_MSR_SFMASK: u32 = 0xC0000084
+pub const VMX_MSR_KERNEL_GS_BASE: u32 = 0xC0000102
+
+# The syscall MSRs VM entry and exit do not switch: the MSR-load and
+# MSR-store areas swap them, or a guest wrmsr of LSTAR is the host's.
+pub const VMX_SWITCHED_MSRS: [5]u32 = [
+    VMX_MSR_STAR, VMX_MSR_LSTAR, VMX_MSR_CSTAR, VMX_MSR_SFMASK, VMX_MSR_KERNEL_GS_BASE,
+]
+# The MSRs a guest reads and writes without an exit: the switched ones, and
+# the ones the VMCS holds for guest and host (EFER, FS and GS base). Any
+# other rdmsr or wrmsr exits and ends the VM.
+pub const VMX_PASS_MSRS: [8]u32 = [
+    VMX_MSR_STAR, VMX_MSR_LSTAR, VMX_MSR_CSTAR, VMX_MSR_SFMASK, VMX_MSR_KERNEL_GS_BASE,
+    VMX_MSR_EFER, VMX_MSR_FS_BASE, VMX_MSR_GS_BASE,
+]
+
+# IA32_VMX_BASIC bit 55: the TRUE_* control MSRs exist. Each is its plain
+# MSR plus 0xC, and only they let CR3 loads run without an exit.
+const VMX_BASIC_TRUE_CTLS: u64 = 0x0080000000000000
+const VMX_TRUE_CTL_STEP: u32 = 0xC
 
 # CPUID.1:ECX bit 5.
 pub const VMX_CPUID_ECX: u32 = 32
@@ -43,13 +67,16 @@ pub const VMX_CPUID_ECX: u32 = 32
 # Wanted controls beyond the must-be-1 set.
 # Bit 31 activates the secondary processor controls. Bit 7 exits on HLT:
 # without it the guest's halt sleeps the vCPU and the run loop never sees it.
-pub const VMX_WANT_PROC: u32 = 0x80000080
+# Bit 28 uses the MSR bitmap.
+pub const VMX_WANT_PROC: u32 = 0x90000080
 # Bit 1 is EPT. Bit 7 is unrestricted guest, so paging may be off.
 pub const VMX_WANT_PROC2: u32 = 0x82
-# Bit 9 is a 64-bit host. Bit 21 loads the host EFER on exit.
-# The probe left both clear: it ran in protected mode.
-pub const VMX_WANT_EXIT: u32 = 0x200200
-# Bit 15 loads the guest EFER. Bit 9, IA-32e guest mode, stays clear.
+# Bit 9 is a 64-bit host. Bit 21 loads the host EFER on exit. Bit 20 saves
+# the guest's: a guest that turns long mode on has to find it on the next
+# entry, which checks EFER.LMA against the IA-32e guest control.
+pub const VMX_WANT_EXIT: u32 = 0x300200
+# Bit 15 loads the guest EFER. Bit 9, IA-32e guest mode, starts clear; a VM
+# exit copies EFER.LMA into it.
 pub const VMX_WANT_ENTRY: u32 = 0x8000
 pub const VMX_HOST_64: u32 = 0x200
 
@@ -57,6 +84,14 @@ pub const VMX_HOST_64: u32 = 0x200
 pub const VMX_F_PIN: u32 = 0x4000
 pub const VMX_F_PROC: u32 = 0x4002
 pub const VMX_F_EXC: u32 = 0x4004
+pub const VMX_F_EXIT_MSR_STORE_N: u32 = 0x400E
+pub const VMX_F_EXIT_MSR_LOAD_N: u32 = 0x4010
+pub const VMX_F_ENTRY_MSR_LOAD_N: u32 = 0x4014
+pub const VMX_F_MSR_BITMAP: u32 = 0x2004
+pub const VMX_F_EXIT_MSR_STORE: u32 = 0x2006
+pub const VMX_F_EXIT_MSR_LOAD: u32 = 0x2008
+pub const VMX_F_ENTRY_MSR_LOAD: u32 = 0x200A
+pub const VMX_F_EXIT_INTR_INFO: u32 = 0x4404
 pub const VMX_F_PF_MASK: u32 = 0x4006
 pub const VMX_F_PF_MATCH: u32 = 0x4008
 pub const VMX_F_EXIT: u32 = 0x400C
@@ -138,6 +173,12 @@ pub const VMX_F_HOST_SYS_EIP: u32 = 0x6C12
 pub const VMX_F_HOST_RSP: u32 = 0x6C14
 pub const VMX_F_HOST_RIP: u32 = 0x6C16
 
+# Exception bitmap: #UD exits, so a VMMCALL written for SVM is found.
+pub const VMX_EXC_UD: u64 = 0x40
+pub const VMX_VECTOR_UD: u32 = 6
+const VMX_INTR_VECTOR: u32 = 0xFF
+
+pub const VMX_EXIT_EXCEPTION: u32 = 0
 pub const VMX_EXIT_HLT: u32 = 12
 pub const VMX_EXIT_VMCALL: u32 = 18
 pub const VMX_EXIT_EPT: u32 = 48
@@ -173,6 +214,7 @@ pub const VMX_INTR_VALID: u32 = 0x80000000
 
 const LOW_31: u32 = 0x7FFFFFFF
 const LOW_31_U: u64 = 0x7FFFFFFF
+const LOW_32_U: u64 = 0xFFFFFFFF
 
 # What IA32_FEATURE_CONTROL allows. Unlocked is armed before VMXON.
 pub enum VmxFeature
@@ -206,6 +248,52 @@ pub fn vmx_guest_cr0(fixed0: u64, fixed1: u64) -> u64
 # Guest CR4: only the bits both fixed MSRs require. No VMXE of our own.
 pub fn vmx_guest_cr4(fixed0: u64, fixed1: u64) -> u64
     (fixed0 & fixed1) & LOW_31_U
+
+# The CR0/CR4 bits the host owns: every bit a fixed MSR pins (fixed-0 set,
+# or fixed-1 clear), in the low half. A guest mov to the register then
+# keeps those bits as VMX needs them instead of taking #GP, and reads the
+# read shadow there. `free` names pinned bits the guest may still change.
+fn cr_mask(fixed0: u64, fixed1: u64, free: u64) -> u64
+    ((fixed0 | (fixed1 ^ LOW_32_U)) & LOW_32_U) & (free ^ LOW_32_U)
+
+# CR0: unrestricted guest lets PE and PG go, whatever fixed-0 says.
+pub fn vmx_cr0_mask(fixed0: u64, fixed1: u64) -> u64
+    cr_mask(fixed0, fixed1, VMX_CR0_PE | VMX_CR0_PG)
+
+# CR4: VMXE above all, which a guest's own CR4 value never carries.
+pub fn vmx_cr4_mask(fixed0: u64, fixed1: u64) -> u64
+    cr_mask(fixed0, fixed1, 0)
+
+# The capability MSR a control word is adjusted by: the TRUE_* one when
+# IA32_VMX_BASIC reports it, else `plain`.
+pub fn vmx_ctl_msr(basic: u64, plain: u32) -> u32
+    if (basic & VMX_BASIC_TRUE_CTLS) == 0
+        return plain
+    plain + VMX_TRUE_CTL_STEP
+
+const MSR_LOW_COUNT: u32 = 0x2000
+const MSR_HIGH_FIRST: u32 = 0xC0000000
+const MSR_BITMAP_HIGH_BITS: i64 = 0x2000
+const MSR_BITMAP_WRITE_BITS: i64 = 0x4000
+
+# The bit of the 4 KiB MSR bitmap that makes a rdmsr of `msr` exit, or
+# None for an MSR outside both ranges, which always exits.
+pub fn vmx_msr_read_bit(msr: u32) -> Option<i64>
+    if msr < MSR_LOW_COUNT
+        return Some(msr as i64)
+    if msr >= MSR_HIGH_FIRST and msr - MSR_HIGH_FIRST < MSR_LOW_COUNT
+        return Some(MSR_BITMAP_HIGH_BITS + (msr - MSR_HIGH_FIRST) as i64)
+    None
+
+# The same for a wrmsr: the write half follows the read half.
+pub fn vmx_msr_write_bit(msr: u32) -> Option<i64>
+    match vmx_msr_read_bit(msr)
+        Some(b) => Some(b + MSR_BITMAP_WRITE_BITS)
+        None => None
+
+# The vector of a VM-exit interruption information word.
+pub fn vmx_exit_vector(info: u32) -> u32
+    info & VMX_INTR_VECTOR
 
 pub fn vmx_eptp(pml4: u64) -> u64
     (pml4 & VMX_EPT_ADDR) | VMX_EPTP_FLAGS
