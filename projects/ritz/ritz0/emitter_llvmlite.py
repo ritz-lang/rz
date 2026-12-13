@@ -810,8 +810,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # (LANGUAGE_SPEC §8.2): emitter/patterns.py's _bind_arm_name.
         self._arm_values: Dict[str, ir.Value] = {}
         # name -> (that SSA value, the payload's address) of a match binding
-        # bound in place (_lent_scrutinee_place): `@name` is the payload.
+        # whose scrutinee is reached through a reference (_enum_match_slot):
+        # `@name` is the payload there, while `name` reads the copy.
         self._arm_places: Dict[str, Tuple[ir.Value, ir.Value]] = {}
+        # True while _emit_arm_place_addr takes an address: only then does
+        # such a binding resolve to its place.
+        self._addressing_place = False
         self.functions: Dict[str, Tuple[ir.Function, rast.FnDef]] = {}
         self.constants: Dict[str, Tuple[int, ir.Type]] = {}  # name -> (value, type)
         # What a local may not be named: binder_names.module_values.
@@ -4665,6 +4669,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if held is None or bound is None or bound[0] is not held[0]:
             return None
         return held[1]
+
+    def _emit_arm_place_addr(self, expr: rast.Expr, rvalue_root: bool = False) -> ir.Value:
+        """_emit_lvalue_addr for an address the program takes (`@p.f`, a
+        scrutinee's place): a match binding with a place (_arm_place) is
+        that place here, where everywhere else it reads its copy."""
+        outer = self._addressing_place
+        self._addressing_place = True
+        try:
+            return self._emit_lvalue_addr(expr, rvalue_root=rvalue_root)
+        finally:
+            self._addressing_place = outer
 
     def _bind_var(self, name: str, alloca: ir.Value, ty: ir.Type) -> None:
         """Bind a mutable `var` name, replacing any `let` of that name."""
@@ -11577,7 +11592,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif name in self.globals:
                 gvar, _ = self.globals[name]
                 return gvar
-            elif self._arm_place(name) is not None:
+            elif self._addressing_place and self._arm_place(name) is not None:
                 return self._arm_place(name)
             elif name in self.params:
                 # For params/let bindings that are SSA values, create a temp alloca
@@ -12530,7 +12545,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._index_use = "read" if expr.op in ('&', '@') else "@&m[k]"
                 self._deref_use_now = None if expr.op in ('&', '@') else "addr_mut"
                 try:
-                    return self._emit_lvalue_addr(expr.operand)
+                    return self._emit_arm_place_addr(expr.operand)
                 finally:
                     self._index_use = outer
                     self._deref_use_now = outer_deref
