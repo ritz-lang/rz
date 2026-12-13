@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from emitter import intrinsics  # noqa: E402
 from ritz0_inproc import run_ritz0  # noqa: E402
+from test_ref_into_value import COMPILERS  # noqa: E402
+from test_table_rows import assert_refusals  # noqa: E402
 
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
@@ -72,13 +74,13 @@ def test_tables_cover_exactly_the_documented_builtins():
     assert set(intrinsics.BITOPS_METHODS) == set(BITOPS_ARITY)
 
 
+# Every compiler says each builtin's arity in these words, at the call.
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(SIMD_ARITY))
-def test_simd_builtin_arity_is_located(tmp_path, name):
-    comp = _compile(tmp_path, f"fn f() -> i32\n    {name}()\n    0\n\nfn main() -> i32\n    0\n")
-    assert comp.returncode != 0
-    assert "Traceback" not in comp.stderr, comp.stderr[-3000:]
-    assert re.search(LOCATED + re.escape(SIMD_ARITY[name]), comp.stderr), comp.stderr[-3000:]
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_simd_builtin_arity_is_located(tmp_path, compiler):
+    assert_refusals(compiler, tmp_path, {
+        name: (f"fn f() -> i32\n    ^{name}()\n    0\n\nfn main() -> i32\n    0\n", message)
+        for name, message in SIMD_ARITY.items()})
 
 
 @pytest.mark.integration
