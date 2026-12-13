@@ -189,31 +189,42 @@ RDB_SERIAL_ARGS = -chardev pipe,id=rdb,path=$(RDB_PIPE) -device isa-serial,chard
 RDB_SERIAL = $(if $(RDB_PIPE),$(empty) $(RDB_SERIAL_ARGS))
 RDB_FIFOS = $(if $(RDB_PIPE),for f in $(RDB_PIPE).in $(RDB_PIPE).out; do [ -p "$$f" ] || mkfifo "$$f" || exit 1; done)
 
-# The Prism screen's GOP mode. OVMF's std-VGA driver takes the
-# preferred mode from the EDID QEMU advertises, so the kernel inherits a
-# frame of at least 1400x900 instead of the firmware's 1280x800 default.
+# The Prism screen's mode, which QEMU advertises in the display's EDID:
+# OVMF's virtio-gpu driver and the kernel's scanout take it, so the session
+# gets a frame of at least 1400x900 instead of the firmware's 1280x800
+# default. On GPU=vga the loader sets the largest GOP mode within 1920x1080.
 # Raise it, for a larger host display, with GOP_WIDTH=1920 GOP_HEIGHT=1080.
 GOP_WIDTH ?= 1600
 GOP_HEIGHT ?= 900
 PRISM_RAM = 2G
 
-# The guest's GPU. GPU=vga (the default) is the linear framebuffer above.
+# The guest's GPU. GPU=virtio (the default) is a 2D virtio-gpu at the GOP
+# mode above: the kernel's virtio-gpu driver scans the session's frame out,
+# and resizing the window resizes the guest's display live
+# (projects/prism/docs/DISPLAY_RESIZE.md; GTK's zoom-to-fit must stay off).
+# hostmem gives the device the host-visible region the kernel reports.
+# GPU=vga is the std VGA's linear framebuffer, the GOP-only machine real
+# hardware is like: the boot-time mode, no live resize.
 # GPU=venus is the Venus virtio-gpu test_prism_boot.sh's vulkan stage boots
 # (projects/prism/docs/GPU.md), the one `vulkan-samples` needs: without a
-# virtio-gpu every submit is the kernel's ENODEV. It needs a GL display;
+# Venus device every submit is the kernel's ENODEV. It needs a GL display;
 # QEMU_DISPLAY overrides the window. Guest RAM stays plain: with a memfd
 # behind it, QEMU 10.2.1 crashes freeing a blob the kernel unmapped, as it
 # does for every GPU process that exits (projects/prism/docs/GPU.md).
-GPU ?= vga
+GPU ?= virtio
+VGPU_HOSTMEM = 256M
 VENUS_WIDTH = 1920
 VENUS_HEIGHT = 1080
 VENUS_HOSTMEM = 1024M
+PRISM_VIDEO_virtio = -vga none \
+	-device virtio-gpu-pci,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT),hostmem=$(VGPU_HOSTMEM)
 PRISM_VIDEO_vga = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
 PRISM_VIDEO_venus = -vga none \
 	-device virtio-gpu-gl-pci,edid=on,xres=$(VENUS_WIDTH),yres=$(VENUS_HEIGHT),blob=on,hostmem=$(VENUS_HOSTMEM),venus=on
+PRISM_DISPLAY_virtio =
 PRISM_DISPLAY_vga =
 PRISM_DISPLAY_venus = -display gtk,gl=on
-PRISM_VIDEO = $(or $(PRISM_VIDEO_$(GPU)),$(error GPU=$(GPU): use GPU=vga or GPU=venus))
+PRISM_VIDEO = $(or $(PRISM_VIDEO_$(GPU)),$(error GPU=$(GPU): use GPU=virtio, GPU=vga or GPU=venus))
 PRISM_DISPLAY = $(or $(QEMU_DISPLAY),$(PRISM_DISPLAY_$(GPU)))
 
 # The keyboard Prism reads key events from, and the one the gate's Prism boot
@@ -286,7 +297,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -643,8 +654,8 @@ rdb-smoke: shell-image
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) bash ./tools/rdb_smoke.sh
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
-# default; QEMU_DISPLAY overrides it), at a 1600x900 GOP mode (GOP_WIDTH /
-# GOP_HEIGHT), with NO serial console.
+# default; QEMU_DISPLAY overrides it), at a 1600x900 mode (GOP_WIDTH /
+# GOP_HEIGHT) on a virtio-gpu (GPU), with NO serial console.
 # The session paints a splash, then a login, then a terminal. The translating
 # machine keeps netd running; with no COM1 the kernel takes its
 # framebuffer-console path until the session maps the frame, so there are no
@@ -701,6 +712,11 @@ print-net-dev:
 # gets.
 print-prism-cmdline:
 	@echo '$(CMDLINE_prism)'
+
+# The display device line `make prism` boots with, for GPU and the GOP mode
+# given: test_prism_boot.sh boots its machines on it.
+print-prism-video:
+	@echo '$(PRISM_VIDEO)'
 
 print-shell-cmdline:
 	@echo '$(CMDLINE_shell)'
@@ -797,7 +813,7 @@ help:
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
-	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window"
+	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 (GOP_WIDTH/GOP_HEIGHT) on a virtio-gpu, so resizing the window resizes the guest; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=vga boots the std VGA's GOP framebuffer instead; GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window"
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"

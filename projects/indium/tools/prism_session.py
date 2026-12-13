@@ -2343,6 +2343,88 @@ def vga_lfb_address(qmp) -> int | None:
     return None
 
 
+# The RAM search for a virtio-gpu's guest frame: how much is read at a time,
+# and q35's split of guest RAM around the PCI hole (below 2.75 GiB it is all
+# low; above, the low part ends at 2 GiB and the rest starts at 4 GiB).
+LOCATE_CHUNK = 64 << 20
+Q35_ALL_LOW_BELOW = 0xB0000000
+Q35_LOW_END = 0x80000000
+HIGH_RAM_START = 1 << 32
+# The X bytes a session may leave in its BGRX pixels.
+FRAME_PADS = (0x00, 0xFF)
+# The fewest colours the searched row may have: a plainer one matches any
+# run of RAM that colour (zeroed memory matches a black screen).
+LOCATE_MIN_COLOURS = 8
+
+
+def guest_ram(qmp) -> list[tuple[int, int]]:
+    """The (address, size) runs of a q35 guest's RAM, low first; none when
+    QEMU does not say how much there is."""
+    reply = qmp.call("query-memory-size-summary")
+    size = reply.get("return", {}).get("base-memory")
+    if not size:
+        return []
+    low = size if size < Q35_ALL_LOW_BELOW else Q35_LOW_END
+    return [(0, low)] + ([(HIGH_RAM_START, size - low)] if size > low else [])
+
+
+def bgrx_row(width: int, rgb: bytes, y: int, pad: int) -> bytes:
+    """Row `y` of a screendump's RGB pixels as a frame holds it: B, G, R, pad."""
+    row = rgb[y * width * 3:(y + 1) * width * 3]
+    out = bytearray([pad]) * (width * 4)
+    out[0::4], out[1::4], out[2::4] = row[2::3], row[1::3], row[0::3]
+    return bytes(out)
+
+
+def locate_guest_frame(qmp, path: Path, chunk: int = LOCATE_CHUNK) -> tuple[int, int] | None:
+    """(physical address, bytes a row) of the frame a virtio-gpu scans out,
+    found in guest RAM by the screen's own pixels, for a machine with no
+    COM1 to name it. The screendump's busiest row is searched for, at each
+    X byte a session may write, rows `width * 4` bytes apart; a place counts
+    only where rows across the screen match too, so a copy of one row in a
+    client's buffer is passed over. None when no place in RAM holds it, or
+    the screen is too plain to tell one place from another."""
+    shot = screendump(qmp, path)
+    if shot is None:
+        return None
+    width, height, rgb = shot
+    pitch = width * 4
+
+    def distinct(y: int) -> int:
+        row = rgb[y * width * 3:(y + 1) * width * 3]
+        return len({row[i:i + 3] for i in range(0, len(row), 3)})
+
+    key = max(range(height), key=distinct)
+    if distinct(key) < LOCATE_MIN_COLOURS:
+        return None
+    checks = [(key + height * k // 3) % height for k in (1, 2)]
+    raw = path.with_suffix(".ram")
+
+    def pmem(addr: int, size: int) -> bytes | None:
+        raw.unlink(missing_ok=True)
+        reply = qmp.call("pmemsave", val=addr, size=size, filename=str(raw))
+        if "error" in reply or not raw.exists():
+            return None
+        return raw.read_bytes()
+
+    for pad in FRAME_PADS:
+        needle = bgrx_row(width, rgb, key, pad)
+        for start, size in guest_ram(qmp):
+            addr = start
+            while addr < start + size:
+                span = min(chunk + pitch, start + size - addr)
+                data = pmem(addr, span)
+                hit = -1 if data is None else data.find(needle)
+                while hit >= 0:
+                    base = addr + hit - key * pitch
+                    if base >= 0 and all(pmem(base + y * pitch, pitch) == bgrx_row(width, rgb, y, pad)
+                                         for y in checks):
+                        return (base, pitch)
+                    hit = data.find(needle, hit + 1)
+                addr += chunk
+    return None
+
+
 class FieldProbe:
     """Reads one rectangle of the screen, as RGB rows, for the key timings.
 
@@ -2351,7 +2433,8 @@ class FieldProbe:
     more on a loaded host) cannot see. So the probe reads the rectangle's
     rows out of guest-visible memory with pmemsave: the std VGA's
     framebuffer, or on a virtio-gpu the guest `frame` (address, bytes a row)
-    the device presents, FLUSH_HZ times a second. It does so once those
+    the device presents, FLUSH_HZ times a second, as COM1 named it or, with
+    no COM1, as locate_guest_frame finds it. It does so once those
     bytes match a screendump's pixels; on any other machine, or when they
     never match, it reads screendumps. `how` says which."""
 
@@ -2362,10 +2445,12 @@ class FieldProbe:
         lfb = vga_lfb_address(qmp)
         if lfb is not None:
             self.base, self.pitch, memory = lfb, None, "framebuffer"
-        elif frame is not None:
-            (self.base, self.pitch), memory = frame, "guest frame"
         else:
-            self.base, self.pitch, memory = None, None, None
+            frame = frame or locate_guest_frame(qmp, path)
+            if frame is not None:
+                (self.base, self.pitch), memory = frame, "guest frame"
+            else:
+                self.base, self.pitch, memory = None, None, None
         self.how = "screendump"
         for _ in range(PROBE_PROOFS if self.base is not None else 0):
             shot = screendump(qmp, path)

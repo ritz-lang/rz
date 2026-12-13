@@ -119,7 +119,8 @@ def test_the_gate_boots_the_same_hda_silently():
     assert argv[argv.index("-audiodev") + 1] == "none,id=snd0", argv
 
     text = PRISM_BOOT_SCRIPT.read_text()
-    start = text.index("qemu_machine=(")
+    assert '"${machine_tail[@]}")' in text[text.index("qemu_machine=("):], "the shared machine's tail"
+    start = text.index("machine_tail=(")
     block = text[start:text.index("\n)", start)]
     for word in ('"${hda_devices[@]}"', '-audiodev "none,id=snd0"'):
         assert word in block, (word, block)

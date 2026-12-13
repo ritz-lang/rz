@@ -100,7 +100,7 @@ NET_DEV = ("virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,"
 IOMMU = "-device intel-iommu,intremap=on,eim=on"
 MACHINE = "-machine q35,kernel-irqchip=split"
 
-# The Prism boot's GOP mode: QEMU advertises it in the VGA
+# The Prism boot's GOP mode: QEMU advertises it in the display
 # device's EDID. The loader walks the firmware's modes and sets the largest
 # direct-colour one within 1920x1080, and the session draws
 # its font 1:1 at that size. The boot asks for 1600x900 and the driver
@@ -109,7 +109,13 @@ GOP_WIDTH = 1600
 GOP_HEIGHT = 900
 GOP_MIN_WIDTH = 1400
 GOP_MIN_HEIGHT = 900
-VIDEO_DEV = f"VGA,edid=on,xres={GOP_WIDTH},yres={GOP_HEIGHT}"
+# `make prism`'s display: a 2D virtio-gpu at the GOP mode, so
+# the window resizes the guest live, beside no std VGA. GPU=vga is the
+# GOP-only fallback, GPU=venus the vulkan stage's Venus device.
+VGPU_DEV = f"virtio-gpu-pci,edid=on,xres={GOP_WIDTH},yres={GOP_HEIGHT},hostmem=256M"
+VGA_DEV = f"VGA,edid=on,xres={GOP_WIDTH},yres={GOP_HEIGHT}"
+VENUS_DEV = ("virtio-gpu-gl-pci,edid=on,xres=1920,yres=1080,blob=on,"
+             "hostmem=1024M,venus=on")
 # The keyboard the display server reads key events from: the one the gate's
 # Prism boot types its login into. `romfile=` keeps OVMF from scanning it.
 KEYBOARD_DEV = "virtio-keyboard-pci,romfile="
@@ -163,10 +169,10 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     assert "file=fat:build/boot/prism," in qemu, qemu
     assert "build/boot/shell" not in qemu and "indium.iso" not in qemu, qemu
     assert "-cdrom" not in qemu, qemu
-    # The GOP mode is the VGA device's EDID, not QEMU's
-    # default -vga std.
-    assert f"-device {VIDEO_DEV}" in qemu, qemu
-    assert "-vga std" not in qemu, qemu
+    # The GOP mode is the virtio-gpu's EDID, and QEMU's default std VGA
+    # is off.
+    assert f"-vga none -device {VGPU_DEV}" in qemu, qemu
+    assert "-vga std" not in qemu and "VGA," not in qemu, qemu
     # KVM where QEMU starts under it, else TCG: the line runs
     # through tools/prism_qemu.sh, which appends harland's accel.sh choice,
     # and names no accelerator or CPU of its own.
@@ -183,26 +189,38 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
         assert run.stdout.splitlines()[-1] == f"qemu {args}", run.stdout
 
 
+def _print_prism_video(*extra: str) -> list[str]:
+    """`make print-prism-video`'s words: the display device line `make
+    prism` boots with, which test_prism_boot.sh reads too."""
+    r = subprocess.run(["make", "-s", "--no-print-directory", "-C", str(INDIUM),
+                        "print-prism-video", *extra],
+                       capture_output=True, text=True, timeout=60, check=True)
+    return r.stdout.split()
+
+
 def _boot_script_devices() -> list[str]:
-    """The `-device` values of test_prism_boot.sh's shared machine
-    (`qemu_machine=( ... )`), with the script's NIC and GOP variables
-    expanded."""
+    """The `-device` values of test_prism_boot.sh's shared machine, its
+    head, `make prism`'s display and its tail
+    (`qemu_machine=("${machine_head[@]}" "${VGPU_VIDEO[@]}" ...)`), with the
+    script's NIC variable expanded."""
     text = BOOT_SCRIPT.read_text()
-    start = text.index("qemu_machine=(")
-    block = text[start:text.index("\n)", start)]
-    words = {"$NIC_DEV": NET_DEV, "$GOP_WIDTH": str(GOP_WIDTH),
-             "$GOP_HEIGHT": str(GOP_HEIGHT)}
+    assert ('qemu_machine=("${machine_head[@]}" "${VGPU_VIDEO[@]}" "${machine_tail[@]}")'
+            in text), "the shared machine is the head, make prism's display and the tail"
+    assert 'read -r -a VGPU_VIDEO <<< "$(prism_video)"' in text, text
     devices = []
-    for value in re.findall(r'-device "([^"]+)"', block):
-        for name, word in words.items():
-            value = value.replace(name, word)
-        devices.append(value)
-    if '"${hda_devices[@]}"' in block:
-        # The HD Audio devices come from harland/tools/hda_qemu.sh, the
-        # definition `make prism` uses too.
-        hda = subprocess.run(["bash", str(HDA_QEMU), "snd0"], capture_output=True,
-                             text=True, check=True).stdout.splitlines()
-        devices += [hda[i + 1] for i, w in enumerate(hda) if w == "-device"]
+    for name in ("machine_head", "machine_tail"):
+        start = text.index(f"\n{name}=(")
+        block = text[start:text.index("\n)", start)]
+        devices += [value.replace("$NIC_DEV", NET_DEV)
+                    for value in re.findall(r'-device "([^"]+)"', block)]
+        if '"${hda_devices[@]}"' in block:
+            # The HD Audio devices come from harland/tools/hda_qemu.sh, the
+            # definition `make prism` uses too.
+            hda = subprocess.run(["bash", str(HDA_QEMU), "snd0"], capture_output=True,
+                                 text=True, check=True).stdout.splitlines()
+            devices += [hda[i + 1] for i, w in enumerate(hda) if w == "-device"]
+    video = _print_prism_video()
+    devices += [video[i + 1] for i, w in enumerate(video) if w == "-device"]
     return devices
 
 
@@ -238,26 +256,16 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
     assert sorted(make_devices) == sorted(script_devices), (make_devices, script_devices)
 
 
-def _boot_script_venus_device() -> str:
-    """The Venus virtio-gpu test_prism_boot.sh's vulkan stage boots, with
-    the script's variables expanded."""
-    text = BOOT_SCRIPT.read_text()
-    words = {name: re.search(rf"^{name}=(\S+)$", text, re.M).group(1)
-             for name in ("VGPU_WIDTH", "VGPU_HEIGHT", "VENUS_HOSTMEM_MIB")}
-    device = re.search(r'qemu_venus\+=\(-vga none -device "([^"]+)"\)', text).group(1)
-    for name, word in words.items():
-        device = device.replace("${" + name + "}", word).replace("$" + name, word)
-    return device
-
-
 @pytest.mark.integration
 def test_prism_target_machine_takes_gop_mode_and_gpu_parameters():
     """Make variables a person or a test sets reshape `make prism`'s machine.
     AGAST #5459: the boot asks for a 1600x900 frame, and GOP_WIDTH and
-    GOP_HEIGHT raise it. AGAST #6352: the default machine has a VGA device
-    and no virtio-gpu, so `vulkan-samples sweep` typed in its terminal gets
-    the kernel's ENODEV. GPU=venus boots the gate's Venus device in the VGA
-    device's place and a GL window, which a virtio-gpu-gl device needs.
+    GOP_HEIGHT raise it. AGAST #5961: the default machine's display is a 2D
+    virtio-gpu at that mode, and GPU=vga is the std VGA, the GOP-only
+    fallback. AGAST #6352: neither is Venus, so `vulkan-samples sweep` typed
+    in its terminal gets the kernel's ENODEV. GPU=venus boots the gate's
+    Venus device in their place and a GL window, which a virtio-gpu-gl
+    device needs.
     QEMU_DISPLAY still overrides the window. Guest RAM is not fd-backed:
     with a memfd behind it, QEMU 10.2.1 crashes freeing a blob that was
     unmapped (cpr_delete_fd on the blob's nameless region), which the kernel
@@ -267,16 +275,22 @@ def test_prism_target_machine_takes_gop_mode_and_gpu_parameters():
     plain = _qemu_line(r.stdout)
     assert f"xres={GOP_WIDTH}" in plain and f"yres={GOP_HEIGHT}" in plain, plain
     assert GOP_WIDTH >= GOP_MIN_WIDTH and GOP_HEIGHT >= GOP_MIN_HEIGHT
-    assert f"-device {VIDEO_DEV}" in plain and "venus" not in plain, plain
+    assert f"-vga none -device {VGPU_DEV}" in plain and "venus" not in plain, plain
     assert "-display" not in plain, plain
     wide = _make("prism", extra=("GOP_WIDTH=1920", "GOP_HEIGHT=1080"))
     assert wide.returncode == 0, wide.stderr
     assert "xres=1920,yres=1080" in _qemu_line(wide.stdout)
+    vga = _make("prism", extra=("GPU=vga",))
+    assert vga.returncode == 0, vga.stderr
+    vga_qemu = _qemu_line(vga.stdout)
+    assert f"-device {VGA_DEV}" in vga_qemu, vga_qemu
+    assert "virtio-gpu" not in vga_qemu and "-vga none" not in vga_qemu, vga_qemu
+    assert "-display" not in vga_qemu, vga_qemu
     venus = _make("prism", extra=("GPU=venus",))
     assert venus.returncode == 0, venus.stderr
     qemu = _qemu_line(venus.stdout)
-    assert f"-vga none -device {_boot_script_venus_device()}" in qemu, qemu
-    assert VIDEO_DEV not in qemu, qemu
+    assert f"-vga none -device {VENUS_DEV}" in qemu, qemu
+    assert VGPU_DEV not in qemu and VGA_DEV not in qemu, qemu
     assert "memory-backend-memfd" not in qemu, qemu
     assert "memory-backend-memfd" not in BOOT_SCRIPT.read_text(), "the vulkan stage's machine"
     assert "-display gtk,gl=on" in qemu, qemu
@@ -809,15 +823,40 @@ def test_prism_boot_script_boots_the_split_session_to_prismterm_on_prismd():
 
 @pytest.mark.unit
 def test_prism_boot_script_asks_for_the_large_gop_mode():
-    """AGAST #5459: the script boots the same machine at a VGA EDID mode of
+    """AGAST #5459: the script boots the same machine at an EDID mode of
     at least 1400x900, with the size overridable like the Makefile's, and
-    requires the driver's resolution line in the result."""
+    requires the driver's resolution line in the result. AGAST #5961: the
+    display is the Makefile's, at the script's mode, for each GPU."""
     text = BOOT_SCRIPT.read_text()
     assert 'GOP_WIDTH="${GOP_WIDTH:-1600}"' in text, text
     assert 'GOP_HEIGHT="${GOP_HEIGHT:-900}"' in text, text
-    assert "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" in text, text
+    assert 'print-prism-video \\\n        GOP_WIDTH="$GOP_WIDTH" GOP_HEIGHT="$GOP_HEIGHT" "$@"' in text, text
+    for video in ('VGPU_VIDEO <<< "$(prism_video)"', 'VGA_VIDEO <<< "$(prism_video GPU=vga)"',
+                  'VENUS_VIDEO <<< "$(prism_video GPU=venus)"'):
+        assert f"read -r -a {video}" in text, video
+    assert "VGA,edid" not in text and "virtio-gpu-pci,edid" not in text, "a display not the Makefile's"
     assert "-vga std" not in text, text
     assert "RESOLUTION" in text, text
+
+
+    # Every boot but the vga stage's is on `make prism`'s virtio-gpu, and the
+    # serial boot proves the kernel scanned the session out on it at the GOP
+    # mode. The vga stage boots the std VGA, the GOP-only fallback, where
+    # the kernel must find no virtio-gpu.
+    assert "vga" in _all_stages() and "virtio-gpu" not in _all_stages()
+    serial = text[text.index("stage_serial() {"):text.index("\n}\n", text.index("stage_serial() {"))]
+    assert 'vgpu_up "$log" "$out" || rc=1' in serial, serial
+    vgpu_up = text[text.index("vgpu_up() {"):]
+    vgpu_up = vgpu_up[:vgpu_up.index("\n}\n")]
+    for check in ('"${GOP_WIDTH}x${GOP_HEIGHT}"', '"[OK] VirtIO GPU"',
+                  '"Scanout 0: ${GOP_WIDTH}x${GOP_HEIGHT}"', '${VGPU_HOSTMEM_MIB} MiB'):
+        assert check in vgpu_up, check
+    vga = text[text.index("stage_vga() {"):]
+    vga = vga[:vga.index("\n}\n")]
+    assert 'boot vga "file:$log" vga' in vga, vga
+    assert 'if grep -aqF "[OK] VirtIO GPU" "$log"; then' in vga, vga
+    assert 'frame_large_enough "VGA" "$out"' in vga, vga
+    assert '[ "$scenario" = "vga" ] && machine=("${qemu_vga[@]}")' in text
 
 
 @pytest.mark.unit
@@ -1085,7 +1124,7 @@ def test_prism_boot_script_reports_where_the_time_went(tmp_path, monkeypatch):
     its BOOT split from the kernel's timestamps, and the run a TIME line."""
     text = BOOT_SCRIPT.read_text()
     assert 'echo "TIME ' in text, text
-    for boot in ("serial", "virtio-gpu", "m1", "prismd"):
+    for boot in ("serial", "vga", "m1", "prismd"):
         assert f"    boot_times {boot} " in text, boot
     for tool in ("prism_session.py", "prism_m1.py"):
         source = (INDIUM / "tools" / tool).read_text()
@@ -1683,6 +1722,8 @@ class _FakeVga:
         self.calls.append(cmd)
         if cmd == "query-pci":
             return {"return": [{"bus": 0, "devices": self.pci}]}
+        if cmd == "query-memory-size-summary":
+            return {"error": {"desc": "the framebuffer is all this fake models"}}
         if cmd == "pmemsave":
             off = args["val"] - _LFB
             if off < 0 or off + args["size"] > len(self.fb):
@@ -1702,6 +1743,52 @@ class _FakeVga:
 
 
 _STD_VGA = _pci_device(0x1234, 0x1111, 0x0300, _LFB)
+
+
+class _FakeRam(_FakeVga):
+    """A virtio-gpu machine's RAM as QMP sees it: `query-memory-size-summary`
+    and `pmemsave` anywhere in it, zeros but for the guest frame at `at`,
+    whose X bytes are `pad`, and any decoy rows."""
+
+    def __init__(self, width: int, height: int, pci: list[dict], at: int,
+                 pad: int = 0, skew: bool = False):
+        super().__init__(width, height, pci, skew=skew)
+        for i in range(3, len(self.fb), 4):
+            self.fb[i] = pad
+        self.at, self.pad = at, pad
+        self.size = at + len(self.fb) + 0x2000
+        self.decoys: dict[int, bytes] = {}
+
+    def put(self, x: int, y: int, rgb: tuple[int, int, int]) -> None:
+        super().put(x, y, rgb)
+        self.fb[y * self.stride + x * 4 + 3] = self.pad
+
+    def busiest_row(self) -> int:
+        """The row with the most distinct pixels, the one a search keys on."""
+        rows = [self.fb[y * self.stride:(y + 1) * self.stride] for y in range(self.height)]
+        return max(range(self.height), key=lambda y: len({bytes(rows[y][i:i + 3])
+                                                          for i in range(0, self.stride, 4)}))
+
+    def decoy(self, addr: int, row: int) -> None:
+        """A copy of one row of the frame at `addr`, outside the frame."""
+        self.decoys[addr] = bytes(self.fb[row * self.stride:(row + 1) * self.stride])
+
+    def call(self, cmd: str, **args) -> dict:
+        if cmd == "query-memory-size-summary":
+            self.calls.append(cmd)
+            return {"return": {"base-memory": self.size}}
+        if cmd == "pmemsave":
+            self.calls.append(cmd)
+            start, size = args["val"], args["size"]
+            if start < 0 or start + size > self.size:
+                return {"error": {"desc": "out of range"}}
+            ram = bytearray(self.size)
+            for addr, data in self.decoys.items():
+                ram[addr:addr + len(data)] = data
+            ram[self.at:self.at + len(self.fb)] = self.fb
+            Path(args["filename"]).write_bytes(bytes(ram[start:start + size]))
+            return {"return": {}}
+        return super().call(cmd, **args)
 
 
 @pytest.mark.unit
@@ -1793,6 +1880,26 @@ def test_field_probe_reads_a_virtio_gpu_field_from_the_guest_frame(tmp_path):
     boot = gpu[gpu.index("pub fn virtio_gpu_boot()"):]
     assert 'klog("      Frame: 0x")' in boot and 'klog(" bytes a row\\n")' in boot, boot[:1500]
 
+
+    # No COM1 (`make prism`'s machine): the probe finds the frame in guest
+    # RAM by the screen's pixels, at whatever X byte the session writes, and
+    # takes it only where rows across the screen match, so a copy of one
+    # row elsewhere (a client's buffer) is passed over.
+    for pad in (0x00, 0xFF):
+        ram = _FakeRam(16, 8, [vgpu], at=0x3000, pad=pad)
+        ram.decoy(0x1000, row=ram.busiest_row())
+        assert ps.locate_guest_frame(ram, tmp_path / "find.ppm", chunk=0x800) == (0x3000, 64)
+        probe = ps.FieldProbe(ram, tmp_path / "key.ppm", rect)
+        assert probe.how == "guest frame", probe.how
+        ram.put(3, 2, (9, 9, 9))
+        w, _h, rgb = ps.screendump(ram, tmp_path / "check.ppm")
+        assert probe.read() == ps.rect_rgb(w, rgb, rect)
+    blank = _FakeRam(16, 8, [vgpu], at=0x3000)
+    blank.fb[:] = bytes(len(blank.fb))
+    assert ps.locate_guest_frame(blank, tmp_path / "find.ppm", chunk=0x800) is None
+    elsewhere = _FakeRam(16, 8, [vgpu], at=0x3000, skew=True)
+    assert ps.locate_guest_frame(elsewhere, tmp_path / "find.ppm", chunk=0x800) is None
+    assert ps.FieldProbe(elsewhere, tmp_path / "key.ppm", rect).how == "screendump"
 
 @pytest.mark.unit
 def test_a_gl_display_is_read_from_the_guest_frame(tmp_path):

@@ -9,10 +9,16 @@ note says what QEMU can do, what Harland does today and what we build.
   once (`harland/boot/src/main.ritz` `init_graphics`, `boot_abi/src/gop.ritz`
   `choose_mode`). The kernel only reports and maps that framebuffer
   (`syscall/runtime/framebuffer.ritz`); nothing changes the mode later.
-- `make prism` runs QEMU with `-device VGA,edid=on,xres=1600,yres=900`
-  (`indium/Makefile` `PRISM_VIDEO`). The size is fixed when QEMU starts.
-- Prism has a 2D virtio-gpu driver (`prism/src/backend/virtio_gpu*.ritz`)
-  that runs only against a mock. #5821 puts it on a real Harland device.
+- `make prism` runs QEMU with `-vga none -device
+  virtio-gpu-pci,edid=on,xres=1600,yres=900,hostmem=256M` (`indium/Makefile`
+  `PRISM_VIDEO`, #5961): the window's size reaches the guest live.
+  `GPU=vga` boots `-device VGA,edid=on,xres=1600,yres=900`, the GOP-only
+  fallback, whose size is fixed when QEMU starts. The Prism boot gate runs
+  every session on the virtio-gpu and one, the `vga` stage, on the VGA.
+- Prism's 2D virtio-gpu wire (`prism/src/backend/virtio_gpu*.ritz`) runs
+  on the kernel's virtio-gpu device (#5821), which rescans and re-scans out
+  on a display-change event (#5959); prismd and prism-wm follow the new
+  size (#5960). The gate's `resize` stage proves it.
 - prism-wm already re-lays out and sends `Configure` to every surface when
   the area changes, so the client side of a resize exists.
 
@@ -43,7 +49,8 @@ Do it on virtio-gpu, natively, with no agent:
    {width, height}` input event, reallocates its back buffer, and prism-wm
    re-lays out with the new area (the existing `Configure` path).
 4. `make prism` switches to `-device virtio-gpu-pci` once the gate passes
-   on it, keeping `VGA` for the GOP-only fallback and real hardware.
+   on it, keeping `VGA` for the GOP-only fallback and real hardware (done,
+   #5961).
 
 Real hardware and std VGA keep the boot-time mode; a later card can offer a
 mode list from EDID at boot, but not live resize.

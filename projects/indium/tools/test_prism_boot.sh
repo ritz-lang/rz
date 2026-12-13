@@ -24,11 +24,11 @@
 # QEMU runs the translating machine of `make prism` (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
-# is read back with QMP screendumps through tools/prism_session.py. The VGA
-# device advertises a 1600x900 EDID mode (GOP_WIDTH/GOP_HEIGHT); the loader
-# walks the firmware's modes and sets the largest direct-colour one within
-# 1920x1080, and the session draws its font 1:1 at whatever
-# size that is, so the grid is the frame's and not a doubled small grid.
+# is read back with QMP screendumps through tools/prism_session.py. The
+# display is `make prism`'s virtio-gpu (print-prism-video), at a 1600x900
+# EDID mode (GOP_WIDTH/GOP_HEIGHT): the firmware's GOP and the kernel's
+# scanout are that mode, and the session draws its font 1:1 at it, so the
+# grid is the frame's and not a doubled small grid.
 # The driver refuses a frame under 1400x900. A second
 # boot attaches `-serial file:...`: init starts the session and runs no
 # other program, so no tool's output may reach that transcript, and both
@@ -89,10 +89,13 @@
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
 #
-# A virtio-gpu boot repeats it on a machine whose only display is a
-# virtio-gpu-pci: the kernel's driver shows the frame the
-# session paints with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, and the
-# screendumps are the device's scanout.
+# Every boot's screendumps are the virtio-gpu's scanout: the kernel's
+# driver shows the frame the session paints with TRANSFER_TO_HOST_2D and
+# RESOURCE_FLUSH, and the serial boot proves the kernel brought the device
+# up at the GOP mode. A VGA boot repeats the session on the std VGA, the
+# GOP-only fallback (`make prism GPU=vga`): no virtio-gpu, the frame the
+# firmware's GOP set up, which the loader makes the largest mode within
+# 1920x1080.
 #
 # The M1.5 stage boots the split session, `-- mode=prism-v2`: `prismd`
 # and `prism-session`, which runs `prism-greeter` and, after the login, one
@@ -116,12 +119,12 @@
 #                        `make prism`'s, `-- mode=prism`; the M1.5 stage
 #                        always boots `-- mode=prism-v2`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
-#        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
+#        GOP_WIDTH=W GOP_HEIGHT=H  the display's EDID mode (default 1600x900)
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
-#                        ps2, virtio-gpu, resize (the virtio-gpu machine's
-#                        window resized live, smaller then larger),
+#                        ps2, vga (the std VGA's GOP fallback), resize
+#                        (the window resized live, smaller then larger),
 #                        vkcube, doom, dash, panda
 #                        (/bin/panda's window over ivshmem), steven (a
 #                        scripted steven session makes, builds and runs
@@ -184,7 +187,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 virtio-gpu resize vkcube doom dash panda steven split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan"
@@ -246,7 +249,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu resize vkcube doom dash panda steven vulkan m1 home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -255,8 +258,8 @@ cleanup() {
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
         fi
-        if [ -e "$WORK/virtio-gpu-serial.log" ]; then
-            cp "$WORK/virtio-gpu-serial.log" "$KEEP_WORK/prism-virtio-gpu-serial.log"
+        if [ -e "$WORK/vga-serial.log" ]; then
+            cp "$WORK/vga-serial.log" "$KEEP_WORK/prism-vga-serial.log"
         fi
         if [ -e "$WORK/resize/serial.log" ]; then
             cp "$WORK/resize/serial.log" "$KEEP_WORK/prism-resize-serial.log"
@@ -332,18 +335,41 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+# The display: `make prism`'s (print-prism-video), a virtio-gpu at the GOP
+# mode. The kernel's virtio-gpu driver puts scanout 0 on a guest frame and
+# shows it with TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, so a screendump that
+# holds the session proves that path. -vga none: QEMU adds its standard VGA
+# beside a virtio-gpu-pci, and a screendump would read that one. The vga
+# stage boots the std VGA instead, the GOP-only fallback (GPU=vga).
+prism_video() {
+    make -s --no-print-directory -C "$INDIUM_DIR" print-prism-video \
+        GOP_WIDTH="$GOP_WIDTH" GOP_HEIGHT="$GOP_HEIGHT" "$@"
+}
+read -r -a VGPU_VIDEO <<< "$(prism_video)"
+read -r -a VGA_VIDEO <<< "$(prism_video GPU=vga)"
+read -r -a VENUS_VIDEO <<< "$(prism_video GPU=venus)"
+[ ${#VGPU_VIDEO[@]} -gt 0 ] && [ ${#VGA_VIDEO[@]} -gt 0 ] && [ ${#VENUS_VIDEO[@]} -gt 0 ] \
+    || setup_error "make print-prism-video gave no display device"
+# The host-visible region the Makefile gives the virtio-gpu, which the
+# kernel finds through its capability and reports.
+[[ "${VGPU_VIDEO[*]}" =~ hostmem=([0-9]+)M ]] \
+    || setup_error "make print-prism-video gave the virtio-gpu no hostmem"
+VGPU_HOSTMEM_MIB="${BASH_REMATCH[1]}"
+
 # The machine under test, shared by every boot: q35 with an IOMMU
 # (-device intel-iommu,intremap=on,eim=on) in front of the VirtIO NIC, the
-# large VGA EDID mode, the keyboard the display server reads, `make prism`'s
+# display, the keyboard the display server reads, `make prism`'s
 # HD Audio (harland/tools/hda_qemu.sh) on a silent audiodev, and the ESP.
-# A boot adds its own serial and display flags.
+# A boot adds its own serial and display flags; a machine below swaps the
+# display by putting other words between machine_head and machine_tail.
 mapfile -t hda_devices < <(bash "$ROOT_DIR/projects/harland/tools/hda_qemu.sh" snd0)
-qemu_machine=(
+machine_head=(
     "${ACCEL_ARGS[@]}" -smp 4 -m 2G
     "-machine" "q35,kernel-irqchip=split"
     -device "intel-iommu,intremap=on,eim=on"
     -device "$NIC_DEV" -netdev "user,id=net0"
-    -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT"
+)
+machine_tail=(
     -device "virtio-keyboard-pci,romfile="
     -device "virtio-tablet-pci"
     "${hda_devices[@]}"
@@ -352,7 +378,13 @@ qemu_machine=(
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
     -drive "format=raw,file=fat:rw:$WORK/esp"
 )
-if [ ${#vars[@]} -gt 0 ]; then qemu_machine+=("${vars[@]}"); fi
+if [ ${#vars[@]} -gt 0 ]; then machine_tail+=("${vars[@]}"); fi
+qemu_machine=("${machine_head[@]}" "${VGPU_VIDEO[@]}" "${machine_tail[@]}")
+
+# The same machine on the std VGA: the linear framebuffer the firmware's GOP
+# set up, which the display scans out by itself. The kernel finds no
+# virtio-gpu and the session draws on the GOP frame, as on real hardware.
+qemu_vga=("${machine_head[@]}" "${VGA_VIDEO[@]}" "${machine_tail[@]}")
 
 # The same machine with no virtio keyboard: QEMU's PS/2 keyboard on the
 # i8042 is the only one, as on a bare PC or a QEMU window started without
@@ -368,30 +400,6 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_ps2+=("${qemu_machine[$i]}")
 done
 
-# The same machine with a virtio-gpu in place of the VGA device: no linear
-# framebuffer the display scans out by itself. The kernel's virtio-gpu
-# driver puts scanout 0 on a guest frame and shows it with
-# TRANSFER_TO_HOST_2D and RESOURCE_FLUSH, so a screendump that holds the
-# session proves that path. The device's mode is the one the loader
-# picks on the VGA boots, the largest within 1920x1080, so the session's
-# grid is theirs. hostmem gives the device a host-visible shared memory
-# region, which the kernel finds through its capability and reports.
-VGPU_WIDTH=1920
-VGPU_HEIGHT=1080
-VGPU_HOSTMEM_MIB=256
-qemu_vgpu=()
-for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
-    if [ "${qemu_machine[$i]}" = "-device" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" ]; then
-        # -vga none: QEMU adds its standard VGA beside a virtio-gpu-pci,
-        # and a screendump would read that one.
-        qemu_vgpu+=(-vga none -device "virtio-gpu-pci,edid=on,xres=$VGPU_WIDTH,yres=$VGPU_HEIGHT,hostmem=${VGPU_HOSTMEM_MIB}M")
-        i=$((i + 1))
-        continue
-    fi
-    qemu_vgpu+=("${qemu_machine[$i]}")
-done
-
 # The vulkan boot: its own ESP, whose image adds the samples' SPIR-V where
 # /bin/vulkan-samples reads it, on a machine whose display is a Venus
 # virtio-gpu (projects/prism/docs/GPU.md, "The gate").
@@ -401,22 +409,12 @@ done
 # that exits. The kernel presents with 2D commands, not SET_SCANOUT_BLOB,
 # so no guest-memory blob needs a dma-buf.
 VULKAN_ESP="$WORK/vulkan-esp"
-VENUS_HOSTMEM_MIB=1024
 qemu_venus=()
-for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
-    if [ "${qemu_machine[$i]}" = "-device" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" ]; then
-        qemu_venus+=(-vga none -device "virtio-gpu-gl-pci,edid=on,xres=$VGPU_WIDTH,yres=$VGPU_HEIGHT,blob=on,hostmem=${VENUS_HOSTMEM_MIB}M,venus=on")
-        i=$((i + 1))
-        continue
+for word in "${machine_head[@]}" "${VENUS_VIDEO[@]}" "${machine_tail[@]}"; do
+    if [ "$word" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+        word="format=raw,file=fat:rw:$VULKAN_ESP"
     fi
-    if [ "${qemu_machine[$i]}" = "-drive" ] \
-            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
-        qemu_venus+=(-drive "format=raw,file=fat:rw:$VULKAN_ESP")
-        i=$((i + 1))
-        continue
-    fi
-    qemu_venus+=("${qemu_machine[$i]}")
+    qemu_venus+=("$word")
 done
 
 # The same machine with a second virtio-blk-pci disk for /home, the
@@ -523,7 +521,7 @@ boot() {
     [ "$scenario" = "vkcube" ] && vk=(--vkcube)
     local machine=("${qemu_machine[@]}")
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
-    [ "$scenario" = "virtio-gpu" ] && machine=("${qemu_vgpu[@]}")
+    [ "$scenario" = "vga" ] && machine=("${qemu_vga[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
     [ "$scenario" = "dash" ] && vk=(--dash)
     [ "$scenario" = "dash" ] && [ "${PRISM_DASH_NET:-1}" = "1" ] \
@@ -695,7 +693,7 @@ boot_prismd() {
     local walker=$! rc=0
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -machine q35 \
-        -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        "${VGPU_VIDEO[@]}" \
         -device "virtio-keyboard-pci,romfile=" \
         -device "virtio-tablet-pci" \
         -qmp "unix:$dir/qmp.sock,server=on,wait=off" \
@@ -810,6 +808,24 @@ frame_large_enough() {
     fi
 }
 
+# The display check of a boot on `make prism`'s virtio-gpu: the kernel
+# brought the device up at the GOP mode and found its host-visible memory,
+# and the session's frame is that mode, read back from the device's
+# scanout. $1 is the boot's serial log, $2 its output.
+vgpu_up() {
+    if [ "$(resolution "$2")" != "${GOP_WIDTH}x${GOP_HEIGHT}" ]; then
+        echo "FAIL: the virtio-gpu session's frame is $(resolution "$2"), not ${GOP_WIDTH}x${GOP_HEIGHT} (AGAST #5961)" >&2
+        return 1
+    fi
+    if ! grep -aqF "[OK] VirtIO GPU" "$1" \
+            || ! grep -aqF "Scanout 0: ${GOP_WIDTH}x${GOP_HEIGHT}" "$1" \
+            || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$1"; then
+        echo "FAIL: the kernel did not bring the virtio-gpu up at ${GOP_WIDTH}x${GOP_HEIGHT} (AGAST #5821):" >&2
+        grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$1" | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+}
+
 # The firmware, loader and kernel's share of a boot, from the kernel's own
 # timestamps in its serial log.
 boot_times() {
@@ -912,6 +928,7 @@ stage_serial() {
             rc=1
         fi
         frame_large_enough "serial file" "$out" || rc=1
+        vgpu_up "$log" "$out" || rc=1
         boot_progress_reached_total "$log" || rc=1
     fi
     # init starts the session and nothing else: no tool's version or usage
@@ -931,6 +948,7 @@ stage_serial() {
     echo "PASS: Alt+Tab repaints only the two rims"
     echo "PASS: the arrow kept up with a 20 Hz pointer flick between two panes"
     echo "PASS: rz, ssh, scp, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
+    echo "PASS: the kernel scanned the session out on the virtio-gpu at ${GOP_WIDTH}x${GOP_HEIGHT}"
     echo "Indium first frame, serial file: $(frame_time "$out")s"
 }
 
@@ -954,38 +972,32 @@ stage_ps2() {
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
 }
 
-# The virtio-gpu boot: the same session on a machine whose only display is
-# a virtio-gpu, read back from the device's scanout. The
-# kernel must have brought the device up at the requested mode and found
-# its host-visible memory, and the whole session (login, shell, chords,
-# tools, logout) must reach the screen through its transfers and flushes.
-stage_virtio_gpu() {
-    local rc=0 out marker log="$WORK/virtio-gpu-serial.log"
-    out="$(boot virtio-gpu "file:$log" virtio-gpu)" || rc=1
+# The GOP fallback: the same session on the std VGA, a machine with no
+# virtio-gpu. The kernel must not have found one, and the whole session
+# (login, shell, chords) must reach the screen on the frame the firmware's
+# GOP set up.
+stage_vga() {
+    local rc=0 out marker log="$WORK/vga-serial.log"
+    out="$(boot vga "file:$log" vga)" || rc=1
     printf '%s\n' "$out"
-    boot_times virtio-gpu "$log"
+    boot_times vga "$log"
     if [ "$rc" -eq 0 ]; then
         for marker in "DESKTOP empty with the clock, no terminal" "TILE one terminal tile inside the margin" \
-                      "KEYLAG login" "ECHO before Enter" "CLEAR"; do
+                      "KEYLAG login" "ECHO before Enter" "CLEAR" "TILING both tiles" "${CHORD_MARKERS[@]}"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
-                echo "FAIL: the virtio-gpu boot did not report '$marker' (AGAST #5821)" >&2
+                echo "FAIL: the VGA boot did not report '$marker' (AGAST #5961)" >&2
                 rc=1
             fi
         done
-        if [ "$(resolution "$out")" != "${VGPU_WIDTH}x${VGPU_HEIGHT}" ]; then
-            echo "FAIL: the virtio-gpu session's frame is $(resolution "$out"), not ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821)" >&2
-            rc=1
-        fi
-        if ! grep -aqF "[OK] VirtIO GPU" "$log" \
-                || ! grep -aqF "Scanout 0: ${VGPU_WIDTH}x${VGPU_HEIGHT}" "$log" \
-                || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$log"; then
-            echo "FAIL: the kernel did not bring the virtio-gpu up at ${VGPU_WIDTH}x${VGPU_HEIGHT} (AGAST #5821):" >&2
-            grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$log" | sed 's/^/  serial: /' >&2
+        frame_large_enough "VGA" "$out" || rc=1
+        if grep -aqF "[OK] VirtIO GPU" "$log"; then
+            echo "FAIL: the kernel brought up a virtio-gpu on a machine with none (AGAST #5961)" >&2
             rc=1
         fi
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: on a virtio-gpu alone, the session reaches the screen at ${VGPU_WIDTH}x${VGPU_HEIGHT}"
+    echo "PASS: on the std VGA alone, the session reaches the GOP frame at $(resolution "$out")"
+    echo "Indium first frame, VGA: $(frame_time "$out")s"
 }
 
 # The live-resize boot: the virtio-gpu machine on QEMU's D-Bus display, its
@@ -1001,7 +1013,7 @@ stage_resize() {
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     out="$(python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
         --shots "$dir" --sizes "$RESIZE_SIZES" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_vgpu[@]}" \
+        qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" \
         -serial "file:$dir/serial.log")" || rc=$?
     printf '%s\n' "$out"
     [ "$rc" -eq 3 ] && setup_error "the resize stage needs dbus-daemon and gdbus"

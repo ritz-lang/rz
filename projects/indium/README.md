@@ -100,7 +100,8 @@ make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
 make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make image        # Build the one Indium image every mode boots
 make shell-image  # Build the image, the shell's boot volume and its Goliath disk
-make prism        # Boot straight into Indium: splash, compositor login, terminal; virtio keyboard, no serial console
+make prism        # Boot straight into Indium: splash, compositor login, terminal; virtio keyboard, no serial console; on a virtio-gpu, so resizing the window resizes the desktop
+make prism GPU=vga    # The same on the std VGA's GOP framebuffer, the fallback real hardware is like: no live resize
 make prism GPU=venus  # The same on a Venus virtio-gpu (a GL window), so `vulkan-samples` runs in its terminal
 make prism-image  # Build the image and Prism's boot volume (-- mode=prism)
 make test-uefi-gui # Boot with display (shows graphics)
