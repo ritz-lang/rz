@@ -25,11 +25,15 @@ has no `part_of`, so the comparison can be split across tests.
     closure_reference.py CORPUS ROOT [PART PARTS]
 
 A few queries (deckard's main, twice in the corpus) resolve a closure of
-~150 files and take seconds alone; most resolve a handful of files in
+~300 files and take seconds alone; most resolve a handful of files in
 milliseconds. Splitting PARTS-th-query-from-the-PART-th ignores that, so an
 unlucky stride can land several of the expensive ones in the same part
-while others get none. `--balance` fixes a corpus's `part_of` so that each
-part holds roughly the same total closure size instead:
+while others get none. And the parts run one after another on one store:
+on a cold one (a fresh CI runner) each module is parsed by the first part
+whose closures reach it, so the shared ones (ritzlib, its 1.4 MB
+unicode_tables) all land on the first parts. `--balance` fixes a corpus's
+`part_of` so that each part costs roughly the same when the parts run in
+order on a cold store, answering and parsing both counted:
 
     closure_reference.py --balance CORPUS ROOT PARTS
 """
@@ -53,6 +57,15 @@ from ritz_ast import Import  # noqa: E402
 # process may run on. Each sets RITZ_PATH per query, which a process of its
 # own makes safe.
 WORKERS = min(32, len(os.sched_getaffinity(0)))
+
+# Parsing this many bytes of source on a cold store costs ritz0 about what
+# answering costs per file of a closure on a warm one (over the whole
+# corpus: 1.5 us a byte, 5.8 ms a closure file).
+PARSE_BYTES_PER_FILE = 4000
+
+# The CPUs of the runner --balance sizes parts for: GitHub's ubuntu-latest,
+# where test-all runs on a cold store.
+RUNNER_CPUS = 4
 
 
 def answer(query: dict) -> dict:
@@ -188,24 +201,114 @@ def indices_of(corpus: dict, part: int, parts: int) -> range | list[int]:
     return [i for i, p in enumerate(json.loads(part_of)) if p == part]
 
 
+class ColdParts:
+    """Parts being filled with queries, and what each costs when the parts
+    run in order on a cold store, in closure files answered.
+
+    Answering a query costs its closure's file count plus one; a module of
+    `sizes` (bytes) costs its parse, paid by the first part whose closures
+    reach it. The pool spreads a part's work over RUNNER_CPUS, but a
+    query's answer and a module's parse are each one worker's, so a part
+    costs at least its longest answer plus its longest parse."""
+
+    def __init__(self, parts: int, sizes: dict[str, int]) -> None:
+        self.sizes = sizes
+        self.work = [0.0] * parts
+        self.longest_answer = [0.0] * parts
+        self.parsed: list[dict[str, float]] = [{} for _ in range(parts)]
+        self.first: dict[str, int] = {}
+        self.costs = [0.0] * parts
+
+    def parse(self, f: str) -> float:
+        return self.sizes[f] / PARSE_BYTES_PER_FILE
+
+    def _cost(self, work: float, longest_answer: float, parses: Iterable[float]) -> float:
+        return max(work / RUNNER_CPUS, longest_answer + max(parses, default=0.0))
+
+    def costs_with(self, files: list[str], part: int) -> list[float]:
+        """Every part's cost were a query whose closure is `files` added to
+        `part`. It takes over the parse of each of its modules a later part
+        parses first."""
+        answer = len(files) + 1
+        work = self.work[part] + answer
+        new: list[float] = []
+        lost: dict[int, set[str]] = {}
+        for f in files:
+            was = self.first.get(f)
+            if was is None or was > part:
+                new.append(self.parse(f))
+                work += self.parse(f)
+            if was is not None and was > part:
+                lost.setdefault(was, set()).add(f)
+        costs = list(self.costs)
+        costs[part] = self._cost(work, max(self.longest_answer[part], answer),
+                                 [*self.parsed[part].values(), *new])
+        for k, gone in lost.items():
+            kept = [c for f, c in self.parsed[k].items() if f not in gone]
+            costs[k] = self._cost(self.work[k] - sum(self.parse(f) for f in gone),
+                                  self.longest_answer[k], kept)
+        return costs
+
+    def add(self, files: list[str], part: int) -> None:
+        """Add a query whose closure is `files` to `part`."""
+        self.costs = self.costs_with(files, part)
+        self.work[part] += len(files) + 1
+        self.longest_answer[part] = max(self.longest_answer[part], len(files) + 1)
+        for f in files:
+            was = self.first.get(f)
+            if was is not None and was <= part:
+                continue
+            if was is not None:
+                del self.parsed[was][f]
+                self.work[was] -= self.parse(f)
+            self.parsed[part][f] = self.parse(f)
+            self.work[part] += self.parse(f)
+            self.first[f] = part
+
+
+def cold_loads(closures: list[list[str]], sizes: dict[str, int], part_of: list[int],
+               parts: int) -> list[float]:
+    """What each of `parts` parts costs (ColdParts) when query i, whose
+    closure is `closures[i]`, is in part `part_of[i]`."""
+    filled = ColdParts(parts, sizes)
+    for files, part in zip(closures, part_of):
+        filled.add(files, part)
+    return filled.costs
+
+
+def assign_parts(closures: list[list[str]], sizes: dict[str, int], parts: int) -> list[int]:
+    """The part of `parts` for each query whose closure is `closures`, so the
+    costliest part of cold_loads costs as little as greedy assignment finds:
+    the costliest query first, each to the part that leaves the costliest
+    part cheapest, then the part itself cheapest, then the later part (an
+    earlier part can then take over a later one's parses)."""
+    filled = ColdParts(parts, sizes)
+    own = [len(files) + 1 + sum(filled.parse(f) for f in files) for files in closures]
+    part_of = [0] * len(closures)
+    for i in sorted(range(len(closures)), key=lambda i: (-own[i], i)):
+        options = []
+        for p in range(parts):
+            costs = filled.costs_with(closures[i], p)
+            options.append((max(costs), costs[p], -p, p))
+        part_of[i] = min(options)[3]
+        filled.add(closures[i], part_of[i])
+    return part_of
+
+
 def balance(corpus_path: Path, root: str, parts: int) -> None:
-    """Resolve every query of `corpus_path` once to weigh it by its answer's
-    closure size, then write back a `part_of` that spreads that weight as
-    evenly as it can across `parts` parts (longest-processing-time first:
-    the heaviest query goes to the lightest part, then the next-heaviest,
-    and so on)."""
+    """Resolve every query of `corpus_path` once for its closure, then write
+    back the `part_of` assign_parts gives for `parts` parts, and print each
+    part's cold_loads to stderr."""
     text = corpus_path.read_text()
     corpus = json.loads(text.replace("<ROOT>", root))
     queries = resolved_queries(corpus)
     with ProcessPoolExecutor(WORKERS) as pool:
-        answers = pool.map(answer, queries, chunksize=1)
-        weights = [len(a.get("files", [])) + 1 for a in answers]
-    loads = [0] * parts
-    part_of = [0] * len(weights)
-    for weight, i in sorted(zip(weights, range(len(weights))), reverse=True):
-        lightest = min(range(parts), key=lambda p: (loads[p], p))
-        loads[lightest] += weight
-        part_of[i] = lightest
+        closures = [a.get("files", []) for a in pool.map(answer, queries, chunksize=1)]
+    sizes = {f: os.path.getsize(f) for files in closures for f in files}
+    part_of = assign_parts(closures, sizes, parts)
+    loads = cold_loads(closures, sizes, part_of, parts)
+    print("cold cost per part, in closure files: " + " ".join(f"{x:.0f}" for x in loads),
+          file=sys.stderr)
     original = json.loads(text)  # <ROOT> intact: the corpus on disk stays portable
     original["part_of"] = json.dumps(part_of)
     corpus_path.write_text(json.dumps(original, indent=1) + "\n")
