@@ -8576,7 +8576,7 @@ fn main() -> i32
 `@` is the reference operator now, so `@test` / `@inline` no longer parse as
 attributes:
 
-```ritz expect-error="Expected item, got AT"
+```ritz expect-error="cannot parse item starting at '@ test'"
 @test
 fn test_addition() -> i32
     0

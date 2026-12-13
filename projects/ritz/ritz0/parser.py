@@ -228,6 +228,29 @@ _OPENERS = {
 }
 _CLOSERS = (TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACKET2, TokenType.RBRACE)
 
+# What can start an item, in ritz1's words (its grammar's expected set where
+# no item parses): at a line's start, after `pub` and after `[[...]]`.
+ITEM_STARTS = "fn, pub, extern, var, const, struct, import, impl, trait, enum, type, async, [["
+ITEM_STARTS_AFTER_PUB = "fn, extern, var, const, struct, import, trait, enum, type, async"
+ITEM_STARTS_AFTER_ATTRS = "fn, pub, extern, var, const, struct, impl, enum, type, async, [["
+
+_LAYOUT_DESC = {
+    TokenType.EOF: "end of file",
+    TokenType.NEWLINE: "end of line",
+    TokenType.INDENT: "indent",
+    TokenType.DEDENT: "dedent",
+}
+
+
+def _lexeme(tok: Token) -> str:
+    """The token as written in the source."""
+    return str(tok.raw if tok.raw is not None else tok.value)
+
+
+def _token_desc(tok: Token) -> str:
+    """A token as a diagnostic names it: ritz1's eprint_token_desc."""
+    return _LAYOUT_DESC.get(tok.type) or f"'{_lexeme(tok)}'"
+
 
 def block_in_brackets_message(bracket: str) -> str:
     return f"a block can't open inside `{bracket}`: bind the `if`/`match` to a `let` first"
@@ -3336,7 +3359,23 @@ class Parser:
                 raise ParseError("'pub' not allowed on static_assert", self._current().span)
             return self.parse_static_assert()
 
-        raise ParseError(f"Expected item, got {self._current().type.name}", self._current().span)
+        tok = self._current()
+        if attrs or is_pub:
+            # Past `[[...]]` or `pub`: the token, then what could follow them.
+            follows = ITEM_STARTS_AFTER_PUB if is_pub else ITEM_STARTS_AFTER_ATTRS
+            raise ParseError(f"unexpected {_token_desc(tok)}; expected one of: {follows}", tok.span)
+        raise ParseError(f"cannot parse item starting at '{self._item_construct()}'; "
+                         f"expected one of: {ITEM_STARTS}", tok.span)
+
+    def _item_construct(self) -> str:
+        """The token no item starts with, and a name after it: ritz1's
+        eprint_construct (`foo bar`, `c"a"`)."""
+        tok = self._current()
+        text = _lexeme(tok)
+        nxt = self._peek(1)
+        if nxt.type == TokenType.IDENT:
+            text += f" {nxt.value}"
+        return text
 
     def parse_module(self) -> rast.Module:
         """Parse a complete module (source file)."""

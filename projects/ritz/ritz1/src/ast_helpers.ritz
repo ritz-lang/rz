@@ -562,13 +562,39 @@ const ATTR_INLINE_FAMILY: i32 = ATTR_INLINE + ATTR_ALWAYS_INLINE + ATTR_NOINLINE
 const ATTR_FN_RECORDED: i32 = (ATTR_INLINE_FAMILY + ATTR_WIN64 + ATTR_TEST_HELPER
                                + ATTR_MUST_USE + ATTR_NAKED)
 
-const ATTR_ITEM_OTHER: i32 = 0
-const ATTR_ITEM_FN: i32 = 1
-const ATTR_ITEM_STRUCT: i32 = 2
-const ATTR_ITEM_CONST: i32 = 3
-const ATTR_ITEM_EXTERN_FN: i32 = 4
-const ATTR_ITEM_FN_ALIAS: i32 = 5    # `type X = fn(..) ..`
-const ATTR_ITEM_IMPL: i32 = 6
+# The kind of item an attribute list is attached to.
+enum AttrItem
+    Fn
+    Struct
+    Const
+    ExternFn
+    FnAlias               # `type X = fn(..) ..`
+    Impl
+    Other
+
+impl AttrItem
+    # The kind as ritz0's ATTRS table names it, for "not <kind>"; None for
+    # the kinds that table has no name for.
+    fn name(self: AttrItem) -> Option<StrView>
+        match self
+            AttrItem.Fn => Some("fn")
+            AttrItem.Struct => Some("struct")
+            AttrItem.Const => Some("const")
+            AttrItem.ExternFn => Some("extern fn")
+            AttrItem.FnAlias => Some("type")
+            AttrItem.Impl => Some("impl")
+            AttrItem.Other => None
+
+    # The kinds `[[target_os]]` / `[[target_arch]]` gate (§17.2).
+    fn is_gateable(self: AttrItem) -> bool
+        match self
+            AttrItem.Fn => true
+            AttrItem.Struct => true
+            AttrItem.Const => true
+            AttrItem.Impl => true
+            AttrItem.ExternFn => false
+            AttrItem.FnAlias => false
+            AttrItem.Other => false
 
 # State: ParseCtx.attr_bits
 # The [[target_os]] / [[target_arch]] value hashes, read only while their
@@ -589,7 +615,7 @@ fn attr_target_key(ctx: *ParseCtx) -> u64
 # of the attribute lines and a `pub`, then look at the keyword.  The grammar
 # runs each entry's action mid-line, just after the entry (`,` or `]]` is at
 # p.pos), so the current line is skipped first.
-fn attr_item_kind(p: *Parser) -> i32
+fn attr_item_kind(p: *Parser) -> AttrItem
     var i: i32 = p.pos
     while i < p.token_count and (p.tokens + i).kind != TOK_NEWLINE
         i = i + 1
@@ -606,38 +632,53 @@ fn attr_item_kind(p: *Parser) -> i32
         else if tok.kind == TOK_PUB or tok.kind == TOK_ASYNC or tok.kind == TOK_NEWLINE
             i = i + 1
         else if tok.kind == TOK_FN
-            return ATTR_ITEM_FN
+            return AttrItem.Fn
         else if tok.kind == TOK_STRUCT
-            return ATTR_ITEM_STRUCT
+            return AttrItem.Struct
         else if tok.kind == TOK_CONST
-            return ATTR_ITEM_CONST
+            return AttrItem.Const
         else if tok.kind == TOK_IMPL
-            return ATTR_ITEM_IMPL
+            return AttrItem.Impl
         else if tok.kind == TOK_EXTERN and i + 1 < p.token_count and (p.tokens + (i + 1)).kind == TOK_FN
-            return ATTR_ITEM_EXTERN_FN
+            return AttrItem.ExternFn
         else if tok.kind == TOK_TYPE and i + 3 < p.token_count and (p.tokens + (i + 3)).kind == TOK_FN
-            return ATTR_ITEM_FN_ALIAS
+            return AttrItem.FnAlias
         else
-            return ATTR_ITEM_OTHER
-    ATTR_ITEM_OTHER
+            return AttrItem.Other
+    AttrItem.Other
 
-# The item kinds `[[target_os]]` / `[[target_arch]]` gate (§17.2).
-fn attr_kind_gateable(kind: i32) -> bool
-    (kind == ATTR_ITEM_FN or kind == ATTR_ITEM_STRUCT
-        or kind == ATTR_ITEM_CONST or kind == ATTR_ITEM_IMPL)
-
-# `<file>:<line>:<col>: error: attribute '<name>' <msg>`, once per token.
-fn attr_error(ctx: *ParseCtx, name: StrView, line: i32, col: i32, msg: StrView)
+# Starts `<file>:<line>:<col>: error: attribute '<name>' ` and counts the
+# error; false, printing nothing, when this token already has one.
+fn attr_error_begin(ctx: *ParseCtx, name: StrView, line: i32, col: i32) -> bool
     let at: Option<SrcPos> = src_pos_of(ctx, name)
     if src_pos_same(at, ctx.attr_last_err)
-        return
+        return false
     ctx.attr_last_err = at
     ctx.attr_errors = ctx.attr_errors + 1
     diag_error_at(ctx.parse_file, diag_span(line, col))
     eprints("attribute '")
     eprint_lexeme(name)
     eprints("' ")
-    eprintln(msg)
+    true
+
+# `attribute '<name>' applies to <kinds> items, not <kind>`, or `... items
+# only` when the item's kind has no name.
+fn attr_misplaced(ctx: *ParseCtx, name: StrView, line: i32, col: i32, kinds: StrView, kind: AttrItem)
+    if not attr_error_begin(ctx, name, line, col)
+        return
+    eprints("applies to ")
+    eprint_lexeme(kinds)
+    match kind.name()
+        Some(n) =>
+            eprints(" items, not ")
+            eprint_lexeme(n)
+            eprintln("")
+        None => eprintln(" items only")
+
+# `<file>:<line>:<col>: error: attribute '<name>' <msg>`, once per token.
+fn attr_error(ctx: *ParseCtx, name: StrView, line: i32, col: i32, msg: StrView)
+    if attr_error_begin(ctx, name, line, col)
+        eprintln(msg)
 
 fn attr_unknown(ctx: *ParseCtx, name_sv: StrView, line: i32, col: i32)
     let at: Option<SrcPos> = src_pos_of(ctx, name_sv)
@@ -666,7 +707,7 @@ fn attr_is_bare_name(name_sv: StrView) -> bool
 # Grammar action for `[[name]]`.
 pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
     var bit: i32 = 0
-    var applies_to: i32 = ATTR_ITEM_FN
+    var applies_to: AttrItem = AttrItem.Fn
     if name_sv.eq("test")
         bit = ATTR_TEST
     else if name_sv.eq("test_helper")
@@ -679,7 +720,7 @@ pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
         bit = ATTR_MUST_USE
     else if name_sv.eq("packed")
         bit = ATTR_PACKED
-        applies_to = ATTR_ITEM_STRUCT
+        applies_to = AttrItem.Struct
     else if name_sv.eq("inline")
         bit = ATTR_INLINE
     else if name_sv.eq("always_inline")
@@ -700,11 +741,10 @@ pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
     else
         attr_unknown(p.ctx, name_sv, line, col)
         return 0
-    if attr_item_kind(p) != applies_to
-        if applies_to == ATTR_ITEM_STRUCT
-            attr_error(p.ctx, name_sv, line, col, "applies to struct items only")
-        else
-            attr_error(p.ctx, name_sv, line, col, "applies to fn items only")
+    let kind: AttrItem = attr_item_kind(p)
+    if kind != applies_to
+        let kinds: StrView = if applies_to == AttrItem.Struct then "struct" else "fn"
+        attr_misplaced(p.ctx, name_sv, line, col, kinds, kind)
         return 0
     if p.ctx.in_impl and (bit & ATTR_FREE_FN_ONLY) != 0
         attr_error(p.ctx, name_sv, line, col, "applies to free fns, not methods")
@@ -715,11 +755,11 @@ pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
 # Grammar action for `[[name = "value"]]`.
 pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: StrView) -> i32
     if name_sv.eq("target_os")
-        let tk: i32 = attr_item_kind(p)
-        if not attr_kind_gateable(tk)
-            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct, const or impl items only")
+        let tk: AttrItem = attr_item_kind(p)
+        if not tk.is_gateable()
+            attr_misplaced(p.ctx, name_sv, line, col, "fn or struct or const or impl", tk)
             return 0
-        if tk == ATTR_ITEM_IMPL
+        if tk == AttrItem.Impl
             if not attr_on_target(p, name_sv, str_val_sv)
                 p.ctx.impl_gated_out = true
             return 0
@@ -728,11 +768,11 @@ pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: St
         check_target_os_filter(p, name_sv, str_val_sv)
         return 0
     if name_sv.eq("target_arch")
-        let ak: i32 = attr_item_kind(p)
-        if not attr_kind_gateable(ak)
-            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct, const or impl items only")
+        let ak: AttrItem = attr_item_kind(p)
+        if not ak.is_gateable()
+            attr_misplaced(p.ctx, name_sv, line, col, "fn or struct or const or impl", ak)
             return 0
-        if ak == ATTR_ITEM_IMPL
+        if ak == AttrItem.Impl
             if not attr_on_target(p, name_sv, str_val_sv)
                 p.ctx.impl_gated_out = true
             return 0
@@ -742,9 +782,9 @@ pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: St
         return 0
     if name_sv.eq("callconv")
         # LANGUAGE_SPEC §17.7.
-        let ck: i32 = attr_item_kind(p)
-        if ck != ATTR_ITEM_FN and ck != ATTR_ITEM_EXTERN_FN and ck != ATTR_ITEM_FN_ALIAS
-            attr_error(p.ctx, name_sv, line, col, "applies to fn, extern fn or fn-type alias items only")
+        let ck: AttrItem = attr_item_kind(p)
+        if ck != AttrItem.Fn and ck != AttrItem.ExternFn and ck != AttrItem.FnAlias
+            attr_misplaced(p.ctx, name_sv, line, col, "fn or extern fn or type", ck)
             return 0
         if p.ctx.in_impl
             attr_error(p.ctx, name_sv, line, col, "applies to free fns, not methods")
