@@ -16,6 +16,11 @@
 #                    tree's objects were built with: test_prism_boot.sh passes
 #                    its OS layer's, so the first build relinks rather than
 #                    recompiling the kernel and every package cold.
+#        SKIP_BUILD=1  the OS layer and its compiler are already built (the
+#                    gate's boot steps): keep that compiler. `make`'s
+#                    `compiler` step would bring ritz1 up to date, and
+#                    outside the toolchain job's seed it rebuilds it, so
+#                    every object the OS build cached misses.
 # Exit: 0 = unchanged; 1 = the rebuild touched the disk; 3 = a required
 #       tool is missing or the build itself failed (a SETUP ERROR).
 
@@ -44,11 +49,17 @@ TOUCH_FILE="$PROJECTS_DIR/prism/src/boot.ritz"
 
 MAKE_ARGS=(-C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE")
 [ -n "${COMPILER:-}" ] && MAKE_ARGS+=(COMPILER="$COMPILER")
+[ "${SKIP_BUILD:-0}" = 1 ] && MAKE_ARGS+=(RITZ1_MAKE=true)
 
+# Each phase's seconds, for the TIME line.
+began=$SECONDS
 make "${MAKE_ARGS[@]}" prism-image >/dev/null \
     || setup_error "the first prism-image build failed"
+first_build=$((SECONDS - began))
+began=$SECONDS
 make "${MAKE_ARGS[@]}" "$STORAGE" >/dev/null \
     || setup_error "could not create the scratch PRISM_STORAGE"
+scratch_disk=$((SECONDS - began))
 [ -f "$STORAGE" ] || setup_error "PRISM_STORAGE was not created at $STORAGE"
 
 sum_before="$(sha256sum "$STORAGE" | awk '{print $1}')"
@@ -59,8 +70,10 @@ mtime_before="$(stat -c %Y "$STORAGE")"
 sleep 1
 touch "$TOUCH_FILE"
 
+began=$SECONDS
 make "${MAKE_ARGS[@]}" prism-image >/dev/null \
     || setup_error "the second prism-image build failed"
+echo "TIME first build ${first_build}s, scratch disk ${scratch_disk}s, rebuild $((SECONDS - began))s"
 
 sum_after="$(sha256sum "$STORAGE" | awk '{print $1}')"
 mtime_after="$(stat -c %Y "$STORAGE")"

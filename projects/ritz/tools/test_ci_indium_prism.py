@@ -1033,11 +1033,13 @@ def test_gate_boots_prism_after_the_os_build_before_the_upload():
 
 
 @pytest.mark.integration
-def test_gate_prism_steps_are_real_gates_that_run_every_stage_once():
+def test_gate_prism_steps_are_real_gates_that_run_every_stage_once(tmp_path):
     """Each Prism step is a real gate with a timeout. Together the steps run
     every stage of test_prism_boot.sh exactly once (AGAST #6106), so no
     assertion is dropped and no boot doubled, and a misspelt stage fails
-    before any image work rather than passing having run nothing."""
+    before any image work rather than passing having run nothing. Under
+    the steps' SKIP_BUILD=1 the home-rebuild stage keeps the gate's
+    compiler."""
     steps = _steps()
     prism = [steps[i] for i in _indices(steps, BOOT_SCRIPT_PATH)]
     for step in prism:
@@ -1060,6 +1062,7 @@ def test_gate_prism_steps_are_real_gates_that_run_every_stage_once():
                        env={**os.environ, "PRISM_STAGES": "session sesion"}, timeout=60)
     assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
     assert "unknown stage 'sesion'" in r.stderr, r.stderr
+    _home_rebuild_keeps_the_gate_compiler(tmp_path)
 
 
 def _all_stages() -> list[str]:
@@ -1116,6 +1119,56 @@ def test_prism_boot_script_reports_where_the_time_went(tmp_path, monkeypatch):
     first, kernel = ps.boot_times(log)
     assert first == pytest.approx(5.406104) and kernel == pytest.approx(3.250441)
     assert ps.boot_times("harland loader: no kernel yet\n") is None
+
+
+def _run_home_rebuild(tmp_path: Path, skip_build: str | None) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """test_prism_home_rebuild.sh in a scratch tree, under a `make` that only
+    logs its arguments (and creates the qcow2 it is asked for) and a no-op
+    `qemu-img`, so it touches no real source and builds nothing."""
+    tools = tmp_path / "projects" / "indium" / "tools"
+    tools.mkdir(parents=True)
+    script = tools / "test_prism_home_rebuild.sh"
+    script.write_text((INDIUM / "tools" / "test_prism_home_rebuild.sh").read_text())
+    (tmp_path / "projects" / "prism" / "src").mkdir(parents=True)
+    (tmp_path / "projects" / "prism" / "src" / "boot.ritz").write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "make.calls"
+    (bin_dir / "make").write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> "{calls}"\n'
+        'case "${@: -1}" in *.qcow2) : > "${@: -1}" ;; esac\n')
+    (bin_dir / "qemu-img").write_text("#!/bin/bash\n")
+    for tool in ("make", "qemu-img"):
+        (bin_dir / tool).chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "SKIP_BUILD"}
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["COMPILER"] = "ritz1"
+    if skip_build is not None:
+        env["SKIP_BUILD"] = skip_build
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                       env=env, check=False, timeout=60)
+    return r, calls.read_text().splitlines()
+
+
+def _home_rebuild_keeps_the_gate_compiler(tmp_path: Path) -> None:
+    """AGAST #6386: the gate's ritz1 is the toolchain job's, seeded and built
+    in seed mode; `make prism-image`'s `compiler` step, run with no seed in
+    reach, rebuilt it with ritz0, and the new binary missed every cached OS
+    object, so the check recompiled the kernel and every package past the
+    step's 8 minutes. Under SKIP_BUILD=1 (the OS layer and its compiler are
+    built) every build keeps the compiler it finds; a developer's own run
+    still brings ritz1 up to date. Each build's seconds are reported."""
+    r, calls = _run_home_rebuild(tmp_path, "1")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    builds = [c for c in calls if c.endswith(" prism-image")]
+    assert len(builds) == 2, calls
+    assert all("RITZ1_MAKE=true" in c.split() and "COMPILER=ritz1" in c.split() for c in calls), calls
+    assert re.search(r"^TIME first build \d+s, scratch disk \d+s, rebuild \d+s$", r.stdout, re.MULTILINE), r.stdout
+
+    r, calls = _run_home_rebuild(tmp_path / "dev", None)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert len(calls) == 3 and not any("RITZ1_MAKE" in c for c in calls), calls
 
 
 # --------------------------------------------------------------------------
