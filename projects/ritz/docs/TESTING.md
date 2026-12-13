@@ -618,13 +618,16 @@ CLI refused (`run_ritz0`) and the sources the test lexed in-process.  Then
 ritz1, each in a private copy.  A ritz0 refusal counts only if a second
 compile repeats it, because the forkserver occasionally misreports an exit
 status.  Every refusal ritz0 makes, ritz1 must make too,
-reporting ritz0's first `<file>.ritz:LINE`.  ~20 s on top of the step; `make unit`
-does not capture.
+reporting ritz0's first `<file>.ritz:LINE` (gate `refusal`) and, at that
+line, ritz0's first message among its own (gate `refusal-wording`: the
+rest of the line after `file:L:C:`, `error: ` dropped, whitespace
+collapsed).  ~20 s on top of the step; `make unit` does not capture.
 
-When it fails, do one of two things: fix ritz1, or make the test 3-compiler
-(add ritz1 to it, which also takes it out of the replay).  If the gap has an
-open ticket, cite it in `known-failures/<agast>.toml` (`gate = "refusal"`,
-`compiler = "ritz1_bootstrap"`, `unit` = the test id).  The list is strict: an entry
+When it fails, do one of two things: fix the compiler whose behaviour or
+wording is wrong, or make the test 3-compiler (add ritz1 to it, which also
+takes it out of the replay).  If the gap has an open ticket, cite it in
+`known-failures/<agast>.toml` (`gate` = the one the failure names,
+`compiler = "ritz1_bootstrap"`, `unit` = the test id).  Each list is strict: an entry
 whose test now agrees fails the step, so the list only shrinks.  An entry
 whose test was renamed fails `tools/test_known_failures.py`.  A gap no
 open ticket covers cites the goal ticket (`1828.toml`); some of those are

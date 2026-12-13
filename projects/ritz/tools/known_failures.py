@@ -98,6 +98,11 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     "refusal": (("ritz1_bootstrap",),
                 "a ritz0 test id `tests/test_x.py::name[param]` "
                 "(tools/refusal_parity.py)"),
+    # the same tests, where ritz1 refuses at ritz0's line but none of its
+    # messages there is ritz0's first one (goal 3: "the same diagnostics").
+    "refusal-wording": (("ritz1_bootstrap",),
+                        "a ritz0 test id `tests/test_x.py::name[param]` "
+                        "(tools/refusal_parity.py)"),
     # A check a boot script makes of the guest, under the compiler its OS
     # image was built with (harland/tools/os_out.sh's OS_COMPILER). The
     # script asks `verdict` when the check fails, so a failure it excuses

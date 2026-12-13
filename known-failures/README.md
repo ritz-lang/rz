@@ -22,6 +22,7 @@ agast    = 1621                 # the ticket; must equal the file name
 | `examples` | `tools/example_tests.py` | ritz0 | test file under `examples/` |
 | `doc` | `tools/check_doc_examples.py` | ritz1_bootstrap, ritz1 | `<DOC.md> <12-hex block digest>` |
 | `refusal` | `tools/refusal_parity.py` (in the "ritz0 unit tests" step) | ritz1_bootstrap | ritz0 test id, `tests/test_x.py::name[param]`, of a ritz0-only file |
+| `refusal-wording` | the same, where ritz1 refuses at ritz0's line in other words | ritz1_bootstrap | the same test id |
 
 ## Rules (enforced by the parser, so no gate can honour a bad excuse)
 

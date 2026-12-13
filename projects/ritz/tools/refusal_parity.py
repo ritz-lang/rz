@@ -18,13 +18,24 @@ files, run as part of main.yml's "ritz0 unit tests" step:
    compilers see the same file, cwd and RITZ_PATH, and plain arguments:
    a refusal only a ritz0 flag produces (--test, a lint switch) is not
    ritz1's to reproduce, and is counted, not judged.
+3. Goal 3 says "with the same diagnostics", so where ritz1 does refuse at
+   ritz0's line, ritz0's first located message must also be one of ritz1's
+   messages at that line: the rest of the output line after `file:L:C:`,
+   with `error: ` dropped and whitespace collapsed (ritz0's `Compiler
+   error: ` comes before the location, so it is never part of it).
 
-A test id (`tests/test_x.py::name[param]`) fails when any of its programs
-does.  Failures are excused only by known-failures/<agast>.toml entries with
-`gate = "refusal"`, `compiler = "ritz1_bootstrap"`, `unit = <test id>`, under the one
+A test id (`tests/test_x.py::name[param]`) fails a gate when any of its
+programs does: `refusal` for step 2, `refusal-wording` for step 3 (a program
+judged by step 2 never reaches step 3, so one gap needs one entry).
+Failures are excused only by known-failures/<agast>.toml entries with that
+`gate`, `compiler = "ritz1_bootstrap"`, `unit = <test id>`, under the one
 rule in tools/known_failures.py: an excused test that now passes fails the
-step (strict xpass), so the list only shrinks; a test that did not run this
+step (strict xpass), so each list only shrinks; a test that did not run this
 time (the likely-first split, a filtered run) is neither.
+
+Scope: the ritz0-only tests, the ones the capture sees.  A test that runs
+ritz1 beside ritz0 makes its own assertions per compiler; whether it
+checks the words is that test's business, not this replay's.
 
 Why inside the pytest step rather than its own: the replay needs that step's
 capture, so it must be skipped exactly when that step is (ci_local
@@ -64,11 +75,15 @@ sys.path.insert(0, str(TOOLS))
 import known_failures  # noqa: E402
 
 GATE = "refusal"
+WORDING = "refusal-wording"
 COMPILER = "ritz1_bootstrap"
 RITZ1 = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
 MARKER = "capture-on"
 # First located diagnostic: `<anything>.ritz:LINE:COL`.
 LOCATED = re.compile(r"([^\s:'\"`]+\.ritz):(\d+):(\d+)")
+# What may sit between a location and its message: ritz1's `error: `, and
+# ritz0's when it puts one there (its usual `Compiler error: ` comes first).
+ERROR_PREFIX = re.compile(r"^:?\s*(?:error:\s*)?")
 CRASH = "Traceback (most recent call last)"
 TIMEOUT = 120
 
@@ -105,6 +120,20 @@ class Verdict:
     def located(self) -> set[tuple[str, int]]:
         """Every (file name, line) a diagnostic names."""
         return {(Path(f).name, int(line)) for f, line, _ in LOCATED.findall(self.output)}
+
+    @property
+    def diagnostics(self) -> list[tuple[str, int, str]]:
+        """(file name, line, message) of each located output line, in order.
+        The message is the rest of that line, `error: ` dropped and
+        whitespace collapsed; a hint on a later line is not part of it."""
+        found = []
+        for text in self.output.splitlines():
+            m = LOCATED.search(text)
+            if m:
+                msg = ERROR_PREFIX.sub("", text[m.end():], count=1)
+                found.append((Path(m.group(1)).name, int(m.group(2)),
+                              " ".join(msg.split())))
+        return found
 
 
 @dataclass
@@ -221,6 +250,22 @@ def judge(v0: Verdict, v1: Verdict) -> str | None:
     return f"ritz1 refused at {a1[0]}:{a1[1]}, ritz0 at {a0[0]}:{a0[1]}"
 
 
+def wording(v0: Verdict, v1: Verdict) -> str | None:
+    """Why ritz1's words fail ritz0's refusal, or None: ritz0's first located
+    message must be among ritz1's at that file and line.  Judged only where
+    judge() passed, so ritz1 has a diagnostic there."""
+    d0 = v0.diagnostics
+    if not d0:
+        return None
+    name, line, msg = d0[0]
+    said = [m for f, n, m in v1.diagnostics if (f, n) == (name, line)]
+    if msg in said:
+        return None
+    return (f"ritz1 words it differently at {name}:{line}:\n"
+            f"      ritz0 says: {msg[:200]}\n"
+            f"      ritz1 says: {' | '.join(m[:200] for m in said) or '(nothing there)'}")
+
+
 def _first_line(text: str) -> str:
     for line in text.splitlines():
         if LOCATED.search(line):
@@ -228,8 +273,11 @@ def _first_line(text: str) -> str:
     return (text.strip().splitlines() or [""])[0][:200]
 
 
-def replay(cap: Capture, ritz1: Path, jobs: int) -> tuple[dict[str, str], dict[str, int]]:
-    """({test: "pass" | why it fails}, counts)."""
+def replay(cap: Capture, ritz1: Path,
+           jobs: int) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
+    """({gate: {test: "pass" | why it fails}}, counts).  A program fails
+    `refusal` (judge) or, refused where ritz0 refuses it, `refusal-wording`
+    (wording): one gap, one gate, so one entry excuses it."""
     progs = sorted({p for ps in cap.programs.values() for p in ps},
                    key=lambda p: str(p.path))
     scratch = Path(tempfile.mkdtemp(prefix="refusal-parity-"))
@@ -254,7 +302,7 @@ def replay(cap: Capture, ritz1: Path, jobs: int) -> tuple[dict[str, str], dict[s
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     counts = {"programs": len(progs), "ritz0_refused": 0, "ritz0_crashed": 0,
-              "ritz1_disagrees": 0, "not_repeated": 0}
+              "ritz1_disagrees": 0, "ritz1_rewords": 0, "not_repeated": 0}
     for v0, v1 in done.values():
         if v0.output.startswith("not repeated: "):
             counts["not_repeated"] += 1
@@ -264,19 +312,26 @@ def replay(cap: Capture, ritz1: Path, jobs: int) -> tuple[dict[str, str], dict[s
             counts["ritz0_refused"] += 1
             if judge(v0, v1):
                 counts["ritz1_disagrees"] += 1
-    results: dict[str, str] = {test: "pass" for test in cap.ran}
+            elif wording(v0, v1):
+                counts["ritz1_rewords"] += 1
+    results = {gate: {test: "pass" for test in cap.ran} for gate in (GATE, WORDING)}
     for test, ps in cap.programs.items():
-        whys = []
+        whys: dict[str, list[str]] = {GATE: [], WORDING: []}
         for p in ps:
             v0, v1 = done[p]
             if v1 is None:
                 continue
             why = judge(v0, v1)
             if why:
-                whys.append(f"{why}\n      ritz0: {_first_line(v0.output)}"
-                            f"\n      file:  {p.path}")
-        if whys:
-            results[test] = "\n    ".join(whys)
+                whys[GATE].append(f"{why}\n      ritz0: {_first_line(v0.output)}"
+                                  f"\n      file:  {p.path}")
+                continue
+            why = wording(v0, v1)
+            if why:
+                whys[WORDING].append(f"{why}\n      file:  {p.path}")
+        for gate, ws in whys.items():
+            if ws:
+                results[gate][test] = "\n    ".join(ws)
     return results, counts
 
 
@@ -300,34 +355,39 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refusal parity: no ritz1 at {args.ritz1} (make ritz1-bootstrap)")
         return 1
     try:
-        excused = known_failures.known(GATE, COMPILER)
+        excused = {gate: known_failures.known(gate, COMPILER) for gate in (GATE, WORDING)}
     except known_failures.KnownFailuresError as e:
         print(f"refusal parity: {e}")
         return 2
     cap = load_capture(args.capture)
     results, counts = replay(cap, args.ritz1, max(1, args.jobs))
-    out = known_failures.outcome(excused, results)
+    outs = {gate: known_failures.outcome(excused[gate], results[gate])
+            for gate in (GATE, WORDING)}
 
-    for test, key in sorted(out.known.items()):
-        print(f"KNOWN  {test}  ({excused[key]})")
-    for test in sorted(out.hard):
-        print(f"FAIL   {test}\n    {results[test]}")
-    for key in sorted(out.xpass):
-        print(f"XPASS  {key}: ritz1 now agrees with ritz0; drop its "
-              f"`refusal` entry ({excused[key]})")
+    for gate, out in outs.items():
+        for test, key in sorted(out.known.items()):
+            print(f"KNOWN  {test}  [{gate}]  ({excused[gate][key]})")
+        for test in sorted(out.hard):
+            print(f"FAIL   {test}  [{gate}]\n    {results[gate][test]}")
+        for key in sorted(out.xpass):
+            print(f"XPASS  {key}  [{gate}]: ritz1 now agrees with ritz0; drop "
+                  f"its `{gate}` entry ({excused[gate][key]})")
     wall = time.monotonic() - start
-    print(f"refusal parity: {len(results)} ritz0-only test(s) ran, "
+    tally = "; ".join(f"{gate}: {len(o.hard)} failing, {len(o.known)} known, "
+                      f"{len(o.xpass)} xpass" for gate, o in outs.items())
+    print(f"refusal parity: {len(cap.ran)} ritz0-only test(s) ran, "
           f"{counts['programs']} program(s), ritz0 refused {counts['ritz0_refused']} "
           f"(crashed on {counts['ritz0_crashed']}, {counts['not_repeated']} not "
-          f"repeated), ritz1 disagreed on "
-          f"{counts['ritz1_disagrees']}; {len(out.hard)} failing, "
-          f"{len(out.known)} known, {len(out.xpass)} xpass "
+          f"repeated), ritz1 disagreed on {counts['ritz1_disagrees']} and "
+          f"worded differently on {counts['ritz1_rewords']}; {tally} "
           f"[{len(cap.skipped)} record(s) with no program] in {wall:.1f}s")
-    if not out.ok:
+    if not all(o.ok for o in outs.values()):
         print("refusal parity: FAILED.  A ritz0-only test feeds ritz0 a program "
-              "it refuses and ritz1 does not refuse it the same way: fix ritz1, "
-              "or cite the open ticket in known-failures/<agast>.toml "
-              "(gate = \"refusal\", compiler = \"ritz1_bootstrap\", unit = the test id).")
+              "it refuses and ritz1 does not refuse it the same way (`refusal`: "
+              "at ritz0's line; `refusal-wording`: with ritz0's first message "
+              "there): fix the compiler that is wrong, or cite the open ticket "
+              "in known-failures/<agast>.toml (gate = the bracketed one, "
+              "compiler = \"ritz1_bootstrap\", unit = the test id).")
         return 1
     return 0
 

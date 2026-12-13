@@ -32,7 +32,7 @@ def V(rc_, out=""):
 
 # --- judge ---------------------------------------------------------------
 
-@pytest.mark.parametrize("v1, bad", [
+JUDGE_ROWS = [
     (V(1, "unit.ritz:3:5: error: x"), None),
     (V(1, "/elsewhere/unit.ritz:3:9: other wording"), None),   # line, not col or words
     (V(0, ""), "ACCEPTED"),
@@ -42,15 +42,50 @@ def V(rc_, out=""):
     (V(1, "unit.ritz:2:1: error: first\nunit.ritz:3:5: error: x"), None),  # also reports it
     (V(-11, ""), "crashed"),
     (V(None, "ritz1 timed out"), "crashed"),
-])
-def test_judge(v1, bad):
-    why = rp.judge(V(1, "unit.ritz:3:5: error: x"), v1)
-    assert (why is None) if bad is None else (bad in why), why
+]
+
+
+def test_judge():
+    for v1, bad in JUDGE_ROWS:
+        why = rp.judge(V(1, "unit.ritz:3:5: error: x"), v1)
+        assert (why is None) if bad is None else (bad in why), (v1, why)
 
 
 def test_judge_unlocated_ritz0_needs_only_the_verdict():
     assert rp.judge(V(1, "error: no main"), V(1, "anything")) is None
     assert "ACCEPTED" in rp.judge(V(1, "error: no main"), V(0, ""))
+
+
+# --- wording: ritz0's first message among ritz1's at its line --------------
+
+R0 = "Compiler error: unit.ritz:3:5: `x` is not defined\n"
+
+# (ritz1's output, None if it words it as R0 does, else a word the verdict names)
+WORDING_ROWS = [
+    ("unit.ritz:3:5: error: `x` is not defined\n", None),
+    ("/abs/unit.ritz:3:9: error:   `x`  is not\tdefined  \n", None),    # whitespace, col
+    ("unit.ritz:3:5: `x` is not defined\n", None),                      # no prefix
+    ("unit.ritz:1:1: error: other\nunit.ritz:3:5: error: `x` is not defined\n", None),
+    ("unit.ritz:3:5: error: unknown name `x`\n", "unknown name `x`"),
+    ("unit.ritz:3:5: error: `x` is not defined here\n", "is not defined here"),
+    ("unit.ritz:3:5: error: other\nunit.ritz:4:5: error: `x` is not defined\n", "other"),
+    ("lib.ritz:3:5: error: `x` is not defined\nunit.ritz:3:5: error: y\n", "y"),
+]
+
+
+def test_wording():
+    for out1, bad in WORDING_ROWS:
+        why = rp.wording(V(1, R0), V(1, out1))
+        assert (why is None) if bad is None else (bad in why and "is not defined" in why), \
+            (out1, why)
+    # Only each diagnostic's first line is its message.
+    v0 = V(1, "Compiler error: unit.ritz:3:5: bad thing\n  hint: try this\n")
+    assert rp.wording(v0, V(1, "unit.ritz:3:5: error: bad thing\n  note: other\n")) is None
+    # ritz0's own `error: ` after the location is dropped too.
+    v0 = V(1, "unit.ritz:3:5: error: bad thing\n")
+    assert rp.wording(v0, V(1, "unit.ritz:3:1: error: bad thing\n")) is None
+    # An unlocated ritz0 refusal has no line to compare at.
+    assert rp.wording(V(1, "Import error: no module x\n"), V(1, "error: other\n")) is None
 
 
 # --- the replay end to end, with fake compilers ---------------------------
@@ -75,13 +110,15 @@ def _capture(tmp_path: Path, programs: dict[str, list[str]], ran=(), marker=True
 
 def _fake(monkeypatch, tmp_path):
     """Sources are `<ritz0 verdict> <ritz1 verdict>`: `ok`, or `L` for a
-    refusal at unit.ritz:L, or `crash`."""
+    refusal at unit.ritz:L saying `refused`, or `L/words` saying `words`,
+    or `crash`."""
     def verdict(word):
         if word == "ok":
             return V(0, "")
         if word == "crash":
             return V(-11, "")
-        return V(1, f"unit.ritz:{word}:1: error: refused\n")
+        line, _, words = word.partition("/")
+        return V(1, f"unit.ritz:{line}:1: error: {words or 'refused'}\n")
 
     monkeypatch.setattr(rp, "compile_ritz0",
                         lambda prog, out: verdict(prog.path.read_text().split()[0]))
@@ -95,10 +132,10 @@ def _fake(monkeypatch, tmp_path):
     return ritz1, kf
 
 
-def _excuse(kf: Path, test: str, agast=4657):
-    (kf / f"{agast}.toml").write_text(
-        f'[[entry]]\ngate = "refusal"\ncompiler = "ritz1_bootstrap"\nunit = "{test}"\n'
-        f'reason = "ritz1 accepts it"\nagast = {agast}\n')
+def _excuse(kf: Path, test: str, agast=4657, gate="refusal"):
+    with (kf / f"{agast}.toml").open("a") as f:
+        f.write(f'[[entry]]\ngate = "{gate}"\ncompiler = "ritz1_bootstrap"\nunit = "{test}"\n'
+                f'reason = "ritz1 differs"\nagast = {agast}\n')
 
 
 def _run(cap, ritz1, capsys):
@@ -125,7 +162,60 @@ def test_a_disagreement_no_entry_excuses_is_red(tmp_path, monkeypatch, capsys, s
     cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3 3", src]})
     rc_, out = _run(cap, ritz1, capsys)
     assert rc_ == 1, out
-    assert f"FAIL   {ONLY}::test_a" in out and why in out
+    assert f"FAIL   {ONLY}::test_a  [refusal]" in out and why in out
+
+
+def test_a_wording_divergence_no_entry_excuses_is_red(tmp_path, monkeypatch, capsys):
+    ritz1, _ = _fake(monkeypatch, tmp_path)
+    cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3/no_x 3/unknown_x"]})
+    rc_, out = _run(cap, ritz1, capsys)
+    assert rc_ == 1, out
+    assert f"FAIL   {ONLY}::test_a  [refusal-wording]" in out
+    assert "no_x" in out and "unknown_x" in out
+    assert "worded differently on 1" in out
+
+
+def test_a_wording_entry_excuses_wording_only(tmp_path, monkeypatch, capsys):
+    ritz1, kf = _fake(monkeypatch, tmp_path)
+    _excuse(kf, f"{ONLY}::test_a", gate="refusal-wording")
+    cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3/no_x 3/unknown_x"]})
+    rc_, out = _run(cap, ritz1, capsys)
+    assert rc_ == 0, out
+    assert f"KNOWN  {ONLY}::test_a  [refusal-wording]  (AGAST #4657" in out
+    # ...not a refusal at another line.
+    cap2 = _capture(tmp_path / "2", {f"{ONLY}::test_a": ["3/no_x 4/no_x"]})
+    rc_, out = _run(cap2, ritz1, capsys)
+    assert rc_ == 1 and f"FAIL   {ONLY}::test_a  [refusal]" in out, out
+
+
+def test_a_refusal_entry_does_not_excuse_wording(tmp_path, monkeypatch, capsys):
+    ritz1, kf = _fake(monkeypatch, tmp_path)
+    _excuse(kf, f"{ONLY}::test_a")
+    cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3 ok", "5/no_x 5/unknown_x"]})
+    rc_, out = _run(cap, ritz1, capsys)
+    assert rc_ == 1, out
+    assert f"KNOWN  {ONLY}::test_a  [refusal]" in out
+    assert f"FAIL   {ONLY}::test_a  [refusal-wording]" in out
+
+
+def test_a_program_refused_at_another_line_is_not_judged_for_wording(
+        tmp_path, monkeypatch, capsys):
+    """One gap, one entry: a wrong line is a `refusal` failure only."""
+    ritz1, kf = _fake(monkeypatch, tmp_path)
+    _excuse(kf, f"{ONLY}::test_a")
+    cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3/no_x 4/unknown_x"]})
+    rc_, out = _run(cap, ritz1, capsys)
+    assert rc_ == 0, out
+    assert "[refusal-wording]" not in out
+
+
+def test_a_wording_entry_that_now_matches_is_red(tmp_path, monkeypatch, capsys):
+    """Strict xpass: the wording list only shrinks."""
+    ritz1, kf = _fake(monkeypatch, tmp_path)
+    _excuse(kf, f"{ONLY}::test_a", gate="refusal-wording")
+    cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3/no_x 3/no_x"]})
+    rc_, out = _run(cap, ritz1, capsys)
+    assert rc_ == 1 and f"XPASS  {ONLY}::test_a  [refusal-wording]" in out, out
 
 
 def test_an_entry_excuses_its_test_only(tmp_path, monkeypatch, capsys):
@@ -134,7 +224,7 @@ def test_an_entry_excuses_its_test_only(tmp_path, monkeypatch, capsys):
     cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3 ok"]})
     rc_, out = _run(cap, ritz1, capsys)
     assert rc_ == 0, out
-    assert f"KNOWN  {ONLY}::test_a  (AGAST #4657" in out
+    assert f"KNOWN  {ONLY}::test_a  [refusal]  (AGAST #4657" in out
     cap2 = _capture(tmp_path / "2", {f"{ONLY}::test_b": ["3 ok"]})
     assert _run(cap2, ritz1, capsys)[0] == 1
 
@@ -145,7 +235,7 @@ def test_an_entry_that_now_passes_is_red(tmp_path, monkeypatch, capsys):
     _excuse(kf, f"{ONLY}::test_a")
     cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3 3"]})
     rc_, out = _run(cap, ritz1, capsys)
-    assert rc_ == 1 and f"XPASS  {ONLY}::test_a" in out, out
+    assert rc_ == 1 and f"XPASS  {ONLY}::test_a  [refusal]" in out, out
 
 
 def test_an_entry_for_a_test_that_ran_and_captured_nothing_is_red(tmp_path, monkeypatch, capsys):
@@ -172,10 +262,11 @@ def test_no_marker_is_red_never_a_silent_green(tmp_path, monkeypatch, capsys):
 
 def test_a_bad_list_is_exit_2(tmp_path, monkeypatch, capsys):
     ritz1, kf = _fake(monkeypatch, tmp_path)
-    (kf / "4657.toml").write_text(
-        '[[entry]]\ngate = "refusal"\ncompiler = "ritz0"\nunit = "x"\n'
-        'reason = "r"\nagast = 4657\n')
-    assert _run(_capture(tmp_path, {}), ritz1, capsys)[0] == 2
+    for gate in ("refusal", "refusal-wording"):
+        (kf / "4657.toml").write_text(
+            f'[[entry]]\ngate = "{gate}"\ncompiler = "ritz0"\nunit = "x"\n'
+            'reason = "r"\nagast = 4657\n')
+        assert _run(_capture(tmp_path / gate, {}), ritz1, capsys)[0] == 2, gate
 
 
 # --- the capture side ------------------------------------------------------

@@ -153,7 +153,7 @@ def test_every_checked_in_entry_names_something_that_exists():
             assert (ritz / "examples" / e.unit).is_file(), e
         elif e.gate == "doc":
             assert (ritz / "docs" / e.unit.split()[0]).is_file(), e
-        elif e.gate == "refusal":
+        elif e.gate in ("refusal", "refusal-wording"):
             # the replay judges only tests that ran, so a
             # renamed or deleted test's entry would never xpass: catch it here.
             rel, _, name = e.unit.partition("::")
