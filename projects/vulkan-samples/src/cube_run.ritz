@@ -1,0 +1,230 @@
+# cube_run: `vulkan-samples cube`, the guest-tile cube drawn by the GPU and
+# shown live in the Prism session's tile (`vkcube --gpu` in rzsh).
+#
+# The program makes a shared guest frame (prism protocol/guest_frame),
+# grants it to the session named by PRISM_SESSION, and asks for the tile
+# with `vkcube-gpu;<handle>` on its terminal. Each frame the Venus device
+# draws the cube at the side the session asks for, reads it back, and
+# publishes it; the session shows the latest. It runs until it is stopped,
+# or for `--frames N`.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdout }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { SHM_RIGHT_READ, SHM_RIGHT_WRITE, Shm }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.os.env { env_get }
+
+import prism.protocol.guest_frame { GUEST_FRAME_BYTES, GUEST_MAX_SIDE, GuestFrame }
+import prism.session.pane_env { SESSION_VAR }
+
+import cube_mesh { CUBE_STRIDE, CubeMesh, cube_mesh }
+import device { RunError }
+import run { read_shader, spirv_magic }
+import venus_draw { MAX_SIDE }
+import venus_gpu { VenusGpu }
+
+# The side drawn until the session asks for one.
+pub const FIRST_SIDE: i64 = 96
+# The cube turns as fast as the session's own (prism boot GUEST_SPIN).
+const SPIN: f64 = 0.9
+# At most this many frames a second; the rest of the time is the GPU's.
+const FRAME_MS: i64 = 33
+# The most vertices a frame draws: three faces.
+const MESH_BYTES: i64 = 18 * CUBE_STRIDE
+const VERT_SHADER: StrView = "hello_triangle/glsl/triangle.vert.spv"
+const FRAG_SHADER: StrView = "hello_triangle/glsl/triangle.frag.spv"
+
+# The session's process id in PRISM_SESSION's value; None when it is not a
+# positive decimal pid.
+pub fn session_pid(text: StrView) -> Option<i32>
+    for b in text
+        if b < '0' or b > '9'
+            return None
+    match text.parse_i64()
+        Some(n) => if n > 0 and n <= 2147483647 then Some(n as i32) else None
+        None => None
+
+# The square to draw for the side the session asked for: FIRST_SIDE until
+# it asks, and never past what the frame or the readback can hold.
+pub fn square_for(wanted: Option<i64>) -> u32
+    var side: i64 = wanted.unwrap_or(FIRST_SIDE)
+    if side > GUEST_MAX_SIDE
+        side = GUEST_MAX_SIDE
+    if side > MAX_SIDE as i64
+        side = MAX_SIDE as i64
+    if side < 1
+        side = 1
+    side as u32
+
+# The guest request naming the shared frame at `handle` in the session.
+pub fn frame_request(handle: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "\e]5465;vkcube-gpu;{handle}\x07")
+    out
+
+# How many frames `--frames N` asks for; None to run until stopped, or
+# when the count is not a positive number.
+pub fn frame_limit(args: Span<StrView>) -> Option<i64>
+    var i: i64 = 2
+    while i + 1 < args.len
+        if args[i].eq("--frames")
+            match args[i + 1].parse_i64()
+                Some(n) => return if n > 0 then Some(n) else None
+                None => return None
+        i += 1
+    None
+
+# Why the cube stopped.
+pub enum CubeError
+    NoSession                   # PRISM_SESSION is not set
+    BadSession(StrView)         # its value, which is not a process id
+    Shared(Errno)               # the shared frame could not be made, mapped or granted
+    FrameTooSmall               # the mapping is smaller than a guest frame
+    Gpu(RunError)               # the device, the shaders or a draw failed
+    Unpublished                 # a drawn frame did not fit the shared frame
+
+impl CubeError
+    # One line naming the failure.
+    pub fn describe(self: CubeError) -> String
+        var out: String = string_new()
+        match self
+            CubeError.NoSession =>
+                format_into(@&out, "not in a Prism session: {SESSION_VAR} is not set")
+            CubeError.BadSession(text) =>
+                format_into(@&out, "{SESSION_VAR} is not a process id: {text}")
+            CubeError.Shared(e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "the shared frame: {why}")
+            CubeError.FrameTooSmall =>
+                format_into(@&out, "the shared frame is too small")
+            CubeError.Gpu(err) =>
+                let why: String = err.describe()
+                let view: StrView = why.as_view()
+                format_into(@&out, "{view}")
+            CubeError.Unpublished =>
+                format_into(@&out, "a frame did not fit the shared frame")
+        out
+
+# The session's pid from PRISM_SESSION's value, `None` when it is unset.
+pub fn session_from(value: Option<StrView>) -> Result<i32, CubeError>
+    match value
+        Some(text) =>
+            match session_pid(text)
+                Some(pid) => Ok(pid)
+                None => Err(CubeError.BadSession(text))
+        None => Err(CubeError.NoSession)
+
+# The guest frame shared with the session: `frame` views `shm`'s mapping,
+# so `shm` lives as long as it does.
+struct SharedTile
+    shm: Shm
+    frame: GuestFrame
+    handle: i64                 # the session's handle for the frame
+
+fn share_tile(session: i32) -> Result<SharedTile, CubeError>
+    let shm: Shm = match Shm.create(GUEST_FRAME_BYTES)
+        Ok(s) => s
+        Err(e) => return Err(CubeError.Shared(e))
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) => return Err(CubeError.Shared(e))
+    let frame: GuestFrame = match GuestFrame.over(bytes)
+        Some(f) => f
+        None => return Err(CubeError.FrameTooSmall)
+    frame.start()
+    let handle: i64 = match shm.grant_to(session, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+        Ok(h) => h
+        Err(e) => return Err(CubeError.Shared(e))
+    Ok(SharedTile { shm: shm, frame: frame, handle: handle })
+
+# The hello_triangle shaders, checked to be SPIR-V.
+struct Shaders
+    vert: String
+    frag: String
+
+fn load_shaders() -> Result<Shaders, RunError>
+    let vert: String = read_shader(VERT_SHADER)?
+    let frag: String = read_shader(FRAG_SHADER)?
+    if not spirv_magic(span_from_strview(vert.as_view()))
+        return Err(RunError.BadShader(VERT_SHADER))
+    if not spirv_magic(span_from_strview(frag.as_view()))
+        return Err(RunError.BadShader(FRAG_SHADER))
+    Ok(Shaders { vert: vert, frag: frag })
+
+# Draws, reads back and publishes frames at the side the session asks for,
+# at most one each FRAME_MS, until `limit` frames. The count drawn.
+fn draw_frames(gpu: @&VenusGpu, frame: @GuestFrame, shaders: @Shaders,
+               limit: Option<i64>) -> Result<i64, CubeError>
+    let vert: Span<u8> = span_from_strview(shaders.vert.as_view())
+    let frag: Span<u8> = span_from_strview(shaders.frag.as_view())
+    let started: Instant = Instant.now()
+    var drawn: i64 = 0
+    while drawn < limit.unwrap_or(drawn + 1)
+        let frame_at: Instant = Instant.now()
+        let side: u32 = square_for(frame.wanted_side())
+        if side != gpu.square_side()
+            match gpu.open_square(side, vert, frag, MESH_BYTES)
+                Ok(_) => pass
+                Err(err) => return Err(CubeError.Gpu(err))
+        let mesh: CubeMesh = cube_mesh(seconds(started) * SPIN)
+        let pixels: Span<u8> = match gpu.draw_square(mesh.vertices(), mesh.count as u32)
+            Ok(px) => px
+            Err(err) => return Err(CubeError.Gpu(err))
+        match frame.publish(side as i64, pixels)
+            Ok(_) => pass
+            Err(_) => return Err(CubeError.Unpublished)
+        drawn += 1
+        let spent: i64 = millis_since(frame_at)
+        if spent < FRAME_MS
+            sleep_ms(FRAME_MS - spent)
+    Ok(drawn)
+
+fn serve_cube(args: Span<StrView>) -> Result<i64, CubeError>
+    let session: i32 = session_from(env_get(SESSION_VAR))?
+    let tile: SharedTile = share_tile(session)?
+    var gpu: VenusGpu = match VenusGpu.open()
+        Ok(g) => g
+        Err(err) => return Err(CubeError.Gpu(err))
+    let shaders: Shaders = match load_shaders()
+        Ok(s) => s
+        Err(err) => return Err(CubeError.Gpu(err))
+    let name: StrView = gpu.device_name()
+    print("vkcube: drawing on {name}\n")
+    let request: String = frame_request(tile.handle)
+    let _sent = fd_stdout().write_str(request.as_view())
+    draw_frames(@&gpu, @tile.frame, @shaders, frame_limit(args))
+
+fn fail(err: CubeError) -> i32
+    let msg: String = err.describe()
+    eprint("vulkan-samples cube: ")
+    eprints(msg.as_view())
+    eprint("\n")
+    1
+
+[[target_os = "linux"]]
+pub fn run_cube(_args: Span<StrView>) -> i32
+    eprint("vulkan-samples cube: the cube draws in a Prism session on Harland\n")
+    1
+
+[[target_os = "harland"]]
+pub fn run_cube(args: Span<StrView>) -> i32
+    match serve_cube(args)
+        Ok(drawn) =>
+            print("vkcube: {drawn} frames\n")
+            0
+        Err(err) => fail(err)
+
+fn millis_since(start: Instant) -> i64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_millis()
+        None => 0
+
+fn seconds(start: Instant) -> f64
+    (millis_since(start) as f64) / 1000.0

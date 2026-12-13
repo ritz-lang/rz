@@ -32,11 +32,12 @@ import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
 import session.atlas { GlyphAtlas, Theme, compose_opaque }
 import session.counters { FrameCounters }
-import session.cube_surface { CubeSurface, cube_paint }
+import session.cube_surface { CubeSurface, square_paint }
 import term.font { Face, ScreenFaces, px_for }
 import term.zoom { Zoom, ZoomStep }
 import session.guest_osc { Foreground, GuestOsc, PandaChange }
 import session.painted { Painted }
+import session.shared_guest { SharedGuest, ShownFrame }
 import session.strips { CellLook, ColSpan, StripRing, paint_row_span }
 import session.art {
     FIELD_BG, FIELD_COLS, FIELD_PAD, Scenery, Stage, paint_backdrop, paint_bar, paint_field,
@@ -130,6 +131,7 @@ pub struct Session
     area: Rect              # the screen, or the pane the workspace gives the session
     layout: Layout          # one tile, or the terminal and a guest split
     guest: CubeSurface      # the cube tile's surface; idle until `guest_on`
+    shared: Option<SharedGuest>     # a renderer's frame the tile shows instead of `guest`
     guest_on: bool
     guest_dirty: bool       # the guest tile must be painted again
     osc: GuestOsc           # the shell's partial guest request, across reads
@@ -184,6 +186,7 @@ impl Session
             area: tile_rect(w, h),
             layout: Layout.Single,
             guest: CubeSurface.new(),
+            shared: None,
             guest_on: false,
             guest_dirty: false,
             osc: GuestOsc.new(),
@@ -283,6 +286,9 @@ impl Session
                 split_rect(self.area, 1, self.layout.panes(), self.layout.split())
             )
             self.guest.resize(guest.width as i64, guest.height as i64)
+            match self.shared
+                Some(shared) => shared.resize(guest.width as i64, guest.height as i64)
+                None => pass
             self.guest_dirty = true
         self.place_grid()
         self.stale = true
@@ -340,6 +346,24 @@ impl Session
         self.guest.set_yaw(0.0)
         self.reflow()
 
+    # Show `guest`, a renderer's shared frame, in the guest tile instead of
+    # the session's own cube, opening the tile if it is not up. A frame the
+    # tile showed before is released.
+    pub fn show_shared(self: @&Session, guest: SharedGuest)
+        match self.shared
+            Some(old) => old.release()
+            None => pass
+        self.shared = Some(guest)
+        if self.guest_on
+            self.reflow()
+        else
+            self.start_guest()
+        self.guest_dirty = true
+
+    # Whether the guest tile shows a renderer's shared frame.
+    pub fn shows_shared(self: @Session) -> bool
+        self.shared.is_some()
+
     # The compositor's key while a guest tile is up: Ctrl-T swaps the split.
     # True when consumed, so boot does not forward it to the shell.
     pub fn guest_key(self: @&Session, b: u8) -> bool
@@ -349,13 +373,23 @@ impl Session
             return true
         false
 
-    # Turn the cube to `yaw` and draw it; the caller paints next.
-    pub fn spin_guest(self: @&Session, yaw: f64)
+    # Turn the cube to `yaw` and draw it: true when the tile must be painted
+    # again. A shared frame is not turned: it is painted again when its
+    # renderer has published a newer one.
+    pub fn spin_guest(self: @&Session, yaw: f64) -> bool
         if not self.guest_on
-            return
+            return false
+        match self.shared
+            Some(shared) =>
+                if not shared.fresh()
+                    return false
+                self.guest_dirty = true
+                return true
+            None => pass
         self.guest.set_yaw(yaw)
         self.guest.render()
         self.guest_dirty = true
+        true
 
     # The number of lines in the terminal's scrollback.
     pub fn history_len(self: @Session) -> i64
@@ -536,7 +570,17 @@ impl Session
             else
                 if self.osc.feed(@&self.cells, rest.get(0)) and self.phase == Phase.Terminal
                     self.start_guest()
+                    match self.osc.take_frame()
+                        Some(handle) => self.attach_shared(handle)
+                        None => pass
                 rest = rest.skip(1)
+
+    # Show the frame a renderer granted this process at `handle`. One that
+    # does not map leaves the tile on the session's own cube.
+    fn attach_shared(self: @&Session, handle: i64)
+        match SharedGuest.attach(handle)
+            Ok(guest) => self.show_shared(guest)
+            Err(_) => pass
 
     # The empty field: the dim prompt, or the refusal in red, with the
     # cursor hidden until the first key.
@@ -591,6 +635,7 @@ impl Session
             area: rect,
             layout: Layout.Single,
             guest: CubeSurface.new(),
+            shared: None,
             guest_on: false,
             guest_dirty: false,
             osc: GuestOsc.new(),
@@ -796,8 +841,17 @@ fn paint_guest<S: Scanout>(s: @&Session, out: @&S, pane: Rect)
     let w: i64 = content.width as i64
     let h: i64 = content.height as i64
     out.fill_rect(x, y, w, h, TILE_BG)
-    s.guest.render()
-    cube_paint(@s.guest, out, x, y, w, h)
+    match s.shared
+        Some(shared) =>
+            var held: SharedGuest = shared
+            let latest: Option<ShownFrame> = held.take_latest()
+            s.shared = Some(held)
+            match latest
+                Some(frame) => square_paint(@frame, out, x, y, w, h)
+                None => pass
+        None =>
+            s.guest.render()
+            square_paint(@s.guest, out, x, y, w, h)
 
 # The single-tile screen: the canvas and its one tile.
 fn paint_canvas_tile<S: Scanout>(s: @&Session, out: @&S)

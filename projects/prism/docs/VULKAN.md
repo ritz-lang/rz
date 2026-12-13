@@ -6,11 +6,41 @@ Vulkan device. This note is the host-side cube: what `prism_vk` draws, how
 Ritz's software device renders it, and how it is linked.
 
 The session's `vkcube` guest tile uses the same rasterizer, not a Vulkan
-device: `session/cube_surface.ritz` draws the cube into a caller-sized
+device (`vkcube --gpu`, below, is the one drawn by a GPU): `session/cube_surface.ritz` draws the cube into a caller-sized
 `gpu/raster.Target` (heap color and depth) and blits the result into its
 tile. A layout change is its resize event: the surface picks a new square
 viewport for the tile and re-renders. That is the same "rebuild the
 swapchain, set a new scissor" step a Vulkan app makes, without a device.
+
+## The GPU's cube: `vkcube --gpu`
+
+`vkcube --gpu` puts the same cube in the same tile, drawn by the host GPU
+through Venus (on a `make prism GPU=venus` machine). rzsh runs
+`vulkan-samples cube` (`projects/vulkan-samples/src/cube_run.ritz`):
+
+1. It creates a shared object of `GUEST_FRAME_BYTES` laid out as a
+   `GuestFrame` (`protocol/guest_frame.ritz`: a header, then two RGBA8
+   slots of up to 128×128), grants it to the session named by the
+   `PRISM_SESSION` variable every pane's shell gets
+   (`session/pane_env.ritz`), and writes `ESC ] 5465 ; vkcube-gpu ;
+   <handle> BEL` on its terminal.
+2. The session maps the handle (`session/shared_guest.ritz`), opens the
+   guest tile on it, and writes the side the tile wants into the header.
+3. Each frame the program draws the cube at that side through
+   `VenusGpu.open_square` / `draw_square`: the CPU projects the cube's
+   front faces (`cube_mesh.ritz`; a convex cube needs no depth buffer),
+   and the host GPU rasterizes and shades them with hello_triangle's own
+   shaders, each face a gradient. The image is copied back through the
+   ring's reply window and published; the session shows the newest frame,
+   looking for one every 33 ms.
+
+A side change rebuilds the device's objects at the new size, as a
+swapchain rebuild would. The frame is copied by the CPU twice (the
+readback and the session's blit); scanning out the GPU image directly is
+the compositor's job (GPU.md, #5825). test_prism_boot.sh's `vkcube-gpu`
+stage proves it on a Venus host: the tile shows Venus's clear colour and
+more colours than the six flat faces the session's rasterizer draws, it
+changes between frames, and it stays the GPU's after `Ctrl-T`.
 
 ## What Prism owns
 

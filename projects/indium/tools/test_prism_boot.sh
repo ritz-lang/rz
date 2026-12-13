@@ -146,8 +146,10 @@
 #                        home-rebuild (rebuilding prism-image
 #                        must not touch PRISM_STORAGE). Not in the
 #                        default list: vulkan (`vulkan-samples sweep` from
-#                        the terminal on a Venus virtio-gpu), which needs
-#                        a host like bangerang (VENUS_RENDER_NODE).
+#                        the terminal on a Venus virtio-gpu) and vkcube-gpu
+#                        (`vkcube --gpu`: the host GPU's cube in the guest
+#                        tile, on the same machine), which need a host like
+#                        bangerang (VENUS_RENDER_NODE).
 #        VENUS_RENDER_NODE=F the vulkan stage's host render node (default
 #                        /dev/dri/renderD128; projects/prism/docs/GPU.md)
 #        ACCEL=kvm|tcg   the accelerator (default: KVM where QEMU can start
@@ -201,7 +203,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
-HOST_STAGES="vulkan"
+HOST_STAGES="vulkan vkcube-gpu"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES " in
@@ -211,11 +213,11 @@ for stage in $stages; do
     esac
 done
 case " $stages " in
-    *" vulkan "*)
+    *" vulkan "*|*" vkcube-gpu "*)
         VENUS_RENDER_NODE="${VENUS_RENDER_NODE:-/dev/dri/renderD128}"
         [ -r "$VENUS_RENDER_NODE" ] && [ -w "$VENUS_RENDER_NODE" ] \
-            || setup_error "the vulkan stage needs the render node $VENUS_RENDER_NODE (VENUS_RENDER_NODE)"
-        [ -w /dev/udmabuf ] || setup_error "the vulkan stage needs /dev/udmabuf" ;;
+            || setup_error "a Venus stage needs the render node $VENUS_RENDER_NODE (VENUS_RENDER_NODE)"
+        [ -w /dev/udmabuf ] || setup_error "a Venus stage needs /dev/udmabuf" ;;
 esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
@@ -260,7 +262,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan m1 gpu home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -548,6 +550,11 @@ boot() {
         machine=("${qemu_venus[@]}")
         display=(-display "egl-headless,rendernode=$VENUS_RENDER_NODE")
         timeout=$((TIMEOUT + VULKAN_SWEEP_S))
+    fi
+    if [ "$scenario" = "vkcube-gpu" ]; then
+        vk=(--vkcube-gpu)
+        machine=("${qemu_venus[@]}")
+        display=(-display "egl-headless,rendernode=$VENUS_RENDER_NODE")
     fi
     if [ "$scenario" = "steven" ]; then
         vk=(--steven --steven-session-s "$STEVEN_SESSION_S")
@@ -1201,6 +1208,38 @@ stage_vulkan() {
         return 1
     fi
     echo "PASS: vulkan-samples sweep in the Prism terminal ran the catalog through the session's GPU: $(printf '%s\n' "$out" | grep -F 'VULKAN SWEEP' | head -n 1)"
+}
+
+# `vkcube --gpu` from the terminal, on the vulkan stage's Venus machine:
+# vulkan-samples cube opens the Venus device and shares each frame the host
+# GPU draws with the session's guest tile. The tile is read out of guest
+# memory (a GL display's screendump has no surface) and must show Venus's
+# clear colour and a shaded face the session's flat rasterizer cannot draw,
+# change between frames, and stay the GPU's after the resize key.
+stage_vkcube_gpu() {
+    local rc=0 out marker
+    [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
+    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
+    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+            --dir "$PROJECTS_DIR/vulkan-samples/shaders:/src/rz/projects/vulkan-samples/shaders" \
+        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
+    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
+    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+    mkdir -p "$WORK/vkcube-gpu"
+    out="$(boot vkcube-gpu "file:$WORK/vkcube-gpu/serial.log" vkcube-gpu)" || rc=1
+    printf '%s\n' "$out"
+    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RESIZED"; do
+        if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+            echo "FAIL: the vkcube-gpu boot did not report '$marker' (AGAST #6359)" >&2
+            rc=1
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "virtio-gpu|\[gpu\]|Scanout 0|venus" "$WORK/vkcube-gpu/serial.log" 2>/dev/null | tail -n 20 | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    echo "PASS: vkcube --gpu in the Prism terminal shows the host GPU's cube in the guest tile, turning and resized: $(printf '%s\n' "$out" | grep -F 'VKGPU SPLIT' | head -n 1)"
 }
 
 stage_split() {

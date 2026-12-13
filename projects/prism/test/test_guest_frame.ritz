@@ -1,0 +1,153 @@
+# The shared guest frame: what a renderer publishes, the session reads.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+
+import protocol.guest_frame {
+    GUEST_FRAME_BYTES, GUEST_MAX_SIDE, GuestFrame, PublishError, Shown,
+}
+
+fn mapping() -> Vec<u8>
+    vec_zeroed<u8>(GUEST_FRAME_BYTES)
+
+# A `side` square whose every pixel is (r, g, b).
+fn solid(side: i64, r: u8, g: u8, b: u8) -> Vec<u8>
+    var px: Vec<u8> = vec_zeroed<u8>(side * side * 4)
+    for i in 0..side * side
+        px[i * 4] = r
+        px[i * 4 + 1] = g
+        px[i * 4 + 2] = b
+        px[i * 4 + 3] = 255
+    px
+
+[[test_helper]]
+fn frame_over(bytes: @Vec<u8>) -> GuestFrame
+    match GuestFrame.over(span_from_vec<u8>(bytes))
+        Some(f) => f
+        None =>
+            assert false, "a full-size mapping is a guest frame"
+            GuestFrame.over(span_from_vec<u8>(bytes)).unwrap()
+
+[[test_helper]]
+fn latest_of(frame: @GuestFrame) -> Shown
+    match frame.latest()
+        Some(s) => s
+        None =>
+            assert false, "a frame was published"
+            Shown { seq: 0, side: 0 }
+
+[[test]]
+fn test_guest_frame_refuses_a_short_mapping() -> i32
+    var short: Vec<u8> = vec_zeroed<u8>(GUEST_FRAME_BYTES - 1)
+    assert GuestFrame.over(span_from_vec<u8>(@short)).is_none(), "one byte short"
+    0
+
+[[test]]
+fn test_guest_frame_shows_nothing_before_the_first_publish() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    assert frame.latest().is_none(), "no magic yet"
+    frame.start()
+    assert frame.latest().is_none(), "started, nothing published"
+    0
+
+[[test]]
+fn test_guest_frame_reads_back_what_was_published() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    frame.start()
+    var red: Vec<u8> = solid(3, 255, 0, 0)
+    match frame.publish(3, span_from_vec<u8>(@red))
+        Ok(seq) =>
+            assert seq == 1
+        Err(_) =>
+            assert false, "a 3x3 frame publishes"
+    let shown: Shown = latest_of(@frame)
+    assert shown.seq == 1
+    assert shown.side == 3
+    assert frame.pixel(@shown, 2, 2) == 0xFF0000
+    assert frame.pixel(@shown, 3, 0) == 0, "outside the square is black"
+    assert frame.pixel(@shown, -1, 0) == 0, "a negative x is black"
+    0
+
+# The next frame goes in the other slot, so the one being read stays whole.
+[[test]]
+fn test_guest_frame_alternates_slots_and_keeps_each_side() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    frame.start()
+    var red: Vec<u8> = solid(2, 255, 0, 0)
+    var blue: Vec<u8> = solid(GUEST_MAX_SIDE, 0, 0, 255)
+    let _one = frame.publish(2, span_from_vec<u8>(@red))
+    let first: Shown = latest_of(@frame)
+    let _two = frame.publish(GUEST_MAX_SIDE, span_from_vec<u8>(@blue))
+    let second: Shown = latest_of(@frame)
+    assert second.seq == 2
+    assert second.side == GUEST_MAX_SIDE
+    assert frame.pixel(@second, GUEST_MAX_SIDE - 1, GUEST_MAX_SIDE - 1) == 0x0000FF
+    assert frame.pixel(@first, 1, 1) == 0xFF0000, "the earlier slot is untouched"
+    0
+
+[[test]]
+fn test_guest_frame_refuses_a_bad_side_or_length() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    frame.start()
+    var big: Vec<u8> = solid(GUEST_MAX_SIDE + 1, 1, 2, 3)
+    var small: Vec<u8> = solid(2, 1, 2, 3)
+    match frame.publish(GUEST_MAX_SIDE + 1, span_from_vec<u8>(@big))
+        Ok(_) =>
+            assert false, "past the largest side"
+        Err(e) =>
+            match e
+                BadSide => pass
+                WrongLength =>
+                    assert false, "the side is the fault"
+    match frame.publish(0, span_from_vec<u8>(@small))
+        Ok(_) =>
+            assert false, "a zero side"
+        Err(e) =>
+            match e
+                BadSide => pass
+                WrongLength =>
+                    assert false, "the side is the fault"
+    match frame.publish(3, span_from_vec<u8>(@small))
+        Ok(_) =>
+            assert false, "2x2 pixels for a 3x3 frame"
+        Err(e) =>
+            match e
+                BadSide =>
+                    assert false, "the length is the fault"
+                WrongLength => pass
+    assert frame.latest().is_none(), "nothing was published"
+    0
+
+# The session reads memory another process writes: a side the renderer
+# could not have published shows nothing.
+[[test]]
+fn test_guest_frame_ignores_a_forged_side() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    frame.start()
+    var px: Vec<u8> = solid(2, 9, 9, 9)
+    let _one = frame.publish(2, span_from_vec<u8>(@px))
+    bytes[24] = 0xFF
+    bytes[25] = 0xFF
+    assert frame.latest().is_none(), "slot 1's side is 65535"
+    0
+
+[[test]]
+fn test_guest_frame_carries_the_wanted_side_clamped() -> i32
+    var bytes: Vec<u8> = mapping()
+    let frame: GuestFrame = frame_over(@bytes)
+    frame.start()
+    assert frame.wanted_side().is_none(), "not asked yet"
+    frame.ask_side(96)
+    assert frame.wanted_side().unwrap_or(0) == 96
+    frame.ask_side(5000)
+    assert frame.wanted_side().unwrap_or(0) == GUEST_MAX_SIDE
+    frame.ask_side(-4)
+    assert frame.wanted_side().unwrap_or(0) == 1
+    0

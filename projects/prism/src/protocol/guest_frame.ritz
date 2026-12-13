@@ -1,0 +1,128 @@
+# protocol/guest_frame: the frame a guest tile's renderer shares with the
+# session.
+#
+# A renderer in another process (`vulkan-samples cube`) creates a shared
+# object of GUEST_FRAME_BYTES, grants it to the session and names the handle
+# in its guest request. It draws square RGBA8 frames and publishes each one;
+# the session shows the latest in the tile and writes back the side the tile
+# wants, which the renderer reads before its next frame.
+#
+# The layout, little-endian:
+#
+#   0   magic u32        GUEST_FRAME_MAGIC, written once by the renderer
+#   8   seq u64          frames published; the latest is in slot seq & 1
+#   16  want u32         the side the session asks for; 0 until it asks
+#   20  side[2] u32      each slot's side in pixels
+#   4096                 slot 0, then slot 1: SLOT_BYTES each, R G B A
+#
+# Two slots, so a frame is complete before seq names it. Every field is
+# read as untrusted: a side out of range or a wrong magic shows nothing.
+
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+# "GFR1".
+pub const GUEST_FRAME_MAGIC: u32 = 0x31524647
+# The largest square a renderer may publish.
+pub const GUEST_MAX_SIDE: i64 = 128
+const PIXEL_BYTES: i64 = 4
+const SLOT_BYTES: i64 = GUEST_MAX_SIDE * GUEST_MAX_SIDE * PIXEL_BYTES
+const SLOTS_AT: i64 = 4096
+# The shared object's size: the header page and both slots.
+pub const GUEST_FRAME_BYTES: i64 = SLOTS_AT + 2 * SLOT_BYTES
+
+const OFF_MAGIC: i64 = 0
+const OFF_SEQ: i64 = 8
+const OFF_WANT: i64 = 16
+const OFF_SIDE: i64 = 20
+
+# Why a frame was not published.
+pub enum PublishError
+    BadSide         # the side is not 1..GUEST_MAX_SIDE
+    WrongLength     # the pixels are not side * side RGBA8
+
+# The latest published frame: its number and its side.
+pub struct Shown
+    seq: u64
+    side: i64
+
+# A guest frame laid over a shared mapping the caller owns.
+pub struct GuestFrame
+    bytes: Span<u8>
+
+impl GuestFrame
+    # The frame over `bytes`; None when the mapping is shorter than
+    # GUEST_FRAME_BYTES.
+    pub fn over(bytes: Span<u8>) -> Option<GuestFrame>
+        if bytes.len < GUEST_FRAME_BYTES
+            return None
+        Some(GuestFrame { bytes: bytes })
+
+    # The renderer's first write: the magic, nothing published, nothing
+    # asked.
+    pub fn start(self: @GuestFrame)
+        self.bytes.slice(0, SLOTS_AT).zero()
+        endian_write_u32_le(self.bytes, OFF_MAGIC, GUEST_FRAME_MAGIC)
+
+    # Publish `rgba`, a `side`-pixel square, as the next frame: its number.
+    pub fn publish(self: @GuestFrame, side: i64, rgba: Span<u8>) -> Result<u64, PublishError>
+        if side < 1 or side > GUEST_MAX_SIDE
+            return Err(PublishError.BadSide)
+        if rgba.len != side * side * PIXEL_BYTES
+            return Err(PublishError.WrongLength)
+        let next: u64 = self.seq() +% 1
+        let slot: i64 = (next & 1) as i64
+        let at: i64 = SLOTS_AT + slot * SLOT_BYTES
+        let _copied = self.bytes.slice(at, at + rgba.len).copy_from(rgba)
+        endian_write_u32_le(self.bytes, OFF_SIDE + slot * 4, side as u32)
+        atomic_store((self.bytes.ptr + OFF_SEQ) as *u64, next)
+        Ok(next)
+
+    # The latest frame; None before the first, or when the header is not a
+    # guest frame's.
+    pub fn latest(self: @GuestFrame) -> Option<Shown>
+        if endian_read_u32_le(self.bytes, OFF_MAGIC) != GUEST_FRAME_MAGIC
+            return None
+        let seq: u64 = self.seq()
+        if seq == 0
+            return None
+        let slot: i64 = (seq & 1) as i64
+        let side: i64 = endian_read_u32_le(self.bytes, OFF_SIDE + slot * 4) as i64
+        if side < 1 or side > GUEST_MAX_SIDE
+            return None
+        Some(Shown { seq: seq, side: side })
+
+    # Pixel (x, y) of `shown` as 0x00RRGGBB; black outside its square.
+    pub fn pixel(self: @GuestFrame, shown: @Shown, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= shown.side or y >= shown.side
+            return 0
+        let slot: i64 = SLOTS_AT + ((shown.seq & 1) as i64) * SLOT_BYTES
+        let at: i64 = slot + (y * shown.side + x) * PIXEL_BYTES
+        let r: u32 = self.bytes.get(at) as u32
+        let g: u32 = self.bytes.get(at + 1) as u32
+        let b: u32 = self.bytes.get(at + 2) as u32
+        (r << 16) | (g << 8) | b
+
+    # Ask the renderer for `side`-pixel frames, clamped to 1..GUEST_MAX_SIDE.
+    pub fn ask_side(self: @GuestFrame, side: i64)
+        var clamped: i64 = side
+        if clamped < 1
+            clamped = 1
+        if clamped > GUEST_MAX_SIDE
+            clamped = GUEST_MAX_SIDE
+        endian_write_u32_le(self.bytes, OFF_WANT, clamped as u32)
+
+    # The side the session asked for, clamped to 1..GUEST_MAX_SIDE; None
+    # until it asks.
+    pub fn wanted_side(self: @GuestFrame) -> Option<i64>
+        let want: i64 = endian_read_u32_le(self.bytes, OFF_WANT) as i64
+        if want == 0
+            return None
+        if want > GUEST_MAX_SIDE
+            return Some(GUEST_MAX_SIDE)
+        Some(want)
+
+    fn seq(self: @GuestFrame) -> u64
+        atomic_load((self.bytes.ptr + OFF_SEQ) as *u64)

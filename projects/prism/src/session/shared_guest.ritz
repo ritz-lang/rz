@@ -1,0 +1,87 @@
+# A guest tile drawn by another process: the shared frame
+# (protocol/guest_frame) a renderer granted the session, mapped here.
+#
+# The session shows the latest published frame and asks for frames the size
+# of its tile. It never trusts the frame: a header the renderer broke shows
+# nothing.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span }
+
+import protocol.guest_frame { GUEST_FRAME_BYTES, GuestFrame, Shown }
+import session.cube_surface { SquareSource }
+
+# Why a renderer's frame could not be shown.
+pub enum AttachError
+    Map(Errno)          # the handle did not map: not granted, retired, or no Harland
+    TooSmall            # the mapping is shorter than a guest frame
+
+# The shared frame and the frame last painted from it. Like the Shm it holds,
+# it is not revoked on drop: `release` gives the handle back when the tile
+# moves to another frame, and the process's exit frees the rest.
+pub struct SharedGuest
+    shm: Option<Shm>    # the session's handle; None for a frame the caller owns
+    frame: GuestFrame
+    painted: u64        # the seq of the frame last painted; 0 before the first
+
+impl SharedGuest
+    # Map the frame the renderer granted this process at packed `handle`.
+    pub fn attach(handle: i64) -> Result<SharedGuest, AttachError>
+        var shm: Shm = match Shm.from_handle(handle, GUEST_FRAME_BYTES)
+            Ok(s) => s
+            Err(e) => return Err(AttachError.Map(e))
+        let bytes: Span<u8> = match shm.map()
+            Ok(b) => b
+            Err(e) =>
+                let _revoked: Result<(), Errno> = shm.revoke()
+                return Err(AttachError.Map(e))
+        match GuestFrame.over(bytes)
+            Some(frame) => Ok(SharedGuest { shm: Some(shm), frame: frame, painted: 0 })
+            None =>
+                let _revoked: Result<(), Errno> = shm.revoke()
+                Err(AttachError.TooSmall)
+
+    # Give back the session's handle; the renderer's own keeps the object.
+    pub fn release(self: SharedGuest)
+        match self.shm
+            Some(shm) =>
+                var held: Shm = shm
+                let _revoked: Result<(), Errno> = held.revoke()
+            None => pass
+
+    # A frame laid over memory the caller owns and keeps alive.
+    pub fn over(frame: GuestFrame) -> SharedGuest
+        SharedGuest { shm: None, frame: frame, painted: 0 }
+
+    # True when a frame newer than the last painted one is published.
+    pub fn fresh(self: @SharedGuest) -> bool
+        match self.frame.latest()
+            Some(shown) => shown.seq != self.painted
+            None => false
+
+    # The tile's content is w by h: ask for frames of its short side.
+    pub fn resize(self: @SharedGuest, width: i64, height: i64)
+        self.frame.ask_side(if width < height then width else height)
+
+    # The frame to paint now, recorded as painted; None before the first.
+    pub fn take_latest(self: @&SharedGuest) -> Option<ShownFrame>
+        match self.frame.latest()
+            Some(shown) =>
+                self.painted = shown.seq
+                Some(ShownFrame { frame: self.frame, shown: shown })
+            None => None
+
+# One published frame, as square_paint draws it.
+pub struct ShownFrame
+    frame: GuestFrame
+    shown: Shown
+
+impl SquareSource for ShownFrame
+    fn square_side(self: @ShownFrame) -> i64
+        self.shown.side
+
+    fn square_pixel(self: @ShownFrame, x: i64, y: i64) -> u32
+        self.frame.pixel(@self.shown, x, y)

@@ -5,6 +5,7 @@
 # is preceded by the set-reply that points at the ring's extra region.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+import ritzlib.math.bits { f32_to_bits }
 import ritzlib.option { Option }
 
 import prism.gpu.venus_cs {
@@ -50,7 +51,7 @@ const TESE_ID: u64 = 0x6f3
 # The same ring reply window open() publishes.
 const RING_RESOURCE: u32 = 3
 const EXTRA_AT: u64 = 65728
-const EXTRA_BYTES: u64 = 8192
+const EXTRA_BYTES: u64 = 77632
 const CMD_SET_REPLY: u32 = 178
 const GENERATE_REPLY: u32 = 1
 
@@ -207,6 +208,15 @@ const STYPE_COPY: u32 = 1000384008
 pub const FRAME_SIDE: u32 = 6
 pub const FRAME_BYTES: i64 = 144
 
+# The largest square a draw renders and reads back: its RGBA8 copy must fit
+# the ring's reply window with the copy's header.
+pub const MAX_SIDE: u32 = 128
+
+# Where a pipeline's viewport puts the draw.
+pub enum Viewport
+    Hello           # hello_triangle's: its centroid on the 6x6 frame's middle pixel
+    Square(u32)     # the whole square image of that side
+
 const FORMAT_RGBA: u32 = 37
 const FORMAT_VEC3: u32 = 106
 # R32_SINT. profiles reads location 2 as a texture index.
@@ -262,7 +272,6 @@ const WRITE_RGBA: u32 = 0xf
 const IGNORED: u32 = 0xffffffff
 const EXTERNAL: u32 = 0xffffffff
 const FLOAT_ONE: u32 = 0x3f800000
-const FLOAT_SIDE: u32 = 0x40c00000
 # -3.25 and 10.5. The sample centroid lands on pixel (3, 3). Both
 # corners of the six-pixel frame stay outside the triangle.
 const FLOAT_HELLO_ORIGIN: u32 = 0xc0500000
@@ -342,7 +351,8 @@ fn write_attribute(cs: @&Cs, location: u32, offset: u32, format: u32)
 # control points, plus the tessellation control and evaluation stages.
 # `strip` is the address sample: no vertex attributes, a triangle strip, restart on.
 # `index_format` is location 2. The mesh normal is a vec3; profiles reads an int.
-fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: bool, index_format: u32, magnify: bool)
+fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: bool,
+                  index_format: u32, view: Viewport)
     var stages: u32 = 2
     var topology: u32 = TOPOLOGY_TRI
     var restart: u32 = 0
@@ -397,36 +407,40 @@ fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: boo
         cs.write_u32(points as u32)
     else
         mark(cs, false)
-    write_pipeline_rest(cs, magnify)
+    write_pipeline_rest(cs, view)
 
-# Viewport, raster, sample, and blend state. `magnify` places the hello
-# triangle across the frame with both corners still clear. Other draws
-# keep the identity viewport; their fullscreen triangle still covers the image.
-fn write_pipeline_rest(cs: @&Cs, magnify: bool)
+# Viewport, raster, sample, and blend state. Hello places the hello
+# triangle across the 6x6 frame with both corners still clear. A square
+# keeps the identity viewport over its image; a fullscreen triangle still
+# covers it.
+fn write_pipeline_rest(cs: @&Cs, view: Viewport)
     mark(cs, true)
     cs.write_u32(STYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)
     mark(cs, false)
     cs.write_u32(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    if magnify
-        cs.write_u32(FLOAT_HELLO_ORIGIN)
-        cs.write_u32(FLOAT_HELLO_ORIGIN)
-        cs.write_u32(FLOAT_HELLO_SPAN)
-        cs.write_u32(FLOAT_HELLO_SPAN)
-    else
-        cs.write_u32(0)
-        cs.write_u32(0)
-        cs.write_u32(FLOAT_SIDE)
-        cs.write_u32(FLOAT_SIDE)
+    var scissor: u32 = FRAME_SIDE
+    match view
+        Hello =>
+            cs.write_u32(FLOAT_HELLO_ORIGIN)
+            cs.write_u32(FLOAT_HELLO_ORIGIN)
+            cs.write_u32(FLOAT_HELLO_SPAN)
+            cs.write_u32(FLOAT_HELLO_SPAN)
+        Square(side) =>
+            cs.write_u32(0)
+            cs.write_u32(0)
+            cs.write_u32(f32_to_bits(side as f32))
+            cs.write_u32(f32_to_bits(side as f32))
+            scissor = side
     cs.write_u32(0)
     cs.write_u32(FLOAT_ONE)
     cs.write_u32(1)
     cs.write_u64(1)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(scissor)
+    cs.write_u32(scissor)
     mark(cs, true)
     cs.write_u32(STYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)
     mark(cs, false)
@@ -565,6 +579,11 @@ pub fn stage_buffer(buf: [u8], bytes: u64) -> i64
 
 # The 6x6 color image the triangle renders into. The byte count, or 0.
 pub fn stage_image(buf: [u8]) -> i64
+    stage_color_image(buf, FRAME_SIDE)
+
+# A `side`-pixel square color image a draw renders into and the host copies
+# back. The byte count, or 0.
+pub fn stage_color_image(buf: [u8], side: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_IMAGE)
     cs.write_u64(DEVICE_ID)
@@ -574,8 +593,8 @@ pub fn stage_image(buf: [u8]) -> i64
     cs.write_u32(0)
     cs.write_u32(1)
     cs.write_u32(FORMAT_RGBA)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
     cs.write_u32(1)
     cs.write_u32(1)
@@ -875,6 +894,10 @@ pub fn stage_pass_inputs(buf: [u8], n_in: u32) -> i64
 
 # The framebuffer around the color view. The byte count, or 0.
 pub fn stage_framebuffer(buf: [u8]) -> i64
+    stage_framebuffer_side(buf, FRAME_SIDE)
+
+# The framebuffer around a `side`-pixel color view. The byte count, or 0.
+pub fn stage_framebuffer_side(buf: [u8], side: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_FB)
     cs.write_u64(DEVICE_ID)
@@ -886,8 +909,8 @@ pub fn stage_framebuffer(buf: [u8]) -> i64
     cs.write_u32(1)
     cs.write_u64(1)
     cs.write_u64(VIEW_ID)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
     mark(@&cs, false)
     mark(@&cs, true)
@@ -958,14 +981,15 @@ pub fn stage_layout(buf: [u8]) -> i64
     cs.write_u64(LAYOUT_ID)
     finish(buf, @cs, flag)
 
-fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32, magnify: bool) -> i64
+fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32,
+                       view: Viewport) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_PIPELINE)
     cs.write_u64(DEVICE_ID)
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, stride, locations, -1, false, index_format, magnify)
+    write_pipeline(@&cs, stride, locations, -1, false, index_format, view)
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -973,12 +997,16 @@ fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32
 
 # The triangle pipeline: two vec3s at stride 24. The byte count, or 0.
 pub fn stage_pipeline(buf: [u8]) -> i64
-    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, false)
+    stage_pipeline_square(buf, FRAME_SIDE)
+
+# The triangle pipeline over a `side`-pixel square. The byte count, or 0.
+pub fn stage_pipeline_square(buf: [u8], side: u32) -> i64
+    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, Viewport.Square(side))
 
 # The hello triangle pipeline. The viewport keeps the sample centroid on
 # the middle pixel and both corners clear. The byte count, or 0.
 pub fn stage_pipeline_hello(buf: [u8]) -> i64
-    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, true)
+    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, Viewport.Hello)
 
 # The address sample's pipeline. Positions come from a device address, so there
 # is no vertex binding. The mesh is a triangle strip with primitive restart.
@@ -990,7 +1018,7 @@ pub fn stage_pipeline_address(buf: [u8]) -> i64
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, 0, 0, -1, true, FORMAT_VEC3, false)
+    write_pipeline(@&cs, 0, 0, -1, true, FORMAT_VEC3, Viewport.Square(FRAME_SIDE))
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -999,12 +1027,12 @@ pub fn stage_pipeline_address(buf: [u8]) -> i64
 # The fullscreen mesh: position, color, and a normal, stride 36.
 # The byte count, or 0.
 pub fn stage_pipeline_mesh(buf: [u8]) -> i64
-    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_VEC3, false)
+    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_VEC3, Viewport.Square(FRAME_SIDE))
 
 # profiles reads location 2 as an int texture index. The mesh pipeline's
 # float normal stays a vec3. The byte count, or 0.
 pub fn stage_pipeline_tex_index(buf: [u8]) -> i64
-    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_SINT, false)
+    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_SINT, Viewport.Square(FRAME_SIDE))
 
 # Copy `src` and store 0 at byte 24 of each 36-byte vertex. That word is the
 # texture index; the fullscreen normal's 1.0 is not an index. 0 when `dst`
@@ -1070,7 +1098,7 @@ fn write_mesh_pipeline(cs: @&Cs, task: bool, lines: bool)
     cs.write_u32(topology)
     cs.write_u32(0)
     mark(cs, false)
-    write_pipeline_rest(cs, false)
+    write_pipeline_rest(cs, Viewport.Square(FRAME_SIDE))
 
 # Record one mesh-task group on each axis. `uniform` is the 16-byte cull
 # block, or empty. `sets` is the one descriptor set that block is bound
@@ -1165,7 +1193,8 @@ pub fn stage_pipeline_patch(buf: [u8], points: i64) -> i64
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, MESH_STRIDE as u32, 3, points, false, FORMAT_VEC3, false)
+    let view: Viewport = Viewport.Square(FRAME_SIDE)
+    write_pipeline(@&cs, MESH_STRIDE as u32, 3, points, false, FORMAT_VEC3, view)
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -1509,6 +1538,11 @@ pub fn stage_begin(buf: [u8]) -> i64
 
 # Record the triangle: upload, barrier, clear, draw. No reply. The byte count, or 0.
 pub fn stage_record(buf: [u8], vertices: [u8], count: u32) -> i64
+    stage_record_side(buf, vertices, count, FRAME_SIDE)
+
+# Record a draw of `count` vertices over a `side`-pixel square: upload,
+# barrier, clear, draw. No reply. The byte count, or 0.
+pub fn stage_record_side(buf: [u8], vertices: [u8], count: u32, side: u32) -> i64
     if vertices.len < 4 or (vertices.len & 3) != 0 or count == 0
         return 0
     var cs: Cs = Cs.new(buf)
@@ -1551,8 +1585,8 @@ pub fn stage_record(buf: [u8], vertices: [u8], count: u32) -> i64
     cs.write_u64(FB_ID)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
     cs.write_u64(1)
     write_clear(@&cs)
@@ -1675,6 +1709,14 @@ pub fn stage_destroy_compute_shader(buf: [u8]) -> i64
 
 # Copy the color image into the reply. The byte count, or 0.
 pub fn stage_copy(buf: [u8]) -> i64
+    stage_copy_side(buf, FRAME_SIDE)
+
+# The RGBA8 bytes of a `side`-pixel square.
+pub fn square_bytes(side: u32) -> i64
+    (side as i64) * (side as i64) * 4
+
+# Copy a `side`-pixel color image into the reply. The byte count, or 0.
+pub fn stage_copy_side(buf: [u8], side: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_COPY)
     cs.write_u64(DEVICE_ID)
@@ -1693,11 +1735,11 @@ pub fn stage_copy(buf: [u8]) -> i64
     cs.write_u32(0)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
-    cs.write_u64(FRAME_BYTES as u64)
-    cs.write_u64(FRAME_BYTES as u64)
+    cs.write_u64(square_bytes(side) as u64)
+    cs.write_u64(square_bytes(side) as u64)
     finish(buf, @cs, flag)
 
 # Set-layout id for descriptor set `set`. Sets are 0..4.
