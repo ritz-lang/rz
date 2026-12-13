@@ -24,7 +24,7 @@ import typed
 # every name move_state defines is still importable from here.
 from move_state import (  # noqa: F401 (re-exported)
     OwnershipError, VarState, Loan, VarInfo, Scope, field_path, path_within,
-    _is_lending_param, _element_of, _lends_mut, MoveTypes, _type_key, _subst,
+    _is_lending_param, _lends_mut, MoveTypes, _type_key, _subst,
 )
 from move_walk import MoveWalk
 
@@ -655,10 +655,10 @@ class MoveChecker(MoveWalk):
             # `p` sees through to, and `v[i]` of one held by value. A
             # slice isn't an element.
             if isinstance(held, (rast.PtrType, rast.RefType)) \
-                    and _element_of(self.types.resolve(held.inner)) is not None:
+                    and self.types.element_of(self.types.resolve(held.inner)) is not None:
                 held = self.types.resolve(held.inner)
-            if _element_of(held) is not None:
-                return None if isinstance(expr.index, rast.Range) else _element_of(held)
+            if self.types.element_of(held) is not None:
+                return None if isinstance(expr.index, rast.Range) else self.types.element_of(held)
             while isinstance(held, (rast.PtrType, rast.RefType, rast.ArrayType)):
                 inner = self.types.resolve(held.inner)
                 if isinstance(held, rast.ArrayType) or not isinstance(inner, rast.ArrayType):
@@ -702,7 +702,7 @@ class MoveChecker(MoveWalk):
             elif isinstance(expr, rast.Field) and self._through_deref(expr):
                 return True     # `deref` lends it (§7.7)
             elif isinstance(expr, rast.Index) and not isinstance(expr.index, rast.Range) \
-                    and _element_of(self.types.resolve(self._place_type(expr.expr))) is not None:
+                    and self.types.element_of(self.types.resolve(self._place_type(expr.expr))) is not None:
                 # `v[i]` on a Vec, Span or String held by value is read through
                 # a reference too (LANGUAGE_SPEC, "`[]` sees through one
                 # level"): its buffer still holds, and drops, the element.

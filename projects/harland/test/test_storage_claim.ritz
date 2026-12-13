@@ -16,7 +16,7 @@ import goliath.blob_store { MemoryBlobStore, memory_store_free }
 import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_read }
 import goliath.block_store { BlockDevice, block_store_save }
 import goliath.error { ErrorCode }
-import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
+import fs.storage_claim { StorageClaim, storage_claim, storage_claimed, Claimed }
 
 # A RAM disk of 512-byte sectors; a read that reaches sector fail_from fails.
 struct RamDisk
@@ -63,19 +63,36 @@ fn ram_poke(d: *RamDisk, lba: u64, offset: i64)
 fn ram_byte(d: *RamDisk, lba: u64, offset: i64) -> u8
     (*d).data[(lba * 512) as i64 + offset]
 
+# A pool holds a whole 16 MiB chunk and its labels.
+const POOL_SECTORS: u64 = 40960
+
 fn claim(d: *RamDisk, format: bool) -> StorageClaim
     var dev: BlockDevice = ram_device(d)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace
-    let c: StorageClaim = storage_claim(@dev, @store, @ns, format)
+    let c: Claimed = storage_claim(@dev, @store, @ns, format, 1)
     memory_store_free(@store)
-    c
+    c.verdict
 
-# A disk holding a goliath image is claimed and its tree loads, with or
-# without storage-format (the option never wipes an image).
+# What `d` holds as storage_claim loads it: the verdict, and the file
+# `path`'s text in the loaded tree ("" when it is not there).
+[[test_helper]]
+fn claim_reads(d: *RamDisk, format: bool, path: StrView, want: StrView) -> StorageClaim
+    var dev: BlockDevice = ram_device(d)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let c: Claimed = storage_claim(@dev, @store, @ns, format, 1)
+    let got: Span<u8> = namespace_read(@ns, path)
+    assert got.ptr != null and got.as_strview().eq(want), "the loaded tree"
+    memory_store_free(@store)
+    c.verdict
+
+# A disk holding a Goliath 1 image is converted: its tree loads and the disk
+# becomes a pool holding the same tree, which the next boot claims as a
+# pool, with or without storage-format (the option never wipes a pool).
 [[test]]
-fn test_image_is_claimed_and_loaded() -> i32
-    var disk: RamDisk = ram_new(256)
+fn test_g1_image_is_converted_and_then_claimed_as_a_pool() -> i32
+    var disk: RamDisk = ram_new(POOL_SECTORS)
     var dev: BlockDevice = ram_device(@disk)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
@@ -84,32 +101,40 @@ fn test_image_is_claimed_and_loaded() -> i32
     assert block_store_save(@dev, @ns).is_ok()
     memory_store_free(@store)
 
-    var store2: MemoryBlobStore = memory_store_new()
-    var ns2: Namespace
-    assert storage_claim(@dev, @store2, @ns2, false) == StorageClaim.Image
-    let got: Span<u8> = namespace_read(@ns2, "/boots")
-    assert got.ptr != null and got.as_strview().eq("2")
-    memory_store_free(@store2)
-    assert claim(@disk, true) == StorageClaim.Image
+    assert claim_reads(@disk, false, "/boots", "2") == StorageClaim.Converted
+    assert storage_claimed(StorageClaim.Converted)
+    assert claim_reads(@disk, false, "/boots", "2") == StorageClaim.Pool
+    assert claim_reads(@disk, true, "/boots", "2") == StorageClaim.Pool
     disk.data.deinit()
     0
 
-# A disk whose first 64 sectors are zero is blank: claimed, to be formatted
-# by the first save. Data past the slot-header area doesn't make it foreign.
+# A disk whose first 64 sectors are zero is blank: claimed and formatted as
+# a pool. Data past the slot-header area doesn't make it foreign.
 [[test]]
-fn test_blank_disk_is_claimed() -> i32
-    var disk: RamDisk = ram_new(256)
+fn test_blank_disk_is_formatted_and_claimed() -> i32
+    var disk: RamDisk = ram_new(POOL_SECTORS)
     ram_poke(@disk, 64, 0)
     assert claim(@disk, false) == StorageClaim.Blank
     assert storage_claimed(StorageClaim.Blank)
+    assert claim(@disk, false) == StorageClaim.Pool, "the next boot finds the pool"
     disk.data.deinit()
     0
 
-# A disk smaller than the slot-header area is blank if all of it is zero.
+# The chunk table is one block, so a pool tops out near 200 MiB on 16 MiB
+# chunks and 3.5 GiB on 256 MiB ones; a bigger disk gets a pool on its front.
 [[test]]
-fn test_small_blank_disk_is_claimed() -> i32
+fn test_blank_disk_past_the_chunk_table_is_claimed() -> i32
+    var disk: RamDisk = ram_new(524288)
+    assert claim(@disk, false) == StorageClaim.Blank, "a 256 MiB disk is formatted"
+    assert claim(@disk, false) == StorageClaim.Pool, "the next boot finds the pool"
+    disk.data.deinit()
+    0
+
+# A blank disk too small for a pool is not used.
+[[test]]
+fn test_small_blank_disk_is_not_claimed() -> i32
     var disk: RamDisk = ram_new(16)
-    assert claim(@disk, false) == StorageClaim.Blank
+    assert claim(@disk, false) == StorageClaim.Unreadable
     disk.data.deinit()
     0
 
@@ -130,22 +155,21 @@ fn test_foreign_disk_is_not_claimed() -> i32
     last.data.deinit()
     0
 
-# storage-format claims a foreign disk: the first save formats it.
+# storage-format claims a foreign disk and formats it as a pool.
 [[test]]
 fn test_foreign_disk_with_storage_format_is_claimed() -> i32
-    var disk: RamDisk = ram_new(256)
+    var disk: RamDisk = ram_new(POOL_SECTORS)
     ram_poke(@disk, 3, 100)
     assert claim(@disk, true) == StorageClaim.Format
     assert storage_claimed(StorageClaim.Format)
+    assert claim(@disk, false) == StorageClaim.Pool
     disk.data.deinit()
     0
 
-# A disk that can't be read is never claimed, even with storage-format:
-# not when its slot headers can't be read, nor when the blank check can't
-# read the rest of the slot-header area.
+# A disk that can't be read is never claimed, even with storage-format.
 [[test]]
 fn test_unreadable_disk_is_not_claimed() -> i32
-    var disk: RamDisk = ram_new(256)
+    var disk: RamDisk = ram_new(POOL_SECTORS)
     disk.fail_from = 0
     assert claim(@disk, false) == StorageClaim.Unreadable
     assert claim(@disk, true) == StorageClaim.Unreadable
@@ -156,12 +180,12 @@ fn test_unreadable_disk_is_not_claimed() -> i32
     disk.data.deinit()
     0
 
-# A slot header with goliath's magic and a bad checksum is a damaged image:
-# never claimed, so a save can't replace what may still be recoverable, and
-# storage-format doesn't override that.
+# A slot header with goliath's magic and a bad checksum is a damaged Goliath 1
+# image: never claimed, so a save can't replace what may still be
+# recoverable, and storage-format doesn't override that.
 [[test]]
 fn test_damaged_image_is_not_claimed() -> i32
-    var disk: RamDisk = ram_new(256)
+    var disk: RamDisk = ram_new(POOL_SECTORS)
     let magic: StrView = "GOLIATHB"
     var i: i64 = 0
     while i < magic.len
@@ -169,5 +193,16 @@ fn test_damaged_image_is_not_claimed() -> i32
         i = i + 1
     assert claim(@disk, false) == StorageClaim.Unreadable
     assert claim(@disk, true) == StorageClaim.Unreadable
+    disk.data.deinit()
+    0
+
+# A disk whose pool labels are damaged is not a blank disk to format over.
+[[test]]
+fn test_damaged_pool_is_not_claimed() -> i32
+    var disk: RamDisk = ram_new(POOL_SECTORS)
+    assert claim(@disk, false) == StorageClaim.Blank
+    let at: i64 = 65536 + 4096
+    disk.data[at] = disk.data[at] ^ 0xFF
+    assert claim(@disk, false) != StorageClaim.Blank
     disk.data.deinit()
     0

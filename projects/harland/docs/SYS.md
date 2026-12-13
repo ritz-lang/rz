@@ -67,7 +67,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage` | Dir | Dir | the saves of the persistent subtree to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
-| `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | image bytes the last of them wrote: what changed, or the whole tree |
+| `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it

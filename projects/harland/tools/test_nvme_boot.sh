@@ -3,8 +3,8 @@
 #
 # Two QEMU NVMe controllers, in this PCI order:
 #   harland-root  the initramfs (a TAR in a qcow2), block device 0;
-#   harland-data  a 4 MiB raw disk whose sector N holds a known pattern,
-#                 block device 1 (persistent storage).
+#   harland-data  a 64 MiB raw disk whose sector N holds a known pattern,
+#                 block device 1 (persistent storage, tools/pattern_disk.sh).
 #
 # drivers/nvme resets each controller, sets up its admin queue, identifies
 # it and its namespaces, creates one I/O queue pair and registers each
@@ -16,10 +16,11 @@
 #
 # NVME_LBA_SIZE=4096 gives both controllers 4 KiB logical
 # blocks (QEMU logical_block_size=4096): the driver translates 512-byte
-# sectors to native LBAs and read-modify-writes unaligned writes (goliath's
-# block store writes a one-sector header). It must log "4096-byte LBAs", so this variant
-# cannot pass on a QEMU that ignored the option. It also sets mdts=2 (16 KiB
-# per command), so long transfers split at the controller's limit.
+# sectors to native LBAs (the pool writes whole aligned 4 KiB blocks, so
+# its writes need no read-modify-write). It must log "4096-byte LBAs", so
+# this variant cannot pass on a QEMU that ignored the option. It also sets
+# mdts=2 (16 KiB per command), so long transfers split at the controller's
+# limit.
 #
 # It boots three times. The guard boot has no \harland\storage-format
 # option and stops once persistent storage reports: harland-data holds data
@@ -30,19 +31,16 @@
 #
 # Passes only if:
 #   - the guard boot logged that line and left harland-data unchanged;
-#   - harland-data reports 8192 sectors, the FNV-1a of LBAs 1-200 this
+#   - harland-data reports 131072 sectors, the FNV-1a of LBAs 1-200 this
 #     script wrote (read path: identify, LBA addressing, multi-page reads)
 #     and NVME_LBA_SIZE as its LBA size;
 #   - the initramfs loaded from harland-root and init's Tier-1 suite reports
 #     ALL TESTS PASSED (the fs layer mounted from NVMe, unchanged);
-#   - persistent storage came up on harland-data: after the boot a slot
-#     header holds "GOLIATHB" naming a "GOLIATHS" image (a boot saves the
-#     boot record and then the /var writes, so one or both
-#     slot headers and their images are on the disk);
-#   - the sectors around those writes still hold the pattern: those after the
-#     images up to sector 15, and sector 1 unless the second slot header went
-#     there. On 4 KiB LBAs they share LBAs 0-1 with the writes, so a write
-#     that skipped read-modify-write would clobber them;
+#   - persistent storage came up on harland-data: after the boot it holds a
+#     Goliath 2 pool that goliath2 checks clean and lists /boots in;
+#   - the label gap (sectors 0-127, which a pool never writes) still holds
+#     the pattern, and every 4 KiB block the pool wrote changed whole, so no
+#     write landed at the wrong LBA or DMA'd past its buffer;
 #   - the kernel took no exception;
 #   - this ESP has no \harland\net-selftest boot option, so the kernel
 #     skipped the pre-init network self-tests and never probed a NIC
@@ -51,17 +49,16 @@
 # The fault boot then formats a fresh copy of the pattern disk with
 # \harland\fault-nvme set: the driver gives up on the first write just
 # before its completion arrives, as on a command whose deadline passed. A
-# late completion must never answer a later command, and a read-modify-write
-# must never write back a buffer its own read did not fill. It passes only if:
+# late completion must never answer a later command. It passes only if:
 #   - the driver logged giving up on that write, reset the I/O queue (which
 #     dropped the late completion) and retried, and never logged a
 #     completion for a command other than the one waiting;
-#   - persistent storage still saved a goliath image, the sectors beside its
-#     writes kept the pattern, init's Tier-1 suite passed and the kernel
-#     took no exception;
+#   - persistent storage still saved a pool that passes the checks above,
+#     init's Tier-1 suite passed and the kernel took no exception;
 #   - the read of the end of harland-data after the fault, under MSI-X
-#     ("[msix] nvme harland-data nsid 1: LBA 7992-8191 fnv1a=H"), returned
-#     the pattern.
+#     ("[msix] nvme harland-data nsid 1: LBA 130872-131071 fnv1a=H"),
+#     returned what the disk holds there after the boot (the pattern: the
+#     end label's ring stops short of its last 100 KiB).
 #
 # Usage: tools/test_nvme_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -83,8 +80,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-# Same packages as test_tier1_boot.sh: init's suite spawns all of them.
-DATA_SECTORS=8192
 LBA_SIZE="${NVME_LBA_SIZE:-512}"
 case "$LBA_SIZE" in
     512) NVME_OPTS=""; LOG_NAME=nvme.log; GUARD_LOG=nvme-guard.log; FAULT_LOG=nvme-fault.log ;;
@@ -94,10 +89,13 @@ esac
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+. "$SCRIPT_DIR/pattern_disk.sh"
+DATA_SECTORS=$PATTERN_SECTORS
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
 command -v python3 >/dev/null || setup_error "python3 not found"
+pattern_need_goliath2
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -133,28 +131,8 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 
-# The data disk: sector N is "LBA" + N as u32 LE + "!", 64 times. Every
-# sector differs, and so does every 8-byte slot from its neighbours' slots.
-# Prints the FNV-1a (32-bit) of LBAs 1-200, the bytes the kernel hashes at
-# probe, and of the last 200 sectors, which the MSI-X read check hashes.
-fnvs=$(python3 - "$WORK/data.img" "$DATA_SECTORS" <<'EOF'
-import struct, sys
-path, sectors = sys.argv[1], int(sys.argv[2])
-def sector(n):
-    return (b"LBA" + struct.pack("<I", n) + b"!") * 64
-with open(path, "wb") as f:
-    for n in range(sectors):
-        f.write(sector(n))
-def fnv(first):
-    h = 0x811C9DC5
-    for b in b"".join(sector(n) for n in range(first, first + 200)):
-        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
-    return h
-print(fnv(1), fnv(sectors - 200))
-EOF
-) || { echo "FAIL: could not write the data disk"; exit 1; }
-want_fnv="${fnvs%% *}"
-want_tail_fnv="${fnvs#* }"
+# The data disk. LBAs 1-200 are what the kernel hashes at probe.
+want_fnv=$(pattern_disk_write "$WORK/data.img" 1) || { echo "FAIL: could not write the data disk"; exit 1; }
 cp "$WORK/data.img" "$WORK/pattern.img"
 
 vars=()
@@ -209,63 +187,14 @@ fi
 # ($WORK/data.img) after a boot that formatted it, and init's verdict.
 check_storage() {
     local serial="$1"
-    # The goliath image on harland-data: every valid slot header and the
-    # sectors its image occupies ("ok <sectors>"), or what is wrong. A boot
-    # saves more than once (the boot record, then sync), so both slot
-    # headers and both places a save puts a small image are goliath's: sector
-    # 2-3 and, ahead of the image in use, 4-5.
-    local layout
-    layout=$(python3 - "$WORK/data.img" <<'EOF2'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-covered = set()
-for idx in (0, 1):
-    sb = data[idx * 512:(idx + 1) * 512]
-    if len(sb) < 512 or sb[:8] != b"GOLIATHB":
-        continue
-    version, sector = struct.unpack_from("<II", sb, 8)
-    lba, length = struct.unpack_from("<QQ", sb, 24)
-    if version not in (2, 3) or sector != 512 or lba < 2 or length == 0:
-        print("header %d names a bad image (lba %d, len %d)" % (idx, lba, length)); sys.exit()
-    if data[lba * 512:lba * 512 + 8] != b"GOLIATHS":
-        print("header %d names an image at sector %d, which is not a goliath image" % (idx, lba)); sys.exit()
-    covered.update(range(lba, lba + (length + 511) // 512))
-if not covered:
-    print("no goliath slot header on the disk"); sys.exit()
-print("ok " + " ".join(str(n) for n in sorted(covered)))
-EOF2
-    ) || layout="unreadable"
-    if grep -aq "\[OK\] Persistent storage" "$serial" && [ "${layout%% *}" = ok ]; then
-        echo "PASS: persistent storage saved a goliath image to harland-data over NVMe writes"
+    if grep -aq "\[OK\] Persistent storage" "$serial"; then
+        echo "PASS: persistent storage came up on harland-data over NVMe writes"
     else
-        echo "FAIL: persistent storage did not save a goliath image on harland-data (${layout})"
+        grep -aE "kfs:|Persistent storage" "$serial" | head -5
+        echo "FAIL: persistent storage did not come up on harland-data"
         rc=1
     fi
-    # Sectors after the last image up to 15 still hold the pattern, and
-    # sector 1 unless a second slot header went there. A save moves an image
-    # ahead of the one in use, so a sector an earlier save used (before the
-    # last image) is stale image, not pattern. On 4 KiB LBAs the checked
-    # sectors share an LBA with goliath's writes, so a write that skipped
-    # read-modify-write would clobber them.
-    local covered="${layout#ok }" bad
-    case "$covered" in ''|*[!0-9\ ]*) covered="" ;; esac
-    bad=$(python3 - "$WORK/data.img" "$covered" <<'EOF2'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-covered = {int(n) for n in sys.argv[2].split() if n}
-keep = list(range(max(covered) + 1 if covered else 2, 16))
-if data[512:520] != b"GOLIATHB":
-    keep.insert(0, 1)
-print(" ".join(str(n) for n in keep
-               if data[n * 512:(n + 1) * 512] != (b"LBA" + struct.pack("<I", n) + b"!") * 64))
-EOF2
-    ) || bad="?"
-    if [ -z "$bad" ]; then
-        echo "PASS: sectors beside goliath's writes kept the pattern (writes beside them read-modify-wrote)"
-    else
-        echo "FAIL: sectors beside goliath's writes were clobbered: ${bad}"
-        rc=1
-    fi
+    pattern_pool_check "$WORK/data.img" || rc=1
     if grep -aq "ALL TESTS PASSED" "$serial"; then
         echo "PASS: init Tier-1 suite: ALL TESTS PASSED"
     else
@@ -316,8 +245,8 @@ else
     echo "FAIL: harland-data: want '$want', got '${got:-nothing}'"
     rc=1
 fi
-# The NVMe Flush command the block store orders its image and slot header
-# with: every namespace's announce issues one.
+# The NVMe Flush command the pool orders its commits with:
+# every namespace's announce issues one.
 if grep -aqE "\[nvme\] harland-data nsid [0-9]+: .*-byte LBAs, flush ok" "$SERIAL"; then
     echo "PASS: harland-data completed an NVMe Flush"
 else
@@ -367,10 +296,12 @@ if grep -aqE "\[nvme\] completion for cid [0-9]+, expected" "$FAULT"; then
     echo "FAIL (fault): a late completion answered a later command"
     rc=1
 fi
+# The disk's end as it is after the boot: the read must have returned it.
+want_tail_fnv=$(pattern_tail_fnv "$WORK/data.img") || want_tail_fnv="unreadable"
 want_tail="[msix] nvme harland-data nsid 1: LBA $((DATA_SECTORS - 200))-$((DATA_SECTORS - 1)) fnv1a=$want_tail_fnv"
 got=$(grep -aoE "\[msix\] nvme harland-data nsid 1: LBA [0-9]+-[0-9]+ fnv1a=[0-9]+" "$FAULT" | head -1)
 if [ "$got" = "$want_tail" ]; then
-    echo "PASS (fault): a read after the fault returned the pattern (fnv1a=$want_tail_fnv)"
+    echo "PASS (fault): a read after the fault returned what the disk holds (fnv1a=$want_tail_fnv)"
 else
     echo "FAIL (fault): want '$want_tail', got '${got:-nothing}'"
     rc=1

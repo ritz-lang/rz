@@ -10,13 +10,11 @@ COM1:
     [selfbuild] elf <bytes> bytes sha256 <hex>
     [selfbuild] saved /var/<name> in <ms> ms
 
-The disk holds kfs's goliath chain of /var behind two slot headers, read by
-goliath_disk.py (the one host-side decoder of that format) and merged into
-one image. That image is a goliath CLI store, so
-`goliath ls /<name>` gives the file's blob id and `goliath get` its
-bytes. The ELF is accepted only if its size and sha256 are the guest's.
+The disk holds /var as a Goliath 2 pool, which the host's goliath2 tool
+reads: `goliath2 cat DISK /<name>` writes the file's bytes. The ELF is
+accepted only if its size and sha256 are the guest's.
 
-    selfbuild_copyout.py LOG DISK OUT --goliath BIN [--name NAME]
+    selfbuild_copyout.py LOG DISK OUT --goliath2 BIN [--name NAME]
         write /var/NAME (default ritz1.harland) to OUT, print the numbers
 
 Exit: 0 written; 1 the log or the disk holds no matching copy (the reason is
@@ -34,10 +32,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from goliath_disk import DiskError, chain_image, disk_image
-
-# The ELF ritz1's selfbuild saves; the image's root is /var's contents, so
+# The ELF ritz1's selfbuild saves; the pool's root is /var's contents, so
 # /var/<name> is /<name> there.
 DEFAULT_NAME = "ritz1.harland"
 
@@ -50,7 +45,7 @@ def saved_re(name: str) -> re.Pattern[bytes]:
     return re.compile(rb"\[selfbuild\] saved /var/" + re.escape(name.encode()) + rb" in (\d+) ms")
 
 
-class CopyoutError(DiskError):
+class CopyoutError(Exception):
     """Why the log or the disk holds no matching copy."""
 
 
@@ -67,30 +62,24 @@ def guest_report(log: bytes, name: str = DEFAULT_NAME) -> tuple[int, str, int | 
             int(build.group(1)) if build else None, int(saved.group(1)))
 
 
-def goliath_file(goliath: str, image: bytes, path: str) -> bytes:
-    """The bytes of `path` in a goliath image, through the goliath CLI."""
+def goliath_file(goliath2: str, disk: bytes, path: str) -> bytes:
+    """The bytes of `path` in the pool on `disk`, through goliath2 cat."""
     with tempfile.TemporaryDirectory() as tmp:
-        store = os.path.join(tmp, "var.store")
-        with open(store, "wb") as f:
-            f.write(image)
-        env = dict(os.environ, GOLIATH_STORE=store)
-        ls = subprocess.run([goliath, "ls", path], env=env, capture_output=True)
-        fields = ls.stdout.split()
-        if ls.returncode != 0 or len(fields) < 3:
-            raise CopyoutError(f"{path} is not in the disk's image: "
-                               f"{(ls.stderr or ls.stdout).decode(errors='replace').strip()}")
-        get = subprocess.run([goliath, "get", fields[0].decode()], env=env, capture_output=True)
-        if get.returncode != 0:
-            raise CopyoutError(f"goliath get {path} failed: "
-                               f"{get.stderr.decode(errors='replace').strip()}")
-        return get.stdout
+        image = os.path.join(tmp, "var.img")
+        with open(image, "wb") as f:
+            f.write(disk)
+        cat = subprocess.run([goliath2, "cat", image, path], capture_output=True)
+        if cat.returncode != 0:
+            raise CopyoutError(f"{path} is not in the disk's pool: "
+                               f"{cat.stderr.decode(errors='replace').strip()}")
+        return cat.stdout
 
 
-def copyout(log: bytes, disk: bytes, goliath: str,
+def copyout(log: bytes, disk: bytes, goliath2: str,
             name: str = DEFAULT_NAME) -> tuple[bytes, str]:
     """/var/<name>, checked against the guest's size and sha256, and a summary."""
     size, sha, build_ms, save_ms = guest_report(log, name)
-    elf = goliath_file(goliath, chain_image(disk_image(disk)), "/" + name)
+    elf = goliath_file(goliath2, disk, "/" + name)
     if len(elf) != size:
         raise CopyoutError(f"the disk's {name} is {len(elf)} bytes, the guest's {size}")
     got = hashlib.sha256(elf).hexdigest()
@@ -106,7 +95,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("log")
     ap.add_argument("disk")
     ap.add_argument("out")
-    ap.add_argument("--goliath", required=True, help="the host goliath CLI")
+    ap.add_argument("--goliath2", required=True, help="the host goliath2 tool")
     ap.add_argument("--name", default=DEFAULT_NAME, help="the file the guest saved to /var")
     args = ap.parse_args(argv)
     with open(args.log, "rb") as f:
@@ -114,8 +103,8 @@ def main(argv: list[str]) -> int:
     with open(args.disk, "rb") as f:
         disk = f.read()
     try:
-        elf, summary = copyout(log, disk, args.goliath, args.name)
-    except DiskError as e:
+        elf, summary = copyout(log, disk, args.goliath2, args.name)
+    except CopyoutError as e:
         print(f"FAIL: copy-out: {e}")
         return 1
     with open(args.out, "wb") as f:

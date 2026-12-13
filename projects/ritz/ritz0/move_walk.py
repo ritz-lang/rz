@@ -22,7 +22,7 @@ import array_rules
 import deref_rules
 import uninit_rules
 import ritz_ast as rast
-from move_state import OwnershipError, Scope, VarInfo, VarState, _element_of, _is_lending_param
+from move_state import OwnershipError, Scope, VarInfo, VarState, _is_lending_param
 
 # One binding's state in a snapshot: (binding, state, move span, moved fields).
 Snapshot = Dict[int, Tuple[VarInfo, VarState, Optional[rast.Span], Dict[str, rast.Span]]]
@@ -403,7 +403,7 @@ class MoveWalk:
             held = self.types.resolve(held.inner)
         if isinstance(held, rast.ArrayType):
             return self.types.resolve(held.inner)
-        return _element_of(held)
+        return self.types.element_of(held)
 
     def _stmt_break(self, stmt: rast.BreakStmt) -> bool:
         self._run_loop_defers()

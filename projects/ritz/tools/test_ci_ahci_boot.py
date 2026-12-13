@@ -3,10 +3,11 @@
 
 projects/harland/tools/test_ahci_boot.sh boots under OVMF with no virtio-blk
 and no NVMe. Two ide-hd disks: the root qcow2 (qemu-img virtual-size, the
-stub reports 2048 sectors) and a 4 MiB patterned data disk. The first qemu
+stub reports 2048 sectors) and a 64 MiB patterned data disk. The first qemu
 must log IDENTIFY, the FNV-1a of LBAs 1-200, an initramfs load, Tier-1, and
 /var/boots = 1. The second qemu of the same disks must log boot 2 and Tier-1.
-The stub overlays a one-sector goliath image so the pattern check can pass.
+The stub writes one 4 KiB block past the label gap, which a stand-in goliath2
+reads as a pool holding /boots, so the pool checks can pass.
 A second step attaches no ide-hd; the empty controller must log one summary
 and no per-port line. A missing tool is a SETUP ERROR (exit 3). Every failed
 check is exit 1.
@@ -57,17 +58,10 @@ if [ -n "$serial_file" ]; then printf '%b' "$payload" > "$serial_file"; fi
 if [ -n "${FAKE_QEMU_STDERR:-}" ]; then echo "$FAKE_QEMU_STDERR" >&2; exit 1; fi
 if [ "${FAKE_PERSIST:-0}" = "1" ] && [ -n "$data_img" ]; then
     python3 - "$data_img" <<'PY'
-import struct, sys
-path = sys.argv[1]
-with open(path, "r+b") as f:
-    hdr = bytearray(512)
-    hdr[0:8] = b"GOLIATHB"
-    struct.pack_into("<II", hdr, 8, 2, 512)
-    struct.pack_into("<QQ", hdr, 24, 2, 512)
-    f.seek(0)
-    f.write(hdr)
-    f.seek(2 * 512)
-    f.write(b"GOLIATHS")
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(65536)
+    f.write(b"STUBPOOL\n/boots\n".ljust(4096, b"\0"))
 PY
 fi
 sleep 30
@@ -90,10 +84,27 @@ ROOT_LINE = (
     "512-byte sectors, write cache\n"
 )
 DATA_LINE = (
-    "[ahci] 00:1f.2 port 1: QEMU HARDDISK harland-data, 8192 sectors, "
+    "[ahci] 00:1f.2 port 1: QEMU HARDDISK harland-data, 131072 sectors, "
     "512-byte sectors, write cache\n"
 )
 SUMMARY = "[ahci] 00:1f.2: 2 disks\n"
+
+# A stand-in for goliath2 with the two commands the boot runs, on a "pool"
+# that is the 4 KiB block at the end of the label gap, "STUBPOOL\n" and then
+# one path per line: `check IMAGE` passes when the block is there and `ls
+# IMAGE` lists its paths. The real tool is a package build; the boot reads
+# the real disk with it.
+STUB_GOLIATH2 = f"""#!{sys.executable}
+import sys
+with open(sys.argv[2], "rb") as f:
+    f.seek(65536)
+    block = f.read(4096)
+if not block.startswith(b"STUBPOOL\\n"):
+    sys.exit("goliath2: no label of any device verifies")
+if sys.argv[1] == "ls":
+    for path in block[len(b"STUBPOOL\\n"):].rstrip(b"\\0").decode().split():
+        print("  " + path)
+"""
 EMPTY = "[ahci] 00:1f.2: 0 disks\n"
 
 
@@ -180,6 +191,11 @@ def tree(tmp_path):
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/pattern_disk.sh", tools / "pattern_disk.sh")
+    goliath2 = root / "projects/goliath/build/debug/goliath2"
+    goliath2.parent.mkdir(parents=True)
+    goliath2.write_text(STUB_GOLIATH2)
+    goliath2.chmod(0o755)
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -250,6 +266,9 @@ def test_identify_lines_pass(tree):
         "FAKE_PERSIST": "1",
     })
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS: harland-data is a Goliath 2 pool that checks clean" in r.stdout
+    assert "PASS: the pool on harland-data holds the /var boot counter" in r.stdout
+    assert "PASS: the label gap kept the pattern; 1 whole 4 KiB blocks changed" in r.stdout
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "q35" in argv
     assert "-nodefaults" in argv
@@ -263,6 +282,22 @@ def test_identify_lines_pass(tree):
     assert "-machine q35,kernel-irqchip=split " in boot2
     assert "intel-iommu,intremap=on,eim=on" in boot2
     assert boot2.index("intel-iommu") < boot2.index("ide-hd")
+
+
+@pytest.mark.integration
+def test_missing_goliath2_is_a_setup_error(tree):
+    (tree["root"] / "projects/goliath/build/debug/goliath2").unlink()
+    r = _run(tree, _persist_serial(1))
+    assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
+    assert "SETUP ERROR" in r.stderr and "goliath2 not built" in r.stderr
+
+
+@pytest.mark.integration
+def test_no_pool_on_the_data_disk_fails(tree):
+    """Both boots report storage, but nothing reached harland-data."""
+    r = _run(tree, _persist_serial(1), env_extra={"FAKE_SERIAL2": _persist_serial(2)})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: goliath2 check of harland-data failed" in r.stdout
 
 
 @pytest.mark.integration
