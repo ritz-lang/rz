@@ -126,6 +126,7 @@ primary header (sector 0)            backup header (last sector)
   payload first sector, length         written after the primary
   volume uuid, generation
   keyslot count, flags
+  master-key check
   keyslot[0..n]
 ```
 
@@ -138,16 +139,17 @@ The cipher id is a number, not a string, so the reader rejects an unknown
 one rather than guessing. Every length and count read from the header is
 checked against the device size before it is used.
 
-The v1 layout is big-endian, and the one codec for it is
+The v2 layout is big-endian, and the one codec for it is
 `cryptosec.lib.fde_header`, which the unlock client, a format tool and the
-kernel all link. The fixed header is 60 bytes, followed by
+kernel all link. v1, the same layout without the master-key check, is
+refused. The fixed header is 92 bytes, followed by
 `keyslot_count` records of 90:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `RZFDE001` |
-| 8 | 2 | version (1) |
-| 10 | 2 | header size, `60 + 90 * keyslot_count` |
+| 8 | 2 | version (2) |
+| 10 | 2 | header size, `92 + 90 * keyslot_count` |
 | 12 | 2 | cipher id (1 = ChaCha20, 2 = AES-256-XTS) |
 | 14 | 2 | KDF id (1 = Argon2id) |
 | 16 | 8 | payload first sector |
@@ -156,6 +158,7 @@ kernel all link. The fixed header is 60 bytes, followed by
 | 48 | 8 | generation |
 | 56 | 2 | keyslot count (at most 8) |
 | 58 | 2 | flags (0) |
+| 60 | 32 | master-key check, HKDF-SHA256(volume UUID, master key, `fde-check`) |
 
 A keyslot is its KDF id (2; 0 marks an empty slot), 16-byte Argon2id
 salt, memory in KiB, passes and lanes (4 each), a 12-byte
@@ -163,6 +166,16 @@ ChaCha20-Poly1305 nonce, the 32-byte wrapped master key and its 16-byte
 tag. The tag's associated data is the slot index, cipher id, KDF id,
 payload first sector and sector count, and the volume UUID, in that order,
 so an edited field makes the unwrap fail rather than producing a key.
+
+The tag binds no secret, so it cannot say which master key a slot wraps:
+a slot sealed to another master key, under the volume's UUID, verifies
+like the volume's own. The master-key check closes that. A slot is sealed
+only with the key the check names, and a slot that unwraps any other key
+is refused, so a forged slot spliced into the header opens nothing. A
+header restored from a backup must carry the device header's check as
+well as its UUID, or `header-restore` refuses it without `--force`: the
+backup store may be less trusted than the device. The check is a one-way
+function of a random 256-bit key and reveals nothing about it.
 
 Because the tag binds the slot index, a live slot never moves. Removing a
 credential empties its slot instead of shifting the ones after it, and a

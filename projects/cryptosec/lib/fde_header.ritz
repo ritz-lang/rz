@@ -7,13 +7,13 @@
 # block device and hands the bytes here, so the unlock client, a format tool
 # and the kernel share one implementation.
 #
-# Layout v1, big-endian throughout. The fixed header is 60 bytes, followed by
+# Layout v2, big-endian throughout. The fixed header is 92 bytes, followed by
 # `keyslot_count` slots of 90 bytes; the header size field is exactly that
 # total.
 #
 #   fixed header (offset, size, field)
 #   0    8  magic "RZFDE001"
-#   8    2  version (1)
+#   8    2  version (2)
 #   10   2  header size in bytes
 #   12   2  cipher id (1 = ChaCha20, 2 = AES-256-XTS)
 #   14   2  KDF id (1 = Argon2id)
@@ -23,6 +23,7 @@
 #   48   8  generation
 #   56   2  keyslot count
 #   58   2  flags (0; an unknown bit refuses the header)
+#   60  32  master-key check, HKDF-SHA256(volume UUID, master key, "fde-check")
 #
 #   keyslot (offset within the 90-byte record)
 #   0    2  KDF id (0 = empty, 1 = Argon2id)
@@ -38,6 +39,12 @@
 # derives. Its associated data binds the slot index, the volume UUID, the
 # cipher id, the slot's KDF id and the payload geometry, so an edited header
 # unwraps nothing instead of unwrapping the wrong key.
+#
+# The tag binds no secret, so it cannot say which master key a slot wraps:
+# a slot sealed to another key verifies as well as the volume's own. The
+# master-key check does. Every slot is sealed and opened only against it, so
+# a slot spliced in from another master key opens nothing, and a header whose
+# check differs is another key's header even when its UUID is the volume's.
 #
 # Because the tag binds the slot index, a live slot never moves. Removing a
 # credential marks its record empty (KDF id 0) and leaves the others where
@@ -55,6 +62,7 @@ import ritzlib.strview { StrView }
 
 import chacha20_poly1305
 import crypto_error
+import hkdf_core { hkdf_sha256_expand, hkdf_sha256_extract }
 import mem
 
 # ============================================================================
@@ -64,19 +72,20 @@ import mem
 # The primary and backup header regions at either end of the volume.
 pub const HEADER_REGION_BYTES: i64 = 65536
 # The fixed part before the keyslot array.
-pub const FIXED_HEADER_BYTES: i64 = 60
+pub const FIXED_HEADER_BYTES: i64 = 92
 # One keyslot record: KDF id, salt, params, nonce, wrapped key, tag.
 pub const KEYSLOT_BYTES: i64 = 90
 # Enough for the four credentials the design names (passphrase, key file,
 # recovery code, TPM) and bounded so a header is never a request for stack.
 pub const MAX_KEYSLOTS: i64 = 8
-# The largest a v1 header can be, and the buffer Header.encode needs.
+# The largest a v2 header can be, and the buffer Header.encode needs.
 pub const HEADER_MAX_BYTES: i64 = FIXED_HEADER_BYTES + MAX_KEYSLOTS * KEYSLOT_BYTES
 
 pub const SALT_BYTES: i64 = 16
 pub const NONCE_BYTES: i64 = 12
 pub const MASTER_KEY_BYTES: i64 = 32
 pub const SLOT_TAG_BYTES: i64 = 16
+pub const MASTER_CHECK_BYTES: i64 = 32
 
 # The largest Argon2id cost a keyslot may ask for. The stored cost is
 # honoured, not clamped, so a slot above the budget is refused: an edited
@@ -91,7 +100,10 @@ pub const MAX_KDF_LANES: u32 = 64
 const AAD_BYTES: i64 = 2 + 2 + 2 + 8 + 8 + 16
 
 const MAGIC: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0x45, 0x30, 0x30, 0x31]
-const VERSION: u16 = 1
+const VERSION: u16 = 2
+const MASTER_CHECK_AT: i64 = 60
+# The HKDF-Expand label of the master-key check, apart from the cipher key's.
+const MASTER_CHECK_LABEL: StrView = "fde-check"
 const FLAGS_NONE: u16 = 0
 # The last generation a header can carry before it must be re-formatted.
 const GENERATION_MAX: u64 = 18446744073709551615
@@ -110,7 +122,7 @@ pub enum CipherId: u16
     Xts = 2
 
 impl CipherId
-    # The cipher the wire id names, or None for an id v1 does not define.
+    # The cipher the wire id names, or None for an id v2 does not define.
     pub fn from(value: u16) -> Option<CipherId>
         match value
             1 => Some(CipherId.ChaCha20)
@@ -124,7 +136,7 @@ pub enum KdfId: u16
     Argon2id = 1
 
 impl KdfId
-    # The KDF the wire id names, or None for an id v1 does not define.
+    # The KDF the wire id names, or None for an id v2 does not define.
     pub fn from(value: u16) -> Option<KdfId>
         match value
             0 => Some(KdfId.Empty)
@@ -149,13 +161,13 @@ pub enum HeaderError
     BadMagic
     # The version is not one this module writes.
     UnsupportedVersion(u16)
-    # The declared size is not 60 + keyslot count * 90, or does not fit.
+    # The declared size is not 92 + keyslot count * 90, or does not fit.
     BadHeaderSize(i64)
     # The cipher id is not a CipherId.
     UnknownCipher(u16)
     # The KDF id is not a KdfId.
     UnknownKdf(u16)
-    # A flag bit v1 does not define is set.
+    # A flag bit v2 does not define is set.
     UnknownFlags(u16)
     # More keyslots than MAX_KEYSLOTS.
     TooManyKeyslots(i64)
@@ -177,6 +189,9 @@ pub enum HeaderError
     LastKeyslot
     # The keyslot's tag did not verify under the KEK.
     SlotAuthenticationFailed
+    # The master key is not the one the header's check names: a slot sealed
+    # to another key, or another key offered for sealing.
+    MasterKeyMismatch
     # Neither copy of the header parsed.
     NoValidHeader
     # Both copies are valid at the same generation but are not identical.
@@ -209,6 +224,7 @@ impl HeaderError
             HeaderError.SlotEmpty => "keyslot is empty"
             HeaderError.LastKeyslot => "cannot remove the last keyslot"
             HeaderError.SlotAuthenticationFailed => "keyslot authentication failed"
+            HeaderError.MasterKeyMismatch => "the master key is not the volume's"
             HeaderError.NoValidHeader => "no valid header"
             HeaderError.GenerationAmbiguous => "ambiguous generation"
             HeaderError.GenerationExhausted => "generation exhausted"
@@ -340,6 +356,20 @@ impl MasterKey
             dst[i] = self.bytes[i]
         Ok(())
 
+    # The check a header of the volume `volume_uuid` stores for this key.
+    # It is a one-way function of the key, so publishing it reveals nothing.
+    fn check(self: @MasterKey, volume_uuid: [16]u8) -> [MASTER_CHECK_BYTES]u8
+        let uuid_view: [u8] = @volume_uuid
+        let key_view: [u8] = @self.bytes
+        let prk: [32]u8 = hkdf_sha256_extract(uuid_view, key_view)
+        let prk_view: [u8] = @prk
+        defer prk_view.secure_zero()
+        var out: [MASTER_CHECK_BYTES]u8 = [0; MASTER_CHECK_BYTES]
+        match hkdf_sha256_expand(prk, MASTER_CHECK_LABEL.as_bytes(), @out)
+            Ok(_) => pass
+            Err(_) => unreachable("32 bytes is within HKDF-SHA256's output bound")
+        out
+
 # The decoded primary or backup header.
 pub struct Header
     cipher: CipherId
@@ -349,17 +379,20 @@ pub struct Header
     volume_uuid: [16]u8
     generation: u64
     flags: u16
+    master_check: [MASTER_CHECK_BYTES]u8
     keyslot_count: i64
     slots: [MAX_KEYSLOTS]Keyslot
 
 impl Header
-    # An empty header for a new volume: generation zero, no keyslots, the
-    # payload starting after the primary header region.
+    # An empty header for a new volume whose slots will wrap `master`:
+    # generation zero, no keyslots, the payload starting after the primary
+    # header region.
     #
     # Err(BadSectorSize) when the 64 KiB region does not divide into
     # `sector_bytes`; Err(EmptyPayload) when `payload_sectors` is zero.
     pub fn format(volume_uuid: [16]u8, sector_bytes: u32, payload_sectors: u64,
-                  cipher: CipherId, kdf: KdfId) -> Result<Header, HeaderError>
+                  cipher: CipherId, kdf: KdfId,
+                  master: @MasterKey) -> Result<Header, HeaderError>
         if kdf == KdfId.Empty
             return Err(HeaderError.UnknownKdf(KdfId.Empty as u16))
         let first: u64 = header_sectors(sector_bytes)?
@@ -373,6 +406,7 @@ impl Header
             volume_uuid: volume_uuid,
             generation: 0,
             flags: FLAGS_NONE,
+            master_check: master.check(volume_uuid),
             keyslot_count: 0,
             slots: [EMPTY_SLOT; MAX_KEYSLOTS]
         })
@@ -469,9 +503,26 @@ impl Header
     pub fn generation(self: @Header) -> u64
         self.generation
 
-    # Reserved flags; zero in a valid v1 header.
+    # Reserved flags; zero in a valid v2 header.
     pub fn flags(self: @Header) -> u16
         self.flags
+
+    # True when this header's slots wrap the master key `other`'s do: both
+    # store the same master-key check. The UUID is the check's salt, so the
+    # headers of two volumes differ even under one key.
+    pub fn same_master_key(self: @Header, other: @Header) -> bool
+        let mine: [MASTER_CHECK_BYTES]u8 = self.master_check
+        let theirs: [MASTER_CHECK_BYTES]u8 = other.master_check
+        mem_eq(@mine[0], @theirs[0], MASTER_CHECK_BYTES) == 1
+
+    # Ok when `master` is the key this header's check names, else
+    # Err(MasterKeyMismatch).
+    fn check_master(self: @Header, master: @MasterKey) -> Result<(), HeaderError>
+        let expected: [MASTER_CHECK_BYTES]u8 = self.master_check
+        let got: [MASTER_CHECK_BYTES]u8 = master.check(self.volume_uuid)
+        if mem_eq(@got[0], @expected[0], MASTER_CHECK_BYTES) != 1
+            return Err(HeaderError.MasterKeyMismatch)
+        Ok(())
 
     # The number of keyslots, 0..MAX_KEYSLOTS.
     pub fn keyslot_count(self: @Header) -> i64
@@ -512,6 +563,9 @@ impl Header
         endian_write_u64_be(out, 48, self.generation)
         endian_write_u16_be(out, 56, self.keyslot_count as u16)
         endian_write_u16_be(out, 58, self.flags)
+        let check: [MASTER_CHECK_BYTES]u8 = self.master_check
+        for i in 0..MASTER_CHECK_BYTES
+            out[MASTER_CHECK_AT + i] = check[i]
         for i in 0..self.keyslot_count
             let slot: Keyslot = self.slots[i]
             keyslot_encode(@slot, out, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)
@@ -637,6 +691,9 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
     var uuid: [16]u8 = [0; 16]
     for i in 0..16
         uuid[i] = bytes[32 + i]
+    var check: [MASTER_CHECK_BYTES]u8 = [0; MASTER_CHECK_BYTES]
+    for i in 0..MASTER_CHECK_BYTES
+        check[i] = bytes[MASTER_CHECK_AT + i]
     var slots: [MAX_KEYSLOTS]Keyslot = [EMPTY_SLOT; MAX_KEYSLOTS]
     for i in 0..count
         slots[i] = keyslot_parse(bytes, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)?
@@ -648,6 +705,7 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
         volume_uuid: uuid,
         generation: endian_read_u64_be(bytes, 48),
         flags: flags,
+        master_check: check,
         keyslot_count: count,
         slots: slots
     })
@@ -696,7 +754,8 @@ fn crypto_refusal(e: CryptoError) -> HeaderError
 
 # Wrap `master_key` into `slot` under `kek`, as the slot at `index` of
 # `header`. Ok is a copy of the slot with its wrapped key and tag filled;
-# Err(SlotIndexOutOfRange) for an index the layout has no room for.
+# Err(SlotIndexOutOfRange) for an index the layout has no room for;
+# Err(MasterKeyMismatch) when `master_key` is not the header's.
 pub fn keyslot_seal(kek: [32]u8, master_key: @MasterKey, index: i64,
                     header: @Header, slot: @Keyslot) -> Result<Keyslot, HeaderError>
     let kek_view: [u8] = @kek
@@ -704,6 +763,7 @@ pub fn keyslot_seal(kek: [32]u8, master_key: @MasterKey, index: i64,
     let at: i64 = checked_slot_index(index)?
     if slot.is_empty()
         return Err(HeaderError.SlotEmpty)
+    header.check_master(master_key)?
     var aad: [AAD_BYTES]u8 = [0; AAD_BYTES]
     write_aad(@aad, at, header, slot.kdf)
     var sealed: Keyslot = *slot
@@ -721,7 +781,8 @@ pub fn keyslot_seal(kek: [32]u8, master_key: @MasterKey, index: i64,
 # `header`. Ok is the master key, wiped when it goes out of scope.
 # Err(SlotIndexOutOfRange) for an index the layout has no room for;
 # Err(SlotAuthenticationFailed) when the tag, the KEK or any field the tag
-# binds does not match, and then no key is produced.
+# binds does not match; Err(MasterKeyMismatch) when the slot opens to a key
+# other than the one the header's check names. No key is produced then.
 pub fn keyslot_open(kek: [32]u8, index: i64,
                     header: @Header, slot: @Keyslot) -> Result<MasterKey, HeaderError>
     let kek_view: [u8] = @kek
@@ -742,6 +803,7 @@ pub fn keyslot_open(kek: [32]u8, index: i64,
         Ok(_) =>
             let key: MasterKey = MasterKey { bytes: plain }
             plain_view.secure_zero()
+            header.check_master(@key)?
             Ok(key)
         Err(e) =>
             plain_view.secure_zero()

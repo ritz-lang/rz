@@ -5,11 +5,15 @@
 # that unwraps them. It restores only onto a device of the geometry it was
 # written for, because the header binds the geometry.
 #
+# The backup store may be less trusted than the device, so a backup is
+# checked against the header it replaces: one that names another volume, or
+# the volume's UUID with slots sealed to another master key, is refused
+# unless the caller forces it.
+#
 # Restoring writes the saved record to both copies at a generation past the
 # device's newest, so it outranks whatever is there: the credentials of the
 # backup are the volume's again, including any removed since. A device whose
-# header names another volume, or whose two copies disagree at one
-# generation, is refused unless the caller forces it.
+# two copies disagree at one generation is refused unless forced too.
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
@@ -23,6 +27,9 @@ pub enum BackupError
     # The device carries a valid header of another volume and the restore
     # was not forced.
     OtherVolume
+    # The backup names the device's volume but its slots wrap another
+    # master key, and the restore was not forced.
+    OtherMasterKey
 
 impl BackupError
     # Stable, human-readable description for logs and error messages.
@@ -30,6 +37,7 @@ impl BackupError
         match self
             BackupError.Header(e) => e.message()
             BackupError.OtherVolume => "the backup is of another volume"
+            BackupError.OtherMasterKey => "the backup seals another master key"
 
 fn header_step<T>(result: Result<T, HeaderError>) -> Result<T, BackupError>
     match result
@@ -48,15 +56,15 @@ pub fn header_backup<T: HeaderIo>(io: @&T, out: [u8]) -> Result<i64, BackupError
 #
 # Err(Header) when `backup` does not parse for this device's geometry, or
 # the device refuses a read or write; Err(OtherVolume) when the device holds
-# a valid header with another volume UUID, and Err(Header(GenerationAmbiguous))
+# a valid header with another volume UUID, Err(OtherMasterKey) when it holds
+# one whose master-key check differs, and Err(Header(GenerationAmbiguous))
 # when its copies disagree, unless `overwrite` is Force. A torn or missing
 # header on the device is what a restore is for, and is replaced.
 pub fn header_restore<T: HeaderIo>(io: @&T, backup: [u8],
                                    overwrite: Overwrite) -> Result<Header, BackupError>
     let saved: Header = header_step(header_parse(backup, io.device_sectors(), io.sector_bytes()))?
     let refusal: Option<BackupError> = match headers_read(io)
-        Ok(current) =>
-            if same_volume(@current, @saved) then None else Some(BackupError.OtherVolume)
+        Ok(current) => replacement_refusal(@current, @saved)
         Err(e) =>
             match e
                 HeaderError.NoValidHeader => None
@@ -69,6 +77,15 @@ pub fn header_restore<T: HeaderIo>(io: @&T, backup: [u8],
                 Overwrite.Force => pass
         None => pass
     header_step(headers_write(io, @saved))
+
+# Why `saved` may not replace the valid header `current` unforced, or None
+# when it is the same volume under the same master key.
+fn replacement_refusal(current: @Header, saved: @Header) -> Option<BackupError>
+    if not same_volume(current, saved)
+        return Some(BackupError.OtherVolume)
+    if not current.same_master_key(saved)
+        return Some(BackupError.OtherMasterKey)
+    None
 
 fn same_volume(a: @Header, b: @Header) -> bool
     let a_uuid: [16]u8 = a.volume_uuid()

@@ -71,7 +71,8 @@ fn sample_slot() -> Keyslot
 
 fn sample_header() -> Header
     Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512,
-                  CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+                  CipherId.ChaCha20, KdfId.Argon2id,
+                  @MasterKey.from_bytes(sample_master())).unwrap()
 
 fn sample_sealed(header: @Header) -> Keyslot
     let master: MasterKey = MasterKey.from_bytes(sample_master())
@@ -106,6 +107,7 @@ fn test_fde_header_round_trips_every_field() -> i32
             let uuid: [16]u8 = parsed.volume_uuid()
             let expected: [16]u8 = sample_uuid()
             assert mem_eq(@uuid[0], @expected[0], 16) == 1, "uuid"
+            assert parsed.same_master_key(@header), "the master-key check"
         Err(_) =>
             assert false, "a header this module wrote parses"
     0
@@ -151,7 +153,8 @@ fn test_fde_header_round_trips_a_keyslot() -> i32
 
 [[test]]
 fn test_fde_header_accepts_a_4096_byte_sector_device() -> i32
-    match Header.format(sample_uuid(), 4096, 100, CipherId.ChaCha20, KdfId.Argon2id)
+    match Header.format(sample_uuid(), 4096, 100, CipherId.ChaCha20, KdfId.Argon2id,
+                        @MasterKey.from_bytes(sample_master()))
         Ok(header) =>
             assert header.payload_first_sector() == 16, "64 KiB is 16 sectors of 4 KiB"
             var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
@@ -178,7 +181,7 @@ fn test_fde_header_refuses_a_short_buffer() -> i32
         Err(e) =>
             assert e.message().eq("buffer too short"), "short buffer"
         Ok(_) =>
-            assert false, "59 bytes is not a header"
+            assert false, "one byte short of the fixed part is not a header"
     0
 
 [[test]]
@@ -209,13 +212,47 @@ fn test_fde_header_refuses_a_bad_magic() -> i32
 fn test_fde_header_refuses_a_future_version() -> i32
     var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     let n: i64 = encode_sample(@buffer)
-    endian_write_u16_be(@buffer, 8, 2)
+    endian_write_u16_be(@buffer, 8, 3)
     let view: [u8] = @buffer
     match header_parse(view.to(n), DEVICE_512, SECTOR_512)
         Err(e) =>
-            assert e.message().eq("unsupported version"), "version 2"
+            assert e.message().eq("unsupported version"), "version 3"
         Ok(_) =>
             assert false, "a version this module does not write is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_v1_header_without_a_master_key_check() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 8, 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            match e
+                HeaderError.UnsupportedVersion(v) =>
+                    assert v == 1, "the version is named"
+                _ =>
+                    assert false, "the version is the refusal"
+        Ok(_) =>
+            assert false, "a v1 header has no master-key check to open slots against"
+    0
+
+[[test]]
+fn test_fde_header_same_master_key_compares_the_check() -> i32
+    let header: Header = sample_header()
+    let same: Header = Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512 + 1,
+                                     CipherId.Xts, KdfId.Argon2id,
+                                     @MasterKey.from_bytes(sample_master())).unwrap()
+    let other_key: Header = Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512,
+                                          CipherId.ChaCha20, KdfId.Argon2id,
+                                          @MasterKey.from_bytes([0x77; 32])).unwrap()
+    let other_volume: Header = Header.format(other_uuid(), SECTOR_512, PAYLOAD_512,
+                                             CipherId.ChaCha20, KdfId.Argon2id,
+                                             @MasterKey.from_bytes(sample_master())).unwrap()
+    assert header.same_master_key(@same), "one key, whatever the other fields"
+    assert not header.same_master_key(@other_key), "another key"
+    assert not header.same_master_key(@other_volume), "the uuid salts the check"
     0
 
 [[test]]
@@ -492,7 +529,8 @@ fn test_fde_keyslot_refuses_an_edited_volume_uuid() -> i32
     let sealed_header: Header = sample_header()
     let sealed: Keyslot = sample_sealed(@sealed_header)
     let edited: Header = Header.format(other_uuid(), SECTOR_512, PAYLOAD_512,
-                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+                                       CipherId.ChaCha20, KdfId.Argon2id,
+                                       @MasterKey.from_bytes(sample_master())).unwrap()
     match keyslot_open(sample_kek(), 0, @edited, @sealed)
         Err(e) =>
             assert e.message().eq("keyslot authentication failed"), "another uuid"
@@ -505,7 +543,8 @@ fn test_fde_keyslot_refuses_edited_payload_geometry() -> i32
     let sealed_header: Header = sample_header()
     let sealed: Keyslot = sample_sealed(@sealed_header)
     let edited: Header = Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512 + 1,
-                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+                                       CipherId.ChaCha20, KdfId.Argon2id,
+                                       @MasterKey.from_bytes(sample_master())).unwrap()
     match keyslot_open(sample_kek(), 0, @edited, @sealed)
         Err(e) =>
             assert e.message().eq("keyslot authentication failed"), "another length"
@@ -548,6 +587,17 @@ fn test_fde_keyslot_refuses_an_index_outside_the_layout() -> i32
             assert e.message().eq("slot index out of range"), "index MAX_KEYSLOTS"
         Ok(_) =>
             assert false, "the layout has eight slots"
+    0
+
+[[test]]
+fn test_fde_keyslot_seal_refuses_a_master_key_the_header_does_not_check() -> i32
+    let header: Header = sample_header()
+    let stranger: MasterKey = MasterKey.from_bytes([0x77; 32])
+    match keyslot_seal(sample_kek(), @stranger, 0, @header, @sample_slot())
+        Err(e) =>
+            assert e.message().eq("the master key is not the volume's"), "the check differs"
+        Ok(_) =>
+            assert false, "a slot is sealed only to the volume's own key"
     0
 
 [[test]]
@@ -625,7 +675,8 @@ fn test_fde_attach_refuses_two_torn_copies() -> i32
 fn test_fde_attach_refuses_one_generation_with_two_contents() -> i32
     let first: Header = sample_header()
     let second: Header = Header.format(other_uuid(), SECTOR_512, PAYLOAD_512,
-                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+                                       CipherId.ChaCha20, KdfId.Argon2id,
+                                       @MasterKey.from_bytes(sample_master())).unwrap()
     var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
     let pn: i64 = first.encode(@primary).unwrap()
