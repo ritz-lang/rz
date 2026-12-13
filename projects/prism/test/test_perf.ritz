@@ -4,10 +4,14 @@
 # paint are timed together the way the boot pump drives them: a block of the
 # shell's bytes, then one paint. The scroll test also counts the rows a
 # paint touches, so a full redraw per linefeed cannot pass unnoticed.
+#
+# Time budgets are in the test thread's CPU time: a loaded or shared host
+# stretches the wait for a CPU, which is not on that clock. Interactivity
+# is counted in work, the rows a paint rasterises, which no host stretches.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
-import ritzlib.instant { Instant }
+import ritzlib.instant { CpuInstant }
 import ritzlib.net { UnixPair, unix_socketpair }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
@@ -27,6 +31,9 @@ import test.support.faces { repo_font }
 const SCREEN_W: i64 = 1920
 const SCREEN_H: i64 = 1080
 const LINES: i64 = 200000
+const TRICKLE_LINES: i64 = 2000
+# The block a slow producer leaves ready between paints: a few lines.
+const TRICKLE_CHUNK: i64 = 256
 const ITEM_DIR: StrView = "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/"
 
 fn logged_in(faces: ScreenFaces) -> Session
@@ -45,15 +52,25 @@ fn listing(lines: i64) -> String
         format_into(@&out, "{ITEM_DIR}item-{i}.rs\n")
     out
 
-fn pump(s: @&Session, frame: @&RamFrame, data: StrView, chunk: i64) -> i64
-    let start: Instant = Instant.now()
+# What feeding a stream cost: CPU milliseconds, and the text rows its
+# paints rasterised.
+struct Pumped
+    cpu_ms: i64
+    strips: i64
+
+# `data` fed to `s` in blocks of `chunk` bytes, one paint per block.
+fn pump(s: @&Session, frame: @&RamFrame, data: StrView, chunk: i64) -> Pumped
+    let start: CpuInstant = CpuInstant.now()
+    var strips: i64 = 0
     var at: i64 = 0
     while at < data.len()
         let end: i64 = if at + chunk > data.len() then data.len() else at + chunk
+        s.begin_frame()
         s.show_stream(data.slice(at, end))
         session_paint(s, frame)
+        strips += s.frame_counters().strips_rasterised()
         at = end
-    start.elapsed().as_millis()
+    Pumped { cpu_ms: start.elapsed().as_millis(), strips: strips }
 
 # A stream's read end as a pane's output: what a shell's pty gives the pump.
 struct FdSource
@@ -173,9 +190,9 @@ fn test_a_linefeed_rasterises_the_entering_row_not_the_grid() -> i32
     assert out.fills == 0, "a scroll fills no pixels of the frame"
     0
 
-# The interactive budget: a saturated producer at 1920x1080. The check is
-# generous (a loaded gate box is slower than a dev box); the scroll and
-# per-row tests above pin the shape of the work.
+# The interactive budget: a saturated producer at 1920x1080, in CPU time.
+# The check is generous (a gate box is slower than a dev box); the scroll
+# and per-row tests pin the shape of the work.
 [[test]]
 fn test_a_large_output_drains_interactively() -> i32
     var font: MonoFont = repo_font()
@@ -184,22 +201,25 @@ fn test_a_large_output_drains_interactively() -> i32
     var s: Session = logged_in(faces)
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     session_paint(@&s, @&frame)
-    let ms: i64 = pump(@&s, @&frame, data.as_view(), 65536)
-    assert ms < 6000, "200000 lines at 1920x1080 inside the frame budget"
+    let cost: Pumped = pump(@&s, @&frame, data.as_view(), 65536)
+    assert cost.cpu_ms < 6000, "200000 lines at 1920x1080 inside the frame budget"
     0
 
 # A trickle of output: a block every few lines. It must stay interactive,
-# which is what turning the strip ring buys over rasterising every row.
+# which is what turning the strip ring buys over rasterising every row:
+# each line rasterises at most its own row and the row that entered, where
+# a full redraw per paint rasterises the whole grid every block.
 [[test]]
 fn test_a_trickling_output_paints_without_a_full_redraw() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    let data: String = listing(2000)
+    let data: String = listing(TRICKLE_LINES)
     var s: Session = logged_in(faces)
     var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
     session_paint(@&s, @&frame)
-    let ms: i64 = pump(@&s, @&frame, data.as_view(), 256)
-    assert ms < 4500, "2000 lines from a slow producer stay interactive"
+    let cost: Pumped = pump(@&s, @&frame, data.as_view(), TRICKLE_CHUNK)
+    assert cost.strips >= TRICKLE_LINES, "every line reached the frame"
+    assert cost.strips <= 2 * TRICKLE_LINES, "2000 lines from a slow producer stay interactive"
     0
 
 # The counters name the work of one drain-and-paint frame: the bytes the
@@ -264,7 +284,7 @@ fn test_a_burst_is_painted_once_per_budget_not_per_character() -> i32
     0
 
 # The whole 32 MiB stream, frame by frame: every byte parsed, one paint per
-# batch, and the wall time inside the gate's budget.
+# batch, and the CPU time inside the gate's budget.
 [[test]]
 fn test_a_32mib_stream_paints_once_per_batch_within_budget() -> i32
     var font: MonoFont = repo_font()
@@ -282,9 +302,11 @@ fn test_a_32mib_stream_paints_once_per_batch_within_budget() -> i32
     session_paint(@&s, @&frame)
     var buf: [DRAIN_BUDGET]u8
     let chunk: Span<u8> = @buf
+    let start: CpuInstant = CpuInstant.now()
     let got = stream_frames(@&s, @&src, @&frame, chunk, DRAIN_BUDGET)
+    let cpu_ms: i64 = start.elapsed().as_millis()
     let expected: i64 = (src.len() + DRAIN_BUDGET - 1) / DRAIN_BUDGET
     assert got.frames() == expected, "one paint per drain, not per character"
     assert got.bytes() == src.len(), "the stream parsed every byte"
-    assert got.millis() < 9000, "32 MiB stays inside the frame budget"
+    assert cpu_ms < 9000, "32 MiB stays inside the frame budget"
     0
