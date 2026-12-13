@@ -4750,8 +4750,38 @@ fn main() -> i32
         None => 0
 ```
 
-`match @place` reads the place without moving it, and its payloads bind as
-copies, as a plain `match` does.
+`match @place` reads the place without moving it. Its payloads bind as copies,
+as a plain `match`'s do, taken when the arm starts: an arm that writes the
+place (`self.held = None`) still reads the payload it matched. The address of
+a payload is not the copy's, though: `@c` is the payload inside the place. So
+it is for a match on a place reached through a reference (`match r` for
+`r: @E`, `match *r`, `match r.f`) and for a match on such a payload, so a
+reference into a value nested in an enum the caller lent can be returned:
+
+```ritz
+import ritzlib.option
+
+struct Counter
+    n: i64
+
+enum Holder
+    Full(i64, Option<Counter>)
+    Empty
+
+fn counter_of(h: @Holder) -> Option<@Counter>
+    match h
+        Holder.Full(_, slot) =>
+            match slot
+                Some(c) => Some(@c)
+                None => None
+        Holder.Empty => None
+
+fn main() -> i32
+    let h = Holder.Full(1, Some(Counter { n: 7 }))
+    match counter_of(@h)
+        Some(c) => c.n as i32
+        None => 0
+```
 
 ---
 

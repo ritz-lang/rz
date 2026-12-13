@@ -91,6 +91,24 @@ fn main() -> i32
         return 1
     0
 """,
+    # A `ref_T` / `refmut_T` Option payload to a primitive binds a pointer.
+    "option_ref_primitive_payload": """\
+fn shared(o: Option<@i64>) -> i64
+    match o
+        Some(n) => *n
+        None => 0
+
+fn lent(o: Option<@&i64>) -> i64
+    match o
+        Some(n) => *n
+        None => 0
+
+fn main() -> i32
+    var x: i64 = 3
+    if shared(Some(@x)) + lent(Some(@&x)) != 6
+        return 1
+    0
+""",
     # A user-enum Err payload and a user-enum Some payload.
     "user_enum_payload": """\
 enum E2

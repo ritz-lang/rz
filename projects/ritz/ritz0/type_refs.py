@@ -484,7 +484,48 @@ class RefChecksMixin:
         held = self.locals[name]
         if held is self.lent_locals.get(name):
             return None
+        in_place = self._in_place.get(name)
+        if in_place is not None and in_place[0] is held:
+            # A payload with a place is in its scrutinee's place.
+            return None if in_place[1] is None else self._local_root(in_place[1])
         return name
+
+    def _in_place_origin(self, scrut: rast.Expr) -> Optional[tuple]:
+        """`(place,)` when a match on `scrut` keeps its payloads' places
+        (LANGUAGE_SPEC §8.2): the place they are in, None for the caller's.
+        None when the match binds copies."""
+        if isinstance(scrut, rast.Grouped):
+            return self._in_place_origin(scrut.expr)
+        if isinstance(scrut, rast.UnaryOp) and scrut.op in ('@', '&'):
+            return (scrut.operand,)
+        if isinstance(self._quiet_type(scrut), (rast.RefType, rast.PtrType)):
+            return (None,)
+        place = scrut
+        while isinstance(place, (rast.Field, rast.Index, rast.Grouped)):
+            if isinstance(self._quiet_type(place.expr), (rast.RefType, rast.PtrType)):
+                return (None,)
+            place = place.expr
+        if isinstance(place, rast.UnaryOp) and place.op == '*':
+            return (None,)
+        if isinstance(place, rast.Ident):
+            held = self._in_place.get(place.name)
+            if held is not None and held[0] is self.locals.get(place.name):
+                return (scrut,)
+        return None
+
+    def _note_in_place(self, pattern: rast.Pattern, origin: Optional[rast.Expr]) -> None:
+        """The names `pattern` just bound are payloads in `origin`'s place."""
+        if isinstance(pattern, rast.IdentPattern):
+            names = [pattern.name]
+        elif isinstance(pattern, rast.VariantPattern):
+            names = [f.name for f in pattern.fields if isinstance(f, rast.IdentPattern)]
+        elif isinstance(pattern, rast.StructPattern):
+            names = [p.name for _f, p in pattern.fields if isinstance(p, rast.IdentPattern)]
+        else:
+            names = []
+        for name in names:
+            if name in self.locals:
+                self._in_place[name] = (self.locals[name], origin)
 
     def _referent(self, expr: rast.Expr) -> Optional[str]:
         """The local root `expr` definitely refers to: `@x` of one, or a binding

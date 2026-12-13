@@ -383,6 +383,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
 
         # Add parameters to scope
         self.lent_locals = {}
+        self._in_place = {}
         self._let_types = []
         self._arm_types = []
         self._local_refs = {}
@@ -1837,9 +1838,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         match_type = self._infer_type(expr.expr)
 
         result_type, result_leaves = None, False
+        in_place = None if expr.lends_payload else self._in_place_origin(expr.expr)
         for arm in expr.arms:
             self._push_scope()
             self._check_pattern(arm.pattern, match_type, expr.lends_payload)
+            if in_place is not None:
+                self._note_in_place(arm.pattern, in_place[0])
             if arm.guard:
                 guard_type = self._infer_type(arm.guard)
                 if not self._is_bool_or_opaque(guard_type):
