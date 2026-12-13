@@ -1,0 +1,92 @@
+# Ignore rules for a directory walk. A directory's files take precedence
+# over its ancestors, and .ignore takes precedence over git exclusions.
+
+import ritzlib.fs { is_file, path_exists, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ignore { Ignore, IgnoreMatch, IgnoreOrigin, IgnoreSource, ignore_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+struct RuleFile
+    text: String                 # owns the bytes borrowed by matcher
+    matcher: Ignore
+    prefix: i64                  # skip the absolute directory and its slash
+
+impl RuleFile
+    fn read(dir: StrView, name: StrView) -> Option<RuleFile>
+        let path: String = path_join(dir, name)
+        if not is_file(path.as_view())
+            return None
+        let text: String = match read_file(path.as_view())
+            Ok(contents) => contents
+            Err(_) => return None
+        var matcher: Ignore = ignore_new()
+        matcher.add_source(IgnoreSource {
+            origin: IgnoreOrigin.Directory, base: "", text: text.as_view()
+        })
+        let prefix: i64 = if dir.eq("/") then 1 else dir.len + 1
+        Some(RuleFile { matcher: matcher, text: text, prefix: prefix })
+
+struct Depth
+    git: i64
+    dot: i64
+    git_start: Option<i64>
+
+pub struct WalkRules
+    git: Vec<RuleFile>
+    dot: Vec<RuleFile>
+    git_start: Option<i64>
+
+impl WalkRules
+    pub fn for_root(root: StrView) -> WalkRules
+        var rules = WalkRules {
+            git: vec_new<RuleFile>(), dot: vec_new<RuleFile>(), git_start: None
+        }
+        if not root.eq("/")
+            rules.enter("/")
+            for i in 1..root.len
+                if root.get(i) == '/'
+                    rules.enter(root.take(i))
+        rules
+
+    pub fn enter(self: @&WalkRules, dir: StrView) -> Depth
+        let before = Depth { git: self.git.len(), dot: self.dot.len(), git_start: self.git_start }
+        let marker: String = path_join(dir, ".git")
+        if path_exists(marker.as_view())
+            self.git_start = Some(self.git.len())
+            match RuleFile.read(dir, ".git/info/exclude")
+                Some(rules) => self.git.push(rules)
+                None => pass
+        if self.git_start.is_some()
+            match RuleFile.read(dir, ".gitignore")
+                Some(rules) => self.git.push(rules)
+                None => pass
+        match RuleFile.read(dir, ".ignore")
+            Some(rules) => self.dot.push(rules)
+            None => pass
+        before
+
+    pub fn leave(self: @&WalkRules, before: Depth)
+        self.git.truncate(before.git)
+        self.dot.truncate(before.dot)
+        self.git_start = before.git_start
+
+    pub fn ignores(self: @WalkRules, path: StrView, directory: bool) -> bool
+        match rule_from(@self.dot, 0, path, directory)
+            Some(hit) => not hit.is_negative()
+            None =>
+                match rule_from(@self.git, self.git_start.unwrap_or(self.git.len()), path, directory)
+                    Some(hit) => not hit.is_negative()
+                    None => false
+
+fn rule_from(files: @Vec<RuleFile>, start: i64, path: StrView, directory: bool) -> Option<IgnoreMatch>
+    var i: i64 = files.len()
+    while i > start
+        i -= 1
+        let rules: @RuleFile = @files[i]
+        match rules.matcher.matches_entry(path.skip(rules.prefix), directory)
+            Some(hit) => return Some(hit)
+            None => pass
+    None

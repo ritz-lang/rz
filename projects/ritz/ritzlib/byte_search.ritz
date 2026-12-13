@@ -1,0 +1,115 @@
+# Bounded byte search. Full SSE2 loads stay within the borrowed view, and
+# the scalar tail covers the final partial block.
+
+import ritzlib.strview { StrView }
+
+[[target_arch = "x86_64"]]
+fn scan_blocks(text: StrView, byte: u8) -> i64
+    let blocks: i64 = text.len - text.len % 16
+    if blocks == 0
+        return 0
+    let repeat: u64 = (byte as u64) * 0x0101010101010101
+    # The asm interface tracks general register clobbers. Preserve both
+    # vector registers inside the block before returning to compiled code.
+    var saved: [32]u8
+    let spill = @saved[0]
+    let ptr = text.ptr
+    var offset: i64 = 0
+    asm x86_64 (in ptr: rsi, in blocks: rdi, in repeat: rdx, in spill: rcx, inout offset: rax, clobber r8):
+        movdqu %xmm0, (%rcx)
+        movdqu %xmm1, 16(%rcx)
+        movq %rdx, %xmm0
+        punpcklqdq %xmm0, %xmm0
+        1:
+        movdqu (%rsi,%rax), %xmm1
+        pcmpeqb %xmm0, %xmm1
+        pmovmskb %xmm1, %r8d
+        testl %r8d, %r8d
+        jnz 2f
+        addq $16, %rax
+        cmpq %rdi, %rax
+        jb 1b
+        jmp 3f
+        2:
+        bsfl %r8d, %r8d
+        addq %r8, %rax
+        3:
+        movdqu (%rcx), %xmm0
+        movdqu 16(%rcx), %xmm1
+    offset
+
+[[target_arch = "aarch64"]]
+fn scan_blocks(text: StrView, byte: u8) -> i64
+    0
+
+# The first matching byte, or text.len when none matches.
+pub fn find_byte(text: StrView, byte: u8) -> i64
+    let whole: i64 = text.len - text.len % 16
+    let found: i64 = scan_blocks(text, byte)
+    if found < whole
+        # The scalar-only implementation returns zero even on a miss.
+        # Enter the scalar loop from zero in that case.
+        if text.get(found) == byte
+            return found
+    for i in found..text.len
+        if text.get(i) == byte
+            return i
+    text.len
+
+# At most 255 vectors, so no byte lane wraps while accumulating matches.
+[[target_arch = "x86_64"]]
+fn count_blocks(text: StrView, byte: u8) -> i64
+    let repeat: u64 = (byte as u64) * 0x0101010101010101
+    let ptr = text.ptr
+    let len: i64 = text.len
+    var saved: [64]u8
+    let spill = @saved[0]
+    var count: i64 = 0
+    asm x86_64 (in ptr: rsi, in len: rdi, in repeat: rdx, in spill: rcx, inout count: rax):
+        movdqu %xmm0, (%rcx)
+        movdqu %xmm1, 16(%rcx)
+        movdqu %xmm2, 32(%rcx)
+        movdqu %xmm3, 48(%rcx)
+        movq %rdx, %xmm0
+        punpcklqdq %xmm0, %xmm0
+        pxor %xmm2, %xmm2
+        pxor %xmm3, %xmm3
+        1:
+        movdqu (%rsi,%rax), %xmm1
+        pcmpeqb %xmm0, %xmm1
+        psubb %xmm1, %xmm2
+        addq $16, %rax
+        cmpq %rdi, %rax
+        jb 1b
+        psadbw %xmm3, %xmm2
+        movdqa %xmm2, %xmm3
+        psrldq $8, %xmm3
+        paddq %xmm3, %xmm2
+        movq %xmm2, %rax
+        movdqu (%rcx), %xmm0
+        movdqu 16(%rcx), %xmm1
+        movdqu 32(%rcx), %xmm2
+        movdqu 48(%rcx), %xmm3
+    count
+
+[[target_arch = "aarch64"]]
+fn count_blocks(text: StrView, byte: u8) -> i64
+    var count: i64 = 0
+    for b in text
+        if b == byte
+            count += 1
+    count
+
+# Count every occurrence of byte, including occurrences in the scalar tail.
+pub fn count_byte(text: StrView, byte: u8) -> i64
+    var count: i64 = 0
+    var offset: i64 = 0
+    while text.len - offset >= 16
+        let available: i64 = text.len - offset
+        let len: i64 = if available >= 4080 then 4080 else available - available % 16
+        count += count_blocks(text.slice(offset, offset + len), byte)
+        offset += len
+    for b in text.skip(offset)
+        if b == byte
+            count += 1
+    count

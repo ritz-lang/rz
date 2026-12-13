@@ -93,8 +93,9 @@ import ritzlib.gvec
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span
+import ritzlib.string { String, string_new }
 import ritzlib.strview
-import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+import ritzlib.utf8 { Utf8Unit, utf8_boundary_at_or_after, utf8_unit_at }
 
 # The deepest nesting of groups a pattern may have: the compiler recurses
 # once per group.
@@ -1055,7 +1056,81 @@ impl RegexVm
         slots[1] = end
         RegexCaptures { slots: slots }
 
+enum RegexPath
+    Bypassing(i64)
+    UnconditionalEmpty
+
+# Reused reachability scratch for analyses of the compiled program.
+struct RegexReach
+    seen: Vec<i64>
+    work: Vec<i64>
+    stamp: i64
+
+impl RegexReach
+    fn new(len: i64) -> RegexReach
+        var walk = RegexReach { seen: vec_with_cap<i64>(len), work: vec_new<i64>(), stamp: 0 }
+        for i in 0..len
+            walk.seen.push(0)
+        walk
+
+    fn can_reach(self: @&RegexReach, regex: @Regex, path: RegexPath) -> bool
+        let excluded: i64 = match path
+            Bypassing(at) => at
+            UnconditionalEmpty => -1
+        self.stamp += 1
+        self.work.clear()
+        self.work.push(0)
+        while not self.work.is_empty()
+            let pc: i64 = self.work.pop()
+            if pc == excluded or self.seen[pc] == self.stamp
+                continue
+            self.seen[pc] = self.stamp
+            match regex.prog[pc]
+                RegexInst.Found => return true
+                RegexInst.Split(a, b) =>
+                    self.work.push(pc + a)
+                    self.work.push(pc + b)
+                RegexInst.Jmp(distance) =>
+                    self.work.push(pc + distance)
+                RegexInst.Save(_) =>
+                    self.work.push(pc + 1)
+                _ =>
+                    if excluded >= 0
+                        self.work.push(pc + 1)
+        false
+
 impl Regex
+    # An accepting path without consuming input or testing a position.
+    # Byte-oriented callers may report this empty match inside a code point.
+    pub fn can_match_unconditional_empty(self: @Regex) -> bool
+        var walk = RegexReach.new(self.prog.len())
+        walk.can_reach(self, RegexPath.UnconditionalEmpty)
+
+    # One ASCII literal every accepting path must consume. Empty when no
+    # run was proven mandatory. The analysis ignores assertions and character
+    # classes, so it can miss an optimization but cannot exclude a match.
+    pub fn required_literal(self: @Regex) -> String
+        var best: String = string_new()
+        var walk = RegexReach.new(self.prog.len())
+        var first: i64 = 0
+        while first < self.prog.len() and walk.stamp < 16
+            var end: i64 = first
+            while end < self.prog.len()
+                match self.prog[end]
+                    RegexInst.Char(cp) =>
+                        if cp >= 0x80 or cp == '\n' as u32
+                            break
+                    _ => break
+                end += 1
+            if end - first > best.len() and not walk.can_reach(self, RegexPath.Bypassing(first))
+                best.clear()
+                for i in first..end
+                    match self.prog[i]
+                        RegexInst.Char(cp) => best.push(cp as u8)
+                        _ => unreachable("required literal contains a nonliteral")
+            first = end + 1
+        best
+
     # True when `look` holds at offset i of `text`.
     fn holds(self: @Regex, look: RegexLook, text: [u8], i: i64) -> bool
         let before = i > 0 and regex_is_word_byte(text[i - 1])
@@ -1198,11 +1273,7 @@ impl Regex
         var i = if from < 0 then 0 else from
         if i > text.len or (self.anchored and i > 0)
             return None
-        # Start on a code point: step past the unit `from` falls inside.
-        var u0: i64 = 0
-        while u0 < i
-            u0 += utf8_unit_at(text, u0).len
-        i = u0
+        i = utf8_boundary_at_or_after(text, i)
         if self.next_start(text, i) > text.len
             # The byte every match starts with isn't there: no VM to run.
             return None

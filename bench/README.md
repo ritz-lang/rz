@@ -168,3 +168,23 @@ are printed to stderr either way.
 Its tests are `projects/ritz/tools/test_bench_compile.py` (part of `make
 tools-unit`), which run the script against a stub `rz` and stub ritz1
 Makefile.
+
+## Ritzgrep search throughput
+
+Build the Linux release binary and run the same generated log through
+ritzgrep and ripgrep:
+
+```sh
+./rz build coreutils --target-os linux --release
+python3 bench/ritzgrep.py projects/coreutils/build/release/rg.linux rg \
+    --mib 128 --repeats 5 --details
+```
+
+The benchmark times warm runs after one untimed run per case. It includes
+a one-byte miss, short and long literals, numbered and counted output,
+memory-mapped input, a regex with required text, and dense match output.
+`--details` runs separate probes for time to first output and peak RSS in
+KiB using GNU `/usr/bin/time` for memory. Output goes to `/dev/null` during
+timed runs. Use `--seed` to vary where the single sparse match occurs.
+`--cold` asks the kernel to evict only the generated log before each sample.
+The kernel treats that request as advisory.
