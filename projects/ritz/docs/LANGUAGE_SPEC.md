@@ -2519,7 +2519,25 @@ the trips, and is safe when it moves the buffer.
   element doesn't change the binding. Over an array of any rank the element is the
   array one rank down: `for plane in g` with `g: [2][2][3]u8` binds a `[2][3]u8`,
   which indexes (`plane[1][2]`) and iterates like any local of that type (LARB R40,
-  AGAST #3307, #3379).
+  AGAST #3307, #3379). The iterable still holds the element and drops it, so a
+  move-only binding is lent, as a payload of a match that owns nothing is (§13.2):
+  reading it, `@x` and an `@T` method are fine, and moving it (`out.push(x)`,
+  `let y = x`, passing it by value) is "cannot move out of a reference". To move
+  the elements out, take them from the `Vec` (`v.pop()`, `v.remove(i)`).
+
+  ```ritz expect-error="cannot move out of a reference"
+  import ritzlib.gvec
+  import ritzlib.string
+
+  fn keep(names: Vec<String>) -> Vec<String>
+      var out: Vec<String> = vec_new<String>()
+      for name in names
+          out.push(name)      # error: `names` still drops it
+      out
+
+  fn main() -> i32
+      0
+  ```
 - Only an rvalue gets a temporary: a call's by-value result (`for x in mk()`, or
   `mk().a`), or a literal. Nothing else can reach it, so nothing can write to it.
 - A place reached *through* a `Vec`'s element, such as `vs[0].a`, is an address
@@ -6071,6 +6089,7 @@ fn main() -> i32
 a copy for a copy type. For a move-only type it would leave the value with two
 owners, so using one by value is an error, for `@T`, `@&T`, `*T` and `name:& T`
 alike. Reading a copy field of it, borrowing it and `match`ing it are fine. A
+`for` binding over move-only elements is a copy of this kind too (§6.3). A
 generic body is judged at each type it's instantiated with: `*p` compiles at
 `T = i32` and is this error at a move-only `T`.
 

@@ -784,28 +784,30 @@ def test_a_field_is_not_a_global_of_its_name(run_with, compiler):
     assert run_with(compiler, "field_named_as_global", program) == 7
 
 
-# A move out of a field goes on being one: the binding doesn't drop what left.
-_MOVED = _DROPS + ("struct W\n    a: [2]D\n\n" + MAIN + "    var t: i32 = 0\n    if t == 0\n"
-                   "        var w = W { a: [D { x: 1 }, D { x: 2 }] }\n        for e in w.a\n"
-                   "            t = t + 1\n    if t != 2\n        return 1\n    return drops\n")
+# A `for` walks its iterable in place and moves nothing (§6.3): the owner
+# drops each element once when its block ends, and the bindings drop nothing.
+_IN_PLACE = _DROPS + ("struct W\n    a: [2]D\n\n" + MAIN + "    var t: i32 = 0\n    if t == 0\n"
+                      "        var w = W { a: [D { x: 1 }, D { x: 2 }] }\n        for e in w.a\n"
+                      "            t = t + 1\n    if t != 2\n        return 1\n    return drops\n")
 
 
 @pytest.mark.integration
-def test_ritz0_a_moved_field_is_not_dropped_again(run_with):
-    assert run_with("ritz0", "moved", _MOVED) == 0
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_walked_field_is_dropped_once_by_its_owner(run_with, compiler):
+    assert run_with(compiler, "in_place", _IN_PLACE) == 2
 
 
-# The same of a binding, which the checker has moved into the loop.
-_MOVED_BINDING = ("struct L\n    d: *i32\n    n: i64\n\nvar drops: i32 = 0\n\nimpl Drop for L\n"
-                  "    fn drop(self:&)\n        drops = drops + 1\n\n" + MAIN
-                  + "    var a: [2]i32 = [1, 2]\n    var t: i32 = 0\n    if t == 0\n"
-                  "        var l = L { d: @a[0], n: 2 }\n        for e in l\n"
-                  "            t = t + e\n    if t != 3\n        return 1\n    return drops\n")
+# The same of a binding: `l` is still its block's to drop.
+_IN_PLACE_BINDING = ("struct L\n    d: *i32\n    n: i64\n\nvar drops: i32 = 0\n\nimpl Drop for L\n"
+                     "    fn drop(self:&)\n        drops = drops + 1\n\n" + MAIN
+                     + "    var a: [2]i32 = [1, 2]\n    var t: i32 = 0\n    if t == 0\n"
+                     "        var l = L { d: @a[0], n: 2 }\n        for e in l\n"
+                     "            t = t + e\n    if t != 3\n        return 1\n    return drops\n")
 
 
 @pytest.mark.integration
-def test_ritz0_a_moved_binding_is_not_dropped_again(run_with):
-    assert run_with("ritz0", "moved_binding", _MOVED_BINDING) == 0
+def test_ritz0_a_walked_binding_is_dropped_once_by_its_block(run_with):
+    assert run_with("ritz0", "in_place_binding", _IN_PLACE_BINDING) == 1
 
 
 _CONTROL = ("    var t: i32 = 0\n    for v in {it}\n        if v == 2\n            continue\n"

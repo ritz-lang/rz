@@ -22,7 +22,7 @@ import array_rules
 import deref_rules
 import uninit_rules
 import ritz_ast as rast
-from move_state import OwnershipError, Scope, VarInfo, VarState, _is_lending_param
+from move_state import OwnershipError, Scope, VarInfo, VarState, _element_of, _is_lending_param
 
 # One binding's state in a snapshot: (binding, state, move span, moved fields).
 Snapshot = Dict[int, Tuple[VarInfo, VarState, Optional[rast.Span], Dict[str, rast.Span]]]
@@ -360,26 +360,25 @@ class MoveWalk:
         return False
 
     def _stmt_for(self, stmt: rast.ForStmt) -> bool:
-        # The iterator is moved into the loop, once. What a reference
-        # reaches stays its owner's, so the loop only reads it.  A call's
-        # `[N]T` result, or an array literal, is a temporary, dropped per
-        # element after the loop however it's left: `x` is a copy of its
-        # element, as over a local, and drops nothing.
-        # A global, or a field of one, is walked in place (§6.3): it is
-        # never dropped, so nothing moves out of it (LARB R34).
-        in_place = (self._through_reference(stmt.iter)
-                    or self._array_temporary(stmt.iter)
-                    or self._global_place(stmt.iter))
-        self._check_expr(stmt.iter, is_move_context=not in_place)
+        # A `for` walks its iterable in place (§6.3), so it moves nothing:
+        # the owner, a temporary included, still drops every element, and a
+        # move-only binding is lent (_for_element).
+        self._check_expr(stmt.iter, is_move_context=False)
         held = self._for_loan(stmt.iter)
         if held is not None:
             held[0].borrows.append(held[1])
 
+        element = self._for_element(stmt.iter)
+        lent = element is not None and self.types.is_move_only(element)
+
         def iteration():
             self._push_scope()
-            # Loop variable is defined fresh each iteration
-            # For range-based for loops, the variable is i64 (Copy type)
-            self.scope.define(stmt.var, rast.NamedType(stmt.span, 'i64', []), stmt.span)
+            if lent:
+                # A copy of an element the iterable still drops (§6.3): lent
+                # like a payload of a match that owns nothing.
+                self.scope.define(stmt.var, element, stmt.span, borrow=rast.Borrow.MUTABLE)
+            else:
+                self.scope.define(stmt.var, rast.NamedType(stmt.span, 'i64', []), stmt.span)
             # Discarded, as a `while` body's.
             done = self._check_block(stmt.body, value_used=False)
             self._pop_scope()
@@ -388,6 +387,23 @@ class MoveWalk:
         if held is not None:
             held[0].borrows = [b for b in held[0].borrows if b is not held[1]]
         return False
+
+    def _for_element(self, iterable: rast.Expr) -> Optional[rast.Type]:
+        """The type of the element `for x in iterable` binds: an array's, or a
+        Vec's or Span's, held by value or behind a reference. None for a
+        range or anything else."""
+        while isinstance(iterable, rast.Grouped):
+            iterable = iterable.expr
+        if isinstance(iterable, rast.UnaryOp) and iterable.op in ('@', '@&'):
+            iterable = iterable.operand
+        if isinstance(iterable, rast.Range):
+            return None
+        held = self.types.resolve(self._place_type(iterable))
+        while isinstance(held, (rast.PtrType, rast.RefType)):
+            held = self.types.resolve(held.inner)
+        if isinstance(held, rast.ArrayType):
+            return self.types.resolve(held.inner)
+        return _element_of(held)
 
     def _stmt_break(self, stmt: rast.BreakStmt) -> bool:
         self._run_loop_defers()

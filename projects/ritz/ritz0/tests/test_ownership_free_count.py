@@ -2902,16 +2902,33 @@ pub fn main() -> i32
     return DROPS
 """, 1, {}),
 
+    # A `for` walks the field in place and moves nothing (§6.3): the tuple
+    # still drops both elements.
     "tuple_element_for": (TUPLES + SLOT + """\
 fn f()
     var p = ([make(1), make(2)], 3)
+    var n: i32 = 0
     for v in p.0
-        consume(v)
+        n = n + v.id
 
 pub fn main() -> i32
     f()
     return DROPS
 """, 2, TUPLE_PTR_ELEM),
+
+    # So does a local array, which is still there after the loop.
+    "for_leaves_array": (SLOT + """\
+fn f()
+    var a: [2]Tracked = [make(1), make(2)]
+    var n: i32 = 0
+    for v in a
+        n = n + v.id
+    n = n + a[0].id
+
+pub fn main() -> i32
+    f()
+    return DROPS
+""", 2, {}),
 
     "tuple_element_in_loop": (TUPLES + SLOT + """\
 fn f()

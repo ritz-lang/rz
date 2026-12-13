@@ -82,7 +82,7 @@ owner. The compiler checks the first on *places*: `x`, `x.f`, `x[i]`.
 | ``use of moved value: `s` `` | you passed a `String`/`Vec` by value, then used it | lend it (`@s`), change the callee to take `@T`, or `s.clone()` if two owners are right |
 | ``cannot borrow `v` as mutable - `v` is already borrowed as immutable`` | an `@v[i]`, a `Span` of `v` or a `for` through `v[i].f` is live while you `push` | copy what you need into a local first, or end the borrow's block |
 | ``cannot borrow `x` as immutable - `x` is already borrowed as mutable`` | `put(@&x, get(@x))`: the arguments of one call are live together | `let v = get(@x)` on its own line |
-| `cannot move out of a reference` | `*r` or `r.field` by value, of a move-only type | borrow it (`@r.field`), or have the owner hand it over |
+| `cannot move out of a reference` | `*r` or `r.field` by value, of a move-only type; or a `for` binding over move-only elements, pushed or passed on | borrow it (`@r.field`), or have the owner hand it over (`v.pop()`, `v.remove(i)`) |
 | `cannot move out of an array element` | `consume(a[i])` | `@a[i]`, or keep the items in a `Vec` and `pop`/`replace` |
 | ``cannot return a reference to local `c` `` | `return @c` | return `c` |
 | ``` `args` borrows from `text`, which is dropped at F:L:C (end of match arm) ``` | a view (`s.as_view()`, `v[a..b]`, `@x`) is read after what it views ended with its block, arm or loop body, moved or was reassigned | `match @x` so the payload borrows in place, declare the owner in the outer block, or copy the text out (`string_from(v)`) |
