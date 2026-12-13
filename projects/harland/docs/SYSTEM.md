@@ -182,8 +182,9 @@ The kernel is also a hypervisor (`Vm*` calls,
 (Intel) backends run the same guest, chosen by CPUID at the first vCPU (SVM
 wins when both exist); the boot test passes on each
 (`tools/test_vm_boot.sh [svm|vmx]`: TCG for SVM, KVM for VMX). A guest's
-hypercalls run as syscalls of the process that owns it. An SVM vCPU runs on its owner's CPU, so
-several guests run at once; VMX runs every vCPU on the BSP.
+hypercalls run as syscalls of the process that owns it. A process's vCPU runs on the BSP: a
+guest takes the host's interrupts, and an AP's are netd's and the IPIs. A kernel run with no
+process (the `vm-smp` boot test) runs on the CPU that calls it, several at once.
 
 ## 2. Isolation and capabilities
 

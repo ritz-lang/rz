@@ -38,7 +38,7 @@ def buildpy():
     return mod
 
 
-def _bin(buildpy, tmp_path: Path, target_os: str):
+def _bin(buildpy, tmp_path: Path, target_os: str, target: str = "x86_64-unknown-none"):
     pkg = tmp_path / "pkg"
     (pkg / "src").mkdir(parents=True)
     (pkg / "src" / "main.ritz").write_text("fn start() -> i32\n    0\n")
@@ -46,7 +46,7 @@ def _bin(buildpy, tmp_path: Path, target_os: str):
     (pkg / "ritz.toml").write_text(
         '[package]\nname = "pkg"\nversion = "0.1.0"\nsources = ["src"]\n\n'
         '[[bin]]\nname = "b"\nentry = "main::start"\n'
-        'target = "x86_64-unknown-none"\nfreestanding = true\n' + os_line)
+        f'target = "{target}"\nfreestanding = true\n' + os_line)
     config = tomllib.loads((pkg / "ritz.toml").read_text())
     (bin_config,) = buildpy.get_binaries(pkg, config)
     return bin_config
@@ -79,6 +79,18 @@ def test_harland_store_key_differs_from_the_native_one(buildpy, tmp_path):
     # never answer a Harland module's key.
     target = buildpy.freestanding_target(_bin(buildpy, tmp_path / "h", "harland"))
     assert "-march=native" not in target.key_flags["clang"]
+
+
+@pytest.mark.unit
+def test_a_none_elf_kernel_gets_the_harland_baseline(buildpy, tmp_path):
+    # The kernel is `x86_64-none-elf` with no target_os. rz's
+    # build_free.ritz gives it the baseline; rz0 must too, or a boot
+    # script's own build (RZ_IMPL=rz0) makes a kernel that takes #UD on a
+    # VEX struct copy under TCG's qemu64.
+    flags = buildpy.freestanding_target(
+        _bin(buildpy, tmp_path / "kern", "", "x86_64-none-elf")).clang_flags
+    assert [f for f in flags if f.startswith("-march=")] == [f"-march={buildpy.HARLAND_MARCH}"]
+    assert "-mno-avx" in flags
 
 
 @pytest.mark.unit

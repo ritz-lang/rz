@@ -2371,8 +2371,11 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
         # store key does not say which host built it. -maes
         # lets cryptosec's AES-NI path compile; -mno-avx stays as a belt
         # over a baseline change.
-        harland = bin_config.target_os == "harland"
         target = normalize_triple(target)
+        # A bare-metal image (the Harland kernel, `-none-elf`) runs with AVX
+        # off and on any host, as rz's build_free.ritz builds it: `native`
+        # gives it VEX code that takes #UD under TCG's qemu64.
+        harland = bin_config.target_os == "harland" or target.endswith("-none-elf")
         clang_flags = [
             f"--target={target}",
             *FREESTANDING_FLAGS,
