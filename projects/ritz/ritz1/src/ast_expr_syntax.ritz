@@ -9,6 +9,7 @@ import diag          # every located error's prefix
 import tokens_gen
 import lexer
 import struct_variants   # every struct, and gated-out fns
+import compile_arena     # what a pass after the parse keeps: GenericUse notes
 import ritzlib.memory
 import ritzlib.io
 import ritzlib.sys
@@ -42,25 +43,21 @@ pub fn parser_new<T>(p: *Parser) -> *T
 # AST/mangled-name text that must outlive the parser_new call that made
 # the pieces.
 pub fn parser_join2(p: *Parser, a: StrView, b: StrView) -> StrView
-    let n: i64 = a.len + b.len
-    let buf: *u8 = parser_new_n<u8>(p, n + 1)
-    memcpy(buf, a.ptr, a.len)
-    memcpy(buf + a.len, b.ptr, b.len)
-    *(buf + n) = 0
-    StrView { ptr: (buf), len: (n) }
+    var c: String = parser_chain_new(p, a.len + b.len)
+    parser_chain_push(c, a)
+    parser_chain_push(c, b)
+    parser_chain_view(c)
 
 # `a` then `b` then `c`, as one fresh StrView in the parser's own arena.
 # Same ownership as parser_join2; three pieces in call order, with no
 # separator semantics of its own (pass one of the pieces as a literal
 # separator, as generic_tok_suffix below does).
 pub fn parser_join3(p: *Parser, a: StrView, b: StrView, c: StrView) -> StrView
-    let n: i64 = a.len + b.len + c.len
-    let buf: *u8 = parser_new_n<u8>(p, n + 1)
-    memcpy(buf, a.ptr, a.len)
-    memcpy(buf + a.len, b.ptr, b.len)
-    memcpy(buf + a.len + b.len, c.ptr, c.len)
-    *(buf + n) = 0
-    StrView { ptr: (buf), len: (n) }
+    var out: String = parser_chain_new(p, a.len + b.len + c.len)
+    parser_chain_push(out, a)
+    parser_chain_push(out, b)
+    parser_chain_push(out, c)
+    parser_chain_view(out)
 
 # ============================================================================
 # Chain joins: a String in the parser's arena
@@ -129,9 +126,9 @@ pub fn parse_file_copy(p: *Parser) -> StrView
     let file: StrView = p.ctx.parse_file
     if file.len == 0
         return strview_empty()
-    let buf: *u8 = parser_new_n<u8>(p, file.len)
-    memcpy(buf, file.ptr, file.len)
-    StrView { ptr: buf, len: file.len }
+    var c: String = parser_chain_new(p, file.len)
+    parser_chain_push(c, file)
+    parser_chain_view(c)
 
 # parse_file_copy, shared between consecutive callers that see the same path.
 # Records a path on every narrow-integer let/var, and a fresh copy
@@ -1071,8 +1068,10 @@ fn tn_drop_after_as(p: *Parser)
         i = i - 1
     if i < 0
         return
-    let as_at: *u8 = (p.tokens + i).text.ptr
-    while p.ctx.tn_pending != null and (p.ctx.tn_pending.name.ptr as i64) > (as_at as i64)
+    # Token text points into the source, so addresses order the notes by
+    # where they were written.
+    let as_addr: i64 = (p.tokens + i).text.ptr as i64
+    while p.ctx.tn_pending != null and (p.ctx.tn_pending.name.ptr as i64) > as_addr
         p.ctx.tn_pending = p.ctx.tn_pending.next
 
 pub fn type_array_expr(p: *Parser, len_expr: *Expr, line: i32, col: i32, elem: *TypeRef) -> *TypeRef
@@ -1461,7 +1460,7 @@ pub fn type_generic_with_saved(p: *Parser, base_name_sv: StrView, ga: *GenericAr
 pub fn generic_use_note(ctx: *ParseCtx, name: StrView, suffix: StrView, args: *GenericArg, at: SrcSpan, file: StrView)
     if name.ptr == null or name.len <= 0 or suffix.ptr == null or suffix.len <= 0
         return
-    let u: *GenericUse = malloc(sizeof(GenericUse)) as *GenericUse
+    let u: *GenericUse = compile_new<GenericUse>()
     u.name = name
     u.suffix = suffix
     u.args = args
@@ -1637,17 +1636,11 @@ fn float_text_with_point(p: *Parser, e: *Expr)
         at = at + 1
     if at == src.len
         return
-    let out: *u8 = parser_new_n<u8>(p, src.len + 2)
-    var i: i32 = 0
-    while i < at
-        *(out + i) = src.get(i)
-        i = i + 1
-    *(out + at) = 46                                               # .
-    *(out + at + 1) = 48                                           # 0
-    while i < src.len
-        *(out + i + 2) = src.get(i)
-        i = i + 1
-    e.string_val = StrView { ptr: out, len: src.len + 2 }
+    var out: String = parser_chain_new(p, src.len + 2)
+    parser_chain_push(out, src.take(at as i64))
+    parser_chain_push(out, ".0")
+    parser_chain_push(out, src.skip(at as i64))
+    e.string_val = parser_chain_view(out)
 
 pub fn expr_string(p: *Parser, tok: Token) -> *Expr
     let e: *Expr = parser_new<Expr>(p)
@@ -1844,54 +1837,16 @@ pub fn expr_generic_call(p: *Parser, name: StrView, type_arg: *TypeRef, args: *E
     let tn_sv: StrView = tr_name(type_arg)
     let tn: StrView = tn_sv
     # Build mangled name: name$type (e.g., vec_new$u8)
-    # name + '$' + type suffix + NUL.  A struct type can be as long as its
-    # parsed name; primitives add at most 3 chars ("i32").
-    var suffix_cap: i32 = 3
-    if ta == TypeKind.Struct
-        suffix_cap = (tn.len as i32)
-    var mangled: *u8 = parser_new_n<u8>(p, ((name.len as i32) + 1 + suffix_cap + 1) as i64)
-    var pos: i32 = 0
-
-    # Copy function name
-    for i in 0..(name.len as i32)
-        *(mangled + pos) = name.get(i)
-        pos = pos + 1
-
-    # Add "$" separator
-    *(mangled + pos) = 36  # '$'
-    pos = pos + 1
-
-    # Add type argument name based on type
+    var mangled: String = parser_chain_new(p, name.len + 1 + tn.len)
+    parser_chain_push(mangled, name)
+    parser_chain_push_byte(mangled, '$')
     match ta
-        TypeKind.U8 =>
-            *(mangled + pos) = 117  # 'u'
-            pos = pos + 1
-            *(mangled + pos) = 56   # '8'
-            pos = pos + 1
-        TypeKind.I8 =>
-            *(mangled + pos) = 105  # 'i'
-            pos = pos + 1
-            *(mangled + pos) = 56   # '8'
-            pos = pos + 1
-        TypeKind.I32 =>
-            *(mangled + pos) = 105  # 'i'
-            pos = pos + 1
-            *(mangled + pos) = 51   # '3'
-            pos = pos + 1
-            *(mangled + pos) = 50   # '2'
-            pos = pos + 1
-        TypeKind.I64 =>
-            *(mangled + pos) = 105  # 'i'
-            pos = pos + 1
-            *(mangled + pos) = 54   # '6'
-            pos = pos + 1
-            *(mangled + pos) = 52   # '4'
-            pos = pos + 1
-        TypeKind.Struct =>
-            # Generic type or struct - use the parsed type's name
-            for i in 0..(tn.len as i32)
-                *(mangled + pos) = tn.get(i)
-                pos = pos + 1
+        TypeKind.U8 => parser_chain_push(mangled, "u8")
+        TypeKind.I8 => parser_chain_push(mangled, "i8")
+        TypeKind.I32 => parser_chain_push(mangled, "i32")
+        TypeKind.I64 => parser_chain_push(mangled, "i64")
+        # Generic type or struct - use the parsed type's name
+        TypeKind.Struct => parser_chain_push(mangled, tn)
         _ => pass
 
     # Create call expression with mangled name
@@ -1899,7 +1854,7 @@ pub fn expr_generic_call(p: *Parser, name: StrView, type_arg: *TypeRef, args: *E
     e.kind = ExprKind.Call
     e.span.line = line
     e.span.col = col
-    e.func_name = StrView { ptr: mangled, len: pos as i64 }
+    e.func_name = parser_chain_view(mangled)
     e.args = args
     e.call_type_suffix = strview_empty()
     e.next = null

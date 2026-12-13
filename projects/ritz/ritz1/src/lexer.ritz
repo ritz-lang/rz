@@ -25,6 +25,7 @@ import tokens_gen
 import lexer_scan_gen
 pub import lexer_scan_gen { Lexeme }   # lexer_match's answer
 import ritzlib.memory
+import compile_arena     # cooked literals and plain digits, which tokens point at
 import ritzlib.gvec      # Vec<i8>: the cooked-string scratch
 import ritzlib.strview   # strview_empty
 import ritzlib.result    # lexer_cook_escape_at's Result
@@ -375,8 +376,8 @@ pub fn lexer_init(lex: *Lexer, src: StrView) -> bool
 # ============================================================================
 #
 # Contract: `lexer_str_begin` before the first byte of a literal,
-# `lexer_str_push` per cooked byte, `lexer_str_finish` to take ownership of
-# an exact-sized, NUL-terminated heap copy.  The scratch itself is reused
+# `lexer_str_push` per cooked byte, `lexer_str_finish` for an exact-sized,
+# NUL-terminated copy on the compile's arena.  The scratch itself is reused
 # across literals; the copy is what tokens point at.
 
 # Rewind the scratch to the start of a fresh literal.
@@ -395,20 +396,14 @@ fn lexer_str_push_view(lex: *Lexer, text: StrView)
   for i in 0..text.len
     lexer_str_push(lex, text.get(i) as i8)
 
-# Copy the cooked literal into its own heap allocation and return it.
-# NUL-terminated so callers that treat it as a cstring keep working; the
-# authoritative length is `string_buf.len()` (embedded NULs are legal).
+# The cooked literal, copied onto the compile's arena: tokens outlive the
+# lexer.  The copy carries a NUL past its end for a c"..." literal; the
+# authoritative length is the view's (embedded NULs are legal).
 fn lexer_str_finish(lex: *Lexer) -> StrView
-  let n: i32 = lex.string_buf.len() as i32
-  let out: *u8 = malloc((n as i64) + 1)
-  if out == null
+  let n: i64 = lex.string_buf.len()
+  if not lex.string_buf.push(0 as i8)
     return strview_empty()
-  var i: i32 = 0
-  while i < n
-    *(out + i) = lex.string_buf.get(i) as u8
-    i = i + 1
-  *(out + n) = 0
-  StrView { ptr: (out), len: (n) as i64 }
+  compile_keep(lex.string_buf.as_view()).take(n)
 
 # Helper: get current character at position
 fn lexer_peek_at(lex: *Lexer, offset: i32) -> i32
@@ -845,7 +840,7 @@ pub fn lexer_check_separators(lex: *Lexer, len: i32) -> Option<Token>
     i = i + 1
   None
 
-# A number token's text less its `_` separators, in its own allocation, so
+# A number token's text less its `_` separators, on the compile's arena, so
 # every reader of the literal's text (int_literal_value, the 2^64 check, a float's
 # digits, a suffix) sees the plain digits.  A token without one is untouched.
 fn lexer_drop_separators(tok: *Token)
@@ -856,17 +851,16 @@ fn lexer_drop_separators(tok: *Token)
       n = n + 1
   if n == text.len
     return
-  let out: *u8 = malloc(n + 1)
-  if out == null
+  # The digits, then a NUL, as every token's text has one past its end.
+  var digits: Vec<u8> = vec_with_cap<u8>(n + 1)
+  if digits.cap() < n + 1
     return
-  var j: i64 = 0
   for i in 0..text.len
     let b: u8 = text.get(i)
     if b != '_'
-      *(out + j) = b
-      j = j + 1
-  *(out + n) = 0
-  tok.text = StrView { ptr: out, len: n }
+      digits.push(b)
+  digits.push(0)
+  tok.text = compile_keep(digits.as_view()).take(n)
 
 # Track bracket depth for a token of `kind` at `start` (no NEWLINE / INDENT /
 # DEDENT inside brackets).  The fatal error when they nest too deep, else None.
