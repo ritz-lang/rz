@@ -852,7 +852,11 @@ exact-caps spawn (SPAWN_EXACT_CAPS) inherits none of these.
 implicitly: its entry can be seeded. It seeds a copy holding WRITE, INHERIT
 and SEED into the first process of each user session (the console shell,
 the v1 Prism session), and authd one it narrows per session; the seed drops
-SEED, so everything started in that session inherits the GPU. svcd, and the
+SEED, so everything started in that session inherits the GPU. The copy
+authd seeds a split Prism session (`mode=prism-v2`) holds WRITE and GRANT
+and not INHERIT: nothing it starts
+inherits the GPU, and it grants a WRITE-only copy (`cap_grant`) to each
+program that asks for one on its session-control line. svcd, and the
 services it starts with exact capabilities, never hold it. The kernel's
 Venus allowlist (`gpu_ids_admit`) still guards each command.
 NAMESPACE and RESOLVER stay ambient until a namespace service exists. POWER,

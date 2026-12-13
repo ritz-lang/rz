@@ -17,6 +17,11 @@
 # cannot draw after the broker has decided it is gone; the reap then takes
 # the exit status. A child that already died is still reaped: `terminate`
 # treats Err(Srch) from kill and Err(Child) from reap as the postcondition.
+#
+# A child asks for the GPU with a `gpu` request. The session holds the
+# login's GPU and passes it to no child at spawn; it grants the asking
+# child a copy that can submit and nothing more, when the registry entry
+# the child was launched from lists `gpu`, and answers either way.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -27,10 +32,11 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import broker.bundle { Bundle, DisplayAccess, bundle_for }
-import broker.registry { AppEntry, Registry, TERMINAL_PROGRAM }
+import broker.registry { AppEntry, GpuPolicy, Registry, TERMINAL_PROGRAM }
 import broker.request {
     ControlRequest, RequestError, parse_control_request,
 }
+import protocol.control { GpuAnswer, GpuRefusal }
 
 # The processes a user session is made of, in start order: the WM first so
 # the surfaces it lays out have a manager when they map, then the terminal,
@@ -55,8 +61,34 @@ pub trait BrokerIo
     fn reap(self: @&Self, pid: i32) -> Result<(), Errno>
     # The pid of a started child that has exited, or None. Never blocks.
     fn poll_exit(self: @&Self) -> Option<i32>
+    # Give the child `pid` a copy of the session's GPU that can submit and
+    # nothing more: the packed handle it landed at in the child's table.
+    fn grant_gpu(self: @&Self, pid: i32) -> Result<u64, GpuGrantError>
 
-# Why a control request did not start a process.
+# Why the session's GPU did not reach a child.
+pub enum GpuGrantError
+    NoGpu               # the session holds none
+    Kernel(Errno)       # the kernel refused the grant
+
+# Why the session did not give a child the GPU.
+pub enum GpuDenied
+    NotPermitted        # its registry entry does not list `gpu`
+    NoGpu               # the session holds none
+    Kernel(Errno)       # the kernel refused the grant
+
+impl GpuDenied
+    # What the child is told: the kernel's errno stays with the session.
+    pub fn refusal(self: GpuDenied) -> GpuRefusal
+        match self
+            NotPermitted => GpuRefusal.NotPermitted
+            NoGpu => GpuRefusal.NoGpu
+            Kernel(_) => GpuRefusal.GrantFailed
+
+    # The answer to send the child.
+    pub fn answer(self: GpuDenied) -> GpuAnswer
+        GpuAnswer.Refused(self.refusal())
+
+# Why a control request was refused before it was acted on.
 pub enum LaunchError
     Unauthorized                 # the sender holds no control endpoint
     BadRequest(RequestError)
@@ -192,12 +224,34 @@ impl<I: BrokerIo> Session<I>
             Ok(r) => Ok(r)
             Err(e) => Err(LaunchError.BadRequest(e))
 
-    # Start the program `request` names. A request that names none, Lock,
-    # is Err(NotALaunch).
+    # Start the program `request` names. A request that names none, Lock
+    # or Gpu, is Err(NotALaunch): the caller answers those.
     pub fn launch(self: @&Session<I>, request: ControlRequest) -> Result<LaunchReply, LaunchError>
         let pid: i32 = self.dispatch(request)?
         self.next_request += 1
         Ok(LaunchReply { request: self.next_request, pid: pid })
+
+    # The child `pid`'s copy of the GPU, when the registry entry it was
+    # launched from lists `gpu`: the packed handle it landed at in the
+    # child's table, or why it has none.
+    pub fn gpu_for(self: @&Session<I>, pid: i32) -> Result<u64, GpuDenied>
+        match self.gpu_policy_of(pid)
+            Refuse => Err(GpuDenied.NotPermitted)
+            Grant =>
+                match self.io.grant_gpu(pid)
+                    Ok(handle) => Ok(handle)
+                    Err(e) => Err(denied_by(e))
+
+    # The GPU policy of the registry entry the child `pid` was launched
+    # from: Refuse for a pid that is no child, or whose app has left the
+    # registry.
+    fn gpu_policy_of(self: @&Session<I>, pid: i32) -> GpuPolicy
+        let child: @SessionChild = match self.child(pid)
+            Some(c) => c
+            None => return GpuPolicy.Refuse
+        match self.registry.find(child.app.as_view())
+            Some(entry) => entry.gpu
+            None => GpuPolicy.Refuse
 
     # The child `pid` exited: revoke and reap it, then say whether the
     # session goes on.
@@ -344,7 +398,7 @@ impl<I: BrokerIo> Session<I>
                     Some(id) => self.plan_for_id(id)?
                     None => self.plan_for_path(path.as_view())?
                 self.launch_plan(plan, Some(path.as_view()))
-            ControlRequest.Lock => Err(LaunchError.NotALaunch)
+            ControlRequest.Lock | ControlRequest.Gpu => Err(LaunchError.NotALaunch)
 
     # The plan for the registered app `id`.
     fn plan_for_id(self: @&Session<I>, id: String) -> Result<Plan, LaunchError>
@@ -415,6 +469,11 @@ impl<I: BrokerIo> Session<I>
                 Ok(_) => pass
                 Err(_) => pass
             i -= 1
+
+fn denied_by(e: GpuGrantError) -> GpuDenied
+    match e
+        NoGpu => GpuDenied.NoGpu
+        Kernel(errno) => GpuDenied.Kernel(errno)
 
 # The first of two failures: the step that ran first is the one reported.
 fn first_failure(a: Option<SessionError>, b: Option<SessionError>) -> Option<SessionError>

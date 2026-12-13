@@ -2073,3 +2073,4 @@ def test_boot_driver_reads_the_screen():
         ("client-frame-vs-session-terminal", (_tells_a_client_frame_from_the_session_terminal,)),
         ("decoder-cache-matches-pixels", (_decoder_cache_reads_what_the_pixels_say,)),
     ])
+

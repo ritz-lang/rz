@@ -211,9 +211,12 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   - the handles its parent seeds: at most 8, each held with GRANT, none a
     device type;
   - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
-  - in a user session, the session's GPU, inherited: init and authd seed
-    it into the session's first process with CAP_RIGHT_INHERIT, and no
-    service started by svcd holds it.
+  - in a console session, the session's GPU, inherited: init and authd
+    seed it into the session's first process with CAP_RIGHT_INHERIT, and
+    no service started by svcd holds it. A Prism session's root holds the
+    GPU without INHERIT: a program asks it for the GPU on its
+    session-control line and gets a WRITE-only copy when the app registry
+    lists `gpu` for it (prism `broker/session.ritz`).
 
   POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to

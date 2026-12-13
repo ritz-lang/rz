@@ -1,0 +1,68 @@
+# gpu-probe: show that a session program gets the GPU by asking for it.
+#
+# The session starts it like any direct app: its display connection, then
+# its session-control line, on stdin. It submits one GET_CAPSET_INFO with
+# no GPU and reports the kernel's refusal, asks the session for the GPU
+# (`api.gpu_access`), and on a grant submits the same command again and
+# reports the device's answer. The registry decides: `gpu-probe` lists
+# `gpu`, `gpu-probe-plain` runs the same program without it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.frame { gpu_submit }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import api.gpu_access { GpuRequestError, HeldLine, request_gpu }
+import prismd.handles { read_granted }
+import virtio_abi.gpu { CtrlHeader, header_code }
+import virtio_abi.gpu3d { Gpu3dCall, Gpu3dRequest }
+
+const EXIT_GRANTED: i32 = 0
+const EXIT_REFUSED: i32 = 1
+const EXIT_BROKEN: i32 = 2
+# A capset-info command and its response both fit; the response is 40.
+const WIRE_BYTES: i64 = 64
+
+pub fn main() -> i32
+    let stdin: Fd = fd_stdin()
+    match read_granted(@stdin)
+        Ok(_) => pass
+        Err(_) =>
+            print("gpu-probe: no display connection on stdin\n")
+            return EXIT_BROKEN
+    var line: HeldLine = match read_granted(@stdin)
+        Ok(handle) => HeldLine { handle: handle }
+        Err(_) =>
+            print("gpu-probe: no session-control line on stdin\n")
+            return EXIT_BROKEN
+    report("before asking", ask_device())
+    match request_gpu(@&line)
+        Ok(handle) =>
+            print("gpu-probe: granted the GPU at handle {handle.packed()}\n")
+            report("after the grant", ask_device())
+            EXIT_GRANTED
+        Err(e) =>
+            print("gpu-probe: refused the GPU: {e.describe()}\n")
+            report("after the refusal", ask_device())
+            EXIT_REFUSED
+
+# Submit GET_CAPSET_INFO for capset 0: the device's response type.
+fn ask_device() -> Result<u32, Errno>
+    var cmd: [WIRE_BYTES]u8 = [0; WIRE_BYTES]
+    var resp: [WIRE_BYTES]u8 = [0; WIRE_BYTES]
+    let ask: Gpu3dRequest = Gpu3dRequest.GetCapsetInfo { index: 0u32 }
+    let call: Gpu3dCall = Gpu3dCall.new(CtrlHeader.plain(), ask)
+    let bytes: Option<[u8]> = call.encode(@cmd)
+    match bytes
+        Some(wire) => gpu_submit(wire, @resp)?
+        None => return Err(Errno.Inval)
+    match header_code(@resp)
+        Some(code) => Ok(code)
+        None => Err(Errno.Io)
+
+fn report(when: StrView, submitted: Result<u32, Errno>)
+    match submitted
+        Ok(code) => print("gpu-probe: {when}, the device answered with response type {code}\n")
+        Err(e) => print("gpu-probe: {when}, submit refused: {e.name()}\n")

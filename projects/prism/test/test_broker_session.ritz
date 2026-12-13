@@ -6,8 +6,12 @@ import ritzlib.gvec { vec_new }
 import ritzlib.strview { StrView }
 
 import broker.registry { AppEntry, Registry, parse_registry }
-import broker.session { AfterExit, LaunchError, Session, SessionError }
-import test.support.broker_mock { MockIo }
+import broker.session {
+    AfterExit, GpuDenied, GpuGrantError, LaunchError, LaunchReply, Session,
+    SessionError,
+}
+import protocol.control { GpuAnswer, GpuRefusal }
+import test.support.broker_mock { MOCK_GPU_HANDLE_BASE, MockIo }
 
 const APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprism-wm | Window manager | /bin/prism-wm | | wm\nprismterm | Terminal | /bin/prismterm | | terminal\nprism-launcher | Launcher | /bin/prism-launcher | | launcher\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt | terminal\ndoom | DOOM | /bin/doom | .wad | fullscreen\n"
 # A registry with no window manager or launcher: the session is the terminal.
@@ -816,4 +820,128 @@ fn test_session_after_exit_rejects_an_unknown_child() -> i32
                     assert pid == 77, "names the pid"
                 _ =>
                     assert false, "UnknownChild"
+    0
+
+# ============================================================================
+# Asking for the GPU
+# ============================================================================
+
+# `cube` may have the GPU; `notes` may not.
+const GPU_APPS: StrView = "cube | Cube | /bin/cube | | toplevel | direct | gpu\nnotes | Notes | /bin/notes | | toplevel\n"
+
+[[test_helper]]
+fn gpu_session(io: MockIo) -> Session<MockIo>
+    match parse_registry(GPU_APPS)
+        Ok(r) => Session.new(io, r)
+        Err(_) =>
+            assert false, "the GPU registry fixture parses"
+            Session.new(io, app_registry())
+
+# What the session made of `pid`'s `gpu` request: the request checks, and
+# the session grants or refuses it.
+[[test_helper]]
+fn gpu_reply(s: @&Session<MockIo>, pid: i32) -> Result<u64, GpuDenied>
+    match s.check(pid, "gpu")
+        Ok(request) =>
+            assert request.is_gpu(), "a gpu request"
+        Err(_) =>
+            assert false, "a child with a control line may ask"
+    s.gpu_for(pid)
+
+# The pid `app` was launched at.
+[[test_helper]]
+fn launch_pid(s: @&Session<MockIo>, app: StrView) -> i32
+    match s.launch_app(app)
+        Ok(pid) => pid
+        Err(_) =>
+            assert false, "the app starts"
+            0
+
+[[test]]
+fn test_session_grants_the_gpu_to_an_app_that_lists_it() -> i32
+    var s: Session<MockIo> = gpu_session(MockIo.new())
+    let cube: i32 = launch_pid(@&s, "cube")
+    match gpu_reply(@&s, cube)
+        Ok(handle) =>
+            assert handle == MOCK_GPU_HANDLE_BASE + cube as u64, "the child's handle"
+        _ =>
+            assert false, "cube lists gpu"
+    assert s.io().gpu_grant_count() == 1, "one copy"
+    assert s.io().gpu_granted_at(0) == cube, "into the asking child"
+    0
+
+[[test]]
+fn test_session_refuses_the_gpu_to_an_app_that_does_not_list_it() -> i32
+    var s: Session<MockIo> = gpu_session(MockIo.new())
+    let notes: i32 = launch_pid(@&s, "notes")
+    match gpu_reply(@&s, notes)
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.NotPermitted, "NotPermitted"
+            match denied.answer()
+                Refused(why) =>
+                    assert why == GpuRefusal.NotPermitted, "the child is told why"
+                Granted(_) =>
+                    assert false, "a refusal answers Refused"
+        _ =>
+            assert false, "notes does not list gpu"
+    assert s.io().gpu_grant_count() == 0, "nothing was granted"
+    0
+
+[[test]]
+fn test_session_gpu_needs_a_control_line() -> i32
+    var s: Session<MockIo> = gpu_session(MockIo.new())
+    match s.check(42, "gpu")
+        Ok(_) =>
+            assert false, "pid 42 is no child"
+        Err(e) =>
+            match e
+                Unauthorized => pass
+                _ =>
+                    assert false, "Unauthorized"
+    assert s.io().gpu_grant_count() == 0, "nothing was granted"
+    0
+
+[[test]]
+fn test_session_names_why_a_permitted_grant_failed() -> i32
+    var none: MockIo = MockIo.new()
+    none.gpu_fails(GpuGrantError.NoGpu)
+    var s: Session<MockIo> = gpu_session(none)
+    let cube: i32 = launch_pid(@&s, "cube")
+    match gpu_reply(@&s, cube)
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.NoGpu, "NoGpu"
+        _ =>
+            assert false, "the session holds no GPU"
+    var kernel: MockIo = MockIo.new()
+    kernel.gpu_fails(GpuGrantError.Kernel(Errno.NoMem))
+    var t: Session<MockIo> = gpu_session(kernel)
+    let again: i32 = launch_pid(@&t, "cube")
+    match gpu_reply(@&t, again)
+        Err(denied) =>
+            assert denied.refusal() == GpuRefusal.GrantFailed, "GrantFailed"
+            match denied
+                Kernel(e) =>
+                    match e
+                        Errno.NoMem => pass
+                        _ =>
+                            assert false, "the kernel's errno is kept"
+                _ =>
+                    assert false, "Kernel"
+        _ =>
+            assert false, "the kernel refused"
+    0
+
+[[test]]
+fn test_session_gpu_is_no_launch() -> i32
+    var s: Session<MockIo> = gpu_session(MockIo.new())
+    let cube: i32 = launch_pid(@&s, "cube")
+    match s.submit(cube, "gpu")
+        Ok(_) =>
+            assert false, "gpu starts no program"
+        Err(e) =>
+            match e
+                NotALaunch => pass
+                _ =>
+                    assert false, "NotALaunch"
+    assert s.io().gpu_grant_count() == 0, "submit grants nothing: the caller answers gpu"
     0

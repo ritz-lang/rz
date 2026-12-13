@@ -6,21 +6,24 @@
 # with exactly the capabilities authd lib/seat.ritz lists as SESSION_SEED_*
 # and the account's view of the filesystem (projects/harland/docs/USERS.md,
 # "The session process"). Everything it starts runs in that job and
-# inherits that view, and the session's GPU when authd gave it one.
+# inherits that view. On the text console everything it starts inherits
+# the session's GPU too, when authd gave it one.
 #
 # On a display (--prism) it starts the session's programs from the app
 # registry and launches what they ask for on their session-control lines
 # (`broker.session`); each display connection comes from prism-session, on
 # the grant line authd made. A `lock` request it passes to prism-session on
 # that line, which locks the display until the account's password is typed
-# into the trusted prompt. On the text console (--console) it runs rzsh on
-# the console it inherited.
+# into the trusted prompt. There the GPU passes to no child at spawn: a
+# program asks for it on its control line (`gpu`), and gets a copy when the
+# registry lists `gpu` for its app. On the text console (--console) it runs
+# rzsh on the console it inherited.
 #
 # The login ends when the last of its programs exits: the session ends its
 # job, which takes whatever is still running in it, and itself last. authd
 # sees the session exit and tells the seat, which shows the greeter again.
 
-import ritzlib.cap { CapHandle, seeded_handle }
+import ritzlib.cap { CAP_TYPE_GPU, CapHandle, seed_of_type, seeded_handle }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.ipc { Message }
@@ -36,8 +39,8 @@ import lib.seat { SESSION_SEED_JOB, SESSION_SEED_SEAT_LINE }
 import broker.io { ControlMessage, ProcessIo }
 import broker.registry { Registry, load_registry }
 import broker.request { ControlRequest }
-import broker.session { AfterExit, LaunchError, Session }
-import protocol.control { MSG_CONTROL }
+import broker.session { AfterExit, GpuDenied, LaunchError, Session }
+import protocol.control { GpuAnswer, MSG_CONTROL }
 
 const APPS_PATH: StrView = "/etc/prism/apps.conf"
 const SHELL: StrView = "/bin/rzsh"
@@ -114,7 +117,10 @@ fn run_prism() -> i32
         Err(e) =>
             eprint("session: {e.describe().as_view()}\n")
             return EXIT_FAILED
-    let io: ProcessIo = ProcessIo.with_seat(seeded_handle(SESSION_SEED_SEAT_LINE))
+    var io: ProcessIo = ProcessIo.with_seat(seeded_handle(SESSION_SEED_SEAT_LINE))
+    match seed_of_type(CAP_TYPE_GPU)
+        Some(gpu) => io.set_gpu(gpu)
+        None => print("session: no GPU; a program that asks for it is refused\n")
     var session: Session<ProcessIo> = Session.new(io, registry)
     match session.start_session()
         Ok(n) => print("session: started {n} programs\n")
@@ -162,14 +168,19 @@ fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage)
     if request.is_lock()
         lock(session)
         return
+    if request.is_gpu()
+        give_gpu(session, pid)
+        return
     match session.launch(request)
-        Ok(reply) =>
-            match session.child(reply.pid)
-                Some(child) =>
-                    let app: StrView = child.app.as_view()
-                    print("session: launched {app}, pid {reply.pid}\n")
-                None => print("session: launched `{text}`, pid {reply.pid}\n")
+        Ok(reply) => report_launch(session, reply.pid, text)
         Err(e) => refused(pid, e)
+
+fn report_launch(session: @&Session<ProcessIo>, pid: i32, text: StrView)
+    match session.child(pid)
+        Some(child) =>
+            let app: StrView = child.app.as_view()
+            print("session: launched {app}, pid {pid}\n")
+        None => print("session: launched `{text}`, pid {pid}\n")
 
 # Ask prism-session to lock the display.
 fn lock(session: @&Session<ProcessIo>)
@@ -181,3 +192,26 @@ fn lock(session: @&Session<ProcessIo>)
 fn refused(pid: i32, e: LaunchError)
     let why: String = e.describe()
     print("session: control request from {pid} refused: {why.as_view()}\n")
+
+# Grant the child `pid` the GPU when its app may have it, and send it the
+# answer either way.
+fn give_gpu(session: @&Session<ProcessIo>, pid: i32)
+    match session.gpu_for(pid)
+        Ok(handle) =>
+            print("session: granted the GPU to pid {pid}\n")
+            answer_gpu(session, pid, GpuAnswer.Granted(handle))
+        Err(denied) =>
+            report_denied(pid, denied)
+            answer_gpu(session, pid, denied.answer())
+
+fn report_denied(pid: i32, denied: GpuDenied)
+    let why: StrView = denied.refusal().describe()
+    match denied
+        Kernel(e) => print("session: refused the GPU to pid {pid}: {why} ({e.name()})\n")
+        NotPermitted | NoGpu => print("session: refused the GPU to pid {pid}: {why}\n")
+
+# Send the child `pid` the answer to its `gpu` request.
+fn answer_gpu(session: @&Session<ProcessIo>, pid: i32, answer: GpuAnswer)
+    match session.io().answer_gpu(pid, answer)
+        Ok(_) => pass
+        Err(e) => print("session: pid {pid} missed its GPU answer: {e.name()}\n")
