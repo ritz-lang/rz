@@ -6,13 +6,15 @@
 #
 # The supervised service is /test/svc_probe, whose manifest grants the
 # filesystem and nothing else. It prints its job and its capabilities,
-# tries to make a channel, reach the resolver and start a program, and
-# prints each refusal; its first run then crashes. The checks:
+# tries to make a channel, reach the resolver, start a program and submit a
+# GPU command, and prints each refusal; its first run then crashes. The
+# checks:
 #
 #   - each run of the probe holds exactly the manifest's one capability
 #     (NAMESPACE, read/write/create/list plus the seed's GRANT), and both
 #     runs hold the same, each in a different job;
-#   - each run is refused all three things its manifest does not grant;
+#   - each run is refused all four things its manifest does not grant: a
+#     service holds no GPU, which only a user session inherits;
 #   - svcd saw the crash and restarted the probe after 250 ms;
 #   - a manifest asking for a device capability (IRQ) is refused, by name;
 #   - netd's manifest is listed as kernel-managed and not started.
@@ -148,7 +150,7 @@ else
     [ "$first_job" != "$second_job" ] || fail "the restart ran in the same job ($first_job)"
 fi
 
-for what in channel resolver spawn; do
+for what in channel resolver spawn gpu; do
     n=$(grep -ac "^\[svc_probe\] refused $what: EPERM" "$LOG")
     [ "$n" -ge 2 ] || fail "$what was refused EPERM in $n of the two runs"
 done
@@ -167,5 +169,5 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
 echo "PASS: the crashed probe came back after 250 ms in a new job with the same capabilities"
-echo "PASS: what the manifest does not grant (channel, resolver, spawn) was refused; an IRQ manifest was refused"
+echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was refused; an IRQ manifest was refused"
 exit 0

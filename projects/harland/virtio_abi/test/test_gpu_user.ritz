@@ -11,7 +11,8 @@ import ritzlib.option { Option }
 import virtio_abi.gpu_user {
     GPU_CMD_MAP_BLOB, GPU_HOST_CAP, GPU_ID_SLOTS, GPU_KERNEL_RESOURCE,
     GPU_KERNEL_RESOURCE_NEXT, GPU_MAP_BLOB_BYTES,
-    BlobMap, GpuIdTable, GpuReply, GpuUserCmd, GpuUserError,
+    GPU_TEARDOWN_BYTES,
+    BlobMap, GpuIdTable, GpuReply, GpuTeardown, GpuUserCmd, GpuUserError,
     blob_window, gpu_command_freeze, gpu_reply_ok, gpu_reply_read,
 }
 
@@ -367,9 +368,42 @@ fn test_map_keeps_the_offset_the_device_wrote() -> i32
             assert false, "mapped again"
     0
 
-[[test]]
-fn test_forget_drops_only_that_process() -> i32
+# The next teardown command `table.take(pid)` gives. Fails the calling
+# test when there is none.
+[[test_helper]]
+fn taken(table: @&GpuIdTable, pid: u32) -> GpuTeardown
+    match table.take(pid)
+        Some(step) => step
+        None =>
+            assert false, "the process left something on the device"
+            GpuTeardown.CtxDestroy(0)
+
+[[test_helper]]
+fn unmaps(step: GpuTeardown, want: u32) -> bool
+    match step
+        UnmapBlob(id) => id == want
+        _ => false
+
+[[test_helper]]
+fn unrefs(step: GpuTeardown, want: u32) -> bool
+    match step
+        Unref(id) => id == want
+        _ => false
+
+[[test_helper]]
+fn destroys(step: GpuTeardown, want: u32) -> bool
+    match step
+        CtxDestroy(id) => id == want
+        _ => false
+
+# Process 4's blob 8, mapped at 128, in context 3; process 5's blob 9,
+# mapped at 0.
+fn two_processes() -> GpuIdTable
     var table: GpuIdTable = GpuIdTable.new()
+    var ctx: [96]u8 = [0; 96]
+    put_op(@ctx, 0x0200)
+    put_ctx(@ctx, 3)
+    record(@&table, 4, @ctx, None)
     var ours: [56]u8 = [0; 56]
     put_blob(@ours, 8, 2, 0, 4096)
     record(@&table, 4, @ours, None)
@@ -384,14 +418,79 @@ fn test_forget_drops_only_that_process() -> i32
     put_op(@their_map, 0x0208)
     put_res(@their_map, 9)
     record(@&table, 5, @their_map, Some(0))
-    table.forget(4)
-    assert table.blob(4, 8).is_none(), "process 4 is gone"
+    table
+
+# A dead process's objects come back as the commands that destroy them on
+# the device: a mapped blob is unmapped, then unreferenced, and its context
+# is destroyed after its blobs. Then nothing is left, and its ids are free.
+[[test]]
+fn test_take_tears_down_blobs_then_contexts() -> i32
+    var table: GpuIdTable = two_processes()
+    assert unmaps(taken(@&table, 4), 8), "the mapping goes first"
+    assert table.blob(4, 8).is_none(), "the blob is no longer mapped"
+    assert unrefs(taken(@&table, 4), 8), "then the blob"
+    assert destroys(taken(@&table, 4), 3), "the context last"
+    assert table.take(4).is_none(), "nothing is left"
+    var again: [56]u8 = [0; 56]
+    put_blob(@again, 8, 2, 0, 4096)
+    record(@&table, 6, @again, None)
+    var ctx: [96]u8 = [0; 96]
+    put_op(@ctx, 0x0200)
+    put_ctx(@ctx, 3)
+    record(@&table, 6, @ctx, None)
+    0
+
+# Taking one process's objects leaves every other process's alone.
+[[test]]
+fn test_take_leaves_other_processes() -> i32
+    var table: GpuIdTable = two_processes()
+    var left: bool = true
+    while left
+        left = table.take(4).is_some()
     match table.blob(5, 9)
         Some(got) =>
             assert got.bytes == 8192, "process 5 keeps its blob"
         None =>
-            assert false, "process 5 still owns its blob"
-    record(@&table, 4, @ours, None)
+            assert false, "process 5 still owns its mapped blob"
+    assert table.take(7).is_none(), "a process that created nothing"
+    0
+
+# The bytes of each teardown command: the virtio-gpu opcode, no flags or
+# fence, ctx_id 0 for a resource command, and the id where virtio_gpu.h
+# puts it.
+[[test]]
+fn test_teardown_commands_encode_as_virtio_gpu() -> i32
+    var buf: [GPU_TEARDOWN_BYTES]u8 = [0xAA; GPU_TEARDOWN_BYTES]
+    match GpuTeardown.UnmapBlob(8).encode(@buf)
+        Some(cmd) =>
+            assert cmd.len() == 32, "virtio_gpu_resource_unmap_blob"
+            assert endian_read_u32_le(cmd, 0) == 0x0209, "RESOURCE_UNMAP_BLOB"
+            assert endian_read_u32_le(cmd, 16) == 0, "no context"
+            assert endian_read_u32_le(cmd, 24) == 8, "resource_id"
+            assert endian_read_u32_le(cmd, 28) == 0, "padding"
+        None =>
+            assert false, "an unmap fits"
+    buf = [0xAA; GPU_TEARDOWN_BYTES]
+    match GpuTeardown.Unref(9).encode(@buf)
+        Some(cmd) =>
+            assert cmd.len() == 32, "virtio_gpu_resource_unref"
+            assert endian_read_u32_le(cmd, 0) == 0x0102, "RESOURCE_UNREF"
+            assert endian_read_u64_le(cmd, 8) == 0, "no fence"
+            assert endian_read_u32_le(cmd, 24) == 9, "resource_id"
+        None =>
+            assert false, "an unref fits"
+    buf = [0xAA; GPU_TEARDOWN_BYTES]
+    match GpuTeardown.CtxDestroy(3).encode(@buf)
+        Some(cmd) =>
+            assert cmd.len() == 24, "the header alone"
+            assert endian_read_u32_le(cmd, 0) == 0x0201, "CTX_DESTROY"
+            assert endian_read_u32_le(cmd, 4) == 0, "no flags"
+            assert endian_read_u32_le(cmd, 16) == 3, "ctx_id"
+            assert endian_read_u32_le(cmd, 20) == 0, "ring_idx and padding"
+        None =>
+            assert false, "a destroy fits"
+    var short: [31]u8 = [0; 31]
+    assert GpuTeardown.Unref(9).encode(@short).is_none(), "a buffer too short for the command"
     0
 
 [[test]]

@@ -3686,7 +3686,10 @@ pub enum Errno
     Again           # EAGAIN 11
     NoMem           # ENOMEM 12
     Acces           # EACCES 13
+    Fault           # EFAULT 14
+    Busy            # EBUSY 16
     Exist           # EEXIST 17
+    NoDev           # ENODEV 19
     NotDir          # ENOTDIR 20
     IsDir           # EISDIR 21
     Inval           # EINVAL 22

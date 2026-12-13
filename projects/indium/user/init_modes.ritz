@@ -11,7 +11,7 @@ import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import ritzlib.boot_progress_sys { boot_progress_set }
 import ritzlib.cap {
     CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
-    CAP_RIGHT_SEND, CAP_RIGHT_RECV,
+    CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_DERIVE, CAP_RIGHT_INHERIT, CAP_RIGHT_SEED,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -33,10 +33,13 @@ import svc_restart { Restarts, Verdict, restarts_new }
 # (index 0, generation 1), DISPLAY the second (index 1, generation 2) and
 # INPUT the sixth (index 5, generation 6) (harland kernel cap/table.ritz,
 # and the boot-gate test test_cap_policy.ritz holds the same contract).
-# Spawn inherits none of POWER, DISPLAY, INPUT or GPU, so init seeds
-# DISPLAY and INPUT into the one process that maps the frame and reads
-# the keyboard, POWER into the console shell, and GPU into the one program
-# run_gets_gpu names.
+# Spawn inherits none of POWER, DISPLAY or INPUT, so init seeds DISPLAY
+# and INPUT into the one process that maps the frame and reads the
+# keyboard, and POWER into the console shell. Its own GPU is not inherited
+# either: init seeds a session's copy (SESSION_GPU_RIGHTS) into the first
+# process of each user session, which passes it to everything the session
+# starts, and a copy no child inherits into the one program run_gets_gpu
+# names.
 const INIT_POWER_HANDLE: u64 = (1 << 32) | 0
 pub const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
 pub const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
@@ -69,10 +72,51 @@ fn seed_display(cmd: @&Command) -> Result<(), Errno>
     let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
     cmd.seed_cap(@display)
 
-# Seed init's GPU handle into `cmd`'s child at the next seed index.
-fn seed_gpu(cmd: @&Command) -> Result<(), Errno>
-    let gpu: CapHandle = CapHandle.from_packed(INIT_GPU_HANDLE)
-    cmd.seed_cap(@gpu)
+# A session's GPU: submit commands, and pass that on to every process the
+# session starts. The seed drops SEED, which is what makes the kernel pass
+# it on (harland cap/table.ritz cap_inherit_session).
+const SESSION_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_SEED
+# authd's: a session's, with DERIVE and GRANT to narrow and seed a copy into
+# each session it starts. Holding GRANT, authd's own children would inherit
+# it; it starts nothing but sessions, each with exact capabilities.
+const AUTHD_GPU_RIGHTS: u32 = SESSION_GPU_RIGHTS | CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT
+# run=/bin/vulkan-samples's: submit commands, for that program alone.
+const RUN_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_SEED
+
+# A narrowed copy of init's GPU, held until the child it is seeded into has
+# started. Dropping it closes init's copy; the child's stays.
+struct LentGpu
+    handle: CapHandle
+
+impl LentGpu
+    # A copy holding `rights` of init's GPU.
+    fn narrowed(rights: u32) -> Result<LentGpu, Errno>
+        let handle: CapHandle = CapHandle.from_packed(INIT_GPU_HANDLE).narrow(rights)?
+        Ok(LentGpu { handle: handle })
+
+    # Seed this copy into `cmd`'s child at the next seed index.
+    fn seed_into(self: @LentGpu, cmd: @&Command) -> Result<(), Errno>
+        cmd.seed_cap(@self.handle)
+
+impl Drop for LentGpu
+    fn drop(self: @&LentGpu)
+        let _ = self.handle.close()
+
+# Seed a copy holding `rights` of init's GPU into `cmd`'s child and spawn
+# it. init's copy is closed once the child has started, or failed to.
+fn spawn_with_gpu(cmd: @&Command, rights: u32) -> Result<Child, Errno>
+    let gpu: LentGpu = LentGpu.narrowed(rights)?
+    gpu.seed_into(cmd)?
+    cmd.spawn()
+
+# Spawn `cmd` as the first process of a user session, holding the
+# session's GPU.
+fn spawn_session(cmd: @&Command) -> Result<Child, Errno>
+    spawn_with_gpu(cmd, SESSION_GPU_RIGHTS)
+
+# Spawn authd, holding the GPU it seeds each session with.
+pub fn spawn_authd_with_gpu(cmd: @&Command) -> Result<Child, Errno>
+    spawn_with_gpu(cmd, AUTHD_GPU_RIGHTS)
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -155,17 +199,18 @@ fn run_seeded(path: StrView, packed: u64) -> Result<i32, Errno>
     var child: Child = cmd.spawn()?
     child.wait()
 
-# Start the display server with the frame and the input device: init seeds
-# DISPLAY at index 0 and INPUT at index 1, the two capabilities the kernel
-# deliberately does not inherit. It is the one process besides init that
-# reads the keyboard, and no other child gets either handle.
+# Start the v1 session, the display server, with the frame and the input
+# device: init seeds DISPLAY at index 0 and INPUT at index 1, the two
+# capabilities the kernel deliberately does not inherit. It is the one
+# process besides init that reads the keyboard, and no other child gets
+# either handle. It is a user session too, so the session's GPU follows.
 fn start_display_server(path: StrView) -> Result<Child, Errno>
     let args: [1]StrView = [path]
     var cmd: Command = command(path, @args)
     seed_display(@&cmd)?
     let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
     cmd.seed_cap(@input)?
-    cmd.spawn()
+    spawn_session(@&cmd)
 
 # The boot's progress as init reports it: the services it will start, then
 # one step per service started, and the session ready after the last. A
@@ -203,14 +248,14 @@ pub fn start_resolvd()
 
 # Run rzsh on the console with init's POWER seeded at index 0: the person at
 # the console may restart the machine (rzsh's `reboot`). Its children do not
-# inherit it.
+# inherit it. rzsh is a user session, holding the session's GPU.
 fn run_console_shell() -> Result<i32, Errno>
     let path: StrView = "/bin/rzsh"
     let args: [1]StrView = [path]
     var cmd: Command = command(path, @args)
     let power: CapHandle = CapHandle.from_packed(INIT_POWER_HANDLE)
     cmd.seed_cap(@power)?
-    var child: Child = cmd.spawn()?
+    var child: Child = spawn_session(@&cmd)?
     child.wait()
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
@@ -398,19 +443,14 @@ fn argv_of(cmd: @RunCommand) -> Vec<StrView>
 # run=PATH [ARG...]: run the one program, print its status on the fixed line
 # `[init] run PATH exited N` a boot script reads, and return it, which powers
 # the machine off. DISPLAY is not seeded here: a framebuffer program is
-# started with run_with_display. The GPU capability is separate, and only
-# /bin/vulkan-samples is given it.
+# started with run_with_display. The GPU capability is separate: of the
+# programs run= starts, only /bin/vulkan-samples is given it, and its
+# children do not inherit it.
 pub fn run_mode(cmd: RunCommand) -> i32
     let argv: Vec<StrView> = argv_of(@cmd)
     print("[init] run {cmd.path}\n")
     var launched: Command = command(cmd.path, span_from_vec<StrView>(@argv))
-    if run_gets_gpu(cmd.path)
-        match seed_gpu(@&launched)
-            Ok(_) => pass
-            Err(e) =>
-                print("[init] run {cmd.path} did not start (errno {e.code()})\n")
-                return 1
-    match launched.spawn()
+    match spawn_run(@&launched, cmd.path)
         Ok(child) =>
             var running: Child = child
             match running.wait()
@@ -423,6 +463,12 @@ pub fn run_mode(cmd: RunCommand) -> i32
         Err(e) =>
             print("[init] run {cmd.path} did not start (errno {e.code()})\n")
             1
+
+# Spawn the program run= names, `path`, with the GPU when run_gets_gpu names it.
+fn spawn_run(launched: @&Command, path: StrView) -> Result<Child, Errno>
+    if run_gets_gpu(path)
+        return spawn_with_gpu(launched, RUN_GPU_RIGHTS)
+    launched.spawn()
 
 # mode=services: svcd, the service supervisor, in a `system` job under the
 # root (projects/harland/docs/SUPERVISOR.md section 3.1). svcd starts each

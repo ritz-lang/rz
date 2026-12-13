@@ -73,6 +73,15 @@ the tics it walked, each within 10%: the pane reports the release, so the
 walk has no repeat gap. Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`,
 `DOOM EXIT`, `DOOM PACE`, `DOOM FPS` and `PASS`.
 
+`--vulkan-sweep` runs the GPU scenario instead, on a machine with a Venus
+virtio-gpu (test_prism_boot.sh's vulkan stage): after the login,
+`vulkan-samples sweep` at the prompt runs the samples catalog through the
+GPU capability the session's shell inherits. It must open the Venus
+device, pass hello_triangle and reach its tally; a refused open or a
+capability the kernel denies is the failure. Samples the host's GPU cannot
+run fail on their own and are counted, not judged. Prints `VULKAN
+TERMINAL`, `VULKAN SWEEP` and `PASS`.
+
 `--panda SHM` runs the panda-window scenario instead, on a machine whose
 ivshmem window is the host file SHM: a fake renderer here answers each
 request /bin/panda publishes with a solid PANDA_RGB frame, acked the way
@@ -501,6 +510,17 @@ STEVEN_RUN = f"/tmp/weather/build/debug/weather {STEVEN_PLACE} {STEVEN_SERVICE}"
 STEVEN_WEATHER = f"{STEVEN_PLACE}: sunny +21C"
 # How long the app, run again, may take to print.
 STEVEN_RUN_TIMEOUT_S = 60.0
+# The --vulkan-sweep scenario: the samples catalog from the terminal. The
+# sweep prints `device NAME` once the device is open, `sample ID pass` or
+# `sample ID fail REASON` for each sample (a refused open is `sample sweep
+# fail ...`), then `N samples passed` or `N samples failed`.
+VULKAN_SWEEP = "vulkan-samples sweep"
+VULKAN_DEVICE = "device Virtio-GPU Venus"
+VULKAN_FIRST_SAMPLE = "sample hello_triangle pass"
+VULKAN_TALLY_RE = re.compile(r"^\d+ samples (passed|failed)$")
+VULKAN_REFUSED = ("sample sweep fail", "no GPU capability", "Operation not permitted")
+# How long the whole catalog may take on KVM.
+VULKAN_SWEEP_TIMEOUT_S = 600.0
 # The qcodes a typed command line needs beyond a-z and 0-9.
 QCODES = {
     " ": "spc", "/": "slash", "-": "minus", ".": "dot",
@@ -1440,6 +1460,26 @@ def ping_probed(lines: list[str]) -> bool:
     return any(PING_PROBE in line for line in lines)
 
 
+def sweep_verdict(seen: list[str]) -> tuple[bool, str] | None:
+    """How `vulkan-samples sweep` went, judged on every line the screen
+    showed while it ran: (False, the line) when the GPU was refused;
+    (True, the tally) once it has opened the Venus device, passed
+    hello_triangle and printed its tally; (False, why) for a tally without
+    those; None while it runs."""
+    for line in seen:
+        if any(word in line for word in VULKAN_REFUSED):
+            return (False, line)
+    tally = next((line for line in seen if VULKAN_TALLY_RE.match(line)), None)
+    if tally is None:
+        return None
+    device = next((line for line in seen if line.startswith(VULKAN_DEVICE)), None)
+    if device is None:
+        return (False, f"{tally}, and no `{VULKAN_DEVICE}` line")
+    if VULKAN_FIRST_SAMPLE not in seen:
+        return (False, f"{tally}, and no `{VULKAN_FIRST_SAMPLE}` line")
+    return (True, f"{device}: {tally}")
+
+
 def read_serial(path: str | Path) -> str:
     """The boot's serial log so far; empty before QEMU creates it."""
     try:
@@ -2020,6 +2060,8 @@ def _pci_devices(devices: list[dict]):
 
 # The kernel's line naming the guest frame a virtio-gpu presents.
 GUEST_FRAME = re.compile(r"Frame: 0x([0-9A-Fa-f]+), (\d+) bytes a row")
+# And the size of the scanout that frame fills.
+GUEST_SCANOUT = re.compile(r"Scanout 0: (\d+)x(\d+)")
 
 
 def serial_file(qemu_argv: list[str]) -> Path | None:
@@ -2141,6 +2183,46 @@ def guest_frame(serial_log: str) -> tuple[int, int] | None:
     the kernel logged it; None when it logged none."""
     m = GUEST_FRAME.search(serial_log)
     return None if m is None else (int(m.group(1), 16), int(m.group(2)))
+
+
+def guest_screen(serial_log: str) -> tuple[int, int, int, int] | None:
+    """(physical address, bytes a row, width, height) of the frame a
+    virtio-gpu kernel scans out, as it logged them; None before it has."""
+    frame = guest_frame(serial_log)
+    size = GUEST_SCANOUT.search(serial_log)
+    if frame is None or size is None:
+        return None
+    return (frame[0], frame[1], int(size.group(1)), int(size.group(2)))
+
+
+def xrgb_ppm(data: bytes, pitch: int, width: int, height: int) -> bytes:
+    """A binary PPM of `height` rows of `width` XRGB pixels, `pitch` bytes
+    apart in `data`."""
+    row_bytes = width * 4
+    xrgb = b"".join(data[y * pitch:y * pitch + row_bytes] for y in range(height))
+    rgb = bytearray(width * height * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = xrgb[2::4], xrgb[1::4], xrgb[0::4]
+    return b"P6\n%d %d\n255\n" % (width, height) + bytes(rgb)
+
+
+def guest_screendump(qmp, serial_log: Path | None, path: Path) -> bool:
+    """Write the screen to `path` as a PPM read out of guest memory: the
+    virtio-gpu's guest frame, which a GL display (egl-headless, the Venus
+    machine) shows as a texture and screendump cannot read (`no surface`).
+    False when the kernel has not named the frame yet or QEMU gave nothing."""
+    if serial_log is None or not serial_log.exists():
+        return False
+    screen = guest_screen(serial_log.read_text(errors="replace"))
+    if screen is None:
+        return False
+    base, pitch, width, height = screen
+    raw = path.with_suffix(".frame")
+    raw.unlink(missing_ok=True)
+    reply = qmp.call("pmemsave", val=base, size=pitch * height, filename=str(raw))
+    if "error" in reply or not raw.exists():
+        return False
+    path.write_bytes(xrgb_ppm(raw.read_bytes(), pitch, width, height))
+    return True
 
 
 def vga_lfb_address(qmp) -> int | None:
@@ -2425,6 +2507,7 @@ def watch(args: argparse.Namespace) -> int:
     ssh_at = 0.0
     probe_at = 0.0
     ping_name, ping_want = args.ping if args.ping is not None else ("", "")
+    vulkan_seen: list[str] = []
     lease_by = 0.0
     if args.ssh is not None:
         port, user = args.ssh
@@ -2520,9 +2603,10 @@ def watch(args: argparse.Namespace) -> int:
             shot.unlink(missing_ok=True)
             with timeline.dump():
                 reply = qmp.call("screendump", filename=str(shot))
-            if "error" in reply or not shot.exists():
-                time.sleep(0.2)
-                continue
+                if "error" in reply or not shot.exists():
+                    if not guest_screendump(qmp, serial_log, shot):
+                        time.sleep(0.2)
+                        continue
             width, height, rgb = fbcon_screen.read_ppm(shot.read_bytes())
             # A frame the same as the last one has stopped changing. The
             # session paints, and a virtio-gpu flushes, a frame in bands, so
@@ -2640,6 +2724,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.dash:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "dash-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.vulkan_sweep:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "vulkan-terminal"
                         time.sleep(0.1)
                         continue
                     if args.steven:
@@ -3486,6 +3575,41 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.1)
                 continue
+            if phase == "vulkan-terminal":
+                if terminal_ready(lines):
+                    save(shots, "vulkan-terminal", shot, text)
+                    print("VULKAN TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(VULKAN_SWEEP)))
+                    phase_at = time.monotonic()
+                    phase = "vulkan-sweep"
+                time.sleep(0.1)
+                continue
+            if phase == "vulkan-sweep":
+                # The catalog scrolls past faster than the screen is read
+                # whole, so the verdict is on every line seen.
+                vulkan_seen.extend(line for line in lines if line not in vulkan_seen)
+                verdict = sweep_verdict(vulkan_seen)
+                if verdict is not None:
+                    ok, line = verdict
+                    save(shots, "vulkan-sweep", shot, text)
+                    if not ok:
+                        why = f"`{VULKAN_SWEEP}` in the Prism terminal: {line}"
+                        break
+                    print(f"VULKAN SWEEP {line}")
+                    print(f"VULKAN SAMPLES {sum(1 for seen in vulkan_seen if seen.endswith(' pass'))} "
+                          f"seen passing")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - phase_at >= VULKAN_SWEEP_TIMEOUT_S:
+                    save(shots, "vulkan-sweep", shot, text)
+                    shown = " | ".join(line for line in lines[-4:] if line.strip())
+                    why = (f"`{VULKAN_SWEEP}` did not finish within {VULKAN_SWEEP_TIMEOUT_S:.0f} s; "
+                           f"the screen ends {shown}")
+                    break
+                time.sleep(0.5)
+                continue
             if phase == "steven-terminal":
                 if terminal_ready(lines):
                     save(shots, "steven-terminal", shot, text)
@@ -3993,6 +4117,12 @@ def main(argv: list[str]) -> int:
         help="with --dash: run HOST_RPERF -s on the host, start the guest's "
              "rperf sending to it before dash, and require rperf's NET cell "
              "above 0.00 (opt-in: see DASH_NET_SECONDS)",
+    )
+    w.add_argument(
+        "--vulkan-sweep",
+        action="store_true",
+        help="the GPU scenario: `vulkan-samples sweep` in the terminal, on a "
+             "Venus virtio-gpu, must pass every sample",
     )
     w.add_argument(
         "--steven",

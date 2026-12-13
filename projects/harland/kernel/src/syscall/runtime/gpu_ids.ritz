@@ -1,23 +1,25 @@
 # The context and resource ids user processes have created.
 #
 # GpuSubmit admits a command against this table before it is posted, and
-# records the id only after the device accepts it. Process exit drops that
-# process's ids. The device is not told: its objects stay until the next
-# boot, so a second run in one boot may see a device error for an id the
-# table has already forgotten.
+# records the id only after the device accepts it. When a process exits,
+# its ids leave the table one teardown command at a time, each posted to
+# the device, so the next process can reuse them.
 
+import klog { klog, klog_dec, klog_hex }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_unlock }
 import syscall.errno { Errno }
 import virtio_abi.gpu_user {
-    BlobMap, GpuBlob, GpuIdTable, GpuReply, GpuUserCmd, GpuUserError,
+    GPU_TEARDOWN_BYTES,
+    BlobMap, GpuBlob, GpuIdTable, GpuReply, GpuTeardown, GpuUserCmd, GpuUserError,
     blob_window, gpu_reply_ok,
 }
 
 var g_ids: GpuIdTable
 
 # The id table is not one CPU's. A syscall on any CPU admits and records,
-# and process exit forgets. irqsave stays off: the holder does not sleep,
+# and process exit takes. irqsave stays off: the holder does not sleep,
 # and a hosted test cannot clear IF.
 var g_ids_lock: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: false, _pad: [0, 0, 0, 0, 0, 0, 0]
@@ -81,8 +83,41 @@ fn pages_locked(pid: u32, id: u32, window: u64) -> Result<BlobMap, Errno>
         Some(pages) => Ok(pages)
         None => Err(Errno.Inval)
 
-# Forget every id `pid` owns.
-pub fn gpu_process_end(pid: u32)
+# Where a teardown command goes: the virtio-gpu device, or a fake in a
+# test. Ok is what the device answered; Err when the command was not
+# posted.
+pub trait GpuDevice
+    fn submit(self: @&Self, cmd: [u8]) -> Result<GpuReply, Errno>
+
+# Destroy every object `pid` created on `dev`: its blobs unmapped and
+# unreferenced, then its contexts. Each id leaves the table before its
+# command is posted, with the table unlocked (the driver may wait for the
+# device), so a command the device refuses is logged and the rest still go.
+pub fn gpu_ids_teardown<D: GpuDevice>(dev: @&D, pid: u32)
+    var left: bool = true
+    while left
+        match take_locked(pid)
+            Some(step) => post_teardown(dev, step)
+            None => left = false
+
+fn take_locked(pid: u32) -> Option<GpuTeardown>
     let guard: SpinGuard = spin_lock(@g_ids_lock)
-    g_ids.forget(pid)
+    let step: Option<GpuTeardown> = g_ids.take(pid)
     spin_unlock(@g_ids_lock, guard)
+    step
+
+fn post_teardown<D: GpuDevice>(dev: @&D, step: GpuTeardown)
+    var buf: [GPU_TEARDOWN_BYTES]u8 = [0; GPU_TEARDOWN_BYTES]
+    let cmd: [u8] = match step.encode(@buf)
+        Some(bytes) => bytes
+        None => unreachable("a teardown command fits GPU_TEARDOWN_BYTES")
+    match dev.submit(cmd)
+        Ok(reply) =>
+            if not gpu_reply_ok(reply.code)
+                klog("[virtio-gpu] teardown refused: 0x")
+                klog_hex(reply.code as u64)
+                klog("\n")
+        Err(e) =>
+            klog("[virtio-gpu] teardown not posted: errno ")
+            klog_dec(e as i64)
+            klog("\n")

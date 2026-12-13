@@ -2,12 +2,15 @@
 # is recorded, and which blob a process may map. The bytes are the
 # virtio opcodes. The table is the one the syscall uses.
 
-import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import klog { klog_serial }
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le, endian_write_u64_le }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import syscall.errno { Errno }
 import virtio_abi.gpu_user { GpuReply, GpuUserCmd, GpuUserError }
 import syscall.runtime.gpu_ids {
-    gpu_fault, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish, gpu_process_end,
+    GpuDevice, gpu_fault, gpu_ids_admit, gpu_ids_blob_pages, gpu_ids_finish,
+    gpu_ids_teardown,
 }
 
 fn put_op(buf: [u8], code: u32)
@@ -37,6 +40,49 @@ fn ok_reply(code: u32) -> GpuReply
 fn map_reply(offset: u64) -> GpuReply
     GpuReply { code: 0x1106, offset: Some(offset) }
 
+const OP_CTX_DESTROY: u32 = 0x0201
+const OP_UNREF: u32 = 0x0102
+const OP_UNMAP_BLOB: u32 = 0x0209
+const HDR_BYTES: i64 = 24
+
+# How the fake device answers the first command it is sent. Every later
+# one is accepted.
+enum FirstAnswer
+    Accept
+    Refuse                      # the device answers an error code
+    Lost                        # the command is not posted
+
+# A device that remembers the opcode and id of each command, up to eight.
+struct FakeGpu
+    first: FirstAnswer
+    ops: [8]u32
+    ids: [8]u32
+    count: i64
+
+impl GpuDevice for FakeGpu
+    fn submit(self: @&FakeGpu, cmd: [u8]) -> Result<GpuReply, Errno>
+        let first: bool = self.count == 0
+        if self.count < 8
+            self.ops[self.count] = endian_read_u32_le(cmd, 0)
+            # A context command is the header alone, with ctx_id at 16.
+            let at: i64 = if cmd.len() == HDR_BYTES then 16 else 24
+            self.ids[self.count] = endian_read_u32_le(cmd, at)
+        self.count += 1
+        if first
+            match self.first
+                Accept => pass
+                Refuse => return Ok(ok_reply(0x1200))
+                Lost => return Err(Errno.Io)
+        Ok(ok_reply(0x1100))
+
+fn fake_gpu(first: FirstAnswer) -> FakeGpu
+    FakeGpu { first: first, ops: [0; 8], ids: [0; 8], count: 0 }
+
+# Drop every id `pid` owns, as process exit does.
+fn clear(pid: u32)
+    var dev: FakeGpu = fake_gpu(FirstAnswer.Accept)
+    gpu_ids_teardown(@&dev, pid)
+
 # `bytes` as the command the syscall would admit. Fails the calling test
 # when it is refused.
 [[test_helper]]
@@ -56,7 +102,66 @@ fn test_a_scanout_command_is_perm() -> i32
             assert false, "set scanout is not a user command"
         Err(e) =>
             assert e == Errno.Perm, "a scanout command"
-    gpu_process_end(11)
+    clear(11)
+    0
+
+[[test_helper]]
+fn accept(pid: u32, bytes: [u8], reply: GpuReply)
+    let cmd: GpuUserCmd = admitted(pid, bytes)
+    match gpu_ids_finish(pid, cmd, reply)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the device accepted it"
+
+# A process with context 5 and blob 10, mapped.
+[[test_helper]]
+fn give_objects(pid: u32)
+    var ctx: [96]u8 = [0; 96]
+    put_ctx(@ctx, 5)
+    accept(pid, @ctx, ok_reply(0x1100))
+    var blob: [56]u8 = [0; 56]
+    put_blob(@blob, 10, 4096)
+    accept(pid, @blob, ok_reply(0x1100))
+    var map_cmd: [40]u8 = [0; 40]
+    put_map(@map_cmd, 10)
+    accept(pid, @map_cmd, map_reply(0x2000))
+
+# Exit unmaps a process's blob, unreferences it, then destroys its
+# context, and its ids are free for the next process.
+[[test]]
+fn test_exit_destroys_the_mapping_then_the_blob_then_the_context() -> i32
+    give_objects(18)
+    var dev: FakeGpu = fake_gpu(FirstAnswer.Accept)
+    gpu_ids_teardown(@&dev, 18)
+    assert dev.count == 3, "three commands"
+    assert dev.ops[0] == OP_UNMAP_BLOB, "the mapping first"
+    assert dev.ids[0] == 10, "of blob 10"
+    assert dev.ops[1] == OP_UNREF, "then the blob"
+    assert dev.ids[1] == 10, "blob 10"
+    assert dev.ops[2] == OP_CTX_DESTROY, "the context last"
+    assert dev.ids[2] == 5, "context 5"
+    gpu_ids_teardown(@&dev, 18)
+    assert dev.count == 3, "nothing is left to destroy"
+    give_objects(19)
+    clear(19)
+    0
+
+# A command the device refuses, or that is never posted, does not keep
+# the rest of the process's objects alive.
+[[test]]
+fn test_a_failed_teardown_command_does_not_stop_the_rest() -> i32
+    # A hosted test has no COM1: the failure's log line goes to the ring.
+    klog_serial(false)
+    give_objects(20)
+    var refusing: FakeGpu = fake_gpu(FirstAnswer.Refuse)
+    gpu_ids_teardown(@&refusing, 20)
+    assert refusing.count == 3, "every command after a refusal"
+    give_objects(21)
+    var losing: FakeGpu = fake_gpu(FirstAnswer.Lost)
+    gpu_ids_teardown(@&losing, 21)
+    assert losing.count == 3, "every command after one not posted"
+    give_objects(22)
+    clear(22)
     0
 
 [[test]]
@@ -105,7 +210,7 @@ fn test_a_blob_is_mapped_only_after_the_device_accepts_the_map() -> i32
             assert false, "another process does not own the blob"
         Err(e) =>
             assert e == Errno.Perm, "not the owner"
-    gpu_process_end(11)
+    clear(11)
     match gpu_ids_blob_pages(11, 9, 8192)
         Ok(_) =>
             assert false, "exit drops the blob"
@@ -128,7 +233,7 @@ fn test_a_device_error_does_not_record_the_context() -> i32
             assert id == 4, "the same context can be created"
         _ =>
             assert false, "the command is a context create"
-    gpu_process_end(13)
+    clear(13)
     0
 
 [[test]]
@@ -153,7 +258,7 @@ fn test_a_map_without_an_offset_stays_unmapped() -> i32
             assert false, "the blob stays unmapped"
         Err(e) =>
             assert e == Errno.Perm, "still unmapped"
-    gpu_process_end(16)
+    clear(16)
     0
 
 [[test]]
@@ -177,7 +282,7 @@ fn test_a_blob_past_the_window_is_inval() -> i32
             assert false, "the blob does not fit this window"
         Err(e) =>
             assert e == Errno.Inval, "past the window"
-    gpu_process_end(17)
+    clear(17)
     0
 
 [[test]]

@@ -130,7 +130,12 @@
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
 #                        home-rebuild (rebuilding prism-image
-#                        must not touch PRISM_STORAGE).
+#                        must not touch PRISM_STORAGE). Not in the
+#                        default list: vulkan (`vulkan-samples sweep` from
+#                        the terminal on a Venus virtio-gpu), which needs
+#                        a host like bangerang (VENUS_RENDER_NODE).
+#        VENUS_RENDER_NODE=F the vulkan stage's host render node (default
+#                        /dev/dri/renderD128; projects/prism/docs/GPU.md)
 #        ACCEL=kvm|tcg   the accelerator (default: KVM where QEMU can start
 #                        under it, else TCG; harland's tools/accel.sh). A
 #                        login key's budget is 100 ms on KVM, 250 ms on TCG
@@ -180,14 +185,24 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
 ALL_STAGES="session serial ps2 virtio-gpu resize vkcube doom dash panda steven split prismd home home-rebuild"
+# Stages a host must be able to run, so PRISM_STAGES names them: a Venus
+# virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
+HOST_STAGES="vulkan"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 for stage in $stages; do
-    case " $ALL_STAGES " in
+    case " $ALL_STAGES $HOST_STAGES " in
         *" $stage "*) ;;
-        *) echo "FAIL: PRISM_STAGES names an unknown stage '$stage' (stages: $ALL_STAGES)" >&2
+        *) echo "FAIL: PRISM_STAGES names an unknown stage '$stage' (stages: $ALL_STAGES $HOST_STAGES)" >&2
            exit 1 ;;
     esac
 done
+case " $stages " in
+    *" vulkan "*)
+        VENUS_RENDER_NODE="${VENUS_RENDER_NODE:-/dev/dri/renderD128}"
+        [ -r "$VENUS_RENDER_NODE" ] && [ -w "$VENUS_RENDER_NODE" ] \
+            || setup_error "the vulkan stage needs the render node $VENUS_RENDER_NODE (VENUS_RENDER_NODE)"
+        [ -w /dev/udmabuf ] || setup_error "the vulkan stage needs /dev/udmabuf" ;;
+esac
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 . "$PROJECTS_DIR/harland/tools/accel.sh"
@@ -231,7 +246,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial virtio-gpu resize vkcube doom dash panda steven m1 home-write home-read; do
+        for b in no-serial ps2 serial virtio-gpu resize vkcube doom dash panda steven vulkan m1 home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -377,6 +392,30 @@ for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
     qemu_vgpu+=("${qemu_machine[$i]}")
 done
 
+# The vulkan boot: its own ESP, whose image adds the samples' SPIR-V where
+# /bin/vulkan-samples reads it, on a machine whose display is a Venus
+# virtio-gpu (projects/prism/docs/GPU.md, "The gate"). Guest RAM is a shared
+# memfd, so QEMU can hand guest blobs to the host as dma-bufs.
+VULKAN_ESP="$WORK/vulkan-esp"
+VENUS_HOSTMEM_MIB=1024
+qemu_venus=()
+for ((i = 0; i < ${#qemu_machine[@]}; i++)); do
+    if [ "${qemu_machine[$i]}" = "-device" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" ]; then
+        qemu_venus+=(-vga none -device "virtio-gpu-gl-pci,edid=on,xres=$VGPU_WIDTH,yres=$VGPU_HEIGHT,blob=on,hostmem=${VENUS_HOSTMEM_MIB}M,venus=on")
+        i=$((i + 1))
+        continue
+    fi
+    if [ "${qemu_machine[$i]}" = "-drive" ] \
+            && [ "${qemu_machine[$((i + 1))]:-}" = "format=raw,file=fat:rw:$WORK/esp" ]; then
+        qemu_venus+=(-drive "format=raw,file=fat:rw:$VULKAN_ESP")
+        i=$((i + 1))
+        continue
+    fi
+    qemu_venus+=("${qemu_machine[$i]}")
+done
+qemu_venus+=(-object "memory-backend-memfd,id=mem,size=2G,share=on" -machine "memory-backend=mem")
+
 # The same machine with a second virtio-blk-pci disk for /home, the
 # Makefile's PRISM_QEMU shape. The boot volume moves off the
 # plain `-drive format=raw,file=fat:rw:$WORK/esp` every other phase uses
@@ -491,6 +530,13 @@ boot() {
         machine=("${qemu_panda[@]}")
     fi
     local timeout="$TIMEOUT"
+    local display=(-display none)
+    if [ "$scenario" = "vulkan" ]; then
+        vk=(--vulkan-sweep)
+        machine=("${qemu_venus[@]}")
+        display=(-display "egl-headless,rendernode=$VENUS_RENDER_NODE")
+        timeout=$((TIMEOUT + VULKAN_SWEEP_S))
+    fi
     if [ "$scenario" = "steven" ]; then
         vk=(--steven --steven-session-s "$STEVEN_SESSION_S")
         machine=("${qemu_steven[@]}")
@@ -500,7 +546,7 @@ boot() {
     printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" -display none
+        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" "${display[@]}"
 }
 
 # One boot of the /home-persistence machine (qemu_home): `write` logs in and
@@ -1079,6 +1125,37 @@ stage_steven() {
     done
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a scripted steven session in the Prism terminal made, built (after a failed build and an edit) and ran the weather app with the guest's toolchain, and the app printed the weather"
+}
+
+# vulkan-samples from the terminal: the session's shell inherits the GPU
+# capability init seeds into the session, so `vulkan-samples sweep` typed
+# in the Prism terminal opens the Venus device, passes hello_triangle and
+# runs the catalog to its tally. The screen is read out of guest memory:
+# a GL display's screendump has no surface (prism_session.py).
+VULKAN_SWEEP_S=600
+stage_vulkan() {
+    local rc=0 out marker
+    [ -f "$INITRAMFS_BIN/vulkan-samples.elf" ] || { echo "FAIL: not built: $INITRAMFS_BIN/vulkan-samples.elf" >&2; return 1; }
+    mkdir -p "$VULKAN_ESP/EFI/BOOT" "$VULKAN_ESP/harland"
+    pack_initramfs "$VULKAN_ESP/harland/initramfs.tar" \
+            --dir "$PROJECTS_DIR/vulkan-samples/shaders:/src/rz/projects/vulkan-samples/shaders" \
+        || { echo "FAIL: mkinitramfs failed for the vulkan image" >&2; return 1; }
+    cp "$LOADER_EFI" "$VULKAN_ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$KERNEL_ELF" "$VULKAN_ESP/harland/kernel.elf"
+    printf '%s\n' "$PRISM_CMDLINE" > "$VULKAN_ESP/harland/cmdline"
+    out="$(boot vulkan "file:$WORK/vulkan/serial.log" vulkan)" || rc=1
+    printf '%s\n' "$out"
+    for marker in "VULKAN TERMINAL" "VULKAN SWEEP"; do
+        if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+            echo "FAIL: the vulkan boot did not report '$marker' (AGAST #6352)" >&2
+            rc=1
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
+        grep -aE "virtio-gpu|\[gpu\]|Scanout 0|venus" "$WORK/vulkan/serial.log" 2>/dev/null | tail -n 20 | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    echo "PASS: vulkan-samples sweep in the Prism terminal ran the catalog through the session's GPU: $(printf '%s\n' "$out" | grep -F 'VULKAN SWEEP' | head -n 1)"
 }
 
 stage_split() {

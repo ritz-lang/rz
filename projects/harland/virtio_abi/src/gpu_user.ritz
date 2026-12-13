@@ -7,7 +7,7 @@
 # then reads and writes. This module does not touch the device. The caller
 # owns the id table and records an id only after the device accepts it.
 
-import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
@@ -53,6 +53,12 @@ const CTX_CREATE_BYTES: i64 = 96
 const CTX_RES_BYTES: i64 = 32
 const SUBMIT_HEAD: i64 = 32
 const UNMAP_BYTES: i64 = 32
+const UNREF_BYTES: i64 = 32
+
+# Where virtio_gpu.h puts the ids: ctx_id in the header, resource_id
+# right after it.
+const CTX_AT: i64 = 16
+const RESOURCE_AT: i64 = 24
 
 const BLOB_MEM_HOST3D: u32 = 2
 const RESP_OK_LO: u32 = 0x1100
@@ -94,6 +100,41 @@ pub enum GpuUserCmd
     MapBlob(u32)
     UnmapBlob(u32)
     AssignUuid(u32)
+
+# The longest teardown command: a virtio_gpu_resource_unref or
+# virtio_gpu_resource_unmap_blob, header and resource id.
+pub const GPU_TEARDOWN_BYTES: i64 = 32
+
+# One command the kernel sends for a process that has exited, destroying
+# an object the process created on the device.
+pub enum GpuTeardown
+    UnmapBlob(u32)              # RESOURCE_UNMAP_BLOB of this resource
+    Unref(u32)                  # RESOURCE_UNREF of this resource
+    CtxDestroy(u32)             # CTX_DESTROY of this context
+
+impl GpuTeardown
+    # The command's bytes, written at the start of `buf`, and that part of
+    # `buf`. No flags or fence. None when `buf` is too short for it.
+    pub fn encode(self: @GpuTeardown, buf: [u8]) -> Option<[u8]>
+        let n: i64 = match *self
+            UnmapBlob(_) => UNMAP_BYTES
+            Unref(_) => UNREF_BYTES
+            CtxDestroy(_) => HDR_BYTES
+        if buf.len() < n
+            return None
+        let out: [u8] = buf.slice(0, n)
+        out.zero()
+        match *self
+            UnmapBlob(id) =>
+                endian_write_u32_le(out, 0, OP_UNMAP_BLOB)
+                endian_write_u32_le(out, RESOURCE_AT, id)
+            Unref(id) =>
+                endian_write_u32_le(out, 0, OP_UNREF)
+                endian_write_u32_le(out, RESOURCE_AT, id)
+            CtxDestroy(id) =>
+                endian_write_u32_le(out, 0, OP_CTX_DESTROY)
+                endian_write_u32_le(out, CTX_AT, id)
+        Some(out)
 
 # A host blob this process created and mapped. `offset` is into the
 # device's host window. `bytes` is the size the process declared.
@@ -198,14 +239,40 @@ impl GpuIdTable
                     None
             None => None
 
-    # Forget every id `pid` owns. The device is not told.
-    pub fn forget(self: @&GpuIdTable, pid: u32)
+    # The next command that destroys one of `pid`'s objects on the device,
+    # dropped from the table as it is returned. Mapped blobs are unmapped
+    # first, then every blob is unreferenced, then the contexts are
+    # destroyed, so no context goes while a blob it holds is live. None
+    # when `pid` has nothing left. A process's GPU objects die with it:
+    # call this until None when it exits.
+    pub fn take(self: @&GpuIdTable, pid: u32) -> Option<GpuTeardown>
+        match self.first_of(pid, KIND_RESOURCE, true)
+            Some(at) =>
+                self.slots[at].mapped = false
+                return Some(GpuTeardown.UnmapBlob(self.slots[at].id))
+            None => pass
+        match self.first_of(pid, KIND_RESOURCE, false)
+            Some(at) =>
+                self.slots[at].live = false
+                return Some(GpuTeardown.Unref(self.slots[at].id))
+            None => pass
+        match self.first_of(pid, KIND_CONTEXT, false)
+            Some(at) =>
+                self.slots[at].live = false
+                Some(GpuTeardown.CtxDestroy(self.slots[at].id))
+            None => None
+
+    # The first live `kind` slot of `pid`; a mapped one only when
+    # `mapped_only`.
+    fn first_of(self: @GpuIdTable, pid: u32, kind: u8, mapped_only: bool) -> Option<i64>
         var i: i64 = 0
         while i < GPU_ID_SLOTS
-            if self.slots[i].live and self.slots[i].pid == pid
-                self.slots[i].live = false
-                self.slots[i].mapped = false
+            let slot: GpuSlot = self.slots[i]
+            let wanted: bool = slot.mapped or not mapped_only
+            if slot.live and slot.pid == pid and slot.kind == kind and wanted
+                return Some(i)
             i += 1
+        None
 
     fn admit_context(self: @GpuIdTable, bytes: [u8]) -> Result<GpuUserCmd, GpuUserError>
         exact(bytes, CTX_CREATE_BYTES)?
@@ -438,7 +505,7 @@ fn bare(bytes: [u8], n: i64, cmd: GpuUserCmd) -> Result<GpuUserCmd, GpuUserError
     Ok(cmd)
 
 fn ctx_of(bytes: [u8]) -> u32
-    endian_read_u32_le(bytes, 16)
+    endian_read_u32_le(bytes, CTX_AT)
 
 fn resource_of(bytes: [u8]) -> u32
-    endian_read_u32_le(bytes, 24)
+    endian_read_u32_le(bytes, RESOURCE_AT)

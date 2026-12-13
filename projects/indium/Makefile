@@ -195,7 +195,26 @@ RDB_FIFOS = $(if $(RDB_PIPE),for f in $(RDB_PIPE).in $(RDB_PIPE).out; do [ -p "$
 # Raise it, for a larger host display, with GOP_WIDTH=1920 GOP_HEIGHT=1080.
 GOP_WIDTH ?= 1600
 GOP_HEIGHT ?= 900
-PRISM_VIDEO = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
+PRISM_RAM = 2G
+
+# The guest's GPU. GPU=vga (the default) is the linear framebuffer above.
+# GPU=venus is the Venus virtio-gpu test_prism_boot.sh's vulkan stage boots
+# (projects/prism/docs/GPU.md), the one `vulkan-samples` needs: without a
+# virtio-gpu every submit is the kernel's ENODEV. It needs guest RAM on a
+# shared memfd, so QEMU can hand guest blobs to the host as dma-bufs, and a
+# GL display; QEMU_DISPLAY overrides the window.
+GPU ?= vga
+VENUS_WIDTH = 1920
+VENUS_HEIGHT = 1080
+VENUS_HOSTMEM = 1024M
+PRISM_VIDEO_vga = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
+PRISM_VIDEO_venus = -vga none \
+	-device virtio-gpu-gl-pci,edid=on,xres=$(VENUS_WIDTH),yres=$(VENUS_HEIGHT),blob=on,hostmem=$(VENUS_HOSTMEM),venus=on \
+	-object memory-backend-memfd,id=mem,size=$(PRISM_RAM),share=on -machine memory-backend=mem
+PRISM_DISPLAY_vga =
+PRISM_DISPLAY_venus = -display gtk,gl=on
+PRISM_VIDEO = $(or $(PRISM_VIDEO_$(GPU)),$(error GPU=$(GPU): use GPU=vga or GPU=venus))
+PRISM_DISPLAY = $(or $(QEMU_DISPLAY),$(PRISM_DISPLAY_$(GPU)))
 
 # The keyboard Prism reads key events from, and the one the gate's Prism boot
 # (tools/test_prism_boot.sh) types its login into. Without it QEMU gives the
@@ -637,7 +656,7 @@ rdb-smoke: shell-image
 # Harland uses the second VirtIO block device for Goliath, same as
 # SHELL_QEMU: the boot disk attaches first, so prism's persistent /home
 # (PRISM_STORAGE) only needs this one other disk.
-PRISM_QEMU = $(QEMU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+PRISM_QEMU = $(QEMU) -smp 4 -m $(PRISM_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO) -device $(PRISM_KEYBOARD) -device $(PRISM_TABLET) \
 	-object memory-backend-file,id=panda-mb,size=64M,mem-path=$(PANDA_SHM),share=on \
 	-device ivshmem-plain,memdev=panda-mb \
@@ -659,7 +678,7 @@ prism: prism-image $(PRISM_STORAGE)
 	cc -O2 -o $(PANDA_RENDER) ../panic-panda/tools/vkrender.c -lvulkan
 	$(PANDA_RENDER) daemon $(PANDA_SHM) $(PANDA_ASSETS) > $(abspath $(BUILD_DIR)/panda-daemon.log) 2>&1 & pid=$$!; \
 	bash ./tools/prism_qemu.sh $(word 2,$(QEMU_CPU)) \
-		$(PRISM_QEMU) $(call audiodev,$(AUDIO_BACKEND)) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot ; \
+		$(PRISM_QEMU) $(call audiodev,$(AUDIO_BACKEND)) -serial $(PRISM_SERIAL) $(PRISM_DISPLAY) -no-reboot ; \
 	ec=$$?; kill $$pid 2>/dev/null; wait $$pid 2>/dev/null; exit $$ec
 
 # Wipe prism's persistent /home on purpose: the only other way is deleting
@@ -778,7 +797,7 @@ help:
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
-	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO)"
+	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window"
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"

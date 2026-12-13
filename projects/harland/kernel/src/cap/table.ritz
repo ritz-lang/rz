@@ -15,6 +15,7 @@
 # is the BSP's own, and it is busy waiting.
 
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import klog { klog, klog_dec }
 import mm.heap { kalloc }
 import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_is_anonymous }
@@ -34,7 +35,7 @@ import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
     CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_RIGHT_ALL, CAP_RIGHT_CREATE, CAP_RIGHT_GRANT,
-    CAP_RIGHT_SEED,
+    CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_READ, CAP_RIGHT_SPAWN, cap_entry_init, cap_handle_init,
     cap_handle_invalid, cap_handle_pack, cap_handle_unpack,
     cap_type_is_device, cap_type_is_kernel_granted,
@@ -696,18 +697,43 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
         i = i + 1
     return 0
 
+# Why a child could not take what it inherits.
+pub enum InheritError
+    NoTable                     # the parent or the child has no table
+    TableFull                   # no entry was free in the child's table
+
+# True when an entry holding `rights` passes to a child without being
+# given: it carries INHERIT and not SEED. A holder that can seed it hands it
+# on by seeding.
+fn inherits_in_session(rights: u32) -> bool
+    (rights & CAP_RIGHT_INHERIT) != 0 and (rights & CAP_RIGHT_SEED) == 0
+
+# Copy the parent's session GPU (inherits_in_session) to `to`, with the
+# source entry's rights.
+fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritError>
+    for i in 0..CAP_ENTRIES
+        let entry: *CapEntry = @from.entries[i as i32]
+        if entry.cap_type == CAP_TYPE_GPU and inherits_in_session(entry.rights)
+            let added: CapHandle = cap_table_insert(to, CAP_TYPE_GPU, entry.rights, entry.object_id)
+            if added.index == 0xFFFFFFFF
+                return Err(InheritError.TableFull)
+    Ok(())
+
 # Give a new child the capabilities its parent passes on implicitly: CHANNEL
 # (IPC), NAMESPACE (the filesystem), RESOLVER (name lookups through
 # resolvd, with the parent's profile) and HYPERVISOR (make a VM). Rights
 # are copied, never widened.
-# POWER, DISPLAY, INPUT and GPU are never inherited. A child gets display
-# or GPU access only when the spawn names that handle in its SpawnCaps
-# list (cap_seed). The input device belongs to one display server, which
-# init grants it to explicitly, and the GPU belongs to the one program
-# init names. NAMESPACE and RESOLVER stay ambient until a namespace
-# service exists. Last, the child
-# gets SPAWN and GRANT on `job`, the job it is born into, as far as the
-# parent holds them on that job (cap_inherit_job): no other job's handle.
+# POWER, DISPLAY and INPUT are never inherited. A child gets display access
+# only when the spawn names that handle in its SpawnCaps list (cap_seed).
+# The input device belongs to one display server, which init grants it to
+# explicitly. GPU passes on only as a session's: a copy holding INHERIT and
+# not SEED, which init or authd seeds into a session's first process, so
+# everything started in that session can use the GPU and nothing else can
+# (cap_inherit_session). NAMESPACE and RESOLVER stay ambient until a
+# namespace service exists. Then the child gets SPAWN and
+# GRANT on `job`, the job it is born into, as far as the parent holds them
+# on that job (cap_inherit_job): no other job's handle. The session GPU
+# comes last.
 #
 # The insertion order is part of the boot-gate contract: with no seeded
 # capabilities a child's inherited handles are CHANNEL=index 0,
@@ -717,24 +743,17 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
 # indices before these (spawn inserts them first), and SYS_CAP_GRANT
 # copies an entry from a holder with
 # CAP_RIGHT_GRANT, intersected with the requested rights (cap_grant).
-pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32, job: u64) -> i32
+pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32, job: u64) -> Result<(), InheritError>
     let from: *CapTable = cap_table_get(parent_pid)
     let to: *CapTable = cap_table_get(child_pid)
     if from == 0 as *CapTable or to == 0 as *CapTable
-        return -1
-    let channel: i32 = cap_inherit_type(from, to, CAP_TYPE_CHANNEL)
-    if channel != 0
-        return channel
-    let namespace: i32 = cap_inherit_type(from, to, CAP_TYPE_NAMESPACE)
-    if namespace != 0
-        return namespace
-    let resolver: i32 = cap_inherit_type(from, to, CAP_TYPE_RESOLVER)
-    if resolver != 0
-        return resolver
-    let hypervisor: i32 = cap_inherit_type(from, to, CAP_TYPE_HYPERVISOR)
-    if hypervisor != 0
-        return hypervisor
-    cap_inherit_job(from, to, job)
+        return Err(InheritError.NoTable)
+    for cap_type in [CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_HYPERVISOR]
+        if cap_inherit_type(from, to, cap_type) != 0
+            return Err(InheritError.TableFull)
+    if cap_inherit_job(from, to, job) != 0
+        return Err(InheritError.TableFull)
+    cap_inherit_session(from, to)
 
 # The rights on its own job a child inherits, of those its parent holds:
 # start processes in it and grant into them. Creating, ending and listing

@@ -238,18 +238,53 @@ def test_prism_target_boots_the_devices_the_gate_types_into():
     assert sorted(make_devices) == sorted(script_devices), (make_devices, script_devices)
 
 
+def _boot_script_venus_device() -> str:
+    """The Venus virtio-gpu test_prism_boot.sh's vulkan stage boots, with
+    the script's variables expanded."""
+    text = BOOT_SCRIPT.read_text()
+    words = {name: re.search(rf"^{name}=(\S+)$", text, re.M).group(1)
+             for name in ("VGPU_WIDTH", "VGPU_HEIGHT", "VENUS_HOSTMEM_MIB")}
+    device = re.search(r'qemu_venus\+=\(-vga none -device "([^"]+)"\)', text).group(1)
+    for name, word in words.items():
+        device = device.replace("${" + name + "}", word).replace("$" + name, word)
+    return device
+
+
 @pytest.mark.integration
-def test_prism_target_gop_mode_is_a_parameter_at_least_1400x900():
-    """AGAST #5459: the boot asks for a 1600x900 frame, and the width and
-    height are Make variables a person or a test can raise."""
+def test_prism_target_machine_takes_gop_mode_and_gpu_parameters():
+    """Make variables a person or a test sets reshape `make prism`'s machine.
+    AGAST #5459: the boot asks for a 1600x900 frame, and GOP_WIDTH and
+    GOP_HEIGHT raise it. AGAST #6352: the default machine has a VGA device
+    and no virtio-gpu, so `vulkan-samples sweep` typed in its terminal gets
+    the kernel's ENODEV. GPU=venus boots the gate's Venus device in the VGA
+    device's place, guest RAM on a shared memfd the size of -m (QEMU hands
+    guest blobs to the host as dma-bufs), and a GL window, which a
+    virtio-gpu-gl device needs. QEMU_DISPLAY still overrides the window."""
     r = _make("prism")
     assert r.returncode == 0, r.stderr
-    qemu = _qemu_line(r.stdout)
-    assert f"xres={GOP_WIDTH}" in qemu and f"yres={GOP_HEIGHT}" in qemu, qemu
+    plain = _qemu_line(r.stdout)
+    assert f"xres={GOP_WIDTH}" in plain and f"yres={GOP_HEIGHT}" in plain, plain
     assert GOP_WIDTH >= GOP_MIN_WIDTH and GOP_HEIGHT >= GOP_MIN_HEIGHT
+    assert f"-device {VIDEO_DEV}" in plain and "venus" not in plain, plain
+    assert "-display" not in plain, plain
     wide = _make("prism", extra=("GOP_WIDTH=1920", "GOP_HEIGHT=1080"))
     assert wide.returncode == 0, wide.stderr
     assert "xres=1920,yres=1080" in _qemu_line(wide.stdout)
+    venus = _make("prism", extra=("GPU=venus",))
+    assert venus.returncode == 0, venus.stderr
+    qemu = _qemu_line(venus.stdout)
+    assert f"-vga none -device {_boot_script_venus_device()}" in qemu, qemu
+    assert VIDEO_DEV not in qemu, qemu
+    ram = re.search(r"-m (\S+)", qemu).group(1)
+    assert (f"-object memory-backend-memfd,id=mem,size={ram},share=on "
+            "-machine memory-backend=mem") in qemu, qemu
+    assert "-display gtk,gl=on" in qemu, qemu
+    headless = _make("prism", extra=("GPU=venus", "QEMU_DISPLAY=-display egl-headless"))
+    headless_qemu = _qemu_line(headless.stdout)
+    assert "-display egl-headless" in headless_qemu, headless_qemu
+    assert "gl=on" not in headless_qemu, headless_qemu
+    bad = _make("prism", extra=("GPU=virgl",))
+    assert bad.returncode != 0 and "GPU=virgl" in bad.stderr, bad.stderr
 
 
 @pytest.mark.integration
@@ -1663,6 +1698,57 @@ def test_field_probe_reads_a_virtio_gpu_field_from_the_guest_frame(tmp_path):
     gpu = (PROJECTS / "harland" / "kernel" / "src" / "drivers" / "virtio" / "gpu.ritz").read_text()
     boot = gpu[gpu.index("pub fn virtio_gpu_boot()"):]
     assert 'klog("      Frame: 0x")' in boot and 'klog(" bytes a row\\n")' in boot, boot[:1500]
+
+
+@pytest.mark.unit
+def test_a_gl_display_is_read_from_the_guest_frame(tmp_path):
+    """AGAST #6352: a Venus machine's display is GL (egl-headless), and QEMU
+    screendumps a GL scanout as `no surface`. The screen is then the guest
+    frame the kernel names on COM1, read whole with pmemsave at the
+    scanout's size, rows `pitch` bytes apart, as the screendump's PPM."""
+    ps = _prism_session()
+    log = ("      Scanout 0: 4x3, 1 scanouts, 3 capsets\n"
+           "      Frame: 0x80000000, 32 bytes a row\n")
+    assert ps.guest_screen(log) == (_LFB, 32, 4, 3)
+    assert ps.guest_screen("      Frame: 0x80000000, 32 bytes a row\n") is None
+    serial = tmp_path / "serial.log"
+    serial.write_text(log)
+    machine = _FakeVga(8, 3, [], stride=32)
+    machine.put(1, 2, (10, 20, 30))
+    shot = tmp_path / "shot.ppm"
+    assert ps.guest_screendump(machine, serial, shot)
+    width, height, rgb = ps.fbcon_screen.read_ppm(shot.read_bytes())
+    assert (width, height) == (4, 3)
+    assert rgb[(2 * 4 + 1) * 3:(2 * 4 + 1) * 3 + 3] == bytes((10, 20, 30))
+    assert not ps.guest_screendump(machine, tmp_path / "none.log", shot)
+    serial.write_text("      Scanout 0: 4x9, 1 scanouts, 3 capsets\n"
+                      "      Frame: 0x80000000, 32 bytes a row\n")
+    assert not ps.guest_screendump(machine, serial, shot), "past the frame"
+
+
+@pytest.mark.unit
+def test_the_vulkan_sweep_is_judged_on_every_line_it_showed():
+    """AGAST #6352: `vulkan-samples sweep` in the Prism terminal passes once
+    it has opened the Venus device, passed hello_triangle and printed its
+    tally, judged on every line seen while the catalog scrolled past. A
+    refused open or a denied capability fails it at once; samples the
+    host's GPU cannot run are counted, not judged."""
+    ps = _prism_session()
+    device = "device Virtio-GPU Venus (Intel(R) Graphics (RPL-S))"
+    running = ["rzsh> vulkan-samples sweep", device, "sample hello_triangle pass"]
+    assert ps.sweep_verdict(running) is None
+    done = running + ["sample hpp_mesh_shading fail device rejected the sample: venus ring is fatal",
+                      "34 samples failed"]
+    assert ps.sweep_verdict(done) == (True, f"{device}: 34 samples failed")
+    assert ps.sweep_verdict(running + ["114 samples passed"]) == (True, f"{device}: 114 samples passed")
+    for refused in ("sample sweep fail this process has no GPU capability",
+                    "sample sweep fail no virtio-gpu: boot with a Venus GPU (make prism GPU=venus)",
+                    "sample sweep fail device rejected the sample: virtio submit: Operation not permitted (errno 1)"):
+        assert ps.sweep_verdict(running[:1] + [refused, "1 samples failed"]) == (False, refused)
+    ok, why = ps.sweep_verdict(["rzsh> vulkan-samples sweep", "114 samples passed"])
+    assert not ok and "no `device Virtio-GPU Venus` line" in why, why
+    ok, why = ps.sweep_verdict(running[:2] + ["sample hello_triangle fail readback", "1 samples failed"])
+    assert not ok and "hello_triangle pass" in why, why
 
 
 @pytest.mark.unit

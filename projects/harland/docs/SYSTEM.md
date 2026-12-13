@@ -209,7 +209,10 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **A spawned child** gets:
   - the handles its parent seeds: at most 8, each held with GRANT, none a
     device type;
-  - CHANNEL (create only), NAMESPACE and RESOLVER, inherited.
+  - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
+  - in a user session, the session's GPU, inherited: init and authd seed
+    it into the session's first process with CAP_RIGHT_INHERIT, and no
+    service started by svcd holds it.
 
   POWER, DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds POWER to the console shell and DISPLAY and INPUT to

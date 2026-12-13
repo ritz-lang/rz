@@ -3,8 +3,9 @@
 # A session is a job under `users` with the `session` program in it
 # (projects/harland/docs/USERS.md, "The session process"). It is spawned
 # with exactly its capabilities: its job, the CHANNEL and RESOLVER
-# capabilities, the account's view (lib/view.ritz), and on a display a line
-# to the seat (lib/seat.ritz). Nothing else of authd's reaches it.
+# capabilities, the account's view (lib/view.ritz), on a display a line
+# to the seat (lib/seat.ritz), and the session's GPU when authd holds one.
+# Nothing else of authd's reaches it.
 #
 # Every capability a session or its seat holds is a copy of one authd
 # keeps, and revoking authd's copy revokes theirs. So authd keeps them while
@@ -12,7 +13,7 @@
 # loses its grant on the job and its end of the line with the session.
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_RECV }
-import ritzlib.cap { CAP_RIGHT_SEND }
+import ritzlib.cap { CAP_RIGHT_INHERIT, CAP_RIGHT_SEND, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fs { mkdir_all }
@@ -40,6 +41,11 @@ const SESSION_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_KILL | JOB_RIGHT_GRANT |
 # its processes, nothing more.
 const SEAT_JOB_RIGHTS: u32 = JOB_RIGHT_GRANT
 const LINE_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+# What a session holds of the GPU: submit commands, and pass that on to
+# every process it starts (harland cap/table.ritz cap_inherit_session).
+# GRANT is what lets authd seed it; the seed drops SEED, so the session's
+# children inherit it.
+const SESSION_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_GRANT
 
 # The process on a display that people log in through: prism-session.
 pub struct Seat
@@ -73,21 +79,24 @@ pub struct SessionHost
     whole: CapHandle            # NAMESPACE over the whole tree, with DERIVE
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
+    gpu: Option<CapHandle>      # what each session's GPU is narrowed from
     seat: Option<Seat>          # None: the text console
     seat_pid: Option<u32>       # the seat's pid, once it has said Hello
     sessions: Vec<Running>
 
 impl SessionHost
-    # A host that starts sessions under `users` from `whole`, `channel` and
-    # `resolver`, for `seat` (None for the text console).
+    # A host that starts sessions under `users` from `whole`, `channel`,
+    # `resolver` and `gpu` (None: sessions get no GPU), for `seat` (None for
+    # the text console).
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               seat: Option<Seat>) -> SessionHost
+               gpu: Option<CapHandle>, seat: Option<Seat>) -> SessionHost
         SessionHost {
             clock: system_host(),
             users: users,
             whole: whole,
             channel: channel,
             resolver: resolver,
+            gpu: gpu,
             seat: seat,
             seat_pid: None,
             sessions: vec_new<Running>(),
@@ -182,6 +191,12 @@ impl SessionHost
             None => pass
         for i in 0..view.len()
             cmd.seed_cap(@view[i])?
+        match self.gpu
+            Some(gpu) =>
+                let session_gpu: CapHandle = gpu.narrow(SESSION_GPU_RIGHTS)?
+                held.push(session_gpu)
+                cmd.seed_cap(@session_gpu)?
+            None => pass
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>

@@ -101,6 +101,7 @@ make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make image        # Build the one Indium image every mode boots
 make shell-image  # Build the image, the shell's boot volume and its Goliath disk
 make prism        # Boot straight into Indium: splash, compositor login, terminal; virtio keyboard, no serial console
+make prism GPU=venus  # The same on a Venus virtio-gpu (a GL window), so `vulkan-samples` runs in its terminal
 make prism-image  # Build the image and Prism's boot volume (-- mode=prism)
 make test-uefi-gui # Boot with display (shows graphics)
 make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)

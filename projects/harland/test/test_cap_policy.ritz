@@ -3,8 +3,9 @@
 # Init is seeded with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER, INPUT,
 # the root JOB, HYPERVISOR and GPU. A spawned child inherits the ambient
 # capabilities (CHANNEL, NAMESPACE, RESOLVER, HYPERVISOR) with its parent's
-# rights; POWER, DISPLAY, INPUT and GPU are never inherited. A child gets
-# DISPLAY or GPU only from the spawn's explicit SpawnCaps list. NAMESPACE
+# rights; POWER, DISPLAY and INPUT are never inherited, and GPU only as a
+# session's (INHERIT without SEED). A child gets DISPLAY only from the
+# spawn's explicit SpawnCaps list. NAMESPACE
 # and RESOLVER stay ambient until a namespace service exists.
 #
 # These tests call the table directly. They never call cap_table_init (it
@@ -13,6 +14,7 @@
 # unique per test because the registry outlives each test function.
 
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import proc.table { MAX_PROCS }
 import cap.table {
     CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_insert, cap_process_has,
@@ -24,7 +26,7 @@ import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CLOCK, CAP_TYPE_CHANNEL,
     CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT, CAP_TYPE_HYPERVISOR,
     CAP_TYPE_GPU, cap_type_is_kernel_granted,
-    CAP_RIGHT_READ, CAP_RIGHT_GRANT, CAP_RIGHT_SEED,
+    CAP_RIGHT_READ, CAP_RIGHT_GRANT, CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE,
     CAP_RIGHT_LIST, CAP_RIGHT_ALL, CAP_TYPE_JOB, CAP_RIGHT_SPAWN, CAP_RIGHT_KILL,
     CAP_RIGHT_INSPECT, CAP_RIGHT_DERIVE, cap_type_name, cap_handle_init, cap_handle_pack,
@@ -156,7 +158,7 @@ fn test_child_inherits_ambient_caps() -> i32
 
     if cap_table_alloc(51) == 0 as *CapTable
         return 6
-    if cap_inherit_ambient(50, 51, 1) != 0
+    if cap_inherit_ambient(50, 51, 1).is_err()
         return 7
 
     if cap_process_has(51, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
@@ -197,7 +199,7 @@ fn test_child_inherits_the_resolver_profile() -> i32
         return 3
     if cap_table_alloc(57) == 0 as *CapTable
         return 4
-    if cap_inherit_ambient(56, 57, 1) != 0
+    if cap_inherit_ambient(56, 57, 1).is_err()
         return 5
     let channel: *CapEntry = entry_at(57, 0)
     if channel == 0 as *CapEntry or (*channel).cap_type != CAP_TYPE_CHANNEL
@@ -230,7 +232,7 @@ fn test_child_does_not_inherit_input() -> i32
         return 3
     if cap_table_alloc(64) == 0 as *CapTable
         return 4
-    if cap_inherit_ambient(63, 64, 1) != 0
+    if cap_inherit_ambient(63, 64, 1).is_err()
         return 5
     if cap_process_has(64, CAP_TYPE_INPUT, CAP_RIGHT_READ)
         return 6
@@ -254,13 +256,13 @@ fn test_hypervisor_is_seeded_in_init_and_inherited() -> i32
     let hyper_rights: u32 = CAP_RIGHT_CREATE | CAP_RIGHT_GRANT
     assert cap_process_has(1, CAP_TYPE_HYPERVISOR, hyper_rights), "CREATE and GRANT"
     assert cap_table_alloc(65) != 0 as *CapTable, "child table"
-    assert cap_inherit_ambient(1, 65, 1) == 0, "inherit"
+    assert cap_inherit_ambient(1, 65, 1).is_ok(), "inherit"
     let inherited: *CapEntry = entry_at(65, 3)
     assert inherited.cap_type == CAP_TYPE_HYPERVISOR, "HYPERVISOR is the child's index 3"
     assert cap_process_has(65, CAP_TYPE_HYPERVISOR, hyper_rights), "the parent's rights"
     assert cap_table_alloc(66) != 0 as *CapTable, "bare parent"
     assert cap_table_alloc(67) != 0 as *CapTable, "its child"
-    assert cap_inherit_ambient(66, 67, 1) == 0, "inherit from a bare parent"
+    assert cap_inherit_ambient(66, 67, 1).is_ok(), "inherit from a bare parent"
     assert not cap_process_has_any(67, CAP_TYPE_HYPERVISOR, CAP_RIGHT_ALL), "nothing to inherit"
     assert cap_type_name(CAP_TYPE_HYPERVISOR).eq("hypervisor"), "named"
     0
@@ -280,10 +282,70 @@ fn test_gpu_is_seeded_in_init_and_not_inherited() -> i32
     assert not cap_type_is_kernel_granted(CAP_TYPE_GPU), "init grants it"
     assert cap_type_name(CAP_TYPE_GPU).eq("gpu"), "named"
     assert cap_table_alloc(90) != 0 as *CapTable, "child table"
-    assert cap_inherit_ambient(1, 90, 1) == 0, "inherit"
+    assert cap_inherit_ambient(1, 90, 1).is_ok(), "inherit"
     assert not cap_process_has_any(90, CAP_TYPE_GPU, CAP_RIGHT_ALL), "GPU is not ambient"
     let hyper: *CapEntry = entry_at(90, 3)
     assert hyper.cap_type == CAP_TYPE_HYPERVISOR, "HYPERVISOR stays at index 3"
+    0
+
+# A session's GPU: what init seeds into a session's first process. The
+# seed drops SEED, so the child holds WRITE and INHERIT alone, and every
+# process it starts inherits that, generation after generation, after
+# the ambient capabilities and its job.
+[[test]]
+fn test_a_seeded_session_gpu_is_inherited_by_the_session() -> i32
+    install_cap_tables()
+    let init: *CapTable = cap_table_alloc(20)
+    let shell: *CapTable = cap_table_alloc(21)
+    assert init != 0 as *CapTable and shell != 0 as *CapTable, "tables"
+    let session_rights: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_SEED
+    let session: CapHandle = cap_table_insert(init, CAP_TYPE_GPU, session_rights, 0)
+    assert cap_seed(init, session, shell).index != 0xFFFFFFFF, "seeded"
+    let leaf: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT
+    assert cap_process_has(21, CAP_TYPE_GPU, leaf), "the shell holds WRITE and INHERIT"
+    assert not cap_process_has_any(21, CAP_TYPE_GPU, CAP_RIGHT_SEED), "and not SEED"
+    assert cap_table_alloc(22) != 0 as *CapTable, "child table"
+    assert cap_inherit_ambient(21, 22, 1).is_ok(), "the shell's child"
+    assert cap_process_has(22, CAP_TYPE_GPU, leaf), "inherits the session GPU"
+    assert cap_table_alloc(23) != 0 as *CapTable, "grandchild table"
+    assert cap_inherit_ambient(22, 23, 1).is_ok(), "its child"
+    assert cap_process_has(23, CAP_TYPE_GPU, leaf), "and so does the next generation"
+    0
+
+# A GPU its holder can still seed, or one without INHERIT, does not pass
+# to a child by itself: init's own GPU, and the copies it seeds sessions
+# from, stay where they are.
+[[test]]
+fn test_a_gpu_that_can_be_seeded_is_not_inherited() -> i32
+    install_cap_tables()
+    let holds: [3]u32 = [
+        CAP_RIGHT_ALL,
+        CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_SEED,
+        CAP_RIGHT_WRITE | CAP_RIGHT_GRANT,
+    ]
+    var parent: u32 = 24
+    for rights in holds
+        let table: *CapTable = cap_table_alloc(parent)
+        assert table != 0 as *CapTable, "parent table"
+        assert cap_table_insert(table, CAP_TYPE_GPU, rights, 0).index != 0xFFFFFFFF, "gpu"
+        assert cap_table_alloc(parent + 1) != 0 as *CapTable, "child table"
+        assert cap_inherit_ambient(parent, parent + 1, 1).is_ok(), "inherit"
+        assert not cap_process_has_any(parent + 1, CAP_TYPE_GPU, CAP_RIGHT_ALL), "not passed on"
+        parent += 2
+    0
+
+# authd's session copy keeps the GRANT it was seeded with, which is how
+# authd could seed it; with SEED gone, the session's children inherit it.
+[[test]]
+fn test_a_session_gpu_holding_grant_is_inherited() -> i32
+    install_cap_tables()
+    let session: *CapTable = cap_table_alloc(30)
+    assert session != 0 as *CapTable, "table"
+    let rights: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_GRANT
+    assert cap_table_insert(session, CAP_TYPE_GPU, rights, 0).index != 0xFFFFFFFF, "gpu"
+    assert cap_table_alloc(31) != 0 as *CapTable, "child table"
+    assert cap_inherit_ambient(30, 31, 1).is_ok(), "inherit"
+    assert cap_process_has(31, CAP_TYPE_GPU, rights), "the session's rights"
     0
 
 # A seed capability is placed at the position it has in the spawn's list:
@@ -307,7 +369,7 @@ fn test_spawn_seed_lands_at_its_list_index() -> i32
     let seeded: CapHandle = cap_seed(parent, display, child)
     if seeded.index != 0 or seeded.generation != 1
         return 5
-    if cap_inherit_ambient(80, 81, 1) != 0
+    if cap_inherit_ambient(80, 81, 1).is_err()
         return 6
     if not cap_process_has(81, CAP_TYPE_DISPLAY, CAP_RIGHT_WRITE)
         return 7
@@ -468,7 +530,7 @@ fn test_inheritance_copies_rights() -> i32
         return 2
     if cap_table_alloc(53) == 0 as *CapTable
         return 3
-    if cap_inherit_ambient(52, 53, 1) != 0
+    if cap_inherit_ambient(52, 53, 1).is_err()
         return 4
 
     if not cap_process_has(53, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND)
@@ -650,7 +712,7 @@ fn test_child_inherits_spawn_and_grant_on_its_own_job() -> i32
     assert cap_table_insert(parent, CAP_TYPE_JOB, CAP_RIGHT_ALL, 5).index != 0xFFFFFFFF, "job 5"
     assert cap_table_insert(parent, CAP_TYPE_JOB, CAP_RIGHT_ALL, 6).index != 0xFFFFFFFF, "job 6"
     assert cap_table_alloc(91) != 0 as *CapTable, "child table"
-    assert cap_inherit_ambient(90, 91, 5) == 0, "inherits"
+    assert cap_inherit_ambient(90, 91, 5).is_ok(), "inherits"
 
     assert cap_process_object(91, CAP_TYPE_JOB, CAP_RIGHT_SPAWN | CAP_RIGHT_GRANT).unwrap_or(0) == 5, "SPAWN and GRANT on its own job"
     assert not cap_process_has_any(91, CAP_TYPE_JOB, CAP_RIGHT_CREATE | CAP_RIGHT_KILL | CAP_RIGHT_INSPECT), "nothing more"
@@ -674,11 +736,11 @@ fn test_child_inherits_no_job_right_its_parent_lacks() -> i32
     assert cap_table_insert(parent, CAP_TYPE_JOB, CAP_RIGHT_SPAWN | CAP_RIGHT_KILL, 7).index != 0xFFFFFFFF, "job 7"
     assert cap_table_insert(parent, CAP_TYPE_JOB, CAP_RIGHT_KILL | CAP_RIGHT_INSPECT, 8).index != 0xFFFFFFFF, "job 8"
     assert cap_table_alloc(93) != 0 as *CapTable, "child 93"
-    assert cap_inherit_ambient(92, 93, 7) == 0, "inherits in job 7"
+    assert cap_inherit_ambient(92, 93, 7).is_ok(), "inherits in job 7"
     assert cap_process_has(93, CAP_TYPE_JOB, CAP_RIGHT_SPAWN), "SPAWN on job 7"
     assert not cap_process_has_any(93, CAP_TYPE_JOB, CAP_RIGHT_GRANT | CAP_RIGHT_KILL), "no GRANT it never held, no KILL"
     assert cap_table_alloc(94) != 0 as *CapTable, "child 94"
-    assert cap_inherit_ambient(92, 94, 8) == 0, "inherits in job 8"
+    assert cap_inherit_ambient(92, 94, 8).is_ok(), "inherits in job 8"
     assert not cap_process_has_any(94, CAP_TYPE_JOB, CAP_RIGHT_ALL), "no handle on job 8"
     0
 
