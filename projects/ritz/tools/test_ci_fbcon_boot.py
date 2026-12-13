@@ -89,6 +89,7 @@ def test_the_boot_runs_without_a_serial_port():
     text = (REPO / FBCON_SCRIPT).read_text()
     assert "-serial none" in text
     assert "panic-test" in text and "--idle-after" in text
+    assert '"-- mode=shell" > "$WORK/esp/harland/cmdline"' in text, "init's shell mode"
 
 
 # --------------------------------------------------------------------------

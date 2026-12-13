@@ -30,8 +30,8 @@ offline only.
 on Nitro and keep the evidence:
 
 1. checks `aws sts get-caller-identity` is account 412381736149, else exits 3;
-2. `make ec2-disk`: rootless (`tools/mkec2disk.py`), with `init_interactive`
-   so the instance ends at an rzsh prompt on the serial console;
+2. `make ec2-disk`: rootless (`tools/mkec2disk.py`), with `-- mode=shell`
+   on its command line, so the instance ends at an rzsh prompt on the serial console;
 3. uploads the image straight to an EBS snapshot with the EBS direct APIs
    (`tools/ebs_snapshot.py`): no builder instance;
 4. `terraform apply` in `boot-run/`: an AMI, a no-ingress security group and

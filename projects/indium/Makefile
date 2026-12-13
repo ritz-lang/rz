@@ -346,16 +346,16 @@ $(UEFI_DISK): kernel $(BUILD_DIR)/initramfs.tar
 # EC2 requires a proper GPT with EFI System Partition for UEFI boot
 # Layout: one partition, the ESP (FAT32, sector 2048 to the end, ~127MB):
 #   /EFI/BOOT/BOOTX64.EFI, /harland/kernel.elf, /harland/initramfs.tar,
-#   /startup.nsh
+#   /harland/cmdline, /startup.nsh
 # Nitro has NVMe, no virtio-blk, so the kernel can't read a raw TAR disk:
 # BOOTX64.EFI reads harland/initramfs.tar with the UEFI file protocol and
 # passes it in BootInfo.
 EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 EC2_INITRAMFS = $(BUILD_DIR)/ec2-initramfs.tar
 #
-# The EC2 initramfs runs init_interactive, as `make shell` does: the instance
-# boots to an rzsh prompt on the serial console instead of running init's
-# test suite and powering off.
+# The EC2 disk's command line is `make shell`'s, CMDLINE_shell: init boots
+# the instance to an rzsh prompt on the serial console instead of running
+# its test suite and powering off.
 #
 # tools/mkec2disk.py builds the disk without root: no sudo, losetup, sgdisk
 # or mkfs.vfat, none of which a task room has.
@@ -371,8 +371,7 @@ ec2-disk: $(EC2_DISK)
 
 $(EC2_INITRAMFS): initramfs-bin
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
-		--test-dir $(INITRAMFS_TEST) \
-		--init init_interactive --output $@
+		--test-dir $(INITRAMFS_TEST) --output $@
 
 $(EC2_RESPONDER_STAMP):
 	@mkdir -p $(BUILD_DIR)
@@ -382,7 +381,8 @@ $(EC2_RESPONDER_STAMP):
 $(EC2_DISK): kernel $(EC2_INITRAMFS) $(EC2_RESPONDER_STAMP)
 	@$(PHASE) "=== Creating EC2 Boot Disk (GPT + ESP) ==="
 	@mkdir -p $(BUILD_DIR)
-	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(EC2_INITRAMFS) $(EC2_DISK_ARGS)
+	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(EC2_INITRAMFS) $(EC2_DISK_ARGS) \
+		--cmdline '$(CMDLINE_shell)'
 
 # One guarded boot on a real Nitro t3.micro: build, snapshot, apply, poll the
 # serial console for rzsh, save the log to boot-logs/, destroy everything.

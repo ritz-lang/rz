@@ -26,7 +26,7 @@ Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 |---|---|---|---|
 | init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
 | netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel restarts it, at most `NETD_RESTARTS` (3) times a boot, after 250, 500 and 1000 ms, and only onto a NIC whose reset is confirmed (`syscall/runtime/process.ritz`, `netd_restart`). Past the budget, NetAddr answers NoDev until reboot |
-| resolvd | init (`start_resolvd` in `indium/user/init_modes.ritz`), fire and forget | the ambient three; it becomes the resolver with `ResolverServe`, which needs RESOLVER with GRANT | resolvd supervises itself: `resolvd` runs `resolvd --serve` and restarts it on a failing exit, 3 times, the pause doubling from 250 ms (`dns/harland/src/resolvd.ritz`) |
+| resolvd | init (`start_resolvd` in `indium/src/init_modes.ritz`), fire and forget | the ambient three; it becomes the resolver with `ResolverServe`, which needs RESOLVER with GRANT | resolvd supervises itself: `resolvd` runs `resolvd --serve` and restarts it on a failing exit, 3 times, the pause doubling from 250 ms (`dns/harland/src/resolvd.ritz`) |
 | prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
 | prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
 | prism_session (v1) | init (`run_session`) | DISPLAY and INPUT, seeded at spawn | init stays alive and shows the last frame |
@@ -683,14 +683,14 @@ The stages:
 | S4 | `updated`, the `update` CLI, `svcd.admin`, the prompt's package and capability view; boot-dataset confirmation (§9.3) | #6014 |
 
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
-`svcd` (`indium/user/svcd.ritz`) in a `system` job, seeded with that job,
+`svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
 CHANNEL, NAMESPACE, RESOLVER and DEVICE, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
-(`indium/user/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
+(`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
 and `managed` keys and the `namespace`, `channel`, `resolver`, `device`
 and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
-and on an exit ends the job and restarts it (`indium/user/svc_restart.ritz`).
+and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
 carries GRANT, because the kernel copies only a handle that has it; a
 `namespace` cap must be `/`, until U5 narrows one; and without `JobOpen`

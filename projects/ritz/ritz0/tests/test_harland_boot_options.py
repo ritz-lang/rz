@@ -3,7 +3,7 @@
 Before: `postinit_diagnostics` ran `network_dhcp_ping` (DHCP, a gateway ping
 and a 300-frame TX burst) before `/bin/init` was loaded. Under QEMU's
 virtio-net that finishes in seconds; on EC2 Nitro the ENA path panicked the
-kernel there, so `init_interactive` and `rzsh` never started and the serial
+kernel there, so `/bin/init` and `rzsh` never started and the serial
 console filled its latest-64-KiB window with ICMP replies.
 
 After: the UEFI loader turns the tests on only when the boot volume holds the

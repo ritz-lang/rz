@@ -6,7 +6,7 @@
 # listens on a host port it picks, 127.0.0.1:PORT, and answers a canned
 # example.test zone; QEMU's user network maps the guest's 10.0.2.2 to the
 # host's loopback, so no internet is needed. The image's /etc/resolve.toml
-# names 10.0.2.2:PORT as the default server. init_interactive starts
+# names 10.0.2.2:PORT as the default server. init's shell mode starts
 # /bin/resolvd, and the guest runs the /test/resolvd_probe client, which
 # reaches resolvd over its resolver capability:
 #
@@ -76,7 +76,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/resolvctl.elf" "$INITRAMFS_TEST/resolvd_probe.elf" \
          "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -87,6 +87,7 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
 
 vars=()
 if [ -n "$OVMF_VARS" ]; then
@@ -118,7 +119,7 @@ run_nic() {
     : > "$serial"
     printf '[default]\nservers = ["10.0.2.2:%s"]\n' "$port" > "$WORK/resolve-$name.toml"
     if ! python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-        --init init_interactive --file "$WORK/resolve-$name.toml:/etc/resolve.toml" \
+        --file "$WORK/resolve-$name.toml:/etc/resolve.toml" \
         --output "$WORK/initramfs-$name.qcow2" >/dev/null; then
         echo "FAIL ($name): mkinitramfs failed"
         kill "$fixture" "$split" 2>/dev/null

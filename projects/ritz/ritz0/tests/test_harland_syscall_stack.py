@@ -251,7 +251,7 @@ def test_no_big_locals_on_syscall_paths():
 
 
 def test_tier1_runs_the_readdir_and_open_child():
-    init = (INDIUM / "user" / "init.ritz").read_text()
+    init = (INDIUM / "src" / "init.ritz").read_text()
     assert 'run_test("/test/readdir64_child", "readdir64", 0)' in init
     tier1 = INDIUM.parent / "harland" / "tier1"
     toml = (tier1 / "ritz.toml").read_text()

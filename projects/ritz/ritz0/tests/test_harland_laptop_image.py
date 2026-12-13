@@ -1,8 +1,8 @@
 """The Acer laptop boot stick target and its QEMU rehearsal (AGAST #5294).
 
 `make -C projects/harland laptop-img` runs tools/build_laptop_image.sh, which
-puts the UEFI loader, the kernel and the shell initramfs (rzsh, ls, rz) on a
-GPT + FAT32 ESP; `make test-laptop` boots that exact image as the Acer will.
+puts the UEFI loader, the kernel, the initramfs (rzsh, ls, rz) and the boot
+command line `-- mode=shell` on a GPT + FAT32 ESP; `make test-laptop` boots that exact image as the Acer will.
 The rehearsal itself needs QEMU and a full OS build, so its real proof is the
 make target; these tests pin the wiring and assemble the image against a fake
 OS layer, with no QEMU or compiler.
@@ -104,6 +104,8 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     assert "README.TXT" not in files, "the laptop stick carries no inventory README"
     with tarfile.open(fileobj=io.BytesIO(files["harland/initramfs.tar"])) as tar:
         names = set(tar.getnames())
-    assert "./bin/init" in names, "the --init ELF is installed as /bin/init"
+    assert "./bin/init" in names, "the default init is /bin/init"
+    # Init's mode is the boot command line's: the stick boots to rzsh.
+    assert files["harland/cmdline"] == b"-- mode=shell\n"
     for name in required:
         assert f"./bin/{name}" in names, name

@@ -191,7 +191,7 @@ def test_init_exit_powers_off():
 # --- indium: the fault test and init's own exit -------------------------------------
 
 def test_init_runs_the_fault_test_and_exits_to_poweroff():
-    init = INDIUM / "user" / "init.ritz"
+    init = INDIUM / "src" / "init.ritz"
     suite = _fn(init, "run_tier1_tests")
     assert 'run_test("/test/fault_child",  "fault_child",  142)' in suite, suite
     # A later test still runs: init survived the child's fault.

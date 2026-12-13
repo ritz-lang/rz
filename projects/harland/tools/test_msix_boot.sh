@@ -156,8 +156,8 @@
 #
 # Then the ring-3 networking acceptance (M2.10; docs/
 # RING2_NET.md "Ring-3 tools"): a third boot, "vtd-shell", is the same
-# translating machine with init_interactive as /bin/init and no boot
-# options (no self-tests, no netd-restart: that test spends netd's restart
+# translating machine with init in shell mode (`-- mode=shell` in the
+# boot volume's harland/cmdline) and no other boot options (no self-tests, no netd-restart: that test spends netd's restart
 # budget, and these tools need a live netd). Its NIC also forwards host UDP
 # 127.0.0.1:P to the guest's P (hostfwd=udp), P claimed by
 # tools/shell_session.py --net auto, which drives rzsh over
@@ -267,8 +267,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 # Same packages as test_tier1_boot.sh, from the one list: init's suite
 # spawns them, and harland/system builds /bin/netd, the vtd boot's NIC
-# owner. The vtd-shell boot's init_interactive and rzsh come from the same
-# list.
+# owner. The vtd-shell boot's rzsh comes from the same list.
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -283,13 +282,14 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$WORK"/*.json "$KEEP_WORK"/ 2
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-# The vtd-shell boot: the same programs, init_interactive as
-# /bin/init, and an ESP with no boot option markers.
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init init_interactive \
-    --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (init_interactive) failed"; exit 1; }
+# The vtd-shell boot: the same programs on a disk of its own, and an ESP
+# whose one boot option is init's shell mode.
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (shell boot) failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 cp -r "$WORK/esp" "$WORK/esp-shell"
+printf '%s\n' "-- mode=shell" > "$WORK/esp-shell/harland/cmdline"
 # This ESP asks for the kernel's pre-init network self-tests:
 # the boot option is the presence of this marker on the boot volume. Every
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from

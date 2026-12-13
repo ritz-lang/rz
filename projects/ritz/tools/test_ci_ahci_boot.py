@@ -339,7 +339,7 @@ def _plant_image(root: Path) -> None:
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI",
-                "initramfs/init.elf", "initramfs/init_interactive.elf",
+                "initramfs/init.elf",
                 "initramfs/rzsh.elf", "initramfs/ritz1_bootstrap.elf",
                 "initramfs/ritz-lsp.elf", "initramfs/ritz_check.elf"):
         p = out / rel

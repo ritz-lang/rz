@@ -654,13 +654,14 @@ class ShellGuest:
         (esp / "harland").mkdir(parents=True, exist_ok=True)
         shutil.copy(b.loader, esp / "EFI" / "BOOT" / "BOOTX64.EFI")
         shutil.copy(b.kernel, esp / "harland" / "kernel.elf")
+        # The one init, told to run the shell (indium DISTRIBUTION.md §7).
+        (esp / "harland" / "cmdline").write_text("-- mode=shell\n")
         static = self.dir / "rperf-linux"
         static.write_bytes(without_interp(b.linux_rperf.read_bytes()))
         disk = self.dir / "initramfs.qcow2"
         res = subprocess.run(
             [sys.executable, str(HARLAND_DIR / "tools" / "mkinitramfs.py"),
-             "--bin-dir", str(b.bin_dir), "--init", "init_interactive",
-             "--file", f"{static}:{LX_RPERF}", "--output", str(disk)],
+             "--bin-dir", str(b.bin_dir), "--file", f"{static}:{LX_RPERF}", "--output", str(disk)],
             capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise SetupError(f"mkinitramfs failed: {res.stderr.strip()[-400:]}")

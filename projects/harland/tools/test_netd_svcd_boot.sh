@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot Harland in mode=services with a virtio-net NIC: svcd starts netd
-# from its manifest (projects/indium/test/fixtures/services_net), holding
+# from its manifest (projects/harland/svc/test/fixtures/services_net), holding
 # the DEVICE capability it claims the NIC with, and /test/netd_check beside
 # it, holding KILL on the jobs svcd starts services in. netd_check pings
 # QEMU's gateway (10.0.2.2) through netd, kills netd, and pings again
@@ -26,7 +26,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
-MANIFESTS="$PROJECTS_DIR/indium/test/fixtures/services_net"
+MANIFESTS="$PROJECTS_DIR/harland/svc/test/fixtures/services_net"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }

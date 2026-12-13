@@ -690,7 +690,7 @@ def test_boots_run_on_a_compiler_or_runtime_change(repo):
 @pytest.mark.parametrize("path", [
     "projects/harland/kernel/src/kernel.ritz",
     "projects/harland/system/src/netd.ritz",
-    "projects/indium/user/init.ritz",
+    "projects/indium/src/init.ritz",
     "projects/rzsh/src/main.ritz",
     "projects/prism/src/main.ritz",
     "projects/buddhafinger/src/main.ritz",

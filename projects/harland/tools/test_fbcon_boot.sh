@@ -8,7 +8,7 @@
 # tools/fbcon_screen.py takes a QMP screendump every second and decodes the
 # console's text with the kernel's own font table. Two boots:
 #
-#   console  init_interactive as /bin/init. The screen must show rzsh's
+#   console  init's shell mode (`-- mode=shell`). The screen must show rzsh's
 #            `rzsh> ` prompt, and then CPU 0 must go idle (HLT=1): rzsh is
 #            blocked in read(0), and must not spin on LSR's floating
 #            data-ready bit, feeding 0xFF into the line discipline.
@@ -39,7 +39,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-SHELL_INIT=init_interactive
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -65,7 +64,7 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rzsh.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -73,10 +72,11 @@ done
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && for b in console panic; do cp "$WORK/$b/screens.txt" "$KEEP_WORK/fbcon-$b.txt" 2>/dev/null; done; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
 
 # One boot: name, then fbcon_screen.py watch's checks. Each boot gets its
 # own OVMF vars and a snapshot of the disk.

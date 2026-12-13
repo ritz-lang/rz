@@ -20,7 +20,7 @@ What the ticket asks for, and what these pin:
     `home-mount quiet -- mode=prism` in harland/cmdline (AGAST #6083's persistent
     /home; `quiet` keeps the loader's splash, which only this volume carries), and indium's /bin/init, reading that at /sys/boot/cmdline, takes
     its Prism mode
-    (projects/indium/user/init_modes.ritz): it starts the Prism session
+    (projects/indium/src/init_modes.ritz): it starts the Prism session
     (/bin/prism_session) and does not itself start a shell. prism_demo and
     hello_gfx stay staged; hello_gfx stays a Tier-1 fixture in /test (AGAST
     #5092).
@@ -40,7 +40,7 @@ What the ticket asks for, and what these pin:
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
 The paths below are spelled out so smoke-plan.sh maps a diff that touches
-projects/indium/Makefile, projects/indium/user/init_modes.ritz,
+projects/indium/Makefile, projects/indium/src/init_modes.ritz,
 projects/indium/tools/indium_build.py, projects/indium/ritz.toml,
 projects/indium/tools/test_prism_boot.sh,
 projects/indium/tools/test_prism_ping_boot.sh,
@@ -76,9 +76,9 @@ sys.path.insert(0, str(INDIUM / "tools"))
 import indium_build  # noqa: E402
 
 MAKEFILE = INDIUM / "Makefile"
-INIT = INDIUM / "user" / "init_modes.ritz"
+INIT = INDIUM / "src" / "init_modes.ritz"
 # mode=prism-v2's split session, which init_modes.ritz's helpers start.
-INIT_SPLIT = INDIUM / "user" / "init_split.ritz"
+INIT_SPLIT = INDIUM / "src" / "init_split.ritz"
 
 
 def _init_text() -> str:
@@ -387,10 +387,10 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
     assert "stay_alive" in source, source
     makefile = MAKEFILE.read_text()
     assert "CMDLINE_prism ?= home-mount quiet -- mode=prism\n" in makefile, "make prism boots mode=prism"
-    boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
+    boot_mode = (INDIUM / "src" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism") or name.eq("prism-session")' in boot_mode, boot_mode
     assert 'name.eq("prism-v2")' in boot_mode, boot_mode
-    init = (INDIUM / "user" / "init.ritz").read_text()
+    init = (INDIUM / "src" / "init.ritz").read_text()
     assert "Prism => prism_mode()" in init, init
     assert "PrismV2 => prism_v2_mode()" in init, init
 
@@ -705,7 +705,7 @@ def test_dash_background_jobs_are_read_wherever_the_shell_put_them():
 
 
 @pytest.mark.unit
-def test_init_prism_starts_the_session_and_runs_no_tool():
+def test_init_prism_mode_starts_the_session_and_runs_no_tool():
     """init starts the session and nothing else: no boot-time run of a
     shipped tool, whose output would land on COM1 or delay the first frame."""
     module = _init_text()
@@ -722,7 +722,7 @@ def test_the_laptop_sticks_mode_word_still_boots_the_desktop():
     """M1.4: the laptop stick writes `mode=prism-session`; it boots the same
     v1 desktop as mode=prism, and the split session's fallback runs that
     code too."""
-    boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
+    boot_mode = (INDIUM / "src" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism-session")' in boot_mode, boot_mode
     assert "PrismSession" not in boot_mode, "one mode, two words"
     assert "prism_session_mode" not in _init_text()
@@ -734,11 +734,11 @@ def _image() -> dict:
 
 
 @pytest.mark.unit
-def test_init_prism_is_declared_and_prism_demo_is_a_bin_tool():
+def test_init_is_the_one_init_and_prism_demo_is_a_bin_tool():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
-    assert "init_prism" in bins, sorted(bins)
-    # prism_session is what init_prism runs. prism_demo and hello_gfx stay
-    # bins. The Tier-1 fixture hello_gfx ships in /test, not /bin.
+    assert bins == {"init"}, sorted(bins)
+    # prism_session is what init's Prism mode runs. prism_demo and hello_gfx
+    # stay bins. The Tier-1 fixture hello_gfx ships in /test, not /bin.
     prism_bins = {b["name"] for b in
                   tomllib.loads((PROJECTS / "prism" / "ritz.toml").read_text())["bin"]}
     assert {"prism_demo", "hello_gfx", "prism_session"} <= prism_bins, prism_bins

@@ -15,6 +15,7 @@ Run with:
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -133,7 +134,9 @@ def test_the_splash_boot_gates_ci_and_its_watch_needs_qemu(tmp_path):
     assert "continue-on-error" not in step and "|| true" not in step["run"], "a real gate"
     assert step.get("timeout-minutes") and "boot-logs" in step["run"], "bounded, logs kept"
     text = (REPO / SPLASH_SCRIPT).read_text()
-    assert '"quiet"' in text and "panic-test" in text, "both boots"
+    assert '"quiet -- mode=shell"' in text and "panic-test" in text, "both boots"
+    [pack] = re.findall(r"mkinitramfs\.py(?:\\\n|[^\n])*", text)
+    assert "--init" not in pack, "the default init, its mode from the cmdline"
     rc = splash_screen.main([
         "watch", "--qmp", str(tmp_path / "q.sock"), "--shots", str(tmp_path),
         "--serial", str(tmp_path / "serial.log"), "--splash", str(tmp_path),
