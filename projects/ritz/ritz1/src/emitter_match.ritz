@@ -317,6 +317,8 @@ fn carrier_payload_ptr_primitive(s: *EmitterState, arm: *MatchArm, enum_name: St
         # `get_mut` returned.  An i64 binding has no pointee, so `*v = x`
         # could not be typed.
         rest = decl.skip(7)
+    else if decl.starts_with("ref_")
+        rest = decl.skip(4)
     if rest.ptr == null or rest.len <= 0
         return TypeKind.Void
     primitive_type_from_name(rest)
@@ -347,6 +349,10 @@ fn emit_struct_payload_bind(s: *EmitterState, arm: *MatchArm, slot_reg: i32, enu
     if sel < 0
         sel = 0   # Result / Option: the payload is at offset 0
     let pay_ptr: i32 = emit_payload_ptr(s, slot_reg, enum_name, sel)
+    if s.fcx.match_binds == PayloadBind.InPlace
+        add_local_struct(s, arm_inner_name(arm), pay_ptr, TypeKind.Struct, st_name)
+        lv_set_in_place(local_at(s, (s.fcx.locals.len() as i32) - 1))
+        return
     let val: i32 = next_reg(s)
     emit_struct_load_or_defer(s, TypeKind.Struct, val, st_name, pay_ptr, no_name())
     let alloca_reg: i32 = next_reg(s)
@@ -679,13 +685,15 @@ fn payload_bool_kind(s: *EmitterState, arm: *MatchArm, enum_name: StrView) -> i3
     if unnamed(enum_name)
         return BK_UNSURE
     if is_tagged_enum_type(enum_name)
-        # A `ref_` / `refmut_` payload to a struct or user enum binds as a
-        # pointer, so note it as one; a primitive pointee keeps the i64
-        # binding.  This is the same predicate carrier_payload_ptr_struct
-        # uses, so the note and the local agree.
+        # A `ref_` / `refmut_` payload binds as a pointer, so note it as one:
+        # to a struct or user enum by carrier_payload_ptr_struct's predicate,
+        # to a primitive by carrier_payload_ptr_primitive's, so the note and
+        # the local agree.
         let decl: StrView = tagged_payload(s, enum_name, arm_payload_sel(arm))
         let k: i32 = mangled_ref_prefix(decl)
         if k > 0 and is_concrete_payload_type(s, decl.skip(k as i64), 1) == 1
+            return BK_PTR
+        if k > 0 and carrier_payload_ptr_primitive(s, arm, enum_name) != TypeKind.Void
             return BK_PTR
         return bk_tagged_binding(enum_name, arm_payload_sel(arm))   # `ptr_T` too
     let uf: *StructField = user_enum_tuple_field(s.sym.mono.pctx, enum_name, user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(-1))
@@ -765,7 +773,7 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
     let is_wildcard_name: bool = arm.pattern_inner_name.len == 1 and *arm.pattern_inner_name.ptr == '_'
     if is_wildcard_name
         return
-    if s.fcx.match_lends and scrut_slot != 0 and not unnamed(enum_name)
+    if s.fcx.match_binds == PayloadBind.Lend and scrut_slot != 0 and not unnamed(enum_name)
         emit_lent_payload_bind(s, arm, scrut_slot, enum_name)
         return
     var pay_struct: StrView = no_name()
@@ -807,6 +815,9 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
     # its integer type, i64 / u64 too, for the
     # lossy-conversion check (narrow_note_binding).
     var bind_it: TypeKind = TypeKind.Void
+    # the payload itself, when the match binds in place and the payload is
+    # stored as the local's type
+    var in_place_ptr: i32 = 0
     if scrut_slot != 0 and not unnamed(enum_name)
         # Result/Option: 0 Ok-Some, 1 Err; a user enum: the variant's own
         # tag, for its width.
@@ -814,10 +825,13 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
         let uvi: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(-1)
         if uvi >= 0
             pay_variant = uvi
-        payload_reg = emit_variant_payload(s, scrut_slot, enum_name, pay_variant)
+        let pay_ptr: i32 = emit_payload_ptr(s, scrut_slot, enum_name, pay_variant)
+        payload_reg = emit_tagged_payload_load(s, pay_ptr, enum_name, pay_variant)
         bind_ft = tagged_enum_float_type(s, enum_name, pay_variant)
         bind_nt = tagged_enum_narrow_int_type(s, enum_name, pay_variant)
         bind_it = tagged_enum_int_type(s, enum_name, pay_variant)
+        if s.fcx.match_binds == PayloadBind.InPlace and payload_fills_slot(s, enum_name, pay_variant, bind_ft, bind_nt)
+            in_place_ptr = pay_ptr
     else
         # Non-enum scrutinee (shouldn't reach here in practice).
         payload_reg = scrut_reg
@@ -834,12 +848,16 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
         let narrow_reg: i32 = next_reg(s)
         format_into(s, "  %.{narrow_reg} = trunc i64 %.{payload_reg} to {bind_llvm}\n")
         payload_reg = narrow_reg
-    let alloca_reg: i32 = next_reg(s)
-    entry_alloca_reg_begin(s, alloca_reg)
-    format_into(s, "{bind_llvm}  ; match payload bind\n")
-    entry_alloca_reg_end(s)
-    emit_store_typed(s, bind_llvm, payload_reg, alloca_reg)
-    add_local(s, arm_inner_name(arm), alloca_reg, bind_type)
+    if in_place_ptr != 0
+        add_local(s, arm_inner_name(arm), in_place_ptr, bind_type)
+        lv_set_in_place(local_at(s, (s.fcx.locals.len() as i32) - 1))
+    else
+        let alloca_reg: i32 = next_reg(s)
+        entry_alloca_reg_begin(s, alloca_reg)
+        format_into(s, "{bind_llvm}  ; match payload bind\n")
+        entry_alloca_reg_end(s)
+        emit_store_typed(s, bind_llvm, payload_reg, alloca_reg)
+        add_local(s, arm_inner_name(arm), alloca_reg, bind_type)
     narrow_note_binding(s, arm_inner_name(arm), bind_it)
     # A fn-typed payload (`Paint(fn(@&Buf))`) binds a callee: its calls take
     # the variant field's signature, not i64s.
@@ -903,7 +921,11 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     # `other as i32` sees a discriminant naming no variant.  ritz0's twin is
     # `binds_scrutinee` in _emit_enum_match.
     if arm.pattern_kind == PAT_IDENT and not unnamed(enum_name)
-        if arm_binds_enum_value(s.sym.mono.pctx, arm, enum_name)
+        let binds_value: bool = arm_binds_enum_value(s.sym.mono.pctx, arm, enum_name)
+        if binds_value and s.fcx.match_binds == PayloadBind.InPlace and scrut_slot != 0
+            add_local_struct(s, arm_name(arm), scrut_slot, TypeKind.Struct, enum_name)
+            lv_set_in_place(local_at(s, (s.fcx.locals.len() as i32) - 1))
+        else if binds_value
             let enum_bind: i32 = next_reg(s)
             entry_alloca_reg_begin_named(s, enum_bind)
             emit_name(s, enum_name)
@@ -2204,6 +2226,34 @@ fn match_scrutinee_is_addr(scr: *Expr) -> bool
         return true
     false
 
+# `e` is reached through a reference: `*r`, a field of a reference local or
+# of a payload bound in place, or such a payload itself.
+fn match_reached_through_ref(s: *EmitterState, e: *Expr) -> bool
+    var root: *Expr = e
+    while root.kind == ExprKind.Member and root.left != null
+        root = root.left
+    if root.kind == ExprKind.Unary and root.op == OpKind.Deref
+        return true
+    if root.kind != ExprKind.Ident
+        return false
+    let loc: *LocalVar = find_local_struct_name(s, ident_sv(root))
+    if loc == null
+        return false
+    if lv_in_place(loc)
+        return true
+    let k: TypeKind = lv_var_type(loc)
+    root != e and (k == TypeKind.Ref or k == TypeKind.MutRef or k == TypeKind.Ptr)
+
+# A scalar payload stored as the type its binding reads: a float, a narrow
+# integer at its own width, or a 64-bit integer.
+fn payload_fills_slot(s: *EmitterState, enum_name: StrView, variant: i32,
+        ft: TypeKind, nt: TypeKind) -> bool
+    if ft != TypeKind.Void or nt != TypeKind.Void
+        return true
+    if tagged_payload_is_ptr(s, enum_name, variant)
+        return false
+    tagged_enum_scalar_bits(s, enum_name, variant).bits == 64
+
 # The `%E` value in a place-scrutinee's slot, for arms that use the register.
 # is `e` a local (a param among them) of type `@E`, E a struct
 # or enum (a match's caller has already resolved it to an enum)?
@@ -2302,13 +2352,13 @@ pub fn emit_match_into(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span
     # ... and whether string arms compare it.
     let outer_str: i32 = s.fcx.match_scrut_str
     s.fcx.match_scrut_str = match_scrutinee_is_strview(s, scrutinee)
-    let outer_lends: bool = s.fcx.match_lends
-    s.fcx.match_lends = match_lends_payload(scrutinee)
+    let outer_binds: PayloadBind = s.fcx.match_binds
+    s.fcx.match_binds = if match_lends_payload(scrutinee) then PayloadBind.Lend else PayloadBind.Copy
     let result: i32 = emit_match_arms(s, scrutinee, arms, span, into)
     s.fcx.match_scrut_kind = outer_kind
     s.fcx.match_scrut_int = outer_int
     s.fcx.match_scrut_str = outer_str
-    s.fcx.match_lends = outer_lends
+    s.fcx.match_binds = outer_binds
     result
 
 fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan, into: *ArrayInto) -> i32
@@ -2380,6 +2430,15 @@ fn emit_match_arms(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: Sr
     var borrowed: bool = false
     if is_enum and not is_ctor and not lent and borrowed_enum_local(s, typed)
         borrowed = true
+    # a scrutinee reached through a reference is the caller's: matched where
+    # it is, its payloads bind in place, so `@a` of one is the payload.
+    var through: bool = false
+    let by_ref: bool = is_addr or lent or borrowed
+    if is_enum and not is_ctor and not by_ref and match_reached_through_ref(s, typed)
+        through = not (own_type_is_move_only(s, enum_name) and own_scrutinee_moved(s, typed))
+        from_place = from_place or through
+    if is_enum and s.fcx.match_binds == PayloadBind.Copy and (by_ref or through)
+        s.fcx.match_binds = PayloadBind.InPlace
 
     # Evaluate scrutinee.  For `@place` the place's own address (a `ptr`;
     # `@expr` as a value is a ptrtoint'd i64) is the slot.

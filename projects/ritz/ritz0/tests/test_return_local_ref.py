@@ -133,6 +133,9 @@ ADDRESSES = {
     "self_by_value_field": ("impl C\n    fn g(self) -> @i32\n        return ^@self.x\n", "self"),
     "self_by_value_field_tail": ("impl C\n    fn g(self) -> @i32\n        ^@self.x\n", "self"),
     "pattern_binding": ("fn f(e: E) -> @C\n    match e\n        V(c) => return ^@c\n        N => return null\n", "c"),
+    # A payload bound in place (§8.2) is in its scrutinee's place.
+    "pattern_binding_in_place": ("fn f(e: E) -> @C\n    match @e\n        V(c) => return ^@c\n"
+                                 "        N => return null\n", "e"),
     "loop_binding": ("fn f(a: [2]C) -> @C\n    for c in a\n        return ^@c\n    null\n", "c"),
     "grouped": ("fn f() -> @C\n" + C1 + "    return (^@c)\n", "c"),
     "method": ("impl C\n    fn g(self: @C, d: C) -> @C\n        return ^@d\n", "d"),
@@ -261,6 +264,15 @@ ALLOWED = {
     "pointer_element": ("fn g(p: *i32) -> *i32\n    return @p[1]\n",
                         "var a: [2]i32 = [1, 2]\n    *g(@a[0]) = 7\n    c.x = a[1]", 7),
     "deref": ("fn g(p: *C) -> *C\n    return @*p\n", "let r = g(@c)\n    r.x = 8", 8),
+    # A payload bound in place behind a reference is the caller's (§8.2).
+    "payload_through_a_reference": ("fn g(e: @E) -> @C\n    match e\n        V(d) => return @d\n"
+                                    "        N => return null\n",
+                                    "let e = E.V(C { x: 4 })\n    c.x = g(@e).x", 4),
+    "payload_through_a_deref": ("fn g(e: @E) -> @C\n    match *e\n        V(d) => return @d\n        N => return null\n",
+                                "let e = E.V(C { x: 5 })\n    c.x = g(@e).x", 5),
+    "catch_all_through_a_deref": ("fn g(e: @E) -> @E\n    match *e\n        N => e\n        other => @other\n",
+                                  "let e = E.V(C { x: 6 })\n    match *g(@e)\n        V(d) => c.x = d.x\n"
+                                  "        N => c.x = 0", 6),
     "pointer_in_an_array": ("fn g(a: [1]*C) -> *i32\n    return @a[0].x\n",
                             "var a: [1]*C = [@c]\n    *g(a) = 9\n    c.x = c.x", 9),
     "binding_through_a_pointer": ("fn g(p: *C) -> *i32\n    let q: *i32 = @p.x\n    return q\n", "*g(@c) = 3", 3),

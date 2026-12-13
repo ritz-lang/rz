@@ -39,7 +39,8 @@ def _arms_join(incoming: list) -> bool:
 class PatternEmitter:
     """Pattern and match emission for `LLVMEmitter`; mixed in with its bases."""
 
-    def _bind_arm_name(self, name: str, val: ir.Value, ty: ir.Type) -> None:
+    def _bind_arm_name(self, name: str, val: ir.Value, ty: ir.Type,
+                       place: Optional[ir.Value] = None) -> None:
         """Bind an arm's name (a payload's, or the arm's own) for its body.
 
         Name lookup tries `self.locals` (the `var`s) before `self.params`, and a
@@ -52,10 +53,15 @@ class PatternEmitter:
         The binding is immutable, as a `let` is (LANGUAGE_SPEC §8.2): it
         holds a copy, so a write through it would be lost. _arm_values marks
         it for _let_place.
+
+        `place` is the payload's own address when the match binds in place
+        (_lent_scrutinee_place): `@name` is then that address.
         """
         self.locals.pop(name, None)
         self.params[name] = (val, ty)
         self._arm_values[name] = val
+        if place is not None:
+            self._arm_places[name] = (val, place)
 
     def _emit_match(self, expr: rast.Match) -> ir.Value:
         """Emit a match expression.
@@ -69,8 +75,10 @@ class PatternEmitter:
             self._check_lowered_try(expr, built[1])
             return self._emit_enum_match(expr, *built)
 
-        # Emit the match expression
-        match_val = self._emit_expr(expr.expr)
+        # A scrutinee reached through a reference is matched where it is.
+        place = self._lent_scrutinee_place(expr.expr)
+        match_val = place if place is not None else self._emit_expr(expr.expr)
+        in_place = place is not None or self._is_ref_scrutinee(expr.expr)
 
         # A StrView compares with string literal arms (§8.2);
         # nothing else takes one.
@@ -92,7 +100,7 @@ class PatternEmitter:
         enum_name = self._get_enum_name_from_expr(enum_src)
         if enum_name and enum_name in self.enum_types:
             self._check_lowered_try(expr, enum_name)
-            return self._emit_enum_match(expr, match_val, enum_name)
+            return self._emit_enum_match(expr, match_val, enum_name, in_place)
 
         # Source-level classification can fail — a UFCS method-call scrutinee
         # (`match v.pop()`) or an unqualified constructor (`match Holds(1)`,
@@ -111,7 +119,7 @@ class PatternEmitter:
         for enum_name, (enum_ty, _) in self.enum_types.items():
             if scrut_ty == enum_ty:
                 self._check_lowered_try(expr, enum_name)
-                return self._emit_enum_match(expr, match_val, enum_name)
+                return self._emit_enum_match(expr, match_val, enum_name, in_place)
         self._check_lowered_try(expr, None)
 
         # Check if matching on an integer type
@@ -123,6 +131,58 @@ class PatternEmitter:
         # the pattern rather than with the generic "not supported" below.
         self._refuse_char_arms(expr, False)
         raise NotImplementedError(f"Match on type {match_val.type} not yet supported")
+
+    def _is_ref_scrutinee(self, scrut: rast.Expr) -> bool:
+        """`match @place`, or a scrutinee whose type is a reference: the
+        match reads the enum it addresses."""
+        if isinstance(scrut, rast.Grouped):
+            return self._is_ref_scrutinee(scrut.expr)
+        if isinstance(scrut, rast.UnaryOp) and scrut.op in ('@', '&'):
+            return True
+        return isinstance(self._infer_ritz_type(scrut), (rast.RefType, rast.PtrType))
+
+    def _through_ref(self, place: rast.Expr) -> bool:
+        """A field step of `place` reads through a reference or pointer, or
+        it starts at `*r` or at a payload bound in place."""
+        while isinstance(place, (rast.Field, rast.Grouped)):
+            if isinstance(self._infer_ritz_type(place.expr), (rast.RefType, rast.PtrType)):
+                return True
+            place = place.expr
+        if isinstance(place, rast.Ident):
+            return self._arm_place(place.name) is not None
+        return isinstance(place, rast.UnaryOp) and place.op == '*'
+
+    def _lent_scrutinee_place(self, scrut: rast.Expr) -> Optional[ir.Value]:
+        """The address of an enum scrutinee reached through a reference
+        (`*r`, `r.f`, a payload bound in place, a field of one), or None.
+
+        Its payloads are the caller's, as the view check holds them to be
+        (view_life's lent match): they bind in place, so `@a` of one is
+        the payload, not an arm's copy.  Only an enum's place; any other
+        scrutinee is read as a value."""
+        if isinstance(scrut, rast.Grouped):
+            return self._lent_scrutinee_place(scrut.expr)
+        if not self._through_ref(scrut):
+            return None
+        ty = self._infer_ritz_type(scrut)
+        if not isinstance(ty, rast.NamedType) or not self._names_enum(ty):
+            return None
+        outer_use, outer_deref = self._index_use, self._deref_use_now
+        self._index_use, self._deref_use_now = "read", None
+        try:
+            place = self._emit_lvalue_addr(scrut, rvalue_root=True)
+        finally:
+            self._index_use, self._deref_use_now = outer_use, outer_deref
+        if not isinstance(place.type, ir.PointerType):
+            return None
+        return place
+
+    def _names_enum(self, ty: rast.NamedType) -> bool:
+        """`ty` is an enum, a generic one's instance included."""
+        name = ty.name.split('$', 1)[0]
+        if name in BUILTIN_ENUM_VARIANTS:
+            return True
+        return any(k == ty.name or k.split('$', 1)[0] == name for k in self.enum_types)
 
     def _check_lowered_try(self, expr: rast.Match, enum_name: Optional[str]):
         """An async fn's `?`, lowered to this match (AGAST #5022), is refused
@@ -807,7 +867,30 @@ class PatternEmitter:
         b.unreachable()
         return fn
 
-    def _emit_enum_match(self, expr: rast.Match, enum_val: ir.Value, enum_name: str) -> ir.Value:
+    def _enum_match_slot(self, expr: rast.Match, enum_val: ir.Value, enum_type: ir.Type,
+                         in_place: bool) -> tuple:
+        """(lends, binds in place, the slot the arms read the enum from).
+
+        `match @&place` lends: the arms see the place itself. A scrutinee
+        reached through a reference that the match doesn't own binds its
+        payloads in place: they read as copies, and `@a` is the payload
+        itself. Anything else is stored to a slot of its own; a place
+        (`match self.cmap`) can hand us a pointer to the enum, loaded first."""
+        addresses = (isinstance(enum_val.type, ir.PointerType)
+                     and enum_val.type.pointee == enum_type)
+        lend = expr.lends_payload and addresses
+        in_place = (in_place and addresses and not lend
+                    and not getattr(expr, 'owns_scrutinee', None))
+        if lend or in_place:
+            return lend, in_place, enum_val
+        if addresses:
+            enum_val = self.builder.load(enum_val)
+        slot = self.builder._entry_alloca(enum_type, "match.enum")
+        self.builder.store(enum_val, slot)
+        return lend, in_place, slot
+
+    def _emit_enum_match(self, expr: rast.Match, enum_val: ir.Value, enum_name: str,
+                         in_place: bool = False) -> ir.Value:
         """Emit a match on an enum type with VariantPattern arms.
 
         For Option<i32> match:
@@ -845,20 +928,7 @@ class PatternEmitter:
         self._require_reachable(expr, lambda arms: match_coverage.enum_gap(arms, names),
                                 match_coverage.enum_test(variant_names))
 
-        # Store enum to memory so we can extract tag and data. Matching on a
-        # place (`match self.cmap`) can hand us a pointer to the enum rather
-        # than the value; load through it first.
-        # `match @&place` lends: the arms see the place itself, not a copy.
-        lend = expr.lends_payload and isinstance(enum_val.type, ir.PointerType) \
-            and enum_val.type.pointee == enum_type
-        if lend:
-            enum_alloca = enum_val
-        else:
-            if (isinstance(enum_val.type, ir.PointerType)
-                    and enum_val.type.pointee == enum_type):
-                enum_val = self.builder.load(enum_val)
-            enum_alloca = self.builder._entry_alloca(enum_type, "match.enum")
-            self.builder.store(enum_val, enum_alloca)
+        lend, in_place, enum_alloca = self._enum_match_slot(expr, enum_val, enum_type, in_place)
         # A match owns a scrutinee it moved (set by the move
         # checker): the spill is a nameless binding in a drop scope of its
         # own, dropped after the arms meet unless an arm took its payload.
@@ -973,7 +1043,8 @@ class PatternEmitter:
                             field_type.span, field_type, mutable=True)
                     elif isinstance(field_pattern, rast.IdentPattern):
                         field_val = self.builder.load(field_ptr)
-                        self._bind_arm_name(field_pattern.name, field_val, llvm_field_type)
+                        self._bind_arm_name(field_pattern.name, field_val, llvm_field_type,
+                                            field_ptr if in_place else None)
                         # Also store the Ritz type for field access on reference types
                         self.ritz_types[field_pattern.name] = field_type
                         if scrut_flag is not None and takes:
@@ -998,7 +1069,8 @@ class PatternEmitter:
                     None, rast.NamedType(None, enum_name, []), mutable=True)
             elif binds_scrutinee:
                 scrut_val = self.builder.load(enum_alloca)
-                self._bind_arm_name(pattern.name, scrut_val, enum_type)
+                self._bind_arm_name(pattern.name, scrut_val, enum_type,
+                                    enum_alloca if in_place else None)
                 self.ritz_types[pattern.name] = rast.NamedType(None, enum_name, [])
                 if scrut_flag is not None and takes:
                     # The binding took the scrutinee (its drop flag is
