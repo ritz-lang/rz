@@ -21,7 +21,7 @@ import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.span { span_empty, span_from_ptr, span_from_vec }
+import ritzlib.span { Span, span_empty, span_from_ptr, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
@@ -29,6 +29,7 @@ import ritzlib.sys { ECHO, ICANON, Termios, Winsize }
 import ritzlib.term { Pty, pty_open, set_winsize, tcgetattr }
 import ritzlib.testlib { exec_capture, sandbox_path }
 import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
 import ssh.config_scan { StrictHostKeyChecking }
@@ -41,6 +42,7 @@ import test.support.sshd {
 const SKIP_STATUS: i32 = 77
 const WAIT_MS: i64 = 10000
 const SSH: StrView = "build/debug/ssh"
+const EXITED_MS: i64 = 500          # ample for `sh -c printf` to write and exit
 
 # Our ssh on a pty, and everything it printed so far.
 struct PtyChild
@@ -106,14 +108,6 @@ fn scene_or_skip(name: StrView, permit_tty: bool) -> Option<Scene>
 # checking the host key as `checking` says.
 [[test_helper]]
 fn spawn_ssh(scene: @Scene, checking: StrictHostKeyChecking) -> Option<PtyChild>
-    var pty: Pty = match pty_open()
-        Ok(opened) => opened
-        Err(_) =>
-            assert false, "a pty opens"
-            return None
-    let size: Winsize = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
-    assert set_winsize(pty.master.raw(), @size).is_ok(), "the pty has a size"
-    let before: Termios = tcgetattr(pty.master.raw()).unwrap()
     let user: StrView = env_get("USER").unwrap_or("root")
     var home: String = string_new()
     format_into(@&home, "HOME={scene.dir.as_view()}")
@@ -130,12 +124,25 @@ fn spawn_ssh(scene: @Scene, checking: StrictHostKeyChecking) -> Option<PtyChild>
         "-o", check.as_view(), "-o", known.as_view(),
         "-i", scene.key.as_view(), "-p", port.as_view(), "127.0.0.1"
     ]
+    spawn_on_pty("/usr/bin/env", @args)
+
+# Start `path` with argv `args` and a 24x80 pty as its controlling terminal.
+[[test_helper]]
+fn spawn_on_pty(path: StrView, args: Span<StrView>) -> Option<PtyChild>
+    var pty: Pty = match pty_open()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "a pty opens"
+            return None
+    let size: Winsize = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
+    assert set_winsize(pty.master.raw(), @size).is_ok(), "the pty has a size"
+    let before: Termios = tcgetattr(pty.master.raw()).unwrap()
     var slave: Fd = match pty.open_slave()
         Ok(fd) => fd
         Err(_) =>
             assert false, "the pty's slave opens"
             return None
-    var cmd: Command = command("/usr/bin/env", @args)
+    var cmd: Command = command(path, args)
     cmd.stdin_from(@slave)
     cmd.stdout_to(@slave)
     cmd.stderr_to(@slave)
@@ -192,18 +199,29 @@ impl PtyChild
     fn send(self: @&PtyChild, keys: StrView) -> bool
         self.pty.master.write_str(keys).is_ok()
 
-    # ssh's exit code, waiting up to WAIT_MS while draining its output.
+    # The child's exit code, waiting up to WAIT_MS while reading its output,
+    # and everything it wrote before it exited.
     fn exit_code(self: @&PtyChild) -> Option<i32>
         let deadline: i64 = now_millis() + WAIT_MS
         while now_millis() < deadline
             match self.child.try_wait()
                 Ok(found) =>
                     match found
-                        Some(code) => return Some(code)
+                        Some(code) =>
+                            self.drain()
+                            return Some(code)
                         None => pass
                 Err(_) => return None
             self.pump(50)
         None
+
+    # Read the terminal to its hang-up, within WAIT_MS. A child's last bytes
+    # can still be on their way to the master when its exit is seen.
+    fn drain(self: @&PtyChild)
+        let deadline: i64 = now_millis() + WAIT_MS
+        var left: i64 = WAIT_MS
+        while left > 0 and self.pump(left)
+            left = deadline - now_millis()
 
     # True when the terminal's line discipline is back as it was.
     fn terminal_restored(self: @PtyChild) -> bool
@@ -212,6 +230,21 @@ impl PtyChild
                 let mask: u32 = ICANON | ECHO
                 (now.c_lflag & mask) == (self.before.c_lflag & mask)
             Err(_) => false
+
+[[test]]
+fn test_pty_child_exit_code_reads_what_the_child_wrote_before_it_exited() -> i32
+    let args: [3]StrView = ["sh", "-c", "printf said-and-gone"]
+    var child: PtyChild = match spawn_on_pty("/bin/sh", @args)
+        Some(c) => c
+        None => return 1
+    sleep_ms(EXITED_MS)                 # read nothing until it has gone
+    match child.exit_code()
+        Some(code) =>
+            assert code == 0, "the child exits cleanly"
+        None =>
+            assert false, "the child exits"
+    assert child.seen.as_view().contains("said-and-gone"), "its last words are read"
+    0
 
 [[test]]
 fn test_ssh_terminal_session_runs_a_typed_command_and_exits_with_its_status() -> i32
