@@ -27,6 +27,7 @@ object as build.py does, links and runs.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -629,6 +630,91 @@ def a_private_type_conflicts_with_nothing_in_an_importer(compiler, tmp_path):
             "        Mode.Slow => 10\n"
             "    (make() + h.at) as i32 + make_b() + m + c\n")
     assert _run(compiler, tmp_path, {"pa": PA, "pb": PB, "main": main}) == 71
+
+
+# Field for field the same as another file's `Area` and `Mode`, and still its
+# own file's types: imaging gif_decode.ritz's private `struct Area` beside
+# prism apphost/surface.ritz's `pub struct Area`.
+GA = """\
+struct Area
+    x: i64
+    y: i64
+
+impl Area
+    fn sum(self: Area) -> i64
+        self.x + self.y
+
+enum Mode
+    Off
+    On(i64)
+
+impl Mode
+    fn get(self: Mode) -> i64
+        match self
+            Mode.On(k) => k
+            Mode.Off => 0
+
+pub fn ga() -> i64
+    let a = Area { x: 1, y: 2 }
+    a.sum() + Mode.On(4).get()
+"""
+
+GB = """\
+pub struct Area
+    x: i64
+    y: i64
+
+pub enum Mode
+    Off
+    On(i64)
+
+impl Area
+    pub fn sum(self: Area) -> i64
+        self.x - self.y
+"""
+
+
+@_row
+def an_identical_private_type_keeps_its_own_impl(compiler, tmp_path):
+    """ga and gc each declare a private Area and Mode with an impl, and gb
+    a pub Area and Mode of the same fields and variants, which main uses.
+    Each file's methods run on its own type: 3 + 4, 2 * 5 + 3 * 10, 9 - 4,
+    and main's 1."""
+    gc = (GA.replace("self.x + self.y", "self.x * self.y")
+          .replace("Mode.On(k) => k\n", "Mode.On(k) => k * 10\n")
+          .replace("pub fn ga()", "pub fn gc()")
+          .replace("Area { x: 1, y: 2 }", "Area { x: 2, y: 5 }")
+          .replace("Mode.On(4)", "Mode.On(3)"))
+    main = ("import ga { ga }\nimport gb { Area, Mode }\nimport gc { gc }\n\n"
+            "fn main() -> i32\n"
+            "    let a = Area { x: 9, y: 4 }\n"
+            "    let m: i64 = match Mode.On(1)\n"
+            "        Mode.On(k) => k\n"
+            "        Mode.Off => 0\n"
+            "    (ga() + gc() + a.sum() + m) as i32\n")
+    files = {"ga": GA, "gb": GB, "gc": gc, "main": main}
+    assert _run(compiler, tmp_path, files) == 7 + 40 + 5 + 1
+
+
+def _sum_symbol(compiler, tmp_path, name):
+    """The symbol `name`.ritz's object defines for its `Area.sum`."""
+    proc, ll = _compile(compiler, tmp_path, name)
+    assert proc.returncode == 0, f"{compiler} rejected {name}:\n{proc.stderr}{proc.stdout}"
+    found = re.findall(r'^define [^@]*@"?(Area_sum__[0-9a-f]+)', ll.read_text(), re.M)
+    assert len(found) == 1, f"{compiler}: {name} defines {found}"
+    return found[0]
+
+
+@_row
+def a_private_types_method_symbol_carries_its_file(compiler, tmp_path):
+    """A private type's method symbol keys its text and its file: two files'
+    `Area_sum` are two symbols, and ritz0 and ritz1 spell each alike, as a
+    generic instance in one compiler's object calls into the other's."""
+    _write(tmp_path, {"ga": GA, "gc": GA.replace("pub fn ga()", "pub fn gc()")})
+    ga, gc = (_sum_symbol(compiler, tmp_path, n) for n in ("ga", "gc"))
+    assert ga != gc, f"{compiler}: ga's and gc's Area.sum are both {ga}"
+    if compiler != "ritz0":
+        assert ga == _sum_symbol("ritz0", tmp_path, "ga")
 
 
 @_row

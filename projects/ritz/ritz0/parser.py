@@ -58,6 +58,21 @@ def decl_key(tokens: List[Token], start: int, end: int) -> int:
     return h
 
 
+def type_key(tokens: List[Token], start: int, end: int, is_pub: bool) -> int:
+    """The key a type declared by tokens[start:end] gives its methods'
+    symbols: decl_key, and for a non-`pub` type its file's symbol_file_key
+    after a NUL.  A private type is its own file's (§15.3), so another
+    file's of the same text is another type, with methods of their own
+    symbols.  ritz1's sv_decl_key computes the same."""
+    h = decl_key(tokens, start, end)
+    if is_pub or start >= len(tokens) or not tokens[start].span.file:
+        return h
+    from module_interface import symbol_file_key
+    for b in b"\0" + symbol_file_key(tokens[start].span.file).encode():
+        h = ((h ^ b) * _FNV_PRIME) & _MASK64
+    return h
+
+
 CLOSURE_REFUSED = ("closures aren't supported: write a named fn and pass it by "
                    "name (§5.5)")
 
@@ -2715,7 +2730,7 @@ class Parser:
         return rast.StructDef(span, name_tok.value, fields,
                               type_params=type_params, type_param_bounds=type_param_bounds,
                               is_pub=is_pub, attrs=attrs,
-                              decl_key=decl_key(self.tokens, key_start, self.pos))
+                              decl_key=type_key(self.tokens, key_start, self.pos, is_pub))
 
     def parse_enum(self, is_pub: bool = False) -> rast.EnumDef:
         """Parse an enum definition.
@@ -2840,7 +2855,7 @@ class Parser:
         enum_def = rast.EnumDef(span, name_tok.value, variants,
                                 type_params=type_params, type_param_bounds=type_param_bounds,
                                 is_pub=is_pub, repr=repr_type,
-                                decl_key=decl_key(self.tokens, key_start, self.pos))
+                                decl_key=type_key(self.tokens, key_start, self.pos, is_pub))
         _check_discriminants(enum_def)
         return enum_def
 
@@ -3011,7 +3026,7 @@ class Parser:
         self._expect(TokenType.EQ)
         target = self.parse_type()
         return rast.TypeAlias(span, name, target, is_pub=is_pub,
-                              decl_key=decl_key(self.tokens, key_start, self.pos))
+                              decl_key=type_key(self.tokens, key_start, self.pos, is_pub))
 
     def parse_trait_method_sig(self) -> rast.TraitMethodSig:
         """Parse a method signature in a trait definition (no body).

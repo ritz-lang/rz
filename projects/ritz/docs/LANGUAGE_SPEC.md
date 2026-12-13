@@ -7725,7 +7725,9 @@ with no importer's own type of its name, nor with another import's private one.
 A type that a module reaches only through its own plain `import` is
 not in its importers' namespaces (§15.4), so it conflicts with nothing there.
 The two are two types, and each file's code means the one it sees. An identical
-repeat is one definition, not two. Here `ritzlib.box` imports `ritzlib.memory`,
+repeat in one file, or of two `pub` types, is one definition, not two; a
+private type is its own file's however alike another file's is, and so are its
+methods. Here `ritzlib.box` imports `ritzlib.memory`,
 whose `Heap` this file never sees, so its own `Heap` builds:
 
 ```ritz
@@ -7770,10 +7772,10 @@ fn main() -> i32
 
 A bare variant is judged over the enums its file sees. `Comment` is ambiguous
 only where two enums that the file sees both declare it, not because an enum
-some import uses privately declares one too. A method is the symbol `T_m`, so
-two types of one name in one program may not both have a method of one name,
-just as two `pub` fns of one name may not ("Conflicting method symbol
-'Box_get'"). A generic's instance is its own object's copy, and a generated
+some import uses privately declares one too. A method's symbol is `T_m`
+with a key of its type's declaration text, and of its file for a private type,
+so two types of one name in one program may each have a method of one name. A
+generic's instance is its own object's copy, and a generated
 `E.from` carries its enum's file in its symbol, so neither is shared between
 the two types.
 

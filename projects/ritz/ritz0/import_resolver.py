@@ -1564,11 +1564,24 @@ class ImportResolver:
             if other.source_file == source_file:
                 continue
             if isinstance(item, rast.StructDef):
-                if target_key(other) != target_key(item) or self._structs_equal(other, item):
+                if (target_key(other) != target_key(item)
+                        or self._one_type(other, item, self._structs_equal)):
                     continue
             self._type_twins.setdefault(item.name, []).append(item)
             return True
         return False
+
+    @staticmethod
+    def _one_type(a: rast.Item, b: rast.Item, equal) -> bool:
+        """Are `a` and `b`, of one name and kind, one type: an identical
+        repeat, its second copy dropped?  Only where both are in one
+        namespace: the same file's, or every importer's, `pub` (§15.3).  A
+        private type is its own file's however alike another is, so its
+        impls are its own: it is a twin, renamed in the files that don't
+        see it (_settle_type_twins)."""
+        if not equal(a, b):
+            return False
+        return a.source_file == b.source_file or (a.is_pub and b.is_pub)
 
     def _cross_kind_twin(self, item: rast.Item, source_file: str) -> bool:
         """AGAST #4914 (LANGUAGE_SPEC §15.3): a struct, enum or type alias
@@ -1887,7 +1900,7 @@ class ImportResolver:
             if item.name in self.enums:
                 existing = self.enums[item.name]
                 # Allow duplicate if identical definition
-                if self._enums_equal(existing, item):
+                if self._one_type(existing, item, self._enums_equal):
                     self._type_copies.setdefault(item.name, set()).add(source_file)
                 elif not self._twin_of(item, [existing], source_file):
                     raise ImportError(
@@ -1903,7 +1916,7 @@ class ImportResolver:
             if item.name in self.type_aliases:
                 existing = self.type_aliases[item.name]
                 # Allow duplicate if identical definition
-                if self._type_aliases_equal(existing, item):
+                if self._one_type(existing, item, self._type_aliases_equal):
                     self._type_copies.setdefault(item.name, set()).add(source_file)
                 elif not self._twin_of(item, [existing], source_file):
                     raise ImportError(
