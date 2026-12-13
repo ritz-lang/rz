@@ -3,19 +3,25 @@
 # The grid is the source of truth; this module only turns the rows it says
 # changed into pixels and names the damage a commit carries. The surface
 # keeps the last frame, so a full-screen scroll moves its pixel rows up and
-# only the rows that entered or were written since are rasterised: a page of
-# output costs a page of new cells, not a screen per line.
+# only the rows that entered or were written since are looked at. Of those,
+# only the cells the surface does not already show are rasterised, and each
+# run of them is its own damage rect: a page of output costs a page of new
+# cells, not a screen per line, and one typed character composites one cell.
 #
 # The surface and its glyph painting are angelo's (angelo/src/surface.ritz):
 # red in the low byte, alpha in the high, one row every `stride` bytes, with
 # the stride rounded up to 64.
 
 pub import angelo.surface { Surface, row_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.term_palette { TERM_BACKGROUND, TERM_CURSOR, TERM_FOREGROUND }
 import angelo.surface { Lettering }
 import angelo.pixel { opaque_rgb, pack_pixel }
+import api.display_protocol { MAX_DAMAGE_RECTS }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.font { Face }
+import term.painted { Painted }
 import term.screen { CellRect, Cells, PaintPlan }
 import term.theme { GLASS_ALPHA }
 import types.rect { Rect }
@@ -50,21 +56,40 @@ impl Theme
         pack_pixel(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8,
                    (rgb & 0xFF) as u8, self.alpha)
 
-# What one render changed: the surface-local area to commit, and how many
+# What one render changed: the surface-local areas to commit, and how many
 # cells it rasterised to get there.
 pub struct Paint
-    damage: Rect            # the surface-local area that changed
+    damage: Vec<Rect>       # at most MAX_DAMAGE_RECTS, none empty
     cells: i64              # cells drawn from the grid
 
-# A face and a theme, ready to paint any grid.
+impl Paint
+    # One rect over every damaged area.
+    pub fn bounds(self: @Paint) -> Rect
+        var all: Rect = Rect.zero()
+        for i in 0..self.damage.len()
+            let r: Rect = self.damage.get(i)
+            all = if i == 0 then r else all.union(r)
+        all
+
+# A face and a theme, ready to paint any grid, and what the surface it last
+# painted shows in each cell.
 pub struct Renderer
     face: Face
     theme: Theme
+    shown: Vec<Option<Painted>>     # row-major; None where the surface is unknown
+    shown_cols: i64                 # the grid shape `shown` records
+    shown_rows: i64
 
 impl Renderer
-    # A renderer for `face` in `theme`.
+    # A renderer for `face` in `theme` that knows no cell of the surface.
     pub fn new(face: Face, theme: Theme) -> Renderer
-        Renderer { face: face, theme: theme }
+        Renderer {
+            face: face,
+            theme: theme,
+            shown: vec_new<Option<Painted>>(),
+            shown_cols: 0,
+            shown_rows: 0,
+        }
 
     # The face this renderer paints.
     pub fn face(self: @Renderer) -> Face
@@ -74,67 +99,157 @@ impl Renderer
     # whole grid, since the surface still holds the old size's cells.
     pub fn set_face(self: @&Renderer, face: Face)
         self.face = face
+        self.forget()
+
+    # Know nothing of the surface: the next render with every row dirty
+    # paints all of it. For a surface this renderer did not paint last.
+    pub fn forget(self: @&Renderer)
+        self.shown.clear()
+        self.shown_cols = 0
+        self.shown_rows = 0
 
     # Bring `out` up to date with `cells`; return what changed, or None when
     # nothing did. `out` must hold the frame this renderer last painted for
-    # `cells`: a full-screen scroll moves those pixels up, then only the
-    # rows the grid names and the caret's old and new cells are rasterised.
-    # A scroll of the whole screen or more, or every row dirty, repaints the
-    # surface.
-    pub fn render(self: @Renderer, cells: @&Cells, out: @Surface) -> Option<Paint>
+    # `cells`: a full-screen scroll moves those pixels up, then of the rows
+    # the grid names and the caret's old and new cells, only the cells the
+    # surface does not already show are rasterised, each damaging its own
+    # area. A scroll of the whole screen or more, or every row dirty on a
+    # surface this renderer does not know, repaints the surface.
+    pub fn render(self: @&Renderer, cells: @&Cells, out: @Surface) -> Option<Paint>
         let plan: PaintPlan = cells.take_paint()
         let rows: i64 = cells.rows()
         let cols: i64 = cells.cols()
         if rows <= 0 or cols <= 0 or out.width() <= 0 or out.height() <= 0
             return None
-        let cell_h: i64 = self.face.cell_h()
-        let grid_w: i64 = cols * self.face.cell_w()
-        let full: bool = plan.scroll >= rows or (plan.lo <= 0 and plan.hi >= rows)
-        var lo: i64 = plan.lo
-        var hi: i64 = plan.hi
-        var damage: Option<Rect> = None
-        if full
-            lo = 0
-            hi = rows
-            out.fill(0, 0, out.width(), out.height(), self.theme.background())
-        else if plan.scroll > 0
-            out.move_rows_up(plan.scroll * cell_h)
-            damage = Some(Rect.new(0, 0, grid_w as u32, (rows * cell_h) as u32))
+        if rows != self.shown_rows or cols != self.shown_cols
+            self.know_nothing(rows, cols)
+        let every_row: bool = plan.lo <= 0 and plan.hi >= rows
+        if plan.scroll >= rows or (every_row and not self.knows_every_cell())
+            return Some(self.paint_whole(cells, out))
+        var damage: DamageList = DamageList.new()
+        if plan.scroll > 0
+            out.move_rows_up(plan.scroll * self.face.cell_h())
+            self.scroll_up(plan.scroll)
+            damage.add(Rect.new(0, 0, (cols * self.face.cell_w()) as u32,
+                                (rows * self.face.cell_h()) as u32))
         var painted: i64 = 0
-        if lo < hi
-            if not full
-                out.fill(0, lo * cell_h, grid_w, (hi - lo) * cell_h, self.theme.background())
-            for row in lo..hi
-                for col in 0..cols
-                    let cursor: bool = cells.is_cursor(row, col)
-                    self.paint_cell(cells.cell_at(row, col), row, col, cursor, out)
-            painted = (hi - lo) * cols
-            damage = Some(widen(damage, Rect.new(
-                0, (lo * cell_h) as i32, grid_w as u32, ((hi - lo) * cell_h) as u32
-            )))
-        if not full
-            match outside(plan.caret_before, lo, hi)
-                Some(at) =>
-                    damage = Some(widen(damage, self.repaint_cell(cells, at, out)))
-                    painted += 1
-                None => pass
-            match outside(plan.caret_after, lo, hi)
-                Some(at) =>
-                    damage = Some(widen(damage, self.repaint_cell(cells, at, out)))
-                    painted += 1
-                None => pass
-        match damage
-            Some(rect) => Some(Paint { damage: rect, cells: painted })
-            None => None
+        for row in plan.lo..plan.hi
+            painted += self.refresh_row(cells, row, out, @&damage)
+        match self.refresh_caret(cells, plan.caret_before, plan.lo, plan.hi, out)
+            Some(r) =>
+                damage.add(r)
+                painted += 1
+            None => pass
+        match self.refresh_caret(cells, plan.caret_after, plan.lo, plan.hi, out)
+            Some(r) =>
+                damage.add(r)
+                painted += 1
+            None => pass
+        if damage.is_empty()
+            return None
+        Some(Paint { damage: damage.take(), cells: painted })
 
-    # The one cell `at` over the theme's background; the area it covers.
-    fn repaint_cell(self: @Renderer, cells: @&Cells, at: CellRect, out: @Surface) -> Rect
+    # Every cell over a fresh background, all of the surface damaged.
+    fn paint_whole(self: @&Renderer, cells: @&Cells, out: @Surface) -> Paint
+        out.fill(0, 0, out.width(), out.height(), self.theme.background())
+        let rows: i64 = cells.rows()
+        let cols: i64 = cells.cols()
+        for row in 0..rows
+            for col in 0..cols
+                let cursor: bool = cells.is_cursor(row, col)
+                let cell: Cell = cells.cell_at(row, col)
+                self.paint_cell(cell, row, col, cursor, out)
+                self.shown.set(row * cols + col, Some(Painted.new(cell, cursor)))
+        var damage: Vec<Rect> = vec_new<Rect>()
+        damage.push(Rect.new(0, 0, out.width() as u32, out.height() as u32))
+        Paint { damage: damage, cells: rows * cols }
+
+    # Repaint the cells of `row` the surface does not show, adding each run
+    # of them to `damage` as one rect. The number repainted.
+    fn refresh_row(
+        self: @&Renderer, cells: @&Cells, row: i64, out: @Surface, damage: @&DamageList
+    ) -> i64
+        let cols: i64 = cells.cols()
+        var painted: i64 = 0
+        var run: i64 = -1
+        for col in 0..cols
+            if self.refresh(cells, row, col, out)
+                painted += 1
+                if run < 0
+                    run = col
+            else if run >= 0
+                damage.add(self.cells_rect(row, run, col))
+                run = -1
+        if run >= 0
+            damage.add(self.cells_rect(row, run, cols))
+        painted
+
+    # The caret cell `at`, when it lies outside rows lo..hi (already
+    # refreshed) and the surface does not show it: repaint it and return its
+    # area.
+    fn refresh_caret(
+        self: @&Renderer, cells: @&Cells, at: Option<CellRect>, lo: i64, hi: i64, out: @Surface
+    ) -> Option<Rect>
+        let cell: CellRect = match at
+            Some(c) => c
+            None => return None
+        if cell.row >= lo and cell.row < hi
+            return None
+        let on_grid: bool = cell.row >= 0 and cell.row < self.shown_rows and
+            cell.col >= 0 and cell.col < self.shown_cols
+        if not on_grid
+            return None
+        if not self.refresh(cells, cell.row, cell.col, out)
+            return None
+        Some(self.cells_rect(cell.row, cell.col, cell.col + 1))
+
+    # Repaint the cell at (row, col) when the surface does not show it.
+    # True when it painted. The caller keeps (row, col) on the grid.
+    fn refresh(self: @&Renderer, cells: @&Cells, row: i64, col: i64, out: @Surface) -> bool
+        let cursor: bool = cells.is_cursor(row, col)
+        let now: Painted = Painted.new(cells.cell_at(row, col), cursor)
+        let at: i64 = row * self.shown_cols + col
+        match self.shown.get(at)
+            Some(was) =>
+                if was.same_as(@now)
+                    return false
+            None => pass
         let cell_w: i64 = self.face.cell_w()
         let cell_h: i64 = self.face.cell_h()
-        out.fill(at.col * cell_w, at.row * cell_h, cell_w, cell_h, self.theme.background())
-        let cursor: bool = cells.is_cursor(at.row, at.col)
-        self.paint_cell(cells.cell_at(at.row, at.col), at.row, at.col, cursor, out)
-        Rect.new((at.col * cell_w) as i32, (at.row * cell_h) as i32, cell_w as u32, cell_h as u32)
+        out.fill(col * cell_w, row * cell_h, cell_w, cell_h, self.theme.background())
+        self.paint_cell(now.cell, row, col, cursor, out)
+        self.shown.set(at, Some(now))
+        true
+
+    # The area of columns lo..hi of `row`.
+    fn cells_rect(self: @Renderer, row: i64, lo: i64, hi: i64) -> Rect
+        let cell_w: i64 = self.face.cell_w()
+        let cell_h: i64 = self.face.cell_h()
+        Rect.new((lo * cell_w) as i32, (row * cell_h) as i32,
+                 ((hi - lo) * cell_w) as u32, cell_h as u32)
+
+    # A `rows` by `cols` record with no cell known.
+    fn know_nothing(self: @&Renderer, rows: i64, cols: i64)
+        self.shown.clear()
+        for _ in 0..rows * cols
+            self.shown.push(None)
+        self.shown_rows = rows
+        self.shown_cols = cols
+
+    fn knows_every_cell(self: @Renderer) -> bool
+        for i in 0..self.shown.len()
+            match self.shown.get(i)
+                Some(_) => pass
+                None => return false
+        true
+
+    # Follow the pixels up `n` rows. The rows the move uncovers keep their
+    # pixels, so they keep their record too.
+    fn scroll_up(self: @&Renderer, n: i64)
+        let cols: i64 = self.shown_cols
+        for row in 0..self.shown_rows - n
+            for col in 0..cols
+                self.shown.set(row * cols + col, self.shown.get((row + n) * cols + col))
 
     # One cell: its background, then the glyph's coverage over it.
     fn paint_cell(
@@ -168,15 +283,37 @@ impl Renderer
         if (cell.attrs & ATTR_UNDERLINE) != 0
             out.fill(x0, y0 + cell_h - 1, cell_w, 1, ink)
 
-# The caret cell `at` when it lies outside rows lo..hi, which a render has
-# already repainted with the caret where it is now.
-fn outside(at: Option<CellRect>, lo: i64, hi: i64) -> Option<CellRect>
-    match at
-        Some(cell) => if cell.row >= lo and cell.row < hi then None else Some(cell)
-        None => None
+# Damage rects in the order they were found: a rect below one of the same
+# columns extends it, a rect inside one is dropped, and past
+# MAX_DAMAGE_RECTS they collapse into their bounds.
+struct DamageList
+    rects: Vec<Rect>
 
-# `rect`, or the union of it with the damage so far.
-fn widen(so_far: Option<Rect>, rect: Rect) -> Rect
-    match so_far
-        Some(r) => r.union(rect)
-        None => rect
+impl DamageList
+    fn new() -> DamageList
+        DamageList { rects: vec_new<Rect>() }
+
+    fn is_empty(self: @DamageList) -> bool
+        self.rects.len() == 0
+
+    fn add(self: @&DamageList, r: Rect)
+        if r.is_empty()
+            return
+        for i in 0..self.rects.len()
+            let e: Rect = self.rects.get(i)
+            if e.contains_rect(r)
+                return
+            if e.x == r.x and e.width == r.width and e.bottom() == r.y
+                self.rects.set(i, e.union(r))
+                return
+        if self.rects.len() < MAX_DAMAGE_RECTS
+            self.rects.push(r)
+            return
+        var all: Rect = r
+        for i in 0..self.rects.len()
+            all = all.union(self.rects.get(i))
+        self.rects.clear()
+        self.rects.push(all)
+
+    fn take(self) -> Vec<Rect>
+        self.rects
