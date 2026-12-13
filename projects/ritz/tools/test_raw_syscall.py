@@ -6,10 +6,8 @@ a `const SYS_*` declared in ritzlib/sys.ritz. Comments and string literals
 do not count. Kernel names that ritzlib does not declare (SYS_LOCAL,
 SYS_PAGE_BYTES, and the rest) are not raw syscall numbers.
 
-The allowlist is what H2 leaves on purpose, as repo-relative paths. The
-ten Harland tier-1 children invoke a raw number and check the integer the
-kernel returns. The three ritz0 level tests call the syscall intrinsic at
-that compiler level. ritz1 is not on the list. A new file fails by that
+The allowlist is raw_allowlist.SYSCALL_PROBES, each path with its reason
+(tools/check_duplicates.py reads the same list). A new file fails by that
 path. An allowlist entry whose file no longer offends fails too, so the
 list only shrinks, by deleting the site and the name together.
 """
@@ -20,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from case_table import assert_rows
+from raw_allowlist import SYSCALL_PROBES
 
 REPO = Path(__file__).resolve().parents[3]
 SYS = REPO / "projects" / "ritz" / "ritzlib" / "sys.ritz"
@@ -29,26 +28,7 @@ ARCHIVE = REPO / "projects" / "ritz" / "docs" / "archive"
 CONST_SYS = re.compile(r"^(?:pub\s+)?const\s+(SYS_[A-Za-z0-9_]+)\s*:")
 CALL = re.compile(r"\b(?:__)?syscall[0-6]\b")
 
-# What H2 leaves on purpose. The ten tier-1 children invoke a raw number
-# and check the integer the kernel returns, so a wrapper would test the
-# wrapper. The three ritz0 tests call the syscall intrinsic at that
-# compiler level. Adding a path fails the check. Removing one, once the
-# file stops offending, is how the list shrinks.
-ALLOWLIST = (
-    "projects/harland/tier1/src/cap_child.ritz",
-    "projects/harland/tier1/src/cap_display_child.ritz",
-    "projects/harland/tier1/src/cap_fs_child.ritz",
-    "projects/harland/tier1/src/cap_input_child.ritz",
-    "projects/harland/tier1/src/cap_ipc_child.ritz",
-    "projects/harland/tier1/src/drv_refuse_test.ritz",
-    "projects/harland/tier1/src/minimal_syscall.ritz",
-    "projects/harland/tier1/src/readdir64_child.ritz",
-    "projects/harland/tier1/src/spawn_caps_child.ritz",
-    "projects/harland/tier1/src/tool_io.ritz",
-    "projects/ritz/ritz0/test/test_level11.ritz",
-    "projects/ritz/ritz0/test/test_level14.ritz",
-    "projects/ritz/ritz0/test/test_level6.ritz",
-)
+ALLOWLIST = tuple(SYSCALL_PROBES)
 
 pytestmark = pytest.mark.unit
 

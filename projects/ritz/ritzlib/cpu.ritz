@@ -1,0 +1,86 @@
+# ritzlib/cpu.ritz - x86_64 instructions: TSC, CPUID, XCR0, pause, optimisation barriers
+#
+# Each function wraps one instruction in a safe signature, so a program reads
+# the cycle counter or asks the CPU what it supports without writing `asm`
+# itself. Nothing here allocates or makes a syscall: a kernel, a freestanding
+# service and a hosted program can all import it. Every one is legal at
+# ring 3, and none can fault.
+
+import ritzlib.option { Option }
+
+const LEAF_VENDOR: u32 = 0
+const LEAF_FEATURES: u32 = 1
+const ECX_OSXSAVE: u32 = 0x800_0000        # CPUID.1:ECX bit 27: XGETBV exists
+const XCR0: u32 = 0
+
+# The four registers CPUID leaves its answer in.
+pub struct CpuidRegs
+    eax: u32
+    ebx: u32
+    ecx: u32
+    edx: u32
+
+# CPUID for `leaf` and `subleaf` (ignored by the leaves that have none).
+# A leaf above the maximum (leaf 0's eax) answers what the CPU's highest
+# basic leaf answers, so check the maximum first.
+[[inline]]
+pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidRegs
+    var a: u32 = leaf
+    var b: u32 = 0
+    var c: u32 = subleaf
+    var d: u32 = 0
+    asm x86_64 (inout a: rax, out b: rbx, inout c: rcx, out d: rdx):
+        cpuid
+    CpuidRegs { eax: a, ebx: b, ecx: c, edx: d }
+
+# XCR0 (XGETBV with ecx = 0): the state components the OS saves and
+# restores, i.e. the ones it has enabled. None when the OS has not enabled
+# XGETBV (CPUID.1:ECX.OSXSAVE clear), where the instruction would fault.
+pub fn read_xcr0() -> Option<u64>
+    if cpuid(LEAF_VENDOR, 0).eax < LEAF_FEATURES
+        return None
+    if (cpuid(LEAF_FEATURES, 0).ecx & ECX_OSXSAVE) == 0
+        return None
+    var lo: u32 = 0
+    var c: u32 = XCR0
+    var hi: u32 = 0
+    asm x86_64 (out lo: rax, inout c: rcx, out hi: rdx):
+        xgetbv
+    Some(((hi as u64) << 32) | (lo as u64))
+
+# The time-stamp counter: cycles at the CPU's nominal rate since reset.
+# Monotonic on one CPU; compare readings from different CPUs only where the
+# platform says the TSC is invariant and synchronised.
+[[inline]]
+pub fn read_tsc() -> u64
+    var lo: u32 = 0
+    var hi: u32 = 0
+    asm x86_64 (out lo: rax, out hi: rdx):
+        rdtsc
+    ((hi as u64) << 32) | (lo as u64)
+
+# One turn of a spin-wait (`pause`): the sibling hyperthread and a
+# hypervisor's pause-loop exiting see a spin, not work. The optimiser keeps
+# a loop that calls it, however little else the loop does.
+[[inline]]
+pub fn cpu_relax()
+    asm x86_64:
+        pause
+
+# `x`, through a barrier the optimiser cannot see into: it must produce `x`
+# and may not drop the work that did. Returns its input.
+[[inline]]
+pub fn black_box(x: i64) -> i64
+    var v: i64 = x
+    asm x86_64 (inout v: rax):
+        nop
+    v
+
+# A barrier over `bytes`: the optimiser must assume they are read and may
+# have been written here, so stores before it happen and loads after it are
+# real. Changes nothing.
+[[inline]]
+pub fn black_box_bytes(bytes: [u8])
+    let p: *u8 = bytes.ptr
+    asm x86_64:
+        nopl ({p})

@@ -43,7 +43,7 @@ in `tools/ritzlib_layers.py`, whose check (`make tools-unit`) fails when a
 core module imports a hosted one.
 
 Inside the core, the **bare** modules (`strview`, `option`, `cmp`, `fmt.digits`,
-`path_norm`)
+`path_norm`, `cpu`)
 import only each other, so they reach no allocator: a target with no heap at
 all, such as harland's UEFI loader, imports them (AGAST #4601). The same check
 fails when a bare module imports one that is not bare.
@@ -61,7 +61,7 @@ is hosted on Linux or native on Harland
 | Platform backend | `ritzlib.sys` and the `[[target_os]]` code behind the portable API. Linux numbers on Linux, the Harland ABI on Harland | ritzlib only |
 | Platform-only extras | `ritzlib.harland.*` (capabilities, channels, jobs, shared memory, VM) and `ritzlib.linux.*` (epoll, io_uring), each gated by `[[target_os]]` | programs that are deliberately not portable |
 
-Application code does not call `syscall0`..`syscall6` or `__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant from `ritzlib/sys.ritz`. The check is `tools/test_raw_syscall.py`, collected by `make tools-unit`. A new caller fails by path. The allowlist only shrinks.
+Application code does not call `syscall0`..`syscall6` or `__syscall0`..`__syscall6`, and it does not name a raw `SYS_*` constant from `ritzlib/sys.ritz`. Nor does it write `asm`: `ritzlib.cpu` holds the instructions a program needs (the TSC, CPUID, `pause`, the optimisation barriers). The checks are `tools/test_raw_syscall.py`, collected by `make tools-unit`, and `tools/check_duplicates.py`'s raw-syscall kind. A new caller fails by path. The exceptions, each with its reason, are `tools/raw_allowlist.py`, which only shrinks.
 
 The core reaches the platform only through four hooks it declares
 `extern fn`:
@@ -125,6 +125,7 @@ itself.
    - [harland.abi](#harlandabi) - Native syscall numbers and the records that cross the boundary
    - [harland.stat](#harlandstat) - The Harland file record
    - [sys](#sys) - Raw syscall wrappers
+   - [cpu](#cpu) - x86_64 instructions: TSC, CPUID, XCR0, pause, optimisation barriers
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
@@ -2967,6 +2968,46 @@ fn empty_file() -> Stat
 | `dataset` | `u64` |
 | `ino` | `u64` |
 | `modified` | `Timespec` |
+
+### cpu
+
+**Module**: `ritzlib.cpu`
+
+The x86_64 instructions Ritz has no builtin for, each behind a safe
+signature, so a program reads the cycle counter or asks the CPU what it
+supports without writing `asm`. Bare: it imports nothing, allocates nothing
+and makes no syscall, so a kernel, netd and a hosted program all use it.
+Everything is legal at ring 3 and none can fault: `read_xcr0` checks
+CPUID.1:ECX.OSXSAVE before XGETBV. `asm` outside ritzlib, the kernel and the
+compilers stands only where `tools/raw_allowlist.py` gives its reason.
+
+```ritz
+import ritzlib.cpu { CpuidRegs, cpuid, read_tsc, cpu_relax, black_box }
+
+const LEAF_FEATURES: u32 = 1
+const EDX_TSC: u32 = 0x10                  # CPUID.1:EDX bit 4
+
+fn has_tsc() -> bool
+    let regs: CpuidRegs = cpuid(LEAF_FEATURES, 0)
+    (regs.edx & EDX_TSC) != 0
+
+# Cycles spent in `spins` turns of a spin-wait.
+fn spin_cycles(spins: i64) -> u64
+    let start: u64 = read_tsc()
+    for _ in 0..black_box(spins)
+        cpu_relax()
+    read_tsc() - start
+```
+
+| Item | Shape |
+|------|-------|
+| `CpuidRegs` | `eax`, `ebx`, `ecx`, `edx`: `u32` |
+| `cpuid(leaf: u32, subleaf: u32) -> CpuidRegs` | CPUID; check leaf 0's `eax` (the maximum) first |
+| `read_xcr0() -> Option<u64>` | XCR0, the state the OS saves; `None` without OSXSAVE |
+| `read_tsc() -> u64` | RDTSC: cycles at the nominal rate, monotonic on one CPU |
+| `cpu_relax()` | PAUSE: one turn of a spin-wait; keeps the loop |
+| `black_box(x: i64) -> i64` | `x` through a barrier: the work that made it stays |
+| `black_box_bytes(bytes: [u8])` | the bytes are taken as read and written here |
 
 ### sys
 

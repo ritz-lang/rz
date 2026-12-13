@@ -13,8 +13,9 @@ only fall.
     body-match    a fn whose normalised body equals a public ritzlib fn's
     cross-project a fn whose normalised body is in two or more projects
     raw-syscall   a `syscallN(` call or an `asm` block outside ritzlib, the
-                  kernel and the compiler (H2's raw-syscall check reads the
-                  same list; this one only counts them)
+                  kernel, the compiler and the documented allowlist
+                  (raw_allowlist.py, which H2's raw-syscall check reads too);
+                  an allowlist entry with nothing raw left is reported stale
 
 A body is normalised by dropping comments and blank lines, collapsing
 whitespace and renaming the parameters to p0, p1, ...: two fns that differ in
@@ -39,6 +40,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_no_s_strings import strip_string_content
+from raw_allowlist import ASM_ALLOWED, allowed
 
 REPO = Path(__file__).resolve().parents[3]
 PINS = Path(__file__).with_name("duplicate_pins.toml")
@@ -154,8 +156,10 @@ def families(lib_fns: list) -> dict:
     return out
 
 
-def raw_findings(path: str, text: str) -> list:
-    if path.startswith(RAW_OK):
+def raw_findings(path: str, text: str, documented: bool = True) -> list:
+    """The raw syscalls and asm blocks in `text`; none where they are allowed, and
+    none on the documented allowlist unless `documented` is False."""
+    if path.startswith(RAW_OK) or (documented and allowed(path)):
         return []
     return [(no, "raw-syscall", line.strip()) for no, line in enumerate(text.splitlines(), 1)
             if (code := strip_string_content(line)) and (SYSCALL_RE.search(code) or ASM_RE.match(code))]
@@ -192,6 +196,13 @@ def findings(files: dict) -> dict:
         if found:
             out[p] = sorted(found)
     return out
+
+
+def stale_allowed(files: dict) -> list:
+    """The ASM_ALLOWED entries under which no file of `files` holds anything raw."""
+    live = {e for p, t in files.items() for e in ASM_ALLOWED
+            if (p == e or (e.endswith("/") and p.startswith(e))) and raw_findings(p, t, documented=False)}
+    return sorted(set(ASM_ALLOWED) - live)
 
 
 def library_sources(root: Path = REPO) -> dict:
@@ -272,10 +283,15 @@ def main(argv=None) -> int:
     ap.add_argument("files", nargs="*")
     args = ap.parse_args(argv)
     if args.check or args.report:
-        have = counts(findings(read_tree(REPO)))
+        tree = read_tree(REPO)
+        have = counts(findings(tree))
         pins = load_pins()
+        stale = stale_allowed(tree)
+        for entry in stale:
+            print(f"check_duplicates: {entry} holds no raw syscall or asm any more: "
+                  "take it out of projects/ritz/tools/raw_allowlist.py", file=sys.stderr)
         if args.check:
-            return 0 if check(have, pins) else 1
+            return 0 if check(have, pins) and not stale else 1
         for kind in KINDS:
             print(kind)
             for p in sorted(set(have[kind]) | set(pins[kind])):
