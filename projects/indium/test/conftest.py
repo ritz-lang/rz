@@ -1,10 +1,12 @@
 """pytest configuration for indium's boot tests.
 
-Registers the repository's `integration` marker, so running this directory's
-tests on its own does not warn about an unknown mark.
+Registers the repository's `integration` and `unit` markers, so running this
+directory's tests on its own does not warn about an unknown mark.
 """
 
 
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "integration: boots the guest image (slow, needs QEMU)")
+    config.addinivalue_line(
+        "markers", "unit: no guest, no build: runs in well under a second")

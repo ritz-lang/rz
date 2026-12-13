@@ -1,13 +1,14 @@
 # build_tools.ritz - choosing and provisioning the producer tools.
 #
 # The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
-# producer copy, else the one projects/<name> builds, else a fresh build
-# with build.py exactly as producers.py does. A cached copy is reused only
-# while its manifest proves it current, and a producer is built at most once
-# per run. The producer-build line goes to stderr, so this runs before the
-# target's rebuild line.
+# producer copy, built with build.py and published exactly as producers.py
+# does when it is missing or stale. The copy is reused only while its
+# manifest proves it current, and a producer is built at most once per run.
+# The producer-build line goes to stderr, so this runs before the target's
+# rebuild line.
 
-import ritzlib.fs { is_file, mkdir_all, path_dirname, path_join, read_file, write_file }
+import ritzlib.fs { copy_file, is_file, mkdir_all, path_dirname, path_join, read_file, rename,
+                    write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.json { Json, json_parse }
@@ -28,6 +29,9 @@ import src.clock { run_origin }
 # The compiler the producer build runs, and the one whose fingerprint a
 # cached copy's manifest must match.
 const TOOL_COMPILER: StrView = "ritz0"
+
+# rwxr-xr-x, the mode a published producer copy is given.
+const EXECUTABLE_MODE: i32 = 493
 
 fn tool_env_name(name: StrView) -> String
     var out: String = string_from("RITZ_")
@@ -137,14 +141,6 @@ pub fn producer_dir(root: StrView) -> String
     dir.push_str(root_sha.as_view().take(12))
     dir
 
-# The first of `candidates` its manifest proves current, if any.
-fn current_copy(candidates: @Vec<String>, root: StrView) -> Option<String>
-    for i in 0..candidates.len
-        let path: StrView = candidates[i].as_view()
-        if is_file(path) and producer_is_current(path, root)
-            return Some(string_from(path))
-    None
-
 # True when `record` says the producer failed to build at or after `origin`:
 # during this run, in this process or one sharing its origin.
 fn failed_since(record: StrView, origin: Instant) -> bool
@@ -164,9 +160,10 @@ fn record_failure(record: StrView)
         Err(_) => pass
 
 # The rllvm, razm or rld binary to run: $RITZ_<NAME>, else this tree's
-# producer copy, else the one projects/<name> builds, else build it with
-# build.py exactly as producers.py does. A cached copy is reused only while
-# its manifest proves it current; a stale one is rebuilt.
+# producer copy, built and published first when it is missing or stale. The
+# package's own build/debug/<name> is never served: any `rz build` of the
+# package replaces it, and a target whose provenance records the producer's
+# digest would then rebuild from cold.
 #
 # A producer is built at most once per run. The build holds the producer's
 # lock (the one producers.py takes), so a concurrent rz or build.py waits
@@ -190,12 +187,9 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
     var built: String = string_from(pkg.as_view())
     built.push_str("/build/debug/")
     built.push_str(name)
-    var candidates: Vec<String> = vec_new<String>()
-    candidates.push(path_join(tools_dir.as_view(), name))
-    candidates.push(string_from(built.as_view()))
-    match current_copy(@candidates, root)
-        Some(path) => return Ok(path)
-        None => pass
+    let published: String = path_join(tools_dir.as_view(), name)
+    if producer_is_current(published.as_view(), root)
+        return Ok(published)
 
     let origin: Instant = run_origin()
     match mkdir_all(tools_dir.as_view())
@@ -214,19 +208,97 @@ pub fn ensure_tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Res
             return Err(message)
     # While this process waited, another may have built the producer or
     # failed to.
-    match current_copy(@candidates, root)
-        Some(path) => return Ok(path)
-        None => pass
+    if producer_is_current(published.as_view(), root)
+        return Ok(published)
     var record: String = path_join(tools_dir.as_view(), name)
     record.push_str(".failed")
     if failed_since(record.as_view(), origin)
         var message: String = string_new()
         format_into(@&message, "{name} failed to build above; not retried in this run")
         return Err(message)
-    let outcome: Result<String, String> = build_producer(ctx, name, pkg.as_view(), built.as_view())
+    let outcome: Result<String, String> = build_and_publish(ctx, name, pkg.as_view(),
+                                                            built.as_view(), published.as_view())
     if outcome.is_err()
         record_failure(record.as_view())
     outcome
+
+fn build_and_publish(ctx: @BuildContext, name: StrView, pkg: StrView, built: StrView,
+                     dest: StrView) -> Result<String, String>
+    let fresh: String = build_producer(ctx, name, pkg, built)?
+    publish(name, fresh.as_view(), dest)?
+    Ok(string_from(dest))
+
+# Copy `built` and its manifest to `dest`, as producers.py's _publish does,
+# and only when the copy is the binary the manifest records: another build
+# may have rewritten `built` since this one finished. The caller holds the
+# producer's lock, so the temporary names are its alone, and a failed
+# publish's leftovers are overwritten by the next one. The binary lands
+# before its manifest, so the old manifest never vouches for the new binary.
+fn publish(name: StrView, built: StrView, dest: StrView) -> Result<(), String>
+    var built_manifest: String = string_from(built)
+    built_manifest.push_str(".manifest.json")
+    let record: String = match read_file(built_manifest.as_view())
+        Ok(text) => text
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "{name} built without a readable manifest: {e.message()}")
+            return Err(message)
+    let manifest_path: StrView = built_manifest.as_view()
+    let doc: Json = match json_parse(record.as_view())
+        Ok(j) => j
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "{name} built with a malformed manifest: {manifest_path}")
+            return Err(message)
+    let recorded: StrView = match field_string(@doc, "binary_sha256")
+        Some(s) => s
+        None =>
+            var message: String = string_new()
+            format_into(@&message, "{name}'s manifest records no binary_sha256: {manifest_path}")
+            return Err(message)
+
+    var tmp: String = path_join(path_dirname(dest), ".")
+    tmp.push_str(name)
+    tmp.push_str(".tmp")
+    var tmp_manifest: String = string_from(tmp.as_view())
+    tmp_manifest.push_str(".manifest.json")
+    var dest_manifest: String = string_from(dest)
+    dest_manifest.push_str(".manifest.json")
+
+    match copy_file(built, tmp.as_view(), EXECUTABLE_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot copy {built} to {tmp.as_view()}: {e.message()}")
+            return Err(message)
+    let copied: String = match file_sha256(tmp.as_view())
+        Ok(d) => d
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot hash {tmp.as_view()}: {e.message()}")
+            return Err(message)
+    if not copied.eq(recorded)
+        var message: String = string_new()
+        format_into(@&message, "{built} changed while {name} was being built: retry")
+        return Err(message)
+    match write_file(tmp_manifest.as_view(), record.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot write {tmp_manifest.as_view()}: {e.message()}")
+            return Err(message)
+    match rename(tmp.as_view(), dest)
+        Ok(_) => pass
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot publish {dest}: {e.message()}")
+            return Err(message)
+    match rename(tmp_manifest.as_view(), dest_manifest.as_view())
+        Ok(_) => Ok(())
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot publish {dest_manifest.as_view()}: {e.message()}")
+            Err(message)
 
 # Build projects/<name> at `pkg` with build.py, clang and as, as
 # producers.py does, and return `built`, where the build leaves the binary.

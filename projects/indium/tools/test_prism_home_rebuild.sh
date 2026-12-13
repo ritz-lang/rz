@@ -20,9 +20,13 @@
 #                    gate's boot steps): keep that compiler. `make`'s
 #                    `compiler` step would bring ritz1 up to date, and
 #                    outside the toolchain job's seed it rebuilds it, so
-#                    every object the OS build cached misses.
-# Exit: 0 = unchanged; 1 = the rebuild touched the disk; 3 = a required
-#       tool is missing or the build itself failed (a SETUP ERROR).
+#                    every object the OS build cached misses. The
+#                    first build must then reuse every object: it stops at
+#                    rz's first rebuild line and names the moved inputs
+#                    (tools/rebuild_cause.py) rather than run on cold.
+# Exit: 0 = unchanged; 1 = the rebuild touched the disk, or (SKIP_BUILD=1)
+#       the first build began rebuilding; 3 = a required tool is missing or
+#       the build itself failed (a SETUP ERROR).
 
 set -u
 
@@ -51,10 +55,76 @@ MAKE_ARGS=(-C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE")
 [ -n "${COMPILER:-}" ] && MAKE_ARGS+=(COMPILER="$COMPILER")
 [ "${SKIP_BUILD:-0}" = 1 ] && MAKE_ARGS+=(RITZ1_MAKE=true)
 
+KERNEL_ELF="$PROJECTS_DIR/harland/build/debug/harland.elf"
+
+# Print the inputs of `binary` that moved since it was built. rebuild_cause
+# exits 1 when it named some (the expected case here) and 0 when none moved;
+# anything else is its own failure, said so rather than hidden.
+name_moved_inputs() {
+    local rc=0
+    python3 "$SCRIPT_DIR/rebuild_cause.py" "$1" || rc=$?
+    case $rc in
+        0) echo "  (none of its recorded inputs moved)" ;;
+        1) ;;
+        *) echo "  rebuild_cause.py failed on $1 (exit $rc)" ;;
+    esac
+}
+
+# Stop the build of process group `pgid` at its rebuild line `hammer` and
+# fail, naming the inputs of the cached kernel (and of the target the line
+# names, when that is another binary) that moved since the OS build.
+fail_cold_build() {
+    local pgid=$1 hammer=$2 name manifest
+    kill -TERM -- "-$pgid" 2>/dev/null
+    wait "$pgid" 2>/dev/null
+    {
+        echo "FAIL: the first prism-image build is rebuilding, not reusing the OS build's objects (a cold rebuild runs past the step's cap):"
+        echo "$hammer"
+        echo "  the inputs of the OS build's kernel that moved since it was built:"
+        name_moved_inputs "$KERNEL_ELF"
+        name="$(printf '%s\n' "$hammer" | sed -n 's/.*🔨 \([^ ]*\) <-.*/\1/p')"
+        if [ -n "$name" ] && [ "$name" != harland ]; then
+            manifest="$(find "$PROJECTS_DIR" -path "*/build/debug/$name.elf.manifest.json" -print -quit)"
+            if [ -n "$manifest" ]; then
+                echo "  the inputs of $name that moved:"
+                name_moved_inputs "${manifest%.manifest.json}"
+            fi
+        fi
+    } >&2
+    exit 1
+}
+
+# The first build. Under SKIP_BUILD=1 the OS build left every object of the
+# image current, so this only relinks and packs; rz's first `🔨` line starts
+# a cold rebuild of the kernel and every package. The build runs in its own
+# process group (job control), so stopping it stops rz's compiles too.
+first_prism_image() {
+    local log="$WORK/first-build.log" pgid hammer
+    if [ "${SKIP_BUILD:-0}" != 1 ]; then
+        make "${MAKE_ARGS[@]}" prism-image >/dev/null \
+            || setup_error "the first prism-image build failed"
+        return
+    fi
+    set -m
+    make "${MAKE_ARGS[@]}" prism-image >"$log" 2>&1 &
+    pgid=$!
+    set +m
+    while kill -0 "$pgid" 2>/dev/null; do
+        hammer="$(grep -m1 '🔨' "$log")"
+        [ -n "$hammer" ] && fail_cold_build "$pgid" "$hammer"
+        sleep 0.2
+    done
+    if ! wait "$pgid"; then
+        tail -n 20 "$log" >&2
+        setup_error "the first prism-image build failed"
+    fi
+    hammer="$(grep -m1 '🔨' "$log")"
+    [ -n "$hammer" ] && fail_cold_build "$pgid" "$hammer"
+}
+
 # Each phase's seconds, for the TIME line.
 began=$SECONDS
-make "${MAKE_ARGS[@]}" prism-image >/dev/null \
-    || setup_error "the first prism-image build failed"
+first_prism_image
 first_build=$((SECONDS - began))
 began=$SECONDS
 make "${MAKE_ARGS[@]}" "$STORAGE" >/dev/null \

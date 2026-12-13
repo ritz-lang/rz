@@ -55,8 +55,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -1102,6 +1104,7 @@ def test_gate_prism_steps_are_real_gates_that_run_every_stage_once(tmp_path):
     assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
     assert "unknown stage 'sesion'" in r.stderr, r.stderr
     _home_rebuild_keeps_the_gate_compiler(tmp_path)
+    _home_rebuild_fails_fast_on_a_cold_first_build(tmp_path / "cold")
 
 
 def _all_stages() -> list[str]:
@@ -1160,14 +1163,17 @@ def test_prism_boot_script_reports_where_the_time_went(tmp_path, monkeypatch):
     assert ps.boot_times("harland loader: no kernel yet\n") is None
 
 
-def _run_home_rebuild(tmp_path: Path, skip_build: str | None) -> tuple[subprocess.CompletedProcess, list[str]]:
+def _run_home_rebuild(tmp_path: Path, skip_build: str | None,
+                      prism_image: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
     """test_prism_home_rebuild.sh in a scratch tree, under a `make` that only
     logs its arguments (and creates the qcow2 it is asked for) and a no-op
-    `qemu-img`, so it touches no real source and builds nothing."""
+    `qemu-img`, so it touches no real source and builds nothing.
+    `prism_image` is bash the fake `make` runs for each `prism-image`."""
     tools = tmp_path / "projects" / "indium" / "tools"
     tools.mkdir(parents=True)
     script = tools / "test_prism_home_rebuild.sh"
     script.write_text((INDIUM / "tools" / "test_prism_home_rebuild.sh").read_text())
+    shutil.copy(INDIUM / "tools" / "rebuild_cause.py", tools / "rebuild_cause.py")
     (tmp_path / "projects" / "prism" / "src").mkdir(parents=True)
     (tmp_path / "projects" / "prism" / "src" / "boot.ritz").write_text("")
     bin_dir = tmp_path / "bin"
@@ -1176,7 +1182,9 @@ def _run_home_rebuild(tmp_path: Path, skip_build: str | None) -> tuple[subproces
     (bin_dir / "make").write_text(
         "#!/bin/bash\n"
         f'printf "%s\\n" "$*" >> "{calls}"\n'
-        'case "${@: -1}" in *.qcow2) : > "${@: -1}" ;; esac\n')
+        'case "${@: -1}" in *.qcow2) : > "${@: -1}" ;; esac\n'
+        f'[ "${{@: -1}}" = prism-image ] && {{ {prism_image or ":"} ; }}\n'
+        'exit 0\n')
     (bin_dir / "qemu-img").write_text("#!/bin/bash\n")
     for tool in ("make", "qemu-img"):
         (bin_dir / tool).chmod(0o755)
@@ -1208,6 +1216,45 @@ def _home_rebuild_keeps_the_gate_compiler(tmp_path: Path) -> None:
     r, calls = _run_home_rebuild(tmp_path / "dev", None)
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert len(calls) == 3 and not any("RITZ1_MAKE" in c for c in calls), calls
+
+
+def _home_rebuild_fails_fast_on_a_cold_first_build(tmp_path: Path) -> None:
+    """AGAST #6393: under SKIP_BUILD=1 the OS build left every object
+    current, so the first `make prism-image` reuses them all. When an input
+    of the cached build has moved, rz's first rebuild line (`🔨`) is the
+    start of a cold rebuild of the kernel and every package, minutes past
+    the step's cap. The check stops the build there, quotes the line, names
+    the moved inputs and fails, instead of timing out with no cause; the
+    build it started is not left running. A developer's own run (no
+    SKIP_BUILD) may build cold and is not stopped."""
+    pid_file = tmp_path / "compile.pid"
+    cold = ('echo "  🔨 harland <- kernel/main.ritz (x86_64-unknown-none, 6 asm files)"; '
+            f'sleep 120 & echo $! > "{pid_file}"; wait')
+    began = time.monotonic()
+    r, calls = _run_home_rebuild(tmp_path, "1", cold)
+    assert time.monotonic() - began < 30, "the check waited for the cold build"
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert "FAIL: the first prism-image build is rebuilding" in r.stderr, r.stderr
+    assert "🔨 harland <- kernel/main.ritz" in r.stderr, r.stderr
+    assert "moved: manifest" in r.stderr, r.stderr
+    assert len([c for c in calls if c.endswith(" prism-image")]) == 1, calls
+    compile_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 5
+    while _alive(compile_pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(compile_pid), "the stopped build's compile is still running"
+
+    r, calls = _run_home_rebuild(tmp_path / "dev", None, 'echo "  🔨 harland <- kernel/main.ritz"')
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert len([c for c in calls if c.endswith(" prism-image")]) == 2, calls
+
+
+def _alive(pid: int) -> bool:
+    """True while `pid` runs (a zombie has stopped running)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------------------------

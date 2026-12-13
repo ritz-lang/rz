@@ -1,15 +1,17 @@
 # Tests for src/build_tools.ritz's ensure_tool: a producer is built at most
-# once per rz run. A failed build is remembered and every later request for
-# the producer fails at once; concurrent processes share one build through
-# the producer's lock.
+# once per rz run and served from the compiler root's producer directory,
+# never from a package build of the same tool. A failed build is remembered
+# and every later request for the producer fails at once; concurrent
+# processes share one build through the producer's lock.
 #
 # Each test is a fake compiler tree in a sandbox whose build.py is
 # testdata/fake_producer/build.py: it counts its runs in `<dir>/runs` and
 # ends the way `<dir>/mode` says.
 
-import ritzlib.fs { mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.process { ForkResult, fork, wait_pid }
+import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
@@ -58,6 +60,40 @@ fn fake_tree(name: StrView, mode: StrView) -> String
     let mode_path: String = path_join(dir.as_view(), "mode")
     put(mode_path.as_view(), mode)
     dir
+
+# The path of rllvm as ensure_tool provides it, or stop the test.
+[[test_helper]]
+fn provided_rllvm(ctx: @BuildContext) -> String
+    match ensure_tool(ctx, "rllvm", no_env())
+        Ok(path) => path
+        Err(message) =>
+            assert false, "rllvm is provided"
+            message
+
+# Leave a package build of rllvm in the tree, as `rz build --all` does: the
+# binary `bytes` at rllvm/build/debug/rllvm, with a manifest that proves it
+# current (its digest, a compiler other than ritz0 and an unchanged source).
+[[test_helper]]
+fn put_package_build(dir: StrView, bytes: StrView)
+    let out: String = path_join(dir, "rllvm/build/debug")
+    match mkdir_all(out.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the package's build directory"
+    let source: String = path_join(dir, "rllvm/main.ritz")
+    put(source.as_view(), "source")
+    let binary: String = path_join(out.as_view(), "rllvm")
+    put(binary.as_view(), bytes)
+    var manifest: String = string_from(binary.as_view())
+    manifest.push_str(".manifest.json")
+    var record: String = string_from("{\"binary_sha256\": \"")
+    record.push_str(sha256_hex(bytes).as_view())
+    record.push_str("\", \"compiler\": \"ritz1\", \"sources\": [[\"")
+    record.push_str(source.as_view())
+    record.push_str("\", \"")
+    record.push_str(sha256_hex("source").as_view())
+    record.push_str("\"]]}")
+    put(manifest.as_view(), record.as_view())
 
 # How many times the tree's build.py ran.
 fn build_runs(dir: StrView) -> i64
@@ -166,10 +202,11 @@ fn test_ensure_tool_concurrent_requests_build_once() -> i32
     let child: i32 = request_in_child(@ctx)
     assert child > 0, "fork"
     var provided: bool = false
+    let published: String = path_join(producer_dir(ctx.root.as_view()).as_view(), "rllvm")
     match ensure_tool(@ctx, "rllvm", no_env())
-        Ok(path) => provided = path.as_view().ends_with("/rllvm/build/debug/rllvm")
+        Ok(path) => provided = path.eq(published.as_view())
         Err(_) => pass
-    assert provided, "this process is given the built rllvm"
+    assert provided, "this process is given the published rllvm"
     assert exit_code_of(child) == 0
     assert build_runs(dir.as_view()) == 1
     cleanup(dir.as_view())
@@ -187,6 +224,38 @@ fn test_ensure_tool_a_waiter_takes_a_concurrent_failure() -> i32
         Err(_) => failed = true
     assert failed, "this process fails"
     assert exit_code_of(child) == 1
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_publishes_a_build_in_the_producer_directory() -> i32
+    let dir: String = fake_tree("publish", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    let published: String = path_join(producer_dir(ctx.root.as_view()).as_view(), "rllvm")
+    let path: String = provided_rllvm(@ctx)
+    assert path.eq(published.as_view()), "the published copy is served"
+    var manifest: String = string_from(published.as_view())
+    manifest.push_str(".manifest.json")
+    assert is_file(manifest.as_view()), "its manifest is published beside it"
+    let again: String = provided_rllvm(@ctx)
+    assert again.eq(published.as_view()), "a later request takes the same copy"
+    assert build_runs(dir.as_view()) == 1
+    cleanup(dir.as_view())
+    0
+
+[[test]]
+fn test_ensure_tool_never_serves_a_package_build_of_the_producer() -> i32
+    let dir: String = fake_tree("package_build", "succeed")
+    let ctx: BuildContext = fake_context(dir.as_view())
+    put_package_build(dir.as_view(), "ritz1's rllvm")
+    let published: String = path_join(producer_dir(ctx.root.as_view()).as_view(), "rllvm")
+    let first: String = provided_rllvm(@ctx)
+    assert first.eq(published.as_view()), "a current package build is not served"
+    assert build_runs(dir.as_view()) == 1
+    put_package_build(dir.as_view(), "a later rz build --all's rllvm")
+    let later: String = provided_rllvm(@ctx)
+    assert later.eq(published.as_view()), "rebuilding the package does not move the producer"
     assert build_runs(dir.as_view()) == 1
     cleanup(dir.as_view())
     0
