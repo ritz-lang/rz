@@ -348,19 +348,24 @@ unset RACE_RESULT_LOG RACE_FAIL_WRITTEN
 # --- `test --all -j N` runs units across packages ---------------------------
 # Three packages, five test files, a fake build.py that takes a second per
 # file: -j 1 and -j 4 must print the same PKG verdicts and Σ lines, a failing
-# file fails only its own package, and four workers must beat one.
+# file fails only its own package, and four workers must run files at the same
+# time while one never does. Each fake run logs its start and end, so overlap
+# is read from those spans, not from wall time a loaded host can stretch.
 SWEEP=$TMP/sweepws
 mkdir -p "$SWEEP/projects/ritz"
 cp "$BIN" "$SWEEP/bin-rz"
 cat >"$SWEEP/projects/ritz/build.py" <<'PY'
 #!/usr/bin/env python3
-"""Fake build.py: a file run takes a second and passes unless its name says
-fail."""
-import json, sys, time
+"""Fake build.py: a file run takes a second, appends its start and end to
+$SWEEP_SPANS, and passes unless its name says fail."""
+import json, os, sys, time
 
 argv = sys.argv
 if len(argv) > 1 and argv[1] == "test" and "--unit-file" in argv:
+    start = time.monotonic_ns()
     time.sleep(1)
+    with open(os.environ["SWEEP_SPANS"], "a") as spans:
+        spans.write(f"{start} {time.monotonic_ns()}\n")
     status = "fail" if "fail" in argv[argv.index("--unit-file") + 1] else "pass"
     failed = 1 if status == "fail" else 0
     with open(argv[argv.index("--unit-result") + 1], "w") as f:
@@ -379,10 +384,23 @@ done
 printf '%s\n' '[workspace]' 'name = "sweepfixture"' 'version = "0.1.0"' \
     'members = ["projects/*"]' >"$SWEEP/rz.toml"
 sweep() {
-    local start=$SECONDS
-    ( cd "$SWEEP" && TMPDIR=$SWEEP/tmp "$SWEEP/bin-rz" test --all -j "$1" ) >"$SWEEP/j$1.out" 2>&1
+    : >"$SWEEP/j$1.spans"
+    ( cd "$SWEEP" && SWEEP_SPANS=$SWEEP/j$1.spans TMPDIR=$SWEEP/tmp "$SWEEP/bin-rz" test --all -j "$1" ) >"$SWEEP/j$1.out" 2>&1
     echo $? >"$SWEEP/j$1.rc"
-    echo $((SECONDS - start)) >"$SWEEP/j$1.secs"
+}
+# The most file runs that were in flight at one instant, from j<N>.spans.
+most_at_once() {
+    python3 -c '
+import sys
+edges = []
+for line in open(sys.argv[1]):
+    start, end = map(int, line.split())
+    edges += [(start, 1), (end, -1)]
+now = peak = 0
+for _, step in sorted(edges):
+    now += step
+    peak = max(peak, now)
+print(peak)' "$SWEEP/j$1.spans"
 }
 mkdir -p "$SWEEP/tmp"
 sweep 1
@@ -397,8 +415,11 @@ elif [ "$(verdicts 1)" != "$(verdicts 4)" ]; then
 elif ! verdicts 4 | grep -q '^PKG FAIL bpkg$' || [ "$(verdicts 4 | grep -c '^PKG PASS')" -ne 2 ]; then
     echo "FAIL: test-all-jobs-isolation: a failing file must fail only its package: $(verdicts 4)"
     fails=$((fails+1))
-elif [ "$(cat "$SWEEP/j4.secs")" -ge $(( $(cat "$SWEEP/j1.secs") - 2 )) ]; then
-    echo "FAIL: test-all-jobs-overlap: -j 4 took $(cat "$SWEEP/j4.secs")s, -j 1 took $(cat "$SWEEP/j1.secs")s"
+elif [ "$(wc -l <"$SWEEP/j1.spans")" -ne 5 ] || [ "$(wc -l <"$SWEEP/j4.spans")" -ne 5 ]; then
+    echo "FAIL: test-all-jobs-spans: want 5 file runs each, got -j 1 $(wc -l <"$SWEEP/j1.spans"), -j 4 $(wc -l <"$SWEEP/j4.spans")"
+    fails=$((fails+1))
+elif [ "$(most_at_once 1)" -ne 1 ] || [ "$(most_at_once 4)" -lt 2 ]; then
+    echo "FAIL: test-all-jobs-overlap: most file runs at once: -j 1 $(most_at_once 1) (want 1), -j 4 $(most_at_once 4) (want 2+)"
     fails=$((fails+1))
 else
     echo "ok: test-all-jobs"
