@@ -1,0 +1,100 @@
+# Asking the session for the GPU: what goes on the line, and each answer
+# the session can give.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, Received }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.time { Duration }
+
+import api.gpu_access { ControlLine, GpuRequestError, request_gpu }
+import protocol.control { ControlError, GpuAnswer, GpuRefusal, put_gpu_answer, read_control }
+
+# A line the test scripts: it keeps what was sent and answers with `answer`
+# (None: it waits in vain), or refuses the send.
+struct FakeLine
+    sent: String
+    answer: Option<GpuAnswer>
+    send_error: Option<Errno>
+
+impl ControlLine for FakeLine
+    fn put(self: @&FakeLine, msg: @Message) -> Result<(), Errno>
+        match self.send_error
+            Some(e) => return Err(e)
+            None => pass
+        match read_control(msg, msg.payload_len())
+            Ok(text) => self.sent.push_str(text)
+            Err(_) => self.sent.push_str("<not a request>")
+        Ok(())
+
+    fn take(self: @&FakeLine, msg: @&Message, patience: Duration) -> Result<Received, Errno>
+        match self.answer
+            Some(a) =>
+                put_gpu_answer(msg, a)
+                Ok(Received { sender: 1, len: msg.payload_len() })
+            None => Err(Errno.TimedOut)
+
+fn line(answer: Option<GpuAnswer>) -> FakeLine
+    FakeLine { sent: string_new(), answer: answer, send_error: None }
+
+# The error `request_gpu` gives on `l`. Fails the calling test on a grant.
+[[test_helper]]
+fn refused_on(l: @&FakeLine) -> GpuRequestError
+    match request_gpu(l)
+        Ok(_) =>
+            assert false, "no GPU"
+            GpuRequestError.NoAnswer(Errno.Inval)
+        Err(e) => e
+
+[[test]]
+fn test_gpu_access_sends_gpu_and_takes_the_granted_handle() -> i32
+    let packed: u64 = (5 << 32) | 4
+    var l: FakeLine = line(Some(GpuAnswer.Granted(packed)))
+    match request_gpu(@&l)
+        Ok(handle) =>
+            assert handle.packed() == packed, "the handle the session named"
+        Err(_) =>
+            assert false, "granted"
+    assert l.sent.eq("gpu"), "the request text"
+    0
+
+[[test]]
+fn test_gpu_access_names_the_refusal() -> i32
+    var l: FakeLine = line(Some(GpuAnswer.Refused(GpuRefusal.NotPermitted)))
+    match refused_on(@&l)
+        Refused(why) =>
+            assert why == GpuRefusal.NotPermitted, "NotPermitted"
+        _ =>
+            assert false, "Refused"
+    let e: GpuRequestError = GpuRequestError.Refused(GpuRefusal.NotPermitted)
+    assert e.describe().eq("the app registry does not give this app the GPU"), "the sentence"
+    0
+
+[[test]]
+fn test_gpu_access_reports_a_silent_session() -> i32
+    var l: FakeLine = line(None)
+    match refused_on(@&l)
+        NoAnswer(e) =>
+            match e
+                Errno.TimedOut => pass
+                _ =>
+                    assert false, "TimedOut"
+        _ =>
+            assert false, "NoAnswer"
+    0
+
+[[test]]
+fn test_gpu_access_reports_a_line_that_refuses_the_request() -> i32
+    var l: FakeLine = line(None)
+    l.send_error = Some(Errno.Pipe)
+    match refused_on(@&l)
+        Unreachable(e) =>
+            match e
+                Errno.Pipe => pass
+                _ =>
+                    assert false, "the send's error"
+        _ =>
+            assert false, "Unreachable"
+    0

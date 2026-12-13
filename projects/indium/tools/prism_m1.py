@@ -11,6 +11,8 @@ the framebuffer, not by trusting a process's word.
 
   prism_m1.py watch --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
+  prism_m1.py gpu --qmp SOCK --serial LOG --shots DIR --timeout S \
+      -- QEMU ARGV...
 
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
@@ -82,6 +84,17 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           "stopped" line.
   RELOGIN the right password opens a new terminal with a shell prompt, in a
           new job.
+
+`gpu` boots to the first prompt (READY to JOB) and then:
+
+  GPUGRANT `launch gpu-probe` through the session: the probe's submit with
+          no GPU is EPERM, it asks the session for the GPU on its control
+          line, the session grants it (the registry lists `gpu` for it),
+          and the same submit reaches the device, whose response type is
+          printed.
+  GPUREFUSE `launch gpu-probe-plain`, the same program under an entry
+          without `gpu`: the session refuses it, naming why, and its
+          submit is still EPERM.
 
 The boot ends with prism_session.py's `TIMELINE` line: each wait is a
 phase, named as its failure would name it.
@@ -236,6 +249,55 @@ _JOB_ENDED = re.compile(r"authd: session job (\d+) ended")
 _PID = re.compile(r"\bpid (\d+)")
 # prismd's line for each connection it attaches.
 _CONNECTION = re.compile(r"prismd: connection (\d+) for pid (\d+)")
+
+
+# The GPU probe, under its two registry entries (prism broker/registry.ritz):
+# the same program, with and without `gpu` in its caps.
+GPU_PROBE_APP = "gpu-probe"
+GPU_PLAIN_APP = "gpu-probe-plain"
+_GPU_BEFORE = re.compile(r"gpu-probe: before asking, submit refused: (\w+)")
+_GPU_DEVICE = re.compile(r"gpu-probe: after the grant, the device answered with response type (\d+)")
+_GPU_AFTER = re.compile(r"gpu-probe: after the (grant|refusal), submit refused: (\w+)")
+_GPU_GRANTED = re.compile(r"session: granted the GPU to pid (\d+)")
+_GPU_REFUSED = re.compile(r"session: refused the GPU to pid (\d+): (.+)")
+_GPU_PROBE_REFUSED = re.compile(r"gpu-probe: refused the GPU: (.+)")
+
+
+def launch_line(app: str) -> str:
+    """The shell line that asks the session to launch `app`."""
+    return f'printf "\\033]5466;$PRISM_CONTROL_TOKEN;launch {app}\\007"'
+
+
+def gpu_verdict(text: str, granted: bool) -> tuple[bool, str] | None:
+    """Whether one probe run, `text` being the serial log since its launch,
+    went as its registry entry says: `granted` for gpu-probe. None while
+    its lines are still coming."""
+    before = _GPU_BEFORE.search(text)
+    if before is None:
+        return None
+    if before.group(1) != "EPERM":
+        return False, f"the probe's submit before asking was {before.group(1)}, not EPERM: it held the GPU"
+    after = _GPU_AFTER.search(text)
+    if granted:
+        if _GPU_REFUSED.search(text) or _GPU_PROBE_REFUSED.search(text):
+            return False, "the session refused the GPU to an app whose entry lists gpu"
+        if after is not None:
+            return False, f"the submit after the grant was {after.group(2)}"
+        device = _GPU_DEVICE.search(text)
+        given = _GPU_GRANTED.search(text)
+        if device is None or given is None:
+            return None
+        return True, (f"pid {given.group(1)}: EPERM, then granted, then the device "
+                      f"answered with response type {device.group(1)}")
+    if _GPU_GRANTED.search(text) or _GPU_DEVICE.search(text):
+        return False, "the session granted the GPU to an app whose entry does not list gpu"
+    refused = _GPU_REFUSED.search(text)
+    told = _GPU_PROBE_REFUSED.search(text)
+    if refused is None or told is None or after is None:
+        return None
+    if after.group(2) != "EPERM":
+        return False, f"the submit after the refusal was {after.group(2)}, not EPERM"
+    return True, f"pid {refused.group(1)}: refused, `{told.group(1).strip()}`, and still EPERM"
 
 
 def session_jobs(text: str) -> list[int]:
@@ -799,7 +861,32 @@ def selftest() -> int:
         print("FAIL: selftest dark row read as red")
         return EXIT_FAIL
 
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget)")
+    granted_log = ("gpu-probe: before asking, submit refused: EPERM\n"
+                   "session: granted the GPU to pid 31\n"
+                   "gpu-probe: granted the GPU at handle 4294967300\n"
+                   "gpu-probe: after the grant, the device answered with response type 4608\n")
+    refused_log = ("gpu-probe: before asking, submit refused: EPERM\n"
+                   "session: refused the GPU to pid 32: the app registry does not give this app the GPU\n"
+                   "gpu-probe: refused the GPU: the app registry does not give this app the GPU\n"
+                   "gpu-probe: after the refusal, submit refused: EPERM\n")
+    gpu_cases = [
+        (granted_log, True, True),                   # EPERM, granted, the device answered
+        (refused_log, False, True),                  # refused by name, still EPERM
+        (granted_log, False, False),                 # granted against its entry
+        (refused_log, True, False),                  # refused against its entry
+        (granted_log.replace("refused: EPERM", "refused: ENODEV", 1), True, False),  # held it at spawn
+        ("", True, None),                            # its lines are still coming
+        (refused_log.rsplit("gpu-probe: after", 1)[0], False, None),
+    ]
+    for text, granted, want in gpu_cases:
+        got = gpu_verdict(text, granted)
+        if (got[0] if got else None) != want:
+            print(f"FAIL: selftest gpu verdict granted={granted} {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+    if launch_line(DOOM_APP) != DOOM_LAUNCH:
+        print(f"FAIL: selftest launch line {launch_line(DOOM_APP)!r}")
+        return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict)")
     return 0
 
 
@@ -1349,6 +1436,48 @@ def watch(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+def _gpu_probe(state: Watch, qmp: fbcon_screen.Qmp, app: str, granted: bool, tag: str) -> bool:
+    """Launch `app` from the shell and judge its run by gpu_verdict."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    state.send(qmp, type_keys(launch_line(app)) + " ret")
+    verdict = state.wait(qmp, f"{app}'s GPU request", lambda _q: gpu_verdict(_serial(serial)[since:], granted))
+    if verdict is None:
+        return False
+    ok, detail = verdict
+    if not ok:
+        print(f"FAIL: {tag} {app}: {detail}")
+        return False
+    print(f"{tag} {app} {detail}")
+    return True
+
+
+def gpu(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        if not _gpu_probe(state, qmp, GPU_PROBE_APP, True, "GPUGRANT"):
+            return EXIT_FAIL
+        if not _gpu_probe(state, qmp, GPU_PLAIN_APP, False, "GPUREFUSE"):
+            return EXIT_FAIL
+        print("PASS: a session app with no GPU asked the session for it and submitted; "
+              "one whose entry lacks gpu was refused by name")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--qmp", required=True)
     p.add_argument("--serial", required=True)
@@ -1365,6 +1494,8 @@ def main(argv: list[str]) -> int:
     sub.add_parser("selftest", help="exercise the harness without a guest")
     w = sub.add_parser("watch", help="boot QEMU and run the live phases")
     _live_args(w)
+    g = sub.add_parser("gpu", help="boot QEMU to a prompt and ask for the GPU from two apps")
+    _live_args(g)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
@@ -1372,7 +1503,7 @@ def main(argv: list[str]) -> int:
         args.qemu = args.qemu[1:]
     if not args.qemu:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
-    return watch(args)
+    return gpu(args) if args.cmd == "gpu" else watch(args)
 
 
 if __name__ == "__main__":

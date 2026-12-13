@@ -22,6 +22,10 @@
 # channel (protocol.prompt), whose other end it keeps. A user session asks
 # prism-session to lock it on its grant line (`lock_seat`).
 #
+# A user session holds the login's GPU (`set_gpu`) and grants a child a
+# copy that can submit when the session decides it may have one
+# (`broker.session`); the answer goes back on the child's control line.
+#
 # Revoking a capability revokes every copy granted from it, so this process
 # keeps both ends of each channel it made for as long as the connection or
 # line is in use, and revokes them to end it: the child's and prismd's
@@ -32,11 +36,12 @@
 # and reaped, never tracked.
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
+import ritzlib.cap { CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.ipc { Message, Received, recv }
+import ritzlib.ipc { Message, Received, recv, send }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec, span_of_bytes }
@@ -46,12 +51,15 @@ import ritzlib.strview { StrView }
 import broker.bundle { BUFFERS_PER_SURFACE, DisplayAccess }
 import broker.registry { DisplayRole }
 import broker.route { DisplayPeer, GrantLine, Wired }
-import broker.session { BrokerIo }
+import broker.session { BrokerIo, GpuGrantError }
 import protocol.broker { BrokerMessage }
-import protocol.control { ControlError, read_control }
+import protocol.control { ControlError, GpuAnswer, put_gpu_answer, read_control }
 import protocol.grant { GrantMessage, GrantRequest }
 
 const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+# A child's copy of the GPU submits commands and maps its blobs: it can
+# neither hand it on nor pass it to its own children.
+const CHILD_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE
 
 # A child this process started, and the write end of its stdin pipe until
 # its handles have been sent.
@@ -124,6 +132,7 @@ pub struct ProcessIo
     login: Option<CapHandle>    # authd's login channel, copied to the greeter
     next_control: i64           # the control line the next look starts at
     control: Vec<ControlLine>
+    gpu: Option<CapHandle>      # the login's GPU, which children ask for
 
 impl ProcessIo
     # An io with no children and no display: every display grant fails NoSys.
@@ -147,7 +156,23 @@ impl ProcessIo
             login: None,
             next_control: 0,
             control: vec_new<ControlLine>(),
+            gpu: None,
         }
+
+    # Grant copies of `gpu` to the children the session lets have one.
+    pub fn set_gpu(self: @&ProcessIo, gpu: CapHandle)
+        self.gpu = Some(gpu)
+
+    # Send `answer` on the control line the child `pid` holds. Err(Srch)
+    # when it holds none.
+    pub fn answer_gpu(self: @ProcessIo, pid: i32, answer: GpuAnswer) -> Result<(), Errno>
+        for i in 0..self.control.len()
+            let line: ControlLine = self.control[i]
+            if line.pid == pid
+                var msg: Message = Message.new(0)
+                put_gpu_answer(@&msg, answer)
+                return send(@line.endpoint, @msg)
+        Err(Errno.Srch)
 
     # Hand a copy of `endpoint`, authd's login channel, to each child whose
     # bundle holds an auth channel.
@@ -454,6 +479,14 @@ impl BrokerIo for ProcessIo
         match waited
             Ok(_) => Ok(())
             Err(e) => Err(e)
+
+    fn grant_gpu(self: @&ProcessIo, pid: i32) -> Result<u64, GpuGrantError>
+        let gpu: CapHandle = match self.gpu
+            Some(g) => g
+            None => return Err(GpuGrantError.NoGpu)
+        match gpu.grant(pid as u32, CHILD_GPU_RIGHTS)
+            Ok(landed) => Ok(landed.packed())
+            Err(e) => Err(GpuGrantError.Kernel(e))
 
     fn poll_exit(self: @&ProcessIo) -> Option<i32>
         for i in 0..self.children.len()

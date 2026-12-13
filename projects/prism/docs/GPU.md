@@ -163,9 +163,18 @@ The 24-byte header already in the wire module is right. Its `ctx_id`,
 `RESOURCE_CREATE_3D` and `TRANSFER_*_3D` belong to virgl. Venus does not
 need them.
 
-The GPU belongs to `prismd`, the way the scanout does in
-[ARCHITECTURE_V2.md](ARCHITECTURE_V2.md). Clients keep rendering into SHM
-until GPU grants are designed. That design is not part of this path.
+The scanout belongs to `prismd`, as in
+[ARCHITECTURE_V2.md](ARCHITECTURE_V2.md). A session program gets the GPU
+at runtime, not at spawn: the session process holds the login's GPU
+without CAP_RIGHT_INHERIT, so nothing it starts inherits it, and a program
+sends `gpu` on its session-control line (`api/gpu_access.ritz`). The
+session grants it a copy holding WRITE alone when the app registry lists
+`gpu` in the app's `caps` field, and answers `Refused` with the reason
+(`NotPermitted`, `NoGpu`, `GrantFailed`) otherwise
+(`broker/session.ritz`, `protocol/control.ritz`). test_prism_boot.sh's
+`gpu` stage shows both on a virtio-gpu with `/bin/gpu-probe`. A program
+in a terminal pane reaches the session through prismterm's relay, which
+carries no answer, so it has no GPU in a split session yet.
 
 ### The guest Vulkan driver: a Venus encoder in Ritz
 

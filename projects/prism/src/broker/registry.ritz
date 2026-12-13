@@ -2,7 +2,7 @@
 #
 # `/etc/prism/apps.conf` is line-oriented; a line is
 #
-#     id | name | exec | accepts | role [| launch]
+#     id | name | exec | accepts | role [| launch [| caps]]
 #
 # `accepts` is a comma-separated list of file extensions, with or without
 # the dot, or `*` for any; it is empty for an app that opens no files.
@@ -22,6 +22,11 @@
 #
 # It may be left out: a `terminal` role runs in a pane and every other role
 # is spawned directly. The launcher reads these same entries to rank apps.
+#
+# `caps` is a comma-separated list of the capabilities the app may ask the
+# session for while it runs (`broker.request`, `gpu`): `gpu` is the only
+# one. An app that does not list it is refused the GPU. A line with `caps`
+# names its `launch` too.
 #
 # Blank lines and `#` comments are skipped. The registry owns the entries'
 # text: it copies what it keeps, so the caller's file buffer can go away.
@@ -122,6 +127,11 @@ impl LaunchMode
             Pane => "pane"
             Direct => "direct"
 
+# Whether the session grants the app the GPU when it asks.
+pub enum GpuPolicy
+    Refuse          # `gpu` is not in its caps
+    Grant           # `gpu` is in its caps
+
 # Why the registry did not parse or could not be read.
 pub enum RegistryError
     Unreadable(Errno)               # the file could not be read
@@ -146,6 +156,10 @@ pub enum RegistryError
         line: i64
         id: String
 
+    UnknownCapability
+        line: i64
+        cap: String
+
 impl RegistryError
     # One line for the console.
     pub fn describe(self: RegistryError) -> String
@@ -154,7 +168,7 @@ impl RegistryError
             Unreadable(e) =>
                 format_into(@&out, "cannot read the app registry: {e.name()}")
             FieldCount { line, fields } =>
-                format_into(@&out, "line {line}: expected 5 or 6 fields, found {fields}")
+                format_into(@&out, "line {line}: expected 5 to 7 fields, found {fields}")
             UnknownLaunch { line, launch } =>
                 format_into(@&out, "line {line}: `{launch.as_view()}` is not a launch mode")
             EmptyId(line) =>
@@ -167,6 +181,8 @@ impl RegistryError
                 format_into(@&out, "line {line}: `{role.as_view()}` is not a role")
             DuplicateId { line, id } =>
                 format_into(@&out, "line {line}: `{id.as_view()}` is already registered")
+            UnknownCapability { line, cap } =>
+                format_into(@&out, "line {line}: `{cap.as_view()}` is not a capability")
         out
 
 # One app. The text is copied, so an entry outlives the file buffer.
@@ -177,6 +193,7 @@ pub struct AppEntry
     accepts: String
     role: AppRole
     launch: LaunchMode
+    gpu: GpuPolicy
 
 # How well an app suits a path.
 pub enum Fit
@@ -256,7 +273,7 @@ fn extension_of(path: StrView) -> StrView
 # The apps a boot has before `/etc/prism/apps.conf` exists: the programs
 # the image ships, so no window manager or launcher process yet. The last
 # entry wins no files: an unknown extension asks rather than guessing.
-const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprismterm | Terminal | /bin/prismterm | | terminal\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt,.md,.toml,.c,.h | toplevel | direct\ndoom | DOOM | /bin/doom | .wad | fullscreen\nbrowser | Browser | /bin/tempest | .html,.htm | toplevel | direct\nimgview | Image Viewer | /bin/imgview | .png,.jpg,.jpeg,.gif,.bmp | toplevel | direct\n"
+const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprismterm | Terminal | /bin/prismterm | | terminal\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt,.md,.toml,.c,.h | toplevel | direct\ndoom | DOOM | /bin/doom | .wad | fullscreen\nbrowser | Browser | /bin/tempest | .html,.htm | toplevel | direct\nimgview | Image Viewer | /bin/imgview | .png,.jpg,.jpeg,.gif,.bmp | toplevel | direct\ngpu-probe | GPU probe | /bin/gpu-probe | | toplevel | direct | gpu\ngpu-probe-plain | GPU probe, no GPU | /bin/gpu-probe | | toplevel | direct\n"
 
 # The apps a boot has when the image ships no registry.
 pub fn builtin_registry() -> Result<Registry, RegistryError>
@@ -300,6 +317,7 @@ struct Fields
     accepts: StrView
     role: StrView
     launch: Option<StrView>     # None when the line has five fields
+    caps: StrView               # empty when the line has fewer than seven
 
 fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
     let fields: Fields = match split_fields(line)
@@ -328,6 +346,7 @@ fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
                         launch: String.from(word),
                     })
         None => role.default_launch()
+    let gpu: GpuPolicy = parse_caps(fields.caps, line_no)?
     Ok(AppEntry {
         id: String.from(fields.id),
         name: String.from(fields.name),
@@ -335,44 +354,54 @@ fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
         accepts: String.from(fields.accepts),
         role: role,
         launch: launch,
+        gpu: gpu,
     })
 
-# `id | name | exec | accepts | role [| launch]`, each field trimmed. None
-# when the line has fewer than five fields or more than six.
+# The GPU policy a `caps` field names: Grant when it lists `gpu`.
+fn parse_caps(caps: StrView, line_no: i64) -> Result<GpuPolicy, RegistryError>
+    var gpu: GpuPolicy = GpuPolicy.Refuse
+    var rest: StrView = caps
+    while not rest.is_empty()
+        let comma: i64 = rest.find_byte(',')
+        let word: StrView = rest.take(comma).trim()
+        match word
+            "gpu" => gpu = GpuPolicy.Grant
+            "" => pass
+            _ =>
+                let cap: String = String.from(word)
+                return Err(RegistryError.UnknownCapability { line: line_no, cap: cap })
+        rest = rest.skip(comma + 1)
+    Ok(gpu)
+
+# The most fields a line holds: `id | name | exec | accepts | role | launch | caps`.
+const MAX_FIELDS: i64 = 7
+
+# `id | name | exec | accepts | role [| launch [| caps]]`, each field
+# trimmed. None when the line has fewer than five fields or more than seven.
 fn split_fields(line: StrView) -> Option<Fields>
-    let p1 = match line.split_once('|')
-        Some(p) => p
-        None => return None
-    let p2 = match p1.after.split_once('|')
-        Some(p) => p
-        None => return None
-    let p3 = match p2.after.split_once('|')
-        Some(p) => p
-        None => return None
-    let p4 = match p3.after.split_once('|')
-        Some(p) => p
-        None => return None
-    match p4.after.split_once('|')
-        Some(p5) =>
-            if p5.after.find_byte('|') < p5.after.len
-                return None
-            Some(Fields {
-                id: p1.before.trim(),
-                name: p2.before.trim(),
-                exec: p3.before.trim(),
-                accepts: p4.before.trim(),
-                role: p5.before.trim(),
-                launch: Some(p5.after.trim()),
-            })
-        None =>
-            Some(Fields {
-                id: p1.before.trim(),
-                name: p2.before.trim(),
-                exec: p3.before.trim(),
-                accepts: p4.before.trim(),
-                role: p4.after.trim(),
-                launch: None,
-            })
+    var field: [MAX_FIELDS]StrView = [""; MAX_FIELDS]
+    var count: i64 = 0
+    var rest: StrView = line
+    loop
+        if count == MAX_FIELDS
+            return None
+        let bar: i64 = rest.find_byte('|')
+        field[count] = rest.take(bar).trim()
+        count += 1
+        if bar >= rest.len
+            break
+        rest = rest.skip(bar + 1)
+    if count < 5
+        return None
+    Some(Fields {
+        id: field[0],
+        name: field[1],
+        exec: field[2],
+        accepts: field[3],
+        role: field[4],
+        launch: if count > 5 then Some(field[5]) else None,
+        caps: field[6],
+    })
 
 # How many `|`-separated fields a short line has, for the error message.
 fn field_count(line: StrView) -> i64

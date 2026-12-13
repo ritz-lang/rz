@@ -112,6 +112,12 @@
 # init must not have fallen back to the v1 session: a fallback there means
 # the split session failed.
 #
+# The gpu stage boots the split session on the virtio-gpu machine and
+# launches /bin/gpu-probe from the terminal under its two registry entries
+# (prism_m1.py gpu): with no GPU at spawn, the one whose entry lists `gpu`
+# asks the session for it and its submit reaches the device; the one whose
+# entry does not is refused by name and stays EPERM.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -132,7 +138,9 @@
 #                        (/bin/panda's window over ivshmem), steven (a
 #                        scripted steven session makes, builds and runs
 #                        the weather app with the guest's rz), split (`-- mode=
-#                        prism-v2`), prismd (`-- mode=prismd`, the stress
+#                        prism-v2`), gpu (the split session on the
+#                        virtio-gpu machine: an app asks for the GPU),
+#                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
 #                        home-rebuild (rebuilding prism-image
@@ -190,7 +198,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan"
@@ -242,7 +250,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/scp.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
-         "$INITRAMFS_BIN/prism-greeter.elf"; do
+         "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -252,7 +260,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan m1 home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan m1 gpu home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -631,6 +639,17 @@ boot_split() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session on the virtio-gpu machine, to its first prompt, then
+# the two GPU probes (prism_m1.py gpu).
+boot_gpu_grant() {
+    local dir="$WORK/gpu"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" gpu --qmp "$dir/qmp.sock" \
+        --serial "$WORK/gpu-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
@@ -1188,6 +1207,31 @@ stage_split() {
     run_split_stage || return 1
     boot_times m1 "$WORK/m1-serial.log"
     echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
+}
+
+stage_gpu() {
+    local rc=0 out marker
+    if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
+        echo "FAIL: the gpu stage's harness selftest failed" >&2
+        return 1
+    fi
+    out="$(boot_gpu_grant)" || rc=1
+    printf '%s\n' "$out"
+    boot_times gpu "$WORK/gpu-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "TERM " "GPUGRANT gpu-probe " "GPUREFUSE gpu-probe-plain "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the gpu boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/gpu-serial.log" ]; then
+        echo "----- gpu boot serial log (tail) -----" >&2
+        tail -40 "$WORK/gpu-serial.log" | sed 's/^/  gpu: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: on the virtio-gpu, an app with no GPU asked the session for it and submitted; one without gpu in its entry was refused"
 }
 
 stage_prismd() {

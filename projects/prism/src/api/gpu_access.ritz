@@ -1,0 +1,77 @@
+# api/gpu_access: ask the session for the GPU while the program runs.
+#
+# A program the session starts holds no GPU. It sends `gpu` on its
+# session-control line (`broker.request`) and the session answers on the
+# same line (`protocol.control`): a copy that can submit, landed in this
+# process's table, or why not. The kernel checks the GPU by type, so once
+# granted every `gpu_submit` of this process goes through.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, Received, recv_within, send }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
+
+import broker.request { GPU_COMMAND }
+import protocol.control { ControlError, GpuAnswer, GpuRefusal, MSG_CONTROL, put_control }
+import protocol.control { read_gpu_answer }
+
+# How long the session has to answer. It answers between launches, and a
+# launch is a spawn and a display grant.
+const ANSWER_WAIT_MS: i64 = 5000
+
+# The session-control line, as `request_gpu` uses it. The Harland line is
+# `HeldLine`; a test answers as it likes.
+pub trait ControlLine
+    # Send `msg` to the session.
+    fn put(self: @&Self, msg: @Message) -> Result<(), Errno>
+    # The session's next message into `msg`, waiting at most `patience`.
+    fn take(self: @&Self, msg: @&Message, patience: Duration) -> Result<Received, Errno>
+
+# The control line the session granted this process, at `handle`.
+pub struct HeldLine
+    handle: CapHandle
+
+impl ControlLine for HeldLine
+    fn put(self: @&HeldLine, msg: @Message) -> Result<(), Errno>
+        send(@self.handle, msg)
+
+    fn take(self: @&HeldLine, msg: @&Message, patience: Duration) -> Result<Received, Errno>
+        recv_within(@self.handle, msg, patience)
+
+# Why this process did not get the GPU.
+pub enum GpuRequestError
+    Refused(GpuRefusal)         # the session said no, and why
+    Unreachable(Errno)          # the request could not be sent
+    NoAnswer(Errno)             # no answer came: TimedOut, or the line broke
+    Garbled(ControlError)       # the answer is not one the session sends
+
+impl GpuRequestError
+    # A sentence for a caller to print.
+    pub fn describe(self: GpuRequestError) -> StrView
+        match self
+            Refused(why) => why.describe()
+            Unreachable(_) => "the session-control line did not take the request"
+            NoAnswer(_) => "the session did not answer"
+            Garbled(e) => e.describe()
+
+# Ask the session on `line` for the GPU: the handle this process's copy
+# landed at.
+pub fn request_gpu<L: ControlLine>(line: @&L) -> Result<CapHandle, GpuRequestError>
+    var msg: Message = Message.new(MSG_CONTROL)
+    match put_control(@&msg, GPU_COMMAND)
+        Ok(_) => pass
+        Err(e) => return Err(GpuRequestError.Garbled(e))
+    match line.put(@msg)
+        Ok(_) => pass
+        Err(e) => return Err(GpuRequestError.Unreachable(e))
+    let got: Received = match line.take(@&msg, duration_ms(ANSWER_WAIT_MS))
+        Ok(r) => r
+        Err(e) => return Err(GpuRequestError.NoAnswer(e))
+    match read_gpu_answer(@msg, got.len())
+        Ok(answer) =>
+            match answer
+                Granted(packed) => Ok(CapHandle.from_packed(packed))
+                Refused(why) => Err(GpuRequestError.Refused(why))
+        Err(e) => Err(GpuRequestError.Garbled(e))
