@@ -10,7 +10,8 @@ repository root written `<ROOT>`:
 
     {"shapes": [{"project_root", "deps", "sources", "ritz_path"}, ...],
      "queries": [[shape index, entry], ...],
-     "part_of": "[part per query, ...]"}  # optional, see --balance
+     "part_of": "[part per query, ...]",  # optional, see --balance
+     "parse_in": {module: part, ...}}     # optional, see --balance
 
 This prints a JSON list with one `{"query", "answer"}` per query, in
 order: the query with `<ROOT>` replaced (its `entry` beside the shape's
@@ -20,7 +21,8 @@ ritz0's resolver in a pool of worker processes, not one list_deps.py per
 query, so test/test_import_resolver.ritz can compare all of them within a
 test's time limit. PART of PARTS answers the queries `part_of` assigns to
 PART (0-based), or every PARTS-th query from the PART-th when the corpus
-has no `part_of`, so the comparison can be split across tests.
+has no `part_of`, so the comparison can be split across tests; it also
+loads into the store each module `parse_in` gives PART.
 
     closure_reference.py CORPUS ROOT [PART PARTS]
 
@@ -31,9 +33,12 @@ unlucky stride can land several of the expensive ones in the same part
 while others get none. And the parts run one after another on one store:
 on a cold one (a fresh CI runner) each module is parsed by the first part
 whose closures reach it, so the shared ones (ritzlib, its 1.4 MB
-unicode_tables) all land on the first parts. `--balance` fixes a corpus's
-`part_of` so that each part costs roughly the same when the parts run in
-order on a cold store, answering and parsing both counted:
+unicode_tables) all land on the first parts, and a part holding one
+large closure (ritz1's main, ~140 large modules) parses all of it.
+`--balance` fixes a corpus's `part_of` so that each part costs roughly the
+same when the parts run in order on a cold store, answering and parsing
+both counted, and its `parse_in`, the modules an earlier part parses ahead
+of the costly part reaching them:
 
     closure_reference.py --balance CORPUS ROOT PARTS
 """
@@ -41,31 +46,25 @@ order on a cold store, answering and parsing both counted:
 import json
 import os
 import sys
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+import time
+from concurrent.futures import ProcessPoolExecutor, wait
 from pathlib import Path
-from typing import Iterable
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "projects/ritz/ritz0"))
 
-from import_resolver import ImportResolver, collect_closure  # noqa: E402
+from import_resolver import collect_closure  # noqa: E402
 from list_deps import parse_deps_arg  # noqa: E402
 from module_interface import load_interface  # noqa: E402
-from ritz_ast import Import  # noqa: E402
 
 # Enough workers to answer the corpus in a few seconds, one per CPU this
 # process may run on. Each sets RITZ_PATH per query, which a process of its
 # own makes safe.
 WORKERS = min(32, len(os.sched_getaffinity(0)))
 
-# Parsing this many bytes of source on a cold store costs ritz0 about what
-# answering costs per file of a closure on a warm one (over the whole
-# corpus: 1.5 us a byte, 5.8 ms a closure file).
-PARSE_BYTES_PER_FILE = 4000
-
-# The CPUs of the runner --balance sizes parts for: GitHub's ubuntu-latest,
-# where test-all runs on a cold store.
-RUNNER_CPUS = 4
+# The bytes of source ritz0 parses a second on one CPU (~2 us a byte over
+# the corpus's largest modules; unicode_tables 2.7).
+PARSE_BYTES_PER_SECOND = 500_000
 
 
 def answer(query: dict) -> dict:
@@ -79,112 +78,26 @@ def answer(query: dict) -> dict:
         return {"error": str(e)}
 
 
-def _context(query: dict) -> tuple:
-    """What `query`'s imports resolve against: its shape, and, when it names
-    no project root, the directory ritz0 looks for one from."""
-    anchor = "" if query["project_root"] else str(Path(query["entry"]).resolve().parent)
-    return (query["project_root"], query["deps"], query["sources"], query["ritz_path"], anchor)
+def timed_answer(query: dict) -> float:
+    """The seconds `answer` takes for `query`."""
+    start = time.perf_counter()
+    answer(query)
+    return time.perf_counter() - start
 
 
-def _resolver(context: tuple, resolvers: dict[tuple, ImportResolver]) -> ImportResolver:
-    """`resolvers`' resolver for `context`, built as collect_closure builds
-    one the first time it is asked for."""
-    resolver = resolvers.get(context)
-    if resolver is None:
-        project_root, deps, sources, ritz_path, anchor = context
-        os.environ["RITZ_PATH"] = ritz_path
-        resolver = ImportResolver(project_root or None, use_cache=False,
-                                  dependencies=parse_deps_arg(deps) if deps else None,
-                                  source_roots=json.loads(sources) if sources else None,
-                                  use_interfaces=True)
-        if resolver.project_root is None:
-            resolver.project_root = resolver._find_project_root(Path(anchor))
-        resolvers[context] = resolver
-    return resolver
-
-
-def _import_names(path: str) -> list[list[str]]:
-    """The names module `path` imports, its interface loaded into the store
-    on the way. A module that does not parse imports nothing here: answering
-    its query reports the error."""
+def parse_ahead(path: str) -> None:
+    """Load module `path`'s interface into ritz0's store, so the later part
+    reaching it finds it there. A module that does not parse is left out:
+    answering its query reports the error."""
     try:
-        module = load_interface(path)
+        load_interface(path)
     except Exception:
-        return []
-    return [item.path for item in module.items if isinstance(item, Import)]
+        pass
 
 
-def warm(pool: ProcessPoolExecutor, queries: list[dict], until: Iterable[Future]) -> None:
-    """Load the modules the closures of `queries` reach into ritz0's
-    interface store, each parsed once, spread across `pool`, until every
-    future of `until` is done or every module is loaded.
-
-    The pool parses each module as soon as an import reaches it, and this
-    process resolves its imports as it finishes, in each context that
-    reached it: a query answered after the walk parses nothing."""
-    resolvers: dict[tuple, ImportResolver] = {}
-    reached: set[tuple[str, tuple]] = set()
-    names_of: dict[str, list[list[str]]] = {}   # each module parsed, by path
-    waiting: dict[str, list[tuple]] = {}        # each module being parsed: its contexts
-    running: dict[Future, str] = {}
-
-    def follow(path: str, names: list[list[str]], context: tuple) -> None:
-        resolver = _resolver(context, resolvers)
-        os.environ["RITZ_PATH"] = context[3]
-        for name in names:
-            try:
-                file = resolver._resolve_import_path(name, path)
-            except Exception:  # answering reports it
-                continue
-            if file is not None:
-                reach(file, context)
-
-    def reach(path: str, context: tuple) -> None:
-        if (path, context) in reached:
-            return
-        reached.add((path, context))
-        if path in names_of:
-            follow(path, names_of[path], context)
-        elif path in waiting:
-            waiting[path].append(context)
-        else:
-            waiting[path] = [context]
-            running[pool.submit(_import_names, path)] = path
-
-    until = {f for f in until if not f.done()}
-    if not until:
-        return
-    for query in queries:
-        reach(str(Path(query["entry"]).resolve()), _context(query))
-    while running:
-        done, _ = wait(set(running) | until, return_when=FIRST_COMPLETED)
-        until -= done
-        if not until:
-            break
-        for future in done & running.keys():
-            path = running.pop(future)
-            names_of[path] = future.result()
-            for context in waiting.pop(path):
-                follow(path, names_of[path], context)
-    for future in running:
-        future.cancel()
-
-
-def answer_all(pool: ProcessPoolExecutor, workers: int, queries: list[dict]) -> list[dict]:
-    """`answer` for each of `queries`, in order, on `pool` of `workers`.
-
-    A query is one task, so on a cold store (a fresh CI runner) a closure no
-    other query shares is parsed file by file in one worker: ritz1's main,
-    ~140 large modules, took seconds while the rest of the pool sat idle.
-    Once a worker is idle, the closures of the queries still unanswered are
-    parsed on the idle workers (warm), ahead of the workers answering them."""
-    answers = [pool.submit(answer, query) for query in queries]
-    pending = set(answers)
-    while len(pending) >= workers:
-        _, pending = wait(pending, return_when=FIRST_COMPLETED)
-    slow = [query for query, future in zip(queries, answers) if future in pending]
-    warm(pool, slow, pending)
-    return [future.result() for future in answers]
+def answer_all(pool: ProcessPoolExecutor, queries: list[dict]) -> list[dict]:
+    """`answer` for each of `queries`, in order, one task each on `pool`."""
+    return list(pool.map(answer, queries, chunksize=1))
 
 
 def resolved_queries(corpus: dict) -> list[dict]:
@@ -202,115 +115,169 @@ def indices_of(corpus: dict, part: int, parts: int) -> range | list[int]:
 
 
 class ColdParts:
-    """Parts being filled with queries, and what each costs when the parts
-    run in order on a cold store, in closure files answered.
+    """Parts being filled with queries, and what each costs, in seconds, when
+    the parts run in order on a cold store.
 
-    Answering a query costs its closure's file count plus one; a module of
-    `sizes` (bytes) costs its parse, paid by the first part whose closures
-    reach it. The pool spreads a part's work over RUNNER_CPUS, but a
-    query's answer and a module's parse are each one worker's, so a part
-    costs at least its longest answer plus its longest parse."""
+    A query costs its answer on a warm store; a module of `sizes` (bytes)
+    costs its parse, paid by the first part whose closures reach it unless
+    `move` gives it to an earlier one. A part's work is
+    summed, not spread over the runner's CPUs: test-all runs one test file
+    per CPU, and a closure's parses follow its imports one after another."""
 
     def __init__(self, parts: int, sizes: dict[str, int]) -> None:
         self.sizes = sizes
-        self.work = [0.0] * parts
-        self.longest_answer = [0.0] * parts
         self.parsed: list[dict[str, float]] = [{} for _ in range(parts)]
-        self.first: dict[str, int] = {}
+        self.first: dict[str, int] = {}     # each module: the first part reaching it
+        self.parser: dict[str, int] = {}    # each module: the part parsing it
         self.costs = [0.0] * parts
 
     def parse(self, f: str) -> float:
-        return self.sizes[f] / PARSE_BYTES_PER_FILE
+        return self.sizes[f] / PARSE_BYTES_PER_SECOND
 
-    def _cost(self, work: float, longest_answer: float, parses: Iterable[float]) -> float:
-        return max(work / RUNNER_CPUS, longest_answer + max(parses, default=0.0))
-
-    def costs_with(self, files: list[str], part: int) -> list[float]:
-        """Every part's cost were a query whose closure is `files` added to
-        `part`. It takes over the parse of each of its modules a later part
-        parses first."""
-        answer = len(files) + 1
-        work = self.work[part] + answer
-        new: list[float] = []
-        lost: dict[int, set[str]] = {}
+    def costs_with(self, files: list[str], answer: float, part: int) -> list[float]:
+        """Every part's cost were a query whose closure is `files` and whose
+        answer costs `answer` added to `part`. It takes over the parse of
+        each of its modules a later part parses first."""
+        costs = list(self.costs)
+        costs[part] += answer
         for f in files:
             was = self.first.get(f)
             if was is None or was > part:
-                new.append(self.parse(f))
-                work += self.parse(f)
+                costs[part] += self.parse(f)
             if was is not None and was > part:
-                lost.setdefault(was, set()).add(f)
-        costs = list(self.costs)
-        costs[part] = self._cost(work, max(self.longest_answer[part], answer),
-                                 [*self.parsed[part].values(), *new])
-        for k, gone in lost.items():
-            kept = [c for f, c in self.parsed[k].items() if f not in gone]
-            costs[k] = self._cost(self.work[k] - sum(self.parse(f) for f in gone),
-                                  self.longest_answer[k], kept)
+                costs[was] -= self.parse(f)
         return costs
 
-    def add(self, files: list[str], part: int) -> None:
-        """Add a query whose closure is `files` to `part`."""
-        self.costs = self.costs_with(files, part)
-        self.work[part] += len(files) + 1
-        self.longest_answer[part] = max(self.longest_answer[part], len(files) + 1)
+    def add(self, files: list[str], answer: float, part: int) -> None:
+        """Add a query whose closure is `files` and whose answer costs
+        `answer` to `part`."""
+        self.costs = self.costs_with(files, answer, part)
         for f in files:
             was = self.first.get(f)
             if was is not None and was <= part:
                 continue
             if was is not None:
                 del self.parsed[was][f]
-                self.work[was] -= self.parse(f)
             self.parsed[part][f] = self.parse(f)
-            self.work[part] += self.parse(f)
             self.first[f] = part
+            self.parser[f] = part
+
+    def move(self, f: str, part: int) -> None:
+        """Have `part`, no later than the first part reaching module `f`,
+        parse it."""
+        if part > self.first[f]:
+            raise ValueError(f"{f} is first reached in part {self.first[f]}, not by {part}")
+        was = self.parser[f]
+        cost = self.parsed[was].pop(f)
+        self.costs[was] -= cost
+        self.parsed[part][f] = cost
+        self.costs[part] += cost
+        self.parser[f] = part
 
 
-def cold_loads(closures: list[list[str]], sizes: dict[str, int], part_of: list[int],
-               parts: int) -> list[float]:
-    """What each of `parts` parts costs (ColdParts) when query i, whose
-    closure is `closures[i]`, is in part `part_of[i]`."""
+def filled_parts(closures: list[list[str]], answers: list[float], sizes: dict[str, int],
+                 part_of: list[int], parts: int,
+                 parse_in: dict[str, int] | None = None) -> ColdParts:
+    """ColdParts with query i, whose closure is `closures[i]` and whose
+    answer costs `answers[i]`, in part `part_of[i]`, and each module of
+    `parse_in` parsed by its part there."""
     filled = ColdParts(parts, sizes)
-    for files, part in zip(closures, part_of):
-        filled.add(files, part)
-    return filled.costs
+    for files, cost, part in zip(closures, answers, part_of):
+        filled.add(files, cost, part)
+    for f, part in (parse_in or {}).items():
+        filled.move(f, part)
+    return filled
 
 
-def assign_parts(closures: list[list[str]], sizes: dict[str, int], parts: int) -> list[int]:
-    """The part of `parts` for each query whose closure is `closures`, so the
+def cold_loads(closures: list[list[str]], answers: list[float], sizes: dict[str, int],
+               part_of: list[int], parts: int,
+               parse_in: dict[str, int] | None = None) -> list[float]:
+    """What each of `parts` parts costs (ColdParts), as filled_parts fills
+    them."""
+    return filled_parts(closures, answers, sizes, part_of, parts, parse_in).costs
+
+
+def assign_parts(closures: list[list[str]], answers: list[float], sizes: dict[str, int],
+                 parts: int) -> list[int]:
+    """The part of `parts` for each query whose closure is `closures` and
+    whose answer costs `answers`, so the
     costliest part of cold_loads costs as little as greedy assignment finds:
     the costliest query first, each to the part that leaves the costliest
     part cheapest, then the part itself cheapest, then the later part (an
     earlier part can then take over a later one's parses)."""
     filled = ColdParts(parts, sizes)
-    own = [len(files) + 1 + sum(filled.parse(f) for f in files) for files in closures]
+    own = [cost + sum(filled.parse(f) for f in files) for files, cost in zip(closures, answers)]
     part_of = [0] * len(closures)
     for i in sorted(range(len(closures)), key=lambda i: (-own[i], i)):
         options = []
         for p in range(parts):
-            costs = filled.costs_with(closures[i], p)
+            costs = filled.costs_with(closures[i], answers[i], p)
             options.append((max(costs), costs[p], -p, p))
         part_of[i] = min(options)[3]
-        filled.add(closures[i], part_of[i])
+        filled.add(closures[i], answers[i], part_of[i])
     return part_of
 
 
+def assign_parses(closures: list[list[str]], answers: list[float], sizes: dict[str, int],
+                  part_of: list[int], parts: int) -> dict[str, int]:
+    """The modules to parse ahead of the first part reaching them, each with
+    the part to parse it: while the costliest part has a parse that the
+    cheapest part allowed to take it (no later than the first reaching it)
+    would still finish under its cost, the largest such one moves there. A
+    query's answer stays in its part, but its closure's parses need not."""
+    filled = filled_parts(closures, answers, sizes, part_of, parts)
+    while True:
+        worst = max(range(parts), key=lambda p: (filled.costs[p], p))
+        moved = False
+        for f, cost in sorted(filled.parsed[worst].items(), key=lambda fc: (-fc[1], fc[0])):
+            allowed = [p for p in range(filled.first[f] + 1) if p != worst]
+            if not allowed:
+                continue
+            to = min(allowed, key=lambda p: (filled.costs[p], p))
+            if filled.costs[to] + cost < filled.costs[worst]:
+                filled.move(f, to)
+                moved = True
+                break
+        if not moved:
+            break
+    return {f: p for f, p in sorted(filled.parser.items()) if p != filled.first[f]}
+
+
+def prefetch_of(corpus: dict, part: int) -> list[str]:
+    """The modules `corpus`'s parse_in gives `part` to parse ahead of the
+    later part reaching them."""
+    return sorted(f for f, p in corpus.get("parse_in", {}).items() if p == part)
+
+
+def portable(path: str, root: str) -> str:
+    """`path`, under `root`, as the corpus writes it: from `<ROOT>`."""
+    relative = os.path.relpath(path, root)
+    if relative.startswith(".."):
+        raise ValueError(f"{path} is outside the repository {root}")
+    return "<ROOT>/" + relative
+
+
 def balance(corpus_path: Path, root: str, parts: int) -> None:
-    """Resolve every query of `corpus_path` once for its closure, then write
-    back the `part_of` assign_parts gives for `parts` parts, and print each
-    part's cold_loads to stderr."""
+    """Resolve every query of `corpus_path` once for its closure, and again
+    on the store that warmed to time its answer, then write back the
+    `part_of` assign_parts gives for `parts` parts and the `parse_in`
+    assign_parses gives for it, and print each part's cold_loads to
+    stderr."""
     text = corpus_path.read_text()
     corpus = json.loads(text.replace("<ROOT>", root))
     queries = resolved_queries(corpus)
     with ProcessPoolExecutor(WORKERS) as pool:
         closures = [a.get("files", []) for a in pool.map(answer, queries, chunksize=1)]
+        answers = list(pool.map(timed_answer, queries, chunksize=1))  # the store is warm now
     sizes = {f: os.path.getsize(f) for files in closures for f in files}
-    part_of = assign_parts(closures, sizes, parts)
-    loads = cold_loads(closures, sizes, part_of, parts)
-    print("cold cost per part, in closure files: " + " ".join(f"{x:.0f}" for x in loads),
+    part_of = assign_parts(closures, answers, sizes, parts)
+    parse_in = assign_parses(closures, answers, sizes, part_of, parts)
+    loads = cold_loads(closures, answers, sizes, part_of, parts, parse_in)
+    print("cold cost per part, in seconds on one CPU: " + " ".join(f"{x:.1f}" for x in loads),
           file=sys.stderr)
     original = json.loads(text)  # <ROOT> intact: the corpus on disk stays portable
     original["part_of"] = json.dumps(part_of)
+    original["parse_in"] = {portable(f, root): p for f, p in parse_in.items()}
     corpus_path.write_text(json.dumps(original, indent=1) + "\n")
 
 
@@ -335,7 +302,9 @@ def main(argv: list[str]) -> int:
     # and batching others behind them on one worker sets the part's wall
     # time; --balance keeps those few from landing in the same part.
     with ProcessPoolExecutor(WORKERS) as pool:
-        answers = answer_all(pool, WORKERS, queries)
+        ahead = [pool.submit(parse_ahead, f) for f in prefetch_of(corpus, part)]
+        answers = answer_all(pool, queries)
+        wait(ahead)
     print(json.dumps([{"query": q, "answer": a} for q, a in zip(queries, answers)]))
     return 0
 
