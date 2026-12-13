@@ -21,6 +21,12 @@
 #   /test/src_check               -> every file matches MANIFEST.sha256
 #   cd $FIXTURES/harland-workspace; rz list -> Projects (3): alpha, beta, hello
 #   rz build hello; rz run hello -> the guest builds and runs the fixture
+#   cd /src/rz/projects/prism; rz build --target-os harland
+#                                 -> prism and prism_vk skipped as host [[bin]]s,
+#                                    every Harland [[bin]] built, exit 0, back at
+#                                    the prompt within the prompt timeout
+#   rz build --target-os harland --bin prism_vk
+#                                 -> refused by name: a host [[bin]], exit 1
 #   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
 #   ritz1 $INDIUM/test/fixtures/hello.ritz ... ; echo $? -> 0
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
@@ -154,14 +160,19 @@ SRC_TAR="$INDIUM_DIR/build/src/src.tar"
 PROJECTS="$(RZ_ROOT="$REPO_ROOT" python3 "$REPO_ROOT/rz0" list \
     | sed -n 's/^Projects (\([0-9]*\)):.*/\1/p')"
 [ -n "$PROJECTS" ] || { echo "FAIL: rz0 list on $REPO_ROOT printed no project count"; exit 1; }
+# How many of prism's [[bin]]s the guest's `rz build --target-os harland`
+# builds: those whose target_os is harland.
+PRISM_HARLAND_BINS="$(grep -c '^target_os = "harland"' "$PROJECTS_DIR/prism/ritz.toml")"
+[ "$PRISM_HARLAND_BINS" -gt 0 ] || { echo "FAIL: prism's ritz.toml names no Harland [[bin]]"; exit 1; }
 
 echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
-SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" <<'PY'
+SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" "$PRISM_HARLAND_BINS" <<'PY'
 import re
 import sys
 
 log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
 projects = int(sys.argv[5])
+prism_harland_bins = int(sys.argv[6])
 sys.path.insert(0, tools_dir)
 import shell_session as ss
 
@@ -245,6 +256,8 @@ def du_nested(ls):
 
 
 INDIUM = "/src/rz/projects/indium"
+# How the guest names a [[bin]] with no target_os.
+HOST_BIN = "no target_os (a host [[bin]]), not harland"
 RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
 # A quarter second of LAME-encoded audio from the decoder's own fixtures.
 JAMZ_SONG = "/src/rz/projects/audio/test/fixtures/l3_48k_320.mp3"
@@ -285,6 +298,18 @@ DEVBOX_SESSION = [
     ("rz run hello", "the guest runs the program it built",
      contains("Hello, world!")),
     ("echo $?", "the guest run exits 0", only("0")),
+    # A workspace package with host [[bin]]s beside its Harland ones: the
+    # guest skips the host ones by name, builds the rest, and comes back to
+    # the prompt (a hang fails as no prompt within the timeout).
+    ("cd /src/rz/projects/prism", "enters prism", no_error("cd:")),
+    ("rz build --target-os harland", "the guest builds every Harland [[bin]] of prism",
+     lambda ls: contains_all(f"⏭ prism skipped: {HOST_BIN}", f"⏭ prism_vk skipped: {HOST_BIN}",
+                             f"⏱ prism: {prism_harland_bins} targets, ")(ls)
+     and not any("Error:" in line or "  ✗" in line for line in ls)),
+    ("echo $?", "the prism build exits 0", only("0")),
+    ("rz build --target-os harland --bin prism_vk", "a host [[bin]] is refused by name",
+     contains(f"Error: prism: [[bin]] prism_vk has {HOST_BIN}")),
+    ("echo $?", "the refusal exits 1", only("1")),
     ("cd /", "returns to the root directory", no_error("cd:")),
     ("mkdir /home/devbox", "/home is writable", no_error("mkdir:")),
     ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),

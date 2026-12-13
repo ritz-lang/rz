@@ -16,6 +16,7 @@ import ritzlib.cmp { Ordering }
 import ritzlib.fs { cwd, is_file, path_basename, path_dirname, path_exists,
                     path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.process { Process, spawn }
 import ritzlib.result { Result }
@@ -385,6 +386,60 @@ struct OwnedDep
     identity: String
     digest: String
 
+# One file as a key names it: its absolute path, its identity, and the
+# sha256 of its source or why that could not be read.
+struct SourceDigest
+    path: String
+    identity: String
+    digest: Result<String, CacheError>
+
+# Each file's identity and source digest, worked out the first time a key
+# names the file: one build keys hundreds of modules whose closures share
+# most of their files. A file edited after it is read keeps its first
+# digest, so a SourceDigests serves one build, with one `repo_root`.
+pub struct SourceDigests
+    index: HashMap<StrView, i64>    # each entry's path, viewing it, to the entry
+    entries: Vec<SourceDigest>
+
+impl SourceDigests
+    # A memo that has read nothing yet.
+    pub fn new() -> SourceDigests
+        SourceDigests {
+            index: hashmap_new<StrView, i64>(),
+            entries: vec_new<SourceDigest>(),
+        }
+
+    # How many files it has read.
+    pub fn len(self: @SourceDigests) -> i64
+        self.entries.len
+
+    # The entry of the absolute path `abs`, read now when it is new.
+    fn entry(self: @&SourceDigests, abs: StrView, repo_root: Option<StrView>) -> i64
+        match self.index.get(abs)
+            Some(at) => return at
+            None => pass
+        self.entries.push(SourceDigest {
+            path: string_from(abs),
+            identity: module_identity(abs, repo_root),
+            digest: file_sha256(abs),
+        })
+        let at: i64 = self.entries.len - 1
+        self.index.insert(self.entries[at].path.as_view(), at)
+        at
+
+    # The identity of the absolute path `abs` (module_identity).
+    pub fn identity(self: @&SourceDigests, abs: StrView, repo_root: Option<StrView>) -> StrView
+        let at: i64 = self.entry(abs, repo_root)
+        self.entries[at].identity.as_view()
+
+    fn identity_at(self: @SourceDigests, at: i64) -> StrView
+        self.entries[at].identity.as_view()
+
+    fn digest_at(self: @SourceDigests, at: i64) -> Result<StrView, CacheError>
+        match @self.entries[at].digest
+            Ok(digest) => Ok(digest.as_view())
+            Err(e) => Err(e)
+
 # The canonical material of `source` built with `compiler_fp`, its `closure`
 # digested by source sha256. `closure` is the transitive import set (the
 # module itself may be in it and is skipped). `repo_root` names the checkout
@@ -397,31 +452,33 @@ struct OwnedDep
 pub fn material_from_source(compiler_fp: StrView, target: StrView, flags: @Flags,
                             source: StrView, closure: [StrView],
                             repo_root: Option<StrView>) -> Result<String, CacheError>
+    var digests: SourceDigests = SourceDigests.new()
+    material_from_digests(compiler_fp, target, flags, source, closure, repo_root, @&digests)
+
+# material_from_source, each file's identity and digest taken from
+# `digests`, or read into it.
+pub fn material_from_digests(compiler_fp: StrView, target: StrView, flags: @Flags,
+                             source: StrView, closure: [StrView],
+                             repo_root: Option<StrView>,
+                             digests: @&SourceDigests) -> Result<String, CacheError>
     let src_abs: String = absolute(source)
-    let src_id: String = module_identity(src_abs.as_view(), repo_root)
-    let src_digest: String = file_sha256(src_abs.as_view())?
-    var owned: Vec<OwnedDep> = vec_new<OwnedDep>()
+    let src: i64 = digests.entry(src_abs.as_view(), repo_root)
+    var imports: Vec<i64> = vec_new<i64>()
     for i in 0..closure.len
         let cand_abs: String = absolute(closure[i])
         if not cand_abs.eq(src_abs.as_view())
-            match file_sha256(cand_abs.as_view())
-                Ok(dg) =>
-                    owned.push(OwnedDep {
-                        identity: module_identity(cand_abs.as_view(), repo_root),
-                        digest: dg
-                    })
-                Err(_) =>
-                    # A closure names files that exist; a vanished one is
-                    # not part of the key the build would compute.
-                    pass
-    var views: Vec<DepDigest> = vec_new<DepDigest>()
-    let base: *OwnedDep = owned.as_ptr()
-    for i in 0..owned.len
-        let d: *OwnedDep = base + i
-        views.push(dep(d.identity.as_view(), d.digest.as_view()))
-    let json: String = material_json(compiler_fp, target, flags, src_id.as_view(),
-                                     src_digest.as_view(), span_from_vec(@views))
-    Ok(json)
+            imports.push(digests.entry(cand_abs.as_view(), repo_root))
+    let src_digest: StrView = digests.digest_at(src)?
+    var deps: Vec<DepDigest> = vec_new<DepDigest>()
+    for at in imports
+        match digests.digest_at(at)
+            Ok(digest) => deps.push(dep(digests.identity_at(at), digest))
+            Err(_) =>
+                # A closure names files that exist; a vanished one is not
+                # part of the key the build would compute.
+                pass
+    Ok(material_json(compiler_fp, target, flags, digests.identity_at(src), src_digest,
+                     span_from_vec(@deps)))
 
 # The store key of `source`, sha256 of `material_from_source`.
 pub fn module_key_from_source(compiler_fp: StrView, target: StrView, flags: @Flags,

@@ -114,11 +114,11 @@ fn compile_line(source: StrView, dir: StrView, stem: StrView, include: StrView,
     line.push_str(dep)
     line
 
-# `a:b`, a two-entry search path.
-fn two_roots(first: StrView, second: StrView) -> String
-    var out: String = string_from(first)
-    out.push(':')
-    out.push_str(second)
+# `a:b:c`, the search path of a package with no [dependencies]: the ritz
+# path, the parent of the package's own namespace, then the package.
+fn package_roots(ritz_path: StrView, parent: StrView, pkg_dir: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{ritz_path}:{parent}:{pkg_dir}")
     out
 
 # `root/share`, holding stub copies of the ritzlib modules a new bin imports.
@@ -143,7 +143,7 @@ fn test_plan_build_compiles_each_module_of_a_new_bin_and_links_them() -> i32
     remove_dir_all(root.as_view())
 
     let d: StrView = dir.as_view()
-    let s: String = two_roots(share.as_view(), root.as_view())
+    let s: String = package_roots(share.as_view(), root.as_view(), d)
     let dep: String = expect("hello=", expect(d, "/src").as_view())
     assert lines.len == 12, "five modules compiled and assembled, one link, the program"
     let main_src: String = expect(d, "/src/main.ritz")
@@ -241,7 +241,7 @@ fn test_plan_build_compiles_each_lib_module_to_its_own_object() -> i32
     let d: StrView = dir.as_view()
     assert lines.len == 2, "compile and assemble, nothing linked"
     let lib_src: String = expect(d, "/lib/greet.ritz")
-    let include: String = two_roots("/share", root.as_view())
+    let include: String = package_roots("/share", root.as_view(), d)
     let dep: String = expect("greet=", expect(d, "/lib").as_view())
     let want_compile: String = compile_line(lib_src.as_view(), d, "lib.greet", include.as_view(),
                                             dep.as_view())
@@ -492,6 +492,56 @@ fn test_plan_build_skips_a_bin_for_another_os_and_plans_the_rest() -> i32
     assert skipped[0].eq("host linux"), "by name, with the system it is for"
     0
 
+# `root/<name>`: a [[bin]] `host` with no target_os and a [[bin]] `guest`
+# for Harland, both with entry src/main.ritz: prism's shape.
+fn host_and_guest(root: StrView, name: StrView) -> String
+    let dir: String = path_join(root, name)
+    var toml: String = string_new()
+    format_into(@&toml, "[package]\nname = \"{name}\"\nsources = [\"src\"]\n")
+    toml.push_str("[[bin]]\nname = \"host\"\nentry = \"main::main\"\n")
+    toml.push_str("[[bin]]\nname = \"guest\"\nentry = \"main::main\"\ntarget_os = \"harland\"\n")
+    put(dir.as_view(), "ritz.toml", toml.as_view())
+    put(dir.as_view(), "src/main.ritz", "# main\n")
+    dir
+
+[[test]]
+fn test_plan_build_skips_a_host_bin_with_no_target_os() -> i32
+    let root: String = fresh_root("hostbin")
+    let dir: String = host_and_guest(root.as_view(), "prism")
+    let tools: Toolchain = harland_toolchain()
+    var programs: Vec<String> = vec_new<String>()
+    var skipped: Vec<SkippedBin> = vec_new<SkippedBin>()
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            match plan_build(@m, @tools)
+                Ok(plan) =>
+                    programs = plan.programs
+                    skipped = plan.skipped
+                Err(_) =>
+                    assert false, "the package plans"
+        Err(_) =>
+            assert false, "the manifest loads"
+    let guest: String = out(dir.as_view(), "guest")
+    remove_dir_all(root.as_view())
+
+    assert programs.len == 1, "only the Harland bin is planned"
+    assert programs[0].eq(guest.as_view()), "and it is guest"
+    assert skipped.len == 1, "the host bin is skipped, not refused"
+    assert skipped[0].name.eq("host"), "by name"
+    assert skipped[0].target_os.len() == 0, "with no system named"
+    0
+
+[[test]]
+fn test_plan_one_bin_refuses_a_host_bin_with_no_target_os_by_name() -> i32
+    let root: String = fresh_root("hostbin_one")
+    let dir: String = host_and_guest(root.as_view(), "prism")
+    let host: Vec<String> = one_bin_programs(dir.as_view(), "host")
+    remove_dir_all(root.as_view())
+
+    assert host.len == 1, "a host bin is an error"
+    assert host[0].eq("[[bin]] host has no target_os (a host [[bin]]), not harland"), "naming why"
+    0
+
 # The programs `plan_one_bin` plans for [[bin]] `name` of the package at
 # `dir`, or the error's message as the one line.
 [[test_helper]]
@@ -566,13 +616,17 @@ fn test_plan_build_hands_the_compiler_each_dependency_and_compiles_its_modules()
     want_main.push_str(out(a, "src.main.ll").as_view())
     want_main.push_str(" --target x86_64-unknown-none --target-os harland -I /share:")
     want_main.push_str(root.as_view())
+    want_main.push(':')
+    want_main.push_str(a)
+    want_main.push(':')
+    want_main.push_str(greet_dir.as_view())
     want_main.push_str(" --dep greet=")
     want_main.push_str(greet_src.as_view())
     want_main.push_str(" --dep app=")
     want_main.push_str(app_src.as_view())
     let greet_ll: String = out(a, "greet.src.hello.ll")
     assert lines.len == 6, "main and greet.hello compiled and assembled, one link, the program"
-    assert lines[0].as_view().eq(want_main.as_view()), "each namespace, then the package's own"
+    assert lines[0].as_view().eq(want_main.as_view()), "each root and namespace, as the host's"
     assert lines[2].as_view().contains(greet_ll.as_view()), "a dependency's module, by its root"
     0
 
@@ -693,6 +747,34 @@ fn test_plan_build_names_a_namespace_no_package_has() -> i32
     format_into(@&want, "{ws.as_view()} is named forecast")
     assert lines.len == 1, "the plan is refused"
     assert lines[0].eq(want.as_view()), "naming the import and the namespace"
+    0
+
+# A bare `lib.x` import of a dependency whose `sources` is ["lib"] resolves
+# below that dependency's directory, as the host's RITZ_PATH has it.
+[[test]]
+fn test_plan_build_finds_a_bare_import_in_a_dependency_directory() -> i32
+    let root: String = fresh_root("bare_dep_import")
+    let r: StrView = root.as_view()
+    put(r, "authd/ritz.toml", "[package]\nname = \"authd\"\nsources = [\"lib\", \"src\"]\n")
+    put(r, "authd/lib/seat.ritz", "# seat\n")
+    var toml: String = string_from("[package]\nname = \"broker\"\nsources = [\"src\"]\n")
+    toml.push_str("[[bin]]\nname = \"broker\"\nentry = \"main::main\"\n")
+    toml.push_str("target_os = \"harland\"\n")
+    toml.push_str("[dependencies]\nauthd = { path = \"../authd\", sources = [\"lib\"] }\n")
+    put(r, "broker/ritz.toml", toml.as_view())
+    put(r, "broker/src/main.ritz", "import lib.seat\n")
+    let dir: String = path_join(r, "broker")
+    let authd: String = path_join(r, "authd")
+    let seat: String = path_join(authd.as_view(), "lib/seat.ritz")
+    let tools: Toolchain = harland_toolchain()
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    var include: String = string_new()
+    format_into(@&include, ":{authd.as_view()} ")
+    assert lines.len > 0, "the package plans"
+    assert lines[0].as_view().contains(include.as_view()), "the compiler searches authd's directory"
+    assert any_holds(@lines, seat.as_view()), "and authd's lib/seat.ritz is compiled"
     0
 
 # Progress that prints its lines without stamps.

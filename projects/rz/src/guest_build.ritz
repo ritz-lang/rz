@@ -13,7 +13,9 @@
 # per source root of each of the package's import namespaces (src.deps), and
 # an `-I` search path of the ritz path (/share, for `ritzlib.x`), then the
 # parent of each namespace named after its directory, where ritz1's
-# `<root>/<pkg>/{lib,src}` probe finds the workspace's other packages. An
+# `<root>/<pkg>/{lib,src}` probe finds the workspace's other packages, then
+# the package and each package it depends on (the host's RITZ_PATH), where a
+# bare `lib.x` of a dependency is found. An
 # import no namespace resolves names a library of the image's system
 # workspace (/src/rz, src.system_libs): the package of that name joins the
 # namespaces, and the plan is made again until every import resolves.
@@ -30,7 +32,8 @@
 # Plan.run_through runs it against the machine's object store
 # (lib.object_cache): a stale module whose object the store holds is copied
 # from it, its compile and assemble skipped, and each object assembled is
-# stored for the next package that imports the module.
+# stored for the next package that imports the module. Keying reads each
+# file once however many closures hold it.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -44,13 +47,14 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore, file_sha256 }
+import lib.cache_key { SourceDigests }
 import lib.manifest { Manifest }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
 import lib.object_cache { ObjectCache }
 import src.archive { ArchiveError, write_archive }
-import src.guest_progress { Progress }
-import src.deps { Dependencies, DepsError, import_namespaces }
+import src.guest_progress { HOST_BIN, Progress }
+import src.deps { Dependencies, DepsError, dependency_order, import_namespaces }
 import src.imports { ImportGraph, ImportSearch }
 import src.system_libs { LibraryError, SystemLibraries }
 
@@ -150,7 +154,10 @@ impl PlanError
             NoSuchBin(name) =>
                 format_into(@&out, "the package has no [[bin]] named {name}")
             NotForHarland(name, os_name) =>
-                format_into(@&out, "[[bin]] {name} is for {os_name}, not {GUEST_OS}")
+                if os_name.len == 0
+                    format_into(@&out, "[[bin]] {name} has no target_os {HOST_BIN}, not {GUEST_OS}")
+                else
+                    format_into(@&out, "[[bin]] {name} is for {os_name}, not {GUEST_OS}")
             Dependencies(e) =>
                 out.push_str("[dependencies]: ")
                 out.push_str(e.message().as_view())
@@ -220,9 +227,14 @@ fn plan_resolved(manifest: @Manifest, tools: @Toolchain,
     var namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
         Ok(found) => found
         Err(e) => return Err(PlanError.Dependencies(e))
+    let packages: Vec<String> = match dependency_order(pkg_dir)
+        Ok(found) => found
+        Err(e) => return Err(PlanError.Dependencies(e))
     var system: SystemLibraries = SystemLibraries.at(tools.system_workspace.as_view())
     loop
-        let search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
+        var search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
+        for i in 0..packages.len
+            search.add_root(packages[i].as_view())
         var graph: ImportGraph = ImportGraph.with_search(search)
         let plan: Plan = plan_targets(manifest.package(), @&graph, tools, targets)?
         match system.adopt(@graph.missing, @&namespaces)
@@ -670,6 +682,7 @@ impl Plan
     fn serve_from(self: @Plan, cache: @ObjectCache, served: @&Vec<bool>,
                   keyed: @&Vec<Option<Keyed>>) -> i64
         let fresh: Vec<bool> = self.stale_steps()
+        var digests: SourceDigests = SourceDigests.new()
         var copied: i64 = 0
         for i in 0..self.modules.len
             let m: @ModuleSteps = @self.modules[i]
@@ -680,8 +693,9 @@ impl Plan
             var closure: Vec<StrView> = vec_new<StrView>()
             for j in 1..inputs.len
                 closure.push(inputs[j].as_view())
-            let material: String = match cache.material(m.source.as_view(),
-                                                        span_from_vec<StrView>(@closure))
+            let material: String = match cache.material_with(m.source.as_view(),
+                                                             span_from_vec<StrView>(@closure),
+                                                             @&digests)
                 Ok(text) => text
                 Err(_) =>
                     keyed.push(None)
