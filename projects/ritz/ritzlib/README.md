@@ -79,6 +79,7 @@ pub fn main() -> i32
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
+| `byte_search.ritz` | `ritzlib.byte_search` | find_byte and count_byte over a borrowed view |
 | `cap.ritz` | `ritzlib.cap` | typed capability handles and channel endpoints (Harland) |
 | `children.ritz` | `ritzlib.children` | Children<C>, a value that takes child values one at a time |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
@@ -122,6 +123,7 @@ pub fn main() -> i32
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |
 | `hex.ritz` | `ritzlib.hex` | hexadecimal encoding and decoding of bytes |
+| `ignore.ritz` | `ritzlib.ignore` | which paths a repository ignores, layered as git layers them |
 | `indexmap.ritz` | `ritzlib.indexmap` | Insertion-ordered hash map, IndexMap<K, V> |
 | `input.ritz` | `ritzlib.input` | input device records and pointer events (Harland) |
 | `instant.ritz` | `ritzlib.instant` | the monotonic Instant, time that cannot be set back |
@@ -133,6 +135,7 @@ pub fn main() -> i32
 | `job.ritz` | `ritzlib.job` | jobs: nested groups of processes (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
+| `literal_search.ritz` | `ritzlib.literal_search` | LiteralSearch: a compiled byte substring search |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting |
 | `mapping.ritz` | `ritzlib.mapping` | mmap_anon, mmap_anon_shared and munmap: anonymous mappings |
 | `math/bits.ritz` | `ritzlib.math.bits` | IEEE-754 float bit primitives and 2^n scaling |
