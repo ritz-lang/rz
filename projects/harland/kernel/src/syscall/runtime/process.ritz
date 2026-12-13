@@ -47,7 +47,7 @@ import loader.elf { USER_IMAGE_BASE, ElfLoadResult, elf_load }
 import syscall.errno { Errno, errno_result }
 import syscall.runtime.memory { USER_STACK_TOP, alloc_user_stack }
 import syscall.runtime.net { NETD_RESTARTS, net_service_exited, net_service_death, net_restart_backoff_ms }
-import net.ring1 { Respawn, net_netd_respawn }
+import net.ring1 { Respawn, net_netd_respawn, net_device_owner_exited }
 import syscall.runtime.argv {
     ARGV_BYTES_MAX, ARGV_COUNT_MAX, ENV_BYTES_MAX, ENV_COUNT_MAX, ArgvStatus, ArgvCapture,
     ArgvStore, ArgsLayout, CMDLINE_BYTES, EnvStatus, EnvCapture, argv_capture, argv_captured,
@@ -63,7 +63,9 @@ import proc.table {
     proc_set_home, proc_slot_of, proc_state, proc_set_name, proc_set_cmdline, PROC_NEW,
     PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job, proc_set_job
 }
-import syscall.runtime.job { jobs_boot, job_for_spawn, job_takes_process, job_process_exited }
+import syscall.runtime.job {
+    jobs_boot, job_for_spawn, job_takes_process, job_process_exited, job_kills_process,
+}
 import proc.place { CpuLoad, place_pick, place_is_reserved }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import ritzlib.result { Result }
@@ -725,6 +727,9 @@ fn sys_exit_impl(code: i32) -> i64
             # here. Nothing from here to the free sleeps.
             vmm_load_kernel_pml4()
             vmm_free_pml4(my_pml4)
+        # Its DMA has left the NIC's domain: a device it owned may go to the
+        # next DeviceAssign.
+        net_device_owner_exited(me.pid)
         # It runs on the kernel's page table from now on: a switch back to it
         # (netd's restart yields through its backoff) must not load
         # the freed one.
@@ -1096,12 +1101,14 @@ pub fn sys_wait_nohang_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Child as i64
     return proc_wait(pid as u64)
 
-# kill(pid): the caller's child `pid` exits at its next return to
-# user, with PROC_REAP_STATUS (137, 128 + SIGKILL's 9), as a driver the
-# kernel reaps does: woken if it sleeps, stopped if it runs. Harland has no
-# signals, so there is no signal number: this is SIGKILL. 0 (also for a
-# child that has exited and is not reaped yet), or Errno.Srch if pid is no
-# child of the caller. wait(pid) then collects the 137.
+# kill(pid): process `pid` exits at its next return to user, with
+# PROC_REAP_STATUS (137, 128 + SIGKILL's 9), as a driver the kernel reaps
+# does: woken if it sleeps, stopped if it runs. Harland has no signals, so
+# there is no signal number: this is SIGKILL. `pid` is the caller's child, or
+# any live process but init in a job the caller holds KILL on, directly or
+# above it (job_kills_process). 0 (also for a child that has exited and is
+# not reaped yet), or Errno.Srch if pid is neither. Its parent's wait(pid)
+# then collects the 137.
 pub fn sys_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let pid: i32 = rdi as i32
     if pid <= 0
@@ -1110,7 +1117,7 @@ pub fn sys_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     disable_interrupts()
     let st: i32 = proc_child_status(pid as u64, @code)
     var rc: i64 = 0
-    if st == PROC_CHILD_LIVE
+    if st == PROC_CHILD_LIVE or (st != PROC_CHILD_EXITED and job_kills_process(pid as u64))
         match proc_mark_exit(pid as u64)
             Ok(_) => pass
             Err(_) => rc = Errno.Srch as i64

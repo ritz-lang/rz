@@ -16,8 +16,7 @@
 #   - each run is refused all four things its manifest does not grant: a
 #     service holds no GPU, which only a user session inherits;
 #   - svcd saw the crash and restarted the probe after 250 ms;
-#   - a manifest asking for a device capability (IRQ) is refused, by name;
-#   - netd's manifest is listed as kernel-managed and not started.
+#   - a manifest asking for a device capability (IRQ) is refused, by name.
 #
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -131,7 +130,6 @@ has "[init] svcd started" || fail "init did not start svcd"
 has '[svcd] refused bad_irq.toml: kind `irq` is never grantable' \
     || fail "the IRQ manifest was not refused by name"
 has "[svcd] started bad_irq" && fail "the IRQ manifest's service was started"
-has "[svcd] netd: kernel-managed, not started" || fail "netd was not listed as kernel-managed"
 
 # Each probe run: "[svc_probe] job J caps T:R ...".
 mapfile -t runs < <(grep -a "^\[svc_probe\] job " "$LOG")

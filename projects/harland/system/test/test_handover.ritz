@@ -1,0 +1,138 @@
+# Host tests of nic_handover's pure half (src/handover.ritz): where a
+# split virtqueue keeps its indexes, and the record `give` leaves for
+# `take`.
+
+import ritzlib.strview { StrView }
+import virtio_abi.virtq { Virtqueue, virtq_init, virtq_ring_bytes }
+import system.handover { FrozenRing, RingIndexes, RecordError, parse_record }
+import system.handover { avail_idx_offset, used_idx_offset, read_ring_indexes }
+
+# Room for the rings of a 256-entry queue (virtq_ring_bytes(256) is 10246
+# bytes), page-aligned by the size of the array before it.
+const RING_BYTES: i64 = 12288
+var g_ring: [RING_BYTES]u8
+
+fn frozen() -> FrozenRing
+    FrozenRing { ring_va: 0x7F0000201000, queue_size: 256, rx: RingIndexes { avail: 513, used: 1 } }
+
+[[test_helper]]
+fn refusal(text: StrView) -> RecordError
+    match parse_record(text)
+        Ok(_) =>
+            assert false, "the record should be refused"
+            RecordError.QueueSize(0)
+        Err(e) => e
+
+[[test]]
+fn test_index_offsets_follow_the_split_ring_layout() -> i32
+    # virtio 1.1 2.6: 16-byte descriptors, then avail {flags, idx, ring};
+    # the used ring starts at the next 4 KiB boundary, {flags, idx, ring}.
+    assert avail_idx_offset(256) == 4098
+    assert used_idx_offset(256) == 8194
+    assert avail_idx_offset(8) == 130
+    assert used_idx_offset(8) == 4098
+    0
+
+[[test]]
+fn test_read_ring_indexes_reads_what_the_queue_holds() -> i32
+    assert virtq_ring_bytes(256) as i64 <= RING_BYTES
+    var vq: Virtqueue
+    let va: u64 = @g_ring[0] as u64
+    virtq_init(@vq, 0, 256, va, 0)
+    vq.avail.idx = 300
+    vq.used.idx = 44
+    let got: RingIndexes = read_ring_indexes(va, 256)
+    assert got.avail == 300
+    assert got.used == 44
+    0
+
+[[test]]
+fn test_ring_indexes_eq_needs_both_to_match() -> i32
+    let a = RingIndexes { avail: 5, used: 2 }
+    assert a.eq(@RingIndexes { avail: 5, used: 2 })
+    assert not a.eq(@RingIndexes { avail: 5, used: 3 }), "used differs"
+    assert not a.eq(@RingIndexes { avail: 6, used: 2 }), "avail differs"
+    0
+
+[[test]]
+fn test_record_round_trips() -> i32
+    let want: FrozenRing = frozen()
+    let text = want.record()
+    let expected: StrView = "ring_va=139637978828800\nqueue_size=256\navail_idx=513\nused_idx=1\n"
+    assert text.as_view().eq(expected), "the record's text"
+    match parse_record(text.as_view())
+        Ok(r) =>
+            assert r.ring_va == want.ring_va
+            assert r.queue_size == 256
+            assert r.rx.avail == 513
+            assert r.rx.used == 1
+        Err(_) =>
+            assert false, "the record's text parses"
+    0
+
+[[test]]
+fn test_parse_record_takes_keys_in_any_order_and_skips_blank_lines() -> i32
+    match parse_record("used_idx = 7\n\navail_idx=65535\nqueue_size=8\nring_va=4096")
+        Ok(r) =>
+            assert r.ring_va == 4096
+            assert r.queue_size == 8
+            assert r.rx.avail == 65535
+            assert r.rx.used == 7
+        Err(_) =>
+            assert false, "a reordered record parses"
+    0
+
+[[test]]
+fn test_parse_record_refuses_a_line_without_equals() -> i32
+    match refusal("ring_va 4096\n")
+        RecordError.NoEquals(line) =>
+            assert line.eq("ring_va 4096"), "the line"
+        _ =>
+            assert false, "NoEquals"
+    0
+
+[[test]]
+fn test_parse_record_refuses_an_unknown_key() -> i32
+    match refusal("ring_va=1\nqueue_size=8\navail_idx=1\nused_idx=1\ntx_idx=3\n")
+        RecordError.UnknownKey(key) =>
+            assert key.eq("tx_idx"), "the key"
+        _ =>
+            assert false, "UnknownKey"
+    0
+
+[[test]]
+fn test_parse_record_refuses_a_value_that_does_not_fit() -> i32
+    match refusal("ring_va=1\nqueue_size=8\navail_idx=65536\nused_idx=1\n")
+        RecordError.BadValue(key) =>
+            assert key.eq("avail_idx"), "a u16 index"
+        _ =>
+            assert false, "BadValue"
+    match refusal("ring_va=x1\nqueue_size=8\navail_idx=1\nused_idx=1\n")
+        RecordError.BadValue(key) =>
+            assert key.eq("ring_va"), "not a number"
+        _ =>
+            assert false, "BadValue"
+    0
+
+[[test]]
+fn test_parse_record_names_a_missing_key() -> i32
+    match refusal("ring_va=1\nqueue_size=8\navail_idx=1\n")
+        RecordError.Missing(key) =>
+            assert key.eq("used_idx"), "the key"
+        _ =>
+            assert false, "Missing"
+    0
+
+[[test]]
+fn test_parse_record_refuses_a_queue_size_no_ring_has() -> i32
+    match refusal("ring_va=1\nqueue_size=0\navail_idx=1\nused_idx=1\n")
+        RecordError.QueueSize(n) =>
+            assert n == 0
+        _ =>
+            assert false, "QueueSize 0"
+    match refusal("ring_va=1\nqueue_size=257\navail_idx=1\nused_idx=1\n")
+        RecordError.QueueSize(n) =>
+            assert n == 257
+        _ =>
+            assert false, "QueueSize past VIRTQ_MAX_SIZE"
+    0

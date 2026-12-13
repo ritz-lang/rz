@@ -81,7 +81,7 @@ There is no general name service. Each service has its own:
                    ├── job system/resolvd  ← /etc/services/resolvd.toml
                    ├── job system/prismd   ← /etc/services/prismd.toml
                    ├── job system/updated  ← /etc/services/updated.toml
-                   └── (netd: kernel-managed until device assign, §4.3)
+                   └── job system/netd     ← /etc/services/netd.toml (DEVICE, §4.3)
    users job (created by svcd; authd holds CREATE on it)
        ├── job users/1  (a session)
        └── job users/2
@@ -225,7 +225,7 @@ The rules:
 | Service | Holds | Notes |
 |---|---|---|
 | authd | NAMESPACE `/etc/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd`; connects to `prismd` | the only process that can make a session; `/etc/authd` is a state dataset (§9.1) |
-| netd | the NIC (IRQ, MMIO, DMA window, link page); serves `net` | kernel-managed until device assign (§4.3) |
+| netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
@@ -238,20 +238,35 @@ register only the prefixes its manifest lists (`kind = "sysfs"`,
 ### 4.3 Capabilities only the kernel can grant
 
 Device capabilities (IRQ, MMIO, BLOCK, a DMA window) are the kernel's to
-give, and today the kernel gives them to netd itself, spawns netd, and
-restarts it after checking the NIC's reset. svcd can't do any of that.
+give: no manifest grants one. What a manifest can grant is the device as
+a whole: **a DEVICE capability with an ASSIGN right** (S-D5, superseded).
+init holds it (the tenth capability of its bootstrap table) and seeds it
+into svcd, which seeds it, narrowed to ASSIGN, into the service whose
+manifest lists `kind = "device"`, `rights = ["assign"]`. That service
+calls `DeviceAssign` (ritzlib.driver `device_assign`) before it maps
+anything, and the kernel gives it the device's IRQ, MMIO windows, link
+page and address page, as it gave them to the netd it spawned. The
+kernel keeps its safety checks; only the choice of process moved:
 
-**Decided: netd stays kernel-managed until a device-assign capability
-exists** (S-D5, #6028). svcd lists it (`managed = "kernel"` in its manifest, for
-`svc status`) and doesn't start, restart or swap it. The step after is a
-DEVICE capability with an ASSIGN right, held by init and delegated to
-svcd: "give device D to a process in job J". The kernel still checks the
-reset and the DMA quarantine before it hands a device over, so its safety
-checks stay where they are; only the choice of process moves. Until then,
-a netd update takes a reboot.
+- **A new owner.** A live owner is told to exit (`DeviceAssign` answers
+  `Again` until it has), and the device goes over only if every quiesce
+  confirmed its reset and quarantined no DMA. The new owner's bring-up
+  resets it.
+- **A frozen owner.** An owner that called `DeviceFreeze` hands the device
+  over whole: its DMA runs are mapped in the caller at the same addresses,
+  the domain and IOVAs untouched, and the device is not reset
+  ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3). If any run can't move,
+  the owner is told to exit and the new-owner path applies.
 
-The live swap that keeps netd's connections open, including the device
-handover without a reset, is [NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md).
+From the first `DeviceAssign` on, the kernel restarts no netd: svcd does,
+from netd's manifest (`restart = "always"`), on the §5.3 backoff and
+budget. A boot that never runs svcd keeps the kernel's netd and its
+three restarts (`kernel/src/net/ring1.ritz`). `managed = "kernel"`
+still parses, for a service svcd should list and not start; no manifest
+uses it. `tools/test_netd_svcd_boot.sh` is the gate: svcd starts netd, a
+`kill -9` of netd is restarted by svcd, and DHCP and ping work after it;
+`tools/test_nic_handover_boot.sh` hands the NIC between two test
+processes and checks its RX ring indices survive.
 
 ## 5. Start, health and restart
 
@@ -399,7 +414,7 @@ part of S3.
 |---|---|---|---|
 | authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
 | resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
-| netd | drops state, `stop-start`, kernel-managed today | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean once netd serializes its state into its successor ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md)) |
+| netd | drops state, `stop-start` | the DHCP lease, if netd writes it to `/run/netd` | open TCP connections and sockets: clients see PEER_CLOSE and reconnect. Clean once netd serializes its state into its successor ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md)) |
 | prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **Decided: a restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
 | svcd | clean, by init | its state in `/run/svcd`, and every service (§3.2) | nothing: the new svcd adopts |
 | updated | clean, `overlap` | its downloads and progress, in its state dataset | an apply in flight is refused by the old one at `Drain` and retried |
@@ -632,7 +647,7 @@ them, and the card's `results` record the decision.
 | S-D2 | How services find each other | One kernel registry, with a standby and an atomic handover, gated by SERVICE per name | #6025 |
 | S-D3 | Where mutable state lives | Per-service state datasets, never the system dataset | #6026 |
 | S-D4 | Manifest format | TOML at `/etc/services/<name>.toml`, in the signed package | #6027 |
-| S-D5 | netd | Kernel-managed until a device-assign capability exists | #6028 |
+| S-D5 | netd | Kernel-managed until a device-assign capability exists. **Superseded:** DEVICE with ASSIGN exists; netd runs under svcd (§4.3) | #6028 |
 | S-D6 | Signing keys | Two tiers: an offline root key signs online release keys, which sign the index; root public key on the media and in `/etc/keys/root/`; local keys through the prompt; revocation deferred. Tooling #6034, root custody #6035 | #6029 |
 | S-D7 | Unattended updates | None by default: apply, rollback and capability growth need the prompt | #6030 |
 | S-D8 | A restarted prismd | Starts with every session locked | #6031 |
@@ -656,7 +671,7 @@ Prerequisites from other epics:
 | Snapshots and clones | Goliath G3 (#5622) | S2's clone, S3 |
 | The trusted prompt and `sudo` | ELEVATION.md (#5896), B1-B5 | S4 |
 | Key and signing tooling (root, release, index) | #6034 | S2 |
-| Device assign | none yet (S-D5) | netd under svcd |
+| Device assign | DEVICE ASSIGN and `DeviceFreeze` (§4.3) | netd under svcd |
 
 The stages:
 
@@ -669,10 +684,11 @@ The stages:
 
 What runs today (`mode=services`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`indium/user/svcd.ritz`) in a `system` job, seeded with that job,
-CHANNEL, NAMESPACE and RESOLVER, and restarts it on the §5.3 backoff and
-budget. svcd parses each manifest (`indium/user/svc_manifest.ritz`: the
-`name`, `exec`, `args`, `restart` and `managed` keys and the `namespace`,
-`channel` and `resolver` kinds), starts each service with exact
+CHANNEL, NAMESPACE, RESOLVER and DEVICE, and restarts it on the §5.3
+backoff and budget. svcd parses each manifest
+(`indium/user/svc_manifest.ritz`: the `name`, `exec`, `args`, `restart`
+and `managed` keys and the `namespace`, `channel`, `resolver`, `device`
+and `job` kinds; a `job` cap is the `system` job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
 and on an exit ends the job and restarts it (`indium/user/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed

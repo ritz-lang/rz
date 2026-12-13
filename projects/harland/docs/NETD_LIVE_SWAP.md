@@ -3,8 +3,7 @@
 The goal: replace the running netd with a new build while an SSH session and
 an `rperf` stream are open, and neither notices. Status: design, Indium
 Hardening epic (#6177). It extends [SUPERVISOR.md](SUPERVISOR.md) §7 (the swap
-protocol), which today says netd "drops state, `stop-start`" (§8) and is
-kernel-managed until a device-assign capability exists (S-D5, §4.3).
+protocol), which today says netd "drops state, `stop-start`" (§8). netd runs under svcd, holding the NIC's DEVICE capability (§4.3).
 
 ## 1. Today (main `684cdef2e`)
 
@@ -12,9 +11,10 @@ kernel-managed until a device-assign capability exists (S-D5, §4.3).
   (`netstack/src/tcp/table.ritz`, 32 slots), send buffers (a global in
   `tcp/conn.ritz`), the hold and pending buffers (`netsvc.ritz:526-546`),
   the neighbour caches and the DHCP lease.
-- **The kernel starts and restarts netd** (`kernel/src/net/ring1.ritz`).
-  It allows three restarts per boot, and each new netd starts with empty state
-  and resets the NIC.
+- **svcd starts and restarts netd** from its manifest, and each new netd
+  takes the NIC with `DeviceAssign`, starts with empty state and resets
+  it. (A boot without svcd keeps the kernel's netd and its three restarts,
+  `kernel/src/net/ring1.ritz`.)
 - **App exchanges die with netd.** The kernel retires every exchange, and a new
   netd does not resume them (RING2_NET.md:600). libnet does not handle
   `PEER_CLOSE` at all, so an app parked on a dead exchange hangs (X1).
@@ -97,14 +97,17 @@ overflowed. If it did, TCP recovers through normal retransmission. The SSH
 session sees a keystroke arrive a few ms late.
 
 ### Kernel pieces
-- **DEVICE capability with ASSIGN (W3):** move a quiesced device's MMIO, IRQ
-  and DMA domain between processes **without** a reset or a DMA quarantine.
-  This retires S-D5: netd moves under svcd like every other service.
-  S-D5's reset check and DMA quarantine still guard a device given to a
-  *new* owner. A live swap is different: A froze the device, and the DMA domain
-  passes to B unchanged, so in-flight DMA can only land in memory B now
-  owns. The kernel checks that A answered `Frozen` and that the domain moves
-  whole. Without both, it falls back to reset and quarantine.
+- **DEVICE capability with ASSIGN (W3, done):** move a quiesced device's
+  MMIO, IRQ and DMA domain between processes **without** a reset or a DMA
+  quarantine. This retired S-D5: netd runs under svcd like every other
+  service (SUPERVISOR.md §4.3). The reset check and DMA quarantine still
+  guard a device given to a *new* owner. A live swap is different: A froze
+  the device (`DeviceFreeze`), and the DMA domain passes to B unchanged
+  (`DeviceAssign`: every run mapped in B at A's addresses, its IOVAs
+  untouched), so in-flight DMA can only land in memory B now owns. The
+  kernel checks that A froze and that every run moves; without both, it
+  falls back to reset and quarantine. B learns where A's rings are from the
+  snapshot.
 - **Exchange handover (W4):** the server end of each netd exchange moves
   with the service name, in the same atomic step as `ServiceHandover`
   (SUPERVISOR.md S-D2). Apps get no `PEER_CLOSE`, and their parked waits stay valid.

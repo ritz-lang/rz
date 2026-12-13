@@ -609,6 +609,8 @@ pre-flag-day draft. The live values are `DrvIrqWait` `0x801`,
 | 222 | `DrvDmaAlloc` | `CAP_TYPE_IRQ` | Allocate zeroed DMA pages in the device's translated domain; reports the IOVA |
 | 223 | `DrvDmaFree` | `CAP_TYPE_IRQ` | Return a DMA run once the IOTLB dropped its IOVA; its VA and IOVA are reused by this process and device, or quarantined until reboot if the invalidation did not finish |
 | 227 | `ShmMap` | `CAP_TYPE_SHM` | Map a shared-memory object (frame rings) |
+| `0x809` | `DeviceAssign` | `CAP_TYPE_DEVICE` (ASSIGN) | Take the ring NIC as its owner: from a frozen owner whole (its DMA runs at the same addresses, no reset), else once the old owner is gone and the reset confirmed; grants the IRQ, MMIO windows, link and address pages ([SUPERVISOR.md](SUPERVISOR.md) §4.3) |
+| `0x80A` | `DeviceFreeze` | `CAP_TYPE_DEVICE` (ASSIGN) | The owner stops touching the device, so the next `DeviceAssign` takes it whole |
 
 **IRQ acknowledgement is not a syscall.** The kernel owns the IDT and sends
 the LAPIC EOI itself; a driver never acknowledges an interrupt.

@@ -1,0 +1,291 @@
+# /test/nic_handover: two processes hand the ring NIC over whole, and the
+# second checks that the device came with its RX ring's indexes and
+# without a reset (docs/SUPERVISOR.md; tools/test_nic_handover_boot.sh).
+#
+# svcd starts it twice, each holding the NIC's DEVICE capability:
+#
+#   give  takes the NIC (device_assign), brings the virtio-net up as netd
+#         does, sends an ARP request for QEMU's gateway and reposts the
+#         buffer the answer came in. It reads the RX queue's avail and used
+#         idx from the ring, freezes the device (device_freeze), writes
+#         them to FROZEN_PATH (src/handover.ritz) and waits for TAKEN_PATH:
+#         its exit before the take would reset the device.
+#   take  waits for FROZEN_PATH, takes the frozen NIC (device_assign, which
+#         must succeed at once), checks that the ring at give's address
+#         holds give's indexes and that device_status still has DRIVER_OK,
+#         writes TAKEN_PATH and idles.
+#
+# Each prints "[nic_handover] FAIL: <why>" and exits 1 on a failed check.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type }
+import ritzlib.driver { device_assign, device_freeze }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, write_file }
+import ritzlib.os.pid { process_id }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import driver_abi.boot { DriverBoot, DRV_RING_BASE, driver_boot_at }
+import netstack.arp { arp_request_write }
+import nic.nic { Queue, NicControl, RxFrame, TxFrame, BURST_MAX }
+import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUpError, BootWindows }
+import nic.virtio { COMMON_LEN }
+import nic.virtio { common_device_status, status_driver_ok }
+import system.nicboot { NicChoice, BootRefused, nic_choice }
+import system.nicmap { MapError, map_window, map_virtio_regs, virtio_dma_runs }
+import system.handover { FrozenRing, RingIndexes, RecordError, read_ring_indexes, parse_record }
+
+const FROZEN_PATH: StrView = "/tmp/nic_handover.frozen"
+const TAKEN_PATH: StrView = "/tmp/nic_handover.taken"
+
+# give's device_assign waits for the previous owner (the kernel's first
+# netd) to leave: about 5 s.
+const ASSIGN_RETRY_MS: i64 = 20
+const ASSIGN_TRIES: i64 = 250
+# The gateway's ARP answer: polled every POLL_MS for about 5 s, the request
+# sent again each second without one.
+const POLL_MS: i64 = 10
+const REPLY_POLLS: i64 = 500
+const RESEND_POLLS: i64 = 100
+# After the answer, so a straggler lands before the indexes are read.
+const SETTLE_MS: i64 = 200
+# The other role's file: polled every FILE_POLL_MS for about 60 s.
+const FILE_POLL_MS: i64 = 100
+const FILE_POLLS: i64 = 600
+const IDLE_MS: i64 = 1000
+
+# QEMU user networking: the guest's address and the gateway, which answers
+# ARP for itself.
+const GUEST_IP: u32 = 0x0A00020F             # 10.0.2.15
+const GATEWAY_IP: u32 = 0x0A000202           # 10.0.2.2
+
+const EXIT_FAIL: i32 = 1
+
+# Why a role failed: the FAIL line names it.
+enum HandoverError
+    Usage                            # argv[1] is not give or take
+    NoDevice                         # no DEVICE capability among the seeds
+    Assign(Errno)
+    AssignTimeout                    # the previous owner never left
+    Freeze(Errno)
+    Boot(BootRefused)
+    NotVirtio                        # an e1000e: only the virtio ring is checked
+    Map(MapError)                    # a register window or a DMA run
+    Up(VirtioUpError)
+    NoTxBuffer
+    Arp
+    NoReply                          # the gateway never answered
+    Write(StrView, Errno)            # the path
+    Read(StrView, Errno)
+    Wait(StrView)                    # the path that never appeared
+    Record(RecordError)
+    Moved(RingIndexes, RingIndexes)  # give's, then what take read
+    Reset(u8)                        # device_status without DRIVER_OK
+
+fn report(e: HandoverError)
+    match e
+        HandoverError.Usage => print("[nic_handover] FAIL: usage: nic_handover give|take\n")
+        HandoverError.NoDevice => print("[nic_handover] FAIL: no DEVICE capability\n")
+        HandoverError.Assign(errno) => print("[nic_handover] FAIL: device_assign: {errno.name()}\n")
+        HandoverError.AssignTimeout =>
+            print("[nic_handover] FAIL: device_assign: the previous owner never left\n")
+        HandoverError.Freeze(errno) => print("[nic_handover] FAIL: device_freeze: {errno.name()}\n")
+        HandoverError.Boot(_) => print("[nic_handover] FAIL: the DriverBoot record was refused\n")
+        HandoverError.NotVirtio =>
+            print("[nic_handover] FAIL: not a virtio-net: refusing the e1000e\n")
+        HandoverError.Map(why) =>
+            match why
+                MapError.Window => print("[nic_handover] FAIL: a register window is too short\n")
+                MapError.Mmio(errno) => print("[nic_handover] FAIL: drv_mmio_map: {errno.name()}\n")
+                MapError.Dma(errno) => print("[nic_handover] FAIL: drv_dma_alloc: {errno.name()}\n")
+        HandoverError.Up(_) => print("[nic_handover] FAIL: the virtio-net would not come up\n")
+        HandoverError.NoTxBuffer => print("[nic_handover] FAIL: no TX buffer\n")
+        HandoverError.Arp => print("[nic_handover] FAIL: the ARP request did not fit\n")
+        HandoverError.NoReply => print("[nic_handover] FAIL: no frame came back from the gateway\n")
+        HandoverError.Write(path, errno) =>
+            print("[nic_handover] FAIL: write {path}: {errno.name()}\n")
+        HandoverError.Read(path, errno) =>
+            print("[nic_handover] FAIL: read {path}: {errno.name()}\n")
+        HandoverError.Wait(path) => print("[nic_handover] FAIL: {path} never appeared\n")
+        HandoverError.Record(_) => print("[nic_handover] FAIL: the frozen record does not parse\n")
+        HandoverError.Moved(was, now) =>
+            print("[nic_handover] FAIL: rx avail {was.avail} used {was.used}")
+            print(" became avail {now.avail} used {now.used}\n")
+        HandoverError.Reset(s) =>
+            print("[nic_handover] FAIL: device_status {s} has no DRIVER_OK: the device was reset\n")
+
+var g_boot: DriverBoot
+var g_nic: VirtioNic
+
+# ============================================================================
+# The device
+# ============================================================================
+
+fn device_cap() -> Result<CapHandle, HandoverError>
+    match seed_of_type(CAP_TYPE_DEVICE)
+        Some(device) => Ok(device)
+        None => Err(HandoverError.NoDevice)
+
+# The windows of the virtio-net the DriverBoot record at DRV_RING_BASE
+# names, copied into g_boot first.
+fn virtio_windows() -> Result<BootWindows, HandoverError>
+    g_boot = *driver_boot_at(DRV_RING_BASE)
+    match nic_choice(g_boot)
+        Ok(choice) =>
+            match choice
+                NicChoice.Virtio(w) => Ok(w)
+                NicChoice.E1000e(_) => Err(HandoverError.NotVirtio)
+        Err(why) => Err(HandoverError.Boot(why))
+
+fn mapped<T>(r: Result<T, MapError>) -> Result<T, HandoverError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(HandoverError.Map(e))
+
+# DeviceAssign until the NIC is this process's, while the previous owner
+# leaves.
+fn assign_retrying(device: @CapHandle) -> Result<(), HandoverError>
+    for _ in 0..ASSIGN_TRIES
+        match device_assign(device)
+            Ok(_) => return Ok(())
+            Err(e) =>
+                match e
+                    Errno.Again => sleep_ms(ASSIGN_RETRY_MS)
+                    _ => return Err(HandoverError.Assign(e))
+    Err(HandoverError.AssignTimeout)
+
+# ============================================================================
+# give
+# ============================================================================
+
+# One ARP request for the gateway, out at once.
+fn send_arp() -> Result<(), HandoverError>
+    let t: TxFrame = match g_nic.tx_buffer()
+        Some(f) => f
+        None => return Err(HandoverError.NoTxBuffer)
+    let len: i64 = match arp_request_write(t.bytes, g_nic.link(), GUEST_IP, GATEWAY_IP)
+        Ok(n) => n
+        Err(_) =>
+            g_nic.tx_return(t)
+            return Err(HandoverError.Arp)
+    let frame = TxFrame { bytes: t.bytes[0..len], token: t.token, csum_start: 0, csum_off: 0 }
+    var one: [1]TxFrame = [frame]
+    g_nic.tx_burst(@one)
+    g_nic.kick()
+    Ok(())
+
+# Every frame the device has completed, each reposted at once. How many.
+fn drain_rx() -> i64
+    var frames: [BURST_MAX]RxFrame
+    let all: [RxFrame] = @frames
+    var total: i64 = 0
+    while true
+        let n: i64 = g_nic.rx_burst(all)
+        if n == 0
+            break
+        g_nic.rx_release(all[0..n])
+        total += n
+    g_nic.kick()
+    total
+
+# Send the request and receive at least one frame, its buffer reposted.
+fn exchange_arp() -> Result<(), HandoverError>
+    for poll in 0..REPLY_POLLS
+        if poll % RESEND_POLLS == 0
+            send_arp()?
+        sleep_ms(POLL_MS)
+        if drain_rx() > 0
+            sleep_ms(SETTLE_MS)
+            drain_rx()
+            return Ok(())
+    Err(HandoverError.NoReply)
+
+# Wait for `path` to exist.
+fn await_file(path: StrView) -> Result<(), HandoverError>
+    for _ in 0..FILE_POLLS
+        match read_file(path)
+            Ok(_) => return Ok(())
+            Err(_) => sleep_ms(FILE_POLL_MS)
+    Err(HandoverError.Wait(path))
+
+fn give() -> Result<(), HandoverError>
+    let device: CapHandle = device_cap()?
+    assign_retrying(@device)?
+    let pid: i32 = process_id()
+    print("[nic_handover] give: pid {pid} owns the NIC\n")
+    let w: BootWindows = virtio_windows()?
+    let regs: VirtioRegs = mapped<VirtioRegs>(map_virtio_regs(@g_boot, w))?
+    let runs: VirtioDma = mapped<VirtioDma>(virtio_dma_runs(g_boot.irq))?
+    let msix = VirtioMsix { config: g_boot.msix_config, rx: g_boot.msix_rx, tx: g_boot.msix_tx }
+    match g_nic.up(regs, runs, msix)
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Up(e))
+    exchange_arp()?
+    let num: u16 = g_nic.q.rx.num
+    let rx: RingIndexes = read_ring_indexes(runs.rx_ring.virt, num)
+    let ring = FrozenRing { ring_va: runs.rx_ring.virt, queue_size: num, rx: rx }
+    match device_freeze(@device)
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Freeze(e))
+    let text = ring.record()
+    match write_file(FROZEN_PATH, text.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Write(FROZEN_PATH, e))
+    print("[nic_handover] give: rx avail {ring.rx.avail} used {ring.rx.used}, frozen\n")
+    await_file(TAKEN_PATH)?
+    print("[nic_handover] give: taken, exiting\n")
+    Ok(())
+
+# ============================================================================
+# take
+# ============================================================================
+
+fn frozen_ring() -> Result<FrozenRing, HandoverError>
+    await_file(FROZEN_PATH)?
+    let text = match read_file(FROZEN_PATH)
+        Ok(t) => t
+        Err(e) => return Err(HandoverError.Read(FROZEN_PATH, e))
+    match parse_record(text.as_view())
+        Ok(r) => Ok(r)
+        Err(e) => Err(HandoverError.Record(e))
+
+fn take() -> Result<(), HandoverError>
+    let device: CapHandle = device_cap()?
+    let was: FrozenRing = frozen_ring()?
+    match device_assign(@device)
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Assign(e))
+    let pid: i32 = process_id()
+    print("[nic_handover] take: pid {pid} owns the NIC\n")
+    let now: RingIndexes = read_ring_indexes(was.ring_va, was.queue_size)
+    if not now.eq(@was.rx)
+        return Err(HandoverError.Moved(was.rx, now))
+    let w: BootWindows = virtio_windows()?
+    let common: u64 = mapped<u64>(map_window(@g_boot, w.common, COMMON_LEN))?
+    let status: u8 = common_device_status(common)
+    if not status_driver_ok(status)
+        return Err(HandoverError.Reset(status))
+    print("[nic_handover] take: rx avail {now.avail} used {now.used} kept, ")
+    print("device_status {status}, not reset\n")
+    match write_file(TAKEN_PATH, "taken\n")
+        Ok(_) => pass
+        Err(e) => return Err(HandoverError.Write(TAKEN_PATH, e))
+    print("[nic_handover] done\n")
+    loop
+        sleep_ms(IDLE_MS)
+
+fn run(role: StrView) -> Result<(), HandoverError>
+    match role
+        "give" => give()
+        "take" => take()
+        _ => Err(HandoverError.Usage)
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        report(HandoverError.Usage)
+        return EXIT_FAIL
+    match run(args[1])
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            EXIT_FAIL

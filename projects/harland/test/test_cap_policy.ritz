@@ -21,11 +21,13 @@ import cap.table {
     cap_process_has_any, cap_process_object, cap_init_bootstrap, cap_inherit_ambient,
     cap_insert_serve, cap_inserts_served_count, cap_resolver_narrow, cap_seed,
     cap_grant, cap_revoke, cap_table_derive, cap_table_free, cap_table_lookup,
+    cap_kernel_grant, cap_irq_owner, cap_irq_owner_move,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CLOCK, CAP_TYPE_CHANNEL,
     CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT, CAP_TYPE_HYPERVISOR,
-    CAP_TYPE_GPU, cap_type_is_kernel_granted,
+    CAP_TYPE_GPU, CAP_TYPE_DEVICE, CAP_TYPE_IRQ, CAP_RIGHT_ASSIGN, cap_type_is_kernel_granted,
+    cap_type_is_device,
     CAP_RIGHT_READ, CAP_RIGHT_GRANT, CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE,
     CAP_RIGHT_LIST, CAP_RIGHT_ALL, CAP_TYPE_JOB, CAP_RIGHT_SPAWN, CAP_RIGHT_KILL,
@@ -89,7 +91,7 @@ fn entry_at(pid: u32, i: i32) -> *CapEntry
 [[test]]
 fn test_init_bootstrap_seeds_ambient_caps() -> i32
     install_cap_tables()
-    if cap_init_bootstrap() != 0
+    if not cap_init_bootstrap().is_ok()
         return 1
     if not cap_process_has(1, CAP_TYPE_POWER, CAP_RIGHT_EXECUTE)
         return 2
@@ -248,7 +250,7 @@ fn test_child_does_not_inherit_input() -> i32
 fn test_hypervisor_is_seeded_in_init_and_inherited() -> i32
     install_cap_tables()
     if cap_table_get(1) == 0 as *CapTable
-        assert cap_init_bootstrap() == 0, "bootstrap"
+        assert cap_init_bootstrap().is_ok(), "bootstrap"
     let hyper: *CapEntry = entry_at(1, 7)
     assert hyper != 0 as *CapEntry, "init has a table"
     assert hyper.cap_type == CAP_TYPE_HYPERVISOR, "init's eighth seed is HYPERVISOR"
@@ -273,7 +275,7 @@ fn test_hypervisor_is_seeded_in_init_and_inherited() -> i32
 fn test_gpu_is_seeded_in_init_and_not_inherited() -> i32
     install_cap_tables()
     if cap_table_get(1) == 0 as *CapTable
-        assert cap_init_bootstrap() == 0, "bootstrap"
+        assert cap_init_bootstrap().is_ok(), "bootstrap"
     let gpu: *CapEntry = entry_at(1, 8)
     assert gpu != 0 as *CapEntry, "init has a table"
     assert gpu.cap_type == CAP_TYPE_GPU, "init's ninth seed is GPU"
@@ -286,6 +288,53 @@ fn test_gpu_is_seeded_in_init_and_not_inherited() -> i32
     assert not cap_process_has_any(90, CAP_TYPE_GPU, CAP_RIGHT_ALL), "GPU is not ambient"
     let hyper: *CapEntry = entry_at(90, 3)
     assert hyper.cap_type == CAP_TYPE_HYPERVISOR, "HYPERVISOR stays at index 3"
+    0
+
+# DEVICE is init's tenth seed, every right, ASSIGN among them: init seeds
+# it into svcd. It is not ambient, and it is not a kernel-granted device
+# type, so a holder with GRANT may pass it on.
+[[test]]
+fn test_device_is_seeded_in_init_and_not_inherited() -> i32
+    install_cap_tables()
+    if cap_table_get(1) == 0 as *CapTable
+        assert cap_init_bootstrap().is_ok(), "bootstrap"
+    let device: *CapEntry = entry_at(1, 9)
+    assert device != 0 as *CapEntry, "init has a table"
+    assert device.cap_type == CAP_TYPE_DEVICE, "init's tenth seed is DEVICE"
+    assert device.generation == 10, "index 9, generation 10"
+    let device_rights: u32 = CAP_RIGHT_ASSIGN | CAP_RIGHT_GRANT
+    assert cap_process_has(1, CAP_TYPE_DEVICE, device_rights), "ASSIGN and GRANT"
+    assert not cap_type_is_kernel_granted(CAP_TYPE_DEVICE), "init passes it on"
+    assert not cap_type_is_device(CAP_TYPE_DEVICE), "not a raw device grant"
+    assert cap_type_name(CAP_TYPE_DEVICE).eq("device"), "named"
+    assert cap_table_alloc(91) != 0 as *CapTable, "child table"
+    assert cap_inherit_ambient(1, 91, 1).is_ok(), "inherit"
+    assert not cap_process_has_any(91, CAP_TYPE_DEVICE, CAP_RIGHT_ALL), "DEVICE is not ambient"
+    0
+
+# A device handed over whole: its IRQ's owner moves from the frozen owner
+# to its successor, who may then be granted the IRQ; the old owner may not
+# be, and its exit leaves the successor the owner. Only the owner's IRQ
+# moves.
+[[test]]
+fn test_irq_owner_moves_to_the_successor() -> i32
+    install_cap_tables()
+    let irq_object: u64 = 0x5000
+    assert cap_table_alloc(92) != 0 as *CapTable, "the owner's table"
+    assert cap_table_alloc(93) != 0 as *CapTable, "the successor's table"
+    let first: CapHandle = cap_kernel_grant(92, CAP_TYPE_IRQ, CAP_RIGHT_READ, irq_object)
+    assert first.index != 0xFFFFFFFF, "the owner is granted the IRQ"
+    assert cap_irq_owner(irq_object) == 92, "and owns it"
+    assert not cap_irq_owner_move(irq_object, 93, 92), "only the owner's IRQ moves"
+    assert cap_irq_owner(irq_object) == 92, "a refused move changes nothing"
+    assert cap_irq_owner_move(irq_object, 92, 93), "moved"
+    assert cap_irq_owner(irq_object) == 93, "the successor owns it"
+    let second: CapHandle = cap_kernel_grant(93, CAP_TYPE_IRQ, CAP_RIGHT_READ, irq_object)
+    assert second.index != 0xFFFFFFFF, "the successor is granted the IRQ"
+    let again: CapHandle = cap_kernel_grant(92, CAP_TYPE_IRQ, CAP_RIGHT_READ, irq_object)
+    assert again.index == 0xFFFFFFFF, "the old owner is not"
+    assert cap_table_free(cap_table_get(92)) == 0, "the old owner exits"
+    assert cap_irq_owner(irq_object) == 93, "the successor still owns it"
     0
 
 # A session's GPU: what init seeds into a session's first process. The

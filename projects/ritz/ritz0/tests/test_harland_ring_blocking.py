@@ -77,6 +77,9 @@ NON_BLOCKING = {
     "Mmap", "Munmap", "NetPublish", "NetInfo", "CapRevoke", "CapGrant", "Exit", "Write",
     # CapClose (0x407) drops the caller's entry, as CapRevoke does, and never parks.
     "CapClose",
+    # DeviceAssign (0x809) grants the NIC or answers Again while its last
+    # owner leaves; netd yields between tries. It never parks.
+    "DeviceAssign",
     # NetPublishAsync (236): SYS_LOCAL and fire-and-forget — it
     # posts a mailbox message and returns without touching the BSP at all,
     # so it can't block netd's data plane the way the forwarded NetPublish

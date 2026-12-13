@@ -99,6 +99,7 @@ import cap.types {
 }
 import cap.table {
     CapTable, cap_process_has, cap_table_get, cap_table_lookup, cap_revoke, cap_irq_owner,
+    cap_irq_owner_move,
 }
 import mm.shm { shm_live, shm_detach_expired }
 import proc.table { BLOCK_WAIT, PROC_BSP_CPU, proc_current, proc_current_pid, proc_current_slot, proc_block, proc_unblock_current, proc_reap_pending, proc_on_cpu }
@@ -124,7 +125,11 @@ import driver_abi.wait {
 import mm.pmm { PAGE_SIZE }
 import mm.vmm { PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_DEVICE, DRV_DMA_BASE, DRV_MMIO_BASE, vmm_map_page_in, vmm_unmap_page_in, vmm_nx_flag, vmm_slot_end, vmm_get_current_pml4 }
 import mm.dma { dma_alloc_zeroed, dma_alloc_aligned_2m, dma_free_pages, dma_quarantine_iova }
-import mm.dma_runs { DmaRun, DmaRange, dma_run_room, dma_run_add, dma_run_take, dma_run_take_pid, dma_run_take_device, dma_hole_put, dma_hole_take, dma_hole_floor, dma_holes_drop_pid }
+import mm.dma_runs {
+    DmaRun, DmaRange, DMA_RUN_MAX, dma_run_of, dma_run_reown, dma_run_room, dma_run_add,
+    dma_run_take, dma_run_take_pid, dma_run_take_device, dma_hole_put, dma_hole_take,
+    dma_hole_floor, dma_holes_drop_pid,
+}
 import drivers.virtio.window { VioWindow, vio_window_find, vio_window_pages, vio_window_guarded, vio_window_queue_regs }
 import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir {
@@ -694,6 +699,60 @@ pub fn drv_dma_process_end(pid: u32, pml4: u64)
             quarantine_leaves(pid, pml4, run.vaddr, run.pages)
             dma_quarantine_iova(run.phys, run.pages, run.iova)
     dma_holes_drop_pid(pid)
+
+# ============================================================================
+# A device handed over whole (docs/NETD_LIVE_SWAP.md section 3)
+# ============================================================================
+
+# Why a device stayed with its owner.
+pub enum HandOver
+    Moved(u32)                  # every run moved; how many
+    NotOwner                    # `from` does not own the device's IRQ
+    NotFresh                    # `to` already has a DMA window of its own
+    NoRoom                      # a run would not map in `to`
+
+# Hand the device behind IRQ object `object_id` from its frozen owner `from`
+# to `to`, whose page table `to_pml4` is loaded: every one of `from`'s DMA
+# runs of it is mapped in `to` at the same VA, the device's view (domain,
+# IOVAs, frames) untouched, then cleared from `from`'s page table and
+# recorded as `to`'s, and `to` owns the IRQ. No reset, no quarantine: in
+# flight DMA lands in frames `to` now owns. All or nothing: `to` must have
+# no DMA window yet, and a run that will not map unmaps the ones before it
+# and leaves the device with `from`.
+pub fn drv_device_hand_over(from: u32, to: u32, to_pml4: u64, object_id: u64) -> HandOver
+    if cap_irq_owner(object_id) != from
+        return HandOver.NotOwner
+    if vmm_slot_end(to_pml4, DRV_DMA_BASE) != DRV_DMA_BASE
+        return HandOver.NotFresh
+    for slot in 0..DMA_RUN_MAX
+        match dma_run_of(slot, from, object_id)
+            Some(run) =>
+                if not map_run(to_pml4, run.vaddr, run.phys, run.pages, drv_dma_leaf())
+                    unmap_mapped(from, to_pml4, object_id, slot)
+                    return HandOver.NoRoom
+            None => pass
+    let from_pml4: u64 = pml4_of(from)
+    var moved: u32 = 0
+    for slot in 0..DMA_RUN_MAX
+        match dma_run_of(slot, from, object_id)
+            Some(run) =>
+                if from_pml4 != 0
+                    unmap_run(from, from_pml4, run.vaddr, run.pages)
+                dma_run_reown(slot, to)
+                moved = moved + 1
+            None => pass
+    cap_irq_owner_move(object_id, from, to)
+    HandOver.Moved(moved)
+
+# Undo a handover's maps in `to_pml4`: `from`'s runs of `object_id` in
+# the slots before `end`, which mapped.
+fn unmap_mapped(from: u32, to_pml4: u64, object_id: u64, end: i32)
+    for slot in 0..end
+        match dma_run_of(slot, from, object_id)
+            Some(run) =>
+                for p in 0..run.pages
+                    vmm_unmap_page_in(to_pml4, run.vaddr + p * PAGE_SIZE)
+            None => pass
 
 # ============================================================================
 # driver_quiesce (RING1_DRIVER.md "Driver death")

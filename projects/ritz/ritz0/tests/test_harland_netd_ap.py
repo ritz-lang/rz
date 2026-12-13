@@ -78,7 +78,10 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     assert "process_spawn_program(" not in body
     body = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.cpu = ring1_home as u32" in body
-    assert "boot.poll_us = netd_poll_us(ring1_home as u32, ring1_spin)" in body
+    # A netd the kernel pinned to the home polls there; one that took the
+    # NIC with DeviceAssign runs on a shared CPU and never polls.
+    assert "Home.Pinned => netd_poll_us(ring1_home as u32, ring1_spin)" in body
+    assert "Home.Shared => 0" in body
     src = _code(PROCESS)
     held = _fn_body(src, "process_spawn_program_held")
     assert "spawn_stdio_inherit()" not in held

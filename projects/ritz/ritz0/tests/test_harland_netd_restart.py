@@ -198,7 +198,7 @@ D9_RESTART_ROWS = (
      "unregistered; the address page as ATTACH before the registration",
      RING1, "net_netd_respawn",
      ("drv_device_fit(ring1_obj)", 'process_spawn_program_held("/bin/netd")', "proc_detach(pid)",
-      "drv_device_unmask(ring1_obj)", "ring1_grant_to(pid, ring1_obj, ring1_grant, false)",
+      "drv_device_unmask(ring1_obj)", "ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Pinned)",
       "process_mark_exit(pid)", "netd_service_page(pid)", "net_service_register(pid as u32)"),
      ("ring_seat_open", "net_frame_replace")),
     ("fitness is sticky: a quiesce that did not read status 0 back clears it",

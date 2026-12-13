@@ -104,6 +104,8 @@ AREAS = {
     # GpuSubmit (0x705) and GpuMap (0x706): one virtio-gpu command, and the
     # host-visible window.
     "gpu": ["sys_gpu_submit_handler", "sys_gpu_map_handler"],
+    # DeviceAssign (0x809): a DEVICE holder takes the NIC.
+    "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -342,8 +344,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # BootProgress (0xB11, init raising /sys/boot/progress); 115 with
     # CapClose (0x407, drop the caller's entry, not its copies); 116 with
     # Fsync (0x11C); 118 with GpuSubmit and GpuMap, the virtio-gpu command
-    # and its host window.
-    assert len(regs) == 118, regs
+    # and its host window; 120 with DeviceAssign and DeviceFreeze (0x809,
+    # 0x80A).
+    assert len(regs) == 120, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

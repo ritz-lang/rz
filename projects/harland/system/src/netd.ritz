@@ -2,8 +2,10 @@
 # docs/RING2_NET.md "Drivers inside netd (D9)",
 # "Frame seat", "Address publication", docs/RING1_DRIVER.md sections 4-9)
 #
-# One CPL-3 process the kernel spawns on a boot whose NIC sits in a private,
-# translated DMA domain (kernel net/ring1.ritz). It holds the NIC's
+# One CPL-3 process on a boot whose NIC sits in a private, translated DMA
+# domain: the kernel spawns the first (kernel net/ring1.ritz); svcd starts
+# one from its manifest, holding the NIC's DEVICE capability, and step 0
+# takes the device (DeviceAssign), which evicts the kernel's. It holds the NIC's
 # CAP_TYPE_MMIO windows and CAP_TYPE_IRQ (the domain is bound to that IRQ
 # object), the link page, and the frame object while the kernel holds the
 # seat. The NIC's driver is a library here, behind the Queue and
@@ -11,6 +13,9 @@
 # an e1000e (docs/E1000E.md "One netd, chosen at boot"). The kernel keeps
 # PCI, bus mastering, the MSI-X table and the IDT.
 #
+#   0. Holding a DEVICE capability, take the NIC (ritzlib.driver
+#      device_assign) before mapping anything: the kernel then grants what
+#      it grants the netd it spawns, the link page first.
 #   1. Copy the boot record (driver_abi.boot DriverBoot) out of the link
 #      page the kernel mapped at DRV_RING_BASE, and check it: its NIC kind
 #      picks the driver, once (system/src/nicboot.ritz).
@@ -58,15 +63,16 @@
 # netd's one place to park. An ATTACH record
 # after the address page is an app's exchange: ShmMapped and
 # attached, or dropped with CapRevoke. PEER_CLOSE on an exchange detaches
-# it. netd's exit or fault quiesces the NIC first (kernel driver_quiesce)
-# and the kernel restarts it within its budget.
+# it. netd's exit or fault quiesces the NIC first (kernel driver_quiesce);
+# svcd restarts it, or the kernel within its budget if no DEVICE holder
+# has taken the NIC.
 #
 # The clock: Harland has no user clock syscall, so netd reads the TSC
 # (CR4.TSD is clear) and divides by the kernel's calibration, which the
 # address page's ServiceBoot carries.
 
-import ritzlib.cap { CapHandle, sysfs_register }
-import ritzlib.driver { drv_dma_alloc, drv_mmio_map, drv_notify_wait }
+import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, sysfs_register }
+import ritzlib.driver { device_assign, drv_mmio_map, drv_notify_wait }
 import ritzlib.errno { Errno }
 import ritzlib.net_record { net_publish, net_publish_async }
 import ritzlib.random { getrandom }
@@ -76,7 +82,6 @@ import ritzlib.span { span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
-import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
 import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE,
@@ -84,13 +89,16 @@ import driver_abi.wait {
 }
 import netstack.clock { NetClock }
 import nic.nic { Queue, NicControl, DmaRun }
-import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, POOL_RUN_BUFFERS, POOL_RUNS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
+import nic.virtio {
+    VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError,
+}
 import nic.e1000e {
     E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes,
     E1000ePart, e1000e_part, up_error_name, PhyPath
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
 import system.netsvc { NetSvc, AppNotify, AppWake, SNTP_CONFIGURED_SERVER, tcp_hold_map }
+import system.nicmap { MapError, map_virtio_regs, dma_run, virtio_dma_runs }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
@@ -265,6 +273,7 @@ enum InitError
     E1000eUp(UpError)                # 17: the e1000e would not come up
     E1000ePart                       # 18: the record names an e1000e part or interrupt mode netd does not know
     Hold(Errno)                      # 19: the TCP holds would not map
+    Assign(Errno)                    # 20: the DEVICE capability did not give it the NIC
 
 fn init_status(e: InitError) -> i32
     match e
@@ -278,48 +287,22 @@ fn init_status(e: InitError) -> i32
         InitError.E1000eUp(_) => 17
         InitError.E1000ePart => 18
         InitError.Hold(_) => 19
+        InitError.Assign(_) => 20
 
 # ============================================================================
 # Bring-up: the NIC
 # ============================================================================
 
-# The CPU address of window `i`'s register block, at least `need` bytes.
-fn map_window(i: u32, need: u32) -> Result<u64, InitError>
-    let w: DriverWindow = g_boot.windows[i]
-    if w.length < need
-        return Err(InitError.Window)
-    match drv_mmio_map(w.handle)
-        Ok(va) => Ok(va + w.offset as u64)
-        Err(e) => Err(InitError.Map(e))
-
-# The common, notify and device-config windows.
-fn map_regs(w: BootWindows) -> Result<VirtioRegs, InitError>
-    let device_idx: u32 = match w.device
-        Some(d) => d
-        None => return Err(InitError.Window)
-    let common: u64 = map_window(w.common, COMMON_LEN)?
-    let notify: u64 = map_window(w.notify, NOTIFY_LEN)?
-    let device: u64 = map_window(device_idx, NET_CFG_LEN)?
-    let n: DriverWindow = g_boot.windows[w.notify]
-    Ok(VirtioRegs { common: common, notify: notify, notify_len: n.length, notify_mult: n.notify_multiplier, device: device })
+fn init_of(e: MapError) -> InitError
+    match e
+        MapError.Window => InitError.Window
+        MapError.Mmio(errno) => InitError.Map(errno)
+        MapError.Dma(errno) => InitError.Dma(errno)
 
 fn dma(size: u64) -> Result<DmaRun, InitError>
-    var got: DmaAlloc = DmaAlloc { iova: 0, size: 0 }
-    match drv_dma_alloc(g_boot.irq, size, span_of_bytes<DmaAlloc>(@&got))
-        Ok(va) => Ok(DmaRun { virt: va, iova: got.iova })
-        Err(e) => Err(InitError.Dma(e))
-
-# Both queues' rings, and both buffer pools as POOL_RUNS runs each. One run
-# is POOL_RUN_BUFFERS buffers, which is DMA_ALLOC_MAX; the whole pool is not.
-fn dma_runs() -> Result<VirtioDma, InitError>
-    let rx_ring: DmaRun = dma(ring_run_bytes())?
-    let tx_ring: DmaRun = dma(ring_run_bytes())?
-    var rx: [POOL_RUNS]DmaRun
-    var tx: [POOL_RUNS]DmaRun
-    for i in 0..POOL_RUNS
-        rx[i] = dma(virtio_pool_bytes(POOL_RUN_BUFFERS))?
-        tx[i] = dma(virtio_pool_bytes(POOL_RUN_BUFFERS))?
-    Ok(VirtioDma { rx_ring: rx_ring, tx_ring: tx_ring, rx_pool: rx, tx_pool: tx })
+    match dma_run(g_boot.irq, size)
+        Ok(run) => Ok(run)
+        Err(e) => Err(init_of(e))
 
 # NetInfo on the link page (generation 2 on a fresh page), then NetPublish:
 # the kernel's snapshot is what makes netd the NIC. g_link_up follows only
@@ -348,6 +331,12 @@ fn log_queue(idx: u32, num: u16, max: u16)
 # Steps 1 and 2, whatever the NIC: the record, the link page and the frame
 # object. The NIC the record names.
 fn bring_up() -> Result<NicChoice, InitError>
+    # 0. Started holding the NIC's DEVICE capability (by svcd), take the
+    # device before mapping anything, so the link page lands at DRV_RING_BASE.
+    # Started by the kernel, the grants are already here.
+    match seed_of_type(CAP_TYPE_DEVICE)
+        Some(device) => take_device(@device)?
+        None => pass
     # 1. The record, copied once before anything is published (the page is
     # this process's, but the copy is what is checked and used).
     g_boot = *driver_boot_at(DRV_RING_BASE)
@@ -372,11 +361,38 @@ fn bring_up() -> Result<NicChoice, InitError>
         Err(e) => return Err(InitError.Hold(e))
     Ok(choice)
 
+# How long netd waits for the device's previous owner to leave (the kernel
+# has told it to exit, and its exit quiesces the NIC), in TSC ticks: the
+# rate is not known before the address page, so a bound of seconds at any
+# clock rate.
+const ASSIGN_WAIT_TICKS: u64 = 10_000_000_000
+
+# DeviceAssign until the NIC is this process's, yielding while the previous
+# owner leaves: netd parks nowhere but its device wait.
+fn take_device(device: @CapHandle) -> Result<(), InitError>
+    let started: u64 = rdtsc()
+    loop
+        match device_assign(device)
+            Ok(_) =>
+                print("[netd] the NIC is assigned to this process\n")
+                return Ok(())
+            Err(e) =>
+                match e
+                    Again =>
+                        if rdtsc() -% started > ASSIGN_WAIT_TICKS
+                            return Err(InitError.Assign(e))
+                        sched_yield()
+                    _ => return Err(InitError.Assign(e))
+
 # Step 3 on a virtio-net: the common, notify and device-config windows, the
 # rings and pools, VirtioNic.up, the first publish.
 fn virtio_up(w: BootWindows) -> Result<(), InitError>
-    let regs: VirtioRegs = map_regs(w)?
-    let runs: VirtioDma = dma_runs()?
+    let regs: VirtioRegs = match map_virtio_regs(@g_boot, w)
+        Ok(r) => r
+        Err(e) => return Err(init_of(e))
+    let runs: VirtioDma = match virtio_dma_runs(g_boot.irq)
+        Ok(r) => r
+        Err(e) => return Err(init_of(e))
     let msix = VirtioMsix { config: g_boot.msix_config, rx: g_boot.msix_rx, tx: g_boot.msix_tx }
     let up: VirtioUp = match g_virtio.nic.up(regs, runs, msix)
         Ok(u) => u

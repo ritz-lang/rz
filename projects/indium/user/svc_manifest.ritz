@@ -9,23 +9,25 @@
 #     managed = "supervisor"       # supervisor | kernel (listed, not started)
 #
 #     [[cap]]
-#     kind = "namespace"           # namespace | channel | resolver
+#     kind = "namespace"           # namespace | channel | resolver | device | job
 #     path = "/"
 #     rights = ["read", "list"]
 #
 # Anything else is a refusal, not a guess: an unknown key or kind, a right
 # the kind does not have, a cap with no rights, an exec that is not an
 # absolute path free of "..", more caps than a spawn seeds, and a kind no
-# manifest may ever hold (a device, SHM, POWER). A namespace narrower than
-# "/" is refused too, until the kernel can narrow one.
+# manifest may ever hold (a raw IRQ, MMIO or I/O port range, a block
+# device, SHM, POWER). A namespace narrower than "/" is refused too, until
+# the kernel can narrow one.
 #
 # Pure: test/test_svc_manifest.ritz runs it on the host.
 
 import ritzlib.cap {
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
     CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
-    CAP_RIGHT_LIST, SPAWN_SEEDS_MAX,
+    CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, SPAWN_SEEDS_MAX,
 }
+import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -41,13 +43,15 @@ const NAMESPACE_ROOT: StrView = "/"
 # Who starts the service and restarts it.
 pub enum Managed
     Supervisor                  # svcd
-    Kernel                      # the kernel (netd): svcd only lists it
+    Kernel                      # the kernel: svcd only lists it
 
 # A capability kind a manifest may grant.
 pub enum CapKind
     Namespace                   # the filesystem
     Channel                     # making IPC channels
     Resolver                    # name lookups; `serve` to be the resolver
+    Device                      # a device; `assign` to claim it as its owner
+    Job                         # svcd's `system` job: killing or listing its processes
 
 impl CapKind
     # The manifest's word for the kind.
@@ -56,6 +60,8 @@ impl CapKind
             Namespace => "namespace"
             Channel => "channel"
             Resolver => "resolver"
+            Device => "device"
+            Job => "job"
 
 # One `[[cap]]`: a kind and the rights the service holds it with.
 pub struct CapGrant
@@ -138,8 +144,19 @@ const RESOLVER_RIGHTS: [2]RightWord = [
     RightWord { word: "serve", bit: CAP_RIGHT_GRANT },
 ]
 
-# Kinds that are the kernel's or svcd's own: a device, shared memory, the
-# machine's power.
+const DEVICE_RIGHTS: [1]RightWord = [
+    RightWord { word: "assign", bit: CAP_RIGHT_ASSIGN },
+]
+
+# A job is granted to end or inspect what runs in it, never to start or
+# create in it.
+const JOB_RIGHTS: [2]RightWord = [
+    RightWord { word: "kill", bit: JOB_RIGHT_KILL },
+    RightWord { word: "inspect", bit: JOB_RIGHT_INSPECT },
+]
+
+# Kinds that are the kernel's or svcd's own: raw hardware, shared memory,
+# the machine's power.
 const NEVER_GRANTABLE: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
 
 # The manifest `text` holds, or why it is refused.
@@ -245,7 +262,7 @@ fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
     let kind: CapKind = kind_of(word)?
     match kind
         Namespace => namespace_path_ok(table)?
-        Channel | Resolver => pass
+        Channel | Resolver | Device | Job => pass
     let rights: u32 = rights_of(table, kind)?
     if rights == 0
         return Err(ManifestError.NoRights(kind.word()))
@@ -258,6 +275,10 @@ fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
         return Ok(CapKind.Channel)
     if word.eq("resolver")
         return Ok(CapKind.Resolver)
+    if word.eq("device")
+        return Ok(CapKind.Device)
+    if word.eq("job")
+        return Ok(CapKind.Job)
     for never in NEVER_GRANTABLE
         if word.eq(never)
             return Err(ManifestError.NeverGrantable(string_from(word)))
@@ -288,6 +309,8 @@ fn right_bit(kind: CapKind, word: StrView) -> Result<u32, ManifestError>
         Namespace => bit_named(@NAMESPACE_RIGHTS, word)
         Channel => bit_named(@CHANNEL_RIGHTS, word)
         Resolver => bit_named(@RESOLVER_RIGHTS, word)
+        Device => bit_named(@DEVICE_RIGHTS, word)
+        Job => bit_named(@JOB_RIGHTS, word)
     match found
         Some(bit) => Ok(bit)
         None => Err(ManifestError.UnknownRight(kind.word(), string_from(word)))

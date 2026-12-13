@@ -34,7 +34,8 @@ extern fn driver_quiesce_object(pid: u32, object_id: u64)
 import cap.types {
     CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
     CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_INPUT,
-    CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_RIGHT_ALL, CAP_RIGHT_CREATE, CAP_RIGHT_GRANT,
+    CAP_TYPE_JOB, CAP_TYPE_HYPERVISOR, CAP_TYPE_GPU, CAP_TYPE_DEVICE, CAP_RIGHT_ALL,
+    CAP_RIGHT_CREATE, CAP_RIGHT_GRANT,
     CAP_RIGHT_SEED, CAP_RIGHT_INHERIT,
     CAP_RIGHT_READ, CAP_RIGHT_SPAWN, cap_entry_init, cap_handle_init,
     cap_handle_invalid, cap_handle_pack, cap_handle_unpack,
@@ -649,33 +650,35 @@ pub fn cap_table_free_pid(pid: u32) -> i32
 # root job's handle, every right, is index 6, generation 7: the only JOB
 # capability nobody was given. HYPERVISOR (make a VM) is index 7,
 # generation 8. GPU (a virtio-gpu command, and a blob map) is index 8,
-# generation 9.
-pub fn cap_init_bootstrap() -> i32
+# generation 9. DEVICE (the ring NIC, which init passes to svcd) is index
+# 9, generation 10.
+pub fn cap_init_bootstrap() -> Result<(), BootstrapError>
     let table: *CapTable = cap_table_alloc(1)
-    if table == 0 as *CapTable
-        return -1
-    if cap_table_insert(table, CAP_TYPE_POWER, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -2
-    if cap_table_insert(table, CAP_TYPE_DISPLAY, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -3
-    if cap_table_insert(table, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -4
-    if cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -5
-    if cap_table_insert(table, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -6
-    let input: CapHandle = cap_table_insert(
-        table, CAP_TYPE_INPUT, CAP_RIGHT_READ | CAP_RIGHT_GRANT, 0)
-    if input.index == 0xFFFFFFFF
-        return -7
-    if cap_table_insert(table, CAP_TYPE_JOB, CAP_RIGHT_ALL, ROOT_JOB).index == 0xFFFFFFFF
-        return -8
-    let hyper_rights: u32 = CAP_RIGHT_CREATE | CAP_RIGHT_GRANT
-    if cap_table_insert(table, CAP_TYPE_HYPERVISOR, hyper_rights, 0).index == 0xFFFFFFFF
-        return -9
-    if cap_table_insert(table, CAP_TYPE_GPU, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
-        return -10
-    return 0
+    if table == null
+        return Err(BootstrapError.NoTable)
+    bootstrap_insert(table, CAP_TYPE_POWER, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_DISPLAY, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_CHANNEL, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_INPUT, CAP_RIGHT_READ | CAP_RIGHT_GRANT, 0)?
+    bootstrap_insert(table, CAP_TYPE_JOB, CAP_RIGHT_ALL, ROOT_JOB)?
+    bootstrap_insert(table, CAP_TYPE_HYPERVISOR, CAP_RIGHT_CREATE | CAP_RIGHT_GRANT, 0)?
+    bootstrap_insert(table, CAP_TYPE_GPU, CAP_RIGHT_ALL, 0)?
+    bootstrap_insert(table, CAP_TYPE_DEVICE, CAP_RIGHT_ALL, 0)?
+    Ok(())
+
+# Why init's table was not made.
+pub enum BootstrapError
+    NoTable                     # no table for pid 1
+    TableFull(u8)               # the capability type that did not fit
+
+fn bootstrap_insert(
+    table: *CapTable, cap_type: u8, rights: u32, object_id: u64,
+) -> Result<(), BootstrapError>
+    if is_invalid(cap_table_insert(table, cap_type, rights, object_id))
+        return Err(BootstrapError.TableFull(cap_type))
+    Ok(())
 
 # Copy every capability of `cap_type` from `from` to `to`, with the source
 # entry's rights. 0, or -2 when the destination table is full.
@@ -849,6 +852,17 @@ pub fn cap_irq_owner(object_id: u64) -> u32
     if slot < 0
         return 0
     return irq_cap_owners[slot].pid
+
+# `object_id`'s IRQ is `to`'s from now on, if `from` owns it (a device
+# handed over whole, syscall/runtime/driver.ritz drv_device_hand_over):
+# `from` leaving, or dropping its handle, then quiesces nothing. False, with
+# nothing changed, when `from` is not the owner.
+pub fn cap_irq_owner_move(object_id: u64, from: u32, to: u32) -> bool
+    let slot: i32 = irq_owner_slot(object_id)
+    if slot < 0 or irq_cap_owners[slot].pid != from
+        return false
+    irq_cap_owners[slot].pid = to
+    true
 
 # Kernel-internal grant of an IRQ, MMIO or SHM capability for `object_id`
 # into `pid`'s table. Never reached from a syscall argument: the kernel calls

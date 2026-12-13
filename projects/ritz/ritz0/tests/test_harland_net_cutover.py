@@ -161,7 +161,7 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     # deadline (test_harland_netd_ap.py).
     spawn = netd.index('process_spawn_program_held("/bin/netd")')
     detach = netd.index("proc_detach(pid)")
-    grant = netd.index("ring1_grant_to(pid, obj, g, true)")
+    grant = netd.index("ring1_grant_to(pid, obj, g, true, Home.Pinned)")
     start = netd.index("match process_start_on(pid, home)")
     yields = netd.index("while not ring1_parked(pid) and not deadline_passed(deadline)\n        sched_yield()")
     assert obj < spawn < detach < grant < start < yields

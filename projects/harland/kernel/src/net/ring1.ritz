@@ -60,8 +60,9 @@
 #      idle. The kernel copies no lease into the page: netd is its one
 #      writer.
 #
-# Step 7 (ring plan T39) is netd's death and restart,
-# armed once step d has run: sys_exit_impl quiesces the NIC first
+# Step 7 (ring plan T39) is netd's death and restart, armed once step d
+# has run and only until a DEVICE holder takes the NIC (DeviceAssign,
+# net_device_assign below: svcd restarts netd from then on): sys_exit_impl quiesces the NIC first
 # (driver_quiesce: MSI-X masked, its reset read back, its DMA out of the
 # domain, NetInfo NoDev), invalidates NetAddr, retires netd's exchanges
 # and restarts /bin/netd at most NETD_RESTARTS times a boot
@@ -97,8 +98,14 @@ import net.stack { net_stack_release }
 import fs.sysservice { sysfs_stat }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.net { net_link_register, ring_driver_published, net_addr_register, net_service_register, net_handoff_arm, net_handoff_ready, net_handoff_done }
-import syscall.runtime.net { ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page, net_restart_arm, net_restart_armed, net_service_pid, net_addr_configured_by, net_addr_snapshot, pml4_of }
-import syscall.runtime.driver { drv_device_bind, drv_device_fit, drv_device_unmask }
+import syscall.runtime.net {
+    ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page,
+    net_restart_arm, net_restart_armed, net_restart_retire, net_service_pid,
+    net_addr_configured_by, net_addr_snapshot, pml4_of,
+}
+import syscall.runtime.driver {
+    HandOver, drv_device_bind, drv_device_fit, drv_device_unmask, drv_device_hand_over,
+}
 import syscall.runtime.process { process_create_init, process_spawn_program, process_spawn_program_held, process_start_on, process_mark_exit, process_wait }
 import boot_options { boot_cmdline, cmdline_has_kernel_word }
 import drivers.nic { NicGrant, NicIrq, nic_msix_aim, nic_msi_aim }
@@ -134,6 +141,12 @@ const NETD_FIRST_PARK_US: u64 = 5000000
 # BSP spins with interrupts off while the wire pings netd on its AP.
 pub const NETD_BUSY_WINDOW_US: u64 = 3000000
 
+# Where a netd runs: on the NIC's home, which the kernel started it on and
+# keeps for it, or wherever the process that took the device runs.
+enum Home
+    Pinned
+    Shared
+
 # The probe's grant, from net_ring1_prepare to net_ring1_spawn (which runs
 # on another stack, through kstack_call, so takes no arguments), and the
 # device's IRQ object; both again for each restart (net_netd_respawn).
@@ -142,6 +155,9 @@ var ring1_probed: bool = false
 var ring1_obj: u64 = 0
 # The first netd's pid (step 2), 0 before or without one.
 var ring1_pid: u64 = 0
+# The device's owner: the netd holding its grants, 0 once that process
+# has exited and its DMA left the domain (net_device_owner_exited).
+var ring1_owner: u64 = 0
 # netd's home (SMP_USER.md section 5): the last started AP,
 # which runs nothing else, or the BSP with no AP (-smp 1). Every restart
 # goes to the same CPU, where the NIC's MSI-X stays aimed.
@@ -244,8 +260,9 @@ fn ring1_device_object(g: NicGrant) -> Option<u64>
 # netd and pid 1 (the seat); the IRQ; one MMIO handle per window. The
 # record is written on the link page through the physmap before netd runs;
 # netd copies it once and checks it, and the kernel trusts none of it. A
-# restart's record names no frame object.
-fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool) -> bool
+# restart's record names no frame object. A netd the kernel did not start
+# on its home (Home.Shared) is told not to poll: its CPU runs others too.
+fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool, home: Home) -> bool
     let pml4: u64 = pml4_of(pid as u32)
     if pml4 == 0
         return ring1_fail("netd has no page table")
@@ -285,7 +302,9 @@ fn ring1_grant_to(pid: u64, obj: u64, g: NicGrant, with_seat: bool) -> bool
     boot.msix_tx = MSIX_TX
     boot.nic = g.kind
     boot.cpu = ring1_home as u32
-    boot.poll_us = netd_poll_us(ring1_home as u32, ring1_spin)
+    boot.poll_us = match home
+        Home.Pinned => netd_poll_us(ring1_home as u32, ring1_spin)
+        Home.Shared => 0
     boot.pci_device = g.pci_device
     boot.irq_mode = match g.irq
         NicIrq.Msix(_, _) => DRIVER_IRQ_MSIX
@@ -365,7 +384,7 @@ fn ring1_spawn_netd() -> Option<u64>
             return None
     # Nobody waits for netd: its exit leaves no zombie.
     proc_detach(pid)
-    if not ring1_grant_to(pid, obj, g, true)
+    if not ring1_grant_to(pid, obj, g, true, Home.Pinned)
         # It exits on its way to user mode (reap_if_marked); the seat and
         # every grant go with it. A held child runs only once started.
         process_mark_exit(pid)
@@ -384,6 +403,7 @@ fn ring1_spawn_netd() -> Option<u64>
             ring1_fail("netd was not started")
             return None
     ring1_pid = pid
+    ring1_owner = pid
     # Step 3: netd runs until its first park: uninterrupted on the BSP, on
     # its AP beside pid 1, whose yields serve its forwarded syscalls.
     let deadline: u64 = deadline_after_us(NETD_FIRST_PARK_US)
@@ -590,7 +610,7 @@ pub fn net_netd_respawn() -> Respawn
         Result.Err(_) => return Respawn.Spawn
     proc_detach(pid)
     drv_device_unmask(ring1_obj)
-    if not ring1_grant_to(pid, ring1_obj, ring1_grant, false)
+    if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Pinned)
         # Never the registered service: its exit restarts nothing.
         process_mark_exit(pid)
         process_start_on(pid, ring1_home)
@@ -602,9 +622,153 @@ pub fn net_netd_respawn() -> Respawn
             process_start_on(pid, ring1_home)
             return Respawn.Page
     net_service_register(pid as u32)
+    ring1_owner = pid
     match process_start_on(pid, ring1_home)
         Result.Ok(_) => Respawn.Started(pid)
         Result.Err(_) => Respawn.Spawn
+
+# ============================================================================
+# DeviceAssign: a DEVICE holder takes the NIC (docs/SUPERVISOR.md 4.3)
+# ============================================================================
+
+# Why DeviceAssign gave the caller nothing.
+pub enum AssignError
+    NoDevice                         # no ring NIC on this boot
+    Leaving                          # the previous owner is told to exit and has not yet
+    Unfit                            # a quiesce did not confirm the reset, or quarantined DMA
+    Grants                           # the device grants or the link page were not made
+    Page                             # the address page was not made
+
+# The process `pid` takes the NIC: the caller of DeviceAssign, holding a
+# DEVICE capability with ASSIGN, before it has mapped any shared object.
+# From the first call on, the kernel restarts no netd: the DEVICE holder
+# supervises it. Two paths:
+#
+#   - A frozen owner (DeviceFreeze) hands the device over whole: its DMA
+#     runs move to the caller at the same addresses, the domain and the
+#     device untouched, no reset (net_device_hand_over). If they can't all
+#     move, the owner is told to exit instead, as below.
+#   - Otherwise a new owner: a live owner is told to exit (Leaving: call
+#     again), and once it is gone the device goes over only if every
+#     quiesce confirmed its reset and quarantined nothing. The caller's
+#     bring-up resets the device, as every bring-up does.
+#
+# Either way the caller gets what a restart gets: the IRQ, MMIO windows
+# and a link page at DRV_RING_BASE, and an address page as ATTACH, and is
+# the registered service.
+pub fn net_device_assign(pid: u64) -> Result<(), AssignError>
+    if not ring1_probed
+        return Err(AssignError.NoDevice)
+    net_restart_retire()
+    if ring1_owner == pid
+        return Ok(())
+    if ring1_owner != 0 and ring1_frozen == ring1_owner
+        match net_device_hand_over(ring1_owner, pid)
+            Some(moved) => return ring1_take(pid, Taken.HandedOver(moved))
+            None => pass
+    if ring1_owner != 0
+        net_device_evict(ring1_owner, pid)
+        return Err(AssignError.Leaving)
+    if not drv_device_fit(ring1_obj)
+        return Err(AssignError.Unfit)
+    drv_device_unmask(ring1_obj)
+    ring1_take(pid, Taken.Fresh)
+
+# How the device came to its new owner.
+enum Taken
+    Fresh                            # from no owner, its reset checked
+    HandedOver(u32)                  # from a frozen owner, whole: how many DMA runs moved
+
+# Give `pid` the device's grants and address page, register it as the
+# service and record it as the owner. Logs "[device] nic -> pid P: a new
+# owner, its reset checked", or "[device] nic -> pid P: handed over whole
+# from frozen pid A, N DMA runs, no reset".
+fn ring1_take(pid: u64, how: Taken) -> Result<(), AssignError>
+    let from: u64 = ring1_owner
+    # The owner from here on, grants or not: a handover already moved the
+    # DMA runs and the IRQ to it, and its exit is what frees the device.
+    ring1_owner = pid
+    ring1_frozen = 0
+    if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Shared)
+        return Err(AssignError.Grants)
+    match netd_service_page(pid)
+        Some(_) => pass
+        None => return Err(AssignError.Page)
+    net_service_register(pid as u32)
+    klog("[device] nic -> pid ")
+    klog_dec(pid as i64)
+    match how
+        Taken.Fresh => klog(": a new owner, its reset checked\n")
+        Taken.HandedOver(moved) =>
+            klog(": handed over whole from frozen pid ")
+            klog_dec(from as i64)
+            klog(", ")
+            klog_dec(moved as i64)
+            klog(" DMA runs, no reset\n")
+    Ok(())
+
+# The owner that said it is frozen (DeviceFreeze), 0 for none: it stopped
+# touching the device, so the device may move from it whole.
+var ring1_frozen: u64 = 0
+
+# Why DeviceFreeze changed nothing.
+pub enum FreezeError
+    NoDevice                         # no ring NIC on this boot
+    NotOwner                         # the caller does not own it
+
+# The owner `pid` has stopped touching the NIC (DeviceFreeze): the next
+# DeviceAssign takes it whole, without a reset.
+pub fn net_device_freeze(pid: u64) -> Result<(), FreezeError>
+    if not ring1_probed
+        return Err(FreezeError.NoDevice)
+    if ring1_owner != pid
+        return Err(FreezeError.NotOwner)
+    ring1_frozen = pid
+    klog("[device] nic: owner pid ")
+    klog_dec(pid as i64)
+    klog(" frozen\n")
+    Ok(())
+
+# Move the NIC from frozen `owner` to `taker` (the running process) whole:
+# drv_device_hand_over. The number of DMA runs moved, or None with nothing
+# moved, logged.
+fn net_device_hand_over(owner: u64, taker: u64) -> Option<u32>
+    let taker_pml4: u64 = pml4_of(taker as u32)
+    let why: StrView = match drv_device_hand_over(owner as u32, taker as u32, taker_pml4, ring1_obj)
+        HandOver.Moved(n) => return Some(n)
+        HandOver.NotOwner => "it does not own the IRQ"
+        HandOver.NotFresh => "the taker has DMA of its own"
+        HandOver.NoRoom => "a DMA run would not map"
+    klog("[device] nic: not handed over from frozen pid ")
+    klog_dec(owner as i64)
+    klog(": ")
+    klog(why)
+    klog("; it is told to exit and the device reset\n")
+    None
+
+# The pid an owner was last told to exit for, so the line is logged once.
+var ring1_evicted: u64 = 0
+
+# Tell `owner` to exit so `taker` can have the device. Logs "[device] nic:
+# owner pid P told to exit for pid Q" the first time.
+fn net_device_evict(owner: u64, taker: u64)
+    if ring1_evicted == owner
+        return
+    ring1_evicted = owner
+    klog("[device] nic: owner pid ")
+    klog_dec(owner as i64)
+    klog(" told to exit for pid ")
+    klog_dec(taker as i64)
+    klog("\n")
+    # One already on its way out is not an error: the next call sees it gone.
+    let _ = process_mark_exit(owner)
+
+# Process `pid` has exited, its DMA out of the domain (sys_exit_impl): if
+# it owned the NIC, the device has no owner until the next is given it.
+pub fn net_device_owner_exited(pid: u64)
+    if pid != 0 and pid == ring1_owner
+        ring1_owner = 0
+        ring1_frozen = 0
 
 # ============================================================================
 # The netd restart test (the \harland\netd-restart option)
