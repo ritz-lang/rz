@@ -75,8 +75,11 @@ main.yml's build-all and bootstrap jobs, ~21 of them, judged as one step
 scripts live in the OS packages they boot, not under projects/ritz — as the
 OS packages and their transitive library dependencies, plus ritzlib, the
 compilers (with their grammar and runtime) and the one tools/ file a boot
-script sources.  A change that can reach none of those (docs, tools, a
-non-OS library) skips the boots; anything unknown still runs them.
+script sources.  Their host-side drivers are read wherever they live:
+the files each step's command names and, through the scripts
+among them, what those run (test_vidz_boot.sh -> vidz_clip.py).  A change
+that can reach none of those (docs, tools, a non-OS library) skips the
+boots; anything unknown, an unparseable main.yml included, still runs them.
 
     python3 tools/ritz0_scope.py <base>      print the verdict; exit 0 = skip
     python3 tools/ritz0_scope.py <base> --all            every scoped step's
@@ -159,6 +162,10 @@ class Step:
     # boots build only the packages they name, so a file added elsewhere
     # cannot reach them.
     lists_packages: bool = True
+    # main.yml steps named with this prefix are the step: the files their
+    # commands name, and what those scripts run in turn (`drivers`), are
+    # host-side drivers the step reads wherever they live.
+    driver_steps: str = ""
 
     def in_reads(self, path: str) -> bool:
         """`path` is, or is under, something the step reads (a directory it
@@ -335,14 +342,17 @@ BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
               "projects/ritz/ritz1/", "projects/ritz/grammars/",
               "projects/ritz/runtime/",
               # The tier1 boot sources this for its QEMU monitor socket dir;
-              # the only tools/ file a boot step reads.
+              # the only projects/ritz/tools/ file a boot step reads.
               "projects/ritz/tools/sock_dir.sh")
 BOOTS = Step(
     "the harland boots",
     reads=BOOT_READS,
     label="boot step",
     packages=BOOT_SEED,
-    lists_packages=False)
+    lists_packages=False,
+    # ci_local.is_boot_step's rule.  A driver outside the OS packages
+    # (projects/vidz/tools/test_vidz_boot.sh -> vidz_clip.py) is read too.
+    driver_steps="Boot ")
 
 # Every step a gate may scope, in no particular order; RITZ0 first.
 STEPS = (RITZ0, HARNESS, REGRESSION)
@@ -401,6 +411,7 @@ class Scope:
     md_wild: bool               # a source reads *.md by pattern
     md_names: frozenset[str]    # .md basenames sources mention
     named_tops: frozenset[str]  # TOP_DIRS sources name
+    drivers: frozenset[str] = frozenset()  # files read wherever they live
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -571,14 +582,77 @@ def packages_closure(repo: Path, seed: tuple[str, ...]) -> set[str]:
     return named
 
 
+WORKFLOW = ".github/workflows/main.yml"
+# The files a driver can run others from.
+_DRIVER_SUFFIXES = (".sh", ".py")
+_REPO_PATH = re.compile(r"projects/[\w.+@-]+(?:/[\w.+@-]+)+")
+
+
+def _workflow_commands(repo: Path, prefix: str) -> list[str]:
+    """The `run:` text of every main.yml step whose name starts `prefix`.
+    Raises ValueError if the workflow will not parse: the drivers it names
+    are unknown, so the step runs."""
+    import yaml  # only the boots need it; read_guard imports this module
+    try:
+        spec = yaml.safe_load((repo / WORKFLOW).read_text())
+    except yaml.YAMLError as e:
+        raise ValueError(f"{WORKFLOW} does not parse: {e}") from e
+    jobs = spec.get("jobs") if isinstance(spec, dict) else None
+    if not isinstance(jobs, dict):
+        raise ValueError(f"{WORKFLOW} has no jobs mapping")
+    return [str(s["run"]) for job in jobs.values() if isinstance(job, dict)
+            for s in job.get("steps") or []
+            if isinstance(s, dict) and "run" in s
+            and str(s.get("name", "")).startswith(prefix)]
+
+
+def drivers(repo: Path, prefix: str) -> frozenset[str]:
+    """The host-side files the `prefix` steps read: every repo file their
+    commands name, and to a fixpoint every file a driver script (.sh, .py)
+    names in its code: by basename in its own package
+    (`"$SCRIPT_DIR/vidz_clip.py"`) or by path anywhere."""
+    tracked = _git(repo, "ls-files", "-z", "--cached", "--others",
+                   "--exclude-standard", "--", "projects").split("\0")
+    by_pkg: dict[str, dict[str, list[str]]] = {}
+    for rel in tracked:
+        parts = rel.split("/")
+        if len(parts) >= 3:
+            by_pkg.setdefault(parts[1], {}).setdefault(parts[-1], []).append(rel)
+    exists = {rel for rel in tracked if rel}
+
+    found: set[str] = set()
+    frontier = {p for run in _workflow_commands(repo, prefix)
+                for p in _REPO_PATH.findall(run) if p in exists}
+    while frontier:
+        found |= frontier
+        named: set[str] = set()
+        for rel in frontier:
+            if PurePosixPath(rel).suffix not in _DRIVER_SUFFIXES:
+                continue  # read, but runs nothing: a leaf
+            try:
+                code = _code(rel, (repo / rel).read_text(errors="replace"))
+            except OSError:
+                continue
+            named |= {p for p in _REPO_PATH.findall(code) if p in exists}
+            names = by_pkg.get(rel.split("/")[1], {})
+            if names:
+                for base in _found(_refs(names), code):
+                    named.update(names[base])
+        frontier = named - found
+    return frozenset(found)
+
+
 def scope(repo: Path, files=None, step: Step = RITZ0) -> Scope:
     """Measure what `step`'s sources reach, once."""
     if step.packages:
         # A declared read set (the boots): the OS packages and their library
         # dependencies, no source scan (there are no sources under
-        # projects/ritz to scan) and no .md or top-level names.
+        # projects/ritz to scan) and no .md or top-level names; plus the
+        # drivers main.yml runs, wherever they live.
         return Scope(named=frozenset(packages_closure(repo, step.packages)),
-                     md_wild=False, md_names=frozenset(), named_tops=frozenset())
+                     md_wild=False, md_names=frozenset(), named_tops=frozenset(),
+                     drivers=drivers(repo, step.driver_steps)
+                     if step.driver_steps else frozenset())
     files = _source_files(repo, step) if files is None else files
     raw = "\n".join(t for _, t in files)
     tops = re.compile(r"""["'/](?:""" + "|".join(re.escape(t) for t in TOP_DIRS)
@@ -641,7 +715,7 @@ def why_safe(status: str, path: str, sc: Scope, step: Step = RITZ0,
     step's listed directories that changed (None: unknown, so an add or
     delete under one may reach it)."""
     p = PurePosixPath(path)
-    if path.startswith(".github/"):
+    if path.startswith(".github/") or path in sc.drivers:
         return None
     if step.reads is not None and path.startswith(RITZ):
         if step.in_reads(path) or p.name in MANIFESTS:
@@ -704,7 +778,7 @@ def decide_steps(repo: Path, base: str | None, steps=STEPS) -> dict[str, Decisio
         try:
             sc = scope(repo, step=step)
             listing = _listing_changes(repo, sha, step)
-        except (subprocess.CalledProcessError, OSError) as e:
+        except (subprocess.CalledProcessError, OSError, ValueError) as e:
             why = f"running {step.name}: could not measure its scope ({e})"
             out[step.name] = Decision(False, [why])
             continue

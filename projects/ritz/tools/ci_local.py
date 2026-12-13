@@ -141,8 +141,8 @@ asks tools/ritz0_scope.py whether anything changed since <rev> can reach the
 regression steps ("Regression harness self-tests", "Differential corpus
 regression ..."), whose inputs are a measured part of projects/ritz. It also
 judges the harland boots as one group (~22 "Boot ..." steps in build-all and
-bootstrap): a change that can reach the OS, ritzlib or a compiler runs them,
-and anything else (docs, tools, a non-OS library) skips them. If nothing can
+bootstrap): a change that can reach the OS, ritzlib, a compiler or a boot
+step's own driver script runs them, and anything else (docs, tools, a non-OS library) skips them. If nothing can
 reach a step (docs, .claude, ...: an allowlist; unknown means run), the step
 (and the ritz0 step's likely-first pre-pass) is skipped with `SKIPPED <step>:
 no change under <inputs> (base <sha7>)` and listed in the summary; otherwise

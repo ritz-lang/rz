@@ -644,8 +644,9 @@ def test_a_change_to_each_input_runs_its_step(real_scopes):
 # The harland boots: every "Boot ..." step in main.yml's
 # build-all and bootstrap jobs is judged as one step.  Its read set is the OS
 # packages and their library dependencies (a manifest fixpoint from
-# BOOT_SEED), plus ritzlib, the compilers (with their grammar and runtime)
-# and the one tools/ file a boot script sources.  Everything unknown runs.
+# BOOT_SEED), plus ritzlib, the compilers (with their grammar and runtime),
+# the one tools/ file a boot script sources and the host-side drivers main.yml
+# runs, wherever they live.  Everything unknown runs.
 # --------------------------------------------------------------------------
 
 def decide_boots(r: Path, base: str):
@@ -672,15 +673,18 @@ def test_boots_run_on_an_unknown_path(repo):
     assert not decide_boots(r, base).skip
 
 
-@pytest.mark.parametrize("path", [
-    "projects/ritz/ritz0/parser.py",
-    "projects/ritz/ritz1/src/main.ritz",
-    "projects/ritz/runtime/start.ll",
-])
-def test_boots_run_on_a_compiler_or_runtime_change(repo, path):
+def test_boots_run_on_a_compiler_or_runtime_change(repo):
     r, base = repo
-    change(r, (path, "changed\n"))
-    assert not decide_boots(r, base).skip
+
+    def check(path):
+        change(r, (path, "changed\n"))
+        d = decide_boots(r, base)
+        git(r, "reset", "-q", "--hard", base)
+        assert not d.skip, d.lines
+
+    assert_rows(check, [(p, (p,)) for p in ("projects/ritz/ritz0/parser.py",
+                                            "projects/ritz/ritz1/src/main.ritz",
+                                            "projects/ritz/runtime/start.ll")])
 
 
 @pytest.mark.parametrize("path", [
@@ -731,6 +735,84 @@ def test_boots_run_on_the_one_tools_file_a_boot_script_sources(repo):
     r, base = repo
     change(r, ("projects/ritz/tools/sock_dir.sh", "echo hi\n"))
     assert not decide_boots(r, base).skip
+
+
+# A boot step's host-side driver lives in the package it tests, which need
+# not be an OS package: the command main.yml runs and the files that command
+# names are read by the step.  A non-Boot step's command is not.
+DRIVER_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Boot lonely on harland (plays a clip)
+        run: KEEP=1 bash projects/lonely/tools/test_lonely_boot.sh
+      - name: Test lonely
+        run: bash projects/lonely/tools/unit.sh
+"""
+DRIVER_TREE = {
+    ".github/workflows/main.yml": DRIVER_WF,
+    "projects/lonely/tools/test_lonely_boot.sh": (
+        '# not "$SCRIPT_DIR/lonely_notes.py": a comment names nothing\n'
+        'python3 "$SCRIPT_DIR/lonely_clip.py" make "$WORK/clip"\n'),
+    "projects/lonely/tools/lonely_clip.py": 'FRAMES, SPEC = "frames.txt", "notes.md"\n',
+    # Data runs nothing: what it names is not followed.
+    "projects/lonely/tools/frames.txt": '"lonely_notes.py"\n',
+    "projects/lonely/tools/lonely_notes.py": "x = 1\n",
+    "projects/lonely/tools/unit.sh": "echo unit\n",
+}
+
+
+@pytest.fixture
+def drivers(repo):
+    r, _ = repo
+    change(r, *DRIVER_TREE.items())
+    return r, git(r, "rev-parse", "HEAD")
+
+
+DRIVER_ROWS = [
+    ("projects/lonely/tools/test_lonely_boot.sh", True),   # the command
+    ("projects/lonely/tools/lonely_clip.py", True),        # what it runs
+    ("projects/lonely/tools/frames.txt", True),            # what that reads
+    ("projects/lonely/docs/notes.md", True),               # Markdown too
+    ("projects/lonely/tools/lonely_notes.py", False),      # named in a comment
+    ("projects/lonely/tools/unit.sh", False),              # a non-Boot step's
+    ("projects/lonely/src/main.ritz", False),
+]
+
+REAL_DRIVER_ROWS = [
+    # The vidz boot driver and the script it runs.
+    ("projects/vidz/tools/test_vidz_boot.sh", True),
+    ("projects/vidz/tools/vidz_clip.py", True),
+    ("projects/tempest/tools/dump_session.py", True),
+    ("projects/ritz/tools/check_test_budget.py", False),
+    ("projects/ritz/tools/ci_local.py", False),
+]
+
+
+def test_boots_read_their_drivers_and_what_the_drivers_name(drivers):
+    r, base = drivers
+
+    def check(path, reaches):
+        change(r, (path, "changed\n"))
+        d = decide_boots(r, base)
+        git(r, "reset", "-q", "--hard", base)
+        assert d.skip != reaches, d.lines
+
+    assert_rows(check, [(p, (p, reaches)) for p, reaches in DRIVER_ROWS])
+
+    sc = ritz0_scope.scope(REAL, step=ritz0_scope.BOOTS)
+
+    def check_real(path, reaches):
+        why = ritz0_scope.why_safe("M", path, sc, ritz0_scope.BOOTS)
+        assert (why is None) == reaches, why
+
+    assert_rows(check_real, [(p, (p, reaches)) for p, reaches in REAL_DRIVER_ROWS])
+
+    # An unreadable workflow hides which drivers the boots run: run them.
+    change(r, ("projects/lonely/src/main.ritz", "changed\n"))
+    (r / ".github/workflows/main.yml").write_text("jobs: [\n")
+    d = decide_boots(r, base)
+    assert not d.skip, d.lines
 
 
 def test_boots_skip_line_names_the_inputs_and_the_base(repo):
