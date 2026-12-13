@@ -178,6 +178,13 @@ CALLS_REFUSED = {
     "var_named_like_a_fn": (
         "fn k() -> i32\n    7\nfn main() -> i32\n    var k: i32 = 3\n    k = 4\n    k()\n",
         6, 5),
+    # An array of fn values holds fns; it is none: its element is called.
+    "fn_array_local_called": (
+        "fn a() -> i32\n    5\nfn main() -> i32\n    let k: [1]fn() -> i32 = [a]\n    k()\n",
+        5, 5),
+    "fn_array_ref_param_called": (
+        "fn a() -> i32\n    5\nfn g(k: @[1]fn() -> i32) -> i32\n    k()\n"
+        "fn main() -> i32\n    let fs: [1]fn() -> i32 = [a]\n    g(@fs)\n", 4, 5),
 }
 
 
