@@ -7668,8 +7668,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     # InterpString), and every piece -- literal text or a formatted value --
     # is appended with one call to `sink.push_bytes(data: Span<u8>)`,
     # resolved the way a method call on the sink's type would be.
-    # `Vec<u8>.push_bytes` (the impl method, not `vec_push_bytes`)
-    # still takes `(data, len)`, and that shape is still accepted.
     #
     # A value is formatted into a stack buffer by two module-internal
     # helpers, @__ritz_fmt_int and @__ritz_fmt_strlen, which ritz1 defines
@@ -7737,30 +7735,21 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn, fn_def = self.functions[mangled]
         params = list(fn_def.params)
         ptys = self._fn_param_types(fn)
-        # Span is the protocol. The 3-arg form remains for
-        # Vec<u8>.push_bytes, an impl method that stays raw.
-        span_sink = len(params) == 2 and self._is_u8_span(params[1].type)
-        raw_sink = len(ptys) == 3 and ptys[2] == self.i64
-        if not span_sink and not raw_sink:
+        if len(params) != 2 or not self._is_u8_span(params[1].type):
             raise EmitError(
                 f"format_into: '{mangled}' must take (self, data: Span<u8>) "
                 f"to be a push_bytes sink", span)
         recv = sink if sink.type == ptys[0] else self.builder.bitcast(sink, ptys[0])
 
         def push(ptr, length):
-            if span_sink:
-                i8ptr = self.i8.as_pointer()
-                if ptr.type != i8ptr:
-                    ptr = self.builder.bitcast(ptr, i8ptr)
-                length = self._convert_type(length, self.i64)
-                agg = ir.Constant(ptys[1], ir.Undefined)
-                agg = self.builder.insert_value(agg, ptr, 0)
-                agg = self.builder.insert_value(agg, length, 1)
-                self.builder.call(fn, [recv, agg])
-                return
-            if ptr.type != ptys[1]:
-                ptr = self.builder.bitcast(ptr, ptys[1])
-            self.builder.call(fn, [recv, ptr, self._convert_type(length, ptys[2])])
+            i8ptr = self.i8.as_pointer()
+            if ptr.type != i8ptr:
+                ptr = self.builder.bitcast(ptr, i8ptr)
+            length = self._convert_type(length, self.i64)
+            agg = ir.Constant(ptys[1], ir.Undefined)
+            agg = self.builder.insert_value(agg, ptr, 0)
+            agg = self.builder.insert_value(agg, length, 1)
+            self.builder.call(fn, [recv, agg])
         return push
 
     def _emit_format_value(self, push, expr: rast.Expr, span):
@@ -8346,7 +8335,29 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise EmitError(
                 "write/writeln needs a Writer as its first argument "
                 "(`write(@&w, \"...\")`)", span)
+        self._fmt_sink_view_type(span)
         return {'kind': 'writer', 'ptr': ptr, 'arg': None}
+
+    def _fmt_sink_view_type(self, span) -> ir.Type:
+        """The StrView the Writer's sink takes: every piece of a print goes
+        to it as one view, so a sink of any other shape is refused here
+        rather than called with the wrong arguments."""
+        writer_name = self._fmt_writer_name()
+        wty = self.struct_types.get(writer_name)
+        fields = self.struct_fields.get(writer_name) or []
+        names = [name for name, _ in fields]
+        fty = None
+        if wty is not None and 'sink' in names:
+            ptr = wty.elements[names.index('sink')]
+            if isinstance(ptr, ir.PointerType) and isinstance(ptr.pointee, ir.FunctionType):
+                fty = ptr.pointee
+        if (fty is None or len(fty.args) != 2 or fty.return_type != self.i64
+                or not self._is_strview_llvm_type(fty.args[1])):
+            raise EmitError(
+                "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, "
+                "as ritzlib.fmt.Writer declares it: a print hands it each "
+                "piece as one view", span)
+        return fty.args[1]
 
     def _display_writer_arg(self, sink, span):
         """The AST argument giving the sink's Writer to a Display method."""
@@ -8395,6 +8406,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 "the Writer's fields must be `sink, state, fd, cap, len`, "
                 "as ritzlib.fmt.Writer declares them", span)
         idx = {name: i for i, name in enumerate(names)}
+        self._fmt_sink_view_type(span)
         sink_fn = self._fmt_line_sink_fn()
         val = ir.Constant(wty, ir.Undefined)
         val = self.builder.insert_value(val, sink_fn, idx['sink'])
@@ -8413,7 +8425,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return rast.UnaryOp(span, '@&', rast.Ident(span, name))
 
     def _fmt_line_sink_fn(self):
-        """@__ritz_fmt_line_sink(w, data, len): the implicit Writer's sink.
+        """@__ritz_fmt_line_sink(w, data): the implicit Writer's sink.
 
         Reads `w.state` and `w.fd` and appends through `@__ritz_fmt_line_push`,
         so a Display method writes into the same line buffer the literal text
@@ -8424,9 +8436,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return self.module.globals[name]
         writer_name = self._fmt_writer_name()
         wty = self.struct_types[writer_name]
+        view_ty = self._fmt_sink_view_type(None)
         fn = ir.Function(self.module,
-                         ir.FunctionType(self.i64, [wty.as_pointer(),
-                                                    self.i8.as_pointer(), self.i64]),
+                         ir.FunctionType(self.i64, [wty.as_pointer(), view_ty]),
                          name=name)
         fn.linkage = "internal"
         entry = fn.append_basic_block("entry")
@@ -8434,7 +8446,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         st_ty = self._fmt_line_state_type()
         idx_state = self._get_struct_field_index(writer_name, 'state')
         idx_fd = self._get_struct_field_index(writer_name, 'fd')
-        w, data, length = fn.args
+        w, view = fn.args
+        data = b.extract_value(view, 0)
+        length = b.extract_value(view, 1)
         stt = b.bitcast(
             b.load(b.gep(w, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx_state)])),
             st_ty.as_pointer())
@@ -8580,7 +8594,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             name for name, _ in self.struct_fields[self._fmt_writer_name()])}
         sink_ptr = self.builder.load(self.builder.gep(
             wptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx['sink'])]))
-        got = self.builder.call(sink_ptr, [wptr, ptr, length])
+        view_ty = sink_ptr.type.pointee.args[1]
+        if ptr.type != view_ty.elements[0]:
+            ptr = self.builder.bitcast(ptr, view_ty.elements[0])
+        view = self.builder.insert_value(ir.Constant(view_ty, ir.Undefined), ptr, 0)
+        view = self.builder.insert_value(view, length, 1)
+        got = self.builder.call(sink_ptr, [wptr, view])
         len_slot = self.builder.gep(
             wptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx['len'])])
         accepted = self.builder.select(

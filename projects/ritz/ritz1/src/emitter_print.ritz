@@ -702,6 +702,20 @@ struct WriterShape
     fd: i32
     len: i32
 
+# Whether `st`'s sink field is `fn(@&Writer, StrView) -> i64`: a print hands
+# the sink each piece as one view, so a sink of another shape would be
+# called with the wrong arguments.
+fn fmt_writer_sink_takes_a_view(st: *StructDef) -> bool
+    var f: *StructField = st.fields
+    while f != null and not f.name.eq("sink")
+        f = f.next
+    if f == null or f.fn_sig == null or f.fn_sig.return_type != TypeKind.I64
+        return false
+    let w: *Param = f.fn_sig.params
+    if w == null or w.next == null or w.next.next != null
+        return false
+    w.next.param_type == TypeKind.Struct and w.next.param_type_name.eq("StrView")
+
 # The Writer in scope, or `found` false after reporting at `span`.
 fn fmt_writer_shape(s: *EmitterState, span: SrcSpan) -> WriterShape
     var shape: WriterShape = WriterShape { found: false, sink: -1, fd: -1, len: -1 }
@@ -713,6 +727,9 @@ fn fmt_writer_shape(s: *EmitterState, span: SrcSpan) -> WriterShape
         shape.found = shape.sink >= 0 and shape.fd >= 0 and shape.len >= 0
     if not shape.found
         fmt_writer_error(s, span)
+    else if not fmt_writer_sink_takes_a_view(st)
+        shape.found = false
+        fmt_error_at(s, span, "the Writer's sink must be `fn(@&Writer, StrView) -> i64`, as ritzlib.fmt.Writer declares it: a print hands it each piece as one view")
     shape
 
 # The implicit Writer for an fd, built in a hidden local, `@&` it. Built
@@ -897,9 +914,11 @@ fn writer_write(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
     format_into(s, "  %.{sp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {isink}\n")
     let sf: i32 = next_reg(s)
     format_into(s, "  %.{sf} = load ptr, ptr %.{sp}\n")
-    let di: i32 = reg_as_i64(s, ptr)
+    let half: i32 = strview_with_ptr(s, reg_as_ptr(s, ptr))
+    let view: i32 = next_reg(s)
+    format_into(s, "  %.{view} = insertvalue %StrView %.{half}, i64 %.{len}, 1\n")
     let got: i32 = next_reg(s)
-    format_into(s, "  %.{got} = call i64 %.{sf}(ptr %.{w}, i64 %.{di}, i64 %.{len})\n")
+    format_into(s, "  %.{got} = call i64 %.{sf}(ptr %.{w}, %StrView %.{view})\n")
     let lp: i32 = next_reg(s)
     format_into(s, "  %.{lp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {ilen}\n")
     let old: i32 = next_reg(s)
@@ -1404,9 +1423,7 @@ fn emit_line_flush_helper(s: *EmitterState)
     format_into(s, "}}\n\n")
 
 # The implicit print Writer's sink: append through @__ritz_fmt_line_push,
-# so a Display method writes into the print's line buffer, not the fd
-#. The helper takes the sink's `*u8` as an i64 and
-# inttoptr's it.
+# so a Display method writes into the print's line buffer, not the fd.
 fn emit_line_sink_helper(s: *EmitterState)
     let st: *StructDef = find_struct(s, writer_type(s))
     if st == null
@@ -1416,7 +1433,7 @@ fn emit_line_sink_helper(s: *EmitterState)
     if istate < 0 or ifd < 0
         return
     let wty: String = writer_type_decl(s)
-    format_into(s, "define internal i64 @__ritz_fmt_line_sink(ptr %w, i64 %data, i64 %len)")
+    format_into(s, "define internal i64 @__ritz_fmt_line_sink(ptr %w, %StrView %data)")
     emit_no_red_zone_attr(s)
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
@@ -1425,7 +1442,8 @@ fn emit_line_sink_helper(s: *EmitterState)
     format_into(s, "  %fd = getelementptr {wty.as_view()}, ptr %w, i32 0, i32 {ifd}\n")
     format_into(s, "  %f = load i32, ptr %fd\n")
     format_into(s, "  %f64 = sext i32 %f to i64\n")
-    format_into(s, "  %d = inttoptr i64 %data to ptr\n")
+    format_into(s, "  %d = extractvalue %StrView %data, 0\n")
+    format_into(s, "  %len = extractvalue %StrView %data, 1\n")
     format_into(s, "  %r = call i64 @__ritz_fmt_line_push(ptr %st, i64 %f64, ptr %d, i64 %len)\n")
     format_into(s, "  ret i64 %r\n")
     format_into(s, "}}\n")
@@ -1936,9 +1954,7 @@ pub fn emit_match_trap_helper(s: *EmitterState)
 # The literal is split exactly as print's (split_literal), and every
 # piece -- literal text or a formatted value -- is appended with one call to
 # `sink.push_bytes(data: Span<u8>)`, resolved like a method call on the
-# sink's struct (e.g. GrowBuf.push_bytes). Vec<u8>.push_bytes, the impl
-# method that replaced `vec_push_bytes`, still takes `(data, len)`, and
-# that shape is still accepted.
+# sink's struct (e.g. GrowBuf.push_bytes, Vec<u8>.push_bytes).
 # ritz0's _emit_format_into is the oracle.
 #
 # A value is formatted into a stack buffer by @__ritz_fmt_int /
@@ -1950,7 +1966,6 @@ struct FmtSink
     recv: i32          # register holding the sink as a `ptr`
     callee: StrView    # push_bytes's IR name, as ir_name spells it (no `@`)
     fn_def: *FnDef     # its params and return type
-    span: bool         # it takes `(self, data: Span<u8>)`, else `(self, data, len)`
 
 # The bytes of a formatted value: a `ptr` register and its i64 length register.
 struct ByteRegs
@@ -2034,14 +2049,6 @@ fn fmt_sink_is_span(fd: *FnDef) -> bool
         return false
     p.param_type_name.eq("Span$u8")
 
-# True when push_bytes still takes `(self, data, len: i64)`. Vec<u8> does:
-# the method lives in the impl and keeps this signature.
-fn fmt_sink_is_raw(fd: *FnDef) -> bool
-    if fd.params == null or fd.params.next == null
-        return false
-    let last: *Param = fd.params.next.next
-    last != null and last.next == null and last.param_type == TypeKind.I64
-
 # The length operand of a push.
 fn fmt_push_len(s: *EmitterState, len: PushLen)
     if len.reg > 0
@@ -2064,7 +2071,7 @@ fn fmt_push_call_open(s: *EmitterState, k: *FmtSink)
     format_into(s, "@{callee}(ptr %.{recv}, ")
 
 # push_bytes(sink, Span<u8> { ptr: data, len }). `data` is a `ptr` register.
-fn fmt_push_span(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
+fn fmt_push(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
     let p2: *Param = k.fn_def.params.next
     let sv1: i32 = next_reg(s)
     format_into(s, "  %.{sv1} = insertvalue ")
@@ -2079,25 +2086,6 @@ fn fmt_push_span(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
     fmt_push_call_open(s, k)
     emit_param_llvm_type(s, p2)
     format_into(s, " %.{sv2})\n")
-
-# push_bytes(sink, data, len), the raw pair Vec<u8> still takes. `data` is a
-# `ptr` register.
-fn fmt_push_pair(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
-    let p2: *Param = k.fn_def.params.next
-    fmt_push_call_open(s, k)
-    emit_param_llvm_type(s, p2)
-    format_into(s, " %.{data}, ")
-    emit_param_llvm_type(s, p2.next)
-    format_into(s, " ")
-    fmt_push_len(s, len)
-    format_into(s, ")\n")
-
-# Append `len` bytes at the `ptr` register `data` through push_bytes.
-fn fmt_push(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
-    if k.span
-        fmt_push_span(s, k, data, len)
-        return
-    fmt_push_pair(s, k, data, len)
 
 # Append bytes known at compile time.
 fn fmt_push_const(s: *EmitterState, k: *FmtSink, data: StrView)
@@ -2237,14 +2225,13 @@ pub fn emit_format_into(s: *EmitterState, e: *Expr) -> i32
     if fd == null
         fmt_error(s, e, tn, "has no push_bytes(data: Span<u8>) method to append through")
         return emit_print_zero(s)
-    let span: bool = fmt_sink_is_span(fd)
-    if not span and not fmt_sink_is_raw(fd)
+    if not fmt_sink_is_span(fd)
         fmt_error(s, e, tn, "push_bytes must take (self, data: Span<u8>) to be a format_into sink")
         return emit_print_zero(s)
 
     let v: i32 = emit_expr(s, sink)
     let callee_ir: String = push_bytes_ir_name(s, tn, fd)
-    var k: FmtSink = FmtSink { recv: reg_as_ptr(s, v), callee: callee_ir.as_view(), fn_def: fd, span: span }
+    var k: FmtSink = FmtSink { recv: reg_as_ptr(s, v), callee: callee_ir.as_view(), fn_def: fd }
     emit_format_literal(s, @k, lit)
 
 # The helpers fmt_push_value calls. Emitted once, after the functions, by a

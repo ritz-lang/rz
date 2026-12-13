@@ -482,8 +482,10 @@ the `Err`. A program without `ritzlib.errno` has no `Errno` to build, so there
 the call is a statement and using its value is an error.
 
 `write` / `writeln` write through the `Writer` the program named, piece by
-piece: the first piece that fails stops the call, nothing after it is written,
-and its errno is the `Err`. A `show` that returns a negative count fails the
+piece: each piece goes to the Writer's sink, `fn(@&Writer, StrView) -> i64`,
+as one view, as `Writer.write` sends it; a Writer whose sink takes anything
+else is an error. The first piece that fails stops the call, nothing after it
+is written, and its errno is the `Err`. A `show` that returns a negative count fails the
 same way. `format_into` (below) appends and has no value.
 
 ```ritz
@@ -632,11 +634,11 @@ fn main() -> i32
 
 **The sink** is a pointer to a struct (`@&buf`, or a `*T` / `@&T` value)
 whose method `push_bytes(data: Span<u8>)` resolves statically, exactly
-as `sink.push_bytes(data)` would (§12.2). `String`, `GrowBuf` and
-`Writer` provide it (`String.push_bytes`, `GrowBuf.push_bytes`,
-`Writer.push_bytes`). `Vec<u8>.push_bytes` (`ritzlib.gvec`) still takes
-`(data: *u8, len: i64)`, and both compilers accept that shape as well. Any
-type can be a sink by implementing the Span form:
+as `sink.push_bytes(data)` would (§12.2). `String`, `GrowBuf`, `Vec<u8>`
+and `Writer` provide it (`String.push_bytes`, `GrowBuf.push_bytes`,
+`Vec.push_bytes`, `Writer.push_bytes`). Any type can be a sink by
+implementing it; a `push_bytes` of another shape, such as a
+`(data: *u8, len: i64)` pair, is an error:
 
 ```ritz
 struct Count

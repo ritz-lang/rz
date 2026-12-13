@@ -489,8 +489,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                         self.function_instantiations[key] = mangled
             # format_into(sink, "...") appends through
             # `sink.push_bytes(..)`, so a generic sink (`*Vec<u8>`) wants
-            # that impl method (Vec$u8.push_bytes, and through it
-            # vec_push_bytes<u8>) even when nothing else calls it.
+            # that impl method (Vec$u8.push_bytes) even when nothing else
+            # calls it.
             if (isinstance(expr.func, rast.Ident) and expr.func.name == 'format_into'
                     and expr.args):
                 self._want_called_method(
