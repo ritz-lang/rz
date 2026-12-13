@@ -29,7 +29,7 @@ targets() { bash "$SP" plan "$@" | cut -f1 | paste -sd' '; }
 # 1. The path -> targets mapping, one rule at a time.
 change docs/a.md >/dev/null;                    eq "$(targets)" "smoke tools-ratchets" "a doc-only diff is smoke and the ratchets"
 change projects/ritz/README.md >/dev/null;      eq "$(targets)" "smoke doc-examples tools-ratchets" "a ritz doc checks its examples"
-change projects/ritz/ritz0/x.py >/dev/null;     eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit matrix build-all-ritz1" "ritz0 runs the full unit suite, ritz1-bootstrap, the matrix and every package under ritz1"
+change projects/ritz/ritz0/x.py >/dev/null;     eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit matrix build-all-ritz1 parity:rz" "ritz0 runs the full unit suite, ritz1-bootstrap, the matrix, every package under ritz1 and rz's tests"
 change projects/ritz/runtime/r.c >/dev/null;    eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit matrix build-all-ritz1" "the runtime runs the compiler set (every package links it)"
 change projects/ritz/ritz1/src/m.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ritz1-unit matrix build-all-ritz1" "ritz1/src runs the compiler set, its unit suites and every package under ritz1"
@@ -64,7 +64,7 @@ printf 'exit 3\n' > .claude/skills/docsonly/test-fails.sh; git add -A; git commi
 git rm -rq .claude/skills/docsonly; git commit -qm "drop docsonly"
 change .claude/settings.json >/dev/null;        eq "$(targets)" "smoke tools-ratchets tools-unit" "any other .claude/ file runs tools-unit"
 change .claude/host-env.sh >/dev/null;          eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "host-env.sh runs tools-unit and rz-iterate's tests"
-toml="$(change rz.toml)";                       eq "$(targets)" "smoke tools-ratchets build-all" "the workspace manifest builds everything"
+toml="$(change rz.toml)";                       eq "$(targets)" "smoke tools-ratchets deps-env build-all" "the workspace manifest builds everything and checks the deps-env corpus"
 change .github/workflows/main.yml >/dev/null;   eq "$(targets)" "smoke tools-ratchets" "CI config is smoke and the ratchets (the train gate covers the rest)"
 # AGAST #4587: train 814a64f4 went red on tools/test_ritz1_kind_match.py, a
 # ratchet that reads ritz1 sources, which the compiler set never ran.
@@ -329,7 +329,7 @@ eq "$(targets "$hda^!")" "smoke tools-ratchets suite-count ritz1-bootstrap unit 
 change projects/nexus/ritz.toml >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus pkg:rz" "a top-level package's new ritz.toml plans pkg:rz"
 change projects/nexus/ritz.toml >/dev/null
-eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "modifying an existing ritz.toml does not (the member set is unchanged)"
+eq "$(targets)" "smoke tools-ratchets deps-env ritz1-bootstrap pkg:nexus" "modifying an existing ritz.toml plans the corpus check, not pkg:rz (the member set is unchanged)"
 git rm -q projects/nexus/ritz.toml; git commit -qm "drop nexus"
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus pkg:rz" "removing a ritz.toml plans pkg:rz"
 change projects/ritz/ritzlib/tests/test_temp.ritz >/dev/null
@@ -339,11 +339,44 @@ change projects/ritz/ritzlib/fs/temp.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" "and so does a ritzlib source"
 git reset -q --hard "$mark"
 
+# Ritz0 changes have smoked green and turned trains red: they skipped
+# projects/rz/test/test_build_closure.ritz, whose RITZ0_HASH pins
+# hash_ritz0_sources(ritz0).  rz's tests read
+# ritz0 (the closure hash, the import resolver, provenance), so a ritz0
+# source plans rz's package; ritz0 is the language, so that is parity:rz.
+# The hash leaves ritz0/tests/ out, and so does the rule.
+mark="$(git rev-parse HEAD)"
+c5712="$(change projects/ritz/ritz0/import_resolver.py)"
+has "$(targets)" " parity:rz$" "a one-line ritz0 diff plans rz's tests, which pin RITZ0_HASH"
+has "$(bash "$SP" plan | grep '^parity:rz	')" "\./rz test rz [|][|] rc=1" "and parity:rz runs ./rz test rz"
+out="$(bash "$SP" check "$c5712" "smoke ${c5712:0:12} [smoke tools-ratchets suite-count ritz1-bootstrap unit matrix build-all-ritz1] EXIT=0")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses parity:rz\b" "check refuses #6355's quote, which ran no rz tests" \
+    || bad "check refuses #6355's quote, which ran no rz tests (rc=$rc)"
+change projects/ritz/ritz0/tests/test_rows.py >/dev/null
+has "$(targets)" "build-all-ritz1$" "a ritz0-test-only diff leaves the pin alone: no rz package"
+git reset -q --hard "$mark"
+# A manifest's contents move the deps-env corpus too (dependency order,
+# namespaces, RITZ_PATH), as do the Python references it is rendered from:
+# each plans deps-env, `deps_env_corpus.py --check` (~2 s).  pkg:rz runs
+# that check itself (test.sh), so it subsumes deps-env.
+change projects/harland/ritz.toml >/dev/null
+has "$(bash "$SP" plan)" "^deps-env	python3 projects/rz/tools/deps_env_corpus.py --check$" "deps-env runs the corpus check"
+for p in projects/harland/ritz.toml projects/harland/boot/ritz.toml rz.toml rz0 projects/ritz/resolve.py; do
+    change "$p" >/dev/null
+    has "$(targets)" " deps-env( |$)" "$p plans deps-env"
+done
+change projects/nexus/src/n.ritz >/dev/null
+has "$(targets)" "^smoke tools-ratchets ritz1-bootstrap pkg:nexus$" "a package source plans no deps-env"
+new="$(change projects/zed/ritz.toml rz.toml)"
+has "$(targets "$new^!")" " pkg:rz( |$)" "a new member plans pkg:rz"
+eq "$(targets "$new^!" | grep -o deps-env)" "" "which runs the corpus check itself: no deps-env"
+git reset -q --hard "$mark"
+
 # 2. A mixed diff: each target once, in the fixed order, packages last.
 s="$(change projects/ritz/ritz0/y.py projects/ritz/tools/u.py projects/ritz/ritz0/z.py \
     projects/spire/lib/a.ritz projects/angelo/src/b.ritz docs/c.md)"
-eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" "a mixed diff: each target once, in order"
-eq "$(targets "$s^!")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" "<sha>^! plans one commit"
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire" "a mixed diff: each target once, in order"
+eq "$(targets "$s^!")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire" "<sha>^! plans one commit"
 eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all build-all-ritz1 entry:editor parity:angelo parity:harland parity:harland/netstack parity:rz parity:spire" \
     "a range plans every commit in it"
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
@@ -358,21 +391,21 @@ has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each t
 all="$(change projects/ritz/ritz0/w.py projects/ritz/ritzlib/w.ritz projects/ritz/test/w.ritz \
     projects/ritz/examples/w.ritz projects/ritz/scripts/w.sh projects/ritz/README.md \
     projects/builder/w.sh rz.toml)"
-eq "$(targets "$all^!")" "smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 unit matrix build-all build-all-ritz1 builder" \
+eq "$(targets "$all^!")" "smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 unit matrix build-all build-all-ritz1 builder parity:rz" \
     "every ritz0-only target first, then ritz1-bootstrap, then everything that runs ritz1"
 eq "$(bash "$SP" plan "$all^!" | cut -f1 | grep -xE 'ritz1-bootstrap|unit' | paste -sd' ')" "ritz1-bootstrap unit" \
     "a diff that plans unit and ritz1-bootstrap lists ritz1-bootstrap first"
 git reset -q --hard "$s"
 change projects/ritz/ritz0/v.py projects/ritz/tools/v.py >/dev/null
-eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1" "tools-unit (its tests run ritz1) follows ritz1-bootstrap too"
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:rz" "tools-unit (its tests run ritz1) follows ritz1-bootstrap too"
 git reset -q --hard "$s"
 has "$(bash "$SP" plan)" "^parity:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a language diff's package builds under each compiler, then tests under ritz1 and ritz1_bootstrap"
 
 # AGAST #4777: the plan is the floor.  A room adds targets by judgment
 # (`+<target>`) and its quote names them, after the plan's, each once.
-eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire ritzlib-ritz1 pkg:nexus" \
+eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire ritzlib-ritz1 pkg:nexus" \
     "plan +<target> adds extras after the floor, each once"
-eq "$(targets "$s^!" +build-all)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire build-all" "extras combine with a range"
+eq "$(targets "$s^!" +build-all)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire build-all" "extras combine with a range"
 has "$(bash "$SP" plan +ritzlib-ritz1)" "^ritzlib-ritz1	make -C projects/ritz ritzlib-tests-ritz1$" "ritzlib-ritz1 runs ritzlib's tests under ritz1_bootstrap and ritz1"
 out="$(bash "$SP" plan +no-such 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "unknown target no-such" "an unknown extra is refused" || bad "an unknown extra is refused (rc=$rc)"
@@ -388,17 +421,17 @@ export RZ_SMOKE_RUNNER="$T/runner" RZ_TEST_RAN="$T/ran"
 h12="$(git rev-parse --short=12 HEAD)"
 : > "$T/ran"; out="$(bash "$SP" run 2>/dev/null)"; rc=$?
 eq "$rc" 0 "run exits 0 when every target passes"
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=0" \
     "run's last line is the REAP quote"
 : > "$T/ran"; out="$(RZ_TEST_FAIL="tools-unit" bash "$SP" run 2>"$T/err")"; rc=$?
 eq "$rc" 1 "run exits non-zero when a target fails"
-eq "$(paste -sd' ' "$T/ran")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire" \
+eq "$(paste -sd' ' "$T/ran")" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire" \
     "a failing target does not stop the rest (every subsystem runs in full)"
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=1" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=1" \
     "the quote carries the failure"
 has "$(cat "$T/err")" "^FAILED: tools-unit$" "run names the failed targets"
 : > "$T/ran"; out="$(bash "$SP" run +ritzlib-ritz1 2>/dev/null)"; rc=$?
-eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire ritzlib-ritz1] EXIT=0" \
+eq "$(tail -1 <<<"$out")" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire ritzlib-ritz1] EXIT=0" \
     "run +<target> runs the extra and quotes it"
 eq "$(tail -1 "$T/ran")" "ritzlib-ritz1" "the extra ran, last"
 out="$(bash "$SP" check "$(git rev-parse HEAD)" "$(tail -1 <<<"$out")")"; rc=$?
@@ -420,27 +453,27 @@ unset RZ_SMOKE_RUNNER
 
 # 4. check: rz's REAP check of the quote.
 full="$(git rev-parse HEAD)"
-q="smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0"
+q="smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=0"
 out="$(bash "$SP" check "$full" "$q")"; rc=$?
 eq "$rc" 0 "check accepts the quote run printed"; has "$out" "^OK smoke $h12" "and says OK"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap unit matrix build-all-ritz1 parity:angelo parity:spire build-all] EXIT=0")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire build-all] EXIT=0")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "misses tools-unit" "check refuses a quote missing a planned target" \
     || bad "check refuses a quote missing a planned target"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire build-all] EXIT=0")"
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire build-all] EXIT=0")"
 has "$out" "^OK" "check allows extra targets"
-out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=1")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $h12 [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=1")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "EXIT=1" "check refuses a failed run" || bad "check refuses a failed run"
 other="$(git rev-parse --short=12 HEAD~1)"
-out="$(bash "$SP" check "$full" "smoke $other [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:spire] EXIT=0")"; rc=$?
+out="$(bash "$SP" check "$full" "smoke $other [smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire] EXIT=0")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "not $h12" "check refuses a quote for another SHA" || bad "check refuses a quote for another SHA"
 out="$(bash "$SP" check "$full" "gate skipped (train-gated)")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "not a smoke quote" "check refuses a bare no-check marker" || bad "check refuses a bare no-check marker"
 # rz's interim hand-written form (2026-11-23), for rooms briefed before this.
 base12="$(git rev-parse --short=12 HEAD~1)"
-out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+parity:angelo+parity:spire on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
+out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+parity:angelo+parity:rz+parity:spire on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
 eq "$rc" 0 "check accepts rz's interim verified line"
 out="$(bash "$SP" check "$full" "verified smoke+suite-count+unit+ritz1-bootstrap+matrix on $base12 (unit: 24000 passed, 0 failed)")"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "misses tools-unit build-all-ritz1 parity:angelo parity:spire" "the verified line must cover the plan" \
+[[ $rc -ne 0 ]] && has "$out" "misses tools-unit build-all-ritz1 parity:angelo parity:rz parity:spire" "the verified line must cover the plan" \
     || bad "the verified line must cover the plan (rc=$rc)"
 out="$(bash "$SP" check "$full" "verified smoke+suite-count+tools-unit+unit+ritz1-bootstrap+matrix+build-all-ritz1+parity:angelo+parity:spire on $base12 (unit: 23988 passed, 12 failed)")"; rc=$?
 [[ $rc -ne 0 ]] && has "$out" "reports failures" "a verified line with failures is refused" \

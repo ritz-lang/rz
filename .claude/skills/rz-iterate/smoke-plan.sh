@@ -42,6 +42,9 @@
 #     runtime/**                         ritz1-bootstrap unit matrix (the
 #                                        compiler set rz briefs, 2026-11-23)
 #                                        build-all-ritz1
+#     ritz0/** but ritz0/tests/**        and pkg:rz, as parity:rz (rz's
+#                                        tests read ritz0: RITZ0_HASH in
+#                                        test_build_closure.ritz)
 #   projects/ritz/ritz1/test/**          the compiler set, ritz1-unit
 #   projects/ritz/ritz1/** (the rest)    the compiler set, ritz1-unit,
 #                                        build-all-ritz1
@@ -93,6 +96,10 @@
 #                                         member, which #5264's new
 #                                         harland/hda_abi staled and the
 #                                         train gate caught (#5284)
+#   a projects/**/ritz.toml modified,    deps-env (deps_env_corpus.py
+#     rz.toml, rz0,                       --check, the corpus alone),
+#     projects/ritz/resolve.py            as well as the above; pkg:rz
+#                                         subsumes it
 #   .claude/**                           tools-unit (tools/ tests read
 #                                        SKILL.md, hooks and settings), plus:
 #   .claude/skills/<skill>/**            skill:<skill> (shellcheck -S error,
@@ -186,6 +193,7 @@ cmd_of() {
         tools-unit)       echo "make -C projects/ritz tools-unit" ;;
         tools-ratchets)   echo "make -C projects/ritz tools-ratchets" ;;
         suite-count)      echo "make -C projects/ritz suite-count" ;;
+        deps-env)         echo "python3 projects/rz/tools/deps_env_corpus.py --check" ;;
         harness-selftest) echo "make -C projects/ritz harness-selftest" ;;
         doc-examples)     echo "make -C projects/ritz check-doc-examples" ;;
         ritzlib)          echo "./rz test ritz/ritzlib/tests" ;;
@@ -275,8 +283,11 @@ targets_of() {
     # which pkg:rz runs (`./rz test rz`).  Modifying one leaves the member
     # set alone (AGAST #5284: #5264's new harland/hda_abi skipped pkg:rz and
     # the train gate was the first to see the stale corpus).
+    # Its contents move the corpus too, as do the Python references
+    # it is rendered from: deps-env, the corpus check alone.
     case "$p" in
-        projects/*/ritz.toml) is_added_or_deleted "$p" && echo pkg:rz ;;
+        projects/*/ritz.toml) if is_added_or_deleted "$p"; then echo pkg:rz; else echo deps-env; fi ;;
+        rz.toml|rz0|projects/ritz/resolve.py) echo deps-env ;;
     esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
     # read SKILL.md, the hooks and settings (AGAST #4580's first train
@@ -296,8 +307,11 @@ targets_of() {
         projects/ritz/ritz1/test/*)
                                   echo unit; echo ritz1-bootstrap; echo ritz1-unit; echo matrix ;;
         projects/ritz/ritz1/*)    echo unit; echo ritz1-bootstrap; echo ritz1-unit; echo matrix; echo build-all-ritz1 ;;
-        projects/ritz/ritz0/*|projects/ritz/grammars/*|projects/ritz/runtime/*)
+        projects/ritz/ritz0/tests/*|projects/ritz/grammars/*|projects/ritz/runtime/*)
                                   echo unit; echo ritz1-bootstrap; echo matrix; echo build-all-ritz1 ;;
+        # rz's tests read ritz0's sources: test_build_closure.ritz pins
+        # their hash, RITZ0_HASH.
+        projects/ritz/ritz0/*)    echo unit; echo ritz1-bootstrap; echo matrix; echo build-all-ritz1; echo pkg:rz ;;
         projects/ritz/ritzlib/*)  echo ritzlib; echo ritzlib-ritz1; echo matrix; echo build-all-ritz1 ;;
         projects/ritz/test/*)     echo ritz-tests; echo matrix ;;
         projects/ritz/examples/*) echo examples ;;
@@ -361,7 +375,7 @@ touches_language() {
 # tests run the built ritz1), unit, ritz1-unit, matrix and the package
 # sweeps.  A target that runs ritz1 goes after ritz1-bootstrap.  `check`
 # compares sets, so a quote in the old order still passes.
-ORDER=(smoke doc-examples tools-ratchets suite-count harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
+ORDER=(smoke doc-examples tools-ratchets suite-count deps-env harness-selftest ritzlib ritz-tests examples ritz1-bootstrap ritzlib-ritz1 tools-unit unit ritz1-unit matrix build-all build-all-ritz1 builder)
 
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
 # then ci:/entry:/parity:/pkg:/skill: targets sorted.
@@ -425,6 +439,8 @@ plan_targets() {
     # Neither checks the ritz0 suite's test-count cap (#5024): whatever runs
     # that suite holds it to the cap too.
     [[ -z "${want[unit]:-}" ]] || want[suite-count]=1
+    # rz's test.sh runs the corpus check itself.
+    [[ -z "${want[pkg:rz]:-}${want[parity:rz]:-}" ]] || unset 'want[deps-env]'
     for o in "${ORDER[@]}"; do [[ -n "${want[$o]:-}" ]] && echo "$o"; done
     for t in "${!want[@]}"; do case "$t" in entry:*|pkg:*|parity:*|skill:*|ci:*) extra+=("$t") ;; esac; done
     [[ ${#extra[@]} -eq 0 ]] || printf '%s\n' "${extra[@]}" | sort
