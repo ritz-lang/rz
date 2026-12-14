@@ -15,20 +15,20 @@
 # a permutation of what it was given.
 #
 # `try_sort_by` stops at the first Err from the comparator and returns it.
-# Its merges are built in a scratch Vec and copied back only once a merge
+# Its merges are built in the scratch buffer and moved back only once a merge
 # completes, so a failed comparison leaves every element in v exactly once.
 #
 # Sorting uses timsort as CPython's Objects/listsort.txt describes it:
 # natural ascending runs (a strictly descending one is reversed), short runs
 # extended to a minimum length by binary insertion, and a stack of runs
 # merged by size invariant, galloping while one run keeps winning. O(n log n)
-# compares and one scratch Vec of n elements; O(n) on already-sorted or
-# reversed input. Without memory for the scratch Vec, insertion sort runs
+# compares and a scratch buffer of n elements; O(n) on already-sorted or
+# reversed input. Without memory for the scratch buffer, insertion sort runs
 # instead (O(n^2), no allocation), so sorting never fails for lack of memory.
 #
-# Elements are copied in and out (Vec.get / Vec.set), so T is plain data: a
-# move-only T is refused where a sort is instantiated. Sort its indices, or a
-# Vec of keys holding them, instead.
+# Elements move and are never copied or dropped, so any T sorts, a move-only
+# one (String, Vec<u8>, a struct owning either) included. The comparator
+# borrows the elements where they lie in v.
 #
 #     struct Hit
 #         score: i64
@@ -51,6 +51,8 @@
 
 import ritzlib.cmp
 import ritzlib.gvec
+import ritzlib.memory { malloc, free }
+import ritzlib.ptr { ptr_read }
 import ritzlib.result
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -81,6 +83,37 @@ impl TsRunStack
     fn push(self: @&TsRunStack, start: i64, len: i64)
         self.items[self.count] = TsRun { start: start, len: len }
         self.count += 1
+
+# Room for elements that it never owns: a merge's output, bitwise copies of
+# v's elements in their new order, moved over v's slots once the merge
+# completes. v owns every element throughout, so a failed comparison leaves v
+# as it was and dropping the buffer frees no element.
+struct TsScratch<T>
+    slots: *T               # null when there was no memory for it
+
+impl<T> Drop for TsScratch<T>
+    fn drop(self: @&TsScratch<T>)
+        if self.slots != null
+            free(self.slots as *u8)
+
+# Room for `n` elements, or none (slots null) without the memory.
+fn ts_scratch<T>(n: i64) -> TsScratch<T>
+    TsScratch<T> { slots: malloc(n * sizeof(T)) as *T }
+
+impl<T> TsScratch<T>
+    fn is_empty(self: @TsScratch<T>) -> bool
+        self.slots == null
+
+    # Slot k, a bitwise copy of v[i]; v still owns the element.
+    fn copy_in(self: @&TsScratch<T>, k: i64, v: @&Vec<T>, i: i64)
+        *(self.slots + k) = ptr_read<T>(v.get_ptr(i))
+
+    # Slots 0..len moved over v[lo..lo + len), which must hold the same
+    # elements in another order: what v owned there is overwritten, not
+    # dropped, and each one is back in v exactly once.
+    fn move_back(self: @TsScratch<T>, v: @&Vec<T>, lo: i64, len: i64)
+        for k in 0..len
+            *(v.get_ptr(lo + k)) = ptr_read<T>(self.slots + k)
 
 # How a comparison answers: always, or possibly with the caller's error.
 enum TsKind
@@ -122,13 +155,13 @@ fn ts_fallible_cmp<C, T, E>(
 # ============================================================================
 
 # Sort `v` in place, ascending by T's `Ord`, stably. Never fails; with no
-# memory for its scratch Vec it falls back to insertion sort.
+# memory for its scratch buffer it falls back to insertion sort.
 pub fn sort<T: Ord>(v: @&Vec<T>)
     let n = v.len()
     if n < 2
         return
-    var tmp: Vec<T> = vec_zeroed<T>(n)
-    if tmp.len() < n
+    var tmp: TsScratch<T> = ts_scratch<T>(n)
+    if tmp.is_empty()
         sort_by_insertion<T>(v)
         return
     var width: i64 = 1
@@ -140,8 +173,7 @@ pub fn sort<T: Ord>(v: @&Vec<T>)
             let hi = if mid + width < n then mid + width else n
             merge_bottom_up<T>(v, @&tmp, lo, mid, hi)
             lo = hi
-        for i in 0..n
-            v.set(i, tmp.get(i))
+        tmp.move_back(v, 0, n)
         width = width * 2
 
 # Views of `texts`, in byte order (StrView.cmp), borrowed from `texts`,
@@ -156,7 +188,7 @@ pub fn sorted_views(texts: @Vec<String>) -> Vec<StrView>
     views
 
 # Sort `v` in place, ascending by `compare(@&ctx, @a, @b)`, stably. The
-# comparator cannot fail. With no memory for the scratch Vec it falls back to
+# comparator cannot fail. With no memory for the scratch buffer it falls back to
 # insertion sort.
 pub fn sort_by<T, C>(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Ordering)
     let cmp = ts_total_cmp<C, T, TsNoFailure>(context, compare)
@@ -187,8 +219,8 @@ fn ts_sort<C, T, E>(v: @&Vec<T>, cmp: @TsCmp<C, T, E>) -> Result<(), E>
     let n: i64 = v.len()
     if n < 2
         return Ok(())
-    var scratch: Vec<T> = vec_zeroed<T>(n)
-    if scratch.len() < n
+    var scratch: TsScratch<T> = ts_scratch<T>(n)
+    if scratch.is_empty()
         return ts_binary_insertion<C, T, E>(v, cmp, 0, 1, n)
     var runs: TsRunStack = TsRunStack { count: 0 }
     let minrun: i64 = ts_min_run(n)
@@ -222,15 +254,11 @@ fn ts_count_run<C, T, E>(v: @&Vec<T>, cmp: @TsCmp<C, T, E>, lo: i64) -> Result<i
     let n: i64 = v.len()
     if lo + 1 >= n
         return Ok(1)
-    let first: T = v.get(lo)
-    let second: T = v.get(lo + 1)
-    let start_order: Ordering = cmp.of(@second, @first)?
+    let start_order: Ordering = cmp.of(@v[lo + 1], @v[lo])?
     if start_order.is_lt()
         var i: i64 = lo + 2
         while i < n
-            let prev: T = v.get(i - 1)
-            let cur: T = v.get(i)
-            let desc_order: Ordering = cmp.of(@cur, @prev)?
+            let desc_order: Ordering = cmp.of(@v[i], @v[i - 1])?
             if not desc_order.is_lt()
                 break
             i += 1
@@ -238,9 +266,7 @@ fn ts_count_run<C, T, E>(v: @&Vec<T>, cmp: @TsCmp<C, T, E>, lo: i64) -> Result<i
         return Ok(i - lo)
     var i: i64 = lo + 2
     while i < n
-        let prev: T = v.get(i - 1)
-        let cur: T = v.get(i)
-        let asc_order: Ordering = cmp.of(@cur, @prev)?
+        let asc_order: Ordering = cmp.of(@v[i], @v[i - 1])?
         if asc_order.is_lt()
             break
         i += 1
@@ -262,29 +288,23 @@ fn ts_binary_insertion<C, T, E>(
     hi: i64
 ) -> Result<(), E>
     for i in start..hi
-        let x: T = v.get(i)
         var left: i64 = lo
         var right: i64 = i
         while left < right
             let mid: i64 = left + (right - left) / 2
-            let y: T = v.get(mid)
-            let ins_order: Ordering = cmp.of(@x, @y)?
+            let ins_order: Ordering = cmp.of(@v[i], @v[mid])?
             if ins_order.is_lt()
                 right = mid
             else
                 left = mid + 1
-        var j: i64 = i
-        while j > left
-            v.set(j, v.get(j - 1))
-            j -= 1
-        v.set(left, x)
+        v.rotate_right(left, i + 1)
     Ok(())
 
 # Merge while a size invariant is broken, so runs on the stack stay within a
 # constant factor of each other length and the stack stays O(log n) deep.
 fn ts_merge_collapse<C, T, E>(
     v: @&Vec<T>,
-    scratch: @&Vec<T>,
+    scratch: @&TsScratch<T>,
     runs: @&TsRunStack,
     cmp: @TsCmp<C, T, E>
 ) -> Result<(), E>
@@ -303,7 +323,7 @@ fn ts_merge_collapse<C, T, E>(
 # Merge any runs left on the stack, smallest pair first, until one remains.
 fn ts_merge_force_collapse<C, T, E>(
     v: @&Vec<T>,
-    scratch: @&Vec<T>,
+    scratch: @&TsScratch<T>,
     runs: @&TsRunStack,
     cmp: @TsCmp<C, T, E>
 ) -> Result<(), E>
@@ -317,7 +337,7 @@ fn ts_merge_force_collapse<C, T, E>(
 # Merge runs[at] and runs[at + 1] into one, using `scratch` as the output.
 fn ts_merge_at<C, T, E>(
     v: @&Vec<T>,
-    scratch: @&Vec<T>,
+    scratch: @&TsScratch<T>,
     runs: @&TsRunStack,
     at: i64,
     cmp: @TsCmp<C, T, E>
@@ -337,12 +357,12 @@ fn ts_merge_at<C, T, E>(
     Ok(())
 
 # v's sorted runs [lo, mid) and [mid, hi) merged into scratch[0..hi-lo), then
-# copied back. Nothing in v is written until the merge is complete, so an Err
+# moved back. Nothing in v is written until the merge is complete, so an Err
 # from the comparator leaves v exactly as it was. On a tie the left run's
 # element goes first: what keeps the sort stable.
 fn ts_merge<C, T, E>(
     v: @&Vec<T>,
-    scratch: @&Vec<T>,
+    scratch: @&TsScratch<T>,
     lo: i64,
     mid: i64,
     hi: i64,
@@ -356,61 +376,55 @@ fn ts_merge<C, T, E>(
     while a < mid and b < hi
         if wins_a >= TS_MIN_GALLOP
             # Left keeps winning: every left element <= b's next goes now.
-            let y: T = v.get(b)
-            let block: i64 = ts_gallop_right<C, T, E>(@y, v, a, mid - a, cmp)?
+            let block: i64 = ts_gallop_right<C, T, E>(@v[b], v, a, mid - a, cmp)?
             for t in 0..block
-                scratch.set(out_i, v.get(a + t))
+                scratch.copy_in(out_i, v, a + t)
                 out_i += 1
             a += block
             wins_a = 0
             if a >= mid
                 break
-            scratch.set(out_i, v.get(b))
+            scratch.copy_in(out_i, v, b)
             out_i += 1
             b += 1
             wins_b = 1
         else if wins_b >= TS_MIN_GALLOP
             # Right keeps winning: every right element < a's next goes now.
-            let x: T = v.get(a)
-            let block: i64 = ts_gallop_left<C, T, E>(@x, v, b, hi - b, cmp)?
+            let block: i64 = ts_gallop_left<C, T, E>(@v[a], v, b, hi - b, cmp)?
             for t in 0..block
-                scratch.set(out_i, v.get(b + t))
+                scratch.copy_in(out_i, v, b + t)
                 out_i += 1
             b += block
             wins_b = 0
             if b >= hi
                 break
-            scratch.set(out_i, v.get(a))
+            scratch.copy_in(out_i, v, a)
             out_i += 1
             a += 1
             wins_a = 1
         else
-            let x: T = v.get(a)
-            let y: T = v.get(b)
-            let tie_order: Ordering = cmp.of(@y, @x)?
+            let tie_order: Ordering = cmp.of(@v[b], @v[a])?
             if not tie_order.is_lt()
-                scratch.set(out_i, x)
+                scratch.copy_in(out_i, v, a)
                 out_i += 1
                 a += 1
                 wins_a += 1
                 wins_b = 0
             else
-                scratch.set(out_i, y)
+                scratch.copy_in(out_i, v, b)
                 out_i += 1
                 b += 1
                 wins_b += 1
                 wins_a = 0
     while a < mid
-        scratch.set(out_i, v.get(a))
+        scratch.copy_in(out_i, v, a)
         out_i += 1
         a += 1
     while b < hi
-        scratch.set(out_i, v.get(b))
+        scratch.copy_in(out_i, v, b)
         out_i += 1
         b += 1
-    let len: i64 = hi - lo
-    for i in 0..len
-        v.set(lo + i, scratch.get(i))
+    scratch.move_back(v, lo, hi - lo)
     Ok(())
 
 # How many of v[base..base+n) are strictly less than `key`: a lower bound,
@@ -427,8 +441,7 @@ fn ts_gallop_left<C, T, E>(
     var lo: i64 = 0
     var hi: i64 = 1
     while hi < n
-        let x: T = v.get(base + hi - 1)
-        let probe_order: Ordering = cmp.of(@x, key)?
+        let probe_order: Ordering = cmp.of(@v[base + hi - 1], key)?
         if probe_order.is_lt()
             lo = hi
             hi = hi * 2
@@ -437,8 +450,7 @@ fn ts_gallop_left<C, T, E>(
     var top: i64 = if hi < n then hi else n
     while lo < top
         let mid: i64 = lo + (top - lo) / 2
-        let x: T = v.get(base + mid)
-        let cut_order: Ordering = cmp.of(@x, key)?
+        let cut_order: Ordering = cmp.of(@v[base + mid], key)?
         if cut_order.is_lt()
             lo = mid + 1
         else
@@ -459,8 +471,7 @@ fn ts_gallop_right<C, T, E>(
     var lo: i64 = 0
     var hi: i64 = 1
     while hi < n
-        let x: T = v.get(base + hi - 1)
-        let probe_order: Ordering = cmp.of(@x, key)?
+        let probe_order: Ordering = cmp.of(@v[base + hi - 1], key)?
         if probe_order.is_le()
             lo = hi
             hi = hi * 2
@@ -469,8 +480,7 @@ fn ts_gallop_right<C, T, E>(
     var top: i64 = if hi < n then hi else n
     while lo < top
         let mid: i64 = lo + (top - lo) / 2
-        let x: T = v.get(base + mid)
-        let cut_order: Ordering = cmp.of(@x, key)?
+        let cut_order: Ordering = cmp.of(@v[base + mid], key)?
         if cut_order.is_le()
             lo = mid + 1
         else
@@ -484,30 +494,29 @@ fn ts_gallop_right<C, T, E>(
 # Stable too: an element moves left only past ones it is strictly before.
 fn sort_by_insertion<T: Ord>(v: @&Vec<T>)
     for i in 1..v.len()
-        let x: T = v.get(i)
         var j = i
         while j > 0
-            let y: T = v.get(j - 1)
-            if not x.compare(@y).is_lt()
+            let x: @T = @v[i]
+            let order: Ordering = x.compare(@v[j - 1])
+            if not order.is_lt()
                 break
-            v.set(j, y)
             j -= 1
-        v.set(j, x)
+        v.rotate_right(j, i + 1)
 
 # v's sorted runs [lo, mid) and [mid, hi) merged into out[lo..hi). On a tie
 # the left run's element goes first: what keeps the sort stable.
-fn merge_bottom_up<T: Ord>(v: @Vec<T>, out: @&Vec<T>, lo: i64, mid: i64, hi: i64)
+fn merge_bottom_up<T: Ord>(v: @&Vec<T>, out: @&TsScratch<T>, lo: i64, mid: i64, hi: i64)
     var a = lo
     var b = mid
     for k in lo..hi
         var left = a < mid
         if left and b < hi
-            let x: T = v.get(a)
-            let y: T = v.get(b)
-            left = not y.compare(@x).is_lt()
+            let y: @T = @v[b]
+            let order: Ordering = y.compare(@v[a])
+            left = not order.is_lt()
         if left
-            out.set(k, v.get(a))
+            out.copy_in(k, v, a)
             a += 1
         else
-            out.set(k, v.get(b))
+            out.copy_in(k, v, b)
             b += 1
