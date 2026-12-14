@@ -9,7 +9,9 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
-import ritzlib.vm { vm_create, vcpu_create, vm_destroy, vm_map, vcpu_set_rip, vcpu_run }
+import ritzlib.vm {
+    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_set_rip, vcpu_run, vcpu_start, vcpu_wait,
+}
 
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
 import lib.hyring { OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
@@ -227,7 +229,53 @@ fn guest_code(window: Span<u8>) -> i32
         return code as i32
     -1
 
-fn resumed(window: Span<u8>, args: [StrView], vcpu: i64, vcpu1: i64) -> Result<i32, RunError>
+# How the guest's vCPUs run: each on a CPU of its own, started and waited
+# for (VcpuStart, VcpuWait), or, where the host has no runners (VMX), one
+# after the other on this process's CPU (VcpuRun).
+enum Drive
+    Runners
+    Here
+
+# The guest's VM and its two vCPUs, and how they run.
+struct Guest
+    vm: i64
+    vcpus: [2]i64
+    drive: Drive
+
+impl Guest
+    # Run vCPU `k` (0 or 1) until it halts.
+    fn run(self: @&Guest, k: i64) -> Result<(), RunError>
+        match self.drive
+            Drive.Here =>
+                match vcpu_run(self.vcpus[k])
+                    Ok(_) => Ok(())
+                    Err(e) => Err(RunError.Host("run", e))
+            Drive.Runners =>
+                match vcpu_start(self.vcpus[k])
+                    Ok(_) => pass
+                    Err(e) =>
+                        match e
+                            Errno.NoSys =>
+                                self.drive = Drive.Here
+                                return self.run(k)
+                            _ => return Err(RunError.Host("start", e))
+                self.halted(k)
+
+    # Wait for the halt of vCPU `k`, the only one started.
+    fn halted(self: @Guest, k: i64) -> Result<(), RunError>
+        match vcpu_wait(self.vm)
+            Ok(seen) =>
+                if seen != k
+                    return Err(RunError.Guest("the other vCPU halted"))
+                Ok(())
+            Err(e) => Err(RunError.Host("run", e))
+
+# Run vCPU 0 from the boot stub, then the guest until its exit word.
+fn booted(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
+    guest.run(0)?
+    resumed(window, args, guest)
+
+fn resumed(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
     var spins: i64 = 0
     var vcpu1_long: bool = false
     loop
@@ -254,28 +302,23 @@ fn resumed(window: Span<u8>, args: [StrView], vcpu: i64, vcpu1: i64) -> Result<i
                     Ok(_) => pass
                     Err(_) => return Err(RunError.Guest("vcpu stub"))
                 entry = VCPU_STUB_GPA
-            match vcpu_set_rip(vcpu1, entry)
+            match vcpu_set_rip(guest.vcpus[1], entry)
                 Ok(_) => pass
                 Err(e) =>
                     return Err(RunError.Host("rip", e))
-            match vcpu_run(vcpu1)
-                Ok(_) => vcpu1_long = true
-                Err(e) =>
-                    return Err(RunError.Host("run", e))
+            guest.run(1)?
+            vcpu1_long = true
             let coded_b: i32 = guest_code(window)
             if coded_b >= 0
                 return Ok(coded_b)
             put_u64_at(window, PARK_GPA, 0)
         service_ring(window)
         put_u64_at(window, CPU_GPA, 0)
-        match vcpu_set_rip(vcpu, resume)
+        match vcpu_set_rip(guest.vcpus[0], resume)
             Ok(_) => pass
             Err(e) =>
                 return Err(RunError.Host("rip", e))
-        match vcpu_run(vcpu)
-            Ok(_) => pass
-            Err(e) =>
-                return Err(RunError.Host("run", e))
+        guest.run(0)?
 
 # Run `elf_bytes` under lxk with `args` and the guest `setup`. `exe` is the
 # guest path the image came from. The value is the guest's exit code.
@@ -378,9 +421,8 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    let ran: Result<i32, RunError> = match vcpu_run(vcpu)
-        Ok(_) => resumed(mapped, args, vcpu, vcpu1)
-        Err(e) => Err(RunError.Host("run", e))
+    var guest = Guest { vm: vm, vcpus: [vcpu, vcpu1], drive: Drive.Runners }
+    let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
     net_close_all(@&g_net, @&g_link)
     ran
 

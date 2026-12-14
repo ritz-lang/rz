@@ -1,11 +1,11 @@
 # lxk: long mode, a Linux image, ring 3, and the file/memory calls.
 #
 # The stub enters at lxk_entry. A Linux `syscall` lands at syscall_entry
-# without leaving the guest; vmmcall is the hypercall. The save-area and
-# stack immediates in those two blocks are layout.SAVE_GPA, layout.FX_GPA
-# and layout.KSTACK_RSP - 8. brk and anonymous mmap stay in the guest page
-# tables. A file call is a hypercall on a host descriptor. A read the host
-# cannot answer yet is posted at RING_GPA; the task waits and the vCPU
+# without leaving the guest; vmmcall is the hypercall. Each vCPU's GS
+# base points at its own page (layout.PERCPU_GPA), and the entry stubs
+# keep their state at the %gs offsets layout.PC_* name. brk and anonymous
+# mmap stay in the guest page tables. A file call is a hypercall on a host
+# descriptor. A read the host cannot answer yet is posted at RING_GPA; the task waits and the vCPU
 # halts so the host can finish the read.
 
 import ritzlib.fmt.fill { Fill, fill_into }
@@ -39,7 +39,7 @@ import lib.layout {
     EPIPE, EINVAL, EISDIR, ELF_FILE_GPA, ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG,
     ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, EXIT_GPA, EXIT_MAGIC,
     F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA,
-    IDTR_GPA, KSTACK_RSP, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
+    IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE, LINUX_DUP,
     LINUX_DUP2, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL, LINUX_FLOCK, LINUX_FSYNC, LINUX_FDATASYNC,
     LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK, LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID, LINUX_GETEUID,
     LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
@@ -62,13 +62,16 @@ import lib.layout {
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
     NATIVE_FSYNC, NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
-    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PF_CR2_GPA, PF_ERR_GPA, PF_RIP_GPA, PT_GPA,
+    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    SAVE_GPA, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
+    SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
-    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, TSS_GPA,
-    I64_MAX, U32_MAX, U64_MAX, USER_HI, USER_LO, USER_RFLAGS, USER_SAVE, VCPU1_GPA, WNOHANG,
-    FX_FCW_RESET, FX_GPA, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS,
+    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ,
+    I64_MAX, U32_MAX, U64_MAX, USER_HI, USER_LO, USER_RFLAGS, VCPU1_GPA, WNOHANG,
+    FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
+    PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS, PC_USER_SAVE,
+    TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
+    MSR_KERNEL_GS_BASE,
 }
 import lib.linux {
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
@@ -117,7 +120,7 @@ import lib.proc {
 }
 import lib.ttyline { line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import lib.ident { write_group, write_passwd }
-import lib.stub { mail_read }
+import lib.stub { mail_read, write_tss_desc }
 
 extern var __bss_start: u8
 extern var __bss_end: u8
@@ -360,23 +363,19 @@ fn wrmsr(msr: u32, value: u64)
 fn hypercall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
     var result: i64 = nr
     asm x86_64 (inout result: rax, in a1: rdi, in a2: rsi, in a3: rdx, in a4: r10, clobber rcx, clobber r8, clobber r9, clobber r11):
-        movabs $0x100800, %r11
-        movq %rbx, (%r11)
-        movq %rbp, 8(%r11)
-        movq %r12, 16(%r11)
-        movq %r13, 24(%r11)
-        movq %r14, 32(%r11)
-        movq %r15, 40(%r11)
+        movq %rbx, %gs:0x80
+        movq %rbp, %gs:0x88
+        movq %r12, %gs:0x90
+        movq %r13, %gs:0x98
+        movq %r14, %gs:0xA0
+        movq %r15, %gs:0xA8
         vmmcall
-        movabs $0x100800, %r11
-        movq %rax, 48(%r11)
-        movq (%r11), %rbx
-        movq 8(%r11), %rbp
-        movq 16(%r11), %r12
-        movq 24(%r11), %r13
-        movq 32(%r11), %r14
-        movq 40(%r11), %r15
-        movq 48(%r11), %rax
+        movq %gs:0x80, %rbx
+        movq %gs:0x88, %rbp
+        movq %gs:0x90, %r12
+        movq %gs:0x98, %r13
+        movq %gs:0xA0, %r14
+        movq %gs:0xA8, %r15
     result
 
 fn load_u64(addr: u64) -> u64
@@ -2954,31 +2953,33 @@ fn fresh_regs() -> TaskRegs
 
 # Stage `regs`' x87/SSE image where the entry stubs restore it from.
 fn put_simd(regs: @TaskRegs)
+    let fx: u64 = cpu_page() + PC_FX
     for i in 0..FX_QWORDS
-        store_u64(FX_GPA + (i as u64) * 8, regs.simd[i])
+        store_u64(fx + (i as u64) * 8, regs.simd[i])
 
 fn capture()
     if not task_ok(g_cur)
         return
     var regs: TaskRegs = TaskRegs {}
-    regs.rax = load_u64(SAVE_GPA + SAVE_RAX)
-    regs.rcx = load_u64(SAVE_GPA + SAVE_RCX)
-    regs.r11 = load_u64(SAVE_GPA + SAVE_R11)
-    regs.rsp = load_u64(SAVE_GPA + SAVE_RSP)
-    regs.rdi = load_u64(SAVE_GPA + SAVE_RDI)
-    regs.rsi = load_u64(SAVE_GPA + SAVE_RSI)
-    regs.rdx = load_u64(SAVE_GPA + SAVE_RDX)
-    regs.r10 = load_u64(SAVE_GPA + SAVE_R10)
-    regs.r8 = load_u64(SAVE_GPA + SAVE_R8)
-    regs.r9 = load_u64(SAVE_GPA + SAVE_R9)
-    regs.rbx = load_u64(USER_SAVE)
-    regs.rbp = load_u64(USER_SAVE + 8)
-    regs.r12 = load_u64(USER_SAVE + 16)
-    regs.r13 = load_u64(USER_SAVE + 24)
-    regs.r14 = load_u64(USER_SAVE + 32)
-    regs.r15 = load_u64(USER_SAVE + 40)
+    regs.rax = load_u64(save_slot(SAVE_RAX))
+    regs.rcx = load_u64(save_slot(SAVE_RCX))
+    regs.r11 = load_u64(save_slot(SAVE_R11))
+    regs.rsp = load_u64(save_slot(SAVE_RSP))
+    regs.rdi = load_u64(save_slot(SAVE_RDI))
+    regs.rsi = load_u64(save_slot(SAVE_RSI))
+    regs.rdx = load_u64(save_slot(SAVE_RDX))
+    regs.r10 = load_u64(save_slot(SAVE_R10))
+    regs.r8 = load_u64(save_slot(SAVE_R8))
+    regs.r9 = load_u64(save_slot(SAVE_R9))
+    regs.rbx = load_u64(user_slot(0))
+    regs.rbp = load_u64(user_slot(8))
+    regs.r12 = load_u64(user_slot(16))
+    regs.r13 = load_u64(user_slot(24))
+    regs.r14 = load_u64(user_slot(32))
+    regs.r15 = load_u64(user_slot(40))
+    let fx: u64 = cpu_page() + PC_FX
     for i in 0..FX_QWORDS
-        regs.simd[i] = load_u64(FX_GPA + (i as u64) * 8)
+        regs.simd[i] = load_u64(fx + (i as u64) * 8)
     g_tasks[g_cur].regs = regs
 
 fn plant(slot: i64)
@@ -2988,22 +2989,22 @@ fn plant(slot: i64)
     var rcx: u64 = regs.rcx
     if g_tasks[slot].retry and rcx >= 2
         rcx = rcx - 2
-    store_u64(SAVE_GPA + SAVE_RAX, regs.rax)
-    store_u64(SAVE_GPA + SAVE_RCX, rcx)
-    store_u64(SAVE_GPA + SAVE_R11, regs.r11)
-    store_u64(SAVE_GPA + SAVE_RSP, regs.rsp)
-    store_u64(SAVE_GPA + SAVE_RDI, regs.rdi)
-    store_u64(SAVE_GPA + SAVE_RSI, regs.rsi)
-    store_u64(SAVE_GPA + SAVE_RDX, regs.rdx)
-    store_u64(SAVE_GPA + SAVE_R10, regs.r10)
-    store_u64(SAVE_GPA + SAVE_R8, regs.r8)
-    store_u64(SAVE_GPA + SAVE_R9, regs.r9)
-    store_u64(USER_SAVE, regs.rbx)
-    store_u64(USER_SAVE + 8, regs.rbp)
-    store_u64(USER_SAVE + 16, regs.r12)
-    store_u64(USER_SAVE + 24, regs.r13)
-    store_u64(USER_SAVE + 32, regs.r14)
-    store_u64(USER_SAVE + 40, regs.r15)
+    store_u64(save_slot(SAVE_RAX), regs.rax)
+    store_u64(save_slot(SAVE_RCX), rcx)
+    store_u64(save_slot(SAVE_R11), regs.r11)
+    store_u64(save_slot(SAVE_RSP), regs.rsp)
+    store_u64(save_slot(SAVE_RDI), regs.rdi)
+    store_u64(save_slot(SAVE_RSI), regs.rsi)
+    store_u64(save_slot(SAVE_RDX), regs.rdx)
+    store_u64(save_slot(SAVE_R10), regs.r10)
+    store_u64(save_slot(SAVE_R8), regs.r8)
+    store_u64(save_slot(SAVE_R9), regs.r9)
+    store_u64(user_slot(0), regs.rbx)
+    store_u64(user_slot(8), regs.rbp)
+    store_u64(user_slot(16), regs.r12)
+    store_u64(user_slot(24), regs.r13)
+    store_u64(user_slot(32), regs.r14)
+    store_u64(user_slot(40), regs.r15)
     put_simd(@regs)
     let cr3: u64 = g_tasks[slot].cr3
     if cr3 != 0
@@ -4299,22 +4300,22 @@ fn boot_task(elf_len: u64)
     note_span(STACK_LO, STACK_HI)
 
 pub fn pf_handle()
-    let err: u64 = load_u64(PF_ERR_GPA)
-    let cr2: u64 = load_u64(PF_CR2_GPA)
+    let err: u64 = load_u64(cpu_page() + PC_PF_ERR)
+    let cr2: u64 = load_u64(cpu_page() + PC_PF_CR2)
     let from_user: bool = (err & 4) != 0
     let write: bool = (err & 2) != 0
     if from_user and write and fix_fault(cr2)
         return
     log_dec('p', 'f', cr2)
-    log_dec('r', 'i', load_u64(PF_RIP_GPA))
+    log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
     let _dead: i64 = stop()
 
 pub fn gp_handle()
-    log_dec('g', 'p', load_u64(PF_RIP_GPA))
+    log_dec('g', 'p', load_u64(cpu_page() + PC_PF_RIP))
     let _dead: i64 = stop()
 
 pub fn ud_handle()
-    log_dec('u', 'd', load_u64(PF_RIP_GPA))
+    log_dec('u', 'd', load_u64(cpu_page() + PC_PF_RIP))
     let _dead: i64 = stop()
 
 fn write_gate(vector: i64, handler: u64)
@@ -4338,21 +4339,46 @@ fn install_idt()
     if pf == 0 or gp == 0 or ud == 0
         return
     zero_page(IDT_GPA)
-    zero_page(TSS_GPA)
     write_gate(14, pf_entry as u64)
     write_gate(13, gp_entry as u64)
     write_gate(6, ud_entry as u64)
-    store_u64(TSS_GPA + 4, KSTACK_RSP)
-    put_byte(TSS_GPA + 102, 104 as u8)
-    put_byte(TSS_GPA + 103, 0)
     put_byte(IDTR_GPA, 0xFF as u8)
     put_byte(IDTR_GPA + 1, 0x0F as u8)
     store_u64(IDTR_GPA + 2, IDT_GPA)
-    asm x86_64:
-        movabs $0x103100, %rax
-        lidt (%rax)
-        movw $0x38, %ax
-        ltr %ax
+
+# Fill every vCPU's page: its own address, the top of its kernel stack, and
+# a task state whose ring-0 stack is that stack.
+fn init_percpu()
+    for cpu in 0..LXK_CPUS
+        let page: u64 = match percpu_page(cpu)
+            Some(p) => p
+            None => unreachable("every vCPU below LXK_CPUS has a page")
+        let top: u64 = match kstack_top(cpu)
+            Some(t) => t
+            None => unreachable("every vCPU below LXK_CPUS has a stack")
+        zero_page(page)
+        store_u64(page + PC_SELF, page)
+        store_u64(page + PC_KSTACK, top)
+        store_u64(page + PC_TSS + TSS_RSP0, top + 8)
+        put_byte(page + PC_TSS + TSS_IOMAP, TSS_BYTES as u8)
+
+# This vCPU's page, from the address its GS base points at. Kernel code
+# only: every way into ring 0 (syscall_entry and the fault stubs by
+# swapgs, lxk_vcpu_entry and arm_cpu by wrmsr) leaves GS base on the
+# vCPU's own page, and a ring-3 GS never reaches here.
+fn cpu_page() -> u64
+    var page: u64 = 0
+    asm x86_64 (out page: rax):
+        movq %gs:0x78, %rax
+    page
+
+# Where the trampoline keeps the user's register at SAVE_* offset `off`.
+fn save_slot(off: u64) -> u64
+    cpu_page() + PC_SAVE + off
+
+# Where the trampoline keeps the user's callee-saved register at byte `off`.
+fn user_slot(off: u64) -> u64
+    cpu_page() + PC_USER_SAVE + off
 
 # The futex word is per address space. The low 48 bits are the user
 # address; the vm index keeps a forked process from waking another.
@@ -4976,12 +5002,20 @@ fn publish_resume()
     if entry != 0
         store_u64(RESUME_GPA, entry)
 
-# Point this vCPU at the IDT, the TSS and the syscall MSRs. The boot vCPU
-# loads them once; a resumed vCPU has its own copies of those registers.
-# The single TSS descriptor stays marked busy after the first ltr, and the
-# other vCPU is halted, so the type byte is cleared before this one loads it.
+# Point this vCPU (g_cpu) at its page, the IDT, its task state and the
+# syscall MSRs. Every vCPU loads its own task state through the one GDT
+# descriptor, which is rewritten to it, not busy, just before its ltr.
 fn arm_cpu()
-    put_byte(GDT_GPA + 61, 0x89)
+    let page: u64 = match percpu_page(g_cpu)
+        Some(p) => p
+        None =>
+            stop()
+            return
+    wrmsr(MSR_GS_BASE, page)
+    wrmsr(MSR_KERNEL_GS_BASE, 0)
+    match write_tss_desc(span_at(GDT_GPA, GDT_LEN), TSS_SEL as i64, page + PC_TSS)
+        Ok(_) => pass
+        Err(_) => unreachable("the task descriptor lies inside the GDT")
     asm x86_64:
         movabs $0x103100, %rax
         lidt (%rax)
@@ -6957,13 +6991,13 @@ pub fn lxk_on_syscall() -> i64
     g_sleep_end = SleepEnd.Done
     g_handed = false
     capture()
-    let nr: u64 = load_u64(SAVE_GPA + SAVE_NR)
-    let a1: u64 = load_u64(SAVE_GPA + SAVE_RDI)
-    let a2: u64 = load_u64(SAVE_GPA + SAVE_RSI)
-    let a3: u64 = load_u64(SAVE_GPA + SAVE_RDX)
-    let a4: u64 = load_u64(SAVE_GPA + SAVE_R10)
-    let a5: u64 = load_u64(SAVE_GPA + SAVE_R8)
-    let a6: u64 = load_u64(SAVE_GPA + SAVE_R9)
+    let nr: u64 = load_u64(save_slot(SAVE_NR))
+    let a1: u64 = load_u64(save_slot(SAVE_RDI))
+    let a2: u64 = load_u64(save_slot(SAVE_RSI))
+    let a3: u64 = load_u64(save_slot(SAVE_RDX))
+    let a4: u64 = load_u64(save_slot(SAVE_R10))
+    let a5: u64 = load_u64(save_slot(SAVE_R8))
+    let a6: u64 = load_u64(save_slot(SAVE_R9))
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
     finish(result)
     0
@@ -7289,10 +7323,9 @@ pub fn lxk_main() -> i64
     g_handler = lxk_on_syscall as u64
     if g_handler == 0
         return stop()
-    wrmsr(MSR_STAR, STAR)
-    wrmsr(MSR_LSTAR, syscall_entry as u64)
-    wrmsr(MSR_SFMASK, SFMASK)
+    init_percpu()
     install_idt()
+    arm_cpu()
     publish_resume()
     boot_guest()
 
@@ -7306,14 +7339,16 @@ pub fn enter_user(rip: u64, user_stack: u64)
         pushq $0x2
         pushq $0x33
         pushq %rax
-        movabs $0x100A00, %rax
-        fxrstor64 (%rax)
+        movq %gs:0x78, %rax
+        fxrstor64 0x200(%rax)
+        swapgs
         iretq
     while true
         asm x86_64:
             hlt
 
-# The call is entered with the stack 16-byte aligned: KSTACK_RSP is 8 mod 16.
+# The boot vCPU (0) starts on its stack, layout.kstack_top(0), which is
+# 16-byte aligned before the call. lxk_main gives it its GS base.
 [[naked]]
 pub fn lxk_entry()
     asm x86_64:
@@ -7328,66 +7363,47 @@ pub fn lxk_entry()
 [[naked]]
 pub fn syscall_entry()
     asm x86_64:
-        movabs %rax, 0x100600
-        movabs %rax, 0x100650
-        movq %rcx, %rax
-        movabs %rax, 0x100608
-        movq %r11, %rax
-        movabs %rax, 0x100610
-        movq %rsp, %rax
-        movabs %rax, 0x100618
-        movq %rdi, %rax
-        movabs %rax, 0x100620
-        movq %rsi, %rax
-        movabs %rax, 0x100628
-        movq %rdx, %rax
-        movabs %rax, 0x100630
-        movq %r10, %rax
-        movabs %rax, 0x100638
-        movq %r8, %rax
-        movabs %rax, 0x100640
-        movq %r9, %rax
-        movabs %rax, 0x100648
-        movabs $0x100840, %rax
-        movq %rbx, (%rax)
-        movq %rbp, 8(%rax)
-        movq %r12, 16(%rax)
-        movq %r13, 24(%rax)
-        movq %r14, 32(%rax)
-        movq %r15, 40(%rax)
-        movabs $0x100A00, %rax
-        fxsave64 (%rax)
-        movabs $0x3FFFF0, %rsp
+        swapgs
+        movq %rax, %gs:0x00
+        movq %rax, %gs:0x50
+        movq %rcx, %gs:0x08
+        movq %r11, %gs:0x10
+        movq %rsp, %gs:0x18
+        movq %rdi, %gs:0x20
+        movq %rsi, %gs:0x28
+        movq %rdx, %gs:0x30
+        movq %r10, %gs:0x38
+        movq %r8, %gs:0x40
+        movq %r9, %gs:0x48
+        movq %rbx, %gs:0xC0
+        movq %rbp, %gs:0xC8
+        movq %r12, %gs:0xD0
+        movq %r13, %gs:0xD8
+        movq %r14, %gs:0xE0
+        movq %r15, %gs:0xE8
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
+        movq %gs:0xF8, %rsp
         call lxk_on_syscall
-        movabs $0x100A00, %r11
-        fxrstor64 (%r11)
-        movabs $0x100840, %r11
-        movq (%r11), %rbx
-        movq 8(%r11), %rbp
-        movq 16(%r11), %r12
-        movq 24(%r11), %r13
-        movq 32(%r11), %r14
-        movq 40(%r11), %r15
-        movabs $0x100650, %r11
-        movq (%r11), %rax
-        movabs $0x100620, %r11
-        movq (%r11), %rdi
-        movabs $0x100628, %r11
-        movq (%r11), %rsi
-        movabs $0x100630, %r11
-        movq (%r11), %rdx
-        movabs $0x100638, %r11
-        movq (%r11), %r10
-        movabs $0x100640, %r11
-        movq (%r11), %r8
-        movabs $0x100648, %r11
-        movq (%r11), %r9
-        movabs $0x100618, %r11
-        movq (%r11), %rsp
-        movabs $0x100608, %r11
-        movq (%r11), %rcx
-        movabs $0x100610, %r11
-        movq (%r11), %r11
+        movq %gs:0x78, %r11
+        fxrstor64 0x200(%r11)
+        movq %gs:0xC0, %rbx
+        movq %gs:0xC8, %rbp
+        movq %gs:0xD0, %r12
+        movq %gs:0xD8, %r13
+        movq %gs:0xE0, %r14
+        movq %gs:0xE8, %r15
+        movq %gs:0x50, %rax
+        movq %gs:0x20, %rdi
+        movq %gs:0x28, %rsi
+        movq %gs:0x30, %rdx
+        movq %gs:0x38, %r10
+        movq %gs:0x40, %r8
+        movq %gs:0x48, %r9
+        movq %gs:0x18, %rsp
+        movq %gs:0x08, %rcx
+        movq %gs:0x10, %r11
+        swapgs
         sysretq
 
 # A user write fault. The error code is still on the stack; nine pushes
@@ -7396,6 +7412,10 @@ pub fn syscall_entry()
 pub fn pf_entry()
     asm x86_64:
         cld
+        testb $3, 16(%rsp)
+        jz 1f
+        swapgs
+        1:
         pushq %rax
         pushq %rcx
         pushq %rdx
@@ -7406,19 +7426,16 @@ pub fn pf_entry()
         pushq %r10
         pushq %r11
         movq 72(%rsp), %rax
-        movabs $0x100690, %rdx
-        movq %rax, (%rdx)
+        movq %rax, %gs:0x60
         movq %cr2, %rax
-        movabs $0x100698, %rdx
-        movq %rax, (%rdx)
+        movq %rax, %gs:0x68
         movq 80(%rsp), %rax
-        movabs $0x1006A0, %rdx
-        movq %rax, (%rdx)
-        movabs $0x100A00, %rax
-        fxsave64 (%rax)
+        movq %rax, %gs:0x70
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
         call pf_handle
-        movabs $0x100A00, %rax
-        fxrstor64 (%rax)
+        movq %gs:0x78, %rax
+        fxrstor64 0x200(%rax)
         popq %r11
         popq %r10
         popq %r9
@@ -7428,6 +7445,10 @@ pub fn pf_entry()
         popq %rdx
         popq %rcx
         popq %rax
+        testb $3, 16(%rsp)
+        jz 2f
+        swapgs
+        2:
         addq $8, %rsp
         iretq
 
@@ -7437,6 +7458,10 @@ pub fn pf_entry()
 pub fn gp_entry()
     asm x86_64:
         cld
+        testb $3, 16(%rsp)
+        jz 2f
+        swapgs
+        2:
         pushq %rax
         pushq %rcx
         pushq %rdx
@@ -7447,8 +7472,7 @@ pub fn gp_entry()
         pushq %r10
         pushq %r11
         movq 80(%rsp), %rax
-        movabs $0x1006A0, %rdx
-        movq %rax, (%rdx)
+        movq %rax, %gs:0x70
         call gp_handle
         1:
         hlt
@@ -7459,6 +7483,10 @@ pub fn gp_entry()
 pub fn ud_entry()
     asm x86_64:
         cld
+        testb $3, 8(%rsp)
+        jz 2f
+        swapgs
+        2:
         pushq $0
         pushq %rax
         pushq %rcx
@@ -7470,50 +7498,50 @@ pub fn ud_entry()
         pushq %r10
         pushq %r11
         movq 80(%rsp), %rax
-        movabs $0x1006A0, %rdx
-        movq %rax, (%rdx)
+        movq %rax, %gs:0x70
         call ud_handle
         1:
         hlt
         jmp 1b
 
 # A parked vCPU starts here. The host sets the instruction pointer to this
-# entry, which reloads the kernel stack, applies finished reads, and
-# sysrets into whichever task schedule planted.
+# entry, which points GS base at the page of the vCPU the host names at
+# CPU_GPA (masked to LXK_CPUS - 1), takes that page's kernel stack, applies
+# finished reads, and sysrets into whichever task schedule planted.
 [[naked]]
 pub fn lxk_vcpu_entry()
     asm x86_64:
         mov $0x18, %eax
         mov %ax, %ss
-        movabs $0x3FFFF0, %rsp
+        movabs $0x103200, %rax
+        movq (%rax), %rax
+        andq $3, %rax
+        shlq $12, %rax
+        movabs $0x104000, %rdx
+        addq %rdx, %rax
+        movq %rax, %rdx
+        shrq $32, %rdx
+        movl $0xC0000101, %ecx
+        wrmsr
+        movq %gs:0xF8, %rsp
         call lxk_on_resume
-        movabs $0x100A00, %r11
-        fxrstor64 (%r11)
-        movabs $0x100840, %r11
-        movq (%r11), %rbx
-        movq 8(%r11), %rbp
-        movq 16(%r11), %r12
-        movq 24(%r11), %r13
-        movq 32(%r11), %r14
-        movq 40(%r11), %r15
-        movabs $0x100650, %r11
-        movq (%r11), %rax
-        movabs $0x100620, %r11
-        movq (%r11), %rdi
-        movabs $0x100628, %r11
-        movq (%r11), %rsi
-        movabs $0x100630, %r11
-        movq (%r11), %rdx
-        movabs $0x100638, %r11
-        movq (%r11), %r10
-        movabs $0x100640, %r11
-        movq (%r11), %r8
-        movabs $0x100648, %r11
-        movq (%r11), %r9
-        movabs $0x100618, %r11
-        movq (%r11), %rsp
-        movabs $0x100608, %r11
-        movq (%r11), %rcx
-        movabs $0x100610, %r11
-        movq (%r11), %r11
+        movq %gs:0x78, %r11
+        fxrstor64 0x200(%r11)
+        movq %gs:0xC0, %rbx
+        movq %gs:0xC8, %rbp
+        movq %gs:0xD0, %r12
+        movq %gs:0xD8, %r13
+        movq %gs:0xE0, %r14
+        movq %gs:0xE8, %r15
+        movq %gs:0x50, %rax
+        movq %gs:0x20, %rdi
+        movq %gs:0x28, %rsi
+        movq %gs:0x30, %rdx
+        movq %gs:0x38, %r10
+        movq %gs:0x40, %r8
+        movq %gs:0x48, %r9
+        movq %gs:0x18, %rsp
+        movq %gs:0x08, %rcx
+        movq %gs:0x10, %r11
+        swapgs
         sysretq

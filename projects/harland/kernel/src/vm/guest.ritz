@@ -33,8 +33,8 @@ pub const GUEST_IDT_AT: i64 = 0x100
 pub const GUEST_GDT_AT: i64 = 0x220
 pub const GUEST_STACK_AT: u64 = 0xF00
 
-# 33 interrupt gates, the last of them the timer vector.
-pub const GUEST_IDT_LIMIT: u16 = 263
+# 35 interrupt gates: the timer vector, then the ping guest's two.
+pub const GUEST_IDT_LIMIT: u16 = 279
 
 # Null, code, data.
 pub const GUEST_GDT_LIMIT: u16 = 23
@@ -213,6 +213,73 @@ pub fn guest_write_timer_page(page: [u8], gpa: u64, op: u8, rounds: u8, cycles: 
     put_tables(page, gpa)
     tail and at == TIMER_DONE_AT + 6 and irq == GUEST_IRQ_AT + 11
 
+# The spin guest's words: a beat it bumps each lap, the stop the host
+# sets, then the six registers it held through the spin, stored once
+# stopped (ebx, ecx, edx, esi, edi, ebp).
+pub const GUEST_BEAT_AT: i64 = GUEST_TEXT_AT
+pub const GUEST_STOP_AT: i64 = GUEST_TEXT_AT + 4
+pub const GUEST_HELD_AT: i64 = GUEST_TEXT_AT + 8
+pub const GUEST_HELD_COUNT: i64 = 6
+
+# What the spin guest loads into each held register, in that order.
+pub const GUEST_HELD: [6]u32 = [
+    0x5EED0B00, 0x5EED0C00, 0x5EED0D00, 0x5EED0500, 0x5EED0700, 0x5EED0B90,
+]
+
+const REG_EBX: u8 = 3
+const REG_ECX: u8 = 1
+const REG_EBP: u8 = 5
+const HELD_REGS: [6]u8 = [REG_EBX, REG_ECX, REG_EDX, REG_ESI, REG_EDI, REG_EBP]
+
+const OP_STI: u8 = 0xFB
+const OP_JE8: u8 = 0x74
+# mov [abs32], r32: 89, then ModRM mod 00 r/m 101 with the register in reg.
+const OP_STORE: u8 = 0x89
+const MODRM_ABS32: u8 = 0x05
+# The six moves (30) and the sti, then the loop: the inc (6), the compare
+# (7) and the jump (2). The six stores (36) and the halt follow it.
+const SPIN_LOOP_AT: i64 = 31
+const SPIN_DONE_AT: i64 = 46
+const SPIN_END_AT: i64 = 83
+
+# mov [abs32], r32. Returns the next offset.
+fn put_store(page: [u8], at: i64, reg: u8, addr: u32) -> i64
+    put(page, at, OP_STORE)
+    put(page, at + 1, MODRM_ABS32 | (reg << 3))
+    put_u32(page, at + 2, addr)
+    at + 6
+
+# The page the interrupt test runs: load GUEST_HELD into six registers,
+# sti, then bump the beat until the stop word is set, store the registers
+# and halt with no timer armed. Its IDT has only the timer's gate, so any
+# vector delivered into the guest ends it in a shutdown, and a register
+# the host did not give back shows in the stored words. False when `page`
+# is short or `gpa` cannot hold it.
+pub fn guest_write_spin_page(page: [u8], gpa: u64) -> bool
+    if page.len < PAGE or not fits(gpa)
+        return false
+    page.zero()
+    var at: i64 = 0
+    for r in 0..GUEST_HELD_COUNT
+        at = put_mov(page, at, HELD_REGS[r], GUEST_HELD[r])
+    put(page, at, OP_STI)
+    let loop_at: i64 = at + 1
+    put(page, loop_at, OP_INC_MEM[0])
+    put(page, loop_at + 1, OP_INC_MEM[1])
+    put_u32(page, loop_at + 2, (gpa + (GUEST_BEAT_AT as u64)) as u32)
+    let cmp: i64 = loop_at + 6
+    put(page, cmp, OP_CMP_MEM_IMM8[0])
+    put(page, cmp + 1, OP_CMP_MEM_IMM8[1])
+    put_u32(page, cmp + 2, (gpa + (GUEST_STOP_AT as u64)) as u32)
+    put(page, cmp + 6, 0)
+    let done: i64 = put_jump(page, cmp + 7, OP_JE8, loop_at)
+    at = done
+    for h in 0..GUEST_HELD_COUNT
+        at = put_store(page, at, HELD_REGS[h], (gpa + ((GUEST_HELD_AT + h * 4) as u64)) as u32)
+    at = put_hlt(page, at)
+    put_tables(page, gpa)
+    loop_at == SPIN_LOOP_AT and done == SPIN_DONE_AT and at == SPIN_END_AT
+
 # Fill `page` with the guest. False when `page` is short of one page or
 # `gpa` is not a page address that can hold it. `gpa` is the guest
 # physical address the page is mapped at; the code's immediates use it.
@@ -233,3 +300,101 @@ pub fn guest_write_hyper_page(page: [u8], gpa: u64, op: u8) -> bool
 # The same image with VMCALL in place of VMMCALL. The halt does not move.
 pub fn guest_write_vmcall_page(page: [u8], gpa: u64) -> bool
     write_guest(page, gpa, HYPER_VMCALL)
+
+# VmIpi and VmIdle. Match Syscall.VmIpi and Syscall.VmIdle.
+pub const GUEST_SYS_IPI: u32 = 0xC0B
+pub const GUEST_SYS_IDLE: u32 = 0xC0C
+
+# The ping guest: vCPU k enters at GUEST_PING_ENTRY[k] and is woken by
+# vector GUEST_PING_VECTOR[k]. Its count is a u32 at GUEST_PING_COUNT_AT;
+# each vCPU writes GUEST_PING_TEXT before it halts.
+pub const GUEST_PING_ENTRY: [2]i64 = [0x300, 0x380]
+pub const GUEST_PING_VECTOR: [2]u32 = [33, 34]
+pub const GUEST_PING_COUNT_AT: i64 = GUEST_TEXT_AT
+pub const GUEST_PING_TEXT_AT: i64 = 0xA0
+pub const GUEST_PING_TEXT_LEN: u64 = 8
+const GUEST_PING_TEXT: [8]u8 = [0x76, 0x6d, 0x2d, 0x70, 0x69, 0x6e, 0x67, 0x0a]
+# Above this the count's limit is no imm32 the compare holds as positive.
+pub const GUEST_PING_ROUNDS_MAX: u32 = 1000000
+
+const OP_CMP_EAX_IMM32: u8 = 0x3D
+const OP_AND_EAX_IMM8: [2]u8 = [0x83, 0xE0]
+const OP_CMP_EAX_IMM8: [2]u8 = [0x83, 0xF8]
+const OP_JNE8: u8 = 0x75
+# One program: the turn (46 bytes), the idle (10), the done tail (29) and
+# the wake handler (5).
+const PING_IDLE_AT: i64 = 46
+const PING_DONE_AT: i64 = 56
+const PING_LEN: i64 = 90
+
+# vCPU `k`'s program at page offset `at`: while the count is below `limit`,
+# bump it on its own turns (the count's low bit is k) and VmIpi its
+# sibling, else VmIdle; at `limit`, Write the ping text, load the count
+# into eax and halt. Its
+# wake vector's handler drops the interrupt frame and goes back to the top,
+# so it needs no iret. True when its jumps land where they were planned and
+# it is PING_LEN long.
+fn put_ping(page: [u8], gpa: u64, op: u8, at: i64, k: u32, limit: u32) -> bool
+    let count: u32 = (gpa + (GUEST_PING_COUNT_AT as u64)) as u32
+    let sibling: u32 = 1 - k
+    put(page, at, OP_LOAD_EAX)
+    put_u32(page, at + 1, count)
+    put(page, at + 5, OP_CMP_EAX_IMM32)
+    put_u32(page, at + 6, limit)
+    let done: i64 = at + PING_DONE_AT
+    var p: i64 = put_jump(page, at + 10, OP_JAE8, done)
+    put(page, p, OP_AND_EAX_IMM8[0])
+    put(page, p + 1, OP_AND_EAX_IMM8[1])
+    put(page, p + 2, 1)
+    put(page, p + 3, OP_CMP_EAX_IMM8[0])
+    put(page, p + 4, OP_CMP_EAX_IMM8[1])
+    put(page, p + 5, k as u8)
+    let idle: i64 = at + PING_IDLE_AT
+    p = put_jump(page, p + 6, OP_JNE8, idle)
+    put(page, p, OP_INC_MEM[0])
+    put(page, p + 1, OP_INC_MEM[1])
+    put_u32(page, p + 2, count)
+    p = put_mov(page, p + 6, REG_EAX, GUEST_SYS_IPI)
+    p = put_mov(page, p, REG_EDI, sibling)
+    p = put_mov(page, p, REG_ESI, GUEST_PING_VECTOR[sibling as i64])
+    p = put_hyper(page, p, op)
+    p = put_jump(page, p, OP_JMP8, at)
+    let idle_ok: bool = p == idle
+    p = put_mov(page, p, REG_EAX, GUEST_SYS_IDLE)
+    p = put_hyper(page, p, op)
+    p = put_jump(page, p, OP_JMP8, at)
+    let done_ok: bool = p == done
+    p = put_mov(page, p, REG_EAX, GUEST_SYS_WRITE)
+    p = put_mov(page, p, REG_EDI, 1)
+    p = put_mov(page, p, REG_ESI, (gpa + (GUEST_PING_TEXT_AT as u64)) as u32)
+    p = put_mov(page, p, REG_EDX, GUEST_PING_TEXT_LEN as u32)
+    p = put_hyper(page, p, op)
+    put(page, p, OP_LOAD_EAX)
+    put_u32(page, p + 1, count)
+    p = put_hlt(page, p + 5)
+    let handler: i64 = p
+    put(page, p, OP_ADD_ESP_IMM8[0])
+    put(page, p + 1, OP_ADD_ESP_IMM8[1])
+    put(page, p + 2, IRQ_FRAME)
+    p = put_jump(page, p + 3, OP_JMP8, at)
+    let gate: i64 = GUEST_IDT_AT + (GUEST_PING_VECTOR[k as i64] as i64) * 8
+    put_gate(page, gate, (gpa + (handler as u64)) as u32)
+    idle_ok and done_ok and p == at + PING_LEN
+
+# The page the runner boot test runs on two sibling vCPUs: they take
+# turns bumping one count, each waking the other with VmIpi and sleeping in
+# VmIdle between its turns, `rounds` turns each, then Write the ping text
+# (a call only their owner serves) and halt with the count (2 * rounds) in
+# eax. False when `page` is short, `gpa` cannot hold it, or
+# `rounds` is 0 or over GUEST_PING_ROUNDS_MAX.
+pub fn guest_write_ping_page(page: [u8], gpa: u64, op: u8, rounds: u32) -> bool
+    if page.len < PAGE or not fits(gpa) or rounds == 0 or rounds > GUEST_PING_ROUNDS_MAX
+        return false
+    page.zero()
+    let limit: u32 = rounds * 2
+    let first: bool = put_ping(page, gpa, op, GUEST_PING_ENTRY[0], 0, limit)
+    let second: bool = put_ping(page, gpa, op, GUEST_PING_ENTRY[1], 1, limit)
+    for b in 0..GUEST_PING_TEXT.len
+        put(page, GUEST_PING_TEXT_AT + b, GUEST_PING_TEXT[b])
+    put_tables(page, gpa)
+    first and second

@@ -813,9 +813,12 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | VmMap | CAP_VM | WRITE |
 | VmDestroy | CAP_VM | DELETE |
 | VcpuRun | CAP_VCPU | EXECUTE |
+| VcpuStart | CAP_VCPU | EXECUTE |
+| VcpuWait | CAP_VM | CREATE |
 | VcpuRegs | CAP_VCPU | READ |
 | VcpuInject | CAP_VCPU | SEND |
 | VmTimer | the running vCPU, and only during its hypercall | (the handler rejects any other caller) |
+| VmIpi, VmIdle | a guest's vCPU, served on its own CPU | (a process gets Inval) |
 
 Console fds 0-2 stay ungated: a process denied the filesystem must still be
 able to report why.
@@ -979,8 +982,8 @@ A binary with no `.note.harland` note is not ABI version 1.
   syscall. Groups: File 1, Process 2, Ipc 3, Cap 4, Time 5, Tty 6,
   Display 7, Driver 8, Net 9, Shm 10, System 11, Vm 12, Debug 15.
   Groups 13 and 14 are empty. The 97 variants of the A1 inventory and
-  the eight Vm calls are the table in POSIX_PERSONALITY.md §5.1. Vm is
-  `0xC01`..`0xC08`. Dispatch stores `group * 32 + index` in a 512-entry
+  the twelve Vm calls are the table in POSIX_PERSONALITY.md §5.1. Vm is
+  `0xC01`..`0xC0C`. Dispatch stores `group * 32 + index` in a 512-entry
   table, so those values have slots. A number the table cannot hold, or
   a slot with no handler, is `Errno.NoSys`. ritzlib returns
   `Result<T, Errno>` one layer up.

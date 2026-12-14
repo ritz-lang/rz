@@ -322,8 +322,12 @@ if [ ! -f "$LOG" ]; then
 fi
 
 python3 - "$LOG" <<'PY'
+import re
 import sys
 log = open(sys.argv[1], "rb").read()
+# lx's terminal marks (ESC ] 5465;linux BEL, and ;native) carry no newline,
+# so the next line on the serial starts with one: they are not text.
+log = re.sub(rb"\x1b\][^\x07\n]*\x07", b"", log)
 fail = False
 for bad in (b"KERNEL PANIC", b"EXCEPTION", b"[vm] exit"):
     if bad in log:

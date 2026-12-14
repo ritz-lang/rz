@@ -1,8 +1,10 @@
 # Guest physical layout of the Linux personality.
 #
-# One host mapping covers the window. The stub, the syscall trampoline and
-# the hypercall path load the save area, the kernel stack and the register
-# spill by immediate, so those addresses are part of the machine code.
+# One host mapping covers the window. Each vCPU's entry stubs keep their
+# state in that vCPU's page (PERCPU_GPA), which its GS base points at, so
+# the offsets in that page are part of the machine code.
+
+import ritzlib.option { Option }
 
 pub const U64_MAX: u64 = 18446744073709551615
 pub const U32_MAX: u64 = 0xFFFFFFFF
@@ -26,8 +28,8 @@ pub const GDT_LEN: i64 = 72
 pub const GDTR_GPA: u64 = 0x100500
 pub const GDTR_LIMIT: u16 = 71
 
-# Ten qwords the trampoline spills: nr, rcx, r11, rsp, rdi, rsi, rdx, r10, r8, r9.
-pub const SAVE_GPA: u64 = 0x100600
+# The qwords the trampoline spills, at PC_SAVE: nr, rcx, r11, rsp, rdi,
+# rsi, rdx, r10, r8, r9 and rax.
 pub const SAVE_NR: u64 = 0
 pub const SAVE_RCX: u64 = 8
 pub const SAVE_R11: u64 = 16
@@ -43,39 +45,31 @@ pub const SAVE_RAX: u64 = 80
 pub const MAIL_GPA: u64 = 0x100700
 pub const MAIL_LEN: i64 = 32
 
-# rbx, rbp, r12, r13, r14, r15, then the hypercall result. A vmexit keeps
-# only rax, rdi, rsi, rdx and r10, so the rest are spilled around vmmcall.
-# The user's own callee-saved registers sit just after that spill.
-pub const CALLEE_GPA: u64 = 0x100800
-pub const USER_SAVE: u64 = 0x100840
 pub const LOG_GPA: u64 = 0x100900
 pub const LOG_BYTES: u64 = 64
-# The running task's x87/SSE state, as fxsave64 lays it out. Every entry
-# stub saves the user's state here and restores it before going back, so
-# kernel code may use SSE; a task switch moves it with the registers.
-pub const FX_GPA: u64 = 0x100A00
+# The running task's x87/SSE state, as fxsave64 lays it out, at PC_FX.
+# Every entry stub saves the user's state there and restores it before
+# going back, so kernel code may use SSE; a task switch moves it with the
+# registers.
 pub const FX_BYTES: u64 = 512
 pub const FX_QWORDS: i64 = 64
 pub const FX_MXCSR_OFF: u64 = 24
 # What a new program starts with: the x87 control word and MXCSR at reset.
 pub const FX_FCW_RESET: u64 = 0x37F
 pub const FX_MXCSR_RESET: u64 = 0x1F80
-# The page-fault stub records the error code and CR2 between the exit
-# word and the mail slot.
-pub const PF_ERR_GPA: u64 = 0x100690
-pub const PF_CR2_GPA: u64 = 0x100698
-pub const PF_RIP_GPA: u64 = 0x1006A0
 
 # The boot tables: the first image, and the supervisor map every address
 # space shares.
 pub const PT_GPA: u64 = 0x110000
 pub const PT_PAGES: i64 = 240
 
-# Interrupt descriptor table, the task-state segment, and the IDTR.
+# The interrupt descriptor table and the IDTR. Each vCPU's task-state
+# segment is in its own page, at PC_TSS.
 pub const IDT_GPA: u64 = 0x102000
 pub const IDT_BYTES: u64 = 4096
-pub const TSS_GPA: u64 = 0x103000
 pub const TSS_BYTES: u64 = 104
+pub const TSS_RSP0: u64 = 4                # the ring-0 stack a user fault switches to
+pub const TSS_IOMAP: u64 = 102           # the I/O map base: none, past the end
 pub const IDTR_GPA: u64 = 0x103100
 pub const TSS_SEL: u64 = 0x38
 
@@ -90,10 +84,31 @@ pub const RING_GPA: u64 = 0x103220
 pub const RING_STRIDE: u64 = 56
 pub const RING_COUNT: i64 = 4
 
+# One page per vCPU. Its GS base points at its own page for as long as it
+# runs, so every entry stub reaches its own slots %gs-relative and two
+# vCPUs never share one. The page holds:
+pub const PERCPU_GPA: u64 = 0x104000
+pub const PERCPU_BYTES: u64 = 0x1000
+pub const LXK_CPUS: i64 = 4
+pub const PC_SAVE: u64 = 0x000          # the SAVE_* qwords
+pub const PC_PF_ERR: u64 = 0x060        # what the fault stubs record
+pub const PC_PF_CR2: u64 = 0x068
+pub const PC_PF_RIP: u64 = 0x070
+pub const PC_SELF: u64 = 0x078          # the page's own address
+# rbx, rbp, r12, r13, r14, r15. A vmexit keeps only rax, rdi, rsi, rdx
+# and r10, so the rest are spilled around vmmcall.
+pub const PC_CALLEE: u64 = 0x080
+pub const PC_USER_SAVE: u64 = 0x0C0     # the user's rbx, rbp, r12-r15
+pub const PC_KSTACK: u64 = 0x0F8        # its kstack_top
+pub const PC_TSS: u64 = 0x100
+pub const PC_FX: u64 = 0x200
+
 pub const LXK_GPA: u64 = 0x200000
-pub const LXK_LIMIT: u64 = 0x3F0000
-pub const KSTACK_GPA: u64 = 0x3F0000
+pub const LXK_LIMIT: u64 = 0x380000
+pub const KSTACK_GPA: u64 = 0x380000
 pub const KSTACK_RSP: u64 = 0x3FFFF8
+# Each vCPU's share of the kernel stack; vCPU 0's is the top one.
+pub const KSTACK_EACH: u64 = 0x20000
 
 pub const USER_LO: u64 = 0x400000
 pub const USER_HI: u64 = 0xA00000
@@ -342,6 +357,8 @@ pub const MSR_STAR: u32 = 0xC0000081
 pub const MSR_LSTAR: u32 = 0xC0000082
 pub const MSR_SFMASK: u32 = 0xC0000084
 pub const MSR_FS_BASE: u32 = 0xC0000100
+pub const MSR_GS_BASE: u32 = 0xC0000101
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC0000102
 pub const STAR: u64 = 0x0023001000000000
 pub const SFMASK: u64 = 0x700
 pub const ARCH_SET_FS: u64 = 0x1002
@@ -350,3 +367,17 @@ pub const USER_CS: u64 = 0x33
 pub const USER_SS: u64 = 0x2B
 pub const USER_RFLAGS: u64 = 2
 pub const KERNEL_SS: u64 = 0x18
+
+# The page of vCPU `cpu`, or None past the last one.
+pub fn percpu_page(cpu: i64) -> Option<u64>
+    if cpu < 0 or cpu >= LXK_CPUS
+        return None
+    Some(PERCPU_GPA + (cpu as u64) * PERCPU_BYTES)
+
+# Where vCPU `cpu` sets its stack pointer before a call: 16 bytes below
+# the end of its share, so the callee starts 8 mod 16. None past the last
+# vCPU.
+pub fn kstack_top(cpu: i64) -> Option<u64>
+    if cpu < 0 or cpu >= LXK_CPUS
+        return None
+    Some(USER_LO - (cpu as u64) * KSTACK_EACH - 16)

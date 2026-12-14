@@ -24,6 +24,11 @@
 # 127.0.0.1:FIXTURE_PORT and `git clone` copies its repository; then `nc -l`
 # in the guest serves one connection,
 # which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
+# The kernel's `place-ap` word homes every user spawn of that boot on an
+# AP. Each boot has three CPUs, so under svm lx's vCPUs run from runners
+# off lx's home, the APs before the BSP (vm/runner.ritz runner_cpu), where
+# the kicks and, on netd's AP, the NIC's vectors land; the log has to show
+# a guest entering on an AP.
 #
 # /home is the persistent subtree (the home-mount boot option) on a fresh
 # qcow2, the machine's second virtio-blk disk; the ESP is its first. The
@@ -238,7 +243,11 @@ boot() {
     local name="$1" stage="$2"
     local log="$LOGDIR/lx_linux_$name.log"
     : > "$log"
-    printf 'home-mount -- stage=%s mirror=%s fixture=%s\n' "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
+    # The net stage homes every user spawn on the AP, netd's CPU, so lx's
+    # guest runs where the NIC's vectors and the kicks land.
+    local place=""
+    if [ "$stage" = net ]; then place=" place-ap"; fi
+    printf 'home-mount%s -- stage=%s mirror=%s fixture=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
     start_mirror "$name"
     local netdev="user,id=net0"
     if [ "$stage" = net ]; then
@@ -247,7 +256,7 @@ boot() {
     fi
     echo "--- boot $name: linux from a terminal, stage=$stage (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split \
-        "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
+        "${ACCEL_ARGS[@]}" -smp 3 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none -serial "file:$log" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
@@ -269,7 +278,7 @@ boot() {
 
 # check NAME STAGE: boot NAME's serial log and mirror log, against STAGE.
 check() {
-    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" <<'PY'
+    python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" "$BACKEND" <<'PY'
 import os
 import sys
 log = open(sys.argv[1], "rb").read()
@@ -277,6 +286,7 @@ served = open(sys.argv[2], "rb").read()
 stage = sys.argv[3]
 package = sys.argv[4].encode()
 fixture = open(sys.argv[5], "rb").read() if os.path.exists(sys.argv[5]) else b""
+backend = sys.argv[6]
 fail = False
 
 
@@ -347,6 +357,9 @@ elif stage == "net":
         bad("git fetched no refs from the fixture")
     if b"probe lx-served" not in fixture:
         bad("the fixture never read the guest's server")
+    on_ap = b"[vm] a vcpu first enters on cpu 1" in log or b"[vm] a vcpu first enters on cpu 2" in log
+    if backend == "svm" and not on_ap:
+        bad("runners: no lx guest ran on an AP")
 else:
     marks = [
         b"[OK] Persistent storage (goliath image: boot 2",

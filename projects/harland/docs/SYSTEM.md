@@ -82,8 +82,8 @@ Image end, debug `harland.elf`, headroom below physical 8 MiB:
 | | |
 |---|---|
 | Table | `MAX_PROCS = 128`, one shared table ([`K/proc/table.ritz`](../kernel/src/proc/table.ritz)) |
-| States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job), ZOMBIE, FREE |
-| Threads | none; a process is one thread |
+| States | NEW, RUNNING, BLOCKED (child, tty, irq, wait, pipe, pty, job, vcpu), ZOMBIE, FREE |
+| Threads | none; a process is one thread. Its vCPUs can run elsewhere: a started vCPU runs from a kernel runner on its own CPU (§1) |
 | Creation | **spawn only, no `fork`/`exec`**: `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo` (with chosen fds), `SpawnTraced` ([`K/syscall/runtime/process.ritz`](../kernel/src/syscall/runtime/process.ritz)) |
 | Waiting | `Wait`, `WaitNohang`; an orphan is detached and leaves no zombie |
 | Killing | **no signals**: `Kill(child)` makes the child exit with status 137 at its next return to user |
@@ -182,9 +182,18 @@ The kernel is also a hypervisor (`Vm*` calls,
 (Intel) backends run the same guest, chosen by CPUID at the first vCPU (SVM
 wins when both exist); the boot test passes on each
 (`tools/test_vm_boot.sh [svm|vmx]`: TCG for SVM, KVM for VMX). A guest's
-hypercalls run as syscalls of the process that owns it. A process's vCPU runs on the BSP: a
-guest takes the host's interrupts, and an AP's are netd's and the IPIs. A kernel run with no
-process (the `vm-smp` boot test) runs on the CPU that calls it, several at once.
+hypercalls run as syscalls of the process that owns it. An SVM vCPU runs on the CPU that
+calls it, the process's home, several at once; a VMX one moves to the BSP. A host interrupt
+or NMI never reaches a guest: it exits the guest, the run loop takes it in a host interrupt
+window, and every guest register and its x87/SSE/AVX state come back to it unchanged
+(`vm-smp-intr` boot test: kicks to an AP while its guest spins with IF set).
+`VcpuStart` runs an SVM vCPU from a **runner** instead: the vCPU is the idle work of a
+CPU of its own, with no process loaded there, so a process or a mailbox message on that
+CPU takes it back at the next exit. A halt, or a hypercall only the owner's space can
+serve, parks it; the owner's `VcpuWait` serves the call and reports the halt. A guest's
+`VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU) and `VmIdle` (sleep
+until one comes) are served on the vCPU's own CPU (`vm-runner` boot test: two siblings
+on two APs take turns by IPI). lx runs each of its vCPUs this way.
 
 ## 2. Isolation and capabilities
 

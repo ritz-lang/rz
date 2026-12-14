@@ -106,7 +106,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 echo "--- boot: vm guest on $BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
-qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 2 -m 2G \
+qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 3 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \
@@ -125,7 +125,10 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         && grep -aqF "[vm] owner survived" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-exit" "$LOG" \
-        && { [ "$BACKEND" != svm ] || grep -aqF "[boot-test] PASS vm-smp" "$LOG"; }; then
+        && { [ "$BACKEND" != svm ] || { grep -aqF "[boot-test] PASS vm-smp" "$LOG" \
+            && grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG" \
+            && grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG" \
+            && grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; }; }; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
         qpid=
@@ -172,6 +175,15 @@ if ! grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
 fi
 if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp" "$LOG"; then
     fail "two vCPUs on two CPUs did not each arm and take their own timers while a vCPU was allocated"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG"; then
+    fail "a kick to the AP did not reach its host handler while its guest ran with IF set, or reached the guest"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG"; then
+    fail "a VM freed while its vCPUs ran on runners was refused, or a vCPU outlived it"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; then
+    fail "two sibling vCPUs started on runners did not take turns by VmIpi and VmIdle and each halt once"
 fi
 if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
     fail "a vm boot test failed"

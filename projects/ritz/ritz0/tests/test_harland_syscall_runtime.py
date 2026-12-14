@@ -220,7 +220,8 @@ OUTSIDE_RUNTIME = {
     "vm.call": [
         "sys_vm_create_handler", "sys_vcpu_create_handler", "sys_vm_map_handler",
         "sys_vm_destroy_handler", "sys_vcpu_run_handler", "sys_vcpu_regs_handler",
-        "sys_vcpu_inject_handler", "sys_vm_timer_handler",
+        "sys_vcpu_inject_handler", "sys_vm_timer_handler", "sys_vcpu_start_handler",
+        "sys_vcpu_wait_handler", "sys_vm_guest_only_handler",
     ],
 }
 
@@ -345,8 +346,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # CapClose (0x407, drop the caller's entry, not its copies); 116 with
     # Fsync (0x11C); 118 with GpuSubmit and GpuMap, the virtio-gpu command
     # and its host window; 120 with DeviceAssign and DeviceFreeze (0x809,
-    # 0x80A).
-    assert len(regs) == 120, regs
+    # 0x80A); 124 with VcpuStart and VcpuWait (0xC09, 0xC0A, a vCPU on a
+    # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
+    # process is refused: only a guest makes them.
+    assert len(regs) == 124, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
