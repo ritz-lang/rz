@@ -158,6 +158,7 @@ const VMCB_IDTR_BASE: i64 = 0x488
 const VMCB_CPL: i64 = 0x4CB
 const VMCB_EFER: i64 = 0x4D0
 const VMCB_CR4: i64 = 0x548
+const VMCB_CR3: i64 = 0x550
 const VMCB_CR0: i64 = 0x558
 const VMCB_RFLAGS: i64 = 0x570
 const VMCB_RIP: i64 = 0x578
@@ -1211,8 +1212,9 @@ fn local_call(vi: i64, call: VcpuCall) -> CallStep
                 return CallStep.Done(0)
             CallStep.Sleep
 
-fn end_vm(vm: i64, code: u32, base: u64) -> i64
+fn end_vm(vi: i64, vm: i64, code: u32) -> i64
     g_vm[vm].dead = true
+    let base: u64 = g_vcpu[vi].vmcb_virt
     let rip: u64 = ld64(base, VMCB_RIP)
     klog("[vm] exit ")
     klog_hex(code as u64)
@@ -1230,9 +1232,31 @@ fn end_vm(vm: i64, code: u32, base: u64) -> i64
     klog(" leaf ")
     klog_hex(pages.leaf(rip))
     klog("\n")
+    log_guest_state(vi, base)
     if code == SVM_EXIT_NPF
         return Errno.Fault as i64
     Errno.Io as i64
+
+# The state vCPU `vi` was entered with, beside the exit end_vm reports: a
+# CR3 or RSP that is the host's says the entry, not the guest, went wrong.
+fn log_guest_state(vi: i64, base: u64)
+    klog("[vm] guest cr3 ")
+    klog_hex(ld64(base, VMCB_CR3))
+    klog(" cr4 ")
+    klog_hex(ld64(base, VMCB_CR4))
+    klog(" efer ")
+    klog_hex(ld64(base, VMCB_EFER))
+    klog(" cpl ")
+    klog_dec(ld8(base, VMCB_CPL) as i64)
+    klog(" rsp ")
+    klog_hex(ld64(base, VMCB_RSP))
+    klog(" rflags ")
+    klog_hex(ld64(base, VMCB_RFLAGS))
+    klog(" vcpu ")
+    klog_dec(g_vcpu[vi].ordinal)
+    klog(" cpu ")
+    klog_dec(g_vcpu[vi].last_cpu as i64)
+    klog("\n")
 
 # The guest's saved x87/SSE/AVX state. The host's interrupt handlers, its
 # hypercalls and the processes that run while a hypercall is forwarded all
@@ -1328,7 +1352,7 @@ fn run_loop(vi: i64) -> RunEnd
     # The cap bounds one owner's run; a runner's vCPU runs on, requeued.
     if in_runner(vi)
         return RunEnd.Leave(RunnerEvent.Preempt)
-    RunEnd.Failed(end_vm(vm, SVM_EXIT_INVALID, g_vcpu[vi].vmcb_virt))
+    RunEnd.Failed(end_vm(vi, vm, SVM_EXIT_INVALID))
 
 # What one exit asks the run loop for.
 enum ExitStep
@@ -1343,7 +1367,7 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
     g_vcpu[vi].gpr[GPR_RAX] = ld64(base, VMCB_RAX)
     let code: u32 = ld32(base, VMCB_EXIT)
     if ld32(base, VMCB_EXIT_HI) != 0
-        return ExitStep.End(end_vm(vm, code, base))
+        return ExitStep.End(end_vm(vi, vm, code))
     if code == SVM_EXIT_INTR or code == SVM_EXIT_NMI
         # STGI has run: a held NMI has been taken already.
         interrupt_window()
@@ -1358,7 +1382,7 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
         match guest_call(vi, ld8(base, VMCB_CPL))
             CallStep.Done(result) =>
                 if not advance_rip(base)
-                    return ExitStep.End(end_vm(vm, code, base))
+                    return ExitStep.End(end_vm(vi, vm, code))
                 store_rax(vi, result)
             CallStep.Undefined => g_vcpu[vi].raise_ud = true
             CallStep.Park =>
@@ -1366,13 +1390,13 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
                 return ExitStep.Leave(RunnerEvent.Park)
             CallStep.Sleep =>
                 if not advance_rip(base)
-                    return ExitStep.End(end_vm(vm, code, base))
+                    return ExitStep.End(end_vm(vi, vm, code))
                 store_rax(vi, 0)
                 return ExitStep.Leave(RunnerEvent.Sleep)
         return ExitStep.Guest
     if code == SVM_EXIT_HLT
         return halt_step(vi)
-    ExitStep.End(end_vm(vm, code, base))
+    ExitStep.End(end_vm(vi, vm, code))
 
 # A halt: the run is over unless the vCPU's timer is armed, which is
 # waited out here.
@@ -1788,7 +1812,7 @@ fn serve_owner_call(vi: i64)
             else
                 let vm: i64 = vm_index(g_vcpu[vi].vm)
                 if vm >= 0
-                    end_vm(vm, SVM_EXIT_VMMCALL, base)
+                    end_vm(vi, vm, SVM_EXIT_VMMCALL)
         CallStep.Undefined => g_vcpu[vi].raise_ud = true
         CallStep.Park | CallStep.Sleep => unreachable("a parked vCPU's call is its owner's")
 

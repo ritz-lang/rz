@@ -93,7 +93,7 @@ import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow { fault_plan, pte_private, pte_share, FaultPlan, PTE_COW, PTE_LEAF }
-import lib.memplan { guest_plan, GuestPlan, TASK_CAP, TASK_SLOT_BYTES }
+import lib.memplan { guest_plan, GuestPlan, TaskRoot, TASK_CAP, TASK_SLOT_BYTES }
 import lib.sigframe {
     AfterHandler, FramePlace, Returned, SigAction, SigContext, SigInfo, FP_BYTES, FRAME_BYTES,
     SIGACTION_BYTES, SI_KERNEL, SI_USER, after_handler, frame_context, frame_place, handler_eflags,
@@ -604,6 +604,13 @@ fn log_enosys(nr: u64) -> i64
         i += 1
     put_byte(LOG_GPA + (7 as u64) + (nd as u64), 10)
     hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, 8 + nd, 0)
+
+# `text` on the guest's stderr, cut at LOG_BYTES.
+fn log_text(text: StrView)
+    let n: i64 = if text.len < (LOG_BYTES as i64) then text.len else LOG_BYTES as i64
+    for i in 0..n
+        put_byte(LOG_GPA + (i as u64), text.get(i))
+    let _wrote: i64 = hypercall(NATIVE_WRITE, 2, LOG_GPA as i64, n, 0)
 
 # Two tag bytes, a space, the decimal, and a newline. A mapping that the
 # pool cannot place shows up here: `fu` is a full slot table, `rm` is the
@@ -2307,6 +2314,18 @@ fn exit_process(code: u64) -> i64
         return 0
     end_guest(code)
 
+# Task `slot`'s CR3 names no page table lxk made: its slot was overwritten,
+# or its tables were freed under it. Entering it would walk whatever the
+# page now holds, so the guest ends here, naming the task and the value.
+# EX_SOFTWARE: lxk's own state is broken.
+const FORGED_ROOT_EXIT: u64 = 70
+
+fn end_forged_root(slot: i64, cr3: u64)
+    log_text("lxk: panic: a task's CR3 names no page table\n")
+    log_dec('t', 'k', slot as u64)
+    log_dec('c', 'r', cr3)
+    let _ended: i64 = end_guest(FORGED_ROOT_EXIT)
+
 # The guest is over, with `code` as its exit code.
 fn end_guest(code: u64) -> i64
     if g_argc == 0
@@ -3032,7 +3051,12 @@ fn plant(slot: i64) -> bool
         return false
     let cr3: u64 = g_tasks[slot].cr3
     if cr3 != 0
-        write_cr3(cr3)
+        let taken: [u8] = span_at(g_plan.arena_map_gpa, g_plan.arena_pages)
+        match g_plan.root_of(cr3, taken)
+            TaskRoot.Boot | TaskRoot.Table => write_cr3(cr3)
+            TaskRoot.Forged =>
+                end_forged_root(slot, cr3)
+                return false
     let due: i64 = due_handler(slot)
     if due != 0 and not enter_handler(slot, due)
         return false
