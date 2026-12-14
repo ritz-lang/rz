@@ -529,6 +529,12 @@ fn import_is_ritzlib(imp: *ImportPath) -> bool
 # never looked in examples/, so `import zeus.echo_handler` failed under ritz1.
 var g_deps: StrView
 
+# The `--source-root <dir>` entries, `:`-joined, in order: the package's own
+# source roots, as ritz0 gets them from --sources and --project-root.  They
+# let test/support/x.ritz import `a.b` from src/a/b.ritz, which no ancestor
+# of test/support holds.
+var g_source_roots: StrView
+
 # `import <name>.<rest>` against each `--dep <name>=<dir>`, in order:
 # `<dir>/<rest>.ritz`, as ritz0's DependencyMapping.resolve_import probes
 # `<path>/<source>/<rest>`.  The first file that opens wins; every miss
@@ -555,6 +561,23 @@ fn try_open_dep_import(imp: *ImportPath) -> String
                     return candidate
             ds = di + 1
         di = di + 1
+    string_new()
+
+# `import a.b` against each `--source-root <dir>`, in order: `<dir>/a/b.ritz`.
+# The first file that opens wins, named as a source-dir hit is; every miss
+# before it is recorded.  An empty String when none opens.
+fn try_open_source_root_import(imp: *ImportPath) -> String
+    let roots: StrView = g_source_roots
+    var rs: i64 = 0
+    var ri: i64 = 0
+    while ri <= roots.len
+        if ri == roots.len or roots.get(ri) == ':'
+            if ri > rs
+                var candidate: String = build_import_path(roots.slice(rs, ri), imp)
+                if probe_candidate(candidate.as_view())
+                    return resolved_import_path(candidate.as_view())
+            rs = ri + 1
+        ri = ri + 1
     string_new()
 
 # The path a source-dir hit is named by: `candidate` itself when absolute,
@@ -593,12 +616,12 @@ fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, fo
     # ritzlib imports skip source-dir and resolve only via RITZ_PATH.
     let is_ritzlib: bool = import_is_ritzlib(imp)
 
-    # First try relative to source file (unless this is a ritzlib import).
-    # We walk up the source_dir ancestry, probing `<ancestor>/<imp>.ritz` at
-    # each level. This mirrors ritz0's ImportResolver._try_resolve_path which
-    # resolves intra-project imports like `lib.m7m_types` (mausoleum) or
-    # `src.store` (nexus) by climbing to the project root, where ritz.toml's
-    # source_roots like ["src", "lib", "test"] live as actual directories.
+    # First try relative to source file (unless this is a ritzlib import),
+    # then the package's source roots, as ritz0 tries the importing file's
+    # directory before its --sources.  Past them we walk up the source_dir
+    # ancestry, probing `<ancestor>/<imp>.ritz` at each level, which resolves
+    # intra-project imports like `lib.m7m_types` (mausoleum) or `src.store`
+    # (nexus) from the project root, as ritz0's --project-root does.
     # Cap the climb at 8 levels — workspace projects never go deeper.
     if not is_ritzlib
         var dir: StrView = source_dir
@@ -610,6 +633,10 @@ fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, fo
                 var candidate: String = build_import_path(dir, imp)
                 if probe_candidate(candidate.as_view())
                     return resolved_import_path(candidate.as_view())
+                if levels == 0
+                    var root_hit: String = try_open_source_root_import(imp)
+                    if root_hit.len() > 0
+                        return root_hit
 
                 # Climb to parent directory.
                 let parent: StrView = parent_dir_view(dir)
@@ -1454,6 +1481,9 @@ struct CliArgs
     # Every `--dep <name>=<dir>`, in order, `:`-joined; empty
     # when there is none.  See g_deps.
     deps: StrView
+    # Every `--source-root <dir>`, in order, `:`-joined; empty
+    # when there is none.  See g_source_roots.
+    source_roots: StrView
 
 # Append `entry` to the `:`-joined list `*list`.  The old buffer is leaked,
 # like -I's merge below: the compiler runs once per process.
@@ -1512,6 +1542,7 @@ fn parse_cli(argv: Span<StrView>) -> CliArgs
     args.stack_protector = 0
     args.no_red_zone = 0
     args.deps = strview_empty()
+    args.source_roots = strview_empty()
 
     if argv.len < 2
         return args
@@ -1551,6 +1582,7 @@ fn parse_cli(argv: Span<StrView>) -> CliArgs
     #   --stack-protector  see CliArgs.stack_protector.
     #   --no-red-zone      see CliArgs.no_red_zone.
     #   --dep <name>=<dir> repeatable; see try_open_import.
+    #   --source-root <dir> repeatable; see try_open_import.
     # Anything else is ignored, as it always has been.
     var dash_i_view: StrView
     dash_i_view.ptr = null
@@ -1593,6 +1625,13 @@ fn parse_cli(argv: Span<StrView>) -> CliArgs
                 args.input_path = strview_empty()
                 return args
             deps_append(@&args.deps, argv[i + 1])
+            i = i + 2
+        else if opt.eq("--source-root")
+            if i + 1 >= argv.len or argv[i + 1].len == 0
+                eprintln("Error: --source-root needs a directory")
+                args.input_path = strview_empty()
+                return args
+            deps_append(@&args.source_roots, argv[i + 1])
             i = i + 2
         else if is_dash_i or is_target_os or is_target_arch or is_target
             if i + 1 >= argv.len
@@ -1666,7 +1705,7 @@ fn print_usage()
     eprintln("              [--target-arch <arch>] [--target <triple>] [--test-table] [--fuzz-table]")
     eprintln("              [--fuzz-counters] [--bench-table] [--iface-text] [--parse-only]")
     eprintln("              [--stack-protector]")
-    eprintln("              [--no-red-zone] [--dep <name>=<dir>]...")
+    eprintln("              [--no-red-zone] [--dep <name>=<dir>]... [--source-root <dir>]...")
     eprintln("       ritz1 -- <input.ritz>")
 
 # Parse the main file's tokens, mark its fns local, and resolve (parse and
@@ -1765,6 +1804,7 @@ pub fn main(argv: Span<StrView>) -> i32
     # Cached IR depends on the compiler, the target OS, the target arch and
     # the import roots (see cache_fingerprint in fn_cache.ritz).
     g_deps = args.deps
+    g_source_roots = args.source_roots
     g_test_table = args.test_table   # lower_main
     g_fuzz_table = args.fuzz_table   # lower_main
     g_bench_table = args.bench_table # lower_main
@@ -1775,7 +1815,10 @@ pub fn main(argv: Span<StrView>) -> i32
     emitter_set_stack_protector(args.stack_protector)
     emitter_set_no_red_zone(args.no_red_zone)
     diag_set_search_path(args.ritz_path)                # names a file outside any checkout
-    let cache_fp: u64 = cache_fingerprint(args.target_os, args.target_arch, args.ritz_path, args.input_path, args.deps, args.stack_protector, args.no_red_zone, args.target, edge_counters != 0)
+    let cache_fp: u64 = cache_fingerprint(args.target_os, args.target_arch, args.ritz_path,
+                                          args.input_path, args.deps, args.source_roots,
+                                          args.stack_protector, args.no_red_zone, args.target,
+                                          edge_counters != 0)
 
     # Read source file
     var src: Vec<u8> = read_source_file(args.input_path)

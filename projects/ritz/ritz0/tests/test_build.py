@@ -1493,6 +1493,108 @@ class TestNamespaceSourceDirs:
 
 
 # ---------------------------------------------------------------------------
+# A package's own source roots reach ritz1 as `--source-root dir`.
+#
+# ritz0 resolves `import a.b` from test/support/x.ritz against the package's
+# `sources` (--sources, --project-root). ritz1's source-dir climb finds src/'s
+# modules from inside src/ only: prism's test/support modules failed to
+# import term.font, protocol.event, ... under ritz1.
+# ---------------------------------------------------------------------------
+
+def _support_imports_src_package(tmp_path):
+    """test/support/x.ritz imports `a.b`, which lives in src/a/b.ritz."""
+    pkg = tmp_path / "srcroots6416"
+    (pkg / "src" / "a").mkdir(parents=True)
+    (pkg / "src" / "a" / "b.ritz").write_text("pub fn seven() -> i32\n    7\n")
+    (pkg / "test" / "support").mkdir(parents=True)
+    (pkg / "test" / "support" / "x.ritz").write_text(
+        "import a.b { seven }\n\npub fn fourteen() -> i32\n    seven() * 2\n")
+    (pkg / "ritz.toml").write_text(
+        '[package]\nname = "srcroots6416"\nversion = "0.1.0"\nsources = ["src"]\n')
+    return pkg
+
+
+class TestPackageSourceRoots:
+    """ritz1 resolves a package's own modules from outside its source roots."""
+
+    @pytest.mark.unit
+    def test_module_compile_cmd_passes_each_root_under_the_package(self, tmp_path, monkeypatch):
+        fake = tmp_path / "ritz1"
+        fake.write_text("")
+        monkeypatch.setitem(_build_module.RITZ1_FAMILY_BINS, "ritz1_bootstrap", (fake, "make"))
+        cmd = _build_module.module_compile_cmd(
+            "ritz1_bootstrap", tmp_path / "x.ritz", tmp_path / "x.ll", _build_module.HOSTED,
+            source_roots=["src", "kernel/src", "!tests", str(tmp_path / "abs")],
+            pkg_dir=tmp_path / "pkg")
+        roots = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--source-root"]
+        assert roots == [str(tmp_path / "pkg" / "src"), str(tmp_path / "pkg" / "kernel" / "src"),
+                         str(tmp_path / "abs")], cmd
+
+    # The module-object compile `rz build` and build.py run for each module.
+    @pytest.mark.integration
+    @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+    def test_support_module_imports_a_src_module(self, request, tmp_path, compiler):
+        import subprocess
+        if compiler == "ritz1_bootstrap":
+            request.getfixturevalue("ritz1_bin")
+        pkg = _support_imports_src_package(tmp_path)
+        ll = tmp_path / "x.ll"
+        cmd = _build_module.module_compile_cmd(
+            compiler, pkg / "test" / "support" / "x.ritz", ll, _build_module.HOSTED,
+            dependencies={}, source_roots=["src"], pkg_dir=pkg)
+        proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300,
+                              env=dict(os.environ, RITZ_PATH=str(RITZ_DIR)), check=False)
+        output = proc.stdout + proc.stderr
+        assert "Could not read import" not in output, output
+        assert proc.returncode == 0, output
+        assert "seven" in ll.read_text()
+
+    @pytest.mark.integration
+    def test_source_root_comes_after_the_importing_dir(self, ritz1_bin, tmp_path):
+        """The importing file's own directory wins over a source root, as in
+        ritz0; a module created there later is picked up, not served from
+        the sig."""
+        import subprocess
+        src = tmp_path / "t" / "main.ritz"
+        src.parent.mkdir()
+        src.write_text("import ns.k\n\nfn main() -> i32\n    K\n")
+        ll = tmp_path / "main.ll"
+        _const_module(tmp_path / "root" / "ns", 22)
+
+        def compile_():
+            return subprocess.run(
+                [str(ritz1_bin), str(src), "-o", str(ll), "--source-root", str(tmp_path / "root")],
+                capture_output=True, text=True, timeout=300,
+                env=dict(os.environ, RITZ_PATH=str(RITZ_DIR)), check=False)
+        comp = compile_()
+        assert comp.returncode == 0, comp.stderr
+        assert "add i64 0, 22" in ll.read_text()
+        _const_module(tmp_path / "t" / "ns", 11)
+        comp = compile_()
+        assert comp.returncode == 0, comp.stderr
+        assert "add i64 0, 11" in ll.read_text()
+
+    @pytest.mark.integration
+    def test_changing_source_roots_invalidates_cached_ir(self, ritz1_bin, tmp_path):
+        """--source-root decides which file an import resolves to, so it is
+        part of the cache fingerprint, as --dep is."""
+        import subprocess
+        src = tmp_path / "t" / "main.ritz"
+        src.parent.mkdir()
+        src.write_text("import ns.k\n\nfn main() -> i32\n    K\n")
+        ll = tmp_path / "main.ll"
+        _const_module(tmp_path / "a" / "ns", 11)
+        _const_module(tmp_path / "b" / "ns", 22)
+        for root, want in (("a", 11), ("b", 22)):
+            comp = subprocess.run(
+                [str(ritz1_bin), str(src), "-o", str(ll), "--source-root", str(tmp_path / root)],
+                capture_output=True, text=True, timeout=300,
+                env=dict(os.environ, RITZ_PATH=str(RITZ_DIR)), check=False)
+            assert comp.returncode == 0, comp.stderr
+            assert f"add i64 0, {want}" in ll.read_text()
+
+
+# ---------------------------------------------------------------------------
 # Freestanding IR must not acquire libc calls from loop-idiom
 # recognition.
 # ---------------------------------------------------------------------------

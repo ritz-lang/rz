@@ -993,17 +993,19 @@ def invoked_package_path(name_or_path: str | None) -> Path | None:
 
 
 def ritz1_compile_cmd(compiler: str, src: Path, ll_path: Path,
-                      namespaces: dict | None = None) -> Optional[list]:
+                      namespaces: dict | None = None,
+                      source_roots: list | None = None) -> Optional[list]:
     """The ritz1-family command that compiles one source to LLVM IR.
 
     ritz1's CLI is minimal: <input> -o <output> [-I <ritz_path>]
-    [--target-os <os>] [--target <triple>] [--dep <name>=<dir>]... It doesn't
-    understand --no-runtime, --deps, --sources or --project-root; callers
+    [--target-os <os>] [--target <triple>] [--dep <name>=<dir>]...
+    [--source-root <dir>]... It doesn't understand --no-runtime, --deps,
+    --sources or --project-root; callers
     append --target-os and --target (Target.compiler_args) when they need them.
     Its default emitter is non-freestanding (no _start embedded), so the
     "--no-runtime" semantics come for free. Import resolution: ritz1 tries
-    the `--dep` dirs first, then source_dir, then RITZ_PATH (see
-    `ritz1_env`). `-I` points at the ritz ROOT so ritzlib/* imports resolve.
+    the `--dep` dirs first, then source_dir, then each `--source-root`, then
+    source_dir's ancestors, then RITZ_PATH (see `ritz1_env`). `-I` points at the ritz ROOT so ritzlib/* imports resolve.
 
     `namespaces` (as for `ritz1_env`) become one `--dep <name>=<path>/<src>`
     per declared source root, in order: ritz0's `--deps` resolution, which
@@ -1011,6 +1013,11 @@ def ritz1_compile_cmd(compiler: str, src: Path, ll_path: Path,
     <ns>/{lib,src}, so zeus's `examples` root was invisible (AGAST #3825).
     A `!path` entry (ritzlib's `!tests`, AGAST #4864) excludes files from a
     [[lib]] and is no root, so it gets no `--dep`, as ritz0's resolver skips it.
+
+    `source_roots`, the package's own source directories, become one
+    `--source-root <dir>` each, in order: what ritz0 gets from `--sources`
+    and `--project-root`. A module outside every root (test/support/x.ritz)
+    imports one inside (`a.b` in src/a/b.ritz) only through them.
 
     Returns None (after saying why) if the binary is missing.
     """
@@ -1025,7 +1032,16 @@ def ritz1_compile_cmd(compiler: str, src: Path, ll_path: Path,
         for source in spec.sources:
             if not source.startswith("!"):
                 cmd += ["--dep", f"{name}={Path(spec.path) / source}"]
+    for root in source_roots or ():
+        cmd += ["--source-root", str(root)]
     return cmd
+
+
+def package_root_dirs(source_roots: list[str] | None, pkg_dir: Path | None) -> list[Path]:
+    """The directories `source_roots` name, `!` exclusions skipped: relative
+    to `pkg_dir` when there is one, as ritz0's --project-root makes them."""
+    return [Path(pkg_dir) / root if pkg_dir else Path(root)
+            for root in source_roots or () if not root.startswith("!")]
 
 
 def ritz1_env(namespaces: dict | None = None) -> dict:
@@ -1492,7 +1508,8 @@ def module_compile_cmd(compiler: str, src: Path, ll_path: Path, target: Target, 
     if compiler.startswith("ritz1"):
         # ritz1 emits no _start by default, which is what --no-runtime asks
         # of ritz0.
-        cmd = ritz1_compile_cmd(compiler, src, ll_path, dependencies)
+        cmd = ritz1_compile_cmd(compiler, src, ll_path, dependencies,
+                                package_root_dirs(source_roots, pkg_dir))
         if cmd is None:
             return None
     else:

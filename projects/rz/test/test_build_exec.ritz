@@ -1,11 +1,18 @@
 # Tests for src/build_exec.ritz: the `<pkg>/<name>` convenience link a hosted
-# binary gets, which tests that run `./<name>` rely on.
+# binary gets, which tests that run `./<name>` rely on, and the module
+# objects a test run precompiles.
 
+import lib.manifest_types { Profile }
 import ritzlib.fs { is_symlink, mkdir_all, path_join, read_link, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
-import src.build_exec { link_convenience, valid_lib_name }
+import src.build_ctx { BuildContext, BuildSpec, remove_scratch }
+import src.build_exec { PrecompileFailure, link_convenience, precompile_closures, valid_lib_name }
+import src.deps { Dependencies, Dependency }
 
 [[test]]
 fn test_valid_lib_name_accepts_only_dash_l_names() -> i32
@@ -43,4 +50,86 @@ fn test_link_convenience_points_at_the_binary() -> i32
     match remove_dir_all(pkg.as_view())
         Ok(_) => pass
         Err(_) => pass
+    0
+
+# Write at `dir` a package with sources = ["src"], src/a/b.ritz holding
+# `seven`, and test/support/x.ritz holding `support`. False when a write
+# failed.
+fn write_support_package(dir: StrView, support: StrView) -> bool
+    let a: String = path_join(dir, "src/a")
+    let support_dir: String = path_join(dir, "test/support")
+    if mkdir_all(a.as_view()).is_err() or mkdir_all(support_dir.as_view()).is_err()
+        return false
+    let toml: String = path_join(dir, "ritz.toml")
+    let b: String = path_join(a.as_view(), "b.ritz")
+    let x: String = path_join(support_dir.as_view(), "x.ritz")
+    let manifest: StrView = "[package]\nname = \"x\"\nversion = \"0.1.0\"\nsources = [\"src\"]\n"
+    if write_file(toml.as_view(), manifest).is_err()
+        return false
+    if write_file(b.as_view(), "pub fn seven() -> i32\n    7\n").is_err()
+        return false
+    write_file(x.as_view(), support).is_ok()
+
+# The context a test run of the package at `pkg_dir` compiles with.
+fn support_context(pkg_dir: StrView, compiler: StrView,
+                   binary: Option<String>) -> Result<BuildContext, String>
+    var sources: Vec<String> = vec_new<String>()
+    sources.push(string_from("src"))
+    BuildContext.from_spec(BuildSpec {
+        pkg_dir: string_from(pkg_dir),
+        root: string_from("../ritz"),
+        compiler_name: compiler,
+        compiler_binary: binary,
+        profile: Profile { name: "debug", opt_level: 0, debug: true, lto: false },
+        namespaces: Dependencies { deps: vec_new<Dependency>(), warnings: vec_new<String>() },
+        sources: sources,
+        out_dir: path_join(pkg_dir, "build/debug"),
+        jobs: 2,
+        use_cache: true,
+    })
+
+# What precompiling an entry that imports test/support/x.ritz gives, with
+# x.ritz holding `support`.
+fn precompile_support(name: StrView, support: StrView, compiler: StrView,
+                      binary: Option<String>) -> Result<String, PrecompileFailure>
+    let dir: String = sandbox_path("build_exec", name)
+    if not write_support_package(dir.as_view(), support)
+        return Err(PrecompileFailure.Unavailable)
+    let entry: String = path_join(dir.as_view(), "test/test_x.ritz")
+    if write_file(entry.as_view(), "import support.x\n").is_err()
+        return Err(PrecompileFailure.Unavailable)
+    var entries: Vec<String> = vec_new<String>()
+    entries.push(entry)
+    let context: Result<BuildContext, String> = support_context(dir.as_view(), compiler, binary)
+    let got: Result<String, PrecompileFailure> = match context
+        Ok(ctx) => precompile_closures(@ctx, @entries)
+        Err(_) => Err(PrecompileFailure.Unavailable)
+    let _removed: bool = remove_dir_all(dir.as_view()).is_ok()
+    got
+
+[[test]]
+fn test_precompile_resolves_a_support_module_s_src_import_under_ritz1() -> i32
+    let got: Result<String, PrecompileFailure> = precompile_support(
+        "srcroot", "import a.b { seven }\n\npub fn fourteen() -> i32\n    seven() * 2\n",
+        "ritz1", Some(string_from("../ritz/ritz1/build/ritz1")))
+    match got
+        Ok(scratch) =>
+            remove_scratch(scratch.as_view())
+        Err(_) =>
+            assert false, "test/support/x.ritz imports a.b from src/"
+    0
+
+[[test]]
+fn test_precompile_reports_a_module_that_does_not_compile() -> i32
+    let got: Result<String, PrecompileFailure> = precompile_support(
+        "broken", "pub fn seven() -> i32\n    \"seven\"\n", "ritz0", None)
+    match got
+        Ok(scratch) =>
+            remove_scratch(scratch.as_view())
+            assert false, "x.ritz does not compile"
+        Err(why) =>
+            match why
+                PrecompileFailure.Compile => pass
+                PrecompileFailure.Unavailable =>
+                    assert false, "a compile failure, not a fallback to the harness"
     0

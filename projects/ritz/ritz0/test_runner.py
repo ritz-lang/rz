@@ -76,20 +76,18 @@ def _ritz1_compile(compiler: str, src: str, out_ll: str, project_root: Optional[
 
     The command and environment are build.py's (`ritz1_compile_cmd`,
     `ritz1_env`), so a module compiles exactly as `rz build --compiler ritz1_bootstrap`
-    compiles it. ritz1 takes no --sources: the project's source roots go on
-    RITZ_PATH instead, after build.py's entries, so `import types.color` from
-    a test file resolves as it does under ritz0's `--sources`.
+    compiles it. The project's source roots go as `--source-root`, so
+    `import types.color` from a test file resolves as it does under ritz0's
+    `--sources`.
     """
     build = _build_module()
     namespaces = {n: d for n, d in (dependencies or {}).items()
                   if isinstance(d.path, Path)}
-    cmd = build.ritz1_compile_cmd(compiler, Path(src), Path(out_ll), namespaces)
+    cmd = build.ritz1_compile_cmd(compiler, Path(src), Path(out_ll), namespaces,
+                                  project_source_roots(project_root))
     if cmd is None:
         return f"{compiler} binary not found"
     env = build.ritz1_env(namespaces)
-    entries = env["RITZ_PATH"].split(os.pathsep)
-    entries += [r for r in project_source_roots(project_root) if r not in entries]
-    env["RITZ_PATH"] = os.pathsep.join(entries)
     result = subprocess.run(cmd + list(extra), capture_output=True, text=True, env=env)
     if result.returncode != 0:
         return f"{compiler} failed for {Path(src).name}: {result.stderr}{result.stdout}"
