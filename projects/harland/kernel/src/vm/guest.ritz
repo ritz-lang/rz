@@ -327,11 +327,11 @@ const OP_CMP_EAX_IMM32: u8 = 0x3D
 const OP_AND_EAX_IMM8: [2]u8 = [0x83, 0xE0]
 const OP_CMP_EAX_IMM8: [2]u8 = [0x83, 0xF8]
 const OP_JNE8: u8 = 0x75
-# One program: the turn (46 bytes), the idle (10), the done tail (29) and
-# the wake handler (5).
+# One program: the turn (46 bytes), the idle (sti and 10), the done tail
+# (29) and the wake handler (5).
 const PING_IDLE_AT: i64 = 46
-const PING_DONE_AT: i64 = 56
-const PING_LEN: i64 = 90
+const PING_DONE_AT: i64 = 57
+const PING_LEN: i64 = 91
 
 # vCPU `k`'s program at page offset `at`: while the count is below `limit`,
 # bump it on its own turns (the count's low bit is k) and VmIpi its
@@ -366,7 +366,10 @@ fn put_ping(page: [u8], gpa: u64, op: u8, at: i64, k: u32, limit: u32) -> bool
     p = put_hyper(page, p, op)
     p = put_jump(page, p, OP_JMP8, at)
     let idle_ok: bool = p == idle
-    p = put_mov(page, p, REG_EAX, GUEST_SYS_IDLE)
+    # The sibling's vector is held while IF is clear: it wakes this vCPU
+    # from VmIdle either way, and goes in once the guest runs again.
+    put(page, p, OP_STI)
+    p = put_mov(page, p + 1, REG_EAX, GUEST_SYS_IDLE)
     p = put_hyper(page, p, op)
     p = put_jump(page, p, OP_JMP8, at)
     let done_ok: bool = p == done
@@ -404,3 +407,97 @@ pub fn guest_write_ping_page(page: [u8], gpa: u64, op: u8, rounds: u32) -> bool
         put(page, GUEST_PING_TEXT_AT + b, GUEST_PING_TEXT[b])
     put_tables(page, gpa)
     first and second
+
+# The masked-vector guest: with IF clear it sends itself VmIpi
+# GUEST_MASKED_VECTOR, sets its phase word to 1, loads GUEST_MASKED_SPINS
+# into ecx, runs sti and a nop, then counts ecx down to 0 and halts with
+# GUEST_MASKED_MISSED in eax. The vector's handler stores ecx at
+# GUEST_MASKED_ECX_AT and halts with the phase word in eax. A host that
+# holds an external vector for the guest's interrupt window delivers it as
+# the sti's shadow ends: eax is GUEST_MASKED_TOOK and ecx was never counted
+# down. One that injects it with IF clear runs the handler straight after
+# the hypercall (eax 0); one that waits for some later exit lets the
+# count start (ecx below GUEST_MASKED_SPINS) or end (GUEST_MASKED_MISSED).
+pub const GUEST_MASKED_VECTOR: u32 = 33
+pub const GUEST_MASKED_PHASE_AT: i64 = GUEST_TEXT_AT
+pub const GUEST_MASKED_ECX_AT: i64 = GUEST_TEXT_AT + 4
+pub const GUEST_MASKED_TOOK: u32 = 1
+pub const GUEST_MASKED_MISSED: u32 = 0xBAD
+pub const GUEST_MASKED_SPINS: u32 = 1000000
+# mov dword [abs32], imm32: C7, then ModRM mod 00 r/m 101.
+const OP_STORE_IMM32: [2]u8 = [0xC7, 0x05]
+const OP_NOP: u8 = 0x90
+const OP_DEC_ECX: u8 = 0x49
+# The three moves and the call (18), the phase store (10), the count (5),
+# sti, nop, the loop (3), the move and the halt.
+const MASKED_LOOP_AT: i64 = 35
+const MASKED_END_AT: i64 = 44
+
+# Fill `page` with the masked-vector guest. False when `page` is short or
+# `gpa` cannot hold it.
+pub fn guest_write_masked_page(page: [u8], gpa: u64, op: u8) -> bool
+    if page.len < PAGE or not fits(gpa)
+        return false
+    page.zero()
+    let phase: u32 = (gpa + (GUEST_MASKED_PHASE_AT as u64)) as u32
+    var at: i64 = put_mov(page, 0, REG_EAX, GUEST_SYS_IPI)
+    at = put_mov(page, at, REG_EDI, 0)
+    at = put_mov(page, at, REG_ESI, GUEST_MASKED_VECTOR)
+    at = put_hyper(page, at, op)
+    put(page, at, OP_STORE_IMM32[0])
+    put(page, at + 1, OP_STORE_IMM32[1])
+    put_u32(page, at + 2, phase)
+    put_u32(page, at + 6, 1)
+    at = put_mov(page, at + 10, REG_ECX, GUEST_MASKED_SPINS)
+    put(page, at, OP_STI)
+    put(page, at + 1, OP_NOP)
+    let loop_at: i64 = at + 2
+    put(page, loop_at, OP_DEC_ECX)
+    at = put_jump(page, loop_at + 1, OP_JNE8, loop_at)
+    at = put_mov(page, at, REG_EAX, GUEST_MASKED_MISSED)
+    at = put_hlt(page, at)
+    put(page, GUEST_IRQ_AT, OP_LOAD_EAX)
+    put_u32(page, GUEST_IRQ_AT + 1, phase)
+    let ecx_at: u32 = (gpa + (GUEST_MASKED_ECX_AT as u64)) as u32
+    let irq: i64 = put_store(page, GUEST_IRQ_AT + 5, REG_ECX, ecx_at)
+    let irq_end: i64 = put_hlt(page, irq)
+    put_tables(page, gpa)
+    let gate: i64 = GUEST_IDT_AT + (GUEST_MASKED_VECTOR as i64) * 8
+    put_gate(page, gate, (gpa + (GUEST_IRQ_AT as u64)) as u32)
+    loop_at == MASKED_LOOP_AT and at == MASKED_END_AT and irq_end == GUEST_IRQ_AT + 12
+
+# The iret guest: arm the timer, sti, hlt; the timer's handler stores its
+# return address at GUEST_IRET_RET_AT and irets, and the guest halts with
+# GUEST_IRET_AFTER in eax and no timer armed. The return address is the
+# instruction after the hlt (page offset GUEST_IRET_PAST_HLT): a halt the
+# timer ended is over, so an iret goes on rather than halting again.
+pub const GUEST_IRET_RET_AT: i64 = GUEST_TEXT_AT
+pub const GUEST_IRET_AFTER: u32 = 0xAF7E
+pub const GUEST_IRET_PAST_HLT: i64 = 20
+# mov eax, [esp]: 8B 04 24. mov [abs32], eax: A3. iret: CF.
+const OP_LOAD_EAX_ESP: [3]u8 = [0x8B, 0x04, 0x24]
+const OP_STORE_EAX: u8 = 0xA3
+const OP_IRET: u8 = 0xCF
+
+# Fill `page` with the iret guest, its timer `cycles` host TSC ticks long.
+# False when `page` is short or `gpa` cannot hold it.
+pub fn guest_write_iret_page(page: [u8], gpa: u64, op: u8, cycles: u32) -> bool
+    if page.len < PAGE or not fits(gpa)
+        return false
+    page.zero()
+    var at: i64 = put_mov(page, 0, REG_EAX, GUEST_SYS_TIMER)
+    at = put_mov(page, at, REG_EDI, GUEST_VECTOR)
+    at = put_mov(page, at, REG_ESI, cycles)
+    at = put_hyper(page, at, op)
+    put(page, at, OP_STI)
+    at = put_hlt(page, at + 1)
+    let past: bool = at == GUEST_IRET_PAST_HLT
+    at = put_mov(page, at, REG_EAX, GUEST_IRET_AFTER)
+    at = put_hlt(page, at)
+    for b in 0..3
+        put(page, GUEST_IRQ_AT + b, OP_LOAD_EAX_ESP[b])
+    put(page, GUEST_IRQ_AT + 3, OP_STORE_EAX)
+    put_u32(page, GUEST_IRQ_AT + 4, (gpa + (GUEST_IRET_RET_AT as u64)) as u32)
+    put(page, GUEST_IRQ_AT + 8, OP_IRET)
+    put_tables(page, gpa)
+    past and at == GUEST_IRET_PAST_HLT + 6

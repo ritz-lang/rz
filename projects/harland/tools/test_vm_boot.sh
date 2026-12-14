@@ -126,6 +126,8 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-exit" "$LOG" \
         && { [ "$BACKEND" != svm ] || { grep -aqF "[boot-test] PASS vm-smp" "$LOG" \
+            && grep -aqF "[boot-test] PASS vm-masked" "$LOG" \
+            && grep -aqF "[boot-test] PASS vm-hlt-iret" "$LOG" \
             && grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG" \
             && grep -aqF "[boot-test] PASS vm-runner-stop" "$LOG" \
             && grep -aqE '\[boot-test\] PASS vm-runner([^-]|$)' "$LOG"; }; }; then
@@ -175,6 +177,12 @@ if ! grep -aqF "[boot-test] PASS vm-exit" "$LOG"; then
 fi
 if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp" "$LOG"; then
     fail "two vCPUs on two CPUs did not each arm and take their own timers while a vCPU was allocated"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-masked" "$LOG"; then
+    fail "a vector sent with IF clear reached the guest before its sti, or not as its shadow ended"
+fi
+if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-hlt-iret" "$LOG"; then
+    fail "a timer that ended a halt did not return past the hlt"
 fi
 if [ "$BACKEND" = svm ] && ! grep -aqF "[boot-test] PASS vm-smp-intr" "$LOG"; then
     fail "a kick to the AP did not reach its host handler while its guest ran with IF set, or reached the guest"

@@ -11,6 +11,12 @@
 # gate for the kick, so one delivered into it ends the run in a shutdown.
 # Each kick exits the guest mid-loop, so the registers it holds have to
 # come back to it unchanged.
+#
+# The masked test runs one guest that sends itself a VmIpi with IF clear:
+# the vector waits for the guest's sti, and arrives as the sti's shadow
+# ends (the interrupt window), not at some later exit. The iret test runs
+# one guest whose timer ends its sti;hlt: the handler's iret goes on past
+# the hlt rather than halting again.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -34,7 +40,9 @@ import sync.mbox { mbox_kick, mbox_kicks_taken }
 import vm.guest {
     guest_write_timer_page, guest_write_spin_page, guest_hyper_op, GUEST_BEAT_AT, GUEST_STOP_AT,
     GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD, guest_write_ping_page, GUEST_PING_ENTRY,
-    GUEST_PING_COUNT_AT, GUEST_PING_ROUNDS_MAX,
+    GUEST_PING_COUNT_AT, GUEST_PING_ROUNDS_MAX, guest_write_masked_page, GUEST_MASKED_TOOK,
+    GUEST_MASKED_ECX_AT, GUEST_MASKED_SPINS, guest_write_iret_page, GUEST_IRET_RET_AT,
+    GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
 }
 import vm.svm {
     vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax, vcpu_set_rip,
@@ -81,6 +89,8 @@ enum SmpError
     OnBsp(i64)              # this vCPU of the runner test ran on the BSP
     NotFreed                # vm_free refused a VM whose vCPUs were on runners
     Left(i64)               # this vCPU outlived its VM's free
+    Masked(i64, i64)        # the masked guest's eax and its stored ecx
+    Iret(i64, i64)          # the iret guest's eax and the return address it saw
 
 # Which guest a page holds.
 enum GuestKind
@@ -88,6 +98,8 @@ enum GuestKind
     Spin
     Ping
     PingLong                # far more turns than the stop test waits for
+    Masked
+    Iret
 
 # One guest's VM, vCPU and owner page, and that page's kernel address.
 struct SmpGuest
@@ -121,6 +133,8 @@ fn write_image(image: [u8], kind: GuestKind) -> bool
             guest_write_ping_page(image, GUEST_GPA, guest_hyper_op(false), PING_ROUNDS)
         GuestKind.PingLong =>
             guest_write_ping_page(image, GUEST_GPA, guest_hyper_op(false), GUEST_PING_ROUNDS_MAX)
+        GuestKind.Masked => guest_write_masked_page(image, GUEST_GPA, guest_hyper_op(false))
+        GuestKind.Iret => guest_write_iret_page(image, GUEST_GPA, guest_hyper_op(false), CYCLES)
 
 # A page holding a `kind` guest, mapped at owner address `user`: its
 # kernel address.
@@ -324,6 +338,18 @@ fn report(e: SmpError)
             klog("vCPU ")
             klog_dec(k)
             klog(" outlived its VM")
+        Masked(eax, ecx) =>
+            klog("the masked guest halted with eax ")
+            klog_dec(eax)
+            klog(" and ecx ")
+            klog_dec(ecx)
+            klog(": eax 0 is a vector taken with IF clear, ecx below the count one held")
+            klog(" past its window")
+        Iret(eax, ret) =>
+            klog("the iret guest halted with eax ")
+            klog_dec(eax)
+            klog(" after its handler saw return address ")
+            klog_dec(ret)
     klog("\n")
 
 # Two SVM guests on the BSP and an AP at once, each taking all ROUNDS of
@@ -348,6 +374,54 @@ pub fn vm_smp_intr_boot_test() -> bool
             klog("[vm-smp] the AP's handler took ")
             klog_dec(KICKS)
             klog(" kicks while its guest ran, and the guest kept its registers\n")
+            true
+        Err(e) =>
+            report(e)
+            false
+
+# Run a one-vCPU `kind` guest on this CPU until it halts: its eax and the
+# u32 at page offset `at`.
+fn run_one(kind: GuestKind, at: i64) -> Result<[2]i64, SmpError>
+    let guest: SmpGuest = make_guest(USER_BSP, kind)?
+    let ran: i64 = vcpu_run(guest.vcpu)
+    let eax: i64 = vcpu_rax(guest.vcpu).unwrap_or(-1)
+    let word: i64 = *guest_word(@guest, at) as i64
+    end_guest(@guest)
+    if ran != 0
+        return Err(SmpError.Run("one", ran))
+    Ok([eax, word])
+
+fn masked_test() -> Result<(), SmpError>
+    let got: [2]i64 = run_one(GuestKind.Masked, GUEST_MASKED_ECX_AT)?
+    if got[0] != GUEST_MASKED_TOOK as i64 or got[1] != GUEST_MASKED_SPINS as i64
+        return Err(SmpError.Masked(got[0], got[1]))
+    Ok(())
+
+# A guest that sends itself a VmIpi with IF clear takes the vector only
+# after its sti, and as soon as the sti's shadow ends. Needs SVM.
+pub fn vm_masked_boot_test() -> bool
+    match masked_test()
+        Ok(_) =>
+            klog("[vm-smp] a vector sent with IF clear waited for the guest's sti")
+            klog(", then its window\n")
+            true
+        Err(e) =>
+            report(e)
+            false
+
+fn iret_test() -> Result<(), SmpError>
+    let got: [2]i64 = run_one(GuestKind.Iret, GUEST_IRET_RET_AT)?
+    let past: i64 = (GUEST_GPA + (GUEST_IRET_PAST_HLT as u64)) as i64
+    if got[0] != GUEST_IRET_AFTER as i64 or got[1] != past
+        return Err(SmpError.Iret(got[0], got[1]))
+    Ok(())
+
+# A guest whose timer ends its sti;hlt irets to the instruction after the
+# hlt. Needs SVM.
+pub fn vm_hlt_iret_boot_test() -> bool
+    match iret_test()
+        Ok(_) =>
+            klog("[vm-smp] a timer that ended a halt returned past the hlt\n")
             true
         Err(e) =>
             report(e)

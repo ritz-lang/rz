@@ -191,9 +191,10 @@ window, and every guest register and its x87/SSE/AVX state come back to it uncha
 CPU of its own, with no process loaded there, so a process or a mailbox message on that
 CPU takes it back at the next exit. A halt, or a hypercall only the owner's space can
 serve, parks it; the owner's `VcpuWait` serves the call and reports the halt. A guest's
-`VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU) and `VmIdle` (sleep
-until one comes) are served on the vCPU's own CPU (`vm-runner` boot test: two siblings
-on two APs take turns by IPI). lx runs each of its vCPUs this way.
+`VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU; like every injected
+vector it waits for the guest's IF) and `VmIdle` (sleep until one comes) are served on
+the vCPU's own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
+lx runs each of its vCPUs this way.
 
 ## 2. Isolation and capabilities
 

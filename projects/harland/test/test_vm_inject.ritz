@@ -1,0 +1,72 @@
+# vm/inject.ritz: when an event may go into a guest, by its kind and the
+# guest's interrupt state, as SVM and VMX report that state.
+
+import ritzlib.option { Option }
+
+import vm.inject { Delivery, EventKind, svm_irq, vmx_irq }
+import vm.vtimer { GuestIrq, redelivery }
+
+const OPEN: GuestIrq = GuestIrq { interrupts_on: true, shadowed: false }
+const CLI: GuestIrq = GuestIrq { interrupts_on: false, shadowed: false }
+const STI_SHADOW: GuestIrq = GuestIrq { interrupts_on: true, shadowed: true }
+
+[[test_helper]]
+fn is_now(d: Delivery) -> bool
+    match d
+        Delivery.Now => true
+        Delivery.Window => false
+
+# An external vector (VmIpi, vcpu_inject, the vCPU timer) waits while the
+# guest has IF clear or sits in the shadow of an sti or a mov ss.
+[[test]]
+fn test_event_delivery_holds_an_external_vector_until_the_guest_takes_interrupts() -> i32
+    assert is_now(EventKind.External.delivery(OPEN)), "IF set, no shadow: now"
+    assert not is_now(EventKind.External.delivery(CLI)), "IF clear: the window"
+    assert not is_now(EventKind.External.delivery(STI_SHADOW)), "the sti shadow: the window"
+    0
+
+# An exception and an NMI are never held for IF or the shadow.
+[[test]]
+fn test_event_delivery_never_holds_an_exception_or_an_nmi() -> i32
+    let states: [3]GuestIrq = [OPEN, CLI, STI_SHADOW]
+    for guest in states
+        assert is_now(EventKind.Exception.delivery(guest)), "an exception goes in now"
+        assert is_now(EventKind.Nmi.delivery(guest)), "an NMI goes in now"
+    0
+
+# SVM: RFLAGS.IF, and bit 0 of the VMCB's INTERRUPT_SHADOW word.
+[[test]]
+fn test_svm_irq_reads_if_and_the_shadow_bit() -> i32
+    let open: GuestIrq = svm_irq(0x202, 0)
+    assert open.interrupts_on and not open.shadowed, "IF set, no shadow"
+    assert not svm_irq(0x2, 0).interrupts_on, "IF clear"
+    assert svm_irq(0x202, 1).shadowed, "shadow bit 0"
+    assert not svm_irq(0x202, 2).shadowed, "bit 1 (GUEST_INTERRUPT_MASK) is no shadow"
+    0
+
+# VMX: RFLAGS.IF, and blocking by STI (bit 0) or MOV SS (bit 1) of the
+# guest interruptibility state. Blocking by NMI (bit 3) masks no vector.
+[[test]]
+fn test_vmx_irq_reads_if_and_sti_or_mov_ss_blocking() -> i32
+    let open: GuestIrq = vmx_irq(0x202, 0)
+    assert open.interrupts_on and not open.shadowed, "IF set, nothing blocking"
+    assert vmx_irq(0x202, 1).shadowed, "blocking by STI"
+    assert vmx_irq(0x202, 2).shadowed, "blocking by MOV SS"
+    assert not vmx_irq(0x202, 8).shadowed, "blocking by NMI masks no vector"
+    assert not vmx_irq(0x2, 0).interrupts_on, "IF clear"
+    0
+
+# An event whose delivery an exit cut short goes in again unchanged, and
+# whatever the guest's IF: it was already being delivered.
+[[test]]
+fn test_redelivery_returns_a_cut_short_event_unchanged() -> i32
+    match redelivery(0x80000B0E)
+        Some(event) =>
+            assert event == 0x80000B0E, "the #PF with its error-code flag, unchanged"
+        None =>
+            assert false, "a valid EXITINTINFO is redelivered"
+    match redelivery(0x0000000E)
+        Some(_) =>
+            assert false, "no valid bit, nothing to redeliver"
+        None => pass
+    0

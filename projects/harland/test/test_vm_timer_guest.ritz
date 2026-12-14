@@ -8,7 +8,9 @@ import vm.guest {
     GUEST_BEAT_AT, GUEST_STOP_AT, GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
     guest_write_ping_page, GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT,
     GUEST_PING_ROUNDS_MAX, GUEST_SYS_IPI, GUEST_SYS_IDLE, GUEST_PING_TEXT_AT,
-    GUEST_PING_TEXT_LEN, GUEST_SYS_WRITE,
+    GUEST_PING_TEXT_LEN, GUEST_SYS_WRITE, guest_write_masked_page, GUEST_MASKED_VECTOR,
+    GUEST_MASKED_PHASE_AT, GUEST_MASKED_ECX_AT, GUEST_MASKED_MISSED, GUEST_MASKED_SPINS,
+    guest_write_iret_page, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
 }
 import syscall.numbers { Syscall }
 
@@ -148,8 +150,9 @@ fn test_ping_guest_takes_turns_and_wakes_its_sibling() -> i32
         assert u32_at(@page, at + 32) == ((1 - k) as u32), "edi = the sibling"
         assert u32_at(@page, at + 37) == GUEST_PING_VECTOR[1 - k], "esi = the sibling's vector"
         assert jump_target(@page, at + 44) == at, "back to the top after the IPI"
-        assert page[idle] == 0xB8 and u32_at(@page, idle + 1) == GUEST_SYS_IDLE, "eax = VmIdle"
-        assert jump_target(@page, idle + 8) == at, "back to the top after the idle"
+        assert page[idle] == 0xFB, "sti: the sibling's vector waits for IF"
+        assert page[idle + 1] == 0xB8 and u32_at(@page, idle + 2) == GUEST_SYS_IDLE, "eax = VmIdle"
+        assert jump_target(@page, idle + 9) == at, "back to the top after the idle"
         assert u32_at(@page, done + 1) == GUEST_SYS_WRITE, "eax = Write"
         let text: u32 = (GUEST_GPA as u32) + (GUEST_PING_TEXT_AT as u32)
         assert u32_at(@page, done + 11) == text, "esi = the ping text"
@@ -175,4 +178,56 @@ fn test_ping_guest_refuses_no_rounds_and_too_many() -> i32
     let over: u32 = GUEST_PING_ROUNDS_MAX + 1
     assert not guest_write_ping_page(@page, GUEST_GPA, guest_hyper_op(false), over), "past the max"
     assert not guest_write_ping_page(@page, GUEST_GPA + 1, guest_hyper_op(false), 5), "not a page"
+    0
+
+# The masked-vector guest: VmIpi to itself with IF clear, the phase store,
+# the count into ecx, sti and a nop, the count-down, then the missed marker;
+# its vector's handler stores ecx and halts with the phase word in eax.
+[[test]]
+fn test_masked_guest_sets_its_phase_and_count_before_it_enables_interrupts() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_masked_page(@page, GUEST_GPA, guest_hyper_op(false)), "image"
+    let phase: u32 = (GUEST_GPA + (GUEST_MASKED_PHASE_AT as u64)) as u32
+    assert page[0] == 0xB8 and u32_at(@page, 1) == GUEST_SYS_IPI, "eax = VmIpi"
+    assert page[5] == 0xBF and u32_at(@page, 6) == 0, "edi = its own ordinal"
+    assert page[10] == 0xBE and u32_at(@page, 11) == GUEST_MASKED_VECTOR, "esi = the vector"
+    assert page[15] == 0x0F and page[16] == 0x01 and page[17] == 0xD9, "VMMCALL"
+    assert page[18] == 0xC7 and page[19] == 0x05, "mov dword [phase], imm32"
+    assert u32_at(@page, 20) == phase and u32_at(@page, 24) == 1, "phase = 1"
+    assert page[28] == 0xB9 and u32_at(@page, 29) == GUEST_MASKED_SPINS, "ecx = the count"
+    assert page[33] == 0xFB, "sti after the phase and the count"
+    assert page[34] == 0x90, "a nop in the sti's shadow"
+    assert page[35] == 0x49, "dec ecx"
+    assert page[36] == 0x75 and jump_target(@page, 36) == 35, "jnz back to the dec"
+    assert page[38] == 0xB8 and u32_at(@page, 39) == GUEST_MASKED_MISSED, "eax = missed"
+    assert page[43] == 0xF4, "halt"
+    let handler: u32 = (GUEST_GPA + (GUEST_IRQ_AT as u64)) as u32
+    assert gate_target(@page, GUEST_MASKED_VECTOR) == handler, "gate to the handler"
+    assert page[GUEST_IRQ_AT] == 0xA1 and u32_at(@page, GUEST_IRQ_AT + 1) == phase, "eax = phase"
+    let ecx_at: u32 = (GUEST_GPA + (GUEST_MASKED_ECX_AT as u64)) as u32
+    assert page[GUEST_IRQ_AT + 5] == 0x89 and page[GUEST_IRQ_AT + 6] == 0x0D, "mov [abs32], ecx"
+    assert u32_at(@page, GUEST_IRQ_AT + 7) == ecx_at, "into the ecx word"
+    assert page[GUEST_IRQ_AT + 11] == 0xF4, "the handler halts"
+    0
+
+# The iret guest: arm the timer, sti, hlt, then halt with the after marker;
+# the timer's handler stores its return address and irets.
+[[test]]
+fn test_iret_guest_records_its_return_address_and_irets() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_iret_page(@page, GUEST_GPA, guest_hyper_op(false), CYCLES), "image"
+    assert page[0] == 0xB8 and u32_at(@page, 1) == GUEST_SYS_TIMER, "eax = VmTimer"
+    assert page[5] == 0xBF and u32_at(@page, 6) == GUEST_VECTOR, "edi = the timer's vector"
+    assert page[10] == 0xBE and u32_at(@page, 11) == CYCLES, "esi = the wait"
+    assert page[18] == 0xFB and page[19] == 0xF4, "sti, then hlt in its shadow"
+    assert GUEST_IRET_PAST_HLT == 20, "the instruction after the hlt"
+    assert page[20] == 0xB8 and u32_at(@page, 21) == GUEST_IRET_AFTER, "eax = after"
+    assert page[25] == 0xF4, "halt with no timer armed"
+    let handler: u32 = (GUEST_GPA + (GUEST_IRQ_AT as u64)) as u32
+    assert gate_target(@page, GUEST_VECTOR) == handler, "gate to the handler"
+    assert page[GUEST_IRQ_AT] == 0x8B and page[GUEST_IRQ_AT + 1] == 0x04, "mov eax, [esp]"
+    assert page[GUEST_IRQ_AT + 2] == 0x24, "the sib byte for [esp]"
+    let ret_at: u32 = (GUEST_GPA + (GUEST_IRET_RET_AT as u64)) as u32
+    assert page[GUEST_IRQ_AT + 3] == 0xA3 and u32_at(@page, GUEST_IRQ_AT + 4) == ret_at, "store it"
+    assert page[GUEST_IRQ_AT + 8] == 0xCF, "iret"
     0
