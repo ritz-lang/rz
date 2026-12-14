@@ -134,7 +134,28 @@ fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
     true
 
 # The host read blocks, so the kernel can run the other end of the pipe.
-fn finish_read(window: Span<u8>, base: u64)
+# How long the host may wait for a guest's terminal input. Taking turns,
+# the guest is stopped anyway, so until input comes; with its vCPUs running
+# at once, one slice, so the owner gets back to serving the other vCPUs.
+enum InputWait
+    Block
+    Slice
+
+# True when `fd` has input, or is not pollable (the read decides), within
+# what `wait` allows.
+fn input_ready(fd: i32, wait: InputWait) -> bool
+    match wait
+        InputWait.Block =>
+            await_input(fd)
+            true
+        InputWait.Slice =>
+            match wait_readable(fd, INPUT_SLICE_MS)
+                Ok(ready) => ready
+                Err(_) => true
+
+# Finish the read posted at the slot `base`, or, with no input within
+# `wait`, leave it posted: false then.
+fn finish_read(window: Span<u8>, base: u64, wait: InputWait) -> bool
     let fd_u: u64 = u64_at(window, base + 16)
     let gpa: u64 = u64_at(window, base + 24)
     let len_u: u64 = u64_at(window, base + 32)
@@ -149,7 +170,8 @@ fn finish_read(window: Span<u8>, base: u64)
     if n == 0
         result = 0
     else
-        await_input(fd_u as i32)
+        if not input_ready(fd_u as i32, wait)
+            return false
         match borrowed.read(span_from_ptr<u8>(@buf[0], n))
             Ok(got) =>
                 if got > 0
@@ -162,6 +184,7 @@ fn finish_read(window: Span<u8>, base: u64)
             Err(e) => result = -(e.code() as i64)
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
+    true
 
 # Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
 # was seen not to wake for a later write from the master, while a poll
@@ -175,11 +198,13 @@ fn await_input(fd: i32)
             Err(_) => return            # not pollable: the read decides
 
 # Wait until the slot's fd has input, or its limit in milliseconds passes.
-fn finish_wait(window: Span<u8>, base: u64)
+# A wait for ever that `wait` cuts short stays posted: false then.
+fn finish_wait(window: Span<u8>, base: u64, wait: InputWait) -> bool
     let fd: i32 = u64_at(window, base + 16) as i32
     let limit: u64 = u64_at(window, base + 32)
     if limit == WAIT_FOREVER
-        await_input(fd)
+        if not input_ready(fd, wait)
+            return false
     else
         let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
         match wait_readable(fd, ms)
@@ -187,6 +212,7 @@ fn finish_wait(window: Span<u8>, base: u64)
             Err(_) => pass              # the guest polls again on the next pass
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
+    true
 
 # Answer the socket call staged at the slot's address, in the stage.
 fn finish_net(window: Span<u8>, base: u64)
@@ -203,8 +229,10 @@ fn finish_net_close(window: Span<u8>, base: u64)
     put_u64_at(window, base, STATE_DONE)
 
 # Socket calls first: a terminal wait may last until a key, and a guest
-# that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>)
+# that posted a socket call is waiting on it, not on the terminal. True when
+# a read or wait is left posted, its input not there within `wait`.
+fn service_ring(window: Span<u8>, wait: InputWait) -> bool
+    var waiting: bool = false
     var served_net: bool = false
     for i in 0..RING_COUNT
         let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
@@ -220,9 +248,12 @@ fn service_ring(window: Span<u8>)
         let state: u64 = u64_at(window, base)
         let op: u64 = u64_at(window, base + 8)
         if state == STATE_SUBMITTED and op == OP_READ
-            finish_read(window, base)
+            if not finish_read(window, base, wait)
+                waiting = true
         else if state == STATE_SUBMITTED and op == OP_WAIT and not served_net
-            finish_wait(window, base)
+            if not finish_wait(window, base, wait)
+                waiting = true
+    waiting
 
 fn guest_code(window: Span<u8>) -> i32
     let magic: u64 = u64_at(window, EXIT_GPA)
@@ -326,9 +357,6 @@ fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<
             return Err(RunError.Guest("guest halted"))
         if not take_park(window, k)
             return Err(RunError.Guest("guest halted"))
-        spins += 1
-        if spins > SPIN_CAP
-            return Err(RunError.Guest("guest halted"))
         let resume: u64 = u64_at(window, RESUME_GPA)
         if resume == 0
             return Err(RunError.Guest("guest halted"))
@@ -343,7 +371,11 @@ fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<
                 Err(e) => return Err(RunError.Host("rip", e))
             guest.start(1)?
             vcpu1_started = true
-        service_ring(window)
+        # A park spent waiting for input is not a spin.
+        if not service_ring(window, InputWait.Slice)
+            spins += 1
+            if spins > SPIN_CAP
+                return Err(RunError.Guest("guest halted"))
         match vcpu_set_rip(guest.vcpus[k], resume)
             Ok(_) => pass
             Err(e) => return Err(RunError.Host("rip", e))
@@ -389,7 +421,7 @@ fn resumed_in_turn(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<
             if coded_b >= 0
                 return Ok(coded_b)
             put_u64_at(window, PARK_GPA, 0)
-        service_ring(window)
+        let _waiting: bool = service_ring(window, InputWait.Block)
         put_u64_at(window, CPU_GPA, 0)
         match vcpu_set_rip(guest.vcpus[0], resume)
             Ok(_) => pass
