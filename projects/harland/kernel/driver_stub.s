@@ -1047,6 +1047,7 @@ driver_stub_start:
     jne .Lservice_fail
     movq $SYS_SHM_MAP, %rax
     movq WE_HANDLE(%r12), %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     cmpq $ERRNO_PERM, %rax
     je .Lservice_refused
@@ -1115,6 +1116,7 @@ driver_stub_start:
     movl $3, %r15d                       # 3: map the link page
     movq $SYS_SHM_MAP, %rax
     movq %r13, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     testq %rax, %rax
     jle .Llink_fail
@@ -1200,6 +1202,7 @@ driver_stub_start:
     movl $3, %r15d                       # 3: map the address page
     movl $SYS_SHM_MAP, %eax
     movq %r13, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     testq %rax, %rax
     jle .Laddr_fail
@@ -1381,6 +1384,7 @@ driver_stub_start:
     movl $1, %r15d                       # 1: map the object
     movq $SYS_SHM_MAP, %rax
     movabsq $RETIRE_H, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     testq %rax, %rax
     jle .Lretire_fail
@@ -1425,6 +1429,7 @@ driver_stub_start:
     movl $6, %r15d                       # 6: the handle is gone
     movq $SYS_SHM_MAP, %rax
     movabsq $RETIRE_H, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     cmpq $ERRNO_PERM, %rax
     jne .Lretire_fail
@@ -1473,6 +1478,7 @@ driver_stub_start:
     movl $5, %r15d                       # 5: map the new one at a new address
     movq $SYS_SHM_MAP, %rax
     movq %r13, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     cmpq %rbp, %rax
     jle .Lretire_fail
@@ -1633,6 +1639,7 @@ driver_stub_start:
     movl $1, %r15d                       # 1: map the frame object, store
     movq $SYS_SHM_MAP, %rax
     movabsq $RETIRE_H, %rdi
+    xorl %esi, %esi                      # least 0: no size check, address only
     syscall
     testq %rax, %rax
     jle .Lquiesce_fail
