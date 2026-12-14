@@ -169,6 +169,7 @@ itself.
 10. [Mathematics](#mathematics)
     - [math.bits](#mathbits) - Float bits, classification, `scalbn`, `sqrt`
     - [math.f32](#mathf32) - f32 rounding, min, max and clamp for layout math
+    - [math.f64](#mathf64) - f64 min and max
     - [math.exp](#mathexp) - exp, log and expm1 family for `f64`
     - [math.pow](#mathpow) - `pow(x, y)` = x^y
     - [math.trig](#mathtrig) - sin, cos, tan, their inverses, atan2
@@ -3335,7 +3336,7 @@ page-aligned object and holds its packed `CAP_TYPE_SHM` handle;
 | `Shm.create` | `fn(size: i64) -> Result<Shm, Errno>` | A new object, rounded up to pages; `Err(Inval)` for an empty or over-1-TiB request, `Err(NoMem)` when the kernel is full, `Err(Perm)` with no capability table |
 | `Shm.from_handle` | `fn(handle: i64, size: i64) -> Result<Shm, Errno>` | A Shm for a handle another process granted; `Err(Inval)` unless the size is a positive whole number of pages |
 | `Shm.size` | `fn() -> i64` | The object's bytes |
-| `Shm.map` | `fn() -> Result<Span<u8>, Errno>` | Map it into the caller and return its bytes; writable with the WRITE right; `Err(Perm)` without a handle, `Err(NoDev)` for a retired object |
+| `Shm.map` | `fn() -> Result<Span<u8>, Errno>` | Map it into the caller and return its bytes; writable with the WRITE right; `Err(Perm)` without a handle, `Err(Inval)` when the object is smaller than the Shm's size, `Err(NoDev)` for a retired object |
 | `Shm.grant_to` | `fn(pid: i32, rights: i64) -> Result<i64, Errno>` | Give `pid` a handle with `rights` and return that process's packed handle to send it; needs GRANT |
 | `Shm.revoke` | `fn() -> Result<(), Errno>` | Drop the caller's handle; the last one unmaps the object and frees its pages |
 
@@ -6093,6 +6094,29 @@ fn main() -> i32
         0
     else
         1
+```
+
+### math.f64
+
+**Module**: `ritzlib.math.f64`
+
+`min_f64` and `max_f64`, with math.f32's IEEE 754 `minimumNumber` /
+`maximumNumber` rules: one NaN operand is ignored, and `-0.0` orders below
+`+0.0`.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `min_f64` / `max_f64` | `fn(a: f64, b: f64) -> f64` | The smaller / larger; NaN only when both are |
+
+```ritz
+import ritzlib.math.f64 { max_f64 }
+
+# The share of a light a surface facing it at `cosine` receives.
+fn received(cosine: f64) -> f64
+    max_f64(cosine, 0.0)
+
+fn main() -> i32
+    if received(-0.5) == 0.0 and received(0.75) == 0.75 then 0 else 1
 ```
 
 ### math.exp

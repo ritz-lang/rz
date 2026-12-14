@@ -98,7 +98,8 @@ AREAS = {
     "cwd": ["sys_getcwd_impl", "sys_chdir_impl", "sys_getcwd_handler", "sys_chdir_handler"],
     "input": ["sys_input_poll_impl", "sys_input_read_impl", "sys_input_poll_handler", "sys_input_read_handler",
               "sys_input_axis_handler"],
-    "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
+    "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler",
+                    "sys_fb_present_handler"],
     # IvshmemMap (213): map a QEMU ivshmem-plain BAR into the caller.
     "ivshmem": ["sys_ivshmem_map_handler"],
     # GpuSubmit (0x705) and GpuMap (0x706): one virtio-gpu command, and the
@@ -348,8 +349,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # and its host window; 120 with DeviceAssign and DeviceFreeze (0x809,
     # 0x80A); 124 with VcpuStart and VcpuWait (0xC09, 0xC0A, a vCPU on a
     # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
-    # process is refused: only a guest makes them.
-    assert len(regs) == 124, regs
+    # process is refused: only a guest makes them; 125 with FbPresent
+    # (0x707).
+    assert len(regs) == 125, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

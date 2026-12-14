@@ -145,7 +145,7 @@ by blocking.
 | Cap | `0x4xx` | `CapGrant` 0x401, `CapRevoke` 0x402, `CapDerive` 0x403, `NsNarrow` 0x406, `CapClose` 0x407 |
 | Time | `0x5xx` | `Nanosleep` 0x501, `ClockGettime` 0x502 |
 | Tty | `0x6xx` | `TtySetfg` 0x601, `PtyOpen` 0x604, `TtyAttach` 0x607 |
-| Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702 |
+| Display | `0x7xx` | `FbInfo` 0x701, `FbMap` 0x702, `FbPresent` 0x707 |
 | Driver | `0x8xx` | `DrvIrqWait` 0x801, `DrvMmioMap` 0x802, `DrvDmaAlloc` 0x803, `InputPoll` 0x806 |
 | Net | `0x9xx` | `NetAttach` 0x904, `ResolverServe` 0x906 |
 | Shm | `0xAxx` | `ShmMap` 0xA01, `ShmWait` 0xA02, `ShmCreate` 0xA04 |
@@ -254,7 +254,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 - **Gated by capability type:**
   - files: NAMESPACE;
   - power: POWER;
-  - `FbMap`: DISPLAY;
+  - `FbMap`, `FbPresent`: DISPLAY;
   - input: INPUT;
   - setting the clock: CLOCK;
   - IPC: CHANNEL.
@@ -470,7 +470,12 @@ nothing. The kernel starts netd itself, and `resolvd` restarts itself
 - **The framebuffer.** The kernel owns the scanout (GOP or virtio-gpu).
   `FbMap` maps it into a process that holds DISPLAY (WRITE). Ownership is a
   stack: when the last holder exits, the kernel console takes the screen
-  back ([`K/drivers/display/`](../kernel/src/drivers/display/)). Input
+  back ([`K/drivers/display/`](../kernel/src/drivers/display/)). On
+  virtio-gpu a 30 Hz tick copies the whole frame to the host until the
+  owner calls `FbPresent(x, y, w, h)` once its frame is whole: the kernel
+  then transfers that rectangle, waits for the host, flushes it, and the
+  tick stands down for that display epoch, so no half-painted frame is
+  shown and nothing is copied while the screen is still. Input
   (`InputPoll`/`InputRead`) needs INPUT. Only init holds either at boot, and
   it seeds them to exactly one process.
 - **v1** (`mode=prism`, today's default desktop) is one process,

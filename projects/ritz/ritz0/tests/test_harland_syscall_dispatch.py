@@ -89,7 +89,7 @@ DISPATCHED = {
     "Readdir", "Spawn", "SpawnArgs", "SpawnBg", "Wait", "ChannelCreate", "IpcSend",
     "IpcRecv", "IpcClose", "CapGrant", "CapRevoke", "CapClose", "CapDerive", "CapInfo",
     "CapCheck", "NsNarrow", "Mmap", "Munmap", "Getcwd", "Chdir", "Symlink", "Readlink", "Lstat", "Fsync", "InputPoll", "InputRead", "InputAxis", "DeviceAssign", "DeviceFreeze",
-    "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "IvshmemMap", "GpuSubmit", "GpuMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
+    "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "FbPresent", "IvshmemMap", "GpuSubmit", "GpuMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
@@ -185,7 +185,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 125, len(abi)
+    assert len(abi) == 126, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8

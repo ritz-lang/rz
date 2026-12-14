@@ -53,7 +53,7 @@ import ritzlib.timer { CLOCK_REALTIME, clock_gettime }
 
 import auth.account { BUILTIN_ACCOUNT }
 import backend.gop { Gop }
-import backend.harland_fb { gop_open }
+import backend.harland_fb { gop_open, present }
 import input.deliver { is_pointer_event }
 import input.display_follow { DisplayFollower }
 import input.key_event {
@@ -63,6 +63,7 @@ import input.keyboard { KeyboardState }
 import ritzlib.input { input_poll }
 import session.art { SPLASH_ART, Scenery, WALLPAPER_ART, load_picture, scenery_for, wallpaper_for }
 import session.desk { LoginOutcome, Phase, SPLASH, Session, session_paint }
+import session.guest_rate { GuestRate, RateReport }
 import session.hold { FrameClock }
 import session.tile { CANVAS }
 import session.launches { forward_launches }
@@ -87,6 +88,9 @@ const SLOW_FRAME_MS: i64 = 50
 # How long between drawn guest frames, and how fast the cube turns.
 const GUEST_FRAME_MS: i64 = 200
 const GUEST_SPIN: f64 = 0.9
+# While a renderer shares a guest tile, the loop parks this briefly, so a
+# frame it publishes reaches the next present on time.
+const SHARED_IDLE_MS: i64 = 2
 # The fastest the desktop repaints while a shell's output is streaming. The
 # pump keeps draining between paints, so a fast producer costs one frame per
 # interval, not one per read.
@@ -96,9 +100,19 @@ const FRAME_MS: i64 = 16
 fn paint(s: @&Session, gop: @&Gop)
     let start: Instant = Instant.now()
     session_paint(s, gop)
+    show(gop)
     let took: i64 = start.elapsed().as_millis()
     if took >= SLOW_FRAME_MS
         print("prism: frame {took}ms\n")
+
+# Present the frame just painted. A device that stopped answering is
+# reported once; the session keeps painting.
+fn show(gop: @&Gop)
+    match present(gop)
+        Ok(_) => pass
+        Err(e) =>
+            if gop.count_failed_present() == 1
+                print("prism: present failed: {e.message()}\n")
 
 # The picture at `path`, or a plain `rgb` when it can't be loaded: the
 # session still runs, and the reason is on the console.
@@ -330,8 +344,10 @@ fn run_workspace<C: ControlPort>(
     var painted_at: Instant = started
     var panda_at: Instant = started
     var lag: PointerLag = PointerLag.new(POINTER_BUDGET_US)
+    var rate: GuestRate = GuestRate.new(0)
     loop
         var changed: bool = false
+        var fresh_guest: bool = false
         var streaming: bool = false
         var moved: bool = false
         let was_held: bool = clock.holds()
@@ -386,6 +402,7 @@ fn run_workspace<C: ControlPort>(
         # anything is repainted, so neither can hold it back.
         if moved and clock.paint_after_input()
             workspace_place_cursor(ws, gop)
+            show(gop)
             lag.shown(started.elapsed().as_micros())
         if ws.pump()
             changed = true
@@ -412,27 +429,47 @@ fn run_workspace<C: ControlPort>(
                 None => pass
         # A guest tile turns at its own frame interval, whether or not the
         # shell produced anything. A client that owns the frame is the picture.
+        # A renderer's frame is shown as soon as it is published, at most
+        # once a FRAME_MS: the present clock the renderer's frame callback
+        # paces it to.
+        let sharing: bool = ws.has_guest() and ws.shares_guest()
         if ws.has_guest() and clock.paint_after_input()
+            let interval: i64 = if sharing then FRAME_MS else GUEST_FRAME_MS
             match Instant.now().duration_since(frame_at)
                 Some(waited) =>
-                    if waited.as_millis() >= GUEST_FRAME_MS
-                        ws.spin_guests(seconds_since(started) * GUEST_SPIN)
-                        frame_at = Instant.now()
-                        changed = true
+                    if waited.as_millis() >= interval
+                        if ws.spin_guests(seconds_since(started) * GUEST_SPIN)
+                            changed = true
+                            fresh_guest = sharing
+                            frame_at = Instant.now()
+                        else if not sharing
+                            frame_at = Instant.now()
                 None => pass
+        if sharing
+            match rate.report(started.elapsed().as_micros())
+                Some(r) => report_rate(@r)
+                None => pass
+        else
+            rate = GuestRate.new(started.elapsed().as_micros())
         # While output streams, the paint waits for the frame interval; the
         # workspace stays dirty, so the paint after the last burst still comes.
         let paced: bool = streaming and painted_at.elapsed().as_millis() < FRAME_MS
         if changed and clock.paint_after_input() and not paced
+            let paint_at: Instant = Instant.now()
             workspace_paint(ws, gop)
+            show(gop)
             painted_at = Instant.now()
+            if fresh_guest
+                let drawn: i64 = ws.shared_frame_micros().unwrap_or(0)
+                let now_us: i64 = started.elapsed().as_micros()
+                rate.shown(now_us, drawn, paint_at.elapsed().as_micros())
             lag.shown(started.elapsed().as_micros())
         match lag.settle(started.elapsed().as_micros())
             Some(r) => report_flick(@r)
             None => pass
         if not changed
             let parked: i64 = started.elapsed().as_micros()
-            match idle(keys)
+            match idle(keys, if sharing then SHARED_IDLE_MS else IDLE_MS)
                 Some(how) => lag.parked(parked, started.elapsed().as_micros(), how)
                 None => pass
 
@@ -440,17 +477,24 @@ fn run_workspace<C: ControlPort>(
 # when the session reads the input device, and say how the wait ended.
 # Without the device, or where the kernel refuses the wait, it sleeps, as a
 # poll loop, and says None.
-fn idle(keys: bool) -> Option<ParkEnd>
+fn idle(keys: bool, ms: i64) -> Option<ParkEnd>
     if not keys
-        sleep_ms(IDLE_MS)
+        sleep_ms(ms)
         return None
     var watch: Watch = Watch.new()
     watch.add_input()
-    match watch.wait(duration_ms(IDLE_MS))
+    match watch.wait(duration_ms(ms))
         Ok(woke) => Some(if woke then ParkEnd.Input else ParkEnd.RanOut)
         Err(_) =>
-            sleep_ms(IDLE_MS)
+            sleep_ms(ms)
             None
+
+# A shared guest tile's frame rate over the last window, for COM1.
+fn report_rate(r: @RateReport)
+    var line: String = string_new()
+    r.write_line(@&line)
+    let text: StrView = line.as_view()
+    print("{text}")
 
 # The report of a flick that ended: a boot test reads it off COM1.
 fn report_flick(r: @FlickReport)

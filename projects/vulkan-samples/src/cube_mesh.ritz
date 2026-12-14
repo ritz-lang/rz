@@ -1,0 +1,208 @@
+# cube_mesh: the vertices `vulkan-samples cube` gives the GPU for one frame.
+#
+# The cube is Prism's guest-tile cube (prism gpu/cube): its faces and face
+# colours, turned by a yaw about Y and then tilted about X toward the
+# viewer, seen in perspective from a camera on +Z. The CPU projects each
+# vertex and leaves out the faces turned away; the cube is convex, so its
+# front faces never overlap, and the draw's depth test only confirms it.
+#
+# Each face is cut into a grid so the light can change across it. A vertex
+# is lit as Blinn-Phong in view space: ambient, plus a point key light up
+# and to the left of the camera, by the angle between the face normal and
+# the way to the light and fading with the square of the distance, plus a
+# white highlight where the normal is halfway between the light and the
+# eye. The GPU interpolates the lit colours across each triangle.
+#
+# A vertex is hello_triangle's: a vec3 position (NDC, already divided) and
+# a vec3 colour, 24 bytes, which its own shaders draw unchanged.
+
+import ritzlib.endian { endian_write_f32_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.f64 { max_f64 }
+import ritzlib.math.trig { sin, cos }
+import ritzlib.span { Span, span_from_vec }
+
+import prism.gpu.cube { CORNERS_PER_FACE, Face, Rgb, Vec3, cube_faces }
+
+# Bytes in one vertex: position, then colour.
+pub const CUBE_STRIDE: i64 = 24
+# The most faces a convex cube shows at once.
+const MAX_SHOWN: i64 = 3
+# Cells along each edge of a face.
+const GRID: i64 = 4
+const CELL_VERTICES: i64 = 6
+const FACE_VERTICES: i64 = GRID * GRID * CELL_VERTICES
+# The most bytes one frame's mesh takes: three faces.
+pub const CUBE_MESH_BYTES: i64 = MAX_SHOWN * FACE_VERTICES * CUBE_STRIDE
+
+# The camera sits CAMERA_DISTANCE out on +Z looking at the centre. A point
+# lands at FOCAL * x / distance; the cube's widest turn stays inside the frame.
+const CAMERA_DISTANCE: f64 = 3.0
+const FOCAL: f64 = 2.0
+# Depth is the distance from the camera, mapped from [NEAR, FAR] to [0, 1].
+const NEAR: f64 = 1.0
+const FAR: f64 = 5.0
+# A face whose normal points toward the eye by less than this is edge-on,
+# and not drawn.
+const FACING: f64 = 0.0001
+# The face centre of a cube of half-extent 1/2 is half its outward normal.
+const CENTRE_TO_NORMAL: f64 = 2.0
+
+const AMBIENT: f64 = 0.22
+const DIFFUSE: f64 = 0.78
+const SPECULAR: f64 = 0.6
+# The highlight's sharpness: the half-vector cosine squared this many times
+# (a Phong exponent of 2^4 = 16).
+const SHINE_SQUARINGS: i64 = 4
+# The key light, in view space (+Y up, +Z toward the eye).
+const LIGHT_AT: Dir = Dir { x: -2.0, y: 3.0, z: 2.5 }
+# The distance squared at which the key light is at full strength: the
+# cube's centre. Nearer is brighter, farther dimmer.
+const LIGHT_FULL_AT: f64 = 19.25
+
+# A direction or point in view space, in f64 for the lighting.
+struct Dir
+    x: f64
+    y: f64
+    z: f64
+
+impl Dir
+    fn plus(self: Dir, o: Dir) -> Dir
+        Dir { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+
+    fn minus(self: Dir, o: Dir) -> Dir
+        Dir { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+
+    fn scaled(self: Dir, k: f64) -> Dir
+        Dir { x: self.x * k, y: self.y * k, z: self.z * k }
+
+    fn dot(self: Dir, o: Dir) -> f64
+        self.x * o.x + self.y * o.y + self.z * o.z
+
+    # This direction at unit length; zero stays zero.
+    fn unit(self: Dir) -> Dir
+        let len: f64 = sqrt(self.dot(self))
+        if len > 0.0 then self.scaled(1.0 / len) else self
+
+# The cube's turn: a yaw about Y, then a tilt about X that brings the top
+# toward the eye.
+struct Pose
+    cos_yaw: f64
+    sin_yaw: f64
+    cos_tilt: f64
+    sin_tilt: f64
+
+impl Pose
+    fn new(yaw: f64, tilt: f64) -> Pose
+        Pose { cos_yaw: cos(yaw), sin_yaw: sin(yaw), cos_tilt: cos(tilt), sin_tilt: sin(tilt) }
+
+    # `p` turned into view space. A positive yaw is right-handed (prism
+    # gpu/cube); a positive tilt takes +Y toward +Z.
+    fn turned(self: @Pose, p: Dir) -> Dir
+        let x: f64 = p.x * self.cos_yaw + p.z * self.sin_yaw
+        let z: f64 = p.z * self.cos_yaw - p.x * self.sin_yaw
+        Dir {
+            x: x,
+            y: p.y * self.cos_tilt - z * self.sin_tilt,
+            z: z * self.cos_tilt + p.y * self.sin_tilt,
+        }
+
+# One frame's vertex buffer: `count` vertices of CUBE_STRIDE bytes.
+pub struct CubeMesh
+    bytes: Vec<u8>
+    count: i64
+
+impl CubeMesh
+    # The vertex bytes, as the draw uploads them.
+    pub fn vertices(self: @CubeMesh) -> Span<u8>
+        span_from_vec<u8>(@self.bytes).slice(0, self.count * CUBE_STRIDE)
+
+# The cube turned `yaw` radians about Y and tilted `tilt` toward the eye:
+# its front faces, projected and lit.
+pub fn cube_mesh(yaw: f64, tilt: f64) -> CubeMesh
+    let pose: Pose = Pose.new(yaw, tilt)
+    var mesh: CubeMesh = CubeMesh { bytes: vec_zeroed<u8>(CUBE_MESH_BYTES), count: 0 }
+    for face in cube_faces()
+        let corners: [CORNERS_PER_FACE]Dir = turned_corners(@pose, @face)
+        let normal: Dir = centre(@corners).scaled(CENTRE_TO_NORMAL)
+        if faces_eye(@corners, normal) and mesh.count + FACE_VERTICES <= MAX_SHOWN * FACE_VERTICES
+            put_face(@&mesh, @corners, normal, face.color.rgb())
+    mesh
+
+fn turned_corners(pose: @Pose, face: @Face) -> [CORNERS_PER_FACE]Dir
+    var out: [CORNERS_PER_FACE]Dir = [eye(); CORNERS_PER_FACE]
+    for i in 0..CORNERS_PER_FACE
+        out[i] = pose.turned(dir(face.corner[i]))
+    out
+
+fn dir(p: Vec3) -> Dir
+    Dir { x: p.x as f64, y: p.y as f64, z: p.z as f64 }
+
+fn eye() -> Dir
+    Dir { x: 0.0, y: 0.0, z: CAMERA_DISTANCE }
+
+fn centre(corners: @[CORNERS_PER_FACE]Dir) -> Dir
+    let c: [CORNERS_PER_FACE]Dir = *corners
+    c[0].plus(c[1]).plus(c[2]).plus(c[3]).scaled(0.25)
+
+# True when the face's front is toward the camera: the eye is on the
+# outward side of its plane.
+fn faces_eye(corners: @[CORNERS_PER_FACE]Dir, normal: Dir) -> bool
+    eye().minus(centre(corners)).unit().dot(normal) > FACING
+
+# The face as GRID x GRID cells, two triangles each. Corner 0 is the
+# origin of the face, corner 1 along u, corner 3 along v.
+fn put_face(mesh: @&CubeMesh, corners: @[CORNERS_PER_FACE]Dir, normal: Dir, rgb: Rgb)
+    let c: [CORNERS_PER_FACE]Dir = *corners
+    let u: Dir = c[1].minus(c[0])
+    let v: Dir = c[3].minus(c[0])
+    let step: f64 = 1.0 / (GRID as f64)
+    for row in 0..GRID
+        for col in 0..GRID
+            let a: Dir = grid_point(c[0], u, v, col, row, step)
+            let b: Dir = grid_point(c[0], u, v, col + 1, row, step)
+            let d: Dir = grid_point(c[0], u, v, col + 1, row + 1, step)
+            let e: Dir = grid_point(c[0], u, v, col, row + 1, step)
+            put_vertex(mesh, a, normal, rgb)
+            put_vertex(mesh, b, normal, rgb)
+            put_vertex(mesh, d, normal, rgb)
+            put_vertex(mesh, a, normal, rgb)
+            put_vertex(mesh, d, normal, rgb)
+            put_vertex(mesh, e, normal, rgb)
+
+fn grid_point(origin: Dir, u: Dir, v: Dir, col: i64, row: i64, step: f64) -> Dir
+    origin.plus(u.scaled((col as f64) * step)).plus(v.scaled((row as f64) * step))
+
+fn put_vertex(mesh: @&CubeMesh, p: Dir, normal: Dir, rgb: Rgb)
+    let at: i64 = mesh.count * CUBE_STRIDE
+    let out: Span<u8> = span_from_vec<u8>(@mesh.bytes)
+    let away: f64 = CAMERA_DISTANCE - p.z
+    let lit: Lit = light(p, normal)
+    endian_write_f32_le(out, at, (FOCAL * p.x / away) as f32)
+    endian_write_f32_le(out, at + 4, (-FOCAL * p.y / away) as f32)
+    endian_write_f32_le(out, at + 8, ((away - NEAR) / (FAR - NEAR)) as f32)
+    endian_write_f32_le(out, at + 12, shade(rgb.r, lit))
+    endian_write_f32_le(out, at + 16, shade(rgb.g, lit))
+    endian_write_f32_le(out, at + 20, shade(rgb.b, lit))
+    mesh.count += 1
+
+# How a vertex is lit: the share of its own colour, and the white added.
+struct Lit
+    colour: f64
+    white: f64
+
+fn light(p: Dir, normal: Dir) -> Lit
+    let to_light: Dir = LIGHT_AT.minus(p)
+    let falloff: f64 = LIGHT_FULL_AT / to_light.dot(to_light)
+    let toward: Dir = to_light.unit()
+    let diffuse: f64 = max_f64(normal.dot(toward), 0.0)
+    let to_eye: Dir = eye().minus(p).unit()
+    var shine: f64 = if diffuse > 0.0 then max_f64(normal.dot(toward.plus(to_eye).unit()), 0.0) else 0.0
+    for _ in 0..SHINE_SQUARINGS
+        shine = shine * shine
+    Lit { colour: AMBIENT + DIFFUSE * diffuse * falloff, white: SPECULAR * shine * falloff }
+
+fn shade(channel: u8, lit: Lit) -> f32
+    let c: f64 = (channel as f64) / 255.0 * lit.colour + lit.white
+    (if c > 1.0 then 1.0 else c) as f32

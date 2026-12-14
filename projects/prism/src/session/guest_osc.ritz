@@ -2,14 +2,16 @@
 #
 # The request is a private OSC: ESC ] 5465 ; name, ended by BEL or by ST
 # (ESC backslash). It is how a command running on the shell's pty asks the
-# session for a tile beside the terminal; `vkcube` names the cube. `panda`
+# session for a tile beside the terminal; `vkcube` names the cube, and
+# `vkcube-gpu;<handle>` the cube a renderer draws into the shared frame
+# (protocol/guest_frame) it granted the session at that handle. `panda`
 # puts the panda window up and `panda-close` takes it down. `linux` and
 # `native` say who holds the terminal's foreground: sent just before a Linux
 # guest takes it and just after it gives it back. Every other byte, including
 # another program's OSC, goes to the terminal in the order it arrived.
 
 import ritzlib.option { Option }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 import term.screen { Cells }
 
@@ -18,12 +20,14 @@ const BEL: u8 = 0x07
 const ESC: u8 = 0x1B
 const OSC_PREFIX: StrView = "\e]5465;"
 const VKCUBE: StrView = "vkcube"
+const VKCUBE_GPU: StrView = "vkcube-gpu;"
 const PANDA: StrView = "panda"
 const PANDA_CLOSE: StrView = "panda-close"
 const LINUX: StrView = "linux"
 const NATIVE: StrView = "native"
-# The longest guest name accepted; a longer payload is not a request.
-const NAME_MAX: i64 = 16
+# The longest guest name accepted, room for `vkcube-gpu;` and any i64; a
+# longer payload is not a request.
+const NAME_MAX: i64 = 32
 
 # Where one stream's scan is.
 enum Scan
@@ -45,6 +49,7 @@ pub enum Foreground
 # The guest names the session answers.
 enum Request
     Cube        # `vkcube`: a tile for the cube beside the terminal
+    SharedCube(i64)     # `vkcube-gpu;<handle>`: the tile shows that shared frame
     Panda(PandaChange)  # `panda` / `panda-close`: the panda window
     Linux       # `linux`: a Linux guest takes the foreground
     Native      # `native`: the native shell has it back
@@ -61,6 +66,7 @@ pub struct GuestOsc
     buf: [NAME_MAX]u8       # the prefix matched, then the name
     len: i64
     panda: Option<PandaChange>  # the last panda request, until taken
+    frame: Option<i64>          # the last shared frame's handle, until taken
     foreground: Foreground      # set by the last `linux` or `native` request
 
 impl GuestOsc
@@ -70,6 +76,7 @@ impl GuestOsc
             buf: [0; NAME_MAX],
             len: 0,
             panda: None,
+            frame: None,
             foreground: Foreground.Native,
         }
 
@@ -86,6 +93,13 @@ impl GuestOsc
         self.panda = None
         change
 
+    # The shared frame handle of the last `vkcube-gpu` request since the
+    # previous take, once; None when there was none.
+    pub fn take_frame(self: @&GuestOsc) -> Option<i64>
+        let handle: Option<i64> = self.frame
+        self.frame = None
+        handle
+
     # How many leading bytes of `text` the scan passes straight to the
     # terminal: up to the next ESC while no request is in progress, none
     # while one is. The caller writes that run whole and feeds the rest.
@@ -97,8 +111,9 @@ impl GuestOsc
             Scan.NameEsc => 0
 
     # One byte of terminal output. Bytes that are not a request are written
-    # to `cells` in order; true when this byte completed a `vkcube` request,
-    # which the caller answers by giving the cube a tile.
+    # to `cells` in order; true when this byte completed a `vkcube` or
+    # `vkcube-gpu` request, which the caller answers by giving the cube a
+    # tile (and, for the second, the frame take_frame hands it).
     pub fn feed(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
         match self.scan
             Plain => self.feed_plain(cells, b)
@@ -191,6 +206,9 @@ impl GuestOsc
     fn take_request(self: @&GuestOsc, request: Request) -> bool
         match request
             Request.Cube => true
+            Request.SharedCube(handle) =>
+                self.frame = Some(handle)
+                true
             Request.Panda(change) =>
                 self.panda = Some(change)
                 false
@@ -213,7 +231,27 @@ impl GuestOsc
             return Some(Request.Linux)
         if self.name_is(NATIVE)
             return Some(Request.Native)
-        None
+        match self.frame_handle()
+            Some(handle) => Some(Request.SharedCube(handle))
+            None => None
+
+    # The handle after `vkcube-gpu;`: one or more decimal digits naming a
+    # positive i64. None for any other name.
+    fn frame_handle(self: @GuestOsc) -> Option<i64>
+        let start: i64 = VKCUBE_GPU.len
+        if self.len <= start
+            return None
+        for i in 0..start
+            if self.buf[i] != VKCUBE_GPU.get(i)
+                return None
+        let all: [u8] = @self.buf
+        let digits: StrView = strview_from_bytes(all[start..self.len])
+        for b in digits
+            if b < '0' or b > '9'
+                return None
+        match digits.parse_i64()
+            Some(n) => if n > 0 then Some(n) else None
+            None => None
 
     fn name_is(self: @GuestOsc, want: StrView) -> bool
         if self.len != want.len

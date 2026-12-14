@@ -255,7 +255,7 @@ Numbers sit past the last userspace ABI group. Framebuffer is 210–211. Debug i
 | 224 | `NetInfo` | user pointer | 0, or `Errno.NoDev` / `Errno.Fault` |
 | 225 | `NetAddr` | user pointer | 0, or `Errno.NoDev` / `Errno.Fault` |
 | 226 | `NetPublish` | `CAP_TYPE_SHM` handle | 0, or `Errno.Perm` / `Errno.Again` |
-| 227 | `ShmMap` | `CAP_TYPE_SHM` handle | user VA, or a negative errno |
+| 227 | `ShmMap` | `CAP_TYPE_SHM` handle; the bytes the caller will read, or 0 | user VA, or a negative errno (`Inval` when the object is smaller than the bytes asked) |
 | 228 | `NetAttach` | none | app `CAP_TYPE_SHM` handle, or a negative errno |
 | 229 | `ShmWait` | pointer to `WaitRequest` | 1 deadline, 2 events, or `Errno.Perm` / `Errno.Again` / `Errno.Inval` / `Errno.Fault` |
 | 230 | `ShmNotify` | `CAP_TYPE_SHM` handle, event | 0, or `Errno.Perm` / `Errno.Inval` / `Errno.NoDev` |

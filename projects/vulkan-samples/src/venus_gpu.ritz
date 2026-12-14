@@ -5,6 +5,8 @@
 # A draw whose shaders are the fixed triangle,
 # or whose descriptors this encoder can fill, renders a 6x6 image and is
 # read back. Anything else is refused before a command is submitted.
+# A square draw (`open_square`, `draw_square`) keeps its objects across
+# frames and reads back up to MAX_SIDE pixels a side: `vulkan-samples cube`.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
 import ritzlib.errno { Errno }
@@ -53,7 +55,11 @@ import venus_draw {
     stage_destroy_pipeline, stage_destroy_pool, stage_end, stage_fence, stage_framebuffer, stage_image, stage_image_id, stage_image_cube,
     stage_layout, stage_layout_sets, stage_layout_stages, stage_memory, stage_memory_address, stage_memory_query, stage_pass, stage_pass_inputs,
     stage_compute_pipeline, stage_pipeline, stage_pipeline_address, stage_pipeline_hello, stage_pipeline_mesh, stage_pipeline_patch, stage_pipeline_tasks, stage_pipeline_tex_index, stage_pool, stage_queue_get, clear_tex_index,
-    stage_record, stage_record_address, stage_record_address_draw, stage_record_dispatch, stage_record_draws, stage_record_mesh, stage_record_sets,
+    stage_record, stage_record_side, stage_color_image, stage_copy_side, stage_framebuffer_side,
+    stage_pipeline_square, square_bytes, MAX_SIDE, depth_image_id, depth_memory_id,
+    stage_depth_image, stage_depth_view, stage_pass_depth,
+    stage_record_address, stage_record_address_draw, stage_record_dispatch, stage_record_draws,
+    stage_record_mesh, stage_record_sets,
     stage_requirements, stage_requirements_id, stage_sampler, stage_set_layout, stage_compute_set_layout,
     stage_shader_module, stage_submit, stage_transition, stage_transition_layers, stage_update_buffer,
     stage_view, stage_view_id, stage_view_cube, stage_wait, stage_white, stage_fill, stage_fill_layers, stage_write_buffer, stage_write_buffer_range,
@@ -88,11 +94,11 @@ const PHYS_ID: u64 = 0x401
 const CAPSET_SCAN: u32 = 8
 
 # Mesa's ring: 64-byte slots for the atomics, then a power-of-two buffer.
-# The extra region is where a reply is written. The blob is larger than
-# the ring so the map is one host page multiple. The slot is 64 KiB so
+# The extra region is where a reply is written: room for the copy of a
+# MAX_SIDE square and its header, and the blob ends on a page. The slot is 64 KiB so
 # mobile_nerf's 33688-byte fragment fits in one command; the mask in
 # transact requires that size to be a power of two.
-const RESOURCE_BYTES: i64 = 131072
+const RESOURCE_BYTES: i64 = 143360
 const HEAD_AT: u64 = 0
 const TAIL_AT: u64 = 64
 const STATUS_AT: u64 = 128
@@ -103,7 +109,7 @@ const BUFFER_BYTES: i64 = 65536
 # matches the ring buffer, so a module and its header stay in one command.
 pub const CMD_BYTES: i64 = 65536
 const EXTRA_AT: u64 = 65728
-const EXTRA_BYTES: i64 = 8192
+const EXTRA_BYTES: i64 = 77632
 
 # Host nanoseconds before it considers the ring idle. Long enough that an
 # 8 second wait does not race an idle transition.
@@ -215,6 +221,14 @@ pub struct VenusGpu
     # The following draw must not destroy that device.
     addr_held: bool
     refs_addr: u64
+    # The side of the square open_square made, 0 when none is open.
+    square: u32
+    # A frame of the square came through one command at a time, so the
+    # next ones are drawn in one ring trip (draw_square).
+    square_checked: bool
+    # The last batched frame's fence and command pool are still alive: the
+    # next batch destroys them first.
+    square_held: bool
 
 impl VenusGpu
     # Map virtio-gpu, publish a Venus ring, and read the device name.
@@ -266,6 +280,9 @@ impl VenusGpu
             compute: vec_new<u8>(),
             addr_held: false,
             refs_addr: 0,
+            square: 0,
+            square_checked: false,
+            square_held: false,
         })
 
 # The device name in a vkGetPhysicalDeviceProperties reply. The reply
@@ -1032,6 +1049,13 @@ fn wait_ring(base: u64) -> Result<(), RunError>
 # Publish `bytes` and wait until the host has consumed them. The status
 # word is read before the tail store: a zero or idle ring needs one
 # notify, and a fatal ring is not written.
+# Where the next staged command goes, after one of `n` bytes at `at`; an
+# encoder that did not fit (n == 0) is an error.
+fn staged_at(at: i64, n: i64) -> Result<i64, RunError>
+    if n < 8
+        return Err(rejected("venus frame does not fit the command buffer"))
+    Ok(at + n)
+
 fn transact(base: u64, seq: u32, bytes: [u8]) -> Result<u32, RunError>
     if bytes.len == 0 or bytes.len > BUFFER_BYTES
         return Err(rejected("venus command does not fit the ring"))
@@ -3377,6 +3401,172 @@ impl VenusGpu
         if not self.pixels.push_span(reply.slice(at, at + FRAME_BYTES))
             return Err(rejected("venus frame does not fit"))
         Ok(())
+
+# A square draw that stays open across frames: `vulkan-samples cube`.
+impl VenusGpu
+    # Make the objects every frame of a `side`-pixel square draws with:
+    # a vertex buffer of `vertex_bytes`, the color image and its
+    # framebuffer, and the pipeline of `vert` and `frag`. A square already
+    # open is released first, with the device.
+    pub fn open_square(self: @&VenusGpu, side: u32, vert: [u8], frag: [u8],
+                       vertex_bytes: i64) -> Result<(), RunError>
+        if side < 1 or side > MAX_SIDE
+            return Err(rejected("venus square is not 1 to 128 pixels"))
+        if vertex_bytes < 4 or (vertex_bytes & 3) != 0
+            return Err(rejected("venus square has no vertex buffer"))
+        self.square = 0
+        self.renew()?
+        var cmd: [CMD_BYTES]u8 = [0; CMD_BYTES]
+        let query: i64 = stage_memory_query(@cmd)
+        self.submit_staged(@cmd, query, "venus memory properties", false)?
+        var props: [512]u8 = [0; 512]
+        copy_prefix(extra(self.ring_va), @props)
+        let made: i64 = stage_buffer(@cmd, vertex_bytes as u64)
+        self.submit_staged(@cmd, made, "venus create buffer", true)?
+        let asked: i64 = stage_requirements(@cmd, false)
+        self.submit_staged(@cmd, asked, "venus buffer requirements", false)?
+        let buf_need: MemNeed = need_from(extra(self.ring_va),
+                                        "venus buffer requirements are missing")?
+        let buf_type: u32 = venus_type_index(@props, buf_need.bits, "the vertex buffer")?
+        let buf_mem: i64 = stage_memory(@cmd, buffer_memory_id(), buf_need.size, buf_type)
+        self.submit_staged(@cmd, buf_mem, "venus allocate buffer memory", true)?
+        let bound: i64 = stage_bind_buffer(@cmd)
+        self.submit_staged(@cmd, bound, "venus bind buffer", true)?
+        let image: i64 = stage_color_image(@cmd, side)
+        self.submit_staged(@cmd, image, "venus create image", true)?
+        let image_asked: i64 = stage_requirements(@cmd, true)
+        self.submit_staged(@cmd, image_asked, "venus image requirements", false)?
+        let img_need: MemNeed = need_from(extra(self.ring_va),
+                                        "venus image requirements are missing")?
+        let img_type: u32 = venus_type_index(@props, img_need.bits, "the color image")?
+        let img_mem: i64 = stage_memory(@cmd, image_memory_id(), img_need.size, img_type)
+        self.submit_staged(@cmd, img_mem, "venus allocate image memory", true)?
+        let image_bound: i64 = stage_bind_image(@cmd)
+        self.submit_staged(@cmd, image_bound, "venus bind image", true)?
+        let view: i64 = stage_view(@cmd)
+        self.submit_staged(@cmd, view, "venus image view", true)?
+        self.place_square_depth(@cmd, @props, side)?
+        let pass: i64 = stage_pass_depth(@cmd)
+        self.submit_staged(@cmd, pass, "venus render pass", true)?
+        let fb: i64 = stage_framebuffer_side(@cmd, side)
+        self.submit_staged(@cmd, fb, "venus framebuffer", true)?
+        let vert_n: i64 = stage_shader_module(@cmd, vert, vertex_module_id())
+        self.submit_staged(@cmd, vert_n, "venus vertex shader", true)?
+        let frag_n: i64 = stage_shader_module(@cmd, frag, fragment_module_id())
+        self.submit_staged(@cmd, frag_n, "venus fragment shader", true)?
+        let layout: i64 = stage_layout(@cmd)
+        self.submit_staged(@cmd, layout, "venus pipeline layout", true)?
+        let pipe: i64 = stage_pipeline_square(@cmd, side)
+        self.submit_staged(@cmd, pipe, "venus pipeline", true)?
+        self.square = side
+        self.square_checked = false
+        self.square_held = false
+        Ok(())
+
+    # The square's depth image, its memory and its view.
+    fn place_square_depth(self: @&VenusGpu, cmd: [u8], props: [u8],
+                          side: u32) -> Result<(), RunError>
+        let image: i64 = stage_depth_image(cmd, side)
+        self.submit_staged(cmd, image, "venus depth image", true)?
+        let asked: i64 = stage_requirements_id(cmd, true, depth_image_id())
+        self.submit_staged(cmd, asked, "venus depth image requirements", false)?
+        let need: MemNeed = need_from(extra(self.ring_va),
+                                      "venus depth image requirements are missing")?
+        let index: u32 = venus_type_index(props, need.bits, "the depth image")?
+        let mem: i64 = stage_memory(cmd, depth_memory_id(), need.size, index)
+        self.submit_staged(cmd, mem, "venus allocate depth memory", true)?
+        let bound: i64 = stage_bind_id(cmd, true, depth_image_id(), depth_memory_id())
+        self.submit_staged(cmd, bound, "venus bind depth image", true)?
+        let view: i64 = stage_depth_view(cmd)
+        self.submit_staged(cmd, view, "venus depth view", true)?
+        Ok(())
+
+    # The side of the open square; 0 when none is.
+    pub fn square_side(self: @VenusGpu) -> u32
+        self.square
+
+    # Draw `count` vertices into the open square and read it back: its
+    # RGBA8 bytes, valid until the next draw. The command buffer and fence
+    # are made for the frame and released after it.
+    pub fn draw_square(self: @&VenusGpu, vertices: [u8], count: u32) -> Result<Span<u8>, RunError>
+        if self.square == 0
+            return Err(rejected("venus square is not open"))
+        if self.square_checked
+            return self.draw_square_batched(vertices, count)
+        let drawn: Span<u8> = self.draw_square_checked(vertices, count)?
+        self.square_checked = true
+        Ok(drawn)
+
+    # One frame in one ring trip: the commands of draw_square_checked,
+    # back to back. Each command points the reply window at the same place,
+    # so the last reply is the one left, and the copy goes last: the fence
+    # and the pool it used are destroyed at the start of the next batch.
+    # The first frame of a square goes through draw_square_checked, so a
+    # step the device refuses is named there.
+    fn draw_square_batched(self: @&VenusGpu, vertices: [u8],
+                           count: u32) -> Result<Span<u8>, RunError>
+        let side: u32 = self.square
+        var cmd: [CMD_BYTES]u8 = [0; CMD_BYTES]
+        let whole: [u8] = @cmd
+        var at: i64 = 0
+        if self.square_held
+            at = staged_at(at, stage_destroy_fence(whole[at..whole.len]))?
+            at = staged_at(at, stage_destroy_pool(whole[at..whole.len]))?
+        at = staged_at(at, stage_pool(whole[at..whole.len], self.queue_family))?
+        at = staged_at(at, stage_alloc_cb(whole[at..whole.len]))?
+        at = staged_at(at, stage_begin(whole[at..whole.len]))?
+        at = staged_at(at, stage_record_side(whole[at..whole.len], vertices, count, side))?
+        at = staged_at(at, stage_end(whole[at..whole.len]))?
+        at = staged_at(at, stage_fence(whole[at..whole.len]))?
+        at = staged_at(at, stage_submit(whole[at..whole.len]))?
+        at = staged_at(at, stage_wait(whole[at..whole.len]))?
+        at = staged_at(at, stage_copy_side(whole[at..whole.len], side))?
+        self.submit_staged(whole, at, "venus frame", false)?
+        self.square_held = true
+        self.take_square_pixels(side)
+
+    # The draw, one checked command at a time.
+    fn draw_square_checked(self: @&VenusGpu, vertices: [u8],
+                           count: u32) -> Result<Span<u8>, RunError>
+        let side: u32 = self.square
+        var cmd: [CMD_BYTES]u8 = [0; CMD_BYTES]
+        let pool: i64 = stage_pool(@cmd, self.queue_family)
+        self.submit_staged(@cmd, pool, "venus command pool", true)?
+        let allocated: i64 = stage_alloc_cb(@cmd)
+        self.submit_staged(@cmd, allocated, "venus command buffer", true)?
+        let begun: i64 = stage_begin(@cmd)
+        self.submit_staged(@cmd, begun, "venus begin", true)?
+        let recorded: i64 = stage_record_side(@cmd, vertices, count, side)
+        self.submit_staged(@cmd, recorded, "venus record", false)?
+        let ended: i64 = stage_end(@cmd)
+        self.submit_staged(@cmd, ended, "venus end", true)?
+        let fenced: i64 = stage_fence(@cmd)
+        self.submit_staged(@cmd, fenced, "venus fence", true)?
+        let submitted: i64 = stage_submit(@cmd)
+        self.submit_staged(@cmd, submitted, "venus submit", true)?
+        let waited: i64 = stage_wait(@cmd)
+        self.submit_staged(@cmd, waited, "venus wait", true)?
+        let copied: i64 = stage_copy_side(@cmd, side)
+        self.submit_staged(@cmd, copied, "venus copy", true)?
+        self.take_square_pixels(side)?
+        let dead_fence: i64 = stage_destroy_fence(@cmd)
+        self.submit_staged(@cmd, dead_fence, "venus destroy fence", false)?
+        let dead_pool: i64 = stage_destroy_pool(@cmd)
+        self.submit_staged(@cmd, dead_pool, "venus destroy pool", false)?
+        Ok(span_from_vec<u8>(@self.pixels))
+
+    # The `side`-pixel square the last copy left in the reply, kept in
+    # self.pixels.
+    fn take_square_pixels(self: @&VenusGpu, side: u32) -> Result<Span<u8>, RunError>
+        let bytes: i64 = square_bytes(side)
+        let reply: Span<u8> = extra(self.ring_va)
+        let at: i64 = copied_pixels(reply, bytes)
+        if at < 0 or at + bytes > reply.len
+            return Err(rejected("venus frame copy is missing"))
+        self.pixels.clear()
+        if not self.pixels.push_span(reply.slice(at, at + bytes))
+            return Err(rejected("venus frame does not fit"))
+        Ok(span_from_vec<u8>(@self.pixels))
 
 impl Device for VenusGpu
     fn begin_sample(self: @&VenusGpu, id: StrView) -> Result<(), RunError>

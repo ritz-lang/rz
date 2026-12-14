@@ -5,6 +5,7 @@
 # is preceded by the set-reply that points at the ring's extra region.
 
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le }
+import ritzlib.math.bits { f32_to_bits }
 import ritzlib.option { Option }
 
 import prism.gpu.venus_cs {
@@ -14,6 +15,7 @@ import prism.gpu.venus_cs {
     STYPE_FRAMEBUFFER_CREATE_INFO, STYPE_GRAPHICS_PIPELINE_CREATE_INFO,
     STYPE_IMAGE_CREATE_INFO, STYPE_IMAGE_VIEW_CREATE_INFO,
     STYPE_MEMORY_ALLOCATE_INFO, STYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+    STYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
     STYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
     STYPE_PIPELINE_LAYOUT_CREATE_INFO, STYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
     STYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -33,6 +35,9 @@ const BUF_ID: u64 = 0x611
 const BUF_MEM_ID: u64 = 0x621
 const IMG_ID: u64 = 0x631
 const IMG_MEM_ID: u64 = 0x641
+const DEPTH_IMG_ID: u64 = 0x632
+const DEPTH_MEM_ID: u64 = 0x642
+const DEPTH_VIEW_ID: u64 = 0x652
 const VIEW_ID: u64 = 0x651
 const PASS_ID: u64 = 0x661
 const FB_ID: u64 = 0x671
@@ -50,7 +55,7 @@ const TESE_ID: u64 = 0x6f3
 # The same ring reply window open() publishes.
 const RING_RESOURCE: u32 = 3
 const EXTRA_AT: u64 = 65728
-const EXTRA_BYTES: u64 = 8192
+const EXTRA_BYTES: u64 = 77632
 const CMD_SET_REPLY: u32 = 178
 const GENERATE_REPLY: u32 = 1
 
@@ -207,6 +212,34 @@ const STYPE_COPY: u32 = 1000384008
 pub const FRAME_SIDE: u32 = 6
 pub const FRAME_BYTES: i64 = 144
 
+# The largest square a draw renders and reads back: its RGBA8 copy must fit
+# the ring's reply window with the copy's header.
+pub const MAX_SIDE: u32 = 128
+
+# Where a pipeline's viewport puts the draw.
+pub enum Viewport
+    Hello           # hello_triangle's: its centroid on the 6x6 frame's middle pixel
+    Square(u32)     # the whole square image of that side
+
+# Whether a pipeline tests depth: the square's pass has a depth attachment,
+# the sample frame's has none.
+pub enum DepthTest
+    Off
+    Less            # keep the nearer fragment and write its depth
+
+# VK_FORMAT_D16_UNORM: every device can attach it as depth.
+const FORMAT_DEPTH: u32 = 124
+const USAGE_DEPTH: u32 = 0x20
+const ASPECT_DEPTH: u32 = 2
+const LAYOUT_DEPTH: u32 = 3
+const STAGE_EARLY_TESTS: u32 = 0x100
+const ACCESS_DEPTH_WRITE: u32 = 0x400
+const COMPARE_LESS: u32 = 1
+# Two VkStencilOpStates, front and back, of seven words each.
+const STENCIL_OP_WORDS: i64 = 14
+# The VkClearValue union's tag for its depthStencil member.
+const CLEAR_DEPTH_STENCIL: u32 = 1
+
 const FORMAT_RGBA: u32 = 37
 const FORMAT_VEC3: u32 = 106
 # R32_SINT. profiles reads location 2 as a texture index.
@@ -262,7 +295,6 @@ const WRITE_RGBA: u32 = 0xf
 const IGNORED: u32 = 0xffffffff
 const EXTERNAL: u32 = 0xffffffff
 const FLOAT_ONE: u32 = 0x3f800000
-const FLOAT_SIDE: u32 = 0x40c00000
 # -3.25 and 10.5. The sample centroid lands on pixel (3, 3). Both
 # corners of the six-pixel frame stay outside the triangle.
 const FLOAT_HELLO_ORIGIN: u32 = 0xc0500000
@@ -342,7 +374,8 @@ fn write_attribute(cs: @&Cs, location: u32, offset: u32, format: u32)
 # control points, plus the tessellation control and evaluation stages.
 # `strip` is the address sample: no vertex attributes, a triangle strip, restart on.
 # `index_format` is location 2. The mesh normal is a vec3; profiles reads an int.
-fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: bool, index_format: u32, magnify: bool)
+fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: bool,
+                  index_format: u32, view: Viewport, depth: DepthTest)
     var stages: u32 = 2
     var topology: u32 = TOPOLOGY_TRI
     var restart: u32 = 0
@@ -397,36 +430,40 @@ fn write_pipeline(cs: @&Cs, stride: u32, locations: u32, points: i64, strip: boo
         cs.write_u32(points as u32)
     else
         mark(cs, false)
-    write_pipeline_rest(cs, magnify)
+    write_pipeline_rest(cs, view, depth)
 
-# Viewport, raster, sample, and blend state. `magnify` places the hello
-# triangle across the frame with both corners still clear. Other draws
-# keep the identity viewport; their fullscreen triangle still covers the image.
-fn write_pipeline_rest(cs: @&Cs, magnify: bool)
+# Viewport, raster, sample, and blend state. Hello places the hello
+# triangle across the 6x6 frame with both corners still clear. A square
+# keeps the identity viewport over its image; a fullscreen triangle still
+# covers it.
+fn write_pipeline_rest(cs: @&Cs, view: Viewport, depth: DepthTest)
     mark(cs, true)
     cs.write_u32(STYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)
     mark(cs, false)
     cs.write_u32(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    if magnify
-        cs.write_u32(FLOAT_HELLO_ORIGIN)
-        cs.write_u32(FLOAT_HELLO_ORIGIN)
-        cs.write_u32(FLOAT_HELLO_SPAN)
-        cs.write_u32(FLOAT_HELLO_SPAN)
-    else
-        cs.write_u32(0)
-        cs.write_u32(0)
-        cs.write_u32(FLOAT_SIDE)
-        cs.write_u32(FLOAT_SIDE)
+    var scissor: u32 = FRAME_SIDE
+    match view
+        Hello =>
+            cs.write_u32(FLOAT_HELLO_ORIGIN)
+            cs.write_u32(FLOAT_HELLO_ORIGIN)
+            cs.write_u32(FLOAT_HELLO_SPAN)
+            cs.write_u32(FLOAT_HELLO_SPAN)
+        Square(side) =>
+            cs.write_u32(0)
+            cs.write_u32(0)
+            cs.write_u32(f32_to_bits(side as f32))
+            cs.write_u32(f32_to_bits(side as f32))
+            scissor = side
     cs.write_u32(0)
     cs.write_u32(FLOAT_ONE)
     cs.write_u32(1)
     cs.write_u64(1)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(scissor)
+    cs.write_u32(scissor)
     mark(cs, true)
     cs.write_u32(STYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)
     mark(cs, false)
@@ -451,7 +488,7 @@ fn write_pipeline_rest(cs: @&Cs, magnify: bool)
     mark(cs, false)
     cs.write_u32(0)
     cs.write_u32(0)
-    mark(cs, false)
+    write_depth_state(cs, depth)
     mark(cs, true)
     cs.write_u32(STYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
     mark(cs, false)
@@ -479,6 +516,26 @@ fn write_pipeline_rest(cs: @&Cs, magnify: bool)
     cs.write_u32(0)
     cs.write_u64(0)
     cs.write_u32(IGNORED)
+
+# pDepthStencilState: none, or a LESS test that writes depth, no bounds
+# and no stencil.
+fn write_depth_state(cs: @&Cs, depth: DepthTest)
+    match depth
+        Off => mark(cs, false)
+        Less =>
+            mark(cs, true)
+            cs.write_u32(STYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
+            mark(cs, false)
+            cs.write_u32(0)
+            cs.write_u32(1)
+            cs.write_u32(1)
+            cs.write_u32(COMPARE_LESS)
+            cs.write_u32(0)
+            cs.write_u32(0)
+            for _ in 0..STENCIL_OP_WORDS
+                cs.write_u32(0)
+            cs.write_u32(0)
+            cs.write_u32(FLOAT_ONE)
 
 fn write_attachment(cs: @&Cs)
     cs.write_u32(0)
@@ -513,6 +570,12 @@ fn write_clear(cs: @&Cs)
     cs.write_u32(CLEAR_R)
     cs.write_u32(CLEAR_B)
     cs.write_u32(FLOAT_ONE)
+
+# A VkClearValue of the depthStencil member: depth at the far plane.
+fn write_clear_depth(cs: @&Cs)
+    cs.write_u32(CLEAR_DEPTH_STENCIL)
+    cs.write_u32(FLOAT_ONE)
+    cs.write_u32(0)
 
 # The memory-properties query. The byte count, or 0 when `buf` is short.
 pub fn stage_memory_query(buf: [u8]) -> i64
@@ -565,6 +628,11 @@ pub fn stage_buffer(buf: [u8], bytes: u64) -> i64
 
 # The 6x6 color image the triangle renders into. The byte count, or 0.
 pub fn stage_image(buf: [u8]) -> i64
+    stage_color_image(buf, FRAME_SIDE)
+
+# A `side`-pixel square color image a draw renders into and the host copies
+# back. The byte count, or 0.
+pub fn stage_color_image(buf: [u8], side: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_IMAGE)
     cs.write_u64(DEVICE_ID)
@@ -574,8 +642,8 @@ pub fn stage_image(buf: [u8]) -> i64
     cs.write_u32(0)
     cs.write_u32(1)
     cs.write_u32(FORMAT_RGBA)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
     cs.write_u32(1)
     cs.write_u32(1)
@@ -801,6 +869,60 @@ pub fn stage_pass(buf: [u8]) -> i64
     cs.write_u64(PASS_ID)
     finish(buf, @cs, flag)
 
+# The square's pass: the color attachment kept for the copy, and a depth
+# attachment cleared each frame and not kept. The byte count, or 0.
+pub fn stage_pass_depth(buf: [u8]) -> i64
+    var cs: Cs = Cs.new(buf)
+    let flag: i64 = begin(@&cs, CMD_PASS)
+    cs.write_u64(DEVICE_ID)
+    mark(@&cs, true)
+    cs.write_u32(STYPE_RENDER_PASS_CREATE_INFO)
+    mark(@&cs, false)
+    cs.write_u32(0)
+    cs.write_u32(2)
+    cs.write_u64(2)
+    write_attachment(@&cs)
+    write_depth_attachment(@&cs)
+    cs.write_u32(1)
+    cs.write_u64(1)
+    write_subpass_depth(@&cs)
+    cs.write_u32(1)
+    cs.write_u64(1)
+    let stages: u32 = STAGE_COLOR | STAGE_EARLY_TESTS
+    write_dependency(@&cs, EXTERNAL, 0, stages, stages, 0, ACCESS_COLOR | ACCESS_DEPTH_WRITE)
+    mark(@&cs, false)
+    mark(@&cs, true)
+    cs.write_u64(PASS_ID)
+    finish(buf, @cs, flag)
+
+fn write_depth_attachment(cs: @&Cs)
+    cs.write_u32(0)
+    cs.write_u32(FORMAT_DEPTH)
+    cs.write_u32(SAMPLES_ONE)
+    cs.write_u32(LOAD_CLEAR)
+    cs.write_u32(STORE_DONT)
+    cs.write_u32(LOAD_DONT)
+    cs.write_u32(STORE_DONT)
+    cs.write_u32(0)
+    cs.write_u32(LAYOUT_DEPTH)
+
+# write_subpass, with attachment 1 as its depth.
+fn write_subpass_depth(cs: @&Cs)
+    cs.write_u32(0)
+    cs.write_u32(0)
+    cs.write_u32(0)
+    cs.write_u64(0)
+    cs.write_u32(1)
+    cs.write_u64(1)
+    cs.write_u32(0)
+    cs.write_u32(LAYOUT_COLOR)
+    mark(cs, false)
+    mark(cs, true)
+    cs.write_u32(1)
+    cs.write_u32(LAYOUT_DEPTH)
+    cs.write_u32(0)
+    cs.write_u64(0)
+
 fn write_input_attachment(cs: @&Cs)
     cs.write_u32(0)
     cs.write_u32(FORMAT_RGBA)
@@ -875,28 +997,21 @@ pub fn stage_pass_inputs(buf: [u8], n_in: u32) -> i64
 
 # The framebuffer around the color view. The byte count, or 0.
 pub fn stage_framebuffer(buf: [u8]) -> i64
-    var cs: Cs = Cs.new(buf)
-    let flag: i64 = begin(@&cs, CMD_FB)
-    cs.write_u64(DEVICE_ID)
-    mark(@&cs, true)
-    cs.write_u32(STYPE_FRAMEBUFFER_CREATE_INFO)
-    mark(@&cs, false)
-    cs.write_u32(0)
-    cs.write_u64(PASS_ID)
-    cs.write_u32(1)
-    cs.write_u64(1)
-    cs.write_u64(VIEW_ID)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(1)
-    mark(@&cs, false)
-    mark(@&cs, true)
-    cs.write_u64(FB_ID)
-    finish(buf, @cs, flag)
+    let views: [1]u64 = [VIEW_ID]
+    framebuffer_with(buf, @views, FRAME_SIDE)
+
+# The framebuffer of stage_pass_depth over a `side`-pixel square: the
+# color view, then the depth view. The byte count, or 0.
+pub fn stage_framebuffer_side(buf: [u8], side: u32) -> i64
+    let views: [2]u64 = [VIEW_ID, DEPTH_VIEW_ID]
+    framebuffer_with(buf, @views, side)
 
 # A framebuffer whose attachments are `views`, in render-pass order.
 # The byte count, or 0 when the list is empty or longer than four.
 pub fn stage_framebuffer_views(buf: [u8], views: [u64]) -> i64
+    framebuffer_with(buf, views, FRAME_SIDE)
+
+fn framebuffer_with(buf: [u8], views: [u64], side: u32) -> i64
     if views.len < 1 or views.len > 4
         return 0
     var cs: Cs = Cs.new(buf)
@@ -913,8 +1028,8 @@ pub fn stage_framebuffer_views(buf: [u8], views: [u64]) -> i64
     while i < views.len
         cs.write_u64(views[i])
         i += 1
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
     mark(@&cs, false)
     mark(@&cs, true)
@@ -958,14 +1073,15 @@ pub fn stage_layout(buf: [u8]) -> i64
     cs.write_u64(LAYOUT_ID)
     finish(buf, @cs, flag)
 
-fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32, magnify: bool) -> i64
+fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32,
+                       view: Viewport, depth: DepthTest) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_PIPELINE)
     cs.write_u64(DEVICE_ID)
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, stride, locations, -1, false, index_format, magnify)
+    write_pipeline(@&cs, stride, locations, -1, false, index_format, view, depth)
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -973,12 +1089,18 @@ fn stage_pipeline_with(buf: [u8], stride: u32, locations: u32, index_format: u32
 
 # The triangle pipeline: two vec3s at stride 24. The byte count, or 0.
 pub fn stage_pipeline(buf: [u8]) -> i64
-    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, false)
+    let view: Viewport = Viewport.Square(FRAME_SIDE)
+    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, view, DepthTest.Off)
+
+# The triangle pipeline over a `side`-pixel square, depth-tested against
+# stage_pass_depth's attachment. The byte count, or 0.
+pub fn stage_pipeline_square(buf: [u8], side: u32) -> i64
+    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, Viewport.Square(side), DepthTest.Less)
 
 # The hello triangle pipeline. The viewport keeps the sample centroid on
 # the middle pixel and both corners clear. The byte count, or 0.
 pub fn stage_pipeline_hello(buf: [u8]) -> i64
-    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, true)
+    stage_pipeline_with(buf, VERTEX_STRIDE, 2, FORMAT_VEC3, Viewport.Hello, DepthTest.Off)
 
 # The address sample's pipeline. Positions come from a device address, so there
 # is no vertex binding. The mesh is a triangle strip with primitive restart.
@@ -990,7 +1112,7 @@ pub fn stage_pipeline_address(buf: [u8]) -> i64
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, 0, 0, -1, true, FORMAT_VEC3, false)
+    write_pipeline(@&cs, 0, 0, -1, true, FORMAT_VEC3, Viewport.Square(FRAME_SIDE), DepthTest.Off)
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -999,12 +1121,14 @@ pub fn stage_pipeline_address(buf: [u8]) -> i64
 # The fullscreen mesh: position, color, and a normal, stride 36.
 # The byte count, or 0.
 pub fn stage_pipeline_mesh(buf: [u8]) -> i64
-    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_VEC3, false)
+    let view: Viewport = Viewport.Square(FRAME_SIDE)
+    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_VEC3, view, DepthTest.Off)
 
 # profiles reads location 2 as an int texture index. The mesh pipeline's
 # float normal stays a vec3. The byte count, or 0.
 pub fn stage_pipeline_tex_index(buf: [u8]) -> i64
-    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_SINT, false)
+    let view: Viewport = Viewport.Square(FRAME_SIDE)
+    stage_pipeline_with(buf, MESH_STRIDE as u32, 3, FORMAT_SINT, view, DepthTest.Off)
 
 # Copy `src` and store 0 at byte 24 of each 36-byte vertex. That word is the
 # texture index; the fullscreen normal's 1.0 is not an index. 0 when `dst`
@@ -1070,7 +1194,7 @@ fn write_mesh_pipeline(cs: @&Cs, task: bool, lines: bool)
     cs.write_u32(topology)
     cs.write_u32(0)
     mark(cs, false)
-    write_pipeline_rest(cs, false)
+    write_pipeline_rest(cs, Viewport.Square(FRAME_SIDE), DepthTest.Off)
 
 # Record one mesh-task group on each axis. `uniform` is the 16-byte cull
 # block, or empty. `sets` is the one descriptor set that block is bound
@@ -1165,7 +1289,8 @@ pub fn stage_pipeline_patch(buf: [u8], points: i64) -> i64
     cs.write_u64(0)
     cs.write_u32(1)
     cs.write_u64(1)
-    write_pipeline(@&cs, MESH_STRIDE as u32, 3, points, false, FORMAT_VEC3, false)
+    let view: Viewport = Viewport.Square(FRAME_SIDE)
+    write_pipeline(@&cs, MESH_STRIDE as u32, 3, points, false, FORMAT_VEC3, view, DepthTest.Off)
     mark(@&cs, false)
     mark(@&cs, true)
     cs.write_u64(PIPE_ID)
@@ -1509,6 +1634,14 @@ pub fn stage_begin(buf: [u8]) -> i64
 
 # Record the triangle: upload, barrier, clear, draw. No reply. The byte count, or 0.
 pub fn stage_record(buf: [u8], vertices: [u8], count: u32) -> i64
+    record_with(buf, vertices, count, FRAME_SIDE, DepthTest.Off)
+
+# Record a draw of `count` vertices over a `side`-pixel square: upload,
+# barrier, clear the color and the depth, draw. No reply. The byte count, or 0.
+pub fn stage_record_side(buf: [u8], vertices: [u8], count: u32, side: u32) -> i64
+    record_with(buf, vertices, count, side, DepthTest.Less)
+
+fn record_with(buf: [u8], vertices: [u8], count: u32, side: u32, depth: DepthTest) -> i64
     if vertices.len < 4 or (vertices.len & 3) != 0 or count == 0
         return 0
     var cs: Cs = Cs.new(buf)
@@ -1551,11 +1684,18 @@ pub fn stage_record(buf: [u8], vertices: [u8], count: u32) -> i64
     cs.write_u64(FB_ID)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(1)
-    cs.write_u64(1)
-    write_clear(@&cs)
+    cs.write_u32(side)
+    cs.write_u32(side)
+    match depth
+        Off =>
+            cs.write_u32(1)
+            cs.write_u64(1)
+            write_clear(@&cs)
+        Less =>
+            cs.write_u32(2)
+            cs.write_u64(2)
+            write_clear(@&cs)
+            write_clear_depth(@&cs)
     cs.write_u32(0)
     cs.write_u32(CMD_BIND_PIPE)
     cs.write_u32(0)
@@ -1675,6 +1815,14 @@ pub fn stage_destroy_compute_shader(buf: [u8]) -> i64
 
 # Copy the color image into the reply. The byte count, or 0.
 pub fn stage_copy(buf: [u8]) -> i64
+    stage_copy_side(buf, FRAME_SIDE)
+
+# The RGBA8 bytes of a `side`-pixel square.
+pub fn square_bytes(side: u32) -> i64
+    (side as i64) * (side as i64) * 4
+
+# Copy a `side`-pixel color image into the reply. The byte count, or 0.
+pub fn stage_copy_side(buf: [u8], side: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_COPY)
     cs.write_u64(DEVICE_ID)
@@ -1693,11 +1841,11 @@ pub fn stage_copy(buf: [u8]) -> i64
     cs.write_u32(0)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(FRAME_SIDE)
-    cs.write_u32(FRAME_SIDE)
+    cs.write_u32(side)
+    cs.write_u32(side)
     cs.write_u32(1)
-    cs.write_u64(FRAME_BYTES as u64)
-    cs.write_u64(FRAME_BYTES as u64)
+    cs.write_u64(square_bytes(side) as u64)
+    cs.write_u64(square_bytes(side) as u64)
     finish(buf, @cs, flag)
 
 # Set-layout id for descriptor set `set`. Sets are 0..4.
@@ -1804,6 +1952,14 @@ pub fn stage_bind_id(buf: [u8], image: bool, obj: u64, mem: u64) -> i64
 
 # A 2D image `id`, `wide` by `high`, with `usage`. The byte count, or 0.
 pub fn stage_image_id(buf: [u8], id: u64, wide: u32, high: u32, usage: u32) -> i64
+    image_with(buf, id, FORMAT_RGBA, wide, high, usage)
+
+# The depth image of a `side`-pixel square, for stage_pass_depth. The byte
+# count, or 0.
+pub fn stage_depth_image(buf: [u8], side: u32) -> i64
+    image_with(buf, DEPTH_IMG_ID, FORMAT_DEPTH, side, side, USAGE_DEPTH)
+
+fn image_with(buf: [u8], id: u64, format: u32, wide: u32, high: u32, usage: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_IMAGE)
     cs.write_u64(DEVICE_ID)
@@ -1812,7 +1968,7 @@ pub fn stage_image_id(buf: [u8], id: u64, wide: u32, high: u32, usage: u32) -> i
     mark(@&cs, false)
     cs.write_u32(0)
     cs.write_u32(1)
-    cs.write_u32(FORMAT_RGBA)
+    cs.write_u32(format)
     cs.write_u32(wide)
     cs.write_u32(high)
     cs.write_u32(1)
@@ -1861,6 +2017,13 @@ pub fn stage_image_cube(buf: [u8], id: u64, wide: u32, high: u32, usage: u32) ->
 
 # A 2D view `view_id` of `image_id`. The byte count, or 0.
 pub fn stage_view_id(buf: [u8], image_id: u64, view_id: u64) -> i64
+    view_with(buf, image_id, view_id, FORMAT_RGBA, ASPECT_COLOR)
+
+# The depth view of stage_depth_image's image. The byte count, or 0.
+pub fn stage_depth_view(buf: [u8]) -> i64
+    view_with(buf, DEPTH_IMG_ID, DEPTH_VIEW_ID, FORMAT_DEPTH, ASPECT_DEPTH)
+
+fn view_with(buf: [u8], image_id: u64, view_id: u64, format: u32, aspect: u32) -> i64
     var cs: Cs = Cs.new(buf)
     let flag: i64 = begin(@&cs, CMD_VIEW)
     cs.write_u64(DEVICE_ID)
@@ -1870,12 +2033,12 @@ pub fn stage_view_id(buf: [u8], image_id: u64, view_id: u64) -> i64
     cs.write_u32(0)
     cs.write_u64(image_id)
     cs.write_u32(1)
-    cs.write_u32(FORMAT_RGBA)
+    cs.write_u32(format)
     cs.write_u32(0)
     cs.write_u32(0)
     cs.write_u32(0)
     cs.write_u32(0)
-    cs.write_u32(1)
+    cs.write_u32(aspect)
     cs.write_u32(0)
     cs.write_u32(1)
     cs.write_u32(0)
@@ -2499,6 +2662,14 @@ pub fn mesh_descriptor_stages() -> u32
     STAGE_TASK_BIT | STAGE_MESH_BIT | STAGE_FRAGMENT
 
 # The device-memory id the vertex buffer is bound to.
+# The square's depth image, as stage_depth_image makes it.
+pub fn depth_image_id() -> u64
+    DEPTH_IMG_ID
+
+# The device-memory id the depth image is bound to.
+pub fn depth_memory_id() -> u64
+    DEPTH_MEM_ID
+
 pub fn buffer_memory_id() -> u64
     BUF_MEM_ID
 
