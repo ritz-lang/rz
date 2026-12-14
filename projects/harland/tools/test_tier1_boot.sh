@@ -49,6 +49,9 @@
 # goliath, restored from that disk's goliath image at boot, and each boot
 # counts itself in /var/boots and saves the image. The first boot must log
 # "boot 1" and the reboot "boot 2": what one boot saved, the next one loaded.
+# QEMU throttles that disk's writes to 1 KiB/s, so some take several seconds,
+# as on a loaded host: some must wait past the driver's slow mark
+# (throttled_writes) and none may time out (blk_no_timeout).
 # indium's tmp_test writes, reads, lists and removes files in
 # the kernel's RAM-only /tmp on every boot, and leaves one there; the reboot
 # must find it gone ("empty after a reboot").
@@ -417,6 +420,29 @@ slow_disk() {
     else
         grep -aE "\[virtio-blk\] (Read|Write) timeout|persist:|Persistent storage" "$WORK/$1.log" | head -5
         echo "FAIL ($1): persistent storage did not come up on a disk with 100 ms request latency"
+        return 1
+    fi
+}
+
+# blk_no_timeout NAME: pass only if no virtio-blk request timed out: the
+# driver waits out a slow disk, and gives up only on one that has stopped.
+blk_no_timeout() {
+    if grep -aqE "\[virtio-blk\] [A-Za-z]+ timeout" "$WORK/$1.log"; then
+        grep -aE "\[virtio-blk\] [A-Za-z]+ timeout|Persistent storage|kfs:" "$WORK/$1.log" | head -5
+        echo "FAIL ($1): a virtio-blk request timed out on a slow disk"
+        return 1
+    fi
+    echo "PASS ($1): no virtio-blk request timed out"
+}
+
+# throttled_writes NAME: pass only if a write to boot NAME's throttled
+# storage disk waited past the driver's slow mark, so blk_no_timeout saw a
+# slow disk and not just a fast one.
+throttled_writes() {
+    if grep -aqE "\[virtio-blk\] device [0-9]+: request still pending" "$WORK/$1.log"; then
+        echo "PASS ($1): a throttled storage write waited past the driver's slow mark"
+    else
+        echo "FAIL ($1): no storage write waited past the driver's slow mark: the write throttle did not hold"
         return 1
     fi
 }
@@ -1133,6 +1159,7 @@ if [ "$MODE" != grub ]; then
     ring_holds_boot native || rc=1
     blk_transport native modern || rc=1
     slow_disk native || rc=1
+    blk_no_timeout native || rc=1
     key_received native || rc=1
     preempted native || rc=1
     powered_off native || rc=1
@@ -1153,7 +1180,9 @@ EOF
         || setup_error "grub-mkstandalone failed"
     qemu-img create -q -f qcow2 -o size=64M "$WORK/storage.qcow2" \
         || { echo "FAIL: qemu-img create failed"; exit 1; }
-    STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage"
+    # Writes throttled to 1 KiB/s: QEMU holds a write until the bytes before
+    # it have drained, so the one after a save's 35-sector write waits ~17 s.
+    STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=1024"
              -device "virtio-blk-pci,drive=storage")
     boot grub "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     # The framebuffer must come from the multiboot2 tag, not just be absent
@@ -1185,6 +1214,8 @@ EOF
     preempted grub || rc=1
     powered_off grub || rc=1
     persisted grub 1 || rc=1
+    blk_no_timeout grub || rc=1
+    throttled_writes grub || rc=1
     saved_subtree grub || rc=1
     [ "$HIGH_MEM" = 1 ] && { high_memory grub || rc=1; }
     # The same storage disk, booted again: the image survives the reboot
@@ -1196,6 +1227,8 @@ EOF
     tlb_owner_unmap grub-reboot || rc=1
     smp_user grub-reboot || rc=1
     persisted grub-reboot 2 || rc=1
+    blk_no_timeout grub-reboot || rc=1
+    throttled_writes grub-reboot || rc=1
     tmp_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1
     spread_ok grub-reboot || rc=1

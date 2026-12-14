@@ -18,7 +18,7 @@
 # IF=0 (boot) polls. The device's DMA window and descriptors belong to one
 # request at a time: its caller holds the device's lock (blk_lock) from the
 # copy in to the copy out, and a second caller waits for it. The used ring
-# stays the ground truth either way, and the TSC deadline still bounds the
+# stays the ground truth either way, and the request deadline still bounds the
 # wait.
 #
 # A device that offers VIRTIO_BLK_F_FLUSH gets it: QEMU then runs the disk
@@ -38,7 +38,9 @@ import drivers.ahci.fis { AhciDir, AHCI_SECTOR_BYTES }
 import mm.heap { kalloc, kfree }
 import mm.vmm { phys_to_virt }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, PAGE_SIZE }
-import io { rdtsc, interrupts_enabled, cpu_pause }
+import io { interrupts_enabled, cpu_pause }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.tsc_calc { US_PER_SEC }
 import syscall.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_ptr }
@@ -65,11 +67,14 @@ const VIRTIO_BLK_F_CONFIG_WCE: u32 = 2048 # Writeback mode available
 # VirtIO Block Request Types
 # ============================================================================
 
-# How long a request may take before it is reported as timed out, in TSC
-# cycles: 10^10 is 2 s at 5 GHz, 3.3 s at 3 GHz, 10 s at 1 GHz. A spin count
-# (1M polls, ~40 ms under TCG) times out on a loaded host, and every later
-# request would then read the stale completion as an error.
-const REQUEST_TIMEOUT_TSC: u64 = 10000000000
+# How long a request may take before the driver gives up on the device. A
+# virtio request can't be cancelled, so one given up on keeps the DMA window
+# until the device completes it (blk_reclaim): this bounds a stopped device,
+# and a slow one (a loaded host, a host fsync) is waited out.
+const REQUEST_TIMEOUT_S: u64 = 120
+
+# A request still waiting after this long is logged, once.
+const REQUEST_SLOW_S: u64 = 2
 
 pub const VIRTIO_BLK_T_IN: u32 = 0        # Read from device
 pub const VIRTIO_BLK_T_OUT: u32 = 1       # Write to device
@@ -161,7 +166,7 @@ var blk_busy: [4]u32
 # MSI-X: device n's IDT vector (0 = none, polled) and table.
 # Each sleep of a request's wait lasts at most BLK_IRQ_WATCHDOG_TICKS of
 # LAPIC bus clock / 16 (~16 ms at QEMU's 1 GHz), then the wait re-checks
-# its ring and the TSC deadline. blk_irq_waits counts requests that waited
+# its ring and the request deadline. blk_irq_waits counts requests that waited
 # on their vector, blk_irq_halts the hlts they slept in.
 const BLK_IRQ_WATCHDOG_TICKS: u32 = 0x00100000
 var blk_msix: [4]MsixInfo
@@ -403,12 +408,14 @@ fn blk_unlock(dev_idx: i32)
     atomic_store(@blk_busy[dev_idx], 0)
 
 # Wait until device dev_idx returns a used buffer on vq: true once it has,
-# false if REQUEST_TIMEOUT_TSC cycles pass first. The caller holds the
+# false if REQUEST_TIMEOUT_S passes first. The caller holds the
 # device's lock. With an MSI-X vector and IF=1 it parks on the vector
 # between checks; without one it yields between polls when it can, and
 # otherwise spins.
 fn wait_used(dev_idx: i32, vq: *Virtqueue) -> bool
-    let start: u64 = rdtsc()
+    let deadline: u64 = deadline_after_us(REQUEST_TIMEOUT_S * US_PER_SEC)
+    let slow_at: u64 = deadline_after_us(REQUEST_SLOW_S * US_PER_SEC)
+    var slow_logged: bool = false
     let vec: u8 = blk_msix_vec[dev_idx]
     let sleep: bool = vec != 0 and interrupts_enabled()
     if sleep
@@ -421,14 +428,21 @@ fn wait_used(dev_idx: i32, vq: *Virtqueue) -> bool
             seen = msix_vector_count(vec)
         if vq_has_used(vq)
             return true
-        if rdtsc() - start > REQUEST_TIMEOUT_TSC
+        if deadline_passed(deadline)
             return false
+        if not slow_logged and deadline_passed(slow_at)
+            slow_logged = true
+            klog("[virtio-blk] device ")
+            klog_dec(dev_idx as i64)
+            klog(": request still pending after ")
+            klog_dec(REQUEST_SLOW_S as i64)
+            klog(" s\n")
         if sleep
             irq_wait_vector(vec, seen, BLK_IRQ_WATCHDOG_TICKS, 1, true, @blk_irq_halts)
         else if blk_may_yield()
             sched_yield()
 
-# Wait (up to wait_used's TSC deadline) for device dev_idx's request whose
+# Wait (up to wait_used's deadline) for device dev_idx's request whose
 # chain starts at `head`, then take its used entry and free the chain. Returns true once it has completed. On a
 # timeout the request stays in flight (blk_inflight), and the next call on the
 # device finishes it in blk_reclaim before touching the DMA buffer.

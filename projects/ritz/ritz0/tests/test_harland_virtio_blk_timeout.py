@@ -525,9 +525,22 @@ pub fn fake_sched_yields() -> u64
 # passes after about N / 1e9 polls, however fast the host runs.
 var g_tsc: u64 = 0
 
+# A slow device (fake_dev_answer_in): the clock reading at which it completes
+# what it holds, 0 for none.
+var g_answer_at: u64 = 0
+
 pub fn rdtsc() -> u64
     g_tsc = g_tsc + 1000000000
+    if g_answer_at != 0 and g_tsc >= g_answer_at
+        g_answer_at = 0
+        fake_dev_service()
     g_tsc
+
+# Complete the held requests `seconds` from now, as a disk behind a loaded
+# host or QEMU I/O throttling does.
+pub fn fake_dev_answer_in(seconds: u64) -> i32
+    g_answer_at = g_tsc + seconds * 1000000000
+    0
 
 pub fn outb(port: u16, value: u8) -> i32
     if port == BASE + 18
@@ -677,7 +690,7 @@ STUBS = {
     "mm/vmm.ritz": VMM_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz",
+REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
@@ -710,13 +723,17 @@ CHECKS = {
     25: "a write after the late one completed failed",
     26: "the write after the late one did not land as issued (sector 21, 0xBB)",
     27: "descriptors leaked across the write timeouts",
+    30: "a write the device answers 20 s late failed: a slow disk is not a dead "
+        "one, and the driver gave up on it",
+    31: "the slow write did not land as issued (sector 30, 0xCC)",
+    32: "descriptors leaked across the slow write",
 }
 
 PROGRAM = """\
 import ritzlib.option
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init, virtio_blk_read, virtio_blk_write }
 import virtio_abi.virtq { Virtqueue }
-import io { fake_dev_service, fake_dev_pending, fake_dev_hold, fake_dev_writes, fake_dev_write_sector, fake_dev_write_byte }
+import io { fake_dev_service, fake_dev_pending, fake_dev_hold, fake_dev_writes, fake_dev_write_sector, fake_dev_write_byte, fake_dev_answer_in }
 
 var g_buf: [512]u8
 
@@ -789,6 +806,18 @@ fn main() -> i32
         return 26
     if (*vq).free_count != num
         return 27
+
+    # A slow disk: it completes the write 20 s after the notify.
+    fake_dev_hold(true)
+    fake_dev_answer_in(20)
+    fill(0xCC)
+    if virtio_blk_write(dev, 30, 1, buf) != 0
+        return 30
+    fake_dev_hold(false)
+    if fake_dev_writes() != 3 or fake_dev_write_sector() != 30 or fake_dev_write_byte() != 0xCC
+        return 31
+    if (*vq).free_count != num
+        return 32
     0
 """
 
