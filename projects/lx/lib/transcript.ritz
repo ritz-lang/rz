@@ -10,6 +10,9 @@ import ritzlib.timedread { wait_readable }
 
 const POLL_MS: i32 = 20
 const READ_CHUNK: i64 = 256
+const ESC: u8 = 0x1B
+const OSC_OPEN: u8 = ']'               # ESC ] opens an operating-system command
+const BEL: u8 = 0x07                    # which BEL ends
 
 pub struct Transcript
     seen: Vec<u8>
@@ -42,7 +45,8 @@ impl Transcript
                         Err(_) => pass      # the serial copy is a convenience
             Err(_) => pass                  # a hung-up pty: the wait times out
 
-    # True when one whole line, apart from a trailing CR, is `want`.
+    # True when one whole line, apart from a trailing CR and any terminal
+    # marks (OSC sequences, which lx writes around a guest run), is `want`.
     pub fn has_line(self: @Transcript, want: StrView) -> bool
         let text: StrView = self.seen.as_view()
         var rest: StrView = text
@@ -53,7 +57,7 @@ impl Transcript
             var line: StrView = rest.take(nl)
             if line.ends_with("\r")
                 line = line.take(line.len - 1)
-            if line.eq(want)
+            if same_text(line, want)
                 return true
             rest = rest.skip(nl + 1)
 
@@ -79,7 +83,7 @@ impl Transcript
     pub fn wait_count(self: @&Transcript, fd: @Fd, needle: StrView, want: i64, polls: i64) -> bool
         var tries: i64 = 0
         while tries < polls and self.count(needle) < want
-            self.poll_once(fd)
+            self.poll(fd)
             tries += 1
         self.count(needle) >= want
 
@@ -87,13 +91,13 @@ impl Transcript
     # on input that prints nothing.
     pub fn drain(self: @&Transcript, fd: @Fd, polls: i64)
         for _ in 0..polls
-            self.poll_once(fd)
+            self.poll(fd)
 
     # Read `fd` until a line is `want`, at most `polls` polls of 20 ms.
     pub fn wait_line(self: @&Transcript, fd: @Fd, want: StrView, polls: i64) -> bool
         var tries: i64 = 0
         while tries < polls and not self.has_line(want)
-            self.poll_once(fd)
+            self.poll(fd)
             tries += 1
         self.has_line(want)
 
@@ -101,13 +105,40 @@ impl Transcript
     pub fn wait_text(self: @&Transcript, fd: @Fd, want: StrView, polls: i64) -> bool
         var tries: i64 = 0
         while tries < polls and not self.has_text(want)
-            self.poll_once(fd)
+            self.poll(fd)
             tries += 1
         self.has_text(want)
 
-    fn poll_once(self: @&Transcript, fd: @Fd)
+    # One wait of up to POLL_MS for `fd`, recording what it gives.
+    pub fn poll(self: @&Transcript, fd: @Fd)
         match wait_readable(fd.raw(), POLL_MS)
             Ok(ready) =>
                 if ready
                     self.collect(fd)
             Err(_) => pass                  # EINTR is retried inside; the next poll tries again
+
+# The bytes of the OSC sequence (ESC ] ... BEL) that starts at `at`, or 0
+# when none does or it has no BEL.
+fn osc_len(text: StrView, at: i64) -> i64
+    if at + 1 >= text.len or text.get(at) != ESC or text.get(at + 1) != OSC_OPEN
+        return 0
+    let body: StrView = text.skip(at + 2)
+    let bel: i64 = body.find_byte(BEL)
+    if bel >= body.len
+        return 0
+    bel + 3
+
+# True when `line` with its OSC sequences left out is `want`.
+fn same_text(line: StrView, want: StrView) -> bool
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < line.len
+        let mark: i64 = osc_len(line, i)
+        if mark > 0
+            i += mark
+        else
+            if j >= want.len or line.get(i) != want.get(j)
+                return false
+            i += 1
+            j += 1
+    j == want.len

@@ -1,0 +1,138 @@
+# vm/runner.ritz: the moves of a vCPU run from a kernel runner, the CPU it
+# runs on, and the guest's vCPU-local hypercalls.
+
+import ritzlib.option { Option }
+
+import syscall.numbers { Syscall }
+import vm.runner {
+    RunnerState, RunnerEvent, VcpuCall, runner_next, runner_cpu, vcpu_call_of,
+    runner_word, runner_state_of,
+}
+
+# The state `event` moves `from` to. Fails the calling test when it is refused.
+[[test_helper]]
+fn moved(from: RunnerState, event: RunnerEvent) -> RunnerState
+    match runner_next(from, event)
+        Some(to) => to
+        None =>
+            assert false, "the move is refused"
+            RunnerState.Ended
+
+[[test_helper]]
+fn refused(from: RunnerState, event: RunnerEvent) -> bool
+    runner_next(from, event).is_none()
+
+[[test]]
+fn test_runner_start_queues_a_vcpu_its_owner_holds() -> i32
+    assert moved(RunnerState.Owner, RunnerEvent.Start) == RunnerState.Queued, "first start"
+    let restarted: RunnerState = moved(RunnerState.Parked, RunnerEvent.Start)
+    assert restarted == RunnerState.Queued, "restart after a park"
+    assert refused(RunnerState.Queued, RunnerEvent.Start), "already queued"
+    assert refused(RunnerState.Running, RunnerEvent.Start), "running"
+    assert refused(RunnerState.Sleeping, RunnerEvent.Start), "sleeping: only an IPI wakes it"
+    assert refused(RunnerState.Ended, RunnerEvent.Start), "ended"
+    0
+
+[[test]]
+fn test_runner_take_enters_only_a_queued_vcpu() -> i32
+    assert moved(RunnerState.Queued, RunnerEvent.Take) == RunnerState.Running, "queued"
+    assert refused(RunnerState.Owner, RunnerEvent.Take), "never started"
+    assert refused(RunnerState.Running, RunnerEvent.Take), "a second runner"
+    assert refused(RunnerState.Parked, RunnerEvent.Take), "parked for its owner"
+    assert refused(RunnerState.Sleeping, RunnerEvent.Take), "sleeping"
+    0
+
+[[test]]
+fn test_runner_running_vcpu_leaves_four_ways() -> i32
+    assert moved(RunnerState.Running, RunnerEvent.Preempt) == RunnerState.Queued, "preempted"
+    assert moved(RunnerState.Running, RunnerEvent.Park) == RunnerState.Parked, "parked"
+    assert moved(RunnerState.Running, RunnerEvent.Sleep) == RunnerState.Sleeping, "idle"
+    assert moved(RunnerState.Running, RunnerEvent.End) == RunnerState.Ended, "ended"
+    assert refused(RunnerState.Queued, RunnerEvent.Park), "a park needs a run"
+    assert refused(RunnerState.Queued, RunnerEvent.Sleep), "a sleep needs a run"
+    assert refused(RunnerState.Owner, RunnerEvent.Preempt), "nothing to preempt"
+    0
+
+[[test]]
+fn test_runner_wake_requeues_only_a_sleeper() -> i32
+    assert moved(RunnerState.Sleeping, RunnerEvent.Wake) == RunnerState.Queued, "sleeping"
+    assert refused(RunnerState.Running, RunnerEvent.Wake), "running: the IPI kicks it instead"
+    assert refused(RunnerState.Queued, RunnerEvent.Wake), "queued: its next entry takes the IPI"
+    assert refused(RunnerState.Parked, RunnerEvent.Wake), "parked: its owner restarts it"
+    0
+
+[[test]]
+fn test_runner_kill_ends_only_a_vcpu_no_cpu_is_in() -> i32
+    assert moved(RunnerState.Queued, RunnerEvent.Kill) == RunnerState.Ended, "queued"
+    assert moved(RunnerState.Sleeping, RunnerEvent.Kill) == RunnerState.Ended, "sleeping"
+    assert moved(RunnerState.Parked, RunnerEvent.Kill) == RunnerState.Ended, "parked"
+    assert moved(RunnerState.Owner, RunnerEvent.Kill) == RunnerState.Ended, "never started"
+    assert refused(RunnerState.Running, RunnerEvent.Kill), "running: its runner ends it"
+    assert refused(RunnerState.Ended, RunnerEvent.Kill), "already ended"
+    0
+
+[[test]]
+fn test_runner_end_is_its_runner_leaving() -> i32
+    assert moved(RunnerState.Running, RunnerEvent.End) == RunnerState.Ended, "running"
+    assert refused(RunnerState.Queued, RunnerEvent.End), "queued: no runner is in it"
+    assert refused(RunnerState.Parked, RunnerEvent.End), "parked: no runner is in it"
+    assert refused(RunnerState.Ended, RunnerEvent.End), "already ended"
+    0
+
+[[test]]
+fn test_runner_word_round_trips_every_state() -> i32
+    let all: [6]RunnerState = [
+        RunnerState.Owner, RunnerState.Queued, RunnerState.Running,
+        RunnerState.Parked, RunnerState.Sleeping, RunnerState.Ended,
+    ]
+    for s in all
+        match runner_state_of(runner_word(s))
+            Some(back) =>
+                assert back == s, "the state comes back"
+            None =>
+                assert false, "a state's word reads back"
+    assert runner_state_of(0xFF).is_none(), "no state"
+    0
+
+[[test]]
+fn test_runner_cpu_spreads_vcpus_off_the_owner_home() -> i32
+    let usable: [4]bool = [true, true, true, true]
+    assert runner_cpu(0, 0, @usable) == 1, "the first vCPU on the CPU after home"
+    assert runner_cpu(1, 0, @usable) == 2, "the next"
+    assert runner_cpu(2, 0, @usable) == 3, "the next"
+    assert runner_cpu(3, 0, @usable) == 1, "wraps, skipping home"
+    assert runner_cpu(0, 2, @usable) == 1, "from home 2, the APs first"
+    assert runner_cpu(1, 2, @usable) == 3, "the next AP"
+    assert runner_cpu(2, 2, @usable) == 0, "the BSP last: it serves every forwarded call"
+    0
+
+[[test]]
+fn test_runner_cpu_skips_unusable_cpus_and_falls_back_home() -> i32
+    let some: [4]bool = [true, false, true, false]
+    assert runner_cpu(0, 0, @some) == 2, "CPU 1 is not started or isolated"
+    assert runner_cpu(1, 0, @some) == 2, "the only other usable CPU"
+    let alone: [2]bool = [true, false]
+    assert runner_cpu(0, 0, @alone) == 0, "no other CPU: home"
+    assert runner_cpu(5, 1, @alone) == 0, "home unusable too: the first usable"
+    0
+
+[[test]]
+fn test_vcpu_call_names_only_the_vcpu_local_hypercalls() -> i32
+    match vcpu_call_of(Syscall.VmIpi as u64)
+        Some(c) =>
+            assert c == VcpuCall.Ipi, "VmIpi"
+        None =>
+            assert false, "VmIpi is vCPU-local"
+    match vcpu_call_of(Syscall.VmIdle as u64)
+        Some(c) =>
+            assert c == VcpuCall.Idle, "VmIdle"
+        None =>
+            assert false, "VmIdle is vCPU-local"
+    match vcpu_call_of(Syscall.VmTimer as u64)
+        Some(c) =>
+            assert c == VcpuCall.Timer, "VmTimer"
+        None =>
+            assert false, "VmTimer is vCPU-local"
+    assert vcpu_call_of(Syscall.Write as u64).is_none(), "write is the owner's"
+    assert vcpu_call_of(Syscall.VcpuRun as u64).is_none(), "no VM call from a guest"
+    0

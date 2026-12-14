@@ -1,0 +1,102 @@
+# runner: a vCPU its owner starts runs from a kernel runner on its own CPU,
+# as that CPU's idle work, until it parks for its owner. This module holds
+# the run's states and their moves, which CPU runs a vCPU, and which guest
+# hypercalls the vCPU's own CPU serves without its owner. vm/svm.ritz keeps
+# the state in each vCPU's atomic run word and moves it with a CAS.
+
+import ritzlib.option { Option }
+
+import syscall.numbers { Syscall }
+
+# Where a vCPU's run is. Only its owner's vcpu_run runs an Owner vCPU.
+pub enum RunnerState: u8
+    Owner = 0           # never started: its owner's vcpu_run runs it
+    Queued = 1          # started: its runner CPU enters it when it has nothing else to run
+    Running = 2         # inside the run loop on its runner CPU
+    Parked = 3          # stopped for its owner: a halt, or an owner hypercall to serve
+    Sleeping = 4        # in VmIdle until a sibling's VmIpi
+    Ended = 5           # the VM ended under it
+
+# What happens to a vCPU's run.
+pub enum RunnerEvent
+    Start               # its owner starts it, or restarts it after a park
+    Take                # its runner CPU enters it
+    Preempt             # its runner CPU leaves it for a process or a mailbox message
+    Park                # it halted, or made a hypercall only its owner serves
+    Sleep               # it made VmIdle with no VmIpi pending
+    Wake                # a sibling's VmIpi
+    End                 # its runner ends it: its VM ended under the run
+    Kill                # its VM is ending, and no runner is in it
+
+# The state `event` moves `from` to, or None when the event does not apply.
+pub fn runner_next(from: RunnerState, event: RunnerEvent) -> Option<RunnerState>
+    match event
+        Start =>
+            match from
+                Owner | Parked => Some(RunnerState.Queued)
+                Queued | Running | Sleeping | Ended => None
+        Take => if from == RunnerState.Queued then Some(RunnerState.Running) else None
+        Preempt => if from == RunnerState.Running then Some(RunnerState.Queued) else None
+        Park => if from == RunnerState.Running then Some(RunnerState.Parked) else None
+        Sleep => if from == RunnerState.Running then Some(RunnerState.Sleeping) else None
+        Wake => if from == RunnerState.Sleeping then Some(RunnerState.Queued) else None
+        End => if from == RunnerState.Running then Some(RunnerState.Ended) else None
+        Kill =>
+            match from
+                Owner | Queued | Parked | Sleeping => Some(RunnerState.Ended)
+                Running | Ended => None
+
+# The run word that holds `state`.
+pub fn runner_word(state: RunnerState) -> u64
+    state as u64
+
+# The state run word `word` holds, or None for a word no state writes.
+pub fn runner_state_of(word: u64) -> Option<RunnerState>
+    if word > 0xFF
+        return None
+    RunnerState.from(word as u8)
+
+# The CPU that runs vCPU `ordinal` (its VM's vCPUs count from 0) of an
+# owner homed on `home`: the usable CPUs other than `home` in turn, the APs
+# first and the BSP (CPU 0) last, since it serves every forwarded syscall,
+# the owner's hypercalls among them. With no other usable CPU it is `home`
+# when that is usable, else the first usable CPU. `usable` says which CPUs
+# are started and not isolated; with none usable it is `home`.
+pub fn runner_cpu(ordinal: i64, home: i32, usable: [bool]) -> i32
+    var others: i64 = 0
+    for c in 0..usable.len
+        if usable[c] and c != (home as i64)
+            others += 1
+    if others == 0
+        if home >= 0 and (home as i64) < usable.len and usable[home as i64]
+            return home
+        for c in 0..usable.len
+            if usable[c]
+                return c as i32
+        return home
+    var turn: i64 = ordinal % others
+    if turn < 0
+        turn += others
+    for i in 0..usable.len
+        let c: i64 = (i + 1) % usable.len
+        if usable[c] and c != (home as i64)
+            if turn == 0
+                return c as i32
+            turn -= 1
+    unreachable("turn is below the count of other usable CPUs")
+
+# A guest hypercall the vCPU's own CPU serves, with no owner.
+pub enum VcpuCall
+    Timer               # VmTimer(vector, cycles): arm its own one-shot timer
+    Ipi                 # VmIpi(ordinal, vector): inject `vector` into a sibling vCPU
+    Idle                # VmIdle(): sleep until a sibling's VmIpi, unless one is pending
+
+# The vCPU-local call hypercall `nr` names, or None for the owner's.
+pub fn vcpu_call_of(nr: u64) -> Option<VcpuCall>
+    if nr == (Syscall.VmTimer as u64)
+        return Some(VcpuCall.Timer)
+    if nr == (Syscall.VmIpi as u64)
+        return Some(VcpuCall.Ipi)
+    if nr == (Syscall.VmIdle as u64)
+        return Some(VcpuCall.Idle)
+    None

@@ -4,6 +4,13 @@
 # guest has to count every one of its own wakes: a timer armed for the
 # other vCPU, a host save page shared between the CPUs, or a slot table
 # changed under a run shows up as a short count, a fault or a panic.
+#
+# The interrupt test runs a guest that spins with IF set on the AP while
+# the BSP kicks that AP, one kick at a time. Each kick has to reach the
+# AP's host handler, and the guest has to see none of them: its IDT has no
+# gate for the kick, so one delivered into it ends the run in a shutdown.
+# Each kick exits the guest mid-loop, so the registers it holds have to
+# come back to it unchanged.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -13,6 +20,8 @@ import ritzlib.strview { StrView }
 import arch.x86_64.apcall { ApCall, ApCallError, AP_CALL_VM_SMP, ap_call_post, ap_call_wait }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started }
 import arch.x86_64.percpu { cpu_index }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import io { cpu_pause }
 import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm {
@@ -21,8 +30,16 @@ import mm.vmm {
 }
 import proc.table { proc_current_pid }
 import vm.error { VmError }
-import vm.guest { guest_write_timer_page, guest_hyper_op }
-import vm.svm { vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax }
+import sync.mbox { mbox_kick, mbox_kicks_taken }
+import vm.guest {
+    guest_write_timer_page, guest_write_spin_page, guest_hyper_op, GUEST_BEAT_AT, GUEST_STOP_AT,
+    GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD, guest_write_ping_page, GUEST_PING_ENTRY,
+    GUEST_PING_COUNT_AT, GUEST_PING_ROUNDS_MAX,
+}
+import vm.svm {
+    vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax, vcpu_set_rip,
+    runner_start, runner_wait, vcpu_last_cpu,
+}
 
 const GUEST_GPA: u64 = 0x100000
 const PAGE: u64 = 4096
@@ -35,6 +52,14 @@ const ROUNDS: u8 = 120
 const CYCLES: u32 = 2000
 # vCPUs the BSP makes and drops while both guests run.
 const CHURN: i64 = 8
+# Kicks the BSP sends the AP while its spin guest runs, and how long each
+# may take to reach the AP's handler, generous for TCG.
+const KICKS: i64 = 16
+# Turns each of the ping guest's two vCPUs takes.
+const PING_ROUNDS: u32 = 60
+# Turns the stop test sees taken before it frees the VM under its runners.
+const STOP_TURNS: u32 = 20
+const KICK_WAIT_US: u64 = 2000000
 
 # The AP's half, handed over before the call and read after its reply.
 var g_ap_vcpu: i64 = 0
@@ -50,12 +75,26 @@ enum SmpError
     ApCall
     Run(StrView, i64)
     Wakes(StrView, i64)
+    NoBeat                  # the spin guest never ran
+    Kick(i64)               # this kick never reached the AP's handler
+    Held(i64)               # the guest's register at this index came back changed
+    OnBsp(i64)              # this vCPU of the runner test ran on the BSP
+    NotFreed                # vm_free refused a VM whose vCPUs were on runners
+    Left(i64)               # this vCPU outlived its VM's free
 
-# One guest's VM, vCPU and owner page.
+# Which guest a page holds.
+enum GuestKind
+    Timer
+    Spin
+    Ping
+    PingLong                # far more turns than the stop test waits for
+
+# One guest's VM, vCPU and owner page, and that page's kernel address.
 struct SmpGuest
     vm: i64
     vcpu: i64
     user: u64
+    page: u64
 
 # The AP's half: run the vCPU the BSP made for it. Called from the AP's
 # idle loop by apcall.ritz: 0 when the guest halted with no timer armed.
@@ -73,36 +112,47 @@ fn first_ap() -> Option<i32>
         i = i + 1
     None
 
-# A page holding the timer guest, mapped at owner address `user`.
-fn guest_page(user: u64) -> Result<(), SmpError>
+fn write_image(image: [u8], kind: GuestKind) -> bool
+    match kind
+        GuestKind.Timer =>
+            guest_write_timer_page(image, GUEST_GPA, guest_hyper_op(false), ROUNDS, CYCLES)
+        GuestKind.Spin => guest_write_spin_page(image, GUEST_GPA)
+        GuestKind.Ping =>
+            guest_write_ping_page(image, GUEST_GPA, guest_hyper_op(false), PING_ROUNDS)
+        GuestKind.PingLong =>
+            guest_write_ping_page(image, GUEST_GPA, guest_hyper_op(false), GUEST_PING_ROUNDS_MAX)
+
+# A page holding a `kind` guest, mapped at owner address `user`: its
+# kernel address.
+fn guest_page(user: u64, kind: GuestKind) -> Result<u64, SmpError>
     let frame: u64 = pmm_alloc_page()
     if frame == 0
         return Err(SmpError.NoPage)
-    let image = span_from_ptr<u8>(phys_to_virt(frame) as *u8, PAGE as i64)
-    if not guest_write_timer_page(image, GUEST_GPA, guest_hyper_op(false), ROUNDS, CYCLES)
+    let virt: u64 = phys_to_virt(frame)
+    if not write_image(span_from_ptr<u8>(virt as *u8, PAGE as i64), kind)
         pmm_free_page(frame)
         return Err(SmpError.Setup("image"))
     let flags: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_ACCESSED | PTE_DIRTY
     if vmm_map_page(user, frame, flags) != 0
         pmm_free_page(frame)
         return Err(SmpError.Setup("user map"))
-    Ok(())
+    Ok(virt)
 
 fn drop_page(user: u64)
     let frame: u64 = vmm_unmap_page(user)
     if frame != 0
         pmm_free_page(frame)
 
-# A guest at owner address `user`, or nothing left behind.
-fn make_guest(user: u64) -> Result<SmpGuest, SmpError>
-    guest_page(user)?
+# A `kind` guest at owner address `user`, or nothing left behind.
+fn make_guest(user: u64, kind: GuestKind) -> Result<SmpGuest, SmpError>
+    let page: u64 = guest_page(user, kind)?
     let vm: i64 = match vm_alloc(proc_current_pid())
         Ok(id) => id
         Err(e) =>
             drop_page(user)
             return Err(SmpError.Refused("vm", e))
     match guest_vcpu(vm, user)
-        Ok(vcpu) => Ok(SmpGuest { vm: vm, vcpu: vcpu, user: user })
+        Ok(vcpu) => Ok(SmpGuest { vm: vm, vcpu: vcpu, user: user, page: page })
         Err(e) =>
             vm_free(vm)
             drop_page(user)
@@ -159,8 +209,8 @@ fn smp_test() -> Result<(), SmpError>
         None => return Err(SmpError.NoAp)
     # The AP's vCPU takes the lower slot: a lookup that found any vCPU in a
     # hypercall, not the caller's own, would find it first.
-    let ap: SmpGuest = make_guest(USER_AP)?
-    let bsp: SmpGuest = match make_guest(USER_BSP)
+    let ap: SmpGuest = make_guest(USER_AP, GuestKind.Timer)?
+    let bsp: SmpGuest = match make_guest(USER_BSP, GuestKind.Timer)
         Ok(g) => g
         Err(e) =>
             end_guest(@ap)
@@ -168,6 +218,71 @@ fn smp_test() -> Result<(), SmpError>
     let done: Result<(), SmpError> = run_both(@bsp, @ap, cpu)
     end_guest(@bsp)
     end_guest(@ap)
+    done
+
+# The spin guest's word at page offset `at`.
+fn guest_word(guest: @SmpGuest, at: i64) -> *u32
+    (guest.page + (at as u64)) as *u32
+
+# Wait until the guest's word at `at` leaves `before`, or `us` microseconds
+# go by.
+fn word_moved(guest: @SmpGuest, at: i64, before: u32, us: u64) -> bool
+    let deadline: u64 = deadline_after_us(us)
+    while atomic_load(guest_word(guest, at)) == before
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+fn kicks_past(cpu: i32, before: u64) -> bool
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    while mbox_kicks_taken(cpu) == before
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+# Once the AP's guest beats, kick the AP KICKS times, each only after the
+# last reached its handler.
+fn kick_running(guest: @SmpGuest, cpu: i32) -> Result<(), SmpError>
+    if not word_moved(guest, GUEST_BEAT_AT, 0, KICK_WAIT_US)
+        return Err(SmpError.NoBeat)
+    for k in 0..KICKS
+        let before: u64 = mbox_kicks_taken(cpu)
+        mbox_kick(cpu)
+        if not kicks_past(cpu, before)
+            return Err(SmpError.Kick(k))
+    Ok(())
+
+# Every register the spin guest held through its exits, as it loaded it.
+fn held_ok(guest: @SmpGuest) -> Result<(), SmpError>
+    for h in 0..GUEST_HELD_COUNT
+        if atomic_load(guest_word(guest, GUEST_HELD_AT + h * 4)) != GUEST_HELD[h]
+            return Err(SmpError.Held(h))
+    Ok(())
+
+fn run_kicked(guest: @SmpGuest, cpu: i32) -> Result<(), SmpError>
+    g_ap_vcpu = guest.vcpu
+    g_ap_run = -1
+    let call: ApCall = ap_call_post(cpu, AP_CALL_VM_SMP)
+    let kicked: Result<(), SmpError> = kick_running(guest, cpu)
+    atomic_store(guest_word(guest, GUEST_STOP_AT), 1)
+    let answered: Result<(), ApCallError> = ap_call_wait(call)
+    kicked?
+    match answered
+        Ok(_) => held_ok(guest)
+        Err(e) =>
+            match e
+                ApCallError.NoAnswer => Err(SmpError.ApCall)
+                ApCallError.Failed => Err(SmpError.Run("ap", g_ap_run))
+
+fn intr_test() -> Result<(), SmpError>
+    let cpu: i32 = match first_ap()
+        Some(c) => c
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Spin)?
+    let done: Result<(), SmpError> = run_kicked(@guest, cpu)
+    end_guest(@guest)
     done
 
 fn report(e: SmpError)
@@ -191,6 +306,24 @@ fn report(e: SmpError)
             klog(who)
             klog(" counted wakes ")
             klog_dec(n)
+        NoBeat => klog("the spin guest never ran")
+        Kick(k) =>
+            klog("kick ")
+            klog_dec(k)
+            klog(" never reached the AP's handler")
+        Held(h) =>
+            klog("the guest's held register ")
+            klog_dec(h)
+            klog(" came back changed")
+        OnBsp(k) =>
+            klog("vCPU ")
+            klog_dec(k)
+            klog(" ran on the BSP, not a runner")
+        NotFreed => klog("vm_free refused a VM on runners")
+        Left(k) =>
+            klog("vCPU ")
+            klog_dec(k)
+            klog(" outlived its VM")
     klog("\n")
 
 # Two SVM guests on the BSP and an AP at once, each taking all ROUNDS of
@@ -201,6 +334,127 @@ pub fn vm_smp_boot_test() -> bool
             klog("[vm-smp] two CPUs each took ")
             klog_dec(ROUNDS as i64)
             klog(" of their own timers\n")
+            true
+        Err(e) =>
+            report(e)
+            false
+
+# A guest spinning with IF set on an AP while the BSP kicks that AP: every
+# kick reaches the AP's host handler, none reaches the guest, and the guest
+# halts when told to. Needs SVM and a started AP.
+pub fn vm_smp_intr_boot_test() -> bool
+    match intr_test()
+        Ok(_) =>
+            klog("[vm-smp] the AP's handler took ")
+            klog_dec(KICKS)
+            klog(" kicks while its guest ran, and the guest kept its registers\n")
+            true
+        Err(e) =>
+            report(e)
+            false
+
+# The ping guest's second vCPU, then both started on their runners: their ids.
+fn start_pair(guest: @SmpGuest) -> Result<[2]i64, SmpError>
+    let second: i64 = match vcpu_alloc(guest.vm)
+        Ok(id) => id
+        Err(e) => return Err(SmpError.Refused("vcpu", e))
+    let vcpus: [2]i64 = [guest.vcpu, second]
+    for k in 0..2
+        if not vcpu_set_rip(vcpus[k], GUEST_GPA + (GUEST_PING_ENTRY[k] as u64))
+            return Err(SmpError.Setup("rip"))
+    for k in 0..2
+        match runner_start(vcpus[k])
+            Ok(_) => pass
+            Err(e) => return Err(SmpError.Run("start", e as i64))
+    Ok(vcpus)
+
+# Both ping vCPUs of `guest`, started on their runners; each halt reported
+# once, each with the full count, neither run on this CPU.
+fn run_pair(guest: @SmpGuest) -> Result<(), SmpError>
+    let vcpus: [2]i64 = start_pair(guest)?
+    var halted: [2]bool = [false, false]
+    for _ in 0..2
+        let seen: i64 = match runner_wait(guest.vm)
+            Ok(ordinal) => ordinal
+            Err(e) => return Err(SmpError.Run("wait", e as i64))
+        if seen > 1
+            return Err(SmpError.Run("wait", seen))
+        if halted[seen]
+            return Err(SmpError.Run("a second halt of", seen))
+        halted[seen] = true
+    for k in 0..2
+        let count: i64 = vcpu_rax(vcpus[k]).unwrap_or(-1)
+        if count != (PING_ROUNDS * 2) as i64
+            return Err(SmpError.Wakes(if k == 0 then "vcpu 0" else "vcpu 1", count))
+        match vcpu_last_cpu(vcpus[k])
+            Some(cpu) =>
+                if cpu == cpu_index()
+                    return Err(SmpError.OnBsp(k))
+            None => return Err(SmpError.Run("never entered", k))
+    Ok(())
+
+fn runner_test() -> Result<(), SmpError>
+    match first_ap()
+        Some(_) => pass
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Ping)?
+    let done: Result<(), SmpError> = run_pair(@guest)
+    end_guest(@guest)
+    done
+
+# Two sibling vCPUs of one VM started on runners (vm/svm.ritz runner_start),
+# off this CPU: they take turns, each waking the other with VmIpi and
+# sleeping in VmIdle, and runner_wait reports each one's halt once. Needs SVM
+# and a started AP.
+pub fn vm_runner_boot_test() -> bool
+    match runner_test()
+        Ok(_) =>
+            klog("[vm-runner] two sibling vCPUs took ")
+            klog_dec(PING_ROUNDS as i64)
+            klog(" turns each on their runners, woken by VmIpi\n")
+            true
+        Err(e) =>
+            report(e)
+            false
+
+# Wait until the ping count reaches `turns`, or KICK_WAIT_US go by.
+fn count_reaches(guest: @SmpGuest, turns: u32) -> bool
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    while atomic_load(guest_word(guest, GUEST_PING_COUNT_AT)) < turns
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+# Free the VM while both its vCPUs take turns on their runners: the free
+# ends them, waits for their runners to leave, and takes their slots.
+fn stop_pair(guest: @SmpGuest) -> Result<(), SmpError>
+    let vcpus: [2]i64 = start_pair(guest)?
+    if not count_reaches(guest, STOP_TURNS)
+        return Err(SmpError.NoBeat)
+    if not vm_free(guest.vm)
+        return Err(SmpError.NotFreed)
+    for k in 0..2
+        if vcpu_last_cpu(vcpus[k]).is_some()
+            return Err(SmpError.Left(k))
+    Ok(())
+
+fn stop_test() -> Result<(), SmpError>
+    match first_ap()
+        Some(_) => pass
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.PingLong)?
+    let done: Result<(), SmpError> = stop_pair(@guest)
+    end_guest(@guest)
+    done
+
+# A VM freed while its two vCPUs run on runners: vm_free stops them, and
+# neither vCPU outlives it. Needs SVM and a started AP; vm-runner, after
+# it, shows the runners' CPUs still run guests.
+pub fn vm_runner_stop_boot_test() -> bool
+    match stop_test()
+        Ok(_) =>
+            klog("[vm-runner] a VM freed under its running vCPUs stopped both runners\n")
             true
         Err(e) =>
             report(e)

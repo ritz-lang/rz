@@ -107,13 +107,19 @@ def test_the_area_is_sized_from_cpuid_after_xcr0_is_set():
 
 def test_save_and_restore_use_xsave_when_it_is_available():
     code = _code(SIMD)
-    save = _body(code, "simd_save_current")
-    restore = _body(code, "simd_restore_current")
+    # A process's slot and a vCPU's page are both a SimdArea: its save and
+    # restore methods hold the instructions.
+    area = _region(code, "impl SimdArea", "pub fn simd_trap_arm")
+    save = _region(area, "pub fn save(", "pub fn restore(")
+    restore = area[area.index("pub fn restore("):]
     for body, yes, fallback in ((save, "xsave64", "fxsave64"),
                                 (restore, "xrstor64", "fxrstor64")):
         assert yes in body and fallback in body, body
+    for name, method in (("simd_save_current", ".save()"),
+                         ("simd_restore_current", ".restore()")):
+        body = _body(code, name)
         assert "proc_current_slot()" in body
-        assert "simd_area(slot)" in body
+        assert "simd_slot_area(slot)" + method in body, body
     assert "pub fn simd_reset_slot" in code and "xsave_area_init(" in code
 
 

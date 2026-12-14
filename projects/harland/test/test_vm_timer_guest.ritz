@@ -1,10 +1,16 @@
-# The timer guest the SMP boot test runs on each vCPU: its loop, its exit
-# and its wake handler, decoded from the bytes.
+# The guests the SMP boot tests run: the timer guest's loop, exit and wake
+# handler, the spin guest the interrupt test runs with IF set, and the ping
+# guest the runner test runs on two sibling vCPUs, decoded from the bytes.
 
 import vm.guest {
-    guest_write_timer_page, guest_hyper_op, GUEST_IRQ_AT, GUEST_IDT_AT, GUEST_VECTOR,
-    GUEST_WAKES_AT, GUEST_ROUNDS_MAX, GUEST_SYS_TIMER,
+    guest_write_timer_page, guest_write_spin_page, guest_hyper_op, GUEST_IRQ_AT, GUEST_IDT_AT,
+    GUEST_IDT_LIMIT, GUEST_VECTOR, GUEST_WAKES_AT, GUEST_ROUNDS_MAX, GUEST_SYS_TIMER,
+    GUEST_BEAT_AT, GUEST_STOP_AT, GUEST_HELD_AT, GUEST_HELD_COUNT, GUEST_HELD,
+    guest_write_ping_page, GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT,
+    GUEST_PING_ROUNDS_MAX, GUEST_SYS_IPI, GUEST_SYS_IDLE, GUEST_PING_TEXT_AT,
+    GUEST_PING_TEXT_LEN, GUEST_SYS_WRITE,
 }
+import syscall.numbers { Syscall }
 
 const GUEST_GPA: u64 = 0x100000
 const ROUNDS: u8 = 16
@@ -65,4 +71,108 @@ fn test_timer_guest_refuses_what_it_cannot_encode() -> i32
     assert not guest_write_timer_page(@page, GUEST_GPA + 1, op, ROUNDS, CYCLES), "a page address"
     var short: [64]u8 = [0; 64]
     assert not guest_write_timer_page(@short, GUEST_GPA, op, ROUNDS, CYCLES), "a whole page"
+    0
+
+# ebx, ecx, edx, esi, edi, ebp: the register field of B8+r and of 89's ModRM.
+const HELD_REG_CODES: [6]u8 = [3, 1, 2, 6, 7, 5]
+
+[[test]]
+fn test_spin_guest_loads_six_registers_then_sets_if() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_spin_page(@page, GUEST_GPA), "image"
+    for r in 0..GUEST_HELD_COUNT
+        let at: i64 = r * 5
+        assert page[at] == 0xB8 + HELD_REG_CODES[r], "mov r32, imm32"
+        assert u32_at(@page, at + 1) == GUEST_HELD[r], "the value it holds"
+    assert page[30] == 0xFB, "sti: host vectors would reach this guest"
+    0
+
+[[test]]
+fn test_spin_guest_beats_until_stopped_then_stores_what_it_held() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_spin_page(@page, GUEST_GPA), "image"
+    assert page[31] == 0xFF and page[32] == 0x05, "inc dword [beat]"
+    assert u32_at(@page, 33) == (GUEST_GPA + (GUEST_BEAT_AT as u64)) as u32, "the beat"
+    assert page[37] == 0x83 and page[38] == 0x3D and page[43] == 0, "cmp dword [stop], 0"
+    assert u32_at(@page, 39) == (GUEST_GPA + (GUEST_STOP_AT as u64)) as u32, "the stop word"
+    assert page[44] == 0x74 and jump_target(@page, 44) == 31, "je back to the inc"
+    for h in 0..GUEST_HELD_COUNT
+        let at: i64 = 46 + h * 6
+        let modrm: u8 = 0x05 | (HELD_REG_CODES[h] << 3)
+        assert page[at] == 0x89 and page[at + 1] == modrm, "mov [abs32], r32"
+        let slot: u32 = (GUEST_GPA + ((GUEST_HELD_AT + h * 4) as u64)) as u32
+        assert u32_at(@page, at + 2) == slot, "its own word"
+    assert page[82] == 0xF4, "halt once stored"
+    assert GUEST_HELD_AT + GUEST_HELD_COUNT * 4 <= GUEST_IDT_AT, "the words stop short of the IDT"
+    0
+
+[[test]]
+fn test_spin_guest_idt_has_no_gate_for_a_host_vector() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_spin_page(@page, GUEST_GPA), "image"
+    # The kick IPI is vector 240: past the limit, so it would fault the guest.
+    assert (GUEST_IDT_LIMIT as i64) < 240 * 8, "the IDT stops short of the kick"
+    assert page[GUEST_IDT_AT + 13 * 8 + 5] == 0, "no #GP gate either"
+    0
+
+[[test]]
+fn test_spin_guest_refuses_a_short_page_or_an_odd_address() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert not guest_write_spin_page(@page, GUEST_GPA + 1), "a page address"
+    var short: [64]u8 = [0; 64]
+    assert not guest_write_spin_page(@short, GUEST_GPA), "a whole page"
+    0
+
+# The gate for `vector`'s handler: its 32-bit offset.
+fn gate_target(page: [u8], vector: u32) -> u32
+    let at: i64 = GUEST_IDT_AT + (vector as i64) * 8
+    let low: u32 = (page[at] as u32) | ((page[at + 1] as u32) << 8)
+    low | ((page[at + 6] as u32) << 16) | ((page[at + 7] as u32) << 24)
+
+[[test]]
+fn test_ping_guest_takes_turns_and_wakes_its_sibling() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_ping_page(@page, GUEST_GPA, guest_hyper_op(false), 5), "image"
+    let count: u32 = (GUEST_GPA + (GUEST_PING_COUNT_AT as u64)) as u32
+    for k in 0..2
+        let at: i64 = GUEST_PING_ENTRY[k]
+        assert page[at] == 0xA1 and u32_at(@page, at + 1) == count, "eax = the count"
+        assert page[at + 5] == 0x3D and u32_at(@page, at + 6) == 10, "against twice the rounds"
+        assert page[at + 10] == 0x73, "jae to the end"
+        let done: i64 = jump_target(@page, at + 10)
+        assert page[at + 17] == (k as u8), "its turn is the count's low bit k"
+        assert page[at + 18] == 0x75, "jne to the idle"
+        let idle: i64 = jump_target(@page, at + 18)
+        assert page[at + 20] == 0xFF and u32_at(@page, at + 22) == count, "bump the count"
+        assert u32_at(@page, at + 27) == GUEST_SYS_IPI, "eax = VmIpi"
+        assert u32_at(@page, at + 32) == ((1 - k) as u32), "edi = the sibling"
+        assert u32_at(@page, at + 37) == GUEST_PING_VECTOR[1 - k], "esi = the sibling's vector"
+        assert jump_target(@page, at + 44) == at, "back to the top after the IPI"
+        assert page[idle] == 0xB8 and u32_at(@page, idle + 1) == GUEST_SYS_IDLE, "eax = VmIdle"
+        assert jump_target(@page, idle + 8) == at, "back to the top after the idle"
+        assert u32_at(@page, done + 1) == GUEST_SYS_WRITE, "eax = Write"
+        let text: u32 = (GUEST_GPA as u32) + (GUEST_PING_TEXT_AT as u32)
+        assert u32_at(@page, done + 11) == text, "esi = the ping text"
+        assert u32_at(@page, done + 16) == GUEST_PING_TEXT_LEN as u32, "edx = its length"
+        assert page[done + 20] == 0x0F and page[done + 22] == 0xD9, "VMMCALL"
+        assert page[done + 23] == 0xA1 and page[done + 28] == 0xF4, "halt with the count"
+        let handler: u32 = gate_target(@page, GUEST_PING_VECTOR[k])
+        assert (handler as u64) == GUEST_GPA + ((done + 29) as u64), "its vector's gate"
+    let last_gate_end: i64 = (GUEST_PING_VECTOR[1] as i64) * 8 + 7
+    assert last_gate_end <= GUEST_IDT_LIMIT as i64, "the IDT holds both gates"
+    0
+
+[[test]]
+fn test_ping_guest_numbers_are_the_kernel_calls() -> i32
+    assert GUEST_SYS_IPI as u64 == Syscall.VmIpi as u64, "VmIpi"
+    assert GUEST_SYS_IDLE as u64 == Syscall.VmIdle as u64, "VmIdle"
+    0
+
+[[test]]
+fn test_ping_guest_refuses_no_rounds_and_too_many() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert not guest_write_ping_page(@page, GUEST_GPA, guest_hyper_op(false), 0), "no rounds"
+    let over: u32 = GUEST_PING_ROUNDS_MAX + 1
+    assert not guest_write_ping_page(@page, GUEST_GPA, guest_hyper_op(false), over), "past the max"
+    assert not guest_write_ping_page(@page, GUEST_GPA + 1, guest_hyper_op(false), 5), "not a page"
     0

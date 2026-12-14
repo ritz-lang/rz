@@ -341,7 +341,7 @@ System (group 11), 16 calls:
 | PcmClose | — | 16 | 0xB10 |
 | BootProgress | — | 17 | 0xB11 |
 
-Vm (group 12), eight calls. Dispatch stores `group * 32 + index`, so
+Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.
 
 | Call | Was | Value |
@@ -354,6 +354,10 @@ Vm (group 12), eight calls. Dispatch stores `group * 32 + index`, so
 | VcpuRegs | 267 | 0xC06 |
 | VcpuInject | 268 | 0xC07 |
 | VmTimer | 269 | 0xC08 |
+| VcpuStart | — | 0xC09 |
+| VcpuWait | — | 0xC0A |
+| VmIpi | — | 0xC0B |
+| VmIdle | — | 0xC0C |
 
 `VmCreate` needs CREATE on a HYPERVISOR capability and returns a VM
 handle; a process holds at most two VMs (`-EAGAIN` beyond), and its exit
@@ -364,7 +368,19 @@ and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
 when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,
 op, value)` needs READ: op 0 reads the guest rax, op 1 sets rip from
 value. `VcpuInject(vcpu, vector)` needs SEND. `VmTimer(vector, cycles)`
-succeeds only while a hypercall of that vCPU is being dispatched.
+succeeds only while a hypercall of that vCPU is being dispatched; a guest's
+VmTimer is served on its vCPU's CPU and never reaches the table.
+`VcpuStart(vcpu)` needs EXECUTE: the vCPU runs from a runner on a CPU of
+its own (off the caller's home when another is started), as that CPU's
+idle work, until it halts; a restart after a halt runs it on. A
+hypercall it makes is served by the caller inside `VcpuWait`. `VcpuWait(vm)`
+needs CREATE on the VM and returns the ordinal of a started vCPU that
+halted (vCPUs count from 0 in creation order), or the errno one ended with;
+each halt is reported once. On VMX `VcpuStart` is `-ENOSYS`. `VmIpi(ordinal,
+vector)` and `VmIdle()` are a guest's: `VmIpi` injects `vector` into a
+sibling vCPU, waking it from `VmIdle` or kicking its CPU out of the guest,
+and `VmIdle` sleeps until one arrives (it may return early). A process
+calling either gets `-EINVAL`.
 
 Debug (group 15): `DebugPrint` 255 → `0xF01`, `Smp` 254 → `0xF02`,
 `SmpUser` 253 → `0xF03`, `SmpUserLocal` 252 → `0xF04`. `Smp`, `SmpUser`
@@ -372,7 +388,7 @@ and `SmpUserLocal` are kernel self-tests. They share this numbering so
 the dispatcher has one table. A user program does not call them.
 
 That is 24 + 14 + 4 + 5 + 3 + 7 + 4 + 8 + 8 + 4 + 12 + 4 = 97, plus the
-eight Vm calls above: 105 live numbers. The 97 are the A1 inventory.
+twelve Vm calls above: 109 live numbers. The 97 are the A1 inventory.
 
 **Dispatch matches the value.** `syscall_dispatch` turns `rax` into the
 slot `group * 32 + index` and calls the handler registered for that
