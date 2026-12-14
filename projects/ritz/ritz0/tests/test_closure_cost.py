@@ -85,3 +85,89 @@ def test_collect_closure_skips_the_merged_items_rewrites(tmp_path, monkeypatch):
     resolver = import_resolver.ImportResolver(str(tmp_path), use_cache=False)
     resolver.resolve(parse_source(main.read_text(), str(main)), str(main))
     assert calls == ["_qualify_seen_variants", "_keep_one_fn"]
+
+
+# Two private `Tag`s: twins no file sees both of, so a compile renames them.
+# `seen.ritz` and `also.ritz` give the twin pass more files to ask.
+_TWINS = {
+    "main.ritz": "import a\nimport b\nimport seen\n\nfn main() -> i32\n    0\n",
+    "a.ritz": "import also\n\nstruct Tag\n    x: i32\n\npub fn fa() -> i32\n    0\n",
+    "b.ritz": "import also\n\nstruct Tag\n    y: i64\n\npub fn fb() -> i32\n    0\n",
+    "seen.ritz": "import also\n\npub fn fs() -> i32\n    0\n",
+    "also.ritz": "pub fn fo() -> i32\n    0\n",
+}
+
+
+def _write(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    return tmp_path / "main.ritz"
+
+
+@pytest.mark.unit
+def test_collect_closure_renames_no_type_twin(tmp_path, monkeypatch):
+    import import_resolver
+    main = _write(tmp_path, _TWINS)
+    renamed = []
+    real = import_resolver.ImportResolver._rename_type
+    monkeypatch.setattr(import_resolver.ImportResolver, "_rename_type",
+                        lambda self, *a: renamed.append(a[0]) or real(self, *a))
+    closure = import_resolver.collect_closure(str(main), project_root=str(tmp_path))
+    assert renamed == []
+    assert sorted(Path(f).name for f in closure["files"]) == sorted(_TWINS)
+    # A compile still renames both: main sees neither private Tag.
+    from module_interface import parse_source
+    resolver = import_resolver.ImportResolver(str(tmp_path), use_cache=False)
+    resolver.resolve(parse_source(main.read_text(), str(main)), str(main))
+    assert renamed == ["Tag", "Tag"]
+
+
+@pytest.mark.unit
+def test_collect_closure_still_refuses_a_twin_conflict(tmp_path):
+    import import_resolver
+    files = dict(_TWINS)
+    files["a.ritz"] = files["a.ritz"].replace("struct Tag", "pub struct Tag")
+    files["b.ritz"] = files["b.ritz"].replace("struct Tag", "pub struct Tag")
+    main = _write(tmp_path, files)
+    with pytest.raises(import_resolver.ImportError, match="Conflicting struct definition for 'Tag'"):
+        import_resolver.collect_closure(str(main), project_root=str(tmp_path))
+
+
+@pytest.mark.unit
+def test_the_twin_pass_resolves_a_modules_imports_once(tmp_path, monkeypatch):
+    """_process_import resolves each import once; the twin pass asks every
+    file of the closure about each twin, and resolves a file's imports the
+    first time only."""
+    import import_resolver
+    main = _write(tmp_path, _TWINS)
+    asked: dict[tuple, int] = {}
+    real = import_resolver.ImportResolver._resolve_import_path
+
+    def counted(self, parts, from_file):
+        key = (tuple(parts), from_file)
+        asked[key] = asked.get(key, 0) + 1
+        return real(self, parts, from_file)
+
+    monkeypatch.setattr(import_resolver.ImportResolver, "_resolve_import_path", counted)
+    from module_interface import parse_source
+    resolver = import_resolver.ImportResolver(str(tmp_path), use_cache=False)
+    resolver.resolve(parse_source(main.read_text(), str(main)), str(main))
+    assert asked and max(asked.values()) <= 2, asked
+
+
+@pytest.mark.unit
+def test_a_closure_query_leaves_no_cyclic_garbage(tmp_path):
+    """A closure's modules are freed as the query returns: nothing it built
+    waits for a full collection, which on a large closure walks ~1M AST
+    nodes several times over."""
+    import gc
+
+    import import_resolver
+    main = _write(tmp_path, _TWINS)
+    gc.collect()
+    gc.disable()
+    try:
+        import_resolver.collect_closure(str(main), project_root=str(tmp_path))
+        assert gc.collect() == 0
+    finally:
+        gc.enable()

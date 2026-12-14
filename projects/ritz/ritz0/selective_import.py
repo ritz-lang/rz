@@ -21,6 +21,7 @@ its own, so each import is checked once, in the file that writes it.
 """
 
 import os
+import weakref
 from typing import Dict, List, Optional, Tuple
 
 import ritz_ast as rast
@@ -36,7 +37,9 @@ class _Definitions:
     """Memoised `defined(path)`: the names a module declares or re-exports."""
 
     def __init__(self, resolver):
-        self.resolver = resolver
+        # A proxy: the resolver keeps this memo, and a strong reference back
+        # would leave the closure's modules for a full collection to free.
+        self.resolver = weakref.proxy(resolver)
         self.memo: Dict[str, Defined] = {}
         self.active: set = set()
 
