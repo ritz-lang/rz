@@ -1,0 +1,221 @@
+# test_walk: directories, shebangs, binary files and the report rate.
+import ritzlib.fs {
+    chmod,
+    mkdir,
+    path_join,
+    remove_dir_all,
+    symlink,
+    write_file,
+}
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.time { duration_ns }
+import test.support.samples {
+    c_sample,
+    json_sample,
+    perl_tool,
+    python_sample,
+    python_shebang,
+    ritz_sample,
+    shell_tool,
+    toml_sample,
+}
+import zloc.classify { has_nul }
+import zloc.langs { lang_by_name }
+import zloc.tally { Bucket, Tally, tally_path }
+
+[[test_helper]]
+fn lang_named(name: StrView) -> i64
+    match lang_by_name(name)
+        Some(i) => i
+        None =>
+            assert false, "language is catalogued"
+            0
+
+[[test_helper]]
+fn row_is(tally: @Tally, name: StrView, files: i64, blank: i64, comment: i64, code: i64)
+    let row: Bucket = tally.at(lang_named(name))
+    assert row.files == files, "files"
+    assert row.blank == blank, "blank"
+    assert row.comment == comment, "comment"
+    assert row.code == code, "code"
+
+[[test_helper]]
+fn put(dir: StrView, name: StrView, body: StrView)
+    let path: String = path_join(dir, name)
+    match write_file(path.as_view(), body)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fixture file is written"
+
+[[test_helper]]
+fn build_tree() -> String
+    let dir: String = sandbox_path("zloc", "tree")
+    remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "fixture directory is created"
+    put(dir.as_view(), "a.ritz", ritz_sample())
+    let sub: String = path_join(dir.as_view(), "sub")
+    match mkdir(sub.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sub directory is created"
+    put(sub.as_view(), "b.toml", toml_sample())
+    put(sub.as_view(), "c.c", c_sample())
+    put(dir.as_view(), "d.py", python_sample())
+    put(dir.as_view(), "e.json", json_sample())
+    put(dir.as_view(), "run", python_shebang())
+    put(dir.as_view(), "tool", shell_tool())
+    put(dir.as_view(), "perltool", perl_tool())
+    put(dir.as_view(), "f.py", "x\0\ny")
+    put(dir.as_view(), "g.qqqq", "not a language\n")
+    let link: String = path_join(dir.as_view(), "alias.py")
+    match symlink("d.py", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "symlink is created"
+    dir
+
+[[test_helper]]
+fn counted(dir: StrView) -> Tally
+    var tally: Tally = Tally.new()
+    match tally_path(dir, @&tally)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "tree counts"
+    tally
+
+fn same(a: Bucket, b: Bucket) -> bool
+    a.files == b.files and a.blank == b.blank and a.comment == b.comment and a.code == b.code
+
+[[test]]
+fn test_directory_sum_matches_rows_and_skips_binary_and_unknown() -> i32
+    let dir: String = build_tree()
+    let tally: Tally = counted(dir.as_view())
+    remove_dir_all(dir.as_view())
+    row_is(@tally, "Ritz", 1, 1, 2, 3)
+    row_is(@tally, "TOML", 1, 1, 1, 1)
+    row_is(@tally, "C", 1, 2, 4, 3)
+    row_is(@tally, "Python", 2, 2, 5, 4)
+    row_is(@tally, "JSON", 1, 0, 0, 3)
+    row_is(@tally, "Bourne Shell", 1, 0, 2, 1)
+    row_is(@tally, "Perl", 1, 0, 1, 1)
+    let total: Bucket = tally.sum()
+    assert total.files == 8, "files"
+    assert total.blank == 6, "blank"
+    assert total.comment == 15, "comment"
+    assert total.code == 16, "code"
+    0
+
+[[test]]
+fn test_counting_twice_matches() -> i32
+    let dir: String = build_tree()
+    let first: Tally = counted(dir.as_view())
+    let second: Tally = counted(dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert same(first.sum(), second.sum()), "the two sums"
+    assert same(first.at(lang_named("Python")), second.at(lang_named("Python"))), "Python twice"
+    assert same(first.at(lang_named("Ritz")), second.at(lang_named("Ritz"))), "Ritz twice"
+    0
+
+[[test]]
+fn test_render_rate_for_two_seconds() -> i32
+    let dir: String = build_tree()
+    let tally: Tally = counted(dir.as_view())
+    remove_dir_all(dir.as_view())
+    let report: String = tally.render(duration_ns(2000000000))
+    assert report.as_view().contains("2.000 s  4 files/s  18 lines/s"), "rate"
+    assert report.as_view().contains("SUM"), "SUM row"
+    0
+
+[[test]]
+fn test_missing_path_is_not_found() -> i32
+    var tally: Tally = Tally.new()
+    let err: String = match tally_path("no/such/zloc/path", @&tally)
+        Err(e) => e.describe()
+        Ok(_) => string_new()
+    assert err.as_view().contains("not found"), "missing text"
+    0
+
+[[test]]
+fn test_unreadable_file_names_the_path() -> i32
+    let dir: String = sandbox_path("zloc", "secret")
+    remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "directory is created"
+    let path: String = path_join(dir.as_view(), "secret.ritz")
+    put(dir.as_view(), "secret.ritz", ritz_sample())
+    match chmod(path.as_view(), 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mode is cleared"
+    var tally: Tally = Tally.new()
+    let err: String = match tally_path(path.as_view(), @&tally)
+        Err(e) => e.describe()
+        Ok(_) => string_new()
+    chmod(path.as_view(), 420)
+    remove_dir_all(dir.as_view())
+    assert err.as_view().contains(path.as_view()), "the path"
+    0
+
+[[test]]
+fn test_unreadable_directory_cannot_be_read() -> i32
+    let dir: String = sandbox_path("zloc", "locked")
+    remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "directory is created"
+    match chmod(dir.as_view(), 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mode is cleared"
+    var tally: Tally = Tally.new()
+    let err: String = match tally_path(dir.as_view(), @&tally)
+        Err(e) => e.describe()
+        Ok(_) => string_new()
+    chmod(dir.as_view(), 493)
+    remove_dir_all(dir.as_view())
+    assert err.as_view().contains("cannot read"), "directory text"
+    0
+
+fn prefix(n: i64) -> String
+    var body: String = string_new()
+    var i: i64 = 0
+    while i < n
+        body.push('a')
+        i += 1
+    body.push(0)
+    body
+
+[[test]]
+fn test_nul_inside_8192_is_omitted_and_past_it_counts() -> i32
+    let early: String = prefix(8191)
+    let late: String = prefix(8192)
+    assert has_nul(early.as_view()), "nul at 8191"
+    assert not has_nul(late.as_view()), "nul at 8192"
+    let dir: String = sandbox_path("zloc", "nul")
+    remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "directory is created"
+    let early_path: String = path_join(dir.as_view(), "early.py")
+    let late_path: String = path_join(dir.as_view(), "late.py")
+    match write_file(early_path.as_view(), early.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "early.py is written"
+    match write_file(late_path.as_view(), late.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "late.py is written"
+    let tally: Tally = counted(dir.as_view())
+    remove_dir_all(dir.as_view())
+    row_is(@tally, "Python", 1, 0, 0, 1)
+    0
