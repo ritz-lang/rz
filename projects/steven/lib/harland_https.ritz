@@ -24,13 +24,12 @@ import cryptosec.tls13_stream {
     Read, TlsError, TlsStream, Write, tls_stream_connect,
 }
 import dns.resolver { ResolveError }
-import libnet.blocking { BlockingTcp, net_init, wait_for_service }
+import libnet.blocking { BlockingTcp, net_attach }
 import libnet.error { NetError }
 import libnet.resolve_client { resolve }
-import libnet.session { Session, SessionError }
 
-import lib.api { ApiError }
-import lib.transport { Transport }
+import lib.api { ApiError, status_error }
+import lib.transport { Chunks, Transport, chunks_new }
 
 const HOST: StrView = "api.anthropic.com"
 const PORT: u16 = 443
@@ -41,11 +40,6 @@ const TIMEOUT_MS: i64 = 120000
 
 # One response, headers and body, is enough for a short Messages reply.
 const READ_CAP: i64 = 1048576
-
-# The process's attachment to netd. Streams are opened on the copy
-# net_init keeps, and this one keeps the mapping alive.
-var g_session: Session
-var g_attached: bool
 
 # The TCP stream cryptosec reads and writes.
 struct Pipe
@@ -73,18 +67,30 @@ impl Write for Pipe
 # response, None until one arrives.
 pub struct Messages
     status: Option<i64>
+    out: Chunks
 
 impl Messages
     # No connection yet.
     pub fn new() -> Messages
-        Messages { status: None }
+        Messages { status: None, out: chunks_new() }
 
     # The HTTP status of the last response, None when there was none.
     pub fn http_status(self: @Messages) -> Option<i64>
         self.status
 
+# The response is read whole: it comes back from next_chunk in one piece.
 impl Transport for Messages
-    fn complete(self: @&Messages, request: StrView) -> Result<String, ApiError>
+    fn send(self: @&Messages, request: StrView) -> Result<(), ApiError>
+        self.out.clear()
+        let body: String = self.post(request)?
+        self.out.put(body)
+        Ok(())
+
+    fn next_chunk(self: @&Messages) -> Result<Option<String>, ApiError>
+        Ok(self.out.take())
+
+impl Messages
+    fn post(self: @&Messages, request: StrView) -> Result<String, ApiError>
         var tls: TlsStream<Pipe> = open_tls()?
         match tls.write(request.as_bytes())
             Ok(_) => pass
@@ -115,7 +121,7 @@ fn http_status_error(status: i64) -> ApiError
     var out: String = string_new()
     out.push_str("http ")
     out.push_i64(status)
-    ApiError.Remote(out)
+    status_error(status, out)
 
 fn net_text(error: NetError) -> StrView
     match error
@@ -142,22 +148,12 @@ fn tls_failed(error: TlsError) -> ApiError
         TlsError.Protocol => remote("tls protocol error")
         TlsError.Io(err) => remote_join("tls: ", err.message())
 
-# Attach to netd once, after it has a configured lease.
+# Attach to netd once, after it has a configured lease. The attachment is
+# the process's, shared with WebFetch's fetches.
 fn attach() -> Result<(), ApiError>
-    if g_attached
-        return Ok(())
-    if not wait_for_service()
-        return Err(remote("connect: no network service"))
-    let session: Session = match Session.attach()
-        Ok(value) => value
-        Err(error) => return Err(session_failed(error))
-    g_session = session
-    g_attached = true
-    net_init(@g_session)
-    Ok(())
-
-fn session_failed(error: SessionError) -> ApiError
-    remote_join("connect: ", error.message())
+    match net_attach()
+        Ok(_) => Ok(())
+        Err(error) => Err(remote_join("connect: ", net_text(error)))
 
 fn lookup_failed(error: ResolveError) -> ApiError
     let why: String = error.describe()

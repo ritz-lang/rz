@@ -9,6 +9,7 @@
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
@@ -33,11 +34,6 @@ const PORT: i32 = 443
 # A coding turn writes a program before the first byte comes back. 20s drops
 # that response. Three minutes covers a short program and its tool calls.
 const TIMEOUT_MS: i32 = 180000
-
-# A response body, whatever the status. The caller decides what a non-200 means.
-pub struct ApiHttp
-    status: i64
-    body: String
 
 # Why the POST never produced a response body.
 pub enum NetError
@@ -130,14 +126,39 @@ fn note_tls(conn: @&HttpsConn, e: TlsError) -> StreamError
             conn.tls_error = msg
             StreamError.Closed
 
-# POST `body` to /v1/messages with `token` as the bearer. Ok carries the
-# status and the body, including a 4xx body the caller reports. A dropped
-# connection is tried again; a refusal from the server is not.
-pub fn post_messages(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
+# A response from /v1/messages whose body is still arriving: its status,
+# and the connection the rest of the body is read from.
+pub struct MessagesReply
+    status: i64
+    client: Client<HttpsConn>
+
+impl MessagesReply
+    # The next piece of the body, None once it is whole.
+    pub fn next(self: @&MessagesReply) -> Result<Option<String>, NetError>
+        var buf: Vec<u8> = vec_new<u8>()
+        let n: i64 = match self.client.read_body(@&buf)
+            Ok(got) => got
+            Err(e) => return Err(http_failed(@self.client, e))
+        if n == 0
+            return Ok(None)
+        Ok(Some(string_from_bytes(span_from_vec<u8>(@buf))))
+
+    # The rest of the body, whole.
+    pub fn rest(self: @&MessagesReply) -> Result<String, NetError>
+        var buf: Vec<u8> = vec_new<u8>()
+        match self.client.read_body_all(@&buf)
+            Ok(_) => Ok(string_from_bytes(span_from_vec<u8>(@buf)))
+            Err(e) => Err(http_failed(@self.client, e))
+
+# POST `body` to /v1/messages with `token` as the bearer, and read the
+# response's head: the body is read from the reply. Any status is Ok, a
+# 4xx the caller reports. A dropped connection is tried again; a refusal
+# from the server is not.
+pub fn post_messages(token: StrView, body: StrView) -> Result<MessagesReply, NetError>
     var attempt: i64 = 0
     loop
         match post_once(token, body)
-            Ok(http) => return Ok(http)
+            Ok(reply) => return Ok(reply)
             Err(err) =>
                 let shown: String = err.describe()
                 let retry: bool = should_retry(shown.as_view())
@@ -145,7 +166,7 @@ pub fn post_messages(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
                 if not retry or attempt >= POST_ATTEMPTS
                     return Err(rehome(shown))
 
-fn post_once(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
+fn post_once(token: StrView, body: StrView) -> Result<MessagesReply, NetError>
     let ip: String = resolve()?
     let tls: TlsStream<Pipe> = open_tls(ip.as_view())?
     var client = client_new(HttpsConn { inner: tls, tls_error: string_new() })
@@ -172,12 +193,8 @@ fn post_once(token: StrView, body: StrView) -> Result<ApiHttp, NetError>
     let resp = match client.receive()
         Ok(got) => got
         Err(e) => return Err(http_failed_at(@client, e, "recv", body_len))
-    var buf: Vec<u8> = vec_new<u8>()
-    match client.read_body_all(@&buf)
-        Ok(_) => pass
-        Err(e) => return Err(http_failed_at(@client, e, "body", body_len))
     let status: i64 = resp.status() as i64
-    Ok(ApiHttp { status: status, body: string_from_bytes(span_from_vec<u8>(@buf)) })
+    Ok(MessagesReply { status: status, client: client })
 
 # The HTTP failure, with the TLS text appended when the stream kept one.
 fn http_failed(client: @Client<HttpsConn>, err: HttpError) -> NetError

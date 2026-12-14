@@ -1,0 +1,204 @@
+# The interactive session's own commands: /config, /doctor, /login,
+# /logout, /bug, /plugin, /resume, /output-style, /terminal-setup, the
+# status line and pasting an image.
+import ritzlib.fs { stat, is_file, list_dir, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.account { own_account_path, save_token }
+import lib.admin { admin_command, bug_report, config_listing, doctor_report }
+import lib.api { Role, Turn, turn_text }
+import lib.screen { Screen, screen_new }
+import lib.session { Session, session_new }
+import lib.slash { keep_status_line, paste_image, refresh_status, reload_status_command, slash_command, status_input, statusline_in, statusline_prompt }
+import lib.transcript { Transcripts, transcripts_for }
+
+import test.support.workspace { put, scratch }
+
+const TOKEN: StrView = "sk-test-token-0123456789"
+
+# 0600, and the mask for rwx of the user, group and others.
+const OWNER_READ_WRITE: i32 = 384
+const RWX_ALL: i32 = 511
+
+# The rwx bits of the file at `path`; -1 when it is not there.
+fn permission_bits(path: StrView) -> i32
+    match stat(path)
+        Ok(st) => st.type_mode() & RWX_ALL
+        Err(_) => 0 - 1
+
+[[test_helper]]
+fn settings_text(path: StrView) -> String
+    match read_file(path)
+        Ok(t) => t
+        Err(_) => string_from("")
+
+# A session in `ws`, its config directory `ws`/cfg.
+fn session_in(ws: StrView) -> Session
+    var session: Session = session_new("claude-haiku-5-5", 64, 8)
+    session.set_root(ws)
+    let config: String = path_join(ws, "cfg")
+    session.set_config(config.as_view())
+    session
+
+[[test]]
+fn test_config_lists_and_keeps_settings() -> i32
+    let ws: String = scratch("admin-config")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    let listing: String = config_listing(@session)
+    assert listing.as_view().contains("model: claude-haiku-5-5"), "the model"
+    assert listing.as_view().contains("sandbox: off"), "the sandbox"
+    assert admin_command(@&screen, @&session, "/config", TOKEN), "/config"
+    assert admin_command(@&screen, @&session, "/config set outputStyle Learning", TOKEN), "/config set"
+    assert session.prefs.output_style.as_view().eq("Learning"), "a style is used at once"
+    let settings: String = path_join(ws.as_view(), "cfg/settings.json")
+    assert settings_text(settings.as_view()).as_view().eq("{\"outputStyle\": \"Learning\"}\n"), "kept in the user's file"
+    assert admin_command(@&screen, @&session, "/config set sandbox {\"enabled\":true}", TOKEN), "a JSON value"
+    assert settings_text(settings.as_view()).as_view().contains("\"sandbox\": {\"enabled\": true}"), "kept as JSON"
+    assert not admin_command(@&screen, @&session, "/configure", TOKEN), "not a command of its"
+    0
+
+[[test]]
+fn test_doctor_and_bug_reports() -> i32
+    let ws: String = scratch("admin-doctor")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    put(ws.as_view(), ".claude/settings.json", "not json")
+    let report: String = doctor_report(@session)
+    assert report.as_view().contains("account: "), "the account"
+    assert report.as_view().contains("settings.json: PROBLEM: not JSON"), "a settings file that is not JSON"
+    assert report.as_view().contains("config directory: "), "the config directory"
+    session.turns.push(turn_text(Role.User, "my token is sk-test-token-0123456789"))
+    let text: String = bug_report(@session, "it broke")
+    assert text.as_view().contains("What happened:\nit broke"), "what the user said"
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    assert admin_command(@&screen, @&session, "/doctor", TOKEN), "/doctor"
+    assert admin_command(@&screen, @&session, "/bug it broke", TOKEN), "/bug"
+    let dir: String = path_join(ws.as_view(), "cfg/bug-reports")
+    let names: Vec<String> = match list_dir(dir.as_view())
+        Ok(n) => n
+        Err(_) => vec_new<String>()
+    assert names.len() == 1, "one report"
+    let path: String = path_join(dir.as_view(), names[0].as_view())
+    let written: String = settings_text(path.as_view())
+    assert written.as_view().contains("it broke"), "its text"
+    assert not written.as_view().contains(TOKEN), "the token redacted"
+    assert permission_bits(path.as_view()) == OWNER_READ_WRITE, "readable by the user alone"
+    0
+
+[[test]]
+fn test_login_keeps_a_token_and_logout_forgets_it() -> i32
+    let ws: String = scratch("admin-login")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    put(ws.as_view(), "given.env", "export CLAUDE_CODE_OAUTH_TOKEN=\"sk-test-token-0123456789\"\n")
+    let given: String = path_join(ws.as_view(), "given.env")
+    var typed: String = string_from("/login ")
+    typed.push_str(given.as_view())
+    assert admin_command(@&screen, @&session, "/login", TOKEN), "/login alone explains"
+    assert admin_command(@&screen, @&session, typed.as_view(), TOKEN), "/login FILE"
+    let config: String = path_join(ws.as_view(), "cfg")
+    let kept: String = own_account_path(config.as_view())
+    assert settings_text(kept.as_view()).as_view().eq("CLAUDE_CODE_OAUTH_TOKEN=sk-test-token-0123456789\n"), "kept in the config directory"
+    assert permission_bits(kept.as_view()) == OWNER_READ_WRITE, "readable by the user alone"
+    assert admin_command(@&screen, @&session, "/logout", TOKEN), "/logout"
+    assert not is_file(kept.as_view()), "forgotten"
+    match save_token(config.as_view(), "abc")
+        Ok(path) =>
+            assert path.as_view().eq(kept.as_view()), "the config directory's account file"
+        Err(_) =>
+            assert false, "it saves"
+    0
+
+[[test]]
+fn test_plugin_command_lists_and_explains() -> i32
+    let ws: String = scratch("admin-plugin")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    assert admin_command(@&screen, @&session, "/plugin", TOKEN), "/plugin"
+    assert admin_command(@&screen, @&session, "/plugin frobnicate", TOKEN), "a verb it does not know is explained"
+    assert admin_command(@&screen, @&session, "/plugin enable ghost", TOKEN), "a plugin not installed"
+    assert not session.prefs.enables("ghost"), "is not enabled"
+    assert admin_command(@&screen, @&session, "/plugin marketplace list", TOKEN), "no marketplaces"
+    let source: String = path_join(ws.as_view(), "src/kit")
+    put(source.as_view(), ".claude-plugin/plugin.json", "{\"name\":\"kit\"}")
+    var install: String = string_from("/plugin install ")
+    install.push_str(source.as_view())
+    assert admin_command(@&screen, @&session, install.as_view(), TOKEN), "install"
+    assert session.prefs.enables("kit"), "an install enables it"
+    assert admin_command(@&screen, @&session, "/plugin disable kit@shop", TOKEN), "disable NAME@MARKETPLACE"
+    assert not session.prefs.enables("kit"), "disabled by its name"
+    assert admin_command(@&screen, @&session, "/plugin enable kit@shop", TOKEN), "enable NAME@MARKETPLACE"
+    assert session.prefs.enables("kit"), "enabled by its name"
+    let settings: String = path_join(ws.as_view(), "cfg/settings.json")
+    assert settings_text(settings.as_view()).as_view().eq("{\"enabledPlugins\": {\"kit\": true}}\n"), "one key, by name"
+    assert admin_command(@&screen, @&session, "/plugin uninstall kit@shop", TOKEN), "uninstall NAME@MARKETPLACE"
+    assert not session.prefs.enables("kit"), "and no longer enabled"
+    0
+
+[[test]]
+fn test_resume_lists_and_takes_up_a_session() -> i32
+    let ws: String = scratch("admin-resume")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    let config: String = path_join(ws.as_view(), "cfg")
+    let store: Transcripts = transcripts_for(config.as_view(), ws.as_view())
+    var older: Vec<Turn> = vec_new<Turn>()
+    older.push(turn_text(Role.User, "the older one"))
+    var newer: Vec<Turn> = vec_new<Turn>()
+    newer.push(turn_text(Role.User, "the newer one"))
+    let _: bool = store.save("1000", @older).is_ok()
+    let _: bool = store.save("2000", @newer).is_ok()
+    match store.recent(1)
+        Ok(ids) =>
+            assert ids.len() == 1 and ids[0].as_view().eq("2000"), "the newest first, as many as asked"
+        Err(_) =>
+            assert false, "they list"
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    assert slash_command(@&screen, @&session, "/resume"), "/resume lists"
+    assert slash_command(@&screen, @&session, "/resume 2"), "/resume N"
+    assert session.turns.len() == 1, "takes up the conversation"
+    assert session.kept_id().unwrap_or("").eq("1000"), "the second in the list"
+    assert slash_command(@&screen, @&session, "/resume 2000"), "/resume ID"
+    assert session.kept_id().unwrap_or("").eq("2000"), "by its id"
+    0
+
+[[test]]
+fn test_status_line_and_the_other_commands() -> i32
+    let ws: String = scratch("admin-status")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_in(ws.as_view())
+    var screen: Screen = screen_new(TOKEN, "m", ws.as_view(), ws.as_view(), false)
+    put(ws.as_view(), "cfg/settings.json", "{\"statusLine\":{\"type\":\"command\",\"command\":\"read -r json; echo first line; echo second\"}}")
+    reload_status_command(@&session)
+    assert session.prefs.status_command.as_view().contains("echo first line"), "taken from the settings"
+    refresh_status(@&screen, @session)
+    assert screen.extra.as_view().eq("first line"), "the first line it prints"
+    assert status_input(@session).as_view().contains("\"model\":{\"id\":\"claude-haiku-5-5\""), "it is told the model"
+    assert statusline_prompt("the git branch").as_view().contains("The user asks for: the git branch"), "what the user asked"
+    assert statusline_in("Tested it.\nSTATUSLINE: jq -r '.model.id'\n").unwrap_or("").eq("jq -r '.model.id'"), "the last line's command"
+    assert statusline_in("Done.\n`STATUSLINE: date`").unwrap_or("").eq("date"), "in backticks"
+    assert statusline_in("STATUSLINE: date\nthen more").is_none(), "not on the last line"
+    assert statusline_in("STATUSLINE:   ").is_none(), "no command"
+    assert statusline_in("The command works on every machine I tried.").is_none(), "a reply that names none"
+    session.turns.push(turn_text(Role.User, "/statusline"))
+    session.turns.push(turn_text(Role.Assistant, "Works.\nSTATUSLINE: echo hi"))
+    keep_status_line(@&screen, @&session)
+    assert session.prefs.status_command.as_view().eq("echo hi"), "used at once"
+    let user_file: String = path_join(ws.as_view(), "cfg/settings.json")
+    assert settings_text(user_file.as_view()).as_view().contains("\"statusLine\": {\"type\": \"command\", \"command\": \"echo hi\"}"), "kept beside the other keys"
+    assert slash_command(@&screen, @&session, "/output-style Explanatory"), "/output-style"
+    let local: String = path_join(ws.as_view(), ".claude/settings.local.json")
+    assert settings_text(local.as_view()).as_view().contains("\"outputStyle\": \"Explanatory\""), "kept in the local settings"
+    assert slash_command(@&screen, @&session, "/output-style"), "listed"
+    assert slash_command(@&screen, @&session, "/terminal-setup"), "/terminal-setup"
+    assert slash_command(@&screen, @&session, "/vim"), "/vim"
+    assert not slash_command(@&screen, @&session, "/vimrc"), "not a command of its"
+    paste_image(@&screen, @session)
+    assert not screen.draft_view().contains("@") or screen.draft_view().contains("paste-"), "a pasted image is named, or nothing is typed"
+    0

@@ -1,0 +1,111 @@
+# checkpoints: what a file held before the session's write tools changed
+# it, prompt by prompt, so /rewind can put the files back as they were
+# when a prompt was typed. Only Write, Edit, MultiEdit and NotebookEdit are
+# seen; a change Bash makes is not.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, stat, unlink, write_file_bytes_mode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+# The permission bits of a mode, and those of a file that had none to keep.
+const PERMISSION_BITS: i32 = 4095
+const NEW_FILE_MODE: i32 = 420
+
+# One file as it was before the first change a prompt's turn made to it.
+struct Saved
+    prompt: i64                 # the conversation index of the prompt
+    path: String
+    before: Option<String>      # its text; None when it did not exist
+    mode: i32                   # its permission bits
+
+# Every file the session's write tools changed, as it was before.
+pub struct Checkpoints
+    saved: Vec<Saved>
+    prompt: i64                 # the prompt whose turn is running
+
+pub fn checkpoints_new() -> Checkpoints
+    Checkpoints { saved: vec_new<Saved>(), prompt: 0 }
+
+impl Checkpoints
+    # The turn of the prompt at conversation index `prompt` starts.
+    pub fn begin(self: @&Checkpoints, prompt: i64)
+        self.prompt = prompt
+
+    # Keep `path` as it is now, before a write tool changes it: once per
+    # prompt. A file that will not read for another reason than being
+    # absent is not kept, and /rewind leaves it.
+    pub fn keep(self: @&Checkpoints, path: StrView)
+        for i in 0..self.saved.len()
+            if self.saved[i].prompt == self.prompt and self.saved[i].path.as_view().eq(path)
+                return
+        let mode: i32 = match stat(path)
+            Ok(st) => st.type_mode() & PERMISSION_BITS
+            Err(_) => NEW_FILE_MODE
+        let before: Option<String> = match read_file(path)
+            Ok(text) => Some(text)
+            Err(e) =>
+                match e
+                    Errno.NoEnt => None
+                    _ => return
+        self.saved.push(Saved { prompt: self.prompt, path: string_from(path), before: before, mode: mode })
+
+    # Put back every file changed from the prompt at conversation index
+    # `prompt` on, as it was before that prompt; the paths, newest change
+    # first. A file that would not be put back is named with why.
+    pub fn rewind(self: @&Checkpoints, prompt: i64) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        var i: i64 = self.saved.len()
+        while i > 0
+            i -= 1
+            if self.saved[i].prompt < prompt
+                continue
+            let path: StrView = self.saved[i].path.as_view()
+            let put: bool = match @self.saved[i].before
+                Some(text) => put_back(path, text.as_view(), self.saved[i].mode)
+                None => unlink(path).is_ok()
+            var line: String = string_from(path)
+            if not put
+                line.push_str(" (could not be put back)")
+            out.push(line)
+            self.saved.remove_at(i)
+        out
+
+    # The conversation went back to before the prompt at index `prompt`,
+    # the files left as they are: what was kept from it on now belongs to
+    # the prompt at index `earlier`, the one before, so a later prompt at
+    # the same index keeps its own. With no prompt before (`earlier` < 0)
+    # nothing could rewind to it, and it is dropped.
+    pub fn move_back(self: @&Checkpoints, prompt: i64, earlier: i64)
+        var i: i64 = 0
+        while i < self.saved.len()
+            if self.saved[i].prompt < prompt
+                i += 1
+            else if earlier < 0
+                self.saved.remove_at(i)
+            else
+                self.saved[i].prompt = earlier
+                i += 1
+
+    # Drop everything kept: another conversation is taken up.
+    pub fn clear(self: @&Checkpoints)
+        self.saved = vec_new<Saved>()
+        self.prompt = 0
+
+    # How many files the prompt at conversation index `prompt`, and the
+    # prompts after it, changed.
+    pub fn changed_since(self: @Checkpoints, prompt: i64) -> i64
+        var n: i64 = 0
+        for i in 0..self.saved.len()
+            if self.saved[i].prompt >= prompt
+                n += 1
+        n
+
+# Write `text` back to `path` with the permission bits `mode`. True when it was.
+fn put_back(path: StrView, text: StrView, mode: i32) -> bool
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+    write_file_bytes_mode(path, text.as_bytes(), mode).is_ok()

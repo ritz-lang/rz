@@ -1,0 +1,127 @@
+# builtins: the text of the session's built-in slash commands that report
+# without a model call (/help, /cost, /mcp, /memory), and the prompt /init
+# sends.
+
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.agents { Agent }
+import lib.api { Block, Role, Turn, Usage }
+import lib.context { Instruction }
+import lib.tools { Registry }
+
+pub const HELP: StrView = "/help this list\n/clear forget the conversation\n/compact replace the conversation with a summary of it\n/plan plan mode on or off: look and plan, change nothing\n/model [NAME] the model, or switch to opus, sonnet, fable, haiku or a full id\n/cost the tokens this session has used\n/mcp the MCP servers' tools and prompts\n/mcp__SERVER__PROMPT [ARGS] an MCP server's prompt\n/memory the instruction files in the system prompt\n/status the model, workspace, session and context\n/permissions the permission rules\n/hooks the hooks\n/agents the custom subagents\n/add-dir DIR work in DIR too\n/resume [N] the last sessions, or take one up\n/rewind [N [code|conversation]] the prompts, or go back to before one\n/config [set KEY VALUE] the settings, or keep one\n/doctor check what Steven needs\n/login FILE, /logout the account\n/bug TEXT write a bug report\n/plugin [...] the plugins and marketplaces\n/output-style [NAME] the styles, or answer in one\n/statusline [WHAT] set up a status line\n/vim vim mode on or off\n/terminal-setup the prompt's keys\n/export [FILE] write the conversation to FILE as text\n/init write a CLAUDE.md for this workspace\n/review [PR] review a pull request with gh\n/pr-comments [PR] the comments on a pull request\n/skills the loaded skills\n/NAME a .claude/commands/NAME.md command, or a skill\n!COMMAND run a shell command; its output goes with the next prompt\n#NOTE add a note to CLAUDE.md\n@PATH in a prompt attaches that file\nexit leave"
+
+# What /init asks the model to do.
+pub const INIT_PROMPT: StrView = "Please analyze this codebase and create a CLAUDE.md file in the workspace root. Future instances of you will read it at the start of each session. Include the commands to build, test and lint, how to run a single test, and the high-level architecture that only reading several files would reveal. Do not repeat what is obvious from one file, do not invent anything, and keep it short. If a CLAUDE.md exists already, improve it instead."
+
+# What /review asks the model to do.
+pub const REVIEW_PROMPT: StrView = "Review a pull request. If no pull request number is given below, run `gh pr list` with Bash to show the open ones and stop. Otherwise run `gh pr view NUMBER` and `gh pr diff NUMBER`, read whatever else the change touches, and review it: correctness first, then the design, tests, security, and anything a maintainer would ask for. Name each finding with its file and line and say what to change. Keep it concise.\n\nPull request:"
+
+# What /pr-comments asks the model to do.
+pub const PR_COMMENTS_PROMPT: StrView = "Show the comments on a pull request. If no number is given below, use the pull request of the current branch (`gh pr view --json number`). Fetch the conversation comments with `gh api repos/{owner}/{repo}/issues/NUMBER/comments` and the review comments with `gh api repos/{owner}/{repo}/pulls/NUMBER/comments`, then list each with its author, its file and line when it has one, and its text, quoting the code it is about. Change nothing.\n\nPull request:"
+
+# A built-in prompt command's text: `base`, then the arguments typed after
+# the command, or "(none given)".
+pub fn with_arguments(base: StrView, args: StrView) -> String
+    var out: String = string_from(base)
+    let given: StrView = if args.is_empty() then "(none given)" else args
+    format_into(@&out, " {given}")
+    out
+
+# The tokens `spent` counts, on one line.
+pub fn usage_report(spent: @Usage) -> String
+    var out: String = string_new()
+    let total: i64 = spent.context()
+    format_into(@&out, "tokens this session: {total} (input {spent.input}, cache write {spent.cache_write}, cache read {spent.cache_read}, output {spent.output})")
+    out
+
+# The MCP tools `tools` offers, one per line, then the MCP prompts as the
+# commands that run them.
+pub fn mcp_report(tools: @Registry) -> String
+    var out: String = string_new()
+    for i in 0..tools.len()
+        let name: StrView = tools.name_at(i)
+        if name.starts_with("mcp__")
+            if not out.is_empty()
+                out.push('\n')
+            out.push_str(name)
+    for i in 0..tools.mcp.prompt_count()
+        if not out.is_empty()
+            out.push('\n')
+        let line: String = tools.mcp.prompt_line(i)
+        out.push_str(line.as_view())
+    if out.is_empty()
+        return string_from("no MCP tools")
+    out
+
+# The instruction files `found`, one per line, in the order they apply.
+pub fn memory_report(found: @Vec<Instruction>) -> String
+    if found.len() == 0
+        return string_from("no instruction files: /init writes a CLAUDE.md, #NOTE adds to one")
+    var out: String = string_new()
+    for i in 0..found.len()
+        if i > 0
+            out.push('\n')
+        out.push_str(found[i].path.as_view())
+    out
+
+# The custom subagents, one per line as `name: description`.
+pub fn agents_report(agents: @Vec<Agent>) -> String
+    if agents.len() == 0
+        return string_from("no custom subagents: add them to .claude/agents")
+    var out: String = string_new()
+    for i in 0..agents.len()
+        if i > 0
+            out.push('\n')
+        format_into(@&out, "{agents[i].name.as_view()}: {agents[i].description.as_view()}")
+    out
+
+# What /status shows.
+pub struct Status
+    model: StrView
+    workspace: StrView
+    session: StrView            # the transcript's id; empty when it is not kept
+    planning: bool
+    context: i64                # tokens the last call filled
+
+impl Status
+    # Lines of `name: value`.
+    pub fn report(self: @Status) -> String
+        var out: String = string_new()
+        format_into(@&out, "model: {self.model}\nworkspace: {self.workspace}\n")
+        let id: StrView = if self.session.is_empty() then "not kept" else self.session
+        format_into(@&out, "session: {id}\n")
+        let plan: StrView = if self.planning then "on" else "off"
+        format_into(@&out, "plan mode: {plan}\ncontext: {self.context} tokens")
+        out
+
+# The conversation `turns` as plain text, for /export: the user's text
+# quoted with `> `, the model's as it is, each tool call as `* Name(input)`
+# and its result after `  => `.
+pub fn conversation_text(turns: @Vec<Turn>) -> String
+    var out: String = string_new()
+    for i in 0..turns.len()
+        for j in 0..turns[i].blocks.len()
+            write_block(@&out, turns[i].role, @turns[i].blocks[j])
+    out
+
+fn write_block(out: @&String, role: Role, block: @Block)
+    match block.text_view()
+        Some(text) =>
+            let mark: StrView = match role
+                Role.User => "> "
+                Role.Assistant => ""
+            format_into(out, "{mark}{text}\n\n")
+            return
+        None => pass
+    match block.tool_name()
+        Some(name) =>
+            let input: String = block.tool_input_text().unwrap_or(string_new())
+            format_into(out, "* {name}({input.as_view()})\n\n")
+            return
+        None => pass
+    match block.result_output()
+        Some(output) => format_into(out, "  => {output}\n\n")
+        None => pass

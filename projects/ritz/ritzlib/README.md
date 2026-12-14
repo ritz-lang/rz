@@ -112,6 +112,7 @@ pub fn main() -> i32
 | `frame.ritz` | `ritzlib.frame` | the frame Harland gives a program |
 | `fs.ritz` | `ritzlib.fs` | Filesystem utility functions |
 | `fs/atomic.ritz` | `ritzlib.fs.atomic` | crash-safe whole-file replacement (git-style .lock) |
+| `fs/copy.ritz` | `ritzlib.fs.copy` | copying a directory tree |
 | `fs/temp.ritz` | `ritzlib.fs.temp` | TempDir and TempFile: unpredictable, self-cleaning scratch paths |
 | `fs/walk.ritz` | `ritzlib.fs.walk` | sorted recursive directory walk |
 | `futex.ritz` | `ritzlib.futex` | blocking on a shared futex word |

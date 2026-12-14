@@ -6,20 +6,27 @@
 # module does not open a connection.
 
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.json { Json, json_parse }
+import ritzlib.json { json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.api {
-    ApiError, Block, Reply, Role, StopKind, Turn, parse_reply, turn_text,
-}
-import lib.encode { encode_messages }
+import lib.api { Attachment, ApiError, Block, Reply, reply_reader, ReplyReader, Role, StopKind, Turn, turn_text, Usage, usage_none }
+import lib.encode { encode_messages, push_json_string, file_block }
+import lib.hooks { Fired, HookPoint, Hooks, hooks_new }
+import lib.permissions { Permissions, permissions_new }
+import lib.plugins { Plugin }
+import lib.prefs { Prefs, prefs_new }
+import lib.plan { PLAN_NOTE }
 import lib.skills { SkillBook, load_skill_tree, skill_book_new }
-import lib.tool_core { ToolOutcome }
-import lib.tools { Registry, SKILL_TOOL, registry_new }
+import lib.tool_core { need }
+import lib.web { Web }
+import lib.tools { Registry, ToolKind, registry_new }
+import lib.transcript { TranscriptError, Transcripts }
+import lib.trace { Silent, TurnTrace }
 import lib.transport { Transport }
+import lib.turn_tools { execute_tools }
 
 # The system string a turn starts from when the caller sets none.
 const BASE_SYSTEM: StrView = "You are Steven, a coding assistant. Use tools when they help."
@@ -29,6 +36,8 @@ pub enum LoopError
     Transport(ApiError)         # the transport failed
     Reply(ApiError)             # the body was not a reply
     IterationBound              # the model kept asking for tools
+    Blocked(String)             # a UserPromptSubmit hook refused the prompt
+    Interrupted                 # the user stopped the turn
 
 impl LoopError
     # The failure as one line.
@@ -42,7 +51,17 @@ impl LoopError
                 let text: String = e.describe()
                 out.push_str(text.as_view())
             IterationBound => out.push_str("stopped at the iteration bound")
+            Blocked(why) => format_into(@&out, "the prompt was refused by a hook: {why.as_view()}")
+            Interrupted => out.push_str("interrupted by the user")
         out
+
+# How many tokens of context a session may fill before it compacts: the
+# 200k window less room for the summary request and its reply.
+pub const COMPACT_AT: i64 = 160000
+
+const COMPACT_REQUEST: StrView = "Your context window is nearly full. Write a detailed summary of this conversation so far, so that it can continue from the summary alone. Include: what the user asked for, in their words where they matter; the decisions made and why; every file read, created or changed, with the details that matter (signatures, names, the exact text of anything still to be edited); the commands run and what they showed; errors met and how they were fixed; what is finished; and exactly what was being worked on and what comes next. Do not call any tools: answer with the summary text only."
+const CONTINUED_PREFIX: StrView = "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\n\n"
+const CONTINUED_SUFFIX: StrView = "\n\nContinue from where it left off, without asking the user anything further."
 
 # The conversation, the tools, and the skills one client holds.
 pub struct Session
@@ -53,6 +72,29 @@ pub struct Session
     turns: Vec<Turn>
     tools: Registry
     skills: SkillBook
+    compact_at: i64             # the context size that starts a compaction
+    context: i64                # tokens the last call's request and reply filled
+    stream: bool                # ask for each reply as an event stream
+    planning: bool              # plan mode: look, plan, change nothing
+    rules: Permissions          # the settings' allow, ask and deny rules
+    held: String                # context for the next prompt, said before it
+    spent: Usage                # every call's tokens, this session
+    subagent: bool              # a Task's session: its stop is SubagentStop
+    parent_tool: String         # a Task session's: the id of the call that started it
+    hooks: Hooks                # the settings' hooks
+    kept: Option<Kept>          # where the transcript is saved, once it is
+    fallback: String            # the model to switch to when this one is overloaded
+    prompt_tool: String         # the MCP tool that answers permission questions under -p
+    prefs: Prefs                # the settings' output style, status line, sandbox, plugins
+    style: String               # the output style's instructions, after the system prompt
+    plugins: Vec<Plugin>        # the plugins loaded, whose commands may be typed
+    files: Vec<Attachment>      # images and PDFs the next prompt carries
+
+# Where a session's transcript is saved: the workspace's transcripts, and
+# this session's id among them.
+struct Kept
+    store: Transcripts
+    id: String
 
 # A session with the Steven system prompt, no tools and no skills.
 # `max_iters` is how many model replies one user turn may take.
@@ -65,6 +107,23 @@ pub fn session_new(model: StrView, max_tokens: i64, max_iters: i64) -> Session
         turns: vec_new<Turn>(),
         tools: registry_new(),
         skills: skill_book_new(),
+        compact_at: COMPACT_AT,
+        context: 0,
+        stream: false,
+        planning: false,
+        rules: permissions_new(),
+        held: string_new(),
+        spent: usage_none(),
+        subagent: false,
+        parent_tool: string_new(),
+        hooks: hooks_new(),
+        kept: None,
+        fallback: string_new(),
+        prompt_tool: string_new(),
+        prefs: prefs_new(),
+        style: string_new(),
+        plugins: vec_new<Plugin>(),
+        files: vec_new<Attachment>(),
     }
 
 impl Session
@@ -72,41 +131,111 @@ impl Session
     pub fn set_system(self: @&Session, text: StrView)
         self.system = string_from(text)
 
-    pub fn add_read(self: @&Session)
-        self.tools.add_read()
+    # Run the SessionStart hooks; what they print goes to the model with
+    # the first prompt. `source` is "startup", or "resume" for a session
+    # taken up.
+    pub fn start_hooks(self: @&Session, source: StrView)
+        var event: String = string_from("\"source\":")
+        push_json_string(@&event, source)
+        let root: String = string_from(self.root())
+        let fired: Fired = self.hooks.fire(HookPoint.SessionStart, root.as_view(), "", event.as_view())
+        if not fired.context.is_empty()
+            self.hold_for_next(fired.context.as_view())
 
-    pub fn add_write(self: @&Session)
-        self.tools.add_write()
+    # Run the SessionEnd hooks.
+    pub fn end_hooks(self: @Session)
+        let root: String = string_from(self.root())
+        let _: Fired = self.hooks.fire(HookPoint.SessionEnd, root.as_view(), "", "\"reason\":\"other\"")
 
-    pub fn add_ping(self: @&Session)
-        self.tools.add_ping()
+    # Send `text` to the model ahead of the next prompt: what a `!command`
+    # printed.
+    pub fn hold_for_next(self: @&Session, text: StrView)
+        format_into(@&self.held, "{text}\n\n")
 
-    pub fn add_command(self: @&Session)
-        self.tools.add_command()
+    # Add `text` to the end of the system prompt, on a line of its own.
+    pub fn append_system(self: @&Session, text: StrView)
+        format_into(@&self.system, "\n{text}")
 
-    # Offer the `skill` tool, answered from this session's skills.
-    pub fn add_skill_tool(self: @&Session)
-        self.tools.add_skill()
+    # Offer `kind` to the model.
+    pub fn add_tool(self: @&Session, kind: ToolKind)
+        self.tools.add(kind)
 
-    pub fn add_list(self: @&Session)
-        self.tools.add_list()
+    # Fetch web pages with `web`: offer WebFetch, and web_search, which the
+    # API runs.
+    pub fn set_web(self: @&Session, web: Web)
+        self.tools.set_web(web)
+        self.tools.add(ToolKind.WebSearch)
 
-    pub fn add_grep(self: @&Session)
-        self.tools.add_grep()
+    # Offer the coding tools: CODING_TOOLS.
+    pub fn add_coding_tools(self: @&Session)
+        self.tools.add_coding_tools()
 
-    pub fn add_edit(self: @&Session)
-        self.tools.add_edit()
-
-    pub fn add_rz(self: @&Session)
-        self.tools.add_rz()
-
-    # The directory read and write are confined to.
+    # The directory relative paths are under, and writes are confined to.
     pub fn set_root(self: @&Session, root: StrView)
         self.tools.set_root(root)
 
-    # Where read looks when the workspace has no such file.
+    # Send later requests to `model`, a full id.
+    pub fn set_model(self: @&Session, model: StrView)
+        self.model = string_from(model)
+
+    # The model the requests name.
+    pub fn model_name(self: @Session) -> StrView
+        self.model.as_view()
+
+    # Send `file`, an image or a PDF, with the next prompt.
+    pub fn attach(self: @&Session, file: Attachment)
+        self.files.push(file)
+
+    # Add the held files to the last turn, the prompt.
+    fn attach_held(self: @&Session)
+        let last: i64 = self.turns.len() - 1
+        while self.files.len() > 0
+            let file: Attachment = self.files.remove(0)
+            let block: String = file_block(@file)
+            match json_parse(block.as_view())
+                Ok(raw) => self.turns[last].blocks.push(Block.Raw(raw))
+                Err(_) => pass
+
+    # Ask the MCP tool `name` (mcp__server__tool) whether a call a rule
+    # asks about may run; empty asks the trace.
+    pub fn set_prompt_tool(self: @&Session, name: StrView)
+        self.prompt_tool = string_from(name)
+
+    # Switch to `model` the first time a call finds this one overloaded.
+    pub fn set_fallback(self: @&Session, model: StrView)
+        self.fallback = string_from(model)
+
+    # Switch to the fallback model; false when there is none, or the
+    # session is on it already.
+    fn fall_back(self: @&Session) -> bool
+        if self.fallback.is_empty() or self.fallback.as_view().eq(self.model.as_view())
+            return false
+        self.model = string_from(self.fallback.as_view())
+        true
+
+    # The tokens every call of this session has used.
+    pub fn spent(self: @Session) -> @Usage
+        @self.spent
+
+    # The workspace the tools work in.
+    pub fn root(self: @Session) -> StrView
+        self.tools.root.as_view()
+
+    # Where Read looks when the workspace has no such file.
     pub fn set_config(self: @&Session, config: StrView)
         self.tools.set_config(config)
+
+    # Work in `dir`, an absolute path, too, as Claude Code's --add-dir:
+    # writes there need no approval, and the model is told of it.
+    pub fn add_dir(self: @&Session, dir: StrView)
+        self.tools.grant(dir)
+        var note: String = string_new()
+        format_into(@&note, "Additional working directory: {dir}. Read and write in it as in the workspace.")
+        self.append_system(note.as_view())
+
+    # Load the custom subagents defined in `dir`; how many.
+    pub fn load_agents(self: @&Session, dir: StrView) -> i64
+        self.tools.load_agents(dir)
 
     # Parse every skill file under `dir`. `account.env` is skipped.
     pub fn load_skills(self: @&Session, dir: StrView) -> i64
@@ -120,33 +249,90 @@ impl Session
     pub fn skill_listing(self: @Session) -> String
         self.skills.listing()
 
-    # Append a user turn whose only content is `text`.
+    # Append `text` from the user: a turn of its own, or one more block on
+    # a user turn the transcript already ends with, so roles alternate.
     pub fn push_user(self: @&Session, text: StrView)
+        let n: i64 = self.turns.len()
+        if n > 0
+            match self.turns[n - 1].role
+                Role.User =>
+                    self.turns[n - 1].blocks.push(Block.Text(string_from(text)))
+                    return
+                Role.Assistant => pass
         self.turns.push(turn_text(Role.User, text))
+
+    # Forget the conversation. Tools, skills and the files Read stay.
+    pub fn clear(self: @&Session)
+        self.turns = vec_new<Turn>()
+        self.context = 0
+
+    # True when the last call filled the context to the compaction size.
+    fn needs_compaction(self: @Session) -> bool
+        self.context >= self.compact_at
 
     # The JSON body the next Messages call would send.
     pub fn request_json(self: @Session) -> String
+        self.body_with(self.system.as_view())
+
+    # Take up `turns`, an earlier session's conversation.
+    pub fn take_up(self: @&Session, turns: Vec<Turn>)
+        self.turns = turns
+        self.tools.checkpoints.clear()
+
+    # Save the transcript to `store` as session `id` from now on.
+    pub fn keep_in(self: @&Session, store: Transcripts, id: String)
+        self.kept = Some(Kept { store: store, id: id })
+
+    # The id the transcript is saved under, or None before keep_in.
+    pub fn kept_id(self: @Session) -> Option<StrView>
+        match @self.kept
+            Some(k) => Some(k.id.as_view())
+            None => None
+
+    # Save the conversation so far, where keep_in said; nothing before it.
+    pub fn save_transcript(self: @Session) -> Result<(), TranscriptError>
+        match @self.kept
+            Some(k) => k.store.save(k.id.as_view(), @self.turns)
+            None => Ok(())
+
+    # Work under `rules` and `hooks`, from the settings.
+    pub fn set_settings(self: @&Session, rules: Permissions, hooks: Hooks)
+        self.rules = rules
+        self.hooks = hooks
+
+    # Take the settings' other keys, and the sandbox they ask for.
+    pub fn set_prefs(self: @&Session, prefs: Prefs)
+        self.tools.set_sandbox(prefs.sandbox, prefs.sandbox_network)
+        self.prefs = prefs
+
+    # Answer in the output style `name`, whose instructions are `prompt`
+    # (empty for the default).
+    pub fn set_style(self: @&Session, name: StrView, prompt: StrView)
+        self.prefs.output_style = string_from(name)
+        self.style = string_from(prompt)
+
+    # Turn plan mode on or off.
+    pub fn set_planning(self: @&Session, on: bool)
+        self.planning = on
+
+    # True while the session plans and changes nothing.
+    pub fn is_planning(self: @Session) -> bool
+        self.planning
+
+    # Ask for each reply as an event stream, its text shown as it comes.
+    pub fn set_streaming(self: @&Session, on: bool)
+        self.stream = on
+
+    # The next request's body, under `system`.
+    fn body_with(self: @Session, system: StrView) -> String
         encode_messages(
             self.model.as_view(),
             self.max_tokens,
-            self.system.as_view(),
+            self.stream,
+            system,
             @self.turns,
             @self.tools,
         )
-
-# Told about each tool as it finishes, so a screen can show it before the
-# model speaks again. `failed` is the tool_result flag.
-pub trait TurnTrace
-    fn on_tool(self: @&Self, name: StrView, detail: StrView, failed: bool)
-
-# A trace that keeps a count and draws nothing.
-pub struct Silent
-    seen: i64
-
-impl TurnTrace for Silent
-    fn on_tool(self: @&Silent, name: StrView, detail: StrView, failed: bool)
-        if not name.is_empty() or not detail.is_empty() or failed
-            self.seen += 1
 
 # Append `user_text`, then call the model until it stops without asking for
 # tools, or until `max_iters` model replies have been used. A tool_use reply
@@ -165,42 +351,175 @@ pub fn run_user_turn_traced<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, user_text: StrView, trace: @&R
 ) -> Result<String, LoopError>
     let system: String = system_text(session, user_text)
-    session.turns.push(turn_text(Role.User, user_text))
+    if session.needs_compaction()
+        compact_with(session, transport, system.as_view(), "auto")?
+    let root: String = string_from(session.root())
+    var asked: String = string_from("\"prompt\":")
+    push_json_string(@&asked, user_text)
+    let submitted: Fired = session.hooks.fire(HookPoint.UserPromptSubmit, root.as_view(), "", asked.as_view())
+    match submitted.refusal
+        Some(why) => return Err(LoopError.Blocked(why))
+        None => pass
+    var prompt: String = string_from(session.held.as_view())
+    session.held.clear()
+    prompt.push_str(user_text)
+    if not submitted.context.is_empty()
+        format_into(@&prompt, "\n\n{submitted.context.as_view()}")
+    session.push_user(prompt.as_view())
+    session.attach_held()
+    session.tools.checkpoints.begin(session.turns.len() - 1)
+    var stop_active: bool = false
     var iters: i64 = 0
     loop
         if iters >= session.max_iters
             return Err(LoopError.IterationBound)
         iters += 1
-        let body: String = encode_messages(
-            session.model.as_view(),
-            session.max_tokens,
-            system.as_view(),
-            @session.turns,
-            @session.tools,
-        )
-        let raw: String = match transport.complete(body.as_view())
-            Ok(s) => s
-            Err(e) => return Err(LoopError.Transport(e))
-        let reply: Reply = match parse_reply(raw.as_view())
-            Ok(parsed) => parsed
-            Err(e) => return Err(LoopError.Reply(e))
+        if trace.interrupted()
+            return interrupt(session)
+        if session.needs_compaction()
+            compact_with(session, transport, system.as_view(), "auto")?
+        let body: String = session.body_with(system.as_view())
+        let reply: Reply = match receive(transport, body.as_view(), trace)
+            Ok(r) => r
+            Err(e) =>
+                match @e
+                    LoopError.Interrupted => return interrupt(session)
+                    LoopError.Transport(why) =>
+                        if overloaded(@why) and session.fall_back()
+                            iters -= 1
+                            continue
+                    LoopError.Reply(_) => pass
+                    LoopError.IterationBound => pass
+                    LoopError.Blocked(_) => pass
+                return Err(e)
         let stop: StopKind = reply.stop
+        session.context = reply.usage.context()
+        session.spent.add(@reply.usage)
         let text: String = reply.text()
+        session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
+        trace.on_turn(@session.turns[session.turns.len() - 1], session.parent_tool.as_view())
         let results: Vec<Block> = match stop
-            StopKind.ToolUse => execute_tools(session, @reply.blocks, trace)
+            StopKind.ToolUse => execute_tools(session, transport, trace)
             _ => vec_new<Block>()
         let ran: bool = results.len() > 0
-        session.turns.push(Turn { role: Role.Assistant, blocks: reply.blocks })
         match stop
             StopKind.ToolUse =>
                 if ran
                     session.turns.push(Turn { role: Role.User, blocks: results })
+                    trace.on_turn(@session.turns[session.turns.len() - 1], session.parent_tool.as_view())
                     continue
-                return Ok(text)
-            _ => return Ok(text)
+            StopKind.PauseTurn => continue
+            _ => pass
+        match held_by_stop(session, root.as_view(), stop_active)
+            Some(next) =>
+                session.push_user(next.as_view())
+                stop_active = true
+            None => return Ok(text)
+
+# The Stop hooks' reason to go on when one refuses the stop, or None.
+# `active` when the session goes on already because of one.
+fn held_by_stop(session: @Session, root: StrView, active: bool) -> Option<String>
+    let event: StrView = if active then "\"stop_hook_active\":true" else "\"stop_hook_active\":false"
+    let point: HookPoint = if session.subagent then HookPoint.SubagentStop else HookPoint.Stop
+    let fired: Fired = session.hooks.fire(point, root, "", event)
+    fired.refusal
+
+# Replace the conversation with a summary of it, so it fits the window
+# again. Nothing changes when the summary call fails. A free function, as
+# run_user_turn is: a method cannot be generic over the transport.
+pub fn compact<T: Transport>(session: @&Session, transport: @&T) -> Result<(), LoopError>
+    let system: String = string_from(session.system.as_view())
+    compact_with(session, transport, system.as_view(), "manual")
+
+# `trigger` is how it came: "manual" (/compact) or "auto" (a full context).
+fn compact_with<T: Transport>(
+    session: @&Session, transport: @&T, system: StrView, trigger: StrView
+) -> Result<(), LoopError>
+    if session.turns.len() == 0
+        return Ok(())
+    var event: String = string_from("\"trigger\":")
+    push_json_string(@&event, trigger)
+    let root: String = string_from(session.root())
+    let _: Fired = session.hooks.fire(HookPoint.PreCompact, root.as_view(), "", event.as_view())
+    let kept: i64 = session.turns.len()
+    let asked_on_own_turn: bool = match session.turns[kept - 1].role
+        Role.User => false
+        Role.Assistant => true
+    session.push_user(COMPACT_REQUEST)
+    let body: String = session.body_with(system)
+    let outcome: Result<String, LoopError> = summary_of(transport, body.as_view())
+    unask(session, asked_on_own_turn)
+    let summary: String = outcome?
+    var text: String = string_new()
+    format_into(@&text, "{CONTINUED_PREFIX}{summary.as_view()}{CONTINUED_SUFFIX}")
+    session.turns = vec_new<Turn>()
+    session.turns.push(turn_text(Role.User, text.as_view()))
+    session.context = 0
+    Ok(())
+
+# The summary text of one call.
+fn summary_of<T: Transport>(transport: @&T, body: StrView) -> Result<String, LoopError>
+    var quiet: Silent = Silent { seen: 0 }
+    let reply: Reply = receive(transport, body, @&quiet)?
+    Ok(reply.text())
+
+# Send `body` and read the reply as it arrives, telling `trace` each piece
+# of text as it comes.
+fn receive<T: Transport, R: TurnTrace>(
+    transport: @&T, body: StrView, trace: @&R
+) -> Result<Reply, LoopError>
+    match transport.send(body)
+        Ok(_) => pass
+        Err(e) => return Err(LoopError.Transport(e))
+    var reader: ReplyReader = reply_reader()
+    loop
+        let piece: String = match transport.next_chunk()
+            Ok(next) =>
+                match next
+                    Some(p) => p
+                    None => break
+            Err(e) => return Err(LoopError.Transport(e))
+        match reader.feed(piece.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(LoopError.Reply(e))
+        let fresh: String = reader.take_text()
+        if not fresh.is_empty()
+            trace.on_text(fresh.as_view())
+        if trace.interrupted()
+            return Err(LoopError.Interrupted)
+    match reader.finish()
+        Ok(reply) => Ok(reply)
+        Err(e) => Err(LoopError.Reply(e))
+
+fn overloaded(error: @ApiError) -> bool
+    match error
+        ApiError.Overloaded(_) => true
+        _ => false
+
+# End a turn the user stopped. The conversation keeps their prompt and a
+# note that they stopped it, as Claude Code's does, so the next request is
+# still well formed and the model knows.
+fn interrupt(session: @&Session) -> Result<String, LoopError>
+    session.push_user(INTERRUPTED_NOTE)
+    Err(LoopError.Interrupted)
+
+const INTERRUPTED_NOTE: StrView = "[Request interrupted by user]"
+
+# Take the compaction request back off the transcript: its own turn, or
+# the block it added to the last user turn.
+fn unask(session: @&Session, own_turn: bool)
+    let n: i64 = session.turns.len()
+    if own_turn
+        session.turns.pop()
+        return
+    session.turns[n - 1].blocks.pop()
 
 fn system_text(session: @Session, user_text: StrView) -> String
     var out: String = string_from(session.system.as_view())
+    if not session.style.is_empty()
+        format_into(@&out, "\n\n{session.style.as_view()}")
+    if session.planning
+        out.push_str(PLAN_NOTE)
     match session.skills.selected(user_text)
         Some(skill) =>
             if not skill.body.as_view().is_empty()
@@ -208,119 +527,3 @@ fn system_text(session: @Session, user_text: StrView) -> String
                 out.push_str(skill.body.as_view())
         None => pass
     out
-
-fn execute_tools<R: TurnTrace>(
-    session: @Session, blocks: @Vec<Block>, trace: @&R
-) -> Vec<Block>
-    var out: Vec<Block> = vec_new<Block>()
-    for i in 0..blocks.len()
-        match one_result(session, @blocks[i], trace)
-            Some(block) => out.push(block)
-            None => pass
-    out
-
-# The tool_result for `block`, or None when it is not a tool_use. Input that
-# does not parse still gets an error result, so every id is answered.
-fn one_result<R: TurnTrace>(session: @Session, block: @Block, trace: @&R) -> Option<Block>
-    let name: StrView = match block.tool_name()
-        Some(n) => n
-        None => return None
-    let outcome: ToolOutcome = match tool_input(block)
-        Some(input) =>
-            let detail: String = input_detail(name, @input)
-            let ran: ToolOutcome = run_tool(session, name, @input)
-            trace.on_tool(name, detail.as_view(), ran.is_error)
-            ran
-        None =>
-            trace.on_tool(name, "", true)
-            ToolOutcome { text: string_from("the tool input is not JSON"), is_error: true }
-    Some(Block.ToolResult {
-        tool_use_id: string_from(block.tool_id().unwrap_or("")),
-        output: outcome.text,
-        is_error: outcome.is_error,
-    })
-
-# `skill` is answered from the session's book; every other name goes to
-# the registry.
-fn run_tool(session: @Session, name: StrView, input: @Json) -> ToolOutcome
-    if name.eq(SKILL_TOOL) and session.tools.has(SKILL_TOOL)
-        return skill_outcome(@session.skills, input)
-    session.tools.run(name, input)
-
-# The body of the skill `input` names, or an error result that lists the
-# skills there are.
-fn skill_outcome(book: @SkillBook, input: @Json) -> ToolOutcome
-    let name: StrView = match input.get_field("name")
-        Some(value) => value.get_string().unwrap_or("")
-        None => ""
-    match book.find(name)
-        Some(skill) => ToolOutcome { text: skill.body.clone(), is_error: false }
-        None =>
-            let known: String = book.listing()
-            var text: String = string_new()
-            format_into(@&text, "no skill named '{name}'. The skills are:\n{known.as_view()}")
-            ToolOutcome { text: text, is_error: true }
-
-# A short label for the tool card: the path, the program and its
-# arguments, or what a search looks for and where.
-fn input_detail(name: StrView, input: @Json) -> String
-    match name
-        "command" => words_detail(input, "argv")
-        "rz" => words_detail(input, "args")
-        "grep" => grep_detail(input)
-        "list" => list_detail(input)
-        "skill" => string_from(clip(input_str(input, "name")))
-        _ => string_from(clip(input_str(input, "path")))
-
-fn input_str(input: @Json, key: StrView) -> StrView
-    match input.get_field(key)
-        Some(value) => value.get_string().unwrap_or("")
-        None => ""
-
-fn grep_detail(input: @Json) -> String
-    var out: String = string_from(input_str(input, "pattern"))
-    let path: StrView = input_str(input, "path")
-    if not path.is_empty()
-        format_into(@&out, " in {path}")
-    string_from(clip(out.as_view()))
-
-fn list_detail(input: @Json) -> String
-    let path: StrView = input_str(input, "path")
-    let glob: StrView = input_str(input, "glob")
-    var out: String = string_from(path)
-    if not path.is_empty() and not glob.is_empty()
-        out.push(' ')
-    out.push_str(glob)
-    string_from(clip(out.as_view()))
-
-# The strings of the list at `key`, space-separated.
-fn words_detail(input: @Json, key: StrView) -> String
-    let arr: @Json = match input.get_field(key)
-        Some(value) => value
-        None => return string_new()
-    var out: String = string_new()
-    for i in 0..arr.array_len()
-        let word: StrView = match arr.get_index(i)
-            Some(item) => item.get_string().unwrap_or("")
-            None => ""
-        if word.is_empty()
-            continue
-        if not out.is_empty()
-            out.push(' ')
-        out.push_str(word)
-    string_from(clip(out.as_view()))
-
-const DETAIL_MAX: i64 = 160
-
-fn clip(text: StrView) -> StrView
-    if text.len() <= DETAIL_MAX
-        return text
-    text.take(DETAIL_MAX)
-
-fn tool_input(block: @Block) -> Option<Json>
-    let rendered: String = match block.tool_input_text()
-        Some(text) => text
-        None => return None
-    match json_parse(rendered.as_view())
-        Ok(value) => Some(value)
-        Err(_) => None

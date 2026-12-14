@@ -1,0 +1,161 @@
+# The instruction files a session finds, and the environment block.
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all }
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.context {
+    INSTRUCTION_MAX, Instruction, Scope, ancestors, env_section, find_instructions, in_git_repo,
+    instructions_section, utc_date,
+}
+
+import lib.repl { Dirs, arm_session }
+import lib.session { Session, session_new }
+
+import test.support.workspace { put, scratch }
+
+# 2026-12-12T00:00:00Z.
+const DAY_IN_DECEMBER: i64 = 1797033600
+
+[[test]]
+fn test_ancestors_run_from_the_root_down() -> i32
+    let dirs: Vec<StrView> = ancestors("/a/bc/d")
+    assert dirs.len() == 4, "/, /a, /a/bc, /a/bc/d"
+    assert dirs[0].eq("/"), "the root first"
+    assert dirs[1].eq("/a"), "then each level"
+    assert dirs[3].eq("/a/bc/d"), "the path itself last"
+    let slashed: Vec<StrView> = ancestors("/a/")
+    assert slashed.len() == 2, "a trailing slash adds no level"
+    let root: Vec<StrView> = ancestors("/")
+    assert root.len() == 1, "the root is its only ancestor"
+    0
+
+[[test]]
+fn test_find_instructions_reads_user_then_outer_then_inner() -> i32
+    let top: String = scratch("ctxtop")
+    defer remove_dir_all(top.as_view())
+    let config: String = scratch("ctxcfg")
+    defer remove_dir_all(config.as_view())
+    put(config.as_view(), "CLAUDE.md", "USER_RULES\n")
+    put(top.as_view(), "CLAUDE.md", "OUTER_RULES\n")
+    put(top.as_view(), "AGENTS.md", "OUTER_AGENTS\n")
+    put(top.as_view(), "proj/AGENTS.md", "INNER_AGENTS\n")
+    put(top.as_view(), "proj/.claude/CLAUDE.md", "INNER_NESTED\n")
+    put(top.as_view(), "proj/CLAUDE.local.md", "INNER_LOCAL\n")
+    let proj: String = path_join(top.as_view(), "proj")
+    let found: Vec<Instruction> = find_instructions(proj.as_view(), config.as_view())
+    assert found.len() == 5, "user, outer, and three inner files"
+    assert found[0].text.as_view().eq("USER_RULES\n"), "the user's file first"
+    assert found[1].text.as_view().eq("OUTER_RULES\n"), "CLAUDE.md wins over AGENTS.md"
+    assert found[2].text.as_view().eq("INNER_AGENTS\n"), "AGENTS.md when there is no CLAUDE.md"
+    assert found[3].text.as_view().eq("INNER_NESTED\n"), ".claude/CLAUDE.md"
+    assert found[4].text.as_view().eq("INNER_LOCAL\n"), "CLAUDE.local.md last"
+    match found[4].scope
+        Scope.Local => pass
+        _ =>
+            assert false, "CLAUDE.local.md is the user's local file"
+    0
+
+[[test]]
+fn test_instructions_section_names_each_file_and_caps_it() -> i32
+    let top: String = scratch("ctxsect")
+    defer remove_dir_all(top.as_view())
+    var big: String = string_new()
+    while big.len() <= INSTRUCTION_MAX
+        big.push_str("rule rule rule rule rule rule rule rule rule rule rule rule rule rule\n")
+    put(top.as_view(), "CLAUDE.md", big.as_view())
+    let found: Vec<Instruction> = find_instructions(top.as_view(), "")
+    let text: String = instructions_section(@found)
+    let file: String = path_join(top.as_view(), "CLAUDE.md")
+    assert text.as_view().contains("MUST follow them exactly as written"), "the preamble"
+    assert text.as_view().contains(file.as_view()), "the file is named"
+    assert text.as_view().contains("(project instructions, checked into the codebase)"), "with its scope"
+    assert text.as_view().contains("[cut at 40000 bytes]"), "a long file is cut"
+    assert text.len() < INSTRUCTION_MAX + 1000, "to the cap"
+    let none: Vec<Instruction> = find_instructions("", "")
+    let empty: String = instructions_section(@none)
+    assert empty.as_view().is_empty(), "no files, no section"
+    0
+
+[[test]]
+fn test_env_section_says_where_and_when() -> i32
+    let dir: String = scratch("ctxenv")
+    defer remove_dir_all(dir.as_view())
+    let plain: String = env_section(dir.as_view(), DAY_IN_DECEMBER)
+    assert plain.as_view().starts_with("<env>\n"), "an env block"
+    assert plain.as_view().contains("Is directory a git repo: "), "whether it is a repo"
+    assert not in_git_repo("/"), "the filesystem root is not a repo"
+    assert plain.as_view().contains("Platform: linux"), "the platform"
+    assert plain.as_view().contains("Today's date: 2026-12-12"), "the date"
+    let git: String = path_join(dir.as_view(), ".git")
+    assert mkdir_all(git.as_view()).is_ok(), ".git is creatable"
+    let sub: String = path_join(dir.as_view(), "a/b")
+    assert in_git_repo(sub.as_view()), "a directory below .git is in the repo"
+    let repo: String = env_section(dir.as_view(), DAY_IN_DECEMBER)
+    assert repo.as_view().contains("Is directory a git repo: Yes"), "and says so"
+    0
+
+[[test]]
+fn test_utc_date_formats_the_day() -> i32
+    match utc_date(0)
+        Some(day) =>
+            assert day.as_view().eq("1970-01-01"), "the epoch"
+        None =>
+            assert false, "the epoch has a date"
+    0
+
+[[test]]
+fn test_arm_session_puts_instructions_and_env_in_the_system_prompt() -> i32
+    let dir: String = scratch("ctxarm")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "CLAUDE.md", "ALWAYS_WRITE_IDIOMATIC_RITZ\n")
+    var session: Session = session_new("test-model", 64, 4)
+    let dirs: Dirs = Dirs { workspace: dir.as_view(), config: "", share: dir.as_view() }
+    arm_session(@&session, @dirs)
+    let system: StrView = session.system.as_view()
+    assert system.contains("ALWAYS_WRITE_IDIOMATIC_RITZ"), "the workspace's CLAUDE.md"
+    assert system.contains("<env>\nWorking directory: "), "and the environment"
+    0
+
+[[test]]
+fn test_an_instruction_file_imports_the_files_it_names_with_at() -> i32
+    let ws: String = scratch("ctx-imports")
+    defer remove_dir_all(ws.as_view())
+    let notes: String = path_join(ws.as_view(), "docs/abs.md")
+    var top: String = string_from("Read @docs/style.md first, and @")
+    top.push_str(notes.as_view())
+    top.push_str(".\nMail x@docs/mail.md; not `see @docs/code.md here`, nor @missing.md.\n```\n@docs/fenced.md\n```\n")
+    put(ws.as_view(), "CLAUDE.md", top.as_view())
+    put(ws.as_view(), "docs/style.md", "STYLE_TEXT, and see @deeper/one.md\n")
+    put(ws.as_view(), "docs/deeper/one.md", "DEEPER_TEXT @../style.md\n")
+    put(ws.as_view(), "docs/abs.md", "ABS_TEXT\n")
+    put(ws.as_view(), "docs/code.md", "CODE_TEXT\n")
+    put(ws.as_view(), "docs/mail.md", "MAIL_TEXT\n")
+    put(ws.as_view(), "docs/fenced.md", "FENCED_TEXT\n")
+    let found: Vec<Instruction> = find_instructions(ws.as_view(), "")
+    var paths: String = string_new()
+    for i in 0..found.len()
+        let item: @Instruction = @found[i]
+        if item.path.as_view().starts_with(ws.as_view())
+            format_into(@&paths, "{item.path.as_view().skip(ws.len() + 1)};")
+    assert paths.as_view().eq("CLAUDE.md;docs/style.md;docs/deeper/one.md;docs/abs.md;"), "each import once, after its file, relative to it"
+    0
+
+[[test]]
+fn test_imports_stop_five_deep() -> i32
+    let ws: String = scratch("ctx-deep")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "CLAUDE.md", "@n1.md\n")
+    for i in 1..8
+        var name: String = string_new()
+        format_into(@&name, "n{i}.md")
+        var text: String = string_new()
+        format_into(@&text, "level {i} @n{i + 1}.md\n")
+        put(ws.as_view(), name.as_view(), text.as_view())
+    let found: Vec<Instruction> = find_instructions(ws.as_view(), "")
+    var mine: i64 = 0
+    for i in 0..found.len()
+        if found[i].path.as_view().starts_with(ws.as_view())
+            mine += 1
+    assert mine == 6, "the file and five imports down"
+    0

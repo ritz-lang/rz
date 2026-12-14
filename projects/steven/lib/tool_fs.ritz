@@ -1,63 +1,340 @@
-# tool_fs: the file tools: read, write, edit and list, and the tree walk
-# list and grep share.
+# tool_fs: the file tools: Read, Write, Edit and MultiEdit.
 #
-# A walk leaves out symlinks and never enters `build` or `.git`, so a listing
-# or a search stays on the sources. A path the model names outright is
-# checked by tool_core.locate first, so `build/debug` can still be listed.
+# Read takes any path and numbers the lines it returns as `cat -n` does.
+# Write, Edit and MultiEdit change only files under the workspace root, and
+# only a file this session has Read (or written) already, so the model
+# never replaces text it has not seen. A new file needs no Read.
 
-import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.confined { ConfineError, ConfinedRoot }
+import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
-import ritzlib.fs { path_basename, path_dirname, path_join }
-import ritzlib.fs.walk { FileType, MAX_WALK_DEPTH, Walk, WalkEntry, WalkError }
-import ritzlib.glob { Glob, glob_compile }
+import ritzlib.fs { is_dir, path_dirname, path_exists, read_file, stat }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
 import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { O_RDONLY }
 
-import lib.tool_core {
-    Located, ToolError, ToolOutcome, field_flag, field_str, locate, need, open_workspace, tool_ok,
-}
+import lib.notebook_view { render_notebook }
+import lib.api { AttachKind, Attachment }
+import lib.tool_core { READ_MAX_BYTES, Reach, ToolError, ToolOutcome, field_flag, field_int, is_absolute, line_at, need, open_workspace, tool_attached, tool_path, tool_ok, workspace_rel,  }
 
-# The most entries one list returns.
-pub const LIST_CAP: i64 = 500
+# The lines Read returns when the input sets no limit.
+pub const READ_DEFAULT_LINES: i64 = 2000
+# The width line numbers are right-aligned in, as cat -n does.
+const NUMBER_WIDTH: i64 = 6
+# A line longer than this is cut, so one minified line can't fill a turn.
+pub const READ_LINE_MAX: i64 = 2000
+# Lines of context an Edit result shows on each side of the change.
+const SNIPPET_CONTEXT: i64 = 4
 
 const FILE_MODE: i32 = 420        # 0644
 const DIR_MODE: i32 = 493         # 0755
 
-# The file at `rel` under `root`, or under `config` when the workspace has
-# no such name.
-pub fn run_read(root: StrView, config: StrView, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match read_under(root, config, input)
-        Ok(text) => tool_ok(text)
-        Err(e) => e.outcome(rel)
+# The files this session has Read or written, by the path that opened them.
+pub struct Seen
+    paths: Vec<String>
 
-fn read_under(root: StrView, config: StrView, input: @Json) -> Result<String, ToolError>
-    let rel: StrView = need(input, "path")?
-    var file: Fd = open_for_read(root, config, rel)?
-    defer file.close()
-    var text: String = string_new()
-    match file.read_to_end(@&text)
-        Ok(_) => Ok(text)
-        Err(e) => Err(ToolError.Io(e))
+pub fn seen_new() -> Seen
+    Seen { paths: vec_new<String>() }
 
-# The workspace file, or the same relative path under the config directory
-# when the workspace has no such name. A path that escapes is never tried
-# a second time.
-fn open_for_read(root: StrView, config: StrView, rel: StrView) -> Result<Fd, ToolError>
-    let opened: ConfinedRoot = open_workspace(root)?
-    match opened.open_file(rel, O_RDONLY)
-        Ok(fd) => Ok(fd)
-        Err(e) =>
-            let missed: bool = confine_missing(@e)
-            if missed
-                return open_in_config(config, rel, e)
-            Err(ToolError.Path(e))
+impl Seen
+    pub fn has(self: @Seen, path: StrView) -> bool
+        for i in 0..self.paths.len()
+            if self.paths[i].as_view().eq(path)
+                return true
+        false
 
-fn confine_missing(e: @ConfineError) -> bool
+    pub fn note(self: @&Seen, path: StrView)
+        if not self.has(path)
+            self.paths.push(string_from(path))
+
+# ---------------------------------------------------------------------------
+# Read
+# ---------------------------------------------------------------------------
+
+# The lines of the file at `file_path`, numbered from 1. A relative path is
+# under the workspace, or under `config` when the workspace has no such file.
+pub fn run_read(root: StrView, config: StrView, input: @Json, seen: @&Seen) -> ToolOutcome
+    let path: StrView = field_path(input)
+    match read_any(root, config, input, path, seen)
+        Ok(outcome) => outcome
+        Err(e) => e.outcome(path)
+
+# An image or a PDF for the model to see; any other file as numbered lines.
+fn read_any(
+    root: StrView, config: StrView, input: @Json, path: StrView, seen: @&Seen
+) -> Result<ToolOutcome, ToolError>
+    match media_of(path)
+        Some(media) => read_media(root, config, path, media, seen)
+        None => Ok(tool_ok(read_numbered(root, config, input, seen)?))
+
+# A file Read hands the model to see rather than as text, by its extension.
+struct Media
+    kind: AttachKind
+    media_type: StrView
+    max_bytes: i64
+
+# The API's limits: an image of 5 MB, a PDF of 32 MB.
+const IMAGE_MAX_BYTES: i64 = 5242880
+const PDF_MAX_BYTES: i64 = 33554432
+
+fn media_of(path: StrView) -> Option<Media>
+    let dot: i64 = path.rfind(".")
+    if dot >= path.len()
+        return None
+    let ext: String = string_from(path.skip(dot + 1)).to_lower()
+    match ext.as_view()
+        "png" => Some(image_media("image/png"))
+        "jpg" => Some(image_media("image/jpeg"))
+        "jpeg" => Some(image_media("image/jpeg"))
+        "gif" => Some(image_media("image/gif"))
+        "webp" => Some(image_media("image/webp"))
+        "pdf" => Some(Media { kind: AttachKind.Document, media_type: "application/pdf", max_bytes: PDF_MAX_BYTES })
+        _ => None
+
+fn image_media(media_type: StrView) -> Media
+    Media { kind: AttachKind.Image, media_type: media_type, max_bytes: IMAGE_MAX_BYTES }
+
+# An image or a PDF as an attachment, with a line saying what it is.
+fn read_media(
+    root: StrView, config: StrView, path: StrView, media: Media, seen: @&Seen
+) -> Result<ToolOutcome, ToolError>
+    let abs: String = read_target(root, config, path)?
+    let attachment: Attachment = load_media(abs.as_view(), media)?
+    seen.note(abs.as_view())
+    let size: i64 = match stat(abs.as_view())
+        Ok(st) => st.byte_size()
+        Err(e) => return Err(ToolError.Io(e))
+    var said: String = string_new()
+    format_into(@&said, "{path} ({media.media_type}, {size} bytes)")
+    Ok(tool_attached(said, attachment))
+
+# The image or PDF at the absolute `path`, as an attachment; Err when it
+# is not one, is a directory, is too large or does not read.
+pub fn attachment_at(path: StrView) -> Result<Attachment, ToolError>
+    match media_of(path)
+        Some(media) => load_media(path, media)
+        None => Err(ToolError.BadField("file_path"))
+
+# True when Read hands the file at `path` to the model as an image or a PDF.
+pub fn is_media(path: StrView) -> bool
+    match media_of(path)
+        Some(_) => true
+        None => false
+
+fn load_media(abs: StrView, media: Media) -> Result<Attachment, ToolError>
+    if is_dir(abs)
+        return Err(ToolError.IsDir)
+    let size: i64 = match stat(abs)
+        Ok(st) => st.byte_size()
+        Err(e) => return Err(ToolError.Io(e))
+    if size > media.max_bytes
+        return Err(ToolError.TooLarge(size))
+    let bytes: String = match read_file(abs)
+        Ok(b) => b
+        Err(e) => return Err(ToolError.Io(e))
+    Ok(Attachment {
+        kind: media.kind,
+        media_type: string_from(media.media_type),
+        data: base64_encode(bytes.as_view().as_bytes(), Alphabet.Standard),
+    })
+
+fn field_path(input: @Json) -> StrView
+    match input.get_field("file_path")
+        Some(v) => v.get_string().unwrap_or("")
+        None => ""
+
+fn read_numbered(
+    root: StrView, config: StrView, input: @Json, seen: @&Seen
+) -> Result<String, ToolError>
+    let path: StrView = need(input, "file_path")?
+    let abs: String = read_target(root, config, path)?
+    if is_dir(abs.as_view())
+        return Err(ToolError.IsDir)
+    let offset: Option<i64> = field_int(input, "offset")
+    let limit: Option<i64> = field_int(input, "limit")
+    let whole: bool = offset.is_none() and limit.is_none()
+    let size: i64 = match stat(abs.as_view())
+        Ok(st) => st.byte_size()
+        Err(e) => return Err(ToolError.Io(e))
+    if whole and size > READ_MAX_BYTES
+        return Err(ToolError.TooLarge(size))
+    let text: String = match read_file(abs.as_view())
+        Ok(t) => t
+        Err(e) => return Err(ToolError.Io(e))
+    let body: StrView = text.as_view()
+    if body.find_byte(0) < body.len
+        return Err(ToolError.Binary)
+    seen.note(abs.as_view())
+    if abs.as_view().ends_with(".ipynb")
+        match render_notebook(body)
+            Ok(cells) => return Ok(cells)
+            Err(_) => pass
+    Ok(number_lines(body, offset.unwrap_or(1), limit.unwrap_or(READ_DEFAULT_LINES)))
+
+# The file a Read opens: the path itself when absolute, else the workspace
+# file, else the same relative path under `config`.
+fn read_target(root: StrView, config: StrView, path: StrView) -> Result<String, ToolError>
+    let abs: String = tool_path(root, path)?
+    if is_absolute(path) or config.is_empty() or path_exists(abs.as_view())
+        return Ok(abs)
+    let fallback: String = tool_path(config, path)?
+    if path_exists(fallback.as_view())
+        return Ok(fallback)
+    Ok(abs)
+
+# `limit` lines of `text` from line `first` (1-based), each as
+# `<number, right-aligned in 6>\t<line>`. A file that is empty, or shorter
+# than `first`, says so instead.
+pub fn number_lines(text: StrView, first: i64, limit: i64) -> String
+    var out: String = string_new()
+    if text.is_empty()
+        out.push_str("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>")
+        return out
+    var start: i64 = first
+    if start < 1
+        start = 1
+    var rest: StrView = text
+    var line_no: i64 = 1
+    var shown: i64 = 0
+    while not rest.is_empty() and shown < limit
+        let end: i64 = rest.find_byte('\n')
+        if line_no >= start
+            push_numbered(@&out, line_no, rest.take(end))
+            shown += 1
+        rest = rest.skip(end + 1)
+        line_no += 1
+    if shown == 0
+        let total: i64 = line_count(text)
+        format_into(@&out, "<system-reminder>Warning: the file exists but is shorter than the provided offset ({start}). The file has {total} lines.</system-reminder>")
+    out
+
+fn push_numbered(out: @&String, line_no: i64, line: StrView)
+    for i in digits(line_no)..NUMBER_WIDTH
+        out.push(' ')
+    out.push_i64(line_no)
+    out.push('\t')
+    if line.len > READ_LINE_MAX
+        out.push_str(line.take(READ_LINE_MAX))
+        out.push_str("... [line truncated]")
+    else
+        out.push_str(line)
+    out.push('\n')
+
+fn digits(n: i64) -> i64
+    var count: i64 = 1
+    var rest: i64 = n
+    while rest >= 10
+        rest = rest / 10
+        count += 1
+    count
+
+fn line_count(text: StrView) -> i64
+    var n: i64 = 0
+    for b in text
+        if b == '\n'
+            n += 1
+    if not text.ends_with("\n")
+        n += 1
+    n
+
+# ---------------------------------------------------------------------------
+# Write
+# ---------------------------------------------------------------------------
+
+# Write `content` to `file_path` under the workspace, creating missing
+# parent directories. An existing file must have been Read first.
+pub fn run_write(root: StrView, input: @Json, seen: @&Seen, reach: Reach) -> ToolOutcome
+    let path: StrView = field_path(input)
+    match write_whole(root, input, seen, reach)
+        Ok(created) =>
+            var text: String = string_new()
+            if created
+                format_into(@&text, "File created successfully at: {path}")
+            else
+                format_into(@&text, "The file {path} has been updated.")
+            tool_ok(text)
+        Err(e) => e.outcome(path)
+
+# True when the file is new.
+fn write_whole(root: StrView, input: @Json, seen: @&Seen, reach: Reach) -> Result<bool, ToolError>
+    let path: StrView = need(input, "file_path")?
+    let content: StrView = need(input, "content")?
+    let file: WorkspaceFile = workspace_file(root, path, reach)?
+    let before: Option<String> = file.current()?
+    let created: bool = before.is_none()
+    if not created and not seen.has(file.key.as_view())
+        return Err(ToolError.NotRead)
+    file.store(content)?
+    seen.note(file.key.as_view())
+    Ok(created)
+
+# A file a write tool changes: the root it is opened under (the workspace,
+# or `/` for a write the user approved outside it), and its absolute path,
+# which is also the key the Seen record knows it by. The part of `key` past
+# `rel_at` is the path relative to the root.
+pub struct WorkspaceFile
+    root: ConfinedRoot
+    key: String
+    rel_at: i64
+
+# `path` resolved against the workspace `root`, `..` and all, and opened
+# under the root, or under `/` when the user approved a write outside it.
+pub fn workspace_file(root: StrView, path: StrView, reach: Reach) -> Result<WorkspaceFile, ToolError>
+    if root.is_empty()
+        return Err(ToolError.NoWorkspace)
+    let key: String = match path_resolve(root, path)
+        Ok(resolved) => resolved
+        Err(e) => return Err(ToolError.Io(e))
+    match reach
+        Reach.Workspace =>
+            let rel: StrView = workspace_rel(root, key.as_view())?
+            let opened: ConfinedRoot = open_workspace(root)?
+            let at: i64 = key.len() - rel.len
+            Ok(WorkspaceFile { root: opened, key: key, rel_at: at })
+        Reach.Anywhere =>
+            let opened: ConfinedRoot = open_workspace("/")?
+            Ok(WorkspaceFile { root: opened, key: key, rel_at: 1 })
+
+impl WorkspaceFile
+    fn rel(self: @WorkspaceFile) -> StrView
+        self.key.as_view().skip(self.rel_at)
+
+    # The file's text, or None when there is no such file.
+    pub fn current(self: @WorkspaceFile) -> Result<Option<String>, ToolError>
+        var file: Fd = match self.root.open_file(self.rel(), O_RDONLY)
+            Ok(fd) => fd
+            Err(e) =>
+                if is_missing(@e)
+                    return Ok(None)
+                return Err(ToolError.Path(e))
+        defer file.close()
+        var text: String = string_new()
+        match file.read_to_end(@&text)
+            Ok(_) => Ok(Some(text))
+            Err(e) => Err(ToolError.Io(e))
+
+    # Replace the file's text with `content`, parents created.
+    pub fn store(self: @WorkspaceFile, content: StrView) -> Result<(), ToolError>
+        let parent: StrView = path_dirname(self.rel())
+        if not parent.eq(".") and not parent.is_empty()
+            match self.root.mkdir_all(parent, DIR_MODE)
+                Ok(_) => pass
+                Err(e) => return Err(ToolError.Path(e))
+        var file: Fd = match self.root.create(self.rel(), FILE_MODE)
+            Ok(fd) => fd
+            Err(e) => return Err(ToolError.Path(e))
+        defer file.close()
+        match file.write_all(content.as_bytes())
+            Ok(_) => Ok(())
+            Err(e) => Err(ToolError.Io(e))
+
+fn is_missing(e: @ConfineError) -> bool
     match *e
         ConfineError.Io(err) =>
             match err
@@ -65,90 +342,150 @@ fn confine_missing(e: @ConfineError) -> bool
                 _ => false
         _ => false
 
-fn open_in_config(
-    config: StrView, rel: StrView, workspace_error: ConfineError
-) -> Result<Fd, ToolError>
-    if config.is_empty()
-        return Err(ToolError.Path(workspace_error))
-    let opened: ConfinedRoot = match confined_root_open(config)
-        Ok(dir) => dir
-        Err(_) => return Err(ToolError.Path(workspace_error))
-    match opened.open_file(rel, O_RDONLY)
-        Ok(fd) => Ok(fd)
-        Err(_) => Err(ToolError.Path(workspace_error))
+# ---------------------------------------------------------------------------
+# Edit and MultiEdit
+# ---------------------------------------------------------------------------
 
-# Write `content` to `rel`, creating missing parent directories.
-pub fn run_write(root: StrView, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match write_under(root, input)
-        Ok(n) => wrote(n)
-        Err(e) => e.outcome(rel)
+# One replacement: `old` by `new`, once or everywhere.
+struct Replacement
+    old: StrView
+    new: StrView
+    all: bool
 
-fn write_under(root: StrView, input: @Json) -> Result<i64, ToolError>
-    let rel: StrView = need(input, "path")?
-    let content: StrView = need(input, "content")?
-    let opened: ConfinedRoot = open_workspace(root)?
-    ensure_parent(@opened, rel)?
-    store(@opened, rel, content)?
-    Ok(content.len())
+fn replacement_of(input: @Json) -> Result<Replacement, ToolError>
+    Ok(Replacement {
+        old: need(input, "old_string")?,
+        new: need(input, "new_string")?,
+        all: field_flag(input, "replace_all"),
+    })
 
-fn ensure_parent(root: @ConfinedRoot, rel: StrView) -> Result<(), ToolError>
-    let parent: StrView = path_dirname(rel)
-    if parent.eq(".") or parent.is_empty()
-        return Ok(())
-    match root.mkdir_all(parent, DIR_MODE)
-        Ok(_) => Ok(())
-        Err(e) => Err(ToolError.Path(e))
+# `text` with `r` applied. An empty `old` fills an empty file and is refused
+# on one with text.
+fn apply_replacement(text: StrView, r: @Replacement) -> Result<String, ToolError>
+    if r.old.eq(r.new)
+        return Err(ToolError.Unchanged)
+    if r.old.is_empty()
+        if not text.is_empty()
+            return Err(ToolError.Exists)
+        return Ok(string_from(r.new))
+    let found: i64 = occurrences(text, r.old)
+    if found == 0
+        return Err(ToolError.NotFound(r.old))
+    if found > 1 and not r.all
+        return Err(ToolError.Ambiguous(r.old, found))
+    Ok(string_from(text).replace_all(r.old, r.new))
 
-fn store(root: @ConfinedRoot, rel: StrView, content: StrView) -> Result<(), ToolError>
-    var file: Fd = match root.create(rel, FILE_MODE)
-        Ok(fd) => fd
-        Err(e) => return Err(ToolError.Path(e))
-    defer file.close()
-    match file.write_all(content.as_bytes())
-        Ok(_) => Ok(())
-        Err(e) => Err(ToolError.Io(e))
+# Replace `old_string` with `new_string` in `file_path`: the one occurrence,
+# or every one with replace_all. Nothing is written when any check fails.
+pub fn run_edit(root: StrView, input: @Json, seen: @&Seen, reach: Reach) -> ToolOutcome
+    let path: StrView = field_path(input)
+    match edit_one(root, input, seen, reach)
+        Ok(text) => tool_ok(text)
+        Err(e) => e.outcome(path)
 
-fn wrote(n: i64) -> ToolOutcome
-    var text: String = string_new()
-    format_into(@&text, "wrote {n}")
-    tool_ok(text)
+fn edit_one(root: StrView, input: @Json, seen: @&Seen, reach: Reach) -> Result<String, ToolError>
+    let path: StrView = need(input, "file_path")?
+    let r: Replacement = replacement_of(input)?
+    let file: WorkspaceFile = workspace_file(root, path, reach)?
+    let before: String = editable(@file, seen, r.old)?
+    let after: String = apply_replacement(before.as_view(), @r)?
+    file.store(after.as_view())?
+    seen.note(file.key.as_view())
+    var out: String = string_new()
+    if before.is_empty()
+        format_into(@&out, "File created successfully at: {path}")
+        return Ok(out)
+    format_into(@&out, "The file {path} has been updated. ")
+    out.push_str("Here's the result of running `cat -n` on a snippet of the edited file:\n")
+    let at: i64 = before.as_view().find(r.old)
+    push_snippet(@&out, after.as_view(), at, r.new.len)
+    Ok(out)
 
-# Replace `old` with `new` in the file at `path`: the one occurrence, or
-# every one with replace_all. Nothing is written when `old` is missing or,
-# without replace_all, occurs more than once.
-pub fn run_edit(root: StrView, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match edit_under(root, input)
+# The file's current text for an edit whose first old_string is `old`: ""
+# for a missing file when `old` is empty (the edit creates it), else the
+# text of a file this session has Read.
+fn editable(file: @WorkspaceFile, seen: @Seen, old: StrView) -> Result<String, ToolError>
+    match file.current()?
+        Some(text) =>
+            if not seen.has(file.key.as_view())
+                return Err(ToolError.NotRead)
+            Ok(text)
+        None =>
+            if old.is_empty()
+                return Ok(string_new())
+            Err(ToolError.Io(Errno.NoEnt))
+
+# Apply each of `edits` in order to `file_path`, all or none.
+pub fn run_multi_edit(root: StrView, input: @Json, seen: @&Seen, reach: Reach) -> ToolOutcome
+    let path: StrView = field_path(input)
+    match multi_edit(root, input, seen, reach)
         Ok(n) =>
             var text: String = string_new()
-            format_into(@&text, "replaced {n} in {rel}")
+            format_into(@&text, "Applied {n} edits to {path}")
             tool_ok(text)
-        Err(e) => e.outcome(rel)
+        Err(failed) => failed.outcome(path)
 
-fn edit_under(root: StrView, input: @Json) -> Result<i64, ToolError>
-    let rel: StrView = need(input, "path")?
-    let old: StrView = need(input, "old")?
-    let replacement: StrView = need(input, "new")?
-    if old.is_empty()
-        return Err(ToolError.EmptyOld)
-    let opened: ConfinedRoot = open_workspace(root)?
-    var file: Fd = match opened.open_file(rel, O_RDONLY)
-        Ok(fd) => fd
-        Err(e) => return Err(ToolError.Path(e))
-    defer file.close()
-    var before: String = string_new()
-    match file.read_to_end(@&before)
-        Ok(_) => pass
-        Err(e) => return Err(ToolError.Io(e))
-    let found: i64 = occurrences(before.as_view(), old)
-    if found == 0
-        return Err(ToolError.NotFound)
-    if found > 1 and not field_flag(input, "replace_all")
-        return Err(ToolError.Ambiguous(found))
-    let after: String = replaced(before.as_view(), old, replacement)
-    store(@opened, rel, after.as_view())?
-    Ok(found)
+# Why a MultiEdit did nothing: the call itself, or one of its edits.
+enum MultiEditError
+    Call(ToolError)
+    Edit(i64, ToolError)        # the edit, counted from 1, and why it failed
+
+impl MultiEditError
+    fn outcome(self: MultiEditError, path: StrView) -> ToolOutcome
+        match self
+            MultiEditError.Call(e) => e.outcome(path)
+            MultiEditError.Edit(index, e) =>
+                var text: String = string_new()
+                format_into(@&text, "edit {index}: ")
+                e.write_to(@&text, path)
+                ToolOutcome { text: text, is_error: true, attachment: None }
+
+# How many edits were applied.
+fn multi_edit(
+    root: StrView, input: @Json, seen: @&Seen, reach: Reach
+) -> Result<i64, MultiEditError>
+    let path: StrView = called(need(input, "file_path"))?
+    let edits: @Json = match input.get_field("edits")
+        Some(v) => v
+        None => return Err(MultiEditError.Call(ToolError.Missing("edits")))
+    let count: i64 = edits.array_len()
+    if count == 0
+        return Err(MultiEditError.Call(ToolError.BadField("edits")))
+    let file: WorkspaceFile = called(workspace_file(root, path, reach))?
+    let first_old: StrView = match edits.get_index(0)
+        Some(e) => e.string_field("old_string").unwrap_or("")
+        None => ""
+    var text: String = called(editable(@file, seen, first_old))?
+    for i in 0..count
+        text = match edit_at(edits, i, text.as_view())
+            Ok(next) => next
+            Err(e) => return Err(MultiEditError.Edit(i + 1, e))
+    called(file.store(text.as_view()))?
+    seen.note(file.key.as_view())
+    Ok(count)
+
+fn called<T>(step: Result<T, ToolError>) -> Result<T, MultiEditError>
+    match step
+        Ok(v) => Ok(v)
+        Err(e) => Err(MultiEditError.Call(e))
+
+# `text` with the edit at index `i` of `edits` applied.
+fn edit_at(edits: @Json, i: i64, text: StrView) -> Result<String, ToolError>
+    let item: @Json = match edits.get_index(i)
+        Some(v) => v
+        None => return Err(ToolError.BadField("edits"))
+    let r: Replacement = replacement_of(item)?
+    apply_replacement(text, @r)
+
+# The numbered lines of `text` around the bytes `at`..`at + len`.
+fn push_snippet(out: @&String, text: StrView, at: i64, len: i64)
+    let first: i64 = line_at(text, at) - SNIPPET_CONTEXT
+    let last: i64 = line_at(text, at + len) + SNIPPET_CONTEXT
+    var from: i64 = first
+    if from < 1
+        from = 1
+    let shown: String = number_lines(text, from, last - from + 1)
+    out.push_str(shown.as_view())
 
 # How many times `needle` occurs in `text`, without overlap.
 fn occurrences(text: StrView, needle: StrView) -> i64
@@ -161,131 +498,3 @@ fn occurrences(text: StrView, needle: StrView) -> i64
         n += 1
         rest = rest.skip(at + needle.len)
 
-fn replaced(text: StrView, old: StrView, replacement: StrView) -> String
-    var out: String = string_new()
-    var rest: StrView = text
-    loop
-        let at: i64 = rest.find(old)
-        if at >= rest.len
-            out.push_str(rest)
-            return out
-        out.push_str(rest.take(at))
-        out.push_str(replacement)
-        rest = rest.skip(at + old.len)
-
-# Which paths a walk yields: a pattern with no `/` is matched against an
-# entry's name, at any depth; one with a `/` against its whole
-# workspace-relative path.
-enum FilterKind
-    Everything
-    Name
-    Path
-
-pub struct PathFilter
-    glob: Glob
-    kind: FilterKind
-
-# The filter for the optional `pattern`.
-pub fn path_filter(pattern: Option<StrView>) -> PathFilter
-    match pattern
-        Some(text) =>
-            if text.contains("/")
-                return PathFilter { glob: glob_compile(text), kind: FilterKind.Path }
-            PathFilter { glob: glob_compile(text), kind: FilterKind.Name }
-        None => PathFilter { glob: glob_compile(""), kind: FilterKind.Everything }
-
-impl PathFilter
-    # True when the entry at workspace-relative `rel` is wanted.
-    pub fn admits(self: @PathFilter, rel: StrView) -> bool
-        match self.kind
-            FilterKind.Everything => true
-            FilterKind.Name => self.glob.matches(path_basename(rel))
-            FilterKind.Path => self.glob.matches(rel)
-
-# One entry a TreeWalk yields: its workspace-relative path and whether it
-# is a directory.
-pub struct TreeEntry
-    rel: String
-    is_dir: bool
-
-# A sorted walk below one workspace directory.
-pub struct TreeWalk
-    walk: Walk
-    prefix: String              # the walked directory, workspace-relative
-
-# Walk the directory `dir` under `root`, at most `depth` levels down.
-pub fn tree_walk(root: StrView, dir: @Located, depth: i64) -> TreeWalk
-    let start: String = path_join(root, dir.rel.as_view())
-    TreeWalk {
-        walk: Walk.new(start.as_view()).max_depth(depth),
-        prefix: string_from(dir.rel.as_view()),
-    }
-
-impl TreeWalk
-    # The next file or directory, or None at the end. A directory that
-    # cannot be read is left out, as a missing one would be: the listing is
-    # what the model can open.
-    pub fn next(self: @&TreeWalk) -> Option<TreeEntry>
-        loop
-            let step: Result<WalkEntry, WalkError> = match self.walk.next()
-                Some(r) => r
-                None => return None
-            let entry: WalkEntry = match step
-                Ok(e) => e
-                Err(_) => continue
-            let rel: String = path_join(self.prefix.as_view(), entry.rel_path.as_view())
-            match entry.kind
-                FileType.File => return Some(TreeEntry { rel: rel, is_dir: false })
-                FileType.Dir =>
-                    if is_skipped(path_basename(rel.as_view()))
-                        self.walk.skip_current_dir()
-                        continue
-                    return Some(TreeEntry { rel: rel, is_dir: true })
-                FileType.Link | FileType.Other => continue
-
-fn is_skipped(name: StrView) -> bool
-    name.eq("build") or name.eq(".git")
-
-# The entries of the directory at `path` (the root when absent), one per
-# line, directories ending in `/`. With `glob` the whole tree below it is
-# walked and only matching paths are listed.
-pub fn run_list(root: StrView, input: @Json) -> ToolOutcome
-    let rel: StrView = field_str(input, "path").unwrap_or("")
-    match list_under(root, input)
-        Ok(text) => tool_ok(text)
-        Err(e) => e.outcome(rel)
-
-fn list_under(root: StrView, input: @Json) -> Result<String, ToolError>
-    let dir: Located = locate(root, field_str(input, "path").unwrap_or(""))?
-    if not dir.is_dir
-        return Ok(string_from(dir.rel.as_view()))
-    let pattern: Option<StrView> = field_str(input, "glob")
-    let depth: i64 = match pattern
-        Some(_) => MAX_WALK_DEPTH
-        None => 1
-    let filter: PathFilter = path_filter(pattern)
-    var walk: TreeWalk = tree_walk(root, @dir, depth)
-    var out: String = string_new()
-    var shown: i64 = 0
-    loop
-        let entry: TreeEntry = match walk.next()
-            Some(e) => e
-            None => break
-        if not filter.admits(entry.rel.as_view())
-            continue
-        if shown == LIST_CAP
-            format_into(@&out, "[stopped at {LIST_CAP} entries]\n")
-            break
-        out.push_str(entry.rel.as_view())
-        if entry.is_dir
-            out.push('/')
-        out.push('\n')
-        shown += 1
-    if shown == 0
-        return Ok(string_from(empty_note(pattern)))
-    Ok(out)
-
-fn empty_note(pattern: Option<StrView>) -> StrView
-    match pattern
-        Some(_) => "no matches"
-        None => "(empty directory)"

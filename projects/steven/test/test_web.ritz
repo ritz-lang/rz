@@ -1,0 +1,202 @@
+# WebFetch over a fake fetch, and web_search, the tool the API runs.
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+import tempest.load { LoadError, Source }
+
+import lib.api { Block, Reply, parse_reply }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.tool_core { ToolOutcome }
+import lib.tools { Registry, ToolKind, registry_new }
+import lib.web { WEB_TEXT_MAX, Web }
+
+import test.support.workspace { run }
+
+const PAGE: StrView = "<html><head><title>Getting Started</title><script>var x = 1;</script></head><body><h1>Docs</h1><p>Read <a href=\"/guide\">the guide</a> first.</p></body></html>"
+
+fn source(body: StrView, kind: StrView, at: StrView) -> Result<Source, LoadError>
+    let url: Option<Url> = match Url.parse(at)
+        Ok(u) => Some(u)
+        Err(_) => None
+    Ok(Source { html: string_from(body), content_type: Some(string_from(kind)), url: url })
+
+fn html_page(url: StrView) -> Result<Source, LoadError>
+    source(PAGE, "text/html; charset=utf-8", "https://docs.example/start")
+
+fn json_reply(url: StrView) -> Result<Source, LoadError>
+    source("{\"ok\":true}", "application/json", "https://api.example/v1")
+
+fn image(url: StrView) -> Result<Source, LoadError>
+    source("PNG", "image/png", "https://img.example/a.png")
+
+fn not_found(url: StrView) -> Result<Source, LoadError>
+    Err(LoadError.Status(404))
+
+fn huge(url: StrView) -> Result<Source, LoadError>
+    var body: String = string_from("")
+    for i in 0..(WEB_TEXT_MAX / 10 + 50)
+        body.push_str("0123456789")
+    Ok(Source { html: body, content_type: Some(string_from("text/plain")), url: None })
+
+fn web_tools(fetch: fn(StrView) -> Result<Source, LoadError>) -> Registry
+    var tools: Registry = registry_new()
+    tools.set_web(Web { fetch: fetch })
+    tools
+
+[[test]]
+fn test_web_fetch_lays_out_html_with_its_links() -> i32
+    var tools: Registry = web_tools(html_page)
+    let got: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"https://docs.example/start\",\"prompt\":\"what first\"}")
+    let text: StrView = got.text.as_view()
+    assert not got.is_error, "an html page is text"
+    assert text.starts_with("URL: https://docs.example/start\nTitle: Getting Started\n\n"), "where it came from, and its title"
+    assert text.contains("Docs"), "the heading"
+    assert text.contains("the guide"), "the link text"
+    assert text.contains("https://docs.example/guide"), "the link, resolved, in the references"
+    assert not text.contains("<p>"), "no tags"
+    assert not text.contains("var x"), "no script"
+    0
+
+[[test]]
+fn test_web_fetch_returns_other_text_as_it_is() -> i32
+    var tools: Registry = web_tools(json_reply)
+    let got: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"https://api.example/v1\",\"prompt\":\"p\"}")
+    assert not got.is_error, "json is text"
+    assert got.text.as_view().eq("URL: https://api.example/v1\n\n{\"ok\":true}"), "unchanged"
+    0
+
+[[test]]
+fn test_web_fetch_refuses_what_is_not_text() -> i32
+    var tools: Registry = web_tools(image)
+    let got: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"https://img.example/a.png\",\"prompt\":\"p\"}")
+    assert got.is_error, "an image is not text"
+    assert got.text.as_view().contains("image/png, not text"), "names the type"
+    0
+
+[[test]]
+fn test_web_fetch_reports_a_failed_fetch() -> i32
+    var tools: Registry = web_tools(not_found)
+    let got: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"https://gone.example/\",\"prompt\":\"p\"}")
+    assert got.is_error, "a 404 is an error"
+    assert got.text.as_view().eq("https://gone.example/: the server answered HTTP 404"), "says why"
+    0
+
+[[test]]
+fn test_web_fetch_takes_only_web_addresses() -> i32
+    var tools: Registry = web_tools(html_page)
+    let file: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"/etc/passwd\",\"prompt\":\"p\"}")
+    assert file.is_error, "a local path is refused"
+    assert file.text.as_view().eq("/etc/passwd is not an http:// or https:// URL"), "and says so"
+    let none: ToolOutcome = run(@&tools, "WebFetch", "{\"prompt\":\"p\"}")
+    assert none.text.as_view().eq("missing input: url"), "url is required"
+    0
+
+[[test]]
+fn test_web_fetch_cuts_a_long_page() -> i32
+    var tools: Registry = web_tools(huge)
+    let got: ToolOutcome = run(@&tools, "WebFetch", "{\"url\":\"https://big.example/\",\"prompt\":\"p\"}")
+    let text: StrView = got.text.as_view()
+    assert not got.is_error, "a long page is still text"
+    assert text.ends_with(" bytes]\n"), "says it was cut"
+    assert text.len < WEB_TEXT_MAX + 100, "at the cap"
+    0
+
+[[test]]
+fn test_web_fetch_is_offered_only_with_a_fetch() -> i32
+    var bare: Registry = registry_new()
+    assert not bare.has("WebFetch"), "no fetch, no tool"
+    var tools: Registry = web_tools(html_page)
+    assert tools.has("WebFetch"), "set_web offers it"
+    0
+
+# The string field `key` of block `block` of message `message` in the
+# request `body`, or "" when there is none.
+fn block_field(body: StrView, message: i64, block: i64, key: StrView) -> String
+    let root: Json = match json_parse(body)
+        Ok(parsed) => parsed
+        Err(_) => return string_new()
+    let messages: @Json = match root.get_field("messages")
+        Some(m) => m
+        None => return string_new()
+    let turn: @Json = match messages.get_index(message)
+        Some(t) => t
+        None => return string_new()
+    let content: @Json = match turn.get_field("content")
+        Some(c) => c
+        None => return string_new()
+    let one: @Json = match content.get_index(block)
+        Some(b) => b
+        None => return string_new()
+    match one.get_field(key)
+        Some(v) => string_from(v.get_string().unwrap_or(""))
+        None => string_new()
+
+# A reply that searched: the server's call and result, then the answer.
+const SEARCHED: StrView = "{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{\"query\":\"ritz\"}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://r.example/\",\"title\":\"R\",\"encrypted_content\":\"abc\"}]},{\"type\":\"text\",\"text\":\"found it\"}],\"stop_reason\":\"end_turn\"}"
+const PAUSED: StrView = "{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_2\",\"name\":\"web_search\",\"input\":{\"query\":\"q\"}}],\"stop_reason\":\"pause_turn\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_web_search_is_listed_as_the_api_tool() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    session.set_web(Web { fetch: html_page })
+    var transport: Scripted = scripted_new()
+    transport.push_reply(SEARCHED)
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "search")
+        Ok(text) =>
+            assert text.as_view().eq("found it"), "the answer after the search"
+        Err(_) =>
+            assert false, "the turn finishes"
+    let first: StrView = transport.request(0)
+    assert first.contains("{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":8"), "the server tool entry"
+    assert first.contains("\"name\":\"WebFetch\""), "beside WebFetch"
+    match run_user_turn(@&session, @&transport, "again")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the next turn finishes"
+    let second: StrView = transport.request(1)
+    assert block_field(second, 1, 0, "id").as_view().eq("srvtoolu_1"), "the search call goes back"
+    assert block_field(second, 1, 1, "tool_use_id").as_view().eq("srvtoolu_1"), "with its result"
+    assert second.contains("\"abc\""), "whole"
+    0
+
+[[test]]
+fn test_a_paused_turn_is_sent_back_to_go_on() -> i32
+    var session: Session = session_new("test-model", 32, 4)
+    var transport: Scripted = scripted_new()
+    transport.push_reply(PAUSED)
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "long search")
+        Ok(text) =>
+            assert text.as_view().eq("done"), "the turn goes on after the pause"
+        Err(_) =>
+            assert false, "the turn finishes"
+    assert transport.calls() == 2, "one call to resume"
+    assert block_field(transport.request(1), 1, 0, "id").as_view().eq("srvtoolu_2"), "with the paused content"
+    0
+
+[[test]]
+fn test_server_tools_have_an_entry_and_keep_their_blocks() -> i32
+    match ToolKind.WebSearch.server_entry()
+        Some(entry) =>
+            assert entry.contains("\"type\":\"web_search_20250305\""), "the API's tool type"
+        None =>
+            assert false, "web_search is the API's"
+    assert ToolKind.WebFetch.server_entry().is_none(), "WebFetch runs here"
+    var tools: Registry = web_tools(html_page)
+    for i in 0..tools.len()
+        let named: StrView = tools.name_at(i)
+        assert tools.server_entry_at(i).is_none() == named.eq("WebFetch"), "only WebFetch is ours"
+    match parse_reply(SEARCHED)
+        Ok(reply) =>
+            assert reply.blocks[0].raw_text().is_some(), "server_tool_use is kept whole"
+            assert reply.blocks[2].raw_text().is_none(), "text is read"
+        Err(_) =>
+            assert false, "the reply parses"
+    0

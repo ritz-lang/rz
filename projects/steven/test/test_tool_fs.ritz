@@ -1,0 +1,316 @@
+# Read, Write, Edit and MultiEdit, each run through Registry.run against a
+# scratch workspace.
+import ritzlib.fs { path_join, remove_dir_all, symlink }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.tool_core { READ_MAX_BYTES, ToolOutcome }
+import lib.tool_fs { READ_LINE_MAX, number_lines }
+import lib.tools { Registry }
+
+import test.support.workspace { file_text, has_line, put, registry_at, run, scratch }
+
+# The JSON input `{"file_path":"<path>"}`.
+fn path_input(path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "\{\"file_path\":\"{path}\"\}")
+    out
+
+# ---------------------------------------------------------------------------
+# Read
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_read_numbers_lines_as_cat_n() -> i32
+    let dir: String = scratch("readnum")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one\ntwo\nthree\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    assert not got.is_error, "a workspace file reads"
+    assert got.text.as_view().eq("     1\tone\n     2\ttwo\n     3\tthree\n"), "six-wide numbers, a tab, the line"
+    0
+
+[[test]]
+fn test_read_offset_and_limit_take_part_of_the_file() -> i32
+    let dir: String = scratch("readpart")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one\ntwo\nthree\nfour\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"a.txt\",\"offset\":2,\"limit\":2}")
+    assert got.text.as_view().eq("     2\ttwo\n     3\tthree\n"), "lines 2 and 3, numbered as in the file"
+    let past: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"a.txt\",\"offset\":9}")
+    assert not past.is_error, "an offset past the end is not an error"
+    assert past.text.as_view().contains("shorter than the provided offset (9). The file has 4 lines"), "it says how long the file is"
+    0
+
+[[test]]
+fn test_read_warns_on_an_empty_file() -> i32
+    let dir: String = scratch("readempty")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "empty.txt", "")
+    var tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"empty.txt\"}")
+    assert not got.is_error, "an empty file reads"
+    assert got.text.as_view().contains("exists but the contents are empty"), "and says it is empty"
+    0
+
+[[test]]
+fn test_read_takes_an_absolute_path_outside_the_workspace() -> i32
+    let outside: String = scratch("readout")
+    defer remove_dir_all(outside.as_view())
+    let dir: String = scratch("readin")
+    defer remove_dir_all(dir.as_view())
+    put(outside.as_view(), "far.txt", "far away\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let far: String = path_join(outside.as_view(), "far.txt")
+    let input: String = path_input(far.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", input.as_view())
+    assert not got.is_error, "reading may leave the workspace"
+    assert got.text.as_view().eq("     1\tfar away\n"), "with the file's text"
+    0
+
+[[test]]
+fn test_read_refuses_a_directory_a_binary_and_a_missing_file() -> i32
+    let dir: String = scratch("readbad")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "sub/x.txt", "x")
+    put(dir.as_view(), "blob.bin", "ab\x00cd")
+    var tools: Registry = registry_at(dir.as_view())
+    let sub: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"sub\"}")
+    assert sub.is_error, "a directory is an error"
+    assert sub.text.as_view().contains("is a directory"), "named as one"
+    let blob: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"blob.bin\"}")
+    assert blob.is_error, "a binary file is an error"
+    assert blob.text.as_view().contains("binary"), "named as one"
+    let gone: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"gone.txt\"}")
+    assert gone.is_error, "a missing file is an error"
+    let bare: ToolOutcome = run(@&tools, "Read", "{}")
+    assert bare.text.as_view().eq("missing input: file_path"), "file_path is required"
+    0
+
+[[test]]
+fn test_read_needs_offset_or_limit_past_the_size_limit() -> i32
+    let dir: String = scratch("readbig")
+    defer remove_dir_all(dir.as_view())
+    var big: String = string_new()
+    while big.len() <= READ_MAX_BYTES
+        big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n")
+    put(dir.as_view(), "big.txt", big.as_view())
+    var tools: Registry = registry_at(dir.as_view())
+    let whole: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"big.txt\"}")
+    assert whole.is_error, "a large file without offset or limit is refused"
+    assert whole.text.as_view().contains("offset and limit"), "and the error says how to read it"
+    let part: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"big.txt\",\"limit\":3}")
+    assert not part.is_error, "with a limit it reads"
+    assert has_line(part.text.as_view(), "     3\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"), "three lines"
+    0
+
+[[test]]
+fn test_number_lines_cuts_a_long_line() -> i32
+    var long: String = string_new()
+    for i in 0..READ_LINE_MAX + 10
+        long.push('x')
+    let got: String = number_lines(long.as_view(), 1, 10)
+    assert got.as_view().ends_with("x... [line truncated]\n"), "the line is cut and says so"
+    assert got.len() < READ_LINE_MAX + 40, "to the line limit"
+    0
+
+[[test]]
+fn test_read_falls_back_to_the_config_directory() -> i32
+    let config: String = scratch("readcfg")
+    defer remove_dir_all(config.as_view())
+    let dir: String = scratch("readws")
+    defer remove_dir_all(dir.as_view())
+    put(config.as_view(), "skills/s/SKILL.md", "packaged\n")
+    var tools: Registry = registry_at(dir.as_view())
+    tools.set_config(config.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"skills/s/SKILL.md\"}")
+    assert not got.is_error, "a relative path the workspace lacks is found under config"
+    assert got.text.as_view().eq("     1\tpackaged\n"), "with its text"
+    0
+
+# ---------------------------------------------------------------------------
+# Write
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_write_creates_a_file_and_its_parents() -> i32
+    let dir: String = scratch("writenew")
+    defer remove_dir_all(dir.as_view())
+    var tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@&tools, "Write", "{\"file_path\":\"src/new/a.ritz\",\"content\":\"hello\\n\"}")
+    assert not got.is_error, "a new file needs no Read"
+    assert got.text.as_view().eq("File created successfully at: src/new/a.ritz"), "and says it was created"
+    let text: String = file_text(dir.as_view(), "src/new/a.ritz")
+    assert text.as_view().eq("hello\n"), "with the content"
+    0
+
+[[test]]
+fn test_write_replaces_an_existing_file_only_after_a_read() -> i32
+    let dir: String = scratch("writeold")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "old\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let blind: ToolOutcome = run(@&tools, "Write", "{\"file_path\":\"a.txt\",\"content\":\"new\\n\"}")
+    assert blind.is_error, "an unread file is not replaced"
+    assert blind.text.as_view().contains("has not been read yet"), "and the error says to Read it"
+    let kept: String = file_text(dir.as_view(), "a.txt")
+    assert kept.as_view().eq("old\n"), "the file is untouched"
+    run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    let after: ToolOutcome = run(@&tools, "Write", "{\"file_path\":\"a.txt\",\"content\":\"new\\n\"}")
+    assert not after.is_error, "after a Read it is replaced"
+    assert after.text.as_view().eq("The file a.txt has been updated."), "and says so"
+    let text: String = file_text(dir.as_view(), "a.txt")
+    assert text.as_view().eq("new\n"), "with the new content"
+    0
+
+[[test]]
+fn test_write_takes_an_absolute_path_inside_the_workspace() -> i32
+    let dir: String = scratch("writeabs")
+    defer remove_dir_all(dir.as_view())
+    var tools: Registry = registry_at(dir.as_view())
+    let target: String = path_join(dir.as_view(), "abs.txt")
+    var input: String = string_new()
+    format_into(@&input, "\{\"file_path\":\"{target.as_view()}\",\"content\":\"x\"\}")
+    let got: ToolOutcome = run(@&tools, "Write", input.as_view())
+    assert not got.is_error, "an absolute path under the root is a workspace path"
+    let text: String = file_text(dir.as_view(), "abs.txt")
+    assert text.as_view().eq("x"), "the file is written"
+    0
+
+[[test]]
+fn test_write_refuses_paths_outside_the_workspace() -> i32
+    let outside: String = scratch("writeout")
+    defer remove_dir_all(outside.as_view())
+    let dir: String = scratch("writein")
+    defer remove_dir_all(dir.as_view())
+    let link: String = path_join(dir.as_view(), "out")
+    assert symlink(outside.as_view(), link.as_view()).is_ok(), "the link is creatable"
+    var tools: Registry = registry_at(dir.as_view())
+    let far: String = path_join(outside.as_view(), "f.txt")
+    var input: String = string_new()
+    format_into(@&input, "\{\"file_path\":\"{far.as_view()}\",\"content\":\"x\"\}")
+    let abs: ToolOutcome = run(@&tools, "Write", input.as_view())
+    assert abs.is_error, "an absolute path outside the root is refused"
+    assert abs.text.as_view().contains("outside the workspace"), "and says why"
+    let up: ToolOutcome = run(@&tools, "Write", "{\"file_path\":\"../f.txt\",\"content\":\"x\"}")
+    assert up.is_error, "a .. path is refused"
+    let through: ToolOutcome = run(@&tools, "Write", "{\"file_path\":\"out/f.txt\",\"content\":\"x\"}")
+    assert through.is_error, "a path through a symlink is refused"
+    let leaked: String = file_text(outside.as_view(), "f.txt")
+    assert leaked.as_view().is_empty(), "nothing was written outside"
+    0
+
+# ---------------------------------------------------------------------------
+# Edit
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_edit_replaces_the_one_occurrence_and_shows_it() -> i32
+    let dir: String = scratch("edit")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.ritz", "fn main()\n    print(\"hi\")\n")
+    var tools: Registry = registry_at(dir.as_view())
+    run(@&tools, "Read", "{\"file_path\":\"a.ritz\"}")
+    let got: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.ritz\",\"old_string\":\"hi\",\"new_string\":\"hello\"}")
+    assert not got.is_error, "a unique old_string is replaced"
+    assert got.text.as_view().starts_with("The file a.ritz has been updated."), "it says so"
+    assert has_line(got.text.as_view(), "     2\t    print(\"hello\")"), "and shows the changed line"
+    let text: String = file_text(dir.as_view(), "a.ritz")
+    assert text.as_view().eq("fn main()\n    print(\"hello\")\n"), "the file changed"
+    0
+
+[[test]]
+fn test_edit_refuses_missing_repeated_and_unchanged_text() -> i32
+    let dir: String = scratch("editbad")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "x x\n")
+    var tools: Registry = registry_at(dir.as_view())
+    run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    let missing: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"y\",\"new_string\":\"z\"}")
+    assert missing.is_error, "absent text is refused"
+    assert missing.text.as_view().contains("string to replace not found"), "and named"
+    let twice: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"z\"}")
+    assert twice.is_error, "repeated text is refused"
+    assert twice.text.as_view().contains("found 2 matches"), "with the count"
+    let same: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"x\"}")
+    assert same.is_error, "an edit that changes nothing is refused"
+    assert same.text.as_view().contains("no changes to make"), "and says so"
+    let text: String = file_text(dir.as_view(), "a.txt")
+    assert text.as_view().eq("x x\n"), "the file is untouched"
+    0
+
+[[test]]
+fn test_edit_replace_all_changes_every_occurrence() -> i32
+    let dir: String = scratch("editall")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "x x x\n")
+    var tools: Registry = registry_at(dir.as_view())
+    run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    let got: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}")
+    assert not got.is_error, "replace_all allows many"
+    let text: String = file_text(dir.as_view(), "a.txt")
+    assert text.as_view().eq("y y y\n"), "every one replaced"
+    0
+
+[[test]]
+fn test_edit_needs_a_read_first() -> i32
+    let dir: String = scratch("editunread")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "x\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let got: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}")
+    assert got.is_error, "an unread file is not edited"
+    assert got.text.as_view().contains("has not been read yet"), "and the error says to Read it"
+    0
+
+[[test]]
+fn test_edit_with_empty_old_string_creates_a_file() -> i32
+    let dir: String = scratch("editnew")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "full.txt", "text\n")
+    var tools: Registry = registry_at(dir.as_view())
+    let made: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"new.txt\",\"old_string\":\"\",\"new_string\":\"fresh\\n\"}")
+    assert not made.is_error, "an empty old_string creates a missing file"
+    let text: String = file_text(dir.as_view(), "new.txt")
+    assert text.as_view().eq("fresh\n"), "with new_string"
+    run(@&tools, "Read", "{\"file_path\":\"full.txt\"}")
+    let over: ToolOutcome = run(@&tools, "Edit", "{\"file_path\":\"full.txt\",\"old_string\":\"\",\"new_string\":\"x\"}")
+    assert over.is_error, "but does not overwrite a file with text"
+    assert over.text.as_view().contains("already has text"), "and says why"
+    0
+
+# ---------------------------------------------------------------------------
+# MultiEdit
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_multi_edit_applies_edits_in_order() -> i32
+    let dir: String = scratch("multi")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one two\n")
+    var tools: Registry = registry_at(dir.as_view())
+    run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    let got: ToolOutcome = run(@&tools, "MultiEdit", "{\"file_path\":\"a.txt\",\"edits\":[{\"old_string\":\"one\",\"new_string\":\"three\"},{\"old_string\":\"three two\",\"new_string\":\"done\"}]}")
+    assert not got.is_error, "both edits apply"
+    assert got.text.as_view().eq("Applied 2 edits to a.txt"), "and the result counts them"
+    let text: String = file_text(dir.as_view(), "a.txt")
+    assert text.as_view().eq("done\n"), "the second edit saw the first's result"
+    0
+
+[[test]]
+fn test_multi_edit_applies_nothing_when_one_edit_fails() -> i32
+    let dir: String = scratch("multibad")
+    defer remove_dir_all(dir.as_view())
+    put(dir.as_view(), "a.txt", "one two\n")
+    var tools: Registry = registry_at(dir.as_view())
+    run(@&tools, "Read", "{\"file_path\":\"a.txt\"}")
+    let got: ToolOutcome = run(@&tools, "MultiEdit", "{\"file_path\":\"a.txt\",\"edits\":[{\"old_string\":\"one\",\"new_string\":\"1\"},{\"old_string\":\"nine\",\"new_string\":\"9\"}]}")
+    assert got.is_error, "a failed edit fails the call"
+    assert got.text.as_view().starts_with("edit 2: string to replace not found"), "and names the edit"
+    let text: String = file_text(dir.as_view(), "a.txt")
+    assert text.as_view().eq("one two\n"), "the first edit was not written either"
+    let none: ToolOutcome = run(@&tools, "MultiEdit", "{\"file_path\":\"a.txt\",\"edits\":[]}")
+    assert none.is_error, "an empty list is refused"
+    0
