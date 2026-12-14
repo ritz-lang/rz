@@ -54,7 +54,7 @@ import mm.vmm { phys_to_virt }
 import drivers.pci { PciDevice, pci_find_virtio, pci_disable_intx, VIRTIO_DEVICE_GPU }
 import drivers.display.mod {
     FrameRun, display_init, display_console_start, display_can_retire, display_change,
-    display_epoch,
+    display_epoch, display_owner,
 }
 import drivers.display.boot_fb { PIXEL_FORMAT_BGRX }
 import arch.x86_64.apic { lapic_is_bsp }
@@ -594,26 +594,32 @@ pub enum Presented
     Shown
     Nothing             # the rect has no pixel on the frame
     NotVirtio
+    NotOwner            # a client mapped the frame over the caller's
 
 # The display owner's present: transfer the w-by-h rect at (x, y), clipped to
 # the frame, to the scanout's resource and flush it, both in one notify, and
-# return once the device has answered both. Err(Io) when the device does
-# not answer by the deadline (the tick collects what is left) or refuses
-# either command. The caller has checked the capability.
-pub fn virtio_gpu_present(x: u64, y: u64, w: u64, h: u64) -> Result<Presented, Errno>
+# return once the device has answered both. Process `caller` is not the
+# owner once a client has mapped the frame over it: its present shows
+# nothing and leaves the tick showing the client. Err(Io) when the device
+# does not answer by the deadline (the tick collects what is left) or
+# refuses either command. The caller has checked the capability.
+pub fn virtio_gpu_present(caller: u64, x: u64, y: u64, w: u64, h: u64) -> Result<Presented, Errno>
     if not g_gpu.ready
         return Ok(Presented.NotVirtio)
     let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
     let guard: SpinGuard = match acquire_gpu(deadline)
         Some(g) => g
         None => return Err(Errno.Io)
-    let shown: Result<Presented, Errno> = present_locked(x, y, w, h, deadline)
+    let shown: Result<Presented, Errno> = present_locked(caller, x, y, w, h, deadline)
     spin_unlock(@g_gpu_lock, guard)
     shown
 
 # The body of virtio_gpu_present. The caller holds g_gpu_lock.
-fn present_locked(x: u64, y: u64, w: u64, h: u64, deadline: u64) -> Result<Presented, Errno>
-    g_gpu.presenter.presented(display_epoch())
+fn present_locked(
+    caller: u64, x: u64, y: u64, w: u64, h: u64, deadline: u64
+) -> Result<Presented, Errno>
+    if not g_gpu.presenter.present_by(caller, display_owner(), display_epoch())
+        return Ok(Presented.NotOwner)
     let rect: GpuRect = match present_rect(@g_gpu.layout, x, y, w, h)
         Some(r) => r
         None => return Ok(Presented.Nothing)

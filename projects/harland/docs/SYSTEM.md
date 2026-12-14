@@ -475,7 +475,9 @@ nothing. The kernel starts netd itself, and `resolvd` restarts itself
   owner calls `FbPresent(x, y, w, h)` once its frame is whole: the kernel
   then transfers that rectangle, waits for the host, flushes it, and the
   tick stands down for that display epoch, so no half-painted frame is
-  shown and nothing is copied while the screen is still. Input
+  shown and nothing is copied while the screen is still. Only the top of
+  the stack presents: a client mapped over the caller keeps the tick on,
+  and the caller's present shows nothing. Input
   (`InputPoll`/`InputRead`) needs INPUT. Only init holds either at boot, and
   it seeds them to exactly one process.
 - **v1** (`mode=prism`, today's default desktop) is one process,
