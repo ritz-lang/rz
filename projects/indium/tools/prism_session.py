@@ -3755,6 +3755,8 @@ def watch(args: argparse.Namespace) -> int:
                         late_held = ([] if detail is None
                                      else flick_host_held(detail, flick_sends, vcpus.wait))
                         print(flick_host_line(vcpus, flick_sends, late_held, budget))
+                        import pickle  # DEBUG-6423
+                        (shots / "flick-debug.pkl").write_bytes(pickle.dumps((flick_sends, detail, vcpus.wait._at, vcpus.wait._runs, vcpus.wait._waits)))
                         problem = flick_verdict(report, late_held)
                         if problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"
