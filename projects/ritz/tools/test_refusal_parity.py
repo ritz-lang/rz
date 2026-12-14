@@ -143,6 +143,21 @@ def _run(cap, ritz1, capsys):
     return rc_, capsys.readouterr().out
 
 
+@pytest.mark.integration
+def test_a_message_naming_its_file_reads_alike_from_every_private_copy(tmp_path):
+    """Each compiler compiles its own copy of a program, so a message that
+    names a file there ("defined twice in <path>") must not differ by copy."""
+    ritz1 = tmp_path / "ritz1"
+    ritz1.write_text('#!/bin/sh\necho "$PWD/main.ritz:4:1: error: defined twice in $PWD/main.ritz"\nexit 1\n')
+    ritz1.chmod(0o755)
+    src = tmp_path / "prog" / "main.ritz"
+    src.parent.mkdir()
+    src.write_text("fn main() -> i32\n    0\n")
+    said = [rp.compile_ritz1(ritz1, rp.private_copy(rp.Program(src, None), tmp_path / d),
+                             tmp_path / f"{d}.ll").diagnostics for d in ("r0", "r1")]
+    assert said[0] == said[1] == [("main.ritz", 4, "defined twice in <dir>/main.ritz")]
+
+
 def test_agreement_is_green(tmp_path, monkeypatch, capsys):
     ritz1, _ = _fake(monkeypatch, tmp_path)
     cap = _capture(tmp_path, {f"{ONLY}::test_a": ["3 3", "ok ok", "ok 5"]})

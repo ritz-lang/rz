@@ -205,6 +205,15 @@ def private_copy(prog: Program, where: Path) -> Program:
     return Program(where / prog.path.name, remap)
 
 
+def _verdict(prog: Program, rc: int | None, output: str) -> Verdict:
+    """The compile's verdict, its private copy's directory named `<dir>`: a
+    message that names a file ("defined twice in <path>") reads alike from
+    every copy."""
+    for root in {str(prog.path.parent.resolve()), str(prog.path.parent)}:
+        output = output.replace(root + "/", "<dir>/")
+    return Verdict(rc, output)
+
+
 def compile_ritz0(prog: Program, out: Path) -> Verdict:
     sys.path.insert(0, str(RITZ0_DIR / "harness"))
     import ritz0_inproc
@@ -215,7 +224,7 @@ def compile_ritz0(prog: Program, out: Path) -> Verdict:
                                     timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return Verdict(None, "ritz0 timed out")
-    return Verdict(cp.returncode, cp.stdout + cp.stderr)
+    return _verdict(prog, cp.returncode, cp.stdout + cp.stderr)
 
 
 def compile_ritz1(ritz1: Path, prog: Program, out: Path) -> Verdict:
@@ -227,7 +236,7 @@ def compile_ritz1(ritz1: Path, prog: Program, out: Path) -> Verdict:
                             timeout=TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         return Verdict(None, "ritz1 timed out")
-    return Verdict(cp.returncode, cp.stdout + cp.stderr)
+    return _verdict(prog, cp.returncode, cp.stdout + cp.stderr)
 
 
 def judge(v0: Verdict, v1: Verdict) -> str | None:

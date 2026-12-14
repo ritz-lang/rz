@@ -54,7 +54,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "projects/ritz/ritz0"))
 
 from import_resolver import collect_closure  # noqa: E402
-from list_deps import parse_deps_arg  # noqa: E402
+from list_deps import failure_reason, parse_deps_arg  # noqa: E402
 from module_interface import load_interface  # noqa: E402
 
 # Enough workers to answer the corpus in a few seconds, one per CPU this
@@ -75,7 +75,7 @@ def answer(query: dict) -> dict:
         return collect_closure(query["entry"], project_root=query["project_root"] or None,
                                dependencies=deps, source_roots=sources)
     except Exception as e:  # list_deps.py reports any failure the same way
-        return {"error": str(e)}
+        return {"error": failure_reason(e)}
 
 
 def timed_answer(query: dict) -> float:

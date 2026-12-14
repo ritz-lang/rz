@@ -25,6 +25,13 @@ sys.path.insert(0, str(ritz0_dir))
 
 from import_resolver import collect_closure, DependencyMapping
 
+
+def failure_reason(e: Exception) -> str:
+    """Why a closure failed: an import error's reason without the compiler's
+    `file:line:col:`, which names where ritz0 met it, not what the closure lacks."""
+    return getattr(e, "message", None) or str(e)
+
+
 def parse_deps_arg(deps_json: str) -> dict:
     """Parse JSON dependency spec.
 
@@ -70,5 +77,5 @@ if __name__ == "__main__":
             for f in closure["files"]:
                 print(f)
     except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(f"Error: {failure_reason(e)}", file=sys.stderr)
         sys.exit(1)

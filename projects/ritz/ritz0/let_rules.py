@@ -3,6 +3,30 @@
 ritz1 spells these out in `ritz1/src/let_check.ritz`: keep them identical.
 """
 
+import ritz_ast as rast
+
+
+def type_spelling(ty: rast.Type) -> str:
+    """Source spelling of a declared type: a named type by its name (an
+    instance by its mangled one, `Span$i32`, as ritz1 names it), a pointer,
+    reference or array by its parts."""
+    if isinstance(ty, rast.PtrType):
+        return "*" + type_spelling(ty.inner)
+    if isinstance(ty, rast.RefType):
+        return ("@&" if ty.mutable else "@") + type_spelling(ty.inner)
+    if isinstance(ty, rast.ArrayType):
+        size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
+        return f"[{size}]{type_spelling(ty.inner)}"
+    name = getattr(ty, "name", None)
+    return name if isinstance(name, str) else str(ty)
+
+
+def async_call_without_await(name: str, declared: str, fn: str) -> str:
+    """`let name: declared = fn(..)` for an async `fn`: the call is fn's
+    future, so the binding is missing an `await` (ritz1: async_lower.ritz)."""
+    return (f"`{name}` is declared `{declared}` but `{fn}(...)` is an async fn call, "
+            f"which without `await` is its future: write `await {fn}(...)`")
+
 
 def another_struct(name: str, declared: str, actual: str) -> str:
     """`let name: declared = <a struct of type actual>` (AGAST #2293).

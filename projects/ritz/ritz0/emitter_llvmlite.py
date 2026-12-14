@@ -14898,11 +14898,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if (isinstance(call, rast.Call) and isinstance(call.func, rast.Ident)
                 and call.func.name in self.async_functions
                 and call.func.name not in self.locals):
-            fn = call.func.name
             raise EmitError(
-                f"`{stmt.name}` is declared `{self._format_ritz_type(stmt.type)}` but "
-                f"`{fn}(...)` is an async fn call, which without `await` is its "
-                f"future: write `await {fn}(...)`",
+                let_rules.async_call_without_await(
+                    stmt.name, self._format_ritz_type(stmt.type), call.func.name),
                 getattr(stmt, "span", None),
             )
         found = self._type_spelling(str(actual), self._infer_ritz_type(stmt.value, val))
@@ -14962,15 +14960,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """Source spelling of a declared type, for diagnostics: a named type
         by its name (an instance by its mangled one, `Span$i32`, as ritz1
         names it), a pointer, reference or array by its parts."""
-        if isinstance(ty, rast.PtrType):
-            return "*" + self._format_ritz_type(ty.inner)
-        if isinstance(ty, rast.RefType):
-            return ("@&" if ty.mutable else "@") + self._format_ritz_type(ty.inner)
-        if isinstance(ty, rast.ArrayType):
-            size = ty.size.value if isinstance(ty.size, rast.IntLit) else ty.size
-            return f"[{size}]{self._format_ritz_type(ty.inner)}"
-        name = getattr(ty, "name", None)
-        return name if isinstance(name, str) else str(ty)
+        return let_rules.type_spelling(ty)
 
     _LLVM_SCALAR_SPELLING = {"i1": "bool", "double": "f64", "float": "f32"}
 
