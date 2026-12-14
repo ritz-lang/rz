@@ -325,3 +325,160 @@ fn test_sorted_views_orders_owned_text_by_bytes() -> i32
     assert views[0].eq("B") and views[1].eq("a") and views[2].eq("ab") and views[3].eq("b"), "byte order, a prefix first"
     assert names[0].as_view().eq("b"), "the Strings stay where they were"
     0
+
+# ============================================================================
+# Move-only elements: a sort moves them, and never copies or drops one.
+# ============================================================================
+
+# Drops of Tracked so far: each one sorted must drop exactly once, when its
+# Vec does.
+var g_tracked_drops: i64 = 0
+
+struct Tracked
+    key: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_tracked_drops = g_tracked_drops + 1
+
+impl Ord for Tracked
+    fn compare(self: @Tracked, other: @Tracked) -> Ordering
+        cmp_i64(self.key, other.key)
+
+# A key, where it started, and owned text naming `at`: a copied element would
+# free its text twice, a lost one never.
+struct Owned
+    key: i64
+    at: i64
+    text: String
+
+fn by_owned_key(ctx: @&KeyOrder, a: @Owned, b: @Owned) -> Ordering
+    cmp_i64(a.key + ctx.bias, b.key + ctx.bias)
+
+fn by_text_failing(ctx: @&Failer, a: @String, b: @String) -> Result<Ordering, SortFailure>
+    ctx.calls += 1
+    if ctx.calls == ctx.at
+        return Err(SortFailure.Triggered)
+    Ok(a.compare(b))
+
+# `n` Strings naming 1000..1000+n, all one width so byte order is numeric
+# order, in a scrambled order (37 is prime to every n used).
+fn scrambled_names(n: i64) -> Vec<String>
+    var v: Vec<String> = vec_new<String>()
+    for i in 0..n
+        v.push(string_from_i64(1000 + (i * 37 + 11) % n))
+    v
+
+# Two ascending runs of 100 interleaved in blocks of 50: the merge of the
+# runs takes 50 from one side, then 50 from the other, so it gallops.
+fn blocked_names() -> Vec<String>
+    var v: Vec<String> = vec_new<String>()
+    for half in 0..2
+        for i in 0..100
+            let block: i64 = i / 50
+            v.push(string_from_i64(1000 + block * 100 + half * 50 + i % 50))
+    v
+
+# True when `v` holds the names 1000..1000+v.len() in order.
+fn names_in_order(v: @Vec<String>) -> bool
+    for i in 0..v.len()
+        let want: String = string_from_i64(1000 + i)
+        if not v[i].eq(want.as_view())
+            return false
+    true
+
+[[test]]
+fn test_string_compare_is_byte_order() -> i32
+    let a: String = string_from("ab")
+    let b: String = string_from("b")
+    let prefix: String = string_from("a")
+    assert a.compare(@b).is_lt(), "a byte decides"
+    assert prefix.compare(@a).is_lt(), "a prefix first"
+    assert a.compare(@a).is_eq(), "equal to itself"
+    0
+
+[[test]]
+fn test_sort_orders_owned_strings() -> i32
+    let lengths: [8]i64 = [2, 3, 7, 31, 64, 65, 100, 257]
+    for k in 0..8
+        var v: Vec<String> = scrambled_names(lengths[k])
+        sort<String>(@&v)
+        assert v.len() == lengths[k], "no element lost"
+        assert names_in_order(@v), "the Strings sort"
+    var blocks: Vec<String> = blocked_names()
+    sort<String>(@&blocks)
+    assert names_in_order(@blocks), "runs that gallop sort"
+    0
+
+[[test]]
+fn test_sort_by_orders_owned_strings() -> i32
+    let lengths: [6]i64 = [2, 7, 63, 64, 65, 257]
+    var never = Failer { calls: 0, at: 0 }
+    for k in 0..6
+        var v: Vec<String> = scrambled_names(lengths[k])
+        match try_sort_by<String, Failer, SortFailure>(@&v, @&never, by_text_failing)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "this comparator never fails"
+        assert names_in_order(@v), "the Strings sort"
+    var blocks: Vec<String> = blocked_names()
+    match try_sort_by<String, Failer, SortFailure>(@&blocks, @&never, by_text_failing)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "this comparator never fails"
+    assert names_in_order(@blocks), "runs that gallop sort"
+    0
+
+[[test]]
+fn test_sort_by_moves_owned_elements_stably() -> i32
+    var v: Vec<Owned> = vec_new<Owned>()
+    for i in 0..150
+        v.push(Owned { key: (i * 7) % 5, at: i, text: string_from_i64(i) })
+    var order = KeyOrder { bias: 0 }
+    sort_by<Owned, KeyOrder>(@&v, @&order, by_owned_key)
+    for i in 1..v.len()
+        assert v[i - 1].key <= v[i].key, "ascending"
+        if v[i - 1].key == v[i].key
+            assert v[i - 1].at < v[i].at, "equal keys keep their order"
+    for i in 0..v.len()
+        let want: String = string_from_i64(v[i].at)
+        assert v[i].text.eq(want.as_view()), "each element moved whole"
+    0
+
+# Sorts 150 Tracked in a Vec that drops at the end of this function.
+fn sort_tracked_and_drop() -> bool
+    var v: Vec<Tracked> = vec_new<Tracked>()
+    for i in 0..150
+        v.push(Tracked { key: (i * 37 + 11) % 150 })
+    sort<Tracked>(@&v)
+    var ordered: bool = g_tracked_drops == 0
+    for i in 0..v.len()
+        if v[i].key != i
+            ordered = false
+    ordered
+
+[[test]]
+fn test_sort_drops_no_element_and_the_vec_drops_each_once() -> i32
+    g_tracked_drops = 0
+    assert sort_tracked_and_drop(), "sorted, with no drop during the sort"
+    assert g_tracked_drops == 150, "each element dropped once, with its Vec"
+    0
+
+# A failure at any comparison leaves every String in v exactly once: none
+# dropped (its text would be freed under v), none duplicated.
+[[test]]
+fn test_try_sort_by_a_failure_anywhere_keeps_every_owned_element() -> i32
+    let n: i64 = 160
+    for fail_at in 1..1200
+        var v: Vec<String> = scrambled_names(n)
+        var ctx = Failer { calls: 0, at: fail_at }
+        match try_sort_by<String, Failer, SortFailure>(@&v, @&ctx, by_text_failing)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Triggered =>
+                        assert ctx.calls == fail_at, "nothing compares after the failure"
+        assert v.len() == n, "no element lost"
+        sort<String>(@&v)
+        assert names_in_order(@v), "every String is still there once"
+    0

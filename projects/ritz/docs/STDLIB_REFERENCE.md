@@ -1000,6 +1000,7 @@ count elements as usual, and `data` is a non-null dangling pointer that
 | `v.slice(start, end)` | `fn(start: i64, end: i64) -> Vec<T>` | Copy of `[start, end)`, bounds clamped; copy `T` only, as `get` |
 | `v.clone()` | `fn() -> Vec<T>` | Copy every element; copy `T` only, as `get` |
 | `v.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Swap elements (they move, so any `T`); false if either index is out of range |
+| `v.rotate_right(lo, hi)` | `fn(lo: i64, hi: i64)` | Move the element at `hi - 1` to `lo` and the rest of `lo..hi` up one (they move, so any `T`); a range outside `0..=len` ends the program (101) |
 | `v.push_bytes(data)` | `fn(data: Span<T>) -> bool` | `push_span` under the print-sink protocol's name (LANGUAGE_SPEC §2.6) |
 | `v.push_span(data)` | `fn(data: Span<T>) -> bool` | Push every element of a span |
 
