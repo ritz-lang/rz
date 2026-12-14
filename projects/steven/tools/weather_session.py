@@ -3,8 +3,10 @@
 
 The session is what a model does when asked to "make an app that grabs the
 weather" on Indium, as a fixed list of Messages replies for
-`steven --scripted`: fetch the harland-app skill, `rz new weather`, write
-src/main.ritz with a mistake a Rust habit makes (`&opts` for `@opts`),
+`steven --scripted`: fetch the harland-app skill, `rz new weather`, read
+the src/main.ritz it made (Write, like Claude Code's, refuses to replace a
+file the session has not read), write it with a mistake a Rust habit makes
+(`&opts` for `@opts`),
 build and fail, fix it with `edit`, build again, and run the app against
 SERVICE. The program is the one in the harland-app skill, so the session
 builds exactly what the skill teaches.
@@ -52,6 +54,7 @@ def replies(source: str, service: str, place: str, build_timeout_s: int) -> list
     steps = [
         ("Skill", {"skill": "harland-app"}),
         ("Bash", {"command": f"rz new {APP}", "description": "Make the project"}),
+        ("Read", {"file_path": MAIN}),
         ("Write", {"file_path": MAIN, "content": broken}),
         ("Bash", {"command": f"cd {APP}; rz build", "timeout": timeout_ms}),
         ("Edit", {"file_path": MAIN, "old_string": WRONG, "new_string": RIGHT}),
