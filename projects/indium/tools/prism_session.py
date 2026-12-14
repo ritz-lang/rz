@@ -44,8 +44,12 @@ below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
 cursor is a solid ink block one cell past the prompt, so a screen without it
 fails rather than passing on text alone. Prints `FRAME <seconds>` when the
-splash is first seen, `RESOLUTION WxH` with it, `CARET (row, col)` when
-checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
+splash is first seen (`FRAME <seconds> on `prism: art loaded`` when only
+the screendump the serial reader takes on that line caught it: with the
+boot done, the splash is up just its 250 ms fade, which a loaded host's
+screendump loop can miss; a login up with the splash on no screendump
+fails at once, naming how long it showed), `RESOLUTION WxH` with it,
+`CARET (row, col)` when checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
 terminal is back after it. Every boot ends with a `TIMELINE` line, its
 slowest phases and what its screendumps cost, and keeps every phase's
 seconds as timeline.txt among its frames; `prism_session.py boot-times LOG`
@@ -265,6 +269,8 @@ SPLASH_KEY_CODES = {"s": 31, "p": 25, "o": 24, "i": 23, "l": 38}
 # raced that drain once the -O1 kernel shortened the loader's splash.
 SPLASH_MARKER = "prism: art loaded"
 LOGIN_MARKER = "prism: login up"
+# The screendump the reader takes on SPLASH_MARKER, among the boot's frames.
+SPLASH_MARKER_SHOT = "splash-marker.ppm"
 # One key event as the kernel's virtio-input driver logs it.
 KEY_EVENT = re.compile(r"\[virtio-input\] event type=1 code=(\d+) value=(\d+)")
 # How long the login must stay clean after it is first seen, so a leak that
@@ -2985,8 +2991,9 @@ def watch(args: argparse.Namespace) -> int:
     # judged by the transcript; without one, from the loader's splash on the
     # screen, and judged by the login field alone.
     tail = SerialTail(serial_log) if serial_log is not None else None
-    # Where the reader dumps the screen on SPLASH_MARKER; renamed once judged.
-    marker_shot = shots / "splash-marker.ppm"
+    # Where the reader dumps the screen on SPLASH_MARKER; once judged, a
+    # path with no file.
+    marker_shot = shots / SPLASH_MARKER_SHOT
     marker_shot.unlink(missing_ok=True)
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
@@ -3036,7 +3043,7 @@ def watch(args: argparse.Namespace) -> int:
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
     # The flick's moves and the host's hold on the vCPUs while it ran.
     flick_sends: list[float] = []
-    vcpus: QemuSampler | None = None
+    host_wait: QemuSampler | None = None
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
@@ -3129,7 +3136,8 @@ def watch(args: argparse.Namespace) -> int:
                                f"{MIN_WIDTH}x{MIN_HEIGHT}")
                         break
                     save(shots, "splash", shot, note)
-                    print(f"FRAME {splash_at - start:.2f}")
+                    on_marker = f" on `{SPLASH_MARKER}`" if shot.name == SPLASH_MARKER_SHOT else ""
+                    print(f"FRAME {splash_at - start:.2f}{on_marker}")
                     print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
                     if tail is None and not splash_keys_sent:
@@ -3722,7 +3730,7 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
                     if has_tablet:
-                        vcpus = QemuSampler(qemu.pid)
+                        host_wait = QemuSampler(qemu.pid)
                         flick_sends = flick(qmp, width, height, rects)
                         print(f"FLICK sent {len(flick_sends)} moves between the top and bottom rows "
                               f"at {FLICK_HZ} Hz")
@@ -3744,18 +3752,16 @@ def watch(args: argparse.Namespace) -> int:
                 focused = tiles_problem(width, height, rgb, "rows", rects, 2) is None
                 if focused and (tail is None or report is not None):
                     save(shots, "flick", shot, text)
-                    if vcpus is not None:
-                        vcpus.close()
+                    if host_wait is not None:
+                        host_wait.close()
                     if report is not None:
                         moves, frames, mean, slowest, over, budget = report
                         print(f"FLICK {moves} moves, {frames} arrow frames, mean {mean}us, "
                               f"slowest {slowest}us, {over} over {budget}us")
                         detail = flick_detail([line for _, line in tail.lines()])
                         late_held = ([] if detail is None
-                                     else flick_host_held(detail, flick_sends, vcpus.wait))
-                        print(flick_host_line(vcpus, flick_sends, late_held, budget))
-                        import pickle  # DEBUG-6423
-                        Path(f"/tmp/t6423/flick-debug-{os.getpid()}.pkl").write_bytes(pickle.dumps((flick_sends, detail, vcpus.wait._at, vcpus.wait._waits, vcpus.wait._waits)))
+                                     else flick_host_held(detail, flick_sends, host_wait.wait))
+                        print(flick_host_line(host_wait, flick_sends, late_held, budget))
                         problem = flick_verdict(report, late_held)
                         if problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"
@@ -3765,8 +3771,8 @@ def watch(args: argparse.Namespace) -> int:
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
                     phase = "chord-ten-kept"
                 elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
-                    if vcpus is not None:
-                        vcpus.close()
+                    if host_wait is not None:
+                        host_wait.close()
                     save(shots, "flick-unsettled", shot, text)
                     why = ("after the flick the focus was not on the pane under the pointer"
                            if not focused else "the session never reported the flick")
@@ -4674,8 +4680,8 @@ def watch(args: argparse.Namespace) -> int:
             qemu.kill()
         if tail is not None:
             tail.close()
-        if vcpus is not None:
-            vcpus.close()
+        if host_wait is not None:
+            host_wait.close()
         print(timeline.report(shots))
 
     if rc != 0:

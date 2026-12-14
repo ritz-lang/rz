@@ -13,10 +13,12 @@ placements over it.
 
 A guest's clock also runs while its host has it descheduled, so on a busy
 host a placement can be late, by any amount, for a reason no code in the
-guest can change; one late placement cannot be told from a stall of the
-session's own. A session that holds the arrow behind its work makes most
-placements late. The boot test therefore passes a 100-move flick with at
-most 10 placements over the budget (`FLICK_OVER_ALLOWED` in
+guest can change. The guest cannot tell that from a stall of its own, but
+the host can: the boot test takes off each late placement the time the host
+held QEMU off its CPUs ("Host preemption" below). A session that holds the
+arrow behind its work makes most placements late with the host idle. The
+boot test passes a 100-move flick with at most 10 placements over the budget
+by the session's own time (`FLICK_OVER_ALLOWED` in
 `indium/tools/prism_session.py`), and logs the slowest. The session before
 this design fails it on both accelerators: 35 and 100 placements over.
 
@@ -63,6 +65,15 @@ often the slower the guest. A run of motion with no
 prism: pointer flick 100 moves, 100 frames, mean 2381us, slowest 13117us, 0 over 16667us
 ```
 
+Before that line the session lists, in microseconds from the flick's first
+motion, when it read each motion and each placement over the budget, as
+`since+lag` (up to 256 of each, 16 to a line):
+
+```text
+prism: pointer flick reads 0 49987 100012 150004
+prism: pointer flick late 101876+31022
+```
+
 The `serial` stage of `indium/tools/test_prism_boot.sh` makes the flick.
 With desktop 1 showing three rows, `prism_session.py` throws the tablet
 between the centres of the top and bottom rows at 20 Hz for 5 s (100
@@ -74,6 +85,62 @@ the pointer.
 SKIP_BUILD=1 ACCEL=kvm PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
 SKIP_BUILD=1 ACCEL=tcg PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
 ```
+
+## Host preemption
+
+A boot gate shares its host with other gates and task rooms. A single
+placement 160 ms late, the guest's vCPU descheduled for that long, looks
+exactly like a session stall from inside the guest. The host can tell them
+apart. `prism_session.py` does this for every flick:
+
+1. **It measures the hold.** From the first move until the report it reads
+   `/proc/PID/task/TID/schedstat` of every QEMU thread each millisecond
+   (`QemuSampler`; QEMU runs with `-name ...,debug-threads=on`, so its vCPU
+   threads are named `CPU n/KVM` and QEMU is found by them). The second
+   field is the time the thread waited, runnable, for a host CPU. The hold
+   in an interval is the threads' waits summed, at most the interval
+   (`HostWait.held`): any thread waiting holds the guest. One held vCPU
+   stalls the others, which wait on it through Harland's cross-CPU mailbox,
+   and a held main loop keeps QEMU's big lock from every vCPU. Charging
+   only the busiest vCPU's own wait excused 9 to 16 of 61 to 83 late
+   placements at 96 burners; the sum, 28 to 35 of 63 to 74.
+2. **It lays the guest's times on the host's clock.** It keeps the host
+   second it sent each move. No motion is read before it is sent, so the
+   promptest of the session's `reads` fixes where the flick's first motion
+   is on the host's clock (`flick_origin`), to within that read's own
+   delay, well under a millisecond.
+3. **It discounts.** Each listed late placement is a span of the host's
+   clock; a placement whose lag less the hold inside that span is within
+   the budget was the host's (`flick_host_held`, `flick_verdict`). A late
+   placement the session did not list counts as the session's.
+
+The flick then prints `FLICK HOST`: the host's load, how long it held
+QEMU over the flick, and how many late placements that explains. Without
+schedstat, or with no QEMU found, nothing is discounted and the check is
+the old one.
+
+A whole-frame repaint on the arrow's path costs guest CPU time, not
+run-queue wait, so the discount does not hide it.
+
+Measured on skronk (48 threads, KVM, ritz1 debug image), with
+`sha256sum /dev/zero` CPU burners in the boot's own cgroup and the boots
+run side by side:
+
+| Load | Flick | Over 16.7 ms | The host's | The session's | Verdict |
+|---|---|---|---|---|---|
+| none | this design | 0 | | 0 | pass |
+| 32 burners, 3 boots | this design, three runs | 18, 14, 15 | 12, 11, 12 | 6, 3, 3 | pass (each failed before) |
+| 48 burners, 2 boots | this design, two runs | 30, 43 | 21, 23 | 9, 20 | pass, fail |
+| none | a whole-frame repaint before each placement | 100 | 0 | 100 | fail |
+| 48 burners, 2 boots | a whole-frame repaint before each placement | 43, 39 | 0, 0 | 43, 39 | fail |
+
+At 32 burners the flick looks like the gate's failure that prompted this
+(15 over, mean 10.2 ms, slowest 161 ms): means of 10.6 to 12.6 ms, QEMU held
+3.0 to 3.2 s of the 5.4 s flick. From 48 burners on (QEMU held over 60% of
+the flick, means of 20 to 45 ms) the guest's own work stretches too: a vCPU
+spinning on a lock its preempted sibling holds is running, not waiting, and
+cache and TLB contention slow everything. As on saturated toffee below,
+the check is not meant to pass there.
 
 ## Measurements
 
