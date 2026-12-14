@@ -62,7 +62,7 @@ import lib.layout {
     MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM,
     NATIVE_FSYNC, NATIVE_LINK, NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN, NATIVE_POLL, NATIVE_READ, NATIVE_RENAME, NATIVE_RMDIR, NATIVE_STAT, NATIVE_STATFS, NATIVE_UNLINK, NATIVE_UTIMENSAT, NATIVE_WRITE, O_CLOEXEC, STATFS_BYTES,
-    PAGE, PROT_WRITE, CPU_GPA, GDT_GPA, PARK_GPA, PT_GPA,
+    PAGE, PROT_WRITE, GDT_GPA, PARK_GPA, PT_GPA,
     PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
@@ -71,7 +71,7 @@ import lib.layout {
     FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
     PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS, PC_USER_SAVE,
     TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
-    MSR_KERNEL_GS_BASE,
+    MSR_KERNEL_GS_BASE, PC_CPU, PC_CUR,
 }
 import lib.linux {
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
@@ -3102,6 +3102,7 @@ fn wake_parent(slot: i64)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 fn park_halt() -> i64
+    unlock_kernel()
     store_u64(PARK_GPA, 1)
     while true
         asm x86_64:
@@ -4304,8 +4305,12 @@ pub fn pf_handle()
     let cr2: u64 = load_u64(cpu_page() + PC_PF_CR2)
     let from_user: bool = (err & 4) != 0
     let write: bool = (err & 2) != 0
-    if from_user and write and fix_fault(cr2)
-        return
+    if from_user and write
+        lock_kernel()
+        let fixed: bool = fix_fault(cr2)
+        unlock_kernel()
+        if fixed
+            return
     log_dec('p', 'f', cr2)
     log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
     let _dead: i64 = stop()
@@ -4358,6 +4363,7 @@ fn init_percpu()
             None => unreachable("every vCPU below LXK_CPUS has a stack")
         zero_page(page)
         store_u64(page + PC_SELF, page)
+        store_u64(page + PC_CPU, cpu as u64)
         store_u64(page + PC_KSTACK, top)
         store_u64(page + PC_TSS + TSS_RSP0, top + 8)
         put_byte(page + PC_TSS + TSS_IOMAP, TSS_BYTES as u8)
@@ -4379,6 +4385,34 @@ fn save_slot(off: u64) -> u64
 # Where the trampoline keeps the user's callee-saved register at byte `off`.
 fn user_slot(off: u64) -> u64
     cpu_page() + PC_USER_SAVE + off
+
+# The kernel lock. One vCPU at a time runs lxk past its entry stubs: the
+# globals (g_cur, g_cpu, g_fds, g_break, g_anon and the rest) are the lock
+# holder's. A vCPU takes it on entry (lxk_on_syscall, lxk_on_resume, a user
+# page fault) and drops it before the stub's return to ring 3 or a park.
+var g_kernel_lock: u64
+
+# Take the kernel lock, then make the globals this vCPU's: its number, its
+# task, and that task's files and memory.
+fn lock_kernel()
+    while atomic_xchg(@g_kernel_lock, 1) != 0
+        asm x86_64:
+            pause
+    let page: u64 = cpu_page()
+    g_cpu = load_u64(page + PC_CPU) as i64
+    g_cur = load_u64(page + PC_CUR) as i64
+    if task_ok(g_cur)
+        let files: i64 = files_owner(g_cur)
+        let vm: i64 = vm_owner(g_cur)
+        g_fds = @g_tasks[files].fds
+        g_break = g_tasks[vm].brk
+        g_anon = g_tasks[vm].anon
+
+# Keep this vCPU's task and its memory state, then drop the kernel lock.
+fn unlock_kernel()
+    store_u64(cpu_page() + PC_CUR, g_cur as u64)
+    snapshot()
+    atomic_store(@g_kernel_lock, 0)
 
 # The futex word is per address space. The low 48 bits are the user
 # address; the vm index keeps a forked process from waking another.
@@ -5026,7 +5060,7 @@ fn arm_cpu()
     wrmsr(MSR_SFMASK, SFMASK)
 
 pub fn lxk_on_resume() -> i64
-    g_cpu = load_u64(CPU_GPA) as i64
+    lock_kernel()
     g_yield = false
     g_sleep_ms = 0
     g_sleep_end = SleepEnd.Done
@@ -5034,6 +5068,7 @@ pub fn lxk_on_resume() -> i64
     arm_cpu()
     apply_ring()
     schedule()
+    unlock_kernel()
     0
 
 # Sockets. lxk keeps the guest's sockets (g_socks) and /bin/linux holds
@@ -6986,6 +7021,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     ENOSYS
 
 pub fn lxk_on_syscall() -> i64
+    lock_kernel()
     g_yield = false
     g_sleep_ms = 0
     g_sleep_end = SleepEnd.Done
@@ -7000,6 +7036,7 @@ pub fn lxk_on_syscall() -> i64
     let a6: u64 = load_u64(save_slot(SAVE_R9))
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
     finish(result)
+    unlock_kernel()
     0
 
 fn user_gpa(va: u64, len: u64) -> Option<u64>
@@ -7315,6 +7352,7 @@ fn boot_guest() -> i64
                     Ok(_) => pass
                     Err(_) => return stop()
         Err(_) => return stop()
+    unlock_kernel()
     enter_user(rip, rsp)
     stop()
 
@@ -7326,6 +7364,7 @@ pub fn lxk_main() -> i64
     init_percpu()
     install_idt()
     arm_cpu()
+    lock_kernel()
     publish_resume()
     boot_guest()
 
