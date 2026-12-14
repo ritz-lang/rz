@@ -32,6 +32,10 @@ INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
 BOOT_VOLUMES = $(BUILD_DIR)/boot
 SHELL_BOOT = $(BOOT_VOLUMES)/shell
 PRISM_BOOT = $(BOOT_VOLUMES)/prism
+# The FDE boot order: the unlock client, the mount, then the split Prism
+# session (projects/harland/docs/FULL_DISK_ENCRYPTION.md, "Unlock, and why it
+# comes before Prism").
+UNLOCK_BOOT = $(BOOT_VOLUMES)/unlock
 CMDLINE_shell ?= -- mode=shell
 # home-mount is a kernel word (projects/harland/kernel/src/boot_options.ritz):
 # it asks kfs to mount its one persistent subtree at /home instead of /var,
@@ -40,6 +44,7 @@ CMDLINE_shell ?= -- mode=shell
 # volume, on screen until prism draws: no console text unless the kernel
 # panics.
 CMDLINE_prism ?= home-mount quiet -- mode=prism
+CMDLINE_unlock ?= home-mount -- mode=unlock
 
 # The dev-box layer: what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -297,7 +302,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -547,13 +552,14 @@ $(ALPINE_MINIROOTFS): $(ALPINE_TREE)
 print-alpine-file: $(ALPINE_MINIROOTFS)
 	@echo $(ALPINE_IMAGE_FILE)
 
-# A mode's boot volume (SHELL_BOOT, PRISM_BOOT): a directory QEMU serves as a
+# A mode's boot volume (SHELL_BOOT, PRISM_BOOT, UNLOCK_BOOT): a directory QEMU serves as a
 # FAT disk, holding links to the loader, the kernel and the one image, and
 # the mode's command line, CMDLINE_<mode>. Explicit targets, not a pattern
 # under BOOT_VOLUMES, so a volume passed in at another path still builds.
 $(SHELL_BOOT): MODE = shell
 $(PRISM_BOOT): MODE = prism
-$(SHELL_BOOT) $(PRISM_BOOT): kernel $(INDIUM_TAR) FORCE
+$(UNLOCK_BOOT): MODE = unlock
+$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(INDIUM_TAR) FORCE
 	@mkdir -p $@/EFI/BOOT $@/harland
 	ln -sfr $(BOOTLOADER) $@/EFI/BOOT/BOOTX64.EFI
 	ln -sfr $(KERNEL_ELF) $@/harland/kernel.elf
@@ -572,6 +578,8 @@ FORCE:
 shell-image: $(SHELL_BOOT) $(SHELL_STORAGE)
 
 prism-image: $(PRISM_BOOT)
+
+unlock-image: $(UNLOCK_BOOT)
 
 # `make fde`: the encrypted data volume, with the passphrase supplied out of
 # band. FDE_PASSPHRASE_FILE must name a file outside git; tools/fde_image.py
@@ -800,6 +808,7 @@ help:
 	@echo "  alpine-rootfs - Fetch and check the pinned Alpine minirootfs every image carries for \`linux\`"
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
+	@echo "  unlock-image - Build the image and the FDE boot order's volume (-- mode=unlock)"
 	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
 	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"

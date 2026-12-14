@@ -1,0 +1,85 @@
+# mode=unlock: the full-disk-encryption boot order (harland
+# docs/FULL_DISK_ENCRYPTION.md, "Unlock, and why it comes before Prism").
+# The unlock client prompts on the frame and reads the keyboard; once it has
+# installed the volume key the kernel mounts the volume, and only then does
+# the split Prism session start. A failure at either step ends the boot
+# before the compositor, so a session never runs over a locked volume.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import init_modes { INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE }
+import init_split { prism_v2_mode }
+import unlock_order { UnlockFailure, UnlockSteps, unlock_volume }
+
+const UNLOCK_CLIENT: StrView = "/bin/fde_unlock"
+# The prompt draws on the frame and reads the keyboard, nothing more. SEED
+# lets init seed its copy; the client's copy never has it.
+const UNLOCK_DISPLAY_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_SEED
+const UNLOCK_INPUT_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_SEED
+# kfs counts each boot in the persistent subtree once it is mounted: under
+# /var, or /home with the home-mount kernel word.
+const VAR_BOOTS: StrView = "/var/boots"
+const HOME_BOOTS: StrView = "/home/boots"
+
+# A narrowed copy of one of init's capabilities, lent to the unlock client.
+# Dropping it revokes it, and with it the copy seeded into the client.
+struct Lent
+    handle: CapHandle
+
+impl Lent
+    fn of(packed: u64, rights: u32) -> Result<Lent, Errno>
+        let handle: CapHandle = CapHandle.from_packed(packed).narrow(rights)?
+        Ok(Lent { handle: handle })
+
+impl Drop for Lent
+    fn drop(self: @&Lent)
+        match self.handle.revoke()
+            Ok(_) => pass
+            Err(e) =>
+                print("[init_unlock] could not revoke the client's capability (errno {e.code()})\n")
+
+# The unlock stage on Harland: the client from the initramfs, the kernel's
+# mount.
+struct HarlandUnlock
+
+impl UnlockSteps for HarlandUnlock
+    # DISPLAY and INPUT are the only capabilities the client is seeded; it
+    # inherits no DISPLAY or INPUT of its own. Both are revoked when it exits.
+    fn run_client(self: @&HarlandUnlock) -> Result<i32, Errno>
+        let display: Lent = Lent.of(INIT_DISPLAY_HANDLE, UNLOCK_DISPLAY_RIGHTS)?
+        let input: Lent = Lent.of(INIT_INPUT_HANDLE, UNLOCK_INPUT_RIGHTS)?
+        let args: [1]StrView = [UNLOCK_CLIENT]
+        var cmd: Command = command(UNLOCK_CLIENT, @args)
+        cmd.seed_cap(@display.handle)?
+        cmd.seed_cap(@input.handle)?
+        var child: Child = cmd.spawn()?
+        child.wait()
+
+    fn volume_mounted(self: @&HarlandUnlock) -> bool
+        path_exists(VAR_BOOTS) or path_exists(HOME_BOOTS)
+
+# mode=unlock: the unlock stage, then the split session, which keeps init
+# alive. 1 when the stage stops the boot, which powers the machine off.
+pub fn unlock_mode() -> i32
+    print("\n[init_unlock] unlocking the storage volume...\n")
+    var boot: HarlandUnlock = HarlandUnlock {}
+    match unlock_volume(@&boot)
+        Ok(_) =>
+            print("[init_unlock] the volume is mounted; starting Prism\n")
+            prism_v2_mode()
+        Err(failure) =>
+            report(@failure)
+            1
+
+fn report(failure: @UnlockFailure)
+    match *failure
+        ClientDidNotRun(e) =>
+            print("[init_unlock] {failure.reason()} (errno {e.code()}); halting\n")
+        ClientFailed(code) =>
+            print("[init_unlock] {failure.reason()} (exit {code}); halting\n")
+        NotMounted =>
+            print("[init_unlock] {failure.reason()}; halting\n")
