@@ -38,6 +38,7 @@ import main_abi
 from name_resolver import resolve_names, NameError as RitzNameError
 from binder_names import check_binders
 from builtin_types import check_builtin_impls, check_unknown_impl_targets
+from impl_methods import check_duplicate_methods
 from impl_placement import check_impl_placement
 from type_names import check_unknown_type_names
 from trait_bounds import check_trait_args, check_unknown_bound_traits
@@ -344,10 +345,12 @@ def _check_impl_targets(ctx: _Compile) -> bool:
     `struct Span<T>` makes Span an ordinary struct.  ...and on a type
     nothing declares or imports (AGAST #3264), or of a trait nothing
     declares or the compiler knows (#4197).  ...and one outside its
-    type's (or trait's) file, or on one instantiation (LARB R65, #3493)."""
+    type's (or trait's) file, or on one instantiation (LARB R65, #3493).
+    ...and a method its type already has (§12.2)."""
     errors = check_builtin_impls(ctx.module)
     errors += check_unknown_impl_targets(ctx.module)
     errors += check_impl_placement(ctx.module)
+    errors += check_duplicate_methods(ctx.module)
     return _report(errors, "Error: ")
 
 

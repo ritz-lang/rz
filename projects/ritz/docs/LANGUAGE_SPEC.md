@@ -5818,6 +5818,28 @@ impl G<u8>
         self.v
 ```
 
+A type has one method of each name. Every method of `T` is the symbol
+`T_<name>`, whichever block defines it, inherent or trait, so a second
+`eq` on `P` is an error at its `fn`, from ritz0, ritz1_bootstrap and ritz1
+alike: "`P.eq` is already defined at main.ritz:4". Two traits that name the
+same method can't both be implemented for one type. A concrete instantiation
+of a built-in target (`impl Size for Span<u8>` beside `impl Size for
+Span<i32>`) is its own type, and a method gated to one target beside its twin
+gated to another is one method per compile.
+
+```ritz expect-error="`P.eq` is already defined at"
+struct P
+    x: i32
+
+impl P
+    pub fn eq(self, o: P) -> bool
+        self.x == o.x
+
+impl P
+    pub fn eq(self, o: P) -> bool
+        self.x == o.x
+```
+
 A generic impl declares its parameters (LARB R81, AGAST #1390). In
 `impl Box<T>`, written without `<T>`, `T` is an ordinary type name; if no type
 `T` exists, it is an error at the `T`: "unknown type `T`: a generic impl

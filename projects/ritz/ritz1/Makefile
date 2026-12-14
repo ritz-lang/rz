@@ -76,6 +76,7 @@ SOURCES = \
 	param_pass \
 	mono_clone \
 	impl_placement \
+	impl_methods \
 	generic_infer \
 	ir_operand \
 	emitter_core \

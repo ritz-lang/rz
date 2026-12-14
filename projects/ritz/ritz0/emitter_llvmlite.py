@@ -975,6 +975,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.impls: Dict[Tuple[Optional[str], str], List[rast.FnDef]] = {}
         # Method lookup: (type_name, method_name) -> mangled_fn_name
         self.method_lookup: Dict[Tuple[str, str], str] = {}
+        # id(method FnDef) -> the symbol _process_impl declared for it:
+        # `Span$u8_size` and `Span$i32_size` share one method_lookup key.
+        self.impl_method_symbols: Dict[int, str] = {}
 
         # Debug info state
         self.source_file = source_file
@@ -4031,6 +4034,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 mangled_name = self._method_symbol(instance, method)
                 self.method_lookup[(instance, method.name)] = mangled_name
             self.method_lookup[(impl_block.type_name, method.name)] = mangled_name
+            self.impl_method_symbols[id(method)] = mangled_name
 
             # Create a copy of the method with the mangled name
             # We need to declare and emit it like a regular function
@@ -4074,11 +4078,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if not self._should_emit_body(method):
                     continue
 
-                # The name _register_impl declared (`Span$u8_eq` for a
+                # The name _process_impl declared (`Span$u8_eq` for a
                 # concrete instantiation's trait impl).
-                mangled_name = self.method_lookup.get(
-                    (type_name, method.name),
-                    self._method_symbol(type_name, method))
+                mangled_name = self.impl_method_symbols.get(id(method))
+                if mangled_name is None:
+                    mangled_name = self.method_lookup.get(
+                        (type_name, method.name),
+                        self._method_symbol(type_name, method))
                 # Create mangled method def for emission
                 mangled_method = rast.FnDef(
                     span=method.span,
