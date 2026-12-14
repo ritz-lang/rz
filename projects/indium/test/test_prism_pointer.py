@@ -3,6 +3,7 @@
 what a pointer move changed by diffing screendumps against the empty
 desktop, and passes only a frame that differs by one arrow."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -182,3 +183,18 @@ def test_flick_verdict_discounts_only_the_lateness_the_host_held_the_vcpu():
     assert prism_session.flick_verdict((300, 300, 40000, 40000, 300, budget), listed) is not None
     # With no host measure every late placement counts, as before.
     assert prism_session.flick_verdict((100, 97, 10170, 160920, 15, budget)) is not None
+
+
+def test_qemu_argv_names_the_vcpu_threads_the_sampler_reads():
+    argv = prism_session.qemu_argv(["qemu-system-x86_64", "-m", "2G"], "/run/q.sock")
+    assert argv[:3] == ["qemu-system-x86_64", "-m", "2G"]
+    assert argv[argv.index("-qmp") + 1] == "unix:/run/q.sock,server=on,wait=off"
+    assert "debug-threads=on" in argv[argv.index("-name") + 1]
+    named = prism_session.qemu_argv(["qemu-system-x86_64", "-name", "mine"], "/q")
+    assert named.count("-name") == 1, "a machine the caller named keeps its name"
+
+
+def test_vcpu_sampler_of_a_process_with_no_vcpu_thread_samples_nothing():
+    sampler = prism_session.VcpuSampler(os.getpid())
+    sampler.close()
+    assert sampler.threads == 0 and sampler.wait.held(0.0, 1e9) == 0.0

@@ -947,6 +947,42 @@ def test_splash_verdict_judges_every_key_by_the_serial_transcript():
 
 
 @pytest.mark.unit
+def test_splash_marker_types_the_keys_then_dumps_the_splash(tmp_path):
+    """The session keeps its splash up only SPLASH_FADE_MS past `art loaded`
+    when the boot is already done, less than a loaded host's screendump loop
+    can take: the reader that types the keys on the marker also dumps the
+    screen, at once and after the keys, so the splash is judged on a frame
+    taken while it was up and the keys still beat the login's drain."""
+    ps = _prism_session()
+    calls: list[tuple[str, dict]] = []
+
+    class Qmp:
+        def call(self, cmd: str, **args) -> dict:
+            calls.append((cmd, args))
+            return {"return": {}}
+
+    shot = tmp_path / "splash-marker.ppm"
+    ps.splash_marker_action(Qmp(), shot)()
+    assert calls == [
+        ("input-send-event", {"events": ps.splash_burst(ps.SPLASH_KEYS)}),
+        ("screendump", {"filename": str(shot)}),
+    ]
+
+
+@pytest.mark.unit
+def test_splash_missed_names_how_briefly_the_splash_was_up():
+    """A splash no screendump caught, the one on the marker included, fails
+    as soon as the login is up, naming how long the splash showed, instead
+    of waiting out the boot's timeout in the splash phase."""
+    ps = _prism_session()
+    lines = [(9.0, "prism: art loaded in 180ms"), (9.1, "prism: boot step 7 of 7"),
+             (9.3, "prism: login up, pid 5")]
+    why = ps.splash_missed(lines)
+    assert why is not None and "300 ms" in why and "no screendump" in why, why
+    assert ps.splash_missed(lines[:2]) is None, "the splash may still be up"
+
+
+@pytest.mark.unit
 def test_serial_tail_stamps_lines_ignores_a_stale_log_and_fires_on_its_marker(tmp_path):
     """The tail starts on a log the previous boot left: the driver removes
     it first, so an old `art loaded` cannot fire the keys early.

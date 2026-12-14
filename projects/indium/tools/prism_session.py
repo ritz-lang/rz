@@ -1259,13 +1259,11 @@ class VcpuSampler:
         for task in vcpu_threads(pid):
             with contextlib.suppress(OSError):
                 self._fds.append(os.open(task / "schedstat", os.O_RDONLY))
+        # How many vCPU threads it samples, kept past close.
+        self.threads = len(self._fds)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
-
-    @property
-    def threads(self) -> int:
-        return len(self._fds)
 
     def _run(self) -> None:
         while self._fds and not self._stop.is_set():
@@ -1282,6 +1280,14 @@ class VcpuSampler:
         for fd in self._fds:
             os.close(fd)
         self._fds = []
+
+
+def qemu_argv(qemu: list[str], qmp: str) -> list[str]:
+    """The QEMU command line the harness runs: the caller's, with the QMP
+    socket and, unless the caller named the machine, thread names, so
+    VcpuSampler finds the vCPU threads (`CPU 0/KVM`, ...)."""
+    named = [] if "-name" in qemu else ["-name", "prism,debug-threads=on"]
+    return qemu + ["-qmp", f"unix:{qmp},server=on,wait=off"] + named
 
 
 def flick_host_held(detail: FlickDetail, sends: list[float],
@@ -2482,6 +2488,31 @@ def send_splash_keys(qmp: fbcon_screen.Qmp) -> None:
         raise ConnectionError(f"input-send-event {SPLASH_KEYS}: {reply['error']}")
 
 
+def splash_marker_action(qmp: fbcon_screen.Qmp, shot: Path) -> Callable[[], None]:
+    """What the reader does on SPLASH_MARKER: type the splash keys, then dump
+    the screen to `shot`. With the boot already done the session keeps its
+    splash up only its fade past the marker, which a loaded host's
+    screendump loop can miss; this dump is taken while it is up."""
+    def action() -> None:
+        send_splash_keys(qmp)
+        reply = qmp.call("screendump", filename=str(shot))
+        if "error" in reply:
+            raise ConnectionError(f"screendump on `{SPLASH_MARKER}`: {reply['error']}")
+    return action
+
+
+def splash_missed(lines: list[tuple[float, str]]) -> str | None:
+    """Why the splash can no longer be seen, once `lines` (SerialTail's
+    transcript) has the login up: the login replaced it. None before."""
+    art_at = next((at for at, text in lines if text.startswith(SPLASH_MARKER)), None)
+    login_at = next((at for at, text in lines if text.startswith(LOGIN_MARKER)), None)
+    if art_at is None or login_at is None:
+        return None
+    return (f"the splash was up {(login_at - art_at) * 1000:.0f} ms, from `{SPLASH_MARKER}` to "
+            f"`{LOGIN_MARKER}` as the host read them, and no screendump showed it, "
+            f"the one taken on `{SPLASH_MARKER}` included")
+
+
 def splash_key_verdict(lines: list[tuple[float, str]], keys: str, final: bool) -> str | None:
     """Why the splash keys failed, or None. `lines` is SerialTail's
     transcript. Nothing else is typed before the login, so the first key
@@ -2947,7 +2978,7 @@ def watch(args: argparse.Namespace) -> int:
     art = Art()
     key_budget = key_budget_ms(args.qemu, args.key_budget_ms)
     serial_log = serial_file(args.qemu)
-    argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
+    argv = qemu_argv(args.qemu, args.qmp)
     start = time.monotonic()
     timeline = Timeline(start)
     last_rgb = b""
@@ -2955,6 +2986,9 @@ def watch(args: argparse.Namespace) -> int:
     # judged by the transcript; without one, from the loader's splash on the
     # screen, and judged by the login field alone.
     tail = SerialTail(serial_log) if serial_log is not None else None
+    # Where the reader dumps the screen on SPLASH_MARKER; renamed once judged.
+    marker_shot = shots / "splash-marker.ppm"
+    marker_shot.unlink(missing_ok=True)
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -3027,12 +3061,14 @@ def watch(args: argparse.Namespace) -> int:
             # The reader types them the moment it reads the marker: the
             # session keeps the splash up only SPLASH_FADE_MS after it, less
             # than a screendump of the splash can take under load.
-            tail.fire_on(SPLASH_MARKER, lambda: send_splash_keys(qmp))
+            tail.fire_on(SPLASH_MARKER, splash_marker_action(qmp, marker_shot))
         while time.monotonic() < deadline:
             timeline.enter(phase)
             if qemu.poll() is not None:
                 why = f"QEMU exited ({qemu.returncode})"
                 break
+            # Read before the screendump: a login up by then is on it.
+            login_was_up = tail is not None and phase == "splash" and tail.wait_for(LOGIN_MARKER, 0)
             shot = shots / "shot.ppm"
             shot.unlink(missing_ok=True)
             with timeline.dump():
@@ -3080,19 +3116,30 @@ def watch(args: argparse.Namespace) -> int:
                     send_splash_keys(qmp)
                     splash_keys_sent = True
                     print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f}, {note}")
+                splash_at = time.monotonic()
+                if not art.splash_frame(width, height, rgb, face) and splash_keys_sent \
+                        and marker_shot.exists():
+                    # The dump the reader took on the marker, judged once.
+                    width, height, rgb = fbcon_screen.read_ppm(marker_shot.read_bytes())
+                    face = faces["LARGE" if width > large_at else "SMALL"]
+                    note, shot, splash_at = sample_text(width, height, rgb), marker_shot, tail.fired()
+                    marker_shot = shots / "splash-marker-judged.ppm"
                 if art.splash_frame(width, height, rgb, face):
                     if not screen_is_large_enough(width, height):
                         why = (f"the Prism frame is {width}x{height}, under "
                                f"{MIN_WIDTH}x{MIN_HEIGHT}")
                         break
                     save(shots, "splash", shot, note)
-                    print(f"FRAME {time.monotonic() - start:.2f}")
+                    print(f"FRAME {splash_at - start:.2f}")
                     print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
                     if tail is None and not splash_keys_sent:
                         send_splash_keys(qmp)
                         splash_keys_sent = True
                     phase = "login"
+                elif login_was_up and splash_keys_sent and not marker_shot.exists():
+                    why = splash_missed(tail.lines()) or "the login replaced the splash unseen"
+                    break
             elif phase == "login":
                 # The bar at the boot's total, kept as a screenshot of the progress.
                 if not progress_saved and art.bar_reached_total(width, height, rgb, face) \
