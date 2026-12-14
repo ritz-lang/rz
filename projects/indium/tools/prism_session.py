@@ -16,7 +16,8 @@ into it are dropped: no session owns the console yet, so the login that
 follows must be clean), a login that is that art with one field under the bar
 asking for harland's password, a wrong password that the field refuses, each
 of its keys timed from send-key to the screendump that shows it (`KEYLAG
-login`: all but the slowest under 250 ms on TCG, 100 ms on KVM, `--key-budget-ms` overrides), the
+login`: all but the slowest under 250 ms on TCG, 100 ms on KVM, `--key-budget-ms` overrides,
+less the time the host held QEMU off its CPUs meanwhile), the
 password harland, then the empty desktop on the wallpaper (desktop 1's dot
 lit, no tile, the clock's panel at the right end of the top margin: `DESKTOP`)
 and, once Alt+Enter asks for one, a terminal: the interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
@@ -44,8 +45,12 @@ below that the frame is the firmware's small default mode, which the loader
 did not raise. The terminal's caret is checked on the screendump too: the
 cursor is a solid ink block one cell past the prompt, so a screen without it
 fails rather than passing on text alone. Prints `FRAME <seconds>` when the
-splash is first seen, `RESOLUTION WxH` with it, `CARET (row, col)` when
-checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
+splash is first seen (`FRAME <seconds> on `prism: art loaded`` when only
+the screendump the serial reader takes on that line caught it: with the
+boot done, the splash is up just its 250 ms fade, which a loaded host's
+screendump loop can miss; a login up with the splash on no screendump
+fails at once, naming how long it showed), `RESOLUTION WxH` with it,
+`CARET (row, col)` when checked, `LOGOUT` and `RELOGIN` for the second login, and `PASS` when the
 terminal is back after it. Every boot ends with a `TIMELINE` line, its
 slowest phases and what its screendumps cost, and keeps every phase's
 seconds as timeline.txt among its frames; `prism_session.py boot-times LOG`
@@ -121,8 +126,10 @@ lookup, which proves the session's shell hands grab its resolver capability.
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import mmap
+import os
 import re
 import struct
 import subprocess
@@ -131,6 +138,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -190,12 +198,23 @@ FLICK_MIN_MOVES = FLICK_HZ * FLICK_S // 2
 FLICK_REPORT = re.compile(
     r"prism: pointer flick (\d+) moves, (\d+) frames, mean (\d+)us, slowest (\d+)us, "
     r"(\d+) over (\d+)us")
+# Before it the session lists each motion's read and each late placement
+# (`since+lag`), in microseconds from the flick's first motion.
+FLICK_READS = re.compile(r"prism: pointer flick reads((?: -?\d+)+)$")
+FLICK_LATE = re.compile(r"prism: pointer flick late((?: -?\d+\+\d+)+)$")
 # The session counts placements over its budget, one 60 Hz frame. A host
-# that deschedules the guest makes a few late, by any amount, whatever the
-# session does; a session that holds the arrow behind its work makes most of
-# them late. The flick passes with at most FLICK_OVER_ALLOWED of its 100
+# that deschedules QEMU makes placements late by any amount, whatever the
+# session does: the harness samples QEMU's threads' run-queue wait
+# (HostWait) and discounts it from the placement it fell in.
+# A session that holds the arrow behind its own work makes most placements
+# late with the host idle. The flick passes with at most FLICK_OVER_ALLOWED
+# of its 100 over the budget by the session's own time
 # (prism/docs/POINTER.md).
 FLICK_OVER_ALLOWED = 10
+# How often QEMU's threads' run-queue wait is sampled during the flick.
+HOST_SAMPLE_S = 0.001
+# QEMU's vCPU threads, by the name it gives them.
+VCPU_THREAD = re.compile(r"CPU \d+/(KVM|TCG|HVF|WHPX)")
 FLICK_TIMEOUT_S = 30.0
 LAUNCH_TERMINAL = "t e r m down up ret"
 ESCAPE = "esc"
@@ -251,6 +270,8 @@ SPLASH_KEY_CODES = {"s": 31, "p": 25, "o": 24, "i": 23, "l": 38}
 # raced that drain once the -O1 kernel shortened the loader's splash.
 SPLASH_MARKER = "prism: art loaded"
 LOGIN_MARKER = "prism: login up"
+# The screendump the reader takes on SPLASH_MARKER, among the boot's frames.
+SPLASH_MARKER_SHOT = "splash-marker.ppm"
 # One key event as the kernel's virtio-input driver logs it.
 KEY_EVENT = re.compile(r"\[virtio-input\] event type=1 code=(\d+) value=(\d+)")
 # How long the login must stay clean after it is first seen, so a leak that
@@ -669,23 +690,34 @@ def rect_rgb(width: int, rgb: bytes, rect: tuple[int, int, int, int]) -> bytes:
                     for row in range(y, y + h))
 
 
-def keylag_verdict(tag: str, lags_ms: list[float], budget_ms: float) -> tuple[bool, str]:
+def keylag_verdict(tag: str, lags_ms: list[float], budget_ms: float,
+                   held_ms: list[float] | None = None) -> tuple[bool, str]:
     """Whether every key but the slowest is within `budget_ms`, and the line
     saying so: the `KEYLAG <tag>` marker when it is, the failure (without
     `FAIL: `) when not. One key may miss, as one host scheduling spike does
     on a loaded TCG host; a guest whose key path is slow misses on more.
-    With a single key there is none to spare, and that key is judged."""
-    ranked = sorted(lags_ms, reverse=True)
+    With a single key there is none to spare, and that key is judged.
+    `held_ms` is, for each key, how long the host held QEMU or the harness
+    off its CPUs while the key was on its way (HostWait): that much of its
+    lag is not the guest's, and is taken off before it is judged."""
+    held = held_ms if held_ms is not None else [0.0] * len(lags_ms)
+    own = [lag - h for lag, h in zip(lags_ms, held)]
+    ranked = sorted(own, reverse=True)
     judged = ranked[1] if len(ranked) > 1 else ranked[0]
     shown = ", ".join(f"{ms:.0f}" for ms in lags_ms)
+    if held_ms is not None:
+        shown += f" ms; the host held QEMU {', '.join(f'{ms:.0f}' for ms in held)}"
+        shown += " ms of them"
+    else:
+        shown += " ms"
     if judged > budget_ms:
-        over = sum(1 for ms in lags_ms if ms > budget_ms)
+        over = sum(1 for ms in own if ms > budget_ms)
         return False, (f"{tag}: key-to-frame {judged:.0f} ms on {over} of "
                        f"{len(lags_ms)} keys over the {budget_ms:.0f} ms budget "
-                       f"(keys: {shown} ms)")
+                       f"(keys: {shown})")
     return True, (f"KEYLAG {tag}: key-to-frame {judged:.0f} ms on all but the "
                   f"slowest key (max {ranked[0]:.0f} ms), budget {budget_ms:.0f} ms "
-                  f"(keys: {shown} ms)")
+                  f"(keys: {shown})")
 
 
 def held_codepoints(src_text: str) -> list[int]:
@@ -1109,18 +1141,20 @@ def flick_targets(rects: list[tuple[int, int, int, int]], moves: int) -> list[tu
 
 
 def flick(qmp: fbcon_screen.Qmp, width: int, height: int,
-          rects: list[tuple[int, int, int, int]]) -> int:
+          rects: list[tuple[int, int, int, int]]) -> list[float]:
     """Flick the pointer between the first and last of `rects` at FLICK_HZ
     for FLICK_S, each move on its own deadline so a slow QMP reply does not
-    stretch the flick. The moves sent."""
+    stretch the flick. The host's monotonic second each move was sent."""
     targets = flick_targets(rects, FLICK_HZ * FLICK_S)
     start = time.monotonic()
+    sends: list[float] = []
     for i, (x, y) in enumerate(targets):
         wait = start + i / FLICK_HZ - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        sends.append(time.monotonic())
         pointer_to(qmp, width, height, x, y)
-    return len(targets)
+    return sends
 
 
 def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None:
@@ -1134,16 +1168,218 @@ def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None
     return None
 
 
-def flick_verdict(report: tuple[int, int, int, int, int, int]) -> str | None:
+class FlickDetail(NamedTuple):
+    """What the session listed of a flick: when each motion was read, and
+    each late placement as (when its wait began, how long it was), all in
+    microseconds from the flick's first motion."""
+    reads_us: list[int]
+    late: list[tuple[int, int]]
+
+
+def flick_detail(lines: list[str]) -> FlickDetail | None:
+    """The lists of the flick flick_report reads: the `reads` and `late`
+    lines between the summary before it and its own; None before it is on
+    the console."""
+    reads: list[int] = []
+    late: list[tuple[int, int]] = []
+    for line in lines:
+        if m := FLICK_READS.search(line):
+            reads += [int(v) for v in m.group(1).split()]
+        elif m := FLICK_LATE.search(line):
+            late += [tuple(int(v) for v in item.split("+")) for item in m.group(1).split()]
+        elif m := FLICK_REPORT.search(line):
+            if int(m.group(1)) >= FLICK_MIN_MOVES:
+                return FlickDetail(reads, late)
+            reads, late = [], []
+    return None
+
+
+def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
+    """The host's monotonic second of the flick's first motion read, from
+    when each move was sent and when the session read it: no read comes
+    before its send, so the promptest read bounds it, to within that read's
+    own delay. None with nothing to pair."""
+    pairs = list(zip(sends, reads_us))
+    return max(sent - read / 1e6 for sent, read in pairs) if pairs else None
+
+
+class HostWait:
+    """Samples of how long each of QEMU's threads has waited runnable for a
+    host CPU (/proc/PID/task/TID/schedstat, nanoseconds), by host monotonic
+    second."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._at: list[float] = []
+        self._waits: list[list[int]] = []
+
+    def add(self, at: float, waits_ns: list[int]) -> None:
+        with self._lock:
+            self._at.append(at)
+            self._waits.append(waits_ns)
+
+    def held(self, t0: float, t1: float) -> float:
+        """Seconds between host seconds `t0` and `t1` the host held QEMU off
+        its CPUs: in each interval between samples, the threads' waits
+        summed, at most the interval, and linear inside it. One held vCPU
+        stalls the others that wait on it, and the main loop holds QEMU's
+        big lock, so any one thread waiting is the guest held."""
+        with self._lock:
+            at, waits = self._at, self._waits
+            total = 0.0
+            first = max(bisect.bisect_right(at, t0), 1)
+            for k in range(first, len(at)):
+                lo, hi = at[k - 1], at[k]
+                if lo >= t1:
+                    break
+                span = hi - lo
+                if span <= 0:
+                    continue
+                waited = sum(b - a for a, b in zip(waits[k - 1], waits[k])) / 1e9
+                total += min(span, waited) * (min(hi, t1) - max(lo, t0)) / span
+            return total
+
+
+def qemu_threads(pid: int, proc: Path = Path("/proc")) -> list[Path]:
+    """The task directories of every thread of each QEMU in the process tree
+    under `pid` (QEMU itself, or a wrapper such as `timeout` that started
+    it): a process is QEMU when one of its threads is a vCPU's."""
+    children: dict[int, list[int]] = {}
+    for stat in proc.glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        children.setdefault(int(fields[1]), []).append(int(stat.parent.name))
+    found: list[Path] = []
+    todo = [pid]
+    while todo:
+        p = todo.pop()
+        todo += children.get(p, [])
+        tasks = sorted((proc / str(p) / "task").glob("*"), key=lambda t: int(t.name))
+        names = []
+        for task in tasks:
+            try:
+                names.append((task / "comm").read_text().strip())
+            except OSError:
+                names.append("")
+        if any(VCPU_THREAD.fullmatch(n) for n in names):
+            found += tasks
+    return sorted(found, key=lambda t: int(t.name))
+
+
+def thread_waits(fds: list[int], last: list[int]) -> list[int]:
+    """Each thread's run-queue wait in nanoseconds, the second field of the
+    schedstat open at `fds`; a thread that has exited keeps its `last`."""
+    waits = []
+    for fd, before in zip(fds, last):
+        try:
+            waits.append(int(os.pread(fd, 128, 0).split()[1]))
+        except (OSError, IndexError, ValueError):
+            waits.append(before)
+    return waits
+
+
+class QemuSampler:
+    """Samples QEMU's threads, and the task directories `also` names, into a
+    HostWait every HOST_SAMPLE_S while it runs; one that found no QEMU
+    samples only those."""
+
+    def __init__(self, pid: int, also: list[Path] = ()):
+        self.wait = HostWait()
+        self._fds = []
+        for task in qemu_threads(pid) + list(also):
+            with contextlib.suppress(OSError):
+                self._fds.append(os.open(task / "schedstat", os.O_RDONLY))
+        # How many threads it samples, kept past close.
+        self.threads = len(self._fds)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        waits = [0] * len(self._fds)
+        while self._fds and not self._stop.is_set():
+            waits = thread_waits(self._fds, waits)
+            self.wait.add(time.monotonic(), waits)
+            self._stop.wait(HOST_SAMPLE_S)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
+        for fd in self._fds:
+            os.close(fd)
+        self._fds = []
+
+
+def qemu_argv(qemu: list[str], qmp: str) -> list[str]:
+    """The QEMU command line the harness runs: the caller's, with the QMP
+    socket and, unless the caller named the machine, thread names, so
+    QemuSampler knows QEMU by its vCPU threads (`CPU 0/KVM`, ...)."""
+    named = [] if "-name" in qemu else ["-name", "prism,debug-threads=on"]
+    return qemu + ["-qmp", f"unix:{qmp},server=on,wait=off"] + named
+
+
+def flick_host_held(detail: FlickDetail, sends: list[float],
+                    wait: HostWait) -> list[tuple[int, int]]:
+    """Each late placement the session listed as (its lag, the part of it
+    the host held QEMU off its CPUs), in microseconds: the
+    placement's wait laid on the host's clock by flick_origin. Nothing is
+    held when the moves cannot be paired with the reads."""
+    origin = flick_origin(sends, detail.reads_us)
+    held: list[tuple[int, int]] = []
+    for since, lag in detail.late:
+        if origin is None:
+            held.append((lag, 0))
+            continue
+        start = origin + since / 1e6
+        held.append((lag, min(lag, round(wait.held(start, start + lag / 1e6) * 1e6))))
+    return held
+
+
+def flick_verdict(report: tuple[int, int, int, int, int, int],
+                  late_held: list[tuple[int, int]] = ()) -> str | None:
     """Why the flick's report fails, or None when the arrow moved and at most
-    FLICK_OVER_ALLOWED placements were over the session's budget."""
+    FLICK_OVER_ALLOWED placements were over the session's budget by the
+    session's own time. `late_held` is flick_host_held's: a placement the
+    budget covers once the host's hold is taken off was the host's."""
     moves, frames, mean, slowest, over, budget = report
     if frames < 1:
         return f"the arrow never moved in {moves} moves"
-    if over > FLICK_OVER_ALLOWED:
-        return (f"{over} of {frames} arrow placements were over the {budget}us budget, "
-                f"more than {FLICK_OVER_ALLOWED} (slowest {slowest}us, mean {mean}us)")
+    hosts = sum(1 for lag, held in late_held if lag - held <= budget)
+    own = over - hosts
+    if own > FLICK_OVER_ALLOWED:
+        also = f"; {hosts} more were late only by the host's hold on QEMU" if hosts else ""
+        return (f"{own} of {frames} arrow placements were over the {budget}us budget "
+                f"by the session's own time, more than {FLICK_OVER_ALLOWED} "
+                f"(slowest {slowest}us, mean {mean}us{also})")
     return None
+
+
+def flick_host_table(detail: FlickDetail, late_held: list[tuple[int, int]], budget: int) -> str:
+    """flick-host.txt: each late placement the session listed, its lag, the
+    host's hold inside it and what is left, the session's own, and whose
+    lateness the verdict counts it as."""
+    rows = ["since_us lag_us held_us own_us whose"]
+    for (since, _), (lag, held) in zip(detail.late, late_held):
+        whose = "host" if lag - held <= budget else "session"
+        rows.append(f"{since} {lag} {held} {lag - held} {whose}")
+    return "\n".join(rows) + "\n"
+
+
+def flick_host_line(sampler: QemuSampler, sends: list[float],
+                    late_held: list[tuple[int, int]], budget: int) -> str:
+    """The FLICK HOST line: the host's load, how long it held QEMU off its
+    CPUs over the flick, and how many late placements that explains."""
+    load = Path("/proc/loadavg").read_text().split()[:3] if Path("/proc/loadavg").exists() else ["?"]
+    if sampler.threads == 0 or not sends:
+        return f"FLICK HOST load {' '.join(load)}, no QEMU thread to sample: no placement discounted"
+    span = time.monotonic() - sends[0]
+    held_ms = sampler.wait.held(sends[0], sends[0] + span) * 1000
+    hosts = sum(1 for lag, held in late_held if lag - held <= budget)
+    return (f"FLICK HOST load {' '.join(load)}, the host held QEMU ({sampler.threads} threads) "
+            f"off its CPUs {held_ms:.0f} ms of {span:.1f} s; {hosts} of {len(late_held)} "
+            f"late placements were inside the budget without it")
 
 
 def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
@@ -2293,6 +2529,31 @@ def send_splash_keys(qmp: fbcon_screen.Qmp) -> None:
         raise ConnectionError(f"input-send-event {SPLASH_KEYS}: {reply['error']}")
 
 
+def splash_marker_action(qmp: fbcon_screen.Qmp, shot: Path) -> Callable[[], None]:
+    """What the reader does on SPLASH_MARKER: type the splash keys, then dump
+    the screen to `shot`. With the boot already done the session keeps its
+    splash up only its fade past the marker, which a loaded host's
+    screendump loop can miss; this dump is taken while it is up."""
+    def action() -> None:
+        send_splash_keys(qmp)
+        reply = qmp.call("screendump", filename=str(shot))
+        if "error" in reply:
+            raise ConnectionError(f"screendump on `{SPLASH_MARKER}`: {reply['error']}")
+    return action
+
+
+def splash_missed(lines: list[tuple[float, str]]) -> str | None:
+    """Why the splash can no longer be seen, once `lines` (SerialTail's
+    transcript) has the login up: the login replaced it. None before."""
+    art_at = next((at for at, text in lines if text.startswith(SPLASH_MARKER)), None)
+    login_at = next((at for at, text in lines if text.startswith(LOGIN_MARKER)), None)
+    if art_at is None or login_at is None:
+        return None
+    return (f"the splash was up {(login_at - art_at) * 1000:.0f} ms, from `{SPLASH_MARKER}` to "
+            f"`{LOGIN_MARKER}` as the host read them, and no screendump showed it, "
+            f"the one taken on `{SPLASH_MARKER}` included")
+
+
 def splash_key_verdict(lines: list[tuple[float, str]], keys: str, final: bool) -> str | None:
     """Why the splash keys failed, or None. `lines` is SerialTail's
     transcript. Nothing else is typed before the login, so the first key
@@ -2533,13 +2794,15 @@ class FieldProbe:
 
 def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
                tag: str, budget_ms: float, deadline: float,
-               serial_log: Path | None) -> str | None:
+               serial_log: Path | None, qemu_pid: int) -> str | None:
     """Type `keys` into the login field one key at a time, each timed from
     send-key to the first FieldProbe read whose field differs (so the time
     bounds the latency from above), then press Enter. Prints the `KEYLAG <tag>`
     line and returns None; returns why instead when a key misses the budget,
     never shows, or the field does not read one mask per key. `serial_log`
-    is COM1's file, where a virtio-gpu kernel names its guest frame."""
+    is COM1's file, where a virtio-gpu kernel names its guest frame. The
+    time the host held QEMU (`qemu_pid`), or this thread, off its CPUs
+    while a key was on its way is not the guest's (keylag_verdict)."""
     path = shots / "key.ppm"
     first = screendump(qmp, path)
     if first is None:
@@ -2548,40 +2811,46 @@ def type_timed(qmp: fbcon_screen.Qmp, shots: Path, art: Art, face, keys: str,
     if serial_log is not None and serial_log.exists():
         frame = guest_frame(serial_log.read_text(errors="replace"))
     probe = FieldProbe(qmp, path, art.stage(first[0], first[1], face).field, frame)
-    lags: list[float] = []
-    for n, key in enumerate(key_tokens(keys), start=1):
-        baseline = probe.read()
-        if baseline is None:
-            return f"{tag}: no read of the field before key {n}"
-        start = time.monotonic()
-        reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
-        if "error" in reply:
-            raise ConnectionError(f"send-key {key}: {reply['error']}")
-        give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
-        lag = None
-        while lag is None and time.monotonic() < give_up:
-            field = probe.read()
-            if field is not None and field != baseline:
-                lag = time.monotonic() - start
-        if lag is None:
-            return f"{tag}: key {n} ({key}) never reached the login field"
-        lags.append(lag * 1000)
-        masks = "*" * n
-        shown = ""
-        while shown != masks:
-            if time.monotonic() >= give_up:
-                return f"{tag}: the field reads {shown!r} after key {n}, not {masks!r}"
-            frame = screendump(qmp, path)
-            if frame is not None:
-                shown = art.field_line(frame[0], frame[1], frame[2], face)
-        # The key's release (send-key's hold time) lands before the next.
-        time.sleep(fbcon_screen.KEY_GAP_S)
-    ok, line = keylag_verdict(tag, lags, budget_ms)
-    if not ok:
-        return f"{line}, read from the {probe.how}"
-    print(f"{line}, read from the {probe.how}")
-    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
-    return None
+    host = QemuSampler(qemu_pid, also=[Path(f"/proc/self/task/{threading.get_native_id()}")])
+    try:
+        lags: list[float] = []
+        held: list[float] = []
+        for n, key in enumerate(key_tokens(keys), start=1):
+            baseline = probe.read()
+            if baseline is None:
+                return f"{tag}: no read of the field before key {n}"
+            start = time.monotonic()
+            reply = qmp.call("send-key", keys=[{"type": "qcode", "data": key}])
+            if "error" in reply:
+                raise ConnectionError(f"send-key {key}: {reply['error']}")
+            give_up = min(deadline, start + KEY_SHOW_TIMEOUT_S)
+            lag = None
+            while lag is None and time.monotonic() < give_up:
+                field = probe.read()
+                if field is not None and field != baseline:
+                    lag = time.monotonic() - start
+            if lag is None:
+                return f"{tag}: key {n} ({key}) never reached the login field"
+            lags.append(lag * 1000)
+            held.append(host.wait.held(start, start + lag) * 1000)
+            masks = "*" * n
+            shown = ""
+            while shown != masks:
+                if time.monotonic() >= give_up:
+                    return f"{tag}: the field reads {shown!r} after key {n}, not {masks!r}"
+                frame = screendump(qmp, path)
+                if frame is not None:
+                    shown = art.field_line(frame[0], frame[1], frame[2], face)
+            # The key's release (send-key's hold time) lands before the next.
+            time.sleep(fbcon_screen.KEY_GAP_S)
+        ok, line = keylag_verdict(tag, lags, budget_ms, held)
+        if not ok:
+            return f"{line}, read from the {probe.how}"
+        print(f"{line}, read from the {probe.how}")
+        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+        return None
+    finally:
+        host.close()
 
 
 def screen_lines(qmp: fbcon_screen.Qmp, path: Path, face) -> list[str] | None:
@@ -2758,7 +3027,7 @@ def watch(args: argparse.Namespace) -> int:
     art = Art()
     key_budget = key_budget_ms(args.qemu, args.key_budget_ms)
     serial_log = serial_file(args.qemu)
-    argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
+    argv = qemu_argv(args.qemu, args.qmp)
     start = time.monotonic()
     timeline = Timeline(start)
     last_rgb = b""
@@ -2766,6 +3035,10 @@ def watch(args: argparse.Namespace) -> int:
     # judged by the transcript; without one, from the loader's splash on the
     # screen, and judged by the login field alone.
     tail = SerialTail(serial_log) if serial_log is not None else None
+    # Where the reader dumps the screen on SPLASH_MARKER; once judged, a
+    # path with no file.
+    marker_shot = shots / SPLASH_MARKER_SHOT
+    marker_shot.unlink(missing_ok=True)
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -2812,6 +3085,9 @@ def watch(args: argparse.Namespace) -> int:
     vk_spin_sig = 0
     # The pointer trail check: only a machine with a tablet moves a pointer.
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
+    # The flick's moves and the host's hold on the vCPUs while it ran.
+    flick_sends: list[float] = []
+    host_wait: QemuSampler | None = None
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
@@ -2835,12 +3111,14 @@ def watch(args: argparse.Namespace) -> int:
             # The reader types them the moment it reads the marker: the
             # session keeps the splash up only SPLASH_FADE_MS after it, less
             # than a screendump of the splash can take under load.
-            tail.fire_on(SPLASH_MARKER, lambda: send_splash_keys(qmp))
+            tail.fire_on(SPLASH_MARKER, splash_marker_action(qmp, marker_shot))
         while time.monotonic() < deadline:
             timeline.enter(phase)
             if qemu.poll() is not None:
                 why = f"QEMU exited ({qemu.returncode})"
                 break
+            # Read before the screendump: a login up by then is on it.
+            login_was_up = tail is not None and phase == "splash" and tail.wait_for(LOGIN_MARKER, 0)
             shot = shots / "shot.ppm"
             shot.unlink(missing_ok=True)
             with timeline.dump():
@@ -2888,19 +3166,31 @@ def watch(args: argparse.Namespace) -> int:
                     send_splash_keys(qmp)
                     splash_keys_sent = True
                     print(f"SPLASH-KEYS typed at {time.monotonic() - start:.2f}, {note}")
+                splash_at = time.monotonic()
+                if not art.splash_frame(width, height, rgb, face) and splash_keys_sent \
+                        and marker_shot.exists():
+                    # The dump the reader took on the marker, judged once.
+                    width, height, rgb = fbcon_screen.read_ppm(marker_shot.read_bytes())
+                    face = faces["LARGE" if width > large_at else "SMALL"]
+                    note, shot, splash_at = sample_text(width, height, rgb), marker_shot, tail.fired()
+                    marker_shot = shots / "splash-marker-judged.ppm"
                 if art.splash_frame(width, height, rgb, face):
                     if not screen_is_large_enough(width, height):
                         why = (f"the Prism frame is {width}x{height}, under "
                                f"{MIN_WIDTH}x{MIN_HEIGHT}")
                         break
                     save(shots, "splash", shot, note)
-                    print(f"FRAME {time.monotonic() - start:.2f}")
+                    on_marker = f" on `{SPLASH_MARKER}`" if shot.name == SPLASH_MARKER_SHOT else ""
+                    print(f"FRAME {splash_at - start:.2f}{on_marker}")
                     print(f"SPLASH art with a translucent bar, {note}")
                     print(f"RESOLUTION {width}x{height}")
                     if tail is None and not splash_keys_sent:
                         send_splash_keys(qmp)
                         splash_keys_sent = True
                     phase = "login"
+                elif login_was_up and splash_keys_sent and not marker_shot.exists():
+                    why = splash_missed(tail.lines()) or "the login replaced the splash unseen"
+                    break
             elif phase == "login":
                 # The bar at the boot's total, kept as a screenshot of the progress.
                 if not progress_saved and art.bar_reached_total(width, height, rgb, face) \
@@ -2981,7 +3271,7 @@ def watch(args: argparse.Namespace) -> int:
                         phase, after_desktop = "desktop", "panda-terminal"
                         time.sleep(0.1)
                         continue
-                    late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline, serial_log)
+                    late = type_timed(qmp, shots, art, face, WRONG, "login", key_budget, deadline, serial_log, qemu.pid)
                     if late is not None:
                         why = late
                         break
@@ -3484,8 +3774,9 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
                     if has_tablet:
-                        sent = flick(qmp, width, height, rects)
-                        print(f"FLICK sent {sent} moves between the top and bottom rows "
+                        host_wait = QemuSampler(qemu.pid)
+                        flick_sends = flick(qmp, width, height, rects)
+                        print(f"FLICK sent {len(flick_sends)} moves between the top and bottom rows "
                               f"at {FLICK_HZ} Hz")
                         phase_at = time.monotonic()
                         phase = "flick-settled"
@@ -3505,11 +3796,20 @@ def watch(args: argparse.Namespace) -> int:
                 focused = tiles_problem(width, height, rgb, "rows", rects, 2) is None
                 if focused and (tail is None or report is not None):
                     save(shots, "flick", shot, text)
+                    if host_wait is not None:
+                        host_wait.close()
                     if report is not None:
                         moves, frames, mean, slowest, over, budget = report
                         print(f"FLICK {moves} moves, {frames} arrow frames, mean {mean}us, "
                               f"slowest {slowest}us, {over} over {budget}us")
-                        problem = flick_verdict(report)
+                        detail = flick_detail([line for _, line in tail.lines()])
+                        late_held = ([] if detail is None
+                                     else flick_host_held(detail, flick_sends, host_wait.wait))
+                        print(flick_host_line(host_wait, flick_sends, late_held, budget))
+                        if detail is not None:
+                            (shots / "flick-host.txt").write_text(
+                                flick_host_table(detail, late_held, budget))
+                        problem = flick_verdict(report, late_held)
                         if problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"
                             break
@@ -3518,6 +3818,8 @@ def watch(args: argparse.Namespace) -> int:
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
                     phase = "chord-ten-kept"
                 elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
+                    if host_wait is not None:
+                        host_wait.close()
                     save(shots, "flick-unsettled", shot, text)
                     why = ("after the flick the focus was not on the pane under the pointer"
                            if not focused else "the session never reported the flick")
@@ -4383,7 +4685,7 @@ def watch(args: argparse.Namespace) -> int:
                         why = "the login did not stay clean after the logout"
                         break
                     if time.monotonic() >= login_settle_at:
-                        late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline, serial_log)
+                        late = type_timed(qmp, shots, art, face, WRONG, "relogin", key_budget, deadline, serial_log, qemu.pid)
                         if late is not None:
                             why = late
                             break
@@ -4425,6 +4727,8 @@ def watch(args: argparse.Namespace) -> int:
             qemu.kill()
         if tail is not None:
             tail.close()
+        if host_wait is not None:
+            host_wait.close()
         print(timeline.report(shots))
 
     if rc != 0:

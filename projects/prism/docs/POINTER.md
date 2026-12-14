@@ -13,10 +13,12 @@ placements over it.
 
 A guest's clock also runs while its host has it descheduled, so on a busy
 host a placement can be late, by any amount, for a reason no code in the
-guest can change; one late placement cannot be told from a stall of the
-session's own. A session that holds the arrow behind its work makes most
-placements late. The boot test therefore passes a 100-move flick with at
-most 10 placements over the budget (`FLICK_OVER_ALLOWED` in
+guest can change. The guest cannot tell that from a stall of its own, but
+the host can: the boot test takes off each late placement the time the host
+held QEMU off its CPUs ("Host preemption" below). A session that holds the
+arrow behind its work makes most placements late with the host idle. The
+boot test passes a 100-move flick with at most 10 placements over the budget
+by the session's own time (`FLICK_OVER_ALLOWED` in
 `indium/tools/prism_session.py`), and logs the slowest. The session before
 this design fails it on both accelerators: 35 and 100 placements over.
 
@@ -63,6 +65,15 @@ often the slower the guest. A run of motion with no
 prism: pointer flick 100 moves, 100 frames, mean 2381us, slowest 13117us, 0 over 16667us
 ```
 
+Before that line the session lists, in microseconds from the flick's first
+motion, when it read each motion and each placement over the budget, as
+`since+lag` (up to 256 of each, 16 to a line):
+
+```text
+prism: pointer flick reads 0 49987 100012 150004
+prism: pointer flick late 101876+31022
+```
+
 The `serial` stage of `indium/tools/test_prism_boot.sh` makes the flick.
 With desktop 1 showing three rows, `prism_session.py` throws the tablet
 between the centres of the top and bottom rows at 20 Hz for 5 s (100
@@ -74,6 +85,73 @@ the pointer.
 SKIP_BUILD=1 ACCEL=kvm PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
 SKIP_BUILD=1 ACCEL=tcg PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
 ```
+
+## Host preemption
+
+A boot gate shares its host with other gates and task rooms. A single
+placement 160 ms late, the guest's vCPU descheduled for that long, looks
+exactly like a session stall from inside the guest. The host can tell them
+apart. `prism_session.py` does this for every flick:
+
+1. **It measures the hold.** From the first move until the report it reads
+   `/proc/PID/task/TID/schedstat` of every QEMU thread each millisecond
+   (`QemuSampler`; QEMU runs with `-name ...,debug-threads=on`, so its vCPU
+   threads are named `CPU n/KVM` and QEMU is found by them). The second
+   field is the time the thread waited, runnable, for a host CPU. The hold
+   in an interval is the threads' waits summed, at most the interval
+   (`HostWait.held`): any thread waiting holds the guest. One held vCPU
+   stalls the others, which wait on it through Harland's cross-CPU mailbox,
+   and a held main loop keeps QEMU's big lock from every vCPU. Charging
+   only the busiest vCPU's own wait excused 9 to 16 of 61 to 83 late
+   placements at 96 burners; the sum, 28 to 35 of 63 to 74.
+2. **It lays the guest's times on the host's clock.** It keeps the host
+   second it sent each move. No motion is read before it is sent, so the
+   promptest of the session's `reads` fixes where the flick's first motion
+   is on the host's clock (`flick_origin`), to within that read's own
+   delay, well under a millisecond.
+3. **It discounts.** Each listed late placement is a span of the host's
+   clock; a placement whose lag less the hold inside that span is within
+   the budget was the host's (`flick_host_held`, `flick_verdict`). A late
+   placement the session did not list counts as the session's.
+
+The flick then prints `FLICK HOST`: the host's load, how long it held
+QEMU over the flick, and how many late placements that explains. Without
+schedstat, or with no QEMU found, nothing is discounted and the check is
+the old one.
+
+A whole-frame repaint on the arrow's path costs guest CPU time, not
+run-queue wait, so the discount does not hide it.
+
+The login's key-to-frame check (`KEYLAG login` and `relogin`,
+`keylag_verdict`) takes off the same hold, over each key's span from
+send-key to the read that shows it, with the harness's own thread sampled
+beside QEMU's: that span is already on the host's clock.
+
+Measured on skronk (an AWS c8i.12xlarge: 48 threads, KVM nested in the
+instance's own hypervisor; ritz1 debug image), three boots side by side in
+the room's cgroup. The steady load is `sha256sum /dev/zero` burners; the
+bursty one, standing in for neighbours' parallel builds, is Python workers
+each busy 30 ms then idle 30 ms. "Mean" is the mean placement:
+
+| Load | Flick | Runs | Mean | Over 16.7 ms | The host's | The session's | Verdict |
+|---|---|---|---|---|---|---|---|
+| none | this design | 1 | 0.4 ms | 0 | | 0 | pass |
+| 96 bursty workers | this design | 9 | 6.2 to 10.1 ms | 2 to 12 | 2 to 10 | 0 to 3 | pass, 9 of 9 (one run, 12 over, failed before) |
+| 32 burners | this design | 3 | 10.6 to 12.6 ms | 18, 14, 15 | 12, 11, 12 | 6, 3, 3 | pass, 3 of 3 (each failed before) |
+| 32 burners or 128 bursty workers | this design | 9 | 22 to 39 ms | 44 to 57 | 28 to 41 | 5 to 23 | fail, 8 of 9 |
+| none | a whole-frame repaint before each placement | 1 | 69 ms | 100 | 0 | 100 | fail |
+| 96 bursty workers | a whole-frame repaint before each placement | 3 | 111 to 114 ms | 61, 64, 55 | 0 | 61, 64, 55 | fail, 3 of 3 |
+
+The gate's failure that prompted this (15 over, mean 10.2 ms, slowest
+161 ms) is the second and third rows: QEMU held about 3 s of the 5.4 s
+flick, the arrow on time once that is taken off. The login's keys at 96
+workers took 11 to 45 ms, the host's hold 6 to 40 ms of each. In the fourth
+row, with QEMU held about 70% of the flick, a third of each late
+placement's lag is neither the session's work as it runs on an idle host
+nor a wait for the CPU: the guest catching up after each preemption, a vCPU
+spinning on a lock its preempted sibling holds (running, not waiting),
+cache contention. The host cannot tell that from the session's own work,
+so as on saturated toffee below, the check is not meant to pass there.
 
 ## Measurements
 

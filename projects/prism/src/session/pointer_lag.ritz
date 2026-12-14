@@ -12,8 +12,16 @@
 # before it, and the session's work between the poll and the park counts.
 # The kernel's scanout flush comes after the placement and is not counted.
 # Times are microseconds on any one clock the caller picks.
+#
+# A report also lists when each motion was read and each late placement,
+# from the flick's first motion, so a boot test on the host can line them up
+# with the moves it sent and discount the time its host held the guest off
+# the CPU (prism/docs/POINTER.md).
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
 
 # The quiet that ends a flick.
 pub const FLICK_QUIET_US: i64 = 300000
@@ -21,11 +29,21 @@ pub const FLICK_QUIET_US: i64 = 300000
 pub const POINTER_BUDGET_US: i64 = 16667
 # Longer than a park that input already waiting ends takes to return.
 pub const PARK_SLOP_US: i64 = 1000
+# The most motion reads and late placements one report lists; past it they
+# are counted, not listed.
+pub const FLICK_LISTED_MAX: i64 = 256
+# The most listed values on one line of the report.
+pub const FLICK_LINE_ITEMS: i64 = 16
 
 # How a park on the input queue ended.
 pub enum ParkEnd
     Input       # a key or pointer record arrived
     RanOut      # the wait ran out with the queue empty
+
+# A placement later than the budget.
+pub struct LatePlacement
+    since_us: i64           # when its wait began, from the flick's first motion
+    lag_us: i64             # how long it waited
 
 # One flick, summed up once it has ended.
 pub struct FlickReport
@@ -35,23 +53,63 @@ pub struct FlickReport
     slowest_us: i64         # the longest any motion waited to be shown
     over: i64               # placements later than the budget
     budget_us: i64
+    reads_us: Vec<i64>      # each motion's read, from the first; the first FLICK_LISTED_MAX
+    late: Vec<LatePlacement>    # the first FLICK_LISTED_MAX placements over the budget
 
 # The flick under way: what it has counted, and what is waiting to be shown.
 pub struct PointerLag
     budget_us: i64
     timed_from: i64             # what a motion read next is timed from
     waiting: Option<i64>        # what the oldest unshown motion is timed from
+    first_motion: Option<i64>   # when the flick's first motion was read
     last_motion: Option<i64>    # when the flick's latest motion was read
     moves: i64
     frames: i64
     total_us: i64
     slowest_us: i64
     over: i64
+    reads_us: Vec<i64>
+    late: Vec<LatePlacement>
 
 impl FlickReport
     # The mean wait of a placement, 0 with none.
     pub fn mean_us(self: @FlickReport) -> i64
         if self.frames == 0 then 0 else self.total_us / self.frames
+
+    # The report as the transcript carries it: `prism: pointer flick reads`
+    # lines, then `prism: pointer flick late` lines (`since+lag` each), then
+    # the one summary line, each ending in a newline. A list that is empty
+    # writes no line.
+    pub fn write_lines(self: @FlickReport, out: @&String)
+        let reads: i64 = self.reads_us.len()
+        for i in 0..reads
+            if i % FLICK_LINE_ITEMS == 0
+                start_list_line(out, i, "reads")
+            let read: i64 = self.reads_us.get(i)
+            format_into(out, " {read}")
+        end_list_line(out, reads)
+        let late: i64 = self.late.len()
+        for i in 0..late
+            if i % FLICK_LINE_ITEMS == 0
+                start_list_line(out, i, "late")
+            let p: LatePlacement = self.late.get(i)
+            format_into(out, " {p.since_us}+{p.lag_us}")
+        end_list_line(out, late)
+        let mean: i64 = self.mean_us()
+        format_into(out, "prism: pointer flick {self.moves} moves, {self.frames} frames, ")
+        format_into(out, "mean {mean}us, slowest {self.slowest_us}us, ")
+        format_into(out, "{self.over} over {self.budget_us}us\n")
+
+# Ends the list line before item `index`, if any, and starts the next.
+fn start_list_line(out: @&String, index: i64, what: StrView)
+    if index > 0
+        format_into(out, "\n")
+    format_into(out, "prism: pointer flick {what}")
+
+# Ends a list of `count` items' last line, if it wrote one.
+fn end_list_line(out: @&String, count: i64)
+    if count > 0
+        format_into(out, "\n")
 
 impl PointerLag
     # A watch with no flick under way, judging placements by `budget_us`.
@@ -60,13 +118,20 @@ impl PointerLag
             budget_us: budget_us,
             timed_from: 0,
             waiting: None,
+            first_motion: None,
             last_motion: None,
             moves: 0,
             frames: 0,
             total_us: 0,
             slowest_us: 0,
             over: 0,
+            reads_us: vec_new<i64>(),
+            late: vec_new<LatePlacement>(),
         }
+
+    # `at` from the flick's first motion; `at` itself before there is one.
+    fn from_first(self: @PointerLag, at: i64) -> i64
+        at - self.first_motion.unwrap_or(at)
 
     # The input queue was empty at `now`: what is read later arrived after it.
     pub fn drained(self: @&PointerLag, now: i64)
@@ -84,6 +149,9 @@ impl PointerLag
     # A pointer motion was read at `now`.
     pub fn moved(self: @&PointerLag, now: i64)
         self.moves += 1
+        self.first_motion = Some(self.first_motion.unwrap_or(now))
+        if self.reads_us.len() < FLICK_LISTED_MAX
+            let _ = self.reads_us.push(self.from_first(now))
         self.last_motion = Some(now)
         if self.waiting.is_none()
             self.waiting = Some(self.timed_from)
@@ -103,6 +171,9 @@ impl PointerLag
             self.slowest_us = lag
         if lag > self.budget_us
             self.over += 1
+            if self.late.len() < FLICK_LISTED_MAX
+                let began: i64 = self.from_first(since)
+                let _ = self.late.push(LatePlacement { since_us: began, lag_us: lag })
 
     # The report of the flick that ended by `now`, a quiet FLICK_QUIET_US
     # after its last motion with every motion shown; the watch starts over.
@@ -120,7 +191,10 @@ impl PointerLag
             slowest_us: self.slowest_us,
             over: self.over,
             budget_us: self.budget_us,
+            reads_us: self.reads_us.take(),
+            late: self.late.take(),
         }
+        self.first_motion = None
         self.last_motion = None
         self.moves = 0
         self.frames = 0

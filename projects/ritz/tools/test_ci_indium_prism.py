@@ -947,6 +947,42 @@ def test_splash_verdict_judges_every_key_by_the_serial_transcript():
 
 
 @pytest.mark.unit
+def test_splash_marker_types_the_keys_then_dumps_the_splash(tmp_path):
+    """The session keeps its splash up only SPLASH_FADE_MS past `art loaded`
+    when the boot is already done, less than a loaded host's screendump loop
+    can take: the reader that types the keys on the marker also dumps the
+    screen, at once and after the keys, so the splash is judged on a frame
+    taken while it was up and the keys still beat the login's drain."""
+    ps = _prism_session()
+    calls: list[tuple[str, dict]] = []
+
+    class Qmp:
+        def call(self, cmd: str, **args) -> dict:
+            calls.append((cmd, args))
+            return {"return": {}}
+
+    shot = tmp_path / "splash-marker.ppm"
+    ps.splash_marker_action(Qmp(), shot)()
+    assert calls == [
+        ("input-send-event", {"events": ps.splash_burst(ps.SPLASH_KEYS)}),
+        ("screendump", {"filename": str(shot)}),
+    ]
+
+
+@pytest.mark.unit
+def test_splash_missed_names_how_briefly_the_splash_was_up():
+    """A splash no screendump caught, the one on the marker included, fails
+    as soon as the login is up, naming how long the splash showed, instead
+    of waiting out the boot's timeout in the splash phase."""
+    ps = _prism_session()
+    lines = [(9.0, "prism: art loaded in 180ms"), (9.1, "prism: boot step 7 of 7"),
+             (9.3, "prism: login up, pid 5")]
+    why = ps.splash_missed(lines)
+    assert why is not None and "300 ms" in why and "no screendump" in why, why
+    assert ps.splash_missed(lines[:2]) is None, "the splash may still be up"
+
+
+@pytest.mark.unit
 def test_serial_tail_stamps_lines_ignores_a_stale_log_and_fires_on_its_marker(tmp_path):
     """The tail starts on a log the previous boot left: the driver removes
     it first, so an old `art loaded` cannot fire the keys early.
@@ -1701,6 +1737,15 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     # Too few keys to spare one: each key is judged.
     ok, line = ps.keylag_verdict("relogin", [260.0], 250.0)
     assert not ok and line.startswith("relogin: key-to-frame 260 ms on 1 of 1 keys over"), line
+    # The time the host held QEMU, or the harness, off the CPU while a key
+    # was on its way is not the guest's (skronk under 24 CPU burners).
+    lags, held = [438.0, 307.0, 1352.0, 395.0], [400.0, 290.0, 1300.0, 350.0]
+    ok, line = ps.keylag_verdict("login", lags, 100.0, held)
+    assert ok and line.startswith("KEYLAG login: key-to-frame 45 ms on all but the slowest key"), line
+    assert "the host held QEMU 400, 290, 1300, 350 ms of them" in line, line
+    # A hold that leaves the key over the budget is the guest's.
+    ok, line = ps.keylag_verdict("login", lags, 100.0, [0.0, 0.0, 1300.0, 0.0])
+    assert not ok and "on 3 of 4 keys over the 100 ms budget" in line, line
 
     # The field's pixels, row after row: a change outside it is not a key.
     w = 4
@@ -1711,7 +1756,7 @@ def test_v1_login_times_each_key_of_both_wrong_passwords():
     source = (INDIUM / "tools" / "prism_session.py").read_text()
     for tag in ("login", "relogin"):
         call = (f'type_timed(qmp, shots, art, face, WRONG, "{tag}", key_budget, deadline, '
-                f'serial_log)')
+                f'serial_log, qemu.pid)')
         assert source.count(call) == 1, tag
         # Each login's keys are timed after the same settle:
         # the relogin's first key right after the logout is not the login's.

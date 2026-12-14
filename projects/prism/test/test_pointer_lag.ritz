@@ -1,8 +1,14 @@
 # test_pointer_lag.ritz - how long the arrow trails the pointer in a flick.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
 
-import session.pointer_lag { FLICK_QUIET_US, FlickReport, PARK_SLOP_US, ParkEnd, PointerLag }
+import session.pointer_lag {
+    FLICK_LINE_ITEMS, FLICK_LISTED_MAX, FLICK_QUIET_US, FlickReport, LatePlacement, PARK_SLOP_US,
+    ParkEnd, PointerLag,
+}
 
 const BUDGET: i64 = 16000
 
@@ -13,9 +19,7 @@ fn report_at(lag: @&PointerLag, now: i64) -> FlickReport
         Some(r) => r
         None =>
             assert false, "the flick has ended"
-            FlickReport {
-                moves: 0, frames: 0, total_us: 0, slowest_us: 0, over: 0, budget_us: 0,
-            }
+            empty_report(0, 0)
 
 [[test]]
 fn test_pointer_lag_times_from_the_poll_before_the_motion() -> i32
@@ -132,10 +136,134 @@ fn test_pointer_lag_keeps_the_last_poll_for_a_park_waiting_input_ended_at_once()
     assert r.slowest_us == 6100, "the motion may have been waiting since the poll at 100"
     0
 
+# A report of `moves` motions and no placement, listing nothing.
+fn empty_report(moves: i64, budget_us: i64) -> FlickReport
+    FlickReport {
+        moves: moves, frames: 0, total_us: 0, slowest_us: 0, over: 0, budget_us: budget_us,
+        reads_us: vec_new<i64>(), late: vec_new<LatePlacement>(),
+    }
+
 [[test]]
 fn test_flick_report_mean_is_zero_with_no_placement() -> i32
-    let r: FlickReport = FlickReport {
-        moves: 3, frames: 0, total_us: 0, slowest_us: 0, over: 0, budget_us: BUDGET,
-    }
+    let r: FlickReport = empty_report(3, BUDGET)
     assert r.mean_us() == 0, "no placement, no mean"
+    0
+
+[[test]]
+fn test_pointer_lag_lists_each_motion_read_from_the_first() -> i32
+    var lag: PointerLag = PointerLag.new(BUDGET)
+    lag.drained(0)
+    lag.moved(1000)
+    lag.moved(1500)
+    lag.shown(2000)
+    lag.drained(2100)
+    lag.moved(5000)
+    lag.shown(5100)
+    let r: FlickReport = report_at(@&lag, 5100 + FLICK_QUIET_US)
+    assert r.reads_us.len() == 3, "every motion read is listed"
+    assert r.reads_us.get(0) == 0, "the first motion is the origin"
+    assert r.reads_us.get(1) == 500, "the second was read 500us after it"
+    assert r.reads_us.get(2) == 4000, "the third 4000us after it"
+    0
+
+[[test]]
+fn test_pointer_lag_lists_only_the_late_placements_from_the_first_motion() -> i32
+    var lag: PointerLag = PointerLag.new(BUDGET)
+    lag.drained(0)
+    lag.moved(10)
+    lag.shown(BUDGET + 1)
+    lag.drained(BUDGET + 2)
+    lag.moved(BUDGET + 3)
+    lag.shown(BUDGET + 4)
+    let r: FlickReport = report_at(@&lag, BUDGET + 4 + FLICK_QUIET_US)
+    assert r.late.len() == 1, "only the late placement is listed"
+    let late: LatePlacement = r.late.get(0)
+    assert late.since_us == -10, "its wait began at the empty poll, 10us before the motion"
+    assert late.lag_us == BUDGET + 1, "and lasted to the arrow"
+    0
+
+[[test]]
+fn test_pointer_lag_lists_at_most_flick_listed_max_and_counts_the_rest() -> i32
+    var lag: PointerLag = PointerLag.new(BUDGET)
+    let placements: i64 = FLICK_LISTED_MAX + 5
+    var now: i64 = 0
+    for _ in 0..placements
+        lag.drained(now)
+        lag.moved(now + 1)
+        now = now + BUDGET + 10
+        lag.shown(now)
+    let r: FlickReport = report_at(@&lag, now + FLICK_QUIET_US)
+    assert r.moves == placements, "every motion is counted"
+    assert r.over == placements, "every placement is counted late"
+    assert r.reads_us.len() == FLICK_LISTED_MAX, "the reads listed stop at the cap"
+    assert r.late.len() == FLICK_LISTED_MAX, "the late placements listed stop at the cap"
+    0
+
+[[test]]
+fn test_pointer_lag_starts_its_lists_over_after_a_settle() -> i32
+    var lag: PointerLag = PointerLag.new(BUDGET)
+    lag.drained(0)
+    lag.moved(10)
+    lag.shown(BUDGET + 20)
+    let _first: FlickReport = report_at(@&lag, BUDGET + 20 + FLICK_QUIET_US)
+    let start: i64 = BUDGET + 20 + FLICK_QUIET_US * 2
+    lag.drained(start)
+    lag.moved(start + 7000)
+    lag.shown(start + 7100)
+    let r: FlickReport = report_at(@&lag, start + 7100 + FLICK_QUIET_US)
+    assert r.reads_us.len() == 1, "only the second flick's motion"
+    assert r.reads_us.get(0) == 0, "timed from the second flick's first motion"
+    assert r.late.len() == 0, "the first flick's late placement is gone"
+    0
+
+# The lines `report` writes to the transcript.
+fn report_text(report: @FlickReport) -> String
+    var text: String = string_new()
+    report.write_lines(@&text)
+    text
+
+[[test]]
+fn test_flick_report_writes_its_lists_before_the_summary() -> i32
+    var r: FlickReport = empty_report(2, BUDGET)
+    r.frames = 2
+    r.total_us = 20010
+    r.slowest_us = 20000
+    r.over = 1
+    r.reads_us.push(0)
+    r.reads_us.push(50000)
+    r.late.push(LatePlacement { since_us: -10, lag_us: 20000 })
+    let text: String = report_text(@r)
+    var want: String = string_new()
+    want.push_str("prism: pointer flick reads 0 50000\n")
+    want.push_str("prism: pointer flick late -10+20000\n")
+    want.push_str("prism: pointer flick 2 moves, 2 frames, mean 10005us, slowest 20000us, ")
+    want.push_str("1 over 16000us\n")
+    assert text.as_view().eq(want.as_view()), "the reads, the late placement, then the summary"
+    0
+
+[[test]]
+fn test_flick_report_writes_no_late_line_with_none_late() -> i32
+    var r: FlickReport = empty_report(1, BUDGET)
+    r.frames = 1
+    r.total_us = 5
+    r.slowest_us = 5
+    r.reads_us.push(0)
+    let text: String = report_text(@r)
+    var want: String = string_new()
+    want.push_str("prism: pointer flick reads 0\n")
+    want.push_str("prism: pointer flick 1 moves, 1 frames, mean 5us, slowest 5us, 0 over 16000us\n")
+    assert text.as_view().eq(want.as_view()), "the reads and the summary alone"
+    0
+
+[[test]]
+fn test_flick_report_splits_a_long_list_over_lines() -> i32
+    var r: FlickReport = empty_report(FLICK_LINE_ITEMS + 1, BUDGET)
+    for i in 0..FLICK_LINE_ITEMS + 1
+        r.reads_us.push(i)
+    let text: String = report_text(@r)
+    var lines: i64 = 0
+    for b in text.as_view()
+        if b == '\n'
+            lines += 1
+    assert lines == 3, "two lines of reads and the summary"
     0
