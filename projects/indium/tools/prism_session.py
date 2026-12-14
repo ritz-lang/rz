@@ -198,16 +198,16 @@ FLICK_REPORT = re.compile(
 FLICK_READS = re.compile(r"prism: pointer flick reads((?: -?\d+)+)$")
 FLICK_LATE = re.compile(r"prism: pointer flick late((?: -?\d+\+\d+)+)$")
 # The session counts placements over its budget, one 60 Hz frame. A host
-# that deschedules the guest's vCPU makes placements late by any amount,
-# whatever the session does: the harness samples each vCPU thread's
-# run-queue wait (VcpuWait) and discounts it from the placement it fell in.
+# that deschedules QEMU makes placements late by any amount, whatever the
+# session does: the harness samples QEMU's threads' run-queue wait
+# (HostWait) and discounts it from the placement it fell in.
 # A session that holds the arrow behind its own work makes most placements
 # late with the host idle. The flick passes with at most FLICK_OVER_ALLOWED
 # of its 100 over the budget by the session's own time
 # (prism/docs/POINTER.md).
 FLICK_OVER_ALLOWED = 10
-# How often the vCPU threads' run-queue wait is sampled during the flick.
-VCPU_SAMPLE_S = 0.001
+# How often QEMU's threads' run-queue wait is sampled during the flick.
+HOST_SAMPLE_S = 0.001
 # QEMU's vCPU threads, by the name it gives them.
 VCPU_THREAD = re.compile(r"CPU \d+/(KVM|TCG|HVF|WHPX)")
 FLICK_TIMEOUT_S = 30.0
@@ -1183,51 +1183,47 @@ def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
     return max(sent - read / 1e6 for sent, read in pairs) if pairs else None
 
 
-class VcpuWait:
-    """Samples of each vCPU thread's time on a host CPU and time runnable
-    but waiting for one (/proc/PID/task/TID/schedstat, nanoseconds), by host
-    monotonic second."""
+class HostWait:
+    """Samples of how long each of QEMU's threads has waited runnable for a
+    host CPU (/proc/PID/task/TID/schedstat, nanoseconds), by host monotonic
+    second."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._at: list[float] = []
-        self._runs: list[list[int]] = []
         self._waits: list[list[int]] = []
 
-    def add(self, at: float, runs_ns: list[int], waits_ns: list[int]) -> None:
+    def add(self, at: float, waits_ns: list[int]) -> None:
         with self._lock:
             self._at.append(at)
-            self._runs.append(runs_ns)
             self._waits.append(waits_ns)
 
-    def _at_second(self, series: list[list[int]], t: float) -> list[float]:
-        """`series` at host second `t`, linear between samples, held at its
-        ends."""
-        i = bisect.bisect_left(self._at, t)
-        if i == 0:
-            return [float(v) for v in series[0]]
-        if i == len(self._at):
-            return [float(v) for v in series[-1]]
-        t0, t1 = self._at[i - 1], self._at[i]
-        f = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
-        return [a + (b - a) * f for a, b in zip(series[i - 1], series[i])]
-
     def held(self, t0: float, t1: float) -> float:
-        """Seconds the busiest vCPU between host seconds `t0` and `t1` (the
-        one on a CPU or waiting for one the longest: the guest's busy vCPU,
-        not a halted one) waited runnable for a host CPU."""
+        """Seconds between host seconds `t0` and `t1` the host held QEMU off
+        its CPUs: in each interval between samples, the threads' waits
+        summed, at most the interval, and linear inside it. One held vCPU
+        stalls the others that wait on it, and the main loop holds QEMU's
+        big lock, so any one thread waiting is the guest held."""
         with self._lock:
-            if not self._at:
-                return 0.0
-            runs = [b - a for a, b in zip(self._at_second(self._runs, t0), self._at_second(self._runs, t1))]
-            waits = [b - a for a, b in zip(self._at_second(self._waits, t0), self._at_second(self._waits, t1))]
-        busiest = max(range(len(runs)), key=lambda i: runs[i] + waits[i])
-        return waits[busiest] / 1e9
+            at, waits = self._at, self._waits
+            total = 0.0
+            first = max(bisect.bisect_right(at, t0), 1)
+            for k in range(first, len(at)):
+                lo, hi = at[k - 1], at[k]
+                if lo >= t1:
+                    break
+                span = hi - lo
+                if span <= 0:
+                    continue
+                waited = sum(b - a for a, b in zip(waits[k - 1], waits[k])) / 1e9
+                total += min(span, waited) * (min(hi, t1) - max(lo, t0)) / span
+            return total
 
 
-def vcpu_threads(pid: int, proc: Path = Path("/proc")) -> list[Path]:
-    """The task directories of QEMU's vCPU threads in the process tree under
-    `pid` (QEMU itself, or a wrapper such as `timeout` that started it)."""
+def qemu_threads(pid: int, proc: Path = Path("/proc")) -> list[Path]:
+    """The task directories of every thread of each QEMU in the process tree
+    under `pid` (QEMU itself, or a wrapper such as `timeout` that started
+    it): a process is QEMU when one of its threads is a vCPU's."""
     children: dict[int, list[int]] = {}
     for stat in proc.glob("[0-9]*/stat"):
         try:
@@ -1240,26 +1236,29 @@ def vcpu_threads(pid: int, proc: Path = Path("/proc")) -> list[Path]:
     while todo:
         p = todo.pop()
         todo += children.get(p, [])
-        for comm in (proc / str(p) / "task").glob("*/comm"):
+        tasks = sorted((proc / str(p) / "task").glob("*"), key=lambda t: int(t.name))
+        names = []
+        for task in tasks:
             try:
-                if VCPU_THREAD.fullmatch(comm.read_text().strip()):
-                    found.append(comm.parent)
+                names.append((task / "comm").read_text().strip())
             except OSError:
-                continue
+                names.append("")
+        if any(VCPU_THREAD.fullmatch(n) for n in names):
+            found += tasks
     return sorted(found, key=lambda t: int(t.name))
 
 
-class VcpuSampler:
-    """Samples QEMU's vCPU threads into a VcpuWait every VCPU_SAMPLE_S
-    while it runs; one with no vCPU thread to read samples nothing."""
+class QemuSampler:
+    """Samples QEMU's threads into a HostWait every HOST_SAMPLE_S while it
+    runs; one that found no QEMU samples nothing."""
 
     def __init__(self, pid: int):
-        self.wait = VcpuWait()
+        self.wait = HostWait()
         self._fds = []
-        for task in vcpu_threads(pid):
+        for task in qemu_threads(pid):
             with contextlib.suppress(OSError):
                 self._fds.append(os.open(task / "schedstat", os.O_RDONLY))
-        # How many vCPU threads it samples, kept past close.
+        # How many threads it samples, kept past close.
         self.threads = len(self._fds)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -1268,11 +1267,11 @@ class VcpuSampler:
     def _run(self) -> None:
         while self._fds and not self._stop.is_set():
             try:
-                stats = [os.pread(fd, 128, 0).split() for fd in self._fds]
-            except OSError:
+                waits = [int(os.pread(fd, 128, 0).split()[1]) for fd in self._fds]
+            except (OSError, IndexError, ValueError):
                 return
-            self.wait.add(time.monotonic(), [int(s[0]) for s in stats], [int(s[1]) for s in stats])
-            self._stop.wait(VCPU_SAMPLE_S)
+            self.wait.add(time.monotonic(), waits)
+            self._stop.wait(HOST_SAMPLE_S)
 
     def close(self) -> None:
         self._stop.set()
@@ -1285,15 +1284,15 @@ class VcpuSampler:
 def qemu_argv(qemu: list[str], qmp: str) -> list[str]:
     """The QEMU command line the harness runs: the caller's, with the QMP
     socket and, unless the caller named the machine, thread names, so
-    VcpuSampler finds the vCPU threads (`CPU 0/KVM`, ...)."""
+    QemuSampler knows QEMU by its vCPU threads (`CPU 0/KVM`, ...)."""
     named = [] if "-name" in qemu else ["-name", "prism,debug-threads=on"]
     return qemu + ["-qmp", f"unix:{qmp},server=on,wait=off"] + named
 
 
 def flick_host_held(detail: FlickDetail, sends: list[float],
-                    wait: VcpuWait) -> list[tuple[int, int]]:
+                    wait: HostWait) -> list[tuple[int, int]]:
     """Each late placement the session listed as (its lag, the part of it
-    the host held the busy vCPU off the CPU), in microseconds: the
+    the host held QEMU off its CPUs), in microseconds: the
     placement's wait laid on the host's clock by flick_origin. Nothing is
     held when the moves cannot be paired with the reads."""
     origin = flick_origin(sends, detail.reads_us)
@@ -1319,25 +1318,25 @@ def flick_verdict(report: tuple[int, int, int, int, int, int],
     hosts = sum(1 for lag, held in late_held if lag - held <= budget)
     own = over - hosts
     if own > FLICK_OVER_ALLOWED:
-        also = f"; {hosts} more were late only by the host's hold on the vCPU" if hosts else ""
+        also = f"; {hosts} more were late only by the host's hold on QEMU" if hosts else ""
         return (f"{own} of {frames} arrow placements were over the {budget}us budget "
                 f"by the session's own time, more than {FLICK_OVER_ALLOWED} "
                 f"(slowest {slowest}us, mean {mean}us{also})")
     return None
 
 
-def flick_host_line(vcpus: VcpuSampler, sends: list[float],
+def flick_host_line(sampler: QemuSampler, sends: list[float],
                     late_held: list[tuple[int, int]], budget: int) -> str:
-    """The FLICK HOST line: the host's load, how long its busiest vCPU waited
-    for a CPU over the flick, and how many late placements that explains."""
+    """The FLICK HOST line: the host's load, how long it held QEMU off its
+    CPUs over the flick, and how many late placements that explains."""
     load = Path("/proc/loadavg").read_text().split()[:3] if Path("/proc/loadavg").exists() else ["?"]
-    if vcpus.threads == 0 or not sends:
-        return f"FLICK HOST load {' '.join(load)}, no vCPU thread to sample: no placement discounted"
+    if sampler.threads == 0 or not sends:
+        return f"FLICK HOST load {' '.join(load)}, no QEMU thread to sample: no placement discounted"
     span = time.monotonic() - sends[0]
-    held_ms = vcpus.wait.held(sends[0], sends[0] + span) * 1000
+    held_ms = sampler.wait.held(sends[0], sends[0] + span) * 1000
     hosts = sum(1 for lag, held in late_held if lag - held <= budget)
-    return (f"FLICK HOST load {' '.join(load)}, the busiest of {vcpus.threads} vCPUs waited "
-            f"{held_ms:.0f} ms for a host CPU in {span:.1f} s; {hosts} of {len(late_held)} "
+    return (f"FLICK HOST load {' '.join(load)}, the host held QEMU ({sampler.threads} threads) "
+            f"off its CPUs {held_ms:.0f} ms of {span:.1f} s; {hosts} of {len(late_held)} "
             f"late placements were inside the budget without it")
 
 
@@ -3037,7 +3036,7 @@ def watch(args: argparse.Namespace) -> int:
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
     # The flick's moves and the host's hold on the vCPUs while it ran.
     flick_sends: list[float] = []
-    vcpus: VcpuSampler | None = None
+    vcpus: QemuSampler | None = None
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
@@ -3723,7 +3722,7 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
                     if has_tablet:
-                        vcpus = VcpuSampler(qemu.pid)
+                        vcpus = QemuSampler(qemu.pid)
                         flick_sends = flick(qmp, width, height, rects)
                         print(f"FLICK sent {len(flick_sends)} moves between the top and bottom rows "
                               f"at {FLICK_HZ} Hz")
@@ -3756,7 +3755,7 @@ def watch(args: argparse.Namespace) -> int:
                                      else flick_host_held(detail, flick_sends, vcpus.wait))
                         print(flick_host_line(vcpus, flick_sends, late_held, budget))
                         import pickle  # DEBUG-6423
-                        Path(f"/tmp/t6423/flick-debug-{os.getpid()}.pkl").write_bytes(pickle.dumps((flick_sends, detail, vcpus.wait._at, vcpus.wait._runs, vcpus.wait._waits)))
+                        Path(f"/tmp/t6423/flick-debug-{os.getpid()}.pkl").write_bytes(pickle.dumps((flick_sends, detail, vcpus.wait._at, vcpus.wait._waits, vcpus.wait._waits)))
                         problem = flick_verdict(report, late_held)
                         if problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"

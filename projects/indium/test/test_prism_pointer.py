@@ -108,19 +108,23 @@ def test_flick_origin_is_the_host_second_of_the_promptest_read():
     assert prism_session.flick_origin([], []) is None
 
 
-def test_vcpu_wait_charges_the_busiest_vcpu_its_wait_between_two_seconds():
-    wait = prism_session.VcpuWait()
+def test_host_wait_is_the_time_any_qemu_thread_waited_for_a_cpu():
+    """A vCPU the host holds off the CPU stalls the others that wait on it
+    (a cross-CPU mailbox, QEMU's big lock in its main loop), so the hold is
+    the time any of QEMU's threads was runnable and not running: their waits
+    summed, but never more than the time that passed."""
+    wait = prism_session.HostWait()
     assert wait.held(0.0, 1.0) == 0.0, "no samples, nothing held"
     ms = 1_000_000
-    wait.add(0.0, runs_ns=[0, 0], waits_ns=[0, 0])
-    # vCPU 0 ran 600 ms and waited 300; vCPU 1, mostly halted, waited 50.
-    wait.add(1.0, runs_ns=[600 * ms, 10 * ms], waits_ns=[300 * ms, 50 * ms])
-    assert abs(wait.held(0.0, 1.0) - 0.3) < 1e-9
-    assert abs(wait.held(0.25, 0.75) - 0.15) < 1e-9, "linear between samples"
-    assert abs(wait.held(-5.0, 9.0) - 0.3) < 1e-9, "nothing is known outside the samples"
+    wait.add(0.00, waits_ns=[0, 0])
+    wait.add(0.01, waits_ns=[4 * ms, 3 * ms])
+    wait.add(0.02, waits_ns=[12 * ms, 9 * ms])
+    assert abs(wait.held(0.0, 0.02) - 0.017) < 1e-9, "7 ms, then 14 capped at the 10 that passed"
+    assert abs(wait.held(0.005, 0.015) - 0.0085) < 1e-9, "linear inside each interval"
+    assert abs(wait.held(-5.0, 9.0) - 0.017) < 1e-9, "nothing is known outside the samples"
 
 
-def test_vcpu_threads_are_qemus_cpu_threads_in_its_process_tree(tmp_path):
+def test_qemu_threads_are_every_thread_of_the_qemu_under_the_harness(tmp_path):
     def proc(pid: int, ppid: int, threads: dict[int, str]) -> None:
         (tmp_path / str(pid)).mkdir()
         (tmp_path / str(pid) / "stat").write_text(f"{pid} (x y) S {ppid} 1 1 0")
@@ -131,22 +135,20 @@ def test_vcpu_threads_are_qemus_cpu_threads_in_its_process_tree(tmp_path):
     proc(100, 1, {100: "timeout"})
     proc(101, 100, {101: "qemu-system-x86", 102: "CPU 0/KVM", 103: "CPU 1/KVM", 104: "IO mon_iothread"})
     proc(200, 1, {201: "CPU 0/KVM"})   # another room's QEMU
-    found = prism_session.vcpu_threads(100, proc=tmp_path)
-    assert found == [tmp_path / "101" / "task" / "102", tmp_path / "101" / "task" / "103"]
-    assert prism_session.vcpu_threads(999, proc=tmp_path) == []
+    found = prism_session.qemu_threads(100, proc=tmp_path)
+    assert found == [tmp_path / "101" / "task" / str(t) for t in (101, 102, 103, 104)]
+    assert prism_session.qemu_threads(999, proc=tmp_path) == []
     assert prism_session.VCPU_THREAD.fullmatch("CPU 3/TCG")
 
 
-def _held_wait(stalls: list[tuple[float, float]]) -> "prism_session.VcpuWait":
-    """One vCPU, busy throughout from host second 0 to 10, runnable but
-    held off the CPU during each (start, end) of `stalls`."""
-    wait = prism_session.VcpuWait()
-    ns = 1_000_000_000
-    held = 0.0
-    points = sorted({0.0, 10.0, *(t for s in stalls for t in s)})
-    for t in points:
+def _held_wait(stalls: list[tuple[float, float]]) -> "prism_session.HostWait":
+    """One QEMU thread, held off the CPU during each (start, end) of
+    `stalls`, sampled every millisecond from host second 0 to 10."""
+    wait = prism_session.HostWait()
+    for k in range(10001):
+        t = k / 1000
         held = sum(min(max(t - a, 0.0), b - a) for a, b in stalls)
-        wait.add(t, runs_ns=[int((t - held) * ns)], waits_ns=[int(held * ns)])
+        wait.add(t, waits_ns=[int(held * 1_000_000_000)])
     return wait
 
 
@@ -185,7 +187,7 @@ def test_flick_verdict_discounts_only_the_lateness_the_host_held_the_vcpu():
     assert prism_session.flick_verdict((100, 97, 10170, 160920, 15, budget)) is not None
 
 
-def test_qemu_argv_names_the_vcpu_threads_the_sampler_reads():
+def test_qemu_argv_names_the_vcpu_threads_the_sampler_finds_qemu_by():
     argv = prism_session.qemu_argv(["qemu-system-x86_64", "-m", "2G"], "/run/q.sock")
     assert argv[:3] == ["qemu-system-x86_64", "-m", "2G"]
     assert argv[argv.index("-qmp") + 1] == "unix:/run/q.sock,server=on,wait=off"
@@ -194,7 +196,7 @@ def test_qemu_argv_names_the_vcpu_threads_the_sampler_reads():
     assert named.count("-name") == 1, "a machine the caller named keeps its name"
 
 
-def test_vcpu_sampler_of_a_process_with_no_vcpu_thread_samples_nothing():
-    sampler = prism_session.VcpuSampler(os.getpid())
+def test_qemu_sampler_of_a_process_with_no_vcpu_thread_samples_nothing():
+    sampler = prism_session.QemuSampler(os.getpid())
     sampler.close()
     assert sampler.threads == 0 and sampler.wait.held(0.0, 1e9) == 0.0
