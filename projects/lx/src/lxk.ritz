@@ -236,7 +236,6 @@ var g_handed: bool
 var g_pfds: [128]u8
 var g_hostfds: [128]u8
 var g_poll_map: [16]i64
-var g_ring: [224]u8
 var g_tty: [1024]u8
 var g_tty_head: i64
 var g_tty_len: i64
@@ -768,21 +767,14 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
                 Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
                 None => EFAULT
 
-fn ring_pull()
-    var i: i64 = 0
-    while i < RING_BYTES
-        g_ring[i] = load_byte(RING_GPA + (i as u64))
-        i += 1
-
-fn ring_push()
-    var i: i64 = 0
-    while i < RING_BYTES
-        put_byte(RING_GPA + (i as u64), g_ring[i])
-        i += 1
+# The ring in guest memory, shared with the host. It is used in place: the
+# host completes slots while another vCPU runs, so a private copy written
+# back would undo them, and ring_submit publishes a slot's state last.
+fn ring_mem() -> Span<u8>
+    span_at(RING_GPA, RING_BYTES)
 
 fn ring_is_pending() -> bool
-    ring_pull()
-    ring_pending(@g_ring, RING_COUNT)
+    ring_pending(ring_mem(), RING_COUNT)
 
 # One host fd. None when the host poll fails, so the caller posts the read
 # instead of blocking this vCPU inside the hypercall.
@@ -801,11 +793,8 @@ fn poll_host(host: i64, wait_ms: i64) -> Option<bool>
     Some((g_poll[6] & POLLIN_BIT) != 0)
 
 fn post_read(host: i64, gpa: u64, n: u64) -> bool
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
-        Some(_) =>
-            ring_push()
-            true
+    match ring_submit(ring_mem(), RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
+        Some(_) => true
         None => false
 
 fn park_for_read()
@@ -3300,10 +3289,8 @@ fn post_tty_wait()
     if g_tty_posted
         return
     let limit: u64 = if anyone_sleeping() then SLICE_MS as u64 else WAIT_FOREVER
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
+    match ring_submit(ring_mem(), RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
         Some(_) =>
-            ring_push()
             g_tty_posted = true
         None => pass                    # the ring is full: the next idle pass posts it
 
@@ -5107,10 +5094,9 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64) -> 
     total
 
 fn apply_ring()
-    ring_pull()
     var took: bool = true
     while took
-        match ring_take_done(@g_ring, RING_COUNT)
+        match ring_take_done(ring_mem(), RING_COUNT)
             None => took = false
             Some(slot) =>
                 if slot.task == TTY_RING_TASK
@@ -5131,7 +5117,6 @@ fn apply_ring()
                             g_tasks[task].retry = false
                             g_tasks[task].kind = RunKind.Ready
                         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-    ring_push()
 
 fn publish_resume()
     let entry: u64 = lxk_vcpu_entry as u64
@@ -5290,10 +5275,8 @@ fn stage_call(head: StageHead) -> i64
         return ESRCH
     if not stage_store(stage_of(g_cur), head)
         return EFAULT
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_NET, head.sock as u64, stage_gpa(g_cur), STAGE_BYTES as u64, g_cur as u64)
+    match ring_submit(ring_mem(), RING_COUNT, OP_NET, head.sock as u64, stage_gpa(g_cur), STAGE_BYTES as u64, g_cur as u64)
         Some(_) =>
-            ring_push()
             g_tasks[g_cur].stage = StageState.Posted
         None => pass
     g_yield = true
@@ -5309,10 +5292,8 @@ fn net_answered(task: i64)
 fn post_closes()
     for id in 0..SOCK_CAP
         if g_socks.close_unposted(id)
-            ring_pull()
-            match ring_submit(@g_ring, RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
+            match ring_submit(ring_mem(), RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
                 Some(_) =>
-                    ring_push()
                     g_socks.close_posted(id)
                 None => return          # the ring is full: the next socket() or finished close posts it
 
