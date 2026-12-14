@@ -64,6 +64,28 @@ RUN set -eu; \
 # PATH, so bare `clang`, `ld.lld`, `lld-link` and `llvm-ar` are LLVM 21.
 ENV PATH=/usr/lib/llvm-${LLVM_MAJOR}/bin:$PATH
 
+# git, for the packages whose tests run it beside their own code (deckard).
+# Built from a pinned release rather than Debian's: the tests compare
+# deckard's output with git's, and trixie's 2.47 writes different messages
+# and templates than the git CI's test-all runs. No perl, python or gettext;
+# collect_git.sh takes the binaries and libraries the tests need.
+FROM ${BASE} AS git
+ARG DEBIAN_FRONTEND=noninteractive
+ARG GIT_VERSION=2.53.0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        gcc make libc6-dev libcurl4-openssl-dev zlib1g-dev xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:5818bd7d80b061bbbdfec8a433d609dc8818a05991f731ffc4a561e2ca18c653 \
+    https://www.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz /tmp/git.tar.xz
+COPY projects/builder/collect_toolchain.sh projects/builder/collect_git.sh /tmp/collect/
+RUN mkdir /tmp/git \
+ && tar -C /tmp/git --strip-components=1 -xf /tmp/git.tar.xz \
+ && make -C /tmp/git -j"$(nproc)" prefix=/usr \
+        NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 NO_GETTEXT=1 NO_EXPAT=1 \
+        INSTALL_SYMLINKS=1 SKIP_DASHED_BUILT_INS=1 strip install >/dev/null \
+ && bash /tmp/collect/collect_git.sh /gittool
+
 FROM toolchain AS bootstrap
 ARG LLVM_MAJOR
 ARG SEED=auto
@@ -129,11 +151,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 # libvulkan1: test.sh's `rz build --all` links vulkan-samples with -lvulkan, and the
 # base image has no loader. The link resolves `libvulkan.so`, which only the
 # 37 MB -dev package ships; the runtime's `.so.1` plus this symlink is 0.6 MB.
+# openssl and ca-certificates: deckard's https test mints a throwaway CA and
+# leaf with the CLI, and refuses that CA against the system trust store,
+# which must exist to be checked against. libssl and libcrypto are the ones
+# Python already loads.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3-minimal libpython3.13-stdlib libvulkan1 \
+ && apt-get install -y --no-install-recommends python3-minimal libpython3.13-stdlib libvulkan1 openssl ca-certificates \
  && ln -s libvulkan.so.1 /usr/lib/x86_64-linux-gnu/libvulkan.so \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log
 COPY --from=bootstrap /toolchain/ /
+COPY --from=git /gittool/ /
 COPY --from=bootstrap /stage/ /rz/
 COPY --from=bootstrap /pytest/ /usr/lib/python3/dist-packages/
 # The single-package entrypoint (AGAST #4823). It is not part of /rz: a

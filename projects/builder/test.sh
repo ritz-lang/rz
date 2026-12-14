@@ -64,7 +64,7 @@ done
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 commit="$(git -C "$ROOT" rev-parse --verify "$rev^{commit}")"
 LLVM_MAJOR=21   # CI's CLANG_VERSION (.github/workflows/main.yml)
-BUDGET_MIB=400  # unpacked; README.md, "Size"
+BUDGET_MIB=430  # unpacked; README.md, "Size"
 
 fails=0
 ok()  { echo "ok   - $1"; }
@@ -153,13 +153,46 @@ label() { docker image inspect "$tag" --format "{{ index .Config.Labels \"$1\" }
 
 case_name="native tools"
 # Every tool the survey found a build calling (README.md, "Native tools").
-for t in clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump python3; do
+for t in clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump python3 git; do
     if out="$(run "$t" --version 2>&1)"; then ok "$t runs: $(head -1 <<<"$out")"; else bad "$t --version: $out"; fi
 done
+# deckard's https test mints its certificates with the openssl CLI and
+# checks them against the system trust store.
+if out="$(run openssl version 2>&1)"; then ok "openssl runs: $out"; else bad "openssl version: $out"; fi
+if run test -s /etc/ssl/certs/ca-certificates.crt; then ok "the system CA bundle is present"
+else bad "no /etc/ssl/certs/ca-certificates.crt"; fi
 # rllvm's and razm's test.sh run `python3 -m pytest` (AGAST #4847).
 if out="$(run python3 -m pytest --version 2>&1)"; then ok "pytest runs: $(head -1 <<<"$out")"; else bad "python3 -m pytest --version: $out"; fi
 major="$(run clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)"
 [[ "$major" == "$LLVM_MAJOR" ]] && ok "clang is LLVM $LLVM_MAJOR" || bad "clang is LLVM '$major', want $LLVM_MAJOR"
+
+case_name="git"
+# deckard's tests run real git beside deckard: init, commit,
+# a local clone (git-upload-pack) and a push (git-receive-pack), with no
+# stderr from init, so a missing template directory would show; git over
+# http (git-remote-http reaches curl: the refused port is curl's message,
+# not a missing helper's); and http_backend_server.py's git-http-backend
+# from `git --exec-path`.
+git_probe='set -e
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/tmp
+command -v git >/dev/null || { echo "no git on PATH"; exit 1; }
+git init -q -b main /tmp/g 2>/tmp/init.err
+test ! -s /tmp/init.err || { cat /tmp/init.err; exit 1; }
+cd /tmp/g && echo hi > a && git add a
+git -c user.name=t -c user.email=t@t commit -qm one
+git clone -q --bare /tmp/g /tmp/b.git
+git clone -q /tmp/b.git /tmp/c && cd /tmp/c && echo two >> a
+git -c user.name=t -c user.email=t@t commit -qam two && git push -q origin main
+test "$(git -C /tmp/b.git rev-parse main)" = "$(git rev-parse HEAD)"
+test -x "$(git --exec-path)/git-http-backend"
+http=$(git ls-remote http://127.0.0.1:9/r.git 2>&1 || true)
+case $http in *"Failed to connect"*) ;; *) echo "git over http: $http"; exit 1 ;; esac
+echo ok'
+if out="$(run sh -c "$git_probe" 2>&1)" && [[ $out == ok ]]; then
+    ok "git inits, clones and pushes locally, and git-http-backend is on its exec path"
+else
+    bad "git probe: $out"
+fi
 
 case_name="ritz1 runs"
 # ritz1 has no --version: its usage line shows the loader and libc

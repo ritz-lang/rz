@@ -17,7 +17,7 @@ import shutil
 import sys
 from pathlib import Path
 
-_OK = re.compile(r"Σ ✓ (\d+) of (\d+) files passed \((\d+) tests\)")
+_OK = re.compile(r"Σ ✓ (\d+) of (\d+) files passed \((\d+) tests(?:, \d+ skipped)?\)")
 _BAD = re.compile(
     r"Σ ✗ (\d+) of (\d+) files FAILED: (.*) \| (\d+) file\(s\) passed, (\d+) tests passed"
 )

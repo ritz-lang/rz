@@ -483,6 +483,21 @@ with `pip --target`, and the runtime copies them into
 | `ld`, `readelf`, `objcopy` (binutils) | `build_testrun` | `rz test`'s ritzunit runner: `ld -r`, symbol listing, `--keep-global-symbols` |
 | `bash` | `build_testrun` | a package's `test.sh` |
 | `nm`, `objdump` (binutils), pytest | rllvm's `test.sh` (pytest) | its oracle checks: symbol tables and disassembly (AGAST #4847) |
+| `git`, `git-http-backend`, `git-remote-http` | deckard's tests | real git beside deckard: init, commit, clone, fetch and push over a path and over HTTP, and `git http-backend` behind `test/http_backend_server.py` (AGAST #6361) |
+| `openssl`, `/etc/ssl/certs` (`ca-certificates`) | deckard's tests | the https test's throwaway CA and leaf, refused against the system trust store |
+
+git is not Debian's package. Its tests compare deckard's output with git's,
+so the git must be the one CI's test-all runs (ubuntu-26.04: 2.53), and
+trixie's 2.47 words its reports and lays out `git init`'s templates
+differently. The Dockerfile's `git` stage builds the release pinned by
+`GIT_VERSION` and its sha256 from kernel.org, without perl, python or
+gettext, and `collect_git.sh` copies `/usr/bin/git` and its symlinks (the
+dashed builtins a local clone or push spawns, such as `git-upload-pack`),
+`git-http-backend`, `git-remote-http` (curl, over OpenSSL: the image's
+Python already loads libssl), their `ldd` closure and
+`/usr/share/git-core/templates`. The perl and shell commands, the daemon
+and `scalar` do not ship. Moving the pin means a new checksum, and
+deckard's suite run against it.
 
 `make` is not called by `rz build` or `rz test`; it only builds ritz1, in the
 bootstrap stage. `opt`/`llvm-as` run only under `RITZ_VERIFY_IR`, a gate
@@ -506,15 +521,15 @@ a reference implementation. The image carries:
 |---|---|---|
 | CPython | `/usr/bin/python3` (`python3-minimal` + `libpython3.13-stdlib`) | `RITZ_REF_CPYTHON` |
 | `sh` (used by the harness's own tests) | `/bin/sh` | — |
+| git | `/usr/bin/git` (`collect_git.sh`, above) | `RITZ_REF_GIT` |
 
-It does **not** carry `git`, `node` or `ssh-keygen`: they are large and no
+It does **not** carry `node` or `ssh-keygen`: they are large and no
 build needs them. Their differential tests resolve the reference through
 `ritzunit/difftest.ritz`'s explicit table, find nothing, and report SKIPPED
 with the reason (`./rz test` prints the count), never a pass. To run them on
 a host that has the program, set the variable to its path:
 
 ```bash
-RITZ_REF_GIT=/usr/bin/git ./rz test deckard
 RITZ_REF_NODE=/usr/bin/node ./rz test z8
 RITZ_REF_SSH_KEYGEN=/usr/bin/ssh-keygen ./rz test <package>
 ```
@@ -600,7 +615,7 @@ glibc 2.41, about 78 MB unpacked.
    `collect_toolchain.sh` writes `/toolchain`: the tools from the table and
    their `ldd` closure, without libc6's own files.
 
-Only `/stage` and `/toolchain` reach the image. The compiler-building
+Only `/stage`, `/toolchain` and the `git` stage's `/gittool` reach the image. The compiler-building
 toolchain (llvmlite, make, the clang-21 package's ~460 MB of dependencies:
 libc6-dev, libstdc++-dev, gcc's sanitizer runtimes) stays in the throwaway
 stages.
@@ -622,9 +637,11 @@ plus this directory:
 | Vulkan loader (`libvulkan1`, symlinked as `libvulkan.so`) | 0.6 MB |
 | Native tools + `ldd` closure | 243 MB, of which libLLVM 140 MB, libclang-cpp 61 MB, libz3 28 MB (libLLVM needs it), clang/lld/llvm-ar 6 MB, binutils ~4 MB |
 | `/rz`: rz, Python modules, Ritz sources, ritz1 (2.5 MB) | 9.6 MB |
+| git (`collect_git.sh`), the `openssl` CLI and `ca-certificates`, added later | ~20 MB: git, `git-http-backend` and `git-remote-http` 8.5 MB, curl's closure ~10 MB, openssl and the CA bundle ~2 MB |
 
-**Budget: 400 MiB unpacked**, about 13% above the measurement. `test.sh`
-fails above it. The budget is on the unpacked size measured inside the image
+**Budget: 430 MiB unpacked**. The image had grown to 396 MiB by the time
+git joined it (AGAST #6361) and is about 416 MiB with it, so 430 leaves
+about 3%. `test.sh` prints the measurement and fails above the budget. The budget is on the unpacked size measured inside the image
 because `docker image inspect`'s `.Size` is the compressed size under the
 containerd image store and the unpacked size under overlay2, so it means
 different things on different hosts.

@@ -49,6 +49,7 @@ LOCAL_MODULES = {
     "package_link",  # projects/ritz/package_link.py, the link swap
     "cache",  # projects/ritz/cache.py, the closure store
     "build_pipeline",  # projects/ritz/build_pipeline.py
+    "build_testrun",  # projects/ritz/build_testrun.py, the Σ line
     "build_cli",  # projects/ritz/build_cli.py, the argparse surface
     "producers",  # projects/ritz/producers.py, rllvm/razm routing
     "cas",  # projects/ritz/cas.py, the artifact store (cas._TARGET pins)
