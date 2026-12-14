@@ -217,6 +217,26 @@ class MoveTypes:
     def has_own_drop(self, ty: rast.Type) -> bool:
         return isinstance(ty, rast.NamedType) and ty.name in self.drop_types
 
+    # The field of a monomorphised Vec / Span that points at its elements,
+    # as Emitter._buffer_field_path reads it.
+    _MONO_ELEMENT_FIELD = {'Vec': 'data', 'Span': 'ptr'}
+
+    def element_of(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
+        """What `[]` reads from `ty`: _element_of's answer, and for a
+        monomorphised `Vec$T` / `Span$T` (no type arguments left) the T its
+        element pointer points at. None for anything else."""
+        found = _element_of(ty)
+        if found is not None or not isinstance(ty, rast.NamedType) or ty.args:
+            return found
+        base, mangled, _ = ty.name.partition('$')
+        field = self._MONO_ELEMENT_FIELD.get(base) if mangled else None
+        if field is None or ty.name not in self.structs:
+            return None
+        for name, field_ty in self.struct_fields(ty):
+            if name == field and isinstance(field_ty, rast.PtrType):
+                return field_ty.inner
+        return None
+
     def resolve(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
         """`ty` with type aliases followed."""
         seen: Set[str] = set()

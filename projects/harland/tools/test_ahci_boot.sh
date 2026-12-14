@@ -3,7 +3,7 @@
 #
 # The ESP is a USB disk (qemu-xhci). The payload disks are ide-hd on ich9-ahci:
 #   ide.0  harland-root, the initramfs qcow2 (block device 0)
-#   ide.1  harland-data, 4 MiB raw, sector N is a known pattern (block device 1)
+#   ide.1  harland-data, 64 MiB raw, sector N is a known pattern (block device 1)
 # AHCI_EMPTY=1 attaches no ide-hd. The empty controller must log "0 disks"
 # and no per-port line. That mode keeps the initramfs on the ESP and does
 # not build user packages.
@@ -13,10 +13,10 @@
 # name the serial and the sector count, the FNV-1a of LBAs 1-200 on
 # harland-data matches the pattern (a 200-sector read, split across the
 # 128-sector bounce window), init's Tier-1 suite passes, /var/boots is 1
-# and a second boot of the same disks reports 2, and the sectors around
-# goliath's image still hold the pattern. A later save can leave an older
-# image past the two live ones; the pattern must resume and hold through
-# sector 15, which a 4 KiB DMA of a 512-byte write would wipe. The ESP sets
+# and a second boot of the same disks reports 2, and harland-data then holds
+# a Goliath 2 pool that goliath2 checks clean and lists /boots in, while the
+# label gap (sectors 0-127) still holds the pattern and every 4 KiB block
+# the pool wrote changed whole (tools/pattern_disk.sh). The ESP sets
 # \harland\storage-format: the patterned disk is not blank, and without it
 # kfs would leave it alone.
 #
@@ -45,16 +45,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
-DATA_SECTORS=8192
 EMPTY="${AHCI_EMPTY:-0}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+. "$SCRIPT_DIR/pattern_disk.sh"
+DATA_SECTORS=$PATTERN_SECTORS
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ "$EMPTY" != "1" ]; then
     command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+    pattern_need_goliath2
 fi
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
@@ -119,21 +121,10 @@ else
         exit 1
     fi
     ROOT_SECTORS=$((root_bytes / 512))
-    # Sector N is "LBA" + N as u32 LE + "!", 64 times. Prints the FNV-1a of LBAs 1-200.
-    want_fnv=$(python3 - "$WORK/data.img" "$DATA_SECTORS" <<'EOF'
-import struct, sys
-path, sectors = sys.argv[1], int(sys.argv[2])
-def sector(n):
-    return (b"LBA" + struct.pack("<I", n) + b"!") * 64
-with open(path, "wb") as f:
-    for n in range(sectors):
-        f.write(sector(n))
-h = 0x811C9DC5
-for b in b"".join(sector(n) for n in range(1, 201)):
-    h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
-print(h)
-EOF
-    ) || { echo "FAIL: could not write the data disk"; exit 1; }
+    want_fnv=$(pattern_disk_write "$WORK/data.img" 1) || {
+        echo "FAIL: could not write the data disk"
+        exit 1
+    }
 fi
 
 vars=()
@@ -370,66 +361,7 @@ else
     rc=1
 fi
 
-layout=$(python3 - "$WORK/data.img" <<'EOF2'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-covered = set()
-for idx in (0, 1):
-    sb = data[idx * 512:(idx + 1) * 512]
-    if len(sb) < 512 or sb[:8] != b"GOLIATHB":
-        continue
-    version, sector = struct.unpack_from("<II", sb, 8)
-    lba, length = struct.unpack_from("<QQ", sb, 24)
-    if version not in (2, 3) or sector != 512 or lba < 2 or length == 0:
-        print("header %d names a bad image (lba %d, len %d)" % (idx, lba, length)); sys.exit()
-    if data[lba * 512:lba * 512 + 8] != b"GOLIATHS":
-        print("header %d names an image at sector %d, which is not a goliath image" % (idx, lba)); sys.exit()
-    covered.update(range(lba, lba + (length + 511) // 512))
-if not covered:
-    print("no goliath slot header on the disk"); sys.exit()
-print("ok " + " ".join(str(n) for n in sorted(covered)))
-EOF2
-) || layout="unreadable"
-if grep -aq "Persistent storage" "$SERIAL2" && [ "${layout%% *}" = ok ]; then
-    note "PASS: persistent storage saved a goliath image to harland-data"
-else
-    note "FAIL: persistent storage did not save a goliath image on harland-data (${layout})"
-    rc=1
-fi
-covered="${layout#ok }"
-case "$covered" in ''|*[!0-9\ ]*) covered="" ;; esac
-# block_store_save appends, then a smaller image can fit back at LBA 2 and
-# leave the previous image's tail behind the two live slots. That tail is
-# stale image. A 512-byte write that DMAs a whole 4 KiB page dirties the
-# rest of that page, so once the pattern resumes it must hold through
-# sector 15. Sector 1 stays pattern unless a slot header landed there.
-bad=$(python3 - "$WORK/data.img" "$covered" <<'EOF2'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-covered = {int(n) for n in sys.argv[2].split() if n}
-def sector(n):
-    return (b"LBA" + struct.pack("<I", n) + b"!") * 64
-bad = []
-if data[512:520] != b"GOLIATHB" and data[512:1024] != sector(1):
-    bad.append(1)
-rest = list(range((max(covered) + 1) if covered else 2, 16))
-seen = False
-for n in rest:
-    if data[n * 512:(n + 1) * 512] == sector(n):
-        seen = True
-    elif seen:
-        bad.append(n)
-if rest and not seen:
-    bad.extend(rest)
-print(" ".join(str(n) for n in bad))
-EOF2
-) || bad="?"
-if [ -z "$bad" ]; then
-    note "PASS: sectors beside goliath's writes kept the pattern"
-else
-    note "FAIL: sectors beside goliath's writes were clobbered: ${bad}"
-    rc=1
-fi
+pattern_pool_check "$WORK/data.img" || rc=1
 
 if [ "$rc" -eq 0 ]; then
     note "PASS: ahci persist boot 1 then 2"

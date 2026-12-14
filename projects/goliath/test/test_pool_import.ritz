@@ -1,0 +1,211 @@
+# goliath2 import over image files: a Goliath 1 image file becomes the
+# contents of a formatted Goliath 2 image, which then checks clean and reads
+# back what the Goliath 1 image held.
+
+import ritzlib.fd { Fd, fd_open, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import goliath.blob_store { MemoryBlobStore }
+import goliath.block_store { block_store_save }
+import goliath.error { ErrorCode }
+import goliath.g1_disk { G1Disk, g1_device }
+import goliath.hosted { memory_store_new }
+import goliath.image_device { ImageDevice, Access }
+import goliath.import_g1 { ImportError }
+import goliath.namespace { Namespace, namespace_new, namespace_write_mode, namespace_mkdir_mode, namespace_read, namespace_exists }
+import goliath.block_store { block_store_load }
+import goliath.pool { FormatOptions }
+import goliath.pool_image {
+    ImageError, image_format, image_check, image_import, image_list, image_cat, image_export_g1
+}
+import goliath.pool_mount { pool_open }
+import goliath.volume { Volume }
+import test.support.file_volume { bytes_of, same }
+
+# 20 MiB: the labels and one 16 MiB chunk.
+const IMAGE_BYTES: i64 = 20971520
+const G1_SECTORS: i64 = 4096
+const FILE_MODE: i32 = 420
+
+fn options() -> FormatOptions
+    FormatOptions { pool_id: [7; 16], time_ns: 0 }
+
+# A Goliath 1 image file at a sandbox path, holding /d/inline and /d/big.
+[[test_helper]]
+fn g1_image(name: StrView) -> String
+    let path: String = sandbox_path(name, ".g1")
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir_mode(@ns, "/d", 0x1ED) == ErrorCode.Ok, "mkdir"
+    let small: Vec<u8> = bytes_of(50, 1)
+    let big: Vec<u8> = bytes_of(200000, 2)
+    let small_span: Span<u8> = span_from_vec<u8>(@small)
+    let big_span: Span<u8> = span_from_vec<u8>(@big)
+    assert namespace_write_mode(@ns, "/d/inline", @small_span, 0x180, 9) == ErrorCode.Ok, "inline"
+    assert namespace_write_mode(@ns, "/d/big", @big_span, 0x1A4, 10) == ErrorCode.Ok, "big"
+    var disk: G1Disk = G1Disk.blank(G1_SECTORS)
+    var dev = g1_device(@disk)
+    match block_store_save(@dev, @ns)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the Goliath 1 image saves"
+    var fd: Fd = match fd_open(path.as_view(), O_RDWR + O_CREAT + O_TRUNC + O_CLOEXEC, FILE_MODE)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the image file opens"
+            unreachable("the assert stops the test")
+    assert fd.write_all(disk.bytes()).is_ok(), "the image file writes"
+    assert fd.close().is_ok(), "the image file closes"
+    path
+
+[[test_helper]]
+fn g2_image(name: StrView) -> String
+    let path: String = sandbox_path(name, ".g2")
+    var paths: [1]StrView = [path.as_view()]
+    let opts: FormatOptions = options()
+    match image_format(@paths, IMAGE_BYTES, @opts)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "format"
+    path
+
+[[test]]
+fn test_image_import_copies_a_goliath_1_image_into_a_pool_that_checks_clean() -> i32
+    let g1: String = g1_image("imp_ok")
+    let g2: String = g2_image("imp_ok")
+    var paths: [1]StrView = [g2.as_view()]
+    var done = image_import(g1.as_view(), @paths, 3)
+    match done
+        Ok(d) =>
+            assert d.files == 2, "two files"
+            assert d.dirs == 1, "one directory"
+        Err(_) =>
+            assert false, "the import runs"
+    match image_check(@paths)
+        Ok(found) =>
+            assert found.len() == 0, "the pool checks clean"
+        Err(_) =>
+            assert false, "check reads the image"
+    match image_list(@paths)
+        Ok(listed) =>
+            assert listed.len() == 3, "the directory and its two files"
+            var seen: i64 = 0
+            for i in 0..listed.len()
+                if listed[i].eq("/d/") or listed[i].eq("/d/inline") or listed[i].eq("/d/big")
+                    seen += 1
+            assert seen == 3, "each path, a directory's ending in a slash"
+        Err(_) =>
+            assert false, "ls reads the image"
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    match ImageDevice.open(g2.as_view(), Access.ReadOnly)
+        Ok(d) => devs.push(d)
+        Err(_) =>
+            assert false, "the image opens"
+    match pool_open<ImageDevice>(devs)
+        Ok(groups) =>
+            match Volume.open(groups, 0)
+                Ok(v) =>
+                    var vol = v
+                    match vol.read("/d/big")
+                        Ok(got) => same(@got, @bytes_of(200000, 2))
+                        Err(_) =>
+                            assert false, "big reads"
+                    match vol.stat("/d/inline")
+                        Ok(st) =>
+                            assert st.mode == 0x180, "mode kept"
+                            assert st.mtime_ns == 9, "mtime kept"
+                        Err(_) =>
+                            assert false, "inline stats"
+                Err(_) =>
+                    assert false, "the volume opens"
+        Err(_) =>
+            assert false, "the pool opens"
+    0
+
+[[test]]
+fn test_image_import_refuses_a_pool_that_already_holds_files() -> i32
+    let g1: String = g1_image("imp_twice")
+    let g2: String = g2_image("imp_twice")
+    var paths: [1]StrView = [g2.as_view()]
+    assert image_import(g1.as_view(), @paths, 3).is_ok(), "the first import"
+    match image_import(g1.as_view(), @paths, 4)
+        Ok(_) =>
+            assert false, "the second import is refused"
+        Err(why) =>
+            match why
+                ImageError.Import(inner) =>
+                    match inner
+                        ImportError.NotEmpty => pass
+                        _ =>
+                            assert false, "NotEmpty"
+                _ =>
+                    assert false, "an import refusal"
+    0
+
+[[test]]
+fn test_image_import_refuses_a_file_that_is_not_a_goliath_1_image() -> i32
+    let zeros: String = sandbox_path("imp_zero", ".g1")
+    var fd: Fd = match fd_open(zeros.as_view(), O_RDWR + O_CREAT + O_TRUNC + O_CLOEXEC, FILE_MODE)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("the assert stops the test")
+    let blank: G1Disk = G1Disk.blank(64)
+    assert fd.write_all(blank.bytes()).is_ok(), "write"
+    assert fd.close().is_ok(), "close"
+    let g2: String = g2_image("imp_zero")
+    var paths: [1]StrView = [g2.as_view()]
+    match image_import(zeros.as_view(), @paths, 3)
+        Ok(_) =>
+            assert false, "zeros are no image"
+        Err(why) =>
+            match why
+                ImageError.NotGoliath1 => pass
+                _ =>
+                    assert false, "NotGoliath1"
+    match image_import("/nonexistent/g1.img", @paths, 3)
+        Ok(_) =>
+            assert false, "a missing file is no image"
+        Err(why) =>
+            match why
+                ImageError.File(_) => pass
+                _ =>
+                    assert false, "File"
+    0
+
+[[test]]
+fn test_image_cat_and_export_g1_give_back_what_import_took() -> i32
+    let g1: String = g1_image("imp_back")
+    let g2: String = g2_image("imp_back")
+    var paths: [1]StrView = [g2.as_view()]
+    assert image_import(g1.as_view(), @paths, 3).is_ok(), "import"
+    match image_cat(@paths, "/d/big")
+        Ok(got) => same(@got, @bytes_of(200000, 2))
+        Err(_) =>
+            assert false, "cat reads the file"
+    match image_cat(@paths, "/d/missing")
+        Ok(_) =>
+            assert false, "a missing file"
+        Err(_) => pass
+    let back: String = sandbox_path("imp_back", ".g1out")
+    match image_export_g1(@paths, back.as_view(), 4096 * 512)
+        Ok(done) =>
+            assert done.files == 2, "two files exported"
+        Err(_) =>
+            assert false, "export"
+    var disk: G1Disk = match G1Disk.open(back.as_view())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the exported image opens"
+            unreachable("the assert stops the test")
+    var dev = g1_device(@disk)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert block_store_load(@dev, @store, @ns) == ErrorCode.Ok, "a Goliath 1 image"
+    assert namespace_exists(@ns, "/d/inline"), "inline is there"
+    let big: Span<u8> = namespace_read(@ns, "/d/big")
+    assert big.len == 200000, "big keeps its size"
+    0

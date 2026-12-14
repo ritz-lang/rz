@@ -3,22 +3,21 @@
 
 projects/harland/tools/test_nvme_boot.sh boots the kernel under OVMF with two
 QEMU NVMe controllers and no virtio-blk: harland-root holds the initramfs,
-harland-data a 4 MiB disk with a known sector pattern. It passes only if the
+harland-data a 64 MiB disk with a known sector pattern. It passes only if the
 kernel's NVMe driver logs the right size and FNV-1a of LBAs 1-200 for
-harland-data, the initramfs loads, persistent storage saves a goliath image to
-harland-data (its header and image magic are on the disk afterwards, AGAST
-#1881) and init's Tier-1 suite passes.
+harland-data, the initramfs loads, persistent storage leaves a Goliath 2 pool
+on harland-data that goliath2 checks clean and lists /boots in, the label gap
+still holds the pattern, and init's Tier-1 suite passes.
 
 AGAST #4088: a second CI step runs the same boot with NVME_LBA_SIZE=4096
 (QEMU `logical_block_size=4096` on both controllers), so the driver must
-translate 512-byte sectors to 4 KiB LBAs (read-modify-write for unaligned
-writes) and describe multi-page transfers with PRP2 / PRP lists. The driver
+translate 512-byte sectors to 4 KiB LBAs and describe multi-page transfers with PRP2 / PRP lists. The driver
 logs the LBA size it found, so the 4 KiB step cannot pass on 512-byte LBAs.
 
 AGAST #5898: each step boots a third time with \\harland\\fault-nvme, which
 makes the driver give up on the first write just before its completion
 arrives. The driver must drop that late completion, reset the queue, retry,
-and still save the image without clobbering the sectors beside it.
+and still save the pool without clobbering the sectors beside it.
 
 These tests pin, as test_ci_msix_boot.py does for its boot:
 
@@ -60,11 +59,10 @@ MSIX_SCRIPT = "projects/harland/tools/test_msix_boot.sh"
 # \harland\fault-nvme is the fault boot, which gets
 # $FAKE_FAULT_SERIAL and logs "FAULT BOOT" to $STUB_LOG. Otherwise it writes
 # $FAKE_SERIAL to the `-serial file:PATH` it was given; with FAKE_PERSIST=1
-# it also writes a goliath block-store header (sector 0:
-# "GOLIATHB", version 2, 512-byte sectors, image at sector 2, 100 bytes) and
-# the image magic ("GOLIATHS", sector 2) into the drive with id=data, as the
-# kernel's NVMe writes would, and
-# with FAKE_CLOBBER=1 zeroes sector 1 (a write that skipped read-modify-write).
+# it also writes the stand-in goliath2's pool (one 4 KiB block just past the
+# label gap) into the drive with id=data, as the kernel's NVMe writes would.
+# FAKE_CLOBBER=SECTOR zeroes that one 512-byte sector: in the label gap, or
+# beside the pool block, a write that landed short of a whole 4 KiB block.
 # Then it idles until killed. Every argv goes to $STUB_LOG.
 QEMU_STUB = r"""#!/usr/bin/env bash
 echo "$@" >> "$STUB_LOG"
@@ -86,12 +84,10 @@ for a in "$@"; do
     if [ "$prev" = "-drive" ] && [ "$persist" = 1 ]; then
         case "$a" in *id=data*)
             f="${a#file=}"; f="${f%%,*}"
-            printf 'GOLIATHB' | dd of="$f" conv=notrunc status=none
-            printf '\x02\0\0\0\x00\x02\0\0' | dd of="$f" bs=1 seek=8 conv=notrunc status=none
-            printf '\x02\0\0\0\0\0\0\0\x64\0\0\0\0\0\0\0' | dd of="$f" bs=1 seek=24 conv=notrunc status=none
-            printf 'GOLIATHS' | dd of="$f" bs=1 seek=1024 conv=notrunc status=none
-            if [ "${FAKE_CLOBBER:-0}" = 1 ]; then
-                dd if=/dev/zero of="$f" bs=512 seek=1 count=1 conv=notrunc status=none
+            { printf 'STUBPOOL\n/boots\n'; head -c 4080 /dev/zero; } |
+                dd of="$f" bs=4096 seek=16 iflag=fullblock conv=notrunc status=none
+            if [ -n "${FAKE_CLOBBER:-}" ]; then
+                dd if=/dev/zero of="$f" bs=512 seek="$FAKE_CLOBBER" count=1 conv=notrunc status=none
             fi ;;
         esac
     fi
@@ -119,7 +115,10 @@ def _pattern_fnv(first: int = 1) -> int:
     return h
 
 
-def nvme_line(sectors: int = 8192, fnv: int | None = None, lba: int = 512) -> str:
+DATA_SECTORS = 131072
+
+
+def nvme_line(sectors: int = DATA_SECTORS, fnv: int | None = None, lba: int = 512) -> str:
     fnv = _pattern_fnv() if fnv is None else fnv
     # ", flush ok": the namespace's boot-time NVMe Flush
     return (rf"[nvme] harland-data nsid 1: {sectors} sectors, LBA 1-200 fnv1a={fnv}"
@@ -136,15 +135,16 @@ PASSED = NET_SKIPPED + nvme_line() + INITRAMFS + PERSIST + SUITE_PASSED
 # The guard boot (no \harland\storage-format): kfs leaves harland-data alone.
 # The fault boot's own lines: the driver gave up on cid 14,
 # dropped its late completion, reset the queue and retried; the read of the
-# disk's end afterwards hashes the pattern.
+# disk's end afterwards hashes what the disk holds there: the pattern.
 FAULT_GAVE_UP = r"[nvme] fault-nvme: gave up on cid 14 just before its completion\n"
 FAULT_DROPPED = r"[nvme] harland-data queue 1: dropped the completion of cid 14, no longer outstanding\n"
 FAULT_RESET = r"[nvme] harland-data I/O queue 1: reset after a timeout, retrying\n"
 
 
 def tail_line(fnv: int | None = None) -> str:
-    fnv = _pattern_fnv(8192 - 200) if fnv is None else fnv
-    return rf"[msix] nvme harland-data nsid 1: LBA 7992-8191 fnv1a={fnv}\n"
+    fnv = _pattern_fnv(DATA_SECTORS - 200) if fnv is None else fnv
+    return (rf"[msix] nvme harland-data nsid 1: LBA {DATA_SECTORS - 200}-{DATA_SECTORS - 1}"
+            rf" fnv1a={fnv}\n")
 
 
 FAULT_LINES = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line()
@@ -152,6 +152,24 @@ FAULT_LINES = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line()
 # completion answers the next command, and every one after it.
 DESYNC = (FAULT_GAVE_UP + r"[nvme] command 0x1 timed out\n"
           r"[nvme] completion for cid 14, expected 15\n")
+# A stand-in for goliath2 with the two commands the boot runs, on a "pool"
+# that is the 4 KiB block at the end of the label gap, "STUBPOOL\n" and then
+# one path per line: `check IMAGE` passes when the block is there and `ls
+# IMAGE` lists its paths. The real tool is a package build; the boot reads
+# the real disk with it.
+STUB_GOLIATH2 = f"""#!{sys.executable}
+import sys
+with open(sys.argv[2], "rb") as f:
+    f.seek(65536)
+    block = f.read(4096)
+if not block.startswith(b"STUBPOOL\\n"):
+    sys.exit("goliath2: no label of any device verifies")
+if sys.argv[1] == "ls":
+    for path in block[len(b"STUBPOOL\\n"):].rstrip(b"\\0").decode().split():
+        print("  " + path)
+"""
+
+
 GUARD_SERIAL = (r"kfs: block device 1 holds data that is not a goliath image; not using it\n"
                 r"  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n")
 
@@ -221,6 +239,11 @@ def tree(tmp_path):
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/pattern_disk.sh", tools / "pattern_disk.sh")
+    goliath2 = root / "projects/goliath/build/debug/goliath2"
+    goliath2.parent.mkdir(parents=True)
+    goliath2.write_text(STUB_GOLIATH2)
+    goliath2.chmod(0o755)
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
@@ -286,6 +309,10 @@ def test_all_checks_pass_on_two_nvme_disks_and_no_virtio_blk(tree):
     r = _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)})
     assert r.returncode == 0, r.stdout + r.stderr
     assert f"read back the pattern (fnv1a={_pattern_fnv()}, 512-byte LBAs)" in r.stdout
+    assert "PASS: harland-data is a Goliath 2 pool that checks clean" in r.stdout
+    assert "PASS: the label gap kept the pattern; 1 whole 4 KiB blocks changed" in r.stdout
+    assert ("PASS (fault): a read after the fault returned what the disk holds "
+            f"(fnv1a={_pattern_fnv(DATA_SECTORS - 200)})") in r.stdout
     assert "harland-data" in (keep / "nvme.log").read_text()
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "-device nvme,serial=harland-root,drive=root" in argv
@@ -329,7 +356,7 @@ def test_guard_boot_that_writes_the_data_disk_fails(tree):
 @pytest.mark.integration
 def test_bad_or_missing_pattern_read_fails(tree):
     rows = [("wrong-data", nvme_line(fnv=_pattern_fnv() ^ 1)),
-            ("wrong-size", nvme_line(sectors=8191)),
+            ("wrong-size", nvme_line(sectors=DATA_SECTORS - 1)),
             ("no-namespace", "")]
     for row, line in rows:
         r = _run(tree, line + INITRAMFS + PERSIST + SUITE_PASSED)
@@ -345,12 +372,21 @@ def test_initramfs_not_loaded_fails(tree):
 
 
 @pytest.mark.integration
-def test_persist_magic_missing_from_the_image_fails(tree):
+def test_pool_missing_from_the_disk_fails(tree):
     """The kernel says persistent storage came up, but nothing reached the
     disk: the mutation that drops the NVMe write command's doorbell."""
     r = _run(tree, PASSED, persist=False)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "did not save a goliath image" in r.stdout
+    assert "FAIL: goliath2 check of harland-data failed" in r.stdout
+    assert "FAIL: goliath2 ls of harland-data lists no /boots" in r.stdout
+
+
+@pytest.mark.integration
+def test_missing_goliath2_is_a_setup_error(tree):
+    (tree["root"] / "projects/goliath/build/debug/goliath2").unlink()
+    r = _run(tree, PASSED)
+    assert r.returncode == ci_local.EXIT_SETUP, r.stdout + r.stderr
+    assert "SETUP ERROR" in r.stderr and "goliath2 not built" in r.stderr
 
 
 @pytest.mark.integration
@@ -432,13 +468,21 @@ def test_unknown_lba_size_is_refused(tree):
 
 
 @pytest.mark.integration
-def test_sectors_beside_persists_writes_must_keep_the_pattern(tree):
-    """goliath writes its header to sector 0 alone; on 4 KiB LBAs sector 1
-    (the unused second header) shares LBA 0 with it, so a write without
-    read-modify-write zeroes it."""
+def test_the_label_gap_must_keep_the_pattern(tree):
+    """A pool never writes the first 64 KiB of its device: a sector there
+    that lost the pattern is a write that landed at the wrong LBA."""
     r = _run(tree, PASSED_4K, env_extra={"NVME_LBA_SIZE": "4096", "FAKE_CLOBBER": "1"})
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "clobbered: 1" in r.stdout
+    assert "label gap sectors were clobbered: 1" in r.stdout
+
+
+@pytest.mark.integration
+def test_a_sector_changed_outside_a_whole_block_fails(tree):
+    """The pool writes whole aligned 4 KiB blocks: one changed sector beside
+    them is a write that DMA'd past its buffer or split a block."""
+    r = _run(tree, PASSED, env_extra={"FAKE_CLOBBER": "200"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "sectors changed outside whole 4 KiB blocks: 200" in r.stdout
 
 
 def _plant_image(root: Path) -> None:
@@ -470,7 +514,7 @@ def _plant_image(root: Path) -> None:
 def _fault_rows() -> list[tuple[str, str, str]]:
     """(row, the fault boot's serial, a line the verdict must print)."""
     passed = NET_SKIPPED + nvme_line() + INITRAMFS + PERSIST + SUITE_PASSED
-    wrong_tail = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line(_pattern_fnv(8192 - 200) ^ 1)
+    wrong_tail = FAULT_GAVE_UP + FAULT_DROPPED + FAULT_RESET + tail_line(_pattern_fnv(DATA_SECTORS - 200) ^ 1)
     return [
         # The unfixed driver: the timed-out write's completion is taken as
         # the next command's, and the save fails.
@@ -487,7 +531,7 @@ def _fault_rows() -> list[tuple[str, str, str]]:
         ("wrong-read-after-the-fault", passed + wrong_tail, "FAIL (fault): want"),
         # The driver recovered in the log, but the save never reached the disk.
         ("save-failed", NET_SKIPPED + nvme_line() + INITRAMFS + SUITE_PASSED + FAULT_LINES,
-         "did not save a goliath image"),
+         "FAIL: persistent storage did not come up on harland-data"),
     ]
 
 

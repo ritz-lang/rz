@@ -23,9 +23,11 @@
 # init's exit powers the machine off: after the verdict QEMU must
 # exit by itself, with status 0, instead of hanging until it is stopped.
 #
-# The native boot's second virtio-blk disk (the persistent store) answers every
-# request 100 ms late, past where a spin-count poll would give up (~40 ms of
-# TCG time, far less on a loaded host), and the store must still come up.
+# The native boot's second virtio-blk disk (the persistent store) is throttled
+# to 10 requests a second, so a request waits about 100 ms behind the one
+# before it. A spin-count poll gave up after ~40 ms of TCG time, and far less
+# on a loaded host, so the store must still come up. The disk
+# keeps what is written to it: a pool is read back as soon as it is formatted.
 #
 # The native ESP also carries \harland\klog-dump: the kernel
 # then writes its crash ring buffer to serial just before it starts init. The
@@ -49,7 +51,7 @@
 # goliath, restored from that disk's goliath image at boot, and each boot
 # counts itself in /var/boots and saves the image. The first boot must log
 # "boot 1" and the reboot "boot 2": what one boot saved, the next one loaded.
-# QEMU throttles that disk's writes to 1 KiB/s, so some take several seconds,
+# QEMU throttles that disk's writes to 8 KiB/s, so some take several seconds,
 # as on a loaded host: some must wait past the driver's slow mark
 # (throttled_writes) and none may time out (blk_no_timeout).
 # indium's tmp_test writes, reads, lists and removes files in
@@ -413,7 +415,7 @@ blk_transport() {
 }
 
 # slow_disk NAME: pass only if the persistent store came up on the second
-# virtio-blk disk, whose every request takes 100 ms.
+# virtio-blk disk, throttled to one request per 100 ms.
 slow_disk() {
     if grep -aq "\[OK\] Persistent storage" "$WORK/$1.log"; then
         echo "PASS ($1): persistent storage came up on a disk with 100 ms request latency"
@@ -710,19 +712,56 @@ persisted() {
     fi
 }
 
-# image_entries: print the paths of the goliath tree the storage disk holds.
-# The kernel saves only the persistent subtree (/var), so the tree's
-# root is that subtree's contents: no /bin, /etc or any other initramfs file.
-# goliath_disk.py is the one host-side decoder of the disk format (a chain of
-# images); its exit status is this function's.
+# The host tool that reads the storage disk's Goliath 2 pool, built with the
+# OS by build_os.sh.
+GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
+
+# image_entries [DISK]: print the paths of the pool the storage disk (default
+# the grub boots' $WORK/storage.qcow2) holds. The kernel keeps only the
+# persistent subtree (/var) there, so the tree's root is that
+# subtree's contents: no /bin, /etc or any other initramfs file. goliath2 is
+# the one host-side reader of the pool; its exit status is this function's.
 image_entries() {
-    local raw rc
+    local raw rc disk="${1:-$WORK/storage.qcow2}"
+    [ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2 (indium/tools/build_os.sh builds it)"
     raw="$(mktemp)" || return 1
-    qemu-img convert -f qcow2 -O raw "$WORK/storage.qcow2" "$raw" || { rm -f "$raw"; return 1; }
-    python3 -I "$SCRIPT_DIR/goliath_disk.py" entries "$raw"
+    qemu-img convert -f qcow2 -O raw "$disk" "$raw" || { rm -f "$raw"; return 1; }
+    "$GOLIATH2" ls "$raw"
     rc=$?
     rm -f "$raw"
     return $rc
+}
+
+# pool_clean NAME [DISK]: pass only if goliath2 check finds nothing wrong on
+# the storage disk: every state the boot committed verifies.
+pool_clean() {
+    local raw out rc disk="${2:-$WORK/storage.qcow2}"
+    raw="$(mktemp)" || return 1
+    qemu-img convert -f qcow2 -O raw "$disk" "$raw" || { rm -f "$raw"; return 1; }
+    out="$("$GOLIATH2" check "$raw" 2>&1)"
+    rc=$?
+    rm -f "$raw"
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS ($1): the storage disk is a Goliath 2 pool that checks clean"
+    else
+        echo "$out" | sed "s/^/  ($1) /"
+        echo "FAIL ($1): goliath2 check of the storage disk exited $rc"
+        return 1
+    fi
+}
+
+# converted NAME WANT: pass only if boot NAME did (WANT=yes) or did not
+# (WANT=no) convert a Goliath 1 image on the storage disk into a pool.
+converted() {
+    local did=no
+    grep -aq "converted it to a goliath 2 pool" "$WORK/$1.log" && did=yes
+    if [ "$did" = "$2" ]; then
+        echo "PASS ($1): Goliath 1 conversion at mount: $did"
+    else
+        grep -aE "Persistent storage|kfs:" "$WORK/$1.log" | head -5
+        echo "FAIL ($1): want conversion=$2, got $did"
+        return 1
+    fi
 }
 
 # saved_subtree NAME: pass only if the image the boot saved holds the
@@ -730,7 +769,7 @@ image_entries() {
 # /var/x, so the subtree's keys must be /boots and /x — no /bin.
 saved_subtree() {
     local out
-    if ! out="$(image_entries)"; then
+    if ! out="$(image_entries "${2:-}")"; then
         echo "$out" | sed "s/^/  ($1) /"
         echo "FAIL ($1): no readable goliath image on the storage disk"
         return 1
@@ -1137,8 +1176,10 @@ if [ "$MODE" = kvm ]; then
 fi
 
 if [ "$MODE" != grub ]; then
+    qemu-img create -q -f qcow2 -o size=64M "$WORK/native-storage.qcow2" \
+        || { echo "FAIL: qemu-img create failed"; exit 1; }
     boot native "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
-        -drive "driver=null-co,size=1M,read-zeroes=on,latency-ns=100000000,if=none,id=persist" \
+        -drive "file=$WORK/native-storage.qcow2,format=qcow2,throttling.iops-total=10,if=none,id=persist" \
         -device "virtio-blk-pci,drive=persist,disable-legacy=on" || rc=1
     all_passed native || rc=1
     net_nodev native || rc=1
@@ -1180,9 +1221,11 @@ EOF
         || setup_error "grub-mkstandalone failed"
     qemu-img create -q -f qcow2 -o size=64M "$WORK/storage.qcow2" \
         || { echo "FAIL: qemu-img create failed"; exit 1; }
-    # Writes throttled to 1 KiB/s: QEMU holds a write until the bytes before
-    # it have drained, so the one after a save's 35-sector write waits ~17 s.
-    STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=1024"
+    # Writes throttled to 8 KiB/s: QEMU holds a write until the bytes before
+    # it have drained. A lone 4 KiB block costs ~0.5 s; the pool's combined
+    # runs (up to the 63.5 KiB virtio window) wait past the driver's 2 s
+    # slow mark, which throttled_writes needs.
+    STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=8192"
              -device "virtio-blk-pci,drive=storage")
     boot grub "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     # The framebuffer must come from the multiboot2 tag, not just be absent
@@ -1216,7 +1259,9 @@ EOF
     persisted grub 1 || rc=1
     blk_no_timeout grub || rc=1
     throttled_writes grub || rc=1
+    converted grub no || rc=1
     saved_subtree grub || rc=1
+    pool_clean grub || rc=1
     [ "$HIGH_MEM" = 1 ] && { high_memory grub || rc=1; }
     # The same storage disk, booted again: the image survives the reboot
     boot grub-reboot "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
@@ -1233,7 +1278,31 @@ EOF
     sys_ok grub-reboot || rc=1
     spread_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
+    pool_clean grub-reboot || rc=1
     wall_clock grub-reboot || rc=1
+    # A machine whose /var is still a Goliath 1 image: the pool above taken
+    # back to one (goliath2 export-g1) boots once through the conversion, and
+    # the boot after finds a pool.
+    g1raw="$WORK/storage-g1.raw"
+    qemu-img convert -f qcow2 -O raw "$WORK/storage.qcow2" "$WORK/storage-pool.raw" \
+        || { echo "FAIL: qemu-img convert failed"; exit 1; }
+    "$GOLIATH2" export-g1 "$WORK/storage-pool.raw" "$g1raw" --size 64M \
+        || { echo "FAIL (grub-g1): goliath2 export-g1 failed"; rc=1; }
+    qemu-img convert -f raw -O qcow2 "$g1raw" "$WORK/storage-g1.qcow2" \
+        || { echo "FAIL: qemu-img convert failed"; exit 1; }
+    STORAGE_G1=(-drive "file=$WORK/storage-g1.qcow2,format=qcow2,if=none,id=storage"
+                -device "virtio-blk-pci,drive=storage")
+    boot grub-g1 "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    all_passed grub-g1 || rc=1
+    converted grub-g1 yes || rc=1
+    persisted grub-g1 3 || rc=1
+    saved_subtree grub-g1 "$WORK/storage-g1.qcow2" || rc=1
+    pool_clean grub-g1 "$WORK/storage-g1.qcow2" || rc=1
+    boot grub-g1-reboot "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    all_passed grub-g1-reboot || rc=1
+    converted grub-g1-reboot no || rc=1
+    persisted grub-g1-reboot 4 || rc=1
+    saved_subtree grub-g1-reboot "$WORK/storage-g1.qcow2" || rc=1
 fi
 
 exit $rc

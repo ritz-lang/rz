@@ -97,6 +97,48 @@ entry:
     assert "zext " in body_o
 
 
+def test_folding_a_byval_arguments_bitcast_keeps_the_byval(rllvm_bin, rllvm_ir_bin, tmp_path):
+    # ritz0 passes a struct held in an enum payload as `bitcast i8* %p to
+    # %S*` with `byval(%S)` on the call. The bitcast folds to %p; the call
+    # must still pass a copy on the stack, since @g reads its argument there.
+    # Losing the attribute passed the pointer in a register instead, and @g
+    # read stack garbage: Goliath 2's chunk table under ritz0 at -O1.
+    body = PRINTF + """
+%S = type {i64, i64, i64}
+
+define internal i64 @g(%S* byval(%S) align 8 %s) noinline {
+entry:
+  %pa = getelementptr %S, %S* %s, i32 0, i32 0
+  %a = load i64, i64* %pa
+  %pc = getelementptr %S, %S* %s, i32 0, i32 2
+  %c = load i64, i64* %pc
+  %r = add i64 %a, %c
+  ret i64 %r
+}
+define i32 @main() {
+entry:
+  %buf = alloca [32 x i8], align 8
+  %raw = getelementptr [32 x i8], [32 x i8]* %buf, i32 0, i32 8
+  %s = bitcast i8* %raw to %S*
+  %pa = getelementptr %S, %S* %s, i32 0, i32 0
+  store i64 40, i64* %pa
+  %pc = getelementptr %S, %S* %s, i32 0, i32 2
+  store i64 2, i64* %pc
+  %r = call i64 @g(%S* byval(%S) align 8 %s)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+"""
+    got = optimize(rllvm_bin, tmp_path, "byvalcast", body)
+    assert got["o2"]["stdout"] == printed(42)
+    src = tmp_path / "byvalcast.ll"
+    for level in ("-O1", "-O2"):
+        call = [line for line in fn_text(ir_text(rllvm_ir_bin, src, level), "main").splitlines()
+                if "call i64 @g(" in line]
+        assert len(call) == 1 and "byval(" in call[0], call
+
+
 def test_select_arms_and_i1_identity_fold(rllvm_bin, rllvm_ir_bin, tmp_path):
     # Same arms yield %x. true/false yields %c, false/true yields not %c,
     # and those two i1 results add to 1, so every call returns %x + 1.

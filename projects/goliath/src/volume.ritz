@@ -1,0 +1,473 @@
+# volume: the paths of a pool's directory tree (docs/GOLIATH2_FORMAT.md 6)
+#
+# A Volume is a pool's open transaction groups plus what a path-taking
+# caller needs over them: absolute paths resolved one name at a time,
+# whole-file reads and writes, and the namespace operations of
+# goliath.directory under paths instead of inode numbers. Every change goes
+# to the open group; `commit` makes the changes so far durable together, and
+# a crash before it loses them together.
+#
+# Inode numbers are handed out above the largest one the volume holds at
+# open. Permissions are stored and reported, never checked (decision 7).
+# Symbolic links are never followed here: a path through one is refused with
+# NotADirectory, and `first_link` is how a caller finds the link to follow.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.endian { endian_read_u64_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import goliath.directory {
+    DirError, DirPage, Child, ROOT_INO, root_create, dir_mkdir, create, lookup, readdir, link, dir_unlink,
+    dir_rmdir, dir_rename, dir_symlink
+}
+import goliath.file_data {
+    Owner, Stamp, file_stat, file_read, file_write, file_truncate, inode_replace, symlink_read,
+    symlink_write
+}
+import goliath.file_records { FileError }
+import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
+import goliath.names { NameError, SipNames }
+import goliath.record { RecordSize, link_key }
+import goliath.tree { NodeStore, Item }
+import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
+
+# The permission bits a mode may carry (07777).
+pub const MODE_MASK: u32 = 0xFFF
+
+pub const MODE_FILE: u32 = 0x1A4
+pub const MODE_DIR: u32 = 0x1ED
+pub const MODE_LINK: u32 = 0x1FF
+
+# The key every volume hashes its names under.
+const NAMES_K0: u64 = 0x474F4C4941544832
+const NAMES_K1: u64 = 0x564F4C554D453031
+
+const SLASH: u8 = 47
+
+# Directory entries asked of the tree at a time.
+const PAGE_ENTRIES: i64 = 64
+
+# Why a path operation did not complete.
+pub enum VolumeError
+    BadPath                 # not absolute, or the root where a name is needed
+    Name(NameError)
+    NotFound
+    Exists
+    NotEmpty
+    NotADirectory
+    IsADirectory
+    NotAFile
+    NotALink
+    Loop
+    Full                    # too many names share one hash for one item
+    TooManyLinks
+    TooLarge
+    NoSpace
+    Io
+
+# What a path is.
+pub struct VolumeStat
+    ino: u64
+    kind: InodeKind
+    size: u64
+    mode: u32
+    links: u32
+    mtime_ns: i64
+
+# One entry of a directory listing.
+pub struct VolumeEntry
+    name: Vec<u8>
+    stat: VolumeStat
+
+# The first symbolic link on a path: the bytes of the path through the
+# link's own name, and where it points.
+pub struct VolumeLink
+    end: i64
+    target: Vec<u8>
+
+struct Parent
+    dir: u64
+    leaf: StrView
+
+fn txg_error(why: TxgError) -> VolumeError
+    match why
+        TxgError.NoSpace => VolumeError.NoSpace
+        _ => VolumeError.Io
+
+fn file_error(why: FileError) -> VolumeError
+    match why
+        FileError.NotFound(_) => VolumeError.NotFound
+        FileError.Exists(_) => VolumeError.Exists
+        FileError.NotAFile(_) => VolumeError.NotAFile
+        FileError.NotALink(_) => VolumeError.NotALink
+        FileError.TooLarge => VolumeError.TooLarge
+        FileError.NoSpace => VolumeError.NoSpace
+        FileError.Txg(t) => txg_error(t)
+        FileError.Corrupt(_) => VolumeError.Io
+        FileError.Store(_) => VolumeError.Io
+        FileError.Format(_) => VolumeError.Io
+
+fn dir_error(why: DirError) -> VolumeError
+    match why
+        DirError.Name(n) => VolumeError.Name(n)
+        DirError.NotFound => VolumeError.NotFound
+        DirError.Exists => VolumeError.Exists
+        DirError.NotEmpty => VolumeError.NotEmpty
+        DirError.NotADirectory(_) => VolumeError.NotADirectory
+        DirError.IsADirectory(_) => VolumeError.IsADirectory
+        DirError.Loop => VolumeError.Loop
+        DirError.Full => VolumeError.Full
+        DirError.TooManyLinks => VolumeError.TooManyLinks
+        DirError.File(f) => file_error(f)
+
+fn via_dir<T>(r: Result<T, DirError>) -> Result<T, VolumeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(dir_error(why))
+
+fn via_file<T>(r: Result<T, FileError>) -> Result<T, VolumeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(file_error(why))
+
+fn via_txg<T>(r: Result<T, TxgError>) -> Result<T, VolumeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(txg_error(why))
+
+fn stat_of(node: @Inode) -> VolumeStat
+    VolumeStat {
+        ino: 0,
+        kind: node.kind,
+        size: node.size,
+        mode: node.mode,
+        links: node.links,
+        mtime_ns: node.mtime_ns,
+    }
+
+fn owner_of(mode: u32) -> Owner
+    Owner { mode: mode & MODE_MASK, uid: 0, gid: 0 }
+
+# `path` without its trailing slashes.
+fn trimmed(path: StrView) -> StrView
+    var n: i64 = path.len()
+    while n > 1 and path.get(n - 1) == SLASH
+        n -= 1
+    path.take(n)
+
+# A name of a path and the offset in the path just past it.
+struct Step
+    name: StrView
+    after: i64
+
+# The first name of `text` at or after offset `from`.
+fn next_step(text: StrView, from: i64) -> Option<Step>
+    var start: i64 = from
+    while start < text.len() and text.get(start) == SLASH
+        start += 1
+    if start == text.len()
+        return None
+    let tail: StrView = text.skip(start)
+    let n: i64 = tail.find_byte(SLASH)
+    Some(Step { name: tail.take(n), after: start + n })
+
+# The directory a name is made in and the name: `path` split at its last
+# slash, which must not be the whole path.
+fn split_path(path: StrView) -> Result<SplitPath, VolumeError>
+    let p: StrView = trimmed(path)
+    if p.len() < 2 or p.get(0) != SLASH
+        return Err(VolumeError.BadPath)
+    var i: i64 = p.len() - 1
+    while p.get(i) != SLASH
+        i -= 1
+    let dir: StrView = if i == 0 then p.take(1) else p.take(i)
+    Ok(SplitPath { dir: dir, leaf: p.skip(i + 1) })
+
+struct SplitPath
+    dir: StrView
+    leaf: StrView
+
+# The paths of one pool's directory tree, over its open groups `g`.
+pub struct Volume<D, A>
+    g: Groups<D, A>
+    names: SipNames
+    next_ino: u64
+    newest_ns: i64
+    records: RecordSize
+
+impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
+    # The volume over `g`, the pool's open groups. An empty tree gets its
+    # root directory, in the open group, stamped `now`.
+    pub fn open(g: Groups<D, A>, now: i64) -> Result<Volume<D, A>, VolumeError>
+        var v: Volume<D, A> = Volume {
+            g: g,
+            names: SipNames { k0: NAMES_K0, k1: NAMES_K1 },
+            next_ino: ROOT_INO + 1,
+            newest_ns: 0,
+            records: RecordSize.standard(),
+        }
+        match file_stat(@&v.g, ROOT_INO)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    FileError.NotFound(_) =>
+                        let at: Stamp = v.stamp(now)
+                        via_dir<()>(root_create(@&v.g, @owner_of(MODE_DIR), at))?
+                    _ => return Err(file_error(why))
+        v.scan()?
+        Ok(v)
+
+    # The groups, for the pool's commit control and state.
+    pub fn groups(self: @&Volume<D, A>) -> @&Groups<D, A>
+        @&self.g
+
+    # The groups back, giving up the volume.
+    pub fn into_groups(self: Volume<D, A>) -> Groups<D, A>
+        self.g
+
+    # The newest modification time any inode held when the volume opened.
+    pub fn newest_ns(self: @Volume<D, A>) -> i64
+        self.newest_ns
+
+    # Make every change so far durable.
+    pub fn commit(self: @&Volume<D, A>) -> Result<Committed, VolumeError>
+        via_txg<Committed>(self.g.commit())
+
+    fn stamp(self: @Volume<D, A>, now: i64) -> Stamp
+        Stamp { time_ns: now, change: self.g.open_txg() }
+
+    fn scan(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        var ino: u64 = 0
+        loop
+            let from: [17]u8 = link_key(ino, 0, 0)
+            let item: Item = match via_txg<Option<Item>>(self.g.seek(@from))?
+                Some(it) => it
+                None => break
+            let key: [u8] = item.key[0..item.key.len()]
+            let at: u64 = endian_read_u64_be(key, 0)
+            match inode_key_decode(key)
+                Ok(_) =>
+                    match inode_decode(item.value[0..item.value.len()])
+                        Ok(node) =>
+                            if node.mtime_ns > self.newest_ns
+                                self.newest_ns = node.mtime_ns
+                        Err(_) => return Err(VolumeError.Io)
+                Err(_) => pass
+            if at >= self.next_ino
+                self.next_ino = at + 1
+            if at == 0xFFFFFFFFFFFFFFFF
+                break
+            ino = at + 1
+        Ok(())
+
+    fn take_ino(self: @&Volume<D, A>) -> u64
+        let ino: u64 = self.next_ino
+        self.next_ino += 1
+        ino
+
+    # The inode `path` names; no link is followed.
+    fn resolve(self: @&Volume<D, A>, path: StrView) -> Result<Child, VolumeError>
+        if path.len() == 0 or path.get(0) != SLASH
+            return Err(VolumeError.BadPath)
+        var cur: Child = Child { ino: ROOT_INO, kind: InodeKind.Directory }
+        var at: i64 = 0
+        loop
+            let step: Step = match next_step(path, at)
+                Some(s) => s
+                None => break
+            cur = via_dir<Child>(lookup(@&self.g, @self.names, cur.ino, step.name))?
+            at = step.after
+        Ok(cur)
+
+    # The directory inode `path` is made in, and the name.
+    fn parent_of(self: @&Volume<D, A>, path: StrView) -> Result<Parent, VolumeError>
+        let split: SplitPath = split_path(path)?
+        let dir: Child = self.resolve(split.dir)?
+        match dir.kind
+            Directory => Ok(Parent { dir: dir.ino, leaf: split.leaf })
+            File | Symlink => Err(VolumeError.NotADirectory)
+
+    # What `path` is.
+    pub fn stat(self: @&Volume<D, A>, path: StrView) -> Result<VolumeStat, VolumeError>
+        let found: Child = self.resolve(path)?
+        self.stat_ino(found.ino)
+
+    fn stat_ino(self: @&Volume<D, A>, ino: u64) -> Result<VolumeStat, VolumeError>
+        let node: Inode = via_file<Inode>(file_stat(@&self.g, ino))?
+        var st: VolumeStat = stat_of(@node)
+        st.ino = ino
+        Ok(st)
+
+    # The first symbolic link on `path`, if there is one: every name but the
+    # last is followed, the last only when `follow_last`. None when the path
+    # has no link, or leaves the tree before it reaches one.
+    pub fn first_link(
+        self: @&Volume<D, A>,
+        path: StrView,
+        follow_last: bool,
+    ) -> Result<Option<VolumeLink>, VolumeError>
+        if path.len() == 0 or path.get(0) != SLASH
+            return Err(VolumeError.BadPath)
+        var cur: u64 = ROOT_INO
+        var at: i64 = 0
+        loop
+            let step: Step = match next_step(path, at)
+                Some(s) => s
+                None => break
+            let child: Child = match lookup(@&self.g, @self.names, cur, step.name)
+                Ok(c) => c
+                Err(why) =>
+                    match why
+                        DirError.NotFound => return Ok(None)
+                        DirError.NotADirectory(_) => return Ok(None)
+                        _ => return Err(dir_error(why))
+            let last: bool = next_step(path, step.after).is_none()
+            match child.kind
+                Symlink =>
+                    if follow_last or not last
+                        let target: Vec<u8> = via_file<Vec<u8>>(symlink_read(@&self.g, child.ino))?
+                        return Ok(Some(VolumeLink { end: step.after, target: target }))
+                File | Directory => pass
+            cur = child.ino
+            at = step.after
+        Ok(None)
+
+    # The whole contents of the file at `path`.
+    pub fn read(self: @&Volume<D, A>, path: StrView) -> Result<Vec<u8>, VolumeError>
+        let found: Child = self.resolve(path)?
+        match found.kind
+            File => pass
+            Directory => return Err(VolumeError.IsADirectory)
+            Symlink => return Err(VolumeError.NotAFile)
+        let st: VolumeStat = self.stat_ino(found.ino)?
+        var out: Vec<u8> = vec_zeroed<u8>(st.size as i64)
+        let got: i64 = via_file<i64>(file_read(@&self.g, found.ino, 0, out[0..out.len()]))?
+        if got != st.size as i64
+            return Err(VolumeError.Io)
+        Ok(out)
+
+    # The target of the symbolic link at `path`.
+    pub fn read_link(self: @&Volume<D, A>, path: StrView) -> Result<Vec<u8>, VolumeError>
+        let found: Child = self.resolve(path)?
+        match found.kind
+            Symlink => via_file<Vec<u8>>(symlink_read(@&self.g, found.ino))
+            File | Directory => Err(VolumeError.NotALink)
+
+    # The entries of the directory at `path`, each with its stat.
+    pub fn entries(self: @&Volume<D, A>, path: StrView) -> Result<Vec<VolumeEntry>, VolumeError>
+        let dir: Child = self.resolve(path)?
+        var out: Vec<VolumeEntry> = vec_new<VolumeEntry>()
+        var from: u64 = 0
+        loop
+            let page: DirPage = via_dir<DirPage>(readdir(@&self.g, dir.ino, from, PAGE_ENTRIES))?
+            for i in 0..page.entries.len()
+                let name: [u8] = page.entries[i].name[0..page.entries[i].name.len()]
+                var copy: Vec<u8> = vec_zeroed<u8>(name.len)
+                for j in 0..name.len
+                    copy.set(j, name[j])
+                out.push(VolumeEntry { name: copy, stat: self.stat_ino(page.entries[i].ino)? })
+            match page.next
+                Some(n) => from = n
+                None => break
+        Ok(out)
+
+    # Make `data` the contents of the regular file at `path`, creating it
+    # with `mode` (0644 if None) when it is not there; with `excl` an
+    # existing file is refused with Exists. A given `mode` is also set on
+    # an existing file. The bytes are written before the old tail is cut, so
+    # a refused write leaves the old bytes at their length.
+    pub fn write(
+        self: @&Volume<D, A>,
+        path: StrView,
+        data: [u8],
+        mode: Option<u32>,
+        excl: bool,
+        now: i64,
+    ) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let parent: Parent = self.parent_of(path)?
+        var ino: u64 = 0
+        match lookup(@&self.g, @self.names, parent.dir, parent.leaf)
+            Ok(found) =>
+                if excl
+                    return Err(VolumeError.Exists)
+                match found.kind
+                    File => ino = found.ino
+                    Directory => return Err(VolumeError.IsADirectory)
+                    Symlink => return Err(VolumeError.NotAFile)
+            Err(why) =>
+                match why
+                    DirError.NotFound =>
+                        ino = self.take_ino()
+                        let owner: Owner = owner_of(mode.unwrap_or(MODE_FILE))
+                        via_dir<()>(create(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner, at))?
+                    _ => return Err(dir_error(why))
+        via_file<()>(file_write(@&self.g, ino, 0, data, at, self.records))?
+        via_file<()>(file_truncate(@&self.g, ino, data.len as u64, at, self.records))?
+        match mode
+            Some(m) => self.set_mode_ino(ino, m, at)
+            None => Ok(())
+
+    fn set_mode_ino(self: @&Volume<D, A>, ino: u64, mode: u32, at: Stamp) -> Result<(), VolumeError>
+        var node: Inode = via_file<Inode>(file_stat(@&self.g, ino))?
+        node.mode = mode & MODE_MASK
+        node.ctime_ns = at.time_ns
+        node.change = at.change
+        via_file<()>(inode_replace(@&self.g, ino, @node))
+
+    # Set the modification time of the inode at `path`.
+    pub fn set_mtime(self: @&Volume<D, A>, path: StrView, mtime_ns: i64) -> Result<(), VolumeError>
+        let found: Child = self.resolve(path)?
+        var node: Inode = via_file<Inode>(file_stat(@&self.g, found.ino))?
+        node.mtime_ns = mtime_ns
+        via_file<()>(inode_replace(@&self.g, found.ino, @node))
+
+    # Make the directory at `path`, permission bits `mode`.
+    pub fn make_dir(self: @&Volume<D, A>, path: StrView, mode: u32, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let parent: Parent = self.parent_of(path)?
+        let ino: u64 = self.take_ino()
+        via_dir<()>(dir_mkdir(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner_of(mode), at))
+
+    # Make the symbolic link at `path` point at `target`.
+    pub fn make_symlink(
+        self: @&Volume<D, A>,
+        path: StrView,
+        target: StrView,
+        now: i64,
+    ) -> Result<(), VolumeError>
+        if target.len() > INLINE_MAX
+            return Err(VolumeError.TooLarge)
+        let at: Stamp = self.stamp(now)
+        let parent: Parent = self.parent_of(path)?
+        let ino: u64 = self.take_ino()
+        via_dir<()>(dir_symlink(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner_of(MODE_LINK), at))?
+        via_file<()>(symlink_write(@&self.g, ino, span_from_strview(target), at))
+
+    # Remove the file or symbolic link at `path`.
+    pub fn remove(self: @&Volume<D, A>, path: StrView, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let parent: Parent = self.parent_of(path)?
+        via_dir<()>(dir_unlink(@&self.g, @self.names, parent.dir, parent.leaf, at))
+
+    # Remove the empty directory at `path`.
+    pub fn remove_dir(self: @&Volume<D, A>, path: StrView, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let parent: Parent = self.parent_of(path)?
+        via_dir<()>(dir_rmdir(@&self.g, @self.names, parent.dir, parent.leaf, at))
+
+    # Move the entry at `from` to `to`, replacing a compatible entry there.
+    pub fn move_to(self: @&Volume<D, A>, from: StrView, to: StrView, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let src: Parent = self.parent_of(from)?
+        let dst: Parent = self.parent_of(to)?
+        via_dir<()>(dir_rename(@&self.g, @self.names, src.dir, src.leaf, dst.dir, dst.leaf, at))
+
+    # Add the name `to` for the file or symbolic link at `from`.
+    pub fn hard_link(self: @&Volume<D, A>, from: StrView, to: StrView, now: i64) -> Result<(), VolumeError>
+        let at: Stamp = self.stamp(now)
+        let found: Child = self.resolve(from)?
+        let dst: Parent = self.parent_of(to)?
+        via_dir<()>(link(@&self.g, @self.names, dst.dir, dst.leaf, found.ino, at))

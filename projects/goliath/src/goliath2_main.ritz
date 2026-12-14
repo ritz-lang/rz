@@ -3,12 +3,18 @@
 #     goliath2 format IMAGE [IMAGE] --size N[K|M|G]
 #     goliath2 check IMAGE [IMAGE]
 #     goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --tree]
+#     goliath2 import G1_IMAGE IMAGE [IMAGE]
+#     goliath2 ls IMAGE [IMAGE]
+#     goliath2 cat IMAGE PATH
+#     goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]
 #
 # A pool is one image, or a Mirror(2) of two. check prints one line per
 # fault and exits 1 when it finds any, 0 for a clean pool. Any command exits
 # 2 on bad usage or when an image cannot be read at all.
 
 import ritzlib.io { prints }
+import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.span { span_from_vec }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.span { Span }
@@ -16,7 +22,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { now }
 import goliath.pool { FormatOptions }
 import goliath.pool_dump { DumpPart }
-import goliath.pool_image { ImageError, image_format, image_check, image_dump }
+import goliath.pool_image { ImageError, image_format, image_check, image_dump, image_import, image_list, image_cat, image_export_g1 }
 
 const EXIT_CLEAN: i32 = 0
 const EXIT_FINDINGS: i32 = 1
@@ -33,6 +39,10 @@ fn print_usage()
     print("usage: goliath2 format IMAGE [IMAGE] --size N[K|M|G]\n")
     print("       goliath2 check IMAGE [IMAGE]\n")
     print("       goliath2 dump IMAGE [IMAGE] [--labels | --uberblocks | --tree]\n")
+    print("       goliath2 import G1_IMAGE IMAGE [IMAGE]\n")
+    print("       goliath2 ls IMAGE [IMAGE]\n")
+    print("       goliath2 cat IMAGE PATH\n")
+    print("       goliath2 export-g1 IMAGE G1_IMAGE --size N[K|M|G]\n")
 
 fn usage_error(why: StrView) -> i32
     eprint("goliath2: {why} (try --help)\n")
@@ -92,6 +102,49 @@ fn cmd_dump(images: Span<StrView>, part: DumpPart) -> i32
             EXIT_CLEAN
         Err(why) => failed(why)
 
+# Copy the Goliath 1 image into the formatted, empty pool, then say what it
+# held. Run `check` on the pool after.
+fn cmd_import(source: StrView, images: Span<StrView>) -> i32
+    let tv = now()
+    let stamp: i64 = tv.tv_sec * NS_PER_SEC + tv.tv_usec * NS_PER_US
+    match image_import(source, images, stamp)
+        Ok(done) =>
+            print("imported {done.files} files, {done.dirs} directories, {done.links} links, {done.bytes} bytes\n")
+            EXIT_CLEAN
+        Err(why) => failed(why)
+
+# Every path of the pool's directory tree, one per line, indented two
+# spaces; a directory's ends in a slash.
+fn cmd_ls(images: Span<StrView>) -> i32
+    let paths = match image_list(images)
+        Ok(p) => p
+        Err(why) => return failed(why)
+    for i in 0..paths.len()
+        print("  {paths[i].as_view()}\n")
+    EXIT_CLEAN
+
+# The file at `path` of the pool, written to standard output.
+fn cmd_cat(image: StrView, path: StrView) -> i32
+    var one: [1]StrView = [image]
+    let data = match image_cat(@one, path)
+        Ok(d) => d
+        Err(why) => return failed(why)
+    match fd_stdout().write_all(span_from_vec<u8>(@data))
+        Ok(_) => EXIT_CLEAN
+        Err(_) => EXIT_USAGE
+
+# The pool as a Goliath 1 image file of `size` bytes.
+fn cmd_export_g1(image: StrView, target: StrView, size: StrView) -> i32
+    let bytes: i64 = match parse_size(size)
+        Some(n) => n
+        None => return usage_error("--size wants a positive byte count")
+    var one: [1]StrView = [image]
+    match image_export_g1(@one, target, bytes)
+        Ok(done) =>
+            print("exported {done.files} files, {done.dirs} directories, {done.links} links\n")
+            EXIT_CLEAN
+        Err(why) => failed(why)
+
 fn dump_part(flag: StrView) -> Option<DumpPart>
     match flag
         "--labels" => Some(DumpPart.Labels)
@@ -131,6 +184,22 @@ pub fn main(args: Span<StrView>) -> i32
             match dump_part(last)
                 Some(part) => cmd_dump(args[2..args.len - 1], part)
                 None => usage_error("dump part is --labels, --uberblocks or --tree")
+        "ls" =>
+            if not image_count_ok(args[2..args.len])
+                return usage_error("ls takes IMAGE [IMAGE]")
+            cmd_ls(args[2..args.len])
+        "cat" =>
+            if args.len != 4
+                return usage_error("cat takes IMAGE PATH")
+            cmd_cat(args[2], args[3])
+        "export-g1" =>
+            if args.len != 6 or not args[4].eq("--size")
+                return usage_error("export-g1 takes IMAGE G1_IMAGE --size N")
+            cmd_export_g1(args[2], args[3], args[5])
+        "import" =>
+            if args.len < 4 or not image_count_ok(args[3..args.len])
+                return usage_error("import takes G1_IMAGE IMAGE [IMAGE]")
+            cmd_import(args[2], args[3..args.len])
         _ =>
             eprint("goliath2: unknown command '{cmd}' (try --help)\n")
             EXIT_USAGE

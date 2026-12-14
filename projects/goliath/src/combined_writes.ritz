@@ -1,0 +1,103 @@
+# Writes that land end to end, sent to a device as one request.
+#
+# A LabelDevice write is durable only once a later flush returns Ok, so a
+# device may hold a write until then. CombinedWrites holds a run of writes
+# that each begin where the one before ended, and sends the run as one write
+# before a read of its bytes, a write anywhere else, a flush, or once it reaches
+# MAX_RUN_BYTES. Writes reach the device in the order they were made. A run
+# still held when the value is dropped is lost, as an unflushed write may be.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.device_store { node_byte, store_error }
+import goliath.ref { Laddr }
+import goliath.tree { NodeStore, StoreError }
+import goliath.uberblock_ring { LabelDevice, DeviceError }
+
+# The most a run holds before it is sent.
+pub const MAX_RUN_BYTES: i64 = 256 * 1024
+
+# A device whose end-to-end writes are held and sent together.
+pub struct CombinedWrites<D>
+    dev: D
+    run: Vec<u8>                # the held writes, end to end
+    run_at: i64                 # the byte the run starts at
+    lost: Option<DeviceError>   # why a run failed to send, until a flush reports it
+
+impl<D: LabelDevice> CombinedWrites<D>
+    # `dev`, holding nothing yet.
+    pub fn new(dev: D) -> CombinedWrites<D>
+        CombinedWrites { dev: dev, run: vec_new<u8>(), run_at: 0, lost: None }
+
+    # The device under the held writes.
+    pub fn device(self: @&CombinedWrites<D>) -> @&D
+        @&self.dev
+
+    fn joins_run(self: @CombinedWrites<D>, byte: i64, len: i64) -> bool
+        let held: i64 = self.run.len()
+        held > 0 and byte == self.run_at + held and held + len <= MAX_RUN_BYTES
+
+    fn overlaps_run(self: @CombinedWrites<D>, byte: i64, len: i64) -> bool
+        let held: i64 = self.run.len()
+        held > 0 and byte < self.run_at + held and self.run_at < byte + len
+
+    # Send the held run, if any. A run that fails is dropped and its failure
+    # kept for the next flush, which must not report a lost write as durable.
+    fn send(self: @&CombinedWrites<D>) -> Result<(), DeviceError>
+        if self.run.is_empty()
+            return Ok(())
+        let held: [u8] = self.run[0..self.run.len()]
+        let sent: Result<(), DeviceError> = self.dev.write_at(self.run_at, held)
+        self.run.clear()
+        match sent
+            Ok(_) => Ok(())
+            Err(why) =>
+                self.lost = Some(why)
+                Err(why)
+
+impl<D: LabelDevice> LabelDevice for CombinedWrites<D>
+    fn byte_count(self: @CombinedWrites<D>) -> i64
+        self.dev.byte_count()
+
+    fn read_at(self: @&CombinedWrites<D>, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        if self.overlaps_run(byte, into.len)
+            self.send()?
+        self.dev.read_at(byte, into)
+
+    fn write_at(self: @&CombinedWrites<D>, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        # Refused here, not when its run is sent, where it would take the
+        # rest of the run with it.
+        if byte < 0 or byte > self.dev.byte_count() - from.len
+            return Err(DeviceError.OutOfRange)
+        if self.joins_run(byte, from.len)
+            if self.run.push_span(from)
+                return Ok(())
+        self.send()?
+        if from.len >= MAX_RUN_BYTES
+            return self.dev.write_at(byte, from)
+        self.run_at = byte
+        if self.run.push_span(from)
+            return Ok(())
+        # No memory to hold it: the write goes out as it is.
+        self.dev.write_at(byte, from)
+
+    fn flush(self: @&CombinedWrites<D>) -> Result<(), DeviceError>
+        self.send()?
+        match self.lost
+            Some(why) =>
+                self.lost = None
+                return Err(why)
+            None => pass
+        self.dev.flush()
+
+impl<D: LabelDevice> NodeStore for CombinedWrites<D>
+    fn read_node(self: @&CombinedWrites<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        match self.read_at(node_byte(at)?, into)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))
+
+    fn write_node(self: @&CombinedWrites<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        match self.write_at(node_byte(at)?, from)
+            Ok(_) => Ok(())
+            Err(why) => Err(store_error(why))

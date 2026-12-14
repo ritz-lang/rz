@@ -22,6 +22,9 @@ pub fn ascii_lower(c: u8) -> u8
         return c + 32
     c
 
+pub fn ritz_platform_page_map(a: u64) -> u64
+    a
+
 fn private_helper(c: u8) -> bool
     c >= 'a' and c <= 'z'
 """
@@ -44,6 +47,8 @@ FINDING_ROWS = {
     "pub-fn-too": (
         {"projects/a/src/x.ritz": "pub fn lower(c: u8) -> u8\n    c\n"},
         [("projects/a/src/x.ritz", "name-family")]),
+    "platform-hook-override-is-not-a-copy": (
+        {"projects/a/src/x.ritz": "fn ritz_platform_page_map(a: u64) -> u64\n    a\n"}, []),
     "private-lib-fn-is-not-offered": (
         {"projects/a/src/x.ritz": "fn private_helper(c: u8) -> bool\n    c >= 'a' and c <= 'z'\n"}, []),
     "a-short-body-says-nothing": (

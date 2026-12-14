@@ -564,12 +564,14 @@ def test_init_that_never_exits_fails(tree):
 @pytest.mark.integration
 def test_native_boot_attaches_a_slow_persist_disk(tree):
     """A spin-count poll in virtio-blk timed out under host load (AGAST
-    #4078); a second disk 100 ms slow per request pins that it waits on time,
-    not on polls."""
+    #4078); a second disk throttled to 10 requests a second pins that it
+    waits on time, not on polls. It keeps its writes: a pool is read back as
+    soon as it is formatted."""
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     argv = (tree["tmp"] / "stub.log").read_text()
-    assert "latency-ns=100000000" in argv and "drive=persist" in argv
+    assert "throttling.iops-total=10" in argv and "id=persist" in argv
+    assert "null-co" not in argv
 
 
 @pytest.mark.integration
