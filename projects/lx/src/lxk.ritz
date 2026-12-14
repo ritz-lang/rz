@@ -177,6 +177,7 @@ struct Task
     persona: Persona
     pending: u64            # signals sent while masked: bit n-1 is signal n
     wake: SleepEnd          # what ends a sleep
+    doom: i64               # a kill sent from another vCPU while it ran: the signal, else 0
 
 # What a task's sleep ending means for the call that slept.
 enum SleepEnd
@@ -3101,11 +3102,18 @@ fn wake_parent(slot: i64)
 
 fn park_halt() -> i64
     store_u32(cpu_page() + PC_PARK, 1)
+    leave_task_tables()
     unlock_kernel()
     store_u64(PARK_GPA, 1)
     while true
         asm x86_64:
             hlt
+
+# Load the boot tables before this vCPU drops the lock with no task to run:
+# another vCPU may then reap the task it last ran and free its tables, and a
+# CR3 still holding them would walk freed pages. Planting a task loads its own.
+fn leave_task_tables()
+    write_cr3(PT_GPA)
 
 fn schedule()
     var yield_once: bool = g_handed
@@ -3426,6 +3434,9 @@ fn masked_on(slot: i64, sig: i64) -> bool
 # A signal kills the task. The first process has no parent to reap it: its
 # death ends the guest, as its exit does.
 fn kill_task(slot: i64, sig: i64)
+    if running_elsewhere(slot)
+        doom_task(slot, sig)
+        return
     g_tasks[slot].status = status_signaled(sig)
     g_tasks[slot].kind = RunKind.Zombie
     g_tasks[slot].retry = false
@@ -3433,6 +3444,30 @@ fn kill_task(slot: i64, sig: i64)
     if g_tasks[slot].pid == 1 and not g_tasks[slot].thread
         let _ended: i64 = end_guest(signal_exit_code(sig) as u64)
     wake_parent(slot)
+
+# True when task `slot` is in ring 3 on another vCPU: that vCPU's CR3
+# holds its tables, so only that vCPU may end it.
+fn running_elsewhere(slot: i64) -> bool
+    if g_tasks[slot].vcpu == g_cpu
+        return false
+    match kind_of_task(slot)
+        RunKind.Running => true
+        RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => false
+
+# Leave the kill of task `slot`, running on another vCPU, to that vCPU: it
+# ends the task at its IPI (ipi_handle) or at the task's next syscall,
+# whichever comes first, before the tables can be freed under it.
+fn doom_task(slot: i64, sig: i64)
+    g_tasks[slot].doom = sig
+    let _sent: i64 = hypercall(Syscall.VmIpi as i64, g_tasks[slot].vcpu, IPI_VECTOR, 0, 0)
+
+# End this vCPU's task, killed from another vCPU (Task.doom), and plant the
+# next one.
+fn end_doomed()
+    let sig: i64 = g_tasks[g_cur].doom
+    g_tasks[g_cur].doom = 0
+    kill_task(g_cur, sig)
+    finish(0)
 
 fn stop_task(slot: i64)
     g_tasks[slot].stopped = true
@@ -4487,6 +4522,7 @@ fn ready_on(cpu: i64) -> bool
 fn idle_wait()
     let page: u64 = cpu_page()
     store_u32(page + PC_IDLE, 1)
+    leave_task_tables()
     unlock_kernel()
     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
     lock_kernel()
@@ -5152,6 +5188,23 @@ fn arm_cpu()
     wrmsr(MSR_STAR, STAR)
     wrmsr(MSR_LSTAR, syscall_entry as u64)
     wrmsr(MSR_SFMASK, SFMASK)
+
+# A sibling's IPI interrupted this vCPU's task in ring 3. 1 when that task
+# was killed from the other vCPU (Task.doom): it is ended here and the next
+# task planted, for ipi_entry to sysret into. 0 otherwise: ipi_entry
+# resumes the interrupted task as it was.
+pub fn ipi_handle() -> i64
+    lock_kernel()
+    if not task_ok(g_cur) or g_tasks[g_cur].doom == 0
+        unlock_kernel()
+        return 0
+    g_yield = false
+    g_sleep_ms = 0
+    g_sleep_end = SleepEnd.Done
+    g_handed = false
+    end_doomed()
+    unlock_kernel()
+    1
 
 pub fn lxk_on_resume() -> i64
     lock_kernel()
@@ -6187,6 +6240,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].persona.pdeathsig = 0
     g_tasks[child].pending = 0
     g_tasks[child].wake = SleepEnd.Done
+    g_tasks[child].doom = 0
 
 # The children of process `pid` that asked to be told of its exit.
 fn signal_orphans(pid: i64)
@@ -7118,6 +7172,10 @@ pub fn lxk_on_syscall() -> i64
     g_sleep_end = SleepEnd.Done
     g_handed = false
     capture()
+    if task_ok(g_cur) and g_tasks[g_cur].doom != 0
+        end_doomed()
+        unlock_kernel()
+        return 0
     let nr: u64 = load_u64(save_slot(SAVE_NR))
     let a1: u64 = load_u64(save_slot(SAVE_RDI))
     let a2: u64 = load_u64(save_slot(SAVE_RSI))
@@ -7516,6 +7574,13 @@ pub fn syscall_entry()
         fxsave64 0x200(%rax)
         movq %gs:0xF8, %rsp
         call lxk_on_syscall
+        jmp sysret_planted
+
+# Back to ring 3 in the task schedule planted: its registers are in this
+# vCPU's save slots and its x87/SSE state in its page.
+[[naked]]
+pub fn sysret_planted()
+    asm x86_64:
         movq %gs:0x78, %r11
         fxrstor64 0x200(%r11)
         movq %gs:0xC0, %rbx
@@ -7609,11 +7674,45 @@ pub fn gp_entry()
         hlt
         jmp 1b
 
-# The wake-up IPI. Its work was done by VmIdle returning, so it only
-# returns; it touches no register and no GS.
+# A sibling's IPI. In ring 0 it only woke VmIdle, so it returns touching
+# nothing. In ring 3 it may carry a kill from the other vCPU (ipi_handle):
+# the task's registers are kept on the stack and its x87/SSE state in its
+# page, and it resumes as it was unless it was ended.
 [[naked]]
 pub fn ipi_entry()
     asm x86_64:
+        testb $3, 8(%rsp)
+        jnz 1f
+        iretq
+        1:
+        swapgs
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
+        cld
+        call ipi_handle
+        testq %rax, %rax
+        jnz sysret_planted
+        movq %gs:0x78, %rax
+        fxrstor64 0x200(%rax)
+        popq %r11
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rdx
+        popq %rcx
+        popq %rax
+        swapgs
         iretq
 
 # Invalid opcode. No error code, so a zero keeps the call aligned.
@@ -7668,23 +7767,4 @@ pub fn lxk_vcpu_entry()
         1:
         movq %gs:0xF8, %rsp
         call lxk_on_resume
-        movq %gs:0x78, %r11
-        fxrstor64 0x200(%r11)
-        movq %gs:0xC0, %rbx
-        movq %gs:0xC8, %rbp
-        movq %gs:0xD0, %r12
-        movq %gs:0xD8, %r13
-        movq %gs:0xE0, %r14
-        movq %gs:0xE8, %r15
-        movq %gs:0x50, %rax
-        movq %gs:0x20, %rdi
-        movq %gs:0x28, %rsi
-        movq %gs:0x30, %rdx
-        movq %gs:0x38, %r10
-        movq %gs:0x40, %r8
-        movq %gs:0x48, %r9
-        movq %gs:0x18, %rsp
-        movq %gs:0x08, %rcx
-        movq %gs:0x10, %r11
-        swapgs
-        sysretq
+        jmp sysret_planted
