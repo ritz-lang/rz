@@ -1,0 +1,298 @@
+# cube_run: `vulkan-samples cube`, the guest-tile cube drawn by the GPU and
+# shown live in the Prism session's tile (`vkcube --gpu` in rzsh).
+#
+# The program makes a shared guest frame (prism protocol/guest_frame),
+# grants it to the session named by PRISM_SESSION, and asks for the tile
+# with `vkcube-gpu;<handle>` on its terminal. Each frame the Venus device
+# draws the cube at the side the session asks for, reads it back, and
+# publishes it; the session shows the latest and says so, and only then is
+# the next frame drawn, so the cube runs at the session's present rate. It
+# runs until it is stopped, or for `--frames N`.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdout }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { SHM_RIGHT_READ, SHM_RIGHT_WRITE, Shm }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.os.env { env_get }
+
+import prism.protocol.guest_frame { GUEST_FRAME_BYTES, GUEST_MAX_SIDE, GuestFrame }
+import prism.session.pane_env { SESSION_VAR }
+
+import cube_mesh { CUBE_MESH_BYTES, CubeMesh, cube_mesh }
+import device { RunError }
+import run { read_shader, spirv_magic }
+import venus_draw { MAX_SIDE }
+import venus_gpu { VenusGpu }
+
+# The side drawn until the session asks for one.
+pub const FIRST_SIDE: i64 = 96
+# The cube turns as fast as the session's own (prism boot GUEST_SPIN).
+const SPIN: f64 = 0.9
+# The top leans this far toward the viewer (radians), so a turn shows three faces.
+const TILT: f64 = 0.45
+# How long the next frame waits for the session to show the one before: a
+# session that shows no frames (a hidden tile) gets one this often.
+const CALLBACK_PATIENCE_MS: i64 = 100
+const VERT_SHADER: StrView = "hello_triangle/glsl/triangle.vert.spv"
+const FRAG_SHADER: StrView = "hello_triangle/glsl/triangle.frag.spv"
+
+# The session's process id in PRISM_SESSION's value; None when it is not a
+# positive decimal pid.
+pub fn session_pid(text: StrView) -> Option<i32>
+    for b in text
+        if b < '0' or b > '9'
+            return None
+    match text.parse_i64()
+        Some(n) => if n > 0 and n <= 2147483647 then Some(n as i32) else None
+        None => None
+
+# The square to draw for the side the session asked for: FIRST_SIDE until
+# it asks, and never past what the frame or the readback can hold.
+pub fn square_for(wanted: Option<i64>) -> u32
+    var side: i64 = wanted.unwrap_or(FIRST_SIDE)
+    if side > GUEST_MAX_SIDE
+        side = GUEST_MAX_SIDE
+    if side > MAX_SIDE as i64
+        side = MAX_SIDE as i64
+    if side < 1
+        side = 1
+    side as u32
+
+# The guest request naming the shared frame at `handle` in the session.
+pub fn frame_request(handle: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "\e]5465;vkcube-gpu;{handle}\x07")
+    out
+
+# How many frames `--frames N` asks for; None to run until stopped, or
+# when the count is not a positive number.
+pub fn frame_limit(args: Span<StrView>) -> Option<i64>
+    var i: i64 = 2
+    while i + 1 < args.len
+        if args[i].eq("--frames")
+            match args[i + 1].parse_i64()
+                Some(n) => return if n > 0 then Some(n) else None
+                None => return None
+        i += 1
+    None
+
+# The clear colour's bytes (venus_draw CLEAR_R / CLEAR_B as R8G8B8A8_UNORM),
+# which the stamp keeps but for the blue's low bits.
+const CLEAR_RG: u8 = 3
+const CLEAR_BLUE: u8 = 8
+const OPAQUE: u8 = 255
+
+# Stamp frame `seq` into `rgba`, a `side`-pixel square: the first and last
+# pixels become the clear colour with `seq % 4` added to its blue. A screen
+# that shows two different stamps shows two frames at once. A buffer too
+# short for the side is left alone.
+pub fn stamp_frame(rgba: Span<u8>, side: i64, seq: u64)
+    let last: i64 = (side * side - 1) * 4
+    if side < 1 or rgba.len < last + 4
+        return
+    let blue: u8 = CLEAR_BLUE + ((seq & 3) as u8)
+    for at in [0, last]
+        rgba[at] = CLEAR_RG
+        rgba[at + 1] = CLEAR_RG
+        rgba[at + 2] = blue
+        rgba[at + 3] = OPAQUE
+
+# How a wait for the session's frame callback ended.
+pub enum Callback
+    Presented       # the session showed the frame
+    Patience        # it did not within the patience
+
+# Wait until the session has shown frame `seq`, at most `patience_ms`.
+# Frame 0 (nothing published yet) needs no wait.
+pub fn await_presented(frame: @GuestFrame, seq: u64, patience_ms: i64) -> Callback
+    let start: Instant = Instant.now()
+    while frame.presented() < seq
+        if millis_since(start) >= patience_ms
+            return Callback.Patience
+        sleep_ms(1)
+    Callback.Presented
+
+# The frames the session has not necessarily shown: the latest published
+# and the one before it. The next draw waits only for the one before, so
+# drawing a frame overlaps the session showing the last, and the renderer
+# stays at most one frame ahead of the display.
+pub struct InFlight
+    before: u64
+    latest: u64
+
+impl InFlight
+    # Nothing published yet.
+    pub fn new() -> InFlight
+        InFlight { before: 0, latest: 0 }
+
+    # Frame `seq` was published.
+    pub fn published(self: @&InFlight, seq: u64)
+        self.before = self.latest
+        self.latest = seq
+
+    # The frame the session must have shown before the next is drawn; 0,
+    # which needs no wait, for the first two.
+    pub fn wait_for(self: @InFlight) -> u64
+        self.before
+
+# Why the cube stopped.
+pub enum CubeError
+    NoSession                   # PRISM_SESSION is not set
+    BadSession(StrView)         # its value, which is not a process id
+    Shared(Errno)               # the shared frame could not be made, mapped or granted
+    FrameTooSmall               # the mapping is smaller than a guest frame
+    Gpu(RunError)               # the device, the shaders or a draw failed
+    Unpublished                 # a drawn frame did not fit the shared frame
+
+impl CubeError
+    # One line naming the failure.
+    pub fn describe(self: CubeError) -> String
+        var out: String = string_new()
+        match self
+            CubeError.NoSession =>
+                format_into(@&out, "not in a Prism session: {SESSION_VAR} is not set")
+            CubeError.BadSession(text) =>
+                format_into(@&out, "{SESSION_VAR} is not a process id: {text}")
+            CubeError.Shared(e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "the shared frame: {why}")
+            CubeError.FrameTooSmall =>
+                format_into(@&out, "the shared frame is too small")
+            CubeError.Gpu(err) =>
+                let why: String = err.describe()
+                let view: StrView = why.as_view()
+                format_into(@&out, "{view}")
+            CubeError.Unpublished =>
+                format_into(@&out, "a frame did not fit the shared frame")
+        out
+
+# The session's pid from PRISM_SESSION's value, `None` when it is unset.
+pub fn session_from(value: Option<StrView>) -> Result<i32, CubeError>
+    match value
+        Some(text) =>
+            match session_pid(text)
+                Some(pid) => Ok(pid)
+                None => Err(CubeError.BadSession(text))
+        None => Err(CubeError.NoSession)
+
+# The guest frame shared with the session: `frame` views `shm`'s mapping,
+# so `shm` lives as long as it does.
+struct SharedTile
+    shm: Shm
+    frame: GuestFrame
+    handle: i64                 # the session's handle for the frame
+
+fn share_tile(session: i32) -> Result<SharedTile, CubeError>
+    let shm: Shm = match Shm.create(GUEST_FRAME_BYTES)
+        Ok(s) => s
+        Err(e) => return Err(CubeError.Shared(e))
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) => return Err(CubeError.Shared(e))
+    let frame: GuestFrame = match GuestFrame.over(bytes)
+        Some(f) => f
+        None => return Err(CubeError.FrameTooSmall)
+    frame.start()
+    let handle: i64 = match shm.grant_to(session, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+        Ok(h) => h
+        Err(e) => return Err(CubeError.Shared(e))
+    Ok(SharedTile { shm: shm, frame: frame, handle: handle })
+
+# The hello_triangle shaders, checked to be SPIR-V.
+struct Shaders
+    vert: String
+    frag: String
+
+fn load_shaders() -> Result<Shaders, RunError>
+    let vert: String = read_shader(VERT_SHADER)?
+    let frag: String = read_shader(FRAG_SHADER)?
+    if not spirv_magic(span_from_strview(vert.as_view()))
+        return Err(RunError.BadShader(VERT_SHADER))
+    if not spirv_magic(span_from_strview(frag.as_view()))
+        return Err(RunError.BadShader(FRAG_SHADER))
+    Ok(Shaders { vert: vert, frag: frag })
+
+# Draws, reads back and publishes frames at the side the session asks for,
+# one ahead of what the session has shown (InFlight), until `limit` frames.
+# The count drawn.
+fn draw_frames(gpu: @&VenusGpu, frame: @GuestFrame, shaders: @Shaders,
+               limit: Option<i64>) -> Result<i64, CubeError>
+    let vert: Span<u8> = span_from_strview(shaders.vert.as_view())
+    let frag: Span<u8> = span_from_strview(shaders.frag.as_view())
+    let started: Instant = Instant.now()
+    var drawn: i64 = 0
+    var flight: InFlight = InFlight.new()
+    while drawn < limit.unwrap_or(drawn + 1)
+        let _callback: Callback = await_presented(frame, flight.wait_for(), CALLBACK_PATIENCE_MS)
+        let frame_at: Instant = Instant.now()
+        let side: u32 = square_for(frame.wanted_side())
+        if side != gpu.square_side()
+            match gpu.open_square(side, vert, frag, CUBE_MESH_BYTES)
+                Ok(_) => pass
+                Err(err) => return Err(CubeError.Gpu(err))
+        let mesh: CubeMesh = cube_mesh(seconds(started) * SPIN, TILT)
+        let pixels: Span<u8> = match gpu.draw_square(mesh.vertices(), mesh.count as u32)
+            Ok(px) => px
+            Err(err) => return Err(CubeError.Gpu(err))
+        stamp_frame(pixels, side as i64, frame.latest_seq() +% 1)
+        frame.set_frame_micros(micros_since(frame_at))
+        match frame.publish(side as i64, pixels)
+            Ok(seq) => flight.published(seq)
+            Err(_) => return Err(CubeError.Unpublished)
+        drawn += 1
+    Ok(drawn)
+
+fn serve_cube(args: Span<StrView>) -> Result<i64, CubeError>
+    let session: i32 = session_from(env_get(SESSION_VAR))?
+    let tile: SharedTile = share_tile(session)?
+    var gpu: VenusGpu = match VenusGpu.open()
+        Ok(g) => g
+        Err(err) => return Err(CubeError.Gpu(err))
+    let shaders: Shaders = match load_shaders()
+        Ok(s) => s
+        Err(err) => return Err(CubeError.Gpu(err))
+    let name: StrView = gpu.device_name()
+    print("vkcube: drawing on {name}\n")
+    let request: String = frame_request(tile.handle)
+    let _sent = fd_stdout().write_str(request.as_view())
+    draw_frames(@&gpu, @tile.frame, @shaders, frame_limit(args))
+
+fn fail(err: CubeError) -> i32
+    let msg: String = err.describe()
+    eprint("vulkan-samples cube: ")
+    eprints(msg.as_view())
+    eprint("\n")
+    1
+
+[[target_os = "linux"]]
+pub fn run_cube(_args: Span<StrView>) -> i32
+    eprint("vulkan-samples cube: the cube draws in a Prism session on Harland\n")
+    1
+
+[[target_os = "harland"]]
+pub fn run_cube(args: Span<StrView>) -> i32
+    match serve_cube(args)
+        Ok(drawn) =>
+            print("vkcube: {drawn} frames\n")
+            0
+        Err(err) => fail(err)
+
+fn millis_since(start: Instant) -> i64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_millis()
+        None => 0
+
+fn micros_since(start: Instant) -> i64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_micros()
+        None => 0
+
+fn seconds(start: Instant) -> f64
+    (millis_since(start) as f64) / 1000.0

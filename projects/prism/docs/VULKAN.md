@@ -6,11 +6,60 @@ Vulkan device. This note is the host-side cube: what `prism_vk` draws, how
 Ritz's software device renders it, and how it is linked.
 
 The session's `vkcube` guest tile uses the same rasterizer, not a Vulkan
-device: `session/cube_surface.ritz` draws the cube into a caller-sized
+device (`vkcube --gpu`, below, is the one drawn by a GPU): `session/cube_surface.ritz` draws the cube into a caller-sized
 `gpu/raster.Target` (heap color and depth) and blits the result into its
 tile. A layout change is its resize event: the surface picks a new square
 viewport for the tile and re-renders. That is the same "rebuild the
 swapchain, set a new scissor" step a Vulkan app makes, without a device.
+
+## The GPU's cube: `vkcube --gpu`
+
+`vkcube --gpu` puts the same cube in the same tile, drawn by the host GPU
+through Venus (on a `make prism GPU=venus` machine). rzsh runs
+`vulkan-samples cube` (`projects/vulkan-samples/src/cube_run.ritz`):
+
+1. It creates a shared object of `GUEST_FRAME_BYTES` laid out as a
+   `GuestFrame` (`protocol/guest_frame.ritz`: a header, then three RGBA8
+   slots of up to 512×512), grants it to the session named by the
+   `PRISM_SESSION` variable every pane's shell gets
+   (`session/pane_env.ritz`), and writes `ESC ] 5465 ; vkcube-gpu ;
+   <handle> BEL` on its terminal.
+2. The session maps the handle (`session/shared_guest.ritz`), opens the
+   guest tile on it, and writes the side the tile wants into the header.
+3. Each frame the program draws the cube at that side through
+   `VenusGpu.open_square` / `draw_square`. The CPU tumbles the cube, cuts
+   each face into a 4×4 grid, projects it in perspective, leaves out the
+   faces turned away, and lights each vertex (`cube_mesh.ritz`: a point
+   key light with falloff, ambient and a Blinn-Phong highlight). The host
+   GPU rasterizes the lit triangles with hello_triangle's own shaders into
+   the square's colour image, depth-tested (LESS) against a D16 attachment.
+   The whole frame goes to the host in one ring trip and the image comes
+   back through the ring's reply window.
+4. The program publishes the frame into a slot neither the newest frame
+   nor the session's claimed one holds. The session claims the newest
+   whole frame before reading it and marks it presented, so it never
+   shows a frame being written. The program draws the next frame once the
+   frame before its last one is presented: at most one frame ahead of the
+   display, paced by it, not by a timer.
+5. The session blits the frame into the tile and presents the damage
+   (`FbPresent`): the kernel copies it to the host and flushes it whole,
+   so the screen never shows a half-painted frame either. It prints
+   `prism: guest tile N fps, worst gap ..., renderer ..., show ...` every
+   two seconds.
+
+A side change rebuilds the device's objects at the new size, as a
+swapchain rebuild would. The frame is copied by the CPU twice (the
+readback and the session's blit); scanning out the GPU image directly is
+the compositor's job (GPU.md, #5825). The readback holds 128×128 at most
+(the ring's reply window), so a large tile shows the frame scaled up.
+
+test_prism_boot.sh's `vkcube-gpu` stage proves it on a Venus host: the
+tile shows Venus's clear colour and a lit face's many colours, it changes
+between frames, it stays the GPU's after `Ctrl-T`, and for six seconds
+every frame read from the display (QEMU's VNC server) carries one frame
+number in both stamped corners (none torn) and is not blank. The session's
+rate lines must reach `VKGPU_MIN_FPS`; Harland wakes a sleeper only on its
+100 Hz tick, which holds the tile near 50 fps (#6442).
 
 ## What Prism owns
 

@@ -78,6 +78,21 @@ the tics it walked, each within 10%: the pane reports the release, so the
 walk has no repeat gap. Prints `DOOM MENU`, `DOOM WALK`, `DOOM FRAMES`,
 `DOOM EXIT`, `DOOM PACE`, `DOOM FPS` and `PASS`.
 
+`--vkcube-gpu` runs the GPU guest-tile scenario, on the same Venus machine:
+`vkcube --gpu` at the prompt runs `vulkan-samples cube`, which names its
+Venus device on the terminal and shares the frames the host GPU draws with
+the session's guest tile. The tile must hold the GPU's clear colour and a
+face shaded across many colours (the session's own rasterizer draws six
+flat ones), and two frames a second apart must differ. For VKGPU_RATE_S
+every screen read off the display (`--vnc`) must show the cube (none
+blank) from one frame (none torn: the renderer stamps its frame number into
+the square's top-left and bottom-right pixels, and the two must agree), and
+the session's own
+`prism: guest tile ... fps` lines must show at least VKGPU_MIN_FPS. After
+the resize key the stacked tile must still show the GPU's cube. Prints
+`VKGPU DEVICE`, `VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`, `VKGPU FRAMES`,
+`VKGPU RESIZED` and `PASS`.
+
 `--vulkan-sweep` runs the GPU scenario instead, on a machine with a Venus
 virtio-gpu (test_prism_boot.sh's vulkan stage): after the login,
 `vulkan-samples sweep` at the prompt runs the samples catalog through the
@@ -158,6 +173,7 @@ import fbcon_screen  # noqa: E402
 import prism_art  # noqa: E402  (what the session draws from the art)
 import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 import stall_dump  # noqa: E402  (the kernel's state when a guest stops)
+import vnc_screen  # noqa: E402  (a GL display's screen, read over VNC)
 
 # The focused pane's rim.
 ACCENT = (0x7E, 0xC8, 0xE3)
@@ -410,6 +426,31 @@ VK_SPIN_HOLD_S = 1.2
 # (The cube's silhouette grows up to sqrt(2) as it turns, so the two frames
 # are not exactly half.)
 VK_EXTENT_RATIO = 0.85
+# The GPU guest tile (`--vkcube-gpu`): the line that runs the renderer, the
+# line it prints once its Venus device is open, the colour Venus clears its
+# frame to (vulkan-samples venus_draw CLEAR_R/CLEAR_B, R8G8B8A8_UNORM), and
+# how many colours a shaded face must show at least. The session's own cube
+# is six flat colours on black.
+VKGPU = "vkcube --gpu"
+VKGPU_DEVICE = "vkcube: drawing on Virtio-GPU Venus"
+VKGPU_CLEAR = (0x03, 0x03, 0x08)
+VKGPU_MIN_COLOURS = 16
+# The clear colour must fill at least this many scanned pixels of the tile.
+VKGPU_MIN_CLEAR = 200
+VKGPU_TIMEOUT_S = 60.0
+# How long the rate and the shown frames are watched, the rate the
+# session's guest-tile lines must reach, and the line itself.
+VKGPU_RATE_S = 6.0
+# open #6442: Harland wakes a sleeper only on its 100 Hz tick, so the
+# session shows at most every second tick (50 fps); the first window also
+# holds the start-up frame. Raise this to 58 when wakes are precise.
+VKGPU_MIN_FPS = 45.0
+VKGPU_RATE_LINE = re.compile(
+    r"prism: guest tile ([0-9.]+) fps, worst gap ([0-9.]+) ms, renderer ([0-9.]+) ms, "
+    r"show ([0-9.]+) ms a frame")
+# The blue of a stamped corner: the clear colour's, plus the frame number
+# mod 4 (vulkan-samples cube_run stamp_frame).
+VKGPU_STAMPS = range(VKGPU_CLEAR[2], VKGPU_CLEAR[2] + 4)
 # The DOOM scenario (`--doom`): a fullscreen program run from the terminal
 # takes the frame and must get the keyboard. Enter picks NEW GAME; Left
 # turns the player, so each turn is a new picture.
@@ -1931,6 +1972,81 @@ def cube_signature(
     return hsh
 
 
+def gpu_tile(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> tuple[int, int, int]:
+    """(clear pixels, colours, signature) of the GPU's square in `rect`:
+    how many scanned pixels are Venus's clear colour, how many distinct
+    colours lie inside the clear colour's bounding box besides it, and a
+    hash of that box's pixels, which a turned cube changes."""
+    x0, y0, w, h = rect
+    left, top, right, bottom = x0 + w, y0 + h, -1, -1
+    clear = 0
+    for y in range(y0, y0 + h, CUBE_STEP):
+        for x in range(x0, x0 + w, CUBE_STEP):
+            if pixel(rgb, width, x, y) == VKGPU_CLEAR:
+                clear += 1
+                left, top = min(left, x), min(top, y)
+                right, bottom = max(right, x), max(bottom, y)
+    if clear == 0:
+        return 0, 0, 0
+    colours = set()
+    hsh = 2166136261
+    for y in range(top, bottom + 1, CUBE_STEP):
+        for x in range(left, right + 1, CUBE_STEP):
+            p = pixel(rgb, width, x, y)
+            hsh = (hsh * 16777619 + p[0] * 17 + p[1] * 1907 + p[2] * 27449) & 0xFFFFFFFF
+            if p != VKGPU_CLEAR:
+                colours.add(p)
+    return clear, len(colours), hsh
+
+
+def tile_square(rect: tuple[int, int, int, int]) -> tuple[int, int, int]:
+    """(left, top, side) of the square a guest tile's frame fills in
+    content `rect`: its short side, centred (prism cube_surface
+    square_paint)."""
+    x, y, w, h = rect
+    side = min(w, h)
+    return x + (w - side) // 2, y + (h - side) // 2, side
+
+
+def frame_stamps(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> tuple[int, int] | None:
+    """The frame numbers (mod 4) stamped in the GPU square's top-left and
+    bottom-right pixels, or None when either corner is no stamp."""
+    left, top, side = tile_square(rect)
+    if side <= 0:
+        return None
+    stamps = []
+    for x, y in ((left, top), (left + side - 1, top + side - 1)):
+        r, g, b = pixel(rgb, width, x, y)
+        if (r, g) != VKGPU_CLEAR[:2] or b not in VKGPU_STAMPS:
+            return None
+        stamps.append(b - VKGPU_CLEAR[2])
+    return stamps[0], stamps[1]
+
+
+def gpu_rates(
+    lines: list[tuple[float, str]], since: float
+) -> list[tuple[float, float, float, float]]:
+    """(fps, worst gap ms, renderer ms, show ms) of each `prism: guest tile`
+    line read after `since`."""
+    rates = []
+    for at, text in lines:
+        m = VKGPU_RATE_LINE.search(text)
+        if at >= since and m:
+            rates.append(tuple(float(g) for g in m.groups()))
+    return rates
+
+
+def gpu_drawn(tile: tuple[int, int, int]) -> bool:
+    """Whether a gpu_tile reading is the GPU's shaded cube: its clear colour
+    and more colours than the session's flat faces."""
+    clear, colours, _sig = tile
+    return clear >= VKGPU_MIN_CLEAR and colours >= VKGPU_MIN_COLOURS
+
+
 def cube_inside(bounds: tuple[int, int, int, int, int], rect: tuple[int, int, int, int]) -> bool:
     """Whether every cube pixel lies inside `rect`."""
     left, top, right, bottom, _n = bounds
@@ -2597,15 +2713,19 @@ def send_splash_keys(qmp: fbcon_screen.Qmp) -> None:
         raise ConnectionError(f"input-send-event {SPLASH_KEYS}: {reply['error']}")
 
 
-def splash_marker_action(qmp: fbcon_screen.Qmp, shot: Path) -> Callable[[], None]:
+def splash_marker_action(
+    qmp: fbcon_screen.Qmp, shot: Path, serial_log: Path | None
+) -> Callable[[], None]:
     """What the reader does on SPLASH_MARKER: type the splash keys, then dump
     the screen to `shot`. With the boot already done the session keeps its
     splash up only its fade past the marker, which a loaded host's
-    screendump loop can miss; this dump is taken while it is up."""
+    screendump loop can miss; this dump is taken while it is up. A GL
+    display (the Venus machine) has no surface to dump, so the frame is
+    read out of guest memory instead."""
     def action() -> None:
         send_splash_keys(qmp)
         reply = qmp.call("screendump", filename=str(shot))
-        if "error" in reply:
+        if "error" in reply and not guest_screendump(qmp, serial_log, shot):
             raise ConnectionError(f"screendump on `{SPLASH_MARKER}`: {reply['error']}")
     return action
 
@@ -3151,6 +3271,8 @@ def watch(args: argparse.Namespace) -> int:
     vk_columns_extent = 0
     vk_spin_at = 0.0
     vk_spin_sig = 0
+    vk_frames = vk_torn = vk_blank = vk_host = 0
+    vnc: vnc_screen.VncScreen | None = None
     # The pointer trail check: only a machine with a tablet moves a pointer.
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
     # The flick's moves and the host's hold on the vCPUs while it ran.
@@ -3182,7 +3304,7 @@ def watch(args: argparse.Namespace) -> int:
             # The reader types them the moment it reads the marker: the
             # session keeps the splash up only SPLASH_FADE_MS after it, less
             # than a screendump of the splash can take under load.
-            tail.fire_on(SPLASH_MARKER, splash_marker_action(qmp, marker_shot))
+            tail.fire_on(SPLASH_MARKER, splash_marker_action(qmp, marker_shot, serial_log))
         while time.monotonic() < deadline:
             timeline.enter(phase)
             if qemu.poll() is not None:
@@ -3193,8 +3315,18 @@ def watch(args: argparse.Namespace) -> int:
             shot = shots / "shot.ppm"
             shot.unlink(missing_ok=True)
             with timeline.dump():
-                reply = qmp.call("screendump", filename=str(shot))
-                if "error" in reply or not shot.exists():
+                from_host = False
+                if args.vnc:
+                    with contextlib.suppress(OSError, ConnectionError):
+                        if vnc is None:
+                            vnc = vnc_screen.VncScreen(args.vnc, time.monotonic() + 5)
+                        vw, vh, vrgb = vnc.read()
+                        shot.write_bytes(b"P6\n%d %d\n255\n" % (vw, vh) + vrgb)
+                        from_host = True
+                if not from_host:
+                    reply = qmp.call("screendump", filename=str(shot))
+                    from_host = "error" not in reply and shot.exists()
+                if not from_host:
                     if not guest_screendump(qmp, serial_log, shot):
                         time.sleep(0.2)
                         continue
@@ -3325,6 +3457,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.dash:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "dash-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.vkcube_gpu:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "vkgpu-terminal"
                         time.sleep(0.1)
                         continue
                     if args.vulkan_sweep:
@@ -4320,6 +4457,104 @@ def watch(args: argparse.Namespace) -> int:
                     break
                 time.sleep(0.1)
                 continue
+            if phase == "vkgpu-terminal":
+                if terminal_ready(lines):
+                    save(shots, "vkgpu-terminal", shot, text)
+                    print("VKGPU TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(VKGPU)))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-split"
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-split":
+                pane = pane_rect("columns", 1, width, height)
+                tile = gpu_tile(rgb, width, content_rect(pane))
+                left = decode_pane(width, height, rgb, face, "columns", 0)
+                device = next((line.strip() for line in left if VKGPU_DEVICE in line), None)
+                if device is not None and gpu_drawn(tile):
+                    save(shots, "vkgpu-split", shot, note)
+                    print(f"VKGPU DEVICE {device}")
+                    print(f"VKGPU SPLIT clear {tile[0]} colours {tile[1]}")
+                    vk_spin_at = time.monotonic()
+                    vk_spin_sig = tile[2]
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-spin"
+                elif time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, "vkgpu-split", shot, note)
+                    shown = " | ".join(line.strip() for line in left[-4:] if line.strip())
+                    why = (f"`vkcube --gpu` showed no GPU cube within {VKGPU_TIMEOUT_S:.0f} s "
+                           f"(tile clear {tile[0]}, colours {tile[1]}); the terminal ends {shown}")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-spin":
+                if time.monotonic() - vk_spin_at >= VK_SPIN_HOLD_S:
+                    pane = pane_rect("columns", 1, width, height)
+                    tile = gpu_tile(rgb, width, content_rect(pane))
+                    if gpu_drawn(tile) and tile[2] != vk_spin_sig:
+                        save(shots, "vkgpu-spin", shot, note)
+                        print("VKGPU SPIN turned")
+                        phase_at = time.monotonic()
+                        vk_frames = vk_torn = vk_blank = vk_host = 0
+                        phase = "vkgpu-rate"
+                    elif time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                        save(shots, "vkgpu-spin", shot, note)
+                        why = f"the GPU cube did not change within {VKGPU_TIMEOUT_S:.0f} s"
+                        break
+                    vk_spin_at = time.monotonic()
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-rate":
+                content = content_rect(pane_rect("columns", 1, width, height))
+                vk_frames += 1
+                vk_host += from_host
+                stamps = frame_stamps(rgb, width, content)
+                if not gpu_drawn(gpu_tile(rgb, width, content)) or stamps is None:
+                    vk_blank += 1
+                    if vk_blank <= 3:
+                        save(shots, f"vkgpu-blank-{vk_blank}", shot, note)
+                elif stamps[0] != stamps[1]:
+                    vk_torn += 1
+                    if vk_torn <= 3:
+                        save(shots, f"vkgpu-torn-{vk_torn}", shot, note)
+                if time.monotonic() - phase_at < VKGPU_RATE_S:
+                    time.sleep(0.05)
+                    continue
+                rates = gpu_rates(tail.lines() if tail else [], phase_at)
+                for fps, gap, drawn, shown in rates:
+                    print(f"VKGPU RATE {fps:.1f} fps, worst gap {gap:.1f} ms, "
+                          f"renderer {drawn:.1f} ms, show {shown:.1f} ms")
+                print(f"VKGPU FRAMES {vk_frames} read ({vk_host} from the display, the rest from "
+                      f"guest memory), {vk_torn} torn, {vk_blank} blank")
+                slow = [r for r in rates if r[0] < VKGPU_MIN_FPS]
+                if vk_torn or vk_blank:
+                    why = f"{vk_torn} torn and {vk_blank} blank of {vk_frames} screens of the GPU tile"
+                    break
+                if not rates or slow:
+                    why = (f"the guest tile ran under {VKGPU_MIN_FPS:.0f} fps: "
+                           + (", ".join(f"{r[0]:.1f}" for r in rates) or "no rate line"))
+                    break
+                fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VK_RESIZE))
+                phase_at = time.monotonic()
+                phase = "vkgpu-resized"
+                continue
+            if phase == "vkgpu-resized":
+                pane = pane_rect("rows", 1, width, height)
+                tile = gpu_tile(rgb, width, content_rect(pane))
+                if gpu_drawn(tile):
+                    save(shots, "vkgpu-resized", shot, note)
+                    print(f"VKGPU RESIZED clear {tile[0]} colours {tile[1]}")
+                    print("PASS")
+                    rc = 0
+                    why = "pass"
+                    break
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, "vkgpu-resized", shot, note)
+                    why = (f"after the resize key the stacked tile showed no GPU cube within "
+                           f"{VKGPU_TIMEOUT_S:.0f} s (clear {tile[0]}, colours {tile[1]})")
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "vulkan-terminal":
                 if terminal_ready(lines):
                     save(shots, "vulkan-terminal", shot, text)
@@ -4864,6 +5099,20 @@ def main(argv: list[str]) -> int:
         help="with --dash: run HOST_RPERF -s on the host, start the guest's "
              "rperf sending to it before dash, and require rperf's NET cell "
              "above 0.00 (opt-in: see DASH_NET_SECONDS)",
+    )
+    w.add_argument(
+        "--vnc",
+        metavar="SOCKET",
+        help="read the screen over QEMU's VNC server at this unix socket: on a "
+             "GL display it is what the display shows, where guest memory is "
+             "the session's back buffer",
+    )
+    w.add_argument(
+        "--vkcube-gpu",
+        action="store_true",
+        help="the GPU guest-tile scenario: `vkcube --gpu` in the terminal, on "
+             "a Venus virtio-gpu, shows the host GPU's shaded cube in the "
+             "guest tile, turning, and again after the resize key",
     )
     w.add_argument(
         "--vulkan-sweep",

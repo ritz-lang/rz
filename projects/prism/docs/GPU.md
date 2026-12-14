@@ -146,7 +146,10 @@ Harland's kernel driver (`kernel/src/drivers/virtio/gpu.ritz`). That driver
 probes the device, negotiates the features below (recording what the
 device offers), sets up the control and cursor queues, records the
 shared-memory capability, and shows scanout 0's frame with
-`TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`. Venus adds:
+`TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`: the damaged rectangle when the
+display's owner presents (`FbPresent`, `fb_present` in
+`ritzlib/frame.ritz`; the session presents after each paint), the whole
+frame on a 30 Hz tick until it first does. Venus adds:
 
 | Piece | What it is (virtio 1.2 §5.7, plus Linux's `virtio_gpu.h` for blob and context-init) |
 |---|---|
@@ -174,7 +177,9 @@ session grants it a copy holding WRITE alone when the app registry lists
 (`broker/session.ritz`, `protocol/control.ritz`). test_prism_boot.sh's
 `gpu` stage shows both on a virtio-gpu with `/bin/gpu-probe`. A program
 in a terminal pane reaches the session through prismterm's relay, which
-carries no answer, so it has no GPU in a split session yet.
+carries no answer, so it has no GPU in a split session yet. In the v1 desktop
+(`make prism`) the shell inherits the session's GPU, and `vkcube --gpu`
+shows the first frames on screen a GPU drew: VULKAN.md, "The GPU's cube".
 
 ### The guest Vulkan driver: a Venus encoder in Ritz
 

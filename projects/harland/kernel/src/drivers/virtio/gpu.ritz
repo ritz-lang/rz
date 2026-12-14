@@ -18,6 +18,15 @@
 # collects the pair on a later tick. Bring-up runs before the tick looks at
 # the device, and polls each command to completion.
 #
+# The tick does not know when a frame is finished, so a pair it sends while
+# the session paints shows half a frame. A display owner that paints whole
+# frames presents them instead (virtio_gpu_present, the fb_present
+# syscall): the rect it painted is transferred and flushed, and the call
+# returns once the device has both, so its next paint lands after the copy.
+# The guest frame is the back buffer, the host resource the front. From the
+# first present the tick stands down until the display epoch changes
+# (gpu_frame.ritz Presenter).
+#
 # The device raises a display event when the host's window changes size.
 # The tick only notes it: following it allocates and maps a frame, which an
 # interrupt must not. The display owner's input read follows it
@@ -45,6 +54,7 @@ import mm.vmm { phys_to_virt }
 import drivers.pci { PciDevice, pci_find_virtio, pci_disable_intx, VIRTIO_DEVICE_GPU }
 import drivers.display.mod {
     FrameRun, display_init, display_console_start, display_can_retire, display_change,
+    display_epoch,
 }
 import drivers.display.boot_fb { PIXEL_FORMAT_BGRX }
 import arch.x86_64.apic { lapic_is_bsp }
@@ -57,7 +67,9 @@ import drivers.virtio.common {
     vio_features_ok, vio_setup_queue, vio_device_ready, vio_read_config32, vio_write_config32,
     vio_shm_region, vq_notify,
 }
-import drivers.virtio.gpu_frame { FrameLayout, FlushPacer, frame_layout, response_of }
+import drivers.virtio.gpu_frame {
+    FrameLayout, FlushPacer, Presenter, frame_layout, present_rect, response_of,
+}
 import virtio_abi.virtq {
     Virtqueue, vq_free_desc, vq_get_desc, vq_get_used,
 }
@@ -151,6 +163,7 @@ struct GpuState
     resource: u32           # the resource on the scanout
     layout: FrameLayout
     pacer: FlushPacer
+    presenter: Presenter    # whether the display owner presents its own frames
     pair_heads: u32         # descriptor chains of the pair in flight not yet collected
     refusals: u64           # tick pairs the device answered with an error
     user_owed: bool         # slot 3 is still in the device
@@ -226,7 +239,8 @@ pub fn virtio_gpu_tick()
         Reap => reap_pair()
         Send =>
             note_events(take_events())
-            send_pair()
+            if g_gpu.presenter.tick_flushes(display_epoch())
+                send_pair()
     spin_unlock(@g_gpu_lock, guard)
 
 # True when the device raised a display change no follow has taken yet:
@@ -415,6 +429,7 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
     show_scanout()?
     probe_capset()
     g_gpu.pacer = FlushPacer.new(FLUSH_TICKS)
+    g_gpu.presenter = Presenter.new()
     g_gpu.pair_heads = 0
     g_gpu.refusals = 0
     g_gpu.user_owed = false
@@ -572,6 +587,62 @@ fn drain_quiet(deadline: u64) -> bool
         else
             cpu_pause()
     true
+
+# Whether a present reached the screen. NotVirtio is a frame no device
+# copies (a GOP framebuffer): there is nothing to present.
+pub enum Presented
+    Shown
+    Nothing             # the rect has no pixel on the frame
+    NotVirtio
+
+# The display owner's present: transfer the w-by-h rect at (x, y), clipped to
+# the frame, to the scanout's resource and flush it, both in one notify, and
+# return once the device has answered both. Err(Io) when the device does
+# not answer by the deadline (the tick collects what is left) or refuses
+# either command. The caller has checked the capability.
+pub fn virtio_gpu_present(x: u64, y: u64, w: u64, h: u64) -> Result<Presented, Errno>
+    if not g_gpu.ready
+        return Ok(Presented.NotVirtio)
+    let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
+    let guard: SpinGuard = match acquire_gpu(deadline)
+        Some(g) => g
+        None => return Err(Errno.Io)
+    let shown: Result<Presented, Errno> = present_locked(x, y, w, h, deadline)
+    spin_unlock(@g_gpu_lock, guard)
+    shown
+
+# The body of virtio_gpu_present. The caller holds g_gpu_lock.
+fn present_locked(x: u64, y: u64, w: u64, h: u64, deadline: u64) -> Result<Presented, Errno>
+    g_gpu.presenter.presented(display_epoch())
+    let rect: GpuRect = match present_rect(@g_gpu.layout, x, y, w, h)
+        Some(r) => r
+        None => return Ok(Presented.Nothing)
+    if not drain_quiet(deadline)
+        return Err(Errno.Io)
+    if g_gpu.ctrl.free_count < PAIR_DESCRIPTORS
+        return Err(Errno.Io)
+    let transfer = GpuRequest.TransferToHost2d {
+        rect: rect, offset: g_gpu.layout.offset_of(rect), resource: g_gpu.resource,
+    }
+    let flush = GpuRequest.ResourceFlush { rect: rect, resource: g_gpu.resource }
+    if not post(SLOT_TRANSFER, @transfer)
+        return Err(Errno.Io)
+    g_gpu.pair_heads = 1
+    if post(SLOT_FLUSH, @flush)
+        g_gpu.pair_heads = 2
+    vq_notify(g_gpu.ctrl)
+    g_gpu.pacer.sent()
+    while g_gpu.pair_heads > 0
+        if reclaim_one()
+            g_gpu.pair_heads -= 1
+        else if deadline_passed(deadline)
+            return Err(Errno.Io)
+        else
+            cpu_pause()
+    g_gpu.pacer.done()
+    if not answered_ok(SLOT_TRANSFER) or not answered_ok(SLOT_FLUSH)
+        return Err(Errno.Io)
+    Ok(Presented.Shown)
 
 # One userspace control command in slot 3. Copies `cmd` into the driver's
 # slot and copies the response back. The command is not copied back: the

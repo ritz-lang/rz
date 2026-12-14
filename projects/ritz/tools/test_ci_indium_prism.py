@@ -1021,11 +1021,25 @@ def test_splash_marker_types_the_keys_then_dumps_the_splash(tmp_path):
             return {"return": {}}
 
     shot = tmp_path / "splash-marker.ppm"
-    ps.splash_marker_action(Qmp(), shot)()
+    ps.splash_marker_action(Qmp(), shot, None)()
     assert calls == [
         ("input-send-event", {"events": ps.splash_burst(ps.SPLASH_KEYS)}),
         ("screendump", {"filename": str(shot)}),
     ]
+
+    # A GL display has no surface to dump (`no surface`); with no frame
+    # named in the serial log to read out of guest memory instead, the dump
+    # on the marker fails rather than pass with no picture.
+    class GlQmp:
+        def call(self, cmd: str, **args) -> dict:
+            if cmd == "screendump":
+                return {"error": {"desc": "no surface"}}
+            return {"return": {}}
+
+    serial = tmp_path / "serial.log"
+    serial.write_text("no frame named here\n")
+    with pytest.raises(ConnectionError, match="no surface"):
+        ps.splash_marker_action(GlQmp(), tmp_path / "splash-marker.ppm", serial)()
 
 
 @pytest.mark.unit
