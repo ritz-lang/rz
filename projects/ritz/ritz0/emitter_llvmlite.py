@@ -1526,6 +1526,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 for name, (_, fn_def) in self.functions.items():
                     if name.startswith(fn_name + '$'):
                         return fn_def.ret_type
+                return None
+            # `(s.f)(x)`: a call through a fn value its callee's type names.
+            callee_type = resolve_alias_in(self._infer_ritz_type(expr.func), self.type_aliases)
+            if isinstance(callee_type, rast.FnType):
+                return callee_type.ret
             return None
         elif isinstance(expr, rast.Field):
             # Field access - resolve struct type and return field type

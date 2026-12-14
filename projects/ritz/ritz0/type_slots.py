@@ -213,6 +213,24 @@ class SlotInferMixin:
             if slot.name in ('Option', 'Result') and part is not None and part < len(slot.args):
                 self._infer_into(expr.args[0], slot.args[part])
 
+    def _carrier_payload(self, expr: rast.Call) -> Optional[List[Optional[rast.Type]]]:
+        """The slots of carrier constructor `expr`'s payload, when it is the
+        carrier its slot names (_infer_into): `Ok(None)` landing in a
+        Result<Option<T>, E> puts its `None` in an Option<T>, however many
+        user enums declare an `Ok`.  None when `expr` is no carrier."""
+        if expr is not self._carrier_in_slot or self._carrier_slot is None:
+            return None
+        slot = self._resolve_alias(self._carrier_slot)
+        name = bare_variant_name(expr)
+        enum = self.enums.get(slot.name)
+        if enum is not None:
+            return self._payload_slots(enum, name, slot.args)
+        # The emitter's own Option / Result, undeclared here.
+        part = {'Some': 0, 'Ok': 0, 'Err': 1}.get(name)
+        if part is None or part >= len(slot.args):
+            return None
+        return [slot.args[part]]
+
     def _carrier_args(self, expr: rast.Expr, enum_name: str) -> Optional[List[rast.Type]]:
         """The type arguments of the `enum_name` slot `expr` is the carrier
         constructor in (_infer_into), else None."""
@@ -231,14 +249,26 @@ class SlotInferMixin:
         generic enum: ritzlib's `Ok(None)` in a `Result<Option<T>, E>` slot
         types its payload into `Option<T>`, not the bare `T`."""
         enum = self.enums.get(enum_name) if enum_name else None
-        found = next((v for v in enum.variants if v.name == variant), None) if enum else None
+        fields = self._payload_slots(enum, variant, type_args) if enum else []
+        return self._infer_payload(args, fields)
+
+    def _infer_payload(self, args: List[rast.Expr],
+                       fields: List[Optional[rast.Type]]) -> List[rast.Type]:
+        """The types of a variant's `args`, each landing in its field."""
+        return [self._infer_into(arg, fields[i] if i < len(fields) else None)
+                for i, arg in enumerate(args)]
+
+    def _payload_slots(self, enum, variant: str,
+                       type_args: Optional[List[rast.Type]]) -> List[rast.Type]:
+        """`enum`'s `variant`'s fields, at `type_args` when they fill its
+        type params."""
+        found = next((v for v in enum.variants if v.name == variant), None)
         fields = found.fields if found is not None else []
-        params = enum.type_params if enum else []
+        params = enum.type_params or []
         if type_args and len(type_args) == len(params):
             subst = dict(zip(params, type_args))
             fields = [self._subst_type(f, subst) for f in fields]
-        return [self._infer_into(arg, fields[i] if i < len(fields) else None)
-                for i, arg in enumerate(args)]
+        return fields
 
     def _variant_type(self, expr: rast.Expr, name: str, args: List[rast.Expr],
                       arg_types: List[rast.Type]) -> rast.Type:

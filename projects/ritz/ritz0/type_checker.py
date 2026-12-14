@@ -1022,8 +1022,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 # A bare `V(x)` of a name several enums declare says nothing
                 # about which: _check_parts knows when a slot does.
                 only = self.variant_owners[fn_name] == 1 and '$' not in enum_name
-                arg_types = self._check_payload(expr.args, enum_name if only else None, fn_name,
-                                                self._carrier_args(expr, enum_name))
+                carrier = self._carrier_payload(expr)
+                if carrier is not None:
+                    arg_types = self._infer_payload(expr.args, carrier)
+                else:
+                    arg_types = self._check_payload(expr.args, enum_name if only else None, fn_name,
+                                                    self._carrier_args(expr, enum_name))
                 return self._variant_type(expr, fn_name, expr.args, arg_types)
 
             # Look up function
@@ -1075,8 +1079,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # Indirect call: type the callee for the table, since the emitter
             # reads a `(p as EfiFn2)(...)` cast's callconv off it,
             # and the args.
-            self._quiet_type(expr.func)
+            # A fn-typed callee (`(self.fetch)(url)`) says what the call
+            # returns, so a match on it binds its arms' payloads.
+            callee = self._quiet_type(expr.func)
             self._infer_args(expr)
+            if isinstance(callee, rast.FnType):
+                return callee.ret or rast.NamedType(expr.span, 'void', [])
             return rast.NamedType(expr.span, 'unknown', [])
 
     def _check_call_args(self, expr: rast.Call, fn_name: str, fn_sig) -> List[rast.Type]:

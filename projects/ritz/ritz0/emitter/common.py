@@ -75,8 +75,8 @@ class MatchHasNoValue(EmitError, AttributeError):
     None)` probes still answer "no value" as they did for ir.Undefined; only
     a consumer that really reads the value's type gets the located error."""
 
-    def __init__(self, span: Optional[rast.Span]):
-        super().__init__(MATCH_HAS_NO_VALUE, span)
+    def __init__(self, span: Optional[rast.Span], message: str = MATCH_HAS_NO_VALUE):
+        super().__init__(message, span)
 
 
 class NoValue:
@@ -99,7 +99,10 @@ class NoValue:
         if name.startswith("__"):
             raise AttributeError(name)
         if self.why is not None:
-            raise self.why
+            # The arms' own error, located at the arm, and still an
+            # AttributeError to a `getattr(v, 'type', None)` probe: a nested
+            # match in a statement match's arm is probed, not read.
+            raise MatchHasNoValue(self.why.span, self.why.message)
         raise MatchHasNoValue(self.span)
 
     def __repr__(self):

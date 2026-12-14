@@ -879,10 +879,37 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             self._want_method(None, expr.method)
             return
         recv_type = self._type_of(recv)
-        if recv_type is None and isinstance(recv, rast.Ident):
-            # A `for` binding the typing table leaves untyped (§6.3).
-            recv_type = self._for_bindings.get(recv.name)
+        if recv_type is None:
+            recv_type = self._from_for_binding(recv)
         self._want_method(recv_type, expr.method)
+
+    def _from_for_binding(self, expr: rast.Expr) -> Optional[rast.Type]:
+        """The type of a `for` binding the typing table leaves untyped
+        (§6.3), or of a field path off one (`m.value`), from the struct's
+        declaration.  None for anything else: unknown, so the call is wild,
+        and a `.clone()` wanted on every Vec instance."""
+        if isinstance(expr, rast.Grouped):
+            return self._from_for_binding(expr.expr)
+        if isinstance(expr, rast.Ident):
+            return self._for_bindings.get(expr.name)
+        if not isinstance(expr, rast.Field):
+            return None
+        base = self._from_for_binding(expr.expr)
+        while isinstance(base, (rast.RefType, rast.PtrType)):
+            base = base.inner
+        if not isinstance(base, rast.NamedType):
+            return None
+        base = self._instance_of_mangled(base)
+        struct_def = self.struct_defs.get(base.name)
+        if struct_def is None:
+            return None
+        params = struct_def.type_params or []
+        if len(params) != len(base.args):
+            return None
+        for name, ty in struct_def.fields:
+            if name == expr.field:
+                return TypeSubstitution(dict(zip(params, base.args))).apply(ty) if params else ty
+        return None
 
     def _want_method(self, receiver: Optional[rast.Type], method: str) -> None:
         """A call names `method` on `receiver`, a type (None: unknown)."""
