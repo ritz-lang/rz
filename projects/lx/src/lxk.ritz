@@ -9,7 +9,7 @@
 # halts so the host can finish the read.
 
 import ritzlib.fmt.fill { Fill, fill_into }
-import ritzlib.harland.abi { FileKind }
+import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.harland.stat { Stat }
 import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
 import ritzlib.option { Option }
@@ -71,7 +71,7 @@ import lib.layout {
     FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
     PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS, PC_USER_SAVE,
     TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
-    MSR_KERNEL_GS_BASE, PC_CPU, PC_CUR,
+    MSR_KERNEL_GS_BASE, PC_CPU, PC_CUR, PC_IDLE, PC_PARK, CONCURRENT_GPA, GUEST_VCPUS,
 }
 import lib.linux {
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
@@ -289,6 +289,7 @@ const POLL_HUP_BIT: u8 = 16
 # The longest poll timeout kept, as nanosleep caps its sleep.
 const POLL_SEC_CAP: i64 = 100000
 const SLICE_MS: i64 = 50
+const IPI_VECTOR: i64 = 0xF0          # the vector a sibling's wake-up IPI injects
 const NS_PER_MS: i64 = 1000000
 const SIGKILL_NUM: i64 = 9
 const SIGPIPE_NUM: i64 = 13
@@ -389,6 +390,14 @@ fn put_byte(addr: u64, b: u8)
 fn load_byte(addr: u64) -> u8
     let p: *u8 = addr as *u8
     *p
+
+fn load_u32(addr: u64) -> u32
+    let p: *u32 = addr as *u32
+    *p
+
+fn store_u32(addr: u64, value: u32)
+    let p: *u32 = addr as *u32
+    *p = value
 
 # A guest descriptor in range, or -1.
 fn fd_slot(fd: u64) -> i64
@@ -3102,6 +3111,7 @@ fn wake_parent(slot: i64)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 fn park_halt() -> i64
+    store_u32(cpu_page() + PC_PARK, 1)
     unlock_kernel()
     store_u64(PARK_GPA, 1)
     while true
@@ -3134,13 +3144,26 @@ fn schedule()
                 adopt(n)
                 return
             NextRun.Idle =>
-                if host_waiter() and not other_cpu_ready() and not ring_is_pending()
+                if concurrent()
+                    idle_concurrent()
+                else if host_waiter() and not other_cpu_ready() and not ring_is_pending()
                     host_progress()
                 else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
                     plant(g_cur)
                     return
                 else
                     let _parked: i64 = park_halt()
+
+# Idle with the other vCPUs running too: a read the host must finish is
+# a park, a wait only the host can end is host_progress, and otherwise the
+# vCPU sleeps until it is given a task.
+fn idle_concurrent()
+    if ring_is_pending()
+        let _parked: i64 = park_halt()
+    else if host_waiter()
+        host_progress()
+    else
+        idle_wait()
 
 fn finish(result: i64)
     if not task_ok(g_cur)
@@ -3691,7 +3714,7 @@ fn linux_fork() -> i64
     g_tasks[child].clear_tid = 0
     g_tasks[child].files = child
     g_tasks[child].vm = child
-    g_tasks[child].vcpu = g_tasks[g_cur].vcpu
+    g_tasks[child].vcpu = process_vcpu()
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].sleep_left = 0
@@ -4347,6 +4370,7 @@ fn install_idt()
     write_gate(14, pf_entry as u64)
     write_gate(13, gp_entry as u64)
     write_gate(6, ud_entry as u64)
+    write_gate(IPI_VECTOR, ipi_entry as u64)
     put_byte(IDTR_GPA, 0xFF as u8)
     put_byte(IDTR_GPA + 1, 0x0F as u8)
     store_u64(IDTR_GPA + 2, IDT_GPA)
@@ -4409,10 +4433,48 @@ fn lock_kernel()
         g_anon = g_tasks[vm].anon
 
 # Keep this vCPU's task and its memory state, then drop the kernel lock.
+# Every idle vCPU that now has a task to run is woken.
 fn unlock_kernel()
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     snapshot()
+    var kicks: [LXK_CPUS]bool = [false; LXK_CPUS]
+    for cpu in 0..LXK_CPUS
+        if cpu != g_cpu
+            match percpu_page(cpu)
+                Some(page) =>
+                    if load_u32(page + PC_IDLE) != 0 and ready_on(cpu)
+                        store_u32(page + PC_IDLE, 0)
+                        kicks[cpu] = true
+                None => unreachable("every vCPU below LXK_CPUS has a page")
     atomic_store(@g_kernel_lock, 0)
+    for cpu in 0..LXK_CPUS
+        if kicks[cpu]
+            let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+
+# True when the host runs the vCPUs at once (layout.CONCURRENT_GPA).
+fn concurrent() -> bool
+    load_u64(CONCURRENT_GPA) != 0
+
+# True when vCPU `cpu` has a task ready to run.
+fn ready_on(cpu: i64) -> bool
+    for i in 0..g_task_cap
+        if g_tasks[i].vcpu == cpu
+            match kind_of_task(i)
+                RunKind.Ready => return true
+                RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+    false
+
+# Nothing to run here while another vCPU works: sleep in VmIdle, without
+# the lock, until a vCPU that readies a task here sends the IPI. The flag is
+# set under the lock, so a wake cannot fall between the check and the sleep;
+# one sent before VmIdle ends it at once.
+fn idle_wait()
+    let page: u64 = cpu_page()
+    store_u32(page + PC_IDLE, 1)
+    unlock_kernel()
+    let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
+    lock_kernel()
+    store_u32(page + PC_IDLE, 0)
 
 # The futex word is per address space. The low 48 bits are the user
 # address; the vm index keeps a forked process from waking another.
@@ -4556,7 +4618,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].clear_tid = clear
             g_tasks[child].files = files
             g_tasks[child].vm = g_tasks[g_cur].vm
-            g_tasks[child].vcpu = 1
+            g_tasks[child].vcpu = thread_vcpu()
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
             g_tasks[child].sleep_left = 0
@@ -4580,8 +4642,26 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                     g_tasks[child].kind = RunKind.Free
                     return wrote_child
             g_tasks[child].kind = RunKind.Ready
-            store_u64(VCPU1_GPA, 1)
+            if g_tasks[child].vcpu != 0
+                store_u64(VCPU1_GPA, 1)
             pid
+
+# The vCPU a new thread runs on. When the vCPUs run at once, a thread
+# shares its process's: lxk edits an address space's tables on the vCPU
+# that runs it and has no shootdown for another. Taking turns, threads go
+# to vCPU 1.
+fn thread_vcpu() -> i64
+    if concurrent()
+        return g_tasks[g_cur].vcpu
+    1
+
+# The vCPU a forked process runs on: the next one, when the vCPUs run at
+# once (its tables are its own); its parent's otherwise.
+fn process_vcpu() -> i64
+    let parent: i64 = g_tasks[g_cur].vcpu
+    if concurrent()
+        return (parent + 1) % GUEST_VCPUS
+    parent
 
 fn linux_yield() -> i64
     if task_ok(g_cur)
@@ -7517,6 +7597,13 @@ pub fn gp_entry()
         hlt
         jmp 1b
 
+# The wake-up IPI. Its work was done by VmIdle returning, so it only
+# returns; it touches no register and no GS.
+[[naked]]
+pub fn ipi_entry()
+    asm x86_64:
+        iretq
+
 # Invalid opcode. No error code, so a zero keeps the call aligned.
 [[naked]]
 pub fn ud_entry()
@@ -7544,14 +7631,19 @@ pub fn ud_entry()
         jmp 1b
 
 # A parked vCPU starts here. The host sets the instruction pointer to this
-# entry, which points GS base at the page of the vCPU the host names at
-# CPU_GPA (masked to LXK_CPUS - 1), takes that page's kernel stack, applies
-# finished reads, and sysrets into whichever task schedule planted.
+# entry. A vCPU keeps its GS base (its page) across parks; on its first
+# entry it has none, and takes the page of the vCPU the host names at
+# CPU_GPA (masked to LXK_CPUS - 1). It takes that page's kernel stack,
+# applies finished reads, and sysrets into whichever task schedule planted.
 [[naked]]
 pub fn lxk_vcpu_entry()
     asm x86_64:
         mov $0x18, %eax
         mov %ax, %ss
+        movl $0xC0000101, %ecx
+        rdmsr
+        orl %edx, %eax
+        jnz 1f
         movabs $0x103200, %rax
         movq (%rax), %rax
         andq $3, %rax
@@ -7560,8 +7652,8 @@ pub fn lxk_vcpu_entry()
         addq %rdx, %rax
         movq %rax, %rdx
         shrq $32, %rdx
-        movl $0xC0000101, %ecx
         wrmsr
+        1:
         movq %gs:0xF8, %rsp
         call lxk_on_resume
         movq %gs:0x78, %r11
