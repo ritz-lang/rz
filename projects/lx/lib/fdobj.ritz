@@ -6,6 +6,7 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.uring { IoRing }
 import lib.fd { FD_CAP }
 
 # Why a read or a write of an object is refused.
@@ -84,6 +85,9 @@ pub enum TimerArm
     Relative                # from now
     Absolute                # a time on the clock (TFD_TIMER_ABSTIME)
 
+fn saturating_sub(a: u64, b: u64) -> u64
+    if b > a then 0 else a - b
+
 fn saturating_add(a: u64, b: u64) -> u64
     if b > U64_MAX - a
         return U64_MAX
@@ -98,6 +102,7 @@ pub struct TimerFd
     clock: i64              # a Linux clock id
     deadline_ns: Option<u64>
     interval_ns: u64
+    anchored: bool          # armed at a time on the clock, not after an interval
 
 impl TimerFd
     # A disarmed timer on the monotonic clock.
@@ -106,7 +111,7 @@ impl TimerFd
 
     # A disarmed timer on Linux clock `clock`.
     pub fn on(clock: i64) -> TimerFd
-        TimerFd { clock: clock, deadline_ns: None, interval_ns: 0 }
+        TimerFd { clock: clock, deadline_ns: None, interval_ns: 0, anchored: false }
 
     # The setting at `now`: the time left, and the period.
     pub fn current(self: @TimerFd, now: u64) -> TimerSetting
@@ -126,7 +131,33 @@ impl TimerFd
         self.deadline_ns = match how
             Relative => Some(saturating_add(now, setting.value_ns))
             Absolute => Some(setting.value_ns)
+        self.anchored = how == TimerArm.Absolute
         old
+
+    # The clock was set from `before` to `after`. A timer armed at a time on
+    # it still fires then; one armed for an interval keeps the interval, so
+    # its deadline moves with the clock.
+    pub fn clock_set(self: @&TimerFd, before: u64, after: u64)
+        if self.anchored
+            return
+        let deadline: u64 = match self.deadline_ns
+            Some(d) => d
+            None => return
+        if after >= before
+            self.deadline_ns = Some(saturating_add(deadline, after - before))
+        else
+            self.deadline_ns = Some(saturating_sub(deadline, before - after))
+
+    # Linux alarm replaces ITIMER_REAL, rounding a pending fraction up
+    # when it is at least half a second or the only time left.
+    pub fn alarm(self: @&TimerFd, now: u64, seconds: u32) -> u64
+        let second: u64 = 1000000000
+        let setting: TimerSetting = TimerSetting { value_ns: (seconds as u64) * second, interval_ns: 0 }
+        let old: TimerSetting = self.arm(now, setting, TimerArm.Relative)
+        let whole: u64 = old.value_ns / second
+        if old.value_ns > 0 and (whole == 0 or old.value_ns % second >= second / 2)
+            return whole + 1
+        whole
 
     # Whether a read at `now` would return.
     pub fn due(self: @TimerFd, now: u64) -> bool
@@ -159,8 +190,37 @@ impl TimerFd
         self.deadline_ns = Some(saturating_add(deadline, periods * self.interval_ns))
         periods
 
+# The open description is shared across fork and dup.
+pub struct MemoryFile
+    root: u64
+    size: u64
+    position: u64
+
+impl MemoryFile
+    pub fn new() -> MemoryFile
+        MemoryFile { root: 0, size: 0, position: 0 }
+
+    pub fn seek(self: @&MemoryFile, delta: i64, whence: u64) -> Option<i64>
+        if whence > 2
+            return None
+        var base: i64 = 0
+        if whence == 1
+            base = self.position as i64
+        if whence == 2
+            base = self.size as i64
+        if delta > 0 and base > 9223372036854775807 - delta
+            return None
+        let next: i64 = base + delta
+        if next < 0
+            return None
+        self.position = next as u64
+        Some(next)
+
 # One object a descriptor names. A signalfd is the mask of signals it reads.
 pub enum Obj
+    Memory(MemoryFile)
+    Mqueue(i64, u64)
+    Uring(IoRing)
     Event(EventFd)
     Timer(TimerFd)
     Signal(u64)

@@ -76,7 +76,8 @@ the session must already be able to reach `host`.
 ### Run (C5-C7)
 - The island's root is a NAMESPACE capability narrowed to the container rootfs
   (U5). Bind mounts are additional plain mounts, as USERS.md decided.
-  **In lx now:** `lx --root DIR [-v HOST:GUEST]... PATH ARGS...`
+  **In lx now:** `lx [--cpus N] [--memory MIB] [--user root] --root DIR
+  [-v HOST:GUEST]... PATH ARGS...`
   (`lx/lib/island.ritz`). Before the guest starts, lx narrows its NAMESPACE
   capabilities to the root and each bind's host directory and closes the
   rest, so lxk and a guest's own hypercall alike reach nothing else of the

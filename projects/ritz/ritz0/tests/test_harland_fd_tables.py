@@ -146,6 +146,14 @@ pub fn blob_id_is_zero(id: *BlobId) -> bool
         i = i + 1
     true
 
+pub fn blob_id_eq(a: *BlobId, b: *BlobId) -> bool
+    var i: i32 = 0
+    while i < 32
+        if (*a).hash[i] != (*b).hash[i]
+            return false
+        i = i + 1
+    true
+
 pub fn blob_id_copy(src: *BlobId) -> BlobId
     var dst: BlobId
     var i: i32 = 0
@@ -364,6 +372,9 @@ pub fn kfs_rmdir(path: StrView) -> Result<(), Errno>
 
 pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     Err(Errno.NoEnt)
+
+pub fn kfs_chmod(path: StrView, mode: u32) -> Result<(), Errno>
+    Ok(())
 
 pub fn kfs_persist_mkdir(path: StrView) -> i32
     0
@@ -594,7 +605,9 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               # methods (starts_with, get, skip); they live here.
               str(RITZ_ROOT / "ritzlib" / "strview.ritz"),
               # strview's byte classes.
-              str(RITZ_ROOT / "ritzlib" / "ascii.ritz")]
+              str(RITZ_ROOT / "ritzlib" / "ascii.ritz"),
+              # fs/syscall.ritz's rename hands a path to span_from_strview.
+              str(RITZ_ROOT / "ritzlib" / "span.ritz")]
 
 # --- FdTable (fs/fd.ritz) ---------------------------------------------------------
 

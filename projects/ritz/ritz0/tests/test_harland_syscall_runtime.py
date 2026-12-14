@@ -79,6 +79,7 @@ AREAS = {
         "sys_ftruncate_handler", "sys_link_handler", "sys_symlink_handler",
         "sys_readlink_handler", "sys_lstat_handler",
         "sys_utimensat_handler", "sys_statfs_handler",
+        "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -350,8 +351,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # 0x80A); 124 with VcpuStart and VcpuWait (0xC09, 0xC0A, a vCPU on a
     # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
     # process is refused: only a guest makes them; 125 with FbPresent
-    # (0x707).
-    assert len(regs) == 125, regs
+    # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E).
+    assert len(regs) == 127, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

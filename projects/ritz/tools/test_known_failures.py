@@ -140,6 +140,16 @@ def test_every_checked_in_entry_parses():
         assert e.path.name == f"{e.agast}.toml"
 
 
+def lx_gate_checks() -> set[str]:
+    """The units harland's lx_gate gives the cases of its expected tables."""
+    sys.path.insert(0, str(WORKSPACE / "projects" / "harland" / "tools"))
+    try:
+        import lx_gate
+    finally:
+        sys.path.pop(0)
+    return lx_gate.checks()
+
+
 @pytest.mark.unit
 def test_every_checked_in_entry_names_something_that_exists():
     """An entry for a unit that is gone is dead weight that reads as debt."""
@@ -164,10 +174,13 @@ def test_every_checked_in_entry_names_something_that_exists():
             assert "ritz1_bootstrap" not in src.read_text(), (
                 f"{e}: {rel} now runs ritz1, so the replay no longer judges it")
         elif e.gate == "boot":
-            # The script exists and still makes the check it names.
+            # The script exists and still makes the check it names, or
+            # lx_gate names it: a guest-suite case and its failure status.
             script, check = e.unit.split()
             assert (WORKSPACE / "projects" / script).is_file(), e
-            assert check in (WORKSPACE / "projects" / script).read_text(), e
+            case = e.unit.rpartition("-")[0]
+            assert (check in (WORKSPACE / "projects" / script).read_text()
+                    or case in lx_gate_checks()), e
         elif e.gate == "regression":
             keys = {str(p.relative_to(ritz / "examples")).replace("/", "_")
                     for p in (ritz / "examples").glob("**/") if "build" not in p.parts}

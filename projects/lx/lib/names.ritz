@@ -1,0 +1,130 @@
+# Within one Linux VM, hard links share the inode number the first name
+# already had. Ordinary files need no slot until a second name is made.
+import ritzlib.option { Option }
+
+const NAME_CAP: i64 = 512
+
+struct Alias
+    name: u64
+    ino: u64
+
+struct AccessStamp
+    ino: u64
+    ns: u64
+
+pub struct FileNames
+    stamps: [NAME_CAP]AccessStamp
+    used: i64
+    next: i64
+    entries: [NAME_CAP]Alias
+    count: i64
+
+impl FileNames
+    pub fn empty() -> FileNames
+        var names: FileNames
+        names.count = 0
+        names.used = 0
+        names.next = 0
+        names
+
+    # Harland stores only mtime. Keep an inode's distinct access time
+    # across calls in this VM, evicting in rotation at capacity.
+    fn stamp(self: @FileNames, ino: u64) -> Option<i64>
+        for i in 0..self.used
+            if self.stamps[i].ino == ino
+                return Some(i)
+        None
+
+    pub fn access(self: @FileNames, ino: u64) -> Option<u64>
+        let i: i64 = self.stamp(ino)?
+        Some(self.stamps[i].ns)
+
+    pub fn touch(self: @&FileNames, ino: u64, ns: u64)
+        let idx: i64 = match self.stamp(ino)
+            Some(i) => i
+            None =>
+                if self.used < NAME_CAP
+                    self.used += 1
+                    self.used - 1
+                else
+                    let old: i64 = self.next
+                    self.next = (self.next + 1) % NAME_CAP
+                    old
+        self.stamps[idx] = AccessStamp { ino: ino, ns: ns }
+
+    fn forget(self: @&FileNames, ino: u64)
+        match self.stamp(ino)
+            Some(i) =>
+                self.used -= 1
+                self.stamps[i] = self.stamps[self.used]
+            None => pass
+
+    fn index(self: @FileNames, name: u64) -> Option<i64>
+        for i in 0..self.count
+            if self.entries[i].name == name
+                return Some(i)
+        None
+
+    fn references(self: @FileNames, ino: u64) -> u64
+        var n: u64 = 0
+        for i in 0..self.count
+            if self.entries[i].ino == ino
+                n += 1
+        n
+
+    pub fn inode(self: @FileNames, name: u64) -> u64
+        match self.index(name)
+            Some(i) => return self.entries[i].ino
+            None => pass
+        # The old name may have been removed while an alias lives on.
+        var ino: u64 = name
+        while self.references(ino) > 0
+            ino = (ino +% 1) | 0x8000000000000000
+        ino
+
+    pub fn links(self: @FileNames, ino: u64) -> u64
+        let n: u64 = self.references(ino)
+        if n == 0 then 1 else n
+
+    pub fn can_link(self: @FileNames, name: u64) -> bool
+        self.count + (if self.index(name).is_some() then 1 else 2) <= NAME_CAP
+
+    pub fn link(self: @&FileNames, src: u64, dst: u64) -> bool
+        if src == dst or self.index(dst).is_some() or not self.can_link(src)
+            return false
+        let ino: u64 = self.inode(src)
+        if self.index(src).is_none()
+            self.entries[self.count] = Alias { name: src, ino: ino }
+            self.count += 1
+        self.entries[self.count] = Alias { name: dst, ino: ino }
+        self.count += 1
+        true
+
+    fn remove(self: @&FileNames, i: i64)
+        self.count -= 1
+        self.entries[i] = self.entries[self.count]
+
+    pub fn unlink(self: @&FileNames, name: u64)
+        let i: i64 = match self.index(name)
+            Some(found) => found
+            None =>
+                self.forget(self.inode(name))
+                return
+        let ino: u64 = self.entries[i].ino
+        self.remove(i)
+        if self.references(ino) == 0
+            self.forget(ino)
+        if self.references(ino) == 1
+            match self.index(ino)
+                Some(last) =>
+                    if self.entries[last].ino == ino
+                        self.remove(last)
+                None => pass
+
+    pub fn rename(self: @&FileNames, src: u64, dst: u64)
+        if self.inode(src) == self.inode(dst)
+            return
+        self.unlink(dst)
+        match self.index(src)
+            Some(i) => self.entries[i].name = dst
+            None => pass

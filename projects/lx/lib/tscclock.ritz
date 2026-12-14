@@ -1,0 +1,66 @@
+# tscclock: a host clock counted on the time stamp counter between host
+# readings, so most clock reads in lxk need no hypercall. The guest's TSC
+# is the host's (Harland neither intercepts nor offsets it), and Harland's
+# own clock runs on it, so the two keep pace between readings.
+import ritzlib.option { Option }
+
+# A host reading answers for this long; after it the host is asked again,
+# which also keeps the rate current.
+const FRESH_NS: u64 = 250000000
+# Two readings at least this far apart time the counter; closer ones would
+# measure mostly the hypercall's own delay.
+const CALIBRATE_NS: u64 = 10000000
+# Nanoseconds per tick are kept in fixed point, this many bits of fraction.
+const RATE_SHIFT: u64 = 32
+# Above this many nanoseconds the fixed-point rate would overflow.
+const RATE_SPAN_NS: u64 = 0xFFFFFFFF
+
+pub struct TscClock
+    base_tsc: u64           # the counter at the last host reading kept
+    base_ns: u64            # and the host's time then
+    rate: u64               # nanoseconds per tick << RATE_SHIFT; 0 until timed
+    fresh_ticks: u64        # how far past base_tsc a read still answers
+    seen: bool              # a host reading has been taken
+    last_ns: u64            # the latest time answered: no answer goes back
+
+impl TscClock
+    pub fn new() -> TscClock
+        TscClock { base_tsc: 0, base_ns: 0, rate: 0, fresh_ticks: 0, seen: false, last_ns: 0 }
+
+    # The time at counter `tsc`, or None when the host must be read: until
+    # the counter is timed, and once the last host reading is stale.
+    pub fn read(self: @&TscClock, tsc: u64) -> Option<u64>
+        if self.rate == 0
+            return None
+        let ticks: u64 = if tsc > self.base_tsc then tsc - self.base_tsc else 0
+        if ticks > self.fresh_ticks
+            return None
+        let half: u64 = (1 as u64) << (RATE_SHIFT - 1)
+        let ns: u64 = self.base_ns + ((ticks * self.rate + half) >> RATE_SHIFT)
+        Some(self.answer(ns))
+
+    # The host's clock read `ns` at counter `tsc`. The time to answer: the
+    # host's, unless an earlier answer was already later.
+    pub fn sync(self: @&TscClock, tsc: u64, ns: u64) -> u64
+        if not self.seen
+            self.seen = true
+            self.base_tsc = tsc
+            self.base_ns = ns
+            return self.answer(ns)
+        let span_ns: u64 = if ns > self.base_ns then ns - self.base_ns else 0
+        let span_ticks: u64 = if tsc > self.base_tsc then tsc - self.base_tsc else 0
+        if span_ns < CALIBRATE_NS or span_ticks == 0
+            if self.rate == 0
+                return self.answer(ns)
+        else if span_ns <= RATE_SPAN_NS
+            self.rate = (span_ns << RATE_SHIFT) / span_ticks
+            if self.rate > 0
+                self.fresh_ticks = (FRESH_NS << RATE_SHIFT) / self.rate
+        self.base_tsc = tsc
+        self.base_ns = ns
+        self.answer(ns)
+
+    fn answer(self: @&TscClock, ns: u64) -> u64
+        if ns > self.last_ns
+            self.last_ns = ns
+        self.last_ns

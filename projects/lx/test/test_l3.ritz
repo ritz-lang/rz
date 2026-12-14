@@ -2,14 +2,18 @@
 import ritzlib.strview { StrView }
 
 import lib.cow {
-    fault_plan, pte_gpa, pte_private, pte_share, FaultPlan, PTE_COW,
-    PTE_P, PTE_U, PTE_W,
+    fault_plan, pte_gpa, pte_private, pte_protect, pte_share, user_leaf, PTE_SHARED, FaultPlan,
+    PTE_COW, PTE_P, PTE_PAST_EOF, PTE_U, PTE_W, past_eof,
 }
+import lib.prot { PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.ident { write_group, write_passwd }
 import lib.pipebuf { PipeBuf, Xfer }
 import lib.proc {
-    next_run, pick_wait, sig_fate, status_exited, status_signaled, signal_exit_code, NextRun,
-    RunKind, SigFate, WaitPick, WaitRow,
+    c_int, next_run, pick_wait, sig_fate,
+    child_signal, status_exited, status_signaled, status_stopped, signal_exit_code,
+    ChildSignal, ChildState, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow,
+    STATUS_CONTINUED,
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED,
 }
 import lib.ttyline {
     line_event, LFLAG_ECHO, LFLAG_ICANON, LFLAG_ISIG, LineEvent,
@@ -49,6 +53,8 @@ fn test_fault_plan_copies_only_a_shared_user_write() -> i32
     let private: u64 = pte_private(gpa)
     assert pte_gpa(private) == gpa, "the page"
     assert (private & PTE_W) != 0, "a private leaf is writable"
+    let mapped: u64 = private | PTE_SHARED
+    assert pte_share(mapped) == mapped, "MAP_SHARED stays writable across fork"
     let shared: u64 = pte_share(private)
     assert pte_gpa(shared) == gpa, "sharing keeps the page"
     assert (shared & PTE_W) == 0, "sharing drops write"
@@ -78,6 +84,8 @@ fn test_pipe_moves_bytes_and_ends_when_the_writer_closes() -> i32
             assert false, "a fresh pipe accepts a write"
         Bad =>
             assert false, "a fresh pipe accepts a write"
+        TooLong =>
+            assert false, "a fresh pipe accepts a write"
     var dest: [4]u8 = [0; 4]
     match pipe.read_into(@dest)
         Moved(n) =>
@@ -87,7 +95,7 @@ fn test_pipe_moves_bytes_and_ends_when_the_writer_closes() -> i32
             assert false, "the pipe has bytes"
         End =>
             assert false, "the pipe has bytes"
-        Bad =>
+        Bad | TooLong =>
             assert false, "the pipe has bytes"
     pipe.add_writer(-1)
     match pipe.read_into(@dest)
@@ -97,7 +105,7 @@ fn test_pipe_moves_bytes_and_ends_when_the_writer_closes() -> i32
             assert false, "bytes remain"
         End =>
             assert false, "bytes remain"
-        Bad =>
+        Bad | TooLong =>
             assert false, "bytes remain"
     match pipe.read_into(@dest)
         End => pass
@@ -105,7 +113,7 @@ fn test_pipe_moves_bytes_and_ends_when_the_writer_closes() -> i32
             assert false, "no writer and no bytes is the end"
         Block =>
             assert false, "no writer and no bytes is the end"
-        Bad =>
+        Bad | TooLong =>
             assert false, "no writer and no bytes is the end"
     0
 
@@ -119,7 +127,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "an empty pipe waits"
         End =>
             assert false, "an empty pipe waits"
-        Bad =>
+        Bad | TooLong =>
             assert false, "an empty pipe waits"
     var chunk: [4096]u8 = [0; 4096]
     fill(@chunk, 0x62)
@@ -130,7 +138,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "the ring was empty"
         End =>
             assert false, "the ring was empty"
-        Bad =>
+        Bad | TooLong =>
             assert false, "the ring was empty"
     var one: [1]u8 = [0x63; 1]
     match pipe.write_from(@one)
@@ -139,7 +147,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "a full ring waits"
         End =>
             assert false, "a full ring waits"
-        Bad =>
+        Bad | TooLong =>
             assert false, "a full ring waits"
     var got: [1]u8 = [0; 1]
     match pipe.read_into(@got)
@@ -149,7 +157,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "the ring has a byte"
         End =>
             assert false, "the ring has a byte"
-        Bad =>
+        Bad | TooLong =>
             assert false, "the ring has a byte"
     match pipe.write_from(@one)
         Moved(n) =>
@@ -158,7 +166,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "one free slot"
         End =>
             assert false, "one free slot"
-        Bad =>
+        Bad | TooLong =>
             assert false, "one free slot"
     pipe.add_reader(-1)
     match pipe.write_from(@one)
@@ -167,7 +175,7 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
             assert false, "no reader breaks the write"
         Block =>
             assert false, "no reader breaks the write"
-        Bad =>
+        Bad | TooLong =>
             assert false, "no reader breaks the write"
     pipe.live = false
     match pipe.read_into(@got)
@@ -177,6 +185,8 @@ fn test_pipe_blocks_when_full_and_ends_without_a_reader() -> i32
         Block =>
             assert false, "a dead pipe is bad"
         End =>
+            assert false, "a dead pipe is bad"
+        TooLong =>
             assert false, "a dead pipe is bad"
     0
 
@@ -206,40 +216,42 @@ fn test_next_run_stays_with_the_current_task() -> i32
             assert false, "nobody is ready"
     0
 
+const EXITS_ONLY: WaitFor = WaitFor { stopped: false, continued: false }
+
 [[test]]
 fn test_pick_wait_reaps_the_matching_zombie() -> i32
     var rows: [3]WaitRow = [
-        WaitRow { pid: 2, ppid: 1, pgid: 2, zombie: false },
-        WaitRow { pid: 3, ppid: 1, pgid: 1, zombie: true },
-        WaitRow { pid: 4, ppid: 9, pgid: 1, zombie: true },
+        WaitRow { pid: 2, ppid: 1, pgid: 2, state: ChildState.Running },
+        WaitRow { pid: 3, ppid: 1, pgid: 1, state: ChildState.Zombie },
+        WaitRow { pid: 4, ppid: 9, pgid: 1, state: ChildState.Zombie },
     ]
-    match pick_wait(@rows, 1, 1, -1)
+    match pick_wait(@rows, 1, 1, -1, EXITS_ONLY)
         Ready(i) =>
             assert i == 1, "any child"
         Sleep =>
             assert false, "a zombie child is waiting"
         NoChild =>
             assert false, "a zombie child is waiting"
-    match pick_wait(@rows, 1, 1, 2)
+    match pick_wait(@rows, 1, 1, 2, EXITS_ONLY)
         Sleep => pass
         Ready(_) =>
             assert false, "that child is still running"
         NoChild =>
             assert false, "that child is still running"
-    match pick_wait(@rows, 1, 1, 4)
+    match pick_wait(@rows, 1, 1, 4, EXITS_ONLY)
         NoChild => pass
         Ready(_) =>
             assert false, "pid 4 is not our child"
         Sleep =>
             assert false, "pid 4 is not our child"
-    match pick_wait(@rows, 1, 1, 0)
+    match pick_wait(@rows, 1, 1, 0, EXITS_ONLY)
         Ready(i) =>
             assert i == 1, "the same process group"
         Sleep =>
             assert false, "a zombie shares the group"
         NoChild =>
             assert false, "a zombie shares the group"
-    match pick_wait(@rows, 1, 1, -2)
+    match pick_wait(@rows, 1, 1, -2, EXITS_ONLY)
         Sleep => pass
         Ready(_) =>
             assert false, "group 2 is still running"
@@ -270,10 +282,15 @@ fn test_pick_wait_reaps_the_matching_zombie() -> i32
         None => pass
         Kill | Ignore | Stop | Cont =>
             assert false, "signal 0 does nothing"
-    match sig_fate(32)
+    for sig in 32..65
+        match sig_fate(sig)
+            Kill => pass
+            None | Ignore | Stop | Cont =>
+                assert false, "default action for a real-time signal"
+    match sig_fate(65)
         None => pass
         Kill | Ignore | Stop | Cont =>
-            assert false, "realtime signals stay"
+            assert false, "outside the kernel signal mask"
     0
 
 [[test]]
@@ -323,4 +340,110 @@ fn test_line_event_turns_vintr_into_sigint() -> i32
             assert false, "a newline is not a signal"
         End =>
             assert false, "a newline is not a signal"
+    0
+
+[[test_helper]]
+fn picked(p: WaitPick) -> i64
+    match p
+        Ready(i) => i
+        Sleep => -1
+        NoChild => -2
+
+[[test]]
+fn test_pick_wait_reports_a_stop_only_when_asked() -> i32
+    var rows: [1]WaitRow = [WaitRow { pid: 2, ppid: 1, pgid: 2, state: ChildState.Stopped(19) }]
+    assert picked(pick_wait(@rows, 1, 1, -1, EXITS_ONLY)) == -1, "waitpid without WUNTRACED sleeps"
+    let untraced: WaitFor = WaitFor { stopped: true, continued: false }
+    assert picked(pick_wait(@rows, 1, 1, -1, untraced)) == 0, "WUNTRACED reports it"
+    0
+
+[[test]]
+fn test_pick_wait_reports_a_continue_only_when_asked() -> i32
+    var rows: [1]WaitRow = [WaitRow { pid: 2, ppid: 1, pgid: 2, state: ChildState.Continued }]
+    assert picked(pick_wait(@rows, 1, 1, -1, EXITS_ONLY)) == -1, "sleeps"
+    let continued: WaitFor = WaitFor { stopped: false, continued: true }
+    assert picked(pick_wait(@rows, 1, 1, -1, continued)) == 0, "WCONTINUED reports it"
+    0
+
+[[test]]
+fn test_stop_and_continue_statuses_are_linuxs() -> i32
+    assert status_stopped(19) == 0x137f, "WIFSTOPPED, WSTOPSIG 19"
+    assert STATUS_CONTINUED == 0xffff, "WIFCONTINUED"
+    0
+
+[[test]]
+fn test_c_int_reads_only_the_low_32_bits_signed() -> i32
+    assert c_int(0x00000000FFFFFFFB) == -5, "a negative int a stub left zero-extended"
+    assert c_int(0xFFFFFFFFFFFFFFFB) == -5, "and one sign-extended"
+    assert c_int(0xDEAD000000000007) == 7, "the high half is not the caller's"
+    assert c_int(0x7FFFFFFF) == 0x7FFFFFFF, "the largest int"
+    assert c_int(0x80000000) == -0x80000000, "the smallest"
+    0
+
+[[test]]
+fn test_a_leaf_past_eof_stays_so_across_fork_and_is_not_fixed() -> i32
+    let leaf: u64 = past_eof(pte_private(0x200000))
+    assert (leaf & PTE_U) == 0, "no user access"
+    assert (leaf & PTE_PAST_EOF) != 0, "marked"
+    assert (pte_share(leaf) & PTE_PAST_EOF) != 0, "a fork keeps the mark"
+    match fault_plan(leaf, 1, true, true)
+        FaultPlan.Absent => pass
+        FaultPlan.Present | FaultPlan.Unprotect | FaultPlan.Copy =>
+            assert false, "a write past the end is not fixed"
+    0
+
+[[test]]
+fn test_a_prot_none_leaf_has_no_user_access_and_is_still_the_users() -> i32
+    let leaf: u64 = pte_protect(pte_private(0x200000), PROT_NONE)
+    assert (leaf & (PTE_U | PTE_W)) == 0, "no user access"
+    assert user_leaf(leaf), "still a user page"
+    assert user_leaf(pte_share(leaf)), "and after a fork"
+    assert (pte_share(leaf) & PTE_U) == 0, "a fork gives no access"
+    assert pte_gpa(leaf) == 0x200000, "the same page"
+    0
+
+[[test]]
+fn test_a_leaf_given_access_again_is_an_ordinary_user_leaf() -> i32
+    let none: u64 = pte_protect(pte_private(0x200000), PROT_NONE)
+    let back: u64 = pte_protect(none, PROT_READ | PROT_WRITE)
+    assert back == pte_private(0x200000), "read-write again"
+    let read: u64 = pte_protect(none, PROT_READ)
+    assert (read & (PTE_U | PTE_W)) == PTE_U, "readable only"
+    assert (pte_protect(pte_share(back), PROT_WRITE) & PTE_W) == 0, "copy-on-write stays read-only"
+    0
+
+[[test]]
+fn test_protecting_one_of_lxks_own_pages_changes_nothing() -> i32
+    let kernel: u64 = 0x200000 | PTE_P | PTE_W
+    assert pte_protect(kernel, PROT_READ) == kernel, "still supervisor and writable"
+    assert pte_protect(kernel, PROT_NONE) == kernel, "and still reachable"
+    0
+
+[[test]]
+fn test_user_leaf_tells_user_pages_from_lxks_own() -> i32
+    assert user_leaf(pte_private(0x200000)), "a private page"
+    assert user_leaf(past_eof(pte_private(0x200000))), "a page past its file's end"
+    assert not user_leaf(0x200000 | PTE_P | PTE_W), "a supervisor page"
+    assert not user_leaf(0x200000 | PTE_U), "not present"
+    let eof: u64 = past_eof(pte_private(0x200000))
+    assert pte_protect(eof, PROT_WRITE) == eof, "past the end keeps no access"
+    0
+
+[[test]]
+fn test_child_signal_reads_the_wait_status_as_sigchld_tells_it() -> i32
+    let cases: [5]ChildState = [
+        ChildState.Zombie, ChildState.Zombie, ChildState.Zombie, ChildState.Stopped(19),
+        ChildState.Continued,
+    ]
+    let statuses: [5]i64 = [status_exited(3), status_signaled(9), status_signaled(6) | 0x80, 0, 0]
+    let codes: [5]i64 = [CLD_EXITED, CLD_KILLED, CLD_DUMPED, CLD_STOPPED, CLD_CONTINUED]
+    let values: [5]i64 = [3, 9, 6, 19, 18]
+    for i in 0..5
+        match child_signal(cases[i], statuses[i])
+            Some(told) =>
+                assert told.code == codes[i], "the si_code"
+                assert told.status == values[i], "the si_status"
+            None =>
+                assert false, "a change to tell"
+    assert child_signal(ChildState.Running, 0).is_none(), "nothing happened"
     0

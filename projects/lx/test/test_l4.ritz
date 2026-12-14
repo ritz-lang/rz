@@ -1,11 +1,12 @@
 # Thread clone, futex wake and requeue, and the hypercall ring.
 import lib.cloneask {
     decode_clone, CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_PTHREAD, CLONE_SETTLS,
-    CLONE_THREAD, CLONE_VM, CloneReject,
+    CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CloneReject,
 }
 import lib.futex {
-    decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
-    FutexReject, MoveCount, Waiter, FUTEX_BITSET_ANY,
+    decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
+    word_matches, FutexCmd, FutexReject, MoveCount, PiLock, Waiter, FUTEX_BITSET_ANY,
+    FUTEX_OWNER_DIED, FUTEX_WAITERS,
 }
 import lib.hyring {
     ring_complete, ring_pending, ring_submit, ring_take_done, slot_load, slot_store,
@@ -13,9 +14,9 @@ import lib.hyring {
 }
 import lib.layout {
     CPU_GPA, IDTR_GPA, PARK_GPA, PT_GPA, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
-    IDT_BYTES, IDT_GPA, PAGE, VCPU1_GPA,
+    IDT_BYTES, IDT_GPA, PAGE, VCPU_COUNT_GPA,
 }
-import lib.proc { next_after, NextRun, RunKind }
+import lib.proc { cpu_count, next_cpu, next_after, NextRun, RunKind }
 
 const WORD: u64 = 0x1000
 const OTHER: u64 = 0x2000
@@ -25,6 +26,7 @@ fn reject_code(why: CloneReject) -> i64
         NotThread => 1
         NoVm => 2
         NoStack => 3
+        NoSighand => 4
 
 fn cmd_code(cmd: FutexCmd) -> i64
     match cmd
@@ -34,6 +36,10 @@ fn cmd_code(cmd: FutexCmd) -> i64
         CmpRequeue => 4
         WaitBitset => 9
         WakeBitset => 10
+        LockPi => 6
+        UnlockPi => 7
+        TrylockPi => 8
+        LockPi2 => 13
 
 [[test]]
 fn test_decode_clone_accepts_the_pthread_mask() -> i32
@@ -66,11 +72,16 @@ fn test_decode_clone_rejects_a_process_and_a_missing_stack() -> i32
             assert false, "a thread shares the address space"
         Err(why) =>
             assert reject_code(why) == 2, "no CLONE_VM"
-    match decode_clone(CLONE_THREAD | CLONE_VM, 0, 0, 0, 0)
+    match decode_clone(CLONE_THREAD | CLONE_VM | CLONE_SIGHAND, 0, 0, 0, 0)
         Ok(_) =>
             assert false, "a thread needs a stack"
         Err(why) =>
             assert reject_code(why) == 3, "no stack"
+    match decode_clone(CLONE_PTHREAD ^ CLONE_SIGHAND, 0x1000, 0, 0, 0)
+        Ok(_) =>
+            assert false, "a thread shares its process's signal actions"
+        Err(why) =>
+            assert reject_code(why) == 4, "no CLONE_SIGHAND"
     0
 
 [[test]]
@@ -89,7 +100,7 @@ fn test_futex_wait_parks_only_when_the_word_matches() -> i32
     assert word_matches(1, 1), "same word"
     assert not word_matches(1, 2), "different word"
     var rows: [2]Waiter = [Waiter {}, Waiter {}]
-    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY, 0)
         Some(at) =>
             assert at == 0, "first free row"
             assert rows[0].live, "parked"
@@ -101,15 +112,15 @@ fn test_futex_wait_parks_only_when_the_word_matches() -> i32
 [[test]]
 fn test_futex_wake_wakes_one_and_leaves_the_rest() -> i32
     var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
-    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "first parks"
-    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "second parks"
-    match park_waiter(@rows, 4, OTHER, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 4, OTHER, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "other address parks"
@@ -122,18 +133,53 @@ fn test_futex_wake_wakes_one_and_leaves_the_rest() -> i32
     assert rows[2].live, "other address stays"
     0
 
+# Parks `task` on WORD at `rank`. Fails the calling test when no row is free.
+[[test_helper]]
+fn park(rows: [Waiter], task: i64, rank: i64)
+    match park_waiter(rows, task, WORD, FUTEX_BITSET_ANY, rank)
+        Some(_) => pass
+        None =>
+            assert false, "a free row"
+
+[[test]]
+fn test_futex_wake_takes_the_highest_rank_first() -> i32
+    var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
+    park(@rows, 1, 5)
+    park(@rows, 2, 20)
+    park(@rows, 3, 10)
+    var ids: [3]i64
+    assert plan_wake(@rows, WORD, 1, 0, false, @ids) == 1, "one woken"
+    assert ids[0] == 2, "rank 20 first"
+    assert plan_wake(@rows, WORD, 2, 0, false, @ids) == 2, "the other two"
+    assert ids[0] == 3, "then rank 10"
+    assert ids[1] == 1, "then rank 5"
+    0
+
+[[test]]
+fn test_futex_wake_keeps_arrival_order_when_a_row_is_reused() -> i32
+    var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
+    park(@rows, 1, 0)
+    park(@rows, 2, 0)
+    var ids: [3]i64
+    assert plan_wake(@rows, WORD, 1, 0, false, @ids) == 1, "the first leaves"
+    park(@rows, 3, 0)
+    assert rows[0].task == 3, "the newcomer takes the freed first row"
+    assert plan_wake(@rows, WORD, 1, 0, false, @ids) == 1, "one woken"
+    assert ids[0] == 2, "the older waiter wakes before the newcomer"
+    0
+
 [[test]]
 fn test_futex_requeue_moves_the_surplus() -> i32
     var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
-    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 1, WORD, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "first parks"
-    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 2, WORD, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "second parks"
-    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY)
+    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY, 0)
         Some(_) => pass
         None =>
             assert false, "third parks"
@@ -149,6 +195,21 @@ fn test_futex_requeue_moves_the_surplus() -> i32
     0
 
 [[test]]
+fn test_futex_requeue_queues_behind_the_target_waiters() -> i32
+    var rows: [3]Waiter = [Waiter {}, Waiter {}, Waiter {}]
+    park(@rows, 1, 0)
+    match park_waiter(@rows, 2, OTHER, FUTEX_BITSET_ANY, 0)
+        Some(_) => pass
+        None =>
+            assert false, "the target's waiter parks"
+    var ids: [3]i64
+    let moved: MoveCount = plan_requeue(@rows, WORD, OTHER, 0, 1, @ids)
+    assert moved.moved == 1, "one moved"
+    assert plan_wake(@rows, OTHER, 1, 0, false, @ids) == 1, "one woken"
+    assert ids[0] == 2, "the target's own waiter first"
+    0
+
+[[test]]
 fn test_futex_bitset_skips_other_bits() -> i32
     match decode_futex(10)
         Ok(cmd) =>
@@ -156,11 +217,11 @@ fn test_futex_bitset_skips_other_bits() -> i32
         Err(_) =>
             assert false, "wake bitset decodes"
     var rows: [2]Waiter = [Waiter {}, Waiter {}]
-    match park_waiter(@rows, 1, WORD, 1)
+    match park_waiter(@rows, 1, WORD, 1, 0)
         Some(_) => pass
         None =>
             assert false, "bit 0 parks"
-    match park_waiter(@rows, 2, WORD, 2)
+    match park_waiter(@rows, 2, WORD, 2, 0)
         Some(_) => pass
         None =>
             assert false, "bit 1 parks"
@@ -242,11 +303,83 @@ fn test_control_block_sits_after_the_idtr() -> i32
     assert CPU_GPA > IDTR_GPA + (10 as u64), "cpu word follows the idtr"
     assert RESUME_GPA == CPU_GPA + (8 as u64), "resume follows cpu"
     assert PARK_GPA == RESUME_GPA + (8 as u64), "park follows resume"
-    assert VCPU1_GPA == PARK_GPA + (8 as u64), "vcpu flag follows park"
-    assert RING_GPA == VCPU1_GPA + (8 as u64), "ring follows the flag"
+    assert VCPU_COUNT_GPA == PARK_GPA + (8 as u64), "vcpu flag follows park"
+    assert RING_GPA == VCPU_COUNT_GPA + (8 as u64), "ring follows the flag"
     assert RING_STRIDE == (SLOT_BYTES as u64), "slot stride"
     assert RING_COUNT == RING_SLOTS, "slot count"
     let ring_end: u64 = RING_GPA + RING_STRIDE * (RING_COUNT as u64)
     assert ring_end <= IDT_GPA + IDT_BYTES + PAGE, "ring stays in the idtr's page"
     assert ring_end <= PT_GPA, "ring stays below the page tables"
+    0
+
+[[test]]
+fn test_guest_cpu_count_and_worker_rotation() -> i32
+    assert cpu_count("1").unwrap() == 1
+    assert cpu_count("4").unwrap() == 4
+    assert cpu_count("0").is_none()
+    assert cpu_count("5").is_none()
+    assert cpu_count("2x").is_none()
+    assert next_cpu(0, 1) == 0
+    assert next_cpu(2, 4) == 3
+    assert next_cpu(3, 4) == 0
+    0
+
+[[test]]
+fn test_decode_futex_knows_the_priority_inheritance_commands() -> i32
+    for op in [6, 7, 8, 13, 6 | 128]
+        match decode_futex(op)
+            Ok(cmd) =>
+                assert cmd_code(cmd) == (op & 127), "the command it names"
+            Err(_) =>
+                assert false, "a PI command decodes"
+    0
+
+# The word a PI lock writes: its owner's tid, and whether others wait.
+[[test_helper]]
+fn taken(plan: PiLock) -> u32
+    match plan
+        PiLock.Take(word) => word
+        PiLock.Wait(_) =>
+            assert false, "the lock is free, not owned"
+            0
+        PiLock.Deadlock =>
+            assert false, "the lock is free, not the caller's"
+            0
+
+[[test]]
+fn test_pi_lock_takes_a_free_word_and_keeps_the_waiters_bit() -> i32
+    assert taken(pi_lock(0, 7, false)) == 7, "an uncontended lock"
+    assert taken(pi_lock(0, 7, true)) == (7 | FUTEX_WAITERS), "others still wait"
+    let inherited: u32 = taken(pi_lock(FUTEX_OWNER_DIED, 7, false))
+    assert inherited == (7 | FUTEX_OWNER_DIED), "a dead owner is told"
+    0
+
+[[test]]
+fn test_pi_lock_waits_on_another_owner_and_refuses_its_own() -> i32
+    match pi_lock(9, 7, false)
+        PiLock.Wait(word) =>
+            assert word == (9 | FUTEX_WAITERS), "the owner learns someone waits"
+        PiLock.Take(_) =>
+            assert false, "task 9 owns it"
+        PiLock.Deadlock =>
+            assert false, "task 7 does not own it"
+    match pi_lock(7 | FUTEX_WAITERS, 7, false)
+        PiLock.Deadlock => pass
+        PiLock.Take(_) =>
+            assert false, "the owner locking again deadlocks, not takes"
+        PiLock.Wait(_) =>
+            assert false, "the owner locking again deadlocks, not waits"
+    0
+
+[[test]]
+fn test_pi_handoff_names_the_next_owner() -> i32
+    assert pi_handoff(12, false) == 12, "the last waiter"
+    assert pi_handoff(12, true) == (12 | FUTEX_WAITERS), "more wait behind it"
+    var rows: [2]Waiter = [Waiter {}, Waiter {}]
+    assert not has_waiter(@rows, WORD), "nobody parked"
+    match park_waiter(@rows, 3, WORD, FUTEX_BITSET_ANY, 0)
+        Some(_) => pass
+        None =>
+            assert false, "a free row"
+    assert has_waiter(@rows, WORD), "one parked"
     0

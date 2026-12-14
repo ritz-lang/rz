@@ -2,12 +2,15 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.layout { PAGE, PT_GPA, STACK_HI, WINDOW_GPA }
+import lib.layout { ANON_LO, PAGE, PT_GPA, STACK_HI, STACK_LO, WINDOW_GPA }
 import lib.memplan {
     guest_plan, memory_of_mib, GuestPlan, PlanError, TaskRoot, GUEST_BYTES_DEFAULT, GUEST_BYTES_MAX,
-    LARGE_PAGE, POOL_GPA, REF_BYTES, TASK_CAP, TASK_SLOT_BYTES,
+    LARGE_PAGE, PIPE_SLOTS, POOL_GPA, REF_BYTES, TASK_CAP, TASK_SLOT_BYTES,
 }
+import lib.mqueue { Queue, QUEUE_CAP }
+import lib.pipebuf { PipeBuf }
 import lib.netcall { STAGE_BYTES }
+import lib.space { AnonSpace }
 
 const MIB: u64 = 0x100000
 
@@ -33,7 +36,13 @@ fn refused(bytes: u64) -> PlanError
 fn assert_regions_tile(plan: @GuestPlan)
     assert plan.stage_gpa == POOL_GPA, "the stage opens the pool"
     assert plan.task_gpa >= plan.stage_gpa + ((plan.tasks * STAGE_BYTES) as u64), "a stage slot per task"
-    assert plan.refs_gpa >= plan.task_gpa + (plan.tasks as u64) * TASK_SLOT_BYTES, "a task slot per task"
+    assert plan.pipes_gpa >= plan.task_gpa + (plan.tasks as u64) * TASK_SLOT_BYTES, "a task slot per task"
+    let pipe_bytes: u64 = (PIPE_SLOTS as u64) * (sizeof(PipeBuf) as u64)
+    assert plan.queues_gpa >= plan.pipes_gpa + pipe_bytes, "every pipe's buffer"
+    let queue_bytes: u64 = (QUEUE_CAP as u64) * (sizeof(Queue) as u64)
+    assert plan.refs_gpa >= plan.queues_gpa + queue_bytes, "every message queue"
+    assert (plan.pipes_gpa & (PAGE - 1)) == 0, "the pipes start on a page"
+    assert (plan.queues_gpa & (PAGE - 1)) == 0, "the queues start on a page"
     assert plan.arena_map_gpa >= plan.refs_gpa + (plan.ref_pages as u64) * REF_BYTES, "a count per page"
     assert plan.cow_map_gpa >= plan.arena_map_gpa + (plan.arena_pages as u64), "a byte per table"
     assert plan.arena_gpa >= plan.cow_map_gpa + (plan.cow_pages as u64), "a byte per copy"
@@ -156,4 +165,48 @@ fn test_root_of_takes_the_boot_tables_and_taken_tables_only() -> i32
     assert is_forged(plan.root_of(plan.task_gpa, map)), "guest memory that holds no table"
     assert is_forged(plan.root_of(plan.arena_page(9), map)), "past the taken map"
     assert is_forged(plan.root_of(0, map)), "no tables"
+    0
+
+# Anonymous memory is backed on first touch, so a process may reserve more
+# than the guest has, as Linux's overcommit allows: thread stacks.
+[[test]]
+fn test_anon_space_reserves_twice_guest_memory() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    var pool: AnonSpace = plan.anon_space()
+    match pool.place(0, GUEST_BYTES_DEFAULT * 2, false, 0, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "twice guest memory"
+    0
+
+# The address space ends: a program that maps until mmap fails sees ENOMEM
+# while the mappings are few enough to count.
+[[test]]
+fn test_anon_space_ends_short_of_four_times_guest_memory() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    var pool: AnonSpace = plan.anon_space()
+    match pool.place(0, GUEST_BYTES_DEFAULT * 4, false, 0, 0)
+        Ok(_) =>
+            assert false, "four times guest memory"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_anon_maps_continue_above_the_supervisor_pool() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_DEFAULT)
+    var pool: AnonSpace = plan.anon_space()
+    let low = pool.place(0, STACK_LO - ANON_LO, false, 0, 0).unwrap()
+    match low
+        Fresh(addr) =>
+            assert addr == ANON_LO, "low addresses are identity mapped"
+        Kept(_) =>
+            assert false, "new mapping"
+    let high = pool.place(0, PAGE, false, 0, 0).unwrap()
+    match high
+        Fresh(addr) =>
+            assert addr == plan.end, "skip the stack and supervisor memory"
+        Kept(_) =>
+            assert false, "new mapping"
+    assert not pool.contains(STACK_LO, PAGE), "the stack is reserved"
+    assert not pool.contains(plan.cow_gpa, PAGE), "the physical pool stays private"
     0

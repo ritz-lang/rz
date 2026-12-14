@@ -19,3 +19,4 @@ gcc -static -nostdlib -no-pie -fno-pic -fno-stack-protector -fno-asynchronous-un
 # c6test needs no libc: its calls are raw syscalls. -march=x86-64: the
 # guest CPU has no AVX, and a newer gcc targets it by default.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -o c6test c6test.c
+musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o l4test l4test.c

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A local Alpine `main` mirror for the lx boot tests, over plain HTTP.
+"""A local Alpine main and community mirror for the lx boot tests, over plain HTTP.
 
 Serves the real, signed APKINDEX.tar.gz of the release a minirootfs comes
 from, and the .apk files of the packages named, at
@@ -8,7 +8,7 @@ from, and the .apk files of the packages named, at
   http://127.0.0.1:PORT/alpine/main/x86_64/<name>-<version>.apk
 
 so a guest behind QEMU's user network adds `http://10.0.2.2:PORT/alpine/main`
-to /etc/apk/repositories. The index and the packages are fetched from
+and its community counterpart to /etc/apk/repositories. The index and the packages are fetched from
 dl-cdn once and cached beside alpine_tree.py's (alpine_tree.cache_dir), so
 the index and every .apk served always agree. A package's dependencies the
 minirootfs does not already provide are served too, so `apk add` fetches
@@ -109,7 +109,7 @@ def closure(entries, provided, names):
     def needs(name):
         entry = by_name.get(name)
         if entry is None:
-            raise SystemExit(name + " is not in " + REPO)
+            raise SystemExit(name + " is absent from the Alpine indexes")
         for item in entry.get("D", []):
             for dep in item.split():
                 need = dep_name(dep)
@@ -137,14 +137,21 @@ def closure(entries, provided, names):
 
 def prepare(branch, provided, names):
     """The files to serve: {served name: cached path}."""
-    upstream = CDN + branch + "/" + REPO + "/" + ARCH + "/"
-    cache = cache_dir()
-    index_path = fetch(upstream + "APKINDEX.tar.gz",
-                       os.path.join(cache, "APKINDEX-" + branch + "-" + REPO + ".tar.gz"))
-    files = {"APKINDEX.tar.gz": index_path}
-    for entry in closure(read_index(index_path), provided, names):
+    entries = []
+    files = {}
+    for repo in ("main", "community"):
+        root = "/alpine/" + repo + "/" + ARCH + "/"
+        upstream = CDN + branch + "/" + repo + "/" + ARCH + "/"
+        index_path = fetch(upstream + "APKINDEX.tar.gz",
+                           os.path.join(cache_dir(), "APKINDEX-" + branch + "-" + repo + ".tar.gz"))
+        files[root + "APKINDEX.tar.gz"] = index_path
+        for entry in read_index(index_path):
+            entry["root"] = root
+            entry["upstream"] = upstream
+            entries.append(entry)
+    for entry in closure(entries, provided, names):
         apk = entry["P"][0] + "-" + entry["V"][0] + ".apk"
-        files[apk] = fetch(upstream + apk, os.path.join(cache, apk))
+        files[entry["root"] + apk] = fetch(entry["upstream"] + apk, os.path.join(cache_dir(), apk))
     return files
 
 
@@ -168,8 +175,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def send_file(self, with_body):
         path = self.path.split("?", 1)[0]
-        name = path[len(SERVED_ROOT):] if path.startswith(SERVED_ROOT) else None
-        source = self.server.files.get(name) if name else None
+        source = self.server.files.get(path)
         if source is None:
             body = b"not on this mirror\n"
             self.send_response(404)

@@ -47,6 +47,9 @@ pub enum Node: u8
     ProcSys = 29
     ProcSysVm = 30
     ProcOvercommit = 31
+    ProcSysKernel = 32
+    ProcPidMax = 33
+    ProcStatm = 34
 
 # What stat reports a node as.
 pub enum NodeClass
@@ -68,10 +71,12 @@ struct Entry
     parent: Node            # a tree's root names itself
     class: NodeClass
 
+pub const PID_LIMIT: i64 = 4194304
+
 const TREES: [3]StrView = ["/proc", "/dev", "/sys"]
 
 # Each directory's children in the order a listing gives them.
-const ENTRIES: [31]Entry = [
+const ENTRIES: [34]Entry = [
     Entry { path: "/proc", name: "proc", node: Node.ProcRoot, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/self", name: "self", node: Node.ProcSelf, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/cpuinfo", name: "cpuinfo", node: Node.ProcCpuinfo, parent: Node.ProcRoot, class: NodeClass.File },
@@ -79,11 +84,14 @@ const ENTRIES: [31]Entry = [
     Entry { path: "/proc/mounts", name: "mounts", node: Node.ProcMounts, parent: Node.ProcRoot, class: NodeClass.File },
     Entry { path: "/proc/uptime", name: "uptime", node: Node.ProcUptime, parent: Node.ProcRoot, class: NodeClass.File },
     Entry { path: "/proc/self/status", name: "status", node: Node.ProcStatus, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/self/statm", name: "statm", node: Node.ProcStatm, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/self/stat", name: "stat", node: Node.ProcStat, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/self/exe", name: "exe", node: Node.ProcExe, parent: Node.ProcSelf, class: NodeClass.Link },
     Entry { path: "/proc/self/fd", name: "fd", node: Node.ProcFd, parent: Node.ProcSelf, class: NodeClass.Dir },
     Entry { path: "/proc/self/maps", name: "maps", node: Node.ProcMaps, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/sys", name: "sys", node: Node.ProcSys, parent: Node.ProcRoot, class: NodeClass.Dir },
+    Entry { path: "/proc/sys/kernel", name: "kernel", node: Node.ProcSysKernel, parent: Node.ProcSys, class: NodeClass.Dir },
+    Entry { path: "/proc/sys/kernel/pid_max", name: "pid_max", node: Node.ProcPidMax, parent: Node.ProcSysKernel, class: NodeClass.File },
     Entry { path: "/proc/sys/vm", name: "vm", node: Node.ProcSysVm, parent: Node.ProcSys, class: NodeClass.Dir },
     Entry { path: "/proc/sys/vm/overcommit_memory", name: "overcommit_memory", node: Node.ProcOvercommit, parent: Node.ProcSysVm, class: NodeClass.File },
     Entry { path: "/dev", name: "dev", node: Node.Dev, parent: Node.Dev, class: NodeClass.Dir },
@@ -160,6 +168,10 @@ fn under(path: StrView, root: StrView) -> bool
 # trailing slash names the same node.
 pub fn synth_lookup(path: StrView) -> SynthHit
     let bare: StrView = trim_slash(path)
+    # POSIX shared memory and named semaphores use regular files in the
+    # guest's storage. Other unknown devices must stay hidden.
+    if under(bare, "/dev/shm")
+        return SynthHit.NotSynth
     for e in ENTRIES
         if e.path.eq(bare)
             return SynthHit.Found(e.node)
@@ -215,10 +227,35 @@ pub fn synth_text(node: Node) -> Option<StrView>
     match node
         ProcCpuinfo => Some(CPUINFO)
         ProcMounts => Some(MOUNTS)
+        ProcPidMax => Some("4194304\n")
         ProcOvercommit => Some(OVERCOMMIT)
         _ => None
 
-# What /proc/self/status and /proc/self/stat say about a task.
+# A task's state as /proc shows it.
+pub enum ProcState
+    Running                 # running or ready to
+    Sleeping                # waiting for something
+    Stopped                 # stopped by a signal
+    Zombie                  # exited, not yet waited for
+
+impl ProcState
+    # The letter of /proc/<pid>/stat's third field.
+    pub fn letter(self: ProcState) -> StrView
+        match self
+            Running => "R"
+            Sleeping => "S"
+            Stopped => "T"
+            Zombie => "Z"
+
+    # The word /proc/<pid>/status puts after it.
+    pub fn word(self: ProcState) -> StrView
+        match self
+            Running => "running"
+            Sleeping => "sleeping"
+            Stopped => "stopped"
+            Zombie => "zombie"
+
+# What /proc/<pid>/status and /proc/<pid>/stat say about a task.
 pub struct TaskView
     name: StrView
     pid: i64
@@ -228,6 +265,8 @@ pub struct TaskView
     uid: i64
     gid: i64
     threads: i64
+    blocked: u64
+    state: ProcState
 
 # /proc/self/status: the lines programs read, in Linux's order.
 pub fn write_status(out: @&Fill, task: @TaskView)
@@ -237,8 +276,14 @@ pub fn write_status(out: @&Fill, task: @TaskView)
     let uid: i64 = task.uid
     let gid: i64 = task.gid
     let threads: i64 = task.threads
-    format_into(out, "Name:\t{name}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\n")
+    let letter: StrView = task.state.letter()
+    let word: StrView = task.state.word()
+    format_into(out, "Name:\t{name}\nUmask:\t0022\nState:\t{letter} ({word})\n")
+    format_into(out, "Tgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\n")
     format_into(out, "Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nThreads:\t{threads}\n")
+    format_into(out, "SigBlk:\t")
+    hex_padded(out, task.blocked, 16)
+    format_into(out, "\n")
 
 # /proc/self/stat: pid, (comm), state, ppid, pgrp, session, then the
 # counters, all zero.
@@ -249,7 +294,9 @@ pub fn write_stat(out: @&Fill, task: @TaskView)
     let pgid: i64 = task.pgid
     let sid: i64 = task.sid
     let threads: i64 = task.threads
-    format_into(out, "{pid} ({name}) R {ppid} {pgid} {sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 0 0\n")
+    let state: StrView = task.state.letter()
+    format_into(out, "{pid} ({name}) {state} {ppid} {pgid} {sid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 ")
+    format_into(out, "{threads} 0 0 0 0\n")
 
 fn pad(out: @&Fill, n: i64)
     for _ in 0..n
@@ -297,10 +344,10 @@ pub struct MapRow
     exec: bool
     name: StrView
 
-fn hex_addr(out: @&Fill, addr: u64)
+fn hex_padded(out: @&Fill, addr: u64, width: i64)
     var digits: [FMT_HEX_MAX]u8
     let text: StrView = fmt_u64_hex_into(@digits, addr)
-    for _ in text.len..MAPS_ADDR
+    for _ in text.len..width
         format_into(out, "0")
     format_into(out, "{text}")
 
@@ -313,15 +360,48 @@ fn flag(out: @&Fill, on: bool, letter: StrView)
 # /proc/self/maps: one line per row, every mapping private.
 pub fn write_maps(out: @&Fill, rows: [MapRow])
     for row in rows
-        hex_addr(out, row.lo)
+        hex_padded(out, row.lo, MAPS_ADDR)
         format_into(out, "-")
-        hex_addr(out, row.hi)
+        hex_padded(out, row.hi, MAPS_ADDR)
         format_into(out, " ")
         flag(out, row.read, "r")
         flag(out, row.write, "w")
         flag(out, row.exec, "x")
         let name: StrView = row.name
         format_into(out, "p 00000000 00:00 0 {name}\n")
+
+# A path in one process's directory, /proc/<pid>[/...]: the pid, and the
+# node the same path names under /proc/self. Only the directory, stat and
+# status are given for a pid; the rest of it is Missing.
+pub struct PidPath
+    pid: i64
+    hit: SynthHit
+
+# `path` as a PidPath, or None when it is not /proc/<digits>[/...].
+pub fn proc_pid_path(path: StrView) -> Option<PidPath>
+    let prefix: StrView = "/proc/"
+    if not path.starts_with(prefix)
+        return None
+    let rest: StrView = trim_slash(path.skip(prefix.len))
+    let slash: i64 = rest.find_byte('/')
+    let digits: StrView = rest.take(slash)
+    if digits.len == 0
+        return None
+    for b in digits
+        if b < '0' or b > '9'
+            return None
+    let pid: i64 = match digits.parse_i64()
+        Some(n) => n
+        None => return None
+    Some(PidPath { pid: pid, hit: pid_node(rest.skip(slash)) })
+
+# What `inner`, the rest of a /proc/<pid> path, names.
+fn pid_node(inner: StrView) -> SynthHit
+    match inner
+        "" => SynthHit.Found(Node.ProcSelf)
+        "/stat" => SynthHit.Found(Node.ProcStat)
+        "/status" => SynthHit.Found(Node.ProcStatus)
+        _ => SynthHit.Missing
 
 # The fd number named by `/proc/self/fd/N`. None when `path` is not that
 # form, or the text after the prefix is not a whole decimal.
@@ -353,7 +433,7 @@ fn copy_prefix(text: StrView, out: [u8]) -> i64
 # tree has no such path, or /proc/self/exe has no launched path. Host
 # when the path is outside the trees: only the kernel knows whether it is
 # a link.
-pub fn readlink_bytes(path: StrView, exe: StrView, out: [u8]) -> Result<i64, LinkError>
+pub fn readlink_bytes(path: StrView, pid: i64, exe: StrView, out: [u8]) -> Result<i64, LinkError>
     if out.len == 0
         return Err(LinkError.Empty)
     if path.len == 0
@@ -363,6 +443,9 @@ pub fn readlink_bytes(path: StrView, exe: StrView, out: [u8]) -> Result<i64, Lin
         Missing => Err(LinkError.Missing)
         Found(node) =>
             match node
+                ProcSelf =>
+                    var digits: [FMT_DEC_MAX]u8
+                    Ok(copy_prefix(fmt_i64_into(@digits, pid), out))
                 ProcExe =>
                     if exe.len == 0
                         return Err(LinkError.Missing)

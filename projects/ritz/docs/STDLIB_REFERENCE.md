@@ -3835,7 +3835,7 @@ fn open_vm() -> i32
 | `vm_map` | `fn(vm: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>` | Map `len` bytes of the caller's memory at `user` into the guest at `gpa`. `NoSys` on Linux |
 | `vm_destroy` | `fn(vm: i64) -> Result<(), Errno>` | Release the VM, its vCPUs and its guest page tables. `NoSys` on Linux |
 | `vcpu_set_rip` | `fn(vcpu: i64, rip: u64) -> Result<(), Errno>` | Set the vCPU's instruction pointer. `NoSys` on Linux |
-| `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Run until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
+| `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Resume across kernel scheduling intervals until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
 
 ---
 

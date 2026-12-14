@@ -1,7 +1,9 @@
 #!/bin/bash
 # lx capacity: one 1 GiB guest opens descriptors up to 1024 and is refused
 # EMFILE, forks up to 128 tasks holding 6 MiB each and is refused EAGAIN;
-# one guest of the default size maps until it is refused ENOMEM.
+# in one guest of the default size a process maps past guest memory until
+# it is refused ENOMEM, and one that touches its pages until none is left
+# is killed with SIGKILL while the guest carries on.
 #
 # capinit is init and runs both guests. Each guest's stdin is a pipe with no
 # writer and its stdout is a pty. The transcript is the serial line.
@@ -125,6 +127,7 @@ marks = (
     b"cap: memory 762 MiB held",
     b"cap: done",
     b"cap: memory refused ENOMEM",
+    b"cap: memory toucher killed",
     b"cap: done",
     b"cap: all done",
 )
@@ -140,7 +143,7 @@ if not fail and log.find(b"[exit] init exited with code 0", log.find(b"cap: all 
     fail = True
 if fail:
     sys.exit(1)
-print("PASS: 1024 fds, 128 tasks and 762 MiB in a 1 GiB guest, each refused past its cap; ENOMEM in the default guest")
+print("PASS: 1024 fds, 128 tasks and 762 MiB in a 1 GiB guest, each refused past its cap; ENOMEM and the OOM kill in the default guest")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

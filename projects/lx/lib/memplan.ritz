@@ -1,16 +1,19 @@
 # How lxk divides guest memory above the user stack, for a configured size.
 #
 # Everything from POOL_GPA to the end of guest memory is lxk's: the network
-# stage, the task table, the page counts, the page-table arena and the copy
-# pool, each sized from the guest's memory. The host and lxk compute the
+# stage, the task table, the pipes and message queues, the page counts, the
+# page-table arena and the copy pool, each sized from the guest's memory. The host and lxk compute the
 # same plan from the same size, so the host knows where the stage is.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
-import lib.layout { PAGE, PT_GPA, STACK_HI, WINDOW_GPA }
+import lib.layout { ANON_LO, PAGE, PT_GPA, STACK_HI, STACK_LO, WINDOW_GPA }
+import lib.mqueue { Queue, QUEUE_CAP }
+import lib.pipebuf { PipeBuf }
 import lib.netcall { STAGE_BYTES }
+import lib.space { AnonSpace }
 
 # The supervisor map covers the pool in 2 MiB pages: the boot table pool
 # cannot hold the 4 KiB leaves of a gibibyte.
@@ -28,17 +31,26 @@ const MIB: u64 = 0x100000
 pub const TASK_CAP: i64 = 128
 # The most one task's slot may take: lxk refuses to start when its Task is
 # larger.
-pub const TASK_SLOT_BYTES: u64 = 0x40000
+pub const TASK_SLOT_BYTES: u64 = 0x50000
 # Pool memory per task: its slot, its tables and its private pages.
 const TASK_SHARE_BYTES: u64 = 0x200000
 # The fewest tasks a guest is planned with: a shell and one command.
 const TASK_MIN: i64 = 2
+
+# Pipes lxk keeps. Their buffers and the message queues are its largest
+# tables, so they live in the pool, not in lxk's image, which must end
+# below its vCPUs' kernel stacks (layout.LXK_LIMIT).
+pub const PIPE_SLOTS: i64 = 64
 
 # Page tables for each task's private address space.
 const TABLES_PER_TASK: i64 = 16
 const ARENA_MIN_PAGES: i64 = 512
 # The smallest copy pool a guest is planned with.
 const COW_MIN_PAGES: i64 = 4096
+# Bytes of anonymous address space above guest memory for each byte of
+# it. Bounded so that mapping until mmap fails ends in ENOMEM soon, where
+# Linux would stop at its mapping count.
+const ANON_OVERCOMMIT: u64 = 2
 # One i64 reference count per guest page.
 pub const REF_BYTES: u64 = 8
 
@@ -54,6 +66,8 @@ pub struct GuestPlan
     tasks: i64              # task slots
     stage_gpa: u64          # tasks * STAGE_BYTES of network stage
     task_gpa: u64           # tasks * TASK_SLOT_BYTES of task table
+    pipes_gpa: u64          # PIPE_SLOTS PipeBufs
+    queues_gpa: u64         # QUEUE_CAP Queues
     refs_gpa: u64           # ref_pages i64 counts, one per page from WINDOW_GPA
     ref_pages: i64
     arena_map_gpa: u64      # arena_pages bytes: 1 when the table is taken
@@ -100,7 +114,11 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     let arena_pages: i64 = if wanted > ARENA_MIN_PAGES then wanted else ARENA_MIN_PAGES
     let stage_gpa: u64 = POOL_GPA
     let task_gpa: u64 = stage_gpa + pages_for((tasks * STAGE_BYTES) as u64) * PAGE
-    let refs_gpa: u64 = task_gpa + (tasks as u64) * TASK_SLOT_BYTES
+    let pipes_gpa: u64 = task_gpa + (tasks as u64) * TASK_SLOT_BYTES
+    let pipe_bytes: u64 = (PIPE_SLOTS as u64) * (sizeof(PipeBuf) as u64)
+    let queues_gpa: u64 = pipes_gpa + pages_for(pipe_bytes) * PAGE
+    let queue_bytes: u64 = (QUEUE_CAP as u64) * (sizeof(Queue) as u64)
+    let refs_gpa: u64 = queues_gpa + pages_for(queue_bytes) * PAGE
     let arena_map_gpa: u64 = refs_gpa + pages_for((ref_pages as u64) * REF_BYTES) * PAGE
     # The copy pool is smaller than guest memory, so ref_pages bytes hold its map.
     let cow_map_gpa: u64 = arena_map_gpa + pages_for(arena_pages as u64) * PAGE
@@ -113,7 +131,7 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
         return Err(PlanError.TooSmall)
     Ok(GuestPlan {
         end: end, tasks: tasks, stage_gpa: stage_gpa, task_gpa: task_gpa,
-        refs_gpa: refs_gpa, ref_pages: ref_pages, arena_map_gpa: arena_map_gpa,
+        pipes_gpa: pipes_gpa, queues_gpa: queues_gpa, refs_gpa: refs_gpa, ref_pages: ref_pages, arena_map_gpa: arena_map_gpa,
         cow_map_gpa: cow_map_gpa, arena_gpa: arena_gpa, arena_pages: arena_pages,
         cow_gpa: cow_gpa, cow_pages: cow_pages,
     })
@@ -129,6 +147,15 @@ pub fn memory_of_mib(text: StrView) -> Option<u64>
     Some((mib as u64) * MIB)
 
 impl GuestPlan
+    # The stack and the kernel's direct map separate identity-mapped user
+    # pages from the virtual range backed by the guest's private page pool.
+    # The range above is address space, not memory: a private page is
+    # backed on its first touch, so it spans ANON_OVERCOMMIT times guest
+    # memory whatever the pool holds.
+    pub fn anon_space(self: @GuestPlan) -> AnonSpace
+        let reserve: u64 = self.end * ANON_OVERCOMMIT
+        AnonSpace.spanning(ANON_LO, self.end + reserve, STACK_LO, self.end)
+
     # Bytes of guest memory from WINDOW_GPA: the length of the host's window.
     pub fn window_bytes(self: @GuestPlan) -> u64
         self.end - WINDOW_GPA

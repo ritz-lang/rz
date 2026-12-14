@@ -3,7 +3,10 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.creds { CredError, Creds, ID_KEEP, NGROUPS_CAP }
+import lib.creds {
+    open_wants, CredError, Creds, Ids, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_TRUNC, R_OK, W_OK,
+    X_OK,
+}
 import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 
 fn refused(r: Result<(), CredError>) -> bool
@@ -13,6 +16,50 @@ fn refused(r: Result<(), CredError>) -> bool
                 NotPermitted => true
                 Invalid => false
         Ok(_) => false
+
+# rw-r--r--, rwxr-x---, r--rwxrwx, ---rwxrwx and r--r--r-- as permission bits.
+const PLAIN: u32 = 0x1A4
+const GROUP_RUNS: u32 = 0x1E8
+const OWNER_READS: u32 = 0x13F
+const OWNER_NOTHING: u32 = 0x3F
+const READ_ONLY: u32 = 0x124
+
+[[test]]
+fn test_may_access_lets_root_run_only_what_has_an_execute_bit() -> i32
+    let file: Target = Target.File
+    let dir: Target = Target.Directory
+    let real: Ids = Ids.Real
+    let root: Creds = Creds.of(0, 0)
+    assert root.may_access(PLAIN, file, R_OK | W_OK, real), "root reads and writes anything"
+    assert not root.may_access(PLAIN, file, X_OK, real), "no execute bit"
+    assert root.may_access(GROUP_RUNS, file, X_OK, real), "an execute bit"
+    assert root.may_access(PLAIN, dir, X_OK, real), "a directory is searchable"
+    0
+
+[[test]]
+fn test_may_access_gives_anyone_else_the_owners_bits() -> i32
+    let file: Target = Target.File
+    let dir: Target = Target.Directory
+    let real: Ids = Ids.Real
+    let user: Creds = Creds.of(101, 101)
+    assert user.may_access(PLAIN, file, R_OK | W_OK, real), "the owner reads and writes"
+    assert not user.may_access(PLAIN, file, X_OK, real), "but does not run rw-r--r--"
+    assert user.may_access(GROUP_RUNS, file, R_OK | X_OK, real), "rwx for the owner"
+    assert not user.may_access(OWNER_READS, file, W_OK, real), "the group's bits do not count"
+    assert not user.may_access(OWNER_NOTHING, dir, X_OK, real), "nor the others'"
+    assert user.may_access(PLAIN, file, F_OK, real), "existence asks for nothing"
+    0
+
+[[test]]
+fn test_may_access_asks_with_the_real_ids_unless_told_effective() -> i32
+    let file: Target = Target.File
+    let real: Ids = Ids.Real
+    let effective: Ids = Ids.Effective
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_resuid(101, 0, 0).is_ok(), "real 101, effective root"
+    assert not c.may_access(OWNER_READS, file, W_OK, real), "access(2) asks as the real user"
+    assert c.may_access(OWNER_READS, file, W_OK, effective), "AT_EACCESS asks as the effective one"
+    0
 
 [[test]]
 fn test_root_setuid_sets_all_three() -> i32
@@ -155,4 +202,51 @@ fn test_persona_name_ends_at_the_guest_nul() -> i32
     raw[3] = 'x'
     p.set_name(strview_from_bytes(@raw))
     assert p.name().eq("wk"), "the bytes before the NUL"
+    0
+
+[[test]]
+fn test_root_may_signal_anyone() -> i32
+    let root: Creds = Creds.of(0, 0)
+    assert root.may_signal(@Creds.of(1000, 1000)), "root signals a user"
+    0
+
+[[test]]
+fn test_a_user_signals_only_a_task_whose_real_or_saved_id_it_holds() -> i32
+    var sender: Creds = Creds.of(1, 1)
+    assert sender.may_signal(@Creds.of(1, 5)), "the same uid"
+    assert not sender.may_signal(@Creds.of(0, 0)), "not root's task"
+    var target: Creds = Creds.of(0, 0)
+    target.suid = 1
+    assert sender.may_signal(@target), "the target's saved id matches"
+    target.suid = 0
+    target.euid = 1
+    assert not sender.may_signal(@target), "the target's effective id does not count"
+    sender.ruid = 0
+    sender.euid = 1
+    sender.suid = 1
+    assert sender.may_signal(@Creds.of(0, 0)), "the sender's real id counts"
+    0
+
+[[test]]
+fn test_open_wants_what_its_access_mode_and_truncation_do() -> i32
+    let rdonly: u64 = 0
+    let wronly: u64 = 1
+    let rdwr: u64 = 2
+    let creat: u64 = 0x40
+    assert open_wants(rdonly) == R_OK, "read only"
+    assert open_wants(wronly) == W_OK, "write only"
+    assert open_wants(rdwr) == (R_OK | W_OK), "read and write"
+    assert open_wants(rdonly | O_TRUNC) == (R_OK | W_OK), "truncating writes"
+    assert open_wants(rdonly | creat) == R_OK, "other flags ask for nothing"
+    0
+
+[[test]]
+fn test_an_unprivileged_open_for_writing_needs_a_write_bit() -> i32
+    let file: Target = Target.File
+    let effective: Ids = Ids.Effective
+    let user: Creds = Creds.of(1000, 1000)
+    let wants: u64 = open_wants(2)
+    assert not user.may_access(READ_ONLY, file, wants, effective), "a read-only file"
+    assert user.may_access(PLAIN, file, wants, effective), "the owner's write bit"
+    assert Creds.of(0, 0).may_access(READ_ONLY, file, wants, effective), "root writes anything"
     0

@@ -1781,6 +1781,21 @@ def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
 
 
+def lx_build_command(port: int) -> str:
+    """Clone into a fresh directory on the Alpine disk prepared by linuxinit."""
+    return (f"linux sh -c 'git -c http.sslVerify=false clone -q "
+            f"https://10.0.2.2:{port}/repo.git /tmp/prism-build "
+            "&& cd /tmp/prism-build && make check'")
+
+
+def lx_build_done(lines: list[str]) -> bool:
+    output = iter(line.strip() for line in lines)
+    return all(step in output for step in (
+        "ar rcs libcount.a count.o", "tcc -static -o count main.o libcount.a",
+        "./count hello.txt > result.json", "python3 verify.py", "lx-count verified 12 1",
+    ))
+
+
 def terminal_ready(lines: list[str]) -> bool:
     return any(line == "rzsh>" or line.startswith("rzsh>") for line in lines)
 
@@ -3438,6 +3453,11 @@ def watch(args: argparse.Namespace) -> int:
                         phase, after_desktop = "desktop", "ssh-terminal"
                         time.sleep(0.1)
                         continue
+                    if args.lx_build is not None:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "lx-terminal"
+                        time.sleep(0.1)
+                        continue
                     if args.ping is not None:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "lookup-terminal"
@@ -3509,6 +3529,23 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             lines = decode(width, height, rgb, face)
             text = "\n".join(lines)
+            if phase == "lx-terminal":
+                if terminal_ready(lines):
+                    save(shots, phase, shot, text)
+                    command = lx_build_command(args.lx_build)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command)))
+                    phase = "lx-build"
+                time.sleep(0.1)
+                continue
+            if phase == "lx-build":
+                if lx_build_done(lines):
+                    save(shots, phase, shot, text)
+                    print("PASS: Prism terminal built and verified lx-count")
+                    rc = 0
+                    why = "pass"
+                    break
+                time.sleep(1)
+                continue
             if phase == "lookup-terminal":
                 if terminal_ready(lines):
                     save(shots, "lookup-terminal", shot, text)
@@ -5159,6 +5196,8 @@ def main(argv: list[str]) -> int:
         help="whether that sshd gives a session a pty (its PTY line): with "
              "yes the interactive shell must run on one",
     )
+    w.add_argument("--lx-build", type=int, metavar="PORT",
+                   help="clone from the LX HTTPS fixture and run make check in a Prism terminal")
     w.add_argument(
         "--ping",
         nargs=2,

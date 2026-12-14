@@ -21,7 +21,8 @@
 # Boot 3 (`-- stage=net`), the same disk again: `linux apk add git curl`
 # (the mirror serves them and what they need), then `curl` and `wget` fetch a file
 # over HTTPS from tools/lx_net_fixture.py on the host's
-# 127.0.0.1:FIXTURE_PORT and `git clone` copies its repository; then `nc -l`
+# 127.0.0.1:FIXTURE_PORT and `git clone` copies a C project. make builds it with tcc and ar,
+# Python checks its output, then `nc -l`
 # in the guest serves one connection,
 # which the fixture makes through QEMU's hostfwd of 127.0.0.1:SERVE_PORT.
 # The kernel's `place-ap` word homes every user spawn of that boot on an
@@ -47,9 +48,10 @@
 # backend under KVM with the host CPU, and skips without KVM or VMX. The
 # tier-1 list does not name this boot.
 #
+# A fourth boot logs in to Prism and repeats the clone and build from a tile.
 # Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
-#        BOOT_TIMEOUT=N   seconds each boot may take (default 600; TCG: x4)
+#        BOOT_TIMEOUT=N   seconds each boot may take (default 1000; TCG: x4)
 #        KEEP_WORK=DIR    the serial logs (written as qemu runs) and the
 #                         mirror's request logs go there
 #        MINIROOTFS=F     alpine-minirootfs-*.tar.gz (default: fetched, cached)
@@ -63,13 +65,11 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
-ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
-export RZ_IMPL="${RZ_IMPL:-rz0}"
 
 # linuxinit's PACKAGE names this package.
 PACKAGE=tree
-NET_PACKAGES="git curl"
+NET_PACKAGES="git curl make tcc musl-dev binutils python3"
 # linuxinit's SERVE listens on GUEST_SERVE_PORT, which QEMU forwards from
 # SERVE_PORT.
 GUEST_SERVE_PORT=8080
@@ -109,24 +109,24 @@ esac
 
 . "$SCRIPT_DIR/accel.sh"
 if [ "$BACKEND" = svm ]; then
-    # KVM would pass -cpu host, and an Intel host has no SVM.
+    # KVM would pass -cpu host, and an Intel host has no SVM. qemu64 does not
+    # advertise RDRAND; apk's libcrypto asks getrandom for it.
     accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
 else
     accel_vmx
 fi
-TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1000}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" && ./rz build rzsh --compiler "$OS_COMPILER" ) || { echo "FAIL: lx or rzsh did not build"; exit 1; }
-
-LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
-LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
-LINUX_ELF="$ROOT_DIR/projects/lx/build/debug/linux.elf"
-INIT_ELF="$ROOT_DIR/projects/lx/build/debug/linuxinit.elf"
+# Use the exact binaries covered by the OS manifest for all four boots.
+LX_ELF="$INITRAMFS_BIN/lx.elf"
+LXK_ELF="$INITRAMFS_BIN/lxk.elf.elf"
+LINUX_ELF="$INITRAMFS_BIN/linux.elf"
+INIT_ELF="$INITRAMFS_BIN/linuxinit.elf"
 NETD_ELF="$INITRAMFS_BIN/netd.elf"
-RZSH_ELF="$ROOT_DIR/projects/rzsh/build/debug/rzsh.elf"
+RZSH_ELF="$INITRAMFS_BIN/rzsh.elf"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$LINUX_ELF" "$INIT_ELF" "$NETD_ELF" "$RZSH_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -341,14 +341,21 @@ elif stage == "net":
         b"linuxinit: curl ok",
         b"linuxinit: wget ok",
         b"cloned-lx-https-ok",
-        b"linuxinit: git clone ok",
+        b"ar rcs libcount.a count.o",
+        b"tcc -static -o count main.o libcount.a",
+        b"./count hello.txt > result.json",
+        b"python3 verify.py",
+        b"lx-count verified 12 1",
+        b"linuxinit: project ok",
         b"served-done",
         b"linuxinit: served ok",
         b"linuxinit: done",
         b"[exit] init exited with code 0",
     ]
     for want in (b"GET /alpine/main/x86_64/git-", b"GET /alpine/main/x86_64/libcurl-",
-                 b"GET /alpine/main/x86_64/curl-"):
+                 b"GET /alpine/main/x86_64/curl-", b"GET /alpine/community/x86_64/tcc-",
+                 b"GET /alpine/main/x86_64/binutils-", b"GET /alpine/main/x86_64/make-",
+                 b"GET /alpine/main/x86_64/musl-dev-", b"GET /alpine/main/x86_64/python3-"):
         if want not in served:
             bad("the mirror served no " + want.decode().rsplit("/", 1)[1].rstrip("-"))
     if b"GET /hello.txt 200" not in fixture:
@@ -404,5 +411,37 @@ check reboot persisted || exit 1
 echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched again"
 boot net net || exit 1
 check net net || exit 1
-echo "PASS (net): apk add $NET_PACKAGES, curl over HTTPS, nc -l served the host"
+echo "PASS (net): apk add $NET_PACKAGES, HTTPS clone, make check, nc -l served the host"
+
+# Boot the desktop against the same /home that apk populated. A separate
+# destination forces a fresh clone and build. Read the result from VGA.
+prism_build() {
+    local indium="$PROJECTS_DIR/indium"
+    local cmdline
+    cmdline=$(make -s --no-print-directory -C "$indium" print-prism-cmdline) || return 1
+    printf '%s\n' "$cmdline" > "$ESP/harland/cmdline"
+    python3 "$indium/tools/prism_art.py" xrgb "$indium/assets/indium.png" "$WORK/indium.xrgb" || return 1
+    python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
+        --file "$indium/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+        --file "$ROOTFS:/usr/share/linux/alpine-minirootfs.tar.gz" \
+        --output "$ESP/harland/initramfs.tar" >/dev/null || return 1
+    start_fixture prism || return 1
+    python3 -u "$indium/tools/prism_session.py" watch --lx-build "$FIXTURE_PORT" \
+        --qmp "$WORK/prism.sock" --shots "$LOGDIR/prism-shots" --timeout "$TIMEOUT" \
+        --serial "$LOGDIR/prism.log" -- \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split \
+        "${ACCEL_ARGS[@]}" -smp 4 -m 2G -device intel-iommu,intremap=on,eim=on \
+        -device "VGA,edid=on,xres=1600,yres=900" -device "virtio-keyboard-pci,romfile=" \
+        -display none -no-reboot -monitor none -serial "file:$LOGDIR/prism.log" \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
+        -drive "file=fat:rw:$ESP,format=raw,if=none,id=boot" \
+        -device "virtio-blk-pci,drive=boot,bootindex=1" \
+        -drive "file=$HOME_DISK,format=qcow2,if=none,id=home" \
+        -device "virtio-blk-pci,drive=home,disable-legacy=on" \
+        -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
+        -netdev user,id=net0 || return 1
+    grep -q '^GET /repo.git/objects/.* 200 ' "$LOGDIR/fixture-prism.log"
+}
+prism_build || { echo "FAIL: Prism Linux build"; exit 1; }
 exit 0

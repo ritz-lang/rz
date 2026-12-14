@@ -6,6 +6,7 @@
 
 import ritzlib.harland.abi { FileKind }
 import ritzlib.option { Option }
+import lib.names { FileNames }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -258,12 +259,16 @@ fn class_mode(kind: StatClass) -> u32
         Link => MODE_LINK
         Empty => 0
 
+# The permission bits a node of `kind` without stored ones has.
+pub fn class_perm(kind: StatClass) -> u32
+    class_mode(kind) & PERM_BITS
+
 # The type bits of `kind` with the entry's own permission bits.
-fn stat_mode(kind: StatClass, perm: u32) -> u32
+fn stat_mode(kind: StatClass, perm: Option<u32>) -> u32
     let usual: u32 = class_mode(kind)
-    if perm == 0
-        return usual
-    (usual & MODE_TYPE_BITS) | (perm & PERM_BITS)
+    match perm
+        Some(bits) => (usual & MODE_TYPE_BITS) | (bits & PERM_BITS)
+        None => usual
 
 fn class_nlink(kind: StatClass) -> u64
     match kind
@@ -282,9 +287,9 @@ pub fn stat_class(kind: FileKind) -> StatClass
 
 # Linux `struct stat` for `kind`. False when `out` is shorter than 144
 # bytes or `size` does not fit a signed length. The three clocks are the
-# one modified time. Permission bits are the fixed mode for `kind`.
-# `perm` is the entry's 07777 bits; 0 takes the class's usual ones.
-pub fn write_linux_stat(out: [u8], kind: StatClass, perm: u32, ino: u64, size: u64, sec: i64, nsec: i64) -> bool
+# one modified time. A synthesized node without stored permissions uses
+# the class default. An entry can explicitly clear all its permission bits.
+pub fn write_linux_stat(out: [u8], kind: StatClass, perm: Option<u32>, ino: u64, size: u64, sec: i64, nsec: i64) -> bool
     if out.len < LINUX_STAT_BYTES
         return false
     if size > I64_MAX_U
@@ -385,3 +390,63 @@ pub fn write_sysinfo(out: [u8], total: u64, free: u64, procs: i64) -> bool
 # `len` beyond `bytes.len` views all of it, a negative one views nothing.
 pub fn bytes_view(bytes: [u8], len: i64) -> StrView
     strview_from_bytes(bytes.to(len))
+
+# Harland returns a directory index as d_ino. Match the path identity
+# used by stat, and reserve offsets 1 and 2 for "." and "..".
+pub fn host_dirents(records: [u8], dir: [u8], n: i64, names: @FileNames) -> bool
+    if n < 1 or n > dir.len
+        return false
+    var prefix: u64 = INO_OFFSET
+    for i in 0..n
+        prefix = (prefix ^ (dir[i] as u64)) *% INO_PRIME
+    if dir[n - 1] != '/'
+        prefix = (prefix ^ 47) *% INO_PRIME
+    var at: i64 = 0
+    while at < records.len
+        if records.len - at < 24
+            return false
+        let size: i64 = (records[at + 16] as i64) + 256 * (records[at + 17] as i64)
+        if size < 24 or size > records.len - at or size % 8 != 0
+            return false
+        var hash: u64 = prefix
+        var pos: i64 = at + DIRENT_NAME
+        while pos < at + size and records[pos] != 0
+            hash = (hash ^ (records[pos] as u64)) *% INO_PRIME
+            pos += 1
+        if pos == at + size or pos == at + DIRENT_NAME
+            return false
+        var offset: u64 = 0
+        for j in 0..8
+            offset = (offset << 8) | (records[at + 15 - j] as u64)
+        if offset > 0x7FFFFFFFFFFFFFFD
+            return false
+        put_bytes(records, at, names.inode(hash | INO_TAG), 8)
+        put_bytes(records, at + 8, offset + 2, 8)
+        at += size
+    true
+
+# x86-64 statx from the same record used for stat and fstat. Harland
+# supplies the basic fields, without birth time or mount identifiers.
+pub fn write_statx(raw: [u8], out: [u8]) -> bool
+    if raw.len < LINUX_STAT_BYTES or out.len < 256
+        return false
+    out[0..256].fill(0)
+    put_bytes(out, 0, 0x7ff, 4)
+    out[4..8].copy_from(raw[56..60])
+    out[16..20].copy_from(raw[16..20])
+    out[20..28].copy_from(raw[28..36])
+    out[28..30].copy_from(raw[24..26])
+    out[32..40].copy_from(raw[8..16])
+    out[40..48].copy_from(raw[48..56])
+    out[48..56].copy_from(raw[64..72])
+    out[64..76].copy_from(raw[72..84])
+    out[96..108].copy_from(raw[104..116])
+    out[112..124].copy_from(raw[88..100])
+    # write_linux_stat assigns device 0:1 and no special device.
+    out[140] = raw[0]
+    true
+
+# The host stores the nine access bits. Set-id and sticky bits have no
+# host semantics and cannot be granted by guest file creation.
+pub fn creation_mode(mode: u64, mask: u64) -> u64
+    mode & (511 ^ (mask & 511))

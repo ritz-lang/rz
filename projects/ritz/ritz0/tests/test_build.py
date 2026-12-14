@@ -1944,3 +1944,14 @@ def test_a_builds_artifact_dir_is_under_the_build_cache_not_tmp(entry, tmp_path,
     assert where.is_relative_to(cache_root), f"{entry} compiled in {where}, not under {cache_root}"
     assert not where.is_relative_to(tmp), f"{entry} compiled in tempfile's dir {where}"
     assert not where.exists(), f"{entry} left its artifact dir {where} behind"
+
+
+@pytest.mark.unit
+def test_bootstrap_bare_metal_target_uses_kernel_cpu_baseline(tmp_path):
+    bp = _build_module.build_pipeline
+    config = bp.BinaryConfig("harland", tmp_path / "main.ritz", [], freestanding=True,
+                             target="x86_64-none-elf")
+    flags = bp.freestanding_target(config, 1).clang_flags
+    assert "-march=x86-64-v2" in flags
+    assert "-mno-avx" in flags
+    assert "-march=native" not in flags

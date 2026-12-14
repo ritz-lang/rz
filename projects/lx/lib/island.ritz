@@ -1,7 +1,11 @@
 # island: a Linux guest rooted at a host directory, the container's
 # rootfs, with host directories bound into it (docs/OCI.md, Run).
 #
-#     lx [--memory MIB] [--root DIR [-v HOST:GUEST]...] PATH [ARGS...]
+#     lx [--cpus N] [--memory MIB] [--user root] [--root DIR [-v HOST:GUEST]...]
+#        PATH [ARGS...]
+#
+# --user root starts the program as the island's root (uid 0), which rules
+# the guest's tasks and clocks and nothing of the host's.
 #
 # With a root, lx confines itself before the guest starts: its NAMESPACE
 # capabilities become one narrowed to the root and one per bind's host
@@ -20,11 +24,15 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.args { Bind }
+import lib.args { Bind, GuestUser }
 import lib.guestpath { Binds, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, guest_absolute }
 import lib.memplan { memory_of_mib, GUEST_BYTES_DEFAULT }
+import lib.proc { cpu_count, CPU_LIMIT }
 
+const CPUS_FLAG: StrView = "--cpus"
 const MEMORY_FLAG: StrView = "--memory"
+const USER_FLAG: StrView = "--user"
+const ROOT_USER: StrView = "root"
 const ROOT_FLAG: StrView = "--root"
 const BIND_FLAG: StrView = "-v"
 const WHOLE_TREE: StrView = "/"
@@ -40,6 +48,8 @@ const ISLAND_RIGHTS: u32 = (
 pub enum IslandError
     NoValue(StrView)            # a flag with nothing after it: the flag
     BadMemory(StrView)          # --memory's text, not whole MiB from 1 to 1024
+    BadCpus(StrView)            # --cpus's text, not a count from 1 to CPU_LIMIT
+    BadUser(StrView)            # --user's text, not `root`
     NotAbsolute(StrView)        # a host directory or guest path that does not start at `/`
     TooLong(StrView)            # a path past GUEST_PATH_CAP
     WholeTree(StrView)          # a root or bind that is the host's `/`, which confines nothing
@@ -59,6 +69,8 @@ impl IslandError
         match self
             NoValue(flag) => format_into(@&out, "{flag} needs a value")
             BadMemory(text) => format_into(@&out, "--memory takes whole MiB, 1 to 1024: {text}")
+            BadCpus(text) => format_into(@&out, "--cpus takes a count from 1 to {CPU_LIMIT}: {text}")
+            BadUser(text) => format_into(@&out, "--user takes root: {text}")
             NotAbsolute(text) => format_into(@&out, "{text}: not an absolute path")
             TooLong(text) => format_into(@&out, "{text}: longer than {GUEST_PATH_CAP} bytes")
             WholeTree(text) => format_into(@&out, "{text}: an island cannot be the whole host tree")
@@ -75,7 +87,9 @@ impl IslandError
 
 # What lx's words ask for.
 pub struct LxRun
+    cpus: i64                   # vCPUs, 1 to CPU_LIMIT
     memory: u64                 # guest bytes
+    user: GuestUser             # who the program starts as
     root: Option<PathBuf>       # the island's root; None for the host's own tree
     binds: Binds                # only with a root; each host directory absolute and normal
     words: Span<StrView>        # the program's path, then its arguments: a view of the caller's
@@ -123,17 +137,33 @@ fn value_after(args: Span<StrView>, at: i64) -> Result<StrView, IslandError>
         return Err(IslandError.NoValue(args[at]))
     Ok(args[at + 1])
 
+# Whether `flag` is one of lx's.
+fn known_flag(flag: StrView) -> bool
+    let run_flag: bool = flag.eq(CPUS_FLAG) or flag.eq(MEMORY_FLAG) or flag.eq(USER_FLAG)
+    run_flag or flag.eq(ROOT_FLAG) or flag.eq(BIND_FLAG)
+
 # lx's words after its own name: flags, then the program and its
 # arguments. A view of `args` is kept as the words.
 pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
-    var run = LxRun { memory: GUEST_BYTES_DEFAULT, root: None, binds: Binds {}, words: args }
+    var run = LxRun {
+        cpus: 1, memory: GUEST_BYTES_DEFAULT, user: GuestUser.Session, root: None, binds: Binds {},
+        words: args,
+    }
     var at: i64 = 0
     while at < args.len and args[at].starts_with("-")
         let flag: StrView = args[at]
-        if not flag.eq(MEMORY_FLAG) and not flag.eq(ROOT_FLAG) and not flag.eq(BIND_FLAG)
+        if not known_flag(flag)
             return Err(IslandError.UnknownFlag(flag))
         let value: StrView = value_after(args, at)?
-        if flag.eq(MEMORY_FLAG)
+        if flag.eq(CPUS_FLAG)
+            run.cpus = match cpu_count(value)
+                Some(n) => n
+                None => return Err(IslandError.BadCpus(value))
+        else if flag.eq(USER_FLAG)
+            if not value.eq(ROOT_USER)
+                return Err(IslandError.BadUser(value))
+            run.user = GuestUser.Root
+        else if flag.eq(MEMORY_FLAG)
             run.memory = match memory_of_mib(value)
                 Some(bytes) => bytes
                 None => return Err(IslandError.BadMemory(value))

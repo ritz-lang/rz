@@ -1,0 +1,189 @@
+# Linux scheduling policies and priorities, and which ready task runs.
+#
+# A task's rank orders it: a realtime task (FIFO or RR) ranks by its
+# priority, 1 to 99, above every normal task, and an idle task ranks below
+# them. The highest-ranked ready task runs. As on Linux, realtime tasks
+# may take 950 ms of each second on a CPU: past that they are throttled,
+# ranked below every other, until the period renews. Among equals a yield,
+# or the end of a sliced task's turn, passes the CPU to the next one in
+# table order.
+
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { U64_MAX }
+import lib.proc { NextRun, RunKind }
+
+# sched_setscheduler's flag: the child of a fork runs under the normal policy.
+pub const RESET_ON_FORK: u64 = 0x40000000
+# The quantum sched_rr_get_interval reports for RR, Linux's default: 100 ms.
+pub const RR_INTERVAL_NS: u64 = 100000000
+
+const RT_PRIORITY_MIN: i64 = 1
+const RT_PRIORITY_MAX: i64 = 99
+const IDLE_RANK: i64 = -1
+# How far a throttled realtime task drops: below every other rank, its
+# priority order kept.
+const THROTTLED_DROP: i64 = RT_PRIORITY_MAX + 2
+# Linux's sched_rt_period_us and sched_rt_runtime_us.
+pub const RT_PERIOD_NS: u64 = 1000000000
+pub const RT_RUNTIME_NS: u64 = 950000000
+
+pub enum Policy
+    Normal          # SCHED_OTHER
+    Fifo
+    RoundRobin
+    Batch
+    Idle
+
+# Why a scheduling request is refused: EINVAL to Linux.
+pub enum SchedError
+    BadPriority                 # outside the policy's range
+
+# The policy Linux numbers `n`, or None.
+pub fn policy_from(n: u64) -> Option<Policy>
+    match n
+        0 => Some(Policy.Normal)
+        1 => Some(Policy.Fifo)
+        2 => Some(Policy.RoundRobin)
+        3 => Some(Policy.Batch)
+        5 => Some(Policy.Idle)
+        _ => None
+
+impl Policy
+    # FIFO and RR: ranked by priority, above every other policy.
+    fn realtime(self) -> bool
+        match self
+            Fifo | RoundRobin => true
+            Normal | Batch | Idle => false
+
+    # The lowest static priority the policy takes: 1 for FIFO and RR, else 0.
+    pub fn priority_min(self) -> i64
+        if self.realtime() then RT_PRIORITY_MIN else 0
+
+    # The highest static priority the policy takes: 99 for FIFO and RR, else 0.
+    pub fn priority_max(self) -> i64
+        if self.realtime() then RT_PRIORITY_MAX else 0
+
+    # Linux's number for the policy.
+    pub fn number(self) -> i64
+        match self
+            Normal => 0
+            Fifo => 1
+            RoundRobin => 2
+            Batch => 3
+            Idle => 5
+
+# A task's policy, its static priority, and whether a fork resets them.
+pub struct SchedParam
+    policy: Policy
+    priority: i64
+    reset_on_fork: bool
+
+impl SchedParam
+    # SCHED_OTHER at priority 0: what every task starts with.
+    pub fn normal() -> SchedParam
+        SchedParam { policy: Policy.Normal, priority: 0, reset_on_fork: false }
+
+    # `policy` at `priority`, or BadPriority outside the policy's range.
+    pub fn new(policy: Policy, priority: i64) -> Result<SchedParam, SchedError>
+        if priority < policy.priority_min() or priority > policy.priority_max()
+            return Err(SchedError.BadPriority)
+        Ok(SchedParam { policy: policy, priority: priority, reset_on_fork: false })
+
+    # Higher runs first.
+    pub fn rank(self: @SchedParam) -> i64
+        match self.policy
+            Fifo | RoundRobin => self.priority
+            Normal | Batch => 0
+            Idle => IDLE_RANK
+
+    # The rank while realtime tasks are throttled: a realtime task's is
+    # below every other, in priority order.
+    pub fn throttled_rank(self: @SchedParam) -> i64
+        if self.policy.realtime() then IDLE_RANK + self.priority - THROTTLED_DROP else self.rank()
+
+    # FIFO or RR.
+    pub fn realtime(self: @SchedParam) -> bool
+        self.policy.realtime()
+
+    # Whether the end of a slice passes the CPU to an equal. FIFO keeps it.
+    pub fn sliced(self: @SchedParam) -> bool
+        match self.policy
+            Fifo => false
+            Normal | RoundRobin | Batch | Idle => true
+
+    # The child's parameters after fork.
+    pub fn after_fork(self: @SchedParam) -> SchedParam
+        if self.reset_on_fork
+            return SchedParam.normal()
+        *self
+
+    # What sched_rr_get_interval reports: the RR quantum, else 0.
+    pub fn interval_ns(self: @SchedParam) -> u64
+        match self.policy
+            RoundRobin => RR_INTERVAL_NS
+            Normal | Fifo | Batch | Idle => 0
+
+# The time realtime tasks have run on one CPU in the current period.
+pub struct RtBudget
+    start: Option<u64>      # when the period began
+    used: u64
+
+impl RtBudget
+    pub fn fresh() -> RtBudget
+        RtBudget { start: None, used: 0 }
+
+    # Realtime tasks ran `ns` more, up to `now`.
+    pub fn spend(self: @&RtBudget, ns: u64, now: u64)
+        self.renew(now)
+        self.used = checked_add(self.used, ns).unwrap_or(U64_MAX)
+
+    # Whether realtime tasks have used their share of the period at `now`.
+    pub fn throttled(self: @&RtBudget, now: u64) -> bool
+        self.renew(now)
+        self.used >= RT_RUNTIME_NS
+
+    fn renew(self: @&RtBudget, now: u64)
+        let over: bool = match self.start
+            Some(s) => now < s or now - s >= RT_PERIOD_NS
+            None => true
+        if over
+            self.start = Some(now)
+            self.used = 0
+
+fn runnable(kind: RunKind) -> bool
+    match kind
+        Ready | Running => true
+        Free | Waiting | Zombie => false
+
+# The task to run among `kinds`, ranked by `ranks` (one per task). The
+# current task stays unless a ready task outranks it. With `yielding` it
+# goes behind its equals: the first ready one of its rank after it, in table
+# order and wrapping, runs instead. Idle when nobody is runnable.
+pub fn next_ranked(kinds: [RunKind], ranks: [i64], current: i64, yielding: bool) -> NextRun
+    let count: i64 = if kinds.len < ranks.len then kinds.len else ranks.len
+    var best: i64 = -1
+    var best_rank: i64 = 0
+    for i in 0..count
+        if runnable(kinds[i]) and (best < 0 or ranks[i] > best_rank)
+            best = i
+            best_rank = ranks[i]
+    if best < 0
+        return NextRun.Idle
+    let here: bool = current >= 0 and current < count and runnable(kinds[current])
+    if here and ranks[current] == best_rank
+        if not yielding
+            return NextRun.Same
+        for step in 1..count
+            let i: i64 = (current + step) % count
+            if runnable(kinds[i]) and ranks[i] == best_rank
+                return NextRun.Other(i)
+        return NextRun.Same
+    let start: i64 = if current >= 0 and current < count then current else 0
+    for step in 1..count + 1
+        let i: i64 = (start + step) % count
+        if runnable(kinds[i]) and ranks[i] == best_rank
+            return NextRun.Other(i)
+    NextRun.Other(best)

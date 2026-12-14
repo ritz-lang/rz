@@ -13,6 +13,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import libnet.error { NetError }
+import lib.sockopt { SockOpts, SOL_SOCKET, SO_ERROR, SO_RCVBUF, SO_SNDBUF, SO_TYPE }
 
 pub const AF_UNIX: u64 = 1
 pub const AF_INET: u64 = 2
@@ -21,10 +22,19 @@ pub const SOCK_STREAM: u64 = 1
 pub const SOCK_DGRAM: u64 = 2
 const SOCK_TYPE_MASK: u64 = 0xF
 
-# True for the one socketpair lxk makes: AF_UNIX, SOCK_STREAM (alone or with
-# SOCK_CLOEXEC and SOCK_NONBLOCK), protocol 0.
-pub fn pair_supported(domain: u64, kind: u64, protocol: u64) -> bool
-    domain == AF_UNIX and (kind & SOCK_TYPE_MASK) == SOCK_STREAM and protocol == 0
+# The socketpair lxk makes for these arguments, or None: AF_UNIX,
+# SOCK_STREAM or SOCK_DGRAM (alone or with SOCK_CLOEXEC and SOCK_NONBLOCK),
+# protocol 0.
+pub fn pair_kind(domain: u64, kind: u64, protocol: u64) -> Option<SockKind>
+    if domain != AF_UNIX or protocol != 0
+        return None
+    let base: u64 = kind & SOCK_TYPE_MASK
+    if base == SOCK_STREAM
+        return Some(SockKind.Stream)
+    if base == SOCK_DGRAM
+        return Some(SockKind.Dgram)
+    None
+
 pub const SOCK_NONBLOCK: u64 = 0x800
 pub const SOCK_CLOEXEC: u64 = 0x80000
 pub const SOCKADDR_IN_BYTES: i64 = 16
@@ -48,8 +58,6 @@ pub const LINUX_SETSOCKOPT: u64 = 54
 pub const LINUX_GETSOCKOPT: u64 = 55
 pub const LINUX_ACCEPT4: u64 = 288
 
-pub const SOL_SOCKET: u64 = 1
-pub const SO_TYPE: u64 = 3
 
 pub const EAGAIN: i64 = -11
 pub const EIO: i64 = -5
@@ -58,6 +66,7 @@ pub const EINVAL: i64 = -22
 pub const ENFILE: i64 = -23
 pub const EMFILE: i64 = -24
 pub const ENOTSOCK: i64 = -88
+pub const ENOPROTOOPT: i64 = -92
 pub const EDESTADDRREQ: i64 = -89
 pub const EMSGSIZE: i64 = -90
 pub const EPROTONOSUPPORT: i64 = -93
@@ -113,6 +122,21 @@ impl SockError
 pub enum SockKind: u8
     Stream = 1
     Dgram = 2
+
+impl SockKind
+    # getsockopt's value on a socketpair end whose queue holds `queue`
+    # bytes, or None for an option it has not (ENOPROTOOPT). Both buffers
+    # are the queue: a writer waits once that much is unread.
+    pub fn pair_option(self: SockKind, level: u64, name: u64, queue: i64) -> Option<i64>
+        if level != SOL_SOCKET
+            return None
+        if name == SO_TYPE
+            return Some(if self == SockKind.Dgram then SOCK_DGRAM as i64 else SOCK_STREAM as i64)
+        if name == SO_SNDBUF or name == SO_RCVBUF
+            return Some(queue)
+        if name == SO_ERROR
+            return Some(0)
+        None
 
 # What a stage asks the host to do.
 pub enum NetVerb: u8
@@ -180,6 +204,22 @@ impl DnsRoute
         if from.eq(self.routed)
             return self.asked
         from
+
+# One Linux `struct ifreq`: a 16-byte name, then a 24-byte union.
+pub const IFREQ_BYTES: i64 = 40
+const IFNAME_BYTES: i64 = 16
+
+# SIOCGIFCONF's record of the one interface a guest has, `lo` at
+# 127.0.0.1, in the first IFREQ_BYTES of `out`. False when `out` is shorter.
+pub fn loopback_ifreq(out: [u8]) -> bool
+    if out.len < IFREQ_BYTES
+        return false
+    for i in 0..IFREQ_BYTES
+        out[i] = 0
+    out[0] = 'l'
+    out[1] = 'o'
+    let lo: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: 0 }
+    lo.write(out[IFNAME_BYTES..IFREQ_BYTES])
 
 # The address in a Linux sockaddr_in. Err(BadAddr) when `raw` is too short
 # for one, Err(Family) when it is not AF_INET.
@@ -313,6 +353,7 @@ struct GuestSock
     peer: Option<Inet4>
     local: Option<Inet4>
     listening: bool
+    opts: SockOpts
 
 # A socket id's place in the table. A Closing id stays taken until the host
 # has released its handle, so a new socket never meets an old one's.
@@ -355,7 +396,7 @@ impl SockTable
                 SockSlot.Free =>
                     self.slots[id] = SockSlot.Open(GuestSock {
                         kind: kind, nonblock: nonblock, refs: 1,
-                        peer: None, local: None, listening: false,
+                        peer: None, local: None, listening: false, opts: SockOpts.none(),
                     })
                     return Ok(id)
                 SockSlot.Open(_) => pass
@@ -414,6 +455,13 @@ impl SockTable
         if self.is_closing(id)
             self.slots[id] = SockSlot.Closing(true)
 
+    # True while some id waits for its host close: it will be free again.
+    pub fn any_closing(self: @SockTable) -> bool
+        for id in 0..SOCK_CAP
+            if self.is_closing(id)
+                return true
+        false
+
     # The host released `id`'s handle: the id is free again.
     pub fn closed(self: @&SockTable, id: i64)
         if self.is_closing(id)
@@ -455,6 +503,21 @@ impl SockTable
                 self.slots[id] = SockSlot.Open(changed)
             None => pass
 
+    # The options of open socket `id`, or None.
+    pub fn options_of(self: @SockTable, id: i64) -> Option<SockOpts>
+        match self.open_at(id)
+            Some(s) => Some(s.opts)
+            None => None
+
+    # Give open socket `id` the options `opts`.
+    pub fn set_options(self: @&SockTable, id: i64, opts: SockOpts)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.opts = opts
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass
+
     # The address `id` is bound to, or None.
     pub fn local_of(self: @SockTable, id: i64) -> Option<Inet4>
         match self.open_at(id)
@@ -484,3 +547,49 @@ impl SockTable
                 changed.listening = true
                 self.slots[id] = SockSlot.Open(changed)
             None => pass
+
+    # Keep loopback traffic inside this guest. The ephemeral port pool
+    # has one more candidate than there are open sockets.
+    pub fn loopback_address(self: @SockTable) -> Option<Inet4>
+        for i in 0..(SOCK_CAP + 1)
+            let addr: Inet4 = Inet4 { ip: [127, 0, 0, 1], port: (49152 + i) as u16 }
+            if not self.bound(addr)
+                return Some(addr)
+        None
+
+    # The datagram socket bound to `addr`.
+    pub fn datagram_at(self: @SockTable, addr: Inet4) -> Option<i64>
+        for id in 0..SOCK_CAP
+            if self.is_datagram(id) and self.bound_to(id, addr)
+                return Some(id)
+        None
+
+    # True when `id` is an open datagram socket.
+    pub fn is_datagram(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) => s.kind == SockKind.Dgram
+            None => false
+
+    fn bound_to(self: @SockTable, id: i64, addr: Inet4) -> bool
+        match self.local_of(id)
+            Some(at) => at.eq(addr)
+            None => false
+
+    pub fn bound(self: @SockTable, addr: Inet4) -> bool
+        for id in 0..SOCK_CAP
+            match self.local_of(id)
+                Some(a) =>
+                    if a.eq(addr)
+                        return true
+                None => pass
+        false
+
+    pub fn listener(self: @SockTable, addr: Inet4) -> Option<i64>
+        for id in 0..SOCK_CAP
+            if self.is_listening(id)
+                match self.local_of(id)
+                    Some(a) =>
+                        if a.eq(addr)
+                            return Some(id)
+                    None => pass
+        None

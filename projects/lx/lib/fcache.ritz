@@ -22,6 +22,7 @@ pub enum LineSync
 # names them.
 pub struct CacheLine
     used: bool
+    space: u64             # guest page-table root owning this address
     sync: LineSync
     key: u64
     gpa: u64
@@ -32,6 +33,8 @@ pub struct CacheLine
 # descriptor is the caller's to release.
 pub struct Dropped
     next: i64
+    gpa: u64
+    off: u64
     sync: LineSync
 
 # `LINE_CAP` lines. A zero value is an empty cache.
@@ -43,6 +46,11 @@ pub fn cache_key(path: StrView, off: u64) -> u64
     var h: u64 = FNV_OFFSET
     for b in path
         h = (h ^ (b as u64)) *% FNV_PRIME
+    page_key(h | 0x8000000000000000, off)
+
+# Links to the same file use the same key even after the first name is gone.
+pub fn page_key(ino: u64, off: u64) -> u64
+    var h: u64 = ino
     for step in 0..8
         let byte: u64 = (off >> ((step as u64) * 8)) & 0xFF
         h = (h ^ byte) *% FNV_PRIME
@@ -57,11 +65,20 @@ impl FileCache
         None
 
     # The line whose guest address is `va`, or None.
-    pub fn find_va(self: @FileCache, va: u64) -> Option<i64>
+    pub fn find_va(self: @FileCache, space: u64, va: u64) -> Option<i64>
         for i in 0..LINE_CAP
-            if self.lines[i].used and self.lines[i].va == va
+            if self.lines[i].used and self.lines[i].space == space and self.lines[i].va == va
                 return Some(i)
         None
+
+    # Whether a mapping other than the one at `va` in `space` holds the page
+    # `key` names.
+    pub fn held_elsewhere(self: @FileCache, key: u64, space: u64, va: u64) -> bool
+        for i in 0..LINE_CAP
+            let line: CacheLine = self.lines[i]
+            if line.used and line.key == key and (line.space != space or line.va != va)
+                return true
+        false
 
     # The cached page. 0 when `index` is not a live line.
     pub fn gpa_of(self: @FileCache, index: i64) -> u64
@@ -82,10 +99,13 @@ impl FileCache
         self.lines[index].sync
 
     # Remember a page. False when the table is full.
-    pub fn insert(self: @&FileCache, key: u64, gpa: u64, va: u64, off: u64, sync: LineSync) -> bool
+    pub fn insert(
+        self: @&FileCache, space: u64, key: u64, gpa: u64, va: u64, off: u64, sync: LineSync
+    ) -> bool
         for i in 0..LINE_CAP
             if not self.lines[i].used
                 self.lines[i].used = true
+                self.lines[i].space = space
                 self.lines[i].sync = sync
                 self.lines[i].key = key
                 self.lines[i].gpa = gpa
@@ -96,14 +116,19 @@ impl FileCache
 
     # Drop the first line from index `from` on whose guest address lies in
     # `[addr, addr + len)`. None when no such line is left.
-    pub fn drop_next(self: @&FileCache, addr: u64, len: u64, from: i64) -> Option<Dropped>
+    pub fn drop_next(
+        self: @&FileCache, space: u64, addr: u64, len: u64, from: i64
+    ) -> Option<Dropped>
         if len == 0 or len > U64_MAX - addr or from < 0
             return None
         let end: u64 = addr + len
         for i in from..LINE_CAP
-            if self.lines[i].used
+            if self.lines[i].used and self.lines[i].space == space
                 let va: u64 = self.lines[i].va
                 if va >= addr and va < end
                     self.lines[i].used = false
-                    return Some(Dropped { next: i + 1, sync: self.lines[i].sync })
+                    return Some(Dropped {
+                        next: i + 1, sync: self.lines[i].sync,
+                        gpa: self.lines[i].gpa, off: self.lines[i].off
+                    })
         None

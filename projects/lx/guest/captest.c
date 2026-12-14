@@ -3,8 +3,9 @@
 
    captest tasks   (in a 1 GiB guest) 1024 descriptors, then EMFILE; 127
                    children each holding 6 MiB, then EAGAIN; all reaped.
-   captest oom     (in the default guest) children take 4 MiB maps until
-                   one is refused ENOMEM.
+   captest oom     (in the default guest) a child maps past guest memory
+                   and is refused ENOMEM; a child that touches what it
+                   maps until no page is left is killed with SIGKILL.
 
    No libc: raw syscalls, so `gcc -static -nostdlib` builds it anywhere. */
 
@@ -27,8 +28,12 @@
 #define PAGE 4096L
 #define CHILD_MAP (6L * 1024 * 1024)
 #define OOM_CHUNK (4L * 1024 * 1024)
-#define OOM_CHUNKS 8
-#define OOM_CHILDREN 8
+/* lx's default guest, and four times it: more address space than lx gives. */
+#define GUEST_BYTES (128L * 1024 * 1024)
+#define OOM_SPACE_CAP (4 * GUEST_BYTES)
+#define OOM_NOT_ENOMEM 254
+#define OOM_NOT_KILLED 255
+#define SIGKILL 9
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -182,60 +187,79 @@ static void fill_tasks(void) {
     out(" MiB held\n");
 }
 
-/* One child after another maps OOM_CHUNK at a time, up to OOM_CHUNKS, and
-   reports how many it got; a short count means the pool ran out. */
+/* A child that maps OOM_CHUNK at a time, never touching it, until mmap
+   fails. The address space is overcommitted, so it maps past guest
+   memory, and bounded, so it is refused ENOMEM short of OOM_SPACE_CAP.
+   Its exit code is the chunks it got, or OOM_NOT_ENOMEM. */
+static void map_until_refused(void) {
+    long got = 0;
+    while (got < OOM_SPACE_CAP / OOM_CHUNK) {
+        long at = map_anon(OOM_CHUNK);
+        if (at == -ENOMEM) {
+            quit((int)got);
+        }
+        if (at < 0) {
+            quit(OOM_NOT_ENOMEM);
+        }
+        got++;
+    }
+    quit((int)got);
+}
+
+/* A child that touches every page it maps until the guest has no page
+   left for it; lx then kills it with SIGKILL, as Linux's OOM killer would. */
+static void touch_until_killed(void) {
+    for (long n = 0; n < OOM_SPACE_CAP / OOM_CHUNK; n++) {
+        long at = map_anon(OOM_CHUNK);
+        if (at < 0) {
+            quit(OOM_NOT_KILLED);
+        }
+        for (long off = 0; off < OOM_CHUNK; off += PAGE) {
+            *(volatile long *)(at + off) = off;
+        }
+    }
+    quit(OOM_NOT_KILLED);
+}
+
+static int wait_for(long pid) {
+    int status = 0;
+    if (sys6(SYS_WAIT4, pid, (long)&status, 0, 0, 0, 0) != pid) {
+        fail("wait", pid);
+    }
+    return status;
+}
+
+static long spawn(void (*child)(void)) {
+    long pid = sys3(SYS_FORK, 0, 0, 0);
+    if (pid == 0) {
+        child();
+    }
+    if (pid < 0) {
+        fail("fork", pid);
+    }
+    return pid;
+}
+
+/* lx refuses memory before the guest runs out: a map past the address
+   space is ENOMEM, and a touch past the pool kills only the toucher. */
 static void fill_memory(void) {
-    int hold[2];
-    int told[2];
-    if (sys3(SYS_PIPE, (long)hold, 0, 0) != 0 || sys3(SYS_PIPE, (long)told, 0, 0) != 0) {
-        fail("pipe", 0);
+    int status = wait_for(spawn(map_until_refused));
+    if ((status & 0x7f) != 0) {
+        fail("mapper killed by signal", status & 0x7f);
     }
-    long children = 0;
-    long refused = 0;
-    while (children < OOM_CHILDREN && refused == 0) {
-        long pid = sys3(SYS_FORK, 0, 0, 0);
-        if (pid == 0) {
-            sys3(SYS_CLOSE, hold[1], 0, 0);
-            sys3(SYS_CLOSE, told[0], 0, 0);
-            char got = 0;
-            long last = 0;
-            while (got < OOM_CHUNKS) {
-                last = map_anon(OOM_CHUNK);
-                if (last < 0) {
-                    break;
-                }
-                got++;
-            }
-            char note[2] = {got, (char)(last == -ENOMEM)};
-            sys3(SYS_WRITE, told[1], (long)note, 2);
-            char b;
-            while (sys3(SYS_READ, hold[0], (long)&b, 1) > 0) {
-            }
-            quit(0);
-        }
-        if (pid < 0) {
-            fail("fork", pid);
-        }
-        children++;
-        char note[2] = {0, 0};
-        if (sys3(SYS_READ, told[0], (long)note, 2) != 2) {
-            fail("report", children);
-        }
-        if (note[0] < OOM_CHUNKS) {
-            if (note[1] == 0) {
-                fail("a short map that was not ENOMEM", note[0]);
-            }
-            refused = children;
-        }
+    long chunks = (status >> 8) & 0xff;
+    if (chunks == OOM_NOT_ENOMEM) {
+        fail("a refused map that was not ENOMEM", chunks);
     }
-    if (refused == 0) {
-        fail("no ENOMEM after children", children);
+    if (chunks * OOM_CHUNK <= GUEST_BYTES || chunks * OOM_CHUNK >= OOM_SPACE_CAP) {
+        fail("ENOMEM after MiB", chunks * (OOM_CHUNK >> 20));
     }
     out("cap: memory refused ENOMEM\n");
-    sys3(SYS_CLOSE, hold[1], 0, 0);
-    if (reap_all(children) != 0) {
-        fail("children", children);
+    status = wait_for(spawn(touch_until_killed));
+    if ((status & 0x7f) != SIGKILL) {
+        fail("toucher not killed, status", status);
     }
+    out("cap: memory toucher killed\n");
 }
 
 static int same(const char *a, const char *b) {

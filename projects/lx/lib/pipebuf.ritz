@@ -2,8 +2,14 @@
 #
 # A read with no bytes waits while a writer remains, and ends when the
 # last writer is gone. A write with no reader is the broken end.
+#
+# A datagram pipe (a SOCK_DGRAM socketpair) keeps message boundaries: a
+# message goes in whole or the writer waits, and a read takes one message,
+# dropping what does not fit.
 
 pub const PIPE_CAP: i64 = 4096
+# The most messages a datagram pipe holds.
+pub const MSG_CAP: i64 = 64
 pub const PIPE_READ: i64 = 0
 pub const PIPE_WRITE: i64 = 1
 # A socketpair end reads one pipe and writes another.
@@ -21,6 +27,7 @@ pub enum Xfer
     Block
     End
     Bad
+    TooLong                     # a datagram larger than the whole queue
 
 pub struct PipeBuf
     data: [4096]u8
@@ -29,6 +36,12 @@ pub struct PipeBuf
     readers: i64
     writers: i64
     live: bool
+    read_nonblock: bool
+    write_nonblock: bool
+    datagram: bool
+    msg_lens: [MSG_CAP]i64      # datagram lengths, in order, from msg_head
+    msg_head: i64
+    msgs: i64
 
 impl PipeBuf
     # Both ends open, and no bytes yet.
@@ -38,6 +51,27 @@ impl PipeBuf
         buf.writers = 1
         buf.live = true
         buf
+
+    # Both ends open, keeping message boundaries.
+    pub fn datagrams() -> PipeBuf
+        var buf: PipeBuf = PipeBuf.fresh()
+        buf.datagram = true
+        buf
+
+    fn has_data(self: @PipeBuf) -> bool
+        if self.datagram then self.msgs > 0 else self.len > 0
+
+    fn has_room(self: @PipeBuf) -> bool
+        self.len < PIPE_CAP and (not self.datagram or self.msgs < MSG_CAP)
+
+    pub fn nonblock(self: @PipeBuf, end: i64) -> bool
+        if end == PIPE_WRITE then self.write_nonblock else self.read_nonblock
+
+    pub fn set_nonblock(self: @&PipeBuf, end: i64, value: bool)
+        if end == PIPE_WRITE
+            self.write_nonblock = value
+        else
+            self.read_nonblock = value
 
     pub fn add_reader(self: @&PipeBuf, delta: i64)
         self.readers += delta
@@ -52,39 +86,48 @@ impl PipeBuf
         if not self.live
             return 0
         if end == PIPE_READ
-            if self.len > 0
+            if self.has_data()
                 return POLL_IN
             if self.writers <= 0
                 return POLL_HUP
             return 0
         if self.readers <= 0
             return POLL_ERR
-        if self.len < PIPE_CAP
+        if self.has_room()
             return POLL_OUT
         0
 
-    # Copy up to `dest.len` bytes into `dest`.
-    pub fn read_into(self: @&PipeBuf, dest: [u8]) -> Xfer
+    # Copy bytes in read order without consuming them, as tee requires.
+    pub fn peek(self: @PipeBuf, dest: [u8]) -> Xfer
         if not self.live or self.readers <= 0
             return Xfer.Bad
-        if self.len == 0
+        if not self.has_data()
             if self.writers <= 0
                 return Xfer.End
             return Xfer.Block
+        let ready: i64 = if self.datagram then self.msg_lens[self.msg_head] else self.len
         var n: i64 = dest.len
-        if n > self.len
-            n = self.len
+        if n > ready
+            n = ready
         if n < 0
             return Xfer.Bad
-        var i: i64 = 0
-        while i < n
-            dest[i] = self.data[self.head]
-            self.head += 1
-            if self.head == PIPE_CAP
-                self.head = 0
-            i += 1
-        self.len -= n
+        for i in 0..n
+            dest[i] = self.data[(self.head + i) % PIPE_CAP]
         Xfer.Moved(n)
+
+    # Consume up to `dest.len` bytes, returning the count or the pipe state.
+    pub fn read_into(self: @&PipeBuf, dest: [u8]) -> Xfer
+        let result: Xfer = self.peek(dest)
+        match result
+            Moved(n) =>
+                let taken: i64 = if self.datagram then self.msg_lens[self.msg_head] else n
+                self.head = (self.head + taken) % PIPE_CAP
+                self.len -= taken
+                if self.datagram
+                    self.msg_head = (self.msg_head + 1) % MSG_CAP
+                    self.msgs -= 1
+            Block | End | Bad | TooLong => pass
+        result
 
     # Copy from `src` until the ring is full.
     pub fn write_from(self: @&PipeBuf, src: [u8]) -> Xfer
@@ -92,6 +135,13 @@ impl PipeBuf
             return Xfer.Bad
         if self.readers <= 0
             return Xfer.End
+        if self.datagram
+            if src.len > PIPE_CAP
+                return Xfer.TooLong
+            if self.msgs == MSG_CAP or src.len > PIPE_CAP - self.len
+                return Xfer.Block
+            self.msg_lens[(self.msg_head + self.msgs) % MSG_CAP] = src.len
+            self.msgs += 1
         if src.len == 0
             return Xfer.Moved(0)
         if self.len >= PIPE_CAP

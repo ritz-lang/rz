@@ -1,0 +1,185 @@
+# Linux scheduling policies, their priorities, and which ready task runs.
+
+import ritzlib.option { Option }
+
+import lib.layout { U64_MAX }
+import lib.proc { NextRun, RunKind }
+import lib.sched {
+    Policy, RtBudget, SchedParam, SchedError, next_ranked, policy_from,
+    RESET_ON_FORK, RR_INTERVAL_NS, RT_PERIOD_NS, RT_RUNTIME_NS,
+}
+
+[[test_helper]]
+fn policy(n: u64) -> Policy
+    match policy_from(n)
+        Some(p) => p
+        None =>
+            assert false, "a Linux policy number"
+            Policy.Normal
+
+[[test_helper]]
+fn param(p: Policy, priority: i64) -> SchedParam
+    match SchedParam.new(p, priority)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a valid priority for the policy"
+            SchedParam.normal()
+
+[[test_helper]]
+fn chosen(choice: NextRun) -> i64
+    match choice
+        NextRun.Same => -1
+        NextRun.Other(n) => n
+        NextRun.Idle => -2
+
+[[test]]
+fn test_policy_numbers_are_linuxs() -> i32
+    assert policy(0).number() == 0, "SCHED_OTHER"
+    assert policy(1).number() == 1, "SCHED_FIFO"
+    assert policy(2).number() == 2, "SCHED_RR"
+    assert policy(3).number() == 3, "SCHED_BATCH"
+    assert policy(5).number() == 5, "SCHED_IDLE"
+    assert policy_from(4).is_none(), "4 is SCHED_ISO, which Linux refuses"
+    assert policy_from(6).is_none(), "SCHED_DEADLINE takes sched_setattr"
+    assert policy_from(RESET_ON_FORK).is_none(), "the flag alone is no policy"
+    0
+
+[[test]]
+fn test_realtime_priorities_run_from_one_to_ninety_nine() -> i32
+    assert Policy.Fifo.priority_min() == 1 and Policy.Fifo.priority_max() == 99, "FIFO"
+    assert Policy.RoundRobin.priority_min() == 1 and Policy.RoundRobin.priority_max() == 99, "RR"
+    assert Policy.Normal.priority_min() == 0 and Policy.Normal.priority_max() == 0, "OTHER"
+    assert Policy.Batch.priority_max() == 0 and Policy.Idle.priority_max() == 0, "BATCH and IDLE"
+    0
+
+[[test]]
+fn test_a_priority_outside_the_policys_range_is_refused() -> i32
+    match SchedParam.new(Policy.Fifo, 0)
+        Ok(_) =>
+            assert false, "FIFO starts at 1"
+        Err(e) =>
+            assert e == SchedError.BadPriority, "0 is below FIFO's range"
+    match SchedParam.new(Policy.RoundRobin, 100)
+        Ok(_) =>
+            assert false, "RR ends at 99"
+        Err(e) =>
+            assert e == SchedError.BadPriority, "100 is above RR's range"
+    match SchedParam.new(Policy.Normal, 1)
+        Ok(_) =>
+            assert false, "OTHER takes only 0"
+        Err(e) =>
+            assert e == SchedError.BadPriority, "1 for OTHER"
+    0
+
+[[test]]
+fn test_a_realtime_task_outranks_every_normal_one() -> i32
+    assert param(Policy.Fifo, 1).rank() > param(Policy.Normal, 0).rank(), "FIFO 1 over OTHER"
+    let rr: SchedParam = param(Policy.RoundRobin, 50)
+    assert rr.rank() > param(Policy.Fifo, 49).rank(), "by priority across RT policies"
+    assert param(Policy.Normal, 0).rank() > param(Policy.Idle, 0).rank(), "OTHER over IDLE"
+    assert param(Policy.Batch, 0).rank() == param(Policy.Normal, 0).rank(), "BATCH beside OTHER"
+    0
+
+[[test]]
+fn test_only_fifo_keeps_the_cpu_when_its_slice_ends() -> i32
+    assert not param(Policy.Fifo, 10).sliced(), "FIFO runs until it blocks or yields"
+    assert param(Policy.RoundRobin, 10).sliced(), "RR rotates"
+    assert SchedParam.normal().sliced(), "OTHER rotates"
+    0
+
+[[test]]
+fn test_reset_on_fork_gives_the_child_the_normal_policy() -> i32
+    var parent: SchedParam = param(Policy.Fifo, 30)
+    assert parent.after_fork().rank() == parent.rank(), "kept without the flag"
+    parent.reset_on_fork = true
+    let child: SchedParam = parent.after_fork()
+    assert child.policy == Policy.Normal and child.priority == 0, "the child runs normal"
+    assert not child.reset_on_fork, "and the flag is not inherited"
+    0
+
+[[test]]
+fn test_only_round_robin_reports_a_quantum() -> i32
+    assert param(Policy.RoundRobin, 1).interval_ns() == RR_INTERVAL_NS, "RR"
+    assert param(Policy.Fifo, 1).interval_ns() == 0, "FIFO has none"
+    0
+
+[[test]]
+fn test_the_highest_ranked_ready_task_runs() -> i32
+    let kinds: [3]RunKind = [RunKind.Running, RunKind.Ready, RunKind.Ready]
+    let ranks: [3]i64 = [0, 5, 10]
+    assert chosen(next_ranked(@kinds, @ranks, 0, false)) == 2, "rank 10 preempts the running rank 0"
+    0
+
+[[test]]
+fn test_the_current_task_stays_while_nothing_outranks_it() -> i32
+    let kinds: [3]RunKind = [RunKind.Ready, RunKind.Running, RunKind.Ready]
+    let ranks: [3]i64 = [10, 10, 10]
+    assert chosen(next_ranked(@kinds, @ranks, 1, false)) == -1, "no rotation without a yield"
+    0
+
+[[test]]
+fn test_a_yield_goes_behind_its_equals_in_turn() -> i32
+    let kinds: [4]RunKind = [RunKind.Ready, RunKind.Running, RunKind.Ready, RunKind.Ready]
+    let ranks: [4]i64 = [10, 10, 0, 10]
+    assert chosen(next_ranked(@kinds, @ranks, 1, true)) == 3, "the next equal after the current"
+    assert chosen(next_ranked(@kinds, @ranks, 3, true)) == 0, "wrapping round"
+    0
+
+[[test]]
+fn test_a_yield_keeps_the_cpu_when_only_lower_tasks_wait() -> i32
+    let kinds: [2]RunKind = [RunKind.Running, RunKind.Ready]
+    let ranks: [2]i64 = [20, 1]
+    assert chosen(next_ranked(@kinds, @ranks, 0, true)) == -1, "a lower rank does not run"
+    0
+
+[[test]]
+fn test_a_blocked_current_hands_over_or_idles() -> i32
+    let kinds: [3]RunKind = [RunKind.Ready, RunKind.Waiting, RunKind.Ready]
+    let ranks: [3]i64 = [3, 50, 7]
+    assert chosen(next_ranked(@kinds, @ranks, 1, false)) == 2, "the best ready one"
+    let idle: [2]RunKind = [RunKind.Waiting, RunKind.Zombie]
+    let none: [2]i64 = [1, 1]
+    assert chosen(next_ranked(@idle, @none, 0, false)) == -2, "nobody ready"
+    0
+
+[[test]]
+fn test_realtime_tasks_are_throttled_past_their_share_of_a_period() -> i32
+    var budget: RtBudget = RtBudget.fresh()
+    let start: u64 = 5000000000
+    assert not budget.throttled(start), "a fresh period"
+    budget.spend(RT_RUNTIME_NS - 1, start + RT_RUNTIME_NS)
+    assert not budget.throttled(start + RT_RUNTIME_NS), "just inside the share"
+    budget.spend(1, start + RT_RUNTIME_NS)
+    assert budget.throttled(start + RT_RUNTIME_NS), "the share is spent"
+    assert not budget.throttled(start + RT_PERIOD_NS + 1), "a new period"
+    0
+
+[[test]]
+fn test_a_throttled_realtime_task_ranks_below_every_normal_one() -> i32
+    let fifo: SchedParam = SchedParam.new(Policy.Fifo, 50).unwrap_or(SchedParam.normal())
+    let normal: SchedParam = SchedParam.normal()
+    assert fifo.rank() > normal.rank(), "realtime first"
+    assert fifo.throttled_rank() < normal.throttled_rank(), "unless throttled"
+    let idle: SchedParam = SchedParam.new(Policy.Idle, 0).unwrap_or(SchedParam.normal())
+    assert fifo.throttled_rank() < idle.throttled_rank(), "below SCHED_IDLE too, as Linux's"
+    let low: SchedParam = SchedParam.new(Policy.Fifo, 49).unwrap_or(SchedParam.normal())
+    assert fifo.throttled_rank() > low.throttled_rank(), "still in priority order"
+    assert normal.throttled_rank() == normal.rank(), "a normal task is not throttled"
+    0
+
+[[test]]
+fn test_only_fifo_and_rr_are_realtime() -> i32
+    let fifo: SchedParam = SchedParam.new(Policy.Fifo, 1).unwrap_or(SchedParam.normal())
+    let rr: SchedParam = SchedParam.new(Policy.RoundRobin, 1).unwrap_or(SchedParam.normal())
+    let idle: SchedParam = SchedParam.new(Policy.Idle, 0).unwrap_or(SchedParam.normal())
+    assert fifo.realtime() and rr.realtime(), "FIFO and RR"
+    assert not SchedParam.normal().realtime() and not idle.realtime(), "not the others"
+    0
+
+[[test]]
+fn test_a_budget_saturates_rather_than_wrapping() -> i32
+    var budget: RtBudget = RtBudget.fresh()
+    budget.spend(U64_MAX, 1)
+    budget.spend(1, 1)
+    assert budget.throttled(1), "saturated, not wrapped to 0"
+    0
