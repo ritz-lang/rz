@@ -3162,6 +3162,7 @@ fn idle_concurrent()
         let _parked: i64 = park_halt()
     else if host_waiter()
         host_progress()
+        wake_idle_vcpus()
     else
         idle_wait()
 
@@ -3342,7 +3343,7 @@ fn host_progress()
         i += 1
     pump_tty()
     note_line()
-    if anyone_ready()
+    if ready_here()
         return
     if anyone_waiting()
         post_tty_wait()
@@ -4434,24 +4435,25 @@ fn lock_kernel()
         g_break = g_tasks[vm].brk
         g_anon = g_tasks[vm].anon
 
-# Keep this vCPU's task and its memory state, then drop the kernel lock.
-# Every idle vCPU that now has a task to run is woken.
+# Keep this vCPU's task and its memory state, wake every idle vCPU that
+# now has a task, then drop the kernel lock.
 fn unlock_kernel()
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     snapshot()
-    var kicks: [LXK_CPUS]bool = [false; LXK_CPUS]
+    wake_idle_vcpus()
+    atomic_store(@g_kernel_lock, 0)
+
+# Send the wake-up IPI to every other vCPU idle in VmIdle with a task
+# ready. Under the lock: the woken vCPU waits for it at lock_kernel.
+fn wake_idle_vcpus()
     for cpu in 0..LXK_CPUS
         if cpu != g_cpu
-            match percpu_page(cpu)
-                Some(page) =>
-                    if load_u32(page + PC_IDLE) != 0 and ready_on(cpu)
-                        store_u32(page + PC_IDLE, 0)
-                        kicks[cpu] = true
+            let page: u64 = match percpu_page(cpu)
+                Some(p) => p
                 None => unreachable("every vCPU below LXK_CPUS has a page")
-    atomic_store(@g_kernel_lock, 0)
-    for cpu in 0..LXK_CPUS
-        if kicks[cpu]
-            let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+            if load_u32(page + PC_IDLE) != 0 and ready_on(cpu)
+                store_u32(page + PC_IDLE, 0)
+                let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
 
 # The vCPUs that have entered lxk, from the host's first start of each.
 var g_entered: [LXK_CPUS]bool
@@ -4467,6 +4469,13 @@ fn awaits_first_entry() -> bool
 # True when the host runs the vCPUs at once (layout.CONCURRENT_GPA).
 fn concurrent() -> bool
     load_u64(CONCURRENT_GPA) != 0
+
+# True when a task this vCPU may run is ready: any task while the vCPUs
+# take turns, only its own while they run at once.
+fn ready_here() -> bool
+    if concurrent()
+        return ready_on(g_cpu)
+    anyone_ready()
 
 # True when vCPU `cpu` has a task ready to run.
 fn ready_on(cpu: i64) -> bool
