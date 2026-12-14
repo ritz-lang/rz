@@ -8,7 +8,8 @@
 #   stage=install (the default) the first `linux` makes the Alpine root
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
 #     writes ~/x, which is read back natively; an interactive shell that
-#     runs two dynamic programs, loses a `sleep` to Ctrl-C and exits; and
+#     runs two dynamic programs, loses a busy loop and then a `sleep` to
+#     Ctrl-C and exits; and
 #     `apk add` of a package from the test's mirror, which then runs.
 #     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
 #     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
@@ -46,6 +47,8 @@ const PROMPT: StrView = "alpine:~$ "
 const FIRST_POLLS: i64 = 30000
 const POLLS: i64 = 6000
 const CTRL_C: u8 = 3
+# Ctrl-C presses before a job must have ended, each given a tenth of POLLS.
+const CTRL_C_TRIES: i64 = 4
 
 const RZSH: StrView = "/bin/rzsh"
 const RZSH_PROMPT: StrView = "rzsh> "
@@ -276,6 +279,33 @@ fn run_line(guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView) -> 
         return false
     seen.wait_count(master, PROMPT, prompts + 1, POLLS)
 
+# Ctrl-C the foreground job until the shell prompts again: true when it
+# does. Until the job's child has set its own SIGINT action, a Ctrl-C is
+# the shell's, which ash's forked child takes and ignores, as on Linux; a
+# user presses again, and so does this.
+fn interrupt_job(guest: @Guest, seen: @&Transcript) -> bool
+    let master: @Fd = guest.pty.master_fd()
+    let prompts: i64 = seen.count(PROMPT)
+    for _ in 0..CTRL_C_TRIES
+        if not send_byte(@guest.pty, CTRL_C)
+            return false
+        if seen.wait_count(master, PROMPT, prompts + 1, POLLS / 10)
+            return true
+    false
+
+# Start a busy loop, wait for its marker, then Ctrl-C it: true when the
+# shell prompts again.
+fn run_spin(guest: @Guest, seen: @&Transcript) -> bool
+    let master: @Fd = guest.pty.master_fd()
+    if not send(@guest.pty, "sh -c 'echo spin-$((6 * 7)); while :; do :; done'\n")
+        return false
+    if not seen.wait_line(master, "spin-42", POLLS)
+        return false
+    let prompts: i64 = seen.count(PROMPT)
+    if not send_byte(@guest.pty, CTRL_C)
+        return false
+    seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+
 fn shell() -> i32
     var words: [1]StrView = ["linux"]
     var guest: Guest = match spawn_linux(@words, true)
@@ -289,14 +319,18 @@ fn shell() -> i32
         return fail("ls")
     if not run_line(@guest, @&seen, "uname -m; echo mark-uname\n", "mark-uname") or not seen.has_line("x86_64")
         return fail("uname -m")
+    # A loop with no syscalls, in a process forked onto the other vCPU when
+    # the vCPUs run at once: Ctrl-C must reach it in ring 3. The marker is
+    # its output, not the echo of the line, so the loop has started.
+    if not run_spin(@guest, @&seen)
+        return fail("busy loop outlived Ctrl-C")
+    if not run_line(@guest, @&seen, "echo spin-status-$?\n", "spin-status-130")
+        return fail("status after Ctrl-C of a busy loop")
     if not send(@guest.pty, "sleep 30\n")
         return fail("type sleep")
     if not seen.wait_text(master, "sleep 30\n", POLLS)
         return fail("sleep not echoed")
-    let prompts: i64 = seen.count(PROMPT)
-    if not send_byte(@guest.pty, CTRL_C)
-        return fail("Ctrl-C")
-    if not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+    if not interrupt_job(@guest, @&seen)
         return fail("sleep outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo status-$?\n", "status-130")
         return fail("status after Ctrl-C")
