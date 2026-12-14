@@ -1,0 +1,205 @@
+# test_harland_ritzunit.ritz - Harland `rz test` runs [[test]] functions.
+#
+# The guest entry plans a test binary (--test-table plus ritzunit's main)
+# and runs it. On this host the image toolchain is not installed, so that
+# run stops when the compiler cannot start; the refusal string is still
+# gone. One test points the same plan at this checkout's ritz1, rllvm, rld
+# and the Harland start object and links it. The pass and the fail
+# themselves are test_harland_runner.ritz: this file links src.args, whose
+# parse_args collides with the runner's.
+
+import ritzlib.fs {
+    cwd, is_file, mkdir_all, path_dirname, path_exists, path_join, remove_dir_all, write_file
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { capture, exec_capture, sandbox_path }
+import lib.manifest { manifest_load }
+import lib.manifest_types { string_at }
+import src.args { parse_args }
+import src.build_harland { cmd_test }
+import src.guest_build { Step, Toolchain, harland_toolchain, plan_test_binary }
+import src.guest_progress { Progress }
+
+const REFUSAL: StrView = "no ritzunit runner"
+
+# `<root>/sample`, with one passing [[test]] and one failing [[test]].
+fn write_sample(root: StrView) -> String
+    let dir: String = path_join(root, "sample")
+    let test_dir: String = path_join(dir.as_view(), "test")
+    mkdir_all(test_dir.as_view())
+    let manifest: String = path_join(dir.as_view(), "ritz.toml")
+    write_file(manifest.as_view(), "[package]\nname = \"sample\"\nversion = \"0.0.1\"\n")
+    let source: String = path_join(test_dir.as_view(), "test_sample.ritz")
+    write_file(source.as_view(), "import ritzlib.strview { StrView }\n\n[[test]]\nfn test_sample_passes() -> i32\n    let text: StrView = \"ok\"\n    if text.len == 2\n        return 0\n    1\n\n[[test]]\nfn test_sample_fails() -> i32\n    1\n")
+    dir
+
+fn run_guest_entry() -> i32
+    let root: String = sandbox_path("harland_ritzunit", "entry")
+    remove_dir_all(root.as_view())
+    let dir: String = write_sample(root.as_view())
+    let argv: [3]StrView = ["rz", "test", dir.as_view()]
+    let code: i32 = cmd_test(parse_args(@argv))
+    remove_dir_all(root.as_view())
+    code
+
+# The repository root: the nearest ancestor of the cwd that holds ritzlib.
+fn repo_root() -> String
+    match cwd()
+        Ok(here) =>
+            var dir: StrView = here.as_view()
+            loop
+                let marker: String = path_join(dir, "projects/ritz/ritzlib/ritz.toml")
+                if path_exists(marker.as_view())
+                    return string_from(dir)
+                let parent: StrView = path_dirname(dir)
+                if parent.eq(dir) or parent.len == 0
+                    break
+                dir = parent
+        Err(_) => pass
+    string_from("")
+
+fn argv_has(step: @Step, needle: StrView) -> bool
+    for i in 0..step.argv.len
+        if string_at(@step.argv, i).contains(needle)
+            return true
+    false
+
+[[test]]
+fn test_guest_test_does_not_refuse_for_a_missing_runner() -> i32
+    match capture(run_guest_entry)
+        Ok(c) =>
+            let out: StrView = c.output().as_strview()
+            let err: StrView = c.err_output().as_strview()
+            assert c.status.exit_code != 0, "the failing test or the missing toolchain fails the run"
+            assert c.status.exit_code != 3, "a test run is not a setup error"
+            assert not out.contains(REFUSAL), "stdout does not refuse"
+            assert not err.contains(REFUSAL), "stderr does not refuse"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+[[test]]
+fn test_plan_compiles_the_test_file_with_the_table_and_links_the_runner() -> i32
+    let root: String = repo_root()
+    assert root.len() > 0, "the repository root"
+    let scratch: String = sandbox_path("harland_ritzunit", "plan")
+    remove_dir_all(scratch.as_view())
+    let dir: String = write_sample(scratch.as_view())
+    let source: String = path_join(dir.as_view(), "test/test_sample.ritz")
+    assert is_file(source.as_view()), "the test file is there"
+    var tools: Toolchain = harland_toolchain()
+    tools.ritz_path = path_join(root.as_view(), "projects/ritz")
+    tools.system_workspace = string_from(root.as_view())
+    var table_steps: i64 = 0
+    var linked_main: bool = false
+    match manifest_load(dir.as_view())
+        Ok(manifest) =>
+            match plan_test_binary(@manifest, @tools, source.as_view())
+                Ok(plan) =>
+                    for i in 0..plan.steps.len
+                        let step: @Step = @plan.steps[i]
+                        if argv_has(step, "--test-table")
+                            table_steps += 1
+                            assert argv_has(step, "test_sample.ritz"), "only the test file is the table"
+                        if argv_has(step, "bin_main")
+                            linked_main = true
+                Err(e) =>
+                    eprint("{e.message().as_view()}\n")
+                    assert false, "the test file plans"
+        Err(e) =>
+            eprint("{e.message()}\n")
+            assert false, "the manifest loads"
+    remove_dir_all(scratch.as_view())
+    assert table_steps == 1, "one compile asks for the test table"
+    assert linked_main, "the link includes ritzunit's main"
+    0
+
+# This host has no image under /. The guest plan's tools, pointed at the
+# checkout's ritz1, rllvm, rld and the Harland start object.
+fn host_harland_tools(root: StrView) -> Toolchain
+    var tools: Toolchain = harland_toolchain()
+    tools.compiler = path_join(root, "projects/ritz/ritz1/build/ritz1")
+    tools.assembler = path_join(root, "projects/rllvm/build/debug/rllvm")
+    tools.linker = path_join(root, "projects/rld/build/debug/rld")
+    tools.start_object = path_join(root, "projects/ritz/runtime/ritz_start.harland.x86_64.o")
+    tools.linker_script = path_join(root, "projects/ritz/runtime/harland/linker_pie.ld")
+    tools.ritz_path = path_join(root, "projects/ritz")
+    tools.system_workspace = string_from(root)
+    tools
+
+# `argv0` with `args`, empty environment. The child's text, or empty when it
+# does not exit 0.
+[[test_helper]]
+fn tool_text(argv0: StrView, args: @Vec<StrView>) -> String
+    match exec_capture(argv0, span_from_vec<StrView>(args), span_empty<StrView>(), span_empty<u8>())
+        Ok(cap) =>
+            assert cap.status.exit_code == 0, "the tool exits 0"
+            string_from(cap.output().as_strview())
+        Err(_) =>
+            assert false, "the tool runs"
+            string_new()
+
+# Defined `_start` symbols in `nm -g` text: a `T` or `t` line, not `U`.
+fn defined_starts(text: StrView) -> i64
+    var rest: StrView = text
+    var n: i64 = 0
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim_end()
+        if line.ends_with(" _start") and (line.contains(" T ") or line.contains(" t "))
+            n += 1
+        if nl >= rest.len
+            break
+        rest = rest.skip(nl + 1)
+    n
+
+[[test]]
+fn test_harland_test_binary_links_one_start() -> i32
+    let root: String = repo_root()
+    assert root.len() > 0, "the repository root"
+    let scratch: String = sandbox_path("harland_ritzunit", "link")
+    remove_dir_all(scratch.as_view())
+    let dir: String = write_sample(scratch.as_view())
+    let source: String = path_join(dir.as_view(), "test/test_sample.ritz")
+    var tools: Toolchain = host_harland_tools(root.as_view())
+    assert is_file(tools.compiler.as_view()), "host ritz1"
+    assert is_file(tools.assembler.as_view()), "host rllvm"
+    assert is_file(tools.linker.as_view()), "host rld"
+    assert is_file(tools.start_object.as_view()), "the Harland start object"
+    assert is_file(tools.linker_script.as_view()), "the Harland linker script"
+    match manifest_load(dir.as_view())
+        Ok(manifest) =>
+            match plan_test_binary(@manifest, @tools, source.as_view())
+                Ok(plan) =>
+                    var progress: Progress = Progress.start("sample")
+                    match plan.run(4, @&progress)
+                        Ok(_) =>
+                            assert plan.programs.len == 1, "one linked program"
+                            let program: StrView = string_at(@plan.programs, 0)
+                            var nm_args: Vec<StrView> = vec_new<StrView>()
+                            nm_args.push("-g")
+                            nm_args.push(program)
+                            let listing: String = tool_text("/usr/bin/nm", @nm_args)
+                            assert defined_starts(listing.as_view()) == 1, "one defined _start"
+                            var dump_args: Vec<StrView> = vec_new<StrView>()
+                            dump_args.push("-d")
+                            dump_args.push("--disassemble=_start")
+                            dump_args.push(program)
+                            let body: String = tool_text("/usr/bin/objdump", @dump_args)
+                            assert body.contains("$0x201"), "Harland exit is syscall 513"
+                            assert not body.contains("$0x3c"), "the entry does not exit with syscall 60"
+                            assert not body.contains("(%rsp)"), "argc is already in a register"
+                        Err(e) =>
+                            eprint("{e.message().as_view()}\n")
+                            assert false, "the test binary links"
+                Err(e) =>
+                    eprint("{e.message().as_view()}\n")
+                    assert false, "the test file plans"
+        Err(e) =>
+            eprint("{e.message()}\n")
+            assert false, "the manifest loads"
+    remove_dir_all(scratch.as_view())
+    0

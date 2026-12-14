@@ -9,45 +9,106 @@
 #
 # `run` builds, then runs the first [[bin]] with the arguments after `--` and
 # this process's stdio, and exits with its code. `clean` removes each
-# package's build/ directory. `test` builds the package, then reports any
-# test files it cannot run: ritzunit's runner needs Linux process APIs, so a
-# package with tests is a setup error, never a silent pass.
+# package's build/ directory. `test` builds the package, then runs each test
+# file: compiled with --test-table, linked with ritzunit's main, and started
+# with --no-fork. Harland does not isolate a test in a child. A package with
+# no test files prints "No tests found".
 
 import ritzlib.fmt
 import ritzlib.fs { is_dir, path_join, remove_dir_all }
 import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore }
 import lib.manifest { Manifest }
+import lib.manifest_types { Bin, span_at }
 import src.args { Args }
-import src.guest_build { Plan, Toolchain, harland_toolchain, run_program }
+import src.guest_build {
+    GUEST_OS, Plan, RunError, RunReport, Toolchain, guest_object_cache, harland_toolchain,
+    plan_test_binary, run_program
+}
 import src.guest_packages {
     EXIT_USAGE, build_package, build_packages, chosen_packages, load, load_and_build,
     one_package, refuse_release, step_jobs, target_os_ok
 }
+import src.guest_progress { Progress }
 import src.test_discovery { discover_test_files }
 
-# The exit status for "the guest cannot do this part of the command"
-# (build_pipeline.EXIT_SETUP).
-const EXIT_SETUP: i32 = 3
-
-# Build the package at `dir`, then report the test files the guest cannot
-# run. 0 when it builds and has none.
+# Build the package at `dir` when it has a Harland target, then run each
+# discovered test file. 0 when the build succeeds and every test passes, or
+# when there are no tests. A failed build returns 1 and does not run tests.
 fn test_package(dir: StrView, jobs: i64) -> i32
     let manifest: Manifest = match load(dir)
         Some(m) => m
         None => return 1
     let tools: Toolchain = harland_toolchain()
-    if build_package(@manifest, @tools, jobs, None).is_none()
-        return 1
+    if has_harland_target(@manifest)
+        if build_package(@manifest, @tools, jobs, None).is_none()
+            return 1
     match discover_test_files(dir, manifest.package(), manifest.document())
-        Ok(files) =>
-            if files.len == 0
-                print("No tests found\n")
-                return 0
-            eprint("Error: {files.len} test file(s) cannot run on Harland: no ritzunit runner\n")
-            EXIT_SETUP
+        Ok(files) => run_test_files(@manifest, @tools, @files, jobs)
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            1
+
+# True when the package has a Harland [[bin]] or any [[lib]].
+fn has_harland_target(manifest: @Manifest) -> bool
+    let bins: Span<Bin> = manifest.package().bins()
+    for i in 0..bins.len
+        if span_at<Bin>(@bins, i).target_os().eq(GUEST_OS)
+            return true
+    manifest.package().libs().len != 0
+
+# Run each test file. No files is success, with the same line the host prints.
+fn run_test_files(manifest: @Manifest, tools: @Toolchain, files: @Vec<String>,
+                  jobs: i64) -> i32
+    if files.len == 0
+        print("No tests found\n")
+        return 0
+    let name: StrView = manifest.package().name()
+    var status: i32 = 0
+    for i in 0..files.len
+        let code: i32 = run_test_file(manifest, tools, files[i].as_view(), jobs, name)
+        if code != 0
+            status = code
+    status
+
+# Plan, build and run one test file with --no-fork. 0 when it exits 0.
+fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: i64,
+                 name: StrView) -> i32
+    let plan: Plan = match plan_test_binary(manifest, tools, source)
+        Ok(p) => p
+        Err(e) =>
+            eprint("Error: {name}: {e.message().as_view()}\n")
+            return 1
+    if execute_plan(@plan, tools, jobs, name) != 0
+        return 1
+    if plan.programs.len == 0
+        eprint("Error: {name}: the test binary was not linked\n")
+        return 1
+    let flag: [1]StrView = ["--no-fork"]
+    match run_program(plan.programs[0].as_view(), @flag)
+        Ok(code) =>
+            if code == 0
+                0
+            else
+                1
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            1
+
+# Run `plan` the way a package build does. 0 when every step exits 0.
+fn execute_plan(plan: @Plan, tools: @Toolchain, jobs: i64, name: StrView) -> i32
+    var progress: Progress = Progress.start(name)
+    let ran: Result<RunReport, RunError> = match guest_object_cache(tools, ArtifactStore.new())
+        Some(cache) => plan.run_through(jobs, cache, @&progress)
+        None => plan.run(jobs, @&progress)
+    match ran
+        Ok(_) =>
+            progress.summary()
+            0
         Err(e) =>
             eprint("Error: {e.message().as_view()}\n")
             1

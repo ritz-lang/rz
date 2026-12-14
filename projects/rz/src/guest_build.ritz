@@ -7,7 +7,10 @@
 # its entry module's import closure (src.imports) is compiled to a .ll
 # and assembled by rllvm, and rld links the objects with the start object. A
 # [[lib]] compiles each of its modules to an object, then src.archive writes
-# them into `lib<name>.a`. A [[bin]] for another system is skipped.
+# them into `lib<name>.a`. A [[bin]] for another system is skipped. A test
+# file (plan_test_binary) is the same plan: that file is compiled with
+# --test-table, and ritzunit's bin_main.ritz is linked in so its main runs
+# the table. plan_build does not.
 #
 # The compiler resolves imports as the host's build has it do: one `--dep`
 # per source root of each of the package's import namespaces (src.deps), and
@@ -62,6 +65,8 @@ const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
 # The system every program the guest builds runs on.
 pub const GUEST_OS: StrView = "harland"
 const ARCHIVE_SUFFIX: StrView = ".a"
+# ritzunit's main, under the system workspace. It calls the test table.
+const RITZUNIT_MAIN: StrView = "projects/ritzunit/src/bin_main.ritz"
 
 # Where the tools and the link inputs a guest build runs are.
 pub struct Toolchain
@@ -218,6 +223,63 @@ pub fn plan_one_bin(manifest: @Manifest, tools: @Toolchain,
         return Err(PlanError.NotForHarland(bin.name(), bin.target_os()))
     plan_resolved(manifest, tools, Targets.OneBin(index))
 
+# The steps that build the test file `test_source`: its import closure, with
+# `--test-table` only on that file, then ritzunit's bin_main.ritz (its `main`
+# runs the table) and one link of the objects. The program is
+# `<out_dir>/<stem>` of the test file. Err is the same resolution failure a
+# package build reports. Planning does not run the compiler.
+pub fn plan_test_binary(manifest: @Manifest, tools: @Toolchain,
+                        test_source: StrView) -> Result<Plan, PlanError>
+    let pkg_dir: StrView = manifest.package().dir()
+    var namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
+        Ok(found) => found
+        Err(e) => return Err(PlanError.Dependencies(e))
+    let packages: Vec<String> = match dependency_order(pkg_dir)
+        Ok(found) => found
+        Err(e) => return Err(PlanError.Dependencies(e))
+    var system: SystemLibraries = SystemLibraries.at(tools.system_workspace.as_view())
+    loop
+        var search: ImportSearch = ImportSearch.for_package(@namespaces, tools.ritz_path.as_view())
+        for i in 0..packages.len
+            search.add_root(packages[i].as_view())
+        var graph: ImportGraph = ImportGraph.with_search(search)
+        let plan: Plan = plan_one_test(manifest.package(), @&graph, tools, test_source)
+        match system.adopt(@graph.missing, @&namespaces)
+            Ok(added) =>
+                if not added
+                    return Ok(plan)
+            Err(e) => return Err(PlanError.Unresolved(e))
+
+# One test file's steps, once `graph` resolves every import it reaches.
+fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain,
+                 test_source: StrView) -> Plan
+    var plan: Plan = empty_plan(pkg)
+    var objects: Vec<String> = vec_new<String>()
+    plan_closure(@&plan, graph, pkg.dir(), tools, test_source, test_source, @&objects)
+    let main_path: String = path_join(tools.system_workspace.as_view(), RITZUNIT_MAIN)
+    plan_closure(@&plan, graph, pkg.dir(), tools, main_path.as_view(), "", @&objects)
+    let stem: String = object_stem(test_source, pkg.dir(), @graph.search)
+    link_program(@&plan, stem.as_view(), @objects, tools)
+    plan
+
+# Compile and assemble `entry`'s closure. `--test-table` is set on
+# `table_root` only, and only when that view is not empty.
+fn plan_closure(plan: @&Plan, graph: @&ImportGraph, pkg_dir: StrView, tools: @Toolchain,
+                entry: StrView, table_root: StrView, objects: @&Vec<String>)
+    let modules: Vec<String> = graph.closure(entry)
+    for i in 0..modules.len
+        let module: StrView = modules[i].as_view()
+        let stem: String = object_stem(module, pkg_dir, @graph.search)
+        let table: bool = table_root.len > 0 and module.eq(table_root)
+        let object: String = plan_module(plan, graph, module, stem.as_view(), tools, table)
+        push_unique(objects, object.as_view())
+
+fn push_unique(objects: @&Vec<String>, path: StrView)
+    for i in 0..objects.len
+        if objects[i].as_view().eq(path)
+            return
+    objects.push(string_from(path))
+
 # The plan of `targets` once every import it reaches resolves: each import
 # no namespace has adds the system library of its name, and the targets are
 # planned again with it.
@@ -299,8 +361,13 @@ fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
     for i in 0..modules.len
         let module: StrView = modules[i].as_view()
         let stem: String = object_stem(module, pkg_dir, @graph.search)
-        objects.push(plan_module(plan, graph, module, stem.as_view(), tools))
+        objects.push(plan_module(plan, graph, module, stem.as_view(), tools, false))
 
+    link_program(plan, name, @objects, tools)
+    Ok(())
+
+# Link `objects` with the start object into `<out_dir>/<name>`.
+fn link_program(plan: @&Plan, name: StrView, objects: @Vec<String>, tools: @Toolchain)
     let program: String = out_path(plan, name, "")
     var link: Vec<String> = vec_new<String>()
     link.push(string_from(tools.linker.as_view()))
@@ -328,7 +395,6 @@ fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
         output: string_from(program.as_view()), inputs: inputs, after: after,
     })
     plan.programs.push(program)
-    Ok(())
 
 # Compile and assemble each module of one [[lib]], then plan the archive
 # that holds them. A module an `only_for` entry names for another OS is not
@@ -341,7 +407,7 @@ fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, too
         if excluded_for_os(lib, source, pkg_dir)
             continue
         let stem: String = object_stem(source, pkg_dir, @graph.search)
-        objects.push(plan_module(plan, graph, source, stem.as_view(), tools))
+        objects.push(plan_module(plan, graph, source, stem.as_view(), tools, false))
     var name: String = string_from("lib")
     name.push_str(lib.name())
     name.push_str(ARCHIVE_SUFFIX)
@@ -367,12 +433,13 @@ fn excluded_for_os(lib: @Lib, source: StrView, pkg_dir: StrView) -> bool
 # The steps that make `source`'s object, `<out_dir>/<stem>.o`, unless they
 # are planned already. Returns the object's path.
 fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrView,
-               tools: @Toolchain) -> String
+               tools: @Toolchain, test_table: bool) -> String
     let ll: String = out_path(plan, stem, ".ll")
     let obj: String = out_path(plan, stem, ".o")
     if plan.step_making(obj.as_view()).is_none()
         let closure: Vec<String> = graph.closure(source)
-        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, @graph.search, tools))
+        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, @graph.search, tools,
+                                     test_table))
         let compile: i64 = plan.steps.len - 1
         plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools))
         plan.modules.push(ModuleSteps {
@@ -431,7 +498,7 @@ fn bin_source(bin: @Bin, pkg_dir: StrView) -> Option<String>
 
 # Compile `source`, which reads each file of `closure`, to `ll`.
 fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrView,
-                search: @ImportSearch, tools: @Toolchain) -> Step
+                search: @ImportSearch, tools: @Toolchain, test_table: bool) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.compiler.as_view()))
     argv.push(string_from(source))
@@ -447,6 +514,8 @@ fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrVi
     for i in 0..deps.len
         argv.push(string_from("--dep"))
         argv.push(string_from(deps[i].as_view()))
+    if test_table
+        argv.push(string_from("--test-table"))
     var inputs: Vec<String> = vec_new<String>()
     inputs.push(string_from(tools.compiler.as_view()))
     for i in 0..closure.len

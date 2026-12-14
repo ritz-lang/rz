@@ -3518,6 +3518,20 @@ fn drv_syn_ack_window(
         Err(_) => return false
     drv_tcp_seg(@seg)
 
+# A SYN-ACK that also offers window scale, as a peer that will honour ours does.
+fn drv_syn_ack_scaled(
+    src_port: u16, dst_port: u16, seq: u32, ack: u32, mss: u16, shift: u8
+) -> bool
+    let empty: [0]u8 = []
+    var seg = Segment.new(src_port, dst_port, seq, ack, TCP_SYN | TCP_ACK, 65535, @empty)
+    match seg.add_mss(mss)
+        Ok(_) => pass
+        Err(_) => return false
+    match seg.add_window_scale(shift)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_tcp_seg(@seg)
+
 # The segment drv_take copied into g_got, parsed from OUR_IP to SERVER_IP.
 fn got_tcp(n: i64) -> Option<Segment>
     if n < 34
@@ -4107,6 +4121,208 @@ fn test_tcp_reading_the_stream_reopens_a_shut_window() -> i32
             break
     assert got == acked, "every acknowledged byte reached the app"
     assert seen.window > 0, "netd announces the reopened window"
+    0
+
+# The shift wscale_for picks for TCP_RCV_CAP. A SYN that only says "some
+# scale" can still be shift 0, which leaves the peer a 64 KiB window.
+const ACTIVE_SHIFT: u8 = 7
+# One unscaled window. A scaled cap has to stay above this while the app reads.
+const UNSCALED_WINDOW: i64 = 65535
+# Segments one connection may have on the loopback ring beside the other
+# connection's burst. Even, so the second segment of the pair draws the ACK.
+# 60 * 1460 is more than one unscaled window and 120 segments fit in
+# LOOP_CAP with the app ring's 128 slots.
+const BURST_SEGS: i64 = 60
+# How much each download must acknowledge while its reader keeps up.
+const READ_TARGET: i64 = TCP_RCV_CAP / 2
+# The scaled window on a burst's ACK, which has already shrunk by that
+# burst. A window that is the cap stays above this; one that has collapsed
+# to 32 KiB or to one unscaled 64 KiB does not, and neither does a window
+# that fails to reopen after the previous burst was read.
+const WINDOW_FLOOR: i64 = TCP_RCV_CAP - BURST_SEGS * FULL_SEG - UNSCALED_WINDOW
+const ROUND_LIMIT: i64 = READ_TARGET / (BURST_SEGS * FULL_SEG) + 2
+
+# An active open whose peer offered window scale.
+struct ScaledOpen
+    stream: TcpTestStream
+    offered: u8
+    ack_window: u16
+    scaled: bool
+
+# The receive window a peer applies: the field shifted by the scale our SYN offered.
+fn advertised_bytes(field: u16, shift: u8) -> u32
+    (field as u32) << (shift as u32)
+
+# Even MSS segments that fit in `window_bytes`, and not more than one burst.
+fn segs_within(window_bytes: i64) -> i64
+    if window_bytes < FULL_SEG
+        return 0
+    var n = window_bytes / FULL_SEG
+    if n > BURST_SEGS
+        n = BURST_SEGS
+    if n % 2 != 0
+        n -= 1
+    n
+
+# Queue `segs` in-order MSS segments starting at `seq`. No service between
+# them: they sit on the ring together. Returns how many the ring took.
+fn queue_mss(st: @TcpTestStream, remote: u16, seq: u32, segs: i64) -> i64
+    var queued: i64 = 0
+    for k in 0..segs
+        let seq_at = seq_add(seq, (k * FULL_SEG) as u32)
+        let ack = seq_add(st.our_iss, 1)
+        if not drv_tcp(remote, st.local_port, seq_at, ack, TCP_ACK, 65535, @g_full)
+            return queued
+        queued += 1
+    queued
+
+# ACKs for both streams. One walk, so a frame for the other connection is
+# kept rather than dropped.
+fn take_pair(
+    a: @TcpTestStream, a_port: u16, b: @TcpTestStream, b_port: u16,
+    a_seen: @&WireAck, b_seen: @&WireAck
+)
+    loop
+        let n = drv_take()
+        if n == 0
+            return
+        match got_tcp(n)
+            Some(seg) =>
+                if seg.has(TCP_ACK)
+                    if seg.src_port == a.local_port and seg.dst_port == a_port and seq_ge(seg.ack, a_seen.ack)
+                        a_seen.ack = seg.ack
+                        a_seen.window = seg.window
+                    if seg.src_port == b.local_port and seg.dst_port == b_port and seq_ge(seg.ack, b_seen.ack)
+                        b_seen.ack = seg.ack
+                        b_seen.window = seg.window
+            None => pass
+
+# Active open to PEER_IP:`port`. The first frame may be the ARP request;
+# a cached peer sends the SYN straight away. The SYN-ACK offers `peer_shift`.
+fn open_scaled(
+    svc: @&TestSvc, id: u32, port: u16, peer_iss: u32, peer_shift: u8, now: u64
+) -> Option<ScaledOpen>
+    if not app_connect(id, PEER_IP, port)
+        return None
+    at(svc, now).service()
+    var n = drv_take()
+    if n == 42
+        if not drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
+            return None
+        at(svc, now).service()
+        n = drv_take()
+    let syn = match got_tcp(n)
+        Some(s) => s
+        None => return None
+    if not syn.has(TCP_SYN) or syn.has(TCP_ACK)
+        return None
+    let offered: u8 = match syn.window_scale()
+        Some(shift) => shift
+        None => 0
+    let scaled: bool = syn.window_scale().is_some()
+    let local = syn.src_port
+    let iss = syn.seq
+    if not drv_syn_ack_scaled(port, local, peer_iss, seq_add(iss, 1), FULL_SEG as u16, peer_shift)
+        return None
+    at(svc, now + 2).service()
+    if not app_event() or g_evd.kind != EV_CONNECTED
+        return None
+    let handle = g_evd.handle
+    var ack_window: u16 = 0
+    var saw_ack = false
+    loop
+        let m = drv_take()
+        if m == 0
+            break
+        match got_tcp(m)
+            Some(seg) =>
+                if seg.has(TCP_ACK) and not seg.has(TCP_SYN)
+                    ack_window = seg.window
+                    saw_ack = true
+            None => pass
+    if not saw_ack
+        return None
+    Some(ScaledOpen {
+        stream: TcpTestStream {
+            local_port: local, our_iss: iss, peer_iss: peer_iss, handle: handle,
+        },
+        offered: offered,
+        ack_window: ack_window,
+        scaled: scaled,
+    })
+
+# Two active downloads, read while the peer sends. Each burst is queued
+# only while it fits the advertised scaled window, both bursts before one
+# service, then the reader consumes and the next pass credits. The scaled
+# window on those ACKs has to stay within one burst of the receive cap,
+# and each connection has to acknowledge half the cap that way.
+[[test]]
+fn test_tcp_reading_active_opens_keep_megabytes_in_flight() -> i32
+    # TX_LIMIT holds fewer ACKs than these two bursts emit in one pass, so
+    # the second connection's ACK would sit off the wire. A device pool fits them.
+    let svc = bound_tx(10, LOOP_CAP)
+    app_attach(svc)
+    let a = match open_scaled(svc, 1, 80, 0x5000, ACTIVE_SHIFT, 10)
+        Some(s) => s
+        None =>
+            assert false, "first active open"
+            return 1
+    let b = match open_scaled(svc, 2, 443, 0x6000, ACTIVE_SHIFT, 40)
+        Some(s) => s
+        None =>
+            assert false, "second active open"
+            return 1
+    assert a.scaled and a.offered == ACTIVE_SHIFT, "the first SYN's scale covers the receive cap"
+    assert b.scaled and b.offered == ACTIVE_SHIFT, "the second SYN's scale covers the receive cap"
+    assert advertised_bytes(a.ack_window, a.offered) as i64 == TCP_RCV_CAP, "the first handshake ACK window is the cap"
+    assert advertised_bytes(b.ack_window, b.offered) as i64 == TCP_RCV_CAP, "the second handshake ACK window is the cap"
+    var seq_a = seq_add(a.stream.peer_iss, 1)
+    var seq_b = seq_add(b.stream.peer_iss, 1)
+    var win_a: i64 = advertised_bytes(a.ack_window, a.offered) as i64
+    var win_b: i64 = advertised_bytes(b.ack_window, b.offered) as i64
+    var acked_a: i64 = 0
+    var acked_b: i64 = 0
+    var flights: i64 = 0
+    var now: u64 = 100
+    var seen_a = WireAck { ack: seq_a, window: a.ack_window }
+    var seen_b = WireAck { ack: seq_b, window: b.ack_window }
+    while acked_a < READ_TARGET or acked_b < READ_TARGET
+        if flights >= ROUND_LIMIT
+            assert false, "a reading download did not acknowledge a multi-megabyte flight"
+            return 1
+        let segs_a = segs_within(win_a)
+        let segs_b = segs_within(win_b)
+        assert segs_a * FULL_SEG > UNSCALED_WINDOW, "the first window still takes more than one unscaled flight"
+        assert segs_b * FULL_SEG > UNSCALED_WINDOW, "the second window still takes more than one unscaled flight"
+        let queued_a = queue_mss(@a.stream, 80, seq_a, segs_a)
+        let queued_b = queue_mss(@b.stream, 443, seq_b, segs_b)
+        assert queued_a == segs_a, "the first burst fit on the receive ring"
+        assert queued_b == segs_b, "the second burst fit on the receive ring beside the first"
+        now += 1
+        at(svc, now).service()
+        while app_event()
+            pass
+        now += 1
+        at(svc, now).service()
+        take_pair(@a.stream, 80, @b.stream, 443, @&seen_a, @&seen_b)
+        let adv_a = seq_diff(seen_a.ack, seq_a) as i64
+        let adv_b = seq_diff(seen_b.ack, seq_b) as i64
+        assert adv_a == queued_a * FULL_SEG, "the first connection acknowledged the whole burst"
+        assert adv_b == queued_b * FULL_SEG, "the second connection acknowledged the whole burst"
+        let scaled_a = advertised_bytes(seen_a.window, a.offered) as i64
+        let scaled_b = advertised_bytes(seen_b.window, b.offered) as i64
+        assert scaled_a >= WINDOW_FLOOR, "the first scaled window stayed on the order of the cap while the reader consumed"
+        assert scaled_b >= WINDOW_FLOOR, "the second scaled window stayed on the order of the cap at the same time"
+        acked_a += adv_a
+        acked_b += adv_b
+        seq_a = seen_a.ack
+        seq_b = seen_b.ack
+        win_a = scaled_a
+        win_b = scaled_b
+        flights += 1
+    print("two downloads held {win_a} and {win_b} bytes in flight while reading, acknowledged {acked_a} and {acked_b}\n")
+    assert acked_a >= READ_TARGET, "the first download acknowledged a multi-megabyte flight"
+    assert acked_b >= READ_TARGET, "the second download acknowledged a multi-megabyte flight"
     0
 
 [[test]]

@@ -1,0 +1,163 @@
+# layout: how each of hexdump's built-in displays prints one block.
+#
+# Every display shows BLOCK bytes a line, after the block's offset in hex.
+# A unit past the end of the data is blank and as wide as its digits, so a
+# short last line keeps its columns. The two-byte displays read each pair
+# little-endian, as hexdump does on an x86 host, and a pair cut short by the
+# end of the data reads a zero for its missing byte.
+
+import ritzlib.ascii { ascii_is_print }
+import ritzlib.fmt.digits { FMT_RADIX_MAX, fmt_u64_radix_into }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+# Bytes a line shows.
+pub const BLOCK: i64 = 16
+
+const HALF_BLOCK: i64 = 8
+const OFFSET_DIGITS: i64 = 7
+const CANONICAL_OFFSET_DIGITS: i64 = 8
+const BYTE_HEX_DIGITS: i64 = 2
+const CHAR_OCTAL_DIGITS: i64 = 3
+const BITS_PER_BYTE: u64 = 8
+const HEX: u64 = 16
+const DECIMAL: u64 = 10
+const OCTAL: u64 = 8
+
+# One of the built-in displays, named for the option that asks for it.
+pub enum Display
+    Default                     # no option: two-byte hex, "%04x"
+    OneByteOctal                # -b
+    OneByteHex                  # -X
+    OneByteChar                 # -c
+    Canonical                   # -C: hex bytes and their text
+    TwoByteDecimal              # -d
+    TwoByteOctal                # -o
+    TwoByteHex                  # -x
+
+# How one unit of a column display is written.
+enum Field
+    Number(u64)                 # zero-padded digits in this radix
+    Char                        # an escape, the character, or its octal
+
+# A display that is a row of equal units after the offset.
+struct Columns
+    unit: i64                   # bytes a unit reads: 1 or 2
+    lead: StrView               # written before each unit
+    field: Field
+    width: i64                  # the unit's digits, and its blank width
+
+impl Display
+    # The display's line for `block`, whose first `valid` bytes are data,
+    # at offset `address`, appended to `out`. `block` holds BLOCK bytes.
+    pub fn render(self: Display, address: i64, block: [u8], valid: i64, out: @&String)
+        match self
+            Default => column_line(Columns { unit: 2, lead: "", field: Field.Number(HEX), width: 4 }, address, block, valid, out)
+            OneByteOctal => column_line(Columns { unit: 1, lead: "", field: Field.Number(OCTAL), width: 3 }, address, block, valid, out)
+            OneByteHex => column_line(Columns { unit: 1, lead: " ", field: Field.Number(HEX), width: 2 }, address, block, valid, out)
+            OneByteChar => column_line(Columns { unit: 1, lead: "", field: Field.Char, width: 3 }, address, block, valid, out)
+            Canonical => canonical_line(address, block, valid, out)
+            TwoByteDecimal => column_line(Columns { unit: 2, lead: "  ", field: Field.Number(DECIMAL), width: 5 }, address, block, valid, out)
+            TwoByteOctal => column_line(Columns { unit: 2, lead: " ", field: Field.Number(OCTAL), width: 6 }, address, block, valid, out)
+            TwoByteHex => column_line(Columns { unit: 2, lead: "   ", field: Field.Number(HEX), width: 4 }, address, block, valid, out)
+
+    # The last line: the offset where the input ended, in this display's
+    # offset width.
+    pub fn render_end(self: Display, address: i64, out: @&String)
+        push_number(out, address as u64, HEX, self.offset_digits())
+        out.push('\n')
+
+    fn offset_digits(self: Display) -> i64
+        match self
+            Canonical => CANONICAL_OFFSET_DIGITS
+            Default | OneByteOctal | OneByteHex | OneByteChar | TwoByteDecimal | TwoByteOctal | TwoByteHex => OFFSET_DIGITS
+
+# "0000010 6568 6c6c": the offset, then the units, one space apart.
+fn column_line(cols: Columns, address: i64, block: [u8], valid: i64, out: @&String)
+    push_number(out, address as u64, HEX, OFFSET_DIGITS)
+    out.push(' ')
+    let units: i64 = BLOCK / cols.unit
+    for i in 0..units
+        let at: i64 = i * cols.unit
+        out.push_str(cols.lead)
+        if at < valid
+            push_unit(out, cols, block, at)
+        else
+            push_spaces(out, cols.width)
+        if i + 1 < units
+            out.push(' ')
+    out.push('\n')
+
+fn push_unit(out: @&String, cols: Columns, block: [u8], at: i64)
+    match cols.field
+        Number(radix) => push_number(out, unit_value(block, at, cols.unit), radix, cols.width)
+        Char => push_char(out, block[at], cols.width)
+
+# The `size` bytes at `at`, little-endian.
+fn unit_value(block: [u8], at: i64, size: i64) -> u64
+    var value: u64 = 0
+    var i: i64 = size - 1
+    while i >= 0
+        value = (value << BITS_PER_BYTE) | (block[at + i] as u64)
+        i -= 1
+    value
+
+# `b` as -c shows it, right-aligned in `width`: a C escape for the eight
+# control characters that have one, the character when it prints, and three
+# octal digits otherwise.
+fn push_char(out: @&String, b: u8, width: i64)
+    match escape_of(b)
+        Some(escape) =>
+            push_spaces(out, width - escape.len)
+            out.push_str(escape)
+        None =>
+            if ascii_is_print(b)
+                push_spaces(out, width - 1)
+                out.push(b)
+            else
+                push_spaces(out, width - CHAR_OCTAL_DIGITS)
+                push_number(out, b as u64, OCTAL, CHAR_OCTAL_DIGITS)
+
+fn escape_of(b: u8) -> Option<StrView>
+    match b
+        0 => Some("\\0")
+        7 => Some("\\a")
+        8 => Some("\\b")
+        9 => Some("\\t")
+        10 => Some("\\n")
+        11 => Some("\\v")
+        12 => Some("\\f")
+        13 => Some("\\r")
+        _ => None
+
+# "00000010  68 65 6c 6c 6f 20 77 6f  72 6c 64 0a        |hello world.|"
+fn canonical_line(address: i64, block: [u8], valid: i64, out: @&String)
+    push_number(out, address as u64, HEX, CANONICAL_OFFSET_DIGITS)
+    out.push_str("  ")
+    for i in 0..BLOCK
+        if i > 0
+            out.push(' ')
+        if i == HALF_BLOCK
+            out.push(' ')
+        if i < valid
+            push_number(out, block[i] as u64, HEX, BYTE_HEX_DIGITS)
+        else
+            push_spaces(out, BYTE_HEX_DIGITS)
+    out.push_str("  |")
+    for i in 0..valid
+        let b: u8 = block[i]
+        out.push(if ascii_is_print(b) then b else '.')
+    out.push_str("|\n")
+
+# `n` in `radix`, zero-padded on the left to at least `digits` digits.
+fn push_number(out: @&String, n: u64, radix: u64, digits: i64)
+    var buf: [FMT_RADIX_MAX]u8
+    let text: StrView = fmt_u64_radix_into(@buf, n, radix, false)
+    for i in text.len..digits
+        out.push('0')
+    out.push_str(text)
+
+fn push_spaces(out: @&String, n: i64)
+    for i in 0..n
+        out.push(' ')

@@ -4412,7 +4412,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 |----------|-----------|-------------|
 | `fd_open` | `fn(path: StrView, flags: i32, mode: i32) -> Result<Fd, Errno>` | open(2): `O_RDONLY`, `O_WRONLY + O_CREAT + O_TRUNC`, ...; `mode` when created (`420` = 0644). `NameTooLong` at 4096 bytes, no syscall |
 | `pipe` | `fn() -> Result<Pipe, Errno>` | A new pipe; both ends owned by the caller |
-| `memfd_create` | `fn(name: StrView, flags: i32) -> Result<Fd, Errno>` | memfd_create(2): an anonymous in-memory file `name` (for `/proc` diagnostics), `flags` such as `MFD_CLOEXEC`; the StrView name is NUL-terminated for the syscall, a name over 255 bytes truncated. Linux |
+| `memfd_create` | `fn(name: StrView, flags: i32) -> Result<Fd, Errno>` | memfd_create(2): an anonymous in-memory file `name` (for `/proc` diagnostics), `flags` such as `MFD_CLOEXEC`; the StrView name is NUL-terminated for the syscall, a name over 255 bytes truncated. Linux. Harland returns `Err(Errno.NoSys)`. |
 | `fd_stdin` / `fd_stdout` / `fd_stderr` | `fn() -> Fd` | The standard streams, borrowed |
 | `fd_adopt` | `fn(raw: i32) -> Fd` | Own a raw descriptor (a socket, an inherited fd); `-1` gives a closed Fd |
 | `fd_borrow` | `fn(raw: i32) -> Fd` | Use a raw descriptor someone else owns and closes (a `Socket`'s fd, a caller's number): never close it |
