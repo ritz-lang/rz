@@ -1,0 +1,150 @@
+# test_prismd_slots.ritz - which of a surface's buffers the scene samples,
+# and which the client may have back.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.span { Span, span_from_vec }
+
+import prismd.slots { BufferSlots, SlotError, Swap }
+
+# A surface holding buffers 10 and 11 over `a` and `b`.
+[[test_helper]]
+fn two_slots(a: @Vec<u32>, b: @Vec<u32>) -> BufferSlots
+    var slots: BufferSlots = BufferSlots.new()
+    assert slots.add(10, span_from_vec(a)), "the first buffer"
+    assert slots.add(11, span_from_vec(b)), "the second buffer"
+    slots
+
+fn words(n: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_with_cap<u32>(n)
+    for _ in 0..n
+        v.push(px)
+    v
+
+# Attach `buffer` at `serial` and commit it.
+[[test_helper]]
+fn committed(slots: @&BufferSlots, buffer: u32, serial: u32) -> Swap
+    assert slots.attach(buffer, serial).is_ok(), "the surface's own buffer attaches"
+    match slots.commit()
+        Ok(swap) => swap
+        Err(_) =>
+            assert false, "an attached buffer commits"
+            unreachable("the assert stopped the test")
+
+# The buffer `swap` took off the screen, failing the test when it took none.
+[[test_helper]]
+fn released(swap: @Swap) -> u32
+    match swap.released
+        Some(buffer) => buffer
+        None =>
+            assert false, "the commit replaced a buffer on screen"
+            0
+
+# The buffer the scene samples, failing the test when it samples none.
+[[test_helper]]
+fn on_screen(slots: @BufferSlots) -> u32
+    match slots.sampled()
+        Some(buffer) => buffer
+        None =>
+            assert false, "a buffer is on screen"
+            0
+
+[[test]]
+fn test_nothing_is_sampled_before_the_first_commit() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    assert slots.sampled().is_none(), "no buffer is on screen yet"
+    assert slots.attach(11, 1).is_ok(), "attach"
+    assert slots.sampled().is_none(), "an Attach alone shows nothing"
+    0
+
+[[test]]
+fn test_a_commit_samples_the_buffer_it_attached() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    let first: Swap = committed(@&slots, 11, 7)
+    assert first.serial == 7, "the Attach's serial"
+    assert first.pixels.get(0) == 2, "the second buffer's pixels"
+    assert first.released.is_none(), "nothing was on screen to give back"
+    assert on_screen(@slots) == 11, "the scene samples buffer 11"
+    0
+
+[[test]]
+fn test_the_buffer_a_commit_replaces_is_released_and_the_new_one_is_not() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    let _first: Swap = committed(@&slots, 10, 1)
+    let second: Swap = committed(@&slots, 11, 2)
+    assert released(@second) == 10, "buffer 10 left the screen"
+    assert second.pixels.get(0) == 2, "the scene reads buffer 11"
+    assert slots.is_releasable(10), "the client may draw into 10 again"
+    assert not slots.is_releasable(11), "11 is on screen"
+    0
+
+[[test]]
+fn test_recommitting_the_sampled_buffer_releases_nothing() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    let _first: Swap = committed(@&slots, 10, 1)
+    let again: Swap = committed(@&slots, 10, 2)
+    assert again.released.is_none(), "the buffer on screen is never released"
+    0
+
+# Two commits before one composite: the first commit's release is due after
+# that composite, but the third commit brought its buffer back on screen.
+[[test]]
+fn test_a_buffer_back_on_screen_before_the_composite_is_not_releasable() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    let _first: Swap = committed(@&slots, 10, 1)
+    let second: Swap = committed(@&slots, 11, 2)
+    let third: Swap = committed(@&slots, 10, 3)
+    assert released(@second) == 10, "10 was replaced"
+    assert released(@third) == 11, "then 11 was"
+    assert not slots.is_releasable(10), "10 is sampled again"
+    assert slots.is_releasable(11), "11 is not"
+    0
+
+[[test]]
+fn test_attach_refuses_a_buffer_the_surface_does_not_hold() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    match slots.attach(12, 1)
+        Ok(_) =>
+            assert false, "12 is another surface's"
+        Err(e) =>
+            match e
+                SlotError.NotOwn(buffer) =>
+                    assert buffer == 12, "names the buffer"
+                SlotError.NothingAttached =>
+                    assert false, "NotOwn"
+    assert not slots.is_releasable(12), "never release another surface's buffer"
+    0
+
+[[test]]
+fn test_commit_without_attach_is_refused_and_a_commit_takes_the_attach() -> i32
+    let a: Vec<u32> = words(4, 1)
+    let b: Vec<u32> = words(4, 2)
+    var slots: BufferSlots = two_slots(@a, @b)
+    assert slots.commit().is_err(), "nothing attached"
+    let _first: Swap = committed(@&slots, 10, 1)
+    assert slots.attached().is_none(), "the commit took the attach"
+    assert slots.commit().is_err(), "a second commit needs a second attach"
+    0
+
+[[test]]
+fn test_a_surface_holds_at_most_three_buffers() -> i32
+    let pixels: Vec<u32> = words(4, 0)
+    var slots: BufferSlots = BufferSlots.new()
+    for id in 1..4
+        assert slots.add(id as u32, span_from_vec(@pixels)), "up to three"
+    assert not slots.add(4, span_from_vec(@pixels)), "not a fourth"
+    assert slots.len() == 3, "three held"
+    assert slots.buffer(2).unwrap_or(0) == 3, "in the order granted"
+    assert slots.buffer(3).is_none(), "no fourth"
+    0

@@ -1,0 +1,113 @@
+# prismd/buffers: the shared buffers prismd grants its clients.
+#
+# Each buffer is a Shm object prismd makes, maps and grants to one client:
+# the client draws into it, and the scene views prismd's own mapping of it.
+# The pool holds every object until its surface goes, so a mapping the
+# scene views outlives every composite that reads it. Buffer ids are the
+# pool's, unique across every client.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+
+import api.display_protocol { CreateBuffer }
+
+# The shape of one buffer: its pixel size, the bytes from one row to the
+# next, and the bytes its object must hold.
+pub struct BufferLayout
+    width: u32
+    height: u32
+    stride: u32
+    bytes: u64
+
+# Why a buffer could not be granted, and the kernel's answer.
+pub enum ShareError
+    Create(Errno)
+    Map(Errno)
+    Grant(Errno)
+
+impl ShareError
+    # The step that failed, for a log line.
+    pub fn step(self: ShareError) -> StrView
+        match self
+            Create(_) => "make"
+            Map(_) => "map"
+            Grant(_) => "grant"
+
+    # The kernel's answer to that step.
+    pub fn errno(self: ShareError) -> Errno
+        match self
+            Create(e) => e
+            Map(e) => e
+            Grant(e) => e
+
+# A buffer just granted: the CreateBuffer that tells the client of it, and
+# prismd's view of its pixels, which the pool keeps mapped.
+pub struct Granted
+    grant: CreateBuffer
+    pixels: Span<u32>
+
+struct HeldBuffer
+    buffer: u32
+    shm: Shm
+
+# Every buffer granted and not yet revoked.
+pub struct BufferPool
+    held: Vec<HeldBuffer>
+    next: u32
+
+impl BufferPool
+    # A pool that has granted nothing; its first buffer is id 1.
+    pub fn new() -> BufferPool
+        BufferPool { held: vec_new<HeldBuffer>(), next: 1 }
+
+    # Make, map and grant a `layout` buffer to process `peer`, with read and
+    # write rights. On an error nothing is left held.
+    pub fn grant(
+        self: @&BufferPool, peer: u32, layout: @BufferLayout
+    ) -> Result<Granted, ShareError>
+        var shm: Shm = match Shm.create(layout.bytes as i64)
+            Ok(s) => s
+            Err(e) => return Err(ShareError.Create(e))
+        let bytes: Span<u8> = match shm.map()
+            Ok(m) => m
+            Err(e) =>
+                let _ = shm.revoke()
+                return Err(ShareError.Map(e))
+        let handle: i64 = match shm.grant_to(peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+            Ok(h) => h
+            Err(e) =>
+                let _ = shm.revoke()
+                return Err(ShareError.Grant(e))
+        let buffer: u32 = self.next
+        self.next += 1
+        let object_bytes: i64 = shm.size()
+        self.held.push(HeldBuffer { buffer: buffer, shm: shm })
+        Ok(Granted {
+            grant: CreateBuffer {
+                buffer: buffer,
+                width: layout.width,
+                height: layout.height,
+                stride: layout.stride,
+                handle: handle as u64,
+                bytes: object_bytes as u32,
+            },
+            pixels: span_from_ptr<u32>(bytes.as_ptr() as *u32, bytes.len() / 4),
+        })
+
+    # Revoke buffer `buffer`: its pixels are gone from every mapping. False
+    # when the pool does not hold it.
+    pub fn revoke(self: @&BufferPool, buffer: u32) -> bool
+        for i in 0..self.held.len()
+            if self.held.get(i).buffer == buffer
+                var held: HeldBuffer = self.held.remove(i)
+                let _ = held.shm.revoke()
+                return true
+        false
+
+    # How many buffers the pool holds.
+    pub fn len(self: @BufferPool) -> i64
+        self.held.len()

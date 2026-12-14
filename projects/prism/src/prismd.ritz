@@ -13,8 +13,10 @@
 # coordinates, and a client holding the WM authority is told of each enter.
 # The client speaks the display protocol
 # (api/display_protocol, framed by prismd/wire): it creates a surface, is
-# granted a shared buffer to draw into, attaches and commits it, and
-# receives FrameCallback and BufferRelease once it is on screen.
+# granted the shared buffers it asked for, attaches and commits one, and
+# receives FrameCallback once it is on screen. The scene samples only the
+# buffer last committed (prismd/slots); the one it replaced comes back in a
+# BufferRelease after the composite that stopped reading it.
 #
 # init sends one endpoint's handle on stdin (prismd/handles). Without flags
 # that endpoint is the client's, and prismd stops when the client leaves
@@ -51,8 +53,7 @@ import ritzlib.ipc { Message, Watch, recv }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
-import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
-import ritzlib.span { Span, span_from_ptr, span_from_vec }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
 
@@ -62,6 +63,8 @@ import api.display_protocol {
     CloseAcked, DesktopSwitch, DisplayChanged, FrameCallback, SurfaceDesktop, SurfaceFrame, Key,
     MSG_DISPLAY, Pointer, PointerEntered, Role, ServerMessage, TextAnchor, Welcome,
 }
+import prismd.buffers { BufferLayout, BufferPool }
+import prismd.slots { BufferSlots, Swap }
 import backend.gop { Gop }
 import backend.scanout { Scanout }
 import input.axes { read_axis }
@@ -106,11 +109,10 @@ const SEAT: StrView = "seat0"
 const KEY_REPEAT: i32 = 2
 
 # A surface the server holds: the connection that made it, the client's id
-# for it, its scene node, the block it occupies on the screen, the buffer
-# granted for it, and the shared object that buffer's pixels live in. The
-# scene's SurfaceView is a view of that object, so the Shm outlives every
-# composite. Surface ids are the client's, so they are unique only within
-# a connection; the buffer id is the server's, unique across all of them.
+# for it, its scene node, the block it occupies on the screen, and the
+# buffers granted for it. Surface ids are the client's, so they are unique
+# only within a connection; buffer ids are the server's, unique across all
+# of them.
 struct HeldSurface
     conn: u32                   # the connection that created it
     id: u32                     # the client-chosen surface id
@@ -119,15 +121,15 @@ struct HeldSurface
     y: i64
     width: i64
     height: i64
-    buffer: u32                 # the buffer id CreateBuffer named
-    shm: Shm
-    attached: Option<u32>       # the serial of the last Attach, until Commit
+    slots: BufferSlots          # its buffers, and the one the scene samples
     modal_over: Option<u32>     # the surface this one is modal over
 
-# A commit waiting for the next composite, and the connection it answers.
+# A commit waiting for the next composite: the connection it answers, and
+# the buffer it took off the screen, due back once that composite is done.
 struct Committed
     conn: u32
     done: FrameCallback
+    released: Option<u32>
 
 # The server's state: what it paints into, what it paints, the clients it
 # answers, and the broker that names them.
@@ -137,6 +139,7 @@ struct Server
     broker: Option<BrokerLink>      # prism-session's channel, in --broker mode
     conns: Conns                    # every client being served
     held: Vec<HeldSurface>
+    buffers: BufferPool             # every buffer granted to a client
     anchors: TextAnchors            # where each composing surface's text sits
     mods: Modifiers
     pointer_x: i64
@@ -149,7 +152,6 @@ struct Server
     focus: PointerFocus             # the surface under the pointer, or grabbed by it
     sprite: PointerSprite           # the arrow, in the scene from the first motion
     frame: u32
-    next_buffer: u32
     next_serial: u32
     pending: Vec<Committed>         # commits waiting for the next composite
     staged: DamageStage             # what each Attach changed, by buffer, until its Commit
@@ -184,6 +186,7 @@ impl Server
             broker: broker,
             conns: Conns.new(),
             held: vec_new<HeldSurface>(),
+            buffers: BufferPool.new(),
             anchors: TextAnchors.new(),
             mods: Modifiers.new(),
             pointer_x: width / 2,
@@ -196,7 +199,6 @@ impl Server
             focus: PointerFocus.new(),
             sprite: PointerSprite.new(),
             frame: 0,
-            next_buffer: 1,
             next_serial: 1,
             pending: vec_new<Committed>(),
             staged: DamageStage.new(),
@@ -524,9 +526,10 @@ impl Server
                 return Some(i)
         None
 
-    # Make a shared buffer for the client's surface, grant it, and tell the
-    # client the buffer's handle and layout, then the surface's size. A
-    # fullscreen surface takes the whole screen whatever size it asked for.
+    # Make the shared buffers the client's surface asked for, grant them,
+    # and tell the client each buffer's handle and layout, then the
+    # surface's size. A fullscreen surface takes the whole screen whatever
+    # size it asked for. The scene shows nothing of it until a commit.
     fn create_surface(self: @&Server, conn: u32, c: @CreateSurface)
         let peer: u32 = match self.conns.peer(conn)
             Some(pid) => pid
@@ -564,22 +567,26 @@ impl Server
             Err(_) =>
                 print("prismd: refused a {width}x{height} surface\n")
                 return
-        var shm: Shm = match Shm.create(size as i64)
-            Ok(s) => s
-            Err(e) =>
-                print("prismd: cannot make the surface buffer (errno {e.code()})\n")
-                return
-        let bytes: Span<u8> = match shm.map()
-            Ok(m) => m
-            Err(e) =>
-                print("prismd: cannot map the surface buffer (errno {e.code()})\n")
-                let _ = shm.revoke()
-                return
-        let pixels: Span<u32> = span_from_ptr<u32>(bytes.as_ptr() as *u32, bytes.len() / 4)
+        let layout: BufferLayout = BufferLayout {
+            width: width as u32, height: height as u32, stride: stride, bytes: size,
+        }
+        var slots: BufferSlots = BufferSlots.new()
+        var grants: Vec<CreateBuffer> = vec_new<CreateBuffer>()
+        for _ in 0..c.buffers as i64
+            match self.buffers.grant(peer, @layout)
+                Ok(granted) =>
+                    let _ = slots.add(granted.grant.buffer, granted.pixels)
+                    grants.push(granted.grant)
+                Err(e) =>
+                    let errno: i32 = e.errno().code()
+                    print("prismd: cannot {e.step()} the surface buffer (errno {errno})\n")
+                    self.revoke_slots(@slots)
+                    return
         let row_pixels: i64 = (stride / BYTES_PER_PIXEL) as i64
         let role: u32 = scene_role(c.role)
-        # A fullscreen surface has nothing under it for its alpha to show.
-        let view: SurfaceView = SurfaceView.new(width, height, row_pixels, pixels, role, fullscreen)
+        let view: SurfaceView = SurfaceView.new(
+            width, height, row_pixels, span_empty<u32>(), role, c.opaque,
+        )
         let over: Rect = match parent
             Some(p) => Rect.new(p.x as i32, p.y as i32, p.width as u32, p.height as u32)
             None => Rect.full(self.gop.width() as u32, self.gop.height() as u32)
@@ -594,32 +601,17 @@ impl Server
                     Err(_) => print("prismd: surface {c.surface} cannot be modal over {p.id}\n")
             None => pass
         let _ = self.scene.set_focus(node)
-        let granted: i64 = match shm.grant_to(peer as i32, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
-            Ok(h) => h
-            Err(e) =>
-                print("prismd: cannot grant the surface buffer (errno {e.code()})\n")
-                let _ = self.scene.remove_surface(node)
-                let _ = shm.revoke()
-                self.refocus()
-                return
-        let buffer: u32 = self.next_buffer
-        self.next_buffer += 1
-        let object_bytes: i64 = shm.size()
         self.held.push(HeldSurface {
             conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
-            buffer: buffer, shm: shm, attached: None, modal_over: c.modal_over,
+            slots: slots, modal_over: c.modal_over,
         })
         if self.secure.wants(conn)
             self.show_secure(node, conn)
-        print("prismd: surface {c.surface} {width}x{height} role {role} stride {stride}\n")
-        self.send(conn, ServerMessage.CreateBuffer(CreateBuffer {
-            buffer: buffer,
-            width: width as u32,
-            height: height as u32,
-            stride: stride,
-            handle: granted as u64,
-            bytes: object_bytes as u32,
-        }))
+        let n: i64 = grants.len()
+        let id: u32 = c.surface
+        print("prismd: surface {id} {width}x{height} role {role} stride {stride} buffers {n}\n")
+        for grant in grants
+            self.send(conn, ServerMessage.CreateBuffer(grant))
         let serial: u32 = self.next_serial
         self.next_serial += 1
         self.send(conn, ServerMessage.Configure(Configure {
@@ -630,7 +622,16 @@ impl Server
             serial: serial,
         }))
 
-    # Take a surface off the screen and give its buffer back. The modals
+    # Revoke every buffer `slots` holds and forget what was staged for it.
+    fn revoke_slots(self: @&Server, slots: @BufferSlots)
+        for i in 0..slots.len()
+            match slots.buffer(i)
+                Some(buffer) =>
+                    self.staged.forget(buffer)
+                    let _ = self.buffers.revoke(buffer)
+                None => pass
+
+    # Take a surface off the screen and give its buffers back. The modals
     # over it close first, and the client is told each one is gone.
     fn destroy_surface(self: @&Server, conn: u32, id: u32)
         while true
@@ -654,17 +655,16 @@ impl Server
             return
         self.anchors.set(conn, wire.surface, wire.anchor)
 
-    # Take held surface `i` out of the scene and give its buffer back.
+    # Take held surface `i` out of the scene and revoke its buffers.
     fn release_held(self: @&Server, i: i64)
-        var held: HeldSurface = self.held.remove(i)
+        let held: HeldSurface = self.held.remove(i)
         self.anchors.set(held.conn, held.id, None)
         match self.secure.close_node(held.node)
             Some(conn) => self.secure_closed(conn)
             None => pass
         let _ = self.scene.remove_surface(held.node)
         self.focus.forget(held.node)
-        let _ = held.shm.revoke()
-        self.staged.forget(held.buffer)
+        self.revoke_slots(@held.slots)
         self.redraw = true
 
     # With the focused surface gone, keys go to the topmost one left: the
@@ -725,22 +725,24 @@ impl Server
                         let client: u32 = wire.client
                         print("prismd: SetFrame for unknown surface {wire.surface} of {client}\n")
 
-    # Remember the serial the next Commit's FrameCallback echoes and the
-    # areas it changed, replacing an earlier Attach's.
+    # Remember which of the surface's buffers the next Commit shows, the
+    # serial its FrameCallback echoes, and the areas it changed, replacing an
+    # earlier Attach's.
     fn attach(self: @&Server, conn: u32, a: @Attach)
-        match self.find(conn, a.surface)
-            Some(i) =>
-                let held: *HeldSurface = self.held.get_ptr(i)
-                if a.buffer != held.buffer
-                    print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
-                    return
-                held.attached = Some(a.serial)
-                self.staged.stage(held.buffer, a.damage[0..a.damage.len()])
-            None => print("prismd: attach for unknown surface {a.surface}\n")
+        let i: i64 = match self.find(conn, a.surface)
+            Some(found) => found
+            None =>
+                print("prismd: attach for unknown surface {a.surface}\n")
+                return
+        let held: *HeldSurface = self.held.get_ptr(i)
+        match held.slots.attach(a.buffer, a.serial)
+            Ok(_) => self.staged.stage(a.buffer, a.damage[0..a.damage.len()])
+            Err(_) => print("prismd: surface {a.surface} attached buffer {a.buffer}, not its own\n")
 
-    # The client drew a new frame into its buffer: repaint what its Attach
-    # said changed (all of it when it named nothing) and answer with that
-    # frame.
+    # The client drew a new frame into the attached buffer: the scene
+    # samples it from now on, the areas its Attach named (all of it when it
+    # named none, or on the first commit) are repainted, and the next paint
+    # answers with that frame and gives back the buffer it replaced.
     fn commit(self: @&Server, conn: u32, id: u32)
         let i: i64 = match self.find(conn, id)
             Some(i) => i
@@ -748,16 +750,26 @@ impl Server
                 print("prismd: commit for unknown surface {id}\n")
                 return
         let held: *HeldSurface = self.held.get_ptr(i)
-        let serial: u32 = match held.attached
-            Some(s) => s
+        let buffer: u32 = match held.slots.attached()
+            Some(b) => b
             None =>
                 print("prismd: commit with nothing attached on surface {id}\n")
                 return
-        held.attached = None
-        let areas: Vec<Rect> = self.staged.take(held.buffer)
-        if self.scene.damage_surface_areas(held.node, areas[0..areas.len()])
-            let done: FrameCallback = FrameCallback { surface: id, serial: serial }
-            self.pending.push(Committed { conn: conn, done: done })
+        let first: bool = held.slots.sampled().is_none()
+        let swap: Swap = match held.slots.commit()
+            Ok(s) => s
+            Err(_) => return
+        let node: u64 = held.node
+        let areas: Vec<Rect> = self.staged.take(buffer)
+        let _ = self.scene.set_pixels(node, swap.pixels)
+        var damaged: bool = false
+        if first
+            damaged = self.scene.damage_surface(node)
+        else
+            damaged = self.scene.damage_surface_areas(node, areas[0..areas.len()])
+        if damaged
+            let done: FrameCallback = FrameCallback { surface: id, serial: swap.serial }
+            self.pending.push(Committed { conn: conn, done: done, released: swap.released })
 
     # True when connection `conn` lets a layer surface cover the output (the
     # greeter's).
@@ -981,8 +993,8 @@ impl Server
             None => pass
 
     # Repaint the damaged regions when a commit is waiting, log how long the
-    # frame took, then hand each committed surface its frame callback and its
-    # buffer back: the composite has read the pixels.
+    # frame took, then hand each committed surface its frame callback and
+    # the buffer its commit replaced: this composite did not read it.
     fn paint(self: @&Server)
         if self.switch.running()
             self.switch.advance(@&self.scene)
@@ -1001,8 +1013,13 @@ impl Server
             let committed: Committed = self.pending.remove(0)
             let conn: u32 = committed.conn
             self.send(conn, ServerMessage.FrameCallback(committed.done))
+            let released: u32 = match committed.released
+                Some(b) => b
+                None => continue
             match self.find(conn, committed.done.surface)
-                Some(i) => self.send(conn, ServerMessage.BufferRelease(self.held.get(i).buffer))
+                Some(i) =>
+                    if self.held.get(i).slots.is_releasable(released)
+                        self.send(conn, ServerMessage.BufferRelease(released))
                 None => pass
 
     # Paint. A queue that answers the Venus capset uploads the damage and

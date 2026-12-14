@@ -47,6 +47,8 @@ fn test_create_surface_round_trips_its_id_text_and_role() -> i32
         width: 800,
         height: 600,
         modal_over: None,
+        opaque: true,
+        buffers: 3,
     }), @out)
         Ok(n) => n
         Err(_) =>
@@ -67,6 +69,8 @@ fn test_create_surface_round_trips_its_id_text_and_role() -> i32
                     assert c.width == 800, "width"
                     assert c.height == 600, "height"
                     assert c.modal_over.is_none(), "not modal"
+                    assert c.opaque, "opaque"
+                    assert c.buffers == 3, "three buffers"
                 _ =>
                     assert false, "a CreateSurface"
         Err(_) =>
@@ -453,7 +457,7 @@ fn test_decode_refuses_a_role_outside_the_enum() -> i32
     var out: [64]u8
     let n: i64 = match client_encode(ClientMessage.CreateSurface(CreateSurface {
         surface: 1, app_id: "a", title: "b", role: Role.Toplevel,
-        width: 4, height: 4, modal_over: None,
+        width: 4, height: 4, modal_over: None, opaque: false, buffers: 1,
     }), @out)
         Ok(n) => n
         Err(_) =>
@@ -717,25 +721,31 @@ fn test_decode_refuses_a_size_hint_whose_preferred_size_is_below_the_min() -> i3
                     assert false, "BadSizeHint"
     0
 
-# A CreateSurface frame for a 4x4 toplevel "a"/"b", modal over `parent`
-# when it is Some: op, surface, app_id, title, role, width, height, then
-# the flags word at byte 24 and the parent id at byte 28.
+# A CreateSurface frame for a 4x4 toplevel "a"/"b" with two buffers, modal
+# over `parent` when it is Some: op, surface, app_id, title, role, width,
+# height, then the flags word at byte 24, the parent id at byte 28 and the
+# buffer count at byte 32.
 fn encode_small_surface(out: [u8], parent: Option<u32>) -> i64
+    encode_surface_look(out, parent, false)
+
+fn encode_surface_look(out: [u8], parent: Option<u32>, opaque: bool) -> i64
     match client_encode(ClientMessage.CreateSurface(CreateSurface {
         surface: 2, app_id: "a", title: "b", role: Role.Toplevel,
-        width: 4, height: 4, modal_over: parent,
+        width: 4, height: 4, modal_over: parent, opaque: opaque, buffers: 2,
     }), out)
         Ok(n) => n
         Err(_) => 0
 
 const FLAGS_AT: i64 = 24
 const PARENT_AT: i64 = 28
+const BUFFERS_AT: i64 = 32
+const SMALL_SURFACE_LEN: i64 = 33
 
 [[test]]
 fn test_create_surface_carries_the_modal_flag_and_its_parent() -> i32
     var out: [64]u8
     let n: i64 = encode_small_surface(@out, Some(7))
-    assert n == 32, "two u32 words after the height"
+    assert n == SMALL_SURFACE_LEN, "two u32 words and the buffer count after the height"
     assert out[FLAGS_AT] == 1, "the modal flag is bit 0"
     assert out[FLAGS_AT + 1] == 0
     assert out[PARENT_AT] == 7, "the parent id, little-endian"
@@ -760,9 +770,63 @@ fn test_create_surface_carries_the_modal_flag_and_its_parent() -> i32
 fn test_create_surface_that_is_not_modal_sends_zero_flags_and_parent() -> i32
     var out: [64]u8
     let n: i64 = encode_small_surface(@out, None)
-    assert n == 32
-    for i in FLAGS_AT..n
+    assert n == SMALL_SURFACE_LEN
+    for i in FLAGS_AT..BUFFERS_AT
         assert out[i] == 0, "no flags, no parent"
+    assert out[BUFFERS_AT] == 2, "the buffer count"
+    0
+
+[[test]]
+fn test_create_surface_carries_the_opaque_flag_beside_modal() -> i32
+    var out: [64]u8
+    let n: i64 = encode_surface_look(@out, Some(7), true)
+    assert out[FLAGS_AT] == 3, "the opaque flag is bit 1, beside modal"
+    let all: [u8] = @out
+    match client_decode(all[0..n])
+        Ok(m) =>
+            match m
+                CreateSurface(c) =>
+                    assert c.opaque, "opaque"
+                    assert c.modal_over.is_some(), "still modal"
+                    assert c.buffers == 2, "two buffers"
+                _ =>
+                    assert false, "a CreateSurface"
+        Err(_) =>
+            assert false, "an opaque CreateSurface decodes"
+    0
+
+[[test]]
+fn test_create_surface_that_is_not_opaque_decodes_as_blended() -> i32
+    var out: [64]u8
+    let n: i64 = encode_small_surface(@out, None)
+    let all: [u8] = @out
+    match client_decode(all[0..n])
+        Ok(m) =>
+            match m
+                CreateSurface(c) =>
+                    assert not c.opaque, "blended"
+                _ =>
+                    assert false, "a CreateSurface"
+        Err(_) =>
+            assert false, "decodes"
+    0
+
+[[test]]
+fn test_decode_refuses_no_buffers_and_more_than_the_most() -> i32
+    for count in [0, 4, 255]
+        var out: [64]u8
+        let n: i64 = encode_small_surface(@out, None)
+        out[BUFFERS_AT] = count as u8
+        let all: [u8] = @out
+        match client_decode(all[0..n])
+            Ok(_) =>
+                assert false, "the count is refused"
+            Err(e) =>
+                match e
+                    BadBufferCount(raw) =>
+                        assert raw == count as u8, "the count"
+                    _ =>
+                        assert false, "BadBufferCount"
     0
 
 [[test_helper]]
@@ -791,16 +855,16 @@ fn assert_create_refused(frame: [u8], want: ProtocolError)
 fn test_decode_refuses_create_surface_flags_it_does_not_know() -> i32
     var out: [64]u8
     let n: i64 = encode_small_surface(@out, None)
-    out[FLAGS_AT] = 2
+    out[FLAGS_AT] = 4
     let all: [u8] = @out
-    assert_create_refused(all[0..n], ProtocolError.BadSurfaceFlags(2))
+    assert_create_refused(all[0..n], ProtocolError.BadSurfaceFlags(4))
     0
 
 # The secure layer is the broker's to give: no CreateSurface flag names it,
-# so every bit but SURFACE_MODAL is refused.
+# so every bit but SURFACE_MODAL and SURFACE_OPAQUE is refused.
 [[test]]
-fn test_decode_refuses_every_create_surface_flag_but_modal() -> i32
-    for bit in 1..32
+fn test_decode_refuses_every_create_surface_flag_but_modal_and_opaque() -> i32
+    for bit in 2..32
         let flags: u32 = (1 as u32) << (bit as u32)
         var out: [64]u8
         let n: i64 = encode_small_surface(@out, None)

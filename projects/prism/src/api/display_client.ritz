@@ -12,6 +12,7 @@
 # caller keeps that frame alive until it has finished with the message.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { int_clamp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
@@ -22,11 +23,11 @@ import api.display_buffer { is_valid_stride }
 import api.display_protocol {
     AckConfigure, Attach, ClientMessage, CloseAcked, Connect, CreateSurface, LaunchReply,
     ProtocolError, Role, ServerMessage, SetAppId, SetLayer, SetTitle, SurfaceHint, TextAnchor,
-    client_encode, server_decode, MAX_DAMAGE_RECTS,
+    client_encode, server_decode, MAX_DAMAGE_RECTS, MAX_SURFACE_BUFFERS,
 }
 
 # Where the handshake has reached.
-pub enum Phase
+pub enum Handshake
     Disconnected
     Connecting                  # Connect sent, Welcome not yet received
     Connected
@@ -56,6 +57,10 @@ pub enum ClientError
     NothingToAck(u32)
     UnexpectedCallback(u32)
 
+# How many buffers a surface asks for unless its spec says otherwise: one
+# on screen and one to draw the next frame into.
+pub const SURFACE_BUFFERS: u8 = 2
+
 # What a surface is created with.
 pub struct SurfaceSpec
     app_id: StrView
@@ -64,8 +69,11 @@ pub struct SurfaceSpec
     width: u32
     height: u32
     modal_over: Option<u32>
+    opaque: bool
+    buffers: u8
 
 impl SurfaceSpec
+    # A translucent surface with SURFACE_BUFFERS buffers.
     pub fn new(app_id: StrView, title: StrView, role: Role, width: u32, height: u32) -> SurfaceSpec
         SurfaceSpec {
             app_id: app_id,
@@ -74,7 +82,22 @@ impl SurfaceSpec
             width: width,
             height: height,
             modal_over: None,
+            opaque: false,
+            buffers: SURFACE_BUFFERS,
         }
+
+    # This spec for a surface whose every pixel has full alpha: prismd
+    # copies it instead of blending it.
+    pub fn opaque(self: SurfaceSpec) -> SurfaceSpec
+        var spec: SurfaceSpec = self
+        spec.opaque = true
+        spec
+
+    # This spec granted `count` buffers, clamped to 1..MAX_SURFACE_BUFFERS.
+    pub fn with_buffers(self: SurfaceSpec, count: u8) -> SurfaceSpec
+        var spec: SurfaceSpec = self
+        spec.buffers = int_clamp(count as i64, 1, MAX_SURFACE_BUFFERS) as u8
+        spec
 
     # This spec for a surface modal over the client's surface `parent`:
     # the WM dims the parent and keeps its input until this one closes.
@@ -132,7 +155,7 @@ struct BufferEntry
 
 # The client's view of one display connection.
 pub struct DisplayClient
-    phase: Phase
+    phase: Handshake
     client_id: u32
     seat: String
     next_surface: u32
@@ -148,7 +171,7 @@ pub struct DisplayClient
 impl DisplayClient
     pub fn new() -> DisplayClient
         DisplayClient {
-            phase: Phase.Disconnected,
+            phase: Handshake.Disconnected,
             client_id: 0,
             seat: string_new(),
             next_surface: 1,
@@ -168,22 +191,22 @@ impl DisplayClient
     pub fn connect(self: @&DisplayClient, out: [u8],
                    version: u32) -> Result<i64, ClientError>
         match self.phase
-            Phase.Disconnected => pass
-            Phase.Connecting => return Err(ClientError.AlreadyConnected)
-            Phase.Connected => return Err(ClientError.AlreadyConnected)
+            Handshake.Disconnected => pass
+            Handshake.Connecting => return Err(ClientError.AlreadyConnected)
+            Handshake.Connected => return Err(ClientError.AlreadyConnected)
         let n: i64 = wire(client_encode(ClientMessage.Connect(Connect { version: version }), out))?
-        self.phase = Phase.Connecting
+        self.phase = Handshake.Connecting
         Ok(n)
 
     # Where the handshake has reached.
-    pub fn phase(self: @DisplayClient) -> Phase
+    pub fn phase(self: @DisplayClient) -> Handshake
         self.phase
 
     # True once a Welcome has been received.
     pub fn is_connected(self: @DisplayClient) -> bool
         match self.phase
-            Phase.Connected => true
-            Phase.Disconnected | Phase.Connecting => false
+            Handshake.Connected => true
+            Handshake.Disconnected | Handshake.Connecting => false
 
     # The id Welcome assigned; 0 before it arrives.
     pub fn client_id(self: @DisplayClient) -> u32
@@ -208,6 +231,8 @@ impl DisplayClient
             width: spec.width,
             height: spec.height,
             modal_over: spec.modal_over,
+            opaque: spec.opaque,
+            buffers: spec.buffers,
         }), out))?
         # Surface ids are a u32 ring; a wrap needs four billion creations.
         self.next_surface = self.next_surface +% 1
@@ -512,12 +537,12 @@ impl DisplayClient
         match msg
             Welcome(w) =>
                 match self.phase
-                    Phase.Connecting => pass
-                    Phase.Disconnected => return Err(ClientError.NotConnected)
-                    Phase.Connected => return Err(ClientError.AlreadyConnected)
+                    Handshake.Connecting => pass
+                    Handshake.Disconnected => return Err(ClientError.NotConnected)
+                    Handshake.Connected => return Err(ClientError.AlreadyConnected)
                 self.client_id = w.client_id
                 self.seat = string_from(w.seat)
-                self.phase = Phase.Connected
+                self.phase = Handshake.Connected
                 Ok(())
             _ =>
                 self.require_connected()?
@@ -627,8 +652,8 @@ impl DisplayClient
 
     fn require_connected(self: @DisplayClient) -> Result<(), ClientError>
         match self.phase
-            Phase.Connected => Ok(())
-            Phase.Disconnected | Phase.Connecting => Err(ClientError.NotConnected)
+            Handshake.Connected => Ok(())
+            Handshake.Disconnected | Handshake.Connecting => Err(ClientError.NotConnected)
 
     fn find_surface(self: @DisplayClient, surface: u32) -> Option<i64>
         for i in 0..self.surfaces.len()

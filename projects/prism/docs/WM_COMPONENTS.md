@@ -71,8 +71,9 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
 4. **Create.** The runner sends `Connect`, `CreateSurface(app_id, title,
    Toplevel, width, height, flags)` with its preferred size, then
    `SetSizeHint` (§4). The surface exists but isn't shown. `flags` has
-   one bit so far, `SURFACE_MODAL`, sent with the `parent` surface it is
-   modal over (§9); the chrome opt-out (§8 D2) will be the next.
+   two bits so far: `SURFACE_MODAL`, sent with the `parent` surface it is
+   modal over (§9), and `SURFACE_OPAQUE`; the chrome opt-out (§8 D2) will
+   be the next.
 5. **Map.** A surface maps at its **first `Commit`**, not at
    `CreateSurface`. By then the WM has the hint, so it places the window
    once: a fixed-size app never flashes as a tile before it floats.

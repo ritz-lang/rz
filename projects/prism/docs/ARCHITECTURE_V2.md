@@ -190,7 +190,7 @@ does not change, only the indices the children derive from it.
 
 ```
 Connect { version }
-CreateSurface { app_id, title, role, initial_size, flags, parent }
+CreateSurface { app_id, title, role, initial_size, flags, parent, buffers }
 DestroySurface { surface }
 Attach { surface, buffer, damage: [Rect], serial }
 Commit { surface }
@@ -240,11 +240,17 @@ a role it was not granted by `prism-session` (the greeter's role is
 
 - Format: **premultiplied RGBA8888**, u32 little-endian in R, G, B, A byte
   order, stride in bytes rounded up to 64. Defined once and tested.
-- 2–3 slots per surface. A client attaches a buffer and commits a serial;
-  `prismd` samples it at frame time and sends `BufferRelease` when it is
-  done. A client never writes a buffer it has committed.
-- The surface is marked opaque when the client's theme is opaque, so the
-  compositor does a straight copy over the damage; otherwise it blends.
+- 1–3 slots per surface (`CreateSurface.buffers`, 2 by default), a
+  `CreateBuffer` each. A client attaches any of its buffers and commits a
+  serial; from then on `prismd` samples that buffer and no other, and
+  nothing before the first commit. The buffer a commit replaces comes back
+  in a `BufferRelease` after the first composite that no longer reads it;
+  the buffer on screen is never released. A client never writes a buffer it
+  has committed, so it draws the next frame into another, and its damage
+  names what differs from the frame on screen.
+- The surface is marked opaque (`SURFACE_OPAQUE`) when the client's theme
+  is opaque, so the compositor does a straight copy over the damage;
+  otherwise it blends.
 
 ### Configuration
 
