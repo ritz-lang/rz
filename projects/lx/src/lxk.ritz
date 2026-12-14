@@ -10,7 +10,7 @@
 
 import ritzlib.endian { endian_write_u64_le }
 import ritzlib.fmt.fill { Fill, fill_into }
-import ritzlib.harland.abi { FileKind }
+import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.harland.stat { Stat }
 import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
 import ritzlib.option { Option }
@@ -74,6 +74,7 @@ import lib.layout {
     PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS, PC_USER_SAVE,
     TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
     MSR_KERNEL_GS_BASE, PC_CPU, PC_CUR,
+    PC_EXACT_ON, PC_EXACT_R11, PC_EXACT_RCX, PC_IDLE, PC_PARK, CONCURRENT_GPA, GUEST_VCPUS,
 }
 import lib.linux {
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
@@ -190,6 +191,10 @@ struct Task
     held: bool              # rt_sigsuspend swapped the mask: held_mask returns after the handler
     held_mask: u64
     slept_left: i64         # the ms an interrupted sleep had left
+    doom: i64               # a kill sent from another vCPU while it ran: the signal, else 0
+    exact: bool             # its next return restores exact_rcx and exact_r11 (iret_planted)
+    exact_rcx: u64
+    exact_r11: u64
 
 # Who sent a signal: a process and its real uid, or lxk itself (pid 0).
 struct Sender
@@ -254,7 +259,6 @@ var g_handed: bool
 var g_pfds: [128]u8
 var g_hostfds: [128]u8
 var g_poll_map: [16]i64
-var g_ring: [224]u8
 var g_tty: [1024]u8
 var g_tty_head: i64
 var g_tty_len: i64
@@ -307,6 +311,7 @@ const POLL_HUP_BIT: u8 = 16
 # The longest poll timeout kept, as nanosleep caps its sleep.
 const POLL_SEC_CAP: i64 = 100000
 const SLICE_MS: i64 = 50
+const IPI_VECTOR: i64 = 0xF0          # the vector a sibling's wake-up IPI injects
 const NS_PER_MS: i64 = 1000000
 const SIGKILL_NUM: i64 = 9
 const SIGPIPE_NUM: i64 = 13
@@ -411,6 +416,14 @@ fn put_byte(addr: u64, b: u8)
 fn load_byte(addr: u64) -> u8
     let p: *u8 = addr as *u8
     *p
+
+fn load_u32(addr: u64) -> u32
+    let p: *u32 = addr as *u32
+    *p
+
+fn store_u32(addr: u64, value: u32)
+    let p: *u32 = addr as *u32
+    *p = value
 
 # A guest descriptor in range, or -1.
 fn fd_slot(fd: u64) -> i64
@@ -781,21 +794,14 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
                 Some(gpa) => hypercall(NATIVE_WRITE, host, gpa as i64, n as i64, 0)
                 None => EFAULT
 
-fn ring_pull()
-    var i: i64 = 0
-    while i < RING_BYTES
-        g_ring[i] = load_byte(RING_GPA + (i as u64))
-        i += 1
-
-fn ring_push()
-    var i: i64 = 0
-    while i < RING_BYTES
-        put_byte(RING_GPA + (i as u64), g_ring[i])
-        i += 1
+# The ring in guest memory, shared with the host. It is used in place: the
+# host completes slots while another vCPU runs, so a private copy written
+# back would undo them, and ring_submit publishes a slot's state last.
+fn ring_mem() -> Span<u8>
+    span_at(RING_GPA, RING_BYTES)
 
 fn ring_is_pending() -> bool
-    ring_pull()
-    ring_pending(@g_ring, RING_COUNT)
+    ring_pending(ring_mem(), RING_COUNT)
 
 # One host fd. None when the host poll fails, so the caller posts the read
 # instead of blocking this vCPU inside the hypercall.
@@ -814,11 +820,8 @@ fn poll_host(host: i64, wait_ms: i64) -> Option<bool>
     Some((g_poll[6] & POLLIN_BIT) != 0)
 
 fn post_read(host: i64, gpa: u64, n: u64) -> bool
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
-        Some(_) =>
-            ring_push()
-            true
+    match ring_submit(ring_mem(), RING_COUNT, OP_READ, host as u64, gpa, n, g_cur as u64)
+        Some(_) => true
         None => false
 
 fn park_for_read()
@@ -3058,6 +3061,14 @@ fn plant(slot: i64) -> bool
     store_u64(user_slot(40), regs.r15)
     put_simd(@regs)
     wrmsr(MSR_FS_BASE, g_tasks[slot].fs_base)
+    let page: u64 = cpu_page()
+    if g_tasks[slot].exact
+        store_u64(page + PC_EXACT_RCX, g_tasks[slot].exact_rcx)
+        store_u64(page + PC_EXACT_R11, g_tasks[slot].exact_r11)
+        store_u32(page + PC_EXACT_ON, 1)
+        g_tasks[slot].exact = false
+    else
+        store_u32(page + PC_EXACT_ON, 0)
     true
 
 fn snapshot()
@@ -3152,11 +3163,19 @@ fn wake_parent(slot: i64)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 fn park_halt() -> i64
+    store_u32(cpu_page() + PC_PARK, 1)
+    leave_task_tables()
     unlock_kernel()
     store_u64(PARK_GPA, 1)
     while true
         asm x86_64:
             hlt
+
+# Load the boot tables before this vCPU drops the lock with no task to run:
+# another vCPU may then reap the task it last ran and free its tables, and a
+# CR3 still holding them would walk freed pages. Planting a task loads its own.
+fn leave_task_tables()
+    write_cr3(PT_GPA)
 
 fn schedule()
     var yield_once: bool = g_handed
@@ -3185,13 +3204,30 @@ fn schedule()
                     if adopt(n)
                         return
             NextRun.Idle =>
-                if host_waiter() and not other_cpu_ready() and not ring_is_pending()
+                if concurrent()
+                    idle_concurrent()
+                else if host_waiter() and not other_cpu_ready() and not ring_is_pending()
                     host_progress()
                 else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
                     let _planted: bool = plant(g_cur)
                     return
                 else
                     let _parked: i64 = park_halt()
+
+# Idle with the other vCPUs running too: a read the host must finish is
+# a park, a wait only the host can end is host_progress, and otherwise the
+# vCPU sleeps until it is given a task.
+fn idle_concurrent()
+    # The host finishes slots while this vCPU runs, not only across its
+    # parks: take what is done before deciding.
+    apply_ring()
+    if ring_is_pending() or awaits_first_entry()
+        let _parked: i64 = park_halt()
+    else if host_waiter()
+        host_progress()
+        wake_idle_vcpus()
+    else
+        idle_wait()
 
 fn finish(result: i64)
     if not task_ok(g_cur)
@@ -3322,15 +3358,17 @@ const TTY_RING_TASK: u64 = 0xFFFF
 # Wait for terminal input without blocking this vCPU inside a hypercall,
 # which a later byte would not wake: post the wait on the ring, and the
 # host waits outside the guest. A sleeping task bounds it to one slice so
-# its time passes; otherwise it lasts until input. At most one is posted.
+# its time passes; otherwise it lasts until input. With the vCPUs running
+# at once it is always one slice: a task on another vCPU may start to
+# sleep after the wait is posted, and a posted wait keeps every idle vCPU
+# parked. At most one is posted.
 fn post_tty_wait()
     if g_tty_posted
         return
-    let limit: u64 = if anyone_sleeping() then SLICE_MS as u64 else WAIT_FOREVER
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
+    let sliced: bool = anyone_sleeping() or concurrent()
+    let limit: u64 = if sliced then SLICE_MS as u64 else WAIT_FOREVER
+    match ring_submit(ring_mem(), RING_COUNT, OP_WAIT, 0, 0, limit, TTY_RING_TASK)
         Some(_) =>
-            ring_push()
             g_tty_posted = true
         None => pass                    # the ring is full: the next idle pass posts it
 
@@ -3370,7 +3408,7 @@ fn host_progress()
         i += 1
     pump_tty()
     note_line()
-    if anyone_ready()
+    if ready_here()
         return
     if anyone_waiting()
         post_tty_wait()
@@ -3459,6 +3497,9 @@ fn masked_on(slot: i64, sig: i64) -> bool
 # A signal kills the task. The first process has no parent to reap it: its
 # death ends the guest, as its exit does.
 fn kill_task(slot: i64, sig: i64)
+    if running_elsewhere(slot)
+        doom_task(slot, sig)
+        return
     g_tasks[slot].status = status_signaled(sig)
     g_tasks[slot].kind = RunKind.Zombie
     g_tasks[slot].retry = false
@@ -3466,6 +3507,35 @@ fn kill_task(slot: i64, sig: i64)
     if g_tasks[slot].pid == 1 and not g_tasks[slot].thread
         let _ended: i64 = end_guest(signal_exit_code(sig) as u64)
     wake_parent(slot)
+
+# True when task `slot` is in ring 3 on another vCPU: that vCPU's CR3
+# holds its tables, so only that vCPU may end it.
+fn running_elsewhere(slot: i64) -> bool
+    if g_tasks[slot].vcpu == g_cpu
+        return false
+    match kind_of_task(slot)
+        RunKind.Running => true
+        RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => false
+
+# Leave the kill of task `slot`, running on another vCPU, to that vCPU: it
+# ends the task at its IPI (ipi_handle) or at the task's next syscall,
+# whichever comes first, before the tables can be freed under it.
+fn doom_task(slot: i64, sig: i64)
+    g_tasks[slot].doom = sig
+    kick_vcpu(g_tasks[slot].vcpu)
+
+# Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk
+# (ipi_handle).
+fn kick_vcpu(cpu: i64)
+    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+
+# End this vCPU's task, killed from another vCPU (Task.doom), and plant the
+# next one.
+fn end_doomed()
+    let sig: i64 = g_tasks[g_cur].doom
+    g_tasks[g_cur].doom = 0
+    kill_task(g_cur, sig)
+    finish(0)
 
 fn stop_task(slot: i64)
     g_tasks[slot].stopped = true
@@ -3510,7 +3580,10 @@ fn send_sig(slot: i64, sig: i64, from: Sender)
         return
     if act.caught()
         g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
-        interrupt_call(slot)
+        if running_elsewhere(slot)
+            kick_vcpu(g_tasks[slot].vcpu)
+        else
+            interrupt_call(slot)
         return
     match sig_fate(sig)
         SigFate.None | SigFate.Ignore | SigFate.Cont => pass
@@ -3617,8 +3690,13 @@ fn report_sleep_left(slot: i64)
 # cannot be written: the task dies of SIGSEGV, as on Linux.
 fn enter_handler(slot: i64, sig: i64) -> bool
     let act: SigAction = g_tasks[slot].actions[sig]
-    g_tasks[slot].pending = g_tasks[slot].pending & (U64_MAX ^ sig_bit(sig))
     let ctx: SigContext = interrupted_context(slot, @act)
+    start_handler(slot, sig, @act, @ctx)
+
+# Start the handler `act` for `sig` in task `slot`, with `ctx` what it
+# interrupted. False as enter_handler is.
+fn start_handler(slot: i64, sig: i64, act: @SigAction, ctx: @SigContext) -> bool
+    g_tasks[slot].pending = g_tasks[slot].pending & (U64_MAX ^ sig_bit(sig))
     let place: FramePlace = match frame_place(ctx.rsp)
         Some(p) => p
         None =>
@@ -3628,7 +3706,7 @@ fn enter_handler(slot: i64, sig: i64) -> bool
     let code: i64 = if from.pid > 0 then SI_USER else SI_KERNEL
     let info = SigInfo { signo: sig, code: code, pid: from.pid, uid: from.uid }
     var frame: [440]u8 = [0; 440]
-    write_frame(@frame, @ctx, @info, @place, act.restorer)
+    write_frame(@frame, ctx, @info, @place, act.restorer)
     var fp: [512]u8 = [0; 512]
     for i in 0..FX_QWORDS
         endian_write_u64_le(@fp, i * 8, g_tasks[slot].regs.simd[i])
@@ -3693,6 +3771,9 @@ fn linux_rt_sigreturn() -> i64
     fresh.rcx = ctx.rip
     fresh.r11 = returned_eflags(regs.r11, ctx.eflags)
     g_tasks[g_cur].regs = fresh
+    g_tasks[g_cur].exact = ctx.rcx != ctx.rip or ctx.r11 != ctx.eflags
+    g_tasks[g_cur].exact_rcx = ctx.rcx
+    g_tasks[g_cur].exact_r11 = ctx.r11
     g_tasks[g_cur].mask = ctx.mask & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
     deliver_unmasked(g_cur)
     ctx.rax as i64
@@ -3951,7 +4032,9 @@ fn linux_fork() -> i64
     g_tasks[child].clear_tid = 0
     g_tasks[child].files = child
     g_tasks[child].vm = child
-    g_tasks[child].vcpu = g_tasks[g_cur].vcpu
+    g_tasks[child].vcpu = process_vcpu()
+    if g_tasks[child].vcpu != 0
+        store_u64(VCPU1_GPA, 1)
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].sleep_left = 0
@@ -4613,6 +4696,7 @@ fn install_idt()
     write_gate(14, pf_entry as u64)
     write_gate(13, gp_entry as u64)
     write_gate(6, ud_entry as u64)
+    write_gate(IPI_VECTOR, ipi_entry as u64)
     put_byte(IDTR_GPA, 0xFF as u8)
     put_byte(IDTR_GPA + 1, 0x0F as u8)
     store_u64(IDTR_GPA + 2, IDT_GPA)
@@ -4674,11 +4758,69 @@ fn lock_kernel()
         g_break = g_tasks[vm].brk
         g_anon = g_tasks[vm].anon
 
-# Keep this vCPU's task and its memory state, then drop the kernel lock.
+# Keep this vCPU's task and its memory state, wake every idle vCPU that
+# now has a task, then drop the kernel lock.
 fn unlock_kernel()
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     snapshot()
+    wake_idle_vcpus()
     atomic_store(@g_kernel_lock, 0)
+
+# Send the wake-up IPI to every other vCPU idle in VmIdle with a task
+# ready. Under the lock: the woken vCPU waits for it at lock_kernel.
+fn wake_idle_vcpus()
+    for cpu in 0..LXK_CPUS
+        if cpu != g_cpu
+            let page: u64 = match percpu_page(cpu)
+                Some(p) => p
+                None => unreachable("every vCPU below LXK_CPUS has a page")
+            if load_u32(page + PC_IDLE) != 0 and ready_on(cpu)
+                store_u32(page + PC_IDLE, 0)
+                let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR, 0, 0)
+
+# The vCPUs that have entered lxk, from the host's first start of each.
+var g_entered: [LXK_CPUS]bool
+
+# True when a vCPU that has never entered has a task: the host starts it
+# only at a park.
+fn awaits_first_entry() -> bool
+    for cpu in 0..GUEST_VCPUS
+        if not g_entered[cpu] and ready_on(cpu)
+            return true
+    false
+
+# True when the host runs the vCPUs at once (layout.CONCURRENT_GPA).
+fn concurrent() -> bool
+    load_u64(CONCURRENT_GPA) != 0
+
+# True when a task this vCPU may run is ready: any task while the vCPUs
+# take turns, only its own while they run at once.
+fn ready_here() -> bool
+    if concurrent()
+        return ready_on(g_cpu)
+    anyone_ready()
+
+# True when vCPU `cpu` has a task ready to run.
+fn ready_on(cpu: i64) -> bool
+    for i in 0..g_task_cap
+        if g_tasks[i].vcpu == cpu
+            match kind_of_task(i)
+                RunKind.Ready => return true
+                RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+    false
+
+# Nothing to run here while another vCPU works: sleep in VmIdle, without
+# the lock, until a vCPU that readies a task here sends the IPI. The flag is
+# set under the lock, so a wake cannot fall between the check and the sleep;
+# one sent before VmIdle ends it at once.
+fn idle_wait()
+    let page: u64 = cpu_page()
+    store_u32(page + PC_IDLE, 1)
+    leave_task_tables()
+    unlock_kernel()
+    let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
+    lock_kernel()
+    store_u32(page + PC_IDLE, 0)
 
 # The futex word is per address space. The low 48 bits are the user
 # address; the vm index keeps a forked process from waking another.
@@ -4822,7 +4964,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].clear_tid = clear
             g_tasks[child].files = files
             g_tasks[child].vm = g_tasks[g_cur].vm
-            g_tasks[child].vcpu = 1
+            g_tasks[child].vcpu = thread_vcpu()
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
             g_tasks[child].sleep_left = 0
@@ -4846,8 +4988,26 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                     g_tasks[child].kind = RunKind.Free
                     return wrote_child
             g_tasks[child].kind = RunKind.Ready
-            store_u64(VCPU1_GPA, 1)
+            if g_tasks[child].vcpu != 0
+                store_u64(VCPU1_GPA, 1)
             pid
+
+# The vCPU a new thread runs on. When the vCPUs run at once, a thread
+# shares its process's: lxk edits an address space's tables on the vCPU
+# that runs it and has no shootdown for another. Taking turns, threads go
+# to vCPU 1.
+fn thread_vcpu() -> i64
+    if concurrent()
+        return g_tasks[g_cur].vcpu
+    1
+
+# The vCPU a forked process runs on: the next one, when the vCPUs run at
+# once (its tables are its own); its parent's otherwise.
+fn process_vcpu() -> i64
+    let parent: i64 = g_tasks[g_cur].vcpu
+    if concurrent()
+        return (parent + 1) % GUEST_VCPUS
+    parent
 
 fn linux_yield() -> i64
     if task_ok(g_cur)
@@ -5271,10 +5431,9 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64) -> 
     total
 
 fn apply_ring()
-    ring_pull()
     var took: bool = true
     while took
-        match ring_take_done(@g_ring, RING_COUNT)
+        match ring_take_done(ring_mem(), RING_COUNT)
             None => took = false
             Some(slot) =>
                 if slot.task == TTY_RING_TASK
@@ -5295,7 +5454,6 @@ fn apply_ring()
                             g_tasks[task].retry = false
                             g_tasks[task].kind = RunKind.Ready
                         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-    ring_push()
 
 fn publish_resume()
     let entry: u64 = lxk_vcpu_entry as u64
@@ -5325,8 +5483,85 @@ fn arm_cpu()
     wrmsr(MSR_LSTAR, syscall_entry as u64)
     wrmsr(MSR_SFMASK, SFMASK)
 
+# Byte offsets, from the stack pointer ipi_entry passes, of the user
+# registers it pushed, then of the interrupt frame the CPU pushed.
+const IRQ_R15: u64 = 0
+const IRQ_R14: u64 = 8
+const IRQ_R13: u64 = 16
+const IRQ_R12: u64 = 24
+const IRQ_RBP: u64 = 32
+const IRQ_RBX: u64 = 40
+const IRQ_R11: u64 = 48
+const IRQ_R10: u64 = 56
+const IRQ_R9: u64 = 64
+const IRQ_R8: u64 = 72
+const IRQ_RDI: u64 = 80
+const IRQ_RSI: u64 = 88
+const IRQ_RDX: u64 = 96
+const IRQ_RCX: u64 = 104
+const IRQ_RAX: u64 = 112
+const IRQ_RIP: u64 = 120
+const IRQ_RFLAGS: u64 = 136
+const IRQ_RSP: u64 = 144
+
+# What the task ipi_entry interrupted in ring 3 was doing, from the
+# registers it saved at `stack`: each one exactly, rcx and r11 too.
+fn irq_context(stack: u64, mask: u64) -> SigContext
+    SigContext {
+        r8: load_u64(stack + IRQ_R8), r9: load_u64(stack + IRQ_R9),
+        r10: load_u64(stack + IRQ_R10), r11: load_u64(stack + IRQ_R11),
+        r12: load_u64(stack + IRQ_R12), r13: load_u64(stack + IRQ_R13),
+        r14: load_u64(stack + IRQ_R14), r15: load_u64(stack + IRQ_R15),
+        rdi: load_u64(stack + IRQ_RDI), rsi: load_u64(stack + IRQ_RSI),
+        rbp: load_u64(stack + IRQ_RBP), rbx: load_u64(stack + IRQ_RBX),
+        rdx: load_u64(stack + IRQ_RDX), rax: load_u64(stack + IRQ_RAX),
+        rcx: load_u64(stack + IRQ_RCX), rsp: load_u64(stack + IRQ_RSP),
+        rip: load_u64(stack + IRQ_RIP), eflags: load_u64(stack + IRQ_RFLAGS),
+        mask: mask,
+    }
+
+# A sibling's IPI interrupted this vCPU's task in ring 3, its registers
+# saved at `stack`. 1 when lxk planted a task for ipi_entry to sysret
+# into: the interrupted one was killed from the other vCPU (Task.doom) and
+# another runs, or a handler is due and starts now, its frame saving every
+# register for rt_sigreturn to restore exactly. 0 otherwise: ipi_entry
+# resumes the task as it was.
+pub fn ipi_handle(stack: u64) -> i64
+    lock_kernel()
+    if not task_ok(g_cur)
+        unlock_kernel()
+        return 0
+    let doomed: bool = g_tasks[g_cur].doom != 0
+    let due: i64 = if doomed then 0 else due_handler(g_cur)
+    if not doomed and due == 0
+        unlock_kernel()
+        return 0
+    g_yield = false
+    g_sleep_ms = 0
+    g_sleep_end = SleepEnd.Done
+    g_handed = false
+    if doomed
+        end_doomed()
+    else
+        handle_in_ring3(stack, due)
+    unlock_kernel()
+    1
+
+# Start the handler for `sig` in this vCPU's task, interrupted in ring 3
+# with its registers at `stack` and its x87/SSE state in this vCPU's page.
+fn handle_in_ring3(stack: u64, sig: i64)
+    let fx: u64 = cpu_page() + PC_FX
+    for i in 0..FX_QWORDS
+        g_tasks[g_cur].regs.simd[i] = load_u64(fx + (i as u64) * 8)
+    let act: SigAction = g_tasks[g_cur].actions[sig]
+    let ctx: SigContext = irq_context(stack, g_tasks[g_cur].mask)
+    if start_handler(g_cur, sig, @act, @ctx) and plant(g_cur)
+        return
+    schedule()
+
 pub fn lxk_on_resume() -> i64
     lock_kernel()
+    g_entered[g_cpu] = true
     g_yield = false
     g_sleep_ms = 0
     g_sleep_end = SleepEnd.Done
@@ -5453,10 +5688,10 @@ fn stage_call(head: StageHead) -> i64
         return ESRCH
     if not stage_store(stage_of(g_cur), head)
         return EFAULT
-    ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_NET, head.sock as u64, stage_gpa(g_cur), STAGE_BYTES as u64, g_cur as u64)
+    let sock: u64 = head.sock as u64
+    let stage: u64 = stage_gpa(g_cur)
+    match ring_submit(ring_mem(), RING_COUNT, OP_NET, sock, stage, STAGE_BYTES as u64, g_cur as u64)
         Some(_) =>
-            ring_push()
             g_tasks[g_cur].stage = StageState.Posted
         None => pass
     g_yield = true
@@ -5472,10 +5707,8 @@ fn net_answered(task: i64)
 fn post_closes()
     for id in 0..SOCK_CAP
         if g_socks.close_unposted(id)
-            ring_pull()
-            match ring_submit(@g_ring, RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
+            match ring_submit(ring_mem(), RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
                 Some(_) =>
-                    ring_push()
                     g_socks.close_posted(id)
                 None => return          # the ring is full: the next socket() or finished close posts it
 
@@ -6365,6 +6598,8 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].interrupted = false
     g_tasks[child].held = false
     g_tasks[child].slept_left = 0
+    g_tasks[child].doom = 0
+    g_tasks[child].exact = false
 
 # The children of process `pid` that asked to be told of its exit.
 fn signal_orphans(pid: i64)
@@ -7293,6 +7528,10 @@ pub fn lxk_on_syscall() -> i64
     g_sleep_end = SleepEnd.Done
     g_handed = false
     capture()
+    if task_ok(g_cur) and g_tasks[g_cur].doom != 0
+        end_doomed()
+        unlock_kernel()
+        return 0
     let nr: u64 = load_u64(save_slot(SAVE_NR))
     if task_ok(g_cur)
         g_tasks[g_cur].call_nr = nr
@@ -7633,6 +7872,7 @@ pub fn lxk_main() -> i64
     install_idt()
     arm_cpu()
     lock_kernel()
+    g_entered[0] = true
     publish_resume()
     boot_guest()
 
@@ -7692,6 +7932,15 @@ pub fn syscall_entry()
         fxsave64 0x200(%rax)
         movq %gs:0xF8, %rsp
         call lxk_on_syscall
+        jmp sysret_planted
+
+# Back to ring 3 in the task schedule planted: its registers are in this
+# vCPU's save slots and its x87/SSE state in its page.
+[[naked]]
+pub fn sysret_planted()
+    asm x86_64:
+        cmpl $0, %gs:0x180
+        jne iret_planted
         movq %gs:0x78, %r11
         fxrstor64 0x200(%r11)
         movq %gs:0xC0, %rbx
@@ -7712,6 +7961,38 @@ pub fn syscall_entry()
         movq %gs:0x10, %r11
         swapgs
         sysretq
+
+# Back to ring 3 in the task schedule planted, with rcx and r11 as the
+# frame rt_sigreturn read left them (PC_EXACT_*), which sysret would not:
+# an iret frame on the kernel stack, then every register from the slots.
+[[naked]]
+pub fn iret_planted()
+    asm x86_64:
+        movq %gs:0xF8, %rsp
+        pushq $0x2B
+        pushq %gs:0x18
+        pushq %gs:0x10
+        pushq $0x33
+        pushq %gs:0x08
+        movq %gs:0x78, %r11
+        fxrstor64 0x200(%r11)
+        movq %gs:0xC0, %rbx
+        movq %gs:0xC8, %rbp
+        movq %gs:0xD0, %r12
+        movq %gs:0xD8, %r13
+        movq %gs:0xE0, %r14
+        movq %gs:0xE8, %r15
+        movq %gs:0x50, %rax
+        movq %gs:0x20, %rdi
+        movq %gs:0x28, %rsi
+        movq %gs:0x30, %rdx
+        movq %gs:0x38, %r10
+        movq %gs:0x40, %r8
+        movq %gs:0x48, %r9
+        movq %gs:0x170, %rcx
+        movq %gs:0x178, %r11
+        swapgs
+        iretq
 
 # A user write fault. The error code is still on the stack; nine pushes
 # leave the call 16-byte aligned. addq drops the error code before iretq.
@@ -7785,6 +8066,60 @@ pub fn gp_entry()
         hlt
         jmp 1b
 
+# A sibling's IPI. In ring 0 it only woke VmIdle, so it returns touching
+# nothing. In ring 3 it may carry a kill or a handler from the other vCPU
+# (ipi_handle): every user register is pushed, and its x87/SSE state kept
+# in its page; the task resumes as it was unless lxk planted another start.
+[[naked]]
+pub fn ipi_entry()
+    asm x86_64:
+        testb $3, 8(%rsp)
+        jnz 1f
+        iretq
+        1:
+        swapgs
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        pushq %rbx
+        pushq %rbp
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
+        cld
+        movq %rsp, %rdi
+        call ipi_handle
+        testq %rax, %rax
+        jnz sysret_planted
+        movq %gs:0x78, %rax
+        fxrstor64 0x200(%rax)
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %r12
+        popq %rbp
+        popq %rbx
+        popq %r11
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rdx
+        popq %rcx
+        popq %rax
+        swapgs
+        iretq
+
 # Invalid opcode. No error code, so a zero keeps the call aligned.
 [[naked]]
 pub fn ud_entry()
@@ -7812,14 +8147,19 @@ pub fn ud_entry()
         jmp 1b
 
 # A parked vCPU starts here. The host sets the instruction pointer to this
-# entry, which points GS base at the page of the vCPU the host names at
-# CPU_GPA (masked to LXK_CPUS - 1), takes that page's kernel stack, applies
-# finished reads, and sysrets into whichever task schedule planted.
+# entry. A vCPU keeps its GS base (its page) across parks; on its first
+# entry it has none, and takes the page of the vCPU the host names at
+# CPU_GPA (masked to LXK_CPUS - 1). It takes that page's kernel stack,
+# applies finished reads, and sysrets into whichever task schedule planted.
 [[naked]]
 pub fn lxk_vcpu_entry()
     asm x86_64:
         mov $0x18, %eax
         mov %ax, %ss
+        movl $0xC0000101, %ecx
+        rdmsr
+        orl %edx, %eax
+        jnz 1f
         movabs $0x103200, %rax
         movq (%rax), %rax
         andq $3, %rax
@@ -7828,27 +8168,8 @@ pub fn lxk_vcpu_entry()
         addq %rdx, %rax
         movq %rax, %rdx
         shrq $32, %rdx
-        movl $0xC0000101, %ecx
         wrmsr
+        1:
         movq %gs:0xF8, %rsp
         call lxk_on_resume
-        movq %gs:0x78, %r11
-        fxrstor64 0x200(%r11)
-        movq %gs:0xC0, %rbx
-        movq %gs:0xC8, %rbp
-        movq %gs:0xD0, %r12
-        movq %gs:0xD8, %r13
-        movq %gs:0xE0, %r14
-        movq %gs:0xE8, %r15
-        movq %gs:0x50, %rax
-        movq %gs:0x20, %rdi
-        movq %gs:0x28, %rsi
-        movq %gs:0x30, %rdx
-        movq %gs:0x38, %r10
-        movq %gs:0x40, %r8
-        movq %gs:0x48, %r9
-        movq %gs:0x18, %rsp
-        movq %gs:0x08, %rcx
-        movq %gs:0x10, %r11
-        swapgs
-        sysretq
+        jmp sysret_planted
