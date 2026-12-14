@@ -520,14 +520,16 @@ STEVEN_PLACE = "Ritzville"
 STEVEN_SESSION = (f"cd /tmp ; steven --scripted {STEVEN_FIXTURE}/replies.json "
                   f"< {STEVEN_FIXTURE}/input.txt")
 STEVEN_DONE = "WEATHER_SESSION_DONE"
+# A card is `tool [failed ]NAME DETAIL`: the SDK's tool name, then the
+# file, or a Bash call's description, else its command (steven lib/detail).
 STEVEN_CARDS = (
-    "tool skill harland-app",
-    "tool rz new weather",
-    "tool write weather/src/main.ritz",
-    "tool failed rz build",
-    "tool edit weather/src/main.ritz",
-    "tool rz build",
-    f"tool rz run -- {STEVEN_PLACE} {STEVEN_SERVICE}",
+    "tool Skill harland-app",
+    "tool Bash Make the project",
+    "tool Write weather/src/main.ritz",
+    "tool failed Bash cd weather; rz build",
+    "tool Edit weather/src/main.ritz",
+    "tool Bash cd weather; rz build",
+    f"tool Bash cd weather; rz run -- {STEVEN_PLACE} {STEVEN_SERVICE}",
 )
 STEVEN_RUN = f"/tmp/weather/build/debug/weather {STEVEN_PLACE} {STEVEN_SERVICE}"
 STEVEN_WEATHER = f"{STEVEN_PLACE}: sunny +21C"
@@ -1611,8 +1613,8 @@ def grab_verdict(lines: list[str]) -> tuple[bool, str] | None:
 
 def steven_cards_problem(lines: list[str]) -> str | None:
     """Why the screen's steven transcript is not STEVEN_CARDS in order, or
-    None when it is. A card is the whole line, so `tool rz build` is not
-    satisfied by `tool failed rz build`."""
+    None when it is. A card is the whole line, so `tool Bash cd weather; rz build`
+    is not satisfied by `tool failed Bash cd weather; rz build`."""
     at = 0
     for want in STEVEN_CARDS:
         while at < len(lines) and lines[at].strip() != want:

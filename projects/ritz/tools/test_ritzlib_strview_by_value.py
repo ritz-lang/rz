@@ -35,6 +35,10 @@ ALLOWED = {
     # must spell it `@StrView`; the value is still only read.
     ("fmt/display.ritz", "show", "self"): "impl Display for StrView: the trait's @Self",
     ("fmt/display.ritz", "show_debug", "self"): "impl Debug for StrView: the trait's @Self",
+    # Ord declares `compare(self: @Self, other: @Self)` (cmp.ritz), so a
+    # generic sort can call it on any T.
+    ("strview.ritz", "compare", "self"): "impl Ord for StrView: the trait's @Self",
+    ("strview.ritz", "compare", "other"): "impl Ord for StrView: the trait's @Self",
 }
 
 FN_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
