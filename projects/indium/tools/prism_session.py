@@ -546,6 +546,7 @@ STEVEN_DONE = "WEATHER_SESSION_DONE"
 STEVEN_CARDS = (
     "tool Skill harland-app",
     "tool Bash Make the project",
+    "tool Read weather/src/main.ritz",
     "tool Write weather/src/main.ritz",
     "tool failed Bash cd weather; rz build",
     "tool Edit weather/src/main.ritz",
