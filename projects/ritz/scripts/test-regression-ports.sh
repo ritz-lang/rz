@@ -184,7 +184,9 @@ check "a real termination change is still reported as one" yes \
 # The literal-port detector, shared with section 5.  A literal port
 # (1024-65535) assigned to a `port`, passed straight to a bind, or handed to
 # htons() (the raw sockaddr_in form) is a port the program cannot be moved off.
-LITERAL_PORT_RE='\bport\b[^=(]*= *[1-9][0-9]{3,4}\b|bind\(.*, *[1-9][0-9]{3,4} *\)|htons\( *[1-9][0-9]{3,4} *\)'
+# A `port` right after a quote is text the program handles (a TOML document's
+# `"port = 8080"`, 61_toml), not a port it binds.
+LITERAL_PORT_RE='(^|[^"])\bport\b[^=(]*= *[1-9][0-9]{3,4}\b|bind\(.*, *[1-9][0-9]{3,4} *\)|htons\( *[1-9][0-9]{3,4} *\)'
 # Prints the literal-port lines under the paths given, or nothing.
 fixed_ports_in() {
     grep -rsnE --include='*.ritz' --exclude-dir=build "$LITERAL_PORT_RE" "$@"
@@ -234,6 +236,7 @@ printf '# RITZ_EXAMPLE_PORT\nfn main() -> i32\n    addr.sin_port = htons(9000)\n
 printf 'fn main() -> i32\n    addr.sin_port = htons(port)\n' > "$SCRATCH/fx_loose/raw_var.ritz"
 printf 'fn main() -> i32\n    srv.bind(any_addr(), 9000)\n' > "$SCRATCH/fx_loose/nested.ritz"
 printf '#!/bin/bash\nPORT=9001\nnc localhost $PORT\n' > "$SCRATCH/fx_loose/fixed.sh"
+printf 'fn main() -> i32\n    let doc = "port = 8080"\n' > "$SCRATCH/fx_loose/toml_text.ritz"
 printf '#!/bin/bash\nPORT=${RITZ_EXAMPLE_PORT:-9001}\n' > "$SCRATCH/fx_loose/env.sh"
 check "a literal htons() port in a loose file is unmovable" yes \
     "$(unmovable_port_file "$SCRATCH/fx_loose/raw.ritz" && echo yes || echo no)"
@@ -243,6 +246,8 @@ check "a literal bind port after a nested call is unmovable" yes \
     "$(unmovable_port_file "$SCRATCH/fx_loose/nested.ritz" && echo yes || echo no)"
 check "htons() of a variable is fine" no \
     "$(unmovable_port_file "$SCRATCH/fx_loose/raw_var.ritz" && echo yes || echo no)"
+check "a port = N inside a string literal is text, not a bind" no \
+    "$(unmovable_port_file "$SCRATCH/fx_loose/toml_text.ritz" && echo yes || echo no)"
 check "a script pinning PORT=N is unmovable" yes \
     "$(unmovable_port_script "$SCRATCH/fx_loose/fixed.sh" && echo yes || echo no)"
 check "a script defaulting PORT from RITZ_EXAMPLE_PORT is fine" no \
