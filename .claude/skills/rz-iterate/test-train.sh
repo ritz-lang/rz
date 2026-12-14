@@ -664,6 +664,15 @@ out="$(bash "$TR" gate --next 2>&1)"; has "$out" "already gating" "gate --next r
 out="$(bash "$TR" wait "$llog" 2>&1)"; rc=$?
 [[ $rc -eq 0 && "$(sed -n 's/^SHA=//p' "$llog" 2>/dev/null)" == "$t2" ]] && ok "wait fetches the remote verdict into the local log" \
     || { bad "wait fetches the remote verdict (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+# `gate --next` prints the remote log (stderr) before the local
+# copy (stdout).  Waiting on the remote path, pasted as a local relative path,
+# resolves to its SPEC; a log no train names and no file holds is no verdict.
+out="$(cd "$T" && bash "$TR" wait "gate-logs/$(basename "$rlog")" 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] && has "$out" "SHA=${t2:0:12} EXIT=0$" "wait on a remote SPEC gate's remote log path waits on that gate" \
+    || { bad "wait on a remote SPEC gate's remote log path waits on that gate (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+out="$(cd "$T" && bash "$TR" wait gate-logs/train-9-000000000000-1.log 2>&1)"; rc=$?
+[[ $rc -eq 98 ]] && has "$out" "no gate log" "wait on a log that does not exist exits 98, not a verdict" \
+    || { bad "wait on a log that does not exist exits 98, not a verdict (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
 # A REAP that arrives while both gate rides train 3, not into train 2.
 c3="$(room pc1 s/pc1 X)"; fetch; git -C "$M" checkout -q main
 out="$(bash "$TR" build --next "pc1:$c3" 2>&1)"

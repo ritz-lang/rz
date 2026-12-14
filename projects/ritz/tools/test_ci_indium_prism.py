@@ -459,7 +459,7 @@ def test_init_prism_falls_back_when_the_split_session_fails():
     assert "supervise(@&server.child, @&broker.child, @&authd)" in source, source
     supervise = module[module.index("fn supervise("):]
     supervise = supervise[:supervise.index("\n# ")]
-    assert "stop(server)" in supervise and "stop(broker)" in supervise, supervise
+    assert "server.stop()" in supervise and "broker.stop()" in supervise, supervise
     mode = _prism_v2_mode()
     assert mode.index("run_split_session(") < mode.index("run_session(@&steps)"), mode
 

@@ -1517,7 +1517,9 @@ pick_train_host() {
 # (98, never exit 0) is only 5 reports of a stopped unit with no EXIT= and
 # a still log (the remote's 98), 5 wait errors in a row (any other code: the
 # gate may be live, AGAST #5001), or 5 ssh failures in a row (host
-# unreachable); the EXIT=none line says which.
+# unreachable); the EXIT=none line says which.  <log> may be the remote log
+# `gate --next` prints first; a <log> no train names and no file holds is no
+# verdict either (98), never a gate script's exit on a missing file.
 # The remote wait runs in the train's own slot tree, $(rwt) (AGAST #4247).
 cmd_wait() {
     local log="${1:?usage: $0 wait <log>}" s st="" spec="" host ref rlog llog rc tries=0 nov=0 errs=0 tip
@@ -1526,23 +1528,33 @@ cmd_wait() {
     # -m resolves a path that does not exist yet (the verdict is fetched
     # later).  The basename fallback is safe too: the copy always ends
     # `@<host>.log`, so it is unique within a state file.
-    local want ln; want="$(realpath -m -- "$log")"
+    local want ln p; want="$(realpath -m -- "$log")"
     for s in $(queue); do
         use_slot "$s"
         # Each SPEC line names its own local log; the line for <log> is this
         # wait's gate.  (A re-gate leaves one SPEC, #5285; a state written
         # before that fix may carry several, and the first is not the gate
-        # the caller named.)
+        # the caller named.)  The remote log, which `gate --next` prints
+        # first, names the same gate.
         while IFS= read -r ln; do
             [[ -n "$ln" ]] || continue
-            if [[ "$(realpath -m -- "${ln##* }")" == "$want" ]] \
-                || [[ "$(basename "${ln##* }")" == "$(basename "$log")" ]]; then
-                spec="$ln"; st="$(state)"; break 2
-            fi
+            read -r _ _ rlog llog <<<"$ln"
+            for p in "$llog" "$rlog"; do
+                if [[ "$(realpath -m -- "$p")" == "$want" ]] \
+                    || [[ "$(basename "$p")" == "$(basename "$log")" ]]; then
+                    spec="$ln"; st="$(state)"; break 3
+                fi
+            done
         done < <(field SPEC "$(state)")
     done
     if [[ -z "$spec" ]]; then
         [[ "$log" != *@*.log ]] || die "no train has a remote gate with log $log: discarded by a rebuild?"
+        # No train names it and no gate has written it: no verdict, never a
+        # green one from a gate script reading a missing file.
+        if [[ ! -f "$want" ]]; then
+            echo "gate $(basename "$log") EXIT=none — no verdict, no gate log $want and no train's gate names it"
+            exit 98
+        fi
         exec bash "$GATE" --wait "$want"
     fi
     read -r host ref rlog llog <<<"$spec"
