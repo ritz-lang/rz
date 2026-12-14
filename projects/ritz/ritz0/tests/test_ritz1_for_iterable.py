@@ -686,6 +686,51 @@ def test_an_rvalue_keeps_its_temporary(run_with, compiler, name):
     assert run_with(compiler, name, RVALUES[name]) == 7
 
 
+# A string literal is a StrView, so a literal of them is a `[N]StrView`: walked
+# in order, each element its own view.  Returns the first failed check.
+_VIEWS = (MAIN
+          + "    let x: StrView = \"zz\"\n    var n: i64 = 0\n    var i: i64 = 0\n"
+          + "    for s in {it}\n        n = n * 10 + s.len()\n"
+          + "        if i == 0 and s.ptr[0] != 97\n            return 1\n"
+          + "        if i == 1 and s.ptr[0] != 99\n            return 2\n        i += 1\n"
+          + "    if n != {sum}\n        return 3\n    return 0\n")
+STRING_ELEMENTS = {
+    "literals": _VIEWS.replace("{it}", '["ab", "cde", ""]').replace("{sum}", "230"),
+    "a_view_after": _VIEWS.replace("{it}", '["ab", "cde", x]').replace("{sum}", "232"),
+    "unannotated_let": _VIEWS.replace("    for s in {it}", '    let a = ["ab", "cde"]\n    for s in a')
+                             .replace("{sum}", "23"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(STRING_ELEMENTS))
+def test_string_elements_run(run_with, compiler, name):
+    assert run_with(compiler, name, STRING_ELEMENTS[name]) == 0
+
+
+# A literal's element type reaches a method on it: `q.big()` is a bool, whether
+# `q` is the binding of a literal walked inline, of an unannotated `let` of one,
+# or an element read by index.
+_BIG = "struct S\n    p: i64\n\nimpl S\n    fn big(self: @S) -> bool\n        self.p > 5\n\n"
+_COUNT_BIG = ("    var n: i64 = 0\n    for q in {it}\n        if q.big()\n            n += 1\n"
+              "    if n != 1\n        return 1\n    return 0\n")
+_TWO_S = "[S { p: 1 }, S { p: 9 }]"
+LITERAL_METHODS = {
+    "inline": _BIG + MAIN + _COUNT_BIG.replace("{it}", _TWO_S),
+    "unannotated_let": _BIG + MAIN + f"    let a = {_TWO_S}\n" + _COUNT_BIG.replace("{it}", "a"),
+    "index": (_BIG + MAIN + f"    let a = {_TWO_S}\n"
+              + "    if a[0].big() or not a[1].big()\n        return 1\n    return 0\n"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(LITERAL_METHODS))
+def test_a_literals_element_has_its_methods(run_with, compiler, name):
+    assert run_with(compiler, name, LITERAL_METHODS[name]) == 0
+
+
 # The call is made once, before the loop, not once per pass.
 _ARR_CALLS = "var g: [3]i32\nvar calls: i32 = 0\n\n"
 _ARR_ONCE = ("    var t: i32 = 0\n    for v in {it}\n        t = t + v\n    if t != 7\n        return 1\n"
