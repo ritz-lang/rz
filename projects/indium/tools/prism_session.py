@@ -157,6 +157,7 @@ sys.path.insert(0, str(FBCON_TOOLS))
 import fbcon_screen  # noqa: E402
 import prism_art  # noqa: E402  (what the session draws from the art)
 import prism_frame  # noqa: E402  (the demo's grey background and triangle)
+import stall_dump  # noqa: E402  (the kernel's state when a guest stops)
 
 # The focused pane's rim.
 ACCENT = (0x7E, 0xC8, 0xE3)
@@ -386,6 +387,14 @@ DASH_BUSY_STARTED = "spin: running"
 DASH_USAGE_WAIT_S = 30.0
 # dash's first table, a settled frame of it, within this of typing `dash`.
 DASH_DRAW_WAIT_S = 30.0
+# A table still dash's first frame after DASH_USAGE_WAIT_S is a stall: the
+# vCPUs and (with --kernel-elf) the kernel's state are printed, then `q` is
+# typed and the prompt has this long to come back. A prompt is a dash that
+# ran and read its keys but drew nothing after its first frame; none is a
+# guest, or a terminal, that stopped.
+DASH_STALL_PROBE_S = 10.0
+# The stall dump's two readings of the kernel's interrupt counts, this far apart.
+DASH_STALL_GAP_S = 2.0
 # The NET check (`--dash-net HOST_RPERF`, which test_prism_boot.sh passes
 # unless PRISM_DASH_NET=0): the guest's rperf sends to a host rperf server
 # for long enough to outlast the stage, and its row must show a non-zero NET
@@ -2027,6 +2036,64 @@ def dash_use_shown(column: str, cell: str) -> bool:
                for side in cell.split("/"))
 
 
+def smp_cpus(qemu: list[str]) -> int:
+    """The CPUs QEMU's `-smp` gives (the spec's leading number), 1 without one."""
+    for flag, spec in zip(qemu, qemu[1:]):
+        if flag == "-smp":
+            m = re.match(r"(?:cpus=)?(\d+)", spec)
+            if m:
+                return int(m.group(1))
+    return 1
+
+
+def vcpu_lines(registers: str) -> list[str]:
+    """Each vCPU's `RIP=` line from HMP `info registers -a`, after its
+    `CPU#n`: where each one is, and whether it is halted (HLT=1)."""
+    out: list[str] = []
+    cpu = ""
+    for line in registers.replace("\r", "").splitlines():
+        if line.startswith("CPU#"):
+            cpu = line.strip()
+        elif "RIP=" in line:
+            out.append(f"{cpu} {line.strip()}")
+    return out
+
+
+class QmpHmp:
+    """stall_dump's monitor over a QMP session: its HMP commands go through
+    human-monitor-command."""
+
+    def __init__(self, qmp: fbcon_screen.Qmp):
+        self.qmp = qmp
+
+    def run(self, cmd: str) -> str:
+        return self.qmp.hmp(cmd)
+
+
+def stall_report(qmp: fbcon_screen.Qmp, kernel_elf: str | None, cpus: int) -> list[str]:
+    """Where the stopped guest's vCPUs are and, given the kernel's ELF,
+    stall_dump's reading of its interrupts and scheduler."""
+    lines = vcpu_lines(qmp.hmp("info registers -a"))
+    if kernel_elf is not None:
+        try:
+            lines += stall_dump.kernel_state(kernel_elf, QmpHmp(qmp), cpus, DASH_STALL_GAP_S)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
+            lines.append(f"stall dump: {e}")
+    return lines
+
+
+def dash_stall_why(why: str, prompt_back_s: float | None) -> str:
+    """`why`, a table that never changed after dash's first frame, with what
+    typing `q` showed: the prompt back after `prompt_back_s`, or (None) not
+    within DASH_STALL_PROBE_S."""
+    stalled = f"{why}; the table never changed after dash's first frame, and q"
+    if prompt_back_s is None:
+        return (f"{stalled} did not bring the prompt back within {DASH_STALL_PROBE_S:.0f} s: "
+                f"the guest or its terminal stopped (DASH STALL lines above)")
+    return (f"{stalled} brought the prompt back in {prompt_back_s:.1f} s: dash ran and "
+            f"read its keys but drew nothing after its first frame (DASH STALL lines above)")
+
+
 def busy_started(lines: list[str]) -> bool:
     """Whether /test/spin has said it runs. Its line races the shell's next
     prompt, so it may follow `rzsh> ` on the prompt's line."""
@@ -3095,6 +3162,9 @@ def watch(args: argparse.Namespace) -> int:
     # The dash scenario: the rows that showed use, and the host rperf.
     dash_cpu_row: str | None = None
     dash_net_row: str | None = None
+    # dash's first settled table, and a stall's failure while `q` probes it.
+    dash_first: tuple[str, list[str]] | None = None
+    stall_why = ""
     rperf_server: subprocess.Popen | None = None
     sender = ""
     dash_typed_at = 0.0
@@ -4090,6 +4160,7 @@ def watch(args: argparse.Namespace) -> int:
                         args.dash_net is None or dash_net_row is not None)
                     if phase_at == 0.0:
                         save(shots, "dash-first", shot, text)
+                        dash_first = dash_table(lines)
                         phase_at = time.monotonic()
                     elif not used and time.monotonic() - phase_at >= DASH_USAGE_WAIT_S:
                         save(shots, "dash-table", shot, text)
@@ -4098,12 +4169,31 @@ def watch(args: argparse.Namespace) -> int:
                                    f"no {DASH_NET_COMMAND} row showed NET above 0.00")
                         why = (f"dash's process table: {missing} within "
                                f"{DASH_USAGE_WAIT_S:.0f} s: {dash_table(lines)}")
-                        break
+                        if dash_table(lines) != dash_first:
+                            break
+                        for line in stall_report(qmp, args.kernel_elf, smp_cpus(args.qemu)):
+                            print(f"DASH STALL {line}")
+                        stall_why = why
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH_QUIT))
+                        phase_at = time.monotonic()
+                        phase = "dash-stalled"
                     elif used and time.monotonic() - phase_at >= DASH_HOLD_S:
                         save(shots, "dash-table", shot, text)
                         print(f"DASH TABLE {what}")
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH_QUIT))
                         phase = "dash-quit"
+                time.sleep(0.1)
+                continue
+            if phase == "dash-stalled":
+                waited = time.monotonic() - phase_at
+                if terminal_ready(lines) and dash_table_verdict(lines) is None:
+                    save(shots, "dash-stalled", shot, text)
+                    why = dash_stall_why(stall_why, waited)
+                    break
+                if waited >= DASH_STALL_PROBE_S:
+                    save(shots, "dash-stalled", shot, text)
+                    why = dash_stall_why(stall_why, None)
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "dash-quit":
@@ -4841,6 +4931,12 @@ def main(argv: list[str]) -> int:
              "one saves in the background; `read` logs in and cats the token "
              "back, proving a second boot of the same disk sees the first "
              "boot's write",
+    )
+    w.add_argument(
+        "--kernel-elf",
+        help="the booted kernel's ELF: a stalled dash stage reads the "
+             "kernel's interrupt and scheduler state at its symbols "
+             "(harland tools/stall_dump.py)",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     b = sub.add_parser("boot-times", help="print a serial log's BOOT line: "

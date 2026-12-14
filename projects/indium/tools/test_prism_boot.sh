@@ -537,7 +537,7 @@ boot() {
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     [ "$scenario" = "vga" ] && machine=("${qemu_vga[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
-    [ "$scenario" = "dash" ] && vk=(--dash)
+    [ "$scenario" = "dash" ] && vk=(--dash --kernel-elf "$KERNEL_ELF")
     [ "$scenario" = "dash" ] && [ "${PRISM_DASH_NET:-1}" = "1" ] \
         && vk+=(--dash-net "$PROJECTS_DIR/rperf/build/debug/rperf")
     if [ "$scenario" = "panda" ]; then
@@ -1085,7 +1085,9 @@ stage_doom() {
 # cells under their headings and every command readable from the COMMAND
 # column; /test/spin, started in the background first,
 # shows CPU above 0%, and the guest's rperf, sending to the host's, shows
-# NET (unless PRISM_DASH_NET=0); and `q` returns to the prompt.
+# NET (unless PRISM_DASH_NET=0); and `q` returns to the prompt. A table
+# that stays dash's first frame prints DASH STALL lines: the vCPUs and the
+# kernel's state at KERNEL_ELF's symbols (harland tools/stall_dump.py).
 stage_dash() {
     local rc=0 out marker markers=("DASH CPU" "DASH TABLE" "DASH QUIT")
     if [ "${PRISM_DASH_NET:-1}" = "1" ]; then

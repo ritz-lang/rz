@@ -659,8 +659,7 @@ def test_dash_verdict_reads_the_measured_columns():
         assert got is not None and not got[0] and word in got[1], (row, got)
 
 
-@pytest.mark.unit
-def test_dash_usage_row_finds_measured_use_by_command():
+def _dash_usage_row_finds_measured_use_by_command():
     """AGAST #6261: the boot's dash stage starts /test/spin (and, opt-in,
     rperf) in the background and waits for its row to show use: CPU above
     0% for spin, a non-zero NET side for rperf. `-`, 0% and 0.00/0.00 are
@@ -689,8 +688,7 @@ def test_dash_usage_row_finds_measured_use_by_command():
     assert ps.dash_usage_row(["rzsh> dash"], "spin", "CPU") is None
 
 
-@pytest.mark.unit
-def test_dash_background_jobs_are_read_wherever_the_shell_put_them():
+def _dash_background_jobs_are_read_wherever_the_shell_put_them():
     """A background job's output races the shell's next prompt: under load
     spin's first line lands after `rzsh> `, and it has still started. dash
     is typed only once the prompt is back after the rperf job's line, so
@@ -704,6 +702,59 @@ def test_dash_background_jobs_are_read_wherever_the_shell_put_them():
     assert not ps.job_prompt_back(["rzsh> spin: running", "rzsh>"], sender)
     assert ps.job_prompt_back([f"rzsh> {sender}", "[2] 8", "rzsh>"], sender)
     assert ps.job_prompt_back(["rzsh> spin: running", f"rzsh> {sender}", "[2] 8", "rzsh>", ""], sender)
+
+
+def _a_dash_stall_names_the_machine_and_what_q_showed():
+    """A table still dash's first frame after the usage wait is a stall: the
+    report names each vCPU and its RIP line (and the kernel's state, given
+    its ELF, which the boot passes), and the failure says whether typing q
+    brought the prompt back, which tells a dash that ran from a guest or
+    terminal that stopped."""
+    ps = _prism_session()
+    assert ps.smp_cpus(["-machine", "q35", "-smp", "4", "-m", "2G"]) == 4
+    assert ps.smp_cpus(["-smp", "cpus=2,sockets=1"]) == 2
+    assert ps.smp_cpus(["-m", "2G"]) == 1
+    registers = ("CPU#0\r\nRAX=0000000000000000 RBX=0\r\n"
+                 "RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1\r\n"
+                 "CPU#1\r\nRIP=0000000000401000 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0\r\n")
+    assert ps.vcpu_lines(registers) == [
+        "CPU#0 RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1",
+        "CPU#1 RIP=0000000000401000 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0",
+    ]
+
+    class Qmp:
+        def hmp(self, command: str) -> str:
+            assert command == "info registers -a"
+            return registers
+
+    assert ps.stall_report(Qmp(), None, 2) == ps.vcpu_lines(registers)
+    nm_text = ps.stall_dump.nm_text
+    ps.stall_dump.nm_text = lambda elf: ""
+    try:
+        dumped = ps.stall_report(Qmp(), "harland.elf", 2)
+    finally:
+        ps.stall_dump.nm_text = nm_text
+    assert dumped[:2] == ps.vcpu_lines(registers)
+    assert dumped[2].startswith("stall dump: no symbol"), "a dump that cannot run says why"
+    why = "dash's process table: no spin row showed CPU above 0% within 30 s"
+    ran = ps.dash_stall_why(why, 1.25)
+    assert ran.startswith(why + "; the table never changed after dash's first frame")
+    assert "q brought the prompt back in 1.2 s: dash ran" in ran
+    stopped = ps.dash_stall_why(why, None)
+    assert "did not bring the prompt back within 10 s: the guest or its terminal stopped" in stopped
+    boot = BOOT_SCRIPT.read_text()
+    assert '[ "$scenario" = "dash" ] && vk=(--dash --kernel-elf "$KERNEL_ELF")' in boot
+
+
+@pytest.mark.unit
+def test_the_dash_stage_reads_its_jobs_and_stalls():
+    """The boot driver's dash-stage readers, one row each (docs/TESTING.md's
+    case-table pattern)."""
+    assert_rows(lambda check: check(), [
+        ("usage-row-by-command", (_dash_usage_row_finds_measured_use_by_command,)),
+        ("background-jobs-anywhere", (_dash_background_jobs_are_read_wherever_the_shell_put_them,)),
+        ("stall-names-the-machine", (_a_dash_stall_names_the_machine_and_what_q_showed,)),
+    ])
 
 
 @pytest.mark.unit

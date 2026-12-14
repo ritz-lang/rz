@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from typing import Protocol
 
 # proc/table.ritz's Proc: byte offsets of the fields read here, and the
 # stride between slots. Checked by test/test_proc_layout.ritz.
@@ -203,10 +204,19 @@ class Monitor:
         self.sock.sendall((cmd + "\n").encode())
         return self._until_prompt()
 
-    def read(self, sym: Symbol, size: int | None = None) -> bytes:
-        n = size if size is not None else sym.size
-        words = max(1, (n + 7) // 8)
-        return parse_x(self.run(f"x /{words}xg {sym.addr:#x}"))[:n]
+
+class HmpRunner(Protocol):
+    """What a dump needs of a monitor: an HMP command's answer. Monitor is
+    one; prism_session.py's QMP session (human-monitor-command) is another."""
+
+    def run(self, cmd: str) -> str: ...
+
+
+def read_symbol(mon: HmpRunner, sym: Symbol, size: int | None = None) -> bytes:
+    """`size` bytes (the symbol's own size by default) at `sym` in guest memory."""
+    n = size if size is not None else sym.size
+    words = max(1, (n + 7) // 8)
+    return parse_x(mon.run(f"x /{words}xg {sym.addr:#x}"))[:n]
 
 
 def nm_text(elf: str) -> str:
@@ -216,9 +226,9 @@ def nm_text(elf: str) -> str:
     return subprocess.run([nm, "-S", elf], check=True, capture_output=True, text=True).stdout
 
 
-def irq_reading(mon: Monitor, syms: dict[str, Symbol], cpus: int) -> tuple[list[int], list[int]]:
-    return (ints(mon.read(syms["irq_cpu_counts"]), 8, cpus),
-            ints(mon.read(syms["irq_vector_counts"]), 8, 256))
+def irq_reading(mon: HmpRunner, syms: dict[str, Symbol], cpus: int) -> tuple[list[int], list[int]]:
+    return (ints(read_symbol(mon, syms["irq_cpu_counts"]), 8, cpus),
+            ints(read_symbol(mon, syms["irq_vector_counts"]), 8, 256))
 
 
 def lapic_state(answer: str) -> list[str]:
@@ -230,7 +240,7 @@ def lapic_state(answer: str) -> list[str]:
     ]
 
 
-def lapic_lines(mon: Monitor, cpus: int) -> list[str]:
+def lapic_lines(mon: HmpRunner, cpus: int) -> list[str]:
     lines = []
     for c in range(cpus):
         mon.run(f"cpu {c}")
@@ -240,13 +250,14 @@ def lapic_lines(mon: Monitor, cpus: int) -> list[str]:
     return lines
 
 
-def dump(elf: str, sock: str, cpus: int, gap: float) -> int:
+def kernel_state(elf: str, mon: HmpRunner, cpus: int, gap: float) -> list[str]:
+    """The dump's lines: interrupts and each CPU's LAPIC read twice, `gap`
+    seconds apart, then every live process slot and each CPU's scheduler
+    state. One line naming them when the ELF lacks a symbol the dump reads."""
     syms = parse_symbols(nm_text(elf))
     missing = [s for s in SYMBOLS if s not in syms]
     if missing:
-        print(f"stall dump: no symbol for {', '.join(missing)} in {elf}")
-        return 1
-    mon = Monitor(sock)
+        return [f"stall dump: no symbol for {', '.join(missing)} in {elf}"]
     first = irq_reading(mon, syms, cpus)
     lapic_first = lapic_lines(mon, cpus)
     time.sleep(gap)
@@ -257,17 +268,22 @@ def dump(elf: str, sock: str, cpus: int, gap: float) -> int:
     out += ["  info lapic, first reading:"] + ["    " + line for line in lapic_first]
     out += [f"  info lapic, {gap:g}s later:"] + ["    " + line for line in lapic_second]
     out.append("scheduling (H3):")
-    out += ["  " + line for line in format_slots(decode_procs(mon.read(syms["procs"])))]
+    out += ["  " + line for line in format_slots(decode_procs(read_symbol(mon, syms["procs"])))]
     per_cpu = format_per_cpu(
         cpus,
-        ints(mon.read(syms["proc_cur_by_cpu"]), 4, cpus, signed=True),
-        ints(mon.read(syms["mbox_draining"]), 1, cpus),
-        ints(mon.read(syms["pc_kick_pending"]), 4, cpus),
-        ints(mon.read(syms["sched_move_slot"]), 4, cpus, signed=True),
+        ints(read_symbol(mon, syms["proc_cur_by_cpu"]), 4, cpus, signed=True),
+        ints(read_symbol(mon, syms["mbox_draining"]), 1, cpus),
+        ints(read_symbol(mon, syms["pc_kick_pending"]), 4, cpus),
+        ints(read_symbol(mon, syms["sched_move_slot"]), 4, cpus, signed=True),
     )
     out += ["  " + line for line in per_cpu]
-    print("\n".join(out))
-    return 0
+    return out
+
+
+def dump(elf: str, sock: str, cpus: int, gap: float) -> int:
+    lines = kernel_state(elf, Monitor(sock), cpus, gap)
+    print("\n".join(lines))
+    return 1 if lines[0].startswith("stall dump:") else 0
 
 
 def main(argv: list[str]) -> int:

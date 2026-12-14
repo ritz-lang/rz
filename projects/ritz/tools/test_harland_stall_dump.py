@@ -168,6 +168,48 @@ def _the_tier1_watcher_dumps_kernel_state_on_a_stall():
     assert '"$KERNEL_ELF" "$SOCK_DIR/$name-mon.sock"' in m.group(1)
 
 
+class _FakeHmp:
+    """A monitor whose guest memory is `memory` (address to bytes) and
+    whose every other answer is `info lapic`'s timer line."""
+
+    def __init__(self, memory: dict[int, bytes]):
+        self.memory = memory
+
+    def run(self, cmd: str) -> str:
+        m = re.match(r"x /(\d+)xg (0x[0-9a-f]+)", cmd)
+        if m is None:
+            return "LVTT\t 0x00020020 active-hi edge     periodic     Fixed  (vec 32)\r\n"
+        words, addr = int(m.group(1)), int(m.group(2), 16)
+        data = self.memory.get(addr, b"").ljust(words * 8, b"\0")
+        cells = " ".join(f"{int.from_bytes(data[i:i + 8], 'little'):#018x}"
+                         for i in range(0, words * 8, 8))
+        return f"{addr:016x}: {cells}\r\n"
+
+
+def _kernel_state_reads_guest_memory_through_any_runner():
+    """Kernel state reads guest memory through any runner: prism_session.py
+    runs the dump over QMP, not the tool's own monitor socket."""
+    nm = "".join(
+        f"{0x1000 * (i + 1):016x} {sd.PROC_LAYOUT['stride']:016x} B {name}__0badc0de\n"
+        for i, name in enumerate(sd.SYMBOLS)
+    )
+    procs = sd.SYMBOLS.index("procs")
+    mon = _FakeHmp({0x1000 * (procs + 1): _slot(9, 2, 1, 4, 2, 2, b"dash")})
+    nm_text = sd.nm_text
+    try:
+        sd.nm_text = lambda elf: nm
+        lines = sd.kernel_state("kernel.elf", mon, 2, 0.0)
+        sd.nm_text = lambda elf: ""
+        missing = sd.kernel_state("kernel.elf", mon, 2, 0.0)
+    finally:
+        sd.nm_text = nm_text
+    assert lines[0] == "interrupts (H1):"
+    assert any("LVTT" in line for line in lines)
+    assert "scheduling (H3):" in lines
+    assert any("pid    9 blocked  block wait" in line and "dash" in line for line in lines)
+    assert missing[0].startswith("stall dump: no symbol for procs")
+
+
 CHECKS = [
     ("symbols are found under their mangled names", (_symbols_are_found_under_their_mangled_names,)),
     ("hmp x output becomes little endian bytes", (_hmp_x_output_becomes_little_endian_bytes,)),
@@ -177,9 +219,11 @@ CHECKS = [
     ("info lapic keeps the timer and interrupt state", (_info_lapic_keeps_the_timer_and_interrupt_state,)),
     ("proc layout is the one the ritz layout test checks", (_proc_layout_is_the_one_the_ritz_layout_test_checks,)),
     ("the tier1 watcher dumps kernel state on a stall", (_the_tier1_watcher_dumps_kernel_state_on_a_stall,)),
+    ("kernel state reads guest memory through any runner", (_kernel_state_reads_guest_memory_through_any_runner,)),
 ]
 
 
 def test_stall_dump():
     """Decoding, the pinned Proc layout and the tier1 wiring, one row each."""
     assert_rows(lambda check: check(), CHECKS)
+
