@@ -262,12 +262,26 @@ fn guest_code(window: Span<u8>) -> i32
         return code as i32
     -1
 
-# How the guest's vCPUs run: each on a CPU of its own, started and waited
-# for (VcpuStart, VcpuWait), or, where the host has no runners (VMX), one
-# after the other on this process's CPU (VcpuRun).
-enum Drive
-    Runners
-    Here
+# How the guest's vCPUs run.
+pub enum Drive
+    AtOnce              # each on a runner CPU of its own, at once (VcpuStart, VcpuWait)
+    InTurn              # on runners that share one CPU, one at a time
+    Here                # one at a time on this process's CPU (VcpuRun): no runners (VMX)
+
+# The drive the host's answer to the first vcpu_start selects. The vCPUs
+# run at once only on 2 runner CPUs or more: on one shared CPU a vCPU that
+# waits for its sibling (lxk's lock) waits until the host preempts it. Err
+# is any refusal other than NoSys.
+pub fn drive_for(started: Result<i64, Errno>) -> Result<Drive, Errno>
+    match started
+        Ok(spread) => Ok(if spread >= 2 then Drive.AtOnce else Drive.InTurn)
+        Err(e) =>
+            match e
+                Errno.NoSys => Ok(Drive.Here)
+                _ => Err(e)
+
+# x86 HLT: the probe's one instruction.
+const HLT: u8 = 0xF4
 
 # The guest's VM and its two vCPUs, how they run, and its memory.
 struct Guest
@@ -277,6 +291,30 @@ struct Guest
     window: Span<u8>
 
 impl Guest
+    # Settle the drive before the guest's first instruction, which reads
+    # CONCURRENT_GPA: vCPU 0 is started at a lone HLT in the vCPU stub
+    # (rewritten before vCPU 1 runs it), so the start's answer arrives with
+    # no guest code run. It is left to enter at `entry`.
+    fn settle(self: @&Guest, entry: u64) -> Result<(), RunError>
+        let probe: Span<u8> = at_gpa(self.window, VCPU_STUB_GPA, 1)
+        probe[0] = HLT
+        match vcpu_set_rip(self.vcpus[0], VCPU_STUB_GPA)
+            Ok(_) => pass
+            Err(e) => return Err(RunError.Host("rip", e))
+        self.drive = match drive_for(vcpu_start(self.vcpus[0]))
+            Ok(d) => d
+            Err(e) => return Err(RunError.Host("start", e))
+        match self.drive
+            Drive.AtOnce | Drive.InTurn => self.halted(0)?
+            Drive.Here => pass
+        let at_once: u64 = match self.drive
+            Drive.AtOnce => 1
+            Drive.InTurn | Drive.Here => 0
+        put_u64_at(self.window, CONCURRENT_GPA, at_once)
+        match vcpu_set_rip(self.vcpus[0], entry)
+            Ok(_) => Ok(())
+            Err(e) => Err(RunError.Host("rip", e))
+
     # Run vCPU `k` (0 or 1) until it halts.
     fn run(self: @&Guest, k: i64) -> Result<(), RunError>
         match self.drive
@@ -284,27 +322,15 @@ impl Guest
                 match vcpu_run(self.vcpus[k])
                     Ok(_) => Ok(())
                     Err(e) => Err(RunError.Host("run", e))
-            Drive.Runners =>
+            Drive.AtOnce | Drive.InTurn =>
                 self.start(k)?
-                match self.drive
-                    Drive.Runners => self.halted(k)
-                    Drive.Here => Ok(())
+                self.halted(k)
 
-    # Start vCPU `k` on its runner. A host with no runners (VMX) turns the
-    # guest to taking turns: no vCPU has run yet, so the guest sees that
-    # before its first instruction.
+    # Start vCPU `k` on its runner.
     fn start(self: @&Guest, k: i64) -> Result<(), RunError>
         match vcpu_start(self.vcpus[k])
             Ok(_) => Ok(())
-            Err(e) =>
-                match e
-                    Errno.NoSys =>
-                        self.drive = Drive.Here
-                        put_u64_at(self.window, CONCURRENT_GPA, 0)
-                        match vcpu_run(self.vcpus[k])
-                            Ok(_) => Ok(())
-                            Err(run_e) => Err(RunError.Host("run", run_e))
-                    _ => Err(RunError.Host("start", e))
+            Err(e) => Err(RunError.Host("start", e))
 
     # The vCPU of the next halt, of any started one.
     fn any_halted(self: @Guest) -> Result<i64, RunError>
@@ -321,15 +347,14 @@ impl Guest
                 Ok(())
             Err(e) => Err(RunError.Host("run", e))
 
-# Run vCPU 0 from the boot stub, then the guest until its exit word.
+# Settle how the vCPUs run, run vCPU 0 from the boot stub, then the guest
+# until its exit word.
 fn booted(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
+    guest.settle(STUB_GPA)?
     guest.run(0)?
-    resumed(window, args, guest)
-
-fn resumed(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
     match guest.drive
-        Drive.Runners => resumed_at_once(window, args, guest)
-        Drive.Here => resumed_in_turn(window, args, guest)
+        Drive.AtOnce => resumed_at_once(window, args, guest)
+        Drive.InTurn | Drive.Here => resumed_in_turn(window, args, guest)
 
 # vCPU `k` halted: true when the halt was its park, whose word is cleared;
 # false for a halt with no park word, the guest's end without an exit.
@@ -506,8 +531,8 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     put_u64_at(mapped, CPU_GPA, 0)
     put_u64_at(mapped, VCPU1_GPA, 0)
     put_u64_at(mapped, RESUME_GPA, 0)
-    # Runners until the host says it has none (Guest.start).
-    put_u64_at(mapped, CONCURRENT_GPA, 1)
+    # Taking turns until Guest.settle hears the host's runners.
+    put_u64_at(mapped, CONCURRENT_GPA, 0)
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) =>
@@ -525,14 +550,10 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(_) => pass
         Err(e) =>
             return Err(RunError.Host("vm map", e))
-    match vcpu_set_rip(vcpu, STUB_GPA)
-        Ok(_) => pass
-        Err(e) =>
-            return Err(RunError.Host("rip", e))
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    var guest = Guest { vm: vm, vcpus: [vcpu, vcpu1], drive: Drive.Runners, window: mapped }
+    var guest = Guest { vm: vm, vcpus: [vcpu, vcpu1], drive: Drive.Here, window: mapped }
     let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
     net_close_all(@&g_net, @&g_link)
     ran
