@@ -23,6 +23,7 @@
 import ritzlib.strview { StrView, strview_empty }
 import ritzlib.span { Span, span_empty }
 import ritzlib.memory { Allocator }
+import ritzlib.gvec { Vec, vec_new_in }
 import ritzlib.result
 import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
@@ -80,6 +81,16 @@ pub fn namespace_recount(ns: *Namespace) -> i32
     memory_store_sweep((*ns).store)
     missing
 
+# Tree traversal keeps only the child reference across a recursive
+# call. The decoded entry includes a full name and stays in this helper.
+struct TreeChild
+    id: BlobId
+    directory: bool
+
+fn tree_child(ns: *Namespace, dir: *BlobId, index: i32) -> TreeChild
+    let entry: NsEntry = read_dir_entry(ns, dir, index)
+    TreeChild { id: entry.blob_id, directory: dir_entry_is_dir(@entry) }
+
 fn mark_tree(ns: *Namespace, id: *BlobId, is_dir: bool) -> i32
     if memory_store_mark((*ns).store, id) == 0
         return 1
@@ -94,8 +105,8 @@ fn mark_tree(ns: *Namespace, id: *BlobId, is_dir: bool) -> i32
     var missing: i32 = 0
     var i: i32 = 0
     while i < count
-        var entry: NsEntry = read_dir_entry(ns, id, i)
-        missing = missing + mark_tree(ns, @entry.blob_id, dir_entry_is_dir(@entry))
+        var child: TreeChild = tree_child(ns, id, i)
+        missing += mark_tree(ns, @child.id, child.directory)
         i = i + 1
     missing
 
@@ -181,8 +192,8 @@ fn release(ns: *Namespace, id: *BlobId)
         let count: i32 = read_dir_count(ns, id)
         var i: i32 = 0
         while i < count
-            var entry: NsEntry = read_dir_entry(ns, id, i)
-            release(ns, @entry.blob_id)
+            var child: TreeChild = tree_child(ns, id, i)
+            release(ns, @child.id)
             i = i + 1
     memory_store_release((*ns).store, id)
 
@@ -334,6 +345,7 @@ fn new_meta(size: u64, modified: u64, mode: u32) -> Metadata
 
 const OP_WRITE: i32 = 0
 const OP_MKDIR: i32 = 1
+const OP_CHMOD: i32 = 4
 const OP_DELETE: i32 = 2
 const OP_DETACH: i32 = 3   # remove an entry, a non-empty directory too
 
@@ -353,70 +365,91 @@ struct Change
     mode: u32       # The entry's permission bits, unless keep_mode
     keep_mode: bool # OP_WRITE over an existing file: keep that file's mode
 
-# The directory `dir` with the rest of the path (from `iter`) changed: a new
-# directory blob with one reference for the caller, or zero and *err.
-fn rewrite(ns: *Namespace, dir: *BlobId, iter: *PathIter, change: *Change, err: *ErrorCode) -> BlobId
-    var name: StrView = strview_empty()
-    if not path_iter_next(iter, @name)
-        *err = ErrorCode.InvalidPath
-        return blob_id_zero()
-    var peek: PathIter = *iter
-    var next: StrView = strview_empty()
-    let last: bool = not path_iter_next(@peek, @next)
+# Relinking a directory changes its blob but preserves its metadata.
+struct Ancestor
+    dir: BlobId
+    name: StrView
+    meta: Metadata
+
+# Change the final component of a path.
+fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) -> Result<BlobId, ErrorCode>
     let idx: i32 = find_entry_in_dir(ns, dir, name)
-
-    if not last
-        # An intermediate directory: rewrite below it, then relink it here
+    var err: ErrorCode = ErrorCode.Ok
+    if (*change).op == OP_CHMOD
         if idx < 0
-            *err = ErrorCode.NotFound
-            return blob_id_zero()
-        var entry: NsEntry = read_dir_entry(ns, dir, idx)
-        if not dir_entry_is_dir(@entry)
-            *err = ErrorCode.NotADirectory
-            return blob_id_zero()
-        var sub: BlobId = rewrite(ns, @entry.blob_id, iter, change, err)
-        if blob_id_is_zero(@sub)
-            return sub
-        # The directory keeps its own metadata: only its contents changed
-        var id: BlobId = dir_with(ns, dir, name, @sub, ENTRY_DIRECTORY, @entry.metadata, err)
-        release(ns, @sub)
-        return id
-
+            return Err(ErrorCode.NotFound)
+        var target: NsEntry = read_dir_entry(ns, dir, idx)
+        target.metadata.mode = change.mode & MODE_PERM_MASK
+        let id: BlobId = dir_with(ns, dir, name, @target.blob_id, target.kind, @target.metadata, @err)
+        if blob_id_is_zero(@id)
+            return Err(err)
+        return Ok(id)
     if (*change).op == OP_DELETE or (*change).op == OP_DETACH
         if idx < 0
-            *err = ErrorCode.NotFound
-            return blob_id_zero()
+            return Err(ErrorCode.NotFound)
         var target: NsEntry = read_dir_entry(ns, dir, idx)
         let must_be_empty: bool = (*change).op == OP_DELETE
         if must_be_empty and dir_entry_is_dir(@target) and read_dir_count(ns, @target.blob_id) != 0
-            *err = ErrorCode.DirectoryNotEmpty
-            return blob_id_zero()
+            return Err(ErrorCode.DirectoryNotEmpty)
         var none: Metadata = new_meta(0, 0, 0)
-        return dir_with(ns, dir, name, null, ENTRY_FILE, @none, err)
+        let id: BlobId = dir_with(ns, dir, name, null, ENTRY_FILE, @none, @err)
+        if blob_id_is_zero(@id)
+            return Err(err)
+        return Ok(id)
 
     var meta: Metadata = new_meta((*change).size, (*change).modified, (*change).mode)
     if idx >= 0
         var existing: NsEntry = read_dir_entry(ns, dir, idx)
         if (*change).op == OP_MKDIR
-            *err = ErrorCode.AlreadyExists
-            return blob_id_zero()
+            return Err(ErrorCode.AlreadyExists)
         if dir_entry_is_dir(@existing)
-            *err = ErrorCode.NotAFile
-            return blob_id_zero()
+            return Err(ErrorCode.NotAFile)
         if (*change).keep_mode
             meta.mode = existing.metadata.mode
         meta.created = existing.metadata.created
-    dir_with(ns, dir, name, @(*change).id, (*change).kind, @meta, err)
+    let id: BlobId = dir_with(ns, dir, name, @change.id, change.kind, @meta, @err)
+    if blob_id_is_zero(@id)
+        return Err(err)
+    Ok(id)
 
-# Apply `change` at `path` and repoint the root at the result
+# Descend once, then rebuild from leaf to root. Path depth consumes
+# allocator space instead of a kernel stack frame for each component.
 fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
-    var err: ErrorCode = ErrorCode.Ok
     var iter: PathIter = path_iter_new(path)
-    var new_root: BlobId = rewrite(ns, @(*ns).root, @iter, change, @err)
-    if blob_id_is_zero(@new_root)
-        return err
-    var old_root: BlobId = blob_id_copy(@(*ns).root)
-    (*ns).root = new_root
+    var name: StrView = strview_empty()
+    if not path_iter_next(@iter, @name)
+        return ErrorCode.InvalidPath
+    var parents: Vec<Ancestor> = vec_new_in<Ancestor>(memory_store_allocator(ns.store))
+    if parents.cap == 0
+        return ErrorCode.OutOfSpace
+    var dir: BlobId = blob_id_copy(@ns.root)
+    var next: StrView = strview_empty()
+    while path_iter_next(@iter, @next)
+        let idx: i32 = find_entry_in_dir(ns, @dir, name)
+        if idx < 0
+            return ErrorCode.NotFound
+        let entry: NsEntry = read_dir_entry(ns, @dir, idx)
+        if not dir_entry_is_dir(@entry)
+            return ErrorCode.NotADirectory
+        if not parents.push(Ancestor { dir: dir, name: name, meta: entry.metadata })
+            return ErrorCode.OutOfSpace
+        dir = blob_id_copy(@entry.blob_id)
+        name = next
+    var root: BlobId = match rewrite_leaf(ns, @dir, name, change)
+        Ok(id) => id
+        Err(e) => return e
+    while parents.len > 0
+        var parent: Ancestor = parents.pop()
+        var err: ErrorCode = ErrorCode.Ok
+        let id: BlobId = dir_with(
+            ns, @parent.dir, parent.name, @root, ENTRY_DIRECTORY, @parent.meta, @err
+        )
+        release(ns, @root)
+        if blob_id_is_zero(@id)
+            return err
+        root = id
+    var old_root: BlobId = blob_id_copy(@ns.root)
+    ns.root = root
     release(ns, @old_root)
     ErrorCode.Ok
 
@@ -557,6 +590,17 @@ pub fn namespace_delete(ns: *Namespace, path: StrView) -> ErrorCode
     if path_is_root(path)
         return ErrorCode.PermissionDenied
     var change: Change = Change { op: OP_DELETE, kind: ENTRY_FILE, id: blob_id_zero(), size: 0, modified: 0, mode: 0, keep_mode: false }
+    commit(ns, path, @change)
+
+# Change only the permissions on a named entry. The root has no parent entry.
+pub fn namespace_chmod(ns: *Namespace, path: StrView, mode: u32) -> ErrorCode
+    let rc: ErrorCode = check_path(path)
+    if rc != ErrorCode.Ok
+        return rc
+    if path_is_root(path)
+        return ErrorCode.PermissionDenied
+    var change: Change = Change { op: OP_CHMOD, kind: ENTRY_FILE, id: blob_id_zero(),
+        size: 0, modified: 0, mode: mode, keep_mode: false }
     commit(ns, path, @change)
 
 # Give the file at `from` a second name at `to` (link(2)): both entries name

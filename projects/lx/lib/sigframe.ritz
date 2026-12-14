@@ -1,323 +1,141 @@
-# sigframe: the Linux x86_64 frame a signal handler runs on, the action
-# that asks for one, and what becomes of the call a handler interrupted.
-#
-# Linux's layout (arch/x86/include/asm/sigframe.h, uapi/asm/sigcontext.h):
-# below the interrupted stack pointer and its 128-byte red zone lies the
-# fxsave image, 64-byte aligned, and below that struct rt_sigframe:
-#
-#   0    pretcode    where the handler returns: the action's restorer,
-#                    which makes rt_sigreturn
-#   8    ucontext    uc_flags, uc_link, uc_stack (24), uc_mcontext (the
-#                    256-byte sigcontext: the interrupted registers and a
-#                    pointer to the fxsave image), uc_sigmask (8)
-#   312  siginfo     128 bytes
-#
-# The handler starts with rsp at the frame, which sits 8 below a 16-byte
-# boundary, as if pretcode were a call's return address.
-
-import ritzlib.endian {
-    endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le,
-}
+# sigframe: a task's registers, and the rt_sigframe Linux builds from them
+# on the user stack for a signal handler. The layout is x86_64 Linux's: the
+# restorer, the ucontext (its mcontext is struct sigcontext), the siginfo.
+# An unwinder walks out of a handler through the mcontext, so every
+# register is in it.
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 
-pub const SA_SIGINFO: u64 = 0x4
-pub const SA_RESTORER: u64 = 0x0400_0000
-pub const SA_RESTART: u64 = 0x1000_0000
-pub const SA_NODEFER: u64 = 0x4000_0000
-pub const SA_RESETHAND: u64 = 0x8000_0000
-pub const SIG_DFL: u64 = 0
-pub const SIG_IGN: u64 = 1
+import lib.layout { EFAULT, EINVAL, ENOMEM, FX_QWORDS }
 
-# struct kernel_sigaction: handler, flags, restorer, mask.
-pub const SIGACTION_BYTES: i64 = 32
-# struct rt_sigframe.
-pub const FRAME_BYTES: i64 = 440
-# The fxsave image the frame points at.
-pub const FP_BYTES: i64 = 512
+# Offsets in the frame.
+pub const FRAME_STACK: i64 = 24         # uc_stack, the stack_t the handler runs on
+pub const FRAME_MCONTEXT: i64 = 48      # ucontext at 8, uc_mcontext 40 into it
+pub const FRAME_MASK: i64 = 304         # uc_sigmask
+pub const FRAME_SIGINFO: i64 = 312
+pub const FRAME_BYTES: i64 = 448
 
-# siginfo's si_code: sent by kill, or raised by lxk itself.
-pub const SI_USER: i64 = 0
-pub const SI_KERNEL: i64 = 0x80
-
-const RED_ZONE: u64 = 128
-const FP_ALIGN: u64 = 64
-const FRAME_ALIGN: u64 = 16
-
-const UC_AT: i64 = 8
-const UC_FLAGS: u64 = 0x6              # UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
-const UC_STACK_AT: i64 = UC_AT + 16
-const SS_DISABLE: u32 = 2              # no alternate stack
-const MC_AT: i64 = UC_AT + 40
-const SIGMASK_AT: i64 = UC_AT + 296
-const INFO_AT: i64 = 312
-const USER_CS: u16 = 0x33              # lxk's ring-3 selectors
-const USER_SS: u16 = 0x2B
-
-# Byte offsets in struct sigcontext.
-const SC_R8: i64 = 0
-const SC_R9: i64 = 8
-const SC_R10: i64 = 16
-const SC_R11: i64 = 24
-const SC_R12: i64 = 32
-const SC_R13: i64 = 40
-const SC_R14: i64 = 48
-const SC_R15: i64 = 56
-const SC_RDI: i64 = 64
-const SC_RSI: i64 = 72
-const SC_RBP: i64 = 80
-const SC_RBX: i64 = 88
-const SC_RDX: i64 = 96
-const SC_RAX: i64 = 104
-const SC_RCX: i64 = 112
-const SC_RSP: i64 = 120
-const SC_RIP: i64 = 128
-const SC_EFLAGS: i64 = 136
-const SC_CS: i64 = 144
-const SC_SS: i64 = 150
-const SC_FPSTATE: i64 = 184
-
-# Byte offsets in siginfo.
-const SI_SIGNO: i64 = 0
-const SI_CODE: i64 = 8
-const SI_PID: i64 = 16
-const SI_UID: i64 = 20
-
-# Linux x86_64 numbers of the calls SA_RESTART runs again when a handler
-# interrupts them (their -ERESTARTSYS returns). Any other interrupted call
-# ends EINTR: nanosleep, poll, select, epoll_wait, rt_sigsuspend, pause and
-# rt_sigtimedwait among them, under SA_RESTART or not. futex is left out:
-# Linux restarts only an untimed wait, the number alone does not say which,
-# and musl's waits retry on EINTR.
-const RESTARTABLE: [16]u64 = [
-    0, 1, 2, 16, 17, 18, 19, 20,        # read write open ioctl pread64 pwrite64 readv writev
-    42, 43, 44, 45, 46, 47,             # connect accept sendto recvfrom sendmsg recvmsg
-    61, 257,                            # wait4 openat
-]
-
-# What a task asked for one signal (rt_sigaction).
-pub struct SigAction
-    handler: u64            # SIG_DFL, SIG_IGN or the handler's address
-    flags: u64              # SA_*
-    restorer: u64           # where the handler returns: makes rt_sigreturn
-    mask: u64               # blocked while the handler runs
-
-impl SigAction
-    # The default action, as every signal starts and exec leaves a caught one.
-    pub fn none() -> SigAction
-        SigAction { handler: SIG_DFL, flags: 0, restorer: 0, mask: 0 }
-
-    # The action in `raw`, a struct kernel_sigaction (SIGACTION_BYTES).
-    pub fn read(raw: [u8]) -> SigAction
-        SigAction {
-            handler: endian_read_u64_le(raw, 0),
-            flags: endian_read_u64_le(raw, 8),
-            restorer: endian_read_u64_le(raw, 16),
-            mask: endian_read_u64_le(raw, 24),
-        }
-
-    # Store the action in `raw` as a struct kernel_sigaction.
-    pub fn write(self: @SigAction, raw: [u8])
-        endian_write_u64_le(raw, 0, self.handler)
-        endian_write_u64_le(raw, 8, self.flags)
-        endian_write_u64_le(raw, 16, self.restorer)
-        endian_write_u64_le(raw, 24, self.mask)
-
-    # True when a handler runs for the signal.
-    pub fn caught(self: @SigAction) -> bool
-        self.handler != SIG_DFL and self.handler != SIG_IGN
-
-    # True when the signal is discarded.
-    pub fn ignored(self: @SigAction) -> bool
-        self.handler == SIG_IGN
-
-    # The mask while the handler for `sig` runs: `old`, the action's mask,
-    # and `sig` itself unless SA_NODEFER.
-    pub fn handler_mask(self: @SigAction, sig: i64, old: u64) -> u64
-        var mask: u64 = old | self.mask
-        if (self.flags & SA_NODEFER) == 0
-            mask = mask | sig_bit(sig)
-        mask
-
-    # The action once a handler has started: the default under
-    # SA_RESETHAND, else unchanged.
-    pub fn delivered(self: @SigAction) -> SigAction
-        if (self.flags & SA_RESETHAND) != 0
-            return SigAction.none()
-        *self
-
-# The mask bit of signal `sig` (1..63); 0 for any other number.
-pub fn sig_bit(sig: i64) -> u64
-    if sig <= 0 or sig >= 64
-        return 0
-    (1 as u64) << ((sig - 1) as u64)
-
-# The interrupted user context a frame saves and rt_sigreturn restores.
-pub struct SigContext
+# A task's user registers and x87/SSE state.
+pub struct TaskRegs
+    rip: u64                # where the task resumes
+    rflags: u64
+    rax: u64
+    rcx: u64
+    r11: u64
+    rsp: u64
+    rdi: u64
+    rsi: u64
+    rdx: u64
+    r10: u64
     r8: u64
     r9: u64
-    r10: u64
-    r11: u64
+    rbx: u64
+    rbp: u64
     r12: u64
     r13: u64
     r14: u64
     r15: u64
-    rdi: u64
-    rsi: u64
-    rbp: u64
-    rbx: u64
-    rdx: u64
-    rax: u64
-    rcx: u64
-    rsp: u64
-    rip: u64
-    eflags: u64
-    mask: u64               # the blocked set rt_sigreturn restores
+    simd: [FX_QWORDS]u64    # the x87/SSE state as fxsave64 writes it
 
-# Who sent a signal, as the handler's siginfo tells it.
-pub struct SigInfo
-    signo: i64
-    code: i64               # SI_USER (0) from kill, SI_KERNEL (0x80) from lxk itself
-    pid: i64
-    uid: i64
+# Write `regs` into `frame`'s mcontext in struct sigcontext's order.
+# `frame` is at least FRAME_MASK bytes.
+pub fn write_mcontext(frame: [u8], regs: @TaskRegs)
+    let order: [18]u64 = [
+        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
+        regs.rdi, regs.rsi, regs.rbp, regs.rbx, regs.rdx, regs.rax, regs.rcx, regs.rsp,
+        regs.rip, regs.rflags,
+    ]
+    for i in 0..18
+        endian_write_u64_le(frame, FRAME_MCONTEXT + i * 8, order[i])
 
-# Where a frame goes below a user stack pointer.
-pub struct FramePlace
-    fp_at: u64              # the fxsave image
-    frame_at: u64           # the rt_sigframe: the handler's rsp at entry
+# sigaltstack's stack_t: ss_sp at 0, ss_flags (an int) at 8, ss_size at 16.
+# sa_flags: a call the handler interrupted runs again when it returns.
+pub const SA_RESTART: u64 = 0x10000000
 
-impl FramePlace
-    # The handler's second argument: the frame's siginfo.
-    pub fn info_at(self: @FramePlace) -> u64
-        self.frame_at + (INFO_AT as u64)
+# The calls Linux runs again after a SA_RESTART handler: read, write,
+# open, ioctl, pread64, pwrite64, readv, writev, connect, accept, sendto,
+# recvfrom, sendmsg, recvmsg, wait4, openat, mq_timedsend and
+# mq_timedreceive. Any other blocked call ends with EINTR.
+const RESTARTABLE: [18]u64 = [0, 1, 2, 16, 17, 18, 19, 20, 42, 43, 44, 45, 46, 47, 61, 257, 242, 243]
 
-    # The handler's third argument: the frame's ucontext.
-    pub fn ucontext_at(self: @FramePlace) -> u64
-        self.frame_at + (UC_AT as u64)
-
-# Where the frame for a handler goes when the interrupted stack pointer
-# is `rsp`, or None when the stack has no room below it.
-pub fn frame_place(rsp: u64) -> Option<FramePlace>
-    let need: u64 = RED_ZONE + (FP_BYTES as u64) + FP_ALIGN + (FRAME_BYTES as u64) + FRAME_ALIGN + 8
-    if rsp < need
-        return None
-    let fp_at: u64 = align_down(rsp - RED_ZONE - (FP_BYTES as u64), FP_ALIGN)
-    let frame_at: u64 = align_down(fp_at - (FRAME_BYTES as u64), FRAME_ALIGN) - 8
-    Some(FramePlace { fp_at: fp_at, frame_at: frame_at })
-
-# `at` rounded down to a multiple of `align`, a power of two.
-fn align_down(at: u64, align: u64) -> u64
-    at - (at & (align - 1))
-
-# Write the rt_sigframe for a handler into `frame` (FRAME_BYTES): the
-# interrupted context `ctx`, who sent the signal, the fxsave image's
-# address from `place`, and `restorer` as the handler's return address.
-pub fn write_frame(frame: [u8], ctx: @SigContext, info: @SigInfo, place: @FramePlace, restorer: u64)
-    for i in 0..FRAME_BYTES
-        frame[i] = 0
-    endian_write_u64_le(frame, 0, restorer)
-    endian_write_u64_le(frame, UC_AT, UC_FLAGS)
-    endian_write_u32_le(frame, UC_STACK_AT + 8, SS_DISABLE)
-    endian_write_u64_le(frame, MC_AT + SC_R8, ctx.r8)
-    endian_write_u64_le(frame, MC_AT + SC_R9, ctx.r9)
-    endian_write_u64_le(frame, MC_AT + SC_R10, ctx.r10)
-    endian_write_u64_le(frame, MC_AT + SC_R11, ctx.r11)
-    endian_write_u64_le(frame, MC_AT + SC_R12, ctx.r12)
-    endian_write_u64_le(frame, MC_AT + SC_R13, ctx.r13)
-    endian_write_u64_le(frame, MC_AT + SC_R14, ctx.r14)
-    endian_write_u64_le(frame, MC_AT + SC_R15, ctx.r15)
-    endian_write_u64_le(frame, MC_AT + SC_RDI, ctx.rdi)
-    endian_write_u64_le(frame, MC_AT + SC_RSI, ctx.rsi)
-    endian_write_u64_le(frame, MC_AT + SC_RBP, ctx.rbp)
-    endian_write_u64_le(frame, MC_AT + SC_RBX, ctx.rbx)
-    endian_write_u64_le(frame, MC_AT + SC_RDX, ctx.rdx)
-    endian_write_u64_le(frame, MC_AT + SC_RAX, ctx.rax)
-    endian_write_u64_le(frame, MC_AT + SC_RCX, ctx.rcx)
-    endian_write_u64_le(frame, MC_AT + SC_RSP, ctx.rsp)
-    endian_write_u64_le(frame, MC_AT + SC_RIP, ctx.rip)
-    endian_write_u64_le(frame, MC_AT + SC_EFLAGS, ctx.eflags)
-    endian_write_u16_le(frame, MC_AT + SC_CS, USER_CS)
-    endian_write_u16_le(frame, MC_AT + SC_SS, USER_SS)
-    endian_write_u64_le(frame, MC_AT + SC_FPSTATE, place.fp_at)
-    endian_write_u64_le(frame, SIGMASK_AT, ctx.mask)
-    endian_write_u32_le(frame, INFO_AT + SI_SIGNO, info.signo as u32)
-    endian_write_u32_le(frame, INFO_AT + SI_CODE, info.code as u32)
-    endian_write_u32_le(frame, INFO_AT + SI_PID, info.pid as u32)
-    endian_write_u32_le(frame, INFO_AT + SI_UID, info.uid as u32)
-
-# What rt_sigreturn finds in a frame: the context to resume and where its
-# fxsave image is (0 when the handler cleared the pointer).
-pub struct Returned
-    context: SigContext
-    fp_at: u64
-
-# The context and fxsave address a handler left in `frame` (FRAME_BYTES),
-# as rt_sigreturn restores them.
-pub fn frame_context(frame: [u8]) -> Returned
-    let ctx = SigContext {
-        r8: endian_read_u64_le(frame, MC_AT + SC_R8),
-        r9: endian_read_u64_le(frame, MC_AT + SC_R9),
-        r10: endian_read_u64_le(frame, MC_AT + SC_R10),
-        r11: endian_read_u64_le(frame, MC_AT + SC_R11),
-        r12: endian_read_u64_le(frame, MC_AT + SC_R12),
-        r13: endian_read_u64_le(frame, MC_AT + SC_R13),
-        r14: endian_read_u64_le(frame, MC_AT + SC_R14),
-        r15: endian_read_u64_le(frame, MC_AT + SC_R15),
-        rdi: endian_read_u64_le(frame, MC_AT + SC_RDI),
-        rsi: endian_read_u64_le(frame, MC_AT + SC_RSI),
-        rbp: endian_read_u64_le(frame, MC_AT + SC_RBP),
-        rbx: endian_read_u64_le(frame, MC_AT + SC_RBX),
-        rdx: endian_read_u64_le(frame, MC_AT + SC_RDX),
-        rax: endian_read_u64_le(frame, MC_AT + SC_RAX),
-        rcx: endian_read_u64_le(frame, MC_AT + SC_RCX),
-        rsp: endian_read_u64_le(frame, MC_AT + SC_RSP),
-        rip: endian_read_u64_le(frame, MC_AT + SC_RIP),
-        eflags: endian_read_u64_le(frame, MC_AT + SC_EFLAGS),
-        mask: endian_read_u64_le(frame, SIGMASK_AT),
-    }
-    Returned { context: ctx, fp_at: endian_read_u64_le(frame, MC_AT + SC_FPSTATE) }
-
-# What becomes of a blocking call a handler interrupted.
-pub enum AfterHandler
-    Restart                 # it runs again when the handler returns
-    Interrupted             # it returns EINTR
-
-# What becomes of call `nr`, interrupted by a handler whose action has
-# `flags`: a restartable call runs again under SA_RESTART, any other
-# ends EINTR.
-pub fn after_handler(nr: u64, flags: u64) -> AfterHandler
+# Whether blocked call `nr` runs again after a handler whose sa_flags are
+# `flags`, rather than returning EINTR.
+pub fn restarts(nr: u64, flags: u64) -> bool
     if (flags & SA_RESTART) == 0
-        return AfterHandler.Interrupted
+        return false
     for r in RESTARTABLE
         if r == nr
-            return AfterHandler.Restart
-    AfterHandler.Interrupted
+            return true
+    false
 
-const ALL_BITS: u64 = 0xFFFF_FFFF_FFFF_FFFF
-const EFLAGS_FIXED: u64 = 0x2           # bit 1 is always set
-const EFLAGS_TF: u64 = 0x100
-const EFLAGS_IF: u64 = 0x200
-const EFLAGS_DF: u64 = 0x400
-const EFLAGS_RF: u64 = 0x1_0000
-# The flags a handler may hand back through the frame (Linux's FIX_EFLAGS):
-# AC, OF, DF, TF, SF, ZF, AF, PF, CF and RF.
-const EFLAGS_USER: u64 = 0x5_0DD5
+pub const STACK_T_BYTES: i64 = 24
+pub const SS_ONSTACK: u64 = 1
+pub const SS_DISABLE: u64 = 2
+pub const SS_AUTODISARM: u64 = 0x80000000
+pub const MINSIGSTKSZ: u64 = 2048
+const INT_MASK: u64 = 0xFFFFFFFF
+const U64_TOP: u64 = 0xFFFFFFFFFFFFFFFF
 
-# The flags a handler starts with, from the interrupted task's: Linux
-# clears the direction, trap and resume flags; interrupts stay on.
-pub fn handler_eflags(user: u64) -> u64
-    let cleared: u64 = EFLAGS_DF | EFLAGS_TF | EFLAGS_RF
-    (user & (cleared ^ ALL_BITS)) | EFLAGS_IF | EFLAGS_FIXED
+# Why sigaltstack refuses a stack.
+pub enum AltError
+    Fault                   # EFAULT: a short stack_t
+    Invalid                 # EINVAL: an unknown flag
+    Small                   # ENOMEM: smaller than MINSIGSTKSZ
 
-# The flags rt_sigreturn resumes with: the user-settable ones from the
-# frame, the rest from `now`, and interrupts on.
-pub fn returned_eflags(now: u64, saved: u64) -> u64
-    (now & (EFLAGS_USER ^ ALL_BITS)) | (saved & EFLAGS_USER) | EFLAGS_IF | EFLAGS_FIXED
+impl AltError
+    pub fn errno(self) -> i64
+        match self
+            Fault => EFAULT
+            Invalid => EINVAL
+            Small => ENOMEM
 
-# MXCSR bits a CPU that reports no mask supports: all but DAZ.
-const MXCSR_DEFAULT_MASK: u32 = 0xFFBF
+# A thread's alternate signal stack, [base, base + size); size 0 is none.
+pub struct AltStack
+    base: u64
+    size: u64
 
-# The MXCSR rt_sigreturn may load from a frame: only bits `mask` (the
-# fxsave image's MXCSR_MASK) allows, since fxrstor faults on any other.
-pub fn sane_mxcsr(user: u32, mask: u32) -> u32
-    let allowed: u32 = if mask == 0 then MXCSR_DEFAULT_MASK else mask
-    user & allowed
+impl AltStack
+    pub fn none() -> AltStack
+        AltStack { base: 0, size: 0 }
+
+    # The stack a stack_t asks for: SS_DISABLE is none, any other stack is
+    # at least MINSIGSTKSZ. SS_AUTODISARM is taken and not acted on.
+    pub fn parse(raw: [u8]) -> Result<AltStack, AltError>
+        if raw.len < STACK_T_BYTES
+            return Err(AltError.Fault)
+        let flags: u64 = endian_read_u64_le(raw, 8) & INT_MASK & (INT_MASK ^ SS_AUTODISARM)
+        if flags == SS_DISABLE
+            return Ok(AltStack.none())
+        if flags != 0 and flags != SS_ONSTACK
+            return Err(AltError.Invalid)
+        let size: u64 = endian_read_u64_le(raw, 16)
+        if size < MINSIGSTKSZ
+            return Err(AltError.Small)
+        let base: u64 = endian_read_u64_le(raw, 0)
+        if size > U64_TOP - base
+            return Err(AltError.Invalid)
+        Ok(AltStack { base: base, size: size })
+
+    # True when a stack pointer at `sp` is on this stack.
+    pub fn holds(self: @AltStack, sp: u64) -> bool
+        self.size != 0 and sp > self.base and sp - self.base <= self.size
+
+    # This stack as a stack_t, seen from a thread whose stack pointer is
+    # `sp`, in the first STACK_T_BYTES of `out`.
+    pub fn write(self: @AltStack, out: [u8], sp: u64)
+        var flags: u64 = 0
+        if self.size == 0
+            flags = SS_DISABLE
+        else if self.holds(sp)
+            flags = SS_ONSTACK
+        endian_write_u64_le(out, 0, self.base)
+        endian_write_u64_le(out, 8, flags)
+        endian_write_u64_le(out, 16, self.size)
+
+    # Where an SA_ONSTACK handler's frame goes below: this stack's top,
+    # unless there is none or the thread at `sp` is already on it.
+    pub fn handler_top(self: @AltStack, sp: u64) -> Option<u64>
+        if self.size == 0 or self.holds(sp)
+            return None
+        Some(self.base + self.size)

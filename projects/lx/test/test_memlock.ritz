@@ -1,0 +1,120 @@
+# A process's locked memory: mlock's limits and the mlockall flags.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.memlock { LockAll, LockError, LockSet, LOCK_SPANS, lock_all_from }
+
+const PAGE: u64 = 4096
+const NO_LIMIT: u64 = 0xFFFFFFFFFFFFFFFF
+
+[[test_helper]]
+fn locked(r: Result<(), LockError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range is locked"
+
+[[test_helper]]
+fn refusal(r: Result<(), LockError>) -> LockError
+    match r
+        Ok(_) =>
+            assert false, "the lock is refused"
+            LockError.NoMemory
+        Err(e) => e
+
+[[test]]
+fn test_root_locks_whatever_the_limit() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x20000, 0, true))
+    assert set.bytes() == 0x10000, "counted"
+    0
+
+[[test]]
+fn test_a_user_with_no_limit_may_not_lock() -> i32
+    var set: LockSet = LockSet.empty()
+    assert refusal(set.lock(0x10000, 0x11000, 0, false)) == LockError.NotPermitted, "EPERM"
+    assert set.bytes() == 0, "nothing locked"
+    0
+
+[[test]]
+fn test_a_user_locks_up_to_its_limit() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x12000, 2 * PAGE, false))
+    assert refusal(set.lock(0x20000, 0x21000, 2 * PAGE, false)) == LockError.NoMemory, "ENOMEM"
+    0
+
+[[test]]
+fn test_locking_a_locked_page_again_costs_nothing() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x12000, 3 * PAGE, false))
+    locked(set.lock(0x11000, 0x13000, 3 * PAGE, false))
+    assert set.bytes() == 3 * PAGE, "the overlap counted once"
+    0
+
+[[test]]
+fn test_unlocking_the_middle_leaves_both_ends() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x14000, NO_LIMIT, false))
+    locked(set.unlock(0x11000, 0x13000))
+    assert set.bytes() == 2 * PAGE, "the two ends"
+    locked(set.unlock(0, 0x100000))
+    assert set.bytes() == 0, "all gone"
+    0
+
+[[test]]
+fn test_adjacent_ranges_merge_so_the_spans_last() -> i32
+    var set: LockSet = LockSet.empty()
+    var at: u64 = 0x100000
+    for _ in 0..(LOCK_SPANS * 2)
+        locked(set.lock(at, at + PAGE, NO_LIMIT, true))
+        at += PAGE
+    assert set.bytes() == (LOCK_SPANS as u64) * 2 * PAGE, "one span"
+    0
+
+[[test]]
+fn test_too_many_separate_spans_is_no_memory() -> i32
+    var set: LockSet = LockSet.empty()
+    var at: u64 = 0x100000
+    for _ in 0..LOCK_SPANS
+        locked(set.lock(at, at + PAGE, NO_LIMIT, true))
+        at += 2 * PAGE
+    assert refusal(set.lock(at, at + PAGE, NO_LIMIT, true)) == LockError.NoMemory, "ENOMEM"
+    0
+
+[[test]]
+fn test_a_charge_checks_the_limit_without_locking() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x11000, 2 * PAGE, false))
+    locked(set.may_add(PAGE, 2 * PAGE, false))
+    assert refusal(set.may_add(2 * PAGE, 2 * PAGE, false)) == LockError.NoMemory, "past the limit"
+    locked(set.may_add(1 << 30, 0, true))
+    assert set.bytes() == PAGE, "nothing added"
+    0
+
+[[test_helper]]
+fn flags(n: u64) -> LockAll
+    match lock_all_from(n)
+        Some(f) => f
+        None =>
+            assert false, "valid mlockall flags"
+            LockAll { current: false, future: false }
+
+[[test]]
+fn test_mlockall_takes_current_future_and_on_fault_with_one_of_them() -> i32
+    assert flags(1).current, "MCL_CURRENT"
+    assert flags(2).future and not flags(2).current, "MCL_FUTURE"
+    assert flags(7).current and flags(7).future, "with MCL_ONFAULT"
+    assert lock_all_from(0).is_none(), "no flag"
+    assert lock_all_from(4).is_none(), "MCL_ONFAULT alone"
+    assert lock_all_from(8).is_none(), "an unknown bit"
+    0
+
+[[test]]
+fn test_lock_set_says_whether_a_range_holds_locked_bytes() -> i32
+    var set: LockSet = LockSet.empty()
+    locked(set.lock(0x10000, 0x12000, 0, true))
+    assert set.holds_locked(0x11000, 0x13000), "the overlap"
+    assert not set.holds_locked(0x12000, 0x13000), "just past the end"
+    assert not set.holds_locked(0x0, 0x10000), "just before"
+    0

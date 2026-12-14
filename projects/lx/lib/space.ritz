@@ -4,7 +4,7 @@
 # when the pages of a growth could not be mapped.
 # A fixed map inside the break is the guard page musl plants: it is already
 # resident, so it takes no slot. Anonymous maps bump through the pool and
-# do not reuse an address that was released. The slot table has to hold a
+# reuse released ranges once the bump reaches the end. The slot table has to hold a
 # dynamic loader's libraries and the allocator's groups. A hole between
 # `gap_lo` and `gap_hi` is skipped so a bump does not land in it.
 
@@ -36,6 +36,16 @@ struct MapSlot
 pub struct AnonRange
     start: u64
     end: u64
+
+impl AnonRange
+    # Clip an unmap to this mapping. Holes, even very large ones, cost
+    # no page-table walks.
+    pub fn overlap(self: @AnonRange, lo: u64, hi: u64) -> Option<AnonRange>
+        let start: u64 = if lo > self.start then lo else self.start
+        let end: u64 = if hi < self.end then hi else self.end
+        if start >= end
+            return None
+        Some(AnonRange { start: start, end: end })
 
 # `floor` is the page after the image. `current` is the break. `top` is
 # the first address the break may not pass.
@@ -118,6 +128,23 @@ impl AnonSpace
                 return Some(i)
         None
 
+    # Slots are unsorted. Each collision skips at least one occupied range.
+    fn hole(self: @AnonSpace, bytes: u64) -> Option<u64>
+        var addr: u64 = self.lo
+        while addr <= self.hi and bytes <= self.hi - addr
+            let end: u64 = addr + bytes
+            var after: u64 = addr
+            if self.gap_hi > self.gap_lo and addr < self.gap_hi and end > self.gap_lo
+                after = self.gap_hi
+            for i in 0..SLOT_CAP
+                if self.slots[i].used and addr < self.slots[i].end and end > self.slots[i].start
+                    if after < self.slots[i].end
+                        after = self.slots[i].end
+            if after == addr
+                return Some(addr)
+            addr = after
+        None
+
     # `len` bytes. A fixed range inside the break, or one a slot already
     # covers, is Kept and takes no slot. Any other fixed range is Inval.
     # A fresh range bumps `next`, skipping the hole, and does not consult
@@ -147,11 +174,14 @@ impl AnonSpace
             if inside or crosses
                 addr = self.gap_hi
         if addr > self.hi or self.hi - addr < bytes
-            return Err(AnonError.NoMem)
+            addr = match self.hole(bytes)
+                Some(found) => found
+                None => return Err(AnonError.NoMem)
         match self.ending_at(addr)
             Some(before) =>
                 self.slots[before].end = addr + bytes
-                self.next = addr + bytes
+                if addr + bytes > self.next
+                    self.next = addr + bytes
                 return Ok(AnonPlace.Fresh(addr))
             None => pass
         let slot: i64 = self.free_slot()
@@ -160,7 +190,8 @@ impl AnonSpace
         self.slots[slot].used = true
         self.slots[slot].start = addr
         self.slots[slot].end = addr + bytes
-        self.next = addr + bytes
+        if addr + bytes > self.next
+            self.next = addr + bytes
         Ok(AnonPlace.Fresh(addr))
 
     fn cut(self: @&AnonSpace, index: i64, addr: u64, end: u64) -> bool
@@ -205,6 +236,14 @@ impl AnonSpace
                         return Err(AnonError.Full)
             i += 1
         Ok(())
+
+    # The bytes every mapping covers together, as RLIMIT_AS counts them.
+    pub fn mapped_bytes(self: @AnonSpace) -> u64
+        var total: u64 = 0
+        for i in 0..SLOT_CAP
+            if self.slots[i].used
+                total += self.slots[i].end - self.slots[i].start
+        total
 
     # The range slot `i` maps, for i in 0..SLOT_CAP; None when the slot is
     # free or outside the table.

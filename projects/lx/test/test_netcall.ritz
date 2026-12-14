@@ -5,10 +5,14 @@ import ritzlib.result { Result }
 import libnet.error { NetError }
 import lib.netcall {
     Answer, DnsRoute, Inet4, NetVerb, Release, SockError, SockKind, SockTable, StageHead,
-    errno_of, inet4_parse, open_kind, pair_supported, stage_answer, stage_load, stage_store,
-    AF_INET, AF_INET6, AF_UNIX, EAFNOSUPPORT, ECONNREFUSED, ECONNRESET, EHOSTUNREACH,
+    errno_of, inet4_parse, loopback_ifreq, open_kind, pair_kind, stage_answer, stage_load,
+    stage_store, IFREQ_BYTES, AF_INET, AF_INET6, AF_UNIX, EAFNOSUPPORT, ECONNREFUSED, ECONNRESET,
+    EHOSTUNREACH,
     EINVAL, EMFILE, ENETDOWN, ENFILE, EPROTONOSUPPORT, ETIMEDOUT, SOCK_CAP, SOCK_CLOEXEC,
     SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, STAGE_HEAD_BYTES, STAGE_NONBLOCK,
+}
+import lib.sockopt {
+    OptValue, SockOpts, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF, SO_TYPE
 }
 
 fn sockaddr(ip: [4]u8, port: u16) -> [16]u8
@@ -154,6 +158,7 @@ fn test_sock_table_keeps_a_closing_id_until_the_host_closed_it() -> i32
     t.close_posted(5)
     assert not t.close_unposted(5), "posted"
     assert t.is_closing(5), "still closing until the host is done"
+    assert t.any_closing(), "an id will come back"
     match t.open(SockKind.Dgram, false)
         Ok(_) =>
             assert false, "a closing id is not reused"
@@ -161,6 +166,7 @@ fn test_sock_table_keeps_a_closing_id_until_the_host_closed_it() -> i32
             assert e.errno() == EMFILE, "EMFILE"
     t.closed(5)
     assert not t.is_closing(5), "free again"
+    assert not t.any_closing(), "none to come back"
     match t.open(SockKind.Stream, false)
         Ok(n) =>
             assert n == 5, "the freed id"
@@ -302,6 +308,37 @@ fn test_sock_table_remembers_the_local_address_and_listening() -> i32
     0
 
 [[test]]
+fn test_sock_table_keeps_each_sockets_options() -> i32
+    var table: SockTable = SockTable.new()
+    let id: i64 = match table.open(SockKind.Stream, false)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "a free id"
+            return 1
+    var opts: SockOpts = match table.options_of(id)
+        Some(o) => o
+        None =>
+            assert false, "an open socket has options"
+            return 1
+    let on: [4]u8 = [1, 0, 0, 0]
+    match opts.set(SOL_SOCKET, SO_KEEPALIVE, @on)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "SO_KEEPALIVE is taken"
+    table.set_options(id, opts)
+    match table.options_of(id)
+        Some(kept) =>
+            match kept.get(SOL_SOCKET, SO_KEEPALIVE)
+                OptValue.Int(n) =>
+                    assert n == 1, "kept on"
+                OptValue.Time(_) =>
+                    assert false, "an int option"
+        None =>
+            assert false, "still open"
+    assert table.options_of(SOCK_CAP).is_none(), "out of range"
+    0
+
+[[test]]
 fn test_sock_table_discards_an_unused_socket_at_once() -> i32
     var table: SockTable = SockTable.new()
     let id: i64 = match table.open(SockKind.Stream, false)
@@ -334,11 +371,84 @@ fn test_stage_round_trips_the_server_verbs() -> i32
                 assert false, "loads"
     0
 
+[[test_helper]]
+fn pair_of(domain: u64, kind: u64, protocol: u64) -> SockKind
+    match pair_kind(domain, kind, protocol)
+        Some(k) => k
+        None =>
+            assert false, "a pair lxk makes"
+            SockKind.Stream
+
 [[test]]
-fn test_socketpair_is_a_unix_stream_with_no_protocol() -> i32
-    assert pair_supported(AF_UNIX, SOCK_STREAM, 0), "a unix stream"
-    assert pair_supported(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), "with flags"
-    assert not pair_supported(AF_UNIX, SOCK_DGRAM, 0), "a datagram pair is not made"
-    assert not pair_supported(AF_INET, SOCK_STREAM, 0), "only AF_UNIX"
-    assert not pair_supported(AF_UNIX, SOCK_STREAM, 6), "no protocol"
+fn test_socketpair_is_a_unix_stream_or_datagram_pair_with_no_protocol() -> i32
+    assert pair_of(AF_UNIX, SOCK_STREAM, 0) == SockKind.Stream, "a unix stream"
+    let flagged: u64 = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
+    assert pair_of(AF_UNIX, flagged, 0) == SockKind.Stream, "with flags"
+    assert pair_of(AF_UNIX, SOCK_DGRAM, 0) == SockKind.Dgram, "a datagram pair"
+    assert pair_kind(AF_INET, SOCK_STREAM, 0).is_none(), "only AF_UNIX"
+    assert pair_kind(AF_UNIX, SOCK_STREAM, 6).is_none(), "no protocol"
+    assert pair_kind(AF_UNIX, 5, 0).is_none(), "no SOCK_SEQPACKET"
+    0
+
+[[test]]
+fn test_loopback_listeners_are_local_and_have_distinct_ports() -> i32
+    var table: SockTable = SockTable.new()
+    let a: i64 = table.open(SockKind.Stream, false).unwrap()
+    let b: i64 = table.open(SockKind.Stream, false).unwrap()
+    let addr: Inet4 = table.loopback_address().unwrap()
+    table.set_local(a, addr)
+    assert table.listener(addr).is_none()
+    table.set_listening(a)
+    assert table.listener(addr).unwrap() == a
+    let second: Inet4 = table.loopback_address().unwrap()
+    assert second.port != addr.port
+    table.set_local(b, second)
+    table.set_listening(b)
+    assert table.listener(second).unwrap() == b
+    assert table.listener(Inet4.any()).is_none()
+    0
+
+[[test]]
+fn test_loopback_ifreq_names_lo_at_127_0_0_1() -> i32
+    var rec: [IFREQ_BYTES]u8 = [9; IFREQ_BYTES]
+    assert loopback_ifreq(@rec), "a whole record fits"
+    assert rec[0] == 'l' and rec[1] == 'o' and rec[2] == 0, "lo, NUL-padded"
+    assert rec[15] == 0, "the name field is cleared"
+    assert rec[16] == 2 and rec[17] == 0, "AF_INET"
+    assert rec[20] == 127 and rec[21] == 0 and rec[22] == 0 and rec[23] == 1, "127.0.0.1"
+    assert rec[39] == 0, "the rest of the union is cleared"
+    let short: [u8] = @rec
+    assert not loopback_ifreq(short[0..IFREQ_BYTES - 1]), "one byte short"
+    0
+
+[[test]]
+fn test_datagram_at_finds_only_a_datagram_socket_bound_there() -> i32
+    var table: SockTable = SockTable.new()
+    let stream: i64 = table.open(SockKind.Stream, false).unwrap()
+    let dgram: i64 = table.open(SockKind.Dgram, false).unwrap()
+    assert table.datagram_at(Inet4.any()).is_none(), "an unbound socket is at no address"
+    assert table.is_datagram(dgram) and not table.is_datagram(stream), "by kind"
+    assert not table.is_datagram(SOCK_CAP - 1), "not open"
+    let addr: Inet4 = table.loopback_address().unwrap()
+    table.set_local(stream, addr)
+    assert table.datagram_at(addr).is_none(), "a stream is not a datagram socket"
+    let other: Inet4 = table.loopback_address().unwrap()
+    table.set_local(dgram, other)
+    assert table.datagram_at(other).unwrap_or(-1) == dgram, "the datagram socket"
+    assert table.datagram_at(Inet4.any()).is_none(), "nothing bound to 0.0.0.0:0"
+    0
+
+[[test]]
+fn test_a_pair_reports_its_type_and_its_queue_as_both_buffers() -> i32
+    assert SockKind.Dgram.pair_option(SOL_SOCKET, SO_TYPE, 4096).unwrap_or(-1) == 2, "SOCK_DGRAM"
+    assert SockKind.Stream.pair_option(SOL_SOCKET, SO_TYPE, 4096).unwrap_or(-1) == 1, "SOCK_STREAM"
+    assert SockKind.Dgram.pair_option(SOL_SOCKET, SO_SNDBUF, 4096).unwrap_or(-1) == 4096, "send buffer"
+    assert SockKind.Dgram.pair_option(SOL_SOCKET, SO_RCVBUF, 4096).unwrap_or(-1) == 4096, "receive buffer"
+    assert SockKind.Stream.pair_option(SOL_SOCKET, SO_ERROR, 4096).unwrap_or(-1) == 0, "no pending error"
+    0
+
+[[test]]
+fn test_a_pair_has_no_other_options() -> i32
+    assert SockKind.Stream.pair_option(SOL_SOCKET, 999, 4096).is_none(), "an unknown name"
+    assert SockKind.Stream.pair_option(6, SO_TYPE, 4096).is_none(), "another level"
     0

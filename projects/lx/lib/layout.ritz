@@ -28,8 +28,10 @@ pub const GDT_LEN: i64 = 72
 pub const GDTR_GPA: u64 = 0x100500
 pub const GDTR_LIMIT: u16 = 71
 
-# The qwords the trampoline spills, at PC_SAVE: nr, rcx, r11, rsp, rdi,
-# rsi, rdx, r10, r8, r9 and rax.
+# The user context an entry spills, at PC_SAVE: nr, rcx, r11, rsp, rdi,
+# rsi, rdx, r10, r8, r9 and rax; where the task resumes and its flags sit
+# past the task state, at SAVE_RIP and SAVE_RFLAGS. A syscall saves rcx and
+# r11 as both (Linux clobbers them); a timer tick saves the frame.
 pub const SAVE_NR: u64 = 0
 pub const SAVE_RCX: u64 = 8
 pub const SAVE_R11: u64 = 16
@@ -41,6 +43,8 @@ pub const SAVE_R10: u64 = 56
 pub const SAVE_R8: u64 = 64
 pub const SAVE_R9: u64 = 72
 pub const SAVE_RAX: u64 = 80
+pub const SAVE_RIP: u64 = 0x170
+pub const SAVE_RFLAGS: u64 = 0x178
 
 pub const MAIL_GPA: u64 = 0x100700
 pub const MAIL_LEN: i64 = 32
@@ -79,7 +83,12 @@ pub const TSS_SEL: u64 = 0x38
 pub const CPU_GPA: u64 = 0x103200
 pub const RESUME_GPA: u64 = 0x103208
 pub const PARK_GPA: u64 = 0x103210
-pub const VCPU1_GPA: u64 = 0x103218
+# What a park says: nothing on the vCPU can run, or its slice ended while
+# other vCPUs have tasks, which is progress the host must let them make.
+pub const PARK_IDLE: u64 = 1
+pub const PARK_SLICE: u64 = 2
+# How many vCPUs the host made, 1 to LXK_CPUS.
+pub const VCPU_COUNT_GPA: u64 = 0x103218
 pub const RING_GPA: u64 = 0x103220
 pub const RING_STRIDE: u64 = 56
 pub const RING_COUNT: i64 = 4
@@ -102,7 +111,7 @@ pub const PC_CPU: u64 = 0x0B0           # the vCPU's number
 pub const PC_CUR: u64 = 0x0B8           # the task it runs, kept while it is out of lxk
 pub const PC_USER_SAVE: u64 = 0x0C0     # the user's rbx, rbp, r12-r15
 pub const PC_KSTACK: u64 = 0x0F8        # its kstack_top
-pub const PC_TSS: u64 = 0x100
+pub const PC_TSS: u64 = 0x100           # TSS_BYTES of task state, to 0x168
 pub const PC_FX: u64 = 0x200
 
 pub const LXK_GPA: u64 = 0x200000
@@ -117,9 +126,9 @@ pub const USER_HI: u64 = 0xA00000
 pub const ELF_FILE_GPA: u64 = 0xA00000
 pub const ELF_FILE_MAX: u64 = 0x800000
 
-# The initial image maps [STACK_LO, STACK_HI): one mebibyte. A private exec
+# The initial image maps [STACK_LO, STACK_HI): eight mebibytes. A private exec
 # copies only the top 64 KiB (EXEC_STACK_LO).
-pub const STACK_LO: u64 = 0x3F00000
+pub const STACK_LO: u64 = 0x3800000
 pub const EXEC_STACK_LO: u64 = 0x3FF0000
 pub const STACK_HI: u64 = 0x4000000
 
@@ -144,16 +153,25 @@ pub const NATIVE_GETCWD: i64 = 0x117
 pub const NATIVE_SYMLINK: i64 = 0x119
 pub const NATIVE_READLINK: i64 = 0x11A
 pub const NATIVE_LSTAT: i64 = 0x11B
+# Resize an open host file, subject to the owner's namespace rights.
+pub const NATIVE_FTRUNCATE: i64 = 0x10B
+pub const NATIVE_CHMOD: i64 = 0x11D
+pub const NATIVE_FCHMOD: i64 = 0x11E
 pub const NATIVE_FSYNC: i64 = 0x11C
 pub const NATIVE_EXIT: i64 = 0x201
 pub const NATIVE_NANOSLEEP: i64 = 0x501
 pub const NATIVE_CLOCK: i64 = 0x502
+# The vCPU's one-shot timer: Syscall.VmTimer(vector, TSC cycles).
+pub const NATIVE_VM_TIMER: i64 = 0xC08
 pub const NATIVE_GETRANDOM: i64 = 0xB05
 
 # Linux x86_64 numbers a static musl image issues. open and stat are the
 # legacy numbers, not openat and newfstatat.
 pub const LINUX_READ: u64 = 0
 pub const LINUX_MSYNC: u64 = 26
+# Resize an open file to the requested length.
+pub const LINUX_CREAT: u64 = 85
+pub const LINUX_FTRUNCATE: u64 = 77
 pub const LINUX_GETCWD: u64 = 79
 pub const LINUX_CHDIR: u64 = 80
 pub const LINUX_FCHDIR: u64 = 81
@@ -164,6 +182,8 @@ pub const LINUX_SYMLINK: u64 = 88
 pub const LINUX_READLINK: u64 = 89
 pub const LINUX_UMASK: u64 = 95
 pub const LINUX_SYSINFO: u64 = 99
+# Query the filesystem containing a path.
+pub const LINUX_STATFS: u64 = 137
 pub const LINUX_FSTATFS: u64 = 138
 pub const LINUX_ACCESS: u64 = 21
 pub const LINUX_CLOCK_GETTIME: u64 = 228
@@ -178,6 +198,8 @@ pub const LINUX_MMAP: u64 = 9
 pub const LINUX_MPROTECT: u64 = 10
 pub const LINUX_MUNMAP: u64 = 11
 pub const LINUX_BRK: u64 = 12
+pub const LINUX_RT_SIGPENDING: u64 = 127
+pub const LINUX_RT_SIGQUEUEINFO: u64 = 129
 pub const LINUX_RT_SIGACTION: u64 = 13
 pub const LINUX_RT_SIGPROCMASK: u64 = 14
 pub const LINUX_RT_SIGRETURN: u64 = 15
@@ -230,7 +252,20 @@ pub const LINUX_GETPGRP: u64 = 111
 pub const LINUX_SETSID: u64 = 112
 pub const LINUX_ARCH_PRCTL: u64 = 158
 pub const LINUX_GETDENTS: u64 = 217
+pub const LINUX_SCHED_SETPARAM: u64 = 142
+pub const LINUX_GETRUSAGE: u64 = 98
+pub const LINUX_TIMES: u64 = 100
+pub const LINUX_MLOCK: u64 = 149
+pub const LINUX_MUNLOCK: u64 = 150
+pub const LINUX_MLOCKALL: u64 = 151
+pub const LINUX_MUNLOCKALL: u64 = 152
+pub const LINUX_MLOCK2: u64 = 325
+pub const LINUX_SCHED_GETPARAM: u64 = 143
 pub const LINUX_SCHED_SETSCHEDULER: u64 = 144
+pub const LINUX_SCHED_GETSCHEDULER: u64 = 145
+pub const LINUX_SCHED_GET_PRIORITY_MAX: u64 = 146
+pub const LINUX_SCHED_GET_PRIORITY_MIN: u64 = 147
+pub const LINUX_SCHED_RR_GET_INTERVAL: u64 = 148
 pub const LINUX_GETTID: u64 = 186
 pub const LINUX_FUTEX: u64 = 202
 pub const LINUX_TKILL: u64 = 200
@@ -244,6 +279,9 @@ pub const LINUX_MKDIRAT: u64 = 258
 pub const LINUX_NEWFSTATAT: u64 = 262
 pub const LINUX_UNLINKAT: u64 = 263
 pub const LINUX_RENAMEAT: u64 = 264
+pub const LINUX_TEE: u64 = 276
+pub const LINUX_LINK: u64 = 86
+pub const LINUX_CLOCK_NANOSLEEP: u64 = 230
 pub const LINUX_LINKAT: u64 = 265
 pub const LINUX_SYMLINKAT: u64 = 266
 pub const LINUX_READLINKAT: u64 = 267
@@ -263,11 +301,17 @@ pub const LINUX_SETFSUID: u64 = 122
 pub const LINUX_SETFSGID: u64 = 123
 pub const LINUX_PRCTL: u64 = 157
 pub const LINUX_SETRLIMIT: u64 = 160
+pub const LINUX_SCHED_SETAFFINITY: u64 = 203
 pub const LINUX_SCHED_GETAFFINITY: u64 = 204
 pub const LINUX_SIGNALFD: u64 = 282
 pub const LINUX_TIMERFD_CREATE: u64 = 283
 pub const LINUX_EVENTFD: u64 = 284
 pub const LINUX_TIMERFD_SETTIME: u64 = 286
+pub const LINUX_TIMER_CREATE: u64 = 222
+pub const LINUX_TIMER_SETTIME: u64 = 223
+pub const LINUX_TIMER_GETTIME: u64 = 224
+pub const LINUX_TIMER_GETOVERRUN: u64 = 225
+pub const LINUX_TIMER_DELETE: u64 = 226
 pub const LINUX_TIMERFD_GETTIME: u64 = 287
 pub const LINUX_SIGNALFD4: u64 = 289
 pub const LINUX_EVENTFD2: u64 = 290
@@ -275,6 +319,8 @@ pub const LINUX_PRLIMIT64: u64 = 302
 pub const LINUX_PREAD64: u64 = 17
 pub const LINUX_PWRITE64: u64 = 18
 pub const LINUX_MREMAP: u64 = 25
+# Wait for and dequeue a signal in the calling thread's set.
+pub const LINUX_RT_SIGTIMEDWAIT: u64 = 128
 pub const LINUX_RT_SIGSUSPEND: u64 = 130
 pub const LINUX_IO_SETUP: u64 = 206
 pub const LINUX_PREADV: u64 = 295
@@ -288,6 +334,8 @@ pub const LINUX_PIDFD_OPEN: u64 = 434
 pub const STATFS_BYTES: i64 = 120
 
 pub const ENOSYS: i64 = -38
+pub const ENOLCK: i64 = -37
+pub const EBUSY: i64 = -16
 pub const ENOEXEC: i64 = -8
 pub const EPERM: i64 = -1
 pub const ENOENT: i64 = -2
@@ -313,6 +361,11 @@ pub const ERANGE: i64 = -34
 pub const ENAMETOOLONG: i64 = -36
 pub const ENXIO: i64 = -6
 pub const ENOSPC: i64 = -28
+pub const EDOM: i64 = -33
+pub const EDEADLK: i64 = -35
+pub const ELOOP: i64 = -40
+pub const EALREADY: i64 = -114
+pub const EINPROGRESS: i64 = -115
 
 # The exit word sits between the save area and the mail slot. The argument
 # block is the page after the log, still inside the host-mapped low window.
@@ -322,7 +375,6 @@ pub const EXIT_MAGIC: u64 = 1
 pub const ARG_GPA: u64 = 0x101000
 pub const ARG_BYTES: u64 = 4096
 
-pub const PROT_WRITE: u64 = 0x02
 pub const MAP_SHARED: u64 = 0x01
 pub const MAP_PRIVATE: u64 = 0x02
 pub const MAP_FIXED: u64 = 0x10
@@ -367,7 +419,11 @@ pub const ARCH_SET_FS: u64 = 0x1002
 pub const ARCH_GET_FS: u64 = 0x1003
 pub const USER_CS: u64 = 0x33
 pub const USER_SS: u64 = 0x2B
-pub const USER_RFLAGS: u64 = 2
+# A task runs with interrupts on, so the slice timer can preempt it.
+pub const USER_RFLAGS: u64 = 0x202
+# The flags a task may set for itself: CF, PF, AF, ZF, SF, DF, OF, AC, ID.
+# TF, IOPL and the rest stay as lxk sets them.
+pub const USER_FLAG_BITS: u64 = 0x240CD5
 pub const KERNEL_SS: u64 = 0x18
 
 # The page of vCPU `cpu`, or None past the last one.

@@ -13,6 +13,7 @@
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
+#        QEMU_MONITOR=P a unix socket for the QEMU monitor, to inspect a hung guest
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
@@ -24,7 +25,6 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
-export RZ_IMPL="${RZ_IMPL:-rz0}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -103,8 +103,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 echo "--- boot: lx threads and futex (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+MONITOR=none
+[ -n "${QEMU_MONITOR:-}" ] && MONITOR="unix:$QEMU_MONITOR,server,nowait"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
-    -display none -no-reboot -monitor none -serial "file:$LOG" \
+    -display none -no-reboot -monitor "$MONITOR" -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP"
 rc=$?
@@ -129,7 +131,16 @@ for bad in (b"KERNEL PANIC", b"EXCEPTION", b"[vm] exit"):
         print("FAIL: found", bad.decode())
         fail = True
 allowed = (
+    b"l4: child SIGILL ok\n",
+    b"l4: child SIGALRM ok\n",
+    b"l4: child SIGSEGV ok\n",
+    b"l4: munmap isolated\n",
+    b"l4: preempted ok\n",
+    b"l4: signal return ok\n",
+    b"l4: four vcpus ok\n",
+    b"l4: stress 4000 ok\n",
     b"l4: sync ok\n",
+    b"l4: resumed ok\n",
     b"l4: other\n",
     b"l4: got abcd\n",
     b"l4: done\n",
@@ -149,8 +160,17 @@ while True:
         fail = True
     start = at + 4
 marks = [
+    b"l4: child SIGILL ok\n",
+    b"l4: child SIGALRM ok\n",
+    b"l4: child SIGSEGV ok\n",
+    b"l4: munmap isolated\n",
+    b"l4: preempted ok\n",
+    b"l4: signal return ok\n",
+    b"l4: four vcpus ok\n",
+    b"l4: stress 4000 ok\n",
     b"l4: sync ok\n",
     b"l4: futex 1000 ",
+    b"l4: resumed ok\n",
     b"l4: other\n",
     b"l4: got abcd",
     b"l4: done\n",
@@ -167,10 +187,10 @@ for mark in marks:
 if fail:
     sys.exit(1)
 m = re.search(rb"l4: futex 1000 ([0-9]+)", log)
-if m is None:
-    print("FAIL: futex count missing")
+if m is None or int(m.group(1)) == 0:
+    print("FAIL: futex cycles missing or zero")
     sys.exit(1)
-print("PASS: mutex, cond, join, futex", m.group(1).decode(), "blocked read")
+print("PASS: mutex, cond, join, futex", int(m.group(1)) / 1000, "TSC ticks per round trip, blocked read")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then

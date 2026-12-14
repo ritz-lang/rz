@@ -1,0 +1,120 @@
+# A process's resource limits and the rules for changing them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.rlimit {
+    CpuCheck, Limit, LimitError, Limits, RLIMIT_AS, RLIMIT_CPU, RLIMIT_MEMLOCK, RLIMIT_NOFILE,
+    RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS,
+}
+
+fn island() -> Limits
+    Limits.defaults(1024, 8388608)
+
+[[test_helper]]
+fn limit(table: @Limits, resource: u64) -> Limit
+    match table.get(resource)
+        Some(l) => l
+        None =>
+            assert false, "a Linux resource"
+            Limit { soft: 0, hard: 0 }
+
+[[test_helper]]
+fn refusal(r: Result<(), LimitError>) -> LimitError
+    match r
+        Ok(_) =>
+            assert false, "the change is refused"
+            LimitError.Invalid
+        Err(e) => e
+
+# The second `check` sends SIGXCPU for; 0 when it does not.
+fn warned(check: CpuCheck) -> u64
+    match check
+        CpuCheck.Warn(s) => s
+        CpuCheck.Within | CpuCheck.Kill => 0
+
+fn killed(check: CpuCheck) -> bool
+    match check
+        CpuCheck.Kill => true
+        CpuCheck.Warn(_) => false
+        CpuCheck.Within => false
+
+[[test]]
+fn test_cpu_check_warns_once_a_second_past_soft_and_kills_at_hard() -> i32
+    var limits: Limits = island()
+    assert warned(limits.cpu_check(1000000, None)) == 0, "no CPU limit at first"
+    assert not limits.cpu_limited()
+    assert limits.set(RLIMIT_CPU, Limit { soft: 2, hard: 4 }, false).is_ok()
+    assert limits.cpu_limited()
+    assert warned(limits.cpu_check(1, None)) == 0, "under the soft limit"
+    assert warned(limits.cpu_check(2, None)) == 2, "SIGXCPU at the soft limit"
+    assert warned(limits.cpu_check(2, Some(2))) == 0, "once for that second"
+    assert warned(limits.cpu_check(3, Some(2))) == 3, "and again the next"
+    assert killed(limits.cpu_check(4, Some(3))), "SIGKILL at the hard limit"
+    assert not killed(limits.cpu_check(3, Some(3))), "not before"
+    0
+
+[[test]]
+fn test_allows_space_holds_the_address_space_to_its_soft_limit() -> i32
+    var limits: Limits = island()
+    assert limits.allows_space(0xFFFFFFFFFFFF), "no limit at first"
+    assert limits.set(RLIMIT_AS, Limit { soft: 8192, hard: 8192 }, false).is_ok()
+    assert limits.allows_space(8192), "up to the limit"
+    assert not limits.allows_space(8193), "not a byte past it"
+    0
+
+[[test]]
+fn test_defaults_give_descriptors_the_stack_and_no_locked_memory() -> i32
+    let table: Limits = island()
+    assert limit(@table, RLIMIT_NOFILE).soft == 1024, "descriptors"
+    assert limit(@table, RLIMIT_STACK).hard == 8388608, "stack"
+    assert limit(@table, RLIMIT_MEMLOCK).soft == 0, "only root locks memory"
+    assert limit(@table, RLIMIT_MEMLOCK).hard == 0, "and no one else may raise it"
+    assert limit(@table, 0).soft == RLIM_INFINITY, "RLIMIT_CPU has none"
+    0
+
+[[test]]
+fn test_only_linuxs_resources_exist() -> i32
+    let table: Limits = island()
+    assert table.get(RLIM_NLIMITS - 1).is_some(), "RLIMIT_RTTIME"
+    assert table.get(RLIM_NLIMITS).is_none(), "one past it"
+    var changed: Limits = island()
+    let wide: Limit = Limit { soft: 1, hard: 1 }
+    assert refusal(changed.set(RLIM_NLIMITS, wide, true)) == LimitError.Invalid, "EINVAL"
+    0
+
+[[test]]
+fn test_a_soft_limit_above_the_hard_one_is_invalid() -> i32
+    var table: Limits = island()
+    let upside: Limit = Limit { soft: 10, hard: 5 }
+    assert refusal(table.set(RLIMIT_MEMLOCK, upside, true)) == LimitError.Invalid, "EINVAL"
+    0
+
+[[test]]
+fn test_anyone_may_lower_a_limit_and_only_root_raise_a_hard_one() -> i32
+    var table: Limits = island()
+    let lower: Limit = Limit { soft: 100, hard: 512 }
+    match table.set(RLIMIT_NOFILE, lower, false)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "lowering is free"
+    assert limit(@table, RLIMIT_NOFILE).hard == 512, "taken"
+    let raise: Limit = Limit { soft: 100, hard: 1024 }
+    assert refusal(table.set(RLIMIT_NOFILE, raise, false)) == LimitError.NotPermitted, "EPERM"
+    match table.set(RLIMIT_NOFILE, raise, true)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "root raises it"
+    assert limit(@table, RLIMIT_NOFILE).hard == 1024, "raised"
+    0
+
+[[test]]
+fn test_root_may_give_locked_memory_a_limit() -> i32
+    var table: Limits = island()
+    let half: Limit = Limit { soft: 524288, hard: RLIM_INFINITY }
+    match table.set(RLIMIT_MEMLOCK, half, true)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "root raises it"
+    assert limit(@table, RLIMIT_MEMLOCK).soft == 524288, "taken"
+    0

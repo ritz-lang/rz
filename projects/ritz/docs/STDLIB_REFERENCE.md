@@ -166,6 +166,7 @@ itself.
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
    - [os.power](#ospower) - Restart the machine (Harland)
+    - [cpu](#cpu) - The time stamp counter
 10. [Mathematics](#mathematics)
     - [math.bits](#mathbits) - Float bits, classification, `scalbn`, `sqrt`
     - [math.f32](#mathf32) - f32 rounding, min, max and clamp for layout math
@@ -3835,7 +3836,7 @@ fn open_vm() -> i32
 | `vm_map` | `fn(vm: i64, gpa: u64, user: u64, len: u64) -> Result<(), Errno>` | Map `len` bytes of the caller's memory at `user` into the guest at `gpa`. `NoSys` on Linux |
 | `vm_destroy` | `fn(vm: i64) -> Result<(), Errno>` | Release the VM, its vCPUs and its guest page tables. `NoSys` on Linux |
 | `vcpu_set_rip` | `fn(vcpu: i64, rip: u64) -> Result<(), Errno>` | Set the vCPU's instruction pointer. `NoSys` on Linux |
-| `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Run until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
+| `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Resume across kernel scheduling intervals until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
 
 ---
 
@@ -6028,6 +6029,25 @@ forked child (AGAST #4648).
 | `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the console shell init passes it to, hold it); `NoSys` on Linux, whose programs do not restart their host |
 
 ---
+
+### cpu
+
+**Module**: `ritzlib.cpu`
+
+What the processor reads out by one instruction, for freestanding code
+that has no clock of its own to ask.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `rdtsc` | `fn() -> u64` | The time stamp counter: constant-rate cycles since reset |
+
+```ritz
+import ritzlib.cpu { rdtsc }
+
+fn main() -> i32
+    let start: u64 = rdtsc()
+    if rdtsc() >= start then 0 else 1
+```
 
 ## Mathematics
 

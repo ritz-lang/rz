@@ -49,6 +49,7 @@ import syscall.numbers { Syscall }
 import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
+import vm.vtimer { GuestIrq, redelivery, timer_fires }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
 import vm.limits {
     VM_GUEST_BYTES_MAX, NPT_PER_VM, NPT_INDEX_PAGES, MSRPM_PAGES, VM_CAP, VCPU_CAP,
@@ -63,6 +64,7 @@ import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
+    vmx_guest_irq, vmx_redeliver,
 }
 import vm.vmx_msr { vmx_release }
 import vm.gwalk { GuestPhys, guest_linear_to_phys, is_vmmcall }
@@ -116,6 +118,7 @@ const VMCB_EXITINFO1: i64 = 0x78
 const VMCB_EXITINFO2: i64 = 0x80
 const VMCB_NESTED: i64 = 0x90
 const VMCB_EVENT: i64 = 0xA8
+const VMCB_EXITINTINFO: i64 = 0x88
 const VMCB_MSRPM: i64 = 0x48
 const VMCB_NCR3: i64 = 0xB0
 const VMCB_CLEAN: i64 = 0xC0
@@ -139,6 +142,9 @@ const SVM_EXIT_VMMCALL: u32 = 0x81
 const SVM_EXIT_NPF: u32 = 0x400
 const SVM_EXIT_INVALID: u32 = 0xFFFFFFFF
 const SVM_EVENT_VALID: u32 = 0x80000000
+# Interrupt shadow (bit 0): the guest is just past an STI or MOV SS.
+const SVM_SHADOW_ACTIVE: u32 = 1
+const RFLAGS_IF: u64 = 0x200
 
 # TLB_CONTROL: flush every ASID's entries on this VMRUN. All vCPUs share
 # ASID 1, so a CPU flushes whenever the vCPU it enters is not the one that
@@ -1222,6 +1228,12 @@ fn end_vm(vm: i64, code: u32, base: u64) -> i64
     klog_hex(ld64(base, VMCB_EXITINFO2))
     klog(" rip ")
     klog_hex(rip)
+    klog(" rsp ")
+    klog_hex(ld64(base, VMCB_RSP))
+    klog(" rflags ")
+    klog_hex(ld64(base, VMCB_RFLAGS))
+    klog(" cpl ")
+    klog_hex(ld8(base, VMCB_CPL) as u64)
     klog(" ncr3 ")
     klog_hex(g_vm[vm].nested_cr3)
     klog(" pml4 ")
@@ -1251,28 +1263,44 @@ fn arm_tlb(vi: i64, cpu: i32)
     g_vcpu[vi].last_cpu = cpu
     g_last_vcpu[cpu] = vi + 1
 
+# The event the next entry injects: one the last exit cut short goes in
+# again first (an interrupt exit can land mid-delivery), then a #UD for an
+# undefined hypercall, then a vector take_vector gives.
 fn arm_inject(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
+    let guest = GuestIrq {
+        interrupts_on: (ld64(base, VMCB_RFLAGS) & RFLAGS_IF) != 0,
+        shadowed: (ld32(base, VMCB_SHADOW) & SVM_SHADOW_ACTIVE) != 0,
+    }
     st32(base, VMCB_SHADOW, 0)
     st32(base, VMCB_CLEAN, 0)
-    st32(base, VMCB_EVENT, 0)
-    if g_vcpu[vi].raise_ud
-        st32(base, VMCB_EVENT, ud_event())
-        g_vcpu[vi].raise_ud = false
-    else
-        let vector: u32 = take_vector(vi)
-        if vector != 0
-            st32(base, VMCB_EVENT, vector | SVM_EVENT_VALID)
+    st64(base, VMCB_EVENT, 0)
+    let cut_short: Option<u64> = redelivery(ld64(base, VMCB_EXITINTINFO))
+    match cut_short
+        Some(event) => st64(base, VMCB_EVENT, event)
+        None =>
+            if g_vcpu[vi].raise_ud
+                st32(base, VMCB_EVENT, ud_event())
+                g_vcpu[vi].raise_ud = false
+            else
+                let vector: u32 = take_vector(vi, guest)
+                if vector != 0
+                    st32(base, VMCB_EVENT, vector | SVM_EVENT_VALID)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm >= 0
         st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
 
 # The vector to inject at `vi`'s next entry, 0 for none: its owner's
-# vcpu_inject or its timer first, then a sibling's VmIpi.
-fn take_vector(vi: i64) -> u32
+# vcpu_inject or its timer first, then a sibling's VmIpi. An armed timer
+# whose deadline has passed fires at any entry the guest can take it, not
+# only after a halt: a guest that never halts is still interrupted.
+fn take_vector(vi: i64, guest: GuestIrq) -> u32
     if g_vcpu[vi].inject
         g_vcpu[vi].inject = false
         return g_vcpu[vi].inject_vector
+    if timer_fires(g_vcpu[vi].timer_armed, g_vcpu[vi].timer_deadline, rdtsc(), guest)
+        g_vcpu[vi].timer_armed = false
+        return g_vcpu[vi].timer_vector
     atomic_xchg(@g_vcpu[vi].ipi_vector, 0) as u32
 
 # Spin to the vCPU's timer deadline, taking the host's interrupts as they
@@ -1371,13 +1399,15 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
                 return ExitStep.Leave(RunnerEvent.Sleep)
         return ExitStep.Guest
     if code == SVM_EXIT_HLT
-        return halt_step(vi)
+        return halt_step(vi, (ld64(base, VMCB_RFLAGS) & RFLAGS_IF) != 0)
     ExitStep.End(end_vm(vm, code, base))
 
-# A halt: the run is over unless the vCPU's timer is armed, which is
-# waited out here.
-fn halt_step(vi: i64) -> ExitStep
-    if not g_vcpu[vi].timer_armed
+# A halt: the run is over unless the vCPU's timer is armed and the guest's
+# IF (`interrupts_on`) lets it in, when it is waited out here. A halt with
+# IF clear can only be ended by its owner: the run returns, and an armed
+# timer stays armed for a later entry.
+fn halt_step(vi: i64, interrupts_on: bool) -> ExitStep
+    if not g_vcpu[vi].timer_armed or not interrupts_on
         return ExitStep.Halted
     if not wait_timer(vi)
         return ExitStep.Leave(RunnerEvent.Preempt)
@@ -1473,12 +1503,15 @@ fn vmx_run_loop(vi: i64) -> i64
     # Only the guest's own exits count toward the cap (ExitStep.Guest).
     var exits: i64 = 0
     while exits < EXIT_CAP
-        if g_vcpu[vi].raise_ud
+        let redelivered: bool = g_vcpu[vi].launched and vmx_redeliver()
+        if redelivered
+            pass
+        else if g_vcpu[vi].raise_ud
             g_vcpu[vi].raise_ud = false
             if not vmx_set_event(ud_event())
                 return vmx_end(vm, 0, false)
         else
-            if not vmx_set_intr(take_vector(vi))
+            if not vmx_set_intr(take_vector(vi, vmx_guest_irq()))
                 return vmx_end(vm, 0, false)
         let simd: SimdArea = guest_simd(vi)
         simd.restore()
@@ -1520,7 +1553,7 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
     if basic == VMX_EXIT_HLT
         if not vmx_skip(step.length)
             return ExitStep.End(vmx_end(vm, step.reason, false))
-        return halt_step(vi)
+        return halt_step(vi, vmx_guest_irq().interrupts_on)
     ExitStep.End(vmx_end(vm, step.reason, basic == VMX_EXIT_EPT))
 
 # Run until the guest halts with no timer armed. 0 on that halt. Fault

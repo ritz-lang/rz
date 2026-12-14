@@ -6,8 +6,9 @@ import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.linux { DT_DIR, DT_REG, LinkError }
 import lib.synth {
-    DT_CHR, DT_LNK, MapRow, Node, NodeClass, SynthHit, TaskView,
-    fd_dirents, proc_self_fd, readlink_bytes, synth_dirents, synth_lookup, synth_text,
+    DT_CHR, DT_LNK, MapRow, Node, NodeClass, PidPath, ProcState, SynthHit, TaskView,
+    fd_dirents, proc_pid_path, proc_self_fd,
+    readlink_bytes, synth_dirents, synth_lookup, synth_text,
     write_maps, write_meminfo, write_stat, write_status, write_uptime,
 }
 
@@ -43,13 +44,17 @@ fn reclen_at(buf: [u8], at: i64) -> i64
     (buf[at + 16] as i64) | ((buf[at + 17] as i64) << 8)
 
 fn web() -> TaskView
-    TaskView { name: "nginx", pid: 7, ppid: 1, pgid: 7, sid: 1, uid: 101, gid: 101, threads: 1 }
+    TaskView {
+        name: "nginx", pid: 7, ppid: 1, pgid: 7, sid: 1, uid: 101, gid: 101, threads: 1,
+        blocked: 0x4002, state: ProcState.Running,
+    }
 
 [[test]]
 fn test_synth_lookup_names_each_tree() -> i32
     assert found("/proc") == Node.ProcRoot, "/proc"
     assert found("/proc/") == Node.ProcRoot, "a trailing slash"
     assert found("/proc/self") == Node.ProcSelf, "self"
+    assert found("/proc/self/statm") == Node.ProcStatm, "page counts"
     assert found("/proc/self/status") == Node.ProcStatus, "status"
     assert found("/proc/self/fd") == Node.ProcFd, "the fd directory"
     assert found("/proc/self/maps") == Node.ProcMaps, "maps"
@@ -189,7 +194,18 @@ fn test_synth_overcommit_reads_heuristic_mode() -> i32
             assert text.eq("0\n"), "heuristic overcommit"
         None =>
             assert false, "overcommit_memory is fixed"
-    assert is_missing("/proc/sys/kernel/pid_max"), "the rest of /proc/sys is absent"
+    assert is_missing("/proc/sys/kernel/unknown"), "unknown sysctl"
+    0
+
+[[test]]
+fn test_pid_max_reports_the_allocator_limit() -> i32
+    let node: Node = found("/proc/sys/kernel/pid_max")
+    assert node.class() == NodeClass.File
+    match synth_text(node)
+        Some(text) =>
+            assert text.eq("4194304\n")
+        None =>
+            assert false, "missing pid limit"
     0
 
 [[test]]
@@ -202,6 +218,7 @@ fn test_write_status_reports_the_task() -> i32
     assert text.find("\nPid:\t7\n") < text.len, "the pid"
     assert text.find("\nPPid:\t1\n") < text.len, "the parent"
     assert text.find("\nUid:\t101\t101\t101\t101\n") < text.len, "the uid"
+    assert text.find("\nSigBlk:\t0000000000004002\n") < text.len, "blocked signals"
     assert text.find("\nThreads:\t1\n") < text.len, "the thread count"
     assert out.done().is_some(), "it fits"
     0
@@ -248,18 +265,18 @@ fn test_write_maps_one_line_per_row() -> i32
 [[test]]
 fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
     var out: [64]u8 = [0; 64]
-    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @out)
+    match readlink_bytes("/proc/self/exe", 7, "/usr/bin/python3.14", @out)
         Ok(n) =>
             assert bytes_text(@out, n).eq("/usr/bin/python3.14"), "the launched path"
         Err(_) =>
             assert false, "exe is a link"
     var tiny: [4]u8 = [0; 4]
-    match readlink_bytes("/proc/self/exe", "/usr/bin/python3.14", @tiny)
+    match readlink_bytes("/proc/self/exe", 7, "/usr/bin/python3.14", @tiny)
         Ok(n) =>
             assert bytes_text(@tiny, n).eq("/usr"), "a short buffer truncates"
         Err(_) =>
             assert false, "truncation still returns"
-    match readlink_bytes("/dev/stdout", "/bin/busybox", @out)
+    match readlink_bytes("/dev/stdout", 7, "/bin/busybox", @out)
         Ok(n) =>
             assert bytes_text(@out, n).eq("/proc/self/fd/1"), "stdout is fd 1"
         Err(_) =>
@@ -268,7 +285,7 @@ fn test_readlink_of_proc_exe_is_the_launched_path() -> i32
 
 [[test_helper]]
 fn link_fails(path: StrView, exe: StrView, out: [u8]) -> LinkError
-    match readlink_bytes(path, exe, out)
+    match readlink_bytes(path, 7, exe, out)
         Err(fail) => fail
         Ok(_) =>
             assert false, "no link here"
@@ -285,7 +302,7 @@ fn test_readlink_refusals_name_why() -> i32
         NotLink => pass
         Missing | Empty | Host =>
             assert false, "status is not a link"
-    match link_fails("/proc/self", "/bin/busybox", @out)
+    match link_fails("/proc", "/bin/busybox", @out)
         NotLink => pass
         Missing | Empty | Host =>
             assert false, "a directory is not a link"
@@ -323,3 +340,65 @@ fn test_proc_self_fd_reads_the_number() -> i32
     assert proc_self_fd("/etc/apk/world").is_none(), "a file path"
     0
 
+
+[[test]]
+fn test_posix_shared_memory_names_use_guest_storage() -> i32
+    assert is_host("/dev/shm")
+    assert is_host("/dev/shm/sem.example")
+    assert is_missing("/dev/shm-other")
+    assert is_missing("/dev/sda")
+    0
+
+[[test]]
+fn test_self_link_names_the_process() -> i32
+    var out: [2]u8
+    assert readlink_bytes("/proc/self", 123, "/bin/sh", @out).unwrap() == 2
+    assert out[0] == '1' and out[1] == '2'
+    0
+
+[[test]]
+fn test_write_stat_and_status_give_the_state() -> i32
+    var task: TaskView = web()
+    task.state = ProcState.Sleeping
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_stat(@&out, @task)
+    assert out.view().starts_with("7 (nginx) S 1 "), "sleeping"
+    var sbuf: [512]u8 = [0; 512]
+    var status: Fill = fill_into(@sbuf)
+    task.state = ProcState.Stopped
+    write_status(@&status, @task)
+    assert status.view().find("\nState:\tT (stopped)\n") < status.view().len, "stopped"
+    0
+
+# The pid and node of a /proc/<pid> path. Fails the test when it is not one.
+[[test_helper]]
+fn pid_path(path: StrView) -> PidPath
+    match proc_pid_path(path)
+        Some(p) => p
+        None =>
+            assert false, "a /proc/<pid> path"
+            PidPath { pid: 0, hit: SynthHit.Missing }
+
+[[test]]
+fn test_proc_pid_path_names_the_pid_and_its_node() -> i32
+    let stat: PidPath = pid_path("/proc/25/stat")
+    assert stat.pid == 25, "the pid"
+    match stat.hit
+        Found(node) =>
+            assert node == Node.ProcStat, "its stat"
+        NotSynth | Missing =>
+            assert false, "stat is there"
+    match pid_path("/proc/25").hit
+        Found(node) =>
+            assert node == Node.ProcSelf, "the directory"
+        NotSynth | Missing =>
+            assert false, "the directory is there"
+    match pid_path("/proc/25/maps").hit
+        Missing => pass
+        NotSynth | Found =>
+            assert false, "another process's maps are not given"
+    assert proc_pid_path("/proc/self/stat").is_none(), "self is not a pid"
+    assert proc_pid_path("/proc/25x/stat").is_none(), "nor is 25x"
+    assert proc_pid_path("/proc/").is_none(), "nor nothing"
+    0

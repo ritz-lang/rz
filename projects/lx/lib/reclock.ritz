@@ -1,0 +1,145 @@
+# reclock: POSIX record locks (fcntl F_GETLK, F_SETLK, F_SETLKW).
+#
+# A lock covers bytes [start, end) of one file and belongs to a process.
+# Read locks share; a write lock excludes every other process's lock on its
+# bytes. A process's own locks never conflict with each other: a new lock
+# replaces its old ones on the same bytes, and adjacent locks of one kind
+# merge. Closing any descriptor of the file, or exiting, drops them all.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The most locks held at once, by every process together.
+pub const RECLOCK_CAP: i64 = 64
+# The end of a lock that runs to the end of the file, however it grows.
+pub const TO_END: u64 = 0xFFFFFFFFFFFFFFFF
+const I64_LIMIT: u64 = 0x7FFFFFFFFFFFFFFF
+
+pub enum LockKind
+    Read
+    Write
+
+# Why a lock change is refused.
+pub enum RecError
+    Again                       # EAGAIN: another process holds the bytes
+    NoLocks                     # ENOLCK: the table is full
+
+pub struct RecordLock
+    file: u64                   # the file's inode number
+    owner: i64                  # the process (thread group) holding it
+    start: u64
+    end: u64                    # exclusive; TO_END for the whole rest
+    kind: LockKind
+
+# struct flock's range from `base` (0, the file offset, or its size, as
+# l_whence says): l_start bytes on, for l_len bytes, or to the end when 0,
+# or backwards when negative. None for a range before the file's start or
+# past the largest offset (EINVAL, EOVERFLOW).
+pub fn lock_range(base: u64, start: i64, len: i64) -> Option<(u64, u64)>
+    if base > I64_LIMIT
+        return None
+    let first: i64 = base as i64 + start
+    if first < 0
+        return None
+    if len == 0
+        return Some((first as u64, TO_END))
+    if len > 0
+        if len > (I64_LIMIT as i64) - first
+            return None
+        return Some((first as u64, (first + len) as u64))
+    if first + len < 0
+        return None
+    Some(((first + len) as u64, first as u64))
+
+pub struct RecordLocks
+    rows: [RECLOCK_CAP]RecordLock
+    count: i64
+
+fn overlaps(row: @RecordLock, start: u64, end: u64) -> bool
+    row.start < end and start < row.end
+
+impl RecordLocks
+    pub fn empty() -> RecordLocks
+        let none: RecordLock = RecordLock { file: 0, owner: 0, start: 0, end: 0, kind: LockKind.Read }
+        RecordLocks { rows: [none; RECLOCK_CAP], count: 0 }
+
+    # The first lock of another process that keeps `owner` from taking a
+    # `kind` lock on [start, end) of `file`, or None when it may.
+    pub fn conflict(
+        self: @RecordLocks, file: u64, owner: i64, start: u64, end: u64, kind: LockKind,
+    ) -> Option<RecordLock>
+        for i in 0..self.count
+            let row: RecordLock = self.rows[i]
+            if row.file == file and row.owner != owner and overlaps(@row, start, end)
+                if kind == LockKind.Write or row.kind == LockKind.Write
+                    return Some(row)
+        None
+
+    # F_SETLK with F_RDLCK or F_WRLCK.
+    pub fn lock(
+        self: @&RecordLocks, file: u64, owner: i64, start: u64, end: u64, kind: LockKind,
+    ) -> Result<(), RecError>
+        match self.conflict(file, owner, start, end, kind)
+            Some(_) => Err(RecError.Again)
+            None => self.replace(file, owner, start, end, Some(kind))
+
+    # F_SETLK with F_UNLCK: Err(NoLocks) only when a split needs a row the
+    # table has not got.
+    pub fn unlock(
+        self: @&RecordLocks, file: u64, owner: i64, start: u64, end: u64,
+    ) -> Result<(), RecError>
+        self.replace(file, owner, start, end, None)
+
+    # Drop `owner`'s locks on `file`: it closed a descriptor of it.
+    pub fn drop_file(self: @&RecordLocks, file: u64, owner: i64)
+        let _all: Result<(), RecError> = self.replace(file, owner, 0, TO_END, None)
+
+    # Drop every lock `owner` holds: it exited.
+    pub fn drop_owner(self: @&RecordLocks, owner: i64)
+        var kept: i64 = 0
+        for i in 0..self.count
+            if self.rows[i].owner != owner
+                self.rows[kept] = self.rows[i]
+                kept += 1
+        self.count = kept
+
+    # Make `owner`'s locks on [start, end) of `file` exactly `kind`, or none.
+    fn replace(
+        self: @&RecordLocks, file: u64, owner: i64, start: u64, end: u64, kind: Option<LockKind>,
+    ) -> Result<(), RecError>
+        var next: RecordLocks = RecordLocks.empty()
+        var lo: u64 = start
+        var hi: u64 = end
+        for i in 0..self.count
+            let row: RecordLock = self.rows[i]
+            let same_kind: bool = match kind
+                Some(k) => row.kind == k
+                None => false
+            if row.file != file or row.owner != owner
+                next.push(row)?
+            else if same_kind and row.start <= hi and lo <= row.end
+                lo = if row.start < lo then row.start else lo
+                hi = if row.end > hi then row.end else hi
+            else if not overlaps(@row, start, end)
+                next.push(row)?
+            else
+                if row.start < start
+                    var below: RecordLock = row
+                    below.end = start
+                    next.push(below)?
+                if row.end > end
+                    var above: RecordLock = row
+                    above.start = end
+                    next.push(above)?
+        match kind
+            Some(k) => next.push(RecordLock { file: file, owner: owner, start: lo, end: hi, kind: k })?
+            None => pass
+        *self = next
+        Ok(())
+
+    fn push(self: @&RecordLocks, row: RecordLock) -> Result<(), RecError>
+        if self.count >= RECLOCK_CAP
+            return Err(RecError.NoLocks)
+        self.rows[self.count] = row
+        self.count += 1
+        Ok(())

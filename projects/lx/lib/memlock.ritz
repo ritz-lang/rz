@@ -1,0 +1,133 @@
+# memlock: a process's locked memory, and mlock's rules.
+#
+# Every guest page is resident, so locking changes no mapping: the set only
+# counts what is locked against RLIMIT_MEMLOCK. Root locks without limit;
+# anyone else needs a limit above zero, and stays within it.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The most separate locked ranges a process keeps.
+pub const LOCK_SPANS: i64 = 32
+const MCL_CURRENT: u64 = 1
+const MCL_FUTURE: u64 = 2
+const MCL_ONFAULT: u64 = 4
+
+# Why a lock is refused.
+pub enum LockError
+    NotPermitted                # EPERM: not root, and RLIMIT_MEMLOCK is 0
+    NoMemory                    # ENOMEM: past the limit, or out of spans
+
+# What one mlockall asks for.
+pub struct LockAll
+    current: bool               # lock what is mapped now
+    future: bool                # and lock what is mapped later
+
+# mlockall's flags, or None for EINVAL: at least one of MCL_CURRENT and
+# MCL_FUTURE, optionally with MCL_ONFAULT, and no other bit.
+pub fn lock_all_from(flags: u64) -> Option<LockAll>
+    if (flags & (MCL_CURRENT | MCL_FUTURE)) == 0
+        return None
+    if (flags & (MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) != flags
+        return None
+    Some(LockAll { current: (flags & MCL_CURRENT) != 0, future: (flags & MCL_FUTURE) != 0 })
+
+# The locked ranges, sorted, disjoint and not touching, each [start, end).
+pub struct LockSet
+    starts: [LOCK_SPANS]u64
+    ends: [LOCK_SPANS]u64
+    count: i64
+    future: bool                # mlockall(MCL_FUTURE): new mappings are locked
+
+impl LockSet
+    pub fn empty() -> LockSet
+        LockSet { starts: [0; LOCK_SPANS], ends: [0; LOCK_SPANS], count: 0, future: false }
+
+    # How many bytes are locked.
+    pub fn bytes(self: @LockSet) -> u64
+        var total: u64 = 0
+        for i in 0..self.count
+            total += self.ends[i] - self.starts[i]
+        total
+
+    # Whether any byte of [start, end) is locked.
+    pub fn holds_locked(self: @LockSet, start: u64, end: u64) -> bool
+        self.overlap(start, end) > 0
+
+    fn overlap(self: @LockSet, start: u64, end: u64) -> u64
+        var total: u64 = 0
+        for i in 0..self.count
+            let lo: u64 = if self.starts[i] > start then self.starts[i] else start
+            let hi: u64 = if self.ends[i] < end then self.ends[i] else end
+            if hi > lo
+                total += hi - lo
+        total
+
+    # Whether `more` bytes may be locked on top of what is: Ok for root,
+    # NotPermitted with no limit, NoMemory past it.
+    pub fn may_add(self: @LockSet, more: u64, limit: u64, privileged: bool) -> Result<(), LockError>
+        if privileged
+            return Ok(())
+        if limit == 0
+            return Err(LockError.NotPermitted)
+        let held: u64 = self.bytes()
+        if held > limit or more > limit - held
+            return Err(LockError.NoMemory)
+        Ok(())
+
+    # Lock [start, end), page-aligned, under `limit`. Pages already locked
+    # cost nothing again.
+    pub fn lock(
+        self: @&LockSet, start: u64, end: u64, limit: u64, privileged: bool,
+    ) -> Result<(), LockError>
+        if end <= start
+            return Ok(())
+        self.may_add((end - start) - self.overlap(start, end), limit, privileged)?
+        var lo: u64 = start
+        var hi: u64 = end
+        var next: LockSet = LockSet.empty()
+        next.future = self.future
+        var placed: bool = false
+        for i in 0..self.count
+            let s: u64 = self.starts[i]
+            let e: u64 = self.ends[i]
+            if e < lo
+                next.push(s, e)?
+            else if s > hi
+                if not placed
+                    next.push(lo, hi)?
+                    placed = true
+                next.push(s, e)?
+            else
+                lo = if s < lo then s else lo
+                hi = if e > hi then e else hi
+        if not placed
+            next.push(lo, hi)?
+        *self = next
+        Ok(())
+
+    # Unlock [start, end). NoMemory when splitting a range needs a span the
+    # set has not got.
+    pub fn unlock(self: @&LockSet, start: u64, end: u64) -> Result<(), LockError>
+        var next: LockSet = LockSet.empty()
+        next.future = self.future
+        for i in 0..self.count
+            let s: u64 = self.starts[i]
+            let e: u64 = self.ends[i]
+            if e <= start or s >= end
+                next.push(s, e)?
+            else
+                if s < start
+                    next.push(s, start)?
+                if e > end
+                    next.push(end, e)?
+        *self = next
+        Ok(())
+
+    fn push(self: @&LockSet, start: u64, end: u64) -> Result<(), LockError>
+        if self.count >= LOCK_SPANS
+            return Err(LockError.NoMemory)
+        self.starts[self.count] = start
+        self.ends[self.count] = end
+        self.count += 1
+        Ok(())

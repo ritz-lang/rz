@@ -1,7 +1,14 @@
 /* Static musl pthread: mutex, cond, join, a futex ping-pong, and a blocked read. */
 #include <pthread.h>
+#include <sched.h>
+#include <errno.h>
 #include <stdint.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/time.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/syscall.h>
 
 #define FUTEX_WAIT 0
@@ -48,18 +55,28 @@ static int futex(int *addr, int op, int val) {
 }
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static int ready;
+enum { WORKERS = 4, ROUNDS = 1000 };
+static pthread_cond_t cv[WORKERS];
+static int steps;
+static unsigned placement[WORKERS];
 static int go;
 static int turn;
 static unsigned long long cycles;
 
 static void *sync_worker(void *arg) {
-    (void)arg;
-    pthread_mutex_lock(&mu);
-    ready = 1;
-    pthread_cond_signal(&cv);
-    pthread_mutex_unlock(&mu);
+    int id = (int)(intptr_t)arg;
+    unsigned cpu;
+    if (syscall(SYS_getcpu, &cpu, 0, 0) || cpu >= WORKERS) _exit(21);
+    placement[id] = 1u << cpu;
+    for (int i = 0; i < ROUNDS; i++) {
+        if (pthread_mutex_lock(&mu)) _exit(2);
+        while (steps % WORKERS != id) {
+            if (pthread_cond_wait(&cv[id], &mu)) _exit(3);
+        }
+        steps++;
+        if (pthread_cond_signal(&cv[steps % WORKERS])) _exit(4);
+        if (pthread_mutex_unlock(&mu)) _exit(5);
+    }
     return 0;
 }
 
@@ -85,6 +102,10 @@ static void *pong(void *arg) {
         futex(&turn, FUTEX_WAKE | FUTEX_PRIVATE, 1);
     }
     if (me == 0) {
+        /* The final reply completes the last measured round trip. */
+        while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != 0) {
+            futex(&turn, FUTEX_WAIT | FUTEX_PRIVATE, 1);
+        }
         cycles = rdtsc() - t0;
     }
     return 0;
@@ -100,35 +121,194 @@ static void start(pthread_t *th, void *(*fn)(void *), void *arg) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 65536);
-    pthread_create(th, &attr, fn, arg);
+    if (pthread_create(th, &attr, fn, arg)) _exit(6);
     pthread_attr_destroy(&attr);
 }
 
+static volatile sig_atomic_t received;
+static volatile int spin_until_set;
+
+/* Spins without a syscall: only the slice timer takes the vCPU back. */
+static void *spinner(void *arg) {
+    (void)arg;
+    while (!spin_until_set) {}
+    return 0;
+}
+
+/* A task that never makes a syscall is still preempted: a sleeping thread
+ * wakes beside it, and a timer signal reaches a busy child. */
+static int preemption(void) {
+    pthread_t th;
+    start(&th, spinner, 0);
+    struct timespec nap = { .tv_nsec = 20000000 };
+    if (nanosleep(&nap, 0)) return 55;
+    spin_until_set = 1;
+    if (pthread_join(th, 0)) return 56;
+    pid_t child = fork();
+    if (child < 0) return 57;
+    if (child == 0) {
+        struct itimerval t = { .it_value = { .tv_usec = 10000 } };
+        if (setitimer(ITIMER_REAL, &t, NULL)) _exit(58);
+        for (;;) {}
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGALRM) return 59;
+    wr("l4: preempted ok\n");
+    return 0;
+}
+
+static void handle_signal(int sig) {
+    received = sig;
+}
+
+static int check_handlers(void) {
+    struct sigaction act = { .sa_handler = handle_signal }, old;
+    if (sigaction(SIGUSR1, &act, NULL) || sigaction(SIGUSR1, NULL, &old)) return 24;
+    if (old.sa_handler != handle_signal) return 25;
+    if (raise(SIGUSR1) || received != SIGUSR1) return 26;
+    if (sigaction(SIGALRM, &act, NULL)) return 27;
+    struct itimerval t = { .it_value = { .tv_usec = 10000 } };
+    if (setitimer(ITIMER_REAL, &t, NULL)) return 28;
+    for (int i = 0; i < 100000 && received != SIGALRM; ++i) syscall(SYS_getpid);
+    if (received != SIGALRM) return 29;
+    wr("l4: signal return ok\n");
+    return 0;
+}
+
+static int queued_signals(void) {
+    int sig = SIGRTMIN;
+    sigset_t mask, saved, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    if (sigprocmask(SIG_BLOCK, &mask, &saved)) return 33;
+    for (int i = 1; i <= 2; ++i) {
+        siginfo_t notice = {0};
+        notice.si_signo = sig;
+        notice.si_code = SI_QUEUE;
+        notice.si_value.sival_int = i;
+        if (syscall(SYS_rt_sigqueueinfo, getpid(), sig, &notice)) return 34;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        if (sigpending(&pending) || !sigismember(&pending, sig)) return 35;
+        siginfo_t info;
+        struct timespec zero = {0};
+        if (sigtimedwait(&mask, &info, &zero) != sig ||
+            info.si_value.sival_int != i || info.si_code != SI_QUEUE ||
+            info.si_pid != getpid()) return 36;
+    }
+    if (sigpending(&pending) || sigismember(&pending, sig)) return 37;
+    if (syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig)) return 53;
+    siginfo_t sent = {0};
+    struct timespec zero = {0};
+    if (syscall(SYS_rt_sigtimedwait, &mask, &sent, &zero, 8) != sig ||
+        sent.si_code != SI_TKILL || sent.si_pid != getpid()) return 54;
+    return sigprocmask(SIG_SETMASK, &saved, NULL) ? 38 : 0;
+}
+
 int main(void) {
+    int ends[2];
+    char payload[4096] = { [4095] = 42 };
+    if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;
+    payload[4095] = 0;
+    if (read(ends[0], payload, sizeof payload) != sizeof payload || payload[4095] != 42) return 52;
+    close(ends[0]);
+    close(ends[1]);
+    int queued = queued_signals();
+    if (queued) return queued;
+    /* musl's sched_getparam wrapper can report ENOSYS without a syscall. */
+    struct sched_param param = { .sched_priority = -1 };
+    if (syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER ||
+        syscall(SYS_sched_getparam, 0, &param) || param.sched_priority) return 30;
+    if (syscall(SYS_sched_getparam, 0, NULL) != -1 || errno != EINVAL) return 31;
+    if (syscall(SYS_sched_getscheduler, -1) != -1 || errno != EINVAL) return 32;
+    pid_t child = fork();
+    if (child < 0) return 12;
+    if (child == 0) __builtin_trap();
+    int status;
+    if (waitpid(child, &status, 0) != child ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGILL) return 13;
+    wr("l4: child SIGILL ok\n");
+    child = fork();
+    if (child < 0) return 14;
+    if (child == 0) {
+        struct itimerval t = { .it_value = { .tv_usec = 10000 } };
+        if (alarm(60) || alarm(0) == 0 || setitimer(ITIMER_REAL, &t, NULL)) _exit(15);
+        for (;;) syscall(SYS_getpid);
+    }
+    if (waitpid(child, &status, 0) != child ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGALRM) return 16;
+    wr("l4: child SIGALRM ok\n");
+    for (int fault = 0; fault < 2; ++fault) {
+        child = fork();
+        if (child < 0) return 17;
+        if (child == 0) {
+            if (fault) __asm__ volatile ("hlt");
+            else __asm__ volatile ("xor %%eax, %%eax; mov (%%rax), %%eax" ::: "rax", "memory");
+            _exit(18);
+        }
+        if (waitpid(child, &status, 0) != child ||
+            !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) return 19;
+    }
+    wr("l4: child SIGSEGV ok\n");
+    volatile unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return 20;
+    *page = 42;
+    child = fork();
+    if (child < 0) return 21;
+    if (child == 0) {
+        if (munmap((void *)page, 1)) _exit(22);
+        _exit(*page);
+    }
+    if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGSEGV || *page != 42 || munmap((void *)page, 4096)) return 23;
+    wr("l4: munmap isolated\n");
+    int preempted = preemption();
+    if (preempted) return preempted;
+    int handler_status = check_handlers();
+    if (handler_status) return handler_status;
     pthread_t worker;
     pthread_t a;
     pthread_t b;
     char buf[4];
     int n;
 
-    start(&worker, sync_worker, 0);
-    pthread_mutex_lock(&mu);
-    while (!ready) {
-        pthread_cond_wait(&cv, &mu);
+    pthread_t threads[WORKERS];
+    for (int i = 0; i < WORKERS; i++) {
+        if (pthread_cond_init(&cv[i], 0)) return 7;
     }
-    pthread_mutex_unlock(&mu);
-    pthread_join(worker, 0);
+    for (int i = 0; i < WORKERS; i++) {
+        start(&threads[i], sync_worker, (void *)(intptr_t)i);
+    }
+    for (int i = 0; i < WORKERS; i++) {
+        if (pthread_join(threads[i], 0)) return 8;
+    }
+    if (steps != WORKERS * ROUNDS) return 9;
+    unsigned seen = 0;
+    for (int i = 0; i < WORKERS; i++) seen |= placement[i];
+    if (seen != (1u << WORKERS) - 1) return 22;
+    wr("l4: four vcpus ok\n");
+    wr("l4: stress ");
+    wr_u(steps);
+    wr(" ok\n");
     wr("l4: sync ok\n");
 
     start(&a, pong, (void *)(intptr_t)0);
     start(&b, pong, (void *)(intptr_t)1);
     __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
     futex(&go, FUTEX_WAKE | FUTEX_PRIVATE, 2);
-    pthread_join(a, 0);
-    pthread_join(b, 0);
+    if (pthread_join(a, 0) || pthread_join(b, 0)) return 10;
     wr("l4: futex 1000 ");
     wr_u(cycles);
     wr("\n");
+
+    /* Cross repeated VcpuRun budget boundaries without a guest halt. */
+    struct timespec ts;
+    for (int i = 0; i < 100001; i++) {
+        if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts)) return 12;
+    }
+    wr("l4: resumed ok\n");
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);
@@ -137,6 +317,6 @@ int main(void) {
         write(1, buf, (unsigned long)n);
     }
     wr("\n");
-    pthread_join(worker, 0);
+    if (pthread_join(worker, 0)) return 11;
     return 0;
 }

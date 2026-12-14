@@ -1,5 +1,5 @@
 # The guest pipe's poll readiness.
-import lib.pipebuf { PipeBuf, PIPE_READ, PIPE_WRITE, POLL_IN, POLL_OUT, POLL_ERR, POLL_HUP }
+import lib.pipebuf { PipeBuf, PIPE_CAP, MSG_CAP, Xfer, PIPE_READ, PIPE_WRITE, POLL_IN, POLL_OUT, POLL_ERR, POLL_HUP }
 
 [[test]]
 fn test_pipe_read_end_is_ready_with_bytes() -> i32
@@ -29,4 +29,123 @@ fn test_pipe_write_end_errors_without_readers() -> i32
     var buf: PipeBuf = PipeBuf.fresh()
     buf.add_reader(-1)
     assert buf.revents(PIPE_WRITE) == POLL_ERR, "no reader: error"
+    0
+
+[[test]]
+fn test_pipe_peek_across_wrap_leaves_the_source_in_place() -> i32
+    var buf: PipeBuf = PipeBuf.fresh()
+    buf.head = PIPE_CAP - 1
+    buf.len = 2
+    buf.data[PIPE_CAP - 1] = 'a'
+    buf.data[0] = 'b'
+    var bytes: [2]u8
+    match buf.peek(@bytes)
+        Moved(n) =>
+            assert n == 2
+        Block | End | Bad | TooLong =>
+            assert false, "two bytes available"
+    assert bytes[0] == 'a' and bytes[1] == 'b'
+    assert buf.head == PIPE_CAP - 1 and buf.len == 2
+    0
+
+[[test]]
+fn test_pipe_status_belongs_to_the_end() -> i32
+    var pipe: PipeBuf = PipeBuf.fresh()
+    pipe.set_nonblock(PIPE_READ, true)
+    pipe.add_reader(1)
+    assert pipe.nonblock(PIPE_READ)
+    assert not pipe.nonblock(PIPE_WRITE)
+    pipe.set_nonblock(PIPE_WRITE, true)
+    pipe.set_nonblock(PIPE_READ, false)
+    assert pipe.nonblock(PIPE_WRITE)
+    assert not pipe.nonblock(PIPE_READ)
+    0
+
+[[test_helper]]
+fn moved(x: Xfer) -> i64
+    match x
+        Moved(n) => n
+        Block | End | Bad | TooLong =>
+            assert false, "bytes moved"
+            -1
+
+[[test]]
+fn test_a_datagram_pipe_reads_one_message_at_a_time() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    let a: [3]u8 = [1, 2, 3]
+    let b: [2]u8 = [4, 5]
+    assert moved(buf.write_from(@a)) == 3, "first"
+    assert moved(buf.write_from(@b)) == 2, "second"
+    var out: [16]u8 = [0; 16]
+    assert moved(buf.read_into(@out)) == 3, "only the first message"
+    assert out[2] == 3, "its bytes"
+    assert moved(buf.read_into(@out)) == 2, "then the second"
+    assert out[0] == 4, "its bytes"
+    0
+
+[[test]]
+fn test_a_short_read_drops_the_rest_of_the_message() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    let a: [4]u8 = [1, 2, 3, 4]
+    let b: [1]u8 = [9]
+    let _a: i64 = moved(buf.write_from(@a))
+    let _b: i64 = moved(buf.write_from(@b))
+    var two: [2]u8 = [0; 2]
+    assert moved(buf.read_into(@two)) == 2, "truncated"
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.read_into(@out)) == 1, "the next message, not the rest"
+    assert out[0] == 9, "its byte"
+    0
+
+[[test]]
+fn test_a_datagram_goes_in_whole_or_waits() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    var half: [2048]u8 = [7; 2048]
+    assert moved(buf.write_from(@half)) == 2048, "first half"
+    assert moved(buf.write_from(@half)) == 2048, "second half"
+    let one: [1]u8 = [1]
+    match buf.write_from(@one)
+        Block => pass
+        Moved(_) =>
+            assert false, "the write must wait"
+        End | Bad | TooLong =>
+            assert false, "a full queue makes the writer wait"
+    assert buf.revents(PIPE_WRITE) == 0, "and poll agrees"
+    0
+
+[[test]]
+fn test_a_datagram_larger_than_the_queue_is_refused() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    var big: [4097]u8 = [0; 4097]
+    match buf.write_from(@big)
+        TooLong => pass
+        Moved(_) =>
+            assert false, "EMSGSIZE, not a partial write"
+        Block | End | Bad =>
+            assert false, "EMSGSIZE"
+    0
+
+[[test]]
+fn test_an_empty_datagram_is_a_message() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    let none: [0]u8 = []
+    assert moved(buf.write_from(@none)) == 0, "sent"
+    assert buf.revents(PIPE_READ) == POLL_IN, "readable"
+    var out: [4]u8 = [0; 4]
+    assert moved(buf.read_into(@out)) == 0, "read as zero bytes"
+    assert buf.revents(PIPE_READ) == 0, "and gone"
+    0
+
+[[test]]
+fn test_the_message_count_bounds_the_queue() -> i32
+    var buf: PipeBuf = PipeBuf.datagrams()
+    let one: [1]u8 = [1]
+    for _ in 0..MSG_CAP
+        let _n: i64 = moved(buf.write_from(@one))
+    match buf.write_from(@one)
+        Block => pass
+        Moved(_) =>
+            assert false, "the write must wait"
+        End | Bad | TooLong =>
+            assert false, "no message slot left"
     0

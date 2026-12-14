@@ -1,0 +1,110 @@
+# Tests for lib.sockopt: what setsockopt keeps and getsockopt reads back.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import lib.sockopt {
+    OptError, OptValue, SockOpts, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE, SO_RCVTIMEO,
+    SO_REUSEADDR, SO_SNDTIMEO, TCP_NODELAY,
+}
+
+# The int option bytes for `n`, little-endian.
+fn int_bytes(n: i32) -> [4]u8
+    let v: u32 = n as u32
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, (v >> 24) as u8]
+
+# A struct timeval of `sec` and `usec`, little-endian.
+fn timeval_bytes(sec: u64, usec: u64) -> [16]u8
+    var out: [16]u8 = [0; 16]
+    for i in 0..8
+        out[i] = ((sec >> ((i as u64) * 8)) & 0xFF) as u8
+        out[8 + i] = ((usec >> ((i as u64) * 8)) & 0xFF) as u8
+    out
+
+[[test_helper]]
+fn set(opts: @&SockOpts, level: u64, name: u64, raw: [u8])
+    match opts.set(level, name, raw)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the option is taken"
+
+[[test_helper]]
+fn int_of(opts: @SockOpts, level: u64, name: u64) -> i64
+    match opts.get(level, name)
+        OptValue.Int(n) => n
+        OptValue.Time(_) =>
+            assert false, "an int option"
+            -1
+
+[[test_helper]]
+fn time_of(opts: @SockOpts, name: u64) -> u64
+    match opts.get(SOL_SOCKET, name)
+        OptValue.Time(ns) => ns
+        OptValue.Int(_) =>
+            assert false, "a timeout"
+            0
+
+[[test]]
+fn test_sock_opts_read_back_a_flag_as_zero_or_one() -> i32
+    var opts: SockOpts = SockOpts.none()
+    assert int_of(@opts, SOL_SOCKET, SO_KEEPALIVE) == 0, "off at first"
+    let on: [4]u8 = int_bytes(7)
+    set(@&opts, SOL_SOCKET, SO_KEEPALIVE, @on)
+    assert int_of(@opts, SOL_SOCKET, SO_KEEPALIVE) == 1, "any non-zero is on"
+    assert int_of(@opts, SOL_SOCKET, SO_REUSEADDR) == 0, "the others stay off"
+    let nodelay: [4]u8 = int_bytes(1)
+    set(@&opts, IPPROTO_TCP, TCP_NODELAY, @nodelay)
+    assert int_of(@opts, IPPROTO_TCP, TCP_NODELAY) == 1, "a TCP option"
+    let off: [4]u8 = int_bytes(0)
+    set(@&opts, SOL_SOCKET, SO_KEEPALIVE, @off)
+    assert int_of(@opts, SOL_SOCKET, SO_KEEPALIVE) == 0, "turned off again"
+    0
+
+[[test]]
+fn test_sock_opts_keep_each_timeout() -> i32
+    var opts: SockOpts = SockOpts.none()
+    assert time_of(@opts, SO_RCVTIMEO) == 0, "no timeout at first"
+    let three: [16]u8 = timeval_bytes(3, 0)
+    set(@&opts, SOL_SOCKET, SO_RCVTIMEO, @three)
+    let half: [16]u8 = timeval_bytes(0, 500000)
+    set(@&opts, SOL_SOCKET, SO_SNDTIMEO, @half)
+    assert time_of(@opts, SO_RCVTIMEO) == 3000000000, "3 s"
+    assert time_of(@opts, SO_SNDTIMEO) == 500000000, "0.5 s"
+    match opts.recv_timeout()
+        Some(ns) =>
+            assert ns == 3000000000, "the receive limit"
+        None =>
+            assert false, "a receive limit is set"
+    0
+
+[[test]]
+fn test_sock_opts_refuse_a_short_value_and_a_bad_timeval() -> i32
+    var opts: SockOpts = SockOpts.none()
+    let two: [2]u8 = [1, 0]
+    match opts.set(SOL_SOCKET, SO_KEEPALIVE, @two)
+        Ok(_) =>
+            assert false, "two bytes are not an int"
+        Err(e) =>
+            assert e == OptError.Short, "EINVAL"
+    let flag: [4]u8 = int_bytes(1)
+    match opts.set(SOL_SOCKET, SO_RCVTIMEO, @flag)
+        Ok(_) =>
+            assert false, "four bytes are not a timeval"
+        Err(e) =>
+            assert e == OptError.Short, "EINVAL"
+    let over: [16]u8 = timeval_bytes(1, 1000000)
+    match opts.set(SOL_SOCKET, SO_RCVTIMEO, @over)
+        Ok(_) =>
+            assert false, "a million microseconds"
+        Err(e) =>
+            assert e == OptError.Range, "EDOM"
+    assert opts.recv_timeout().is_none(), "nothing was kept"
+    assert OptError.Short.errno() == -22, "EINVAL"
+    assert OptError.Range.errno() == -33, "EDOM"
+    0
+
+[[test]]
+fn test_sock_opts_take_an_option_they_do_not_keep_and_read_it_as_zero() -> i32
+    var opts: SockOpts = SockOpts.none()
+    let one: [4]u8 = int_bytes(1)
+    set(@&opts, SOL_SOCKET, 13, @one)
+    assert int_of(@opts, SOL_SOCKET, 13) == 0, "SO_LINGER is not kept"
+    0

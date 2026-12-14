@@ -1,0 +1,179 @@
+# POSIX per-process timers: their sigevents, ids and overrun counts.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.fdobj { TimerArm, TimerSetting }
+import lib.ptimer {
+    Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, DELAYTIMER_MAX, PTIMER_CAP,
+    SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID,
+}
+
+const MONOTONIC: i64 = 1
+const SIGALRM: i64 = 14
+const SIGUSR1: i64 = 10
+
+# A struct sigevent: value at 0, signo at 8, notify at 12, thread id at 16.
+fn sigevent(value: u64, signo: i64, notify: i64, tid: i64) -> [64]u8
+    var raw: [64]u8 = [0; 64]
+    for i in 0..8
+        raw[i] = ((value >> ((i * 8) as u64)) & 0xFF) as u8
+    for i in 0..4
+        raw[8 + i] = (((signo as u64) >> ((i * 8) as u64)) & 0xFF) as u8
+        raw[12 + i] = (((notify as u64) >> ((i * 8) as u64)) & 0xFF) as u8
+        raw[16 + i] = (((tid as u64) >> ((i * 8) as u64)) & 0xFF) as u8
+    raw
+
+[[test_helper]]
+fn parsed(raw: [u8]) -> TimerEvent
+    match parse_sigevent(raw)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "a valid sigevent"
+            TimerEvent.default_for(0)
+
+[[test_helper]]
+fn created(table: @&TimerTable, owner: i64) -> i64
+    match table.create(owner, MONOTONIC, None)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a free timer slot"
+            -1
+
+[[test_helper]]
+fn slot_of(table: @TimerTable, owner: i64, id: i64) -> i64
+    match table.find(owner, id)
+        Some(slot) => slot
+        None =>
+            assert false, "the timer exists"
+            -1
+
+[[test]]
+fn test_no_sigevent_means_sigalrm_carrying_the_timer_id() -> i32
+    let e: TimerEvent = TimerEvent.default_for(3)
+    assert e.notify == Notify.Signal, "a process signal"
+    assert e.signo == SIGALRM, "SIGALRM"
+    assert e.value == 3, "the value is the timer id"
+    0
+
+[[test]]
+fn test_a_signal_sigevent_keeps_its_signal_and_value() -> i32
+    let raw: [64]u8 = sigevent(0xABCD, SIGUSR1, SIGEV_SIGNAL, 0)
+    let e: TimerEvent = parsed(@raw)
+    assert e.notify == Notify.Signal and e.signo == SIGUSR1, "SIGUSR1"
+    assert e.value == 0xABCD, "sigev_value"
+    0
+
+[[test]]
+fn test_a_thread_id_sigevent_names_its_thread() -> i32
+    let raw: [64]u8 = sigevent(0, SIGUSR1, SIGEV_THREAD_ID, 42)
+    let e: TimerEvent = parsed(@raw)
+    assert e.notify == Notify.Thread and e.tid == 42, "thread 42"
+    0
+
+[[test]]
+fn test_sigev_none_needs_no_signal() -> i32
+    let raw: [64]u8 = sigevent(0, 0, SIGEV_NONE, 0)
+    assert parsed(@raw).notify == Notify.Nothing, "SIGEV_NONE"
+    0
+
+[[test]]
+fn test_bad_sigevents_are_refused() -> i32
+    let no_signal: [64]u8 = sigevent(0, 0, SIGEV_SIGNAL, 0)
+    let too_big: [64]u8 = sigevent(0, 65, SIGEV_SIGNAL, 0)
+    let thread: [64]u8 = sigevent(0, SIGUSR1, SIGEV_THREAD, 0)
+    let unknown: [64]u8 = sigevent(0, SIGUSR1, 7, 0)
+    let short: [8]u8 = [0; 8]
+    assert parse_sigevent(@no_signal).is_err(), "signal 0"
+    assert parse_sigevent(@too_big).is_err(), "signal 65"
+    assert parse_sigevent(@thread).is_err(), "SIGEV_THREAD is libc's, not the kernel's"
+    assert parse_sigevent(@unknown).is_err(), "an unknown notify"
+    assert parse_sigevent(@short).is_err(), "a short struct"
+    0
+
+[[test]]
+fn test_ids_are_per_process_and_reused_after_delete() -> i32
+    var table: TimerTable = TimerTable.new()
+    assert created(@&table, 7) == 0, "the first id"
+    assert created(@&table, 7) == 1, "the next"
+    assert created(@&table, 8) == 0, "another process counts from 0"
+    assert table.delete(7, 0), "deleted"
+    assert not table.delete(7, 0), "only once"
+    assert table.find(7, 0).is_none(), "gone"
+    assert created(@&table, 7) == 0, "the lowest free id again"
+    0
+
+[[test]]
+fn test_a_process_sees_only_its_own_timers() -> i32
+    var table: TimerTable = TimerTable.new()
+    let _: i64 = created(@&table, 7)
+    assert table.find(8, 0).is_none(), "not another process's"
+    assert not table.delete(8, 0), "nor may it delete one"
+    0
+
+[[test]]
+fn test_dropping_an_owner_frees_all_its_timers() -> i32
+    var table: TimerTable = TimerTable.new()
+    let _a: i64 = created(@&table, 7)
+    let _b: i64 = created(@&table, 7)
+    let _c: i64 = created(@&table, 8)
+    table.drop_owner(7)
+    assert table.find(7, 0).is_none() and table.find(7, 1).is_none(), "both gone"
+    assert table.find(8, 0).is_some(), "the other process keeps its timer"
+    0
+
+[[test]]
+fn test_a_full_table_refuses_with_again() -> i32
+    var table: TimerTable = TimerTable.new()
+    for _ in 0..PTIMER_CAP
+        let _: i64 = created(@&table, 7)
+    match table.create(7, MONOTONIC, None)
+        Ok(_) =>
+            assert false, "no slot left"
+        Err(e) =>
+            assert e == TimerError.Full, "EAGAIN"
+    0
+
+[[test]]
+fn test_expirations_while_the_signal_waits_are_overruns() -> i32
+    var table: TimerTable = TimerTable.new()
+    let id: i64 = created(@&table, 7)
+    let slot: i64 = slot_of(@table, 7, id)
+    assert table.expired(slot, 1), "the first expiration queues a signal"
+    assert not table.expired(slot, 2), "two more while it waits do not"
+    assert not table.expired(slot, 1), "nor a third"
+    assert table.delivered(slot) == 3, "three overruns at delivery"
+    assert table.overrun(slot) == 3, "timer_getoverrun reports them"
+    assert table.expired(slot, 1), "a new signal after delivery"
+    assert table.delivered(slot) == 0, "no overrun"
+    0
+
+[[test]]
+fn test_several_periods_at_once_count_all_but_one() -> i32
+    var table: TimerTable = TimerTable.new()
+    let id: i64 = created(@&table, 7)
+    let slot: i64 = slot_of(@table, 7, id)
+    assert table.expired(slot, 5), "queued"
+    assert table.delivered(slot) == 4, "the other four are overruns"
+    0
+
+[[test]]
+fn test_the_overrun_count_stops_at_delaytimer_max() -> i32
+    var table: TimerTable = TimerTable.new()
+    let id: i64 = created(@&table, 7)
+    let slot: i64 = slot_of(@table, 7, id)
+    assert table.expired(slot, 1), "queued"
+    assert not table.expired(slot, 0xFFFFFFFFFF), "a huge count"
+    assert table.delivered(slot) == DELAYTIMER_MAX, "saturates"
+    0
+
+[[test]]
+fn test_a_timer_arms_on_its_clock() -> i32
+    var table: TimerTable = TimerTable.new()
+    let id: i64 = created(@&table, 7)
+    let slot: i64 = slot_of(@table, 7, id)
+    let setting: TimerSetting = TimerSetting { value_ns: 100, interval_ns: 50 }
+    let _old: TimerSetting = table.slots[slot].timer.arm(1000, setting, TimerArm.Relative)
+    assert table.slots[slot].timer.expire(1150) == 2, "due at 1100 and 1150"
+    assert table.slots[slot].timer.clock == MONOTONIC, "the clock it was made on"
+    0

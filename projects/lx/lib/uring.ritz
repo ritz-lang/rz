@@ -1,0 +1,108 @@
+# Linux io_uring's three shared mappings. The supervisor owns the
+# capacity and derives each index from it, never from a user-written mask.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const CQ_OFFSET: u64 = 0x8000000
+pub const ENTRIES_OFFSET: u64 = 0x10000000
+pub const RING_HEADER: u64 = 64
+pub const SQE_BYTES: u64 = 64
+pub const CQE_BYTES: u64 = 16
+
+pub fn ring_entries(request: u64) -> Option<u64>
+    if request == 0 or request > 4096
+        return None
+    var size: u64 = 1
+    while size < request
+        size *= 2
+    Some(size)
+
+pub struct IoRing
+    capacity: u64
+    submission: u64
+    completion: u64
+    entries: u64
+
+impl IoRing
+    pub fn new(count: u64) -> IoRing
+        IoRing { capacity: count, submission: 0, completion: 0, entries: 0 }
+
+    pub fn distance(self: @IoRing, head: u32, tail: u32) -> Option<u64>
+        let used: u64 = (tail -% head) as u64
+        if used > self.capacity
+            return None
+        Some(used)
+
+    pub fn index(self: @IoRing, counter: u32) -> u64
+        (counter as u64) & (self.capacity - 1)
+
+    pub fn ready(self: @IoRing) -> bool
+        self.submission != 0 and self.completion != 0 and self.entries != 0
+
+    pub fn map(self: @&IoRing, offset: u64, va: u64, size: u64) -> bool
+        if offset == 0 and size >= RING_HEADER + self.capacity * 4
+            self.submission = va
+        else if offset == CQ_OFFSET and size >= RING_HEADER + self.capacity * CQE_BYTES
+            self.completion = va
+        else if offset == ENTRIES_OFFSET and size >= self.capacity * SQE_BYTES
+            self.entries = va
+        else
+            return false
+        true
+
+# Pipe reads retain the pipe itself so the caller can reuse its fd.
+pub struct PendingRead
+    owner: i64
+    root: u64
+    pipe: i64
+    address: u64
+    length: u64
+    token: u64
+
+# IORING_REGISTER_PROBE's io_uring_probe: last_op and ops_len, padding
+# to 16 bytes, then one 8-byte io_uring_probe_op per opcode, its flags at 2.
+pub const PROBE_OPS_MAX: i64 = 256
+const PROBE_HEAD: i64 = 16
+const PROBE_OP_BYTES: i64 = 8
+# The largest probe, for a buffer that takes any.
+pub const PROBE_BYTES_MAX: i64 = PROBE_HEAD + PROBE_OPS_MAX * PROBE_OP_BYTES
+const OP_SUPPORTED: u8 = 1
+# The opcodes lx runs, as Linux numbers them: NOP, READV, WRITEV, CLOSE,
+# READ, WRITE, SEND, RECV, TEE.
+const RUN_OPS: [9]u8 = [0, 1, 2, 19, 22, 23, 26, 27, 30]
+const LAST_OP: u8 = 30
+
+# The bytes a probe of `ops` opcodes needs; None past Linux's limit.
+pub fn probe_bytes(ops: i64) -> Option<i64>
+    if ops < 0 or ops > PROBE_OPS_MAX
+        return None
+    Some(PROBE_HEAD + ops * PROBE_OP_BYTES)
+
+fn runs(op: i64) -> bool
+    for known in RUN_OPS
+        if known as i64 == op
+            return true
+    false
+
+# Why a probe was not written.
+pub enum ProbeError
+    TooMany        # more opcodes than Linux's limit, or a negative count
+    Short          # `out` is shorter than the probe
+
+# The probe of `ops` opcodes into `out`, and the bytes it takes.
+pub fn write_probe(out: [u8], ops: i64) -> Result<i64, ProbeError>
+    let need: i64 = match probe_bytes(ops)
+        Some(n) => n
+        None => return Err(ProbeError.TooMany)
+    if out.len < need
+        return Err(ProbeError.Short)
+    for i in 0..need
+        out[i] = 0
+    let listed: i64 = if ops < (LAST_OP as i64) + 1 then ops else (LAST_OP as i64) + 1
+    out[0] = LAST_OP
+    out[1] = listed as u8
+    for op in 0..listed
+        let at: i64 = PROBE_HEAD + op * PROBE_OP_BYTES
+        out[at] = op as u8
+        out[at + 2] = if runs(op) then OP_SUPPORTED else 0
+    Ok(need)

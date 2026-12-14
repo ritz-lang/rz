@@ -5,7 +5,7 @@ Serves, over HTTPS with a fresh self-signed certificate, on 127.0.0.1:PORT
 
   /hello.txt         one line, HELLO_TEXT, for `curl` and `wget`
   /repo.git/         a dumb-HTTP git repository (git update-server-info) with
-                     one commit holding hello.txt, for `git clone`
+                     one commit holding hello.txt and its C counter with a Python check
 
 and, with --probe HOSTPORT, connects to 127.0.0.1:HOSTPORT (QEMU's hostfwd to
 a server in the guest) every half second until a connection delivers
@@ -54,12 +54,15 @@ def make_repo(work, bare):
     """A one-commit repository whose bare copy `bare` a dumb HTTP server can serve."""
     tree = os.path.join(work, "tree")
     os.mkdir(tree)
+    source = os.path.join(os.path.dirname(__file__), "lx_count")
+    for name in ("Makefile", "main.c", "count.c", "count.h", "verify.py"):
+        shutil.copyfile(os.path.join(source, name), os.path.join(tree, name))
     with open(os.path.join(tree, "hello.txt"), "wb") as f:
         f.write(HELLO_TEXT)
     env = dict(os.environ, GIT_AUTHOR_NAME="lx", GIT_AUTHOR_EMAIL="lx@example.invalid",
                GIT_COMMITTER_NAME="lx", GIT_COMMITTER_EMAIL="lx@example.invalid",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
-    for argv in (["git", "init", "-q", "-b", "main"], ["git", "add", "hello.txt"],
+    for argv in (["git", "init", "-q", "-b", "main"], ["git", "add", "."],
                  ["git", "commit", "-q", "-m", "lx"],
                  ["git", "clone", "-q", "--bare", ".", bare]):
         subprocess.run(argv, cwd=tree, env=env, check=True,

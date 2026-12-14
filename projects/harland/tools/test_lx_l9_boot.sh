@@ -12,6 +12,7 @@
 # Usage: tools/test_lx_l9_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
+#        QEMU_MONITOR=P a unix socket for the QEMU monitor, to inspect a hung guest
 #        KEEP_WORK=DIR  qemu writes the serial log there as it runs
 #        ALPINE_ROOT=D  unpacked Alpine root with busybox and ld-musl
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
@@ -25,7 +26,6 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
-export RZ_IMPL="${RZ_IMPL:-rz0}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -43,17 +43,15 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
+accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" ) || { echo "FAIL: lx did not build"; exit 1; }
-
-LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
-LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
-L9_ELF="$ROOT_DIR/projects/lx/build/debug/l9init.elf"
+LX_ELF="$INITRAMFS_BIN/lx.elf"
+LXK_ELF="$INITRAMFS_BIN/lxk.elf.elf"
+L9_ELF="$INITRAMFS_BIN/l9init.elf"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L9_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -79,6 +77,18 @@ for f in bin/busybox lib/ld-musl-x86_64.so.1; do
     [ -f "$TREE/$f" ] || { echo "FAIL: no $f in the Alpine tree"; exit 1; }
 done
 
+cat > "$WORK/l9.sh" <<'SH'
+set -e
+/bin/busybox echo
+/bin/busybox echo l9-one
+/bin/busybox echo l9-two
+if [ -f /suite/run ]; then
+    /bin/busybox sh /suite/run
+fi
+/bin/busybox uname -s
+/bin/busybox echo l9-script-finished
+SH
+
 BINDIR="$WORK/bindir"
 mkdir -p "$BINDIR"
 cp "$L9_ELF" "$BINDIR/l9init.elf"
@@ -87,6 +97,7 @@ ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init l9init \
     --file "$LXK_ELF:/bin/lxk.elf" \
+    --file "$WORK/l9.sh:/l9.sh" \
     --dir "$TREE:/" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -101,9 +112,11 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+MONITOR=none
+[ -n "${QEMU_MONITOR:-}" ] && MONITOR="unix:$QEMU_MONITOR,server,nowait"
 echo "--- boot: dynamic ash runs dynamic programs (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 1 -m 2G \
-    -display none -no-reboot -monitor none -serial "file:$LOG" \
+    -display none -no-reboot -monitor "$MONITOR" -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP"
 rc=$?

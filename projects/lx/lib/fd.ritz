@@ -7,6 +7,7 @@
 # lxk keeps (an eventfd, a timerfd, a signalfd) its id; neither stores a
 # host number.
 
+import lib.guestpath { GUEST_PATH_CAP }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
@@ -15,7 +16,7 @@ import lib.pipebuf { PIPE_BOTH }
 import lib.synth { Node }
 
 pub const FD_CAP: i64 = 1024
-const PATH_CAP: i64 = 128
+
 const O_ACCMODE: u64 = 3
 const O_RDONLY: u64 = 0
 const O_WRONLY: u64 = 1
@@ -97,7 +98,7 @@ struct FdSlot
     cloexec: bool
     access: FdAccess
     path_len: i64
-    path: [128]u8
+    path: [GUEST_PATH_CAP]u8
 
 # FD_CAP slots. `with_stdio` marks the first three.
 pub struct FdTable
@@ -182,7 +183,7 @@ impl FdTable
         -1
 
     fn store_path(self: @&FdTable, fd: i64, path: StrView) -> Result<(), FdFail>
-        if path.len > PATH_CAP
+        if path.len > GUEST_PATH_CAP
             return Err(FdFail.Long)
         var i: i64 = 0
         while i < path.len
@@ -221,6 +222,7 @@ impl FdTable
 
     fn copy_slot(self: @&FdTable, from: i64, to: i64)
         self.slots[to] = self.slots[from]
+        self.slots[to].cloexec = false
 
     # The lowest free slot, holding host descriptor `host`, opened for
     # `access`, and `path`. Err(Full) when every slot is live. Err(Long)
@@ -364,6 +366,20 @@ impl FdTable
             Pipe => self.slots[fd].pipe_end
             Empty | Stdio | Host | Synth | Socket | Object | Epoll => -1
 
+    # F_GETFL reports how the open file description can be used. A dup
+    # keeps the access mode even though it drops the close-on-exec flag.
+    pub fn access_bits(self: @FdTable, fd: i64) -> i64
+        match self.kind_of(fd)
+            Host =>
+                match self.slots[fd].access
+                    Read => O_RDONLY as i64
+                    Write => O_WRONLY as i64
+                    ReadWrite => O_RDWR as i64
+                    Neither => O_ACCMODE as i64
+            Pipe => self.slots[fd].pipe_end
+            Stdio => if self.slots[fd].host == 0 then O_RDONLY as i64 else O_WRONLY as i64
+            Empty | Synth | Socket | Object | Epoll => O_RDONLY as i64
+
     # Whether `fd` may back a mapping: every mapping reads the file, and a
     # shared writable one writes it back. A slot that is no host file
     # reads nothing.
@@ -471,6 +487,22 @@ impl FdTable
                 let ep: i64 = self.slots[fd].epoll
                 self.clear(fd)
                 Ok(ClosePlan.Epoll(ep))
+
+    # The first slot from `from` holding a host file opened as `path`.
+    pub fn host_named(self: @FdTable, path: StrView, from: i64) -> Option<i64>
+        let start: i64 = if from < 0 then 0 else from
+        for fd in start..FD_CAP
+            if self.slots[fd].kind == FdKind.Host and self.path_is(fd, path)
+                return Some(fd)
+        None
+
+    fn path_is(self: @FdTable, fd: i64, path: StrView) -> bool
+        if self.slots[fd].path_len != path.len
+            return false
+        for i in 0..path.len
+            if self.slots[fd].path[i] != path.get(i)
+                return false
+        true
 
     # Copy the path stored for `fd`. Err(Bad) when the slot is empty.
     # Err(Long) when `out` is shorter than the path.

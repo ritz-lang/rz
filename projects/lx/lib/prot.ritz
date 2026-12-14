@@ -1,0 +1,112 @@
+# prot: the protections mmap and mprotect gave an address space's pages.
+# Only ranges given one are kept: an address outside every range is
+# unrestricted. Ranges are sorted, disjoint, and merged with a neighbour
+# of the same protection.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.memplan { TASK_CAP }
+
+pub const PROT_NONE: u64 = 0
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
+pub const PROT_EXEC: u64 = 4
+# Ranges one address space can hold: a guard page for each task an
+# island runs, each a thread's stack, and as many again for the program's
+# own changes (a library's RELRO, its guard regions).
+pub const PROT_CAP: i64 = 2 * TASK_CAP
+
+pub enum ProtError
+    Full                    # no room for another range (mprotect's ENOMEM)
+
+pub struct ProtRange
+    start: u64
+    end: u64
+    prot: u64
+
+pub struct ProtMap
+    rows: [PROT_CAP]ProtRange
+    count: i64
+
+impl ProtMap
+    pub fn empty() -> ProtMap
+        ProtMap { rows: [ProtRange { start: 0, end: 0, prot: 0 }; PROT_CAP], count: 0 }
+
+    # The protection given `addr`, or None when it has none.
+    pub fn prot_at(self: @ProtMap, addr: u64) -> Option<u64>
+        for i in 0..self.count
+            if self.rows[i].start <= addr and addr < self.rows[i].end
+                return Some(self.rows[i].prot)
+        None
+
+    # The protection a page at `addr` gets when its first touch backs it:
+    # all of them where no range restricts it, None under PROT_NONE.
+    pub fn first_touch(self: @ProtMap, addr: u64) -> Option<u64>
+        match self.prot_at(addr)
+            Some(prot) => if prot == PROT_NONE then None else Some(prot)
+            None => Some(PROT_READ | PROT_WRITE | PROT_EXEC)
+
+    # Whether a write to `addr` is allowed.
+    pub fn writable(self: @ProtMap, addr: u64) -> bool
+        match self.prot_at(addr)
+            Some(prot) => (prot & PROT_WRITE) != 0
+            None => true
+
+    # Give [start, end) `prot`. On Full the map is unchanged.
+    pub fn set(self: @&ProtMap, start: u64, end: u64, prot: u64) -> Result<(), ProtError>
+        self.rebuild(start, end, Some(prot))
+
+    # Forget [start, end): unmapped, it is unrestricted again. A cut that
+    # splits a range needs a row: Err(Full), and the map is unchanged,
+    # when there is none.
+    pub fn clear(self: @&ProtMap, start: u64, end: u64) -> Result<(), ProtError>
+        self.rebuild(start, end, None)
+
+    # The map with [start, end) cut out of every range, then given `prot`
+    # when there is one. Clearing can split a range in two, so it can fill
+    # the map too: then nothing changes.
+    fn rebuild(self: @&ProtMap, start: u64, end: u64, prot: Option<u64>) -> Result<(), ProtError>
+        var next: ProtMap = ProtMap.empty()
+        var placed: bool = false
+        for i in 0..self.count
+            let row: ProtRange = self.rows[i]
+            if row.end <= start or row.start >= end
+                if row.start >= end and not placed
+                    next.place(start, end, prot)?
+                    placed = true
+                next.push(row)?
+            else
+                if row.start < start
+                    var below: ProtRange = row
+                    below.end = start
+                    next.push(below)?
+                if not placed
+                    next.place(start, end, prot)?
+                    placed = true
+                if row.end > end
+                    var above: ProtRange = row
+                    above.start = end
+                    next.push(above)?
+        if not placed
+            next.place(start, end, prot)?
+        *self = next
+        Ok(())
+
+    fn place(self: @&ProtMap, start: u64, end: u64, prot: Option<u64>) -> Result<(), ProtError>
+        match prot
+            Some(p) => self.push(ProtRange { start: start, end: end, prot: p })
+            None => Ok(())
+
+    # Append `row`, which starts at or after the last one, merged into it
+    # when they touch with one protection.
+    fn push(self: @&ProtMap, row: ProtRange) -> Result<(), ProtError>
+        if self.count > 0
+            let last: i64 = self.count - 1
+            if self.rows[last].end == row.start and self.rows[last].prot == row.prot
+                self.rows[last].end = row.end
+                return Ok(())
+        if self.count >= PROT_CAP
+            return Err(ProtError.Full)
+        self.rows[self.count] = row
+        self.count += 1
+        Ok(())

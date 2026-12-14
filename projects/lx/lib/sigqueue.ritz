@@ -1,0 +1,95 @@
+# Per-thread payloads for rt_sigqueueinfo. The task's bit sets select
+# the next signal. The queue orders repeated instances of that signal.
+import ritzlib.option { Option }
+
+pub const NOTICE_CAP: i64 = 32
+const RT_MIN: i64 = 32
+const SIG_LAST: i64 = 64
+
+# Signal `sig`'s bit in a sigset_t: bit sig - 1. Empty for 0, which only
+# checks its target, and for a number past the last signal.
+pub fn sig_bit(sig: i64) -> u64
+    if sig < 1 or sig > SIG_LAST
+        return 0
+    (1 as u64) << ((sig - 1) as u64)
+
+pub struct Notice
+    sig: i64
+    code: i64
+    pid: i64
+    uid: u32
+    value: u64
+
+pub struct SignalQueue
+    items: [NOTICE_CAP]Notice
+    count: i64
+
+impl SignalQueue
+    pub fn empty() -> SignalQueue
+        var q: SignalQueue
+        q.count = 0
+        q
+
+    pub fn first(self: @SignalQueue, sig: i64) -> Option<Notice>
+        for i in 0..self.count
+            if self.items[i].sig == sig
+                return Some(self.items[i])
+        None
+
+    pub fn push(self: @&SignalQueue, item: Notice) -> bool
+        if item.sig < RT_MIN and self.first(item.sig).is_some()
+            return true
+        if self.count == NOTICE_CAP
+            return false
+        self.items[self.count] = item
+        self.count += 1
+        true
+
+    # True when another instance of this signal remains pending.
+    pub fn consume(self: @&SignalQueue, sig: i64) -> bool
+        for i in 0..self.count
+            if self.items[i].sig == sig
+                self.count -= 1
+                for j in i..self.count
+                    self.items[j] = self.items[j + 1]
+                return self.first(sig).is_some()
+        false
+
+# The signals sent to a whole process that wait for one of its threads to
+# take them, each with its queued siginfo: every thread blocked them when
+# they came. Linux's shared pending set.
+pub struct SharedPending
+    held: u64
+    notices: SignalQueue
+
+impl SharedPending
+    pub fn empty() -> SharedPending
+        SharedPending { held: 0, notices: SignalQueue.empty() }
+
+    # The signals held, bit n-1 for signal n.
+    pub fn bits(self: @SharedPending) -> u64
+        self.held
+
+    # Hold `sig`, and `item`, its siginfo, when it has one. A signal below
+    # SIGRTMIN is held once. False, and nothing held, when the queue has
+    # no room for the siginfo.
+    pub fn hold(self: @&SharedPending, sig: i64, item: Option<Notice>) -> bool
+        match item
+            Some(n) =>
+                if not self.notices.push(n)
+                    return false
+            None => pass
+        self.held = self.held | sig_bit(sig)
+        true
+
+    # The siginfo of the instance of `sig` `take` would give; it stays held.
+    pub fn next(self: @SharedPending, sig: i64) -> Option<Notice>
+        self.notices.first(sig)
+
+    # Take one instance of `sig`: its siginfo when one was queued. The
+    # signal stays held while another instance waits.
+    pub fn take(self: @&SharedPending, sig: i64) -> Option<Notice>
+        let item: Option<Notice> = self.notices.first(sig)
+        if not self.notices.consume(sig)
+            self.held = self.held & ~sig_bit(sig)
+        item

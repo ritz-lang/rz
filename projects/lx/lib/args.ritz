@@ -1,13 +1,14 @@
 # The argument block the host writes and the guest reads.
 #
 # One u64 count, then each argument as a u64 length, that many bytes, and
-# a NUL. Count 0 is the hello guest: it keeps the fixed stack. At most
-# eight arguments. The launch path follows as a u64 length and its bytes.
+# a NUL. Count 0 is the hello guest: it keeps the fixed stack. The
+# launch path follows as a u64 length and its bytes.
 # Then the setup: the root and the working directory, each a u64 length
 # and its bytes; the environment, a u64 count and records shaped like the
-# arguments; and the binds, a u64 count and, for each, its guest and its
-# host directory, each a u64 length and its bytes. A page with no setup
-# reads as an empty one: the host maps the page zeroed.
+# arguments; the binds, a u64 count and, for each, its guest and its host
+# directory, each a u64 length and its bytes; then the first process's
+# user as a u64 (0 the session's user, 1 root). A page with no setup reads
+# as an empty one: the host maps the page zeroed.
 
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -15,7 +16,8 @@ import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath { BINDS_MAX }
 
-const ARG_CAP: i64 = 8
+# Maximum argument count at launch and exec, subject to the stack page limit.
+pub const ARGV_CAP: i64 = 32
 
 # The most environment strings the setup carries.
 pub const ENV_CAP: i64 = 16
@@ -49,10 +51,10 @@ pub fn write_no_args(page: [u8]) -> Result<(), ArgError>
     Ok(())
 
 # Pack `args`. The value is the byte count written, which is where a
-# launch path may follow. Err(Count) above eight arguments. Err(Short)
+# launch path may follow. Err(Count) above ARGV_CAP. Err(Short)
 # when `page` cannot hold the records.
 pub fn write_arg_block(page: [u8], args: [StrView]) -> Result<i64, ArgError>
-    if args.len > ARG_CAP
+    if args.len > ARGV_CAP
         return Err(ArgError.Count)
     write_records(page, 0, args)
 
@@ -104,13 +106,21 @@ pub struct Bind
     host: StrView           # absolute and normal
     guest: StrView          # absolute; lxk normalises it
 
+# Who the guest's first process runs as. Root is the island's own: it
+# rules the guest's tasks and clocks, and nothing of the host's.
+pub enum GuestUser
+    Session                 # the session's user
+    Root
+
 # What a guest starts in besides its argv. The views are the caller's.
 pub struct GuestSetup
+    cpus: i64
     root: StrView           # the host directory that is the guest's `/`; "" for the host's own
     cwd: StrView            # the guest's working directory; "" for `/`
     env: [StrView]          # NAME=value strings, at most ENV_CAP
     binds: [Bind]           # at most BINDS_MAX
     memory: u64             # guest memory in bytes, at most memplan's GUEST_BYTES_MAX
+    user: GuestUser
 
 # Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
 # above ENV_CAP strings or BINDS_MAX binds. Err(Short) when `page` cannot
@@ -128,12 +138,18 @@ pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgErr
     for bind in setup.binds
         let after_guest: i64 = write_text(page, end, bind.guest)?
         end = write_text(page, after_guest, bind.host)?
+    if end > page.len - 8
+        return Err(ArgError.Short)
+    let user: u64 = match setup.user
+        Session => 0
+        Root => 1
+    put_u64(page, end, user)
     Ok(())
 
 # The launch path stored after the arguments. An empty view when that
 # count is zero or the page ends at the arguments. Err(Short) when an
 # argument record or the path runs off the page. Err(Count) when the
-# argument count itself is above eight.
+# argument count itself is above ARGV_CAP.
 pub fn read_launch_path(page: [u8]) -> Result<StrView, ArgError>
     let at: i64 = args_end(page)?
     read_text(page, at)
@@ -217,13 +233,24 @@ pub fn read_env(page: [u8], index: i64) -> Result<StrView, ArgError>
     let start: i64 = at + 8
     Ok(strview_from_bytes(page.slice(start, start + len)))
 
+# Who the first process runs as: the session's user when the page ends
+# before the word or holds 0. Errors as read_bind.
+pub fn read_user(page: [u8]) -> Result<GuestUser, ArgError>
+    let count: i64 = read_bind_count(page)?
+    var at: i64 = binds_at(page)? + 8
+    for _ in 0..count
+        at = text_end(page, text_end(page, at)?)?
+    if at < 0 or at > page.len - 8
+        return Ok(GuestUser.Session)
+    Ok(if read_u64(page, at) == 1 then GuestUser.Root else GuestUser.Session)
+
 # The count. Err(Short) when the count word does not fit. Err(Count) when
-# the stored count is above eight.
+# the stored count is above ARGV_CAP.
 pub fn read_arg_count(page: [u8]) -> Result<i64, ArgError>
     if page.len < 8
         return Err(ArgError.Short)
     let n: u64 = read_u64(page, 0)
-    if n > (ARG_CAP as u64)
+    if n > (ARGV_CAP as u64)
         return Err(ArgError.Count)
     Ok(n as i64)
 
