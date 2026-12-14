@@ -551,6 +551,8 @@ class ImportResolver:
         # importing file's directory and the project root (all it reads).
         # A hit has already recorded its misses and tomls.
         self._import_path_cache: Dict[tuple, Optional[str]] = {}
+        # _import_targets' answers, keyed by the importing module's path.
+        self._import_targets_of: dict[str, list[str]] = {}
         # Per dependency: the package root and its source roots.  The package
         # root is a resolution root too, for an import spelled with the
         # package's own directory (`import lib.wire` in dns, whose package
@@ -842,7 +844,7 @@ class ImportResolver:
         # Collect items from this module
         for item in non_imports:
             self._register_item(item, source_path)
-        self._settle_type_twins(source_path)
+        self._settle_type_twins(source_path, rename=not closure_only)
         if not closure_only:
             self._qualify_seen_variants()
             self._keep_one_fn(source_path)
@@ -1396,6 +1398,17 @@ class ImportResolver:
             impl_block.source_file = source_file
             self.impls.append(impl_block)
 
+    def _import_targets(self, path: str) -> list[str]:
+        """The files the imports of the module at `path` resolve to, in
+        import order, unresolvable ones left out; resolved once per module,
+        as the closure passes ask each file again for every type and fn."""
+        targets = self._import_targets_of.get(path)
+        if targets is None:
+            found = (self._resolve_import_path(imp.path, path) for imp in self._imports_of(path))
+            targets = [t for t in found if t is not None]
+            self._import_targets_of[path] = targets
+        return targets
+
     def _imports_of(self, path: str) -> List[rast.Import]:
         """The import declarations of the module at `path`."""
         if path == self._main_source:
@@ -1409,10 +1422,7 @@ class ImportResolver:
         from selective_import import _Definitions
         if self._definitions is None:
             self._definitions = _Definitions(self)
-        for imp in self._imports_of(path):
-            target = self._resolve_import_path(imp.path, path)
-            if target is None:
-                continue
+        for target in self._import_targets(path):
             entry = self._definitions.defined(target).get(fn.name)
             if (entry is not None and entry[1] == fn.source_file
                     and getattr(entry[0], 'is_pub', False)):
@@ -1636,16 +1646,13 @@ class ImportResolver:
             return True
         if self._definitions is None:
             self._definitions = _Definitions(self)
-        for imp in self._imports_of(path):
-            target = self._resolve_import_path(imp.path, path)
-            if target is None:
-                continue
+        for target in self._import_targets(path):
             entry = self._definitions.defined(target).get(name)
             if entry is not None and entry[1] in files and _is_pub(entry[0]):
                 return True
         return False
 
-    def _settle_type_twins(self, source_path: str) -> None:
+    def _settle_type_twins(self, source_path: str, rename: bool = True) -> None:
         """Types follow the fn rule (AGAST #4609, LANGUAGE_SPEC §15.3): two
         definitions of one type name conflict only in a file that sees both.
 
@@ -1657,7 +1664,8 @@ class ImportResolver:
         Its methods keep the original type name in their symbol
         (`symbol_type`), which its own object defines; the symbol also
         carries the defining file (AGAST #5484), so the two twins' methods
-        of one name stay two symbols."""
+        of one name stay two symbols.  Without `rename` (a closure query)
+        conflicts are still refused, and nothing is renamed."""
         for name, held in list(self._type_twins.items()):
             # Each definition, as the files declaring it.
             kept = self.structs.get(name) or [self.enums.get(name) or self.type_aliases.get(name)]
@@ -1677,12 +1685,13 @@ class ImportResolver:
                     raise ImportError(
                         f"Conflicting {kind} definition for '{name}': "
                         f"defined in both {seen[0]} and {seen[1]}{where}")
-            own = next((f for f in groups if self._type_sees(source_path, name, files_of[f])), None)
-            for f, items in groups.items():
-                if f != own:
-                    seers = {p for p in self.processed_files
-                             if self._type_sees(p, name, files_of[f])}
-                    self._rename_type(name, f"{name}__{file_digest(f)}", seers)
+            if rename:
+                own = next((f for f in groups if self._type_sees(source_path, name, files_of[f])), None)
+                for f in groups:
+                    if f != own:
+                        seers = {p for p in self.processed_files
+                                 if self._type_sees(p, name, files_of[f])}
+                        self._rename_type(name, f"{name}__{file_digest(f)}", seers)
             self.structs.pop(name, None)
             self.enums.pop(name, None)
             self.type_aliases.pop(name, None)
@@ -1717,10 +1726,7 @@ class ImportResolver:
         if self._definitions is None:
             self._definitions = _Definitions(self)
         names = {e.name for e in self.enums.values() if e.source_file == path}
-        for imp in self._imports_of(path):
-            target = self._resolve_import_path(imp.path, path)
-            if target is None:
-                continue
+        for target in self._import_targets(path):
             for item, _ in self._definitions.defined(target).values():
                 if isinstance(item, rast.EnumDef):
                     names.add(item.name)

@@ -2,7 +2,7 @@
 
 A part of test_import_resolver.ritz runs closure_reference.py on a fresh
 machine (a CI runner) with nothing in ritz0's interface store, alongside
-the other test files, one per CPU. --balance sizes the parts for that: a
+the other test files, one per CPU. --balance load_s the parts for that: a
 part costs its answers and the parses it pays, one after another, and
 parse_in has earlier parts parse ahead the modules of a later part's large
 closures (ritz1's main, ~140 large files).
@@ -12,11 +12,13 @@ closures (ritz1's main, ~140 large files).
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -92,33 +94,33 @@ def check_balance(failures: list[str]) -> None:
     """--balance weighs a part by what it costs, in seconds, when the parts
     run in order on a cold store (closure_reference.ColdParts). Here a
     query's answer costs its closure's file count plus one second, and a
-    module of 10 units takes 10 s to parse. A part's work is one CPU's: the
-    runner runs one test file per CPU."""
-    unit = closure_reference.PARSE_BYTES_PER_SECOND
+    module costs the seconds `load_s` gives (timed_load's, on a real
+    corpus). A part's work is one CPU's: the runner runs one test file per
+    CPU."""
 
     # Y, in part 0, parses s: its answer (1 file + 1) then the parse, one
     # after the other. X, in part 1, finds s parsed.
-    sizes = {"s": 10 * unit, "x": 0}
+    load_s = {"s": 10, "x": 0}
     closures = [["s", "x"], ["s"]]
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, [1, 0], 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, [1, 0], 2)
     check(failures, loads == [12, 3], f"a module is parsed by the first part reaching it: {loads}")
-    sizes["y"] = 0
+    load_s["y"] = 0
     closures = [["s"], ["s", "x"], ["y"]]
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, [0, 1, 0], 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, [0, 1, 0], 2)
     check(failures, loads == [14, 3], f"whatever order the queries are listed in: {loads}")
 
-    # Eight one-file queries, each module 1 unit: 8 * (2 + 1), all of it.
+    # Eight one-file queries, each module 1 s to load: 8 * (2 + 1), all of it.
     closures = [[f"m{i}"] for i in range(8)]
-    sizes = {f"m{i}": unit for i in range(8)}
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, [0] * 8, 1)
+    load_s = {f"m{i}": 1 for i in range(8)}
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, [0] * 8, 1)
     check(failures, loads == [24], f"a part's work is one CPU's: {loads}")
 
     # A one-file query whose answer takes 8 s and two three-file ones of
     # 4 s each: by its answer, not its files, the first fills a part alone.
     closures = [["a"], ["b", "c", "d"], ["e", "f", "g"]]
-    sizes = {f: 0 for f in "abcdefg"}
-    part_of = closure_reference.assign_parts(closures, [8, 4, 4], sizes, 2)
-    loads = closure_reference.cold_loads(closures, [8, 4, 4], sizes, part_of, 2)
+    load_s = {f: 0 for f in "abcdefg"}
+    part_of = closure_reference.assign_parts(closures, [8, 4, 4], load_s, 2)
+    loads = closure_reference.cold_loads(closures, [8, 4, 4], load_s, part_of, 2)
     check(failures, part_of == [1, 0, 0] and loads == [8, 8],
           f"a query weighs what its answer takes: {part_of} {loads}")
 
@@ -126,9 +128,9 @@ def check_balance(failures: list[str]) -> None:
     # one's part costs its parse whatever else it holds; the rest share the
     # other part, which stays cheaper.
     closures = [["big"], ["b"], ["c"], ["d"]]
-    sizes = {"big": 10 * unit, "b": unit, "c": unit, "d": unit}
-    part_of = closure_reference.assign_parts(closures, by_files(closures), sizes, 2)
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, part_of, 2)
+    load_s = {"big": 10, "b": 1, "c": 1, "d": 1}
+    part_of = closure_reference.assign_parts(closures, by_files(closures), load_s, 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, part_of, 2)
     check(failures, part_of == [1, 0, 0, 0] and loads == [9, 12],
           f"a big module's part holds nothing else: {part_of} {loads}")
 
@@ -136,9 +138,9 @@ def check_balance(failures: list[str]) -> None:
     # part each would answer after P's 20 and parse s (30); in the other,
     # S finds s parsed by T.
     closures = [[f"p{i}" for i in range(19)], ["s"], ["s", "t"]]
-    sizes = {f"p{i}": 0 for i in range(19)} | {"s": 10 * unit, "t": 0}
-    part_of = closure_reference.assign_parts(closures, by_files(closures), sizes, 2)
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, part_of, 2)
+    load_s = {f"p{i}": 0 for i in range(19)} | {"s": 10, "t": 0}
+    part_of = closure_reference.assign_parts(closures, by_files(closures), load_s, 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, part_of, 2)
     check(failures, part_of == [1, 0, 0] and loads == [15, 20],
           f"queries sharing a module share its parse: {part_of} {loads}")
 
@@ -147,9 +149,9 @@ def check_balance(failures: list[str]) -> None:
     # joins C, which parses u already (15). Were part 1 still charged for
     # s, B would cost 25 there and A would go to part 0 (17).
     closures = [["u"], ["s"], ["s", "u", "v", "w", "x", "y", "z", "q", "r"]]
-    sizes = {f: 0 for f in "svwxyzqr"} | {"s": 10 * unit, "u": 3 * unit}
-    part_of = closure_reference.assign_parts(closures, by_files(closures), sizes, 2)
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, part_of, 2)
+    load_s = {f: 0 for f in "svwxyzqr"} | {"s": 10, "u": 3}
+    part_of = closure_reference.assign_parts(closures, by_files(closures), load_s, 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, part_of, 2)
     check(failures, part_of == [1, 0, 1] and loads == [12, 15],
           f"an earlier part takes a module's parse over: {part_of} {loads}")
 
@@ -158,26 +160,35 @@ def check_parses(failures: list[str]) -> None:
     """assign_parses moves a module's parse from the costliest part to an
     earlier one (parse_in) while that leaves the costliest part cheaper:
     one query of three big modules need not parse all three itself."""
-    unit = closure_reference.PARSE_BYTES_PER_SECOND
 
     # Parts 0 and 1 answer one free file each (2); part 2 answers three
     # files (4) and parses r1, r2, r3 (4 each): 16. r1 goes to part 0
     # (6, 2, 12), r2 to part 1 (6, 6, 8); r3 anywhere would cost 10.
     closures = [["a"], ["b"], ["r1", "r2", "r3"]]
-    sizes = {"a": 0, "b": 0, "r1": 4 * unit, "r2": 4 * unit, "r3": 4 * unit}
+    load_s = {"a": 0, "b": 0, "r1": 4, "r2": 4, "r3": 4}
     part_of = [0, 1, 2]
-    parse_in = closure_reference.assign_parses(closures, by_files(closures), sizes, part_of, 3)
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, part_of, 3, parse_in)
+    parse_in = closure_reference.assign_parses(closures, by_files(closures), load_s, part_of, 3)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, part_of, 3, parse_in)
     check(failures, parse_in == {"r1": 0, "r2": 1} and loads == [6, 6, 8],
           f"a costly part's parses move to earlier parts: {parse_in} {loads}")
 
     # Part 0 is the costly one (11), but a parse never moves after the
     # first part reaching its module: the parts run in order.
     closures = [["r1", "r2"], ["b"]]
-    parse_in = closure_reference.assign_parses(closures, by_files(closures), sizes, [0, 1], 2)
-    loads = closure_reference.cold_loads(closures, by_files(closures), sizes, [0, 1], 2, parse_in)
+    parse_in = closure_reference.assign_parses(closures, by_files(closures), load_s, [0, 1], 2)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, [0, 1], 2, parse_in)
     check(failures, parse_in == {} and loads == [11, 2],
           f"never to a later part: {parse_in} {loads}")
+
+    # Part 1 answers one file (2) and loads `huge` (10): 12, and nowhere
+    # else would `huge` cost less. Part 2 (3 + 4 + 4 = 11) still moves r1
+    # to part 0 (6, 12, 7); r2 would cost 10 anywhere.
+    closures = [["a"], ["huge"], ["r1", "r2"]]
+    load_s = {"a": 0, "huge": 10, "r1": 4, "r2": 4}
+    parse_in = closure_reference.assign_parses(closures, by_files(closures), load_s, [0, 1, 2], 3)
+    loads = closure_reference.cold_loads(closures, by_files(closures), load_s, [0, 1, 2], 3, parse_in)
+    check(failures, parse_in == {"r1": 0} and loads == [6, 12, 7],
+          f"a part that cannot get cheaper leaves the next costliest to: {parse_in} {loads}")
 
 
 def run_part(root: Path, corpus: Path, part: int, parts: int) -> subprocess.CompletedProcess:
@@ -219,12 +230,57 @@ def check_prefetch(failures: list[str], root: Path, scratch: Path) -> None:
           f"--balance writes part_of and a portable parse_in: {keys}")
 
 
+def collections_in(work, arg) -> list[int]:
+    """The generations the cyclic collector visits while `work(arg)` runs,
+    with a threshold so low that any allocation would start one."""
+    started: list[int] = []
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "start":
+            started.append(info["generation"])
+
+    threshold = gc.get_threshold()
+    gc.set_threshold(1)
+    gc.callbacks.append(record)
+    try:
+        work(arg)
+    finally:
+        gc.callbacks.remove(record)
+        gc.set_threshold(*threshold)
+    return started
+
+
+def check_collections(failures: list[str], queries: list[dict], root: Path) -> None:
+    """An answer and a parse ahead load a closure's modules (~1M objects for
+    deckard's main) with the cyclic collector paused, then collect once:
+    collections started while loading walk every module loaded so far."""
+    for work, arg, what in ((closure_reference.answer, queries[0], "an answer"),
+                            (closure_reference.parse_ahead, str(root / "app/src/util.ritz"),
+                             "a parse ahead")):
+        started = collections_in(work, arg)
+        check(failures, started == [2] and gc.isenabled(),
+              f"{what} collects once, at its end: {started[:5]} ({len(started)} in all)")
+
+
+def check_timed_answer(failures: list[str]) -> None:
+    """--balance weighs an answer by the CPU it takes, not the wall time a
+    loaded host stretches it to."""
+    real = closure_reference.answer
+    closure_reference.answer = lambda query: time.sleep(0.3)
+    try:
+        took = closure_reference.timed_answer({})
+    finally:
+        closure_reference.answer = real
+    check(failures, took < 0.1, f"timed_answer counts CPU, not waiting: {took:.2f} s")
+
+
 def main() -> int:
     failures: list[str] = []
     error = imports_without_process_cpu_count()
     check(failures, error == "", f"closure_reference imports on Python 3.12: {error}")
     check_balance(failures)
     check_parses(failures)
+    check_timed_answer(failures)
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch) / "tree"
         root.mkdir()
@@ -261,7 +317,17 @@ def main() -> int:
             together = closure_reference.answer_all(pool, queries)
         check(failures, together == direct, "answer_all gives ritz0's answers, in order")
 
+        main_files = sorted(str(Path(f).resolve()) for f in direct[0]["files"])
+        loaded = [sorted(closure_reference.loaded(q)) for q in queries]
+        check(failures, loaded[0] == main_files,
+              f"a query loads its closure's modules: {loaded[0]}")
+        broken = str((root / "app/src/broken.ritz").resolve())
+        check(failures, loaded[2] == [broken],
+              f"a query ritz0 refuses loads what it reached first: {loaded[2]}")
+
         check_prefetch(failures, root, Path(scratch))
+        os.environ["RITZ_CACHE_DIR"] = str(Path(scratch) / "cold3")
+        check_collections(failures, queries, root)
     if failures:
         print(f"{len(failures)} closure_reference check(s) failed")
         return 1
