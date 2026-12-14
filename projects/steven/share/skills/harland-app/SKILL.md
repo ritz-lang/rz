@@ -51,7 +51,8 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import grab.fetch { Fetched, fetch }
-import grab.harland_dial { HarlandStream, dial_harland }
+import grab.harland_dial { dial_harland }
+import http.netd { NetdStream }
 import grab.options { Options }
 import libnet.resolve_client { lookup_host }
 
@@ -72,7 +73,7 @@ fn weather_url(args: Span<StrView>) -> String
 pub fn main(args: Span<StrView>) -> i32
     let url: String = weather_url(args)
     let opts: Options = Options.for_url(url.as_view())
-    let got: Fetched = match fetch<HarlandStream>(url.as_view(), @opts, dial_harland, lookup_host)
+    let got: Fetched = match fetch<NetdStream>(url.as_view(), @opts, dial_harland, lookup_host)
         Ok(reply) => reply
         Err(e) =>
             let why: String = e.describe()
