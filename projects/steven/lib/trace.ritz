@@ -1,0 +1,103 @@
+# trace: what the turn loop tells, and asks, whoever is watching it: each
+# tool as it finishes, the reply's text as it arrives, and the user's
+# answer when a write needs approval or the model asks a question.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Turn }
+import lib.ask { Choice, Question }
+import lib.permissions { subject_of }
+
+# What the user said to a write outside the workspace.
+pub enum Approval
+    Once                        # this call only
+    Always                      # this call, and any later one into the same directory
+    Deny                        # the user refused
+    Unasked                     # there was no one to ask
+
+impl Approval
+    # True when the answer lets the action go ahead.
+    pub fn allows(self: Approval) -> bool
+        match self
+            Approval.Once => true
+            Approval.Always => true
+            Approval.Deny => false
+            Approval.Unasked => false
+
+# Told about each tool as it finishes, so a screen can show it before the
+# model speaks again. `failed` is the tool_result flag. Asked to approve a
+# write tool's call that would change `path`, outside the workspace.
+pub trait TurnTrace
+    fn on_tool(self: @&Self, name: StrView, detail: StrView, failed: bool)
+    fn approve(self: @&Self, name: StrView, path: StrView) -> Approval
+    # Text of the model's reply as it arrives, before the reply is whole.
+    fn on_text(self: @&Self, text: StrView)
+    # The user's reply to `question`, or None when they skip it or there is
+    # no one to ask.
+    fn ask(self: @&Self, question: @Question) -> Option<String>
+    # A message the turn added to the conversation: a reply of the model,
+    # or the results of its tool calls. `parent` is the id of the Task call
+    # whose subagent added it; empty for the session's own.
+    fn on_turn(self: @&Self, turn: @Turn, parent: StrView)
+    # True when the user asked to stop the turn. Asked before each model
+    # call and after each piece of a reply.
+    fn interrupted(self: @&Self) -> bool
+    # Whether the call of `name` with `input`, which a settings rule says
+    # to ask about, may run; None when no one can answer.
+    fn permit(self: @&Self, name: StrView, input: @Json) -> Option<bool>
+
+const YES: StrView = "Yes"
+
+# The question `permit` asks a person: run the call of `name`, or not.
+pub fn permission_question(name: StrView, input: @Json) -> Question
+    var text: String = string_new()
+    let subject: StrView = subject_of(name, input)
+    if subject.is_empty()
+        format_into(@&text, "Allow {name}?")
+    else
+        format_into(@&text, "Allow {name}: {subject}?")
+    var choices: Vec<Choice> = vec_new<Choice>()
+    choices.push(Choice { label: string_from(YES), description: string_from("run it") })
+    choices.push(Choice { label: string_from("No"), description: string_from("refuse it") })
+    Question { text: text, header: string_from("Permission"), choices: choices, multi: false }
+
+# What a person's `reply` to permission_question says: true for yes.
+pub fn allowed_by(reply: Option<String>) -> Option<bool>
+    match reply
+        Some(r) => Some(r.as_view().eq(YES))
+        None => None
+
+# A trace that keeps a count and draws nothing.
+pub struct Silent
+    seen: i64
+
+impl TurnTrace for Silent
+    fn permit(self: @&Silent, name: StrView, input: @Json) -> Option<bool>
+        let question: Question = permission_question(name, input)
+        allowed_by(self.ask(@question))
+
+    fn on_tool(self: @&Silent, name: StrView, detail: StrView, failed: bool)
+        if not name.is_empty() or not detail.is_empty() or failed
+            self.seen += 1
+
+    fn approve(self: @&Silent, name: StrView, path: StrView) -> Approval
+        Approval.Unasked
+
+    fn ask(self: @&Silent, question: @Question) -> Option<String>
+        None
+
+    fn on_text(self: @&Silent, text: StrView)
+        pass
+
+    fn on_turn(self: @&Silent, turn: @Turn, parent: StrView)
+        pass
+
+    fn interrupted(self: @&Silent) -> bool
+        false
+
+# Claude Code's answer when the user refuses a tool call.
+pub const REFUSED: StrView = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."

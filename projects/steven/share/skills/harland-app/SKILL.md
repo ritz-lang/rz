@@ -6,7 +6,7 @@ description: Make a Ritz program on Indium that uses the network, arguments or f
 
 ## The package
 
-`rz new NAME` (the `rz` tool, args ["new", "NAME"]) writes:
+`rz new NAME` (Bash: `rz new NAME`) writes:
 
 ```
 NAME/ritz.toml            the manifest: [package], one [[bin]] for Harland, [dependencies]
@@ -15,8 +15,8 @@ NAME/src/greeting.ritz    a helper module, imported as `import src.greeting { gr
 NAME/test/test_NAME.ritz  one [[test]] function
 ```
 
-Build and run with the `rz` tool and cwd NAME: ["build"], then ["run"] or
-["run", "--", "ARG", ...]. `args[0]` is the program name; the first
+Build and run with Bash in the project: `cd NAME; rz build`, then
+`cd NAME; rz run` or `cd NAME; rz run -- ARG ...`. `args[0]` is the program name; the first
 argument is `args[1]`, and `args.len` counts them all. Return 0 from `main`
 on success and anything else on failure.
 

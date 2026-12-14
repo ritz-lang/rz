@@ -8,15 +8,25 @@
 # redacted before it is stored or printed. The status text is the bytes
 # `steven: ready` or `steven: working`.
 
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fs { path_dirname }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { Winsize }
 import ritzlib.term { get_winsize }
-import ritzlib.termsession { Color, Style, TermOut, style_plain, term_out }
+import ritzlib.termsession { Key, KeyReader, TermOut, key_reader, term_out }
 
+import lib.api { Turn }
+import lib.cells { char_end, char_start, fit, push_scalar, wrap_rows }
+import lib.look { Speaker, dim_style, prompt_style, status_style, title_style }
 import lib.redact { shown_text }
-import lib.session { TurnTrace }
+import lib.vim { Vim, VimEdit, vim_off }
+import lib.ask { Question }
+import ritzlib.json { Json }
+import lib.trace { Approval, TurnTrace, allowed_by, permission_question }
 
 const READY: StrView = "steven: ready"
 const WORKING: StrView = "steven: working"
@@ -24,12 +34,7 @@ const FALLBACK_ROWS: i32 = 24
 const FALLBACK_COLS: i32 = 80
 const STDOUT_FD: i32 = 1
 
-# Who a transcript line belongs to.
-enum Speaker
-    You
-    Steven
-    Tool
-    Note
+const STDIN_FD: i32 = 0
 
 struct Line
     speaker: Speaker
@@ -47,6 +52,12 @@ pub struct Screen
     cursor: i64
     status: String
     full: bool
+    live: bool                  # the last line is the model's text, still arriving
+    live_raw: String            # that text before redaction
+    streamed: bool              # the model's text was shown as it came, this turn
+    status_shown: bool          # a pipe has printed the status line once
+    vim: Vim                    # /vim's mode for the prompt editor
+    extra: String               # the settings' status line command's output
 
 # A pipe transcript. `full_screen` is the alt-screen session.
 pub fn screen_new(
@@ -62,9 +73,24 @@ pub fn screen_new(
         cursor: 0,
         status: string_from(READY),
         full: full_screen,
+        live: false,
+        live_raw: string_new(),
+        streamed: false,
+        status_shown: false,
+        vim: vim_off(),
+        extra: string_new(),
     }
 
 impl Screen
+    # A key typed while a turn runs: a character joins the draft.
+    fn take_typeahead(self: @&Screen, key: Key)
+        match key
+            Key.Char(scalar) =>
+                var buf: String = string_new()
+                push_scalar(@&buf, scalar)
+                self.type_text(buf.as_view())
+            _ => pass
+
     # The banner: title, model, workspace, config. A pipe prints it; a
     # terminal draws it on the next paint.
     pub fn open(self: @&Screen)
@@ -98,7 +124,27 @@ impl Screen
         self.set_status(READY)
 
     pub fn working(self: @&Screen)
+        self.streamed = false
         self.set_status(WORKING)
+
+    # The turn's answer: shown already when its text streamed, otherwise
+    # added now.
+    pub fn finish_reply(self: @&Screen, answer: StrView)
+        self.end_live()
+        if self.streamed or answer.is_empty()
+            return
+        self.add(Speaker.Steven, answer)
+
+    # The model's text stops arriving: a pipe prints the line now.
+    fn end_live(self: @&Screen)
+        if not self.live
+            return
+        self.live = false
+        if not self.full
+            let shown: String = shown_text(self.live_raw.as_view(), self.secret)
+            let label: StrView = Speaker.Steven.label()
+            print("{label} {shown.as_view()}\n")
+        self.live_raw.clear()
 
     # The user's line, then the draft is empty for the next one.
     pub fn take_draft(self: @&Screen) -> String
@@ -116,6 +162,10 @@ impl Screen
 
     pub fn steven(self: @&Screen, text: StrView)
         self.add(Speaker.Steven, text)
+
+    # Name `model` in the header from now on.
+    pub fn set_model(self: @&Screen, model: StrView)
+        self.model = string_from(model)
 
     pub fn note(self: @&Screen, text: StrView)
         self.add(Speaker.Note, text)
@@ -153,6 +203,32 @@ impl Screen
     pub fn move_end(self: @&Screen)
         self.cursor = self.draft.len()
 
+    # Turn vim mode on or off; true when it is now on.
+    pub fn toggle_vim(self: @&Screen) -> bool
+        self.vim.toggle()
+
+    # Apply `key` as vim mode does; false when vim mode leaves it to the
+    # plain editor.
+    pub fn vim_key(self: @&Screen, key: Key) -> bool
+        let draft: String = string_from(self.draft.as_view())
+        match self.vim.edit(key, draft.as_view(), self.cursor)
+            VimEdit.Plain => false
+            VimEdit.Nothing => true
+            VimEdit.MoveTo(at) =>
+                self.cursor = if at > self.draft.len() then self.draft.len() else at
+                true
+            VimEdit.Cut(from, to) =>
+                self.remove_range(from, to)
+                self.cursor = from
+                true
+            VimEdit.Clear =>
+                self.clear_draft()
+                true
+
+    # Show `text`, the settings' status line, beside the status.
+    pub fn set_extra_status(self: @&Screen, text: StrView)
+        self.extra = shown_text(text, self.secret)
+
     pub fn clear_draft(self: @&Screen)
         self.draft.clear()
         self.cursor = 0
@@ -184,6 +260,15 @@ impl Screen
         out.text(" ")
         out.text(self.status.as_view())
         out.text(" ")
+        let mode: StrView = self.vim.label()
+        if not mode.is_empty()
+            out.text(" ")
+            out.text(mode)
+            out.text(" ")
+        if not self.extra.is_empty()
+            out.text(" ")
+            out.text(fit(self.extra.as_view(), cols / 2))
+            out.text(" ")
         out.reset_style()
         out.clear_to_eol()
         paint_draft(@&out, self, rows, cols)
@@ -192,18 +277,24 @@ impl Screen
             Ok(_) => pass
             Err(_) => pass
 
+    # A pipe prints the status when it changes, not each time it is set.
     fn set_status(self: @&Screen, text: StrView)
+        let same: bool = self.status_shown and self.status.as_view().eq(text)
         self.status = string_from(text)
         if self.full
             self.paint()
             return
+        if same
+            return
+        self.status_shown = true
         let shown: String = shown_text(text, self.secret)
         print("{shown.as_view()}\n")
 
     fn add(self: @&Screen, speaker: Speaker, text: StrView)
+        self.end_live()
         let shown: String = shown_text(text, self.secret)
         if not self.full
-            let label: StrView = speaker_label(speaker)
+            let label: StrView = speaker.label()
             print("{label} {shown.as_view()}\n")
         self.lines.push(Line { speaker: speaker, text: shown })
         if self.full
@@ -224,6 +315,99 @@ impl Screen
         self.draft = next
 
 impl TurnTrace for Screen
+    fn permit(self: @&Screen, name: StrView, input: @Json) -> Option<bool>
+        let question: Question = permission_question(name, input)
+        allowed_by(self.ask(@question))
+
+    # Esc or Ctrl-C, in the full screen. A character typed meanwhile goes
+    # into the draft.
+    fn interrupted(self: @&Screen) -> bool
+        if not self.full
+            return false
+        var keys: KeyReader = key_reader(STDIN_FD)
+        loop
+            let got: Option<Key> = match keys.poll_key(0)
+                Ok(g) => g
+                Err(_) => return false
+            match got
+                Some(key) =>
+                    if stops_a_turn(key)
+                        return true
+                    self.take_typeahead(key)
+                None => return false
+
+    fn on_turn(self: @&Screen, turn: @Turn, parent: StrView)
+        pass
+
+    # In the full screen, ask for one key; a pipe has no one to ask.
+    fn approve(self: @&Screen, name: StrView, path: StrView) -> Approval
+        if not self.full
+            return Approval.Unasked
+        let dir: StrView = path_dirname(path)
+        var ask: String = string_new()
+        format_into(@&ask, "{name} wants to change {path}, outside the workspace. ")
+        format_into(@&ask, "y: allow, a: allow in {dir} for this session, n: refuse")
+        self.add(Speaker.Note, ask.as_view())
+        var keys: KeyReader = key_reader(STDIN_FD)
+        loop
+            let key: Key = match keys.read_key()
+                Ok(read) => read
+                Err(_) => return Approval.Deny
+            match approval_of(key)
+                Some(answer) =>
+                    self.add(Speaker.Note, answer_text(answer))
+                    return answer
+                None => pass
+
+    # In the full screen, show the question and read a reply line; a pipe
+    # has no one to ask.
+    fn ask(self: @&Screen, question: @Question) -> Option<String>
+        if not self.full
+            return self.ask_on_pipe(question)
+        let shown: String = question.prompt()
+        self.add(Speaker.Note, shown.as_view())
+        self.clear_draft()
+        self.paint()
+        var keys: KeyReader = key_reader(STDIN_FD)
+        loop
+            let key: Key = match keys.read_key()
+                Ok(read) => read
+                Err(_) => return None
+            match key
+                Key.Char(scalar) =>
+                    var typed: String = string_new()
+                    push_scalar(@&typed, scalar)
+                    self.type_text(typed.as_view())
+                Key.Backspace => self.backspace()
+                Key.Enter =>
+                    let reply: String = self.take_draft()
+                    if reply.as_view().trim().is_empty()
+                        continue
+                    let picked: String = question.answer(reply.as_view())
+                    self.add(Speaker.You, picked.as_view())
+                    return Some(picked)
+                Key.Escape =>
+                    self.clear_draft()
+                    self.add(Speaker.Note, "skipped")
+                    return None
+                _ => pass
+            self.paint()
+
+    # The model's text joins the live line as it arrives; redaction runs
+    # over the whole line, so a secret split between pieces is still found.
+    fn on_text(self: @&Screen, text: StrView)
+        self.live_raw.push_str(text)
+        self.streamed = true
+        let shown: String = shown_text(self.live_raw.as_view(), self.secret)
+        if self.live
+            let last: i64 = self.lines.len() - 1
+            self.lines[last].text = shown
+        else
+            self.lines.push(Line { speaker: Speaker.Steven, text: shown })
+            self.live = true
+        if self.full
+            self.paint()
+
     fn on_tool(self: @&Screen, name: StrView, detail: StrView, failed: bool)
         var line: String = string_new()
         if failed
@@ -234,12 +418,62 @@ impl TurnTrace for Screen
             line.push_str(detail)
         self.add(Speaker.Tool, line.as_view())
 
-fn speaker_label(speaker: Speaker) -> StrView
-    match speaker
-        You => "you"
-        Steven => "steven"
-        Tool => "tool"
-        Note => "note"
+impl Screen
+    # Ask `question` in the full screen and wait for y or n; a pipe has no
+    # one to ask, which is a no.
+    # A pipe's answer to `question`: the next line of stdin. None at the end
+    # of the input, or for an empty line.
+    fn ask_on_pipe(self: @&Screen, question: @Question) -> Option<String>
+        let shown: String = question.prompt()
+        self.add(Speaker.Note, shown.as_view())
+        let reply: String = match read_stdin_line()
+            Some(line) => line
+            None => return None
+        if reply.as_view().trim().is_empty()
+            self.add(Speaker.Note, "skipped")
+            return None
+        let picked: String = question.answer(reply.as_view().trim())
+        self.add(Speaker.You, picked.as_view())
+        Some(picked)
+
+    pub fn confirm(self: @&Screen, question: StrView) -> bool
+        if not self.full
+            return false
+        var ask: String = string_from(question)
+        ask.push_str(" y: yes, n: no")
+        self.add(Speaker.Note, ask.as_view())
+        var keys: KeyReader = key_reader(STDIN_FD)
+        loop
+            let key: Key = match keys.read_key()
+                Ok(read) => read
+                Err(_) => return false
+            match approval_of(key)
+                Some(answer) =>
+                    let yes: bool = answer.allows()
+                    self.add(Speaker.Note, if yes then "yes" else "no")
+                    return yes
+                None => pass
+
+# The answer a key gives to an approval prompt, or None for a key that is
+# not one.
+pub fn approval_of(key: Key) -> Option<Approval>
+    match key
+        Key.Char(scalar) =>
+            match scalar
+                121 | 89 => Some(Approval.Once)        # y, Y
+                97 | 65 => Some(Approval.Always)       # a, A
+                110 | 78 => Some(Approval.Deny)        # n, N
+                _ => None
+        Key.Escape => Some(Approval.Deny)
+        Key.Ctrl(_) => Some(Approval.Deny)
+        _ => None
+
+fn answer_text(answer: Approval) -> StrView
+    match answer
+        Approval.Once => "allowed"
+        Approval.Always => "allowed for this session"
+        Approval.Deny => "refused"
+        Approval.Unasked => "not asked"
 
 fn paint_header(out: @&TermOut, screen: @Screen, cols: i32)
     out.cursor_to(1, 1)
@@ -279,72 +513,17 @@ fn text_width(cols: i32) -> i64
         return 1
     room
 
-fn is_row_break(b: u8) -> bool
-    b == '\n' or b == '\r'
-
-# A byte the terminal would act on (cursor, style) rather than draw.
-fn is_skipped(b: u8) -> bool
-    (b < 0x20 and not is_row_break(b)) or b == 0x7F
-
-fn consume_break(text: StrView, at: i64) -> i64
-    if at + 1 < text.len and text.get(at) == '\r' and text.get(at + 1) == '\n'
-        return at + 2
-    at + 1
-
-fn push_row(out: @&Vec<VisRow>, speaker: Speaker, first: bool, text: String)
-    out.push(VisRow { speaker: speaker, first: first, text: text })
-
-# `text` as rows of at most `width` columns. A newline or carriage return
-# ends a row and is not copied: writing it would move the cursor, and the
-# rest of the reply would land on the next message.
-fn push_wrapped(out: @&Vec<VisRow>, speaker: Speaker, text: StrView, width: i64)
-    if text.is_empty()
-        push_row(out, speaker, true, string_new())
-        return
-    var at: i64 = 0
-    var first: bool = true
-    var emitted: bool = false
-    while at < text.len
-        var piece: String = string_new()
-        var cols_used: i64 = 0
-        while at < text.len and cols_used < width
-            let b: u8 = text.get(at)
-            if is_row_break(b)
-                break
-            if is_skipped(b)
-                at += 1
-                continue
-            let end: i64 = char_end(text, at)
-            piece.push_str(text.slice(at, end))
-            at = end
-            cols_used += 1
-        var broke: bool = false
-        if at < text.len and is_row_break(text.get(at))
-            at = consume_break(text, at)
-            broke = true
-        let empty: bool = piece.is_empty()
-        if not empty or broke
-            push_row(out, speaker, first, piece)
-            first = false
-            emitted = true
-    if not emitted
-        push_row(out, speaker, true, string_new())
-
 fn layout_rows(screen: @Screen, cols: i32) -> Vec<VisRow>
     var out: Vec<VisRow> = vec_new<VisRow>()
     let width: i64 = text_width(cols)
-    let total: i64 = screen.lines.len()
-    for i in 0..total
+    for i in 0..screen.lines.len()
         let line: @Line = @screen.lines[i]
-        push_wrapped(@&out, line.speaker, line.text.as_view(), width)
+        var rows: Vec<String> = wrap_rows(line.text.as_view(), width)
+        var first: bool = true
+        while not rows.is_empty()
+            out.push(VisRow { speaker: line.speaker, first: first, text: rows.remove(0) })
+            first = false
     out
-
-fn label_cell(speaker: Speaker) -> StrView
-    match speaker
-        You => "you   "
-        Steven => "steven"
-        Tool => "tool  "
-        Note => "note  "
 
 fn paint_lines(out: @&TermOut, screen: @Screen, room: i32, cols: i32)
     let rows: Vec<VisRow> = layout_rows(screen, cols)
@@ -358,8 +537,8 @@ fn paint_lines(out: @&TermOut, screen: @Screen, room: i32, cols: i32)
         out.cursor_to(row, 1)
         let vis: @VisRow = @rows[i]
         if vis.first
-            out.style(speaker_style(vis.speaker))
-            out.text(label_cell(vis.speaker))
+            out.style(vis.speaker.style())
+            out.text(vis.speaker.cell())
             out.reset_style()
             out.text(" ")
         else
@@ -378,7 +557,8 @@ fn paint_draft(out: @&TermOut, screen: @Screen, rows: i32, cols: i32)
     var win: i64 = 0
     if room > 0 and screen.cursor >= room
         win = screen.cursor - room + 1
-    let shown: StrView = screen.draft.as_view().skip(win)
+    let flat: String = screen.draft.replace_all("\n", " ")
+    let shown: StrView = flat.as_view().skip(win)
     if room > 0
         out.text(fit(shown, room as i32))
     out.clear_to_eol()
@@ -387,86 +567,24 @@ fn paint_draft(out: @&TermOut, screen: @Screen, rows: i32, cols: i32)
         col = (2 + screen.cursor - win) as i32 + 1
     out.cursor_to(rows, col)
 
-fn title_style() -> Style
-    var s: Style = style_plain()
-    s.bold = true
-    s.fg = Color.Index(15 as u8)
-    s.bg = Color.Index(24 as u8)
-    s
+# One line of stdin, without its end; None at the end of the input.
+# Reads a byte at a time, so nothing after the line is taken from stdin.
+pub fn read_stdin_line() -> Option<String>
+    var line: String = string_new()
+    var byte: [1]u8
+    let stdin: Fd = fd_stdin()
+    loop
+        let n: i64 = stdin.read(span_from_ptr<u8>(@byte[0], 1)).unwrap_or(0)
+        if n == 0
+            return if line.is_empty() then None else Some(line)
+        let b: u8 = byte[0]
+        if b == '\n' or b == '\r'
+            return Some(line)
+        line.push(b)
 
-fn dim_style() -> Style
-    var s: Style = style_plain()
-    s.fg = Color.Index(245 as u8)
-    s
-
-fn prompt_style() -> Style
-    var s: Style = style_plain()
-    s.bold = true
-    s.fg = Color.Index(6 as u8)
-    s
-
-fn status_style() -> Style
-    var s: Style = style_plain()
-    s.bold = true
-    s.fg = Color.Index(0 as u8)
-    s.bg = Color.Index(2 as u8)
-    s
-
-fn speaker_style(speaker: Speaker) -> Style
-    var s: Style = style_plain()
-    s.bold = true
-    match speaker
-        You => s.fg = Color.Index(6 as u8)
-        Steven => s.fg = Color.Index(2 as u8)
-        Tool => s.fg = Color.Index(3 as u8)
-        Note => s.fg = Color.Index(1 as u8)
-    s
-
-fn fit(text: StrView, width: i32) -> StrView
-    if width <= 0
-        return text.take(0)
-    let n: i64 = width as i64
-    if text.len() <= n
-        return text
-    text.take(n)
-
-fn is_cont(b: u8) -> bool
-    (b & 0xC0) == 0x80
-
-fn char_start(text: StrView, cursor: i64) -> i64
-    if cursor <= 0
-        return 0
-    var at: i64 = cursor - 1
-    while at > 0 and is_cont(text.get(at))
-        at -= 1
-    at
-
-fn char_end(text: StrView, cursor: i64) -> i64
-    if cursor >= text.len()
-        return text.len()
-    var at: i64 = cursor + 1
-    while at < text.len() and is_cont(text.get(at))
-        at += 1
-    at
-
-# Encode one Unicode scalar as UTF-8. A value past the scalar range is skipped.
-pub fn push_scalar(out: @&String, scalar: u32)
-    let n: i64 = scalar as i64
-    if n < 0 or n > 0x10FFFF or (n >= 0xD800 and n <= 0xDFFF)
-        return
-    if n < 0x80
-        out.push(n as u8)
-        return
-    if n < 0x800
-        out.push((0xC0 + (n / 64)) as u8)
-        out.push((0x80 + (n % 64)) as u8)
-        return
-    if n < 0x10000
-        out.push((0xE0 + (n / 4096)) as u8)
-        out.push((0x80 + ((n / 64) % 64)) as u8)
-        out.push((0x80 + (n % 64)) as u8)
-        return
-    out.push((0xF0 + (n / 262144)) as u8)
-    out.push((0x80 + ((n / 4096) % 64)) as u8)
-    out.push((0x80 + ((n / 64) % 64)) as u8)
-    out.push((0x80 + (n % 64)) as u8)
+# True for the keys that interrupt a turn: Esc and Ctrl-C.
+pub fn stops_a_turn(key: Key) -> bool
+    match key
+        Key.Escape => true
+        Key.Ctrl(c) => c == 'c'
+        _ => false

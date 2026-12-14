@@ -1,0 +1,199 @@
+# mcp_stdio: an MCP server that is a program the session starts, talking
+# JSON-RPC a line at a time on its stdin and stdout. Its stderr goes to
+# /dev/null, off the screen.
+#
+# A request waits for its own reply: notifications are skipped, and a
+# request the server makes of the client is refused. A server that does
+# not answer within the wait is stopped, and fails every request after.
+
+import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, PollFd, POLLIN, fd_open, pipe, poll }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.os.env { env_iter }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_WRONLY }
+import ritzlib.timer { now_millis }
+
+import lib.mcp_wire { Heard, McpError, hear, notify_text, request_text }
+import lib.process { spawn_at }
+
+pub struct StdioServer
+    child: Child
+    to: Fd                      # its stdin
+    from: Fd                    # its stdout
+    pending: String             # bytes read past the last whole line
+    next_id: i64
+    alive: bool
+
+impl StdioServer
+    # Send `method` with `params` (JSON text) and wait up to `wait_ms` for
+    # the reply with its id: the whole reply.
+    pub fn request(
+        self: @&StdioServer, method: StrView, params: StrView, wait_ms: i64
+    ) -> Result<Json, McpError>
+        if not self.alive
+            return Err(McpError.Closed)
+        self.next_id += 1
+        let id: i64 = self.next_id
+        let line: String = request_text(id, method, params)
+        self.send_line(line.as_view())?
+        let deadline: i64 = now_millis() + wait_ms
+        loop
+            let text: String = self.read_line(deadline)?
+            match hear(text.as_view(), id)
+                Heard.Reply(message) => return Ok(message)
+                Heard.Failed(why) => return Err(why)
+                Heard.Asked(refusal) => self.send_line(refusal.as_view())?
+                Heard.Other => pass
+
+    # Send a notification, which has no reply.
+    pub fn notify(self: @&StdioServer, method: StrView) -> Result<(), McpError>
+        let line: String = notify_text(method)
+        self.send_line(line.as_view())
+
+    # Write `text` and a newline to the server's stdin.
+    pub fn send_line(self: @&StdioServer, text: StrView) -> Result<(), McpError>
+        var line: String = string_from(text)
+        line.push('\n')
+        match self.to.write_all(line.as_view().as_bytes())
+            Ok(_) => Ok(())
+            Err(e) =>
+                self.stop()
+                Err(McpError.Io(e))
+
+    # The next whole line the server writes, without its newline.
+    pub fn read_line(self: @&StdioServer, deadline: i64) -> Result<String, McpError>
+        loop
+            let cut: i64 = self.pending.as_view().find_byte('\n')
+            if cut < self.pending.len()
+                let line: String = string_from(self.pending.as_view().take(cut))
+                let rest: String = string_from(self.pending.as_view().skip(cut + 1))
+                self.pending = rest
+                return Ok(line)
+            let left: i64 = deadline - now_millis()
+            if left <= 0
+                self.stop()
+                return Err(McpError.TimedOut)
+            self.fill(left)?
+
+    # Wait up to `wait_ms` for output, and add what one read gives.
+    fn fill(self: @&StdioServer, wait_ms: i64) -> Result<(), McpError>
+        var fds: [1]PollFd
+        fds[0] = PollFd { fd: self.from.raw(), events: POLLIN, revents: 0 }
+        let polled: [PollFd] = @fds
+        let ready: i32 = match poll(polled, wait_ms as i32)
+            Ok(n) => n
+            Err(e) =>
+                match e
+                    Intr => return Ok(())
+                    _ => return Err(McpError.Io(e))
+        if ready == 0
+            return Ok(())
+        var buf: [4096]u8
+        let scratch: [u8] = @buf
+        match self.from.read(scratch)
+            Ok(n) =>
+                if n == 0
+                    self.stop()
+                    return Err(McpError.Closed)
+                self.pending.push_span(scratch[0..n])
+                Ok(())
+            Err(e) =>
+                self.stop()
+                Err(McpError.Io(e))
+
+    # End the server: close its pipes, kill it and collect it.
+    pub fn stop(self: @&StdioServer)
+        if not self.alive
+            return
+        self.alive = false
+        quiet_close(@&self.to)
+        quiet_close(@&self.from)
+        match self.child.kill()
+            Ok(_) => pass
+            Err(_) => pass
+        match self.child.wait()
+            Ok(_) => pass
+            Err(_) => pass
+
+impl Drop for StdioServer
+    fn drop(self: @&StdioServer)
+        self.stop()
+
+# A close that fails has still released the descriptor (close(2)).
+fn quiet_close(f: @&Fd)
+    match f.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+# The pipe ends, named so a move out of pipe()'s result is explicit.
+struct Ends
+    read: Fd
+    write: Fd
+
+fn open_ends() -> Result<Ends, McpError>
+    match pipe()
+        Ok(p) => Ok(Ends { read: p.read, write: p.write })
+        Err(e) => Err(McpError.Spawn(e))
+
+# Start `program` with `args` in `dir`, its environment steven's with
+# `env` (KEY=VALUE) on top.
+pub fn spawn_stdio(
+    program_name: StrView, args: @Vec<String>, env: @Vec<String>, dir: StrView
+) -> Result<StdioServer, McpError>
+    let program: String = match find_command(program_name)
+        Some(p) => p
+        None => return Err(McpError.NoCommand(string_from(program_name)))
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(program_name)
+    for i in 0..args.len()
+        argv.push(args[i].as_view())
+    var vars: Vec<StrView> = vec_new<StrView>()
+    for entry in env_iter()
+        vars.push(entry)
+    for i in 0..env.len()
+        vars.push(env[i].as_view())
+    var input: Ends = open_ends()?
+    var output: Ends = match open_ends()
+        Ok(e) => e
+        Err(e) =>
+            quiet_close(@&input.read)
+            quiet_close(@&input.write)
+            return Err(e)
+    var sink: Fd = match fd_open("/dev/null", O_WRONLY, 0)
+        Ok(f) => f
+        Err(e) =>
+            quiet_close(@&input.read)
+            quiet_close(@&input.write)
+            quiet_close(@&output.read)
+            quiet_close(@&output.write)
+            return Err(McpError.Spawn(e))
+    var cmd: Command = command(program.as_view(), span_from_ptr<StrView>(argv.as_ptr(), argv.len()))
+    cmd.stdin_from(@input.read)
+    cmd.stdout_to(@output.write)
+    cmd.stderr_to(@sink)
+    if env.len() > 0
+        cmd.environment(span_from_ptr<StrView>(vars.as_ptr(), vars.len()))
+    let started: Result<Child, Errno> = spawn_at(dir, @cmd)
+    quiet_close(@&input.read)
+    quiet_close(@&output.write)
+    quiet_close(@&sink)
+    match started
+        Ok(child) =>
+            Ok(StdioServer {
+                child: child,
+                to: input.write,
+                from: output.read,
+                pending: string_new(),
+                next_id: 0,
+                alive: true,
+            })
+        Err(e) =>
+            quiet_close(@&input.write)
+            quiet_close(@&output.read)
+            Err(McpError.Spawn(e))

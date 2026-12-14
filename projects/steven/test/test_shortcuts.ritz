@@ -1,0 +1,148 @@
+# The prompt's shortcuts: `!command`, `#note` and `@path`, as functions and
+# in a session through the binary.
+import ritzlib.fs { chmod, is_file, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { json_emit_string }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture }
+
+import lib.api { Attachment }
+import lib.encode { file_block }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.shortcuts { Mentioned, mentioned_files, remember, shell_context, with_mentions }
+import lib.tool_fs { attachment_at, is_media }
+
+import test.support.workspace { put, scratch }
+
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_a_mention_attaches_the_file() -> i32
+    let ws: String = scratch("mention")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "src/a.txt", "ALPHA\n")
+    let got: String = with_mentions(ws.as_view(), "look at @src/a.txt, not @nothing.txt")
+    let a: String = path_join(ws.as_view(), "src/a.txt")
+    var want: String = string_from("look at @src/a.txt, not @nothing.txt\n\n<file path=\"")
+    format_into(@&want, "{a.as_view()}\">\nALPHA\n</file>")
+    assert got.as_view().eq(want.as_view()), "the prompt, then the file it names"
+    let plain: String = with_mentions(ws.as_view(), "no mentions here")
+    assert plain.as_view().eq("no mentions here"), "unchanged"
+    0
+
+[[test]]
+fn test_a_note_is_added_to_claude_md() -> i32
+    let ws: String = scratch("remember")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "CLAUDE.md", "# Rules\nBe brief.")
+    match remember(ws.as_view(), "Use tabs.")
+        Ok(path) =>
+            assert path.as_view().ends_with("/CLAUDE.md"), "the workspace's"
+        Err(_) =>
+            assert false, "it is written"
+    match read_file(path_join(ws.as_view(), "CLAUDE.md").as_view())
+        Ok(text) =>
+            assert text.as_view().eq("# Rules\nBe brief.\n- Use tabs.\n"), "a list item on a line of its own"
+        Err(_) =>
+            assert false, "it reads"
+    0
+
+[[test]]
+fn test_shell_context_names_the_command_and_its_output() -> i32
+    let got: String = shell_context("ls", "a\nb\n")
+    assert got.as_view().eq("<bash-input>ls</bash-input>\n<bash-stdout>a\nb\n</bash-stdout>"), "both"
+    0
+
+fn steven_bin() -> StrView
+    if is_file("build/debug/steven")
+        return "build/debug/steven"
+    "projects/steven/build/debug/steven"
+
+fn kv(name: StrView, value: StrView) -> String
+    var out: String = string_from(name)
+    format_into(@&out, "={value}")
+    out
+
+[[test]]
+fn test_the_shortcuts_in_a_session() -> i32
+    let ws: String = scratch("shortcuts-bin")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    put(ws.as_view(), "notes.txt", "NOTES_TEXT\n")
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [2]StrView = ["--scripted", script.as_view()]
+    let input: StrView = "!echo SHELL_SAID\n#Prefer small commits.\nsummarize @notes.txt\n"
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(input))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the session ends with the input"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            assert out.as_view().contains("SHELL_SAID"), "the command's output is shown"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    let body: StrView = sent.as_view()
+                    assert body.contains("<bash-input>echo SHELL_SAID</bash-input>"), "the command goes with the next prompt"
+                    assert body.contains("The user added to "), "the note is in the instructions"
+                    assert body.contains("NOTES_TEXT"), "the mentioned file is attached"
+                Err(_) =>
+                    assert false, "a request was logged"
+            match read_file(path_join(ws.as_view(), "CLAUDE.md").as_view())
+                Ok(text) =>
+                    assert text.as_view().eq("- Prefer small commits.\n"), "the note is saved"
+                Err(_) =>
+                    assert false, "CLAUDE.md is written"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+
+[[test]]
+fn test_a_mentioned_image_goes_with_the_prompt() -> i32
+    let ws: String = scratch("shortcuts-media")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "shot.png", "PNG")
+    put(ws.as_view(), "notes.txt", "notes")
+    put(ws.as_view(), "locked.png", "PNG")
+    let locked: String = path_join(ws.as_view(), "locked.png")
+    let _: bool = chmod(locked.as_view(), 0).is_ok()
+    assert is_media("a/b.PNG") and is_media("doc.pdf"), "images and PDFs"
+    assert not is_media("notes.txt") and not is_media("README"), "text is not"
+    let shot: String = path_join(ws.as_view(), "shot.png")
+    match attachment_at(shot.as_view())
+        Ok(file) =>
+            assert file_block(@file).as_view().eq("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"UE5H\"}}"), "an image block"
+        Err(_) =>
+            assert false, "an image attaches"
+    let mentioned: Mentioned = mentioned_files(ws.as_view(), "look at @shot.png and @notes.txt and @gone.png and @locked.png")
+    assert mentioned.files.len() == 1, "the image only"
+    assert mentioned.problems.len() == 1, "one that cannot be read is reported; a missing file is not named"
+    assert not with_mentions(ws.as_view(), "see @shot.png").as_view().contains("PNG"), "an image is not pasted in as text"
+    assert mentioned_files(ws.as_view(), "what is in it (@shot.png)?").files.len() == 1, "a mention in brackets"
+    assert mentioned_files(ws.as_view(), "a \"@shot.png\" and [@shot.png]").files.len() == 2, "in quotes and square brackets"
+    assert mentioned_files(ws.as_view(), "mail me@shot.png").files.len() == 0, "an @ inside a word is not a mention"
+    var session: Session = session_new("m", 64, 8)
+    session.set_root(ws.as_view())
+    var files: Vec<Attachment> = mentioned.files
+    session.attach(files.remove(0))
+    var transport: Scripted = scripted_new()
+    transport.push_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}")
+    let _: bool = run_user_turn(@&session, @&transport, "look").is_ok()
+    assert transport.request(0).contains("\"data\": \"UE5H\""), "sent with the prompt"
+    assert session.files.len() == 0, "and not again"
+    0

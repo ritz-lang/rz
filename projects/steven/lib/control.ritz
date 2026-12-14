@@ -1,0 +1,238 @@
+# control: what --input-format stream-json reads, and the SDK's control
+# messages both ways. The caller's user messages and control requests
+# (interrupt, set_model, set_permission_mode, initialize) arrive on stdin.
+# With --permission-prompt-tool stdio, Steven sends can_use_tool control
+# requests on stdout and reads the caller's control responses.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { wait_readable }
+
+import lib.encode { push_json_string }
+import lib.screen { read_stdin_line }
+
+const STDIN_FD: i32 = 0
+
+# Where --input-format stream-json reads its lines.
+pub trait InputLines
+    # The next line, without its newline; None at the end of the input.
+    fn next_line(self: @&Self) -> Option<String>
+
+# The process's stdin, a line at a time.
+pub struct StdinLines
+    lines: i64
+
+impl InputLines for StdinLines
+    fn next_line(self: @&StdinLines) -> Option<String>
+        self.lines += 1
+        read_stdin_line()
+
+# A control request the caller sent.
+pub struct ControlRequest
+    id: String
+    subtype: String             # interrupt, set_model, set_permission_mode, ...
+    value: String               # set_model's model, set_permission_mode's mode
+
+# One line of --input-format stream-json.
+pub enum StreamInput
+    User(String)                # a user message's text
+    Control(ControlRequest)
+    Reply(Json)                 # a control_response, to a request Steven sent
+    Other
+
+# What the input line `line` is.
+pub fn stream_input(line: StrView) -> StreamInput
+    let value: Json = match json_parse(line)
+        Ok(j) => j
+        Err(_) => return StreamInput.Other
+    match value.string_field("type").unwrap_or("")
+        "user" =>
+            match value.get_field("message")
+                Some(message) => StreamInput.User(message_text(message))
+                None => StreamInput.Other
+        "control_request" => StreamInput.Control(request_of(@value))
+        "control_response" => StreamInput.Reply(value)
+        _ => StreamInput.Other
+
+fn request_of(value: @Json) -> ControlRequest
+    var subtype: StrView = ""
+    var given: StrView = ""
+    match value.get_field("request")
+        Some(request) =>
+            subtype = request.string_field("subtype").unwrap_or("")
+            given = request.string_field("model").unwrap_or(request.string_field("mode").unwrap_or(""))
+        None => pass
+    ControlRequest {
+        id: string_from(value.string_field("request_id").unwrap_or("")),
+        subtype: string_from(subtype),
+        value: string_from(given),
+    }
+
+# A user message's text: its content when that is a string, else its text
+# blocks joined by blank lines.
+fn message_text(message: @Json) -> String
+    var out: String = string_new()
+    let content: @Json = match message.get_field("content")
+        Some(c) => c
+        None => return out
+    match content.get_string()
+        Some(s) =>
+            out.push_str(s)
+            return out
+        None => pass
+    for block in content.items()
+        match block.string_field("text")
+            Some(text) =>
+                if not out.is_empty()
+                    out.push_str("\n\n")
+                out.push_str(text)
+            None => pass
+    out
+
+# The control_response that says request `id` succeeded.
+pub fn control_success(id: StrView) -> String
+    var out: String = string_from("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":")
+    push_json_string(@&out, id)
+    out.push_str(",\"response\":{}}}")
+    out
+
+# The control_response that says request `id` failed, and `why`.
+pub fn control_error(id: StrView, why: StrView) -> String
+    var out: String = string_from("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":")
+    push_json_string(@&out, id)
+    out.push_str(",\"error\":")
+    push_json_string(@&out, why)
+    out.push_str("}}")
+    out
+
+# The can_use_tool control request `id` for the call of `name` with the
+# JSON `input`.
+pub fn permission_request(id: StrView, name: StrView, input: StrView) -> String
+    var out: String = string_from("{\"type\":\"control_request\",\"request_id\":")
+    push_json_string(@&out, id)
+    out.push_str(",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":")
+    push_json_string(@&out, name)
+    out.push_str(",\"input\":")
+    out.push_str(input)
+    out.push_str("}}")
+    out
+
+# The caller's answer in the control_response `reply` to request `id`:
+# Some(true) for allow, Some(false) for deny or an error; None when the
+# response answers another request.
+pub fn permission_answer(reply: @Json, id: StrView) -> Option<bool>
+    let response: @Json = match reply.get_field("response")
+        Some(r) => r
+        None => return None
+    if not response.string_field("request_id").unwrap_or("").eq(id)
+        return None
+    if not response.string_field("subtype").unwrap_or("").eq("success")
+        return Some(false)
+    match response.get_field("response")
+        Some(body) => Some(body.string_field("behavior").unwrap_or("").eq("allow"))
+        None => Some(false)
+
+# The control channel of a stream-json session: lines read during a turn
+# wait in `pending` for the turn to end.
+pub struct Control
+    live: bool                  # stdin carries stream-json input
+    stdio_permissions: bool     # --permission-prompt-tool stdio
+    pending: Vec<String>
+    asked: i64                  # can_use_tool requests sent
+    stopped: bool               # an interrupt arrived during this turn
+
+# A control channel; `live` when stdin carries stream-json input.
+pub fn control_new(live: bool, stdio_permissions: bool) -> Control
+    Control { live: live, stdio_permissions: stdio_permissions, pending: vec_new<String>(), asked: 0, stopped: false }
+
+# The next input line: one read during a turn first, then `input`'s. A
+# free function because a method cannot be generic (LANGUAGE_SPEC §9.4).
+pub fn next_input<I: InputLines>(control: @&Control, input: @&I) -> Option<String>
+    if control.pending.len() > 0
+        return Some(control.pending.remove(0))
+    input.next_line()
+
+impl Control
+    # True when the caller interrupted the turn: an interrupt request is
+    # answered, and any other line that is already there waits for the
+    # turn's end. Never blocks.
+    pub fn interrupted(self: @&Control) -> bool
+        if not self.live or self.stopped
+            return self.stopped
+        loop
+            match wait_readable(STDIN_FD, 0)
+                Ok(ready) =>
+                    if not ready
+                        return false
+                Err(_) => return false
+            let line: String = match read_stdin_line()
+                Some(l) => l
+                None => return false
+            if self.took_interrupt(line)
+                return true
+
+    # Start a turn: no interrupt yet.
+    pub fn begin_turn(self: @&Control)
+        self.stopped = false
+
+    # Ask the caller whether the call of `name` with the JSON `input` may
+    # run; None without --permission-prompt-tool stdio, or when the input
+    # ends first. An interrupt while waiting is a refusal.
+    pub fn permit(self: @&Control, name: StrView, input: StrView) -> Option<bool>
+        if not self.live or not self.stdio_permissions
+            return None
+        self.asked += 1
+        var id: String = string_new()
+        let n: i64 = self.asked
+        format_into(@&id, "steven-permission-{n}")
+        let request: String = permission_request(id.as_view(), name, input)
+        print("{request.as_view()}\n")
+        match self.answer_waiting(id.as_view())
+            Some(yes) => return Some(yes)
+            None => pass
+        loop
+            let line: String = match read_stdin_line()
+                Some(l) => l
+                None => return None
+            match stream_input(line.as_view())
+                StreamInput.Reply(reply) =>
+                    match permission_answer(@reply, id.as_view())
+                        Some(yes) => return Some(yes)
+                        None => pass
+                _ =>
+                    if self.took_interrupt(line)
+                        return Some(false)
+
+    # The answer to request `id` among the lines read already, taken out
+    # of them; None when none answers it.
+    fn answer_waiting(self: @&Control, id: StrView) -> Option<bool>
+        for i in 0..self.pending.len()
+            let answer: Option<bool> = answer_in(self.pending[i].as_view(), id)
+            if answer.is_some()
+                self.pending.remove_at(i)
+                return answer
+        None
+
+    # True when `line` is an interrupt request, which this answers; any
+    # other line is kept for after the turn.
+    fn took_interrupt(self: @&Control, line: String) -> bool
+        match stream_input(line.as_view())
+            StreamInput.Control(request) =>
+                if request.subtype.as_view().eq("interrupt")
+                    let reply: String = control_success(request.id.as_view())
+                    print("{reply.as_view()}\n")
+                    self.stopped = true
+                    return true
+            _ => pass
+        self.pending.push(line)
+        false
+
+# The answer to request `id` when `line` is its control_response; None
+# for any other line.
+fn answer_in(line: StrView, id: StrView) -> Option<bool>
+    match stream_input(line)
+        StreamInput.Reply(reply) => permission_answer(@reply, id)
+        _ => None

@@ -1,0 +1,165 @@
+# Transcripts: a session's conversation saved after each turn, and taken
+# up again by a later steven (--continue, --resume ID).
+import ritzlib.fs { list_dir, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { AttachKind, Attachment, Block, Role, Turn, turn_text }
+import lib.encode { encode_transcript }
+import lib.launch { Launch, Resume, launch_from }
+import lib.repl { Dirs, open_transcript }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.transcript { TranscriptError, Transcripts, parse_transcript, transcripts_for }
+
+import test.support.workspace { scratch }
+
+const KEPT: StrView = "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"look at a.png\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Reading.\"},{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.png\"}},{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{\"query\":\"q\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"a.png (image/png, 7 bytes)\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"UE5HREFUQQ==\"}}],\"is_error\":false},{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":\"failed\",\"is_error\":true}]}]"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_a_transcript_reads_back_as_it_was_written() -> i32
+    match parse_transcript(KEPT)
+        Ok(turns) =>
+            assert turns.len() == 3, "every turn"
+            assert turns[1].blocks.len() == 3, "text, a call, and a block kept whole"
+            let files: Span<Attachment> = turns[2].blocks[0].result_files()
+            assert files.len == 1, "the result's image"
+            match files[0].kind
+                AttachKind.Image => pass
+                AttachKind.Document =>
+                    assert false, "an image"
+            assert turns[2].blocks[0].result_output().unwrap_or("").eq("a.png (image/png, 7 bytes)"), "its text"
+            assert turns[2].blocks[1].result_is_error().unwrap_or(false), "an error result stays one"
+            let again: String = encode_transcript(@turns)
+            match parse_transcript(again.as_view())
+                Ok(twice) =>
+                    let round: String = encode_transcript(@twice)
+                    assert round.as_view().eq(again.as_view()), "writing and reading is the identity"
+                Err(_) =>
+                    assert false, "the written transcript reads"
+        Err(_) =>
+            assert false, "the transcript reads"
+    0
+
+[[test]]
+fn test_the_last_session_is_the_latest_started() -> i32
+    let cfg: String = scratch("transcript-store")
+    defer remove_dir_all(cfg.as_view())
+    let store: Transcripts = transcripts_for(cfg.as_view(), "/home/me/proj")
+    match store.latest()
+        Ok(_) =>
+            assert false, "nothing yet"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq("no earlier session for this workspace"), "said"
+    var one: Vec<Turn> = vec_new<Turn>()
+    one.push(turn_text(Role.User, "first"))
+    var two: Vec<Turn> = vec_new<Turn>()
+    two.push(turn_text(Role.User, "second"))
+    match store.save("100", @one)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "saved"
+    match store.save("2000", @two)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "saved"
+    match store.save("30", @one)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "saved"
+    assert store.latest().unwrap_or(string_new()).as_view().eq("2000"), "by start time, not by name or listing"
+    let folder: String = path_join(cfg.as_view(), "sessions/-home-me-proj")
+    match list_dir(folder.as_view())
+        Ok(names) =>
+            assert names.len() == 3, "a file each, in the workspace's folder"
+        Err(_) =>
+            assert false, "the folder is named for the workspace"
+    match store.load("100")
+        Ok(turns) =>
+            assert turns[0].blocks[0].text_view().unwrap_or("").eq("first"), "each session its own"
+        Err(_) =>
+            assert false, "loads"
+    match store.load("999")
+        Ok(_) =>
+            assert false, "no such session"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq("no session 999 for this workspace"), "named"
+    0
+
+# The launch `args` asks for.
+[[test_helper]]
+fn launched(args: Span<StrView>) -> Launch
+    match launch_from(args)
+        Ok(l) => l
+        Err(_) =>
+            assert false, "the command line parses"
+            launched(args)
+
+[[test]]
+fn test_a_session_is_saved_and_taken_up_again() -> i32
+    let cfg: String = scratch("transcript-resume")
+    defer remove_dir_all(cfg.as_view())
+    let dirs: Dirs = Dirs { workspace: "/w/proj", config: cfg.as_view(), share: "" }
+    let fresh_args: [1]StrView = ["steven"]
+    let fresh: Launch = launched(@fresh_args)
+    var first: Session = session_new("test-model", 64, 4)
+    match open_transcript(@&first, @fresh, @dirs)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a fresh transcript opens"
+    var transport: Scripted = scripted_new()
+    transport.push_reply(DONE)
+    match run_user_turn(@&first, @&transport, "remember 42")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn runs"
+    match first.save_transcript()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "saved"
+    let id: String = string_from(first.kept_id().unwrap_or(""))
+    let cont_args: [2]StrView = ["steven", "--continue"]
+    var later: Session = session_new("test-model", 64, 4)
+    let cont: Launch = launched(@cont_args)
+    match open_transcript(@&later, @cont, @dirs)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "--continue finds it"
+    assert later.turns.len() == 2, "the whole conversation"
+    assert later.turns[0].blocks[0].text_view().unwrap_or("").eq("remember 42"), "as it went"
+    assert later.kept_id().unwrap_or("").eq(id.as_view()), "and it goes on under its own id"
+    var next: Scripted = scripted_new()
+    next.push_reply(DONE)
+    match run_user_turn(@&later, @&next, "what was it?")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the next turn runs"
+    assert next.request(0).contains("remember 42"), "the model sees the earlier turns"
+    let by_id: [3]StrView = ["steven", "--resume", id.as_view()]
+    var again: Session = session_new("test-model", 64, 4)
+    let resumed: Launch = launched(@by_id)
+    match open_transcript(@&again, @resumed, @dirs)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "--resume ID finds it"
+    assert again.turns.len() == 2, "by its id"
+    let missing: [3]StrView = ["steven", "--resume", "1"]
+    var none: Session = session_new("test-model", 64, 4)
+    let absent: Launch = launched(@missing)
+    match open_transcript(@&none, @absent, @dirs)
+        Ok(_) =>
+            assert false, "no session 1"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq("no session 1 for this workspace"), "a refusal, not an empty session"
+    let dangling: [2]StrView = ["steven", "--resume"]
+    match launch_from(@dangling)
+        Ok(_) =>
+            assert false, "--resume needs an id"
+        Err(_) => pass
+    0

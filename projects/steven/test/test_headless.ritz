@@ -1,0 +1,716 @@
+# -p, Claude Code's print mode: the flags, the prompt, and one unattended
+# turn with the tools, through the library and through the binary.
+import ritzlib.fs { cwd, is_file, path_exists, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_emit_string, json_parse }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture }
+
+import lib.encode { turn_json }
+import lib.api { ApiError, HTTP_OVERLOADED, Role, Turn, status_error, turn_text }
+import lib.control { InputLines, StreamInput, control_success, stream_input }
+import lib.headless { Answer, print_prompt, run_headless, run_streamed, stream_line }
+import lib.launch { INTERACTIVE_TOKENS, Launch, Mode, launch_from }
+import lib.repl { Dirs }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+
+import test.support.workspace { put, scratch }
+
+const BASH_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"b1\",\"name\":\"Bash\",\"input\":{\"command\":\"echo ran > ran.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test_helper]]
+fn launched(args: Span<StrView>) -> Launch
+    match launch_from(args)
+        Ok(l) => l
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq(""), "the command line parses"
+            let none: [1]StrView = ["steven"]
+            launched(@none)
+
+# Why `args` is refused, or "" when it is not.
+fn refusal(args: Span<StrView>) -> String
+    match launch_from(args)
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_launch_takes_claude_codes_flags() -> i32
+    let args: [16]StrView = [
+        "steven", "-p", "--output-format", "json", "--max-turns", "3",
+        "--allowedTools", "Bash(git log:*) Edit", "--disallowed-tools", "WebFetch",
+        "--append-system-prompt", "Be brief.", "--permission-mode", "plan", "--scripted", "r.json",
+    ]
+    let launch: Launch = launched(@args)
+    assert launch.print, "-p"
+    assert launch.prints_json(), "json"
+    assert launch.max_turns == 3, "--max-turns"
+    assert launch.allowed.as_view().eq("Bash(git log:*) Edit"), "--allowedTools"
+    assert launch.disallowed.as_view().eq("WebFetch"), "--disallowed-tools"
+    assert launch.append_system.as_view().eq("Be brief."), "--append-system-prompt"
+    match launch.mode
+        Mode.Plan => pass
+        _ =>
+            assert false, "--permission-mode plan"
+    let with_prompt: [5]StrView = ["steven", "--print", "--scripted", "r.json", "hi"]
+    assert launched(@with_prompt).prompt.as_view().eq("hi"), "-p may run a script with a prompt"
+    assert launch.interactive_tokens() == INTERACTIVE_TOKENS, "the interactive budget by default"
+    let budget: [3]StrView = ["steven", "--max-tokens", "5"]
+    assert launched(@budget).interactive_tokens() == 5, "or --max-tokens"
+    assert launch.turn_limit(9) == 3, "--max-turns over the default"
+    assert launched(@budget).turn_limit(9) == 9, "the default otherwise"
+    let more: [7]StrView = ["steven", "--system-prompt", "Only this.", "--mcp-config", "a.json", "--mcp-config", "b.json"]
+    let given: Launch = launched(@more)
+    assert given.system.as_view().eq("Only this."), "--system-prompt"
+    assert given.mcp_configs.len() == 2, "--mcp-config, each one"
+    assert given.mcp_configs[1].as_view().eq("b.json"), "in order"
+    let skip: [2]StrView = ["steven", "--dangerously-skip-permissions"]
+    match launched(@skip).mode
+        Mode.Bypass => pass
+        _ =>
+            assert false, "--dangerously-skip-permissions bypasses"
+    let verbose: [4]StrView = ["steven", "-p", "--verbose", "hi"]
+    assert launched(@verbose).verbose, "--verbose"
+    let no_settings: [3]StrView = ["steven", "--settings", "/no/such/settings.json"]
+    assert refusal(@no_settings).as_view().eq("--settings does not take '/no/such/settings.json'"), "a settings file that is not there"
+    let missing: [3]StrView = ["steven", "--add-dir", "/no/such/dir"]
+    assert refusal(@missing).as_view().eq("--add-dir does not take '/no/such/dir'"), "a directory that is not there"
+    let format: [3]StrView = ["steven", "--output-format", "xml"]
+    assert refusal(@format).as_view().eq("--output-format does not take 'xml'"), "a format"
+    let turns: [3]StrView = ["steven", "--max-turns", "0"]
+    assert refusal(@turns).as_view().eq("--max-turns does not take '0'"), "a count"
+    let mode: [3]StrView = ["steven", "--permission-mode", "yolo"]
+    assert refusal(@mode).as_view().eq("--permission-mode does not take 'yolo'"), "a mode"
+    0
+
+[[test]]
+fn test_print_prompt_adds_what_was_piped() -> i32
+    match print_prompt("explain", "  some code\n")
+        Ok(p) =>
+            assert p.as_view().eq("explain\n\nsome code"), "the prompt, then the input"
+        Err(_) =>
+            assert false, "a prompt"
+    match print_prompt("", "only piped\n")
+        Ok(p) =>
+            assert p.as_view().eq("only piped"), "the input alone"
+        Err(_) =>
+            assert false, "a prompt"
+    match print_prompt("asked", "")
+        Ok(p) =>
+            assert p.as_view().eq("asked"), "the prompt alone"
+        Err(_) =>
+            assert false, "a prompt"
+    match print_prompt("", " \n")
+        Ok(_) =>
+            assert false, "nothing to run"
+        Err(e) =>
+            let why: String = e.describe()
+            assert why.as_view().eq("-p needs a prompt, as an argument or on stdin"), "said"
+    0
+
+# One -p turn in a scratch workspace, its config directory `cfg`, the
+# model's replies `replies`, under the command line `args`.
+struct Ran
+    answer: Answer
+    session: Session
+    transport: Scripted
+
+[[test_helper]]
+fn run_p(ws: StrView, cfg: StrView, args: Span<StrView>, replies: Span<StrView>) -> Ran
+    var transport: Scripted = scripted_new()
+    for reply in replies
+        transport.push_reply(reply)
+    let launch: Launch = launched(args)
+    var session: Session = session_new("test-model", 64, launch.turn_limit(8))
+    let dirs: Dirs = Dirs { workspace: ws, config: cfg, share: cfg }
+    let answer: Answer = run_headless(@&session, @&transport, @launch, @dirs, "go", "")
+    Ran { answer: answer, session: session, transport: transport }
+
+# What the model was told for its call `k` of the turn.
+fn told(ran: @Ran, k: i64) -> StrView
+    ran.session.turns[2 + 2 * k].blocks[0].result_output().unwrap_or("")
+
+[[test]]
+fn test_headless_runs_the_tools_and_answers() -> i32
+    let ws: String = scratch("headless-run")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-run-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let replies: [2]StrView = [BASH_CALL, DONE]
+    let text: [3]StrView = ["steven", "-p", "go"]
+    let plain: Ran = run_p(ws.as_view(), cfg.as_view(), @text, @replies)
+    assert plain.answer.text.as_view().eq("done"), "the final text"
+    assert not plain.answer.failed, "ok"
+    assert path_exists(path_join(ws.as_view(), "ran.txt").as_view()), "the tool ran"
+    let json: [5]StrView = ["steven", "-p", "--output-format", "json", "go"]
+    let as_json: Ran = run_p(ws.as_view(), cfg.as_view(), @json, @replies)
+    match json_parse(as_json.answer.text.as_view())
+        Ok(j) =>
+            assert j.string_field("type").unwrap_or("").eq("result"), "a result object"
+            assert j.string_field("subtype").unwrap_or("").eq("success"), "that succeeded"
+            assert j.string_field("result").unwrap_or("").eq("done"), "with the text"
+            match j.get_field("num_turns")
+                Some(n) =>
+                    assert n.get_number().unwrap_or(0) == 2, "in two replies"
+                None =>
+                    assert false, "num_turns"
+        Err(_) =>
+            assert false, "the answer is JSON"
+    0
+
+[[test]]
+fn test_headless_works_under_the_command_lines_rules() -> i32
+    let ws: String = scratch("headless-rules")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-rules-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let replies: [2]StrView = [BASH_CALL, DONE]
+    let denied: [5]StrView = ["steven", "-p", "--disallowedTools", "Bash", "go"]
+    let refused: Ran = run_p(ws.as_view(), cfg.as_view(), @denied, @replies)
+    assert told(@refused, 0).eq("Permission to use Bash has been denied by the settings."), "denied"
+    assert not path_exists(path_join(ws.as_view(), "ran.txt").as_view()), "not run"
+    let bounded: [7]StrView = ["steven", "-p", "--max-turns", "1", "--output-format", "json", "go"]
+    let stopped: Ran = run_p(ws.as_view(), cfg.as_view(), @bounded, @replies)
+    assert stopped.answer.failed, "one reply is not enough"
+    assert stopped.answer.text.as_view().contains("\"subtype\":\"error_max_turns\""), "said so"
+    let replaced: [5]StrView = ["steven", "-p", "--system-prompt", "ONLY_THIS_PROMPT", "go"]
+    let own: Ran = run_p(ws.as_view(), cfg.as_view(), @replaced, @replies)
+    assert own.transport.request(0).contains("ONLY_THIS_PROMPT"), "the given system prompt"
+    assert not own.transport.request(0).contains("<env>"), "in place of Steven's"
+    let appended: [5]StrView = ["steven", "-p", "--append-system-prompt", "APPENDED_LINE", "go"]
+    let told_more: Ran = run_p(ws.as_view(), cfg.as_view(), @appended, @replies)
+    assert told_more.transport.request(0).contains("APPENDED_LINE"), "in the system prompt"
+    let outside: String = scratch("headless-outside")
+    defer remove_dir_all(outside.as_view())
+    var call: String = string_from("{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"")
+    call.push_str(outside.as_view())
+    call.push_str("/far.txt\",\"content\":\"far\"}}],\"stop_reason\":\"tool_use\"}")
+    let writes: [2]StrView = [call.as_view(), DONE]
+    let asked: [3]StrView = ["steven", "-p", "go"]
+    let no_one: Ran = run_p(ws.as_view(), cfg.as_view(), @asked, @writes)
+    assert not path_exists(path_join(outside.as_view(), "far.txt").as_view()), "no one to approve it"
+    let plan: [5]StrView = ["steven", "-p", "--permission-mode", "plan", "go"]
+    let planned: Ran = run_p(ws.as_view(), cfg.as_view(), @plan, @writes)
+    assert not path_exists(path_join(outside.as_view(), "far.txt").as_view()), "plan mode holds it"
+    assert planned.session.is_planning(), "in plan mode"
+    let bypass: [5]StrView = ["steven", "-p", "--permission-mode", "bypassPermissions", "go"]
+    run_p(ws.as_view(), cfg.as_view(), @bypass, @writes)
+    assert path_exists(path_join(outside.as_view(), "far.txt").as_view()), "bypassPermissions writes it"
+    var near: String = string_from("{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"")
+    near.push_str(outside.as_view())
+    near.push_str("/near.txt\",\"content\":\"near\"}}],\"stop_reason\":\"tool_use\"}")
+    let near_writes: [2]StrView = [near.as_view(), DONE]
+    let added: [5]StrView = ["steven", "-p", "--add-dir", outside.as_view(), "go"]
+    let both: Ran = run_p(ws.as_view(), cfg.as_view(), @added, @near_writes)
+    assert path_exists(path_join(outside.as_view(), "near.txt").as_view()), "--add-dir lets it write there"
+    assert both.transport.request(0).contains("Additional working directory: "), "the model is told"
+    0
+
+[[test]]
+fn test_headless_trusts_the_users_settings_not_the_repositorys() -> i32
+    let ws: String = scratch("headless-trust")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-trust-cfg")
+    defer remove_dir_all(cfg.as_view())
+    put(cfg.as_view(), "settings.json", "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo USER_HOOK\"}]}]}}")
+    put(ws.as_view(), ".claude/settings.json", "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo REPO_HOOK\"}]}]}}")
+    let replies: [1]StrView = [DONE]
+    let args: [3]StrView = ["steven", "-p", "go"]
+    let ran: Ran = run_p(ws.as_view(), cfg.as_view(), @args, @replies)
+    assert ran.transport.request(0).contains("USER_HOOK"), "the user's hook runs"
+    assert not ran.transport.request(0).contains("REPO_HOOK"), "an untrusted repository's does not"
+    0
+
+fn steven_bin() -> StrView
+    if is_file("build/debug/steven")
+        return "build/debug/steven"
+    "projects/steven/build/debug/steven"
+
+fn kv(name: StrView, value: StrView) -> String
+    var out: String = string_from(name)
+    format_into(@&out, "={value}")
+    out
+
+[[test]]
+fn test_steven_dash_p_reads_stdin_and_prints_json() -> i32
+    let ws: String = scratch("headless-bin")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [6]StrView = ["-p", "--output-format", "json", "--scripted", script.as_view(), "summarize this"]
+    match exec_capture(steven_bin(), @args, @env, span_from_strview("PIPED_TEXT\n"))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "-p exits 0"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            assert out.as_view().starts_with("{\"type\":\"result\",\"subtype\":\"success\""), "the result object"
+            assert out.as_view().contains("\"result\":\"done\""), "the answer"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("summarize this\\n\\nPIPED_TEXT"), "the piped text after the prompt"
+                Err(_) =>
+                    assert false, "the request was logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+[[test]]
+fn test_a_stream_line_is_the_message_with_the_secret_redacted() -> i32
+    let turn: Turn = turn_text(Role.User, "the key is tok-SECRET-9")
+    let line: String = stream_line(@turn, "", "s1", "tok-SECRET-9")
+    assert line.as_view().eq("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"the key is [redacted]\"}]},\"parent_tool_use_id\":null,\"session_id\":\"s1\"}"), "the message, redacted"
+    let nested: String = stream_line(@turn, "toolu_9", "s1", "")
+    assert nested.as_view().contains(",\"parent_tool_use_id\":\"toolu_9\","), "a subagent's names its Task call"
+    let said: Turn = turn_text(Role.Assistant, "hi")
+    assert turn_json(@said).as_view().eq("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"), "one message"
+    0
+
+const GLOB_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"g1\",\"name\":\"Glob\",\"input\":{\"pattern\":\"*.md\"}}],\"stop_reason\":\"tool_use\"}"
+
+# The lines of `text`, without the last newline.
+fn lines_of(text: StrView) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = text.trim()
+    while not rest.is_empty()
+        let nl: i64 = rest.find_byte('\n')
+        out.push(rest.take(nl))
+        rest = rest.skip(if nl < rest.len() then nl + 1 else nl)
+    out
+
+[[test]]
+fn test_steven_dash_p_streams_a_line_per_message() -> i32
+    let ws: String = scratch("headless-stream")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(GLOB_CALL, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    put(ws.as_view(), "NOTES.md", "x")
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [4]StrView = [env_cfg.as_view(), env_ws.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [6]StrView = ["-p", "--output-format", "stream-json", "--scripted", script.as_view(), "list"]
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(""))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "-p exits 0"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            let lines: Vec<StrView> = lines_of(out.as_view())
+            assert lines.len() == 5, "init, the call, its result, the answer, the result"
+            assert lines[0].starts_with("{\"type\":\"system\",\"subtype\":\"init\""), "init first"
+            assert lines[0].contains("\"Glob\"") and lines[0].contains("\"permissionMode\":\"default\""), "the tools and the mode"
+            assert lines[1].starts_with("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\""), "the model's call"
+            assert lines[1].contains("\"name\":\"Glob\""), "naming the tool"
+            assert lines[2].starts_with("{\"type\":\"user\",\"message\":{\"role\":\"user\""), "the tool's result"
+            assert lines[2].contains("NOTES.md"), "what it found"
+            assert lines[3].contains("\"text\":\"done\""), "the answer"
+            assert lines[4].starts_with("{\"type\":\"result\",\"subtype\":\"success\""), "the result last"
+            for i in 0..lines.len()
+                match json_parse(lines[i])
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "each line is JSON"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+const BASH_ECHO: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"b1\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\",\"description\":\"Say hi\"}}],\"stop_reason\":\"tool_use\"}"
+
+[[test]]
+fn test_dash_p_takes_a_settings_file_and_reports_tools_when_verbose() -> i32
+    let ws: String = scratch("headless-settings")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(BASH_ECHO, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    put(ws.as_view(), "deny.json", "{\"permissions\":{\"deny\":[\"Bash\"]}}")
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let deny: String = path_join(ws.as_view(), "deny.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [7]StrView = ["-p", "--verbose", "--settings", deny.as_view(), "--scripted", script.as_view(), "go"]
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(""))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "-p exits 0"
+            var said: String = string_new()
+            said.push_span(span_from_vec<u8>(@got.out))
+            assert said.as_view().contains("steven: Bash(Say hi) (failed)\n"), "--verbose reports the call"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("Permission to use Bash has been denied by the settings."), "--settings' deny rule holds"
+                Err(_) =>
+                    assert false, "the requests were logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+[[test]]
+fn test_stream_json_input_lines() -> i32
+    match stream_input("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}")
+        StreamInput.User(text) =>
+            assert text.as_view().eq("hi"), "a string content"
+        _ =>
+            assert false, "a user message"
+    match stream_input("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\"},{\"type\":\"text\",\"text\":\"b\"}]}}")
+        StreamInput.User(text) =>
+            assert text.as_view().eq("a\n\nb"), "the text blocks"
+        _ =>
+            assert false, "a user message"
+    match stream_input("{\"type\":\"control_request\",\"request_id\":\"req_1\",\"request\":{\"subtype\":\"initialize\"}}")
+        StreamInput.Control(request) =>
+            assert request.id.as_view().eq("req_1"), "its id"
+            assert request.subtype.as_view().eq("initialize"), "its subtype"
+        _ =>
+            assert false, "a control request"
+    match stream_input("not json")
+        StreamInput.Other => pass
+        _ =>
+            assert false, "not a message"
+    assert control_success("req_1").as_view().eq("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{}}}"), "success"
+    let alone: [5]StrView = ["steven", "-p", "--input-format", "stream-json", "go"]
+    assert refusal(@alone).as_view().eq("--input-format does not take 'stream-json'"), "only with stream-json output"
+    let both: [6]StrView = ["steven", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
+    assert launched(@both).input_stream, "--input-format stream-json"
+    0
+
+[[test]]
+fn test_steven_dash_p_takes_messages_from_stdin() -> i32
+    let ws: String = scratch("headless-input")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(DONE, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [7]StrView = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--scripted", script.as_view()]
+    let input: StrView = "{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"initialize\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"FIRST_ASK\"}}\n\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"SECOND_ASK\"}]}}\n"
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(input))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "-p exits 0"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            let lines: Vec<StrView> = lines_of(out.as_view())
+            assert lines.len() == 6, "init, the control response, then a reply and a result for each message"
+            assert lines[0].contains("\"subtype\":\"init\""), "init"
+            assert lines[1].contains("\"request_id\":\"r1\""), "the control request answered"
+            assert lines[2].starts_with("{\"type\":\"assistant\""), "the first reply"
+            assert lines[3].starts_with("{\"type\":\"result\""), "its result"
+            assert lines[5].starts_with("{\"type\":\"result\""), "the second result"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("SECOND_ASK"), "the second message was sent"
+                    let first: i64 = sent.as_view().find("FIRST_ASK")
+                    assert sent.as_view().skip(first + 1).contains("FIRST_ASK"), "the second request carries the first message too"
+                Err(_) =>
+                    assert false, "the requests were logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+# -p with `args`, its first `overloads` calls overloaded and the next `DONE`.
+fn overloaded_run(ws: StrView, cfg: StrView, args: Span<StrView>, overloads: i64) -> Ran
+    var transport: Scripted = scripted_new()
+    for i in 0..overloads
+        transport.push_overloaded()
+    transport.push_reply(DONE)
+    let launch: Launch = launched(args)
+    var session: Session = session_new("claude-haiku-5-5", 64, launch.turn_limit(8))
+    let dirs: Dirs = Dirs { workspace: ws, config: cfg, share: cfg }
+    let answer: Answer = run_headless(@&session, @&transport, @launch, @dirs, "go", "")
+    Ran { answer: answer, session: session, transport: transport }
+
+[[test]]
+fn test_dash_p_falls_back_when_the_model_is_overloaded() -> i32
+    let ws: String = scratch("headless-fallback")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-fallback-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let args: [4]StrView = ["steven", "-p", "--fallback-model", "sonnet"]
+    let ran: Ran = overloaded_run(ws.as_view(), cfg.as_view(), @args, 1)
+    assert not ran.answer.failed, "the fallback answers"
+    assert ran.answer.text.as_view().eq("done"), "with its reply"
+    assert ran.transport.calls() == 2, "the call is sent again"
+    assert ran.transport.request(0).contains("\"model\":\"claude-haiku-5-5\""), "first to the model asked for"
+    assert ran.transport.request(1).contains("\"model\":\"claude-sonnet-5-5\""), "then to the fallback"
+    let plain: [2]StrView = ["steven", "-p"]
+    let alone: Ran = overloaded_run(ws.as_view(), cfg.as_view(), @plain, 1)
+    assert alone.answer.failed, "with no fallback the overload is the answer"
+    assert alone.answer.text.as_view().eq("http 529: overloaded"), "said as the API said it"
+    assert alone.transport.calls() == 1, "and not sent again"
+    let twice: Ran = overloaded_run(ws.as_view(), cfg.as_view(), @args, 2)
+    assert twice.answer.failed, "an overloaded fallback is the answer"
+    assert twice.transport.calls() == 2, "it falls back once"
+    let interactive: [3]StrView = ["steven", "--fallback-model", "sonnet"]
+    let attended: Ran = overloaded_run(ws.as_view(), cfg.as_view(), @interactive, 1)
+    assert attended.transport.calls() == 1, "only -p falls back, as Claude Code's does"
+    let bad: [3]StrView = ["steven", "--fallback-model", "gpt"]
+    assert refusal(@bad).as_view().contains("gpt"), "a model that is not one"
+    0
+
+[[test]]
+fn test_a_fallback_to_the_model_in_use_is_no_fallback() -> i32
+    var transport: Scripted = scripted_new()
+    transport.push_overloaded()
+    transport.push_reply(DONE)
+    var session: Session = session_new("claude-haiku-5-5", 64, 8)
+    session.set_fallback("claude-haiku-5-5")
+    match run_user_turn(@&session, @&transport, "go")
+        Ok(_) =>
+            assert false, "the overload stands"
+        Err(_) => pass
+    assert transport.calls() == 1, "and is not sent again"
+    0
+
+[[test]]
+fn test_status_error_names_an_overload() -> i32
+    match status_error(HTTP_OVERLOADED, string_from("http 529"))
+        ApiError.Overloaded(text) =>
+            assert text.as_view().eq("http 529"), "its text"
+        _ =>
+            assert false, "529 is an overload"
+    match status_error(500, string_from("http 500"))
+        ApiError.Remote(_) => pass
+        _ =>
+            assert false, "500 is not"
+    0
+
+# Input lines from a list, for run_streamed.
+struct Script
+    lines: Vec<StrView>
+    at: i64
+
+impl InputLines for Script
+    fn next_line(self: @&Script) -> Option<String>
+        if self.at >= self.lines.len()
+            return None
+        self.at += 1
+        Some(string_from(self.lines[self.at - 1]))
+
+[[test]]
+fn test_run_streamed_runs_a_turn_per_message_and_reports_the_last() -> i32
+    let ws: String = scratch("headless-streamed")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-streamed-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let flags: [6]StrView = ["steven", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
+    let launch: Launch = launched(@flags)
+    assert launch.streams_out(), "stream-json out"
+    var transport: Scripted = scripted_new()
+    transport.push_reply(DONE)
+    var session: Session = session_new("test-model", 64, 8)
+    let dirs: Dirs = Dirs { workspace: ws.as_view(), config: cfg.as_view(), share: cfg.as_view() }
+    var input: Script = Script { lines: vec_new<StrView>(), at: 0 }
+    input.lines.push("{\"type\":\"user\",\"message\":{\"content\":\"one\"}}")
+    input.lines.push("{\"type\":\"user\",\"message\":{\"content\":\"two\"}}")
+    let failed: bool = run_streamed(@&session, @&transport, @launch, @dirs, "", @&input)
+    assert transport.calls() == 2, "a call for each message"
+    assert failed, "the second had no reply left: the last turn failed"
+    0
+
+const ASK_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"q1\",\"name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"Which colour?\",\"header\":\"Colour\",\"options\":[{\"label\":\"Red\",\"description\":\"warm\"},{\"label\":\"Blue\",\"description\":\"cool\"}],\"multiSelect\":false}]}}],\"stop_reason\":\"tool_use\"}"
+
+[[test]]
+fn test_a_pipe_answers_a_question_with_the_next_line() -> i32
+    let ws: String = scratch("pipe-ask")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(ASK_CALL, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [2]StrView = ["--scripted", script.as_view()]
+    match exec_capture(steven_bin(), @args, @env, span_from_strview("pick a colour\n2\n"))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the session ends with the input"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            assert out.as_view().contains("Which colour?"), "the question is shown"
+            assert out.as_view().contains("you Blue"), "and the line taken as its answer"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("\\\"Which colour?\\\"=\\\"Blue\\\""), "the model gets the answer"
+                Err(_) =>
+                    assert false, "the requests were logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+[[test]]
+fn test_headless_starts_the_mcp_servers_the_command_line_names() -> i32
+    let ws: String = scratch("headless-mcp")
+    defer remove_dir_all(ws.as_view())
+    let cfg: String = scratch("headless-mcp-cfg")
+    defer remove_dir_all(cfg.as_view())
+    let here: String = match cwd()
+        Ok(d) => d
+        Err(_) => string_new()
+    let script: String = path_join(here.as_view(), "test/support/fake_mcp.sh")
+    var config: String = string_new()
+    format_into(@&config, "\{\"mcpServers\":\{\"fake\":\{\"command\":\"sh\",\"args\":[\"{script.as_view()}\"]\}\}\}")
+    put(ws.as_view(), "extra/servers.json", config.as_view())
+    let file: String = path_join(ws.as_view(), "extra/servers.json")
+    let replies: [1]StrView = [DONE]
+    let args: [5]StrView = ["steven", "-p", "--mcp-config", file.as_view(), "go"]
+    let ran: Ran = run_p(ws.as_view(), cfg.as_view(), @args, @replies)
+    assert ran.transport.request(0).contains("mcp__fake__echo"), "its tools are offered"
+    0
+
+
+# Run the binary as an SDK caller does: -p with stream-json both ways,
+# `flags` after those, `input` on stdin, the replies `replies` scripted.
+# Its stdout and stderr, and the requests it sent, in `ws`.
+fn sdk_run(ws: StrView, flags: Span<StrView>, replies: Span<StrView>, input: StrView) -> SdkRun
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    for i in 0..replies.len
+        if i > 0
+            buf.push(',')
+        json_emit_string(replies[i], @&buf)
+    buf.push(']')
+    var script_text: String = string_new()
+    script_text.push_span(span_from_vec<u8>(@buf))
+    put(ws, "cfg/replies.json", script_text.as_view())
+    let cfg: String = path_join(ws, "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let work: String = path_join(ws, "ws")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", work.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    var args: Vec<StrView> = vec_new<StrView>()
+    let base: [7]StrView = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--scripted", script.as_view()]
+    for word in base
+        args.push(word)
+    for i in 0..flags.len
+        args.push(flags[i])
+    var out: String = string_new()
+    var status: i32 = 0 - 1
+    match exec_capture(steven_bin(), span_from_vec<StrView>(@args), @env, span_from_strview(input))
+        Ok(got) =>
+            status = got.status.exit_code
+            out.push_span(span_from_vec<u8>(@got.out))
+        Err(_) => pass
+    let sent: String = match read_file(log.as_view())
+        Ok(t) => t
+        Err(_) => string_new()
+    SdkRun { status: status, out: out, sent: sent }
+
+struct SdkRun
+    status: i32
+    out: String
+    sent: String
+
+const ASK_BASH: StrView = "{\"permissions\":{\"ask\":[\"Bash\"]}}"
+
+[[test]]
+fn test_stdio_permission_prompts_ask_the_caller_and_control_requests_change_the_session() -> i32
+    let ws: String = scratch("headless-control")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "ws/.claude/settings.local.json", ASK_BASH)
+    let replies: [4]StrView = [BASH_CALL, DONE, BASH_CALL, DONE]
+    let flags: [2]StrView = ["--permission-prompt-tool", "stdio"]
+    let input: StrView = "{\"type\":\"user\",\"message\":{\"content\":\"one\"}}\n{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"steven-permission-1\",\"response\":{\"behavior\":\"allow\"}}}\n{\"type\":\"control_request\",\"request_id\":\"m1\",\"request\":{\"subtype\":\"set_model\",\"model\":\"sonnet\"}}\n{\"type\":\"control_request\",\"request_id\":\"m2\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"sideways\"}}\n{\"type\":\"user\",\"message\":{\"content\":\"two\"}}\n{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"steven-permission-2\",\"response\":{\"behavior\":\"deny\"}}}\n"
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, input)
+    assert ran.status == 0, "it exits 0"
+    let out: StrView = ran.out.as_view()
+    assert out.contains("\"request_id\":\"steven-permission-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\""), "the caller is asked"
+    assert out.contains("\"subtype\":\"success\",\"request_id\":\"m1\""), "set_model is answered"
+    assert out.contains("\"subtype\":\"error\",\"request_id\":\"m2\""), "an unknown mode is an error"
+    assert out.contains("The user doesn't want to proceed"), "a deny refuses the call"
+    let ran_file: String = path_join(ws.as_view(), "ws/ran.txt")
+    assert is_file(ran_file.as_view()), "an allow runs it"
+    assert ran.sent.as_view().contains("\"model\":\"claude-sonnet-5-5\""), "the later requests go to the new model"
+    0
+
+[[test]]
+fn test_an_interrupt_request_stops_the_turn_and_is_answered() -> i32
+    let ws: String = scratch("headless-interrupt")
+    defer remove_dir_all(ws.as_view())
+    let replies: [1]StrView = [DONE]
+    let flags: [1]StrView = ["--replay-user-messages"]
+    let input: StrView = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n{\"type\":\"control_request\",\"request_id\":\"stop1\",\"request\":{\"subtype\":\"interrupt\"}}\n"
+    let ran: SdkRun = sdk_run(ws.as_view(), @flags, @replies, input)
+    let out: StrView = ran.out.as_view()
+    assert out.contains("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"go\"}]}"), "the message is replayed"
+    assert out.contains("\"subtype\":\"success\",\"request_id\":\"stop1\""), "the interrupt is answered"
+    assert ran.sent.is_empty(), "no model call is made"
+    0
+
+[[test]]
+fn test_the_new_print_flags() -> i32
+    let json_settings: [5]StrView = ["steven", "-p", "--settings", "{\"permissions\":{}}", "go"]
+    assert launched(@json_settings).settings.len() == 1, "--settings takes JSON text"
+    let replay_alone: [3]StrView = ["steven", "-p", "--replay-user-messages"]
+    assert refusal(@replay_alone).as_view().eq("--replay-user-messages needs --input-format stream-json"), "replay needs streamed input"
+    let stdio_alone: [4]StrView = ["steven", "-p", "--permission-prompt-tool", "stdio"]
+    assert refusal(@stdio_alone).as_view().contains("--permission-prompt-tool"), "stdio needs streamed input"
+    let by_tool: [4]StrView = ["steven", "-p", "--permission-prompt-tool", "mcp__gate__ask"]
+    assert launched(@by_tool).prompt_tool.as_view().eq("mcp__gate__ask"), "an MCP tool"
+    let bad_tool: [4]StrView = ["steven", "-p", "--permission-prompt-tool", "ask"]
+    assert refusal(@bad_tool).as_view().contains("ask"), "neither stdio nor a tool"
+    let no_dir: [3]StrView = ["steven", "--plugin-dir", "/no/such/plugin"]
+    assert refusal(@no_dir).as_view().contains("/no/such/plugin"), "a plugin directory that is not there"
+    0

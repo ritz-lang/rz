@@ -1,157 +1,489 @@
 # tools: the tools a turn offers the model, and how a tool_use block runs.
 #
-# Each tool's work lives in its own module: the file tools in tool_fs, grep
-# in tool_grep, command and rz in tool_run. Every path they take stays
-# inside the workspace root (tool_core). ping answers "pong" and touches
-# nothing; the disconnected fixture uses it so a launch can prove the tool
-# round without a file.
+# The tools are Claude Code's, by the same names and input fields, so a
+# model that knows that harness knows this one. Each tool's work lives in
+# its own module: the file tools in tool_fs, Glob in tool_walk, Grep in
+# tool_grep, Bash in tool_run, TodoWrite in todo, WebFetch in web. web_search is the API's
+# own tool: the request names it and the server runs it. Reading may go anywhere; writing stays under
+# the workspace root (tool_core). Ping answers "pong" and touches nothing;
+# the disconnected fixture uses it so a launch can prove the tool round
+# without a file.
 
+import ritzlib.path { path_resolve }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json }
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.tool_core { ToolOutcome, tool_ok }
-import lib.tool_fs { run_edit, run_list, run_read, run_write }
+import lib.tool_core { Reach, ToolOutcome, outside_target, tool_ok }
+import lib.tool_fs { Seen, run_edit, run_multi_edit, run_read, run_write, seen_new }
 import lib.tool_grep { run_grep }
-import lib.tool_run { run_command, run_rz }
+import lib.checkpoints { Checkpoints, checkpoints_new }
+import lib.sandbox { Sandbox, sandbox_off }
+import lib.tool_run { Shells, run_bash, shells_new }
+import lib.tool_walk { run_glob }
+import lib.agents { Agent, find_agent, load_agents, task_description, task_schema }
+import lib.mcp { Mcp, mcp_new }
+import lib.mcp_http { HttpLink }
+import lib.mcp_wire { McpError, ServerSpec }
+import lib.notebook { run_notebook_edit }
+import lib.todo { TodoList, todo_list_new }
+import lib.web { Web }
 
-const READ_DESC: StrView = "Read a UTF-8 file under the workspace root."
-const WRITE_DESC: StrView = "Write a UTF-8 file under the workspace root."
-const COMMAND_DESC: StrView = "Run a program. argv is the program then its arguments. cwd is optional, relative to the workspace. timeout_s (default 120, at most 1800) kills a run that takes longer; the result then says so and keeps the output so far."
-const LIST_DESC: StrView = "List a directory under the workspace root, one path per line, relative to the root; a directory ends in /. path is optional (default the root). Without glob, one level is listed. With glob, the whole tree below path is walked and only matching paths are listed: a pattern without / (*.ritz) matches names at any depth, one with / (src/**/*.ritz) matches the whole relative path. build and .git are not entered and symlinks are left out. At most 500 entries."
-const GREP_DESC: StrView = "Search files under the workspace root for lines matching a POSIX extended regular expression: ( ) | + ? are operators, and ^ and $ anchor each line. Each match is path:line:text. path is a file or a directory (default the root); glob filters file names as list's does; ignore_case folds ASCII letters. Binary files, build and .git are skipped. At most 200 lines."
-const EDIT_DESC: StrView = "Replace text in one UTF-8 file under the workspace root. old must occur exactly once (copy it from read, whitespace included, with enough surrounding lines to be unique) and is replaced by new. Set replace_all to replace every occurrence."
-const RZ_DESC: StrView = "Run rz, the Ritz workspace tool. args are its arguments: [\"new\",\"NAME\"] creates a project, then [\"build\"], [\"run\",\"--\",ARGS...], [\"test\"], [\"clean\"] or [\"list\"] with cwd set to the project directory (relative to the workspace; default the root). Only those subcommands run, and never --all. timeout_s (default 120, at most 1800) kills a run that takes longer: a first build also compiles the libraries the project imports, so give it 600."
-const SKILL_DESC: StrView = "Fetch a skill's instructions by name. The system prompt lists the skills and what each is for."
-const PING_DESC: StrView = "Answer a fixture probe. Takes no input."
+# A tool the registry can offer.
+pub enum ToolKind
+    Read
+    Write
+    Edit
+    MultiEdit
+    NotebookEdit
+    Glob
+    Grep
+    Bash
+    BashOutput
+    KillShell
+    TodoWrite
+    WebFetch                    # offered only once the binary hands over a Web
+    WebSearch                   # run by the API, not here
+    Task                        # a subagent, run by the session
+    ExitPlanMode                # answered by the session: the user approves a plan
+    ListMcpResources            # offered once an MCP server offers resources
+    ReadMcpResource
+    AskUserQuestion             # answered by the session, through its trace
+    Skill                       # answered by the session from its skill book
+    Ping
 
-const READ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
-const WRITE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"
-const COMMAND_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800}},\"required\":[\"argv\"]}"
-const LIST_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}}}"
-const GREP_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}"
-const EDIT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"]}"
-const RZ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1},\"cwd\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800}},\"required\":[\"args\"]}"
-const SKILL_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+# The coding tools an interactive session offers, in the order it lists them.
+pub const CODING_TOOLS: [11]ToolKind = [
+    ToolKind.Read, ToolKind.Write, ToolKind.Edit, ToolKind.MultiEdit, ToolKind.NotebookEdit,
+    ToolKind.Glob, ToolKind.Grep, ToolKind.Bash, ToolKind.BashOutput, ToolKind.KillShell,
+    ToolKind.TodoWrite,
+]
+
+# The tool called `name`, or None for a name no tool has.
+pub fn tool_kind(name: StrView) -> Option<ToolKind>
+    match name
+        "Read" => Some(ToolKind.Read)
+        "Write" => Some(ToolKind.Write)
+        "Edit" => Some(ToolKind.Edit)
+        "MultiEdit" => Some(ToolKind.MultiEdit)
+        "NotebookEdit" => Some(ToolKind.NotebookEdit)
+        "Glob" => Some(ToolKind.Glob)
+        "Grep" => Some(ToolKind.Grep)
+        "Bash" => Some(ToolKind.Bash)
+        "BashOutput" => Some(ToolKind.BashOutput)
+        "KillShell" => Some(ToolKind.KillShell)
+        "TodoWrite" => Some(ToolKind.TodoWrite)
+        "WebFetch" => Some(ToolKind.WebFetch)
+        "web_search" => Some(ToolKind.WebSearch)
+        "Task" => Some(ToolKind.Task)
+        "ExitPlanMode" => Some(ToolKind.ExitPlanMode)
+        "ListMcpResourcesTool" => Some(ToolKind.ListMcpResources)
+        "ReadMcpResourceTool" => Some(ToolKind.ReadMcpResource)
+        "AskUserQuestion" => Some(ToolKind.AskUserQuestion)
+        "Skill" => Some(ToolKind.Skill)
+        "Ping" => Some(ToolKind.Ping)
+        _ => None
+
+impl ToolKind
+    # The name the model calls it by.
+    pub fn name(self: ToolKind) -> StrView
+        match self
+            ToolKind.Read => "Read"
+            ToolKind.Write => "Write"
+            ToolKind.Edit => "Edit"
+            ToolKind.MultiEdit => "MultiEdit"
+            ToolKind.NotebookEdit => "NotebookEdit"
+            ToolKind.Glob => "Glob"
+            ToolKind.Grep => "Grep"
+            ToolKind.Bash => "Bash"
+            ToolKind.BashOutput => "BashOutput"
+            ToolKind.KillShell => "KillShell"
+            ToolKind.TodoWrite => "TodoWrite"
+            ToolKind.WebFetch => "WebFetch"
+            ToolKind.WebSearch => "web_search"
+            ToolKind.Task => "Task"
+            ToolKind.ExitPlanMode => "ExitPlanMode"
+            ToolKind.ListMcpResources => "ListMcpResourcesTool"
+            ToolKind.ReadMcpResource => "ReadMcpResourceTool"
+            ToolKind.AskUserQuestion => "AskUserQuestion"
+            ToolKind.Skill => "Skill"
+            ToolKind.Ping => "Ping"
+
+    pub fn description(self: ToolKind) -> StrView
+        match self
+            ToolKind.Read => READ_DESC
+            ToolKind.Write => WRITE_DESC
+            ToolKind.Edit => EDIT_DESC
+            ToolKind.MultiEdit => MULTI_EDIT_DESC
+            ToolKind.NotebookEdit => NOTEBOOK_EDIT_DESC
+            ToolKind.Glob => GLOB_DESC
+            ToolKind.Grep => GREP_DESC
+            ToolKind.Bash => BASH_DESC
+            ToolKind.BashOutput => BASH_OUTPUT_DESC
+            ToolKind.KillShell => KILL_SHELL_DESC
+            ToolKind.TodoWrite => TODO_WRITE_DESC
+            ToolKind.WebFetch => WEB_FETCH_DESC
+            ToolKind.WebSearch => ""
+            ToolKind.Task => TASK_DESC
+            ToolKind.ExitPlanMode => EXIT_PLAN_DESC
+            ToolKind.ListMcpResources => LIST_RESOURCES_DESC
+            ToolKind.ReadMcpResource => READ_RESOURCE_DESC
+            ToolKind.AskUserQuestion => ASK_DESC
+            ToolKind.Skill => SKILL_DESC
+            ToolKind.Ping => PING_DESC
+
+    # The input_schema object, as JSON text.
+    pub fn schema(self: ToolKind) -> StrView
+        match self
+            ToolKind.Read => READ_SCHEMA
+            ToolKind.Write => WRITE_SCHEMA
+            ToolKind.Edit => EDIT_SCHEMA
+            ToolKind.MultiEdit => MULTI_EDIT_SCHEMA
+            ToolKind.NotebookEdit => NOTEBOOK_EDIT_SCHEMA
+            ToolKind.Glob => GLOB_SCHEMA
+            ToolKind.Grep => GREP_SCHEMA
+            ToolKind.Bash => BASH_SCHEMA
+            ToolKind.BashOutput => BASH_OUTPUT_SCHEMA
+            ToolKind.KillShell => KILL_SHELL_SCHEMA
+            ToolKind.TodoWrite => TODO_WRITE_SCHEMA
+            ToolKind.WebFetch => WEB_FETCH_SCHEMA
+            ToolKind.WebSearch => ""
+            ToolKind.Task => TASK_SCHEMA
+            ToolKind.ExitPlanMode => EXIT_PLAN_SCHEMA
+            ToolKind.ListMcpResources => LIST_RESOURCES_SCHEMA
+            ToolKind.ReadMcpResource => READ_RESOURCE_SCHEMA
+            ToolKind.AskUserQuestion => ASK_SCHEMA
+            ToolKind.Skill => SKILL_SCHEMA
+            ToolKind.Ping => PING_SCHEMA
+
+    # The input field naming the file a tool changes; None for a tool that
+    # changes no file.
+    pub fn written_path(self: ToolKind) -> Option<StrView>
+        match self
+            ToolKind.Write | ToolKind.Edit | ToolKind.MultiEdit => Some("file_path")
+            ToolKind.NotebookEdit => Some("notebook_path")
+            _ => None
+
+    # The whole entry for a tool the API runs itself, or None for one the
+    # session runs, which the request describes by name, text and schema.
+    pub fn server_entry(self: ToolKind) -> Option<StrView>
+        match self
+            ToolKind.WebSearch => Some(WEB_SEARCH_ENTRY)
+            _ => None
+
+const READ_DESC: StrView = "Reads a file from the local filesystem. file_path is absolute, or relative to the workspace root; any file the process can open may be read. By default it reads up to 2000 lines from the start of the file; offset (the line to start at, from 1) and limit (how many lines) read part of a long file, and a file over 256 KiB must be read that way. Lines longer than 2000 characters are cut. The result numbers each line as cat -n does (the number, a tab, the line). A directory or a binary file is an error. Read a file before you Edit or Write it; read several files at once when you will need them."
+const WRITE_DESC: StrView = "Writes a file under the workspace root, replacing it if it exists and creating missing parent directories. A file that exists must have been Read in this session first. Prefer Edit for a change to an existing file; Write is for new files and complete rewrites."
+const EDIT_DESC: StrView = "Performs an exact string replacement in a file under the workspace root. Read the file first. old_string must match the file exactly, whitespace and indentation included (copy it from Read's output, after the line number and tab), and must be unique unless replace_all is set; give enough surrounding text to make it unique. new_string must differ from old_string. An empty old_string creates a new file whose text is new_string."
+const MULTI_EDIT_DESC: StrView = "Makes several exact string replacements in one file under the workspace root, in order, each applied to the result of the one before. Every edit follows Edit's rules; if any fails, none is applied. Prefer it to several Edit calls on one file."
+const GLOB_DESC: StrView = "Fast file pattern matching. pattern is a glob matched against each file's path relative to path (default the workspace root): * and ? stay within one directory, ** spans directories, so \"**/*.ritz\" finds Ritz files at any depth and \"src/*.ritz\" only those directly in src. Returns matching file paths, most recently modified first, at most 100. Hidden directories, build and node_modules are not entered."
+const NOTEBOOK_EDIT_DESC: StrView = "Replaces the source of one cell of a Jupyter notebook (.ipynb), inserts a new cell, or deletes one. notebook_path is the notebook, which you must Read first. cell_id is the cell's id (or its 0-based index); with edit_mode \"insert\" the new cell goes after it, or first when cell_id is omitted, and cell_type is required. edit_mode is \"replace\" (default), \"insert\" or \"delete\". Replacing a code cell's source clears its outputs."
+const NOTEBOOK_EDIT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"notebook_path\":{\"type\":\"string\",\"description\":\"The notebook to edit\"},\"cell_id\":{\"type\":\"string\",\"description\":\"The cell to edit, or to insert after\"},\"new_source\":{\"type\":\"string\",\"description\":\"The cell's new source\"},\"cell_type\":{\"type\":\"string\",\"enum\":[\"code\",\"markdown\"]},\"edit_mode\":{\"type\":\"string\",\"enum\":[\"replace\",\"insert\",\"delete\"]}},\"required\":[\"notebook_path\",\"new_source\"]}"
+const GREP_DESC: StrView = "Searches file contents with a regular expression (Extended syntax: ( ) | + ? {n,m} are operators; \\d \\s \\w \\b are classes and a word boundary; ^ and $ anchor each line). path is a file or directory (default the workspace root). glob filters files (\"*.ritz\", \"src/**/*.ritz\"); type filters by language (ritz, py, rust, c, cpp, go, js, ts, java, sh, md, json, toml, yaml, html, css, asm, make, txt). output_mode: \"files_with_matches\" (default) lists matching files newest first; \"content\" shows matching lines as path:line:text, with -A/-B/-C lines of context and -n line numbers (default on); \"count\" shows matches per file. -i ignores case. multiline lets a match span lines. head_limit and offset page through the output. Hidden directories, build, node_modules and binary files are skipped. Use Grep, not Bash grep."
+const BASH_DESC: StrView = "Runs a command line with the system shell (/bin/sh on Linux, rzsh on Indium) in the workspace root, and returns its output and, when it fails, its exit code. Each call starts in the workspace root: to run elsewhere, begin the command with `cd DIR;`. timeout is in milliseconds (default 120000, at most 600000); a run past it is killed and the output so far returned. Output past 30000 bytes keeps its end. Use Read, Edit, Write, Glob and Grep for files rather than cat, sed, echo, find or grep. description says in 5-10 words what the command does. run_in_background starts it and returns at once with an ID: read its output with BashOutput, stop it with KillShell; use it for servers and long builds, not for sleep loops."
+const BASH_OUTPUT_DESC: StrView = "Reads the output a background shell (Bash with run_in_background) wrote since the last BashOutput for it, and its status: running, completed, failed (with the exit code) or killed. bash_id is the ID Bash returned. filter is an optional regular expression: only the lines it matches are shown, and the rest are discarded."
+const KILL_SHELL_DESC: StrView = "Kills a running background shell by its ID (shell_id, as Bash returned it)."
+const TODO_WRITE_DESC: StrView = "Creates and updates the task list for this session, which the user sees. Use it for work of three steps or more, or when the user gives several tasks: write the steps down as soon as you know them, mark one in_progress before you start it (one at a time), and mark each completed as soon as it is done, not in a batch at the end. Each call replaces the whole list, so send every item. content says what to do (\"Run the tests\"); activeForm says it as work under way (\"Running the tests\"). Skip it for a single simple step."
+const WEB_FETCH_DESC: StrView = "Fetches a web page and returns its content as text. url is a fully-formed http:// or https:// address; redirects are followed. An HTML page comes back laid out as text, its links numbered with a list of references at the end; other text (JSON, plain text, XML) comes back as it is; anything else is refused. Output past 100000 bytes is cut. prompt says what you want from the page: read the text for it. Use it to read documentation, an issue or an API reply. It cannot reach a page behind a login."
+const EXIT_PLAN_DESC: StrView = "Use this tool when you are in plan mode and have finished planning: it puts the plan to the user for approval, and plan mode ends when they approve it. Only for planning changes to make (code to write), not for research or questions. plan is the plan, in markdown, concise and specific."
+const LIST_RESOURCES_DESC: StrView = "Lists the resources the configured MCP servers offer, each with the server it comes from. server names one server to list; without it every server's are listed."
+const LIST_RESOURCES_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Optional server name to filter resources by\"}}}"
+const READ_RESOURCE_DESC: StrView = "Reads a resource from an MCP server: its contents, by its URI."
+const READ_RESOURCE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"The MCP server name\"},\"uri\":{\"type\":\"string\",\"description\":\"The resource URI to read\"}},\"required\":[\"server\",\"uri\"]}"
+const EXIT_PLAN_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\",\"description\":\"The plan to put to the user for approval, in markdown\"}},\"required\":[\"plan\"]}"
+const TASK_DESC: StrView = "Launches a subagent: a fresh session with the coding tools that does one task and returns its final report. Use it for a search or investigation across many files, or independent work, so your own context keeps only the conclusion. It does not see this conversation: the prompt must say everything it needs (the goal, what is known, where to look) and what to report back. Calls in one reply run one after another. subagent_type is general-purpose. Trust the report, but check what matters before you act on it."
+const ASK_DESC: StrView = "Asks the user one to four questions while you work, each with 2-4 options, and waits for the answers. Use it to settle a choice that is the user's to make (which approach, which library, what a vague requirement means) instead of guessing; not for anything you can find out yourself. Each question has a short header (at most 12 characters), the question, and options with a label and what choosing it means; multiSelect lets several be picked. The user may always answer in their own words instead."
+const SKILL_DESC: StrView = "Fetches a skill's instructions by name. The system prompt lists the skills and what each is for. Fetch one before the work it covers."
+const PING_DESC: StrView = "Answers a fixture probe. Takes no input."
+
+const READ_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"The file to read: absolute, or relative to the workspace root\"},\"offset\":{\"type\":\"integer\",\"description\":\"The line number to start reading from, from 1\"},\"limit\":{\"type\":\"integer\",\"description\":\"The number of lines to read\"}},\"required\":[\"file_path\"]}"
+const WRITE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"The file to write: absolute, or relative to the workspace root\"},\"content\":{\"type\":\"string\",\"description\":\"The whole content of the file\"}},\"required\":[\"file_path\",\"content\"]}"
+const EDIT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"The file to modify\"},\"old_string\":{\"type\":\"string\",\"description\":\"The text to replace\"},\"new_string\":{\"type\":\"string\",\"description\":\"The text to replace it with (must differ from old_string)\"},\"replace_all\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Replace every occurrence of old_string\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"]}"
+const MULTI_EDIT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\",\"description\":\"The file to modify\"},\"edits\":{\"type\":\"array\",\"minItems\":1,\"description\":\"Edits to apply in order\",\"items\":{\"type\":\"object\",\"properties\":{\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"old_string\",\"new_string\"]}}},\"required\":[\"file_path\",\"edits\"]}"
+const GLOB_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in (default the workspace root)\"}},\"required\":[\"pattern\"]}"
+const GREP_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The regular expression to search for\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default the workspace root)\"},\"glob\":{\"type\":\"string\",\"description\":\"Glob to filter files, e.g. *.ritz or src/**/*.ritz\"},\"type\":{\"type\":\"string\",\"description\":\"File type to search, e.g. ritz, py, rust\"},\"output_mode\":{\"type\":\"string\",\"enum\":[\"content\",\"files_with_matches\",\"count\"],\"description\":\"What to show (default files_with_matches)\"},\"-i\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search\"},\"-n\":{\"type\":\"boolean\",\"description\":\"Show line numbers (content mode; default true)\"},\"-A\":{\"type\":\"integer\",\"description\":\"Lines to show after each match (content mode)\"},\"-B\":{\"type\":\"integer\",\"description\":\"Lines to show before each match (content mode)\"},\"-C\":{\"type\":\"integer\",\"description\":\"Lines to show before and after each match (content mode)\"},\"multiline\":{\"type\":\"boolean\",\"description\":\"Let a match span lines\"},\"head_limit\":{\"type\":\"integer\",\"description\":\"Show only the first N lines or entries\"},\"offset\":{\"type\":\"integer\",\"description\":\"Skip the first N lines or entries\"}},\"required\":[\"pattern\"]}"
+const BASH_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command line to run\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in milliseconds (at most 600000)\"},\"description\":{\"type\":\"string\",\"description\":\"What the command does, in 5-10 words\"},\"run_in_background\":{\"type\":\"boolean\",\"description\":\"Run it in the background; read it with BashOutput\"}},\"required\":[\"command\"]}"
+const BASH_OUTPUT_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"bash_id\":{\"type\":\"string\",\"description\":\"The ID of the background shell\"},\"filter\":{\"type\":\"string\",\"description\":\"Show only the lines this regular expression matches\"}},\"required\":[\"bash_id\"]}"
+const KILL_SHELL_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"shell_id\":{\"type\":\"string\",\"description\":\"The ID of the background shell to kill\"}},\"required\":[\"shell_id\"]}"
+const TODO_WRITE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"todos\":{\"type\":\"array\",\"description\":\"The updated todo list\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"minLength\":1},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]},\"activeForm\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"content\",\"status\",\"activeForm\"]}}},\"required\":[\"todos\"]}"
+const WEB_FETCH_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"The URL to fetch\"},\"prompt\":{\"type\":\"string\",\"description\":\"What to look for in the page\"}},\"required\":[\"url\",\"prompt\"]}"
+const WEB_SEARCH_ENTRY: StrView = "{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":8}"
+const TASK_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"The task in 3-5 words\"},\"prompt\":{\"type\":\"string\",\"description\":\"The whole task for the subagent\"},\"subagent_type\":{\"type\":\"string\",\"enum\":[\"general-purpose\"],\"description\":\"The kind of subagent\"}},\"required\":[\"description\",\"prompt\"]}"
+const ASK_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"The question, ending with a question mark\"},\"header\":{\"type\":\"string\",\"description\":\"A label of at most 12 characters\"},\"options\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}},\"required\":[\"label\",\"description\"]}},\"multiSelect\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"question\",\"header\",\"options\"]}}},\"required\":[\"questions\"]}"
+const SKILL_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\",\"description\":\"The skill's name\"}},\"required\":[\"skill\"]}"
 const PING_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{}}"
 
-# The tool the session answers from its skill book.
-pub const SKILL_TOOL: StrView = "skill"
-
-# One tool the request lists: name, description, and the input_schema object.
-pub struct ToolSpec
-    name: String
-    description: String
-    schema: String
-
-# The tools registered for a session, and the directories they work in.
+# The tools registered for a session, the directories they work in, and
+# the files it has Read.
 pub struct Registry
-    specs: Vec<ToolSpec>
+    kinds: Vec<ToolKind>
     root: String
-    config: String             # a second root read may open, for packaged skills
-    rz_program: String         # the rz the rz tool starts; "" finds one
+    config: String             # a second root Read may fall back to, for packaged skills
+    seen: Seen
+    web: Option<Web>            # how WebFetch fetches; None until the binary gives one
+    todos: TodoList             # what TodoWrite last wrote
+    grants: Vec<String>         # directories outside the root the user let writes into
+    shells: Shells              # Bash's background shells
+    mcp: Mcp                    # MCP servers' tools, listed after the kinds
+    agents: Vec<Agent>          # the custom subagents Task may start
+    task_text: String           # Task's description and schema with the
+    task_shape: String          # agents named; empty while there are none
+    sandbox: Sandbox            # how Bash is sandboxed
+    checkpoints: Checkpoints    # files as they were before the write tools changed them
 
-# An empty registry. Every path is refused until set_root.
+# An empty registry. A relative path is refused until set_root.
 pub fn registry_new() -> Registry
     Registry {
-        specs: vec_new<ToolSpec>(),
+        kinds: vec_new<ToolKind>(),
         root: string_new(),
         config: string_new(),
-        rz_program: string_new(),
+        seen: seen_new(),
+        web: None,
+        todos: todo_list_new(),
+        grants: vec_new<String>(),
+        shells: shells_new(),
+        mcp: mcp_new(),
+        agents: vec_new<Agent>(),
+        task_text: string_new(),
+        task_shape: string_new(),
+        sandbox: sandbox_off(),
+        checkpoints: checkpoints_new(),
     }
 
 impl Registry
     # How many tools a request will list.
     pub fn len(self: @Registry) -> i64
-        self.specs.len()
+        self.kinds.len() + self.mcp.len()
 
     pub fn name_at(self: @Registry, i: i64) -> StrView
-        self.specs[i].name.as_view()
+        if i >= self.kinds.len()
+            return self.mcp.name_at(i - self.kinds.len())
+        self.kinds[i].name()
 
     pub fn description_at(self: @Registry, i: i64) -> StrView
-        self.specs[i].description.as_view()
+        if i >= self.kinds.len()
+            return self.mcp.description_at(i - self.kinds.len())
+        let kind: ToolKind = self.kinds[i]
+        if kind == ToolKind.Task and not self.task_text.is_empty()
+            return self.task_text.as_view()
+        kind.description()
 
     # The input_schema object, as JSON text.
     pub fn schema_at(self: @Registry, i: i64) -> StrView
-        self.specs[i].schema.as_view()
+        if i >= self.kinds.len()
+            return self.mcp.schema_at(i - self.kinds.len())
+        let kind: ToolKind = self.kinds[i]
+        if kind == ToolKind.Task and not self.task_shape.is_empty()
+            return self.task_shape.as_view()
+        kind.schema()
+
+    # The whole entry of a tool the API runs, or None.
+    pub fn server_entry_at(self: @Registry, i: i64) -> Option<StrView>
+        if i >= self.kinds.len()
+            return None
+        self.kinds[i].server_entry()
+
+    # Start the MCP server `spec` names in the workspace and offer its
+    # tools: how many it offers.
+    pub fn start_mcp(self: @&Registry, spec: @ServerSpec) -> Result<i64, McpError>
+        let count: i64 = self.mcp.start(spec, self.root.as_view())?
+        if self.mcp.has_resources()
+            self.add(ToolKind.ListMcpResources)
+            self.add(ToolKind.ReadMcpResource)
+        Ok(count)
+
+    # Reach HTTP MCP servers through `link`.
+    pub fn set_mcp_http(self: @&Registry, link: HttpLink)
+        self.mcp.set_http(link)
+
+    # Wait at most `start_ms` for an MCP server's start and `call_ms` for
+    # one of its tools.
+    pub fn set_mcp_waits(self: @&Registry, start_ms: i64, call_ms: i64)
+        self.mcp.set_waits(start_ms, call_ms)
 
     # True when `name` is registered.
     pub fn has(self: @Registry, name: StrView) -> bool
-        for i in 0..self.specs.len()
-            if self.specs[i].name.as_view().eq(name)
+        match tool_kind(name)
+            Some(kind) => self.offers(kind)
+            None => self.mcp.has(name)
+
+    pub fn offers(self: @Registry, kind: ToolKind) -> bool
+        for i in 0..self.kinds.len()
+            if self.kinds[i] == kind
                 return true
         false
 
-    # The directory every tool's paths are relative to.
+    # The directory relative paths are under, and writes are confined to.
     pub fn set_root(self: @&Registry, root: StrView)
         self.root = string_from(root)
 
-    # A directory read also searches when the workspace has no such file.
+    # A directory Read falls back to when the workspace has no such file.
     # Packaged skill pages live here, outside the workspace.
     pub fn set_config(self: @&Registry, config: StrView)
         self.config = string_from(config)
 
-    # The rz program the rz tool starts, instead of /bin/rz or rz on PATH.
-    pub fn set_rz_program(self: @&Registry, path: StrView)
-        self.rz_program = string_from(path)
+    # Fetch web pages with `web`, and offer WebFetch.
+    pub fn set_web(self: @&Registry, web: Web)
+        self.web = Some(web)
+        self.add(ToolKind.WebFetch)
 
-    pub fn add_read(self: @&Registry)
-        self.add("read", READ_DESC, READ_SCHEMA)
+    # Load the custom subagents defined in `dir`, after those already
+    # loaded, and name them in Task's description and schema. Returns the
+    # count it took from `dir`.
+    pub fn load_agents(self: @&Registry, dir: StrView) -> i64
+        let added: i64 = load_agents(@&self.agents, dir)
+        if self.agents.len() > 0
+            self.task_text = task_description(TASK_DESC, @self.agents)
+            self.task_shape = task_schema(@self.agents)
+        added
 
-    pub fn add_write(self: @&Registry)
-        self.add("write", WRITE_DESC, WRITE_SCHEMA)
+    # The custom subagent named `name`, or None.
+    pub fn agent(self: @Registry, name: StrView) -> Option<@Agent>
+        find_agent(@self.agents, name)
 
-    pub fn add_command(self: @&Registry)
-        self.add("command", COMMAND_DESC, COMMAND_SCHEMA)
+    # Offer only the tools `names` lists, of those offered now.
+    pub fn keep_only(self: @&Registry, names: @Vec<String>)
+        var kept: Vec<ToolKind> = vec_new<ToolKind>()
+        for i in 0..self.kinds.len()
+            let kind: ToolKind = self.kinds[i]
+            for j in 0..names.len()
+                if names[j].as_view().eq(kind.name())
+                    kept.push(kind)
+        self.kinds = kept
 
-    pub fn add_list(self: @&Registry)
-        self.add("list", LIST_DESC, LIST_SCHEMA)
+    # Offer `kind`. A tool already offered is not listed twice.
+    pub fn add(self: @&Registry, kind: ToolKind)
+        if not self.offers(kind)
+            self.kinds.push(kind)
 
-    pub fn add_grep(self: @&Registry)
-        self.add("grep", GREP_DESC, GREP_SCHEMA)
+    # The task list TodoWrite last wrote.
+    pub fn todo_list(self: @Registry) -> @TodoList
+        @self.todos
 
-    pub fn add_edit(self: @&Registry)
-        self.add("edit", EDIT_DESC, EDIT_SCHEMA)
+    # Offer every tool in CODING_TOOLS.
+    pub fn add_coding_tools(self: @&Registry)
+        for kind in CODING_TOOLS
+            self.add(kind)
 
-    pub fn add_rz(self: @&Registry)
-        self.add("rz", RZ_DESC, RZ_SCHEMA)
+    # The resolved path a write tool's call would change outside the
+    # workspace, when no grant covers it: the user must approve the call
+    # first. None for any other call.
+    pub fn approval_needed(self: @Registry, name: StrView, input: @Json) -> Option<String>
+        match self.outside_write(name, input)
+            Some(target) =>
+                if self.granted(target.as_view())
+                    return None
+                Some(target)
+            None => None
 
-    # Offer `skill`. The session answers it from its skill book; run()
-    # here has no book and returns an error result.
-    pub fn add_skill(self: @&Registry)
-        self.add(SKILL_TOOL, SKILL_DESC, SKILL_SCHEMA)
+    # Sandbox Bash, or stop; `network` keeps the network inside it. The
+    # sandbox may write where the tools may: the workspace and the grants.
+    pub fn set_sandbox(self: @&Registry, on: bool, network: bool)
+        self.sandbox.on = on
+        self.sandbox.network = network
 
-    pub fn add_ping(self: @&Registry)
-        self.add("ping", PING_DESC, PING_SCHEMA)
+    # Let writes into `dir`, and under it, for the rest of the session.
+    pub fn grant(self: @&Registry, dir: StrView)
+        if not self.granted(dir)
+            self.grants.push(string_from(dir))
+            self.sandbox.writable.push(string_from(dir))
 
-    fn add(self: @&Registry, name: StrView, description: StrView, schema: StrView)
-        if self.has(name)
-            return
-        self.specs.push(ToolSpec {
-            name: string_from(name),
-            description: string_from(description),
-            schema: string_from(schema),
-        })
+    # Run a write tool's call the user approved, wherever its path lands.
+    pub fn run_approved(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
+        self.run_reaching(name, input, Reach.Anywhere)
+
+    fn outside_write(self: @Registry, name: StrView, input: @Json) -> Option<String>
+        let kind: ToolKind = match tool_kind(name)
+            Some(k) => k
+            None => return None
+        if not self.offers(kind)
+            return None
+        let field: StrView = match kind.written_path()
+            Some(f) => f
+            None => return None
+        match input.string_field(field)
+            Some(path) => outside_target(self.root.as_view(), path)
+            None => None
+
+    fn granted(self: @Registry, target: StrView) -> bool
+        for i in 0..self.grants.len()
+            let dir: StrView = self.grants[i].as_view()
+            if target.eq(dir) or (target.starts_with(dir) and target.skip(dir.len).starts_with("/"))
+                return true
+        false
 
     # Run `name` against `input`. An unknown name is an error result, not a
     # failure of the turn: the loop sends it back and continues.
-    pub fn run(self: @Registry, name: StrView, input: @Json) -> ToolOutcome
-        if not self.has(name)
+    pub fn run(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
+        var reach: Reach = Reach.Workspace
+        match self.outside_write(name, input)
+            Some(target) =>
+                if self.granted(target.as_view())
+                    reach = Reach.Anywhere
+            None => pass
+        self.run_reaching(name, input, reach)
+
+    fn run_reaching(self: @&Registry, name: StrView, input: @Json, reach: Reach) -> ToolOutcome
+        let kind: ToolKind = match tool_kind(name)
+            Some(k) => k
+            None =>
+                if self.mcp.has(name)
+                    return self.mcp.call(name, input)
+                return unknown(name)
+        if not self.offers(kind)
             return unknown(name)
         let root: StrView = self.root.as_view()
-        match name
-            "read" => run_read(root, self.config.as_view(), input)
-            "write" => run_write(root, input)
-            "edit" => run_edit(root, input)
-            "list" => run_list(root, input)
-            "grep" => run_grep(root, input)
-            "command" => run_command(root, input)
-            "rz" => run_rz(root, self.rz_program.as_view(), input)
-            "ping" => tool_ok(string_from("pong"))
-            _ => unknown(name)
+        self.keep_target(kind, input)
+        match kind
+            ToolKind.Read => run_read(root, self.config.as_view(), input, @&self.seen)
+            ToolKind.Write => run_write(root, input, @&self.seen, reach)
+            ToolKind.Edit => run_edit(root, input, @&self.seen, reach)
+            ToolKind.MultiEdit => run_multi_edit(root, input, @&self.seen, reach)
+            ToolKind.NotebookEdit => run_notebook_edit(root, input, @&self.seen, reach)
+            ToolKind.Glob => run_glob(root, input)
+            ToolKind.Grep => run_grep(root, input)
+            ToolKind.Bash => run_bash(root, input, @&self.shells, @self.sandbox)
+            ToolKind.BashOutput => self.shells.output(input)
+            ToolKind.KillShell => self.shells.kill(input)
+            ToolKind.TodoWrite => self.todos.write(input)
+            ToolKind.WebFetch => self.fetch(input)
+            ToolKind.WebSearch => server_side()
+            ToolKind.Ping => tool_ok(string_from("pong"))
+            ToolKind.Skill => no_book()
+            ToolKind.AskUserQuestion => no_one_to_ask()
+            ToolKind.ExitPlanMode => ToolOutcome { text: string_from("ExitPlanMode runs in a session"), is_error: true, attachment: None }
+            ToolKind.ListMcpResources => self.mcp.list_resources(input)
+            ToolKind.ReadMcpResource => self.mcp.read_resource(input)
+            ToolKind.Task => ToolOutcome { text: string_from("Task runs in a session"), is_error: true, attachment: None }
+
+    # Keep the file a write tool's call will change, for /rewind.
+    fn keep_target(self: @&Registry, kind: ToolKind, input: @Json)
+        let field: StrView = match kind.written_path()
+            Some(f) => f
+            None => return
+        let given: StrView = match input.string_field(field)
+            Some(p) => p
+            None => return
+        match path_resolve(self.root.as_view(), given)
+            Ok(target) => self.checkpoints.keep(target.as_view())
+            Err(_) => pass
+
+    fn fetch(self: @Registry, input: @Json) -> ToolOutcome
+        match @self.web
+            Some(web) => web.run(input)
+            None => ToolOutcome { text: string_from("this build cannot fetch web pages"), is_error: true, attachment: None }
 
 fn unknown(name: StrView) -> ToolOutcome
     var text: String = string_new()
     format_into(@&text, "unknown tool: {name}")
-    ToolOutcome { text: text, is_error: true }
+    ToolOutcome { text: text, is_error: true, attachment: None }
+
+fn server_side() -> ToolOutcome
+    ToolOutcome { text: string_from("web_search runs on the API, not here"), is_error: true, attachment: None }
+
+fn no_one_to_ask() -> ToolOutcome
+    ToolOutcome { text: string_from("there is no one to ask"), is_error: true, attachment: None }
+
+fn no_book() -> ToolOutcome
+    ToolOutcome { text: string_from("no skills are loaded"), is_error: true, attachment: None }

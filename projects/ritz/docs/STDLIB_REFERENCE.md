@@ -137,6 +137,7 @@ itself.
    - [rand](#rand) - Seedable pseudo-random generators
    - [fs](#fs) - Filesystem operations
    - [fs.walk](#fswalk) - Recursive, sorted directory walk
+   - [fs.copy](#fscopy) - Copying a directory tree
    - [fs.atomic](#fsatomic) - LockFile and crash-safe whole-file replacement
    - [fd](#fd) - Owned file descriptors, pipes
    - [iovec](#iovec) - Vectored I/O for scatter/gather writes
@@ -1287,6 +1288,7 @@ Conversion:
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `s.to_lower()` | `fn() -> String` | ASCII lowercase copy |
+| `s.replace_all(from, to)` | `fn(from: StrView, to: StrView) -> String` | A copy with every `from` replaced by `to`, left to right; an empty `from` replaces nothing |
 
 Free conversion constructors:
 
@@ -1890,6 +1892,7 @@ fn test_heap_example() -> i32
 | `r.into_inner()` | `fn() -> T` | The wrapped value, by value; consumes the `Reverse` |
 | `sort_by<T, C>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Ordering)` | Stable sort by an infallible comparison |
 | `try_sort_by<T, C, E>` | `fn(v: @&Vec<T>, context: @&C, compare: fn(@&C, @T, @T) -> Result<Ordering, E>) -> Result<(), E>` | Stable sort by a comparison that may stop it |
+| `sorted_views` | `fn(texts: @Vec<String>) -> Vec<StrView>` | Views of `texts` in byte order, borrowed from them: walks owned names (`list_dir`'s) in order without moving the Strings |
 
 ---
 
@@ -2252,6 +2255,7 @@ Comparison:
 |--------|-----------|-------------|
 | `s.eq(t)` | `fn(t: StrView) -> bool` | Same length and bytes |
 | `s.cmp(t)` | `fn(t: StrView) -> Ordering` | Bytewise order, bytes unsigned; a prefix sorts first (`ritzlib.cmp`) |
+| `s.compare(@t)` | `fn(other: @StrView) -> Ordering` | `Ord`, as `cmp`: a `Vec<StrView>` sorts with `sort` |
 | `s.eq_ignore_ascii_case(t)` | `fn(t: StrView) -> bool` | Equal with ASCII letters folded to one case; other bytes exact |
 | `s.cmp_natural(t)` | `fn(t: StrView) -> Ordering` | Natural order: digit runs by value (`"img2"` < `"img10"`), other bytes as `cmp`; equal values spelled differently fall back to `cmp` |
 
@@ -4214,6 +4218,14 @@ fn scratch_roundtrip() -> i32
 
 ---
 
+### fs.copy
+
+**Module**: `ritzlib.fs.copy`
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `copy_dir_all` | `fn(src: StrView, dest: StrView) -> Result<(), Errno>` | Copy a directory and everything under it into `dest`, made when missing; files keep their permission bits, symlinks are skipped; the first error stops the copy |
+
 ### fs.walk
 
 **Module**: `ritzlib.fs.walk`
@@ -4427,6 +4439,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.try_write(data)` | `fn(data: Span<u8>) -> Result<TryWrite, Errno>` | One write on a nonblocking Fd: `Ok(Wrote(n))`, possibly short, `Ok(WouldBlock)` when full (poll for `POLLOUT`); `Err(Pipe)` once the reader is gone, with SIGPIPE blocked or ignored |
 | `f.raw()` | `fn() -> i32` | The number, for a kernel-ABI hand-off (poll, io_uring); ownership stays |
 | `f.valid()` | `fn() -> bool` | Open? |
+| `f.poll_readable()` | `fn() -> PollFd` | A poll entry waiting for this Fd to be readable; a closed Fd's (-1) is skipped by `poll` |
 | `p.close()` (Pipe) | `fn() -> Result<(), Errno>` | Close both ends |
 
 Every method on a closed `Fd` is `Err(BadF)` without a syscall.
@@ -5481,6 +5494,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
 | `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
+| `stop` | `fn(self: @&Child)` | Kill it and collect it, whatever its state: for giving up on a child |
 
 A bounded run polls the pipes and `try_wait` until a deadline, then `kill`s
 and `wait`s: ritz-lsp's ritz1 check, on both targets.
@@ -6582,14 +6596,17 @@ out-of-range index and a value of another kind are all `None`):
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `v.get_field(key)` | `fn(key: StrView) -> Option<@Json>` | Object member; first of any duplicates |
+| `v.set_field(key, value)` | `fn(key: StrView, value: Json) -> bool` | On `@&Json`: replace the member's value, or add one at the end; `false` (and no change) when `v` is not an object |
 | `v.get_index(idx)` | `fn(idx: i64) -> Option<@Json>` | Array element |
 | `v.get_string()` | `fn() -> Option<StrView>` | String value, borrowed from `v` |
+| `v.string_field(key)` | `fn(key: StrView) -> Option<StrView>` | The string value of member `key`, borrowed; `None` when `v` is not an object, has no `key`, or it is not a string |
 | `v.get_number()` | `fn() -> Option<i64>` | Number value |
 | `v.get_bool()` | `fn() -> Option<bool>` | Bool value |
 | `v.is_null()` | `fn() -> bool` | Is `Null` |
 | `v.items()` | `fn() -> Span<Json>` | Array elements; empty for any other value |
 | `v.members()` | `fn() -> Span<JsonMember>` | Object members in order; empty for any other value |
 | `v.array_len()` / `v.object_len()` | `fn() -> i64` | Element / member count; 0 for another kind |
+| `v.clone()` | `fn() -> Json` | A deep copy, owned apart from `v` |
 
 To take a value apart, `match *v` on `Array(xs)` / `Object(ms)`.
 
@@ -6676,6 +6693,7 @@ out-of-range index and a value of another kind are all `None`):
 | `v.get_field(key)` | `fn(key: StrView) -> Option<@TomlValue>` | Table member |
 | `v.get_index(idx)` | `fn(idx: i64) -> Option<@TomlValue>` | Array element |
 | `v.get_string()` | `fn() -> Option<StrView>` | Text value, borrowed from `v` |
+| `v.string_field(key)` | `fn(key: StrView) -> Option<StrView>` | The Text value of entry `key`, borrowed; `None` when `v` is not a table, has no `key`, or it is not Text |
 | `v.get_integer()` / `v.get_float()` / `v.get_bool()` | `fn() -> Option<T>` | Scalar value of that kind |
 | `v.items()` / `v.fields()` | `fn() -> Span<...>` | Array elements / table pairs; empty for another kind |
 | `v.array_len()` / `v.table_len()` | `fn() -> i64` | Element / pair count; 0 for another kind |

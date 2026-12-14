@@ -1,0 +1,316 @@
+# admin: the interactive session's commands for its own setup: /config,
+# /doctor, /login, /logout, /bug and /plugin. None calls the model.
+
+import ritzlib.fs { is_dir, mkdir_all, path_join, unlink, write_file_bytes_mode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.os.env { env_get }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
+import ritzlib.tty { is_terminal }
+
+import lib.account { ACCOUNT_VAR, OWNER_ONLY, account_token, load_token, own_account_path, save_token }
+import lib.builtins { conversation_text, mcp_report }
+import lib.prefs { Prefs }
+import lib.plugins { Plugin, add_marketplace, installed_plugins, install_plugin, load_plugin, marketplaces_listing, uninstall_plugin }
+import lib.redact { shown_text }
+import lib.sandbox { find_program }
+import lib.screen { Screen }
+import lib.session { Session }
+import lib.settings { SettingsFile, save_nested, save_setting, settings_files, user_settings_path }
+import lib.styles { Style, find_style, styles_for }
+
+const BUGS_DIR: StrView = "bug-reports"
+const STDIN_FD: i32 = 0
+const STDOUT_FD: i32 = 1
+const CHECKED_PROGRAMS: [5]StrView = ["git", "gh", "bwrap", "wl-paste", "xclip"]
+
+const LOGIN_HELP: StrView = "/login FILE takes the CLAUDE_CODE_OAUTH_TOKEN from the env file FILE (`claude setup-token` makes a token) and keeps it in the config directory's account.env, readable by you alone. Steven uses it from its next start."
+
+const CONFIG_HELP: StrView = "/config set KEY VALUE keeps KEY in your settings file; VALUE is JSON, or else text. Steven reads permissions, hooks, outputStyle, statusLine, sandbox and enabledPlugins."
+
+# Answer `text` when it is one of this module's commands; false when it
+# is not one. `secret` redacts what /bug writes.
+pub fn admin_command(screen: @&Screen, session: @&Session, text: StrView, secret: StrView) -> bool
+    let space: i64 = text.find_byte(' ')
+    let name: StrView = text.take(space)
+    let args: StrView = text.skip(space).trim()
+    match name
+        "/config" => config(screen, session, text, args)
+        "/doctor" => doctor(screen, session)
+        "/login" => login(screen, session, text, args)
+        "/logout" => logout(screen, session)
+        "/bug" => bug(screen, session, text, args, secret)
+        "/plugin" => plugin(screen, session, text, args)
+        _ => return false
+    true
+
+fn answer(screen: @&Screen, typed: StrView, text: StrView)
+    screen.you(typed)
+    screen.note(text.trim_end())
+    screen.ready()
+
+# /config: what is set; `set KEY VALUE` keeps a setting in the user's file.
+fn config(screen: @&Screen, session: @&Session, typed: StrView, args: StrView)
+    if args.is_empty()
+        let listing: String = config_listing(session)
+        answer(screen, typed, listing.as_view())
+        return
+    if not args.starts_with("set ")
+        answer(screen, typed, CONFIG_HELP)
+        return
+    let rest: StrView = args.skip(4).trim()
+    let space: i64 = rest.find_byte(' ')
+    let key: StrView = rest.take(space)
+    let given: StrView = rest.skip(space).trim()
+    if key.is_empty() or given.is_empty()
+        answer(screen, typed, CONFIG_HELP)
+        return
+    let value: Json = match json_parse(given)
+        Ok(j) => j
+        Err(_) => Json.Str(string_from(given))
+    let path: String = user_settings_path(session.tools.config.as_view())
+    var said: String = string_new()
+    match save_setting(path.as_view(), key, value)
+        Ok(_) =>
+            format_into(@&said, "{key} kept in {path.as_view()}")
+            if key.eq("outputStyle")
+                apply_style(session, given, @&said)
+            else
+                said.push_str("; it takes effect from the next start")
+        Err(why) => said.push_str(why.as_view())
+    answer(screen, typed, said.as_view())
+
+fn apply_style(session: @&Session, name: StrView, said: @&String)
+    let config: String = string_from(session.tools.config.as_view())
+    let root: String = string_from(session.root())
+    let styles: Vec<Style> = styles_for(root.as_view(), config.as_view())
+    match find_style(@styles, name)
+        Some(style) =>
+            session.set_style(style.name.as_view(), style.prompt.as_view())
+            said.push_str(", and is in use now")
+        None => format_into(said, "; there is no output style '{name}'")
+
+# What the session's settings come to.
+pub fn config_listing(session: @Session) -> String
+    var out: String = string_new()
+    let prefs: @Prefs = @session.prefs
+    format_into(@&out, "model: {session.model_name()}\n")
+    let mode: StrView = if session.rules.bypass then "bypassPermissions" else if session.is_planning() then "plan" else "default"
+    format_into(@&out, "permission mode: {mode}\n")
+    let style: StrView = if prefs.output_style.is_empty() then "default" else prefs.output_style.as_view()
+    format_into(@&out, "output style: {style}\n")
+    let line: StrView = if prefs.status_command.is_empty() then "none" else prefs.status_command.as_view()
+    format_into(@&out, "status line: {line}\n")
+    if prefs.sandbox
+        let net: StrView = if prefs.sandbox_network then "with the network" else "without the network"
+        format_into(@&out, "sandbox: on, {net}\n")
+    else
+        out.push_str("sandbox: off\n")
+    out.push_str("plugins enabled:")
+    if prefs.plugins.len() == 0
+        out.push_str(" none")
+    for i in 0..prefs.plugins.len()
+        format_into(@&out, " {prefs.plugins[i].as_view()}")
+    out.push_str("\nsettings files read:")
+    if prefs.files.len() == 0
+        out.push_str(" none")
+    for i in 0..prefs.files.len()
+        format_into(@&out, "\n  {prefs.files[i].as_view()}")
+    let path: String = user_settings_path(session.tools.config.as_view())
+    format_into(@&out, "\nyour settings file: {path.as_view()}\n{CONFIG_HELP}")
+    out
+
+# /doctor: whether what Steven needs is there.
+fn doctor(screen: @&Screen, session: @Session)
+    let report: String = doctor_report(session)
+    answer(screen, "/doctor", report.as_view())
+
+# Each thing /doctor checks, and what it found.
+pub fn doctor_report(session: @Session) -> String
+    var out: String = string_new()
+    match account_token()
+        Ok(token) =>
+            var held: String = token
+            held.secure_clear()
+            out.push_str("account: a token is set\n")
+        Err(e) =>
+            let why: String = e.message()
+            format_into(@&out, "account: PROBLEM: {why.as_view()}\n")
+    let config: StrView = session.tools.config.as_view()
+    let root: StrView = session.root()
+    format_into(@&out, "config directory: {config} ({there(is_dir(config))})\n")
+    format_into(@&out, "workspace: {root} ({there(is_dir(root))})\n")
+    let none: Vec<String> = vec_new<String>()
+    let files: Vec<SettingsFile> = settings_files(config, root, @none)
+    for i in 0..files.len()
+        let state: StrView = match files[i].read()
+            Some(_) => "ok"
+            None => "PROBLEM: not JSON"
+        format_into(@&out, "settings {files[i].path.as_view()}: {state}\n")
+    let servers: String = mcp_report(@session.tools)
+    format_into(@&out, "{servers.as_view().trim_end()}\n")
+    for program in CHECKED_PROGRAMS
+        let found: StrView = match find_program(program)
+            Some(_) => "installed"
+            None => "not installed"
+        format_into(@&out, "{program}: {found}\n")
+    let bwrap: bool = match find_program("bwrap")
+        Some(_) => true
+        None => false
+    if session.prefs.sandbox and not bwrap
+        out.push_str("sandbox: PROBLEM: the settings turn it on, and bwrap is not installed, so Bash will not run\n")
+    let tty: bool = is_terminal(STDIN_FD) and is_terminal(STDOUT_FD)
+    let terminal: StrView = if tty then "yes" else "no (a pipe)"
+    format_into(@&out, "terminal: {terminal}")
+    out
+
+fn there(found: bool) -> StrView
+    if found then "there" else "PROBLEM: not there"
+
+# /login FILE: keep FILE's token as Steven's own account.
+fn login(screen: @&Screen, session: @Session, typed: StrView, file: StrView)
+    if file.is_empty()
+        answer(screen, typed, LOGIN_HELP)
+        return
+    var said: String = string_new()
+    match load_token(file)
+        Ok(token) =>
+            var held: String = token
+            match save_token(session.tools.config.as_view(), held.as_view())
+                Ok(path) => format_into(@&said, "the token is kept in {path.as_view()}; Steven uses it from its next start")
+                Err(e) => format_into(@&said, "the token would not save: {e.message()}")
+            held.secure_clear()
+        Err(e) =>
+            let why: String = e.message()
+            said.push_str(why.as_view())
+    match env_get(ACCOUNT_VAR)
+        Some(other) =>
+            if not other.is_empty()
+                format_into(@&said, "\n{ACCOUNT_VAR} is set, and the file it names wins: {other}")
+        None => pass
+    answer(screen, typed, said.as_view())
+
+# /logout: forget the account file in the config directory.
+fn logout(screen: @&Screen, session: @Session)
+    let path: String = own_account_path(session.tools.config.as_view())
+    var said: String = string_new()
+    match unlink(path.as_view())
+        Ok(_) => format_into(@&said, "removed {path.as_view()}; this session keeps its token until it ends")
+        Err(e) => format_into(@&said, "{path.as_view()}: {e.message()}")
+    answer(screen, "/logout", said.as_view())
+
+# /bug TEXT: write a report, the conversation with it, to the config
+# directory's bug-reports, readable by the user alone; `secret` redacted.
+fn bug(screen: @&Screen, session: @Session, typed: StrView, what: StrView, secret: StrView)
+    let dir: String = path_join(session.tools.config.as_view(), BUGS_DIR)
+    var name: String = string_new()
+    name.push_i64(now_unix_ms())
+    name.push_str(".txt")
+    let path: String = path_join(dir.as_view(), name.as_view())
+    let report: String = bug_report(session, what)
+    let shown: String = shown_text(report.as_view(), secret)
+    var said: String = string_new()
+    let saved: bool = mkdir_all(dir.as_view()).is_ok() and write_file_bytes_mode(path.as_view(), shown.as_view().as_bytes(), OWNER_ONLY).is_ok()
+    if saved
+        format_into(@&said, "wrote {path.as_view()}: attach it to the bug you file")
+    else
+        format_into(@&said, "{path.as_view()} would not write")
+    answer(screen, typed, said.as_view())
+
+# The text of a bug report: what the user said, the session, and the
+# conversation.
+pub fn bug_report(session: @Session, what: StrView) -> String
+    var out: String = string_from("Steven bug report\n")
+    format_into(@&out, "model: {session.model_name()}\nworkspace: {session.root()}\n")
+    let id: StrView = session.kept_id().unwrap_or("")
+    format_into(@&out, "session: {id}\n\nWhat happened:\n{what}\n\nConversation:\n")
+    let text: String = conversation_text(@session.turns)
+    out.push_str(text.as_view())
+    out
+
+# /plugin: the plugins and marketplaces, or install, uninstall, enable,
+# disable a plugin, or add a marketplace.
+fn plugin(screen: @&Screen, session: @&Session, typed: StrView, args: StrView)
+    let config: String = string_from(session.tools.config.as_view())
+    let settings: String = user_settings_path(config.as_view())
+    let space: i64 = args.find_byte(' ')
+    let verb: StrView = args.take(space)
+    let what: StrView = args.skip(space).trim()
+    let name: StrView = plugin_name_of(what)
+    screen.you(typed)
+    var said: String = string_new()
+    match verb
+        "" => said = plugin_listing(session, config.as_view())
+        "list" => said = plugin_listing(session, config.as_view())
+        "install" =>
+            match install_plugin(config.as_view(), what)
+                Ok(p) =>
+                    keep_enabled(session, @&said, settings.as_view(), p.name.as_view(), true)
+                    load_plugin(screen, session, @p)
+                    format_into(@&said, "installed {p.name.as_view()}")
+                Err(why) => said = why
+        "uninstall" =>
+            match uninstall_plugin(config.as_view(), name)
+                Ok(_) =>
+                    keep_enabled(session, @&said, settings.as_view(), name, false)
+                    format_into(@&said, "uninstalled {name}; what it loaded stays until Steven restarts")
+                Err(why) => said = why
+        "enable" => enable(screen, session, @&said, settings.as_view(), name)
+        "disable" =>
+            keep_enabled(session, @&said, settings.as_view(), name, false)
+            format_into(@&said, "disabled {name}, from the next start")
+        "marketplace" => said = marketplace(config.as_view(), what)
+        _ => said.push_str("/plugin [list | install SOURCE | uninstall NAME | enable NAME | disable NAME | marketplace add SOURCE | marketplace list]; SOURCE is a directory, a git URL or NAME@MARKETPLACE")
+    screen.note(said.as_view().trim_end())
+    screen.ready()
+
+# The plugin `what` names: NAME, or NAME@MARKETPLACE as it was installed.
+# enabledPlugins keeps it by NAME, which is what the plugins directory
+# holds it under.
+fn plugin_name_of(what: StrView) -> StrView
+    what.take(what.find_byte('@'))
+
+fn enable(screen: @&Screen, session: @&Session, said: @&String, settings: StrView, name: StrView)
+    let found: Vec<Plugin> = installed_plugins(session.tools.config.as_view())
+    for i in 0..found.len()
+        if found[i].name.as_view().eq(name)
+            keep_enabled(session, said, settings, name, true)
+            load_plugin(screen, session, @found[i])
+            format_into(said, "enabled {name}")
+            return
+    format_into(said, "{name} is not installed")
+
+fn keep_enabled(session: @&Session, said: @&String, settings: StrView, name: StrView, on: bool)
+    session.prefs.set_enabled(name, on)
+    match save_nested(settings, "enabledPlugins", name, Json.Bool(on))
+        Ok(_) => pass
+        Err(why) => format_into(said, "{why.as_view()}\n")
+
+fn plugin_listing(session: @Session, config: StrView) -> String
+    var out: String = string_from("installed:\n")
+    let found: Vec<Plugin> = installed_plugins(config)
+    if found.len() == 0
+        out.push_str("  none\n")
+    for i in 0..found.len()
+        let p: @Plugin = @found[i]
+        let state: StrView = if session.prefs.enables(p.name.as_view()) then "enabled" else "disabled"
+        format_into(@&out, "  {p.name.as_view()} ({state}): {p.description.as_view()}\n")
+    out.push_str("marketplaces:\n")
+    let markets: String = marketplaces_listing(config)
+    out.push_str(if markets.is_empty() then "  none\n" else markets.as_view())
+    out
+
+fn marketplace(config: StrView, args: StrView) -> String
+    if args.eq("list") or args.is_empty()
+        let listing: String = marketplaces_listing(config)
+        return if listing.is_empty() then string_from("no marketplaces added") else listing
+    if not args.starts_with("add ")
+        return string_from("/plugin marketplace add SOURCE, or /plugin marketplace list")
+    match add_marketplace(config, args.skip(4).trim())
+        Ok(name) =>
+            var out: String = string_new()
+            format_into(@&out, "added marketplace {name.as_view()}; /plugin install NAME@{name.as_view()} installs from it")
+            out
+        Err(why) => why

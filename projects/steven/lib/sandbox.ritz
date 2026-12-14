@@ -1,0 +1,93 @@
+# sandbox: Bash in a bubblewrap (bwrap) sandbox, when the settings turn
+# `sandbox.enabled` on. The whole filesystem is read-only but for the
+# workspace, the directories the user let writes into and a private /tmp;
+# the command sees only its own processes, and no network when
+# `sandbox.network` is false. With no bwrap the command does not run: a
+# sandbox that is asked for and missing fails closed.
+
+import ritzlib.fs { mode_is_file, path_join, stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+const BWRAP: StrView = "bwrap"
+# The execute bits for the user, the group and others (0111).
+const ANYONE_RUNS: i32 = 73
+const FALLBACK_PATH: StrView = "/usr/bin:/bin"
+const MOUNTS: [9]StrView = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+const ISOLATION: [3]StrView = ["--unshare-pid", "--die-with-parent", "--new-session"]
+
+# Whether and how Bash is sandboxed.
+pub struct Sandbox
+    on: bool
+    network: bool               # the sandbox keeps the network
+    writable: Vec<String>       # directories beyond the workspace it may write
+
+# No sandbox: Bash runs as Steven does.
+pub fn sandbox_off() -> Sandbox
+    Sandbox { on: false, network: true, writable: vec_new<String>() }
+
+impl Sandbox
+    # The program and the arguments that run `shell -c line` in `root`,
+    # sandboxed when it is on; None when it is on and there is no bwrap.
+    pub fn command_line(self: @Sandbox, root: StrView, shell: StrView, line: StrView) -> Option<Vec<String>>
+        var argv: Vec<String> = vec_new<String>()
+        if not self.on
+            argv.push(string_from(shell))
+            argv.push(string_from("-c"))
+            argv.push(string_from(line))
+            return Some(argv)
+        let bwrap: String = match find_program(BWRAP)
+            Some(path) => path
+            None => return None
+        argv.push(bwrap)
+        push_all(@&argv, @MOUNTS)
+        push_bind(@&argv, root)
+        for i in 0..self.writable.len()
+            push_bind(@&argv, self.writable[i].as_view())
+        push_all(@&argv, @ISOLATION)
+        if not self.network
+            argv.push(string_from("--unshare-net"))
+        argv.push(string_from("--chdir"))
+        argv.push(string_from(root))
+        argv.push(string_from(shell))
+        argv.push(string_from("-c"))
+        argv.push(string_from(line))
+        Some(argv)
+
+fn push_bind(argv: @&Vec<String>, dir: StrView)
+    argv.push(string_from("--bind"))
+    argv.push(string_from(dir))
+    argv.push(string_from(dir))
+
+fn push_all(argv: @&Vec<String>, words: Span<StrView>)
+    for word in words
+        argv.push(string_from(word))
+
+# The path of `name` on $PATH (or /usr/bin:/bin when it is unset); None
+# when no directory has it.
+pub fn find_program(name: StrView) -> Option<String>
+    find_program_in(env_get("PATH").unwrap_or(FALLBACK_PATH), name)
+
+# The program `name` in the first of `dirs`, a colon-separated list as
+# $PATH is, that holds it as a file someone may run.
+pub fn find_program_in(dirs: StrView, name: StrView) -> Option<String>
+    var rest: StrView = dirs
+    while not rest.is_empty()
+        let colon: i64 = rest.find_byte(':')
+        let dir: StrView = rest.take(colon)
+        if not dir.is_empty()
+            let path: String = path_join(dir, name)
+            if is_program(path.as_view())
+                return Some(path)
+        rest = rest.skip(if colon < rest.len() then colon + 1 else colon)
+    None
+
+# True when `path`, a link followed, is a file someone may run.
+fn is_program(path: StrView) -> bool
+    match stat(path)
+        Ok(st) => mode_is_file(st.type_mode()) and (st.type_mode() & ANYONE_RUNS) != 0
+        Err(_) => false

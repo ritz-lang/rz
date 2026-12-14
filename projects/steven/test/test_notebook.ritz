@@ -1,0 +1,190 @@
+# NotebookEdit: one cell of a Jupyter notebook replaced, inserted or
+# deleted, the rest of the notebook kept.
+import ritzlib.fs { remove_dir_all }
+import ritzlib.json { Json, json_parse }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.notebook_view { render_notebook }
+import lib.tool_core { ToolError, ToolOutcome }
+import lib.tools { Registry, ToolKind }
+
+import test.support.workspace { file_text, put, registry_at, run, scratch }
+
+const NOTEBOOK: StrView = "{\"cells\":[{\"cell_type\":\"code\",\"execution_count\":3,\"id\":\"a1\",\"metadata\":{},\"outputs\":[{\"output_type\":\"stream\",\"text\":[\"hi\\n\"]}],\"source\":[\"print('hi')\"]},{\"cell_type\":\"markdown\",\"id\":\"b2\",\"metadata\":{},\"source\":[\"# Title\"]}],\"metadata\":{\"kernelspec\":{\"name\":\"python3\"}},\"nbformat\":4,\"nbformat_minor\":5}"
+
+# A workspace holding nb.ipynb, Read already.
+[[test_helper]]
+fn opened(ws: StrView) -> Registry
+    put(ws, "nb.ipynb", NOTEBOOK)
+    var tools: Registry = registry_at(ws)
+    let read: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"nb.ipynb\"}")
+    assert not read.is_error, "the notebook reads"
+    tools
+
+# The notebook on disk, parsed.
+[[test_helper]]
+fn notebook(ws: StrView) -> Json
+    let text: String = file_text(ws, "nb.ipynb")
+    match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) =>
+            assert false, "the notebook is still JSON"
+            Json.Null
+
+# Field `key` of cell `i`, as JSON text, "" when absent.
+fn cell_field(nb: @Json, i: i64, key: StrView) -> String
+    match nb.get_field("cells")
+        Some(cells) =>
+            match cells.get_index(i)
+                Some(cell) =>
+                    match cell.get_field(key)
+                        Some(v) => v.to_string()
+                        None => string_new()
+                None => string_new()
+        None => string_new()
+
+fn cell_count(nb: @Json) -> i64
+    match nb.get_field("cells")
+        Some(cells) => cells.array_len()
+        None => 0 - 1
+
+[[test]]
+fn test_replace_sets_the_source_and_clears_the_outputs() -> i32
+    let ws: String = scratch("nb-replace")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = opened(ws.as_view())
+    let got: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"x = 1\\ny = 2\"}")
+    assert not got.is_error, "it edits"
+    assert got.text.as_view().eq("Updated cell a1 with x = 1\ny = 2"), "Claude Code's answer"
+    let nb: Json = notebook(ws.as_view())
+    assert cell_field(@nb, 0, "source").as_view().eq("[\"x = 1\\n\", \"y = 2\"]"), "the source, a line each"
+    assert cell_field(@nb, 0, "outputs").as_view().eq("[]"), "the old outputs are gone"
+    assert cell_field(@nb, 0, "execution_count").as_view().eq("null"), "and its count"
+    assert cell_field(@nb, 0, "id").as_view().eq("\"a1\""), "the id stays"
+    assert cell_field(@nb, 1, "source").as_view().eq("[\"# Title\"]"), "the other cell is untouched"
+    match nb.get_field("metadata")
+        Some(meta) =>
+            assert meta.to_string().as_view().contains("python3"), "the notebook's metadata is kept"
+        None =>
+            assert false, "metadata kept"
+    let to_markdown: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"text\",\"cell_type\":\"markdown\"}")
+    assert not to_markdown.is_error, "a type change"
+    let changed: Json = notebook(ws.as_view())
+    assert cell_field(@changed, 0, "cell_type").as_view().eq("\"markdown\""), "the new type"
+    assert cell_field(@changed, 0, "outputs").is_empty(), "a markdown cell has no outputs"
+    0
+
+[[test]]
+fn test_insert_goes_after_the_cell_or_first() -> i32
+    let ws: String = scratch("nb-insert")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = opened(ws.as_view())
+    let after: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"## Next\",\"cell_type\":\"markdown\",\"edit_mode\":\"insert\"}")
+    assert after.text.as_view().eq("Inserted cell cell-2 with ## Next"), "a fresh id"
+    let first: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"new_source\":\"import os\",\"cell_type\":\"code\",\"edit_mode\":\"insert\"}")
+    assert first.text.as_view().eq("Inserted cell cell-3 with import os"), "no id the notebook has"
+    let nb: Json = notebook(ws.as_view())
+    assert cell_count(@nb) == 4, "two more cells"
+    assert cell_field(@nb, 0, "source").as_view().eq("[\"import os\"]"), "no cell_id: first"
+    assert cell_field(@nb, 0, "outputs").as_view().eq("[]"), "a new code cell has no outputs"
+    assert cell_field(@nb, 2, "id").as_view().eq("\"cell-2\""), "after a1"
+    assert cell_field(@nb, 3, "id").as_view().eq("\"b2\""), "before b2"
+    put(ws.as_view(), "taken.ipynb", "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"x\",\"source\":[]},{\"cell_type\":\"code\",\"id\":\"cell-2\",\"source\":[]}]}")
+    let read: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"taken.ipynb\"}")
+    assert not read.is_error, "read first"
+    let taken: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"taken.ipynb\",\"cell_id\":\"x\",\"new_source\":\"y\",\"cell_type\":\"code\",\"edit_mode\":\"insert\"}")
+    assert taken.text.as_view().eq("Inserted cell cell-3 with y"), "an id a cell already has is skipped"
+    0
+
+[[test]]
+fn test_delete_by_id_or_index() -> i32
+    let ws: String = scratch("nb-delete")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = opened(ws.as_view())
+    let gone: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"b2\",\"new_source\":\"\",\"edit_mode\":\"delete\"}")
+    assert gone.text.as_view().eq("Deleted cell b2"), "said"
+    let by_index: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"0\",\"edit_mode\":\"delete\"}")
+    assert by_index.text.as_view().eq("Deleted cell a1"), "an index names a cell too"
+    let nb: Json = notebook(ws.as_view())
+    assert cell_count(@nb) == 0, "both gone"
+    0
+
+[[test]]
+fn test_a_bad_edit_says_why_and_writes_nothing() -> i32
+    let ws: String = scratch("nb-bad")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = opened(ws.as_view())
+    let no_cell: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"zz\",\"new_source\":\"x\"}")
+    assert no_cell.is_error, "no such cell"
+    assert no_cell.text.as_view().eq("Cell with ID \"zz\" not found in notebook"), "named"
+    let untyped: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"new_source\":\"x\",\"edit_mode\":\"insert\"}")
+    assert untyped.text.as_view().eq("missing input: cell_type"), "an insert needs a type"
+    let mode: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"x\",\"edit_mode\":\"move\"}")
+    assert mode.text.as_view().eq("edit_mode has the wrong type"), "three modes"
+    let kind: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"x\",\"cell_type\":\"raw\"}")
+    assert kind.text.as_view().eq("cell_type has the wrong type"), "code or markdown"
+    assert file_text(ws.as_view(), "nb.ipynb").as_view().eq(NOTEBOOK), "nothing was written"
+    put(ws.as_view(), "plain.ipynb", "[1, 2]")
+    let read: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"plain.ipynb\"}")
+    assert not read.is_error, "read first"
+    let not_nb: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"plain.ipynb\",\"cell_id\":\"0\",\"new_source\":\"x\"}")
+    assert not_nb.text.as_view().eq("plain.ipynb is not a Jupyter notebook"), "not a notebook"
+    put(ws.as_view(), "unread.ipynb", NOTEBOOK)
+    let unread: ToolOutcome = run(@&tools, "NotebookEdit", "{\"notebook_path\":\"unread.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"x\"}")
+    assert unread.is_error, "a notebook not Read is not edited"
+    0
+
+[[test]]
+fn test_a_notebook_outside_the_workspace_needs_approval() -> i32
+    let ws: String = scratch("nb-outside")
+    defer remove_dir_all(ws.as_view())
+    let tools: Registry = registry_at(ws.as_view())
+    let input: Json = match json_parse("{\"notebook_path\":\"/elsewhere/nb.ipynb\",\"cell_id\":\"a1\",\"new_source\":\"x\"}")
+        Ok(j) => j
+        Err(_) => Json.Null
+    match tools.approval_needed("NotebookEdit", @input)
+        Some(target) =>
+            assert target.as_view().eq("/elsewhere/nb.ipynb"), "the notebook is the target"
+        None =>
+            assert false, "a write outside asks first"
+    0
+
+[[test]]
+fn test_each_writing_tool_names_its_file_field() -> i32
+    assert ToolKind.NotebookEdit.written_path().unwrap_or("").eq("notebook_path"), "a notebook"
+    assert ToolKind.Edit.written_path().unwrap_or("").eq("file_path"), "a file"
+    assert ToolKind.Read.written_path().is_none(), "Read changes nothing"
+    assert ToolKind.Bash.written_path().is_none(), "nor does Bash name a file"
+    0
+
+const SHOWN: StrView = "{\"cells\":[{\"cell_type\":\"markdown\",\"id\":\"m1\",\"source\":[\"# Plan\\n\",\"Steps\"]},{\"cell_type\":\"code\",\"source\":\"x = 2\\nx * 21\",\"outputs\":[{\"output_type\":\"stream\",\"text\":[\"working\\n\"]},{\"output_type\":\"execute_result\",\"data\":{\"text/plain\":[\"42\"]}},{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"AAAA\"}},{\"output_type\":\"error\",\"ename\":\"ValueError\",\"evalue\":\"bad\"}]}]}"
+
+[[test]]
+fn test_read_shows_a_notebook_cell_by_cell() -> i32
+    let ws: String = scratch("nb-read")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "shown.ipynb", SHOWN)
+    put(ws.as_view(), "broken.ipynb", "not json")
+    var tools: Registry = registry_at(ws.as_view())
+    let read: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"shown.ipynb\"}")
+    assert not read.is_error, "it reads"
+    let want: StrView = "<cell id=\"m1\"><cell_type>markdown</cell_type># Plan\nSteps</cell id=\"m1\">\n<cell id=\"cell-1\">x = 2\nx * 21\nworking\n\n42\n[image output]\nValueError: bad</cell id=\"cell-1\">\n"
+    assert read.text.as_view().eq(want), "each cell, its type, its outputs"
+    let broken: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"broken.ipynb\"}")
+    assert not broken.is_error, "a notebook that does not parse"
+    assert broken.text.as_view().eq("     1\tnot json\n"), "is shown as text"
+    match render_notebook("{\"cells\":[]}")
+        Ok(none) =>
+            assert none.is_empty(), "no cells, no text"
+        Err(_) =>
+            assert false, "an empty notebook renders"
+    match render_notebook("[1]")
+        Ok(_) =>
+            assert false, "an array is not a notebook"
+        Err(e) =>
+            match e
+                ToolError.NotNotebook => pass
+                _ =>
+                    assert false, "NotNotebook"
+    0

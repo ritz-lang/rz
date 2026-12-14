@@ -1,0 +1,246 @@
+# permissions: the allow, ask and deny rules of Claude Code's settings.
+#
+# A rule is a tool name, alone or with a specifier in parentheses:
+#   Bash                    every command
+#   Bash(npm test)          that command;  Bash(npm run:*)  any it starts
+#   Edit(src/**)            a path glob, relative to the workspace; `//`
+#                           opens an absolute one and `~/` one in $HOME.
+#                           Edit covers every tool that writes a file, and
+#                           Read covers Read, Glob and Grep.
+#   WebFetch(domain:x.com)  a fetch of that host
+#   mcp__server             every tool of that MCP server
+# Deny wins over ask, and ask over allow. A call no rule names is left to
+# the session's own checks.
+
+import ritzlib.glob { glob_match }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+
+
+# What the rules say about one call.
+pub enum Verdict
+    Allow
+    Ask
+    Deny
+    Unruled                     # no rule names it
+
+fn list_rules(out: @&String, verdict: StrView, rules: @Vec<Rule>)
+    for i in 0..rules.len()
+        if not out.is_empty()
+            out.push('\n')
+        format_into(out, "{verdict} {rules[i].tool.as_view()}")
+        if not rules[i].spec.is_empty()
+            format_into(out, "({rules[i].spec.as_view()})")
+
+struct Rule
+    tool: String
+    spec: String                # "" for every use of the tool
+
+pub struct Permissions
+    allow: Vec<Rule>
+    ask: Vec<Rule>
+    deny: Vec<Rule>
+    bypass: bool                # allow every call no deny rule names
+
+pub fn permissions_new() -> Permissions
+    Permissions { allow: vec_new<Rule>(), ask: vec_new<Rule>(), deny: vec_new<Rule>(), bypass: false }
+
+impl Permissions
+    # The rules, one per line as `allow Bash(git log:*)`: allow, ask, then
+    # deny; "no permission rules" when there are none.
+    pub fn listing(self: @Permissions) -> String
+        var out: String = string_new()
+        if self.bypass
+            out.push_str("bypass: every call a deny rule does not name")
+        list_rules(@&out, "allow", @self.allow)
+        list_rules(@&out, "ask", @self.ask)
+        list_rules(@&out, "deny", @self.deny)
+        if out.is_empty()
+            return string_from("no permission rules")
+        out
+
+    # Take the rules a settings file's "permissions" object lists. Allow
+    # rules only when `trusted`: a repository's file may narrow what the
+    # session does, but widening it is the user's to approve.
+    pub fn read(self: @&Permissions, settings: @Json, trusted: bool)
+        let section: @Json = match settings.get_field("permissions")
+            Some(p) => p
+            None => return
+        push_rules(section, "deny", @&self.deny)
+        push_rules(section, "ask", @&self.ask)
+        if trusted
+            push_rules(section, "allow", @&self.allow)
+
+    # Allow, or deny, the rules `text` lists, as the command line gives
+    # them: separated by commas or spaces, a space inside a rule's
+    # parentheses kept ("Bash(git log:*) Edit").
+    pub fn allow_listed(self: @&Permissions, text: StrView)
+        split_rules(text, @&self.allow)
+
+    pub fn deny_listed(self: @&Permissions, text: StrView)
+        split_rules(text, @&self.deny)
+
+    # Allow every call a deny rule does not name, unasked: the
+    # bypassPermissions mode.
+    pub fn bypass_all(self: @&Permissions)
+        self.bypass = true
+
+    # Allow every call, or stop allowing them all.
+    pub fn set_bypass(self: @&Permissions, on: bool)
+        self.bypass = on
+
+    # True when no rule is held.
+    pub fn is_empty(self: @Permissions) -> bool
+        self.allow.len() == 0 and self.ask.len() == 0 and self.deny.len() == 0 and not self.bypass
+
+    # What the rules say about calling `name` with `input` in `workspace`.
+    pub fn verdict(self: @Permissions, name: StrView, input: @Json, workspace: StrView) -> Verdict
+        if any_matches(@self.deny, name, input, workspace)
+            return Verdict.Deny
+        if self.bypass
+            return Verdict.Allow
+        if any_matches(@self.ask, name, input, workspace)
+            return Verdict.Ask
+        if any_matches(@self.allow, name, input, workspace)
+            return Verdict.Allow
+        Verdict.Unruled
+
+    # An owned copy, for a subagent that works under the same rules.
+    pub fn clone(self: @Permissions) -> Permissions
+        Permissions { allow: copy_rules(@self.allow), ask: copy_rules(@self.ask), deny: copy_rules(@self.deny), bypass: self.bypass }
+
+# What a call is about, for the user asked to approve it: the command, the
+# path or the URL, or "" when the input names none.
+pub fn subject_of(name: StrView, input: @Json) -> StrView
+    let keys: [5]StrView = ["command", "file_path", "notebook_path", "url", "path"]
+    for key in keys
+        match input.string_field(key)
+            Some(v) => return v
+            None => pass
+    ""
+
+fn split_rules(text: StrView, into: @&Vec<Rule>)
+    var depth: i64 = 0
+    var start: i64 = 0
+    for i in 0..text.len() + 1
+        let b: u8 = if i < text.len() then text.get(i) else ' '
+        if b == '('
+            depth += 1
+        else if b == ')' and depth > 0
+            depth -= 1
+        else if (b == ',' or b == ' ') and depth == 0
+            let one: StrView = text.slice(start, i).trim()
+            if not one.is_empty()
+                into.push(rule_of(one))
+            start = i + 1
+
+fn push_rules(section: @Json, key: StrView, into: @&Vec<Rule>)
+    match section.get_field(key)
+        Some(list) =>
+            for item in list.items()
+                match item.get_string()
+                    Some(text) => into.push(rule_of(text.trim()))
+                    None => pass
+        None => pass
+
+fn rule_of(text: StrView) -> Rule
+    let open: i64 = text.find_byte('(')
+    if open >= text.len() or not text.ends_with(")")
+        return Rule { tool: string_from(text), spec: string_new() }
+    Rule { tool: string_from(text.take(open)), spec: string_from(text.slice(open + 1, text.len() - 1)) }
+
+fn copy_rules(rules: @Vec<Rule>) -> Vec<Rule>
+    var out: Vec<Rule> = vec_new<Rule>()
+    for i in 0..rules.len()
+        out.push(Rule { tool: string_from(rules[i].tool.as_view()), spec: string_from(rules[i].spec.as_view()) })
+    out
+
+fn any_matches(rules: @Vec<Rule>, name: StrView, input: @Json, workspace: StrView) -> bool
+    for i in 0..rules.len()
+        if matches(@rules[i], name, input, workspace)
+            return true
+    false
+
+fn matches(rule: @Rule, name: StrView, input: @Json, workspace: StrView) -> bool
+    let tool: StrView = rule.tool.as_view()
+    if not covers(tool, name)
+        return false
+    let spec: StrView = rule.spec.as_view()
+    if spec.is_empty()
+        return true
+    if tool.eq("Bash")
+        return command_matches(spec, input.string_field("command").unwrap_or(""))
+    if tool.eq("WebFetch")
+        return domain_matches(spec, input.string_field("url").unwrap_or(""))
+    match target_path(name, input, workspace)
+        Some(path) => path_matches(pattern_path(spec, workspace).as_view(), path.as_view())
+        None => false
+
+# True when `path` matches `pattern`; a pattern over everything under a
+# folder (`dir/**`) covers the folder itself too, so Grep or Glob there is
+# held to it.
+fn path_matches(pattern: StrView, path: StrView) -> bool
+    if glob_match(pattern, path)
+        return true
+    pattern.ends_with("/**") and path.eq(pattern.take(pattern.len() - 3))
+
+# True when a rule for `tool` covers a call of `name`.
+fn covers(tool: StrView, name: StrView) -> bool
+    if tool.eq(name)
+        return true
+    if tool.eq("Edit")
+        return name.eq("Write") or name.eq("MultiEdit") or name.eq("NotebookEdit")
+    if tool.eq("Read")
+        return name.eq("Glob") or name.eq("Grep")
+    tool.starts_with("mcp__") and name.starts_with(tool) and name.skip(tool.len()).starts_with("__")
+
+fn command_matches(spec: StrView, command: StrView) -> bool
+    if spec.ends_with(":*")
+        return command.trim().starts_with(spec.take(spec.len() - 2))
+    command.trim().eq(spec)
+
+fn domain_matches(spec: StrView, url: StrView) -> bool
+    if not spec.starts_with("domain:")
+        return false
+    match Url.parse(url)
+        Ok(parsed) =>
+            match parsed.host_name()
+                Some(host) => host.eq_ignore_ascii_case(spec.skip(7))
+                None => false
+        Err(_) => false
+
+# The absolute path a file tool's call is about: its file_path or
+# notebook_path, or Glob's and Grep's path (the workspace when none).
+fn target_path(name: StrView, input: @Json, workspace: StrView) -> Option<String>
+    let keys: [3]StrView = ["file_path", "notebook_path", "path"]
+    for key in keys
+        match input.string_field(key)
+            Some(p) => return Some(absolute(p, workspace))
+            None => pass
+    if name.eq("Glob") or name.eq("Grep")
+        return Some(string_from(workspace))
+    None
+
+fn absolute(path: StrView, workspace: StrView) -> String
+    if path.starts_with("/")
+        return string_from(path)
+    var out: String = string_from(workspace)
+    if not workspace.ends_with("/")
+        out.push('/')
+    out.push_str(if path.starts_with("./") then path.skip(2) else path)
+    out
+
+# A rule's path pattern as an absolute glob.
+fn pattern_path(spec: StrView, workspace: StrView) -> String
+    if spec.starts_with("//")
+        return string_from(spec.skip(1))
+    if spec.starts_with("~/")
+        var home: String = string_from(env_get("HOME").unwrap_or(""))
+        home.push_str(spec.skip(1))
+        return home
+    absolute(if spec.starts_with("/") then spec.skip(1) else spec, workspace)

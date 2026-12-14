@@ -1,0 +1,102 @@
+# Read hands an image or a PDF to the model to see, as Claude Code does:
+# the tool result carries the file as an image or document block.
+import ritzlib.fs { remove_dir_all }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { AttachKind }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.tool_core { ToolOutcome }
+import lib.tools { Registry }
+
+import test.support.workspace { put, registry_at, run, scratch }
+
+# "PNGDATA", base64.
+const PNG_B64: StrView = "UE5HREFUQQ=="
+
+[[test]]
+fn test_an_image_is_read_as_an_image() -> i32
+    let ws: String = scratch("media-png")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "a.png", "PNGDATA")
+    var tools: Registry = registry_at(ws.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"a.png\"}")
+    assert not got.is_error, "it reads"
+    assert got.text.as_view().eq("a.png (image/png, 7 bytes)"), "a line saying what it is"
+    match got.attachment
+        Some(a) =>
+            match a.kind
+                AttachKind.Image => pass
+                AttachKind.Document =>
+                    assert false, "an image"
+            assert a.media_type.as_view().eq("image/png"), "its type"
+            assert a.data.as_view().eq(PNG_B64), "the file, base64"
+        None =>
+            assert false, "the file goes with it"
+    0
+
+[[test]]
+fn test_a_pdf_is_a_document_whatever_the_case() -> i32
+    let ws: String = scratch("media-pdf")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "Doc.PDF", "%PDF-1.4")
+    put(ws.as_view(), "p.JPG", "x")
+    var tools: Registry = registry_at(ws.as_view())
+    let pdf: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"Doc.PDF\"}")
+    match pdf.attachment
+        Some(a) =>
+            match a.kind
+                AttachKind.Document => pass
+                AttachKind.Image =>
+                    assert false, "a document"
+            assert a.media_type.as_view().eq("application/pdf"), "a PDF"
+        None =>
+            assert false, "attached"
+    let jpg: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"p.JPG\"}")
+    match jpg.attachment
+        Some(a) =>
+            assert a.media_type.as_view().eq("image/jpeg"), "jpg is jpeg"
+        None =>
+            assert false, "attached"
+    let missing: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"none.png\"}")
+    assert missing.is_error, "a missing image is an error"
+    assert missing.attachment.is_none(), "with nothing attached"
+    0
+
+[[test]]
+fn test_an_image_past_the_api_limit_is_refused() -> i32
+    let ws: String = scratch("media-big")
+    defer remove_dir_all(ws.as_view())
+    var big: String = string_new()
+    for i in 0..5242881
+        big.push('x')
+    put(ws.as_view(), "big.gif", big.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let got: ToolOutcome = run(@&tools, "Read", "{\"file_path\":\"big.gif\"}")
+    assert got.is_error, "too large"
+    assert got.attachment.is_none(), "nothing attached"
+    0
+
+const READ_PNG: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.png\"}}],\"stop_reason\":\"tool_use\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"a red square\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_the_model_is_sent_the_image() -> i32
+    let ws: String = scratch("media-turn")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "a.png", "PNGDATA")
+    var session: Session = session_new("test-model", 64, 4)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    var transport: Scripted = scripted_new()
+    transport.push_reply(READ_PNG)
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "what is in a.png?")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    let sent: StrView = transport.request(1)
+    let want: StrView = "\"content\":[{\"type\":\"text\",\"text\":\"a.png (image/png, 7 bytes)\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"UE5HREFUQQ==\"}}]"
+    assert sent.contains(want), "the text, then the image block"
+    0
