@@ -121,8 +121,10 @@ lookup, which proves the session's shell hands grab its resolver capability.
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import mmap
+import os
 import re
 import struct
 import subprocess
@@ -131,6 +133,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -190,12 +193,23 @@ FLICK_MIN_MOVES = FLICK_HZ * FLICK_S // 2
 FLICK_REPORT = re.compile(
     r"prism: pointer flick (\d+) moves, (\d+) frames, mean (\d+)us, slowest (\d+)us, "
     r"(\d+) over (\d+)us")
+# Before it the session lists each motion's read and each late placement
+# (`since+lag`), in microseconds from the flick's first motion.
+FLICK_READS = re.compile(r"prism: pointer flick reads((?: -?\d+)+)$")
+FLICK_LATE = re.compile(r"prism: pointer flick late((?: -?\d+\+\d+)+)$")
 # The session counts placements over its budget, one 60 Hz frame. A host
-# that deschedules the guest makes a few late, by any amount, whatever the
-# session does; a session that holds the arrow behind its work makes most of
-# them late. The flick passes with at most FLICK_OVER_ALLOWED of its 100
+# that deschedules the guest's vCPU makes placements late by any amount,
+# whatever the session does: the harness samples each vCPU thread's
+# run-queue wait (VcpuWait) and discounts it from the placement it fell in.
+# A session that holds the arrow behind its own work makes most placements
+# late with the host idle. The flick passes with at most FLICK_OVER_ALLOWED
+# of its 100 over the budget by the session's own time
 # (prism/docs/POINTER.md).
 FLICK_OVER_ALLOWED = 10
+# How often the vCPU threads' run-queue wait is sampled during the flick.
+VCPU_SAMPLE_S = 0.001
+# QEMU's vCPU threads, by the name it gives them.
+VCPU_THREAD = re.compile(r"CPU \d+/(KVM|TCG|HVF|WHPX)")
 FLICK_TIMEOUT_S = 30.0
 LAUNCH_TERMINAL = "t e r m down up ret"
 ESCAPE = "esc"
@@ -1107,18 +1121,20 @@ def flick_targets(rects: list[tuple[int, int, int, int]], moves: int) -> list[tu
 
 
 def flick(qmp: fbcon_screen.Qmp, width: int, height: int,
-          rects: list[tuple[int, int, int, int]]) -> int:
+          rects: list[tuple[int, int, int, int]]) -> list[float]:
     """Flick the pointer between the first and last of `rects` at FLICK_HZ
     for FLICK_S, each move on its own deadline so a slow QMP reply does not
-    stretch the flick. The moves sent."""
+    stretch the flick. The host's monotonic second each move was sent."""
     targets = flick_targets(rects, FLICK_HZ * FLICK_S)
     start = time.monotonic()
+    sends: list[float] = []
     for i, (x, y) in enumerate(targets):
         wait = start + i / FLICK_HZ - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        sends.append(time.monotonic())
         pointer_to(qmp, width, height, x, y)
-    return len(targets)
+    return sends
 
 
 def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None:
@@ -1132,16 +1148,191 @@ def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None
     return None
 
 
-def flick_verdict(report: tuple[int, int, int, int, int, int]) -> str | None:
+class FlickDetail(NamedTuple):
+    """What the session listed of a flick: when each motion was read, and
+    each late placement as (when its wait began, how long it was), all in
+    microseconds from the flick's first motion."""
+    reads_us: list[int]
+    late: list[tuple[int, int]]
+
+
+def flick_detail(lines: list[str]) -> FlickDetail | None:
+    """The lists of the flick flick_report reads: the `reads` and `late`
+    lines between the summary before it and its own; None before it is on
+    the console."""
+    reads: list[int] = []
+    late: list[tuple[int, int]] = []
+    for line in lines:
+        if m := FLICK_READS.search(line):
+            reads += [int(v) for v in m.group(1).split()]
+        elif m := FLICK_LATE.search(line):
+            late += [tuple(int(v) for v in item.split("+")) for item in m.group(1).split()]
+        elif m := FLICK_REPORT.search(line):
+            if int(m.group(1)) >= FLICK_MIN_MOVES:
+                return FlickDetail(reads, late)
+            reads, late = [], []
+    return None
+
+
+def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
+    """The host's monotonic second of the flick's first motion read, from
+    when each move was sent and when the session read it: no read comes
+    before its send, so the promptest read bounds it, to within that read's
+    own delay. None with nothing to pair."""
+    pairs = list(zip(sends, reads_us))
+    return max(sent - read / 1e6 for sent, read in pairs) if pairs else None
+
+
+class VcpuWait:
+    """Samples of each vCPU thread's time on a host CPU and time runnable
+    but waiting for one (/proc/PID/task/TID/schedstat, nanoseconds), by host
+    monotonic second."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._at: list[float] = []
+        self._runs: list[list[int]] = []
+        self._waits: list[list[int]] = []
+
+    def add(self, at: float, runs_ns: list[int], waits_ns: list[int]) -> None:
+        with self._lock:
+            self._at.append(at)
+            self._runs.append(runs_ns)
+            self._waits.append(waits_ns)
+
+    def _at_second(self, series: list[list[int]], t: float) -> list[float]:
+        """`series` at host second `t`, linear between samples, held at its
+        ends."""
+        i = bisect.bisect_left(self._at, t)
+        if i == 0:
+            return [float(v) for v in series[0]]
+        if i == len(self._at):
+            return [float(v) for v in series[-1]]
+        t0, t1 = self._at[i - 1], self._at[i]
+        f = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
+        return [a + (b - a) * f for a, b in zip(series[i - 1], series[i])]
+
+    def held(self, t0: float, t1: float) -> float:
+        """Seconds the busiest vCPU between host seconds `t0` and `t1` (the
+        one on a CPU or waiting for one the longest: the guest's busy vCPU,
+        not a halted one) waited runnable for a host CPU."""
+        with self._lock:
+            if not self._at:
+                return 0.0
+            runs = [b - a for a, b in zip(self._at_second(self._runs, t0), self._at_second(self._runs, t1))]
+            waits = [b - a for a, b in zip(self._at_second(self._waits, t0), self._at_second(self._waits, t1))]
+        busiest = max(range(len(runs)), key=lambda i: runs[i] + waits[i])
+        return waits[busiest] / 1e9
+
+
+def vcpu_threads(pid: int, proc: Path = Path("/proc")) -> list[Path]:
+    """The task directories of QEMU's vCPU threads in the process tree under
+    `pid` (QEMU itself, or a wrapper such as `timeout` that started it)."""
+    children: dict[int, list[int]] = {}
+    for stat in proc.glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        children.setdefault(int(fields[1]), []).append(int(stat.parent.name))
+    found: list[Path] = []
+    todo = [pid]
+    while todo:
+        p = todo.pop()
+        todo += children.get(p, [])
+        for comm in (proc / str(p) / "task").glob("*/comm"):
+            try:
+                if VCPU_THREAD.fullmatch(comm.read_text().strip()):
+                    found.append(comm.parent)
+            except OSError:
+                continue
+    return sorted(found, key=lambda t: int(t.name))
+
+
+class VcpuSampler:
+    """Samples QEMU's vCPU threads into a VcpuWait every VCPU_SAMPLE_S
+    while it runs; one with no vCPU thread to read samples nothing."""
+
+    def __init__(self, pid: int):
+        self.wait = VcpuWait()
+        self._fds = []
+        for task in vcpu_threads(pid):
+            with contextlib.suppress(OSError):
+                self._fds.append(os.open(task / "schedstat", os.O_RDONLY))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def threads(self) -> int:
+        return len(self._fds)
+
+    def _run(self) -> None:
+        while self._fds and not self._stop.is_set():
+            try:
+                stats = [os.pread(fd, 128, 0).split() for fd in self._fds]
+            except OSError:
+                return
+            self.wait.add(time.monotonic(), [int(s[0]) for s in stats], [int(s[1]) for s in stats])
+            self._stop.wait(VCPU_SAMPLE_S)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
+        for fd in self._fds:
+            os.close(fd)
+        self._fds = []
+
+
+def flick_host_held(detail: FlickDetail, sends: list[float],
+                    wait: VcpuWait) -> list[tuple[int, int]]:
+    """Each late placement the session listed as (its lag, the part of it
+    the host held the busy vCPU off the CPU), in microseconds: the
+    placement's wait laid on the host's clock by flick_origin. Nothing is
+    held when the moves cannot be paired with the reads."""
+    origin = flick_origin(sends, detail.reads_us)
+    held: list[tuple[int, int]] = []
+    for since, lag in detail.late:
+        if origin is None:
+            held.append((lag, 0))
+            continue
+        start = origin + since / 1e6
+        held.append((lag, min(lag, round(wait.held(start, start + lag / 1e6) * 1e6))))
+    return held
+
+
+def flick_verdict(report: tuple[int, int, int, int, int, int],
+                  late_held: list[tuple[int, int]] = ()) -> str | None:
     """Why the flick's report fails, or None when the arrow moved and at most
-    FLICK_OVER_ALLOWED placements were over the session's budget."""
+    FLICK_OVER_ALLOWED placements were over the session's budget by the
+    session's own time. `late_held` is flick_host_held's: a placement the
+    budget covers once the host's hold is taken off was the host's."""
     moves, frames, mean, slowest, over, budget = report
     if frames < 1:
         return f"the arrow never moved in {moves} moves"
-    if over > FLICK_OVER_ALLOWED:
-        return (f"{over} of {frames} arrow placements were over the {budget}us budget, "
-                f"more than {FLICK_OVER_ALLOWED} (slowest {slowest}us, mean {mean}us)")
+    hosts = sum(1 for lag, held in late_held if lag - held <= budget)
+    own = over - hosts
+    if own > FLICK_OVER_ALLOWED:
+        also = f"; {hosts} more were late only by the host's hold on the vCPU" if hosts else ""
+        return (f"{own} of {frames} arrow placements were over the {budget}us budget "
+                f"by the session's own time, more than {FLICK_OVER_ALLOWED} "
+                f"(slowest {slowest}us, mean {mean}us{also})")
     return None
+
+
+def flick_host_line(vcpus: VcpuSampler, sends: list[float],
+                    late_held: list[tuple[int, int]], budget: int) -> str:
+    """The FLICK HOST line: the host's load, how long its busiest vCPU waited
+    for a CPU over the flick, and how many late placements that explains."""
+    load = Path("/proc/loadavg").read_text().split()[:3] if Path("/proc/loadavg").exists() else ["?"]
+    if vcpus.threads == 0 or not sends:
+        return f"FLICK HOST load {' '.join(load)}, no vCPU thread to sample: no placement discounted"
+    span = time.monotonic() - sends[0]
+    held_ms = vcpus.wait.held(sends[0], sends[0] + span) * 1000
+    hosts = sum(1 for lag, held in late_held if lag - held <= budget)
+    return (f"FLICK HOST load {' '.join(load)}, the busiest of {vcpus.threads} vCPUs waited "
+            f"{held_ms:.0f} ms for a host CPU in {span:.1f} s; {hosts} of {len(late_held)} "
+            f"late placements were inside the budget without it")
 
 
 def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
@@ -2810,6 +3001,9 @@ def watch(args: argparse.Namespace) -> int:
     vk_spin_sig = 0
     # The pointer trail check: only a machine with a tablet moves a pointer.
     has_tablet = any("virtio-tablet-pci" in a for a in args.qemu)
+    # The flick's moves and the host's hold on the vCPUs while it ran.
+    flick_sends: list[float] = []
+    vcpus: VcpuSampler | None = None
     pointer_empty = b""
     pointer_box: tuple[int, int, int, int] | None = None
     # The panda scenario: the screen before panda ran, and its host side.
@@ -3482,8 +3676,9 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
                     if has_tablet:
-                        sent = flick(qmp, width, height, rects)
-                        print(f"FLICK sent {sent} moves between the top and bottom rows "
+                        vcpus = VcpuSampler(qemu.pid)
+                        flick_sends = flick(qmp, width, height, rects)
+                        print(f"FLICK sent {len(flick_sends)} moves between the top and bottom rows "
                               f"at {FLICK_HZ} Hz")
                         phase_at = time.monotonic()
                         phase = "flick-settled"
@@ -3503,11 +3698,17 @@ def watch(args: argparse.Namespace) -> int:
                 focused = tiles_problem(width, height, rgb, "rows", rects, 2) is None
                 if focused and (tail is None or report is not None):
                     save(shots, "flick", shot, text)
+                    if vcpus is not None:
+                        vcpus.close()
                     if report is not None:
                         moves, frames, mean, slowest, over, budget = report
                         print(f"FLICK {moves} moves, {frames} arrow frames, mean {mean}us, "
                               f"slowest {slowest}us, {over} over {budget}us")
-                        problem = flick_verdict(report)
+                        detail = flick_detail([line for _, line in tail.lines()])
+                        late_held = ([] if detail is None
+                                     else flick_host_held(detail, flick_sends, vcpus.wait))
+                        print(flick_host_line(vcpus, flick_sends, late_held, budget))
+                        problem = flick_verdict(report, late_held)
                         if problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"
                             break
@@ -3516,6 +3717,8 @@ def watch(args: argparse.Namespace) -> int:
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
                     phase = "chord-ten-kept"
                 elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
+                    if vcpus is not None:
+                        vcpus.close()
                     save(shots, "flick-unsettled", shot, text)
                     why = ("after the flick the focus was not on the pane under the pointer"
                            if not focused else "the session never reported the flick")
@@ -4423,6 +4626,8 @@ def watch(args: argparse.Namespace) -> int:
             qemu.kill()
         if tail is not None:
             tail.close()
+        if vcpus is not None:
+            vcpus.close()
         print(timeline.report(shots))
 
     if rc != 0:

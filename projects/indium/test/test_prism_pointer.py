@@ -67,3 +67,118 @@ def test_flick_verdict_allows_a_few_late_placements_however_late():
     assert held is not None and "35 of 100" in held
     assert prism_session.flick_verdict((100, 100, 9000, 19600, allowed + 1, 16667)) is not None
     assert "never moved" in prism_session.flick_verdict((100, 0, 0, 0, 0, 16667))
+
+
+# The host's share of a late placement: a loaded host deschedules the
+# guest's vCPU, and its run-queue wait is lateness no guest code caused
+# (prism/docs/POINTER.md, "Host preemption").
+
+LONG_FLICK = "prism: pointer flick 100 moves, 97 frames, mean 4000us, slowest 40000us, 3 over 16667us"
+
+
+def test_flick_detail_reads_the_lists_of_the_flick_it_reports():
+    lines = [
+        "prism: pointer flick reads 0",
+        "prism: pointer flick 1 moves, 1 frames, mean 900us, slowest 900us, 0 over 16667us",
+        "prism: pointer flick reads 0 50000",
+        "prism: desktop 1, 3 panes, rows",
+        "prism: pointer flick reads 100000",
+        "prism: pointer flick late -10+20000 49000+30000",
+        LONG_FLICK,
+        "prism: pointer flick reads 7",
+    ]
+    detail = prism_session.flick_detail(lines)
+    assert detail is not None
+    assert detail.reads_us == [0, 50000, 100000]
+    assert detail.late == [(-10, 20000), (49000, 30000)]
+    assert prism_session.flick_detail(lines[:2]) is None
+
+
+def test_flick_detail_of_a_session_that_lists_nothing_is_empty():
+    detail = prism_session.flick_detail([LONG_FLICK])
+    assert detail is not None and detail.reads_us == [] and detail.late == []
+
+
+def test_flick_origin_is_the_host_second_of_the_promptest_read():
+    sends = [10.0, 10.05, 10.10]
+    # The first motion was read 3 ms after its send, the third 0.2 ms after.
+    reads_us = [0, 47500, 97200]
+    assert abs(prism_session.flick_origin(sends, reads_us) - (10.10 - 0.0972)) < 1e-9
+    assert prism_session.flick_origin([], []) is None
+
+
+def test_vcpu_wait_charges_the_busiest_vcpu_its_wait_between_two_seconds():
+    wait = prism_session.VcpuWait()
+    assert wait.held(0.0, 1.0) == 0.0, "no samples, nothing held"
+    ms = 1_000_000
+    wait.add(0.0, runs_ns=[0, 0], waits_ns=[0, 0])
+    # vCPU 0 ran 600 ms and waited 300; vCPU 1, mostly halted, waited 50.
+    wait.add(1.0, runs_ns=[600 * ms, 10 * ms], waits_ns=[300 * ms, 50 * ms])
+    assert abs(wait.held(0.0, 1.0) - 0.3) < 1e-9
+    assert abs(wait.held(0.25, 0.75) - 0.15) < 1e-9, "linear between samples"
+    assert abs(wait.held(-5.0, 9.0) - 0.3) < 1e-9, "nothing is known outside the samples"
+
+
+def test_vcpu_threads_are_qemus_cpu_threads_in_its_process_tree(tmp_path):
+    def proc(pid: int, ppid: int, threads: dict[int, str]) -> None:
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(f"{pid} (x y) S {ppid} 1 1 0")
+        for tid, comm in threads.items():
+            (tmp_path / str(pid) / "task" / str(tid)).mkdir(parents=True)
+            (tmp_path / str(pid) / "task" / str(tid) / "comm").write_text(comm + "\n")
+
+    proc(100, 1, {100: "timeout"})
+    proc(101, 100, {101: "qemu-system-x86", 102: "CPU 0/KVM", 103: "CPU 1/KVM", 104: "IO mon_iothread"})
+    proc(200, 1, {201: "CPU 0/KVM"})   # another room's QEMU
+    found = prism_session.vcpu_threads(100, proc=tmp_path)
+    assert found == [tmp_path / "101" / "task" / "102", tmp_path / "101" / "task" / "103"]
+    assert prism_session.vcpu_threads(999, proc=tmp_path) == []
+    assert prism_session.VCPU_THREAD.fullmatch("CPU 3/TCG")
+
+
+def _held_wait(stalls: list[tuple[float, float]]) -> "prism_session.VcpuWait":
+    """One vCPU, busy throughout from host second 0 to 10, runnable but
+    held off the CPU during each (start, end) of `stalls`."""
+    wait = prism_session.VcpuWait()
+    ns = 1_000_000_000
+    held = 0.0
+    points = sorted({0.0, 10.0, *(t for s in stalls for t in s)})
+    for t in points:
+        held = sum(min(max(t - a, 0.0), b - a) for a, b in stalls)
+        wait.add(t, runs_ns=[int((t - held) * ns)], waits_ns=[int(held * ns)])
+    return wait
+
+
+def test_flick_host_held_lines_each_late_placement_up_with_the_host():
+    # Moves sent every 50 ms from host second 2.0, each read 0.1 ms later.
+    sends = [2.0 + i * 0.05 for i in range(10)]
+    reads_us = [i * 50000 for i in range(10)]
+    # A 30 ms host stall at host 2.1001..2.1301, inside the placement whose
+    # wait began 100 ms into the flick; none inside the one at 300 ms.
+    wait = _held_wait([(2.1001, 2.1301)])
+    detail = prism_session.FlickDetail(reads_us=reads_us, late=[(100000, 40000), (300000, 40000)])
+    held = prism_session.flick_host_held(detail, sends, wait)
+    assert [lag for lag, _ in held] == [40000, 40000]
+    assert abs(held[0][1] - 30000) <= 200, held
+    assert held[1][1] <= 200, held
+    assert prism_session.flick_host_held(detail, [], wait) == [(40000, 0), (40000, 0)]
+
+
+def test_flick_verdict_discounts_only_the_lateness_the_host_held_the_vcpu():
+    allowed = prism_session.FLICK_OVER_ALLOWED
+    budget = 16667
+    # The loaded host: 15 late, 12 of them late only by the host's stalls.
+    stalled = [(40000, 30000)] * 12 + [(20000, 0)] * 3
+    assert prism_session.flick_verdict((100, 97, 10170, 160920, 15, budget), stalled) is None
+    # A stall that leaves the placement over the budget is still the session's.
+    partly = [(40000, 20000)] * (allowed + 1)
+    assert prism_session.flick_verdict((100, 97, 9000, 40000, allowed + 1, budget), partly) is not None
+    # #6391's injected whole-frame repaint: every placement late, the host idle.
+    repaint = [(500000, 0)] * 100
+    why = prism_session.flick_verdict((100, 100, 500000, 500000, 100, budget), repaint)
+    assert why is not None and "100 of 100" in why and "session" in why
+    # A late placement the session did not list is the session's.
+    listed = [(40000, 30000)] * 10
+    assert prism_session.flick_verdict((300, 300, 40000, 40000, 300, budget), listed) is not None
+    # With no host measure every late placement counts, as before.
+    assert prism_session.flick_verdict((100, 97, 10170, 160920, 15, budget)) is not None
