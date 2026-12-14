@@ -8,6 +8,7 @@
 # descriptor. A read the host cannot answer yet is posted at RING_GPA; the task waits and the vCPU
 # halts so the host can finish the read.
 
+import ritzlib.endian { endian_write_u64_le }
 import ritzlib.fmt.fill { Fill, fill_into }
 import ritzlib.harland.abi { FileKind }
 import ritzlib.harland.stat { Stat }
@@ -48,7 +49,8 @@ import lib.layout {
     LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
     LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR,
     LINUX_CHOWN, LINUX_FCHOWN, LINUX_LCHOWN, LINUX_FCHOWNAT, LINUX_SYMLINK, LINUX_SYMLINKAT, ENOEXEC, LINUX_READ, LINUX_RT_SIGACTION,
-    LINUX_RT_SIGPROCMASK, LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
+    LINUX_RT_SIGPROCMASK, LINUX_RT_SIGRETURN,
+    LINUX_SCHED_SETSCHEDULER, LINUX_SCHED_YIELD, LINUX_SET_ROBUST,
     LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
     LINUX_GETRLIMIT, LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
@@ -92,6 +94,11 @@ import lib.stack { write_linux_argv, write_linux_stack }
 import lib.pipebuf { PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow { fault_plan, pte_private, pte_share, FaultPlan, PTE_COW, PTE_LEAF }
 import lib.memplan { guest_plan, GuestPlan, TASK_CAP, TASK_SLOT_BYTES }
+import lib.sigframe {
+    AfterHandler, FramePlace, Returned, SigAction, SigContext, SigInfo, FP_BYTES, FRAME_BYTES,
+    SIGACTION_BYTES, SI_KERNEL, SI_USER, after_handler, frame_context, frame_place, handler_eflags,
+    returned_eflags, sane_mxcsr, sig_bit, write_frame,
+}
 import lib.cloneask { decode_clone }
 import lib.futex {
     decode_futex, park_waiter, plan_requeue, plan_wake, word_matches, FutexCmd,
@@ -163,7 +170,7 @@ struct Task
     brk: GuestBreak
     anon: AnonSpace
     regs: TaskRegs
-    handler: [32]u64
+    actions: [32]SigAction  # what rt_sigaction asked for each signal
     mask: u64
     thread: bool
     tgid: i64
@@ -177,6 +184,17 @@ struct Task
     persona: Persona
     pending: u64            # signals sent while masked: bit n-1 is signal n
     wake: SleepEnd          # what ends a sleep
+    sent_by: [32]Sender     # who sent each pending signal
+    call_nr: u64            # the call the task last entered
+    interrupted: bool       # a handler is due, and ends the blocking call the task is in
+    held: bool              # rt_sigsuspend swapped the mask: held_mask returns after the handler
+    held_mask: u64
+    slept_left: i64         # the ms an interrupted sleep had left
+
+# Who sent a signal: a process and its real uid, or lxk itself (pid 0).
+struct Sender
+    pid: i64
+    uid: i64
 
 # What a task's sleep ending means for the call that slept.
 enum SleepEnd
@@ -294,11 +312,15 @@ const SIGKILL_NUM: i64 = 9
 const SIGPIPE_NUM: i64 = 13
 const SIGINT_NUM: i64 = 2
 const SIGTTIN_NUM: i64 = 21
+const SIGSEGV_NUM: i64 = 11
+const SIGCONT_NUM: i64 = 18
+const SIGSTOP_NUM: i64 = 19
+const LINUX_CLOCK_NANOSLEEP_NR: u64 = 230
+const TIMER_ABSTIME: u64 = 1
 const ARG_N: i64 = 8
 const ARG_EACH: i64 = 128
 const IOV_CAP: u64 = 16
 const SIGSET_BYTES: u64 = 8
-const OLD_ACTION: i64 = 32
 
 fn clear_bss()
     let bss_start: u64 = @__bss_start as u64
@@ -2111,22 +2133,33 @@ fn put_u64_bytes(buf: [u8], v: u64)
         n = n >> 8
         i += 1
 
+# rt_sigaction: the action for `sig`, the old one copied out first. SIGKILL
+# and SIGSTOP keep theirs. Ignoring a signal drops it if pending.
 fn linux_sigaction(sig_u: u64, new_act: u64, old: u64, setsize: u64) -> i64
     if setsize != SIGSET_BYTES
         return EINVAL
     let sig: i64 = sig_u as i64
     if sig <= 0 or sig >= SIG_CAP or not task_ok(g_cur)
         return EINVAL
-    if old != 0
-        let cleared: i64 = zero_user(old, OLD_ACTION)
-        if cleared < 0
-            return cleared
+    if new_act != 0 and (sig == SIGKILL_NUM or sig == SIGSTOP_NUM)
+        return EINVAL
+    let was: SigAction = g_tasks[g_cur].actions[sig]
     if new_act != 0
-        var ent: [8]u8 = [0; 8]
-        let got: i64 = copy_from_user(new_act, @ent, 8)
+        var raw: [32]u8 = [0; 32]
+        let got: i64 = copy_from_user(new_act, @raw, SIGACTION_BYTES)
         if got < 0
             return got
-        g_tasks[g_cur].handler[sig] = u64_at(@ent, 0)
+        var act: SigAction = SigAction.read(@raw)
+        act.mask = act.mask & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
+        g_tasks[g_cur].actions[sig] = act
+        if act.ignored()
+            g_tasks[g_cur].pending = g_tasks[g_cur].pending & (U64_MAX ^ sig_bit(sig))
+    if old != 0
+        var prev: [32]u8 = [0; 32]
+        was.write(@prev)
+        let copied: i64 = copy_to_user_at(old, @prev, 0, SIGACTION_BYTES)
+        if copied < 0
+            return copied
     0
 
 fn linux_sigmask(how_u: u64, set_ptr: u64, old: u64, setsize: u64) -> i64
@@ -2164,7 +2197,7 @@ fn deliver_unmasked(slot: i64)
     g_tasks[slot].pending = g_tasks[slot].pending & g_tasks[slot].mask
     for bit in 0..SIG_CAP - 1
         if (ready & ((1 as u64) << (bit as u64))) != 0
-            apply_sig(slot, bit + 1)
+            send_sig(slot, bit + 1, g_tasks[slot].sent_by[bit + 1])
 
 fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
     match sock_id(fd)
@@ -2991,9 +3024,18 @@ fn capture()
         regs.simd[i] = load_u64(fx + (i as u64) * 8)
     g_tasks[g_cur].regs = regs
 
-fn plant(slot: i64)
+# Put task `slot` on this vCPU to enter ring 3: its tables, then its
+# handler's frame if a signal is due, then its registers. False when the
+# task died of a frame it could not take, and another must be chosen.
+fn plant(slot: i64) -> bool
     if not task_ok(slot)
-        return
+        return false
+    let cr3: u64 = g_tasks[slot].cr3
+    if cr3 != 0
+        write_cr3(cr3)
+    let due: i64 = due_handler(slot)
+    if due != 0 and not enter_handler(slot, due)
+        return false
     let regs: TaskRegs = g_tasks[slot].regs
     var rcx: u64 = regs.rcx
     if g_tasks[slot].retry and rcx >= 2
@@ -3015,10 +3057,8 @@ fn plant(slot: i64)
     store_u64(user_slot(32), regs.r14)
     store_u64(user_slot(40), regs.r15)
     put_simd(@regs)
-    let cr3: u64 = g_tasks[slot].cr3
-    if cr3 != 0
-        write_cr3(cr3)
     wrmsr(MSR_FS_BASE, g_tasks[slot].fs_base)
+    true
 
 fn snapshot()
     if not task_ok(g_cur)
@@ -3040,9 +3080,10 @@ fn park_current()
         RunKind.Running => g_tasks[g_cur].kind = RunKind.Ready
         RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => pass
 
-fn adopt(slot: i64)
+# Make task `slot` this vCPU's and plant it. False as plant is.
+fn adopt(slot: i64) -> bool
     if not task_ok(slot)
-        return
+        return false
     let files: i64 = files_owner(slot)
     let vm: i64 = vm_owner(slot)
     let brk: GuestBreak = g_tasks[vm].brk
@@ -3132,21 +3173,22 @@ fn schedule()
         yield_once = false
         match choice
             NextRun.Same =>
-                plant(g_cur)
-                return
+                if plant(g_cur)
+                    return
             NextRun.Other(n) =>
                 if n == g_cur
-                    plant(g_cur)
-                    return
-                snapshot()
-                park_current()
-                adopt(n)
-                return
+                    if plant(g_cur)
+                        return
+                else
+                    snapshot()
+                    park_current()
+                    if adopt(n)
+                        return
             NextRun.Idle =>
                 if host_waiter() and not other_cpu_ready() and not ring_is_pending()
                     host_progress()
                 else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
-                    plant(g_cur)
+                    let _planted: bool = plant(g_cur)
                     return
                 else
                     let _parked: i64 = park_halt()
@@ -3436,42 +3478,251 @@ fn cont_task(slot: i64)
         g_tasks[slot].stopped = false
         g_tasks[slot].kind = RunKind.Ready
 
+# Deliver `sig`, raised by lxk itself, to task `slot`.
 fn apply_sig(slot: i64, sig: i64)
+    send_sig(slot, sig, Sender { pid: 0, uid: 0 })
+
+# The calling process, as the sender of a signal it sends with kill.
+fn this_sender() -> Sender
+    if not task_ok(g_cur)
+        return Sender { pid: 0, uid: 0 }
+    Sender { pid: self_pid(), uid: g_tasks[g_cur].creds.ruid as i64 }
+
+# Deliver `sig` to task `slot`, sent by `from`. SIGCONT
+# continues a stopped task whatever its action. A blocked signal waits in
+# `pending`; a caught one waits there for its handler, which ends a call
+# the task blocks in (interrupt_call); otherwise the default action runs.
+fn send_sig(slot: i64, sig: i64, from: Sender)
     if not task_ok(slot) or sig <= 0 or sig >= SIG_CAP
         return
     match kind_of_task(slot)
         RunKind.Free | RunKind.Zombie => return
         RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
+    if sig == SIGCONT_NUM
+        cont_task(slot)
+    g_tasks[slot].sent_by[sig] = from
     if masked_on(slot, sig)
-        g_tasks[slot].pending = g_tasks[slot].pending | ((1 as u64) << ((sig - 1) as u64))
+        g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
         wake_retry()
         return
-    if g_tasks[slot].handler[sig] == 1
+    let act: SigAction = g_tasks[slot].actions[sig]
+    if act.ignored()
         return
-    let caught: bool = g_tasks[slot].handler[sig] != 0
+    if act.caught()
+        g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
+        interrupt_call(slot)
+        return
     match sig_fate(sig)
-        SigFate.None | SigFate.Ignore => pass
-        SigFate.Kill =>
-            if not caught
-                kill_task(slot, sig)
+        SigFate.None | SigFate.Ignore | SigFate.Cont => pass
+        SigFate.Kill => kill_task(slot, sig)
         SigFate.Stop => stop_task(slot)
-        SigFate.Cont => cont_task(slot)
+
+# A handler is due in task `slot`: end the blocking call it waits in, so
+# the handler runs (interrupted_context then makes the call EINTR or runs
+# it again). A call the host is still answering (a ring read, a socket
+# call) is left to finish, and the handler runs after it; a stopped task
+# waits for SIGCONT.
+fn interrupt_call(slot: i64)
+    match kind_of_task(slot)
+        RunKind.Waiting => pass
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => return
+    if g_tasks[slot].stopped
+        return
+    match stage_of_task(slot)
+        StageState.Idle => pass
+        StageState.Posted | StageState.Done => return
+    let sleeping: bool = g_tasks[slot].sleep_left > 0
+    if not g_tasks[slot].retry and not sleeping and not futex_parked(slot)
+        return
+    g_tasks[slot].slept_left = g_tasks[slot].sleep_left
+    g_tasks[slot].sleep_left = 0
+    g_tasks[slot].wake = SleepEnd.Done
+    drop_waiter(slot)
+    g_tasks[slot].interrupted = true
+    g_tasks[slot].kind = RunKind.Ready
+
+# True when task `slot` waits on a futex word.
+fn futex_parked(slot: i64) -> bool
+    for i in 0..g_task_cap
+        if g_fwait[i].live and g_fwait[i].task == slot
+            return true
+    false
+
+# The lowest pending signal task `slot` has a handler for and does not
+# block, or 0.
+fn due_handler(slot: i64) -> i64
+    let open: u64 = g_tasks[slot].pending & (g_tasks[slot].mask ^ U64_MAX)
+    if open == 0
+        return 0
+    for sig in 1..SIG_CAP
+        let act: SigAction = g_tasks[slot].actions[sig]
+        if (open & sig_bit(sig)) != 0 and act.caught()
+            return sig
+    0
+
+# What task `slot` was doing when its handler starts, as rt_sigreturn
+# resumes it: returning from its call, or at a call it runs again. A
+# blocking call the handler ended returns EINTR, or runs again under
+# SA_RESTART when Linux restarts it. The mask to restore is the one
+# rt_sigsuspend swapped out, if it did.
+fn interrupted_context(slot: i64, act: @SigAction) -> SigContext
+    let regs: TaskRegs = g_tasks[slot].regs
+    let after_call: u64 = regs.rcx
+    let at_call: u64 = if after_call >= 2 then after_call - 2 else after_call
+    var rip: u64 = if g_tasks[slot].retry then at_call else after_call
+    var rax: u64 = regs.rax
+    if g_tasks[slot].interrupted
+        g_tasks[slot].interrupted = false
+        match after_handler(g_tasks[slot].call_nr, act.flags)
+            AfterHandler.Restart =>
+                rip = at_call
+                rax = g_tasks[slot].call_nr
+            AfterHandler.Interrupted =>
+                rip = after_call
+                rax = EINTR as u64
+                report_sleep_left(slot)
+    var mask: u64 = g_tasks[slot].mask
+    if g_tasks[slot].held
+        mask = g_tasks[slot].held_mask
+        g_tasks[slot].held = false
+    SigContext {
+        r8: regs.r8, r9: regs.r9, r10: regs.r10, r11: regs.r11,
+        r12: regs.r12, r13: regs.r13, r14: regs.r14, r15: regs.r15,
+        rdi: regs.rdi, rsi: regs.rsi, rbp: regs.rbp, rbx: regs.rbx,
+        rdx: regs.rdx, rax: rax, rcx: regs.rcx, rsp: regs.rsp,
+        rip: rip, eflags: regs.r11, mask: mask,
+    }
+
+# A sleep a handler cut short tells nanosleep's caller what was left, in
+# `rem`, as Linux does; an absolute clock_nanosleep has nothing to tell.
+fn report_sleep_left(slot: i64)
+    let nr: u64 = g_tasks[slot].call_nr
+    let regs: TaskRegs = g_tasks[slot].regs
+    var rem: u64 = 0
+    if nr == LINUX_NANOSLEEP
+        rem = regs.rsi
+    else if nr == LINUX_CLOCK_NANOSLEEP_NR and (regs.rsi & TIMER_ABSTIME) == 0
+        rem = regs.r10
+    if rem == 0
+        return
+    let left: i64 = g_tasks[slot].slept_left
+    var raw: [16]u8 = [0; 16]
+    endian_write_u64_le(@raw, 0, (left / 1000) as u64)
+    endian_write_u64_le(@raw, 8, ((left % 1000) * NS_PER_MS) as u64)
+    let _copied: i64 = copy_to_user_at(rem, @raw, 0, 16)
+
+# Start the handler for `sig` in task `slot`, whose tables are loaded: the
+# frame below its stack keeps what it was doing for rt_sigreturn, and its
+# registers become the handler's. False when the frame does not fit or
+# cannot be written: the task dies of SIGSEGV, as on Linux.
+fn enter_handler(slot: i64, sig: i64) -> bool
+    let act: SigAction = g_tasks[slot].actions[sig]
+    g_tasks[slot].pending = g_tasks[slot].pending & (U64_MAX ^ sig_bit(sig))
+    let ctx: SigContext = interrupted_context(slot, @act)
+    let place: FramePlace = match frame_place(ctx.rsp)
+        Some(p) => p
+        None =>
+            kill_task(slot, SIGSEGV_NUM)
+            return false
+    let from: Sender = g_tasks[slot].sent_by[sig]
+    let code: i64 = if from.pid > 0 then SI_USER else SI_KERNEL
+    let info = SigInfo { signo: sig, code: code, pid: from.pid, uid: from.uid }
+    var frame: [440]u8 = [0; 440]
+    write_frame(@frame, @ctx, @info, @place, act.restorer)
+    var fp: [512]u8 = [0; 512]
+    for i in 0..FX_QWORDS
+        endian_write_u64_le(@fp, i * 8, g_tasks[slot].regs.simd[i])
+    let fp_ok: bool = copy_to_user_at(place.fp_at, @fp, 0, FP_BYTES) >= 0
+    if not fp_ok or copy_to_user_at(place.frame_at, @frame, 0, FRAME_BYTES) < 0
+        kill_task(slot, SIGSEGV_NUM)
+        return false
+    var regs: TaskRegs = g_tasks[slot].regs
+    regs.rcx = act.handler
+    regs.r11 = handler_eflags(ctx.eflags)
+    regs.rsp = place.frame_at
+    regs.rdi = sig as u64
+    regs.rsi = place.info_at()
+    regs.rdx = place.ucontext_at()
+    regs.rax = 0
+    g_tasks[slot].regs = regs
+    g_tasks[slot].retry = false
+    g_tasks[slot].mask = act.handler_mask(sig, ctx.mask) & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
+    g_tasks[slot].actions[sig] = act.delivered()
+    true
+
+# rt_sigreturn: resume what the handler interrupted, from the frame just
+# above the restorer's stack pointer. The value is the resumed rax, which
+# finish hands back. A frame that cannot be read kills the task with
+# SIGSEGV.
+fn linux_rt_sigreturn() -> i64
+    if not task_ok(g_cur)
+        return EINVAL
+    let regs: TaskRegs = g_tasks[g_cur].regs
+    if regs.rsp < 8
+        return bad_sigreturn()
+    var frame: [440]u8 = [0; 440]
+    if copy_from_user(regs.rsp - 8, @frame, FRAME_BYTES) < 0
+        return bad_sigreturn()
+    let back: Returned = frame_context(@frame)
+    let ctx: SigContext = back.context
+    var fresh: TaskRegs = regs
+    if back.fp_at != 0
+        var fp: [512]u8 = [0; 512]
+        if copy_from_user(back.fp_at, @fp, FP_BYTES) < 0
+            return bad_sigreturn()
+        for i in 0..FX_QWORDS
+            fresh.simd[i] = u64_at(@fp, i * 8)
+        let mx_at: i64 = (FX_MXCSR_OFF / 8) as i64
+        let mx: u64 = fresh.simd[mx_at]
+        let allowed: u32 = (regs.simd[mx_at] >> 32) as u32
+        let sane: u64 = sane_mxcsr((mx & 0xFFFF_FFFF) as u32, allowed) as u64
+        fresh.simd[mx_at] = (mx & 0xFFFF_FFFF_0000_0000) | sane
+    fresh.r8 = ctx.r8
+    fresh.r9 = ctx.r9
+    fresh.r10 = ctx.r10
+    fresh.r12 = ctx.r12
+    fresh.r13 = ctx.r13
+    fresh.r14 = ctx.r14
+    fresh.r15 = ctx.r15
+    fresh.rdi = ctx.rdi
+    fresh.rsi = ctx.rsi
+    fresh.rbp = ctx.rbp
+    fresh.rbx = ctx.rbx
+    fresh.rdx = ctx.rdx
+    fresh.rsp = ctx.rsp
+    fresh.rcx = ctx.rip
+    fresh.r11 = returned_eflags(regs.r11, ctx.eflags)
+    g_tasks[g_cur].regs = fresh
+    g_tasks[g_cur].mask = ctx.mask & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
+    deliver_unmasked(g_cur)
+    ctx.rax as i64
+
+# A frame rt_sigreturn cannot read: the task dies of SIGSEGV.
+fn bad_sigreturn() -> i64
+    kill_task(g_cur, SIGSEGV_NUM)
+    0
 
 fn signal_pgrp(pgid: i64, sig: i64) -> i64
+    signal_pgrp_from(pgid, sig, Sender { pid: 0, uid: 0 })
+
+# Send `sig` to every live task of process group `pgid`, from `from`.
+# The count of tasks in the group.
+fn signal_pgrp_from(pgid: i64, sig: i64, from: Sender) -> i64
     if pgid <= 0
         return 0
     var n: i64 = 0
-    var i: i64 = 0
-    while i < g_task_cap
-        match kind_of_task(i)
-            RunKind.Free | RunKind.Zombie => pass
-            RunKind.Ready | RunKind.Running | RunKind.Waiting =>
-                if g_tasks[i].pgid == pgid
-                    if sig != 0
-                        apply_sig(i, sig)
-                    n += 1
-        i += 1
+    for i in 0..g_task_cap
+        if live_task(i) and g_tasks[i].pgid == pgid
+            if sig != 0
+                send_sig(i, sig, from)
+            n += 1
     n
+
+# True when task `i` has not ended: ready, running or waiting.
+fn live_task(i: i64) -> bool
+    match kind_of_task(i)
+        RunKind.Free | RunKind.Zombie => false
+        RunKind.Ready | RunKind.Running | RunKind.Waiting => true
 
 fn linux_kill(pid_u: u64, sig_u: u64) -> i64
     let pid: i64 = pid_u as i64
@@ -3483,12 +3734,12 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
         if not task_ok(slot)
             return ESRCH
         if sig != 0
-            apply_sig(slot, sig)
+            send_sig(slot, sig, this_sender())
         return 0
     if pid == 0
         if not task_ok(g_cur)
             return ESRCH
-        let n: i64 = signal_pgrp(g_tasks[g_cur].pgid, sig)
+        let n: i64 = signal_pgrp_from(g_tasks[g_cur].pgid, sig, this_sender())
         if n == 0
             return ESRCH
         return 0
@@ -3501,7 +3752,7 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
                     RunKind.Free | RunKind.Zombie => pass
                     RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                         if sig != 0
-                            apply_sig(i, sig)
+                            send_sig(i, sig, this_sender())
                         n += 1
             i += 1
         if n == 0
@@ -3510,7 +3761,7 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
     if pid == -9223372036854775808
         return EINVAL
     let group: i64 = -pid
-    let n: i64 = signal_pgrp(group, sig)
+    let n: i64 = signal_pgrp_from(group, sig, this_sender())
     if n == 0
         return ESRCH
     0
@@ -3658,8 +3909,8 @@ fn bump_pipes(table: @FdTable)
 fn copy_handlers(dst: i64, src: i64)
     var s: i64 = 0
     while s < SIG_CAP
-        let word: u64 = g_tasks[src].handler[s]
-        g_tasks[dst].handler[s] = word
+        let act: SigAction = g_tasks[src].actions[s]
+        g_tasks[dst].actions[s] = act
         s += 1
     let mask: u64 = g_tasks[src].mask
     g_tasks[dst].mask = mask
@@ -3901,13 +4152,19 @@ fn close_cloexec()
             if closed < 0
                 pass
 
+# exec: a caught signal returns to its default action, as the handler is
+# gone with the old image; an ignored one stays ignored.
 fn clear_handlers()
     if not task_ok(g_cur)
         return
     var s: i64 = 0
     while s < SIG_CAP
-        g_tasks[g_cur].handler[s] = 0
+        let act: SigAction = g_tasks[g_cur].actions[s]
+        if act.caught()
+            g_tasks[g_cur].actions[s] = SigAction.none()
         s += 1
+    g_tasks[g_cur].held = false
+    g_tasks[g_cur].interrupted = false
 
 fn arm_exec(entry: u64, sp: u64)
     var regs: TaskRegs = fresh_regs()
@@ -6105,6 +6362,9 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].persona.pdeathsig = 0
     g_tasks[child].pending = 0
     g_tasks[child].wake = SleepEnd.Done
+    g_tasks[child].interrupted = false
+    g_tasks[child].held = false
+    g_tasks[child].slept_left = 0
 
 # The children of process `pid` that asked to be told of its exit.
 fn signal_orphans(pid: i64)
@@ -6714,30 +6974,24 @@ fn linux_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> i64
 # A caught signal ends the wait with EINTR; one whose action is to be
 # ignored is consumed and the wait goes on. While waiting, a signal the task's own mask blocks stays
 # pending and reruns this call.
+# rt_sigsuspend: wait with `mask` blocked until a signal is delivered. A
+# handler ends it with EINTR, and its rt_sigreturn restores the mask the
+# call swapped out (held_mask); a signal that kills or stops does that.
 fn linux_sigsuspend(mask_va: u64, size: u64) -> i64
     if size != SIGSET_BYTES or not task_ok(g_cur)
         return EINVAL
     let mask: u64 = match load_user_u64(mask_va)
         Ok(m) => m & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
         Err(e) => return e
-    if (g_tasks[g_cur].pending & (mask ^ U64_MAX)) == 0
-        g_yield = true
-        return 0
-    let through: u64 = g_tasks[g_cur].pending & (mask ^ U64_MAX)
-    let held: u64 = g_tasks[g_cur].mask
+    if not g_tasks[g_cur].held
+        g_tasks[g_cur].held = true
+        g_tasks[g_cur].held_mask = g_tasks[g_cur].mask
     g_tasks[g_cur].mask = mask
     deliver_unmasked(g_cur)
-    g_tasks[g_cur].mask = held
-    for bit in 0..SIG_CAP - 1
-        if (through & ((1 as u64) << (bit as u64))) != 0 and caught_on(g_cur, bit + 1)
-            return EINTR
+    if due_handler(g_cur) != 0
+        return EINTR
     g_yield = true
     0
-
-# Whether `slot` has a handler for `sig`: neither the default nor ignore.
-fn caught_on(slot: i64, sig: i64) -> bool
-    let handler: u64 = g_tasks[slot].handler[sig]
-    handler != 0 and handler != 1
 
 # Calls whose Linux answer, on some kernels, is ENOSYS, and which callers
 # probe for and do without: native AIO (a kernel without CONFIG_AIO),
@@ -6941,6 +7195,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return 0
     if nr == LINUX_RT_SIGACTION
         return linux_sigaction(a1, a2, a3, a4)
+    if nr == LINUX_RT_SIGRETURN
+        return linux_rt_sigreturn()
     if nr == LINUX_RT_SIGPROCMASK
         return linux_sigmask(a1, a2, a3, a4)
     # vfork is fork here: the parent's memory is copied on write rather
@@ -7038,6 +7294,8 @@ pub fn lxk_on_syscall() -> i64
     g_handed = false
     capture()
     let nr: u64 = load_u64(save_slot(SAVE_NR))
+    if task_ok(g_cur)
+        g_tasks[g_cur].call_nr = nr
     let a1: u64 = load_u64(save_slot(SAVE_RDI))
     let a2: u64 = load_u64(save_slot(SAVE_RSI))
     let a3: u64 = load_u64(save_slot(SAVE_RDX))

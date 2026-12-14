@@ -1,0 +1,226 @@
+# lib/sigframe.ritz: the Linux x86_64 signal frame lxk builds for a
+# handler and reads back at rt_sigreturn, the action that asks for it, and
+# what becomes of the call a handler interrupted.
+#
+# The offsets asserted here are Linux's (arch/x86/include/asm/sigframe.h,
+# uapi/asm/sigcontext.h, uapi/asm-generic/siginfo.h): struct rt_sigframe
+# is pretcode (8), struct ucontext (304: flags, link, stack_t, sigcontext,
+# sigmask) and siginfo (128), 440 bytes in all.
+
+import ritzlib.endian { endian_read_u64_le, endian_read_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+
+import lib.sigframe {
+    AfterHandler, FramePlace, SigAction, SigContext, SigInfo,
+    FRAME_BYTES, SIGACTION_BYTES, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO,
+    SIG_DFL, SIG_IGN, after_handler, sig_bit,
+    frame_context, frame_place, handler_eflags, returned_eflags,
+    sane_mxcsr, write_frame,
+}
+
+const RSP: u64 = 0x7FFF_FFFF_E000
+const RESTORER: u64 = 0x40_1000
+const SIGUSR1: i64 = 10
+
+# A context whose every register holds a different value.
+fn sample_context() -> SigContext
+    SigContext {
+        r8: 0x08, r9: 0x09, r10: 0x10, r11: 0x11, r12: 0x12, r13: 0x13, r14: 0x14, r15: 0x15,
+        rdi: 0x21, rsi: 0x22, rbp: 0x23, rbx: 0x24, rdx: 0x25, rax: 0x26, rcx: 0x27,
+        rsp: 0x7FFF_0000_1230, rip: 0x40_2345, eflags: 0x246, mask: 0x4002,
+    }
+
+# Where a frame below RSP goes. Fails the calling test when there is none.
+[[test_helper]]
+fn placed(rsp: u64) -> FramePlace
+    match frame_place(rsp)
+        Some(p) => p
+        None =>
+            assert false, "a frame fits below the stack pointer"
+            FramePlace { fp_at: 0, frame_at: 0 }
+
+[[test]]
+fn test_frame_place_skips_the_red_zone_and_aligns_as_linux_does() -> i32
+    let p: FramePlace = placed(RSP)
+    assert (p.fp_at & 63) == 0, "the fxsave image is 64-byte aligned"
+    assert p.fp_at + 512 <= RSP - 128, "below the 128-byte red zone"
+    assert p.frame_at + (FRAME_BYTES as u64) <= p.fp_at, "the frame lies below the fxsave image"
+    assert (p.frame_at & 15) == 8, "rsp at the handler's entry is as after a call"
+    let odd: FramePlace = placed(RSP - 3)
+    assert (odd.frame_at & 15) == 8, "an unaligned stack pointer still gives an aligned frame"
+    0
+
+[[test]]
+fn test_frame_place_refuses_a_stack_too_low_for_a_frame() -> i32
+    assert frame_place(0).is_none(), "no room below 0"
+    assert frame_place(1000).is_none(), "red zone, fxsave image and frame need more than 1000 bytes"
+    0
+
+[[test]]
+fn test_write_frame_puts_each_field_at_linux_offsets() -> i32
+    var frame: [440]u8 = [0xAA; 440]
+    let p: FramePlace = placed(RSP)
+    let info = SigInfo { signo: SIGUSR1, code: 0, pid: 7, uid: 0 }
+    write_frame(@frame, @sample_context(), @info, @p, RESTORER)
+    assert endian_read_u64_le(@frame, 0) == RESTORER, "pretcode: the restorer"
+    assert endian_read_u64_le(@frame, 8 + 296) == 0x4002, "uc_sigmask"
+    assert endian_read_u64_le(@frame, 48 + 0) == 0x08, "sigcontext r8"
+    assert endian_read_u64_le(@frame, 48 + 104) == 0x26, "sigcontext rax"
+    assert endian_read_u64_le(@frame, 48 + 120) == 0x7FFF_0000_1230, "sigcontext rsp"
+    assert endian_read_u64_le(@frame, 48 + 128) == 0x40_2345, "sigcontext rip"
+    assert endian_read_u64_le(@frame, 48 + 136) == 0x246, "sigcontext eflags"
+    assert endian_read_u64_le(@frame, 48 + 184) == p.fp_at, "sigcontext fpstate: the fxsave image"
+    assert endian_read_u32_le(@frame, 312) == 10, "si_signo"
+    assert endian_read_u32_le(@frame, 312 + 8) == 0, "si_code"
+    assert endian_read_u32_le(@frame, 312 + 16) == 7, "si_pid"
+    0
+
+[[test]]
+fn test_frame_context_reads_back_what_write_frame_saved() -> i32
+    var frame: [440]u8 = [0; 440]
+    let p: FramePlace = placed(RSP)
+    let info = SigInfo { signo: SIGUSR1, code: 0, pid: 0, uid: 0 }
+    let saved: SigContext = sample_context()
+    write_frame(@frame, @saved, @info, @p, RESTORER)
+    let back: SigContext = frame_context(@frame).context
+    assert back.r8 == saved.r8 and back.r15 == saved.r15, "r8, r15"
+    assert back.rdi == saved.rdi and back.rsi == saved.rsi, "rdi, rsi"
+    assert back.rbp == saved.rbp and back.rbx == saved.rbx, "rbp, rbx"
+    assert back.rdx == saved.rdx and back.rax == saved.rax, "rdx, rax"
+    assert back.rcx == saved.rcx and back.r11 == saved.r11, "rcx, r11"
+    assert back.rsp == saved.rsp and back.rip == saved.rip, "rsp, rip"
+    assert back.eflags == saved.eflags, "eflags"
+    assert back.mask == saved.mask, "the mask rt_sigreturn restores"
+    assert frame_context(@frame).fp_at == p.fp_at, "where the fxsave image is"
+    0
+
+[[test]]
+fn test_frame_context_takes_what_the_handler_changed() -> i32
+    var frame: [440]u8 = [0; 440]
+    let p: FramePlace = placed(RSP)
+    let info = SigInfo { signo: SIGUSR1, code: 0, pid: 0, uid: 0 }
+    write_frame(@frame, @sample_context(), @info, @p, RESTORER)
+    endian_write_u64_le(@frame, 48 + 128, 0x40_9999)
+    endian_write_u64_le(@frame, 8 + 296, 0)
+    let back: SigContext = frame_context(@frame).context
+    assert back.rip == 0x40_9999, "a handler may move rip (siglongjmp-like code does)"
+    assert back.mask == 0, "and the mask"
+    0
+
+# The action `bytes` hold, as rt_sigaction reads it.
+fn action_of(handler: u64, flags: u64, restorer: u64, mask: u64) -> SigAction
+    var raw: [32]u8 = [0; 32]
+    endian_write_u64_le(@raw, 0, handler)
+    endian_write_u64_le(@raw, 8, flags)
+    endian_write_u64_le(@raw, 16, restorer)
+    endian_write_u64_le(@raw, 24, mask)
+    SigAction.read(@raw)
+
+[[test]]
+fn test_sig_action_reads_and_writes_struct_kernel_sigaction() -> i32
+    assert SIGACTION_BYTES == 32, "handler, flags, restorer, mask"
+    let act: SigAction = action_of(0x40_1234, SA_SIGINFO | SA_RESTORER, RESTORER, 0x100)
+    assert act.handler == 0x40_1234 and act.restorer == RESTORER, "handler, restorer"
+    assert act.flags == (SA_SIGINFO | SA_RESTORER) and act.mask == 0x100, "flags, mask"
+    var out: [32]u8 = [0; 32]
+    act.write(@out)
+    assert endian_read_u64_le(@out, 0) == 0x40_1234, "handler written back"
+    assert endian_read_u64_le(@out, 8) == (SA_SIGINFO | SA_RESTORER), "flags written back"
+    assert endian_read_u64_le(@out, 16) == RESTORER, "restorer written back"
+    assert endian_read_u64_le(@out, 24) == 0x100, "mask written back"
+    0
+
+[[test]]
+fn test_sig_action_is_caught_only_with_a_handler() -> i32
+    assert not SigAction.none().caught(), "the default action"
+    assert not action_of(SIG_IGN, 0, 0, 0).caught(), "ignored"
+    assert action_of(SIG_IGN, 0, 0, 0).ignored(), "ignored is ignored"
+    assert not action_of(SIG_DFL, 0, 0, 0).ignored(), "the default is not ignored"
+    assert action_of(0x40_1234, 0, 0, 0).caught(), "a handler"
+    0
+
+[[test]]
+fn test_handler_mask_adds_the_signal_unless_nodefer() -> i32
+    let plain: SigAction = action_of(0x40_1234, SA_RESTORER, RESTORER, 0x100)
+    assert plain.handler_mask(SIGUSR1, 0x1) == 0x301, "the old mask, sa_mask and SIGUSR1's bit"
+    let nodefer: SigAction = action_of(0x40_1234, SA_RESTORER | SA_NODEFER, RESTORER, 0x100)
+    assert nodefer.handler_mask(SIGUSR1, 0x1) == 0x101, "SA_NODEFER leaves SIGUSR1 unblocked"
+    0
+
+[[test]]
+fn test_resethand_returns_the_action_to_the_default_once_delivered() -> i32
+    let once: SigAction = action_of(0x40_1234, SA_RESTORER | SA_RESETHAND, RESTORER, 0)
+    assert not once.delivered().caught(), "SA_RESETHAND: the default after one delivery"
+    let kept: SigAction = action_of(0x40_1234, SA_RESTORER, RESTORER, 0)
+    assert kept.delivered().handler == 0x40_1234, "otherwise the handler stays"
+    0
+
+[[test]]
+fn test_after_handler_restarts_only_restartable_calls_under_sa_restart() -> i32
+    let read_nr: u64 = 0
+    let wait4_nr: u64 = 61
+    let nanosleep_nr: u64 = 35
+    let poll_nr: u64 = 7
+    let sigsuspend_nr: u64 = 130
+    match after_handler(read_nr, SA_RESTART)
+        AfterHandler.Restart => pass
+        AfterHandler.Interrupted =>
+            assert false, "read restarts under SA_RESTART"
+    match after_handler(wait4_nr, SA_RESTART)
+        AfterHandler.Restart => pass
+        AfterHandler.Interrupted =>
+            assert false, "wait4 restarts under SA_RESTART"
+    match after_handler(read_nr, 0)
+        AfterHandler.Restart =>
+            assert false, "without SA_RESTART read is EINTR"
+        AfterHandler.Interrupted => pass
+    match after_handler(nanosleep_nr, SA_RESTART)
+        AfterHandler.Restart =>
+            assert false, "nanosleep is EINTR even under SA_RESTART"
+        AfterHandler.Interrupted => pass
+    match after_handler(poll_nr, SA_RESTART)
+        AfterHandler.Restart =>
+            assert false, "poll is EINTR even under SA_RESTART"
+        AfterHandler.Interrupted => pass
+    match after_handler(sigsuspend_nr, SA_RESTART)
+        AfterHandler.Restart =>
+            assert false, "rt_sigsuspend always ends EINTR"
+        AfterHandler.Interrupted => pass
+    0
+
+[[test]]
+fn test_frame_place_names_the_handler_s_siginfo_and_ucontext() -> i32
+    let p: FramePlace = placed(RSP)
+    assert p.info_at() == p.frame_at + 312, "siginfo follows pretcode and the 304-byte ucontext"
+    assert p.ucontext_at() == p.frame_at + 8, "ucontext follows pretcode"
+    0
+
+[[test]]
+fn test_handler_eflags_clears_direction_trap_and_resume() -> i32
+    assert handler_eflags(0x1_0746) == 0x246, "DF, TF and RF cleared; ZF, PF and IF kept"
+    assert handler_eflags(0x2) == 0x202, "interrupts on"
+    0
+
+[[test]]
+fn test_returned_eflags_takes_only_user_flags_from_the_frame() -> i32
+    assert returned_eflags(0x202, 0x8D5) == 0xAD7, "CF PF AF ZF SF OF from the frame, IF from now"
+    assert returned_eflags(0x202, 0x3000) == 0x202, "IOPL is not the handler's to set"
+    assert returned_eflags(0x202, 0x0) == 0x202, "IF stays on when the frame clears it"
+    0
+
+[[test]]
+fn test_sane_mxcsr_drops_bits_the_cpu_does_not_allow() -> i32
+    assert sane_mxcsr(0x1F80, 0xFFFF) == 0x1F80, "the reset value passes"
+    assert sane_mxcsr(0xFFFF_1F80, 0xFFFF) == 0x1F80, "reserved high bits dropped"
+    assert sane_mxcsr(0x1FC0, 0) == 0x1F80, "no mask reported: DAZ dropped"
+    0
+
+[[test]]
+fn test_sig_bit_is_bit_n_minus_one_and_nothing_out_of_range() -> i32
+    assert sig_bit(1) == 0x1, "SIGHUP is bit 0"
+    assert sig_bit(10) == 0x200, "SIGUSR1 is bit 9"
+    assert sig_bit(63) == 0x4000_0000_0000_0000, "the last signal"
+    assert sig_bit(0) == 0, "no signal 0"
+    assert sig_bit(64) == 0, "past the last"
+    assert sig_bit(-1) == 0, "negative"
+    0

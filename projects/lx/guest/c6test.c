@@ -30,6 +30,8 @@ typedef unsigned int u32;
 #define SYS_madvise 28
 #define SYS_nanosleep 35
 #define SYS_getpid 39
+#define SYS_getppid 110
+#define SYS_execve 59
 #define SYS_exit 60
 #define SYS_kill 62
 #define SYS_readlink 89
@@ -212,10 +214,12 @@ static void test_eventfd(void) {
     sys1(SYS_close, sem);
 }
 
+/* The timers are long enough that a slow emulated guest still reads them
+ * before they fall due: 200 ms, and a 100 ms interval. */
 static void test_timerfd(void) {
     i64 fd = sys2(SYS_timerfd_create, 1, 0);
     check("timerfd create", fd >= 0, fd);
-    struct itimerspec64 set = {{0, 0}, {0, 20000000}};
+    struct itimerspec64 set = {{0, 0}, {0, 200000000}};
     i64 s = sys4(SYS_timerfd_settime, fd, 0, &set, 0);
     check("timerfd settime", s == 0, s);
     struct itimerspec64 cur;
@@ -226,11 +230,11 @@ static void test_timerfd(void) {
     check("timerfd blocking read", r == 8 && fired == 1, (i64)fired);
     sys1(SYS_close, fd);
     i64 nb = sys2(SYS_timerfd_create, 1, 0x800);
-    struct itimerspec64 every = {{0, 10000000}, {0, 10000000}};
+    struct itimerspec64 every = {{0, 100000000}, {0, 100000000}};
     sys4(SYS_timerfd_settime, nb, 0, &every, 0);
     r = sys3(SYS_read, nb, &fired, 8);
     check("timerfd not due would block", r == -EAGAIN, r);
-    sleep_ms(120);
+    sleep_ms(420);
     r = sys3(SYS_read, nb, &fired, 8);
     check("timerfd interval counts", r == 8 && fired >= 3, (i64)fired);
     sys1(SYS_close, nb);
@@ -607,14 +611,19 @@ struct iovec64 {
     u64 len;
 };
 
+/* struct kernel_sigaction: the handler and restorer as addresses
+ * (SIG_DFL 0, SIG_IGN 1), the flags and the mask. */
 struct ksigaction {
-    void (*handler)(int);
+    u64 handler;
     u64 flags;
-    void (*restorer)(void);
+    u64 restorer;
     u64 mask;
 };
 
 #define SA_RESTORER 0x04000000
+#define SA_RESTART 0x10000000
+#define SA_SIGINFO 0x4
+#define SA_RESETHAND 0x80000000
 
 /* The return path of a signal handler: rt_sigreturn. */
 void c6_restore(void);
@@ -678,7 +687,7 @@ static void test_startup(void) {
     r = sys2(SYS_pidfd_open, sys0(SYS_getpid), 0);
     check("pidfd_open probe answers", r == -ENOSYS || r >= 0, r);
 
-    struct ksigaction act = {on_usr2, SA_RESTORER, c6_restore, 0};
+    struct ksigaction act = {(u64)on_usr2, SA_RESTORER, (u64)c6_restore, 0};
     r = sys4(SYS_rt_sigaction, 12, &act, 0, 8);
     check("sigaction SIGUSR2", r == 0, r);
     u64 block = 1UL << (12 - 1);
@@ -687,11 +696,161 @@ static void test_startup(void) {
     u64 none = 0;
     r = sys2(SYS_rt_sigsuspend, &none, 8);
     check("rt_sigsuspend takes the pending signal", r == -EINTR, r);
+    check("rt_sigsuspend ran the handler", usr2_seen == 1, usr2_seen);
     u64 still = 0;
     sys4(SYS_rt_sigprocmask, 0, 0, &still, 8);
     check("rt_sigsuspend restores the mask", (still & block) != 0, (i64)still);
     i64 n = slurp("/proc/sys/vm/overcommit_memory");
     check("/proc/sys/vm/overcommit_memory", n == 2 && buf[0] == '0', n);
+}
+
+static volatile int usr1_count;
+
+static void on_usr1(int sig) {
+    (void)sig;
+    usr1_count++;
+}
+
+static volatile int info_signo, info_code, info_pid;
+
+/* A SA_SIGINFO handler: siginfo is si_signo, si_errno, si_code, then the
+ * sender's pid at byte 16. */
+static void on_info(int sig, void *info, void *uc) {
+    (void)sig;
+    (void)uc;
+    int *words = (int *)info;
+    info_signo = words[0];
+    info_code = words[2];
+    info_pid = words[4];
+}
+
+/* Install `handler` for `sig` with `flags`, as musl's sigaction does. */
+static i64 set_handler(int sig, u64 handler, u64 flags) {
+    struct ksigaction act = {handler, flags | SA_RESTORER, (u64)c6_restore, 0};
+    return sys4(SYS_rt_sigaction, sig, &act, 0, 8);
+}
+
+static void set_default(int sig) {
+    struct ksigaction act = {0, 0, 0, 0};
+    sys4(SYS_rt_sigaction, sig, &act, 0, 8);
+}
+
+/* The wait status of `child`, once it ends. */
+static int status_of(i64 child) {
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return status;
+}
+
+/* Fork a child that waits 50 ms, sends SIGUSR1 to its parent, waits
+ * 50 ms more and writes one byte to `fd`: the byte ends the parent's read
+ * whether or not the signal did. */
+static i64 poke_parent(i64 fd) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        sys2(SYS_kill, sys0(SYS_getppid), 10);
+        sleep_ms(50);
+        sys3(SYS_write, fd, "x", 1);
+        sys1(SYS_exit, 0);
+    }
+    return child;
+}
+
+/* Caught signals run their handlers, as Linux runs them. The signalfd
+ * checks leave SIGUSR1 blocked and one pending: ignoring it drops that
+ * one, and it is unblocked before the first check. */
+static void test_handlers(void) {
+    struct ksigaction ignore = {1, SA_RESTORER, (u64)c6_restore, 0};
+    sys4(SYS_rt_sigaction, 10, &ignore, 0, 8);
+    u64 usr1 = 1UL << (10 - 1);
+    sys4(SYS_rt_sigprocmask, 1, &usr1, 0, 8);
+    usr1_count = 0;
+    i64 r = set_handler(10, (u64)on_usr1, 0);
+    i64 sent = sys2(SYS_kill, sys0(SYS_getpid), 10);
+    check("a SIGUSR1 handler runs and returns", r == 0 && sent == 0 && usr1_count == 1, usr1_count);
+
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        usr1_count = 0;
+        set_handler(10, (u64)on_usr1, SA_RESETHAND);
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        if (usr1_count != 1) {
+            sys1(SYS_exit, 3);
+        }
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        sys1(SYS_exit, 4);
+    }
+    int status = status_of(child);
+    check("SA_RESETHAND: the second SIGUSR1 kills", (status & 0x7f) == 10, status);
+
+    int ends[2];
+    sys1(SYS_pipe, ends);
+    char got = 0;
+    usr1_count = 0;
+    set_handler(10, (u64)on_usr1, 0);
+    child = poke_parent(ends[1]);
+    r = sys3(SYS_read, ends[0], &got, 1);
+    check("a handler interrupts a blocking read: EINTR", r == -EINTR && usr1_count == 1, r);
+    status_of(child);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+
+    sys1(SYS_pipe, ends);
+    usr1_count = 0;
+    set_handler(10, (u64)on_usr1, SA_RESTART);
+    child = poke_parent(ends[1]);
+    r = sys3(SYS_read, ends[0], &got, 1);
+    check("SA_RESTART: the read runs again and gets the byte", r == 1 && got == 'x' && usr1_count == 1, r);
+    status_of(child);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+
+    usr1_count = 0;
+    set_handler(10, (u64)on_usr1, 0);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        sys1(SYS_exit, usr1_count == 1 ? 0 : 5);
+    }
+    status = status_of(child);
+    check("a fork child runs the handler it inherited", status == 0, status);
+    set_default(10);
+
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        struct ksigaction ignore = {1, SA_RESTORER, (u64)c6_restore, 0};
+        sys4(SYS_rt_sigaction, 10, &ignore, 0, 8);
+        set_handler(12, (u64)on_usr2, 0);
+        char *argv[] = {"c6test", "exec-check", 0};
+        char *envp[] = {0};
+        sys3(SYS_execve, "/proc/self/exe", argv, envp);
+        sys1(SYS_exit, 9);
+    }
+    status = status_of(child);
+    check("exec keeps an ignored signal and resets a caught one", status == 0, status);
+
+    set_handler(10, (u64)on_info, SA_SIGINFO);
+    i64 me = sys0(SYS_getpid);
+    sys2(SYS_kill, me, 10);
+    check("SA_SIGINFO: the handler sees kill's signal, SI_USER and sender",
+          info_signo == 10 && info_code == 0 && info_pid == me, info_pid);
+    set_default(10);
+}
+
+/* After the exec in test_handlers: exit 0 when SIGUSR1 is still ignored
+ * and SIGUSR2's handler is back to the default. */
+static int exec_check(void) {
+    struct ksigaction got = {0, 0, 0, 0};
+    sys4(SYS_rt_sigaction, 10, 0, &got, 8);
+    if (got.handler != 1) {
+        return 1;
+    }
+    sys4(SYS_rt_sigaction, 12, 0, &got, 8);
+    if (got.handler != 0) {
+        return 2;
+    }
+    return 0;
 }
 
 int main(void) {
@@ -711,6 +870,7 @@ int main(void) {
     test_proc();
     test_limits();
     test_startup();
+    test_handlers();
     out("c6: done ");
     out_num(passed);
     out("/");
@@ -719,7 +879,15 @@ int main(void) {
     return passed == checks ? 0 : 1;
 }
 
-void _start(void) {
-    __asm__ __volatile__("and $-16, %rsp");
+/* argc, then argv, at the stack pointer the kernel starts with. */
+void start_c(u64 *sp) {
+    char **argv = (char **)(sp + 1);
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-check")) {
+        sys1(SYS_exit, exec_check());
+    }
     sys1(SYS_exit, main());
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ __volatile__("mov %rsp, %rdi\n and $-16, %rsp\n call start_c\n hlt");
 }
