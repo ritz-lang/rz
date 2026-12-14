@@ -316,8 +316,26 @@ def parse_type_string(type_str: str) -> rast.Type:
     return rast.NamedType(_CACHED_SPAN, type_str, [])
 
 class ImportError(Exception):
-    """Error during import resolution."""
-    pass
+    """Error during import resolution: `file:line:column: message` when the
+    construct it names has a place (`span`, in `file`), as ritz1 reports it."""
+
+    def __init__(self, message: str, file: Optional[str] = None,
+                 span: Optional[rast.Span] = None):
+        self.message = message
+        if file and span is not None and span.line > 0:
+            super().__init__(f"{file}:{span.line}:{span.column}: {message}")
+        else:
+            super().__init__(message)
+
+
+def _fn_conflict(name: str, earlier: rast.Item, later: rast.Item) -> ImportError:
+    """Two definitions of fn `name`, located at the later one."""
+    if earlier.source_file == later.source_file:
+        where = f"defined twice in {later.source_file} (first at line {earlier.span.line})"
+    else:
+        where = f"defined in both {earlier.source_file} and {later.source_file}"
+    return ImportError(f"Conflicting function definition for '{name}': {where}",
+                       later.source_file, later.span)
 
 
 # ============================================================================
@@ -871,7 +889,7 @@ class ImportResolver:
         import_path = self._resolve_import_path(imp.path, from_file)
 
         if import_path is None:
-            raise ImportError(f"Cannot find module: {'.'.join(imp.path)}")
+            raise ImportError(f"Cannot find module: {'.'.join(imp.path)}", from_file, imp.span)
 
         # Register import alias if present (Issue #99: qualified import support)
         # e.g., import ritzlib.sys as sys -> register 'sys' alias for from_file
@@ -1835,10 +1853,7 @@ class ImportResolver:
                 # both would let filtering silently pick the first.
                 for existing in self.functions[item.name]:
                     if target_key(existing) == item_target:
-                        raise ImportError(
-                            f"Conflicting function definition for '{item.name}': "
-                            f"defined in both {existing.source_file} and {source_file}"
-                        )
+                        raise _fn_conflict(item.name, existing, item)
                 self.functions[item.name].append(item)
             else:
                 # No target attribute: at most one ungated definition per
@@ -1860,10 +1875,7 @@ class ImportResolver:
                         return
                     if self._fns_coexist(existing, item):
                         continue
-                    raise ImportError(
-                        f"Conflicting function definition for '{item.name}': "
-                        f"defined in both {existing.source_file} and {source_file}"
-                    )
+                    raise _fn_conflict(item.name, existing, item)
                 self.functions[item.name].append(item)
 
         elif isinstance(item, rast.ExternFn):
@@ -1982,10 +1994,7 @@ class ImportResolver:
             if isinstance(item, rast.FnDef):
                 first = kept.get(item.name)
                 if first is not None:
-                    raise ImportError(
-                        f"Conflicting function definition for '{item.name}': "
-                        f"defined in both {first.source_file} and {item.source_file}"
-                    )
+                    raise _fn_conflict(item.name, first, item)
                 kept[item.name] = item
         return module
 

@@ -9,6 +9,7 @@ linker picked one.  Both now reject it with
 
     Conflicting function definition for 'helper': defined in both A and B
 
+(or "defined twice in A (first at line N)" when one file has both, #6407),
 A being the earlier definition in ritz0's registration order (imports before
 the file importing them, the main file last).  Every case runs ritz0 and both
 ritz1 binaries.
@@ -82,7 +83,11 @@ def _compile(compiler, tmp_path, name, target_os=None):
     return proc, ll
 
 
-def _conflict(tmp_path, name, first, second):
+def _conflict(tmp_path, name, first, second, first_line=1):
+    """Both in one file are named once, with the line of the first (#6407)."""
+    if first == second:
+        return (f"{PREFIX}'{name}': defined twice in "
+                f"{tmp_path / (first + '.ritz')} (first at line {first_line})")
     return (f"{PREFIX}'{name}': defined in both "
             f"{tmp_path / (first + '.ritz')} and {tmp_path / (second + '.ritz')}")
 
@@ -241,7 +246,7 @@ def test_same_target_twice_in_one_file_rejected(compiler, tmp_path, gate, target
                       + _gated(gate, "get_platform_id", 2)
                       + "fn main() -> i32\n    0\n"})
     _assert_rejected(compiler, tmp_path,
-                     _conflict(tmp_path, "get_platform_id", "t", "t"),
+                     _conflict(tmp_path, "get_platform_id", "t", "t", first_line=2),
                      target_os=target_os)
 
 

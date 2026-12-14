@@ -1449,7 +1449,7 @@ class TestNamespaceSourceDirs:
             cwd=RITZ_DIR, env=env, capture_output=True, text=True, timeout=600, check=False,
         )
         output = proc.stdout + proc.stderr
-        assert f"Could not read import: {_NS_PKG}.handler" not in output, output
+        assert f"Cannot find module: {_NS_PKG}.handler" not in output, output
         assert proc.returncode == 0, output
         run = subprocess.run([str(pkg / "build" / "debug" / "worker")], capture_output=True, timeout=30, check=False)
         assert run.returncode == 0, f"expected exit 0 (42 - 42), got {run.returncode}"
@@ -1545,7 +1545,7 @@ class TestPackageSourceRoots:
         proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=300,
                               env=dict(os.environ, RITZ_PATH=str(RITZ_DIR)), check=False)
         output = proc.stdout + proc.stderr
-        assert "Could not read import" not in output, output
+        assert "Cannot find module" not in output, output
         assert proc.returncode == 0, output
         assert "seven" in ll.read_text()
 
