@@ -8,30 +8,45 @@
 # Messages call. Assistant text and errors are printed with the
 # bearer removed.
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
 import ritzlib.os.env { env_get }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 import lib.account {
     CONFIG_VAR, SHARE_VAR, WORKSPACE_VAR, account_token, config_dir_of, share_dir_of, workspace_of,
 }
+import libnet.resolve_client { lookup_host }
+
+import grab.harland_dial { HarlandStream, dial_harland }
+
+import tempest.load { LoadError, Source, load }
+
 import lib.api { ApiError }
 import lib.guest { guest_reply, messages_http }
 import lib.harland_https { Messages }
 import lib.redact { shown_text }
-import lib.repl {
-    Dirs, INTERACTIVE_ITERS, Launch, USAGE, interactive_tokens, launch_from, run_interactive,
-}
+import lib.launch { INTERACTIVE_ITERS, Launch, USAGE, launch_from }
+import lib.repl { Dirs, open_transcript, run_interactive }
+import lib.control { StdinLines }
+import lib.headless { Answer, print_prompt, run_headless, run_streamed }
 import lib.scripted { scripted_from_file }
 import lib.session { session_new }
 import lib.transport { Transport }
+import lib.mcp_http { HttpLink, HttpPost, HttpReply, post_with }
+import lib.mcp_sse { SSE_LISTEN_FLAG, listen }
+import lib.mcp_wire { McpError }
+import lib.web { Web }
 
 const EXIT_OK: i32 = 0
 const EXIT_FAIL: i32 = 1
 
 pub fn main(args: Span<StrView>) -> i32
+    if args.len == 2 and args[1].eq(SSE_LISTEN_FLAG)
+        return listen_for_mcp()
     let launch: Launch = match launch_from(args)
         Ok(got) => got
         Err(why) =>
@@ -43,6 +58,8 @@ pub fn main(args: Span<StrView>) -> i32
         return EXIT_OK
     if launch.prompt.is_empty() and not launch.scripted.is_empty()
         return scripted(@launch)
+    if launch.print and not launch.scripted.is_empty()
+        return print_mode(@launch, "", "")
     var token: String = match account_token()
         Ok(got) => got
         Err(why) =>
@@ -51,6 +68,8 @@ pub fn main(args: Span<StrView>) -> i32
             return EXIT_FAIL
     var secret: String = token.clone()
     defer secret.secure_clear()
+    if launch.print
+        return print_mode(@launch, token.as_view(), secret.as_view())
     if not launch.prompt.is_empty()
         token.secure_clear()
         return one_shot(secret.as_view(), launch.model.as_view(), launch.prompt.as_view())
@@ -80,10 +99,34 @@ fn interactive(token: String, secret: StrView, launch: @Launch) -> i32
         Err(e) => return fail_workspace(e)
     let dirs: Dirs = dirs_for(workspace.as_view())
     let model: StrView = launch.model.as_view()
-    var session = session_new(model, interactive_tokens(launch), INTERACTIVE_ITERS)
+    var session = session_new(model, launch.interactive_tokens(), launch.turn_limit(INTERACTIVE_ITERS))
+    match open_transcript(@&session, launch, @dirs)
+        Ok(_) => pass
+        Err(why) =>
+            let msg: String = why.describe()
+            print("steven: {msg.as_view()}\n")
+            return EXIT_FAIL
     var live: GuestLive = GuestLive { bearer: token, http: Messages.new() }
     defer live.bearer.secure_clear()
-    run_interactive(@&session, @&live, secret, model, @dirs)
+    session.set_web(Web { fetch: fetch_page })
+    session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: launch.program.as_view() })
+    run_interactive(@&session, @&live, secret, launch, @dirs)
+
+# A web page through netd, for WebFetch.
+fn fetch_page(url: StrView) -> Result<Source, LoadError>
+    load<HarlandStream>(url, dial_harland, lookup_host)
+
+# The binary as an SSE MCP server's listener, for the MCP client of
+# another steven: it ends only when the stream does.
+fn listen_for_mcp() -> i32
+    var input: Fd = fd_stdin()
+    var output: Fd = fd_stdout()
+    let _: McpError = listen<HarlandStream>(@&input, @&output, dial_harland, lookup_host)
+    EXIT_FAIL
+
+# A POST to an HTTP MCP server, for the MCP client.
+fn post_mcp(request: @HttpPost) -> Result<HttpReply, McpError>
+    post_with<HarlandStream>(request, dial_harland, lookup_host)
 
 # The interactive session fed from the --scripted replies file. It sends
 # nothing, so it reads no account and has no bearer to redact.
@@ -93,14 +136,71 @@ fn scripted(launch: @Launch) -> i32
         Err(e) => return fail_workspace(e)
     let dirs: Dirs = dirs_for(workspace.as_view())
     let model: StrView = launch.model.as_view()
-    var session = session_new(model, interactive_tokens(launch), INTERACTIVE_ITERS)
+    var session = session_new(model, launch.interactive_tokens(), launch.turn_limit(INTERACTIVE_ITERS))
     var script = match scripted_from_file(launch.scripted.as_view())
         Ok(got) => got
         Err(why) =>
             let msg: String = why.describe()
             print("steven: {msg.as_view()}\n")
             return EXIT_FAIL
-    run_interactive(@&session, @&script, "", model, @dirs)
+    run_interactive(@&session, @&script, "", launch, @dirs)
+
+# -p: the prompt as one unattended turn with the tools, its answer
+# printed. With --scripted the replies come from the file and `bearer` is
+# empty. The guest has no piped stdin to add.
+fn print_mode(launch: @Launch, bearer: StrView, secret: StrView) -> i32
+    var prompt: String = string_new()
+    if not launch.input_stream
+        prompt = match print_prompt(launch.prompt.as_view(), "")
+            Ok(p) => p
+            Err(why) =>
+                let msg: String = why.describe()
+                print("steven: {msg.as_view()}\n{USAGE}")
+                return EXIT_FAIL
+    let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
+        Ok(dir) => dir
+        Err(e) => return fail_workspace(e)
+    let dirs: Dirs = dirs_for(workspace.as_view())
+    var session = session_new(launch.model.as_view(), launch.interactive_tokens(), launch.turn_limit(INTERACTIVE_ITERS))
+    match open_transcript(@&session, launch, @dirs)
+        Ok(_) => pass
+        Err(why) =>
+            let msg: String = why.describe()
+            print("steven: {msg.as_view()}\n")
+            return EXIT_FAIL
+    if not launch.scripted.is_empty()
+        var script = match scripted_from_file(launch.scripted.as_view())
+            Ok(got) => got
+            Err(why) =>
+                let msg: String = why.describe()
+                print("steven: {msg.as_view()}\n")
+                return EXIT_FAIL
+        if launch.input_stream
+            var lines: StdinLines = StdinLines { lines: 0 }
+            return streamed(run_streamed(@&session, @&script, launch, @dirs, "", @&lines))
+        return printed(run_headless(@&session, @&script, launch, @dirs, prompt.as_view(), ""), "")
+    var live: GuestLive = GuestLive { bearer: string_from(bearer), http: Messages.new() }
+    defer live.bearer.secure_clear()
+    session.set_web(Web { fetch: fetch_page })
+    session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: launch.program.as_view() })
+    if launch.input_stream
+        var lines: StdinLines = StdinLines { lines: 0 }
+        return streamed(run_streamed(@&session, @&live, launch, @dirs, secret, @&lines))
+    printed(run_headless(@&session, @&live, launch, @dirs, prompt.as_view(), secret), secret)
+
+# The exit code of an --input-format stream-json session: a failure when
+# its last turn failed.
+fn streamed(failed: bool) -> i32
+    if failed then EXIT_FAIL else EXIT_OK
+
+# Print -p's answer, `secret` redacted.
+fn printed(answer: Answer, secret: StrView) -> i32
+    let shown: String = shown_text(answer.text.as_view(), secret)
+    if answer.failed and not shown.as_view().starts_with("{")
+        print("steven: {shown.as_view()}\n")
+        return EXIT_FAIL
+    print("{shown.as_view()}\n")
+    if answer.failed then EXIT_FAIL else EXIT_OK
 
 # The session's directories, the workspace borrowed from the caller.
 fn dirs_for(workspace: StrView) -> Dirs
@@ -121,7 +221,10 @@ struct GuestLive
     http: Messages
 
 impl Transport for GuestLive
-    fn complete(self: @&GuestLive, request: StrView) -> Result<String, ApiError>
+    fn send(self: @&GuestLive, request: StrView) -> Result<(), ApiError>
         var wire: String = messages_http(self.bearer.as_view(), request)
         defer wire.secure_clear()
-        self.http.complete(wire.as_view())
+        self.http.send(wire.as_view())
+
+    fn next_chunk(self: @&GuestLive) -> Result<Option<String>, ApiError>
+        self.http.next_chunk()

@@ -1,30 +1,33 @@
 # The turn loop against a scripted transport: no socket, the real tools.
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.fs { chdir, mkdir, path_join, read_file, remove_dir_all, symlink, write_file }
 import ritzlib.json { Json, json_parse }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
 import lib.account { workspace_of }
+import lib.api { Block, Role, Turn }
 import lib.fixture { FIXTURE_REPLY, Fixture, fixture_new, run_recorded }
 import lib.session { LoopError, Session, run_user_turn, session_new }
 import lib.scripted { Scripted, scripted_new }
+import lib.tools { ToolKind }
+import lib.trace { Silent }
+import lib.turn_tools { execute_tools }
 
 const DIR_MODE: i32 = 493
 const TEXT_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"plain text\"}],\"stop_reason\":\"end_turn\"}"
-const WRITE_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"write\",\"input\":{\"path\":\"note.txt\",\"content\":\"HELLO_FIXTURE\"}}],\"stop_reason\":\"tool_use\"}"
-const READ_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"read\",\"input\":{\"path\":\"note.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const WRITE_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"note.txt\",\"content\":\"HELLO_FIXTURE\"}}],\"stop_reason\":\"tool_use\"}"
+const READ_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"note.txt\"}}],\"stop_reason\":\"tool_use\"}"
 const SAW_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"saw the note\"}],\"stop_reason\":\"end_turn\"}"
 const UNKNOWN_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"nope\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
 const CONTINUED_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"continued\"}],\"stop_reason\":\"end_turn\"}"
-const MISS_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m1\",\"name\":\"read\",\"input\":{\"path\":\"missing.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const MISS_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"m1\",\"name\":\"Read\",\"input\":{\"file_path\":\"missing.txt\"}}],\"stop_reason\":\"tool_use\"}"
 const AFTER_MISS: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"after the miss\"}],\"stop_reason\":\"end_turn\"}"
 const AGAIN_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"a1\",\"name\":\"again\",\"input\":{}}],\"stop_reason\":\"tool_use\"}"
 const ONE_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"one\"}],\"stop_reason\":\"end_turn\"}"
 const TWO_REPLY: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"two\"}],\"stop_reason\":\"end_turn\"}"
 
-const READ_DESC: StrView = "Read a UTF-8 file under the workspace root."
-const WRITE_DESC: StrView = "Write a UTF-8 file under the workspace root."
 
 fn str_field(value: @Json, key: StrView) -> StrView
     match value.get_field(key)
@@ -166,8 +169,8 @@ fn test_turn_returns_assistant_text() -> i32
 [[test]]
 fn test_request_lists_the_registered_tools() -> i32
     var session: Session = session_new("test-model", 32, 4)
-    session.add_read()
-    session.add_write()
+    session.add_tool(ToolKind.Read)
+    session.add_tool(ToolKind.Write)
     var transport: Scripted = scripted_new()
     transport.push_reply(TEXT_REPLY)
     match run_user_turn(@&session, @&transport, "list tools")
@@ -176,20 +179,21 @@ fn test_request_lists_the_registered_tools() -> i32
             assert false, "the turn finishes"
     match json_parse(transport.request(0))
         Ok(root) =>
-            assert tool_count(@root) == 2, "read and write, and nothing else"
+            assert tool_count(@root) == 2, "Read and Write, and nothing else"
             let read_tool: @Json = tool_at(@root, 0)
             let write_tool: @Json = tool_at(@root, 1)
-            assert str_field(read_tool, "name").eq("read"), "read is first"
-            assert str_field(read_tool, "description").eq(READ_DESC), "read description"
-            assert schema_has(read_tool, "path"), "read takes a path"
-            assert required_has(read_tool, "path"), "path is required"
-            assert not schema_has(read_tool, "content"), "read has no content field"
-            assert str_field(write_tool, "name").eq("write"), "write is second"
-            assert str_field(write_tool, "description").eq(WRITE_DESC), "write description"
-            assert schema_has(write_tool, "path"), "write takes a path"
-            assert schema_has(write_tool, "content"), "write takes content"
-            assert required_has(write_tool, "path"), "write path is required"
-            assert required_has(write_tool, "content"), "write content is required"
+            assert str_field(read_tool, "name").eq("Read"), "Read is first"
+            assert str_field(read_tool, "description").eq(ToolKind.Read.description()), "Read description"
+            assert schema_has(read_tool, "file_path"), "Read takes a file_path"
+            assert schema_has(read_tool, "offset"), "and an offset"
+            assert schema_has(read_tool, "limit"), "and a limit"
+            assert required_has(read_tool, "file_path"), "file_path is required"
+            assert not required_has(read_tool, "offset"), "offset is not"
+            assert str_field(write_tool, "name").eq("Write"), "Write is second"
+            assert str_field(write_tool, "description").eq(ToolKind.Write.description()), "Write description"
+            assert schema_has(write_tool, "content"), "Write takes content"
+            assert required_has(write_tool, "file_path"), "Write file_path is required"
+            assert required_has(write_tool, "content"), "Write content is required"
         Err(_) =>
             assert false, "the request is json"
     0
@@ -204,8 +208,8 @@ fn test_turn_writes_then_reads_a_scratch_file() -> i32
             return 1
     defer remove_dir_all(dir.as_view())
     var session: Session = session_new("test-model", 64, 4)
-    session.add_read()
-    session.add_write()
+    session.add_tool(ToolKind.Read)
+    session.add_tool(ToolKind.Write)
     session.set_root(dir.as_view())
     var transport: Scripted = scripted_new()
     transport.push_reply(WRITE_REPLY)
@@ -225,13 +229,13 @@ fn test_turn_writes_then_reads_a_scratch_file() -> i32
             assert false, "write created the file"
     match json_parse(transport.request(1))
         Ok(root) =>
-            assert result_content(@root, "w1").starts_with("wrote"), "the write result went back"
+            assert result_content(@root, "w1").eq("File created successfully at: note.txt"), "the Write result went back"
             assert not result_failed(@root, "w1"), "the write succeeded"
         Err(_) =>
             assert false, "the second request is json"
     match json_parse(transport.request(2))
         Ok(root) =>
-            assert result_content(@root, "r1").eq("HELLO_FIXTURE"), "read returned the file"
+            assert result_content(@root, "r1").eq("     1\tHELLO_FIXTURE\n"), "Read returned the numbered file"
             assert not result_failed(@root, "r1"), "the read succeeded"
         Err(_) =>
             assert false, "the third request is json"
@@ -266,7 +270,7 @@ fn test_turn_reports_a_failed_read_and_continues() -> i32
             return 1
     defer remove_dir_all(dir.as_view())
     var session: Session = session_new("test-model", 32, 4)
-    session.add_read()
+    session.add_tool(ToolKind.Read)
     session.set_root(dir.as_view())
     var transport: Scripted = scripted_new()
     transport.push_reply(MISS_REPLY)
@@ -343,19 +347,19 @@ fn test_fixture_runs_ping_before_the_ready_text() -> i32
     assert transport.request(1).contains("pong"), "the ping result was sent back"
     match json_parse(transport.request(0))
         Ok(root) =>
-            assert tool_count(@root) == 1, "only ping is registered"
-            assert str_field(tool_at(@root, 0), "name").eq("ping"), "the tool is ping"
+            assert tool_count(@root) == 1, "only Ping is registered"
+            assert str_field(tool_at(@root, 0), "name").eq("Ping"), "the tool is Ping"
         Err(_) =>
             assert false, "the first request is json"
     0
 
-const LINK_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"read\",\"input\":{\"path\":\"out/secret.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const LINK_REPLY: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"Write\",\"input\":{\"file_path\":\"out/secret.txt\",\"content\":\"CLOBBERED\"}}],\"stop_reason\":\"tool_use\"}"
 const AFTER_LINK: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"after the link\"}],\"stop_reason\":\"end_turn\"}"
 
-# A symlink in the workspace that points outside it is not followed: the
-# read is an error result and the outside file's text never reaches the model.
+# A symlink in the workspace that points outside it is not followed by a
+# write: the Write is an error result and the outside file is untouched.
 [[test]]
-fn test_turn_read_does_not_follow_a_symlink_out_of_the_workspace() -> i32
+fn test_turn_write_does_not_follow_a_symlink_out_of_the_workspace() -> i32
     let outside: String = sandbox_path("steven", "outside")
     let dir: String = sandbox_path("steven", "link")
     match mkdir(outside.as_view(), DIR_MODE)
@@ -383,35 +387,42 @@ fn test_turn_read_does_not_follow_a_symlink_out_of_the_workspace() -> i32
             assert false, "the link is creatable"
             return 1
     var session: Session = session_new("test-model", 32, 4)
-    session.add_read()
+    session.add_tool(ToolKind.Write)
     session.set_root(dir.as_view())
     var transport: Scripted = scripted_new()
     transport.push_reply(LINK_REPLY)
     transport.push_reply(AFTER_LINK)
-    match run_user_turn(@&session, @&transport, "read through the link")
+    match run_user_turn(@&session, @&transport, "write through the link")
         Ok(text) =>
             assert text.as_view().eq("after the link"), "the loop continues"
         Err(_) =>
-            assert false, "a refused read does not abort the turn"
+            assert false, "a refused write does not abort the turn"
     match json_parse(transport.request(1))
         Ok(root) =>
-            assert result_failed(@root, "s1"), "the read is refused"
-            assert not result_content(@root, "s1").contains("OUTSIDE_SECRET"), "the outside text stays out"
+            assert result_failed(@root, "s1"), "the write is refused"
         Err(_) =>
             assert false, "the follow-up request is json"
+    assert outside_untouched(secret.as_view()), "the outside file is untouched"
     0
 
-# A read reply for `path`, as tool_use `id`.
-fn read_reply(id: StrView, path: StrView) -> String
-    var out: String = string_from("{\"content\":[{\"type\":\"tool_use\",\"id\":\"")
-    out.push_str(id)
-    out.push_str("\",\"name\":\"read\",\"input\":{\"path\":\"")
-    out.push_str(path)
-    out.push_str("\"}}],\"stop_reason\":\"tool_use\"}")
+[[test_helper]]
+fn outside_untouched(path: StrView) -> bool
+    match read_file(path)
+        Ok(text) => text.as_view().eq("OUTSIDE_SECRET")
+        Err(_) =>
+            assert false, "the outside file still reads"
+            false
+
+# A Write reply for `path`, as tool_use `id`.
+fn write_reply(id: StrView, path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "\{\"content\":[\{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Write\",")
+    format_into(@&out, "\"input\":\{\"file_path\":\"{path}\",\"content\":\"CLOBBERED\"\}\}],")
+    out.push_str("\"stop_reason\":\"tool_use\"}")
     out
 
-# Whether reading `path` from a session rooted at the default workspace (the
-# cwd) is refused, and the outside text stays out of the follow-up request.
+# Whether writing `path` from a session rooted at the default workspace (the
+# cwd) is refused.
 [[test_helper]]
 fn refused_from_cwd(path: StrView) -> bool
     let root: String = match workspace_of(None)
@@ -420,26 +431,24 @@ fn refused_from_cwd(path: StrView) -> bool
             assert false, "the cwd resolves"
             return false
     var session: Session = session_new("test-model", 32, 4)
-    session.add_read()
+    session.add_tool(ToolKind.Write)
     session.set_root(root.as_view())
     var transport: Scripted = scripted_new()
-    let reply: String = read_reply("e1", path)
+    let reply: String = write_reply("e1", path)
     transport.push_reply(reply.as_view())
     transport.push_reply(AFTER_LINK)
-    match run_user_turn(@&session, @&transport, "read outside")
+    match run_user_turn(@&session, @&transport, "write outside")
         Ok(_) => pass
         Err(_) =>
-            assert false, "a refused read does not abort the turn"
+            assert false, "a refused write does not abort the turn"
             return false
     match json_parse(transport.request(1))
-        Ok(root_json) =>
-            let leaked: bool = result_content(@root_json, "e1").contains("OUTSIDE_SECRET")
-            result_failed(@root_json, "e1") and not leaked
+        Ok(root_json) => result_failed(@root_json, "e1")
         Err(_) => false
 
-# With no $STEVEN_WORKSPACE the cwd is the root, and the escape checks hold.
+# With no $STEVEN_WORKSPACE the cwd is the root, and writes stay inside it.
 [[test]]
-fn test_turn_rooted_at_the_cwd_refuses_paths_outside_it() -> i32
+fn test_turn_rooted_at_the_cwd_refuses_writes_outside_it() -> i32
     let outside: String = sandbox_path("steven", "cwdout")
     let dir: String = sandbox_path("steven", "cwd")
     match mkdir(outside.as_view(), DIR_MODE)
@@ -473,4 +482,29 @@ fn test_turn_rooted_at_the_cwd_refuses_paths_outside_it() -> i32
     assert refused_from_cwd(up.as_view()), "a .. path"
     assert refused_from_cwd(secret.as_view()), "an absolute path"
     assert refused_from_cwd("out/secret.txt"), "a symlink out"
+    assert outside_untouched(secret.as_view()), "and the outside file is untouched"
+    0
+
+[[test]]
+fn test_execute_tools_gives_a_result_for_each_call_in_order() -> i32
+    var session: Session = session_new("m", 64, 8)
+    var blocks: Vec<Block> = vec_new<Block>()
+    let ids: [2]StrView = ["c1", "c2"]
+    for id in ids
+        match json_parse("{}")
+            Ok(input) => blocks.push(Block.ToolUse { id: string_from(id), name: string_from("NoSuchTool"), input: input })
+            Err(_) =>
+                assert false, "the input parses"
+    session.turns.push(Turn { role: Role.Assistant, blocks: blocks })
+    var transport: Scripted = scripted_new()
+    var quiet: Silent = Silent { seen: 0 }
+    let results: Vec<Block> = execute_tools(@&session, @&transport, @&quiet)
+    assert results.len() == 2, "one result for each call"
+    match @results[1]
+        Block.ToolResult { tool_use_id, output, is_error, files } =>
+            assert tool_use_id.as_view().eq("c2"), "in the calls' order"
+            assert is_error, "a tool there is not is an error"
+        _ =>
+            assert false, "a tool result"
+    assert transport.calls() == 0, "no model call"
     0

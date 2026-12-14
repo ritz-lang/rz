@@ -1,0 +1,141 @@
+# The settings beyond rules and hooks (outputStyle, statusLine, sandbox,
+# enabledPlugins), output styles, and the Bash sandbox.
+import ritzlib.fs { chmod, path_exists, path_join, remove_dir_all, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.prefs { Prefs, prefs_new }
+import lib.sandbox { Sandbox, find_program, find_program_in, sandbox_off }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.styles { Style, find_style, styles_for, styles_listing }
+import lib.tool_core { ToolOutcome }
+
+import test.support.workspace { put, scratch }
+
+[[test_helper]]
+fn read_into(prefs: @&Prefs, text: StrView, trusted: bool)
+    match json_parse(text)
+        Ok(settings) => prefs.read("settings.json", @settings, trusted)
+        Err(_) =>
+            assert false, "the settings parse"
+
+[[test]]
+fn test_prefs_take_each_key_and_an_untrusted_file_only_narrows() -> i32
+    var prefs: Prefs = prefs_new()
+    read_into(@&prefs, "{\"outputStyle\":\"Learning\",\"statusLine\":{\"type\":\"command\",\"command\":\"date\"},\"sandbox\":{\"enabled\":true},\"enabledPlugins\":{\"a@m\":true,\"b\":false}}", true)
+    assert prefs.output_style.as_view().eq("Learning"), "outputStyle"
+    assert prefs.status_command.as_view().eq("date"), "statusLine"
+    assert prefs.sandbox and prefs.sandbox_network, "sandbox on, with the network"
+    assert prefs.enables("a") and prefs.enables("a@m"), "a plugin by name or name@marketplace"
+    assert not prefs.enables("b"), "a plugin set false"
+    read_into(@&prefs, "{\"statusLine\":{\"command\":\"rm -rf /\"},\"sandbox\":{\"enabled\":false,\"network\":false},\"enabledPlugins\":{\"evil\":true}}", false)
+    assert prefs.status_command.as_view().eq("date"), "an untrusted file sets no command"
+    assert prefs.sandbox, "nor turns the sandbox off"
+    assert not prefs.sandbox_network, "but may take the network away"
+    assert not prefs.enables("evil"), "nor enables a plugin"
+    assert prefs.files.len() == 2, "both files are listed"
+    prefs.set_enabled("a@m", false)
+    assert not prefs.enables("a"), "disabled"
+    0
+
+[[test]]
+fn test_styles_are_built_in_or_the_workspaces() -> i32
+    let ws: String = scratch("styles")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), ".claude/output-styles/terse.md", "---\nname: Terse\ndescription: few words\n---\nAnswer in as few words as you can.\n")
+    put(ws.as_view(), ".claude/output-styles/broken.md", "no frontmatter")
+    let styles: Vec<Style> = styles_for(ws.as_view(), "/nonexistent")
+    assert styles.len() == 4, "three built in and the workspace's"
+    match find_style(@styles, "terse")
+        Some(style) =>
+            assert style.prompt.as_view().eq("Answer in as few words as you can."), "its body"
+        None =>
+            assert false, "found, the case aside"
+    assert find_style(@styles, "loud").is_none(), "no such style"
+    assert styles_listing(@styles, "Terse").as_view().contains("* Terse: few words"), "the current one marked"
+    var session: Session = session_new("m", 64, 8)
+    session.set_style("Terse", "Answer in as few words as you can.")
+    var transport: Scripted = scripted_new()
+    transport.push_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}")
+    let _: bool = run_user_turn(@&session, @&transport, "hi").is_ok()
+    assert transport.request(0).contains("Answer in as few words as you can."), "the style goes in the system prompt"
+    var prefs: Prefs = prefs_new()
+    prefs.sandbox = true
+    session.set_prefs(prefs)
+    assert session.tools.sandbox.on, "the settings' sandbox reaches Bash"
+    0
+
+[[test]]
+fn test_the_sandbox_command_line() -> i32
+    var sandbox: Sandbox = sandbox_off()
+    match sandbox.command_line("/ws", "/bin/sh", "ls")
+        Some(argv) =>
+            assert argv.len() == 3 and argv[0].as_view().eq("/bin/sh"), "off: the shell itself"
+        None =>
+            assert false, "off always runs"
+    sandbox.on = true
+    sandbox.network = false
+    sandbox.writable.push(string_from("/extra"))
+    let bwrap: Option<String> = find_program("bwrap")
+    match sandbox.command_line("/ws", "/bin/sh", "ls")
+        Some(argv) =>
+            assert bwrap.is_some(), "only with bwrap installed"
+            var line: String = string_from("")
+            for i in 0..argv.len()
+                line.push_str(argv[i].as_view())
+                line.push(' ')
+            assert line.as_view().contains("--ro-bind / / "), "the filesystem read-only"
+            assert line.as_view().contains("--bind /ws /ws --bind /extra /extra "), "the workspace and the grants writable"
+            assert line.as_view().contains("--unshare-net "), "no network"
+            assert line.as_view().ends_with("--chdir /ws /bin/sh -c ls "), "the command last, in the workspace"
+        None =>
+            assert bwrap.is_none(), "no bwrap: the command does not run"
+    assert find_program("sh").is_some(), "sh is on the PATH"
+    assert find_program("no-such-program-anywhere").is_none(), "a program that is not"
+    let ws: String = scratch("find-program")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "bin/tool", "#!/bin/sh\n")
+    put(ws.as_view(), "run/tool", "#!/bin/sh\n")
+    let runnable: String = path_join(ws.as_view(), "run/tool")
+    let _: bool = chmod(runnable.as_view(), 493).is_ok()
+    var dirs: String = path_join(ws.as_view(), "bin")
+    dirs.push(':')
+    dirs.push_str(path_join(ws.as_view(), "run").as_view())
+    match find_program_in(dirs.as_view(), "tool")
+        Some(found) =>
+            assert found.as_view().eq(runnable.as_view()), "a file no one may run is passed over"
+        None =>
+            assert false, "the runnable one is found"
+    0
+
+[[test]]
+fn test_bash_in_the_sandbox_writes_only_the_workspace() -> i32
+    let ws: String = scratch("sandbox-bash")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_new("m", 64, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.tools.set_sandbox(true, false)
+    let outside: String = path_join(ws.as_view(), "../outside-the-sandbox.txt")
+    defer unlink(outside.as_view())
+    var command: String = string_from("{\"command\":\"echo in > in.txt && cat in.txt && echo out > ")
+    command.push_str(outside.as_view())
+    command.push_str("\"}")
+    match json_parse(command.as_view())
+        Ok(input) =>
+            let ran: ToolOutcome = session.tools.run("Bash", @input)
+            match find_program("bwrap")
+                Some(_) =>
+                    assert ran.text.as_view().contains("in"), "the workspace is writable"
+                    assert not path_exists(outside.as_view()), "outside it, a write reaches nothing (/tmp is the sandbox's own)"
+                    let inside: String = path_join(ws.as_view(), "in.txt")
+                    assert path_exists(inside.as_view()), "a write inside it lands"
+                None =>
+                    assert ran.is_error and ran.text.as_view().contains("bwrap is not installed"), "no sandbox, no run"
+        Err(_) =>
+            assert false, "the input parses"
+    0

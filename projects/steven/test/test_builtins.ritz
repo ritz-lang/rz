@@ -1,0 +1,211 @@
+# The built-in slash commands: their reports, and the commands in a
+# session through the binary.
+import ritzlib.fs { cwd, is_file, path_join, read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { json_emit_string, json_parse }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture }
+
+import lib.agents { Agent }
+import lib.api { Role, Turn, Usage, turn_text, usage_none }
+import lib.builtins { REVIEW_PROMPT, Status, with_arguments, agents_report, conversation_text, mcp_report, memory_report, usage_report }
+import lib.launch { existing_dir }
+import lib.hooks { Hooks, hooks_new }
+import lib.permissions { Permissions, permissions_new }
+import lib.context { Instruction, find_instructions }
+import lib.tools { Registry, ToolKind, registry_new }
+
+import test.support.workspace { put, scratch }
+
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}"
+
+[[test]]
+fn test_the_reports() -> i32
+    var spent: Usage = usage_none()
+    let more: Usage = Usage { input: 10, cache_write: 20, cache_read: 30, output: 4 }
+    spent.add(@more)
+    spent.add(@more)
+    let cost: String = usage_report(@spent)
+    assert cost.as_view().eq("tokens this session: 128 (input 20, cache write 40, cache read 60, output 8)"), "every call counted"
+    var tools: Registry = registry_new()
+    tools.add(ToolKind.Read)
+    let none: String = mcp_report(@tools)
+    assert none.as_view().eq("no MCP tools"), "only MCP tools are listed"
+    let ws: String = scratch("builtins-memory")
+    defer remove_dir_all(ws.as_view())
+    let empty: Vec<Instruction> = find_instructions(ws.as_view(), "")
+    let nothing: String = memory_report(@empty)
+    assert nothing.as_view().starts_with("no instruction files"), "none, and how to add one"
+    put(ws.as_view(), "CLAUDE.md", "rules\n")
+    let found: Vec<Instruction> = find_instructions(ws.as_view(), "")
+    let listed: String = memory_report(@found)
+    assert listed.as_view().ends_with("/CLAUDE.md"), "the file's path"
+    0
+
+[[test]]
+fn test_the_settings_reports() -> i32
+    var rules: Permissions = permissions_new()
+    assert rules.listing().as_view().eq("no permission rules"), "none"
+    rules.allow_listed("Bash(git log:*) Edit")
+    rules.deny_listed("WebFetch")
+    assert rules.listing().as_view().eq("allow Bash(git log:*)\nallow Edit\ndeny WebFetch"), "allow, then deny"
+    var hooks: Hooks = hooks_new()
+    assert hooks.listing().as_view().eq("no hooks"), "none"
+    match json_parse("{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"check.sh\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"done.sh\"}]}]}}")
+        Ok(settings) => hooks.read(@settings)
+        Err(_) =>
+            assert false, "the settings parse"
+    assert hooks.listing().as_view().eq("PreToolUse Bash: check.sh\nStop: done.sh"), "each hook"
+    let ws: String = scratch("builtins-dirs")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "sub/x.txt", "")
+    var want: String = string_from(ws.as_view())
+    want.push_str("/sub")
+    assert existing_dir(ws.as_view(), "sub").unwrap_or(string_new()).as_view().eq(want.as_view()), "under the base"
+    assert existing_dir(ws.as_view(), "sub/x.txt").is_none(), "a file is not a directory"
+    assert existing_dir(ws.as_view(), "gone").is_none(), "nor is nothing"
+    let none: Vec<Agent> = vec_new<Agent>()
+    assert agents_report(@none).as_view().starts_with("no custom subagents"), "no agents"
+    0
+
+[[test]]
+fn test_a_prompt_command_takes_its_arguments() -> i32
+    let given: String = with_arguments(REVIEW_PROMPT, "42")
+    assert given.as_view().ends_with("Pull request: 42"), "the number"
+    let none: String = with_arguments(REVIEW_PROMPT, "")
+    assert none.as_view().ends_with("Pull request: (none given)"), "or that there is none"
+    0
+
+[[test]]
+fn test_status_and_export() -> i32
+    let status: Status = Status { model: "m", workspace: "/w", session: "", planning: true, context: 42 }
+    assert status.report().as_view().eq("model: m\nworkspace: /w\nsession: not kept\nplan mode: on\ncontext: 42 tokens"), "each line"
+    var turns: Vec<Turn> = vec_new<Turn>()
+    turns.push(turn_text(Role.User, "hello"))
+    turns.push(turn_text(Role.Assistant, "hi there"))
+    assert conversation_text(@turns).as_view().eq("> hello\n\nhi there\n\n"), "the user quoted, the model as it is"
+    0
+
+fn steven_bin() -> StrView
+    if is_file("build/debug/steven")
+        return "build/debug/steven"
+    "projects/steven/build/debug/steven"
+
+fn kv(name: StrView, value: StrView) -> String
+    var out: String = string_from(name)
+    format_into(@&out, "={value}")
+    out
+
+[[test]]
+fn test_the_builtins_in_a_session() -> i32
+    let ws: String = scratch("builtins-bin")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(DONE, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(',')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    put(ws.as_view(), ".claude/agents/rev.md", "---\nname: rev\ndescription: REVIEWS_THINGS\n---\nReview.\n")
+    put(ws.as_view(), "extra/keep.txt", "")
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [2]StrView = ["--scripted", script.as_view()]
+    let input: StrView = "/help\n/model sonnet\n/model\n/model big\n/mcp\n/memory\n/init\n/cost\n/status\n/permissions\n/hooks\n/agents\n/add-dir extra\n/add-dir nowhere\n/export chat.txt\nhello\n/review 7\n/pr-comments\n"
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(input))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the session ends with the input"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            let shown: StrView = out.as_view()
+            assert shown.contains("/cost the tokens this session has used"), "/help lists the commands"
+            assert shown.contains("note model: claude-sonnet-5-5"), "/model switches"
+            assert shown.contains("note claude-sonnet-5-5\n"), "/model alone names it"
+            assert shown.contains("big"), "/model refuses an unknown name"
+            assert shown.contains("note no MCP tools"), "/mcp"
+            assert shown.contains("note no instruction files"), "/memory"
+            assert shown.contains("tokens this session: 7 (input 5,"), "/cost counts the /init call"
+            assert shown.contains("note model: claude-sonnet-5-5\nworkspace: "), "/status"
+            assert shown.contains("note no permission rules"), "/permissions"
+            assert shown.contains("note no hooks"), "/hooks"
+            assert shown.contains("note rev: REVIEWS_THINGS"), "/agents"
+            assert shown.contains("/extra\n"), "/add-dir adds it"
+            assert shown.contains("note nowhere: no such directory"), "/add-dir refuses what is not there"
+            match read_file(path_join(ws.as_view(), "chat.txt").as_view())
+                Ok(chat) =>
+                    assert chat.as_view().starts_with("> Please analyze this codebase"), "/export writes the conversation"
+                    assert chat.as_view().contains("\n\ndone\n\n"), "and the reply"
+                Err(_) =>
+                    assert false, "/export writes chat.txt"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("\"model\":\"claude-sonnet-5-5\""), "the next request names the new model"
+                    assert sent.as_view().contains("Please analyze this codebase and create a CLAUDE.md"), "/init asks for a CLAUDE.md"
+                    assert sent.as_view().contains("Additional working directory: "), "/add-dir tells the model"
+                    assert sent.as_view().contains("gh pr diff NUMBER"), "/review asks for a review"
+                    assert sent.as_view().contains("Pull request: 7"), "of the number given"
+                    assert sent.as_view().contains("pulls/NUMBER/comments"), "/pr-comments asks for the comments"
+                Err(_) =>
+                    assert false, "a request was logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0
+
+[[test]]
+fn test_an_mcp_prompt_in_a_session() -> i32
+    let ws: String = scratch("builtins-mcp")
+    defer remove_dir_all(ws.as_view())
+    var buf: Vec<u8> = vec_new<u8>()
+    buf.push('[')
+    json_emit_string(DONE, @&buf)
+    buf.push(']')
+    var replies: String = string_new()
+    replies.push_span(span_from_vec<u8>(@buf))
+    put(ws.as_view(), "cfg/replies.json", replies.as_view())
+    let here: String = cwd().unwrap_or(string_new())
+    let fake: String = path_join(here.as_view(), "test/support/fake_mcp.sh")
+    var config: String = string_new()
+    format_into(@&config, "\{\"mcpServers\":\{\"fake\":\{\"command\":\"sh\",\"args\":[\"{fake.as_view()}\"]\}\}\}")
+    put(ws.as_view(), "cfg/mcp.json", config.as_view())
+    let cfg: String = path_join(ws.as_view(), "cfg")
+    let script: String = path_join(cfg.as_view(), "replies.json")
+    let log: String = path_join(cfg.as_view(), "requests.log")
+    let env_cfg: String = kv("STEVEN_CONFIG_DIR", cfg.as_view())
+    let env_ws: String = kv("STEVEN_WORKSPACE", ws.as_view())
+    let env_log: String = kv("STEVEN_REQUEST_LOG", log.as_view())
+    let env_share: String = kv("STEVEN_SHARE_DIR", cfg.as_view())
+    let env: [5]StrView = [env_cfg.as_view(), env_ws.as_view(), env_log.as_view(), env_share.as_view(), "STEVEN_ACCOUNT=/nonexistent/account.env"]
+    let args: [2]StrView = ["--scripted", script.as_view()]
+    let input: StrView = "/mcp\n/mcp__fake__nope\n/mcp__fake__review a.txt speed\n"
+    match exec_capture(steven_bin(), @args, @env, span_from_strview(input))
+        Ok(got) =>
+            assert got.status.exit_code == 0, "the session ends with the input"
+            var out: String = string_new()
+            out.push_span(span_from_vec<u8>(@got.out))
+            assert out.as_view().contains("/mcp__fake__review file focus: Review a file"), "/mcp lists it"
+            assert out.as_view().contains("note no MCP prompt mcp__fake__nope"), "an unknown prompt"
+            match read_file(log.as_view())
+                Ok(sent) =>
+                    assert sent.as_view().contains("Review a.txt\\n\\nFocus on speed"), "the prompt goes to the model"
+                Err(_) =>
+                    assert false, "a request was logged"
+        Err(_) =>
+            assert false, "steven runs"
+    0

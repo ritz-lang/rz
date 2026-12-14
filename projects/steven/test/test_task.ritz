@@ -1,0 +1,158 @@
+# Task: a subagent runs a prompt in a session of its own, on the same
+# transport, and its final reply is the tool's result.
+import ritzlib.fs { remove_dir_all }
+import ritzlib.json { Json, json_parse }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+
+import lib.api { Turn }
+import lib.ask { Question }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, run_user_turn_traced, session_new }
+import lib.tools { ToolKind }
+import lib.trace { Approval, TurnTrace, allowed_by, permission_question }
+
+import test.support.workspace { put, scratch }
+
+const TASK_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Task\",\"input\":{\"description\":\"Find the flag\",\"prompt\":\"Read flag.txt and report what it says.\",\"subagent_type\":\"general-purpose\"}}],\"stop_reason\":\"tool_use\"}"
+const CHILD_READ: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"flag.txt\"}}],\"stop_reason\":\"tool_use\"}"
+const CHILD_REPORT: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"REPORT: the flag is up\"}],\"stop_reason\":\"end_turn\"}"
+const CHILD_SILENT: StrView = "{\"content\":[],\"stop_reason\":\"end_turn\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+fn leader(root: StrView) -> Session
+    var session: Session = session_new("test-model", 32, 8)
+    session.set_root(root)
+    session.set_system("PARENT SYSTEM")
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Task)
+    session
+
+# The messages array length of request `body`.
+fn messages(body: StrView) -> i64
+    let root: Json = match json_parse(body)
+        Ok(j) => j
+        Err(_) => return -1
+    match root.get_field("messages")
+        Some(m) => m.array_len()
+        None => -1
+
+# What the parent's tool result said, after its turn.
+fn result_of(session: @Session) -> String
+    let n: i64 = session.turns.len()
+    string_from(session.turns[n - 2].blocks[0].result_output().unwrap_or(""))
+
+[[test]]
+fn test_a_subagent_works_alone_and_reports_back() -> i32
+    let ws: String = scratch("task-ws")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "flag.txt", "UP")
+    var session: Session = leader(ws.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply(TASK_CALL)
+    transport.push_reply(CHILD_READ)
+    transport.push_reply(CHILD_REPORT)
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "is the flag up?")
+        Ok(text) =>
+            assert text.as_view().eq("done"), "the parent finishes"
+        Err(_) =>
+            assert false, "the turn finishes"
+    assert transport.calls() == 4, "the parent, the subagent twice, the parent"
+    let child: StrView = transport.request(1)
+    assert messages(child) == 1, "the subagent starts with only its prompt"
+    assert child.contains("Read flag.txt and report what it says."), "which is the task"
+    assert child.contains("You are a subagent"), "it is told what it is"
+    assert child.contains("PARENT SYSTEM"), "on the parent's system prompt"
+    assert not child.contains("\"name\":\"Task\""), "and cannot start a Task"
+    assert transport.request(2).contains("1\\tUP"), "its own tools ran"
+    assert messages(transport.request(3)) == 3, "the parent's transcript holds none of it"
+    let told: String = result_of(@session)
+    assert told.as_view().eq("REPORT: the flag is up"), "the report is the result"
+    0
+
+[[test]]
+fn test_a_subagent_without_a_report_is_an_error() -> i32
+    let ws: String = scratch("task-silent")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = leader(ws.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply(TASK_CALL)
+    transport.push_reply(CHILD_SILENT)
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "go")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    let n: i64 = session.turns.len()
+    match session.turns[n - 2].blocks[0].result_is_error()
+        Some(failed) =>
+            assert failed, "no report is a failure"
+        None =>
+            assert false, "the Task ran"
+    assert result_of(@session).as_view().eq("The subagent ended without a report."), "said"
+    0
+
+[[test]]
+fn test_a_task_needs_a_prompt() -> i32
+    let ws: String = scratch("task-noprompt")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = leader(ws.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply("{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Task\",\"input\":{\"description\":\"x\"}}],\"stop_reason\":\"tool_use\"}")
+    transport.push_reply(DONE)
+    match run_user_turn(@&session, @&transport, "go")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    assert transport.calls() == 2, "no subagent ran"
+    assert result_of(@session).as_view().eq("missing input: prompt"), "the prompt is required"
+    0
+
+# Each message's parent, as the trace is told: "-" for the session's own.
+struct Parents
+    seen: String
+
+impl TurnTrace for Parents
+    fn permit(self: @&Parents, name: StrView, input: @Json) -> Option<bool>
+        let question: Question = permission_question(name, input)
+        allowed_by(self.ask(@question))
+
+    fn on_turn(self: @&Parents, turn: @Turn, parent: StrView)
+        let shown: StrView = if parent.is_empty() then "-" else parent
+        format_into(@&self.seen, "{shown} ")
+
+    fn interrupted(self: @&Parents) -> bool
+        false
+
+    fn on_tool(self: @&Parents, name: StrView, detail: StrView, failed: bool)
+        pass
+
+    fn approve(self: @&Parents, name: StrView, path: StrView) -> Approval
+        Approval.Unasked
+
+    fn on_text(self: @&Parents, text: StrView)
+        pass
+
+    fn ask(self: @&Parents, question: @Question) -> Option<String>
+        None
+
+[[test]]
+fn test_a_subagents_messages_name_the_task_call() -> i32
+    let ws: String = scratch("task-parents")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "flag.txt", "UP")
+    var session: Session = leader(ws.as_view())
+    var transport: Scripted = scripted_new()
+    transport.push_reply(TASK_CALL)
+    transport.push_reply(CHILD_READ)
+    transport.push_reply(CHILD_REPORT)
+    transport.push_reply(DONE)
+    var trace: Parents = Parents { seen: string_new() }
+    match run_user_turn_traced(@&session, @&transport, "is the flag up?", @&trace)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the turn finishes"
+    assert trace.seen.as_view().eq("- t1 t1 t1 - - "), "the session's call, then the subagent's call, result and report, then the session's result and answer"
+    0

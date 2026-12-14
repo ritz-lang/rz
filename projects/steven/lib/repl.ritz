@@ -3,126 +3,63 @@
 # No positional prompt starts this. A turn runs the tools, then prints the
 # assistant text. `exit` or `/exit` leaves without a model call. On a
 # terminal the screen is the full-screen session; on a pipe it is a framed
-# transcript. `/skills` lists the loaded skills without a model call. The
-# bearer is redacted by the screen and is never printed here.
+# transcript. `/skills` lists the loaded skills and `/clear` forgets the
+# conversation, without a model call; `/compact` replaces the conversation
+# with a summary of it, and `/plan` turns plan mode on or off. Any other
+# `/name` with a .claude/commands/name.md is that custom command's prompt
+# (lib.commands). `!command`, `#note` and `@path` are lib.shortcuts'. The bearer is redacted by the screen and is never
+# printed here.
 
-import ritzlib.fd { Fd, fd_stdin }
-import ritzlib.fs { path_join, read_file }
+import ritzlib.fs { path_join, read_file, write_file }
+import ritzlib.path { path_resolve }
+import ritzlib.gvec { Vec }
+import ritzlib.json { json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
 import ritzlib.termsession { InputEnd, Key, KeyReader, key_reader, term_enter_raw }
 import ritzlib.tty { is_terminal }
 
-import lib.model { DEFAULT_MODEL, ModelError, model_id }
-import lib.screen { Screen, push_scalar, screen_new }
-import lib.session { Session, run_user_turn_traced }
+import lib.builtins { HELP, INIT_PROMPT, PR_COMMENTS_PROMPT, REVIEW_PROMPT, with_arguments, Status, agents_report, conversation_text, mcp_report, memory_report, usage_report }
+import lib.commands { expand_command }
+import lib.model { model_id }
+import lib.context { Instruction, env_section, find_instructions, instructions_section }
+import lib.cells { push_scalar }
+import lib.launch { Launch, Resume, existing_dir }
+import lib.permissions { Permissions }
+import lib.shortcuts { Mentioned, mentioned_files, remember, shell_context, with_mentions }
+import lib.encode { push_json_string }
+import lib.tool_core { ToolOutcome }
+import lib.screen { Screen, read_stdin_line, screen_new }
+import lib.startup { load_settings, replay, start_servers }
+import lib.transcript { TranscriptError, Transcripts, new_session_id, transcripts_for }
+import lib.session { Session, compact, run_user_turn_traced }
+import lib.tools { ToolKind }
+import lib.admin { admin_command }
+import lib.api { Attachment }
+import lib.plugins { load_plugins, plugin_command }
+import lib.slash { keep_status_line, paste_image, refresh_status, slash_command, statusline_prompt }
 import lib.transport { Transport }
-
-# A one-shot prompt stays short. An interactive turn has room for a small
-# program and the tool calls that write it.
-pub const ONE_SHOT_TOKENS: i64 = 32
-pub const INTERACTIVE_TOKENS: i64 = 8192
-pub const INTERACTIVE_ITERS: i64 = 32
-
-pub const USAGE: StrView = "usage: steven --fixture [prompt]\n       steven [--model NAME] [--max-tokens N] [PROMPT]\n       steven [--model NAME] [--max-tokens N] --scripted FILE\nNAME is opus, sonnet, fable, haiku (the default) or a full claude-... id.\nThe workspace is $STEVEN_WORKSPACE, or the current directory when it is unset.\n"
 
 const STDIN_FD: i32 = 0
 const STDOUT_FD: i32 = 1
 
-# What the command line asked for. An empty prompt with no fixture is the
-# interactive session.
-pub struct Launch
-    model: String               # the model id, aliases already resolved
-    max_tokens: i64
-    tokens_set: bool
-    prompt: String
-    scripted: String
-    fixture: bool
-    help: bool
-
-# Why a command line was refused. Each names the argument at fault.
-pub enum UsageError
-    MissingValue(StrView)       # the flag the line ends on
-    BadTokens(StrView)          # the --max-tokens value, not a positive integer
-    BadModel(ModelError)
-    PromptWithScript            # a prompt and --scripted together
-
-impl UsageError
-    # The refusal as one line.
-    pub fn describe(self: UsageError) -> String
-        match self
-            MissingValue(flag) =>
-                var out: String = string_new()
-                format_into(@&out, "{flag} needs a value")
-                out
-            BadTokens(text) =>
-                var out: String = string_new()
-                format_into(@&out, "--max-tokens wants a positive integer, not '{text}'")
-                out
-            BadModel(why) => why.describe()
-            PromptWithScript => string_from("a prompt and --scripted cannot be used together")
-
-# The launch `args` asks for; `args` includes the program name at index 0.
-# The views in an Err borrow `args`.
-pub fn launch_from(args: Span<StrView>) -> Result<Launch, UsageError>
-    var launch: Launch = Launch {
-        model: string_from(DEFAULT_MODEL),
-        max_tokens: ONE_SHOT_TOKENS,
-        tokens_set: false,
-        prompt: string_new(),
-        scripted: string_new(),
-        fixture: false,
-        help: false,
-    }
-    var i: i64 = 1
-    while i < args.len
-        let arg: StrView = args[i]
-        if arg.eq("--fixture")
-            launch.fixture = true
-        else if arg.eq("--help")
-            launch.help = true
-        else if arg.eq("--model")
-            let name: StrView = value_after(args, i)?
-            i += 1
-            match model_id(name)
-                Ok(id) => launch.model = string_from(id)
-                Err(why) => return Err(UsageError.BadModel(why))
-        else if arg.eq("--max-tokens")
-            let text: StrView = value_after(args, i)?
-            i += 1
-            match text.parse_i64()
-                Some(n) =>
-                    if n < 1
-                        return Err(UsageError.BadTokens(text))
-                    launch.max_tokens = n
-                    launch.tokens_set = true
-                None => return Err(UsageError.BadTokens(text))
-        else if arg.eq("--scripted")
-            launch.scripted = string_from(value_after(args, i)?)
-            i += 1
-        else
-            if not launch.prompt.is_empty()
-                launch.prompt.push(' ')
-            launch.prompt.push_str(arg)
-        i += 1
-    if not launch.prompt.is_empty() and not launch.scripted.is_empty()
-        return Err(UsageError.PromptWithScript)
-    Ok(launch)
-
-# The argument after the flag at `i`.
-fn value_after(args: Span<StrView>, i: i64) -> Result<StrView, UsageError>
-    if i + 1 >= args.len
-        return Err(UsageError.MissingValue(args[i]))
-    Ok(args[i + 1])
-
-# The token budget for an interactive session: 8192 unless `--max-tokens` set one.
-pub fn interactive_tokens(launch: @Launch) -> i64
-    if launch.tokens_set
-        return launch.max_tokens
-    INTERACTIVE_TOKENS
+# Start the session's transcript in this workspace's folder: a new one, or
+# the earlier session `launch` asks for, taken up whole and saved on under
+# its own id.
+pub fn open_transcript(session: @&Session, launch: @Launch, dirs: @Dirs) -> Result<(), TranscriptError>
+    let store: Transcripts = transcripts_for(dirs.config, dirs.workspace)
+    let id: String = match @launch.resume
+        Resume.Fresh =>
+            session.keep_in(store, new_session_id())
+            return Ok(())
+        Resume.Last => store.latest()?
+        Resume.Id(given) => string_from(given.as_view())
+    session.take_up(store.load(id.as_view())?)
+    session.keep_in(store, id)
+    Ok(())
 
 # The directories an interactive session works with.
 pub struct Dirs
@@ -134,32 +71,48 @@ pub struct Dirs
 const BUILTIN_SYSTEM: StrView = "You are Steven, a coding assistant. Use the tools to read and write files and to run programs. Finish a turn by answering in plain text once the tools have done the work.\n"
 
 const SYSTEM_FILE: StrView = "system.md"
+const MS_PER_S: i64 = 1000
 const WORKSPACE_SKILLS: StrView = ".steven/skills"
+const CLAUDE_SKILLS: StrView = ".claude/skills"
 const SHARE_SKILLS: StrView = "skills"
+const EXPORT_FILE: StrView = "conversation.txt"
+const CLAUDE_AGENTS: StrView = ".claude/agents"
+const CONFIG_AGENTS: StrView = "agents"
 
 # Register the tools, point them at the workspace and the config directory,
-# load the skills (the workspace's .steven/skills, then the config
-# directory, then the share's skills/; the first skill of a name wins) and
-# install the system prompt. Returns how many skills were loaded.
+# load the skills (the workspace's .steven/skills and .claude/skills, then
+# the config directory, then the share's skills/; the first skill of a
+# name wins), the custom subagents (the workspace's .claude/agents, then
+# the config directory's agents/), and install the system prompt, with the environment and the instruction files
+# (lib.context). Returns how many skills were loaded.
 pub fn arm_session(session: @&Session, dirs: @Dirs) -> i64
     session.set_root(dirs.workspace)
     session.set_config(dirs.config)
-    session.add_read()
-    session.add_write()
-    session.add_command()
-    session.add_list()
-    session.add_grep()
-    session.add_edit()
-    session.add_rz()
-    session.add_skill_tool()
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Skill)
+    session.add_tool(ToolKind.AskUserQuestion)
+    session.add_tool(ToolKind.Task)
+    session.add_tool(ToolKind.ExitPlanMode)
+    session.set_streaming(true)
     let local: String = path_join(dirs.workspace, WORKSPACE_SKILLS)
     let shared: String = path_join(dirs.share, SHARE_SKILLS)
+    let claude: String = path_join(dirs.workspace, CLAUDE_SKILLS)
     var loaded: i64 = session.load_skills(local.as_view())
+    loaded += session.load_skills(claude.as_view())
     loaded += session.load_skills(dirs.config)
     loaded += session.load_skills(shared.as_view())
+    let agents: String = path_join(dirs.workspace, CLAUDE_AGENTS)
+    let own_agents: String = path_join(dirs.config, CONFIG_AGENTS)
+    let _: i64 = session.load_agents(agents.as_view()) + session.load_agents(own_agents.as_view())
     let listing: String = session.skill_listing()
     let base: String = system_base(dirs.share)
-    let prompt: String = interactive_system(dirs, base.as_view(), listing.as_view())
+    var prompt: String = interactive_system(dirs, base.as_view(), listing.as_view())
+    let env: String = env_section(dirs.workspace, now_unix_ms() / MS_PER_S)
+    format_into(@&prompt, "\n{env.as_view()}")
+    let found: Vec<Instruction> = find_instructions(dirs.workspace, dirs.config)
+    let instructions: String = instructions_section(@found)
+    if not instructions.is_empty()
+        format_into(@&prompt, "\n{instructions.as_view()}")
     session.set_system(prompt.as_view())
     loaded
 
@@ -169,10 +122,12 @@ pub fn run_interactive<T: Transport>(
     session: @&Session,
     transport: @&T,
     secret: StrView,
-    model: StrView,
+    launch: @Launch,
     dirs: @Dirs,
 ) -> i32
+    let model: StrView = launch.model.as_view()
     let loaded: i64 = arm_session(session, dirs)
+    let given: Permissions = launch.apply_to(session)
     if is_terminal(STDIN_FD) and is_terminal(STDOUT_FD)
         match term_enter_raw(STDIN_FD)
             Ok(r) =>
@@ -180,7 +135,14 @@ pub fn run_interactive<T: Transport>(
                 var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, true)
                 screen.open()
                 announce(@&screen, loaded)
+                replay(@&screen, session)
+                load_settings(@&screen, session, dirs.config, dirs.workspace, given, @launch.settings)
+                start_servers(@&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs)
+                load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
+                refresh_status(@&screen, session)
+                session.start_hooks(start_source(session))
                 let code: i32 = tui_loop(@&screen, session, transport)
+                session.end_hooks()
                 screen.close()
                 match raw.restore()
                     Ok(_) => pass
@@ -190,7 +152,20 @@ pub fn run_interactive<T: Transport>(
     var screen: Screen = screen_new(secret, model, dirs.workspace, dirs.config, false)
     screen.open()
     announce(@&screen, loaded)
-    pipe_loop(@&screen, session, transport)
+    replay(@&screen, session)
+    load_settings(@&screen, session, dirs.config, dirs.workspace, given, @launch.settings)
+    start_servers(@&screen, session, dirs.config, dirs.workspace, @launch.mcp_configs)
+    load_plugins(@&screen, session, dirs.config, @launch.plugin_dirs)
+    session.start_hooks(start_source(session))
+    let code: i32 = pipe_loop(@&screen, session, transport)
+    session.end_hooks()
+    code
+
+# How a session starts, for the SessionStart hooks: "resume" when it takes
+# up an earlier one.
+pub fn start_source(session: @Session) -> StrView
+    if session.turns.len() > 0 then "resume" else "startup"
+
 
 fn announce(screen: @&Screen, loaded: i64)
     if loaded <= 0
@@ -212,13 +187,15 @@ fn interactive_system(dirs: @Dirs, base: StrView, listing: StrView) -> String
     if not out.as_view().ends_with("\n")
         out.push('\n')
     format_into(@&out, "\nThe workspace root is {dirs.workspace}. ")
-    out.push_str("Every tool path, and the cwd of command and rz, is relative to it; ")
-    out.push_str("an absolute path fails. write creates missing parent directories.\n")
+    out.push_str("A relative path in a tool's input is under it, and Bash starts there. ")
+    out.push_str("Read, Glob and Grep may read anywhere. Write, Edit and MultiEdit change ")
+    out.push_str("files under the workspace root; a change outside it waits for the user ")
+    out.push_str("to approve it, and is refused when they don't.\n")
     format_into(@&out, "The config directory is {dirs.config}. ")
-    out.push_str("read falls back to it for a path the workspace does not have.\n")
+    out.push_str("Read falls back to it for a relative path the workspace does not have.\n")
     if listing.is_empty()
         return out
-    out.push_str("\nSkills. Fetch one with the skill tool before the work it describes; ")
+    out.push_str("\nSkills. Fetch one with the Skill tool before the work it describes; ")
     out.push_str("a turn that starts with /name already includes that skill:\n")
     out.push_str(listing)
     out
@@ -226,9 +203,15 @@ fn interactive_system(dirs: @Dirs, base: StrView, listing: StrView) -> String
 fn pipe_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) -> i32
     loop
         screen.ready()
-        let line: String = match read_line()
+        var line: String = match read_stdin_line()
             Some(read) => read
             None => return 0
+        while line.as_view().ends_with("\\")
+            let _: u8 = line.pop()
+            line.push('\n')
+            match read_stdin_line()
+                Some(more) => line.push_str(more.as_view())
+                None => break
         match on_line(screen, session, transport, line.as_view())
             Next.Leave => return 0
             Next.Carry => pass
@@ -244,6 +227,7 @@ fn tui_loop<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T) 
                     Failed(_) => return 1
         match apply_key(screen, key)
             Stay => screen.paint()
+            Paste => paste_image(screen, session)
             Submit =>
                 let typed: String = screen.take_draft()
                 match on_line(screen, session, transport, typed.as_view())
@@ -265,25 +249,94 @@ fn on_line<T: Transport>(
         return Next.Carry
     if is_exit(text)
         return Next.Leave
-    if text.eq("/skills")
-        list_skills(screen, session)
-    else
-        one_turn(screen, session, transport, text)
+    if text.starts_with("!")
+        run_shell(screen, session, text.skip(1).trim())
+        return Next.Carry
+    if text.starts_with("#")
+        remember_note(screen, session, text.skip(1).trim())
+        return Next.Carry
+    if text.starts_with("/add-dir ")
+        add_dir(screen, session, text.skip(9).trim())
+        return Next.Carry
+    if text.eq("/export") or text.starts_with("/export ")
+        export(screen, session, text.skip(7).trim())
+        return Next.Carry
+    if text.eq("/review") or text.starts_with("/review ")
+        let review: String = with_arguments(REVIEW_PROMPT, text.skip(7).trim())
+        one_turn(screen, session, transport, text, review.as_view())
+        return Next.Carry
+    if text.eq("/pr-comments") or text.starts_with("/pr-comments ")
+        let comments: String = with_arguments(PR_COMMENTS_PROMPT, text.skip(12).trim())
+        one_turn(screen, session, transport, text, comments.as_view())
+        return Next.Carry
+    if text.starts_with("/mcp__")
+        mcp_prompt(screen, session, transport, text)
+        return Next.Carry
+    if text.eq("/model") or text.starts_with("/model ")
+        switch_model(screen, session, text.skip(6).trim())
+        return Next.Carry
+    if text.eq("/statusline") or text.starts_with("/statusline ")
+        let asked: String = statusline_prompt(text.skip(11).trim())
+        one_turn(screen, session, transport, text, asked.as_view())
+        keep_status_line(screen, session)
+        refresh_status(screen, session)
+        return Next.Carry
+    if slash_command(screen, session, text) or admin_command(screen, session, text, screen.secret)
+        return Next.Carry
+    match text
+        "/skills" => list_skills(screen, session)
+        "/clear" => clear_session(screen, session)
+        "/compact" => compact_session(screen, session, transport)
+        "/plan" => toggle_plan(screen, session)
+        "/help" => report(screen, text, string_from(HELP))
+        "/cost" => report(screen, text, usage_report(session.spent()))
+        "/mcp" => report(screen, text, mcp_report(@session.tools))
+        "/memory" =>
+            let found: Vec<Instruction> = find_instructions(session.root(), session.tools.config.as_view())
+            report(screen, text, memory_report(@found))
+        "/status" =>
+            let status: Status = Status {
+                model: session.model_name(),
+                workspace: session.root(),
+                session: session.kept_id().unwrap_or(""),
+                planning: session.is_planning(),
+                context: session.context,
+            }
+            report(screen, text, status.report())
+        "/permissions" => report(screen, text, session.rules.listing())
+        "/hooks" => report(screen, text, session.hooks.listing())
+        "/agents" => report(screen, text, agents_report(@session.tools.agents))
+        "/init" => one_turn(screen, session, transport, text, INIT_PROMPT)
+        _ =>
+            let prompt: String = match expand_command(session.root(), text)
+                Some(p) => p
+                None => plugin_command(@session.plugins, text).unwrap_or(string_from(text))
+            let attached: String = with_mentions(session.root(), prompt.as_view())
+            attach_mentioned(screen, session, prompt.as_view())
+            one_turn(screen, session, transport, text, attached.as_view())
     Next.Carry
 
 enum Action
     Stay
     Submit
+    Paste                       # Ctrl-V: the clipboard's image
     Quit
 
 fn apply_key(screen: @&Screen, key: Key) -> Action
+    if screen.vim_key(key)
+        return Action.Stay
     match key
         Char(scalar) =>
             var buf: String = string_new()
             push_scalar(@&buf, scalar)
             screen.type_text(buf.as_view())
             Stay
-        Enter => Submit
+        Enter =>
+            if not screen.draft_view().ends_with("\\")
+                return Submit
+            screen.backspace()
+            screen.type_text("\n")
+            Stay
         Backspace =>
             screen.backspace()
             Stay
@@ -316,6 +369,8 @@ fn ctrl_action(screen: @&Screen, letter: u8) -> Action
     if letter == 'u'
         screen.clear_draft()
         return Stay
+    if letter == 'v'
+        return Paste
     Stay
 
 fn is_exit(text: StrView) -> bool
@@ -331,36 +386,186 @@ fn list_skills(screen: @&Screen, session: @Session)
         screen.note(listing.as_view().trim_end())
     screen.ready()
 
-fn one_turn<T: Transport>(
-    screen: @&Screen, session: @&Session, transport: @&T, text: StrView
-)
-    screen.you(text)
+# `!command`: run it in the workspace through the Bash tool, show what it
+# printed, and hold both for the model's next prompt.
+fn run_shell(screen: @&Screen, session: @&Session, command: StrView)
+    var shown: String = string_from("!")
+    shown.push_str(command)
+    screen.you(shown.as_view())
+    var input_text: String = string_from("{\"command\":")
+    push_json_string(@&input_text, command)
+    input_text.push('}')
+    let outcome: ToolOutcome = match json_parse(input_text.as_view())
+        Ok(input) => session.tools.run("Bash", @input)
+        Err(_) => return
+    screen.note(outcome.text.as_view())
+    let context: String = shell_context(command, outcome.text.as_view())
+    session.hold_for_next(context.as_view())
+    screen.ready()
+
+# `#note`: add it to the workspace's CLAUDE.md, and to this session's
+# instructions.
+fn remember_note(screen: @&Screen, session: @&Session, note: StrView)
+    if note.is_empty()
+        return
+    var shown: String = string_from("#")
+    shown.push_str(note)
+    screen.you(shown.as_view())
+    match remember(session.root(), note)
+        Ok(path) =>
+            var told: String = string_new()
+            format_into(@&told, "The user added to {path.as_view()}: {note}")
+            session.append_system(told.as_view())
+            var saved: String = string_new()
+            format_into(@&saved, "saved to {path.as_view()}")
+            screen.note(saved.as_view())
+        Err(why) => screen.note(why.as_view())
+    screen.ready()
+
+# Send the images and PDFs `prompt` names with `@` with it; say why any
+# would not attach.
+fn attach_mentioned(screen: @&Screen, session: @&Session, prompt: StrView)
+    let mentioned: Mentioned = mentioned_files(session.root(), prompt)
+    for i in 0..mentioned.problems.len()
+        screen.note(mentioned.problems[i].as_view())
+    var files: Vec<Attachment> = mentioned.files
+    while files.len() > 0
+        session.attach(files.remove(0))
+
+# A built-in command's answer, without a model call.
+fn report(screen: @&Screen, typed: StrView, text: String)
+    screen.you(typed)
+    screen.note(text.as_view())
+    screen.ready()
+
+# `/mcp__server__prompt ARGS`: the server's prompt, as this turn's.
+fn mcp_prompt<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T, typed: StrView)
+    let space: i64 = typed.find_byte(' ')
+    let name: StrView = typed.slice(1, space)
+    let args: StrView = typed.skip(space)
+    match session.tools.mcp.get_prompt(name, args)
+        Ok(prompt) => one_turn(screen, session, transport, typed, prompt.as_view())
+        Err(e) =>
+            screen.you(typed)
+            let why: String = e.describe()
+            screen.note(why.as_view())
+            screen.ready()
+
+# `/add-dir DIR`: work in DIR too, a relative DIR under the workspace.
+fn add_dir(screen: @&Screen, session: @&Session, dir: StrView)
+    var typed: String = string_from("/add-dir ")
+    typed.push_str(dir)
+    screen.you(typed.as_view())
+    let root: String = string_from(session.root())
+    match existing_dir(root.as_view(), dir)
+        Some(full) =>
+            session.add_dir(full.as_view())
+            var said: String = string_new()
+            format_into(@&said, "added {full.as_view()}")
+            screen.note(said.as_view())
+        None =>
+            var why: String = string_new()
+            format_into(@&why, "{dir}: no such directory")
+            screen.note(why.as_view())
+    screen.ready()
+
+# `/export [FILE]`: write the conversation as text to FILE, under the
+# workspace when relative; conversation.txt there by default.
+fn export(screen: @&Screen, session: @&Session, file: StrView)
+    var typed: String = string_from("/export")
+    if not file.is_empty()
+        format_into(@&typed, " {file}")
+    screen.you(typed.as_view())
+    let name: StrView = if file.is_empty() then EXPORT_FILE else file
+    let path: String = match path_resolve(session.root(), name)
+        Ok(p) => p
+        Err(e) =>
+            screen.note(e.message())
+            screen.ready()
+            return
+    let text: String = conversation_text(@session.turns)
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) =>
+            var said: String = string_new()
+            format_into(@&said, "wrote {path.as_view()}")
+            screen.note(said.as_view())
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "{path.as_view()}: {e.message()}")
+            screen.note(why.as_view())
+    screen.ready()
+
+# `/model`: the model in use, or switch to the one `name` names.
+fn switch_model(screen: @&Screen, session: @&Session, name: StrView)
+    var typed: String = string_from("/model")
+    if not name.is_empty()
+        format_into(@&typed, " {name}")
+    screen.you(typed.as_view())
+    if name.is_empty()
+        screen.note(session.model_name())
+    else
+        match model_id(name)
+            Ok(id) =>
+                session.set_model(id)
+                screen.set_model(id)
+                var said: String = string_new()
+                format_into(@&said, "model: {id}")
+                screen.note(said.as_view())
+            Err(why) =>
+                let msg: String = why.describe()
+                screen.note(msg.as_view())
+    screen.ready()
+
+# Forget the conversation, without a model call.
+fn clear_session(screen: @&Screen, session: @&Session)
+    screen.you("/clear")
+    session.clear()
+    screen.note("conversation cleared")
+    screen.ready()
+
+# Turn plan mode on, or off again: the model looks and plans, changes
+# nothing, and asks the user to approve its plan.
+fn toggle_plan(screen: @&Screen, session: @&Session)
+    screen.you("/plan")
+    let on: bool = not session.is_planning()
+    session.set_planning(on)
+    if on
+        screen.note("plan mode: Steven plans and changes nothing until you approve the plan")
+    else
+        screen.note("plan mode off")
+    screen.ready()
+
+# Replace the conversation with a summary of it.
+fn compact_session<T: Transport>(screen: @&Screen, session: @&Session, transport: @&T)
+    screen.you("/compact")
     screen.working()
-    match run_user_turn_traced(session, transport, text, screen)
-        Ok(answer) =>
-            if not answer.as_view().is_empty()
-                screen.steven(answer.as_view())
+    match compact(session, transport)
+        Ok(_) => screen.note("conversation compacted")
         Err(e) =>
             let msg: String = e.describe()
             screen.note(msg.as_view())
     screen.ready()
 
-fn read_line() -> Option<String>
-    var line: String = string_new()
-    var byte: [1]u8
-    let stdin: Fd = fd_stdin()
-    loop
-        match stdin.read(span_from_ptr<u8>(@byte[0], 1))
-            Ok(n) =>
-                if n == 0
-                    if line.is_empty()
-                        return None
-                    return Some(line)
-                let b: u8 = byte[0]
-                if b == '\n' or b == '\r'
-                    return Some(line)
-                line.push(b)
-            Err(_) =>
-                if line.is_empty()
-                    return None
-                return Some(line)
+# One turn: `text` as the user typed it, `prompt` what the model is sent
+# (a custom command's prompt, or the text).
+fn one_turn<T: Transport>(
+    screen: @&Screen, session: @&Session, transport: @&T, text: StrView, prompt: StrView
+)
+    screen.you(text)
+    screen.working()
+    match run_user_turn_traced(session, transport, prompt, screen)
+        Ok(answer) => screen.finish_reply(answer.as_view())
+        Err(e) =>
+            let msg: String = e.describe()
+            screen.note(msg.as_view())
+    save_transcript(screen, session)
+    refresh_status(screen, session)
+    screen.ready()
+
+# Save the conversation; a failure is shown, and the session goes on.
+fn save_transcript(screen: @&Screen, session: @Session)
+    match session.save_transcript()
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            screen.note(why.as_view())

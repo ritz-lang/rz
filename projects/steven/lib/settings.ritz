@@ -1,0 +1,148 @@
+# settings: the settings files Claude Code reads, as Steven finds them.
+#
+# The user's own is settings.json in the config directory; a workspace has
+# .claude/settings.json (shared with the repository) and
+# .claude/settings.local.json. A repository's file may run commands (its
+# hooks, status line and plugins) and widen what the session may do (its
+# allow rules, a looser sandbox), so those count only once the user
+# trusts the file; its deny and ask rules, and a tighter sandbox, hold
+# regardless.
+
+import ritzlib.fs { mkdir_all, path_dirname, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const USER_FILE: StrView = "settings.json"
+const GIVEN_TEXT: StrView = "--settings"
+const PROJECT_FILES: [2]StrView = [".claude/settings.json", ".claude/settings.local.json"]
+
+# A settings file that exists, or settings the command line gave as text.
+pub struct SettingsFile
+    path: String                # the file, or "--settings" for given text
+    project: bool               # the workspace's, not the user's own
+    text: String                # the given JSON text; empty for a file
+
+# The settings files there are, the user's first, then the project's,
+# then the `given` ones the command line named, which the user trusts. A
+# `given` that starts with `{` is the settings' JSON text, not a path.
+pub fn settings_files(config: StrView, workspace: StrView, given: @Vec<String>) -> Vec<SettingsFile>
+    var out: Vec<SettingsFile> = vec_new<SettingsFile>()
+    if not config.is_empty()
+        push_if_there(@&out, path_join(config, USER_FILE), false)
+    for rel in PROJECT_FILES
+        push_if_there(@&out, path_join(workspace, rel), true)
+    for i in 0..given.len()
+        let one: StrView = given[i].as_view()
+        if is_settings_text(one)
+            out.push(SettingsFile { path: string_from(GIVEN_TEXT), project: false, text: string_from(one) })
+        else
+            push_if_there(@&out, string_from(one), false)
+    out
+
+# The user's own settings file in the config directory.
+pub fn user_settings_path(config: StrView) -> String
+    path_join(config, USER_FILE)
+
+# The workspace's own, unshared settings file.
+pub fn local_settings_path(workspace: StrView) -> String
+    path_join(workspace, PROJECT_FILES[1])
+
+# Set `key` to `value` in the settings file `path`, made when missing,
+# leaving its other keys. A file that is not a JSON object is not touched.
+pub fn save_setting(path: StrView, key: StrView, value: Json) -> Result<(), String>
+    var doc: Json = settings_object(path)?
+    let _: bool = doc.set_field(key, value)
+    write_settings(path, @doc)
+
+# Set `name` to `value` in the object `key` of the settings file `path`
+# (enabledPlugins' plugin, say), made when missing.
+pub fn save_nested(path: StrView, key: StrView, name: StrView, value: Json) -> Result<(), String>
+    var doc: Json = settings_object(path)?
+    var inner: Json = match doc.get_field(key)
+        Some(found) => found.clone()
+        None => Json.Object(vec_new<JsonMember>())
+    if not inner.set_field(name, value)
+        return Err(format_why(path, "its value of this key is not an object"))
+    let _: bool = doc.set_field(key, inner)
+    write_settings(path, @doc)
+
+fn settings_object(path: StrView) -> Result<Json, String>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return Ok(Json.Object(vec_new<JsonMember>()))
+    match json_parse(text.as_view())
+        Ok(doc) =>
+            let is_object: bool = match @doc
+                Json.Object(_) => true
+                _ => false
+            if is_object then Ok(doc) else Err(format_why(path, "is not a JSON object"))
+        Err(_) => Err(format_why(path, "is not JSON"))
+
+fn write_settings(path: StrView, doc: @Json) -> Result<(), String>
+    match mkdir_all(path_dirname(path))
+        Ok(_) => pass
+        Err(e) => return Err(format_why(path, e.message()))
+    var text: String = doc.to_string()
+    text.push('\n')
+    match write_file(path, text.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(format_why(path, e.message()))
+
+fn format_why(path: StrView, why: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{path}: {why}")
+    out
+
+# True when --settings' `value` is JSON text rather than a path.
+pub fn is_settings_text(value: StrView) -> bool
+    value.trim().starts_with("{")
+
+fn push_if_there(out: @&Vec<SettingsFile>, path: String, project: bool)
+    match read_file(path.as_view())
+        Ok(_) => out.push(SettingsFile { path: path, project: project, text: string_new() })
+        Err(_) => pass
+
+impl SettingsFile
+    # Its JSON, or None when it is not JSON.
+    pub fn read(self: @SettingsFile) -> Option<Json>
+        if not self.text.is_empty()
+            return parsed(self.text.as_view())
+        match read_file(self.path.as_view())
+            Ok(t) => parsed(t.as_view())
+            Err(_) => None
+
+    # True when the user must trust it before all of `settings` counts: a
+    # workspace's file with hooks, allow rules, a status line, plugins or
+    # a looser sandbox.
+    pub fn needs_trust(self: @SettingsFile, settings: @Json) -> bool
+        if not self.project
+            return false
+        if settings.get_field("hooks").is_some() or settings.get_field("statusLine").is_some() or settings.get_field("enabledPlugins").is_some()
+            return true
+        if loosens_sandbox(settings)
+            return true
+        match settings.get_field("permissions")
+            Some(p) => p.get_field("allow").is_some()
+            None => false
+
+# True when `settings` turns the sandbox off or gives it the network.
+fn loosens_sandbox(settings: @Json) -> bool
+    let sandbox: @Json = match settings.get_field("sandbox")
+        Some(s) => s
+        None => return false
+    let off: bool = match sandbox.get_field("enabled")
+        Some(on) => not on.get_bool().unwrap_or(true)
+        None => false
+    let network: bool = match sandbox.get_field("network")
+        Some(on) => on.get_bool().unwrap_or(false)
+        None => false
+    off or network
+
+# `text` as JSON, or None when it is not JSON.
+fn parsed(text: StrView) -> Option<Json>
+    match json_parse(text)
+        Ok(j) => Some(j)
+        Err(_) => None

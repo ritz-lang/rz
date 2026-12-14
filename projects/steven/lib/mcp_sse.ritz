@@ -1,0 +1,244 @@
+# mcp_sse: an MCP server on the HTTP+SSE transport that Streamable HTTP
+# replaced, which Claude Code still speaks.
+#
+# The client GETs an event stream from the server's URL and keeps it open.
+# The stream's first event, "endpoint", names the URL each message is then
+# POSTed to; every reply comes back on the stream as a "message" event.
+#
+# The open stream's type is the platform's (TCP on Linux, netd on Harland),
+# so it lives in a child: the binary run as a listener (--mcp-sse-listen)
+# reads the URL and headers as one JSON line on its stdin, so no header is
+# ever in an argv, and writes each event to stdout as `<name> <data>`. To
+# the client the listener is a stdio server it reads lines from; its POSTs
+# go through the binary's HttpLink as Streamable HTTP's do.
+
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+import ritzlib.url { Url }
+
+import dns.lookup { LookupError }
+import grab.dial { Endpoint }
+import grab.fetch { ResolvedAddr, resolve_host }
+import grab.protocol { host_header, request_target }
+import http.client { Client, client_new }
+import http.message { Method, Request, Response }
+import http.stream { Stream, StreamError }
+import http.tls { TlsConn, Trust, secure_conn }
+
+import lib.encode { push_json_string }
+import lib.events { Event, EventReader, event_reader }
+import lib.mcp_http { HttpLink, HttpReply }
+import lib.mcp_stdio { StdioServer, spawn_stdio }
+import lib.mcp_wire { Field, Heard, McpError, hear, notify_text, request_text }
+
+# The flag that runs the binary as a listener.
+pub const SSE_LISTEN_FLAG: StrView = "--mcp-sse-listen"
+const ENDPOINT_EVENT: StrView = "endpoint"
+const MESSAGE_EVENT: StrView = "message"
+const FIRST_ERROR_STATUS: u16 = 400
+
+# ---------------------------------------------------------------------------
+# The client
+# ---------------------------------------------------------------------------
+
+pub struct SseServer
+    listener: StdioServer
+    endpoint: String            # where messages are POSTed
+    headers: Vec<Field>
+    next_id: i64
+    link: HttpLink
+
+# Start a listener on `url` (it runs in `dir`) and wait up to `wait_ms` for
+# the endpoint the server names.
+pub fn sse_server(
+    url: StrView, headers: @Vec<Field>, link: HttpLink, dir: StrView, wait_ms: i64
+) -> Result<SseServer, McpError>
+    let base: Url = match Url.parse(url)
+        Ok(u) => u
+        Err(why) => return Err(McpError.Http(why.describe()))
+    var flag: Vec<String> = vec_new<String>()
+    flag.push(string_from(SSE_LISTEN_FLAG))
+    let no_env: Vec<String> = vec_new<String>()
+    var listener: StdioServer = spawn_stdio(link.listener, @flag, @no_env, dir)?
+    let config: String = listen_config(url, headers)
+    listener.send_line(config.as_view())?
+    let deadline: i64 = now_millis() + wait_ms
+    var endpoint: String = string_new()
+    while endpoint.is_empty()
+        let line: String = listener.read_line(deadline)?
+        match event_of(line.as_view(), ENDPOINT_EVENT)
+            Some(target) =>
+                match base.join(target)
+                    Ok(joined) => endpoint = joined.to_string()
+                    Err(_) => return Err(McpError.Garbled)
+            None => pass
+    var own: Vec<Field> = vec_new<Field>()
+    for i in 0..headers.len()
+        own.push(Field { name: string_from(headers[i].name.as_view()), value: string_from(headers[i].value.as_view()) })
+    Ok(SseServer { listener: listener, endpoint: endpoint, headers: own, next_id: 0, link: link })
+
+impl SseServer
+    # POST `method` with `params` (JSON text) and wait up to `wait_ms` for
+    # its reply on the stream: the whole reply.
+    pub fn request(
+        self: @&SseServer, method: StrView, params: StrView, wait_ms: i64
+    ) -> Result<Json, McpError>
+        self.next_id += 1
+        let id: i64 = self.next_id
+        let body: String = request_text(id, method, params)
+        self.post(body.as_view(), wait_ms)?
+        let deadline: i64 = now_millis() + wait_ms
+        loop
+            let line: String = self.listener.read_line(deadline)?
+            let data: StrView = match event_of(line.as_view(), MESSAGE_EVENT)
+                Some(d) => d
+                None => continue
+            match hear(data, id)
+                Heard.Reply(message) => return Ok(message)
+                Heard.Failed(why) => return Err(why)
+                Heard.Asked(refusal) => self.post(refusal.as_view(), wait_ms)?
+                Heard.Other => pass
+
+    # POST a notification, which has no reply.
+    pub fn notify(self: @&SseServer, method: StrView, wait_ms: i64) -> Result<(), McpError>
+        let body: String = notify_text(method)
+        self.post(body.as_view(), wait_ms)
+
+    fn post(self: @&SseServer, body: StrView, wait_ms: i64) -> Result<(), McpError>
+        let _: HttpReply = self.link.send(self.endpoint.as_view(), @self.headers, "", body, wait_ms)?
+        Ok(())
+
+# The data of `line`, a listener's `<name> <data>`, when it is a `name` event.
+fn event_of(line: StrView, name: StrView) -> Option<StrView>
+    if line.len() <= name.len() or not line.starts_with(name)
+        return None
+    let rest: StrView = line.skip(name.len())
+    if not rest.starts_with(" ")
+        return None
+    Some(rest.skip(1))
+
+# What a listener reads on its stdin: {"url":..., "headers":{name: value}}.
+fn listen_config(url: StrView, headers: @Vec<Field>) -> String
+    var out: String = string_from("{\"url\":")
+    push_json_string(@&out, url)
+    out.push_str(",\"headers\":{")
+    for i in 0..headers.len()
+        if i > 0
+            out.push(',')
+        push_json_string(@&out, headers[i].name.as_view())
+        out.push(':')
+        push_json_string(@&out, headers[i].value.as_view())
+    out.push_str("}}")
+    out
+
+# ---------------------------------------------------------------------------
+# The listener
+# ---------------------------------------------------------------------------
+
+# Run as a listener: read the config line from `input`, open the event
+# stream, and write each event to `output` until the stream ends. It
+# returns only with why it ended.
+pub fn listen<S: Stream>(
+    input: @&Fd,
+    output: @&Fd,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>
+) -> McpError
+    let config: String = match read_config(input)
+        Ok(c) => c
+        Err(why) => return why
+    let parsed: Json = match json_parse(config.as_view())
+        Ok(j) => j
+        Err(_) => return McpError.Garbled
+    let url: Url = match Url.parse(parsed.string_field("url").unwrap_or(""))
+        Ok(u) => u
+        Err(why) => return McpError.Http(why.describe())
+    var headers: Vec<Field> = vec_new<Field>()
+    match parsed.get_field("headers")
+        Some(fields) =>
+            for f in fields.members()
+                headers.push(Field { name: string_from(f.key.as_view()), value: string_from(f.value.get_string().unwrap_or("")) })
+        None => pass
+    let target: ResolvedAddr = match resolve_host(@url, lookup)
+        Ok(t) => t
+        Err(why) => return McpError.Http(why.describe())
+    let at: Endpoint = Endpoint { addrs: span_from_vec<SocketAddr>(@target.addrs), max_time_ms: None }
+    let stream: S = match dial(@at)
+        Ok(s) => s
+        Err(why) => return McpError.Http(why.describe())
+    if not target.tls
+        return listen_over<S>(client_new(stream), @url, @headers, output)
+    let conn: TlsConn<S> = match secure_conn(stream, target.host.as_view(), Trust.System)
+        Ok(c) => c
+        Err(_) => return McpError.Http(string_from("tls: the handshake or the certificate failed"))
+    listen_over<TlsConn<S>>(client_new(conn), @url, @headers, output)
+
+# GET the event stream over `client` and relay it to `output`.
+pub fn listen_over<C: Stream>(
+    client: Client<C>, url: @Url, headers: @Vec<Field>, output: @&Fd
+) -> McpError
+    var conn: Client<C> = client
+    let path: String = request_target(url)
+    let host: String = host_header(url)
+    var request: Request = Request.new(Method.Get, path.as_view())
+    request.add_header("Host", host.as_view())
+    request.add_header("Accept", "text/event-stream")
+    request.add_header("Cache-Control", "no-cache")
+    request.add_header("User-Agent", "steven")
+    for i in 0..headers.len()
+        request.add_header(headers[i].name.as_view(), headers[i].value.as_view())
+    match conn.send(@request)
+        Ok(_) => pass
+        Err(why) => return McpError.Http(why.describe())
+    let head: Response = match conn.receive()
+        Ok(r) => r
+        Err(why) => return McpError.Http(why.describe())
+    if head.status() >= FIRST_ERROR_STATUS
+        return McpError.Status(head.status() as i64)
+    var reader: EventReader = event_reader()
+    loop
+        var chunk: Vec<u8> = vec_new<u8>()
+        let n: i64 = match conn.read_body(@&chunk)
+            Ok(got) => got
+            Err(why) => return McpError.Http(why.describe())
+        if n == 0
+            return McpError.Closed
+        let text: String = string_from_bytes(span_from_vec<u8>(@chunk))
+        let events: Vec<Event> = reader.feed(text.as_view())
+        for i in 0..events.len()
+            match relay(output, @events[i])
+                Ok(_) => pass
+                Err(why) => return why
+
+# One event as one line: its name, a space, its data with every newline a
+# space (JSON reads the same either way).
+fn relay(output: @&Fd, event: @Event) -> Result<(), McpError>
+    var line: String = string_from(event.name.as_view())
+    line.push(' ')
+    for b in event.data.as_view()
+        line.push(if b == '\n' then ' ' else b)
+    line.push('\n')
+    match output.write_all(line.as_view().as_bytes())
+        Ok(_) => Ok(())
+        Err(e) => Err(McpError.Io(e))
+
+# The first line on `input`.
+fn read_config(input: @&Fd) -> Result<String, McpError>
+    var got: String = string_new()
+    loop
+        var buf: [1]u8
+        let one: [u8] = @buf
+        match input.read(one)
+            Ok(n) =>
+                if n == 0 or buf[0] == '\n'
+                    return Ok(got)
+                got.push(buf[0])
+            Err(e) => return Err(McpError.Io(e))

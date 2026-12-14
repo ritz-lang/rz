@@ -1,0 +1,70 @@
+# plan: plan mode, as Claude Code has it. While the session plans, the
+# model looks but changes nothing: the tools that write files, run
+# commands or reach an MCP server are held back, and the system prompt
+# says so. ExitPlanMode puts the model's plan to the user; a yes ends plan
+# mode, and anything else goes back to the model as the user said it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.ask { Choice, Question }
+import lib.tool_core { ToolOutcome, need, tool_ok }
+import lib.trace { TurnTrace }
+
+# What the system prompt gains while the session plans.
+pub const PLAN_NOTE: StrView = "\n\n# Plan mode\n\nPlan mode is on: the user wants a plan before any change. Read, search and ask all you need, but do not write a file, run a command or change anything: those tools are held back. When the plan is ready, call ExitPlanMode with it, in markdown, concise and specific about each change; the user approves it or says what to change."
+
+const APPROVED: StrView = "User has approved your plan. You can now start coding. Start with updating your todo list if applicable"
+const KEEP_PLANNING: StrView = "The user doesn't want to proceed with this plan. Ask what they want changed, or revise the plan and call ExitPlanMode again."
+const HELD: StrView = "Plan mode is on: nothing may change until the user approves a plan. Finish the plan and call ExitPlanMode with it."
+const NOT_PLANNING: StrView = "Plan mode is not on: go ahead with the work."
+const NO_ONE: StrView = "No one could approve the plan. Stop and wait for the user."
+const YES: StrView = "Yes"
+
+# True for a tool plan mode holds back: anything that can change a file,
+# a process or the world outside.
+pub fn held_in_plan(name: StrView) -> bool
+    match name
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "KillShell" => true
+        _ => name.starts_with("mcp__")
+
+# The result of a call plan mode held back.
+pub fn plan_held() -> ToolOutcome
+    ToolOutcome { text: string_from(HELD), is_error: true, attachment: None }
+
+# What ExitPlanMode came to: its result, and whether plan mode ends.
+pub struct PlanExit
+    outcome: ToolOutcome
+    approved: bool
+
+# Put the plan in `input` to the user through `trace`. `planning` is
+# whether the session is in plan mode at all.
+pub fn exit_plan<R: TurnTrace>(planning: bool, input: @Json, trace: @&R) -> PlanExit
+    if not planning
+        return PlanExit { outcome: tool_ok(string_from(NOT_PLANNING)), approved: false }
+    let plan: StrView = match need(input, "plan")
+        Ok(p) => p
+        Err(e) => return PlanExit { outcome: e.outcome(""), approved: false }
+    let question: Question = plan_question(plan)
+    match trace.ask(@question)
+        Some(reply) =>
+            if reply.as_view().eq(YES)
+                return PlanExit { outcome: tool_ok(string_from(APPROVED)), approved: true }
+            if reply.as_view().eq("No")
+                return PlanExit { outcome: refused(string_from(KEEP_PLANNING)), approved: false }
+            var said: String = string_from("The user doesn't want to proceed with this plan yet. They said: ")
+            said.push_str(reply.as_view())
+            PlanExit { outcome: refused(said), approved: false }
+        None => PlanExit { outcome: refused(string_from(NO_ONE)), approved: false }
+
+fn refused(text: String) -> ToolOutcome
+    ToolOutcome { text: text, is_error: true, attachment: None }
+
+# The plan as a question: yes, no, or the user's own words.
+fn plan_question(plan: StrView) -> Question
+    var choices: Vec<Choice> = vec_new<Choice>()
+    choices.push(Choice { label: string_from(YES), description: string_from("approve it, and start making the changes") })
+    choices.push(Choice { label: string_from("No"), description: string_from("keep planning") })
+    Question { text: string_from(plan), header: string_from("Plan"), choices: choices, multi: false }

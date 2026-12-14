@@ -1,0 +1,148 @@
+# Background shells: Bash with run_in_background, BashOutput and KillShell.
+import ritzlib.fs { path_exists, remove_dir_all }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import lib.tool_core { ToolOutcome }
+import lib.tools { Registry }
+
+import test.support.workspace { file_text, registry_at, run, scratch }
+
+# How long a test waits for a background shell to finish.
+const SETTLE_TRIES: i64 = 200
+const SETTLE_SLICE_MS: i64 = 20
+
+# Start `command` in the background; the id Bash gave it.
+[[test_helper]]
+fn start(tools: @&Registry, command: StrView) -> String
+    var input: String = string_new()
+    format_into(@&input, "\{\"command\":\"{command}\",\"run_in_background\":true\}")
+    let got: ToolOutcome = run(tools, "Bash", input.as_view())
+    assert not got.is_error, "a background command starts"
+    let text: StrView = got.text.as_view()
+    let prefix: StrView = "Command running in background with ID: "
+    assert text.starts_with(prefix), "and says its id"
+    let id: StrView = text.skip(prefix.len)
+    var out: String = string_new()
+    out.push_str(id)
+    out
+
+fn output(tools: @&Registry, id: StrView, filter: StrView) -> ToolOutcome
+    var input: String = string_new()
+    if filter.is_empty()
+        format_into(@&input, "\{\"bash_id\":\"{id}\"\}")
+    else
+        format_into(@&input, "\{\"bash_id\":\"{id}\",\"filter\":\"{filter}\"\}")
+    run(tools, "BashOutput", input.as_view())
+
+# Every BashOutput until the shell has ended, joined.
+[[test_helper]]
+fn until_done(tools: @&Registry, id: StrView, filter: StrView) -> String
+    var all: String = string_new()
+    for _ in 0..SETTLE_TRIES
+        let got: ToolOutcome = output(tools, id, filter)
+        assert not got.is_error, "BashOutput reads a shell"
+        all.push_str(got.text.as_view())
+        if not got.text.as_view().contains("<status>running</status>")
+            return all
+        sleep_ms(SETTLE_SLICE_MS)
+    assert false, "the shell ends"
+    all
+
+# How many times `needle` occurs in `text`.
+fn count(text: StrView, needle: StrView) -> i64
+    var n: i64 = 0
+    var rest: StrView = text
+    loop
+        let at: i64 = rest.find(needle)
+        if at >= rest.len
+            return n
+        n += 1
+        rest = rest.skip(at + needle.len)
+
+[[test]]
+fn test_background_output_is_handed_over_once() -> i32
+    let ws: String = scratch("bg-once")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let id: String = start(@&tools, "echo first; sleep 0.2; echo second")
+    assert id.as_view().eq("bash_1"), "the first shell"
+    let all: String = until_done(@&tools, id.as_view(), "")
+    let seen: StrView = all.as_view()
+    assert count(seen, "first") == 1, "each line once, however many looks"
+    assert count(seen, "second") == 1, "the later line too"
+    assert seen.contains("<status>completed</status>\n<exit_code>0</exit_code>"), "how it ended"
+    let after: ToolOutcome = output(@&tools, id.as_view(), "")
+    assert not after.text.as_view().contains("<stdout>"), "nothing new after the end"
+    0
+
+[[test]]
+fn test_background_failure_says_its_exit_code() -> i32
+    let ws: String = scratch("bg-fail")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let id: String = start(@&tools, "echo oops >&2; exit 3")
+    let all: String = until_done(@&tools, id.as_view(), "")
+    assert all.as_view().contains("<status>failed</status>\n<exit_code>3</exit_code>"), "failed, 3"
+    assert all.as_view().contains("<stderr>\noops\n</stderr>"), "with its stderr"
+    0
+
+[[test]]
+fn test_background_filter_keeps_matching_lines() -> i32
+    let ws: String = scratch("bg-filter")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let id: String = start(@&tools, "printf 'apple\\\\nberry\\\\napricot\\\\n'")
+    let all: String = until_done(@&tools, id.as_view(), "^ap")
+    assert all.as_view().contains("<stdout>\napple\napricot\n</stdout>"), "only the matches"
+    0
+
+[[test]]
+fn test_kill_shell_stops_a_running_shell() -> i32
+    let ws: String = scratch("bg-kill")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let id: String = start(@&tools, "sleep 30")
+    let killed: ToolOutcome = run(@&tools, "KillShell", "{\"shell_id\":\"bash_1\"}")
+    assert not killed.is_error, "a running shell is killed"
+    assert killed.text.as_view().eq("Successfully killed shell: bash_1 (sleep 30)"), "and says so"
+    let after: ToolOutcome = output(@&tools, id.as_view(), "")
+    assert after.text.as_view().starts_with("<status>killed</status>"), "BashOutput sees it"
+    let again: ToolOutcome = run(@&tools, "KillShell", "{\"shell_id\":\"bash_1\"}")
+    assert again.is_error, "a second kill is refused"
+    assert again.text.as_view().eq("Shell bash_1 is not running"), "and why"
+    0
+
+[[test]]
+fn test_shell_ids_that_name_nothing_are_refused() -> i32
+    let ws: String = scratch("bg-none")
+    defer remove_dir_all(ws.as_view())
+    var tools: Registry = registry_at(ws.as_view())
+    let got: ToolOutcome = output(@&tools, "bash_9", "")
+    assert got.is_error, "no such shell"
+    assert got.text.as_view().eq("No shell found with ID: bash_9"), "named"
+    let missing: ToolOutcome = run(@&tools, "BashOutput", "{}")
+    assert missing.text.as_view().eq("missing input: bash_id"), "the id is required"
+    0
+
+# Start a shell that records its pid and sleeps, then drop the registry.
+fn start_and_forget(dir: StrView)
+    var tools: Registry = registry_at(dir)
+    let _: String = start(@&tools, "echo $$ > pid; exec sleep 30")
+    for _ in 0..SETTLE_TRIES
+        if file_text(dir, "pid").as_view().ends_with("\n")
+            return
+        sleep_ms(SETTLE_SLICE_MS)
+
+[[test]]
+fn test_a_running_shell_ends_with_its_session() -> i32
+    let ws: String = scratch("bg-drop")
+    defer remove_dir_all(ws.as_view())
+    start_and_forget(ws.as_view())
+    let pid: String = file_text(ws.as_view(), "pid")
+    assert not pid.as_view().is_empty(), "the shell ran"
+    var proc: String = string_new()
+    format_into(@&proc, "/proc/{pid.as_view().trim()}")
+    assert not path_exists(proc.as_view()), "and is gone with its registry"
+    0

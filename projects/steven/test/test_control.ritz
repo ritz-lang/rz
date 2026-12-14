@@ -1,0 +1,132 @@
+# The SDK's control messages: parsing what the caller sends, the requests
+# and responses Steven writes, and what a control request does to a session.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.control { Control, ControlRequest, InputLines, StreamInput, control_error, control_new, next_input, permission_answer, permission_request, stream_input }
+import lib.headless { controlled }
+import lib.launch { Mode, mode_named }
+import lib.session { Session, session_new }
+import lib.ask { Question }
+import lib.trace { allowed_by, permission_question }
+import lib.turn_tools { behavior_of }
+
+# Lines from a list.
+struct Lines
+    lines: Vec<StrView>
+    at: i64
+
+impl InputLines for Lines
+    fn next_line(self: @&Lines) -> Option<String>
+        if self.at >= self.lines.len()
+            return None
+        self.at += 1
+        Some(string_from(self.lines[self.at - 1]))
+
+[[test_helper]]
+fn request_of(line: StrView) -> ControlRequest
+    match stream_input(line)
+        StreamInput.Control(request) => request
+        _ =>
+            assert false, "a control request"
+            ControlRequest { id: string_from(""), subtype: string_from(""), value: string_from("") }
+
+[[test]]
+fn test_control_requests_and_responses_are_read_and_written() -> i32
+    let model: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"r2\",\"request\":{\"subtype\":\"set_model\",\"model\":\"opus\"}}")
+    assert model.value.as_view().eq("opus"), "set_model's model"
+    let mode: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"r3\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}}")
+    assert mode.value.as_view().eq("plan"), "set_permission_mode's mode"
+    match stream_input("{\"type\":\"control_response\",\"response\":{}}")
+        StreamInput.Reply(_) => pass
+        _ =>
+            assert false, "a control response"
+    assert control_error("r9", "no").as_view().eq("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"r9\",\"error\":\"no\"}}"), "an error response"
+    assert permission_request("p1", "Bash", "{\"command\":\"ls\"}").as_view().eq("{\"type\":\"control_request\",\"request_id\":\"p1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"ls\"}}}"), "a can_use_tool request"
+    0
+
+[[test_helper]]
+fn answer_to(text: StrView, id: StrView) -> Option<bool>
+    match json_parse(text)
+        Ok(reply) => permission_answer(@reply, id)
+        Err(_) =>
+            assert false, "the reply parses"
+            None
+
+[[test]]
+fn test_permission_answer_reads_allow_deny_and_errors() -> i32
+    let allow: StrView = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"p1\",\"response\":{\"behavior\":\"allow\"}}}"
+    assert answer_to(allow, "p1").unwrap_or(false), "allow"
+    assert answer_to(allow, "p2").is_none(), "an answer to another request"
+    let deny: StrView = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"p1\",\"response\":{\"behavior\":\"deny\",\"message\":\"no\"}}}"
+    assert not answer_to(deny, "p1").unwrap_or(true), "deny"
+    let failed: StrView = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"p1\",\"error\":\"x\"}}"
+    assert not answer_to(failed, "p1").unwrap_or(true), "an error is a refusal"
+    0
+
+[[test]]
+fn test_a_channel_without_stdin_input_asks_no_one_and_is_never_interrupted() -> i32
+    var quiet: Control = control_new(false, true)
+    assert quiet.permit("Bash", "{}").is_none(), "no caller to ask"
+    assert not quiet.interrupted(), "no interrupt"
+    quiet.begin_turn()
+    var lines: Lines = Lines { lines: vec_new<StrView>(), at: 0 }
+    lines.lines.push("first")
+    quiet.pending.push(string_from("held"))
+    assert next_input(@&quiet, @&lines).unwrap_or(string_from("")).as_view().eq("held"), "a held line first"
+    assert next_input(@&quiet, @&lines).unwrap_or(string_from("")).as_view().eq("first"), "then the input's"
+    assert next_input(@&quiet, @&lines).is_none(), "then the end"
+    0
+
+[[test]]
+fn test_an_answer_read_already_answers_a_permission_request() -> i32
+    var control: Control = control_new(true, true)
+    control.pending.push(string_from("{\"type\":\"user\",\"message\":{\"content\":\"later\"}}"))
+    control.pending.push(string_from("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"steven-permission-1\",\"response\":{\"behavior\":\"allow\"}}}"))
+    assert control.permit("Bash", "{}").unwrap_or(false), "the answer waiting is used"
+    assert control.pending.len() == 1, "and taken out, the other line kept"
+    0
+
+[[test]]
+fn test_controlled_sets_the_model_and_the_mode() -> i32
+    var session: Session = session_new("claude-haiku-5-5", 64, 8)
+    let model: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"a\",\"request\":{\"subtype\":\"set_model\",\"model\":\"sonnet\"}}")
+    assert controlled(@&session, @model).as_view().contains("\"subtype\":\"success\""), "answered"
+    assert session.model_name().eq("claude-sonnet-5-5"), "the model changes"
+    let bad: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"b\",\"request\":{\"subtype\":\"set_model\",\"model\":\"gpt\"}}")
+    assert controlled(@&session, @bad).as_view().contains("\"subtype\":\"error\""), "a model that is not one"
+    let plan: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"c\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}}")
+    let _: String = controlled(@&session, @plan)
+    assert session.is_planning(), "plan mode"
+    let bypass: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"d\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"bypassPermissions\"}}")
+    let _: String = controlled(@&session, @bypass)
+    assert not session.is_planning() and session.rules.bypass, "bypass, plan mode off"
+    match mode_named("default")
+        Some(m) => m.apply(@&session)
+        None =>
+            assert false, "default is a mode"
+    assert not session.rules.bypass, "back to asking"
+    session.rules.set_bypass(true)
+    assert session.rules.bypass, "set_bypass turns it on"
+    let other: ControlRequest = request_of("{\"type\":\"control_request\",\"request_id\":\"e\",\"request\":{\"subtype\":\"initialize\"}}")
+    assert controlled(@&session, @other).as_view().contains("\"subtype\":\"success\""), "anything else succeeds"
+    0
+
+[[test]]
+fn test_permission_prompts_read_their_answers() -> i32
+    assert behavior_of("{\"behavior\":\"allow\",\"updatedInput\":{}}").unwrap_or(false), "a tool's allow"
+    assert not behavior_of("{\"behavior\":\"deny\",\"message\":\"no\"}").unwrap_or(true), "a tool's deny"
+    assert behavior_of("maybe").is_none(), "not JSON"
+    match json_parse("{\"command\":\"ls\"}")
+        Ok(input) =>
+            let question: Question = permission_question("Bash", @input)
+            assert question.text.as_view().eq("Allow Bash: ls?"), "the question names the call"
+        Err(_) =>
+            assert false, "the input parses"
+    assert allowed_by(Some(string_from("Yes"))).unwrap_or(false), "yes"
+    assert not allowed_by(Some(string_from("No"))).unwrap_or(true), "no"
+    assert allowed_by(None).is_none(), "no one answered"
+    0

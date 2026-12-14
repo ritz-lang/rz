@@ -1,0 +1,405 @@
+# plugins: Claude Code plugins. A plugin is a directory whose
+# .claude-plugin/plugin.json names it; it may hold commands/ (run as
+# /PLUGIN:NAME, or /NAME when nothing else has that name), agents/,
+# skills/, hooks/hooks.json and .mcp.json. `${CLAUDE_PLUGIN_ROOT}` in its
+# hooks and servers is its directory.
+#
+# Installed plugins live in the config directory's plugins/, and run only
+# when the user's settings turn them on (enabledPlugins), or when
+# --plugin-dir names one. A marketplace is a directory, or a git
+# repository, whose .claude-plugin/marketplace.json lists plugins by name
+# and source; one added is kept in plugins/marketplaces/.
+
+import ritzlib.fs.copy { copy_dir_all }
+import ritzlib.fs { is_dir, list_dir, path_join, read_file, remove_dir_all, rename }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
+
+import lib.commands { expand_command_in }
+import lib.encode { push_json_string }
+import lib.mcp_wire { Origin, ServerSpec, servers_in }
+import lib.process { Finished, run_to_end }
+import lib.sandbox { find_program }
+import lib.session { Session }
+import lib.startup { Console, start_specs }
+
+const PLUGINS_DIR: StrView = "plugins"
+const MARKETPLACES_DIR: StrView = "marketplaces"
+const MANIFEST: StrView = ".claude-plugin/plugin.json"
+const MARKETPLACE: StrView = ".claude-plugin/marketplace.json"
+const ROOT_VAR: StrView = "${CLAUDE_PLUGIN_ROOT}"
+const CLONE_MS: i64 = 120000
+
+# git may reach the network only over https and ssh: no ext::, file:// or
+# other transport a marketplace could name.
+const GIT_PROTOCOLS: [6]StrView = ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always"]
+
+# A plugin: its name and where it is.
+pub struct Plugin
+    name: String
+    description: String
+    dir: String
+
+# The plugin in `dir`, or None when its manifest is missing, not JSON, or
+# names no plugin.
+pub fn plugin_at(dir: StrView) -> Option<Plugin>
+    let path: String = path_join(dir, MANIFEST)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => return None
+    let manifest: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) => return None
+    let name: StrView = manifest.string_field("name").unwrap_or("")
+    if name.is_empty() or not safe_name(name)
+        return None
+    Some(Plugin {
+        name: string_from(name),
+        description: string_from(manifest.string_field("description").unwrap_or("")),
+        dir: string_from(dir),
+    })
+
+# Where the config directory keeps installed plugins.
+pub fn plugins_dir(config: StrView) -> String
+    path_join(config, PLUGINS_DIR)
+
+# The plugins installed under `config`, in the order the directory lists them.
+pub fn installed_plugins(config: StrView) -> Vec<Plugin>
+    var out: Vec<Plugin> = vec_new<Plugin>()
+    let home: String = plugins_dir(config)
+    let names: Vec<String> = match list_dir(home.as_view())
+        Ok(n) => n
+        Err(_) => return out
+    for i in 0..names.len()
+        let dir: String = path_join(home.as_view(), names[i].as_view())
+        match plugin_at(dir.as_view())
+            Some(p) => out.push(p)
+            None => pass
+    out
+
+# A plugin or marketplace name: letters, digits, '-', '_' and '.', not
+# starting with '.', so it never names a path outside its folder.
+pub fn safe_name(name: StrView) -> bool
+    if name.is_empty() or name.get(0) == '.'
+        return false
+    for b in name
+        let ok: bool = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == '.'
+        if not ok
+            return false
+    true
+
+# Load the plugin's skills, agents, hooks and MCP servers into
+# `session`; its commands are found when they are typed. Tells
+# `console` what it loaded.
+pub fn load_plugin<C: Console>(console: @&C, session: @&Session, plugin: @Plugin)
+    let dir: StrView = plugin.dir.as_view()
+    let skills_dir: String = path_join(dir, "skills")
+    let agents_dir: String = path_join(dir, "agents")
+    let skills: i64 = session.load_skills(skills_dir.as_view())
+    let agents: i64 = session.load_agents(agents_dir.as_view())
+    let hooks_file: String = path_join(dir, "hooks/hooks.json")
+    match filled(plugin, hooks_file.as_view())
+        Some(text) =>
+            match json_parse(text.as_view())
+                Ok(hooks) => session.hooks.read(@hooks)
+                Err(_) => tell_plugin(console, plugin, "hooks/hooks.json is not JSON")
+        None => pass
+    let mcp_file: String = path_join(dir, ".mcp.json")
+    match filled(plugin, mcp_file.as_view())
+        Some(text) =>
+            match servers_in(text.as_view(), Origin.User)
+                Ok(specs) => start_specs(console, session, @specs, mcp_file.as_view())
+                Err(e) =>
+                    let why: String = e.describe()
+                    tell_plugin(console, plugin, why.as_view())
+        None => pass
+    var said: String = string_new()
+    format_into(@&said, "{skills} skills, {agents} agents")
+    tell_plugin(console, plugin, said.as_view())
+    session.plugins.push(Plugin {
+        name: string_from(plugin.name.as_view()),
+        description: string_from(plugin.description.as_view()),
+        dir: string_from(dir),
+    })
+
+# The text of the plugin's file `path`, its root variable filled in.
+fn filled(plugin: @Plugin, path: StrView) -> Option<String>
+    match read_file(path)
+        Ok(text) =>
+            var quoted: String = string_new()
+            push_json_string(@&quoted, plugin.dir.as_view())
+            let inner: StrView = quoted.as_view().slice(1, quoted.len() - 1)
+            Some(text.replace_all(ROOT_VAR, inner))
+        Err(_) => None
+
+fn tell_plugin<C: Console>(console: @&C, plugin: @Plugin, text: StrView)
+    var line: String = string_new()
+    format_into(@&line, "plugin {plugin.name.as_view()}: {text}")
+    console.tell(line.as_view())
+
+# Load the plugins `config` has installed that `session`'s settings
+# enable, then each directory in `dirs` (--plugin-dir) as a plugin.
+pub fn load_plugins<C: Console>(console: @&C, session: @&Session, config: StrView, dirs: @Vec<String>)
+    let found: Vec<Plugin> = installed_plugins(config)
+    for i in 0..found.len()
+        if session.prefs.enables(found[i].name.as_view())
+            load_plugin(console, session, @found[i])
+    for i in 0..dirs.len()
+        match plugin_at(dirs[i].as_view())
+            Some(p) => load_plugin(console, session, @p)
+            None =>
+                var why: String = string_new()
+                format_into(@&why, "{dirs[i].as_view()}: not a plugin (no {MANIFEST})")
+                console.tell(why.as_view())
+
+# The prompt `line` runs when it is a loaded plugin's command: /PLUGIN:NAME,
+# or /NAME of the first plugin that has it. None otherwise.
+pub fn plugin_command(plugins: @Vec<Plugin>, line: StrView) -> Option<String>
+    let text: StrView = line.trim()
+    if not text.starts_with("/")
+        return None
+    let space: i64 = text.find_byte(' ')
+    let word: StrView = text.slice(1, space)
+    let colon: i64 = word.find_byte(':')
+    for i in 0..plugins.len()
+        let plugin: @Plugin = @plugins[i]
+        let folder: String = path_join(plugin.dir.as_view(), "commands")
+        if colon < word.len()
+            if not word.take(colon).eq(plugin.name.as_view())
+                continue
+            var rest: String = string_from("/")
+            rest.push_str(text.skip(colon + 2))
+            return expand_command_in(folder.as_view(), rest.as_view())
+        match expand_command_in(folder.as_view(), text)
+            Some(prompt) => return Some(prompt)
+            None => pass
+    None
+
+# Install a plugin from `source`: a directory, a git URL, or
+# NAME@MARKETPLACE of a marketplace added before. The installed plugin.
+pub fn install_plugin(config: StrView, source: StrView) -> Result<Plugin, String>
+    let home: String = plugins_dir(config)
+    let at: i64 = source.find_byte('@')
+    if at < source.len() and not is_git_url(source) and not is_dir(source)
+        let resolved: String = marketplace_source(config, source.take(at), source.skip(at + 1))?
+        return install_from(home.as_view(), resolved.as_view())
+    install_from(home.as_view(), source)
+
+# Install the plugin at `source`, a directory or a git URL, into `home`.
+fn install_from(home: StrView, source: StrView) -> Result<Plugin, String>
+    let staged: String = stage(home, source)?
+    let plugin: Plugin = match plugin_at(staged.as_view())
+        Some(p) => p
+        None =>
+            let _: bool = remove_dir_all(staged.as_view()).is_ok()
+            return Err(why_text(source, "has no .claude-plugin/plugin.json naming a plugin"))
+    if plugin.name.as_view().eq(MARKETPLACES_DIR)
+        let _: bool = remove_dir_all(staged.as_view()).is_ok()
+        return Err(why_text(source, "names its plugin marketplaces, which Steven keeps for itself"))
+    let target: String = path_join(home, plugin.name.as_view())
+    put_in_place(staged.as_view(), target.as_view())?
+    match plugin_at(target.as_view())
+        Some(p) => Ok(p)
+        None => Err(why_text(target.as_view(), "did not install"))
+
+# Remove the installed plugin `name`.
+pub fn uninstall_plugin(config: StrView, name: StrView) -> Result<(), String>
+    if not safe_name(name) or name.eq(MARKETPLACES_DIR)
+        return Err(why_text(name, "is not a plugin name"))
+    let home: String = plugins_dir(config)
+    let dir: String = path_join(home.as_view(), name)
+    if not is_dir(dir.as_view())
+        return Err(why_text(name, "is not installed"))
+    match remove_dir_all(dir.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(why_text(dir.as_view(), e.message()))
+
+# Add the marketplace at `source`, a directory or a git URL. Its name.
+pub fn add_marketplace(config: StrView, source: StrView) -> Result<String, String>
+    let home: String = plugins_dir(config)
+    let shelf: String = path_join(home.as_view(), MARKETPLACES_DIR)
+    let staged: String = stage(shelf.as_view(), source)?
+    let listing: String = path_join(staged.as_view(), MARKETPLACE)
+    let name: String = match read_json(listing.as_view())
+        Some(doc) => string_from(doc.string_field("name").unwrap_or(""))
+        None => string_new()
+    if name.is_empty() or not safe_name(name.as_view())
+        let _: bool = remove_dir_all(staged.as_view()).is_ok()
+        return Err(why_text(source, "has no .claude-plugin/marketplace.json with a name"))
+    let target: String = path_join(shelf.as_view(), name.as_view())
+    put_in_place(staged.as_view(), target.as_view())?
+    Ok(name)
+
+# Move `staged` to `target`, replacing what is there: the old copy is set
+# aside first and put back if the move fails, and `staged` is removed then.
+fn put_in_place(staged: StrView, target: StrView) -> Result<(), String>
+    var aside: String = string_from(target)
+    aside.push_str(".old")
+    let had: bool = is_dir(target)
+    if had
+        let _: bool = remove_dir_all(aside.as_view()).is_ok()
+        match rename(target, aside.as_view())
+            Ok(_) => pass
+            Err(e) =>
+                let _: bool = remove_dir_all(staged).is_ok()
+                return Err(why_text(target, e.message()))
+    match rename(staged, target)
+        Ok(_) =>
+            if had
+                let _: bool = remove_dir_all(aside.as_view()).is_ok()
+            Ok(())
+        Err(e) =>
+            let _: bool = remove_dir_all(staged).is_ok()
+            if had
+                let _: bool = rename(aside.as_view(), target).is_ok()
+            Err(why_text(target, e.message()))
+
+# The marketplaces added, each with the plugins it lists.
+pub fn marketplaces_listing(config: StrView) -> String
+    var out: String = string_new()
+    let home: String = plugins_dir(config)
+    let shelf: String = path_join(home.as_view(), MARKETPLACES_DIR)
+    let names: Vec<String> = match list_dir(shelf.as_view())
+        Ok(n) => n
+        Err(_) => return out
+    for i in 0..names.len()
+        if names[i].as_view().starts_with(".")
+            continue
+        let dir: String = path_join(shelf.as_view(), names[i].as_view())
+        let listing: String = path_join(dir.as_view(), MARKETPLACE)
+        let doc: Json = match read_json(listing.as_view())
+            Some(d) => d
+            None => continue
+        format_into(@&out, "{names[i].as_view()}:\n")
+        match doc.get_field("plugins")
+            Some(list) =>
+                for entry in list.items()
+                    let name: StrView = entry.string_field("name").unwrap_or("")
+                    let about: StrView = entry.string_field("description").unwrap_or("")
+                    format_into(@&out, "  {name}@{names[i].as_view()}: {about}\n")
+            None => pass
+    out
+
+# Where marketplace `market` says plugin `name` comes from: a directory
+# inside it, or a git URL.
+fn marketplace_source(config: StrView, name: StrView, market: StrView) -> Result<String, String>
+    if not safe_name(market)
+        return Err(why_text(market, "is not a marketplace name"))
+    let home: String = plugins_dir(config)
+    let shelf: String = path_join(home.as_view(), MARKETPLACES_DIR)
+    let dir: String = path_join(shelf.as_view(), market)
+    let listing: String = path_join(dir.as_view(), MARKETPLACE)
+    let doc: Json = match read_json(listing.as_view())
+        Some(d) => d
+        None => return Err(why_text(market, "is not an added marketplace"))
+    let list: @Json = match doc.get_field("plugins")
+        Some(l) => l
+        None => return Err(why_text(market, "lists no plugins"))
+    for entry in list.items()
+        if not entry.string_field("name").unwrap_or("").eq(name)
+            continue
+        let source: @Json = match entry.get_field("source")
+            Some(s) => s
+            None => return Err(why_text(name, "has no source"))
+        return source_of(dir.as_view(), source, name)
+    Err(why_text(name, "is not in that marketplace"))
+
+# A marketplace entry's `source`: "./path" in the marketplace `dir`, a git
+# URL, or {"source": "github", "repo": "owner/name"} or {"source": "url", "url": ...}.
+fn source_of(dir: StrView, source: @Json, name: StrView) -> Result<String, String>
+    match source.get_string()
+        Some(text) =>
+            if is_git_url(text)
+                return Ok(string_from(text))
+            let inside: StrView = if text.starts_with("./") then text.skip(2) else text
+            if inside.starts_with("/") or inside.contains("..")
+                return Err(why_text(name, "has a source outside its marketplace"))
+            return Ok(path_join(dir, inside))
+        None => pass
+    match source.string_field("source").unwrap_or("")
+        "github" =>
+            let repo: StrView = source.string_field("repo").unwrap_or("")
+            if not is_repo_name(repo)
+                return Err(why_text(name, "has a github source that is not OWNER/NAME"))
+            var url: String = string_from("https://github.com/")
+            url.push_str(repo)
+            url.push_str(".git")
+            Ok(url)
+        "url" =>
+            let url: StrView = source.string_field("url").unwrap_or("")
+            if not is_git_url(url)
+                return Err(why_text(name, "has a url source that is not a git URL"))
+            Ok(string_from(url))
+        _ => Err(why_text(name, "has a source steven does not know"))
+
+# A fresh copy of `source` (a directory, or a git URL cloned) in a new
+# directory under `home`. Its path.
+fn stage(home: StrView, source: StrView) -> Result<String, String>
+    var name: String = string_from(".incoming-")
+    name.push_i64(now_unix_ms())
+    let staged: String = path_join(home, name.as_view())
+    if is_git_url(source)
+        clone(source, staged.as_view())?
+        return Ok(staged)
+    if not is_dir(source)
+        return Err(why_text(source, "is not a directory or a git URL"))
+    match copy_dir_all(source, staged.as_view())
+        Ok(_) => Ok(staged)
+        Err(e) =>
+            let _: bool = remove_dir_all(staged.as_view()).is_ok()
+            Err(why_text(source, e.message()))
+
+fn clone(url: StrView, into: StrView) -> Result<(), String>
+    let git: String = match find_program("git")
+        Some(g) => g
+        None => return Err(string_from("git is not installed, and the source is a git URL"))
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(git.as_view())
+    for flag in GIT_PROTOCOLS
+        args.push(flag)
+    args.push("clone")
+    args.push("--depth")
+    args.push("1")
+    args.push("--")
+    args.push(url)
+    args.push(into)
+    let done: Finished = match run_to_end("/", git.as_view(), span_from_vec<StrView>(@args), "", CLONE_MS)
+        Ok(d) => d
+        Err(e) => return Err(e.outcome("").text)
+    match done.code
+        Some(code) =>
+            if code == 0
+                return Ok(())
+            Err(why_text(url, done.err.as_view().trim()))
+        None => Err(why_text(url, "git clone took too long"))
+
+# True for a git URL Steven clones: https://, ssh:// or git@ (scp-style
+# ssh). Any other scheme, a local path among them, is not one.
+pub fn is_git_url(text: StrView) -> bool
+    text.starts_with("https://") or text.starts_with("git@") or text.starts_with("ssh://")
+
+# True for a GitHub OWNER/NAME.
+fn is_repo_name(repo: StrView) -> bool
+    let slash: i64 = repo.find_byte('/')
+    if slash >= repo.len()
+        return false
+    safe_name(repo.take(slash)) and safe_name(repo.skip(slash + 1))
+
+fn read_json(path: StrView) -> Option<Json>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return None
+    match json_parse(text.as_view())
+        Ok(j) => Some(j)
+        Err(_) => None
+
+fn why_text(what: StrView, why: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{what}: {why}")
+    out

@@ -1,0 +1,210 @@
+# transcript: a session's conversation kept on disk, so a later steven can
+# take it up again (--continue, --resume). Each session is one file, named
+# by the time it started, in a folder for its workspace under the config
+# directory's sessions/. The file is the messages array the API is sent,
+# rewritten after every turn; reading it back gives the same turns.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir, mkdir_all, path_join, read_file, write_file_bytes_mode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
+
+import lib.api { ApiError, AttachKind, Attachment, Block, Role, Turn, parse_block }
+import lib.encode { encode_transcript }
+
+const SESSIONS_DIR: StrView = "sessions"
+const EXTENSION: StrView = ".json"
+# Only the user may read a transcript: it holds whatever they and the
+# tools said.
+const TRANSCRIPT_MODE: i32 = 384
+
+# Why a transcript could not be kept or read back.
+pub enum TranscriptError
+    Io(Errno)
+    NoSession(String)           # no transcript has this id
+    NoneYet                     # --continue, with no session for this workspace
+    Garbled                     # the file is not a transcript
+
+impl TranscriptError
+    pub fn describe(self: TranscriptError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) => format_into(@&out, "transcript: {e.message()}")
+            NoSession(id) => format_into(@&out, "no session {id.as_view()} for this workspace")
+            NoneYet => out.push_str("no earlier session for this workspace")
+            Garbled => out.push_str("the transcript does not read")
+        out
+
+# The transcripts of one workspace.
+pub struct Transcripts
+    dir: String
+
+# Where `workspace`'s transcripts are kept under `config`: a folder named
+# for its path, '/' as '-', as Claude Code names its project folders.
+pub fn transcripts_for(config: StrView, workspace: StrView) -> Transcripts
+    var slug: String = string_new()
+    for b in workspace
+        if b == '/'
+            slug.push('-')
+        else
+            slug.push(b)
+    let sessions: String = path_join(config, SESSIONS_DIR)
+    Transcripts { dir: path_join(sessions.as_view(), slug.as_view()) }
+
+# A new session's id: the time it started, in milliseconds.
+pub fn new_session_id() -> String
+    var id: String = string_new()
+    id.push_i64(now_unix_ms())
+    id
+
+impl Transcripts
+    # Keep `turns` as session `id`, replacing what it held.
+    pub fn save(self: @Transcripts, id: StrView, turns: @Vec<Turn>) -> Result<(), TranscriptError>
+        match mkdir_all(self.dir.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(TranscriptError.Io(e))
+        let text: String = encode_transcript(turns)
+        let path: String = self.path_of(id)
+        match write_file_bytes_mode(path.as_view(), text.as_view().as_bytes(), TRANSCRIPT_MODE)
+            Ok(_) => Ok(())
+            Err(e) => Err(TranscriptError.Io(e))
+
+    # The turns of session `id`.
+    pub fn load(self: @Transcripts, id: StrView) -> Result<Vec<Turn>, TranscriptError>
+        let path: String = self.path_of(id)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Err(TranscriptError.NoSession(string_from(id)))
+                    _ => return Err(TranscriptError.Io(e))
+        match parse_transcript(text.as_view())
+            Ok(turns) => Ok(turns)
+            Err(_) => Err(TranscriptError.Garbled)
+
+    # The id of the session that started last.
+    pub fn latest(self: @Transcripts) -> Result<String, TranscriptError>
+        let ids: Vec<i64> = self.started()?
+        if ids.len() == 0
+            return Err(TranscriptError.NoneYet)
+        var id: String = string_new()
+        id.push_i64(ids[0])
+        Ok(id)
+
+    # The ids of the `count` sessions that started last, the newest first.
+    pub fn recent(self: @Transcripts, count: i64) -> Result<Vec<String>, TranscriptError>
+        let ids: Vec<i64> = self.started()?
+        var out: Vec<String> = vec_new<String>()
+        for i in 0..ids.len()
+            if out.len() >= count
+                break
+            var id: String = string_new()
+            id.push_i64(ids[i])
+            out.push(id)
+        Ok(out)
+
+    # When each kept session started, the newest first.
+    fn started(self: @Transcripts) -> Result<Vec<i64>, TranscriptError>
+        var ids: Vec<i64> = vec_new<i64>()
+        let names: Vec<String> = match list_dir(self.dir.as_view())
+            Ok(n) => n
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Ok(ids)
+                    _ => return Err(TranscriptError.Io(e))
+        for i in 0..names.len()
+            let name: StrView = names[i].as_view()
+            if not name.ends_with(EXTENSION)
+                continue
+            match name.take(name.len() - EXTENSION.len()).parse_i64()
+                Some(started) => insert_newest_first(@&ids, started)
+                None => pass
+        Ok(ids)
+
+    fn path_of(self: @Transcripts, id: StrView) -> String
+        var name: String = string_from(id)
+        name.push_str(EXTENSION)
+        path_join(self.dir.as_view(), name.as_view())
+
+fn insert_newest_first(ids: @&Vec<i64>, started: i64)
+    var at: i64 = 0
+    while at < ids.len() and ids[at] > started
+        at += 1
+    let _: bool = ids.insert(at, started)
+
+# A messages array as turns: text, tool calls, tool results (with any
+# files they carry) and blocks kept whole.
+pub fn parse_transcript(text: StrView) -> Result<Vec<Turn>, ApiError>
+    let root: Json = match json_parse(text)
+        Ok(j) => j
+        Err(e) => return Err(ApiError.BadJson(e))
+    var turns: Vec<Turn> = vec_new<Turn>()
+    for message in root.items()
+        turns.push(turn_of(@message)?)
+    Ok(turns)
+
+fn turn_of(message: @Json) -> Result<Turn, ApiError>
+    let role: Role = match message.string_field("role").unwrap_or("")
+        "user" => Role.User
+        "assistant" => Role.Assistant
+        _ => return Err(ApiError.BadShape("role"))
+    var blocks: Vec<Block> = vec_new<Block>()
+    let content: @Json = match message.get_field("content")
+        Some(c) => c
+        None => return Err(ApiError.BadShape("content"))
+    for el in content.items()
+        if el.string_field("type").unwrap_or("").eq("tool_result")
+            blocks.push(result_of(@el)?)
+            continue
+        match parse_block(@el)?
+            Some(block) => blocks.push(block)
+            None => pass
+    Ok(Turn { role: role, blocks: blocks })
+
+# A tool_result: its content is a string, or blocks of text and files.
+fn result_of(el: @Json) -> Result<Block, ApiError>
+    var output: String = string_new()
+    var files: Vec<Attachment> = vec_new<Attachment>()
+    match el.get_field("content")
+        Some(content) => read_content(content, @&output, @&files)
+        None => pass
+    let failed: bool = match el.get_field("is_error")
+        Some(v) => v.get_bool().unwrap_or(false)
+        None => false
+    Ok(Block.ToolResult {
+        tool_use_id: string_from(el.string_field("tool_use_id").unwrap_or("")),
+        output: output,
+        is_error: failed,
+        files: files,
+    })
+
+# A result's content: a string, or a run of text and file blocks.
+fn read_content(content: @Json, output: @&String, files: @&Vec<Attachment>)
+    match content.get_string()
+        Some(text) =>
+            output.push_str(text)
+            return
+        None => pass
+    for part in content.items()
+        read_part(@part, output, files)
+
+fn read_part(part: @Json, output: @&String, files: @&Vec<Attachment>)
+    let kind: StrView = part.string_field("type").unwrap_or("")
+    if kind.eq("text")
+        output.push_str(part.string_field("text").unwrap_or(""))
+        return
+    let source: @Json = match part.get_field("source")
+        Some(s) => s
+        None => return
+    let attach: AttachKind = if kind.eq("document") then AttachKind.Document else AttachKind.Image
+    files.push(Attachment {
+        kind: attach,
+        media_type: string_from(source.string_field("media_type").unwrap_or("")),
+        data: string_from(source.string_field("data").unwrap_or("")),
+    })
+

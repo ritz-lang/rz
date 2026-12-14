@@ -1,0 +1,118 @@
+# /rewind: the files the write tools changed, kept prompt by prompt, and
+# going back to before a prompt.
+import ritzlib.fs { chmod, path_exists, path_join, read_file, remove_dir_all, stat }
+import ritzlib.gvec { Vec }
+import ritzlib.json { json_parse }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.api { Role, Turn, turn_text }
+import lib.checkpoints { Checkpoints, checkpoints_new }
+import lib.screen { Screen, screen_new }
+import lib.scripted { Scripted, scripted_new }
+import lib.session { Session, run_user_turn, session_new }
+import lib.slash { prompt_indexes, prompt_text, slash_command }
+
+import test.support.workspace { put, scratch }
+
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(t) => t
+        Err(_) => string_from("(missing)")
+
+[[test]]
+fn test_checkpoints_put_files_back_as_they_were_before_a_prompt() -> i32
+    let ws: String = scratch("rewind-files")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "a.txt", "one")
+    let a: String = path_join(ws.as_view(), "a.txt")
+    let b: String = path_join(ws.as_view(), "b.txt")
+    var kept: Checkpoints = checkpoints_new()
+    kept.begin(0)
+    kept.keep(a.as_view())
+    put(ws.as_view(), "a.txt", "two")
+    kept.keep(a.as_view())
+    put(ws.as_view(), "a.txt", "three")
+    kept.begin(2)
+    kept.keep(a.as_view())
+    kept.keep(b.as_view())
+    put(ws.as_view(), "a.txt", "four")
+    put(ws.as_view(), "b.txt", "new")
+    assert kept.changed_since(0) == 3, "a file once per prompt"
+    assert kept.changed_since(2) == 2, "the later prompt's"
+    let back: Vec<String> = kept.rewind(2)
+    assert back.len() == 2, "two put back"
+    assert text_of(a.as_view()).as_view().eq("three"), "as before prompt 2"
+    assert not path_exists(b.as_view()), "a file the prompt made is removed"
+    let _: Vec<String> = kept.rewind(0)
+    assert text_of(a.as_view()).as_view().eq("one"), "as before the first prompt"
+    assert kept.changed_since(0) == 0, "nothing left to put back"
+    0
+
+const WRITE_CALL: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"made.txt\",\"content\":\"made\"}}],\"stop_reason\":\"tool_use\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+[[test]]
+fn test_rewind_takes_back_the_conversation_and_the_files() -> i32
+    let ws: String = scratch("rewind-session")
+    defer remove_dir_all(ws.as_view())
+    var session: Session = session_new("m", 64, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    var transport: Scripted = scripted_new()
+    transport.push_reply(DONE)
+    transport.push_reply(WRITE_CALL)
+    transport.push_reply(DONE)
+    let _: bool = run_user_turn(@&session, @&transport, "first").is_ok()
+    let _: bool = run_user_turn(@&session, @&transport, "second").is_ok()
+    let made: String = path_join(ws.as_view(), "made.txt")
+    assert path_exists(made.as_view()), "the second prompt wrote a file"
+    let prompts: Vec<i64> = prompt_indexes(@session.turns)
+    assert prompts.len() == 2, "two prompts, not the tool results"
+    assert prompt_text(@session.turns[prompts[1]]).unwrap_or("").eq("second"), "the second's text"
+    var screen: Screen = screen_new("", "m", ws.as_view(), ws.as_view(), false)
+    assert slash_command(@&screen, @&session, "/rewind"), "a listing"
+    assert slash_command(@&screen, @&session, "/rewind 9"), "a prompt that is not there is refused"
+    assert session.turns.len() == 6, "and changes nothing"
+    assert slash_command(@&screen, @&session, "/rewind 2 conversation"), "the conversation only"
+    assert session.turns.len() == 2, "back to before the second prompt"
+    assert path_exists(made.as_view()), "the file stays"
+    assert slash_command(@&screen, @&session, "/rewind 1 code"), "the files only"
+    assert not path_exists(made.as_view()), "the file is gone"
+    assert session.turns.len() == 2, "the conversation stays"
+    0
+
+[[test]]
+fn test_checkpoints_keep_modes_and_can_be_forgotten() -> i32
+    let ws: String = scratch("rewind-modes")
+    defer remove_dir_all(ws.as_view())
+    put(ws.as_view(), "run.sh", "echo one")
+    let script: String = path_join(ws.as_view(), "run.sh")
+    let _: bool = chmod(script.as_view(), 493).is_ok()
+    var kept: Checkpoints = checkpoints_new()
+    kept.begin(0)
+    kept.keep(script.as_view())
+    put(ws.as_view(), "run.sh", "echo two")
+    let _: bool = chmod(script.as_view(), 420).is_ok()
+    let _: Vec<String> = kept.rewind(0)
+    assert text_of(script.as_view()).as_view().eq("echo one"), "its text"
+    match stat(script.as_view())
+        Ok(st) =>
+            assert (st.type_mode() & 511) == 493, "and its mode"
+        Err(_) =>
+            assert false, "it is there"
+    kept.begin(2)
+    kept.keep(script.as_view())
+    kept.begin(4)
+    kept.keep(script.as_view())
+    kept.move_back(4, 2)
+    assert kept.changed_since(4) == 0, "nothing from the prompt gone back over"
+    assert kept.changed_since(2) == 2, "it belongs to the one before"
+    kept.move_back(2, 0 - 1)
+    assert kept.changed_since(0) == 0, "with no prompt before, it is dropped"
+    kept.begin(0)
+    kept.keep(script.as_view())
+    kept.clear()
+    assert kept.changed_since(0) == 0, "clear drops all of it"
+    0

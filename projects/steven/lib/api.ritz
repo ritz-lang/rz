@@ -9,6 +9,7 @@ import ritzlib.json { Json, JsonError, JsonMember, json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
+import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 
 # Why a body is not a Messages reply the loop can run.
@@ -17,6 +18,14 @@ pub enum ApiError
     BadShape(StrView)           # a required field is missing or the wrong kind
     NoReply                     # the scripted transport has no further body
     Remote(String)              # the live call failed; the text is already safe to print
+    Overloaded(String)          # HTTP 529: the model is overloaded; the text is safe to print
+
+# The HTTP status the API answers with when the model is overloaded.
+pub const HTTP_OVERLOADED: i64 = 529
+
+# The failure an HTTP `status` other than 200 is, `text` describing it.
+pub fn status_error(status: i64, text: String) -> ApiError
+    if status == HTTP_OVERLOADED then ApiError.Overloaded(text) else ApiError.Remote(text)
 
 impl ApiError
     # The failure as one line.
@@ -27,6 +36,7 @@ impl ApiError
             BadShape(what) => format_into(@&out, "bad message: {what}")
             NoReply => out.push_str("the model produced no further reply")
             Remote(text) => out.push_str(text.as_view())
+            Overloaded(text) => out.push_str(text.as_view())
         out
 
 # Why the model stopped. `Other` is a reason this client does not run tools for.
@@ -36,6 +46,7 @@ pub enum StopKind
     MaxTokens
     StopSequence
     Refusal
+    PauseTurn                   # a server tool paused a long turn: send it back to go on
     Other
 
 # Who said a turn. Tool results are a user turn, as the Messages API requires.
@@ -43,7 +54,20 @@ pub enum Role
     User
     Assistant
 
-# One content block. Tool input is JSON the tool reads; a result is text.
+# What an attachment is to the model.
+pub enum AttachKind
+    Image                       # an image block
+    Document                    # a document block: a PDF
+
+# A file a tool result carries for the model to see, as well as its text:
+# an image or a PDF, base64-encoded.
+pub struct Attachment
+    kind: AttachKind
+    media_type: String          # image/png, application/pdf, ...
+    data: String                # the file, base64
+
+# One content block. Tool input is JSON the tool reads; a result is text,
+# and may carry files.
 pub enum Block
     Text(String)
     ToolUse
@@ -54,16 +78,42 @@ pub enum Block
         tool_use_id: String
         output: String
         is_error: bool
+        files: Vec<Attachment>      # images or documents for the model to see
+    Raw(Json)                   # kept and sent back as it came: a server tool's call or result
 
 # One turn in the transcript the next request sends back.
 pub struct Turn
     role: Role
     blocks: Vec<Block>
 
-# A parsed assistant message: the blocks, and why generation stopped.
+# What a call cost, in tokens. `context` is everything the request sent,
+# cached or not, plus what the reply added: how full the window is now.
+pub struct Usage
+    input: i64                  # uncached input
+    cache_write: i64            # input written to the prompt cache
+    cache_read: i64             # input read from the prompt cache
+    output: i64
+
+impl Usage
+    pub fn context(self: @Usage) -> i64
+        self.input + self.cache_write + self.cache_read + self.output
+
+    # Count `other` in too.
+    pub fn add(self: @&Usage, other: @Usage)
+        self.input += other.input
+        self.cache_write += other.cache_write
+        self.cache_read += other.cache_read
+        self.output += other.output
+
+pub fn usage_none() -> Usage
+    Usage { input: 0, cache_write: 0, cache_read: 0, output: 0 }
+
+# A parsed assistant message: the blocks, why generation stopped, and what
+# it cost.
 pub struct Reply
     stop: StopKind
     blocks: Vec<Block>
+    usage: Usage
 
 impl StopKind
     # The stop_reason word the API sends for this kind.
@@ -74,6 +124,7 @@ impl StopKind
             MaxTokens => "max_tokens"
             StopSequence => "stop_sequence"
             Refusal => "refusal"
+            PauseTurn => "pause_turn"
             Other => "other"
 
 # The stop_reason string the API sends.
@@ -84,6 +135,7 @@ pub fn stop_kind(text: StrView) -> StopKind
         "max_tokens" => StopKind.MaxTokens
         "stop_sequence" => StopKind.StopSequence
         "refusal" => StopKind.Refusal
+        "pause_turn" => StopKind.PauseTurn
         _ => StopKind.Other
 
 # A user turn whose only content is `text`.
@@ -122,19 +174,31 @@ impl Block
     # The tool_use id a tool_result answers.
     pub fn result_id(self: @Block) -> Option<StrView>
         match *self
-            ToolResult(id, _, _) => Some(id.as_view())
+            ToolResult(id, _, _, _) => Some(id.as_view())
             _ => None
 
     # The text of a tool_result.
     pub fn result_output(self: @Block) -> Option<StrView>
         match *self
-            ToolResult(_, output, _) => Some(output.as_view())
+            ToolResult(_, output, _, _) => Some(output.as_view())
             _ => None
 
     # The is_error flag of a tool_result, or None when this is not one.
     pub fn result_is_error(self: @Block) -> Option<bool>
         match *self
-            ToolResult(_, _, is_error) => Some(is_error)
+            ToolResult(_, _, is_error, _) => Some(is_error)
+            _ => None
+
+    # The files a tool_result carries; none for any other block.
+    pub fn result_files(self: @Block) -> Span<Attachment>
+        match *self
+            ToolResult(_, _, _, files) => Span<Attachment> { ptr: files.as_ptr(), len: files.len() }
+            _ => Span<Attachment> { ptr: null, len: 0 }
+
+    # The JSON of a block kept as it came.
+    pub fn raw_text(self: @Block) -> Option<String>
+        match *self
+            Raw(json) => Some(json.to_string())
             _ => None
 
 # The assistant text of `blocks`, text blocks in order, with nothing between them.
@@ -159,7 +223,24 @@ pub fn parse_reply(body: StrView) -> Result<Reply, ApiError>
     let blocks: Vec<Block> = match root.get_field("content")
         Some(content) => parse_content(content)?
         None => return Err(ApiError.BadShape("content"))
-    Ok(Reply { stop: stop, blocks: blocks })
+    var usage: Usage = usage_none()
+    match root.get_field("usage")
+        Some(u) => add_usage(@&usage, u)
+        None => pass
+    Ok(Reply { stop: stop, blocks: blocks, usage: usage })
+
+# Add the counts a `usage` object carries to `usage`. A count that is
+# absent adds nothing.
+fn add_usage(usage: @&Usage, u: @Json)
+    usage.input += count_of(u, "input_tokens")
+    usage.cache_write += count_of(u, "cache_creation_input_tokens")
+    usage.cache_read += count_of(u, "cache_read_input_tokens")
+    usage.output += count_of(u, "output_tokens")
+
+fn count_of(u: @Json, key: StrView) -> i64
+    match u.get_field(key)
+        Some(v) => v.get_number().unwrap_or(0)
+        None => 0
 
 fn parse_json(body: StrView) -> Result<Json, ApiError>
     match json_parse(body)
@@ -193,8 +274,8 @@ fn parse_content(content: @Json) -> Result<Vec<Block>, ApiError>
         i += 1
     Ok(blocks)
 
-# One content element, or None when the type is not one this client runs.
-fn parse_block(el: @Json) -> Result<Option<Block>, ApiError>
+# One content element. A type this client does not read is kept whole.
+pub fn parse_block(el: @Json) -> Result<Option<Block>, ApiError>
     let kind: StrView = match el.get_field("type")
         Some(v) =>
             match v.get_string()
@@ -213,14 +294,14 @@ fn parse_block(el: @Json) -> Result<Option<Block>, ApiError>
         let id: StrView = require_str(el, "id")?
         let name: StrView = require_str(el, "name")?
         let input: Json = match el.get_field("input")
-            Some(v) => copy_json(v)?
+            Some(v) => v.clone()
             None => empty_object()
         return Ok(Some(Block.ToolUse {
             id: string_from(id),
             name: string_from(name),
             input: input,
         }))
-    Ok(None)
+    Ok(Some(Block.Raw(el.clone())))
 
 fn require_str(el: @Json, key: StrView) -> Result<StrView, ApiError>
     match el.get_field(key)
@@ -230,43 +311,27 @@ fn require_str(el: @Json, key: StrView) -> Result<StrView, ApiError>
                 None => Err(ApiError.BadShape(key))
         None => Err(ApiError.BadShape(key))
 
-# A Json value owned apart from the document it was parsed out of.
-fn copy_json(v: @Json) -> Result<Json, ApiError>
-    parse_json(v.to_string().as_view())
-
 fn empty_object() -> Json
     Json.Object(vec_new<JsonMember>())
 
 # --- SSE ---------------------------------------------------------------------
 
-# One line of an event stream and the index just past it.
-struct SseLine
-    text: StrView
-    next: i64
-
-fn sse_line(src: StrView, at: i64) -> SseLine
-    if at >= src.len()
-        return SseLine { text: "", next: src.len() }
-    var i: i64 = at
-    while i < src.len()
-        if src.get(i) == '\n'
-            var end: i64 = i
-            if end > at and src.get(end - 1) == '\r'
-                end -= 1
-            return SseLine { text: src.slice(at, end), next: i + 1 }
-        i += 1
-    SseLine { text: src.skip(at), next: src.len() }
-
 # A content block while deltas are still arriving. `buf` is text, or the
-# tool's input JSON concatenated from input_json_delta events.
+# tool's input JSON concatenated from input_json_delta events. `raw` is the
+# start of a block this client keeps whole (server_tool_use, a search
+# result, thinking): its JSON as it came, its input, if any, from `buf`,
+# and each string field its other deltas grow (a thinking_delta's
+# "thinking", a signature_delta's "signature") from `grown`.
 struct Part
     tool: bool
     id: String
     name: String
     buf: String
+    raw: String
+    grown: Vec<JsonMember>
 
 fn part_new() -> Part
-    Part { tool: false, id: string_new(), name: string_new(), buf: string_new() }
+    Part { tool: false, id: string_new(), name: string_new(), buf: string_new(), raw: string_new(), grown: vec_new<JsonMember>() }
 
 # The most content blocks one reply may carry. A stream naming a higher
 # index is refused before a part is made for it.
@@ -275,18 +340,15 @@ const MAX_BLOCKS: i64 = 256
 struct Assemble
     parts: Vec<Part>
     stop_text: String
+    usage: Usage
+    fresh: String               # text deltas not yet taken by the reader's user
 
 fn assemble_new() -> Assemble
-    Assemble { parts: vec_new<Part>(), stop_text: string_new() }
+    Assemble { parts: vec_new<Part>(), stop_text: string_new(), usage: usage_none(), fresh: string_new() }
 
 fn ensure_part(state: @&Assemble, index: i64)
     while state.parts.len() <= index
         state.parts.push(part_new())
-
-fn str_of(value: @Json, key: StrView) -> Option<StrView>
-    match value.get_field(key)
-        Some(v) => v.get_string()
-        None => None
 
 # The event's "index", when it is a block this reply may hold.
 fn block_index(root: @Json) -> Result<i64, ApiError>
@@ -297,21 +359,47 @@ fn block_index(root: @Json) -> Result<i64, ApiError>
         return Err(ApiError.BadShape("index"))
     Ok(index)
 
-# `data` is one SSE event's data field. Unknown events are ignored.
+# `data` is one SSE event's data field. Unknown events are ignored; an
+# error event ends the reply with the error's message.
 fn apply_event(state: @&Assemble, data: StrView) -> Result<(), ApiError>
     if data.eq("[DONE]")
         return Ok(())
     let root: Json = match json_parse(data)
         Ok(v) => v
         Err(_) => return Err(ApiError.BadShape("sse json"))
-    let kind: StrView = str_of(@root, "type").unwrap_or("")
+    let kind: StrView = root.string_field("type").unwrap_or("")
     if kind.eq("content_block_start")
         return apply_start(state, @root)
     if kind.eq("content_block_delta")
         return apply_delta(state, @root)
+    if kind.eq("message_start")
+        apply_start_usage(state, @root)
     if kind.eq("message_delta")
         apply_stop(state, @root)
+    if kind.eq("error")
+        return Err(stream_error(@root))
     Ok(())
+
+# An error event as the error the loop reports.
+fn stream_error(root: @Json) -> ApiError
+    var out: String = string_from("stream error: ")
+    match root.get_field("error")
+        Some(e) =>
+            out.push_str(e.string_field("type").unwrap_or("error"))
+            match e.string_field("message")
+                Some(m) => format_into(@&out, ": {m}")
+                None => pass
+        None => out.push_str("error")
+    ApiError.Remote(out)
+
+# message_start carries the input counts on its message.
+fn apply_start_usage(state: @&Assemble, root: @Json)
+    match root.get_field("message")
+        Some(message) =>
+            match message.get_field("usage")
+                Some(u) => add_usage(@&state.usage, u)
+                None => pass
+        None => pass
 
 fn apply_start(state: @&Assemble, root: @Json) -> Result<(), ApiError>
     let index: i64 = block_index(root)?
@@ -319,17 +407,18 @@ fn apply_start(state: @&Assemble, root: @Json) -> Result<(), ApiError>
     let block: @Json = match root.get_field("content_block")
         Some(b) => b
         None => return Ok(())
-    let kind: StrView = str_of(block, "type").unwrap_or("")
+    let kind: StrView = block.string_field("type").unwrap_or("")
+    let part: @&Part = @&state.parts[index]
     if kind.eq("tool_use")
-        state.parts[index].tool = true
-        match str_of(block, "id")
-            Some(id) => state.parts[index].id = string_from(id)
-            None => pass
-        match str_of(block, "name")
-            Some(name) => state.parts[index].name = string_from(name)
-            None => pass
+        part.tool = true
+        part.id = string_from(block.string_field("id").unwrap_or(""))
+        part.name = string_from(block.string_field("name").unwrap_or(""))
     else if kind.eq("text")
-        state.parts[index].buf.push_str(str_of(block, "text").unwrap_or(""))
+        let text: StrView = block.string_field("text").unwrap_or("")
+        part.buf.push_str(text)
+        state.fresh.push_str(text)
+    else
+        part.raw = block.to_string()
     Ok(())
 
 fn apply_delta(state: @&Assemble, root: @Json) -> Result<(), ApiError>
@@ -341,19 +430,50 @@ fn apply_delta(state: @&Assemble, root: @Json) -> Result<(), ApiError>
     let delta: @Json = match root.get_field("delta")
         Some(d) => d
         None => return Ok(())
-    let kind: StrView = str_of(delta, "type").unwrap_or("")
+    let kind: StrView = delta.string_field("type").unwrap_or("")
     if kind.eq("text_delta")
-        state.parts[index].buf.push_str(str_of(delta, "text").unwrap_or(""))
+        let text: StrView = delta.string_field("text").unwrap_or("")
+        state.parts[index].buf.push_str(text)
+        state.fresh.push_str(text)
     else if kind.eq("input_json_delta")
-        state.parts[index].buf.push_str(str_of(delta, "partial_json").unwrap_or(""))
+        state.parts[index].buf.push_str(delta.string_field("partial_json").unwrap_or(""))
+    else
+        grow_fields(@&state.parts[index], delta)
     Ok(())
 
+# Add each string member of `delta` but its type to the field of the same
+# name.
+fn grow_fields(part: @&Part, delta: @Json)
+    for m in delta.members()
+        let key: StrView = m.key.as_view()
+        let text: StrView = match m.value.get_string()
+            Some(t) => t
+            None => continue
+        if key.eq("type")
+            continue
+        var found: bool = false
+        for i in 0..part.grown.len()
+            if part.grown[i].key.as_view().eq(key)
+                grow_member(@&part.grown[i], text)
+                found = true
+        if not found
+            part.grown.push(JsonMember { key: string_from(key), value: Json.Str(string_from(text)) })
+
+fn grow_member(member: @&JsonMember, text: StrView)
+    var joined: String = string_from(member.value.get_string().unwrap_or(""))
+    joined.push_str(text)
+    member.value = Json.Str(joined)
+
+# message_delta carries the stop reason, and the output count so far.
 fn apply_stop(state: @&Assemble, root: @Json)
     match root.get_field("delta")
         Some(delta) =>
-            match str_of(delta, "stop_reason")
+            match delta.string_field("stop_reason")
                 Some(s) => state.stop_text = string_from(s)
                 None => pass
+        None => pass
+    match root.get_field("usage")
+        Some(u) => state.usage.output = count_of(u, "output_tokens")
         None => pass
 
 fn field_rest(line: StrView, name: StrView) -> Option<StrView>
@@ -364,43 +484,135 @@ fn field_rest(line: StrView, name: StrView) -> Option<StrView>
         rest = rest.skip(1)
     Some(rest)
 
-# `stream` as the assistant message those events build. The text is the
-# concatenation of text_delta values; a tool_use block's input is the
-# concatenated input_json_delta, parsed as one JSON value.
-pub fn assemble_sse(stream: StrView) -> Result<Reply, ApiError>
-    var state: Assemble = assemble_new()
-    var at: i64 = 0
-    var event_data: String = string_new()
-    while at < stream.len()
-        let line: SseLine = sse_line(stream, at)
-        at = line.next
-        if line.text.is_empty()
-            if not event_data.is_empty()
-                apply_event(@&state, event_data.as_view())?
-                event_data = string_new()
-            continue
-        match field_rest(line.text, "data:")
-            Some(value) =>
-                if not event_data.is_empty()
-                    event_data.push('\n')
-                event_data.push_str(value)
-            None => pass
-    if not event_data.is_empty()
-        apply_event(@&state, event_data.as_view())?
-    if state.stop_text.is_empty()
-        return Err(ApiError.BadShape("stop_reason"))
-    var blocks: Vec<Block> = vec_new<Block>()
-    for i in 0..state.parts.len()
-        if state.parts[i].tool
-            var raw: StrView = "{}"
-            if not state.parts[i].buf.is_empty()
-                raw = state.parts[i].buf.as_view()
-            let input: Json = parse_json(raw)?
-            blocks.push(Block.ToolUse {
-                id: string_from(state.parts[i].id.as_view()),
-                name: string_from(state.parts[i].name.as_view()),
-                input: input,
+impl Part
+    # The finished block.
+    fn block(self: @Part) -> Result<Block, ApiError>
+        if self.tool
+            return Ok(Block.ToolUse {
+                id: string_from(self.id.as_view()),
+                name: string_from(self.name.as_view()),
+                input: parse_json(self.input_text())?,
             })
-        else
-            blocks.push(Block.Text(string_from(state.parts[i].buf.as_view())))
-    Ok(Reply { stop: stop_kind(state.stop_text.as_view()), blocks: blocks })
+        if self.raw.is_empty()
+            return Ok(Block.Text(string_from(self.buf.as_view())))
+        var block: Json = parse_json(self.raw.as_view())?
+        for i in 0..self.grown.len()
+            let _: bool = block.set_field(self.grown[i].key.as_view(), self.grown[i].value.clone())
+        if not self.buf.is_empty()
+            let _: bool = block.set_field("input", parse_json(self.buf.as_view())?)
+        Ok(Block.Raw(block))
+
+    fn input_text(self: @Part) -> StrView
+        if self.buf.is_empty()
+            return "{}"
+        self.buf.as_view()
+
+# How a reply body is framed, known from its first byte.
+enum Framing
+    Unknown
+    Json                        # one JSON object: a non-streaming reply
+    Events                      # an SSE stream
+
+# A reply read as it arrives. feed() takes each piece of the body; with
+# an SSE stream, the text deltas so far are taken with take_text(), and
+# finish() gives the whole reply. A JSON body is read whole at finish().
+pub struct ReplyReader
+    framing: Framing
+    pending: String             # the JSON body, or the stream's unfinished line
+    event_data: String          # the data lines of the event being read
+    state: Assemble
+
+pub fn reply_reader() -> ReplyReader
+    ReplyReader {
+        framing: Framing.Unknown,
+        pending: string_new(),
+        event_data: string_new(),
+        state: assemble_new(),
+    }
+
+impl ReplyReader
+    # Take the next piece of the body.
+    pub fn feed(self: @&ReplyReader, piece: StrView) -> Result<(), ApiError>
+        self.pending.push_str(piece)
+        match self.framing
+            Framing.Unknown =>
+                let body: StrView = self.pending.as_view().trim_start()
+                if body.is_empty()
+                    return Ok(())
+                if body.starts_with("{")
+                    self.framing = Framing.Json
+                    return Ok(())
+                self.framing = Framing.Events
+                self.read_lines()
+            Framing.Json => Ok(())
+            Framing.Events => self.read_lines()
+
+    # The text that arrived since the last call.
+    pub fn take_text(self: @&ReplyReader) -> String
+        let out: String = string_from(self.state.fresh.as_view())
+        self.state.fresh.clear()
+        out
+
+    # The whole reply, once the body has ended.
+    pub fn finish(self: @&ReplyReader) -> Result<Reply, ApiError>
+        match self.framing
+            Framing.Json => return parse_reply(self.pending.as_view())
+            Framing.Unknown => return Err(ApiError.BadShape("empty reply"))
+            Framing.Events => pass
+        self.pending.push('\n')
+        self.read_lines()?
+        self.end_event()?
+        if self.state.stop_text.is_empty()
+            return Err(ApiError.BadShape("stop_reason"))
+        var blocks: Vec<Block> = vec_new<Block>()
+        for i in 0..self.state.parts.len()
+            blocks.push(self.state.parts[i].block()?)
+        Ok(Reply { stop: stop_kind(self.state.stop_text.as_view()), blocks: blocks, usage: self.state.usage })
+
+    # Every whole line in `pending`; the unfinished one stays.
+    fn read_lines(self: @&ReplyReader) -> Result<(), ApiError>
+        var at: i64 = 0
+        let text: StrView = self.pending.as_view()
+        loop
+            let rest: StrView = text.skip(at)
+            let cut: i64 = rest.find_byte('\n')
+            if cut >= rest.len()
+                break
+            var line: StrView = rest.take(cut)
+            if line.ends_with("\r")
+                line = line.take(line.len() - 1)
+            self.read_line(line)?
+            at += cut + 1
+        if at > 0
+            let left: String = string_from(text.skip(at))
+            self.pending = left
+        Ok(())
+
+    fn read_line(self: @&ReplyReader, line: StrView) -> Result<(), ApiError>
+        if line.is_empty()
+            return self.end_event()
+        match field_rest(line, "data:")
+            Some(value) =>
+                if not self.event_data.is_empty()
+                    self.event_data.push('\n')
+                self.event_data.push_str(value)
+            None => pass
+        Ok(())
+
+    # A blank line ends an event: apply its data.
+    fn end_event(self: @&ReplyReader) -> Result<(), ApiError>
+        if self.event_data.is_empty()
+            return Ok(())
+        let data: String = string_from(self.event_data.as_view())
+        self.event_data.clear()
+        apply_event(@&self.state, data.as_view())
+
+# `stream`, a whole SSE body, as the assistant message its events build.
+# The text is the concatenation of text_delta values; a tool_use block's
+# input is the concatenated input_json_delta, parsed as one JSON value.
+pub fn assemble_sse(stream: StrView) -> Result<Reply, ApiError>
+    var reader: ReplyReader = reply_reader()
+    reader.feed(stream)?
+    if stream.is_empty()
+        return Err(ApiError.BadShape("stop_reason"))
+    reader.finish()

@@ -48,14 +48,15 @@ def tool_use(n: int, name: str, tool_input: dict) -> str:
 
 def replies(source: str, service: str, place: str, build_timeout_s: int) -> list[str]:
     broken = source.replace(RIGHT, WRONG, 1)
+    timeout_ms = build_timeout_s * 1000
     steps = [
-        ("skill", {"name": "harland-app"}),
-        ("rz", {"args": ["new", APP]}),
-        ("write", {"path": MAIN, "content": broken}),
-        ("rz", {"args": ["build"], "cwd": APP, "timeout_s": build_timeout_s}),
-        ("edit", {"path": MAIN, "old": WRONG, "new": RIGHT}),
-        ("rz", {"args": ["build"], "cwd": APP, "timeout_s": build_timeout_s}),
-        ("rz", {"args": ["run", "--", place, service], "cwd": APP, "timeout_s": build_timeout_s}),
+        ("Skill", {"skill": "harland-app"}),
+        ("Bash", {"command": f"rz new {APP}", "description": "Make the project"}),
+        ("Write", {"file_path": MAIN, "content": broken}),
+        ("Bash", {"command": f"cd {APP}; rz build", "timeout": timeout_ms}),
+        ("Edit", {"file_path": MAIN, "old_string": WRONG, "new_string": RIGHT}),
+        ("Bash", {"command": f"cd {APP}; rz build", "timeout": timeout_ms}),
+        ("Bash", {"command": f"cd {APP}; rz run -- {place} {service}", "timeout": timeout_ms}),
     ]
     out = [tool_use(i + 1, name, tool_input) for i, (name, tool_input) in enumerate(steps)]
     out.append(json.dumps({"content": [{"type": "text", "text": DONE}], "stop_reason": "end_turn"}))

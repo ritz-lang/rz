@@ -1,0 +1,84 @@
+# gate: what stands between the model asking for a tool and the tool
+# running, from the settings: the permission rules (lib.permissions) and
+# the PreToolUse and PostToolUse hooks (lib.hooks).
+#
+# A call the rules deny is refused; one they ask about is put to the user,
+# and refused when no one can answer; one they allow skips the session's
+# own approval of writes outside the workspace. Then a PreToolUse hook may
+# refuse it. After it runs, a PostToolUse hook's reason joins the result.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ask { Choice, Question }
+import lib.encode { push_json_string }
+import lib.hooks { Fired, HookPoint, Hooks }
+import lib.permissions { Permissions, Verdict, subject_of }
+import lib.tool_core { ToolOutcome }
+import lib.trace { REFUSED, TurnTrace }
+
+const YES: StrView = "Yes"
+const NO_ONE: StrView = "The settings ask before this tool runs, and there is no one to ask."
+
+# Whether a call may go ahead.
+pub enum Gate
+    Refused(ToolOutcome)        # the result the model gets instead
+    Go                          # as the session would run it
+    Allowed                     # an allow rule names it: no approval needed
+
+# Put the call of `name` with `input` through the rules and the hooks. A
+# rule that asks takes `answer` when there is one, else the trace's.
+pub fn gate_call<R: TurnTrace>(
+    rules: @Permissions, hooks: @Hooks, root: StrView, name: StrView, input: @Json, trace: @&R, answer: Option<bool>
+) -> Gate
+    var allowed: bool = false
+    match rules.verdict(name, input, root)
+        Verdict.Deny =>
+            var why: String = string_new()
+            format_into(@&why, "Permission to use {name} has been denied by the settings.")
+            return Gate.Refused(refused(why))
+        Verdict.Ask =>
+            hooks.notify_permission(root, name)
+            let reply: Option<bool> = match answer
+                Some(given) => Some(given)
+                None => trace.permit(name, input)
+            match reply
+                Some(yes) =>
+                    if not yes
+                        return Gate.Refused(refused(string_from(REFUSED)))
+                None => return Gate.Refused(refused(string_from(NO_ONE)))
+        Verdict.Allow => allowed = true
+        Verdict.Unruled => pass
+    let event: String = tool_event(name, input)
+    let fired: Fired = hooks.fire(HookPoint.PreToolUse, root, name, event.as_view())
+    match fired.refusal
+        Some(why) => return Gate.Refused(refused(why))
+        None => pass
+    if allowed then Gate.Allowed else Gate.Go
+
+# Run the PostToolUse hooks on a call's `outcome`; a refusal's reason is
+# added to it.
+pub fn after_call(hooks: @Hooks, root: StrView, name: StrView, input: @Json, outcome: @&ToolOutcome)
+    if hooks.len() == 0
+        return
+    var event: String = tool_event(name, input)
+    event.push_str(",\"tool_response\":{\"output\":")
+    push_json_string(@&event, outcome.text.as_view())
+    event.push_str(if outcome.is_error then ",\"is_error\":true}" else ",\"is_error\":false}")
+    let fired: Fired = hooks.fire(HookPoint.PostToolUse, root, name, event.as_view())
+    match fired.refusal
+        Some(why) => format_into(@&outcome.text, "\n\nPostToolUse hook: {why.as_view()}")
+        None => pass
+
+fn tool_event(name: StrView, input: @Json) -> String
+    var event: String = string_from("\"tool_name\":")
+    push_json_string(@&event, name)
+    let rendered: String = input.to_string()
+    format_into(@&event, ",\"tool_input\":{rendered.as_view()}")
+    event
+
+fn refused(text: String) -> ToolOutcome
+    ToolOutcome { text: text, is_error: true, attachment: None }

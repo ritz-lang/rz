@@ -1,12 +1,16 @@
 # steven: a Claude client.
 #
-# `--fixture` runs the disconnected model. A positional prompt is one live
-# turn. With no prompt, steven is an interactive session: tools, skills from
+# `--fixture` runs the disconnected model. `-p` runs a prompt as one
+# unattended turn with the tools (lib.headless). A bare positional prompt
+# is one model call, without tools. With no prompt, steven is an interactive session: tools, skills from
 # the config directory, and a transcript. `--scripted FILE` feeds that
 # session from a JSON array of reply bodies and opens no connection.
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin, fd_stdout }
+import ritzlib.tty { is_terminal }
 import ritzlib.io { eprints, prints }
 import ritzlib.os.env { env_get }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
@@ -15,22 +19,39 @@ import ritzlib.strview { StrView }
 import lib.account {
     CONFIG_VAR, SHARE_VAR, WORKSPACE_VAR, account_token, config_dir_of, share_dir_of, workspace_of,
 }
-import lib.api { ApiError }
+import http.tcp { TcpStream }
+
+import dns.system { lookup_host }
+
+import grab.tcp_dial { dial_tcp }
+
+import tempest.load_tcp { load_over_tcp }
+
+import lib.api { ApiError, status_error }
 import lib.fixture { run_fixture }
-import lib.https { post_messages }
+import lib.https { MessagesReply, post_messages }
 import lib.redact { shown_text }
-import lib.repl {
-    Dirs, INTERACTIVE_ITERS, Launch, USAGE, UsageError, interactive_tokens, launch_from,
-    run_interactive,
-}
+import lib.launch { INTERACTIVE_ITERS, Launch, USAGE, UsageError, launch_from }
+import lib.repl { Dirs, open_transcript, run_interactive }
+import lib.control { StdinLines }
+import lib.headless { Answer, print_prompt, run_headless, run_streamed }
 import lib.scripted { scripted_from_file }
 import lib.session { LoopError, Session, run_user_turn, session_new }
 import lib.transport { Transport }
+import lib.mcp_http { HttpLink, HttpPost, HttpReply, post_with }
+import lib.mcp_sse { SSE_LISTEN_FLAG, listen }
+import lib.mcp_wire { McpError }
+import lib.web { Web }
 
 const EXIT_OK: i32 = 0
 const EXIT_FAIL: i32 = 1
+const STDIN_FD: i32 = 0
+# This binary, for the SSE listener it starts as a child.
+const SELF_EXE: StrView = "/proc/self/exe"
 
 pub fn main(args: Span<StrView>) -> i32
+    if args.len == 2 and args[1].eq(SSE_LISTEN_FLAG)
+        return listen_for_mcp()
     let launch: Launch = match launch_from(args)
         Ok(got) => got
         Err(why) => return usage(why)
@@ -42,6 +63,8 @@ pub fn main(args: Span<StrView>) -> i32
         if not launch.prompt.is_empty()
             text = launch.prompt.as_view()
         return finish(run_fixture(text))
+    if launch.print
+        return print_mode(@launch)
     if not launch.prompt.is_empty()
         return one_shot(@launch)
     interactive(@launch)
@@ -55,7 +78,7 @@ fn one_shot(launch: @Launch) -> i32
     var secret: String = token.clone()
     defer secret.secure_clear()
     var session = session_new(launch.model.as_view(), launch.max_tokens, 1)
-    var live: Live = Live { token: token }
+    var live: Live = Live { token: token, reply: None }
     defer live.token.secure_clear()
     let outcome: Result<String, LoopError> = run_user_turn(@&session, @&live, launch.prompt.as_view())
     match outcome
@@ -69,59 +92,166 @@ fn one_shot(launch: @Launch) -> i32
             eprint("steven: {shown.as_view()}\n")
             EXIT_FAIL
 
-fn interactive(launch: @Launch) -> i32
+# -p: one unattended turn with the tools, its answer on stdout. Piped
+# stdin is added to the prompt.
+fn print_mode(launch: @Launch) -> i32
+    var piped: String = string_new()
+    if not is_terminal(STDIN_FD) and not launch.input_stream
+        let input: Fd = fd_stdin()
+        match input.read_to_end(@&piped)
+            Ok(_) => pass
+            Err(e) =>
+                eprint("steven: stdin: {e.message()}\n")
+                return EXIT_FAIL
+    var prompt: String = string_new()
+    if not launch.input_stream
+        prompt = match print_prompt(launch.prompt.as_view(), piped.as_view())
+            Ok(p) => p
+            Err(why) => return usage(why)
     let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
         Ok(dir) => dir
         Err(e) => return fail_workspace(e)
-    let dirs: Dirs = Dirs {
-        workspace: workspace.as_view(),
-        config: config_dir_of(env_get(CONFIG_VAR)),
-        share: share_dir_of(env_get(SHARE_VAR)),
-    }
-    var session = session_new(launch.model.as_view(), interactive_tokens(launch), INTERACTIVE_ITERS)
-    let model: StrView = launch.model.as_view()
+    let dirs: Dirs = dirs_for(workspace.as_view())
+    var session = session_new(launch.model.as_view(), launch.interactive_tokens(), launch.turn_limit(INTERACTIVE_ITERS))
+    match open_transcript(@&session, launch, @dirs)
+        Ok(_) => pass
+        Err(why) =>
+            let msg: String = why.describe()
+            eprint("steven: {msg.as_view()}\n")
+            return EXIT_FAIL
     if not launch.scripted.is_empty()
-        return scripted(@&session, launch.scripted.as_view(), model, @dirs)
+        var script = match scripted_from_file(launch.scripted.as_view())
+            Ok(got) => got
+            Err(why) =>
+                let msg: String = why.describe()
+                eprint("steven: {msg.as_view()}\n")
+                return EXIT_FAIL
+        if launch.input_stream
+            var lines: StdinLines = StdinLines { lines: 0 }
+            return streamed(run_streamed(@&session, @&script, launch, @dirs, "", @&lines))
+        return printed(run_headless(@&session, @&script, launch, @dirs, prompt.as_view(), ""), "")
     var token: String = match account_token()
         Ok(got) => got
         Err(why) => return fail_account(why.message())
     var secret: String = token.clone()
     defer secret.secure_clear()
-    var live: Live = Live { token: token }
+    var live: Live = Live { token: token, reply: None }
     defer live.token.secure_clear()
-    run_interactive(@&session, @&live, secret.as_view(), model, @dirs)
+    session.set_web(Web { fetch: load_over_tcp })
+    session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: SELF_EXE })
+    if launch.input_stream
+        var lines: StdinLines = StdinLines { lines: 0 }
+        return streamed(run_streamed(@&session, @&live, launch, @dirs, secret.as_view(), @&lines))
+    printed(run_headless(@&session, @&live, launch, @dirs, prompt.as_view(), secret.as_view()), secret.as_view())
+
+# The exit code of an --input-format stream-json session: a failure when
+# its last turn failed.
+fn streamed(failed: bool) -> i32
+    if failed then EXIT_FAIL else EXIT_OK
+
+# Print -p's answer, `secret` redacted: stdout, or stderr when it failed
+# as text.
+fn printed(answer: Answer, secret: StrView) -> i32
+    let shown: String = shown_text(answer.text.as_view(), secret)
+    if not answer.failed
+        print("{shown.as_view()}\n")
+        return EXIT_OK
+    if shown.as_view().starts_with("{")
+        print("{shown.as_view()}\n")
+    else
+        eprint("steven: {shown.as_view()}\n")
+    EXIT_FAIL
+
+# The session's directories, the workspace borrowed from the caller.
+fn dirs_for(workspace: StrView) -> Dirs
+    Dirs {
+        workspace: workspace,
+        config: config_dir_of(env_get(CONFIG_VAR)),
+        share: share_dir_of(env_get(SHARE_VAR)),
+    }
+
+fn interactive(launch: @Launch) -> i32
+    let workspace: String = match workspace_of(env_get(WORKSPACE_VAR))
+        Ok(dir) => dir
+        Err(e) => return fail_workspace(e)
+    let dirs: Dirs = dirs_for(workspace.as_view())
+    var session = session_new(launch.model.as_view(), launch.interactive_tokens(), launch.turn_limit(INTERACTIVE_ITERS))
+    match open_transcript(@&session, launch, @dirs)
+        Ok(_) => pass
+        Err(why) =>
+            let msg: String = why.describe()
+            eprint("steven: {msg.as_view()}\n")
+            return EXIT_FAIL
+    if not launch.scripted.is_empty()
+        return scripted(@&session, launch, @dirs)
+    var token: String = match account_token()
+        Ok(got) => got
+        Err(why) => return fail_account(why.message())
+    var secret: String = token.clone()
+    defer secret.secure_clear()
+    var live: Live = Live { token: token, reply: None }
+    defer live.token.secure_clear()
+    session.set_web(Web { fetch: load_over_tcp })
+    session.tools.set_mcp_http(HttpLink { post: post_mcp, listener: SELF_EXE })
+    run_interactive(@&session, @&live, secret.as_view(), launch, @dirs)
+
+# The binary as an SSE MCP server's listener, for the MCP client of
+# another steven: it ends only when the stream does.
+fn listen_for_mcp() -> i32
+    var input: Fd = fd_stdin()
+    var output: Fd = fd_stdout()
+    let _: McpError = listen<TcpStream>(@&input, @&output, dial_tcp, lookup_host)
+    EXIT_FAIL
+
+# A POST to an HTTP MCP server, for the MCP client.
+fn post_mcp(request: @HttpPost) -> Result<HttpReply, McpError>
+    post_with<TcpStream>(request, dial_tcp, lookup_host)
 
 # The interactive session fed from the replies file at `path`. It sends
 # nothing, so it reads no account and has no bearer to redact.
-fn scripted(session: @&Session, path: StrView, model: StrView, dirs: @Dirs) -> i32
-    var script = match scripted_from_file(path)
+fn scripted(session: @&Session, launch: @Launch, dirs: @Dirs) -> i32
+    var script = match scripted_from_file(launch.scripted.as_view())
         Ok(got) => got
         Err(why) =>
             let msg: String = why.describe()
             eprint("steven: {msg.as_view()}\n")
             return EXIT_FAIL
-    run_interactive(session, @&script, "", model, dirs)
+    run_interactive(session, @&script, "", launch, dirs)
 
 fn fail_account(msg: String) -> i32
     eprint("steven: {msg.as_view()}\n")
     EXIT_FAIL
 
 # HTTPS as a Transport. The token stays here; a failure's text is redacted
-# again by main before it is printed.
+# again by main before it is printed. `reply` is the response being read.
 struct Live
     token: String
+    reply: Option<MessagesReply>
 
 impl Transport for Live
-    fn complete(self: @&Live, request: StrView) -> Result<String, ApiError>
-        match post_messages(self.token.as_view(), request)
-            Ok(http) =>
-                if http.status == 200
-                    return Ok(http.body)
-                var msg: String = string_new()
-                let status: i64 = http.status
-                format_into(@&msg, "http {status}: {http.body.as_view()}")
-                Err(ApiError.Remote(msg))
-            Err(e) => Err(ApiError.Remote(e.describe()))
+    fn send(self: @&Live, request: StrView) -> Result<(), ApiError>
+        self.reply = None
+        var reply: MessagesReply = match post_messages(self.token.as_view(), request)
+            Ok(r) => r
+            Err(e) => return Err(ApiError.Remote(e.describe()))
+        if reply.status == 200
+            self.reply = Some(reply)
+            return Ok(())
+        let body: String = match reply.rest()
+            Ok(b) => b
+            Err(e) => e.describe()
+        var msg: String = string_new()
+        let status: i64 = reply.status
+        format_into(@&msg, "http {status}: {body.as_view()}")
+        Err(status_error(status, msg))
+
+    fn next_chunk(self: @&Live) -> Result<Option<String>, ApiError>
+        match @&self.reply
+            Some(reply) =>
+                match reply.next()
+                    Ok(piece) => Ok(piece)
+                    Err(e) => Err(ApiError.Remote(e.describe()))
+            None => Ok(None)
 
 fn finish(outcome: Result<String, LoopError>) -> i32
     match outcome
