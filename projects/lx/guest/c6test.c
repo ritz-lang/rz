@@ -5,8 +5,8 @@
  * "c6: <name> ok" or "c6: <name> FAIL <detail>"; the last line is
  * "c6: done <passed>/<checks>" and the exit status is 0 only when all pass.
  *
- * gcc -static -nostdlib -fno-pie -no-pie -O2 -fno-stack-protector \
- *     -ffreestanding -o c6test c6test.c
+ * gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 \
+ *     -fno-stack-protector -ffreestanding -o c6test c6test.c
  */
 
 typedef unsigned long u64;
@@ -67,6 +67,9 @@ typedef unsigned int u32;
 #define SYS_pwritev2 328
 #define SYS_io_setup 206
 #define SYS_pidfd_open 434
+#define SYS_getrandom 318
+#define SYS_arch_prctl 158
+#define ARCH_GET_FS 0x1003
 
 #define EAGAIN 11
 #define EPERM 1
@@ -341,6 +344,60 @@ static void test_epoll_wakes_before_its_timer(void) {
     sys1(SYS_close, tfd);
     sys1(SYS_close, efd);
     sys1(SYS_close, ep);
+}
+
+/* Pages a fork leaves shared, copy-on-write, between parent and child. */
+#define COW_FILL 'P'
+static char cow_read[4096] __attribute__((aligned(4096)));
+static char cow_dents[4096] __attribute__((aligned(4096)));
+static char cow_random[4096] __attribute__((aligned(4096)));
+static char cow_clock[4096] __attribute__((aligned(4096)));
+static char cow_pread[4096] __attribute__((aligned(4096)));
+static char cow_fs[4096] __attribute__((aligned(4096)));
+
+/* The first byte of `n` in `page` that is not COW_FILL, or -1. */
+static i64 cow_changed(const char *page, i64 n) {
+    for (i64 i = 0; i < n; i++) {
+        if (page[i] != COW_FILL) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* A host call that writes into a page the child still shares with its
+ * parent writes the child's copy: the parent's stays as it was. */
+static void test_host_writes_break_cow(void) {
+    for (i64 i = 0; i < 4096; i++) {
+        cow_read[i] = COW_FILL;
+        cow_dents[i] = COW_FILL;
+        cow_random[i] = COW_FILL;
+        cow_clock[i] = COW_FILL;
+        cow_pread[i] = COW_FILL;
+        cow_fs[i] = COW_FILL;
+    }
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 exe = sys2(SYS_open, "/proc/self/exe", 0);
+        sys3(SYS_read, exe, cow_read, 4);
+        sys4(SYS_pread64, exe, cow_pread, 4, 0);
+        sys1(SYS_close, exe);
+        sys2(SYS_arch_prctl, ARCH_GET_FS, cow_fs);
+        i64 root = sys2(SYS_open, "/", 0x10000);
+        sys3(SYS_getdents64, root, cow_dents, sizeof(cow_dents));
+        sys1(SYS_close, root);
+        sys3(SYS_getrandom, cow_random, 64, 0);
+        sys2(SYS_clock_gettime, 1, cow_clock);
+        sys1(SYS_exit, 0);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("fork: child's host read leaves parent's page", cow_changed(cow_read, 4) < 0, cow_changed(cow_read, 4));
+    check("fork: child's getdents leaves parent's page", cow_changed(cow_dents, 4096) < 0, cow_changed(cow_dents, 4096));
+    check("fork: child's getrandom leaves parent's page", cow_changed(cow_random, 64) < 0, cow_changed(cow_random, 64));
+    check("fork: child's clock_gettime leaves parent's page", cow_changed(cow_clock, 16) < 0, cow_changed(cow_clock, 16));
+    check("fork: child's pread leaves parent's page", cow_changed(cow_pread, 4) < 0, cow_changed(cow_pread, 4));
+    check("fork: child's arch_prctl(ARCH_GET_FS) leaves parent's page", cow_changed(cow_fs, 8) < 0, cow_changed(cow_fs, 8));
 }
 
 /* select with no limit wakes when a timerfd in its read set falls due. */
@@ -643,6 +700,7 @@ int main(void) {
     test_epoll();
     test_epoll_oneshot_timer_quiet();
     test_epoll_wakes_before_its_timer();
+    test_host_writes_break_cow();
     test_select_timerfd();
     test_signalfd();
     test_prctl();
