@@ -30,6 +30,7 @@ typedef unsigned int u32;
 #define SYS_madvise 28
 #define SYS_nanosleep 35
 #define SYS_getpid 39
+#define SYS_getppid 110
 #define SYS_exit 60
 #define SYS_kill 62
 #define SYS_readlink 89
@@ -615,6 +616,8 @@ struct ksigaction {
 };
 
 #define SA_RESTORER 0x04000000
+#define SA_RESTART 0x10000000
+#define SA_RESETHAND 0x80000000
 
 /* The return path of a signal handler: rt_sigreturn. */
 void c6_restore(void);
@@ -687,11 +690,105 @@ static void test_startup(void) {
     u64 none = 0;
     r = sys2(SYS_rt_sigsuspend, &none, 8);
     check("rt_sigsuspend takes the pending signal", r == -EINTR, r);
+    check("rt_sigsuspend ran the handler", usr2_seen == 1, usr2_seen);
     u64 still = 0;
     sys4(SYS_rt_sigprocmask, 0, 0, &still, 8);
     check("rt_sigsuspend restores the mask", (still & block) != 0, (i64)still);
     i64 n = slurp("/proc/sys/vm/overcommit_memory");
     check("/proc/sys/vm/overcommit_memory", n == 2 && buf[0] == '0', n);
+}
+
+static volatile int usr1_count;
+
+static void on_usr1(int sig) {
+    (void)sig;
+    usr1_count++;
+}
+
+/* Install `handler` for `sig` with `flags`, as musl's sigaction does. */
+static i64 set_handler(int sig, void (*handler)(int), u64 flags) {
+    struct ksigaction act = {handler, flags | SA_RESTORER, c6_restore, 0};
+    return sys4(SYS_rt_sigaction, sig, &act, 0, 8);
+}
+
+static void set_default(int sig) {
+    struct ksigaction act = {0, 0, 0, 0};
+    sys4(SYS_rt_sigaction, sig, &act, 0, 8);
+}
+
+/* The wait status of `child`, once it ends. */
+static int status_of(i64 child) {
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return status;
+}
+
+/* Fork a child that waits 50 ms, sends SIGUSR1 to its parent and then,
+ * when `then_write` holds, writes one byte to `fd`. */
+static i64 poke_parent(i64 fd, int then_write) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        sys2(SYS_kill, sys0(SYS_getppid), 10);
+        if (then_write) {
+            sleep_ms(50);
+            sys3(SYS_write, fd, "x", 1);
+        }
+        sys1(SYS_exit, 0);
+    }
+    return child;
+}
+
+/* Caught signals run their handlers, as Linux runs them. */
+static void test_handlers(void) {
+    usr1_count = 0;
+    i64 r = set_handler(10, on_usr1, 0);
+    i64 sent = sys2(SYS_kill, sys0(SYS_getpid), 10);
+    check("a SIGUSR1 handler runs and returns", r == 0 && sent == 0 && usr1_count == 1, usr1_count);
+
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        usr1_count = 0;
+        set_handler(10, on_usr1, SA_RESETHAND);
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        if (usr1_count != 1) {
+            sys1(SYS_exit, 3);
+        }
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        sys1(SYS_exit, 4);
+    }
+    int status = status_of(child);
+    check("SA_RESETHAND: the second SIGUSR1 kills", (status & 0x7f) == 10, status);
+
+    int ends[2];
+    sys1(SYS_pipe, ends);
+    char got = 0;
+    usr1_count = 0;
+    set_handler(10, on_usr1, 0);
+    child = poke_parent(ends[1], 0);
+    r = sys3(SYS_read, ends[0], &got, 1);
+    check("a handler interrupts a blocking read: EINTR", r == -EINTR && usr1_count == 1, r);
+    status_of(child);
+
+    usr1_count = 0;
+    set_handler(10, on_usr1, SA_RESTART);
+    child = poke_parent(ends[1], 1);
+    r = sys3(SYS_read, ends[0], &got, 1);
+    check("SA_RESTART: the read runs again and gets the byte", r == 1 && got == 'x' && usr1_count == 1, r);
+    status_of(child);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+
+    usr1_count = 0;
+    set_handler(10, on_usr1, 0);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        sys1(SYS_exit, usr1_count == 1 ? 0 : 5);
+    }
+    status = status_of(child);
+    check("a fork child runs the handler it inherited", status == 0, status);
+    set_default(10);
 }
 
 int main(void) {
@@ -711,6 +808,7 @@ int main(void) {
     test_proc();
     test_limits();
     test_startup();
+    test_handlers();
     out("c6: done ");
     out_num(passed);
     out("/");
