@@ -275,20 +275,74 @@ pub fn plan_drop_from<D: NodeStore + RootSink, A: Space>(
 ) -> Result<(), FileError>
     var index: u64 = from
     loop
-        let key: [17]u8 = extent_key(ino, index)?
-        let item: Item = match g.seek(@key)
-            Ok(found) =>
-                match found
-                    Some(it) => it
-                    None => return Ok(())
-            Err(e) => return Err(FileError.Txg(e))
-        if not same_file_extent(@item.key, @key)
-            return Ok(())
-        let found: ExtentKey = match extent_key_decode(item.key[0..EXTENT_KEY_SIZE])
-            Ok(k) => k
-            Err(e) => return Err(FileError.Format(e))
-        let edge: Edge = edge_of_value(@item.value)?
-        plan.changes.push(Change { index: found.index, old: Some(edge), new: None })
+        let found: ExtentKey = match plan_next_drop(plan, g, ino, index)?
+            Some(k) => k
+            None => return Ok(())
         index = match checked_add(found.index, 1)
             Some(next) => next
             None => return Ok(())
+
+# Whether records are left once a bounded drop's plan is applied.
+pub enum Remaining
+    Nothing
+    More
+
+# Plan at most `limit` of the inode's stored records removed, lowest index
+# first; whether any is left past them.
+pub fn plan_drop_some<D: NodeStore + RootSink, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    limit: i64,
+) -> Result<Remaining, FileError>
+    var index: u64 = 0
+    var planned: i64 = 0
+    loop
+        if planned == limit
+            let more: bool = extent_at_or_after(g, ino, index)?
+            return Ok(if more then Remaining.More else Remaining.Nothing)
+        let found: ExtentKey = match plan_next_drop(plan, g, ino, index)?
+            Some(k) => k
+            None => return Ok(Remaining.Nothing)
+        planned += 1
+        index = match checked_add(found.index, 1)
+            Some(next) => next
+            None => return Ok(Remaining.Nothing)
+
+# True when the inode stores a record at `index` or past it.
+fn extent_at_or_after<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    index: u64,
+) -> Result<bool, FileError>
+    let key: [17]u8 = extent_key(ino, index)?
+    match g.seek(@key)
+        Ok(found) =>
+            match found
+                Some(item) => Ok(same_file_extent(@item.key, @key))
+                None => Ok(false)
+        Err(e) => Err(FileError.Txg(e))
+
+# Plan the first stored record at `index` or past it removed; its key, or
+# None when there is none.
+fn plan_next_drop<D: NodeStore + RootSink, A: Space>(
+    plan: @&Plan,
+    g: @&Groups<D, A>,
+    ino: u64,
+    index: u64,
+) -> Result<Option<ExtentKey>, FileError>
+    let key: [17]u8 = extent_key(ino, index)?
+    let item: Item = match g.seek(@key)
+        Ok(found) =>
+            match found
+                Some(it) => it
+                None => return Ok(None)
+        Err(e) => return Err(FileError.Txg(e))
+    if not same_file_extent(@item.key, @key)
+        return Ok(None)
+    let found: ExtentKey = match extent_key_decode(item.key[0..EXTENT_KEY_SIZE])
+        Ok(k) => k
+        Err(e) => return Err(FileError.Format(e))
+    let edge: Edge = edge_of_value(@item.value)?
+    plan.changes.push(Change { index: found.index, old: Some(edge), new: None })
+    Ok(Some(found))

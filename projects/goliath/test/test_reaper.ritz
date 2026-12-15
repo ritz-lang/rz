@@ -1,0 +1,420 @@
+# The reaper on a pool: an unlinked file becomes an orphan, its records go
+# a bounded number per group, its space comes back FREE_DELAY groups after
+# the last, a file held open is passed over until its last close, a mount
+# carries on with the orphans it finds, and `pool_check` tells an orphan
+# from a leak.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import goliath.pool_check { Finding }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.record { orphan_key }
+import goliath.txg { Groups, FREE_DELAY }
+import goliath.file_data { file_create, file_write, file_unlink, file_stat }
+import goliath.file_records { FileError, extent_of }
+import goliath.reaper { Reaped, NothingHeld, REAP_RECORDS, reap, next_orphan }
+import goliath.volume { Volume, VolumeError, FileHandle }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool {
+    SMALL_RECORDS, formatted_set, opened, findings, checks_clean, small_records
+}
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const INO: u64 = 5
+const T1: i64 = 1000
+
+# A file of `records` small records as inode `ino`, in the open group.
+[[test_helper]]
+fn file_of(g: @&Pool, ino: u64, records: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    let data: Vec<u8> = bytes_of(records * SMALL_RECORDS, ino as i64)
+    match file_write(g, ino, 0, data[0..data.len()], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Pool)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+[[test_helper]]
+fn unlinked(g: @&Pool, ino: u64)
+    match file_unlink(g, ino, at(3))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "unlink"
+
+# One reap of at most `budget` records with nothing held.
+[[test_helper]]
+fn reaped(g: @&Pool, budget: i64) -> Reaped
+    match reap(g, @NothingHeld {}, budget)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "reap"
+            Reaped { records: 0, finished: 0 }
+
+[[test_helper]]
+fn orphan_at(g: @&Pool, from: u64) -> Option<u64>
+    match next_orphan(g, from)
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the orphans read"
+            None
+
+[[test_helper]]
+fn first_orphan_is(g: @&Pool, ino: u64) -> bool
+    match orphan_at(g, 0)
+        Some(o) => o == ino
+        None => false
+
+[[test_helper]]
+fn links_of(g: @&Pool, ino: u64) -> u32
+    match file_stat(g, ino)
+        Ok(node) => node.links
+        Err(_) =>
+            assert false, "stat"
+            0
+
+[[test_helper]]
+fn gone(g: @&Pool, ino: u64) -> bool
+    match file_stat(g, ino)
+        Ok(_) => false
+        Err(why) =>
+            match why
+                FileError.NotFound(n) => n == ino
+                _ => false
+
+[[test_helper]]
+fn has_record(g: @&Pool, ino: u64, index: u64) -> bool
+    match extent_of(g, ino, index)
+        Ok(e) => e.is_some()
+        Err(_) =>
+            assert false, "the extent reads"
+            false
+
+[[test]]
+fn test_reaper_unlink_orphans_the_inode_and_keeps_its_records() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 3)
+    commit(@&g)
+    unlinked(@&g, INO)
+    assert links_of(@&g, INO) == 0, "no link left"
+    assert first_orphan_is(@&g, INO), "an Orphan item names it"
+    assert has_record(@&g, INO, 2), "its records stay until the reaper takes them"
+    commit(@&g)
+    checks_clean(g.device().all())
+    match file_unlink(@&g, INO, at(4))
+        Ok(_) =>
+            assert false, "an orphan has no link to drop"
+        Err(why) =>
+            match why
+                FileError.NotFound(n) =>
+                    assert n == INO, "names the inode"
+                _ =>
+                    assert false, "NotFound"
+    0
+
+[[test]]
+fn test_reaper_drops_at_most_its_budget_and_finishes_with_the_last_record() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 4)
+    commit(@&g)
+    unlinked(@&g, INO)
+    let first: Reaped = reaped(@&g, 3)
+    assert first.records == 3, "the budget"
+    assert first.finished == 0, "a record is left"
+    assert has_record(@&g, INO, 3), "the highest index goes last"
+    assert not has_record(@&g, INO, 0), "lowest first"
+    let second: Reaped = reaped(@&g, 3)
+    assert second.records == 1, "the last record"
+    assert second.finished == 1, "the inode goes with its last record"
+    assert gone(@&g, INO), "the inode is gone"
+    assert orphan_at(@&g, 0).is_none(), "and its Orphan item"
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_reaper_finishes_an_orphan_whose_records_fill_the_budget_exactly() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 4)
+    unlinked(@&g, INO)
+    let r: Reaped = reaped(@&g, 4)
+    assert r.records == 4, "every record"
+    assert r.finished == 1, "finished in the same group"
+    assert gone(@&g, INO), "the inode is gone"
+    0
+
+[[test]]
+fn test_reaper_takes_orphans_in_key_order_across_one_budget() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, 6, 3)
+    file_of(@&g, 5, 2)
+    commit(@&g)
+    unlinked(@&g, 6)
+    unlinked(@&g, 5)
+    let r: Reaped = reaped(@&g, 4)
+    assert r.records == 4, "the budget spans both"
+    assert r.finished == 1, "the lower one finishes"
+    assert gone(@&g, 5), "5 first"
+    assert first_orphan_is(@&g, 6), "6 is left"
+    assert not has_record(@&g, 6, 1), "two of its records went"
+    assert has_record(@&g, 6, 2), "one is left"
+    0
+
+[[test]]
+fn test_reaper_removes_an_inline_orphan_at_once() -> i32
+    var g: Pool = opened(formatted_set(1))
+    match file_create(@&g, INO, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    unlinked(@&g, INO)
+    let r: Reaped = reaped(@&g, 1)
+    assert r.records == 0, "no record"
+    assert r.finished == 1, "the inode goes"
+    assert gone(@&g, INO), "gone"
+    0
+
+[[test]]
+fn test_reaper_unlink_of_ten_budgets_is_bounded_per_group_and_frees_its_space() -> i32
+    var g: Pool = opened(formatted_set(1))
+    commit(@&g)
+    for _ in 0..FREE_DELAY
+        commit(@&g)
+    let empty: i64 = g.space().free_blocks()
+    file_of(@&g, INO, 10 * REAP_RECORDS)
+    commit(@&g)
+    let full: i64 = g.space().free_blocks()
+    assert full <= empty - 10 * REAP_RECORDS, "the records take a block each"
+    unlinked(@&g, INO)
+    commit(@&g)
+    var groups: i64 = 0
+    while orphan_at(@&g, 0).is_some()
+        let r: Reaped = reaped(@&g, REAP_RECORDS)
+        assert r.records <= REAP_RECORDS, "a group drops at most the budget"
+        commit(@&g)
+        groups += 1
+        assert g.space().free_blocks() < empty, "nothing comes back before FREE_DELAY groups"
+    assert groups == 10, "ten groups of the budget"
+    assert gone(@&g, INO), "the inode went with the last record"
+    for _ in 0..FREE_DELAY
+        commit(@&g)
+    assert g.space().free_blocks() == empty, "every block is back"
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_reaper_resumes_after_a_remount() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 5)
+    commit(@&g)
+    unlinked(@&g, INO)
+    reaped(@&g, 2)
+    commit(@&g)
+    var again: Pool = opened(g.close().close())
+    assert first_orphan_is(@&again, INO), "the mount finds the orphan by key"
+    assert not has_record(@&again, INO, 1), "what was reaped stays reaped"
+    let r: Reaped = reaped(@&again, 10)
+    assert r.records == 3, "the rest"
+    assert r.finished == 1, "and the inode"
+    commit(@&again)
+    checks_clean(again.device().all())
+    0
+
+# --- pool_check: an orphan is reachable, a lost inode is a leak --------------
+
+fn has_unreaped(found: @Vec<Finding>, ino: u64) -> bool
+    for i in 0..found.len()
+        match found[i]
+            Finding.Unreaped(_, n) =>
+                if n == ino
+                    return true
+            _ => pass
+    false
+
+fn has_orphan_fault(found: @Vec<Finding>, ino: u64) -> bool
+    for i in 0..found.len()
+        match found[i]
+            Finding.Orphan(_, n) =>
+                if n == ino
+                    return true
+            _ => pass
+    false
+
+[[test]]
+fn test_reaper_check_finds_an_unlinked_inode_with_no_orphan_item() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 2)
+    unlinked(@&g, INO)
+    let key: [17]u8 = orphan_key(INO)
+    match g.remove(@key)
+        Ok(found) =>
+            assert found, "the Orphan item was there"
+        Err(_) =>
+            assert false, "remove"
+    commit(@&g)
+    let found: Vec<Finding> = findings(g.device().all())
+    assert has_unreaped(@found, INO), "nothing reaches it to reap"
+    0
+
+[[test]]
+fn test_reaper_check_finds_an_orphan_item_naming_no_unlinked_inode() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 1)
+    let none: [0]u8 = []
+    for object in [INO, 99]
+        let key: [17]u8 = orphan_key(object)
+        match g.insert(@key, @none)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "insert"
+    commit(@&g)
+    let found: Vec<Finding> = findings(g.device().all())
+    assert has_orphan_fault(@found, INO), "an inode with its link"
+    assert has_orphan_fault(@found, 99), "no inode at all"
+    assert not has_unreaped(@found, INO), "a linked inode is no leak"
+    0
+
+# --- Volume: open handles hold a file from the reaper ------------------------
+
+[[test_helper]]
+fn fresh() -> Vol
+    match Volume.open(opened(formatted_set(1)), T1)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn vol_commit(v: @&Vol)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+[[test_helper]]
+fn opened_file(v: @&Vol, path: StrView) -> FileHandle
+    match v.open_file(path)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "open"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn read_whole(v: @&Vol, h: @FileHandle, len: i64) -> Vec<u8>
+    var out: Vec<u8> = bytes_of(len, 0)
+    match v.read_at(h, 0, out[0..len])
+        Ok(n) =>
+            assert n == len, "the whole file"
+        Err(_) =>
+            assert false, "read through the handle"
+    out
+
+[[test_helper]]
+fn closed(v: @&Vol, h: FileHandle)
+    match v.close_file(h)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "close"
+
+[[test]]
+fn test_reaper_waits_for_the_last_close_of_an_unlinked_file() -> i32
+    var v: Vol = fresh()
+    let data: Vec<u8> = bytes_of(300000, 4)
+    match v.write("/f", data[0..data.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    vol_commit(@&v)
+    let one: FileHandle = opened_file(@&v, "/f")
+    let two: FileHandle = opened_file(@&v, "/f")
+    match v.remove("/f", T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove"
+    match v.stat("/f")
+        Ok(_) =>
+            assert false, "the name is gone"
+        Err(why) =>
+            match why
+                VolumeError.NotFound => pass
+                _ =>
+                    assert false, "NotFound"
+    for _ in 0..FREE_DELAY + 1
+        vol_commit(@&v)
+    same(@read_whole(@&v, @one, data.len()), @data)
+    closed(@&v, one)
+    vol_commit(@&v)
+    same(@read_whole(@&v, @two, data.len()), @data)
+    assert orphan_at(v.groups(), 0).is_some(), "held by the last handle"
+    closed(@&v, two)
+    vol_commit(@&v)
+    assert orphan_at(v.groups(), 0).is_none(), "reaped after the last close"
+    checks_clean(v.groups().device().all())
+    0
+
+[[test]]
+fn test_reaper_open_file_refuses_what_is_not_a_regular_file() -> i32
+    var v: Vol = fresh()
+    match v.make_dir("/d", 0x1ED, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "mkdir"
+    match v.open_file("/d")
+        Ok(_) =>
+            assert false, "a directory"
+        Err(why) =>
+            match why
+                VolumeError.IsADirectory => pass
+                _ =>
+                    assert false, "IsADirectory"
+    match v.open_file("/missing")
+        Ok(_) =>
+            assert false, "nothing there"
+        Err(why) =>
+            match why
+                VolumeError.NotFound => pass
+                _ =>
+                    assert false, "NotFound"
+    0
+
+[[test]]
+fn test_reaper_a_closed_handle_is_refused_not_open() -> i32
+    var v: Vol = fresh()
+    let data: Vec<u8> = bytes_of(10, 1)
+    match v.write("/f", data[0..data.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    let h: FileHandle = opened_file(@&v, "/f")
+    let ino: u64 = h.ino
+    closed(@&v, h)
+    var out: Vec<u8> = bytes_of(10, 0)
+    match v.read_at(@FileHandle { ino: ino }, 0, out[0..10])
+        Ok(_) =>
+            assert false, "no handle on the file is open"
+        Err(why) =>
+            match why
+                VolumeError.NotOpen => pass
+                _ =>
+                    assert false, "NotOpen"
+    match v.close_file(FileHandle { ino: ino })
+        Ok(_) =>
+            assert false, "closed already"
+        Err(why) =>
+            match why
+                VolumeError.NotOpen => pass
+                _ =>
+                    assert false, "NotOpen"
+    0

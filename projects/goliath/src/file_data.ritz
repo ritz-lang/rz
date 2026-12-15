@@ -19,7 +19,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.format { FormatError }
 import goliath.ref { Edge }
-import goliath.record { RecordSize, record_size_valid }
+import goliath.record { RecordSize, record_size_valid, orphan_key }
 import goliath.tree { NodeStore }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.inode {
@@ -434,9 +434,10 @@ pub fn file_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
             return Err(e)
     finish(@plan, g, ino, @loaded, r, new_size, at)
 
-# Drop one of the file's or symbolic link's links. With its last link the inode and every
-# record go in the open group, each record's blocks once no committed tree
-# reaches them.
+# Drop one of the file's or symbolic link's links. With its last link the
+# inode keeps its bytes at link count zero and gets an Orphan item, all in
+# the open group: the reaper (reaper.ritz) drops its records and the inode
+# in later groups. An orphan has no link to drop and is refused NotFound.
 pub fn file_unlink<D: NodeStore + RootSink, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
@@ -446,18 +447,18 @@ pub fn file_unlink<D: NodeStore + RootSink, A: Space>(
     match loaded.node.kind
         File | Symlink => pass
         Directory => return Err(FileError.NotAFile(ino))
-    if loaded.node.links > 1
-        var node: Inode = loaded.node
-        node.links -= 1
-        node.ctime_ns = at.time_ns
-        node.change = at.change
-        return store(g, ino, @node, loaded.data())
-    if not loaded.inline()
-        var plan: Plan = Plan.new()
-        plan_drop_from(@&plan, g, ino, 0)?
-        plan_apply(@plan, g, ino)?
-    let key: [17]u8 = key_of(ino)?
-    match g.remove(@key)
+    if loaded.node.links == 0
+        return Err(FileError.NotFound(ino))
+    var node: Inode = loaded.node
+    node.links -= 1
+    node.ctime_ns = at.time_ns
+    node.change = at.change
+    store(g, ino, @node, loaded.data())?
+    if node.links > 0
+        return Ok(())
+    let orphan: [17]u8 = orphan_key(ino)
+    let none: Vec<u8> = vec_zeroed<u8>(0)
+    match g.insert(@orphan, none[0..0])
         Ok(_) => Ok(())
         Err(e) => Err(FileError.Txg(e))
 

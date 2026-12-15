@@ -433,9 +433,24 @@ the proposal (5.7):
 
 `Inode` is kind 1, `Parent` kind 2, `Dirent` kind 4 and `Extent` kind 5.
 The intent log's head is kind 6, the one item keyed (0, 6, 0): object 0 is
-the dataset itself, since no inode is 0 (section 8, "The intent log"). The
-other kinds take their numbers when the dataset tree first encodes them,
-and that change adds them to this table.
+the dataset itself, since no inode is 0 (section 8, "The intent log").
+`Orphan` is kind 7, keyed (0, 7, ino) with an empty value. The other kinds
+take their numbers when the dataset tree first encodes them, and that
+change adds them to this table.
+
+Unlinking the last name of a file or symbolic link sets its link count to
+zero and adds its Orphan item in the same group; the inode keeps its bytes
+and records, so a handle open on it reads on. Each group, before it
+closes, the reaper (`src/reaper.ritz`) takes the orphans in key order and
+drops their Extent items and records, at most `REAP_RECORDS` a group, lowest
+index first; the group that drops an object's last record also removes its
+other items and its Orphan item. An orphan an open handle holds is passed
+over until the last close. Open handles live in memory only, so after a
+crash or an unmount the mount finds every orphan by key and the reaper
+carries on. Replaying an unlink from the intent log leaves the orphan for
+the reaper. `pool_check` reports an inode with no link and no Orphan item
+(`Unreaped`: nothing reaches it to reap) and an Orphan item that names no
+unlinked inode (`Orphan`).
 
 A Dirent item is keyed (directory, 4, name hash) and a Parent item
 (child, 2, offset), the offset being the name hash plus the parent

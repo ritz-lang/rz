@@ -11,9 +11,12 @@
 # open. Permissions are stored and reported, never checked (decision 7).
 # Symbolic links are never followed here: a path through one is refused with
 # NotADirectory, and `first_link` is how a caller finds the link to follow.
+# A file handle keeps a file readable after its last name goes; `commit`
+# reaps the orphans no handle holds (reaper.ritz) before the group closes.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.endian { endian_read_u64_be }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
@@ -32,6 +35,7 @@ import goliath.names { NameError, SipNames }
 import goliath.record { RecordSize, link_key }
 import goliath.tree { NodeStore, Item }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
+import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap }
 
 # The permission bits a mode may carry (07777).
 pub const MODE_MASK: u32 = 0xFFF
@@ -66,6 +70,7 @@ pub enum VolumeError
     TooLarge
     NoSpace
     Io
+    NotOpen                 # a file handle already closed
 
 # What a path is.
 pub struct VolumeStat
@@ -189,6 +194,36 @@ struct SplitPath
     dir: StrView
     leaf: StrView
 
+# An open regular file: reads through it keep working after its last name
+# goes, and the reaper leaves the file until the last handle is closed.
+pub struct FileHandle
+    ino: u64
+
+# The inodes handles hold, each with its count of handles, in memory only:
+# none survives a crash or an unmount, so a mount reaps every orphan.
+struct OpenFiles
+    counts: HashMapI64
+
+impl OpenFiles
+    fn take(self: @&OpenFiles, ino: u64)
+        let n: i64 = self.counts.get(ino as i64).unwrap_or(0)
+        self.counts.insert(ino as i64, n + 1)
+
+    # Drop one handle on `ino`; false when none is open.
+    fn give_back(self: @&OpenFiles, ino: u64) -> bool
+        let n: i64 = match self.counts.get(ino as i64)
+            Some(c) => c
+            None => return false
+        if n == 1
+            self.counts.remove(ino as i64)
+        else
+            self.counts.insert(ino as i64, n - 1)
+        true
+
+impl Holds for OpenFiles
+    fn holds(self: @OpenFiles, object: u64) -> bool
+        self.counts.contains(object as i64)
+
 # The paths of one pool's directory tree, over its open groups `g`.
 pub struct Volume<D, A>
     g: Groups<D, A>
@@ -196,6 +231,7 @@ pub struct Volume<D, A>
     next_ino: u64
     newest_ns: i64
     records: RecordSize
+    open: OpenFiles
 
 impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # The volume over `g`, the pool's open groups. An empty tree gets its
@@ -207,6 +243,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             next_ino: ROOT_INO + 1,
             newest_ns: 0,
             records: RecordSize.standard(),
+            open: OpenFiles { counts: hashmap_i64_new() },
         }
         match file_stat(@&v.g, ROOT_INO)
             Ok(_) => pass
@@ -231,9 +268,39 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     pub fn newest_ns(self: @Volume<D, A>) -> i64
         self.newest_ns
 
-    # Make every change so far durable.
+    # Reap the orphans no handle holds, REAP_RECORDS records at most, then
+    # make every change so far durable.
     pub fn commit(self: @&Volume<D, A>) -> Result<Committed, VolumeError>
+        via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
         via_txg<Committed>(self.g.commit())
+
+    # A handle on the regular file at `path`.
+    pub fn open_file(self: @&Volume<D, A>, path: StrView) -> Result<FileHandle, VolumeError>
+        let found: Child = self.resolve(path)?
+        match found.kind
+            File => pass
+            Directory => return Err(VolumeError.IsADirectory)
+            Symlink => return Err(VolumeError.NotAFile)
+        self.open.take(found.ino)
+        Ok(FileHandle { ino: found.ino })
+
+    # Copy the bytes of the file `h` holds from `off` into `out`; the count
+    # copied, short at the end of the file. NotOpen once no handle on the
+    # file is open.
+    pub fn read_at(
+        self: @&Volume<D, A>,
+        h: @FileHandle,
+        off: u64,
+        out: [u8],
+    ) -> Result<i64, VolumeError>
+        if not self.open.holds(h.ino)
+            return Err(VolumeError.NotOpen)
+        via_file<i64>(file_read(@&self.g, h.ino, off, out))
+
+    # Give the handle back; NotOpen when no handle on its file is open. The
+    # last one closed lets the reaper take a file whose names are gone.
+    pub fn close_file(self: @&Volume<D, A>, h: FileHandle) -> Result<(), VolumeError>
+        if self.open.give_back(h.ino) then Ok(()) else Err(VolumeError.NotOpen)
 
     fn stamp(self: @Volume<D, A>, now: i64) -> Stamp
         Stamp { time_ns: now, change: self.g.open_txg() }

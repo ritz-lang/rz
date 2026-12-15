@@ -24,8 +24,9 @@ import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, LABEL_COUNT }
 import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
 import goliath.label { PoolLabel, label_verify }
 import goliath.record {
-    MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks, record_matches
+    MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks, record_matches, orphan_key_decode
 }
+import goliath.inode { inode_key_decode, inode_decode }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring { DeviceError, LabelDevice, RingError, label_byte, ring_import }
 import goliath.chunk { ChunkItem }
@@ -65,6 +66,8 @@ pub enum Finding
     Bitmap(i64, i64, SpaceError)    # device, chunk, why its bitmap is wrong
     Stray(i64, u64)             # a block the pool holds that lies in no chunk
     LogHead(i64, Laddr, FormatError)    # the log head item of the node there does not decode
+    Unreaped(i64, u64)          # an inode with no link and no Orphan item: nothing reaps it
+    Orphan(i64, u64)            # an Orphan item that names no inode without links
 
 impl Finding
     # One line naming the fault and where it is.
@@ -111,6 +114,10 @@ impl Finding
                 format_into(@&out, "device {d}: space: block {b} lies in no chunk")
             Finding.LogHead(d, at, _) =>
                 format_into(@&out, "device {d}: node {at.block}: the log head does not decode")
+            Finding.Unreaped(d, ino) =>
+                format_into(@&out, "device {d}: inode {ino}: no link and no Orphan item")
+            Finding.Orphan(d, ino) =>
+                format_into(@&out, "device {d}: orphan {ino}: no inode without links")
         out
 
 # The runs some states hold on one device, each once. A node already in
@@ -120,10 +127,18 @@ pub struct Held
     runs: Vec<BlockRun>
     starts: HashMapI64          # first block of each run, to its length
     log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
+    unlinked: Vec<u64>          # inodes with no link, in the nodes walked
+    orphans: Vec<u64>           # objects the Orphan items walked name
 
 impl Held
     pub fn new() -> Held
-        Held { runs: vec_new<BlockRun>(), starts: hashmap_i64_new(), log_runs: vec_new<BlockRun>() }
+        Held {
+            runs: vec_new<BlockRun>(),
+            starts: hashmap_i64_new(),
+            log_runs: vec_new<BlockRun>(),
+            unlinked: vec_new<u64>(),
+            orphans: vec_new<u64>(),
+        }
 
     # True when a run starting at `block` is in the set.
     pub fn has(self: @Held, block: i64) -> bool
@@ -200,6 +215,8 @@ pub fn pool_check<D: LabelDevice + NodeStore>(devs: [D]) -> Result<Vec<Finding>,
         var held: Held = Held.new()
         for s in 0..states.len()
             state_runs<D>(devs, d, @states[s], @&findings, @&held)
+            if s == 0
+                check_orphans(d, @held, @&findings)
         check_space<D>(@&devs[d], d, @uber, @label, @&held, @&findings)
     Ok(findings)
 
@@ -303,6 +320,7 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
                 Ok(items) =>
                     for i in 0..items.len()
                         leaf_record<D>(dev, d, at, @items[i], findings, held)
+                        leaf_orphan(@items[i], held)
                         match leaf_log_head(d, at, @items[i], findings)
                             Some(found) => head = Some(found)
                             None => pass
@@ -336,6 +354,39 @@ fn leaf_log_head(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>
         Err(why) =>
             findings.push(Finding.LogHead(d, node, why))
             None
+
+# Note an inode with no link, or the object an Orphan item names.
+fn leaf_orphan(item: @LeafEntry, held: @&Held)
+    match orphan_key_decode(item.key)
+        Some(object) =>
+            held.orphans.push(object)
+            return
+        None => pass
+    let ino: u64 = match inode_key_decode(item.key)
+        Ok(n) => n
+        Err(_) => return
+    match inode_decode(item.value)
+        Ok(node) =>
+            if node.links == 0
+                held.unlinked.push(ino)
+        Err(_) => pass
+
+# An inode with no link is reached only through its Orphan item, and an
+# Orphan item names an object whose inode is still there and unlinked.
+# `held` is of the newest state alone: its walk met every leaf.
+fn check_orphans(d: i64, held: @Held, findings: @&Vec<Finding>)
+    var named: HashMapI64 = hashmap_i64_new()
+    for i in 0..held.orphans.len()
+        named.insert(held.orphans[i] as i64, 1)
+    var unlinked: HashMapI64 = hashmap_i64_new()
+    for i in 0..held.unlinked.len()
+        let ino: u64 = held.unlinked[i]
+        unlinked.insert(ino as i64, 1)
+        if not named.contains(ino as i64)
+            findings.push(Finding.Unreaped(d, ino))
+    for i in 0..held.orphans.len()
+        if not unlinked.contains(held.orphans[i] as i64)
+            findings.push(Finding.Orphan(d, held.orphans[i]))
 
 # Hold and verify the record a leaf item names, when it is an Extent item.
 fn leaf_record<D: LabelDevice>(

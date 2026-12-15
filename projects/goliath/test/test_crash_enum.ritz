@@ -11,7 +11,9 @@
 # unflushed write or keeping them all; the device comes back taking writes.
 # Each crash state must mount, replay its log, pass `pool_check`, and hold
 # exactly the files of the last sync or commit acknowledged or of the one
-# after it, never a mix.
+# after it, never a mix. An unlinked file's name is gone from its group on,
+# while the reaper takes its records over the groups after: the mount then
+# finishes the reap, and the pool checks clean and holds the same files.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.span { Bytes, span_from_strview }
@@ -20,6 +22,7 @@ import goliath.pool_mount { PoolDevices, PoolSpace, pool_open }
 import goliath.txg { Groups }
 import goliath.zil_record { LogOp, Made, Rooted, Named, Gone, Moved, Written, Resized, Dropped }
 import goliath.zil { IntentLog, log_run, log_sync, log_commit, log_replay }
+import goliath.reaper { NothingHeld, reap, next_orphan }
 import goliath.tree { Item }
 import goliath.file_data { file_stat }
 import goliath.inode { Inode, InodeKind }
@@ -30,7 +33,7 @@ import goliath.directory {
 import ritzlib.strview { StrView }
 import test.support.sim_device { SIM_UNLIMITED }
 import test.support.sim_labels { SimLabels }
-import test.support.file_volume { owner, at, bytes_of }
+import test.support.file_volume { owner, at, bytes_of, orphaned }
 import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
 
 # What the power cut does with the writes since the last flush.
@@ -51,6 +54,7 @@ enum Act
     Rename          # `name` in `dir` to `to_name` in `to_dir`
     UnlinkName      # `name` in `dir`
     Rmdir           # `name` in `dir`
+    Reap            # REAP_BUDGET records of the orphans, then a commit
 
 struct Op
     act: Act
@@ -72,7 +76,13 @@ fn moved(dir: u64, name: StrView, to_dir: u64, to_name: StrView) -> Op
     Op { act: Act.Rename, ino: 0, len: 0, seed: 0, dir: dir, name: name, to_dir: to_dir, to_name: to_name }
 
 # The syncs and commits the script acknowledges.
-const POINTS: i64 = 17
+const POINTS: i64 = 21
+
+# Records a reap of the script drops: small, so the orphans take groups.
+const REAP_BUDGET: i64 = 2
+
+# Reaps a mount needs at most to finish what the script left.
+const REAPS_AFTER_MOUNT: i64 = 16
 
 # Nine groups. Five of files by number: create two inline files; grow one
 # past the inline limit; cut it inside its records and grow the other;
@@ -80,8 +90,10 @@ const POINTS: i64 = 17
 # unlink the third. Then four of names: the root and two directories with
 # a file; a rename across directories and a new directory; a rename that
 # replaces a file with records and one that moves a directory; unlink and
-# rmdir. Eight syncs of the log fall between the commits, one of them a
-# write of several log blocks.
+# rmdir. Then the unlink of the first file, a sync, and three reaps of the
+# orphans the script left, which hold more records than three reaps drop.
+# Nine syncs of the log fall between the commits, one of them a write of
+# several log blocks.
 fn script() -> Vec<Op>
     var s: Vec<Op> = vec_new<Op>()
     s.push(op(Act.Create, 2, 0, 0))
@@ -127,6 +139,10 @@ fn script() -> Vec<Op>
     s.push(op(Act.Sync, 0, 0, 0))
     s.push(named(Act.Rmdir, 11, "c", 0))
     s.push(op(Act.Commit, 0, 0, 0))
+    s.push(op(Act.Unlink, 2, 0, 0))
+    s.push(op(Act.Sync, 0, 0, 0))
+    for _ in 0..3
+        s.push(op(Act.Reap, 0, 0, 0))
     s
 
 # --- The model: each inode's bytes and each directory's names ----------------
@@ -210,7 +226,7 @@ fn model_apply(m: @&Model, o: @Op)
         Act.Unlink =>
             let i: i64 = model_slot(@m.files, o.ino)
             m.files.remove_at(i)
-        Act.Commit | Act.Sync =>
+        Act.Commit | Act.Sync | Act.Reap =>
             pass
         Act.Root =>
             model_add_file(@&m.files, o.ino, true)
@@ -295,7 +311,7 @@ fn expected_states() -> Vec<Vec<u8>>
     for i in 0..ops.len()
         model_apply(@&m, @ops[i])
         match ops[i].act
-            Act.Commit | Act.Sync => states.push(serialize(@m))
+            Act.Commit | Act.Sync | Act.Reap => states.push(serialize(@m))
             _ => pass
     states
 
@@ -356,7 +372,7 @@ fn log_op(o: @Op, n: i64, data: @Vec<u8>) -> LogOp
         Act.UnlinkName =>
             LogOp.Unlink(Gone { dir: o.dir, name: span_from_strview(o.name), at: stamp })
         Act.Rmdir => LogOp.Rmdir(Gone { dir: o.dir, name: span_from_strview(o.name), at: stamp })
-        Act.Commit | Act.Sync => unreachable("a durability point is no operation")
+        Act.Commit | Act.Sync | Act.Reap => unreachable("a durability point is no operation")
 
 # Run the script, every operation through the log, until one fails: the
 # syncs and commits it acknowledged.
@@ -371,6 +387,8 @@ fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> i64
         let ok: bool = match o.act
             Act.Commit => log_commit(@&log, g).is_ok()
             Act.Sync => log_sync(@&log, g).is_ok()
+            Act.Reap =>
+                reap(g, @NothingHeld {}, REAP_BUDGET).is_ok() and log_commit(@&log, g).is_ok()
             _ =>
                 let data: Vec<u8> = bytes_of(o.len, o.seed)
                 let logged: LogOp = log_op(o, i, @data)
@@ -378,14 +396,14 @@ fn run_script(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> i64
         if not ok
             return acked
         match o.act
-            Act.Commit | Act.Sync =>
+            Act.Commit | Act.Sync | Act.Reap =>
                 acked += 1
             _ => pass
     acked
 
 # The mounted pool as `serialize` writes a state: every Inode item in key
-# order, which is inode order, and every directory's names read back, each
-# checked against `lookup` and the inode's Parent items.
+# order, which is inode order, but an orphan's, and every directory's names
+# read back, each checked against `lookup` and the inode's Parent items.
 [[test_helper]]
 fn mounted_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Vec<u8>
     let h: SipNames = dataset_names()
@@ -419,6 +437,9 @@ fn mounted_inode(
         Err(_) =>
             assert false, "stat"
             return
+    if node.links == 0
+        assert orphaned(g, ino), "an inode with no link is an orphan"
+        return
     match node.kind
         InodeKind.Directory =>
             m.files.push(ModelFile { ino: ino, is_dir: true, data: vec_zeroed<u8>(0) })
@@ -448,6 +469,27 @@ fn writes_of_script(devices: i64, side: i64) -> i64
     let acked: i64 = run_script(@&g)
     assert acked == POINTS, "the script makes every point durable"
     g.device().device(side).sim.write_count() - before
+
+# Reap and commit until no orphan is left.
+[[test_helper]]
+fn reaped_to_the_end(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    for _ in 0..REAPS_AFTER_MOUNT
+        match next_orphan(g, 0)
+            Ok(found) =>
+                if found.is_none()
+                    return
+            Err(_) =>
+                assert false, "the orphans read"
+        match reap(g, @NothingHeld {}, REAP_BUDGET)
+            Ok(r) =>
+                assert r.records <= REAP_BUDGET, "a group drops at most the budget"
+            Err(_) =>
+                assert false, "the mount reaps"
+        match g.commit()
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a reap commits"
+    assert false, "the reap finishes"
 
 fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
     let x: [u8] = a[0..a.len()]
@@ -487,6 +529,9 @@ fn enumerate(devices: i64, side: i64, cut: Cut)
         assert at_acked or at_next, "the acknowledged point or the one after"
         if k == total
             assert acked == POINTS and at_acked, "with no fault every point is durable"
+        checks_clean(mounted.device().all())
+        reaped_to_the_end(@&mounted)
+        assert same_bytes(@mounted_state(@&mounted), @found), "reaping changes no file"
         checks_clean(mounted.device().all())
 
 [[test]]

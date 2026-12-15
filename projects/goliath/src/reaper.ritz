@@ -1,0 +1,114 @@
+# reaper: drop what no name reaches, a bounded number of records per group
+# (docs/GOLIATH2_PROPOSAL.md 6.10, docs/GOLIATH2_FORMAT.md 6)
+#
+# An object whose last link went keeps its items and gets an Orphan item,
+# keyed (0, Orphan, object). Each group, before it closes, `reap` visits the
+# orphans in key order and drops their records, at most a budget of them;
+# the group that drops an object's last record also removes the object's
+# other items and its Orphan item. An object a caller holds open is passed
+# over until it is released. Everything the reaper needs is in the tree, so
+# after a crash it carries on from the orphans the mounted state holds.
+
+import ritzlib.gvec { Vec }
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.record {
+    LINK_KEY_SIZE, EXTENT_KEY_KIND_OFF, link_key, orphan_key, orphan_key_decode
+}
+import goliath.tree { NodeStore, Item }
+import goliath.txg { Groups, Space, RootSink }
+import goliath.file_records { FileError, Plan, Remaining, plan_drop_some, plan_apply }
+
+# Records the reaper drops in one group.
+pub const REAP_RECORDS: i64 = 256
+
+# The objects held open, which the reaper passes over.
+pub trait Holds
+    fn holds(self: @Self, object: u64) -> bool
+
+# No object held: a mount before any open, or a pool with no file handles.
+pub struct NothingHeld
+
+impl Holds for NothingHeld
+    fn holds(self: @NothingHeld, object: u64) -> bool
+        false
+
+# What one `reap` did.
+pub struct Reaped
+    records: i64            # records dropped
+    finished: i64           # objects gone with their Orphan item
+
+# The first orphan at `from` or past it.
+pub fn next_orphan<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    from: u64,
+) -> Result<Option<u64>, FileError>
+    let key: [17]u8 = orphan_key(from)
+    match g.seek(@key)
+        Ok(found) =>
+            match found
+                Some(item) => Ok(orphan_key_decode(item.key[0..item.key.len()]))
+                None => Ok(None)
+        Err(e) => Err(FileError.Txg(e))
+
+# Drop, in the open group, at most `budget` records of the orphans `held`
+# does not hold, in key order, and every orphan whose last record goes.
+pub fn reap<D: NodeStore + RootSink, A: Space, H: Holds>(
+    g: @&Groups<D, A>,
+    held: @H,
+    budget: i64,
+) -> Result<Reaped, FileError>
+    var done: Reaped = Reaped { records: 0, finished: 0 }
+    var from: u64 = 0
+    while done.records < budget
+        let object: u64 = match next_orphan(g, from)?
+            Some(o) => o
+            None => break
+        if not held.holds(object)
+            var plan: Plan = Plan.new()
+            let left: Remaining = plan_drop_some(@&plan, g, object, budget - done.records)?
+            plan_apply(@plan, g, object)?
+            done.records += plan.changes.len()
+            match left
+                Remaining.Nothing =>
+                    object_remove(g, object)?
+                    done.finished += 1
+                Remaining.More => pass
+        from = match checked_add(object, 1)
+            Some(next) => next
+            None => break
+    Ok(done)
+
+# Remove every item of `object`, which holds no record any more, and then
+# its Orphan item.
+fn object_remove<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    object: u64,
+) -> Result<(), FileError>
+    let first: [17]u8 = link_key(object, 0, 0)
+    loop
+        let item: Item = match g.seek(@first)
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => break
+            Err(e) => return Err(FileError.Txg(e))
+        if not of_object(@item.key, @first)
+            break
+        match g.remove(item.key[0..item.key.len()])
+            Ok(_) => pass
+            Err(e) => return Err(FileError.Txg(e))
+    let orphan: [17]u8 = orphan_key(object)
+    match g.remove(@orphan)
+        Ok(_) => Ok(())
+        Err(e) => Err(FileError.Txg(e))
+
+# True when `key` is a dataset key of the object `prefix` names.
+fn of_object(key: @Vec<u8>, prefix: [u8]) -> bool
+    if key.len() != LINK_KEY_SIZE
+        return false
+    for i in 0..EXTENT_KEY_KIND_OFF
+        if key.get(i) != prefix[i]
+            return false
+    true
