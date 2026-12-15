@@ -7,6 +7,12 @@
 # to the open group; `commit` makes the changes so far durable together, and
 # a crash before it loses them together.
 #
+# A volume opened with its intent log (`volume_open_logged`) first replays
+# the log, then runs every change through it: `sync` makes the changes so
+# far durable with one log write and flush instead of a commit, and the next
+# open replays them. A volume opened without it (`Volume.open`) logs
+# nothing, and its `sync` is a commit.
+#
 # Inode numbers are handed out above the largest one the volume holds at
 # open. Permissions are stored and reported, never checked (decision 7).
 # Symbolic links are never followed here: a path through one is refused with
@@ -21,14 +27,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.strview { StrView }
-import goliath.directory {
-    DirError, DirPage, Child, ROOT_INO, root_create, dir_mkdir, create, lookup, readdir, link, dir_unlink,
-    dir_rmdir, dir_rename, dir_symlink
-}
-import goliath.file_data {
-    Owner, Stamp, file_stat, file_read, file_write, file_truncate, inode_replace, symlink_read,
-    symlink_write
-}
+import goliath.directory { DirError, DirPage, Child, ROOT_INO, lookup, readdir }
+import goliath.file_data { Owner, Stamp, file_stat, file_read, symlink_read }
 import goliath.file_records { FileError }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
 import goliath.names { NameError, SipNames }
@@ -36,6 +36,13 @@ import goliath.record { RecordSize, link_key }
 import goliath.tree { NodeStore, Item }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap }
+import goliath.zil {
+    IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_commit, log_replay
+}
+import goliath.zil_chain { CopySource }
+import goliath.zil_record {
+    LogOp, Rooted, Named, Linked, Gone, Moved, Written, Resized, Pointed, Attrs
+}
 
 # The permission bits a mode may carry (07777).
 pub const MODE_MASK: u32 = 0xFFF
@@ -142,6 +149,21 @@ fn via_txg<T>(r: Result<T, TxgError>) -> Result<T, VolumeError>
         Ok(v) => Ok(v)
         Err(why) => Err(txg_error(why))
 
+fn log_error(why: LogError) -> VolumeError
+    match why
+        LogError.File(f) => file_error(f)
+        LogError.Dir(d) => dir_error(d)
+        LogError.Txg(t) => txg_error(t)
+        LogError.NoSpace => VolumeError.NoSpace
+        LogError.Store(_) => VolumeError.Io
+        LogError.Format(_) => VolumeError.Io
+        LogError.Failed => VolumeError.Io
+
+fn via_log<T>(r: Result<T, LogError>) -> Result<T, VolumeError>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(log_error(why))
+
 fn stat_of(node: @Inode) -> VolumeStat
     VolumeStat {
         ino: 0,
@@ -224,6 +246,9 @@ impl Holds for OpenFiles
     fn holds(self: @OpenFiles, object: u64) -> bool
         self.counts.contains(object as i64)
 
+fn names_key() -> SipNames
+    SipNames { k0: NAMES_K0, k1: NAMES_K1 }
+
 # The paths of one pool's directory tree, over its open groups `g`.
 pub struct Volume<D, A>
     g: Groups<D, A>
@@ -232,18 +257,46 @@ pub struct Volume<D, A>
     newest_ns: i64
     records: RecordSize
     open: OpenFiles
+    log: IntentLog
+    logged: bool                # changes run through `log`; without it, straight to `g`
+    replayed: i64
+
+# The volume over `g`, the pool's open groups, its intent log replayed first:
+# the operations the log holds past the newest state are applied and
+# committed. Every change after runs through the log. `pool_id` is the pool's.
+pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
+    g: Groups<D, A>,
+    now: i64,
+    pool_id: [16]u8,
+) -> Result<Volume<D, A>, VolumeError>
+    var groups: Groups<D, A> = g
+    let names: SipNames = names_key()
+    let replay: LogReplay = via_log<LogReplay>(log_replay(@&groups, @names, pool_id))?
+    Volume.assemble(groups, now, replay.log, true, replay.applied)
 
 impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # The volume over `g`, the pool's open groups. An empty tree gets its
     # root directory, in the open group, stamped `now`.
     pub fn open(g: Groups<D, A>, now: i64) -> Result<Volume<D, A>, VolumeError>
+        Volume.assemble(g, now, IntentLog.detached(), false, 0)
+
+    fn assemble(
+        g: Groups<D, A>,
+        now: i64,
+        log: IntentLog,
+        logged: bool,
+        replayed: i64,
+    ) -> Result<Volume<D, A>, VolumeError>
         var v: Volume<D, A> = Volume {
             g: g,
-            names: SipNames { k0: NAMES_K0, k1: NAMES_K1 },
+            names: names_key(),
             next_ino: ROOT_INO + 1,
             newest_ns: 0,
             records: RecordSize.standard(),
             open: OpenFiles { counts: hashmap_i64_new() },
+            log: log,
+            logged: logged,
+            replayed: replayed,
         }
         match file_stat(@&v.g, ROOT_INO)
             Ok(_) => pass
@@ -251,10 +304,26 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                 match why
                     FileError.NotFound(_) =>
                         let at: Stamp = v.stamp(now)
-                        via_dir<()>(root_create(@&v.g, @owner_of(MODE_DIR), at))?
+                        v.run(LogOp.RootCreate(Rooted { owner: owner_of(MODE_DIR), at: at }))?
                     _ => return Err(file_error(why))
         v.scan()?
         Ok(v)
+
+    # Run `op` on the open group, through the log when the volume has one.
+    fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
+        if self.logged
+            return via_log<()>(log_run(@&self.log, @&self.g, @self.names, @op))
+        via_log<()>(log_apply(@&self.g, @self.names, @op))
+
+    # True when the open group should commit: it holds a change and is
+    # `age_ns` old past the group interval, or its changes passed the dirty
+    # limit (goliath.txg GROUP_INTERVAL_NS, DIRTY_LIMIT).
+    pub fn close_due(self: @Volume<D, A>, age_ns: i64) -> bool
+        self.g.close_due(age_ns)
+
+    # The operations the log replayed when the volume opened.
+    pub fn replayed(self: @Volume<D, A>) -> i64
+        self.replayed
 
     # The groups, for the pool's commit control and state.
     pub fn groups(self: @&Volume<D, A>) -> @&Groups<D, A>
@@ -269,10 +338,25 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         self.newest_ns
 
     # Reap the orphans no handle holds, REAP_RECORDS records at most, then
-    # make every change so far durable.
+    # make every change so far durable with a group commit. The reaper's
+    # changes are not logged: it works from the orphans the tree holds and a
+    # replayed unlink makes its orphan again, so the commit after a crash
+    # redoes any reaping the crash lost.
     pub fn commit(self: @&Volume<D, A>) -> Result<Committed, VolumeError>
         via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
+        if self.logged
+            return via_log<Committed>(log_commit(@&self.log, @&self.g))
         via_txg<Committed>(self.g.commit())
+
+    # Make every change so far durable: one log write and flush when the
+    # volume has its log, a commit otherwise. A log write that fails is
+    # this sync's error; until a commit starts a new chain, each later sync
+    # is a commit.
+    pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        if self.logged and not self.log.is_failed()
+            return via_log<()>(log_sync(@&self.log, @&self.g))
+        self.commit()?
+        Ok(())
 
     # A handle on the regular file at `path`.
     pub fn open_file(self: @&Volume<D, A>, path: StrView) -> Result<FileHandle, VolumeError>
@@ -468,21 +552,30 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                 match why
                     DirError.NotFound =>
                         ino = self.take_ino()
-                        let owner: Owner = owner_of(mode.unwrap_or(MODE_FILE))
-                        via_dir<()>(create(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner, at))?
+                        self.run(LogOp.Create(Named {
+                            dir: parent.dir,
+                            name: span_from_strview(parent.leaf),
+                            ino: ino,
+                            owner: owner_of(mode.unwrap_or(MODE_FILE)),
+                            at: at,
+                        }))?
                     _ => return Err(dir_error(why))
-        via_file<()>(file_write(@&self.g, ino, 0, data, at, self.records))?
-        via_file<()>(file_truncate(@&self.g, ino, data.len as u64, at, self.records))?
+        let records: RecordSize = self.records
+        self.run(LogOp.Write(Written { ino: ino, offset: 0, records: records, at: at, data: data }))?
+        self.run(LogOp.Truncate(Resized { ino: ino, size: data.len as u64, records: records, at: at }))?
         match mode
             Some(m) => self.set_mode_ino(ino, m, at)
             None => Ok(())
 
     fn set_mode_ino(self: @&Volume<D, A>, ino: u64, mode: u32, at: Stamp) -> Result<(), VolumeError>
-        var node: Inode = via_file<Inode>(file_stat(@&self.g, ino))?
-        node.mode = mode & MODE_MASK
-        node.ctime_ns = at.time_ns
-        node.change = at.change
-        via_file<()>(inode_replace(@&self.g, ino, @node))
+        let node: Inode = via_file<Inode>(file_stat(@&self.g, ino))?
+        self.run(LogOp.SetAttr(Attrs {
+            ino: ino,
+            mode: mode & MODE_MASK,
+            mtime_ns: node.mtime_ns,
+            ctime_ns: at.time_ns,
+            change: at.change,
+        }))
 
     # Set the permission bits of the inode at `path` (chmod(2)), stamping its
     # change time with `now`.
@@ -493,16 +586,27 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # Set the modification time of the inode at `path`.
     pub fn set_mtime(self: @&Volume<D, A>, path: StrView, mtime_ns: i64) -> Result<(), VolumeError>
         let found: Child = self.resolve(path)?
-        var node: Inode = via_file<Inode>(file_stat(@&self.g, found.ino))?
-        node.mtime_ns = mtime_ns
-        via_file<()>(inode_replace(@&self.g, found.ino, @node))
+        let node: Inode = via_file<Inode>(file_stat(@&self.g, found.ino))?
+        self.run(LogOp.SetAttr(Attrs {
+            ino: found.ino,
+            mode: node.mode,
+            mtime_ns: mtime_ns,
+            ctime_ns: node.ctime_ns,
+            change: node.change,
+        }))
 
     # Make the directory at `path`, permission bits `mode`.
     pub fn make_dir(self: @&Volume<D, A>, path: StrView, mode: u32, now: i64) -> Result<(), VolumeError>
         let at: Stamp = self.stamp(now)
         let parent: Parent = self.parent_of(path)?
         let ino: u64 = self.take_ino()
-        via_dir<()>(dir_mkdir(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner_of(mode), at))
+        self.run(LogOp.Mkdir(Named {
+            dir: parent.dir,
+            name: span_from_strview(parent.leaf),
+            ino: ino,
+            owner: owner_of(mode),
+            at: at,
+        }))
 
     # Make the symbolic link at `path` point at `target`.
     pub fn make_symlink(
@@ -516,31 +620,46 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         let at: Stamp = self.stamp(now)
         let parent: Parent = self.parent_of(path)?
         let ino: u64 = self.take_ino()
-        via_dir<()>(dir_symlink(@&self.g, @self.names, parent.dir, parent.leaf, ino, @owner_of(MODE_LINK), at))?
-        via_file<()>(symlink_write(@&self.g, ino, span_from_strview(target), at))
+        self.run(LogOp.Symlink(Pointed {
+            dir: parent.dir,
+            name: span_from_strview(parent.leaf),
+            ino: ino,
+            owner: owner_of(MODE_LINK),
+            at: at,
+            target: span_from_strview(target),
+        }))
 
     # Remove the file or symbolic link at `path`.
     pub fn remove(self: @&Volume<D, A>, path: StrView, now: i64) -> Result<(), VolumeError>
         let at: Stamp = self.stamp(now)
         let parent: Parent = self.parent_of(path)?
-        via_dir<()>(dir_unlink(@&self.g, @self.names, parent.dir, parent.leaf, at))
+        let name: [u8] = span_from_strview(parent.leaf)
+        self.run(LogOp.Unlink(Gone { dir: parent.dir, name: name, at: at }))
 
     # Remove the empty directory at `path`.
     pub fn remove_dir(self: @&Volume<D, A>, path: StrView, now: i64) -> Result<(), VolumeError>
         let at: Stamp = self.stamp(now)
         let parent: Parent = self.parent_of(path)?
-        via_dir<()>(dir_rmdir(@&self.g, @self.names, parent.dir, parent.leaf, at))
+        let name: [u8] = span_from_strview(parent.leaf)
+        self.run(LogOp.Rmdir(Gone { dir: parent.dir, name: name, at: at }))
 
     # Move the entry at `from` to `to`, replacing a compatible entry there.
     pub fn move_to(self: @&Volume<D, A>, from: StrView, to: StrView, now: i64) -> Result<(), VolumeError>
         let at: Stamp = self.stamp(now)
         let src: Parent = self.parent_of(from)?
         let dst: Parent = self.parent_of(to)?
-        via_dir<()>(dir_rename(@&self.g, @self.names, src.dir, src.leaf, dst.dir, dst.leaf, at))
+        self.run(LogOp.Rename(Moved {
+            from_dir: src.dir,
+            from_name: span_from_strview(src.leaf),
+            to_dir: dst.dir,
+            to_name: span_from_strview(dst.leaf),
+            at: at,
+        }))
 
     # Add the name `to` for the file or symbolic link at `from`.
     pub fn hard_link(self: @&Volume<D, A>, from: StrView, to: StrView, now: i64) -> Result<(), VolumeError>
         let at: Stamp = self.stamp(now)
         let found: Child = self.resolve(from)?
         let dst: Parent = self.parent_of(to)?
-        via_dir<()>(link(@&self.g, @self.names, dst.dir, dst.leaf, found.ino, at))
+        let name: [u8] = span_from_strview(dst.leaf)
+        self.run(LogOp.Link(Linked { dir: dst.dir, name: name, target: found.ino, at: at }))

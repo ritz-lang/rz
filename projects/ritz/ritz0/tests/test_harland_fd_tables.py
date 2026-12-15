@@ -410,6 +410,16 @@ pub fn kfs_save() -> i32
 pub fn kfs_save_later() -> i32
     0
 
+# What an fd's fsync has yet to report: nothing fails here.
+pub struct SyncMark
+    seen: u64
+
+pub fn kfs_sync_mark() -> SyncMark
+    SyncMark { seen: 0 }
+
+pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
+    Ok(())
+
 # No /var with storage here: every path is the stub namespace (#4835)
 pub fn kfs_is_durable(path: StrView) -> bool
     false

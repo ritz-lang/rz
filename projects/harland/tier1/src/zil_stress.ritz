@@ -1,0 +1,283 @@
+# zil_stress: /var's intent log under hard kills, for
+# tools/test_intent_log_boot.sh.
+#
+#   zil_stress run START COUNT   steps START .. START+COUNT-1, then `zil done`
+#   zil_stress check LAST        every /var/zil/f0 .. f<LAST> holds a state it may
+#   zil_stress fault J           rewrite f<J> under the fault-sync boot option:
+#                                its fsync must fail with EIO
+#
+# Step k writes /var/zil/f<k> (First) and fsyncs it; when k = j+2 and
+# j+2 is a multiple of 4 it rewrites f<j> (Resynced) and fsyncs that too;
+# then prints `zil synced <k>`; then, when k = j+1 and j+1 is a multiple of
+# 3, it rewrites f<j> (Unsynced) and only closes it. Each file's states are
+# thus First, Unsynced, Resynced, in that order, the ones its j skips left
+# out. The host kills the machine at any point and remembers the highest k
+# it saw synced; after the reboot `check` holds every file up to it to its
+# last state fsynced before that line, or a later one: never an earlier
+# state, never bytes no step wrote. Contents differ per file and state, and
+# their lengths straddle the 4 KiB block, so a torn or misplaced block shows.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_WRONLY, O_CREAT, O_TRUNC }
+import ritzlib.fs { mkdir, read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+const MODE_0644: i32 = 420
+const MODE_0755: i32 = 493
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# Content sizes run from MIN_BYTES to MIN_BYTES + SPREAD_BYTES - 1.
+const MIN_BYTES: i64 = 200
+const SPREAD_BYTES: i64 = 6000
+const LETTERS: i64 = 26
+# How much of a file's first line a FAIL line quotes.
+const HEADER_SHOWN: i64 = 48
+
+# The state a step leaves a file in.
+enum Gen
+    First           # written and fsynced by its own step
+    Unsynced        # rewritten and closed, never fsynced
+    Resynced        # rewritten and fsynced
+    Faulted         # written by `fault`, whose fsync must fail
+
+impl Gen
+    fn name(self: Gen) -> StrView
+        match self
+            First => "first"
+            Unsynced => "unsynced"
+            Resynced => "resynced"
+            Faulted => "faulted"
+
+    fn seed(self: Gen) -> i64
+        match self
+            First => 1
+            Unsynced => 2
+            Resynced => 3
+            Faulted => 4
+
+# Whether a write is fsynced before its close.
+enum Durability
+    Fsync
+    CloseOnly
+
+# What stopped a step, and on which file.
+enum ZilError
+    MakeDir(Errno)
+    Open(i64, Errno)
+    Write(i64, Errno)
+    Sync(i64, Errno)
+    Close(i64, Errno)
+
+impl ZilError
+    fn describe(self: ZilError) -> String
+        var out: String = string_with_cap(64)
+        match self
+            MakeDir(e) => format_into(@&out, "mkdir /var/zil: {e.name()}")
+            Open(j, e) => format_into(@&out, "open f{j}: {e.name()}")
+            Write(j, e) => format_into(@&out, "write f{j}: {e.name()}")
+            Sync(j, e) => format_into(@&out, "fsync f{j}: {e.name()}")
+            Close(j, e) => format_into(@&out, "close f{j}: {e.name()}")
+        out
+
+# Does step j+1 rewrite f<j> without an fsync?
+fn has_unsynced(j: i64) -> bool
+    (j + 1) % 3 == 0
+
+# Does step j+2 rewrite f<j> and fsync it?
+fn has_resynced(j: i64) -> bool
+    (j + 2) % 4 == 0
+
+fn file_path(j: i64) -> String
+    var p: String = string_with_cap(24)
+    format_into(@&p, "/var/zil/f{j}")
+    p
+
+# The bytes of f<j> in state g: a header line naming both, then letters.
+fn content(j: i64, g: Gen) -> String
+    let size: i64 = MIN_BYTES + (j * 7919 + g.seed() * 1031) % SPREAD_BYTES
+    var out: String = string_with_cap(size)
+    format_into(@&out, "zil f{j} {g.name()}\n")
+    for i in out.len()..size
+        out.push('a' + ((j * 31 + g.seed() * 7 + i) % LETTERS) as u8)
+    out
+
+fn fill(f: @Fd, j: i64, body: StrView, how: Durability) -> Result<(), ZilError>
+    match f.write_all(span_from_strview(body))
+        Ok(_) => pass
+        Err(e) => return Err(ZilError.Write(j, e))
+    match how
+        Fsync =>
+            match f.fsync()
+                Ok(_) => pass
+                Err(e) => return Err(ZilError.Sync(j, e))
+        CloseOnly => pass
+    Ok(())
+
+# Replace f<j> with its state g. A failed write or fsync is the error even
+# when the close after it fails too.
+fn write_state(j: i64, g: Gen, how: Durability) -> Result<(), ZilError>
+    let path: String = file_path(j)
+    let body: String = content(j, g)
+    var f: Fd = match fd_open(path.as_view(), O_WRONLY | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(fd) => fd
+        Err(e) => return Err(ZilError.Open(j, e))
+    let filled: Result<(), ZilError> = fill(@f, j, body.as_view(), how)
+    let closed: Result<(), Errno> = f.close()
+    filled?
+    match closed
+        Ok(_) => Ok(())
+        Err(e) => Err(ZilError.Close(j, e))
+
+fn make_dir() -> Result<(), ZilError>
+    match mkdir("/var/zil", MODE_0755)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                Exist => Ok(())
+                _ => Err(ZilError.MakeDir(e))
+
+fn step(k: i64) -> Result<(), ZilError>
+    write_state(k, Gen.First, Durability.Fsync)?
+    if k >= 2 and has_resynced(k - 2)
+        write_state(k - 2, Gen.Resynced, Durability.Fsync)?
+    print("zil synced {k}\n")
+    if k >= 1 and has_unsynced(k - 1)
+        write_state(k - 1, Gen.Unsynced, Durability.CloseOnly)?
+    Ok(())
+
+fn run_steps(start: i64, count: i64) -> i32
+    match make_dir()
+        Ok(_) => pass
+        Err(e) =>
+            print("zil FAIL {e.describe().as_view()}\n")
+            return EXIT_FAILED
+    let end: i64 = start + count
+    for k in start..end
+        match step(k)
+            Ok(_) => pass
+            Err(e) =>
+                print("zil FAIL step {k}: {e.describe().as_view()}\n")
+                return EXIT_FAILED
+    print("zil done {end}\n")
+    0
+
+fn holds(text: StrView, j: i64, g: Gen) -> bool
+    let want: String = content(j, g)
+    text.eq(want.as_view())
+
+# The state f<j> holds, if it is one it may hold once step `last` printed
+# its line: its last state fsynced by then, or one written after it.
+fn held_state(j: i64, last: i64, text: StrView) -> Option<Gen>
+    if has_resynced(j)
+        if holds(text, j, Gen.Resynced)
+            return Some(Gen.Resynced)
+        if j + 2 <= last
+            return None
+    if holds(text, j, Gen.First)
+        return Some(Gen.First)
+    if has_unsynced(j) and holds(text, j, Gen.Unsynced)
+        return Some(Gen.Unsynced)
+    None
+
+# How many files `check` found in each state.
+struct Tally
+    first: i64
+    unsynced: i64
+    resynced: i64
+    bad: i64
+
+impl Tally
+    fn add(self: @&Tally, g: Gen)
+        match g
+            First =>
+                self.first += 1
+            Unsynced =>
+                self.unsynced += 1
+            Resynced =>
+                self.resynced += 1
+            Faulted => unreachable("held_state never answers Faulted")
+
+# The state f<j> holds once step `last` printed its line, or None after
+# printing why it is not one it may hold.
+fn checked_file(j: i64, last: i64) -> Option<Gen>
+    let path: String = file_path(j)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            print("zil check FAIL f{j}: {e.name()}\n")
+            return None
+    let view: StrView = text.as_view()
+    let held: Option<Gen> = held_state(j, last, view)
+    if held.is_none()
+        let header: StrView = view.take(view.find_byte('\n')).take(HEADER_SHOWN)
+        print("zil check FAIL f{j}: {view.len} bytes starting `{header}`, ")
+        print("not a state it may hold\n")
+    held
+
+fn check_files(last: i64) -> i32
+    var tally: Tally = Tally { first: 0, unsynced: 0, resynced: 0, bad: 0 }
+    let end: i64 = last + 1
+    for j in 0..end
+        match checked_file(j, last)
+            Some(g) => tally.add(g)
+            None =>
+                tally.bad += 1
+    if tally.bad > 0
+        print("zil check FAIL {last}: {tally.bad} bad files\n")
+        return EXIT_FAILED
+    print("zil check ok {last}: {tally.first} first, {tally.unsynced} unsynced kept, ")
+    print("{tally.resynced} resynced\n")
+    0
+
+# What `fault` makes of the error its write gave: only an fsync's EIO passes.
+fn fault_verdict(j: i64, err: ZilError) -> i32
+    match err
+        Sync(_, e) =>
+            match e
+                Io =>
+                    print("zil fault eio {j}\n")
+                    0
+                _ =>
+                    print("zil fault FAIL f{j}: fsync failed with {e.name()}, not EIO\n")
+                    EXIT_FAILED
+        _ =>
+            print("zil fault FAIL {err.describe().as_view()}\n")
+            EXIT_FAILED
+
+fn fault_file(j: i64) -> i32
+    match write_state(j, Gen.Faulted, Durability.Fsync)
+        Ok(_) =>
+            print("zil fault FAIL f{j}: fsync succeeded\n")
+            EXIT_FAILED
+        Err(err) => fault_verdict(j, err)
+
+fn usage() -> i32
+    eprint("usage: zil_stress run START COUNT | check LAST | fault J\n")
+    EXIT_USAGE
+
+fn number(arg: StrView) -> Option<i64>
+    match arg.parse_i64()
+        Some(n) => if n >= 0 then Some(n) else None
+        None => None
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 3
+        return usage()
+    let n: i64 = match number(args[2])
+        Some(v) => v
+        None => return usage()
+    match args[1]
+        "run" =>
+            if args.len < 4
+                return usage()
+            match number(args[3])
+                Some(count) => run_steps(n, count)
+                None => usage()
+        "check" => check_files(n)
+        "fault" => fault_file(n)
+        _ => usage()

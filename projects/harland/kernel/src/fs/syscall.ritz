@@ -21,7 +21,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve }
+import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve, SyncMark, kfs_sync_mark, kfs_fsync }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { rename_write, WriteRun, write_run, commit_size, commit_merge, read_window }
@@ -82,6 +82,7 @@ struct FsFile
     sys: bool               # A /sys file: data_ptr is a heap snapshot freed on close
     sysdir: bool            # A /sys directory: path holds its /sys path, position
                             # the index of the next child getdents64/readdir lists
+    sync_mark: SyncMark     # The failed syncs its fsync has yet to report
 
 struct FsProc
     pid: u64
@@ -479,6 +480,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     (*f).dir = false
     (*f).sys = false
     (*f).sysdir = false
+    (*f).sync_mark = kfs_sync_mark()
     if deferred
         # What the close will create: an empty regular file of this mode
         (*f).meta = NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: mode }
@@ -563,6 +565,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     (*f).dir = true
     (*f).sys = false
     (*f).sysdir = false
+    (*f).sync_mark = kfs_sync_mark()
     fd as i64
 
 # The absolute path of the directory the current process's fd names, or None
@@ -791,6 +794,7 @@ fn fs_file_move(src: *FsFile, dst: *FsFile)
     (*dst).dir = (*src).dir
     (*dst).sys = (*src).sys
     (*dst).sysdir = (*src).sysdir
+    (*dst).sync_mark = (*src).sync_mark
 
 # ============================================================================
 # sys_read - Read from a file
@@ -1354,9 +1358,11 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
 # What the fd's last close would commit (fs_close_commits), committed with
 # the fd still open, as fs_commit_open: a second open of the path, a link to
 # it or a rename of it sees the bytes, and the later close adds only what
-# was written after. A file in the persistent subtree is then saved to the
-# storage device, unless the fd is O_SYNC, whose commit saved itself. A
-# directory or read-only fd commits nothing, but its subtree is saved too.
+# was written after. A file in the persistent subtree is then made durable
+# by one intent-log flush (kfs_fsync), unless the fd is O_SYNC, whose commit
+# synced itself; a sync that failed since the fd opened or last heard is
+# EIO here. A directory or read-only fd commits nothing, but its subtree is
+# synced too.
 
 # fsync(2) of `fd`: Ok, or BadF for no open fd, Inval for a pipe, pty or
 # console fd (nothing to commit, as Linux), or the commit's or the save's
@@ -1383,7 +1389,7 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
     let persist: *Namespace = kfs_persist_get()
     if persist == 0 as *Namespace or (*f).ns != persist or not kfs_has_storage() or fs_is_sync((*f).flags)
         return Ok(())
-    fs_unit(kfs_save())
+    kfs_fsync(@&(*f).sync_mark)
 
 # ============================================================================
 # sys_link - A second name for a file

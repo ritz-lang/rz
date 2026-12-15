@@ -29,10 +29,14 @@ import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
 import goliath.names { NameHash }
 import goliath.file_records { FileError }
 import goliath.inode { Inode }
-import goliath.file_data { file_create, file_write, file_truncate, file_unlink }
-import goliath.directory { DirError, root_create, dir_mkdir, create, link, dir_unlink, dir_rmdir, dir_rename }
+import goliath.file_data {
+    file_create, file_write, file_truncate, file_unlink, file_stat, inode_replace, symlink_write
+}
+import goliath.directory {
+    DirError, root_create, dir_mkdir, create, link, dir_unlink, dir_rmdir, dir_rename, dir_symlink
+}
 import goliath.zil_block { LogHead, LogBlock, LOG_PAYLOAD_MAX, log_head_key, log_head_decode }
-import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, LOG_WRITE_MAX }
+import goliath.zil_record { LogOp, LogEntry, LogRecords, Written, Pointed, Attrs, LOG_WRITE_MAX }
 import goliath.zil_chain { CopySource, LogWalk, log_walk }
 
 # The sequence of a pool's first log block.
@@ -76,6 +80,24 @@ pub struct LogReplay
     applied: i64
 
 impl IntentLog
+    # A log that is never written: what a volume opened without its log
+    # holds in its place.
+    pub fn detached() -> IntentLog
+        IntentLog {
+            pool_id: [0; 16],
+            at: LogHead {
+                at: Laddr { block: 0 },
+                sequence: FIRST_SEQUENCE,
+                previous: hash256_zero(),
+            },
+            batch: 0,
+            held: vec_new<Laddr>(),
+            pending: vec_new<Pending>(),
+            stream_txg: 0,
+            anchored: false,
+            failed: false,
+        }
+
     # Records buffered and not yet written to the log.
     pub fn pending_records(self: @IntentLog) -> i64
         self.pending.len()
@@ -161,8 +183,9 @@ fn via_txg<T>(r: Result<T, TxgError>) -> Result<T, LogError>
         Ok(v) => Ok(v)
         Err(why) => Err(LogError.Txg(why))
 
-# Run `op` on the open group.
-fn apply<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+# Run `op` on the open group without logging it: what a volume opened
+# without its log does, and what replay does with each record.
+pub fn log_apply<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
     op: @LogOp,
@@ -181,6 +204,29 @@ fn apply<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
         LogOp.Write(w) => via_file(file_write(g, w.ino, w.offset, w.data, w.at, w.records))
         LogOp.Truncate(r) => via_file(file_truncate(g, r.ino, r.size, r.at, r.records))
         LogOp.FileUnlink(d) => via_file(file_unlink(g, d.ino, d.at))
+        LogOp.Symlink(p) => apply_symlink(g, h, @p)
+        LogOp.SetAttr(a) => apply_attrs(g, @a)
+
+fn apply_symlink<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    p: @Pointed,
+) -> Result<(), LogError>
+    via_dir(dir_symlink(g, h, p.dir, p.name.as_strview(), p.ino, @p.owner, p.at))?
+    via_file(symlink_write(g, p.ino, p.target, p.at))
+
+fn apply_attrs<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    a: @Attrs,
+) -> Result<(), LogError>
+    var node: Inode = match file_stat(g, a.ino)
+        Ok(found) => found
+        Err(why) => return Err(LogError.File(why))
+    node.mode = a.mode
+    node.mtime_ns = a.mtime_ns
+    node.ctime_ns = a.ctime_ns
+    node.change = a.change
+    via_file(inode_replace(g, a.ino, @node))
 
 # Run `op` on the open group and buffer its record. An operation that is
 # refused changes nothing and is not logged; one whose record cannot be
@@ -193,7 +239,7 @@ pub fn log_run<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
 ) -> Result<(), LogError>
     let txg: u64 = g.open_txg()
     let records: Vec<Vec<u8>> = records_of(txg, op)?
-    apply(g, h, op)?
+    log_apply(g, h, op)?
     for i in 0..records.len()
         log.push(txg, records[i].clone())?
     Ok(())
@@ -416,7 +462,7 @@ fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
                 match rec.entry
                     LogEntry.GroupClosed => applying = applying +% 1
                     LogEntry.Op(op) =>
-                        apply(g, h, @op)?
+                        log_apply(g, h, @op)?
                         applied += 1
         first = i + 1
     Ok(applied)

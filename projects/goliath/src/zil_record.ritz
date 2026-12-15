@@ -61,6 +61,8 @@ pub enum LogKind: u8
     Truncate = 10
     FileUnlink = 11
     GroupClosed = 12
+    Symlink = 13
+    SetAttr = 14
 
 # A file made by number, without a name.
 pub struct Made
@@ -121,6 +123,23 @@ pub struct Dropped
     ino: u64
     at: Stamp
 
+# A symbolic link made under a name in a directory, pointing at `target`.
+pub struct Pointed
+    dir: u64
+    name: [u8]
+    ino: u64
+    owner: Owner
+    at: Stamp
+    target: [u8]
+
+# An inode's attributes set: its permission bits, times and change stamp.
+pub struct Attrs
+    ino: u64
+    mode: u32
+    mtime_ns: i64
+    ctime_ns: i64
+    change: u64
+
 # One namespace or file operation with every input it took. Views borrow
 # the caller's bytes, or the block a record was decoded from.
 pub enum LogOp
@@ -135,6 +154,8 @@ pub enum LogOp
     Write(Written)
     Truncate(Resized)
     FileUnlink(Dropped)
+    Symlink(Pointed)
+    SetAttr(Attrs)
 
 # What a record says happened in its group.
 pub enum LogEntry
@@ -165,6 +186,9 @@ fn body_size(entry: @LogEntry) -> i64
                 LogOp.Write(w) => WRITE_FIXED_SIZE + w.data.len
                 LogOp.Truncate(_) => 2 * U64_SIZE + U32_SIZE + STAMP_SIZE
                 LogOp.FileUnlink(_) => U64_SIZE + STAMP_SIZE
+                LogOp.Symlink(p) =>
+                    2 * U64_SIZE + OWNER_SIZE + STAMP_SIZE + name_size(p.name) + p.target.len
+                LogOp.SetAttr(_) => 4 * U64_SIZE + U32_SIZE
 
 fn kind_of(entry: @LogEntry) -> LogKind
     match *entry
@@ -182,6 +206,8 @@ fn kind_of(entry: @LogEntry) -> LogKind
                 LogOp.Write(_) => LogKind.Write
                 LogOp.Truncate(_) => LogKind.Truncate
                 LogOp.FileUnlink(_) => LogKind.FileUnlink
+                LogOp.Symlink(_) => LogKind.Symlink
+                LogOp.SetAttr(_) => LogKind.SetAttr
 
 fn record_size(entry: @LogEntry) -> i64
     RECORD_HEADER_SIZE + body_size(entry)
@@ -231,8 +257,9 @@ fn names_fit(entry: @LogEntry) -> bool
                 LogOp.Unlink(g) => g.name.len <= LOG_NAME_MAX
                 LogOp.Rmdir(g) => g.name.len <= LOG_NAME_MAX
                 LogOp.Rename(m) => m.from_name.len <= LOG_NAME_MAX and m.to_name.len <= LOG_NAME_MAX
+                LogOp.Symlink(p) => p.name.len <= LOG_NAME_MAX
                 LogOp.FileCreate | LogOp.RootCreate | LogOp.Write | LogOp.Truncate => true
-                LogOp.FileUnlink => true
+                LogOp.FileUnlink | LogOp.SetAttr => true
 
 fn record_encode(txg: u64, entry: @LogEntry, out: [u8]) -> Result<(), FormatError>
     let size: i64 = record_size(entry)
@@ -286,6 +313,19 @@ fn record_encode(txg: u64, entry: @LogEntry, out: [u8]) -> Result<(), FormatErro
                 LogOp.FileUnlink(d) =>
                     put.le64(d.ino)
                     put.stamp(d.at)
+                LogOp.Symlink(p) =>
+                    put.le64(p.dir)
+                    put.le64(p.ino)
+                    put.owner(p.owner)
+                    put.stamp(p.at)
+                    put.name(p.name)
+                    put.bytes(p.target)
+                LogOp.SetAttr(a) =>
+                    put.le64(a.ino)
+                    put.le32(a.mode)
+                    put.le64(a.mtime_ns as u64)
+                    put.le64(a.ctime_ns as u64)
+                    put.le64(a.change)
     Ok(())
 
 fn put_named(put: @&Put, n: @Named)
@@ -429,6 +469,22 @@ fn take_dropped(t: @&Take) -> Result<Dropped, FormatError>
     let ino: u64 = t.le64()?
     Ok(Dropped { ino: ino, at: t.stamp()? })
 
+fn take_pointed(t: @&Take) -> Result<Pointed, FormatError>
+    let dir: u64 = t.le64()?
+    let ino: u64 = t.le64()?
+    let owner: Owner = t.owner()?
+    let at: Stamp = t.stamp()?
+    let name: [u8] = t.name()?
+    Ok(Pointed { dir: dir, name: name, ino: ino, owner: owner, at: at, target: t.rest() })
+
+fn take_attrs(t: @&Take) -> Result<Attrs, FormatError>
+    let ino: u64 = t.le64()?
+    let mode: u32 = t.le32()?
+    let mtime: u64 = t.le64()?
+    let ctime: u64 = t.le64()?
+    let change: u64 = t.le64()?
+    Ok(Attrs { ino: ino, mode: mode, mtime_ns: mtime as i64, ctime_ns: ctime as i64, change: change })
+
 fn take_op(kind: LogKind, t: @&Take) -> Result<LogEntry, FormatError>
     let op: LogOp = match kind
         LogKind.GroupClosed => return Ok(LogEntry.GroupClosed)
@@ -443,6 +499,8 @@ fn take_op(kind: LogKind, t: @&Take) -> Result<LogEntry, FormatError>
         LogKind.Write => LogOp.Write(take_written(t)?)
         LogKind.Truncate => LogOp.Truncate(take_resized(t)?)
         LogKind.FileUnlink => LogOp.FileUnlink(take_dropped(t)?)
+        LogKind.Symlink => LogOp.Symlink(take_pointed(t)?)
+        LogKind.SetAttr => LogOp.SetAttr(take_attrs(t)?)
     Ok(LogEntry.Op(op))
 
 # The records of one block's payload, in order. Each borrows the payload.

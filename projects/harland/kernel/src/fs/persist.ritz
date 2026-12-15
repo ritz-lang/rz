@@ -6,7 +6,8 @@
 #
 #   * the volume: every change to the subtree's RAM namespace is made to the
 #     Goliath 2 volume on the storage device too (fs/g2.ritz), in the
-#     volume's open group; a save is that group's commit. A change the volume
+#     volume's open group and its intent log; a sync (fsync) writes the log
+#     and a save is that group's commit. A change the volume
 #     refuses after the namespace took it leaves the two apart: the subtree is
 #     then `diverged`: it serves from RAM, mirrors nothing, and the next save
 #     opens the pool again at its last committed state and rewrites it from
@@ -23,9 +24,9 @@
 #   * removes (unlink, rmdir): a plain commit of the entry's absence.
 #   * durable commits, an O_SYNC fd's last close: prepare (fork the tree and
 #     commit the file into the fork), persist (write the file to the volume
-#     and commit it), publish (adopt the fork). A failure before the publish
-#     drops the fork: the file is old in RAM and on disk. After it, new in
-#     both.
+#     and sync the log), publish (adopt the fork). A failure before the
+#     publish drops the fork: the file is old in RAM and on disk. After it,
+#     new in both.
 #
 # What an open decides (when O_CREAT creates, the mode a deferred create
 # gives) is fs/open_plan.ritz.
@@ -129,6 +130,7 @@ pub struct Persist
     clock: fn() -> u64          # ns on a monotonic clock
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
+    sync_failures: u64          # syncs that failed, for each handle's SyncMark
     # Fault injection (the fault-persist and fault-sync boot options):
     # every commit, plain or durable, fails EIO before it changes anything;
     # every save fails EIO before it writes.
@@ -148,6 +150,7 @@ pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: 
         clock: clock,
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         written_at_save: g2_bytes_written(),
+        sync_failures: 0,
         fault_persist: false,
         fault_sync: false
     }
@@ -195,6 +198,50 @@ fn save_held(p: *Persist) -> Result<(), Errno>
     }
     p.written_at_save = written
     Ok(())
+
+# Make every change so far durable, under the gate: one log write and flush,
+# or a save when the subtree has diverged (its volume is rewritten from the
+# namespace first). A failure counts against every handle's SyncMark.
+fn sync_held(p: @&Persist) -> Result<(), Errno>
+    let vol: *KernelVolume = p.vol
+    if vol == 0 as *KernelVolume
+        return Err(Errno.NoDev)
+    var r: Result<(), Errno> = Err(Errno.Io)
+    if p.diverged
+        r = save_held(p)
+        if r.is_ok()
+            p.pending = false
+    else if not p.fault_sync
+        r = match vol.v.sync()
+            Ok(_) => Ok(())
+            Err(why) => Err(volume_errno(why))
+    if r.is_err()
+        p.sync_failures += 1
+    r
+
+# What one open handle has heard of failed syncs. A sync that fails is
+# reported at the next fsync of every handle open when it failed, so none
+# reports success first; a handle opened after it hears only of later ones.
+pub struct SyncMark
+    seen: u64
+
+impl Persist
+    # The mark a handle opened now starts with.
+    pub fn sync_mark(self: @Persist) -> SyncMark
+        SyncMark { seen: self.sync_failures }
+
+    # fsync of a handle holding `mark`: make every change so far durable (a
+    # log flush, shared by every change since the last one), then EIO if a
+    # sync failed since the handle last heard, whether or not this one did.
+    pub fn fsync(self: @&Persist, mark: @&SyncMark) -> Result<(), Errno>
+        gate_enter(@self.gate)?
+        let r: Result<(), Errno> = sync_held(self)
+        gate_leave(@self.gate)
+        if mark.seen != self.sync_failures
+            mark.seen = self.sync_failures
+            if r.is_ok()
+                return Err(Errno.Io)
+        r
 
 # Bring a diverged subtree's volume back in step with the namespace: the pool
 # opened again at its last committed state, then made to hold exactly the
@@ -338,6 +385,14 @@ pub fn persist_save(p: *Persist) -> Result<(), Errno>
     gate_leave(@(*p).gate)
     r
 
+# Whether the volume's open group has passed its dirty limit, so its commit
+# is due whatever the window: what the log buffers is bounded by it.
+fn group_full(p: @Persist) -> bool
+    let vol: *KernelVolume = p.vol
+    if p.diverged or vol == 0 as *KernelVolume
+        return false
+    (*vol).v.close_due(0)
+
 # The ns from `since` to `now`; 0 for a `since` the clock has not reached
 fn elapsed(now: u64, since: u64) -> u64
     if now > since then now - since else 0
@@ -350,6 +405,8 @@ impl Persist
     fn save_due(self: @Persist, window_ns: u64) -> bool
         if not self.pending
             return false
+        if group_full(self)
+            return true
         match self.saved_at
             Some(at) =>
                 let clock: fn() -> u64 = self.clock
@@ -578,6 +635,25 @@ pub fn persist_set_modified(p: *Persist, path: StrView, modified: u64) -> Result
     gate_leave(@(*p).gate)
     r
 
+# Put `path` back in the volume as the namespace holds it, after a durable
+# commit wrote it there and its sync failed: the old file, or none for a
+# create. The volume then holds what RAM holds without a reopen, which
+# would not fit a syscall's stack; a refusal here diverges the subtree.
+fn restore_file(p: *Persist, path: StrView)
+    let ns: *Namespace = (*p).ns
+    match namespace_stat(ns, path)
+        Ok(st) =>
+            let old: FileCommit = FileCommit {
+                path: path,
+                data: namespace_read(ns, path),
+                mode: WriteMode.Set(st.mode),
+                mtime: st.modified,
+                excl: false
+            }
+            let restored: Result<(), Errno> = mirror_file(p, @old)
+        Err(_) =>
+            let removed: Result<(), Errno> = mirror_remove(p, path, RemoveKind.File)
+
 # mkdir's permission bits when the caller gives none.
 const MKDIR_MODE: u32 = 493
 
@@ -597,9 +673,9 @@ pub fn persist_remove(p: *Persist, path: StrView, kind: RemoveKind) -> Result<()
 
 # The durable commit (an O_SYNC fd's last close): prepare, persist,
 # publish, all under the gate so the fork is the live tree plus exactly
-# this file. On Err nothing changed in RAM, and nothing more reaches the
-# device (a refused volume change diverges the subtree). On Ok the
-# file is live and saved, along with every plain commit that was pending.
+# this file. On Err nothing changed in RAM, and a file the volume took is
+# put back as RAM holds it (restore_file). On Ok the file is live and in the log, along with
+# every change before it; the group commit is still owed.
 # Without a storage device there is nothing to make it durable on: a plain
 # commit.
 pub fn persist_commit_durable(p: *Persist, c: @FileCommit) -> Result<(), Errno>
@@ -615,10 +691,12 @@ pub fn persist_commit_durable(p: *Persist, c: @FileCommit) -> Result<(), Errno>
         if r.is_ok()
             r = mirror_file(p, c)
         if r.is_ok()
-            r = save_held(p)
+            r = sync_held(p)
+            if r.is_err()
+                restore_file(p, c.path)
         if r.is_ok()
             namespace_adopt((*p).ns, @cand)
-            (*p).pending = false
+            (*p).pending = true
         else
             namespace_drop(@cand)
     gate_leave(@(*p).gate)

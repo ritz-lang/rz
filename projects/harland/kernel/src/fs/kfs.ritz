@@ -21,7 +21,7 @@
 # One global namespace (kfs_get). Calls take the *Namespace so callers read
 # like the goliath API they wrap.
 
-import klog { klog }
+import klog { klog, klog_dec }
 import serial { StrView }
 import arch.x86_64.tsc { time_ns }
 import mm.heap { kalloc, kfree, heap_get_free }
@@ -40,15 +40,17 @@ import goliath.namespace {
 }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelVolume }
+import goliath.txg { GROUP_INTERVAL_NS }
 import ritzlib.result
 import ritzlib.option
-pub import fs.persist { kfs_errno }
+pub import fs.persist { kfs_errno, SyncMark }
 import fs.open_plan { WriteMode }
 import fs.persist {
     persist_checked, Persist, SaveGate, SaveStats, FileCommit, RemoveKind, persist_new,
     persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
     persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
-    persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink
+    persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry,
+    persist_symlink
 }
 import fs.links { LinkTable, Follow, resolve_links }
 import fs.route {
@@ -270,6 +272,10 @@ pub fn kfs_mount() -> i32
         Some(v) =>
             g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
             *g_kfs_vol = v
+            if g_kfs_vol.v.replayed() > 0
+                klog("kfs: intent log replayed ")
+                klog_dec(g_kfs_vol.v.replayed())
+                klog(" operations\n")
         None => pass
     g_kfs_persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
     if g_kfs_has_dev
@@ -381,27 +387,49 @@ pub fn kfs_flush_pending()
             klog_dec(0 - e as i64)
             klog("\n")
 
-# How long a burst of /var changes is gathered into one save: a build's
-# closes and exits then cost a save per window, each writing only what
-# changed, not one per file.
-const SAVE_DEBOUNCE_NS: u64 = 200000000
+# How often the pool's open group commits: the intent log makes an fsync durable
+# between commits.
+const SAVE_WINDOW_NS: u64 = GROUP_INTERVAL_NS as u64
 
-# Save the persistent subtree if a change is owed a save and SAVE_DEBOUNCE_NS
-# has passed since the last save ended (fs/persist.ritz Persist.save_later).
-# The syscalls call this when a written /var file closes, and every process
-# exit does. A lone change after a quiet spell saves at once. A save deferred
-# is not lost: the next close or exit past the window makes it, and kfs_save
-# (the Sync syscall), the power-off and reboot save unconditionally. 0, or an
-# Errno (NoDev without storage).
+# Commit the pool's open group if a change is owed one and SAVE_WINDOW_NS
+# has passed since the last save ended, or the group passed its dirty limit
+# (fs/persist.ritz Persist.save_later): at a persistent file's close, a
+# process exit, and a read or write (kfs_group_tick). A lone change after a
+# quiet spell saves at once. 0, or an Errno (NoDev without storage).
 pub fn kfs_save_later() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
-    kfs_rc(g_kfs_persist.save_later(SAVE_DEBOUNCE_NS))
+    kfs_rc(g_kfs_persist.save_later(SAVE_WINDOW_NS))
+
+# kfs_save_later at a read or write syscall on the BSP, which owns the pool
+# (syscall/runtime/file.ritz): an active system's group commit runs on a
+# process's syscall stack (the idle context's is too small for it). The
+# syscall has no use for the error: a failure is logged and retried a window
+# later. A held save gate is left to its holder.
+pub fn kfs_group_tick()
+    if not kfs_has_storage() or g_kfs_persist.gate.held
+        return
+    let rc: i32 = kfs_save_later()
+    if rc != KFS_OK
+        klog("kfs: group commit failed: errno ")
+        klog_dec(0 - rc as i64)
+        klog("\n")
+
+# The SyncMark an fd opened now starts with (fs/persist.ritz).
+pub fn kfs_sync_mark() -> SyncMark
+    g_kfs_persist.sync_mark()
+
+# fsync of a /var or /home fd holding `mark` (fs/persist.ritz Persist.fsync). NoDev
+# without storage.
+pub fn kfs_fsync(mark: @&SyncMark) -> Result<(), Errno>
+    if not kfs_has_storage()
+        return Err(Errno.NoDev)
+    g_kfs_persist.fsync(mark)
 
 # Fault injection (the fault-persist and fault-sync boot options): with
 # fault-persist every /var commit (a plain close, an O_SYNC close's
 # prepare, a mkdir) fails with EIO before it changes anything; with
-# fault-sync every save to the storage device fails with EIO. The editor's
+# fault-sync every save and every fsync fails with EIO. The editor's
 # acceptance test checks what a save reports then, and what the running
 # system and the next boot read.
 # main.ritz calls this after kfs_mount, so the boot's own /var write and

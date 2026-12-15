@@ -770,6 +770,8 @@ mode, uid and gid (u32 each), and a name is a length byte and its bytes:
 | 10 | Truncate | ino, size, record size (u32), stamp |
 | 11 | FileUnlink | ino, stamp |
 | 12 | GroupClosed | empty: every record of its group is in the log before it |
+| 13 | Symlink | directory, ino, owner, stamp, name, the target (the rest of the body, at most 3,072 bytes) |
+| 14 | SetAttr | ino, mode (u32), modification time (i64), change time (i64), change stamp (u64) |
 
 A record fits one block's payload: a write is logged as pieces of at most
 3,929 bytes, which replay applies in order. A record is refused for an

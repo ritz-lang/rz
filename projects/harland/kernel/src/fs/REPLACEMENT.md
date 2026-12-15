@@ -122,14 +122,16 @@ run under the gate.
 1. **Prepare:** `cand = namespace_fork(pns)` holds the live root, and the
    file is committed into `cand`. A failure here (NoSpc, NoMem) drops `cand`.
    Nothing changed anywhere, and close returns the Errno.
-2. **Persist:** `block_store_save(dev, cand)`. On failure, drop `cand`, keep
-   `pending` as it was, and return EIO (or NoSpc). The running
+2. **Persist:** the file is written to the volume and the intent log is
+   synced (section 6). On failure, drop `cand`, put the path back in the
+   volume as the namespace holds it (`restore_file`: the old file, or none
+   for a create), and return EIO (or NoSpc). The running
    system never saw the new bytes, and the disk still loads the previous
-   generation: **old everywhere**.
+   state: **old everywhere**.
 3. **Publish:** `namespace_adopt(pns, cand)`, a root swap that can't fail.
    Under the gate no one else changed `pns`, so `cand` is the live root plus
-   exactly this file. It also carries every debounced change that was
-   pending, so `pending` is cleared. **New everywhere**.
+   exactly this file. The log sync also made every change before it
+   durable; the group commit stays owed. **New everywhere**.
 
 An `O_SYNC | O_CREAT` open of a missing `/var` path defers the create to
 that close: the fd starts empty with the open's mode, and the close's
@@ -159,15 +161,31 @@ releasing a fork.
 - **Reboot after any failure or crash:** loads the highest valid generation,
   which is the last save that completed. No step of a save makes that image
   unloadable (#4226). A torn header fails its checksum.
-- **Nothing is repaired at boot:** there is no journal to replay, because
-  the image is whole or absent. `storage_claim` (#4883) still refuses a
+- **Boot replays the intent log** (section 6) over the newest committed
+  group before `/var` and `/home` open. `storage_claim` (#4883) still refuses a
   damaged or foreign disk rather than overwrite it.
 
 ### 5. Fault options, redefined
 
 - `fault-persist`: the persistent subtree's commit fails with EIO (the
   prepare step, or a plain `/var` commit). Nothing changes anywhere.
-- `fault-sync`: every image save fails with EIO (unchanged).
+- `fault-sync`: every save and every fsync fails with EIO before it
+  writes.
+
+### 6. The intent log (Goliath 2)
+
+Every `/var` and `/home` change runs through the pool's intent log
+(goliath `volume_open_logged`, docs/GOLIATH2_FORMAT.md 8): it changes the
+open group and buffers its record. `fsync` (`persist_fsync`) writes the
+buffer as one batch and flushes it: one log write and one flush, shared by
+every change since the last, and no group commit. The open group commits
+at most once per `GROUP_INTERVAL_NS` (5 s) from a close, an exit, or a
+read or write on the BSP (`kfs_group_tick`; never the idle context, whose
+stack is too small), at once past the volume's dirty limit,
+on `Sync` and at power-off. A boot mount replays the log before `/var`
+and `/home` open. A log write that fails is reported at the next fsync of every fd
+open when it failed (`SyncMark`, contract rule 7), and until a commit
+starts a new chain each fsync is a group commit.
 
 ## Editor and contract suite
 

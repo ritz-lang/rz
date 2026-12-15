@@ -31,7 +31,7 @@ import fs.persist {
     persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir,
     persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry,
     persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink,
-    persist_checked
+    persist_checked, SyncMark
 }
 import fs.route {
     Tree, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys, HOME_DIR,
@@ -48,6 +48,7 @@ struct RamDisk
     fail_write: bool
     writes: i64
     written: i64            # sectors, over every write
+    flushes: i64
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
@@ -74,6 +75,8 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     0
 
 fn ram_flush(dev: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    d.flushes = d.flushes + 1
     0
 
 fn ram_new(sectors: u64) -> RamDisk
@@ -82,7 +85,8 @@ fn ram_new(sectors: u64) -> RamDisk
         sectors: sectors,
         fail_write: false,
         writes: 0,
-        written: 0
+        written: 0,
+        flushes: 0
     }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
@@ -209,14 +213,32 @@ fn reads(ns: *Namespace, path: StrView, want: StrView) -> bool
     let got: Span<u8> = namespace_read(ns, path)
     got.ptr != null and got.as_strview().eq(want)
 
-# The pool on `dev` as a reboot loads it, into `ns`.
+# A copy of the disk under `dev` as the power cut now would leave it: the
+# RAM disk's writes are durable as they complete.
+fn ram_cut(dev: *BlockDevice) -> RamDisk
+    let d: *RamDisk = dev.dev as *RamDisk
+    RamDisk {
+        data: d.data.clone(),
+        sectors: d.sectors,
+        fail_write: false,
+        writes: 0,
+        written: 0,
+        flushes: 0
+    }
+
+# The pool on `dev` as a reboot after a power cut now loads it, into `ns`:
+# opened on a copy, so the replay's commit leaves the live pool alone.
 fn image_loaded(dev: *BlockDevice, store: *MemoryBlobStore, ns: *Namespace) -> bool
-    match g2_open(dev, 1)
+    var cut: RamDisk = ram_cut(dev)
+    var cut_dev: BlockDevice = ram_device(@cut)
+    var ok: bool = false
+    match g2_open(@cut_dev, 1)
         Ok(v) =>
             var vol: KernelVolume = v
             *ns = namespace_new(store)
-            load_namespace(@&vol.v, ns).is_ok()
-        Err(_) => false
+            ok = load_namespace(@&vol.v, ns).is_ok()
+        Err(_) => pass
+    ok
 
 # Whether the image on `dev` (a reboot) holds `path` = `want`; "" for no file.
 fn image_reads(dev: *BlockDevice, path: StrView, want: StrView) -> bool
@@ -271,17 +293,43 @@ fn test_durable_commit_under_fault_sync_is_old_everywhere() -> i32
     rig_end(r)
     0
 
-# A durable commit that saves: new bytes live and in the image, and a plain
-# commit pending before it went out with it.
+# A durable commit whose log sync fails puts the old file back in the
+# volume's open group, as RAM holds it, so the two stay in step without the
+# subtree diverging, and the next save writes the old file; a deferred
+# create leaves no file there either.
 [[test]]
-fn test_durable_commit_saves_and_clears_pending() -> i32
+fn test_durable_commit_failed_sync_is_old_after_the_next_save() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
+    assert durable(@p, "/f", "old").is_ok()
+    p.fault_sync = true
+    assert errno_of(durable(@p, "/f", "new")) == Errno.Io as i32
+    let fresh: FileCommit = commit_of("/n", "fresh", WriteMode.Set(384))
+    assert errno_of(persist_commit_durable(@p, @fresh)) == Errno.Io as i32
+    assert not p.diverged, "the volume holds what RAM holds again"
+    p.fault_sync = false
+    assert persist_save(@p).is_ok()
+    assert reads(@r.ns, "/f", "old")
+    assert image_reads(@r.dev, "/f", "old")
+    assert image_reads(@r.dev, "/n", "")
+    rig_end(r)
+    0
+
+# A durable commit that syncs: new bytes live and in the log, so a power
+# cut now replays them, and a plain commit before it went out with it. The
+# group commit is still owed.
+[[test]]
+fn test_durable_commit_syncs_and_leaves_the_commit_owed() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert persist_save(@p).is_ok()
     assert plain(@p, "/a", "plain").is_ok()
     assert p.pending
     assert durable(@p, "/b", "durable").is_ok()
-    assert not p.pending
+    assert p.pending, "the group commit is still owed"
+    assert p.stats.saves == 1, "a log sync, not a save"
     assert reads(@(*r).ns, "/b", "durable")
     assert image_reads(@(*r).dev, "/b", "durable")
     assert image_reads(@(*r).dev, "/a", "plain")
@@ -407,7 +455,7 @@ fn test_persist_mkdir_mode_sets_the_directory_mode() -> i32
 
 # Each save that reaches the device is counted with how long it took by the
 # Persist's clock and the image bytes it wrote (the whole tree first, then
-# only what changed), whichever path saved (a save, a durable commit); a
+# only what changed); a durable commit's log sync is not a save, and a
 # failed save leaves the counts as they were.
 [[test]]
 fn test_saves_are_counted_and_timed() -> i32
@@ -422,9 +470,11 @@ fn test_saves_are_counted_and_timed() -> i32
     assert first.last_ns == CLOCK_STEP_NS
     assert first.last_bytes > 0, "a save writes"
     assert durable(@p, "/g", "two, longer").is_ok()
+    assert p.stats.saves == 1, "a durable commit syncs the log"
+    assert persist_save(@p).is_ok()
     let second: SaveStats = p.stats
     assert second.saves == 2
-    assert second.last_bytes > 0, "a durable commit writes"
+    assert second.last_bytes > 0, "the save writes"
     r.disk.fail_write = true
     assert plain(@p, "/f", "three").is_ok()
     assert persist_save(@p).is_err()
@@ -454,6 +504,101 @@ fn test_a_save_counts_the_file_data_written_since_the_last_save() -> i32
     assert plain(@p, "/f", "one").is_ok()
     assert persist_save(@p).is_ok()
     assert p.stats.last_bytes < SAVED_FILE_BYTES as u64, "only what changed since"
+    rig_end(r)
+    0
+
+# ============================================================================
+# fsync: the intent log
+# ============================================================================
+
+# A Persist whose first group is committed, so a committed head names the
+# log and a sync writes it rather than commit.
+[[test_helper]]
+fn anchored(r: *Rig) -> Persist
+    var p: Persist = rig_persist(r)
+    assert persist_save(@p).is_ok(), "the first save"
+    p
+
+# fsync after a write is one log block and one flush: no group commit, so no
+# tree, space map or uberblock write.
+[[test]]
+fn test_fsync_costs_one_log_flush_and_no_commit() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@p, "/f", "synced").is_ok()
+    let flushes: i64 = r.disk.flushes
+    let written: i64 = r.disk.written
+    assert p.fsync(@&mark).is_ok()
+    assert r.disk.flushes - flushes == 1, "one flush"
+    assert r.disk.written - written == LOG_BLOCK_SECTORS, "one log block"
+    assert p.stats.saves == 1, "no group commit"
+    assert p.pending, "the group commit is still owed"
+    assert p.fsync(@&mark).is_ok()
+    assert r.disk.flushes - flushes == 1, "nothing new to sync costs nothing"
+    rig_end(r)
+    0
+
+const LOG_BLOCK_SECTORS: i64 = 8
+
+# A power cut after an fsync and before the next commit: the next boot
+# replays the synced write and loses what came after it.
+[[test]]
+fn test_fsync_survives_a_power_cut_before_the_commit() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@p, "/f", "committed").is_ok()
+    assert persist_save(@p).is_ok()
+    assert plain(@p, "/f", "synced").is_ok()
+    assert persist_mkdir(@p, "/d").is_ok()
+    assert p.fsync(@&mark).is_ok()
+    assert plain(@p, "/f", "lost").is_ok()
+    assert plain(@p, "/d/g", "lost too").is_ok()
+    assert image_reads(@r.dev, "/f", "synced")
+    assert image_reads(@r.dev, "/d/g", "")
+    rig_end(r)
+    0
+
+# A log write that fails is reported at the next fsync of every handle open
+# when it failed, and none reports success first; after a commit makes the
+# changes durable, syncs succeed again. A handle opened after the failure
+# hears only of later ones.
+[[test]]
+fn test_failed_log_write_is_eio_once_on_every_handle() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var a: SyncMark = p.sync_mark()
+    var b: SyncMark = p.sync_mark()
+    assert plain(@p, "/f", "one").is_ok()
+    r.disk.fail_write = true
+    assert errno_of(p.fsync(@&a)) == Errno.Io as i32
+    r.disk.fail_write = false
+    assert errno_of(p.fsync(@&b)) == Errno.Io as i32, "b hears of a's failure"
+    assert persist_save(@p).is_ok()
+    var c: SyncMark = p.sync_mark()
+    assert p.fsync(@&a).is_ok(), "a was told"
+    assert p.fsync(@&b).is_ok(), "b was told"
+    assert p.fsync(@&c).is_ok(), "c opened after it"
+    assert image_reads(@r.dev, "/f", "one")
+    rig_end(r)
+    0
+
+# fault-sync fails every fsync with EIO before it writes.
+[[test]]
+fn test_fsync_under_fault_sync_is_eio_and_writes_nothing() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@p, "/f", "one").is_ok()
+    p.fault_sync = true
+    let writes: i64 = r.disk.writes
+    assert errno_of(p.fsync(@&mark)) == Errno.Io as i32
+    assert r.disk.writes == writes
     rig_end(r)
     0
 
@@ -584,6 +729,8 @@ fn test_no_device_saves_are_nodev() -> i32
     var ns: Namespace = namespace_new(@store)
     var p: Persist = persist_new(@ns, 0 as *KernelVolume, 0 as *BlockDevice, test_gate(), test_clock)
     assert errno_of(persist_save(@p)) == Errno.NoDev as i32
+    var mark: SyncMark = p.sync_mark()
+    assert errno_of(p.fsync(@&mark)) == Errno.NoDev as i32, "no log to sync"
     assert durable(@p, "/f", "ram").is_ok()
     assert reads(@ns, "/f", "ram")
     memory_store_free(@store)
