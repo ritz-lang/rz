@@ -8,7 +8,14 @@
 # Paths
 HARLAND_DIR = ../harland
 BUILD_DIR = build
-KERNEL_ELF = $(HARLAND_DIR)/build/debug/harland.elf
+# The kernel every image here boots: harland's build, copied and stamped
+# with the Indium version (tools/indium_version.py). Harland's own build
+# stays unstamped, so its cache never holds a version.
+HARLAND_KERNEL = $(HARLAND_DIR)/build/debug/harland.elf
+KERNEL_ELF = $(BUILD_DIR)/harland.elf
+# The image version, rewritten only when it changes (a commit, an edit, a
+# tag), so the image and the kernel repack exactly then.
+INDIUM_VERSION_FILE = $(BUILD_DIR)/indium-version
 BOOTLOADER = $(HARLAND_DIR)/build/debug/BOOTX64.EFI
 ISO_FILE = $(BUILD_DIR)/indium.iso
 UEFI_DISK = $(BUILD_DIR)/uefi-boot.img
@@ -334,9 +341,15 @@ ifneq ($(filter ritz1_bootstrap ritz1,$(COMPILER)),)
 endif
 
 # Build the Harland kernel (delegates to harland project)
-kernel: compiler
+kernel: compiler $(INDIUM_VERSION_FILE)
 	@$(PHASE) "=== Building Harland Kernel ==="
 	$(MAKE) -C $(HARLAND_DIR) kernel COMPILER=$(COMPILER)
+	python3 ./tools/indium_version.py stamp-kernel $(HARLAND_KERNEL) $(KERNEL_ELF)
+
+$(INDIUM_VERSION_FILE): FORCE
+	@mkdir -p $(@D)
+	@python3 ./tools/indium_version.py version > $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 # Build userspace programs
 userspace: compiler
@@ -515,7 +528,7 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)

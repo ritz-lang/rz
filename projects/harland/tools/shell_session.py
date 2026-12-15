@@ -171,6 +171,44 @@ def _only(want: str):
     return lambda ls: _listing(ls) == [want]
 
 
+# The image's version, three ways: the kernel's stamped line, uname built
+# on it, and the initramfs's /etc/os-release, which must all name one
+# version and commit (projects/indium/tools/indium_version.py). The first
+# check records what the kernel says for the other two.
+KERNEL_VERSION_RE = re.compile(r"^Harland (\d+\.\d+\.\d+[-+.0-9A-Za-z]*) \(([0-9a-f]{12})\)$")
+_VERSION_SEEN: dict[str, str] = {}
+
+
+def _kernel_version(ls: list[str]) -> bool:
+    m = KERNEL_VERSION_RE.match(" ".join(_listing(ls)))
+    if m is None or "unstamped" in m[1]:
+        return False
+    _VERSION_SEEN.update(version=m[1], build_id=m[2])
+    return True
+
+
+def _uname_names_the_kernel(ls: list[str]) -> bool:
+    v, b = _VERSION_SEEN.get("version"), _VERSION_SEEN.get("build_id")
+    return v is not None and _listing(ls) == [f"Harland harland {v} {b} x86_64"]
+
+
+def _os_release_names_the_kernel(ls: list[str]) -> bool:
+    v, b = _VERSION_SEEN.get("version"), _VERSION_SEEN.get("build_id")
+    got = _listing(ls)
+    return (v is not None and "ID=indium" in got and f'VERSION="{v}"' in got
+            and f"BUILD_ID={b}" in got)
+
+
+VERSION_SESSION = [
+    ("cat /sys/boot/version", "the kernel is stamped with the image's version and commit",
+     _kernel_version),
+    ("uname -a", "uname names Harland, the host, that version and commit, and the machine",
+     _uname_names_the_kernel),
+    ("cat /etc/os-release", "the image's os-release names the kernel's version and commit",
+     _os_release_names_the_kernel),
+]
+
+
 # Relative paths, `.` and `..`. The kernel takes absolute paths
 # only; ritzlib.path resolves them in userspace, in rzsh (cd, ls, a command
 # run by path) and in the programs it spawns (cat, mkdir).
@@ -239,6 +277,7 @@ SESSION = [
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",
      lambda ls: "Welcome to Harland!" in ls
      and not any(line.startswith(("[spawn]", "[spawn_args]")) for line in ls)),
+] + VERSION_SESSION + [
     # /sys, the kernel's read-only view: the name is one
     # value, ls lists the live PCI devices, ps lists the live processes.
     ("cat /sys/proc/1/name", "cat reads init's name from /sys",

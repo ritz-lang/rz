@@ -64,6 +64,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/boot` | Dir | Dir | what this boot was started with |
 | `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
 | `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
+| `/sys/boot/version` | File | BootVersion | the kernel's image version line: `Harland <version> (<build id>)` |
 | `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
@@ -113,6 +114,14 @@ init raises it once per service it starts and to the total when the session
 is ready, with the `BootProgress` syscall (0xB11), which needs init's POWER
 capability. The step only rises and never passes the total.
 `ritzlib.boot_progress` holds the accounting both sides share.
+
+`/sys/boot/version` is the kernel's own copy of the Indium image version,
+`Harland <version> (<build id>)` and a newline, the line the boot banner
+prints (`build_version.ritz`). The image build stamps it into harland.elf
+(`projects/indium/tools/indium_version.py stamp-kernel`); an unstamped
+kernel reports `Harland 0.0.0-unstamped (unstamped)`. `uname` reads it, and
+init compares it with `/etc/os-release`, so a kernel from another build
+than the initramfs shows.
 
 `/sys/storage` counts the saves of the persistent subtrees (`/var` and
 `/home`, two directories of one pool, which `subtrees` names) to the

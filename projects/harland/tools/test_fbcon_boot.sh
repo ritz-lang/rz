@@ -125,7 +125,7 @@ boot console \
 TAIL='--- recent kernel log ---[\s\S]*'
 touch "$WORK/esp/harland/panic-test"
 boot panic \
-    --expect "${TAIL}Hello from Harland!" \
+    --expect "${TAIL}Harland [0-9]+\\.[0-9]+\\.[0-9]+" \
     --expect "${TAIL}No COM1 \\(serial probe\\)" \
     --expect "${TAIL}Console: framebuffer text console on" \
     --expect '\*\*\* KERNEL PANIC \*\*\*  Harland has stopped\.' \

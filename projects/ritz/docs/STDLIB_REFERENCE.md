@@ -166,6 +166,7 @@ itself.
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
    - [os.power](#ospower) - Restart the machine (Harland)
+   - [os.uname](#osuname) - The running kernel's names (Linux)
 10. [Mathematics](#mathematics)
     - [math.bits](#mathbits) - Float bits, classification, `scalbn`, `sqrt`
     - [math.f32](#mathf32) - f32 rounding, min, max and clamp for layout math
@@ -6026,6 +6027,37 @@ forked child (AGAST #4648).
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the console shell init passes it to, hold it); `NoSys` on Linux, whose programs do not restart their host |
+
+### os.uname
+
+**Module**: `ritzlib.os.uname` (Linux)
+
+uname(2) as a typed record. Each accessor returns a view of its field up to
+the NUL; the views borrow the `Utsname`, which must outlive them. Harland
+publishes the same facts as text (`/sys/boot/version`, `/etc/hostname`).
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `uname` | `fn() -> Result<Utsname, Errno>` | The running kernel's names (uname(2)) |
+| `Utsname.sysname` | `fn(self: @Utsname) -> StrView` | The kernel's name: `Linux` |
+| `Utsname.nodename` | `fn(self: @Utsname) -> StrView` | This host's node name |
+| `Utsname.release` | `fn(self: @Utsname) -> StrView` | The kernel release |
+| `Utsname.version` | `fn(self: @Utsname) -> StrView` | The kernel's build version |
+| `Utsname.machine` | `fn(self: @Utsname) -> StrView` | The hardware name: `x86_64` |
+| `Utsname.domainname` | `fn(self: @Utsname) -> StrView` | The NIS domain name |
+
+```ritz
+import ritzlib.os.uname { uname }
+
+fn main() -> i32
+    match uname()
+        Ok(u) =>
+            print("{u.sysname()} {u.release()}\n")
+            0
+        Err(e) =>
+            eprint("uname: {e.message()}\n")
+            1
+```
 
 ---
 

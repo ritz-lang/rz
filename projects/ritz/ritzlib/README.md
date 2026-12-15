@@ -76,6 +76,7 @@ pub fn main() -> i32
 | `block.ritz` | `ritzlib.block` | the storage volume's cipher key (Harland) |
 | `boot_progress.ritz` | `ritzlib.boot_progress` | how far the boot has got, as the kernel counts it. |
 | `boot_progress_sys.ritz` | `ritzlib.boot_progress_sys` | read the boot's progress, or raise it as init |
+| `boot_version.ritz` | `ritzlib.boot_version` | the kernel's version line, as Harland serves it. |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
@@ -160,6 +161,7 @@ pub fn main() -> i32
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/pid.ritz` | `ritzlib.os.pid` | this process's id, on Linux and Harland |
 | `os/power.ritz` | `ritzlib.os.power` | restart the machine (Harland) |
+| `os/uname.ritz` | `ritzlib.os.uname` | the running kernel's names (Linux) |
 | `os/user.ritz` | `ritzlib.os.user` | who this process runs as |
 | `pager.ritz` | `ritzlib.pager` | Send stdout through a pager program (Linux) |
 | `path.ritz` | `ritzlib.path` | lexical path resolution |

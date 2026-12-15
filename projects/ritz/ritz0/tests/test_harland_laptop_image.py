@@ -10,6 +10,7 @@ OS layer, with no QEMU or compiler.
 
 import importlib.util
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -64,6 +65,10 @@ def _fake_tree(tmp_path):
     inv.mkdir(parents=True)
     for f in ("build_laptop_image.sh", "mkinitramfs.py"):
         shutil.copy(HARLAND / "tools" / f, tools / f)
+    # mkinitramfs.py names the image's version (INDIUM_VERSION here: no git).
+    (root / "projects" / "indium" / "tools").mkdir(parents=True)
+    shutil.copy(HARLAND.parent / "indium" / "tools" / "indium_version.py",
+                root / "projects" / "indium" / "tools" / "indium_version.py")
     esp_path = inv / "esp_image.py"
     shutil.copy(HARLAND / "inventory" / "esp_image.py", esp_path)
     # A fake OS layer: what build_os.sh stages in out/<compiler>/<profile>/.
@@ -94,7 +99,8 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     tools, esp_path, required = _fake_tree(tmp_path)
     img = tmp_path / "laptop.img"
     r = subprocess.run(["bash", str(tools / "build_laptop_image.sh"), str(img), "48"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       env={**os.environ, "INDIUM_VERSION": "1.0.0-dev+0123456789ab"})
     assert r.returncode == 0, r.stdout + r.stderr
     assert str(img) in r.stdout and "bytes" in r.stdout
 

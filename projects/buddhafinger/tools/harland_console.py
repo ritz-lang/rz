@@ -72,7 +72,7 @@ from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _lines, _ok 
 # The kernel prints this banner once it is up (klog.ritz); the loader prints
 # its own "Harland UEFI Bootloader" banner first. The two delimit the
 # firmware/loader and kernel phases of a boot (AGAST #5058).
-KERNEL_BANNER = b"Hello from Harland!"
+KERNEL_BANNER = b"Harland kernel starting..."
 
 
 class Phases:

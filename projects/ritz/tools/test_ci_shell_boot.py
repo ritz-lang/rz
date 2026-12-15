@@ -191,6 +191,11 @@ REPLIES = {
     "/bin/ls -l /bin": "-rwxr-xr-x  1234 Nov 30 00:00 rzsh\n",
     "/bin/ls -a /tmp": ".  tmpfile\n",
     "cat /etc/motd": "Welcome to Harland!\n",
+    # The image's version: the kernel's line, uname on it, and os-release.
+    "cat /sys/boot/version": "Harland 1.0.0-dev+0123456789ab (0123456789ab)\n",
+    "uname -a": "Harland harland 1.0.0-dev+0123456789ab 0123456789ab x86_64\n",
+    "cat /etc/os-release": 'NAME="Indium"\nID=indium\nVERSION_ID=1.0.0\n'
+                           'VERSION="1.0.0-dev+0123456789ab"\nBUILD_ID=0123456789ab\n',
     # /sys, the kernel's read-only view.
     "cat /sys/proc/1/name": "init\n",
     "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
@@ -372,7 +377,7 @@ def tree(tmp_path):
     # ...and stages the image through indium's planner, which ships every
     # Harland [[bin]] of the workspace.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    for name in ("indium_build.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(

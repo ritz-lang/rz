@@ -195,7 +195,7 @@ check_failed_boot() {
 # tools/test_irq_dest_boot.sh's amdvi boot does).
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
     --timeout "$TIMEOUT" --poll 0.35 \
-    --expect 'Hello from Harland!' \
+    --expect 'Harland [0-9]+\.[0-9]+\.[0-9]+' \
     --expect 'No COM1 \(serial probe\)' \
     --expect 'Console: framebuffer text console on' \
     --expect '\[tsc\] [0-9]+\.[0-9]+ MHz' \

@@ -334,7 +334,7 @@ BOOT_TESTS = (
 BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (
     f"[boot-test] {len(BOOT_TESTS)} passed, 0 failed\n"
 )
-KERNEL_BANNER = r"\n========================================\n    Hello from Harland!\n========================================\n"
+KERNEL_BANNER = r"\n========================================\n    Harland 1.0.0-dev+0123456789ab (0123456789ab)\n========================================\n"
 # The entropy verdict random_init_and_report logs before the self-tests.
 # The boot gate checks it against the CPU QEMU exposed.
 ENTROPY_OK = r"\r  [OK] Entropy source: RDRAND\n"
@@ -372,7 +372,7 @@ def tree(tmp_path):
                 root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / "projects/indium/tools/build_os.sh",
                 root / "projects/indium/tools/build_os.sh")
-    for name in ("indium_build.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
     # The workspace the planner scans: indium's init is the image.
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')

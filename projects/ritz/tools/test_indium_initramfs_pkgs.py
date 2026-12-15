@@ -389,7 +389,7 @@ def ws(tmp_path):
     root = tmp_path / "repo"
     tools = root / "projects" / "indium" / "tools"
     tools.mkdir(parents=True)
-    for f in ("indium_build.py", "phase.py"):
+    for f in ("indium_build.py", "indium_version.py", "phase.py"):
         shutil.copy(INDIUM_TOOLS / f, tools / f)
     (root / "rz.toml").write_text(
         '[workspace]\nmembers = ["projects/**"]\n'
@@ -483,25 +483,29 @@ def test_an_excluded_package_without_an_indium_table_is_not_scanned(ws):
     assert planned(ws) == ["/bin/ed ed ed.harland", "/bin/plain plain plain"]
 
 
-@pytest.mark.parametrize("body, error", [
-    (_harland_bin("ed"), "/bin/ed: two owners, ed:ed.harland and plain:ed"),
-    (_harland_bin("x") + '[bin.x.indium]\nship = false\n',
-     "plain: bin 'x': ship = false needs a reason"),
-    (_harland_bin("x") + '[bin.x.indium]\ninstall = "/usr/x"\n',
-     "plain: bin 'x': '/usr/x' is not a file in /bin or /test"),
-    (_harland_bin("x") + '[bin.x.indium]\ninstall = "/bin/plain"\n',
-     "/bin/plain: two owners"),
-    ('[indium]\ncompiler = "ritz1_bootstrap"\n' + _harland_bin("x"),
-     "plain: [indium] compiler = 'ritz1_bootstrap': only 'ritz1' can be pinned"),
-    ('[indium]\ndir = "/etc"\n' + _harland_bin("x"), "'/etc/x' is not a file in"),
-], ids=["duplicate-path", "skip-without-reason", "outside-image",
-        "alias-collision", "ritz1_bootstrap-pin", "bad-dir"])
-def test_a_plan_error_stops_the_build_before_anything_runs(ws, body, error):
-    write_pkg(ws, "plain", _harland_bin("plain") + body)
-    r = stage(ws)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert error in r.stderr
-    assert not ws["log"].exists()
+PLAN_ERRORS = {
+    "duplicate-path": (_harland_bin("ed"), "/bin/ed: two owners, ed:ed.harland and plain:ed"),
+    "skip-without-reason": (_harland_bin("x") + '[bin.x.indium]\nship = false\n',
+                            "plain: bin 'x': ship = false needs a reason"),
+    "outside-image": (_harland_bin("x") + '[bin.x.indium]\ninstall = "/usr/x"\n',
+                      "plain: bin 'x': '/usr/x' is not a file in /bin or /test"),
+    "alias-collision": (_harland_bin("x") + '[bin.x.indium]\ninstall = "/bin/plain"\n',
+                        "/bin/plain: two owners"),
+    "ritz1_bootstrap-pin": ('[indium]\ncompiler = "ritz1_bootstrap"\n' + _harland_bin("x"),
+                            "plain: [indium] compiler = 'ritz1_bootstrap': only 'ritz1' can be pinned"),
+    "bad-dir": ('[indium]\ndir = "/etc"\n' + _harland_bin("x"), "'/etc/x' is not a file in"),
+}
+
+
+def test_a_plan_error_stops_the_build_before_anything_runs(ws):
+    def check(body, error):
+        write_pkg(ws, "plain", _harland_bin("plain") + body)
+        r = stage(ws)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert error in r.stderr
+        assert not ws["log"].exists()
+
+    assert_rows(check, list(PLAN_ERRORS.items()))
 
 
 def test_ship_false_with_a_reason_is_not_staged(ws):
@@ -601,17 +605,19 @@ def test_no_package_list_remains():
     assert not (INDIUM_TOOLS / "stage_initramfs.sh").exists()
 
 
-@pytest.mark.parametrize("consumer", CONSUMERS, ids=lambda p: p.name)
-def test_consumers_stage_through_the_planner(plan, consumer: Path):
-    code = _code(consumer)
-    assert "indium_build.py" in code, f"{consumer} does not use the planner"
-    assert "USER_PKGS" not in code, f"{consumer} keeps its own package list"
-    own = consumer.relative_to(PROJECTS).parts[0]
-    for pkg in (p.name for p in plan.packages):
-        if pkg == own:
-            continue
-        assert not re.search(rf"\brz\S*\s+build\s+{re.escape(pkg)}\b", code), (
-            f"{consumer} builds {pkg} by hand")
+def test_consumers_stage_through_the_planner(plan):
+    def check(consumer: Path):
+        code = _code(consumer)
+        assert "indium_build.py" in code, f"{consumer} does not use the planner"
+        assert "USER_PKGS" not in code, f"{consumer} keeps its own package list"
+        own = consumer.relative_to(PROJECTS).parts[0]
+        for pkg in (p.name for p in plan.packages):
+            if pkg == own:
+                continue
+            assert not re.search(rf"\brz\S*\s+build\s+{re.escape(pkg)}\b", code), (
+                f"{consumer} builds {pkg} by hand")
+
+    assert_rows(check, [(p.name, (p,)) for p in CONSUMERS])
 
 
 def test_boot_scripts_consume_the_os_image():

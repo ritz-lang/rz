@@ -10,7 +10,10 @@ with a MANIFEST, and every boot step consumes it read-only. These tests pin:
   * each boot step's plan has no build action (main.yml's steps consume out/,
     and one step per compiler builds it);
   * building with compiler A, then B, then A again relinks nothing on the
-    third build (build_os.sh's MANIFEST no-op check).
+    third build (build_os.sh's MANIFEST no-op check);
+  * out/'s kernel is stamped with the Indium version (indium_version.py),
+    the MANIFEST records that version, and a new version (a new tag)
+    rebuilds rather than reuse an image stamped with the old one.
 """
 
 from __future__ import annotations
@@ -250,6 +253,24 @@ test_dir.mkdir(parents=True, exist_ok=True)
 """
 
 
+# A stub of indium_version.py: `version` prints INDIUM_VERSION (else a dev
+# version) and `stamp-kernel SRC DEST` copies SRC to DEST with the version
+# appended, logging each call with the INDIUM_VERSION it saw.
+VERSION_STUB = """import os, shutil, sys
+args = sys.argv[1:]
+v = os.environ.get("INDIUM_VERSION", "1.0.0-dev+0123456789ab")
+with open(os.environ["VERSION_LOG"], "a") as log:
+    log.write(" ".join(args[:1]) + " " + os.environ.get("INDIUM_VERSION", "-") + "\\n")
+if args[0] == "version":
+    print(v)
+elif args[0] == "stamp-kernel":
+    data = open(args[1], "rb").read()
+    open(args[2], "wb").write(data + b"+stamped " + v.encode())
+else:
+    sys.exit(2)
+"""
+
+
 @pytest.fixture
 def os_tree(tmp_path):
     """A fake repo with build_os.sh and stubs for rz and indium_build.py."""
@@ -264,6 +285,7 @@ def os_tree(tmp_path):
     rz.write_text(RZ_STUB)
     rz.chmod(0o755)
     (root / "projects/indium/tools/indium_build.py").write_text(STAGE_STUB)
+    (root / "projects/indium/tools/indium_version.py").write_text(VERSION_STUB)
     # A clean git HEAD, so the source-tree key is non-empty and the build's
     # own output (ignored, as in the real tree) does not dirty it.
     (root / ".gitignore").write_text("build/\nout/\n")
@@ -275,9 +297,10 @@ def os_tree(tmp_path):
 
 
 def _build_os(root: Path, tmp: Path, rz_log: Path, stage_log: Path,
-              compiler: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log),
-               REPO=str(root), COMPILER=compiler)
+              compiler: str, **extra: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k != "INDIUM_VERSION"}
+    env.update(RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log), REPO=str(root),
+               COMPILER=compiler, VERSION_LOG=str(tmp / "version.log"), **extra)
     return subprocess.run(
         ["/bin/bash", str(root / BUILD_OS), compiler],
         capture_output=True, text=True, cwd=root, env=env,
@@ -333,6 +356,33 @@ def test_build_os_builds_the_working_tree(os_tree):
     assert not manifest.exists()
 
 
+def test_build_os_stamps_its_kernel_and_keys_the_image_on_the_version(os_tree):
+    """out/'s kernel is a stamped copy; the MANIFEST records the version, a
+    check that names another refuses it, and a new version (a tag on the
+    commit already built: the tree key is unchanged) rebuilds."""
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = root / "out/ritz0/debug"
+    assert (out / "harland.elf").read_bytes() == b"ELF-ritz0+stamped 1.0.0-dev+0123456789ab"
+    assert (root / "projects/harland/build/debug/harland.elf").read_bytes() == b"ELF-ritz0", (
+        "the build's own kernel is left unstamped")
+    assert json.loads((out / "MANIFEST").read_text())["image_version"] == "1.0.0-dev+0123456789ab"
+
+    tree = _tree_key(root)
+    r = _run_py(["check", str(out), "--tree", tree, "--image-version", "1.0.0"], cwd=tmp)
+    assert r.returncode == 1 and "stamped 1.0.0-dev+0123456789ab" in r.stderr, r.stderr
+    r = _run_py(["check", str(out), "--tree", tree], cwd=tmp)
+    assert r.returncode == 0, "a consumer that names no version takes any"
+
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0")
+    assert "OS build up to date: ritz0" in r.stdout, r.stdout + r.stderr
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0", INDIUM_VERSION="1.0.0")
+    assert "OS build complete: ritz0" in r.stdout, r.stdout + r.stderr
+    assert (out / "harland.elf").read_bytes() == b"ELF-ritz0+stamped 1.0.0"
+
+
 def test_build_os_takes_the_tree_key_from_os_tree_without_git(os_tree):
     """The builder image has no git and its mounted checkout's .git may point
     outside the mount, so `rz-builder os` hands the key in as OS_TREE."""
@@ -340,13 +390,16 @@ def test_build_os_takes_the_tree_key_from_os_tree_without_git(os_tree):
                                     os_tree["rz_log"], os_tree["stage_log"])
     shutil.rmtree(root / ".git")
     key = "f" * 40
-    env = dict(os.environ, RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log),
-               REPO=str(root), COMPILER="ritz0", OS_TREE=key)
-    r = subprocess.run(["/bin/bash", str(root / BUILD_OS), "ritz0"],
-                       capture_output=True, text=True, cwd=root, env=env)
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0", OS_TREE=key)
     assert r.returncode == 0, r.stdout + r.stderr
     record = json.loads((root / "out/ritz0/debug/MANIFEST").read_text())
     assert record["source_tree"] == key
+    # No git, so no tag to read: the version names the commit and no
+    # release, unless the caller passes INDIUM_VERSION.
+    assert record["image_version"] == "0.0.0-untagged+ffffffffffff"
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz0", OS_TREE=key,
+                  INDIUM_VERSION="1.0.0")
+    assert json.loads((root / "out/ritz0/debug/MANIFEST").read_text())["image_version"] == "1.0.0"
 
 
 def test_build_os_records_the_ritz1_binary_it_built_with(os_tree):
@@ -405,7 +458,7 @@ def boot_tree(tmp_path):
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     (root / "projects/indium/tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
-    for name in ("indium_build.py", "phase.py"):
+    for name in ("indium_build.py", "indium_version.py", "phase.py"):
         shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
     (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
     (root / "projects/indium/ritz.toml").write_text(

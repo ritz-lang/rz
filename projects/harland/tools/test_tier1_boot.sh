@@ -464,7 +464,7 @@ log = open(sys.argv[1], "rb").read()
 name = sys.argv[2]
 start = b"\n=== RING BUFFER DUMP (kernel log) ===\n"
 end = b"\n=== END RING BUFFER ===\n"
-first = b"========================================\n    Hello from Harland!\n"
+first = b"========================================\n    Harland "
 s = log.find(start)
 if s < 0:
     sys.exit(f"FAIL ({name}): no ring buffer dump (\\harland\\klog-dump set)")

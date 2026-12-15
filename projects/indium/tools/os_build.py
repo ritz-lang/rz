@@ -23,15 +23,18 @@ tree ROOT
     nothing when ROOT is not inside a git checkout (a test's fake tree).
     Two different edits of one commit are two keys, so a build of one is
     never taken for the other.
-write OUT --compiler C --profile P --tree KEY [--compiler-bin BIN] FILE...
+write OUT --compiler C --profile P --tree KEY [--compiler-bin BIN]
+      [--image-version V] FILE...
     Write OUT/MANIFEST recording C, P, KEY, the sha256 of BIN (the compiler
-    binary; empty when not given) and the sha256 of every FILE (relative
+    binary; empty when not given), V (the Indium version the kernel is
+    stamped with, indium_version.py) and the sha256 of every FILE (relative
     paths as given).
-check OUT --tree KEY [--compiler C]
+check OUT --tree KEY [--compiler C] [--image-version V]
     Exit 0 iff OUT/MANIFEST exists, names KEY (when KEY is not empty; a
     MANIFEST that names no tree is then refused), names C (when C is given),
-    and every listed file hashes to its recorded value. Otherwise print one
-    refusal line and exit 1.
+    names V (when V is given: a tag on a commit already built is a new
+    version of the same tree), and every listed file hashes to its recorded
+    value. Otherwise print one refusal line and exit 1.
 same OUT_A OUT_B
     Exit 0 iff the two MANIFESTs list the same files and every one but the
     provenance sidecars (*.manifest.json) has the same sha256: two builds of
@@ -143,6 +146,7 @@ def cmd_write(args) -> int:
         "compiler_sha256": sha256(Path(args.compiler_bin)) if args.compiler_bin else "",
         "profile": args.profile,
         "source_tree": args.tree,
+        "image_version": args.image_version,
         "files": files,
     }
     (out / "MANIFEST").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -168,6 +172,9 @@ def cmd_check(args) -> int:
     if args.tree and record.get("source_tree") != args.tree:
         return _fail(f"{out}/MANIFEST was built from tree {short_key(record['source_tree'])} "
                      f"but this checkout is {short_key(args.tree)}; rebuild the OS")
+    if args.image_version and record.get("image_version") != args.image_version:
+        return _fail(f"{out} is stamped {record.get('image_version') or 'with no version'}, "
+                     f"not {args.image_version}; rebuild the OS")
     for rel, want in (record.get("files") or {}).items():
         p = out / rel
         if not p.is_file():
@@ -213,6 +220,7 @@ def main(argv=None) -> int:
     p.add_argument("--profile", required=True)
     p.add_argument("--tree", required=True)
     p.add_argument("--compiler-bin", default="")
+    p.add_argument("--image-version", default="")
     p.add_argument("files", nargs="*")
     p.set_defaults(func=cmd_write)
 
@@ -220,6 +228,7 @@ def main(argv=None) -> int:
     p.add_argument("out")
     p.add_argument("--tree", default="")
     p.add_argument("--compiler", default="")
+    p.add_argument("--image-version", default="")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("same", help="compare two OS builds' payload")

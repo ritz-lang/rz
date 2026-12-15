@@ -5,7 +5,9 @@ Create an initramfs TAR image for Harland.
 Creates a TAR archive containing:
 - /bin/* - User programs
 - /test/* - Test fixtures (AGAST #5092)
-- /etc/* - Configuration files
+- /etc/* - Configuration files: hostname, and /etc/os-release (also at
+  /usr/lib/os-release) and the motd naming the Indium version
+  (projects/indium/tools/indium_version.py; INDIUM_VERSION overrides it)
 - /etc/ssl/certs/ca-certificates.crt, /etc/ssl/cert.pem - the pinned CA
   bundle (AGAST #6082)
 - /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
@@ -19,7 +21,11 @@ import os
 import tarfile
 import tempfile
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "indium" / "tools"))
+import indium_version  # noqa: E402
 
 # The IANA zone files this image ships at /usr/share/zoneinfo, from the
 # harland project's pinned subset (docs/ZONEINFO.md). Harland has no
@@ -63,6 +69,13 @@ def _reproducible_mode(mode: int):
         info.mode = mode
         return info
     return keep
+
+
+def _add_text(tar: tarfile.TarFile, tmpdir: Path, arcname: str, text: str) -> None:
+    """One generated text file at `arcname`, readable by every user job."""
+    path = tmpdir / "generated"
+    path.write_text(text)
+    tar.add(str(path), arcname=arcname, filter=_reproducible_mode(0o644))
 
 
 def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
@@ -186,7 +199,8 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      zoneinfo: Path | None = None,
                      localtime: str = "UTC",
                      ca_bundle: Path | None = None,
-                     layers: list[Path] = ()):
+                     layers: list[Path] = (),
+                     version: "indium_version.Version | None" = None):
     """Create an initramfs TAR archive.
 
     Args:
@@ -213,7 +227,14 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
         layers: Tar segments appended after everything above, in order. A
                 layer's directories come before its files, and a hard link
                 after the file it names.
+        version: The Indium version /etc/os-release and the motd name; None
+                 means indium_version.py's for this repository.
     """
+    if version is None:
+        try:
+            version = indium_version.compute(indium_version.default_root())
+        except indium_version.VersionError as e:
+            raise SystemExit(f"mkinitramfs: no image version: {e}")
     search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
     if init:
@@ -248,17 +269,12 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
             # Add /etc files
             print("  Adding /etc...")
 
-            # /etc/hostname
-            hostname_path = tmpdir / "hostname"
-            hostname_path.write_text("harland\n")
-            tar.add(str(hostname_path), arcname="./etc/hostname", filter=_reproducible)
-
-            # /etc/motd
-            motd_path = tmpdir / "motd"
-            motd_path.write_text("""Welcome to Harland!
-Goliath filesystem initialized.
-""")
-            tar.add(str(motd_path), arcname="./etc/motd", filter=_reproducible)
+            _add_text(tar, tmpdir, "./etc/hostname", "harland\n")
+            _add_text(tar, tmpdir, "./etc/motd", indium_version.motd(version))
+            release = indium_version.os_release(version)
+            _add_text(tar, tmpdir, "./etc/os-release", release)
+            _add_parent_dirs(tar, added, "/usr/lib/os-release")
+            _add_text(tar, tmpdir, "./usr/lib/os-release", release)
 
             # /usr/share/zoneinfo and /etc/localtime: the pinned IANA data
             # ritzlib.tz loads on Harland, which has no host zoneinfo.
