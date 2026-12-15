@@ -58,7 +58,7 @@ import vm.limits {
 }
 import vm.runner {
     RunnerState, RunnerEvent, VcpuCall, runner_next, runner_word, runner_state_of, runner_cpu,
-    vcpu_call_of,
+    runner_spread, vcpu_call_of,
 }
 import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
@@ -1783,19 +1783,38 @@ fn kick_runner(cpu: i32)
     if cpu >= 0 and cpu != cpu_index()
         cpu_kick(cpu)
 
-# The CPU that runs vCPU `ordinal` of the calling owner (vm/runner.ritz
-# runner_cpu): off the owner's home when another CPU is started and not
-# isolated.
-fn pick_runner_cpu(ordinal: i64) -> i32
-    let slot: i32 = proc_current_slot()
-    let home: i32 = if slot >= 0 then proc_home(slot) else cpu_index()
-    var usable: [MAX_CPUS]bool = [false; MAX_CPUS]
-    var n: i64 = num_cpus as i64
-    if n > MAX_CPUS as i64
-        n = MAX_CPUS as i64
-    for c in 0..n
-        usable[c] = cpu_map_started(c as i32) != 0 and not cpu_map_isolated(c as i32)
-    runner_cpu(ordinal, home, span_from_ptr<bool>(@usable[0], n))
+# The CPUs as the calling owner's runners see them: its home, and which
+# CPUs are started and not isolated.
+struct OwnerCpus
+    home: i32
+    usable: [MAX_CPUS]bool
+    count: i64                      # the CPUs `usable` covers
+
+impl OwnerCpus
+    fn now() -> OwnerCpus
+        let slot: i32 = proc_current_slot()
+        let started: i64 = num_cpus as i64
+        let cap: i64 = MAX_CPUS as i64
+        var cpus = OwnerCpus {
+            home: if slot >= 0 then proc_home(slot) else cpu_index(),
+            usable: [false; MAX_CPUS],
+            count: if started > cap then cap else started,
+        }
+        for c in 0..cpus.count
+            cpus.usable[c] = cpu_map_started(c as i32) != 0 and not cpu_map_isolated(c as i32)
+        cpus
+
+    fn usable_span(self: @OwnerCpus) -> [bool]
+        span_from_ptr<bool>(@self.usable[0], self.count)
+
+    # The CPU that runs vCPU `ordinal` (vm/runner.ritz runner_cpu): off
+    # the owner's home when another CPU is usable.
+    fn runner_for(self: @OwnerCpus, ordinal: i64) -> i32
+        runner_cpu(ordinal, self.home, self.usable_span())
+
+    # How many CPUs the owner's vCPUs are spread over (runner_spread).
+    fn spread(self: @OwnerCpus) -> i64
+        runner_spread(self.home, self.usable_span())
 
 # A vCPU queued on CPU `cpu`, now Running there, or None. The caller holds
 # g_vm_lock.
@@ -1880,12 +1899,14 @@ fn send_ipi(vi: i64, ordinal: u64, vector: u64) -> Result<(), Errno>
 # first the hypercall it parked on. Inval for no live vCPU, Perm when the
 # caller did not make its VM, Fault when the VM has ended, Busy when it is
 # neither new nor parked (or its owner runs it with vcpu_run), NoSys on VMX,
-# whose vCPUs run only through vcpu_run.
-pub fn runner_start(id: i64) -> Result<(), Errno>
+# whose vCPUs run only through vcpu_run. Ok is how many CPUs the caller's
+# runners are spread over (OwnerCpus.spread).
+pub fn runner_start(id: i64) -> Result<i64, Errno>
     if on_vmx()
         return Err(Errno.NoSys)
+    let cpus: OwnerCpus = OwnerCpus.now()
     let g: SpinGuard = spin_lock(@g_vm_lock)
-    let checked: Result<i64, Errno> = startable(id)
+    let checked: Result<i64, Errno> = startable(id, @cpus)
     spin_unlock(@g_vm_lock, g)
     let vi: i64 = checked?
     # Parked: the caller, its owner, holds it until the Start below.
@@ -1896,11 +1917,11 @@ pub fn runner_start(id: i64) -> Result<(), Errno>
     if not run_move(vi, RunnerEvent.Start)
         return Err(Errno.Fault)
     kick_runner(g_vcpu[vi].runner_cpu)
-    Ok(())
+    Ok(cpus.spread())
 
 # The slot of vCPU `id` if its owner may start it now; a new one is given
-# its runner CPU. The caller holds g_vm_lock.
-fn startable(id: i64) -> Result<i64, Errno>
+# its runner CPU from `cpus`. The caller holds g_vm_lock.
+fn startable(id: i64, cpus: @OwnerCpus) -> Result<i64, Errno>
     let vi: i64 = vcpu_index(id)
     if vi < 0
         return Err(Errno.Inval)
@@ -1913,7 +1934,7 @@ fn startable(id: i64) -> Result<i64, Errno>
         return Err(Errno.Busy)
     match run_state(vi)
         RunnerState.Owner =>
-            g_vcpu[vi].runner_cpu = pick_runner_cpu(g_vcpu[vi].ordinal)
+            g_vcpu[vi].runner_cpu = cpus.runner_for(g_vcpu[vi].ordinal)
             Ok(vi)
         RunnerState.Parked => Ok(vi)
         RunnerState.Queued | RunnerState.Running | RunnerState.Sleeping => Err(Errno.Busy)

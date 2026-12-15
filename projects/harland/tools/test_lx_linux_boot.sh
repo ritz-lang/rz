@@ -5,8 +5,9 @@
 #
 #   linux uname -a                 the first run makes the Alpine root
 #   linux sh -c 'echo hi > ~/x'    then ~/x is read natively, on the host
-#   linux                          an interactive ash: ls, uname -m, then a
-#                                  sleep that Ctrl-C ends (status 130), exit
+#   linux                          an interactive ash: ls, uname -m, a busy
+#                                  loop and then a sleep that Ctrl-C ends
+#                                  (status 130), exit
 #   linux sh -c 'echo ... > /etc/apk/repositories'
 #   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
 #   linux tree /etc/apk            the package runs

@@ -22,6 +22,7 @@ import lib.layout {
     LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PARK_SLICE,
     PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     STUB_GPA, STUB_LEN, USER_LO, VCPU_COUNT_GPA, VCPU_STUB_GPA, WINDOW_GPA,
+    CONCURRENT_GPA, PC_PARK, PERCPU_BYTES, PERCPU_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.memplan { guest_plan, GuestPlan, PlanError, POOL_GPA }
@@ -133,6 +134,7 @@ var g_link: HarlandLink
 
 const HOST_READ_MAX: i64 = 256
 const SPIN_CAP: i64 = 10000
+const PARK_BYTES: i64 = 4              # layout.PC_PARK is a u32
 const INPUT_SLICE_MS: i32 = 50
 # The longest bounded wait served at once.
 const WAIT_SLICE_CAP_MS: i32 = 1000
@@ -163,8 +165,29 @@ fn write_user(window: Span<u8>, gpa: u64, src: [u8], n: i64) -> bool
         i += 1
     true
 
-# The host read blocks, so the kernel can run the other end of the pipe.
-fn finish_read(window: Span<u8>, base: u64)
+# How long the host may wait for a guest's terminal input. Taking turns,
+# the guest is stopped anyway, so until input comes; with its vCPUs running
+# at once, one slice, so the host gets back to restarting the other vCPU.
+enum InputWait
+    Block
+    Slice
+
+# True when `fd` has input, or is not pollable (the read decides), within
+# what `wait` allows.
+fn input_ready(fd: i32, wait: InputWait) -> bool
+    match wait
+        InputWait.Block =>
+            await_input(fd)
+            true
+        InputWait.Slice =>
+            match wait_readable(fd, INPUT_SLICE_MS)
+                Ok(ready) => ready
+                Err(_) => true
+
+# Finish the read posted at the slot `base`, or, with no input within
+# `wait`, leave it posted: false then. The host read blocks, so the kernel
+# can run the other end of the pipe.
+fn finish_read(window: Span<u8>, base: u64, wait: InputWait) -> bool
     let fd_u: u64 = u64_at(window, base + 16)
     let gpa: u64 = u64_at(window, base + 24)
     let len_u: u64 = u64_at(window, base + 32)
@@ -179,7 +202,8 @@ fn finish_read(window: Span<u8>, base: u64)
     if n == 0
         result = 0
     else
-        await_input(fd_u as i32)
+        if not input_ready(fd_u as i32, wait)
+            return false
         match borrowed.read(span_from_ptr<u8>(@buf[0], n))
             Ok(got) =>
                 if got > 0
@@ -192,6 +216,7 @@ fn finish_read(window: Span<u8>, base: u64)
             Err(e) => result = -(e.code() as i64)
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
+    true
 
 # Wait until `fd` has input, a slice at a time. A read that sleeps on a pty
 # was seen not to wake for a later write from the master, while a poll
@@ -205,11 +230,13 @@ fn await_input(fd: i32)
             Err(_) => return            # not pollable: the read decides
 
 # Wait until the slot's fd has input, or its limit in milliseconds passes.
-fn finish_wait(window: Span<u8>, base: u64)
+# A wait for ever that `wait` cuts short stays posted: false then.
+fn finish_wait(window: Span<u8>, base: u64, wait: InputWait) -> bool
     let fd: i32 = u64_at(window, base + 16) as i32
     let limit: u64 = u64_at(window, base + 32)
     if limit == WAIT_FOREVER
-        await_input(fd)
+        if not input_ready(fd, wait)
+            return false
     else
         let ms: i32 = if limit > (WAIT_SLICE_CAP_MS as u64) then WAIT_SLICE_CAP_MS else limit as i32
         match wait_readable(fd, ms)
@@ -217,6 +244,7 @@ fn finish_wait(window: Span<u8>, base: u64)
             Err(_) => pass              # the guest polls again on the next pass
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
+    true
 
 # Answer the socket call staged at the slot's address, in the stage.
 fn finish_net(window: Span<u8>, base: u64)
@@ -232,10 +260,16 @@ fn finish_net_close(window: Span<u8>, base: u64)
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
 
+# What one pass over the ring did.
+struct RingPass
+    served: bool            # a slot was completed
+    waiting: bool           # a read or wait is left posted: no input within the InputWait
+
 # Socket calls first: a terminal wait may last until a key, and a guest
 # that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>) -> bool
+fn service_ring(window: Span<u8>, wait: InputWait) -> RingPass
     var served: bool = false
+    var waiting: bool = false
     var served_net: bool = false
     for i in 0..RING_COUNT
         let base: u64 = RING_GPA + (i as u64) * RING_STRIDE
@@ -253,12 +287,16 @@ fn service_ring(window: Span<u8>) -> bool
         let state: u64 = u64_at(window, base)
         let op: u64 = u64_at(window, base + 8)
         if state == STATE_SUBMITTED and op == OP_READ
-            finish_read(window, base)
-            served = true
+            if finish_read(window, base, wait)
+                served = true
+            else
+                waiting = true
         else if state == STATE_SUBMITTED and op == OP_WAIT and not served_net
-            finish_wait(window, base)
-            served = true
-    served
+            if finish_wait(window, base, wait)
+                served = true
+            else
+                waiting = true
+    RingPass { served: served, waiting: waiting }
 
 fn guest_code(window: Span<u8>) -> i32
     let magic: u64 = u64_at(window, EXIT_GPA)
@@ -267,20 +305,67 @@ fn guest_code(window: Span<u8>) -> i32
         return code as i32
     -1
 
-# How the guest's vCPUs run: each on a CPU of its own, started and waited
-# for (VcpuStart, VcpuWait), or, where the host has no runners (VMX), one
-# after the other on this process's CPU (VcpuRun).
-enum Drive
-    Runners
-    Here
+# The guest's vCPU count whose vCPUs may run at once. vCPU 0 boots alone
+# and the host starts the sibling through the one vCPU stub and CPU_GPA,
+# which name a single vCPU at a time: with one sibling that start is once.
+pub const AT_ONCE_VCPUS: i64 = 2
 
-# The guest's VM and its vCPUs, and how they run.
+# How the guest's vCPUs run.
+pub enum Drive
+    AtOnce              # each on a runner CPU of its own, at once (VcpuStart, VcpuWait)
+    InTurn              # on runners, one at a time, each until it parks
+    Here                # one at a time on this process's CPU (VcpuRun): no runners (VMX)
+
+# The drive for a guest of `vcpus` vCPUs, from the host's answer to the
+# first vcpu_start. They run at once only for AT_ONCE_VCPUS on 2 runner
+# CPUs or more: on one shared CPU a vCPU that waits for its sibling (lxk's
+# lock) waits until the host preempts it. Err is any refusal but NoSys.
+pub fn drive_for(started: Result<i64, Errno>, vcpus: i64) -> Result<Drive, Errno>
+    match started
+        Ok(spread) =>
+            if vcpus == AT_ONCE_VCPUS and spread >= 2
+                return Ok(Drive.AtOnce)
+            Ok(Drive.InTurn)
+        Err(e) =>
+            match e
+                Errno.NoSys => Ok(Drive.Here)
+                _ => Err(e)
+
+# x86 HLT: the drive probe's one instruction.
+const HLT: u8 = 0xF4
+
+# The guest's VM and its vCPUs, how they run, and its memory.
 struct Guest
     vm: i64
     vcpus: [i64]            # the caller's ids, vCPU 0 first
     drive: Drive
+    window: Span<u8>
 
 impl Guest
+    # Settle the drive before the guest's first instruction, which reads
+    # CONCURRENT_GPA: vCPU 0 is started at a lone HLT in the vCPU stub
+    # (rewritten before a sibling runs it), so the start's answer arrives
+    # with no guest code run. vCPU 0 is left to enter at `entry`.
+    fn settle(self: @&Guest, entry: u64) -> Result<(), RunError>
+        let probe: Span<u8> = at_gpa(self.window, VCPU_STUB_GPA, 1)
+        probe[0] = HLT
+        match vcpu_set_rip(self.vcpus[0], VCPU_STUB_GPA)
+            Ok(_) => pass
+            Err(e) => return Err(RunError.Host("rip", e))
+        self.drive = match drive_for(vcpu_start(self.vcpus[0]), self.vcpus.len)
+            Ok(d) => d
+            Err(e) => return Err(RunError.Host("start", e))
+        let at_once: u64 = match self.drive
+            Drive.AtOnce => 1
+            Drive.InTurn | Drive.Here => 0
+        match self.drive
+            Drive.AtOnce | Drive.InTurn => self.halted(0)?
+            Drive.Here => pass
+        put_u64_at(self.window, CONCURRENT_GPA, at_once)
+        match vcpu_set_rip(self.vcpus[0], entry)
+            Ok(_) => Ok(())
+            Err(e) => Err(RunError.Host("rip", e))
+
     # Run vCPU `k` until it halts.
     fn run(self: @&Guest, k: i64) -> Result<(), RunError>
         match self.drive
@@ -288,32 +373,103 @@ impl Guest
                 match vcpu_run(self.vcpus[k])
                     Ok(_) => Ok(())
                     Err(e) => Err(RunError.Host("run", e))
-            Drive.Runners =>
-                match vcpu_start(self.vcpus[k])
-                    Ok(_) => pass
-                    Err(e) =>
-                        match e
-                            Errno.NoSys =>
-                                self.drive = Drive.Here
-                                return self.run(k)
-                            _ => return Err(RunError.Host("start", e))
+            Drive.AtOnce | Drive.InTurn =>
+                self.start(k)?
                 self.halted(k)
+
+    # Start vCPU `k` on its runner.
+    fn start(self: @Guest, k: i64) -> Result<(), RunError>
+        match vcpu_start(self.vcpus[k])
+            Ok(_) => Ok(())
+            Err(e) => Err(RunError.Host("start", e))
+
+    # The vCPU of the next halt, of any started one.
+    fn any_halted(self: @Guest) -> Result<i64, RunError>
+        match vcpu_wait(self.vm)
+            Ok(seen) => Ok(seen)
+            Err(e) => Err(RunError.Host("run", e))
 
     # Wait for the halt of vCPU `k`, the only one started.
     fn halted(self: @Guest, k: i64) -> Result<(), RunError>
-        match vcpu_wait(self.vm)
-            Ok(seen) =>
-                if seen != k
-                    return Err(RunError.Guest("the other vCPU halted"))
-                Ok(())
-            Err(e) => Err(RunError.Host("run", e))
+        if self.any_halted()? != k
+            return Err(RunError.Guest("the other vCPU halted"))
+        Ok(())
 
-# Run vCPU 0 from the boot stub, then the guest until its exit word.
+# Settle how the vCPUs run, run vCPU 0 from the boot stub, then the guest
+# until its exit word.
 fn booted(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
+    guest.settle(STUB_GPA)?
     guest.run(0)?
-    resumed(window, args, guest)
+    match guest.drive
+        Drive.AtOnce => resumed_at_once(window, args, guest)
+        Drive.InTurn | Drive.Here => resumed_in_turn(window, args, guest)
 
-fn resumed(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
+# vCPU `k` halted: why it parked (PARK_IDLE or PARK_SLICE), its park word
+# then cleared; 0 for a halt that was no park, the guest's end without an
+# exit word.
+fn take_park(window: Span<u8>, k: i64) -> u64
+    let page: u64 = PERCPU_GPA + (k as u64) * PERCPU_BYTES
+    let word: Span<u8> = at_gpa(window, page + PC_PARK, PARK_BYTES)
+    var why: u64 = 0
+    for i in 0..PARK_BYTES
+        why = why | ((word[i] as u64) << ((i as u64) * 8))
+        word[i] = 0
+    put_u64_at(window, PARK_GPA, 0)
+    why
+
+# Start vCPU 1 for the first time, into lxk at `resume` through the vCPU
+# stub.
+fn start_sibling(window: Span<u8>, guest: @Guest, resume: u64) -> Result<(), RunError>
+    put_u64_at(window, CPU_GPA, 1)
+    let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
+    match write_stub(stub, GDTR_GPA, PT_GPA, resume)
+        Ok(_) => pass
+        Err(_) => return Err(RunError.Guest("vcpu stub"))
+    match vcpu_set_rip(guest.vcpus[1], VCPU_STUB_GPA)
+        Ok(_) => pass
+        Err(e) => return Err(RunError.Host("rip", e))
+    guest.start(1)
+
+# Both vCPUs run at once, each on its runner: each park is served and that
+# vCPU restarted while the other runs on. The sibling starts at vCPU 0's
+# first park. vCPU 0 has just halted.
+fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i32, RunError>
+    var spins: i64 = 0
+    var sibling_started: bool = false
+    var k: i64 = 0
+    loop
+        let coded: i32 = guest_code(window)
+        if coded >= 0
+            return Ok(coded)
+        if args.len == 0 or k < 0 or k >= AT_ONCE_VCPUS
+            return Err(RunError.Guest("guest halted"))
+        let why: u64 = take_park(window, k)
+        if why == 0
+            return Err(RunError.Guest("guest halted"))
+        let resume: u64 = u64_at(window, RESUME_GPA)
+        if resume == 0
+            return Err(RunError.Guest("guest halted"))
+        if not sibling_started
+            start_sibling(window, guest, resume)?
+            sibling_started = true
+        # A completed request is progress, and so is a slice that ran out;
+        # a park spent waiting for input is not a spin.
+        let pass: RingPass = service_ring(window, InputWait.Slice)
+        if pass.served or why == PARK_SLICE
+            spins = 0
+        else if not pass.waiting
+            spins += 1
+            if spins > SPIN_CAP
+                return Err(RunError.Guest("guest halted"))
+        match vcpu_set_rip(guest.vcpus[k], resume)
+            Ok(_) => pass
+            Err(e) => return Err(RunError.Host("rip", e))
+        guest.start(k)?
+        k = guest.any_halted()?
+
+# The vCPUs take turns: vCPU 0 until it parks, then each sibling from that
+# park until its own, then the host serves the ring.
+fn resumed_in_turn(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, RunError>
     var spins: i64 = 0
     var entered: [CPU_LIMIT]bool = [false; CPU_LIMIT]
     loop
@@ -357,7 +513,8 @@ fn resumed(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, Run
         # Every completed request is progress, and so is a slice that ran
         # out. Long downloads and long computations can take more than
         # SPIN_CAP round trips without a single empty park.
-        if service_ring(window) or progressed
+        let pass: RingPass = service_ring(window, InputWait.Block)
+        if pass.served or progressed
             spins = 0
         put_u64_at(window, CPU_GPA, 0)
         match vcpu_set_rip(guest.vcpus[0], resume)
@@ -445,6 +602,8 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         return Err(RunError.Guest("invalid CPU count"))
     put_u64_at(mapped, VCPU_COUNT_GPA, setup.cpus as u64)
     put_u64_at(mapped, RESUME_GPA, 0)
+    # Taking turns until Guest.settle hears the host's runners.
+    put_u64_at(mapped, CONCURRENT_GPA, 0)
     let vm: i64 = match vm_create()
         Ok(id) => id
         Err(e) =>
@@ -461,14 +620,10 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(_) => pass
         Err(e) =>
             return Err(RunError.Host("vm map", e))
-    match vcpu_set_rip(cpus[0], STUB_GPA)
-        Ok(_) => pass
-        Err(e) =>
-            return Err(RunError.Host("rip", e))
     match report
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
-    var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Runners }
+    var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Here, window: mapped }
     let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
     net_close_all(@&g_net, @&g_link)
     ran
