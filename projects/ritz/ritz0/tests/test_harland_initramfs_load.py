@@ -202,13 +202,14 @@ STUBS = {
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
-# runs the one its first argument names.  The three share one build: the
+# runs the one its first argument names.  They share one build: the
 # kernel's fs modules with goliath and cryptosec are the cost of this file.
-SCENARIOS = {"initramfs": "s_initramfs", "borrowed": "s_borrowed", "two_phase": "s_two_phase"}
+SCENARIOS = {"initramfs": "s_initramfs", "borrowed": "s_borrowed", "two_phase": "s_two_phase",
+             "home_import": "s_two_phase"}
 
 MAIN = "import ritzlib.span { Span }\nimport serial { StrView }\n" + "".join(
     f"import {mod} {{ run_{name} }}\n" for name, mod in SCENARIOS.items()) + """
@@ -260,7 +261,7 @@ def program(tmp_path_factory):
     """The one build every scenario in this file runs."""
     return _build(tmp_path_factory.mktemp("pkg"),
                   {SCENARIOS["initramfs"]: INITRAMFS, SCENARIOS["borrowed"]: KFS_BORROWED,
-                   SCENARIOS["two_phase"]: TWO_PHASE})
+                   SCENARIOS["two_phase"]: TWO_PHASE + HOME_IMPORT})
 
 
 def _run(program, tmp_path, scenario):
@@ -311,7 +312,7 @@ INITRAMFS = f"""\
 import ritzlib.sys
 import serial {{ StrView }}
 import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_injected }}
-import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count, StorageMode }}
+import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count, StorageMode, OlderSubtree }}
 import fs.initramfs {{ initramfs_load }}
 import io {{ halt_count }}
 
@@ -344,7 +345,7 @@ pub fn run_initramfs() -> i32
     blk_stub_set(@g_image[0], len as u64)
 
     # No storage device: an empty namespace
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, false) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -411,10 +412,10 @@ KFS_BORROWED = """\
 import ritzlib.sys
 import serial { StrView }
 import drivers.virtio.blk { VirtioBlkDevice }
-import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode }
+import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode, OlderSubtree }
 
 pub fn run_borrowed() -> i32
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, false) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
         return 91
     var data: [4]u8 = [97, 98, 99, 100]
     if kfs_write_borrowed(kfs_get(), "/f", @data[0], 4) != 0
@@ -441,9 +442,10 @@ def test_kfs_write_borrowed_adopts_the_callers_bytes(program, tmp_path):
 # --- two-phase mount ---------------------------------------------
 
 # kfs_init makes the namespace the initramfs loads into. kfs_mount attaches
-# the saved /var image afterwards, which is what an encrypted volume waits to
-# do until BlockKeyInstall has installed the key. The image holds a stale
-# /bin/init and the old boot count; the mount must not shadow the initramfs
+# the saved image afterwards, which is what an encrypted volume waits to
+# do until BlockKeyInstall has installed the key. The image is an older
+# single-subtree one holding a stale /bin/init and the old boot count at its
+# root; the mount moves them under /var, must not shadow the initramfs
 # binary, and must count and save the boot.
 TWO_PHASE = """\
 import ritzlib.sys
@@ -455,7 +457,7 @@ import drivers.virtio.blk {
 }
 import fs.kfs {
     kfs_init, kfs_mount, kfs_key_installed, kfs_get, kfs_persist_get,
-    kfs_read, kfs_has_storage, StorageMode,
+    kfs_read, kfs_has_storage, StorageMode, OlderSubtree,
 }
 import fs.initramfs { initramfs_set_boot_image, initramfs_load }
 import io { halt_count }
@@ -539,7 +541,7 @@ pub fn run_two_phase() -> i32
     initramfs_set_boot_image(@g_boot_tar[0] as u64, g_boot_tar_len)
     # Phase 1: the namespace exists and carries the initramfs, and no image
     # is mounted yet.
-    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted, false) != 0
+    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted, OlderSubtree.Var) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -562,7 +564,7 @@ pub fn run_two_phase() -> i32
         return 7
     if not file_is(kfs_get(), "/bin/init", "boot!")
         return 8
-    if not file_is(kfs_persist_get(), "/boots", "2")
+    if not file_is(kfs_persist_get(), "/var/boots", "2")
         return 9
     # The save left the same pool the next boot would load.
     let store: MemoryBlobStore = memory_store_new()
@@ -575,10 +577,60 @@ pub fn run_two_phase() -> i32
                 return 10
         Err(_) =>
             return 10
-    if not file_is(@ns, "/boots", "2")
+    if not file_is(@ns, "/var/boots", "2")
         return 11
     0
 """
+
+# A pool from before /home and /var both persisted, booted with the older
+# home-mount word that mounted its one subtree at /home: its files move under
+# /home, where the user had them, and the boot is counted in a new /var.
+# It shares TWO_PHASE's module, and with it the disk and the image builder.
+HOME_IMPORT = """
+pub fn run_home_import() -> i32
+    blk_stub_inject(false)
+    blk_stub_set(@g_store_disk[0], 25165824)
+    let built: i32 = write_image()
+    if built != 0
+        return built
+    if kfs_init(blk_stub_dev(), false, StorageMode.Plain, OlderSubtree.Home) != 0
+        return 91
+    if kfs_mount() != 0
+        return 1
+    if not kfs_has_storage()
+        return 2
+    if not file_is(kfs_persist_get(), "/home/bin/init", "stale!") or not file_is(kfs_persist_get(), "/home/boots", "1")
+        return 3
+    if not file_is(kfs_persist_get(), "/var/boots", "1")
+        return 4
+    let store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 49152, read: disk_read, write: disk_write, flush: disk_flush }
+    match g2_open(@dev, 1)
+        Ok(opened) =>
+            var again: KernelVolume = opened
+            if load_namespace(@&again.v, @ns).is_err()
+                return 5
+        Err(_) =>
+            return 5
+    if not file_is(@ns, "/home/bin/init", "stale!") or not file_is(@ns, "/var/boots", "1")
+        return 6
+    0
+"""
+
+HOME_IMPORT_CLAIMS = {
+    1: "the older image mounts",
+    2: "the volume is mounted",
+    3: "the older image's files are under /home",
+    4: "the boot is counted in a new /var",
+    5: "the saved pool loads back",
+    6: "the saved pool holds the moved files and the new count",
+    40: "test setup: make /bin in the storage image",
+    41: "test setup: write the stale binary to the storage image",
+    42: "test setup: write the old boot count",
+    43: "test setup: save the storage image",
+    91: "test setup: kfs_init",
+}
 
 TWO_PHASE_CLAIMS = {
     1: "the initramfs binary resolves before the mount",
@@ -588,7 +640,7 @@ TWO_PHASE_CLAIMS = {
     6: "the mount succeeds once the key is installed",
     7: "the volume is mounted after the key install",
     8: "the mounted image did not shadow the initramfs binary",
-    9: "the mount counted the boot in the persistent subtree",
+    9: "the mount moved the older image under /var and counted the boot there",
     10: "the mounted image can be loaded back",
     11: "the save holds the counted boot",
     90: "test setup: open initramfs.tar",
@@ -620,3 +672,9 @@ def test_kfs_mount_waits_for_the_key_and_never_shadows_the_initramfs(program, tm
     _tiny_tar(tmp_path / "initramfs.tar")
     rc = _run(program, tmp_path, "two_phase")
     assert rc == 0, f"two-phase mount claim failed: {TWO_PHASE_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+@pytest.mark.integration
+def test_kfs_mount_moves_an_older_home_pool_under_home(program, tmp_path):
+    rc = _run(program, tmp_path, "home_import")
+    assert rc == 0, f"home import claim failed: {HOME_IMPORT_CLAIMS.get(rc, f'exit {rc}')}"

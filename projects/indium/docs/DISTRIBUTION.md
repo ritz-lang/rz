@@ -1033,7 +1033,7 @@ Kernel words (before `--`):
 
 | Word | Meaning |
 |---|---|
-| `boot-test`, `klog-dump`, `storage-format`, `home-mount`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`); `home-mount` (AGAST #6083) mounts the persistent subtree at `/home` instead of `/var` |
+| `boot-test`, `klog-dump`, `storage-format`, `home-mount`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`); `home-mount` is kept for older command lines and routes nothing: `/var` and `/home` both persist on every storage disk. It names where a pool from before that holds its one subtree, which the first mount moves under `/home` rather than `/var`; a `make prism` disk from before needs it once (`make prism CMDLINE_prism='home-mount quiet -- mode=prism'`) |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
 A word the kernel does not know is logged, and fails a `boot-test` boot
@@ -1064,10 +1064,10 @@ program as `/bin/init` for a mode.
 Examples:
 
 ```
-home-mount -- mode=prism                       # make prism: the v1 desktop, /home persisted
+quiet -- mode=prism                            # make prism: the v1 desktop, /home and /var persisted
 -- mode=prism-v2                               # the split session
 -- mode=shell                                  # make shell
-home-mount -- mode=unlock                      # make unlock-image: the FDE boot order
+-- mode=unlock                                 # make unlock-image: the FDE boot order
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test
 -- run=/bin/ritz1 /src/rz/projects/indium/test/fixtures/hello.ritz -o /tmp/hello.ll

@@ -57,6 +57,11 @@
 # indium's tmp_test writes, reads, lists and removes files in
 # the kernel's RAM-only /tmp on every boot, and leaves one there; the reboot
 # must find it gone ("empty after a reboot").
+# tier1's persist_test writes /home/harland/a and /var/log/b on every boot
+# with storage; the reboot must read both back: /var and /home are the
+# storage pool's two top-level directories (kernel fs/layout.ritz). The
+# grub-g1 boots pass the older `home-mount` word, which routes nothing now
+# and must still boot.
 #
 # A boot fails as a hang when its serial log stops growing for BOOT_STALL
 # seconds, not after a fixed time: on a host at load ~100 a TCG boot ran 10x
@@ -717,9 +722,9 @@ persisted() {
 GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 
 # image_entries [DISK]: print the paths of the pool the storage disk (default
-# the grub boots' $WORK/storage.qcow2) holds. The kernel keeps only the
-# persistent subtree (/var) there, so the tree's root is that
-# subtree's contents: no /bin, /etc or any other initramfs file. goliath2 is
+# the grub boots' $WORK/storage.qcow2) holds. The kernel keeps only /var
+# and /home there, as the pool's two top-level directories: no /bin, /etc
+# or any other initramfs file. goliath2 is
 # the one host-side reader of the pool; its exit status is this function's.
 image_entries() {
     local raw rc disk="${1:-$WORK/storage.qcow2}"
@@ -750,6 +755,17 @@ pool_clean() {
     fi
 }
 
+# home_mount_logged NAME: pass only if boot NAME's kernel read the older
+# home-mount word and said what it does now.
+home_mount_logged() {
+    if grep -aq "kfs: home-mount: /var and /home both persist" "$WORK/$1.log"; then
+        echo "PASS ($1): the home-mount word boots, and routes nothing"
+    else
+        echo "FAIL ($1): no 'kfs: home-mount:' line from a home-mount boot"
+        return 1
+    fi
+}
+
 # converted NAME WANT: pass only if boot NAME did (WANT=yes) or did not
 # (WANT=no) convert a Goliath 1 image on the storage disk into a pool.
 converted() {
@@ -764,9 +780,10 @@ converted() {
     fi
 }
 
-# saved_subtree NAME: pass only if the image the boot saved holds the
-# persistent /var subtree and no initramfs content. Boot 1 wrote
-# /var/x, so the subtree's keys must be /boots and /x — no /bin.
+# saved_subtree NAME [DISK]: pass only if the image the boot saved holds
+# /var and /home at its root and nothing else: no initramfs content. The
+# boot counted itself in /var/boots and persist_test wrote
+# /home/harland/a.
 saved_subtree() {
     local out
     if ! out="$(image_entries "${2:-}")"; then
@@ -781,11 +798,15 @@ saved_subtree() {
         echo "FAIL ($1): initramfs content is in the saved image: $top"
         return 1
     fi
-    if ! echo "$out" | grep -qx '  /boots' || ! echo "$out" | grep -qx '  /x'; then
-        echo "FAIL ($1): saved subtree keys are '$top', want 'boots x'"
+    if [ "$top" != "home var " ]; then
+        echo "FAIL ($1): the saved image's root holds '$top', want 'home var'"
         return 1
     fi
-    echo "PASS ($1): saved image holds only the /var subtree: $top"
+    if ! echo "$out" | grep -qx '  /var/boots' || ! echo "$out" | grep -qx '  /home/harland/a'; then
+        echo "FAIL ($1): the saved image lacks /var/boots or /home/harland/a"
+        return 1
+    fi
+    echo "PASS ($1): saved image holds only /var and /home: $top"
 }
 
 # all_passed NAME: pass only if the kernel took no exception and the suite
@@ -896,6 +917,22 @@ tmp_ok() {
         return 0
     fi
     grep -a "\[tmp_test\]" "$WORK/$1.log" | head -3
+    echo "FAIL ($1): no '$want'"
+    return 1
+}
+
+# persist_home_ok NAME [rebooted]: pass only if tier1's persist_test wrote
+# /home/harland/a and /var/log/b on the storage disk, moved a file from
+# /var into /home and was refused removing either root; with `rebooted`,
+# also that it read both files back from the boot before.
+persist_home_ok() {
+    local want="[persist_test] PASS: /var and /home write, read, rename"
+    [ "${2:-}" = rebooted ] && want="$want; both read back after a reboot"
+    if grep -aqF "$want" "$WORK/$1.log"; then
+        echo "PASS ($1): $want"
+        return 0
+    fi
+    grep -a "\[persist_test\]" "$WORK/$1.log" | head -3
     echo "FAIL ($1): no '$want'"
     return 1
 }
@@ -1161,6 +1198,7 @@ if [ "$MODE" = kvm ]; then
     all_passed kvm || rc=1
     persisted kvm 1 || rc=1
     tmp_ok kvm || rc=1
+    persist_home_ok kvm || rc=1
     sys_ok kvm || rc=1
     spread_ok kvm || rc=1
     boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
@@ -1169,6 +1207,7 @@ if [ "$MODE" = kvm ]; then
     no_exception kvm-reboot || rc=1
     persisted kvm-reboot 2 || rc=1
     tmp_ok kvm-reboot rebooted || rc=1
+    persist_home_ok kvm-reboot rebooted || rc=1
     sys_ok kvm-reboot || rc=1
     spread_ok kvm-reboot || rc=1
     wall_clock kvm-reboot || rc=1
@@ -1188,6 +1227,7 @@ if [ "$MODE" != grub ]; then
     fsync_ok native || rc=1
     dir_ok native || rc=1
     tmp_ok native || rc=1
+    persist_home_ok native || rc=1
     sys_ok native || rc=1
     spread_ok native || rc=1
     boot_tests_passed native || rc=1
@@ -1243,6 +1283,7 @@ EOF
     fsync_ok grub || rc=1
     dir_ok grub || rc=1
     tmp_ok grub || rc=1
+    persist_home_ok grub || rc=1
     sys_ok grub || rc=1
     spread_ok grub || rc=1
     boot_tests_passed grub || rc=1
@@ -1275,14 +1316,21 @@ EOF
     blk_no_timeout grub-reboot || rc=1
     throttled_writes grub-reboot || rc=1
     tmp_ok grub-reboot rebooted || rc=1
+    persist_home_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1
     spread_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
     pool_clean grub-reboot || rc=1
     wall_clock grub-reboot || rc=1
-    # A machine whose /var is still a Goliath 1 image: the pool above taken
-    # back to one (goliath2 export-g1) boots once through the conversion, and
-    # the boot after finds a pool.
+    # A machine whose storage is still a Goliath 1 image: the pool above
+    # taken back to one (goliath2 export-g1) boots once through the
+    # conversion, and the boot after finds a pool. Both boot an older
+    # command line, `home-mount` included.
+    mkdir -p "$WORK/esp-grub-home/EFI/BOOT"
+    sed 's|boot-test smp-user|home-mount boot-test smp-user|' "$WORK/grub.cfg" > "$WORK/grub-home.cfg"
+    grub-mkstandalone -O x86_64-efi -o "$WORK/esp-grub-home/EFI/BOOT/BOOTX64.EFI" \
+        "boot/grub/grub.cfg=$WORK/grub-home.cfg" "boot/harland.elf=$KERNEL_ELF" \
+        || setup_error "grub-mkstandalone failed"
     g1raw="$WORK/storage-g1.raw"
     qemu-img convert -f qcow2 -O raw "$WORK/storage.qcow2" "$WORK/storage-pool.raw" \
         || { echo "FAIL: qemu-img convert failed"; exit 1; }
@@ -1292,14 +1340,18 @@ EOF
         || { echo "FAIL: qemu-img convert failed"; exit 1; }
     STORAGE_G1=(-drive "file=$WORK/storage-g1.qcow2,format=qcow2,if=none,id=storage"
                 -device "virtio-blk-pci,drive=storage")
-    boot grub-g1 "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    boot grub-g1 "$WORK/esp-grub-home" "" "${STORAGE_G1[@]}" || rc=1
     all_passed grub-g1 || rc=1
+    home_mount_logged grub-g1 || rc=1
     converted grub-g1 yes || rc=1
     persisted grub-g1 3 || rc=1
+    persist_home_ok grub-g1 rebooted || rc=1
     saved_subtree grub-g1 "$WORK/storage-g1.qcow2" || rc=1
     pool_clean grub-g1 "$WORK/storage-g1.qcow2" || rc=1
-    boot grub-g1-reboot "$WORK/esp-grub" "" "${STORAGE_G1[@]}" || rc=1
+    boot grub-g1-reboot "$WORK/esp-grub-home" "" "${STORAGE_G1[@]}" || rc=1
     all_passed grub-g1-reboot || rc=1
+    home_mount_logged grub-g1-reboot || rc=1
+    persist_home_ok grub-g1-reboot rebooted || rc=1
     converted grub-g1-reboot no || rc=1
     persisted grub-g1-reboot 4 || rc=1
     saved_subtree grub-g1-reboot "$WORK/storage-g1.qcow2" || rc=1

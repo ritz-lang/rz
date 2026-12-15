@@ -259,7 +259,7 @@ Indium boots this order as `mode=unlock` (`make unlock-image`,
 `projects/indium/src/init_unlock.ritz`): init seeds `/bin/fde_unlock` with
 narrowed DISPLAY and INPUT copies and revokes them when it exits, checks
 that the kernel mounted the volume (the mount counts the boot in
-`/var/boots`, or `/home/boots` with `home-mount`), and only then starts
+`/var/boots`), and only then starts
 `prismd` and `prism-session`. Every other mode skips the stage.
 
 The alternative is a prompt in the UEFI loader with the derived key

@@ -59,8 +59,8 @@
 # in turn, a drag held by the surface it pressed), the client
 # disconnects, and init's exit powers the machine off. Its transcript
 # is the prismd serial log. Two more boots prove /home persists across a
-# reboot: on a fresh qcow2 disk attached as the home-mount
-# machine's second virtio-blk-pci drive, one boot logs in and redirects a
+# reboot: on a fresh qcow2 disk attached as the machine's second
+# virtio-blk-pci drive, one boot logs in and redirects a
 # token into a file under /home/harland, then a second boot of the SAME
 # disk logs in and cats it back. The write boot also times the /home saves:
 # copying 1 MiB into /home saves it within a second on the
@@ -600,9 +600,9 @@ boot_home() {
 
 # The /home-persistence gate: a fresh
 # qcow2 disk, a boot that writes a token under /home/harland, a second boot
-# of the SAME disk that reads it back. Without the kernel's home-mount (or
+# of the SAME disk that reads it back. Without a persistent /home (or
 # without ensure_home_dir's mkdir) the write boot's /home/harland does not
-# exist on a mounted persistent subtree, so nothing survives to the second
+# exist on the mounted pool, so nothing survives to the second
 # boot; a disk that was wrongly reformatted on the second boot would lose it
 # the same way. Either failure shows up as the read boot's `cat` printing
 # nothing back.

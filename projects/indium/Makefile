@@ -13,13 +13,12 @@ BOOTLOADER = $(HARLAND_DIR)/build/debug/BOOTX64.EFI
 ISO_FILE = $(BUILD_DIR)/indium.iso
 UEFI_DISK = $(BUILD_DIR)/uefi-boot.img
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
-# `make prism`'s persistent /home: a qcow2 disk Harland mounts
-# at /home (the home-mount boot option, CMDLINE_prism below), the same
-# pattern as SHELL_STORAGE's /var. It lives in build/ beside it on purpose:
+# `make prism`'s storage disk: a qcow2 disk Harland keeps /home and /var on,
+# the same pattern as SHELL_STORAGE. It lives in build/ beside it on purpose:
 # rebuilding the image (prism-image, kernel, indium tar) never touches this
 # file (the pattern rule below only creates it when missing), so only
 # `make clean` or the explicit `make prism-reset-home` wipes it, same as
-# SHELL_STORAGE's existing guarantee for /var.
+# SHELL_STORAGE's existing guarantee.
 PRISM_STORAGE ?= $(BUILD_DIR)/prism-home.qcow2
 
 # The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
@@ -37,14 +36,15 @@ PRISM_BOOT = $(BOOT_VOLUMES)/prism
 # comes before Prism").
 UNLOCK_BOOT = $(BOOT_VOLUMES)/unlock
 CMDLINE_shell ?= -- mode=shell
-# home-mount is a kernel word (projects/harland/kernel/src/boot_options.ritz):
-# it asks kfs to mount its one persistent subtree at /home instead of /var,
-# since prism has no /var of its own. It must come before the `--`.
-# quiet (a kernel word too) keeps the loader's splash, PRISM_SPLASH on the
-# volume, on screen until prism draws: no console text unless the kernel
-# panics.
-CMDLINE_prism ?= home-mount quiet -- mode=prism
-CMDLINE_unlock ?= home-mount -- mode=unlock
+# quiet is a kernel word (projects/harland/kernel/src/boot_options.ritz),
+# so it comes before the `--`: it keeps the loader's splash, PRISM_SPLASH on
+# the volume, on screen until prism draws: no console text unless the
+# kernel panics. /home and /var both persist on every mode's storage disk.
+# A PRISM_STORAGE disk last booted before they both did holds only /home:
+# boot it once with `home-mount` before the `--` (docs/DISTRIBUTION.md 7.4)
+# so its tree lands under /home, not /var.
+CMDLINE_prism ?= quiet -- mode=prism
+CMDLINE_unlock ?= -- mode=unlock
 
 # The dev-box layer: what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -53,8 +53,9 @@ CMDLINE_unlock ?= home-mount -- mode=unlock
 # which the guest's `rz build` links with). The src layer is the whole
 # monorepo at /src/rz, with /share/ritzlib as hard links into it
 # (tools/src_layer.py, docs/DISTRIBUTION.md section 6): every fixture the
-# guest builds is read from there. /home is a scratch directory; /tmp is the
-# kernel's (fs/route.ritz) and already in every image.
+# guest builds is read from there. /home is the image's mount point for the
+# storage disk's /home; /tmp is the kernel's (fs/route.ritz) and already in
+# every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 SRC_LAYER_DIR = $(BUILD_DIR)/src
 SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
@@ -62,8 +63,8 @@ DEVBOX_HOME = $(BUILD_DIR)/devbox-home
 # Steven's config, packed at /home/harland/.steven: only when the developer
 # asks with STEVEN_PACK_ACCOUNT=1, the oauth account copied from
 # STEVEN_ACCOUNT_SRC. The token is never committed and never in an image a
-# gate, CI or anyone else builds by default. Shell mode sees it; prism's
-# home-mount hides this path until the virtio disk hang is fixed.
+# gate, CI or anyone else builds by default. A boot without a storage disk
+# sees it; with one, the persistent /home hides it.
 # Steven's share directory, /usr/share/steven, is what every mode sees: the
 # system prompt and the skills (projects/steven/tools/stage_share.py).
 STEVEN_SHARE = $(BUILD_DIR)/steven-share

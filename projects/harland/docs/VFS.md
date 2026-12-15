@@ -2,10 +2,10 @@
 
 Harland's file namespace has three trees today (`fs/route.ritz`):
 
-* **Runtime**: RAM only, the initramfs root and everything outside `/var`
-  and `/sys`, `/tmp` among it. Never saved.
-* **Persist**: `/var` and below on the storage device, saved and restored at
-  boot.
+* **Runtime**: RAM only, the initramfs root and everything outside `/var`,
+  `/home` and `/sys`, `/tmp` among it. Never saved.
+* **Persist**: `/var`, `/home` and below on the storage device, saved and
+  restored at boot (`fs/layout.ritz`).
 * **Sys**: `/sys`, the kernel's read-only view, generated on every read
   (`fs/sys.ritz`, `fs/sysdata.ritz`, docs/SYS.md).
 

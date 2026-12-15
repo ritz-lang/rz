@@ -21,7 +21,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_mount_dir, kfs_resolve }
+import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { rename_write, WriteRun, write_run, commit_size, commit_merge, read_window }
@@ -409,23 +409,22 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
 
     # /sys is the kernel's own view (fs/sysdata.ritz): generated on
     # read, never stored, and never written.
-    if route(path, kfs_has_storage(), kfs_mount_dir()).tree == Tree.Sys
+    if route(path, kfs_has_storage()) == Tree.Sys
         return sys_open_sys(p, path, flags)
 
-    # A path at or below /var lives in the persistent subtree's namespace
-    # (fs/kfs.ritz): there it is "/x", not "/var/x", and it is what
-    # the next boot loads. Everything else is the runtime tree.
+    # A path at or below /var or /home lives in the persistent namespace
+    # (fs/kfs.ritz), what the next boot loads. Everything else is the
+    # runtime tree.
     let ns: *Namespace = kfs_ns_for(path)
     if ns == 0 as *Namespace
         return Errno.Inval as i64
-    let local: StrView = kfs_local(path)
     if (flags & O_DIRECTORY) != 0
-        return fs_open_dir(p, ns, local, path, flags)
+        return fs_open_dir(p, ns, path, flags)
 
     # Resolve the path to a blob ID, and decide what O_CREAT / O_EXCL do
     # about it (fs/persist.ritz open_plan): an O_SYNC create on /var is
     # deferred to the close's durable commit, any other create happens now.
-    var blob_id: BlobId = namespace_resolve(ns, local)
+    var blob_id: BlobId = namespace_resolve(ns, path)
     let plan: OpenPlan = match open_plan(not blob_id_is_zero(@blob_id), flags, kfs_is_durable(path))
         Ok(pl) => pl
         Err(e) => return e as i64
@@ -437,7 +436,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
             if create_result != 0
                 return create_result as i64
             # Re-resolve to get the new blob ID
-            blob_id = namespace_resolve(ns, local)
+            blob_id = namespace_resolve(ns, path)
             if blob_id_is_zero(@blob_id)
                 return Errno.NoEnt as i64
         CreateAtClose => create = WriteMode.Set(mode)
@@ -484,7 +483,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
         # What the close will create: an empty regular file of this mode
         (*f).meta = NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: mode }
     else
-        (*f).meta = fs_open_meta(ns, local)
+        (*f).meta = fs_open_meta(ns, path)
 
     # O_TRUNC on a writable fd: the fd reads the file as empty from here, and
     # close commits its write buffer even if it is empty (fs_close_commits).
@@ -514,33 +513,33 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
 
     fd as i64
 
-# open(O_DIRECTORY): an fd on the directory at `local` in `ns`, for
+# open(O_DIRECTORY): an fd on the directory at `path` in `ns`, for
 # getdents64. The fd or an Errno as i64, because it is sys_open's return
 # (the open syscall's register, as every branch of sys_open). It holds the directory's blob, so it lists the directory as it
 # was at this open (fs/dirent.ritz). Read-only: a write, create or truncate
-# flag is Inval; a path that is not a directory is NotDir. `abs` is the
-# path as the caller named it ("/d", "/var/a"): the fd keeps its own copy,
-# which openat and mkdirat use as their base (fs_dir_abs_path).
-fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, abs: StrView, flags: i32) -> i64
+# flag is Inval; a path that is not a directory is NotDir. The fd keeps its
+# own copy of `path`, which openat and mkdirat use as their base
+# (fs_dir_abs_path).
+fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0
         return Errno.Inval as i64
-    let meta: NsStat = match namespace_stat(ns, local)
+    let meta: NsStat = match namespace_stat(ns, path)
         Ok(st) => st
         Err(_) => return Errno.NoEnt as i64
     if not meta.is_dir
         return Errno.NotDir as i64
-    var blob_id: BlobId = namespace_resolve(ns, local)
+    var blob_id: BlobId = namespace_resolve(ns, path)
     if not namespace_hold(ns, @blob_id)
         return Errno.NoEnt as i64
-    let copy: *u8 = kalloc(abs.len as u64 + 1)
+    let copy: *u8 = kalloc(path.len as u64 + 1)
     if copy == 0 as *u8
         namespace_unhold(ns, @blob_id)
         return Errno.NoMem as i64
     var i: i64 = 0
-    while i < abs.len
-        *(copy + i) = *(abs.ptr + i)
+    while i < path.len
+        *(copy + i) = *(path.ptr + i)
         i = i + 1
-    *(copy + abs.len) = 0
+    *(copy + path.len) = 0
     let fd: i32 = fd_alloc(@(*p).table)
     if fd < 0
         kfree(copy)
@@ -558,7 +557,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, abs: StrView, flags: 
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
     (*f).path = copy
-    (*f).path_len = abs.len as u64
+    (*f).path_len = path.len as u64
     (*f).meta = meta
     (*f).create = WriteMode.Keep
     (*f).dir = true
@@ -595,7 +594,7 @@ fn is_link_at(path: StrView) -> bool
     let ns: *Namespace = kfs_ns_for(path)
     if ns == 0 as *Namespace
         return false
-    match namespace_stat(ns, kfs_local(path))
+    match namespace_stat(ns, path)
         Ok(st) => st.is_link
         Err(_) => false
 
@@ -654,11 +653,11 @@ pub fn sys_open_at(base: StrView, path: StrView, flags: i32, mode: u32) -> i64
         Err(e) => return e as i64
     sys_open_view(StrView { ptr: @buf[0], len: n }, flags, mode)
 
-# The entry at `local` in `ns` as an fd opened on it records it. The path
+# The entry at `path` in `ns` as an fd opened on it records it. The path
 # resolved a moment ago, so a failure here is not expected: then a regular
 # file with mode 0644 and modified 0.
-fn fs_open_meta(ns: *Namespace, local: StrView) -> NsStat
-    match namespace_stat(ns, local)
+fn fs_open_meta(ns: *Namespace, path: StrView) -> NsStat
+    match namespace_stat(ns, path)
         Ok(st) => st
         Err(_) => NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420 }
 
@@ -1323,8 +1322,7 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
     # data_ptr points at alive either side.
     let ns: *Namespace = (*f).ns
     let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
-    let local: StrView = kfs_local(path)
-    let new_id: BlobId = namespace_resolve(ns, local)
+    let new_id: BlobId = namespace_resolve(ns, path)
     if blob_id_is_zero(@new_id)
         return Err(Errno.NoEnt)
     if not namespace_hold(ns, @new_id)
@@ -1334,7 +1332,7 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
     (*f).blob_id = blob_id_copy(@new_id)
     (*f).data_ptr = memory_store_get(store, @new_id)
     (*f).size = bytes.len as u64
-    (*f).meta = fs_open_meta(ns, local)
+    (*f).meta = fs_open_meta(ns, path)
     if not blob_id_is_zero(@old_id)
         namespace_unhold(ns, @old_id)
 
@@ -1429,7 +1427,7 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
         (*f).create = WriteMode.Set(mode & 511)
     else
         # Do not change an unrelated replacement at the original path.
-        let current: BlobId = namespace_resolve(f.ns, kfs_local(path))
+        let current: BlobId = namespace_resolve(f.ns, path)
         if not blob_id_eq(@current, @(*f).blob_id)
             return Err(Errno.NoEnt)
         sys_chmod(path, mode)?

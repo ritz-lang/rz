@@ -45,7 +45,7 @@ network stack live in ring 0; the network driver and the TCP/IP stack do not
    ELF-loaded from the initramfs at `0x100000000`.
 
 The command line has the form `kernel words -- init words`. The kernel words
-are the boot flags (`boot-test`, `klog-dump`, `home-mount`, ...;
+are the boot flags (`boot-test`, `klog-dump`, `storage-format`, ...;
 [`K/boot_options.ritz`](../kernel/src/boot_options.ritz)). One splitter,
 [`../boot_abi/src/cmdline.ritz`](../boot_abi/src/cmdline.ritz), serves both
 the kernel and init. Userland reads the whole line at `/sys/boot/cmdline`.
@@ -296,7 +296,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 | Tree | Paths | Backing | Survives reboot |
 |---|---|---|---|
 | Runtime | `/` and everything not below | RAM: the initramfs, plus what processes write. `/tmp` (mode 01777, `TMPDIR` for every process) lives here | no |
-| Persist | `/var`, or `/home` with the `home-mount` boot flag (one or the other, never both) | a goliath block store on block device 1 | yes |
+| Persist | `/var` and `/home`, both, as the two top-level directories of one pool | a Goliath 2 pool on block device 1 | yes |
 | Sys | `/sys` | generated on read by the kernel and by registered services | n/a |
 
 - **kfs is goliath**, the content-addressed store
@@ -308,6 +308,14 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 - **Claiming a disk:** kfs adopts a disk that already holds a goliath image
   or is blank; any other disk is used only with `storage-format`
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
+- **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the
+  pool's root holds `var` and `home` and nothing else, so a persistent
+  path names the same entry in the pool. They are directories of one
+  dataset, not two datasets: a Goliath 2 pool has one directory tree. A
+  pool from before both persisted holds one subtree at its root; the mount
+  moves it, once, under `/var`, or under `/home` when the command line
+  still carries the older `home-mount` word, which routes nothing now.
+  `/sys/storage/subtrees` reads `/var /home` while the pool is mounted.
 - **Saving** ([`K/fs/persist.ritz`](../kernel/src/fs/persist.ritz)):
   - an ordinary write is published at once and saved, debounced, 200 ms
     later;
@@ -534,7 +542,6 @@ The code is right in each case.
 - **[`GOLIATH_INTEGRATION.md`](GOLIATH_INTEGRATION.md):** it says nothing
   saves after boot and that a save writes the whole subtree; neither is
   true.
-- **[`VFS.md`](VFS.md):** it does not know about `home-mount`.
 - **Stale status lines.** These still read "design" or "draft" for built
   code: [`RING2_NET.md`](RING2_NET.md), [`TCP.md`](TCP.md),
   [`AHCI.md`](AHCI.md) and [`DNS.md`](DNS.md).

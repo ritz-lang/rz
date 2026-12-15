@@ -64,7 +64,8 @@
 # missing or too old.
 #
 # Usage: tools/devbox_smoke.sh
-#        SKIP_BUILD=1      consume build/boot/shell and its storage disk
+#        SKIP_BUILD=1      consume build/boot/shell and its storage disk (the
+#                          session boots a blank disk of its size)
 #        BOOT_TIMEOUT=N    seconds to wait for each prompt (default 300;
 #                          TCG: x4)
 #        KEEP_WORK=DIR     copy the serial transcript (devbox.log) into DIR
@@ -112,12 +113,25 @@ fi
 [ -f "$SHELL_BOOT/harland/cmdline" ] || { echo "FAIL: not built: $SHELL_BOOT (run make shell-image)"; exit 1; }
 [ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
 
+WORK="$(mktemp -d)"
+trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+
+# The session's persistent disk: a blank one of SHELL_STORAGE's size, so
+# what it makes under /home (persistent, like /var) starts from nothing on
+# every run and never reaches the disk `make shell` keeps.
+command -v qemu-img >/dev/null || setup_error "qemu-img not found"
+SESSION_STORAGE="$WORK/storage.qcow2"
+STORAGE_BYTES=$(qemu-img info --output=json "$SHELL_STORAGE" | python3 -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])') \
+    || { echo "FAIL: qemu-img info $SHELL_STORAGE failed"; exit 1; }
+qemu-img create -q -f qcow2 "$SESSION_STORAGE" "$STORAGE_BYTES" \
+    || { echo "FAIL: qemu-img create failed"; exit 1; }
+
 # The machine: `make print-shell-qemu` is one command line, so a hand-run
 # `make shell` and this script boot the same guest. It has no display or
 # serial; shell_session.py adds the serial socket, and this adds headless
 # display. KVM when it works (the /bin toolchain is slow under TCG).
 mapfile -t QEMU_ARGV < <(make -s -C "$INDIUM_DIR" print-shell-qemu \
-    OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SHELL_STORAGE") \
+    OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SESSION_STORAGE") \
     || { echo "FAIL: make print-shell-qemu failed"; exit 1; }
 MODE=TCG
 if ( exec 3<>/dev/kvm ) 2>/dev/null \
@@ -146,8 +160,6 @@ fi
 QEMU_ARGV+=("-display" "none")
 echo "boot: $MODE"
 
-WORK="$(mktemp -d)"
-trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 LOG="$WORK/devbox.log"
 ARGV_FILE="$WORK/qemu.argv"
 printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
@@ -413,8 +425,8 @@ PY
 rc=$?
 
 # The transcript is the evidence: name the numbers even on a failure.
-if [ -f "$SHELL_STORAGE" ]; then
-    echo "dev-box: storage $(stat -c %s "$SHELL_STORAGE") bytes"
+if [ -f "$SESSION_STORAGE" ]; then
+    echo "dev-box: storage $(stat -c %s "$SESSION_STORAGE") bytes"
 fi
 if [ -f "$INDIUM_TAR" ]; then
     echo "dev-box: initramfs $(stat -c %s "$INDIUM_TAR") bytes"

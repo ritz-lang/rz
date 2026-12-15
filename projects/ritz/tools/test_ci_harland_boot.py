@@ -254,6 +254,10 @@ DIR_OK = r"[test] dir_test ... [dir_test] PASS: /tmp and /var\nPASS (exit=0)\n"
 # a reboot", which tools/test_tier1_boot.sh requires of grub-reboot and
 # kvm-reboot.
 TMP_OK = r"[test] tmp_test ... [tmp_test] PASS: /tmp write, read, list, remove, rename\nPASS (exit=0)\n"
+# tier1's persist_test: /var and /home both written on the storage disk. A
+# reboot adds "both read back after a reboot", which
+# tools/test_tier1_boot.sh requires of grub-reboot and kvm-reboot.
+PERSIST_HOME_OK = r"[test] persist_test ... [persist_test] PASS: /var and /home write, read, rename\nPASS (exit=0)\n"
 # indium's sys_test read /sys's proc, klog, cpu, mem and pci and was refused a
 # write, create, unlink and rename.
 SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem, pci, read-only\nPASS (exit=0)\n"
@@ -342,7 +346,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -630,7 +634,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + SYS_OK + SPREAD_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr

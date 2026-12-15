@@ -31,8 +31,7 @@
 # the kicks and, on netd's AP, the NIC's vectors land; the log has to show
 # a guest entering on an AP.
 #
-# /home is the persistent subtree (the home-mount boot option) on a fresh
-# qcow2, the machine's second virtio-blk disk; the ESP is its first. The
+# /home persists on a fresh qcow2, the machine's second virtio-blk disk; the ESP is its first. The
 # NIC is a virtio-net behind the IOMMU, so the kernel hands it to /bin/netd,
 # on QEMU's user network: the guest reaches the mirror, which listens on
 # the host's 127.0.0.1:MIRROR_PORT, at 10.0.2.2. The ports are free ones
@@ -246,8 +245,8 @@ boot() {
     # The net stage homes every user spawn on the AP, netd's CPU, so lx's
     # guest runs where the NIC's vectors and the kicks land.
     local place=""
-    if [ "$stage" = net ]; then place=" place-ap"; fi
-    printf 'home-mount%s -- stage=%s mirror=%s fixture=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
+    if [ "$stage" = net ]; then place="place-ap "; fi
+    printf '%s-- stage=%s mirror=%s fixture=%s\n' "$place" "$stage" "$MIRROR_PORT" "$FIXTURE_PORT" > "$ESP/harland/cmdline"
     start_mirror "$name"
     local netdev="user,id=net0"
     if [ "$stage" = net ]; then

@@ -11,9 +11,10 @@
 #             and kfs_save commits it. A disk that holds a Goliath 1 image is
 #             converted once, at mount (fs/storage_claim.ritz).
 #   * errors: goliath's ErrorCodes become Errno values for the syscall layer
-#   * /var:   the persistent subtree's commits and saves are fs/persist.ritz
-#             (the save gate, plain and durable commits), bound
-#             here to the device, the file clock and the wait queue
+#   * /var and /home: the persistent subtrees, two top-level directories
+#             of the pool (fs/layout.ritz). Their commits and saves are
+#             fs/persist.ritz (the save gate, plain and durable commits),
+#             bound here to the device, the file clock and the wait queue
 #   * /tmp:   the runtime tree's scratch directory, made here at boot, mode
 #             01777; RAM only, so no save carries it (fs/route.ritz)
 #
@@ -50,7 +51,11 @@ import fs.persist {
     persist_link, persist_chmod, set_modified_entry, persist_set_modified, symlink_entry, persist_symlink
 }
 import fs.links { LinkTable, Follow, resolve_links }
-import fs.route { Tree, Route, route, route_is_dir, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE }
+import fs.route {
+    Tree, route, route_is_persist, route_is_persist_root, VAR_DIR, HOME_DIR, TMP_DIR, TMP_MODE
+}
+pub import fs.layout { OlderSubtree }
+import fs.layout { Layout, persist_layout }
 import fs.storage_claim { StorageClaim, Claimed, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
 
@@ -137,21 +142,15 @@ fn kfs_rc(r: Result<(), Errno>) -> i32
 
 var g_kfs_store: MemoryBlobStore
 var g_kfs_ns: Namespace
-# The persistent subtree. What userspace writes at or below the mount
-# directory lives here, and only here (the runtime tree's mount point is an
-# empty directory), and is what kfs_save writes to the storage device; the
-# initramfs root above it never is, so the image can't grow by the
-# initramfs.
+# The persistent namespace, the pool's tree: /var and /home at its root.
+# What userspace writes at or below either lives here, and only here (the
+# runtime tree's /var and /home are empty mount points), and is what
+# kfs_save writes to the storage device; the initramfs root never is, so
+# the image can't grow by the initramfs.
 var g_kfs_pstore: MemoryBlobStore
 var g_kfs_pns: Namespace
-# The persistent subtree's root: VAR_DIR, unless the home-mount boot option
-# asks for HOME_DIR. Indium's prism mode has no /var of its own, so it
-# repoints the one persistent subtree at /home instead of adding a second
-# one. Chosen once, in kfs_init.
-var g_kfs_mount_dir: StrView = "/var"
-# g_kfs_mount_dir + "/boots": a literal, not built at runtime, since there
-# are only the two choices (kfs_init picks between them).
-var g_kfs_boot_path: StrView = "/var/boots"
+# Which subtree an older pool held (fs/layout.ritz). Set once, in kfs_init.
+var g_kfs_older: OlderSubtree = OlderSubtree.Var
 var g_kfs_dev: BlockDevice
 # The persistent subtree's volume on the storage device (fs/g2.ritz): made
 # by kfs_mount when it claims the device and kept for the life of the kernel,
@@ -181,25 +180,23 @@ var g_kfs_clock_base: u64 = 0
 var g_kfs_clock_last: u64 = 0
 
 # Start the kernel namespace: the runtime tree the initramfs loads into, and
-# an empty persistent /var subtree. The storage device's saved image is NOT
+# an empty persistent namespace. The storage device's saved image is NOT
 # read here. kfs_mount attaches it, either at boot (StorageMode.Plain) or once
 # userspace has installed the volume key (StorageMode.Encrypted). The runtime
 # tree is never restored from the image, so a saved file cannot shadow a boot
-# binary. `home`: mount the persistent subtree at /home instead of /var
-# (the home-mount boot option; indium's prism mode has no /var of its own).
-# 0, or -1 if the root directory can't be allocated.
-pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode, home: bool) -> i32
+# binary. `older`: which subtree a pool from before /var and /home both
+# persisted holds (Home under the home-mount boot option). 0, or -1 if the
+# root directory can't be allocated.
+pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
+                older: OlderSubtree) -> i32
     if g_kfs_initialized
         return 0
     g_kfs_storage = storage
     g_kfs_format = format
     g_kfs_mode = mode
-    if home
-        g_kfs_mount_dir = HOME_DIR
-        g_kfs_boot_path = "/home/boots"
-    else
-        g_kfs_mount_dir = VAR_DIR
-        g_kfs_boot_path = "/var/boots"
+    g_kfs_older = older
+    if older == OlderSubtree.Home
+        klog("kfs: home-mount: /var and /home both persist; an older pool goes under /home\n")
     g_kfs_store = memory_store_new_in(kfs_allocator())
     g_kfs_pstore = memory_store_new_in(kfs_allocator())
     g_kfs_ns = namespace_new(@g_kfs_store)
@@ -226,15 +223,16 @@ pub fn kfs_key_installed()
     g_kfs_key_ready = true
 
 # Mount the storage volume: attach it (the cipher layer wraps the device at
-# the BlockDevice below), load the persistent /var subtree from its goliath
-# image, count this boot and save it. The runtime tree, and the initramfs in
-# it, is not touched: the image holds only /var, so no stale saved file can
-# shadow a boot binary. A blank device starts the subtree empty; a damaged or
+# the BlockDevice below), load the persistent namespace from its pool, bring
+# it to the two-subtree layout (fs/layout.ritz), count this boot and save
+# it. The runtime tree, and the initramfs in it, is not touched: the image
+# holds only /var and /home, so no stale saved file can shadow a boot
+# binary. A blank device starts the subtree empty; a damaged or
 # foreign one is logged and not used, so a save can't replace what may still
 # be recoverable, unless `format` (the storage-format boot option) asks to
 # format it. 0; Errno.Inval before kfs_init; Errno.Perm for an encrypted
-# volume whose key is not installed; -1 if /var's mount point can't be made;
-# 0 with no device (logged).
+# volume whose key is not installed; -1 if a mount point can't be made; 0
+# with no device or a layout that fails (logged).
 pub fn kfs_mount() -> i32
     if not g_kfs_initialized
         return Errno.Inval as i32
@@ -274,21 +272,45 @@ pub fn kfs_mount() -> i32
             *g_kfs_vol = v
         None => pass
     g_kfs_persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
+    if g_kfs_has_dev
+        kfs_lay_out()
     g_kfs_persist.fault_persist = g_kfs_fault_persist
     g_kfs_persist.fault_sync = g_kfs_fault_sync
     # This boot's file clock starts past every time the image holds
     g_kfs_clock_base = namespace_max_modified(@g_kfs_pns)
     g_kfs_clock_last = g_kfs_clock_base
-    # The mount point, so readdir of / lists it. Without a claimed device
-    # there is none, and a path under it is a missing runtime-tree path. The
-    # initramfs may list it too; Exist is the same directory.
+    # The mount points, so readdir of / lists them. Without a claimed device
+    # there are none, and a path under them is a runtime-tree path. The
+    # initramfs may list them too; Exist is the same directory.
     if g_kfs_has_dev
-        let mount_made: i32 = kfs_mkdir(@g_kfs_ns, g_kfs_mount_dir)
-        if mount_made != KFS_OK and mount_made != Errno.Exist as i32
-            return -1
+        let mount_points: [2]StrView = [VAR_DIR, HOME_DIR]
+        for dir in mount_points
+            let mount_made: i32 = kfs_mkdir(@g_kfs_ns, dir)
+            if mount_made != KFS_OK and mount_made != Errno.Exist as i32
+                return -1
     g_kfs_mounted = true
     kfs_boot(g_kfs_storage)
     KFS_OK
+
+# kfs_mount's layout step: an older pool's tree moves under the directory
+# g_kfs_older names, and /var and /home both exist. A layout that fails
+# leaves the device unused, as an unreadable image does, so no save writes
+# the part-moved tree over the old one.
+fn kfs_lay_out()
+    match persist_layout(@g_kfs_persist, g_kfs_older)
+        Ok(found) =>
+            if found == Layout.Imported
+                klog("kfs: the pool held one subtree at its root; moved it under ")
+                klog(g_kfs_older.dir())
+                klog("\n")
+        Err(e) =>
+            klog("kfs: the pool's layout failed (errno ")
+            klog_dec(0 - e as i64)
+            klog("); not using it\n")
+            g_kfs_claim = StorageClaim.Unreadable
+            g_kfs_has_dev = false
+            g_kfs_pstore = memory_store_new_in(kfs_allocator())
+            g_kfs_pns = namespace_new(@g_kfs_pstore)
 
 # The boot's mount step: attach a plain volume now, and leave an encrypted
 # one for BlockKeyInstall, saying so. A mount failure is logged here because
@@ -309,16 +331,11 @@ pub fn kfs_get() -> *Namespace
         return 0 as *Namespace
     @g_kfs_ns
 
-# The namespace that persists: its root is the mount directory's contents.
+# The namespace that persists: the pool's tree, /var and /home at its root.
 pub fn kfs_persist_get() -> *Namespace
     if not g_kfs_initialized
         return 0 as *Namespace
     @g_kfs_pns
-
-# The persistent subtree's root: VAR_DIR, or HOME_DIR when kfs_init was
-# given `home`. Valid before kfs_init too (the un-mounted default, /var).
-pub fn kfs_mount_dir() -> StrView
-    g_kfs_mount_dir
 
 # The boot's "Persistent storage" line for a storage device kfs_init did
 # not claim: why it is not used.
@@ -424,35 +441,29 @@ pub fn kfs_clock() -> u64
     now
 
 # ============================================================================
-# The persistent subtree (/var, or /home under the home-mount boot option)
+# The persistent subtrees, /var and /home
 # ============================================================================
 
-# Which tree a path is in is fs/route.ritz's: the mount directory and below
-# are the subtree only while it is mounted (on a storage device).
+# Which tree a path is in is fs/route.ritz's: /var, /home and below are the
+# persistent namespace only while the pool is mounted (on a storage
+# device). A path names the same entry in either namespace.
 
-# Whether `path` is part of the persistent subtree (at or below the mount
-# directory)
+# Whether `path` is at or below /var or /home
 pub fn kfs_is_persist(path: StrView) -> bool
-    route_is_dir(path, g_kfs_mount_dir)
+    route_is_persist(path)
 
-# Whether `path` is in the persistent subtree and the subtree is on a
-# storage device: the mount directory is mounted. Without storage the
-# runtime tree has no mount directory, so a path under it is simply missing
-# there.
+# Whether `path` is in a persistent subtree and the pool is on a storage
+# device. Without storage the runtime tree has no /var or /home of its own,
+# so a path under them is a runtime-tree path.
 pub fn kfs_is_durable(path: StrView) -> bool
-    route(path, kfs_has_storage(), g_kfs_mount_dir).tree == Tree.Persist
+    route(path, kfs_has_storage()) == Tree.Persist
 
-# The namespace a path lives in: the persistent subtree for the mount
-# directory and below when it is mounted, else the runtime tree.
+# The namespace a path lives in: the persistent one for /var, /home and
+# below when the pool is mounted, else the runtime tree.
 pub fn kfs_ns_for(path: StrView) -> *Namespace
     if kfs_is_durable(path)
         return @g_kfs_pns
     kfs_get()
-
-# `path` within kfs_ns_for's namespace: "/var/x" (or "/home/x") is "/x" in
-# the subtree.
-pub fn kfs_local(path: StrView) -> StrView
-    route(path, kfs_has_storage(), g_kfs_mount_dir).local
 
 # ============================================================================
 # Namespace calls with kernel-shaped results
@@ -492,14 +503,14 @@ pub fn kfs_list(ns: *Namespace, path: StrView, entries: *NsEntry, max_entries: i
     Errno.NoEnt as i32
 
 # ============================================================================
-# User writes: the runtime tree, or under /var the persistent subtree
+# User writes: the runtime tree, or under /var and /home the persistent one
 # ============================================================================
 #
-# Userspace sees one tree: the initramfs root with /var on the storage device.
-# A write below /var goes only to the persistent subtree (what readdir, stat
-# and open of /var read, and what the next boot loads); anywhere else only to
-# the runtime tree, which is RAM and gone at reboot. One copy, so a reader
-# and a reboot can't disagree about which one won.
+# Userspace sees one tree: the initramfs root with /var and /home on the
+# storage device. A write below either goes only to the persistent namespace
+# (what readdir, stat and open there read, and what the next boot loads);
+# anywhere else only to the runtime tree, which is RAM and gone at reboot.
+# One copy, so a reader and a reboot can't disagree about which one won.
 
 # Write `path` as the running system sees it, with one new file-clock
 # reading as its modified time, keeping its mode (0644 if it is new). Under
@@ -522,12 +533,12 @@ pub fn kfs_persist_create(path: StrView, mode: u32) -> i32
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     if not kfs_is_durable(path)
         return kfs_commit(path, data, mode, excl)
-    let c: FileCommit = FileCommit { path: kfs_local(path), data: data, mode: mode, mtime: kfs_clock(), excl: excl }
+    let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
     persist_commit_durable(@g_kfs_persist, @c)
 
 # A plain commit: published now; under /var the save is owed.
 fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
-    let c: FileCommit = FileCommit { path: kfs_local(path), data: data, mode: mode, mtime: kfs_clock(), excl: excl }
+    let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
     if kfs_is_durable(path)
         return persist_commit(@g_kfs_persist, @c)
     if excl and namespace_exists(kfs_get(), path)
@@ -536,36 +547,35 @@ fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Res
         Keep => persist_checked(namespace_write_at(kfs_get(), path, @c.data, c.mtime))
         Set(m) => persist_checked(namespace_write_mode(kfs_get(), path, @c.data, m, c.mtime))
 
-# mkdir `path` as the running system sees it: the persistent subtree for
-# /var and below (where "/var" itself is the subtree's root, always there),
-# else the runtime tree. Exist is fine under /var. 0 or an Errno.
+# mkdir `path` as the running system sees it: the persistent namespace for
+# /var, /home and below (where /var and /home themselves are always there),
+# else the runtime tree. Exist is fine there. 0 or an Errno.
 pub fn kfs_persist_mkdir(path: StrView) -> i32
     if not kfs_is_durable(path)
         return kfs_mkdir(kfs_get(), path)
-    let local: StrView = kfs_local(path)
-    if local.len == 1
+    if route_is_persist_root(path)
         return KFS_OK
-    kfs_rc(persist_mkdir(@g_kfs_persist, local))
+    kfs_rc(persist_mkdir(@g_kfs_persist, path))
 
 # kfs_persist_mkdir with the new directory's permission bits `mode` (07777),
-# as mkdirat(2) creates one. Under /var the local path's parent must be
-# there; elsewhere the runtime tree makes it. 0 or an Errno.
+# as mkdirat(2) creates one. 0 or an Errno.
 pub fn kfs_persist_mkdir_mode(path: StrView, mode: u32) -> i32
     if not kfs_is_durable(path)
         return kfs_errno(namespace_mkdir_mode(kfs_get(), path, mode))
-    let local: StrView = kfs_local(path)
-    if local.len == 1
+    if route_is_persist_root(path)
         return KFS_OK
-    kfs_rc(persist_mkdir_mode(@g_kfs_persist, local, mode))
+    kfs_rc(persist_mkdir_mode(@g_kfs_persist, path, mode))
 
 # Remove `path` as the running system sees it (unlink: a file, rmdir: an
-# empty directory): under /var from the persistent subtree, owed a save
-# (kfs_save_later), else from the runtime tree. "/var" itself is the
-# subtree's root and is never removed (Perm).
+# empty directory): under /var or /home from the persistent namespace, owed
+# a save (kfs_save_later), else from the runtime tree. /var and /home
+# themselves are never removed (Perm).
 fn kfs_remove(path: StrView, kind: RemoveKind) -> Result<(), Errno>
     if not kfs_is_durable(path)
         return remove_entry(kfs_get(), path, kind)
-    persist_remove(@g_kfs_persist, kfs_local(path), kind)
+    if route_is_persist_root(path)
+        return Err(Errno.Perm)
+    persist_remove(@g_kfs_persist, path, kind)
 
 # unlink: the file at `path` (IsDir for a directory)
 pub fn kfs_unlink(path: StrView) -> Result<(), Errno>
@@ -576,16 +586,19 @@ pub fn kfs_rmdir(path: StrView) -> Result<(), Errno>
     kfs_remove(path, RemoveKind.Dir)
 
 # rename: the file or directory at `from` is at `to` instead, in one tree:
-# both under /var (the persistent subtree, owed a save) or both outside it
-# (the runtime tree, /tmp's). Xdev across the two, as rename(2) across
-# filesystems; "/var" itself is the subtree's root, which cannot move (Perm).
+# both persistent (owed a save; /var to /home is one pool, so it moves) or
+# both in the runtime tree (/tmp's). Xdev across the two, as rename(2)
+# across filesystems; /var and /home themselves cannot move or be replaced
+# (Perm).
 pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     let durable: bool = kfs_is_durable(from)
     if durable != kfs_is_durable(to)
         return Err(Errno.Xdev)
     if not durable
         return rename_entry(kfs_get(), from, to)
-    persist_rename(@g_kfs_persist, kfs_local(from), kfs_local(to))
+    if route_is_persist_root(from) or route_is_persist_root(to)
+        return Err(Errno.Perm)
+    persist_rename(@g_kfs_persist, from, to)
 
 # ============================================================================
 # link, utimensat and statfs
@@ -606,7 +619,7 @@ pub fn kfs_link(from: StrView, to: StrView) -> Result<(), Errno>
         return Err(Errno.Xdev)
     if not durable
         return link_entry(kfs_get(), from, to)
-    persist_link(@g_kfs_persist, kfs_local(from), kfs_local(to))
+    persist_link(@g_kfs_persist, from, to)
 
 # Rewrite the file at `path` with `modified` as its modified time
 # (utimensat(2)), keeping its bytes and mode. IsDir for a directory, NoEnt
@@ -617,11 +630,11 @@ pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return set_modified_entry(ns, path, modified)
-    persist_set_modified(@g_kfs_persist, kfs_local(path), modified)
+    persist_set_modified(@g_kfs_persist, path, modified)
 
 pub fn kfs_chmod(path: StrView, mode: u32) -> Result<(), Errno>
     if kfs_is_durable(path)
-        return persist_chmod(@g_kfs_persist, kfs_local(path), mode)
+        return persist_chmod(@g_kfs_persist, path, mode)
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Err(Errno.Inval)
@@ -633,7 +646,7 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
     let ns: *Namespace = kfs_ns_for(path)
     if ns == 0 as *Namespace
         return Err(Errno.Inval)
-    match namespace_stat(ns, kfs_local(path))
+    match namespace_stat(ns, path)
         Ok(_) => Ok(())
         Err(code) => persist_checked(code)
 
@@ -646,32 +659,25 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
 # so a link under /var may lead out of it and back.
 
 # The trees userspace sees, as a LinkTable: each path is looked up in the
-# tree it routes to, the persistent subtree at `mount_dir` when mounted.
+# tree it routes to, the persistent one when the pool is mounted.
 struct KfsLinks
-    mount_dir: StrView
     mounted: bool
 
 impl LinkTable for KfsLinks
     fn first_link(self: @KfsLinks, path: StrView, follow_last: bool) -> Option<LinkHit>
-        let where: Route = route(path, self.mounted, self.mount_dir)
-        let ns: *Namespace = match where.tree
+        let ns: *Namespace = match route(path, self.mounted)
             Persist => @g_kfs_pns
             Runtime => kfs_get()
             Sys => return None
         if ns == 0 as *Namespace
             return None
-        # The local path is a suffix of `path`: its offsets shift by the
-        # mount directory's length.
-        let local: StrView = where.local
-        match namespace_first_link(ns, local, follow_last)
-            Some(hit) => Some(LinkHit { end: hit.end + path.len - local.len, target: hit.target })
-            None => None
+        namespace_first_link(ns, path, follow_last)
 
 # `path` (absolute and normal) with its links followed as `follow` says,
 # into `buf`; the view is `buf`'s. Loop past LINKS_MAX links, NameTooLong
 # when a spliced path does not fit.
 pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
-    let links: KfsLinks = KfsLinks { mount_dir: g_kfs_mount_dir, mounted: kfs_has_storage() }
+    let links: KfsLinks = KfsLinks { mounted: kfs_has_storage() }
     match resolve_links(@links, path, follow, buf)
         Ok(resolved) => Ok(resolved)
         Err(e) =>
@@ -688,7 +694,7 @@ pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
         if ns == 0 as *Namespace
             return Err(Errno.Inval)
         return symlink_entry(ns, path, target, kfs_clock())
-    persist_symlink(@g_kfs_persist, kfs_local(path), target, kfs_clock())
+    persist_symlink(@g_kfs_persist, path, target, kfs_clock())
 
 # The target of the link at `path` (readlink(2)): a view of its blob, valid
 # until the tree changes. Inval for a file or directory, NoEnt when nothing
@@ -697,7 +703,7 @@ pub fn kfs_readlink(path: StrView) -> Result<StrView, Errno>
     let ns: *Namespace = kfs_ns_for(path)
     if ns == 0 as *Namespace
         return Err(Errno.Inval)
-    match namespace_readlink(ns, kfs_local(path))
+    match namespace_readlink(ns, path)
         Ok(target) => Ok(target)
         Err(code) =>
             persist_checked(code)?
@@ -774,7 +780,7 @@ fn persistent_space() -> KfsSpace
     }
 
 # The space of the file system holding `path` (statfs(2)): the persistent
-# subtree's device for /var and below, else the runtime tree. Err when
+# subtrees' device for /var, /home and below, else the runtime tree. Err when
 # `path` is not there, as stat's.
 pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
     kfs_check(path)?
@@ -786,19 +792,22 @@ pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
 # Boot record
 # ============================================================================
 
+# Where kfs_record_boot counts the boots.
+const BOOTS_PATH: StrView = "/var/boots"
+
 # Count this boot in /var/boots (a decimal number) and save the persistent
-# subtree to the storage device, so each boot's count is one more than the
+# subtrees to the storage device, so each boot's count is one more than the
 # last boot's when the image survived the reboot. The boot gate checks exactly
 # that (tools/test_tier1_boot.sh). The count, or an Errno.
 pub fn kfs_record_boot() -> i64
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Errno.NoDev as i64
-    # The count is the persistent subtree's (/var's): the runtime tree,
-    # the initramfs included, is never saved.
+    # The count is the persistent namespace's: the runtime tree, the
+    # initramfs included, is never saved.
     let pns: *Namespace = kfs_persist_get()
     var size: u64 = 0
-    let old: *u8 = kfs_read(pns, "/boots", @size)
+    let old: *u8 = kfs_read(pns, BOOTS_PATH, @size)
     var boots: u64 = 0
     var i: u64 = 0
     while i < size and old != 0 as *u8
@@ -812,7 +821,7 @@ pub fn kfs_record_boot() -> i64
     # Decimal digits, most significant first (ritzlib.fmt.digits)
     var buf: [20]u8
     let digits: StrView = fmt_u64_into(@buf, boots)
-    let wrc: i32 = kfs_persist_write(g_kfs_boot_path, digits.ptr, digits.len as u64)
+    let wrc: i32 = kfs_persist_write(BOOTS_PATH, digits.ptr, digits.len as u64)
     if wrc != KFS_OK
         return wrc as i64
     let src: i32 = kfs_save()

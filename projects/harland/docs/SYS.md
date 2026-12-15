@@ -64,10 +64,11 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/boot` | Dir | Dir | what this boot was started with |
 | `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
 | `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
-| `/sys/storage` | Dir | Dir | the saves of the persistent subtree to the storage device |
+| `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
 | `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
+| `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
@@ -113,10 +114,10 @@ is ready, with the `BootProgress` syscall (0xB11), which needs init's POWER
 capability. The step only rises and never passes the total.
 `ritzlib.boot_progress` holds the accounting both sides share.
 
-`/sys/storage` counts the saves of the persistent subtree (`/var`, or
-`/home` under the `home-mount` boot option) to the storage device: every
-save that returned Ok, whether a close's debounced save, an `O_SYNC`
-close's or the power-off one, timed on the kernel's monotonic clock around
+`/sys/storage` counts the saves of the persistent subtrees (`/var` and
+`/home`, two directories of one pool, which `subtrees` names) to the
+storage device: every save that returned Ok, whether a close's debounced
+save, an `O_SYNC` close's or the power-off one, timed on the kernel's monotonic clock around
 its image write (only the blobs that changed since the last save, unless
 it wrote the whole tree afresh: goliath's `block_store.ritz`) and its
 flushes. A failed save leaves all three as
