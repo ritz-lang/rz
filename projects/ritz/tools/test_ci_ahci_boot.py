@@ -7,7 +7,7 @@ stub reports 2048 sectors) and a 64 MiB patterned data disk. The first qemu
 must log IDENTIFY, the FNV-1a of LBAs 1-200, an initramfs load, Tier-1, and
 /var/boots = 1. The second qemu of the same disks must log boot 2 and Tier-1.
 The stub writes one 4 KiB block past the label gap, which a stand-in goliath2
-reads as a pool holding /boots, so the pool checks can pass.
+reads as a pool holding /var/boots, so the pool checks can pass.
 A second step attaches no ide-hd; the empty controller must log one summary
 and no per-port line. A missing tool is a SETUP ERROR (exit 3). Every failed
 check is exit 1.
@@ -61,7 +61,7 @@ if [ "${FAKE_PERSIST:-0}" = "1" ] && [ -n "$data_img" ]; then
 import sys
 with open(sys.argv[1], "r+b") as f:
     f.seek(65536)
-    f.write(b"STUBPOOL\n/boots\n".ljust(4096, b"\0"))
+    f.write(b"STUBPOOL\n/var/\n/var/boots\n".ljust(4096, b"\0"))
 PY
 fi
 sleep 30

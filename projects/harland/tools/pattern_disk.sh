@@ -56,7 +56,7 @@ EOF
 # pool kfs wrote over the pattern disk IMG; status 1 if any failed.
 #   - goliath2 check finds nothing wrong: every state the boot committed
 #     verifies;
-#   - goliath2 ls lists /boots, the /var subtree's boot counter;
+#   - goliath2 ls lists /var/boots, the guest's boot counter;
 #   - the label gap (sectors 0-127) still holds the pattern, and every
 #     4 KiB block the boot changed changed whole: the pool writes only whole
 #     aligned blocks, so a write that skipped read-modify-write, landed at
@@ -70,11 +70,11 @@ pattern_pool_check() {
         echo "FAIL: goliath2 check of harland-data failed"
         status=1
     fi
-    if out="$("$GOLIATH2" ls "$img" 2>&1)" && echo "$out" | grep -qx '  /boots'; then
+    if out="$("$GOLIATH2" ls "$img" 2>&1)" && echo "$out" | grep -qx '  /var/boots'; then
         echo "PASS: the pool on harland-data holds the /var boot counter"
     else
         echo "$out" | sed 's/^/  /' | head -10
-        echo "FAIL: goliath2 ls of harland-data lists no /boots"
+        echo "FAIL: goliath2 ls of harland-data lists no /var/boots"
         status=1
     fi
     layout=$(python3 - "$img" "$PATTERN_GAP_SECTORS" <<'EOF'

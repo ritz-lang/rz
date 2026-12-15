@@ -37,7 +37,7 @@
 #   - the initramfs loaded from harland-root and init's Tier-1 suite reports
 #     ALL TESTS PASSED (the fs layer mounted from NVMe, unchanged);
 #   - persistent storage came up on harland-data: after the boot it holds a
-#     Goliath 2 pool that goliath2 checks clean and lists /boots in;
+#     Goliath 2 pool that goliath2 checks clean and lists /var/boots in;
 #   - the label gap (sectors 0-127, which a pool never writes) still holds
 #     the pattern, and every 4 KiB block the pool wrote changed whole, so no
 #     write landed at the wrong LBA or DMA'd past its buffer;

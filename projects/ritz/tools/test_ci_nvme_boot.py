@@ -6,7 +6,7 @@ QEMU NVMe controllers and no virtio-blk: harland-root holds the initramfs,
 harland-data a 64 MiB disk with a known sector pattern. It passes only if the
 kernel's NVMe driver logs the right size and FNV-1a of LBAs 1-200 for
 harland-data, the initramfs loads, persistent storage leaves a Goliath 2 pool
-on harland-data that goliath2 checks clean and lists /boots in, the label gap
+on harland-data that goliath2 checks clean and lists /var/boots in, the label gap
 still holds the pattern, and init's Tier-1 suite passes.
 
 AGAST #4088: a second CI step runs the same boot with NVME_LBA_SIZE=4096
@@ -84,7 +84,7 @@ for a in "$@"; do
     if [ "$prev" = "-drive" ] && [ "$persist" = 1 ]; then
         case "$a" in *id=data*)
             f="${a#file=}"; f="${f%%,*}"
-            { printf 'STUBPOOL\n/boots\n'; head -c 4080 /dev/zero; } |
+            { printf 'STUBPOOL\n/var/\n/var/boots\n'; head -c 4070 /dev/zero; } |
                 dd of="$f" bs=4096 seek=16 iflag=fullblock conv=notrunc status=none
             if [ -n "${FAKE_CLOBBER:-}" ]; then
                 dd if=/dev/zero of="$f" bs=512 seek="$FAKE_CLOBBER" count=1 conv=notrunc status=none
@@ -378,7 +378,7 @@ def test_pool_missing_from_the_disk_fails(tree):
     r = _run(tree, PASSED, persist=False)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: goliath2 check of harland-data failed" in r.stdout
-    assert "FAIL: goliath2 ls of harland-data lists no /boots" in r.stdout
+    assert "FAIL: goliath2 ls of harland-data lists no /var/boots" in r.stdout
 
 
 @pytest.mark.integration

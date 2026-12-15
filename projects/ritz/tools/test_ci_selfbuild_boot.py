@@ -202,7 +202,7 @@ def pool(path: str, data: bytes) -> bytes:
 @pytest.mark.integration
 def test_copyout_accepts_only_the_guests_elf(goliath2):
     """The ELF from the disk when its size and sha256 are the guest's."""
-    disk = pool("/ritz1.harland", ELF_BYTES)
+    disk = pool("/var/ritz1.harland", ELF_BYTES)
     elf, summary = copyout.copyout(transcript(ELF_BYTES), disk, goliath2)
     assert elf == ELF_BYTES
     assert "saved to /var in 4321 ms" in summary
@@ -216,6 +216,7 @@ def test_copyout_accepts_only_the_guests_elf(goliath2):
         ("sha256", (transcript(ELF_BYTES, sha="0" * 64), disk, "sha256 .*, the guest's")),
         ("not a pool", (transcript(ELF_BYTES), b"not a pool" * 4, "not in the disk's pool")),
         ("other file", (transcript(ELF_BYTES), pool("/other", ELF_BYTES), "not in the disk's pool")),
+        ("pool root", (transcript(ELF_BYTES), pool("/ritz1.harland", ELF_BYTES), "not in the disk's pool")),
     ])
 
 
@@ -224,7 +225,7 @@ def test_cli_names_the_file_the_guest_saved(tmp_path, goliath2):
     """--name netd reads /var/netd off the disk and the guest's netd lines;
     a log that saved ritz1.harland instead is refused."""
     raw = tmp_path / "data.img"
-    raw.write_bytes(pool("/netd", ELF_BYTES))
+    raw.write_bytes(pool("/var/netd", ELF_BYTES))
     netd_log = transcript(ELF_BYTES).replace(b"/var/ritz1.harland", b"/var/netd")
     out = tmp_path / "netd"
 
@@ -246,7 +247,7 @@ def test_cli_writes_the_elf(tmp_path, goliath2):
     log = tmp_path / "selfbuild.log"
     log.write_bytes(transcript(ELF_BYTES))
     raw = tmp_path / "data.img"
-    raw.write_bytes(pool("/ritz1.harland", ELF_BYTES))
+    raw.write_bytes(pool("/var/ritz1.harland", ELF_BYTES))
     out = tmp_path / "ritz1.harland"
     r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(raw), str(out),
                         "--goliath2", goliath2], capture_output=True, text=True)

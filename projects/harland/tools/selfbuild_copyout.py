@@ -10,8 +10,9 @@ COM1:
     [selfbuild] elf <bytes> bytes sha256 <hex>
     [selfbuild] saved /var/<name> in <ms> ms
 
-The disk holds /var as a Goliath 2 pool, which the host's goliath2 tool
-reads: `goliath2 cat DISK /<name>` writes the file's bytes. The ELF is
+The disk holds a Goliath 2 pool whose top-level directories are /var and
+/home, as the guest sees them; the host's goliath2 tool reads it:
+`goliath2 cat DISK /var/<name>` writes the file's bytes. The ELF is
 accepted only if its size and sha256 are the guest's.
 
     selfbuild_copyout.py LOG DISK OUT --goliath2 BIN [--name NAME]
@@ -32,8 +33,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-# The ELF ritz1's selfbuild saves; the pool's root is /var's contents, so
-# /var/<name> is /<name> there.
+# The ELF ritz1's selfbuild saves.
 DEFAULT_NAME = "ritz1.harland"
 
 ELF_RE = re.compile(rb"\[selfbuild\] elf (\d+) bytes sha256 ([0-9a-f]{64})")
@@ -79,7 +79,7 @@ def copyout(log: bytes, disk: bytes, goliath2: str,
             name: str = DEFAULT_NAME) -> tuple[bytes, str]:
     """/var/<name>, checked against the guest's size and sha256, and a summary."""
     size, sha, build_ms, save_ms = guest_report(log, name)
-    elf = goliath_file(goliath2, disk, "/" + name)
+    elf = goliath_file(goliath2, disk, "/var/" + name)
     if len(elf) != size:
         raise CopyoutError(f"the disk's {name} is {len(elf)} bytes, the guest's {size}")
     got = hashlib.sha256(elf).hexdigest()

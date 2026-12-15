@@ -14,7 +14,7 @@
 # harland-data matches the pattern (a 200-sector read, split across the
 # 128-sector bounce window), init's Tier-1 suite passes, /var/boots is 1
 # and a second boot of the same disks reports 2, and harland-data then holds
-# a Goliath 2 pool that goliath2 checks clean and lists /boots in, while the
+# a Goliath 2 pool that goliath2 checks clean and lists /var/boots in, while the
 # label gap (sectors 0-127) still holds the pattern and every 4 KiB block
 # the pool wrote changed whole (tools/pattern_disk.sh). The ESP sets
 # \harland\storage-format: the patterned disk is not blank, and without it
