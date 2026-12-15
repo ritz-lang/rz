@@ -41,7 +41,8 @@ import goliath.uberblock_ring {
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
 import goliath.chunk { ChunkItem }
 import goliath.chunk_table { ChunkTable, chunk_table_open }
-import goliath.tree { NodeStore, NodeFault, StoreError }
+import goliath.tree { NodeStore, NodeFault, StoreError, gang_header_any }
+import goliath.gang { GangHeader }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
@@ -110,6 +111,7 @@ fn finding_copy(f: @Finding) -> Option<CopyAt>
         Finding.Node(d, at, _) => Some(CopyAt { copy: d, at: at })
         Finding.RecordUnreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
         Finding.Record(d, at) => Some(CopyAt { copy: d, at: at })
+        Finding.Gang(d, at, _) => Some(CopyAt { copy: d, at: at })
         _ => None
 
 fn device_fault(why: StoreError) -> DeviceError
@@ -184,7 +186,8 @@ impl<D: LabelDevice> PoolDevices<D>
 
     # Note `finding`, about copy `copy` at `at`, unless that copy there was
     # noted before, and queue its rewrite from `good` when there is a copy
-    # that verified.
+    # that verified. A gang's repair rewrites its header and every piece,
+    # each in place, from the first copy of its header that verifies.
     fn copy_failed(
         self: @&PoolDevices<D>,
         copy: i64,
@@ -197,6 +200,24 @@ impl<D: LabelDevice> PoolDevices<D>
         let bytes: [u8] = match good
             Some(b) => b
             None => return
+        if not at.is_gang()
+            self.queue_repair(copy, at, bytes)
+            return
+        let h: GangHeader = match gang_header_any(self, at, (bytes.len / BLOCK_SIZE) as u64)
+            Ok(found) => found
+            Err(_) => return
+        var head: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        match h.encode(head[0..BLOCK_SIZE])
+            Ok(_) => self.queue_repair(copy, at.base(), head[0..BLOCK_SIZE])
+            Err(_) => unreachable("a gang header that decoded encodes")
+        for i in 0..h.pieces.len()
+            let off: i64 = h.piece_offset(i)
+            let end: i64 = off + h.pieces[i].blocks as i64 * BLOCK_SIZE
+            self.queue_repair(copy, h.pieces[i].at, bytes[off..end])
+
+    # Queue `bytes` to be written over copy `copy` of the run at `at`, a
+    # plain address, unless a repair of that run is queued already.
+    fn queue_repair(self: @&PoolDevices<D>, copy: i64, at: Laddr, bytes: [u8])
         for i in 0..self.repairs.len()
             if self.repairs[i].copy == copy and self.repairs[i].at.block == at.block
                 return
@@ -243,6 +264,7 @@ impl<D: LabelDevice> NodeStore for PoolDevices<D>
         let finding: Finding = match why
             NodeFault.Unreadable(e) => Finding.Unreadable(copy, at, e)
             NodeFault.Damaged(fault) => Finding.Node(copy, at, fault)
+            NodeFault.Gang(e) => Finding.Gang(copy, at, e)
         self.copy_failed(copy, at, finding, good)
 
 impl<D: LabelDevice> CopySource for PoolDevices<D>
@@ -277,6 +299,7 @@ impl<D: LabelDevice> RecordStore for PoolDevices<D>
         let finding: Finding = match why
             RecordFault.Unreadable(e) => Finding.RecordUnreadable(copy, at, device_fault(e))
             RecordFault.Mismatch => Finding.Record(copy, at)
+            RecordFault.Gang(e) => Finding.Gang(copy, at, e)
         self.copy_failed(copy, at, finding, good)
 
 impl<D: LabelDevice> RootSink for PoolDevices<D>

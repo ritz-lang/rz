@@ -304,7 +304,7 @@ Every pointer to a tree node or a data record has two parts.
 
 | Offset | Width | Field |
 |---:|---:|---|
-| 0 | 8 | logical block; the top bit marks a gang |
+| 0 | 8 | logical block; the top bit marks a gang (4.1) |
 | 8 | 8 | born: the txg in which this tree gained the reference |
 | 16 | 8 | written: the txg in which the block reached the device |
 
@@ -326,8 +326,55 @@ no LZ4 encoder or decoder: LZ4 arrives with stage 3 (proposal section 14),
 from a freestanding `squeeze` (proposal section 11). Until then
 `node_open` refuses an `Lz4` node (`BlockFault.Compressed`) and nothing
 writes one. Stage 0's codec list, the structures that each have a layout
-test and a fuzz target, is: Ref, Place and Edge; the chunk item; the Extent
-key and the record; the tree node; the uberblock; the pool label.
+test and a fuzz target, is: Ref, Place and Edge; the gang header; the chunk
+item; the Extent key and the record; the tree node; the uberblock; the pool label.
+
+### 4.1 Gangs
+
+When no free run is long enough for a block (a node or a record), the
+block is stored as a **gang**: its bytes are cut into pieces, each a run,
+and one header block lists the pieces in order (`src/gang.ritz`). The
+Place's address names the header with its top bit (`GANG_BIT`) set; the Ref
+is unchanged and still hashes the block's bytes as one, so a read believes
+the reassembled pieces only when they hash to it, and fragmentation changes
+no hash. The allocator tries one run first, then halves the piece length
+down to a single block (`place_alloc`), so a block fails for want of space
+only when the free blocks cannot hold it and its header: a fragmented pool
+never gives a false `NoSpace`.
+
+The header is one block, integers little-endian:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | magic `0x474E4147` (`GANG`) |
+| 4 | 2 | piece count, 1 to 256 (`GANG_MAX_PIECES`, a 1 MiB record in single blocks) |
+| 6 | 1 | hash algorithm of the header's own hash: 1 or 2 |
+| 7 | 1 | reserved, zero |
+| 8 | 4 | blocks: the block's length, the sum of the pieces |
+| 12 | 4 | reserved, zero |
+| 16 | 12 each | pieces: address u64 (top bit clear), blocks u32 (non-zero) |
+| ... | | zero up to 4064 |
+| 4064 | 32 | hash of bytes [0, 4064) |
+
+`GangHeader.decode` refuses a wrong magic, a count of 0 or past 256, an unknown
+hash id, a header that does not hash to its trailer, a set reserved byte or
+a non-zero byte past the pieces, an empty piece or one with the top bit
+set, and a blocks field the pieces do not add up to; a reader also refuses
+a gang whose blocks are not the length the Ref implies. Because the header
+carries its own hash, a rotted header is refused rather than followed: a
+read never assembles, and a free never releases, a run the header did not
+list. The header and every piece are written before the root that reaches
+them, like any block; a free (section 8) reads the header and releases the
+header and every piece through the same deferred path as a plain run, and
+`check` holds each piece and the header as reached.
+
+On a mirror every device holds the same header and pieces at the same
+addresses. A read takes each device's copy whole, its header and then its
+pieces, and believes it only when the reassembled bytes hash to the Ref; a
+copy whose header does not verify is a `Gang` finding. Its repair rewrites
+the header and every piece in place on that device, from the first device
+whose header verifies and the bytes that did. A write or a free reads the
+header from the first device on which it verifies.
 
 ## 5. Tree nodes
 
@@ -774,7 +821,7 @@ The test design is part of the format, because a filesystem is trusted for
 what it has been shown not to do.
 
 - **A layout test per codec.** `test/test_format_ref.ritz`,
-  `test_format_chunk.ritz`, `test_format_record.ritz`,
+  `test_gang.ritz`, `test_format_chunk.ritz`, `test_format_record.ritz`,
   `test_format_inode.ritz`,
   `test_format_node.ritz`, `test_format_uberblock.ritz`,
   `test_format_label.ritz` and `test_format_log.ritz` assert every
@@ -783,7 +830,7 @@ what it has been shown not to do.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
   feeds each decoder bytes from a seeded LCG (`test/support/fuzz.ritz`)
   and requires Ok or `FormatError`, never a trap, and termination: 2,000
-  rounds for Ref/Place/Edge, 1,000 for chunk, record (the Extent key,
+  rounds for Ref/Place/Edge, 1,000 for the gang header, chunk, record (the Extent key,
   `record_check` and `record_decode`) and inode (the Inode item, half the
   rounds with a plausible header that must decode, and its key) and the
   intent log (records, half the rounds a Write record with one byte
@@ -793,7 +840,7 @@ what it has been shown not to do.
   must be refused. A finding replays from the seed.
 - **A coverage-guided fuzz target per codec.** `fuzz/<codec>.ritz` holds
   one `[[fuzz]]` target per decoder: `ref` (Ref, Place and Edge),
-  `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
+  `gang` (the header, and its round trip), `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
   input chooses), `inode` (the Inode item and its key), `node` (the envelope, then the leaf or branch body),
   `uberblock` (decode and verify), `label` (decode and verify) and `log`
   (the head, the records and a block).

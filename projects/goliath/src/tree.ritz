@@ -29,7 +29,7 @@ import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { HashId }
-import goliath.format { FormatError, NODE_SIZE, MAX_HEIGHT }
+import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT }
 import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, place_encode }
 import goliath.node {
     NodeHeader, NodeView, TreeKind, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
@@ -39,6 +39,7 @@ import goliath.tree_body {
     leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
 }
 import goliath.tree_block { BlockFault, VerifiedNode, node_seal, node_verify }
+import goliath.gang { GangHeader, GangError }
 
 # The blocks one node takes on the device.
 pub const NODE_BLOCKS: u64 = 4
@@ -55,13 +56,14 @@ pub enum StoreError
 pub enum NodeFault
     Unreadable(StoreError)
     Damaged(BlockFault)         # the block is not the node its parent names
+    Gang(GangError)             # the node's gang header does not verify
 
 # Where nodes live: a device, a mirror of devices, or a test's fake of one.
-# Each read or write moves one whole node, NODE_SIZE bytes, at a
-# node-aligned block address. A store holds `node_copies` copies of each
-# node, read one at a time and written all at once. `cached_node` and
-# `keep_node` are a node cache's: a store without one answers None and
-# drops what it is given.
+# Each read or write moves whole blocks at a block address: a node, a
+# gang's header or a piece of a gang (`place_read`). A store holds
+# `node_copies` copies of each, read one at a time and written all at once.
+# `cached_node` and `keep_node` are a node cache's: a store without one
+# answers None and drops what it is given.
 pub trait NodeStore
     fn node_copies(self: @&Self) -> i64
     # Read copy `copy`, below node_copies(), of the node at `at`.
@@ -87,6 +89,12 @@ pub enum TreeError
     Unwritten               # a parent was written before its child
     Encode(FormatError)     # a child's Ref or Place did not encode
     Seal(BlockFault)        # the node did not seal; its sizes were checked, so a bug
+    Gang(Laddr, GangError)  # the gang header there is not one this format accepts
+
+# Why the blocks a Place names could not be read or written.
+pub enum PlaceError
+    Store(StoreError)       # the device refused a read or a write
+    Gang(GangError)         # the gang header there does not verify, or not for this block
 
 # A node of the arena: a copy-type handle, valid until the node is retired.
 pub struct NodeId
@@ -448,9 +456,12 @@ fn read_verified<S: NodeStore>(
 ) -> Result<VerifiedNode, NodeFault>
     let at: Laddr = edge.hint.at
     var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
-    match store.read_node(copy, at, buf[0..NODE_SIZE])
+    match place_read(store, copy, at, buf[0..NODE_SIZE])
         Ok(_) => pass
-        Err(e) => return Err(NodeFault.Unreadable(e))
+        Err(why) =>
+            match why
+                PlaceError.Store(e) => return Err(NodeFault.Unreadable(e))
+                PlaceError.Gang(e) => return Err(NodeFault.Gang(e))
     match node_verify(buf, @edge.want, at, kind)
         Ok(node) => Ok(node)
         Err(fault) => Err(NodeFault.Damaged(fault))
@@ -459,13 +470,14 @@ struct FailedCopy
     copy: i64
     why: NodeFault
 
-# Why no copy of the node at `at` was believed: Damaged when some copy
-# read but did not verify, else the first copy's read error.
+# Why no copy of the node at `at` was believed: Damaged, or Gang, when
+# some copy read but did not verify, else the first copy's read error.
 fn lost_node(at: Laddr, failed: @Vec<FailedCopy>) -> TreeError
     var out: TreeError = TreeError.Store(StoreError.Io)
     for i in 0..failed.len()
         match failed[i].why
             NodeFault.Damaged(fault) => return TreeError.Damaged(at, fault)
+            NodeFault.Gang(e) => return TreeError.Gang(at, e)
             NodeFault.Unreadable(e) =>
                 if i == 0
                     out = TreeError.Store(e)
@@ -766,12 +778,98 @@ pub fn tree_write_node<S: NodeStore>(
     let want: Ref = match node_seal(t.hash, @header, body_view, places_view, at, block)
         Ok(r) => r
         Err(fault) => return Err(TreeError.Seal(fault))
-    match store.write_node(at, block)
+    match place_write(store, at, block)
         Ok(_) => pass
-        Err(e) => return Err(TreeError.Store(e))
+        Err(e) => return Err(tree_place_error(at, e))
     let edge: Edge = Edge {
         want: want,
         hint: Place { at: at, born: Txg { raw: txg }, written: Txg { raw: txg } },
     }
     t.nodes[node.index].written = Some(edge)
     Ok(edge)
+
+fn tree_place_error(at: Laddr, why: PlaceError) -> TreeError
+    match why
+        PlaceError.Store(e) => TreeError.Store(e)
+        PlaceError.Gang(e) => TreeError.Gang(at, e)
+
+fn store_step(r: Result<(), StoreError>) -> Result<(), PlaceError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(PlaceError.Store(e))
+
+# Copy `copy` of the header of the gang `at` names, which must hold
+# exactly `blocks` blocks.
+pub fn gang_header_read<S: NodeStore>(
+    store: @&S,
+    copy: i64,
+    at: Laddr,
+    blocks: u64,
+) -> Result<GangHeader, PlaceError>
+    var buf: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    store_step(store.read_node(copy, at.base(), buf[0..BLOCK_SIZE]))?
+    let h: GangHeader = match GangHeader.decode(buf[0..BLOCK_SIZE])
+        Ok(found) => found
+        Err(e) => return Err(PlaceError.Gang(e))
+    if h.blocks() != blocks
+        return Err(PlaceError.Gang(GangError.Blocks(h.blocks())))
+    Ok(h)
+
+# The header of the gang `at` names, from the first copy whose header
+# verifies: what a write fills and a free releases. Every copy holds the
+# same header, written all at once. When none verifies, the first copy's
+# error.
+pub fn gang_header_any<S: NodeStore>(
+    store: @&S,
+    at: Laddr,
+    blocks: u64,
+) -> Result<GangHeader, PlaceError>
+    var first: PlaceError = PlaceError.Store(StoreError.Io)
+    for c in 0..store.node_copies()
+        match gang_header_read(store, c, at, blocks)
+            Ok(h) => return Ok(h)
+            Err(why) =>
+                if c == 0
+                    first = why
+    Err(first)
+
+# Write `h` to its header block `at`, a plain address.
+pub fn gang_header_write<S: NodeStore>(
+    store: @&S,
+    at: Laddr,
+    h: @GangHeader,
+) -> Result<(), PlaceError>
+    var buf: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    match h.encode(buf[0..BLOCK_SIZE])
+        Ok(_) => pass
+        Err(e) => return Err(PlaceError.Gang(e))
+    store_step(store.write_node(at, buf[0..BLOCK_SIZE]))
+
+# Read copy `copy` of the whole blocks `at` names into `into`: one run, or
+# each piece of a gang in order behind that copy's header.
+pub fn place_read<S: NodeStore>(
+    store: @&S,
+    copy: i64,
+    at: Laddr,
+    into: [u8],
+) -> Result<(), PlaceError>
+    if not at.is_gang()
+        return store_step(store.read_node(copy, at, into))
+    let h: GangHeader = gang_header_read(store, copy, at, (into.len / BLOCK_SIZE) as u64)?
+    for i in 0..h.pieces.len()
+        let off: i64 = h.piece_offset(i)
+        let end: i64 = off + h.pieces[i].blocks as i64 * BLOCK_SIZE
+        store_step(store.read_node(copy, h.pieces[i].at, into[off..end]))?
+    Ok(())
+
+# Write `from`, whole blocks, where `at` names: one run, or each piece of a
+# gang whose header is already written.
+pub fn place_write<S: NodeStore>(store: @&S, at: Laddr, from: [u8]) -> Result<(), PlaceError>
+    if not at.is_gang()
+        return store_step(store.write_node(at, from))
+    let h: GangHeader = gang_header_any(store, at, (from.len / BLOCK_SIZE) as u64)?
+    for i in 0..h.pieces.len()
+        let off: i64 = h.piece_offset(i)
+        let end: i64 = off + h.pieces[i].blocks as i64 * BLOCK_SIZE
+        store_step(store.write_node(h.pieces[i].at, from[off..end]))?
+    Ok(())

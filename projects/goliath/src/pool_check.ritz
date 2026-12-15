@@ -32,7 +32,8 @@ import goliath.uberblock_ring { DeviceError, LabelDevice, RingError, label_byte,
 import goliath.chunk { ChunkItem }
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
 import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
-import goliath.tree { NodeStore, NodeFault, StoreError, NODE_BLOCKS }
+import goliath.tree { NodeStore, NodeFault, StoreError, PlaceError, NODE_BLOCKS, gang_header_read }
+import goliath.gang { GangHeader, GangPiece, GangError }
 import goliath.zil_chain { CopySource, LogWalk, log_walk }
 import goliath.zil_block { LogHead, log_head_key, log_head_decode }
 import goliath.tree_block { BlockFault }
@@ -41,7 +42,7 @@ import goliath.txg { HELD_STATES }
 import goliath.pool {
     PoolError, pool_devices, pool_io, node_verified, block_byte, device_error_name,
     store_error_name, ring_error_text, block_fault_text, body_error_text, table_error_text,
-    space_error_text
+    space_error_text, gang_error_text
 }
 
 # One fault `pool_check` found, named with where it is. The first field of
@@ -68,6 +69,7 @@ pub enum Finding
     LogHead(i64, Laddr, FormatError)    # the log head item of the node there does not decode
     Unreaped(i64, u64)          # an inode with no link and no Orphan item: nothing reaps it
     Orphan(i64, u64)            # an Orphan item that names no inode without links
+    Gang(i64, Laddr, GangError) # the gang header there does not verify: its pieces are unknown
 
 impl Finding
     # One line naming the fault and where it is.
@@ -118,6 +120,9 @@ impl Finding
                 format_into(@&out, "device {d}: inode {ino}: no link and no Orphan item")
             Finding.Orphan(d, ino) =>
                 format_into(@&out, "device {d}: orphan {ino}: no inode without links")
+            Finding.Gang(d, at, why) =>
+                let text: String = gang_error_text(why)
+                format_into(@&out, "device {d}: gang {at.base().block}: {text.as_view()}")
         out
 
 # The runs some states hold on one device, each once. A node already in
@@ -156,6 +161,38 @@ impl Held
     fn add_log(self: @&Held, block: i64)
         if self.add(block, 1)
             self.log_runs.push(BlockRun { start: block, count: 1 })
+
+# What holding the block a Place names found.
+enum Hold
+    Seen                        # already held: walked before
+    Run                         # one run, now held
+    Gang(GangHeader)            # a gang, its header and every piece now held
+    Lost                        # a gang whose header does not verify, reported
+
+# Hold the `blocks`-block block `at` names on device `d`: the run, or a
+# gang's header and each piece its header lists.
+fn hold_place<D: NodeStore>(
+    dev: @&D,
+    d: i64,
+    at: Laddr,
+    blocks: i64,
+    findings: @&Vec<Finding>,
+    held: @&Held,
+) -> Hold
+    if not at.is_gang()
+        return if held.add(at.block as i64, blocks) then Hold.Run else Hold.Seen
+    if not held.add(at.base().block as i64, 1)
+        return Hold.Seen
+    match gang_header_read(dev, 0, at, blocks as u64)
+        Ok(h) =>
+            for i in 0..h.pieces.len()
+                held.add(h.pieces[i].at.block as i64, h.pieces[i].blocks as i64)
+            Hold.Gang(h)
+        Err(why) =>
+            match why
+                PlaceError.Store(e) => findings.push(Finding.Unreadable(d, at, e))
+                PlaceError.Gang(e) => findings.push(Finding.Gang(d, at, e))
+            Hold.Lost
 
 # The devices of a set, each one copy of every block.
 struct DeviceCopies<D>
@@ -299,8 +336,10 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
             return
         let visit: Visit = todo.pop()
         let at: Laddr = visit.edge.hint.at
-        if not held.add(at.block as i64, NODE_BLOCKS as i64)
-            continue
+        match hold_place<D>(dev, d, at, NODE_BLOCKS as i64, findings, held)
+            Hold.Run => pass
+            Hold.Gang(_) => pass
+            Hold.Seen | Hold.Lost => continue
         visited += 1
         let view = match node_verified<D>(dev, @visit.edge, block[0..NODE_SIZE])
             Ok(v) => v
@@ -308,6 +347,7 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
                 match fault
                     NodeFault.Unreadable(why) => findings.push(Finding.Unreadable(d, at, why))
                     NodeFault.Damaged(why) => findings.push(Finding.Node(d, at, why))
+                    NodeFault.Gang(why) => findings.push(Finding.Gang(d, at, why))
                 continue
         let level: u8 = view.header.level
         let expected: u8 = visit.level.unwrap_or(level)
@@ -389,7 +429,7 @@ fn check_orphans(d: i64, held: @Held, findings: @&Vec<Finding>)
             findings.push(Finding.Orphan(d, held.orphans[i]))
 
 # Hold and verify the record a leaf item names, when it is an Extent item.
-fn leaf_record<D: LabelDevice>(
+fn leaf_record<D: LabelDevice + NodeStore>(
     dev: @&D,
     d: i64,
     node: Laddr,
@@ -415,19 +455,27 @@ fn leaf_record<D: LabelDevice>(
             return
     let at: Laddr = edge.hint.at
     let blocks: i64 = record_blocks(@edge.want) as i64
-    if not held.add(at.block as i64, blocks)
-        return
-    let byte: i64 = match block_byte(at.block, blocks, dev.byte_count())
-        Some(b) => b
-        None =>
-            findings.push(Finding.RecordUnreadable(d, at, DeviceError.OutOfRange))
-            return
+    var runs: Vec<GangPiece> = vec_new<GangPiece>()
+    match hold_place<D>(dev, d, at, blocks, findings, held)
+        Hold.Run => runs.push(GangPiece { at: at, blocks: blocks as u64 })
+        Hold.Gang(h) => runs = h.pieces
+        Hold.Seen | Hold.Lost => return
     var buf: Vec<u8> = vec_zeroed<u8>(blocks * BLOCK_SIZE)
-    match dev.read_at(byte, buf[0..buf.len()])
-        Ok(_) => pass
-        Err(why) =>
-            findings.push(Finding.RecordUnreadable(d, at, why))
-            return
+    var off: i64 = 0
+    for r in 0..runs.len()
+        let piece: GangPiece = runs[r]
+        let len: i64 = piece.blocks as i64 * BLOCK_SIZE
+        let byte: i64 = match block_byte(piece.at.block, piece.blocks as i64, dev.byte_count())
+            Some(b) => b
+            None =>
+                findings.push(Finding.RecordUnreadable(d, piece.at, DeviceError.OutOfRange))
+                return
+        match dev.read_at(byte, buf[off..off + len])
+            Ok(_) => pass
+            Err(why) =>
+                findings.push(Finding.RecordUnreadable(d, piece.at, why))
+                return
+        off += len
     match record_matches(buf[0..stored], @edge.want)
         Ok(same) =>
             if not same

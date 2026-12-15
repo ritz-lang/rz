@@ -36,9 +36,11 @@ import goliath.chunk_bitmap { SpaceError }
 import goliath.chunk_table { TableError }
 import goliath.node { TreeKind }
 import goliath.tree {
-    Tree, NodeId, Item, NodeStore, StoreError, TreeError, NODE_BLOCKS, tree_new, tree_open,
-    tree_get, tree_insert, tree_remove, tree_seek, tree_write_node
+    Tree, NodeId, Item, NodeStore, StoreError, TreeError, PlaceError, NODE_BLOCKS, tree_new,
+    tree_open, tree_get, tree_insert, tree_remove, tree_seek, tree_write_node, gang_header_any,
+    gang_header_write
 }
+import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES }
 
 # Groups between a free and the reuse of the block.
 pub const FREE_DELAY: u64 = 3
@@ -90,6 +92,7 @@ pub trait Space
 pub enum RecordFault
     Unreadable(StoreError)
     Mismatch                # its bytes do not hash to the Ref that names it
+    Gang(GangError)         # its gang header does not verify
 
 # Where file-data records live: whole blocks, `at` the first, in
 # `record_copies` copies read one at a time and written all at once. A
@@ -125,9 +128,95 @@ pub enum TxgError
     NoSpace                 # no free run for a dirty node or the space map's table
     Space(SpaceError)       # the space map could not record the group
     Table(TableError)       # nor encode its chunk table
+    Gang(Laddr, GangError)  # the gang header there does not verify: its runs are unknown
     Busy                    # a quiesced group has not synced yet
     Idle                    # no group is quiesced
     Poisoned                # an earlier sync failed; open the volume again
+
+# Where a block of some blocks was given room: one run, or, when no free
+# run is long enough, a gang (gang.ritz) whose header is still to write.
+pub enum Placed
+    Run(Laddr)
+    Gang(Laddr, GangHeader)     # the header's block, and the pieces it lists
+
+impl Placed
+    # The address a Place holds: the run, or the header's with GANG_BIT.
+    pub fn address(self: @Placed) -> Laddr
+        match *self
+            Placed.Run(at) => at
+            Placed.Gang(header, _) => Laddr.gang(header)
+
+    # Every run the block takes, the header of a gang included.
+    pub fn runs(self: @Placed, blocks: u64) -> Vec<FreeRun>
+        var out: Vec<FreeRun> = vec_new<FreeRun>()
+        match *self
+            Placed.Run(at) => out.push(FreeRun { at: at, blocks: blocks })
+            Placed.Gang(header, h) => gang_runs(@&out, header, @h)
+        out
+
+fn gang_runs(out: @&Vec<FreeRun>, header: Laddr, h: @GangHeader)
+    out.push(FreeRun { at: header, blocks: 1 })
+    for i in 0..h.pieces.len()
+        out.push(FreeRun { at: h.pieces[i].at, blocks: h.pieces[i].blocks })
+
+# Room for a block of `blocks` blocks: the first run `space` gives, else a
+# gang of shorter runs behind a header block, its header hashed with
+# `hash_alg`. None only when the free blocks cannot hold the block and a
+# header, or the block is longer than a gang can list.
+pub fn place_alloc<A: Space>(space: @&A, blocks: u64, hash_alg: u8) -> Option<Placed>
+    match space.alloc(blocks)
+        Some(at) => return Some(Placed.Run(at))
+        None => pass
+    if blocks < 2 or blocks > GANG_MAX_PIECES as u64
+        return None
+    let header: Laddr = space.alloc(1)?
+    var h: GangHeader = GangHeader.new(hash_alg)
+    var left: u64 = blocks
+    var size: u64 = blocks / 2
+    while left > 0
+        if size > left
+            size = left
+        match space.alloc(size)
+            Some(at) =>
+                h.pieces.push(GangPiece { at: at, blocks: size })
+                left -= size
+            None =>
+                if size == 1
+                    let undone: Placed = Placed.Gang(header, h)
+                    place_release(space, @undone, blocks)
+                    return None
+                size = size / 2
+    Some(Placed.Gang(header, h))
+
+# Give back every run of a placement no tree reaches.
+pub fn place_release<A: Space>(space: @&A, placed: @Placed, blocks: u64)
+    let runs: Vec<FreeRun> = placed.runs(blocks)
+    for i in 0..runs.len()
+        space.release(runs[i].at, runs[i].blocks)
+
+# The runs of the `blocks`-block block `at` names: itself, or a gang's
+# header and pieces, read from the first copy of its header on `store`
+# that verifies.
+pub fn place_runs<S: NodeStore>(
+    store: @&S,
+    at: Laddr,
+    blocks: u64,
+) -> Result<Vec<FreeRun>, TxgError>
+    var out: Vec<FreeRun> = vec_new<FreeRun>()
+    if not at.is_gang()
+        out.push(FreeRun { at: at, blocks: blocks })
+        return Ok(out)
+    let h: GangHeader = match gang_header_any(store, at, blocks)
+        Ok(found) => found
+        Err(why) => return Err(txg_place_error(at, why))
+    gang_runs(@&out, at.base(), @h)
+    Ok(out)
+
+# The TxgError of a gang header that could not be read or written at `at`.
+pub fn txg_place_error(at: Laddr, why: PlaceError) -> TxgError
+    match why
+        PlaceError.Store(e) => TxgError.Store(e)
+        PlaceError.Gang(e) => TxgError.Gang(at, e)
 
 # A group that reached the device, and the root it committed.
 pub struct Committed
@@ -233,10 +322,25 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn hash_id(self: @Groups<D, A>) -> HashId
         self.tree.hash
 
-    # Free `blocks` at `at`, which the open group stopped reaching, once no
-    # tree among the three newest committed can reach them.
-    pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64)
-        self.free_made_in(self.tree.open_txg(), at, blocks)
+    # Free the `blocks`-block block at `at`, which the open group stopped
+    # reaching, once no tree among the three newest committed can reach it:
+    # every run of a gang, read from its header now.
+    pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64) -> Result<(), TxgError>
+        self.free_place_in(self.tree.open_txg(), at, blocks)
+
+    # Give back at once the `blocks`-block block at `at`, which no tree
+    # reaches: every run of a gang, read from its header.
+    pub fn release_now(self: @&Groups<D, A>, at: Laddr, blocks: u64) -> Result<(), TxgError>
+        let runs: Vec<FreeRun> = place_runs(@&self.dev, at, blocks)?
+        for i in 0..runs.len()
+            self.space.release(runs[i].at, runs[i].blocks)
+        Ok(())
+
+    fn free_place_in(self: @&Groups<D, A>, txg: u64, at: Laddr, blocks: u64) -> Result<(), TxgError>
+        let runs: Vec<FreeRun> = place_runs(@&self.dev, at, blocks)?
+        for i in 0..runs.len()
+            self.free_made_in(txg, runs[i].at, runs[i].blocks)
+        Ok(())
 
     # Free `blocks` at `at`, which group `txg` stopped reaching, as group
     # `txg` + FREE_DELAY - 1 seals: how a mount restores the frees the groups
@@ -325,10 +429,16 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
         let dirty: Vec<NodeId> = self.tree.dirty_postorder(frozen.root)
         for i in 0..dirty.len()
-            let at: Laddr = match self.space.alloc(NODE_BLOCKS)
-                Some(a) => a
+            let placed: Placed = match place_alloc(@&self.space, NODE_BLOCKS, self.tree.hash as u8)
+                Some(p) => p
                 None => return Err(TxgError.NoSpace)
-            self.tree.set_address(dirty[i], at)
+            self.tree.set_address(dirty[i], placed.address())
+            match placed
+                Placed.Run(_) => pass
+                Placed.Gang(header, h) =>
+                    match gang_header_write(@&self.dev, header, @h)
+                        Ok(_) => pass
+                        Err(why) => return Err(txg_place_error(header, why))
         for i in 0..dirty.len()
             match tree_write_node(@&self.tree, @&self.dev, dirty[i], frozen.txg)
                 Ok(_) => pass
@@ -338,7 +448,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             None => return Err(TxgError.Tree(TreeError.Unwritten))
         let freed: Vec<Laddr> = self.tree.take_retired(frozen.txg)
         for i in 0..freed.len()
-            self.free_made_in(frozen.txg, freed[i], NODE_BLOCKS)
+            self.free_place_in(frozen.txg, freed[i], NODE_BLOCKS)?
         let due: Vec<FreeRun> = self.take_due(frozen.txg)
         let sealed: SpaceSeal = self.space.seal(frozen.txg, due[0..due.len()])?
         for i in 0..sealed.blocks.len()

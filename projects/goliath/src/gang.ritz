@@ -1,0 +1,167 @@
+# gang: a block stored as several runs behind one header block
+# (docs/GOLIATH2_FORMAT.md 4.1)
+#
+# When no free run is long enough for a block, its bytes are stored in
+# pieces, each a run, and one header block lists the pieces in order. The
+# Place's address names the header with GANG_BIT set. The Ref still hashes
+# the block's bytes as one, so a gang changes no hash and a read believes
+# the reassembled bytes only when they hash to the Ref. The header carries
+# its own hash, so a rotted header is refused rather than followed: a read
+# never assembles, and a free never releases, a run the header did not list.
+#
+# Layout (integers little-endian), one block:
+#
+#   0     magic       u32    GANG_MAGIC
+#   4     count       u16    pieces, 1 to GANG_MAX_PIECES
+#   6     hash_alg    u8     the algorithm of the header's own hash
+#   7     reserved    u8     zero
+#   8     blocks      u32    the block's length in blocks: the pieces' sum
+#   12    reserved    u32    zero
+#   16    pieces      count entries of GANG_PIECE_SIZE: address u64, blocks u32
+#   ...               zero up to GANG_HASH_OFF
+#   4064  hash        32     of bytes [0, GANG_HASH_OFF)
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le
+}
+import cryptosec.hash { hash_256 }
+import goliath.format { BLOCK_SIZE, HASH_LEN }
+import goliath.ref { Laddr, hash_alg_known }
+
+pub const GANG_MAGIC: u32 = 0x474e4147         # "GANG"
+pub const GANG_MAX_PIECES: i64 = 256           # a 1 MiB record in single blocks
+pub const GANG_PIECE_SIZE: i64 = 12
+
+pub const GANG_MAGIC_OFF: i64 = 0
+pub const GANG_COUNT_OFF: i64 = 4
+pub const GANG_HASH_ALG_OFF: i64 = 6
+pub const GANG_BLOCKS_OFF: i64 = 8
+pub const GANG_PIECES_OFF: i64 = 16
+pub const GANG_HASH_OFF: i64 = BLOCK_SIZE - HASH_LEN
+
+const PIECE_BLOCKS_OFF: i64 = 8
+const RESERVED_BYTE_OFF: i64 = 7
+const RESERVED_WORD_OFF: i64 = 12
+
+# Why a gang header was refused.
+pub enum GangError
+    Short(i64)              # a buffer of this length is not one block
+    Magic(u32)              # the block is not a gang header
+    Count(i64)              # this many pieces: none, or past GANG_MAX_PIECES
+    HashAlg(u8)             # no algorithm has this hash id
+    Piece(i64)              # this piece is empty, carries GANG_BIT, or overflows the sum
+    Reserved                # a reserved byte or the space past the pieces is not zero
+    Hash                    # the header does not hash to its trailer
+    Blocks(u64)             # the pieces hold this many blocks, not the block's length
+
+# One run of a gang, in the order its bytes are assembled.
+pub struct GangPiece
+    at: Laddr
+    blocks: u64
+
+# The pieces of one gang, and the algorithm its header hashes with.
+pub struct GangHeader
+    hash_alg: u8
+    pieces: Vec<GangPiece>
+
+fn header_hash(alg: u8, out: [u8]) -> Result<[32]u8, GangError>
+    var digest: [32]u8 = [0; 32]
+    match hash_256(alg, out[0..GANG_HASH_OFF], @digest)
+        Ok(_) => Ok(digest)
+        Err(_) => Err(GangError.HashAlg(alg))
+
+# Refuse a header no reader could follow: no pieces or too many, an
+# unknown hash, an empty piece, an address with GANG_BIT, or a sum past u32.
+fn header_checked(h: @GangHeader) -> Result<u64, GangError>
+    let count: i64 = h.pieces.len()
+    if count < 1 or count > GANG_MAX_PIECES
+        return Err(GangError.Count(count))
+    if not hash_alg_known(h.hash_alg)
+        return Err(GangError.HashAlg(h.hash_alg))
+    let most: u64 = 0xffffffff
+    var total: u64 = 0
+    for i in 0..count
+        let p: GangPiece = h.pieces[i]
+        if p.blocks == 0 or p.at.is_gang() or p.blocks > most - total
+            return Err(GangError.Piece(i))
+        total += p.blocks
+    Ok(total)
+
+impl GangHeader
+    # A header with no pieces yet, hashed with `hash_alg`.
+    pub fn new(hash_alg: u8) -> GangHeader
+        GangHeader { hash_alg: hash_alg, pieces: vec_new<GangPiece>() }
+
+    # The blocks every piece holds together.
+    pub fn blocks(self: @GangHeader) -> u64
+        var n: u64 = 0
+        for i in 0..self.pieces.len()
+            n += self.pieces[i].blocks
+        n
+
+    # The byte, within the assembled block, where piece `i` starts.
+    pub fn piece_offset(self: @GangHeader, i: i64) -> i64
+        var blocks: u64 = 0
+        for p in 0..i
+            blocks += self.pieces[p].blocks
+        blocks as i64 * BLOCK_SIZE
+
+    # Encode the header into `out`, one block, its hash in the trailer.
+    pub fn encode(self: @GangHeader, out: [u8]) -> Result<(), GangError>
+        if out.len != BLOCK_SIZE
+            return Err(GangError.Short(out.len))
+        let total: u64 = header_checked(self)?
+        for i in 0..BLOCK_SIZE
+            out[i] = 0
+        endian_write_u32_le(out, GANG_MAGIC_OFF, GANG_MAGIC)
+        endian_write_u16_le(out, GANG_COUNT_OFF, self.pieces.len() as u16)
+        out[GANG_HASH_ALG_OFF] = self.hash_alg
+        endian_write_u32_le(out, GANG_BLOCKS_OFF, total as u32)
+        for i in 0..self.pieces.len()
+            let at: i64 = GANG_PIECES_OFF + i * GANG_PIECE_SIZE
+            endian_write_u64_le(out, at, self.pieces[i].at.block)
+            endian_write_u32_le(out, at + PIECE_BLOCKS_OFF, self.pieces[i].blocks as u32)
+        let digest: [32]u8 = header_hash(self.hash_alg, out)?
+        for i in 0..HASH_LEN
+            out[GANG_HASH_OFF + i] = digest[i]
+        Ok(())
+
+    # The header in `buf`, one block, believed only when it hashes to its
+    # trailer and every field is one `encode` writes.
+    pub fn decode(buf: [u8]) -> Result<GangHeader, GangError>
+        if buf.len != BLOCK_SIZE
+            return Err(GangError.Short(buf.len))
+        let magic: u32 = endian_read_u32_le(buf, GANG_MAGIC_OFF)
+        if magic != GANG_MAGIC
+            return Err(GangError.Magic(magic))
+        let count: i64 = endian_read_u16_le(buf, GANG_COUNT_OFF) as i64
+        if count < 1 or count > GANG_MAX_PIECES
+            return Err(GangError.Count(count))
+        let alg: u8 = buf[GANG_HASH_ALG_OFF]
+        if not hash_alg_known(alg)
+            return Err(GangError.HashAlg(alg))
+        let digest: [32]u8 = header_hash(alg, buf)?
+        for i in 0..HASH_LEN
+            if buf[GANG_HASH_OFF + i] != digest[i]
+                return Err(GangError.Hash)
+        let pieces_end: i64 = GANG_PIECES_OFF + count * GANG_PIECE_SIZE
+        if buf[RESERVED_BYTE_OFF] != 0 or endian_read_u32_le(buf, RESERVED_WORD_OFF) != 0
+            return Err(GangError.Reserved)
+        for i in pieces_end..GANG_HASH_OFF
+            if buf[i] != 0
+                return Err(GangError.Reserved)
+        var h: GangHeader = GangHeader.new(alg)
+        for i in 0..count
+            let at: i64 = GANG_PIECES_OFF + i * GANG_PIECE_SIZE
+            h.pieces.push(GangPiece {
+                at: Laddr { block: endian_read_u64_le(buf, at) },
+                blocks: endian_read_u32_le(buf, at + PIECE_BLOCKS_OFF) as u64,
+            })
+        let total: u64 = header_checked(@h)?
+        let blocks: u64 = endian_read_u32_le(buf, GANG_BLOCKS_OFF) as u64
+        if blocks != total
+            return Err(GangError.Blocks(total))
+        Ok(h)

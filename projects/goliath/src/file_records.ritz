@@ -21,8 +21,12 @@ import goliath.record {
     ExtentKey, RecordMeta, KIND_EXTENT, EXTENT_KEY_SIZE, EXTENT_KEY_INDEX_OFF, extent_key_encode,
     extent_key_decode, record_check, record_decode, record_blocks, record_matches
 }
-import goliath.tree { NodeStore, StoreError, Item }
-import goliath.txg { Groups, Space, RootSink, RecordStore, RecordFault, TxgError }
+import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read, gang_header_write }
+import goliath.gang { GangHeader }
+import goliath.txg {
+    Groups, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, Placed, place_alloc,
+    place_release, txg_place_error
+}
 
 # The largest file size: every offset and record bound below it, and one
 # record past it, fits an i64.
@@ -35,7 +39,7 @@ pub enum FileError
     NotAFile(u64)           # the inode is a directory or a symbolic link
     NotALink(u64)           # the inode is not a symbolic link
     TooLarge                # the file would pass FILE_SIZE_MAX bytes
-    Corrupt(u64)            # the record at this index does not hash to its Ref
+    Corrupt(u64)            # the record at this index, or its gang header, does not verify
     NoSpace                 # no free run for a record
     Store(StoreError)       # the device refused a record's read or write
     Format(FormatError)     # a stored item, or one to store, does not decode
@@ -88,7 +92,7 @@ struct FailedRecord
 # Why copy `copy` of the record `want` names, read into `blocks`, is not
 # believed; None when its `stored` bytes, a view into `blocks`, hash to
 # `want`.
-fn record_copy_fault<D: RecordStore>(
+fn record_copy_fault<D: NodeStore + RecordStore>(
     dev: @&D,
     copy: i64,
     at: Laddr,
@@ -96,20 +100,25 @@ fn record_copy_fault<D: RecordStore>(
     blocks: [u8],
     stored: [u8],
 ) -> Result<Option<RecordFault>, FileError>
-    match dev.read_blocks(copy, at, blocks)
+    match blocks_read(dev, copy, at, blocks)
         Ok(_) => pass
-        Err(e) => return Ok(Some(RecordFault.Unreadable(e)))
+        Err(why) =>
+            match why
+                PlaceError.Store(e) => return Ok(Some(RecordFault.Unreadable(e)))
+                PlaceError.Gang(e) => return Ok(Some(RecordFault.Gang(e)))
     match record_matches(stored, want)
         Ok(same) => Ok(if same then None else Some(RecordFault.Mismatch))
         Err(e) => Err(FileError.Format(e))
 
-# Why no copy of record `index` was believed: Corrupt when some copy read
-# but did not verify, else the first copy's read error.
+# Why no copy of record `index` was believed: Corrupt when some copy, or
+# its gang header, read but did not verify, else the first copy's read
+# error.
 fn lost_record(index: u64, failed: @Vec<FailedRecord>) -> FileError
     var out: FileError = FileError.Store(StoreError.Io)
     for i in 0..failed.len()
         match failed[i].why
             RecordFault.Mismatch => return FileError.Corrupt(index)
+            RecordFault.Gang(_) => return FileError.Corrupt(index)
             RecordFault.Unreadable(e) =>
                 if i == 0
                     out = FileError.Store(e)
@@ -156,41 +165,88 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
         dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
     Err(lost_record(index, @failed))
 
-# Write one record's `data` to newly allocated blocks: the Edge of its bytes
-# with the trailing zeros cut, or None when it is all zeros.
+# Read copy `copy` of the record blocks `at` names into `into`: one run,
+# or each piece of a gang in order behind that copy's header.
+fn blocks_read<D: NodeStore + RecordStore>(
+    dev: @&D,
+    copy: i64,
+    at: Laddr,
+    into: [u8],
+) -> Result<(), PlaceError>
+    if not at.is_gang()
+        return store_step(dev.read_blocks(copy, at, into))
+    let h: GangHeader = gang_header_read(dev, copy, at, (into.len / BLOCK_SIZE) as u64)?
+    for i in 0..h.pieces.len()
+        let off: i64 = h.piece_offset(i)
+        let end: i64 = off + h.pieces[i].blocks as i64 * BLOCK_SIZE
+        store_step(dev.read_blocks(copy, h.pieces[i].at, into[off..end]))?
+    Ok(())
+
+# Write `from`, whole blocks, to the room `placed` gives: the run, or each
+# piece of a gang and then its header.
+fn blocks_write<D: NodeStore + RecordStore>(
+    dev: @&D,
+    placed: @Placed,
+    from: [u8],
+) -> Result<(), PlaceError>
+    match *placed
+        Placed.Run(at) => store_step(dev.write_blocks(at, from))
+        Placed.Gang(header, h) =>
+            for i in 0..h.pieces.len()
+                let off: i64 = h.piece_offset(i)
+                let end: i64 = off + h.pieces[i].blocks as i64 * BLOCK_SIZE
+                store_step(dev.write_blocks(h.pieces[i].at, from[off..end]))?
+            gang_header_write(dev, header, @h)
+
+fn store_step(r: Result<(), StoreError>) -> Result<(), PlaceError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(PlaceError.Store(e))
+
+# A record just written: its Edge, and every run it takes.
+struct Written
+    edge: Edge
+    runs: Vec<FreeRun>
+
+# Write one record's `data` to newly allocated blocks, a gang when no free
+# run is long enough: the Edge of its bytes with the trailing zeros cut,
+# or None when it is all zeros.
 fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     data: [u8],
-) -> Result<Option<Edge>, FileError>
+) -> Result<Option<Written>, FileError>
     var len: i64 = data.len
     while len > 0 and data[len - 1] == 0
         len -= 1
     if len == 0
         return Ok(None)
     let blocks: u64 = blocks_for(len) as u64
-    let at: Laddr = match g.space().alloc(blocks)
-        Some(a) => a
+    let alg: u8 = g.hash_id() as u8
+    let placed: Placed = match place_alloc(g.space(), blocks, alg)
+        Some(p) => p
         None => return Err(FileError.NoSpace)
     var buf: Vec<u8> = vec_zeroed<u8>(blocks as i64 * BLOCK_SIZE)
     for i in 0..len
         buf.set(i, data[i])
-    let alg: u8 = g.hash_id() as u8
     var digest: [32]u8 = [0; 32]
     match hash_256(alg, buf[0..len], @digest)
         Ok(_) => pass
         Err(_) =>
-            g.space().release(at, blocks)
+            place_release(g.space(), @placed, blocks)
             return Err(FileError.Format(FormatError.BadHashAlg(alg)))
-    match g.device().write_blocks(at, buf[0..buf.len()])
+    match blocks_write(g.device(), @placed, buf[0..buf.len()])
         Ok(_) => pass
-        Err(e) =>
-            g.space().release(at, blocks)
-            return Err(FileError.Store(e))
+        Err(why) =>
+            place_release(g.space(), @placed, blocks)
+            match why
+                PlaceError.Store(e) => return Err(FileError.Store(e))
+                PlaceError.Gang(_) =>
+                    return Err(FileError.Txg(txg_place_error(placed.address(), why)))
     var hash: Hash256 = hash256_zero()
     for i in 0..HASH_LEN
         hash.bytes[i] = digest[i]
     let txg: Txg = Txg { raw: g.open_txg() }
-    Ok(Some(Edge {
+    let edge: Edge = Edge {
         want: Ref {
             hash: hash,
             stored_len: len as u32,
@@ -201,15 +257,23 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
             key_index: 0,
             counter: 0,
         },
-        hint: Place { at: at, born: txg, written: txg },
-    }))
+        hint: Place { at: placed.address(), born: txg, written: txg },
+    }
+    Ok(Some(Written { edge: edge, runs: placed.runs(blocks) }))
 
 # One record an operation changes: the Edge its Extent item held, and the
-# one it will hold, already on the device. None is a hole.
+# one it will hold, already on the device, with the runs that one takes.
+# None is a hole.
 struct Change
     index: u64
     old: Option<Edge>
     new: Option<Edge>
+    new_runs: Vec<FreeRun>
+
+impl Change
+    # Record `index`, which `old` held, becoming a hole.
+    fn hole(index: u64, old: Option<Edge>) -> Change
+        Change { index: index, old: old, new: None, new_runs: vec_new<FreeRun>() }
 
 # The changes an operation plans, before any item changes.
 pub struct Plan
@@ -248,18 +312,25 @@ pub fn plan_rewrite<D: NodeStore + RootSink + RecordStore, A: Space>(
     old: Option<Edge>,
     data: [u8],
 ) -> Result<(), FileError>
-    let new: Option<Edge> = record_write(g, data)?
-    if old.is_some() or new.is_some()
-        plan.changes.push(Change { index: index, old: old, new: new })
+    match record_write(g, data)?
+        Some(w) =>
+            plan.changes.push(Change {
+                index: index,
+                old: old,
+                new: Some(w.edge),
+                new_runs: w.runs,
+            })
+        None =>
+            if old.is_some()
+                plan.changes.push(Change.hole(index, old))
     Ok(())
 
 # Hand back the blocks of every new record: no item names them.
 pub fn plan_abandon<D: NodeStore + RootSink, A: Space>(plan: @Plan, g: @&Groups<D, A>)
     for i in 0..plan.changes.len()
-        let c: @Change = @plan.changes[i]
-        match c.new
-            Some(e) => g.space().release(e.hint.at, edge_blocks(@e))
-            None => pass
+        let runs: @Vec<FreeRun> = @plan.changes[i].new_runs
+        for r in 0..runs.len()
+            g.space().release(runs[r].at, runs[r].blocks)
 
 # Name each new record in its Extent item, or remove the item of a
 # record that became a hole, and give back each replaced record's blocks.
@@ -286,17 +357,23 @@ pub fn plan_apply<D: NodeStore + RootSink, A: Space>(
                     Ok(_) => pass
                     Err(te) => return Err(FileError.Txg(te))
         match c.old
-            Some(e) => record_drop(g, @e)
+            Some(e) => record_drop(g, @e)?
             None => pass
     Ok(())
 
 # Give back a replaced record's blocks: at once when the open group wrote
 # it, since no committed or frozen tree reaches it, else once none does.
-fn record_drop<D: NodeStore + RootSink, A: Space>(g: @&Groups<D, A>, e: @Edge)
-    if e.hint.written.raw == g.open_txg()
-        g.space().release(e.hint.at, edge_blocks(e))
+fn record_drop<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    e: @Edge,
+) -> Result<(), FileError>
+    let dropped: Result<(), TxgError> = if e.hint.written.raw == g.open_txg()
+        g.release_now(e.hint.at, edge_blocks(e))
     else
         g.free_later(e.hint.at, edge_blocks(e))
+    match dropped
+        Ok(_) => Ok(())
+        Err(te) => Err(FileError.Txg(te))
 
 # True when `key` is an Extent key of the inode `prefix` (an Extent key)
 # names.
@@ -386,5 +463,5 @@ fn plan_next_drop<D: NodeStore + RootSink, A: Space>(
         Ok(k) => k
         Err(e) => return Err(FileError.Format(e))
     let edge: Edge = edge_of_value(@item.value)?
-    plan.changes.push(Change { index: found.index, old: Some(edge), new: None })
+    plan.changes.push(Change.hole(found.index, Some(edge)))
     Ok(Some(found))
