@@ -11,12 +11,16 @@ import vm.guest {
 import vm.vmx_ctl {
     VmxFeature, vmx_adjust, vmx_feature, vmx_basic_revision, vmx_guest_cr0,
     vmx_guest_cr4, vmx_eptp, vmx_ept_leaf, vmx_ept_table, vmx_entry_intr,
-    vmx_tss_base, vmx_intr_past, VMX_WANT_PIN,
+    VmcsWrite, vmx_entry_writes, vmx_intr_past, VMX_PROC_INTR_WINDOW, VMX_F_ENTRY_INTR,
+    VMX_F_PROC, VMX_F_GUEST_RFLAGS,
+    vmx_tss_base, VMX_WANT_PIN,
     VMX_WANT_EXIT, VMX_WANT_ENTRY, VMX_WANT_PROC, VMX_WANT_PROC2, VMX_F_GUEST_RIP,
     VMX_F_EXIT_REASON, VMX_F_INSTR_ERROR, VMX_F_EPTP, VMX_F_LINK, VMX_F_HOST_RIP,
     VMX_F_EXIT_LEN, VMX_EXIT_VMCALL, VMX_AR_CODE, VMX_AR_TSS, VMX_AR_UNUSABLE,
     VMX_TR_LIMIT,
 }
+
+import vm.inject { Delivery, EventKind, vmx_irq }
 
 const GUEST_GPA: u64 = 0x100000
 
@@ -156,3 +160,40 @@ fn test_guest_hyper_op_picks_the_backends_instruction() -> i32
     assert guest_write_hyper_page(@page, GUEST_GPA, guest_hyper_op(true)), "image"
     assert page[22] == 0xC1, "the image carries the chosen opcode"
     0
+
+# A primary processor-based control word with an unrelated bit set.
+const PROC_BASE: u64 = 0x84006172
+
+[[test_helper]]
+fn writes_ok(w: [2]VmcsWrite, intr: u64, proc: u64) -> bool
+    for k in 0..2
+        assert w[k].field != VMX_F_GUEST_RFLAGS, "an entry never writes the guest's RFLAGS"
+    let entry: bool = w[0].field == VMX_F_ENTRY_INTR and w[0].value == intr
+    entry and w[1].field == VMX_F_PROC and w[1].value == proc
+
+# A vector the guest can take goes in, and the window exit is not asked for;
+# one held for the window goes in as nothing, with the window asked for.
+# Neither writes RFLAGS: IF is the guest's own.
+[[test]]
+fn test_vmx_entry_writes_inject_or_ask_for_the_window_and_never_touch_rflags() -> i32
+    let take = vmx_entry_writes(33, false, PROC_BASE | (VMX_PROC_INTR_WINDOW as u64))
+    assert writes_ok(take, 0x80000021, PROC_BASE), "vector 33 in, window off"
+    let hold = vmx_entry_writes(0, true, PROC_BASE)
+    assert writes_ok(hold, 0, PROC_BASE | (VMX_PROC_INTR_WINDOW as u64)), "nothing in, window on"
+    let idle = vmx_entry_writes(0, false, PROC_BASE)
+    assert writes_ok(idle, 0, PROC_BASE), "nothing pending: neither"
+    0
+
+# Blocking by STI or MOV SS holds an external vector even with IF set: VM
+# entry refuses to inject one there (exit 33).
+[[test]]
+fn test_vmx_holds_an_external_vector_under_sti_or_mov_ss_blocking() -> i32
+    for blocking in 1..3
+        match EventKind.External.delivery(vmx_irq(0x202, blocking as u64))
+            Delivery.Window => pass
+            Delivery.Now =>
+                assert false, "blocked: held for the window"
+    0
+
+# Stepping past an exiting instruction ends an sti or mov ss shadow over
+# it; blocking by NMI and SMI stays.

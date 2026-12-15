@@ -50,6 +50,7 @@ import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
 import vm.vtimer { GuestIrq, redelivery, timer_fires }
+import vm.inject { Delivery, EventKind, svm_irq }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
 import vm.limits {
     VM_GUEST_BYTES_MAX, NPT_PER_VM, NPT_INDEX_PAGES, MSRPM_PAGES, VM_CAP, VCPU_CAP,
@@ -62,7 +63,7 @@ import vm.runner {
 import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
-    vmx_controls, vmx_launch, vmx_set_rip, vmx_set_intr, vmx_set_event, vmx_skip,
+    vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
     vmx_guest_irq, vmx_redeliver,
 }
@@ -71,6 +72,7 @@ import vm.gwalk { GuestPhys, guest_linear_to_phys, is_vmmcall }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
     VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL, VMX_EXIT_EXCEPTION, VMX_EXIT_EXTINT,
+    VMX_EXIT_INTR_WINDOW,
     VMX_VECTOR_UD, VMX_VECTOR_NMI,
 }
 
@@ -130,21 +132,26 @@ const SVM_INTERCEPT_INTR: u32 = 0x1
 const SVM_INTERCEPT_NMI: u32 = 0x2
 const SVM_INTERCEPT_HALT: u32 = 0x81000000
 const SVM_INTERCEPT_HV: u32 = 3
+# VINTR (bit 4 of the first word): exit when the guest could take the
+# virtual interrupt V_IRQ asks for, i.e. at its interrupt window.
+const SVM_INTERCEPT_VINTR: u32 = 0x10
 # V_INTR_MASKING (bit 24 of the V_INTR word): the guest's RFLAGS.IF masks
 # only its virtual interrupts, and the host's IF at VMRUN the physical ones.
 const SVM_V_INTR_MASKING: u32 = 0x1000000
+# V_IRQ (bit 8) and V_IGN_TPR (bit 20): a virtual interrupt is pending,
+# whatever the guest's TPR. Only ever set with the VINTR intercept, so it
+# asks for the window exit and is never itself delivered.
+const SVM_V_IRQ_WINDOW: u32 = 0x100100
 
 const SVM_EXIT_INTR: u32 = 0x60
 const SVM_EXIT_NMI: u32 = 0x61
+const SVM_EXIT_VINTR: u32 = 0x64
 const SVM_EXIT_HLT: u32 = 0x78
 const SVM_EXIT_SHUTDOWN: u32 = 0x7F
 const SVM_EXIT_VMMCALL: u32 = 0x81
 const SVM_EXIT_NPF: u32 = 0x400
 const SVM_EXIT_INVALID: u32 = 0xFFFFFFFF
 const SVM_EVENT_VALID: u32 = 0x80000000
-# Interrupt shadow (bit 0): the guest is just past an STI or MOV SS.
-const SVM_SHADOW_ACTIVE: u32 = 1
-const RFLAGS_IF: u64 = 0x200
 
 # TLB_CONTROL: flush every ASID's entries on this VMRUN. All vCPUs share
 # ASID 1, so a CPU flushes whenever the vCPU it enters is not the one that
@@ -1030,7 +1037,10 @@ fn vmrun_guest(vmcb: u64, regs: *u64, host_save: u64)
         popq %rbx
         popq %rdx
 
+# Step the guest past the VMMCALL it exited on (NRIP, else its 3 bytes).
+# The call completed, so an sti or mov ss shadow over it is over too.
 fn advance_rip(base: u64) -> bool
+    st64(base, VMCB_SHADOW, 0)
     let rip: u64 = ld64(base, VMCB_RIP)
     let nrip: u64 = ld64(base, VMCB_NRIP)
     if nrip > rip
@@ -1289,16 +1299,18 @@ fn arm_tlb(vi: i64, cpu: i32)
 
 # The event the next entry injects: one the last exit cut short goes in
 # again first (an interrupt exit can land mid-delivery), then a #UD for an
-# undefined hypercall, then a vector take_vector gives.
+# undefined hypercall, then a vector take_vector gives. Those two go in
+# whatever the guest's state. An external vector goes in only when the guest
+# can take an interrupt (vm/inject.ritz); otherwise, or when the event slot
+# is taken, it stays pending and the entry asks for the window exit
+# (SVM_EXIT_VINTR), whose next entry injects it. The guest's interrupt
+# shadow is its own: only stepping past an instruction ends it.
 fn arm_inject(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
-    let guest = GuestIrq {
-        interrupts_on: (ld64(base, VMCB_RFLAGS) & RFLAGS_IF) != 0,
-        shadowed: (ld32(base, VMCB_SHADOW) & SVM_SHADOW_ACTIVE) != 0,
-    }
-    st32(base, VMCB_SHADOW, 0)
+    let guest: GuestIrq = svm_irq(ld64(base, VMCB_RFLAGS), ld64(base, VMCB_SHADOW))
     st32(base, VMCB_CLEAN, 0)
     st64(base, VMCB_EVENT, 0)
+    var held: bool = vector_pending(vi)
     let cut_short: Option<u64> = redelivery(ld64(base, VMCB_EXITINTINFO))
     match cut_short
         Some(event) => st64(base, VMCB_EVENT, event)
@@ -1306,13 +1318,40 @@ fn arm_inject(vi: i64)
             if g_vcpu[vi].raise_ud
                 st32(base, VMCB_EVENT, ud_event())
                 g_vcpu[vi].raise_ud = false
-            else
-                let vector: u32 = take_vector(vi, guest)
-                if vector != 0
-                    st32(base, VMCB_EVENT, vector | SVM_EVENT_VALID)
+            else if held
+                held = not inject_external(vi, base, guest)
+    svm_window(base, held)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm >= 0
         st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+
+# Put `vi`'s pending external vector into the VMCB's event slot when the
+# guest (`guest`) can take it. True when it went in.
+fn inject_external(vi: i64, base: u64, guest: GuestIrq) -> bool
+    match EventKind.External.delivery(guest)
+        Delivery.Now => pass
+        Delivery.Window => return false
+    let vector: u32 = take_vector(vi, guest)
+    if vector != 0
+        st32(base, VMCB_EVENT, vector | SVM_EVENT_VALID)
+    true
+
+# Ask for the guest's interrupt window, or stop asking.
+fn svm_window(base: u64, want: bool)
+    let misc: u32 = ld32(base, VMCB_MISC1)
+    if want
+        st32(base, VMCB_VINTR, SVM_V_INTR_MASKING | SVM_V_IRQ_WINDOW)
+        st32(base, VMCB_MISC1, misc | SVM_INTERCEPT_VINTR)
+    else
+        st32(base, VMCB_VINTR, SVM_V_INTR_MASKING)
+        st32(base, VMCB_MISC1, misc & ~SVM_INTERCEPT_VINTR)
+
+# True when an external vector waits for `vi`: its owner's vcpu_inject, its
+# timer past its deadline, or a sibling's VmIpi.
+fn vector_pending(vi: i64) -> bool
+    if g_vcpu[vi].inject or atomic_load(@g_vcpu[vi].ipi_vector) != 0
+        return true
+    g_vcpu[vi].timer_armed and rdtsc() >= g_vcpu[vi].timer_deadline
 
 # The vector to inject at `vi`'s next entry, 0 for none: its owner's
 # vcpu_inject or its timer first, then a sibling's VmIpi. An armed timer
@@ -1406,6 +1445,10 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
             if runner_wanted(cpu_index())
                 return ExitStep.Leave(RunnerEvent.Preempt)
         return ExitStep.Host
+    if code == SVM_EXIT_VINTR
+        # The guest can take an interrupt: the next entry injects the
+        # vector that asked for this window (arm_inject).
+        return ExitStep.Host
     if code == SVM_EXIT_VMMCALL
         match guest_call(vi, ld8(base, VMCB_CPL))
             CallStep.Done(result) =>
@@ -1423,8 +1466,32 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
                 return ExitStep.Leave(RunnerEvent.Sleep)
         return ExitStep.Guest
     if code == SVM_EXIT_HLT
-        return halt_step(vi, (ld64(base, VMCB_RFLAGS) & RFLAGS_IF) != 0)
+        match halt_step(vi, svm_irq(ld64(base, VMCB_RFLAGS), 0).interrupts_on)
+            ExitStep.Guest =>
+                # The timer ended the halt: the guest goes on after the
+                # hlt, where its vector arrives once it can take it.
+                if not step_past_hlt(base)
+                    return ExitStep.End(end_vm(vi, vm, code))
+                return ExitStep.Guest
+            ExitStep.Host => return ExitStep.Host
+            ExitStep.Halted => return ExitStep.Halted
+            ExitStep.Leave(event) => return ExitStep.Leave(event)
+            ExitStep.End(errno) => return ExitStep.End(errno)
     ExitStep.End(end_vm(vi, vm, code))
+
+# Step the guest past the hlt it exited on (NRIP, else its one byte). The
+# hlt completed, so an sti shadow over it is over too.
+fn step_past_hlt(base: u64) -> bool
+    st64(base, VMCB_SHADOW, 0)
+    let rip: u64 = ld64(base, VMCB_RIP)
+    let nrip: u64 = ld64(base, VMCB_NRIP)
+    if nrip > rip
+        st64(base, VMCB_RIP, nrip)
+        return true
+    if rip == U64_MAX
+        return false
+    st64(base, VMCB_RIP, rip + 1)
+    true
 
 # A halt: the run is over unless the vCPU's timer is armed and the guest's
 # IF (`interrupts_on`) lets it in, when it is waited out here. A halt with
@@ -1527,16 +1594,8 @@ fn vmx_run_loop(vi: i64) -> i64
     # Only the guest's own exits count toward the cap (ExitStep.Guest).
     var exits: i64 = 0
     while exits < EXIT_CAP
-        let redelivered: bool = g_vcpu[vi].launched and vmx_redeliver()
-        if redelivered
-            pass
-        else if g_vcpu[vi].raise_ud
-            g_vcpu[vi].raise_ud = false
-            if not vmx_set_event(ud_event())
-                return vmx_end(vm, 0, false)
-        else
-            if not vmx_set_intr(take_vector(vi, vmx_guest_irq()))
-                return vmx_end(vm, 0, false)
+        if not vmx_arm_inject(vi)
+            return vmx_end(vm, 0, false)
         let simd: SimdArea = guest_simd(vi)
         simd.restore()
         let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0], g_vcpu[vi].launched)
@@ -1556,12 +1615,38 @@ fn vmx_run_loop(vi: i64) -> i64
             ExitStep.End(errno) => return errno
     vmx_end(vm, 0, false)
 
+# The event VMX vCPU `vi` enters with, as arm_inject does for SVM: one an
+# exit cut short again, then a #UD, both whatever the guest's state; an
+# external vector only when the guest can take it, else the
+# interrupt-window exit (VMX_EXIT_INTR_WINDOW) asked for. False when a
+# VMCS write fails.
+fn vmx_arm_inject(vi: i64) -> bool
+    var held: bool = vector_pending(vi)
+    if g_vcpu[vi].launched and vmx_redeliver()
+        return vmx_window(held)
+    if g_vcpu[vi].raise_ud
+        g_vcpu[vi].raise_ud = false
+        return vmx_set_event(ud_event()) and vmx_window(held)
+    var vector: u32 = 0
+    if held
+        let guest: GuestIrq = vmx_guest_irq()
+        match EventKind.External.delivery(guest)
+            Delivery.Now =>
+                vector = take_vector(vi, guest)
+                held = false
+            Delivery.Window => pass
+    vmx_set_entry(vector, held)
+
 # Handle the VMX exit `step` reports.
 fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
     let basic: u32 = step.reason & VMX_EXIT_BASIC
     if basic == VMX_EXIT_EXTINT
         # Not acknowledged on exit: it is still pending for the window.
         interrupt_window()
+        return ExitStep.Host
+    if basic == VMX_EXIT_INTR_WINDOW
+        # The guest can take an interrupt: the next entry injects the
+        # vector that asked for this window (vmx_arm_inject).
         return ExitStep.Host
     if basic == VMX_EXIT_VMCALL or basic == VMX_EXIT_EXCEPTION
         match vmx_trap(vm, basic, step.length)

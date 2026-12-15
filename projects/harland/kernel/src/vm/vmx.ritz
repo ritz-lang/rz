@@ -16,12 +16,13 @@ import vm.map { VM_PAGE }
 import vm.vmx_msr { vmx_msr_pages, vmx_msr_bitmap, vmx_host_msrs, vmx_host_msrs_now, vmx_guest_msrs }
 import vm.vmx_ctl {
     vmx_feature, vmx_adjust, vmx_basic_revision, vmx_guest_cr0,
-    vmx_guest_cr4, vmx_entry_intr, vmx_intr_past, vmx_tss_base, vmx_cr0_mask, vmx_cr4_mask,
+    vmx_guest_cr4, vmx_intr_past, vmx_tss_base, vmx_cr0_mask, vmx_cr4_mask, VmcsWrite,
+    vmx_entry_writes, VMX_PROC_INTR_WINDOW,
     vmx_ctl_msr, vmx_exit_vector, VMX_SWITCHED_MSRS, VMX_EXC_UD, VMX_F_MSR_BITMAP,
     VMX_F_EXIT_MSR_STORE, VMX_F_EXIT_MSR_STORE_N, VMX_F_EXIT_MSR_LOAD,
     VMX_F_EXIT_MSR_LOAD_N, VMX_F_ENTRY_MSR_LOAD, VMX_F_ENTRY_MSR_LOAD_N,
     VMX_F_EXIT_INTR_INFO,
-    VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_RFLAGS_IF, VMX_CPUID_ECX,
+    VMX_FEATURE_ARM, VMX_CR4_VMXE, VMX_RFLAGS_1, VMX_CPUID_ECX,
     VMX_MSR_FEATURE, VMX_MSR_BASIC, VMX_MSR_PIN, VMX_MSR_PROC, VMX_MSR_EXIT,
     VMX_MSR_ENTRY, VMX_MSR_PROC2, VMX_MSR_CR0_FIXED0, VMX_MSR_CR0_FIXED1,
     VMX_MSR_CR4_FIXED0, VMX_MSR_CR4_FIXED1, VMX_MSR_EFER, VMX_MSR_FS_BASE,
@@ -48,9 +49,10 @@ import vm.vmx_ctl {
     VMX_F_HOST_CR3, VMX_F_HOST_CR4, VMX_F_HOST_FS_BASE, VMX_F_HOST_GS_BASE,
     VMX_F_HOST_TR_BASE, VMX_F_HOST_GDTR, VMX_F_HOST_IDTR, VMX_F_HOST_EFER,
     VMX_F_HOST_SYS_CS, VMX_F_HOST_SYS_ESP, VMX_F_HOST_SYS_EIP,
-    VMX_INTR_SHADOW, VMX_F_ENTRY_ERROR, VMX_F_ENTRY_LEN, VMX_F_IDT_INFO, VMX_F_IDT_ERROR,
+    VMX_F_ENTRY_ERROR, VMX_F_ENTRY_LEN, VMX_F_IDT_INFO, VMX_F_IDT_ERROR,
 }
 import vm.vtimer { GuestIrq, redelivery }
+import vm.inject { vmx_irq }
 
 const U64_MAX: u64 = 18446744073709551615
 const OP_VMXON: u64 = 0
@@ -550,19 +552,23 @@ pub fn vmx_launch(regs: *u64, resume: bool) -> VmxStep
 pub fn vmx_set_rip(rip: u64) -> bool
     wr(VMX_F_GUEST_RIP, rip)
 
-# A zero info clears the field. Any other value is a vector, and the valid
-# bit is added here. Leaving the valid bit set on a clear would re-inject
-# vector 0 on the next entry.
-pub fn vmx_set_intr(info: u32) -> bool
-    if info == 0
-        return wr(VMX_F_ENTRY_INTR, 0)
-    # VM entry fails its guest-state checks (exit 33) when an external
-    # interrupt goes in with RFLAGS.IF clear. The gate clears IF again before
-    # the handler's first instruction, so the guest never runs with IF set.
-    let flags: u64 = vmread(VMX_F_GUEST_RFLAGS as u64)
-    if not wr(VMX_F_GUEST_RFLAGS, flags | VMX_RFLAGS_IF)
-        return false
-    wr(VMX_F_ENTRY_INTR, vmx_entry_intr(info) as u64)
+# The next entry's external vector, `vector` (0 for none), and whether it
+# asks for the interrupt-window exit: vmx_entry_writes's fields. Only a
+# vector the guest can take now is given (vm/inject.ritz); the guest's RFLAGS
+# are left alone, since IF is its own to set.
+pub fn vmx_set_entry(vector: u32, window: bool) -> bool
+    let writes: [2]VmcsWrite = vmx_entry_writes(vector, window, vmread(VMX_F_PROC as u64))
+    for w in writes
+        if not wr(w.field, w.value)
+            return false
+    true
+
+# Ask for the interrupt-window exit, or stop asking, leaving the
+# entry-interruption field as it is.
+pub fn vmx_window(want: bool) -> bool
+    let proc: u64 = vmread(VMX_F_PROC as u64)
+    let bit: u64 = VMX_PROC_INTR_WINDOW as u64
+    wr(VMX_F_PROC, if want then proc | bit else proc & ~bit)
 
 # Inject `event`, already in the VM-entry interruption layout with its
 # type and valid bit, on the next entry.
@@ -614,10 +620,7 @@ pub fn vmx_guest_ss_ar() -> u64
 
 # Whether the current VMCS's guest can take an interrupt at its next entry.
 pub fn vmx_guest_irq() -> GuestIrq
-    GuestIrq {
-        interrupts_on: (vmread(VMX_F_GUEST_RFLAGS as u64) & VMX_RFLAGS_IF) != 0,
-        shadowed: (vmread(VMX_F_GUEST_INTR as u64) & VMX_INTR_SHADOW) != 0,
-    }
+    vmx_irq(vmread(VMX_F_GUEST_RFLAGS as u64), vmread(VMX_F_GUEST_INTR as u64))
 
 # Probe only: the next entry runs at CPL 3, with every selector's RPL and
 # access-rights DPL 3 (the guest CPL is SS's DPL).
@@ -649,4 +652,6 @@ pub fn vmx_skip(len: u32) -> bool
     # entry's guest-state checks (exit 33): `sti; hlt` leaves blocking by
     # STI set at the hlt's exit.
     let intr: u64 = vmread(VMX_F_GUEST_INTR as u64)
-    wr(VMX_F_GUEST_RIP, rip + add) and wr(VMX_F_GUEST_INTR, vmx_intr_past(intr))
+    if not wr(VMX_F_GUEST_INTR, vmx_intr_past(intr))
+        return false
+    wr(VMX_F_GUEST_RIP, rip + add)
