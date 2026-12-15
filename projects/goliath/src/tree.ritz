@@ -51,17 +51,29 @@ pub enum StoreError
     Io                      # the device refused the read, write or flush
     OutOfRange              # the address lies outside the device
 
-# Where nodes live: a device, or a test's fake of one. Each read or write
-# moves one whole node, NODE_SIZE bytes, at a node-aligned block address.
-# `cached_node` and `keep_node` are a node cache's: a store without one
-# answers None and drops what it is given.
+# Why one copy of a node could not be believed.
+pub enum NodeFault
+    Unreadable(StoreError)
+    Damaged(BlockFault)         # the block is not the node its parent names
+
+# Where nodes live: a device, a mirror of devices, or a test's fake of one.
+# Each read or write moves one whole node, NODE_SIZE bytes, at a
+# node-aligned block address. A store holds `node_copies` copies of each
+# node, read one at a time and written all at once. `cached_node` and
+# `keep_node` are a node cache's: a store without one answers None and
+# drops what it is given.
 pub trait NodeStore
-    fn read_node(self: @&Self, at: Laddr, into: [u8]) -> Result<(), StoreError>
+    fn node_copies(self: @&Self) -> i64
+    # Read copy `copy`, below node_copies(), of the node at `at`.
+    fn read_node(self: @&Self, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
     fn write_node(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
     # A copy of the kept node that `want` names at `at`, or None.
     fn cached_node(self: @&Self, at: Laddr, want: @Ref) -> Option<VerifiedNode>
     # Keep `node`, which the tree just verified, for a later `cached_node`.
     fn keep_node(self: @&Self, node: VerifiedNode)
+    # Copy `copy` of the node at `at` was not believed, for `why`. `good`
+    # is the node's bytes from a copy that verified, or None when none did.
+    fn node_copy_failed(self: @&Self, copy: i64, at: Laddr, why: NodeFault, good: Option<[u8]>)
 
 # Why a tree operation did not complete.
 pub enum TreeError
@@ -427,8 +439,42 @@ fn child_at<S: NodeStore>(
             t.nodes[parent.index].branches[i].child = Child.Mem(id)
             Ok(id)
 
+# Copy `copy` of the node `edge` points at, checked by node_verify.
+fn read_verified<S: NodeStore>(
+    store: @&S,
+    copy: i64,
+    edge: @Edge,
+    kind: TreeKind,
+) -> Result<VerifiedNode, NodeFault>
+    let at: Laddr = edge.hint.at
+    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    match store.read_node(copy, at, buf[0..NODE_SIZE])
+        Ok(_) => pass
+        Err(e) => return Err(NodeFault.Unreadable(e))
+    match node_verify(buf, @edge.want, at, kind)
+        Ok(node) => Ok(node)
+        Err(fault) => Err(NodeFault.Damaged(fault))
+
+struct FailedCopy
+    copy: i64
+    why: NodeFault
+
+# Why no copy of the node at `at` was believed: Damaged when some copy
+# read but did not verify, else the first copy's read error.
+fn lost_node(at: Laddr, failed: @Vec<FailedCopy>) -> TreeError
+    var out: TreeError = TreeError.Store(StoreError.Io)
+    for i in 0..failed.len()
+        match failed[i].why
+            NodeFault.Damaged(fault) => return TreeError.Damaged(at, fault)
+            NodeFault.Unreadable(e) =>
+                if i == 0
+                    out = TreeError.Store(e)
+    out
+
 # The node `edge` points at, verified against the Ref the parent holds:
-# the store's kept copy, or else a read checked by node_verify.
+# the store's kept copy, or else the first of its copies that node_verify
+# believes. Every copy tried before it, or every copy when none verifies,
+# is reported to the store with the good bytes when there are some.
 fn fetch_node<S: NodeStore>(store: @&S, edge: @Edge, kind: TreeKind) -> Result<Fetched, TreeError>
     let at: Laddr = edge.hint.at
     match store.cached_node(at, @edge.want)
@@ -436,13 +482,18 @@ fn fetch_node<S: NodeStore>(store: @&S, edge: @Edge, kind: TreeKind) -> Result<F
             return Ok(Fetched { node: node, fresh: false })
         None =>
             pass
-    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
-    match store.read_node(at, buf[0..NODE_SIZE])
-        Ok(_) => pass
-        Err(e) => return Err(TreeError.Store(e))
-    match node_verify(buf, @edge.want, at, kind)
-        Ok(node) => Ok(Fetched { node: node, fresh: true })
-        Err(fault) => Err(TreeError.Damaged(at, fault))
+    var failed: Vec<FailedCopy> = vec_new<FailedCopy>()
+    for c in 0..store.node_copies()
+        match read_verified(store, c, edge, kind)
+            Ok(node) =>
+                for i in 0..failed.len()
+                    store.node_copy_failed(failed[i].copy, at, failed[i].why, Some(node.bytes()))
+                return Ok(Fetched { node: node, fresh: true })
+            Err(why) =>
+                failed.push(FailedCopy { copy: c, why: why })
+    for i in 0..failed.len()
+        store.node_copy_failed(failed[i].copy, at, failed[i].why, None)
+    Err(lost_node(at, @failed))
 
 struct Fetched
     node: VerifiedNode

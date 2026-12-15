@@ -621,15 +621,18 @@ work until the volume is opened again.
 **A pool opened** (`src/pool_mount.ritz`). `pool_open` imports the rings
 of one device or a Mirror(2), takes the newest state, loads its chunk
 table and bitmaps, and opens its tree as a Groups over two halves: the
-device set (nodes and records read from the first device that answers,
-written to every device; a commit flushes them all and writes the
-uberblock through `ring_commit`), and the space map (sealing a group
+device set (nodes and records written to every device and read from
+each device in turn until a copy verifies against the Ref that names it;
+each copy that did not is a finding, `PoolDevices.read_findings`, and is
+rewritten in place from the verified bytes before the next flush, at an
+address a committed state still holds; a commit flushes them all and
+writes the uberblock through `ring_commit`), and the space map (sealing a group
 writes each changed bitmap page to its other slot and the table to a new
 block the uberblock's bootstrap entry names; the old table is freed like
 any block the group stopped reaching). It walks the newest state and the
 held states before it, restores the frees still pending from the blocks
 each stopped reaching, and refuses a state whose tree does not verify
-(`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
+on any one device (`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
 log blocks those states reach that the newest space map does not yet
 record ("The intent log" below). A state only some labels hold, the trace
 of a commit cut part way through step 5, is first written to every label

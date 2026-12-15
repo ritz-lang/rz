@@ -5,10 +5,11 @@
 # `pool_open` imports the rings, takes the newest state and opens its tree
 # as a Groups over two halves of the pool:
 #
-#   PoolDevices  the device set: nodes and records read from the first
-#                device that answers and written to every device; a group
-#                commits by flushing them all and writing its uberblock to
-#                every label of every device (ring_commit).
+#   PoolDevices  the device set: nodes and records read from each device
+#                in turn until a copy verifies, a copy that does not
+#                rewritten before the next flush, and written to every
+#                device; a group commits by flushing them all and writing
+#                its uberblock to every label of every device (ring_commit).
 #   PoolSpace    the chunk bitmaps and the chunk table. Sealing a group
 #                writes each changed bitmap page to its other slot and the
 #                table to a newly allocated block the uberblock names; the
@@ -24,7 +25,7 @@
 # its uberblock landed is finished: the state is written to every label
 # again.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
@@ -40,12 +41,12 @@ import goliath.uberblock_ring {
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
 import goliath.chunk { ChunkItem }
 import goliath.chunk_table { ChunkTable, chunk_table_open }
-import goliath.tree { NodeStore, StoreError }
+import goliath.tree { NodeStore, NodeFault, StoreError }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
-    Groups, Committed, Space, SpaceSeal, SpaceBlock, FreeRun, RootSink, RecordStore, TxgError,
-    groups_open
+    Groups, Committed, Space, SpaceSeal, SpaceBlock, FreeRun, RootSink, RecordStore, RecordFault,
+    TxgError, groups_open
 }
 import ritzlib.string { String, string_with_cap }
 import goliath.pool { PoolError, FIRST_DEVICE, POOL_TREE, pool_devices, pool_io, block_byte }
@@ -89,11 +90,43 @@ fn store_io(r: Result<(), DeviceError>) -> Result<(), StoreError>
                 DeviceError.OutOfRange => Err(StoreError.OutOfRange)
                 _ => Err(StoreError.Io)
 
-# The devices of an open pool and the ring its next commit continues.
+# A copy that did not verify, and the bytes a copy that did holds, to
+# write over it before the next flush. The block is one a committed state
+# reaches, so no allocation can reuse it before then.
+struct Repair
+    copy: i64
+    at: Laddr
+    bytes: Vec<u8>
+
+struct CopyAt
+    copy: i64
+    at: Laddr
+
+# The device a finding names and the block it names there, when it names
+# a node or a record.
+fn finding_copy(f: @Finding) -> Option<CopyAt>
+    match *f
+        Finding.Unreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.Node(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.RecordUnreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.Record(d, at) => Some(CopyAt { copy: d, at: at })
+        _ => None
+
+fn device_fault(why: StoreError) -> DeviceError
+    match why
+        StoreError.OutOfRange => DeviceError.OutOfRange
+        StoreError.Io => DeviceError.Failed
+
+# The devices of an open pool and the ring its next commit continues. A
+# node or record is read from each device in turn until a copy verifies;
+# each copy that did not is a finding, and is rewritten from the good
+# bytes before the next flush, at the same address on the same device.
 pub struct PoolDevices<D>
     devs: Vec<D>
     ring: Ring
     next: Uberblock             # the newest state: what the next commit's uberblock keeps
+    findings: Vec<Finding>      # each copy a read did not believe, once
+    repairs: Vec<Repair>        # written ahead of the next flush
 
 impl<D: LabelDevice> PoolDevices<D>
     pub fn count(self: @PoolDevices<D>) -> i64
@@ -107,6 +140,11 @@ impl<D: LabelDevice> PoolDevices<D>
     pub fn all(self: @PoolDevices<D>) -> [D]
         span_from_vec<D>(@self.devs)
 
+    # Each copy of a node or record a read did not believe since the pool
+    # opened, once, in the order found; the device is the copy.
+    pub fn read_findings(self: @PoolDevices<D>) -> [Finding]
+        span_from_vec<Finding>(@self.findings)
+
     # Give the devices back.
     pub fn close(self: PoolDevices<D>) -> Vec<D>
         self.devs
@@ -115,30 +153,75 @@ impl<D: LabelDevice> PoolDevices<D>
     pub fn pool_id(self: @PoolDevices<D>) -> [16]u8
         self.next.pool_id
 
-    # Read `into` at block `at` from the first device that answers.
-    fn read_first(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
-        let byte: i64 = match block_byte(at.block, into.len / BLOCK_SIZE, self.devs[0].byte_count())
+    # Read `into` at block `at` from device `copy` alone.
+    fn read_one(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        if copy < 0 or copy >= self.devs.len()
+            return Err(StoreError.OutOfRange)
+        let blocks: i64 = into.len / BLOCK_SIZE
+        let byte: i64 = match block_byte(at.block, blocks, self.devs[copy].byte_count())
             Some(b) => b
             None => return Err(StoreError.OutOfRange)
-        var failure: StoreError = StoreError.Io
-        for i in 0..self.devs.len()
-            match store_io(self.devs[i].read_at(byte, into))
-                Ok(_) => return Ok(())
-                Err(why) => failure = why
-        Err(failure)
+        store_io(self.devs[copy].read_at(byte, into))
 
     # Write `from` at block `at` to every device.
     fn write_every(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         let byte: i64 = match block_byte(at.block, from.len / BLOCK_SIZE, self.devs[0].byte_count())
             Some(b) => b
             None => return Err(StoreError.OutOfRange)
-        for i in 0..self.devs.len()
-            store_io(self.devs[i].write_at(byte, from))?
+        for d in 0..self.devs.len()
+            store_io(self.devs[d].write_at(byte, from))?
+        Ok(())
+
+    # True when a finding names copy `copy` of the block at `at`.
+    fn has_finding(self: @PoolDevices<D>, copy: i64, at: Laddr) -> bool
+        for i in 0..self.findings.len()
+            match finding_copy(@self.findings[i])
+                Some(seen) =>
+                    if seen.copy == copy and seen.at.block == at.block
+                        return true
+                None => pass
+        false
+
+    # Note `finding`, about copy `copy` at `at`, unless that copy there was
+    # noted before, and queue its rewrite from `good` when there is a copy
+    # that verified.
+    fn copy_failed(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        finding: Finding,
+        good: Option<[u8]>,
+    )
+        if not self.has_finding(copy, at)
+            self.findings.push(finding)
+        let bytes: [u8] = match good
+            Some(b) => b
+            None => return
+        for i in 0..self.repairs.len()
+            if self.repairs[i].copy == copy and self.repairs[i].at.block == at.block
+                return
+        var owned: Vec<u8> = vec_with_cap<u8>(bytes.len)
+        owned.push_span(bytes)
+        self.repairs.push(Repair { copy: copy, at: at, bytes: owned })
+
+    # Write every queued repair to its device, in place.
+    fn write_repairs(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        for i in 0..self.repairs.len()
+            let r: @Repair = @self.repairs[i]
+            let blocks: i64 = r.bytes.len() / BLOCK_SIZE
+            let byte: i64 = match block_byte(r.at.block, blocks, self.devs[r.copy].byte_count())
+                Some(b) => b
+                None => return Err(StoreError.OutOfRange)
+            store_io(self.devs[r.copy].write_at(byte, r.bytes[0..r.bytes.len()]))?
+        self.repairs.clear()
         Ok(())
 
 impl<D: LabelDevice> NodeStore for PoolDevices<D>
-    fn read_node(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
-        self.read_first(at, into)
+    fn node_copies(self: @&PoolDevices<D>) -> i64
+        self.devs.len()
+
+    fn read_node(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        self.read_one(copy, at, into)
 
     fn write_node(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         self.write_every(at, from)
@@ -150,29 +233,56 @@ impl<D: LabelDevice> NodeStore for PoolDevices<D>
     fn keep_node(self: @&PoolDevices<D>, node: VerifiedNode)
         pass
 
+    fn node_copy_failed(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        why: NodeFault,
+        good: Option<[u8]>,
+    )
+        let finding: Finding = match why
+            NodeFault.Unreadable(e) => Finding.Unreadable(copy, at, e)
+            NodeFault.Damaged(fault) => Finding.Node(copy, at, fault)
+        self.copy_failed(copy, at, finding, good)
+
 impl<D: LabelDevice> CopySource for PoolDevices<D>
     fn copy_count(self: @&PoolDevices<D>) -> i64
         self.devs.len()
 
-    # Read `into` at block `at` from device `copy` alone.
     fn read_copy(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
-        if copy < 0 or copy >= self.devs.len()
-            return Err(StoreError.OutOfRange)
-        let count: i64 = into.len / BLOCK_SIZE
-        let byte: i64 = match block_byte(at.block, count, self.devs[copy].byte_count())
-            Some(b) => b
-            None => return Err(StoreError.OutOfRange)
-        store_io(self.devs[copy].read_at(byte, into))
+        self.read_one(copy, at, into)
 
 impl<D: LabelDevice> RecordStore for PoolDevices<D>
-    fn read_blocks(self: @&PoolDevices<D>, at: Laddr, into: [u8]) -> Result<(), StoreError>
-        self.read_first(at, into)
+    fn record_copies(self: @&PoolDevices<D>) -> i64
+        self.devs.len()
+
+    fn read_blocks(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        into: [u8],
+    ) -> Result<(), StoreError>
+        self.read_one(copy, at, into)
 
     fn write_blocks(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         self.write_every(at, from)
 
+    fn record_copy_failed(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        why: RecordFault,
+        good: Option<[u8]>,
+    )
+        let finding: Finding = match why
+            RecordFault.Unreadable(e) => Finding.RecordUnreadable(copy, at, device_fault(e))
+            RecordFault.Mismatch => Finding.Record(copy, at)
+        self.copy_failed(copy, at, finding, good)
+
 impl<D: LabelDevice> RootSink for PoolDevices<D>
+    # The queued repairs, then a flush of every device.
     fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        self.write_repairs()?
         for i in 0..self.devs.len()
             store_io(self.devs[i].flush())?
         Ok(())
@@ -365,15 +475,22 @@ fn load_space<D: LabelDevice>(
         fault: None,
     })
 
-# The runs `uber` holds, its tree read from the first device; Damaged at
-# the first fault.
+# The runs `uber` holds, its tree read from the first device on which
+# all of it verifies; Damaged with the first device's first fault when it
+# verifies on none.
 fn runs_of<D: LabelDevice + NodeStore>(devs: [D], uber: @Uberblock) -> Result<Held, MountError>
-    var findings: Vec<Finding> = vec_new<Finding>()
-    var held: Held = Held.new()
-    state_runs<D>(devs, 0, uber, @&findings, @&held)
-    if findings.len() > 0
-        return Err(MountError.Damaged(findings[0]))
-    Ok(held)
+    var first: Option<Finding> = None
+    for d in 0..devs.len
+        var findings: Vec<Finding> = vec_new<Finding>()
+        var held: Held = Held.new()
+        state_runs<D>(devs, d, uber, @&findings, @&held)
+        if findings.len() == 0
+            return Ok(held)
+        if first.is_none()
+            first = Some(findings[0])
+    match first
+        Some(fault) => Err(MountError.Damaged(fault))
+        None => unreachable("pool_devices refuses an empty set")
 
 # Open the pool on `devs` at its newest state, for reading and writing.
 # Its next group is the one after that state. A state whose copies only
@@ -402,7 +519,13 @@ pub fn pool_open<D: LabelDevice + NodeStore>(
             match space.hold(Laddr { block: run.start as u64 }, run.count as u64)
                 Ok(_) => pass
                 Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
-    let pool: PoolDevices<D> = PoolDevices { devs: devs, ring: scan.ring(), next: uber }
+    let pool: PoolDevices<D> = PoolDevices {
+        devs: devs,
+        ring: scan.ring(),
+        next: uber,
+        findings: vec_new<Finding>(),
+        repairs: vec_new<Repair>(),
+    }
     let last: Committed = Committed { txg: uber.txg, root: uber.root }
     let opening = groups_open(pool, space, POOL_TREE, HashId.Blake3, last)
     var g: Groups<PoolDevices<D>, PoolSpace> = match opening

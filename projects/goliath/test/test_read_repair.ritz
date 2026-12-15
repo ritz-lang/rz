@@ -1,0 +1,217 @@
+# Verified reads on a Mirror(2) pool: a node or record whose copy on one
+# side does not verify is read from the other side, named once as a
+# finding, and rewritten in place before the next group's first flush; one
+# that verifies on no side is Damaged and returns no bytes.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import goliath.format { BLOCK_SIZE, NODE_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.pool { node_verified }
+import goliath.pool_check { Finding }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.txg { Groups, TxgError }
+import goliath.tree { TreeError }
+import goliath.tree_block { BlockFault }
+import goliath.tree_body { BranchEntry, decode_branch_body }
+import goliath.file_data { file_create, file_write, file_read }
+import goliath.file_records { FileError, extent_of }
+import test.support.sim_labels { SimLabels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
+
+# A byte inside a node's hashed body, and one inside a record's data.
+const NODE_DAMAGE: i64 = 40
+const RECORD_DAMAGE: i64 = 7
+
+# A file this long takes enough Extent items to split the tree's root.
+const SPLITTING_FILE: i64 = 1048576
+
+[[test_helper]]
+fn file_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+[[test_helper]]
+fn root_of(g: @Groups<PoolDevices<SimLabels>, PoolSpace>) -> Edge
+    match g.last_committed()
+        Some(c) => c.root
+        None =>
+            assert false, "a committed state"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn record_at(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, index: u64) -> Laddr
+    match extent_of(g, ino, index)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "the record exists"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "extent"
+            Laddr { block: 0 }
+
+# The first child the root names, read from device 0; the root is a branch.
+[[test_helper]]
+fn first_child(devs: [SimLabels], root: @Edge) -> Laddr
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    match node_verified<SimLabels>(@&devs[0], root, block[0..NODE_SIZE])
+        Ok(view) =>
+            assert view.header.level > 0, "the root is a branch"
+            match decode_branch_body(view.body, view.places, view.header.count as i64)
+                Ok(children) =>
+                    let child: BranchEntry = children[0]
+                    child.hint.at
+                Err(_) =>
+                    assert false, "the root's items decode"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "the root verifies"
+            Laddr { block: 0 }
+
+fn damage(dev: @&SimLabels, block: Laddr, offset: i64)
+    dev.sim.damage_byte(block.block as i64 * BLOCK_SIZE + offset, 0x01)
+
+fn findings_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> [Finding]
+    g.device().read_findings()
+
+[[test]]
+fn test_read_repair_node_damaged_on_side_a_reads_from_side_b_and_heals() -> i32
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, 100, 1)
+    commit(@&g)
+    let root: Laddr = root_of(@g).hint.at
+    var devs: Vec<SimLabels> = g.close().close()
+    damage(@&devs[0], root, NODE_DAMAGE)
+    var again = opened(devs)
+    let want: Vec<u8> = bytes_of(100, 1)
+    let got: Vec<u8> = contents(@&again, 2)
+    same(@got, @want)
+    let found: [Finding] = findings_of(@&again)
+    assert found.len == 1, "one finding"
+    match found[0]
+        Finding.Node(d, where, fault) =>
+            assert d == 0, "side A"
+            assert where.block == root.block, "the root"
+            match fault
+                BlockFault.Hash => pass
+                _ =>
+                    assert false, "a hash mismatch"
+        _ =>
+            assert false, "a node finding"
+    file_of(@&again, 3, 100, 2)
+    commit(@&again)
+    checks_clean(again.device().all())
+    0
+
+[[test]]
+fn test_read_repair_record_damaged_on_side_a_reads_from_side_b_once_and_heals() -> i32
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    let record: Laddr = record_at(@&g, 2, 0)
+    var devs: Vec<SimLabels> = g.close().close()
+    damage(@&devs[0], record, RECORD_DAMAGE)
+    var again = opened(devs)
+    let want: Vec<u8> = bytes_of(5000, 1)
+    let first: Vec<u8> = contents(@&again, 2)
+    same(@first, @want)
+    let second: Vec<u8> = contents(@&again, 2)
+    same(@second, @want)
+    let found: [Finding] = findings_of(@&again)
+    assert found.len == 1, "reported once across two reads"
+    match found[0]
+        Finding.Record(d, where) =>
+            assert d == 0, "side A"
+            assert where.block == record.block, "the record"
+        _ =>
+            assert false, "a record finding"
+    file_of(@&again, 3, 100, 2)
+    commit(@&again)
+    checks_clean(again.device().all())
+    0
+
+[[test]]
+fn test_read_repair_record_damaged_on_both_sides_is_corrupt_and_names_both() -> i32
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    let record: Laddr = record_at(@&g, 2, 0)
+    for d in 0..2
+        damage(g.device().device(d), record, RECORD_DAMAGE)
+    var out: Vec<u8> = vec_zeroed<u8>(5000)
+    match file_read(@&g, 2, 0, out[0..5000])
+        Ok(_) =>
+            assert false, "no bytes from a record no side holds"
+        Err(why) =>
+            match why
+                FileError.Corrupt(index) =>
+                    assert index == 0, "record 0"
+                _ =>
+                    assert false, "Corrupt"
+    let found: [Finding] = findings_of(@&g)
+    assert found.len == 2, "one finding a side"
+    for d in 0..2
+        match found[d]
+            Finding.Record(side, where) =>
+                assert side == d, "each side"
+                assert where.block == record.block, "the record"
+            _ =>
+                assert false, "a record finding"
+    0
+
+[[test]]
+fn test_read_repair_node_damaged_on_both_sides_is_damaged_and_names_both() -> i32
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, SPLITTING_FILE, 1)
+    commit(@&g)
+    let root: Edge = root_of(@g)
+    var devs: Vec<SimLabels> = g.close().close()
+    let leaf: Laddr = first_child(span_from_vec<SimLabels>(@devs), @root)
+    var again = opened(devs)
+    for d in 0..2
+        damage(again.device().device(d), leaf, NODE_DAMAGE)
+    var out: Vec<u8> = vec_zeroed<u8>(100)
+    match file_read(@&again, 2, 0, out[0..100])
+        Ok(_) =>
+            assert false, "no bytes under a node no side holds"
+        Err(why) =>
+            match why
+                FileError.Txg(e) =>
+                    match e
+                        TxgError.Tree(t) =>
+                            match t
+                                TreeError.Damaged(where, _) =>
+                                    assert where.block == leaf.block, "the leaf"
+                                _ =>
+                                    assert false, "Damaged"
+                        _ =>
+                            assert false, "a tree error"
+                _ =>
+                    assert false, "a group error"
+    let found: [Finding] = findings_of(@&again)
+    assert found.len == 2, "one finding a side"
+    for d in 0..2
+        match found[d]
+            Finding.Node(side, where, _) =>
+                assert side == d, "each side"
+                assert where.block == leaf.block, "the leaf"
+            _ =>
+                assert false, "a node finding"
+    0

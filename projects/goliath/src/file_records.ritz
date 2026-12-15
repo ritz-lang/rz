@@ -22,7 +22,7 @@ import goliath.record {
     extent_key_decode, record_check, record_decode, record_blocks, record_matches
 }
 import goliath.tree { NodeStore, StoreError, Item }
-import goliath.txg { Groups, Space, RootSink, RecordStore, TxgError }
+import goliath.txg { Groups, Space, RootSink, RecordStore, RecordFault, TxgError }
 
 # The largest file size: every offset and record bound below it, and one
 # record past it, fits an i64.
@@ -81,9 +81,46 @@ fn edge_blocks(e: @Edge) -> u64
 fn edge_bytes(e: @Edge) -> u64
     edge_blocks(e) * BLOCK_SIZE as u64
 
+struct FailedRecord
+    copy: i64
+    why: RecordFault
+
+# Why copy `copy` of the record `want` names, read into `blocks`, is not
+# believed; None when its `stored` bytes, a view into `blocks`, hash to
+# `want`.
+fn record_copy_fault<D: RecordStore>(
+    dev: @&D,
+    copy: i64,
+    at: Laddr,
+    want: @Ref,
+    blocks: [u8],
+    stored: [u8],
+) -> Result<Option<RecordFault>, FileError>
+    match dev.read_blocks(copy, at, blocks)
+        Ok(_) => pass
+        Err(e) => return Ok(Some(RecordFault.Unreadable(e)))
+    match record_matches(stored, want)
+        Ok(same) => Ok(if same then None else Some(RecordFault.Mismatch))
+        Err(e) => Err(FileError.Format(e))
+
+# Why no copy of record `index` was believed: Corrupt when some copy read
+# but did not verify, else the first copy's read error.
+fn lost_record(index: u64, failed: @Vec<FailedRecord>) -> FileError
+    var out: FileError = FileError.Store(StoreError.Io)
+    for i in 0..failed.len()
+        match failed[i].why
+            RecordFault.Mismatch => return FileError.Corrupt(index)
+            RecordFault.Unreadable(e) =>
+                if i == 0
+                    out = FileError.Store(e)
+    out
+
 # Read record `index`, which `edge` names in a file of `r`-byte records, into
 # the front of `into`. Its Ref is checked against `r` before anything is
-# read, and its bytes against the Ref's hash before any is used.
+# read, and its bytes against the Ref's hash before any is used: the first
+# copy whose bytes do is the one used. Every copy tried before it, or every
+# copy when none does, is reported to the device with the good blocks when
+# there are some.
 pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     edge: @Edge,
@@ -99,20 +136,25 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
         Lz4 => return Err(FileError.Format(FormatError.BadCodec(Codec.Lz4 as u8)))
     var buf: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
     let blocks: [u8] = buf[0..buf.len()]
-    match g.device().read_blocks(edge.hint.at, blocks)
-        Ok(_) => pass
-        Err(e) => return Err(FileError.Store(e))
     let stored: [u8] = match record_decode(blocks[0..meta.stored_len], @edge.want, r)
         Ok(s) => s
         Err(e) => return Err(FileError.Format(e))
-    match record_matches(stored, @edge.want)
-        Ok(same) =>
-            if not same
-                return Err(FileError.Corrupt(index))
-        Err(e) => return Err(FileError.Format(e))
-    for i in 0..meta.logical_len
-        into[i] = stored[i]
-    Ok(())
+    let at: Laddr = edge.hint.at
+    let dev: @&D = g.device()
+    var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
+    for c in 0..dev.record_copies()
+        match record_copy_fault(dev, c, at, @edge.want, blocks, stored)?
+            Some(why) =>
+                failed.push(FailedRecord { copy: c, why: why })
+            None =>
+                for i in 0..failed.len()
+                    dev.record_copy_failed(failed[i].copy, at, failed[i].why, Some(blocks))
+                for i in 0..meta.logical_len
+                    into[i] = stored[i]
+                return Ok(())
+    for i in 0..failed.len()
+        dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
+    Err(lost_record(index, @failed))
 
 # Write one record's `data` to newly allocated blocks: the Edge of its bytes
 # with the trailing zeros cut, or None when it is all zeros.
