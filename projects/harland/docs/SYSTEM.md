@@ -379,7 +379,7 @@ IRQ and DMA capabilities. The driver is a library linked into it
 ICMP, UDP, TCP). Applications reach it through
 [`../libnet`](../libnet) (`NetAttach`, shared rings). DNS is its own service,
 `resolvd` ([`DNS.md`](DNS.md)). Design: [`RING2_NET.md`](RING2_NET.md),
-[`TCP.md`](TCP.md), [`E1000E.md`](E1000E.md).
+[`TCP.md`](TCP.md), [`E1000E.md`](E1000E.md), [`ENA.md`](ENA.md).
 
 **Without DMA translation** (a legacy BIOS boot, or ENA), the kernel keeps its
 own small stack instead: eth, ARP, IP, ICMP, UDP and DHCP, with no TCP

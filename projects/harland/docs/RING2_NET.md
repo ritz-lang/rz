@@ -1169,7 +1169,7 @@ keep) shows the same: no direction outside the spread.
 
 ## Open questions
 
-One netd for every NIC, linking each NIC's library, or one netd per device. D9 puts the driver inside netd but does not choose. `E1000E.md` "One netd, chosen at boot" (#4893) took the smallest answer for now: one `/bin/netd` links both `Nic` implementations, the kernel hands it one NIC a boot, and `DriverBoot.nic` picks the loop's instance. Whether a boot with two NICs gets two netds is still open. ENA is not a `Nic` implementation yet.
+One netd for every NIC, linking each NIC's library, or one netd per device. D9 puts the driver inside netd but does not choose. `E1000E.md` "One netd, chosen at boot" (#4893) took the smallest answer for now: one `/bin/netd` links both `Nic` implementations, the kernel hands it one NIC a boot, and `DriverBoot.nic` picks the loop's instance. Whether a boot with two NICs gets two netds is still open. ENA is a `Queue` implementation too (`ENA.md`), not yet linked into netd: EC2 boots still run the in-kernel ENA `NetDevice`.
 
 ARP lifetime, the pending-send cap, the ping deadline, DHCP retransmission, and the lease timers are decided above. TCP retransmission and congestion numbers are not open on this cutover. They belong to the TCP milestone, which is not part of it.
 

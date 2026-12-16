@@ -1,0 +1,247 @@
+# The ENA's I/O records (Linux ena_eth_io_defs.h) and the low-latency
+# queue's line: the TX descriptor the driver writes into BAR2 with the
+# frame's first bytes, the RX descriptor it posts in host memory, and the
+# completions the device writes back.
+
+import nic.ena_admin
+import ritzlib.endian
+import ritzlib.option { Option }
+
+# ============================================================================
+# TX
+# ============================================================================
+
+# A TX descriptor (ena_eth_io_tx_desc), as it goes into an LLQ line. The
+# bit fields of each word are the TX_DESC_* constants below.
+[[packed]]
+pub struct TxDesc
+    len_ctrl: u32                    # length, req_id's high bits, phase, first, last, comp_req
+    meta_ctrl: u32                   # req_id's low bits
+    addr_lo: u32
+    addr_hi_hdr: u32                 # the address's bits 47:32, the inline header length
+
+pub const TX_DESC_LENGTH_MASK: u32 = 0xFFFF
+pub const TX_DESC_REQ_ID_HI_SHIFT: u32 = 16
+pub const TX_DESC_REQ_ID_HI_MASK: u32 = 0x3F0000
+pub const TX_DESC_PHASE_SHIFT: u32 = 24
+pub const TX_DESC_FIRST: u32 = 1 << 26
+pub const TX_DESC_LAST: u32 = 1 << 27
+pub const TX_DESC_COMP_REQ: u32 = 1 << 28
+pub const TX_DESC_REQ_ID_LO_SHIFT: u32 = 22
+pub const TX_DESC_REQ_ID_LO_BITS: u32 = 10
+pub const TX_DESC_REQ_ID_LO_MASK: u32 = 0x3FF
+pub const TX_DESC_ADDR_HI_MASK: u32 = 0xFFFF
+pub const TX_DESC_HEADER_LEN_SHIFT: u32 = 24
+
+# A TX completion (ena_eth_io_tx_cdesc): 8 bytes.
+[[packed]]
+pub struct TxCdesc
+    req_id: u16
+    status: u8
+    flags: u8                        # TX_CDESC_PHASE
+    sub_qid: u16
+    sq_head: u16
+
+pub const TX_CDESC_PHASE: u8 = 1 << 0
+
+# ============================================================================
+# RX
+# ============================================================================
+
+# An RX descriptor (ena_eth_io_rx_desc): 16 bytes.
+[[packed]]
+pub struct RxDesc
+    length: u16                      # the buffer's
+    reserved2: u8
+    ctrl: u8                         # RX_DESC_PHASE, RX_DESC_FIRST, ...
+    req_id: u16
+    reserved6: u16
+    addr_lo: u32
+    addr_hi: u16
+    reserved14: u16
+
+pub const RX_DESC_PHASE: u8 = 1 << 0
+pub const RX_DESC_FIRST: u8 = 1 << 2
+pub const RX_DESC_LAST: u8 = 1 << 3
+pub const RX_DESC_COMP_REQ: u8 = 1 << 4
+
+# An RX completion (ena_eth_io_rx_cdesc_base): 16 bytes.
+[[packed]]
+pub struct RxCdesc
+    status: u32                      # the RX_CDESC_* bits
+    length: u16
+    req_id: u16
+    hash: u32
+    sub_qid: u16
+    offset: u8                       # where the frame starts in its buffer
+    reserved: u8
+
+pub const RX_CDESC_L4_PROTO_SHIFT: u32 = 8
+pub const RX_CDESC_L4_PROTO_MASK: u32 = 0x1F
+pub const RX_CDESC_L3_CSUM_ERR: u32 = 1 << 13
+pub const RX_CDESC_L4_CSUM_ERR: u32 = 1 << 14
+pub const RX_CDESC_L4_CSUM_CHECKED: u32 = 1 << 16
+pub const RX_CDESC_PHASE_SHIFT: u32 = 24
+pub const RX_CDESC_FIRST: u32 = 1 << 26
+pub const RX_CDESC_LAST: u32 = 1 << 27
+pub const L4_PROTO_TCP: u32 = 12
+pub const L4_PROTO_UDP: u32 = 13
+
+# The completion queues' entry sizes in 32-bit words, as CREATE_CQ takes them.
+pub const TX_CDESC_WORDS: u8 = 2
+pub const RX_CDESC_WORDS: u8 = 4
+
+# ============================================================================
+# Addresses and phases
+# ============================================================================
+
+# A descriptor carries 48 address bits.
+pub const DESC_ADDR_BITS: u32 = 48
+
+pub fn dma_lo32(a: u64) -> u32
+    (a & 0xFFFFFFFF) as u32
+
+# Bits 47:32 of a 48-bit device address.
+pub fn dma_hi16(a: u64) -> u16
+    ((a >> 32) & 0xFFFF) as u16
+
+pub fn dma_hi32(a: u64) -> u32
+    (a >> 32) as u32
+
+# The phase bit of the entry at free-running position `n` of a ring of
+# `depth`: 1 on the first lap, 0 on the second, and so on. `depth` divides
+# 2^32, so a position that wraps keeps its lap's phase.
+pub fn lap_phase(n: u32, depth: u32) -> u32
+    1 - ((n / depth) % 2)
+
+impl TxDesc
+    # The descriptor of a frame whose first `inline` bytes are in its LLQ
+    # line and whose remaining `rest` bytes the device reads at `addr`: a
+    # whole frame (first and last) asking for a completion. With no `rest`
+    # it names no address.
+    pub fn new(req_id: u32, phase: u32, inline: u32, rest: u32, addr: u64) -> TxDesc
+        let id_hi: u32 = ((req_id >> TX_DESC_REQ_ID_LO_BITS) << TX_DESC_REQ_ID_HI_SHIFT)
+        let whole: u32 = TX_DESC_FIRST | TX_DESC_LAST | TX_DESC_COMP_REQ
+        let flags: u32 = whole | (phase << TX_DESC_PHASE_SHIFT)
+        let len_ctrl: u32 = (rest & TX_DESC_LENGTH_MASK) | (id_hi & TX_DESC_REQ_ID_HI_MASK) | flags
+        let meta: u32 = (req_id & TX_DESC_REQ_ID_LO_MASK) << TX_DESC_REQ_ID_LO_SHIFT
+        var bus: u64 = 0
+        if rest != 0
+            bus = addr
+        let addr_hi: u32 = dma_hi32(bus) & TX_DESC_ADDR_HI_MASK
+        let hi_hdr: u32 = addr_hi | (inline << TX_DESC_HEADER_LEN_SHIFT)
+        TxDesc { len_ctrl: len_ctrl, meta_ctrl: meta, addr_lo: dma_lo32(bus), addr_hi_hdr: hi_hdr }
+
+    # The req_id, put back together from its two words.
+    pub fn req_id(self: @TxDesc) -> u32
+        let lo: u32 = (self.meta_ctrl >> TX_DESC_REQ_ID_LO_SHIFT) & TX_DESC_REQ_ID_LO_MASK
+        let hi: u32 = (self.len_ctrl & TX_DESC_REQ_ID_HI_MASK) >> TX_DESC_REQ_ID_HI_SHIFT
+        (hi << TX_DESC_REQ_ID_LO_BITS) | lo
+
+    # Bytes of the frame inline in its line.
+    pub fn header_len(self: @TxDesc) -> u32
+        self.addr_hi_hdr >> TX_DESC_HEADER_LEN_SHIFT
+
+impl RxCdesc
+    pub fn phase(self: @RxCdesc) -> u32
+        (self.status >> RX_CDESC_PHASE_SHIFT) & 1
+
+    # The frame lies in this one buffer: first and last.
+    pub fn is_whole(self: @RxCdesc) -> bool
+        (self.status & RX_CDESC_FIRST) != 0 and (self.status & RX_CDESC_LAST) != 0
+
+    # Whether the device checked the L4 checksum of a TCP or UDP frame and
+    # found both it and the IPv4 header's good.
+    pub fn csum_ok(self: @RxCdesc) -> bool
+        let l4: u32 = (self.status >> RX_CDESC_L4_PROTO_SHIFT) & RX_CDESC_L4_PROTO_MASK
+        if l4 != L4_PROTO_TCP and l4 != L4_PROTO_UDP
+            return false
+        let errors: u32 = RX_CDESC_L4_CSUM_ERR | RX_CDESC_L3_CSUM_ERR
+        (self.status & RX_CDESC_L4_CSUM_CHECKED) != 0 and (self.status & errors) == 0
+
+# ============================================================================
+# The low-latency queue's line
+# ============================================================================
+
+# One LLQ line: the descriptors, then the frame's first bytes inline.
+pub const LLQ_LINE_BYTES: u32 = 128
+pub const TX_DESC_BYTES: u32 = 16
+
+# How the LLQ lines are laid out, from what the device offered.
+pub struct LlqLayout
+    descs_before_header: u16         # descriptor slots ahead of the inline bytes
+    stride: u16                      # LLQ_STRIDE_*
+    accel: u16                       # LLQ_ACCEL_* enabled
+    burst_lines: u32                 # lines between doorbells at most; 0: no cap
+
+# The first of `first`, `second` and `third` that `supported` has; 0 when
+# it has none.
+fn pick(supported: u16, first: u16, second: u16, third: u16) -> u16
+    if (supported & first) != 0
+        return first
+    if (supported & second) != 0
+        return second
+    if (supported & third) != 0
+        return third
+    0
+
+impl LlqLayout
+    # The layout this driver drives from the device's LLQ record: the header
+    # inline, 128-byte lines, two descriptors ahead of the header where
+    # offered (Linux's default), else one, else four; either stride, since a
+    # frame here is one descriptor. None when the device offers none of
+    # these, or fewer lines than `depth`.
+    pub fn offered(f: LlqFeature, depth: u32) -> Option<LlqLayout>
+        if f.max_llq_num == 0 or f.max_llq_depth < depth
+            return None
+        if (f.header_location_supported & LLQ_HEADER_INLINE) == 0
+            return None
+        if (f.entry_size_supported & LLQ_ENTRY_128B) == 0
+            return None
+        let before: u16 = pick(
+            f.descs_before_header_supported,
+            LLQ_DESCS_BEFORE_HEADER_2, LLQ_DESCS_BEFORE_HEADER_1, LLQ_DESCS_BEFORE_HEADER_4
+        )
+        if before == 0
+            return None
+        let stride: u16 = pick(
+            f.stride_supported, LLQ_STRIDE_MULTIPLE_DESCS, LLQ_STRIDE_SINGLE_DESC, 0
+        )
+        if stride == 0
+            return None
+        let accel: u16 = f.accel_flags & (LLQ_ACCEL_DISABLE_META_CACHING | LLQ_ACCEL_LIMIT_TX_BURST)
+        var burst: u32 = 0
+        if (accel & LLQ_ACCEL_LIMIT_TX_BURST) != 0 and f.max_tx_burst_bytes != 0
+            burst = (f.max_tx_burst_bytes as u32) / LLQ_LINE_BYTES
+            if burst == 0
+                burst = 1
+        Some(LlqLayout {
+            descs_before_header: before,
+            stride: stride,
+            accel: accel,
+            burst_lines: burst
+        })
+
+    # Bytes of a frame that go inline in its line.
+    pub fn header_room(self: @LlqLayout) -> u32
+        LLQ_LINE_BYTES - (self.descs_before_header as u32) * TX_DESC_BYTES
+
+    # The line of one frame: `d` at the start, then after
+    # descs_before_header slots the frame's first d.header_len() bytes,
+    # zeros elsewhere. Copies no more than the room after the slots and no
+    # more than `frame` has.
+    pub fn line(self: @LlqLayout, d: TxDesc, frame: [u8]) -> [128]u8
+        var line: [128]u8 = [0; 128]
+        endian_write_u32_le(@line, 0, d.len_ctrl)
+        endian_write_u32_le(@line, 4, d.meta_ctrl)
+        endian_write_u32_le(@line, 8, d.addr_lo)
+        endian_write_u32_le(@line, 12, d.addr_hi_hdr)
+        var n: i64 = d.header_len() as i64
+        if n > self.header_room() as i64
+            n = self.header_room() as i64
+        if n > frame.len
+            n = frame.len
+        let at: i64 = (self.descs_before_header as i64) * (TX_DESC_BYTES as i64)
+        for i in 0..n
+            line[at + i] = frame[i]
+        line
