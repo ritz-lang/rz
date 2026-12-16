@@ -41,6 +41,18 @@ class TypeQueriesMixin:
         for arg in expr.args:
             self._infer_type(arg)
 
+    def _infer_builtin_args(self, receiver: rast.Type, expr: rast.MethodCall) -> None:
+        """Type the arguments of an emitter-provided method.  `unwrap_or`'s
+        default lands in the payload's slot, as the emitter's phi joins it
+        with the payload: `r.unwrap_or(None)` on a Result<Option<String>, E>
+        is an Option<String>, not a user enum's `None` or an Option<u8>."""
+        if (expr.method == 'unwrap_or' and len(expr.args) == 1
+                and isinstance(receiver, rast.NamedType)
+                and receiver.name in ('Option', 'Result') and receiver.args):
+            self._infer_into(expr.args[0], receiver.args[0])
+            return
+        self._infer_args(expr)
+
     def _refuse_array_method(self, expr: rast.MethodCall) -> rast.Type:
         """`xs.len()` on an `[N]T`: an array has no methods (LANGUAGE_SPEC §3.3)."""
         self._infer_args(expr)

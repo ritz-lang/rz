@@ -13524,7 +13524,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # `let p: *u8 = "q"`; a StrView converted to `ptr` was bad IR.
                 bad_val = self._const_str_ptr(default.value)
             else:
-                bad_val = self._emit_expr(default)
+                bad_val = self._emit_value_arg(default, payload_type, self._emit_expr)
             bad_val = self._convert_type(bad_val, llvm_payload_type)
             self.builder.branch(merge_block)
             bad_exit = self.builder.block

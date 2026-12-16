@@ -202,9 +202,10 @@ class SlotInferMixin:
             for element, part in zip(expr.elements, slot.elements):
                 self._infer_into(element, part)
         elif isinstance(slot, rast.NamedType) and slot.name in self.enums:
-            if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident):
+            if isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident) \
+                    and self._declares_variant_named(slot.name, expr.func.name):
                 self._check_payload(expr.args, slot.name, expr.func.name, slot.args)
-            elif isinstance(expr, rast.MethodCall):
+            elif isinstance(expr, rast.MethodCall) and self._names_variant(expr, slot.name):
                 self._check_payload(expr.args, slot.name, expr.method, slot.args)
         elif isinstance(slot, rast.NamedType) and isinstance(expr, rast.Call) \
                 and isinstance(expr.func, rast.Ident) and len(expr.args) == 1:
@@ -212,6 +213,19 @@ class SlotInferMixin:
             part = {'Some': 0, 'Ok': 0, 'Err': 1}.get(expr.func.name)
             if slot.name in ('Option', 'Result') and part is not None and part < len(slot.args):
                 self._infer_into(expr.args[0], slot.args[part])
+
+    def _names_variant(self, expr: rast.MethodCall, enum_name: str) -> bool:
+        """Is `expr` `E.V(..)`, a variant of `enum_name` built through a type
+        name?  `r.unwrap_or(None)` landing in an Option slot is a method
+        call, whose arguments its own slots typed."""
+        return (self._type_receiver_name(expr.expr) is not None
+                and self._declares_variant_named(enum_name, expr.method))
+
+    def _declares_variant_named(self, enum_name: str, variant: str) -> bool:
+        """Does `enum_name` declare `variant`?  A call `wrap(None)` landing in
+        its slot is no variant, and its arguments its own params typed."""
+        enum = self.enums.get(enum_name)
+        return enum is not None and any(v.name == variant for v in enum.variants)
 
     def _carrier_payload(self, expr: rast.Call) -> Optional[List[Optional[rast.Type]]]:
         """The slots of carrier constructor `expr`'s payload, when it is the
