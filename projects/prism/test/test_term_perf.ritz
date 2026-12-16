@@ -1,0 +1,227 @@
+# prismterm's frame at 1920x1080: TermApp's paint in the translucent theme
+# and prismd's composite of its damage over an opaque wallpaper, the frame
+# bench/term_app.ritz times.
+#
+# Budgets are in the test thread's CPU time, as test_perf's are: a loaded
+# host stretches the wait for a CPU, which is not on that clock. The work a
+# frame does, the cells it rasterises and the rows it composites, is
+# counted, which no host stretches.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.instant { CpuInstant }
+import ritzlib.string { String, string_new }
+
+import backend.scanout { RamFrame, Scanout }
+import bench.support.glass {
+    BATCH, CAT_LINE, Glass, Replay, cat_text, glass_frame, glass_recomposite, ls_text,
+}
+import term.font { MonoFont, ScreenFaces }
+import term.render { Paint, Theme }
+import test.support.faces { repo_font }
+import types.rect { Rect }
+
+const W: i64 = 1920
+const H: i64 = 1080
+
+# A frame that keeps how many pixels each of its rows was written.
+struct RowFrame
+    frame: RamFrame
+    rows: Vec<i64>
+
+impl RowFrame
+    fn new(width: i64, height: i64) -> RowFrame
+        RowFrame { frame: RamFrame.new(width, height), rows: vec_zeroed<i64>(height) }
+
+    fn forget(self: @&RowFrame)
+        for y in 0..self.rows.len()
+            self.rows.set(y, 0)
+
+    fn written(self: @RowFrame) -> i64
+        var n: i64 = 0
+        for y in 0..self.rows.len()
+            n += self.rows.get(y)
+        n
+
+    fn count(self: @&RowFrame, y: i64, n: i64)
+        if y >= 0 and y < self.rows.len()
+            self.rows.set(y, self.rows.get(y) + n)
+
+impl Scanout for RowFrame
+    fn width(self: @RowFrame) -> i64
+        self.frame.width()
+
+    fn height(self: @RowFrame) -> i64
+        self.frame.height()
+
+    fn put(self: @&RowFrame, x: i64, y: i64, rgb: u32)
+        self.count(y, 1)
+        self.frame.put(x, y, rgb)
+
+    fn get(self: @&RowFrame, x: i64, y: i64) -> u32
+        self.frame.get(x, y)
+
+    fn write_row(self: @&RowFrame, x: i64, y: i64, row: [u32])
+        self.count(y, row.len())
+        self.frame.write_row(x, y, row)
+
+    fn fill_rect(self: @&RowFrame, x: i64, y: i64, w: i64, h: i64, rgb: u32)
+        for row in y..y + h
+            self.count(row, w)
+        self.frame.fill_rect(x, y, w, h, rgb)
+
+    fn put_row(self: @&RowFrame, x: i64, y: i64, row: [u32])
+        self.count(y, row.len())
+        self.frame.put_row(x, y, row)
+
+# A full screen of `cat` lines on a 1920x1080 pane, painted into both of
+# its buffers and composited into `out`: the screen the next line scrolls.
+fn full_screen<S: Scanout>(faces: ScreenFaces, out: @&S) -> Glass
+    var glass: Glass = Glass.new(faces, W, H)
+    for _ in 0..glass.rows()
+        glass.show(CAT_LINE)
+    let _first = glass_frame(@&glass, out)
+    glass.show(CAT_LINE)
+    let _second = glass_frame(@&glass, out)
+    glass
+
+# The frame `glass` paints and composites into `out`; fails the calling
+# test when it paints nothing.
+[[test_helper]]
+fn painted<S: Scanout>(glass: @&Glass, out: @&S) -> Paint
+    match glass_frame(glass, out)
+        Some(p) => p
+        None =>
+            assert false, "the frame painted"
+            Paint { damage: vec_new<Rect>(), cells: 0 }
+
+fn in_damage(paint: @Paint, y: i64) -> bool
+    for i in 0..paint.damage.len()
+        let r: Rect = paint.damage.get(i)
+        if y >= r.y as i64 and y < r.bottom() as i64
+            return true
+    false
+
+fn damage_area(paint: @Paint) -> i64
+    var area: i64 = 0
+    for i in 0..paint.damage.len()
+        let r: Rect = paint.damage.get(i)
+        area += r.width as i64 * r.height as i64
+    area
+
+# A line at the bottom of a full screen moves the pane's pixels up a row:
+# of the grid only the cells the move did not bring are rasterised, which
+# is the entering row and the caret's old and new cells.
+[[test]]
+fn test_a_one_line_scroll_rasterises_the_entering_row_and_the_caret() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out: RamFrame = RamFrame.new(W, H)
+    var glass: Glass = full_screen(faces, @&out)
+    for _ in 0..glass.rows() + 4
+        glass.show(CAT_LINE)
+        let p: Paint = painted(@&glass, @&out)
+        assert p.cells <= glass.cols() + 2, "the entering row and the caret's two cells"
+    0
+
+# The composite writes the rows the pane's damage names and no others: a
+# line rewritten in place composites one text row, not the screen.
+[[test]]
+fn test_the_composite_writes_only_the_damaged_rows() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out: RowFrame = RowFrame.new(W, H)
+    var glass: Glass = full_screen(faces, @&out)
+    for pct in 0..20
+        out.forget()
+        var line: String = string_new()
+        format_into(@&line, "\rprogress {pct}%")
+        glass.show(line.as_view())
+        let p: Paint = painted(@&glass, @&out)
+        for y in 0..H
+            if out.rows.get(y) > 0
+                assert in_damage(@p, y), "a row written is a row damaged"
+        assert out.written() > 0, "the change reached the screen"
+        assert out.written() <= damage_area(@p), "no pixel outside the damage"
+        assert out.written() <= glass.cell_h() * W, "one text row at most"
+    0
+
+# The frames each stream budget times: a 64 KiB batch each for cat and ls,
+# one line each for the scroll.
+const STREAM_FRAMES: i64 = 32
+const SCROLL_FRAMES: i64 = 60
+# The full-screen composites the composite budget times, of each pane.
+const COMPOSITES: i64 = 30
+
+# `frames` frames of `replay` on a full screen, `batch` bytes to a frame:
+# the CPU milliseconds they took.
+fn stream_ms(faces: ScreenFaces, replay: Replay, batch: i64, frames: i64) -> i64
+    var out: RamFrame = RamFrame.new(W, H)
+    var glass: Glass = full_screen(faces, @&out)
+    var source: Replay = replay
+    let start: CpuInstant = CpuInstant.now()
+    for _ in 0..frames
+        glass.show(source.next(batch))
+        let _painted = glass_frame(@&glass, @&out)
+    start.elapsed().as_millis()
+
+# `frames` full-screen composites of `glass`: their CPU milliseconds.
+fn composite_ms(glass: @&Glass, out: @&RamFrame, frames: i64) -> i64
+    let start: CpuInstant = CpuInstant.now()
+    for _ in 0..frames
+        glass_recomposite(glass, out)
+    start.elapsed().as_millis()
+
+# `cat` of a text file, a 64 KiB batch a frame. Under ritz1 on a gate-class
+# host 32 frames took 555-693 ms (17-22 ms a frame): the budget leaves 2.4x.
+[[test]]
+fn test_a_cat_stream_paints_and_composites_within_budget() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let replay: Replay = Replay.new(cat_text(STREAM_FRAMES * BATCH))
+    let ms: i64 = stream_ms(faces, replay, BATCH, STREAM_FRAMES)
+    assert ms < 1700, "2 MiB of cat at 1920x1080 inside the frame budget"
+    0
+
+# `ls -R`'s short paths, a 64 KiB batch a frame. Under ritz1 on a
+# gate-class host 32 frames took 712-714 ms (22 ms a frame): the budget
+# leaves 2.9x.
+[[test]]
+fn test_an_ls_stream_paints_and_composites_within_budget() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let replay: Replay = Replay.new(ls_text(STREAM_FRAMES * BATCH))
+    let ms: i64 = stream_ms(faces, replay, BATCH, STREAM_FRAMES)
+    assert ms < 2100, "2 MiB of ls -R at 1920x1080 inside the frame budget"
+    0
+
+# One line a frame scrolling a full screen. Under ritz1 on a gate-class
+# host 60 frames took 679-851 ms (11-14 ms a frame, nearly all of it the
+# composite of the whole pane a scroll damages): the budget leaves 2.6x.
+[[test]]
+fn test_a_one_line_scroll_paints_and_composites_within_budget() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let replay: Replay = Replay.new(cat_text(CAT_LINE.len))
+    let ms: i64 = stream_ms(faces, replay, CAT_LINE.len, SCROLL_FRAMES)
+    assert ms < 2200, "60 scrolled lines at 1920x1080 inside the frame budget"
+    0
+
+# The composite's own budget, in the host's units so a slower host does
+# not fail it: blending the translucent pane over the wallpaper across the
+# whole screen costs at most 10x copying an opaque pane over the same
+# screen. Under ritz1 it cost 6.7-7.6x (321-358 ms against 46-48 ms for 30
+# frames): the budget leaves 1.3x. A blend_over twice as slow costs 13x
+# and fails it.
+[[test]]
+fn test_blending_the_translucent_pane_stays_within_10x_of_copying_an_opaque_one() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var out: RamFrame = RamFrame.new(W, H)
+    var glass: Glass = full_screen(faces, @&out)
+    var opaque: Glass = Glass.with_theme(faces, W, H, Theme.dark())
+    let _painted = glass_frame(@&opaque, @&out)
+    let blended: i64 = composite_ms(@&glass, @&out, COMPOSITES)
+    let copied: i64 = composite_ms(@&opaque, @&out, COMPOSITES)
+    assert copied > 0, "the copy took measurable time"
+    assert blended < 10 * copied, "the translucent composite inside 10x the opaque copy"
+    0

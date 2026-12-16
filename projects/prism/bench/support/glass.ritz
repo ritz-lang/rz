@@ -1,0 +1,236 @@
+# bench/support/glass: a terminal pane on prismd, in memory.
+#
+# The grid and renderer a TermApp paints with in the terminal's
+# translucent theme, the two buffers prismd grants its surface, and a scene
+# that blends the pane over an opaque wallpaper into a frame. One frame is
+# the terminal's paint (term.app's paint_grid) and the compositor's pass
+# over the damage it commits. bench/term_app.ritz times it and
+# test/test_term_perf.ritz holds it to its budgets. The steps that take a
+# Scanout are free functions: Ritz has no generic methods.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+
+import backend.scanout { Scanout }
+import prismd.scene { ROLE_LAYER, ROLE_TOPLEVEL, Scene, SurfaceView, composite }
+import term.app { paint_grid }
+import term.display { Buffer, DisplayError, DisplayEvent, DisplayPort }
+import term.font { Face, ScreenFaces }
+import term.render { Paint, Renderer, Theme, row_bytes }
+import term.screen { Cells }
+import types.hints { SizeHints }
+import types.rect { Rect, Size }
+
+# The wallpaper: opaque, premultiplied RGBA8888 with red in the low byte.
+const WALLPAPER: u32 = 0xFF3060C0
+
+# The ids of the two buffers prismd grants a terminal's surface.
+const FIRST: u32 = 1
+const SECOND: u32 = 2
+
+# What `cat` of a text file writes: 58-byte lines.
+pub const CAT_LINE: StrView = "The quick brown fox jumps over the lazy dog; pack my box.\n"
+
+# What prismterm drains from the pty before it paints.
+pub const BATCH: i64 = 65536
+
+# The names `ls -R` lists under each directory header.
+const LS_ENTRIES: i64 = 24
+
+# The pane's two buffers, as prismd grants them: a commit hands one to the
+# compositor and releases the one it showed before.
+pub struct GlassBuffers
+    width: i64
+    height: i64
+    first: Vec<u32>         # premultiplied words, row_bytes(width) / 4 to a row;
+                            # the Glass's scene views them, so they live as long
+    second: Vec<u32>
+    held: [2]bool           # the compositor holds FIRST, SECOND
+    on_screen: u32          # the buffer last committed; FIRST before any
+
+impl GlassBuffers
+    fn new(width: i64, height: i64) -> GlassBuffers
+        let words: i64 = row_bytes(width) / 4 * height
+        GlassBuffers {
+            width: width,
+            height: height,
+            first: vec_zeroed<u32>(words),
+            second: vec_zeroed<u32>(words),
+            held: [false, false],
+            on_screen: FIRST,
+        }
+
+    fn words(self: @GlassBuffers, id: u32) -> @Vec<u32>
+        if id == FIRST then @self.first else @self.second
+
+    fn granted(self: @GlassBuffers, id: u32) -> Buffer
+        let pixels: Span<u32> = span_from_vec(self.words(id))
+        Buffer.new(id, self.width, self.height, row_bytes(self.width), pixels.as_bytes())
+
+impl DisplayPort for GlassBuffers
+    fn size(self: @GlassBuffers) -> Size
+        Size.new(self.width as u32, self.height as u32)
+
+    fn acquire(self: @&GlassBuffers) -> Option<Buffer>
+        if not self.held[0]
+            return Some(self.granted(FIRST))
+        if not self.held[1]
+            return Some(self.granted(SECOND))
+        None
+
+    fn commit(self: @&GlassBuffers, buffer: u32, _damage: [Rect]) -> Result<(), DisplayError>
+        if buffer != FIRST and buffer != SECOND
+            return Err(DisplayError.NoBuffer)
+        self.held[0] = buffer == FIRST
+        self.held[1] = buffer == SECOND
+        self.on_screen = buffer
+        Ok(())
+
+    fn poll(self: @&GlassBuffers) -> Option<DisplayEvent>
+        None
+
+    fn wait(self: @&GlassBuffers, _timeout: Duration)
+        pass
+
+    fn ack_configure(self: @&GlassBuffers, _serial: u32)
+        pass
+
+    fn set_title(self: @&GlassBuffers, _title: StrView)
+        pass
+
+    fn set_size_hint(self: @&GlassBuffers, _hints: SizeHints)
+        pass
+
+    fn set_text_anchor(self: @&GlassBuffers, _anchor: Option<Rect>)
+        pass
+
+    fn ack_close(self: @&GlassBuffers)
+        pass
+
+    fn destroy_surface(self: @&GlassBuffers)
+        pass
+
+# A terminal pane over a wallpaper, filling a `width` by `height` screen.
+pub struct Glass
+    cells: Cells
+    renderer: Renderer
+    buffers: GlassBuffers
+    wallpaper: Vec<u32>     # the scene's view of it lives as long as this
+    scene: Scene
+    pane: u64
+
+impl Glass
+    # A blank grid in the face `faces` gives `width`, as many whole cells as
+    # fit, on a pane in the terminal's theme over the wallpaper. Nothing is
+    # painted yet.
+    pub fn new(faces: ScreenFaces, width: i64, height: i64) -> Glass
+        Glass.with_theme(faces, width, height, Theme.terminal())
+
+    # Glass.new in `theme`: an opaque one is copied over the wallpaper, not
+    # blended.
+    pub fn with_theme(faces: ScreenFaces, width: i64, height: i64, theme: Theme) -> Glass
+        let face: Face = faces.for_width(width)
+        let buffers: GlassBuffers = GlassBuffers.new(width, height)
+        let wallpaper: Vec<u32> = solid(width * height, WALLPAPER)
+        var scene: Scene = Scene.new(width, height)
+        let under: SurfaceView = SurfaceView.new(width, height, width,
+                                                 span_from_vec(@wallpaper), ROLE_LAYER, true)
+        let over: SurfaceView = SurfaceView.new(width, height, row_bytes(width) / 4,
+                                                span_from_vec(@buffers.first),
+                                                ROLE_TOPLEVEL, theme.is_opaque())
+        let _wall: u64 = scene.add_surface(under, 0, 0, 0)
+        let pane: u64 = scene.add_surface(over, 0, 0, 1)
+        Glass {
+            cells: Cells.new(width / face.cell_w(), height / face.cell_h()),
+            renderer: Renderer.new(face, theme),
+            buffers: buffers,
+            wallpaper: wallpaper,
+            scene: scene,
+            pane: pane,
+        }
+
+    # `text` written to the grid, as the pty's bytes would be.
+    pub fn show(self: @&Glass, text: StrView)
+        self.cells.write(text)
+
+    # The grid's width in cells.
+    pub fn cols(self: @Glass) -> i64
+        self.cells.cols()
+
+    # The grid's height in cells.
+    pub fn rows(self: @Glass) -> i64
+        self.cells.rows()
+
+    # The face's cell size in pixels.
+    pub fn cell_h(self: @Glass) -> i64
+        self.renderer.face().cell_h()
+
+# One frame: `glass`'s paint committed, its buffer put on the scene and the
+# damage it named composited into `out`. The Paint, or None when nothing
+# changed (then nothing is composited).
+pub fn glass_frame<S: Scanout>(glass: @&Glass, out: @&S) -> Option<Paint>
+    let painted: Paint = paint_grid(@&glass.cells, @&glass.renderer, @&glass.buffers)?
+    let shown: Span<u32> = span_from_vec(glass.buffers.words(glass.buffers.on_screen))
+    let _swapped: bool = glass.scene.set_pixels(glass.pane, shown)
+    let damage: Span<Rect> = span_from_vec(@painted.damage)
+    let _damaged: bool = glass.scene.damage_surface_areas(glass.pane, damage)
+    composite(@&glass.scene, out)
+    Some(painted)
+
+# The whole screen composited into `out` again, as a frame that damages
+# all of it does: the compositor's share of a frame that scrolls.
+pub fn glass_recomposite<S: Scanout>(glass: @&Glass, out: @&S)
+    glass.scene.damage_all()
+    composite(@&glass.scene, out)
+
+# A program's output replayed from memory a batch at a time, from the start
+# again once it is spent.
+pub struct Replay
+    text: String
+    at: i64
+
+impl Replay
+    # `text`, replayed from its start.
+    pub fn new(text: String) -> Replay
+        Replay { text: text, at: 0 }
+
+    # The next `budget` bytes or fewer; the stream's start after its end.
+    pub fn next(self: @&Replay, budget: i64) -> StrView
+        if self.at >= self.text.len()
+            self.at = 0
+        let view: StrView = self.text.as_view()
+        let end: i64 = if self.at + budget > view.len then view.len else self.at + budget
+        let batch: StrView = view.slice(self.at, end)
+        self.at = end
+        batch
+
+# `bytes` or a line more of CAT_LINE: `cat` of a text file.
+pub fn cat_text(bytes: i64) -> String
+    var out: String = string_with_cap(bytes + CAT_LINE.len)
+    while out.len() < bytes
+        out.push_str(CAT_LINE)
+    out
+
+# `bytes` or a directory more of what `ls -R` prints: a header line and
+# short names.
+pub fn ls_text(bytes: i64) -> String
+    var out: String = string_with_cap(bytes)
+    var dir: i64 = 0
+    while out.len() < bytes
+        format_into(@&out, "./usr/share/doc/pkg-{dir}:\n")
+        for entry in 0..LS_ENTRIES
+            format_into(@&out, "file-{entry}.txt\n")
+        out.push_str("\n")
+        dir += 1
+    out
+
+fn solid(n: i64, px: u32) -> Vec<u32>
+    let v: Vec<u32> = vec_zeroed<u32>(n)
+    let words: Span<u32> = span_from_vec(@v)
+    words.fill(px)
+    v
