@@ -1721,14 +1721,18 @@ class ImportResolver:
 
     def _seen_enums(self, path: str) -> Set[str]:
         """The enums in the namespace of the module at `path`, by the names
-        they have here: its own, and those its imports define (§15.1)."""
+        they have here: its own, and those its imports define, a selective
+        import's only as it lists them (§15.1)."""
         from selective_import import _Definitions
         if self._definitions is None:
             self._definitions = _Definitions(self)
         names = {e.name for e in self.enums.values() if e.source_file == path}
-        for target in self._import_targets(path):
-            for item, _ in self._definitions.defined(target).values():
-                if isinstance(item, rast.EnumDef):
+        for imp in self._imports_of(path):
+            target = self._resolve_import_path(imp.path, path)
+            if target is None:
+                continue
+            for name, (item, _) in self._definitions.defined(target).items():
+                if isinstance(item, rast.EnumDef) and (not imp.items or name in imp.items):
                     names.add(item.name)
         return names
 
