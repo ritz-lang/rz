@@ -1132,6 +1132,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'bash projects/calc/tools/test_calc_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 '
         'bash projects/imgview/tools/test_imgview_boot.sh',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/richtext" SKIP_BUILD=1 '
+        'bash projects/richtext/tools/test_richtext_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="home vkcube panda" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2140,9 +2142,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     booted Indium #6348, and svcd restarting netd and the NIC handed
     over whole #6204, lx on `make shell`'s own machine and on a CPU
     with no VMX or SVM #6495, and the host's OpenSSH logging in to
-    sshd #6494, and jamz playing a WAV + FLAC playlist and an MP3 #5867)."""
+    sshd #6494, jamz playing a WAV + FLAC playlist and an MP3 #5867, and
+    richtext editing and saving Markdown on prismd #6590)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 57, names
+    assert len(names) == 58, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
