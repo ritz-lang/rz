@@ -13,8 +13,10 @@
 # Each crash state must mount, replay its log, pass `pool_check`, and hold
 # exactly the files of the last sync or commit acknowledged or of the one
 # after it, never a mix. An unlinked file's name is gone from its group on,
-# while the reaper takes its records over the groups after: the mount then
-# finishes the reap, and the pool checks clean and holds the same files.
+# while the reaper takes its records over the groups after; a cut file's
+# size is cut in its group, while the reaper drops the records past it over
+# the groups after: the mount then finishes the reap, and the pool checks
+# clean and holds the same files.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.span { Bytes, span_from_strview }
@@ -24,7 +26,7 @@ import goliath.pool_mount { PoolDevices, PoolSpace, pool_open }
 import goliath.txg { Groups }
 import goliath.zil_record { LogOp, Made, Rooted, Named, Gone, Moved, Written, Resized, Dropped }
 import goliath.zil { IntentLog, log_run, log_sync, log_commit, log_replay }
-import goliath.reaper { NothingHeld, reap, next_orphan }
+import goliath.reaper { NothingHeld, reap, next_orphan, next_intent }
 import goliath.tree { Item }
 import goliath.file_data { file_stat }
 import goliath.inode { Inode, InodeKind }
@@ -78,7 +80,7 @@ fn moved(dir: u64, name: StrView, to_dir: u64, to_name: StrView) -> Op
     Op { act: Act.Rename, ino: 0, len: 0, seed: 0, dir: dir, name: name, to_dir: to_dir, to_name: to_name }
 
 # The syncs and commits the script acknowledges.
-const POINTS: i64 = 21
+const POINTS: i64 = 23
 
 # Records a reap of the script drops: small, so the orphans take groups.
 const REAP_BUDGET: i64 = 2
@@ -86,8 +88,9 @@ const REAP_BUDGET: i64 = 2
 # Reaps a mount needs at most to finish what the script left.
 const REAPS_AFTER_MOUNT: i64 = 16
 
-# Nine groups. Five of files by number: create two inline files; grow one
-# past the inline limit; cut it inside its records and grow the other;
+# Eleven groups. Seven of files by number: create two inline files; grow
+# one to five records; cut it to one byte, so the reaper drops four records
+# over the two groups after, and grow it back to zeros; grow the other;
 # unlink one and create a third; rewrite every record of the first and
 # unlink the third. Then four of names: the root and two directories with
 # a file; a rename across directories and a new directory; a rename that
@@ -104,11 +107,14 @@ fn script() -> Vec<Op>
     s.push(op(Act.Create, 3, 0, 0))
     s.push(op(Act.Write, 3, 500, 2))
     s.push(op(Act.Commit, 0, 0, 0))
-    s.push(op(Act.Write, 2, 9000, 3))
+    s.push(op(Act.Write, 2, 20000, 3))
     s.push(op(Act.Sync, 0, 0, 0))
     s.push(op(Act.Commit, 0, 0, 0))
-    s.push(op(Act.Truncate, 2, 5000, 0))
+    s.push(op(Act.Truncate, 2, 1, 0))
     s.push(op(Act.Sync, 0, 0, 0))
+    s.push(op(Act.Reap, 0, 0, 0))
+    s.push(op(Act.Reap, 0, 0, 0))
+    s.push(op(Act.Truncate, 2, 9000, 0))
     s.push(op(Act.Write, 3, 6000, 4))
     s.push(op(Act.Commit, 0, 0, 0))
     s.push(op(Act.Unlink, 3, 0, 0))
@@ -475,16 +481,27 @@ fn writes_of_script(devices: i64, side: i64) -> i64
     assert acked == POINTS, "the script makes every point durable"
     g.device().device(side).sim.write_count() - before
 
-# Reap and commit until no orphan is left.
+# True when an orphan or a truncate's drop is left to reap.
+[[test_helper]]
+fn work_left(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> bool
+    match next_orphan(g, 0)
+        Ok(found) =>
+            if found.is_some()
+                return true
+        Err(_) =>
+            assert false, "the orphans read"
+    match next_intent(g, 0)
+        Ok(found) => found.is_some()
+        Err(_) =>
+            assert false, "the Intent items read"
+            false
+
+# Reap and commit until no orphan and no truncate's drop is left.
 [[test_helper]]
 fn reaped_to_the_end(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
     for _ in 0..REAPS_AFTER_MOUNT
-        match next_orphan(g, 0)
-            Ok(found) =>
-                if found.is_none()
-                    return
-            Err(_) =>
-                assert false, "the orphans read"
+        if not work_left(g)
+            return
         match reap(g, @NothingHeld {}, REAP_BUDGET)
             Ok(r) =>
                 assert r.records <= REAP_BUDGET, "a group drops at most the budget"
