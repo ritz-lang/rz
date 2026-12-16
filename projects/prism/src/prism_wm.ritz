@@ -5,11 +5,16 @@
 # The login's session starts it first, with the WM authority: its display
 # connection's handle comes on stdin, then its session-control line's. It
 # claims the chord table under Alt, so prismd sends it each chord rather than
-# the focused surface. A toplevel that sets a fixed size hint is floated at
-# that size, centred (wmd/placer). Alt+` shows the launcher (wm/launcher.ritz)
-# on a surface of its own, which holds the keyboard while it is up; the row
-# chosen there goes to the session as a request (wmd/launch), and the
-# launcher goes away.
+# the focused surface. prismd reports each pane (a terminal's surface) as it
+# comes and goes, and the Desk (wmd/desk) tiles the panes on ten desktops:
+# Alt+Enter and Alt+Shift+Enter ask the session for a terminal, the other
+# chords cycle the layout, move the focus and the panes, and switch desktops,
+# each answered with the Assign, Place and FocusSurface messages that show it.
+# Any other toplevel that sets a fixed size hint is floated at that size,
+# centred (wmd/placer). Alt+` shows the launcher (wm/launcher.ritz) on a
+# surface of its own, which holds the keyboard while it is up; the row chosen
+# there goes to the session as a request (wmd/launch), and the launcher goes
+# away.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
@@ -17,7 +22,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.shm { Shm }
 import ritzlib.span { Span }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
@@ -27,6 +32,7 @@ import api.display_protocol {
     PROTOCOL_VERSION, Role, ServerMessage, SurfacePlace, ToplevelHint, client_encode,
 }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
+import broker.request { ControlRequest }
 import input.chords { ChordAction }
 import input.key_event { keycode }
 import launcher.executables { Executables, PATH_DIR }
@@ -39,6 +45,7 @@ import term.font { MONO_FONT_PATH, MonoFont, px_for }
 import types.rect { Rect }
 import wm.iris_panel { Panel, panel_pixels }
 import wm.launcher { Launcher, Msg }
+import wmd.desk { Chorded, Desk }
 import wmd.launch { LaunchAsk, launch_ask }
 import wmd.placer { place_for }
 
@@ -59,6 +66,8 @@ const BYTES_PER_PIXEL: i64 = 4
 const MAX_KEY_CODE: u32 = 0xFFFF
 # How many turns the WM waits for prismd to say the screen's size.
 const SCREEN_TRIES: i64 = 2000
+# The registered app a terminal chord launches.
+const TERMINAL_APP: StrView = "prismterm"
 
 # A buffer prismd granted the launcher's surface, mapped.
 struct Mapped
@@ -67,13 +76,14 @@ struct Mapped
     shm: Shm
     pixels: Span<u8>
 
-# The WM's state: its connection, the screen, and the launcher, whose
-# surface exists while it is up.
+# The WM's state: its connection, the screen, the tiled panes, and the
+# launcher, whose surface exists while it is up.
 struct Wm
     client: DisplayClient
     channel: EndpointChannel
     control: ControlChannel
     area: Rect
+    desk: Desk
     font: MonoFont                  # the launcher's face views into it
     panel: Panel<Launcher, Msg>
     surface: Option<u32>            # the launcher's, while it is up
@@ -99,8 +109,12 @@ impl Wm
     fn handle(self: @&Wm, msg: ServerMessage)
         match msg
             GrabChord(g) => self.chord(@g)
-            ToplevelHint(h) => self.place(@h)
-            DisplayChanged(d) => self.area = d.area()
+            ToplevelHint(h) => self.hinted(@h)
+            PaneMapped(r) => self.tiled(self.desk.mapped(r.client, r.surface))
+            PaneGone(r) => self.tiled(self.desk.gone(r.client, r.surface))
+            DisplayChanged(d) =>
+                self.area = d.area()
+                self.tiled(self.desk.resized(self.area))
             CreateBuffer(b) => self.map(@b)
             Configure(c) =>
                 if self.is_launcher(c.surface)
@@ -119,12 +133,44 @@ impl Wm
 
     # A chord prismd grabbed for this WM.
     fn chord(self: @&Wm, g: @GrabChord)
-        match ChordAction.from_wire(g.action)
-            Some(action) =>
-                match action
-                    ChordAction.ToggleLauncher => self.toggle()
-                    _ => print("prism-wm: chord {g.action} does nothing in this session\n")
-            None => print("prism-wm: an unknown chord {g.action}\n")
+        let action: ChordAction = match ChordAction.from_wire(g.action)
+            Some(a) => a
+            None =>
+                print("prism-wm: an unknown chord {g.action}\n")
+                return
+        print("prism-wm: chord {g.action}\n")
+        if action == ChordAction.ToggleLauncher
+            self.toggle()
+            return
+        match self.desk.chord(action)
+            Chorded.Terminal(_) =>
+                self.ask_session(ControlRequest.Launch { app: String.from(TERMINAL_APP) })
+            Chorded.Send(out) => self.tiled(out)
+            Chorded.Ignored => print("prism-wm: chord {g.action} does nothing in this session\n")
+
+    # Send prismd the Desk's messages, then say what the shown desktop holds.
+    fn tiled(self: @&Wm, out: Vec<ClientMessage>)
+        if out.len() == 0
+            return
+        var left: Vec<ClientMessage> = out
+        while left.len() > 0
+            self.send(left.remove(0))
+        let desktop: i64 = self.desk.active() + 1
+        let panes: i64 = self.desk.shown_panes()
+        let layout: StrView = self.desk.preset().name()
+        var focus: String = string_new()
+        match self.desk.focused()
+            Some(f) => format_into(@&focus, ", focus {f.surface} of {f.client}")
+            None => pass
+        print("prism-wm: desktop {desktop} {layout}, {panes} panes{focus.as_view()}\n")
+
+    # A toplevel's size hint: the Desk's pane, or any other toplevel, which
+    # floats when the hint fixes its size.
+    fn hinted(self: @&Wm, h: @ToplevelHint)
+        if self.desk.tiles(h.client, h.surface)
+            self.tiled(self.desk.hinted(h.client, h.surface, h.hints))
+            return
+        self.place(h)
 
     # Float a toplevel whose hint fixes its size; leave any other alone.
     fn place(self: @&Wm, h: @ToplevelHint)
@@ -207,12 +253,7 @@ impl Wm
             LaunchAsk.Stay => self.dirty = true
             LaunchAsk.Dismiss => self.dismiss()
             LaunchAsk.Session(request) =>
-                let text: String = request.encode()
-                match self.control.send(text.as_view())
-                    Ok(_) => print("prism-wm: asked the session: {text.as_view()}\n")
-                    Err(e) =>
-                        let why: StrView = e.describe()
-                        print("prism-wm: `{text.as_view()}` was not sent: {why}\n")
+                self.ask_session(request)
                 self.dismiss()
             LaunchAsk.Refused(e) =>
                 let why: String = e.describe()
@@ -247,6 +288,15 @@ impl Wm
                 self.dirty = false
             Err(_) =>
                 let _ = self.client.detach(surface)
+
+    # Send the session `request` on the session-control line.
+    fn ask_session(self: @&Wm, request: ControlRequest)
+        let text: String = request.encode()
+        match self.control.send(text.as_view())
+            Ok(_) => print("prism-wm: asked the session: {text.as_view()}\n")
+            Err(e) =>
+                let why: StrView = e.describe()
+                print("prism-wm: `{text.as_view()}` was not sent: {why}\n")
 
     fn send_ack(self: @&Wm, surface: u32)
         var frame: [MAX_CONTROL_MESSAGE]u8
@@ -381,6 +431,7 @@ pub fn main(args: Span<StrView>) -> i32
         channel: channel,
         control: control,
         area: area,
+        desk: Desk.new(area),
         font: font,
         panel: Panel.new(launcher, face, LAUNCHER_W as i64, LAUNCHER_H as i64),
         surface: None,

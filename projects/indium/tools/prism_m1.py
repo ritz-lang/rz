@@ -31,6 +31,12 @@ the framebuffer, not by trusting a process's word.
           the registry's image viewer shows the PNG (its pixels, counted
           on the screen), Right shows the folder's next file, a JPEG, `=`
           zooms a step and Escape quits it.
+  CHORD   each M3 chord, typed once, reaches prism-wm once and does what
+          it names: Alt+Enter and Alt+Shift+Enter add a terminal pane,
+          Alt+Space and Alt+\\ cycle the layout, Alt+] Alt+[ Alt+Tab and
+          Alt+Shift+Tab move the focus, Alt+Shift+[ and Alt+Shift+] move the
+          focused pane, Alt+2..Alt+0 show each empty desktop (the screen
+          changes on the first) and Alt+1 brings desktop 1's panes back.
 
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
@@ -306,6 +312,94 @@ VIEW_AREA = 160 * 120
 VIEW_ZOOMED_AREA = 200 * 150
 # The painted area may differ from the picture's by an edge row or column.
 VIEW_AREA_SLACK = 0.03
+# prism-wm's line for each chord it is sent, and for what the shown desktop
+# holds after each change (src/prism_wm.ritz).
+_WM_CHORD = re.compile(r"prism-wm: chord (\d+)$", re.M)
+_WM_SHOWN = re.compile(r"prism-wm: desktop (\d+) (\w+), (\d+) panes(?:, focus (\d+) of (\d+))?")
+TERMINAL_ASKED = "prism-wm: asked the session: launch prismterm"
+
+
+@dataclass(frozen=True)
+class Shown:
+    """What prism-wm said the shown desktop holds."""
+    desktop: int                        # 1..10
+    layout: str
+    panes: int
+    focus: tuple[int, int] | None       # (surface, client)
+
+
+def chords_fired(text: str) -> list[int]:
+    """The chord values prism-wm was sent, in order."""
+    return [int(m.group(1)) for m in _WM_CHORD.finditer(text)]
+
+
+def last_shown(text: str) -> Shown | None:
+    """The last state prism-wm reported, or None before it reported one."""
+    found = list(_WM_SHOWN.finditer(text))
+    if not found:
+        return None
+    m = found[-1]
+    focus = (int(m.group(4)), int(m.group(5))) if m.group(4) else None
+    return Shown(int(m.group(1)), m.group(2), int(m.group(3)), focus)
+
+
+@dataclass(frozen=True)
+class ChordStep:
+    """One chord of the CHORD phase: its keys, the value prism-wm is sent,
+    and what the desktop must show after it, given what it showed before
+    and the history of states."""
+    label: str
+    keys: str
+    action: int
+    expect: object                      # (before: Shown, history: list[Shown], now: Shown) -> bool
+
+
+def _added_pane(before: Shown, _h: list[Shown], now: Shown) -> bool:
+    return now.desktop == before.desktop and now.panes == before.panes + 1 and now.focus != before.focus
+
+
+def _layout(name: str):
+    return lambda before, _h, now: now.panes == before.panes and now.layout == name
+
+
+def _focus_moved(before: Shown, _h: list[Shown], now: Shown) -> bool:
+    return now.panes == before.panes and now.focus is not None and now.focus != before.focus
+
+
+def _focus_back(before: Shown, history: list[Shown], now: Shown) -> bool:
+    return _focus_moved(before, history, now) and len(history) >= 2 and now.focus == history[-2].focus
+
+
+def _pane_moved(before: Shown, _h: list[Shown], now: Shown) -> bool:
+    return now.panes == before.panes and now.focus == before.focus
+
+
+def _empty_desktop(n: int):
+    return lambda _b, _h, now: now.desktop == n and now.panes == 0
+
+
+def _desktop_one_back(_b: Shown, history: list[Shown], now: Shown) -> bool:
+    on_one = [h for h in history if h.desktop == 1]
+    return bool(on_one) and now.desktop == 1 and now.panes == on_one[-1].panes and now.focus == on_one[-1].focus
+
+
+# Action values are input/chords.ritz's ChordAction.
+CHORD_STEPS: tuple[ChordStep, ...] = (
+    ChordStep("Alt+Enter", "alt-ret", 1, _added_pane),
+    ChordStep("Alt+Shift+Enter", "alt-shift-ret", 2, _added_pane),
+    ChordStep("Alt+Space", "alt-spc", 3, _layout("columns")),
+    ChordStep("Alt+\\", "alt-backslash", 3, _layout("rows")),
+    ChordStep("Alt+]", "alt-bracket_right", 4, _focus_moved),
+    ChordStep("Alt+[", "alt-bracket_left", 5, _focus_back),
+    ChordStep("Alt+Tab", "alt-tab", 4, _focus_moved),
+    ChordStep("Alt+Shift+Tab", "alt-shift-tab", 5, _focus_back),
+    ChordStep("Alt+Shift+[", "alt-shift-bracket_left", 7, _pane_moved),
+    ChordStep("Alt+Shift+]", "alt-shift-bracket_right", 6, _pane_moved),
+) + tuple(
+    ChordStep(f"Alt+{n % 10}", f"alt-{n % 10}", 8 + n - 1, _empty_desktop(n)) for n in range(2, 11)
+) + (
+    ChordStep("Alt+1", "alt-1", 8, _desktop_one_back),
+)
 
 
 def wm_screen(text: str) -> tuple[int, int] | None:
@@ -320,8 +414,10 @@ def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None
     lines are still coming: the float, prismd's place, and calc's report of
     a window the size of that place."""
     floats = _FLOATS.search(text)
-    placed = _PLACED.search(text)
-    if floats is None or placed is None:
+    if floats is None:
+        return None
+    placed = next((m for m in _PLACED.finditer(text) if m.groups()[:2] == floats.groups()[:2]), None)
+    if placed is None:
         return None
     rect = tuple(int(g) for g in placed.groups()[2:])
     x, y, w, h = rect
@@ -343,9 +439,10 @@ def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None
     return True, f"calc floats at {x},{y} {w}x{h}, its fixed size, centred on {sw}x{sh}"
 
 
-def placed_rect(text: str) -> tuple[int, int, int, int] | None:
-    """The rect prismd last placed a surface at, or None."""
-    found = _PLACED.findall(text)
+def placed_rect(text: str, surface: tuple[str, str] | None = None) -> tuple[int, int, int, int] | None:
+    """The rect prismd last placed a surface at, or None; only the
+    (surface, client) named by `surface` when one is given."""
+    found = [g for g in _PLACED.findall(text) if surface is None or tuple(g[:2]) == surface]
     return tuple(int(g) for g in found[-1][2:]) if found else None
 
 
@@ -1027,6 +1124,7 @@ def selftest() -> int:
         (floated.replace("664,272", "0,0") + given, False),   # placed, not centred
         (floated.replace("272x356", "300x356") + given.replace("272x356, fixed", "300x356, fixed"), False),
         (floated.replace("prismd: placed surface 1 of 40 at 664,272", "prismd: placed surface 1 of 40 at 660,272"), None),
+        ("prismd: placed surface 1 of 12 at 0,0 1600x900\n" + floated + given, True),   # a pane placed first
         ("", None),
     ]
     for text, want in float_cases:
@@ -1036,6 +1134,44 @@ def selftest() -> int:
             return EXIT_FAIL
     if placed_rect(floated) != (664, 272, 272, 356) or placed_rect("") is not None:
         print(f"FAIL: selftest placed rect {placed_rect(floated)}")
+        return EXIT_FAIL
+    pane_after = floated + "prismd: placed surface 1 of 12 at 0,0 800x900\n"
+    if placed_rect(pane_after, ("1", "40")) != (664, 272, 272, 356):
+        print(f"FAIL: selftest placed rect of calc behind a pane's {placed_rect(pane_after, ('1', '40'))}")
+        return EXIT_FAIL
+    wm_log = ("prism-wm: desktop 1 tiled, 1 panes, focus 1 of 12\n"
+              "prism-wm: chord 1\nprism-wm: asked the session: launch prismterm\n"
+              "prism-wm: desktop 1 tiled, 2 panes, focus 1 of 51\n"
+              "prism-wm: chord 9\nprism-wm: desktop 2 tiled, 0 panes\n")
+    if chords_fired(wm_log) != [1, 9] or chords_fired("prism-wm: chord 12 does nothing in this session\n"):
+        print(f"FAIL: selftest chords fired {chords_fired(wm_log)}")
+        return EXIT_FAIL
+    if last_shown(wm_log) != Shown(2, "tiled", 0, None) or last_shown("") is not None:
+        print(f"FAIL: selftest last shown {last_shown(wm_log)}")
+        return EXIT_FAIL
+    one = Shown(1, "tiled", 1, (1, 12))
+    two = Shown(1, "tiled", 2, (1, 51))
+    step_cases = [
+        (CHORD_STEPS[0], one, [one], two, True),                                   # Alt+Enter adds a pane
+        (CHORD_STEPS[0], one, [one], one, False),                                  # nothing came
+        (CHORD_STEPS[2], two, [two], Shown(1, "columns", 2, (1, 51)), True),
+        (CHORD_STEPS[4], two, [two], Shown(1, "tiled", 2, (1, 12)), True),         # the focus moved
+        (CHORD_STEPS[5], Shown(1, "tiled", 2, (1, 12)), [two, Shown(1, "tiled", 2, (1, 12))], two, True),
+        (CHORD_STEPS[8], two, [two], two, True),                                   # moved, focus kept
+        (CHORD_STEPS[10], two, [two], Shown(2, "tiled", 0, None), True),           # Alt+2
+        (CHORD_STEPS[10], two, [two], Shown(3, "tiled", 0, None), False),
+        (CHORD_STEPS[-1], Shown(10, "tiled", 0, None), [two, Shown(10, "tiled", 0, None)], two, True),
+        (CHORD_STEPS[-1], Shown(10, "tiled", 0, None), [two, Shown(10, "tiled", 0, None)], one, False),
+    ]
+    for step, before, history, now, want in step_cases:
+        if step.expect(before, history, now) != want:
+            print(f"FAIL: selftest chord step {step.label} {before} -> {now}: want {want}")
+            return EXIT_FAIL
+    if [s.action for s in CHORD_STEPS[10:]] != list(range(9, 18)) + [8]:
+        print(f"FAIL: selftest desktop chord values {[s.action for s in CHORD_STEPS[10:]]}")
+        return EXIT_FAIL
+    if [s.keys for s in CHORD_STEPS[10:]] != [f"alt-{n}" for n in (2, 3, 4, 5, 6, 7, 8, 9, 0, 1)]:
+        print(f"FAIL: selftest desktop chord keys {[s.keys for s in CHORD_STEPS[10:]]}")
         return EXIT_FAIL
     canvas = _blank_rgb(8, 8, (10, 20, 30))
     if drawn_in(8, bytes(canvas), (2, 2, 3, 3)):
@@ -1684,7 +1820,8 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     state.send(qmp, CALC_SUM)
     if not _wait_line(state, qmp, CALC_ANSWER, since):
         return False
-    rect = placed_rect(_serial_since(state, since))
+    floated = _FLOATS.search(_serial_since(state, since))
+    rect = placed_rect(_serial_since(state, since), floated.groups()[:2] if floated else None)
     frame = state.shot(qmp)
     if rect is None or frame is None or not drawn_in(frame.width, frame.rgb, rect):
         print(f"FAIL: CALC the screen shows nothing drawn at calc's place {rect}")
@@ -1747,6 +1884,96 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def _settled(state: Watch, qmp: fbcon_screen.Qmp, what: str) -> int | None:
+    """The signature of the screen once two shots in a row agree."""
+    last: list[int | None] = [None]
+
+    def check(_q):
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        sig = _signature(frame)
+        if sig == last[0]:
+            return (sig,)
+        last[0] = sig
+        return None
+
+    got = state.wait(qmp, what, check)
+    return got[0] if got else None
+
+
+def _chord(state: Watch, qmp: fbcon_screen.Qmp, step: ChordStep, since: int,
+           history: list[Shown]) -> Shown | None:
+    """Type one chord, wait for prism-wm to report the change it names, and
+    check it was sent the chord once."""
+    fired = len(chords_fired(_serial_since(state, since)))
+    mark = len(_serial(state.serial_path))
+    before = history[-1]
+    state.send(qmp, step.keys)
+    if step.action in (1, 2) and not _wait_line(state, qmp, TERMINAL_ASKED, mark):
+        return None
+
+    def changed(_q):
+        now = last_shown(_serial_since(state, mark))
+        return now if now is not None and step.expect(before, history, now) else None
+
+    now = state.wait(qmp, f"{step.label} to change the desktop", changed)
+    if now is None:
+        print(f"FAIL: CHORD {step.label}: prism-wm last showed {last_shown(_serial_since(state, mark))}")
+        return None
+    sent = chords_fired(_serial_since(state, since))[fired:]
+    if sent != [step.action]:
+        print(f"FAIL: CHORD {step.label} reached prism-wm as {sent}, not once as {step.action}")
+        return None
+    return now
+
+
+def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """CHORD: every M3 chord in the split session, each once."""
+    start = state.wait(qmp, "prism-wm to tile the login's terminal",
+                       lambda _q: last_shown(_serial(state.serial_path)))
+    if start is None:
+        return False
+    if start.desktop != 1 or start.panes != 1:
+        print(f"FAIL: CHORD the login's desktop shows {start}, not one pane on desktop 1")
+        return False
+    since = len(_serial(state.serial_path))
+    history = [start]
+    desktop_one = None
+    empty = None
+    for step in CHORD_STEPS:
+        if step.label == "Alt+2":
+            desktop_one = _settled(state, qmp, "desktop 1 to settle")
+            if desktop_one is None:
+                return False
+        now = _chord(state, qmp, step, since, history)
+        if now is None:
+            return False
+        history.append(now)
+        focus = f", focus {now.focus[0]} of {now.focus[1]}" if now.focus else ""
+        print(f"CHORD {step.label}: desktop {now.desktop} {now.layout}, {now.panes} panes{focus}")
+        if step.label == "Alt+2":
+            empty = _settled(state, qmp, "desktop 2 to settle")
+            if empty is None or empty == desktop_one:
+                print("FAIL: CHORD Alt+2 left the screen as desktop 1 showed it")
+                return False
+            print("CHORD Alt+2 changed the screen: desktop 1's panes are gone")
+        if step.label == "Alt+1":
+            back = _settled(state, qmp, "desktop 1 to settle again")
+            if back is None or back == empty:
+                print("FAIL: CHORD Alt+1 left the screen empty")
+                return False
+            print("CHORD Alt+1 changed the screen: desktop 1's panes are back")
+    time.sleep(1.0)
+    sent = chords_fired(_serial_since(state, since))
+    want = [step.action for step in CHORD_STEPS]
+    if sent != want:
+        print(f"FAIL: CHORD prism-wm was sent {sent}, not each chord once: {want}")
+        return False
+    print(f"CHORD {len(want)} chords typed, {len(sent)} sent to prism-wm, each once")
+    return True
+
+
 def launch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -1760,9 +1987,12 @@ def launch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         if not _launch_calc(state, qmp):
             return EXIT_FAIL
+        if not _chords(state, qmp):
+            return EXIT_FAIL
         print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
               "and centred at its fixed size, and 12*3 showed 36; `open` showed a PNG in "
-              "the image viewer, Right showed a JPEG, = zoomed and Escape quit it")
+              "the image viewer, Right showed a JPEG, = zoomed and Escape quit it; every "
+              "M3 chord reached prism-wm once and tiled, focused, moved and switched")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
