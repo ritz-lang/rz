@@ -133,6 +133,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `parser_gen` | Recursive-descent parser. Generated. |
 | `ast` | AST node structs (`Expr`, `Stmt`, `FnDef`, `StructDef`, `Module`, ...) and kind constants. |
 | `ast_helpers` | AST constructors the grammar's actions call, the parser arena, type-alias and array-length folding, and AST queries used everywhere downstream. Hand-written (see below). |
+| `field_repeat` | A field name declared twice in one struct or struct-style variant, refused at the second (§9.1); the struct and variant actions call it. |
 | `ast_expr_syntax` | The grammar's expression actions: binary chains, casts, postfix, struct literals, numbers, match patterns, and the `TypeRef` the parser builds types into. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
 | `ast_type_syntax` | The grammar's type actions: fn-pointer types, type aliases, array-literal lengths, generic instance sites, tuple types. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
 | `const_float` | The value of a float const: its initializer folded as an integer expression when it is one, else at f64 (float and integer literals and consts, unary `-`, `+ - * /`, casts), with a cycle guard. Read by Sema's and the emitter's typing, every use site and the global initializers. |
