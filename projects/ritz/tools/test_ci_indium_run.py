@@ -41,6 +41,7 @@ Run with:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import socket
@@ -108,6 +109,67 @@ def _qemu_line(recipe: str) -> str:
         i += 1
         parts.append(lines[i])
     return " ".join(p.strip().rstrip("\\").strip() for p in parts)
+
+
+# The CPU a hand-run machine gets: lx runs its guests on the CPU's VMX or
+# SVM, so under KVM the host's, and under TCG harland's SVM CPU (accel.sh
+# HARLAND_SVM_CPU) with the BMI1 the image's code uses.
+KVM_WORDS = "-accel kvm -cpu host"
+TCG_SVM_CPU = "-cpu qemu64,+svm,+npt,"
+USER_TARGETS = ("run-uefi", "run-iso", "shell")
+DEBUG_TARGETS = ("debug", "debug-uefi")
+
+
+def _make_under(accel: str, target: str, *, dry_run: bool = True) -> subprocess.CompletedProcess:
+    """_make with ACCEL=accel in the environment, which wins over
+    accel.sh's KVM probe."""
+    cmd = ["make", "--no-print-directory", "-C", str(INDIUM)]
+    if dry_run:
+        cmd.append("-n")
+    cmd += [target, "OVMF_CODE=/x/OVMF_CODE.fd", "QEMU_DISPLAY="]
+    env = {**os.environ, "ACCEL": accel}
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+
+
+@pytest.mark.integration
+def test_hand_run_machines_give_the_guest_vmx_or_svm():
+    """`lx` and `linux` in `make shell` said `vcpu create failed: Cannot
+    allocate memory` on Haswell-v1, which has neither VMX nor SVM."""
+    for target in USER_TARGETS:
+        kvm = _qemu_line(_make_under("kvm", target).stdout)
+        assert KVM_WORDS in kvm, (target, kvm)
+        tcg = _qemu_line(_make_under("tcg", target).stdout)
+        assert f"-accel tcg {TCG_SVM_CPU}" in tcg, (target, tcg)
+        cpu = tcg.split(" -cpu ")[1].split()[0]
+        assert "+bmi1" in cpu.split(","), (target, cpu)
+        assert "Haswell" not in tcg and "Haswell" not in kvm, target
+
+
+@pytest.mark.integration
+def test_print_shell_qemu_is_the_shell_machines_cpu():
+    """The scripted boots (devbox_smoke.sh, rdb_smoke.sh) read the
+    accelerator from print-shell-qemu, the words `make shell` boots."""
+    for accel, words in (("kvm", KVM_WORDS), ("tcg", f"-accel tcg {TCG_SVM_CPU}")):
+        r = _make_under(accel, "print-shell-qemu", dry_run=False)
+        assert r.returncode == 0, r.stderr
+        assert words in " ".join(r.stdout.split()), r.stdout
+
+
+@pytest.mark.integration
+def test_debug_machines_stay_on_tcg_with_svm():
+    """`-d int` logs only under TCG; the guest still gets SVM for lx."""
+    for target in DEBUG_TARGETS:
+        qemu = _qemu_line(_make_under("kvm", target).stdout)
+        assert f"-accel tcg {TCG_SVM_CPU}" in qemu, (target, qemu)
+
+
+@pytest.mark.unit
+def test_smoke_scripts_take_the_accelerator_from_the_machine():
+    """No script rewrites the shell machine's CPU: the Makefile chose it."""
+    for script in ("devbox_smoke.sh", "rdb_smoke.sh"):
+        text = (INDIUM / "tools" / script).read_text()
+        assert "Haswell" not in text, script
+        assert "print-shell-qemu" in text, script
 
 
 @pytest.mark.integration

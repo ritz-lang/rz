@@ -133,24 +133,13 @@ qemu-img create -q -f qcow2 "$SESSION_STORAGE" "$STORAGE_BYTES" \
 mapfile -t QEMU_ARGV < <(make -s -C "$INDIUM_DIR" print-shell-qemu \
     OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SESSION_STORAGE") \
     || { echo "FAIL: make print-shell-qemu failed"; exit 1; }
+# The machine chose its accelerator (tools/qemu_accel.sh): KVM where it
+# works, else TCG.
 MODE=TCG
-if ( exec 3<>/dev/kvm ) 2>/dev/null \
-    && printf 'quit\n' | timeout 60 qemu-system-x86_64 -accel kvm -machine none \
-        -display none -nodefaults -monitor stdio >/dev/null 2>&1; then
-    REWRITTEN=()
-    i=0
-    while [ "$i" -lt "${#QEMU_ARGV[@]}" ]; do
-        if [ "${QEMU_ARGV[$i]}" = "-cpu" ] && [ "${QEMU_ARGV[$((i + 1))]:-}" = "Haswell-v1" ]; then
-            REWRITTEN+=("-accel" "kvm" "-cpu" "host")
-            i=$((i + 2))
-        else
-            REWRITTEN+=("${QEMU_ARGV[$i]}")
-            i=$((i + 1))
-        fi
-    done
-    QEMU_ARGV=("${REWRITTEN[@]}")
-    MODE=KVM
-else
+for word in "${QEMU_ARGV[@]}"; do
+    if [ "$word" = kvm ]; then MODE=KVM; fi
+done
+if [ "$MODE" = TCG ]; then
     if [ "${REQUIRE_KVM:-0}" = "1" ]; then
         echo "SKIP: KVM unavailable (REQUIRE_KVM=1)"
         exit 0

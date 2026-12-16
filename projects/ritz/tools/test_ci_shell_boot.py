@@ -465,7 +465,10 @@ def test_a_scripted_session_passes(tree):
     assert "block keys wiped before reboot" in (keep / "reboot.log").read_text()
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "baudbase=921600" in argv and "isa-serial" in argv and "-display none" in argv
-    assert "rdb" not in argv and "0x2f8" not in argv, "no COM2 unless RDB_PIPE asks"
+    # The chardev's id, not a bare "rdb": mkdtemp's random socket directory
+    # can spell it.
+    assert "id=rdb" not in argv and "chardev=rdb" not in argv and "0x2f8" not in argv, \
+        "no COM2 unless RDB_PIPE asks"
 
 
 @pytest.mark.integration

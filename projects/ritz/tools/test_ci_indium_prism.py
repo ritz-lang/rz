@@ -177,7 +177,9 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     # KVM where QEMU starts under it, else TCG: the line runs
     # through tools/prism_qemu.sh, which appends harland's accel.sh choice,
     # and names no accelerator or CPU of its own.
-    assert "./tools/prism_qemu.sh Haswell-v1" in r.stdout, r.stdout
+    # Its TCG CPU is harland's SVM CPU with BMI1, so lx has a guest backend.
+    assert "./tools/prism_qemu.sh qemu64,+svm,+npt," in r.stdout, r.stdout
+    assert "+bmi1" in r.stdout.split("./tools/prism_qemu.sh ")[1].split()[0], r.stdout
     words = qemu.split()
     assert not {"-cpu", "-accel", "-enable-kvm"} & set(words), qemu
     for accel, args in (("kvm", "-accel kvm -cpu host"), ("tcg", "-accel tcg -cpu Haswell-v1")):

@@ -33,17 +33,34 @@ import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, Mail }
 
 # Why a guest did not run to an exit code.
 pub enum RunError
-    NoVirt(Errno)           # the host refused a VM: no SVM or VMX, or it is off
+    NoHardware              # the host's CPU has no SVM or VMX at all
+    NoVirt(Errno)           # the host refused a VM: why
     Memory(u64, PlanError)  # the guest memory asked for, in bytes, has no plan
     Guest(StrView)          # the guest could not be built, or stopped without an exit word
     Host(StrView, Errno)    # a host call failed: which one, and why
 
 const MISMATCH_FIX: StrView = "fix: rebuild the image so /bin/linux and /bin/lxk.elf come from one lx"
+const NO_HARDWARE: StrView = "this machine has no hardware virtualisation (VMX or SVM); lx needs one"
+const NO_HARDWARE_FIX: StrView = "fix: run on a CPU with VMX or SVM: under qemu, `-accel kvm -cpu host`, or `+svm,+npt` on TCG"
+
+# Why the host refused a VM. The kernel answers NoDev on a CPU with
+# neither SVM nor VMX.
+pub fn vm_refused(e: Errno) -> RunError
+    match e
+        Errno.NoDev => RunError.NoHardware
+        _ => RunError.NoVirt(e)
+
+# Why the host refused a vCPU of a VM it made.
+pub fn vcpu_refused(e: Errno) -> RunError
+    match e
+        Errno.NoDev => RunError.NoHardware
+        _ => RunError.Host("vcpu create", e)
 
 impl RunError
     pub fn describe(self: RunError) -> String
         var out: String = string_new()
         match self
+            NoHardware => out.push_str(NO_HARDWARE)
             NoVirt(e) => format_into(@&out, "no virtual machine: {e.message()}")
             Memory(bytes, e) =>
                 match e
@@ -64,6 +81,7 @@ impl RunError
         if self.guest_stopped()
             return "fix: the host's serial log has its `[vm] exit` line; report it with that"
         match self
+            NoHardware => NO_HARDWARE_FIX
             NoVirt(_) => "fix: turn on SVM or VMX, or give qemu `+svm,+npt`"
             Memory(_, _) => "fix: set LX_MEMORY_MIB to whole MiB from 1 to 1024, or unset it"
             Guest(_) => MISMATCH_FIX
@@ -80,6 +98,7 @@ impl RunError
                 match e
                     Errno.Io | Errno.Fault => true
                     _ => false
+            NoHardware => false
             NoVirt(_) => false
             Memory(_, _) => false
             Guest(_) => false
@@ -447,8 +466,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     put_u64_at(mapped, RESUME_GPA, 0)
     let vm: i64 = match vm_create()
         Ok(id) => id
-        Err(e) =>
-            return Err(RunError.NoVirt(e))
+        Err(e) => return Err(vm_refused(e))
     defer release_vm(vm)
     var handles: [CPU_LIMIT]i64
     let all: [i64] = @handles
@@ -456,7 +474,7 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
     for cpu in 0..cpus.len
         cpus[cpu] = match vcpu_create(vm)
             Ok(id) => id
-            Err(e) => return Err(RunError.Host("vcpu create", e))
+            Err(e) => return Err(vcpu_refused(e))
     match vm_map(vm, WINDOW_GPA, mapped.ptr as u64, plan.window_bytes())
         Ok(_) => pass
         Err(e) =>
