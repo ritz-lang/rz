@@ -138,7 +138,7 @@ def test_loader_writes_the_flags_version_and_both_options():
     loader = _imports_from(_code(BOOT_MAIN), "boot_abi.handoff")
     assert {"HARLAND_BOOT_VERSION", "HARLAND_BOOT_FLAG_NET_SELFTEST",
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= loader
-    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 4
+    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 5
     assert "boot_info.version = HARLAND_BOOT_VERSION" in _fn_body(_code(BOOT_MAIN), "build_boot_info")
 
 

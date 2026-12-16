@@ -113,7 +113,10 @@ def test_pmm_reserves_the_whole_kernel_image():
     main = (KERNEL_SRC / "main.ritz").read_text()
     assert re.search(r"^extern var __kernel_virt_end: u8$", main, re.M), "main.ritz"
     calls = re.findall(r"^\s+pmm_reserve_kernel\((.*)\)$", main, re.M)
-    assert calls and all(c == "kernel_phys_end()" for c in calls), calls
+    # The UEFI loader may hold only the boot sections of the linked image
+    # (it relocated the rest), so that branch reserves what the loader holds.
+    assert sorted(calls) == ["harland_boot_info.image_end(kernel_phys_end())",
+                             "kernel_phys_end()"], calls
     end = _fn(KERNEL_SRC / "main.ritz", "kernel_phys_end")
     assert "@__kernel_virt_end as u64 - KERNEL_VIRT_BASE" in end, end
 
