@@ -4,16 +4,18 @@
 #
 # Writes land in the cache and become durable only at a flush; a power loss
 # discards whatever was not flushed. A write can fail before it lands or
-# tear at a sector, every write from a chosen one on can fail, a flush can
-# lie about having committed, and a read can return a rotted byte.
-# Everything is explicit, so a test names the fault it injects and the
-# failure replays exactly.
+# tear at a sector, every write from a chosen one on can fail, a write can
+# land at the wrong address, a flush can lie about having committed, a read
+# can fail or return a rotted byte, and a device can come back holding an
+# earlier durable state. Everything is explicit, so a test names the fault
+# it injects and the failure replays exactly.
 #
 # Read and write take a byte view of whole sectors and return a named
 # error; the caller does its own block-to-sector arithmetic.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 
 pub const SIM_SECTOR_SIZE: i64 = 512
 pub const SIM_SECTORS_PER_BLOCK: i64 = 8 # 4 KiB blocks
@@ -24,6 +26,31 @@ pub enum IoError
     Offline
     OutOfRange
     Failed
+
+# How long a read failure lasts.
+pub enum Lasting
+    Once                        # the next read that touches the range fails
+    ForGood                     # every read fails until clear_read_faults()
+
+# Which write call a misdirection takes.
+pub enum WriteAim
+    Call(i64)                   # the k-th write call from now, 1 the next
+    Lba(i64)                    # the next write call that starts at this sector
+
+# A run of sectors that does not read.
+struct BadRead
+    first: i64
+    count: i64
+    lasting: Lasting
+
+# A write call that lands at `to` instead of its own sector.
+struct Misdirect
+    aim: WriteAim
+    to: i64
+
+# The durable bytes of a device at one moment, to bring it back with.
+pub struct SimImage
+    media: Vec<u8>
 
 pub struct SimDevice
     media: Vec<u8>            # what survives a power loss
@@ -39,6 +66,8 @@ pub struct SimDevice
     lied: bool                # a flush lied: clean sectors may differ from the media
     rot_at: i64               # byte offset a read flips, or SIM_NO_ROT
     rot_mask: u8
+    bad_reads: Vec<BadRead>
+    misdirect: Option<Misdirect>
     flushes: i64
 
 pub fn sim_new(sectors: i64) -> SimDevice
@@ -56,6 +85,8 @@ pub fn sim_new(sectors: i64) -> SimDevice
         lied: false,
         rot_at: SIM_NO_ROT,
         rot_mask: 0,
+        bad_reads: vec_new<BadRead>(),
+        misdirect: None,
         flushes: 0,
     }
 
@@ -110,6 +141,70 @@ impl SimDevice
             unreachable("damage lies outside the device")
         self.media.set(byte_off, self.media.get(byte_off) ^ mask)
         self.cache.set(byte_off, self.cache.get(byte_off) ^ mask)
+
+    # Fail reads that touch the `count` sectors from `first` with
+    # IoError.Failed, once or for good.
+    pub fn fail_reads(self: @&SimDevice, first: i64, count: i64, lasting: Lasting)
+        self.bad_reads.push(BadRead { first: first, count: count, lasting: lasting })
+
+    # Every sector reads again.
+    pub fn clear_read_faults(self: @&SimDevice)
+        self.bad_reads.clear()
+
+    # The write call `aim` names lands at sector `to`, whole, and reports
+    # success; the sectors it was meant for keep their old bytes.
+    pub fn misdirect(self: @&SimDevice, aim: WriteAim, to: i64)
+        self.misdirect = Some(Misdirect { aim: aim, to: to })
+
+    # The durable bytes as they stand: what a device taken away now would
+    # hold when it comes back.
+    pub fn snapshot(self: @SimDevice) -> SimImage
+        SimImage { media: self.media.clone() }
+
+    # Bring the device back online holding `img`, as a disk that missed
+    # every write since the snapshot: its cache matches its media.
+    pub fn return_stale(self: @&SimDevice, img: @SimImage)
+        if img.media.len() != self.media.len()
+            unreachable("an image of another device")
+        self.media = img.media.clone()
+        self.cache = img.media.clone()
+        self.dirty = vec_zeroed<u8>(self.sectors)
+        self.lied = false
+        self.offline = false
+
+    # True when a read of `count` sectors from `lba` touches a bad run; a
+    # Once run it touches reads again afterwards.
+    fn read_fails(self: @&SimDevice, lba: i64, count: i64) -> bool
+        var failed: bool = false
+        var i: i64 = 0
+        while i < self.bad_reads.len()
+            let bad: BadRead = self.bad_reads[i]
+            if bad.first < lba + count and lba < bad.first + bad.count
+                failed = true
+                match bad.lasting
+                    Lasting.Once =>
+                        self.bad_reads.remove_at(i)
+                        continue
+                    Lasting.ForGood => pass
+            i += 1
+        failed
+
+    # The sector a write call meant for `lba` lands at, spending the
+    # misdirection when this call is the one it aims at.
+    fn landing(self: @&SimDevice, lba: i64) -> i64
+        let m: Misdirect = match self.misdirect
+            Some(found) => found
+            None => return lba
+        let hit: bool = match m.aim
+            WriteAim.Call(k) =>
+                if k > 1
+                    self.misdirect = Some(Misdirect { aim: WriteAim.Call(k - 1), to: m.to })
+                k <= 1
+            WriteAim.Lba(at) => at == lba
+        if not hit
+            return lba
+        self.misdirect = None
+        m.to
 
     pub fn flush_count(self: @SimDevice) -> i64
         self.flushes
@@ -166,6 +261,8 @@ impl SimDevice
         let count: i64 = into.len / SIM_SECTOR_SIZE
         if lba > self.sectors - count
             return Err(IoError.OutOfRange)
+        if self.read_fails(lba, count)
+            return Err(IoError.Failed)
         let base: i64 = lba * SIM_SECTOR_SIZE
         let src: [u8] = self.cache[base..base + into.len]
         for i in 0..into.len
@@ -175,18 +272,21 @@ impl SimDevice
             into[i] = b
         Ok(())
 
-    pub fn write(self: @&SimDevice, lba: i64, from: [u8]) -> Result<(), IoError>
+    pub fn write(self: @&SimDevice, aimed: i64, from: [u8]) -> Result<(), IoError>
         if self.offline
             return Err(IoError.Offline)
-        if lba < 0 or from.len % SIM_SECTOR_SIZE != 0
+        if aimed < 0 or from.len % SIM_SECTOR_SIZE != 0
             return Err(IoError.OutOfRange)
         let count: i64 = from.len / SIM_SECTOR_SIZE
-        if lba > self.sectors - count
+        if aimed > self.sectors - count
             return Err(IoError.OutOfRange)
         if self.write_calls == 0
             return Err(IoError.Failed)
         if self.write_calls > 0
             self.write_calls -= 1
+        let lba: i64 = self.landing(aimed)
+        if lba < 0 or lba > self.sectors - count
+            unreachable("a write misdirected off the device")
         self.writes += 1
         for s in 0..count
             let base: i64 = (lba + s) * SIM_SECTOR_SIZE

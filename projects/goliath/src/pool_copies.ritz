@@ -1,0 +1,221 @@
+# pool_copies: a pool's state read from whichever device holds it whole, and
+# a device that missed groups brought back up to it (docs/GOLIATH2_FORMAT.md
+# sections 2, 3 and 10)
+#
+# Every device of a set holds every block. A state's tree, its chunk table
+# and each chunk's bitmap are taken from the first device whose copy
+# verifies, so a device that rotted, lost a write or came back stale costs
+# nothing while another holds the state. A device whose own labels are
+# older than the newest state missed groups: `resilver` copies over it each
+# block the held states reach, and each bitmap page the newest table
+# believes, that it holds differently from the device that verified.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { DeviceError, LabelDevice, RingScan, ring_scan }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun }
+import goliath.chunk { ChunkItem }
+import goliath.chunk_table { ChunkTable, chunk_table_open }
+import goliath.tree { NodeStore }
+import goliath.pool { PoolError, block_byte }
+import goliath.pool_check { Finding, Held, state_runs }
+
+# A device of the set and a block on it.
+pub struct CopyAt
+    copy: i64
+    at: Laddr
+
+# The device a finding names and the block it names there, when it names
+# a node or a record.
+pub fn finding_copy(f: @Finding) -> Option<CopyAt>
+    match *f
+        Finding.Unreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.Node(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.RecordUnreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
+        Finding.Record(d, at) => Some(CopyAt { copy: d, at: at })
+        Finding.Gang(d, at, _) => Some(CopyAt { copy: d, at: at })
+        _ => None
+
+# True for a fault that leaves unknown which blocks a state holds. A file
+# record whose bytes do not read or verify is not one: its Extent item
+# names its blocks, and a read of it is refused Damaged (damage.ritz), so
+# a lost record never keeps the pool from mounting.
+fn hides_runs(f: @Finding) -> bool
+    match *f
+        Finding.Record(_, _) => false
+        Finding.RecordUnreadable(_, _, _) => false
+        _ => true
+
+# What a state holds, read from the device all of it verified on.
+pub struct StateRuns
+    held: Held
+    from: i64
+    suspect: Vec<Laddr>         # records whose copy on `from` did not verify
+
+impl StateRuns
+    # True for a run a resilver leaves alone: an intent log block, which
+    # the log's reads take from whichever copy continues its chain, or a
+    # record `from` does not hold either.
+    fn keeps(self: @StateRuns, start: i64) -> bool
+        for r in 0..self.held.log_runs.len()
+            if self.held.log_runs[r].start == start
+                return true
+        for i in 0..self.suspect.len()
+            if self.suspect[i].base().block as i64 == start
+                return true
+        false
+
+# The runs `uber` holds, its tree read from the first device on which all
+# of it verifies; the first device's first fault when it verifies on none.
+pub fn runs_of<D: LabelDevice + NodeStore>(
+    devs: [D],
+    uber: @Uberblock,
+) -> Result<StateRuns, Finding>
+    var first: Option<Finding> = None
+    for d in 0..devs.len
+        var findings: Vec<Finding> = vec_new<Finding>()
+        var held: Held = Held.new()
+        state_runs<D>(devs, d, uber, @&findings, @&held)
+        var fault: Option<Finding> = None
+        var suspect: Vec<Laddr> = vec_new<Laddr>()
+        for i in 0..findings.len()
+            if hides_runs(@findings[i])
+                fault = Some(findings[i])
+                break
+            match finding_copy(@findings[i])
+                Some(seen) => suspect.push(seen.at)
+                None => pass
+        match fault
+            Some(f) =>
+                if first.is_none()
+                    first = Some(f)
+            None => return Ok(StateRuns { held: held, from: d, suspect: suspect })
+    match first
+        Some(fault) => Err(fault)
+        None => unreachable("pool_devices refuses an empty set")
+
+# The chunk table `uber` names, from the first device whose copy verifies:
+# a device that missed groups holds an older table there, or none. When
+# none does, the first device's failure.
+pub fn load_table<D: LabelDevice>(devs: [D], uber: @Uberblock) -> Result<ChunkTable, PoolError>
+    let table_byte: i64 = match block_byte(uber.bootstrap[0].block, 1, devs[0].byte_count())
+        Some(b) => b
+        None => return Err(PoolError.Io(DeviceError.OutOfRange))
+    var first: Option<PoolError> = None
+    var block: [4096]u8 = [0; 4096]
+    for d in 0..devs.len
+        let failure: PoolError = match devs[d].read_at(table_byte, @block)
+            Ok(_) =>
+                match chunk_table_open(@block, uber.txg)
+                    Ok(t) => return Ok(t)
+                    Err(why) => PoolError.Table(why)
+            Err(why) => PoolError.Io(why)
+        if first.is_none()
+            first = Some(failure)
+    match first
+        Some(why) => Err(why)
+        None => unreachable("pool_devices refuses an empty set")
+
+# A chunk's bitmap and the device it was loaded from.
+pub struct LoadedBitmap
+    bitmap: ChunkBitmap
+    from: i64
+
+# The bitmap of chunk `item`, from the first device whose header holds a
+# copy of each page that `item` believes, read through `header`. When none
+# does, the first device's failure.
+pub fn load_bitmap<D: LabelDevice>(
+    devs: [D],
+    item: @ChunkItem,
+    chunk_blocks: i64,
+    header: [u8],
+) -> Result<LoadedBitmap, PoolError>
+    let at: i64 = match block_byte(item.stripes[0].block, chunk_blocks, devs[0].byte_count())
+        Some(b) => b
+        None => return Err(PoolError.Io(DeviceError.OutOfRange))
+    var first: Option<PoolError> = None
+    for d in 0..devs.len
+        let failure: PoolError = match devs[d].read_at(at, header)
+            Ok(_) =>
+                match ChunkBitmap.load(chunk_blocks, item, header)
+                    Ok(bm) => return Ok(LoadedBitmap { bitmap: bm, from: d })
+                    Err(why) => PoolError.Space(why)
+            Err(why) => PoolError.Io(why)
+        if first.is_none()
+            first = Some(failure)
+    match first
+        Some(why) => Err(why)
+        None => unreachable("pool_devices refuses an empty set")
+
+# True for each device whose own labels hold no state as new as `txg`: a
+# device that missed groups while it was away, or whose labels do not read.
+pub fn lagging<D: LabelDevice>(devs: [D], txg: u64) -> Vec<bool>
+    var out: Vec<bool> = vec_new<bool>()
+    for d in 0..devs.len
+        var scan: RingScan = RingScan.new()
+        let behind: bool = match ring_scan<D>(@&devs[d], @&scan)
+            Ok(_) =>
+                match scan.choice()
+                    Ok(newest) => newest.txg < txg
+                    Err(_) => true
+            Err(_) => true
+        out.push(behind)
+    out
+
+# A bitmap page's believed block and the device its copy was loaded from.
+pub struct PageCopy
+    from: i64
+    at: Laddr
+
+# Copy the `blocks` at `at` from device `from` over device `stale` when
+# `stale` holds them differently or cannot read them. Nothing is copied
+# when `from` cannot read them either.
+fn resilver_run<D: LabelDevice>(
+    devs: [D],
+    stale: i64,
+    from: i64,
+    at: Laddr,
+    blocks: i64,
+) -> Result<(), DeviceError>
+    let byte: i64 = match block_byte(at.block, blocks, devs[from].byte_count())
+        Some(b) => b
+        None => return Err(DeviceError.OutOfRange)
+    let len: i64 = blocks * BLOCK_SIZE
+    var good: Vec<u8> = vec_zeroed<u8>(len)
+    let want: [u8] = good[0..len]
+    if devs[from].read_at(byte, want).is_err()
+        return Ok(())
+    var held: Vec<u8> = vec_zeroed<u8>(len)
+    let have: [u8] = held[0..len]
+    if devs[stale].read_at(byte, have).is_ok() and have.eq(@want)
+        return Ok(())
+    devs[stale].write_at(byte, want)
+
+# Bring device `stale` up to `states` and to the bitmap `pages` believed:
+# each run a state holds and each page, as the device it was read from
+# holds it; then flush it. The blocks are ones the states reach, so
+# nothing else is written there before the next commit frees them.
+pub fn resilver<D: LabelDevice>(
+    devs: [D],
+    stale: i64,
+    states: [StateRuns],
+    pages: [PageCopy],
+) -> Result<(), DeviceError>
+    for s in 0..states.len
+        let state: @StateRuns = @states[s]
+        if state.from == stale
+            continue
+        for r in 0..state.held.runs.len()
+            let run: BlockRun = state.held.runs[r]
+            if state.keeps(run.start)
+                continue
+            resilver_run<D>(devs, stale, state.from, Laddr { block: run.start as u64 }, run.count)?
+    for page in pages
+        if page.from != stale
+            resilver_run<D>(devs, stale, page.from, page.at, 1)?
+    devs[stale].flush()

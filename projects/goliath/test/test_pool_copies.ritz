@@ -1,0 +1,166 @@
+# A pool's state read from the device that holds it whole, and a device
+# that missed groups resilvered from it: on a Mirror(2) pool whose side 0
+# came back holding an older state.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.pool { PoolError, SMALL_CHUNK_BLOCKS }
+import goliath.pool_check { Finding, held_states }
+import goliath.pool_copies {
+    PageCopy, StateRuns, LoadedBitmap, finding_copy, runs_of, load_table, load_bitmap, lagging,
+    resilver
+}
+import goliath.chunk_bitmap { bitmap_header_blocks }
+import goliath.chunk_table { ChunkTable }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { ring_import }
+import goliath.file_data { file_create, file_write }
+import test.support.sim_device { SimImage }
+import test.support.sim_labels { SimLabels }
+import test.support.file_volume { owner, at, bytes_of }
+import test.support.sim_pool { formatted_set, opened, findings, small_records }
+
+const STALE: i64 = 0
+
+# Devices of a Mirror(2) pool whose side STALE holds the pool's first
+# committed group while the other side holds the two after it.
+[[test_helper]]
+fn stale_set() -> Vec<SimLabels>
+    var g = opened(formatted_set(2))
+    var img: SimImage = g.device().device(STALE).sim.snapshot()
+    for round in 0..3
+        let ino: u64 = 2 + round as u64
+        match file_create(@&g, ino, @owner(), at(1))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "create"
+        let data: Vec<u8> = bytes_of(5000, round)
+        match file_write(@&g, ino, 0, data[0..5000], at(2), small_records())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "write"
+        match g.commit()
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "commit"
+        if round == 0
+            img = g.device().device(STALE).sim.snapshot()
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[STALE].sim.return_stale(@img)
+    devs
+
+[[test_helper]]
+fn newest(devs: [SimLabels]) -> Uberblock
+    match ring_import<SimLabels>(devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    unreachable("the assert stops the test")
+        Err(_) =>
+            assert false, "import"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn table_of(devs: [SimLabels], uber: @Uberblock) -> ChunkTable
+    match load_table<SimLabels>(devs, uber)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the table verifies on the side that stayed"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_pool_copies_lagging_names_only_the_side_that_missed_groups() -> i32
+    var devs: Vec<SimLabels> = stale_set()
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let behind: Vec<bool> = lagging<SimLabels>(set, newest(set).txg)
+    assert behind.len() == 2, "one answer a device"
+    assert behind[STALE], "the stale side lags"
+    assert not behind[1], "the side that stayed does not"
+    0
+
+[[test]]
+fn test_pool_copies_state_and_table_come_from_the_side_that_verifies() -> i32
+    var devs: Vec<SimLabels> = stale_set()
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let uber: Uberblock = newest(set)
+    match runs_of<SimLabels>(set, @uber)
+        Ok(found) =>
+            assert found.from == 1, "the tree verifies on side 1"
+            assert found.held.runs.len() > 0, "and holds blocks"
+        Err(_) =>
+            assert false, "one side holds the state"
+    let table: ChunkTable = table_of(set, @uber)
+    assert table.items.len() > 0, "the table names the chunks"
+    match load_table<SimLabels>(set[STALE..STALE + 1], @uber)
+        Ok(_) =>
+            assert false, "the stale side holds no table of the newest state"
+        Err(why) =>
+            match why
+                PoolError.Table(_) => pass
+                _ =>
+                    assert false, "a table that does not verify"
+    match runs_of<SimLabels>(set[STALE..STALE + 1], @uber)
+        Ok(_) =>
+            assert false, "the stale side does not hold the newest tree"
+        Err(fault) =>
+            match finding_copy(@fault)
+                Some(found) =>
+                    assert found.copy == 0, "names the one device it read"
+                None =>
+                    assert false, "names the copy that did not verify"
+    0
+
+[[test]]
+fn test_pool_copies_resilver_brings_the_stale_side_up_to_every_held_state() -> i32
+    var devs: Vec<SimLabels> = stale_set()
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let uber: Uberblock = newest(set)
+    let states: Vec<Uberblock> = held_states<SimLabels>(set, @uber)
+    var reach: Vec<StateRuns> = vec_new<StateRuns>()
+    for s in 0..states.len()
+        match runs_of<SimLabels>(set, @states[s])
+            Ok(found) => reach.push(found)
+            Err(_) =>
+                assert false, "each held state verifies on a side"
+    let table: ChunkTable = table_of(set, @uber)
+    let start: u64 = table.items[0].stripes[0].block
+    var header: Vec<u8> = vec_zeroed<u8>(bitmap_header_blocks(SMALL_CHUNK_BLOCKS) * BLOCK_SIZE)
+    var pages: Vec<PageCopy> = vec_new<PageCopy>()
+    match load_bitmap<SimLabels>(set, @table.items[0], SMALL_CHUNK_BLOCKS, header[0..header.len()])
+        Ok(loaded) =>
+            assert loaded.from == 1, "the bitmap verifies on side 1"
+            for p in 0..loaded.bitmap.page_count()
+                let page: Laddr = Laddr { block: start + loaded.bitmap.loaded_block(p) as u64 }
+                pages.push(PageCopy { from: loaded.from, at: page })
+        Err(_) =>
+            assert false, "a side holds the bitmap"
+    let before: Vec<Finding> = findings(set)
+    assert before.len() > 1, "the stale side holds old blocks"
+    let states_held: [StateRuns] = span_from_vec<StateRuns>(@reach)
+    match resilver<SimLabels>(set, STALE, states_held, span_from_vec<PageCopy>(@pages))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "resilver writes the stale side"
+    let after: Vec<Finding> = findings(set)
+    assert after.len() == 1, "only its labels lag"
+    match after[0]
+        Finding.Copies(_, _) => pass
+        _ =>
+            assert false, "the labels' copies of the newest state"
+    0
+
+[[test]]
+fn test_pool_copies_finding_copy_names_a_copy_only_for_a_node_or_record() -> i32
+    let block: Laddr = Laddr { block: 9 }
+    match finding_copy(@Finding.Record(1, block))
+        Some(found) =>
+            assert found.copy == 1, "the device"
+            assert found.at.block == 9, "the block"
+        None =>
+            assert false, "a record names its copy"
+    assert finding_copy(@Finding.Copies(1, 2)).is_none(), "a ring finding names none"
+    0
