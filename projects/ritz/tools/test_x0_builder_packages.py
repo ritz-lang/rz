@@ -1,7 +1,9 @@
-"""deckard and z8 as non-blocking builder-matrix packages (AGAST #5194).
+"""deckard as a non-blocking builder-matrix package (AGAST #5194).
 
-Each lives in the monorepo but outside the workspace sweep (rz.toml
-[workspace.exclude]) until its epic fills it in. Their gate is the builder
+It lives in the monorepo but outside the workspace sweep (rz.toml
+[workspace.exclude]) until its epic fills it in. z8 was the second such
+package until tempest depended on it (AGAST #5978): a path dependency of a
+swept package is swept itself. Their gate is the builder
 matrix after merge: a failure does not gate a merge or turn main red, and it
 prints a ready-to-file AGAST summary tagged with the package's epic.
 
@@ -32,13 +34,7 @@ MAIN_YML = REPO_ROOT / ".github" / "workflows" / "main.yml"
 REPORT_SCRIPT = REPO_ROOT / ".github" / "scripts" / "report_builder_failure.py"
 
 #: The packages and the epic each one's failures are tagged with.
-PACKAGE_EPICS = {"deckard": 5181, "z8": 5183}
-
-#: Packages still on the K0/Y0/Z0 skeleton: an ArgSpec wiring -h/--help and
-#: -V/--version. deckard outgrew it at DM1: its entry point
-#: parses git subcommands itself, with no ArgSpec.
-SKELETON_PACKAGES = ("z8",)
-
+PACKAGE_EPICS = {"deckard": 5181}
 
 def _load(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -84,24 +80,6 @@ def test_each_package_is_a_bin_with_a_library_and_a_test(name, epic):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", SKELETON_PACKAGES)
-def test_each_skeleton_package_wires_the_help_and_version_switches(name):
-    pkg = REPO_ROOT / "projects" / name
-    main = (pkg / "src" / "main.ritz").read_text()
-    if 'switch(\'h\', "help"' in main:
-        assert 'switch(\'V\', "version"' in main
-        return
-    # A package that has its own CLI module (z8)
-    # keeps the switches there and delegates from main; check that module.
-    cli = pkg / "lib" / "cli.ritz"
-    assert cli.is_file(), (
-        f"{name}: src/main.ritz has no -h/-V switches and no lib/cli.ritz")
-    text = cli.read_text()
-    for flag in ("-h", "--help", "-V", "--version"):
-        assert flag in text, f"{name}: lib/cli.ritz does not handle {flag}"
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("name,epic", sorted(PACKAGE_EPICS.items()))
 def test_the_workspace_excludes_it_with_its_gate_and_epic(name, epic):
     exclude = tomllib.loads(RZ_TOML.read_text())["workspace"]["exclude"]
@@ -116,7 +94,7 @@ def test_the_workspace_excludes_it_with_its_gate_and_epic(name, epic):
 
 @pytest.mark.unit
 def test_the_matrix_runs_buddhafinger_and_the_skeleton_packages():
-    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger", "deckard", "z8")
+    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger", "deckard")
     entries = builder_matrix.matrix_entries()
     assert [e["package"] for e in entries] == list(builder_matrix.MATRIX_PACKAGES)
     for entry in entries:
@@ -129,7 +107,7 @@ def test_the_woodpecker_pipeline_is_regenerated_with_the_new_steps():
     pipeline = (REPO_ROOT / ".woodpecker" / "builder.yml").read_text()
     assert pipeline == wanted
     names = [s["name"] for s in yaml.safe_load(pipeline)["steps"]]
-    assert names == ["wait-for-image", "buddhafinger", "deckard", "z8"]
+    assert names == ["wait-for-image", "buddhafinger", "deckard"]
 
 
 @pytest.mark.unit
@@ -186,33 +164,33 @@ def test_the_failure_report_names_the_package_epic_and_dedup_key(tmp_path):
                    "test/test_deckard_objects.ritz (1 failed) | 2 file(s) passed, "
                    "7 tests passed\n")
     test_failed = {
-        "package": "z8", "ok": False, "build": {"exit": 0},
+        "package": "deckard", "ok": False, "build": {"exit": 0},
         "test": {"passed": 3, "failed": 1},
     }
-    text = reporter.report_text(test_failed, "projects/z8", log)
-    assert "builder matrix: z8: test/test_deckard_pack.ritz" in text
-    assert "builder-matrix:z8:test/test_deckard_pack.ritz" in text
-    assert "AGAST #5183" in text
+    text = reporter.report_text(test_failed, "projects/deckard", log)
+    assert "builder matrix: deckard: test/test_deckard_pack.ritz" in text
+    assert "builder-matrix:deckard:test/test_deckard_pack.ritz" in text
+    assert "AGAST #5181" in text
 
 
 @pytest.mark.integration
 def test_a_missing_summary_still_prints_a_ready_to_file_report(tmp_path):
     r = subprocess.run(
         [sys.executable, str(REPORT_SCRIPT), str(tmp_path / "missing.json"),
-         "projects/z8"],
+         "projects/deckard"],
         capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "builder matrix: z8:" in r.stdout, r.stdout
-    assert "AGAST #5183" in r.stdout, r.stdout
+    assert "builder matrix: deckard:" in r.stdout, r.stdout
+    assert "AGAST #5181" in r.stdout, r.stdout
     assert "not filed" in r.stdout, "a run with no token says so"
 
 
 @pytest.mark.unit
 def test_the_first_failing_test_comes_from_the_captured_run_log():
     reporter = _load(REPORT_SCRIPT, "report_builder_failure_5194_log")
-    log = ("Σ ✗ 2 of 4 files FAILED: test/test_z8_lexer.ritz (3 failed), "
-           "test/test_z8_parser.ritz (1 failed) | 2 file(s) passed, 9 tests passed\n")
-    assert reporter.first_failed_in_log(log) == "test/test_z8_lexer.ritz"
+    log = ("Σ ✗ 2 of 4 files FAILED: test/test_deckard_lexer.ritz (3 failed), "
+           "test/test_deckard_parser.ritz (1 failed) | 2 file(s) passed, 9 tests passed\n")
+    assert reporter.first_failed_in_log(log) == "test/test_deckard_lexer.ritz"
     assert reporter.first_failed_in_log("no summary line here") is None
 
 
@@ -222,7 +200,7 @@ def test_the_first_failing_test_comes_from_the_captured_run_log():
 # PATCH the task that carries it or POST a new one under project 1 and the
 # package's epic. These stub the client; nothing here touches the live API.
 
-def _file_summary(package="z8", first="test/test_z8_lexer.ritz"):
+def _file_summary(package="deckard", first="test/test_deckard_lexer.ritz"):
     return {"package": package, "ok": False, "build": {"exit": 0},
             "test": {"passed": 3, "failed": 1, "first_failed": first}}
 
@@ -246,7 +224,7 @@ def test_file_creates_a_task_under_project_1_and_the_package_epic():
     reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_create")
     http, calls = _stub_http((200, {"count": 0, "results": []}),
                              (201, {"id": 99}))
-    task = reporter.report(_file_summary(), "projects/z8")
+    task = reporter.report(_file_summary(), "projects/deckard")
     result = reporter.file_task(task, token="tok",
                                 base_url="https://agast.example", http=http)
 
@@ -254,13 +232,13 @@ def test_file_creates_a_task_under_project_1_and_the_package_epic():
     assert [c["method"] for c in calls] == ["GET", "POST"]
     search = calls[0]["url"]
     assert search.startswith("https://agast.example/api/tasks/?query="), search
-    assert "builder-matrix%3Az8%3Atest%2Ftest_z8_lexer.ritz" in search, search
+    assert "builder-matrix%3Adeckard%3Atest%2Ftest_deckard_lexer.ritz" in search, search
     assert calls[0]["token"] == "tok"
     post = calls[1]["payload"]
     assert post["project"] == 1
-    assert post["parent_task"] == 5183
-    assert post["title"] == "builder matrix: z8: test/test_z8_lexer.ritz"
-    assert "Dedup: builder-matrix:z8:test/test_z8_lexer.ritz" in post["description"]
+    assert post["parent_task"] == 5181
+    assert post["title"] == "builder matrix: deckard: test/test_deckard_lexer.ritz"
+    assert "Dedup: builder-matrix:deckard:test/test_deckard_lexer.ritz" in post["description"]
 
 
 @pytest.mark.unit
@@ -285,10 +263,10 @@ def test_file_updates_the_existing_task_found_by_dedup_key():
 def test_file_reopens_a_completed_task_whose_failure_came_back():
     reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_reopen")
     existing = {"id": 12, "completed": True,
-                "description": "Dedup: builder-matrix:z8:build"}
+                "description": "Dedup: builder-matrix:deckard:build"}
     http, calls = _stub_http((200, {"results": [existing]}), (200, {"id": 12}))
-    task = reporter.report({"package": "z8", "build": {"exit": 1},
-                            "test": {"skipped": True}}, "projects/z8")
+    task = reporter.report({"package": "deckard", "build": {"exit": 1},
+                            "test": {"skipped": True}}, "projects/deckard")
     reporter.file_task(task, token="tok", base_url="https://agast.example",
                        http=http)
 
@@ -299,7 +277,7 @@ def test_file_reopens_a_completed_task_whose_failure_came_back():
 def test_file_without_a_token_prints_and_calls_no_api():
     reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_notoken")
     http, calls = _stub_http()
-    task = reporter.report(_file_summary(), "projects/z8")
+    task = reporter.report(_file_summary(), "projects/deckard")
     result = reporter.file_task(task, token=None, http=http)
 
     assert result["action"] == "printed"
@@ -313,7 +291,7 @@ def test_file_swallows_an_api_error_so_the_run_verdict_stands():
     def http(method, url, token, payload=None):
         raise RuntimeError("connection refused")
 
-    task = reporter.report(_file_summary(), "projects/z8")
+    task = reporter.report(_file_summary(), "projects/deckard")
     result = reporter.file_task(task, token="tok", http=http)
 
     assert result["action"] == "error"
@@ -334,10 +312,10 @@ def test_file_mode_files_through_the_api(tmp_path, monkeypatch):
     monkeypatch.setattr(reporter, "file_task", fake)
     monkeypatch.setenv("AGAST_TOKEN", "tok")
     rc = reporter.main(["report_builder_failure.py", str(summary),
-                        "projects/z8", "--file"])
+                        "projects/deckard", "--file"])
 
     assert rc == 0
-    assert seen == [("builder-matrix:z8:test/test_z8_lexer.ritz", "tok")]
+    assert seen == [("builder-matrix:deckard:test/test_deckard_lexer.ritz", "tok")]
 
 
 @pytest.mark.integration
@@ -346,8 +324,8 @@ def test_file_mode_without_a_token_exits_0_and_says_not_filed(tmp_path):
     env.pop("AGAST_TOKEN", None)
     r = subprocess.run(
         [sys.executable, str(REPORT_SCRIPT), str(tmp_path / "missing.json"),
-         "projects/z8", "--file"],
+         "projects/deckard", "--file"],
         capture_output=True, text=True, timeout=30, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "AGAST #5183" in r.stdout, r.stdout
+    assert "AGAST #5181" in r.stdout, r.stdout
     assert "not filed" in r.stdout, r.stdout

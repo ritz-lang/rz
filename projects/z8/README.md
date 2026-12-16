@@ -5,10 +5,8 @@
 # and in docs/DESIGN.md (written by the Z0 room); this package is the skeleton
 # the other rooms fill in.
 #
-# This package is outside the workspace sweep (rz.toml [workspace.exclude]) so
-# it cannot fail a multi-compiler build-all or test-all while it is being
-# built. Its gate is the builder matrix after each merge, non-blocking: a
-# failure prints a ready-to-file AGAST task tagged with the epic above.
+# Tempest embeds it (projects/tempest/lib/z8_bridge.ritz), so it is in the
+# workspace sweep and gates every merge like any package.
 #
 # Build and test it by name:
 #

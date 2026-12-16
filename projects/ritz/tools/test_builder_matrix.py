@@ -132,10 +132,11 @@ def test_cli_list_runs_and_includes_buddhafinger():
 @pytest.mark.unit
 def test_the_matrix_runs_the_run_list():
     """AGAST #4846 (Aaron, 2026-11-27): buddhafinger first, on Woodpecker and
-    in the hosted fallback alike. AGAST #5194 adds the skeleton packages
-    whose epics fill them in (deckard, z8); rythoz is on hold (Aaron,
+    in the hosted fallback alike. AGAST #5194 adds the skeleton package
+    whose epic fills it in (deckard; z8 left for the sweep, AGAST #5978);
+    rythoz is on hold (Aaron,
     2026-12-08) and the matrix does not run it."""
-    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger", "deckard", "z8")
+    assert builder_matrix.MATRIX_PACKAGES == ("buddhafinger", "deckard")
 
 
 @pytest.mark.unit
@@ -244,7 +245,6 @@ def test_the_real_matrix_is_the_run_list_with_tests():
         {"package": "buddhafinger", "path": "projects/buddhafinger",
          "build_only": False},
         {"package": "deckard", "path": "projects/deckard", "build_only": False},
-        {"package": "z8", "path": "projects/z8", "build_only": False},
     ]
     for entry in got:
         assert (REPO_ROOT / entry["path"] / "ritz.toml").is_file(), entry

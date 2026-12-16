@@ -1,0 +1,203 @@
+# test_host_native: the embedder's own global functions, run by its Host.
+#
+# NativeHost answers four natives by id and records every argument kind it
+# was given, so a test sees what crossed the boundary each way.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api {
+    Engine, Host, HostError, HostValue, NativeError, NativeId, TimerId, config_default,
+    engine_new
+}
+import lib.fault { EvalError }
+import lib.gc { GcMode }
+import lib.parse { ParsedScript, parse_script }
+
+const SUM: i64 = 0
+const EXCLAIM: i64 = 1
+const KINDS: i64 = 2
+const REFUSE: i64 = 3
+const OPAQUE: i64 = 4
+const NATIVE_NAMES: [5]StrView = ["sum", "exclaim", "kinds", "refuse", "opaque"]
+
+# A host whose natives add numbers, exclaim text, name their argument kinds,
+# refuse, and return an Opaque.
+struct NativeHost
+    console: String
+    calls: i64
+
+impl NativeHost
+    # The host's natives, by id.
+    fn answer(self: @&NativeHost, id: NativeId,
+              args: [HostValue]) -> Result<HostValue, NativeError>
+        self.calls += 1
+        match id.index()
+            SUM => Ok(HostValue.Number(sum_of(args)))
+            EXCLAIM => Ok(HostValue.Text(exclaimed(args)))
+            KINDS => Ok(HostValue.Text(kinds_of(args)))
+            REFUSE => Err(NativeError.new("no such node"))
+            OPAQUE => Ok(HostValue.Opaque)
+            _ => Err(NativeError.new("unknown native"))
+
+impl Host for NativeHost
+    fn write_console(self: @&NativeHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @NativeHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&NativeHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&NativeHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&NativeHost) -> Result<u64, HostError>
+        Ok(1)
+
+    fn invoke_native(self: @&NativeHost, id: NativeId,
+                     args: [HostValue]) -> Result<HostValue, NativeError>
+        self.answer(id, args)
+
+fn sum_of(args: [HostValue]) -> f64
+    var total: f64 = 0.0
+    for arg in args
+        match arg
+            HostValue.Number(n) =>
+                total += n
+            _ => pass
+    total
+
+fn exclaimed(args: [HostValue]) -> String
+    var out: String = string_new()
+    if args.len > 0
+        match args[0]
+            HostValue.Text(text) => out.push_str(text.as_view())
+            _ => pass
+    out.push_str("!")
+    out
+
+fn kinds_of(args: [HostValue]) -> String
+    var out: String = string_new()
+    for at in 0..args.len
+        if at > 0
+            out.push_str(",")
+        let kind: StrView = match args[at]
+            HostValue.Undefined => "undefined"
+            HostValue.Null => "null"
+            HostValue.Bool(b) => if b then "true" else "false"
+            HostValue.Number(_) => "number"
+            HostValue.Text(_) => "text"
+            HostValue.Opaque => "opaque"
+        out.push_str(kind)
+    out
+
+fn native_engine() -> Engine<NativeHost>
+    let host: NativeHost = NativeHost { console: string_new(), calls: 0 }
+    var engine: Engine<NativeHost> = match engine_new(host, config_default())
+        Ok(built) => built
+        Err(_) => unreachable("the default config starts an engine")
+    engine
+
+[[test_helper]]
+fn define_all(engine: @&Engine<NativeHost>)
+    for at in 0..5
+        match engine.define_native(NATIVE_NAMES[at], NativeId.new(at))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the native is defined"
+
+# Run `source` on `engine`; the console so far, then `Uncaught <thrown>`
+# when it throws.
+[[test_helper]]
+fn run_on(engine: @&Engine<NativeHost>, source: StrView) -> String
+    var out: String = string_new()
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(e) =>
+            print("parse error: {e.message}\n")
+            assert false, "the script parses"
+            return out
+    match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => out.push_str(engine.host().console.as_view())
+        Err(e) =>
+            out.push_str(engine.host().console.as_view())
+            match e
+                EvalError.Throw(value) =>
+                    out.push_str("Uncaught ")
+                    out.push_str(engine.describe_thrown(value).as_view())
+                _ =>
+                    assert false, "the script runs without an engine failure"
+    out
+
+[[test_helper]]
+fn expect_output(source: StrView, want: StrView)
+    var engine: Engine<NativeHost> = native_engine()
+    define_all(@&engine)
+    let got: String = run_on(@&engine, source)
+    if not got.as_view().eq(want)
+        print("script: {source}\ngot:  {got.as_view()}\nwant: {want}\n")
+    assert got.as_view().eq(want), "the script's output"
+
+[[test]]
+fn test_host_native_is_a_global_function() -> i32
+    expect_output("console.log(typeof sum, sum.name, 'sum' in globalThis)",
+                  "function sum true\n")
+    0
+
+[[test]]
+fn test_host_native_returns_numbers_and_text() -> i32
+    expect_output("console.log(sum(1, 2, 3.5), exclaim('hi'))", "6.5 hi!\n")
+    0
+
+[[test]]
+fn test_host_native_receives_each_kind() -> i32
+    expect_output("console.log(kinds(undefined, null, true, false, 1, 'a', {}, [], 1n))",
+                  "undefined,null,true,false,number,text,opaque,opaque,opaque\n")
+    0
+
+[[test]]
+fn test_host_native_refusal_throws_a_type_error() -> i32
+    expect_output("try { refuse() } catch (e) { console.log(e instanceof TypeError, e.message) }",
+                  "true no such node\n")
+    0
+
+[[test]]
+fn test_host_native_returning_opaque_throws() -> i32
+    expect_output("opaque()", "Uncaught TypeError: a host native returned an opaque value")
+    0
+
+[[test]]
+fn test_host_native_is_not_a_constructor() -> i32
+    expect_output("try { new sum() } catch (e) { console.log(e instanceof TypeError) }",
+                  "true\n")
+    0
+
+[[test]]
+fn test_host_native_and_globals_outlive_one_script() -> i32
+    var engine: Engine<NativeHost> = native_engine()
+    define_all(@&engine)
+    let first: String = run_on(@&engine, "var hits = 0; function bump(n) { hits = sum(hits, n) }")
+    assert first.as_view().eq(""), "the first script prints nothing"
+    let second: String = run_on(@&engine, "bump(2); bump(3); console.log(hits)")
+    assert second.as_view().eq("5\n"), "the second script calls the first's function"
+    assert engine.host().calls == 2, "each bump called the host once"
+    0
+
+[[test]]
+fn test_host_native_slot_is_not_reused_after_delete() -> i32
+    var engine: Engine<NativeHost> = native_engine()
+    define_all(@&engine)
+    engine.set_gc_mode(GcMode.Stress)
+    let deleted: String = run_on(@&engine, "delete globalThis.sum; var callable = 0;")
+    assert deleted.as_view().eq(""), "the delete prints nothing"
+    let got: String = run_on(@&engine,
+        "for (var i = 0; i < 64; i++) { try { ({i: i})(); callable++ } catch (e) {} }")
+    assert got.as_view().eq(""), "the loop prints nothing"
+    let counted: String = run_on(@&engine, "console.log(callable, typeof globalThis.sum)")
+    assert counted.as_view().eq("0 undefined\n"), "no new object takes the native's slot"
+    0
