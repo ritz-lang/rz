@@ -1,33 +1,45 @@
 # Run one Linux image in its own VM: build the guest windows, load lxk and
 # the image, and drive the vCPUs until the guest leaves an exit word.
+#
+# The guest's sockets reach netd over its exchange mapped into the guest
+# (lib.netmap, tier 2g) once lxk asks; LX_NET=1g in the environment keeps
+# them on the hypercall ring (tier 1g). With LX_EXITS set, the VM exits the
+# guest made are printed on stderr when it ends.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_borrow }
 import ritzlib.mapping { mmap_anon }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
 import ritzlib.vm {
-    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_set_rip, vcpu_run, vcpu_start, vcpu_wait,
+    vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run, vcpu_start,
+    vcpu_wait,
 }
 
 import lib.proc { CPU_LIMIT }
 import lib.args { GuestSetup, write_arg_block, write_launch_path, write_no_args, write_setup }
-import lib.hyring { OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED, WAIT_FOREVER }
+import lib.hyring {
+    OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, OP_READ, OP_WAIT, STATE_DONE, STATE_SUBMITTED,
+    WAIT_FOREVER,
+}
 import lib.layout {
     ARG_BYTES, ARG_GPA, CPU_GPA, EFAULT, ELF_FILE_GPA,
     ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
     LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PARK_SLICE,
     PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
     STUB_GPA, STUB_LEN, USER_LO, VCPU_COUNT_GPA, VCPU_STUB_GPA, WINDOW_GPA,
+    EXCHANGE_BYTES, EXCHANGE_GPA, NET_MAP_GPA, NET_SPAN_BYTES, NET_STATE_BYTES, NET_STATE_GPA,
 }
 import lib.load { plan_image, copy_bytes, Image }
 import lib.memplan { guest_plan, GuestPlan, PlanError, POOL_GPA }
-import lib.netcall { STAGE_BYTES }
-import lib.netlink { HarlandLink }
-import lib.netsvc { NetService, net_close, net_close_all, net_serve }
+import lib.netcall { EISCONN, ENETDOWN, EOPNOTSUPP, STAGE_BYTES }
+import lib.netlink { HarlandLink, lease_dns_server, link_mtu }
+import lib.netmap { MapRecord, MAP_RECORD_BYTES, map_record_store }
+import lib.netsvc { NetService, attach_service, net_close, net_close_all, net_serve }
 import lib.pt { tables_new, Tables }
 import lib.stub { write_gdt, write_gdtr, write_stub, mail_write, Mail }
 
@@ -149,6 +161,9 @@ fn u64_at(window: Span<u8>, gpa: u64) -> u64
 # static rather than on the stack; only run reaches them.
 var g_net: NetService
 var g_link: HarlandLink
+# The guest's exchange is mapped (OP_NET_MAP): lxk owns its rings, and the
+# host's link only parks on it.
+var g_mapped: bool
 
 const HOST_READ_MAX: i64 = 256
 const SPIN_CAP: i64 = 10000
@@ -242,18 +257,73 @@ fn finish_net(window: Span<u8>, base: u64)
     let gpa: u64 = u64_at(window, base + 24)
     let end: u64 = WINDOW_GPA + (window.len as u64)
     let inside: bool = gpa >= WINDOW_GPA and gpa <= end - (STAGE_BYTES as u64)
-    let result: i64 = if inside then net_serve(@&g_net, @&g_link, at_gpa(window, gpa, STAGE_BYTES)) else EFAULT
+    var result: i64 = EFAULT
+    if g_mapped
+        result = EOPNOTSUPP
+    else if inside
+        result = net_serve(@&g_net, @&g_link, at_gpa(window, gpa, STAGE_BYTES))
     put_u64_at(window, base + 48, result as u64)
     put_u64_at(window, base, STATE_DONE)
 
+# Map netd's exchange and fresh pages for lxk's socket state into the
+# guest, and answer with the MapRecord; the guest's calls go to netd
+# directly from then on. LX_NET=1g keeps them on the ring.
+fn finish_net_map(window: Span<u8>, base: u64, vm: i64)
+    let result: i64 = match map_exchange(window, vm)
+        Ok(_) => 0
+        Err(e) => e
+    put_u64_at(window, base + 48, result as u64)
+    put_u64_at(window, base, STATE_DONE)
+
+fn map_exchange(window: Span<u8>, vm: i64) -> Result<(), i64>
+    match env_get("LX_NET")
+        Some(tier) =>
+            if tier.eq("1g")
+                return Err(EOPNOTSUPP)
+        None => pass
+    if g_mapped
+        return Err(EISCONN)
+    if not attach_service(@&g_net, @&g_link)
+        return Err(ENETDOWN)
+    let state: Span<u8> = match mmap_anon(NET_STATE_BYTES as i64)
+        Ok(m) => m
+        Err(e) => return Err(-(e.code() as i64))
+    match vm_map(vm, NET_STATE_GPA, state.ptr as u64, NET_STATE_BYTES)
+        Ok(_) => pass
+        Err(e) => return Err(-(e.code() as i64))      # the pages go with the process
+    # The exchange last: a guest refused here never saw it.
+    match vm_map(vm, EXCHANGE_GPA, g_link.session.region, EXCHANGE_BYTES)
+        Ok(_) => pass
+        Err(e) => return Err(-(e.code() as i64))
+    let rec = MapRecord { handle: g_link.session.handle, dns: lease_dns_server(), mtu: link_mtu() }
+    if not map_record_store(at_gpa(window, NET_MAP_GPA, MAP_RECORD_BYTES), rec)
+        return Err(EFAULT)
+    g_mapped = true
+    Ok(())
+
+# Sleep until netd posts to the mapped exchange, or the slot's limit in
+# milliseconds passes.
+fn finish_net_park(window: Span<u8>, base: u64)
+    let limit: u64 = u64_at(window, base + 32)
+    let cap: u64 = WAIT_SLICE_CAP_MS as u64
+    let ms: i64 = if limit > cap then cap as i64 else limit as i64
+    if g_mapped
+        if not g_link.wait(ms, false)
+            pass                        # netd is gone: the guest's next call says so
+    put_u64_at(window, base + 48, 0)
+    put_u64_at(window, base, STATE_DONE)
+
+# Over the mapped exchange lxk is the request ring's one producer and
+# closes its own sockets: the host's close would be a second producer.
 fn finish_net_close(window: Span<u8>, base: u64)
-    net_close(@&g_net, @&g_link, u64_at(window, base + 16) as i64)
+    if not g_mapped
+        net_close(@&g_net, @&g_link, u64_at(window, base + 16) as i64)
     put_u64_at(window, base + 48, 0)
     put_u64_at(window, base, STATE_DONE)
 
 # Socket calls first: a terminal wait may last until a key, and a guest
 # that posted a socket call is waiting on it, not on the terminal.
-fn service_ring(window: Span<u8>) -> bool
+fn service_ring(window: Span<u8>, vm: i64) -> bool
     var served: bool = false
     var served_net: bool = false
     for i in 0..RING_COUNT
@@ -267,6 +337,14 @@ fn service_ring(window: Span<u8>) -> bool
             else if op == OP_NET_CLOSE
                 finish_net_close(window, base)
                 served = true
+            else if op == OP_NET_MAP
+                finish_net_map(window, base, vm)
+                served = true
+                served_net = true
+            else if op == OP_NET_PARK
+                finish_net_park(window, base)
+                served = true
+                served_net = true
     for j in 0..RING_COUNT
         let base: u64 = RING_GPA + (j as u64) * RING_STRIDE
         let state: u64 = u64_at(window, base)
@@ -376,7 +454,7 @@ fn resumed(window: Span<u8>, args: [StrView], guest: @&Guest) -> Result<i32, Run
         # Every completed request is progress, and so is a slice that ran
         # out. Long downloads and long computations can take more than
         # SPIN_CAP round trips without a single empty park.
-        if service_ring(window) or progressed
+        if service_ring(window, guest.vm) or progressed
             spins = 0
         put_u64_at(window, CPU_GPA, 0)
         match vcpu_set_rip(guest.vcpus[0], resume)
@@ -416,6 +494,9 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
     match tables.map_large_span(POOL_GPA, plan.end - POOL_GPA)
+        Ok(_) => pass
+        Err(_) => return Err(RunError.Guest("guest map failed"))
+    match tables.map_large_span(EXCHANGE_GPA, NET_SPAN_BYTES)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("guest map failed"))
     # An exec stages any image up to ELF_FILE_MAX there, not only this one.
@@ -487,9 +568,26 @@ pub fn run(lxk_bytes: Span<u8>, elf_bytes: Span<u8>, args: [StrView], exe: StrVi
         GuestReport.Talk => print("lx: guest\n")
         GuestReport.Quiet => pass
     var guest = Guest { vm: vm, vcpus: cpus, drive: Drive.Runners }
+    g_mapped = false
     let ran: Result<i32, RunError> = booted(mapped, args, @&guest)
+    report_exits(@guest)
     net_close_all(@&g_net, @&g_link)
     ran
+
+# With LX_EXITS set, the VM exits the guest made, all vCPUs together, and
+# which way its sockets went: a benchmark's measure of a network tier.
+fn report_exits(guest: @Guest)
+    match env_get("LX_EXITS")
+        Some(_) => pass
+        None => return
+    var total: u64 = 0
+    for k in 0..guest.vcpus.len
+        match vcpu_exits(guest.vcpus[k])
+            Ok(n) =>
+                total += n
+            Err(_) => pass
+    let tier: StrView = if g_mapped then "2g" else "1g"
+    eprint("lx: vm exits {total} net {tier}\n")
 
 # Give the guest's VM and its vCPUs back: the kernel has few. A refusal
 # leaves them to the kernel.

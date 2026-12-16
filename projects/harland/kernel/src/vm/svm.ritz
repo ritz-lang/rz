@@ -242,6 +242,7 @@ struct VcpuObj
     owner_call: bool                # parked on a hypercall its owner serves at the restart
     told: bool                      # its park or end was reported by runner_wait
     end_errno: Errno                # why its runner ended it
+    exits: u64                      # exits the guest made, host interrupts not counted (atomic)
 
 var g_vm: [VM_CAP]VmObj
 var g_vcpu: [VCPU_CAP]VcpuObj
@@ -819,6 +820,7 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     g_vcpu[i].owner_call = false
     g_vcpu[i].told = false
     g_vcpu[i].end_errno = Errno.Io
+    atomic_store(@g_vcpu[i].exits, 0)
     g_vcpu[i].timer_vector = 0
     g_vcpu[i].inject_vector = 0
     g_vcpu[i].timer_deadline = 0
@@ -899,6 +901,20 @@ pub fn vcpu_rax(id: i64) -> Option<i64>
     if vi < 0
         return None
     Some(g_vcpu[vi].gpr[GPR_RAX] as i64)
+
+# How many exits vCPU `id`'s guest has made since it was created: its
+# hypercalls, halts and faults, not the host's interrupts and windows. None
+# for no live vCPU.
+pub fn vcpu_exits(id: i64) -> Option<u64>
+    let vi: i64 = vcpu_index(id)
+    if vi < 0
+        return None
+    Some(atomic_load(@g_vcpu[vi].exits))
+
+# One exit the guest made itself, past the host's interrupt and window
+# exits, which each backend rules out before it calls this.
+fn count_exit(vi: i64)
+    atomic_fetch_add(@g_vcpu[vi].exits, 1)
 
 # The CPU vCPU `id` last entered on, or None before its first entry or
 # for no live vCPU.
@@ -1442,6 +1458,7 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
         # The guest can take an interrupt: the next entry injects the
         # vector that asked for this window (arm_inject).
         return ExitStep.Host
+    count_exit(vi)
     if code == SVM_EXIT_VMMCALL
         match guest_call(vi, ld8(base, VMCB_CPL))
             CallStep.Done(result) =>
@@ -1644,14 +1661,20 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
     if basic == VMX_EXIT_VMCALL or basic == VMX_EXIT_EXCEPTION
         match vmx_trap(vm, basic, step.length)
             VmxTrap.Call(length) =>
+                count_exit(vi)
                 if not vmx_call(vi, length)
                     return ExitStep.End(vmx_end(vm, step.reason, false))
-            VmxTrap.Undefined => g_vcpu[vi].raise_ud = true
+            VmxTrap.Undefined =>
+                count_exit(vi)
+                g_vcpu[vi].raise_ud = true
             VmxTrap.HostNmi =>
                 vmx_host_nmi()
                 return ExitStep.Host
-            VmxTrap.Unhandled => return ExitStep.End(vmx_end(vm, step.reason, false))
+            VmxTrap.Unhandled =>
+                count_exit(vi)
+                return ExitStep.End(vmx_end(vm, step.reason, false))
         return ExitStep.Guest
+    count_exit(vi)
     if basic == VMX_EXIT_HLT
         if not vmx_skip(step.length)
             return ExitStep.End(vmx_end(vm, step.reason, false))

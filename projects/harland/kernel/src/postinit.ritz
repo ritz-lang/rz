@@ -131,7 +131,7 @@ import syscall.runtime.net { net_publish_for, net_attach_for, net_service_regist
 import syscall.runtime.net { net_addr_register, net_addr_snapshot }
 import cap.types { CapEntry, CAP_RIGHT_PUBLISH, cap_handle_init }
 import cap.table { cap_table_lookup, cap_holds_object }
-import mm.shm { shm_retire }
+import mm.shm { shm_live, shm_retire }
 import proc.waitset { waitset_inbox_len, shm_latch_post }
 import driver_abi.wait { DEVICE_WAIT_MS, EVENT_DRIVER_GONE, SHM_DETACH_TIMEOUT_MS }
 import drivers.virtio.window { phys_range, phys_range_none, vio_window_add, vio_window_remove }
@@ -1449,6 +1449,8 @@ fn shm_wait_self_test() -> bool
 # unregistered, as its exit leaves it, the app holding an exchange still
 # gets Exist and the ninth gets NoDev (the last real app's second
 # attach can run after the service has collected its record and exited).
+# The first stand-in revokes its own handle, as libnet's Session.release
+# does: that retires its exchange as an exit would, so the service is told.
 # Those eight objects are retired (the apps "exited" before the service
 # mapped them), so the service's first wait, with an empty source list,
 # copies out all eight and loses each handle before it returns: the stub's
@@ -1482,16 +1484,20 @@ fn net_attach_self_test() -> bool
     var again: bool = false
     var gone: bool = false
     var dropped: bool = false
+    var revoked: bool = false
     var apps_ok: bool = false
     var status: i64 = -1
     if spawned > 0 and ok
         let service: u64 = spawned as u64
         net_service_register(service as u32)
         var objects: [8]u64
+        var first: i64 = -1
         queued = true
         var i: u32 = 0
         while i < ATTACH_RETIRED
             let h: i64 = net_attach_for(ATTACH_FAKE_PID + i)
+            if i == 0
+                first = h
             objects[i as i32] = held_shm_object(ATTACH_FAKE_PID + i, h)
             if h < 0 or objects[i as i32] == 0
                 queued = false
@@ -1503,6 +1509,8 @@ fn net_attach_self_test() -> bool
         net_service_register(0)
         gone = net_attach_for(ATTACH_FAKE_PID) == Errno.Exist as i64 and net_attach_for(ninth) == Errno.NoDev as i64
         net_service_register(service as u32)
+        revoked = first >= 0 and cap_revoke(cap_table_get(ATTACH_FAKE_PID), unpacked_handle(first))
+        revoked = revoked and not shm_live(objects[0])
         i = 0
         while i < ATTACH_RETIRED
             shm_retire(objects[i as i32], (ATTACH_FAKE_PID + i) as u64, EVENT_PEER_CLOSE)
@@ -1561,12 +1569,15 @@ fn net_attach_self_test() -> bool
         klog(", with no service a held exchange was not Exist or a new one not NoDev")
     if not dropped
         klog(", the retired records' handles outlived the wait")
+    if not revoked
+        klog(", an app's revoke left its exchange live")
     if not apps_ok
         klog(", an app stub failed")
     if not freed
         klog(", an exchange outlived the test")
     klog("\n")
-    return attach_status_ok(status) and nodev and queued and exist and again and gone and dropped and apps_ok and freed
+    let refusals: bool = nodev and queued and exist and again and gone
+    return attach_status_ok(status) and refusals and dropped and revoked and apps_ok and freed
 
 # The service stub's status: ten records, the eight retired ones refused.
 # Each real app's exit retires its exchange: the service maps it if
@@ -1578,14 +1589,18 @@ fn attach_status_ok(status: i64) -> bool
     let records: i64 = status >> 16
     records == ATTACH_RETIRED as i64 + ATTACH_APPS as i64 and refused >= ATTACH_RETIRED as i64 and refused + maps == records
 
+# The handle a NetAttach return packs: index low, generation high.
+fn unpacked_handle(packed: i64) -> CapHandle
+    let index: u32 = (packed as u64 & 0xFFFFFFFF) as u32
+    let generation: u32 = (packed as u64 >> 32) as u32
+    cap_handle_init(index, generation)
+
 # The object behind `pid`'s shm handle `packed` (a NetAttach return), or 0.
 fn held_shm_object(pid: u32, packed: i64) -> u64
     if packed < 0
         return 0
     let table: *CapTable = cap_table_get(pid)
-    let index: u32 = (packed as u64 & 0xFFFFFFFF) as u32
-    let generation: u32 = (packed as u64 >> 32) as u32
-    let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(index, generation))
+    let entry: *CapEntry = cap_table_lookup(table, unpacked_handle(packed))
     if entry == 0 as *CapEntry or entry.cap_type != CAP_TYPE_SHM
         return 0
     entry.object_id

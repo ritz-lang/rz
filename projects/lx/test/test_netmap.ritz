@@ -1,0 +1,171 @@
+# The guest's sockets over netd's exchange mapped into guest memory: the
+# record the host answers OP_NET_MAP with, where the mapping lies, and when
+# the guest rings netd's doorbell.
+import ritzlib.mapping { mmap_anon }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+import net_abi.app { APP_REGION_SIZE }
+import libnet.ring { app_mark_service }
+import lib.layout {
+    ANON_LO, EXCHANGE_BYTES, EXCHANGE_GPA, NET_SPAN_BYTES, NET_STATE_BYTES, NET_STATE_GPA,
+}
+import lib.memplan { GuestPlan, GUEST_BYTES_MAX, LARGE_PAGE, guest_plan }
+import lib.netcall { Inet4 }
+import lib.netmap {
+    Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, map_record_load, map_record_store,
+}
+import lib.netsvc { NetLink, Step }
+import lib.space { AnonSpace }
+
+const CHUNK: u64 = 0x10000000
+
+# A clock that moves only when the link relaxes, and a count of rings.
+struct FakeBell
+    clock: i64
+    rings: i64
+    rung: u64
+
+impl Doorbell for FakeBell
+    fn now_ms(self: @FakeBell) -> i64
+        self.clock
+
+    fn ring(self: @&FakeBell, handle: u64)
+        self.rings += 1
+        self.rung = handle
+
+    fn relax(self: @&FakeBell)
+        self.clock += 1
+
+var g_link: GuestLink<FakeBell>
+
+# A link over a fresh region, as the host maps it: all zero.
+[[test_helper]]
+fn fresh_link() -> u64
+    let region: Span<u8> = match mmap_anon(APP_REGION_SIZE as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a region to lay the exchange over"
+            return 0
+    g_link.bell = FakeBell { clock: 0, rings: 0, rung: 0 }
+    g_link.init(region.ptr as u64, MapRecord { handle: 42, dns: None, mtu: Some(1500) })
+    region.ptr as u64
+
+fn peer() -> Inet4
+    Inet4 { ip: [10, 0, 2, 2], port: 80 }
+
+[[test]]
+fn test_map_record_round_trips_with_and_without_a_server() -> i32
+    var buf: [24]u8 = [0xFF; 24]
+    let stored = MapRecord { handle: 0x1234_5678_9ABC, dns: Some([10, 0, 2, 3]), mtu: Some(1500) }
+    assert map_record_store(@buf, stored), "stores"
+    match map_record_load(@buf)
+        Some(got) =>
+            assert got.handle == 0x1234_5678_9ABC, "handle"
+            match got.mtu
+                Some(m) =>
+                    assert m == 1500, "mtu"
+                None =>
+                    assert false, "the mtu was stored"
+            match got.dns
+                Some(ip) =>
+                    assert ip[0] == 10 and ip[1] == 0 and ip[2] == 2 and ip[3] == 3, "server"
+                None =>
+                    assert false, "the server was stored"
+        None =>
+            assert false, "loads"
+    assert map_record_store(@buf, MapRecord { handle: 7, dns: None, mtu: None }), "stores again"
+    match map_record_load(@buf)
+        Some(again) =>
+            assert again.dns.is_none(), "no server: the old one is cleared"
+            assert again.mtu.is_none(), "no link"
+        None =>
+            assert false, "loads"
+    0
+
+[[test]]
+fn test_map_record_refuses_a_short_buffer() -> i32
+    var short: [23]u8 = [0; 23]
+    assert not map_record_store(@short, MapRecord { handle: 1, dns: None, mtu: None }), "store"
+    assert map_record_load(@short).is_none(), "load"
+    assert MAP_RECORD_BYTES == 24, "the record the host writes"
+    0
+
+# The mapping never meets guest memory or the anonymous space a task may
+# reserve, even for the largest guest, and holds netd's whole region.
+[[test]]
+fn test_mapped_run_lies_above_the_largest_guest_and_its_anonymous_space() -> i32
+    assert EXCHANGE_BYTES == APP_REGION_SIZE, "the whole region"
+    assert (EXCHANGE_GPA % LARGE_PAGE) == 0 and (NET_SPAN_BYTES % LARGE_PAGE) == 0, "2 MiB pages"
+    assert NET_STATE_GPA >= EXCHANGE_GPA + EXCHANGE_BYTES, "state after the region"
+    assert NET_STATE_GPA + NET_STATE_BYTES <= EXCHANGE_GPA + NET_SPAN_BYTES, "inside the span"
+    let plan: GuestPlan = match guest_plan(GUEST_BYTES_MAX)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the largest guest plans"
+            return 1
+    assert plan.end <= EXCHANGE_GPA, "guest memory"
+    var pool: AnonSpace = plan.anon_space()
+    var taken: i64 = 0
+    for _ in 0..64
+        match pool.place(0, CHUNK, false, ANON_LO, ANON_LO)
+            Ok(_) =>
+                taken += 1
+            Err(_) => break
+    assert taken > 0 and taken < 64, "the space fills and ends"
+    for i in 0..taken
+        match pool.range_at(i)
+            Some(r) =>
+                assert r.end <= EXCHANGE_GPA, "anonymous range below the exchange"
+            None => pass
+    0
+
+[[test]]
+fn test_state_fits_its_pages() -> i32
+    assert (sizeof(GuestLink<FakeBell>) as u64) < NET_STATE_BYTES / 2, "link"
+    0
+
+# A request netd has not seen rings the doorbell only while netd says it
+# parks: an awake netd re-checks every ring before it parks.
+[[test]]
+fn test_wait_rings_only_a_parked_netd_and_only_for_new_requests() -> i32
+    let region: u64 = fresh_link()
+    match g_link.tcp_connect(peer())
+        Step.Later => pass
+        Step.Done(_) =>
+            assert false, "no answer yet"
+        Step.Failed(_) =>
+            assert false, "the request is published"
+    assert g_link.wait(0, false), "awake"
+    assert g_link.bell.rings == 0, "netd is awake: no ring"
+    app_mark_service(region, true)
+    assert g_link.wait(0, false), "parked, nothing new"
+    assert g_link.bell.rings == 0, "the request was already taken by a wait"
+    0
+
+[[test]]
+fn test_wait_rings_the_exchange_handle_for_a_parked_netd() -> i32
+    let region: u64 = fresh_link()
+    app_mark_service(region, true)
+    match g_link.udp_bind(0)
+        Step.Later => pass
+        Step.Done(_) =>
+            assert false, "no answer yet"
+        Step.Failed(_) =>
+            assert false, "the request is published"
+    assert g_link.wait(0, false), "parked"
+    assert g_link.bell.rings == 1, "one ring"
+    assert g_link.bell.rung == 42, "the exchange's handle"
+    assert g_link.wakes == 1, "counted"
+    assert g_link.wait(0, false), "again"
+    assert g_link.bell.rings == 1, "nothing new: no second ring"
+    0
+
+# A wait with nothing moving spins at most SPIN_MS and hands back.
+[[test]]
+fn test_wait_spins_a_bounded_time_when_netd_is_quiet() -> i32
+    assert fresh_link() != 0, "mapped"
+    assert g_link.wait(1000, false), "a quiet wait ends"
+    assert g_link.bell.clock <= 3, "within the spin bound"
+    assert g_link.bell.clock >= 1, "it spun"
+    0

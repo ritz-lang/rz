@@ -3837,6 +3837,7 @@ fn open_vm() -> i32
 | `vm_destroy` | `fn(vm: i64) -> Result<(), Errno>` | Release the VM, its vCPUs and its guest page tables. `NoSys` on Linux |
 | `vcpu_set_rip` | `fn(vcpu: i64, rip: u64) -> Result<(), Errno>` | Set the vCPU's instruction pointer. `NoSys` on Linux |
 | `vcpu_run` | `fn(vcpu: i64) -> Result<(), Errno>` | Resume across kernel scheduling intervals until a clean halt. Err is a fault or an unexpected exit. `NoSys` on Linux |
+| `vcpu_exits` | `fn(vcpu: i64) -> Result<u64, Errno>` | How many exits the vCPU's guest has made: its hypercalls, halts and faults, not the host's interrupts. `NoSys` on Linux |
 
 ---
 

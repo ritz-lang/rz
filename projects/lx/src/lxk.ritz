@@ -8,7 +8,7 @@
 # descriptor. A read the host cannot answer yet is posted at RING_GPA; the
 # task waits and the vCPU halts so the host can finish the read.
 
-import ritzlib.cpu { read_tsc }
+import ritzlib.cpu { cpu_relax, read_tsc }
 import ritzlib.fmt.fill { Fill, fill_into }
 import ritzlib.harland.abi { FileKind }
 import ritzlib.harland.stat { Stat }
@@ -103,7 +103,8 @@ import lib.layout {
     FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET, FX_QWORDS, GDT_LEN, LXK_CPUS,
     PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_TSS,
     PC_USER_SAVE, TSS_BYTES, TSS_IOMAP, TSS_RSP0, TSS_SEL, kstack_top, percpu_page, MSR_GS_BASE,
-    MSR_KERNEL_GS_BASE,
+    MSR_KERNEL_GS_BASE, EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES,
+    NET_STATE_GPA,
 }
 import lib.linux {
     class_perm, creation_mode,
@@ -139,8 +140,11 @@ import lib.epoll {
     LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
 }
 import lib.hyring {
-    ring_pending, ring_submit, ring_take_done, OP_NET, OP_NET_CLOSE, OP_READ, OP_WAIT, WAIT_FOREVER,
+    ring_pending, ring_submit, ring_take_done, OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK,
+    OP_READ, OP_WAIT, WAIT_FOREVER,
 }
+import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
+import lib.netsvc { NetService, WAIT_SLICE_MS, net_close, net_serve }
 import lib.dgram { Inbox, Taken }
 import lib.netcall {
     ECONNREFUSED,
@@ -163,6 +167,7 @@ import lib.proc {
 import lib.ttyline { line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
 import lib.ident { write_group, write_passwd }
 import lib.stub { mail_read, write_tss_desc }
+import driver_abi.wait { EVENT_DATA }
 
 extern var __bss_start: u8
 extern var __bss_end: u8
@@ -233,6 +238,8 @@ struct Task
     vm: i64
     cwd: PathBuf
     stage: StageState
+    net_since: i64          # when a Wait over the mapped exchange began, in ms
+    net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
     creds: Creds
     umask: u64
     persona: Persona
@@ -291,6 +298,8 @@ var g_elf_len: u64
 var g_cur: i64
 var g_next_pid: i64
 var g_yield: bool
+# The yielded call's answer is already staged: it runs again at once.
+var g_rerun: bool
 var g_sleep_ms: i64
 # The wall-clock time the current call's sleep ends at, when it gave one:
 # setting the clock then moves the sleep's end.
@@ -4814,6 +4823,7 @@ fn schedule()
     g_handed = false
     loop
         expire_timers()
+        poll_net_waits()
         # A task that keeps its vCPU is charged here: its CPU timers and
         # the realtime budget see the time it ran.
         if task_ok(g_cur)
@@ -4845,6 +4855,7 @@ fn schedule()
             NextRun.Idle =>
                 if task_ok(g_cur)
                     charge_cpu(g_cur)
+                post_net_park()
                 if host_waiter() and not other_cpu_ready() and not ring_is_pending()
                     host_progress()
                 else if not anyone_waiting() and not other_cpu_ready() and not ring_is_pending()
@@ -4876,7 +4887,7 @@ fn finish(result: i64)
                 g_tasks[g_cur].kind = RunKind.Waiting
                 begin_sleep()
             else if g_yield
-                g_tasks[g_cur].kind = RunKind.Waiting
+                g_tasks[g_cur].kind = if g_rerun then RunKind.Ready else RunKind.Waiting
                 g_tasks[g_cur].retry = true
             else
                 g_tasks[g_cur].wait_deadline = None
@@ -7681,6 +7692,12 @@ fn apply_ring()
                 if slot.op == OP_NET
                     net_answered(slot.task as i64)
                     continue
+                if slot.op == OP_NET_MAP
+                    net_mapped(slot.result)
+                    continue
+                if slot.op == OP_NET_PARK
+                    g_net_park_posted = false
+                    continue
                 let task: i64 = slot.task as i64
                 if task_ok(task)
                     match g_tasks[task].kind
@@ -7725,6 +7742,7 @@ fn arm_cpu()
 pub fn lxk_on_resume() -> i64
     lock_kernel()
     g_yield = false
+    g_rerun = false
     g_sleep_ms = 0
     g_wall_wake = None
     g_sleep_end = SleepEnd.Done
@@ -7815,6 +7833,13 @@ fn stage_posted(task: i64) -> bool
         StageState.Posted => true
         StageState.Idle | StageState.Done => false
 
+# True while the task has no call staged: a full ring left it for the
+# call's next run to stage again.
+fn stage_unsent(task: i64) -> bool
+    match g_tasks[task].stage
+        StageState.Idle => true
+        StageState.Posted | StageState.Done => false
+
 # The host's answer to this task's call on socket `id`, if one waits. It
 # stays until the call that posted it runs again and takes it (`taken`),
 # or the task posts another.
@@ -7852,21 +7877,189 @@ fn still_posted() -> bool
     g_yield = true
     true
 
-# Stage `head` for the host and wait to run the call again. A full ring
-# leaves it unposted; the call posts it on its next run.
+# Stage `head` and wait to run the call again. Over the mapped exchange it
+# is answered here; otherwise it goes to the host on the ring, and a full
+# ring, or a map still being asked for, leaves it for its next run to post.
 fn stage_call(head: StageHead) -> i64
     if not task_ok(g_cur)
         return ESRCH
     if not stage_store(stage_of(g_cur), head)
         return EFAULT
+    g_yield = true
+    match g_net_path
+        NetPath.Mapped => serve_mapped(g_cur, head)
+        NetPath.Unasked => ask_net_map()
+        NetPath.Asking => pass
+        NetPath.Hypercall =>
+            ring_pull()
+            let gpa: u64 = stage_gpa(g_cur)
+            let sock: u64 = head.sock as u64
+            let task: u64 = g_cur as u64
+            match ring_submit(@g_ring, RING_COUNT, OP_NET, sock, gpa, STAGE_BYTES as u64, task)
+                Some(_) =>
+                    ring_push()
+                    g_tasks[g_cur].stage = StageState.Posted
+                None => pass
+    0
+
+# How the guest's socket calls reach netd (lib.netmap).
+enum NetPath
+    Unasked                 # no call has needed netd yet
+    Asking                  # OP_NET_MAP is on the ring
+    Mapped                  # answered here, over the exchange at EXCHANGE_GPA
+    Hypercall               # the host refused the map: each call goes on the ring
+
+var g_net_path: NetPath = NetPath.Unasked
+var g_net_park_posted: bool
+# lxk's socket state and link, in the pages the host mapped at NET_STATE_GPA.
+# Sound as plain pointers: the host maps those pages zeroed (all-zero is a
+# NetService with no sockets) for the guest's lifetime, net_state_fits()
+# proved both fit before OP_NET_MAP went out, and the kernel lock
+# serialises every use.
+var g_mnet: *NetService
+var g_mlink: *GuestLink<LxkBell>
+
+# The ring task of the map and the park, which no task waits on.
+const NET_RING_TASK: u64 = 0xFFFD
+
+# The wake GuestLink rings: ShmNotify on the owner's exchange handle, the
+# one hypercall the mapped path makes.
+struct LxkBell
+
+impl Doorbell for LxkBell
+    fn now_ms(self: @LxkBell) -> i64
+        now_ms()
+
+    fn ring(self: @&LxkBell, handle: u64)
+        if hypercall(NATIVE_SHM_NOTIFY, handle as i64, EVENT_DATA as i64, 0, 0) < 0
+            pass                # a gone netd shows on the next call
+
+    fn relax(self: @&LxkBell)
+        cpu_relax()
+
+fn now_ms() -> i64
+    (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64
+
+# Where the link sits in the state pages: after the service, on a page.
+fn net_link_gpa() -> u64
+    let service: u64 = sizeof(NetService) as u64
+    NET_STATE_GPA + ((service + PAGE - 1) / PAGE) * PAGE
+
+# True when the service and the link fit the pages the host maps for them.
+fn net_state_fits() -> bool
+    net_link_gpa() + (sizeof(GuestLink<LxkBell>) as u64) <= NET_STATE_GPA + NET_STATE_BYTES
+
+# Ask the host to map netd's exchange. State that cannot fit its pages
+# keeps the guest on the ring.
+fn ask_net_map()
+    if not net_state_fits()
+        g_net_path = NetPath.Hypercall
+        return
     ring_pull()
-    match ring_submit(@g_ring, RING_COUNT, OP_NET, head.sock as u64, stage_gpa(g_cur), STAGE_BYTES as u64, g_cur as u64)
+    let record: u64 = MAP_RECORD_BYTES as u64
+    match ring_submit(@g_ring, RING_COUNT, OP_NET_MAP, 0, NET_MAP_GPA, record, NET_RING_TASK)
         Some(_) =>
             ring_push()
-            g_tasks[g_cur].stage = StageState.Posted
+            g_net_path = NetPath.Asking
         None => pass
-    g_yield = true
-    0
+
+# The host answered OP_NET_MAP with `result`: lay the link over the mapped
+# exchange, or stay on the ring. Every call waiting for the answer runs again.
+fn net_mapped(result: i64)
+    g_net_path = NetPath.Hypercall
+    if result == 0
+        match map_record_load(span_at(NET_MAP_GPA, MAP_RECORD_BYTES))
+            Some(rec) =>
+                g_mnet = NET_STATE_GPA as *NetService
+                g_mlink = net_link_gpa() as *GuestLink<LxkBell>
+                g_mlink[0].init(EXCHANGE_GPA, rec)
+                g_net_path = NetPath.Mapped
+            None => pass
+    wake_retry()
+
+# Answer `task`'s staged call over the mapped exchange. A Wait that finds
+# nothing stays posted, and poll_net_waits answers it.
+fn serve_mapped(task: i64, head: StageHead)
+    match head.verb
+        NetVerb.Wait =>
+            g_tasks[task].net_since = now_ms()
+            g_tasks[task].net_limit = head.arg
+            g_tasks[task].stage = StageState.Posted
+            if wait_answered(task, WaitLook.Spin)
+                g_tasks[task].stage = StageState.Done
+                g_rerun = true
+        NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown => answer_mapped(task)
+        NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => answer_mapped(task)
+
+fn answer_mapped(task: i64)
+    let _result: i64 = net_serve<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], stage_of(task))
+    g_tasks[task].stage = StageState.Done
+    g_rerun = true
+
+# How long one look at a mapped Wait may take.
+enum WaitLook
+    Spin                    # up to SPIN_MS: the call's first look, while netd may be answering
+    Glance                  # no wait: a later look, from the scheduler
+
+# One look for `task`'s staged Wait. True when it is answered: a socket is
+# ready, its limit passed, or a slice of WAIT_SLICE_MS passed, as the
+# host's answer would say, with the milliseconds of its limit left.
+fn wait_answered(task: i64, look: WaitLook) -> bool
+    let stage: [u8] = stage_of(task)
+    var head: StageHead = match stage_load(stage)
+        Some(h) => h
+        None => return true
+    let limit: u64 = g_tasks[task].net_limit
+    let spin: u64 = match look
+        WaitLook.Spin => SPIN_MS as u64
+        WaitLook.Glance => 0
+    head.arg = if limit < spin then limit else spin
+    if not stage_store(stage, head)
+        return true
+    let ready: i64 = net_serve<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], stage)
+    let spent: i64 = now_ms() - g_tasks[task].net_since
+    let spent_u: u64 = if spent < 0 then 0 else spent as u64
+    let over: bool = limit != WAIT_NO_LIMIT and spent_u >= limit
+    if ready == 0 and not over and spent < WAIT_SLICE_MS
+        return false
+    var answered: StageHead = match stage_load(stage)
+        Some(h) => h
+        None => return true
+    let left: u64 = if over then 0 else limit - spent_u
+    answered.arg = if limit == WAIT_NO_LIMIT then WAIT_NO_LIMIT else left
+    stage_store(stage, answered)
+
+# Answer each mapped Wait that has input or has run out of time.
+fn poll_net_waits()
+    match g_net_path
+        NetPath.Mapped => pass
+        NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => return
+    for t in 0..g_task_top
+        if stage_posted(t) and wait_answered(t, WaitLook.Glance)
+            net_answered(t)
+
+# True while a mapped Wait waits for netd.
+fn net_waiting() -> bool
+    match g_net_path
+        NetPath.Mapped => pass
+        NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => return false
+    for t in 0..g_task_top
+        if stage_posted(t)
+            return true
+    false
+
+# Nothing here can run and a Wait waits for netd: ask the host to sleep
+# until netd posts to the exchange, or a slice passes while a task sleeps.
+fn post_net_park()
+    if g_net_park_posted or not net_waiting()
+        return
+    let limit: i64 = if anyone_sleeping() then SLICE_MS else WAIT_SLICE_MS
+    ring_pull()
+    match ring_submit(@g_ring, RING_COUNT, OP_NET_PARK, 0, 0, limit as u64, NET_RING_TASK)
+        Some(_) =>
+            ring_push()
+            g_net_park_posted = true
+        None => pass
 
 # The host answered `task`'s call: wake whoever runs a call again.
 fn net_answered(task: i64)
@@ -7878,6 +8071,13 @@ fn net_answered(task: i64)
 fn post_closes()
     for id in 0..SOCK_CAP
         if g_socks.close_unposted(id)
+            match g_net_path
+                NetPath.Mapped =>
+                    net_close<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], id)
+                    g_socks.closed(id)
+                    wake_retry()
+                    continue
+                NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => pass
             ring_pull()
             match ring_submit(@g_ring, RING_COUNT, OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
                 Some(_) =>
@@ -8770,7 +8970,9 @@ fn stage_accept(id: i64, flags: u64) -> i64
     var head: StageHead = StageHead.ask(NetVerb.Accept, id, SockKind.Stream)
     head.arg = into as u64
     let staged: i64 = stage_call(head)
-    if not task_ok(g_cur) or not stage_posted(g_cur)
+    # Answered (here, over the mapped exchange) or on the ring, the call
+    # still owns `into`; a call never staged opens another when it runs again.
+    if not task_ok(g_cur) or stage_unsent(g_cur)
         g_socks.discard(into)
     staged
 
@@ -11317,6 +11519,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
 pub fn lxk_on_tick() -> i64
     lock_kernel()
     g_yield = false
+    g_rerun = false
     g_sleep_ms = 0
     g_wall_wake = None
     g_sleep_end = SleepEnd.Done
@@ -11371,6 +11574,7 @@ fn busy_elsewhere() -> bool
 pub fn lxk_on_syscall() -> i64
     lock_kernel()
     g_yield = false
+    g_rerun = false
     g_sleep_ms = 0
     g_wall_wake = None
     g_sleep_end = SleepEnd.Done
