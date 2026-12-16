@@ -5,8 +5,10 @@
 # 4x4 transform each, owned by the connection that made them, and composites
 # the damaged regions a commit names as soon as it arrives. Between turns
 # it parks on its client's and broker's endpoints and the input device, so
-# a key or a commit is served when it lands, not at the next tick; only a
-# desktop switch's animation runs on the 60 Hz frame period. Keys go to the
+# a key or a commit is served when it lands. Compositing alone is paced
+# (prismd/pacing): whatever asks for a frame is drawn together at the next
+# 60 Hz deadline, so clients that commit as fast as they can share one
+# composite a period and the turns between go to input. Keys go to the
 # client of the focused surface, and when that surface goes the topmost one
 # left takes the focus; the pointer enters, leaves and is delivered to the
 # surface under it (prismd/pointer_focus), in that surface's own
@@ -18,7 +20,9 @@
 # The client speaks the display protocol
 # (api/display_protocol, framed by prismd/wire): it creates a surface, is
 # granted the shared buffers it asked for, attaches and commits one, and
-# receives FrameCallback once it is on screen. The scene samples only the
+# receives FrameCallback once a composite has drawn it and it is on
+# screen: a surface on a desktop not shown waits for its callback, and so
+# stops animating, until that desktop is. The scene samples only the
 # buffer last committed (prismd/slots); the one it replaced comes back in a
 # BufferRelease after the composite that stopped reading it.
 #
@@ -91,6 +95,9 @@ import prismd.scene {
     ROLE_TOPLEVEL, ROLE_FULLSCREEN, ROLE_POPUP, ROLE_LAYER, ROLE_CURSOR,
 }
 import prismd.notice { Notice }
+import prismd.pacing {
+    FRAME_PERIOD_US, FramePacer, FrameStats, Owed, OwedCallbacks, Visibility, take_shown,
+}
 import prismd.secure { KeyRoute, KeysDown, SecureLayer }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.text_anchor { TextAnchors }
@@ -99,12 +106,12 @@ import protocol.broker { BrokerMessage, Connection }
 import term.font { MONO_FONT_PATH, MonoFont, px_for }
 import types.rect { Rect, Size }
 
-# One frame per 60th of a second: a running switch's step, and how soon a
-# full client queue is tried again.
-const FRAME_PERIOD_MS: i64 = 16
+# The wait parks in whole milliseconds: a frame's wait rounds up to one,
+# not down to a spin.
+const US_PER_MS: i64 = 1000
 # The longest prismd parks with nothing to do: a backstop, since a message,
 # a closed peer or a key wakes it.
-const IDLE_BACKSTOP_MS: i64 = 100
+const IDLE_BACKSTOP_US: i64 = 100000
 # The widest surface edge the server allocates, in pixels; a larger request
 # is clamped to it.
 const MAX_SURFACE_EDGE: i64 = 2048
@@ -162,6 +169,8 @@ struct Server
     frame: u32
     next_serial: u32
     pending: Vec<Committed>         # commits waiting for the next composite
+    owed: OwedCallbacks             # composited commits whose surfaces are hidden
+    pacer: FramePacer               # when the next composite is due
     staged: DamageStage             # what each Attach changed, by buffer, until its Commit
     redraw: bool                    # the scene changed with no commit behind it
     switch: Switch
@@ -210,6 +219,8 @@ impl Server
             frame: 0,
             next_serial: 1,
             pending: vec_new<Committed>(),
+            owed: OwedCallbacks.new(),
+            pacer: FramePacer.new(FRAME_PERIOD_US),
             staged: DamageStage.new(),
             redraw: false,
             switch: Switch.idle(),
@@ -225,7 +236,7 @@ impl Server
 
     # Paint the background once, then take messages and input until the
     # client leaves (direct) or the broker does, composing only when a
-    # commit is waiting, and parking when there is nothing to do.
+    # frame is wanted and due, and parking when there is nothing to do.
     fn run(self: @&Server)
         print("prismd: {self.gop.width()}x{self.gop.height()} at 60 Hz\n")
         self.compose()
@@ -239,10 +250,14 @@ impl Server
             self.send_queued()
             if self.running
                 self.idle()
-        print("prismd: stopped after {self.frame} frame(s)\n")
+        let stats: FrameStats = self.pacer.stats()
+        let sent: u64 = stats.callbacks
+        let dropped: u64 = stats.dropped
+        print("prismd: stopped after {self.frame} frame(s), ")
+        print("{sent} callback(s), {dropped} dropped\n")
 
-    # Park until the broker or a client sends or closes, or a key or
-    # pointer record arrives; a running switch or a queue still to flush
+    # Park until the broker or a client sends or closes, a key or pointer
+    # record arrives, or the wanted frame is due; a queue still to flush
     # wakes it a frame later. Where the kernel refuses the wait it sleeps
     # one frame, as a poll loop.
     fn idle(self: @&Server)
@@ -257,11 +272,18 @@ impl Server
                     let _ = watch.add_endpoint(@end.endpoint)
                 None => pass
         watch.add_input()
-        let busy: bool = self.switch.running() or self.conns.queued()
-        let timeout: i64 = if busy then FRAME_PERIOD_MS else IDLE_BACKSTOP_MS
-        match watch.wait(duration_ms(timeout))
+        var timeout_us: i64 = IDLE_BACKSTOP_US
+        if self.conns.queued()
+            timeout_us = FRAME_PERIOD_US
+        match self.pacer.wait(self.now_us())
+            Some(us) =>
+                if us < timeout_us
+                    timeout_us = us
+            None => pass
+        let timeout_ms: i64 = (timeout_us + US_PER_MS - 1) / US_PER_MS
+        match watch.wait(duration_ms(timeout_ms))
             Ok(_) => pass
-            Err(_) => sleep_ms(FRAME_PERIOD_MS)
+            Err(_) => sleep_ms(FRAME_PERIOD_US / US_PER_MS)
 
     # Send `message` to prism-session; nothing in direct mode.
     fn tell_broker(self: @&Server, message: BrokerMessage)
@@ -440,6 +462,10 @@ impl Server
     # Milliseconds since prismd started, for the secure layer's arm delay.
     fn now_ms(self: @Server) -> i64
         self.started.elapsed().as_millis()
+
+    # Microseconds since prismd started: the frame pacer's clock.
+    fn now_us(self: @Server) -> i64
+        self.started.elapsed().as_micros()
 
     # Read every message waiting on each client's endpoint.
     fn pump(self: @&Server)
@@ -768,6 +794,7 @@ impl Server
     fn release_held(self: @&Server, i: i64)
         let held: HeldSurface = self.held.remove(i)
         self.anchors.set(held.conn, held.id, None)
+        self.owed.forget_surface(held.conn, held.id)
         match self.secure.close_node(held.node)
             Some(conn) => self.secure_closed(conn)
             None => pass
@@ -909,6 +936,7 @@ impl Server
             p -= 1
             if self.pending.get(p).conn == conn
                 self.pending.remove_at(p)
+        self.owed.forget_connection(conn)
         let _ = self.secure.close_connection(conn)
         self.grabs.forget(conn)
         match self.conns.remove(conn)
@@ -1119,19 +1147,24 @@ impl Server
             KeyGrab.Swallow => true
             KeyGrab.Pass => false
 
-    # Repaint the damaged regions when a commit is waiting, log how long the
-    # frame took, then hand each committed surface its frame callback and
-    # the buffer its commit replaced: this composite did not read it.
+    # When a commit is waiting, the scene changed or a switch runs, ask for
+    # a frame; when its deadline has come, step the switch, repaint the
+    # damaged regions and log how long that took. Each commit it drew gives
+    # back the buffer it replaced, which this composite did not read, and
+    # is owed its frame callback, sent once its surface is on screen.
     fn paint(self: @&Server)
+        let now: i64 = self.now_us()
+        if self.switch.running() or self.redraw or self.pending.len() > 0
+            self.pacer.request(now)
+        if not self.pacer.is_due(now)
+            return
         if self.switch.running()
             self.switch.advance(@&self.scene)
-            self.redraw = true
-        if not self.redraw and self.pending.len() == 0
-            return
         let regions: u64 = self.scene.region_count()
         let start: Instant = Instant.now()
         self.compose()
         let micros: i64 = start.elapsed().as_micros()
+        self.pacer.presented(self.now_us())
         self.frame = self.frame + 1
         self.redraw = false
         print("prismd: frame {self.frame} composite {micros}us regions {regions}\n")
@@ -1139,7 +1172,7 @@ impl Server
         while self.pending.len() > 0
             let committed: Committed = self.pending.remove(0)
             let conn: u32 = committed.conn
-            self.send(conn, ServerMessage.FrameCallback(committed.done))
+            self.owed.owe(conn, committed.done)
             let released: u32 = match committed.released
                 Some(b) => b
                 None => continue
@@ -1148,6 +1181,14 @@ impl Server
                     if self.held.get(i).slots.is_releasable(released)
                         self.send(conn, ServerMessage.BufferRelease(released))
                 None => pass
+        self.send_owed()
+
+    # Send the frame callbacks owed to surfaces now on screen.
+    fn send_owed(self: @&Server)
+        let due: Vec<Owed> = take_shown(@&self.owed, self)
+        for owed in due
+            self.send(owed.conn, ServerMessage.FrameCallback(owed.done))
+        self.pacer.called_back(due.len())
 
     # Paint. A queue that answers the Venus capset uploads the damage and
     # scans out a blob; this boot's queue does not, so the CPU compositor
@@ -1176,6 +1217,13 @@ impl Server
     fn send_queued(self: @&Server)
         for id in self.conns.flush_all()
             self.disconnect(id)
+
+# A client's surface is on screen when the scene shows its node.
+impl Visibility for Server
+    fn shows(self: @Server, conn: u32, surface: u32) -> bool
+        match self.find(conn, surface)
+            Some(i) => self.scene.is_shown(self.held.get(i).node)
+            None => false
 
 # True when `e` is the empty-queue answer a poll always sees.
 fn drained(e: Errno) -> bool
