@@ -5,7 +5,7 @@ THE GAP
 The parser names a bare `self` (`self: T`, impl_name_bare_self) but leaves a
 bare `self:&` nameless: the emitter takes its type from the ImplBlock.  So
 Sema's sema_bind_param bound it as a struct with no name, sema_bool_kind
-answered BK_UNSURE for `self.b` and `self.t.ok()`, and bool_check refused
+answered BoolKind.Unsure for `self.b` and `self.t.ok()`, and bool_check refused
 `if self.t.ok()` with "ritz1 cannot tell that it is" (prism's
 compositor/mod.ritz:298 `if not self.damage.has_damage()` in
 `render_frame(self:&)`).  ritz0 compiles it.

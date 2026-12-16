@@ -332,7 +332,7 @@ class MoveChecker(MoveWalk):
         #4160), so `g[2].v = 5` writes `g[_].v` as `a[2].v = 5` does `a[_].v`.
         Each field's owner must be a struct held by value: a store through a
         pointer field writes outside `m`. ritz1's twin is ref_loan.ritz
-        rl_index_step for SI_USE_FIELD_STORE."""
+        rl_index_step for IndexUse.FieldStore."""
         found = self._loan_place(target)
         if found is not None:
             return found

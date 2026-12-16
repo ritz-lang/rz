@@ -195,14 +195,15 @@ struct AlDefer
     next: *AlDefer
 
 # Where a value goes.
-const AL_TO_NONE: i32 = 0      # discarded
-const AL_TO_RETURN: i32 = 1    # the poll's Ready
-const AL_TO_FIELD: i32 = 2     # self.<name>
-const AL_TO_ASSIGN: i32 = 3    # the assignment `stmt`, with this value
-const AL_TO_RESULT: i32 = 4    # self.__result, a Ready's value without finishing
+enum DestKind
+    Discard     # discarded
+    Return      # the poll's Ready
+    Field       # self.<name>
+    Assign      # the assignment `stmt`, with this value
+    ResultField # self.__result, a Ready's value without finishing
 
 struct AlDest
-    kind: i32
+    kind: DestKind
     name: StrView
     stmt: *Stmt
     span: SrcSpan
@@ -783,9 +784,7 @@ fn al_await_helper(g: *AlAsync, span: SrcSpan) -> *FnDef
     let name: StrView = compile_join2("__await_", g.name)
     let fut: StrView = al_future_struct_name(g.name)
     let poll: StrView = al_poll_fn_name(g.name)
-    var tail: i32 = AL_DRIVE_RESULT
-    if g.f.return_type == TypeKind.Void
-        tail = AL_DRIVE_NONE
+    let tail: DriveTail = if g.f.return_type == TypeKind.Void then DriveTail.Nothing else DriveTail.FutureResult
     let body: *Stmt = al_drive_body(g.name, args, fut, poll, tail, span)
     var orig: FnDef
     orig.line = span.line
@@ -800,9 +799,10 @@ fn al_await_helper(g: *AlAsync, span: SrcSpan) -> *FnDef
     f
 
 # What a drive's body ends with.
-const AL_DRIVE_NONE: i32 = 0     # nothing: a unit fn's
-const AL_DRIVE_RESULT: i32 = 1   # the future's `__result`
-const AL_DRIVE_ZERO: i32 = 2     # 0: a unit `async fn main`'s exit code
+enum DriveTail
+    Nothing         # a unit fn's
+    FutureResult    # the future's `__result`
+    ExitZero        # 0: a unit `async fn main`'s exit code
 
 # `fn __await_held_<name>(p: *<name>$Future) -> T`: poll the held future until
 # it answers true (R79; one already finished answers at once, without running
@@ -840,17 +840,16 @@ fn al_held_helper(g: *AlAsync, span: SrcSpan) -> *FnDef
 #     while !<poll>(@__future)       # false while Pending (LARB R78)
 #         continue
 #     __future.__result              # as `tail` says
-fn al_drive_body(ctor_sv: StrView, args: *Expr, fut_sv: StrView, poll_sv: StrView, tail: i32, span: SrcSpan) -> *Stmt
+fn al_drive_body(ctor_sv: StrView, args: *Expr, fut_sv: StrView, poll_sv: StrView, tail: DriveTail, span: SrcSpan) -> *Stmt
     var body: *Stmt = al_decl("__future", TypeKind.Struct, fut_sv, al_call(ctor_sv, args, span), false, strview_empty(), span)
     let w: *Stmt = al_stmt(StmtKind.While, span)
     w.while_cond = al_poll_not_ready(al_call(poll_sv, al_addr_of("__future", span), span))
     w.while_body = al_stmt(StmtKind.Continue, span)
     body = al_append(body, w)
-    if tail == AL_DRIVE_RESULT
-        body = al_append(body, al_expr_stmt(al_result_of(al_ident("__future", span), span)))
-    else if tail == AL_DRIVE_ZERO
-        body = al_append(body, al_expr_stmt(al_int(0, span)))
-    body
+    match tail
+        Nothing => body
+        FutureResult => al_append(body, al_expr_stmt(al_result_of(al_ident("__future", span), span)))
+        ExitZero => al_append(body, al_expr_stmt(al_int(0, span)))
 
 fn module_append_fn(m: *Module, f: *FnDef)
     f.next = null
@@ -1227,7 +1226,7 @@ fn al_no_value(a: *AlFn, g: *AlAsync, span: SrcSpan)
 # place.  ritz0's _CfgBuilder, step for step: the fields it adds (await results,
 # awaited futures) come in the same order, so the futures' layouts agree.
 
-fn al_dest(kind: i32, span: SrcSpan) -> AlDest
+fn al_dest(kind: DestKind, span: SrcSpan) -> AlDest
     var d: AlDest
     d.kind = kind
     d.name = strview_empty()
@@ -1960,7 +1959,7 @@ fn al_hoist_walk(a: *AlFn, e: *Expr, under: StrView)
             let src: *FnDef = al_source_fn(a, e.operand)
             if src == null or not al_set_source_value(res, src)
                 al_set_scalar(res, TypeKind.I32)
-        var d: AlDest = al_dest(AL_TO_FIELD, e.span)
+        var d: AlDest = al_dest(DestKind.Field, e.span)
         d.name = tmp
         al_lower_await(a, e, @d)
         al_add_point(a, e, tmp)
@@ -2109,7 +2108,7 @@ fn al_if_value(a: *AlFn, e: *Expr)
     let else_b: *AlBlock = al_new_block(a)
     let join: *AlBlock = al_new_block(a)
     al_branch(a, cond, then_b, else_b, e.span)
-    var d: AlDest = al_dest(AL_TO_FIELD, e.span)
+    var d: AlDest = al_dest(DestKind.Field, e.span)
     d.name = tmp
     a.cur = then_b
     al_lower_arm(a, then_arm, @d, null)
@@ -2153,9 +2152,9 @@ fn al_lower_await(a: *AlFn, aw: *Expr, d: *AlDest)
         al_emit(a, al_if(al_poll_not_ready(al_call(poll, addr, span)), al_poll_pending_stmt(span), span))
         if g.f.return_type == TypeKind.Void
             # A unit fn's future has no result to deliver.
-            if d.kind == AL_TO_NONE
+            if d.kind == DestKind.Discard
                 return
-            if d.kind == AL_TO_RETURN and a.f.return_type == TypeKind.Void
+            if d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
                 al_ret(a, null, span)
                 return
             al_no_value(a, g, span)
@@ -2176,9 +2175,9 @@ fn al_lower_await(a: *AlFn, aw: *Expr, d: *AlDest)
         a.cur = hresume
         al_emit(a, al_if(al_poll_not_ready(al_call(hpoll, haddr, span)), al_poll_pending_stmt(span), span))
         if held.f.return_type == TypeKind.Void
-            if d.kind == AL_TO_NONE
+            if d.kind == DestKind.Discard
                 return
-            if d.kind == AL_TO_RETURN and a.f.return_type == TypeKind.Void
+            if d.kind == DestKind.Return and a.f.return_type == TypeKind.Void
                 al_ret(a, null, span)
                 return
             al_no_value(a, held, span)
@@ -2203,24 +2202,24 @@ fn al_lower_await(a: *AlFn, aw: *Expr, d: *AlDest)
 
 fn al_deliver(a: *AlFn, v: *Expr, d: *AlDest)
     v.next = null
-    if d.kind == AL_TO_NONE
-        # A value nobody reads: kept only for its effects.
-        if v.kind != ExprKind.IntLit and v.kind != ExprKind.Member and v.kind != ExprKind.Ident
-            al_emit(a, al_expr_stmt(v))
-    else if d.kind == AL_TO_RETURN
-        if a.f.return_type == TypeKind.Void
-            var none: AlDest = al_dest(AL_TO_NONE, v.span)
-            al_deliver(a, v, @none)
-        al_ret(a, v, v.span)
-    else if d.kind == AL_TO_FIELD
-        al_emit(a, al_assign_self(d.name, v, d.span))
-    else if d.kind == AL_TO_RESULT
-        # A Ready's value store on its own; the defers and the finish follow.
-        al_emit(a, al_assign_self("__result", v, d.span))
-    else
-        let s: *Stmt = al_copy_stmt(d.stmt)
-        s.assign_value = v
-        al_emit(a, s)
+    match d.kind
+        Discard =>
+            # A value nobody reads: kept only for its effects.
+            if v.kind != ExprKind.IntLit and v.kind != ExprKind.Member and v.kind != ExprKind.Ident
+                al_emit(a, al_expr_stmt(v))
+        Return =>
+            if a.f.return_type == TypeKind.Void
+                var discard: AlDest = al_dest(DestKind.Discard, v.span)
+                al_deliver(a, v, @discard)
+            al_ret(a, v, v.span)
+        Field => al_emit(a, al_assign_self(d.name, v, d.span))
+        ResultField =>
+            # A Ready's value store on its own; the defers and the finish follow.
+            al_emit(a, al_assign_self("__result", v, d.span))
+        Assign =>
+            let s: *Stmt = al_copy_stmt(d.stmt)
+            s.assign_value = v
+            al_emit(a, s)
 
 # A then/else arm of an ExprKind.If: its statements, then its value.
 fn al_lower_arm(a: *AlFn, arm: *MatchArm, d: *AlDest, lp: *AlLoop)
@@ -2233,7 +2232,7 @@ fn al_lower_arm(a: *AlFn, arm: *MatchArm, d: *AlDest, lp: *AlLoop)
         cur = nxt
     if arm.body != null and not arm.is_pass
         al_lower_value(a, arm.body, d, lp)
-    else if d.kind == AL_TO_RETURN and a.cur != null
+    else if d.kind == DestKind.Return and a.cur != null
         al_ret(a, null, d.span)
     if a.cur != null
         al_run_defers(a, saved)
@@ -2302,8 +2301,8 @@ fn al_lower_while(a: *AlFn, cond: *Expr, body: *Stmt, span: SrcSpan)
     lp.head = head
     lp.exit = exit_b
     lp.defers = a.defers
-    var none: AlDest = al_dest(AL_TO_NONE, span)
-    al_lower_list(a, body, @none, @lp)
+    var discard: AlDest = al_dest(DestKind.Discard, span)
+    al_lower_list(a, body, @discard, @lp)
     if a.cur != null
         al_goto(a, head, span)
     a.cur = exit_b
@@ -2374,8 +2373,8 @@ fn al_lower_for(a: *AlFn, s: *Stmt)
     lp.head = incr
     lp.exit = exit_b
     lp.defers = a.defers
-    var none: AlDest = al_dest(AL_TO_NONE, span)
-    al_lower_list(a, s.for_body, @none, @lp)
+    var discard: AlDest = al_dest(DestKind.Discard, span)
+    al_lower_list(a, s.for_body, @discard, @lp)
     a.renames = r.next
     if a.cur != null
         al_goto(a, incr, span)
@@ -2553,7 +2552,7 @@ fn al_lower_list(a: *AlFn, s: *Stmt, d: *AlDest, lp: *AlLoop)
     var cur: *Stmt = s
     while cur != null
         let nxt: *Stmt = cur.next
-        if nxt == null and d.kind != AL_TO_NONE
+        if nxt == null and d.kind != DestKind.Discard
             al_lower_tail(a, cur, d, lp)
         else
             al_lower_stmt(a, cur, lp)
@@ -2575,7 +2574,7 @@ fn al_lower_tail(a: *AlFn, s: *Stmt, d: *AlDest, lp: *AlLoop)
         al_rw_arms(a, s.if_then as *MatchArm)
         let open: i32 = al_deliver_arms(a, s.if_then as *MatchArm, d)
         al_emit(a, s)
-        if d.kind == AL_TO_RETURN and a.cur != null
+        if d.kind == DestKind.Return and a.cur != null
             if open == 0
                 al_close(a)   # every arm is Ready: nothing follows
             else
@@ -2585,7 +2584,7 @@ fn al_lower_tail(a: *AlFn, s: *Stmt, d: *AlDest, lp: *AlLoop)
         al_lower_match(a, s.if_cond, s.if_then as *MatchArm, d, lp, s.span)
         return
     al_lower_stmt(a, s, lp)
-    if d.kind == AL_TO_RETURN and a.cur != null
+    if d.kind == DestKind.Return and a.cur != null
         al_ret(a, null, s.span)
 
 # Each arm's value `v` becomes the statement that puts it in `d`; how many
@@ -2629,25 +2628,25 @@ fn al_lower_stmt(a: *AlFn, s: *Stmt, lp: *AlLoop)
         return
     match k
         StmtKind.VarDecl =>
-            var d: AlDest = al_dest(AL_TO_FIELD, s.span)
+            var d: AlDest = al_dest(DestKind.Field, s.span)
             d.name = s.var_name
             al_lower_value(a, s.var_init, @d, lp)
         StmtKind.Assign | StmtKind.MemberAssign | StmtKind.MemberIndexAssign | StmtKind.IndexAssign | StmtKind.LocalFieldAssign | StmtKind.LocalFieldIndexAssign =>
             al_rw_target(a, s, 1)
-            var d: AlDest = al_dest(AL_TO_ASSIGN, s.span)
+            var d: AlDest = al_dest(DestKind.Assign, s.span)
             d.stmt = s
             al_lower_value(a, s.assign_value, @d, lp)
         StmtKind.Return =>
             if s.return_value == null
                 al_ret(a, null, s.span)
             else
-                var d: AlDest = al_dest(AL_TO_RETURN, s.span)
+                var d: AlDest = al_dest(DestKind.Return, s.span)
                 al_lower_value(a, s.return_value, @d, lp)
         StmtKind.Expr =>
-            var d: AlDest = al_dest(AL_TO_NONE, s.span)
+            var d: AlDest = al_dest(DestKind.Discard, s.span)
             al_lower_value(a, s.expr, @d, lp)
         StmtKind.If =>
-            var d: AlDest = al_dest(AL_TO_NONE, s.span)
+            var d: AlDest = al_dest(DestKind.Discard, s.span)
             al_lower_if(a, s, @d, lp)
         StmtKind.While =>
             al_lower_while(a, s.while_cond, s.while_body, s.span)
@@ -2660,11 +2659,11 @@ fn al_lower_stmt(a: *AlFn, s: *Stmt, lp: *AlLoop)
             al_run_defers(a, lp.defers)
             al_goto(a, lp.head, s.span)
         StmtKind.Unsafe =>
-            var d: AlDest = al_dest(AL_TO_NONE, s.span)
+            var d: AlDest = al_dest(DestKind.Discard, s.span)
             al_lower_list(a, s.while_body, @d, lp)
         _ =>
             if k == StmtKind.Match and al_arms_need(a, s.if_then as *MatchArm, lp)
-                var d: AlDest = al_dest(AL_TO_NONE, s.span)
+                var d: AlDest = al_dest(DestKind.Discard, s.span)
                 al_lower_match(a, s.if_cond, s.if_then as *MatchArm, @d, lp, s.span)
             else
                 match k
@@ -2837,7 +2836,7 @@ fn al_constructor(a: *AlFn, name_sv: StrView, fut_sv: StrView, poll_sv: StrView)
 # The body with an await, as states; state 0 is its entry.
 fn al_lower_body(a: *AlFn, span: SrcSpan)
     a.cur = al_new_block(a)
-    var d: AlDest = al_dest(AL_TO_RETURN, span)
+    var d: AlDest = al_dest(DestKind.Return, span)
     al_lower_list(a, a.f.body, @d, null)
     if a.cur != null
         al_ret(a, null, span)   # off the end: a unit fn's Ready
@@ -2970,9 +2969,7 @@ fn al_lower_fn(m: *Module, prev: *FnDef, f: *FnDef) -> i32
     poll.next = f.next
     if is_main
         let span: SrcSpan = SrcSpan { line: f.line, col: f.col }
-        var tail: i32 = AL_DRIVE_RESULT
-        if f.return_type == TypeKind.Void
-            tail = AL_DRIVE_ZERO
+        let tail: DriveTail = if f.return_type == TypeKind.Void then DriveTail.ExitZero else DriveTail.FutureResult
         let body: *Stmt = al_drive_body("__main_future", null, fut, poll_name, tail, span)
         let wrapper: *FnDef = al_fn(f, "main", null, TypeKind.I32, strview_empty(), body)
         wrapper.is_pub = true

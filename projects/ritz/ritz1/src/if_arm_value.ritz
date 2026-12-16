@@ -74,6 +74,7 @@ import sema_type    # sema_expr_ty
 import field_slot   # eprint_source_type
 import tail_value   # tail_stmts_diverge
 import ritzlib.strview
+import ritzlib.option
 
 # The last statement of the arm's body, or null.
 fn if_arm_last(arm: *MatchArm) -> *Stmt
@@ -151,19 +152,49 @@ pub fn if_arm_check_match_arm(sm: *Sema, arm: *MatchArm)
 # unjudged, and two enums or an enum and an integer are (a variant's typing
 # varies with its generic).
 
-const MV_SKIP: i32 = 0     # unjudged
-const MV_NONE: i32 = 1     # no value
-const MV_INT: i32 = 2      # an integer
-const MV_UNIT: i32 = 3     # `()`
-const MV_STRUCT: i32 = 4   # a plain struct, named
-const MV_ENUM: i32 = 5     # an enum
+# What an arm's value is, as far as merging the arms cares.
+enum ArmValue
+    NoValue     # no value
+    Int         # an integer
+    Unit        # `()`
+    Struct      # a plain struct, named
+    Enum        # an enum
+
+# Which ArmValues a match's arms yielded.
+struct ArmsSeen
+    no_value: bool
+    integer: bool
+    unit: bool
+    plain_struct: bool
+    an_enum: bool
+
+impl ArmsSeen
+    # No arm seen yet.
+    fn new() -> ArmsSeen
+        ArmsSeen { no_value: false, integer: false, unit: false, plain_struct: false, an_enum: false }
+
+    fn note(self: @&ArmsSeen, v: ArmValue)
+        match v
+            NoValue => self.no_value = true
+            Int => self.integer = true
+            Unit => self.unit = true
+            Struct => self.plain_struct = true
+            Enum => self.an_enum = true
+
+    # The arms yield no one value type.
+    fn no_value_type(self: @ArmsSeen) -> bool
+        if self.no_value
+            return true
+        if self.plain_struct and (self.integer or self.unit or self.an_enum)
+            return true
+        self.unit and self.integer
 
 pub struct MatchValue
     want: i32        # the arms are judged: the match's value is wanted
     stmt: i32        # a match statement (the fn's tail): no-value arms aren't judged
     line: i32        # where the match is
     col: i32
-    seen: i32        # a bit per MV_* an arm yields
+    seen: ArmsSeen
     name: StrView        # the first struct arm's name
     clash: i32       # two struct arms name different structs
 
@@ -183,7 +214,7 @@ pub fn match_value_let(sm: *Sema, st: *Stmt)
 pub fn match_value_begin(sm: *Sema, mv: *MatchValue, owner: *Expr, discard: i32)
     mv.want = 0
     mv.stmt = (owner == null) as i32
-    mv.seen = 0
+    mv.seen = ArmsSeen.new()
     mv.name = strview_empty()
     mv.clash = 0
     if owner == null
@@ -199,63 +230,61 @@ pub fn match_value_begin(sm: *Sema, mv: *MatchValue, owner: *Expr, discard: i32)
         mv.line = owner.span.line
         mv.col = owner.span.col
 
-# The MV_* of arm `arm`'s value; a struct's name into `t`.
-fn mv_class(sm: *Sema, arm: *MatchArm, t: *SemaTy) -> i32
+# What arm `arm`'s value is, None when unjudged; a struct's name into `t`.
+fn mv_class(sm: *Sema, arm: *MatchArm, t: *SemaTy) -> Option<ArmValue>
     if arm.is_pass
         let last: *Stmt = if_arm_last(arm)
         if last == null or last.kind == StmtKind.Break or last.kind == StmtKind.Continue or tail_stmts_diverge(arm.body_stmts)
-            return MV_SKIP
+            return None
         # An else-less `if` tail has's error (if_arm_check_match_arm).
         if last.kind == StmtKind.If and last.if_else == null
-            return MV_SKIP
-        return MV_NONE
+            return None
+        return Some(ArmValue.NoValue)
     mv_value_class(sm, arm.body, t)
 
-# The MV_* of the value `v`; a struct's name into `t`.
-fn mv_value_class(sm: *Sema, v: *Expr, t: *SemaTy) -> i32
+# What the value `v` is, None when unjudged; a struct's name into `t`.
+fn mv_value_class(sm: *Sema, v: *Expr, t: *SemaTy) -> Option<ArmValue>
     if v == null or v.kind == ExprKind.If or v.kind == ExprKind.Match
-        return MV_SKIP
+        return None
     if is_unit_expr(v)
-        return MV_UNIT
+        return Some(ArmValue.Unit)
     if v.kind == ExprKind.StructLit and v.ident.len == 0
-        return MV_SKIP   # a tuple, which ritz0 merges element-wise
+        return None   # a tuple, which ritz0 merges element-wise
     let k: TypeKind = sema_expr_ty(sm, v, t)
     if ty_is_int(k)
-        return MV_INT
+        return Some(ArmValue.Int)
     if k != TypeKind.Struct or t.name.ptr == null or t.name.len <= 0
-        return MV_SKIP
+        return None
     let tn: StrView = t.name
     if user_enum_index(sm.pctx, tn).is_some() or is_tagged_enum_type(tn)
-        return MV_ENUM
+        return Some(ArmValue.Enum)
     if t.name.len > 6 and t.name.starts_with("tuple_")
-        return MV_SKIP
-    MV_STRUCT
+        return None
+    Some(ArmValue.Struct)
 
 # Note arm `arm` of the match `mv` judges, its bindings in scope.
 pub fn match_value_note(sm: *Sema, mv: *MatchValue, arm: *MatchArm)
     if mv.want == 0
         return
     var t: SemaTy
-    let c: i32 = mv_class(sm, arm, @t)
-    if c == MV_SKIP or (c == MV_NONE and mv.stmt == 1)
+    match mv_class(sm, arm, @t)
+        Some(c) => mv_note_class(mv, c, @t)
+        None => pass
+
+# Note an arm of `mv` yielding a `c` (a struct named `t.name`).
+fn mv_note_class(mv: *MatchValue, c: ArmValue, t: @SemaTy)
+    if c == ArmValue.NoValue and mv.stmt == 1
         return
-    if c == MV_STRUCT
+    if c == ArmValue.Struct
         if mv.name.ptr == null
             mv.name = t.name
         else if not mv.name.eq(t.name)
             mv.clash = 1
-    mv.seen = mv.seen | (1 << c)
-
-fn mv_has(mv: *MatchValue, c: i32) -> bool
-    ((mv.seen & (1 << c)) != 0)
+    mv.seen.note(c)
 
 # 1 if the arms `mv` noted yield no one value type.
 fn mv_no_value(mv: *MatchValue) -> bool
-    if mv.clash == 1 or mv_has(mv, MV_NONE)
-        return true
-    if mv_has(mv, MV_STRUCT) and (mv_has(mv, MV_INT) or mv_has(mv, MV_UNIT) or mv_has(mv, MV_ENUM))
-        return true
-    (mv_has(mv, MV_UNIT) and mv_has(mv, MV_INT))
+    mv.clash == 1 or mv.seen.no_value_type()
 
 # Every arm was noted: refuse the match if it has no value.
 pub fn match_value_settle(sm: *Sema, mv: *MatchValue, owner: *Expr)
@@ -300,19 +329,33 @@ pub fn array_lit_one_type(sm: *Sema, e: *Expr)
     if e == null or e.kind != ExprKind.ArrayLit or e.args == null
         return
     var t0: SemaTy
-    let c0: i32 = mv_value_class(sm, e.args, @t0)
-    if c0 != MV_INT and c0 != MV_STRUCT and c0 != MV_ENUM
+    match mv_value_class(sm, e.args, @t0)
+        Some(c0) => array_lit_rest_one_type(sm, e, c0, @t0)
+        None => pass
+
+# A value that can't sit beside a plain struct.
+fn mv_beside_struct_clashes(c: ArmValue) -> bool
+    c == ArmValue.Int or c == ArmValue.Enum
+
+# Values `a` and `b` (structs named `ta` / `tb`) are of no one type.
+fn mv_clash(a: ArmValue, ta: @SemaTy, b: ArmValue, tb: @SemaTy) -> bool
+    if a == ArmValue.Struct and b == ArmValue.Struct
+        return not ta.name.eq(tb.name)
+    if a == ArmValue.Struct or b == ArmValue.Struct
+        return mv_beside_struct_clashes(a) or mv_beside_struct_clashes(b)
+    false
+
+# The elements of array literal `e` after the first, which is a `c0`.
+fn array_lit_rest_one_type(sm: *Sema, e: *Expr, c0: ArmValue, t0: @SemaTy)
+    if c0 == ArmValue.NoValue or c0 == ArmValue.Unit
         return
     var i: i32 = 1
     var it: *Expr = e.args.next
     while it != null
         var t: SemaTy
-        let c: i32 = mv_value_class(sm, it, @t)
-        var bad: bool = false
-        if c == MV_STRUCT and c0 == MV_STRUCT
-            bad = not t0.name.eq(t.name)
-        else if c == MV_STRUCT or c0 == MV_STRUCT
-            bad = c == MV_INT or c == MV_ENUM or c0 == MV_INT or c0 == MV_ENUM
+        let bad: bool = match mv_value_class(sm, it, @t)
+            Some(c) => mv_clash(c0, t0, c, @t)
+            None => false
         if bad
             if sm.al_line == 0
                 sm.al_line = it.span.line

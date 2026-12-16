@@ -186,7 +186,7 @@ pub fn rs_default_loc(sm: *Sema, v: *SemaVar) -> Option<LocalVar>
     if k == TypeKind.Unknown or k == TypeKind.Void or k == TypeKind.PtrPtr
         return None
     var loc: LocalVar
-    if k == TypeKind.Bool or v.bk == 1   # BK_BOOL: an i64 slot
+    if k == TypeKind.Bool or v.noted_as(BoolKind.Bool)   # an i64 slot
         rs_loc_new(@loc, v.name, TypeKind.I64, strview_empty(), TypeKind.I64, 0, TypeKind.Void)
         loc.is_bool = true
     else if k == TypeKind.Array
@@ -1152,85 +1152,86 @@ pub fn ref_decl_ptr_pointee(stmt: *Stmt) -> TypeKind
 # ritz0/test_at_is_read_only.py holds all three compilers to them.
 
 # What a write meets when it goes through a value.
-pub const REF_VIEW_VALUE: i32 = 0
-pub const REF_VIEW_RAW: i32 = 1
-pub const REF_VIEW_MUT: i32 = 2
-pub const REF_VIEW_SHARED: i32 = 3
-pub const REF_VIEW_UNKNOWN: i32 = 4
+pub enum RefView
+    Value      # the value itself
+    Raw        # a `*T`
+    Mut        # an `@&T`
+    Shared     # an `@T`, read-only
+    Unknown    # nothing ritz1 can type
 
-fn ref_view_of_kind(kind: TypeKind) -> i32
+fn ref_view_of_kind(kind: TypeKind) -> RefView
     match kind
         TypeKind.Ref =>
-            return REF_VIEW_SHARED
+            return RefView.Shared
         TypeKind.MutRef =>
-            return REF_VIEW_MUT
+            return RefView.Mut
         TypeKind.Ptr | TypeKind.PtrPtr =>
-            return REF_VIEW_RAW
+            return RefView.Raw
         _ => pass
-    REF_VIEW_VALUE
+    RefView.Value
 
-fn ref_view_of_ident(env: *RefEnv, name_sv: StrView) -> i32
+fn ref_view_of_ident(env: *RefEnv, name_sv: StrView) -> RefView
     if env.s != null
         let idx: i32 = find_local_idx(env.s, name_sv).unwrap_or(-1)
         if idx >= 0
             let loc: *LocalVar = local_at(env.s, idx)
             # `c:& C` is a `C`, and so is a by-value `self`.
             if lv_is_lent(loc) == 1 or lv_holds_lent_ptr(loc) == 1
-                return REF_VIEW_VALUE
+                return RefView.Value
             return ref_view_of_kind(lv_var_type(loc))
         let g: *GlobalVarDef = find_global(env.s, name_sv)
         if g == null
-            return REF_VIEW_UNKNOWN
+            return RefView.Unknown
         return ref_view_of_kind(g.var_type)
     let v: *SemaVar = sema_find_local(env.sm, name_sv)
     if v != null
         if v.lent != null
-            return REF_VIEW_VALUE
+            return RefView.Value
         let n: *RsNote = rs_note(env.sm, v)
         if n != null and n.ref_kind != TypeKind.Void
             return ref_view_of_kind(n.ref_kind)
         return ref_view_of_kind(v.kind)
     let sg: *GlobalVarDef = sbk_global(env.sm, name_sv)
     if sg == null
-        return REF_VIEW_UNKNOWN
+        return RefView.Unknown
     ref_view_of_kind(sg.var_type)
 
-fn ref_view_of_fn(f: *FnDef) -> i32
+fn ref_view_of_fn(f: *FnDef) -> RefView
     let t: RefTy = match ref_of_fn(f)
         Some(found) => found
-        None => return REF_VIEW_UNKNOWN
+        None => return RefView.Unknown
     ref_view_of_kind(t.kind)
 
 # What the value of `e` is, as far as a write through it goes.  An `@T` field is a
 # `*T` by now (lower_ref_fields), and only its flag says otherwise.
-pub fn ref_view(s: *EmitterState, e: *Expr) -> i32
+pub fn ref_view(s: *EmitterState, e: *Expr) -> RefView
     var env: RefEnv
     ref_view_in(ref_env_of(@env, s, null), e)
 
-pub fn ref_view_in(env: *RefEnv, e: *Expr) -> i32
+pub fn ref_view_in(env: *RefEnv, e: *Expr) -> RefView
     if e == null
-        return REF_VIEW_UNKNOWN
+        return RefView.Unknown
     let k: ExprKind = e.kind
     if k == ExprKind.Ident
         return ref_view_of_ident(env, e.ident)
     if k == ExprKind.Unary and e.op == OpKind.Addr
-        return REF_VIEW_SHARED
+        return RefView.Shared
     if k == ExprKind.Unary and e.op == OpKind.AddrMut
-        return REF_VIEW_MUT
+        return RefView.Mut
     # `p as @C` is an `@C` whatever `p` was. ref_ty_of only types `as *T`,
     # so on the emitter it read as unknown and fit an `@&T` slot.  An `as @&C` needs
     # no case: unknown and mutable both let it into one.
     if k == ExprKind.Cast and e.type_kind == TypeKind.Ref
-        return REF_VIEW_SHARED
+        return RefView.Shared
     match k
         ExprKind.Member =>
             let f: *StructField = ref_field_in(env, e)
             if f == null
-                return REF_VIEW_UNKNOWN
+                return RefView.Unknown
             if f.field_shared_ref
-                return REF_VIEW_SHARED
+                return RefView.Shared
             if f.field_mut_ref
-                return REF_VIEW_MUT
+                return RefView.Mut
             return ref_view_of_kind(lowered_field_type(f))
         ExprKind.Call | ExprKind.Method =>
             return ref_view_of_fn(ref_call_def_in(env, e))
@@ -1245,8 +1246,8 @@ pub fn ref_view_in(env: *RefEnv, e: *Expr) -> i32
     # `@S` / `@&S` it was.
     if k == ExprKind.Unary and e.op == OpKind.Deref and e.operand != null
         match ref_deref_ref_in(env, e.operand)
-            Shared => return REF_VIEW_SHARED
-            Mut => return REF_VIEW_MUT
+            Shared => return RefView.Shared
+            Mut => return RefView.Mut
             Plain => pass
     if k == ExprKind.Index or k == ExprKind.Unary and e.op == OpKind.Deref
         # What holds a pointer keeps its kind, where ref_ty_of has no pointee to give.
@@ -1261,7 +1262,7 @@ pub fn ref_view_in(env: *RefEnv, e: *Expr) -> i32
     match ref_ty_in(env, e)
         Some(t) => return ref_view_of_kind(t.kind)
         None => pass
-    REF_VIEW_UNKNOWN
+    RefView.Unknown
 
 # the reference `.` on `e` reaches the struct through last
 # (InnerRef): `p: @@S` or `*@S` is held as an `@*S` / `**S`, whose kind says
@@ -1320,22 +1321,23 @@ pub fn ref_write_is_shared_in(env: *RefEnv, e0: *Expr) -> bool
             return false
         if e.kind == ExprKind.Member and ref_inner_ref(env, base) == InnerRef.Shared
             return true
-        let view: i32 = ref_view_in(env, base)
+        let view: RefView = ref_view_in(env, base)
         let known: Option<RefTy> = ref_ty_in(env, base)
-        if view == REF_VIEW_SHARED
-            # `.` reads through every level, so the one nearest the place counts.
-            if e.kind == ExprKind.Member
-                match known
-                    Some(t) =>
-                        if t.pointee == TypeKind.Ptr or t.pointee == TypeKind.PtrPtr
-                            return false
-                    None => pass
-            # an `@*S` field is a `**S` by now (lower_ref_fields).
-            if e.kind == ExprKind.Member and ref_field_kind(env, base) == TypeKind.PtrPtr
-                return false
-            return true
-        if view == REF_VIEW_RAW or view == REF_VIEW_UNKNOWN
-            return false
+        match view
+            Shared =>
+                # `.` reads through every level, so the one nearest the place counts.
+                if e.kind == ExprKind.Member
+                    match known
+                        Some(t) =>
+                            if t.pointee == TypeKind.Ptr or t.pointee == TypeKind.PtrPtr
+                                return false
+                        None => pass
+                # an `@*S` field is a `**S` by now (lower_ref_fields).
+                if e.kind == ExprKind.Member and ref_field_kind(env, base) == TypeKind.PtrPtr
+                    return false
+                return true
+            Raw | Unknown => return false
+            Value | Mut => pass
         e = base
     false
 

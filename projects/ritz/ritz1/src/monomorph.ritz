@@ -428,13 +428,15 @@ pub fn refuse_impls_on_builtin_types(ctx: *ParseCtx, m: *Module, path: StrView) 
 # parsed file declares (imports count) and no compiler trait names is
 # "unknown trait `Nonesuch`", at the trait name.  It compiled silently.
 
-const IMPL_TARGET_OK: i32 = 0
-const IMPL_TARGET_UNKNOWN: i32 = 1
-const IMPL_TARGET_ALIAS: i32 = 2
-const IMPL_TARGET_PRIMITIVE: i32 = 3
-# R36's revisit: a trait impl on a primitive / built-in / `*u8` that
-# is not in the file declaring the trait.
-const IMPL_TARGET_MISPLACED: i32 = 4
+# What impl_target_class makes of an impl's target.
+enum ImplTarget
+    Accepted
+    Unknown
+    Alias
+    Primitive
+    # R36's revisit: a trait impl on a primitive / built-in / `*u8` that
+    # is not in the file declaring the trait.
+    Misplaced
 
 fn impl_has_type_param(ib: *ImplBlock, name_sv: StrView) -> bool
     var tp: *TypeParam = ib.type_params
@@ -446,26 +448,26 @@ fn impl_has_type_param(ib: *ImplBlock, name_sv: StrView) -> bool
 
 # Same order as ritz0: the impl's own type parameter, then an alias, then a
 # primitive.
-fn impl_target_class(ctx: *ParseCtx, m: *Module, ib: *ImplBlock) -> i32
+fn impl_target_class(ctx: *ParseCtx, m: *Module, ib: *ImplBlock) -> ImplTarget
     let name: StrView = ib.type_name
     if impl_has_type_param(ib, name)
-        return IMPL_TARGET_OK
+        return ImplTarget.Accepted
     if type_alias_declared(ctx, name)
-        return IMPL_TARGET_ALIAS
+        return ImplTarget.Alias
     # R36's revisit: `impl Trait for *u8` — the parser spells the
     # target `ptr_u8` — is legal only in the trait's file.
     if ib.ptr_target == 1
         if impl_in_trait_file(ctx, ib)
-            return IMPL_TARGET_OK
-        return IMPL_TARGET_MISPLACED
+            return ImplTarget.Accepted
+        return ImplTarget.Misplaced
     if is_primitive_type_name(name)
         # A trait impl on a primitive is legal in the trait's file; an
         # inherent impl still says "it can't have an `impl`".
         if impl_in_trait_file(ctx, ib)
-            return IMPL_TARGET_OK
+            return ImplTarget.Accepted
         if ib.trait_name.ptr != null
-            return IMPL_TARGET_MISPLACED
-        return IMPL_TARGET_PRIMITIVE
+            return ImplTarget.Misplaced
+        return ImplTarget.Primitive
     # `Span<T>` / `StrView` in the trait's file stand even when nothing
     # declares them (the emitter synthesizes them); outside it, the trait
     # impl is misplaced.
@@ -473,11 +475,11 @@ fn impl_target_class(ctx: *ParseCtx, m: *Module, ib: *ImplBlock) -> i32
     if module_sv.ptr != null and not module_declares_type(ctx, m, name)
         if builtin_impl_target_allowed(name) and ib.trait_name.ptr != null
             if impl_in_trait_file(ctx, ib)
-                return IMPL_TARGET_OK
-            return IMPL_TARGET_MISPLACED
+                return ImplTarget.Accepted
+            return ImplTarget.Misplaced
     if module_declares_type(ctx, m, name) or is_simd_vector_type_name(name)
-        return IMPL_TARGET_OK
-    IMPL_TARGET_UNKNOWN
+        return ImplTarget.Accepted
+    ImplTarget.Unknown
 
 # R36's revisit: "`*u8` is a built-in type: a trait impl for it must
 # be in the trait's file (§12.2)", the target spelled as the source wrote it
@@ -633,24 +635,24 @@ pub fn refuse_impls_on_unknown_types(ctx: *ParseCtx, m: *Module, path: StrView) 
                 errors += 1
                 ib = ib.next
                 continue
-        let cls: i32 = impl_target_class(ctx, m, ib)
-        if cls != IMPL_TARGET_OK
+        let cls: ImplTarget = impl_target_class(ctx, m, ib)
+        if cls != ImplTarget.Accepted
             var file: StrView = path
             if ib.def_file.len > 0
                 file = ib.def_file
             diag_error_at(file, ib.type_span)
-            if cls == IMPL_TARGET_ALIAS
-                eprint_impl_on_alias(ctx, ib.type_name)
-            else if cls == IMPL_TARGET_PRIMITIVE
-                eprint_char('`')
-                sys_write(2, ib.type_name.ptr, ib.type_name.len)
-                eprints("` is a built-in type; it can't have an `impl`\n")
-            else if cls == IMPL_TARGET_MISPLACED
-                eprint_misplaced_target(ib)
-            else
-                eprints("unknown type `")
-                sys_write(2, ib.type_name.ptr, ib.type_name.len)
-                eprints("`\n")
+            match cls
+                Accepted => unreachable("an accepted target is not refused")
+                Alias => eprint_impl_on_alias(ctx, ib.type_name)
+                Primitive =>
+                    eprint_char('`')
+                    sys_write(2, ib.type_name.ptr, ib.type_name.len)
+                    eprints("` is a built-in type; it can't have an `impl`\n")
+                Misplaced => eprint_misplaced_target(ib)
+                Unknown =>
+                    eprints("unknown type `")
+                    sys_write(2, ib.type_name.ptr, ib.type_name.len)
+                    eprints("`\n")
             errors += 1
         ib = ib.next
     errors
@@ -1425,9 +1427,18 @@ pub fn rewrite_variant_fn_value(mono: *MonoCtx, e: *Expr)
 # ----------------------------------------------------------------------------
 
 # How `[]` reaches the struct a base expression is.
-const SI_BY_VALUE: i32 = 0    # the struct, a place: the receiver is the base
-const SI_THROUGH: i32 = 1     # a `*M`, `@M` or `@&M`: the receiver is that pointer
-const SI_TEMPORARY: i32 = 2   # a by-value call's result: `@` of it lends a temporary
+pub enum IndexReach
+    ByValue      # the struct, a place: the receiver is the base
+    Through      # a `*M`, `@M` or `@&M`: the receiver is that pointer
+    Temporary    # a by-value call's result: `@` of it lends a temporary
+
+# The struct a base expression indexes: its name, how `[]` reaches it, the
+# receiver its method call takes, and the traits it implements.
+pub struct IndexBase
+    name: StrView
+    how: IndexReach
+    recv: *Expr
+    traits: IndexTraits
 
 # The global `name`.  No param or local shadows one: binder_check refuses
 # that before monomorph runs.
@@ -1440,16 +1451,16 @@ pub fn si_global(m: *Module, name_sv: StrView) -> *GlobalVarDef
     null
 
 # si_check, naming the type as the source spells it (`Pair<i64>`).
-pub fn si_check_shown(m: *Module, line: i32, col: i32, name_sv: StrView, mask: i32, use: i32) -> bool
-    let shown: StrView = si_shown(m, name_sv)
-    si_check(line, col, shown, mask, use)
+pub fn si_check_shown(m: *Module, line: i32, col: i32, base: @IndexBase, use: IndexUse) -> bool
+    let shown: StrView = si_shown(m, base.name)
+    si_check(line, col, shown, @base.traits, use)
 
 # `@<call>` (or `@&<call>`) of a by-value call's result, which `index` /
 # `index_mut` would lend and return a reference into: refused as ritz0's
 # _refuse_lent_into_reference refuses it (Aaron's ruling on).
-# 1 when refused.
-pub fn si_refuse_lent_temporary(how: i32, base: *Expr, mutable: i32) -> bool
-    if how != SI_TEMPORARY
+# True when refused.
+pub fn si_refuse_lent_temporary(how: IndexReach, base: *Expr, mutable: i32) -> bool
+    if how != IndexReach.Temporary
         return false
     si_refuse_lent(base, mutable)
     true

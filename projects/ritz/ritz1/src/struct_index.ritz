@@ -28,17 +28,19 @@ import ast
 import compile_arena   # what this pass builds lives until ritz1 exits
 import diag          # the error prefix
 
-# Which traits a type implements, as a mask.
-const SI_INDEX: i32 = 1
-const SI_INDEX_MUT: i32 = 2
-const SI_INDEX_SET: i32 = 4
+# Which of `Index`, `IndexMut` and `IndexSet` a type implements.
+pub struct IndexTraits
+    index: bool
+    index_mut: bool
+    index_set: bool
 
-# How `m[k]` is used, which decides the trait it needs.
-const SI_USE_READ: i32 = 0         # a read, `.f`, `@m[k]`: Index
-const SI_USE_ASSIGN: i32 = 1       # `m[k] = v`: IndexSet or IndexMut
-const SI_USE_ADDR_MUT: i32 = 2     # `@&m[k]`: IndexMut
-const SI_USE_COMPOUND: i32 = 3     # `m[k] op= x`: IndexMut
-const SI_USE_FIELD_STORE: i32 = 4  # `m[k].f = x`: IndexMut
+impl IndexTraits
+    pub fn none() -> IndexTraits
+        IndexTraits { index: false, index_mut: false, index_set: false }
+
+    # True when the type implements none of the three.
+    pub fn is_empty(self: @IndexTraits) -> bool
+        not (self.index or self.index_mut or self.index_set)
 
 var g_si_errors: i32 = 0
 var g_si_file: StrView
@@ -63,9 +65,9 @@ fn si_head_len(name: StrView) -> i32
 # The traits `type_name` implements.  A monomorphised `Pair$i64` takes them
 # from the generic impls of `Pair` too (`impl<T> Index for Pair<T>`:
 # the parser records such an impl's type as its bare name.
-pub fn si_traits(m: *Module, type_name: StrView) -> i32
+pub fn si_traits(m: *Module, type_name: StrView) -> IndexTraits
     let head: i32 = si_head_len(type_name)
-    var mask: i32 = 0
+    var traits: IndexTraits = IndexTraits.none()
     var ib: *ImplBlock = m.impls
     while ib != null
         var hit: bool = false
@@ -76,13 +78,13 @@ pub fn si_traits(m: *Module, type_name: StrView) -> i32
                 hit = ib.type_name.eq(type_name.take(head))
         if hit
             if ib.trait_name.eq("Index")
-                mask = mask | SI_INDEX
+                traits.index = true
             else if ib.trait_name.eq("IndexMut")
-                mask = mask | SI_INDEX_MUT
+                traits.index_mut = true
             else if ib.trait_name.eq("IndexSet")
-                mask = mask | SI_INDEX_SET
+                traits.index_set = true
         ib = ib.next
-    mask
+    traits
 
 # How many type parameters the generic struct `head` declares, 0 for any
 # other name.
@@ -189,16 +191,16 @@ fn si_error_at(line: i32, col: i32)
     diag_error_at(g_si_file, diag_span(line, col))
 
 # `Index`, `Index` and `IndexSet`, `Index`, `IndexMut` and `IndexSet`.
-fn si_print_listed(mask: i32)
+fn si_print_listed(traits: @IndexTraits)
     var names: [3]StrView
     var n: i32 = 0
-    if (mask & SI_INDEX) != 0
+    if traits.index
         names[n] = "`Index`"
         n += 1
-    if (mask & SI_INDEX_MUT) != 0
+    if traits.index_mut
         names[n] = "`IndexMut`"
         n += 1
-    if (mask & SI_INDEX_SET) != 0
+    if traits.index_set
         names[n] = "`IndexSet`"
         n += 1
     var i: i32 = 0
@@ -211,36 +213,30 @@ fn si_print_listed(mask: i32)
         eprints(names[i])
         i += 1
 
-# 1 when `use` of `m[k]` on `type_name`, which implements `mask`, is allowed;
-# else the located refusal, and 0.  (ritz0: index_rules.message.)
-pub fn si_check(line: i32, col: i32, type_name: StrView, mask: i32, use: i32) -> bool
-    var ok: i32 = 0
-    if mask != 0
-        if use == SI_USE_READ
-            ok = ((mask & SI_INDEX) != 0) as i32
-        else if use == SI_USE_ASSIGN
-            ok = ((mask & (SI_INDEX_SET | SI_INDEX_MUT)) != 0) as i32
-        else
-            ok = ((mask & SI_INDEX_MUT) != 0) as i32
-    if ok == 1
+# True when `use` of `m[k]` on `type_name`, which implements `traits`, is
+# allowed; else the located refusal, and false.  (ritz0: index_rules.message.)
+pub fn si_check(line: i32, col: i32, type_name: StrView, traits: @IndexTraits, use: IndexUse) -> bool
+    let ok: bool = match use
+        Read => traits.index
+        Assign => traits.index_set or traits.index_mut
+        AddrMut | Compound | FieldStore => traits.index_mut
+    if ok
         return true
     si_error_at(line, col)
-    if mask == 0 or use == SI_USE_READ
+    if traits.is_empty()
         si_eprint_needs_index(type_name)
         return false
-    if use == SI_USE_ASSIGN
-        eprints("`m[k] = v` needs `IndexSet` or `IndexMut`, and `")
-    else
-        if use == SI_USE_ADDR_MUT
-            eprints("`@&m[k]`")
-        else if use == SI_USE_COMPOUND
-            eprints("`m[k] op= x`")
-        else
-            eprints("`m[k].f = x`")
-        eprints(" needs `IndexMut`, and `")
+    match use
+        Read =>
+            si_eprint_needs_index(type_name)
+            return false
+        Assign => eprints("`m[k] = v` needs `IndexSet` or `IndexMut`, and `")
+        AddrMut => eprints("`@&m[k]` needs `IndexMut`, and `")
+        Compound => eprints("`m[k] op= x` needs `IndexMut`, and `")
+        FieldStore => eprints("`m[k].f = x` needs `IndexMut`, and `")
     sys_write(2, type_name.ptr, type_name.len)
     eprints("` implements only ")
-    si_print_listed(mask)
+    si_print_listed(traits)
     eprints("\n")
     false
 
@@ -286,7 +282,7 @@ pub fn si_method(recv: *Expr, method_sv: StrView, args: *Expr, line: i32, col: i
 # `addr` is 1 when the call is `@m[k]` / `@&m[k]` itself; `line:col` is a
 # store's statement.  A field store's place is the whole `m[k].f…` it writes
 # (si_field_place), as ritz0's MoveChecker._write_place.
-pub fn si_mark(call: *Expr, place: *Expr, use: i32, addr: i32, line: i32, col: i32)
+pub fn si_mark(call: *Expr, place: *Expr, use: IndexUse, addr: i32, line: i32, col: i32)
     let st: *IndexStep = compile_new<IndexStep>()
     st.place = place
     st.use = use
