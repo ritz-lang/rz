@@ -1,0 +1,92 @@
+# projects/ssh/lib/harland/exec.ritz - one remote command as a byte pipe, on Harland
+#
+# Reaches a host as ssh.linux.exec does on Linux (ssh_config, known_hosts
+# and the key files under `~`) over libnet's TCP streams through netd, and
+# runs one command on it through ssh.exec, with the console for questions.
+# There is no agent.
+
+import ritzlib.gvec { Vec }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ssh.agent { NoAgent }
+import ssh.cli { Invocation }
+import ssh.exec { EnvVar, ExecCommand, ExecError, ExecIo, ExecSession, exec_start }
+import ssh.host_check { KnownHosts, load_known_hosts }
+import ssh.identity { target_identities }
+import ssh.scp_transfer { Transfer }
+import ssh.target { SYSTEM_CONFIG_DIR, Target, configure }
+import ssh.userauth { AuthIdentity }
+
+import ssh.harland.client { HarlandRng, dial }
+import ssh.harland.net { HarlandSocket }
+import ssh.harland.tty { ConsoleTty }
+
+# A command running on a remote host: its stdout to read, its stdin to
+# write. Dropping it closes the connection.
+pub struct ExecChannel
+    session: ExecSession<HarlandSocket, HarlandRng, NoAgent, ConsoleTty>
+
+impl ExecChannel
+    # Up to buf.len bytes of the command's stdout; Ok(0) once it has ended.
+    pub fn read(self: @&ExecChannel, buf: [u8]) -> Result<i64, ExecError>
+        self.session.read(buf)
+
+    # Write all of `data` to the command's stdin.
+    pub fn write_all(self: @&ExecChannel, data: [u8]) -> Result<(), ExecError>
+        self.session.write_all(data)
+
+    # End the command's stdin and wait for its exit code (255 when it
+    # reported none). Stdout not yet read stays readable.
+    pub fn finish(self: @&ExecChannel) -> Result<i32, ExecError>
+        self.session.finish()
+
+    # Carry an scp `transfer` on the command's channel until the command
+    # ends: its exit code, or 1 when a file was lost.
+    pub fn run_transfer(self: @&ExecChannel, transfer: Transfer) -> Result<i32, ExecError>
+        self.session.run_transfer(transfer)
+
+# Connect to `inv`'s destination as `ssh` would, authenticate and start
+# `command` with `env`, as the USER a login session sets, with HOME's
+# ~/.ssh (/home/<user> under a login). Ok once the server has accepted the
+# command. `inv`'s own command and tty request are not used.
+pub fn exec_open(inv: @Invocation, command: StrView,
+                 env: [EnvVar]) -> Result<ExecChannel, ExecError>
+    let home: StrView = match env_get("HOME")
+        Some(value) => value
+        None => return Err(ExecError.NoHome)
+    exec_open_in(inv, command, env, home, env_get("USER").unwrap_or(""))
+
+# exec_open with `home` as `~` (ssh_config, known_hosts and the default
+# key) and `local_user` as the login when neither `inv` nor ssh_config
+# names one.
+pub fn exec_open_in(
+    inv: @Invocation,
+    command: StrView,
+    env: [EnvVar],
+    home: StrView,
+    local_user: StrView
+) -> Result<ExecChannel, ExecError>
+    let config = match configure(inv, home, SYSTEM_CONFIG_DIR)
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Config(e.describe()))
+    let target: Target = Target.of(inv, @config, home, local_user)
+    if target.user.len == 0
+        return Err(ExecError.NoUser)
+    let known: KnownHosts = match load_known_hosts(target.known_hosts.as_view())
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Connect(e))
+    var tty: ConsoleTty = ConsoleTty {}
+    let keys: Vec<AuthIdentity> = target_identities(@&tty, @target, home)
+    let socket: HarlandSocket = match dial(target.host, target.port)
+        Ok(value) => value
+        Err(e) => return Err(ExecError.Connect(e))
+    let io = ExecIo<HarlandSocket, HarlandRng, NoAgent, ConsoleTty> {
+        socket: socket,
+        rng: HarlandRng {},
+        agent: NoAgent {},
+        tty: tty
+    }
+    let run: ExecCommand = ExecCommand { line: command, env: env }
+    Ok(ExecChannel { session: exec_start(io, @target, known, keys, run)? })

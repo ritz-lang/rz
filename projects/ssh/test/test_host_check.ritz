@@ -1,0 +1,178 @@
+# projects/ssh/test/test_host_check.ritz - settling a host key against known_hosts
+#
+# load_known_hosts reads the file (a missing one knows no hosts);
+# settle_unknown_key applies StrictHostKeyChecking to a key the file lacks,
+# asking a fake terminal where the policy asks and recording the key in a
+# scratch known_hosts where it records; transport_refusal words a changed
+# or revoked key as OpenSSH does.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import ssh.cli { TtyRequest }
+import ssh.config_scan { StrictHostKeyChecking }
+import ssh.host_check { KnownHosts, SshConnectError, load_known_hosts, settle_unknown_key,
+                        transport_refusal }
+import ssh.keyfile { Ed25519Key }
+import ssh.secret { Secret }
+import ssh.target { Target }
+import ssh.terminal { Tty, TtyError }
+import ssh.transport { SshTransportError }
+
+const HOST: StrView = "server.test"
+const PORT: i64 = 2222
+const HOST_NAME: StrView = "[server.test]:2222"
+const FINGERPRINT: StrView = "SHA256:fixture"
+const VERIFICATION_FAILED: StrView = "Host key verification failed.\n"
+const PLAIN_FIXTURE: StrView = "test/fixtures/known_hosts/plain"
+const MISSING_FILE: StrView = "test/fixtures/known_hosts/no_such_file"
+# Where a refusal test would record a key it wrongly trusted: unwritable,
+# so such a bug fails the test instead of writing into the tree.
+const NOWHERE: StrView = "/nonexistent/known_hosts"
+
+# A terminal that answers every question with `answer`, counting them.
+struct AnsweringTty
+    answer: StrView
+    asked: i64
+
+impl Tty for AnsweringTty
+    fn show(self: @&AnsweringTty, _text: StrView)
+        pass
+
+    fn read_line(self: @&AnsweringTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        self.asked += 1
+        Ok(Secret.from_bytes(span_from_strview(self.answer)))
+
+# A terminal nobody types on.
+struct ClosedTty
+
+impl Tty for ClosedTty
+    fn show(self: @&ClosedTty, _text: StrView)
+        pass
+
+    fn read_line(self: @&ClosedTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        Err(TtyError.Closed)
+
+fn host_key_blob() -> Vec<u8>
+    Ed25519Key.from_seed([7; 32], "host").public_blob().unwrap()
+
+# HOST:PORT under `checking`, recording into `known_hosts`.
+fn target(checking: StrictHostKeyChecking, batch: bool, known_hosts: StrView) -> Target
+    Target {
+        host: HOST,
+        port: PORT,
+        user: "alice",
+        known_hosts: string_from(known_hosts),
+        checking: checking,
+        batch: batch,
+        identity_files: vec_new<StrView>(),
+        identities_only: false,
+        preferred_authentications: None,
+        password_prompts: None,
+        tty: TtyRequest.Never,
+        verbosity: 0
+    }
+
+# The refusal's text; "" when `result` is Ok or not a host-key refusal.
+fn refusal(result: Result<(), SshConnectError>) -> String
+    match result
+        Ok(_) => String.from("")
+        Err(error) =>
+            match error
+                HostKey(text) => text
+                _ => String.from("")
+
+[[test]]
+fn test_load_known_hosts_knows_no_hosts_when_the_file_is_missing() -> i32
+    match load_known_hosts(MISSING_FILE)
+        Ok(known) =>
+            assert known.parsed.entries.len() == 0, "no entries"
+        Err(_) =>
+            assert false, "a missing known_hosts is not an error"
+    0
+
+[[test]]
+fn test_load_known_hosts_reads_the_entries() -> i32
+    match load_known_hosts(PLAIN_FIXTURE)
+        Ok(known) =>
+            assert known.parsed.entries.len() > 0, "the fixture's entries"
+        Err(_) =>
+            assert false, "the fixture reads"
+    0
+
+[[test]]
+fn test_settle_unknown_key_refuses_under_strict_checking() -> i32
+    var tty: AnsweringTty = AnsweringTty { answer: "yes", asked: 0 }
+    let blob: Vec<u8> = host_key_blob()
+    let t: Target = target(StrictHostKeyChecking.Yes, false, NOWHERE)
+    let text: String = refusal(settle_unknown_key(@&tty, @t, FINGERPRINT, span_from_vec<u8>(@blob)))
+    let expected: StrView = "No ED25519 host key is known for [server.test]:2222"
+    assert text.as_view().contains(expected), "the strict refusal names the host"
+    assert tty.asked == 0, "strict checking asks nobody"
+    0
+
+[[test]]
+fn test_settle_unknown_key_refuses_when_the_user_says_no() -> i32
+    var tty: AnsweringTty = AnsweringTty { answer: "no", asked: 0 }
+    let blob: Vec<u8> = host_key_blob()
+    let t: Target = target(StrictHostKeyChecking.Ask, false, NOWHERE)
+    let text: String = refusal(settle_unknown_key(@&tty, @t, FINGERPRINT, span_from_vec<u8>(@blob)))
+    assert text.as_view().eq(VERIFICATION_FAILED), "no is a refusal"
+    assert tty.asked == 1, "the user was asked once"
+    0
+
+[[test]]
+fn test_settle_unknown_key_refuses_when_nobody_can_answer() -> i32
+    var tty: ClosedTty = ClosedTty {}
+    let blob: Vec<u8> = host_key_blob()
+    let t: Target = target(StrictHostKeyChecking.Ask, false, NOWHERE)
+    let text: String = refusal(settle_unknown_key(@&tty, @t, FINGERPRINT, span_from_vec<u8>(@blob)))
+    assert text.as_view().eq(VERIFICATION_FAILED), "a closed terminal is a refusal"
+    0
+
+[[test]]
+fn test_settle_unknown_key_records_the_key_the_user_trusts() -> i32
+    let dir: String = sandbox_path("rz_ssh_host_check", "")
+    remove_dir_all(dir.as_view())
+    var path: String = string_from(dir.as_view())
+    path.push_str("/known_hosts")
+    var tty: AnsweringTty = AnsweringTty { answer: "yes", asked: 0 }
+    let blob: Vec<u8> = host_key_blob()
+    let t: Target = target(StrictHostKeyChecking.Ask, false, path.as_view())
+    let settled: Result<(), SshConnectError> = settle_unknown_key(@&tty, @t, FINGERPRINT,
+                                                                  span_from_vec<u8>(@blob))
+    let written: Result<String, Errno> = read_file(path.as_view())
+    remove_dir_all(dir.as_view())
+    assert settled.is_ok(), "a trusted key lets the connection go on"
+    match written
+        Ok(text) =>
+            assert text.as_view().starts_with(HOST_NAME), "the key is recorded for the host"
+        Err(_) =>
+            assert false, "known_hosts was written"
+    0
+
+[[test]]
+fn test_transport_refusal_words_a_changed_and_a_revoked_key() -> i32
+    let t: Target = target(StrictHostKeyChecking.Ask, false, PLAIN_FIXTURE)
+    match transport_refusal(SshTransportError.HostKeyMismatch { line: 3 }, @t)
+        HostKey(text) =>
+            assert text.as_view().contains("REMOTE HOST IDENTIFICATION HAS CHANGED"), "changed"
+            assert text.as_view().contains("known_hosts/plain:3"), "the offending line"
+        _ =>
+            assert false, "a changed key is a host-key refusal"
+    match transport_refusal(SshTransportError.HostKeyRevoked { line: 5 }, @t)
+        HostKey(text) =>
+            assert text.as_view().contains("marked as revoked"), "revoked"
+        _ =>
+            assert false, "a revoked key is a host-key refusal"
+    match transport_refusal(SshTransportError.StrictKexViolation, @t)
+        Protocol(_) => pass
+        _ =>
+            assert false, "any other failure is the protocol's"
+    0
