@@ -124,6 +124,9 @@ LOCAL_MODULES = {
     "splash_art",  # projects/indium/tools/, the loader's boot splash, scaled at build time
     "splash_screen",  # projects/harland/tools/, the boot splash's screendump check
     "indium_build",  # projects/indium/tools/, the image planner and stager
+    "indium_version",  # projects/indium/tools/, the image's one version
+    "mkec2disk",  # projects/indium/tools/, the EC2 and release disk packer
+    "mkinitramfs",  # projects/harland/tools/, the initramfs packer
 }
 
 # Packages under tools/ whose modules are scanned too. smoke_stack is a package

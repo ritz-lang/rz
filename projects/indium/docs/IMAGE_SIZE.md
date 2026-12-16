@@ -228,6 +228,30 @@ exists).
 Order: **(1) first** — it is the biggest win and makes (2)'s absolute saving
 proportional, then (2), then (3). (4) is free.
 
+## Budgets
+
+The most each layer of the shipped initramfs may take, in tar bytes (headers
+and padding included), and the release disk image. `make release` refuses a
+build over any of them (`LAYER_BUDGETS` and `IMAGE_BUDGET` in
+`tools/indium_build.py`, which a test holds to this table), and its
+`manifest.json` records each layer's size beside its budget. A layer is
+chosen by image path: `/src` and `/share/ritzlib` are `src`, `/bin` is `bin`,
+`/etc`, `/tmp`, `/usr/lib/os-release` and `/usr/share/zoneinfo` are `base`,
+and the rest is `devbox`. The release has no `test` layer.
+
+The numbers are ceilings about 15% over the image as measured at the first
+release build (bin 167,778,304; src 153,678,848; devbox 14,515,712; base
+406,016; the tar 336,384,000 bytes). The reductions above lower them; a
+budget is never raised to fit a build.
+
+| Budget | Bytes |
+|---|---:|
+| `base` | 524,288 |
+| `bin` | 201,326,592 |
+| `devbox` | 16,777,216 |
+| `src` | 184,549,376 |
+| `image` | 402,653,184 |
+
 ## Reproduce
 
 ```bash

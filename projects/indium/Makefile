@@ -33,6 +33,10 @@ PRISM_STORAGE ?= $(BUILD_DIR)/prism-home.qcow2
 # command line (section 7.4), which picks /bin/init's mode, and in their
 # QEMU devices.
 INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
+# The shipped image (section 7.2, `indium`): INDIUM_TAR without the test
+# layer. `make release` and the EC2 disk pack it; every test boot keeps
+# INDIUM_TAR (`indium-test`).
+RELEASE_TAR = $(BUILD_DIR)/release-initramfs.tar
 # Each mode boots a QEMU vvfat directory: links to the one loader, kernel and
 # INDIUM_TAR, and its own harland/cmdline. Switching mode packs nothing.
 BOOT_VOLUMES = $(BUILD_DIR)/boot
@@ -52,6 +56,10 @@ CMDLINE_shell ?= -- mode=shell
 # so its tree lands under /home, not /var.
 CMDLINE_prism ?= quiet -- mode=prism
 CMDLINE_unlock ?= -- mode=unlock
+# The release disk's boot line: the split Prism session with its greeter and
+# logins, which the v1 acceptance walkthrough boots. EC2's serial shell is a
+# line the AMI step writes, not another image.
+CMDLINE_release ?= quiet -- mode=prism-v2
 
 # The dev-box layer: what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -334,7 +342,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -387,14 +395,15 @@ $(UEFI_DISK): kernel $(BUILD_DIR)/initramfs.tar
 
 # Create EC2-compatible UEFI boot disk with GPT partition table
 # EC2 requires a proper GPT with EFI System Partition for UEFI boot
-# Layout: one partition, the ESP (FAT32, sector 2048 to the end, ~127MB):
+# Layout: one partition, the ESP (FAT32, sector 2048 to the end of a disk sized to its files):
 #   /EFI/BOOT/BOOTX64.EFI, /harland/kernel.elf, /harland/initramfs.tar,
 #   /harland/cmdline, /startup.nsh
 # Nitro has NVMe, no virtio-blk, so the kernel can't read a raw TAR disk:
 # BOOTX64.EFI reads harland/initramfs.tar with the UEFI file protocol and
 # passes it in BootInfo.
 EC2_DISK = $(BUILD_DIR)/ec2-boot.img
-EC2_INITRAMFS = $(BUILD_DIR)/ec2-initramfs.tar
+#
+# The disk packs the shipped image, RELEASE_TAR: never the test layer.
 #
 # The EC2 disk's command line is `make shell`'s, CMDLINE_shell, with the
 # boot word sshd=on: init boots the instance to an rzsh prompt on the serial
@@ -414,19 +423,15 @@ EC2_RESPONDER_STAMP = $(BUILD_DIR)/.ec2-net-responder-$(EC2_NET_RESPONDER)
 EC2_DISK_ARGS = $(if $(filter 1,$(EC2_NET_RESPONDER)),--net-responder,)
 ec2-disk: $(EC2_DISK)
 
-$(EC2_INITRAMFS): initramfs-bin
-	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
-		--test-dir $(INITRAMFS_TEST) --output $@
-
 $(EC2_RESPONDER_STAMP):
 	@mkdir -p $(BUILD_DIR)
 	@rm -f $(BUILD_DIR)/.ec2-net-responder-*
 	@touch $@
 
-$(EC2_DISK): kernel $(EC2_INITRAMFS) $(EC2_RESPONDER_STAMP)
+$(EC2_DISK): kernel $(RELEASE_TAR) $(EC2_RESPONDER_STAMP)
 	@$(PHASE) "=== Creating EC2 Boot Disk (GPT + ESP) ==="
 	@mkdir -p $(BUILD_DIR)
-	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(EC2_INITRAMFS) $(EC2_DISK_ARGS) \
+	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(RELEASE_TAR) $(EC2_DISK_ARGS) \
 		--cmdline '$(CMDLINE_ec2)'
 
 # One guarded boot on a real Nitro t3.micro: build, snapshot, apply, poll the
@@ -533,22 +538,51 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 	python3 tools/splash_art.py $< $(BOOT_SPLASH_DIR)
 	touch $@
 
-# The Indium image: every staged binary and fixture, indium's /bin/init, and
-# the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs
-# and the monorepo on it, so the shell can compile and run a program. The
-# src layer is keyed on its content: an unchanged tree reuses
-# build/src/src.tar. The image is packed to a scratch file and moved in only
-# when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
-# finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+# The Indium image: every staged binary, indium's /bin/init, and the dev-box
+# layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs and the
+# monorepo on it, so the shell can compile and run a program; INDIUM_TAR adds
+# the test layer's fixtures, RELEASE_TAR does not. The src layer is keyed on
+# its content: an unchanged tree reuses build/src/src.tar. The image is
+# packed to a scratch file and moved in only when its bytes changed
+# (mkinitramfs.py packs reproducibly), so a mode that finds the image current
+# replaces nothing. $(1): mkinitramfs.py's arguments beyond /bin and the
+# dev-box layer.
+IMAGE_INPUTS = initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+define PACK_IMAGE
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
-	@$(PHASE) "=== Packing the Indium image ==="
+	@$(PHASE) "=== Packing the Indium image: $@ ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
-		--test-dir $(INITRAMFS_TEST) $(DEVBOX_INITRAMFS) --output $@.new
+		$(1) $(DEVBOX_INITRAMFS) --output $@.new
 	python3 $(ALPINE_TREE) check-image $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
+endef
+
+$(INDIUM_TAR): $(IMAGE_INPUTS)
+	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST))
+
+$(RELEASE_TAR): $(IMAGE_INPUTS)
+	$(call PACK_IMAGE,)
+
+# The release: from a clean tree on an indium-v* tag (RELEASE_DEV=1 allows
+# an untagged commit), RELEASE_TAR and the kernel built with ritz1 and no
+# Steven account, packed by tools/indium_build.py into DIST_DIR/indium-<ver>/:
+# the boot disk and its zstd, the loose boot files, manifest.json and
+# SHA256SUMS. The tree is checked before the build, which is long, and again
+# by `pack`.
+DIST_DIR ?= $(CURDIR)/dist
+RELEASE = python3 ./tools/indium_build.py release
+RELEASE_PLAN = $(BUILD_DIR)/release-plan.json
+TOOLCHAIN_KEY = python3 $(REPO_ROOT)/projects/ritz/tools/builder_src_key.py --toolchain HEAD
+
+release:
+	@$(RELEASE) check
+	$(MAKE) COMPILER=ritz1 STEVEN_PACK_ACCOUNT=0 kernel $(RELEASE_TAR)
+	python3 ./tools/indium_build.py plan --json > $(RELEASE_PLAN)
+	$(RELEASE) pack --dist $(DIST_DIR) --efi $(BOOTLOADER) --kernel $(KERNEL_ELF) \
+		--initramfs $(RELEASE_TAR) --cmdline '$(CMDLINE_release)' --plan $(RELEASE_PLAN) \
+		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))"
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
 # or off restages /home/harland/.steven.
@@ -852,6 +886,7 @@ help:
 	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
 	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
+	@echo "  release     - Release build into dist/indium-<ver>/ (tagged, clean tree; RELEASE_DEV=1)"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo ""
 	@echo "Run Targets:"

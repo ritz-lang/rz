@@ -95,6 +95,7 @@ make kernel       # Build Harland kernel only
 make userspace    # Build all userspace programs
 make iso          # Create bootable ISO with GRUB
 make ec2-disk     # Create EC2-compatible GPT disk image
+make release      # The release build into dist/indium-<ver>/ (see Release below)
 make run          # Boot in QEMU (UEFI, translating IOMMU: ring-3 networking)
 make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
 make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
@@ -109,6 +110,31 @@ make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)
 make debug-uefi   # Boot with GDB server on :1234 (UEFI + IOMMU)
 make clean        # Remove build artifacts
 ```
+
+## Release
+
+```bash
+make release                 # on a commit tagged indium-vX.Y.Z, in a clean tree
+RELEASE_DEV=1 make release   # an untagged commit: version X.Y.Z-dev+<sha12>
+tools/test_release_boot.sh   # boot the newest dist/indium-<ver>/ under OVMF
+```
+
+`make release` refuses a dirty tree, an `INDIUM_VERSION` override and,
+without `RELEASE_DEV=1`, a commit with no `indium-v*` tag. It builds the
+shipped image (no `/test` layer, no Steven account) and the kernel with
+ritz1, then writes `dist/indium-<ver>/`:
+
+| File | What it is |
+|---|---|
+| `indium-<ver>-x86_64.img` | the boot disk: GPT + FAT32 ESP holding `EFI/BOOT/BOOTX64.EFI`, `harland/kernel.elf`, `harland/initramfs.tar` and `harland/cmdline` (`quiet -- mode=prism-v2`), nothing else |
+| `indium-<ver>-x86_64.img.zst` | the same, zstd level 19 |
+| `BOOTX64.EFI`, `kernel.elf`, `initramfs.tar` | the boot files, loose |
+| `manifest.json` | version, commit, compiler and its sha256, toolchain key, the ritz1 release cut from the commit (if any), the command line, every file's sha256 and size, each initramfs layer's size and sha256 against its budget (`docs/IMAGE_SIZE.md`, Budgets), and the image plan |
+| `SHA256SUMS` | every file above |
+
+Two builds of one commit write the same bytes: the disk's GUIDs and FAT
+volume id come from the version, and nothing carries a timestamp.
+`tools/indium_build.py`'s `release_artifacts(version)` names the files.
 
 ## AWS EC2 Deployment — NOT IMPLEMENTED
 
@@ -131,9 +157,10 @@ make ec2-disk        # builds build/ec2-boot.img
 
 - **GPT partition table** (required for UEFI boot)
 - **EFI System Partition (ESP)** — FAT32, type code `EF00`
-- One partition, the ESP: sector 2048 to the end of the 128MB disk (~127MB),
-  containing `/EFI/BOOT/BOOTX64.EFI` (bootloader), `/harland/kernel.elf`
-  (kernel) and `/harland/initramfs.tar` (initramfs). Nitro has no virtio-blk,
+- One partition, the ESP: sector 2048 to the end of a disk sized to its
+  files, containing `/EFI/BOOT/BOOTX64.EFI` (bootloader), `/harland/kernel.elf`
+  (kernel) and `/harland/initramfs.tar`, the shipped image (the release's,
+  never the test layer). Nitro has no virtio-blk,
   so BOOTX64.EFI reads the TAR from the ESP and passes it to the kernel in
   BootInfo (AGAST #4253); a virtio-blk TAR disk is only the fallback.
   `make run-uefi`'s disk carries the same file.
