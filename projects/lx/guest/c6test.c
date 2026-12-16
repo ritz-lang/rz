@@ -838,6 +838,148 @@ static void test_handlers(void) {
     set_default(10);
 }
 
+#define SIGCHLD 17
+#define SIGCONT 18
+#define SIGSTOP 19
+#define SA_NOCLDSTOP 1
+#define SA_NOCLDWAIT 2
+#define WUNTRACED 2
+#define WCONTINUED 8
+#define ECHILD 10
+#define CLD_EXITED 1
+#define CLD_KILLED 2
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
+
+/* What the last SIGCHLD handler run saw: si_code, si_pid and si_status
+ * (byte 24 of siginfo), and how many runs there were. */
+static volatile int chld_runs, chld_code, chld_pid, chld_status;
+
+static void on_chld(int sig, void *info, void *uc) {
+    (void)sig;
+    (void)uc;
+    int *words = (int *)info;
+    chld_runs++;
+    chld_code = words[2];
+    chld_pid = words[4];
+    chld_status = words[6];
+}
+
+static void chld_reset(void) {
+    chld_runs = 0;
+    chld_code = 0;
+    chld_pid = 0;
+    chld_status = 0;
+}
+
+/* Fork a child that exits with `code`, after `delay` ms. */
+static i64 child_exiting(int code, int delay) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        if (delay > 0) {
+            sleep_ms(delay);
+        }
+        sys1(SYS_exit, code);
+    }
+    return child;
+}
+
+/* SIGCHLD reaches the parent of a child that exits, is killed, stops or
+ * continues, with its siginfo; an ignored SIGCHLD or SA_NOCLDWAIT leaves
+ * no zombie. Each check ends with SIGCHLD at its default and unblocked. */
+static void test_sigchld(void) {
+    u64 chld = 1UL << (SIGCHLD - 1);
+
+    chld_reset();
+    set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO);
+    i64 child = child_exiting(7, 0);
+    int status = status_of(child);
+    check("SIGCHLD handler: an exit is CLD_EXITED with si_pid and si_status",
+          chld_runs == 1 && chld_code == CLD_EXITED && chld_pid == child && chld_status == 7, chld_status);
+
+    chld_reset();
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), 10);
+        sys1(SYS_exit, 0);
+    }
+    status = status_of(child);
+    check("SIGCHLD handler: a kill is CLD_KILLED with the signal",
+          (status & 0x7f) == 10 && chld_code == CLD_KILLED && chld_pid == child && chld_status == 10, chld_code);
+
+    chld_reset();
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
+        sys1(SYS_exit, 0);
+    }
+    sys4(SYS_wait4, child, &status, WUNTRACED, 0);
+    check("SIGCHLD handler: a stop is CLD_STOPPED with the signal",
+          chld_code == CLD_STOPPED && chld_pid == child && chld_status == SIGSTOP, chld_code);
+    chld_reset();
+    sys2(SYS_kill, child, SIGCONT);
+    sys4(SYS_wait4, child, &status, WCONTINUED, 0);
+    check("SIGCHLD handler: a continue is CLD_CONTINUED",
+          chld_code == CLD_CONTINUED && chld_pid == child && chld_status == SIGCONT, chld_code);
+    status_of(child);
+
+    chld_reset();
+    set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO | SA_NOCLDSTOP);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
+        sys1(SYS_exit, 3);
+    }
+    sys4(SYS_wait4, child, &status, WUNTRACED, 0);
+    sys2(SYS_kill, child, SIGCONT);
+    sys4(SYS_wait4, child, &status, WCONTINUED, 0);
+    int quiet = chld_runs;
+    status_of(child);
+    check("SA_NOCLDSTOP: no SIGCHLD for a stop or a continue, one for the exit",
+          quiet == 0 && chld_runs == 1 && chld_code == CLD_EXITED, quiet);
+
+    chld_reset();
+    set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO);
+    sys4(SYS_rt_sigprocmask, 0, &chld, 0, 8);
+    child = child_exiting(4, 50);
+    u64 none = 0;
+    i64 r = sys2(SYS_rt_sigsuspend, &none, 8);
+    check("rt_sigsuspend wakes on a child's exit and runs the SIGCHLD handler",
+          r == -EINTR && chld_runs == 1 && chld_pid == child && chld_status == 4, r);
+    sys4(SYS_rt_sigprocmask, 1, &chld, 0, 8);
+    status_of(child);
+
+    sys4(SYS_rt_sigprocmask, 0, &chld, 0, 8);
+    i64 sfd = sys4(SYS_signalfd4, -1, &chld, 8, 0);
+    child = child_exiting(6, 0);
+    unsigned char info[128];
+    r = sys3(SYS_read, sfd, info, 128);
+    int *word = (int *)info;
+    check("signalfd: SIGCHLD reads CLD_EXITED, ssi_pid and ssi_status",
+          r == 128 && word[0] == SIGCHLD && word[2] == CLD_EXITED && word[3] == child && word[10] == 6, word[10]);
+    sys1(SYS_close, sfd);
+    status_of(child);
+    sys4(SYS_rt_sigprocmask, 1, &chld, 0, 8);
+
+    set_default(SIGCHLD);
+    child = child_exiting(0, 0);
+    r = sys4(SYS_wait4, child, &status, 0, 0);
+    check("SIGCHLD's default: the zombie waits for wait4", r == child, r);
+
+    struct ksigaction ignore = {1, SA_RESTORER, (u64)c6_restore, 0};
+    sys4(SYS_rt_sigaction, SIGCHLD, &ignore, 0, 8);
+    child = child_exiting(0, 0);
+    r = sys4(SYS_wait4, child, &status, 0, 0);
+    check("SIGCHLD ignored: the child is reaped, wait4 is ECHILD", r == -ECHILD, r);
+
+    chld_reset();
+    set_handler(SIGCHLD, (u64)on_chld, SA_SIGINFO | SA_NOCLDWAIT);
+    child = child_exiting(0, 0);
+    r = sys4(SYS_wait4, child, &status, 0, 0);
+    check("SA_NOCLDWAIT: the handler runs, wait4 is ECHILD", r == -ECHILD && chld_runs == 1, r);
+    set_default(SIGCHLD);
+}
+
 /* After the exec in test_handlers: exit 0 when SIGUSR1 is still ignored
  * and SIGUSR2's handler is back to the default. */
 static int exec_check(void) {
@@ -871,6 +1013,7 @@ int main(void) {
     test_limits();
     test_startup();
     test_handlers();
+    test_sigchld();
     out("c6: done ");
     out_num(passed);
     out("/");
