@@ -1,7 +1,8 @@
-# One CPU's LAPIC tick and watchdog (kernel/src/arch/x86_64/lapic_timer.ritz):
-# the timer programming each change asks for, applied to a fake timer.
+# One CPU's LAPIC tick, its early deadline shots and its watchdog
+# (kernel/src/arch/x86_64/lapic_timer.ritz): the timer programming each
+# change asks for, applied to a fake timer.
 
-import arch.x86_64.lapic_timer { TimerOp, Watchdog, CpuTimer }
+import arch.x86_64.lapic_timer { TimerOp, Watchdog, TickPhase, Fired, CpuTimer, counts_until, shot_counts }
 
 const TICK: u32 = 1000                      # bus/16 counts per tick period
 
@@ -10,6 +11,7 @@ enum Mode
     Masked
     Periodic
     OneShot
+    TickShot
 
 struct FakeTimer
     mode: Mode
@@ -32,6 +34,11 @@ impl FakeTimer
                 self.count = ticks
                 self.current = ticks
                 self.writes = self.writes + 1
+            TickShot(counts) =>
+                self.mode = Mode.TickShot
+                self.count = counts
+                self.current = counts
+                self.writes = self.writes + 1
             Mask =>
                 self.mode = Mode.Masked
                 self.count = 0
@@ -42,22 +49,44 @@ fn fake() -> FakeTimer
     FakeTimer { mode: Mode.Masked, count: 0, current: 0, writes: 0 }
 
 fn idle_cpu() -> CpuTimer
-    CpuTimer { tick_initial: 0, watchdog: Watchdog.Off }
+    CpuTimer { tick_initial: 0, watchdog: Watchdog.Off, phase: TickPhase.Steady }
 
 fn is_periodic(hw: @FakeTimer, initial: u32) -> bool
     match hw.mode
         Periodic => hw.count == initial
-        Masked | OneShot => false
+        Masked | OneShot | TickShot => false
 
 fn is_one_shot(hw: @FakeTimer, ticks: u32) -> bool
     match hw.mode
         OneShot => hw.count == ticks
-        Masked | Periodic => false
+        Masked | Periodic | TickShot => false
 
 fn is_masked(hw: @FakeTimer) -> bool
     match hw.mode
         Masked => true
-        Periodic | OneShot => false
+        Periodic | OneShot | TickShot => false
+
+fn is_tick_shot(hw: @FakeTimer, counts: u32) -> bool
+    match hw.mode
+        TickShot => hw.count == counts
+        Masked | Periodic | OneShot => false
+
+fn is_keep(op: TimerOp) -> bool
+    match op
+        Keep => true
+        Periodic | OneShot | TickShot | Mask => false
+
+# The tick's vector fired: what it was, and the hardware programmed as it
+# asks. True for a tick, false for an early deadline alone.
+fn fire(cpu: @&CpuTimer, hw: @&FakeTimer) -> bool
+    hw.current = 0
+    match cpu.tick_fired()
+        Tick(op) =>
+            hw.apply(op)
+            true
+        Deadline(op) =>
+            hw.apply(op)
+            false
 
 # The kernel keeps one CpuTimer per CPU in a zeroed global array.
 var g_zeroed: [2]CpuTimer
@@ -184,4 +213,158 @@ fn test_a_tick_stopped_under_a_one_shot_leaves_it_armed() -> i32
     assert is_one_shot(@hw, 5000), "still armed"
     hw.apply(cpu.watchdog_stop())
     assert is_masked(@hw), "masked: the tick is gone"
+    0
+
+# A deadline due before the next tick takes a one-shot on the tick's vector
+# to it, then a one-shot to where the tick was due, then the periodic tick
+# again: the deadline is met to the count and the tick keeps its phase.
+[[test]]
+fn test_a_deadline_before_the_tick_fires_early_and_the_tick_keeps_its_phase() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 600
+    hw.apply(cpu.deadline_arm(200, hw.current))
+    assert is_tick_shot(@hw, 200), "a one-shot to the deadline"
+    assert not fire(@&cpu, @&hw), "the deadline's shot is no tick"
+    assert is_tick_shot(@hw, 400), "a one-shot to where the tick was due"
+    assert fire(@&cpu, @&hw), "the tick, on time"
+    assert is_periodic(@hw, TICK), "periodic again"
+    assert fire(@&cpu, @&hw), "and every later fire is a tick"
+    0
+
+[[test]]
+fn test_a_deadline_at_or_after_the_tick_is_left_to_the_tick() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 600
+    assert is_keep(cpu.deadline_arm(600, hw.current)), "due with the tick"
+    assert is_keep(cpu.deadline_arm(5000, hw.current)), "due ticks away"
+    assert fire(@&cpu, @&hw), "the tick is a tick"
+    0
+
+# A deadline already passed fires at once, one count from now.
+[[test]]
+fn test_a_passed_deadline_fires_after_one_count() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 600
+    hw.apply(cpu.deadline_arm(0, hw.current))
+    assert is_tick_shot(@hw, 1), "one count"
+    assert not fire(@&cpu, @&hw), "no tick"
+    assert is_tick_shot(@hw, 599), "the tick's phase kept"
+    0
+
+# An earlier deadline moves the early shot forward and keeps the tick's
+# phase; a later one waits for the shot already armed.
+[[test]]
+fn test_an_early_shot_moves_only_forward() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 800
+    hw.apply(cpu.deadline_arm(500, hw.current))
+    hw.current = 400                        # 100 counts on: the tick is 700 away
+    assert is_keep(cpu.deadline_arm(450, hw.current)), "later than the armed shot"
+    hw.apply(cpu.deadline_arm(100, hw.current))
+    assert is_tick_shot(@hw, 100), "the earlier deadline"
+    assert not fire(@&cpu, @&hw), "a deadline"
+    assert is_tick_shot(@hw, 600), "the tick still 700 from the re-arm"
+    0
+
+# While the shot back to the tick runs, a deadline before it fires early too.
+[[test]]
+fn test_a_deadline_on_the_way_back_to_the_tick_fires_early() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 900
+    hw.apply(cpu.deadline_arm(100, hw.current))
+    fire(@&cpu, @&hw)
+    hw.current = 500                        # 300 counts into the 800 back
+    hw.apply(cpu.deadline_arm(200, hw.current))
+    assert is_tick_shot(@hw, 200), "the new deadline"
+    assert not fire(@&cpu, @&hw), "a deadline"
+    assert is_tick_shot(@hw, 300), "then the rest of the way to the tick"
+    assert fire(@&cpu, @&hw), "the tick"
+    0
+
+# With no tick, or a watchdog's one-shot holding the timer, there is no
+# phase to come back to: deadlines wait for the ticks of other CPUs.
+[[test]]
+fn test_no_early_shot_without_the_tick_holding_the_timer() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    assert is_keep(cpu.deadline_arm(10, 0)), "no tick"
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.watchdog_arm(5000))
+    hw.apply(cpu.tick_start(TICK))
+    assert is_keep(cpu.deadline_arm(10, hw.current)), "the watchdog's one-shot has it"
+    assert is_one_shot(@hw, 5000), "still the watchdog's"
+    0
+
+# Stopping or restarting the tick under an early shot drops the shot.
+[[test]]
+fn test_a_tick_stop_or_start_drops_an_early_shot() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.current = 600
+    hw.apply(cpu.deadline_arm(100, hw.current))
+    hw.apply(cpu.tick_start(TICK))
+    assert is_periodic(@hw, TICK), "restarted periodic"
+    assert fire(@&cpu, @&hw), "a tick, not a deadline"
+    hw.current = 600
+    hw.apply(cpu.deadline_arm(100, hw.current))
+    hw.apply(cpu.tick_stop())
+    assert is_masked(@hw), "masked"
+    assert fire(@&cpu, @&hw), "a stray fire is taken as a tick"
+    assert is_masked(@hw), "and programs nothing"
+    0
+
+# A watchdog riding the tick under an early shot: its stop leaves the
+# shot alone, and its one-shot after a stop takes the timer whole.
+[[test]]
+fn test_a_watchdog_stop_keeps_an_early_shot() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.watchdog_arm(1000))
+    hw.current = 600
+    hw.apply(cpu.deadline_arm(100, hw.current))
+    hw.apply(cpu.watchdog_stop())
+    assert is_tick_shot(@hw, 100), "the early shot still armed"
+    assert not fire(@&cpu, @&hw), "it fires as a deadline"
+    0
+
+# TSC cycles to timer counts, rounded up so a shot never fires before its
+# deadline, and capped at a second's counts.
+[[test]]
+fn test_counts_until_rounds_up_and_caps_at_a_second() -> i32
+    let tsc: u64 = 3000000000               # 3 GHz
+    let timer: u64 = 62500000               # 1 GHz bus / 16
+    assert counts_until(3000000, tsc, timer) == 62500, "1 ms"
+    assert counts_until(1, tsc, timer) == 1, "a cycle rounds up to a count"
+    assert counts_until(0, tsc, timer) == 0, "now"
+    assert counts_until(tsc * 5, tsc, timer) == timer, "five seconds cap at one"
+    assert counts_until(1000, 0, timer) == timer, "an unknown TSC rate never fires early"
+    0
+
+# A shot aims an eighth short of its deadline, so a timer rate calibrated
+# up to an eighth too high still fires before it, and the fire re-aims at
+# what is left; a wait of 100 us or less is aimed whole.
+[[test]]
+fn test_shot_counts_aim_an_eighth_short() -> i32
+    let hz: u64 = 62500000                  # 6250 counts are 100 us
+    assert shot_counts(80000, hz) == 70000, "an eighth short"
+    assert shot_counts(6250, hz) == 6250, "100 us: whole"
+    assert shot_counts(6251, hz) == 5470, "just over: short"
+    assert shot_counts(0, hz) == 0, "now"
+    var left: u64 = 625000                  # 10 ms, a whole tick period
+    var shots: i32 = 0
+    while left > 0
+        left = left - shot_counts(left, hz)
+        shots = shots + 1
+    assert shots <= 4, "a tick period's wait takes at most four shots"
     0

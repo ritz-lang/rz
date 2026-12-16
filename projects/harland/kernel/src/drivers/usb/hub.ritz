@@ -39,6 +39,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.span { span_from_ptr }
 import klog { klog, klog_dec, klog_hex_width }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { phys_to_virt }
 import drivers.usb.xhci { xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page }
 import usb_abi.regs { UsbSpeed, EpKind, ep_interval, speed_name }
@@ -57,9 +58,11 @@ const DCI_EP0: u8 = 1
 const BITMAP_MAX: u16 = 32
 const STATUS_OFFSET: u64 = 64
 const DESC_OFFSET: u64 = 128
-# BSP ticks (10 ms each): a connection's debounce, and reset recovery.
-const DEBOUNCE_TICKS: u64 = 10
-const RECOVERY_TICKS: u64 = 1
+# A connection's debounce (USB 2.0 7.1.7.3, TATTDB) and reset recovery
+# (7.1.7.5, TRSTRCY), each over on the first BSP tick after it.
+const DEBOUNCE_US: u64 = 100000
+const RECOVERY_US: u64 = 10000
+const US_PER_MS: u64 = 1000
 
 enum HubState
     Free
@@ -67,7 +70,7 @@ enum HubState
     SettingDepth            # SET_HUB_DEPTH (SuperSpeed) on EP0
     ConfiguringEndpoint     # Configure Endpoint queued
     PoweringPorts           # SET_FEATURE(PORT_POWER), port `op_port`
-    WaitingPower            # bPwrOn2PwrGood, on the tick
+    WaitingPower            # bPwrOn2PwrGood, then the next tick
     Running                 # a Normal TRB is always queued on the status change endpoint
     Failed                  # stopped; waits for a disconnect
     Detached                # gone; pages wait for hub_free
@@ -82,10 +85,10 @@ enum PortOp
 # Where a hub port is.
 enum PortStage
     Empty                   # nothing connected
-    Debouncing              # connected; stable for DEBOUNCE_TICKS before its reset
+    Debouncing              # connected; stable for DEBOUNCE_US before its reset
     WaitingTurn             # debounced; waits for the controller's default address
     Resetting               # PORT_RESET sent; C_PORT_RESET ends it
-    Recovering              # reset done; RECOVERY_TICKS before Address Device
+    Recovering              # reset done; RECOVERY_US before Address Device
     Child                   # usb.ritz's device
 
 # What usb.ritz hands over with a configured device.
@@ -129,19 +132,17 @@ struct Hub
     ep_on: bool             # its status change endpoint is configured
     ports: u8               # ports driven: bNbrPorts, at most HUB_PORTS_MAX
     think_time: u8
-    power_ticks: u64        # bPwrOn2PwrGood in ticks, rounded up, plus the tick in flight
-    due: u64                # WaitingPower: the tick power is good
+    power_good_us: u64      # bPwrOn2PwrGood
+    due: u64                # WaitingPower: the TSC deadline power is good
     op: PortOp
     op_port: u8
     pending: u32            # ports to GET_STATUS (bit N: port N, bit 0: the hub)
     seen: u32               # ports whose connect change was cleared since their last decision
     stage: [16]PortStage
-    port_due: [16]u64       # Debouncing, Recovering: the tick it ends
+    port_due: [16]u64       # Debouncing, Recovering: the TSC deadline it ends
     status: PortStatus      # op_port's last GET_STATUS
 
 var hubs: [8]Hub
-# BSP ticks since boot (hub_tick).
-var hub_now: u64 = 0
 
 # The hub port of each controller (xhci.ritz's XHCS_MAX) between its reset
 # and its device's Address Device: the hub's device entry (0: none) and
@@ -253,7 +254,7 @@ fn got_descriptor(h: *Hub)
             return
     h.ports = if d.ports > HUB_PORTS_MAX then HUB_PORTS_MAX else d.ports
     h.think_time = d.think_time
-    h.power_ticks = ((d.power_good_ms as u64) + 9) / 10 + 1
+    h.power_good_us = (d.power_good_ms as u64) * US_PER_MS
     log_hub(h)
     klog(": ")
     klog_dec(d.ports as i64)
@@ -393,7 +394,7 @@ fn decide(h: *Hub, port: u8, st: PortStatus, seen: bool) -> HubNews
         Debouncing =>
             if seen
                 debounce(h, port)
-            else if hub_now >= h.port_due[port]
+            else if deadline_passed(h.port_due[port])
                 if h.usb3 and st.enabled()
                     # A SuperSpeed link trains by itself.
                     return attached(h, port, st)
@@ -402,9 +403,9 @@ fn decide(h: *Hub, port: u8, st: PortStatus, seen: bool) -> HubNews
         Resetting =>
             if st.enabled() and not st.resetting()
                 h.stage[port] = PortStage.Recovering
-                h.port_due[port] = hub_now + RECOVERY_TICKS
+                h.port_due[port] = deadline_after_us(RECOVERY_US)
         Recovering =>
-            if hub_now >= h.port_due[port]
+            if deadline_passed(h.port_due[port])
                 if st.enabled()
                     return attached(h, port, st)
                 log_hub_port(h, port)
@@ -425,7 +426,7 @@ fn unplugged(h: *Hub, port: u8, stage: PortStage) -> HubNews
 
 fn debounce(h: *Hub, port: u8)
     h.stage[port] = PortStage.Debouncing
-    h.port_due[port] = hub_now + DEBOUNCE_TICKS
+    h.port_due[port] = deadline_after_us(DEBOUNCE_US)
 
 fn attached(h: *Hub, port: u8, st: PortStatus) -> HubNews
     h.stage[port] = PortStage.Child
@@ -579,7 +580,7 @@ fn on_ep0(h: *Hub, x: TransferEvent) -> HubNews
                 power_port(h, h.op_port + 1)
             else
                 h.state = HubState.WaitingPower
-                h.due = hub_now + h.power_ticks
+                h.due = deadline_after_us(h.power_good_us)
         Running =>
             match h.op
                 GetStatus => return got_status(h)
@@ -646,14 +647,14 @@ pub fn hub_free(hc: u8, dev: u8)
 # starts, and a port whose debounce or reset recovery is over is looked
 # at again.
 pub fn hub_tick()
-    hub_now += 1
     for i in 0..HUBS_MAX
         let h: *Hub = @hubs[i]
-        if h.state == HubState.WaitingPower and hub_now >= h.due
+        if h.state == HubState.WaitingPower and deadline_passed(h.due)
             start(h)
         else if h.state == HubState.Running
             for p in 1..=h.ports
                 let s: PortStage = h.stage[p]
-                if (s == PortStage.Debouncing or s == PortStage.Recovering) and hub_now >= h.port_due[p]
+                let waiting: bool = s == PortStage.Debouncing or s == PortStage.Recovering
+                if waiting and deadline_passed(h.port_due[p])
                     h.pending = h.pending | bit(p)
             next_op(h)
