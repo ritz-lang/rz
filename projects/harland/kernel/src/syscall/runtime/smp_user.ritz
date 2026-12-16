@@ -26,6 +26,12 @@
 #     WHERE said cpu K while its forwarded WHERE said cpu 0. F is the
 #     FORWARDs the AP sent: one per forwarded call, its exit included.
 #     "[smp-user] progress: N of 200000 forwarded bumps" while they run.
+#   [smp-user] forwarding counters OK: pid P forwards F, cpuK forwards F,
+#   SmpUser forwarded S, SmpUserLocal forwarded 0 of L
+#     the same run read back through the counters (proc/forwards.ritz):
+#     the AP process's F forwards on its own row and on /sys/cpu/K, its
+#     forwarded bumps and WHERE on /sys/syscall/<SmpUser>/forwarded, and
+#     none of the L local calls on /sys/syscall/<SmpUserLocal>/forwarded.
 #   [smp-user] cross-CPU wake OK: woken on cpu K by cpu 0, on cpu 0 by cpu K
 #     test (b): the stub's MODE_WAKE. A process on AP K and one on the BSP
 #     hold one shm object; each gets its handle from the kernel after it
@@ -75,7 +81,8 @@ import arch.x86_64.cpu_map {
     MAX_CPUS, place_pinned, cpu_map_isolated, cpu_map_started, cpu_map_apic_id
 }
 import proc.table {
-    PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, proc_current_slot, proc_state, proc_at, proc_on, proc_homed_count
+    PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, proc_current_slot, proc_current_pid, proc_state,
+    proc_at, proc_on, proc_homed_count
 }
 import proc.cputime { CpuTime, cputime_split }
 import sync.idle { cpu_is_idle }
@@ -88,7 +95,12 @@ import arch.x86_64.exceptions { irq_count_here }
 import arch.x86_64.apic { irq_route_dest }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_program_on, process_wait }
+import syscall.numbers { Syscall }
+import proc.forwards { forwards_of_process }
+import fs.sysdata { SysSnapshot, sys_snapshot }
+import mm.heap { kfree }
 
 extern fn smp_user_stub_start()
 extern fn smp_user_stub_end()
@@ -332,9 +344,94 @@ fn log_progress(bumps: u64)
     klog_dec((PROCESSES as u64 * SMP_USER_CALLS) as i64)
     klog(" forwarded bumps\n")
 
+# The number in the /sys file `path`, read as a process reads it; None
+# when the file does not open or holds no number.
+fn sys_number(path: StrView) -> Option<u64>
+    let snap: SysSnapshot = match sys_snapshot(proc_current_pid(), path)
+        Ok(s) => s
+        Err(_) => return None
+    defer kfree(snap.ptr)
+    let text: StrView = span_from_ptr<u8>(snap.ptr, snap.len as i64).as_strview()
+    if text.len < 2
+        return None
+    match text.take(text.len - 1).parse_i64()      # the newline dropped
+        Some(n) => Some(n as u64)
+        None => None
+
+fn cpu_forwards(cpu: i32) -> Option<u64>
+    var path: String = string_with_cap(32)
+    format_into(@&path, "/sys/cpu/{cpu}/forwards")
+    sys_number(path.as_view())
+
+# /sys/syscall/<nr>/`file` for syscall `call`.
+fn syscall_file(call: Syscall, file: StrView) -> Option<u64>
+    let nr: u64 = call as u64
+    var path: String = string_with_cap(48)
+    format_into(@&path, "/sys/syscall/{nr}/{file}")
+    sys_number(path.as_view())
+
+# The /sys forwarding counters the concurrent test compares across its run.
+struct ForwardMark
+    ap: u64             # /sys/cpu/<ap>/forwards
+    shared: u64         # SmpUser's forwarded
+    local: u64          # SmpUserLocal's forwarded
+    local_calls: u64    # SmpUserLocal's count
+
+fn forward_mark(ap: i32) -> Option<ForwardMark>
+    Some(ForwardMark {
+        ap: cpu_forwards(ap)?,
+        shared: syscall_file(Syscall.SmpUser, "forwarded")?,
+        local: syscall_file(Syscall.SmpUserLocal, "forwarded")?,
+        local_calls: syscall_file(Syscall.SmpUserLocal, "count")?,
+    })
+
+# The run's forwards, counted three ways, against what the AP process
+# made: each bump and its WHERE forwarded, its exit forwarded, no local
+# call counted as a forward.
+fn counters_agree(ap: i32, ap_pid: u64, before: ForwardMark) -> bool
+    let after: ForwardMark = match forward_mark(ap)
+        Some(m) => m
+        None => return fail("a forwarding counter under /sys did not read")
+    let made: u64 = SMP_USER_CALLS + 2
+    let process: u64 = forwards_of_process(ap_pid)
+    # The counters only grow.
+    let cpu: u64 = after.ap - before.ap
+    let shared: u64 = after.shared - before.shared
+    let local: u64 = after.local - before.local
+    let local_calls: u64 = after.local_calls - before.local_calls
+    if process != made
+        return fail("the AP process's forwards are not its forwarded calls")
+    if cpu != made
+        return fail("/sys/cpu/<ap>/forwards is not its process's forwarded calls")
+    if shared != SMP_USER_CALLS + 1
+        return fail("SmpUser's forwarded count is not the AP process's bumps and WHERE")
+    if local != 0
+        return fail("a SYS_LOCAL call counted as a forward")
+    if local_calls < PROCESSES as u64 * SMP_USER_CALLS
+        return fail("SmpUserLocal's count missed local calls")
+    klog("[smp-user] forwarding counters OK: pid ")
+    klog_dec(ap_pid as i64)
+    klog(" forwards ")
+    klog_dec(process as i64)
+    klog(", cpu")
+    klog_dec(ap as i64)
+    klog(" forwards ")
+    klog_dec(cpu as i64)
+    klog(", SmpUser forwarded ")
+    klog_dec(shared as i64)
+    klog(", SmpUserLocal forwarded ")
+    klog_dec(local as i64)
+    klog(" of ")
+    klog_dec(local_calls as i64)
+    klog("\n")
+    true
+
 # Two processes, one on the BSP and one on AP `ap`, bump at once.
 fn concurrent(ap: i32) -> bool
     let forwards_before: u64 = sched_moves_out_count(ap)
+    let mark: ForwardMark = match forward_mark(ap)
+        Some(m) => m
+        None => return fail("a forwarding counter under /sys did not read")
     smp_progress_due = deadline_after_us(PROGRESS_US)
     sched_start(proc_current_slot())
     let ap_spawn: Result<u64, Errno> = process_spawn_image_on(stub(), MODE_COUNT, SMP_USER_CALLS, ap)
@@ -342,8 +439,11 @@ fn concurrent(ap: i32) -> bool
     let spawned: bool = ap_spawn.is_ok() and bsp_spawn.is_ok()
     var ap_status: i64 = -1
     var bsp_status: i64 = -1
+    var ap_pid: u64 = 0
     match ap_spawn
-        Ok(pid) => ap_status = process_wait(pid as i32)
+        Ok(pid) =>
+            ap_pid = pid
+            ap_status = process_wait(pid as i32)
         Err(_) => pass
     match bsp_spawn
         Ok(pid) => bsp_status = process_wait(pid as i32)
@@ -387,7 +487,7 @@ fn concurrent(ap: i32) -> bool
     klog(", forwarded ")
     klog_dec(forwarded as i64)
     klog("\n")
-    true
+    counters_agree(ap, ap_pid, mark)
 
 fn handle_pack(h: CapHandle) -> u64
     (h.index as u64) | ((h.generation as u64) << 32)

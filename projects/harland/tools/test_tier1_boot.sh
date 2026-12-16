@@ -1068,7 +1068,11 @@ tlb_owner_unmap() {
 # `smp-user` word). With APs, one on the BSP and one on the last AP (index
 # NCPUS - 1) each made 100000 forwarded and 100000 local test syscalls at
 # once, every count exact: "[smp-user] concurrent syscalls OK: cpu0 100000
-# cpuK 100000, forwarded F". At one CPU the pinned spawn must have fallen
+# cpuK 100000, forwarded F". The same run read back through the forwarding
+# counters (/sys/cpu/K/forwards, /sys/syscall/<nr>/forwarded, the process's
+# row) counts the AP process's 100002 forwards and none of the local calls:
+# "[smp-user] forwarding counters OK: pid P forwards 100002, cpuK forwards
+# 100002, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of L". At one CPU the pinned spawn must have fallen
 # back to the BSP: "[smp-user] single CPU: pinned spawn ran on the BSP".
 # With APs, a process parked on cpu K must also have been woken from the BSP
 # and resumed on cpu K, and one parked on the BSP woken from cpu K (test
@@ -1088,7 +1092,7 @@ smp_user_lines() {
 }
 
 smp_user() {
-    local last=$((SMP_NCPUS - 1)) line wake cputime iso
+    local last=$((SMP_NCPUS - 1)) line counters wake cputime iso
     if grep -aq '\[smp-user\] FAIL' "$WORK/$1.log"; then
         smp_user_lines "$1" | head -5
         echo "FAIL ($1): the smp-user boot test failed"
@@ -1106,6 +1110,12 @@ smp_user() {
     if ! printf '%s\n' "$line" | grep -q " cpu$last 100000,"; then
         smp_user_lines "$1" | head -5
         echo "FAIL ($1): no concurrent-syscalls verdict for a process on cpu $last (got: ${line:-none})"
+        return 1
+    fi
+    counters="$(grep -aoE '\[smp-user\] forwarding counters OK: pid [0-9]+ forwards 100002, cpu[0-9]+ forwards 100002, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of [0-9]+' "$WORK/$1.log" | head -1)"
+    if ! printf '%s\n' "$counters" | grep -q " cpu$last forwards 100002,"; then
+        smp_user_lines "$1" | head -6
+        echo "FAIL ($1): no forwarding-counters verdict for a process on cpu $last (got: ${counters:-none})"
         return 1
     fi
     wake="$(grep -aoE '\[smp-user\] cross-CPU wake OK: woken on cpu [0-9]+ by cpu [0-9]+, on cpu [0-9]+ by cpu [0-9]+' "$WORK/$1.log" | head -1)"
@@ -1136,6 +1146,7 @@ smp_user() {
         fi
     fi
     echo "PASS ($1): $line"
+    echo "PASS ($1): $counters"
     echo "PASS ($1): $wake"
     echo "PASS ($1): $cputime"
     echo "PASS ($1): $iso"

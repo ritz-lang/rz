@@ -302,6 +302,10 @@ TLB_NONE = "[tlb] no APs for the owner unmap\n"
 # §6); at one CPU the pinned spawn fell back to the BSP.
 SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100002\n"
 SMP_USER_NONE = "[smp-user] single CPU: pinned spawn ran on the BSP\n"
+# The same run read back through the forwarding counters: the AP process's
+# forwards on its row and /sys/cpu/3, none of the local calls (docs/SYS.md).
+SMP_COUNTERS_OK = ("[smp-user] forwarding counters OK: pid 175 forwards 100002, cpu3 forwards 100002,"
+                   " SmpUser forwarded 100001, SmpUserLocal forwarded 0 of 200070\n")
 # A process parked on the last AP was woken from the BSP and resumed on its
 # AP, then the reverse (SMP_USER.md §4, §6).
 SMP_WAKE_OK = "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\n"
@@ -313,7 +317,7 @@ SMP_CPUTIME_OK = "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\n"
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
                " 998 long; cpu 1 ticks 0\n")
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + ISOLATED_OK
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -805,6 +809,30 @@ def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree, line, verd
     r = _run(tree, PASSED.replace(SMP_USER_OK, line))
     assert r.returncode == 1, r.stdout + r.stderr
     assert verdict in r.stdout
+
+
+# The counters verdict's rows: (the line in its place, the verdict wanted).
+# One test over the rows: tools/tools_budget.toml caps the case count.
+COUNTER_CASES = [
+    ("", "no forwarding-counters verdict for a process on cpu 3 (got: none)"),
+    (SMP_COUNTERS_OK.replace("cpu3", "cpu2"), "no forwarding-counters verdict for a process on cpu 3"),
+    (SMP_COUNTERS_OK.replace("pid 175 forwards 100002", "pid 175 forwards 100001"),
+     "no forwarding-counters verdict for a process on cpu 3"),
+    (SMP_COUNTERS_OK.replace("SmpUserLocal forwarded 0", "SmpUserLocal forwarded 7"),
+     "no forwarding-counters verdict for a process on cpu 3"),
+    ("[smp-user] FAIL: a SYS_LOCAL call counted as a forward\n", "the smp-user boot test failed"),
+]
+
+
+@pytest.mark.integration
+def test_the_forwarding_counters_must_count_the_ap_processs_forwards(tree):
+    """The forwarding counters (AGAST #6521): the AP process's 100002
+    forwards read back from its own row and /sys/cpu/3, and none of the
+    local calls counted as a forward. Each row of COUNTER_CASES fails."""
+    for line, verdict in COUNTER_CASES:
+        r = _run(tree, PASSED.replace(SMP_COUNTERS_OK, line))
+        assert r.returncode == 1, (line, r.stdout + r.stderr)
+        assert verdict in r.stdout, (line, r.stdout)
 
 
 SMP_PROGRESS = "[smp-user] progress: 20000 of 200000 forwarded bumps\n" * 6

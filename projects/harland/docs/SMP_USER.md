@@ -117,6 +117,8 @@ So a process's per-process rows are owned by the CPU it is **on**: its home, exc
 
 The cost is two kicks, two switches and two CR3 loads per forwarded syscall, none of them on netd's echo path.
 
+Each forward is counted on the CPU that sends it, per CPU, per process and per syscall: `/sys/cpu/<n>/forwards`, `/sys/proc/<pid>/forwards` and `/sys/syscall/<nr>/forwarded` (`docs/SYS.md`, "Forwarding counters").
+
 **Exit and kills** are forwarded: the process moves to the BSP and exits there exactly as today, so its address space and kernel stack are freed by the BSP, which owns the shared slot. A fault that kills an AP process forwards it in the same way. `sched_exit` ends on the BSP's idle context, so a process never idles on its own stack again.
 
 #### The mailbox
