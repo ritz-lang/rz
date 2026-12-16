@@ -7170,7 +7170,7 @@ the `GraphemeClass` (the `Grapheme_Cluster_Break` value; `Other` when
 unlisted) of one code point.
 
 ```ritz
-import ritzlib.unicode.grapheme { GraphemeIter, graphemes }
+import ritzlib.unicode.grapheme { GraphemeIter, grapheme_class, graphemes }
 import ritzlib.unicode_tables { GraphemeClass }
 import ritzlib.strview { StrView }
 
