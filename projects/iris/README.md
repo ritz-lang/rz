@@ -84,13 +84,9 @@ with `TestUi.click_at(node, Point { x: 30.0, y: 20.0 })`.
 flex rows and columns, the track grid, stacks, the measure protocol, diff by
 key, paint, damage and the rasterizer. `iris.ui` has nodes and their
 modifiers, the `App` trait, the frame runtime (hit testing, presses, focus,
-keys, input methods, the accessibility tree) and `TestUi`; where I3 stands
-is `docs/DESIGN.md` §12.1. `./rz test iris` passes 21 files, 201 tests.
-
-The older `lib/` code (`style`, `tree`, `layout/box`, `composite`, `paint`,
-`hit`) is the CSS render tree Iris used to be. It is replaced, not migrated:
-its box model and layer ideas carry into `iris.core`, and computed CSS styles
-move to Tempest (`docs/DESIGN.md` §11).
+keys, input methods, the accessibility tree) and `TestUi`; prism runs Iris
+apps on a prismd surface. Where each milestone stands is `docs/DESIGN.md`
+§12; the open work is in AGAST.
 
 ## License
 
