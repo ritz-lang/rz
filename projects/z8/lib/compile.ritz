@@ -127,19 +127,44 @@ struct Params
     defaults: Vec<ParamDefault>
     rest: Option<i64>
     length: i64
+    patterns: Vec<ParamPattern>
+    bound: Vec<StrView>         # the names the patterns bind
 
 # The parameter at `index` and the expression its default is.
 struct ParamDefault
     index: i64
     value: NodeId
 
+# The parameter at `index` and the pattern it is destructured by.
+struct ParamPattern
+    index: i64
+    pattern: NodeId
+
+# The name a pattern parameter's slot goes by: no identifier spells it.
+const PATTERN_PARAM: StrView = "%pattern"
+
 fn params_none() -> Params
-    Params { names: vec_new<StrView>(), defaults: vec_new<ParamDefault>(), rest: None, length: 0 }
+    Params {
+        names: vec_new<StrView>(),
+        defaults: vec_new<ParamDefault>(),
+        rest: None,
+        length: 0,
+        patterns: vec_new<ParamPattern>(),
+        bound: vec_new<StrView>()
+    }
+
+# How a pattern stores each value it takes apart: by assignment, into a
+# function's `var`s, by initializing a lexical binding, or into a parameter.
+enum BindMode
+    Assign
+    Var
+    Init
+    Param
 
 impl Params
-    # True for a list of plain names: no default and no rest parameter.
+    # True for a list of plain names: no default, rest or pattern parameter.
     fn is_simple(self: @Params) -> bool
-        self.defaults.len == 0 and self.rest.is_none()
+        self.defaults.len == 0 and self.rest.is_none() and self.patterns.len == 0
 
     # True when the parameter at `at` shares its name with a later one, which
     # is the one the name binds (§10.2.11).
@@ -250,6 +275,7 @@ struct Compiler
     withs: Vec<WithFrame>
     eval_caller: Option<EvalCaller>     # the call site, when compiling a direct eval's source
     globals: Vec<GlobalDeclaration>     # what the script, or eval code in global code, declares
+    pending_name: Option<StrView>       # the name the next anonymous function compiled takes
 
 # A `with` statement being compiled: the register holding its object, the
 # function it is in and how many scopes were open when it began, so a name
@@ -448,7 +474,8 @@ fn compiler_new(ast: @Ast) -> Compiler
         chain_exits: vec_new<i64>(),
         withs: vec_new<WithFrame>(),
         eval_caller: None,
-        globals: vec_new<GlobalDeclaration>()
+        globals: vec_new<GlobalDeclaration>(),
+        pending_name: None
     }
 
 fn placeholder_function(ast: @Ast) -> Function
@@ -686,13 +713,10 @@ impl Compiler
             let target: NodeId = match self.ast.child(declarator, 0)
                 Some(found) => found
                 None => return Err(CompileError.MissingBinding("a declarator target"))
-            match self.ast.node(target)
-                Some(target_node) =>
-                    match target_node
-                        Identifier(name) => add_var(out, params, name)
-                        _ => return Err(CompileError.MissingBinding("a declarator target"))
-                None =>
-                    return Err(CompileError.MissingBinding("a declarator target"))
+            var names: Vec<StrView> = vec_new<StrView>()
+            self.pattern_names(target, @&names)?
+            for i in 0..names.len
+                add_var(out, params, names[i])
         Ok(())
 
     # Compile the Function node `id` as a nested function and return its index.
@@ -710,6 +734,8 @@ impl Compiler
             Some(node) =>
                 match node
                     Function(kind, name, params, body) =>
+                        let inferred: Option<StrView> = self.pending_name
+                        self.pending_name = None
                         var own_name: Option<StrView> = None
                         if kind == FunctionKind.Expression and own == OwnName.Bound
                             own_name = name
@@ -718,7 +744,10 @@ impl Compiler
                                                                     depth)?
                         match name
                             Some(text) => self.functions[index].set_name(text)
-                            None => pass
+                            None =>
+                                match inferred
+                                    Some(text) => self.functions[index].set_name(text)
+                                    None => pass
                         Ok(index)
                     _ => Err(CompileError.UnsupportedNode("a non-function closure"))
             None =>
@@ -780,7 +809,10 @@ impl Compiler
                 Some(target_node) =>
                     match target_node
                         Identifier(name) => params.names.push(name)
-                        _ => return Err(CompileError.MissingBinding("a parameter name"))
+                        _ =>
+                            params.names.push(PATTERN_PARAM)
+                            params.patterns.push(ParamPattern { index: at, pattern: target })
+                            self.pattern_names(target, @&params.bound)?
                 None => return Err(CompileError.MissingBinding("a parameter name"))
         Ok(params)
 
@@ -850,8 +882,13 @@ impl Compiler
         let is_arrow: bool = body_kind == BodyKind.Arrow
         let generator: bool = body_kind == BodyKind.Generator
         let derived: bool = body_kind == BodyKind.DerivedConstructor
-        let params: [StrView] = param_list.names[0..param_list.names.len]
-        let arity: i64 = params.len
+        let arity: i64 = param_list.names.len
+        var declared: Vec<StrView> = vec_new<StrView>()
+        for name in param_list.names
+            declared.push(name)
+        for name in param_list.bound
+            declared.push(name)
+        let params: [StrView] = declared[0..declared.len]
         var var_names: Vec<StrView> = vec_new<StrView>()
         self.collect_vars(body, params, @&var_names)?
         self.collect_body_functions(body, params, @&var_names)
@@ -895,8 +932,8 @@ impl Compiler
             bindings.push(Binding { name: "this", slot: 0, kind: BindingKind.Param })
             this_slot = 0
             slot = 1
-        for at in 0..arity
-            if not param_list.is_shadowed(at)
+        for at in 0..params.len
+            if at >= arity or not param_list.is_shadowed(at)
                 bindings.push(Binding { name: params[at], slot: slot, kind: BindingKind.Param })
             slot += 1
         for i in 0..var_names.len
@@ -987,6 +1024,8 @@ impl Compiler
             let param_slot: i64 = first_param + i
             self.emit2(Opcode.DeclareBinding, param_slot, 0)?
             self.emit3(Opcode.StoreBinding, i, 0, param_slot)?
+        for i in arity..params.len
+            self.emit2(Opcode.DeclareBinding, first_param + i, 0)?
         for i in 0..var_slots.len
             self.emit2(Opcode.DeclareBinding, var_slots[i], 0)?
         if wants_arguments
@@ -1250,21 +1289,31 @@ impl Compiler
                 self.emit3(Opcode.StoreBinding, rest_reg, 0, first_param + at)?
                 self.release(rest_reg)
             None => pass
-        for fallback in params.defaults
-            let slot: i64 = first_param + fallback.index
-            let base: i64 = self.reg_base()
-            let value_reg: i64 = self.alloc(1)?
-            let missing_reg: i64 = self.alloc(1)?
-            self.emit3(Opcode.LoadBinding, value_reg, 0, slot)?
-            self.emit1(Opcode.LoadUndefined, missing_reg)?
-            self.emit3(Opcode.StrictEqual, missing_reg, value_reg, missing_reg)?
-            let skip: i64 = self.emit_jump_if(Opcode.JumpIfFalse, missing_reg)?
-            self.release(base)
-            let given: i64 = self.compile_expression(fallback.value, depth + 1)?
-            self.emit3(Opcode.StoreBinding, given, 0, slot)?
-            self.release(base)
-            let end_at: i64 = self.pc()
-            self.patch(skip, end_at)?
+        for at in 0..params.names.len
+            let slot: i64 = first_param + at
+            for fallback in params.defaults
+                if fallback.index == at
+                    let base: i64 = self.reg_base()
+                    let value_reg: i64 = self.alloc(1)?
+                    let missing_reg: i64 = self.alloc(1)?
+                    self.emit3(Opcode.LoadBinding, value_reg, 0, slot)?
+                    self.emit1(Opcode.LoadUndefined, missing_reg)?
+                    self.emit3(Opcode.StrictEqual, missing_reg, value_reg, missing_reg)?
+                    let skip: i64 = self.emit_jump_if(Opcode.JumpIfFalse, missing_reg)?
+                    self.release(base)
+                    let name: StrView = params.names[at]
+                    let given: i64 = self.compile_named_value(fallback.value, name, depth + 1)?
+                    self.emit3(Opcode.StoreBinding, given, 0, slot)?
+                    self.release(base)
+                    let end_at: i64 = self.pc()
+                    self.patch(skip, end_at)?
+            for destructured in params.patterns
+                if destructured.index == at
+                    let base: i64 = self.reg_base()
+                    let value_reg: i64 = self.alloc(1)?
+                    self.emit3(Opcode.LoadBinding, value_reg, 0, slot)?
+                    self.bind_pattern(destructured.pattern, value_reg, BindMode.Param, depth + 1)?
+                    self.release(base)
         Ok(())
 
     # Compile a Program or Block's statements in a fresh lexical scope; its
@@ -1404,19 +1453,14 @@ impl Compiler
             let target: NodeId = match self.ast.child(declarator, 0)
                 Some(found) => found
                 None => return Err(CompileError.MissingBinding("a declarator target"))
-            match self.ast.node(target)
-                Some(target_node) =>
-                    match target_node
-                        Identifier(name) =>
-                            decls.push(LexDecl {
-                                name: name,
-                                kind: binding_kind,
-                                node: decl
-                            })
-                        _ =>
-                            return Err(CompileError.MissingBinding("a declarator target"))
-                None =>
-                    return Err(CompileError.MissingBinding("a declarator target"))
+            var names: Vec<StrView> = vec_new<StrView>()
+            self.pattern_names(target, @&names)?
+            for i in 0..names.len
+                decls.push(LexDecl {
+                    name: names[i],
+                    kind: binding_kind,
+                    node: decl
+                })
         Ok(())
 
     # Declare a for-loop's let/const names in a scope that outlives the loop.
@@ -1607,30 +1651,15 @@ impl Compiler
                 continue
             let base: i64 = self.reg_base()
             let value_reg: i64 = match init
-                Some(expression) => self.compile_expression(expression, depth + 1)?
+                Some(expression) => self.compile_initializer(expression, target, depth + 1)?
                 None =>
                     let undefined_reg: i64 = self.alloc(1)?
                     self.emit1(Opcode.LoadUndefined, undefined_reg)?
                     undefined_reg
-            let name: StrView = match self.ast.node(target)
-                Some(target_node) =>
-                    match target_node
-                        Identifier(found) => found
-                        _ => return Err(CompileError.MissingBinding("a declaration target"))
-                None =>
-                    return Err(CompileError.MissingBinding("a declaration target"))
-            match kind
-                VarKind.Var =>
-                    self.store_var(name, value_reg)?
-                VarKind.Let | VarKind.Const =>
-                    match self.resolve(name)
-                        Some(found) =>
-                            self.emit2(Opcode.InitBinding, found.slot, value_reg)?
-                        None =>
-                            if not self.declares_global_lexical(name)
-                                return Err(CompileError.MissingBinding(name))
-                            let text: i64 = self.intern_text(name)?
-                            self.emit2(Opcode.InitGlobalLexical, value_reg, text)?
+            let mode: BindMode = match kind
+                VarKind.Var => BindMode.Var
+                VarKind.Let | VarKind.Const => BindMode.Init
+            self.bind_pattern(target, value_reg, mode, depth + 1)?
             self.release(base)
         Ok(())
 
@@ -1975,19 +2004,17 @@ impl Compiler
         match left_node
             VariableDeclaration(kind, _) =>
                 let target: NodeId = self.declared_target(left)?
-                let name: StrView = match self.ast.node(target)
-                    Some(target_node) =>
-                        match target_node
-                            Identifier(found) => found
-                            _ => return Err(CompileError.MissingBinding("a for-in target"))
-                    None => return Err(CompileError.MissingBinding("a for-in target"))
                 match kind
                     Var =>
-                        self.store_var(name, key_reg)?
+                        self.bind_pattern(target, key_reg, BindMode.Var, depth + 1)?
                     Let | Const =>
                         self.push_declaration_scope(left, kind)?
                         pushed_scope = true
-                        self.emit2(Opcode.InitBinding, 0, key_reg)?
+                        self.bind_pattern(target, key_reg, BindMode.Init, depth + 1)?
+            ArrayLiteral(_) =>
+                self.bind_pattern(left, key_reg, BindMode.Assign, depth + 1)?
+            ObjectLiteral(_) =>
+                self.bind_pattern(left, key_reg, BindMode.Assign, depth + 1)?
             _ =>
                 self.store_target(left, key_reg, depth)?
         self.compile_statement(body, depth + 1)?
@@ -2195,19 +2222,17 @@ impl Compiler
         let parts: CatchParts = match node
             Catch(parameter, body) => CatchParts { parameter: parameter, body: body }
             _ => return Err(CompileError.UnsupportedNode("a try handler that is not a catch"))
-        let name: StrView = match self.ast.node(parts.parameter)
-            Some(parameter_node) =>
-                match parameter_node
-                    Identifier(found) => found
-                    _ => return Err(CompileError.MissingBinding("a catch parameter"))
-            None => return Err(CompileError.MissingBinding("a catch parameter"))
+        var names: Vec<StrView> = vec_new<StrView>()
+        self.pattern_names(parts.parameter, @&names)?
         let scope_base: i64 = self.scopes.len
         var bindings: Vec<Binding> = vec_new<Binding>()
-        bindings.push(Binding { name: name, slot: 0, kind: BindingKind.Param })
+        for i in 0..names.len
+            bindings.push(Binding { name: names[i], slot: i, kind: BindingKind.Param })
         self.push_scope(bindings)
-        self.emit1(Opcode.PushScope, 1)?
-        self.emit2(Opcode.DeclareBinding, 0, 0)?
-        self.emit2(Opcode.InitBinding, 0, caught_reg)?
+        self.emit1(Opcode.PushScope, names.len)?
+        for i in 0..names.len
+            self.emit2(Opcode.DeclareBinding, i, 0)?
+        self.bind_pattern(parts.parameter, caught_reg, BindMode.Init, depth + 1)?
         self.compile_statement(parts.body, depth + 1)?
         self.emit_op(Opcode.PopScope)?
         self.scopes.truncate(scope_base)
@@ -2811,23 +2836,46 @@ impl Compiler
             Some(target_node) =>
                 match target_node
                     Identifier(name) =>
-                        self.assign_name(operator, name, value, depth)
+                        let named: bool = not self.ast.is_parenthesized(target)
+                        self.assign_name(operator, name, value, named, depth)
                     Member(object, name) =>
                         self.assign_member(operator, object, name, value, depth)
                     Index(object, key) =>
                         self.assign_index(operator, object, key, value, depth)
+                    ArrayLiteral(_) =>
+                        self.assign_pattern(operator, target, value, depth)
+                    ObjectLiteral(_) =>
+                        self.assign_pattern(operator, target, value, depth)
                     _ =>
                         Err(CompileError.InvalidTarget("assignment"))
             None =>
                 Err(CompileError.InvalidTarget("assignment"))
 
-    # Assign to a named binding or global.
+    # `[a, b] = value` or `{a} = value`: the value is the expression's.
+    fn assign_pattern(self: @&Compiler, operator: AssignOp, target: NodeId, value: NodeId,
+                      depth: i64) -> Result<i64, CompileError>
+        if operator != AssignOp.Assign
+            return Err(CompileError.InvalidTarget("a compound assignment to a pattern"))
+        let dst: i64 = self.alloc(1)?
+        let value_reg: i64 = self.compile_expression(value, depth + 1)?
+        self.emit2(Opcode.Move, dst, value_reg)?
+        self.release(dst + 1)
+        self.bind_pattern(target, dst, BindMode.Assign, depth + 1)?
+        self.release(dst + 1)
+        Ok(dst)
+
+    # Assign to a named binding or global. `named` says an anonymous function
+    # value takes `name`: the target is not written inside `( )`.
     fn assign_name(self: @&Compiler, operator: AssignOp, name: StrView,
-                   value: NodeId, depth: i64) -> Result<i64, CompileError>
+                   value: NodeId, named: bool, depth: i64) -> Result<i64, CompileError>
         match operator
             Assign =>
                 let dst: i64 = self.alloc(1)?
-                let value_reg: i64 = self.compile_expression(value, depth + 1)?
+                var value_reg: i64 = 0
+                if named
+                    value_reg = self.compile_named_value(value, name, depth + 1)?
+                else
+                    value_reg = self.compile_expression(value, depth + 1)?
                 self.emit2(Opcode.Move, dst, value_reg)?
                 self.store_identifier(name, dst)?
                 self.release(dst + 1)
@@ -3266,6 +3314,8 @@ impl Compiler
     # accessor on the prototype, or with `static` on the constructor.
     fn compile_class(self: @&Compiler, id: NodeId, name: Option<StrView>,
                      heritage: Option<NodeId>, depth: i64) -> Result<i64, CompileError>
+        let inferred: Option<StrView> = self.pending_name
+        self.pending_name = None
         let dst: i64 = self.alloc(1)?
         let parent_reg: i64 = self.alloc(1)?
         let proto_reg: i64 = self.alloc(1)?
@@ -3283,6 +3333,10 @@ impl Compiler
             None => ConstructorKind.ClassBase
         let function_index: i64 = self.compile_class_constructor(constructor, name,
                                                                  constructor_kind, depth)?
+        if name.is_none()
+            match inferred
+                Some(text) => self.functions[function_index].set_name(text)
+                None => pass
         self.emit2(Opcode.MakeClosure, dst, function_index)?
         let prototype_key: i64 = self.intern_text("prototype")?
         let get_slot: u32 = self.reserve_feedback()
@@ -3525,10 +3579,16 @@ impl Compiler
             Some(key_node) =>
                 match key_node
                     Identifier(name) =>
-                        let key: i64 = self.intern_text(name)?
-                        let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
-                                                                         depth)?
-                        self.emit3(ops.by_name, dst, value_reg, key)?
+                        if self.ast.is_computed_key(key_id)
+                            let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
+                            let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
+                                                                             depth)?
+                            self.emit3(ops.computed, dst, key_reg, value_reg)?
+                        else
+                            let key: i64 = self.intern_text(name)?
+                            let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
+                                                                             depth)?
+                            self.emit3(ops.by_name, dst, value_reg, key)?
                     StringLiteral(text) =>
                         let key: i64 = self.intern_text(text)?
                         let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
@@ -3562,6 +3622,249 @@ impl Compiler
                     Function(_, _, _, _) => Ok(())
                     _ => Err(CompileError.UnsupportedNode(what))
             None => Err(CompileError.MissingBinding("a property value"))
+
+    # Add each name the binding target `id` binds to `out`, in source order:
+    # a name, or every name a pattern holds.
+    fn pattern_names(self: @Compiler, id: NodeId, out: @&Vec<StrView>) -> Result<(), CompileError>
+        let node: Node = match self.ast.node(id)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a binding target"))
+        match node
+            Identifier(name) =>
+                out.push(name)
+                return Ok(())
+            Assignment(_, target, _) => return self.pattern_names(target, out)
+            Spread(target) => return self.pattern_names(target, out)
+            Property(_, _, value) => return self.pattern_names(value, out)
+            Elision => return Ok(())
+            ArrayLiteral(_) => pass
+            ObjectLiteral(_) => pass
+            _ => return Err(CompileError.MissingBinding("a binding target"))
+        let count: i64 = self.ast.child_count(id)
+        for at in 0..count
+            match self.ast.child(id, at)
+                Some(child) => self.pattern_names(child, out)?
+                None => return Err(CompileError.MissingBinding("a pattern element"))
+        Ok(())
+
+    # True for a function expression or arrow with no name of its own, which
+    # takes the name of the binding it initializes.
+    fn is_anonymous_function(self: @Compiler, id: NodeId) -> bool
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Function(kind, name, _, _) =>
+                        kind != FunctionKind.Declaration and name.is_none()
+                    Class(name, _, _) => name.is_none()
+                    _ => false
+            None => false
+
+    # Compile `value`, the initializer of the binding `name`: an anonymous
+    # function there is named `name`.
+    fn compile_named_value(self: @&Compiler, value: NodeId, name: StrView,
+                           depth: i64) -> Result<i64, CompileError>
+        if self.is_anonymous_function(value)
+            self.pending_name = Some(name)
+        let compiled: Result<i64, CompileError> = self.compile_expression(value, depth)
+        self.pending_name = None
+        compiled
+
+    # Compile `value`, the initializer of the binding target `target`: an
+    # anonymous function takes the target's name when it is a plain name.
+    fn compile_initializer(self: @&Compiler, value: NodeId, target: NodeId,
+                           depth: i64) -> Result<i64, CompileError>
+        match self.ast.node(target)
+            Some(node) =>
+                match node
+                    Identifier(name) => self.compile_named_value(value, name, depth)
+                    _ => self.compile_expression(value, depth)
+            None => Err(CompileError.MissingBinding("a binding target"))
+
+    # Store `src` into the binding target `target` as `mode` says: a name, a
+    # property or element (by assignment only), or a pattern taken apart.
+    fn bind_pattern(self: @&Compiler, target: NodeId, src: i64, mode: BindMode,
+                    depth: i64) -> Result<(), CompileError>
+        if depth > MAX_COMPILE_DEPTH
+            return Err(CompileError.DepthCap)
+        let node: Node = match self.ast.node(target)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a binding target"))
+        match node
+            Identifier(name) => self.bind_name(name, src, mode)
+            ArrayLiteral(_) => self.bind_array(target, src, mode, depth)
+            ObjectLiteral(_) => self.bind_object(target, src, mode, depth)
+            _ =>
+                if mode != BindMode.Assign
+                    return Err(CompileError.MissingBinding("a binding target"))
+                self.store_target(target, src, depth)
+
+    # Store `src` into the binding `name` as `mode` says.
+    fn bind_name(self: @&Compiler, name: StrView, src: i64,
+                 mode: BindMode) -> Result<(), CompileError>
+        match mode
+            Assign => self.store_identifier(name, src)
+            Var => self.store_var(name, src)
+            Init | Param =>
+                let found: Found = match self.resolve(name)
+                    Some(at) => at
+                    None => return self.init_global_lexical(name, src, mode)
+                if mode == BindMode.Init and found.depth == 0
+                    self.emit2(Opcode.InitBinding, found.slot, src)?
+                else
+                    self.emit3(Opcode.StoreBinding, src, found.depth, found.slot)?
+                Ok(())
+
+    # Initialize the script's top-level let/const `name` to `src`; any other
+    # name no scope has is a missing binding.
+    fn init_global_lexical(self: @&Compiler, name: StrView, src: i64,
+                           mode: BindMode) -> Result<(), CompileError>
+        if mode != BindMode.Init or not self.declares_global_lexical(name)
+            return Err(CompileError.MissingBinding(name))
+        let text: i64 = self.intern_text(name)?
+        self.emit2(Opcode.InitGlobalLexical, src, text)?
+        Ok(())
+
+    # One element of a pattern, its value in `value_reg`: with a default, the
+    # default replaces an undefined value before the target takes it.
+    fn bind_element(self: @&Compiler, element: NodeId, value_reg: i64, mode: BindMode,
+                    depth: i64) -> Result<(), CompileError>
+        let node: Node = match self.ast.node(element)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a pattern element"))
+        match node
+            Assignment(_, target, fallback) =>
+                let base: i64 = self.reg_base()
+                let missing_reg: i64 = self.alloc(1)?
+                self.emit1(Opcode.LoadUndefined, missing_reg)?
+                self.emit3(Opcode.StrictEqual, missing_reg, value_reg, missing_reg)?
+                let skip: i64 = self.emit_jump_if(Opcode.JumpIfFalse, missing_reg)?
+                self.release(base)
+                let given: i64 = self.compile_initializer(fallback, target, depth + 1)?
+                self.emit2(Opcode.Move, value_reg, given)?
+                self.release(base)
+                let end_at: i64 = self.pc()
+                self.patch(skip, end_at)?
+                self.bind_pattern(target, value_reg, mode, depth + 1)
+            _ =>
+                self.bind_pattern(element, value_reg, mode, depth + 1)
+
+    # `[a, , ...rest]`: take `src` apart through its iterator, then close the
+    # iterator unless the pattern ran it to its end. A throw on the way
+    # closes it too, and the throw goes on.
+    fn bind_array(self: @&Compiler, pattern: NodeId, src: i64, mode: BindMode,
+                  depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let state: i64 = self.alloc(3)?
+        let slot: u32 = self.reserve_feedback()
+        self.emit_aux(Opcode.GetIterator, state, src, 0, slot)?
+        let caught_reg: i64 = self.alloc(1)?
+        let handler: i64 = self.emit_aux(Opcode.TryEnter, caught_reg, 0,
+                                         UNPATCHED_TARGET as i64, 0)?
+        let elements: Vec<NodeId> = self.children_of(pattern)
+        for i in 0..elements.len
+            let element_base: i64 = self.reg_base()
+            let value_reg: i64 = self.alloc(1)?
+            let node: Node = match self.ast.node(elements[i])
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a pattern element"))
+            match node
+                Elision =>
+                    self.emit2(Opcode.IteratorStep, value_reg, state)?
+                Spread(target) =>
+                    self.emit2(Opcode.IteratorRest, value_reg, state)?
+                    self.bind_pattern(target, value_reg, mode, depth + 1)?
+                _ =>
+                    self.emit2(Opcode.IteratorStep, value_reg, state)?
+                    self.bind_element(elements[i], value_reg, mode, depth + 1)?
+            self.release(element_base)
+        self.emit_op(Opcode.TryLeave)?
+        self.emit2(Opcode.IteratorClose, state, 0)?
+        let over: i64 = self.emit_jump(Opcode.Jump)?
+        let handler_at: i64 = self.pc()
+        self.patch(handler, handler_at)?
+        self.emit2(Opcode.IteratorClose, state, 1)?
+        self.emit1(Opcode.Throw, caught_reg)?
+        let end_at: i64 = self.pc()
+        self.patch(over, end_at)?
+        self.release(base)
+        Ok(())
+
+    # True when one of `id`'s children is a `...spread`.
+    fn has_spread_child(self: @Compiler, id: NodeId) -> bool
+        let count: i64 = self.ast.child_count(id)
+        for at in 0..count
+            match self.ast.child(id, at)
+                Some(child) =>
+                    match self.ast.node(child)
+                        Some(child_node) =>
+                            match child_node
+                                Spread(_) => return true
+                                _ => pass
+                        None => pass
+                None => pass
+        false
+
+    # `{a, b: c, [k]: d, ...rest}`: read each property of `src` by its key
+    # into its target. A rest takes a copy of the properties no key named.
+    fn bind_object(self: @&Compiler, pattern: NodeId, src: i64, mode: BindMode,
+                   depth: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        self.emit1(Opcode.RequireObjectCoercible, src)?
+        let members: Vec<NodeId> = self.children_of(pattern)
+        var keys_reg: i64 = NO_REGISTER
+        if self.has_spread_child(pattern)
+            keys_reg = self.alloc(1)?
+            self.emit1(Opcode.NewArray, keys_reg)?
+        for i in 0..members.len
+            let member_base: i64 = self.reg_base()
+            let node: Node = match self.ast.node(members[i])
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a pattern property"))
+            match node
+                Property(_, key_id, value_id) =>
+                    let value_reg: i64 = self.alloc(1)?
+                    self.read_pattern_key(key_id, src, value_reg, keys_reg, depth)?
+                    self.bind_element(value_id, value_reg, mode, depth + 1)?
+                Spread(target) =>
+                    let rest_reg: i64 = self.alloc(1)?
+                    self.emit3(Opcode.CopyRest, rest_reg, src, keys_reg)?
+                    self.bind_pattern(target, rest_reg, mode, depth + 1)?
+                _ =>
+                    let what: StrView = "a pattern member that is not a property"
+                    return Err(CompileError.UnsupportedNode(what))
+            self.release(member_base)
+        self.release(base)
+        Ok(())
+
+    # Read the property `key_id` names of `src` into `value_reg`, and add the
+    # key to the array in `keys_reg` when there is one, for a rest to leave out.
+    fn read_pattern_key(self: @&Compiler, key_id: NodeId, src: i64, value_reg: i64,
+                        keys_reg: i64, depth: i64) -> Result<(), CompileError>
+        let key_node: Node = match self.ast.node(key_id)
+            Some(found) => found
+            None => return Err(CompileError.MissingBinding("a property key"))
+        var name: Option<StrView> = None
+        match key_node
+            Identifier(text) =>
+                if not self.ast.is_computed_key(key_id)
+                    name = Some(text)
+            StringLiteral(text) => name = Some(text)
+            _ => pass
+        let slot: u32 = self.reserve_feedback()
+        match name
+            Some(text) =>
+                let key: i64 = self.intern_text(text)?
+                self.emit_aux(Opcode.GetProperty, value_reg, src, key, slot)?
+                if keys_reg != NO_REGISTER
+                    let key_reg: i64 = self.alloc(1)?
+                    self.emit2(Opcode.LoadString, key_reg, key)?
+                    self.emit2(Opcode.ArrayPush, keys_reg, key_reg)?
+            None =>
+                let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
+                self.emit_aux(Opcode.GetIndex, value_reg, src, key_reg, slot)?
+                if keys_reg != NO_REGISTER
+                    self.emit2(Opcode.ArrayPush, keys_reg, key_reg)?
+        Ok(())
 
 # The two instructions that define one kind of object literal member: by a
 # constant name, and by a computed key.

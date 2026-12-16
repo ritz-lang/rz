@@ -30,6 +30,39 @@ directory:
     projects/z8/build/debug/z8 --test262 --engine projects/z8/build/debug/z8 \
         --dir built-ins/Boolean --jobs 32 --quiet --json boolean.json
 
+## ZM3: TDZ and destructuring (#6517), run 2026-12-16
+
+Run from the branch `ritz-task-6517` on base `3ceb9cc74`, test262 pin
+`0b1abd5e`, `--jobs 4`, the default timeout and memory cap, the debug build.
+ZM3's first card's bar is 80% of `language/statements/let`,
+`language/statements/const` and the destructuring-assignment directories.
+
+**554 of the 652 tests in those directories pass (85.0%; 171 before).**
+Across all of `language/`, 12664 of 22985 pass (8980 before), and no test
+that passed before fails.
+
+| Directory | Tests | Before | Pass | Rate |
+|---|---:|---:|---:|---:|
+| `language/statements/let` | 145 | 50 | 134 | 92.4% |
+| `language/statements/const` | 136 | 43 | 127 | 93.4% |
+| `language/expressions/assignment/dstr` | 368 | 78 | 292 | 79.3% |
+| `language/expressions/assignment/destructuring` | 3 | 0 | 1 | 33.3% |
+| `language/expressions` (all) | 10705 | 4085 | 5794 | 54.3% |
+| `language/statements` (all) | 9132 | 2522 | 4476 | 49.2% |
+| `language/destructuring` | 17 | 0 | 15 | 88.2% |
+
+What changed: array and object patterns in `var`/`let`/`const`, parameters
+(arrows included), for-in/for-of heads, catch clauses and assignment, with
+defaults, holes and rest elements; the iterator protocol a pattern reads
+(arrays and strings by index, generator objects through `next`, closed
+with `return` when the pattern stops early or throws); object rest that
+leaves the named keys out; anonymous functions and classes named by the
+binding they initialize; computed keys `[k]` that read `k`; object spread.
+
+What is left in these directories: 79 tests build iterables with
+`Symbol.iterator`, which arrives with the iterators card; 13 read `yield` as
+a name in sloppy code, which the parser takes as a `yield` expression.
+
 ## `language/statements`: derived constructors, run 2026-12-16
 
 Run from the branch `ritz-task-6509` on base `47d008bcb`, test262 pin
