@@ -1,0 +1,319 @@
+# string_text: the String methods that build new text (ECMA-262 §22.1.2,
+# §22.1.3): String() and its statics, case mapping, trimming, padding,
+# repeat, normalize and localeCompare, through a Machine.
+#
+# Case mapping is Unicode's full, locale-insensitive mapping, code point by
+# code point, with SpecialCasing's one conditional rule (Final_Sigma).
+# Normalization runs on the well-formed stretches of a string; a lone
+# surrogate stays where it is.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.round { trunc }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.unicode { Mapping, full_lower, full_upper, general_category, to_lower, to_upper }
+import ritzlib.unicode_categories { GeneralCategory }
+import ritzlib.unicode_normalization { NormalizationForm, normalize }
+
+import lib.builtin.array_like {
+    element_get, length_of_array_like, name_key, nth_argument, to_integer_or_infinity
+}
+import lib.builtin.string { PadSide, TrimEnds }
+import lib.builtin.string_like {
+    CodePoint, MAX_STRING_LENGTH, argument_string, code_point_at, invalid_length, push_range,
+    push_unit, string_result, this_string
+}
+import lib.convert { Machine, is_nullish, to_js_string, to_number_abstract, to_uint32 }
+import lib.fault { Abrupt }
+import lib.native { ErrorClass }
+import lib.shape { PropertyKey }
+import lib.string { JSString, append_code_point, is_str_white_space }
+import lib.value { Value, ValueTag, number_to_string }
+
+const MAX_CODE_POINT: f64 = 1114111.0
+const LOW_16_BITS: i64 = 0xFFFF
+const SPACE: u16 = 0x20
+const CAPITAL_SIGMA: u32 = 0x3A3
+const FINAL_SIGMA: u32 = 0x3C2
+const SURROGATE_MIN: u32 = 0xD800
+const SURROGATE_MAX: u32 = 0xDFFF
+const NULLISH_TO_OBJECT: StrView = "Cannot convert undefined or null to object"
+const UNKNOWN_FORM: StrView = "The normalization form should be one of NFC, NFD, NFKC, NFKD"
+
+# Code points that are Case_Ignorable through Word_Break (MidLetter,
+# MidNumLet, Single_Quote) rather than through their general category.
+const WORD_BREAK_IGNORABLE: [14]u32 = [
+    0x27, 0x2E, 0x3A, 0xB7, 0x387, 0x55F, 0x5F4, 0x2018, 0x2019, 0x2024, 0x2027,
+    0xFE13, 0xFE52, 0xFF07
+]
+
+# String(value) (§22.1.1.1): "" without an argument, else ToString(value).
+pub fn string_call<M: Machine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    if args.len == 0
+        return string_result(m, JSString.new())
+    let text: JSString = to_js_string(m, args[0])?
+    string_result(m, text)
+
+# String.fromCharCode(...codeUnits) (§22.1.2.1): ToUint16 of each.
+pub fn string_from_char_code<M: Machine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..args.len
+        let n: f64 = to_number_abstract(m, args[at])?
+        push_unit(@&units, (to_uint32(n) & LOW_16_BITS) as u16)?
+    string_result(m, JSString.from_units(units))
+
+# String.fromCodePoint(...codePoints) (§22.1.2.2): a RangeError for anything
+# but an integer in 0..=0x10FFFF.
+pub fn string_from_code_point<M: Machine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..args.len
+        let n: f64 = to_number_abstract(m, args[at])?
+        if n != trunc(n) or n < 0.0 or n > MAX_CODE_POINT
+            return Err(m.throw_error(ErrorClass.RangeError, "Invalid code point"))
+        append_code_point(@&units, n as u32)
+    string_result(m, JSString.from_units(units))
+
+# String.raw(template, ...substitutions) (§22.1.2.4): the template's `raw`
+# strings with the substitutions between them.
+pub fn string_raw<M: Machine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    let template: Value = require_object_coercible(m, nth_argument(args, 0))?
+    let raw_key: PropertyKey = name_key(m, "raw")?
+    let literals: Value = require_object_coercible(m, m.get(template, raw_key)?)?
+    let count: i64 = length_of_array_like(m, literals)?
+    var units: Vec<u16> = vec_new<u16>()
+    for k in 0..count
+        let literal: Value = element_get(m, literals, k)?
+        let text: JSString = to_js_string(m, literal)?
+        push_range(@&units, @text, 0, text.len())?
+        if k + 1 < count and k + 1 < args.len
+            let substitution: JSString = argument_string(m, args, k + 1)?
+            push_range(@&units, @substitution, 0, substitution.len())?
+        if units.len > MAX_STRING_LENGTH
+            return Err(invalid_length(m))
+    string_result(m, JSString.from_units(units))
+
+# ToObject's refusal (§7.1.18) for a value String.raw only reads from.
+fn require_object_coercible<M: Machine>(m: @&M, value: Value) -> Result<Value, Abrupt>
+    if is_nullish(value)
+        return Err(m.throw_error(ErrorClass.TypeError, NULLISH_TO_OBJECT))
+    Ok(value)
+
+fn is_cased(cp: u32) -> bool
+    match general_category(cp)
+        GeneralCategory.Lu | GeneralCategory.Ll | GeneralCategory.Lt => true
+        _ => to_lower(cp) != cp or to_upper(cp) != cp
+
+fn is_case_ignorable(cp: u32) -> bool
+    match general_category(cp)
+        GeneralCategory.Mn | GeneralCategory.Me | GeneralCategory.Cf => true
+        GeneralCategory.Lm | GeneralCategory.Sk => true
+        _ =>
+            for ignorable in WORD_BREAK_IGNORABLE
+                if ignorable == cp
+                    return true
+            false
+
+# The code point that ends just before `at`.
+fn code_point_before(text: @JSString, at: i64) -> CodePoint
+    if at >= 2
+        let pair: CodePoint = code_point_at(text, at - 2)
+        if pair.units == 2
+            return pair
+    code_point_at(text, at - 1)
+
+# Final_Sigma (Unicode §3.13): a cased letter comes before `at`, and none
+# after the sigma there, ignoring the case-ignorable code points between.
+fn is_final_sigma(text: @JSString, at: i64) -> bool
+    var before: i64 = at
+    var cased_before: bool = false
+    while before > 0
+        let cp: CodePoint = code_point_before(text, before)
+        if not is_case_ignorable(cp.point)
+            cased_before = is_cased(cp.point)
+            break
+        before -= cp.units
+    if not cased_before
+        return false
+    var after: i64 = at + 1
+    while after < text.len()
+        let cp: CodePoint = code_point_at(text, after)
+        if not is_case_ignorable(cp.point)
+            return not is_cased(cp.point)
+        after += cp.units
+    true
+
+# toUpperCase and toLowerCase (§22.1.3.28, §22.1.3.30), and their locale
+# forms, which map the same way.
+pub fn string_change_case<M: Machine>(m: @&M, this: Value, upper: bool) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, if upper then "toUpperCase" else "toLowerCase")?
+    var units: Vec<u16> = vec_new<u16>()
+    var at: i64 = 0
+    while at < text.len()
+        let cp: CodePoint = code_point_at(@text, at)
+        let lone_surrogate: bool = cp.point >= SURROGATE_MIN and cp.point <= SURROGATE_MAX
+        if lone_surrogate
+            push_unit(@&units, cp.point as u16)?
+        else if not upper and cp.point == CAPITAL_SIGMA and is_final_sigma(@text, at)
+            append_code_point(@&units, FINAL_SIGMA)
+        else
+            let mapped: Mapping = if upper then full_upper(cp.point) else full_lower(cp.point)
+            for k in 0..mapped.len()
+                append_code_point(@&units, mapped.get(k))
+        at += cp.units
+    string_result(m, JSString.from_units(units))
+
+fn trim_method_name(ends: TrimEnds) -> StrView
+    match ends
+        TrimEnds.Both => "trim"
+        TrimEnds.Start => "trimStart"
+        TrimEnds.End => "trimEnd"
+
+# trim, trimStart and trimEnd (§22.1.3.32-34): white space and line
+# terminators removed from the chosen ends.
+pub fn string_trim<M: Machine>(m: @&M, ends: TrimEnds, this: Value) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, trim_method_name(ends))?
+    var start: i64 = 0
+    var end: i64 = text.len()
+    if ends != TrimEnds.End
+        while start < end and is_str_white_space(text.code_unit_at(start).unwrap_or(0))
+            start += 1
+    if ends != TrimEnds.Start
+        while end > start and is_str_white_space(text.code_unit_at(end - 1).unwrap_or(0))
+            end -= 1
+    var units: Vec<u16> = vec_new<u16>()
+    push_range(@&units, @text, start, end)?
+    string_result(m, JSString.from_units(units))
+
+# padStart and padEnd (§22.1.3.16-17): the filler repeated, and cut, until
+# the string is maxLength long. The filler converts only when padding is
+# needed.
+pub fn string_pad<M: Machine>(m: @&M, side: PadSide, this: Value,
+                              args: [Value]) -> Result<Value, Abrupt>
+    let name: StrView = match side
+        PadSide.Start => "padStart"
+        PadSide.End => "padEnd"
+    let text: JSString = this_string(m, this, name)?
+    let max_length: f64 = to_integer_or_infinity(m, nth_argument(args, 0))?
+    let length: i64 = text.len()
+    if max_length <= length as f64
+        return string_result(m, text)
+    let filler: JSString = pad_filler(m, nth_argument(args, 1))?
+    if filler.is_empty()
+        return string_result(m, text)
+    if max_length > MAX_STRING_LENGTH as f64
+        return Err(invalid_length(m))
+    let fill_length: i64 = max_length as i64 - length
+    var units: Vec<u16> = vec_new<u16>()
+    if side == PadSide.End
+        push_range(@&units, @text, 0, length)?
+    for k in 0..fill_length
+        push_unit(@&units, filler.code_unit_at(k % filler.len()).unwrap_or(0))?
+    if side == PadSide.Start
+        push_range(@&units, @text, 0, length)?
+    string_result(m, JSString.from_units(units))
+
+# The fillString padStart and padEnd repeat: a space when undefined.
+fn pad_filler<M: Machine>(m: @&M, fill: Value) -> Result<JSString, Abrupt>
+    if fill.tag != ValueTag.Undefined
+        return to_js_string(m, fill)
+    var space: Vec<u16> = vec_new<u16>()
+    push_unit(@&space, SPACE)?
+    Ok(JSString.from_units(space))
+
+# String.prototype.repeat(count) (§22.1.3.19): a RangeError for a negative
+# or infinite count.
+pub fn string_repeat<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "repeat")?
+    let n: f64 = to_integer_or_infinity(m, nth_argument(args, 0))?
+    if n < 0.0 or n - n != 0.0
+        var message: String = string_new()
+        let count: String = number_to_string(n)
+        format_into(@&message, "Invalid count value: {count.as_view()}")
+        return Err(m.throw_error(ErrorClass.RangeError, message.as_view()))
+    let length: i64 = text.len()
+    if n == 0.0 or length == 0
+        return string_result(m, JSString.new())
+    if n > (MAX_STRING_LENGTH / length) as f64
+        return Err(invalid_length(m))
+    var units: Vec<u16> = vec_new<u16>()
+    for k in 0..(n as i64)
+        push_range(@&units, @text, 0, length)?
+    string_result(m, JSString.from_units(units))
+
+# `text` in normalization `form`: each stretch between lone surrogates
+# normalized as Unicode text, each lone surrogate kept.
+fn normalized(text: @JSString, form: NormalizationForm) -> Result<JSString, Abrupt>
+    var units: Vec<u16> = vec_new<u16>()
+    var run_start: i64 = 0
+    var at: i64 = 0
+    while at <= text.len()
+        var lone: bool = false
+        var step: i64 = 1
+        if at < text.len()
+            let cp: CodePoint = code_point_at(text, at)
+            lone = cp.point >= SURROGATE_MIN and cp.point <= SURROGATE_MAX
+            step = cp.units
+        if lone or at == text.len()
+            let run: String = text.substring(run_start, at).to_utf8()
+            let done: String = normalize(run.as_view(), form)
+            let done_units: JSString = JSString.from_utf8(done.as_view())
+            push_range(@&units, @done_units, 0, done_units.len())?
+            if lone
+                push_unit(@&units, text.code_unit_at(at).unwrap_or(0))?
+            run_start = at + 1
+        at += step
+    Ok(JSString.from_units(units))
+
+# The form `name` spells, or None for any other text.
+fn normalization_form(name: @JSString) -> Option<NormalizationForm>
+    let text: String = name.to_utf8()
+    match text.as_view()
+        "NFC" => Some(NormalizationForm.Nfc)
+        "NFD" => Some(NormalizationForm.Nfd)
+        "NFKC" => Some(NormalizationForm.Nfkc)
+        "NFKD" => Some(NormalizationForm.Nfkd)
+        _ => None
+
+# String.prototype.normalize(form) (§22.1.3.15): NFC unless `form` names
+# NFD, NFKC or NFKD; any other name is a RangeError.
+pub fn string_normalize<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "normalize")?
+    var form: NormalizationForm = NormalizationForm.Nfc
+    let given: Value = nth_argument(args, 0)
+    if given.tag != ValueTag.Undefined
+        let name: JSString = to_js_string(m, given)?
+        form = match normalization_form(@name)
+            Some(named) => named
+            None => return Err(m.throw_error(ErrorClass.RangeError, UNKNOWN_FORM))
+    let result: JSString = normalized(@text, form)?
+    string_result(m, result)
+
+# String.prototype.localeCompare(that) (§22.1.3.12): the canonical
+# decompositions compared code unit by code unit, so canonically equivalent
+# strings compare equal.
+pub fn string_locale_compare<M: Machine>(m: @&M, this: Value,
+                                         args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "localeCompare")?
+    let that: JSString = argument_string(m, args, 0)?
+    let left: JSString = normalized(@text, NormalizationForm.Nfd)?
+    let right: JSString = normalized(@that, NormalizationForm.Nfd)?
+    let order: Ordering = compare_units(@left, @right)
+    let n: f64 = match order
+        Ordering.Less => -1.0
+        Ordering.Equal => 0.0
+        Ordering.Greater => 1.0
+    Ok(Value.from_number(n))
+
+fn compare_units(a: @JSString, b: @JSString) -> Ordering
+    let shared: i64 = if a.len() < b.len() then a.len() else b.len()
+    for k in 0..shared
+        let x: u16 = a.code_unit_at(k).unwrap_or(0)
+        let y: u16 = b.code_unit_at(k).unwrap_or(0)
+        if x != y
+            return if x < y then Ordering.Less else Ordering.Greater
+    if a.len() < b.len()
+        return Ordering.Less
+    if a.len() > b.len() then Ordering.Greater else Ordering.Equal
