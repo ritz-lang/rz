@@ -29,8 +29,9 @@
 # A fixture that does not start says how: its exit status and log, or that
 # it was silent for the boot cap (FIXTURE_START_TIMEOUT overrides it).
 #
-# netd, which the kernel starts without svcd, must report link-up, never
-# be restarted, and never claim a control page.
+# netd, which the kernel starts without svcd, must configure its link (and
+# on e1000e report link-up), never be restarted, and never claim a control
+# page.
 #
 # Both NIC lines run: a modern virtio-net and an e1000e, each behind the
 # IOMMU, the machines netd's ring-2 exchanges run on (docs/RING2_NET.md).
@@ -154,10 +155,16 @@ run_nic() {
     [ "$drc" -eq 0 ] || ok=0
     grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && ok=0
     # The kernel starts netd without svcd, so with no control page: it must
-    # bring its link up and never be restarted. Taking an SHM seed for a
-    # control page it was not given revokes its link page, and its first
-    # link write faults.
-    grep -aq "\] link up" "$serial" || { echo "FAIL ($name): netd never reported link up"; ok=0; }
+    # bring its link up, configure through it, and never be restarted.
+    # Taking an SHM seed for a control page it was not given revokes its
+    # link page, and its first link write faults. virtio-net logs its link
+    # only when it changes, so a link already up at probe prints nothing;
+    # e1000e logs it at link-up, the moment the fault struck.
+    if [ "$name" = e1000e ] && ! grep -aq "\] link up" "$serial"; then
+        echo "FAIL ($name): netd never reported link up"
+        ok=0
+    fi
+    grep -aqF "[netd] configured" "$serial" || { echo "FAIL ($name): netd never configured its link"; ok=0; }
     if grep -aqF "[net] netd restart" "$serial"; then
         echo "FAIL ($name): netd died after link-up and the kernel restarted it"
         ok=0
