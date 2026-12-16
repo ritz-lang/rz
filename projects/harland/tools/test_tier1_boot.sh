@@ -1080,6 +1080,11 @@ tlb_owner_unmap() {
 # cpu K". Test (d): a spinner on cpu K kept it over 90% busy for a second
 # (/sys/cpu/K/busy_ns), and with a third CPU an AP with nothing on it stayed
 # under 10%: "[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%".
+# ClockGettime of CLOCK_MONOTONIC on cpu K forwards nothing, and one
+# CLOCK_REALTIME there forwards once: "[smp-user] clock OK: cpu K monotonic
+# forwarded 0, realtime forwarded 1". An AP's four cache-hit Lstats and four
+# Reads of an open file forward nothing: "[smp-user] fs OK: cpu K lstat
+# forwarded 0, read forwarded 0".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
 # pinned there must have taken no timer tick and no interrupt in 10 s, while
 # two sharing the last AP preempted each other: "[isolated-core] OK: cpu 1 max gap
@@ -1092,7 +1097,7 @@ smp_user_lines() {
 }
 
 smp_user() {
-    local last=$((SMP_NCPUS - 1)) line counters wake cputime iso
+    local last=$((SMP_NCPUS - 1)) line counters wake cputime clock fs iso
     if grep -aq '\[smp-user\] FAIL' "$WORK/$1.log"; then
         smp_user_lines "$1" | head -5
         echo "FAIL ($1): the smp-user boot test failed"
@@ -1131,6 +1136,18 @@ smp_user() {
         echo "FAIL ($1): no busy/idle verdict for cpu $last (got: ${cputime:-none})"
         return 1
     fi
+    clock="$(grep -aoE '\[smp-user\] clock OK: cpu [0-9]+ monotonic forwarded 0, realtime forwarded 1' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    if [ "$clock" != "[smp-user] clock OK: cpu $last monotonic forwarded 0, realtime forwarded 1" ]; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no clock verdict for cpu $last (got: ${clock:-none})"
+        return 1
+    fi
+    fs="$(grep -aoE '\[smp-user\] fs OK: cpu [0-9]+ lstat forwarded 0, read forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    if [ "$fs" != "[smp-user] fs OK: cpu $last lstat forwarded 0, read forwarded 0" ]; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no fs verdict for cpu $last (got: ${fs:-none})"
+        return 1
+    fi
     if [ -n "$ISOLATE_WORD" ]; then
         iso="$(grep -aoE '\[isolated-core\] OK: cpu [0-9]+ max gap [0-9]+ us, [0-9]+ long; shared cpu [0-9]+ max gap [0-9]+ us, [0-9]+ long; cpu [0-9]+ ticks 0' "$WORK/$1.log" | head -1)"
         if ! printf '%s\n' "$iso" | grep -qE "^\[isolated-core\] OK: cpu $ISOLATE_CPU .*; shared cpu $last .*; cpu $ISOLATE_CPU ticks 0\$"; then
@@ -1149,6 +1166,8 @@ smp_user() {
     echo "PASS ($1): $counters"
     echo "PASS ($1): $wake"
     echo "PASS ($1): $cputime"
+    echo "PASS ($1): $clock"
+    echo "PASS ($1): $fs"
     echo "PASS ($1): $iso"
     return 0
 }

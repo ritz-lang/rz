@@ -1,0 +1,90 @@
+# The publication gate (kernel/src/fs/publish.ritz, docs/SMP_USER.md §2
+# "Open files"). This drives that gate, not a copy of the namespace.
+#
+# A reader that has entered overlaps no mutate: publish_readers stays
+# non-zero until it leaves, which is the condition the BSP waits on.
+# A reader that observed an older generation, after the writer has
+# published again, does not walk. Dropping the second load of gen
+# (admit_without_recheck) lets that reader in, and the test fails the
+# shipped gate if it starts doing the same.
+
+import fs.publish {
+    Publish, publish_admit, publish_begin, publish_end, publish_enter,
+    publish_leave, publish_load_gen, publish_readers
+}
+
+fn fresh() -> Publish
+    Publish { gen: 0, readers: 0, depth: 0 }
+
+# The admission the gate would do with its second load of gen removed.
+# The reader walks whatever the writer has since published.
+fn admit_without_recheck(g: @&Publish) -> bool
+    atomic_fetch_add(@g.readers, 1)
+    true
+
+[[test]]
+fn test_publish_reader_holds_until_it_leaves() -> i32
+    var gate: Publish = fresh()
+    assert publish_enter(@&gate), "a stable tree admits a reader"
+    assert publish_enter(@&gate), "a second reader enters too"
+    publish_begin(@&gate)
+    assert (publish_load_gen(@gate) & 1) == 1, "the writer has closed the gate"
+    assert publish_readers(@gate) == 2, "both readers are still inside, so the writer waits"
+    publish_leave(@&gate)
+    assert publish_readers(@gate) == 1, "one reader remains"
+    publish_leave(@&gate)
+    assert publish_readers(@gate) == 0, "the writer may mutate now"
+    publish_end(@&gate)
+    assert (publish_load_gen(@gate) & 1) == 0, "the tree is published again"
+    assert publish_enter(@&gate), "a new reader enters the published tree"
+    publish_leave(@&gate)
+    0
+
+[[test]]
+fn test_publish_odd_generation_does_not_walk() -> i32
+    var gate: Publish = fresh()
+    publish_begin(@&gate)
+    assert not publish_enter(@&gate), "an odd generation does not walk"
+    assert publish_readers(@gate) == 0, "the refused reader did not enter"
+    publish_end(@&gate)
+    assert publish_enter(@&gate), "the reopened tree admits a reader"
+    publish_leave(@&gate)
+    0
+
+[[test]]
+fn test_publish_changed_generation_does_not_walk() -> i32
+    var gate: Publish = fresh()
+    let seen: u64 = publish_load_gen(@gate)
+    publish_begin(@&gate)
+    assert publish_readers(@gate) == 0, "no reader is inside, so the writer mutates"
+    publish_end(@&gate)
+    assert publish_load_gen(@gate) != seen, "the writer published a new generation"
+    assert not publish_admit(@&gate, seen), "that reader does not walk the new tree"
+    assert publish_readers(@gate) == 0, "the refused reader left"
+    0
+
+[[test]]
+fn test_publish_without_the_recheck_walks_over_the_writer() -> i32
+    var gate: Publish = fresh()
+    let seen: u64 = publish_load_gen(@gate)
+    publish_begin(@&gate)
+    publish_end(@&gate)
+    assert admit_without_recheck(@&gate), "without the recheck the reader walks"
+    assert publish_readers(@gate) == 1, "and it is inside the tree the writer already published"
+    assert not publish_admit(@&gate, seen), "the shipped recheck refuses that same reader"
+    publish_leave(@&gate)
+    assert publish_readers(@gate) == 0, "only the broken reader had entered"
+    0
+
+[[test]]
+fn test_publish_nested_begin_flips_once() -> i32
+    var gate: Publish = fresh()
+    publish_begin(@&gate)
+    let closed: u64 = publish_load_gen(@gate)
+    publish_begin(@&gate)
+    assert publish_load_gen(@gate) == closed, "a nested begin does not flip gen again"
+    publish_end(@&gate)
+    assert (publish_load_gen(@gate) & 1) == 1, "the outer section is still closed"
+    publish_end(@&gate)
+    assert (publish_load_gen(@gate) & 1) == 0, "the outer end publishes"
+    0

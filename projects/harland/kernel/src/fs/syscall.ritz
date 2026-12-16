@@ -113,7 +113,9 @@ fn fs_set_current(slot: i32)
     fs_current_by_cpu[cpu_index()] = slot + 1
 var fs_syscall_initialized: bool = false
 
-const WRITE_BUFFER_INITIAL: u64 = 4096
+# Bytes in a write fd's first buffer. A write that fits a buffer the fd
+# already has does not allocate (docs/SMP_USER.md §2).
+pub const WRITE_BUFFER_INITIAL: u64 = 4096
 
 # Initialize filesystem syscalls
 pub fn fs_syscall_init()
@@ -845,11 +847,17 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
 # buffered per fd and written back to the namespace on close (see "What close
 # commits" below for when).
 
+# True when `run` fits the buffer `f` already has: no kalloc, no publish.
+# The syscall entry and reserve_run share this, so an AP is not sent a
+# write that allocates (docs/SMP_USER.md §2).
+fn write_stays_in_buffer(f: *FsFile, run: WriteRun) -> bool
+    f.wbuf_cap >= run.size and f.wbuf_pos == run.start and run.at <= f.wbuf_size
+
 # Preserve earlier writes when a seek changes the next write's offset.
 # Rebuild the run on growth or a backward extension. Contiguous appends
 # within the current allocation need only copy the incoming bytes.
 fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
-    if f.wbuf_cap >= run.size and f.wbuf_pos == run.start and run.at <= f.wbuf_size
+    if write_stays_in_buffer(f, run)
         return Ok(())
     var cap: u64 = if f.wbuf_cap == 0 then WRITE_BUFFER_INITIAL else f.wbuf_cap
     if cap < run.size
@@ -1539,6 +1547,67 @@ pub fn fs_sync() -> i32
 pub fn is_fs_fd(fd: i32) -> bool
     fs_file(fs_current_proc(), fd) != 0 as *FsFile
 
+# How many bytes one FsProc occupies. A host test has no kernel heap
+# (kheap_init maps pages through the VMM), so it brings its own storage
+# of at least this many bytes to fs_use_buffered_file.
+pub fn fs_proc_bytes() -> u64
+    sizeof(FsProc) as u64
+
+# Make `storage` this CPU's current process and give it one writable file
+# fd whose buffer is `buf`, `cap` bytes, still empty. The caller owns both
+# and keeps them while the fd is current. FsProc is private and a host
+# test has no kernel heap, so `storage` is the raw aligned bytes of one
+# process: checked, then cast. Returns the fd. Err(Inval) when an argument
+# cannot name that file, Err(NoMem) when `storage` is too small.
+pub fn fs_use_buffered_file(
+    storage: *u8, storage_bytes: u64, buf: *u8, cap: u64
+) -> Result<i32, Errno>
+    if storage == null or buf == null or cap == 0 or (storage as u64 & 7) != 0
+        return Err(Errno.Inval)
+    let need: u64 = fs_proc_bytes()
+    if storage_bytes < need
+        return Err(Errno.NoMem)
+    let region: [u8] = span_from_ptr<u8>(storage, need as i64)
+    region.zero()
+    let p: *FsProc = storage as *FsProc
+    let fd: i32 = fd_alloc(@(*p).table)
+    if fd < 0
+        unreachable("a zeroed fd table has a free fd")
+    let f: *FsFile = @(*p).files[fd]
+    f.flags = O_RDWR
+    f.wbuf = buf
+    f.wbuf_cap = cap
+    p.pid = 1
+    p.parent = -1
+    fs_procs[0] = p
+    fs_set_current(0)
+    Ok(fd)
+
+# The write buffer `fd` already has, in bytes. 0 when `fd` is not an open
+# file of this CPU's current process.
+pub fn fs_wbuf_cap(fd: i32) -> u64
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile
+        return 0
+    f.wbuf_cap
+
+# True when a write of `count` bytes to `fd` touches only this process's
+# FsFile: it is a file fd, and either it changes nothing (a rejected or
+# empty write) or the bytes fit the buffer the fd already has. A write
+# that must allocate, or that is not a file, stays on the BSP.
+pub fn fs_write_is_local(fd: i32, count: u64) -> bool
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile
+        return false
+    let flags: i32 = f.flags
+    if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
+        return true
+    if count == 0
+        return true
+    match write_run(f.size, f.wbuf_pos, f.wbuf_size, f.position, count, (flags & O_APPEND) != 0)
+        None => true
+        Some(run) => write_stays_in_buffer(f, run)
+
 # ============================================================================
 # Pipe fds
 # ============================================================================
@@ -1755,6 +1824,9 @@ pub fn spawn_caps_empty() -> SpawnCaps
 # SpawnIo.flags: the child gets exactly its seed capabilities, none of the
 # ambient ones (no CHANNEL, NAMESPACE, RESOLVER or job handle).
 pub const SPAWN_EXACT_CAPS: u32 = 1
+# SpawnIo.flags: the child is batch work (a compile, assemble or link step),
+# homed on an AP whenever one can take it (proc/place.ritz place_home).
+pub const SPAWN_BATCH: u32 = 2
 
 # The spawn_io/spawn_traced record: the child's stdio, its seed
 # capabilities, the job it starts in (a packed JOB handle with SPAWN, or 0

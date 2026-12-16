@@ -1,0 +1,184 @@
+# A write's locality uses the count in rdx, not the buffer pointer in rsi
+# (syscall/callsite.ritz, docs/SMP_USER.md §2). syscall_handler asks
+# callsite_is_forwarded with the registers in ABI order. A 16-byte write
+# into the buffer the fd already has forwards 0. A write larger than that
+# buffer forwards. The user stack address is the buffer, and it must not
+# be read as the length.
+
+import ritzlib.harland.abi { Syscall }
+import proc.forwards { forwards_of_cpu, syscall_counts }
+import syscall.callsite { callsite_is_forwarded }
+import fs.syscall { WRITE_BUFFER_INITIAL, fs_proc_bytes, fs_use_buffered_file, fs_wbuf_cap }
+import syscall.errno { Errno }
+import vm.backend { Backend }
+
+# The caller is an AP. cpu_index is the hook fs/syscall.ritz and
+# proc/table.ritz declare; the kernel's is arch/x86_64/percpu.ritz.
+# 3 is the last CPU of a 4-CPU boot, and it is not the BSP.
+pub fn cpu_index() -> i32
+    3
+
+# proc/table.ritz's kicks. Nothing here migrates a process.
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+# cap/table.ritz's last-IRQ drop. No device is bound.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+# sync/mbox.ritz's serves and the APIC, reached through the cap table.
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# fs/kfs.ritz parks a forward on the BSP. This test never parks.
+pub fn waitq_can_park() -> bool
+    false
+
+pub fn waitq_park() -> i32
+    0
+
+pub fn waitq_wake_irq()
+    return
+
+# fs/sysservice.ritz yields while a service answers. Nothing here serves.
+pub fn sched_yield()
+    return
+
+# drivers declare the local APIC and the IRQ route (arch/x86_64/apic.ritz)
+# rather than import it. No device interrupt is routed here.
+pub fn lapic_id() -> u32
+    0
+
+pub fn lapic_watchdog_arm(ticks: u32)
+    return
+
+pub fn lapic_watchdog_expired() -> bool
+    false
+
+pub fn lapic_watchdog_stop()
+    return
+
+pub fn irq_route_dest(want: u32) -> u32
+    want
+
+pub fn irq_route_print_reason(apic_id: u32)
+    return
+
+# fs/sysdata.ritz's scalars. The write decision does not read /sys.
+pub fn net_ring1_pci_sid() -> u32
+    0
+
+pub fn net_ring1_vector_num() -> u8
+    0
+
+pub fn net_ring1_kind() -> u16
+    0
+
+pub fn ioapic_pin_count() -> u32
+    0
+
+pub fn irq_vector_count(vector: u64) -> u64
+    0
+
+pub fn vm_backend() -> Backend
+    Backend.Absent
+
+# A user stack address: write(2)'s buffer, never its count.
+const USER_STACK: u64 = 0x7FFFFFFFE000
+
+# Sixteen bytes into a buffer that already holds WRITE_BUFFER_INITIAL.
+const FITTING: u64 = 16
+
+# An address that is numerically inside that buffer. Reading it as the
+# count would keep a too-large write on the caller.
+const LOW_BUFFER: u64 = 16
+
+# One FsProc, 8-byte aligned, plus the fd's existing buffer.
+struct ProcStorage
+    align: u64
+    bytes: [262144]u8
+
+var g_proc: ProcStorage
+var g_buf: [4096]u8
+
+# Syscall `nr`'s forwarded count. Fails the calling test when `nr` has none.
+[[test_helper]]
+fn forwarded_of(nr: u64) -> u64
+    match syscall_counts(nr)
+        Some(c) => c.forwarded
+        None =>
+            assert false, "Write is a table syscall"
+            0
+
+# A writable fd whose buffer is the kernel's first write buffer, on this AP.
+[[test_helper]]
+fn open_buffered() -> i32
+    assert fs_proc_bytes() <= 262144, "the staged storage holds one FsProc"
+    assert WRITE_BUFFER_INITIAL == 4096, "the staged buffer is the first write buffer"
+    match fs_use_buffered_file(@g_proc.bytes[0], 262144, @g_buf[0], WRITE_BUFFER_INITIAL)
+        Ok(fd) =>
+            assert fd >= 3, "a writable file fd"
+            assert fs_wbuf_cap(fd) == WRITE_BUFFER_INITIAL, "the fd already has that buffer"
+            fd
+        Err(_) =>
+            assert false, "the staged storage is one process"
+            -1
+
+# The error `fs_use_buffered_file` returns for these bytes. Fails the caller
+# when the call instead opens a file.
+[[test_helper]]
+fn use_err(storage: *u8, storage_bytes: u64, buf: *u8, cap: u64) -> Errno
+    match fs_use_buffered_file(storage, storage_bytes, buf, cap)
+        Ok(_) =>
+            assert false, "the storage is not a process"
+            Errno.Inval
+        Err(e) => e
+
+[[test]]
+fn test_buffered_file_refuses_storage_that_is_not_a_process() -> i32
+    let none: *u8 = 0 as *u8
+    let cap: u64 = WRITE_BUFFER_INITIAL
+    assert fs_wbuf_cap(3) == 0, "no current process has no buffer"
+    assert use_err(none, 0, @g_buf[0], cap) == Errno.Inval, "no storage"
+    assert use_err(@g_proc.bytes[1], 262144, @g_buf[0], cap) == Errno.Inval, "odd address"
+    assert use_err(@g_proc.bytes[0], 262144, none, cap) == Errno.Inval, "no buffer"
+    assert use_err(@g_proc.bytes[0], 262144, @g_buf[0], 0) == Errno.Inval, "no cap"
+    assert use_err(@g_proc.bytes[0], 8, @g_buf[0], cap) == Errno.NoMem, "too small for an FsProc"
+    0
+
+[[test]]
+fn test_a_fitting_write_on_an_ap_forwards_0() -> i32
+    let fd: i32 = open_buffered()
+    let nr: u64 = Syscall.Write as u64
+    let before: u64 = forwarded_of(nr)
+    let cpu_before: u64 = forwards_of_cpu(cpu_index())
+    let went: bool = callsite_is_forwarded(cpu_index(), nr, fd as u64, USER_STACK, FITTING)
+    assert not went, "16 bytes at the user stack stay on the caller"
+    assert forwarded_of(nr) == before, "forwards 0"
+    assert forwards_of_cpu(cpu_index()) == cpu_before, "the AP forwarded none"
+    0
+
+[[test]]
+fn test_a_write_larger_than_wbuf_cap_on_an_ap_forwards() -> i32
+    let fd: i32 = open_buffered()
+    let nr: u64 = Syscall.Write as u64
+    let cap: u64 = fs_wbuf_cap(fd)
+    let before: u64 = forwarded_of(nr)
+    let cpu_before: u64 = forwards_of_cpu(cpu_index())
+    let went: bool = callsite_is_forwarded(cpu_index(), nr, fd as u64, LOW_BUFFER, cap + 1)
+    assert went, "a write past the buffer goes to the BSP"
+    assert forwarded_of(nr) - before == 1, "one forward"
+    assert forwards_of_cpu(cpu_index()) - cpu_before == 1, "the AP counts it"
+    0

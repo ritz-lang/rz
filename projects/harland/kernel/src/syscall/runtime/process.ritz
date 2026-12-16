@@ -33,7 +33,8 @@ import fs.links { Follow }
 import ritzlib.strview { strview_from_ptr }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
-    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, spawn_stdio_inherit,
+    SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX, SPAWN_EXACT_CAPS, SPAWN_BATCH,
+    spawn_stdio_inherit,
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_start, fs_process_select, fs_process_give_stdio,
 }
@@ -66,7 +67,7 @@ import proc.table {
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_takes_process, job_process_exited, job_kills_process,
 }
-import proc.place { CpuLoad, place_pick, place_pick_ap, place_is_reserved }
+import proc.place { CpuLoad, Placement, place_home, place_is_reserved }
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import ritzlib.result { Result }
@@ -76,10 +77,11 @@ import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_tracing }
 import cap.table {
     CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_table_lookup,
     cap_inherit_ambient, cap_seed, cap_may_seed, cap_retire_held_shm,
+    cap_table_get, cap_table_insert,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_NAMESPACE, CAP_RIGHT_EXECUTE,
-    CAP_RIGHT_READ, CAP_RIGHT_CREATE, cap_handle_unpack,
+    CAP_RIGHT_READ, CAP_RIGHT_CREATE, cap_handle_unpack, cap_handle_is_valid,
 }
 import syscall.runtime.driver { drv_dma_process_end, driver_quiesce }
 import cap.namespace { cap_ns_allows }
@@ -447,13 +449,14 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, kind: ChildCaps
         proc_start(slot)
     return child_pid as i64
 
-# The home of a child the running process spawns (SMP_USER.md §5): the
-# started CPU with the fewest runnable processes homed there
-# (proc/place.ritz), or an AP's on a `place-ap` boot. A caller that sleeps until the child exits
+# The home of a `kind` child the running process spawns (SMP_USER.md §5):
+# the started CPU with the fewest runnable processes homed there
+# (proc/place.ritz place_home), or an AP's for batch work and on a
+# `place-ap` boot. A caller that sleeps until the child exits
 # (`caller_waits`) leaves its CPU to it, so it is not counted. The counts
 # are a snapshot: other CPUs block and wake their processes meanwhile, and
 # a stale count only places one process less evenly.
-fn spawn_home(caller_waits: bool) -> i32
+fn spawn_home(caller_waits: bool, kind: Placement) -> i32
     var cpus: [64]CpuLoad
     var n: i32 = num_cpus as i32
     if n > MAX_CPUS
@@ -471,8 +474,8 @@ fn spawn_home(caller_waits: bool) -> i32
     let all: Span<CpuLoad> = @cpus
     let loads: Span<CpuLoad> = all.slice(0, n as i64)
     if cmdline_has_kernel_word(boot_cmdline(), PLACE_AP_WORD)
-        return place_pick_ap(loads)
-    place_pick(loads)
+        return place_home(loads, Placement.Batch)
+    place_home(loads, kind)
 
 # Start the program at `path`, an ELF the kernel chose (RING1_DRIVER.md
 # section 9 step 2: /bin/netd), as a child of the running
@@ -538,16 +541,31 @@ pub const SPAWN_IMAGE_MAX_PAGES: u64 = 4
 # The child is runnable when this returns: its pid, or a negative errno with
 # nothing changed.
 pub fn process_spawn_image(image: Span<u8>, arg0: u64, arg1: u64) -> i64
-    spawn_image(image, arg0, arg1, PROC_BSP_CPU)
+    spawn_image(image, arg0, arg1, PROC_BSP_CPU, false)
 
 # process_spawn_image, homed on CPU `cpu`, as process_spawn_program_on
 # places one (the smp-user boot test): the child's pid, or the
 # errno with nothing changed.
 pub fn process_spawn_image_on(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> Result<u64, Errno>
-    errno_result(spawn_image(image, arg0, arg1, cpu))
+    errno_result(spawn_image(image, arg0, arg1, cpu, false))
 
-# Both spawns of an image: the pid, or a negative errno.
-fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> i64
+# process_spawn_image_on, and one NAMESPACE read of the whole tree. An
+# image otherwise holds nothing. The grant is written while the child is
+# still on the BSP (proc_new_child), before proc_set_home, so the insert
+# is local to this CPU. The smp-user file test is the caller.
+pub fn process_spawn_image_ns(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> Result<u64, Errno>
+    errno_result(spawn_image(image, arg0, arg1, cpu, true))
+
+# One NAMESPACE read of the whole tree in `pid`'s table. False when the
+# table is missing or full: the caller undoes the spawn.
+fn grant_namespace_read(pid: u64) -> bool
+    let table: *CapTable = cap_table_get(pid as u32)
+    let granted: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, 0)
+    cap_handle_is_valid(granted)
+
+# Both spawns of an image: the pid, or a negative errno. `ns_read` grants
+# the namespace read above; every other image spawn passes false.
+fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_read: bool) -> i64
     if image.is_empty() or image.len() as u64 > SPAWN_IMAGE_MAX_PAGES * PAGE_SIZE
         return Errno.Inval as i64
     let parent: *Proc = proc_current()
@@ -573,6 +591,9 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> i64
     let user_rsp: u64 = alloc_user_stack()
     vmm_switch_pml4(parent_pml4)
     if user_rsp == 0
+        spawn_undo(slot, parent_pid)
+        return Errno.NoMem as i64
+    if ns_read and not grant_namespace_read(child_pid)
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
 
@@ -625,7 +646,7 @@ fn spawn_and_block(path: StrView, argc: i32, argv_bytes: i64) -> i64
         Err(e) => return e as i64
     env_reset()
     let pid: i64 = spawn_process(
-        path, argc, argv_bytes, ChildCaps.Inherit, spawn_home(true), true,
+        path, argc, argv_bytes, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true,
         Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))
     if pid <= 0
         return pid
@@ -977,17 +998,18 @@ pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     return spawn_bg_from_user(
-        rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), ChildCaps.Inherit, job,
-        true, 0 as **u8, 0)
+        rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), ChildCaps.Inherit,
+        Placement.Interactive, job, true, 0 as **u8, 0)
 
 # spawn_bg's, spawn_io's and spawn_traced's body: path `rdi`, argv `rsi`,
 # argc `rdx` from the caller, the child's fds 0-2 under `stdio` and its
 # seed capabilities under `caps` (already copied in) and, for Inherit
-# `kind`, the ambient ones, in job `job` (job_for_spawn's). `envp`/`envc`
+# `kind`, the ambient ones, homed as `placement` says, in job `job`
+# (job_for_spawn's). `envp`/`envc`
 # are the extra NAME=VALUE entries, copied once here; envc 0 leaves
 # ENVIRON only. A child not `start`ed is held, PROC_NEW, for
 # process_start_on.
-fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps, job: u64, start: bool, envp: **u8, envc: i32) -> i64
+fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps, placement: Placement, job: u64, start: bool, envp: **u8, envc: i32) -> i64
     let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
     if path_result < 0
         return Errno.Fault as i64
@@ -1008,21 +1030,29 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, c
             return env_bytes
     return spawn_process(
         strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, kind,
-        spawn_home(false), start, stdio, caps, Some(job))
+        spawn_home(false, placement), start, stdio, caps, Some(job))
 
 # The capabilities a spawn_io record's `flags` give the child: Exact for
 # SPAWN_EXACT_CAPS, else Inherit. None for a flag the kernel does not know.
 fn spawn_io_caps(flags: u32) -> Option<ChildCaps>
-    if (flags & ~SPAWN_EXACT_CAPS) != 0
+    if (flags & ~(SPAWN_EXACT_CAPS | SPAWN_BATCH)) != 0
         return None
     if (flags & SPAWN_EXACT_CAPS) != 0
         return Some(ChildCaps.Exact)
     Some(ChildCaps.Inherit)
 
+# Where a spawn_io record's `flags` home the child: off the BSP for
+# SPAWN_BATCH.
+fn spawn_io_placement(flags: u32) -> Placement
+    if (flags & SPAWN_BATCH) != 0
+        return Placement.Batch
+    Placement.Interactive
+
 # spawn_io(path, argv, argc, *SpawnIo): spawn_bg, with the child's fds 0-2
 # from the caller's fds the record's stdio names ({ 0, 1, 2 }: the caller's
 # own), the capabilities it seeds into the child's table (and with
-# SPAWN_EXACT_CAPS only those: Errno.Inval for any other flag), and the job
+# SPAWN_EXACT_CAPS only those), its home (with SPAWN_BATCH an AP's; any
+# other flag is Errno.Inval), and the job
 # it starts in (job_for_spawn: Errno.Perm without SPAWN on it). A pipe end or
 # a console fd; anything else (a file, an unopened fd) is Errno.BadF with
 # nothing started.
@@ -1039,7 +1069,8 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     return spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, job, true, rec.envp as **u8, rec.envc)
+        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, spawn_io_placement(rec.flags), job, true,
+        rec.envp as **u8, rec.envc)
 
 # spawn_traced(path, argv, argc, *SpawnIo): spawn_io, with the child held
 # while the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in
@@ -1061,7 +1092,8 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Ok(j) => j
         Err(e) => return e as i64
     let spawned: i64 = spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, job, false, rec.envp as **u8, rec.envc)
+        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, Placement.Interactive, job, false,
+        rec.envp as **u8, rec.envc)
     if spawned < 0
         return spawned
     let pid: u64 = spawned as u64

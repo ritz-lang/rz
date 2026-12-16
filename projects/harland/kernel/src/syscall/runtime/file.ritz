@@ -12,7 +12,7 @@ import serial { StrView }
 import drivers.display.fbcon { fbcon_write }
 import tty.console { tty_console_read, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_attach, tty_console_overruns }
 import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
-import fs.kfs { kfs_ns_for, kfs_errno, kfs_group_tick }
+import fs.kfs { kfs_ns_for, kfs_errno, kfs_group_tick, kfs_publish_enter, kfs_publish_leave }
 import fs.vfs { O_CREAT }
 import fs.route { route_is_sys }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
@@ -40,6 +40,9 @@ import goliath.path { GOLIATH_PATH_MAX }
 import syscall.runtime.upath { user_path, user_path_following, user_cstr }
 import fs.links { Follow }
 import syscall.runtime.process { current_pid }
+import syscall.numbers { Syscall }
+import proc.forwards { forwards_caller, forwards_note_late }
+import proc.sched { sched_forward, sched_return_home }
 import proc.table { IoDir, PROC_BSP_CPU, proc_count_io, proc_current_slot, proc_cwd }
 import arch.x86_64.percpu { cpu_index }
 import cap.table { cap_process_has, cap_process_has_any }
@@ -103,42 +106,75 @@ pub fn sys_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # Otherwise, return success (stdin/stdout/stderr don't close)
     return 0
 
+# A path call's answer. `forward` is an AP that must move to the BSP:
+# the publication gate was closed, or the path is /sys.
+struct PathAttempt
+    forward: bool
+    value: i64
+
 # stat(path, path_len, *Stat): fs/stat.ritz. Looking a path up needs READ in
 # the namespace, as open does.
 pub fn sys_stat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    stat_path(rdi, rsi, rdx, Follow.Last)
+    stat_path(rdi, rsi, rdx, Follow.Last, Syscall.Stat as u64)
 
 # lstat(path, path_len, *Stat): stat of a symbolic link at the last name
 # itself, not of what it leads to.
 pub fn sys_lstat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    stat_path(rdi, rsi, rdx, Follow.Parents)
+    stat_path(rdi, rsi, rdx, Follow.Parents, Syscall.Lstat as u64)
 
-# stat and lstat: the path's record into the caller's `out`.
-fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow) -> i64
+# Move this AP stat to the BSP and walk there. Entry already counted it
+# as local; this notes the forward. The walk is after the move: a closed
+# gate never touches the tree on the AP, and /sys is answered on the BSP.
+fn stat_forward(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
+    forwards_note_late(nr, cpu_index(), forwards_caller())
+    sched_forward()
+    let value: i64 = stat_body(rdi, rsi, rdx, follow, true).value
+    sched_return_home()
+    value
+
+# stat and lstat: the path's record into the caller's `out`. On an AP the
+# walk holds the publication gate. /sys, and a gate that does not admit
+# the walk, run on the BSP.
+fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] stat denied (no namespace capability)\n")
         return Errno.Perm as i64
-    # The path, resolved against this process's cwd, and the record.
+    if cpu_index() == PROC_BSP_CPU
+        return stat_body(rdi, rsi, rdx, follow, true).value
+    if not kfs_publish_enter()
+        return stat_forward(rdi, rsi, rdx, follow, nr)
+    let attempt: PathAttempt = stat_body(rdi, rsi, rdx, follow, false)
+    kfs_publish_leave()
+    if attempt.forward
+        return stat_forward(rdi, rsi, rdx, follow, nr)
+    attempt.value
+
+# The stat itself. `sys_here` handles /sys in this call; otherwise a /sys
+# path asks the caller to forward. The walk is the caller's to bracket
+# with the publication gate.
+fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> PathAttempt
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, follow, @path_buf)
         Ok(p) => p
-        Err(e) => return e as i64
+        Err(e) => return PathAttempt { forward: false, value: e as i64 }
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
-        return Errno.Perm as i64
+        return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if uptr_check_write(rdx as *u8, sizeof(Stat) as u64) != 0
-        return Errno.Fault as i64
+        return PathAttempt { forward: false, value: Errno.Fault as i64 }
     # /sys is the kernel's view; its files and dirs have no namespace.
     if route_is_sys(path)
+        if not sys_here
+            return PathAttempt { forward: true, value: 0 }
         match sys_stat_of(current_pid() as u64, path)
-            Ok(st) => return stat_to_user(st, rdx as *Stat)
-            Err(e) => return e as i64
+            Ok(st) => return PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
+            Err(e) => return PathAttempt { forward: false, value: e as i64 }
     # /var and below are the persistent subtree's, as for open (fs/kfs.ritz)
     let ns: *Namespace = kfs_ns_for(path)
     if ns == 0 as *Namespace
-        return Errno.NoDev as i64
+        return PathAttempt { forward: false, value: Errno.NoDev as i64 }
     match stat_at(ns, path)
-        Ok(st) => return stat_to_user(st, rdx as *Stat)
-        Err(e) => return kfs_errno(e) as i64
+        Ok(st) => PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
+        Err(e) => PathAttempt { forward: false, value: kfs_errno(e) as i64 }
 
 # fstat(fd, *Stat): a file fd's status needs a namespace right, as lseek
 # does; the console fds' stays ungated, as their read and write do.
@@ -320,22 +356,49 @@ pub fn sys_readlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] readlink denied (no namespace capability)\n")
         return Errno.Perm as i64
+    if cpu_index() == PROC_BSP_CPU
+        return readlink_body(rdi, rsi, rdx, r10, true).value
+    if not kfs_publish_enter()
+        return readlink_forward(rdi, rsi, rdx, r10)
+    let attempt: PathAttempt = readlink_body(rdi, rsi, rdx, r10, false)
+    kfs_publish_leave()
+    if attempt.forward
+        return readlink_forward(rdi, rsi, rdx, r10)
+    attempt.value
+
+# Move this AP readlink to the BSP and copy there. Same note as stat_forward:
+# the target is read only after the process is on the BSP.
+fn readlink_forward(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    forwards_note_late(Syscall.Readlink as u64, cpu_index(), forwards_caller())
+    sched_forward()
+    let value: i64 = readlink_body(rdi, rsi, rdx, r10, true).value
+    sched_return_home()
+    value
+
+# readlink's copy. The target is a view of the link's blob, so it is copied
+# to the caller before the publication gate is dropped. `sys_here` answers
+# /sys here; otherwise a /sys path asks the caller to forward.
+fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> PathAttempt
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(rdi, rsi, Follow.Parents, @path_buf)
         Ok(p) => p
-        Err(e) => return e as i64
+        Err(e) => return PathAttempt { forward: false, value: e as i64 }
+    if route_is_sys(path)
+        if not sys_here
+            return PathAttempt { forward: true, value: 0 }
+        return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
-        return Errno.Perm as i64
+        return PathAttempt { forward: false, value: Errno.Perm as i64 }
     if uptr_check_write(rdx as *u8, r10) != 0
-        return Errno.Fault as i64
+        return PathAttempt { forward: false, value: Errno.Fault as i64 }
     let target: StrView = match kfs_readlink(path)
         Ok(t) => t
-        Err(e) => return e as i64
+        Err(e) => return PathAttempt { forward: false, value: e as i64 }
     let n: i64 = if (target.len as u64) < r10 then target.len else r10 as i64
     let out: Span<u8> = span_from_ptr<u8>(rdx as *u8, n)
     for i in 0..n
         out[i] = target.get(i)
-    n
+    PathAttempt { forward: false, value: n }
 
 # ftruncate(fd, length): Linux's number and ABI. The resize writes
 # the namespace, so it needs CAP_RIGHT_WRITE.

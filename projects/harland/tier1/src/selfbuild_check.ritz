@@ -9,6 +9,10 @@
 #   build             /bin/rz build PACKAGE --bin BIN, with the image's own
 #                     ritz1 -> rllvm -> rld; its progress goes to
 #                     the console
+#   placement         while rz runs, the build steps (ritz1, rllvm, rld) in
+#                     /sys/proc, and how many are homed on the BSP: rz
+#                     starts them as batch work (SPAWN_BATCH), so none may
+#                     be, and at least one must be seen
 #   elf               the linked PACKAGE/build/debug/BIN's size and sha256
 #   SELFBUILD_SHA256  that sha256 again, alone on its line, for the host to
 #                     compare
@@ -19,12 +23,16 @@
 # "[selfbuild] FAIL <why>" and exit 1 otherwise.
 
 import ritzlib.command { Child, Command, command }
-import ritzlib.fs { path_join, read_file, sync, write_file_bytes }
+import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, sync, write_file_bytes }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_nanos }
 
 # The persistent disk, where the host reads the ELF after power-off.
@@ -35,6 +43,8 @@ const STATUS_OK: i32 = 0
 const STATUS_FAIL: i32 = 1
 # argv: the program, PACKAGE, BIN.
 const ARG_COUNT: i64 = 3
+# How often the build steps' CPUs are sampled while rz runs.
+const SAMPLE_MS: i64 = 100
 
 # What to build: the package's directory and the [[bin]] in it.
 struct Target
@@ -56,6 +66,8 @@ enum Failure
     Spawn(i32)          # the errno /bin/rz did not start with
     Wait(i32)           # the errno waiting for it failed with
     Build(i32)          # rz build's non-zero exit code
+    OnBsp(i64)          # how many sampled build steps are homed on the BSP
+    NoSteps             # no build step was seen running
     NoElf(i32)          # the errno reading the linked ELF failed with
     Save(i32)           # the errno writing /var/BIN failed with
     Sync(i32)           # the errno saving /var to the disk failed with
@@ -67,6 +79,8 @@ impl Failure
             Spawn(errno) => print("[selfbuild] FAIL /bin/rz did not start: errno {errno}\n")
             Wait(errno) => print("[selfbuild] FAIL waiting for rz: errno {errno}\n")
             Build(code) => print("[selfbuild] FAIL rz build exited {code}\n")
+            OnBsp(n) => print("[selfbuild] FAIL {n} build steps homed on the BSP\n")
+            NoSteps => print("[selfbuild] FAIL no build step was seen running\n")
             NoElf(errno) =>
                 print("[selfbuild] FAIL cannot read {target.elf().as_view()}: errno {errno}\n")
             Save(errno) =>
@@ -76,19 +90,94 @@ impl Failure
 fn elapsed_ms(since: i64) -> i64
     (now_nanos() - since) / NS_PER_MS
 
-# Run `rz build PACKAGE --bin BIN` with this process's console.
+# The build steps rz starts as batch work.
+fn is_build_step(name: StrView) -> bool
+    name.eq("ritz1") or name.eq("rllvm") or name.eq("rld")
+
+# The number in /sys file `path`, or None if it is missing or not one.
+fn read_number(path: StrView) -> Option<i64>
+    match read_file(path)
+        Ok(s) => s.as_view().trim().parse_i64()
+        Err(_) => None
+
+# The BSP's CPU index, as /sys/proc/<pid>/home reports it.
+const BSP_CPU: i64 = 0
+
+# The build steps seen in /sys/proc while rz runs.
+struct Placements
+    pids: Vec<i64>      # each build step counted, once
+    on_bsp: i64         # how many of them are homed on the BSP
+
+impl Placements
+    # Count each build step in /sys/proc that has started running and was
+    # not counted yet. Its home is set before it first runs.
+    fn sample(self: @&Placements)
+        var it: DirIter = match dir_open("/sys/proc")
+            Ok(d) => d
+            Err(_) => return
+        loop
+            let e: DirEntry = match it.next_entry()
+                Some(entry) => entry
+                None => break
+            if e.kind != DT_DIR
+                continue
+            let pid: i64 = match e.name.parse_i64()
+                Some(n) => n
+                None => continue
+            if self.counted(pid)
+                continue
+            let row: String = path_join("/sys/proc", e.name)
+            let name: String = match read_file(path_join(row.as_view(), "name").as_view())
+                Ok(text) => text
+                Err(_) => continue
+            if not is_build_step(name.as_view().trim())
+                continue
+            if read_number(path_join(row.as_view(), "cpu_ns").as_view()).unwrap_or(0) == 0
+                continue
+            let home: i64 = match read_number(path_join(row.as_view(), "home").as_view())
+                Some(n) => n
+                None => continue
+            self.pids.push(pid)
+            if home == BSP_CPU
+                self.on_bsp += 1
+
+    fn counted(self: @Placements, pid: i64) -> bool
+        for i in 0..self.pids.len()
+            if self.pids.get(i) == pid
+                return true
+        false
+
+    # Ok once a build step was seen and none ran on the BSP.
+    fn verdict(self: @Placements) -> Result<(), Failure>
+        let sampled: i64 = self.pids.len()
+        print("[selfbuild] placement {sampled} build steps sampled, {self.on_bsp} homed on the BSP\n")
+        if sampled == 0
+            return Err(Failure.NoSteps)
+        if self.on_bsp != 0
+            return Err(Failure.OnBsp(self.on_bsp))
+        Ok(())
+
+# Run `rz build PACKAGE --bin BIN` with this process's console, sampling
+# where its build steps run until it exits.
 fn build(target: @Target) -> Result<(), Failure>
+    var seen: Placements = Placements { pids: vec_new<i64>(), on_bsp: 0 }
     let args: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
     let cmd: Command = command("/bin/rz", @args)
     var child: Child = match cmd.spawn()
         Ok(c) => c
         Err(e) => return Err(Failure.Spawn(e.code()))
-    let code: i32 = match child.wait()
-        Ok(c) => c
-        Err(e) => return Err(Failure.Wait(e.code()))
-    if code != 0
-        return Err(Failure.Build(code))
-    Ok(())
+    loop
+        let exited: Option<i32> = match child.try_wait()
+            Ok(state) => state
+            Err(e) => return Err(Failure.Wait(e.code()))
+        match exited
+            Some(code) =>
+                if code != 0
+                    return Err(Failure.Build(code))
+                return seen.verdict()
+            None => pass
+        seen.sample()
+        sleep_ms(SAMPLE_MS)
 
 # Write `elf` to /var/BIN and save /var to the disk.
 fn save(target: @Target, elf: [u8]) -> Result<(), Failure>

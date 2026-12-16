@@ -242,7 +242,7 @@ def test_a_kernel_spawned_program_inherits_no_capabilities():
     assert "spawn_child_begin(parent_pid, kind, stdio, caps, job)" in _fn_body(_code(PROCESS), "spawn_process")
     # sys_spawn's children still inherit (with an empty seed list)
     blocking = " ".join(_fn_body(_code(PROCESS), "spawn_and_block").split())
-    assert ("spawn_process( path, argc, argv_bytes, ChildCaps.Inherit, spawn_home(true), true, "
+    assert ("spawn_process( path, argc, argv_bytes, ChildCaps.Inherit, spawn_home(true, Placement.Interactive), true, "
             "Some(spawn_stdio_inherit()), spawn_caps_empty(), Some(job))") in blocking
 
 
