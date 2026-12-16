@@ -125,12 +125,13 @@ const cases = [
   { pattern: "é", flags: "u", input: "xé" },
 
   { pattern: "\\u{110000}", flags: "u", input: "", error: "syntax" },
-  { pattern: "\\u{D800}", flags: "u", input: "", error: "syntax" },
+  { pattern: "\\u{D800}", flags: "u", input: "" },
+  { pattern: "\\u{000000003f}", flags: "u", input: "?" },
   { pattern: "\\q", flags: "u", input: "", error: "syntax" },
   { pattern: "[\\q]", flags: "u", input: "", error: "syntax" },
   { pattern: "[z-a]", flags: "", input: "", error: "syntax" },
   { pattern: "a**", flags: "", input: "", error: "syntax" },
-  { pattern: "(?=a)*", flags: "", input: "", error: "syntax" },
+  { pattern: "(?=a)*", flags: "u", input: "", error: "syntax" },
   { pattern: "]", flags: "u", input: "", error: "syntax" },
   { pattern: "}", flags: "u", input: "", error: "syntax" },
 

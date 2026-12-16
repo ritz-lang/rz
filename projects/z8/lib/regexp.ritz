@@ -24,18 +24,27 @@ pub const MAX_REGEXP_STEPS: i64 = 1_000_000
 pub const MAX_REGEXP_FRAMES: i64 = 10_000
 
 const MAX_GROUPS: i64 = 512
-const MAX_REPEAT: i64 = 1_000_000_000
+# Repeat counts saturate here: no string is longer, so a larger count
+# matches exactly as this one does (2^53 - 1, the largest count the spec's
+# DecimalDigits MV needs).
+const MAX_REPEAT: i64 = 9_007_199_254_740_991
 const MAX_PROGRAM_INSNS: i64 = 100_000
 const MAX_PARSE_DEPTH: i64 = 256
 const MAX_LOOKAROUND_DEPTH: i64 = 64
 
-const RX_FIRST_SURROGATE: u32 = 0xD800
-const RX_LAST_SURROGATE: u32 = 0xDFFF
 const RX_HIGH_SURROGATE_FIRST: u32 = 0xD800
 const RX_HIGH_SURROGATE_LAST: u32 = 0xDBFF
 const RX_LOW_SURROGATE_FIRST: u32 = 0xDC00
 const RX_LOW_SURROGATE_LAST: u32 = 0xDFFF
 const RX_SUPPLEMENTARY_FIRST: u32 = 0x10000
+const DASH: u32 = 0x2D
+# `\cX` is the control character X mod 32, for either case of the letter.
+const CONTROL_LETTER_MODULUS: u16 = 32
+const BACKSLASH: u32 = 0x5C
+const HEX_ESCAPE_DIGITS: i64 = 2
+const UNICODE_ESCAPE_DIGITS: i64 = 4
+const MAX_OCTAL_DIGITS: i64 = 3
+const MAX_OCTAL_VALUE: u32 = 255           # \377
 
 # The flags a compiled pattern carries.
 pub struct RegExpFlags
@@ -68,7 +77,6 @@ pub enum RegExpSyntaxKind
     InvalidBackReference
     DuplicateName
     InvalidClassRange
-    QuantifierTooLarge
     InvalidFlag
     TooManyGroups
     ProgramTooLarge
@@ -122,7 +130,8 @@ enum Insn
 # One quantified term. The body is compiled once; execution counts
 # iterations, and clear_lo..clear_hi drops the captures inside the body at
 # the start of each iteration so a group that does not take part in the last
-# pass is unset, as the spec's RepeatMatcher requires.
+# pass is unset, as the spec's RepeatMatcher requires. The quantifiers nested
+# in the body, inner_lo..inner_hi, restart their counts each iteration too.
 struct RepeatSpec
     min: i64
     max: i64                             # -1 for unbounded
@@ -132,6 +141,8 @@ struct RepeatSpec
     repeat_pc: i64                       # the Repeat instruction
     clear_lo: i64
     clear_hi: i64
+    inner_lo: i64
+    inner_hi: i64
 
 # One member of a character class: a range, or a predicate with the set's
 # negation built in (`\D` is Digit(true)).
@@ -252,7 +263,15 @@ impl RegExp
                 None =>
                     if self.flags.sticky
                         return Ok(None)
-                    candidate += 1
+                    candidate += self.advance_width(text, candidate)
+
+    # How far a failed start moves (AdvanceStringIndex): a whole code point
+    # in unicode mode, so a search never starts inside a surrogate pair.
+    fn advance_width(self: @RegExp, text: [u16], at: i64) -> i64
+        if not self.flags.unicode or at >= text.len
+            return 1
+        let (_, width) = read_cp(text, at, true)
+        width
 
     # exec for UTF-16 input, honouring and updating lastIndex for g and y.
     pub fn exec_units(self: @&RegExp, text: [u16]) -> Result<Option<RegExpMatch>, RegExpError>
@@ -286,10 +305,12 @@ fn syntax_error_at(kind: RegExpSyntaxKind, offset: i64) -> RegExpError
 pub fn compile(pattern: StrView, flags: StrView) -> Result<RegExp, RegExpError>
     let parsed: RegExpFlags = parse_flags(flags)?
     let units: Vec<u16> = utf8_to_utf16(pattern)
+    let census: GroupCensus = group_census(span_from_vec(@units))
     var c = Compiler {
         units: units,
         pos: 0,
         unicode: parsed.unicode,
+        census: census,
         program: vec_new<Insn>(),
         repeats: vec_new<RepeatSpec>(),
         class_items: vec_new<ClassItem>(),
@@ -370,6 +391,7 @@ struct Compiler
     units: Vec<u16>
     pos: i64
     unicode: bool
+    census: GroupCensus
     program: Vec<Insn>
     repeats: Vec<RepeatSpec>
     class_items: Vec<ClassItem>
@@ -386,7 +408,6 @@ enum CountedParse
         min: i64
         max: i64
         next: i64
-    TooLarge
 
 # One class member as read: a single code point that can be a range end, or
 # a predicate that cannot.
@@ -441,10 +462,11 @@ impl Compiler
     fn parse_term(self: @&Compiler, depth: i64) -> Result<(), RegExpError>
         let slot: i64 = self.emit(Insn.Nop)
         let groups_lo: i64 = self.group_count
+        let repeats_lo: i64 = self.repeats.len()
         let atom_start: i64 = self.program.len()
         let is_assertion: bool = self.parse_atom(depth)?
         let groups_hi: i64 = self.group_count
-        self.parse_quantifier(slot, atom_start, groups_lo, groups_hi, is_assertion)
+        self.parse_quantifier(slot, atom_start, groups_lo, groups_hi, repeats_lo, is_assertion)
 
     # Read one atom. Returns true when it was an assertion (which cannot be
     # quantified).
@@ -475,8 +497,12 @@ impl Compiler
             return self.parse_escape_atom()
         if unit == '*' as u16 or unit == '+' as u16 or unit == '?' as u16
             return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
-        if unit == '{' as u16 and self.unicode
-            return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+        if unit == '{' as u16
+            if self.unicode
+                return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+            match self.parse_counted()?
+                CountedParse.NotCounted => pass
+                _ => return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
         if self.unicode and (unit == ']' as u16 or unit == '}' as u16)
             return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
         if self.unicode
@@ -488,7 +514,8 @@ impl Compiler
             self.emit(Insn.Char(unit))
         Ok(false)
 
-    fn parse_quantifier(self: @&Compiler, slot: i64, atom_start: i64, groups_lo: i64, groups_hi: i64, is_assertion: bool) -> Result<(), RegExpError>
+    fn parse_quantifier(self: @&Compiler, slot: i64, atom_start: i64,
+                        groups_lo: i64, groups_hi: i64, repeats_lo: i64, is_assertion: bool) -> Result<(), RegExpError>
         if self.pos >= self.units.len()
             return Ok(())
         var min_q: i64 = 0
@@ -513,8 +540,6 @@ impl Compiler
                     min_q = min
                     max_q = max
                     self.pos = next
-                CountedParse.TooLarge =>
-                    return Err(self.syntax(RegExpSyntaxKind.QuantifierTooLarge))
                 CountedParse.NotCounted =>
                     if self.unicode
                         return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
@@ -540,49 +565,44 @@ impl Compiler
             after: after,
             repeat_pc: slot,
             clear_lo: 2 * (groups_lo + 1),
-            clear_hi: 2 * (groups_hi + 1)
+            clear_hi: 2 * (groups_hi + 1),
+            inner_lo: repeats_lo,
+            inner_hi: id
         })
         self.program.set(iter_at, Insn.RepeatIter(id))
         self.program.set(slot, Insn.Repeat(id))
         Ok(())
 
-    # `{m,n}` at the cursor: the counts and the index after `}`, NotCounted
-    # when it is no quantifier, TooLarge when a count exceeds MAX_REPEAT.
+    # `{m,n}` at the cursor: the counts and the index after `}`, or
+    # NotCounted when it is no quantifier. A count past MAX_REPEAT is
+    # MAX_REPEAT.
     fn parse_counted(self: @&Compiler) -> Result<CountedParse, RegExpError>
         var i: i64 = self.pos + 1
-        var lo: i64 = 0
-        var lo_digits: i64 = 0
-        var too_big: bool = false
+        let lo_start: i64 = i
         while i < self.units.len() and is_ascii_digit(self.units.get(i))
-            if not too_big
-                lo = lo * 10 + (self.units.get(i) - 48) as i64
-                if lo > MAX_REPEAT
-                    too_big = true
-                    lo = MAX_REPEAT + 1
-            lo_digits += 1
             i += 1
-        if lo_digits == 0
+        if i == lo_start
             return Ok(CountedParse.NotCounted)
+        let lo: i64 = self.count_value(lo_start, i)
         var hi: i64 = lo
         if i < self.units.len() and self.units.get(i) == ',' as u16
             i += 1
-            var hi_digits: i64 = 0
-            hi = 0
+            let hi_start: i64 = i
             while i < self.units.len() and is_ascii_digit(self.units.get(i))
-                if not too_big
-                    hi = hi * 10 + (self.units.get(i) - 48) as i64
-                    if hi > MAX_REPEAT
-                        too_big = true
-                        hi = MAX_REPEAT + 1
-                hi_digits += 1
                 i += 1
-            if hi_digits == 0
-                hi = -1
+            hi = if i == hi_start then -1 else self.count_value(hi_start, i)
         if i < self.units.len() and self.units.get(i) == '}' as u16
-            if too_big
-                return Ok(CountedParse.TooLarge)
             return Ok(CountedParse.Counted { min: lo, max: hi, next: i + 1 })
         Ok(CountedParse.NotCounted)
+
+    # The decimal digits `start..end` of the pattern, saturated at MAX_REPEAT.
+    fn count_value(self: @Compiler, start: i64, end: i64) -> i64
+        var n: i64 = 0
+        for at in start..end
+            n = n * 10 + (self.units.get(at) - 48) as i64
+            if n > MAX_REPEAT
+                return MAX_REPEAT
+        n
 
     fn parse_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
         if self.pos >= self.units.len()
@@ -640,7 +660,8 @@ impl Compiler
             self.program.set(at, Insn.LookBehind(sub_start, negated))
         else
             self.program.set(at, Insn.LookAhead(sub_start, negated))
-        Ok(true)
+        # Annex B: outside unicode mode a lookahead takes a quantifier.
+        Ok(behind or self.unicode)
 
     fn parse_named_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
         let name_start: i64 = self.pos
@@ -710,10 +731,10 @@ impl Compiler
             self.pos += 1
             self.emit_escape_class(ClassItem.Space(kind == 'S' as u16))
             return Ok(false)
-        if kind == 'k' as u16
+        if kind == 'k' as u16 and (self.unicode or self.census.named)
             self.pos += 1
             return self.parse_named_ref()
-        if is_ascii_digit(kind) and kind != '0' as u16
+        if is_ascii_digit(kind) and kind != '0' as u16 and self.is_back_reference()
             var group: i64 = 0
             while self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos))
                 let digit: i64 = (self.units.get(self.pos) - 48) as i64
@@ -727,6 +748,21 @@ impl Compiler
         let cp: u32 = self.parse_char_escape()?
         self.emit_char(cp)
         Ok(false)
+
+    # True when the decimal escape at the cursor is a back-reference. In
+    # unicode mode it always is; otherwise (Annex B) only when the pattern
+    # has that many groups, and else it is a legacy octal escape or a digit.
+    fn is_back_reference(self: @Compiler) -> bool
+        if self.unicode
+            return true
+        var group: i64 = 0
+        var at: i64 = self.pos
+        while at < self.units.len() and is_ascii_digit(self.units.get(at))
+            group = group * 10 + (self.units.get(at) - 48) as i64
+            if group > self.census.capturing
+                return false
+            at += 1
+        true
 
     fn emit_escape_class(self: @&Compiler, item: ClassItem)
         let start: i64 = self.class_items.len()
@@ -779,30 +815,61 @@ impl Compiler
         if kind == 'v' as u16
             self.pos += 1
             return Ok(0x0B)
-        if kind == '0' as u16
+        if kind == '0' as u16 and self.unicode
             self.pos += 1
-            if self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos)) and self.unicode
+            if self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos))
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
             return Ok(0)
+        if is_octal_digit(kind) and not self.unicode
+            return Ok(self.read_legacy_octal())
         if kind == 'x' as u16
             self.pos += 1
-            return self.read_hex(2)
+            if not self.unicode and not self.hex_follows(HEX_ESCAPE_DIGITS)
+                return Ok(kind as u32)
+            return self.read_hex(HEX_ESCAPE_DIGITS)
         if kind == 'u' as u16
             self.pos += 1
+            if not self.unicode and not self.hex_follows(UNICODE_ESCAPE_DIGITS)
+                return Ok(kind as u32)
             return self.read_unicode_escape()
         if kind == 'c' as u16
-            self.pos += 1
-            if self.pos >= self.units.len()
+            if self.pos + 1 < self.units.len() and is_ascii_letter(self.units.get(self.pos + 1))
+                let letter: u16 = self.units.get(self.pos + 1)
+                self.pos += 2
+                return Ok((letter % CONTROL_LETTER_MODULUS) as u32)
+            if self.unicode
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            let letter: u16 = self.units.get(self.pos)
-            if not is_ascii_letter(letter)
-                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            self.pos += 1
-            return Ok((letter - 64) as u32)
+            # Annex B: `\c` before a non-letter is a backslash; the `c` is
+            # read again as the next character.
+            return Ok(BACKSLASH)
         self.pos += 1
         if self.unicode and not is_identity_escape(kind)
             return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
         Ok(kind as u32)
+
+    # True when `n` hex digits start at the cursor.
+    fn hex_follows(self: @Compiler, n: i64) -> bool
+        if self.pos + n > self.units.len()
+            return false
+        for k in 0..n
+            if hex_value(self.units.get(self.pos + k)).is_none()
+                return false
+        true
+
+    # Annex B LegacyOctalEscapeSequence at the cursor: up to three octal
+    # digits, the value at most \377.
+    fn read_legacy_octal(self: @&Compiler) -> u32
+        var value: u32 = 0
+        var digits: i64 = 0
+        while digits < MAX_OCTAL_DIGITS and self.pos < self.units.len() and
+                is_octal_digit(self.units.get(self.pos))
+            let next: u32 = value * 8 + (self.units.get(self.pos) - 48) as u32
+            if next > MAX_OCTAL_VALUE
+                break
+            value = next
+            self.pos += 1
+            digits += 1
+        value
 
     fn read_hex(self: @&Compiler, n: i64) -> Result<u32, RegExpError>
         let start: i64 = self.pos
@@ -834,9 +901,9 @@ impl Compiler
                 value = value * 16 + digit
                 self.pos += 1
                 digits += 1
-            if digits == 0 or digits > 6 or not self.eat('}' as u16)
+            if digits == 0 or not self.eat('}' as u16)
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            if value > 0x10FFFF or (value >= RX_FIRST_SURROGATE and value <= RX_LAST_SURROGATE)
+            if value > 0x10FFFF
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
             return Ok(value)
         let unit_value: u32 = self.read_hex(4)?
@@ -878,16 +945,28 @@ impl Compiler
             if self.at(']' as u16)
                 break
             let first: ClassElement = self.parse_class_element()?
-            if first.single and self.at('-' as u16) and self.pos + 1 < self.units.len() and self.units.get(self.pos + 1) != ']' as u16
-                self.pos += 1
-                let second: ClassElement = self.parse_class_element()?
-                if not second.single
+            let dash_follows: bool = self.at('-' as u16) and self.pos + 1 < self.units.len() and
+                self.units.get(self.pos + 1) != ']' as u16
+            if not dash_follows or not first.single
+                if dash_follows and self.unicode
                     return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
-                if first.value > second.value
-                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
-                self.class_items.push(ClassItem.Range(first.value, second.value))
-            else
                 self.class_items.push(first.item)
+                count += 1
+                continue
+            self.pos += 1
+            let second: ClassElement = self.parse_class_element()?
+            if not second.single
+                # Annex B: outside unicode mode `[a-\d]` is `a`, `-` and `\d`.
+                if self.unicode
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+                self.class_items.push(first.item)
+                self.class_items.push(ClassItem.Range(DASH, DASH))
+                self.class_items.push(second.item)
+                count += 3
+                continue
+            if first.value > second.value
+                return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+            self.class_items.push(ClassItem.Range(first.value, second.value))
             count += 1
         self.pos += 1
         self.emit(Insn.Class(start, count, negated))
@@ -924,8 +1003,15 @@ impl Compiler
         if kind == 'b' as u16
             self.pos += 1
             return Ok(ClassElement { single: true, value: 0x08, item: ClassItem.Range(0x08, 0x08) })
-        if kind == 'k' as u16
+        if kind == 'k' as u16 and self.unicode
             return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+        if kind == 'c' as u16 and not self.unicode and self.pos + 1 < self.units.len() and
+                is_class_control_letter(self.units.get(self.pos + 1))
+            let letter: u16 = self.units.get(self.pos + 1)
+            self.pos += 2
+            let control: u32 = (letter % CONTROL_LETTER_MODULUS) as u32
+            let item: ClassItem = ClassItem.Range(control, control)
+            return Ok(ClassElement { single: true, value: control, item: item })
         let cp: u32 = self.parse_char_escape()?
         Ok(ClassElement { single: true, value: cp, item: ClassItem.Range(cp, cp) })
 
@@ -974,6 +1060,50 @@ fn is_ascii_digit(unit: u16) -> bool
 
 fn is_ascii_letter(unit: u16) -> bool
     (unit >= 'a' as u16 and unit <= 'z' as u16) or (unit >= 'A' as u16 and unit <= 'Z' as u16)
+
+fn is_octal_digit(unit: u16) -> bool
+    unit >= '0' as u16 and unit <= '7' as u16
+
+# What may follow `\c` inside a class outside unicode mode (Annex B
+# ClassControlLetter): a letter, a digit or `_`.
+fn is_class_control_letter(unit: u16) -> bool
+    is_ascii_letter(unit) or is_ascii_digit(unit) or unit == '_' as u16
+
+# What the whole pattern declares, read before it is compiled: a decimal
+# escape is a back-reference only when that many groups exist anywhere in
+# the pattern, and `\k` is a named reference only when a group has a name.
+struct GroupCensus
+    capturing: i64
+    named: bool
+
+# True when `(?<` is followed at `at` by `=` or `!`: a lookbehind, not a name.
+fn is_lookbehind_mark(units: [u16], at: i64) -> bool
+    at < units.len and (units[at] == '=' as u16 or units[at] == '!' as u16)
+
+# Count the capturing groups of `units`: each `(` outside a class and an
+# escape that is not `(?:`, a lookahead or a lookbehind.
+fn group_census(units: [u16]) -> GroupCensus
+    var census: GroupCensus = GroupCensus { capturing: 0, named: false }
+    var in_class: bool = false
+    var at: i64 = 0
+    while at < units.len
+        let unit: u16 = units[at]
+        if unit == '\\' as u16
+            at += 2
+            continue
+        if in_class
+            in_class = unit != ']' as u16
+        else if unit == '[' as u16
+            in_class = true
+        else if unit == '(' as u16
+            if at + 1 >= units.len or units[at + 1] != '?' as u16
+                census.capturing += 1
+            else if at + 2 < units.len and units[at + 2] == '<' as u16 and
+                    not is_lookbehind_mark(units, at + 3)
+                census.capturing += 1
+                census.named = true
+        at += 1
+    census
 
 fn is_name_byte(byte: u8, first: bool) -> bool
     if byte == '_' or byte == '$'
@@ -1145,6 +1275,9 @@ fn reps_restore(m: @&Machine, saved: @Vec<i64>)
 # fails. `require_end` is -1, or the position Accept must land on (a
 # lookbehind's left edge). Captures are left as the accepting path set them.
 fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_end: i64, m: @&Machine) -> Result<Option<i64>, RegExpError>
+    # The choice points below `floor` belong to the caller: a lookaround is
+    # atomic, so its run neither backtracks into them nor leaves its own.
+    let floor: i64 = m.stack.len()
     var pc: i64 = start_pc
     var pos: i64 = start_pos
     loop
@@ -1248,6 +1381,8 @@ fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_
                 repeat_snapshot(m, id)
                 for slot in spec.clear_lo..spec.clear_hi
                     m.caps.set(slot, -1)
+                for inner in spec.inner_lo..spec.inner_hi
+                    m.reps.set(rep_base(m, inner), 0)
                 m.reps.set(base + 1, pos)
                 pc = body
             Insn.RepeatIter(id) =>
@@ -1255,7 +1390,9 @@ fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_
                 let base: i64 = rep_base(m, id)
                 let count: i64 = m.reps.get(base) + 1
                 m.reps.set(base, count)
-                if pos == m.reps.get(base + 1) and count >= spec.min
+                # An empty iteration fails only once the minimum is met
+                # (RepeatMatcher: "if min = 0 and ... endIndex = ... endIndex").
+                if pos == m.reps.get(base + 1) and count > spec.min
                     repeat_restore(m, id)
                     pc = spec.after
                 else
@@ -1316,6 +1453,7 @@ fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_
                         ok = false
             Insn.Accept =>
                 if require_end < 0 or pos == require_end
+                    m.stack.truncate(floor)
                     return Ok(Some(pos))
                 ok = false
             Insn.Fail =>
@@ -1323,7 +1461,7 @@ fn run_program(re: @RegExp, text: [u16], start_pc: i64, start_pos: i64, require_
             Insn.Nop =>
                 pc += 1
         if not ok
-            if not backtrack(m)
+            if m.stack.len() <= floor or not backtrack(m)
                 return Ok(None)
             pc = m.resume_pc
             pos = m.resume_pos
