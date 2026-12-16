@@ -130,6 +130,7 @@ itself.
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
    - [profiler](#profiler) - Sample a process's CPU time with the kernel's profiler (Harland)
+   - [trace](#trace) - Read one process's syscall events (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -3409,6 +3410,35 @@ pub fn main() -> i32
                 Ok(_) => pass           # samples the ring dropped
                 Err(_) => pass
         Err(_) => pass                  # NoSys off Harland
+    0
+```
+
+### trace
+
+**Module**: `ritzlib.trace`
+
+Read one process's syscall events (Harland; `Err(NoSys)` on Linux). The
+kernel keeps a ring of events per process. `trace_read` copies the oldest
+whole events into the caller's buffer and reports how many the ring dropped
+since the previous read. The caller needs the trace capability. The bytes
+are trace_abi's wire form (`projects/harland/docs/TRACING.md`): 16 bytes per
+event, the syscall number then the result, little-endian.
+
+| Function | Signature | What it does |
+|----------|-----------|--------------|
+| `trace_read` | `fn(pid: u64, out: [u8]) -> Result<TraceDrain, Errno>` | Copy `pid`'s oldest events into `out`: `bytes` written and `dropped` since the previous read; `Err(Inval)` under one event, `Err(Perm)` without the trace capability, `Err(Fault)` when `out` is not writable |
+
+`TRACE_EVENT_LEN` is 16. `TraceDrain.bytes` is a multiple of that, 0 when
+the ring held nothing. The caller owns `out`.
+
+```ritz
+import ritzlib.trace { trace_read, TRACE_EVENT_LEN }
+
+pub fn main() -> i32
+    var buf: [16 * TRACE_EVENT_LEN]u8
+    match trace_read(1, @buf)
+        Ok(_) => pass                  # bytes copied, and how many the ring dropped
+        Err(_) => pass                 # Perm without the trace capability, NoSys off Harland
     0
 ```
 

@@ -1,0 +1,155 @@
+# The syscall ring, the capability decision and the strace report.
+# docs/TRACING.md, "Syscall trace".
+import trace_abi.event { SyscallEvent, syscall_event }
+import trace_abi.wire { event_store, event_load, EVENT_WIRE }
+import trace_abi.ring { Drain, TraceError, TracePermit, TraceReader, TRACE_CAP }
+import trace_abi.book { TraceBook }
+import trace_abi.report { strace_report }
+
+# A reader that did not spawn the target. The capability is what lets it
+# attach; the pid is someone else's.
+const READER: u64 = 4
+const TARGET: u64 = 7
+const OTHER: u64 = 9
+
+# The book the tests share. new() replaces it, so each test starts empty.
+var g_book: TraceBook
+
+fn empty() -> @&TraceBook
+    g_book = TraceBook.new()
+    @&g_book
+
+fn holder() -> TraceReader
+    TraceReader { pid: READER, permit: TracePermit.Held }
+
+fn denied() -> TraceReader
+    TraceReader { pid: READER, permit: TracePermit.Denied }
+
+fn record(book: @&TraceBook, slot: i64, pid: u64, nr: u64, result: i64)
+    book.record_at(slot, pid, syscall_event(nr, result))
+
+# Two different syscalls come back in the order they were recorded, and a
+# third pid's call is not among them.
+[[test]]
+fn test_record_reads_distinct_syscalls_in_order() -> i32
+    let book = empty()
+    record(book, 0, TARGET, 1, 12)
+    record(book, 1, OTHER, 2, -1)
+    record(book, 0, TARGET, 3, 0)
+    var out: [4]SyscallEvent
+    match book.read_pid(holder(), TARGET, @out)
+        Ok(d) =>
+            assert d.count == 2, "both of the target's calls"
+            assert d.dropped == 0, "the ring had room"
+            assert out[0].nr == 1 and out[0].result == 12, "the first call"
+            assert out[1].nr == 3 and out[1].result == 0, "the second call"
+        Err(_) =>
+            assert false, "the holder reads"
+    var other: [4]SyscallEvent
+    match book.read_pid(holder(), OTHER, @other)
+        Ok(d) =>
+            assert d.count == 1, "the other pid's own call"
+            assert other[0].nr == 2 and other[0].result == -1, "not the target's"
+        Err(_) =>
+            assert false, "the holder reads the other pid"
+    0
+
+# One event past the bound is dropped. The events that remain are the
+# first TRACE_CAP, whole, and the loss is visible. The total still counts
+# the dropped call.
+[[test]]
+fn test_full_ring_drops_the_newest_and_keeps_whole_events() -> i32
+    let book = empty()
+    for i in 0..TRACE_CAP + 1
+        record(book, 0, TARGET, i as u64, i)
+    assert book.calls(TARGET) == (TRACE_CAP + 1) as u64, "the drop still counts"
+    var out: [TRACE_CAP + 1]SyscallEvent
+    match book.read_pid(holder(), TARGET, @out)
+        Ok(d) =>
+            assert d.count == TRACE_CAP, "the ring's own events"
+            assert d.dropped == 1, "the one that did not fit"
+            for i in 0..TRACE_CAP
+                assert out[i].nr == i as u64, "the early call, whole"
+                assert out[i].result == i, "its result, whole"
+            let text = strace_report(TARGET, @out, d.count, d.dropped)
+            assert text.as_view().contains("7 lost 1"), "the report shows the loss"
+        Err(_) =>
+            assert false, "the holder reads a full ring"
+    0
+
+# Without the capability the read fails, the caller's buffer is unchanged,
+# and a later holder still sees the events.
+[[test]]
+fn test_read_without_the_capability_writes_nothing() -> i32
+    let book = empty()
+    record(book, 0, TARGET, 5, 8)
+    var out: [2]SyscallEvent
+    out[0] = syscall_event(99, 99)
+    match book.read_pid(denied(), TARGET, @out)
+        Ok(_) =>
+            assert false, "a denied read is not a drain"
+        Err(e) =>
+            assert e == TraceError.Denied, "Denied"
+            assert out[0].nr == 99 and out[0].result == 99, "no event written"
+    match book.read_pid(holder(), TARGET, @out)
+        Ok(d) =>
+            assert d.count == 1, "the event is still there"
+            assert out[0].nr == 5 and out[0].result == 8, "the same call"
+        Err(_) =>
+            assert false, "the holder reads after a denial"
+    0
+
+# strace -p for a pid this reader did not spawn names that pid's syscall
+# and its result, and does not name another pid's call. This is the
+# function the tool's main prints.
+[[test]]
+fn test_attach_report_names_one_pids_syscall_and_not_anothers() -> i32
+    let book = empty()
+    record(book, 0, TARGET, 0x101, 4)
+    record(book, 1, OTHER, 0x102, -2)
+    var out: [4]SyscallEvent
+    let drain: Drain = match book.read_pid(holder(), TARGET, @out)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "reader 4 attaches to pid 7"
+            return 1
+    assert drain.count == 1, "one event"
+    let text = strace_report(TARGET, @out, drain.count, drain.dropped)
+    assert text.as_view().eq("7 257 4\n"), "pid, syscall, result"
+    assert not text.as_view().contains("9"), "the other pid is not in the report"
+    assert not text.as_view().contains("258"), "the other syscall is not either"
+    0
+
+# A negative result is stored as its two's-complement bits. TraceRead
+# copies these bytes to the caller.
+[[test]]
+fn test_event_store_keeps_a_negative_result() -> i32
+    var buf: [EVENT_WIRE]u8
+    assert event_store(@buf, 0, syscall_event(0x101, -1)), "sixteen bytes"
+    assert buf[0] == 0x01 and buf[1] == 0x01, "the syscall, little-endian"
+    assert buf[2] == 0 and buf[7] == 0, "the rest of the number"
+    var i: i64 = 8
+    while i < EVENT_WIRE
+        assert buf[i] == 0xFF, "the failure's bits"
+        i += 1
+    var short: [8]u8
+    assert not event_store(@short, 0, syscall_event(1, 0)), "a short buffer stores nothing"
+    0
+
+# The bytes TraceRead copies load back as the same event, failure included.
+[[test]]
+fn test_event_load_reads_back_a_stored_failure() -> i32
+    var buf: [EVENT_WIRE]u8
+    assert event_store(@buf, 0, syscall_event(0x101, -1)), "stored"
+    match event_load(@buf, 0)
+        Some(ev) =>
+            assert ev.nr == 0x101, "the syscall"
+            assert ev.result == -1, "the failure"
+        None =>
+            assert false, "sixteen bytes are one event"
+    var short: [8]u8
+    match event_load(@short, 0)
+        Some(_) =>
+            assert false, "a short buffer is not an event"
+        None => pass
+    0

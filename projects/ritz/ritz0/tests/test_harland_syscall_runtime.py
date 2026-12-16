@@ -108,6 +108,8 @@ AREAS = {
     "gpu": ["sys_gpu_submit_handler", "sys_gpu_map_handler"],
     # DeviceAssign (0x809): a DEVICE holder takes the NIC.
     "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
+    # TraceRead (0xB12): one process's syscall events, behind the trace capability.
+    "trace": ["sys_trace_read_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -352,8 +354,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
     # process is refused: only a guest makes them; 125 with FbPresent
     # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E); 128 with WaitAny
-    # (0x210, a wait on a set of children).
-    assert len(regs) == 128, regs
+    # (0x210, a wait on a set of children); 129 with TraceRead (0xB12, one
+    # process's syscall events).
+    assert len(regs) == 129, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

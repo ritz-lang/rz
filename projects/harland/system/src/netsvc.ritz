@@ -12,12 +12,13 @@
 # 2). The address page is plain memory here, so test/test_netsvc.ritz drives
 # this file on a loopback NIC (nic.loopback) and a ManualClock; netd.ritz
 # adds the DrvIrqWait, the notifies, NetPublish, the TSC clock and the
-# ShmNotify wake.
+# ShmNotify wake. A capture channel may keep a bounded prefix beside the
+# frame the stack parses (docs/TRACING.md); that copy is not the frame.
 #
 # RX: rx_burst hands out up to BURST_MAX frames where the device wrote
 # them; the stack parses each there and one rx_release reposts the burst's
 # buffers. Anything kept past that is copied: a datagram into the app's
-# event arena, an ARP entry, a ping's echoed bytes.
+# event arena, an ARP entry, a ping's echoed bytes, and the capture prefix.
 #
 # The send side (RING2_NET.md "Ethernet demux"): a frame is built in the
 # TX buffer the NIC handed out (out_buf) and submitted in place while
@@ -173,6 +174,7 @@ import netstack.nat {
     Side, Flow, nat_outbound, ipv4_flow, nat_rewrite, NAT_PORT_MIN, NAT_PORT_MAX,
 }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
+import pcap.channel { FrameCapture, FrameMeta }
 import ritzlib.span
 import ritzlib.option { Option }
 import ritzlib.errno { Errno }
@@ -862,6 +864,8 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     app_moves: u64
     rand: u32
     counters: NetCounters
+    # Frames copied at intake. Delivery still parses the caller's bytes.
+    capture: FrameCapture
     # TCP connection counters, netd's one block (docs/TCP.md section 8):
     # /sys/net/tcp reads it, the TCP wiring reports to it.
     tcp: TcpStats
@@ -979,6 +983,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         if self.rand == 0
             self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
         self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0, lx0_drops: 0, nat_drops: 0 }
+        self.capture = FrameCapture.new()
         self.tcp = TcpStats.new()
         g_tcp.init()
         for i in 0..MAX_CONN
@@ -1035,6 +1040,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.rx_seat_frame(frame, now)
 
     fn rx_seat_frame(self: @&NetSvc<N, C, W>, frame: [u8], now: u64)
+        self.capture.copy(frame)
         self.counters.rx_frames += 1
         self.counters.rx_bytes += frame.len as u64
         # A seat frame has no virtio header, so the stack verifies it.
@@ -1418,6 +1424,14 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.rx_since_kick = 0
         self.doorbells += 1
 
+    # Stored capture `index` copied into `out`, or None when it was not kept.
+    pub fn capture_copy(self: @NetSvc<N, C, W>, index: i64, out: [u8]) -> Option<FrameMeta>
+        self.capture.copy_out(index, out)
+
+    # Copies the channel refused because it was full.
+    pub fn capture_dropped(self: @NetSvc<N, C, W>) -> u64
+        self.capture.dropped()
+
     # The NIC totals for the bulk account. Zeros until a frame moves.
     pub fn xfer_account(self: @&NetSvc<N, C, W>) -> XferAccount
         XferAccount {
@@ -1662,6 +1676,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     fn rx_take(self: @&NetSvc<N, C, W>, n: i64, now: u64)
         for i in 0..n
             let f: RxFrame = self.rx_frames[i]
+            self.capture.copy(f.bytes)
             self.counters.rx_frames += 1
             self.counters.rx_bytes += f.bytes.len as u64
             self.on_frame(f.bytes, f.csum_ok, now)

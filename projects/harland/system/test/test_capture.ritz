@@ -1,0 +1,77 @@
+# A frame copied at intake is still the frame the stack accounts.
+# docs/TRACING.md, "Packet capture".
+import driver_abi.link { NetInfo }
+import test.support.svc { TestSvc, host_reset }
+import system.netsvc { tcp_hold_map }
+
+const TX_LIMIT: u32 = 32
+
+fn link_up() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+var g_page: [512]u64
+var g_svc: TestSvc
+
+[[test_helper]]
+fn fresh() -> @&TestSvc
+    for i in 0..512
+        g_page[i] = 0
+    g_svc.nic.init(link_up(), TX_LIMIT)
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the holds map"
+    host_reset(@&g_svc)
+    g_svc.init(@g_page as u64, 0x1234)
+    @&g_svc
+
+# The copy is a copy: changing the caller's buffer afterwards does not
+# change it, and the delivery account still saw the original length.
+[[test]]
+fn test_copied_frame_is_still_delivered() -> i32
+    let svc = fresh()
+    var frame: [32]u8
+    for i in 0..32
+        frame[i] = (i + 1) as u8
+    svc.rx_frame(@frame)
+    assert frame[0] == 1, "intake does not rewrite the frame"
+    let account = svc.xfer_account()
+    assert account.rx_frames == 1, "the frame was delivered"
+    assert account.rx_bytes == 32, "delivery saw the full frame"
+    frame[0] = 0xFF
+    var out: [32]u8
+    match svc.capture_copy(0, @out)
+        Some(meta) =>
+            assert meta.saved == 32, "the stored prefix"
+            assert meta.orig_len == 32, "orig_len is the frame"
+            assert out[0] == 1, "the copy kept the original byte"
+            assert out[31] == 32, "the last byte"
+        None =>
+            assert false, "the frame was copied"
+    0
+
+# A full channel drops the new copy and the stack still accounts the frame.
+[[test]]
+fn test_full_capture_still_delivers() -> i32
+    let svc = fresh()
+    var frame: [8]u8
+    for n in 0..9
+        frame[0] = (n + 1) as u8
+        svc.rx_frame(@frame)
+    let account = svc.xfer_account()
+    assert account.rx_frames == 9, "every frame was delivered"
+    assert account.rx_bytes == 72, "every byte was delivered"
+    assert svc.capture_dropped() == 1, "the ninth copy was dropped"
+    var out: [8]u8
+    match svc.capture_copy(0, @out)
+        Some(meta) =>
+            assert meta.saved == 8 and out[0] == 1, "the first copy"
+        None =>
+            assert false, "the first copy"
+    match svc.capture_copy(7, @out)
+        Some(_) =>
+            assert out[0] == 8, "the last stored copy"
+        None =>
+            assert false, "the eighth copy"
+    assert svc.capture_copy(8, @out).is_none(), "the dropped copy"
+    0

@@ -1,0 +1,61 @@
+# ritzlib/trace.ritz - read one process's syscall events (Harland)
+#
+# TraceRead (0xB12) copies one process's oldest syscall events to the
+# caller (projects/harland/docs/TRACING.md). On Linux every read is
+# Err(NoSys).
+
+import ritzlib.cpu { black_box_bytes }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.sys { syscall4, SYS_TRACE_READ }
+
+# One event on the wire: syscall number, then result, 8 bytes each,
+# little-endian. trace_abi's EVENT_WIRE is this length.
+pub const TRACE_EVENT_LEN: i64 = 16
+
+# What one TraceRead copied. `bytes` is a multiple of TRACE_EVENT_LEN
+# (0 when the ring held nothing). `dropped` is the events discarded for
+# want of room since the previous read, then cleared.
+pub struct TraceDrain
+    bytes: i64
+    dropped: u64
+
+# Copy `pid`'s oldest events into `out`. Err(Inval) when `out` holds no
+# whole event, Err(Perm) without the trace capability, Err(Fault) when
+# `out` is not writable, Err(NoSys) off Harland. The caller owns `out`.
+pub fn trace_read(pid: u64, out: [u8]) -> Result<TraceDrain, Errno>
+    if out.len < TRACE_EVENT_LEN
+        return Err(Errno.Inval)
+    platform_trace_read(pid, out)
+
+# A syscall's return as a Result: its value, or the errno it negated.
+fn checked(rc: i64) -> Result<i64, Errno>
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+# Eight little-endian bytes at the start of `raw`.
+fn load_u64_le(raw: [u8]) -> u64
+    var n: u64 = 0
+    for i in 0..8
+        if i < raw.len
+            n = n | ((raw[i] as u64) << (i * 8))
+    n
+
+[[target_os = "harland"]]
+fn platform_trace_read(pid: u64, out: [u8]) -> Result<TraceDrain, Errno>
+    var lost: [8]u8
+    let lost_bytes: [u8] = span_from_ptr<u8>(@lost[0], 8)
+    let rc: i64 = syscall4(
+        SYS_TRACE_READ, pid as i64, out.ptr as i64, out.len, lost_bytes.ptr as i64)
+    # The syscall writes both buffers. Reload them: the asm block names
+    # only the pointer registers.
+    black_box_bytes(out)
+    black_box_bytes(lost_bytes)
+    let n: i64 = checked(rc)?
+    Ok(TraceDrain { bytes: n, dropped: load_u64_le(lost_bytes) })
+
+[[target_os = "linux"]]
+fn platform_trace_read(pid: u64, out: [u8]) -> Result<TraceDrain, Errno>
+    Err(Errno.NoSys)

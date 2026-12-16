@@ -1,0 +1,65 @@
+# TraceRead (0xB12): copy one process's syscall events to the caller.
+#
+# rdi is the target pid, rsi the buffer, rdx its length in bytes, r10 an
+# optional pointer that receives the dropped count (0 to ignore). The
+# caller needs CAP_TYPE_TRACE with READ. The copy to the caller's pages
+# happens after the book lock is released. docs/TRACING.md, "Syscall trace".
+
+import ritzlib.span { span_from_ptr }
+import cap.table { cap_process_has }
+import cap.types { CAP_TYPE_TRACE, CAP_RIGHT_READ }
+import mm.uptr { uptr_check_write }
+import proc.table { proc_current_pid }
+import syscall.errno { Errno }
+import trace.log { trace_read }
+import trace_abi.book { drain_room }
+import trace_abi.event { SyscallEvent }
+import trace_abi.ring { TracePermit, TraceReader, TRACE_CAP, allow_read }
+import trace_abi.wire { EVENT_WIRE, event_store, store_u64 }
+
+# Events between the lock and the caller's buffer. TraceRead is not
+# SYS_LOCAL, so only the BSP runs it and one buffer is enough.
+var g_trace_stage: [TRACE_CAP]SyscallEvent
+var g_trace_raw: [TRACE_CAP * EVENT_WIRE]u8
+
+fn permit_of(pid: u64) -> TracePermit
+    if cap_process_has(pid as u32, CAP_TYPE_TRACE, CAP_RIGHT_READ)
+        return TracePermit.Held
+    TracePermit.Denied
+
+# Bytes written, or -errno. A denied read writes nothing and leaves the ring.
+pub fn sys_trace_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let events: i64 = drain_room(rdx as i64 / EVENT_WIRE)
+    let bytes: i64 = events * EVENT_WIRE
+    let me: u64 = proc_current_pid()
+    let reader: TraceReader = TraceReader { pid: me, permit: permit_of(me) }
+    if not allow_read(reader, rdi)
+        return Errno.Perm as i64
+    if bytes > 0 and uptr_check_write(rsi as *u8, bytes as u64) != 0
+        return Errno.Fault as i64
+    if r10 != 0 and uptr_check_write(r10 as *u8, 8) != 0
+        return Errno.Fault as i64
+    if events == 0
+        return 0
+    let stage: [SyscallEvent] = span_from_ptr<SyscallEvent>(@g_trace_stage[0], events)
+    let raw: [u8] = span_from_ptr<u8>(@g_trace_raw[0], TRACE_CAP * EVENT_WIRE)
+    match trace_read(reader, rdi, stage)
+        Err(_) => Errno.Perm as i64
+        Ok(drained) =>
+            var i: i64 = 0
+            while i < drained.count
+                if not event_store(raw, i * EVENT_WIRE, stage[i])
+                    return Errno.Fault as i64
+                i += 1
+            let wrote: i64 = drained.count * EVENT_WIRE
+            if wrote > 0
+                let dest: [u8] = span_from_ptr<u8>(rsi as *u8, wrote)
+                dest.copy_from(raw[0..wrote])
+            if r10 != 0
+                var dropb: [8]u8
+                let drop_bytes: [u8] = span_from_ptr<u8>(@dropb[0], 8)
+                if not store_u64(drop_bytes, 0, drained.dropped)
+                    return Errno.Fault as i64
+                let dout: [u8] = span_from_ptr<u8>(r10 as *u8, 8)
+                dout.copy_from(drop_bytes)
+            wrote

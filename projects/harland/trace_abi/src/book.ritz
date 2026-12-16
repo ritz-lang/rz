@@ -1,0 +1,70 @@
+# trace_abi.book: one event ring per process-table slot.
+#
+# The kernel records on the caller's slot and reads by pid. A slot whose
+# pid changes starts again, so a reused slot does not hand out the previous
+# process's events. docs/TRACING.md, "Syscall trace".
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import trace_abi.event { SyscallEvent }
+import trace_abi.ring { Drain, EventRing, TraceError, TraceReader, allow_read, TRACE_CAP }
+
+# Process-table slots. The kernel's table is the same size.
+pub const TRACE_SLOTS: i64 = 128
+
+pub struct TraceBook
+    rings: [TRACE_SLOTS]EventRing
+    pids: [TRACE_SLOTS]u64
+
+impl TraceBook
+    # No process has a ring yet.
+    pub fn new() -> TraceBook
+        var book = TraceBook { pids: [0; TRACE_SLOTS] }
+        for i in 0..TRACE_SLOTS
+            book.rings[i] = EventRing.new()
+        book
+
+    # Record `ev` on slot `slot` for `pid`. A slot that held another pid
+    # drops that ring first. A slot outside the table is ignored.
+    pub fn record_at(self: @&TraceBook, slot: i64, pid: u64, ev: SyscallEvent)
+        if slot < 0 or slot >= TRACE_SLOTS or pid == 0
+            return
+        if self.pids[slot] != pid
+            self.pids[slot] = pid
+            self.rings[slot] = EventRing.new()
+        self.rings[slot].record(ev)
+
+    # Dispatches `pid` has made, including events its ring dropped.
+    # 0 when `pid` has no slot.
+    pub fn calls(self: @TraceBook, pid: u64) -> u64
+        match self.find(pid)
+            Some(slot) => self.rings[slot].calls()
+            None => 0
+
+    # `pid`'s events, oldest first, when `reader` is allowed. Denied
+    # writes nothing. An unknown pid with the capability yields an empty
+    # drain.
+    pub fn read_pid(self: @&TraceBook, reader: TraceReader, pid: u64, out: [SyscallEvent]) -> Result<Drain, TraceError>
+        match self.find(pid)
+            Some(slot) => self.rings[slot].read(reader, pid, out)
+            None =>
+                # The capability is still required. Nothing is written.
+                if not allow_read(reader, pid)
+                    return Err(TraceError.Denied)
+                Ok(Drain { count: 0, dropped: 0 })
+
+    fn find(self: @TraceBook, pid: u64) -> Option<i64>
+        if pid == 0
+            return None
+        for i in 0..TRACE_SLOTS
+            if self.pids[i] == pid
+                return Some(i)
+        None
+
+# How many events a caller buffer of `cap` can hold: at most TRACE_CAP.
+pub fn drain_room(cap: i64) -> i64
+    if cap < 0
+        return 0
+    if cap > TRACE_CAP
+        return TRACE_CAP
+    cap

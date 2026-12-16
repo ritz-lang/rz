@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, syscalls |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -36,6 +36,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/io_read_bytes` | File | ProcIoReadBytes | file bytes it has read since it started |
 | `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
 | `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
+| `/sys/proc/<pid>/syscalls` | File | ProcSyscalls | syscalls it has made since it started |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, isolated, forwards |
@@ -164,6 +165,13 @@ forward. `/sys/syscall` lists the registered syscalls by number, so
 
 shows which syscalls a workload sends to the BSP. The numbers are
 `ritzlib.harland.abi`'s `Syscall` values in decimal (`Read`, 0x101, is 257).
+
+## Syscall totals
+
+`/sys/proc/<pid>/syscalls` counts every dispatch that process has made
+since it started, including calls the per-process event ring dropped
+([TRACING.md](TRACING.md)). dash's SYSCALLS column reads this file. It is
+not the capability-gated event ring, and it is not a forwarding counter.
 
 ## The driver a PCI device is bound to
 
