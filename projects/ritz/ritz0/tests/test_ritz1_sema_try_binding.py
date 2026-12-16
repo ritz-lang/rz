@@ -3,7 +3,7 @@
 THE GAP
 
 Sema bound an unannotated `let x = f()?` untyped: sema_expr_ty had no
-EXPR_TRY case.  So sema_bool_kind answered BK_UNSURE for a field or method of
+EXPR_TRY case.  So sema_bool_kind answered BoolKind.Unsure for a field or method of
 x, and bool_check refused `if x.b` / `if not x.m()` with "ritz1 cannot tell
 that it is" (angelo's src/loader/ttf.ritz:184-187, `let offset_table =
 parse_offset_table(@&reader)?` then `if not offset_table.is_truetype()`).
