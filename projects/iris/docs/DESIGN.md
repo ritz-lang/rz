@@ -13,8 +13,8 @@ written in Ritz's own shape: an indented tree of plain function calls, enums for
 messages, and no closures, hooks or garbage collector.
 
 This replaces `projects/iris/DESIGN.md`, which described Iris as Tempest's CSS
-render tree. That code (17 files, 4 tests, `i32` constants for enums) is
-superseded; §11 says what survives.
+render tree. That code (17 files, 4 tests, `i32` constants for enums) was
+deleted; §11 says what became of it.
 
 ## 1. Decisions (accepted 2026-12-05)
 
@@ -583,19 +583,23 @@ L2 is AGAST #5760 (ritz0 refuses it; ritz1 miscompiles it), L3 is #5761 (no
 generic traits in either parser) and R1 is #5762 (ritzlib has only `f64`
 `floor`/`round`, and no `min`/`max`/`clamp`).
 
-## 11. What happens to the existing Iris code
+## 11. What happened to the old Iris code
 
-The current `lib/` (style types as `i32` constants, a block-layout start, a
-render-node tree and a layer stub) predates the standard and models a CSS
-cascade, not an app toolkit. It is replaced, not migrated:
+The old `lib/` (style types as `i32` constants, a block-layout start, a
+render-node tree, a layer stub, and hit testing and paint that never built),
+the `iris` demo binary in `src/main.ritz` and their four tests predated the
+standard and modelled a CSS cascade, not an app toolkit. They were replaced,
+not migrated, and are deleted; Iris is now `lib/core/` and `lib/ui/` only.
 
-- `lib/layout/box.ritz`'s box model and `lib/composite/layer.ritz`'s idea of
-  layers for transforms and opacity carry into `iris.core` as typed enums and
-  structs.
-- `lib/style/` (computed CSS styles) moves to Tempest's side of the line, when
-  Tempest's lowering is built (milestone I9).
-- The root `DESIGN.md` is deleted in favour of this document, and the README is
-  rewritten to describe Iris as the UI toolkit.
+- The box model became `iris.core.geom` (`Size`, `Rect`, `Insets`, `Length`)
+  and `iris.core.style`'s `Style`, as typed enums and structs. The layer
+  stub's transforms and opacity have no counterpart yet: nothing needs them.
+- `lib/style/` (computed CSS styles) had nothing left to move. Tempest keeps
+  its own computed styles (`tempest/lib/styles/`) and lowers its CSS boxes
+  onto `iris.core` (`tempest/lib/layout/flow.ritz`), and no package imported
+  the old modules.
+- The root `DESIGN.md` was deleted in favour of this document, and the README
+  and `AGENT.md` describe Iris as the UI toolkit.
 
 ## 12. Milestones
 
