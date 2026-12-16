@@ -430,8 +430,8 @@ def test_destructured_field_widens_by_its_type(compile_with, ty, compiler):
     _refused(compile_with, compiler, f"widen_{ty}", prog, ["P", "G"])
 
 
-# The ticket's program, verbatim.
-TICKET_3217 = """\
+# A u8 field holding 200 next to an i32: refused like every named struct.
+NARROW_FIELD = """\
 struct P
     a: u8
     n: i32
@@ -447,8 +447,8 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", RITZ1S)
-def test_ticket_3217_program(compile_with, compiler):
-    _refused(compile_with, compiler, "ticket_3217", TICKET_3217, ["P"])
+def test_a_u8_and_i32_struct_is_refused(compile_with, compiler):
+    _refused(compile_with, compiler, "narrow_field", NARROW_FIELD, ["P"])
 
 
 # The boundary: a tuple (a nameless tuple literal, a fn's tuple return, and a

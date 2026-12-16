@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy the native tools a build calls, and the shared libraries they load,
-# into <dest> at their own paths (AGAST #4822).
+# into <dest> at their own paths.
 #
 #   bash projects/builder/collect_toolchain.sh <dest> <tool>...
 #

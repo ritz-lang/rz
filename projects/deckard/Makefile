@@ -6,7 +6,7 @@
 # deckard passes the compiler explicitly, as rythoz and z8 do: the host's
 # self-hosted ritz1 cannot yet emit its object and string layers, while the
 # builder image's compiler can. ritz0 builds and tests it here; the builder
-# matrix treats ritz1 as non-gating until that is fixed (epic #5194).
+# matrix treats ritz1 as non-gating until that is fixed.
 COMPILER := ritz0
 
 .PHONY: build test

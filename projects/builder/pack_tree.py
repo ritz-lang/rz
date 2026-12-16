@@ -63,7 +63,7 @@ PACKED = {
 # Dockerfile's runtime stage.
 PACKAGES_DIR = "packages"
 
-# rllvm, razm and rld (#4812), built once here: the image's RITZ_RLLVM,
+# rllvm, razm and rld, built once here: the image's RITZ_RLLVM,
 # RITZ_RAZM and RITZ_RLD
 # (/rz/producers/<tool>). An object's CAS key holds its producer's sha256
 # (producers.obj_identity), so a harland-user archive's stamp holds in a

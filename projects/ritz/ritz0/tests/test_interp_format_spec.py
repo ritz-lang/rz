@@ -116,7 +116,7 @@ NOT_PRINTED = {
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(NOT_PRINTED))
-def test_a_valid_spec_is_refused_until_202(tmp_path, compiler, name):
+def test_a_valid_spec_not_printed_yet_is_refused(tmp_path, compiler, name):
     line, spec = NOT_PRINTED[name]
     _assert_refused(compiler, tmp_path, f"later_{name}", _prog(line), LATER_MSG(spec))
 

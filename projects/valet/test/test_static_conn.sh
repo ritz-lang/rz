@@ -1,12 +1,12 @@
 #!/bin/bash
 # test_static_conn.sh - static 416/403 say what valet does with the
-# connection (AGAST #3899)
+# connection
 #
 # static_send_416 and static_send_403 hard-coded "Connection: close", but
 # valet_try_static_raw kept the connection alive after them, so a pipelining
 # client's next request was still read and answered: the header lied
 # (RFC 9112 9.6: a server that sends "close" must close after it).  Both now
-# take valet's keep-alive decision, like the 404 (#2117).
+# take valet's keep-alive decision, like the 404.
 #
 # Tests, each one connection with everything pipelined in a single write:
 #   1  416, then a GET: both answered, the 416 says keep-alive
@@ -19,7 +19,7 @@
 # Exit only 0 or 1.
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1

@@ -1,13 +1,13 @@
 #!/bin/bash
-# Buddhafinger's Harland acceptance test (AGAST #4833, #4835; docs/
+# Buddhafinger's Harland acceptance test (docs/
 # BUDDHAFINGER_PROPOSAL.md, "Harland acceptance"): the editor, built by
 # ritz1, run from rzsh on the serial console under QEMU.
 #
-# The image is the packaged Indium image (AGAST #4834): every Harland
+# The image is the packaged Indium image: every Harland
 # [[bin]] of the workspace, built and staged by indium/tools/indium_build.py
 # as indium's Makefile stages them, with init in its shell mode (`-- mode=shell`
 # in harland/cmdline, as tools/test_shell_boot.sh in harland). Buddhafinger's
-# ritz.toml pins it to ritz1 (`[indium] compiler`, AGAST #5039), and its
+# ritz.toml pins it to ritz1 (`[indium] compiler`), and its
 # Harland ELFs are /bin/buddhafinger and /bin/bf-save-contract
 # (the save contract, platform/save_contract.ritz). tools/harland_console.py plays
 # one session per boot; the storage disk (the second virtio-blk: /var's
@@ -17,10 +17,10 @@
 #   first          edit, bare Escape, :w, :q, the shell's terminal state,
 #                  reopen, an empty save, kills before and after the write
 #   reboot         every file persisted; `:Files` lists the working
-#                  directory's files from / and from /var (AGAST #4947);
+#                  directory's files from / and from /var;
 #                  the save contract `run plain` and the old files `prepare
 #                  persist` / `prepare sync` write for the fault boots
-#                  (the former `contract` boot, folded in: AGAST #5058)
+#                  (the former `contract` boot, folded in)
 #   fault-persist  \harland\fault-persist: the persistent update fails; `:w`
 #                  says "not written", the buffer stays dirty and the old
 #                  file is what the running system reads; `bf-save-contract
@@ -85,9 +85,9 @@ else
     echo "boots: TCG (KVM unavailable)"
 fi
 
-# The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
+# The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
-# Its staged initramfs holds the editor (built by ritz1, #4813, #5039) and
+# Its staged initramfs holds the editor (built by ritz1) and
 # the save contract among every Harland bin the image ships.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -103,7 +103,7 @@ CONTRACT_ELF="$INITRAMFS_BIN/bf-save-contract.elf"
 for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init.elf"; do
     [ -f "$f" ] || { echo "FAIL: not in the packaged image: /bin/$(basename "$f" .elf)"; exit 1; }
 done
-# ritz0 can't build the editor (#4813): the stager hands it to ritz1
+# ritz0 can't build the editor: the stager hands it to ritz1
 # under ritz0, and a ritz1 compiler builds it as itself. This says so in the
 # log, and fails if buddhafinger's ritz.toml ever drops the pin.
 for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do
@@ -112,13 +112,13 @@ for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do
 done
 echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1"
 # Harland never sets CR4.OSXSAVE/XCR0, so a VEX or EVEX instruction is #UD
-# in any process (AGAST #4912, #4965: the builder's editor copied structs
-# with %ymm on an AVX-512 build host and died at startup). Every packaged
+# in any process (an editor built on an AVX-512 host copies structs with
+# %ymm and dies at startup). Every packaged
 # ELF, whichever compiler built it: no %ymm/%zmm/%k register, no v-prefixed
 # SSE-register op.
 command -v objdump >/dev/null || setup_error "objdump not found (binutils)"
 vex=0
-# /bin's programs and /test's fixtures alike (AGAST #5092): both run in ring
+# /bin's programs and /test's fixtures alike: both run in ring
 # 3, where a VEX/EVEX instruction is #UD.
 for f in "$INITRAMFS_BIN"/*.elf "$INITRAMFS_TEST"/*.elf; do
     hits="$(objdump -d --no-show-raw-insn "$f" \
@@ -177,7 +177,7 @@ boot() {
         echo "FAIL: [$session] kernel exception or panic on the serial console"
         brc=1
     fi
-    # A process the kernel killed for a fault (AGAST #4921): the editor died.
+    # A process the kernel killed for a fault: the editor died.
     if grep -aqF "[fault]" "$WORK/$session.log" 2>/dev/null; then
         echo "FAIL: [$session] a process faulted: $(grep -aF "[fault]" "$WORK/$session.log" | head -1 | tr -d '\r')"
         brc=1

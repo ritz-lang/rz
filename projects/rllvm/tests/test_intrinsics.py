@@ -303,7 +303,7 @@ entry:
     assert p.returncode == EXIT_UNSUPPORTED, p.stderr
 
 
-# --- immediate compares (AGAST #5055) --------------------------------------
+# --- immediate compares ---------------------------------------------------
 
 # An `icmp eq/ne` against a negative narrow constant. The register holds the
 # value zero-extended to 64 bits, so `i32 -12` must compare as 0xFFFFFFF4,

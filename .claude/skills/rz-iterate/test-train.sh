@@ -37,16 +37,16 @@ echo "$log"
 EOF
 chmod +x "$T/gate.sh"
 export RZ_TEST_DIR="$T" RZ_MAIN_WT="$M" RZ_TRAIN_WT="$T/train" RZ_GATE_SCRIPT="$T/gate.sh"
-# Never the real gate-logs: `land` reserves the slot there (AGAST #3365).
+# Never the real gate-logs: `land` reserves the slot there.
 export RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
 RES="$RZ_GATE_DIR/.train-reserved"
-# Never the real ritz-gate-train unit (AGAST #4151): the fake ssh below runs
+# Never the real ritz-gate-train unit: the fake ssh below runs
 # REMOTE_SH's `stop <name>` with the real systemctl, on this very machine.
 export RZ_TRAIN_NAME="test-train-$$"
 TR="$HERE/train.sh"
 fetch() { git -C "$M" fetch -q origin; }
 # gland: gate the train to gate (a passing fake gate) and land it.  Every
-# train with a car needs a full gate (AGAST #4580 item 9), KEPT cars too.
+# train with a car needs a full gate, KEPT cars too.
 gland() { bash "$TR" land "$(bash "$TR" gate 2>/dev/null)"; }
 
 # 1. One commit already on main: kept with its SHA, no gate, lands.
@@ -58,7 +58,7 @@ out="$(bash "$TR" land 2>&1)"; has "$out" "gate needed" "land refuses a KEPT tra
 out="$(gland 2>&1)"
 has "$out" "^MERGED +r1 ${s1:0:12} as ${s1:0:12}" "KEPT item lands with its own SHA"
 [[ "$(git -C "$M" rev-parse origin/main)" == "$s1" ]] && ok "origin/main is r1" || bad "origin/main is r1"
-# The land records the car in the latency journal (AGAST #5065): enqueue from
+# The land records the car in the latency journal: enqueue from
 # build, the gate span from the log, and the push are all numeric epochs.
 J="$RZ_GATE_DIR/latency.tsv"
 rec="$(awk -F'\t' -v s="$s1" \
@@ -85,7 +85,7 @@ out="$(bash "$TR" land "$log" 2>&1)"; has "$out" "did not pass" "land refuses a 
 echo x > "$T/train/d"; git -C "$T/train" commit -qam stray
 out="$(bash "$TR" land 2>&1)"; has "$out" "moved since build" "land refuses a moved worktree"
 git -C "$T/train" reset -q --hard HEAD~1
-# Re-gating a red train 1 is explicit (AGAST #4156: plain `gate` says fail it).
+# Re-gating a red train 1 is explicit (plain `gate` says fail it).
 log="$(bash "$TR" gate 1)"
 out="$(bash "$TR" land "$log" 2>&1)"
 has "$out" "^MERGED +r2 " "r2 merged"; has "$out" "^MERGED +r4 " "r4 merged"
@@ -132,10 +132,10 @@ fetch; s7="$(room r7 d D7 origin/main~1)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "r7:$s7" >/dev/null 2>&1; log="$(bash "$TR" gate)"
 s8="$(room r8 c C8)"; git -C "$M" push -q origin "$s8:refs/heads/main"; git -C "$M" checkout -q main
 out="$(bash "$TR" land "$log" 2>&1)"; has "$out" "main moved" "land refuses when main moved"
-# The train's gate asks run-gate.sh for train priority (AGAST #3317).
+# The train's gate asks run-gate.sh for train priority.
 has "$(cat "$log")" "^TRAIN=1$" "train.sh gate sets RZ_GATE_TRAIN=1"
 
-# 6. The slot is reserved between `land` and the next `gate` (AGAST #3365).
+# 6. The slot is reserved between `land` and the next `gate`.
 # Real run-gate.sh from here on, with systemd-run/systemctl stubbed as in
 # test-run-gate.sh: the stub runs the unit in the foreground and marks it
 # active in $RZ_TEST_ACTIVE while it runs.
@@ -162,15 +162,15 @@ exit $rc
 STUB
 cat > "$T/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
-# `stop <unit>` is logged and ends the fake unit (AGAST #4151).
+# `stop <unit>` is logged and ends the fake unit.
 if [[ " $* " == *" stop "* ]]; then
     echo "stop ${!#}" >> "$RZ_TEST_DIR/systemctl-log"; rm -f "$RZ_TEST_ACTIVE/${!#}"; exit 0
 fi
 [[ -n "${!#}" && -e "$RZ_TEST_ACTIVE/${!#}" ]] && exit 0
 exit 3
 STUB
-# No process of this host is stuck: run-gate.sh's D-state check (AGAST #6088)
-# reads ps, and a stuck process here must not fail the train's tests.
+# No process of this host is stuck: run-gate.sh's D-state check reads ps,
+# and a stuck process here must not fail the train's tests.
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/ps"
 chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps"
 RG="$HERE/run-gate.sh"
@@ -207,7 +207,7 @@ grep -q "reserved for the merge train" "$(logof rroom)" && ok "the room gate's l
     || bad "the room gate's log says why it waits"
 bash "$TR" build "r10:$s10" "r11:$s11" >/dev/null 2>&1
 gstart="$(date +%s)"
-# #4420: a caller's `.gate-log-name` in the worktree the gate tests must not
+# A caller's `.gate-log-name` in the worktree the gate tests must not
 # outlive the gate, or `adele room rm` of that worktree refuses it at teardown.
 pre22="$(git -C "$T/train" status --porcelain)"
 printf 'gate-logs/stale-1.log\n' > "$T/train/.gate-log-name"
@@ -216,7 +216,7 @@ log="$(RZ_GATE_SCRIPT="$RG" RZ_TEST_NAME=T RZ_GATE_CMD="$rec; ls -A \"\$RZ_DIR\"
 [[ ! -e "$T/train/.gate-log-name" && "$(git -C "$T/train" status --porcelain)" == "$pre22" ]] \
     && ok "the train's gate leaves no .gate-log-name in its worktree (#4420)" \
     || bad "the train's gate leaves no .gate-log-name in its worktree (#4420)"
-# The train's gate reserves the slot again as it ends (AGAST #3427): the room
+# The train's gate reserves the slot again as it ends: the room
 # gate keeps waiting through the gap before `land`.
 sleep 0.5
 t="$(cat "$RES" 2>/dev/null)"
@@ -249,7 +249,7 @@ for v in "$(( $(date +%s) - 601 ))" "$(( $(date +%s) + 3600 ))" garbage ""; do
 done
 
 # 6d. A train that needs no gate drops the reservation: no train gate is
-# coming.  Only a train with no car needs none (AGAST #4580): here its one
+# coming.  Only a train with no car needs none: here its one
 # item is already on main.
 date +%s > "$RES"
 fetch; git -C "$M" checkout -q main
@@ -258,10 +258,10 @@ has "$out" "n=0 gate=not-needed" "a train with no car needs no gate"
 [[ ! -e "$RES" ]] && ok "building a gate=not-needed train drops the reservation" \
     || bad "building a gate=not-needed train drops the reservation"
 
-# 7. Touched packages (AGAST #3363): `pkgs list` names the workspace packages
-# a train touches, for the gate's PKGS preview line.  The gate itself adds no
-# package-test step: its test-all job tests every package (AGAST #3969), and
-# `pkgs test` with its PRE-EXISTING base re-run is retired (AGAST #3970).
+# 7. Touched packages: `pkgs list` names the workspace packages a train
+# touches, for the gate's PKGS preview line.  The gate itself adds no
+# package-test step: its test-all job tests every package, and there is no
+# `pkgs test` with a PRE-EXISTING base re-run.
 fetch; git -C "$M" checkout -q --detach origin/main
 for d in projects/ritz projects/harland projects/harland/boot projects/ritzunit/inventory \
          projects/oldbad projects/lexis projects/ritz-lsp projects/prism; do
@@ -309,10 +309,10 @@ out="$(cd "$T/train" && bash "$PK" pkgs list "$tb" 2>&1)"
     || { bad "list: a ritzlib change selects no ritzlib/tests that doesn't exist"; echo "$out" | sed 's/^/     | /'; }
 
 
-# 8. A ritzunit or test-runner change selects every package (AGAST #3735).
-# ritzunit is linked into every test binary (ritz0/test_runner.py), so #2072,
-# a ritzunit-only change, broke ritzlib/tests and zeus while its gate tested
-# only ritzunit.  Such a train tests what `rz test --all` sweeps: [workspace]
+# 8. A ritzunit or test-runner change selects every package.
+# ritzunit is linked into every test binary (ritz0/test_runner.py), so a
+# ritzunit-only change can break ritzlib/tests or zeus while a gate of ritzunit
+# alone passes.  Such a train tests what `rz test --all` sweeps: [workspace]
 # members minus [workspace.exclude], projects/ritz included.
 fetch; git -C "$M" checkout -q --detach origin/main
 for d in projects/ritzunit projects/ritz/ritzlib/tests projects/ritz/examples/ex1 bench/b1; do
@@ -336,10 +336,10 @@ out="$(cd "$T/train" && bash "$PK" pkgs list "$tb" 2>&1)"
     && ok "list: a nested package under ritzunit is only itself" \
     || { bad "list: a nested package under ritzunit is only itself"; echo "$out" | sed 's/^/     | /'; }
 
-# 9. Nested packages under projects/ritz (AGAST #3909).  The compiler package
-# projects/ritz is left to build-all + bootstrap, but ci-local runs no package
-# nested in it: #3880 broke ritzlib/tests and its train (ritzlib only) listed
-# nothing under projects/ritz.  A ritzlib change selects ritzlib/tests; any
+# 9. Nested packages under projects/ritz.  The compiler package projects/ritz
+# is left to build-all + bootstrap, but ci-local runs no package nested in it,
+# so a ritzlib-only train that listed nothing under projects/ritz would test
+# nothing.  A ritzlib change selects ritzlib/tests; any
 # other non-excluded package under projects/ritz is tested as its own.
 # lsr <files...>: pkgs list for a one-room train touching <files>, one line.
 lsr() { train "$@"; (cd "$T/train" && bash "$PK" pkgs list "$tb" 2>&1) | tr '\n' ' '; }
@@ -363,8 +363,8 @@ train projects/ritz/ritzlib/net.ritz
 log="$(bash "$TR" gate 2>/dev/null)"
 has "$(cat "$log")" "^AFTER=$" "a ritzlib-only train adds no package-test step to its gate"
 
-# 10. Stacked trains (AGAST #3809).  A train stacks on a gating train's tail
-# (`build --next`) and lands after it.  No car cap (AGAST #6133): every car
+# 10. Stacked trains.  A train stacks on a gating train's tail
+# (`build --next`) and lands after it.  No car cap: every car
 # with no train gate below it rides one train.
 st1() { cat "$(git -C "$T/train" rev-parse --absolute-git-dir)/RZ_TRAIN"; }
 tipof() { sed -nE "s/^TRAIN $1 .*tip=([0-9a-f]{12}).*/\1/p" <<<"$2"; }
@@ -401,7 +401,7 @@ has "$out" "^MERGED +sb2 " "train 2 lands after train 1"
 [[ "$(git -C "$M" rev-parse --short=12 origin/main)" == "$t2" ]] && ok "main is train 2's tail" || bad "main is train 2's tail"
 out="$(bash "$TR" land 2>&1)"; has "$out" "no train built" "nothing left to land"
 
-# 10b. No car cap (AGAST #6133): 10 cars are one train, and one gate on its
+# 10b. No car cap: 10 cars are one train, and one gate on its
 # tip lands all 10.
 fetch; git -C "$M" checkout -q main; b10="$(git -C "$M" rev-parse origin/main)"
 items=(); for i in 0 1 2 3 4 5 6 7 8 9; do items+=("sc$i:$(room "sc$i" "s/c$i" "C$i")"); done
@@ -443,7 +443,7 @@ out="$(bash "$TR" build "sx:$x" "sy:$y" "sz:$z" 2>&1)"
 has "$out" "^CONFLICT +sy ${y:0:12} with sx on s/x$" "CONFLICT names the train car and file"
 has "$out" "^CONFLICT +sz ${z:0:12} with main on a$" "a conflict with no train car names main"
 
-# 10e. A multi-slice room (AGAST #4382): one branch, one REAP per slice, so
+# 10e. A multi-slice room: one branch, one REAP per slice, so
 # the branch tip has moved on when a later slice boards, and every earlier
 # slice is on main (or in a train) under the train's cherry-picked SHA.  Each
 # slice must board as it arrives; a multi-commit car with two genuinely
@@ -488,8 +488,7 @@ has "$out" "^MERGED +mslice ${m4:0:12} as " "slice 4 of 4 lands"
 [[ "$(git -C "$M" show origin/main:sl/mslice-4)" == "mslice slice 4" ]] \
     && ok "all 4 slices are on main" || bad "all 4 slices are on main"
 # 10f. 3 slices, slice 1 landed, slice 2 gating in train 1, slice 3 arrives:
-# the count is over unlanded, untrained commits, so it boards (the shape of
-# the ritz-task-202 repro).
+# the count is over unlanded, untrained commits, so it boards.
 fetch; git -C "$M" checkout -q main
 tbase="$(git -C "$M" rev-parse origin/main~1)"
 git -C "$M" checkout -q --detach "$tbase"; git -C "$M" checkout -q -b tslice
@@ -533,7 +532,7 @@ has "$out" "^APPLIED +uslice ${u2:0:12} as " \
 out="$(bash "$TR" land "$(bash "$TR" gate)" 2>&1)"
 has "$out" "^MERGED +uslice ${u2:0:12} as " "the named slice lands"
 
-# 11. Speculative gates (AGAST #3988): train 2 gates on a remote host, on
+# 11. Speculative gates: train 2 gates on a remote host, on
 # train 1's tail, while train 1 gates here.  The remote side is a clone of
 # origin; the fake ssh runs the command line locally the way sshd would
 # (one string, re-parsed by a shell), and the fake gate stands in for the
@@ -543,7 +542,7 @@ cat > "$T/bin/fakessh" <<'EOF'
 host="$1"; shift
 echo "$host $*" >> "$RZ_TEST_DIR/ssh-log"
 [[ -e "$RZ_TEST_DIR/ssh-down" ]] && { echo "ssh: connect to host $host: refused" >&2; exit 255; }
-# ssh-flaky: every other connection fails (a slow host, AGAST #4318).
+# ssh-flaky: every other connection fails (a slow host).
 if [[ -e "$RZ_TEST_DIR/ssh-flaky" ]]; then
     if [[ "$(cat "$RZ_TEST_DIR/ssh-flaky")" == 1 ]]; then
         echo 0 > "$RZ_TEST_DIR/ssh-flaky"; echo "ssh: connect to host $host: timed out" >&2; exit 255
@@ -551,7 +550,7 @@ if [[ -e "$RZ_TEST_DIR/ssh-flaky" ]]; then
     echo 1 > "$RZ_TEST_DIR/ssh-flaky"
 fi
 # ssh-wait-err holds N > 0: the next N remote waits fail with exit 1, an
-# error in the wait itself, not a verdict (AGAST #5001).
+# error in the wait itself, not a verdict.
 if [[ -e "$RZ_TEST_DIR/ssh-wait-err" && " $* " == *" -- wait "* ]]; then
     n="$(cat "$RZ_TEST_DIR/ssh-wait-err")"
     if [[ $n -gt 0 ]]; then
@@ -559,9 +558,9 @@ if [[ -e "$RZ_TEST_DIR/ssh-wait-err" && " $* " == *" -- wait "* ]]; then
     fi
 fi
 # The remote user's own HOME (its venv lives there), and a login shell's
-# PATH: /etc/profile resets it, so no venv on it (AGAST #4025).
+# PATH: /etc/profile resets it, so no venv on it.
 # Each host has its own gate dir, and its own host.env if the test wrote one
-# (AGAST #4031: `free` reads them).
+# (`free` reads them).
 export RZ_GATE_DIR="$RZ_TEST_DIR/gates-$host" RZ_TEST_HOST="$host"
 if [[ -e "$RZ_TEST_DIR/host-$host.env" ]]; then
     unset RZ_GATE_SLOTS RZ_TRAIN_SLOTS; export RZ_HOST_ENV="$RZ_TEST_DIR/host-$host.env"
@@ -572,7 +571,7 @@ chmod +x "$T/bin/fakessh"
 # The remote host's gate venv: a python3 whose `import pytest` works unless
 # no-pytest exists.  Any other -c runs the real python3, with the host's
 # rsite-<host> on its path if there is one: hand-made dist-infos for the
-# requirements.lock check (AGAST #4583).
+# requirements.lock check.
 mkdir -p "$T/rhome/dev/.venv/bin"
 cat > "$T/rhome/dev/.venv/bin/python3" <<EOF
 #!/bin/sh
@@ -587,7 +586,7 @@ EOF
 chmod +x "$T/rhome/dev/.venv/bin/python3"
 # The fake gate can --wait too: exit with the log's verdict.  A log with no
 # EXIT is a gate still queued for a slot: while queued-polls holds N > 0,
-# --wait exits RZ_FAKE_QUEUED_RC (not 124: #4025) and counts down; at 0 the
+# --wait exits RZ_FAKE_QUEUED_RC (not 124) and counts down; at 0 the
 # gate "ends" with EXIT=0.  The log records the python3 the gate would run.
 cat > "$T/gate.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -597,7 +596,7 @@ if [[ "$1" == --wait ]]; then
         n="$(cat "$RZ_TEST_DIR/queued-polls" 2>/dev/null || echo 0)"
         if [[ $n -gt 0 ]]; then
         echo $((n - 1)) > "$RZ_TEST_DIR/queued-polls"
-        # RZ_FAKE_GROW: the gate is mid-run, its log advancing (AGAST #4318).
+        # RZ_FAKE_GROW: the gate is mid-run, its log advancing.
         [[ -n "${RZ_FAKE_GROW:-}" ]] && echo "tests/x.py ... [$n%]" >> "$2"
         exit "${RZ_FAKE_QUEUED_RC:-1}"
     fi
@@ -615,9 +614,9 @@ export RZ_TRAIN_SSH="$T/bin/fakessh" RZ_TRAIN_HOSTS=hostx RZ_TRAIN_LOCAL=localbo
 export RZ_TRAIN_QUEUED_PAUSE=0
 RW="$T/remote-train"
 oref() { git -C "$M" ls-remote origin "refs/heads/rz-train/$1" | cut -f1; }
-# The deepest SPEC: train 1 can have one too now (AGAST #4422).
+# The deepest SPEC: train 1 can have one too.
 specof() { bash "$TR" show 2>/dev/null | sed -n 's/^SPEC=//p' | tail -1; }
-# rw_of <k>: the remote worktree train k gates in (AGAST #4031: one per slot).
+# rw_of <k>: the remote worktree train k gates in (one per slot).
 rw_of() {
     local w; w="$(bash "$TR" show 2>/dev/null | sed -n "s/^== train $1 //p")"
     if [[ "$w" == "$T/train" ]]; then echo "$RW"; else echo "$RW-${w##*-}"; fi
@@ -631,7 +630,7 @@ out="$(bash "$TR" gate --next 2>&1)"; has "$out" "no train" "gate --next with no
 two pa s/pa; bash "$TR" build "pa1:$c1" "pa2:$c2" >/dev/null 2>&1
 mb="$(git -C "$M" rev-parse origin/main)"
 t1="$(git -C "$T/train" rev-parse HEAD)"
-# Train 1 gates remotely too (AGAST #4422); plain `gate` stays the local path.
+# Train 1 gates remotely too; plain `gate` stays the local path.
 log1="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
 [[ $rc -eq 0 && "$log1" == "$RZ_GATE_DIR/"*"@hostx.log" ]] && ok "gate --next gates train 1 on hostx (a remote SPEC)" \
     || { bad "gate --next gates train 1 on hostx (rc=$rc, '$log1')"; sed 's/^/     | /' "$T/err"; }
@@ -656,7 +655,7 @@ llog="$(bash "$TR" gate --next 2>"$T/err")"; rc=$?
     || bad "the remote train worktree is at train 2's tip"
 rlog="$(specof | cut -d' ' -f3)"
 has "$(cat "$rlog" 2>/dev/null)" "^TRAIN=1$" "the remote gate has train priority (RZ_GATE_TRAIN=1)"
-# Against main, train 1's base, not train 1's tail (AGAST #4151): a pass of
+# Against main, train 1's base, not train 1's tail: a pass of
 # train 2 lands train 1 too, so its gate must test train 1's packages.
 has "$(cat "$rlog" 2>/dev/null)" "^AFTER=$" "the remote gate adds no package-test step (AGAST #3970)"
 has "$(cat "$rlog" 2>/dev/null)" "^GBASE=$mb$" "the remote gate's diff base is main, train 1's base"
@@ -688,8 +687,8 @@ has "$out" "^MERGED +pb2 " "train 2 lands on the remote verdict"
 [[ -z "$(oref "${t2:0:12}")" ]] && ok "landing deletes the rz-train ref" || bad "landing deletes the rz-train ref"
 
 # 11a-fallback. Train 1 gates here when no remote host has a free train slot
-# (AGAST #4422: plain `gate` is the local fallback; the reason is on stderr),
-# but only if this host is in RZ_TRAIN_HOSTS (AGAST #5051): a list that leaves
+# (plain `gate` is the local fallback; the reason is on stderr), but only if
+# this host is in RZ_TRAIN_HOSTS: a list that leaves
 # it out (Aaron's skronk-only rule) means no gate here, not a fallback one.
 fetch; git -C "$M" checkout -q main
 printf 'RZ_GATE_SLOTS=1\nRZ_TRAIN_SLOTS=1\n' > "$T/host-hostx.env"
@@ -810,7 +809,7 @@ has "$out" "^DISCARDED speculative gate on hostx for ${t2:0:12} " "discard drops
     || bad "discard deletes the ref and the SPEC line"
 out="$(bash "$TR" land "$(bash "$TR" gate)" 2>&1)"; has "$out" "^MERGED +db2 " "the train then gates and lands here"
 
-# 11e. The remote login shell has no venv on PATH (AGAST #4025): the gate
+# 11e. The remote login shell has no venv on PATH: the gate
 # runs the host's venv python3, and `start` refuses before taking a slot
 # when that python3 can't import pytest.
 fetch; git -C "$M" checkout -q main
@@ -833,7 +832,7 @@ has "$(cat "$rlog" 2>/dev/null)" "^PYTHON=$T/rhome/dev/\.venv/bin/python3$" \
     "the remote gate runs with the host's ~/dev/.venv first on PATH"
 
 # 11f. A remote gate still queued for a slot (no EXIT yet, its waiter alive)
-# is still running, whatever code its --wait slice ended with (AGAST #4025).
+# is still running, whatever code its --wait slice ended with.
 sed -i '/^EXIT=/d' "$rlog"
 printf 'UNIT=rz-test-4025-no-such-unit\nWAITING for a gate slot, queue position 2 now\n' >> "$rlog"
 sleep 300 & qpid=$!
@@ -846,8 +845,8 @@ out="$(timeout 60 bash "$TR" wait "$llog" 2>&1)"; rc=$?
     || bad "wait polled the queued gate until its verdict ($(grep -c -- '-- wait ' "$T/ssh-log") polls)"
 kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
 
-# 11g. A remote gate's slice is no verdict until its log has EXIT= (AGAST
-# #4116: `wait` printed EXIT=none mid-gate).  Two slices that time out (124)
+# 11g. A remote gate's slice is no verdict until its log has EXIT= (never
+# EXIT=none mid-gate).  Two slices that time out (124)
 # and then EXIT=0: wait keeps waiting.
 polls() { grep -c -- '-- wait ' "$T/ssh-log"; }
 sed -i '/^EXIT=/d' "$rlog"; echo 2 > "$T/queued-polls"; : > "$T/ssh-log"
@@ -867,8 +866,8 @@ out="$(timeout 60 bash "$TR" wait "$llog" 2>&1)"; rc=$?
 [[ $rc -eq 98 && "$(polls)" == 5 ]] && has "$out" "EXIT=none" "a remote gate that dies with no verdict exits 98 after 5 polls, not a hang" \
     || bad "a remote gate that dies with no verdict exits 98 after 5 polls, not a hang (rc=$rc, $(polls) polls)"
 rm -f "$T/queued-polls" "$(dirname "$rlog")/.gate-queue"; echo EXIT=0 >> "$rlog"
-# 11h. A remote wait runs the run-gate.sh of the slot's own tree (AGAST
-# #4247): train 2 gates in remote-train-<s>, and on a host where slot 1
+# 11h. A remote wait runs the run-gate.sh of the slot's own tree: train 2
+# gates in remote-train-<s>, and on a host where slot 1
 # never ran there is no remote-train, so the slot-1 tree's script is no
 # verdict (98).  RZ_REMOTE_GATE=- (the default) picks the tree's own script;
 # only train 2's tree has one here.
@@ -887,8 +886,8 @@ grep -q -- "-- wait $rw2 - " "$T/ssh-log" && ok "the remote wait names the slot'
 mv "$g2" "$T/run-gate.sh.4247"; [[ -e "$g2.aside" ]] && mv "$g2.aside" "$g2"
 [[ -e "$T/remote-train.aside" ]] && mv "$T/remote-train.aside" "$RW"
 
-# 11i. A remote gate that outlives the old 5-poll cap (AGAST #4318: EXIT=none
-# twice with pytest still running).  Each --wait slice ends early with no
+# 11i. A remote gate that outlives 5 polls (never EXIT=none while pytest
+# still runs).  Each --wait slice ends early with no
 # EXIT= (its `systemctl is-active` missed the unit: 98), more than 5 times in
 # a row; while the unit is still active, its state is unknown, or the log
 # still grows, wait keeps polling to the verdict.  Only a stopped unit whose
@@ -949,12 +948,11 @@ wait4318 failed 99
 touch "$T/ssh-down"; wait4318 active 99; rm -f "$T/ssh-down"
 [[ $rc -eq 98 ]] && has "$out" "EXIT=none .*unreachable" "a host unreachable past the ssh retry budget is 98, saying unreachable" \
     || { bad "a host unreachable past the ssh retry budget is 98, saying unreachable (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
-# 11k. AGAST #5001: two bangerang train gates were called dead (EXIT=none,
-# unit stopped) while their units ran.  Each remote `wait` exited 1, never
-# 124: REMOTE_SH ran `exit 124` under set -e in a login shell, so bash ran
-# ~/.bash_logout with errexit on, and Ubuntu's `clear_console -q` fails
-# with no console over ssh: errexit turned every exit code into 1.  The
-# fake remote HOME gets that .bash_logout.  Six timed-out (124) slices,
+# 11k. A live train gate is never called dead (EXIT=none, unit stopped) for a
+# failing .bash_logout.  If REMOTE_SH ran `exit 124` under set -e in a login
+# shell, bash would run ~/.bash_logout with errexit on, and Ubuntu's
+# `clear_console -q` fails with no console over ssh: errexit would turn every
+# exit code into 1, never 124.  The fake remote HOME gets that .bash_logout.  Six timed-out (124) slices,
 # then EXIT=0: a verdict, never EXIT=none.
 printf '%s\n' '# Ubuntu skel: clear the console on logout (fails over ssh)' 'if [ -e "$RZ_TEST_DIR/rlogout-fails" ]; then' '    [ -x /bin/false ] && /bin/false' 'fi' > "$T/rhome/.bash_logout"
 touch "$T/rlogout-fails"
@@ -992,7 +990,7 @@ bash "$TR" land "$log1" >/dev/null 2>&1
 out="$(bash "$TR" land "$llog" 2>&1)"; has "$out" "^MERGED +eb2 " "the queued-then-passed remote verdict lands"
 
 # 11j. A remote gate log truncated mid-run keeps its identity in a trailer
-# next to the verdict (AGAST #4430): wait's SHA check and land read the LAST
+# next to the verdict: wait's SHA check and land read the LAST
 # SHA=, so a valid EXIT=0 isn't REFUSED for a lost header.  The stale first
 # SHA= stands for a header that survived the truncation.
 fetch; git -C "$M" checkout -q main
@@ -1008,7 +1006,7 @@ out="$(bash "$TR" wait "$llog" 2>&1)"; rc=$?
 out="$(bash "$TR" land "$llog" 2>&1)"
 has "$out" "^MERGED +ja2 " "land reads a truncated log's trailer SHA="
 
-# 11m. Re-gating a red train replaces its SPEC (AGAST #5285): `gate --next
+# 11m. Re-gating a red train replaces its SPEC: `gate --next
 # <host> <k>` on a train that already has one must leave a single SPEC, and
 # `wait` must use the SPEC whose local log it was given, not the stale first
 # one that preceded the re-gate.  The fake gate names its log for the tip, so
@@ -1060,7 +1058,7 @@ out="$(bash "$TR" wait "$RZ_GATE_DIR/away@hostx.log" 2>&1)"; rc=$?
 out="$(bash "$TR" land "$qlog1" 2>&1)"; has "$out" "^MERGED +qz2 " "train 1 lands after the re-gate"
 out="$(bash "$TR" land "$qllog2" 2>&1)"; has "$out" "^MERGED +qw2 " "the re-gated train lands on its second verdict"
 
-# 12. A passed train k lands trains 1..k at once (AGAST #4151, #4130): train
+# 12. A passed train k lands trains 1..k at once: train
 # k is built on train k-1's tail, so its green gate tested every car of
 # trains 1..k.  The covered trains' gates are cancelled: the local unit
 # stopped, its .train-waiting cleared, a remote one stopped and its ref gone.
@@ -1119,7 +1117,7 @@ rm -f "$T/active/$U" "$TW"; echo EXIT=0 >> "$log1"
 bash "$TR" land "$log1" >/dev/null 2>&1; bash "$TR" build "hb1:$hb1" "hb2:$hb2" >/dev/null 2>&1
 bash "$TR" land "$(bash "$TR" gate)" >/dev/null 2>&1
 
-# 12c. Train 1 red, train 2 green (#4130's question): train 2 contains every
+# 12c. Train 1 red, train 2 green: train 2 contains every
 # car of train 1 and passed on exactly the tree that lands, so both land.
 fetch; git -C "$M" checkout -q main
 two ia s/ia; bash "$TR" build "ia1:$c1" "ia2:$c2" >/dev/null 2>&1
@@ -1175,7 +1173,7 @@ out="$(bash "$TR" land "$llog" 2>&1)"; has "$out" "main moved" "land <train 2's 
 [[ -z "$(stops)" && -e "$T/active/$U" && "$(ntrains)" == 2 ]] && ok "a refused land cancels no gate and keeps the trains" \
     || bad "a refused land cancels no gate and keeps the trains (systemctl: '$(stops)')"
 
-# 13. N trains in flight (AGAST #4031).  RZ_TRAIN_DEPTH trains gate at once,
+# 13. N trains in flight.  RZ_TRAIN_DEPTH trains gate at once,
 # train k on train k-1's tail, each on the first RZ_TRAIN_HOSTS host with a
 # free train slot; two can share a host (own gate name, own remote tree).
 gating() { bash "$TR" show 2>/dev/null | grep -c '^SPEC='; }
@@ -1250,7 +1248,7 @@ out="$(bash "$TR" fail "$(RZ_FAKE_EXIT=1 bash "$TR" gate)" 2>&1)"
 has "$out" "^HELD +mf2 " "a failed lone train holds its cars"
 out="$(bash "$TR" show 2>&1)"; has "$out" "no train built" "and leaves no train"
 
-# 13b2. Fix forward, never bisect (AGAST #6133).  A red train with nothing
+# 13b2. Fix forward, never bisect.  A red train with nothing
 # built after its verdict is FAIL: rz asks for a fix on its tip.  A train
 # stacked on it before the verdict holds no fix, so it changes nothing.  The
 # fix's `build --next` keeps the red train (it has a gate) and stacks the fix
@@ -1334,9 +1332,9 @@ out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +phb2 " "a local specul
 export RZ_TRAIN_HOSTS=hostx; rm -f "$T/host-hostx.env"
 
 # 13d. pending (the dispatch rule): gate after 60 s with no new car; each car
-# (a rebuild) restarts the 60 s.  No car count gates early (AGAST #6133).
-# The slack (50-60 s) is for a loaded host: #4902 saw `58s` at load ~30,
-# where three cars took ~2 s to build.  A window that did not restart
+# (a rebuild) restarts the 60 s.  No car count gates early.
+# The slack (50-60 s) is for a loaded host: at load ~30 three cars can take
+# ~2 s to build, leaving `58s`.  A window that did not restart
 # prints GATE, not WAIT.
 fetch; git -C "$M" checkout -q main
 two qa s/qa; bash "$TR" build "qa1:$c1" "qa2:$c2" >/dev/null 2>&1
@@ -1351,7 +1349,7 @@ has "$(bash "$TR" pending)" "^WAIT train 1 n=3 (5[0-9]|60)s$" "another car resta
 log1="$(bash "$TR" gate)"; sed -i '/^EXIT=/d' "$log1"     # still running
 [[ -z "$(bash "$TR" pending)" ]] && ok "a gating train is not pending" || bad "a gating train is not pending"
 # A train stacked behind a gating one waits for its verdict: one train gate
-# at a time (Aaron, 2026-12-04), and no car cap to fill (AGAST #6133).
+# at a time (Aaron, 2026-12-04), and no car cap to fill.
 c9="$(room qb9 s/qb9 X)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build --next "qb9:$c9" >/dev/null 2>&1
 eq "$(bash "$TR" pending)" "WAIT train 2 n=1 (train 1 is gating: its verdict first)" \
@@ -1366,8 +1364,8 @@ l2="$(bash "$TR" gate --next 2>/dev/null)"
 [[ -z "$(bash "$TR" pending)" ]] && ok "a speculatively gating train is not pending" || bad "a speculatively gating train is not pending"
 bash "$TR" wait "$l2" >/dev/null 2>&1; bash "$TR" land "$l2" >/dev/null 2>&1
 
-# 14. One train, deepest first, fix forward (AGAST #4156, #6133).  A pass of
-# train k lands trains 1..k (#4151), so the train to gate is the deepest
+# 14. One train, deepest first, fix forward.  A pass of
+# train k lands trains 1..k, so the train to gate is the deepest
 # built one.  A train stacks only on a train with a gate (`build --next`):
 # every other car rides one train, and a red gate is fixed forward on its
 # tip, never bisected by gating a shorter prefix.
@@ -1392,8 +1390,8 @@ stack() {
     done
 }
 
-# 14.0. `build --next` keeps every train up to the last one with a gate
-# (AGAST #5257): train 1 gates here and train 2 on hostx, and a REAP that
+# 14.0. `build --next` keeps every train up to the last one with a gate:
+# train 1 gates here and train 2 on hostx, and a REAP that
 # arrives then boards as train 3 instead of dropping train 2 (which would
 # kill its running gate).
 fetch; git -C "$M" checkout -q main
@@ -1470,8 +1468,8 @@ l2="$(bash "$TR" gate --next 2>/dev/null)"
 bash "$TR" wait "$l2" >/dev/null 2>&1
 out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +uc1 " "its pass lands train 1 too"
 
-# 14c. A car on train 1's tail with no gate below joins train 1, KEPT (and,
-# since #4580, the train still needs a gate).
+# 14c. A car on train 1's tail with no gate below joins train 1, KEPT (and
+# the train still needs a gate).
 fetch; git -C "$M" checkout -q main
 two ue s/ue; bash "$TR" build "ue1:$c1" "ue2:$c2" >/dev/null 2>&1
 k1="$(room ue3 s/ue3 X "$(tipn 1)")"; fetch; git -C "$M" checkout -q main
@@ -1541,7 +1539,7 @@ out="$(bash "$TR" land "$l1" 2>&1)"; has "$out" "^MERGED +ui2 " "the re-gated tr
 
 # 14g. Trains that need no gate are never pending; a gate log for another
 # SHA than the tip is no verdict of this train (it gates again, not FAIL).
-# A lone KEPT car needs its gate (AGAST #4580); only a train with no car
+# A lone KEPT car needs its gate; only a train with no car
 # needs none.
 fetch; git -C "$M" checkout -q main
 k1="$(room uf1 s/uf1 X)"; fetch; git -C "$M" checkout -q main
@@ -1558,11 +1556,11 @@ sed -i "s/^SHA=.*/SHA=$(git -C "$M" rev-parse origin/main)/" "$l1"
 eq "$(bash "$TR" pending)" "GATE train 1 n=2 (no new car for 0s): train.sh gate --next" "a red log for another SHA is no verdict: the train gates again"
 bash "$TR" land "$(bash "$TR" gate)" >/dev/null 2>&1
 
-# 15. A malformed build item changes nothing (AGAST #4337).  `build --next
-# ritz-task-4287 <sha>` (a space, not a colon) died with "bad item" only
-# after build_on had discarded the replaced trains, removed RZ_TRAINS and
-# started a new empty train in the free slot: trains 2-4, gating remotely,
-# fell out of the queue.  Every item is checked before anything changes now.
+# 15. A malformed build item changes nothing.  `build --next <room> <sha>`
+# (a space, not a colon) must die with "bad item" before build_on discards
+# the replaced trains, removes RZ_TRAINS or starts a new empty train in the
+# free slot, or trains gating remotely would fall out of the queue.  Every
+# item is checked before anything changes.
 # snap: RZ_TRAINS, every train worktree's HEAD and RZ_TRAIN, and `show`.
 snap() {
     local d q; q="$(git -C "$M" rev-parse --path-format=absolute --git-common-dir)/RZ_TRAINS"
@@ -1622,8 +1620,8 @@ eq "$(snap | sed -n '/^--- .*\/train /,/^---/p')" "$t1" "train 1 is untouched"
 out="$(bash "$TR" land "$l1" 2>&1)"
 [[ "$(grep -c '^MERGED' <<<"$out")" == 2 && -z "$(bash "$TR" show 2>/dev/null)" ]] && ok "train 1 lands, leaving no train" \
     || { bad "train 1 lands, leaving no train"; echo "$out" | sed 's/^/     | /'; }
-# 16. The zero-slot queue write leaves an empty list, not no list (AGAST
-# #4337).  land/fail write RZ_TRAINS before clearing trains 1..k's state, so a
+# 16. The zero-slot queue write leaves an empty list, not no list.
+# land/fail write RZ_TRAINS before clearing trains 1..k's state, so a
 # removed list lets queue()'s legacy fallback (slot 1 with an RZ_TRAIN)
 # resurrect a train whose cleanup was interrupted.  The rm stub below fails at
 # that first state removal, exactly where an interrupt would.
@@ -1661,8 +1659,8 @@ out="$(bash "$TR" land 2>&1)"; rc=$?
 rm -f "$q"
 eq "$(bash "$TR" show 2>/dev/null | grep -c '^== train')" 1 "an absent list is still legacy train 1"
 rm -f "$st1"
-# 17. Configurable depth and hosts, and every train's tail published (AGAST
-# #4409; Aaron 2026-11-20).  DEPTH and HOSTS come from ~/.config/rz/host.env
+# 17. Configurable depth and hosts, and every train's tail published (Aaron
+# 2026-11-20).  DEPTH and HOSTS come from ~/.config/rz/host.env
 # (RZ_HOST_ENV here), an environment variable wins, and the defaults are the
 # 2026-11-20 policy: 6 trains in flight, and the live hosts only (no skronk).
 gatecount() { bash "$TR" show 2>/dev/null | grep -cE '^(GATED|SPEC)='; }
@@ -1747,7 +1745,7 @@ out="$(bash "$TR" land "$log6" 2>&1)"
 [[ -z "$(oref "${tips[0]:0:12}")$(oref "${tips[2]:0:12}")$(oref "${t6:0:12}")" ]] \
     && ok "landing deletes the published tails" || bad "landing deletes the published tails"
 
-# 18. Preemptive rebase advisory (AGAST #4413).  `tail` names the deepest
+# 18. Preemptive rebase advisory.  `tail` names the deepest
 # built train's published tail, never a discarded one.  `rebase-plan` is one
 # loop turn: it compares each running room's base (fed in, so a local and a
 # remote room alike) to that tail, SKIPs a room mid-gate with the reason, and
@@ -1789,8 +1787,7 @@ bash "$TR" build "za:$za" >/dev/null 2>&1; bash "$TR" gate 1 >/dev/null 2>&1
 bash "$TR" build --next "zb:$zb" >/dev/null 2>&1
 eq "$(tail1)" "$p2" "a rebuilt train republishes its tail"
 
-# 18e. A failed train names the tail a room based on it must leave (AGAST
-# #4413 point 5): the room may carry cars that no newer tail holds.
+# 18e. A failed train names the tail a room based on it must leave: the room may carry cars that no newer tail holds.
 log="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
 out="$(bash "$TR" fail "$log" 2>&1)"
 has "$out" "^DROPPED +tail $p2 " "fail names the tail a room based on it must rebase from"
@@ -1825,7 +1822,7 @@ has "$out" "^ROOM zunk base=. tail=$p1 unknown$" "an unknown base is listed as u
 ! grep -q '^REBASE zunk' <<<"$out" && ok "an unknown base gets no rebase message" || bad "an unknown base gets no rebase message"
 
 # 18h. No train built: main is the reference (a room on main is on-tail).
-bash "$TR" land "$(gatedn 1 | tail -1)" >/dev/null 2>&1   # train 1's KEPT car passed its gate (#4580)
+bash "$TR" land "$(gatedn 1 | tail -1)" >/dev/null 2>&1   # train 1's KEPT car passed its gate
 eq "$(bash "$TR" tail)" "" "tail prints nothing once the trains land"
 main="$(git -C "$M" rev-parse origin/main)"; m12="${main:0:12}"
 older="$(git -C "$M" rev-parse origin/main~1)"; o12="${older:0:12}"
@@ -1835,8 +1832,7 @@ has "$out" "^REBASE zold onto main: rebase onto main: .git fetch origin && git r
     "with no train, a room off main is told to rebase onto main"
 
 # 18i. A discarded/failed train's tail: a room based on it is bounced onto the
-# new tail or main even when no newer tail carries its cars (AGAST #4413
-# point 5).  The caller feeds the merge-base against the dropped tail.
+# new tail or main even when no newer tail carries its cars.  The caller feeds the merge-base against the dropped tail.
 zc="$(room zc s/zc ZC)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "zc:$zc" >/dev/null 2>&1
 drop="$(tail1)"; main="$(git -C "$M" rev-parse origin/main)"; m12="${main:0:12}"
@@ -1854,7 +1850,7 @@ has "$out" "^SKIP zdrop2: gate live \(host STATUS\); not rebasing mid-gate" \
 ! grep -q '^BOUNCE zdrop2' <<<"$out" && ok "a gating room is never bounced" || bad "a gating room is never bounced"
 
 # 19. Coordinator-tooling defects from the rz loop, 2026-11-22.
-# 19a. #4525: `gate --next` prints the local copy of a remote gate's log, and
+# 19a. `gate --next` prints the local copy of a remote gate's log, and
 # the operator may paste it relative to the repo root.  The SPEC records it
 # absolutely, so `wait` must normalise before deciding no train owns it.
 fetch; git -C "$M" checkout -q main
@@ -1874,7 +1870,7 @@ out="$(cd "$T" && bash "$TR" wait gates/train-000000000000-1@hostx.log 2>&1)"; r
 [[ $rc -eq 1 ]] && has "$out" "discarded by a rebuild" "wait refuses an unknown remote log with exit 1 (#4525)" \
     || bad "wait refuses an unknown remote log with exit 1 (#4525) (rc=$rc)"
 
-# 19b. #4526: after `land` reserves the local slot, a next gate dispatched to a
+# 19b. After `land` reserves the local slot, a next gate dispatched to a
 # remote host releases it at once: no train gate is coming here, so the slot
 # belongs to room gates.
 fetch; git -C "$M" checkout -q main
@@ -1912,8 +1908,8 @@ lout="$(bash "$TR" land "$wl" 2>&1)"
 has "$lout" "^MERGED " "the local fallback verdict lands"
 rm -f "$RES"
 
-# 20. A clean rebase skips the room gate; the train gate covers it (AGAST
-# #4580, Aaron 2026-11-23).  A room REAPs commit X, gated on main, then
+# 20. A clean rebase skips the room gate; the train gate covers it (Aaron
+# 2026-11-23).  A room REAPs commit X, gated on main, then
 # rebases it cleanly onto a train tail and force-pushes X' without
 # re-gating or re-REAPing.  rz boards the original REAP: X' is accepted
 # because its patch matches X, and it is APPLIED, never KEPT, so a train
@@ -1958,7 +1954,7 @@ has "$out" "^REBASE zold onto main: .*clean: push it, no re-check and no new REA
 has "$out" "^REBASE zold onto main: .*conflicted or changed code: resolve, re-check \(smoke-plan.sh run\) and REAP" \
     "a conflicted rebase still re-gates and REAPs"
 
-# 20d. A room gate on a train tail is that train's gate (AGAST #4580 item 7):
+# 20d. A room gate on a train tail is that train's gate:
 # a room based on train 1's tail boards train 2 KEPT, and its own log
 # (SHA = train 2's tip, EXIT=0) lands trains 1 and 2 with no train gate.
 bash "$TR" build "ry:$ry" >/dev/null 2>&1; ty="$(tipn 1)"
@@ -1974,7 +1970,7 @@ rm -f "$RES"
 unset RZ_TRAIN_DEBOUNCE
 
 # 21. A host whose venv misses a pin of the train tip's requirements.lock is
-# a skipped host, not a red train (AGAST #4583).  hostx's venv has rzfake-b
+# a skipped host, not a red train.  hostx's venv has rzfake-b
 # at the wrong version and no rzfake-missing; hosty's matches (rzfake_a is
 # rzfake-a, PEP 503).  This host's real python3 has none of them.
 fakedist() {   # fakedist <site> <name> <version>
@@ -1986,7 +1982,7 @@ fakedist "$T/rsite-hosty" rzfake_a 1.0; fakedist "$T/rsite-hosty" rzfake-b 2.0; 
 rm -f "$T"/host-host[xy].env; export RZ_TRAIN_HOSTS="localbox hostx hosty"
 fetch; git -C "$M" checkout -q main
 lk="$(room vl1 projects/ritz/requirements.lock "$(printf '# pins\nrzfake-a==1.0\nrzfake-b==2.0  # x\n\nrzfake-missing==1.0')")"
-# vl1's lock is a compiler input (#5903): vl2 is one too, so both ride one train.
+# vl1's lock is a compiler input: vl2 is one too, so both ride one train.
 v2="$(room vl2 projects/ritz/ritz0/vl2 X)"; fetch; git -C "$M" checkout -q main
 bash "$TR" build "vl1:$lk" "vl2:$v2" >"$T/out21" 2>&1 \
     || { bad "section 21's train builds"; sed 's/^/     | /' "$T/out21"; bash "$TR" show | sed 's/^/     | /'; }
@@ -2026,7 +2022,7 @@ l21="$(bash "$TR" gate --next 2>"$T/err")"
 [[ "$(specof | cut -d' ' -f1)" == hosty ]] && grep -q "^note: localbox: stale venv: rzfake-a==1.0 (not installed)" "$T/err" \
     && ok "a stale venv on this host is passed over too" \
     || { bad "a stale venv on this host is passed over too (spec: $(specof))"; sed 's/^/     | /' "$T/err"; }
-# 22. precheck (AGAST #4672): the guards and ratchets on a train's tip, in its
+# 22. precheck: the guards and ratchets on a train's tip, in its
 # worktree, under ritz-gate.slice, before it spends a gate slot (SKILL.md
 # Reaping step 3b).  RZ_PRECHECK_CMD stands in for `make -C projects/ritz
 # tools-ratchets`; the systemd-run stub above runs it in the foreground.
@@ -2042,7 +2038,7 @@ if [[ "${RZ_FAKE_PRECHECK:-0}" != 0 ]]; then
     echo "ERROR tests/test_x.py::test_y - ImportError"
     echo "make[1]: *** [Makefile:130: tools-ratchets-tools] Error 1"
     echo "1 failed, 457 passed in 9.1s"
-    # AGAST #4904: suite-count's breach, as check_suite_count.py prints it.
+    # suite-count's breach, as check_suite_count.py prints it.
     echo "test budget: 1 breach(es), collected in 9.9 s (test_budget.toml):"
     echo "  suite: 26801 tests over its cap of 26800; collapse a matrix into table rows before adding cases"
 fi
@@ -2099,17 +2095,17 @@ out="$(bash "$TR" precheck 1 2>&1)"; rc=$?
 git -C "$T/train" reset -q --hard HEAD~1
 
 # 22e. The real command is `make -C projects/ritz train-precheck`:
-# tools-ratchets plus the ritz0 test-count cap (AGAST #4904).
+# tools-ratchets plus the ritz0 test-count cap.
 : > "$T/systemd-run-log"
 out="$(env -u RZ_PRECHECK_CMD bash "$TR" precheck 1 2>&1)"
 has "$(cat "$T/systemd-run-log")" "make -C projects/ritz train-precheck$" "by default the precheck runs make train-precheck"
 unset RZ_PRECHECK_CMD
 
-# 23. Held tails and rz-resolve refs are swept up, not leaked forever
-# (AGAST #4753).  `fail` deletes a red train's tail, but rz re-publishes it
-# by hand (`hold-tail`) for a fix-forward room; neither it nor an
+# 23. Held tails and rz-resolve refs are swept up, not leaked forever.
+# `fail` deletes a red train's tail, but rz re-publishes it by hand
+# (`hold-tail`) for a fix-forward room; neither it nor an
 # `rz-resolve/<room>-<sha12>` ref (`hold-resolve`) is named by any train's
-# state once that happens, so nothing used to delete them.  `land` now
+# state once that happens, so no train would delete them.  `land`
 # deletes a held ref once it reboards and lands; `prune-refs` sweeps
 # anything else that leaked.
 bash "$TR" discard >/dev/null 2>&1
@@ -2135,9 +2131,8 @@ eq "$(cat "$heldfile" 2>/dev/null)" "rz-train/${tipx:0:12} $tipx" "hold-tail rec
 bash "$TR" hold-tail "$tipx" >/dev/null 2>&1
 eq "$(wc -l < "$heldfile")" 1 "hold-tail is idempotent: no duplicate line"
 
-# 23a2. A held tail survives every train that drops its ref (AGAST #6133:
-# on 2026-12-10 `fail` deleted rz-train/4e7d0c5f3c27, published with
-# `hold-tail`).  The held car rebuilt alone on the same main is the same
+# 23a2. A held tail survives every train that drops its ref, `fail`
+# included.  The held car rebuilt alone on the same main is the same
 # commit, so the rebuilt train's tail ref is the held one: its red remote
 # gate's `fail` (the SPEC's ref and the tail) and a build replacing the
 # train must both leave it on origin and in RZ_HELD_TAILS.
@@ -2227,10 +2222,10 @@ has "$outl" "^MERGED +$rref " "the resolution lands"
 [[ ! -s "$resolvefile" ]] && ok "land clears RZ_HELD_RESOLVES of the landed resolve" \
     || { bad "land clears RZ_HELD_RESOLVES of the landed resolve"; sed 's/^/     | /' "$resolvefile"; }
 
-# 24. `discard <this host>` cancels a local GATED= train gate (AGAST #5051
-# item 2).  Before, discard only knew SPEC= gates, so train 1's own local gate
-# (plain `gate`, or gate --next's fallback) needed a hand `systemctl --user
-# stop` and a rebuild to clear GATED=.  It stops the unit, drops
+# 24. `discard <this host>` cancels a local GATED= train gate, not only SPEC=
+# gates: train 1's own local gate (plain `gate`, or gate --next's fallback)
+# needs no hand `systemctl --user stop` and rebuild to clear GATED=.  It stops
+# the unit, drops
 # .train-waiting and .train-reserved (no train gate is coming to use the
 # slot), deletes the GATED= lines, and keeps the train: pending says GATE.
 gatedof() { bash "$TR" show 2>/dev/null | sed -n 's/^GATED=//p' | tail -1; }
@@ -2276,7 +2271,7 @@ out="$(bash "$TR" discard local 2>&1)"; rc=$?
 # 24e. The train re-gates and lands as usual.
 outl="$(gland 2>&1)"; has "$outl" "^MERGED +xa1 " "the cancelled train re-gates and lands"
 
-# 25. No kind split (AGAST #6133, was #5903's own compiler train): compiler
+# 25. No kind split, no separate compiler train: compiler
 # cars (a commit that moves ritz1's build closure, tools/compiler_closure.py)
 # and the rest ride one train in queue order, and a train holding any
 # compiler car is a compiler train: its gate runs the compiler steps.

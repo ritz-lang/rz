@@ -44,7 +44,7 @@ if [[ ! -x "$MAUSOLEUM" || ! -x "$WIKISEED" || ! -x "$BENCH" ]]; then
 fi
 
 # Server logs and data dirs live in one `mktemp -d`, removed on exit, so two
-# rooms running this on one host never share a path (AGAST #3183).
+# rooms running this on one host never share a path.
 T=$(mktemp -d)
 cleanup() {
     stop_server
@@ -60,8 +60,8 @@ FAILED_TESTS=()
 #
 # The `{ ...; } 2>/dev/null` group scopes the stderr redirect to this one
 # `exec`.  A bare `exec 6<>... 2>/dev/null` has no command to run, so its
-# redirections apply to the shell itself: stderr stayed /dev/null for the rest
-# of the script and every later diagnostic was lost (AGAST #3202).
+# redirections apply to the shell itself: stderr would stay /dev/null for the
+# rest of the script and every later diagnostic would be lost.
 port_listening() {
     if { exec 6<>/dev/tcp/127.0.0.1/"$1"; } 2>/dev/null; then
         exec 6>&-
@@ -72,8 +72,8 @@ port_listening() {
 
 # Three consecutive ports (one per test) that nothing is listening on.  Rooms
 # share a host, so a fixed default range collides when two of them run this at
-# once (AGAST #3202).  Drawn from 20000-31999, below Linux's default ephemeral
-# range (32768+), so an outgoing connection's local port can't be holding one.
+# once.  Drawn from 20000-31999, below Linux's default ephemeral range
+# (32768+), so an outgoing connection's local port can't be holding one.
 # The probe-then-bind race remains, but boot_server catches a lost one.
 pick_free_port_base() {
     local tries base i
@@ -198,10 +198,10 @@ test_slow_client_isolation() {
     fi
 
     # Hold a silent connection: a `sleep` whose fd 0 is a /dev/tcp socket
-    # never sends a byte and keeps the slot open until we kill it.  This was
-    # `nc 127.0.0.1 "$port" &`, but where AppArmor confines nc
+    # never sends a byte and keeps the slot open until we kill it.  Not
+    # `nc 127.0.0.1 "$port" &`: where AppArmor confines nc
     # (nc.openbsd//&unprivileged_userns on starbux) the test may not signal
-    # it: the kill failed and `wait` hung forever (AGAST #3202).
+    # it, so the kill fails and `wait` hangs forever.
     sleep 600 <>/dev/tcp/127.0.0.1/"$port" &
     local hold_pid=$!
     sleep 0.5

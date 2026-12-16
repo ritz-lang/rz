@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Subsystem smoke check: what a room runs before it REAPs (AGAST #4580 item
-# 9; Aaron, 2026-11-23: "Instead of completely ungated, we should smoke test
+# Subsystem smoke check: what a room runs before it REAPs (Aaron,
+# 2026-11-23: "Instead of completely ungated, we should smoke test
 # the subsystems we've changed.  The whole gate gets run on the whole train
 # before merging, to keep the main branch stable.").  One script, so a room
 # and rz agree on what "the subsystems changed" means.
@@ -13,7 +13,7 @@
 #                                       (ROOM.md step 6), after the plan's
 #   smoke-plan.sh run [<rev-range>] [+<target>...]
 #                                       run them, every one in full (not a
-#                                       fail-fast subset: #4450 ran 59 files
+#                                       fail-fast subset: one ran 59 files
 #                                       of ~24k tests and cost two trains),
 #                                       then print the REAP quote as the
 #                                       last line; exits 0 only if all pass
@@ -54,23 +54,22 @@
 #   projects/ritz/ritzlib/**             ritzlib ritzlib-ritz1 matrix
 #                                        build-all-ritz1 (ritzlib's tests
 #                                        also run under ritz1_bootstrap
-#                                        and ritz1: #5242's
-#                                        test_temp.ritz broke only there,
-#                                        #5284)
+#                                        and ritz1: a
+#                                        test_temp.ritz broke only there)
 #   projects/ritz/test/**                ritz-tests matrix
 #   projects/ritz/examples/**            examples
 #   projects/ritz/tools/**               tools-unit, plus ritz1-bootstrap
 #                                        pkg:ritz/tools/<p> under a nested
 #                                        package (ritzgen: its test/ suites
-#                                        ran only by hand, #5828)
+#                                        ran only by hand otherwise)
 #   projects/ritz/scripts/**             harness-selftest
 #   projects/ritz/<anything else>        unit tools-unit (build.py & co.)
 #   projects/builder/**                  builder (projects/builder/test.sh:
 #                                        the image build and its in-container
-#                                        checks; no ritz.toml, AGAST #4822)
+#                                        checks; no ritz.toml)
 #   projects/harland/**                  unit as well as the package rule
-#                                        below (AGAST #4898: train 0000283f
-#                                        went red after #4882 changed
+#                                        below (train 0000283f went red
+#                                        after a car changed
 #                                        kernel/src/drivers/virtio/blk.ritz,
 #                                        which ritz0/tests/test_harland_*.py
 #                                        compile; they read kernel/src, boot,
@@ -78,27 +77,27 @@
 #                                        ritz.toml, so every harland path)
 #   projects/<pkg>/**                    ritz1-bootstrap pkg:<pkg>  (./rz
 #                                        build and ./rz test under ritz1,
-#                                        the gate's sweep, #5656), plus
+#                                        the gate's sweep), plus
 #                                        pkg:<pkg>/<sub> for a nested
 #                                        package (its own ritz.toml, not in
 #                                        rz.toml's [workspace.exclude]);
 #     in a diff that also touches the    parity:<pkg> instead (./rz build
 #     language (moves ritz1's build      under ritz0, ritz1_bootstrap and
 #     closure: tools/compiler_closure.py ritz1, then ./rz test under ritz1
-#     the gate's rule, #5903)            and ritz1_bootstrap, #4917)
+#     the gate's rule)                   and ritz1_bootstrap)
 #     but a top-level package that       ritz1-bootstrap entry:<pkg>  (`make
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
-#                                        ritz1 only, #4813)
+#                                        ritz1 only)
 #     one whose exclusion reason starts  nothing: the package is suspended
 #     "on hold" (rythoz, Aaron,          and no smoke builds or tests it
 #     2026-12-08)
 #   a projects/**/ritz.toml added        pkg:rz, as well as the package
 #     or removed (a workspace             rule above: `./rz test rz` holds
 #     member change)                      the deps-env corpus for every
-#                                         member, which #5264's new
+#                                         member, which a new
 #                                         harland/hda_abi staled and the
-#                                         train gate caught (#5284)
+#                                         train gate caught)
 #   a projects/**/ritz.toml modified,    deps-env (deps_env_corpus.py
 #     rz.toml, rz0,                       --check, the corpus alone),
 #     projects/ritz/resolve.py            as well as the above; pkg:rz
@@ -111,8 +110,8 @@
 #                                        .claude/room-unit.sh)
 #   .claude/host-env.sh                  skill:rz-iterate (train.sh sources it)
 #   any path a projects/ritz/tools/      ci:<file>, as well as the above
-#     test_ci_*.py names (outside        (that one pin under xdist; AGAST
-#     projects/ritz/tools/)              #4752: train e0f78f1e went red on
+#     test_ci_*.py names (outside        (that one pin under xdist; train
+#     projects/ritz/tools/)              e0f78f1e went red on
 #                                        test_ci_msix_boot.py after a car
 #                                        changed test_msix_boot.sh, which
 #                                        planned pkg:harland alone)
@@ -124,59 +123,58 @@
 #   rz.toml                              build-all
 #   anything else (.github, known-failures)  nothing of its own; the
 #                                        train's full gate covers it
-# tools-ratchets, every diff (AGAST #4672): the guards and ratchets, `make
+# tools-ratchets, every diff: the guards and ratchets, `make
 # tools-ratchets` (the tools/ tests that read compiler sources plus ritz0's
 # in-process tests, `-m inproc`), ~15 s.  Trains went red on ratchets a car's
-# smoke never ran: #4587 and #4622 for compiler changes, then #4653 and
-# #4654 on test_standard_callers.py, whose cars ran tools-ratchets without
-# it, nor test_standard_pins/ (#4904: #4820's car breached two test_cshape_*
-# pins and only tools-unit saw it).  The train conductor runs the same
+# smoke never ran: twice for compiler changes, then twice on
+# test_standard_callers.py, whose cars ran tools-ratchets without it, nor
+# test_standard_pins/ (a car breached two test_cshape_* pins and only
+# tools-unit saw it).  The train conductor runs the same
 # target on the train tip before it gates (train.sh precheck: `make
 # train-precheck`, which adds suite-count, below).  tools-unit and unit together subsume it
 # (tools/ and all of ritz0): a diff that plans both runs only those; either
 # alone does not.  So every plan holds tools-ratchets or tools-unit, and both
-# run the tree guards (AGAST #4902, #4907), 19 node ids
+# run the tree guards, 19 node ids
 # (projects/ritz/Makefile's TOOLS_RATCHETS_NODES): tracked *.orig/*.rej/*.old
 # leftovers and the rest of test_project_root_hygiene.py's repo-wide checks
 # (tracked ELF/IR, a symlink into a build dir), ritz0/ritzlib orphans
 # (test_check_liveness.py::test_real_tree_is_live), every [[bin]] and
 # convenience link git-ignored, no fixed /tmp path in a test, and the
-# manifest/syscall/stray-tests/repo-cleanup/account-name checks.  #4773's car
-# tracked ritz1/src/monomorph.ritz.orig; its ritz1-only smoke ran no
-# tools-unit and the train gate was first to see it.  #4833
-# (projects/buddhafinger) hit the same gap on the bin-link and /tmp-path
-# guards: a package-only diff plans tools-ratchets, not tools-unit.  #4907's
-# audit swept in the rest of the class.  All 19 together are well under 5 s
+# manifest/syscall/stray-tests/repo-cleanup/account-name checks.  A car that
+# tracked ritz1/src/monomorph.ritz.orig ran a ritz1-only smoke with no
+# tools-unit, and the train gate was first to see it; a projects/buddhafinger
+# car hit the same gap on the bin-link and /tmp-path guards: a package-only
+# diff plans tools-ratchets, not tools-unit.  All 19 together are well under 5 s
 # of work in tools-ratchets' faster half.
 #
-# suite-count, every diff that plans unit (AGAST #5024): `make suite-count`,
+# suite-count, every diff that plans unit: `make suite-count`,
 # the ritz0 suite's test-count cap ([suite] tests, tools/test_budget.toml)
 # from a collect-only run, ~10-20 s.  Neither unit nor tools-ratchets checks
-# the cap, and before this only `train.sh precheck` did: on 2026-11-28 three
-# trains' cars passed smoke over it (#4999's train at 26,808, #5005 with #4955
-# at 26,810, #4978 alone at 26,818), each a fix-forward round trip.  Tied to
+# the cap, and otherwise only `train.sh precheck` does: on 2026-11-28 three
+# trains' cars passed smoke over it (at 26,808, 26,810 and 26,818), each a
+# fix-forward round trip.  Tied to
 # unit, not to ritz0/tests/: the count moves with whatever the suite reads at
 # collection (runtime/*.ll parametrizes test_os_env_start_envp.py), and every
 # such tree already plans unit.  Not subsumed by tools-unit and unit.
 #
-# The floor, not the whole check (AGAST #4777, ROOM.md step 6): a room adds
+# The floor, not the whole check (ROOM.md step 6): a room adds
 # targets for what its change can break beyond the files it touched, and
 # `check` accepts the extras.  Two trains went red on cars whose smoke
-# passed: #4772 changed ritz1/src and broke a ritz1/test suite (ritz1-unit,
-# `make ritz1-unit`, planned by nothing), and #4739 changed a package only
+# passed: one changed ritz1/src and broke a ritz1/test suite (ritz1-unit,
+# `make ritz1-unit`, planned by nothing), and one changed a package only
 # ritz1 refused (pkg: built it with ritz0 alone).  Hence ritz1-unit for
-# ritz1/**, a package under all three compilers (parity: since #5656,
-# for a diff that touches the language), and build-all-ritz1 (`make
+# ritz1/**, a package under all three compilers (parity:, for a diff that
+# touches the language), and build-all-ritz1 (`make
 # build-all-ritz1`: every package under ritz1_bootstrap and ritz1, the
 # gate's step) for a compiler or language change.  Measured on starbux
 # (2026-11-26; the ticket named omegalisk, this room ran on starbux), ritz1
 # already bootstrapped (~2 min cold): ritz1-unit ~5 s; build-all-ritz1
 # ~142 s first, ~49 s warm; pkg:harland ~11 s and pkg:harland/netstack ~6 s
 # under all three compilers.  Each was red on its failure and green on its
-# fix: ritz1-unit on #4772's car e0310a8e5 / e61f32567, and
-# pkg:harland/netstack and build-all-ritz1 on 25d60cd90 / 67c23c597ea6
-# (#4739's arp.ritz broke only with #4758's ritz1 on the train: its own car
-# built clean under ritz1, so #4758's car is the one build-all-ritz1 flags).
+# fix: ritz1-unit on e0310a8e5 / e61f32567, and pkg:harland/netstack and
+# build-all-ritz1 on 25d60cd90 / 67c23c597ea6 (an arp.ritz broke only with
+# another car's ritz1 on the train: its own car built clean under ritz1, so
+# the other car is the one build-all-ritz1 flags).
 #
 # Env (tests): RZ_SMOKE_RUNNER, a program run as `<runner> <target>
 # <command>` instead of `bash -c <command>`.
@@ -203,7 +201,7 @@ cmd_of() {
         ritz-tests)       echo "make -C projects/ritz ritz" ;;
         examples)         echo "make -C projects/ritz examples" ;;
         ritz1-unit)       echo "make -C projects/ritz ritz1-unit" ;;
-        # The monomorphisation baseline (#5382), which ritz1-unit includes
+        # The monomorphisation baseline, which ritz1-unit includes
         # but a package or ritzlib diff does not plan on its own.
         ritz1-tools-unit) echo "make -C projects/ritz ritz1-tools-unit" ;;
         ritzlib-ritz1)    echo "make -C projects/ritz ritzlib-tests-ritz1" ;;
@@ -212,12 +210,12 @@ cmd_of() {
         builder)          echo "bash projects/builder/test.sh" ;;
         # One CI pin: tools-unit's invocation, on that file alone.
         ci:*)             echo "cd projects/ritz && python3 -m pytest -q -n 8 --dist loadgroup tools/${1#ci:}" ;;
-        # An excluded top-level package's own gate (#4813): pkg:'s and
+        # An excluded top-level package's own gate: pkg:'s and
         # parity:'s sweeps are the ones its exclusion keeps it out of.
         entry:*)          echo "make -C projects/${1#entry:} test" ;;
         # The package under ritz1, the compiler the gate tests every package
         # with (`rz test --all --compiler ritz1`): its build, then its tests,
-        # both in full (#5656: ritz0 and ritz1 are at parity, so a diff that
+        # both in full (ritz0 and ritz1 are at parity, so a diff that
         # does not touch the language needs no ritz0 build).  A
         # known-failures/ `build` entry naming ritz1 excuses both, as `rz
         # build --all` does; a `parity` entry excuses the tests, as the
@@ -226,16 +224,16 @@ cmd_of() {
         pkg:*)            local p="${1#pkg:}"
                           echo "rc=0; kf() { python3 projects/ritz/tools/known_failures.py list --gate \$1 --compiler ritz1 | cut -f1 | grep -qxF '$p'; }; if kf build; then echo \"$p: build under ritz1 excused by known-failures/\"; exit 0; fi; ./rz build $p --compiler ritz1 || rc=1; if kf parity; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1 || rc=1; fi; exit \$rc" ;;
         # A language diff's package (see plan_targets): built under every
-        # compiler the gate builds it with, all three in full (#4777: #4739's
-        # package built under ritz0 and only ritz1 refused it), then tested
-        # under ritz1, the gate's sweep, and ritz1_bootstrap (#4917).
+        # compiler the gate builds it with, all three in full (a package can
+        # build under ritz0 while ritz1 refuses it), then tested under ritz1,
+        # the gate's sweep, and ritz1_bootstrap.
         # Excused per compiler as pkg: is.
         parity:*)         local p="${1#parity:}"
                           echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1_bootstrap excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
         skill:*)          local d=".claude/skills/${1#skill:}"
                           # A test that starts real units (test-*-systemd.sh)
                           # runs through room-unit.sh: rooms may not call
-                          # systemd-run directly (#1811, #3568).  TMPDIR goes
+                          # systemd-run directly.  TMPDIR goes
                           # with it: the units it starts don't share the
                           # room's private /tmp, so its mktemp must not use it.
                           # A skill of pages alone (agast) has no *.sh, and
@@ -246,8 +244,8 @@ cmd_of() {
 }
 
 # pkg_of <path>: `pkg:<id>` for the nearest package below projects/<top>/
-# that holds <path>, if it is not <top> itself (#4777: #4739 changed
-# harland/netstack, which harland's build never compiles).  A package is a
+# that holds <path>, if it is not <top> itself (harland's build never
+# compiles harland/netstack, for one).  A package is a
 # dir with a ritz.toml in plan_targets' MANIFESTS, not one rz.toml excludes
 # (harland/boot: harland builds it), or anything under one.
 pkg_of() {
@@ -262,6 +260,14 @@ pkg_of() {
         fi
         d="${d%/*}"
     done
+}
+
+# is_container <projects/top>: true when <top> has no ritz.toml of its own
+# but packages below it (larb), so it is no package itself and only those
+# nested packages build.  A dir with no manifest anywhere is still planned
+# as a package: the planner's own tests use packages with no manifest.
+is_container() {
+    ! grep -qxF -- "$1" <<<"$MANIFESTS" && grep -q -- "^$1/" <<<"$MANIFESTS"
 }
 
 # is_added_or_deleted <path>: true when the planned diff adds or removes it.
@@ -284,8 +290,8 @@ targets_of() {
     # A workspace member change: adding or removing a ritz.toml under
     # projects/ moves the deps-env corpus every project is pinned against,
     # which pkg:rz runs (`./rz test rz`).  Modifying one leaves the member
-    # set alone (AGAST #5284: #5264's new harland/hda_abi skipped pkg:rz and
-    # the train gate was the first to see the stale corpus).
+    # set alone (a new harland/hda_abi skipped pkg:rz and the train gate was
+    # the first to see the stale corpus).
     # Its contents move the corpus too, as do the Python references
     # it is rendered from: deps-env, the corpus check alone.
     case "$p" in
@@ -293,8 +299,8 @@ targets_of() {
         rz.toml|rz0|projects/ritz/resolve.py) echo deps-env ;;
     esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
-    # read SKILL.md, the hooks and settings (AGAST #4580's first train
-    # failed on two that assert the briefing's text).  Checked before the
+    # read SKILL.md, the hooks and settings (some assert the briefing's
+    # text).  Checked before the
     # *.md rule below, which would otherwise make SKILL.md smoke-only.
     case "$p" in
         .claude/*) echo tools-unit ;;
@@ -321,7 +327,7 @@ targets_of() {
         projects/ritz/tools/*)    echo tools-unit
                                   # A workspace member under tools/
                                   # (ritzgen, crc32-gen) is a package: its
-                                  # build and test/ suites (#5828).
+                                  # build and test/ suites.
                                   t="$(pkg_of "$p")"
                                   [[ -z "$t" ]] || { echo ritz1-bootstrap; echo "$t"; } ;;
         projects/ritz/scripts/*)  echo harness-selftest ;;
@@ -331,12 +337,12 @@ targets_of() {
                                   ! grep -qxF -- "projects/${rest%%/*}" <<<"$ON_HOLD" || return 0
                                   echo ritz1-bootstrap
                                   # ritz0's test_harland_*.py compile and
-                                  # read harland's trees (#4898).
+                                  # read harland's trees.
                                   [[ "$p" != projects/harland/* ]] || echo unit
                                   if grep -qxF -- "projects/${rest%%/*}" <<<"$EXCLUDED"; then
                                       echo "entry:${rest%%/*}"; return
                                   fi
-                                  echo "pkg:${rest%%/*}"
+                                  is_container "projects/${rest%%/*}" || echo "pkg:${rest%%/*}"
                                   pkg_of "$p" ;;
         rz)                       echo build-all; echo pkg:rz ;;
         rz0)                      echo tools-unit; echo build-all ;;
@@ -347,8 +353,8 @@ targets_of() {
 
 # The language: a diff that moves ritz1's build closure (the compilers,
 # their grammar and runtime, the ritzlib modules ritz1 imports) plans
-# parity:<pkg> where any other plans pkg:<pkg> (#5656).  The rule is the
-# gate's own, tools/compiler_closure.py (#5903), run from this script's
+# parity:<pkg> where any other plans pkg:<pkg>.  The rule is the gate's
+# own, tools/compiler_closure.py, run from this script's
 # tree against $ROOT so a scratch repo is judged by today's rule; a missing
 # tool or any failure counts as a change.
 CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
@@ -368,8 +374,8 @@ touches_language() {
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
-# ritz1_bootstrap or ritz1 (AGAST #5000: with unit ahead of the bootstrap, a
-# fresh worktree failed ~6k ritz1 rows on missing binaries and a
+# ritz1_bootstrap or ritz1 (with unit ahead of the bootstrap, a fresh
+# worktree failed ~6k ritz1 rows on missing binaries and a
 # reused one ran them on stale ones).  Ahead of the bootstrap: smoke builds
 # the ritz1 it uses itself, check-doc-examples, ritzlib, ritz-tests and
 # examples default to ritz0, harness-selftest stubs its binaries in a scratch
@@ -412,7 +418,7 @@ plan_targets() {
         [[ -n "$f" ]] || continue
         while IFS= read -r t; do [[ -n "$t" ]] && want[$t]=1; done < <(targets_of "$f")
     done <<<"$files"
-    # A deleted package (a rename, as projects/rzrz -> projects/rz in #5101)
+    # A deleted package (a rename, as projects/rzrz -> projects/rz)
     # still appears in the diff under its old path, and targets_of maps it to
     # a pkg: target with no directory at the tip, which would fail. Drop
     # a pkg:/entry: target whose package directory the tip's tree lacks; the
@@ -429,17 +435,17 @@ plan_targets() {
     done
     # A diff that touches the language builds its packages under all three
     # compilers (parity:); any other diff under ritz1 alone
-    # (pkg:, #5656).
+    # (pkg:).
     if touches_language "$@"; then
         for t in "${!want[@]}"; do
             [[ "$t" == pkg:* ]] || continue
             unset 'want[$t]'; want[parity:${t#pkg:}]=1
         done
     fi
-    # tools-unit runs all of tools/ (#4587) and unit all of ritz0, its
-    # -m inproc half included (#4622): both, and the ratchets are covered.
+    # tools-unit runs all of tools/ and unit all of ritz0, its -m inproc
+    # half included: both, and the ratchets are covered.
     [[ -z "${want[tools-unit]:-}" || -z "${want[unit]:-}" ]] || unset 'want[tools-ratchets]'
-    # Neither checks the ritz0 suite's test-count cap (#5024): whatever runs
+    # Neither checks the ritz0 suite's test-count cap: whatever runs
     # that suite holds it to the cap too.
     [[ -z "${want[unit]:-}" ]] || want[suite-count]=1
     # rz's test.sh runs the corpus check itself.

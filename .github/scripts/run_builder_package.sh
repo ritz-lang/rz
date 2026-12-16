@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run one package through a builder image and fail on a build or test
-# failure, or a run that reports zero tests (AGAST #4825, #4826, #4847).
+# failure, or a run that reports zero tests.
 # main.yml's builder-matrix job calls this once per matrix entry, from the
 # root of the checkout under test.
 #
@@ -9,7 +9,7 @@
 #   --build-only         build, don't test: the package has no tests
 #                        (tools/builder_matrix.py's `build_only`)
 #   --cache <dir>        host directory mounted writable as the image's
-#                        RZ_BUILDER_CACHE, its persistent CAS (AGAST #4857);
+#                        RZ_BUILDER_CACHE, its persistent CAS;
 #                        created if missing
 #   <image>              the builder image ref to run, e.g. rz-builder:ci,
 #                        main.yml's builder-image job's build of this commit
@@ -21,7 +21,7 @@
 #                        if missing
 #
 # Mounts the whole checkout read-only as the entrypoint's workspace
-# (RZ_ROOT=/ws, AGAST #4847) and runs the image's entrypoint (AGAST #4823)
+# (RZ_ROOT=/ws) and runs the image's entrypoint
 # on the package's in-tree path. The sources are this commit's, all of them:
 # a package's tests read other packages' files (prism reads angelo's font
 # fixture, buddhafinger ritz1's keyword table), and the image's /rz ships
@@ -35,7 +35,8 @@
 # The container's own exit status is already 0 only when the build
 # succeeded and every test passed (projects/builder/README.md); this script
 # adds, through check_builder_summary.py (shared with Woodpecker's
-# woodpecker_builder_step.sh, AGAST #4846), one more check the image can't make for itself: a package whose
+# woodpecker_builder_step.sh), one more check the image can't make for
+# itself: a package whose
 # summary reports zero tests passed is a silently-empty run, not a green
 # one, so it fails here even though the container exited 0 (projects/
 # builder/summary.py's "No tests found, skipping" parses to passed=0,
@@ -46,7 +47,7 @@
 # matrix decides from the package's files, not from the run.
 #
 # A failed run also files an AGAST task tagged with the package's epic
-# (report_builder_failure.py --file, AGAST #5194/#5235). The matrix is a
+# (report_builder_failure.py --file). The matrix is a
 # post-merge, non-gating job, so that task is how a failure in the skeleton
 # packages is tracked; AGAST_TOKEN is the job's secret, and without it the
 # report is printed instead.
@@ -101,7 +102,7 @@ docker run --rm --network=none --security-opt seccomp=unconfined \
 
 summary="$out/summary.json"
 
-# AGAST #5194/#5235: a failed package run is non-blocking and is filed as an
+# A failed package run is non-blocking and is filed as an
 # AGAST task tagged with its epic (--file; without AGAST_TOKEN in the job's
 # env, the reporter prints it and says so). Reporting must never change the
 # run's verdict, so its own failure is swallowed. The captured run log names

@@ -4,8 +4,8 @@
 # already-up-to-date target and run nothing).
 #
 # An excluded package passes its compiler explicitly, as buddhafinger does.
-# The skeleton builds and tests with ritz0 until it is ritz1-clean (epic
-# #5182's port); the builder matrix treats it as non-gating for that reason.
+# The skeleton builds and tests with ritz0 until it is ritz1-clean; the
+# builder matrix treats it as non-gating for that reason.
 
 COMPILER := ritz0
 

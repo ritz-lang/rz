@@ -1,6 +1,6 @@
 #!/bin/bash
-# sage's CLI must not report success for work it did not do (AGAST #2460),
-# and `sage FILE.js` runs the script (AGAST #2787): exit 0 only if it ran to
+# sage's CLI must not report success for work it did not do,
+# and `sage FILE.js` runs the script: exit 0 only if it ran to
 # the end, exit 1 with the error on stderr if it threw or did not parse.
 set -u
 cd "$(dirname "$0")"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_framing.sh - plain-HTTP request framing against a live valet (AGAST #1865)
+# test_framing.sh - plain-HTTP request framing against a live valet
 #
 # valet decides where a request ends with http's lib/h1_framing.ritz, the
 # same code projects/http uses. Before it:
@@ -23,7 +23,7 @@
 # Exit only 0 or 1.
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1
@@ -168,7 +168,7 @@ expect "TE gzip is 501" "$OUT" "^HTTP/1.1 501 "
 echo "=== Test 5: Content-Length body split across writes ==="
 OUT="$(client 'POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 11\r\n\r\nhel' 'lo w' 'orld')"
 expect "split CL body" "$OUT" "^HTTP/1.1 200 " "^11 hello world"
-# The length prefix's smallest value (AGAST #4118: digits via ritzlib.fmt).
+# The length prefix's smallest value (digits via ritzlib.fmt).
 OUT="$(client 'POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')"
 expect "empty CL body" "$OUT" "^HTTP/1.1 200 " "^0 $"
 
@@ -208,7 +208,7 @@ OUT="$(client 'GET /static/range.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-1000
 expect "Range end clamped to the file" "$OUT" "^HTTP/1.1 206 " "Content-Length: 10" "Content-Range: bytes 10-19/20"
 
 echo "=== Test 11: /bytes/:n counts ==="
-# n parses through strview_parse_i64 and is range-checked (AGAST #4037). An
+# n parses through strview_parse_i64 and is range-checked. An
 # i64-sized count used to overflow the 15-byte parameter buffer and come
 # back as "Missing byte count".
 bytes_ok() {

@@ -67,7 +67,7 @@ def test_cli_runs_on_directory(tmp_path, capsys):
     assert "branchy" in out and "## Duplicated" in out
 
 
-# AGAST #4566: a `match` whose every arm maps a constant pattern to a constant
+# A `match` whose every arm maps a constant pattern to a constant
 # value is a lookup table.  A const array would score 1; Ritz can't index one
 # by an enum that carries data (`Tag.Unknown(StrView)`, LANGUAGE_SPEC §10.4),
 # so the match is the table, and it counts as one decision, not one per arm.

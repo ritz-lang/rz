@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test/e2e_large_page.sh - valet -> zeus -> nexus with max-size pages (AGAST #2104)
+# test/e2e_large_page.sh - valet -> zeus -> nexus with max-size pages
 #
 # Starts zeus (bench settings: -w 1 -m 1048576) with nexus as the worker and
 # valet in --zeus-socket mode, then checks over real HTTP:
@@ -12,15 +12,14 @@
 #   4. A request body bigger than a zeus slot gets a clean 4xx/5xx, never a
 #      hang or a truncated 200.
 #   5. A slow reader with a tiny window gets the whole page: valet resumes
-#      a short send instead of dropping the tail (AGAST #2107).
+#      a short send instead of dropping the tail.
 #
-# nexus runs with no store, deterministically (AGAST #3065): MAUSOLEUM_PORT
-# (passed on by zeus) names a port this script holds bound but never listens
-# on, so the dial is refused and the one worker serves in-memory pages. Before
-# that nexus always dialed 127.0.0.1:7777, so this test used whatever
-# mausoleum another process (another room's smoke stack) had up there, and
-# failed on its inserts. A mausoleum page holds at most MAX_CONTENT_SIZE
-# (32005) bytes of content (#2208, #3638: one 32 KiB document); the
+# nexus runs with no store, deterministically: MAUSOLEUM_PORT (passed on by
+# zeus) names a port this script holds bound but never listens on, so the
+# dial is refused and the one worker serves in-memory pages, never whatever
+# mausoleum another process (another room's smoke stack) has up on the
+# default port. A mausoleum page holds at most MAX_CONTENT_SIZE (32005) bytes
+# of content (one 32 KiB document); the
 # in-memory store's limit is 8192 (MEMORY_MAX_CONTENT_LEN), which is what
 # this transport test needs.
 #
@@ -29,7 +28,7 @@
 # Run from anywhere:  bash projects/nexus/test/e2e_large_page.sh
 #
 # CI runs this in main.yml's build-all job, after `./rz build --all`
-# (AGAST #2107; wiring pinned by projects/ritz/tools/test_ci_e2e.py). It is
+# (wiring pinned by projects/ritz/tools/test_ci_e2e.py). It is
 # not nexus's package test.sh, because `rz test --all -j N` would race the
 # zeus/valet build dirs. Exit only 0 or 1: ci_local reads 3 as SETUP ERROR.
 set -u
@@ -41,7 +40,7 @@ NEXUS="${NEXUS:-$ROOT/projects/nexus/build/debug/nexus}"
 
 # valet's port: a free one below the ephemeral range, never shared. valet sets
 # SO_REUSEPORT, so a second valet on the same port would split connections
-# with ours (AGAST #3694, projects/valet/test/lib_ports.sh).
+# with ours (projects/valet/test/lib_ports.sh).
 . "$ROOT/projects/valet/test/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1
@@ -60,7 +59,7 @@ TMP="$(mktemp -d)"
 # else $XDG_RUNTIME_DIR, else /tmp; a full or unwritable one is skipped.
 . "$ROOT/projects/ritz/tools/sock_dir.sh"
 # zeus.sock's dir: a socket path past sun_path's 107 bytes fails zeus's
-# bind(), which shows here only as "zeus socket never appeared" (AGAST #4135).
+# bind(), which shows here only as "zeus socket never appeared".
 SOCK_DIR="$(sock_dir rz_e2e_sock. zeus.sock)" || exit 1
 SOCK="$SOCK_DIR/zeus.sock"
 PIDS=()
@@ -162,7 +161,7 @@ else
     fail "oversize request -> '$code' curl exit $rc (want clean 4xx/5xx)"
 fi
 
-# --- 5. Slow reader: valet must resume a short send (AGAST #2107) -------------
+# --- 5. Slow reader: valet must resume a short send ---------------------------
 # On loopback a fast reader takes the ~50 KB page in one send(), so valet's
 # CONN_STATE_SEND resume path (b.pos < b.len) never runs.  A client with a
 # tiny receive buffer that does not read for a while caps the TCP window, so

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install what projects/harland/tools/test_tier1_boot.sh needs to boot
-# harland under OVMF on an ubuntu-latest runner (AGAST #1845):
+# harland under OVMF on an ubuntu-latest runner:
 #
 #   qemu-system-x86     qemu-system-x86_64
 #   qemu-utils          qemu-img (each boot's qcow2 overlay)
@@ -13,7 +13,7 @@
 #                       the virtio-gpu window headless (indium/tools/
 #                       vgpu_resize.py)
 #
-# --no-install-recommends (AGAST #4222): Recommends pulled 86 packages /
+# --no-install-recommends: Recommends pulled 86 packages /
 # 46.6 MB onto the ubuntu-26.04 runner (gstreamer, pipewire, sdl2, spice,
 # vte, qemu-system-gui...); without them it is 17 packages / ~26 MB. The
 # boot runs -display none, and ipxe-qemu (the default NIC's option ROMs) is

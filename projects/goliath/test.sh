@@ -1,9 +1,9 @@
 #!/bin/bash
-# goliath's CLI: put/get/ls over a store kept in a host file (AGAST #2788).
+# goliath's CLI: put/get/ls over a store kept in a host file.
 #
 # Each command is a separate process, so every check after the first `put`
 # also checks that the store file carries the data between runs. The CLI
-# must also never report success for work it did not do (AGAST #2460).
+# must also never report success for work it did not do.
 set -u
 cd "$(dirname "$0")"
 BIN=$PWD/build/debug/goliath
@@ -99,7 +99,7 @@ cp "$TMP/good" "$GOLIATH_STORE"
 truncate -s -1 "$GOLIATH_STORE"
 expect ls_truncated nonzero 'corrupt'        -- "$BIN" ls /
 
-# Concurrent puts to one store all land (#3882). Each put is a whole-file
+# Concurrent puts to one store all land. Each put is a whole-file
 # read-modify-write, so without a lock the last rename drops the others'
 # blobs and links while every put still exits 0.
 export GOLIATH_STORE=$TMP/race/store
@@ -180,7 +180,7 @@ else
     fail "g2_mirror_check_finds: exit $rc, want 1: $(cat "$TMP/g2m.out")"
 fi
 
-# Freestanding core (AGAST #1881): the kernel builds goliath, so only the
+# Freestanding core: the kernel builds goliath, so only the
 # hosted glue (hosted.ritz: the default allocator; file_store.ritz,
 # image_device.ritz and g1_disk.ritz: a host file; pool_image.ritz: the pool tools over
 # images; main.ritz and goliath2_main.ritz: the CLIs) may use the hosted
@@ -221,7 +221,7 @@ closure_walk() {
 for f in src/*.ritz; do
     case " $HOSTED_OK " in *" $(basename "$f") "*) continue;; esac
     core=$((core+1))
-    # The Allocator type is ritzlib.memory's (AGAST #4120); importing it alone
+    # The Allocator type is ritzlib.memory's; importing it alone
     # takes no memory from the global heap.
     hits=$(grep -nE '^import ritzlib\.(sys|memory|io|fs|process)\b|\bsys_[a-z]' "$f" \
         | grep -vE '^[0-9]+:import ritzlib\.memory \{ Allocator \}$')
@@ -229,11 +229,11 @@ for f in src/*.ritz; do
     closure_walk "goliath.$(basename "$f" .ritz)" ""
 done
 [ "$core" -ge 8 ] && echo "ok: freestanding_core ($core modules)" || fail "freestanding check saw only $core core modules"
-# The whole closure, not just direct imports (AGAST #4227): a kernel that links
+# The whole closure, not just direct imports: a kernel that links
 # goliath links every module the core reaches, e.g. blob_id -> ritzlib.sha256
-# -> ritzlib.strview -> ritzlib.memory -> ritzlib.str. Once #4119 made the
-# ritzlib core freestanding, none of those paths may reach ritzlib.sys, or the
-# kernel links syscall wrappers it never calls.
+# -> ritzlib.strview -> ritzlib.memory -> ritzlib.str. The ritzlib core is
+# freestanding, so none of those paths may reach ritzlib.sys, or the kernel
+# links syscall wrappers it never calls.
 if [ -n "${seen[ritzlib.sys]+x}" ]; then
     chain=ritzlib.sys p=${via[ritzlib.sys]:-}
     while [ -n "$p" ]; do

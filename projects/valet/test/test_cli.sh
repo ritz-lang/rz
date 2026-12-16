@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_cli.sh - valet's command line (ritzlib.argspec, AGAST #1495)
+# test_cli.sh - valet's command line (ritzlib.argspec)
 #
 # Tests:
 #   - A non-numeric --port / --workers value is a usage error, not a silent 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the builder image from a clean checkout of one commit and test it by
-# running it (AGAST #4822).
+# running it.
 #
 #   bash projects/builder/test.sh [--keep] [--reproducible] [<commit>]
 #
@@ -20,7 +20,7 @@
 #   - with a cache mounted (RZ_BUILDER_CACHE), a second run of hello
 #     compiles nothing and gives the same binary, and a changed compiler
 #     misses into a store of its own; a read-only cache runs uncached;
-#   - ritzlib and ritzunit are packed (AGAST #4867): hello's cold run links
+#   - ritzlib and ritzunit are packed: hello's cold run links
 #     their archives and compiles none of their modules; the changed
 #     compiler refuses them, compiles both from source and links the same
 #     binary;
@@ -161,7 +161,7 @@ done
 if out="$(run openssl version 2>&1)"; then ok "openssl runs: $out"; else bad "openssl version: $out"; fi
 if run test -s /etc/ssl/certs/ca-certificates.crt; then ok "the system CA bundle is present"
 else bad "no /etc/ssl/certs/ca-certificates.crt"; fi
-# rllvm's and razm's test.sh run `python3 -m pytest` (AGAST #4847).
+# rllvm's and razm's test.sh run `python3 -m pytest`.
 if out="$(run python3 -m pytest --version 2>&1)"; then ok "pytest runs: $(head -1 <<<"$out")"; else bad "python3 -m pytest --version: $out"; fi
 major="$(run clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)"
 [[ "$major" == "$LLVM_MAJOR" ]] && ok "clang is LLVM $LLVM_MAJOR" || bad "clang is LLVM '$major', want $LLVM_MAJOR"
@@ -259,7 +259,7 @@ else
 fi
 
 case_name="cache"
-# AGAST #4857: a persistent CAS (RZ_BUILDER_CACHE). Two runs of hello on one
+# A persistent CAS (RZ_BUILDER_CACHE). Two runs of hello on one
 # mounted cache: the first compiles ritzlib, the second compiles nothing and
 # gives the same binary and test count. A different compiler (the image's
 # plus one byte) gets a store of its own and compiles again; the first
@@ -305,7 +305,7 @@ fi
 read -r other_rc _ < <(cached_hello other \
     'cp /rz/projects/ritz/ritz1/build/ritz1 /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/hello')
 other=$(cas_field other '(s["cas"]["compiled"] > 0, s["test"]["passed"])')
-# A store is a directory; each keeps a <store>.lock beside it (AGAST #4927),
+# A store is a directory; each keeps a <store>.lock beside it,
 # and the old store's lock goes with it.
 stores=$(find "$work/cas" -mindepth 1 -maxdepth 1 -type d -name 'ritz1-*' | wc -l)
 locks=$(find "$work/cas" -mindepth 1 -maxdepth 1 -name 'ritz1-*.lock' | wc -l)
@@ -345,7 +345,7 @@ else
 fi
 
 case_name="buddhafinger"
-# buddhafinger (AGAST #4867, the epic's consumer), mounted read-only from
+# buddhafinger (the packed archives' consumer), mounted read-only from
 # the commit's tree, on a cold private CAS: against the packed ritzlib, then
 # with a changed compiler, which refuses the archives and compiles ritzlib
 # and ritzunit from source as every container did before. Same binary, same
@@ -420,7 +420,7 @@ else
 fi
 
 case_name="mounted workspace"
-# main.yml's builder-matrix form (AGAST #4847): the commit's whole tree
+# main.yml's builder-matrix form: the commit's whole tree
 # mounted read-only as RZ_ROOT, an in-tree package outside projects/, built
 # only (it has no tests), by the image's own compiler, which the checkout
 # lacks. The mount must not change.
@@ -445,7 +445,7 @@ else
 fi
 
 case_name="rz-builder os"
-# `rz-builder os` (AGAST #5070): the same mounted tree's OS layer, built
+# `rz-builder os`: the same mounted tree's OS layer, built
 # with the image's toolchain alone into /out/ritz1/debug/. Its MANIFEST
 # names the image's ritz1 by sha256, the tree by --tree, and the kernel,
 # the loader and the initramfs; the mount is still unchanged.

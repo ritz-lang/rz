@@ -1,6 +1,6 @@
 #!/bin/bash
 # Regenerate the frozen .ll corpus from ../../corpus-src/ with ritz1, its
-# ritz0/ entries with ritz0 (llvmlite's typed-pointer dialect, AGAST #5038),
+# ritz0/ entries with ritz0 (llvmlite's typed-pointer dialect),
 # and copy the two runtime shims. A person runs this after changing a source;
 # CI never does. Commit the regenerated text as it comes out.
 #
@@ -44,7 +44,7 @@ gen0() {
 
 # gen_pkg <package> <module> <name>: one module of a ritz0 build of a real
 # package (`rz0 build -g` keeps each module's .ll in build/debug/obj),
-# as corpus/ritz0/<name>.ll: the shell image's userspace (AGAST #5038).
+# as corpus/ritz0/<name>.ll: the shell image's userspace.
 gen_pkg() {
     local pkg=$1 mod=$2 name=$3 ll
     (cd "$ROOT" && ./rz0 build "projects/$pkg" -g --no-cache >/dev/null)

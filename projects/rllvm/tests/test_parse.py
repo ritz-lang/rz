@@ -131,7 +131,7 @@ REJECT = {
     "float vector": (fn("  %r = fadd <4 x float> zeroinitializer, zeroinitializer ; <-"), "type '<4 x float>'"),
     "odd vector": (fn("  %r = add <2 x i32> zeroinitializer, zeroinitializer ; <-"), "type '<2 x i32>'"),
     # A typed pointer is `ptr`, and `T (...)*` a pointer to a function type
-    # (#5038, test_ritz0_dialect.py); a function type with no `*` is no
+    # (test_ritz0_dialect.py); a function type with no `*` is no
     # value's type.
     "function type field": (HEAD + "%T = type {i8 (i64), i64} ; <-\n", "function type 'i8 (i64)'"),
     "function type param": (HEAD + "declare void @f(i32 (i8*, i64)) ; <-\n", "function type 'i32 (i8*, i64)'"),

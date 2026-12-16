@@ -1,8 +1,8 @@
 #!/bin/bash
 # run_all.sh - Run all Valet tests
 #
-# Runs every test_*.sh beside it except those in EXCLUDED, each with a reason
-# (AGAST #1403: it used to name 4 of 15 by hand). A new suite is run without
+# Runs every test_*.sh beside it except those in EXCLUDED, each with a reason.
+# A new suite is run without
 # touching this file. Pinned by projects/ritz/tools/test_valet_run_all.py.
 #
 # Usage:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install wrk for smoke_stack's stack.wrk_index (AGAST #2464), surviving a
-# few minutes of mirror trouble (AGAST #2743).
+# Install wrk for smoke_stack's stack.wrk_index, surviving a few minutes of
+# mirror trouble.
 #
 # GitHub's runners lost DNS for archive.ubuntu.com three build-all runs in a
 # row; the old one-liner `apt-get install || (update && install)` gave up

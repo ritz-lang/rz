@@ -7,14 +7,14 @@
 #   3  If-None-Match: "wrong-etag" -> 200 with the body
 #   4  Range: bytes=0-4 -> 206 carrying the same ETag
 #
-# Until AGAST #1403 this printed the responses and exited 0 whatever they
-# were, wrote into the repo's public/, and ran nowhere. run_all.sh runs it now.
+# It fails on a wrong response, writes nothing into the repo's public/, and
+# run_all.sh runs it.
 #
 # Usage: bash projects/valet/test/test_etag.sh  (after ./rz build valet)
 # Exit only 0 or 1.
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1

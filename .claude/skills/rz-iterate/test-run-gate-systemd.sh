@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run-gate.sh under the REAL `systemd-run --user` (AGAST #3567).  The stubbed
+# run-gate.sh under the REAL `systemd-run --user`.  The stubbed
 # test-run-gate.sh can't catch this class of bug: systemd unescapes and expands
 # `$` in a unit's command line (`$$` -> `$`, `${x}` -> x from the unit's env),
 # so the gate's inner script must never pass through it as argv text.

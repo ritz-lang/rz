@@ -1,16 +1,16 @@
 #!/bin/bash
-# Integer arguments through the real binaries (AGAST #1957, #4039).
+# Integer arguments through the real binaries.
 #
 # `mausoleum shell --port N` echoes N through src/main.ritz's print_i32
-# before it tries to connect; its old digit loop negated with `v = -v`,
-# which wraps for i32's minimum, so -2147483648 printed as a bare "-" (#1957).
+# before it tries to connect; a digit loop that negates with `v = -v` wraps
+# for i32's minimum, so -2147483648 would print as a bare "-".
 # Nothing listens on 127.0.0.1 port 0 or below, so the connect fails at
 # once; timeout guards the case where it doesn't.
 #
 # The integer arguments of mausoleum, wiki-seed and concurrent_bench go
-# through cliarg_parse_i32 (#4039).  Their old loops skipped non-digits and
-# wrapped: "--port 2147483648" connected to port -2147483648 and "12x" to 12.
-# Out-of-range or non-numeric values must now be refused before connecting.
+# through cliarg_parse_i32.  Out-of-range or non-numeric values must be
+# refused before connecting: a loop that skips non-digits and wraps would
+# connect "--port 2147483648" to port -2147483648 and "12x" to 12.
 set -u
 cd "$(dirname "$0")"
 B=$PWD/build/debug

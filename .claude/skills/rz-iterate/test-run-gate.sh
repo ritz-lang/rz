@@ -62,7 +62,7 @@ STUB
 chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps"
 export PATH="$T/bin:$PATH"
 export RZ_GATE_DIR="$T/gates" RZ_HOST_ENV="$T/no-host.env" RZ_GATE_SLOTS=1
-# A gate's own -j knobs (AGAST #4971): the caller's RZ_GATE_JOBS overrides
+# A gate's own -j knobs: the caller's RZ_GATE_JOBS overrides
 # host.env, and this suite may itself run inside a gate that set them.
 unset RZ_GATE_JOBS RITZ1_JOBS PYTEST_J RATCHETS_J REGRESSION_JOBS
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
@@ -84,8 +84,8 @@ check 'grep -qx "EXIT=2" "$log1" && grep -qx "first run" "$log1"' "first log kee
 check 'grep -qx "EXIT=0" "$log2" && ! grep -q "first run" "$log2"' "second log has only its own run"
 check '[[ "$(grep -c "^EXIT=" "$log1")" -eq 1 && "$(grep -c "^EXIT=" "$log2")" -eq 1 ]]' "one EXIT line per log"
 # 1b. The verdict trailer repeats the identity before EXIT=, so a reader whose
-# header was truncated still names the unit and commit (AGAST #4430); END= is
-# the gate's completion epoch, for the latency journal (AGAST #5065).
+# header was truncated still names the unit and commit; END= is the gate's
+# completion epoch, for the latency journal.
 check '[[ "$(tail -4 "$log2" | tr "\n" " ")" =~ ^UNIT=ritz-gate-t1\ SHA=$SHA\ END=[0-9]+\ EXIT=0\ $ ]]' \
     "the log ends with a UNIT=/SHA=/END= trailer then EXIT="
 
@@ -115,7 +115,7 @@ check '[[ $rc -eq 99 ]]' "--wait exits 99 when HEAD moved, got $rc"
 check '[[ "$(basename "$logm")" =~ ^t2-${S12}-[0-9]+\.log$ ]]' "log is named for the SHA gated, not the moved HEAD"
 
 # 4b. A gate log truncated mid-run loses its header but keeps the identity in
-# a trailer next to the verdict (AGAST #4430: an operator session truncated a
+# a trailer next to the verdict (an operator session truncated a
 # live huburght log, and a valid EXIT=0 was refused for want of SHA=).  --wait
 # reads the LAST UNIT=, so the trailer still names the unit.
 tunit="ritz-gate-trunc-$S12"
@@ -174,7 +174,7 @@ else
     echo "skip - unwritable gate dir (running as root)"
 fi
 
-# 6. Train priority (AGAST #3317): a waiting train gate gets the next free
+# 6. Train priority: a waiting train gate gets the next free
 # slot ahead of a room gate, whichever polls first.  RZ_GATE_POLL makes the
 # slot loop fast; B polls 10x as often as T, so without the priority B wins.
 git -C "$W" reset -q --hard "$SHA"
@@ -185,7 +185,7 @@ MARK="$RZ_GATE_DIR/.train-waiting"
 until_() { local i; for i in $(seq 1 100); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 logof() { ls "$RZ_GATE_DIR"/"$1"-*.log 2>/dev/null | head -1; }
 # diag <name>...: after a failed slot/queue check, what the gates saw
-# (AGAST #5031): the order, the queue, the stamps against the clock, and
+# the order, the queue, the stamps against the clock, and
 # each named gate's WAITING/STARVED/SLOT/EXIT lines.
 diag() {
     local d="$RZ_GATE_DIR" x
@@ -212,7 +212,7 @@ until_ '[[ -n "$(logof pa)" ]] && grep -q "^SLOT=" "$(logof pa)"'
 RZ_GATE_TRAIN=1 RZ_GATE_POLL=1 RZ_GATE_CMD='echo T >> "$RZ_TEST_ORDER"; ls -A "$RZ_DIR" > "$RZ_TEST_ORDER.during-t"' gate "$W" pt >/dev/null &
 until_ '[[ -n "$(logof pt)" ]] && grep -q "^WAITING" "$(logof pt)"'
 check '[[ "$(cat "$MARK" 2>/dev/null)" == ritz-gate-pt ]]' "a waiting train gate leaves a .train-waiting marker naming its unit"
-# B ignores the reservation T leaves when it ends (AGAST #3427, section 14):
+# B ignores the reservation T leaves when it ends (section 14):
 # this section is about who gets the slot first, not about how long B waits.
 RZ_GATE_TRAIN_HOLD=0 RZ_GATE_POLL=0.1 RZ_GATE_CMD='echo B >> "$RZ_TEST_ORDER"' gate "$W" pb >/dev/null &
 until_ '[[ -n "$(logof pb)" ]] && grep -q "^WAITING" "$(logof pb)"'
@@ -249,7 +249,7 @@ check '[[ ! -e "$MARK" ]]' "a train gate stopped while waiting removes its marke
 touch "$RZ_TEST_RELEASE"
 wait
 
-# 9. FIFO (AGAST #3364): with the one slot held by H, room gates A, B, C ask
+# 9. FIFO: with the one slot held by H, room gates A, B, C ask
 # for it in that order.  C polls 10x as often as A and B, so whichever-polls-
 # first would hand it to C; the queue hands it out A, B, C.
 Q="$RZ_GATE_DIR/.gate-queue"
@@ -291,7 +291,7 @@ check '! grep -q "^ritz-gate-ka " "$Q"' "the dead waiter's entry is pruned"
 wait
 
 # 11. A waiter stopped normally (SIGTERM) removes its own entry.  Five
-# waiters, one after another (AGAST #5031): stop's SIGTERM to the children
+# waiters, one after another: stop's SIGTERM to the children
 # ends the poll's sleep, and the loop could fork its next `< <(ahead)` before
 # the shell's own SIGTERM landed.  That orphan rejoined the queue after the
 # trap had left it, about once in six runs under load; one stop rarely hit it.
@@ -314,7 +314,7 @@ done
 touch "$RZ_TEST_RELEASE"
 wait
 
-# 12. The queue keeps #3317's train priority: a train gate queued after room
+# 12. The queue keeps train priority (section 6): a train gate queued after room
 # gate R still takes the freed slot first.
 rm -f "$RZ_TEST_RELEASE"; : > "$RZ_TEST_ORDER"
 RZ_TEST_NAME=H RZ_GATE_POLL=0.1 RZ_GATE_CMD="$hold" gate "$W" th >/dev/null &
@@ -329,8 +329,8 @@ wait
 check '[[ "$(tr "\n" " " < "$RZ_TEST_ORDER")" == "H T R " ]]' "a train gate queued after a room gate goes first (order: $(tr '\n' ' ' < "$RZ_TEST_ORDER"))" || diag th tr tt
 rm -f "$RZ_GATE_DIR/.train-reserved"
 
-# 13. RZ_GATE_AFTER is retired (AGAST #3970): the train's package tests it ran
-# are test-all's job now (#3969).  A stale value in the environment is ignored.
+# 13. RZ_GATE_AFTER is retired: the train's package tests it ran are
+# test-all's job.  A stale value in the environment is ignored.
 la="$(RZ_GATE_CMD='echo main step' RZ_GATE_AFTER='echo after step; exit 5' gate "$W" t13a)"
 check 'grep -qx "main step" "$la" && ! grep -qx "after step" "$la" && grep -qx EXIT=0 "$la"' "RZ_GATE_AFTER is ignored: it neither runs nor sets the verdict"
 check '! grep -q "^CMD=.*after step" "$la"' "the logged CMD has no RZ_GATE_AFTER step"
@@ -338,7 +338,7 @@ lc="$(RZ_GATE_CMD='echo "PKG FAIL prism: exit 1, passes on base abc"; exit 1' ga
 gate --wait "$lc" > "$T/wait13" 2>&1
 check 'grep -q "^PKG FAIL prism" "$T/wait13"' "--wait prints the PKG verdict lines"
 
-# 14. AGAST #3427: the train's reservation starts when its gate ENDS, not at
+# 14. The train's reservation starts when its gate ENDS, not at
 # `train.sh land` (30-60 s later: the coordinator reads the verdict first).
 # Room gate R queues while train gate T1 holds the slot.  When T1 ends, R must
 # not take the freed slot.  Two runs, one for each way out of the reservation:
@@ -346,7 +346,7 @@ check 'grep -q "^PKG FAIL prism" "$T/wait13"' "--wait prints the PKG verdict lin
 # reservation expires (no T2 comes).
 #
 # R holds for 600 s in both runs, and the test waits for R's own "reserved"
-# line, not a fixed sleep (AGAST #5031): with RZ_GATE_TRAIN_HOLD=2 and a stamp
+# line, not a fixed sleep: with RZ_GATE_TRAIN_HOLD=2 and a stamp
 # in whole seconds, one written at x.99 expired ~1 s later, and R took the
 # slot before the check ran.  Expiry is the stamp aging past the hold, so the
 # EXIT=1 run ages it: train_reserved reads the same now - t >= hold.
@@ -385,9 +385,9 @@ rm -f "$RES"
 RZ_GATE_CMD='exit 1' gate "$W" r2room >/dev/null
 check '[[ ! -e "$RES" ]]' "a room gate's end doesn't reserve the slot"
 # (Section 14 runs at the default RZ_GATE_STARVE, 45 min: with no long
-# waiter, #3427's reservation still holds the room gate off.)
+# waiter, the train's reservation still holds the room gate off.)
 
-# 15. AGAST #3578: back-to-back trains starved room gates on one slot.  With
+# 15. Back-to-back trains starved room gates on one slot.  With
 # RZ_GATE_STARVE=2, train T1 holds the slot, room gate R waits past the bound,
 # and train T2 queues behind it.  R polls 10x slower than T2, and T1's
 # reservation (600 s) would hold R, so only the bound gets R in before T2.
@@ -414,8 +414,7 @@ check 'grep -qx EXIT=0 "$(logof s1r)" && grep -qx EXIT=0 "$(logof s1t2)"' "the s
 # R2's clock, so T2 goes next and R2 after (by the bound again, as T2's
 # reservation would otherwise hold it 600 s).
 #
-# A 5 s bound here, and the release waits on R2's own queue time (AGAST
-# #5031).  With 2 s and R1's override stamped in whole seconds, R2 starved
+# A 5 s bound here, and the release waits on R2's own queue time.  With 2 s and R1's override stamped in whole seconds, R2 starved
 # again ~1 s after R1 took the slot, and R1's run (checkout, probe, venv
 # check, its sleep) outlasted that under load: R2 beat T2.  Now T2 has >= 4 s.
 # R2 has waited the bound by the release, so without R1's override restarting
@@ -441,7 +440,7 @@ check 'grep -qx EXIT=0 "$(logof s2r2)"' "the second room gate still reaches a ve
 unset RZ_GATE_STARVE
 rm -f "$RES" "$OVR"
 
-# 15. AGAST #3559: the gate tests the commit, not the worktree.  #3455's
+# 15. The gate tests the commit, not the worktree.  A commit's
 # smoke_stack/core.py matched .gitignore's `core.*`, sat untracked in the
 # room's worktree, and the gate passed a SHA that was missing it.  Here
 # main.py imports helper.py, which .gitignore ignores, so only the worktree
@@ -483,7 +482,7 @@ check 'grep -qx EXIT=0 "$l15"' "a stale checkout from a killed gate is replaced 
 check '[[ ! -e "$RZ_GATE_DIR/.trees/ritz-gate-t15c" ]]' "and removed afterwards"
 
 # 16. The repo's .gitignore ignores core dumps, not sources named core
-# (AGAST #3559: `core.*` hid smoke_stack/core.py from #3455's commit).
+# (`core.*` once hid smoke_stack/core.py from its commit).
 R="$(git -C "$HERE" rev-parse --show-toplevel)"
 ign() { git -C "$R" check-ignore -q --no-index -- "$1"; }
 for p in core projects/x/core core.1234 projects/x/core.98765; do
@@ -493,7 +492,7 @@ for p in projects/ritz/tools/smoke_stack/core.py projects/x/core.ritz projects/x
     check '! ign "$p"' ".gitignore doesn't ignore the source $p"
 done
 
-# 17. The gate's own exec-able TMPDIR (AGAST #3704): bangerang's /tmp is
+# 17. The gate's own exec-able TMPDIR: bangerang's /tmp is
 # noexec, so every gate failed running what smoke built there.
 git -C "$W" reset -q --hard "$SHA"
 GT="$RZ_GATE_DIR/.trees/ritz-gate-t17.tmp"
@@ -506,7 +505,7 @@ check '[[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]]' "the command's TMPDIR is
 check '[[ "$(cat "$RZ_TEST_ORDER.pytmp")" == "$GT" ]]' "python's tempfile (and so pytest's tmp_path) follows it"
 check '[[ "$(grep -c "^TMPDIR=" "$l17")" -eq 1 ]] && sed "/^WAITING/q" "$l17" | grep -qx "TMPDIR=$GT"' "the log names the TMPDIR once, in its header (before WAITING)"
 check '[[ ! -e "$GT" ]]' "the gate's TMPDIR is removed afterwards"
-# AGAST #4274: some tests leave a dir with no read/search permission (mode
+# Some tests leave a dir with no read/search permission (mode
 # 000), as pytest basetemps on bangerang did; `chmod -R u+w` can't descend
 # into one, so the dir and the TMPDIR around it survived the gate.
 l17="$(RZ_GATE_CMD='mkdir -p "$TMPDIR/pytest-of-u/pytest-0/t/noread" && touch "$TMPDIR/pytest-of-u/pytest-0/t/noread/f" && chmod 000 "$TMPDIR/pytest-of-u/pytest-0/t/noread" "$TMPDIR/pytest-of-u/pytest-0/t"' gate "$W" t17)"
@@ -542,7 +541,7 @@ l17="$(RZ_GATE_CMD='test ! -e "$TMPDIR/stale"' gate "$W" t17)"
 check 'grep -qx EXIT=0 "$l17"' "a stale TMPDIR from a killed gate is replaced ($(grep '^EXIT=' "$l17"))"
 check '[[ ! -e "$GT" ]]' "and removed afterwards"
 
-# 18. The diff base (AGAST #4027): ci-local --diff-base skips the ritz0 step
+# 18. The diff base: ci-local --diff-base skips the ritz0 step
 #     when nothing since the base can reach it.  No origin/main and no
 #     RZ_GATE_BASE: no base, so the default command passes none (step runs).
 #     Built from the default CMD, so unset RZ_GATE_CMD and read the header only.
@@ -582,15 +581,15 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=no-such-rev gate_hdr "$W18" t18)"
 check '[[ -z "$(base_of "$l18")" ]] && ! grep -q -- --diff-base "$RZ_TEST_ORDER.make"' "an unresolvable RZ_GATE_BASE is dropped"
 # A userland-scoped gate drops the four jobs with the compiler suites
-# (compiler_scope succeeds, #5476) and keeps the toolchain job, which builds
-# the compiler build-all and test-all take (#6103).
+# (compiler_scope succeeds) and keeps the toolchain job, which builds the
+# compiler build-all and test-all take.
 mkdir -p "$W18/projects/ritz/tools"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$W18/projects/ritz/tools/compiler_scope.py"
 rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests --job toolchain --job rz-parity$" "$RZ_TEST_ORDER.make"' "a userland gate keeps the userland jobs, the toolchain job and rz-parity"
 check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make"' "and drops the jobs with the compiler suites"
-# RZ_GATE_COMPILER (#5903): 1 forces the full compiler gate, the toolchain
+# RZ_GATE_COMPILER: 1 forces the full compiler gate, the toolchain
 # jobs even on a userland diff and every compiler step (--compiler-gate run);
 # 0 asks ci-local to skip the compiler steps on an unchanged ritz1 build
 # closure (--compiler-gate auto); unset leaves ci-local's default.
@@ -605,7 +604,7 @@ rm -f "$RZ_TEST_ORDER.make"
 l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check '! grep -q -- "--compiler-gate" "$RZ_TEST_ORDER.make"' "unset, ci-local's own default stands"
 # A published toolchain for HEAD's key drops the jobs with the compiler
-# suites (#5072): the toolchain job seeds its bytes and hands them on (#6103);
+# suites: the toolchain job seeds its bytes and hands them on;
 # a forced compiler gate builds it here instead.
 printf '#!/usr/bin/env python3\nprint("bootstrap=0 key=k5903")\n' > "$W18/projects/ritz/tools/toolchain_gate.py"
 rm -f "$RZ_TEST_ORDER.make"
@@ -634,7 +633,7 @@ check '[[ $rc -eq 2 && "$out" == *RZ_GATE_TIER* && "$(ls "$RZ_GATE_DIR" | wc -l)
 rm -rf "$W18/projects"
 rm -f "$T/bin/make"
 
-# AGAST #4138: host.env's RZ_TEST_BUDGET_SCALE reaches the gate's command as
+# host.env's RZ_TEST_BUDGET_SCALE reaches the gate's command as
 # RZ_TEST_BUDGET_SCALE (main.yml hands it to the budget check alone), never
 # as RITZ_TEST_BUDGET_SCALE, which pytest would inherit.  Logged in the header.
 probe='echo "SCALE=[${RZ_TEST_BUDGET_SCALE:-}] RITZ=[${RITZ_TEST_BUDGET_SCALE:-}]"'
@@ -652,7 +651,7 @@ printf 'RZ_TEST_BUDGET_SCALE=0\n' > "$T/scale0.env"
 out="$(RZ_HOST_ENV="$T/scale0.env" RZ_GATE_CMD="$probe" gate "$W" t19 2>&1)"; rc=$?
 check '[[ $rc -eq 2 ]] && [[ "$out" == *host.env* || "$out" == *scale0.env* ]]' "a zero scale in host.env is refused (rc=$rc)"
 
-# AGAST #4172: host.env's RZ_CPU_FACTOR (a host's fixed CPU factor) reaches the
+# host.env's RZ_CPU_FACTOR (a host's fixed CPU factor) reaches the
 # gate's command as RZ_CPU_FACTOR (main.yml hands it to cpu_calibrate.py as
 # --factor, never to pytest); the caller's env overrides the file.  The header
 # says where the factor comes from.
@@ -667,7 +666,7 @@ check 'grep -qx "FACTOR=\[2\]" "$l20" && grep -qx "CPU_FACTOR=2 (environment)" "
 out="$(RZ_CPU_FACTOR=1e3 RZ_GATE_CMD="$probe" gate "$W" t20 2>&1)"; rc=$?
 check '[[ $rc -eq 2 ]] && [[ "$out" == *RZ_CPU_FACTOR* ]]' "a malformed factor override is refused (rc=$rc)"
 
-# AGAST #4971: host.env's RZ_GATE_JOBS sizes every -j in the gate.  The unit
+# host.env's RZ_GATE_JOBS sizes every -j in the gate.  The unit
 # gets it as RZ_GATE_JOBS (main.yml's rz build/test -j, the Makefile's tool
 # -j) and under each existing knob's own name: RITZ1_JOBS, PYTEST_J,
 # RATCHETS_J, REGRESSION_JOBS.  Unset, none of them is set at all (not even
@@ -694,7 +693,7 @@ out="$(RZ_GATE_JOBS=many RZ_GATE_CMD="$probe" gate "$W" t21 2>&1)"; rc=$?
 check '[[ $rc -eq 2 && "$out" == *"RZ_GATE_JOBS must be a whole number >= 1: '"'many'"'"* ]]' \
     "a malformed RZ_GATE_JOBS override is refused (rc=$rc)"
 
-# 21. Reserved train slots (AGAST #4031): RZ_TRAIN_SLOTS of a host's slots
+# 21. Reserved train slots: RZ_TRAIN_SLOTS of a host's slots
 # (the top ones) only train gates take; room gates get the rest.  2 slots, 1
 # reserved: slot 1 is the train's, slot 0 everyone's.
 export RZ_GATE_SLOTS=2 RZ_TRAIN_SLOTS=1 RZ_GATE_POLL=0.1
@@ -737,7 +736,7 @@ check '[[ $rc -eq 124 ]] && grep -q "^STARVED" "$(logof v5r)" && ! grep -q "^SLO
 stop "$(logof v5r)"; until_ '[[ ! -e "$RZ_TEST_ACTIVE/ritz-gate-v5r" ]]'
 touch "$RZ_TEST_RELEASE"; wait
 rm -f "$RES" "$OVR" "$MARK"
-# 21h. AGAST #5111: a starved room gate outranks trains for a general slot
+# 21h. A starved room gate outranks trains for a general slot
 # only.  With room gate A holding slot 0 and room gate S starved behind it,
 # a queued train gate must take its free reserved slot at once instead of
 # waiting behind S for slot 0, which S can neither take nor hand up.  When A
@@ -790,7 +789,7 @@ kill $qp; wait $qp 2>/dev/null; : > "$Q"; exec 7>&-
 check '[[ "$(RZ_TRAIN_SLOTS=5 free 2>/dev/null)" == 0 ]]' "rz_train_free: a bad slot config is 0"
 unset RZ_TRAIN_SLOTS RZ_GATE_POLL; export RZ_GATE_SLOTS=1
 
-# 22. No run-gate scratch in the worktree it tests (AGAST #4420).  A caller
+# 22. No run-gate scratch in the worktree it tests.  A caller
 # kept the log's path in an untracked `.gate-log-name` at the worktree root so
 # a later turn could --wait; at teardown `adele room rm` refused the dirty
 # worktree until it was moved by hand.  A gate now removes it on every exit
@@ -798,7 +797,7 @@ unset RZ_TRAIN_SLOTS RZ_GATE_POLL; export RZ_GATE_SLOTS=1
 V22="$T/wt22"
 git init -q "$V22"; echo a > "$V22/a"; git -C "$V22" add a; git -C "$V22" commit -qm init
 clean22() { [[ -z "$(git -C "$V22" status --porcelain)" ]]; }
-# Section 21f's train gate reserved the slot as it ended (#3427): a room gate
+# Section 21f's train gate reserved the slot as it ended: a room gate
 # with no reserved train slots would wait out RZ_GATE_TRAIN_HOLD.
 rm -f "$RES" "$MARK" "$OVR"
 printf 'gate-logs/22-scratch-1.log\n' > "$V22/.gate-log-name"
@@ -830,7 +829,7 @@ l22="$(RZ_GATE_CMD='exit 0' gate "$V22" t22k)"
 check '[[ -e "$V22/.gate-log-name" ]]' "a tracked .gate-log-name is left alone"
 check 'clean22' "and the tracked worktree stays unchanged"
 
-# 23. A venv that doesn't match the commit's requirements.lock (AGAST #4583)
+# 23. A venv that doesn't match the commit's requirements.lock
 # is a SETUP ERROR, not a test failure: the command never runs.  The fake
 # venv's python3 is the real one with a site dir of hand-made dist-infos: a
 # pin installed under its other spelling (rzfake_a), one at the wrong version
@@ -871,7 +870,7 @@ rm -rf "$T/site23/rzfake-b-2.0.dist-info"
 l23="$(PATH="$T/venv23/bin:$PATH" RZ_GATE_CMD='exit 0' gate "$W" t23n)"
 check 'grep -qx EXIT=0 "$l23" && ! grep -q "^SETUP ERROR" "$l23"' "a commit without requirements.lock checks nothing"
 
-# AGAST #5072: host.env may name where a published toolchain-<key> lives, so
+# host.env may name where a published toolchain-<key> lives, so
 # a gate or train host fetches the compiler build instead of running it.
 printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_PUBLISH_DIR=/srv/rz-toolchain\n' > "$T/tc.env"
 l24="$(RZ_HOST_ENV="$T/tc.env" RZ_GATE_CMD='exit 0' gate "$W" t24)"
@@ -883,7 +882,7 @@ printf 'RZ_GATE_SLOTS=1\nRZ_TOOLCHAIN_URL=https://host/no-template.json\n' > "$T
 out="$(RZ_HOST_ENV="$T/tcurlbad.env" RZ_GATE_CMD='exit 0' gate "$W" t24 2>&1)"; rc=$?
 check '[[ $rc -eq 2 ]] && [[ "$out" == *RZ_TOOLCHAIN_URL* ]]' "a URL without {key} is refused"
 
-# AGAST #6079: a unit whose stop left a process behind (a test binary in D
+# A unit whose stop left a process behind (a test binary in D
 # state outlives SIGKILL) still holds its name; systemd-run would refuse it.
 # The gate runs under the next free name, <unit>--<k>, and the log says why.
 echo 3 > "$RZ_TEST_ACTIVE/ritz-gate-t25.tasks"
@@ -907,7 +906,7 @@ rm -f "$RZ_TEST_ACTIVE/ritz-gate-t27--2"
 check '[[ $rc -eq 1 && "$out" == *"ritz-gate-t27--2 is already running"* ]]' \
     "a gate of the same name running under --2 still refuses a second start"
 
-# AGAST #6088: a process in D state for over RZ_GATE_DSTATE_MAX seconds (600)
+# A process in D state for over RZ_GATE_DSTATE_MAX seconds (600)
 # is a stuck kernel wait (a sync(2) behind a wedged mount).  A gate there would
 # join it, so the host is refused with the process named.
 printf '  2221064 D    75600 sync\n      1 Ss   75600 /sbin/init\n' > "$T/ps-stuck"
@@ -927,7 +926,7 @@ check 'grep -qx EXIT=0 "$l28"' "RZ_GATE_DSTATE_MAX=0 turns the check off"
 out="$(RZ_GATE_DSTATE_MAX=ten RZ_GATE_CMD='exit 0' gate "$W" t28 2>&1)"; rc=$?
 check '[[ $rc -eq 2 && "$out" == *RZ_GATE_DSTATE_MAX* ]]' "a non-number RZ_GATE_DSTATE_MAX is refused"
 
-# 29. A gate leaves no per-tree compile cache behind (AGAST #6087).  The
+# 29. A gate leaves no per-tree compile cache behind.  The
 # command stands in for the compilers: a sig for a source of its checkout and
 # of its TMPDIR in two namespaces.  A mirror of another tree survives.
 V29="$T/v29"; git init -q "$V29"; mkdir -p "$V29/projects/ritz"

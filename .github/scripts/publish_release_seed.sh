@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Attach a release's toolchain tarball to its GitHub release (AGAST #5074).
+# Attach a release's toolchain tarball to its GitHub release.
 #
 #   publish_release_seed.sh <tag> <key> <dir>
 #

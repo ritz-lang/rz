@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# One machine budget for task rooms and the gate (AGAST #1811).
+# One machine budget for task rooms and the gate.
 #
 #   .claude/host-budget.sh <room>            install (idempotent); before `systemctl start`
 #   .claude/host-budget.sh --verify <room>   check only, no writes
@@ -10,14 +10,14 @@
 #   .claude/host-budget.sh --clear-room-memory <room>
 #                                            back to the per-room default
 #
-#   <room> is the adele room / unit instance, e.g. ritz-task-1811.
+#   <room> is the adele room / unit instance, e.g. ritz-task-<id>.
 #
 # Env overrides (tests): RZ_SYSTEMD_USER_DIR  (default ~/.config/systemd/user)
 #                        RZ_SYSTEMD_CONTROL_DIR
 #                                 (default $XDG_RUNTIME_DIR/systemd/user.control)
 #                        RZ_HOST_ENV          (default ~/.config/rz/host.env)
 #
-# PER HOST (AGAST #2998): ~/.config/rz/host.env may set RZ_ROOMS_MEMORY_HIGH /
+# PER HOST: ~/.config/rz/host.env may set RZ_ROOMS_MEMORY_HIGH /
 # RZ_ROOMS_MEMORY_MAX (the ritz-rooms.slice caps below), RZ_ROOM_MEMORY_HIGH /
 # RZ_ROOM_MEMORY_MAX (one room's default caps; must fit the slice) and
 # RZ_GATE_SLOTS (run-gate.sh).  Format and rules: .claude/host-env.sh.  No
@@ -64,7 +64,7 @@
 #
 # It has to be one drop-in per instance: systemd's dash-prefix drop-ins
 # (`foo-.service.d`) do NOT match template instances.  Measured on systemd
-# 259: `budgetprobe@ritz-task-.service.d/` left `budgetprobe@ritz-task-9`
+# 259: `budgetprobe@<prefix>-.service.d/` left `budgetprobe@<prefix>-<n>`
 # with DropInPaths= empty.  And `adele-agent@.service.d/` would also cap the
 # non-ritz agents.
 #
@@ -72,7 +72,7 @@
 # `systemctl --user start adele-agent@<room>.service`.
 #
 # ---------------------------------------------------------------------------
-# THE NUMBERS (measured; see AGAST #1811 for the run)
+# THE NUMBERS (measured)
 # ---------------------------------------------------------------------------
 # VM: 15.6 GiB RAM + 4 GiB swap.  Idle agent (claude + adele) ~0.2-0.7 GiB.
 # Room cgroup peaks seen: rz 4.5 GiB, rz-larb 4.2 GiB (agent + a full build).
@@ -86,8 +86,8 @@ ROOM_MEMORY_MAX=5G        # hard cap: the kernel OOM-kills inside the room only
 ROOMS_MEMORY_HIGH=7G      # all rooms together: 2 rooms at their soft limit
 ROOMS_MEMORY_MAX=8G       # all rooms together, however many are running
 GATE_SLOTS=1              # run-gate.sh's default; reported by --verify
-CPU_FACTOR=measured       # the gate's default (AGAST #4172); reported by --verify
-GATE_JOBS=defaults        # the gate's -j (AGAST #4971); reported by --verify
+CPU_FACTOR=measured       # the gate's default; reported by --verify
+GATE_JOBS=defaults        # the gate's -j; reported by --verify
 # The two ROOMS_ caps (and GATE_SLOTS) are omegalisk's: a host with more RAM
 # overrides them in host.env.  huburght (47 GB, 6 rooms): 28G / 32G and 2
 # gates; 32G rooms + 2 x 3.5G gates leaves ~8G for the host's own agents.
@@ -98,7 +98,7 @@ GATE_JOBS=defaults        # the gate's -j (AGAST #4971); reported by --verify
 # OOMPolicy=continue: the default (stop) would take the whole room, agent
 # included, down when one compiler is OOM-killed inside the cap.
 #
-# PER-ROOM OVERRIDE (AGAST #3971): `--room-memory <room> <high> <max>` gives
+# PER-ROOM OVERRIDE: `--room-memory <room> <high> <max>` gives
 # one room other caps, e.g. a survey that needs 12G.  `systemctl --user
 # set-property --runtime` can NOT do this: it writes 50-MemoryHigh.conf /
 # 50-MemoryMax.conf, which sort before 50-ritz-host-budget.conf, so the next
@@ -110,8 +110,8 @@ GATE_JOBS=defaults        # the gate's -j (AGAST #4971); reported by --verify
 ROOM_CPU_WEIGHT=20
 GATE_CPU_WEIGHT=100
 set -euo pipefail
-# Borque's hostd runs this as a hook with a clean environment (AGAST #3722,
-# .borque/profile.toml): maybe no HOME, PATH or XDG_RUNTIME_DIR.  Supply the
+# Borque's hostd runs this as a hook with a clean environment
+# (.borque/profile.toml): maybe no HOME, PATH or XDG_RUNTIME_DIR.  Supply the
 # standard ones; `systemctl --user` can't reach the user manager without the
 # runtime dir.  Tests: projects/ritz/tools/test_borque_hooks.py.
 HOME_FROM_PASSWD=""
@@ -122,9 +122,8 @@ HOME_FROM_PASSWD=""
 export HOME PATH XDG_RUNTIME_DIR
 # shellcheck source=host-env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/host-env.sh"
-# Name the host.env this hook read when the environment did not carry HOME
-# (AGAST #4424).  hostd's hooks run with a clean environment (#3722), so the
-# file then comes from the passwd home — not necessarily the file the caller
+# Name the host.env this hook read when the environment did not carry HOME.
+# hostd's hooks run with a clean environment, so the file then comes from the passwd home — not necessarily the file the caller
 # expected.  Saying so turns "unknown key RZ_..." from a mystery into a
 # file:line, and a host operator's config can no longer silently decide a
 # test's verdict.
@@ -193,8 +192,8 @@ if [[ "$MODE" != remove && "$MODE" != clear-room-memory ]]; then
         exit 2
     fi
     # A per-room Max above the slice Max is not an error: the slice is the
-    # machine's cap and systemd clamps the room to it (AGAST #2998; a small
-    # host may set a 3G slice and leave the 5G room default alone).
+    # machine's cap and systemd clamps the room to it (a small host may set a
+    # 3G slice and leave the 5G room default alone).
 fi
 IN_EFFECT="ritz-rooms.slice: MemoryHigh=$ROOMS_MEMORY_HIGH MemoryMax=$ROOMS_MEMORY_MAX;\
  per room MemoryHigh=$ROOM_MEMORY_HIGH MemoryMax=$ROOM_MEMORY_MAX;\

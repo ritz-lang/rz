@@ -42,17 +42,16 @@ KEEP=0                   # if 1, leave servers running on exit
 DRY_RUN=0                # if 1, report ports / orphans / cleanup and exit
 
 # Ports are picked after arg parsing (see "Ports" below): BENCH_PORT_* if
-# set, else a free one, never a fixed number another room also uses
-# (AGAST #3201).
+# set, else a free one, never a fixed number another room also uses.
 PORT_NAMES=(PORT_DIRECT PORT_STATIC PORT_PROXY PORT_PROXY_DB PORT_MAUSOLEUM)
 
 # The mausoleum data dir, logs and wrk output live in one `mktemp -d`, and
 # the unix sockets in a second one, both removed by the EXIT trap (kept with
-# --keep), so two rooms benching on one host never share a path (AGAST #3183).
+# --keep), so two rooms benching on one host never share a path.
 # The socket dir comes from sock_dir: $TMPDIR if a socket path under it fits
 # sun_path's 107 bytes (a gate's, deep in its worktree, does not: zeus's
-# bind() fails, AGAST #4135), else $XDG_RUNTIME_DIR, else /tmp, moving on
-# when a mktemp fails (a full /tmp, AGAST #4274/#4282).
+# bind() fails), else $XDG_RUNTIME_DIR, else /tmp, moving on when a mktemp
+# fails (a full /tmp).
 . "$REPO_ROOT/projects/ritz/tools/sock_dir.sh"
 T=$(mktemp -d)
 SOCK_DIR=$(sock_dir rz_bench_sock. zeus_bench_inmem.sock) || { rm -rf "$T"; exit 1; }
@@ -118,7 +117,7 @@ for i in "${!PORT_NAMES[@]}"; do
 done
 
 # ────────────────────────────────────────────────────────────────────
-# Processes: what this run started, and nothing else (AGAST #3201)
+# Processes: what this run started, and nothing else
 # ────────────────────────────────────────────────────────────────────
 
 PIDS=()

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 #
-# Per-host settings for the ritz room budget and the gate (AGAST #2998).
+# Per-host settings for the ritz room budget and the gate.
 # Sourced by .claude/host-budget.sh and .claude/skills/rz-iterate/run-gate.sh.
 #
 #   File: ~/.config/rz/host.env       (override: RZ_HOST_ENV, for tests)
@@ -15,20 +15,20 @@
 #                              still overrides one room.
 #   RZ_GATE_SLOTS=2            gates run-gate.sh lets run at once on this host
 #   RZ_TRAIN_SLOTS=1           of those, how many only merge-train gates may
-#                              take (AGAST #4031; default 0).  Room gates get
+#                              take (default 0).  Room gates get
 #                              the rest; train gates may use any free slot.
 #                              Must be below RZ_GATE_SLOTS
 #   RZ_TEST_BUDGET_SCALE=1.5   the gate's ritz0 suite budget (check_test_budget.py)
 #                              times this, for a host slower than its calibration
-#                              shows (AGAST #4004, #4138).  run-gate.sh passes it
+#                              shows.  run-gate.sh passes it
 #                              to the gate; main.yml hands it to the budget check
 #                              alone, never to pytest
-#   RZ_CPU_FACTOR=1.67         this host's CPU factor for that budget, fixed
-#                              (AGAST #4172).  Unset: cpu_calibrate.py measures
+#   RZ_CPU_FACTOR=1.67         this host's CPU factor for that budget, fixed.
+#                              Unset: cpu_calibrate.py measures
 #                              it for a few seconds before each suite, which a
 #                              busy box misreads (skronk: 1.054 for ~1.67).
 #                              Measure it once, idle: cpu_calibrate.py --runs 5
-#   RZ_GATE_JOBS=24            the gate's parallelism (AGAST #4971): run-gate.sh
+#   RZ_GATE_JOBS=24            the gate's parallelism: run-gate.sh
 #                              hands it to the gate as RZ_GATE_JOBS and as
 #                              RITZ1_JOBS, PYTEST_J, RATCHETS_J and
 #                              REGRESSION_JOBS, so every -j in it follows: the
@@ -38,15 +38,15 @@
 #                              default (mostly 8).  A whole number >= 1; per
 #                              gate, so RZ_GATE_SLOTS gates may run N each
 #   RZ_TRAIN_DEPTH=6           trains the coordinator may queue in flight
-#                              (AGAST #4409; train.sh).  A whole number >= 1.
+#                              (train.sh).  A whole number >= 1.
 #   RZ_TRAIN_HOSTS="a b c"     hosts `train.sh gate --next` may start a
-#                              speculative train gate on, in order (AGAST
-#                              #4409).  A space-separated host list; no skronk*
+#                              speculative train gate on, in order.  A
+#                              space-separated host list; no skronk*
 #                              by default, as those boxes are ephemeral.
 #   RZ_ROOM_ACCOUNTS=default /a/config/dir
 #                              the Claude accounts this host's rooms take turns
-#                              on: room <id> gets account <id> % N (AGAST
-#                              #4699).  Each is `default` (~/.claude), a config
+#                              on: room <id> gets account <id> % N.  Each is
+#                              `default` (~/.claude), a config
 #                              dir, or a host-local env file of
 #                              CLAUDE_CODE_OAUTH_TOKEN=/CLAUDE_CONFIG_DIR=
 #                              lines; absolute paths.  Unset: adele.env decides
@@ -119,7 +119,7 @@ rz_host_env_load() {
                 ;;
             RZ_TRAIN_DEPTH | RZ_GATE_JOBS | RZ_GATE_CASE_TIMEOUT_MS)
                 # RZ_GATE_CASE_TIMEOUT_MS lifts `rz test`'s per-test wall bound
-                # for a loaded gate (AGAST #5540); run-gate.sh already reads it.
+                # for a loaded gate; run-gate.sh already reads it.
                 [[ "$val" =~ ^[1-9][0-9]*$ ]] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a whole number >= 1: '$val'" >&2
                     return 1
@@ -139,9 +139,9 @@ rz_host_env_load() {
                 }
                 ;;
             RZ_TOOLCHAIN_PUBLISH_DIR)
-                # A directory holding toolchain-<key>.{tar.gz,json}
-                # (AGAST #5072).  The gate fetches a published compiler
-                # build from it instead of running the bootstrap.
+                # A directory holding toolchain-<key>.{tar.gz,json}.  The
+                # gate fetches a published compiler build from it instead of
+                # running the bootstrap.
                 [ -n "$val" ] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a directory path" >&2
                     return 1
@@ -190,9 +190,8 @@ rz_size_bytes() {
 # rz_venv_path <path>: <path> with the gate's venv bin dirs in front, as on a
 # host's own PATH: ~/dev/.venv (most hosts) first, then ~/dev/nevelis/.venv
 # (omegalisk), each only if present.  For a PATH that has no venv on it: a
-# hook's clean environment (provision-room.sh, AGAST #3722) or a remote login
-# shell, whose /etc/profile resets PATH (train.sh's remote gate, AGAST #4025;
-# train.sh sends this function's text to the host with `declare -f`, so keep
+# hook's clean environment (provision-room.sh) or a remote login shell, whose
+# /etc/profile resets PATH (train.sh's remote gate; train.sh sends this function's text to the host with `declare -f`, so keep
 # it self-contained).
 rz_venv_path() {
     local p="$1" v
@@ -203,8 +202,7 @@ rz_venv_path() {
 }
 
 # rz_gate_slots: print "<slots> <train slots>" for this host: RZ_GATE_SLOTS and
-# RZ_TRAIN_SLOTS from the environment, else host.env, else 1 and 0 (AGAST
-# #4031).  Returns 2 with a message if host.env is malformed, a value is not a
+# RZ_TRAIN_SLOTS from the environment, else host.env, else 1 and 0.  Returns 2 with a message if host.env is malformed, a value is not a
 # whole number, or the train slots would leave room gates none.  Reads
 # host.env itself (RZ_HOST_ENV, as above), so train.sh can send it to another
 # host with `declare -f` (with rz_host_env_load and rz_budget_scale_ok).
@@ -227,7 +225,7 @@ rz_gate_slots() {
 }
 
 # rz_train_free [<gate dir>]: how many more train gates this host can start
-# now (AGAST #4031, train.sh pick_train_host): the gate slots no gate holds
+# now (train.sh pick_train_host): the gate slots no gate holds
 # (a train gate may take any slot: its reserved ones and free general ones),
 # minus the live train gates already queued for one (.gate-queue lines with
 # train=1 and a live pid; run-gate.sh).  0 on a malformed host.env.  The
@@ -253,14 +251,14 @@ rz_train_free() {
 
 # rz_lock_pins <requirements.lock | ->: its `name==version` pins, one per line,
 # comments, blanks and markers dropped.  Nothing (and success) for a file that
-# does not exist: a commit from before the lock pins nothing (AGAST #4583).
+# does not exist: a commit from before the lock pins nothing.
 rz_lock_pins() {
     [[ "$1" == - || -f "$1" ]] || return 0
     sed -e 's/#.*//' -e 's/;.*//' -e 's/[[:space:]]//g' "$1" | grep '==' || true
 }
 
 # rz_venv_drift <name==version>...: does the python3 on PATH have exactly
-# these pins installed (AGAST #4583)?  Exit 0 if so, else 1 with one line on
+# these pins installed?  Exit 0 if so, else 1 with one line on
 # stdout naming every pin it misses, e.g. "llvmlite==0.50.0 (installed
 # 0.49.0) shellcheck-py==0.11.0.1 (not installed)", so the host can be fixed
 # with one `pip install -r projects/ritz/requirements.lock`.  Names compare as PEP 503

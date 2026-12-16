@@ -198,10 +198,10 @@ def test_global_target_compares_by_name_not_value():
     assert reloc_key(a) != reloc_key(c)
 
 
-# AGAST #4808: build_pipeline assembles every tracked `.s` with razm, with no
+# build_pipeline assembles every tracked `.s` with razm, with no
 # per-file fallback, so the frozen corpus is the tree's `.s` files as they are
-# now. driver_stub.s grew `jbe`, `cmpw`, `notq` and five more while its corpus
-# copy stood still, and only the cutover's kernel build noticed.
+# now. A corpus copy left behind its source (a new mnemonic in driver_stub.s)
+# would otherwise go unnoticed until a kernel build fails.
 TREE = Path(__file__).resolve().parents[2]  # projects/
 
 

@@ -699,8 +699,10 @@ def test_briefing_bans_machine_wide_kills_and_direct_ci_local():
     assert "AGAST #4468" in hosts
     # 3. run-gate.sh's header says it, where a room opening the script reads.
     gate_sh = (SKILL.parent / "run-gate.sh").read_text()
-    assert "AGAST #4468" in gate_sh
-    assert "pkill -f" in gate_sh
+    gate_flat = " ".join(gate_sh.split())
+    assert "pkill -f" in gate_flat
+    assert "kill -- -PGID" in gate_flat
+    assert "kill only the PIDs you spawned" in gate_flat
 
 
 @pytest.mark.unit

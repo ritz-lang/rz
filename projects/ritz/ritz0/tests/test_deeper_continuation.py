@@ -231,6 +231,6 @@ pub fn main() -> i32
 
 @pytest.mark.integration
 @pytest.mark.batched
-def test_both_2193_repros_run(tmp_path):
+def test_deeper_continuation_lines_run(tmp_path):
     from test_ritz1_builtin_struct_shadow import _run
     assert _run("ritz0", tmp_path, "deeper_cont", RUN) == 42

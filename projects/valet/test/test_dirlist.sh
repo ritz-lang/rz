@@ -4,14 +4,13 @@
 # GET /static/ on a root holding subdir/ and test.txt answers 200 with an
 # HTML index linking both.
 #
-# Until AGAST #1403 this printed the response and exited 0 whatever it was,
-# and ran nowhere. run_all.sh runs it now.
+# It fails on a wrong response; run_all.sh runs it.
 #
 # Usage: bash projects/valet/test/test_dirlist.sh  (after ./rz build valet)
 # Exit only 0 or 1.
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1
