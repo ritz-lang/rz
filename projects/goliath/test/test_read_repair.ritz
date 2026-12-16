@@ -1,9 +1,11 @@
 # Verified reads on a Mirror(2) pool: a node or record whose copy on one
-# side does not verify is read from the other side, named once as a
-# finding, and rewritten in place before the next group's first flush; one
-# that verifies on no side is Damaged and returns no bytes.
+# side does not read or does not verify (rotted, or never written there
+# because its write landed elsewhere) is read from the other side, named
+# once as a finding, and rewritten in place before the next group's first
+# flush; one that no side holds is a named error and returns no bytes.
 
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import goliath.format { BLOCK_SIZE, NODE_SIZE }
 import goliath.ref { Edge, Laddr }
@@ -11,14 +13,19 @@ import goliath.pool { node_verified }
 import goliath.pool_check { Finding }
 import goliath.pool_mount { PoolDevices, PoolSpace }
 import goliath.txg { Groups, TxgError }
-import goliath.tree { TreeError }
+import goliath.tree { TreeError, StoreError }
+import goliath.damage { DamageWhy }
 import goliath.tree_block { BlockFault }
 import goliath.tree_body { BranchEntry, decode_branch_body }
 import goliath.file_data { file_create, file_write, file_read }
 import goliath.file_records { FileError, extent_of }
+import goliath.uberblock_ring { DeviceError }
+import test.support.sim_device { Lasting }
 import test.support.sim_labels { SimLabels }
 import test.support.file_volume { owner, at, bytes_of, same }
-import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
+import test.support.sim_pool {
+    POOL_SECTORS, formatted_set, formatted_on, opened, checks_clean, contents, small_records
+}
 
 # A byte inside a node's hashed body, and one inside a record's data.
 const NODE_DAMAGE: i64 = 40
@@ -26,6 +33,10 @@ const RECORD_DAMAGE: i64 = 7
 
 # A file this long takes enough Extent items to split the tree's root.
 const SPLITTING_FILE: i64 = 1048576
+
+# How far past its own block a misdirected write lands: well clear of
+# every block the tests allocate.
+const MISDIRECT_BLOCKS: u64 = 2048
 
 [[test_helper]]
 fn file_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
@@ -214,4 +225,220 @@ fn test_read_repair_node_damaged_on_both_sides_is_damaged_and_names_both() -> i3
                 assert where.block == leaf.block, "the leaf"
             _ =>
                 assert false, "a node finding"
+    0
+
+fn misdirected(at: Laddr) -> Laddr
+    Laddr { block: at.block + MISDIRECT_BLOCKS }
+
+# The bytes of file `ino`, `len` long, or the error that refused them.
+fn read_back(
+    g: @&Groups<PoolDevices<SimLabels>, PoolSpace>,
+    ino: u64,
+    len: i64,
+) -> Result<Vec<u8>, FileError>
+    var out: Vec<u8> = vec_zeroed<u8>(len)
+    file_read(g, ino, 0, out[0..len])?
+    Ok(out)
+
+# The damage a read of file `ino` was refused with.
+[[test_helper]]
+fn refused_damaged(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64) -> DamageWhy
+    match read_back(g, ino, len)
+        Ok(_) =>
+            assert false, "no bytes from a record no copy holds"
+            DamageWhy.Unreadable
+        Err(why) =>
+            match why
+                FileError.Damaged(d) =>
+                    assert d.index == 0, "record 0"
+                    d.why
+                _ =>
+                    assert false, "Damaged"
+                    DamageWhy.Unreadable
+
+# A one-file pool on `devices` devices of one region each, so each device
+# holds one copy of each block, committed and opened again.
+[[test_helper]]
+fn one_record_pool(devices: i64) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    var g = opened(formatted_on(devices, POOL_SECTORS))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    opened(g.close().close())
+
+[[test]]
+fn test_read_repair_record_unreadable_on_side_a_reads_from_side_b_and_heals() -> i32
+    var g = one_record_pool(2)
+    let record: Laddr = record_at(@&g, 2, 0)
+    g.device().device(0).fail_block_reads(record, 1, Lasting.Once)
+    let want: Vec<u8> = bytes_of(5000, 1)
+    same(@contents(@&g, 2), @want)
+    let found: [Finding] = findings_of(@&g)
+    assert found.len == 1, "one finding"
+    match found[0]
+        Finding.RecordUnreadable(d, where, why) =>
+            assert d == 0, "side A"
+            assert where.block == record.block, "the record"
+            match why
+                DeviceError.Failed => pass
+                _ =>
+                    assert false, "the device failed the read"
+        _ =>
+            assert false, "an unreadable record"
+    file_of(@&g, 3, 100, 2)
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+# A pool holding one file long enough to split the tree, on `devices`
+# devices of one region each, committed and opened again: the open group
+# holds the root, so a read goes to the devices for the leaves below it.
+[[test_helper]]
+fn split_tree_pool(devices: i64) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    var g = opened(formatted_on(devices, POOL_SECTORS))
+    file_of(@&g, 2, SPLITTING_FILE, 1)
+    commit(@&g)
+    opened(g.close().close())
+
+# The first leaf below the root of a split tree.
+[[test_helper]]
+fn first_leaf(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Laddr
+    let root: Edge = root_of(g)
+    first_child(g.device().all(), @root)
+
+[[test]]
+fn test_read_repair_node_unreadable_on_side_a_reads_from_side_b_and_heals() -> i32
+    var g = split_tree_pool(2)
+    let leaf: Laddr = first_leaf(@&g)
+    g.device().device(0).fail_block_reads(leaf, 1, Lasting.Once)
+    let want: Vec<u8> = bytes_of(SPLITTING_FILE, 1)
+    same(@contents(@&g, 2), @want)
+    let found: [Finding] = findings_of(@&g)
+    assert found.len == 1, "one finding"
+    match found[0]
+        Finding.Unreadable(d, where, why) =>
+            assert d == 0, "side A"
+            assert where.block == leaf.block, "the leaf"
+            match why
+                StoreError.Io => pass
+                _ =>
+                    assert false, "an I/O error"
+        _ =>
+            assert false, "an unreadable node"
+    file_of(@&g, 3, 100, 2)
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_read_repair_record_unreadable_on_every_copy_is_damaged_unreadable() -> i32
+    for devices in 1..3
+        var g = one_record_pool(devices)
+        let record: Laddr = record_at(@&g, 2, 0)
+        for d in 0..devices
+            g.device().device(d).fail_block_reads(record, 1, Lasting.ForGood)
+        match refused_damaged(@&g, 2, 5000)
+            DamageWhy.Unreadable => pass
+            _ =>
+                assert false, "no copy could be read"
+        assert findings_of(@&g).len == devices, "one finding a copy"
+    0
+
+[[test]]
+fn test_read_repair_node_unreadable_on_every_copy_is_an_io_error() -> i32
+    for devices in 1..3
+        var g = split_tree_pool(devices)
+        let leaf: Laddr = first_leaf(@&g)
+        for d in 0..devices
+            g.device().device(d).fail_block_reads(leaf, 1, Lasting.ForGood)
+        match read_back(@&g, 2, 100)
+            Ok(_) =>
+                assert false, "no bytes under a node no copy holds"
+            Err(why) =>
+                match why
+                    FileError.Txg(e) =>
+                        match e
+                            TxgError.Tree(t) =>
+                                match t
+                                    TreeError.Store(s) =>
+                                        match s
+                                            StoreError.Io => pass
+                                            _ =>
+                                                assert false, "an I/O error"
+                                    _ =>
+                                        assert false, "a store error"
+                            _ =>
+                                assert false, "a tree error"
+                    _ =>
+                        assert false, "a group error"
+    0
+
+# The pool `one_record_pool` makes, its first record's write on device
+# `side` aimed elsewhere; the pools are made the same way, so the record
+# lands where the unaimed one's did.
+[[test_helper]]
+fn record_misdirected_pool(devices: i64, side: i64) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    var plain = one_record_pool(devices)
+    let record: Laddr = record_at(@&plain, 2, 0)
+    var g = opened(formatted_on(devices, POOL_SECTORS))
+    g.device().device(side).misdirect_block(record, misdirected(record))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    assert record_at(@&g, 2, 0).block == record.block, "the record went where it did before"
+    opened(g.close().close())
+
+[[test]]
+fn test_read_repair_misdirected_record_write_is_caught_by_its_ref_and_healed() -> i32
+    var g = record_misdirected_pool(2, 0)
+    let record: Laddr = record_at(@&g, 2, 0)
+    let want: Vec<u8> = bytes_of(5000, 1)
+    same(@contents(@&g, 2), @want)
+    let found: [Finding] = findings_of(@&g)
+    assert found.len == 1, "one finding"
+    match found[0]
+        Finding.Record(d, where) =>
+            assert d == 0, "side A"
+            assert where.block == record.block, "the record"
+        _ =>
+            assert false, "a record that does not verify"
+    file_of(@&g, 3, 100, 2)
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_read_repair_misdirected_record_write_on_one_device_is_damaged_mismatch() -> i32
+    var g = record_misdirected_pool(1, 0)
+    match refused_damaged(@&g, 2, 5000)
+        DamageWhy.Mismatch => pass
+        _ =>
+            assert false, "the copy read but does not verify"
+    0
+
+[[test]]
+fn test_read_repair_misdirected_node_write_is_caught_by_its_parent_ref_and_healed() -> i32
+    var plain = opened(formatted_set(2))
+    file_of(@&plain, 2, SPLITTING_FILE, 1)
+    commit(@&plain)
+    let root: Edge = root_of(@plain)
+    let devs: Vec<SimLabels> = plain.close().close()
+    let leaf: Laddr = first_child(span_from_vec<SimLabels>(@devs), @root)
+    var g = opened(formatted_set(2))
+    g.device().device(0).misdirect_block(leaf, misdirected(leaf))
+    file_of(@&g, 2, SPLITTING_FILE, 1)
+    commit(@&g)
+    assert root_of(@g).hint.at.block == root.hint.at.block, "the tree went where it did before"
+    var again = opened(g.close().close())
+    let want: Vec<u8> = bytes_of(SPLITTING_FILE, 1)
+    same(@contents(@&again, 2), @want)
+    let found: [Finding] = findings_of(@&again)
+    assert found.len == 1, "one finding"
+    match found[0]
+        Finding.Node(d, where, _) =>
+            assert d == 0, "side A"
+            assert where.block == leaf.block, "the leaf"
+        _ =>
+            assert false, "a node that does not verify"
+    file_of(@&again, 3, 100, 2)
+    commit(@&again)
+    checks_clean(again.device().all())
     0

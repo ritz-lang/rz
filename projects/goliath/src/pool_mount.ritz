@@ -25,6 +25,11 @@
 # holds them before anything allocates. A commit cut after some copies of
 # its uberblock landed is finished: the state is written to every label
 # again.
+#
+# Each state, the chunk table and each bitmap are read from the first copy
+# that verifies, and a device whose own labels are older than the newest
+# state (it missed groups) is resilvered before the newest state is written
+# to its labels (pool_copies.ritz).
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
@@ -54,8 +59,9 @@ import goliath.txg {
     TxgError, groups_open, HELD_STATES
 }
 import ritzlib.string { String, string_with_cap }
-import goliath.pool { PoolError, POOL_TREE, pool_devices, pool_io }
-import goliath.pool_check { Finding, Held, held_states, state_runs }
+import goliath.pool { PoolError, POOL_TREE, pool_devices }
+import goliath.pool_check { Finding, Held, held_states }
+import goliath.pool_copies { PageCopy, StateRuns, finding_copy, runs_of, lagging, resilver }
 import goliath.zil_chain { CopySource }
 
 # Why a pool could not be opened.
@@ -133,21 +139,6 @@ struct Repair
     copy: i64
     at: Laddr
     bytes: Vec<u8>
-
-struct CopyAt
-    copy: i64
-    at: Laddr
-
-# The device a finding names and the block it names there, when it names
-# a node or a record.
-fn finding_copy(f: @Finding) -> Option<CopyAt>
-    match *f
-        Finding.Unreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
-        Finding.Node(d, at, _) => Some(CopyAt { copy: d, at: at })
-        Finding.RecordUnreadable(d, at, _) => Some(CopyAt { copy: d, at: at })
-        Finding.Record(d, at) => Some(CopyAt { copy: d, at: at })
-        Finding.Gang(d, at, _) => Some(CopyAt { copy: d, at: at })
-        _ => None
 
 fn device_fault(why: StoreError) -> DeviceError
     match why
@@ -551,6 +542,11 @@ fn load_table<D: LabelDevice>(devs: [D], uber: @Uberblock) -> Result<ChunkTable,
         Some(why) => Err(why)
         None => unreachable("a bootstrap count above zero tried an entry")
 
+# A chunk's bitmap and the copy, its stripe, it was loaded from.
+struct LoadedBitmap
+    bitmap: ChunkBitmap
+    from: i64
+
 # Chunk `item`'s bitmap, from the first of its stripes that reads and
 # loads; the first stripe's fault when none does.
 fn load_bitmap<D: LabelDevice>(
@@ -558,13 +554,13 @@ fn load_bitmap<D: LabelDevice>(
     item: @ChunkItem,
     chunk_blocks: i64,
     header: [u8],
-) -> Result<ChunkBitmap, MountError>
+) -> Result<LoadedBitmap, MountError>
     var first: Option<MountError> = None
     for s in 0..item.stripe_count as i64
         let fault: MountError = match stripe_read<D>(devs, item.stripes[s], header)
             Ok(_) =>
                 match ChunkBitmap.load(chunk_blocks, item, header)
-                    Ok(bm) => return Ok(bm)
+                    Ok(bm) => return Ok(LoadedBitmap { bitmap: bm, from: s })
                     Err(why) => MountError.Pool(PoolError.Space(why))
             Err(why) => device_fault_of(why)
         if first.is_none()
@@ -597,68 +593,55 @@ fn rebuild_bitmap<D: LabelDevice>(
         Some(why) => Err(why)
         None => Err(MountError.Pool(PoolError.Io(DeviceError.OutOfRange)))
 
+# The space map a state committed, and the copy each chunk's bitmap was
+# loaded from.
+struct SpaceLoad
+    space: PoolSpace
+    from: Vec<i64>
+
+impl SpaceLoad
+    # Each bitmap page's believed block, and the copy it was loaded from.
+    fn pages(self: @SpaceLoad) -> Vec<PageCopy>
+        var out: Vec<PageCopy> = vec_new<PageCopy>()
+        for c in 0..self.space.bitmaps.len()
+            let start: i64 = self.space.chunk_start(c)
+            let bm: @ChunkBitmap = @self.space.bitmaps[c]
+            for p in 0..bm.page_count()
+                let at: Laddr = Laddr { block: (start + bm.loaded_block(p)) as u64 }
+                out.push(PageCopy { from: self.from[c], at: at })
+        out
+
 # The space map state `uber` committed: its chunk table and each chunk's
 # bitmap.
 fn load_space<D: LabelDevice>(
     devs: [D],
     uber: @Uberblock,
     label: @PoolLabel,
-) -> Result<PoolSpace, MountError>
+) -> Result<SpaceLoad, MountError>
     let table: ChunkTable = load_table<D>(devs, uber)?
     let chunk_blocks: i64 = label.chunk_blocks as i64
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
     var header: Vec<u8> = vec_zeroed<u8>(header_len)
     var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
+    var from: Vec<i64> = vec_new<i64>()
     for c in 0..table.items.len()
-        bitmaps.push(load_bitmap<D>(devs, @table.items[c], chunk_blocks, header[0..header_len])?)
-    Ok(PoolSpace {
+        let item: @ChunkItem = @table.items[c]
+        let loaded: LoadedBitmap = load_bitmap<D>(devs, item, chunk_blocks, header[0..header_len])?
+        bitmaps.push(loaded.bitmap)
+        from.push(loaded.from)
+    let space: PoolSpace = PoolSpace {
         chunk_blocks: chunk_blocks,
         bitmaps: bitmaps,
         table: table,
         table_at: Some(Laddr { block: uber.bootstrap[0].block }),
         fault: None,
         migrating: vec_new<Laddr>(),
-    })
-
-# True for a fault that leaves unknown which blocks a state holds. A file
-# record whose bytes do not read or verify is not one: its Extent item
-# names its blocks, and a read of it is refused Damaged (damage.ritz), so
-# a lost record never keeps the pool from mounting.
-fn hides_runs(f: @Finding) -> bool
-    match *f
-        Finding.Record(_, _) => false
-        Finding.RecordUnreadable(_, _, _) => false
-        _ => true
-
-# The runs `uber` holds, its tree read from the first copy of which all
-# of it verifies; the first copy's first fault when it verifies in none.
-fn runs_of<D: LabelDevice + NodeStore>(
-    devs: [D],
-    map: @ChunkMap,
-    uber: @Uberblock,
-) -> Result<Held, Finding>
-    var first: Option<Finding> = None
-    for c in 0..map.max_copies()
-        var findings: Vec<Finding> = vec_new<Finding>()
-        var held: Held = Held.new()
-        state_runs<D>(devs, map, c, uber, @&findings, @&held)
-        var fault: Option<Finding> = None
-        for i in 0..findings.len()
-            if hides_runs(@findings[i])
-                fault = Some(findings[i])
-                break
-        match fault
-            Some(f) =>
-                if first.is_none()
-                    first = Some(f)
-            None => return Ok(held)
-    match first
-        Some(fault) => Err(fault)
-        None => unreachable("every map keeps at least one copy")
+    }
+    Ok(SpaceLoad { space: space, from: from })
 
 struct Reach
     states: Vec<Uberblock>
-    held: Vec<Held>
+    held: Vec<StateRuns>
 
 # The states a mount holds from `state` down and the runs of each, `first`
 # being the runs of `state` itself: every older state must verify too.
@@ -666,10 +649,10 @@ fn held_reach<D: LabelDevice + NodeStore>(
     set: [D],
     map: @ChunkMap,
     state: @Uberblock,
-    first: Held,
+    first: StateRuns,
 ) -> Result<Reach, MountError>
     let states: Vec<Uberblock> = held_states<D>(set, state)
-    var held: Vec<Held> = vec_new<Held>()
+    var held: Vec<StateRuns> = vec_new<StateRuns>()
     held.push(first)
     for s in 1..states.len()
         match runs_of<D>(set, map, @states[s])
@@ -691,7 +674,7 @@ fn rebuild_space<D: LabelDevice>(
 ) -> Result<(), MountError>
     var held: Held = Held.new()
     for s in 0..reach.held.len()
-        held.merge(@reach.held[s])
+        held.merge(@reach.held[s].held)
     held.merge_run(keep.block as i64, 1)
     let chunk_blocks: i64 = space.chunk_blocks
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
@@ -722,18 +705,18 @@ struct Opening
 # blocks held and the pending frees restored.
 fn open_with<D: LabelDevice + NodeStore>(
     devs: Vec<D>,
-    loaded: PoolSpace,
+    loaded: SpaceLoad,
     ring: Ring,
     opening: Opening,
     reach: Reach,
 ) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
     let set: [D] = span_from_vec<D>(@devs)
-    var space: PoolSpace = loaded
+    var space: PoolSpace = loaded.space
     let map: ChunkMap = space.chunk_map()
     if opening.forked
         rebuild_space<D>(set, @&space, @reach, opening.keep)?
     for s in 0..reach.held.len()
-        let log_runs: @Vec<BlockRun> = @reach.held[s].log_runs
+        let log_runs: @Vec<BlockRun> = @reach.held[s].held.log_runs
         for r in 0..log_runs.len()
             let run: BlockRun = log_runs[r]
             match space.hold(Laddr { block: run.start as u64 }, run.count as u64)
@@ -754,8 +737,8 @@ fn open_with<D: LabelDevice + NodeStore>(
         Ok(o) => o
         Err(why) => return Err(MountError.Txg(why))
     for s in 0..reach.states.len() - 1
-        let newer: @Held = @reach.held[s]
-        let older: @Held = @reach.held[s + 1]
+        let newer: @Held = @reach.held[s].held
+        let older: @Held = @reach.held[s + 1].held
         for r in 0..older.runs.len()
             let run = older.runs[r]
             if not newer.has(run.start)
@@ -787,6 +770,27 @@ fn previous_state<D: LabelDevice + NodeStore>(
             Err(_) => pass
         bound = older.txg
 
+# Bring each device whose labels lag `newest` up to the states `reach`
+# holds and the bitmap pages `loaded` believes, before anything is written
+# to its labels: a mount cut part-way finds it lagging still.
+fn resilver_lagging<D: LabelDevice>(
+    set: [D],
+    map: @ChunkMap,
+    newest: @Uberblock,
+    reach: @Reach,
+    loaded: @SpaceLoad,
+) -> Result<(), MountError>
+    let behind: Vec<bool> = lagging<D>(set, newest.txg)
+    let pages: Vec<PageCopy> = loaded.pages()
+    let states: [StateRuns] = span_from_vec<StateRuns>(@reach.held)
+    for d in 0..behind.len()
+        if behind[d]
+            let copied = resilver<D>(set, map, d, states, span_from_vec<PageCopy>(@pages))
+            match copied
+                Ok(_) => pass
+                Err(why) => return Err(MountError.Pool(PoolError.Io(why)))
+    Ok(())
+
 # Mount the pool on `devs` at its newest state, for reading and writing. A
 # state some labels lack is first written to every label. When the newest
 # state's tree does not verify, and no copy repairs it, the pool mounts the
@@ -801,20 +805,20 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
     let label: PoolLabel = pool_label<D>(set)?
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
     let uber: Uberblock = ring_step(scan.choice())?
-    let space: PoolSpace = load_space<D>(set, @uber, @label)?
-    let map: ChunkMap = space.chunk_map()
-    let newest_runs: Held = match runs_of<D>(set, @map, @uber)
+    let loaded: SpaceLoad = load_space<D>(set, @uber, @label)?
+    let map: ChunkMap = loaded.space.chunk_map()
+    let newest_runs: StateRuns = match runs_of<D>(set, @map, @uber)
         Ok(held) => held
         Err(fault) =>
             let earlier: Uberblock = match previous_state<D>(set, @map, @uber)
                 Some(u) => u
                 None => return Err(MountError.Damaged(fault))
-            let first: Held = match runs_of<D>(set, @map, @earlier)
+            let first: StateRuns = match runs_of<D>(set, @map, @earlier)
                 Ok(held) => held
                 Err(again) => return Err(MountError.Damaged(again))
             var states: Vec<Uberblock> = vec_new<Uberblock>()
             states.push(earlier)
-            var held: Vec<Held> = vec_new<Held>()
+            var held: Vec<StateRuns> = vec_new<StateRuns>()
             held.push(first)
             let reach: Reach = Reach { states: states, held: held }
             let opening: Opening = Opening {
@@ -824,12 +828,13 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
                 forked: false,
                 keep: Laddr { block: 0 },
             }
-            let groups = open_with<D>(devs, space, scan.ring(), opening, reach)?
+            let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
             let why: Fallback = Fallback { damaged: uber.txg, fault: fault }
             return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(why) })
+    let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs)?
+    resilver_lagging<D>(set, @map, @uber, @reach, @loaded)?
     if scan.copies() < LABEL_COUNT * set.len
         ring_step(ring_rewrite<D>(set, @uber))?
-    let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs)?
     let opening: Opening = Opening {
         newest: uber,
         last: Committed { txg: uber.txg, root: uber.root },
@@ -837,7 +842,7 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
         forked: false,
         keep: Laddr { block: 0 },
     }
-    let groups = open_with<D>(devs, space, scan.ring(), opening, reach)?
+    let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
     Ok(Mounted<D> { groups: groups, mode: MountMode.ReadWrite })
 
 # Open the pool on `devs` at its newest state, for reading and writing.
@@ -873,15 +878,15 @@ pub fn pool_rollback<D: LabelDevice + NodeStore>(
     let target: Uberblock = ring_step(back.choice())?
     if target.txg != to or target.lineage != newest.lineage
         return Err(MountError.NoRollback(to))
-    let space: PoolSpace = load_space<D>(set, @newest, @label)?
-    let map: ChunkMap = space.chunk_map()
-    let first: Held = match runs_of<D>(set, @map, @target)
+    let loaded: SpaceLoad = load_space<D>(set, @newest, @label)?
+    let map: ChunkMap = loaded.space.chunk_map()
+    let first: StateRuns = match runs_of<D>(set, @map, @target)
         Ok(held) => held
         Err(fault) => return Err(MountError.Damaged(fault))
     let abandoned: Laddr = Laddr { block: newest.bootstrap[0].block }
     var states: Vec<Uberblock> = vec_new<Uberblock>()
     states.push(target)
-    var held: Vec<Held> = vec_new<Held>()
+    var held: Vec<StateRuns> = vec_new<StateRuns>()
     held.push(first)
     let reach: Reach = Reach { states: states, held: held }
     let opening: Opening = Opening {
@@ -891,7 +896,8 @@ pub fn pool_rollback<D: LabelDevice + NodeStore>(
         forked: true,
         keep: abandoned,
     }
-    var g = open_with<D>(devs, space, scan.ring(), opening, reach)?
+    resilver_lagging<D>(set, @map, @newest, @reach, @loaded)?
+    var g = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
     g.free_made_in(0, abandoned, 1)
     if target.bootstrap_count > 0
         g.free_made_in(0, Laddr { block: target.bootstrap[0].block }, 1)
