@@ -1,0 +1,100 @@
+# array_build: Array.of and Array.from (ECMA-262 §23.1.2), which fill a new
+# `this` when it is a constructor and a new array otherwise.
+
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+
+import lib.builtin { BuiltinError }
+import lib.builtin.array { array_is_array }
+import lib.builtin.array_like {
+    construct_or_create, element_create, element_get, index_value,
+    length_of_array_like, not_a_function, nth_argument, set_length, throw_type_error
+}
+import lib.convert { Machine, is_nullish, realm_try, to_js_string }
+import lib.fault { Abrupt }
+import lib.string { JSString }
+import lib.value { Value, ValueTag }
+
+# Array.of(...items) (§23.1.2.3): the items in a new `this` when it is a
+# constructor, given their count, else in a new array.
+pub fn array_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let count: [1]Value = [index_value(args.len)]
+    let out: Value = construct_or_create(m, this, @count, args.len)?
+    for k in 0..args.len
+        element_create(m, out, k, args[k])?
+    set_length(m, out, args.len)?
+    Ok(out)
+
+# Array.from(items, mapfn, thisArg) (§23.1.2.1): a new `this` (when it is
+# a constructor) or array of the items, each passed through `mapfn` with
+# its index. z8 has no @@iterator, so an array and a String stand in for
+# the iterables: an array is walked as its iterator walks it, reading
+# `length` afresh at each step, and a String by code point. Anything else
+# is read as an array-like.
+pub fn array_from<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let items: Value = nth_argument(args, 0)
+    let mapper: Value = nth_argument(args, 1)
+    if mapper.tag != ValueTag.Undefined and not m.is_callable(mapper)
+        return Err(not_a_function(m, mapper))
+    if is_nullish(items)
+        return Err(throw_type_error(m, "Array.from needs an iterable or array-like object"))
+    let map: Mapper = Mapper { function: mapper, this_arg: nth_argument(args, 2) }
+    if items.tag == ValueTag.String
+        return from_code_points(m, this, items, @map)
+    if array_is_array(m.realm(), items)
+        return from_iterated_array(m, this, items, @map)
+    let length: i64 = length_of_array_like(m, items)?
+    let count: [1]Value = [index_value(length)]
+    let out: Value = construct_or_create(m, this, @count, length)?
+    for k in 0..length
+        let element: Value = element_get(m, items, k)?
+        element_create(m, out, k, map_element(m, @map, element, k)?)?
+    set_length(m, out, length)?
+    Ok(out)
+
+# Array.from's optional mapping function and its `this`.
+struct Mapper
+    function: Value             # undefined when there is no mapping
+    this_arg: Value
+
+# `element` at index `k` through the mapping function, or itself without one.
+fn map_element<M: Machine>(m: @&M, map: @Mapper, element: Value, k: i64) -> Result<Value, Abrupt>
+    if map.function.tag == ValueTag.Undefined
+        return Ok(element)
+    let call_args: [2]Value = [element, index_value(k)]
+    m.call(map.function, map.this_arg, @call_args)
+
+fn from_iterated_array<M: Machine>(m: @&M, this: Value, items: Value,
+                                   map: @Mapper) -> Result<Value, Abrupt>
+    let out: Value = construct_or_create(m, this, span_empty<Value>(), 0)?
+    var k: i64 = 0
+    while k < length_of_array_like(m, items)?
+        let element: Value = element_get(m, items, k)?
+        element_create(m, out, k, map_element(m, map, element, k)?)?
+        k += 1
+    set_length(m, out, k)?
+    Ok(out)
+
+fn from_code_points<M: Machine>(m: @&M, this: Value, items: Value,
+                                map: @Mapper) -> Result<Value, Abrupt>
+    let text: JSString = to_js_string(m, items)?
+    let out: Value = construct_or_create(m, this, span_empty<Value>(), 0)?
+    var at: i64 = 0
+    var k: i64 = 0
+    while at < text.len()
+        let width: i64 = code_point_width(@text, at)
+        let made: Result<Value, BuiltinError> = m.realm().make_js_string(text.slice(at, at + width))
+        let element: Value = realm_try(m, made)?
+        element_create(m, out, k, map_element(m, map, element, k)?)?
+        at += width
+        k += 1
+    set_length(m, out, k)?
+    Ok(out)
+
+# 2 when a surrogate pair starts at `at`, else 1.
+fn code_point_width(text: @JSString, at: i64) -> i64
+    let lead: u16 = text.code_unit_at(at).unwrap_or(0 as u16)
+    let trail: u16 = text.code_unit_at(at + 1).unwrap_or(0 as u16)
+    let is_lead: bool = lead >= 0xD800 and lead <= 0xDBFF
+    let is_trail: bool = trail >= 0xDC00 and trail <= 0xDFFF
+    if is_lead and is_trail then 2 else 1

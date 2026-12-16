@@ -36,6 +36,14 @@ import ritzlib.strview { StrView }
 
 import lib.bigint { bigint_from_literal }
 import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
+import lib.builtin.array_build { array_from, array_of }
+import lib.builtin.array_methods {
+    ArrayIteration, Fold, Found, array_concat, array_copy_within, array_fill, array_find,
+    array_index_of, array_iterate, array_last_index_of, array_pop, array_push, array_reduce,
+    array_reverse, array_shift, array_slice, array_splice, array_unshift
+}
+import lib.builtin.array_sort { array_sort }
+import lib.builtin.array_text { array_join, array_to_locale_string, array_to_string }
 import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
 import lib.builtin.global_functions {
@@ -169,6 +177,7 @@ struct VmState<H: Host>
     collections: i64
     nested: i64                 # nested dispatch loops running (natives calling back)
     holds: Vec<Value>           # the embedder's handle table
+    joining: Vec<HeapHandle>    # the objects Array.prototype.join is inside, innermost last
 
 # A machine over a fresh realm with every intrinsic installed, `max_depth`
 # call frames, writing to `host`. The realm's own entries are permanent; the
@@ -212,7 +221,8 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             gc: GcMode.OnDemand,
             collections: 0,
             nested: 0,
-            holds: vec_new<Value>()
+            holds: vec_new<Value>(),
+            joining: vec_new<HeapHandle>()
         }
     })
 
@@ -324,6 +334,76 @@ impl<H: Host> Machine for VmState<H>
         match method
             OrdinaryMethod.ToString => self.keys.to_string
             OrdinaryMethod.ValueOf => self.keys.value_of
+
+    fn put(self: @&VmState<H>, receiver: Value, key: PropertyKey,
+           value: Value) -> Result<(), Abrupt>
+        if receiver.tag == ValueTag.Object
+            return put_object(self, receiver, key, value, true)
+        if is_nullish(receiver)
+            return Err(nullish_access(self, receiver, key, "set"))
+        if string_owns(self, receiver, key)?
+            return Err(raise(self, ErrorClass.TypeError,
+                             "Cannot assign to read only property of a string"))
+        Ok(())
+
+    fn has_property(self: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<bool, Abrupt>
+        if string_owns(self, receiver, key)?
+            return Ok(true)
+        match prototype_for(self, receiver)
+            Some(holder) => has_key(self, holder, key)
+            None => Err(nullish_access(self, receiver, key, "read"))
+
+    fn delete_property(self: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<(), Abrupt>
+        if receiver.tag == ValueTag.Object
+            delete_own(self, receiver.payload, key, true)?
+            return Ok(())
+        if is_nullish(receiver)
+            return Err(nullish_access(self, receiver, key, "delete"))
+        if string_owns(self, receiver, key)?
+            return Err(raise(self, ErrorClass.TypeError, "Cannot delete property of a string"))
+        Ok(())
+
+    fn is_callable(self: @VmState<H>, value: Value) -> bool
+        is_callable(self, value)
+
+    fn join_begin(self: @&VmState<H>, object: HeapHandle) -> Result<bool, Abrupt>
+        for held in self.joining
+            if same_handle(held, object)
+                return Ok(false)
+        if not self.joining.push(object)
+            return Err(out_of_memory())
+        Ok(true)
+
+    fn join_end(self: @&VmState<H>)
+        if self.joining.len > 0
+            self.joining.pop()
+
+    fn create_data_property(self: @&VmState<H>, receiver: Value, key: PropertyKey,
+                            value: Value) -> Result<(), Abrupt>
+        if receiver.tag != ValueTag.Object
+            return Err(raise(self, ErrorClass.TypeError, "Cannot define a property on a primitive"))
+        let desc: PropertyDescriptor = PropertyDescriptor.data(value, attributes_data())
+        realm_try(self, self.realm.object_define_own(receiver.payload, key, desc))
+
+    fn is_constructor(self: @VmState<H>, value: Value) -> bool
+        is_constructor(self, value)
+
+    fn construct(self: @&VmState<H>, callee: Value, args: [Value]) -> Result<Value, Abrupt>
+        if not is_constructor(self, callee)
+            return Err(not_constructor(self, callee))
+        construct_value(self, callee, args)
+
+# True when the String `value` itself has `key`: its `length` or one of its
+# code-unit indices. False for any other value.
+fn string_owns<H: Host>(s: @&VmState<H>, value: Value, key: PropertyKey) -> Result<bool, Abrupt>
+    if value.tag != ValueTag.String
+        return Ok(false)
+    if same_key(key, s.keys.length)
+        return Ok(true)
+    let length: i64 = match s.realm.strings().text(value.payload)
+        Some(stored) => stored.len()
+        None => return Err(internal("a string value names no string"))
+    Ok(key.is_index() and key.id() < length)
 
 impl<H: Host> Vm<H>
     # The host the machine writes to.
@@ -814,6 +894,8 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
 
 # True when `value` is a function a call can run.
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
+    if value.tag != ValueTag.Object
+        return false
     if forward_of(s, value).is_some() or is_generator_next(s, value)
         return true
     if s.realm.bound_slots(value).is_some()
@@ -1599,9 +1681,9 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
             define_properties_in(s, argument(args, 0), argument(args, 1))
         VmNative.FunctionBind => bind_in(s, this, args)
         VmNative.FunctionConstructor => function_constructor(s, args)
-        VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
-        VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
-        VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
+        VmNative.ArrayMap => array_iterate(s, ArrayIteration.Map, this, args)
+        VmNative.ArrayFilter => array_iterate(s, ArrayIteration.Filter, this, args)
+        VmNative.ArrayForEach => array_iterate(s, ArrayIteration.ForEach, this, args)
         VmNative.Eval =>
             global_eval(s, if args.len > 0 then args[0] else Value.from_undefined())
         VmNative.StringSplit =>
@@ -1616,6 +1698,30 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
         VmNative.DecodeURIComponent => global_decode_uri_component(s, args)
         VmNative.EncodeURI => global_encode_uri(s, args)
         VmNative.EncodeURIComponent => global_encode_uri_component(s, args)
+        VmNative.ArrayEvery => array_iterate(s, ArrayIteration.Every, this, args)
+        VmNative.ArraySome => array_iterate(s, ArrayIteration.Any, this, args)
+        VmNative.ArrayReduce => array_reduce(s, Fold.FromLeft, this, args)
+        VmNative.ArrayReduceRight => array_reduce(s, Fold.FromRight, this, args)
+        VmNative.ArrayIndexOf => array_index_of(s, this, args)
+        VmNative.ArrayLastIndexOf => array_last_index_of(s, this, args)
+        VmNative.ArrayReverse => array_reverse(s, this)
+        VmNative.ArrayConcat => array_concat(s, this, args)
+        VmNative.ArrayUnshift => array_unshift(s, this, args)
+        VmNative.ArraySplice => array_splice(s, this, args)
+        VmNative.ArraySort => array_sort(s, this, args)
+        VmNative.ArrayPush => array_push(s, this, args)
+        VmNative.ArrayPop => array_pop(s, this)
+        VmNative.ArrayShift => array_shift(s, this)
+        VmNative.ArraySlice => array_slice(s, this, args)
+        VmNative.ArrayJoin => array_join(s, this, args)
+        VmNative.ArrayToString => array_to_string(s, this)
+        VmNative.ArrayFind => array_find(s, Found.Element, this, args)
+        VmNative.ArrayFindIndex => array_find(s, Found.Index, this, args)
+        VmNative.ArrayFill => array_fill(s, this, args)
+        VmNative.ArrayCopyWithin => array_copy_within(s, this, args)
+        VmNative.ArrayToLocaleString => array_to_locale_string(s, this)
+        VmNative.ArrayOf => array_of(s, this, args)
+        VmNative.ArrayFrom => array_from(s, this, args)
 
 # Argument `at`, or undefined past the end.
 fn argument(args: [Value], at: i64) -> Value
@@ -1623,67 +1729,17 @@ fn argument(args: [Value], at: i64) -> Value
         return args[at]
     Value.from_undefined()
 
-# What an Array.prototype iteration builds from its callback's answers.
-enum Iteration
-    Map             # a same-length array of the answers, holes kept
-    Filter          # the elements whose answer is truthy
-    ForEach         # nothing: undefined
-
-# Array.prototype.map, filter or forEach on the array-like `this`: the
-# callback runs with (element, index, this) for each present element, in
-# order, with `this` bound to the second argument.
-fn array_iterate<H: Host>(s: @&VmState<H>, kind: Iteration, this: Value,
-                          args: [Value]) -> Result<Value, Abrupt>
-    if is_nullish(this)
-        return Err(raise(s, ErrorClass.TypeError,
-                         "Array.prototype method called on null or undefined"))
-    let callback: Value = if args.len > 0 then args[0] else Value.from_undefined()
-    if not is_callable(s, callback)
-        return Err(not_callable(s, callback))
-    let this_arg: Value = if args.len > 1 then args[1] else Value.from_undefined()
-    let length: i64 = length_of(to_number_abstract(s, get_value(s, this, s.keys.length)?)?)
-    let out: HeapHandle = realm_try(s, s.realm.new_array())?
-    var kept: i64 = 0
-    for at in 0..length
-        let key: PropertyKey = PropertyKey.index(at)
-        if this.tag == ValueTag.Object and not realm_try(s, s.realm.object_has(this.payload, key))?
-            continue
-        let item: Value = get_value(s, this, key)?
-        var call_args: Vec<Value> = vec_new<Value>()
-        call_args.push(item)
-        call_args.push(Value.from_number(at as f64))
-        call_args.push(this)
-        let answer: Value = call_function(s, callback, this_arg, span_from_vec<Value>(@call_args))?
-        match kind
-            Iteration.Map => realm_try(s, s.realm.object_set_element(out, at, answer))?
-            Iteration.Filter =>
-                if s.realm.to_boolean(answer)
-                    realm_try(s, s.realm.object_set_element(out, kept, item))?
-                    kept += 1
-            Iteration.ForEach => pass
-    match kind
-        Iteration.Map => realm_try(s, s.realm.object_set_array_length(out, length))?
-        Iteration.Filter => pass
-        Iteration.ForEach => return Ok(Value.from_undefined())
-    Ok(Value.from_object(out))
-
-# ToLength, capped at the longest array the object store holds.
-fn length_of(n: f64) -> i64
-    if n != n or n <= 0.0
-        return 0
-    if n >= MAX_ARRAY_LENGTH as f64
-        return MAX_ARRAY_LENGTH
-    n as i64
 
 # Take every function of `program` and return its entry function, closed
 # over no scope.
 fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
     let base: i64 = s.functions.code_count()
     let entry: i64 = program.entry
-    let strict: bool = entry >= 0 and entry < program.functions.len and
-        program.functions[entry].is_strict()
     var functions: Vec<Function> = program.functions
     let count: i64 = functions.len
+    if entry < 0 or entry >= count
+        return Err(internal("a program's entry names no function"))
+    let strict: bool = functions[entry].is_strict()
     # Reversed once, so each pop takes the next function in program order.
     for i in 0..count / 2
         functions.swap(i, count - 1 - i)
@@ -1888,9 +1944,9 @@ fn get_value<H: Host>(s: @&VmState<H>, receiver: Value, key: PropertyKey) -> Res
         if key.is_index() and key.id() < length
             return realm_try(s, s.realm.string_unit(receiver.payload, key.id()))
     if receiver.tag == ValueTag.Object and same_key(key, s.keys.length)
-        if realm_try(s, s.realm.object_is_array(receiver.payload))?
-            let length: i64 = realm_try(s, s.realm.object_array_length(receiver.payload))?
-            return Ok(Value.from_number(length as f64))
+        match inherited_array_length(s, receiver.payload)?
+            Some(length) => return Ok(Value.from_number(length as f64))
+            None => pass
     let holder: HeapHandle = match prototype_for(s, receiver)
         Some(h) => h
         None => return Err(nullish_access(s, receiver, key, "read"))
@@ -1898,6 +1954,21 @@ fn get_value<H: Host>(s: @&VmState<H>, receiver: Value, key: PropertyKey) -> Res
         PropertyRead.Value(v) => Ok(v)
         PropertyRead.Getter(getter) =>
             call_function(s, Value.from_object(getter), receiver, span_empty<Value>())
+
+# The array length `object` reads as its `length`: its own when it is an
+# array, else the first array's on its prototype chain, unless an object
+# before that array owns a `length` property. None when no array answers.
+fn inherited_array_length<H: Host>(s: @&VmState<H>,
+                                   object: HeapHandle) -> Result<Option<i64>, Abrupt>
+    var current: HeapHandle = object
+    loop
+        if realm_try(s, s.realm.object_is_array(current))?
+            return Ok(Some(realm_try(s, s.realm.object_array_length(current))?))
+        if realm_try(s, s.realm.object_has_own(current, s.keys.length))?
+            return Ok(None)
+        match realm_try(s, s.realm.object_prototype_of(current))?
+            Some(parent) => current = parent
+            None => return Ok(None)
 
 # [[Set]] of `key` on `target` to `value`, calling a setter with `target` as
 # this. A refused write is silent in sloppy code and a TypeError in strict
@@ -1910,6 +1981,12 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
         if s.stack[f].strict
             return Err(raise(s, ErrorClass.TypeError, "Cannot create property on a primitive"))
         return Ok(())
+    put_object(s, target, key, value, s.stack[f].strict)
+
+# [[Set]] of `key` on the object `target`; a refused write is a TypeError
+# when `strict` and silent otherwise.
+fn put_object<H: Host>(s: @&VmState<H>, target: Value, key: PropertyKey, value: Value,
+                       strict: bool) -> Result<(), Abrupt>
     let object: HeapHandle = target.payload
     if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
         let n: f64 = to_number_abstract(s, value)?
@@ -1918,7 +1995,7 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
             return Err(raise(s, ErrorClass.RangeError, "Invalid array length"))
         return match s.realm.object_set_array_length(object, length)
             Ok(_) => Ok(())
-            Err(cause) => refused_write(s, f, cause)
+            Err(cause) => refused_write(s, strict, cause)
     match s.realm.object_put(object, key, value)
         Ok(done) =>
             match done
@@ -1929,17 +2006,17 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
                     let function: Value = Value.from_object(setter)
                     call_function(s, function, target, span_from_vec<Value>(@args))?
                     Ok(())
-        Err(cause) => refused_write(s, f, cause)
+        Err(cause) => refused_write(s, strict, cause)
 
-# A store's refusal of a write: silent in sloppy code and a TypeError in
-# strict code. A failure of the engine itself is never silent.
-fn refused_write<H: Host>(s: @&VmState<H>, f: i64, cause: BuiltinError) -> Result<(), Abrupt>
+# A store's refusal of a write: a TypeError when `strict`, silent
+# otherwise. A failure of the engine itself is never silent.
+fn refused_write<H: Host>(s: @&VmState<H>, strict: bool, cause: BuiltinError) -> Result<(), Abrupt>
     match cause
         BuiltinError.Object(_) =>
             match builtin_failure(cause)
                 NativeFailure.OutOfMemory => Err(out_of_memory())
                 NativeFailure.Throw(class, message) =>
-                    if s.stack[f].strict
+                    if strict
                         return Err(raise(s, class, message.as_view()))
                     Ok(())
         _ => Err(abrupt_of(s, builtin_failure(cause)))
@@ -1952,13 +2029,18 @@ fn delete_value<H: Host>(s: @&VmState<H>, f: i64, target: Value,
         if is_nullish(target)
             return Err(nullish_access(s, target, key, "delete"))
         return Ok(true)
-    let object: HeapHandle = target.payload
+    delete_own(s, target.payload, key, s.stack[f].strict)
+
+# Delete `key` from `object`: true unless the property refuses, which is a
+# TypeError when `strict`.
+fn delete_own<H: Host>(s: @&VmState<H>, object: HeapHandle, key: PropertyKey,
+                       strict: bool) -> Result<bool, Abrupt>
     if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
-        if s.stack[f].strict
+        if strict
             return Err(raise(s, ErrorClass.TypeError, "Cannot delete property 'length' of an array"))
         return Ok(false)
     let done: bool = realm_try(s, s.realm.object_delete(object, key))?
-    if not done and s.stack[f].strict
+    if not done and strict
         return Err(raise(s, ErrorClass.TypeError, "Cannot delete a non-configurable property"))
     Ok(done)
 
@@ -1968,9 +2050,13 @@ fn has_property<H: Host>(s: @&VmState<H>, key: Value, target: Value) -> Result<b
         return Err(raise(s, ErrorClass.TypeError,
                                "Cannot use 'in' operator to search for a key in a primitive"))
     let k: PropertyKey = to_property_key(s, key)?
-    if same_key(k, s.keys.length) and realm_try(s, s.realm.object_is_array(target.payload))?
+    has_key(s, target.payload, k)
+
+# HasProperty of `key` on `object`; an array owns its `length`.
+fn has_key<H: Host>(s: @&VmState<H>, object: HeapHandle, key: PropertyKey) -> Result<bool, Abrupt>
+    if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
         return Ok(true)
-    realm_try(s, s.realm.object_has(target.payload, k))
+    realm_try(s, s.realm.object_has(object, key))
 
 # `value instanceof target`: walk `value`'s prototype chain for
 # `target.prototype`.
