@@ -1,0 +1,94 @@
+# array_text: Array.prototype's join, toString and toLocaleString
+# (ECMA-262 §23.1.3.18, .32, .36), generic over array-likes.
+#
+# A join of an object already being joined further up the stack (a cyclic
+# array) is the empty string, as V8 and SpiderMonkey make it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError }
+import lib.builtin.array_like {
+    element_get, empty_string, length_of_array_like, name_key, nth_argument, push_units,
+    require_callable, require_object
+}
+import lib.builtin.object { object_proto_to_string }
+import lib.convert { Machine, is_nullish, realm_try, to_js_string }
+import lib.fault { Abrupt }
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { Value, ValueTag }
+
+const DEFAULT_SEPARATOR: StrView = ","
+
+# How a join renders an element that is neither undefined nor null.
+enum Render
+    Plain                       # ToString of the element
+    Locale(PropertyKey)         # ToString of what its own toLocaleString returns
+
+# Array.prototype.join(separator) (§23.1.3.18): each element's ToString,
+# undefined and null as the empty string, "," by default.
+pub fn array_join<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    let given: Value = nth_argument(args, 0)
+    var separator: JSString = JSString.from_utf8(DEFAULT_SEPARATOR)
+    if given.tag != ValueTag.Undefined
+        separator = to_js_string(m, given)?
+    join_guarded(m, o, length, @separator, Render.Plain)
+
+# Array.prototype.toLocaleString() (§23.1.3.32): each element's own
+# toLocaleString, called and converted, joined by ",".
+pub fn array_to_locale_string<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    let separator: JSString = JSString.from_utf8(DEFAULT_SEPARATOR)
+    let key: PropertyKey = name_key(m, "toLocaleString")?
+    join_guarded(m, o, length, @separator, Render.Locale(key))
+
+# The joined elements of `o` as a String, or the empty string when `o` is
+# already being joined further up the stack.
+fn join_guarded<M: Machine>(m: @&M, o: Value, length: i64, separator: @JSString,
+                            render: Render) -> Result<Value, Abrupt>
+    let guarded: bool = o.tag == ValueTag.Object
+    if guarded and not m.join_begin(o.payload)?
+        return empty_string(m)
+    let joined: Result<Vec<u16>, Abrupt> = join_elements(m, o, length, separator, render)
+    if guarded
+        m.join_end()
+    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.from_units(joined?))
+    realm_try(m, made)
+
+fn join_elements<M: Machine>(m: @&M, o: Value, length: i64, separator: @JSString,
+                             render: Render) -> Result<Vec<u16>, Abrupt>
+    var units: Vec<u16> = vec_new<u16>()
+    for k in 0..length
+        if k > 0
+            push_units(@&units, separator)?
+        let element: Value = element_get(m, o, k)?
+        if not is_nullish(element)
+            let text: JSString = render_element(m, element, render)?
+            push_units(@&units, @text)?
+    Ok(units)
+
+fn render_element<M: Machine>(m: @&M, element: Value, render: Render) -> Result<JSString, Abrupt>
+    match render
+        Render.Plain => to_js_string(m, element)
+        Render.Locale(key) =>
+            let method: Value = m.get(element, key)?
+            let callable: Value = require_callable(m, method)?
+            let answer: Value = m.call(callable, element, span_empty<Value>())?
+            to_js_string(m, answer)
+
+# Array.prototype.toString() (§23.1.3.36): the object's own `join`, or
+# Object.prototype.toString when it has none that is callable.
+pub fn array_to_string<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let key: PropertyKey = name_key(m, "join")?
+    let join: Value = m.get(o, key)?
+    if m.is_callable(join)
+        return m.call(join, o, span_empty<Value>())
+    let text: Result<Value, BuiltinError> = object_proto_to_string(m.realm(), o)
+    realm_try(m, text)

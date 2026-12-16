@@ -15,6 +15,7 @@ import ritzlib.bigint { BigInt }
 import ritzlib.cmp { Ordering }
 import ritzlib.float { float_bits, float_from_bits }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.indexmap { IndexMap, indexmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
@@ -24,6 +25,7 @@ import lib.bigint { BigIntStore, bigint_store_new }
 import lib.heap { Heap, HeapError }
 import lib.host { HostError }
 import lib.object {
+    BoundSlots,
     InternalSlots,
     ObjectError,
     ObjectStore,
@@ -52,6 +54,10 @@ const REG_QUIET_NAN_BITS: u64 = 0x7FF8000000000000
 const REG_INFINITY_BITS: u64 = 0x7FF0000000000000
 const REG_NEG_INFINITY_BITS: u64 = 0xFFF0000000000000
 const REG_FLOAT_SIGN_BIT: u64 = 0x8000000000000000
+
+# The 64-bit FNV-1a parameters.
+const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325
+const FNV_PRIME: u64 = 0x100000001B3
 
 # The largest integer a double represents without loss.
 pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
@@ -83,7 +89,6 @@ pub enum BuiltinError
     NotABigInt                  # a BigInt operation on a non-BigInt
     BigIntSyntax                # BigInt(text) of text that spells no integer
     Range                       # an argument is outside the operation's range
-    InvalidCount(f64)           # String.prototype.repeat's count, negative or infinite
     NullishToObject             # ToObject(undefined) or ToObject(null)
     Host(HostError)             # the embedder's host refused the operation
     OutOfMemory                 # a table could not grow
@@ -134,9 +139,6 @@ impl BuiltinError
                 format_into(@&out, "Cannot convert the string to a BigInt")
             Range =>
                 format_into(@&out, "an argument is outside the valid range")
-            InvalidCount(count) =>
-                let text: String = number_to_string(count)
-                format_into(@&out, "Invalid count value: {text.as_view()}")
             NullishToObject =>
                 format_into(@&out, "Cannot convert undefined or null to object")
             Host(cause) =>
@@ -169,10 +171,15 @@ pub struct Intrinsics
     strings: StringStore
     bigints: BigIntStore
     names: Vec<HeapHandle>           # names[i] is the interned String handle for id i
+    name_index: IndexMap<i64, i64>   # name_hash of a name's code units -> the first id with it
     functions: Vec<FunctionSlot>
     object_prototype: Option<HeapHandle>
     function_prototype: Option<HeapHandle>
     array_prototype: Option<HeapHandle>
+    boolean_prototype: Option<HeapHandle>
+    number_prototype: Option<HeapHandle>
+    string_prototype: Option<HeapHandle>
+    bigint_prototype: Option<HeapHandle>
     global: Option<HeapHandle>
 
 # A realm with empty stores and no intrinsics installed yet. The string store
@@ -185,12 +192,24 @@ pub fn intrinsics_new(max_string_heap_bytes: i64,
         strings: string_store_new(max_string_heap_bytes, max_interned),
         bigints: bigint_store_new(max_string_heap_bytes),
         names: vec_new<HeapHandle>(),
+        name_index: indexmap_new<i64, i64>(),
         functions: vec_new<FunctionSlot>(),
         object_prototype: None,
         function_prototype: None,
         array_prototype: None,
+        boolean_prototype: None,
+        number_prototype: None,
+        string_prototype: None,
+        bigint_prototype: None,
         global: None
     }
+
+# FNV-1a over a name's UTF-16 code units: the key of the name index.
+fn name_hash(text: @JSString) -> i64
+    var hash: u64 = FNV_OFFSET_BASIS
+    for at in 0..text.len()
+        hash = (hash ^ (text.code_unit_at(at).unwrap_or(0) as u64)) *% FNV_PRIME
+    hash as i64
 
 impl Intrinsics
     # The object store the realm's objects live in, for reading.
@@ -252,11 +271,79 @@ impl Intrinsics
             return Err(BuiltinError.AlreadyInstalled)
         self.object_prototype = Some(object_proto)
         self.function_prototype = Some(function_proto)
+        let length: i64 = self.name_id("length")?
+        self.objects.use_length_key(PropertyKey.string(length))
         Ok(())
 
     # Record `proto` as the realm's Array.prototype.
     pub fn set_array_prototype(self: @&Intrinsics, proto: HeapHandle)
         self.array_prototype = Some(proto)
+
+    # Record `proto` as the prototype of the wrapper objects of `kind`
+    # (Boolean, Number, String or BigInt); another kind has no wrapper.
+    pub fn set_wrapper_prototype(self: @&Intrinsics, kind: ValueTag, proto: HeapHandle)
+        match kind
+            ValueTag.Boolean => self.boolean_prototype = Some(proto)
+            ValueTag.Number => self.number_prototype = Some(proto)
+            ValueTag.String => self.string_prototype = Some(proto)
+            ValueTag.BigInt => self.bigint_prototype = Some(proto)
+            _ => pass
+
+    # The prototype a wrapper of `kind` links to, once its install has run.
+    fn wrapper_prototype(self: @Intrinsics, kind: ValueTag) -> Option<HeapHandle>
+        match kind
+            ValueTag.Boolean => self.boolean_prototype
+            ValueTag.Number => self.number_prototype
+            ValueTag.String => self.string_prototype
+            ValueTag.BigInt => self.bigint_prototype
+            _ => None
+
+    # A wrapper object holding the primitive `value`, linked to `prototype`.
+    # A String object also owns each code unit as a read-only enumerable
+    # index and its `length`, as a String exotic object does.
+    pub fn new_wrapper(self: @&Intrinsics, prototype: Option<HeapHandle>,
+                       value: Value) -> Result<HeapHandle, BuiltinError>
+        let slots: InternalSlots = InternalSlots.Primitive(value)
+        let wrapper: HeapHandle = match self.objects.create(prototype, slots)
+            Ok(handle) => handle
+            Err(cause) => return Err(BuiltinError.Object(cause))
+        if value.tag != ValueTag.String
+            return Ok(wrapper)
+        let units: i64 = match self.strings.text(value.payload)
+            Some(stored) => stored.len()
+            None => return Err(BuiltinError.NotAString)
+        let unit_attributes: Attributes = Attributes {
+            enumerable: true,
+            writable: false,
+            configurable: false
+        }
+        for at in 0..units
+            let unit: Value = self.string_unit(value.payload, at)?
+            self.object_define(wrapper, PropertyKey.index(at), unit, unit_attributes)?
+        let length: PropertyKey = PropertyKey.string(self.name_id("length")?)
+        self.object_define(wrapper, length, Value.from_number(units as f64), attributes_constant())?
+        Ok(wrapper)
+
+    # ToObject: an object is itself, a Boolean, Number, String or BigInt is
+    # a fresh wrapper, and undefined and null are NullishToObject.
+    pub fn to_object(self: @&Intrinsics, value: Value) -> Result<HeapHandle, BuiltinError>
+        match value.tag
+            ValueTag.Object => Ok(value.payload)
+            ValueTag.Undefined => Err(BuiltinError.NullishToObject)
+            ValueTag.Null => Err(BuiltinError.NullishToObject)
+            _ =>
+                match self.wrapper_prototype(value.tag)
+                    Some(proto) => self.new_wrapper(Some(proto), value)
+                    None => Err(BuiltinError.NotObject)
+
+    # The primitive a wrapper object holds, or `value` itself for anything
+    # else: the receiver a Boolean, Number or String method reads.
+    pub fn primitive_of(self: @Intrinsics, value: Value) -> Value
+        if value.tag != ValueTag.Object
+            return value
+        match self.objects.primitive_value(value.payload)
+            Ok(found) => found.unwrap_or(value)
+            Err(_) => value
 
     # Record `global` as the realm's global object.
     pub fn set_global(self: @&Intrinsics, global: HeapHandle)
@@ -265,41 +352,37 @@ impl Intrinsics
     # The property-name id for `text`, interning it on first sight. The id is
     # stable for the realm's lifetime.
     pub fn name_id(self: @&Intrinsics, text: StrView) -> Result<i64, BuiltinError>
-        for i in 0..self.names.len
-            match self.strings.text(self.names[i])
-                Some(stored) =>
-                    if stored.to_utf8().as_view().eq(text)
-                        return Ok(i)
-                None => pass
         let js: JSString = JSString.from_utf8(text)
-        let handle: HeapHandle = match self.strings.intern(@js)
-            Ok(found) => found
-            Err(cause) => return Err(BuiltinError.Intern(cause))
-        if not self.names.push(handle)
-            return Err(BuiltinError.OutOfMemory)
-        Ok(self.names.len - 1)
+        self.name_id_js(@js)
 
     # The property-name id for `text`, interning it on first sight and
     # comparing exact code units. The id is stable for the realm's lifetime.
     fn name_id_js(self: @&Intrinsics, text: @JSString) -> Result<i64, BuiltinError>
-        for i in 0..self.names.len
-            match self.strings.text(self.names[i])
-                Some(stored) =>
-                    if stored.len() == text.len()
-                        var same: bool = true
-                        for at in 0..stored.len()
-                            if stored.code_unit_at(at).unwrap_or(0) != text.code_unit_at(at).unwrap_or(0)
-                                same = false
-                                break
-                        if same
-                            return Ok(i)
-                None => pass
+        let hash: i64 = name_hash(text)
+        match self.name_index.get(hash)
+            Some(indexed) =>
+                let id: i64 = *indexed
+                if self.names_match(id, text)
+                    return Ok(id)
+                for i in 0..self.names.len
+                    if self.names_match(i, text)
+                        return Ok(i)
+            None => pass
         let handle: HeapHandle = match self.strings.intern(text)
             Ok(found) => found
             Err(cause) => return Err(BuiltinError.Intern(cause))
         if not self.names.push(handle)
             return Err(BuiltinError.OutOfMemory)
-        Ok(self.names.len - 1)
+        let id: i64 = self.names.len - 1
+        if not self.name_index.contains(hash)
+            self.name_index.insert(hash, id)
+        Ok(id)
+
+    # True when name `id` has exactly the code units of `text`.
+    fn names_match(self: @Intrinsics, id: i64, text: @JSString) -> bool
+        match self.strings.text(self.names[id])
+            Some(stored) => stored.eq_string(text)
+            None => false
 
     # ToPropertyKey for a String's exact code units. A canonical array index
     # becomes an index; every other text is interned whole, so a lone
@@ -357,6 +440,60 @@ impl Intrinsics
                                prototype: Option<HeapHandle>) -> Result<HeapHandle, BuiltinError>
         match self.objects.create(prototype, InternalSlots.Function)
             Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # A bound function exotic object calling `slots.target`, linked to
+    # `prototype` (the target's own prototype).
+    pub fn new_bound_function(self: @&Intrinsics, prototype: Option<HeapHandle>,
+                              slots: BoundSlots) -> Result<HeapHandle, BuiltinError>
+        match self.objects.create(prototype, InternalSlots.Bound(slots))
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # An error object linked to `prototype`: an ordinary object with
+    # [[ErrorData]].
+    pub fn new_error_object(self: @&Intrinsics,
+                            prototype: HeapHandle) -> Result<HeapHandle, BuiltinError>
+        match self.objects.create(Some(prototype), InternalSlots.Error)
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # True when `value` is an object an error constructor made.
+    pub fn is_error_value(self: @Intrinsics, value: Value) -> bool
+        if value.tag != ValueTag.Object
+            return false
+        match self.objects.is_error(value.payload)
+            Ok(found) => found
+            Err(_) => false
+
+    # What the bound function `value` calls, or None for any other value.
+    pub fn bound_slots(self: @Intrinsics, value: Value) -> Option<BoundSlots>
+        if value.tag != ValueTag.Object
+            return None
+        match self.objects.bound_slots(value.payload)
+            Ok(found) => found
+            Err(_) => None
+
+    # A Date object with `prototype` whose [[DateValue]] is `time`.
+    pub fn new_date(self: @&Intrinsics, prototype: HeapHandle,
+                    time: f64) -> Result<HeapHandle, BuiltinError>
+        match self.objects.create(Some(prototype), InternalSlots.Date(time))
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The [[DateValue]] of the Date `value` names, or None for any other value.
+    pub fn date_value(self: @Intrinsics, value: Value) -> Option<f64>
+        if value.tag != ValueTag.Object
+            return None
+        match self.objects.date_value(value.payload)
+            Ok(found) => found
+            Err(_) => None
+
+    # Replace the [[DateValue]] of the Date `target` with `time`.
+    pub fn set_date_value(self: @&Intrinsics, target: HeapHandle,
+                          time: f64) -> Result<(), BuiltinError>
+        match self.objects.set_date_value(target, time)
+            Ok(_) => Ok(())
             Err(cause) => Err(BuiltinError.Object(cause))
 
     # An array whose prototype is the realm's Array.prototype, or an ordinary
@@ -483,7 +620,7 @@ impl Intrinsics
     # ToPropertyKey: a value's text, as an element index when it is a
     # canonical array index and as an interned name otherwise.
     pub fn key_of(self: @&Intrinsics, key: Value) -> Result<PropertyKey, BuiltinError>
-        let text: String = self.display_string(key)?
+        let text: String = self.display_string(self.primitive_of(key))?
         let view: StrView = text.as_view()
         let js: JSString = JSString.from_utf8(view)
         match js.as_array_index()
@@ -502,9 +639,6 @@ impl Intrinsics
                 let all: Vec<PropertyKey> = self.object_own_keys(handle)?
                 for i in 0..all.len
                     let key: PropertyKey = all[i]
-                    if key.is_index()
-                        out.push(key)
-                        continue
                     match self.object_attributes(handle, key)?
                         Some(attrs) =>
                             if attrs.enumerable

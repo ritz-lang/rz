@@ -1,0 +1,243 @@
+# string_methods: String.prototype's reading, slicing and searching methods
+# (ECMA-262 §22.1.3), and the entry that runs any StringOp on a Machine.
+#
+# Each method converts its receiver first and then its arguments left to
+# right, as the spec's steps read them, so a throwing toString or valueOf
+# stops the call at the step the spec names.
+
+import ritzlib.float { float_from_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.builtin.array_like { clamp_relative, nth_argument, to_integer_or_infinity }
+import lib.builtin.string { StringOp }
+import lib.builtin.string_like {
+    argument_string, clamp_position, code_point_at, push_range, string_result,
+    this_string, this_string_value, units_at
+}
+import lib.builtin.string_text {
+    string_call, string_change_case, string_from_char_code, string_from_code_point,
+    string_locale_compare, string_normalize, string_pad, string_raw, string_repeat,
+    string_trim
+}
+import lib.convert { Machine, to_number_abstract }
+import lib.fault { Abrupt }
+import lib.string { JSString }
+import lib.value { Value, ValueTag }
+
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+
+# Call the String function performing `op` with receiver `this` and `args`.
+pub fn string_run<M: Machine>(m: @&M, op: StringOp, this: Value,
+                              args: [Value]) -> Result<Value, Abrupt>
+    match op
+        StringOp.Call => string_call(m, args)
+        StringOp.FromCharCode => string_from_char_code(m, args)
+        StringOp.FromCodePoint => string_from_code_point(m, args)
+        StringOp.Raw => string_raw(m, args)
+        StringOp.ThisValue => this_string_value(m, this)
+        StringOp.CharAt => string_char_at(m, this, args)
+        StringOp.CharCodeAt => string_char_code_at(m, this, args)
+        StringOp.CodePointAt => string_code_point_at(m, this, args)
+        StringOp.At => string_at(m, this, args)
+        StringOp.Slice => string_slice(m, this, args)
+        StringOp.Substring => string_substring(m, this, args)
+        StringOp.Substr => string_substr(m, this, args)
+        StringOp.Concat => string_concat(m, this, args)
+        StringOp.Includes => string_includes(m, this, args)
+        StringOp.IndexOf => string_index_of(m, this, args)
+        StringOp.LastIndexOf => string_last_index_of(m, this, args)
+        StringOp.StartsWith => string_starts_with(m, this, args)
+        StringOp.EndsWith => string_ends_with(m, this, args)
+        StringOp.ToUpperCase => string_change_case(m, this, true)
+        StringOp.ToLowerCase => string_change_case(m, this, false)
+        StringOp.Trim(ends) => string_trim(m, ends, this)
+        StringOp.Pad(side) => string_pad(m, side, this, args)
+        StringOp.Repeat => string_repeat(m, this, args)
+        StringOp.LocaleCompare => string_locale_compare(m, this, args)
+        StringOp.Normalize => string_normalize(m, this, args)
+
+fn not_a_number() -> Value
+    Value.from_number(float_from_bits(QUIET_NAN_BITS))
+
+fn index_number(k: i64) -> Value
+    Value.from_number(k as f64)
+
+# The units of `text` at `from..to`, already clamped, as a String value.
+fn range_value<M: Machine>(m: @&M, text: @JSString, from: i64, to: i64) -> Result<Value, Abrupt>
+    var units: Vec<u16> = vec_new<u16>()
+    push_range(@&units, text, from, to)?
+    string_result(m, JSString.from_units(units))
+
+# The receiver and ToIntegerOrInfinity of argument 0: what charAt,
+# charCodeAt, codePointAt and at read.
+struct Positioned
+    text: JSString
+    position: f64
+
+fn positioned<M: Machine>(m: @&M, this: Value, args: [Value],
+                          method: StrView) -> Result<Positioned, Abrupt>
+    let text: JSString = this_string(m, this, method)?
+    let position: f64 = to_integer_or_infinity(m, nth_argument(args, 0))?
+    Ok(Positioned { text: text, position: position })
+
+# The index `position` names in a string of `length` units, or None outside it.
+fn index_in(position: f64, length: i64) -> Option<i64>
+    if position < 0.0 or position >= length as f64
+        return None
+    Some(position as i64)
+
+# String.prototype.charAt(pos) (§22.1.3.2): the unit as a string, or "".
+fn string_char_at<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let read: Positioned = positioned(m, this, args, "charAt")?
+    match index_in(read.position, read.text.len())
+        Some(k) => range_value(m, @read.text, k, k + 1)
+        None => string_result(m, JSString.new())
+
+# String.prototype.charCodeAt(pos) (§22.1.3.3): the unit as a number, or NaN.
+fn string_char_code_at<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let read: Positioned = positioned(m, this, args, "charCodeAt")?
+    match index_in(read.position, read.text.len())
+        Some(k) => Ok(Value.from_number(read.text.code_unit_at(k).unwrap_or(0) as f64))
+        None => Ok(not_a_number())
+
+# String.prototype.codePointAt(pos) (§22.1.3.4): the code point starting
+# there, or undefined.
+fn string_code_point_at<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let read: Positioned = positioned(m, this, args, "codePointAt")?
+    match index_in(read.position, read.text.len())
+        Some(k) => Ok(Value.from_number(code_point_at(@read.text, k).point as f64))
+        None => Ok(Value.from_undefined())
+
+# String.prototype.at(index) (§22.1.3.1): a negative index counts back from
+# the end; out of range is undefined.
+fn string_at<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let read: Positioned = positioned(m, this, args, "at")?
+    let length: i64 = read.text.len()
+    let k: f64 = if read.position >= 0.0 then read.position else length as f64 + read.position
+    match index_in(k, length)
+        Some(at) => range_value(m, @read.text, at, at + 1)
+        None => Ok(Value.from_undefined())
+
+# String.prototype.slice(start, end) (§22.1.3.23).
+fn string_slice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "slice")?
+    let length: i64 = text.len()
+    let from: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 0))?, length)
+    var to: i64 = length
+    let end: Value = nth_argument(args, 1)
+    if end.tag != ValueTag.Undefined
+        to = clamp_relative(to_integer_or_infinity(m, end)?, length)
+    if from >= to
+        return string_result(m, JSString.new())
+    range_value(m, @text, from, to)
+
+# String.prototype.substring(start, end) (§22.1.3.25): both ends clamp to the
+# string, and the smaller one starts.
+fn string_substring<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "substring")?
+    let length: i64 = text.len()
+    let start: i64 = clamp_position(to_integer_or_infinity(m, nth_argument(args, 0))?, length)
+    var end: i64 = length
+    let given: Value = nth_argument(args, 1)
+    if given.tag != ValueTag.Undefined
+        end = clamp_position(to_integer_or_infinity(m, given)?, length)
+    if start > end
+        return range_value(m, @text, end, start)
+    range_value(m, @text, start, end)
+
+# String.prototype.substr(start, length) (§B.2.2.1): `length` units from
+# `start`, which counts back from the end when negative.
+fn string_substr<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "substr")?
+    let size: i64 = text.len()
+    let from: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 0))?, size)
+    var count: i64 = size
+    let given: Value = nth_argument(args, 1)
+    if given.tag != ValueTag.Undefined
+        count = clamp_position(to_integer_or_infinity(m, given)?, size)
+    let to: i64 = if count > size - from then size else from + count
+    range_value(m, @text, from, to)
+
+# String.prototype.concat(...args) (§22.1.3.5): each argument's ToString, in
+# order, after the receiver's.
+fn string_concat<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let text: JSString = this_string(m, this, "concat")?
+    var units: Vec<u16> = vec_new<u16>()
+    push_range(@&units, @text, 0, text.len())?
+    for at in 0..args.len
+        let piece: JSString = argument_string(m, args, at)?
+        push_range(@&units, @piece, 0, piece.len())?
+    string_result(m, JSString.from_units(units))
+
+# The receiver, the search string and the position argument converted to a
+# start clamped to the receiver, in the order the searching methods read them.
+struct Search
+    hay: JSString
+    needle: JSString
+    start: i64
+
+fn search_of<M: Machine>(m: @&M, this: Value, args: [Value],
+                         method: StrView) -> Result<Search, Abrupt>
+    let hay: JSString = this_string(m, this, method)?
+    let needle: JSString = argument_string(m, args, 0)?
+    let position: f64 = to_integer_or_infinity(m, nth_argument(args, 1))?
+    let start: i64 = clamp_position(position, hay.len())
+    Ok(Search { hay: hay, needle: needle, start: start })
+
+# StringIndexOf (§6.1.4.1): the first index at or after `from` where
+# `needle` sits in `hay`.
+fn index_of(hay: @JSString, needle: @JSString, from: i64) -> Option<i64>
+    var at: i64 = from
+    while at + needle.len() <= hay.len()
+        if units_at(hay, needle, at)
+            return Some(at)
+        at += 1
+    None
+
+# String.prototype.indexOf(searchString, position) (§22.1.3.9).
+fn string_index_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let search: Search = search_of(m, this, args, "indexOf")?
+    let found: Option<i64> = index_of(@search.hay, @search.needle, search.start)
+    Ok(index_number(found.unwrap_or(-1)))
+
+# String.prototype.includes(searchString, position) (§22.1.3.8).
+fn string_includes<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let search: Search = search_of(m, this, args, "includes")?
+    Ok(Value.from_bool(index_of(@search.hay, @search.needle, search.start).is_some()))
+
+# String.prototype.startsWith(searchString, position) (§22.1.3.24).
+fn string_starts_with<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let search: Search = search_of(m, this, args, "startsWith")?
+    Ok(Value.from_bool(units_at(@search.hay, @search.needle, search.start)))
+
+# String.prototype.endsWith(searchString, endPosition) (§22.1.3.7): the
+# search ends at endPosition, the receiver's length when undefined.
+fn string_ends_with<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let hay: JSString = this_string(m, this, "endsWith")?
+    let needle: JSString = argument_string(m, args, 0)?
+    var end: i64 = hay.len()
+    let given: Value = nth_argument(args, 1)
+    if given.tag != ValueTag.Undefined
+        end = clamp_position(to_integer_or_infinity(m, given)?, hay.len())
+    Ok(Value.from_bool(units_at(@hay, @needle, end - needle.len())))
+
+# String.prototype.lastIndexOf(searchString, position) (§22.1.3.11): the
+# last index at or before `position` (the end when NaN) where it sits.
+fn string_last_index_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let hay: JSString = this_string(m, this, "lastIndexOf")?
+    let needle: JSString = argument_string(m, args, 0)?
+    let n: f64 = to_number_abstract(m, nth_argument(args, 1))?
+    let last: i64 = hay.len() - needle.len()
+    if last < 0
+        return Ok(index_number(-1))
+    var at: i64 = last
+    if n == n
+        at = clamp_position(n, last)
+    while at >= 0
+        if units_at(@hay, @needle, at)
+            return Ok(index_number(at))
+        at -= 1
+    Ok(index_number(-1))

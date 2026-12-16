@@ -9,7 +9,7 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import lib.ast { FunctionKind, Node, NodeId, PropertyKind, UpdateFixity }
-import lib.literal { Quoting, number_value }
+import lib.literal { Quoting, has_legacy_escape, is_legacy_number, number_value }
 import ast { Parsed, Parser }
 import handles {
     add_node, cooked_string, empty_child_run, fail_here, fail_parse, parsed_function_node, keep_parsed,
@@ -35,9 +35,12 @@ pub fn build_null_literal(p: *Parser) -> i32
     add_node(p, Node.NullLiteral)
 
 pub fn build_number(p: *Parser, t: JsToken) -> i32
-    match number_value(t.text)
+    let built: i32 = match number_value(t.text)
         Ok(value) => add_node(p, Node.NumberLiteral(value))
-        Err(e) => fail_parse(p, t, literal_message(e))
+        Err(e) => return fail_parse(p, t, literal_message(e))
+    if is_legacy_number(t.text)
+        mark_legacy_octal(p, built)
+    built
 
 # A numeric property key, `{ 1: x }`: its value, converted to a key when the
 # object is built.
@@ -49,7 +52,24 @@ pub fn build_bigint(p: *Parser, t: JsToken) -> i32
     add_node(p, Node.BigIntLiteral(t.text.take(t.text.len - 1)))
 
 pub fn build_string(p: *Parser, t: JsToken) -> i32
-    cooked_string(p, t, quoted_body(t), Quoting.StringQuotes)
+    let body: StrView = quoted_body(t)
+    let built: i32 = cooked_string(p, t, body, Quoting.StringQuotes)
+    if has_legacy_escape(body)
+        mark_legacy_octal(p, built)
+    if built != 0 and body.find_byte('\\') < body.len
+        p.tree.mark_escaped_string(node_of(p, built))
+    built
+
+# Record the literal `literal` names as one strict code refuses.
+fn mark_legacy_octal(p: *Parser, literal: i32)
+    if literal != 0
+        p.tree.mark_legacy_octal(node_of(p, literal))
+
+# Record the Function node `function` names as a method, and return it.
+fn mark_method(p: *Parser, function: i32) -> i32
+    if function != 0
+        p.tree.mark_method(node_of(p, function))
+    function
 
 # `/pattern/flags`.
 pub fn build_regex(p: *Parser, t: JsToken) -> i32
@@ -268,7 +288,16 @@ pub fn build_shorthand(p: *Parser, name: JsToken) -> i32
 
 # `key(params) { body }`.
 pub fn build_method(p: *Parser, key: i32, params: i32, body: i32) -> i32
-    let value: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
+    let function: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
+    let value: i32 = mark_method(p, function)
+    build_property(p, key, value)
+
+# `*key(params) { body }`.
+pub fn build_generator_method(p: *Parser, key: i32, params: i32, body: i32) -> i32
+    let function: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
+    let value: i32 = mark_method(p, function)
+    if value != 0
+        p.tree.mark_generator(node_of(p, value))
     build_property(p, key, value)
 
 # `get key() { body }`, or `set key(param) { body }` when `kw` is `set`.
@@ -278,7 +307,8 @@ pub fn build_accessor(p: *Parser, kw: JsToken, key: i32, param: i32, body: i32) 
         var one: Vec<i32> = vec_new<i32>()
         one.push(param)
         params = keep_parsed(p, Parsed.Run(run_from(p, @one)))
-    let value: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
+    let function: i32 = parsed_function_node(p, FunctionKind.Expression, None, params, body)
+    let value: i32 = mark_method(p, function)
     var kind: PropertyKind = PropertyKind.Get
     if kw.text.eq("set")
         kind = PropertyKind.Set

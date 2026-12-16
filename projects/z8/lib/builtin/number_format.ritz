@@ -1,0 +1,321 @@
+# number_format: Number.prototype.toString(radix), toFixed, toExponential,
+# toPrecision and toLocaleString (ECMA-262 §21.1.3).
+#
+# A double is exactly m * 2^e, so each digit string here comes from exact
+# integer arithmetic: the integer nearest x * 10^k, ties away from zero,
+# which is the "larger n" the standard picks. Each argument is converted
+# through the Machine, so a valueOf on it runs, in the standard's order.
+
+import ritzlib.bigint { BigInt, bigint_from_i64, bigint_from_u64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.float { Decimal, FloatValue, decompose, float_bits }
+import ritzlib.math.round { floor, trunc }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError }
+import lib.convert { Machine, realm_try, to_number_abstract }
+import lib.fault { Abrupt }
+import lib.native { ErrorClass }
+import lib.value { Value, ValueTag, number_to_string }
+
+# The most fraction digits toFixed and toExponential take, and the most
+# significant digits toPrecision takes.
+const MAX_FRACTION_DIGITS: i64 = 100
+const MAX_PRECISION: i64 = 100
+
+# Past this magnitude toFixed writes the number as ToString does.
+const FIXED_LIMIT: f64 = 1e21
+
+# toPrecision writes exponential notation below this power of ten.
+const LEAST_PLAIN_EXPONENT: i64 = -6
+
+# The radixes Number.prototype.toString accepts.
+const MIN_RADIX: i64 = 2
+const MAX_RADIX: i64 = 36
+
+# Fraction digits toString(radix) writes at most: enough for any double's
+# binary fraction in radix 2, and a bound for radixes whose fractions never end.
+const MAX_RADIX_FRACTION_DIGITS: i64 = 1100
+
+const FRACTION_BITS: i64 = 52
+const EXPONENT_BIAS: i64 = 1075
+const SUBNORMAL_EXPONENT: i64 = -1074
+const HIDDEN_BIT: u64 = 0x0010000000000000
+const FRACTION_MASK: u64 = 0x000FFFFFFFFFFFFF
+const EXPONENT_MASK: u64 = 0x7FF
+
+const DIGIT_CHARS: StrView = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+# Which method is formatting: their argument rules differ.
+pub enum NumberFormat
+    Fixed
+    Exponential
+    Precision
+    Radix
+    Locale
+
+# Run the Number.prototype method `format` on `this` with `args`.
+pub fn number_format_in<M: Machine>(m: @&M, format: NumberFormat, this: Value,
+                                    args: [Value]) -> Result<Value, Abrupt>
+    let x: f64 = this_number(m, this)?
+    let argument: Value = if args.len > 0 then args[0] else Value.from_undefined()
+    let text: String = match format
+        NumberFormat.Fixed => to_fixed(m, x, argument)?
+        NumberFormat.Exponential => to_exponential(m, x, argument)?
+        NumberFormat.Precision => to_precision(m, x, argument)?
+        NumberFormat.Radix => to_radix_string(m, x, argument)?
+        NumberFormat.Locale => number_to_string(x)
+    let made: Result<Value, BuiltinError> = m.realm().string_value(text.as_view())
+    realm_try(m, made)
+
+# thisNumberValue: a Number, or the Number a Number object holds; a
+# TypeError for anything else.
+fn this_number<M: Machine>(m: @&M, this: Value) -> Result<f64, Abrupt>
+    let held: Value = m.realm().primitive_of(this)
+    if held.tag != ValueTag.Number
+        return Err(m.throw_error(ErrorClass.TypeError,
+                                 "Number.prototype method called on a non-number"))
+    Ok(held.number)
+
+# ToIntegerOrInfinity of `value`, running its valueOf.
+fn integer_of<M: Machine>(m: @&M, value: Value) -> Result<f64, Abrupt>
+    let n: f64 = to_number_abstract(m, value)?
+    if n != n
+        return Ok(0.0)
+    Ok(trunc(n))
+
+fn range_error<M: Machine>(m: @&M, message: StrView) -> Abrupt
+    m.throw_error(ErrorClass.RangeError, message)
+
+# True for NaN and both infinities.
+fn is_non_finite(x: f64) -> bool
+    x != x or x - x != 0.0
+
+# Number.prototype.toFixed(fractionDigits).
+fn to_fixed<M: Machine>(m: @&M, x: f64, digits_value: Value) -> Result<String, Abrupt>
+    let f: f64 = integer_of(m, digits_value)?
+    if f < 0.0 or f > MAX_FRACTION_DIGITS as f64
+        return Err(range_error(m, "toFixed() digits argument must be between 0 and 100"))
+    if is_non_finite(x)
+        return Ok(number_to_string(x))
+    let digits: i64 = f as i64
+    var magnitude: f64 = x
+    var out: String = string_new()
+    if x < 0.0
+        out.push_str("-")
+        magnitude = 0.0 - x
+    if magnitude >= FIXED_LIMIT
+        return Ok(number_to_string(x))
+    let n: BigInt = scaled_nearest(magnitude, digits)
+    let text: String = n.to_decimal()
+    out.push_str(point_inserted(text.as_view(), digits).as_view())
+    Ok(out)
+
+# `digits` with a decimal point before its last `fraction` digits, padded
+# with leading zeros so at least one digit precedes the point.
+fn point_inserted(digits: StrView, fraction: i64) -> String
+    var padded: String = string_new()
+    var missing: i64 = fraction + 1 - digits.len
+    while missing > 0
+        padded.push_str("0")
+        missing -= 1
+    padded.push_str(digits)
+    if fraction == 0
+        return padded
+    let view: StrView = padded.as_view()
+    let whole: i64 = view.len - fraction
+    var out: String = string_from(view.take(whole))
+    out.push_str(".")
+    out.push_str(view.skip(whole))
+    out
+
+# Number.prototype.toExponential(fractionDigits).
+fn to_exponential<M: Machine>(m: @&M, x: f64, digits_value: Value) -> Result<String, Abrupt>
+    let f: f64 = integer_of(m, digits_value)?
+    if is_non_finite(x)
+        return Ok(number_to_string(x))
+    if f < 0.0 or f > MAX_FRACTION_DIGITS as f64
+        return Err(range_error(m, "toExponential() argument must be between 0 and 100"))
+    var out: String = string_new()
+    var magnitude: f64 = x
+    if x < 0.0
+        out.push_str("-")
+        magnitude = 0.0 - x
+    var digits: String = string_new()
+    var exponent: i64 = 0
+    if digits_value.tag == ValueTag.Undefined
+        let shortest: Decimal = shortest_of(magnitude)
+        for at in 0..shortest.count()
+            digits.push(DIGIT_CHARS.get(shortest.digit(at) as i64))
+        if shortest.count() == 0
+            digits.push_str("0")
+        exponent = shortest.exponent()
+    else
+        let significant: Significand = significant_digits(magnitude, (f as i64) + 1)
+        digits = significant.digits
+        exponent = significant.exponent
+    out.push_str(exponential_text(digits.as_view(), exponent).as_view())
+    Ok(out)
+
+# `d.ddd` followed by `e+N` or `e-N`.
+fn exponential_text(digits: StrView, exponent: i64) -> String
+    var out: String = string_from(digits.take(1))
+    if digits.len > 1
+        out.push_str(".")
+        out.push_str(digits.skip(1))
+    out.push_str("e")
+    if exponent < 0
+        out.push_str("-")
+        out.push_i64(0 - exponent)
+    else
+        out.push_str("+")
+        out.push_i64(exponent)
+    out
+
+# Number.prototype.toPrecision(precision).
+fn to_precision<M: Machine>(m: @&M, x: f64, precision_value: Value) -> Result<String, Abrupt>
+    if precision_value.tag == ValueTag.Undefined
+        return Ok(number_to_string(x))
+    let p: f64 = integer_of(m, precision_value)?
+    if is_non_finite(x)
+        return Ok(number_to_string(x))
+    if p < 1.0 or p > MAX_PRECISION as f64
+        return Err(range_error(m, "toPrecision() argument must be between 1 and 100"))
+    let precision: i64 = p as i64
+    var out: String = string_new()
+    var magnitude: f64 = x
+    if x < 0.0
+        out.push_str("-")
+        magnitude = 0.0 - x
+    let significant: Significand = significant_digits(magnitude, precision)
+    let digits: StrView = significant.digits.as_view()
+    let e: i64 = significant.exponent
+    if e < LEAST_PLAIN_EXPONENT or e >= precision
+        out.push_str(exponential_text(digits, e).as_view())
+        return Ok(out)
+    if e >= 0
+        out.push_str(digits.take(e + 1))
+        if e + 1 < precision
+            out.push_str(".")
+            out.push_str(digits.skip(e + 1))
+        return Ok(out)
+    out.push_str("0.")
+    var zeros: i64 = 0 - e - 1
+    while zeros > 0
+        out.push_str("0")
+        zeros -= 1
+    out.push_str(digits)
+    Ok(out)
+
+# `count` significant decimal digits of a value and the power of ten on the
+# first of them.
+struct Significand
+    digits: String
+    exponent: i64
+
+# The `count` significant digits nearest the non-negative finite `x`, ties
+# away from zero; zero is `count` zeros at exponent 0.
+fn significant_digits(x: f64, count: i64) -> Significand
+    if x == 0.0
+        var zeros: String = string_new()
+        while zeros.len() < count
+            zeros.push_str("0")
+        return Significand { digits: zeros, exponent: 0 }
+    var exponent: i64 = shortest_of(x).exponent()
+    let low: BigInt = power_of_ten(count - 1)
+    let high: BigInt = power_of_ten(count)
+    loop
+        let n: BigInt = scaled_nearest(x, count - 1 - exponent)
+        if n.cmp(@high) != Ordering.Less
+            exponent += 1
+            continue
+        if n.cmp(@low) == Ordering.Less
+            exponent -= 1
+            continue
+        return Significand { digits: n.to_decimal(), exponent: exponent }
+
+# The shortest round-trip decimal of the finite `x`.
+fn shortest_of(x: f64) -> Decimal
+    match decompose(x)
+        FloatValue.Finite(found) => found
+        FloatValue.Infinite(_) => unreachable("shortest_of takes a finite number")
+        FloatValue.NaN => unreachable("shortest_of takes a finite number")
+
+# The integer nearest x * 10^power for the non-negative finite `x`, a tie
+# rounding up.
+fn scaled_nearest(x: f64, power: i64) -> BigInt
+    let bits: u64 = float_bits(x)
+    let biased: i64 = ((bits >> FRACTION_BITS as u64) & EXPONENT_MASK) as i64
+    var mantissa: u64 = bits & FRACTION_MASK
+    var binary_exponent: i64 = SUBNORMAL_EXPONENT
+    if biased != 0
+        mantissa = mantissa | HIDDEN_BIT
+        binary_exponent = biased - EXPONENT_BIAS
+    var numerator: BigInt = bigint_from_u64(mantissa)
+    var denominator: BigInt = bigint_from_i64(1)
+    if binary_exponent >= 0
+        numerator = shifted(@numerator, binary_exponent)
+    else
+        denominator = shifted(@denominator, 0 - binary_exponent)
+    if power >= 0
+        let scale: BigInt = power_of_ten(power)
+        numerator = numerator.mul(@scale)
+    else
+        let scale: BigInt = power_of_ten(0 - power)
+        denominator = denominator.mul(@scale)
+    let twice: BigInt = shifted(@numerator, 1)
+    let rounded: BigInt = twice.add(@denominator)
+    let divisor: BigInt = shifted(@denominator, 1)
+    match rounded.div_trunc(@divisor)
+        Ok(n) => n
+        Err(_) => unreachable("the denominator is a positive power of two and ten")
+
+fn shifted(n: @BigInt, bits: i64) -> BigInt
+    match n.shl(bits)
+        Ok(found) => found
+        Err(_) => unreachable("a double's exponent shifts by at most 1074 bits")
+
+fn power_of_ten(power: i64) -> BigInt
+    match bigint_from_i64(10).pow(power)
+        Ok(found) => found
+        Err(_) => unreachable("a format's power of ten is at most 10^1200")
+
+# Number.prototype.toString(radix): ToString for radix 10, else the digits
+# of the integer part and of the fraction in that radix.
+fn to_radix_string<M: Machine>(m: @&M, x: f64, radix_value: Value) -> Result<String, Abrupt>
+    var radix: f64 = 10.0
+    if radix_value.tag != ValueTag.Undefined
+        radix = integer_of(m, radix_value)?
+    if radix < MIN_RADIX as f64 or radix > MAX_RADIX as f64
+        return Err(range_error(m, "toString() radix must be between 2 and 36"))
+    let base: i64 = radix as i64
+    if base == 10 or is_non_finite(x)
+        return Ok(number_to_string(x))
+    var out: String = string_new()
+    var magnitude: f64 = x
+    if x < 0.0
+        out.push_str("-")
+        magnitude = 0.0 - x
+    let whole: f64 = floor(magnitude)
+    out.push_str(integer_digits(whole, base).as_view())
+    var fraction: f64 = magnitude - whole
+    if fraction == 0.0
+        return Ok(out)
+    out.push_str(".")
+    var written: i64 = 0
+    while fraction > 0.0 and written < MAX_RADIX_FRACTION_DIGITS
+        fraction = fraction * (base as f64)
+        let digit: f64 = floor(fraction)
+        out.push(DIGIT_CHARS.get(digit as i64))
+        fraction = fraction - digit
+        written += 1
+    Ok(out)
+
+# The digits of the non-negative whole number `whole` in `base`.
+fn integer_digits(whole: f64, base: i64) -> String
+    let n: BigInt = scaled_nearest(whole, 0)
+    match n.to_radix(base)
+        Ok(text) => text
+        Err(_) => unreachable("the radix is checked to be 2..36")
