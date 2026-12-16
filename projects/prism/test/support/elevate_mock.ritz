@@ -1,0 +1,211 @@
+# A scripted `ElevateIo` for the elevation authority's host tests.
+#
+# It records each prompt the authority put up, what it told the prompt,
+# each password check, grant, revocation, answer and audit line, and hands
+# out prompt pids and capabilities in order. A prompt, a check, a grant or
+# an answer to one pid can be made to fail.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import broker.elevate { ElevateIo, LeaseCap }
+import protocol.elevate { ElevateAnswer, Scope }
+import protocol.prompt { ElevateKind, PromptHeader, Verdict }
+
+# The first prompt's pid; each later one is the next.
+pub const FIRST_PROMPT_PID: i32 = 500
+# Grant n (from 0) has source SOURCE_BASE + n and lands at HELD_BASE + n.
+pub const SOURCE_BASE: u64 = 0x1000
+pub const HELD_BASE: u64 = 0x2000
+
+# What one prompt showed.
+pub struct ShownPrompt
+    kind: ElevateKind
+    rights: u32
+    app: String
+    scope: String
+    reason: String
+    phrase: String
+
+# What one grant made.
+pub struct GrantCall
+    pid: i32
+    kind: ElevateKind
+    scope: String
+    rights: u32
+
+# One answer the authority sent.
+pub struct SentAnswer
+    pid: i32
+    answer: ElevateAnswer
+
+# A process the mock says belongs to an app.
+struct AppOf
+    pid: u32
+    app: String
+
+pub struct MockElevateIo
+    prompts: Vec<ShownPrompt>
+    verdicts: Vec<Verdict>
+    ended_prompts: i64
+    checks: i64
+    grants: Vec<GrantCall>
+    revoked: Vec<u64>
+    answers: Vec<SentAnswer>
+    audit: Vec<String>
+    apps: Vec<AppOf>
+    fail_prompt: bool
+    fail_check: bool
+    fail_grant: bool
+    deaf: Option<i32>       # the pid whose answers are not delivered
+
+impl MockElevateIo
+    pub fn new() -> MockElevateIo
+        MockElevateIo {
+            prompts: vec_new<ShownPrompt>(),
+            verdicts: vec_new<Verdict>(),
+            ended_prompts: 0,
+            checks: 0,
+            grants: vec_new<GrantCall>(),
+            revoked: vec_new<u64>(),
+            answers: vec_new<SentAnswer>(),
+            audit: vec_new<String>(),
+            apps: vec_new<AppOf>(),
+            fail_prompt: false,
+            fail_check: false,
+            fail_grant: false,
+            deaf: None,
+        }
+
+    # Say process `pid` belongs to `app`.
+    pub fn place(self: @&MockElevateIo, pid: u32, app: StrView)
+        let _ = self.apps.push(AppOf { pid: pid, app: string_from(app) })
+
+    pub fn prompts_fail(self: @&MockElevateIo)
+        self.fail_prompt = true
+
+    pub fn checks_fail(self: @&MockElevateIo)
+        self.fail_check = true
+
+    pub fn grants_fail(self: @&MockElevateIo)
+        self.fail_grant = true
+
+    # Fail every answer to `pid`.
+    pub fn deafen(self: @&MockElevateIo, pid: i32)
+        self.deaf = Some(pid)
+
+    pub fn prompt_count(self: @MockElevateIo) -> i64
+        self.prompts.len()
+
+    pub fn prompt_at(self: @MockElevateIo, i: i64) -> @ShownPrompt
+        @self.prompts[i]
+
+    pub fn verdict_count(self: @MockElevateIo) -> i64
+        self.verdicts.len()
+
+    pub fn verdict_at(self: @MockElevateIo, i: i64) -> Verdict
+        self.verdicts.get(i)
+
+    pub fn ended_prompt_count(self: @MockElevateIo) -> i64
+        self.ended_prompts
+
+    pub fn check_count(self: @MockElevateIo) -> i64
+        self.checks
+
+    pub fn grant_count(self: @MockElevateIo) -> i64
+        self.grants.len()
+
+    pub fn grant_at(self: @MockElevateIo, i: i64) -> @GrantCall
+        @self.grants[i]
+
+    pub fn revoke_count(self: @MockElevateIo) -> i64
+        self.revoked.len()
+
+    pub fn revoked_at(self: @MockElevateIo, i: i64) -> u64
+        self.revoked.get(i)
+
+    pub fn answer_count(self: @MockElevateIo) -> i64
+        self.answers.len()
+
+    pub fn answer_at(self: @MockElevateIo, i: i64) -> @SentAnswer
+        @self.answers[i]
+
+    # The last answer sent, which a test has just caused.
+    pub fn last_answer(self: @MockElevateIo) -> @SentAnswer
+        @self.answers[self.answers.len() - 1]
+
+    pub fn audit_count(self: @MockElevateIo) -> i64
+        self.audit.len()
+
+    pub fn audit_at(self: @MockElevateIo, i: i64) -> StrView
+        self.audit[i].as_view()
+
+    # True when any audit line holds `text`.
+    pub fn audit_mentions(self: @MockElevateIo, text: StrView) -> bool
+        for i in 0..self.audit.len()
+            if self.audit[i].as_view().contains(text)
+                return true
+        false
+
+impl ElevateIo for MockElevateIo
+    fn start_prompt(self: @&MockElevateIo, header: @PromptHeader) -> Result<i32, Errno>
+        if self.fail_prompt
+            return Err(Errno.NoMem)
+        let pid: i32 = FIRST_PROMPT_PID + (self.prompts.len() as i32)
+        let _ = self.prompts.push(ShownPrompt {
+            kind: header.kind,
+            rights: header.rights,
+            app: string_from(header.app),
+            scope: string_from(header.scope),
+            reason: string_from(header.reason),
+            phrase: string_from(header.phrase),
+        })
+        Ok(pid)
+
+    fn tell_prompt(self: @&MockElevateIo, verdict: Verdict)
+        let _ = self.verdicts.push(verdict)
+
+    fn end_prompt(self: @&MockElevateIo)
+        self.ended_prompts += 1
+
+    fn check_password(self: @&MockElevateIo, password: StrView) -> Result<(), Errno>
+        if self.fail_check
+            return Err(Errno.Io)
+        self.checks += 1
+        Ok(())
+
+    fn grant(self: @&MockElevateIo, pid: i32, kind: ElevateKind, scope: Scope,
+             rights: u32) -> Result<LeaseCap, Errno>
+        if self.fail_grant
+            return Err(Errno.Perm)
+        let n: u64 = self.grants.len() as u64
+        var text: String = string_new()
+        scope.append_to(@&text)
+        let _ = self.grants.push(GrantCall { pid: pid, kind: kind, scope: text, rights: rights })
+        Ok(LeaseCap { source: SOURCE_BASE + n, held: HELD_BASE + n })
+
+    fn revoke(self: @&MockElevateIo, cap: LeaseCap) -> Result<(), Errno>
+        let _ = self.revoked.push(cap.source)
+        Ok(())
+
+    fn answer(self: @&MockElevateIo, pid: i32, answer: ElevateAnswer) -> Result<(), Errno>
+        match self.deaf
+            Some(d) =>
+                if d == pid
+                    return Err(Errno.Pipe)
+            None => pass
+        let _ = self.answers.push(SentAnswer { pid: pid, answer: answer })
+        Ok(())
+
+    fn audit(self: @&MockElevateIo, line: StrView)
+        let _ = self.audit.push(string_from(line))
+
+    fn app_of(self: @&MockElevateIo, pid: u32) -> Option<String>
+        for i in 0..self.apps.len()
+            if self.apps[i].pid == pid
+                return Some(self.apps[i].app.clone())
+        None

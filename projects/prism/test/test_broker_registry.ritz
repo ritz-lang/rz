@@ -1,12 +1,14 @@
 # The app registry: parse, look up, and the failures that stop a launch.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 import broker.registry {
-    AppEntry, AppRole, Choice, Fit, GpuPolicy, LaunchMode, Registry, RegistryError,
+    AppEntry, AppRole, Choice, ElevateSet, Fit, GpuPolicy, LaunchMode, Registry, RegistryError,
     builtin_registry, load_registry, parse_registry,
 }
+import protocol.prompt { ElevateKind }
 
 const FIXTURE: StrView = "# the desktop's apps\nprism-greeter | Greeter | /bin/prism-greeter | | greeter\nprism-wm | Window manager | /bin/prism-wm | | wm\nprismterm | Terminal | /bin/prismterm | | terminal\nprism-launcher | Launcher | /bin/prism-launcher | | launcher\ndoom | DOOM | /bin/doom | .wad | fullscreen\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt, * | terminal\n"
 
@@ -447,14 +449,14 @@ fn test_registry_unknown_launch_mode_names_its_line() -> i32
     0
 
 [[test]]
-fn test_registry_eight_fields_are_refused() -> i32
-    match parse_registry("a | A | /bin/a | | toplevel | direct | gpu | extra\n")
+fn test_registry_nine_fields_are_refused() -> i32
+    match parse_registry("a | A | /bin/a | | toplevel | direct | gpu | clock | extra\n")
         Ok(_) =>
-            assert false, "eight fields"
+            assert false, "nine fields"
         Err(e) =>
             match e
                 RegistryError.FieldCount { line, fields } =>
-                    assert line == 1 and fields == 8, "the count"
+                    assert line == 1 and fields == 9, "the count"
                 _ =>
                     assert false, "FieldCount"
     0
@@ -558,4 +560,99 @@ fn test_registry_role_launch_default_and_user_app_cover_every_role() -> i32
     assert not AppRole.Wm.is_user_app(), "the WM is the session's"
     assert not AppRole.Greeter.is_user_app(), "the greeter is the session's"
     assert not AppRole.Launcher.is_user_app(), "the launcher is the session's"
+    0
+
+# The elevation policy of `id` in the registry `text`.
+[[test_helper]]
+fn elevate_of(text: StrView, id: StrView) -> ElevateSet
+    let reg: Registry = match parse_registry(text)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the registry parses"
+            return ElevateSet.none()
+    match reg.find(id)
+        Some(e) => e.elevate
+        None =>
+            assert false, "the app is registered"
+            ElevateSet.none()
+
+[[test]]
+fn test_registry_elevate_lists_the_kinds_an_app_may_ask_for() -> i32
+    let set: ElevateSet = elevate_of("s | S | /bin/s | | toplevel | direct | | clock, process\n", "s")
+    assert set.allows(ElevateKind.Clock), "clock"
+    assert set.allows(ElevateKind.Process), "process"
+    assert not set.allows(ElevateKind.Power), "power is not listed"
+    assert not set.allows(ElevateKind.Namespace), "namespace is not listed"
+    assert not set.is_empty(), "it may ask for something"
+    0
+
+[[test]]
+fn test_registry_an_app_without_elevate_may_ask_for_nothing() -> i32
+    let text: StrView = "a | A | /bin/a | | toplevel\nb | B | /bin/b | | toplevel | direct | gpu\nc | C | /bin/c | | toplevel | direct | | , \n"
+    assert elevate_of(text, "a").is_empty(), "five fields"
+    assert elevate_of(text, "b").is_empty(), "seven fields"
+    assert elevate_of(text, "c").is_empty(), "an elevate field of blank atoms"
+    0
+
+[[test]]
+fn test_registry_never_grantable_kinds_do_not_parse() -> i32
+    let never: [7]StrView = ["display", "input", "block", "irq", "mmio", "shm", "spawn"]
+    for word in never
+        var text: String = string_from("ok | OK | /bin/ok | | toplevel\nx | X | /bin/x | | toplevel | direct | | clock,")
+        text.push_str(word)
+        text.push_str("\n")
+        match parse_registry(text.as_view())
+            Ok(_) =>
+                assert false, "a never-grantable kind is a parse error"
+            Err(e) =>
+                match e
+                    RegistryError.NeverGrantable { line, kind } =>
+                        assert line == 2, "the line"
+                        assert kind.as_view().eq(word), "the word"
+                    _ =>
+                        assert false, "NeverGrantable"
+    0
+
+[[test]]
+fn test_registry_unknown_elevation_names_its_line_and_word() -> i32
+    match parse_registry("x | X | /bin/x | | toplevel | direct | | clock,root\n")
+        Ok(_) =>
+            assert false, "root is not a kind"
+        Err(e) =>
+            match e
+                RegistryError.UnknownElevation { line, kind } =>
+                    assert line == 1, "the line"
+                    assert kind.as_view().eq("root"), "the word"
+                _ =>
+                    assert false, "UnknownElevation"
+    0
+
+[[test]]
+fn test_registry_builtin_lets_the_terminal_alone_elevate_to_every_kind() -> i32
+    let reg: Registry = match builtin_registry()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the built-in table parses"
+            return 1
+    let kinds: [6]ElevateKind = [
+        ElevateKind.Namespace, ElevateKind.Power, ElevateKind.Clock,
+        ElevateKind.ResolverWrite, ElevateKind.Service, ElevateKind.Process,
+    ]
+    for i in 0..reg.len()
+        match reg.entry(i)
+            Some(e) =>
+                if e.id.eq("prismterm")
+                    for k in kinds
+                        assert e.elevate.allows(k), "the terminal gets every kind"
+                else
+                    assert e.elevate.is_empty(), "no other app elevates"
+            None => pass
+    0
+
+[[test]]
+fn test_registry_errors_describe_elevation_problems() -> i32
+    let never: RegistryError = RegistryError.NeverGrantable { line: 3, kind: string_from("spawn") }
+    assert never.describe().as_view().eq("line 3: `spawn` is never grantable"), "never grantable"
+    let unknown: RegistryError = RegistryError.UnknownElevation { line: 4, kind: string_from("root") }
+    assert unknown.describe().as_view().eq("line 4: `root` is not a kind of elevation"), "unknown"
     0
