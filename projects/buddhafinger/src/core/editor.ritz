@@ -55,6 +55,8 @@
 #   Brackets      % (a motion, an operator's target, and {count}%)
 #   Debugger      :Rdb {target}  :Break [{file}:{line}]  :Clear [{file}:{line}]
 #                 :Step  :Continue  :Inspect  :Mem {expr} [{len}]  :RdbStop
+#   Pointer       a press places the caret and picks the window, a drag
+#                 selects charwise, the wheel scrolls (core/pointer.ritz)
 #
 # Buffers (AGAST #4912). Each file has one Buffer, kept in the list with its
 # name, its own undo history and a number (Vim's: 1 up, never used again).
@@ -211,7 +213,7 @@ import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator
 import core.options { Options, options_new }
 import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
-import core.screen { BLOCK_EOL, ByteRange, LineSource, SIGN_COLS, SelShape, Selection, Size, Status, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
+import core.screen { BLOCK_EOL, ByteRange, LineSource, SIGN_COLS, SelShape, Selection, Size, Status, View, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
 import core.theme { Theme, theme_by_name, theme_dark }
 import core.replace { Strokes, strokes_new }
 import core.tree { Tree, tree_new }
@@ -374,7 +376,15 @@ struct Window
     cursor: Pos
     want: i64
     top: i64
+    left: i64               # the first cell column the last frame showed
+    wrap_row: i64           # and with 'wrap', the screen row of `top` it started on
     jumps: Jumps
+
+# Where the pointer's button went down: the window (its id) and the caret
+# the press left, which a drag selects from.
+struct Pressed
+    win: i64
+    at: Pos
 
 # An other window's cursor and top line as byte offsets into the buffer
 # both show, taken before a key's edits (watch) and moved through them
@@ -451,6 +461,7 @@ pub struct Editor
     strokes: Strokes        # this Replace session's overwrites, for Backspace
     replace_times: i64      # the count before R: how often the session types
     dbg: Debugger           # the debugger's state and the requests the loop takes
+    pressed: Option<Pressed> # the pointer's button is down (core/pointer.ritz)
 
 pub fn editor_new() -> Editor
     editor_with(string_new(), buffer_new())
@@ -463,7 +474,9 @@ fn editor_with(path: String, buf: Buffer) -> Editor
     var bufs: Vec<Listed> = vec_new<Listed>()
     bufs.push(listed(1, buf, path))
     var wins: Vec<Window> = vec_new<Window>()
-    wins.push(Window { id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, jumps: jumps_new() })
+    wins.push(Window {
+        id: 0, number: 1, alt: None, cursor: pos(0, 0), want: 0, top: 0, left: 0, wrap_row: 0, jumps: jumps_new(),
+    })
     Editor {
         bufs: bufs,
         at: 0,
@@ -530,6 +543,7 @@ fn editor_with(path: String, buf: Buffer) -> Editor
         strokes: strokes_new(),
         replace_times: 1,
         dbg: debugger_new(),
+        pressed: None,
     }
 
 # ============================================================================
@@ -2626,12 +2640,26 @@ impl Editor
     pub fn window_top(self: @Editor, w: i64) -> i64
         if w == self.cur then self.top else self.wins[w].top
 
-    # The renderer scrolled window w to `top`.
-    pub fn set_window_top(self: @&Editor, w: i64, top: i64)
+    # The renderer drew window w through `view`, scrolled: its top line,
+    # first cell column and, with 'wrap', the top line's first screen row.
+    pub fn set_window_view(self: @&Editor, w: i64, view: @View)
         if w == self.cur
-            self.top = top
+            self.top = view.top
         else
-            self.wins[w].top = top
+            self.wins[w].top = view.top
+        self.wins[w].left = view.left
+        self.wins[w].wrap_row = view.wrap_row
+
+    pub fn window_left(self: @Editor, w: i64) -> i64
+        self.wins[w].left
+
+    pub fn window_wrap_row(self: @Editor, w: i64) -> i64
+        self.wins[w].wrap_row
+
+    # The width of window w's sign column: SIGN_COLS while its file has a
+    # breakpoint or the stop point, else 0.
+    pub fn window_sign_cols(self: @Editor, w: i64) -> i64
+        if self.dbg.marks_file(self.window_path(w)) then SIGN_COLS else 0
 
     # The lines window w shows.
     pub fn window_lines(self: @Editor, w: i64) -> i64
@@ -2682,7 +2710,12 @@ impl Editor
         self.next_id += 1
         self.park()
         let jumps = Jumps { list: self.wins[self.cur].jumps.list.clone(), paths: self.wins[self.cur].jumps.paths.clone() }
-        self.wins.push(Window { id: id, number: self.wins[self.cur].number, alt: self.wins[self.cur].alt, cursor: self.cursor, want: self.want, top: self.top, jumps: jumps })
+        let number = self.wins[self.cur].number
+        let alt = self.wins[self.cur].alt
+        self.wins.push(Window {
+            id: id, number: number, alt: alt, cursor: self.cursor, want: self.want, top: self.top,
+            left: 0, wrap_row: 0, jumps: jumps,
+        })
         self.enter(self.wins.len() - 1)
         true
 
@@ -2871,12 +2904,145 @@ impl Editor
             if entry.file == f
                 self.qf.set_at(e, shifted(@self.bufs[k].buf, entry.at))
 
+    # ------------------------------------------------------------------
+    # The pointer: core/pointer.ritz finds the window and the text under
+    # it, these apply it
+    # ------------------------------------------------------------------
+
+    # True in the modes the pointer works in: Normal, Visual, Insert and
+    # Replace. A prompt, the command line and the overlays ignore it.
+    pub fn takes_pointer(self: @Editor) -> bool
+        match self.mode
+            Mode.Normal | Mode.Visual | Mode.VisualLine | Mode.VisualBlock => true
+            Mode.Insert | Mode.Replace => true
+            Mode.CommandLine | Mode.Picker | Mode.Confirm => false
+            Mode.SwapPrompt | Mode.Complete | Mode.Tree => false
+
+    # A left press on `at` in window w (an index): a command half typed
+    # dropped, Visual mode left (gv takes it back), window w current and
+    # the caret on `at`. In Insert or Replace mode the session so far is
+    # closed, one undo step, and another opens at `at`. A drag selects
+    # from here until release_pointer.
+    pub fn press_at(self: @&Editor, w: i64, at: Pos)
+        self.keys.reset()
+        self.ctrl_r = false
+        if self.selecting()
+            self.leave_visual()
+        let session = self.mode
+        self.close_session()
+        self.go_to_window(self.wins[w].id)
+        self.open_session(session, at)
+        self.pressed = Some(Pressed { win: self.wins[self.cur].id, at: self.cursor })
+
+    # The window a press is dragging in (an index), while the button is
+    # down and the window is there.
+    pub fn drag_window(self: @Editor) -> Option<i64>
+        match self.pressed
+            Some(p) => self.find_window(p.win)
+            None => None
+
+    # A drag onto `at` in the pressed window: charwise Visual from where
+    # the press left the caret (an Insert or Replace session ended as
+    # Escape ends it), the cursor on `at`. Nothing without a press, or once
+    # another window is current.
+    pub fn drag_to(self: @&Editor, at: Pos)
+        let from: Pos = match self.pressed
+            Some(p) =>
+                if p.win != self.wins[self.cur].id
+                    return
+                p.at
+            None => return
+        if not self.selecting()
+            match self.mode
+                Mode.Insert => self.finish_insert()
+                Mode.Replace => self.finish_replace()
+                _ => pass
+            self.place(from)
+            self.anchor = self.cursor
+            self.block_eol = false
+            self.mode = Mode.Visual
+        self.place(at)
+
+    # The button is up: the drag is over, any selection it made stays.
+    pub fn release_pointer(self: @&Editor)
+        self.pressed = None
+
+    # Window w (an index) scrolled to show `shown.first` first and, whole,
+    # through `shown.last`; its cursor moved onto those lines when the
+    # scroll left it off them, at the column j and k aim for. In Insert or
+    # Replace mode the move closes the session and opens another, as a
+    # press does.
+    pub fn scroll_to(self: @&Editor, w: i64, shown: LineSpan)
+        let top = shown.first
+        let bottom = shown.last
+        if w != self.cur
+            self.wins[w].top = top
+            let c = self.wins[w].cursor
+            if c.line >= top and c.line <= bottom
+                return
+            let l = if c.line < top then top else bottom
+            let b = self.window_buffer(w)
+            let moved = settle(b, pos(l, col_of_unit(b.line(l), self.wins[w].want)))
+            self.wins[w].cursor = moved
+            return
+        self.top = top
+        if self.cursor.line >= top and self.cursor.line <= bottom
+            return
+        let to = self.vertical(if self.cursor.line < top then top else bottom)
+        match self.mode
+            Mode.Insert | Mode.Replace =>
+                let session = self.mode
+                let want = self.want
+                self.close_session()
+                self.open_session(session, to)
+                self.want = want
+            _ => self.cursor = to
+
+    # Insert or Replace mode: the session so far closed, as Escape closes
+    # it but in place and with no count repeated or block text spread
+    # (the caret left them): one undo step, `.` and ". noted.
+    fn close_session(self: @&Editor)
+        match self.mode
+            Mode.Insert =>
+                self.drop_auto_indent()
+                self.buf_mut().end_group()
+                self.regs.note('.', span_from_vec<u8>(@self.inserted))
+                self.spread = None
+                self.commit_change()
+            Mode.Replace =>
+                self.strokes.clear()
+                self.buf_mut().end_group()
+                self.commit_change()
+            _ => pass
+
+    # The caret onto `at` in mode `session`: a new Insert or Replace
+    # session there (where the caret may sit at a line's end), else
+    # placed on a code point.
+    fn open_session(self: @&Editor, session: Mode, at: Pos)
+        match session
+            Mode.Insert =>
+                self.start_insert(self.insert_point(at))
+                self.want = units_before(self.buf().line(self.cursor.line), self.cursor.col)
+            Mode.Replace =>
+                self.cursor = self.insert_point(at)
+                self.want = units_before(self.buf().line(self.cursor.line), self.cursor.col)
+                self.typed.clear()
+                self.start_replace(1)
+            _ => self.place(at)
+
+    # `at` on a shown line, at most at its end: where Insert mode's caret
+    # may sit.
+    fn insert_point(self: @Editor, at: Pos) -> Pos
+        let l = self.clamp_line(at.line)
+        let n = self.buf().line_len(l)
+        pos(l, if at.col > n then n else at.col)
+
 # ============================================================================
 # Substitution and the register list (AGAST #4973)
 # ============================================================================
 
 # Lines first..=last, a range resolved.
-struct LineSpan
+pub struct LineSpan
     first: i64
     last: i64
 
@@ -4096,7 +4262,7 @@ impl Editor
     # The width of the sign column the current window draws: SIGN_COLS
     # while its file has a breakpoint or the stop point, else 0.
     fn sign_cols(self: @Editor) -> i64
-        if self.dbg.marks_file(self.path()) then SIGN_COLS else 0
+        self.window_sign_cols(self.cur)
 
     # rdb started the program.
     pub fn debug_started(self: @&Editor)
