@@ -40,6 +40,11 @@ const RX_SUPPLEMENTARY_FIRST: u32 = 0x10000
 const DASH: u32 = 0x2D
 # `\cX` is the control character X mod 32, for either case of the letter.
 const CONTROL_LETTER_MODULUS: u16 = 32
+const BACKSLASH: u32 = 0x5C
+const HEX_ESCAPE_DIGITS: i64 = 2
+const UNICODE_ESCAPE_DIGITS: i64 = 4
+const MAX_OCTAL_DIGITS: i64 = 3
+const MAX_OCTAL_VALUE: u32 = 255           # \377
 
 # The flags a compiled pattern carries.
 pub struct RegExpFlags
@@ -300,10 +305,12 @@ fn syntax_error_at(kind: RegExpSyntaxKind, offset: i64) -> RegExpError
 pub fn compile(pattern: StrView, flags: StrView) -> Result<RegExp, RegExpError>
     let parsed: RegExpFlags = parse_flags(flags)?
     let units: Vec<u16> = utf8_to_utf16(pattern)
+    let census: GroupCensus = group_census(span_from_vec(@units))
     var c = Compiler {
         units: units,
         pos: 0,
         unicode: parsed.unicode,
+        census: census,
         program: vec_new<Insn>(),
         repeats: vec_new<RepeatSpec>(),
         class_items: vec_new<ClassItem>(),
@@ -384,6 +391,7 @@ struct Compiler
     units: Vec<u16>
     pos: i64
     unicode: bool
+    census: GroupCensus
     program: Vec<Insn>
     repeats: Vec<RepeatSpec>
     class_items: Vec<ClassItem>
@@ -652,7 +660,8 @@ impl Compiler
             self.program.set(at, Insn.LookBehind(sub_start, negated))
         else
             self.program.set(at, Insn.LookAhead(sub_start, negated))
-        Ok(true)
+        # Annex B: outside unicode mode a lookahead takes a quantifier.
+        Ok(behind or self.unicode)
 
     fn parse_named_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
         let name_start: i64 = self.pos
@@ -722,10 +731,10 @@ impl Compiler
             self.pos += 1
             self.emit_escape_class(ClassItem.Space(kind == 'S' as u16))
             return Ok(false)
-        if kind == 'k' as u16
+        if kind == 'k' as u16 and (self.unicode or self.census.named)
             self.pos += 1
             return self.parse_named_ref()
-        if is_ascii_digit(kind) and kind != '0' as u16
+        if is_ascii_digit(kind) and kind != '0' as u16 and self.is_back_reference()
             var group: i64 = 0
             while self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos))
                 let digit: i64 = (self.units.get(self.pos) - 48) as i64
@@ -739,6 +748,21 @@ impl Compiler
         let cp: u32 = self.parse_char_escape()?
         self.emit_char(cp)
         Ok(false)
+
+    # True when the decimal escape at the cursor is a back-reference. In
+    # unicode mode it always is; otherwise (Annex B) only when the pattern
+    # has that many groups, and else it is a legacy octal escape or a digit.
+    fn is_back_reference(self: @Compiler) -> bool
+        if self.unicode
+            return true
+        var group: i64 = 0
+        var at: i64 = self.pos
+        while at < self.units.len() and is_ascii_digit(self.units.get(at))
+            group = group * 10 + (self.units.get(at) - 48) as i64
+            if group > self.census.capturing
+                return false
+            at += 1
+        true
 
     fn emit_escape_class(self: @&Compiler, item: ClassItem)
         let start: i64 = self.class_items.len()
@@ -791,30 +815,61 @@ impl Compiler
         if kind == 'v' as u16
             self.pos += 1
             return Ok(0x0B)
-        if kind == '0' as u16
+        if kind == '0' as u16 and self.unicode
             self.pos += 1
-            if self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos)) and self.unicode
+            if self.pos < self.units.len() and is_ascii_digit(self.units.get(self.pos))
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
             return Ok(0)
+        if is_octal_digit(kind) and not self.unicode
+            return Ok(self.read_legacy_octal())
         if kind == 'x' as u16
             self.pos += 1
-            return self.read_hex(2)
+            if not self.unicode and not self.hex_follows(HEX_ESCAPE_DIGITS)
+                return Ok(kind as u32)
+            return self.read_hex(HEX_ESCAPE_DIGITS)
         if kind == 'u' as u16
             self.pos += 1
+            if not self.unicode and not self.hex_follows(UNICODE_ESCAPE_DIGITS)
+                return Ok(kind as u32)
             return self.read_unicode_escape()
         if kind == 'c' as u16
-            self.pos += 1
-            if self.pos >= self.units.len()
+            if self.pos + 1 < self.units.len() and is_ascii_letter(self.units.get(self.pos + 1))
+                let letter: u16 = self.units.get(self.pos + 1)
+                self.pos += 2
+                return Ok((letter % CONTROL_LETTER_MODULUS) as u32)
+            if self.unicode
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            let letter: u16 = self.units.get(self.pos)
-            if not is_ascii_letter(letter)
-                return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            self.pos += 1
-            return Ok((letter % CONTROL_LETTER_MODULUS) as u32)
+            # Annex B: `\c` before a non-letter is a backslash; the `c` is
+            # read again as the next character.
+            return Ok(BACKSLASH)
         self.pos += 1
         if self.unicode and not is_identity_escape(kind)
             return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
         Ok(kind as u32)
+
+    # True when `n` hex digits start at the cursor.
+    fn hex_follows(self: @Compiler, n: i64) -> bool
+        if self.pos + n > self.units.len()
+            return false
+        for k in 0..n
+            if hex_value(self.units.get(self.pos + k)).is_none()
+                return false
+        true
+
+    # Annex B LegacyOctalEscapeSequence at the cursor: up to three octal
+    # digits, the value at most \377.
+    fn read_legacy_octal(self: @&Compiler) -> u32
+        var value: u32 = 0
+        var digits: i64 = 0
+        while digits < MAX_OCTAL_DIGITS and self.pos < self.units.len() and
+                is_octal_digit(self.units.get(self.pos))
+            let next: u32 = value * 8 + (self.units.get(self.pos) - 48) as u32
+            if next > MAX_OCTAL_VALUE
+                break
+            value = next
+            self.pos += 1
+            digits += 1
+        value
 
     fn read_hex(self: @&Compiler, n: i64) -> Result<u32, RegExpError>
         let start: i64 = self.pos
@@ -948,8 +1003,14 @@ impl Compiler
         if kind == 'b' as u16
             self.pos += 1
             return Ok(ClassElement { single: true, value: 0x08, item: ClassItem.Range(0x08, 0x08) })
-        if kind == 'k' as u16
+        if kind == 'k' as u16 and self.unicode
             return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
+        if kind == 'c' as u16 and not self.unicode and self.pos + 1 < self.units.len() and
+                is_class_control_letter(self.units.get(self.pos + 1))
+            let letter: u16 = self.units.get(self.pos + 1)
+            self.pos += 2
+            let control: u32 = (letter % CONTROL_LETTER_MODULUS) as u32
+            return Ok(ClassElement { single: true, value: control, item: ClassItem.Range(control, control) })
         let cp: u32 = self.parse_char_escape()?
         Ok(ClassElement { single: true, value: cp, item: ClassItem.Range(cp, cp) })
 
@@ -998,6 +1059,46 @@ fn is_ascii_digit(unit: u16) -> bool
 
 fn is_ascii_letter(unit: u16) -> bool
     (unit >= 'a' as u16 and unit <= 'z' as u16) or (unit >= 'A' as u16 and unit <= 'Z' as u16)
+
+fn is_octal_digit(unit: u16) -> bool
+    unit >= '0' as u16 and unit <= '7' as u16
+
+# What may follow `\c` inside a class outside unicode mode (Annex B
+# ClassControlLetter): a letter, a digit or `_`.
+fn is_class_control_letter(unit: u16) -> bool
+    is_ascii_letter(unit) or is_ascii_digit(unit) or unit == '_' as u16
+
+# What the whole pattern declares, read before it is compiled: a decimal
+# escape is a back-reference only when that many groups exist anywhere in
+# the pattern, and `\k` is a named reference only when a group has a name.
+struct GroupCensus
+    capturing: i64
+    named: bool
+
+# Count the capturing groups of `units`: each `(` outside a class and an
+# escape that is not `(?:`, a lookahead or a lookbehind.
+fn group_census(units: [u16]) -> GroupCensus
+    var census: GroupCensus = GroupCensus { capturing: 0, named: false }
+    var in_class: bool = false
+    var at: i64 = 0
+    while at < units.len
+        let unit: u16 = units[at]
+        if unit == '\\' as u16
+            at += 2
+            continue
+        if in_class
+            in_class = unit != ']' as u16
+        else if unit == '[' as u16
+            in_class = true
+        else if unit == '(' as u16
+            if at + 1 >= units.len or units[at + 1] != '?' as u16
+                census.capturing += 1
+            else if at + 2 < units.len and units[at + 2] == '<' as u16 and
+                    (at + 3 >= units.len or (units[at + 3] != '=' as u16 and units[at + 3] != '!' as u16))
+                census.capturing += 1
+                census.named = true
+        at += 1
+    census
 
 fn is_name_byte(byte: u8, first: bool) -> bool
     if byte == '_' or byte == '$'

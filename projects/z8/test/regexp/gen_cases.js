@@ -131,7 +131,7 @@ const cases = [
   { pattern: "[\\q]", flags: "u", input: "", error: "syntax" },
   { pattern: "[z-a]", flags: "", input: "", error: "syntax" },
   { pattern: "a**", flags: "", input: "", error: "syntax" },
-  { pattern: "(?=a)*", flags: "", input: "", error: "syntax" },
+  { pattern: "(?=a)*", flags: "u", input: "", error: "syntax" },
   { pattern: "]", flags: "u", input: "", error: "syntax" },
   { pattern: "}", flags: "u", input: "", error: "syntax" },
 
