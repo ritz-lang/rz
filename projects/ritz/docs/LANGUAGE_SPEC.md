@@ -7751,8 +7751,13 @@ fn main() -> i32
     0
 ```
 
-The list is checked but doesn't filter: the whole module is imported either
-way. The alias form is parsed and recorded but unused, because there is no
+The list is all the import brings in: a name the module defines that the
+list leaves out is undefined in the importing file, an error at the use, for
+example "`helper` is undefined: `lib.util` declares it; add it to the file's
+`import lib.util { … }`". A type left out hides its methods' mangled names
+too (`T_m()`), as a plain import's hidden type does (§15.4); a method called
+on a value names nothing. A plain `import` of the same module beside the list
+brings in all of it. The alias form is parsed and recorded but unused, because there is no
 qualified-access syntax to use it with (see [§15.3](#153-qualified-access)).
 
 ### 15.2 Visibility

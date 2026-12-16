@@ -56,6 +56,10 @@ pub struct Reply
 pub enum CN
     Named
         x: i32
+
+pub enum CU: u8
+    Low = 1
+    High = 2
 """
 
 B = """\
