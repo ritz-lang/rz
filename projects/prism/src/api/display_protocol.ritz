@@ -34,6 +34,8 @@
 #   SetFrame       u32 client, u32 surface, u32 rim, u32 width, u32 radius
 #   CloseAck       u32 surface
 #   SetTextAnchor  u32 surface, bool composing, Rect anchor (only when composing)
+#   ClaimChords    u32 mega
+#   Place          u32 client, u32 surface, Rect rect
 #
 # Server messages ("Server -> client"):
 #
@@ -54,6 +56,7 @@
 #   DisplayChanged u32 width, u32 height
 #   PointerEntered u32 client, u32 surface
 #   CloseAcked     u32 client, u32 surface
+#   ToplevelHint   u32 client, u32 surface, then SetSizeHint's six u32s
 #
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
@@ -79,6 +82,13 @@
 # SetTextAnchor says where on a surface the text being composed is, in its
 # pixels, so an input method's candidate window can sit beside it; a
 # SetTextAnchor that is not composing takes the anchor away.
+# ClaimChords and Place are the WM's alone. ClaimChords takes the chord table
+# (input/chords.ritz) under the mega key whose modifier bits `mega` holds:
+# prismd consumes those chords and sends the WM a GrabChord for each. Place
+# puts a client's toplevel, named as SetFrame names it, at `rect` on the
+# screen; prismd configures the surface to the rect's size when its buffers
+# hold it. ToplevelHint tells the WM the size hint a client set on a
+# toplevel, so the WM can place it.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
@@ -144,6 +154,8 @@ const OP_SET_SIZE_HINT: u8 = 13
 const OP_SET_FRAME: u8 = 14
 const OP_CLOSE_ACK: u8 = 15
 const OP_SET_TEXT_ANCHOR: u8 = 16
+const OP_CLAIM_CHORDS: u8 = 17
+const OP_PLACE: u8 = 18
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -161,6 +173,7 @@ const OP_SESSION_STATE: u8 = 13
 const OP_DISPLAY_CHANGED: u8 = 14
 const OP_POINTER_ENTERED: u8 = 15
 const OP_CLOSE_ACKED: u8 = 16
+const OP_TOPLEVEL_HINT: u8 = 17
 
 const RECT_WIRE_BYTES: i64 = 16
 
@@ -280,6 +293,12 @@ pub struct TextAnchor
     surface: u32
     anchor: Option<Rect>
 
+# Where the WM puts a client's toplevel.
+pub struct SurfacePlace
+    client: u32                 # the surface's client, as PointerEntered names it
+    surface: u32                # that client's id for it
+    rect: Rect                  # on the screen, in pixels
+
 # One message a client sends to prismd.
 pub enum ClientMessage
     Connect(Connect)
@@ -298,6 +317,8 @@ pub enum ClientMessage
     CloseAck(u32)               # the surface's Close arrived; the app may still keep it
     SetFrame(SurfaceFrame)
     SetTextAnchor(TextAnchor)
+    ClaimChords(u32)            # the mega key's modifier bits
+    Place(SurfacePlace)
 
 # --- Server -> client ---
 
@@ -403,6 +424,13 @@ pub enum ServerMessage
     DisplayChanged(DisplayChanged)
     PointerEntered(PointerEntered)
     CloseAcked(CloseAcked)
+    ToplevelHint(ToplevelHint)
+
+# The size hint a client set on its toplevel, for the WM.
+pub struct ToplevelHint
+    client: u32                 # the surface's client, as PointerEntered names it
+    surface: u32                # that client's id for it
+    hints: SizeHints
 
 # --- Encoding ---
 
@@ -461,6 +489,14 @@ impl Writer
         self.put_i32(r.y)?
         self.put_u32(r.width)?
         self.put_u32(r.height)?
+        Ok(())
+
+    # A SetSizeHint body after its surface: min, preferred, then max.
+    fn put_hints(self: @&Writer, hints: @SizeHints) -> Result<(), ProtocolError>
+        self.put_size(hints.min())?
+        self.put_size(hints.preferred())?
+        self.put_u32(hints.max_width().unwrap_or(UNBOUNDED))?
+        self.put_u32(hints.max_height().unwrap_or(UNBOUNDED))?
         Ok(())
 
 # A writer over `out`, limited to one channel message.
@@ -533,10 +569,7 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
         ClientMessage.SetSizeHint(h) =>
             w.put_u8(OP_SET_SIZE_HINT)?
             w.put_u32(h.surface)?
-            w.put_size(h.hints.min())?
-            w.put_size(h.hints.preferred())?
-            w.put_u32(h.hints.max_width().unwrap_or(UNBOUNDED))?
-            w.put_u32(h.hints.max_height().unwrap_or(UNBOUNDED))?
+            w.put_hints(@h.hints)?
         ClientMessage.CloseAck(surface) =>
             w.put_u8(OP_CLOSE_ACK)?
             w.put_u32(surface)?
@@ -555,6 +588,14 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
                     w.put_bool(true)?
                     w.put_rect(r)?
                 None => w.put_bool(false)?
+        ClientMessage.ClaimChords(mega) =>
+            w.put_u8(OP_CLAIM_CHORDS)?
+            w.put_u32(mega)?
+        ClientMessage.Place(p) =>
+            w.put_u8(OP_PLACE)?
+            w.put_u32(p.client)?
+            w.put_u32(p.surface)?
+            w.put_rect(p.rect)?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -631,6 +672,11 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u8(OP_CLOSE_ACKED)?
             w.put_u32(a.client)?
             w.put_u32(a.surface)?
+        ServerMessage.ToplevelHint(h) =>
+            w.put_u8(OP_TOPLEVEL_HINT)?
+            w.put_u32(h.client)?
+            w.put_u32(h.surface)?
+            w.put_hints(@h.hints)?
     Ok(w.at)
 
 # --- Decoding ---
@@ -826,6 +872,14 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
             let composing: bool = r.read_bool()?
             let anchor: Option<Rect> = if composing then Some(r.read_rect()?) else None
             ClientMessage.SetTextAnchor(TextAnchor { surface: surface, anchor: anchor })
+        OP_CLAIM_CHORDS =>
+            ClientMessage.ClaimChords(r.read_u32()?)
+        OP_PLACE =>
+            ClientMessage.Place(SurfacePlace {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+                rect: r.read_rect()?,
+            })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()
@@ -912,6 +966,12 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
             ServerMessage.CloseAcked(CloseAcked {
                 client: r.read_u32()?,
                 surface: r.read_u32()?,
+            })
+        OP_TOPLEVEL_HINT =>
+            ServerMessage.ToplevelHint(ToplevelHint {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+                hints: r.read_hints()?,
             })
         _ =>
             return Err(ProtocolError.UnknownOp(op))

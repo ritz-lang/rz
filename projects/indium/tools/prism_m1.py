@@ -13,6 +13,19 @@ the framebuffer, not by trusting a process's word.
       -- QEMU ARGV...
   prism_m1.py gpu --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
+  prism_m1.py launch --qmp SOCK --serial LOG --shots DIR --timeout S \
+      -- QEMU ARGV...
+
+`launch` boots to the first prompt (READY .. JOB below), then:
+
+  WM      the session started prism-wm, which claimed the chords and
+          names the screen's size.
+  LAUNCHER Alt+` puts the launcher up; `calc` and Enter ask the session
+          for `launch calc` and take the launcher down.
+  FLOAT   calc's toplevel told its fixed size hint: prism-wm floats it,
+          prismd places it centred on the screen, and calc is configured
+          at exactly the size it fixed.
+  CALC    12*3 and Enter in calc's window show 36.
 
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
@@ -249,6 +262,79 @@ _JOB_ENDED = re.compile(r"authd: session job (\d+) ended")
 _PID = re.compile(r"\bpid (\d+)")
 # prismd's line for each connection it attaches.
 _CONNECTION = re.compile(r"prismd: connection (\d+) for pid (\d+)")
+
+
+# prism-wm's start (the screen it lays out), its float of a hinted
+# toplevel, prismd's place of it, and calc's report of the size it was given
+# beside the size it fixed (calc lib/report.ritz).
+_WM_UP = re.compile(r"prism-wm: up on a (\d+)x(\d+) screen")
+_FLOATS = re.compile(r"prism-wm: floats surface (\d+) of (\d+) at (-?\d+),(-?\d+) (\d+)x(\d+)")
+_PLACED = re.compile(r"prismd: placed surface (\d+) of (\d+) at (-?\d+),(-?\d+) (\d+)x(\d+)")
+_CALC_WINDOW = re.compile(r"calc: window (\d+)x(\d+), fixed (\d+)x(\d+)")
+# The launcher's keys and lines, and calc's.
+LAUNCHER_CHORD = "alt-grave_accent"
+LAUNCHER_UP = "prism-wm: the launcher is up"
+LAUNCHER_DOWN = "prism-wm: the launcher is down"
+CALC_APP = "calc"
+CALC_ASKED = "prism-wm: asked the session: launch calc"
+CALC_READY = "calc: shows 0"
+CALC_SUM = "1 2 shift-8 3 ret"
+CALC_ANSWER = "calc: shows 36"
+
+
+def wm_screen(text: str) -> tuple[int, int] | None:
+    """The screen prism-wm said it lays out, or None before it is up."""
+    m = _WM_UP.search(text)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None:
+    """Whether calc's window floats centred on `screen` at the size it
+    fixed, `text` being the serial log since the launch. None while the
+    lines are still coming: the float, prismd's place, and calc's report of
+    a window the size of that place."""
+    floats = _FLOATS.search(text)
+    placed = _PLACED.search(text)
+    if floats is None or placed is None:
+        return None
+    rect = tuple(int(g) for g in placed.groups()[2:])
+    x, y, w, h = rect
+    window = None
+    for m in _CALC_WINDOW.finditer(text):
+        if (int(m.group(1)), int(m.group(2))) == (w, h):
+            window = m
+    if window is None:
+        return None
+    fixed = (int(window.group(3)), int(window.group(4)))
+    if tuple(int(g) for g in floats.groups()[2:]) != rect:
+        return False, f"prism-wm floated {floats.group(0)!r} but prismd {placed.group(0)!r}"
+    if fixed != (w, h):
+        return False, f"calc fixed {fixed[0]}x{fixed[1]} but was given {w}x{h}"
+    sw, sh = screen
+    want = ((sw - w) // 2, (sh - h) // 2)
+    if (x, y) != want:
+        return False, f"placed at {x},{y}, not centred at {want[0]},{want[1]} on {sw}x{sh}"
+    return True, f"calc floats at {x},{y} {w}x{h}, its fixed size, centred on {sw}x{sh}"
+
+
+def placed_rect(text: str) -> tuple[int, int, int, int] | None:
+    """The rect prismd last placed a surface at, or None."""
+    found = _PLACED.findall(text)
+    return tuple(int(g) for g in found[-1][2:]) if found else None
+
+
+def drawn_in(width: int, rgb: bytes, rect: tuple[int, int, int, int]) -> bool:
+    """Whether the frame shows a drawing inside `rect`: more than one
+    colour, as calc's display over its buttons is."""
+    x0, y0, w, h = rect
+    seen = set()
+    for y in range(y0, y0 + h):
+        row = (y * width + x0) * 3
+        for i in range(row, row + w * 3, 3):
+            seen.add(rgb[i:i + 3])
+            if len(seen) > 1:
+                return True
+    return False
 
 
 # The GPU probe, under its two registry entries (prism broker/registry.ritz):
@@ -883,10 +969,42 @@ def selftest() -> int:
         if (got[0] if got else None) != want:
             print(f"FAIL: selftest gpu verdict granted={granted} {text!r}: got {got}, want {want}")
             return EXIT_FAIL
+    up = "prism-wm: up on a 1600x900 screen, chords under Alt\n"
+    if wm_screen(up) != (1600, 900) or wm_screen("") is not None:
+        print(f"FAIL: selftest wm screen {wm_screen(up)}")
+        return EXIT_FAIL
+    floated = ("prism-wm: floats surface 1 of 40 at 664,272 272x356\n"
+               "prismd: placed surface 1 of 40 at 664,272 272x356\n")
+    first = "calc: window 320x400, fixed 272x356\n"
+    given = "calc: window 272x356, fixed 272x356\n"
+    float_cases = [
+        (floated + first + given, True),                      # centred at its fixed size
+        (first + floated, None),                               # not configured to the place yet
+        (floated.replace("664,272", "0,0") + given, False),   # placed, not centred
+        (floated.replace("272x356", "300x356") + given.replace("272x356, fixed", "300x356, fixed"), False),
+        (floated.replace("prismd: placed surface 1 of 40 at 664,272", "prismd: placed surface 1 of 40 at 660,272"), None),
+        ("", None),
+    ]
+    for text, want in float_cases:
+        got = float_verdict((1600, 900), text)
+        if (got[0] if got else None) != want:
+            print(f"FAIL: selftest float verdict {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+    if placed_rect(floated) != (664, 272, 272, 356) or placed_rect("") is not None:
+        print(f"FAIL: selftest placed rect {placed_rect(floated)}")
+        return EXIT_FAIL
+    canvas = _blank_rgb(8, 8, (10, 20, 30))
+    if drawn_in(8, bytes(canvas), (2, 2, 3, 3)):
+        print("FAIL: selftest drawn_in: one colour is no drawing")
+        return EXIT_FAIL
+    canvas[(3 * 8 + 3) * 3] = 200
+    if not drawn_in(8, bytes(canvas), (2, 2, 3, 3)) or drawn_in(8, bytes(canvas), (5, 5, 2, 2)):
+        print("FAIL: selftest drawn_in: a second colour inside the rect, and only there")
+        return EXIT_FAIL
     if launch_line(DOOM_APP) != DOOM_LAUNCH:
         print(f"FAIL: selftest launch line {launch_line(DOOM_APP)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float)")
     return 0
 
 
@@ -1478,6 +1596,74 @@ def gpu(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+def _serial_since(state: Watch, since: int) -> str:
+    return _serial(state.serial_path)[since:]
+
+
+def _wait_line(state: Watch, qmp: fbcon_screen.Qmp, line: str, since: int) -> bool:
+    return state.wait(qmp, repr(line), lambda _q: line in _serial_since(state, since) or None) is not None
+
+
+def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """WM, LAUNCHER, FLOAT and CALC."""
+    screen = state.wait(qmp, "prism-wm's start", lambda _q: wm_screen(_serial(state.serial_path)))
+    if screen is None:
+        return False
+    print(f"WM prism-wm holds the chords on a {screen[0]}x{screen[1]} screen")
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return False
+    state.send(qmp, type_keys(CALC_APP) + " ret")
+    if not (_wait_line(state, qmp, CALC_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    print("LAUNCHER Alt+` put the launcher up; calc and Enter asked the session for `launch calc`")
+    verdict = state.wait(qmp, "calc's float", lambda _q: float_verdict(screen, _serial_since(state, since)))
+    if verdict is None:
+        return False
+    ok, detail = verdict
+    if not ok:
+        print(f"FAIL: FLOAT {detail}")
+        return False
+    print(f"FLOAT {detail}")
+    if not _wait_line(state, qmp, CALC_READY, since):
+        return False
+    state.send(qmp, CALC_SUM)
+    if not _wait_line(state, qmp, CALC_ANSWER, since):
+        return False
+    rect = placed_rect(_serial_since(state, since))
+    frame = state.shot(qmp)
+    if rect is None or frame is None or not drawn_in(frame.width, frame.rgb, rect):
+        print(f"FAIL: CALC the screen shows nothing drawn at calc's place {rect}")
+        return False
+    print("CALC 12*3 and Enter in calc's window show 36, drawn where prismd placed it")
+    return True
+
+
+def launch(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        if not _launch_calc(state, qmp):
+            return EXIT_FAIL
+        print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
+              "and centred at its fixed size, and 12*3 showed 36")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def _live_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--qmp", required=True)
     p.add_argument("--serial", required=True)
@@ -1496,6 +1682,8 @@ def main(argv: list[str]) -> int:
     _live_args(w)
     g = sub.add_parser("gpu", help="boot QEMU to a prompt and ask for the GPU from two apps")
     _live_args(g)
+    lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
+    _live_args(lc)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
@@ -1503,7 +1691,11 @@ def main(argv: list[str]) -> int:
         args.qemu = args.qemu[1:]
     if not args.qemu:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
-    return gpu(args) if args.cmd == "gpu" else watch(args)
+    if args.cmd == "gpu":
+        return gpu(args)
+    if args.cmd == "launch":
+        return launch(args)
+    return watch(args)
 
 
 if __name__ == "__main__":

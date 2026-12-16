@@ -143,6 +143,9 @@
 #                        the weather app with the guest's rz), split (`-- mode=
 #                        prism-v2`), gpu (the split session on the
 #                        virtio-gpu machine: an app asks for the GPU),
+#                        launch (the split session: Alt+` and `calc` in
+#                        prism-wm's launcher start calc floating, centred
+#                        at its fixed size, and 12*3 shows 36),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
@@ -206,7 +209,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu launch prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu"
@@ -258,7 +261,8 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/scp.elf" "$INITRAMFS_BIN/ssh-keygen.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
-         "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf"; do
+         "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
+         "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/calc.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -268,7 +272,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu launch home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -669,6 +673,17 @@ boot_gpu_grant() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" gpu --qmp "$dir/qmp.sock" \
         --serial "$WORK/gpu-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then calc from prism-wm's
+# launcher (prism_m1.py launch).
+boot_launch() {
+    local dir="$WORK/launch"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" launch --qmp "$dir/qmp.sock" \
+        --serial "$WORK/launch-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
@@ -1291,6 +1306,29 @@ stage_gpu() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: on the virtio-gpu, an app with no GPU asked the session for it and submitted; one without gpu in its entry was refused"
+}
+
+stage_launch() {
+    local rc=0 out marker
+    out="$(boot_launch)" || rc=1
+    printf '%s\n' "$out"
+    boot_times launch "$WORK/launch-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the launch boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/launch-serial.log" ]; then
+        echo "----- launch boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|calc:|prismd: (placed|chord|surface|refused)|session: (launched|control)" \
+            "$WORK/launch-serial.log" | tail -40 | sed 's/^/  launch: /' >&2
+        tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36"
 }
 
 stage_prismd() {
