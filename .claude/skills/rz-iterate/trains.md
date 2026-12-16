@@ -21,8 +21,16 @@ gate on the landed SHA**.
 - **Gate the deepest train, one train gate at a time fleet-wide** (Aaron,
   2026-12-04). Cars that arrive while it gates gather on one train behind
   it, which gates once that verdict is in.
-- **Fix forward, never bisect.** A red gate is fixed by a commit on the end
-  of the train, never by gating a shorter prefix.
+- **One train running, one train queueing; nothing else** (Aaron,
+  2026-12-16). Any more is waste.
+- **Fix forward on the back of the last train, never bisect** (Aaron,
+  2026-12-16). A red gate is fixed by a commit on the tail of the **last**
+  train, not the red one: if train 2 goes red with trains 3 and 4 behind it,
+  the fix goes on 4's tail, and trains 2..4 collapse into one train gated
+  once at the fix's tip. Never gate a shorter prefix.
+- **Gates run to the end.** A gate doesn't stop at its first failure (never
+  set `RZ_GATE_FAIL_FAST`) unless the whole train explodes: the further it
+  gets, the more errors one fix round clears.
 - **Never** fast-forward rooms one at a time, send a room back because
   `main` moved, broadcast that `main` moved, or send a "newer tail" rebase
   to a room whose REAP already arrived. `build` cherry-picks a car onto
@@ -83,8 +91,8 @@ gate on the landed SHA**.
    - `WAIT ... (train <j> is gating: its verdict first)` → nothing to do;
      the verdict or a new car wakes you.
    - `GATE ... (fix forward over red train <r>)` → the fix is on: gate it.
-   - `FAIL train <r> n=<cars> tip=<12> (red): fix forward on its tip, or
-     eject: train.sh fail <log>` → step 6.
+   - `FAIL train <r> n=<cars> tip=<12> last=<12> (red): fix forward on the
+     last tail, or eject: train.sh fail <log>` → step 6.
 3b. **Precheck a tip of 2+ cars before it gates:** `train.sh precheck <k>`
    runs the guards and ratchets (~15 s) in the train's worktree. EXIT=0:
    gate. Red only because cars' pins, counts or lists disagree on the
@@ -138,19 +146,20 @@ gate on the landed SHA**.
       (`git show --stat <car>`): the car touching the failing test, file,
       compiler stage or package (`train.sh gate` prints `PKGS` touched).
       An interaction failure names the pair.
-   2. **Ask for the fix on the red tip**, one line to the culprit's room:
-      "fix forward on <red tip12>: `git fetch origin rz-train/<red tip12>
-      && git reset --hard FETCH_HEAD`, commit only the fix on top,
-      smoke-check it and REAP the fix", with the failing lines. The red
-      train stays as it is, its tail ref published (`train.sh hold-tail
-      <tip>` too, so the ref outlives an eject or rebuild: nothing but the
-      landing of its fix deletes a held ref). Interaction failure, or the
-      room is gone: file a ticket and spawn a fix room on that tip.
-   3. **Board the fix on the end of the train:** `build --next <fix>` keeps
-      the red train (it has a gate) and stacks the fix, with every car that
-      gathered behind the red train, on its tail. `pending` says `GATE ...
-      (fix forward over red train <r>)`: precheck, gate. Its pass lands the
-      red train's cars too. Innocent cars never go back.
+   2. **Ask for the fix on the last train's tail** (the last `TRAIN` line's
+      `tip=`, which `pending`'s `FAIL` line names as `last=`), one line to
+      the culprit's room: "fix forward on <last tip12>: `git fetch origin
+      rz-train/<last tip12> && git reset --hard FETCH_HEAD`, commit only the
+      fix on top, smoke-check it and REAP the fix", with the failing lines.
+      The trains stay as they are, the last tail ref published (`train.sh
+      hold-tail <tip>` too, so the ref outlives an eject or rebuild: nothing
+      but the landing of its fix deletes a held ref). Interaction failure,
+      or the room is gone: file a ticket and spawn a fix room on that tip.
+   3. **Board the fix on the back of the last train:** `build --next <fix>`
+      keeps the red train (it has a gate) and restacks every car behind it,
+      then the fix, as one train on its tail: the trains collapse into one.
+      `pending` says `GATE ... (fix forward over red train <r>)`: precheck,
+      gate. Its pass lands every car. Innocent cars never go back.
    4. **Eject only** when no culprit can be named, the fix isn't one small
       commit, no fix REAP came in 45 minutes, or the fixed train goes red
       again with no second fix in sight: `train.sh fail <log>` drops the

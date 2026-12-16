@@ -47,9 +47,12 @@ Aaron shouldn't have to repeat any of these.
    rebases once just before its REAP, and is never sent a rebase because
    `main` or a train moved. `rz` stacks its car. Only a `CONFLICT`, a `BAD`
    or a red gate that names its car sends a room back.
-5. **A red train is fixed forward**: name the culprit, its room commits a
-   fix on the red tip, and the fix boards on the end of the train. Never
-   gate a shorter prefix to bisect. Innocent cars never go back; eject a
+5. **A red train is fixed forward on the back of the last train**: name the
+   culprit, its room commits a fix on the **last** train's tail (not the red
+   tip), and every train from the red one up collapses into one, gated once
+   (Aaron, 2026-12-16). One train running, one queueing, nothing else.
+   Gates run to the end, not the first failure. Never gate a shorter prefix
+   to bisect. Innocent cars never go back; eject a
    car only when no fix can come (`trains.md` step 6).
 6. **Finish work; don't breed tickets** (`/agast`, "Filing").
 7. **Hands off what isn't ours.** Rooms that aren't `ritz-task-*`, `adele`'s

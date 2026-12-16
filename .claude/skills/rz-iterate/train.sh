@@ -46,7 +46,7 @@
 #   train.sh pending                    the train to gate: GATE now, or
 #                                       WAIT (60 s with no new car, or a
 #                                       gate below still running); FAIL: a
-#                                       red train to fix forward on its tip
+#                                       red train to fix forward on the last tail
 #   train.sh precheck [<k>]             make train-precheck (tools-ratchets
 #                                       and the ritz0 test-count cap) on the
 #                                       tip of the train pending would gate,
@@ -1298,7 +1298,7 @@ verdict() {
 # Sets TGT (its number), REASON (deepest, or fix forward over red train <r>)
 # and returns 0; else returns 1 with WHY, and FAILK=<r> when train r is the
 # red train to fix forward (or eject).  Never a shorter prefix: a red gate is
-# fixed by a commit on its tip, not bisected.
+# fixed by a commit on the last train's tail, not bisected.
 pick_target() {
     local q v=() i last top=-1 need=0 log vt built
     TGT=0; REASON=""; WHY=""; FAILK=0
@@ -1326,9 +1326,9 @@ pick_target() {
                         TGT=$last; REASON="fix forward over red train $((top + 1))"; return 0
                     fi
                 done
-                use_slot "${q[$top]}"
+                use_slot "${q[$((last - 1))]}"
                 FAILK=$((top + 1))
-                WHY="train $FAILK's gate is red: fix forward on its tip $(field TIP "$(state)" | cut -c1-12) (build --next the fix, then gate), or eject: train.sh fail $log (or re-gate a flake: train.sh gate $FAILK)"
+                WHY="train $FAILK's gate is red: fix forward on the last train's tail $(field TIP "$(state)" | cut -c1-12) (build --next the fix, then gate), or eject: train.sh fail $log (or re-gate a flake: train.sh gate $FAILK)"
                 return 1 ;;
             running)
                 if [[ $top -eq $((last - 1)) ]]; then
@@ -1896,8 +1896,11 @@ cmd_fail() {
 #   GATE train <k> n=<cars> (<why>): <command>   gate it now
 #   WAIT train <k> n=<cars> <s>s                 more cars may come
 #   WAIT train <k> n=<cars> (train <j> is gating: its verdict first)
-#   FAIL train <r> n=<cars> tip=<12> (red): fix forward on its tip, or
-#        eject: train.sh fail <log>
+#   FAIL train <r> n=<cars> tip=<12> last=<12> (red): fix forward on the
+#        last tail, or eject: train.sh fail <log>
+# A red train is fixed on the LAST train's tail (last=), never the red tip
+# (Aaron, 2026-12-16): build --next the fix and every train from the red one
+# up collapses into one, gated once.
 # The deepest train gates once RZ_TRAIN_DEBOUNCE seconds pass after its last
 # car boarded (its BUILT=, stamped by each build); a state with no BUILT=
 # (built before #4031) gates now.  No car count gates it early: there is no
@@ -1908,13 +1911,14 @@ cmd_fail() {
 # (AGAST #4422: it prefers a remote free slot and falls back to a local gate,
 # plain `gate` here); plain `gate` stays the local-only path.
 cmd_pending() {
-    local q st n built left now cmd i gating=0
+    local q st lt n built left now cmd i gating=0
     mapfile -t q < <(queue)
     [[ ${#q[@]} -gt 0 ]] || return 0
     if ! pick_target; then
         if [[ $FAILK -gt 0 ]]; then
+            use_slot "${q[$((${#q[@]} - 1))]}"; lt="$(field TIP "$(state)" | cut -c1-12)"
             use_slot "${q[$((FAILK - 1))]}"; st="$(state)"
-            echo "FAIL train $FAILK n=$(field ITEM "$st" | wc -l) tip=$(field TIP "$st" | cut -c1-12) (red): fix forward on its tip, or eject: train.sh fail $(gate_log)"
+            echo "FAIL train $FAILK n=$(field ITEM "$st" | wc -l) tip=$(field TIP "$st" | cut -c1-12) last=$lt (red): fix forward on the last tail, or eject: train.sh fail $(gate_log)"
         fi
         return 0
     fi
