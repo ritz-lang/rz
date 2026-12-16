@@ -192,6 +192,43 @@ BENTO_MASTER_WEIGHT = 2.0
 # well inside it, since every edge of the hold is sent at once.
 HELD_SETTLE_S = 1.5
 DESKTOP_COUNT = 10
+# The M9 chords: split below, select and move a tile, resize its borders,
+# and the second layout chord.
+ALT_SHIFT_ENTER = "alt-shift-ret"
+ALT_BRACKET_LEFT = "alt-bracket_left"
+ALT_BRACKET_RIGHT = "alt-bracket_right"
+ALT_SHIFT_BRACKET_RIGHT = "alt-shift-bracket_right"
+ALT_BACKSLASH = "alt-backslash"
+ALT_V = "alt-v"
+RESIZE_UP = "up"
+RESIZE_RIGHT = "right"
+RESIZE_DONE = "ret"
+LAYOUT_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "layout.ritz"
+OSD_SRC = ROOT / "projects" / "prism" / "src" / "session" / "layout_osd.ritz"
+# Each preset's name, as wm/layout.ritz Preset.name gives it.
+PRESET_NAMES = tuple(re.findall(r'=> "([a-z]+)"', LAYOUT_SRC.read_text()))
+# How long the layout overlay may take to show after its chord.
+OSD_CATCH_S = 5.0
+# What the M9 gate prints, each a line test_prism_boot.sh requires.
+M9_SPLIT_BELOW = "CHORD Alt+Shift+Enter split the pane, the new one below it"
+M9_SPLIT_BESIDE = "CHORD Alt+Enter split the lower pane, the new one beside it"
+M9_SELECT_PREV = "CHORD Alt+[ selected the pane before, no tile moved"
+M9_SELECT_NEXT = "CHORD Alt+] selected the pane after, no tile moved"
+M9_SELECT_WRAP = "CHORD Alt+] wrapped to the first pane, no tile moved"
+M9_MOVE_LATER = "CHORD Alt+Shift+] moved the selected pane one place later"
+M9_RESIZE_TOP = "CHORD Alt+V selected the lower-left pane's top border"
+M9_RESIZE_UP = "CHORD Up moved the border one step up"
+M9_RESIZE_SIDE = "CHORD Alt+V again selected its right border"
+M9_RESIZE_RIGHT = "CHORD Right moved the border one step right"
+M9_RESIZE_DONE = "CHORD Enter left resize mode, the sizes kept"
+M9_CYCLE_SPACE = "CHORD Alt+Space showed columns, the overlay named it"
+M9_CYCLE_BACKSLASH = "CHORD Alt+Backslash showed rows, the overlay named it"
+M9_CLOSED = "CHORD exit closed desktop 10's three panes"
+M9_MARKERS = (
+    M9_SPLIT_BELOW, M9_SPLIT_BESIDE, M9_SELECT_PREV, M9_SELECT_NEXT, M9_SELECT_WRAP,
+    M9_MOVE_LATER, M9_RESIZE_TOP, M9_RESIZE_UP, M9_RESIZE_SIDE, M9_RESIZE_RIGHT,
+    M9_RESIZE_DONE, M9_CYCLE_SPACE, M9_CYCLE_BACKSLASH, M9_CLOSED,
+)
 ECHO_TEN = "e c h o spc t e n ret"
 # Alt+` shows the launcher over the tiles; `term` then Enter launches the
 # Terminal app in a new tiled pane, and Escape puts the launcher away.
@@ -885,6 +922,47 @@ def load_tile(
 
 
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
+
+
+def load_osd(src: Path = OSD_SRC) -> tuple[int, tuple[int, int, int], tuple[int, int, int]]:
+    """The layout overlay's inset (border plus padding) and its border and
+    panel colours, from session/layout_osd.ritz."""
+    text = src.read_text()
+    border = int(re.search(r"const BORDER: i64 = (\d+)", text).group(1))
+    pad = int(re.search(r"const PAD: i64 = (\d+)", text).group(1))
+    return border + pad, colour_const("OSD_BORDER", text), colour_const("OSD_PANEL", text)
+
+
+OSD_INSET, OSD_BORDER, OSD_PANEL = load_osd()
+# The pixels one arrow moves a border in resize mode: the theme's medium
+# space (session/tiling.ritz step_px).
+RESIZE_STEP = int(float(re.search(
+    r"space: SpaceScale \{[^}]*\bm: ([\d.]+)", THEME_SRC.read_text()).group(1)))
+# The word each pane of the M9 tree echoes, in tile order [top, lower
+# left, lower right], before and after the top pane moves one place later.
+M9_WORDS = ("one", "two", "ten")
+M9_MOVED_WORDS = ("two", "one", "ten")
+# The selection steps: phase -> (the tile its chord focused, its marker,
+# the next chord, the next phase).
+M9_SELECTS = {
+    "m9-prev": (1, M9_SELECT_PREV, ALT_BRACKET_RIGHT, "m9-next"),
+    "m9-next": (2, M9_SELECT_NEXT, ALT_BRACKET_RIGHT, "m9-wrap"),
+    "m9-wrap": (0, M9_SELECT_WRAP, ALT_SHIFT_BRACKET_RIGHT, "m9-move"),
+}
+# The resize steps, the lower-left tile focused throughout: phase -> (how
+# far the rows' and the columns' borders have moved, the gaps the selected
+# border lights, its marker, the next key, the next phase).
+M9_ROW_BORDER = frozenset({("above", 1), ("above", 2)})
+M9_COLUMN_BORDER = frozenset({("left", 2)})
+M9_RESIZES = {
+    "m9-resize-top": (0, 0, M9_ROW_BORDER, M9_RESIZE_TOP, RESIZE_UP, "m9-resize-up"),
+    "m9-resize-up": (-RESIZE_STEP, 0, M9_ROW_BORDER, M9_RESIZE_UP, ALT_V, "m9-resize-side"),
+    "m9-resize-side": (-RESIZE_STEP, 0, M9_COLUMN_BORDER, M9_RESIZE_SIDE, RESIZE_RIGHT,
+                       "m9-resize-right"),
+    "m9-resize-right": (-RESIZE_STEP, RESIZE_STEP, M9_COLUMN_BORDER, M9_RESIZE_RIGHT, RESIZE_DONE,
+                        "m9-resize-done"),
+    "m9-resize-done": (-RESIZE_STEP, RESIZE_STEP, frozenset(), M9_RESIZE_DONE, ALT_SPACE, "m9-columns"),
+}
 # The cursor block's colour (ritzlib/term_palette.ritz TERM_CURSOR, which
 # session/desk.ritz paints the cursor cell with).
 CURSOR = colour_const("TERM_CURSOR", PALETTE_SRC.read_text())
@@ -1097,6 +1175,122 @@ def split_right_rects(width: int, height: int) -> list[tuple[int, int, int, int]
     [A | [B | C]], as wm/splits.ritz edits it."""
     left, right = tiled_rects("columns", 2, width, height)
     return [left] + split_rects("columns", 2, right)
+
+
+def nudged(
+    weights: tuple[float, float], lengths: tuple[int, int], by: int,
+) -> tuple[float, float]:
+    """Two neighbours' weights after their border moves `by` pixels, as
+    wm/resize.ritz nudge hands length from one child to the other: the
+    first grows to its length plus `by`, the pair keeps its total weight."""
+    shares = weights[0] + weights[1]
+    grown = shares * (lengths[0] + by) / (lengths[0] + lengths[1])
+    return grown, shares - grown
+
+
+def shaped_rects(
+    width: int, height: int, row_by: int = 0, column_by: int = 0,
+) -> list[tuple[int, int, int, int]]:
+    """The M9 gate's `tiled` tree, one pane over two columns, [T / [L | R]],
+    after the border between the rows moved `row_by` pixels and then the
+    border between the columns `column_by` (down and right are positive)."""
+    area = tiled_rects("columns", 1, width, height)[0]
+    top, bottom = split_rects("rows", 2, area)
+    rows = nudged((1.0, 1.0), (top[3], bottom[3]), row_by) if row_by else (1.0, 1.0)
+    top, bottom = weighted_rects("rows", list(rows), area)
+    left, right = split_rects("columns", 2, bottom)
+    columns = nudged((1.0, 1.0), (left[2], right[2]), column_by) if column_by else (1.0, 1.0)
+    left, right = weighted_rects("columns", list(columns), bottom)
+    return [top, left, right]
+
+
+def tree_problem(
+    width: int, height: int, rgb: bytes,
+    rects: list[tuple[int, int, int, int]], focused: int,
+    lit: set[tuple[str, int]] = frozenset(),
+) -> str | None:
+    """Why the frame is not exactly these tiles of a nested tree, or None.
+    Each tile's top rim is drawn, the focused one in the accent, within a
+    pixel of where it is predicted (the session's weights are f32); the
+    wallpaper shows in the gap above and to the left of each tile that has
+    a neighbour there, except a gap in `lit`, ("above" | "left", index),
+    which must show the resize mode's accent instead."""
+    ax, ay = tiled_rects("columns", 1, width, height)[0][:2]
+    for i, (x, y, w, h) in enumerate(rects):
+        want = ACCENT if i == focused else TILE_BORDER
+        rims = [pixel(rgb, width, x + w // 2, y + d) for d in (-1, 0, 1)]
+        if want not in rims:
+            return f"tile {i} at {x},{y} {w}x{h} has rims {rims}, not {want}"
+        gaps = []
+        if y > ay:
+            gaps.append(("above", (x + w // 2, y - GAP // 2)))
+        if x > ax:
+            gaps.append(("left", (x - GAP // 2, y + h // 2)))
+        for side, at in gaps:
+            got = pixel(rgb, width, *at)
+            if (side, i) in lit:
+                if got != ACCENT:
+                    return f"the gap {side} tile {i} at {at} is {got}, not the selected border's accent"
+            elif got in (TILE_BG, TILE_BORDER, ACCENT):
+                return f"no gap {side} tile {i} at {at}"
+    return None
+
+
+def panes_show(
+    width: int, height: int, rgb: bytes,
+    faces: dict[str, tuple[int, int, dict[int, str]]], large_at: int,
+    rects: list[tuple[int, int, int, int]], words: tuple[str, ...],
+) -> bool:
+    """Whether each tile shows its word as a line of its own."""
+    return all(
+        has_line(decode_pane_rect(width, height, rgb, pane_face(faces, large_at, r), r), word)
+        for r, word in zip(rects, words))
+
+
+def osd_rect(
+    name: str, face: tuple[int, int, dict[int, str]], width: int, height: int,
+) -> tuple[int, int, int, int]:
+    """Where session/layout_osd.ritz puts the panel naming a layout: centred,
+    the name's cells plus the border and padding on every side."""
+    cell_w, cell_h, _ = face
+    w = len(name) * cell_w + 2 * OSD_INSET
+    h = cell_h + 2 * OSD_INSET
+    return (width - w) // 2, (height - h) // 2, w, h
+
+
+def osd_name(
+    width: int, height: int, rgb: bytes, face: tuple[int, int, dict[int, str]],
+) -> str | None:
+    """The layout the overlay names on this frame, or None while it is down."""
+    for name in PRESET_NAMES:
+        x, y, w, h = osd_rect(name, face, width, height)
+        if pixel(rgb, width, x, y) != OSD_BORDER or pixel(rgb, width, x + w - 1, y + h - 1) != OSD_BORDER \
+                or pixel(rgb, width, x + 1, y + 1) != OSD_PANEL:
+            continue
+        text = decode(width, height, rgb, face, origin=(x + OSD_INSET, y + OSD_INSET),
+                      cols=len(name), rows=1)
+        if text and text[0] == name:
+            return name
+    return None
+
+
+def catch_osd(
+    qmp: fbcon_screen.Qmp, path: Path, face: tuple[int, int, dict[int, str]],
+    serial_log: Path | None, timeout_s: float,
+) -> str | None:
+    """The first layout name the overlay shows within `timeout_s`, read off
+    screendumps taken back to back: the overlay is up for OSD_MS only,
+    shorter than one turn of the watch loop."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        frame = screendump(qmp, path)
+        if frame is None and guest_screendump(qmp, serial_log, path):
+            frame = fbcon_screen.read_ppm(path.read_bytes())
+        if frame is not None:
+            name = osd_name(*frame, face)
+            if name is not None:
+                return name
+    return None
 
 
 def tiles_problem(
@@ -4083,6 +4277,144 @@ def watch(args: argparse.Namespace) -> int:
                 if shown_desktop(width, height, rgb) == 10 and desktop_is_empty(width, height, rgb):
                     save(shots, "chord-ten-exit", shot, text)
                     print("CHORD exit closed desktop 10's last pane, the desktop is empty")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = "m9-one"
+                time.sleep(0.1)
+                continue
+            # The M9 gate, on the empty desktop 10: three panes split
+            # into one over two, [A / [B | C]], each echoing its own word so
+            # a selection (the accent rim moves, every word stays put) reads
+            # apart from a move (the words trade tiles). Each step's frame
+            # also differs from the one a chord firing twice would make.
+            if phase == "m9-one":
+                rects = tiled_rects("columns", 1, width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 0) is None \
+                        and terminal_ready(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_ONE))
+                    phase = "m9-one-echo"
+                time.sleep(0.1)
+                continue
+            if phase == "m9-one-echo":
+                if has_line(lines, "one") and terminal_ready(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SHIFT_ENTER))
+                    phase = "m9-below"
+                time.sleep(0.1)
+                continue
+            if phase in ("m9-below", "m9-below-echo"):
+                rects = tiled_rects("rows", 2, width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[1]), rects[1])
+                if tiles_problem(width, height, rgb, "rows", rects, 1) is None and terminal_ready(new):
+                    if phase == "m9-below":
+                        save(shots, "m9-below", shot, text)
+                        print(f"{M9_SPLIT_BELOW} {describe_rects(rects)}")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_TWO))
+                        phase = "m9-below-echo"
+                    elif has_line(new, "two"):
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                        phase = "m9-beside"
+                time.sleep(0.1)
+                continue
+            if phase in ("m9-beside", "m9-beside-echo"):
+                rects = shaped_rects(width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[2]), rects[2])
+                if tree_problem(width, height, rgb, rects, 2) is None and terminal_ready(new):
+                    if phase == "m9-beside":
+                        save(shots, "m9-beside", shot, text)
+                        print(f"{M9_SPLIT_BESIDE} {describe_rects(rects)}")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_TEN))
+                        phase = "m9-beside-echo"
+                    elif panes_show(width, height, rgb, faces, large_at, rects, M9_WORDS):
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_BRACKET_LEFT))
+                        phase = "m9-prev"
+                time.sleep(0.1)
+                continue
+            # Alt+[ from C selects B (twice would reach A), Alt+] goes back
+            # to C, and Alt+] again wraps to A; no word leaves its tile.
+            if phase in M9_SELECTS:
+                focused, marker, keys, after = M9_SELECTS[phase]
+                rects = shaped_rects(width, height)
+                if tree_problem(width, height, rgb, rects, focused) is None \
+                        and panes_show(width, height, rgb, faces, large_at, rects, M9_WORDS):
+                    save(shots, phase, shot, text)
+                    print(marker)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys))
+                    phase = after
+                time.sleep(0.1)
+                continue
+            # Alt+Shift+] trades A with B, the next leaf, and the focus goes
+            # with A to the lower left: [B / [A | C]]. Twice would trade it
+            # on with C.
+            if phase == "m9-move":
+                rects = shaped_rects(width, height)
+                if tree_problem(width, height, rgb, rects, 1) is None \
+                        and panes_show(width, height, rgb, faces, large_at, rects, M9_MOVED_WORDS):
+                    save(shots, "m9-move", shot, text)
+                    print(M9_MOVE_LATER)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_V))
+                    phase = "m9-resize-top"
+                time.sleep(0.1)
+                continue
+            # Alt+V on the lower-left tile selects its top border (it has
+            # no bottom one) and lights it; Up moves it one step, so the
+            # lower row grows by RESIZE_STEP; Alt+V again moves on to the
+            # right border, and Right widens the lower-left tile by a step.
+            # A key firing twice moves a border two steps, a frame apart
+            # from this one by more than the rims' one-pixel slack.
+            if phase in M9_RESIZES:
+                row_by, column_by, lit, marker, keys, after = M9_RESIZES[phase]
+                rects = shaped_rects(width, height, row_by, column_by)
+                if tree_problem(width, height, rgb, rects, 1, lit) is None:
+                    save(shots, phase, shot, text)
+                    print(f"{marker} {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(keys))
+                    phase = after
+                    if after == "m9-columns":
+                        shown = catch_osd(qmp, shots / "osd.ppm", face, serial_log, OSD_CATCH_S)
+                        if shown != "columns":
+                            why = f"after Alt+Space the layout overlay named {shown}, not columns"
+                            break
+                time.sleep(0.1)
+                continue
+            # Alt+Backslash waits for the columns overlay to go down, so the
+            # next name caught is the one it raises, not the one still up.
+            if phase == "m9-columns":
+                rects = tiled_rects("columns", 3, width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 0) is None \
+                        and osd_name(width, height, rgb, face) is None:
+                    save(shots, "m9-columns", shot, text)
+                    print(f"{M9_CYCLE_SPACE} {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_BACKSLASH))
+                    shown = catch_osd(qmp, shots / "osd.ppm", face, serial_log, OSD_CATCH_S)
+                    if shown != "rows":
+                        why = f"after Alt+Backslash the layout overlay named {shown}, not rows"
+                        break
+                    phase = "m9-rows"
+                time.sleep(0.1)
+                continue
+            if phase == "m9-rows":
+                rects = tiled_rects("rows", 3, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 0) is None:
+                    save(shots, "m9-rows", shot, text)
+                    print(f"{M9_CYCLE_BACKSLASH} {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "m9-exit-2"
+                time.sleep(0.1)
+                continue
+            # Each exit closes the focused first row; its focus passes to
+            # the row that takes its place.
+            if phase in ("m9-exit-2", "m9-exit-1"):
+                rects = tiled_rects("rows", int(phase[-1]), width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 0) is None \
+                        and terminal_ready(decode_pane_rect(
+                            width, height, rgb, pane_face(faces, large_at, rects[0]), rects[0])):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "m9-exit-1" if phase == "m9-exit-2" else "m9-exit-0"
+                time.sleep(0.1)
+                continue
+            if phase == "m9-exit-0":
+                if shown_desktop(width, height, rgb) == 10 and desktop_is_empty(width, height, rgb):
+                    save(shots, "m9-closed", shot, text)
+                    print(M9_CLOSED)
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(1)))
                     phase = "chord-exit-three"
                 time.sleep(0.1)
