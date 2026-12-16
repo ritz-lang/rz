@@ -6,19 +6,24 @@
 # orphans in key order and drops their records, at most a budget of them;
 # the group that drops an object's last record also removes the object's
 # other items and its Orphan item. An object a caller holds open is passed
-# over until it is released. Everything the reaper needs is in the tree, so
-# after a crash it carries on from the orphans the mounted state holds.
+# over until it is released. A truncate's records past the new end go the
+# same way, behind an Intent item keyed (0, Intent, ino), and from the same
+# budget, before any orphan's. Everything the reaper needs is in the tree, so
+# after a crash it carries on from the Intent and Orphan items the mounted
+# state holds.
 
 import ritzlib.gvec { Vec }
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.record {
-    LINK_KEY_SIZE, EXTENT_KEY_KIND_OFF, link_key, orphan_key, orphan_key_decode
+    LINK_KEY_SIZE, EXTENT_KEY_KIND_OFF, link_key, orphan_key, orphan_key_decode, intent_key,
+    intent_key_decode
 }
 import goliath.tree { NodeStore, Item }
 import goliath.txg { Groups, Space, RootSink }
 import goliath.file_records { FileError, Plan, Remaining, plan_drop_some, plan_apply }
+import goliath.file_data { DropStep, truncate_drop_some }
 
 # Records the reaper drops in one group.
 pub const REAP_RECORDS: i64 = 256
@@ -52,14 +57,48 @@ pub fn next_orphan<D: NodeStore + RootSink, A: Space>(
                 None => Ok(None)
         Err(e) => Err(FileError.Txg(e))
 
-# Drop, in the open group, at most `budget` records of the orphans `held`
-# does not hold, in key order, and every orphan whose last record goes.
+# The first inode at `from` or past it with a pending truncate.
+pub fn next_intent<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    from: u64,
+) -> Result<Option<u64>, FileError>
+    let key: [17]u8 = intent_key(from)
+    match g.seek(@key)
+        Ok(found) =>
+            match found
+                Some(item) => Ok(intent_key_decode(item.key[0..item.key.len()]))
+                None => Ok(None)
+        Err(e) => Err(FileError.Txg(e))
+
+# Drop the records of pending truncates, in inode order, until `done`
+# reaches `budget` or none is left.
+fn reap_truncates<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    budget: i64,
+    done: @&Reaped,
+) -> Result<(), FileError>
+    var from: u64 = 0
+    while done.records < budget
+        let ino: u64 = match next_intent(g, from)?
+            Some(i) => i
+            None => break
+        let step: DropStep = truncate_drop_some(g, ino, budget - done.records)?
+        done.records += step.records
+        from = match checked_add(ino, 1)
+            Some(next) => next
+            None => break
+    Ok(())
+
+# Drop, in the open group, at most `budget` records: first those past the
+# end of pending truncates, then those of the orphans `held` does not hold,
+# each in key order, with every orphan whose last record goes.
 pub fn reap<D: NodeStore + RootSink, A: Space, H: Holds>(
     g: @&Groups<D, A>,
     held: @H,
     budget: i64,
 ) -> Result<Reaped, FileError>
     var done: Reaped = Reaped { records: 0, finished: 0 }
+    reap_truncates(g, budget, @&done)?
     var from: u64 = 0
     while done.records < budget
         let object: u64 = match next_orphan(g, from)?
@@ -67,7 +106,7 @@ pub fn reap<D: NodeStore + RootSink, A: Space, H: Holds>(
             None => break
         if not held.holds(object)
             var plan: Plan = Plan.new()
-            let left: Remaining = plan_drop_some(@&plan, g, object, budget - done.records)?
+            let left: Remaining = plan_drop_some(@&plan, g, object, 0, budget - done.records)?
             plan_apply(@plan, g, object)?
             done.records += plan.changes.len()
             match left

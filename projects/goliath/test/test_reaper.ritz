@@ -2,23 +2,29 @@
 # a bounded number per group, its space comes back FREE_DELAY groups after
 # the last, a file held open is passed over until its last close, a mount
 # carries on with the orphans it finds, and `pool_check` tells an orphan
-# from a leak.
+# from a leak. A cut of a file's records leaves the records past its new end
+# to the reaper the same way, behind an Intent item.
 
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import goliath.pool_check { Finding }
 import goliath.pool_mount { PoolDevices, PoolSpace }
-import goliath.record { orphan_key }
+import goliath.record { orphan_key, intent_key }
 import goliath.txg { Groups, FREE_DELAY }
-import goliath.file_data { file_create, file_write, file_unlink, file_stat }
+import goliath.inode { Inode }
+import goliath.file_data {
+    file_create, file_write, file_truncate, file_unlink, file_stat, file_read, truncate_drop_some
+}
+import goliath.intent { truncate_pending, truncate_busy, truncate_defer, truncate_clear }
 import goliath.file_records { FileError, extent_of }
-import goliath.reaper { Reaped, NothingHeld, REAP_RECORDS, reap, next_orphan }
+import goliath.reaper { Reaped, NothingHeld, REAP_RECORDS, reap, next_orphan, next_intent }
 import goliath.volume { Volume, VolumeError, FileHandle }
 import test.support.file_volume { owner, at, bytes_of, same }
 import test.support.sim_labels { SimLabels }
 import test.support.sim_pool {
-    SMALL_RECORDS, formatted_set, opened, findings, checks_clean, small_records
+    SMALL_RECORDS, formatted_set, opened, findings, checks_clean, small_records, contents
 }
 
 type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
@@ -417,4 +423,231 @@ fn test_reaper_a_closed_handle_is_refused_not_open() -> i32
                 VolumeError.NotOpen => pass
                 _ =>
                     assert false, "NotOpen"
+    0
+
+# --- Truncate: the records past the new end go behind an Intent item --------
+
+[[test_helper]]
+fn cut(g: @&Pool, ino: u64, size: u64)
+    match file_truncate(g, ino, size, at(4), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "truncate"
+
+[[test_helper]]
+fn node_of(g: @&Pool, ino: u64) -> Inode
+    match file_stat(g, ino)
+        Ok(node) => node
+        Err(_) =>
+            assert false, "stat"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn pending(g: @&Pool, ino: u64) -> Option<u64>
+    match truncate_pending(g, ino)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the Intent item reads"
+            None
+
+[[test_helper]]
+fn refused_busy(r: Result<(), FileError>, ino: u64)
+    match r
+        Ok(_) =>
+            assert false, "refused until the drop finishes"
+        Err(why) =>
+            match why
+                FileError.Busy(n) =>
+                    assert n == ino, "names the inode"
+                _ =>
+                    assert false, "Busy"
+
+[[test]]
+fn test_reaper_truncate_of_ten_budgets_drops_in_bounded_steps_and_holds_writes_past_the_end() -> i32
+    var g: Pool = opened(formatted_set(1))
+    commit(@&g)
+    for _ in 0..FREE_DELAY
+        commit(@&g)
+    let empty: i64 = g.space().free_blocks()
+    file_of(@&g, INO, 10 * REAP_RECORDS)
+    commit(@&g)
+    cut(@&g, INO, 1)
+    assert node_of(@&g, INO).size == 1, "the size is visible at once"
+    assert pending(@&g, INO).unwrap_or(0) == 1, "the drop starts past the straddling record"
+    var out: Vec<u8> = bytes_of(16, 0)
+    match file_read(@&g, INO, 1, out[0..16])
+        Ok(n) =>
+            assert n == 0, "nothing past the end"
+        Err(_) =>
+            assert false, "read past the end"
+    let more: Vec<u8> = bytes_of(10, 3)
+    let past: u64 = SMALL_RECORDS as u64
+    refused_busy(file_write(@&g, INO, past, more[0..10], at(5), small_records()), INO)
+    refused_busy(file_truncate(@&g, INO, (SMALL_RECORDS + 1) as u64, at(5), small_records()), INO)
+    match file_write(@&g, INO, 100, more[0..10], at(5), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a write inside the kept record does not wait"
+    commit(@&g)
+    var groups: i64 = 0
+    while pending(@&g, INO).is_some()
+        let r: Reaped = reaped(@&g, REAP_RECORDS)
+        assert r.records <= REAP_RECORDS, "a group drops at most the budget"
+        assert r.finished == 0, "a truncate finishes no orphan"
+        commit(@&g)
+        groups += 1
+    assert groups == 10, "ten groups of the budget"
+    assert not has_record(@&g, INO, 1), "every record past the end is gone"
+    assert has_record(@&g, INO, 0), "the straddling record stays"
+    let node: Inode = node_of(@&g, INO)
+    assert node.bytes_used == SMALL_RECORDS as u64, "one record's block is left in use"
+    match file_write(@&g, INO, (2 * SMALL_RECORDS) as u64, more[0..10], at(6), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a write past the end once the drop is done"
+    let got: Vec<u8> = contents(@&g, INO)
+    assert got.len() == 2 * SMALL_RECORDS + 10, "the size grew"
+    for i in 110..2 * SMALL_RECORDS
+        assert got.get(i) == 0, "no old byte comes back past the cut"
+    commit(@&g)
+    for _ in 0..FREE_DELAY
+        commit(@&g)
+    assert g.space().free_blocks() == empty - 2, "only the two records written are in use"
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_reaper_a_further_cut_lowers_the_pending_drop_and_a_mount_resumes_it() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 8)
+    commit(@&g)
+    cut(@&g, INO, (5 * SMALL_RECORDS) as u64)
+    assert pending(@&g, INO).unwrap_or(0) == 5, "a cut on a boundary drops from it"
+    cut(@&g, INO, (2 * SMALL_RECORDS + 7) as u64)
+    assert pending(@&g, INO).unwrap_or(0) == 3, "a lower cut lowers the drop"
+    reaped(@&g, 2)
+    commit(@&g)
+    var again: Pool = opened(g.close().close())
+    match next_intent(@&again, 0)
+        Ok(found) =>
+            assert found.unwrap_or(0) == INO, "the mount finds the Intent item by key"
+        Err(_) =>
+            assert false, "the Intent items read"
+    assert not has_record(@&again, INO, 4), "what was dropped stays dropped"
+    let r: Reaped = reaped(@&again, 10)
+    assert r.records == 3, "the rest"
+    assert pending(@&again, INO).is_none(), "the Intent item goes with the last record"
+    assert has_record(@&again, INO, 2), "the straddling record stays"
+    commit(@&again)
+    checks_clean(again.device().all())
+    0
+
+[[test]]
+fn test_reaper_truncate_that_drops_no_record_leaves_no_intent() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 2)
+    cut(@&g, INO, (5 * SMALL_RECORDS) as u64)
+    assert pending(@&g, INO).is_none(), "growing drops nothing"
+    cut(@&g, INO, (2 * SMALL_RECORDS) as u64)
+    assert pending(@&g, INO).is_none(), "no record past the new end"
+    match truncate_drop_some(@&g, INO, 4)
+        Ok(step) =>
+            assert step.records == 0, "nothing pending, nothing dropped"
+        Err(_) =>
+            assert false, "a step with nothing pending"
+    0
+
+[[test]]
+fn test_reaper_unlinked_file_takes_its_pending_truncate_with_it() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 6)
+    cut(@&g, INO, 1)
+    unlinked(@&g, INO)
+    while orphan_at(@&g, 0).is_some()
+        reaped(@&g, 2)
+    assert gone(@&g, INO), "the inode is gone"
+    assert pending(@&g, INO).is_none(), "and its Intent item"
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_reaper_drop_step_of_a_missing_inode_removes_its_intent() -> i32
+    var g: Pool = opened(formatted_set(1))
+    var value: [16]u8 = [0; 16]
+    value[0] = 1
+    let key: [17]u8 = intent_key(99)
+    match g.insert(@key, @value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert"
+    let r: Reaped = reaped(@&g, 4)
+    assert r.records == 0, "no record to drop"
+    assert pending(@&g, 99).is_none(), "the Intent item goes"
+    0
+
+[[test]]
+fn test_reaper_volume_write_waits_for_a_drop_and_open_finishes_one() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, REAP_RECORDS + 3)
+    commit(@&g)
+    cut(@&g, INO, 1)
+    commit(@&g)
+    var v: Vol = match Volume.open(g, T1)
+        Ok(opened_v) => opened_v
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    assert pending(v.groups(), INO).is_none(), "the open finishes the drop before any write"
+    let big: Vec<u8> = bytes_of(300000, 4)
+    match v.write("/f", big[0..big.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    vol_commit(@&v)
+    let small: Vec<u8> = bytes_of(10, 5)
+    match v.write("/f", small[0..small.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the cut to ten bytes"
+    match v.write("/f", big[0..big.len()], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the write past the cut waits, then lands"
+    match v.read("/f")
+        Ok(got) => same(@got, @big)
+        Err(_) =>
+            assert false, "read"
+    vol_commit(@&v)
+    checks_clean(v.groups().device().all())
+    0
+
+[[test]]
+fn test_reaper_intent_helpers_defer_refuse_and_clear_a_drop() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 4)
+    match truncate_defer(@&g, INO, 4)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "defer past the last record"
+    assert pending(@&g, INO).is_none(), "no record from 4 on: no Intent item"
+    match truncate_defer(@&g, INO, 2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "defer from record 2"
+    assert pending(@&g, INO).unwrap_or(0) == 2, "the drop starts at 2"
+    match truncate_busy(@&g, INO, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "record 1 is kept"
+    refused_busy(truncate_busy(@&g, INO, 2), INO)
+    match truncate_clear(@&g, INO)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "clear"
+    assert pending(@&g, INO).is_none(), "the Intent item is gone"
+    match truncate_busy(@&g, INO, 3)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "nothing pending refuses nothing"
     0

@@ -18,11 +18,13 @@ import goliath.record {
 import goliath.txg { Groups }
 import goliath.inode { Inode, INLINE_MAX }
 import goliath.file_records {
-    FileError, Plan, FILE_SIZE_MAX, extent_of, record_read, plan_rewrite, plan_abandon, plan_apply,
-    plan_drop_from
+    FileError, Plan, FILE_SIZE_MAX, extent_of, extent_at_or_after, record_read, plan_rewrite,
+    plan_abandon, plan_apply, plan_drop_from
 }
 import goliath.file_data { file_read, file_write, file_truncate }
 import goliath.damage { DamageWhy }
+import goliath.intent { truncate_pending }
+import goliath.reaper { NothingHeld, REAP_RECORDS, reap }
 import test.support.tree_disk { TreeDisk, TableSpace }
 import test.support.file_volume {
     volume, at, bytes_of, created, committed, stat_of, size_of, same, remounted
@@ -305,8 +307,11 @@ fn test_file_records_truncate_across_a_record_boundary() -> i32
     committed(@&g)
     truncated(@&g, (R + 100) as u64, 3)
     assert stored(@&g, 1), "the record the new end falls in stays"
-    assert not stored(@&g, 2), "a record wholly past the end goes"
     assert edge_of(@&g, 1).want.logical_len == 100, "the kept record is cut at the end"
+    assert stored(@&g, 2), "a record wholly past the end waits for the reaper"
+    assert stat_of(@&g, INO).bytes_used == (3 * BLOCK_SIZE) as u64, "and counts until it goes"
+    drop_finished(@&g)
+    assert not stored(@&g, 2), "the reaper drops it"
     assert stat_of(@&g, INO).bytes_used == (2 * BLOCK_SIZE) as u64, "two blocks"
     truncated(@&g, (3 * R) as u64, 4)
     committed(@&g)
@@ -320,12 +325,51 @@ fn test_file_records_truncate_across_a_record_boundary() -> i32
     truncated(@&again, (2 * R) as u64, 5)
     assert stored(@&again, 1), "a cut on a boundary keeps the record before it"
     truncated(@&again, 100, 6)
+    drop_finished(@&again)
     assert not stored(@&again, 1), "a cut below record 1 drops it"
     assert stat_of(@&again, INO).record_size == R as u32, "the file keeps its records"
     truncated(@&again, 0, 7)
+    drop_finished(@&again)
     assert not stored(@&again, 0), "an empty file holds no record"
     assert stat_of(@&again, INO).bytes_used == 0, "and no block"
     0
+
+[[test_helper]]
+fn stored_from(g: @&Groups<TreeDisk, TableSpace>, ino: u64, index: u64) -> bool
+    match extent_at_or_after(g, ino, index)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the extents read"
+            false
+
+[[test]]
+fn test_file_records_extent_at_or_after_sees_only_this_files_records() -> i32
+    var g = volume()
+    created(@&g, INO)
+    created(@&g, INO + 1)
+    let data: Vec<u8> = bytes_of(3 * R, 5)
+    wrote(@&g, 0, @data, 2)
+    match file_write(@&g, INO + 1, 0, data[0..data.len()], at(3), four_k())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the next file"
+    assert stored_from(@&g, INO, 2), "the last record"
+    assert not stored_from(@&g, INO, 3), "nothing past it, though the next file has records"
+    assert not stored_from(@&g, INO - 1, 0), "a file with no records"
+    0
+
+# Reap until no truncate of INO has records left to drop.
+[[test_helper]]
+fn drop_finished(g: @&Groups<TreeDisk, TableSpace>)
+    match reap(g, @NothingHeld {}, REAP_RECORDS)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "reap"
+    match truncate_pending(g, INO)
+        Ok(p) =>
+            assert p.is_none(), "one reap finishes a small drop"
+        Err(_) =>
+            assert false, "the Intent item reads"
 
 # Store `want` as record 1's Extent item, at record 0's place.
 [[test_helper]]

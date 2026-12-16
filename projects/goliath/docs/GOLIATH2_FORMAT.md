@@ -489,8 +489,13 @@ one item keyed (0, 9, 0), present only in a keyed dataset:
 holds it mounts locked and is unlocked only by a key whose check matches
 (proposal 6.16, "Loading, unloading and a locked dataset"); until the
 dataset record exists in the root tree (F6), it stands in for that record's
-MAC. The other kinds take their numbers when the dataset tree first encodes
-them, and that change adds them to this table.
+MAC. `Intent` is kind 10, keyed (0, 10, ino); its
+value (`src/intent.ritz`) is 16 bytes: the intent's kind at 0 (u8; 1 is
+Truncate), seven reserved zero bytes, and at 8 the first record index
+still to drop (u64, little-endian). A value of another length, an unknown
+kind or a reserved byte set is refused. The other kinds take their numbers
+when the dataset tree first encodes them, and that change adds them to
+this table.
 
 **Damage records.** A file record no copy holds (every copy failed to
 read, hash or, for a gang, verify its header) is damage. The read that
@@ -530,9 +535,22 @@ other items and its Orphan item. An orphan an open handle holds is passed
 over until the last close. Open handles live in memory only, so after a
 crash or an unmount the mount finds every orphan by key and the reaper
 carries on. Replaying an unlink from the intent log leaves the orphan for
-the reaper. `pool_check` reports an inode with no link and no Orphan item
-(`Unreaped`: nothing reaches it to reap) and an Orphan item that names no
-unlinked inode (`Orphan`).
+the reaper.
+
+A truncate that cuts a file of records sets its size and rewrites the
+record that straddles the new end in its group, and leaves the records
+wholly past the end to the reaper behind an Intent item naming the first
+of them (a pending drop's lower start wins). The reaper drops them from
+the same `REAP_RECORDS` budget, before any orphan's, lowest index first,
+taking their bytes off the inode's bytes used; the group that drops the
+last removes the Intent item. Until then a write or a truncate that would
+reach a record still to drop is refused `FileError.Busy`, which a Volume
+waits out by committing, and a Volume opens only once no Intent item is
+left. Reads stop at the size, so a dropped record never shows. Replaying a
+truncate from the intent log writes the same Intent item. `pool_check`
+reports an inode with no link and no Orphan item (`Unreaped`: nothing
+reaches it to reap) and an Orphan item that names no unlinked inode
+(`Orphan`).
 
 A Dirent item is keyed (directory, 4, name hash) and a Parent item
 (child, 2, offset), the offset being the name hash plus the parent
@@ -967,9 +985,10 @@ what it has been shown not to do.
   read back from the device byte for byte.
 - **Crash enumeration.** `test/test_crash_enum.ritz` runs a scripted
   workload (create two inline files, grow one past the inline limit into
-  4 KiB records, cut it inside a record and grow the other, unlink one,
+  4 KiB records, cut it to one byte so the reaper drops four records over
+  two groups, grow it back to zeros and grow the other, unlink one,
   rewrite every record and unlink again, then directories, renames across
-  and over, unlink and rmdir: nine groups), every operation through the
+  and over, unlink and rmdir: eleven groups), every operation through the
   intent log, with eight syncs of the log between the commits, one of
   them a batch of several blocks. It runs on a pool of one simulated
   device and on a Mirror(2), and cuts it after each write the faulting
@@ -979,7 +998,8 @@ what it has been shown not to do.
   its turn as the faulting one. Every crash state mounts (`pool_open`),
   replays its log, passes `pool_check`, and holds exactly the files of the
   last sync or commit acknowledged or of the one after it, compared byte
-  for byte with the model at each.
+  for byte with the model at each; the mount then finishes every orphan and
+  every truncate's drop, and the pool checks clean again.
 - **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
   power: what a sync covered is replayed and what it did not is lost
   whole, a sync with no committed head commits, a second mount replays
