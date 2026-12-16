@@ -44,6 +44,11 @@ pub enum ArrayIteration
     Every           # false at the first falsy answer, else true
     Any             # `some`: true at the first truthy answer, else false
 
+# What find and findIndex answer with.
+pub enum Found
+    Element         # find: the element, or undefined
+    Index           # findIndex: its index, or -1
+
 # The direction reduce walks the elements in.
 pub enum Fold
     FromLeft
@@ -94,6 +99,11 @@ fn has_at<M: Machine>(m: @&M, o: Value, k: i64) -> Result<bool, Abrupt>
 fn put_at<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
     let key: PropertyKey = index_key(m, k)?
     m.put(o, key, value)
+
+# CreateDataPropertyOrThrow of index `k`: how a result array is filled.
+fn create_at<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.create_data_property(o, key, value)
 
 fn delete_at<M: Machine>(m: @&M, o: Value, k: i64) -> Result<(), Abrupt>
     let key: PropertyKey = index_key(m, k)?
@@ -247,10 +257,10 @@ pub fn array_iterate<M: Machine>(m: @&M, kind: ArrayIteration, this: Value,
         let truthy: bool = m.realm().to_boolean(answer)
         match kind
             ArrayIteration.ForEach => pass
-            ArrayIteration.Map => put_at(m, out, k, answer)?
+            ArrayIteration.Map => create_at(m, out, k, answer)?
             ArrayIteration.Filter =>
                 if truthy
-                    put_at(m, out, kept, element)?
+                    create_at(m, out, kept, element)?
                     kept += 1
             ArrayIteration.Every =>
                 if not truthy
@@ -294,6 +304,26 @@ pub fn array_reduce<M: Machine>(m: @&M, fold: Fold, this: Value,
             accumulator = m.call(callback, Value.from_undefined(), @call_args)?
         k += step
     Ok(accumulator)
+
+# find and findIndex (§23.1.3.9-10): the first index, holes included,
+# whose element the predicate answers truthy for.
+pub fn array_find<M: Machine>(m: @&M, found: Found, this: Value,
+                              args: [Value]) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    let predicate: Value = require_callable(m, arg(args, 0))?
+    let this_arg: Value = arg(args, 1)
+    for k in 0..length
+        let element: Value = get_at(m, o, k)?
+        let call_args: [3]Value = [element, index_value(k), o]
+        let answer: Value = m.call(predicate, this_arg, @call_args)?
+        if m.realm().to_boolean(answer)
+            return match found
+                Found.Element => Ok(element)
+                Found.Index => Ok(index_value(k))
+    match found
+        Found.Element => Ok(Value.from_undefined())
+        Found.Index => Ok(index_value(-1))
 
 # ============================================================================
 # Adding and removing
@@ -375,7 +405,7 @@ pub fn array_splice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Va
     for k in 0..removed
         if has_at(m, o, start + k)?
             let element: Value = get_at(m, o, start + k)?
-            put_at(m, out, k, element)?
+            create_at(m, out, k, element)?
     set_length(m, out, removed)?
     if items.len < removed
         for k in start..(length - removed)
@@ -404,16 +434,13 @@ pub fn array_slice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Val
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
     let start: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 0))?, length)
-    var end: i64 = length
-    let end_arg: Value = arg(args, 1)
-    if end_arg.tag != ValueTag.Undefined
-        end = clamp_relative(to_integer_or_infinity(m, end_arg)?, length)
+    let end: i64 = relative_end(m, arg(args, 1), length)?
     let count: i64 = if end > start then end - start else 0
     let out: Value = array_species_create(m, o, count)?
     for n in 0..count
         if has_at(m, o, start + n)?
             let element: Value = get_at(m, o, start + n)?
-            put_at(m, out, n, element)?
+            create_at(m, out, n, element)?
     set_length(m, out, count)?
     Ok(out)
 
@@ -432,14 +459,67 @@ pub fn array_concat<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Va
             for k in 0..length
                 if has_at(m, item, k)?
                     let element: Value = get_at(m, item, k)?
-                    put_at(m, out, n + k, element)?
+                    create_at(m, out, n + k, element)?
             n += length
         else
             if n >= MAX_SAFE_LENGTH
                 return Err(type_error(m, "Concatenating past the longest array-like length"))
-            put_at(m, out, n, item)?
+            create_at(m, out, n, item)?
             n += 1
     set_length(m, out, n)?
+    Ok(out)
+
+# The end of a range from an optional argument: `length` when undefined.
+fn relative_end<M: Machine>(m: @&M, value: Value, length: i64) -> Result<i64, Abrupt>
+    if value.tag == ValueTag.Undefined
+        return Ok(length)
+    Ok(clamp_relative(to_integer_or_infinity(m, value)?, length))
+
+# Array.prototype.fill(value, start, end) (§23.1.3.7): `value` stored at each
+# index of the range.
+pub fn array_fill<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    let start: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 1))?, length)
+    let end: i64 = relative_end(m, arg(args, 2), length)?
+    for k in start..end
+        put_at(m, o, k, arg(args, 0))?
+    Ok(o)
+
+# Array.prototype.copyWithin(target, start, end) (§23.1.3.4): the range
+# copied over the elements from `target`, holes copied as holes, walking
+# backwards when the ranges overlap that way.
+pub fn array_copy_within<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    var to: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 0))?, length)
+    var from: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 1))?, length)
+    let end: i64 = relative_end(m, arg(args, 2), length)?
+    var count: i64 = if end - from < length - to then end - from else length - to
+    var step: i64 = 1
+    if from < to and to < from + count
+        step = -1
+        from += count - 1
+        to += count - 1
+    while count > 0
+        move_element(m, o, from, to)?
+        from += step
+        to += step
+        count -= 1
+    Ok(o)
+
+# Array.of(...items) (§23.1.2.3): the items in a new `this` when it is a
+# constructor, given their count, else in a new array.
+pub fn array_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
+    var out: Value = Value.from_undefined()
+    if m.is_constructor(this)
+        let count: [1]Value = [index_value(args.len)]
+        out = m.construct(this, @count)?
+    else
+        out = array_create(m, args.len)?
+    for k in 0..args.len
+        create_at(m, out, k, args[k])?
+    set_length(m, out, args.len)?
     Ok(out)
 
 # Array.prototype.reverse() (§23.1.3.26): the elements swapped end for end
@@ -503,6 +583,35 @@ fn join_elements<M: Machine>(m: @&M, o: Value, length: i64,
         let element: Value = get_at(m, o, k)?
         if not is_nullish(element)
             let text: JSString = to_js_string(m, element)?
+            push_units(@&units, @text)?
+    Ok(units)
+
+# Array.prototype.toLocaleString() (§23.1.3.32): each element's own
+# toLocaleString, called and converted, joined by ",".
+pub fn array_to_locale_string<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
+    let o: Value = require_object(m, this)?
+    let length: i64 = length_of_array_like(m, o)?
+    if o.tag == ValueTag.Object and not m.join_begin(o.payload)
+        return empty_string(m)
+    let joined: Result<Vec<u16>, Abrupt> = locale_elements(m, o, length)
+    if o.tag == ValueTag.Object
+        m.join_end()
+    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.from_units(joined?))
+    realm_try(m, made)
+
+fn locale_elements<M: Machine>(m: @&M, o: Value, length: i64) -> Result<Vec<u16>, Abrupt>
+    let separator: JSString = JSString.from_utf8(",")
+    let key: PropertyKey = name_key(m, "toLocaleString")?
+    var units: Vec<u16> = vec_new<u16>()
+    for k in 0..length
+        if k > 0
+            push_units(@&units, @separator)?
+        let element: Value = get_at(m, o, k)?
+        if not is_nullish(element)
+            let method: Value = m.get(element, key)?
+            let callable: Value = require_callable(m, method)?
+            let answer: Value = m.call(callable, element, span_empty<Value>())?
+            let text: JSString = to_js_string(m, answer)?
             push_units(@&units, @text)?
     Ok(units)
 
