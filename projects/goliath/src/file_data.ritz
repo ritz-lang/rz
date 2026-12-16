@@ -20,6 +20,7 @@ import ritzlib.result { Result }
 import goliath.format { FormatError }
 import goliath.ref { Edge }
 import goliath.record { RecordSize, record_size_valid, orphan_key }
+import goliath.intent { truncate_pending, truncate_busy, truncate_defer, truncate_clear }
 import goliath.tree { NodeStore }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.inode {
@@ -27,8 +28,8 @@ import goliath.inode {
     inode_key_encode
 }
 import goliath.file_records {
-    FileError, Plan, FILE_SIZE_MAX, extent_of, record_read, plan_rewrite, plan_abandon, plan_apply,
-    plan_drop_from
+    FileError, Plan, Remaining, FILE_SIZE_MAX, extent_of, record_read, plan_rewrite, plan_abandon,
+    plan_apply, plan_drop_some
 }
 
 # When a change happened and the dataset change stamp it takes.
@@ -399,6 +400,7 @@ pub fn file_write<D: NodeStore + RootSink + RecordStore, A: Space>(
             data.set(start + i, bytes[i])
         return store_inline(g, ino, @loaded, data, at)
     let r: i64 = record_size_for(@loaded, records)?
+    truncate_busy(g, ino, (end - 1) / r)?
     var plan: Plan = Plan.new()
     match plan_write(@&plan, g, ino, @loaded, r, start, bytes)
         Ok(_) => pass
@@ -410,6 +412,9 @@ pub fn file_write<D: NodeStore + RootSink + RecordStore, A: Space>(
 # Set the file's size to `size`: cut the bytes past it, or add zeros up to
 # it. An inline file that would pass INLINE_MAX bytes takes records of
 # `records` bytes first; a file that has records keeps them at any size.
+# A cut rewrites the record that straddles the new end and leaves the
+# records past it to the reaper behind an Intent item (intent.ritz);
+# until they are gone, a write or a growth into them is refused Busy.
 # Refuses with TooLarge, changing nothing, past FILE_SIZE_MAX.
 pub fn file_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
@@ -426,13 +431,18 @@ pub fn file_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
         let data: Vec<u8> = resized(loaded.data(), new_size)
         return store_inline(g, ino, @loaded, data, at)
     let r: i64 = record_size_for(@loaded, records)?
+    if new_size > 0
+        truncate_busy(g, ino, (new_size - 1) / r)?
     var plan: Plan = Plan.new()
-    match plan_truncate(@&plan, g, ino, @loaded, r, new_size)
-        Ok(_) => pass
+    let past: Option<u64> = match plan_truncate(@&plan, g, ino, @loaded, r, new_size)
+        Ok(p) => p
         Err(e) =>
             plan_abandon(@plan, g)
             return Err(e)
-    finish(@plan, g, ino, @loaded, r, new_size, at)
+    finish(@plan, g, ino, @loaded, r, new_size, at)?
+    match past
+        Some(from) => truncate_defer(g, ino, from)
+        None => Ok(())
 
 # Drop one of the file's or symbolic link's links. With its last link the
 # inode keeps its bytes at link count zero and gets an Orphan item, all in
@@ -462,8 +472,9 @@ pub fn file_unlink<D: NodeStore + RootSink, A: Space>(
         Ok(_) => Ok(())
         Err(e) => Err(FileError.Txg(e))
 
-# Plan a file of `r`-byte records cut or grown to `size`. Growing changes
-# no record, since the bytes past the old size are already zero; an inline
+# Plan a file of `r`-byte records cut or grown to `size`; the first record
+# wholly past a cut's new end, None when nothing is cut. Growing changes no
+# record, since the bytes past the old size are already zero; an inline
 # file's bytes move to record 0.
 fn plan_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
     plan: @&Plan,
@@ -472,18 +483,56 @@ fn plan_truncate<D: NodeStore + RootSink + RecordStore, A: Space>(
     loaded: @Loaded,
     r: i64,
     size: i64,
-) -> Result<(), FileError>
+) -> Result<Option<u64>, FileError>
     if loaded.inline()
-        return plan_cut(plan, g, ino, loaded, r, 0, r)
+        plan_cut(plan, g, ino, loaded, r, 0, r)?
+        return Ok(None)
     if size >= loaded.node.size as i64
-        return Ok(())
+        return Ok(None)
     let whole: i64 = size / r
     let part: i64 = size - whole * r
     if part == 0
-        return plan_drop_from(plan, g, ino, whole as u64)
+        return Ok(Some(whole as u64))
     plan_cut(plan, g, ino, loaded, r, whole as u64, part)?
-    plan_drop_from(plan, g, ino, (whole + 1) as u64)
+    Ok(Some((whole + 1) as u64))
 
+# What one step of a pending truncate's drop did.
+pub struct DropStep
+    records: i64            # records dropped
+    left: Remaining         # Nothing once the drop and its Intent item are gone
+
+# Drop, in the open group, at most `budget` of the records a pending
+# truncate of `ino` has still to drop, lowest index first, and take their
+# bytes off the inode's bytes used. The step that drops the last removes the
+# Intent item; so does one that finds the inode gone. Nothing pending is a
+# step that drops nothing and leaves Nothing.
+pub fn truncate_drop_some<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    ino: u64,
+    budget: i64,
+) -> Result<DropStep, FileError>
+    let from: u64 = match truncate_pending(g, ino)?
+        Some(f) => f
+        None => return Ok(DropStep { records: 0, left: Remaining.Nothing })
+    let loaded: Loaded = match load(g, ino)
+        Ok(l) => l
+        Err(e) =>
+            match e
+                NotFound(_) =>
+                    truncate_clear(g, ino)?
+                    return Ok(DropStep { records: 0, left: Remaining.Nothing })
+                _ => return Err(e)
+    var plan: Plan = Plan.new()
+    let left: Remaining = plan_drop_some(@&plan, g, ino, from, budget)?
+    let used: u64 = plan.used_after(loaded.node.bytes_used)?
+    plan_apply(@plan, g, ino)?
+    var node: Inode = loaded.node
+    node.bytes_used = used
+    store(g, ino, @node, loaded.data())?
+    match left
+        Remaining.Nothing => truncate_clear(g, ino)?
+        Remaining.More => pass
+    Ok(DropStep { records: plan.changes.len(), left: left })
 
 # Store `target` as symbolic link `ino`'s target, replacing any it had.
 # Refuses with TooLarge, changing nothing, past INLINE_MAX bytes: a target

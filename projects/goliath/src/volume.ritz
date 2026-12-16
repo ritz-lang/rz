@@ -18,7 +18,10 @@
 # Symbolic links are never followed here: a path through one is refused with
 # NotADirectory, and `first_link` is how a caller finds the link to follow.
 # A file handle keeps a file readable after its last name goes; `commit`
-# reaps the orphans no handle holds (reaper.ritz) before the group closes.
+# reaps the orphans no handle holds (reaper.ritz) before the group closes,
+# after the records truncates left past their files' ends. A write into
+# records a truncate has still to drop waits: the volume commits until they
+# are gone. An open finishes every pending truncate before it takes writes.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.endian { endian_read_u64_be }
@@ -35,7 +38,7 @@ import goliath.names { NameError, SipNames }
 import goliath.record { RecordSize, link_key }
 import goliath.tree { NodeStore, Item }
 import goliath.txg { Groups, Committed, Space, RootSink, RecordStore, TxgError }
-import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap }
+import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
 import goliath.zil {
     IntentLog, LogError, LogReplay, log_run, log_apply, log_sync, log_commit, log_replay
 }
@@ -116,6 +119,7 @@ fn file_error(why: FileError) -> VolumeError
         FileError.NotALink(_) => VolumeError.NotALink
         FileError.TooLarge => VolumeError.TooLarge
         FileError.NoSpace => VolumeError.NoSpace
+        FileError.Busy(_) => VolumeError.Io
         FileError.Txg(t) => txg_error(t)
         FileError.Corrupt(_) => VolumeError.Io
         FileError.Store(_) => VolumeError.Io
@@ -158,6 +162,15 @@ fn log_error(why: LogError) -> VolumeError
         LogError.Store(_) => VolumeError.Io
         LogError.Format(_) => VolumeError.Io
         LogError.Failed => VolumeError.Io
+
+# True when `why` refuses a file until a truncate's drop finishes.
+fn busy(why: @LogError) -> bool
+    match *why
+        LogError.File(f) =>
+            match f
+                FileError.Busy(_) => true
+                _ => false
+        _ => false
 
 fn via_log<T>(r: Result<T, LogError>) -> Result<T, VolumeError>
     match r
@@ -307,13 +320,29 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
                         v.run(LogOp.RootCreate(Rooted { owner: owner_of(MODE_DIR), at: at }))?
                     _ => return Err(file_error(why))
         v.scan()?
+        v.settle()?
         Ok(v)
 
+    # Commit until no truncate has records left to drop.
+    fn settle(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        while via_file<Option<u64>>(next_intent(@&self.g, 0))?.is_some()
+            self.commit()?
+        Ok(())
+
     # Run `op` on the open group, through the log when the volume has one.
+    # An op refused Busy waits for the reaper: commit, and run it again.
     fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
-        if self.logged
-            return via_log<()>(log_run(@&self.log, @&self.g, @self.names, @op))
-        via_log<()>(log_apply(@&self.g, @self.names, @op))
+        loop
+            let ran: Result<(), LogError> = if self.logged
+                log_run(@&self.log, @&self.g, @self.names, @op)
+            else
+                log_apply(@&self.g, @self.names, @op)
+            match ran
+                Ok(_) => return Ok(())
+                Err(why) =>
+                    if not busy(@why)
+                        return Err(log_error(why))
+            self.commit()?
 
     # True when the open group should commit: it holds a change and is
     # `age_ns` old past the group interval, or its changes passed the dirty
@@ -337,7 +366,8 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     pub fn newest_ns(self: @Volume<D, A>) -> i64
         self.newest_ns
 
-    # Reap the orphans no handle holds, REAP_RECORDS records at most, then
+    # Reap what pending truncates left past their files' ends and the
+    # orphans no handle holds, REAP_RECORDS records at most, then
     # make every change so far durable with a group commit. The reaper's
     # changes are not logged: it works from the orphans the tree holds and a
     # replayed unlink makes its orphan again, so the commit after a crash
