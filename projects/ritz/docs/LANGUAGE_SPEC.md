@@ -1257,6 +1257,43 @@ fn main() -> i32
     t[1] + t.len as i32 - 32
 ```
 
+The way to a slice of an array is a Span of it. `@a` of an `[N]T` fits a
+`Span<T>` slot, and so does `p` of an `@[N]T` or `@&[N]T`, which already points
+at the array: either is `{ &a[0], N }`, and that Span slices. `@p` is a pointer to
+the pointer, and fits no Span slot. A raw `*[N]T` vouches for nothing, so its
+Span is borrowed in writing, `@*p`.
+
+```ritz
+struct Row
+    v: i64
+
+fn sum(xs: [Row]) -> i64
+    var t: i64 = 0
+    for r in xs
+        t = t + r.v
+    t
+
+fn first_two(rows: @[4]Row) -> i64
+    let all: [Row] = rows
+    sum(all[0..2])
+
+fn main() -> i32
+    let rows: [4]Row = [Row { v: 1 }, Row { v: 2 }, Row { v: 4 }, Row { v: 8 }]
+    (first_two(@rows) + sum(@rows)) as i32 - 18
+```
+
+```ritz expect-error="`@p` of a pointer to an array doesn't fit a Span slot: write `p`, which already points at the array"
+fn count(xs: [i64]) -> i64
+    xs.len
+
+fn f(rows: @[4]i64) -> i64
+    count(@rows)
+
+fn main() -> i32
+    let rows: [4]i64 = [1, 2, 4, 8]
+    f(@rows) as i32
+```
+
 ### 3.5 String Types
 
 | Type | Description |
