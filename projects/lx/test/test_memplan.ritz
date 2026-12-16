@@ -5,8 +5,12 @@ import ritzlib.result { Result }
 import lib.layout { ANON_LO, PAGE, PT_GPA, STACK_HI, STACK_LO, WINDOW_GPA }
 import lib.memplan {
     guest_plan, memory_of_mib, GuestPlan, PlanError, TaskRoot, GUEST_BYTES_DEFAULT, GUEST_BYTES_MAX,
-    LARGE_PAGE, PIPE_SLOTS, POOL_GPA, REF_BYTES, TASK_CAP, TASK_SLOT_BYTES,
+    LARGE_PAGE, PIPE_SLOTS, POOL_GPA, REF_BYTES, SCHED_ROW_BYTES, TASK_CAP, TASK_SLOT_BYTES,
 }
+import lib.fd { fd_chunk_bytes, FD_CAP, FD_CHUNK }
+import lib.futex { Waiter }
+import lib.proc { WaitRow }
+import lib.sched { Ranked, RunState }
 import lib.mqueue { Queue, QUEUE_CAP }
 import lib.pipebuf { PipeBuf }
 import lib.netcall { STAGE_BYTES }
@@ -36,11 +40,21 @@ fn refused(bytes: u64) -> PlanError
 fn assert_regions_tile(plan: @GuestPlan)
     assert plan.stage_gpa == POOL_GPA, "the stage opens the pool"
     assert plan.task_gpa >= plan.stage_gpa + ((plan.tasks * STAGE_BYTES) as u64), "a stage slot per task"
-    assert plan.pipes_gpa >= plan.task_gpa + (plan.tasks as u64) * TASK_SLOT_BYTES, "a task slot per task"
+    let task_bytes: u64 = (plan.tasks as u64) * TASK_SLOT_BYTES
+    assert plan.fds_gpa >= plan.task_gpa + task_bytes, "a task slot per task"
+    let fd_bytes: u64 = (plan.fd_chunks as u64) * fd_chunk_bytes()
+    assert plan.pipes_gpa >= plan.fds_gpa + fd_bytes, "every descriptor chunk"
     let pipe_bytes: u64 = (PIPE_SLOTS as u64) * (sizeof(PipeBuf) as u64)
     assert plan.queues_gpa >= plan.pipes_gpa + pipe_bytes, "every pipe's buffer"
     let queue_bytes: u64 = (QUEUE_CAP as u64) * (sizeof(Queue) as u64)
-    assert plan.refs_gpa >= plan.queues_gpa + queue_bytes, "every message queue"
+    assert plan.sched_gpa >= plan.queues_gpa + queue_bytes, "every message queue"
+    let sched_bytes: u64 = (plan.tasks as u64) * SCHED_ROW_BYTES
+    assert plan.fd_map_gpa >= plan.sched_gpa + sched_bytes, "a scheduler row per task"
+    assert (plan.sched_gpa & (PAGE - 1)) == 0, "the scheduler rows start on a page"
+    assert plan.sched_gpa >= plan.pipes_gpa, "the scheduler rows are in the range lxk zeroes"
+    assert plan.refs_gpa >= plan.fd_map_gpa + (plan.fd_chunks as u64), "a byte per descriptor chunk"
+    assert plan.fd_map_gpa >= plan.pipes_gpa, "the chunk map is in the range lxk zeroes"
+    assert (plan.fds_gpa & (PAGE - 1)) == 0, "the descriptor chunks start on a page"
     assert (plan.pipes_gpa & (PAGE - 1)) == 0, "the pipes start on a page"
     assert (plan.queues_gpa & (PAGE - 1)) == 0, "the queues start on a page"
     assert plan.arena_map_gpa >= plan.refs_gpa + (plan.ref_pages as u64) * REF_BYTES, "a count per page"
@@ -75,7 +89,7 @@ fn test_default_guest_keeps_the_old_pool_and_some_tasks() -> i32
 fn test_one_gibibyte_guest_holds_every_task() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_MAX)
     assert_regions_tile(@plan)
-    assert plan.tasks == TASK_CAP, "128 tasks"
+    assert plan.tasks == TASK_CAP, "every task the table may hold"
     assert plan.end <= WINDOW_GPA + GUEST_BYTES_MAX, "the host's cap holds"
     assert plan.end > WINDOW_GPA + GUEST_BYTES_MAX - LARGE_PAGE, "all but the rounding is used"
     assert (plan.cow_pages as u64) * PAGE >= 768 * MIB, "most of it is the copy pool"
@@ -209,4 +223,41 @@ fn test_anon_maps_continue_above_the_supervisor_pool() -> i32
             assert false, "new mapping"
     assert not pool.contains(STACK_LO, PAGE), "the stack is reserved"
     assert not pool.contains(plan.cow_gpa, PAGE), "the physical pool stays private"
+    0
+
+# Open POSIX's shm_open 23-1 runs a thousand processes at once; Linux runs
+# it in 512 MiB.
+[[test]]
+fn test_half_a_gibibyte_holds_a_thousand_processes() -> i32
+    let plan: GuestPlan = planned(512 * MIB)
+    assert_regions_tile(@plan)
+    assert plan.tasks >= 1024, "a thousand children, their parent and the shell"
+    assert plan.arena_pages >= plan.tasks * 16, "page tables for every task"
+    let private_bytes: u64 = (plan.cow_pages as u64) * PAGE
+    assert private_bytes >= 256 * MIB, "a quarter of a mebibyte of private pages each"
+    0
+
+# Each task can hold a chunk of descriptors, and its stdio another, with no
+# task going short.
+[[test]]
+fn test_descriptor_chunks_follow_the_tasks() -> i32
+    var bytes: u64 = 128 * MIB
+    while bytes <= GUEST_BYTES_MAX
+        let plan: GuestPlan = planned(bytes)
+        assert plan.fd_chunks >= plan.tasks * 2, "two chunks a task"
+        assert plan.fd_chunks * FD_CHUNK >= FD_CAP, "one process may open every descriptor"
+        bytes += 128 * MIB
+    0
+
+# One scheduler row holds a task's entry in each table lxk keeps per task
+# for its scheduler, futexes and wait4: its run state, its futex waiter, its
+# rank, its wait row and a woken id.
+[[test]]
+fn test_a_scheduler_row_holds_each_table_entry() -> i32
+    let run: u64 = sizeof(RunState) as u64
+    let waiter: u64 = sizeof(Waiter) as u64
+    let ranked: u64 = sizeof(Ranked) as u64
+    let row: u64 = sizeof(WaitRow) as u64
+    let id: u64 = sizeof(i64) as u64
+    assert run + waiter + ranked + row + id <= SCHED_ROW_BYTES, "every entry fits the row"
     0

@@ -2,6 +2,9 @@
 # L9: dynamic exec. Stock Alpine ash (dynamic busybox, ld-musl) is the first
 # process and runs three dynamic programs in a row, each a fork and an exec
 # that loads the image and ld-musl into the child's own address space.
+# Without an Open POSIX batch to run (lx_posix.py stages one), it then runs
+# forkstorm: as many processes at once as the 512 MiB guest holds, at least
+# a thousand, and fork's EAGAIN past them.
 #
 # l9init is init. The guest's stdin is a pipe with no writer and its stdout
 # is a pty. The transcript is the serial line.
@@ -52,7 +55,8 @@ os_out_build
 LX_ELF="$INITRAMFS_BIN/lx.elf"
 LXK_ELF="$INITRAMFS_BIN/lxk.elf.elf"
 L9_ELF="$INITRAMFS_BIN/l9init.elf"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L9_ELF"; do
+FORKSTORM_ELF="$ROOT_DIR/projects/lx/guest/forkstorm"
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$L9_ELF" "$FORKSTORM_ELF"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -84,6 +88,8 @@ set -e
 /bin/busybox echo l9-two
 if [ -f /suite/run ]; then
     /bin/busybox sh /suite/run
+else
+    /bin/forkstorm
 fi
 /bin/busybox uname -s
 /bin/busybox echo l9-script-finished
@@ -98,6 +104,7 @@ mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$BINDIR" --init l9init \
     --file "$LXK_ELF:/bin/lxk.elf" \
     --file "$WORK/l9.sh:/l9.sh" \
+    --file "$FORKSTORM_ELF:/bin/forkstorm" \
     --dir "$TREE:/" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -128,10 +135,13 @@ if [ "$rc" -eq 124 ]; then
 fi
 [ -f "$LOG" ] || { echo "FAIL: no serial log"; exit 1; }
 
-python3 - "$LOG" <<'PY'
+FORKSTORM=yes
+[ -f "$TREE/suite/run" ] && FORKSTORM=no
+python3 - "$LOG" "$FORKSTORM" <<'PY'
 import re
 import sys
 log = open(sys.argv[1], "rb").read()
+forkstorm = sys.argv[2] == "yes"
 # lx's terminal marks (ESC ] 5465;linux BEL, and ;native) carry no newline,
 # so the next line on the serial starts with one: they are not text.
 log = re.sub(rb"\x1b\][^\x07\n]*\x07", b"", log)
@@ -149,6 +159,11 @@ for mark in (b"l9: start", b"l9-one", b"l9-two", b"Linux", b"l9: done"):
         fail = True
         break
     pos = found + 1
+if not fail and forkstorm:
+    storm = re.search(rb"^forkstorm: (\d+) children, EAGAIN past them, all reaped\r?$", log, re.M)
+    if storm is None or int(storm.group(1)) < 1000:
+        print("FAIL: forkstorm did not hold a thousand processes at once")
+        fail = True
 if not fail and log.find(b"[exit] init exited with code 0", log.find(b"l9: done")) < 0:
     print("FAIL: missing [exit] init exited with code 0")
     fail = True

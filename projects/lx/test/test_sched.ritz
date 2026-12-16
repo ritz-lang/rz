@@ -4,10 +4,14 @@ import ritzlib.option { Option }
 
 import lib.layout { U64_MAX }
 import lib.proc { NextRun, RunKind }
+import lib.memplan { TASK_CAP }
 import lib.sched {
-    Policy, RtBudget, SchedParam, SchedError, next_ranked, policy_from,
+    Policy, Ranked, RtBudget, RunIter, RunSet, SchedParam, SchedError, next_ranked, policy_from,
     RESET_ON_FORK, RR_INTERVAL_NS, RT_PERIOD_NS, RT_RUNTIME_NS,
 }
+import test.support.sched_oracle { next_ranked_dense }
+
+const PICK_CAP: i64 = 16
 
 [[test_helper]]
 fn policy(n: u64) -> Policy
@@ -31,6 +35,37 @@ fn chosen(choice: NextRun) -> i64
         NextRun.Same => -1
         NextRun.Other(n) => n
         NextRun.Idle => -2
+
+# The slots `set` lists below `top`, into `out`. Returns how many: all of
+# them when `out` has room.
+fn listed(set: @RunSet, top: i64, out: [i64]) -> i64
+    var it: RunIter = set.iter(top)
+    var n: i64 = 0
+    var more: bool = true
+    while more
+        match it.next()
+            Some(slot) =>
+                if n < out.len
+                    out[n] = slot
+                n += 1
+            None => more = false
+    n
+
+# next_ranked's choice for a table of tasks `kinds`, ranked by `ranks`, as
+# lxk asks it: over the runnable ones a RunSet lists. At most PICK_CAP tasks.
+[[test_helper]]
+fn pick(kinds: [RunKind], ranks: [i64], current: i64, yielding: bool) -> i64
+    assert kinds.len <= PICK_CAP and ranks.len == kinds.len, "a small table"
+    var set: RunSet = RunSet.empty()
+    for i in 0..kinds.len
+        set.note(i, kinds[i])
+    var slots: [PICK_CAP]i64 = [0; PICK_CAP]
+    let n: i64 = listed(@set, kinds.len, @slots)
+    var ready: [PICK_CAP]Ranked = [Ranked { slot: 0, rank: 0 }; PICK_CAP]
+    for k in 0..n
+        ready[k] = Ranked { slot: slots[k], rank: ranks[slots[k]] }
+    let listed: [Ranked] = @ready
+    chosen(next_ranked(listed[0..n], kinds.len, current, yielding))
 
 [[test]]
 fn test_policy_numbers_are_linuxs() -> i32
@@ -107,39 +142,39 @@ fn test_only_round_robin_reports_a_quantum() -> i32
 fn test_the_highest_ranked_ready_task_runs() -> i32
     let kinds: [3]RunKind = [RunKind.Running, RunKind.Ready, RunKind.Ready]
     let ranks: [3]i64 = [0, 5, 10]
-    assert chosen(next_ranked(@kinds, @ranks, 0, false)) == 2, "rank 10 preempts the running rank 0"
+    assert pick(@kinds, @ranks, 0, false) == 2, "rank 10 preempts the running rank 0"
     0
 
 [[test]]
 fn test_the_current_task_stays_while_nothing_outranks_it() -> i32
     let kinds: [3]RunKind = [RunKind.Ready, RunKind.Running, RunKind.Ready]
     let ranks: [3]i64 = [10, 10, 10]
-    assert chosen(next_ranked(@kinds, @ranks, 1, false)) == -1, "no rotation without a yield"
+    assert pick(@kinds, @ranks, 1, false) == -1, "no rotation without a yield"
     0
 
 [[test]]
 fn test_a_yield_goes_behind_its_equals_in_turn() -> i32
     let kinds: [4]RunKind = [RunKind.Ready, RunKind.Running, RunKind.Ready, RunKind.Ready]
     let ranks: [4]i64 = [10, 10, 0, 10]
-    assert chosen(next_ranked(@kinds, @ranks, 1, true)) == 3, "the next equal after the current"
-    assert chosen(next_ranked(@kinds, @ranks, 3, true)) == 0, "wrapping round"
+    assert pick(@kinds, @ranks, 1, true) == 3, "the next equal after the current"
+    assert pick(@kinds, @ranks, 3, true) == 0, "wrapping round"
     0
 
 [[test]]
 fn test_a_yield_keeps_the_cpu_when_only_lower_tasks_wait() -> i32
     let kinds: [2]RunKind = [RunKind.Running, RunKind.Ready]
     let ranks: [2]i64 = [20, 1]
-    assert chosen(next_ranked(@kinds, @ranks, 0, true)) == -1, "a lower rank does not run"
+    assert pick(@kinds, @ranks, 0, true) == -1, "a lower rank does not run"
     0
 
 [[test]]
 fn test_a_blocked_current_hands_over_or_idles() -> i32
     let kinds: [3]RunKind = [RunKind.Ready, RunKind.Waiting, RunKind.Ready]
     let ranks: [3]i64 = [3, 50, 7]
-    assert chosen(next_ranked(@kinds, @ranks, 1, false)) == 2, "the best ready one"
+    assert pick(@kinds, @ranks, 1, false) == 2, "the best ready one"
     let idle: [2]RunKind = [RunKind.Waiting, RunKind.Zombie]
     let none: [2]i64 = [1, 1]
-    assert chosen(next_ranked(@idle, @none, 0, false)) == -2, "nobody ready"
+    assert pick(@idle, @none, 0, false) == -2, "nobody ready"
     0
 
 [[test]]
@@ -182,4 +217,61 @@ fn test_a_budget_saturates_rather_than_wrapping() -> i32
     budget.spend(U64_MAX, 1)
     budget.spend(1, 1)
     assert budget.throttled(1), "saturated, not wrapped to 0"
+    0
+
+[[test]]
+fn test_run_set_yields_the_runnable_slots_in_order() -> i32
+    var set: RunSet = RunSet.empty()
+    set.note(64, RunKind.Ready)
+    set.note(3, RunKind.Running)
+    set.note(63, RunKind.Ready)
+    set.note(TASK_CAP - 1, RunKind.Ready)
+    set.note(5, RunKind.Waiting)
+    set.note(7, RunKind.Ready)
+    set.note(7, RunKind.Zombie)
+    var out: [8]i64 = [0; 8]
+    let n: i64 = listed(@set, TASK_CAP, @out)
+    assert n == 4, "Ready and Running only, each once"
+    assert out[0] == 3 and out[1] == 63 and out[2] == 64 and out[3] == TASK_CAP - 1, "in slot order"
+    assert listed(@set, 64, @out) == 2, "only below the top"
+    set.note(3, RunKind.Free)
+    assert listed(@set, TASK_CAP, @out) == 3, "a freed slot leaves"
+    0
+
+# A pseudo-random table, the same for every run: 6364136223846793005 and
+# 1442695040888963407 are Knuth's MMIX multiplier and increment.
+fn mix(seed: u64) -> u64
+    seed *% 6364136223846793005 +% 1442695040888963407
+
+fn kind_of_roll(roll: u64) -> RunKind
+    match roll % 5
+        0 => RunKind.Free
+        1 => RunKind.Ready
+        2 => RunKind.Running
+        3 => RunKind.Waiting
+        _ => RunKind.Zombie
+
+# Over only the runnable slots, the choice is the one the plain statement
+# makes over the whole table: for every current slot, inside the table or not,
+# yielding or not.
+[[test]]
+fn test_next_ranked_over_the_runnable_chooses_as_over_the_whole_table() -> i32
+    var seed: u64 = 1
+    for round in 0..200
+        let count: i64 = 1 + (round % 12)
+        var kinds: [12]RunKind = [RunKind.Free; 12]
+        var ranks: [12]i64 = [0; 12]
+        for i in 0..count
+            seed = mix(seed)
+            kinds[i] = kind_of_roll(seed >> 33)
+            seed = mix(seed)
+            ranks[i] = ((seed >> 33) % 3) as i64
+        let whole: [RunKind] = @kinds
+        let all_ranks: [i64] = @ranks
+        let all: [RunKind] = whole[0..count]
+        let ranked: [i64] = all_ranks[0..count]
+        for current in -1..(count + 1)
+            for yielding in [false, true]
+                let dense: i64 = chosen(next_ranked_dense(all, ranked, current, yielding))
+                assert pick(all, ranked, current, yielding) == dense, "the same choice"
     0

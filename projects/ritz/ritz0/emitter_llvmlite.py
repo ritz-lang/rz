@@ -11275,7 +11275,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(expected, rast.ArrayType):
             self.expected_ritz_type = expected.inner
         try:
-            emitted = self._emit_expr(expr.value)
+            emitted = self._emit_expr_with_expected_enum(
+                expr.value, self._fill_element_enum(expected))
         finally:
             self.expected_ritz_type = saved_expected
         val = emitted
@@ -11368,6 +11369,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         return result
 
+    def _fill_element_enum(self, declared: Optional[rast.Type]) -> Optional[str]:
+        """The enum a fill's value is built at, from the array type it fills.
+
+        As for an array literal's elements: `[None; N]` into `[N]Option<i64>`
+        is Option$i64's None, not the variant of whichever enum declared a
+        `None` first.  None when the element is no enum.
+        """
+        if isinstance(declared, rast.ArrayType):
+            return self._let_annotation_enum(declared.inner)
+        return None
+
     def _emit_array_fill_to_alloca(self, expr: rast.ArrayFill, alloca: ir.AllocaInstr,
                                     target_type: ir.Type,
                                     declared: Optional[rast.Type] = None) -> None:
@@ -11385,7 +11397,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         This avoids the massive load/store that crashes LLVM SelectionDAG.
         """
         # Emit the fill value
-        val = self._emit_expr(expr.value)
+        val = self._emit_expr_with_expected_enum(expr.value, self._fill_element_enum(declared))
         is_zero_fill = self._is_zero_constant(val)
 
         # Get target element type

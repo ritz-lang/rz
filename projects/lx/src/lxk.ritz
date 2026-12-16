@@ -22,10 +22,16 @@ import lib.args {
     ARGV_CAP, GuestUser, read_arg, read_arg_count, read_bind, read_bind_count, read_cwd, read_env,
     read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
-import lib.fd { ClosePlan, DupResult, FdFail, FdKind, FdTable, HostRefs, SyncPlan, access_of_flags, FD_CAP }
+import lib.fd {
+    ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
+    access_of_flags, FD_CAP, FD_CHUNK,
+}
 import lib.sigqueue { sig_bit, Notice, SharedPending, SignalQueue }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
-import lib.sched { Policy, RtBudget, SchedParam, next_ranked, policy_from, RESET_ON_FORK }
+import lib.sched {
+    Policy, Ranked, RtBudget, RunIter, RunSet, RunState, SchedParam, next_ranked, policy_from,
+    RESET_ON_FORK,
+}
 import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
     AltStack, TaskRegs, restarts, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
@@ -207,7 +213,6 @@ struct SignalReturn
 # One guest. The page tables and the register file live with it. The
 # running task's file table is also in g_fds, and a switch copies it back.
 struct Task
-    kind: RunKind
     pid: i64
     ppid: i64
     pgid: i64
@@ -221,7 +226,6 @@ struct Task
     thread_ns: u64
     process_ns: u64
     children_ns: u64        # CPU time of the waited-for children and theirs
-    sleep_until: u64
     poll_mask: Option<u64>
     sig_wait: u64           # the signals a sigtimedwait waits for, 0 outside one
     sleep_rem: u64
@@ -244,7 +248,6 @@ struct Task
     clear_tid: u64
     files: i64
     sighand: i64            # the slot whose `actions` this task's process uses
-    vcpu: i64
     vm: i64
     cwd: PathBuf
     stage: StageState
@@ -264,7 +267,6 @@ struct Task
     pending: u64            # signals sent while masked: bit n-1 is signal n
     shared: SharedPending   # on the sighand owner: those sent to its process
     wake: SleepEnd          # what ends a sleep
-    sched: SchedParam       # policy and static priority
     limits: Limits          # the process's; every thread holds a copy
     locks: LockSet          # mlock's, kept by the task named in `vm`
     prots: ProtMap          # mmap's and mprotect's, kept there too
@@ -330,11 +332,28 @@ var g_cow_used: *u8
 var g_cow_hint: i64
 # g_task_cap slots of the plan's task table.
 var g_tasks: *Task
+# The plan's descriptor chunks, which every task's table takes from.
+var g_fd_chunks: FdChunks
 var g_task_cap: i64
+# The tables kept for every task, in the plan's scheduler rows (carve_rows):
+# g_run[i], g_fwait[i] and the scratch rows' entries are task slot i's.
+var g_run: [RunState]
+# The slots of g_run whose kind is Ready or Running.
+var g_runnable: RunSet
+
+# Make task `slot` `kind`: every change of a task's kind is made here.
+fn set_kind(slot: i64, kind: RunKind)
+    g_run[slot].kind = kind
+    g_runnable.note(slot, kind)
+
 # One past the highest slot ever given a task: the per-call scans stop here.
 var g_task_top: i64
-var g_fwait: [TASK_CAP]Waiter
-var g_wake_ids: [TASK_CAP]i64
+var g_fwait: [Waiter]
+# Scratch rows the futex calls, the scheduler and wait4 fill for every task.
+# Too large for a vCPU's stack; the kernel lock's holder uses them.
+var g_wake_ids: [i64]
+var g_ranked: [Ranked]
+var g_wait_rows: [WaitRow]
 var g_cpu: i64
 var g_cpu_count: i64
 var g_last_cpu: i64
@@ -1015,9 +1034,9 @@ fn post_read(host: i64, gpa: u64, n: u64) -> bool
 fn park_for_read()
     if not task_ok(g_cur)
         return
-    g_tasks[g_cur].kind = RunKind.Waiting
+    set_kind(g_cur, RunKind.Waiting)
     g_tasks[g_cur].retry = false
-    g_tasks[g_cur].sleep_until = 0
+    g_run[g_cur].sleep_until = 0
 
 fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
     let host: i64 = g_fds.host_of(fd)
@@ -1454,10 +1473,18 @@ fn resolve_user(dirfd: u64, va: u64) -> i64
                 Ok(p) => keep_path(@p)
                 Err(e) => e
 
+# The errno a descriptor-table failure answers.
+fn fd_errno(fail: FdFail) -> i64
+    match fail
+        Full => EMFILE
+        Exhausted => ENFILE
+        Long => ENAMETOOLONG
+        Bad => EBADF
+
 fn install_node(node: Node, n: i64) -> i64
     match g_fds.install_node(node, bytes_view(@g_path, n))
         Ok(fd) => fd
-        Err(_) => EMFILE
+        Err(fail) => fd_errno(fail)
 
 # Whether `slot` names a directory a *at call may start from. A host slot
 # is asked of the host when used.
@@ -1496,11 +1523,14 @@ fn plain_flags(flags: u64) -> u64
 # Flags for the kernel open. EISDIR when `flags` ask to write a directory.
 # A directory is opened with O_DIRECTORY so later *at calls can use the fd.
 # O_NOFOLLOW refuses a final symlink with ELOOP, unless O_PATH asks for
-# the link itself.
+# the link itself. O_CREAT with O_EXCL is left to the host's open, which
+# answers EEXIST for any name that is taken, a symlink included.
 fn adjusted_flags(n: i64, flags: u64) -> Result<u64, i64>
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(_) => return Ok(plain_flags(flags))
+    if (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
+        return Ok(plain_flags(flags))
     if (flags & O_NOFOLLOW) != 0 and (flags & O_PATH) == 0
         let link: i64 = hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
         if link == 0 and g_stat.kind == FileKind.Symlink
@@ -1617,11 +1647,11 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
             g_host_refs.hold(got)
             g_fds.set_cloexec(fd, (use & O_CLOEXEC) != 0)
             fd
-        Err(_) =>
+        Err(fail) =>
             let closed: i64 = hypercall(NATIVE_CLOSE, got, 0, 0, 0)
             if closed < 0
                 return closed
-            EMFILE
+            fd_errno(fail)
 
 # Whether the host has a file at g_path[0..n].
 fn host_has(n: i64) -> bool
@@ -2662,8 +2692,8 @@ fn charge_cpu(slot: i64)
     let now: u64 = now_ns(CLOCK_MONOTONIC)
     let elapsed: u64 = checked_sub(now, start).unwrap_or(0)
     g_tasks[slot].thread_ns += elapsed
-    if g_tasks[slot].sched.realtime()
-        g_cpus[g_tasks[slot].vcpu].rt_budget.spend(elapsed, now)
+    if g_run[slot].sched.realtime()
+        g_cpus[g_run[slot].vcpu].rt_budget.spend(elapsed, now)
     let leader: i64 = leader_of(slot)
     if task_ok(leader)
         g_tasks[leader].process_ns += elapsed
@@ -2825,13 +2855,13 @@ fn wall_was_set(before: u64, after: u64)
     for id in 0..OBJ_CAP
         shift_timerfd(id, before, after)
     let mono: u64 = now_ns(CLOCK_MONOTONIC)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         let wall_end: Option<u64> = g_tasks[i].wall_wake
-        if g_tasks[i].sleep_until > 0
+        if g_run[i].sleep_until > 0
             match wall_end
                 Some(end) =>
                     let left: u64 = checked_sub(end, after).unwrap_or(0)
-                    g_tasks[i].sleep_until = checked_add(mono, left).unwrap_or(U64_MAX)
+                    g_run[i].sleep_until = checked_add(mono, left).unwrap_or(U64_MAX)
                 None => pass
     wake_retry()
 
@@ -3018,7 +3048,7 @@ fn linux_sysinfo(va: u64) -> i64
             free += PAGE
     var procs: i64 = 0
     for i in 0..g_task_top
-        match g_tasks[i].kind
+        match g_run[i].kind
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
                 procs += 1
@@ -3508,7 +3538,7 @@ fn drop_set_id_bits(n: i64, follow: bool) -> i64
 fn linux_umask(mask: u64) -> i64
     let prior: u64 = g_tasks[g_cur].umask
     let group: i64 = self_tgid()
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if g_tasks[i].tgid == group
             g_tasks[i].umask = mask & 511
     prior as i64
@@ -3682,10 +3712,7 @@ fn fcntl_dup(slot: i64, min: u64, cloexec: bool) -> i64
             hold_fd_pipes(g_fds, slot)
             hold_host_of(slot)
             n
-        Err(fail) =>
-            match fail
-                FdFail.Full => EMFILE
-                FdFail.Bad | FdFail.Long => EBADF
+        Err(fail) => fd_errno(fail)
 
 # Duplicates share file status flags. A socketpair endpoint owns the
 # status of its inbound pipe, including for writes to its outbound pipe.
@@ -4116,20 +4143,20 @@ fn wake_listed(n: i64)
     while i < n and i < g_wake_ids.len
         let slot: i64 = g_wake_ids[i]
         if task_ok(slot)
-            match g_tasks[slot].kind
+            match g_run[slot].kind
                 RunKind.Waiting =>
                     let timed: bool = match g_tasks[slot].wake
                         SleepEnd.TimedOut => true
                         SleepEnd.Done | SleepEnd.Rerun => false
                     if timed
-                        g_tasks[slot].sleep_until = 0
+                        g_run[slot].sleep_until = 0
                         g_tasks[slot].wake = SleepEnd.Done
-                    if g_tasks[slot].retry or g_tasks[slot].sleep_until != 0 or g_tasks[slot].stopped
+                    if g_tasks[slot].retry or g_run[slot].sleep_until != 0 or g_tasks[slot].stopped
                         pass
                     else
                         g_tasks[slot].regs.rax = 0
                         g_tasks[slot].retry = false
-                        g_tasks[slot].kind = RunKind.Ready
+                        set_kind(slot, RunKind.Ready)
                 RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
         i += 1
 
@@ -4141,10 +4168,12 @@ fn thread_exit()
         let wrote: i64 = store_user_i32(addr, 0)
         if wrote < 0
             pass
-        let n: i64 = plan_wake(@g_fwait, futex_key(addr, 0), 1, 0, false, @g_wake_ids)
+        let n: i64 = plan_wake(g_fwait, futex_key(addr, 0), 1, 0, false, g_wake_ids)
         wake_listed(n)
+    if not files_shared(g_cur)
+        close_all()
     g_tasks[g_cur].status = 0
-    g_tasks[g_cur].kind = RunKind.Zombie
+    set_kind(g_cur, RunKind.Zombie)
     g_tasks[g_cur].thread = true
     g_tasks[g_cur].retry = false
 
@@ -4167,7 +4196,7 @@ fn linux_exit_group(code: u64) -> i64
     end_threads_of(group, leader)
     if leader != g_cur
         drop_waiter(leader)
-        g_tasks[leader].sleep_until = 0
+        g_run[leader].sleep_until = 0
     exit_process(leader, code)
 
 # Process `slot` (its leader) is done. While another process lives it
@@ -4179,7 +4208,7 @@ fn exit_process(slot: i64, code: u64) -> i64
         close_all()
         g_reclocks.drop_owner(g_tasks[slot].tgid)
         g_tasks[slot].status = status_exited((code as i64) & 255)
-        g_tasks[slot].kind = RunKind.Zombie
+        set_kind(slot, RunKind.Zombie)
         g_tasks[slot].retry = false
         orphan_children(slot)
         wake_parent(slot)
@@ -4217,15 +4246,15 @@ fn end_other_threads()
 
 # Every thread of `group` but `keep` and its leader ends.
 fn end_threads_of(group: i64, keep: i64)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if i != keep and g_tasks[i].thread and g_tasks[i].tgid == group
-            match g_tasks[i].kind
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Waiting => free_thread(i)
                 RunKind.Running =>
                     if running_elsewhere(i)
                         doom_task(i, SIGKILL_NUM)
                     else
-                        g_tasks[i].kind = RunKind.Zombie
+                        set_kind(i, RunKind.Zombie)
                         g_tasks[i].retry = false
                 RunKind.Free | RunKind.Zombie => pass
 
@@ -4272,15 +4301,15 @@ fn linux_pipe(va: u64, flags: u64) -> i64
         g_pipes[id].set_nonblock(PIPE_READ, true)
         g_pipes[id].set_nonblock(PIPE_WRITE, true)
     match g_fds.install_pipe(id, PIPE_READ)
-        Err(_) =>
+        Err(fail) =>
             g_pipes[id].live = false
-            EMFILE
+            fd_errno(fail)
         Ok(rd) =>
             match g_fds.install_pipe(id, PIPE_WRITE)
-                Err(_) =>
+                Err(fail) =>
                     let _closed: i64 = linux_close(rd as u64)
                     g_pipes[id].live = false
-                    EMFILE
+                    fd_errno(fail)
                 Ok(wr) =>
                     if (flags & O_CLOEXEC) != 0
                         g_fds.set_cloexec(rd, true)
@@ -4318,17 +4347,17 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
         g_pipes[a].set_nonblock(PIPE_READ, true)
         g_pipes[b].set_nonblock(PIPE_READ, true)
     match g_fds.install_pair(a, b)
-        Err(_) =>
+        Err(fail) =>
             g_pipes[a].live = false
             g_pipes[b].live = false
-            EMFILE
+            fd_errno(fail)
         Ok(first) =>
             match g_fds.install_pair(b, a)
-                Err(_) =>
+                Err(fail) =>
                     let _closed: i64 = linux_close(first as u64)
                     g_pipes[a].live = false
                     g_pipes[b].live = false
-                    EMFILE
+                    fd_errno(fail)
                 Ok(second) =>
                     if (kind & SOCK_CLOEXEC) != 0
                         g_fds.set_cloexec(first, true)
@@ -4346,10 +4375,7 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
 fn linux_dup(fd: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.dup(slot)
-        Err(fail) =>
-            match fail
-                FdFail.Full => EMFILE
-                FdFail.Bad | FdFail.Long => EBADF
+        Err(fail) => fd_errno(fail)
         Ok(n) =>
             hold_fd_pipes(g_fds, slot)
             hold_host_of(slot)
@@ -4360,7 +4386,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
     let dest: i64 = fd_slot(to)
     let replaced: Option<u64> = file_key(dest)
     match g_fds.dup2(src, dest)
-        Err(_) => EBADF
+        Err(fail) => fd_errno(fail)
         Ok(result) =>
             match result
                 DupResult.Same => dest
@@ -4912,69 +4938,59 @@ fn vm_owner(slot: i64) -> i64
 
 # A free slot that another live task still uses as its file or address owner.
 fn slot_owned(slot: i64) -> bool
-    var i: i64 = 0
-    while i < g_task_cap
+    for i in 0..g_task_top
         if i != slot
-            match g_tasks[i].kind
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                     let task: @Task = @g_tasks[i]
                     if task.files == slot or task.vm == slot or task.sighand == slot
                         return true
                 RunKind.Free | RunKind.Zombie => pass
-        i += 1
     false
 
 fn kind_on_cpu(slot: i64) -> RunKind
-    if g_tasks[slot].vcpu != g_cpu
+    if g_run[slot].vcpu != g_cpu
         return RunKind.Free
-    g_tasks[slot].kind
+    g_run[slot].kind
 
 fn host_waiter() -> bool
-    var i: i64 = 0
-    while i < g_task_cap
-        if g_tasks[i].vcpu == g_cpu
-            match g_tasks[i].kind
+    for i in 0..g_task_top
+        if g_run[i].vcpu == g_cpu
+            match g_run[i].kind
                 RunKind.Waiting =>
-                    if g_tasks[i].retry or g_tasks[i].sleep_until > 0 or g_tasks[i].stopped
+                    if g_tasks[i].retry or g_run[i].sleep_until > 0 or g_tasks[i].stopped
                         return true
                 RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-        i += 1
     false
 
 fn other_cpu_ready() -> bool
-    var i: i64 = 0
-    while i < g_task_cap
-        if g_tasks[i].vcpu != g_cpu
-            match g_tasks[i].kind
+    for i in 0..g_task_top
+        if g_run[i].vcpu != g_cpu
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Running => return true
                 RunKind.Free | RunKind.Waiting | RunKind.Zombie => pass
-        i += 1
     false
 
 fn same_group_live() -> bool
     if not task_ok(g_cur)
         return false
     let group: i64 = g_tasks[g_cur].tgid
-    var i: i64 = 0
-    while i < g_task_cap
+    for i in 0..g_task_top
         if i != g_cur
-            match g_tasks[i].kind
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                     if g_tasks[i].tgid == group
                         return true
                 RunKind.Free | RunKind.Zombie => pass
-        i += 1
     false
 
 fn find_pid(pid: i64) -> i64
-    var i: i64 = 0
-    while i < g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
                 if g_tasks[i].pid == pid
                     return i
-        i += 1
     -1
 
 # The registers a new program starts with: zero, but for the x87 control
@@ -5128,9 +5144,9 @@ fn snapshot()
 # task's own vCPU does: one that moved away (move_on_exec) may be changing
 # them there.
 fn keep_memory()
-    if not task_ok(g_cur) or g_tasks[g_cur].vcpu != g_cpu
+    if not task_ok(g_cur) or g_run[g_cur].vcpu != g_cpu
         return
-    match g_tasks[g_cur].kind
+    match g_run[g_cur].kind
         RunKind.Free => return
         RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
     let vm: i64 = vm_owner(g_cur)
@@ -5144,10 +5160,10 @@ fn keep_memory()
 # every vCPU starts with), which may be running there, and a task marked
 # Ready while it runs could be killed and freed under that vCPU.
 fn park_current()
-    if not task_ok(g_cur) or g_tasks[g_cur].vcpu != g_cpu
+    if not task_ok(g_cur) or g_run[g_cur].vcpu != g_cpu
         return
-    match g_tasks[g_cur].kind
-        RunKind.Running => g_tasks[g_cur].kind = RunKind.Ready
+    match g_run[g_cur].kind
+        RunKind.Running => set_kind(g_cur, RunKind.Ready)
         RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => pass
 
 fn adopt(slot: i64)
@@ -5161,53 +5177,45 @@ fn adopt(slot: i64)
     g_break = brk
     g_anon = anon
     g_cur = slot
-    g_tasks[slot].kind = RunKind.Running
+    set_kind(slot, RunKind.Running)
     plant(slot)
 
 fn anyone_waiting() -> bool
-    var i: i64 = 0
-    while i < g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Waiting => return true
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-        i += 1
     false
 
 fn anyone_ready() -> bool
-    var i: i64 = 0
-    while i < g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Ready => return true
             RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-        i += 1
     false
 
 # Whether a task other than `slot` runs or can.
 fn lives_besides(slot: i64) -> bool
-    var i: i64 = 0
-    while i < g_task_top
+    for i in 0..g_task_top
         if i != slot
-            match g_tasks[i].kind
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
                 RunKind.Free | RunKind.Zombie => pass
-        i += 1
     false
 
 # Wake every task whose call runs again on a wake: one that retries, and
 # one asleep only until its call runs again (a poll waiting for a timerfd),
 # which must see the readiness that woke the others.
 fn wake_retry()
-    var i: i64 = 0
-    while i < g_task_top
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Waiting =>
                 if g_tasks[i].retry
-                    g_tasks[i].kind = RunKind.Ready
+                    set_kind(i, RunKind.Ready)
                 else if sleeps_to_rerun(i)
-                    g_tasks[i].sleep_until = 0
+                    g_run[i].sleep_until = 0
                     wake_from_sleep(i)
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
-        i += 1
 
 # A vfork caller sleeps until the child releases its borrowed address
 # space on exec or exit. Reaping may only free a child's own page tables.
@@ -5219,8 +5227,8 @@ fn end_vfork(slot: i64)
             g_tasks[slot].vfork_parent = None
             g_tasks[slot].cr3 = 0
             if task_ok(parent) and g_tasks[parent].pid == g_tasks[slot].ppid
-                match g_tasks[parent].kind
-                    RunKind.Waiting => g_tasks[parent].kind = RunKind.Ready
+                match g_run[parent].kind
+                    RunKind.Waiting => set_kind(parent, RunKind.Ready)
                     RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 const SA_NOCLDWAIT: u64 = 2
@@ -5237,7 +5245,7 @@ fn discards_children(parent: i64) -> bool
 fn reap_unwaited()
     for i in 0..g_task_top
         if i != g_cur and g_tasks[i].unwaited
-            match g_tasks[i].kind
+            match g_run[i].kind
                 RunKind.Zombie =>
                     let _gone: i64 = release_task(i)
                 RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
@@ -5267,10 +5275,10 @@ fn wake_parent(slot: i64)
     if not g_tasks[slot].thread
         send_sigchld(parent, slot, ChildState.Zombie)
         g_tasks[slot].unwaited = discards_children(parent)
-    match g_tasks[parent].kind
+    match g_run[parent].kind
         RunKind.Waiting =>
             if g_tasks[parent].retry
-                g_tasks[parent].kind = RunKind.Ready
+                set_kind(parent, RunKind.Ready)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 # Halt this vCPU until the host runs it again at its resume entry. `why`
@@ -5292,6 +5300,9 @@ fn park_halt(why: u64) -> i64
 fn leave_task_tables()
     write_cr3(PT_GPA)
 
+fn rank_of(run: @RunState, throttled: bool) -> i64
+    if throttled then run.sched.throttled_rank() else run.sched.rank()
+
 fn schedule()
     var yield_once: bool = g_handed
     g_handed = false
@@ -5303,16 +5314,18 @@ fn schedule()
         if task_ok(g_cur)
             sample_cpu()
         let throttled: bool = g_cpus[g_cpu].rt_budget.throttled(now_ns(CLOCK_MONOTONIC))
-        var kinds: [TASK_CAP]RunKind
-        var ranks: [TASK_CAP]i64
-        for i in 0..g_task_top
-            kinds[i] = kind_on_cpu(i)
-            let sched: SchedParam = g_tasks[i].sched
-            ranks[i] = if throttled then sched.throttled_rank() else sched.rank()
-        let all: [RunKind] = @kinds
-        let ranked: [i64] = @ranks
-        let live: [RunKind] = all[0..g_task_top]
-        let choice: NextRun = next_ranked(live, ranked[0..g_task_top], g_cur, yield_once)
+        var runnable: RunIter = g_runnable.iter(g_task_top)
+        var mine: i64 = 0
+        var more: bool = true
+        while more
+            match runnable.next()
+                Some(slot) =>
+                    let run: @RunState = @g_run[slot]
+                    if run.vcpu == g_cpu
+                        g_ranked[mine] = Ranked { slot: slot, rank: rank_of(run, throttled) }
+                        mine += 1
+                None => more = false
+        let choice: NextRun = next_ranked(g_ranked[0..mine], g_task_top, g_cur, yield_once)
         yield_once = false
         match choice
             NextRun.Same =>
@@ -5364,7 +5377,7 @@ fn finish(result: i64)
     if g_handed
         schedule()
         return
-    match g_tasks[g_cur].kind
+    match g_run[g_cur].kind
         RunKind.Zombie =>
             if g_tasks[g_cur].thread
                 snapshot()
@@ -5378,17 +5391,17 @@ fn finish(result: i64)
                 g_tasks[g_cur].retry = true
         RunKind.Free | RunKind.Ready | RunKind.Running =>
             if g_sleep_ms > 0
-                g_tasks[g_cur].kind = RunKind.Waiting
+                set_kind(g_cur, RunKind.Waiting)
                 begin_sleep()
             else if g_yield
-                g_tasks[g_cur].kind = if g_rerun then RunKind.Ready else RunKind.Waiting
+                set_kind(g_cur, if g_rerun then RunKind.Ready else RunKind.Waiting)
                 g_tasks[g_cur].retry = true
             else
                 g_tasks[g_cur].wait_deadline = None
                 g_tasks[g_cur].sig_wait = 0
                 g_tasks[g_cur].regs.rax = result as u64
                 g_tasks[g_cur].retry = false
-                g_tasks[g_cur].kind = RunKind.Running
+                set_kind(g_cur, RunKind.Running)
     schedule()
 
 fn termios_init()
@@ -5513,12 +5526,12 @@ fn anyone_sleeping() -> bool
     for t in 0..PTIMER_CAP
         if g_ptimers.armed(t)
             return true
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if alarm_armed(i)
             return true
-        match g_tasks[i].kind
+        match g_run[i].kind
             RunKind.Waiting =>
-                if g_tasks[i].sleep_until > 0 and not g_tasks[i].retry
+                if g_run[i].sleep_until > 0 and not g_tasks[i].retry
                     return true
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
     false
@@ -5540,7 +5553,7 @@ fn host_progress()
 # there; any other call answers 0 for now.
 fn begin_sleep()
     let delay: u64 = (g_sleep_ms as u64) * (NS_PER_MS as u64)
-    g_tasks[g_cur].sleep_until = checked_add(now_ns(CLOCK_MONOTONIC), delay).unwrap_or(U64_MAX)
+    g_run[g_cur].sleep_until = checked_add(now_ns(CLOCK_MONOTONIC), delay).unwrap_or(U64_MAX)
     g_tasks[g_cur].wall_wake = g_wall_wake
     g_tasks[g_cur].wake = g_sleep_end
     g_tasks[g_cur].retry = false
@@ -5550,7 +5563,7 @@ fn begin_sleep()
 
 # Whether task `i` sleeps only until its call runs again.
 fn sleeps_to_rerun(i: i64) -> bool
-    if g_tasks[i].stopped or g_tasks[i].sleep_until <= 0
+    if g_tasks[i].stopped or g_run[i].sleep_until <= 0
         return false
     match g_tasks[i].wake
         SleepEnd.Rerun => true
@@ -5558,7 +5571,7 @@ fn sleeps_to_rerun(i: i64) -> bool
 
 # Task `i`'s sleep is over: the call returns 0, runs again, or times out.
 fn wake_from_sleep(i: i64)
-    g_tasks[i].kind = RunKind.Ready
+    set_kind(i, RunKind.Ready)
     g_tasks[i].retry = false
     match g_tasks[i].wake
         SleepEnd.Done => g_tasks[i].regs.rax = 0
@@ -5622,16 +5635,23 @@ fn masked_on(slot: i64, sig: i64) -> bool
 # death ends the guest, as its exit does.
 # Leave only the exit status for wait4. Keeping a dead child's pipe
 # ends until wait4 deadlocks a parent draining its output before wait.
-fn close_dead_files(slot: i64)
+# Whether a live task other than `slot` uses `slot`'s file table.
+fn files_shared(slot: i64) -> bool
     let owner: i64 = files_owner(slot)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if i == slot
             continue
-        match g_tasks[i].kind
+        match g_run[i].kind
             Ready | Running | Waiting =>
                 if files_owner(i) == owner
-                    return
+                    return true
             Free | Zombie => pass
+    false
+
+fn close_dead_files(slot: i64)
+    if files_shared(slot)
+        return
+    let owner: i64 = files_owner(slot)
     for fd in 0..FD_SLOTS
         let table: @&FdTable = @&g_tasks[owner].fds
         match table.close(fd as i64)
@@ -5645,11 +5665,11 @@ fn kill_task(slot: i64, sig: i64)
         return
     close_dead_files(slot)
     drop_waiter(slot)
-    g_tasks[slot].sleep_until = 0
+    g_run[slot].sleep_until = 0
     if not g_tasks[slot].thread
         g_reclocks.drop_owner(g_tasks[slot].tgid)
     g_tasks[slot].status = status_signaled(sig)
-    g_tasks[slot].kind = RunKind.Zombie
+    set_kind(slot, RunKind.Zombie)
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
     if g_tasks[slot].pid == INIT_PID and not g_tasks[slot].thread
@@ -5665,23 +5685,23 @@ struct HeldWait
 
 fn stop_task(slot: i64, sig: i64)
     let elsewhere: bool = running_elsewhere(slot)
-    let waiting: bool = match g_tasks[slot].kind
+    let waiting: bool = match g_run[slot].kind
         RunKind.Waiting => not g_tasks[slot].stopped
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => false
     if waiting
         let task: @Task = @g_tasks[slot]
-        g_tasks[slot].held = HeldWait { retry: task.retry, sleep_until: task.sleep_until }
+        g_tasks[slot].held = HeldWait { retry: task.retry, sleep_until: g_run[slot].sleep_until }
     else if not g_tasks[slot].stopped
         g_tasks[slot].held = HeldWait { retry: false, sleep_until: 0 }
     g_tasks[slot].stopped = true
-    g_tasks[slot].kind = RunKind.Waiting
+    set_kind(slot, RunKind.Waiting)
     g_tasks[slot].retry = false
-    g_tasks[slot].sleep_until = 0
+    g_run[slot].sleep_until = 0
     g_tasks[slot].unreported = ChildState.Stopped(sig)
     tell_parent_of_change(slot)
     # Still in ring 3 on its vCPU: bring it in, so it stops now.
     if elsewhere
-        kick_vcpu(g_tasks[slot].vcpu)
+        kick_vcpu(g_run[slot].vcpu)
 
 # A continued task takes up the wait its stop interrupted: a sleep keeps
 # its deadline, as Linux's restarted nanosleep does, and a call that waits
@@ -5691,9 +5711,9 @@ fn cont_task(slot: i64)
         g_tasks[slot].stopped = false
         let held: HeldWait = g_tasks[slot].held
         g_tasks[slot].retry = held.retry
-        g_tasks[slot].sleep_until = held.sleep_until
+        g_run[slot].sleep_until = held.sleep_until
         let waits: bool = held.retry or held.sleep_until > 0
-        g_tasks[slot].kind = if waits then RunKind.Waiting else RunKind.Ready
+        set_kind(slot, if waits then RunKind.Waiting else RunKind.Ready)
         if held.retry
             wake_retry()
         g_tasks[slot].unreported = ChildState.Continued
@@ -5709,10 +5729,10 @@ fn tell_parent_of_change(slot: i64)
         return
     if (g_tasks[sighand_of(parent)].actions[SIGCHLD_NUM as i64].flags & SA_NOCLDSTOP) == 0
         send_sigchld(parent, slot, g_tasks[slot].unreported)
-    match g_tasks[parent].kind
+    match g_run[parent].kind
         RunKind.Waiting =>
             if g_tasks[parent].retry
-                g_tasks[parent].kind = RunKind.Ready
+                set_kind(parent, RunKind.Ready)
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 # Every thread of process `group` ends, and its leader (or `slot`, when
@@ -5721,9 +5741,9 @@ fn tell_parent_of_change(slot: i64)
 # while the vCPUs run at once: that vCPU's CR3 holds its tables, so only
 # that vCPU may end it.
 fn running_elsewhere(slot: i64) -> bool
-    if g_tasks[slot].vcpu == g_cpu or not concurrent()
+    if g_run[slot].vcpu == g_cpu or not concurrent()
         return false
-    match g_tasks[slot].kind
+    match g_run[slot].kind
         RunKind.Running => true
         RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => false
 
@@ -5732,7 +5752,7 @@ fn running_elsewhere(slot: i64) -> bool
 # whichever comes first, before the tables can be freed under it.
 fn doom_task(slot: i64, sig: i64)
     g_tasks[slot].doom = sig
-    kick_vcpu(g_tasks[slot].vcpu)
+    kick_vcpu(g_run[slot].vcpu)
 
 # Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk.
 fn kick_vcpu(cpu: i64)
@@ -5756,12 +5776,12 @@ fn kill_process(group: i64, slot: i64, sig: i64)
     kill_task(leader, sig)
 
 fn stop_process(group: i64, sig: i64)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if task_live(i) and g_tasks[i].tgid == group
             stop_task(i, sig)
 
 fn cont_process(group: i64)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if task_live(i) and g_tasks[i].tgid == group
             cont_task(i)
 
@@ -5770,15 +5790,15 @@ fn cont_process(group: i64)
 # any other wait finds out when it runs again. An untimed futex wait runs
 # again after a handler with SA_RESTART, as Linux restarts it.
 fn interrupt_wait(slot: i64, sig: i64)
-    if g_tasks[slot].sleep_until > 0
+    if g_run[slot].sleep_until > 0
         let call: u64 = g_tasks[slot].regs.rax
         if g_tasks[slot].sleep_rem != 0
-            let until: u64 = g_tasks[slot].sleep_until
+            let until: u64 = g_run[slot].sleep_until
             let left: u64 = checked_sub(until, now_ns(CLOCK_MONOTONIC)).unwrap_or(0)
             g_tasks[slot].interrupted_ns = Some(left)
         let queue: bool = call == MQ_TIMEDSEND or call == MQ_TIMEDRECEIVE
         g_tasks[slot].retry = queue and sleeps_to_rerun(slot)
-        g_tasks[slot].sleep_until = 0
+        g_run[slot].sleep_until = 0
         if not g_tasks[slot].retry
             drop_waiter(slot)
             g_tasks[slot].regs.rax = EINTR as u64
@@ -5792,7 +5812,7 @@ fn interrupt_wait(slot: i64, sig: i64)
         else
             g_tasks[slot].regs.rax = EINTR as u64
     g_tasks[slot].sig_wait = 0
-    g_tasks[slot].kind = RunKind.Ready
+    set_kind(slot, RunKind.Ready)
 
 # A signal to the process of `slot`, as a timer or a limit sends it: one
 # of its threads that does not block it takes it, as on Linux.
@@ -5856,7 +5876,7 @@ fn queue_notice(slot: i64, item: Notice) -> NoticeFate
 fn apply_sig(slot: i64, sig: i64)
     if not task_ok(slot) or sig <= 0 or sig >= SIG_CAP
         return
-    match g_tasks[slot].kind
+    match g_run[slot].kind
         RunKind.Free | RunKind.Zombie => return
         RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
     # SIGCONT continues the process whatever becomes of the signal itself.
@@ -5876,14 +5896,14 @@ fn apply_sig(slot: i64, sig: i64)
     if caught_on(slot, sig)
         let bit: u64 = sig_bit(sig)
         g_tasks[slot].caught = g_tasks[slot].caught | bit
-        match g_tasks[slot].kind
+        match g_run[slot].kind
             RunKind.Waiting =>
                 if not g_tasks[slot].stopped
                     interrupt_wait(slot, sig)
             RunKind.Running =>
                 # Its handler starts when lxk next plants it: bring it in.
                 if running_elsewhere(slot)
-                    kick_vcpu(g_tasks[slot].vcpu)
+                    kick_vcpu(g_run[slot].vcpu)
             RunKind.Free | RunKind.Ready | RunKind.Zombie => pass
         return
     # A default action falls on the whole process.
@@ -5896,13 +5916,13 @@ fn apply_sig(slot: i64, sig: i64)
 # The terminal's signal (^C, ^Z) to its foreground group, sent by the
 # kernel and so to every task in it.
 fn signal_line_group(pgid: i64, sig: i64)
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if task_live(i) and not g_tasks[i].thread and picked(Pick.Group(pgid), i)
             let _sent: bool = to_process(g_tasks[i].tgid, sig, None)
 
 # True for a task that runs or can: not free, not a zombie.
 fn task_live(slot: i64) -> bool
-    match g_tasks[slot].kind
+    match g_run[slot].kind
         RunKind.Free | RunKind.Zombie => false
         RunKind.Ready | RunKind.Running | RunKind.Waiting => true
 
@@ -5937,7 +5957,7 @@ fn send_from_user(group: i64, sig: i64) -> bool
 fn signal_each(chosen: Pick, sig: i64) -> i64
     var found: bool = false
     var sent: bool = false
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if task_live(i) and not g_tasks[i].thread and picked(chosen, i)
             found = true
             if may_kill(i, sig)
@@ -6248,7 +6268,7 @@ fn free_thread(slot: i64)
     if not task_ok(slot)
         return
     drop_waiter(slot)
-    g_tasks[slot].kind = RunKind.Free
+    set_kind(slot, RunKind.Free)
     g_tasks[slot].thread = false
     g_tasks[slot].clear_tid = 0
     g_tasks[slot].pid = 0
@@ -6256,14 +6276,14 @@ fn free_thread(slot: i64)
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
     g_tasks[slot].unwaited = false
-    g_tasks[slot].sleep_until = 0
-    g_tasks[slot].vcpu = 0
+    g_run[slot].sleep_until = 0
+    g_run[slot].vcpu = 0
 
 fn alloc_task() -> i64
     reap_unwaited()
     var i: i64 = 0
     while i < g_task_cap
-        match g_tasks[i].kind
+        match g_run[i].kind
             RunKind.Free =>
                 if not slot_owned(i) and not stage_posted(i)
                     g_tasks[i].stage = StageState.Idle
@@ -6321,8 +6341,8 @@ fn allocate_pid() -> i64
         if g_next_pid == PID_LIMIT
             g_next_pid = 2
         var used: bool = false
-        for i in 0..g_task_cap
-            if g_tasks[i].kind != RunKind.Free
+        for i in 0..g_task_top
+            if g_run[i].kind != RunKind.Free
                 if g_tasks[i].pid == candidate or g_tasks[i].tgid == candidate
                     used = true
                 if g_tasks[i].pgid == candidate or g_tasks[i].sid == candidate
@@ -6364,9 +6384,17 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
                 free_tree(fresh, 0)
                 return stored
         None => pass
+    match g_tasks[child].fds.copy_from(g_fds)
+        Ok(_) => pass
+        Err(_) =>
+            match how
+                ForkKind.Copy =>
+                    drop_level(fresh, 0)
+                    free_tree(fresh, 0)
+                ForkKind.Borrow(_) => pass
+            return ENOMEM
     var regs: TaskRegs = g_tasks[g_cur].regs
     regs.rax = 0
-    g_tasks[child].fds.copy_from(g_fds)
     bump_pipes(g_fds)
     g_host_refs.hold_table(g_fds)
     hold_socks(g_fds)
@@ -6387,12 +6415,12 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].files = child
     g_tasks[child].sighand = child
     g_tasks[child].vm = child
-    g_tasks[child].vcpu = process_vcpu(how)
+    g_run[child].vcpu = process_vcpu(how)
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].unwaited = false
     g_tasks[child].unreported = ChildState.Running
-    g_tasks[child].sleep_until = 0
+    g_run[child].sleep_until = 0
     g_tasks[child].cr3 = fresh
     g_tasks[child].fs_base = fs
     g_tasks[child].brk = brk
@@ -6403,14 +6431,14 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
             if stack != 0
                 regs.rsp = stack
             g_tasks[child].vfork_parent = Some(g_cur)
-            g_tasks[g_cur].kind = RunKind.Waiting
+            set_kind(g_cur, RunKind.Waiting)
             g_tasks[g_cur].retry = false
             g_tasks[g_cur].regs.rax = pid as u64
     g_tasks[child].regs = regs
     g_tasks[child].cwd = g_tasks[g_cur].cwd
     copy_handlers(child, g_cur)
     inherit(child, g_cur)
-    g_tasks[child].kind = RunKind.Ready
+    set_kind(child, RunKind.Ready)
     pid
 
 const WUNTRACED: u64 = 2
@@ -6449,7 +6477,7 @@ fn release_task(idx: i64) -> i64
         release_lines(gone, 0, U64_MAX)
         drop_level(gone & PTE_ADDR, 0)
         free_tree(gone & PTE_ADDR, 0)
-    g_tasks[idx].kind = RunKind.Free
+    set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
     g_tasks[idx].tgid = 0
@@ -6464,7 +6492,7 @@ fn release_task(idx: i64) -> i64
     g_tasks[idx].files = 0
     g_tasks[idx].sighand = 0
     g_tasks[idx].vm = 0
-    g_tasks[idx].vcpu = 0
+    g_run[idx].vcpu = 0
     g_tasks[idx].cr3 = 0
     pid
 
@@ -6474,8 +6502,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
     reap_unwaited()
     if not task_ok(g_cur)
         return ECHILD
-    var rows: [TASK_CAP]WaitRow
-    let pick: WaitPick = wait_pick(g_cur, which_u as i64, options, @rows)
+    let pick: WaitPick = wait_pick(g_cur, which_u as i64, options, g_wait_rows)
     match pick
         WaitPick.Ready(idx) =>
             if usage_va != 0
@@ -6484,7 +6511,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
                 let wrote: i64 = put_rusage(usage_va, spent)
                 if wrote < 0
                     return wrote
-            match rows[idx].state
+            match g_wait_rows[idx].state
                 ChildState.Zombie => reap(idx, status_ptr)
                 ChildState.Stopped(sig) => report_change(idx, status_ptr, status_stopped(sig))
                 ChildState.Continued => report_change(idx, status_ptr, STATUS_CONTINUED)
@@ -6499,17 +6526,15 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
 # What wait4(`which`, `options`) by task `slot` finds, each task's row put
 # in `rows`.
 fn wait_pick(slot: i64, which: i64, options: u64, rows: [WaitRow]) -> WaitPick
-    var i: i64 = 0
-    while i < g_task_cap
-        let state: ChildState = match g_tasks[i].kind
+    for i in 0..g_task_top
+        let state: ChildState = match g_run[i].kind
             RunKind.Zombie => ChildState.Zombie
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 g_tasks[i].unreported
         let task: @Task = @g_tasks[i]
         rows[i] = WaitRow { pid: task.pid, ppid: task.ppid, pgid: task.pgid, state: state }
-        i += 1
     let wants: WaitFor = WaitFor { stopped: (options & WUNTRACED) != 0, continued: (options & WCONTINUED) != 0 }
-    pick_wait(rows[0..g_task_cap], g_tasks[slot].pid, g_tasks[slot].pgid, which, wants)
+    pick_wait(rows[0..g_task_top], g_tasks[slot].pid, g_tasks[slot].pgid, which, wants)
 
 # Whether task `slot`'s blocked call would still block if it ran now. A
 # call that can finish takes its result rather than EINTR, as on Linux: a
@@ -6518,8 +6543,7 @@ fn still_blocks(slot: i64) -> bool
     let regs: TaskRegs = g_tasks[slot].regs
     if regs.rax != LINUX_WAIT4
         return true
-    var rows: [TASK_CAP]WaitRow
-    let pick: WaitPick = wait_pick(slot, regs.rdi as i64, regs.rdx, @rows)
+    let pick: WaitPick = wait_pick(slot, regs.rdi as i64, regs.rdx, g_wait_rows)
     match pick
         WaitPick.Sleep => true
         WaitPick.Ready(_) => false
@@ -6681,7 +6705,7 @@ fn arm_exec(entry: u64, sp: u64)
 fn fail_exec() -> i64
     if task_ok(g_cur)
         g_tasks[g_cur].status = status_exited(127)
-        g_tasks[g_cur].kind = RunKind.Zombie
+        set_kind(g_cur, RunKind.Zombie)
         g_tasks[g_cur].retry = false
         wake_parent(g_cur)
     0
@@ -6823,8 +6847,8 @@ fn move_on_exec()
     # The new image's break and mappings are this vCPU's working copy: keep
     # them before the task leaves, as only its own vCPU keeps them after.
     keep_memory()
-    g_tasks[g_cur].vcpu = next_process_vcpu()
-    g_tasks[g_cur].kind = RunKind.Ready
+    g_run[g_cur].vcpu = next_process_vcpu()
+    set_kind(g_cur, RunKind.Ready)
     # This vCPU gives the task up, as a yield does: finish must not mark it
     # Running here again, where it no longer runs.
     g_handed = true
@@ -7081,8 +7105,8 @@ fn boot_task(elf_len: u64)
     g_next_pid = 2
     g_fg = 1
     g_elf_len = elf_len
-    g_tasks[0].kind = RunKind.Running
-    g_tasks[0].sched = SchedParam.normal()
+    set_kind(0, RunKind.Running)
+    g_run[0].sched = SchedParam.normal()
     g_tasks[0].limits = Limits.defaults(FD_SLOTS, STACK_LIMIT)
     g_tasks[0].locks = LockSet.empty()
     g_tasks[0].prots = ProtMap.empty()
@@ -7110,7 +7134,7 @@ fn boot_task(elf_len: u64)
     g_tasks[0].files = 0
     g_tasks[0].sighand = 0
     g_tasks[0].vm = 0
-    g_tasks[0].vcpu = 0
+    g_run[0].vcpu = 0
     g_tasks[0].cr3 = PT_GPA
     g_tasks[0].regs = fresh_regs()
     put_simd(@g_tasks[0].regs)
@@ -7377,14 +7401,19 @@ fn ready_here() -> bool
         return ready_on(g_cpu)
     anyone_ready()
 
-# True when vCPU `cpu` has a task ready to run.
+# True when vCPU `cpu` has a task ready to run. Every unlock asks, so it
+# visits only the runnable tasks.
 fn ready_on(cpu: i64) -> bool
-    for i in 0..g_task_cap
-        if g_tasks[i].vcpu == cpu
-            match g_tasks[i].kind
-                RunKind.Ready => return true
-                RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-    false
+    var runnable: RunIter = g_runnable.iter(g_task_top)
+    loop
+        match runnable.next()
+            Some(slot) =>
+                let run: @RunState = @g_run[slot]
+                if run.vcpu == cpu
+                    match run.kind
+                        RunKind.Ready => return true
+                        RunKind.Free | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
+            None => return false
 
 # Nothing to run here while another vCPU works: sleep in VmIdle, without
 # the lock, until a vCPU that readies a task here sends the IPI. The flag is
@@ -7436,7 +7465,7 @@ fn user_u32(va: u64) -> Option<u32>
     Some(bits as u32)
 
 fn park_futex(key: u64, bits: u64) -> i64
-    match park_waiter(@g_fwait, g_cur, key, bits, g_tasks[g_cur].sched.rank())
+    match park_waiter(g_fwait, g_cur, key, bits, g_run[g_cur].sched.rank())
         None => ENOMEM
         Some(_) =>
             park_for_read()
@@ -7497,7 +7526,7 @@ fn futex_lock_pi(uaddr: u64, timeout: u64, deadline: FutexClock, op: u64, trying
         Some(w) => w
         None => return EFAULT
     let key: u64 = futex_key(uaddr, op)
-    match pi_lock(word, self_pid() as u32, has_waiter(@g_fwait, key))
+    match pi_lock(word, self_pid() as u32, has_waiter(g_fwait, key))
         PiLock.Take(next) => if store_user_i32(uaddr, next as i64) < 0 then EFAULT else 0
         PiLock.Deadlock => EDEADLK
         PiLock.Wait(marked) =>
@@ -7518,10 +7547,10 @@ fn futex_unlock_pi(uaddr: u64, op: u64) -> i64
     if (word & FUTEX_TID_MASK) != (self_pid() as u32)
         return EPERM
     let key: u64 = futex_key(uaddr, op)
-    if plan_wake(@g_fwait, key, 1, 0, false, @g_wake_ids) == 0
+    if plan_wake(g_fwait, key, 1, 0, false, g_wake_ids) == 0
         return if store_user_i32(uaddr, 0) < 0 then EFAULT else 0
     let next: i64 = g_wake_ids[0]
-    let handed: u32 = pi_handoff(g_tasks[next].pid as u32, has_waiter(@g_fwait, key))
+    let handed: u32 = pi_handoff(g_tasks[next].pid as u32, has_waiter(g_fwait, key))
     if store_user_i32(uaddr, handed as i64) < 0
         return EFAULT
     wake_listed(1)
@@ -7529,7 +7558,7 @@ fn futex_unlock_pi(uaddr: u64, op: u64) -> i64
 
 fn futex_wake(key: u64, val: u64, bits: u64, use_bits: bool) -> i64
     let limit: i64 = (val as u32) as i64
-    let n: i64 = plan_wake(@g_fwait, key, limit, bits, use_bits, @g_wake_ids)
+    let n: i64 = plan_wake(g_fwait, key, limit, bits, use_bits, g_wake_ids)
     wake_listed(n)
     n
 
@@ -7551,7 +7580,9 @@ fn futex_requeue(cmd: FutexCmd, op: u64, uaddr: u64, val: u64, move_n: u64, uadd
         FutexCmd.LockPi | FutexCmd.UnlockPi | FutexCmd.TrylockPi | FutexCmd.LockPi2 => pass
     let wake_n: i64 = (val as u32) as i64
     let moved_n: i64 = (move_n as u32) as i64
-    let moved: MoveCount = plan_requeue(@g_fwait, futex_key(uaddr, op), futex_key(uaddr2, op), wake_n, moved_n, @g_wake_ids)
+    let from: u64 = futex_key(uaddr, op)
+    let to: u64 = futex_key(uaddr2, op)
+    let moved: MoveCount = plan_requeue(g_fwait, from, to, wake_n, moved_n, g_wake_ids)
     wake_listed(moved.woken)
     match cmd
         FutexCmd.Requeue => moved.woken
@@ -7610,7 +7641,9 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             if ask.share_files
                 files = files_owner(g_cur)
             else
-                g_tasks[child].fds.copy_from(g_fds)
+                match g_tasks[child].fds.copy_from(g_fds)
+                    Ok(_) => pass
+                    Err(_) => return ENOMEM
                 bump_pipes(g_fds)
                 g_host_refs.hold_table(g_fds)
                 hold_socks(g_fds)
@@ -7626,12 +7659,12 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].files = files
             g_tasks[child].sighand = sighand_of(g_cur)
             g_tasks[child].vm = g_tasks[g_cur].vm
-            g_tasks[child].vcpu = thread_vcpu()
+            g_run[child].vcpu = thread_vcpu()
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
             g_tasks[child].unwaited = false
             g_tasks[child].unreported = ChildState.Running
-            g_tasks[child].sleep_until = 0
+            g_run[child].sleep_until = 0
             g_tasks[child].status = 0
             g_tasks[child].cr3 = g_tasks[g_cur].cr3
             g_tasks[child].fs_base = fs
@@ -7645,15 +7678,15 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             if ask.parent_settid
                 let wrote: i64 = store_user_i32(ask.parent_tid, pid)
                 if wrote < 0
-                    g_tasks[child].kind = RunKind.Free
+                    set_kind(child, RunKind.Free)
                     return wrote
             if ask.child_settid
                 let wrote_child: i64 = store_user_i32(ask.child_tid, pid)
                 if wrote_child < 0
-                    g_tasks[child].kind = RunKind.Free
+                    set_kind(child, RunKind.Free)
                     return wrote_child
-            g_tasks[child].kind = RunKind.Ready
-            g_last_cpu = g_tasks[child].vcpu
+            set_kind(child, RunKind.Ready)
+            g_last_cpu = g_run[child].vcpu
             pid
 
 # The vCPU a new thread runs on: the next one while the vCPUs take turns;
@@ -7661,14 +7694,14 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
 # tables on the vCPU that runs it and has no TLB shootdown for another.
 fn thread_vcpu() -> i64
     if concurrent()
-        return g_tasks[g_cur].vcpu
+        return g_run[g_cur].vcpu
     next_cpu(g_last_cpu, g_cpu_count)
 
 # The vCPU a forked process runs on: its parent's, unless the vCPUs run at
 # once and it copies the parent's memory, when it takes the next vCPU (its
 # tables are its own). A vfork child borrows the parent's tables and stays.
 fn process_vcpu(how: ForkKind) -> i64
-    let parent: i64 = g_tasks[g_cur].vcpu
+    let parent: i64 = g_run[g_cur].vcpu
     if not concurrent()
         return parent
     match how
@@ -7691,7 +7724,7 @@ fn sched_target(pid_arg: u64) -> Result<i64, i64>
     let slot: i64 = find_pid(pid)
     if not task_ok(slot)
         return Err(ESRCH)
-    match g_tasks[slot].kind
+    match g_run[slot].kind
         RunKind.Zombie | RunKind.Free => Err(ESRCH)
         RunKind.Ready | RunKind.Running | RunKind.Waiting => Ok(slot)
 
@@ -7721,7 +7754,7 @@ fn read_priority(va: u64) -> Result<i64, i64>
 fn apply_sched(target: i64, want: SchedParam) -> i64
     if not sched_permitted(target, @want)
         return EPERM
-    g_tasks[target].sched = want
+    g_run[target].sched = want
     0
 
 # sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler,
@@ -7737,7 +7770,7 @@ fn sched_call(nr: u64, a1: u64, a2: u64, a3: u64) -> i64
     let target: i64 = match sched_target(a1)
         Ok(t) => t
         Err(e) => return e
-    let now: SchedParam = g_tasks[target].sched
+    let now: SchedParam = g_run[target].sched
     if nr == LINUX_SCHED_GETSCHEDULER
         return now.policy.number() | (if now.reset_on_fork then RESET_ON_FORK as i64 else 0)
     if nr == LINUX_SCHED_GETPARAM
@@ -7769,7 +7802,7 @@ fn sched_call(nr: u64, a1: u64, a2: u64, a3: u64) -> i64
 
 fn linux_yield() -> i64
     if task_ok(g_cur)
-        g_tasks[g_cur].kind = RunKind.Ready
+        set_kind(g_cur, RunKind.Ready)
         g_tasks[g_cur].regs.rax = 0
         g_tasks[g_cur].retry = false
     g_handed = true
@@ -7925,36 +7958,72 @@ fn expire_cpu_timers(i: i64)
 # The thread group leader owns ITIMER_REAL. Fork starts disarmed and
 # exec preserves the timer. Only sample the host clock for armed timers.
 fn alarm_armed(i: i64) -> bool
-    match g_tasks[i].kind
+    match g_run[i].kind
         RunKind.Free | RunKind.Zombie => false
         RunKind.Ready | RunKind.Running | RunKind.Waiting => g_tasks[i].real_timer.deadline_ns.is_some()
 
+# Whether process leader `i` has a CPU timer armed or a CPU limit.
+fn cpu_watched(i: i64) -> bool
+    for k in 0..CPU_TIMERS
+        if g_tasks[i].cpu_timers[k].deadline_ns.is_some()
+            return true
+    g_tasks[i].limits.cpu_limited()
+
+# The earliest monotonic time a task's alarm or CPU timer can come due.
+# Until then expire_timers need not visit the task slots; 0 sends the next
+# call through them all.
+var g_timers_due: u64
+
+# A task's alarm, interval timer or limit changed: the next expire_timers
+# visits every task.
+fn timers_changed()
+    g_timers_due = 0
+
 fn expire_timers()
-    var sample: Option<u64> = None
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    expire_sleeps(now)
+    if now >= g_timers_due
+        g_timers_due = expire_task_timers(now)
+    expire_posix_timers()
+
+# End every sleep that is due at `now`. A host wakeup may arrive early for
+# input, or late after another task ran: only the monotonic clock
+# determines elapsed time.
+fn expire_sleeps(now: u64)
     for i in 0..g_task_top
-        # A host wakeup may arrive early for input, or late after another
-        # task ran. Only the monotonic clock determines elapsed time.
-        if g_tasks[i].sleep_until != 0 and not g_tasks[i].stopped and not g_tasks[i].retry
-            match g_tasks[i].kind
-                RunKind.Waiting =>
-                    if sample.is_none()
-                        sample = Some(now_ns(CLOCK_MONOTONIC))
-                    if g_tasks[i].sleep_until <= sample.unwrap_or(0)
-                        g_tasks[i].sleep_until = 0
-                        wake_from_sleep(i)
-                _ => pass
-        if alarm_armed(i)
-            if sample.is_none()
-                sample = Some(now_ns(CLOCK_MONOTONIC))
-            if g_tasks[i].real_timer.expire(sample.unwrap_or(0)) > 0
-                signal_process(i, SIGALRM_NUM)
-        match g_tasks[i].kind
+        let until: u64 = g_run[i].sleep_until
+        if until != 0 and until <= now and g_run[i].kind == RunKind.Waiting
+            if not g_tasks[i].stopped and not g_tasks[i].retry
+                g_run[i].sleep_until = 0
+                wake_from_sleep(i)
+
+# Fire every task's due alarm and CPU timers, and hold it to its CPU limit.
+# Returns the earliest time one can come due next: `now` itself while a
+# process has a CPU timer or limit, since a thread's time is charged only
+# as it gives way.
+fn expire_task_timers(now: u64) -> u64
+    var due: u64 = U64_MAX
+    for i in 0..g_task_top
+        let next: u64 = expire_alarm(i, now)
+        if next < due
+            due = next
+        match g_run[i].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if not g_tasks[i].thread
                     expire_cpu_timers(i)
                     enforce_cpu_limit(i)
+                    if cpu_watched(i)
+                        due = now
             RunKind.Free | RunKind.Zombie => pass
-    expire_posix_timers()
+    due
+
+# Fire task `i`'s alarm when it is due. When it comes due next, or U64_MAX.
+fn expire_alarm(i: i64, now: u64) -> u64
+    if not alarm_armed(i)
+        return U64_MAX
+    if g_tasks[i].real_timer.expire(now) > 0
+        signal_process(i, SIGALRM_NUM)
+    g_tasks[i].real_timer.deadline_ns.unwrap_or(U64_MAX)
 
 fn timeval_ns(raw: [u8], at: i64) -> Option<u64>
     let usec: u64 = u64_at(raw, at + 8)
@@ -7971,6 +8040,7 @@ fn linux_itimer(nr: u64, which: u64, new_va: u64, old_va: u64) -> i64
     if not task_ok(slot)
         return ESRCH
     let now: u64 = now_ns(CLOCK_MONOTONIC)
+    timers_changed()
     if nr == LINUX_ALARM
         return g_tasks[slot].real_timer.alarm(now, which as u32) as i64
     if which > (CPU_TIMERS as u64)
@@ -8096,9 +8166,9 @@ fn linux_epoll_create(flags: u64) -> i64
         Ok(fd) =>
             g_fds.set_cloexec(fd, (flags & EPOLL_CLOEXEC) != 0)
             fd
-        Err(_) =>
+        Err(fail) =>
             let _freed: bool = g_epolls.release(id)
-            EMFILE
+            fd_errno(fail)
 
 # The epoll instance behind guest `fd`: its id, or EBADF / EINVAL.
 fn epoll_id(fd: u64) -> Result<i64, i64>
@@ -8346,11 +8416,11 @@ fn apply_ring()
                     continue
                 let task: i64 = slot.task as i64
                 if task_ok(task)
-                    match g_tasks[task].kind
+                    match g_run[task].kind
                         RunKind.Waiting =>
                             g_tasks[task].regs.rax = slot.result as u64
                             g_tasks[task].retry = false
-                            g_tasks[task].kind = RunKind.Ready
+                            set_kind(task, RunKind.Ready)
                         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
     if closed
         post_closes()
@@ -9232,9 +9302,9 @@ fn linux_socket(domain: u64, kind: u64) -> i64
         Ok(fd) =>
             g_fds.set_cloexec(fd, (kind & SOCK_CLOEXEC) != 0)
             fd
-        Err(_) =>
+        Err(fail) =>
             let _freed: bool = drop_sock(id)
-            EMFILE
+            fd_errno(fail)
 
 # A stream connects on the host, and the call waits for the handshake. A
 # datagram socket only remembers its peer.
@@ -9624,9 +9694,9 @@ fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u
         None => pass
     let fd: i64 = match g_fds.install_socket(into)
         Ok(n) => n
-        Err(_) =>
+        Err(fail) =>
             let _freed: bool = drop_sock(into)
-            return EMFILE
+            return fd_errno(fail)
     g_fds.set_cloexec(fd, (flags & SOCK_CLOEXEC) != 0)
     let named: i64 = write_sockaddr(addr_va, len_va, peer)
     if named < 0
@@ -9952,7 +10022,7 @@ fn load_user_u64(va: u64) -> Result<u64, i64>
 # The live threads of thread group `tgid`.
 fn threads_of(tgid: i64) -> i64
     var n: i64 = 0
-    for i in 0..TASK_CAP
+    for i in 0..g_task_top
         if task_live(i) and g_tasks[i].tgid == tgid
             n += 1
     n
@@ -9968,7 +10038,7 @@ fn task_view(slot: i64) -> TaskView
     }
 
 fn proc_state(slot: i64) -> ProcState
-    match g_tasks[slot].kind
+    match g_run[slot].kind
         RunKind.Zombie => ProcState.Zombie
         RunKind.Free | RunKind.Ready | RunKind.Running =>
             if g_tasks[slot].stopped then ProcState.Stopped else ProcState.Running
@@ -10165,7 +10235,7 @@ fn hold_objects(table: @FdTable)
 # The new task's ids and prctl state come from `parent`. The parent-death
 # signal is the parent's own and is not inherited.
 fn inherit(child: i64, parent: i64)
-    g_tasks[child].sched = g_tasks[parent].sched.after_fork()
+    g_run[child].sched = g_run[parent].sched.after_fork()
     g_tasks[child].limits = g_tasks[parent].limits
     g_tasks[child].affinity = g_tasks[parent].affinity
     g_tasks[child].locks = LockSet.empty()
@@ -10218,7 +10288,7 @@ fn orphan_children(slot: i64)
     for i in 0..g_task_top
         if g_tasks[i].ppid != pid or g_tasks[i].tgid == g_tasks[slot].tgid
             continue
-        match g_tasks[i].kind
+        match g_run[i].kind
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if g_tasks[i].persona.pdeathsig != 0
@@ -10445,9 +10515,9 @@ fn install_obj(obj: Obj, nonblocking: bool, cloexec: bool) -> i64
         Ok(fd) =>
             g_fds.set_cloexec(fd, cloexec)
             fd
-        Err(_) =>
+        Err(fail) =>
             let _freed: bool = g_objs.release(id)
-            EMFILE
+            fd_errno(fail)
 
 # XSI shared memory. A segment is a MemoryFile in g_segs; an attachment
 # maps its pages shared, and g_maps finds it again for shmdt, a fork, an
@@ -10778,8 +10848,8 @@ fn mq_notify(q: i64, va: u64) -> i64
 fn mq_deliver(q: i64)
     # A blocked receiver takes precedence over the one-shot notification.
     # Leave the registration armed for the next empty-to-nonempty change.
-    for i in 0..g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Waiting | RunKind.Ready =>
                 if g_tasks[i].mq_receiver.unwrap_or(-1) == q and not g_tasks[i].stopped
                     return
@@ -10973,8 +11043,8 @@ fn timer_clock(id: u64) -> Option<i64>
 
 # Whether thread group `group` has a task that is not a zombie.
 fn group_alive(group: i64) -> bool
-    for i in 0..g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if g_tasks[i].tgid == group
                     return true
@@ -11004,11 +11074,11 @@ fn takes_signal(slot: i64, sig: i64) -> bool
 fn group_target(group: i64) -> Option<i64>
     let leader: i64 = find_pid(group)
     if task_ok(leader)
-        match g_tasks[leader].kind
+        match g_run[leader].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting => return Some(leader)
             RunKind.Free | RunKind.Zombie => pass
-    for i in 0..g_task_cap
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if g_tasks[i].tgid == group
                     return Some(i)
@@ -11435,8 +11505,8 @@ fn set_creds(creds: Creds)
     if not task_ok(g_cur)
         return
     let group: i64 = g_tasks[g_cur].tgid
-    for i in 0..TASK_CAP
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if g_tasks[i].tgid == group
                     g_tasks[i].creds = creds
@@ -11597,15 +11667,17 @@ fn linux_prlimit(pid: u64, resource: u64, new_va: u64, old_va: u64) -> i64
         let privileged: bool = g_tasks[g_cur].creds.privileged()
         let taken: Result<(), LimitError> = g_tasks[g_cur].limits.set(resource, want, privileged)
         match taken
-            Ok(_) => share_limits()
+            Ok(_) =>
+                share_limits()
+                timers_changed()
             Err(e) => return limit_errno(e)
     store_limit(old_va, old)
 
 # Copy the caller's limits to the other threads of its process.
 fn share_limits()
     let tgid: i64 = self_tgid()
-    for i in 0..TASK_CAP
-        match g_tasks[i].kind
+    for i in 0..g_task_top
+        match g_run[i].kind
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 if i != g_cur and g_tasks[i].tgid == tgid
                     g_tasks[i].limits = g_tasks[g_cur].limits
@@ -12417,8 +12489,8 @@ pub fn lxk_on_tick() -> i64
     capture()
     if task_ok(g_cur)
         g_tasks[g_cur].retry = false
-        g_tasks[g_cur].kind = RunKind.Ready
-        g_handed = g_tasks[g_cur].sched.sliced()
+        set_kind(g_cur, RunKind.Ready)
+        g_handed = g_run[g_cur].sched.sliced()
     apply_ring()
     # A task that never enters lxk leaves the terminal unread: its slice
     # end reads it, so a Ctrl-C reaches a busy loop.
@@ -12455,7 +12527,7 @@ pub fn lxk_on_ipi() -> i64
     if doomed()
         end_doomed()
     else
-        match g_tasks[g_cur].kind
+        match g_run[g_cur].kind
             RunKind.Running => plant(g_cur)
             RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => schedule()
     arm_slice()
@@ -12468,7 +12540,7 @@ pub fn lxk_on_ipi() -> i64
 fn contended() -> bool
     if anyone_sleeping() or busy_elsewhere()
         return true
-    for i in 0..g_task_cap
+    for i in 0..g_task_top
         if i != g_cur
             match kind_on_cpu(i)
                 RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
@@ -12489,9 +12561,9 @@ fn arm_slice()
 fn busy_elsewhere() -> bool
     if concurrent()
         return awaits_first_entry()
-    for i in 0..g_task_cap
-        if g_tasks[i].vcpu != g_cpu
-            match g_tasks[i].kind
+    for i in 0..g_task_top
+        if g_run[i].vcpu != g_cpu
+            match g_run[i].kind
                 RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
                 RunKind.Free | RunKind.Zombie => pass
     false
@@ -12736,8 +12808,31 @@ fn adopt_plan(guest_bytes: u64) -> bool
         page += PAGE
     g_refs = plan.refs_gpa as *i64
     g_arena_used = plan.arena_map_gpa as *u8
+    carve_rows(plan.sched_gpa, plan.tasks)
     g_cow_used = plan.cow_map_gpa as *u8
+    let slots: i64 = plan.fd_chunks * FD_CHUNK
+    let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
+    let taken: Span<bool> = Span<bool> { ptr: plan.fd_map_gpa as *bool, len: plan.fd_chunks }
+    g_fd_chunks = FdChunks.over(store, taken)
+    for slot in 0..plan.tasks
+        g_tasks[slot].fds = FdTable.over(g_fd_chunks)
     true
+
+# The per-task tables, one after another in the plan's `tasks` scheduler
+# rows from `gpa`, which adopt_plan has zeroed: every task Free, no futex
+# waiter. Each entry is a multiple of 8 bytes, so each table stays aligned,
+# and test_memplan proves a row holds one entry of each.
+fn carve_rows(gpa: u64, tasks: i64)
+    var at: u64 = gpa
+    g_run = span_from_ptr<RunState>(at as *RunState, tasks)
+    at += (tasks as u64) * (sizeof(RunState) as u64)
+    g_fwait = span_from_ptr<Waiter>(at as *Waiter, tasks)
+    at += (tasks as u64) * (sizeof(Waiter) as u64)
+    g_wait_rows = span_from_ptr<WaitRow>(at as *WaitRow, tasks)
+    at += (tasks as u64) * (sizeof(WaitRow) as u64)
+    g_ranked = span_from_ptr<Ranked>(at as *Ranked, tasks)
+    at += (tasks as u64) * (sizeof(Ranked) as u64)
+    g_wake_ids = span_from_ptr<i64>(at as *i64, tasks)
 
 # The setup's binds into g_binds. False when one does not read or fit.
 fn adopt_binds(setup_page: Span<u8>) -> bool
@@ -12819,7 +12914,9 @@ fn boot_guest() -> i64
     g_break = GuestBreak.start(pair_brk, USER_HI)
     g_anon = g_plan.anon_space()
     g_fds = @g_tasks[0].fds
-    g_fds.reset_stdio()
+    match g_fds.reset_stdio()
+        Ok(_) => pass
+        Err(_) => return stop()
     for read_index in 0..READ_LIMIT
         g_reads[read_index] = None
     for sock_index in 0..SOCK_CAP

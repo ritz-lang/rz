@@ -6,13 +6,15 @@
 # may take 950 ms of each second on a CPU: past that they are throttled,
 # ranked below every other, until the period renews. Among equals a yield,
 # or the end of a sliced task's turn, passes the CPU to the next one in
-# table order.
+# table order. A RunSet keeps which tasks can run, so choosing among a
+# thousand mostly sleeping ones visits only those.
 
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import lib.layout { U64_MAX }
+import lib.memplan { TASK_CAP }
 import lib.proc { NextRun, RunKind }
 
 # sched_setscheduler's flag: the child of a fork runs under the normal policy.
@@ -158,32 +160,96 @@ fn runnable(kind: RunKind) -> bool
         Ready | Running => true
         Free | Waiting | Zombie => false
 
-# The task to run among `kinds`, ranked by `ranks` (one per task). The
-# current task stays unless a ready task outranks it. With `yielding` it
-# goes behind its equals: the first ready one of its rank after it, in table
-# order and wrapping, runs instead. Idle when nobody is runnable.
-pub fn next_ranked(kinds: [RunKind], ranks: [i64], current: i64, yielding: bool) -> NextRun
-    let count: i64 = if kinds.len < ranks.len then kinds.len else ranks.len
-    var best: i64 = -1
-    var best_rank: i64 = 0
-    for i in 0..count
-        if runnable(kinds[i]) and (best < 0 or ranks[i] > best_rank)
-            best = i
-            best_rank = ranks[i]
-    if best < 0
+const BITS: i64 = 64
+const RUN_WORDS: i64 = (TASK_CAP + BITS - 1) / BITS
+
+# Which task slots can run (are Ready or Running), a bit a slot.
+pub struct RunSet
+    words: [RUN_WORDS]u64
+
+impl RunSet
+    pub fn empty() -> RunSet
+        RunSet { words: [0; RUN_WORDS] }
+
+    # Task `slot` is now `kind`. A slot outside the table is ignored.
+    pub fn note(self: @&RunSet, slot: i64, kind: RunKind)
+        if slot < 0 or slot >= TASK_CAP
+            return
+        let w: i64 = slot / BITS
+        let bit: u64 = (1 as u64) << ((slot % BITS) as u64)
+        if runnable(kind)
+            self.words[w] = self.words[w] | bit
+        else
+            self.words[w] = self.words[w] & ~bit
+
+    # The runnable slots below `top`, in increasing order.
+    pub fn iter(self: @RunSet, top: i64) -> RunIter
+        let end: i64 = if top < TASK_CAP then top else TASK_CAP
+        RunIter { words: self.words, slot: 0, end: end }
+
+# The slots of a RunSet as it was when the iterator was made.
+pub struct RunIter
+    words: [RUN_WORDS]u64
+    slot: i64                   # the next slot to look at
+    end: i64
+
+impl RunIter
+    pub fn next(self: @&RunIter) -> Option<i64>
+        while self.slot < self.end
+            let w: i64 = self.slot / BITS
+            let rest: u64 = self.words[w] >> ((self.slot % BITS) as u64)
+            if rest == 0
+                self.slot = (w + 1) * BITS
+            else
+                let at: i64 = self.slot
+                self.slot += 1
+                if (rest & 1) == 1
+                    return Some(at)
+        None
+
+# What the scheduler reads of a task on every pass over them all, kept
+# apart from the task's slot so that a pass touches a few pages rather than
+# one for each task. lxk's g_run[i] is task slot i's.
+pub struct RunState
+    kind: RunKind
+    vcpu: i64
+    sleep_until: u64        # the monotonic time a sleep ends; 0 when none
+    sched: SchedParam       # policy and static priority
+
+# A runnable task slot and the rank it runs at.
+pub struct Ranked
+    slot: i64
+    rank: i64
+
+# The task to run among the runnable ones of a table of `top` tasks,
+# `ready`, in increasing slot order. The current task stays unless a ready
+# task outranks it. With `yielding` it goes behind its equals: the first
+# ready one of its rank after it, in table order and wrapping, runs
+# instead. Idle when nobody is runnable.
+pub fn next_ranked(ready: [Ranked], top: i64, current: i64, yielding: bool) -> NextRun
+    let count: i64 = ready.len
+    if count == 0
         return NextRun.Idle
-    let here: bool = current >= 0 and current < count and runnable(kinds[current])
-    if here and ranks[current] == best_rank
+    var best_rank: i64 = ready[0].rank
+    var at: i64 = -1
+    for k in 0..count
+        if ready[k].rank > best_rank
+            best_rank = ready[k].rank
+        if ready[k].slot == current
+            at = k
+    if at >= 0 and ready[at].rank == best_rank
         if not yielding
             return NextRun.Same
         for step in 1..count
-            let i: i64 = (current + step) % count
-            if runnable(kinds[i]) and ranks[i] == best_rank
-                return NextRun.Other(i)
+            let k: i64 = (at + step) % count
+            if ready[k].rank == best_rank
+                return NextRun.Other(ready[k].slot)
         return NextRun.Same
-    let start: i64 = if current >= 0 and current < count then current else 0
-    for step in 1..count + 1
-        let i: i64 = (start + step) % count
-        if runnable(kinds[i]) and ranks[i] == best_rank
-            return NextRun.Other(i)
-    NextRun.Other(best)
+    let start: i64 = if current >= 0 and current < top then current else 0
+    for k in 0..count
+        if ready[k].slot > start and ready[k].rank == best_rank
+            return NextRun.Other(ready[k].slot)
+    for k in 0..count
+        if ready[k].rank == best_rank
+            return NextRun.Other(ready[k].slot)
+    unreachable("best_rank is the rank of a runnable slot")

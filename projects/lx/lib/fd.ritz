@@ -59,8 +59,9 @@ pub enum MapDenied
 # Why a slot was not installed or closed.
 pub enum FdFail
     Bad
-    Full
+    Full                    # every descriptor is live: EMFILE
     Long
+    Exhausted               # the chunk pool has no chunk for it: ENFILE
 
 # What closing a slot asks the caller to do with the host.
 pub enum ClosePlan
@@ -84,7 +85,8 @@ pub enum DupResult
     Same
     Replaced(ClosePlan)
 
-struct FdSlot
+# One descriptor's slot.
+pub struct FdSlot
     kind: FdKind
     host: i64
     node: u8                # a Synth slot's Node
@@ -100,294 +102,404 @@ struct FdSlot
     path_len: i64
     path: [GUEST_PATH_CAP]u8
 
-# FD_CAP slots. `with_stdio` marks the first three.
+impl FdSlot
+    # A free slot.
+    pub fn empty() -> FdSlot
+        FdSlot {
+            kind: FdKind.Empty, host: 0, node: 0, pos: 0, pipe_id: 0, pipe_end: 0, pipe_out: 0,
+            sock: 0, obj: 0, epoll: 0, cloexec: false, access: FdAccess.Neither, path_len: 0,
+            path: [0; GUEST_PATH_CAP],
+        }
+
+# Descriptors per chunk. A table takes memory a chunk at a time, so a
+# process that uses a few descriptors holds one chunk, not FD_CAP slots.
+pub const FD_CHUNK: i64 = 16
+pub const FD_CHUNKS: i64 = FD_CAP / FD_CHUNK
+
+# Bytes of pool memory one chunk takes.
+pub fn fd_chunk_bytes() -> u64
+    (FD_CHUNK as u64) * (sizeof(FdSlot) as u64)
+
+# The pool every table's chunks come from: FD_CHUNK slots a chunk in
+# `store`, and in `taken` whether a table holds each. A view, copied into
+# every table over it: the memory it views outlives them all.
+pub struct FdChunks
+    store: [FdSlot]
+    taken: [bool]
+
+impl FdChunks
+    # A pool of as many whole chunks as both `store` and `taken` hold.
+    pub fn over(store: [FdSlot], taken: [bool]) -> FdChunks
+        let fit: i64 = store.len / FD_CHUNK
+        let count: i64 = if fit < taken.len then fit else taken.len
+        FdChunks { store: store[0..count * FD_CHUNK], taken: taken[0..count] }
+
+    # Chunks no table holds.
+    pub fn free(self: @FdChunks) -> i64
+        var n: i64 = 0
+        for held in self.taken
+            if not held
+                n += 1
+        n
+
+    # A chunk of free slots, or None when every chunk is held.
+    fn take(self: @&FdChunks) -> Option<i64>
+        for chunk in 0..self.taken.len
+            if not self.taken[chunk]
+                self.taken[chunk] = true
+                let base: i64 = chunk * FD_CHUNK
+                for i in base..(base + FD_CHUNK)
+                    self.store[i] = FdSlot.empty()
+                return Some(chunk)
+        None
+
+    fn give(self: @&FdChunks, chunk: i64)
+        self.taken[chunk] = false
+
+# A descriptor and the index of its slot in the pool's store.
+struct FdAt
+    fd: i64
+    at: i64
+
+# Up to FD_CAP descriptors, their slots in chunks of `chunks`.
 pub struct FdTable
-    slots: [FD_CAP]FdSlot
+    chunks: FdChunks
+    held: [FD_CHUNKS]Option<i64>   # the chunk of descriptors c*FD_CHUNK on; None while they are all free
 
 fn in_table(fd: i64) -> bool
     fd >= 0 and fd < FD_CAP
 
 impl FdTable
-    # Descriptors 0, 1 and 2 refer to the host's own.
-    pub fn with_stdio() -> FdTable
-        var table: FdTable = FdTable {}
-        var i: i64 = 0
-        while i < 3
-            table.slots[i].kind = FdKind.Stdio
-            table.slots[i].host = i
-            i += 1
-        table
+    # A table with no descriptor, whose chunks come from `chunks`.
+    pub fn over(chunks: FdChunks) -> FdTable
+        FdTable { chunks: chunks, held: [None; FD_CHUNKS] }
 
-    # This table as with_stdio makes it, without a copy of the table: lxk's
-    # tables are too large for its stack.
-    pub fn reset_stdio(self: @&FdTable)
-        for i in 0..FD_CAP
-            self.clear(i)
-            self.slots[i].access = FdAccess.Neither
-            if i < 3
-                self.slots[i].kind = FdKind.Stdio
-                self.slots[i].host = i
+    # Descriptors 0, 1 and 2 refer to the host's own. Err(Exhausted) when
+    # `chunks` has no chunk for them.
+    pub fn with_stdio(chunks: FdChunks) -> Result<FdTable, FdFail>
+        var table: FdTable = FdTable.over(chunks)
+        table.reset_stdio()?
+        Ok(table)
 
-    # Every slot of `src`, slot by slot, in place of this table's.
-    pub fn copy_from(self: @&FdTable, src: @FdTable)
-        for i in 0..FD_CAP
-            self.slots[i] = src.slots[i]
+    # This table as with_stdio makes it, in place. What its descriptors
+    # named is the caller's to release first.
+    pub fn reset_stdio(self: @&FdTable) -> Result<(), FdFail>
+        self.release()
+        for fd in 0..3
+            let at: i64 = self.claim(fd)?
+            self.chunks.store[at].kind = FdKind.Stdio
+            self.chunks.store[at].host = fd
+        Ok(())
+
+    # Every descriptor of `src`, in chunks of this table's own, in place
+    # of this table's. Err(Exhausted) leaves this table with none.
+    pub fn copy_from(self: @&FdTable, src: @FdTable) -> Result<(), FdFail>
+        self.release()
+        match self.copy_chunks(src)
+            Ok(_) => Ok(())
+            Err(fail) =>
+                self.release()
+                Err(fail)
+
+    fn copy_chunks(self: @&FdTable, src: @FdTable) -> Result<(), FdFail>
+        for c in 0..FD_CHUNKS
+            match src.held[c]
+                Some(from) =>
+                    let to: i64 = self.claim(c * FD_CHUNK)?
+                    let base: i64 = from * FD_CHUNK
+                    for i in 0..FD_CHUNK
+                        self.chunks.store[to + i] = src.chunks.store[base + i]
+                None => pass
+        Ok(())
+
+    # Give back every chunk: no descriptor is left.
+    fn release(self: @&FdTable)
+        for c in 0..FD_CHUNKS
+            match self.held[c]
+                Some(chunk) =>
+                    self.chunks.give(chunk)
+                    self.held[c] = None
+                None => pass
+
+    # The store index of `fd`'s slot, or None when `fd` is outside the
+    # table or no chunk holds it (it is free).
+    fn at(self: @FdTable, fd: i64) -> Option<i64>
+        if not in_table(fd)
+            return None
+        match self.held[fd / FD_CHUNK]
+            Some(chunk) => Some(chunk * FD_CHUNK + fd % FD_CHUNK)
+            None => None
+
+    # The store index of `fd`'s slot, taking a chunk for it when it has
+    # none. `fd` is in the table.
+    fn claim(self: @&FdTable, fd: i64) -> Result<i64, FdFail>
+        let c: i64 = fd / FD_CHUNK
+        let chunk: i64 = match self.held[c]
+            Some(held) => held
+            None =>
+                let fresh: i64 = match self.chunks.take()
+                    Some(taken) => taken
+                    None => return Err(FdFail.Exhausted)
+                self.held[c] = Some(fresh)
+                fresh
+        Ok(chunk * FD_CHUNK + fd % FD_CHUNK)
+
+    # Give back `fd`'s chunk when none of its descriptors is live.
+    fn settle(self: @&FdTable, fd: i64)
+        let c: i64 = fd / FD_CHUNK
+        let chunk: i64 = match self.held[c]
+            Some(held) => held
+            None => return
+        let base: i64 = chunk * FD_CHUNK
+        for i in base..(base + FD_CHUNK)
+            if self.chunks.store[i].kind != FdKind.Empty
+                return
+        self.chunks.give(chunk)
+        self.held[c] = None
+
+    # The store index of live descriptor `fd`, or None when it is free or
+    # outside the table.
+    fn live(self: @FdTable, fd: i64) -> Option<i64>
+        let at: i64 = self.at(fd)?
+        if self.chunks.store[at].kind == FdKind.Empty
+            return None
+        Some(at)
 
     # Empty when `fd` is outside the table.
     pub fn kind_of(self: @FdTable, fd: i64) -> FdKind
-        if not in_table(fd)
-            return FdKind.Empty
-        self.slots[fd].kind
+        match self.at(fd)
+            Some(at) => self.chunks.store[at].kind
+            None => FdKind.Empty
 
     # The host descriptor, or -1 when this slot has none.
     pub fn host_of(self: @FdTable, fd: i64) -> i64
-        if not in_table(fd)
-            return -1
-        match self.slots[fd].kind
-            Host | Stdio => self.slots[fd].host
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return -1
+        match self.chunks.store[at].kind
+            Host | Stdio => self.chunks.store[at].host
             Empty | Synth | Pipe | Socket | Object | Epoll => -1
 
     # What fsync(2) of `fd` commits: only a host file has writes to.
     pub fn sync_plan(self: @FdTable, fd: i64) -> SyncPlan
-        if not in_table(fd)
-            return SyncPlan.Bad
-        match self.slots[fd].kind
-            Host => SyncPlan.Host(self.slots[fd].host)
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return SyncPlan.Bad
+        match self.chunks.store[at].kind
+            Host => SyncPlan.Host(self.chunks.store[at].host)
             Empty => SyncPlan.Bad
             Stdio | Synth | Pipe | Socket | Object | Epoll => SyncPlan.Nothing
 
     # The synthesized node of `fd`, or None when the slot is not one.
     pub fn node_of(self: @FdTable, fd: i64) -> Option<Node>
-        if not in_table(fd)
-            return None
-        match self.slots[fd].kind
-            Synth => Node.from(self.slots[fd].node)
+        let at: i64 = self.at(fd)?
+        match self.chunks.store[at].kind
+            Synth => Node.from(self.chunks.store[at].node)
             Empty | Stdio | Host | Pipe | Socket | Object | Epoll => None
 
     pub fn pos_of(self: @FdTable, fd: i64) -> i64
-        if not in_table(fd)
-            return 0
-        self.slots[fd].pos
+        match self.at(fd)
+            Some(at) => self.chunks.store[at].pos
+            None => 0
 
     pub fn set_pos(self: @&FdTable, fd: i64, pos: i64)
-        if in_table(fd)
-            self.slots[fd].pos = pos
+        match self.live(fd)
+            Some(at) => self.chunks.store[at].pos = pos
+            None => pass
 
-    fn take_free(self: @FdTable) -> i64
-        var i: i64 = 0
-        while i < FD_CAP
-            match self.slots[i].kind
-                Empty => return i
-                Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
-            i += 1
-        -1
+    # The lowest free descriptor at or above `min`, its chunk taken.
+    # Err(Full) when every one from `min` up is live; Err(Exhausted) when
+    # there is no chunk for the lowest free one.
+    fn take_free(self: @&FdTable, min: i64) -> Result<FdAt, FdFail>
+        for fd in min..FD_CAP
+            match self.at(fd)
+                Some(at) =>
+                    if self.chunks.store[at].kind == FdKind.Empty
+                        return Ok(FdAt { fd: fd, at: at })
+                None =>
+                    let at: i64 = self.claim(fd)?
+                    return Ok(FdAt { fd: fd, at: at })
+        Err(FdFail.Full)
 
-    fn store_path(self: @&FdTable, fd: i64, path: StrView) -> Result<(), FdFail>
+    # A free slot for a descriptor that refers to nothing yet: Err(Long)
+    # when `path` does not fit, before any chunk is taken.
+    fn open_slot(self: @&FdTable, path: StrView) -> Result<FdAt, FdFail>
         if path.len > GUEST_PATH_CAP
             return Err(FdFail.Long)
-        var i: i64 = 0
-        while i < path.len
-            self.slots[fd].path[i] = path.get(i)
-            i += 1
-        self.slots[fd].path_len = path.len
+        let slot: FdAt = self.take_free(0)?
+        self.chunks.store[slot.at] = FdSlot.empty()
+        for i in 0..path.len
+            self.chunks.store[slot.at].path[i] = path.get(i)
+        self.chunks.store[slot.at].path_len = path.len
+        Ok(slot)
+
+    fn pipe_plan(self: @FdTable, at: i64) -> ClosePlan
+        let slot: @FdSlot = @self.chunks.store[at]
+        if slot.pipe_end == PIPE_BOTH
+            return ClosePlan.Pair(slot.pipe_id, slot.pipe_out)
+        ClosePlan.Pipe(slot.pipe_id, slot.pipe_end)
+
+    fn plan_of(self: @FdTable, at: i64) -> ClosePlan
+        let slot: @FdSlot = @self.chunks.store[at]
+        match slot.kind
+            Empty | Stdio | Synth => ClosePlan.Local
+            Host => ClosePlan.Host(slot.host)
+            Pipe => self.pipe_plan(at)
+            Socket => ClosePlan.Socket(slot.sock)
+            Object => ClosePlan.Object(slot.obj)
+            Epoll => ClosePlan.Epoll(slot.epoll)
+
+    # Make `to` the same as the descriptor whose slot is at `src`, without
+    # its close-on-exec flag.
+    fn copy_slot(self: @&FdTable, src: i64, to: i64) -> Result<(), FdFail>
+        let dst: i64 = self.claim(to)?
+        self.chunks.store[dst] = self.chunks.store[src]
+        self.chunks.store[dst].cloexec = false
         Ok(())
 
-    fn clear(self: @&FdTable, fd: i64)
-        self.slots[fd].kind = FdKind.Empty
-        self.slots[fd].host = 0
-        self.slots[fd].node = 0
-        self.slots[fd].pos = 0
-        self.slots[fd].pipe_id = 0
-        self.slots[fd].pipe_end = 0
-        self.slots[fd].pipe_out = 0
-        self.slots[fd].sock = 0
-        self.slots[fd].obj = 0
-        self.slots[fd].epoll = 0
-        self.slots[fd].cloexec = false
-        self.slots[fd].path_len = 0
-
-    fn pipe_plan(self: @FdTable, fd: i64) -> ClosePlan
-        if self.slots[fd].pipe_end == PIPE_BOTH
-            return ClosePlan.Pair(self.slots[fd].pipe_id, self.slots[fd].pipe_out)
-        ClosePlan.Pipe(self.slots[fd].pipe_id, self.slots[fd].pipe_end)
-
-    fn plan_of(self: @FdTable, fd: i64) -> ClosePlan
-        match self.slots[fd].kind
-            Empty | Stdio | Synth => ClosePlan.Local
-            Host => ClosePlan.Host(self.slots[fd].host)
-            Pipe => self.pipe_plan(fd)
-            Socket => ClosePlan.Socket(self.slots[fd].sock)
-            Object => ClosePlan.Object(self.slots[fd].obj)
-            Epoll => ClosePlan.Epoll(self.slots[fd].epoll)
-
-    fn copy_slot(self: @&FdTable, from: i64, to: i64)
-        self.slots[to] = self.slots[from]
-        self.slots[to].cloexec = false
-
     # The lowest free slot, holding host descriptor `host`, opened for
-    # `access`, and `path`. Err(Full) when every slot is live. Err(Long)
-    # when `path` exceeds 128.
+    # `access`, and `path`. Err(Full) when every slot is live, Err(Long)
+    # when `path` exceeds GUEST_PATH_CAP, Err(Exhausted) when the pool has
+    # no chunk for it.
     pub fn install_host(
         self: @&FdTable, host: i64, path: StrView, access: FdAccess
     ) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.store_path(fd, path)?
-        self.slots[fd].kind = FdKind.Host
-        self.slots[fd].host = host
-        self.slots[fd].node = 0
-        self.slots[fd].pos = 0
-        self.slots[fd].pipe_id = 0
-        self.slots[fd].pipe_end = 0
-        self.slots[fd].cloexec = false
-        self.slots[fd].access = access
-        Ok(fd)
+        let slot: FdAt = self.open_slot(path)?
+        self.chunks.store[slot.at].kind = FdKind.Host
+        self.chunks.store[slot.at].host = host
+        self.chunks.store[slot.at].access = access
+        Ok(slot.fd)
 
-    # The lowest free slot for synthesized `node`, opened as `path`.
-    # Err(Full) when every slot is live; Err(Long) when `path` exceeds 128.
+    # The lowest free slot for synthesized `node`, opened as `path`. Fails
+    # as install_host does.
     pub fn install_node(self: @&FdTable, node: Node, path: StrView) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.store_path(fd, path)?
-        self.slots[fd].kind = FdKind.Synth
-        self.slots[fd].host = -1
-        self.slots[fd].node = node as u8
-        Ok(fd)
+        let slot: FdAt = self.open_slot(path)?
+        self.chunks.store[slot.at].kind = FdKind.Synth
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].node = node as u8
+        Ok(slot.fd)
 
     # The lowest free slot for lxk object `id`. Err(Full) when every slot
-    # is live.
+    # is live, Err(Exhausted) when the pool has no chunk for it.
     pub fn install_object(self: @&FdTable, id: i64) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.slots[fd].kind = FdKind.Object
-        self.slots[fd].host = -1
-        self.slots[fd].obj = id
-        Ok(fd)
+        let slot: FdAt = self.open_slot("")?
+        self.chunks.store[slot.at].kind = FdKind.Object
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].obj = id
+        Ok(slot.fd)
 
-    # The lowest free slot for guest epoll instance `id`. Err(Full) when
-    # every slot is live.
+    # The lowest free slot for guest epoll instance `id`. Fails as
+    # install_object does.
     pub fn install_epoll(self: @&FdTable, id: i64) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.slots[fd].kind = FdKind.Epoll
-        self.slots[fd].host = -1
-        self.slots[fd].epoll = id
-        Ok(fd)
+        let slot: FdAt = self.open_slot("")?
+        self.chunks.store[slot.at].kind = FdKind.Epoll
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].epoll = id
+        Ok(slot.fd)
 
     # The epoll instance of `fd`, or None when the slot is not one.
     pub fn epoll_of(self: @FdTable, fd: i64) -> Option<i64>
-        if not in_table(fd)
-            return None
-        match self.slots[fd].kind
-            Epoll => Some(self.slots[fd].epoll)
+        let at: i64 = self.at(fd)?
+        match self.chunks.store[at].kind
+            Epoll => Some(self.chunks.store[at].epoll)
             Empty | Stdio | Host | Synth | Pipe | Socket | Object => None
 
     # The lxk object of `fd`, or None when the slot is not one.
     pub fn object_of(self: @FdTable, fd: i64) -> Option<i64>
-        if not in_table(fd)
-            return None
-        match self.slots[fd].kind
-            Object => Some(self.slots[fd].obj)
+        let at: i64 = self.at(fd)?
+        match self.chunks.store[at].kind
+            Object => Some(self.chunks.store[at].obj)
             Empty | Stdio | Host | Synth | Pipe | Socket | Epoll => None
 
     # The lowest free slot for one end of guest pipe `id`. `end` is 0 to
-    # read and 1 to write. Err(Full) when every slot is live.
+    # read and 1 to write. Fails as install_object does.
     pub fn install_pipe(self: @&FdTable, id: i64, end: i64) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.slots[fd].kind = FdKind.Pipe
-        self.slots[fd].host = -1
-        self.slots[fd].pipe_id = id
-        self.slots[fd].pipe_end = end
-        Ok(fd)
+        let slot: FdAt = self.open_slot("")?
+        self.chunks.store[slot.at].kind = FdKind.Pipe
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].pipe_id = id
+        self.chunks.store[slot.at].pipe_end = end
+        Ok(slot.fd)
 
     # The lowest free slot for one end of a socketpair: it reads pipe `rd`
-    # and writes pipe `wr`.
+    # and writes pipe `wr`. Fails as install_object does.
     pub fn install_pair(self: @&FdTable, rd: i64, wr: i64) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.slots[fd].kind = FdKind.Pipe
-        self.slots[fd].host = -1
-        self.slots[fd].pipe_id = rd
-        self.slots[fd].pipe_out = wr
-        self.slots[fd].pipe_end = PIPE_BOTH
-        Ok(fd)
+        let slot: FdAt = self.open_slot("")?
+        self.chunks.store[slot.at].kind = FdKind.Pipe
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].pipe_id = rd
+        self.chunks.store[slot.at].pipe_out = wr
+        self.chunks.store[slot.at].pipe_end = PIPE_BOTH
+        Ok(slot.fd)
 
-    # The lowest free slot for guest socket `id`. Err(Full) when every
-    # slot is live.
+    # The lowest free slot for guest socket `id`. Fails as install_object
+    # does.
     pub fn install_socket(self: @&FdTable, id: i64) -> Result<i64, FdFail>
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.clear(fd)
-        self.slots[fd].kind = FdKind.Socket
-        self.slots[fd].host = -1
-        self.slots[fd].sock = id
-        Ok(fd)
+        let slot: FdAt = self.open_slot("")?
+        self.chunks.store[slot.at].kind = FdKind.Socket
+        self.chunks.store[slot.at].host = -1
+        self.chunks.store[slot.at].sock = id
+        Ok(slot.fd)
 
     # The socket id of `fd`, or None when the slot is not a socket.
     pub fn sock_of(self: @FdTable, fd: i64) -> Option<i64>
-        if not in_table(fd)
-            return None
-        match self.slots[fd].kind
-            Socket => Some(self.slots[fd].sock)
+        let at: i64 = self.at(fd)?
+        match self.chunks.store[at].kind
+            Socket => Some(self.chunks.store[at].sock)
             Empty | Stdio | Host | Synth | Pipe | Object | Epoll => None
 
     # The pipe id of `fd`, or -1 when the slot is not a pipe.
     pub fn pipe_id(self: @FdTable, fd: i64) -> i64
-        if not in_table(fd)
-            return -1
-        match self.slots[fd].kind
-            Pipe => self.slots[fd].pipe_id
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return -1
+        match self.chunks.store[at].kind
+            Pipe => self.chunks.store[at].pipe_id
             Empty | Stdio | Host | Synth | Socket | Object | Epoll => -1
 
     # The pipe a socketpair end writes; None when `fd` is no socketpair end.
     pub fn pipe_out(self: @FdTable, fd: i64) -> Option<i64>
         if self.pipe_end(fd) != PIPE_BOTH
             return None
-        Some(self.slots[fd].pipe_out)
+        let at: i64 = self.at(fd)?
+        Some(self.chunks.store[at].pipe_out)
 
     # The pipe end of `fd`, or -1 when the slot is not a pipe.
     pub fn pipe_end(self: @FdTable, fd: i64) -> i64
-        if not in_table(fd)
-            return -1
-        match self.slots[fd].kind
-            Pipe => self.slots[fd].pipe_end
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return -1
+        match self.chunks.store[at].kind
+            Pipe => self.chunks.store[at].pipe_end
             Empty | Stdio | Host | Synth | Socket | Object | Epoll => -1
 
     # F_GETFL reports how the open file description can be used. A dup
     # keeps the access mode even though it drops the close-on-exec flag.
     pub fn access_bits(self: @FdTable, fd: i64) -> i64
-        match self.kind_of(fd)
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return O_RDONLY as i64
+        let slot: @FdSlot = @self.chunks.store[at]
+        match slot.kind
             Host =>
-                match self.slots[fd].access
+                match slot.access
                     Read => O_RDONLY as i64
                     Write => O_WRONLY as i64
                     ReadWrite => O_RDWR as i64
                     Neither => O_ACCMODE as i64
-            Pipe => self.slots[fd].pipe_end
-            Stdio => if self.slots[fd].host == 0 then O_RDONLY as i64 else O_WRONLY as i64
+            Pipe => slot.pipe_end
+            Stdio => if slot.host == 0 then O_RDONLY as i64 else O_WRONLY as i64
             Empty | Synth | Socket | Object | Epoll => O_RDONLY as i64
 
     # Whether `fd` may back a mapping: every mapping reads the file, and a
     # shared writable one writes it back. A slot that is no host file
     # reads nothing.
     pub fn may_map(self: @FdTable, fd: i64, shared: bool, writable: bool) -> Result<(), MapDenied>
-        if not in_table(fd)
-            return Err(MapDenied.NotReadable)
-        let access: FdAccess = match self.slots[fd].kind
-            Host => self.slots[fd].access
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return Err(MapDenied.NotReadable)
+        let access: FdAccess = match self.chunks.store[at].kind
+            Host => self.chunks.store[at].access
             Empty | Stdio | Synth | Pipe | Socket | Object | Epoll => FdAccess.Neither
         match access
             Neither | Write => Err(MapDenied.NotReadable)
@@ -398,127 +510,96 @@ impl FdTable
             ReadWrite => Ok(())
 
     pub fn cloexec_of(self: @FdTable, fd: i64) -> bool
-        if not in_table(fd)
-            return false
-        self.slots[fd].cloexec
+        match self.at(fd)
+            Some(at) => self.chunks.store[at].cloexec
+            None => false
 
     pub fn set_cloexec(self: @&FdTable, fd: i64, on: bool)
-        if in_table(fd)
-            self.slots[fd].cloexec = on
+        match self.live(fd)
+            Some(at) => self.chunks.store[at].cloexec = on
+            None => pass
 
     # The lowest free slot at or above `min` that refers to the same thing
     # as `from`. Err(Bad) when `from` is empty or `min` is outside the
-    # table. Err(Full) when no slot from `min` up is free.
+    # table, Err(Full) when no slot from `min` up is free, Err(Exhausted)
+    # when the pool has no chunk for it.
     pub fn dup_from(self: @&FdTable, from: i64, min: i64) -> Result<i64, FdFail>
-        if not in_table(from) or min < 0 or min >= FD_CAP
+        let src: i64 = match self.live(from)
+            Some(at) => at
+            None => return Err(FdFail.Bad)
+        if min < 0 or min >= FD_CAP
             return Err(FdFail.Bad)
-        match self.slots[from].kind
-            Empty => return Err(FdFail.Bad)
-            Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
-        var i: i64 = min
-        while i < FD_CAP
-            match self.slots[i].kind
-                Empty =>
-                    self.copy_slot(from, i)
-                    return Ok(i)
-                Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
-            i += 1
-        Err(FdFail.Full)
+        let slot: FdAt = self.take_free(min)?
+        self.copy_slot(src, slot.fd)?
+        Ok(slot.fd)
 
     # A new slot that refers to the same thing as `from`. Err(Bad) when
-    # `from` is empty. Err(Full) when the table has no free slot. The
-    # caller counts a second pipe end.
+    # `from` is empty, Err(Full) when the table has no free slot,
+    # Err(Exhausted) when the pool has no chunk for it. The caller counts
+    # a second pipe end.
     pub fn dup(self: @&FdTable, from: i64) -> Result<i64, FdFail>
-        if not in_table(from)
-            return Err(FdFail.Bad)
-        match self.slots[from].kind
-            Empty => return Err(FdFail.Bad)
-            Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
-        let fd: i64 = self.take_free()
-        if fd < 0
-            return Err(FdFail.Full)
-        self.copy_slot(from, fd)
-        Ok(fd)
+        self.dup_from(from, 0)
 
     # Make `to` refer to the same thing as `from`. Same when they are one
     # slot. Replaced names what `to` held, which the caller releases.
+    # Err(Exhausted) when the pool has no chunk for `to`.
     pub fn dup2(self: @&FdTable, from: i64, to: i64) -> Result<DupResult, FdFail>
-        if not in_table(from) or not in_table(to)
+        let src: i64 = match self.live(from)
+            Some(at) => at
+            None => return Err(FdFail.Bad)
+        if not in_table(to)
             return Err(FdFail.Bad)
-        match self.slots[from].kind
-            Empty => return Err(FdFail.Bad)
-            Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
         if from == to
             return Ok(DupResult.Same)
-        let old: ClosePlan = self.plan_of(to)
-        self.copy_slot(from, to)
+        let old: ClosePlan = match self.at(to)
+            Some(at) => self.plan_of(at)
+            None => ClosePlan.Local
+        self.copy_slot(src, to)?
         Ok(DupResult.Replaced(old))
 
     # Drop `fd`. Stdio and a synthesized file are Local: the host descriptor stays.
     # A host file names the descriptor the caller closes.
     pub fn close(self: @&FdTable, fd: i64) -> Result<ClosePlan, FdFail>
-        if not in_table(fd)
-            return Err(FdFail.Bad)
-        match self.slots[fd].kind
-            Empty => Err(FdFail.Bad)
-            Stdio =>
-                self.clear(fd)
-                Ok(ClosePlan.Local)
-            Synth =>
-                self.clear(fd)
-                Ok(ClosePlan.Local)
-            Host =>
-                let host: i64 = self.slots[fd].host
-                self.clear(fd)
-                Ok(ClosePlan.Host(host))
-            Pipe =>
-                let plan: ClosePlan = self.pipe_plan(fd)
-                self.clear(fd)
-                Ok(plan)
-            Socket =>
-                let sock: i64 = self.slots[fd].sock
-                self.clear(fd)
-                Ok(ClosePlan.Socket(sock))
-            Object =>
-                let obj: i64 = self.slots[fd].obj
-                self.clear(fd)
-                Ok(ClosePlan.Object(obj))
-            Epoll =>
-                let ep: i64 = self.slots[fd].epoll
-                self.clear(fd)
-                Ok(ClosePlan.Epoll(ep))
+        let at: i64 = match self.live(fd)
+            Some(i) => i
+            None => return Err(FdFail.Bad)
+        let plan: ClosePlan = self.plan_of(at)
+        self.chunks.store[at] = FdSlot.empty()
+        self.settle(fd)
+        Ok(plan)
 
     # The first slot from `from` holding a host file opened as `path`.
     pub fn host_named(self: @FdTable, path: StrView, from: i64) -> Option<i64>
         let start: i64 = if from < 0 then 0 else from
         for fd in start..FD_CAP
-            if self.slots[fd].kind == FdKind.Host and self.path_is(fd, path)
-                return Some(fd)
+            match self.at(fd)
+                Some(at) =>
+                    if self.chunks.store[at].kind == FdKind.Host and self.path_is(at, path)
+                        return Some(fd)
+                None => pass
         None
 
-    fn path_is(self: @FdTable, fd: i64, path: StrView) -> bool
-        if self.slots[fd].path_len != path.len
+    fn path_is(self: @FdTable, at: i64, path: StrView) -> bool
+        let slot: @FdSlot = @self.chunks.store[at]
+        if slot.path_len != path.len
             return false
         for i in 0..path.len
-            if self.slots[fd].path[i] != path.get(i)
+            if slot.path[i] != path.get(i)
                 return false
         true
 
     # Copy the path stored for `fd`. Err(Bad) when the slot is empty.
     # Err(Long) when `out` is shorter than the path.
     pub fn copy_path(self: @FdTable, fd: i64, out: [u8]) -> Result<i64, FdFail>
-        if not in_table(fd)
-            return Err(FdFail.Bad)
-        match self.slots[fd].kind
-            Empty => return Err(FdFail.Bad)
-            Stdio | Host | Synth | Pipe | Socket | Object | Epoll => pass
-        let n: i64 = self.slots[fd].path_len
+        let at: i64 = match self.live(fd)
+            Some(i) => i
+            None => return Err(FdFail.Bad)
+        let slot: @FdSlot = @self.chunks.store[at]
+        let n: i64 = slot.path_len
         if n > out.len
             return Err(FdFail.Long)
-        var i: i64 = 0
-        while i < n
-            out[i] = self.slots[fd].path[i]
-            i += 1
+        for i in 0..n
+            out[i] = slot.path[i]
         Ok(n)
 
 # The most host descriptors counted: Harland's per-process cap

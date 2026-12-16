@@ -129,15 +129,21 @@ class SlotInferMixin:
     def _slot_array_type(self, expr: rast.Expr, ty: rast.Type,
                          slot: Optional[rast.Type]) -> rast.Type:
         """An array literal of bare variants (`[None, None]` beside a user
-        enum's `None`) in an `[N]Option<T>` slot is the slot's array: each
-        element is the slot's variant, as _slot_variant_type types one
-        alone.  Anything else keeps `ty`."""
-        if not isinstance(expr, rast.ArrayLit) or not expr.elements or slot is None:
+        enum's `None`), or a fill of one (`[None; N]`), in an `[N]Option<T>`
+        slot is the slot's array: each element is the slot's variant, as
+        _slot_variant_type types one alone.  Anything else keeps `ty`."""
+        if slot is None:
+            return ty
+        if isinstance(expr, rast.ArrayLit) and expr.elements:
+            elements = expr.elements
+        elif isinstance(expr, rast.ArrayFill):
+            elements = [expr.value]
+        else:
             return ty
         base = self._resolve_alias(slot)
         if not isinstance(base, rast.ArrayType):
             return ty
-        if all(self._slot_variant_type(e, None, base.inner) is not None for e in expr.elements):
+        if all(self._slot_variant_type(e, None, base.inner) is not None for e in elements):
             return copy.copy(base)
         return ty
 
