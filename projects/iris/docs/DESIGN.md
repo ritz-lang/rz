@@ -241,6 +241,10 @@ event carries a **message value**, not a callback:
 - A key the focused widget doesn't consume bubbles up to the nearest
   `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
   gets Escape.
+- A node's `.on_size(fn(Size) -> M)` tells the app the size layout gave it,
+  after the first frame and after each that changes it: how a page that
+  scrolls itself learns its viewport. Its messages are delivered by
+  `show_app` (`iris.ui.ui`), which every host shows an app's view through.
 
 ### 4.6 Widget-local visual state
 
