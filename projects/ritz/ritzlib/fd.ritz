@@ -62,9 +62,11 @@ import ritzlib.sys
 # What a caller of fd_open / stat / lock / poll needs, so `import ritzlib.fd` is enough.
 pub import ritzlib.sys { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_NONBLOCK, O_CLOEXEC, O_DIRECTORY, LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN, Stat, PollFd, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL }
 import ritzlib.string
+import ritzlib.gvec { Vec }
 import ritzlib.strview
 import ritzlib.span
 import ritzlib.result
+import ritzlib.fmt.digits { fmt_i64_into }
 # Errno is part of this API (every Err), so importers of fd get it too.
 pub import ritzlib.errno
 
@@ -154,7 +156,7 @@ fn sys_dup(oldfd: i32) -> i32
     -FD_ENOSYS
 
 [[target_os = "harland"]]
-pub fn sys_dup2(oldfd: i32, newfd: i32) -> i32
+fn sys_dup2(oldfd: i32, newfd: i32) -> i32
     -FD_ENOSYS
 
 [[target_os = "harland"]]
@@ -405,6 +407,27 @@ impl Fd
             total += n
         Ok(total)
 
+    # Read until EOF, appending every byte to `v`: Ok(bytes appended), or
+    # Err(errno) from read(2), or Err(NoMem) when `v` can't grow. A parser
+    # reads into a Vec<u8> this way and points a Buffer at (v.data, v.len).
+    pub fn read_to_vec(self: @Fd, v: @&Vec<u8>) -> Result<i64, Errno>
+        if self.fd < 0
+            return Err(errno_from_raw(FD_EBADF))
+        var chunk: [4096]u8
+        var total: i64 = 0
+        loop
+            let n: i64 = sys_read(self.fd, @chunk[0], 4096)
+            if n == -(FD_EINTR as i64)
+                continue
+            if n < 0
+                return Err(errno_from_raw(n as i32))
+            if n == 0
+                break
+            if not v.push_span(Span<u8> { ptr: @chunk[0], len: n })
+                return Err(Errno.NoMem)
+            total += n
+        Ok(total)
+
     # write(2) at most data.len bytes: Ok(bytes written), possibly short.
     pub fn write(self: @Fd, data: Span<u8>) -> Result<i64, Errno>
         if self.fd < 0
@@ -443,6 +466,28 @@ impl Fd
         if rc < 0
             return Err(errno_from_raw(rc))
         Ok(Fd { fd: rc })
+
+    # Write strerror(3)'s text for `e`, with no newline: the message, or
+    # "Unknown error <n>" for Other(n) (glibc's wording), in one write(2):
+    # Ok(bytes written), or Err(errno) from the write.
+    pub fn write_errno(self: @Fd, e: Errno) -> Result<i64, Errno>
+        let msg: StrView = e.message()
+        var buf: [96]u8
+        var len: i64 = 0
+        for i in 0..msg.len
+            buf[len] = msg.get(i)
+            len += 1
+        match e
+            Other(n) =>
+                buf[len] = ' '
+                len += 1
+                var num: [20]u8
+                let digits: StrView = fmt_i64_into(@num, n as i64)
+                for i in 0..digits.len
+                    buf[len] = digits.get(i)
+                    len += 1
+            _ => pass
+        self.write(span_from_ptr<u8>(@buf[0], len))
 
     # Make descriptor number `target` refer to this open file (dup2(2)),
     # closing whatever `target` was. The usual use is a child redirecting a

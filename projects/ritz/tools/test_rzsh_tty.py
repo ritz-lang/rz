@@ -40,7 +40,7 @@ def test_raw_mode_is_a_real_tty_setattr_on_harland():
     assert "sys_tty_setattr" in raw and "TTY_ISIG" in raw
     # rzsh enters it through ritzlib, not a copy of its own.
     enable = _body(_code(RZSH_SRC / "os.ritz"), "os_enable_raw_mode")
-    assert "term_state_raw(STDIN)" in enable
+    assert "term_state_raw(@fd_stdin())" in enable
 
 
 def test_exec_external_hands_the_terminal_to_the_command():

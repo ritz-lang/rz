@@ -43,7 +43,7 @@ reduces that flag to a bool; `ls` needs only the terminal answer today.
 The Harland kernel's `tty_getattr` handler (`sys_tty_getattr_handler` in
 `kernel/src/syscall/runtime/file.ritz`) answers `ENOTTY` for any of fds 0-2
 that names a file or a pipe (`tty_fd_ok`), the console otherwise, and a pty end
-for a pty. So `is_terminal(STDOUT)` is false exactly when stdout is redirected.
+for a pty. So `is_terminal(@fd_stdout())` is false exactly when stdout is redirected.
 The hardcoded `true` skipped that check; calling `is_terminal` restores it.
 
 ## Tests

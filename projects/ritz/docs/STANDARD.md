@@ -363,6 +363,15 @@ AGAST #4062).
 
 Report: `raw-ptr-param`. Counts each `*T` parameter of an API fn.
 
+A file descriptor is the same choice: a function that uses a descriptor it
+does not own takes `fd: @Fd`, and one that takes ownership takes `fd: Fd`. A
+bare `fd: i32` is the kernel's number, right only at the syscall layer
+(`ritzlib.sys`, `net`, `uring`), exempt there. The standard streams are
+`@fd_stdin()`, `@fd_stdout()` and `@fd_stderr()`.
+
+Report: `raw-fd-param`. Counts each `i32` parameter of an API fn named `fd`
+or ending in `fd` (`in_fd`, `newfd`).
+
 ```ritz
 struct Point
     x: i32

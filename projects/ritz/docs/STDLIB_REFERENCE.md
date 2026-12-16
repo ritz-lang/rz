@@ -1006,7 +1006,7 @@ count elements as usual, and `data` is a non-null dangling pointer that
 | `v.push_bytes(data)` | `fn(data: Span<T>) -> bool` | `push_span` under the print-sink protocol's name (LANGUAGE_SPEC §2.6) |
 | `v.push_span(data)` | `fn(data: Span<T>) -> bool` | Push every element of a span |
 
-**Line Utilities** (to read a whole fd into a `Vec<u8>`, use `vec_read_all_fd` in [io](#io)):
+**Line Utilities** (to read a whole fd into a `Vec<u8>`, use `Fd.read_to_vec` in [fd](#fd)):
 
 ```ritz
 struct LineBounds
@@ -2589,7 +2589,7 @@ byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `stdout_writer` / `stderr_writer` | `fn() -> Writer` | fd 1 / fd 2 |
-| `fd_writer` | `fn(fd: i32) -> Writer` | Any fd; short writes are retried |
+| `fd_writer` | `fn(fd: @Fd) -> Writer` | Any fd; short writes are retried |
 | `string_writer` | `fn(s: @&String) -> Writer` | Appends to `*s` |
 | `span_writer` | `fn(buf: Span<u8>) -> Writer` | Fills `buf`; a write that doesn't fit is `Err(NoSpc)` and writes nothing |
 | `null_writer` | `fn() -> Writer` | Discards; `w.len` measures |
@@ -2881,8 +2881,8 @@ in name and layout, but the types are distinct: every compiler rejects a
 `GrowBuf` passed to a `Vec<u8>` function (#1948). It has
 an `impl Drop`, as `Vec<T>` does; whether that drop is inserted
 automatically depends on the compiler (#1854), so `b.free()` remains for
-explicit release. To read a whole file descriptor, use `vec_read_all_fd`
-(io) and point a `Buffer` at the bytes.
+explicit release. To read a whole file descriptor, use `Fd.read_to_vec`
+and point a `Buffer` at the bytes.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -3723,11 +3723,7 @@ High-level console I/O functions. Numbers and Strings print through the
 | `print_hex64` | `fn(n: u64)` | Print hex |
 | `println_hex64` | `fn(n: u64)` | Print hex with newline |
 
-**Reading a whole fd**:
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `vec_read_all_fd` | `fn(fd: i32, v: @&Vec<u8>) -> Result<i64, Errno>` | Append everything `fd` yields to `v`; `Ok(bytes)`, or `Err(errno)`. Here rather than in gvec, which is core |
+**Reading a whole fd**: `Fd.read_to_end` (into a `String`) and `Fd.read_to_vec` (into a `Vec<u8>`), in [fd](#fd).
 
 ---
 
@@ -3776,7 +3772,6 @@ pub enum Errno
 |----------|-----------|-------------|
 | `errno_from_raw` | `fn(code: i32) -> Errno` | The Errno for `code`; either sign, so a raw `-errno` syscall return converts directly |
 | `errno_check` | `fn(raw: i64) -> Result<(), Errno>` | `Ok` when `raw` (a count or syscall return) is not negative, else the `Err` of its errno; the print builtins' value (LANGUAGE_SPEC §2.6) |
-| `errno_write` | `fn(fd: i32, e: Errno) -> Result<i64, Errno>` | Write the message to `fd`, no newline: Ok(bytes written); `Other(n)` gives `"Unknown error <n>"` |
 
 **Methods** (`impl Errno`, AGAST #4445):
 
@@ -3789,6 +3784,7 @@ pub enum Errno
 `Errno` carries data, so `e as i32` is an error: use `e.code()`.
 
 ```ritz
+import ritzlib.fd
 import ritzlib.fs
 import ritzlib.io
 import ritzlib.string
@@ -3803,7 +3799,7 @@ fn read_if_present(path: StrView) -> i32
             NoEnt => 0
             _ =>
                 eprint("cannot read file: ")
-                errno_write(2, e)
+                fd_stderr().write_errno(e)
                 eprint("\n")
                 1
 ```
@@ -4425,11 +4421,13 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.read_exact(buf)` | `fn(buf: Span<u8>) -> Result<(), Errno>` | Fill all of `buf` across short reads; `Err(Io)` if EOF comes first |
 | `f.read_full(buf)` | `fn(buf: Span<u8>) -> Result<i64, Errno>` | Fill `buf` across short reads or stop at EOF; `Ok` = bytes read, short only at EOF |
 | `f.read_to_end(out)` | `fn(out: @&String) -> Result<i64, Errno>` | Append everything to EOF; `Ok` = bytes appended |
+| `f.read_to_vec(v)` | `fn(v: @&Vec<u8>) -> Result<i64, Errno>` | The same into a `Vec<u8>`, for a parser to point a `Buffer` at; `Err(NoMem)` when `v` can't grow |
 | `f.write(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | One write(2); may be short |
 | `f.write_all(data)` | `fn(data: Span<u8>) -> Result<(), Errno>` | Retry short writes; `Err(Pipe)` once the reader is gone (SIGPIPE ignored) |
 | `f.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | `write_all` of a StrView |
 | `f.close()` | `fn() -> Result<(), Errno>` | Close and mark closed; a second close is `Ok(())` |
 | `f.dup()` | `fn() -> Result<Fd, Errno>` | A new owned descriptor for the same open file |
+| `f.write_errno(e)` | `fn(e: Errno) -> Result<i64, Errno>` | strerror(3)'s text for `e` in one write, no newline: Ok(bytes written); `Other(n)` gives `"Unknown error <n>"` |
 | `f.dup_to(target)` | `fn(target: i32) -> Result<(), Errno>` | dup2(2): make descriptor `target` (e.g. `1`) this file; `f` stays open |
 | `f.seek(offset, whence)` | `fn(offset: i64, whence: i32) -> Result<i64, Errno>` | lseek(2); `Ok` = new offset |
 | `f.stat()` | `fn() -> Result<Stat, Errno>` | fstat(2) |
@@ -5283,10 +5281,10 @@ struct ProcessResult
 |----------|-----------|-------------|
 | `spawn` | `fn(cmd: StrView, args: Span<StrView>) -> Result<Process, Errno>` | Spawn `cmd` (found by `find_command`) with `args` as argv[1..]; argv[0] is `cmd` as given. `Err` is an `Errno`: `NoEnt` not found, `Acces` not executable, `NoMem`, or a pipe/fork failure |
 | `spawn_env` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Result<Process, Errno>` | `spawn`, but the child's environment is exactly `env` (`"KEY=VALUE"` views, nothing of ours merged in; an empty span is empty). `spawn` inherits ours |
-| `spawn_env_merged` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and its stderr goes down the stdout pipe (`2>&1`), so `read_stdout_all` gets both in order. The `Process` has no stdin or stderr pipe. For test harnesses: `ritzlib.testlib`'s `exec_capture` (a binary's merged output) and `capture(body: fn() -> i32)` (a function's stdout and stderr, apart, from a forked child) |
-| `spawn_env_stdin` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and keeps stdout and stderr on their separate pipes. For a harness comparing two programs' two outputs, where merging them would hide which differed. Use a regular file for `stdin_fd` (see `spawn_env_merged`) |
+| `spawn_env_merged` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: @Fd) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and its stderr goes down the stdout pipe (`2>&1`), so `read_stdout_all` gets both in order. The `Process` has no stdin or stderr pipe. For test harnesses: `ritzlib.testlib`'s `exec_capture` (a binary's merged output) and `capture(body: fn() -> i32)` (a function's stdout and stderr, apart, from a forked child) |
+| `spawn_env_stdin` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: @Fd) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and keeps stdout and stderr on their separate pipes. For a harness comparing two programs' two outputs, where merging them would hide which differed. Use a regular file for `stdin_fd` (see `spawn_env_merged`) |
 | `spawn_env_inherit` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Result<Process, Errno>` | `spawn_env`, but the child's stdin, stdout and stderr are inherited from this process instead of going to pipes; the `Process` has `pid` set and every fd `-1`, so there is nothing to read or write, only `wait`/`cleanup`. For a caller that pointed its own fd 0/1/2 at the files the child should use: the child writes there directly, in its own order, with no drain loop and no pipe buffer to fill |
-| `spawn_env_files` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, limits: @ChildLimits) -> Result<Process, Errno>` | `spawn_env`, but the child's fds 0-2 are the three caller-supplied fds (each `>= 0`, dup'd then closed; a negative one is `Err(BadF)`) and `limits` is applied before execve(2). The `Process` has no pipes; use `try_wait`/`wait`/`kill`. A harness points the three streams at scratch files, caps memory and CPU, and kills at its own deadline |
+| `spawn_env_files` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: @Fd, stdout_fd: @Fd, stderr_fd: @Fd, limits: @ChildLimits) -> Result<Process, Errno>` | `spawn_env`, but the child's fds 0-2 are the three caller-supplied fds (each `>= 0`, dup'd then closed; a negative one is `Err(BadF)`) and `limits` is applied before execve(2). The `Process` has no pipes; use `try_wait`/`wait`/`kill`. A harness points the three streams at scratch files, caps memory and CPU, and kills at its own deadline |
 | `spawn_fn` | `fn(body: fn() -> i32) -> Result<Process, Errno>` | Fork, and run `body` in the child with stdin, stdout and stderr on pipes; the child exits with `body`'s value. The `Process` is used as `spawn`'s is (`close_stdin`, `read_stdout_all` / `read_stderr_all`, `wait`, `cleanup`). `ritzlib.testlib`'s `capture` is built on it |
 
 **Child limits** (`spawn_env_files`'s `@ChildLimits`; a field is an `Rlimit`,
@@ -5610,7 +5608,7 @@ switches passed in, so a test can state every row.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
-| `is_terminal` | `fn(fd: i32) -> bool` | Is `fd` a terminal? |
+| `is_terminal` | `fn(fd: @Fd) -> bool` | Is `fd` a terminal? |
 | `Stdout` | struct | Standard output with its terminal answer cached |
 | `Stdout.new` | `fn() -> Stdout` | stdout (fd 1), asking once whether it is a terminal |
 | `Stdout.with_terminal` | `fn(is_tty: bool) -> Stdout` | The stream whose terminal answer is given (a test states it) |
@@ -5625,6 +5623,7 @@ switches passed in, so a test can state every row.
 
 ```ritz
 import ritzlib.option
+import ritzlib.fd
 import ritzlib.sys
 import ritzlib.tty
 
@@ -5637,7 +5636,7 @@ fn test_tty_example() -> i32
     let env = ColorEnv { no_color: true, clicolor_force: false, term_dumb: false }
     let auto: ColorChoice = ColorChoice.Auto
     assert not auto.enabled_with(@env, true)
-    assert not is_terminal(-1)
+    assert not is_terminal(@fd_adopt(-1))
     let pipe: Stdout = Stdout.with_terminal(false)
     assert not pipe.is_terminal(), "a pipe is not a terminal"
     assert pipe.use_colour(ColorChoice.Always), "always is the user's call"
@@ -5725,14 +5724,14 @@ session (AGAST #5299) is its first user.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `tcgetattr` | `fn(fd: i32) -> Result<Termios, Errno>` | Linux: the terminal attributes of `fd` (TCGETS) |
-| `tcsetattr` | `fn(fd: i32, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Linux: set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
-| `make_raw` | `fn(fd: i32) -> Result<(), Errno>` | Raw mode for good: no echo, line editing or signal keys, a read returns each byte at once (Linux also clears IEXTEN, ICRNL, IXON; VMIN 1, VTIME 0). Nothing restores it: `ritzlib.termsession` for a mode given back |
+| `tcgetattr` | `fn(fd: @Fd) -> Result<Termios, Errno>` | Linux: the terminal attributes of `fd` (TCGETS) |
+| `tcsetattr` | `fn(fd: @Fd, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Linux: set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
+| `make_raw` | `fn(fd: @Fd) -> Result<(), Errno>` | Raw mode for good: no echo, line editing or signal keys, a read returns each byte at once (Linux also clears IEXTEN, ICRNL, IXON; VMIN 1, VTIME 0). Nothing restores it: `ritzlib.termsession` for a mode given back |
 | `termios_raw` | `fn(t: @Termios) -> Termios` | Linux: a copy of `t` with echo, line editing, signal keys, IEXTEN, ICRNL and IXON off, VMIN 1, VTIME 0 (`make_raw` and `termsession` set it) |
-| `get_winsize` | `fn(fd: i32) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (Linux TIOCGWINSZ; Harland a pty's own, the console 24x80) |
-| `set_winsize` | `fn(fd: i32, ws: @Winsize) -> Result<(), Errno>` | Set them (Linux TIOCSWINSZ; on a pty master the slave's foreground group gets SIGWINCH. Harland: the pty's own; no signal yet) |
+| `get_winsize` | `fn(fd: @Fd) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (Linux TIOCGWINSZ; Harland a pty's own, the console 24x80) |
+| `set_winsize` | `fn(fd: @Fd, ws: @Winsize) -> Result<(), Errno>` | Set them (Linux TIOCSWINSZ; on a pty master the slave's foreground group gets SIGWINCH. Harland: the pty's own; no signal yet) |
 | `new_session` | `fn() -> Result<i32, Errno>` | setsid(2): a new session and process group led by this process, with no controlling terminal; `Ok(the session id)`, `Err(Perm)` for a group leader. A child about to take a pty as its terminal calls it first. Linux |
-| `make_controlling_tty` | `fn(fd: i32) -> Result<(), Errno>` | Linux: make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`new_session`), else `Err(Perm)` |
+| `make_controlling_tty` | `fn(fd: @Fd) -> Result<(), Errno>` | Linux: make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`new_session`), else `Err(Perm)` |
 | `pty_open` | `fn() -> Result<Pty, Errno>` | A new pseudo-terminal pair, both ends owned by the caller: `Pty { master: Fd, slave: Fd, number: u32 }`. On Linux the slave is opened on demand by `pty.open_slave()` (`slave` is closed until then); on Harland both ends are already open. AGAST #4819, #5300 |
 
 **Methods** (`impl Pty`; call `pty.method(...)`):
@@ -5748,17 +5747,18 @@ session (AGAST #5299) is its first user.
 
 ```ritz
 import ritzlib.term
-import ritzlib.sys { STDIN, ECHO, ICANON }
+import ritzlib.fd { fd_stdin }
+import ritzlib.sys { ECHO, ICANON }
 import ritzlib.result
 
 # Turn off echo and line editing on stdin; the old attributes to restore, or
 # Err if stdin isn't a terminal.
 fn enter_raw() -> Result<Termios, Errno>
-    match tcgetattr(STDIN)
+    match tcgetattr(@fd_stdin())
         Ok(orig) =>
             var raw: Termios = orig
             raw.c_lflag = raw.c_lflag & (0xFFFFFFFF ^ (ECHO | ICANON))
-            match tcsetattr(STDIN, @raw, TcsetWhen.Now)
+            match tcsetattr(@fd_stdin(), @raw, TcsetWhen.Now)
                 Ok(_) => Ok(orig)
                 Err(e) => Err(e)
         Err(e) => Err(e)
@@ -5777,27 +5777,27 @@ program as `Key.Ctrl('c')`. `Errno` comes with the import.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
-| `term_enter_raw` | `fn(fd: i32) -> Result<TermSession, Errno>` | Raw mode; the session restores the saved attributes when dropped. `.restore()`, `.resume()`, `.is_raw()`, `.fd()` |
-| `term_state_raw` | `fn(fd: i32) -> Result<TermState, Errno>` | The same with no drop, for a module-level owner (a global is never dropped): restore it by hand |
-| `term_echo_off` | `fn(fd: i32) -> Result<EchoOff, Errno>` | Echo off, line editing and signal keys kept, until the guard is dropped: a passphrase prompt. `.fd()`. Err(ENOTTY) for a pipe or file |
-| `term_push_key_flags` | `fn(fd: i32, flags: u32) -> Result<KeyFlagsPushed, Errno>` | Ask the terminal for kitty keyboard reports with `flags` (`KEYS_*`) and query which it took (the answer reaches `KeyDecoder.key_flags`); the guard pops them when dropped |
+| `term_enter_raw` | `fn(fd: @Fd) -> Result<TermSession, Errno>` | Raw mode; the session restores the saved attributes when dropped. `.restore()`, `.resume()`, `.is_raw()`, `.fd()` |
+| `term_state_raw` | `fn(fd: @Fd) -> Result<TermState, Errno>` | The same with no drop, for a module-level owner (a global is never dropped): restore it by hand |
+| `term_echo_off` | `fn(fd: @Fd) -> Result<EchoOff, Errno>` | Echo off, line editing and signal keys kept, until the guard is dropped: a passphrase prompt. `.fd()`. Err(ENOTTY) for a pipe or file |
+| `term_push_key_flags` | `fn(fd: @Fd, flags: u32) -> Result<KeyFlagsPushed, Errno>` | Ask the terminal for kitty keyboard reports with `flags` (`KEYS_*`) and query which it took (the answer reaches `KeyDecoder.key_flags`); the guard pops them when dropped |
 | `KeyFlagsPushed.settle` | `fn(self: @&KeyFlagsPushed, input: i32, wait_ms: i32) -> Result<KeysSettled, Errno>` | Pop the flags now, query them, and read `input` one byte at a time, discarding it, up to the terminal's answer: a report it sent under the flags (the release of the key that quit) is read here, while the input is still raw, not by the shell after the program. `KeysSettled.Answered`, `.TimedOut` (no answer within `wait_ms`) or `.Ended` (input closed); Err when the pop or a read fails. The guard pops nothing more when dropped. Only for a terminal that answered the push's query: one that never answers costs the whole wait |
-| `key_reader` | `fn(fd: i32) -> KeyReader` | `.read_key() -> Result<Key, InputEnd>`, one byte per read. `.poll_key(wait_ms: i32) -> Result<Option<Key>, InputEnd>`: the same, but `None` when no key starts within `wait_ms` (negative: wait as long as it takes), so a loop with other work (a player's pump) polls with 0. After an incomplete sequence it waits `escape_timeout_ms` (default `ESCAPE_TIMEOUT_MS`, 25) for the rest through `timedread.read_timeout`, so a lone ESC is `Key.Escape` without the next keystroke, on Linux and Harland. `.take_overruns() -> u32`: input bytes the terminal dropped since the last call (Harland's console with its 16 KiB queue full; 0 on Linux), for the program to report |
+| `key_reader` | `fn(fd: @Fd) -> KeyReader` | `.read_key() -> Result<Key, InputEnd>`, one byte per read. `.poll_key(wait_ms: i32) -> Result<Option<Key>, InputEnd>`: the same, but `None` when no key starts within `wait_ms` (negative: wait as long as it takes), so a loop with other work (a player's pump) polls with 0. After an incomplete sequence it waits `escape_timeout_ms` (default `ESCAPE_TIMEOUT_MS`, 25) for the rest through `timedread.read_timeout`, so a lone ESC is `Key.Escape` without the next keystroke, on Linux and Harland. `.take_overruns() -> u32`: input bytes the terminal dropped since the last call (Harland's console with its 16 KiB queue full; 0 on Linux), for the program to report |
 | `key_decoder` | `fn() -> KeyDecoder` | The byte-at-a-time decoder: `.feed(b) -> Option<Key>` (presses and repeats; a release is None), `.feed_event(b) -> Option<KeyReport>`, `.take_held()` / `.take_held_event()` (ESC then `x` is two keys), `.pending()`, `.flush()` (what a timeout does), `.reset()`, `.key_flags() -> Option<u32>` (the terminal's answer to `query_key_flags`, None until one arrives). Reads the kitty keyboard protocol's `ESC [ code ; mods : event u` reports and the same fields on the arrow, Home, End and `~` keys |
 | `Key` | enum | `Char(u32)` (UTF-8 decoded), `Ctrl(u8)` (the lower-case letter), `Enter`, `Tab`, `Backspace`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F(u8)`, `Mod(Modifier)` (`Shift`, `Ctrl`, `Alt`, `Logo` on their own: CSI u only), `Unknown`; `.eq(other)` |
 | `KeyReport` | struct | `key: Key`, `mods: KeyMods` (`shift`, `alt`, `ctrl`, `logo`; `.any()`), `action: KeyTransition` (`Press`, `Repeat`, `Release`). A legacy sequence is a press with no modifiers (`KeyReport.press(key)`); a terminal sends repeats and releases only after the program writes `ESC [ > flags u` with flag 2, and pops them with `ESC [ < u` |
-| `term_out` | `fn() -> TermOut` | A buffer of text and sequences: `.text`, `.cursor_up/down/left/right(n)`, `.cursor_column(c)`, `.cursor_to(row, col)`, `.clear_screen`, `.clear_to_eol`, `.save_cursor`, `.restore_cursor`, `.hide_cursor`, `.show_cursor`, `.enter_alt_screen`, `.leave_alt_screen`, `.style(Style)`, `.reset_style`, `.push_key_flags(KEYS_*)`, `.pop_key_flags`, `.query_key_flags` (the kitty keyboard protocol: `KEYS_DISAMBIGUATE`, `KEYS_REPORT_EVENTS`, `KEYS_REPORT_ALTERNATES`, `KEYS_ALL_AS_ESCAPES`, `KEYS_REPORT_TEXT`), `.as_view`, `.flush(fd) -> Result<(), Errno>` |
+| `term_out` | `fn() -> TermOut` | A buffer of text and sequences: `.text`, `.cursor_up/down/left/right(n)`, `.cursor_column(c)`, `.cursor_to(row, col)`, `.clear_screen`, `.clear_to_eol`, `.save_cursor`, `.restore_cursor`, `.hide_cursor`, `.show_cursor`, `.enter_alt_screen`, `.leave_alt_screen`, `.style(Style)`, `.reset_style`, `.push_key_flags(KEYS_*)`, `.pop_key_flags`, `.query_key_flags` (the kitty keyboard protocol: `KEYS_DISAMBIGUATE`, `KEYS_REPORT_EVENTS`, `KEYS_REPORT_ALTERNATES`, `KEYS_ALL_AS_ESCAPES`, `KEYS_REPORT_TEXT`), `.as_view`, `.flush(fd: @Fd) -> Result<(), Errno>` |
 | `style_plain` | `fn() -> Style` | `Style { fg, bg: Color, bold, italic, underline, reverse }`; `Color.Default`, `Color.Index(n)` (256 colors) or `Color.Rgb(r, g, b)` |
 
 ```ritz
 import ritzlib.termsession
-import ritzlib.sys { STDIN, STDOUT }
+import ritzlib.fd { fd_stdin, fd_stdout }
 import ritzlib.result
 
 # Echo keys as text until Ctrl-Q; the terminal is restored on every return.
 fn run() -> Result<(), Errno>
-    let session: TermSession = term_enter_raw(STDIN)?
-    var reader: KeyReader = key_reader(STDIN)
+    let session: TermSession = term_enter_raw(@fd_stdin())?
+    var reader: KeyReader = key_reader(@fd_stdin())
     var out: TermOut = term_out()
     while true
         match reader.read_key()
@@ -5808,7 +5808,7 @@ fn run() -> Result<(), Errno>
                     out.text("<esc>")
                 else
                     out.text(".")
-                out.flush(STDOUT)?
+                out.flush(@fd_stdout())?
             Err(_) => return Ok(())
 ```
 
@@ -5846,19 +5846,19 @@ retried. `Errno` comes with the import.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
-| `wait_readable` | `fn(fd: i32, timeout_ms: i32) -> Result<bool, Errno>` | `Ok(true)` once a read would not block, `Ok(false)` when the timeout passed first; `timeout_ms < 0` waits as long as it takes, `0` does not wait. An fd that names no open file is `Err(BadF)` |
-| `read_timeout` | `fn(fd: i32, buf: Span<u8>, timeout_ms: i32) -> Result<TimedRead, Errno>` | `wait_readable`, then one read: `TimedRead.Read(n)` (0: the input ended) or `TimedRead.TimedOut` with `buf` untouched |
+| `wait_readable` | `fn(fd: @Fd, timeout_ms: i32) -> Result<bool, Errno>` | `Ok(true)` once a read would not block, `Ok(false)` when the timeout passed first; `timeout_ms < 0` waits as long as it takes, `0` does not wait. An fd that names no open file is `Err(BadF)` |
+| `read_timeout` | `fn(fd: @Fd, buf: Span<u8>, timeout_ms: i32) -> Result<TimedRead, Errno>` | `wait_readable`, then one read: `TimedRead.Read(n)` (0: the input ended) or `TimedRead.TimedOut` with `buf` untouched |
 
 ```ritz
 import ritzlib.timedread
 import ritzlib.span { span_from_ptr }
-import ritzlib.sys { STDIN }
+import ritzlib.fd { fd_stdin }
 import ritzlib.result
 
 # The next byte on stdin, or None if nothing came within 25 ms.
 fn byte_within_25ms() -> Result<Option<u8>, Errno>
     var buf: [1]u8
-    match read_timeout(STDIN, span_from_ptr<u8>(@buf[0], 1), 25)?
+    match read_timeout(@fd_stdin(), span_from_ptr<u8>(@buf[0], 1), 25)?
         TimedRead.Read(n) => if n == 1 then Ok(Some(buf[0])) else Ok(None)
         TimedRead.TimedOut => Ok(None)
 ```

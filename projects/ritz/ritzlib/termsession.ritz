@@ -3,17 +3,17 @@
 # What a full-screen or line-editing program needs from a terminal, on Linux
 # and Harland (lifted from rzsh's os.ritz and input.ritz):
 #
-#   term_enter_raw(fd) -> Result<TermSession, Errno>
+#   term_enter_raw(@fd) -> Result<TermSession, Errno>
 #       raw mode on `fd`; the session restores the saved attributes when it
 #       is dropped, and on restore(). resume() turns raw mode back on (rzsh
 #       hands the terminal to a command between the two).
-#   term_state_raw(fd) -> Result<TermState, Errno>
+#   term_state_raw(@fd) -> Result<TermState, Errno>
 #       the same without the drop, for an owner no scope holds: a
 #       module-level value is never dropped, so it restores by hand.
-#   term_echo_off(fd) -> Result<EchoOff, Errno>
+#   term_echo_off(@fd) -> Result<EchoOff, Errno>
 #       echo off, line editing kept, until the guard is dropped: a
 #       passphrase prompt.
-#   key_reader(fd) -> KeyReader         reader.read_key() -> Result<Key, InputEnd>
+#   key_reader(@fd) -> KeyReader         reader.read_key() -> Result<Key, InputEnd>
 #       one Key per call, from a KeyDecoder. After an incomplete sequence
 #       (a lone ESC above all) it waits `escape_timeout_ms` (25 by default)
 #       for the rest, so a bare Escape arrives without the next keystroke.
@@ -29,11 +29,11 @@
 #       reports all three once the program pushes the kitty keyboard
 #       protocol's flags (`ESC [ > 11 u`; `ESC [ < u` pops them).
 #   term_out() -> TermOut               out.cursor_to(r, c), out.style(s), ...
-#       escape sequences and text into one buffer; out.flush(fd) writes it.
+#       escape sequences and text into one buffer; out.flush(@fd) writes it.
 #
-#   match term_enter_raw(STDIN)
+#   match term_enter_raw(@fd_stdin())
 #       Ok(session) =>
-#           var reader: KeyReader = key_reader(STDIN)
+#           var reader: KeyReader = key_reader(@fd_stdin())
 #           while true
 #               match reader.read_key()
 #                   Ok(key) => if key.eq(Key.Ctrl('q')) then break else ...
@@ -57,6 +57,7 @@ import ritzlib.timedread { TimedRead, read_timeout }
 import ritzlib.instant { Instant }
 import ritzlib.strview { StrView }
 import ritzlib.string
+import ritzlib.fd { Fd, fd_borrow }
 import ritzlib.fmt.digits { fmt_i64_into }
 import ritzlib.term { tcgetattr, tcsetattr, termios_raw, TcsetWhen }
 # Errno is every Err here, so importers of termsession get it too; so are
@@ -559,13 +560,18 @@ pub enum InputEnd
     Failed(Errno)
 
 pub struct KeyReader
-    fd: i32
+    fd: Fd
     escape_timeout_ms: i32     # set it to change the wait for a sequence's rest
     decoder: KeyDecoder
     overruns_seen: u32         # the terminal's overrun count at the last look
 
-pub fn key_reader(fd: i32) -> KeyReader
-    KeyReader { fd: fd, escape_timeout_ms: ESCAPE_TIMEOUT_MS, decoder: key_decoder(), overruns_seen: tty_overruns(fd) }
+pub fn key_reader(fd: @Fd) -> KeyReader
+    KeyReader {
+        fd: fd_borrow(fd.raw()),
+        escape_timeout_ms: ESCAPE_TIMEOUT_MS,
+        decoder: key_decoder(),
+        overruns_seen: tty_overruns(fd),
+    }
 
 impl KeyReader
     # The next key. Blocks until one is complete; after a sequence's first
@@ -593,7 +599,7 @@ impl KeyReader
             var wait: i32 = wait_ms
             if self.decoder.pending()
                 wait = self.escape_timeout_ms
-            let got: TimedRead = match read_timeout(self.fd, span_from_ptr<u8>(@byte[0], 1), wait)
+            let got: TimedRead = match read_timeout(@self.fd, span_from_ptr<u8>(@byte[0], 1), wait)
                 Ok(r) => r
                 Err(e) => return Err(InputEnd.Failed(e))
             match got
@@ -622,7 +628,7 @@ impl KeyReader
     # program should report ("input overrun"). One tty_getattr on Harland;
     # 0 on Linux, whose tty does not count them, and for a pipe or file.
     pub fn take_overruns(self: @&KeyReader) -> u32
-        let now: u32 = tty_overruns(self.fd)
+        let now: u32 = tty_overruns(@self.fd)
         var lost: u32 = 0
         if now > self.overruns_seen
             lost = now - self.overruns_seen
@@ -631,13 +637,13 @@ impl KeyReader
 
 # The terminal's count of dropped input bytes; 0 where there is none.
 [[target_os = "linux"]]
-fn tty_overruns(fd: i32) -> u32
+fn tty_overruns(fd: @Fd) -> u32
     0
 
 [[target_os = "harland"]]
-fn tty_overruns(fd: i32) -> u32
+fn tty_overruns(fd: @Fd) -> u32
     var a: TtyAttrs = TtyAttrs { flags: 0, overruns: 0 }
-    if sys_tty_getattr(fd, @a) != 0
+    if sys_tty_getattr(fd.raw(), @a) != 0
         return 0
     a.overruns
 
@@ -659,7 +665,7 @@ struct SavedAttrs
 # a TermSession unless it must outlive every scope (rzsh keeps one per
 # process, at module level, and restores it before each exit).
 pub struct TermState
-    fd: i32
+    fd: Fd
     saved: SavedAttrs
     raw: bool
 
@@ -667,10 +673,10 @@ pub struct TermState
 # (Harland's tty_attach), and put it in raw mode: a key typed during a splash
 # never reaches the prompt painted after it. Err (ENOTTY for a pipe or file)
 # leaves its mode untouched.
-pub fn term_state_raw(fd: i32) -> Result<TermState, Errno>
+pub fn term_state_raw(fd: @Fd) -> Result<TermState, Errno>
     let saved: SavedAttrs = attrs_get(fd)?
     attach_input(fd)?
-    var state: TermState = TermState { fd: fd, saved: saved, raw: false }
+    var state: TermState = TermState { fd: fd_borrow(fd.raw()), saved: saved, raw: false }
     state.resume()?
     Ok(state)
 
@@ -681,14 +687,14 @@ impl TermState
         if not self.raw
             return Ok(())
         self.raw = false
-        attrs_set(self.fd, @self.saved)
+        attrs_set(@self.fd, @self.saved)
 
     # Raw mode again after restore(), keeping what was typed meanwhile. Ok
     # when already raw.
     pub fn resume(self: @&TermState) -> Result<(), Errno>
         if self.raw
             return Ok(())
-        attrs_set_raw(self.fd, @self.saved)?
+        attrs_set_raw(@self.fd, @self.saved)?
         self.raw = true
         Ok(())
 
@@ -697,8 +703,8 @@ impl TermState
         self.raw
 
     # The terminal's file descriptor.
-    pub fn fd(self: @TermState) -> i32
-        self.fd
+    pub fn fd(self: @TermState) -> @Fd
+        @self.fd
 
 # A terminal in raw mode, restored when the session is dropped, so every
 # exit path through its owner's scope leaves the terminal as it was found.
@@ -707,7 +713,7 @@ pub struct TermSession
 
 # Put `fd` (a terminal) in raw mode for the session's lifetime. Err (ENOTTY
 # for a pipe or file) leaves it untouched.
-pub fn term_enter_raw(fd: i32) -> Result<TermSession, Errno>
+pub fn term_enter_raw(fd: @Fd) -> Result<TermSession, Errno>
     Ok(TermSession { state: term_state_raw(fd)? })
 
 impl TermSession
@@ -725,7 +731,7 @@ impl TermSession
         self.state.is_raw()
 
     # The terminal's file descriptor.
-    pub fn fd(self: @TermSession) -> i32
+    pub fn fd(self: @TermSession) -> @Fd
         self.state.fd()
 
 impl Drop for TermSession
@@ -737,59 +743,59 @@ impl Drop for TermSession
 # A terminal with echo off and line editing still on, for reading a secret a
 # line at a time (a passphrase). Echo comes back when the guard is dropped.
 pub struct EchoOff
-    fd: i32
+    fd: Fd
     saved: SavedAttrs
 
 # Turn echo off on `fd` (a terminal) until the guard is dropped. Line
 # editing and the signal keys stay as they were. Err (ENOTTY for a pipe or
 # file) leaves it untouched.
-pub fn term_echo_off(fd: i32) -> Result<EchoOff, Errno>
+pub fn term_echo_off(fd: @Fd) -> Result<EchoOff, Errno>
     let saved: SavedAttrs = attrs_get(fd)?
     attrs_set_no_echo(fd, @saved)?
-    Ok(EchoOff { fd: fd, saved: saved })
+    Ok(EchoOff { fd: fd_borrow(fd.raw()), saved: saved })
 
 impl EchoOff
     # The terminal's file descriptor.
-    pub fn fd(self: @EchoOff) -> i32
-        self.fd
+    pub fn fd(self: @EchoOff) -> @Fd
+        @self.fd
 
 impl Drop for EchoOff
     fn drop(self: @&EchoOff)
-        match attrs_set(self.fd, @self.saved)
+        match attrs_set(@self.fd, @self.saved)
             Ok(_) => pass
             Err(_) => pass     # nothing left to report it to
 
 [[target_os = "linux"]]
-fn attrs_get(fd: i32) -> Result<SavedAttrs, Errno>
+fn attrs_get(fd: @Fd) -> Result<SavedAttrs, Errno>
     Ok(SavedAttrs { termios: tcgetattr(fd)? })
 
 [[target_os = "linux"]]
-fn attrs_set(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     tcsetattr(fd, @a.termios, TcsetWhen.Now)
 
 [[target_os = "linux"]]
-fn attrs_set_raw(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set_raw(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     let raw: Termios = termios_raw(@a.termios)
     tcsetattr(fd, @raw, TcsetWhen.Now)
 
 [[target_os = "linux"]]
-fn attrs_set_no_echo(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set_no_echo(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     var quiet: Termios = a.termios
     quiet.c_lflag = quiet.c_lflag & (0xFFFFFFFF ^ ECHO)
     tcsetattr(fd, @quiet, TcsetWhen.Now)
 
 [[target_os = "harland"]]
-fn attrs_get(fd: i32) -> Result<SavedAttrs, Errno>
+fn attrs_get(fd: @Fd) -> Result<SavedAttrs, Errno>
     var a: SavedAttrs = SavedAttrs { tty: TtyAttrs { flags: 0, overruns: 0 } }
-    let rc: i32 = sys_tty_getattr(fd, @a.tty)
+    let rc: i32 = sys_tty_getattr(fd.raw(), @a.tty)
     if rc != 0
         return Err(errno_from_raw(rc))
     Ok(a)
 
 [[target_os = "harland"]]
-fn attrs_set(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     var copy: TtyAttrs = a.tty
-    let rc: i32 = sys_tty_setattr(fd, @copy)
+    let rc: i32 = sys_tty_setattr(fd.raw(), @copy)
     if rc != 0
         return Err(errno_from_raw(rc))
     Ok(())
@@ -797,32 +803,32 @@ fn attrs_set(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
 # The console's three flags all off: no echo, no line editing, and Ctrl-C a
 # byte for the program instead of a kill.
 [[target_os = "harland"]]
-fn attrs_set_raw(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set_raw(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     var raw: TtyAttrs = a.tty
     raw.flags = raw.flags & (0xFFFFFFFF ^ (TTY_ECHO | TTY_ICANON | TTY_ISIG))
-    let rc: i32 = sys_tty_setattr(fd, @raw)
+    let rc: i32 = sys_tty_setattr(fd.raw(), @raw)
     if rc != 0
         return Err(errno_from_raw(rc))
     Ok(())
 
 # Linux has no input owner to claim, and a raw session keeps typed-ahead input.
 [[target_os = "linux"]]
-fn attach_input(fd: i32) -> Result<(), Errno>
+fn attach_input(fd: @Fd) -> Result<(), Errno>
     Ok(())
 
 # Make the session the terminal's input owner, flushing what was typed before.
 [[target_os = "harland"]]
-fn attach_input(fd: i32) -> Result<(), Errno>
-    let rc: i32 = sys_tty_attach(fd, 1)
+fn attach_input(fd: @Fd) -> Result<(), Errno>
+    let rc: i32 = sys_tty_attach(fd.raw(), 1)
     if rc != 0
         return Err(errno_from_raw(rc))
     Ok(())
 
 [[target_os = "harland"]]
-fn attrs_set_no_echo(fd: i32, a: @SavedAttrs) -> Result<(), Errno>
+fn attrs_set_no_echo(fd: @Fd, a: @SavedAttrs) -> Result<(), Errno>
     var quiet: TtyAttrs = a.tty
     quiet.flags = quiet.flags & (0xFFFFFFFF ^ TTY_ECHO)
-    let rc: i32 = sys_tty_setattr(fd, @quiet)
+    let rc: i32 = sys_tty_setattr(fd.raw(), @quiet)
     if rc != 0
         return Err(errno_from_raw(rc))
     Ok(())
@@ -862,7 +868,7 @@ pub fn style_plain() -> Style
 # when the guard is dropped, or by settle, so the shell after the program
 # gets the keys it expects.
 pub struct KeyFlagsPushed
-    fd: i32
+    fd: Fd
     popped: bool
 
 # How KeyFlagsPushed.settle ended.
@@ -875,12 +881,12 @@ pub enum KeysSettled
 # took: a terminal with the protocol answers on its input, where
 # KeyDecoder.key_flags reads it; one without ignores both. Err when the
 # write fails, and nothing is pushed.
-pub fn term_push_key_flags(fd: i32, flags: u32) -> Result<KeyFlagsPushed, Errno>
+pub fn term_push_key_flags(fd: @Fd, flags: u32) -> Result<KeyFlagsPushed, Errno>
     var out: TermOut = term_out()
     out.push_key_flags(flags)
     out.query_key_flags()
     out.flush(fd)?
-    Ok(KeyFlagsPushed { fd: fd, popped: false })
+    Ok(KeyFlagsPushed { fd: fd_borrow(fd.raw()), popped: false })
 
 impl KeyFlagsPushed
     # Pop the flags now and read `input` until the terminal answers the
@@ -893,12 +899,12 @@ impl KeyFlagsPushed
     # terminal answered the push's query (KeyDecoder.key_flags): one that
     # never answers costs the whole wait. Err when the pop or a read fails;
     # the guard pops nothing more when dropped.
-    pub fn settle(self: @&KeyFlagsPushed, input: i32, wait_ms: i32) -> Result<KeysSettled, Errno>
+    pub fn settle(self: @&KeyFlagsPushed, input: @Fd, wait_ms: i32) -> Result<KeysSettled, Errno>
         self.popped = true
         var out: TermOut = term_out()
         out.pop_key_flags()
         out.query_key_flags()
-        out.flush(self.fd)?
+        out.flush(@self.fd)?
         var answer: KeyDecoder = key_decoder()
         var byte: [1]u8
         let started: Instant = Instant.now()
@@ -921,7 +927,7 @@ impl Drop for KeyFlagsPushed
             return
         var out: TermOut = term_out()
         out.pop_key_flags()
-        match out.flush(self.fd)
+        match out.flush(@self.fd)
             Ok(_) => pass
             Err(_) => pass     # nothing left to report it to
 
@@ -1038,10 +1044,10 @@ impl TermOut
 
     # Write the buffer to `fd`, all of it, and empty it. On Err the buffer is
     # emptied too: what was written of it is unknown.
-    pub fn flush(self: @&TermOut, fd: i32) -> Result<(), Errno>
+    pub fn flush(self: @&TermOut, fd: @Fd) -> Result<(), Errno>
         var rest: StrView = self.buf.as_view()
         while not rest.is_empty()
-            let n: i64 = sys_write(fd, rest.ptr, rest.len)
+            let n: i64 = sys_write(fd.raw(), rest.ptr, rest.len)
             if n < 0 and n != -4
                 self.buf.clear()
                 return Err(errno_from_raw(n as i32))

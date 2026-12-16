@@ -77,7 +77,9 @@ PINS = {
     # Tier-1 fixtures that test the raw syscall boundary itself (moved from
     # indium with their pin).
     "harland": 82,
-    "http": 0,
+    # http: IoUring SQE prep_read x2, prep_write, prep_accept_from, prep_close
+    # and prep_connect take the descriptor's number (raw-fd-param exempt).
+    "http": 5,
     # indium: Harland user programs call the raw boundary where no portable
     # API exists. A process start does not: ritzlib.command's StrView API
     # (command + Child.wait) is the Harland spawn, so init's Prism mode
@@ -87,8 +89,10 @@ PINS = {
     "larb": 0,
     "lexis": 0,
     # exec (2): test_integration / test_multi_collection fork+exec the built
-    # server binary; ritzlib.process.exec is that process boundary.
-    "mausoleum": 2,
+    # server binary; ritzlib.process.exec is that process boundary. And
+    # net.socket_from_raw x4 (raw-fd-param exempt): a listener the io_uring
+    # runtime opened, adopted as a Socket, and a client's closed one.
+    "mausoleum": 6,
     "nexus": 0,
     "prism": 0,
     # ritz/examples keeps 3, typed wrappers at a syscall boundary: time.sleep
@@ -122,7 +126,9 @@ PINS = {
     "spire": 0,
     "squeeze": 0,
     "tempest": 0,
-    "tome": 0,
+    # tome: net.socket_from_raw x2 (raw-fd-param exempt), the listener the
+    # server opened, adopted as a Socket.
+    "tome": 2,
     # valet: ritzlib.mapping's munmap x2, lib/valet.ritz: the request/response
     # heap buffers (BigBuf, up to 16 MB, handed to io_uring) and the TLS
     # per-task state reached through task.user_data are mmap_anon mappings;
@@ -148,6 +154,12 @@ PINS = {
 # subject.
 RITZLIB_TESTS = RITZ_ROOT / "ritzlib" / "tests"
 RITZLIB_TEST_PINS = {
+    # The raw-fd-param exempt kernel-ABI fns, each tested directly: net's
+    # epoll_* and socket_from_raw, and the IoUring SQE prep_* methods.
+    "test_net_api.ritz": 21,
+    "test_uring_api.ritz": 12,
+    "test_uring.ritz": 2,
+    "test_async_server.ritz": 1,
     # spawn_env_files x3 and sys_setrlimit x1 test the new raw
     # boundary itself: caller-supplied stdio and RLIMIT_AS/RLIMIT_CPU.
     "test_process_files.ritz": 4,

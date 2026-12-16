@@ -102,11 +102,11 @@ CASES = {
     # S-RESULT-2: a bare integer status: a named negative code, or a
     # syscall's raw result passed straight through.
     "status-return hit: return -EINVAL": (
-        "pub fn open_it(fd: i32) -> i32\n    if fd < 0\n        return -EINVAL\n    0\n",
+        "pub fn open_it(h: i32) -> i32\n    if h < 0\n        return -EINVAL\n    0\n",
         [("status-return", "open_it")],
     ),
     "status-return hit: syscallN passthrough": (
-        "pub fn close_it(fd: i32) -> i32\n    return syscall1(3, fd as i64) as i32\n",
+        "pub fn close_it(h: i32) -> i32\n    return syscall1(3, h as i64) as i32\n",
         [("status-return", "close_it")],
     ),
     "status-return hit: sys_* passthrough in a method": (
@@ -122,11 +122,11 @@ CASES = {
     ),
     # the same passthrough as the fn's trailing expression, no `return`.
     "status-return hit: a trailing sys_* passthrough": (
-        "pub fn a(fd: i32) -> i32\n    sys_close(fd)\n",
+        "pub fn a(h: i32) -> i32\n    sys_close(h)\n",
         [("status-return", "a")],
     ),
     "status-return hit: a trailing syscallN passthrough after other lines": (
-        "pub fn w(fd: i32, n: i64) -> i64\n    let m: i64 = n + 1\n    syscall3(1, fd as i64, 0, m)\n",
+        "pub fn w(h: i32, n: i64) -> i64\n    let m: i64 = n + 1\n    syscall3(1, h as i64, 0, m)\n",
         [("status-return", "w")],
     ),
     "status-return miss: an infallible syscall's id, tail or return": (
@@ -137,26 +137,26 @@ CASES = {
         [],
     ),
     "status-return miss: a syscall inside a branch, not the tail": (
-        "pub fn pick(fd: i32) -> i32\n    if fd > 3\n        sys_close(fd)\n    fd\n",
+        "pub fn pick(h: i32) -> i32\n    if h > 3\n        sys_close(h)\n    h\n",
         [],
     ),
     "status-return miss: a trailing sys_ call with a Result return": (
-        "pub fn a(fd: i32) -> Result<(), Errno>\n    fd_unit(sys_close(fd))\n",
+        "pub fn a(h: i32) -> Result<(), Errno>\n    fd_unit(sys_close(h))\n",
         [],
     ),
     "status-return miss: Result return": (
-        "pub fn close_it(fd: i32) -> Result<i32, Errno>\n    return sys_close(fd)\n",
+        "pub fn close_it(h: i32) -> Result<i32, Errno>\n    return sys_close(h)\n",
         [],
     ),
     "status-return miss: a sys_ prefix in a longer name, or no call": (
         (
-            "pub fn a(fd: i32) -> i32\n    return my_sys_close(fd)\n"
-            "pub fn b(fd: i32) -> i32\n    return sys_count\n"
+            "pub fn a(h: i32) -> i32\n    return my_sys_close(h)\n"
+            "pub fn b(h: i32) -> i32\n    return sys_count\n"
         ),
         [],
     ),
     "status-return miss: private fn": (
-        "fn close_it(fd: i32) -> i32\n    return syscall1(3, fd as i64) as i32\n",
+        "fn close_it(h: i32) -> i32\n    return syscall1(3, h as i64) as i32\n",
         [],
     ),
     # the status shapes the rule could not see.  A negative a callee
@@ -171,29 +171,29 @@ CASES = {
     ),
     "status-return hit: `Err(e) => return -e.code()`": (
         (
-            "pub fn wait(fd: i32) -> i32\n    match enter(fd)\n        Ok(_) => pass\n"
+            "pub fn wait(h: i32) -> i32\n    match enter(h)\n        Ok(_) => pass\n"
             "        Err(e) => return -e.code()\n    return 3\n"
         ),
         [("status-return", "wait")],
     ),
     "status-return hit: a trailing -1 arm": (
-        "pub fn ready(fd: i32) -> i32\n    match enter(fd)\n        Ok(n) => n\n        Err(_) => -1\n",
+        "pub fn ready(h: i32) -> i32\n    match enter(h)\n        Ok(n) => n\n        Err(_) => -1\n",
         [("status-return", "ready")],
     ),
     "status-return hit: only ever returns 0": (
-        "pub fn tick(fd: i32) -> i32\n    if fd > 3\n        return 0\n    flush(fd)\n    0\n",
+        "pub fn tick(h: i32) -> i32\n    if h > 3\n        return 0\n    flush(h)\n    0\n",
         [("status-return", "tick")],
     ),
     "status-return miss: a negative tested but a count returned": (
-        "pub fn count(fd: i32) -> i32\n    let n = probe(fd)\n    if n < 0\n        return 0\n    n\n",
+        "pub fn count(h: i32) -> i32\n    let n = probe(h)\n    if n < 0\n        return 0\n    n\n",
         [],
     ),
     "status-return miss: returns a value besides 0": (
-        "pub fn closed(fd: i32) -> i32\n    var c: i32 = 0\n    if fd > 3\n        return 0\n    c\n",
+        "pub fn closed(h: i32) -> i32\n    var c: i32 = 0\n    if h > 3\n        return 0\n    c\n",
         [],
     ),
     "status-return miss: a 0 tail inside a branch": (
-        "pub fn pick(fd: i32) -> i32\n    if fd > 3\n        0\n    else\n        fd\n",
+        "pub fn pick(h: i32) -> i32\n    if h > 3\n        0\n    else\n        h\n",
         [],
     ),
     "status-return miss: an unrelated `x - 1` tail": (
@@ -203,11 +203,11 @@ CASES = {
     # a raw `*T` inside a public callback type forces every callback
     # to take a raw pointer.
     "raw-ptr-param hit: a *T inside a fn-type parameter": (
-        "pub fn spawn(fd: i32, handler: fn(*Task) -> i32) -> bool\n    true\n",
+        "pub fn spawn(h: i32, handler: fn(*Task) -> i32) -> bool\n    true\n",
         [("raw-ptr-param", "spawn")],
     ),
     "raw-ptr-param miss: a reference inside a fn-type parameter": (
-        "pub fn spawn(fd: i32, handler: fn(@&Task) -> TaskStep, hook: fn() -> bool) -> bool\n    true\n",
+        "pub fn spawn(h: i32, handler: fn(@&Task) -> TaskStep, hook: fn() -> bool) -> bool\n    true\n",
         [],
     ),
     # S-RESULT-3: a result written through a parameter.
@@ -221,7 +221,7 @@ CASES = {
     ),
     "out-param hit: @&i32 written through *": (
         (
-            "pub fn getname(fd: i32, ip: @&i32, port: @&i32) -> i32\n"
+            "pub fn getname(h: i32, ip: @&i32, port: @&i32) -> i32\n"
             "    *ip = 1\n    *port += 2\n    1\n"
         ),
         [("out-param", "getname"), ("out-param", "getname")],
@@ -244,7 +244,7 @@ CASES = {
         [],
     ),
     "out-param miss: a byte buffer handed to a syscall": (
-        "pub fn rd(fd: i32, buf: *u8) -> i64\n    let r = syscall3(0, fd as i64, buf as i64, 4)\n    r\n",
+        "pub fn rd(h: i32, buf: *u8) -> i64\n    let r = syscall3(0, h as i64, buf as i64, 4)\n    r\n",
         [("raw-ptr-param", "rd")],
     ),
     "out-param miss: an argv array handed to a syscall": (
@@ -287,7 +287,7 @@ CASES = {
         [("ptr-len-param", "sum"), ("raw-ptr-param", "sum")],
     ),
     "ptr-len-param hit, multi-line signature": (
-        "pub fn write_all(\n    fd: i32,\n    buf: *u8,\n    n: i64\n) -> i64\n    1\n",
+        "pub fn write_all(\n    h: i32,\n    buf: *u8,\n    n: i64\n) -> i64\n    1\n",
         [("ptr-len-param", "write_all"), ("raw-ptr-param", "write_all")],
     ),
     "ptr-len-param miss: Span": (
@@ -314,6 +314,25 @@ CASES = {
     ),
     "free-fn-method miss: type from another module": (
         "pub fn string_bump(s: @&String)\n    pass\n",
+        [],
+    ),
+    # S-PTR-1: a descriptor an API fn uses is an @Fd, not its i32 number.
+    "raw-fd-param hit: fd, in_fd and newfd on a pub fn and a method": (
+        "pub fn wait(fd: i32, ms: i32) -> bool\n    true\n\n"
+        "pub fn splice(in_fd: i32, newfd: i32)\n    pass\n\n"
+        "struct Out\n    n: i64\n\nimpl Out\n    pub fn flush(self: @&Out, fd: i32)\n        pass\n",
+        [("raw-fd-param", "flush"), ("raw-fd-param", "splice"), ("raw-fd-param", "splice"),
+         ("raw-fd-param", "wait")],
+    ),
+    "raw-fd-param miss: @Fd, a private fn, an i64 and a name that only contains fd": (
+        "pub fn wait(fd: @Fd, ms: i32) -> bool\n    true\n\n"
+        "fn wait_raw(fd: i32) -> bool\n    true\n\n"
+        "pub fn seek(fd_offset: i32, wide_fd: i64)\n    pass\n",
+        [],
+    ),
+    "raw-fd-param miss: exempt at the kernel ABI": (
+        "# standard-exempt: raw-fd-param: poll(2) takes the descriptor number\n"
+        "pub fn sys_ready(fd: i32) -> bool\n    true\n",
         [],
     ),
     # S-IMPL-3: a pub method whose receiver is a raw pointer.
@@ -429,7 +448,7 @@ def test_fn_exemption_needs_key_and_reason():
     text = (
         "# Write to fd.\n"
         "# standard-exempt: raw-ptr-param, ptr-len-param: the write(2) ABI\n"
-        "pub fn sys_write(fd: i32, buf: *u8, n: i64) -> i64\n    1\n"
+        "pub fn sys_write(h: i32, buf: *u8, n: i64) -> i64\n    1\n"
     )
     sites = scan_source(text, "lib/sys.ritz")
     assert {s.key for s in sites} == {"raw-ptr-param", "ptr-len-param"}
@@ -439,7 +458,7 @@ def test_fn_exemption_needs_key_and_reason():
 def test_exemption_covers_only_its_keys():
     text = (
         "# standard-exempt: raw-ptr-param: the write(2) ABI\n"
-        "pub fn sys_write(fd: i32, buf: *u8, n: i64) -> i64\n    1\n"
+        "pub fn sys_write(h: i32, buf: *u8, n: i64) -> i64\n    1\n"
     )
     assert keys(text) == [("ptr-len-param", "sys_write")]
 
@@ -480,8 +499,8 @@ def test_file_exemption_scoped_to_a_name_pattern():
         "# sys.ritz\n"
         "# standard-exempt-file(sys_*): status-return: the kernel ABI returns raw -errno\n"
         "\n"
-        "pub fn sys_close(fd: i32) -> i32\n    return syscall1(3, fd as i64) as i32\n"
-        "pub fn close_fd(fd: i32) -> i32\n    return syscall1(3, fd as i64) as i32\n"
+        "pub fn sys_close(h: i32) -> i32\n    return syscall1(3, h as i64) as i32\n"
+        "pub fn close_fd(h: i32) -> i32\n    return syscall1(3, h as i64) as i32\n"
     )
     sites = {s.fn: s.exempt for s in scan_source(text, "lib/sys.ritz")}
     assert sites == {"sys_close": "the kernel ABI returns raw -errno", "close_fd": None}
