@@ -1,7 +1,8 @@
 #!/bin/bash
-# Boot Harland with a slirp user network and run /bin/deckard in rzsh: clone
-# and fetch a repository over smart HTTP and over verified HTTPS, then check
-# the checkout against the one git makes from the same server.
+# Boot Harland with a slirp user network and run /bin/deckard in rzsh: clone,
+# fetch, commit and push a repository over smart HTTP and over verified HTTPS,
+# then check the checkout against the one git makes from the same server and
+# what the guest pushed against what host git reads back.
 #
 # The repository is a slice of this monorepo (deckard's object layer and
 # docs, grab's library) served
@@ -12,9 +13,15 @@
 # third server hands out the CA's bundle. tools/deckard_session.py then types
 # the deckard commands and checks each one's output, exit code and the files
 # it wrote: a clone over http, the same files' SHA-256 against git's own
-# clone, every symlink's target against git's, deckard's status, fsck and log, a fetch of a commit made after the
-# clone, a clone over https refused for an untrusted certificate and then
-# accepted with http.sslCAInfo set to the CA grab fetched.
+# clone, every symlink's target against git's, deckard's status, fsck and
+# log; a commit (an edit, an executable, a new directory, the author from the
+# guest's gitconfig) pushed over http,
+# which host git fscks and reads back as the guest's HEAD, diff and modes; a
+# fetch of a commit made after the clone; a non-fast-forward push refused
+# with git's message and exit code; a clone over https refused for an
+# untrusted certificate, then accepted with http.sslCAInfo set to the CA grab
+# fetched, and a commit pushed over it, checked as the http one. The served
+# repository accepts pushes (http.receivepack).
 #
 #   bash projects/harland/tools/test_deckard_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -111,7 +118,8 @@ make_repo() {
     printf '\n# edited by the second commit\n' >> "$src/projects/deckard/docs/DESIGN.md" &&
     printf '#!/bin/sh\necho hello\n' > "$src/run.sh" && chmod 755 "$src/run.sh" &&
     git -C "$src" add -A && git -C "$src" commit -q -m "edit a file, add a script" &&
-    git clone -q --bare "$src" "$WORK/served/repo.git"
+    git clone -q --bare "$src" "$WORK/served/repo.git" &&
+    git -C "$WORK/served/repo.git" config http.receivepack true
 }
 make_repo >"$WORK/repo.log" 2>&1 || { echo "FAIL: could not build the served repository"; cat "$WORK/repo.log"; exit 1; }
 
@@ -178,5 +186,5 @@ if [ "$rc" -ne 0 ]; then
     done
     exit 1
 fi
-echo "PASS: /bin/deckard clones and fetches over http and verified https on Harland, and its checkout matches git's byte for byte"
+echo "PASS: /bin/deckard clones, fetches, commits and pushes over http and verified https on Harland, and host git agrees with every result"
 exit 0
