@@ -25,6 +25,12 @@
 # handover yet, a cleared swap restarts the service stop-start on the new
 # binary.
 #
+# `svc restart` queues the same way. A restart ends the service's job and
+# starts it again at once, outside the crash budget. A restart's binary is
+# started only if its signature chains to a trusted root
+# (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
+# the file can't change between the check and the start.
+#
 # Each line svcd prints starts `[svcd]`; tools/test_svcd_boot.sh reads them.
 
 import ritzlib.cap {
@@ -40,7 +46,7 @@ import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_R
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, services_dir }
@@ -50,6 +56,7 @@ import svcd_trial {
     Candidate, ControlShm, Finish, Queued, StateCopy, control_new, digest_of,
     finish_request, make_requests_dir, next_request, start_candidate,
 }
+import svcd_binary { BinaryError, drop_copy, make_binary_dir, verified_copy }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
@@ -80,6 +87,20 @@ impl Holdings
             Resolver => self.resolver
             Device => self.device
             Job => Some(self.system.handle())
+
+# Why svcd did not restart a service it was asked to.
+enum RestartError
+    NoCopy(BinaryError)         # no verified copy of the binary to start
+    NotStarted                  # stopped, and the start failed: svcd retries it
+
+impl RestartError
+    fn describe(self: @RestartError, name: StrView, binary: StrView) -> String
+        match *self
+            NoCopy(e) => e.describe(binary)
+            NotStarted =>
+                var out: String = string_new()
+                format_into(@&out, "{name} did not start from {binary}")
+                out
 
 # Why a service did not start.
 enum StartError
@@ -130,10 +151,50 @@ struct Service
     manifest: Manifest
     state: State
     restarts: Restarts
+    binary: Option<String>      # svcd's copy of a verified binary, run instead of `exec`
+    copies: i64                 # how many copies svcd has made, to name the next
 
 impl Service
     fn name(self: @Service) -> StrView
         self.manifest.name.as_view()
+
+    # The program the service runs: svcd's copy of a binary it was
+    # restarted with, else the manifest's.
+    fn program(self: @Service) -> StrView
+        match self.binary
+            Some(path) => path.as_view()
+            None => self.manifest.exec.as_view()
+
+    # Run the service from svcd's copy at `path` from now on, or from the
+    # manifest's `exec` for None; svcd's previous copy goes.
+    fn set_binary(self: @&Service, path: Option<String>)
+        match self.binary
+            Some(old) => drop_copy(old.as_view())
+            None => pass
+        self.binary = path
+
+    # Stop the service if it runs and start it again now, from `binary`
+    # when one is given: the new process's pid.
+    fn restart(
+        self: @&Service, holdings: @Holdings, binary: Option<String>, now_ms: i64,
+    ) -> Result<i32, RestartError>
+        match self.state
+            Up(running) =>
+                var child: Child = running.child
+                child.stop()
+                print("[svcd] stopped {self.name()} pid {child.pid()} for a restart\n")
+                retire(running, self.name())
+            Waiting(_) => pass
+            Stopped | Failed => pass
+        match binary
+            Some(path) => self.set_binary(Some(path))
+            None => pass
+        self.state = State.Stopped
+        self.start(holdings, now_ms)
+        match self.state
+            Up(running) => Ok(running.child.pid())
+            Waiting(_) => Err(RestartError.NotStarted)
+            Stopped | Failed => Err(RestartError.NotStarted)
 
     # Move the service on: notice an exit, or start it once its wait ends.
     fn tick(self: @&Service, holdings: @Holdings, now_ms: i64)
@@ -157,10 +218,11 @@ impl Service
                 self.on_exit(running, EXIT_LOST, now_ms)
 
     fn start(self: @&Service, holdings: @Holdings, now_ms: i64)
-        match start_service(holdings, @self.manifest)
+        match start_service(holdings, @self.manifest, self.program())
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
-                print("[svcd] started {self.name()} pid {running.child.pid()} job {job_id}\n")
+                let pid: i32 = running.child.pid()
+                print("[svcd] started {self.name()} pid {pid} job {job_id} from {self.program()}\n")
                 self.state = State.Up(running)
             Err(e) =>
                 let why: String = e.describe()
@@ -226,9 +288,11 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             None => return Err(StartError.NotHeld(grant.kind))
     Ok(seeds)
 
-# Start `manifest`'s program in a new job under `system` with exactly the
-# capabilities it lists.
-fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, StartError>
+# Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
+# new job under `system` with exactly the capabilities the manifest lists.
+fn start_service(
+    holdings: @Holdings, manifest: @Manifest, program: StrView,
+) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     let job: Job = match holdings.system.create_child()
         Ok(j) => j
@@ -241,7 +305,7 @@ fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, St
                 end_job(@job, manifest.name.as_view())
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
-    let spawned = spawn_into(@job, manifest, @seeds, @control, @&narrowed)
+    let spawned = spawn_into(@job, manifest, program, @seeds, @control, @&narrowed)
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
@@ -260,14 +324,14 @@ fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, St
 # to its grant's rights, the narrowed handles left in `narrowed` for the
 # caller to drop once the child holds its copies.
 fn spawn_into(
-    job: @Job, manifest: @Manifest, seeds: @Vec<Seed>, control: @Option<ControlShm>,
-    narrowed: @&Vec<CapHandle>,
+    job: @Job, manifest: @Manifest, program: StrView, seeds: @Vec<Seed>,
+    control: @Option<ControlShm>, narrowed: @&Vec<CapHandle>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push(manifest.exec.as_view())
+    argv.push(program)
     for i in 0..manifest.args.len()
         argv.push(manifest.args[i].as_view())
-    var cmd: Command = command(manifest.exec.as_view(), span_from_vec<StrView>(@argv))
+    var cmd: Command = command(program, span_from_vec<StrView>(@argv))
     cmd.in_job(job)
     cmd.exact_caps()
     for i in 0..seeds.len()
@@ -380,14 +444,6 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
         Err(why) =>
             finish_request(path, Outcome.Refused, why.as_view())
             return
-    let binary: StrView = req.binary.as_view()
-    let digest: [32]u8 = match digest_of(binary)
-        Ok(d) => d
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "cannot read {binary} (errno {e.code()})")
-            finish_request(path, Outcome.Refused, why.as_view())
-            return
     let at: i64 = match find_service(services, req.service.as_view())
         Some(i) => i
         None =>
@@ -396,13 +452,33 @@ fn serve_requests(desk: @&Desk, services: @&Vec<Service>, holdings: @Holdings, n
             finish_request(path, Outcome.Refused, why.as_view())
             return
     match req.action
-        Rehearse(state) => begin_rehearsal(desk, @services[at], holdings, path, @req, digest, state)
+        Restart =>
+            restart(@&services[at], holdings, path, req.binary_path(), now_ms)
+            return
+        _ => pass
+    # parse_request refuses a rehearsal or a swap with no binary.
+    let binary: StrView = match req.binary_path()
+        Some(b) => b
+        None =>
+            finish_request(path, Outcome.Refused, "no binary")
+            return
+    let digest: [32]u8 = match digest_of(binary)
+        Ok(d) => d
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "cannot read {binary} (errno {e.code()})")
+            finish_request(path, Outcome.Refused, why.as_view())
+            return
+    match req.action
+        Rehearse(state) =>
+            begin_rehearsal(desk, @services[at], holdings, path, binary, digest, state)
         Swap(skip) => swap(desk, @&services[at], path, binary, digest, skip, now_ms)
+        Restart => pass
 
-# Start a rehearsal of `req.binary` as `service`, with a copy of the live
+# Start a rehearsal of `binary` as `service`, with a copy of the live
 # service's state when `state` is set.
 fn begin_rehearsal(
-    desk: @&Desk, service: @Service, holdings: @Holdings, path: StrView, req: @Request,
+    desk: @&Desk, service: @Service, holdings: @Holdings, path: StrView, binary: StrView,
     digest: [32]u8, state: bool,
 )
     let name: StrView = service.name()
@@ -413,18 +489,18 @@ fn begin_rehearsal(
             Err(why) =>
                 finish_request(path, Outcome.Refused, why.as_view())
                 return
-    match start_candidate(@holdings.system, req.binary.as_view(), copy)
+    match start_candidate(@holdings.system, binary, copy)
         Ok(candidate) =>
             let pid: i32 = candidate.child.pid()
-            print("[svcd] rehearsing {name} on {req.binary.as_view()}: pid {pid}\n")
+            print("[svcd] rehearsing {name} on {binary}: pid {pid}\n")
             desk.trials.push(Trial {
                 path: string_from(path), service: string_from(name),
-                binary: string_from(req.binary.as_view()), digest: digest, candidate: candidate,
+                binary: string_from(binary), digest: digest, candidate: candidate,
             })
         Err(e) =>
             desk.ledger.record(name, digest, false)
             var why: String = string_new()
-            format_into(@&why, "{name} on {req.binary.as_view()} did not start: {e.name()}")
+            format_into(@&why, "{name} on {binary} did not start: {e.name()}")
             finish_request(path, Outcome.Failed, why.as_view())
 
 # A copy of running `service`'s state through its control page, or why
@@ -487,6 +563,7 @@ fn swap(
                 Rehearsed => "rehearsed"
                 Skipped => "rehearsal skipped"
             service.manifest.exec = string_from(binary)
+            service.set_binary(None)
             match service.state
                 Up(running) => retire(running, name)
                 Waiting(_) => pass
@@ -495,9 +572,48 @@ fn swap(
             format_into(@&why, "swap of {name} to {binary} ({cleared}): restarting stop-start")
             finish_request(path, Outcome.Passed, why.as_view())
 
+# Restart `service` now, from `binary` if one is given and its signature
+# holds, and answer the request at `path`.
+fn restart(
+    service: @&Service, holdings: @Holdings, path: StrView, binary: Option<StrView>, now_ms: i64,
+)
+    let name: StrView = service.name()
+    var detail: String = string_new()
+    match restart_from(service, holdings, binary, now_ms)
+        Ok(pid) =>
+            format_into(@&detail, "restarted {name} pid {pid} from {service.program()}")
+            finish_request(path, Outcome.Passed, detail.as_view())
+        Err(e) =>
+            let why: String = e.describe(name, binary.unwrap_or("its binary"))
+            format_into(@&detail, "a restart of {name}: {why.as_view()}")
+            finish_request(path, Outcome.Refused, detail.as_view())
+
+# Restart `service` now, from svcd's verified copy of `binary` if one is
+# given: the new process's pid.
+fn restart_from(
+    service: @&Service, holdings: @Holdings, binary: Option<StrView>, now_ms: i64,
+) -> Result<i32, RestartError>
+    let copy: Option<String> = match binary
+        Some(b) =>
+            # A refused binary takes no number: the copies are numbered 1, 2, ...
+            let generation: i64 = service.copies + 1
+            match verified_copy(service.name(), generation, b)
+                Ok(c) =>
+                    service.copies = generation
+                    Some(c)
+                Err(e) => return Err(RestartError.NoCopy(e))
+        None => None
+    service.restart(holdings, copy, now_ms)
+
 # A service to start on svcd's first tick.
 fn service_new(manifest: Manifest) -> Service
-    Service { manifest: manifest, state: State.Waiting(0), restarts: restarts_new() }
+    Service {
+        manifest: manifest,
+        state: State.Waiting(0),
+        restarts: restarts_new(),
+        binary: None,
+        copies: 0,
+    }
 
 pub fn main(args: Span<StrView>) -> i32
     let system: CapHandle = match seed_of_type(CAP_TYPE_JOB)
@@ -516,6 +632,7 @@ pub fn main(args: Span<StrView>) -> i32
     var services: Vec<Service> = load_services(dir)
     print("[svcd] supervising {services.len()} service(s)\n")
     make_requests_dir(dir)
+    make_binary_dir()
     var desk: Desk = Desk { dir: dir, ledger: ledger_new(), trials: vec_new<Trial>() }
     let clock: Instant = Instant.now()
     var ticks: i64 = 0

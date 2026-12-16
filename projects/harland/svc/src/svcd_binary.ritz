@@ -1,0 +1,74 @@
+# svcd_binary: svcd's own copies of the binaries `svc restart --binary`
+# starts services from. A binary is copied only once its signature chains
+# to a trusted root (src/svc_trust.ritz), and svcd starts the copy, so the
+# bytes checked are the bytes started whatever happens to the file after.
+#
+# Each copy has a directory of its own, /run/svcd/bin/<n>/<service>, so it
+# keeps its service's name. Harland only (the file system); the checks it
+# makes are svc_trust's, which test/ runs on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir, path_dirname, path_join, rmdir, unlink, write_file_bytes_mode }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_trust { Roots, TrustError, load_roots, verify_binary }
+
+pub const BINARY_DIR: StrView = "/run/svcd/bin"
+const BINARY_DIR_MODE: i32 = 448   # 0700
+const RUN_DIR_MODE: i32 = 493      # 0755, /run if svcd is first to want it
+const EXEC_MODE: i32 = 448         # 0700
+
+# Why svcd has no copy of a binary to start.
+pub enum BinaryError
+    Untrusted(TrustError)       # the binary's signature does not let it run
+    Write(Errno)                # svcd could not write its copy
+
+impl BinaryError
+    # Why, naming the binary at `binary`.
+    pub fn describe(self: @BinaryError, binary: StrView) -> String
+        var out: String = string_new()
+        match *self
+            Untrusted(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "{binary}: {why.as_view()}")
+            Write(e) => format_into(@&out, "could not copy {binary} ({e.name()})")
+        out
+
+# svcd's copy number `generation` of the binary at `path`, made once its
+# signature for `service` holds: the copy's path.
+pub fn verified_copy(
+    service: StrView, generation: i64, path: StrView,
+) -> Result<String, BinaryError>
+    let roots: Roots = load_roots()
+    let bytes: String = match verify_binary(service, path, @roots)
+        Ok(b) => b
+        Err(e) => return Err(BinaryError.Untrusted(e))
+    var name: String = string_new()
+    format_into(@&name, "{generation}")
+    let dir: String = path_join(BINARY_DIR, name.as_view())
+    make_dir(dir.as_view(), BINARY_DIR_MODE)
+    let copy: String = path_join(dir.as_view(), service)
+    match write_file_bytes_mode(copy.as_view(), bytes.as_view().as_bytes(), EXEC_MODE)
+        Ok(_) => Ok(copy)
+        Err(e) => Err(BinaryError.Write(e))
+
+# Remove the copy at `copy` and its directory.
+pub fn drop_copy(copy: StrView)
+    let _ = unlink(copy)
+    let _ = rmdir(path_dirname(copy))
+
+# Make the directory of copies. A failure is named: svcd still supervises,
+# and a restart from a binary is refused.
+pub fn make_binary_dir()
+    make_dir("/run", RUN_DIR_MODE)
+    make_dir(path_dirname(BINARY_DIR), BINARY_DIR_MODE)
+    make_dir(BINARY_DIR, BINARY_DIR_MODE)
+
+fn make_dir(dir: StrView, mode: i32)
+    match mkdir(dir, mode)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Exist => pass
+                _ => print("[svcd] could not make {dir} (errno {e.code()})\n")

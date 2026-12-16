@@ -1033,7 +1033,9 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
     tools/test_toolchain_boot.sh likewise), and the self-host image carrying
     the compiler sources, verified on the guest (#5233;
     tools/test_selfhost_boot.sh likewise), and ritz1 built on the guest
-    and copied out (#5688; tools/test_selfbuild_boot.sh likewise). So does
+    and copied out (#5688; tools/test_selfbuild_boot.sh likewise), and
+    netd rebuilt on the guest and restarted signed under svcd (#6210;
+    tools/test_netd_restart_boot.sh likewise). So does
     seeding the toolchain job's build (#6103: the ritz1_bootstrap the boots
     stage Buddhafinger with, #4834, #5039; toolchain-handoff.sh exits 1 or
     2), and ritz1's Harland ELF (#4959: `./rz build ritz/ritz1`). A new step
@@ -1174,6 +1176,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_selfbuild_boot.sh netd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd-release" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_netd_restart_boot.sh",
     ]
 
 
@@ -2125,7 +2129,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 58 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 60 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2144,10 +2148,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     booted Indium #6348, and svcd restarting netd and the NIC handed
     over whole #6204, lx on `make shell`'s own machine and on a CPU
     with no VMX or SVM #6495, and the host's OpenSSH logging in to
-    sshd #6494, jamz playing a WAV + FLAC playlist and an MP3 #5867, and
-    richtext editing and saving Markdown on prismd #6590)."""
+    sshd #6494, jamz playing a WAV + FLAC playlist and an MP3 #5867,
+    richtext editing and saving Markdown on prismd #6590, and netd
+    restarted from its guest build, signed #6210)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 58, names
+    assert len(names) == 60, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

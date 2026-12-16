@@ -1,0 +1,171 @@
+# Host tests for a signed binary's index (src/binary_sig.ritz): the index
+# text it builds, and every way a verified index fails to vouch for a
+# binary. test/fixtures/keys holds the throwaway TEST chain
+# test_pkg_chain.ritz describes; index.toml there is the index for
+# BINARY as service netd, written by hand from `sha256sum`.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import pkg_chain { Policy, TrustedRoots, parse_key_file, sign_index, trusted_roots_new, verify }
+import binary_sig { BinaryIndexError, binary_index, check_binary, sig_path }
+
+const BINARY: StrView = "hello netd\n"
+const BINARY_SHA256: StrView = "3f74a58f969eabac98bd8906df1cbb7b689321a1912293e3b0cd64a58b063e68"
+const NOW: u64 = 1800000000
+
+# The bytes of fixture `name` under test/fixtures/keys.
+[[test_helper]]
+fn fixture(name: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "test/fixtures/keys/{name}")
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+# The index for (service, binary); fails the calling test if it is not made.
+[[test_helper]]
+fn index_for(service: StrView, binary: StrView) -> String
+    match binary_index(service, binary.as_bytes())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the index is written"
+            string_new()
+
+# Why `index` does not vouch for (service, binary); fails the calling test
+# if it does.
+[[test_helper]]
+fn refusal(index: StrView, service: StrView, binary: StrView) -> BinaryIndexError
+    match check_binary(index.as_bytes(), service, binary.as_bytes())
+        Ok(_) =>
+            assert false, "the index is refused"
+            BinaryIndexError.HashMismatch
+        Err(e) => e
+
+[[test]]
+fn test_binary_index_is_service_and_sha256() -> i32
+    let text: String = index_for("netd", BINARY)
+    var want: String = string_new()
+    format_into(@&want, "service = \"netd\"\nsha256 = \"{BINARY_SHA256}\"\n")
+    assert text.eq(want.as_view()), "the two lines"
+    let fixture_text: String = fixture("index.toml")
+    assert text.eq(fixture_text.as_view()), "the index pkgkeys.py signed"
+    0
+
+[[test]]
+fn test_binary_index_escapes_the_service_name() -> i32
+    let text: String = index_for("a\"b", BINARY)
+    assert check_binary(text.as_view().as_bytes(), "a\"b", BINARY.as_bytes()).is_ok(), "round trip"
+    0
+
+[[test]]
+fn test_check_binary_accepts_the_right_service_and_bytes() -> i32
+    let text: String = index_for("netd", BINARY)
+    assert check_binary(text.as_view().as_bytes(), "netd", BINARY.as_bytes()).is_ok()
+    0
+
+[[test]]
+fn test_check_binary_refuses_another_service() -> i32
+    let text: String = index_for("netd", BINARY)
+    match refusal(text.as_view(), "authd", BINARY)
+        WrongService(named) =>
+            assert named.eq("netd")
+        _ =>
+            assert false, "refused for its service"
+    0
+
+[[test]]
+fn test_check_binary_refuses_a_flipped_byte() -> i32
+    let text: String = index_for("netd", BINARY)
+    match refusal(text.as_view(), "netd", "hello netc\n")
+        HashMismatch => pass
+        _ =>
+            assert false, "refused for its hash"
+    match refusal(text.as_view(), "netd", "")
+        HashMismatch => pass
+        _ =>
+            assert false, "an empty binary is not the one signed"
+    0
+
+[[test]]
+fn test_check_binary_refuses_a_malformed_index() -> i32
+    match refusal("service = \"netd\n", "netd", BINARY)
+        Syntax(_) => pass
+        _ =>
+            assert false, "not TOML"
+    match refusal("service = \"netd\"\n", "netd", BINARY)
+        Missing(k) =>
+            assert k.eq("sha256")
+        _ =>
+            assert false, "no sha256"
+    match refusal("sha256 = 7\nservice = \"netd\"\n", "netd", BINARY)
+        WrongType(k) =>
+            assert k.eq("sha256")
+        _ =>
+            assert false, "a sha256 that is not text"
+    0
+
+[[test]]
+fn test_check_binary_refuses_a_hash_that_is_not_one() -> i32
+    var upper: String = string_new()
+    format_into(@&upper, "service = \"netd\"\nsha256 = \"{BINARY_SHA256.take(63)}F\"\n")
+    var short: String = string_new()
+    format_into(@&short, "service = \"netd\"\nsha256 = \"{BINARY_SHA256.take(62)}\"\n")
+    let bad: [2]StrView = [upper.as_view(), short.as_view()]
+    for text in bad
+        match refusal(text, "netd", BINARY)
+            BadHash(_) => pass
+            _ =>
+                assert false, "refused as not a SHA-256"
+    0
+
+[[test]]
+fn test_check_binary_refuses_an_unknown_key() -> i32
+    var text: String = string_new()
+    format_into(@&text, "service = \"netd\"\nsha256 = \"{BINARY_SHA256}\"\nmode = \"exec\"\n")
+    match refusal(text.as_view(), "netd", BINARY)
+        UnknownKey(k) =>
+            assert k.eq("mode")
+        _ =>
+            assert false, "refused for its extra key"
+    0
+
+[[test]]
+fn test_sig_path_is_the_binary_path_and_sig() -> i32
+    let path: String = sig_path("/bin/netd")
+    assert path.eq("/bin/netd.sig")
+    0
+
+[[test]]
+fn test_signed_binary_verifies_end_to_end() -> i32
+    let key_text: String = fixture("release.key")
+    let key: Ed25519SecretKey = match parse_key_file(key_text.as_view())
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the release key parses"
+            return 1
+    let cert: String = fixture("release.cert")
+    let root: String = fixture("root.pub")
+    var roots: TrustedRoots = trusted_roots_new()
+    assert roots.add(root.as_view().as_bytes()).is_ok(), "the dev root"
+    let index: String = index_for("netd", BINARY)
+    let cert_bytes: [u8] = cert.as_view().as_bytes()
+    let index_bytes: [u8] = index.as_view().as_bytes()
+    let envelope: Vec<u8> = match sign_index(cert_bytes, @key, index_bytes, NOW)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the index signs"
+            return 1
+    let policy: Policy = Policy { allow_dev: true, now: NOW, min_sequence: 0 }
+    match verify(span_from_vec(@envelope), @roots, policy)
+        Ok(v) =>
+            assert check_binary(v.index, "netd", BINARY.as_bytes()).is_ok(), "the binary checks"
+            assert check_binary(v.index, "resolvd", BINARY.as_bytes()).is_err(), "not for resolvd"
+        Err(_) =>
+            assert false, "the envelope verifies"
+    0

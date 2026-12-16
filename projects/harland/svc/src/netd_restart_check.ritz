@@ -1,0 +1,208 @@
+# netd_restart_check: the service harland's tools/test_netd_restart_boot.sh
+# runs beside netd under svcd. It builds netd in the guest and restarts
+# netd with it through `svc restart netd --binary`:
+#
+#   connected   a TCP connection to the host through the netd svcd started
+#   built       /bin/rz builds netd from /src/rz
+#   refused     svcd refuses the build while it carries no signature
+#   signed      /bin/pkgsign signs it with the image's development key
+#   dropped     svcd restarts netd from it: the open connection ends with
+#               "network service gone" instead of hanging
+#   reconnected libnet's reconnect attaches to the new netd, and a new
+#               connection from this process fetches the host's page
+#   restarted   svc reports the restart
+#   grab ok     /bin/grab fetches from the host through the new netd
+#
+# Each step prints a `[netd_restart]` line the test reads; then it idles,
+# since svcd restarts a service that exits. A step that fails prints
+# `[netd_restart] FAIL <why>` and exits 1.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+import libnet.blocking { BlockingTcp, net_attach, reconnect }
+import libnet.error { NetError }
+
+const PACKAGE: StrView = "/src/rz/projects/harland/system"
+const BUILT: StrView = "/src/rz/projects/harland/system/build/debug/netd"
+const DEV_CERT: StrView = "/etc/keys/dev-signer/release.cert"
+const DEV_KEY: StrView = "/etc/keys/dev-signer/release.key"
+const URL: StrView = "http://10.0.2.2:8088/"
+const REQUEST: StrView = "GET / HTTP/1.0\r\n\r\n"
+# What the host's page holds.
+const PAGE: StrView = "fetched"
+const RESPONSE_MAX: i64 = 512
+const HOST_PORT: u16 = 8088
+const CONNECT_TIMEOUT_MS: i64 = 15000
+const GRAB_LIMIT_MS: i64 = 60000
+const RETRY_MS: i64 = 500
+const IDLE_MS: i64 = 1000
+const EXIT_FAIL: i32 = 1
+# What `svc` exits with when svcd refuses.
+const SVC_REFUSED: i32 = 1
+
+# Why the check failed.
+enum CheckFail
+    Attach(NetError)                # no attachment to netd
+    Reconnect(NetError)             # no attachment to the new netd
+    Connect(NetError)               # the connection to the host did not open
+    Fetch(NetError)                 # the request or its response failed
+    NoPage                          # the response did not hold the page
+    Spawn(StrView, Errno)           # the program did not start
+    Wait(StrView, Errno)            # its exit could not be collected
+    Exited(StrView, i32)            # the program exited with this code
+    NotRefused(i32)                 # svc's exit for the unsigned build
+    Read(NetError)                  # the open connection ended with another error
+    ReadBytes                       # the open connection gave bytes
+    NoGrab                          # grab did not fetch within GRAB_LIMIT_MS
+
+impl CheckFail
+    fn report(self: @CheckFail)
+        match *self
+            Attach(e) => print("[netd_restart] FAIL attach: {e.message()}\n")
+            Reconnect(e) => print("[netd_restart] FAIL reconnect: {e.message()}\n")
+            Connect(e) => print("[netd_restart] FAIL connect: {e.message()}\n")
+            Fetch(e) => print("[netd_restart] FAIL fetch: {e.message()}\n")
+            NoPage => print("[netd_restart] FAIL the response did not hold the page\n")
+            Spawn(what, e) => print("[netd_restart] FAIL {what} did not start: {e.name()}\n")
+            Wait(what, e) => print("[netd_restart] FAIL waiting for {what}: {e.name()}\n")
+            Exited(what, code) => print("[netd_restart] FAIL {what} exited {code}\n")
+            NotRefused(code) =>
+                print("[netd_restart] FAIL svc exited {code} for an unsigned binary\n")
+            Read(e) => print("[netd_restart] FAIL the open connection ended with: {e.message()}\n")
+            ReadBytes => print("[netd_restart] FAIL the open connection read bytes\n")
+            NoGrab => print("[netd_restart] FAIL grab did not fetch within {GRAB_LIMIT_MS} ms\n")
+
+# Start `argv` (its program is argv[0]) with this process's console.
+fn start(what: StrView, argv: Span<StrView>) -> Result<Child, CheckFail>
+    let cmd: Command = command(argv[0], argv)
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(e) => Err(CheckFail.Spawn(what, e))
+
+# Run `argv` to its end: its exit code.
+fn run_program(what: StrView, argv: Span<StrView>) -> Result<i32, CheckFail>
+    var child: Child = start(what, argv)?
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(e) => Err(CheckFail.Wait(what, e))
+
+# Run `argv`; anything but a clean exit fails the check.
+fn run_ok(what: StrView, argv: Span<StrView>) -> Result<(), CheckFail>
+    let code: i32 = run_program(what, argv)?
+    if code != 0
+        return Err(CheckFail.Exited(what, code))
+    Ok(())
+
+# A connection to the host's fixture, through netd.
+fn connect() -> Result<BlockingTcp, CheckFail>
+    let ip: [4]u8 = [10, 0, 2, 2]
+    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ip)), HOST_PORT)
+    match BlockingTcp.connect(addr, Some(CONNECT_TIMEOUT_MS))
+        Ok(stream) => Ok(stream)
+        Err(e) => Err(CheckFail.Connect(e))
+
+# Read on `stream` until netd goes: the host never writes on it.
+fn await_drop(stream: @&BlockingTcp) -> Result<(), CheckFail>
+    var buf: [64]u8
+    match stream.read(@buf)
+        Ok(_) => Err(CheckFail.ReadBytes)
+        Err(e) =>
+            match e
+                ServiceGone => Ok(())
+                other => Err(CheckFail.Read(other))
+
+# The host's page over a new connection from this process.
+fn fetch() -> Result<(), CheckFail>
+    var stream: BlockingTcp = connect()?
+    match stream.write_all(REQUEST.as_bytes())
+        Ok(_) => pass
+        Err(e) => return Err(CheckFail.Fetch(e))
+    var buf: [RESPONSE_MAX]u8 = [0; RESPONSE_MAX]
+    let response: [u8] = @buf
+    var got: i64 = 0
+    while got < RESPONSE_MAX
+        let n: i64 = match stream.read(response[got..RESPONSE_MAX])
+            Ok(n) => n
+            Err(e) => return Err(CheckFail.Fetch(e))
+        if n == 0
+            break
+        got += n
+    if not strview_from_bytes(response[0..got]).contains(PAGE)
+        return Err(CheckFail.NoPage)
+    Ok(())
+
+# grab the host's page, again until the new netd has a lease and answers.
+fn grab_until_fetched() -> Result<(), CheckFail>
+    let argv: [2]StrView = ["/bin/grab", URL]
+    let started: i64 = now_millis()
+    while now_millis() - started < GRAB_LIMIT_MS
+        if run_program("grab", @argv)? == 0
+            return Ok(())
+        sleep_ms(RETRY_MS)
+    Err(CheckFail.NoGrab)
+
+# Hold a connection through netd while netd is built, refused unsigned,
+# signed and restarted: the running `svc restart`, once the connection has
+# ended for netd's going. The connection is dropped before the caller
+# reattaches.
+fn restart_while_connected() -> Result<Child, CheckFail>
+    var stream: BlockingTcp = connect()?
+    print("[netd_restart] connected to 10.0.2.2:{HOST_PORT}\n")
+
+    let build: [5]StrView = ["/bin/rz", "build", PACKAGE, "--bin", "netd"]
+    run_ok("rz build", @build)?
+    print("[netd_restart] built {BUILT}\n")
+
+    let restart: [5]StrView = ["/bin/svc", "restart", "netd", "--binary", BUILT]
+    let unsigned: i32 = run_program("svc", @restart)?
+    if unsigned != SVC_REFUSED
+        return Err(CheckFail.NotRefused(unsigned))
+    print("[netd_restart] refused unsigned\n")
+
+    let sign: [8]StrView = [
+        "/bin/pkgsign", "--cert", DEV_CERT, "--key", DEV_KEY, "--service", "netd", BUILT,
+    ]
+    run_ok("pkgsign", @sign)?
+    print("[netd_restart] signed\n")
+
+    let svc: Child = start("svc", @restart)?
+    await_drop(@&stream)?
+    print("[netd_restart] dropped: network service gone\n")
+    Ok(svc)
+
+fn run() -> Result<(), CheckFail>
+    match net_attach()
+        Ok(_) => pass
+        Err(e) => return Err(CheckFail.Attach(e))
+    var svc: Child = restart_while_connected()?
+    match reconnect()
+        Ok(_) => pass
+        Err(e) => return Err(CheckFail.Reconnect(e))
+    fetch()?
+    print("[netd_restart] reconnected and fetched\n")
+    let code: i32 = match svc.wait()
+        Ok(c) => c
+        Err(e) => return Err(CheckFail.Wait("svc", e))
+    if code != 0
+        return Err(CheckFail.Exited("svc", code))
+    print("[netd_restart] restarted\n")
+
+    grab_until_fetched()?
+    print("[netd_restart] grab ok\n")
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run()
+        Ok(_) => print("[netd_restart] done\n")
+        Err(why) =>
+            why.report()
+            return EXIT_FAIL
+    loop
+        sleep_ms(IDLE_MS)
