@@ -1,0 +1,194 @@
+# svc_control: what `svc` asks svcd and what svcd answers, as the text of
+# the files they leave each other in svcd's spool (SPOOL_DIR).
+#
+# A client writes its request as `<id>.part` and renames it `<id>.req`, so
+# svcd never reads half a request. svcd removes the request, acts on it,
+# and leaves its reply as `<id>.rep` the same way; the client reads that
+# and removes it. A request is a verb line, then optional `key value`
+# lines:
+#
+#     restart netd
+#     binary /var/netd
+#
+# A reply is one line, `done <what happened>` or `refused <why>`.
+#
+# Pure: test/test_svc_control.ritz runs it on the host.
+
+import ritzlib.fs { path_join }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Where requests and replies wait. svcd makes it.
+pub const SPOOL_DIR: StrView = "/run/svcd"
+pub const REQUEST_SUFFIX: StrView = ".req"
+pub const REPLY_SUFFIX: StrView = ".rep"
+pub const PARTIAL_SUFFIX: StrView = ".part"
+
+const VERB_RESTART: StrView = "restart"
+const KEY_BINARY: StrView = "binary"
+const OUTCOME_DONE: StrView = "done"
+const OUTCOME_REFUSED: StrView = "refused"
+
+# What a client asks svcd for. Views into the request's text.
+pub enum Request
+    Restart(StrView, Option<StrView>)   # the service, and the binary to start it from
+
+# Why a request's text is not a request.
+pub enum RequestError
+    Empty
+    UnknownVerb(StrView)
+    NoService
+    UnknownKey(StrView)
+    Repeated(StrView)                   # a key given twice
+    RelativeBinary(StrView)             # a binary path that does not start at /
+    UnknownOption(StrView)              # a command-line word `svc` does not take
+    NoBinaryPath                        # --binary as the last word
+
+impl RequestError
+    pub fn describe(self: RequestError) -> String
+        var out: String = string_new()
+        match self
+            Empty => format_into(@&out, "an empty request")
+            UnknownVerb(v) => format_into(@&out, "no such request: {v}")
+            NoService => format_into(@&out, "no service named")
+            UnknownKey(k) => format_into(@&out, "unknown key: {k}")
+            Repeated(k) => format_into(@&out, "{k} given twice")
+            RelativeBinary(p) => format_into(@&out, "the binary must be an absolute path: {p}")
+            UnknownOption(w) => format_into(@&out, "unknown option: {w}")
+            NoBinaryPath => format_into(@&out, "--binary needs a path")
+        out
+
+# What svcd did about a request.
+pub enum Reply
+    Done(StrView)
+    Refused(StrView)
+
+# Why a reply's text is not a reply.
+pub enum ReplyError
+    Malformed(StrView)
+
+impl ReplyError
+    pub fn describe(self: ReplyError) -> String
+        var out: String = string_new()
+        match self
+            Malformed(line) => format_into(@&out, "svcd's reply makes no sense: {line}")
+        out
+
+impl Request
+    # The request as a client writes it: the inverse of parse_request.
+    pub fn encode(self: @Request) -> String
+        var out: String = string_new()
+        match *self
+            Restart(service, binary) =>
+                format_into(@&out, "{VERB_RESTART} {service}\n")
+                match binary
+                    Some(path) => format_into(@&out, "{KEY_BINARY} {path}\n")
+                    None => pass
+        out
+
+# The request in `text`. Borrows `text`.
+pub fn parse_request(text: StrView) -> Result<Request, RequestError>
+    var rest: StrView = text
+    let first: StrView = next_line(@&rest)
+    if first.is_empty()
+        return Err(RequestError.Empty)
+    let verb_line = match first.split_once(' ')
+        Some(pair) => pair
+        None => return Err(RequestError.NoService)
+    if not verb_line.before.eq(VERB_RESTART)
+        return Err(RequestError.UnknownVerb(verb_line.before))
+    let service: StrView = verb_line.after.trim()
+    if service.is_empty()
+        return Err(RequestError.NoService)
+    var binary: Option<StrView> = None
+    while not rest.is_empty()
+        let line: StrView = next_line(@&rest)
+        if line.is_empty()
+            continue
+        let pair = match line.split_once(' ')
+            Some(p) => p
+            None => return Err(RequestError.UnknownKey(line))
+        if not pair.before.eq(KEY_BINARY)
+            return Err(RequestError.UnknownKey(pair.before))
+        if binary.is_some()
+            return Err(RequestError.Repeated(KEY_BINARY))
+        let path: StrView = pair.after.trim()
+        if not path.starts_with("/")
+            return Err(RequestError.RelativeBinary(path))
+        binary = Some(path)
+    Ok(Request.Restart(service, binary))
+
+# The request `svc VERB NAME [--binary PATH]` makes, from its words after
+# the program's name. Borrows `words`.
+pub fn request_from_args(words: Span<StrView>) -> Result<Request, RequestError>
+    if words.len == 0
+        return Err(RequestError.Empty)
+    if not words[0].eq(VERB_RESTART)
+        return Err(RequestError.UnknownVerb(words[0]))
+    if words.len < 2 or words[1].starts_with("-")
+        return Err(RequestError.NoService)
+    var binary: Option<StrView> = None
+    var i: i64 = 2
+    while i < words.len
+        let word: StrView = words[i]
+        if not word.eq("--binary")
+            return Err(RequestError.UnknownOption(word))
+        if i + 1 >= words.len
+            return Err(RequestError.NoBinaryPath)
+        if binary.is_some()
+            return Err(RequestError.Repeated(KEY_BINARY))
+        let path: StrView = words[i + 1]
+        if not path.starts_with("/")
+            return Err(RequestError.RelativeBinary(path))
+        binary = Some(path)
+        i += 2
+    Ok(Request.Restart(words[1], binary))
+
+impl Reply
+    # The reply as svcd writes it. A newline in the text would end the
+    # line early, so each one is written as a space.
+    pub fn encode(self: @Reply) -> String
+        var out: String = string_new()
+        let text: StrView = match *self
+            Done(what) =>
+                out.push_str(OUTCOME_DONE)
+                what
+            Refused(why) =>
+                out.push_str(OUTCOME_REFUSED)
+                why
+        out.push_str(" ")
+        for b in text
+            out.push(if b == '\n' then ' ' else b)
+        out.push_str("\n")
+        out
+
+# The reply in `text`. Borrows `text`.
+pub fn parse_reply(text: StrView) -> Result<Reply, ReplyError>
+    let line: StrView = text.trim()
+    let pair = match line.split_once(' ')
+        Some(p) => p
+        None => return Err(ReplyError.Malformed(line))
+    if pair.before.eq(OUTCOME_DONE)
+        return Ok(Reply.Done(pair.after))
+    if pair.before.eq(OUTCOME_REFUSED)
+        return Ok(Reply.Refused(pair.after))
+    Err(ReplyError.Malformed(line))
+
+# The spool file for request `id` with `suffix`.
+pub fn spool_path(id: StrView, suffix: StrView) -> String
+    var name: String = string_new()
+    format_into(@&name, "{id}{suffix}")
+    path_join(SPOOL_DIR, name.as_view())
+
+# The first line of `rest`, without its newline; `rest` moves past it.
+fn next_line(rest: @&StrView) -> StrView
+    let text: StrView = *rest
+    let end: i64 = text.find_byte('\n')
+    if end >= text.len
+        *rest = text.skip(text.len)
+        return text.trim()
+    *rest = text.skip(end + 1)
+    text.take(end).trim()

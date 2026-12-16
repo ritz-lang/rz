@@ -697,3 +697,20 @@ carries GRANT, because the kernel copies only a handle that has it; a
 `namespace` cap must be `/`, until U5 narrows one; and without `JobOpen`
 svcd can't adopt, so init ends `system` when svcd exits and the next svcd
 starts every service afresh.
+
+`svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`) asks
+svcd through a spool directory, `/run/svcd` (`svc_control.ritz`): the
+request is renamed into place whole, svcd reads the spool each tick and
+answers `done` or `refused` the same way. A restart ends the service's job
+and starts it again at once, outside the crash budget. With `--binary`,
+svcd starts the service only if `<path>.sig` is a signed index (§10)
+whose chain holds and whose index (`binary_sig.ritz`) names the service
+and the binary's SHA-256; it starts its own copy, `/run/svcd/bin/<n>/<name>`,
+of the bytes it checked, and keeps starting the service from it after a
+crash. Roots are the records in `/etc/keys/root/` (a DEV chain refused)
+and `/etc/keys/dev/`, which only a development image carries and through
+which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
+--service NAME <binary>` writes `<binary>.sig`. Until the registry (§6)
+and `svcd.admin` (S4), any process may ask: the signature, not the asker,
+decides what runs, and the cert sequence ratchet waits for S2's installed
+state.

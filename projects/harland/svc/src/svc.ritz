@@ -1,0 +1,88 @@
+# svc restart NAME [--binary PATH]: ask svcd to restart a service, from a
+# signed binary if one is given, and print svcd's answer.
+#
+# The request goes through svcd's spool (src/svc_control.ritz), named by
+# this process's id. svcd reads the spool every tick; svc waits for the
+# reply for at most REPLY_WAIT_MS, which covers checking a binary's
+# signature and starting the service.
+#
+# Exit status: 0 svcd restarted it, 1 svcd refused (its reason on stderr),
+# 2 a usage error, or no answer from svcd.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file, rename, unlink, write_file }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import svc_control {
+    Reply, Request, parse_reply, request_from_args, spool_path, PARTIAL_SUFFIX, REPLY_SUFFIX,
+    REQUEST_SUFFIX,
+}
+
+const EXIT_REFUSED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const REPLY_WAIT_MS: i64 = 60000
+const POLL_MS: i64 = 50
+const USAGE: StrView = "usage: svc restart NAME [--binary PATH]"
+
+pub fn main(args: Span<StrView>) -> i32
+    let words: Span<StrView> = args.from(1)
+    let request: Request = match request_from_args(words)
+        Ok(r) => r
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("svc: {why.as_view()}\n{USAGE}\n")
+            return EXIT_USAGE
+    let id: String = string_from_i64(process_id() as i64)
+    match send(id.as_view(), @request)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("svc: could not reach svcd (errno {e.code()})\n")
+            return EXIT_USAGE
+    let text: String = match await_reply(id.as_view())
+        Some(t) => t
+        None =>
+            eprint("svc: svcd did not answer\n")
+            return EXIT_USAGE
+    match parse_reply(text.as_view())
+        Ok(reply) =>
+            match reply
+                Done(what) =>
+                    print("svc: {what}\n")
+                    0
+                Refused(why) =>
+                    eprint("svc: refused: {why}\n")
+                    EXIT_REFUSED
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("svc: {why.as_view()}\n")
+            EXIT_USAGE
+
+# Leave `request` in the spool, whole: written aside, then renamed.
+fn send(id: StrView, request: @Request) -> Result<(), Errno>
+    let partial: String = spool_path(id, PARTIAL_SUFFIX)
+    let text: String = request.encode()
+    write_file(partial.as_view(), text.as_view())?
+    let ready: String = spool_path(id, REQUEST_SUFFIX)
+    rename(partial.as_view(), ready.as_view())
+
+# svcd's reply to request `id`, taken out of the spool; None when none
+# comes within REPLY_WAIT_MS. The request is withdrawn then, if svcd has
+# not taken it.
+fn await_reply(id: StrView) -> Option<String>
+    let path: String = spool_path(id, REPLY_SUFFIX)
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < REPLY_WAIT_MS
+        match read_file(path.as_view())
+            Ok(text) =>
+                let _ = unlink(path.as_view())
+                return Some(text)
+            Err(_) => sleep_ms(POLL_MS)
+    let request: String = spool_path(id, REQUEST_SUFFIX)
+    let _ = unlink(request.as_view())
+    None

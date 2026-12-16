@@ -1,0 +1,154 @@
+# Host tests for the spool's text (src/svc_control.ritz): the requests
+# `svc` writes and svcd reads, and the replies svcd writes back.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import svc_control {
+    Reply, Request, RequestError, parse_reply, parse_request, request_from_args, spool_path,
+    REQUEST_SUFFIX,
+}
+
+# The request `text` gives; fails the calling test if it is refused.
+[[test_helper]]
+fn request_of(text: StrView) -> Request
+    match parse_request(text)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the request parses"
+            Request.Restart("", None)
+
+# The refusal `text` gives, described; fails the calling test if it parses.
+[[test_helper]]
+fn refusal_of(text: StrView) -> String
+    match parse_request(text)
+        Ok(_) =>
+            assert false, "the request is refused"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_restart_names_its_service_and_maybe_a_binary() -> i32
+    match request_of("restart netd\n")
+        Restart(service, binary) =>
+            assert service.eq("netd"), "the service"
+            assert binary.is_none(), "no binary"
+    match request_of("restart netd\nbinary /var/netd\n")
+        Restart(service, binary) =>
+            assert service.eq("netd"), "the service"
+            assert binary.unwrap_or("").eq("/var/netd"), "the binary"
+    0
+
+[[test]]
+fn test_encode_writes_what_parse_reads() -> i32
+    let request: Request = Request.Restart("netd", Some("/var/netd"))
+    let text: String = request.encode()
+    assert text.as_view().eq("restart netd\nbinary /var/netd\n"), "the request's text"
+    match request_of(text.as_view())
+        Restart(service, binary) =>
+            assert service.eq("netd"), "the service survives"
+            assert binary.unwrap_or("").eq("/var/netd"), "the binary survives"
+    0
+
+[[test]]
+fn test_a_bad_request_is_refused_by_name() -> i32
+    let empty: String = refusal_of("")
+    assert empty.as_view().eq("an empty request")
+    let verb: String = refusal_of("stop netd\n")
+    assert verb.as_view().eq("no such request: stop")
+    let unnamed: String = refusal_of("restart\n")
+    assert unnamed.as_view().eq("no service named")
+    let key: String = refusal_of("restart netd\nflavour mint\n")
+    assert key.as_view().eq("unknown key: flavour")
+    let twice: String = refusal_of("restart netd\nbinary /a\nbinary /b\n")
+    assert twice.as_view().eq("binary given twice")
+    let relative: String = refusal_of("restart netd\nbinary netd\n")
+    assert relative.as_view().eq("the binary must be an absolute path: netd")
+    0
+
+[[test]]
+fn test_a_reply_is_one_line_either_way() -> i32
+    let done: String = Reply.Done("restarted netd").encode()
+    assert done.as_view().eq("done restarted netd\n")
+    let refused: String = Reply.Refused("unsigned\nbinary").encode()
+    assert refused.as_view().eq("refused unsigned binary\n"), "a newline becomes a space"
+    match parse_reply(done.as_view())
+        Ok(r) =>
+            match r
+                Done(what) =>
+                    assert what.eq("restarted netd")
+                Refused(_) =>
+                    assert false, "done reads back as done"
+        Err(_) =>
+            assert false, "done parses"
+    match parse_reply(refused.as_view())
+        Ok(r) =>
+            match r
+                Done(_) =>
+                    assert false, "refused reads back as refused"
+                Refused(why) =>
+                    assert why.eq("unsigned binary")
+        Err(_) =>
+            assert false, "refused parses"
+    assert parse_reply("maybe so\n").is_err(), "an unknown outcome"
+    assert parse_reply("done\n").is_err(), "no text"
+    0
+
+[[test]]
+fn test_spool_paths_sit_in_the_spool() -> i32
+    let path: String = spool_path("42", REQUEST_SUFFIX)
+    assert path.as_view().eq("/run/svcd/42.req")
+    0
+
+# The refusal `words` give, described; fails the calling test if they parse.
+[[test_helper]]
+fn usage_refusal(words: Span<StrView>) -> String
+    match request_from_args(words)
+        Ok(_) =>
+            assert false, "the words are refused"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_svc_words_make_a_restart() -> i32
+    let plain: [2]StrView = ["restart", "netd"]
+    match request_from_args(@plain)
+        Ok(r) =>
+            let text: String = r.encode()
+            assert text.as_view().eq("restart netd\n")
+        Err(_) =>
+            assert false, "restart netd parses"
+    let with_binary: [4]StrView = ["restart", "netd", "--binary", "/var/netd"]
+    match request_from_args(@with_binary)
+        Ok(r) =>
+            let text: String = r.encode()
+            assert text.as_view().eq("restart netd\nbinary /var/netd\n")
+        Err(_) =>
+            assert false, "restart netd --binary parses"
+    0
+
+[[test]]
+fn test_svc_words_that_are_not_a_request_are_refused() -> i32
+    let none: [0]StrView = []
+    let none_why: String = usage_refusal(@none)
+    assert none_why.as_view().eq("an empty request")
+    let verb: [2]StrView = ["swap", "netd"]
+    let verb_why: String = usage_refusal(@verb)
+    assert verb_why.as_view().eq("no such request: swap")
+    let unnamed: [3]StrView = ["restart", "--binary", "/x"]
+    let unnamed_why: String = usage_refusal(@unnamed)
+    assert unnamed_why.as_view().eq("no service named")
+    let option: [3]StrView = ["restart", "netd", "--now"]
+    let option_why: String = usage_refusal(@option)
+    assert option_why.as_view().eq("unknown option: --now")
+    let dangling: [3]StrView = ["restart", "netd", "--binary"]
+    let dangling_why: String = usage_refusal(@dangling)
+    assert dangling_why.as_view().eq("--binary needs a path")
+    let twice: [6]StrView = ["restart", "netd", "--binary", "/a", "--binary", "/b"]
+    let twice_why: String = usage_refusal(@twice)
+    assert twice_why.as_view().eq("binary given twice")
+    let relative: [4]StrView = ["restart", "netd", "--binary", "netd"]
+    let relative_why: String = usage_refusal(@relative)
+    assert relative_why.as_view().eq("the binary must be an absolute path: netd")
+    0

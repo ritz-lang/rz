@@ -15,6 +15,13 @@
 # `managed = "kernel"` service is listed and left to the kernel. A `job`
 # cap is the `system` job itself, narrowed like every other grant.
 #
+# `svc restart <name> [--binary <path>]` asks through svcd's spool
+# (src/svc_control.ritz), read each tick. A restart ends the service's job
+# and starts it again at once, outside the crash budget. A binary is
+# started only if its signature chains to a trusted root
+# (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
+# the file can't change between the check and the start.
+#
 # Each line svcd prints starts `[svcd]`; tools/test_svcd_boot.sh reads them.
 
 import ritzlib.cap {
@@ -23,7 +30,10 @@ import ritzlib.cap {
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.fs {
+    file_size, list_dir, mkdir, path_dirname, path_join, read_file, rename, rmdir, unlink,
+    write_file, write_file_bytes_mode,
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
@@ -33,8 +43,13 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
+import svc_control {
+    Reply, Request, parse_request, spool_path, PARTIAL_SUFFIX, REPLY_SUFFIX, REQUEST_SUFFIX,
+    SPOOL_DIR,
+}
 import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, services_dir }
 import svc_restart { Restarts, Verdict, restarts_new }
+import svc_trust { Roots, TrustError, load_roots, verify_binary }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
@@ -44,6 +59,16 @@ const POLL_MS: i64 = 100
 const EXIT_NO_SYSTEM_JOB: i32 = 2
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
+# Where svcd keeps the copies of the verified binaries it starts services
+# from, one directory per copy so each keeps its service's name.
+const BINARY_DIR: StrView = "/run/svcd/bin"
+const BINARY_DIR_MODE: i32 = 448   # 0700
+const EXEC_MODE: i32 = 448         # 0700
+# Any process may leave a request: the signature, not the asker, is what
+# lets a binary run, until svcd.admin carries the asker's grant (S4).
+const SPOOL_MODE: i32 = 511        # 0777
+# The longest request svcd reads: a verb, a name and a path fit many times.
+const MAX_REQUEST_BYTES: i64 = 4096
 
 # What svcd can give: the job it makes service jobs under, and the one
 # handle of each kind a manifest may grant.
@@ -63,6 +88,25 @@ impl Holdings
             Resolver => self.resolver
             Device => self.device
             Job => Some(self.system.handle())
+
+# Why svcd did not restart a service it was asked to.
+enum RestartError
+    NoService                   # no service by that name
+    Untrusted(TrustError)       # the binary's signature does not let it run
+    Copy(Errno)                 # svcd could not make its copy of the binary
+    NotStarted                  # stopped, and the start failed: svcd retries it
+
+impl RestartError
+    fn describe(self: @RestartError, name: StrView, binary: StrView) -> String
+        var out: String = string_new()
+        match *self
+            NoService => format_into(@&out, "no service {name}")
+            Untrusted(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "{binary}: {why.as_view()}")
+            Copy(e) => format_into(@&out, "could not copy {binary} ({e.name()})")
+            NotStarted => format_into(@&out, "{name} did not start from {binary}")
+        out
 
 # Why a service did not start.
 enum StartError
@@ -108,10 +152,51 @@ struct Service
     manifest: Manifest
     state: State
     restarts: Restarts
+    binary: Option<String>      # svcd's copy of a verified binary, run instead of `exec`
+    copies: i64                 # how many copies svcd has made, to name the next
 
 impl Service
     fn name(self: @Service) -> StrView
         self.manifest.name.as_view()
+
+    # The program the service runs: svcd's copy of a binary it was
+    # restarted with, else the manifest's.
+    fn program(self: @Service) -> StrView
+        match self.binary
+            Some(path) => path.as_view()
+            None => self.manifest.exec.as_view()
+
+    # Run the service from `path` from now on; svcd's previous copy goes.
+    fn replace_binary(self: @&Service, path: String)
+        match self.binary
+            Some(old) =>
+                let _ = unlink(old.as_view())
+                let _ = rmdir(path_dirname(old.as_view()))
+            None => pass
+        self.binary = Some(path)
+
+    # Stop the service if it runs and start it again now, from `binary`
+    # when one is given: the new process's pid.
+    fn restart(
+        self: @&Service, holdings: @Holdings, binary: Option<String>, now_ms: i64,
+    ) -> Result<i32, RestartError>
+        match self.state
+            Up(running) =>
+                var child: Child = running.child
+                child.stop()
+                end_job(@running.job, self.name())
+                print("[svcd] stopped {self.name()} pid {child.pid()} for a restart\n")
+            Waiting(_) => pass
+            Stopped | Failed => pass
+        match binary
+            Some(path) => self.replace_binary(path)
+            None => pass
+        self.state = State.Stopped
+        self.start(holdings, now_ms)
+        match self.state
+            Up(running) => Ok(running.child.pid())
+            Waiting(_) => Err(RestartError.NotStarted)
+            Stopped | Failed => Err(RestartError.NotStarted)
 
     # Move the service on: notice an exit, or start it once its wait ends.
     fn tick(self: @&Service, holdings: @Holdings, now_ms: i64)
@@ -135,10 +220,11 @@ impl Service
                 self.on_exit(running.job, EXIT_LOST, now_ms)
 
     fn start(self: @&Service, holdings: @Holdings, now_ms: i64)
-        match start_service(holdings, @self.manifest)
+        match start_service(holdings, @self.manifest, self.program())
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
-                print("[svcd] started {self.name()} pid {running.child.pid()} job {job_id}\n")
+                let pid: i32 = running.child.pid()
+                print("[svcd] started {self.name()} pid {pid} job {job_id} from {self.program()}\n")
                 self.state = State.Up(running)
             Err(e) =>
                 let why: String = e.describe()
@@ -195,15 +281,17 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             None => return Err(StartError.NotHeld(grant.kind))
     Ok(seeds)
 
-# Start `manifest`'s program in a new job under `system` with exactly the
-# capabilities it lists.
-fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, StartError>
+# Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
+# new job under `system` with exactly the capabilities the manifest lists.
+fn start_service(
+    holdings: @Holdings, manifest: @Manifest, program: StrView,
+) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     let job: Job = match holdings.system.create_child()
         Ok(j) => j
         Err(e) => return Err(StartError.NewJob(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
-    let spawned: Result<Child, StartError> = spawn_into(@job, manifest, @seeds, @&narrowed)
+    let spawned: Result<Child, StartError> = spawn_into(@job, manifest, program, @seeds, @&narrowed)
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
@@ -217,13 +305,13 @@ fn start_service(holdings: @Holdings, manifest: @Manifest) -> Result<Running, St
 # to its grant's rights, the narrowed handles left in `narrowed` for the
 # caller to drop once the child holds its copies.
 fn spawn_into(
-    job: @Job, manifest: @Manifest, seeds: @Vec<Seed>, narrowed: @&Vec<CapHandle>,
+    job: @Job, manifest: @Manifest, program: StrView, seeds: @Vec<Seed>, narrowed: @&Vec<CapHandle>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push(manifest.exec.as_view())
+    argv.push(program)
     for i in 0..manifest.args.len()
         argv.push(manifest.args[i].as_view())
-    var cmd: Command = command(manifest.exec.as_view(), span_from_vec<StrView>(@argv))
+    var cmd: Command = command(program, span_from_vec<StrView>(@argv))
     cmd.in_job(job)
     cmd.exact_caps()
     for i in 0..seeds.len()
@@ -287,7 +375,134 @@ fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
 
 # A service to start on svcd's first tick.
 fn service_new(manifest: Manifest) -> Service
-    Service { manifest: manifest, state: State.Waiting(0), restarts: restarts_new() }
+    Service {
+        manifest: manifest,
+        state: State.Waiting(0),
+        restarts: restarts_new(),
+        binary: None,
+        copies: 0,
+    }
+
+# Make the spool and the directory of verified copies. A failure is named:
+# svcd still supervises, and `svc` times out.
+fn make_spool()
+    make_dir("/run", SPOOL_MODE)
+    make_dir(SPOOL_DIR, SPOOL_MODE)
+    make_dir(BINARY_DIR, BINARY_DIR_MODE)
+
+fn make_dir(dir: StrView, mode: i32)
+    match mkdir(dir, mode)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Exist => pass
+                _ => print("[svcd] could not make {dir} (errno {e.code()})\n")
+
+# Answer every request waiting in the spool.
+fn serve_spool(services: @&Vec<Service>, holdings: @Holdings, now_ms: i64)
+    let names: Vec<String> = match list_dir(SPOOL_DIR)
+        Ok(n) => n
+        Err(_) => return
+    for i in 0..names.len()
+        let file: StrView = names[i].as_view()
+        if not file.ends_with(REQUEST_SUFFIX)
+            continue
+        let id: StrView = file.take(file.len - REQUEST_SUFFIX.len)
+        let path: String = spool_path(id, REQUEST_SUFFIX)
+        let request: StrView = path.as_view()
+        let answered: Result<String, String> = read_request(request, services, holdings, now_ms)
+        let _ = unlink(path.as_view())
+        match @answered
+            Ok(done) => write_reply(id, @Reply.Done(done.as_view()))
+            Err(why) => write_reply(id, @Reply.Refused(why.as_view()))
+
+# svcd's answer to the request in the file at `path`, as for answer_request.
+fn read_request(
+    path: StrView, services: @&Vec<Service>, holdings: @Holdings, now_ms: i64,
+) -> Result<String, String>
+    var why: String = string_new()
+    match file_size(path)
+        Ok(n) =>
+            if n > MAX_REQUEST_BYTES
+                format_into(@&why, "a {n}-byte request; at most {MAX_REQUEST_BYTES}")
+                return Err(why)
+        Err(e) =>
+            format_into(@&why, "unreadable request ({e.name()})")
+            return Err(why)
+    match read_file(path)
+        Ok(text) => answer_request(services, holdings, text.as_view(), now_ms)
+        Err(e) =>
+            format_into(@&why, "unreadable request ({e.name()})")
+            Err(why)
+
+# svcd's answer to the request in `text`: what it did, or why it refused.
+fn answer_request(
+    services: @&Vec<Service>, holdings: @Holdings, text: StrView, now_ms: i64,
+) -> Result<String, String>
+    let request: Request = match parse_request(text)
+        Ok(r) => r
+        Err(e) => return Err(e.describe())
+    match request
+        Restart(name, binary) =>
+            match restart_service(services, holdings, name, binary, now_ms)
+                Ok(done) =>
+                    print("[svcd] {done.as_view()}\n")
+                    Ok(done)
+                Err(e) =>
+                    let why: String = e.describe(name, binary.unwrap_or("its binary"))
+                    print("[svcd] refused a restart of {name}: {why.as_view()}\n")
+                    Err(why)
+
+# Restart the service called `name`, from `binary` if one is given and its
+# signature holds: what happened, for the reply.
+fn restart_service(
+    services: @&Vec<Service>,
+    holdings: @Holdings,
+    name: StrView,
+    binary: Option<StrView>,
+    now_ms: i64,
+) -> Result<String, RestartError>
+    for i in 0..services.len()
+        let service: @&Service = @&services[i]
+        if not service.name().eq(name)
+            continue
+        let copy: Option<String> = match binary
+            Some(path) => Some(verified_copy(service, path)?)
+            None => None
+        let pid: i32 = service.restart(holdings, copy, now_ms)?
+        var done: String = string_new()
+        format_into(@&done, "restarted {name} pid {pid} from {service.program()}")
+        return Ok(done)
+    Err(RestartError.NoService)
+
+# svcd's own copy of the binary at `path`, made once its signature for
+# `service` holds: the bytes checked are the bytes started.
+fn verified_copy(service: @&Service, path: StrView) -> Result<String, RestartError>
+    let roots: Roots = load_roots()
+    let bytes: String = match verify_binary(service.name(), path, @roots)
+        Ok(b) => b
+        Err(e) => return Err(RestartError.Untrusted(e))
+    service.copies += 1
+    var generation: String = string_new()
+    format_into(@&generation, "{service.copies}")
+    let dir: String = path_join(BINARY_DIR, generation.as_view())
+    make_dir(dir.as_view(), BINARY_DIR_MODE)
+    let copy: String = path_join(dir.as_view(), service.name())
+    match write_file_bytes_mode(copy.as_view(), bytes.as_view().as_bytes(), EXEC_MODE)
+        Ok(_) => Ok(copy)
+        Err(e) => Err(RestartError.Copy(e))
+
+# Leave `reply` for request `id`, whole: written aside, then renamed.
+fn write_reply(id: StrView, reply: @Reply)
+    let partial: String = spool_path(id, PARTIAL_SUFFIX)
+    let done: String = spool_path(id, REPLY_SUFFIX)
+    let text: String = reply.encode()
+    match write_file(partial.as_view(), text.as_view())
+        Ok(_) =>
+            match rename(partial.as_view(), done.as_view())
+                Ok(_) => pass
+                Err(e) => print("[svcd] could not answer request {id} (errno {e.code()})\n")
+        Err(e) => print("[svcd] could not answer request {id} (errno {e.code()})\n")
 
 pub fn main(args: Span<StrView>) -> i32
     let system: CapHandle = match seed_of_type(CAP_TYPE_JOB)
@@ -304,9 +519,11 @@ pub fn main(args: Span<StrView>) -> i32
     }
     var services: Vec<Service> = load_services(services_dir(args))
     print("[svcd] supervising {services.len()} service(s)\n")
+    make_spool()
     let clock: Instant = Instant.now()
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
+        serve_spool(@&services, @holdings, now_ms)
         for i in 0..services.len()
             let service: @&Service = @&services[i]
             service.tick(@holdings, now_ms)

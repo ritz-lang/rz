@@ -1,0 +1,397 @@
+# The package chain of trust (projects/harland/docs/SUPERVISOR.md section 10,
+# "The chain's format"): an offline root key signs release certificates, a
+# release key signs an index, and the verifier walks index -> release cert
+# -> a root record it already trusts. This is the Ritz side of
+# tools/pkgkeys.py: the same three records, refused for the same reasons in
+# the same order, and a signer whose envelopes are byte for byte the tool's.
+#
+#     root record     RZPKROOT  120 bytes  created u64, root key [32]
+#     release cert    RZPKRCRT  168 bytes  sequence, not_before, not_after
+#                                          (u64 unix seconds), root key,
+#                                          release key
+#     signed index    RZPKSIDX  184+n+64   the cert [168], the index [n]
+#
+# Each record opens with its magic, a u16 version (1), a u16 flags word and a
+# u32 (the index's length n, otherwise reserved and zero), all little endian,
+# and ends with an Ed25519 signature over every byte before it.
+#
+# Pure: test/test_pkg_chain.ritz runs it on the host.
+
+import ritzlib.ascii { ascii_is_space }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le,
+    endian_write_u16_le, endian_write_u32_le,
+}
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hex { hex_decode_into }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature }
+
+const VERSION: u16 = 1
+# An insecure development key: refused unless the policy allows it.
+pub const FLAG_DEV: u16 = 0x0001
+const KNOWN_FLAGS: u16 = FLAG_DEV
+
+const ROOT_MAGIC: StrView = "RZPKROOT"
+const CERT_MAGIC: StrView = "RZPKRCRT"
+const INDEX_MAGIC: StrView = "RZPKSIDX"
+
+const MAGIC_LEN: i64 = 8
+const VERSION_AT: i64 = 8
+const FLAGS_AT: i64 = 10
+const WORD_AT: i64 = 12
+const HEAD_LEN: i64 = 16
+const KEY_LEN: i64 = 32
+const SIG_LEN: i64 = 64
+
+const ROOT_CREATED_AT: i64 = 16
+const ROOT_KEY_AT: i64 = 24
+const ROOT_BODY_LEN: i64 = 56
+pub const ROOT_LEN: i64 = 120
+
+const CERT_SEQUENCE_AT: i64 = 16
+const CERT_NOT_BEFORE_AT: i64 = 24
+const CERT_NOT_AFTER_AT: i64 = 32
+const CERT_ROOT_KEY_AT: i64 = 40
+const CERT_RELEASE_KEY_AT: i64 = 72
+const CERT_BODY_LEN: i64 = 104
+pub const CERT_LEN: i64 = 168
+
+# The signed index's head, then the cert: where the index itself starts.
+const INDEX_HEAD_LEN: i64 = 184
+pub const MAX_INDEX_LEN: i64 = 1048576
+
+# The first line of a secret key file; the second is the 32-byte seed in hex.
+const KEY_FILE_TAG: StrView = "ritz-pkgkey-ed25519-seed-v1"
+const SEED_HEX_LEN: i64 = 64
+
+# Which of the three records a shape error is about.
+pub enum Record
+    Root
+    Cert
+    SignedIndex
+
+impl Record
+    pub fn name(self: Record) -> StrView
+        match self
+            Root => "root record"
+            Cert => "release cert"
+            SignedIndex => "signed index"
+
+    fn magic(self: Record) -> StrView
+        match self
+            Root => ROOT_MAGIC
+            Cert => CERT_MAGIC
+            SignedIndex => INDEX_MAGIC
+
+# Why a record, a chain or a key file is refused: one variant per reason
+# pkgkeys.py gives, named by its slug.
+pub enum ChainError
+    Truncated(Record)                   # shorter than its head or its length
+    BadMagic(Record)
+    BadVersion(Record, u16)             # the version it carries
+    BadFlags(Record)                    # an unknown flag bit, or a reserved word set
+    TrailingBytes(Record)               # longer than its length
+    RootSignature                       # a root record's self-signature does not hold
+    IndexTooLarge(i64)                  # the index's length, past MAX_INDEX_LEN
+    UntrustedRoot                       # the cert names a root not among the trusted
+    CertSignature(u64)                  # the root's signature on cert <sequence>
+    DevMismatch                         # the cert's DEV flag differs from its root's
+    DevChain                            # a DEV chain where DEV is not allowed
+    CertNotYetValid(u64)                # now is before this not_before
+    CertExpired(u64)                    # now is at or after this not_after
+    CertSequence(u64, u64)              # the cert's sequence, below this minimum
+    IndexSignature                      # the release key's signature on the envelope
+    BadKeyFile                          # not a seed file
+    SignerMismatch                      # the secret key is not the cert's release key
+
+impl ChainError
+    # pkgkeys.py's stable name for the reason.
+    pub fn name(self: @ChainError) -> StrView
+        match *self
+            Truncated(_) => "truncated"
+            BadMagic(_) => "bad-magic"
+            BadVersion(_, _) => "bad-version"
+            BadFlags(_) => "bad-flags"
+            TrailingBytes(_) => "trailing-bytes"
+            RootSignature => "root-signature"
+            IndexTooLarge(_) => "index-too-large"
+            UntrustedRoot => "untrusted-root"
+            CertSignature(_) => "cert-signature"
+            DevMismatch => "dev-mismatch"
+            DevChain => "dev-chain"
+            CertNotYetValid(_) => "cert-not-yet-valid"
+            CertExpired(_) => "cert-expired"
+            CertSequence(_, _) => "cert-sequence"
+            IndexSignature => "index-signature"
+            BadKeyFile => "bad-key-file"
+            SignerMismatch => "signer-mismatch"
+
+    # One line, `<name>: <detail>`, for a log or a tool's error.
+    pub fn describe(self: @ChainError) -> String
+        var out: String = string_new()
+        let name: StrView = self.name()
+        match *self
+            Truncated(r) => format_into(@&out, "{name}: {r.name()} is cut short")
+            BadMagic(r) => format_into(@&out, "{name}: not a {r.name()}")
+            BadVersion(r, v) => format_into(@&out, "{name}: {r.name()} version {v}")
+            BadFlags(r) =>
+                format_into(@&out, "{name}: {r.name()} has unknown flags or a reserved word set")
+            TrailingBytes(r) => format_into(@&out, "{name}: {r.name()} runs past its length")
+            RootSignature => format_into(@&out, "{name}: the root record's self-signature")
+            IndexTooLarge(n) => format_into(@&out, "{name}: {n} bytes")
+            UntrustedRoot => format_into(@&out, "{name}: the cert's root is not trusted here")
+            CertSignature(seq) => format_into(@&out, "{name}: release cert {seq}")
+            DevMismatch => format_into(@&out, "{name}: a cert's dev flag must match its root's")
+            DevChain => format_into(@&out, "{name}: signed by the insecure development root")
+            CertNotYetValid(from) => format_into(@&out, "{name}: valid from {from}")
+            CertExpired(until) => format_into(@&out, "{name}: valid until {until}")
+            CertSequence(seq, min) =>
+                format_into(@&out, "{name}: release cert {seq} is below {min}")
+            IndexSignature => format_into(@&out, "{name}: the release key's signature")
+            BadKeyFile => format_into(@&out, "{name}: not a {KEY_FILE_TAG} file")
+            SignerMismatch => format_into(@&out, "{name}: the key is not the cert's release key")
+        out
+
+# A root record whose self-signature holds.
+pub struct RootRecord
+    flags: u16
+    created: u64                        # unix seconds
+    key: [32]u8
+
+# A release cert's fields. Its signature is checked by `verify`.
+pub struct ReleaseCert
+    flags: u16
+    sequence: u64
+    not_before: u64                     # unix seconds, inclusive
+    not_after: u64                      # unix seconds, exclusive
+    root_key: [32]u8
+    release_key: [32]u8
+
+# What a verifier accepts beyond a sound chain.
+pub struct Policy
+    allow_dev: bool                     # trust a DEV chain
+    now: u64                            # unix seconds the cert must be valid at
+    min_sequence: u64                   # the highest cert sequence installed
+
+# A signed index whose whole chain checked out.
+pub struct Verified
+    index: [u8]                         # a view into the envelope verify was given
+    cert: ReleaseCert
+    root: RootRecord
+
+impl Verified
+    pub fn is_dev(self: @Verified) -> bool
+        (self.cert.flags & FLAG_DEV) != 0
+
+# The root records a verifier trusts: each one's self-signature held when it
+# was added.
+pub struct TrustedRoots
+    records: Vec<RootRecord>
+
+pub fn trusted_roots_new() -> TrustedRoots
+    TrustedRoots { records: vec_new<RootRecord>() }
+
+impl TrustedRoots
+    # Trust the root record in `data` (a /etc/keys/root/ file), once it
+    # decodes and its self-signature holds.
+    pub fn add(self: @&TrustedRoots, data: [u8]) -> Result<RootRecord, ChainError>
+        let record: RootRecord = decode_root(data)?
+        self.records.push(record)
+        Ok(record)
+
+    pub fn len(self: @TrustedRoots) -> i64
+        self.records.len
+
+    # The trusted record for `key`, the last added when two share it.
+    fn find(self: @TrustedRoots, key: @[32]u8) -> Option<RootRecord>
+        var i: i64 = self.records.len - 1
+        while i >= 0
+            if same_key(@self.records[i].key, key)
+                return Some(self.records[i])
+            i -= 1
+        None
+
+# The flags and the u32 of a record's head.
+struct Head
+    flags: u16
+    word: u32
+
+# The head of `record` at the start of `data`: magic, version and flags,
+# not yet its length.
+fn check_head(data: [u8], record: Record) -> Result<Head, ChainError>
+    if data.len < HEAD_LEN
+        return Err(ChainError.Truncated(record))
+    if not strview_from_bytes(data[0..MAGIC_LEN]).eq(record.magic())
+        return Err(ChainError.BadMagic(record))
+    let version: u16 = endian_read_u16_le(data, VERSION_AT)
+    if version != VERSION
+        return Err(ChainError.BadVersion(record, version))
+    let flags: u16 = endian_read_u16_le(data, FLAGS_AT)
+    if (flags | KNOWN_FLAGS) != KNOWN_FLAGS
+        return Err(ChainError.BadFlags(record))
+    Ok(Head { flags: flags, word: endian_read_u32_le(data, WORD_AT) })
+
+fn check_length(data: [u8], record: Record, want: i64) -> Result<(), ChainError>
+    if data.len < want
+        return Err(ChainError.Truncated(record))
+    if data.len > want
+        return Err(ChainError.TrailingBytes(record))
+    Ok(())
+
+# The root record in `data`, its self-signature checked.
+pub fn decode_root(data: [u8]) -> Result<RootRecord, ChainError>
+    let head: Head = check_head(data, Record.Root)?
+    check_length(data, Record.Root, ROOT_LEN)?
+    if head.word != 0
+        return Err(ChainError.BadFlags(Record.Root))
+    let key: [32]u8 = key_at(data, ROOT_KEY_AT)
+    if not signature_holds(@key, data, ROOT_BODY_LEN)
+        return Err(ChainError.RootSignature)
+    Ok(RootRecord {
+        flags: head.flags,
+        created: endian_read_u64_le(data, ROOT_CREATED_AT),
+        key: key,
+    })
+
+# The fields of the release cert in `data`. Its signature is not checked.
+pub fn decode_cert(data: [u8]) -> Result<ReleaseCert, ChainError>
+    let head: Head = check_head(data, Record.Cert)?
+    check_length(data, Record.Cert, CERT_LEN)?
+    if head.word != 0
+        return Err(ChainError.BadFlags(Record.Cert))
+    Ok(ReleaseCert {
+        flags: head.flags,
+        sequence: endian_read_u64_le(data, CERT_SEQUENCE_AT),
+        not_before: endian_read_u64_le(data, CERT_NOT_BEFORE_AT),
+        not_after: endian_read_u64_le(data, CERT_NOT_AFTER_AT),
+        root_key: key_at(data, CERT_ROOT_KEY_AT),
+        release_key: key_at(data, CERT_RELEASE_KEY_AT),
+    })
+
+# The index inside `signed`, once its whole chain checks out. In order,
+# before any byte of the index is looked at: the envelope's shape; the
+# cert's shape; its root among `roots`; the root's signature on the cert;
+# the DEV flags; the validity window at `policy.now`; the cert's sequence
+# against `policy.min_sequence`; and last the release key's signature over
+# the envelope. The index in the result views `signed`.
+pub fn verify(
+    signed: [u8], roots: @TrustedRoots, policy: Policy,
+) -> Result<Verified, ChainError>
+    let head: Head = check_head(signed, Record.SignedIndex)?
+    let index_len: i64 = head.word as i64
+    if index_len > MAX_INDEX_LEN
+        return Err(ChainError.IndexTooLarge(index_len))
+    let body_len: i64 = INDEX_HEAD_LEN + index_len
+    check_length(signed, Record.SignedIndex, body_len + SIG_LEN)?
+    let cert_bytes: [u8] = signed[HEAD_LEN..INDEX_HEAD_LEN]
+    let cert: ReleaseCert = decode_cert(cert_bytes)?
+
+    let root: RootRecord = match roots.find(@cert.root_key)
+        Some(r) => r
+        None => return Err(ChainError.UntrustedRoot)
+    if not signature_holds(@root.key, cert_bytes, CERT_BODY_LEN)
+        return Err(ChainError.CertSignature(cert.sequence))
+    if (cert.flags & FLAG_DEV) != (root.flags & FLAG_DEV)
+        return Err(ChainError.DevMismatch)
+    if (cert.flags & FLAG_DEV) != 0 and not policy.allow_dev
+        return Err(ChainError.DevChain)
+    check_window(@cert, policy.now)?
+    if cert.sequence < policy.min_sequence
+        return Err(ChainError.CertSequence(cert.sequence, policy.min_sequence))
+    if not signature_holds(@cert.release_key, signed, body_len)
+        return Err(ChainError.IndexSignature)
+    Ok(Verified { index: signed[INDEX_HEAD_LEN..body_len], cert: cert, root: root })
+
+# `index` wrapped with `cert` and signed by `key`, the cert's release key:
+# the envelope pkgkeys.py's sign_index makes, byte for byte. Refused, as the
+# tool refuses, when `key` is not the cert's release key, when the cert is
+# not valid at `now`, or when the index is larger than MAX_INDEX_LEN.
+pub fn sign_index(
+    cert: [u8], key: @Ed25519SecretKey, index: [u8], now: u64,
+) -> Result<Vec<u8>, ChainError>
+    let fields: ReleaseCert = decode_cert(cert)?
+    let public: [32]u8 = key.public().to_bytes()
+    if not same_key(@public, @fields.release_key)
+        return Err(ChainError.SignerMismatch)
+    check_window(@fields, now)?
+    if index.len > MAX_INDEX_LEN
+        return Err(ChainError.IndexTooLarge(index.len))
+
+    var head: [16]u8 = [0; 16]
+    let head_bytes: [u8] = @head
+    head_bytes.copy_from(INDEX_MAGIC.as_bytes())
+    endian_write_u16_le(head_bytes, VERSION_AT, VERSION)
+    endian_write_u16_le(head_bytes, FLAGS_AT, 0)
+    endian_write_u32_le(head_bytes, WORD_AT, index.len as u32)
+
+    var out: Vec<u8> = vec_with_cap<u8>(INDEX_HEAD_LEN + index.len + SIG_LEN)
+    out.push_span(head_bytes)
+    out.push_span(cert)
+    out.push_span(index)
+    let sig: [64]u8 = key.sign(span_from_vec(@out)).to_bytes()
+    out.push_span(@sig)
+    Ok(out)
+
+# The secret key in a key file's `text`: KEY_FILE_TAG, then the seed as 64
+# hex digits, separated and surrounded by nothing but whitespace.
+pub fn parse_key_file(text: StrView) -> Result<Ed25519SecretKey, ChainError>
+    let from_tag: StrView = text.trim_start()
+    let tag: StrView = from_tag.take(word_len(from_tag))
+    let from_seed: StrView = from_tag.skip(tag.len).trim_start()
+    let seed_hex: StrView = from_seed.take(word_len(from_seed))
+    let rest: StrView = from_seed.skip(seed_hex.len).trim_start()
+    if not tag.eq(KEY_FILE_TAG) or seed_hex.len != SEED_HEX_LEN or rest.len != 0
+        return Err(ChainError.BadKeyFile)
+    var seed: [32]u8 = [0; 32]
+    let seed_bytes: [u8] = @seed
+    let decoded: bool = hex_decode_into(seed_bytes, seed_hex).is_ok()
+    let key: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    seed_bytes.secure_zero()
+    if not decoded
+        return Err(ChainError.BadKeyFile)
+    Ok(key)
+
+# The bytes up to the first whitespace in `s`.
+fn word_len(s: StrView) -> i64
+    for i in 0..s.len
+        if ascii_is_space(s.get(i))
+            return i
+    s.len
+
+fn check_window(cert: @ReleaseCert, now: u64) -> Result<(), ChainError>
+    if now < cert.not_before
+        return Err(ChainError.CertNotYetValid(cert.not_before))
+    if now >= cert.not_after
+        return Err(ChainError.CertExpired(cert.not_after))
+    Ok(())
+
+# True when `data`'s signature, the SIG_LEN bytes after its first
+# `body_len`, is `key`'s over those bytes. A key that is not a canonical
+# point of full order signs nothing. The caller has checked `data` is
+# exactly body_len + SIG_LEN long.
+fn signature_holds(key: @[32]u8, data: [u8], body_len: i64) -> bool
+    let public: Ed25519PublicKey = match Ed25519PublicKey.from_bytes(*key)
+        Ok(k) => k
+        Err(_) => return false
+    var sig: [64]u8 = [0; 64]
+    let sig_bytes: [u8] = @sig
+    sig_bytes.copy_from(data[body_len..(body_len + SIG_LEN)])
+    public.verify(data[0..body_len], @Ed25519Signature.from_bytes(sig)).is_ok()
+
+# The KEY_LEN bytes of `data` from `at`, which the caller has checked lie in it.
+fn key_at(data: [u8], at: i64) -> [32]u8
+    var key: [32]u8 = [0; 32]
+    let key_bytes: [u8] = @key
+    key_bytes.copy_from(data[at..(at + KEY_LEN)])
+    key
+
+fn same_key(a: @[32]u8, b: @[32]u8) -> bool
+    for i in 0..KEY_LEN
+        if a[i] != b[i]
+            return false
+    true
