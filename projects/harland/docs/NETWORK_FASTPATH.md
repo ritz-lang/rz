@@ -80,6 +80,13 @@ fastest:
   port publishing.
 - 3g is for a container that needs line rate or its own address.
 
+`/bin/lx` takes 2g by default: lxk asks the host to map the exchange
+(`lib/netmap.ritz`) and stays on 1g if the host refuses. `LX_NET=1g` keeps it
+on the hypercall path, and `LX_EXITS=1` prints the VM exits the guest made
+and the tier its sockets took. `tools/test_lx_net2g_boot.sh` sends 256 MiB
+from a guest over each tier, serves a host client from the guest on each,
+and requires 2g to make at most a quarter of 1g's exits.
+
 The same `netstack` source runs inside lxk in 3g. A Ritz stack in a Ritz guest
 kernel needs no extra layer.
 
@@ -168,8 +175,12 @@ the exchanges per second after it. Release builds of the OS image and rperf.
 | Harland ↔ host Linux | 1 | host Linux → Harland | skronk-2 (nested, kvm) | QEMU user net (slirp), virtio-net + IOMMU | 0.51 | 251 / 1249 / 3624 (3,488 pps) | 210 / 295 / 427 (4,830 pps) |
 | Harland ↔ host Linux | 1 | Harland → host Linux | skronk-2 (nested, kvm) | QEMU user net (slirp), virtio-net + IOMMU | 0.08 | 342 / 3131 / 4957 (2,125 pps) | 214 / 272 / 368 (4,584 pps) |
 | Harland ↔ Harland | 1 | Harland ↔ Harland | skronk-2 (nested, kvm) | two guests, dgram NICs through tools/l2_bridge, virtio-net + IOMMU | 1.29 | 463 / 5766 / 9044 (794 pps) | 394 / 5148 / 7970 (1,237 pps) |
+| Harland native ↔ lx guest | 1g | lx guest → Harland native | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.05 | 2985 / 4762 / 6808 (309 pps) | 3320 / 4618 / 6027 (285 pps) |
+| Harland native ↔ lx guest | 1g | Harland native → lx guest | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 3278 / 4889 / 6086 (290 pps) | fail: timed out |
 | Harland native ↔ lx guest | 1g | lx guest → Harland native | skronk-2 (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | fail: run failed: Bad address | 5016 / 9819 / 21904 (174 pps) | fail: No such device |
 | Harland native ↔ lx guest | 1g | Harland native → lx guest | skronk-2 (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 4689 / 7822 / 8844 (209 pps) | fail: No such device; timed out |
+| Harland native ↔ lx guest | 2g | lx guest → Harland native | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 2303 / 4499 / 5845 (389 pps) | 1501 / 2742 / 4889 (592 pps) |
+| Harland native ↔ lx guest | 2g | Harland native → lx guest | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 2088 / 3844 / 6126 (462 pps) | fail: timed out |
 <!-- rperf matrix: end -->
 
 ## 7. Decisions
