@@ -8,10 +8,6 @@ Per file:
   - spire lib/presenter, lib/form: already `spire.json.mod`,
     `spire.service.mod` (#2424); spire's [[lib]] compiles them.
   - prism src/main.ritz: already `compositor.mod` (#2195); the prism bin.
-  - iris lib/layout/block.ritz: `lib.style.mod`, `lib.tree.mod`; the unused
-    `prism.api { Size, Rect }` is gone, and with it `Display` and `Position`,
-    which iris no longer defines (style.display is an i32 DISPLAY_*).  #4047
-    ported its body; iris test/test_layout_block.ritz builds and runs it.
 
 Resolution only: one parse of each file's import closure, no codegen.
 """
@@ -77,11 +73,6 @@ def _closure(pkg: str, rel: str) -> list[str]:
                 "prism/src/types/color.ritz",
                 "angelo/src/types.ritz",
             ],
-        ),
-        (
-            "iris",
-            "lib/layout/block.ritz",
-            ["iris/lib/style/mod.ritz", "iris/lib/tree/mod.ritz"],
         ),
     ],
 )

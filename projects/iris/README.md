@@ -72,16 +72,10 @@ node re-lays out that node and its ancestors only.
 
 ## Status
 
-**Milestone I1 (`iris.core` layout) in progress.** `iris.core` has the node
-tree, flex rows and columns, the track grid, stacks, the measure protocol and
-diff by key (`test_core_tree`, `test_core_layout`, `test_core_diff`). Paint,
-damage and `iris.ui` are not built yet; the launcher is the first app to move
-onto Iris. `./rz test iris` passes 7 files, 83 tests.
-
-The older `lib/` code (`style`, `tree`, `layout/box`, `composite`, `paint`,
-`hit`) is the CSS render tree Iris used to be. It is replaced, not migrated:
-its box model and layer ideas carry into `iris.core`, and computed CSS styles
-move to Tempest (`docs/DESIGN.md` §11).
+`iris.core` (layout, diff, paint, damage, raster, text) and the headless
+`iris.ui` runtime with `TestUi` are built; prism runs Iris apps on a prismd
+surface. Where each milestone stands is in `docs/DESIGN.md` §12; the open
+work is in AGAST.
 
 ## License
 

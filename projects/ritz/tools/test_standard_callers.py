@@ -263,7 +263,7 @@ C_LITERAL_PINS = {
     "harland": 76,
     "http": 74,
     "indium": 63,
-    "iris": 1,
+    "iris": 0,
     "larb": 0,
     "mausoleum": 33,
     "nexus": 0,
