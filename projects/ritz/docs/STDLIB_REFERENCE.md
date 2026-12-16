@@ -3432,32 +3432,43 @@ pub fn main() -> i32
 
 **Module**: `ritzlib.block`
 
-The storage volume's cipher key (Harland; every operation is `Err(NoSys)` on
-Linux). `block_key_install` hands the cipher key, 32 bytes for ChaCha20 or 64 for
+The storage volume's cipher key and header regions (Harland; every operation
+is `Err(NoSys)` on Linux). `block_key_install` hands the cipher key, 32 bytes for ChaCha20 or 64 for
 AES-256-XTS, to BlockKeyInstall (240) as a pointer and a length; the key
 travels as a syscall argument, never on a channel, in argv or in the
 environment. The kernel copies it into memory it controls, wipes its
 staging copy, and refuses a buffer of any other length.
 `block_key_wipe` asks BlockKeyWipe (241) to zero the installed key, so the
-next crypt read fails.
+next crypt read fails. `block_header_read` asks BlockHeaderRead (`0xB12`) for
+the start of the volume's primary or backup header region (its first or last
+64 KiB, `HeaderRegion` in `ritzlib.harland.abi`), which the unlock client
+parses; no sector outside the region is read.
 
 | Function | Signature | What it does |
 |----------|-----------|--------------|
+| `block_header_read` | `fn(region: HeaderRegion, out: [u8]) -> Result<u64, Errno>` | Fill `out` from the region's start; `Ok` is the device's size in 512-byte sectors. `Err(Inval)` for an empty buffer or one past 64 KiB, `Err(Perm)` without `CAP_TYPE_BLOCK` with READ, `Err(NoDev)` with no volume or one too small for both regions, `Err(Io)` when the device refuses |
 | `block_key_install` | `fn(key: [u8]) -> Result<(), Errno>` | Install `key` as the volume key; `Err(Inval)` unless it is 32 or 64 bytes, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 | `block_key_wipe` | `fn() -> Result<(), Errno>` | Zero the installed key; `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
 
 `BLOCK_KEY_CHACHA20_BYTES` is 32 and `BLOCK_KEY_XTS_BYTES` is 64 (the data
 key, then the tweak key): the two keys the crypt layer schedules.
-`CAP_TYPE_BLOCK` is kernel-granted only, so no holder can pass the authority
-on, and the right that installs and wipes is `CAP_RIGHT_WRITE`. The kernel
+`CAP_TYPE_BLOCK` is seeded in init without GRANT: init lends the unlock client
+a narrowed copy and revokes it when the client exits, and no holder can grant
+it on. `CAP_RIGHT_READ` reads the header regions; `CAP_RIGHT_WRITE` installs
+and wipes. The kernel
 wipes the copy it made; the caller still owns the buffer it passed and wipes
 it with `Span.secure_zero` once the install returns.
 
 ```ritz
-import ritzlib.block { block_key_install, block_key_wipe }
+import ritzlib.block { block_header_read, block_key_install, block_key_wipe }
+import ritzlib.harland.abi { HeaderRegion }
 import ritzlib.span                # Span<u8>'s secure_zero
 
 pub fn main() -> i32
+    var header: [512]u8 = [0; 512]
+    match block_header_read(HeaderRegion.Backup, @header)
+        Ok(_) => pass                  # the device's size in sectors
+        Err(_) => pass                 # Perm without CAP_TYPE_BLOCK READ, NoSys off Harland
     var key: [32]u8 = [0x42; 32]
     match block_key_install(@key)
         Ok(_) => pass

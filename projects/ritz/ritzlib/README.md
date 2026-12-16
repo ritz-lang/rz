@@ -73,7 +73,7 @@ pub fn main() -> i32
 | `base64.ritz` | `ritzlib.base64` | RFC 4648 base64: standard and URL-safe alphabets |
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
 | `bitset.ritz` | `ritzlib.bitset` | Word-packed growable bit set with rank and set iteration |
-| `block.ritz` | `ritzlib.block` | the storage volume's cipher key (Harland) |
+| `block.ritz` | `ritzlib.block` | the storage volume's cipher key and header regions (Harland) |
 | `boot_progress.ritz` | `ritzlib.boot_progress` | how far the boot has got, as the kernel counts it. |
 | `boot_progress_sys.ritz` | `ritzlib.boot_progress_sys` | read the boot's progress, or raise it as init |
 | `boot_version.ritz` | `ritzlib.boot_version` | the kernel's version line, as Harland serves it. |

@@ -152,8 +152,10 @@ AREAS = {
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
-    # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE.
-    "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler"],
+    # kernel's block-key store, gated on CAP_TYPE_BLOCK + WRITE;
+    # BlockHeaderRead (0xB12): a header region out, gated on READ.
+    "blockkey": ["sys_block_key_install_handler", "sys_block_key_wipe_handler",
+                 "sys_block_header_read_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247): the JOB capability's calls;
     # ProcessAncestry (0x20F): a pid's parents within the caller's session.
@@ -355,8 +357,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # process is refused: only a guest makes them; 125 with FbPresent
     # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E); 128 with WaitAny
     # (0x210, a wait on a set of children); 130 with Unlinkat and Symlinkat
-    # (0x11F, 0x120).
-    assert len(regs) == 130, regs
+    # (0x11F, 0x120); 131 with BlockHeaderRead (0xB12, the unlock client's
+    # header copies).
+    assert len(regs) == 131, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

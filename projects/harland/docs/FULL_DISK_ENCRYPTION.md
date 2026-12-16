@@ -106,6 +106,16 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
   (`fs/block_key.ritz`) holds up to 64 bytes and the key's length, wipes
   all 64 on every replace and `BlockKeyWipe`, and lends the crypt layer a
   `BlockKey` copy that zeroes itself when dropped.
+- The unlock client reads the header itself, with
+  `BlockHeaderRead(region, buf, len)` (`0xB12`): region 0 is the primary,
+  1 the backup, and `len` is 1 to 64 KiB, copied from the region's first
+  sector, so no read reaches a payload sector. It returns the device's
+  size in 512-byte sectors, which the header's geometry check needs.
+  `EINVAL` for another region or length, `ENODEV` with no volume or one too
+  small for both regions, `EIO` when the device refuses. The client
+  attaches both copies (`headers_attach`), so a torn primary falls back to
+  the backup, and opens the lowest live keyslot, where the formatter puts
+  the passphrase.
 - **Zeroization**: the unlock client wipes the passphrase and KEK before
   exit (a wipe the optimizer cannot elide); the kernel wipes the cipher
   key on lock or shutdown.
@@ -256,13 +266,15 @@ The unlock prompt is a userspace program, not the compositor, for one
 reason: `prismd` will own the input device and route every keystroke to
 clients. If the passphrase were typed into `prismd`, a compromised
 compositor could read it. The unlock client is short-lived, holds only
-DISPLAY and INPUT (granted explicitly by init and revoked when it exits),
+DISPLAY, INPUT and BLOCK (seeded explicitly by init and revoked when it
+exits),
 and its memory is freed at exit. It is the first real user of the
 capability model and can be built before Prism M1.
 
 Indium boots this order as `mode=unlock` (`make unlock-image`,
 `projects/indium/src/init_unlock.ritz`): init seeds `/bin/fde_unlock` with
-narrowed DISPLAY and INPUT copies and revokes them when it exits, checks
+narrowed DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them
+when it exits, checks
 that the kernel mounted the volume (the mount counts the boot in
 `/var/boots`), and only then starts
 `prismd` and `prism-session`. Every other mode skips the stage.
@@ -339,7 +351,7 @@ context, with no allocation and a 16 KiB stack.
 | `cryptosec` | AES-256-XTS with AES-NI (IEEE 1619) | The second cipher id; hosted tests against the published vector and a bench against ChaCha20 |
 | Harland kernel | `GetRandom` from RDRAND/RDSEED, and a refusal when neither exists | Salts, keys and volume ids must never fall back |
 | Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_mount` after unlock |
-| Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
+| Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockHeaderRead`, `BlockKeyInstall` / `BlockKeyWipe` | The header reaches the client and the key moves by syscall, never on a channel or argv; READ gates the read, WRITE the key |
 | Harland kernel | Zeroization that survives the optimizer | Key hygiene |
 | Indium | An unlock mode between kernel and `prismd`, with explicit DISPLAY/INPUT grants | Pre-desktop prompt |
 | Indium | A formatter and a known-key test image | QEMU boot gate |

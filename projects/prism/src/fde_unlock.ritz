@@ -1,18 +1,17 @@
 # src/fde_unlock.ritz - the full-disk-encryption unlock client.
 #
 # It runs from the initramfs before prismd (docs/FULL_DISK_ENCRYPTION.md,
-# "Unlock, and why it comes before Prism"): it maps the frame, reads the
-# keyboard itself, prompts for a passphrase with masked input, derives the
-# KEK with the keyslot's stored cost, unwraps the master key, derives the
-# cipher key, installs it, wipes and exits. No Goliath namespace is mounted
-# yet, so it never opens a path.
-#
-# The block-device read and the block-key install need a syscall this tree
-# does not have yet. `read_slot` and `install_cipher_key` are the two seams:
-# each names the call it will make and, until then, returns a named error, so
-# the entry/derive/unwrap path is complete and hosted-tested
-# (cryptosec.test.test_fde_unlock) without a fabricated syscall.
+# "Unlock, and why it comes before Prism"): it reads the volume's header
+# copies (fde_slot, BlockHeaderRead), maps the frame, reads the keyboard
+# itself, prompts for a passphrase with masked input, derives the KEK with
+# the keyslot's stored cost, unwraps the master key, derives the cipher key,
+# installs it (BlockKeyInstall), wipes and exits. No Goliath namespace is
+# mounted yet, so it never opens a path. init seeds it CAP_TYPE_BLOCK with
+# READ and WRITE beside DISPLAY and INPUT, and revokes all three when it
+# exits.
 
+import ritzlib.block { block_key_install }
+import ritzlib.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -29,7 +28,7 @@ import protocol.event { KeyCode }
 import ritzlib.input { input_poll }
 import term.font { MONO_FONT_PATH, Face, MonoError, MonoFont }
 
-import cryptosec.fde_header { Header }
+import fde_slot { SlotError, SlotInput, VolumeHeaders, read_slot }
 import cryptosec.fde_unlock {
     CipherKey, Passphrase, UnlockError, retry_delay_ms, unlock,
 }
@@ -54,11 +53,10 @@ enum ClientError
     # The machine has no keyboard device; the serial console is not the
     # unlock prompt's input.
     KeyboardUnavailable
-    # The keyslot could not be read; `read_slot` names the missing reader.
-    HeaderUnavailable
-    # The cipher key could not be installed; `install_cipher_key` names the
-    # missing syscall.
-    KeyInstallUnavailable
+    # The volume's header gave no slot to open.
+    Slot(SlotError)
+    # The kernel refused the cipher key (BlockKeyInstall).
+    KeyInstall(Errno)
     # The schedule failed for a reason retrying cannot fix: a malformed slot,
     # a cost above the limits, or a key buffer of the wrong size.
     Unlock(UnlockError)
@@ -101,21 +99,17 @@ enum Attempt
     Retry       # the slot did not open: ask again
     Failed(ClientError)
 
-# The header the volume carries and the position of the passphrase slot.
-struct SlotInput
-    header: Header
-    index: i64
-
-# The slot to open. Wiring reads the primary and backup header regions from
-# the block device, attaches them with `headers_attach`, and picks the
-# passphrase slot's index.
-fn read_slot() -> Result<SlotInput, ClientError>
-    Err(ClientError.HeaderUnavailable)
+# The slot to open, from the storage volume's two header copies.
+fn volume_slot() -> Result<SlotInput, ClientError>
+    var volume: VolumeHeaders = VolumeHeaders {}
+    match read_slot(@&volume)
+        Ok(slot) => Ok(slot)
+        Err(e) => Err(ClientError.Slot(e))
 
 # Hand the cipher key to the crypt layer. The key travels as a syscall
 # argument, never on a channel, in argv or in the environment; the kernel
-# copies it and wipes the caller's buffer path (CAP_TYPE_BLOCK). This
-# process keeps no copy: `key` is wiped by CipherKey's Drop.
+# copies it and wipes its staging copy (CAP_TYPE_BLOCK with WRITE). The
+# local copy is wiped on every path, and `key` by CipherKey's Drop.
 fn install_cipher_key(key: @CipherKey) -> Result<(), ClientError>
     var bytes: [32]u8 = [0; 32]
     match key.copy_to(@bytes)
@@ -126,7 +120,9 @@ fn install_cipher_key(key: @CipherKey) -> Result<(), ClientError>
             return Err(ClientError.Unlock(e))
     let view: Span<u8> = @bytes
     defer view.secure_zero()
-    Err(ClientError.KeyInstallUnavailable)
+    match block_key_install(view)
+        Ok(_) => Ok(())
+        Err(e) => Err(ClientError.KeyInstall(e))
 
 # One line on the serial console, so init's log shows why the boot stopped.
 fn report(e: ClientError)
@@ -137,8 +133,11 @@ fn report(e: ClientError)
             let text: StrView = described.as_view()
             print("fde_unlock: {MONO_FONT_PATH}: {text}\n")
         KeyboardUnavailable => print("fde_unlock: no keyboard device\n")
-        HeaderUnavailable => print("fde_unlock: the keyslot reader is not linked\n")
-        KeyInstallUnavailable => print("fde_unlock: the key installer is not linked\n")
+        Slot(why) =>
+            match why
+                SlotError.Unreadable(errno) => print("fde_unlock: {why.message()} (errno {errno.code()})\n")
+                _ => print("fde_unlock: {why.message()}\n")
+        KeyInstall(errno) => print("fde_unlock: the kernel refused the volume key (errno {errno.code()})\n")
         Unlock(u) => print("fde_unlock: {u.message()}\n")
 
 # `text` at (x, y) in `face`, one pixel per screen pixel. The face's `on`
@@ -284,7 +283,7 @@ fn one_pass(gop: @&Gop, face: Face, kbd: @&KeyboardState, status: @&Status,
 # backoff reads the failure count alone, never the passphrase, so the wait
 # cannot say how long the last one was.
 fn run(gop: @&Gop) -> Result<(), ClientError>
-    let slot: SlotInput = read_slot()?
+    let slot: SlotInput = volume_slot()?
     var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
         Ok(f) => f
         Err(e) => return Err(ClientError.Font(e))
@@ -292,6 +291,7 @@ fn run(gop: @&Gop) -> Result<(), ClientError>
     var kbd: KeyboardState = KeyboardState.new()
     var status: Status = Status.Ready
     var failed: i64 = 0
+    print("fde_unlock: the volume header opens at keyslot {slot.index}; reading the keyboard\n")
     loop
         match one_pass(gop, face, @&kbd, @&status, @slot)?
             Again => pass
