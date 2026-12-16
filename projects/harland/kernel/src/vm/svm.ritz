@@ -25,7 +25,7 @@ import ritzlib.span { span_from_ptr }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.simd { SimdArea, simd_state_bytes }
-import ritzlib.cpu { cpuid }
+import ritzlib.cpu { CpuidRegs, cpuid }
 import io {
     rdmsr, wrmsr, rdtsc, disable_interrupts, enable_interrupts, interrupts_enabled,
     interrupt_window, compiler_barrier, cpu_pause,
@@ -59,8 +59,8 @@ import vm.limits {
     vm_limit_for, vcpu_limit_for,
 }
 import vm.runner {
-    RunnerState, RunnerEvent, VcpuCall, runner_next, runner_word, runner_state_of, runner_cpu,
-    runner_spread, vcpu_call_of,
+    RunnerState, RunnerEvent, RunnerHost, VcpuCall, runner_next, runner_word, runner_state_of,
+    runner_cpu, runner_spread, vcpu_call_of,
 }
 import vm.map { VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits }
 import vm.vmx {
@@ -102,6 +102,9 @@ const CPUID_EXT_FEAT: u32 = 0x80000001
 const CPUID_SVM_REV: u32 = 0x8000000A
 const CPUID_ECX_SVM: u32 = 4
 const CPUID_EDX_NPT: u32 = 1
+const CPUID_FEATURES: u32 = 1
+const CPUID_ECX_HYPERVISOR: u32 = 0x80000000   # CPUID.1:ECX[31]: its leaves start at 0x40000000
+const CPUID_HYPERVISOR_SIG: u32 = 0x40000000
 
 const MSR_EFER: u32 = 0xC0000080
 const EFER_SVME: u64 = 0x1000
@@ -1780,8 +1783,16 @@ fn kick_runner(cpu: i32)
     if cpu >= 0 and cpu != cpu_index()
         cpu_kick(cpu)
 
+# Which CPUs this machine lets run a vCPU runner, from the hypervisor's
+# CPUID signature (vm/runner.ritz RunnerHost.from_signature).
+fn runner_host() -> RunnerHost
+    if (cpuid(CPUID_FEATURES, 0).ecx & CPUID_ECX_HYPERVISOR) == 0
+        return RunnerHost.AnyCpu
+    let sig: CpuidRegs = cpuid(CPUID_HYPERVISOR_SIG, 0)
+    RunnerHost.from_signature(sig.ebx, sig.ecx, sig.edx)
+
 # The CPUs as the calling owner's runners see them: its home, and which
-# CPUs are started and not isolated.
+# CPUs are started, not isolated and allowed a runner (runner_host).
 struct OwnerCpus
     home: i32
     usable: [MAX_CPUS]bool
@@ -1797,8 +1808,10 @@ impl OwnerCpus
             usable: [false; MAX_CPUS],
             count: if started > cap then cap else started,
         }
+        let host: RunnerHost = runner_host()
         for c in 0..cpus.count
-            cpus.usable[c] = cpu_map_started(c as i32) != 0 and not cpu_map_isolated(c as i32)
+            let up: bool = cpu_map_started(c as i32) != 0 and not cpu_map_isolated(c as i32)
+            cpus.usable[c] = up and host.allows(c)
         cpus
 
     fn usable_span(self: @OwnerCpus) -> [bool]

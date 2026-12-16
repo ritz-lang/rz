@@ -49,8 +49,8 @@
 # tier-1 list does not name this boot.
 #
 # Boot 4 (`-- stage=storm`), the same disk on four CPUs: lx's runners are
-# then two APs, so its vCPUs run at once (vm/runner.ritz runner_spread
-# leaves the BSP out). `linux sh -c` runs /bin/true 200 times, and
+# then two APs, so its vCPUs run at once (under TCG, vm/runner.ritz
+# RunnerHost keeps runners off the BSP). `linux sh -c` runs /bin/true 200 times, and
 # each vfork child moves to the other vCPU at its exec while the shell
 # waits; the log has to show vCPUs entering on two APs and none on the BSP.
 #
