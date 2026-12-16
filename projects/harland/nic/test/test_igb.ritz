@@ -1,0 +1,608 @@
+# Host tests of the igb physical function (harland docs/NETWORK_FASTPATH.md
+# sections 2 and 5)
+#
+# src/igb.ritz over a register model of QEMU's 82576: BAR0 is a host array,
+# CTRL.GIO_MASTER_DISABLE clears STATUS.GIO_MASTER_EN, CTRL.RST self-clears,
+# MDIC completes at once (the error bit for a PHY address other than 1),
+# EIMS and EIMC set and clear the extended mask, EICR is write-1-to-clear
+# and IMS/IMC set and clear the legacy mask. The device's DMA is the
+# tests': device_receive writes a frame into the buffer queue 7's next
+# advanced descriptor names and writes the descriptor back, device_send
+# sets DD on queue 7's TX descriptors up to its TDT. The IOVAs are numbers
+# distinct from the CPU addresses, so a mix-up of the two names no buffer.
+
+import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI }
+import driver_abi.link { NetInfo, NETDEV_TYPE_IGB }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr }
+import nic.e1000e {
+    Regs, PhyError, LinkSpeed, MTA_WORDS, MII_BMCR, MII_PHYSID1, BMCR_ANRESTART, BMCR_ANENABLE,
+    MDIC_PHY_SHIFT, MDIC_REG_SHIFT, MDIC_OP_READ, MDIC_READY, MDIC_ERROR, PHY_ADDR, poll_clear,
+    mdic_op, status_link,
+}
+import nic.igb
+import nic.igb_regs
+import test.support.one { recv_one, release_one, send_one }
+import ritzlib.span
+import ritzlib.testlib { buf_eq }
+
+# ---------------------------------------------------------------------------
+# The register model
+# ---------------------------------------------------------------------------
+
+# BAR0's 128 KiB, a word per register.
+var g_reg: [32768]u32
+var g_phy: [32]u16
+var g_stuck_master: bool
+var g_stuck_rst: bool
+# Every write in order.
+var g_log_off: [4096]u32
+var g_log_val: [4096]u32
+var g_log_len: u32
+
+struct Model
+    unused: u32
+
+fn reg(off: u32) -> u32
+    g_reg[off / 4]
+
+fn set_reg(off: u32, v: u32)
+    g_reg[off / 4] = v
+
+impl Regs for Model
+    fn rd(self: @Model, off: u32) -> u32
+        reg(off)
+
+    fn wr(self: @&Model, off: u32, v: u32)
+        if g_log_len < 4096
+            g_log_off[g_log_len] = off
+            g_log_val[g_log_len] = v
+            g_log_len = g_log_len + 1
+        if off == REG_CTRL
+            var c: u32 = v
+            if (c & CTRL_GIO_MASTER_DISABLE) != 0 and not g_stuck_master
+                set_reg(REG_STATUS, reg(REG_STATUS) & (0xFFFFFFFF ^ STATUS_GIO_MASTER_EN))
+            if (c & CTRL_RST) != 0 and not g_stuck_rst
+                c = c & (0xFFFFFFFF ^ (CTRL_RST | CTRL_GIO_MASTER_DISABLE))
+                set_reg(REG_STATUS, reg(REG_STATUS) | STATUS_GIO_MASTER_EN)
+            set_reg(REG_CTRL, c)
+        else if off == REG_EIMS
+            set_reg(REG_EIMS, reg(REG_EIMS) | v)
+        else if off == REG_EIMC
+            set_reg(REG_EIMS, reg(REG_EIMS) & (0xFFFFFFFF ^ v))
+        else if off == REG_EICR
+            set_reg(REG_EICR, reg(REG_EICR) & (0xFFFFFFFF ^ v))
+        else if off == REG_IMS
+            set_reg(REG_IMS, reg(REG_IMS) | v)
+        else if off == REG_IMC
+            set_reg(REG_IMS, reg(REG_IMS) & (0xFFFFFFFF ^ v))
+        else if off == REG_MDIC
+            set_reg(REG_MDIC, mdic_answer(v))
+        else
+            set_reg(off, v)
+
+fn mdic_answer(v: u32) -> u32
+    let phy: u32 = (v >> MDIC_PHY_SHIFT) & 0x1F
+    let r: u32 = (v >> MDIC_REG_SHIFT) & 0x1F
+    if phy != PHY_ADDR
+        return v | MDIC_READY | MDIC_ERROR
+    if (v & MDIC_OP_READ) != 0
+        return (v & 0xFFFF0000) | (g_phy[r] as u32) | MDIC_READY
+    g_phy[r] = (v & 0xFFFF) as u16
+    v | MDIC_READY
+
+# The 82576 as QEMU powers it up with mac=52:54:00:12:34:56: bus mastering
+# on, link up at 1000 Mb/s full duplex, the address loaded with AV, and
+# stale values where the driver must write its own.
+fn model_reset()
+    for i in 0..32768
+        g_reg[i] = 0
+    for i in 0..32
+        g_phy[i] = 0
+    g_phy[MII_BMCR] = 0x1140
+    set_reg(REG_STATUS, STATUS_GIO_MASTER_EN | STATUS_LU | STATUS_SPEED_1000 | STATUS_FD)
+    set_reg(REG_RAL0, 0x12005452)
+    set_reg(REG_RAH0, 0x5634 | RAH_AV)
+    set_reg(REG_EIMS, 0x1FF)
+    for i in 0..MTA_WORDS
+        set_reg(REG_MTA + 4 * i, 0xFFFFFFFF)
+    g_stuck_master = false
+    g_stuck_rst = false
+    g_log_len = 0
+
+fn find_write(off: u32, v: u32) -> bool
+    for i in 0..g_log_len
+        if g_log_off[i] == off and g_log_val[i] == v
+            return true
+    false
+
+fn written(off: u32) -> bool
+    for i in 0..g_log_len
+        if g_log_off[i] == off
+            return true
+    false
+
+# ---------------------------------------------------------------------------
+# The DMA runs and the device's side of them
+# ---------------------------------------------------------------------------
+
+const RX_RING_IOVA: u64 = 0x1_1000_0000
+const TX_RING_IOVA: u64 = 0x1_1001_0000
+const RX_POOL_IOVA: u64 = 0x2000_0000
+const TX_POOL_IOVA: u64 = 0x3000_0000
+
+var g_rx_ring: [32 * 16 / 8]u64
+var g_tx_ring: [32 * 16 / 8]u64
+var g_rx_pool: [32 * 2048 / 8]u64
+var g_tx_pool: [32 * 2048 / 8]u64
+var g_nic: IgbNic<Model>
+var g_rdh: u32
+var g_tdh: u32
+
+fn dma() -> IgbDma
+    IgbDma {
+        rx_ring: DmaRun { virt: @g_rx_ring as u64, iova: RX_RING_IOVA },
+        tx_ring: DmaRun { virt: @g_tx_ring as u64, iova: TX_RING_IOVA },
+        rx_pool: DmaRun { virt: @g_rx_pool as u64, iova: RX_POOL_IOVA },
+        tx_pool: DmaRun { virt: @g_tx_pool as u64, iova: TX_POOL_IOVA }
+    }
+
+# The kernel's entries: Other on 0, the queue's RX on 1 and TX on 2.
+fn msix() -> IgbMsix
+    IgbMsix { rx: 1, tx: 2, other: 0 }
+
+fn try_up(vfs: u32) -> Result<NetInfo, IgbUpError>
+    for i in 0..32 * 16 / 8
+        g_rx_ring[i] = 0xFFFFFFFFFFFFFFFF
+        g_tx_ring[i] = 0xFFFFFFFFFFFFFFFF
+    g_rdh = 0
+    g_tdh = 0
+    g_nic.up(Model { unused: 0 }, msix(), vfs, dma())
+
+# A NIC that is up with two VFs, its first kick done.
+[[test_helper]]
+fn fresh() -> @&IgbNic<Model>
+    model_reset()
+    match try_up(2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false
+    g_nic.kick()
+    @&g_nic
+
+fn rx_desc(s: u32) -> *AdvRxDesc
+    (@g_rx_ring as u64 + (s as u64) * 16) as *AdvRxDesc
+
+fn tx_desc(s: u32) -> *AdvTxDesc
+    (@g_tx_ring as u64 + (s as u64) * 16) as *AdvTxDesc
+
+fn rx_virt(iova: u64) -> u64
+    @g_rx_pool as u64 + (iova - RX_POOL_IOVA)
+
+# The device receives `n` bytes from `seed` into the slot at queue 7's
+# RDH and writes the descriptor back with `status_error`. It only uses
+# slots software posted.
+fn device_receive(n: u32, seed: u8, status_error: u32) -> bool
+    if g_rdh == reg(rxq_reg(PF_QUEUE, QREG_TAIL))
+        return false
+    let d: *AdvRxDesc = rx_desc(g_rdh)
+    let bytes: [u8] = span_from_ptr<u8>(rx_virt(d.pkt) as *u8, 2048)
+    for i in 0..n as i64
+        bytes[i] = seed +% (i as u8)
+    d.pkt = 0x0000_1234_0000_0011
+    d.hdr = (status_error as u64) | ((n as u64) << 32)
+    g_rdh = (g_rdh + 1) % IGB_RING
+    true
+
+fn receive(n: u32, seed: u8) -> bool
+    device_receive(n, seed, ADV_RXD_DD | ADV_RXD_EOP)
+
+fn device_send() -> u32
+    var sent: u32 = 0
+    while g_tdh != reg(txq_reg(PF_QUEUE, QREG_TAIL))
+        let d: *AdvTxDesc = tx_desc(g_tdh)
+        d.olinfo_status = d.olinfo_status | ADV_TXD_DD
+        g_tdh = (g_tdh + 1) % IGB_RING
+        sent = sent + 1
+    sent
+
+fn up_kind(r: Result<NetInfo, IgbUpError>) -> u32
+    match r
+        Ok(_) => 0
+        Err(e) =>
+            match e
+                IgbUpError.MasterDisable => 1
+                IgbUpError.Reset => 2
+                IgbUpError.NoMac => 3
+                IgbUpError.Phy(_) => 4
+                IgbUpError.VfCount => 5
+
+fn vf_err(r: Result<(), VfError>) -> u32
+    match r
+        Ok(_) => 0
+        Err(e) =>
+            match e
+                VfError.NoSuchVf => 1
+                VfError.BadMac => 2
+                VfError.BadVlan => 3
+                VfError.BadRate => 4
+
+const MAC_A: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+const MAC_B: MacAddr = [0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]
+
+# Untagged frames, broadcast, MTA-matched multicast, the CRC stripped.
+const ACCEPT_ALL: u32 = VMOLR_AUPE | VMOLR_BAM | VMOLR_ROMPE | VMOLR_STRCRC
+
+# MAC_A with port VLAN `vlan` and TX limit `rate`.
+fn vf_with(vlan: Option<u16>, rate: Option<u32>) -> VfConfig
+    VfConfig { mac: MAC_A, vlan: vlan, spoof_check: true, rate_mbps: rate }
+
+fn plain_vf(mac: MacAddr) -> VfConfig
+    VfConfig { mac: mac, vlan: None, spoof_check: true, rate_mbps: None }
+
+# RAR entry `i`'s low and high words as the model holds them.
+fn rar_lo(i: u32) -> u32
+    reg(rar_offset(i))
+
+fn rar_hi(i: u32) -> u32
+    reg(rar_offset(i) + 4)
+
+# ---------------------------------------------------------------------------
+# The boot record
+# ---------------------------------------------------------------------------
+
+fn boot(mode: u16, device: u16, config: u16, rx: u16, tx: u16) -> DriverBoot
+    var b: DriverBoot
+    b.irq_mode = mode
+    b.pci_device = device
+    b.msix_config = config
+    b.msix_rx = rx
+    b.msix_tx = tx
+    b
+
+[[test]]
+fn test_msix_entries_come_from_the_boot_record() -> i32
+    match igb_msix(boot(DRIVER_IRQ_MSIX, IGB_DEV_82576, 0, 1, 2))
+        Some(m) =>
+            assert m.rx == 1 and m.tx == 2 and m.other == 0, "entries"
+        None =>
+            assert false, "82576 on MSI-X"
+    0
+
+# QEMU raises a VF's vectors through the PF's EICR bits from the top down,
+# so the PF keeps to the low entries; MSI and other parts are refused.
+[[test]]
+fn test_msix_refuses_what_the_pf_cannot_use() -> i32
+    let past: DriverBoot = boot(DRIVER_IRQ_MSIX, IGB_DEV_82576, 0, 1, PF_VECTORS)
+    assert igb_msix(past).is_none(), "entry past the PF's"
+    assert igb_msix(boot(DRIVER_IRQ_MSI, IGB_DEV_82576, 0, 1, 2)).is_none(), "MSI"
+    assert igb_msix(boot(DRIVER_IRQ_MSIX, 0x10D3, 0, 1, 2)).is_none(), "another part"
+    0
+
+# ---------------------------------------------------------------------------
+# Bring-up
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_up_resets_and_reads_the_mac() -> i32
+    model_reset()
+    match try_up(0)
+        Ok(info) =>
+            assert info.mac[0] == 0x52, "MAC from RAL0/RAH0"
+            assert info.mac[3] == 0x12, "MAC from RAL0/RAH0"
+            assert info.mac[5] == 0x56, "MAC from RAL0/RAH0"
+            assert info.device_type == NETDEV_TYPE_IGB and info.mtu == 1500, "kind and MTU"
+            assert info.link_up == 1, "STATUS.LU"
+        Err(_) =>
+            assert false, "up"
+    assert find_write(REG_EIMC, 0xFFFFFFFF), "every extended cause masked"
+    assert (reg(REG_CTRL) & CTRL_SLU) != 0, "link set up"
+    assert (reg(REG_CTRL_EXT) & CTRL_EXT_PFRSTD) != 0, "VFs told the PF reset is done"
+    assert (g_phy[MII_BMCR] & BMCR_ANENABLE) != 0, "autonegotiation on"
+    0
+
+[[test]]
+fn test_up_refuses_what_never_answers() -> i32
+    model_reset()
+    g_stuck_rst = true
+    assert up_kind(try_up(0)) == 2, "CTRL.RST stuck"
+    model_reset()
+    g_stuck_master = true
+    assert up_kind(try_up(0)) == 1, "GIO master stuck"
+    model_reset()
+    set_reg(REG_RAH0, 0x5634)
+    assert up_kind(try_up(0)) == 3, "no AV"
+    model_reset()
+    assert up_kind(try_up(IGB_MAX_VFS + 1)) == 5, "more VFs than pools"
+    0
+
+# The PF is pool 7 of the VMDq switch: its address, its broadcast and
+# multicast acceptance, its RX and TX enables, the default pool for
+# unmatched unicast, and the switch's loopback for PF <-> VF frames.
+[[test]]
+fn test_up_puts_the_pf_in_its_own_pool() -> i32
+    let n = fresh()
+    assert reg(REG_MRQC) == MRQC_ENABLE_VMDQ, "VMDq"
+    assert reg(REG_VT_CTL) == (PF_POOL << VT_CTL_DEFAULT_POOL_SHIFT), "default pool"
+    assert rar_lo(0) == 0x12005452, "RAR0 low"
+    assert rar_hi(0) == (0x5634 | RAH_AV | (RAH_POOL_1 << PF_POOL)), "RAR0 high: AV, pool 7"
+    let vmolr: u32 = reg(vmolr_reg(PF_POOL))
+    assert (vmolr & ACCEPT_ALL) == ACCEPT_ALL, "pool 7 accepts"
+    assert reg(REG_VFRE) == (1 << PF_POOL), "only the PF's pool enabled"
+    assert reg(REG_VFTE) == (1 << PF_POOL), "only the PF's pool enabled"
+    assert (reg(REG_DTXSWC) & DTXSWC_VMDQ_LOOPBACK_EN) != 0, "VF <-> PF switching"
+    0
+
+[[test]]
+fn test_up_programs_the_pf_queue_only() -> i32
+    let n = fresh()
+    assert reg(rxq_reg(PF_QUEUE, QREG_BAL)) == 0x1000_0000, "RX ring IOVA"
+    assert reg(rxq_reg(PF_QUEUE, QREG_BAH)) == 1, "RX ring IOVA"
+    assert reg(rxq_reg(PF_QUEUE, QREG_LEN)) == 512, "RX ring length"
+    let srrctl: u32 = reg(rxq_reg(PF_QUEUE, QREG_SRRCTL))
+    assert srrctl == (SRRCTL_DESCTYPE_ADV_ONEBUF | SRRCTL_BSIZEPKT_2K), "advanced one-buffer, 2 KiB"
+    assert (reg(rxq_reg(PF_QUEUE, QREG_DCTL)) & QUEUE_ENABLE) != 0, "RX queue enabled"
+    assert reg(txq_reg(PF_QUEUE, QREG_BAL)) == 0x1001_0000, "TX ring IOVA"
+    assert reg(txq_reg(PF_QUEUE, QREG_BAH)) == 1, "TX ring IOVA"
+    assert (reg(txq_reg(PF_QUEUE, QREG_DCTL)) & QUEUE_ENABLE) != 0, "TX queue enabled"
+    assert not written(rxq_reg(0, QREG_BAL)), "VF 0's queue is the VF's"
+    assert not written(txq_reg(0, QREG_BAL)), "VF 0's queue is the VF's"
+    assert (reg(REG_RCTL) & RCTL_EN) != 0 and (reg(REG_TCTL) & TCTL_EN) != 0, "units on"
+    # 31 buffers posted at the first kick.
+    assert reg(rxq_reg(PF_QUEUE, QREG_TAIL)) == IGB_RING - 1, "RDT"
+    0
+
+# Queue 7's RX cause to entry 1 and TX cause to 2 (IVAR0 word 7, bytes 0
+# and 1), Other (LSC) to entry 0; the queues masked until irq_arm.
+[[test]]
+fn test_up_routes_the_causes_to_the_kernels_entries() -> i32
+    let n = fresh()
+    assert reg(REG_GPIE) == (GPIE_MSIX_MODE | GPIE_PBA | GPIE_EIAME | GPIE_NSICR), "MSI-X mode"
+    let ivar: u32 = (1 | IVAR_BYTE_VALID) | ((2 | IVAR_BYTE_VALID) << 8)
+    assert reg(ivar_reg(PF_QUEUE)) == ivar, "queue 7's causes"
+    assert reg(REG_IVAR_MISC) == ((0 | IVAR_BYTE_VALID) << 8), "Other"
+    assert reg(REG_EIMS) == 1, "only Other unmasked"
+    assert reg(REG_IMS) == ICR_LSC, "link changes raise Other"
+    assert reg(REG_EIAC) == 6, "queue causes auto-clear"
+    0
+
+# ---------------------------------------------------------------------------
+# The queue
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_rx_hands_out_frames_in_place_and_reposts_them() -> i32
+    let n = fresh()
+    assert receive(60, 7), "device took a slot"
+    match recv_one(n)
+        Some(f) =>
+            assert f.bytes.len == 60, "bytes in place"
+            assert f.bytes[0] == 7, "bytes in place"
+            assert f.bytes[59] == 7 +% 59, "bytes in place"
+            let before: u32 = reg(rxq_reg(PF_QUEUE, QREG_TAIL))
+            release_one(n, f)
+            n.kick()
+            let tail: u32 = reg(rxq_reg(PF_QUEUE, QREG_TAIL))
+            assert tail == (before + 1) % IGB_RING, "reposted at the kick"
+        None =>
+            assert false, "a frame"
+    assert recv_one(n).is_none(), "nothing more"
+    0
+
+[[test]]
+fn test_rx_drops_bad_frames() -> i32
+    let n = fresh()
+    assert device_receive(60, 1, ADV_RXD_DD | ADV_RXD_EOP | RXDEXT_ERR_RXE), "error frame"
+    assert device_receive(60, 2, ADV_RXD_DD), "no EOP"
+    assert receive(64, 3), "good frame"
+    match recv_one(n)
+        Some(f) =>
+            assert f.bytes.len == 64 and f.bytes[0] == 3, "only the good one"
+        None =>
+            assert false, "a frame"
+    assert n.rx_dropped == 2, "two counted"
+    0
+
+[[test]]
+fn test_tx_posts_advanced_descriptors_and_reclaims() -> i32
+    let n = fresh()
+    let free: i64 = n.tx_free()
+    assert free == (IGB_RING - 1) as i64, "31 free"
+    match n.tx_buffer()
+        Some(t) =>
+            send_one(n, t, 60)
+            n.kick()
+            assert reg(txq_reg(PF_QUEUE, QREG_TAIL)) == 1, "TDT"
+            let d: *AdvTxDesc = tx_desc(0)
+            assert d.addr == TX_POOL_IOVA + (t.token as u64) * 2048, "buffer IOVA"
+            let ends: u32 = TXD_DCMD_EOP | TXD_DCMD_IFCS | TXD_DCMD_RS
+            let cmd: u32 = TXD_DTYP_DATA | TXD_DCMD_DEXT | ends
+            assert d.cmd_type_len == (60 | cmd), "data descriptor"
+            assert d.olinfo_status == (60 << TXD_PAYLEN_SHIFT), "payload length"
+        None =>
+            assert false, "a buffer"
+    assert n.tx_free() == free - 1, "in flight"
+    assert device_send() == 1, "sent"
+    assert n.tx_free() == free, "reclaimed"
+    0
+
+[[test]]
+fn test_tx_refuses_a_runt() -> i32
+    let n = fresh()
+    match n.tx_buffer()
+        Some(t) =>
+            send_one(n, t, 10)
+            n.kick()
+            assert reg(txq_reg(PF_QUEUE, QREG_TAIL)) == 0, "nothing posted"
+            assert n.tx_refused == 1, "counted"
+        None =>
+            assert false, "a buffer"
+    0
+
+[[test]]
+fn test_irq_arm_and_mask_touch_the_queue_vectors_only() -> i32
+    let n = fresh()
+    set_reg(REG_EICR, 0x7)
+    n.irq_arm(IrqOn.Rx)
+    assert reg(REG_EIMS) == 0x3, "Other and RX"
+    assert (reg(REG_EICR) & 0x6) == 0, "queue causes acknowledged"
+    n.irq_arm(IrqOn.RxAndTx)
+    assert reg(REG_EIMS) == 0x7, "and TX"
+    n.irq_mask()
+    assert reg(REG_EIMS) == 0x1, "Other stays live"
+    0
+
+[[test]]
+fn test_multicast_join_and_leave() -> i32
+    let n = fresh()
+    let g: MacAddr = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB]
+    n.join_multicast(g)
+    let hash: u32 = ((0xFB as u32) << 4)
+    assert (reg(REG_MTA + 4 * (hash >> 5)) & (1 << (hash & 0x1F))) != 0, "joined"
+    n.leave_multicast(g)
+    assert (reg(REG_MTA + 4 * (hash >> 5)) & (1 << (hash & 0x1F))) == 0, "left"
+    0
+
+# ---------------------------------------------------------------------------
+# Virtual functions
+# ---------------------------------------------------------------------------
+
+# VF n is pool n: its address in a RAR entry from the top, its pool's
+# acceptance, its RX and TX enables beside the PF's, and spoof checking on
+# its MAC and VLAN.
+[[test]]
+fn test_vf_set_gives_the_pool_its_mac_and_enables_it() -> i32
+    let n = fresh()
+    assert vf_err(n.vf_set(0, plain_vf(MAC_A))) == 0, "VF 0"
+    assert rar_lo(23) == 0x33221102, "RAR23 low"
+    assert rar_hi(23) == (0x5544 | RAH_AV | RAH_POOL_1), "RAR23 high: pool 0"
+    let vmolr: u32 = reg(vmolr_reg(0))
+    assert (vmolr & ACCEPT_ALL) == ACCEPT_ALL, "pool 0 accepts"
+    assert reg(REG_VFRE) == ((1 << PF_POOL) | 1), "VF 0 enabled"
+    assert reg(REG_VFTE) == ((1 << PF_POOL) | 1), "VF 0 enabled"
+    assert (reg(REG_DTXSWC) & 0x101) == 0x101, "MAC and VLAN spoof check"
+    match n.vf_mac(0)
+        Some(m) =>
+            assert m[0] == 0x02 and m[5] == 0x55, "read back"
+        None =>
+            assert false, "VF 0 has a MAC"
+    assert n.vf_mac(1).is_none(), "VF 1 has none yet"
+    0
+
+[[test]]
+fn test_vf_set_port_vlan_and_rate() -> i32
+    let n = fresh()
+    let cfg = VfConfig { mac: MAC_B, vlan: Some(100), spoof_check: false, rate_mbps: Some(300) }
+    assert vf_err(n.vf_set(1, cfg)) == 0, "VF 1"
+    assert rar_hi(22) == (0xEEDD | RAH_AV | (RAH_POOL_1 << 1)), "RAR22: pool 1"
+    let pool1: u32 = 1 << (VLVF_POOLSEL_SHIFT + 1)
+    assert reg(vlvf_reg(1)) == (100 | VLVF_VLANID_ENABLE | pool1), "VLVF: VLAN 100 to pool 1"
+    assert reg(vmvir_reg(1)) == (100 | VMVIR_VLANA_DEFAULT), "tag inserted"
+    assert (reg(vmolr_reg(1)) & VMOLR_AUPE) == 0, "untagged refused"
+    assert (reg(REG_VFTA + 4 * (100 >> 5)) & (1 << (100 & 0x1F))) != 0, "VFTA"
+    assert (reg(REG_RCTL) & RCTL_VFE) != 0, "VLAN filtering on"
+    assert (reg(REG_DTXSWC) & 0x202) == 0, "spoof check off"
+    # 1000 / 300 = 3 + 100/300: the fraction in 1/16384ths.
+    assert find_write(REG_RTTDQSEL, 1), "queue selected"
+    let factor: u32 = RTTBCNRC_RS_ENA | (3 << RTTBCNRC_RF_INT_SHIFT) | 5461
+    assert reg(REG_RTTBCNRC) == factor, "rate factor"
+    0
+
+[[test]]
+fn test_vf_set_clears_a_vlan_and_rate() -> i32
+    let n = fresh()
+    let tagged = VfConfig { mac: MAC_B, vlan: Some(100), spoof_check: true, rate_mbps: Some(500) }
+    assert vf_err(n.vf_set(1, tagged)) == 0, "tagged"
+    assert vf_err(n.vf_set(1, plain_vf(MAC_B))) == 0, "untagged"
+    assert reg(vlvf_reg(1)) == 0 and reg(vmvir_reg(1)) == 0, "VLAN gone"
+    assert (reg(vmolr_reg(1)) & VMOLR_AUPE) != 0, "untagged accepted"
+    assert (reg(REG_VFTA + 4 * (100 >> 5)) & (1 << (100 & 0x1F))) == 0, "VFTA bit dropped"
+    assert reg(REG_RTTBCNRC) == 0, "no limit"
+    0
+
+# A VLAN two VFs share stays in VFTA until neither has it.
+[[test]]
+fn test_vfta_bit_stays_while_another_vf_uses_it() -> i32
+    let n = fresh()
+    let a = VfConfig { mac: MAC_A, vlan: Some(7), spoof_check: true, rate_mbps: None }
+    let b = VfConfig { mac: MAC_B, vlan: Some(7), spoof_check: true, rate_mbps: None }
+    assert vf_err(n.vf_set(0, a)) == 0 and vf_err(n.vf_set(1, b)) == 0, "both"
+    assert vf_err(n.vf_set(0, plain_vf(MAC_A))) == 0, "VF 0 untagged"
+    assert (reg(REG_VFTA) & (1 << 7)) != 0, "VF 1 still has VLAN 7"
+    0
+
+[[test]]
+fn test_vf_set_refuses_bad_settings() -> i32
+    let n = fresh()
+    assert vf_err(n.vf_set(2, plain_vf(MAC_A))) == 1, "only two VFs"
+    assert vf_err(n.vf_set(0, plain_vf([0x01, 0, 0, 0, 0, 1]))) == 2, "multicast MAC"
+    assert vf_err(n.vf_set(0, plain_vf([0, 0, 0, 0, 0, 0]))) == 2, "zero MAC"
+    assert vf_err(n.vf_set(0, vf_with(Some(4095), None))) == 3, "VLAN 4095"
+    assert vf_err(n.vf_set(0, vf_with(Some(0), None))) == 3, "VLAN 0"
+    assert vf_err(n.vf_set(0, vf_with(None, Some(0)))) == 4, "rate 0"
+    assert vf_err(n.vf_set(0, vf_with(None, Some(1001)))) == 4, "past the link"
+    assert reg(REG_VFRE) == (1 << PF_POOL), "nothing enabled"
+    0
+
+[[test]]
+fn test_vf_default_macs_are_distinct_local_unicast() -> i32
+    let pf: MacAddr = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    let a: MacAddr = vf_default_mac(pf, 0)
+    let b: MacAddr = vf_default_mac(pf, 1)
+    assert (a[0] & 1) == 0 and (a[0] & 2) != 0, "unicast, locally administered"
+    var pf_mac: MacAddr = pf
+    var vf0: MacAddr = a
+    var vf1: MacAddr = b
+    assert not buf_eq(@vf0, @pf_mac), "VF 0 is not the PF"
+    assert not buf_eq(@vf1, @pf_mac), "VF 1 is not the PF"
+    assert not buf_eq(@vf0, @vf1), "VF 0 and VF 1 differ"
+    0
+
+
+# ---------------------------------------------------------------------------
+# Sizes, names and the 8257x helpers the 82576 shares
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_rings_and_pools_are_sized_for_32_descriptors() -> i32
+    assert igb_ring_bytes() == 512, "32 16-byte descriptors"
+    assert igb_ring_bytes() % 128 == 0, "RDLEN and TDLEN take multiples of 128"
+    assert igb_pool_bytes() == 32 * 2048, "32 2 KiB buffers"
+    0
+
+[[test]]
+fn test_every_refusal_has_its_own_log_text() -> i32
+    assert IgbUpError.Reset.name().eq("CTRL.RST never cleared")
+    assert IgbUpError.VfCount.name().eq("more VFs than VMDq pools")
+    assert not IgbUpError.NoMac.name().eq(IgbUpError.MasterDisable.name()), "distinct"
+    assert VfError.NoSuchVf.name().eq("no such VF")
+    assert not VfError.BadVlan.name().eq(VfError.BadRate.name()), "distinct"
+    0
+
+# The 82576 reads the PHY through the 8257x's MDIC and decodes STATUS as
+# the 8257x does: the shared helpers, over this model.
+[[test]]
+fn test_shared_mdic_poll_and_status_helpers() -> i32
+    model_reset()
+    var m: Model = Model { unused: 0 }
+    g_phy[MII_PHYSID1] = 0x0141
+    let read: u32 = MDIC_OP_READ | (MII_PHYSID1 << MDIC_REG_SHIFT) | (PHY_ADDR << MDIC_PHY_SHIFT)
+    match mdic_op(@&m, read)
+        Ok(v) =>
+            assert (v & 0xFFFF) == 0x0141, "PHYSID1"
+        Err(_) =>
+            assert false, "PHY 1 answers"
+    match mdic_op(@&m, MDIC_OP_READ | (2 << MDIC_PHY_SHIFT))
+        Ok(_) =>
+            assert false, "PHY 2 is absent"
+        Err(e) =>
+            assert e == PhyError.Device, "MDIC error bit"
+    set_reg(REG_STATUS, STATUS_LU)
+    assert poll_clear(@&m, REG_STATUS, STATUS_GIO_MASTER_EN, 3), "a clear bit reads clear"
+    assert not poll_clear(@&m, REG_STATUS, STATUS_LU, 3), "a set bit never does"
+    match status_link(STATUS_LU | STATUS_SPEED_1000 | STATUS_FD)
+        Some(l) =>
+            assert l.speed == LinkSpeed.Mbps1000 and l.full_duplex, "1000 full"
+        None =>
+            assert false, "LU set"
+    assert status_link(STATUS_FD).is_none(), "LU clear"
+    0

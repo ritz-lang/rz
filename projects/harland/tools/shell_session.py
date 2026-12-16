@@ -908,7 +908,8 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     con.type_line("ls -1 /sys")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    fails += _ok(entries == {"klog", "proc", "cpu", "mem", "pci", "irq", "net", "boot", "storage", "vm"},
+    fails += _ok(entries == {"klog", "proc", "cpu", "mem", "pci", "irq", "net", "boot", "storage", "vm",
+                            "syscall"},
                  "`ls -1 /sys` lists every child, net included", out)
 
     con.type_line(f"udp-send 10.0.2.2 {host.listen_port} hello ; echo $?")
