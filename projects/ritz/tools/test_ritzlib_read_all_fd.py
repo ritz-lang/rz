@@ -5,8 +5,8 @@ sys_read loop behave identically, so no behavioural test can tell that one of
 them exists. The behaviour itself is pinned by the examples that read stdin
 through the surviving owner (12_tac, 13_sort, 14_uniq, 78_buf).
 
-* vec_read_all_fd (io.ritz; gvec.ritz until AGAST #4119 made gvec core) is the
-  only read-all-fd function in ritzlib.
+* Fd.read_to_vec (fd.ritz; io.ritz's vec_read_all_fd until #6537 gave it an
+  @Fd) is the only read-all-fd-into-a-Vec function in ritzlib.
   buf.ritz's GrowBuf copy is gone and no tracked .ritz file still calls it.
 * buf.ritz no longer calls GrowBuf a "type alias for Vec<u8>" or says it is
   "backed by Vec<u8>": it is its own struct, with an `impl Drop` Vec<u8>
@@ -39,13 +39,13 @@ def _tracked_ritz():
 
 @pytest.mark.unit
 def test_exactly_one_read_all_fd_in_ritzlib():
-    decl = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w*read_all_fd)\b", re.M)
+    decl = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w*read_all_fd|read_to_vec)\b", re.M)
     owners = sorted(
         f"{p.name}:{name}"
         for p in RITZLIB.glob("*.ritz")
         for name in decl.findall(p.read_text())
     )
-    assert owners == ["io.ritz:vec_read_all_fd"], owners
+    assert owners == ["fd.ritz:read_to_vec"], owners
 
 
 @pytest.mark.integration
