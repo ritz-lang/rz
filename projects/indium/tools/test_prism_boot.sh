@@ -145,7 +145,10 @@
 #                        virtio-gpu machine: an app asks for the GPU),
 #                        launch (the split session: Alt+` and `calc` in
 #                        prism-wm's launcher start calc floating, centred
-#                        at its fixed size, and 12*3 shows 36),
+#                        at its fixed size, and 12*3 shows 36; before it,
+#                        `open /share/imgview/gatea.png` to the session
+#                        shows a PNG in imgview, Right a JPEG, = zooms
+#                        and Escape quits),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
@@ -328,6 +331,8 @@ pack_initramfs() {
         --file "$PROJECTS_DIR/doom/test/fixtures/e1m1.wad:/share/doom/e1m1.wad" \
         --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
         --file "$INDIUM_DIR/assets/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png" \
+        --file "$INDIUM_DIR/assets/imgview-gatea.png:/share/imgview/gatea.png" \
+        --file "$INDIUM_DIR/assets/imgview-gateb.jpg:/share/imgview/gateb.jpg" \
         "$@" --output "$out" >/dev/null
 }
 pack_initramfs "$WORK/initramfs.tar" || { echo "FAIL: mkinitramfs failed"; exit 1; }
@@ -1314,7 +1319,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "VIEW "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
@@ -1328,7 +1333,7 @@ stage_launch() {
         tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36"
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Escape quit it"
 }
 
 stage_prismd() {

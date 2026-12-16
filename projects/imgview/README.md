@@ -99,3 +99,15 @@ one colour.
 ./rz test imgview
 bash projects/imgview/tools/test_imgview_boot.sh   # the sample on prismd, under QEMU
 ```
+
+## The gate
+
+`indium/tools/test_prism_boot.sh` (`PRISM_STAGES=launch`, KVM) boots the
+split session and sends the session `open /share/imgview/gatea.png`, the
+request prism-open sends. imgview must show the PNG (its 160x120 pixels of
+#E0307A counted on the screen), Right the folder's next file, a JPEG
+(#30B050 within 12 levels), `=` the JPEG 1.25 times larger (200x150), and
+Escape must take it off the screen. The pictures are
+`indium/assets/imgview-gatea.png` and `imgview-gateb.jpg`, written by
+`tools/make_gate_fixtures.py`. `tools/test_imgview_boot.sh` boots prismd
+with imgview as its one client on the sample picture.

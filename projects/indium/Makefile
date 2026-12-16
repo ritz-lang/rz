@@ -121,6 +121,8 @@ DEVBOX_INITRAMFS = \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
 	--file $(INDIUM_ASSETS)/imgview-sample.png:/usr/share/indium/imgview-sample.png \
+	--file $(INDIUM_ASSETS)/imgview-gatea.png:/share/imgview/gatea.png \
+	--file $(INDIUM_ASSETS)/imgview-gateb.jpg:/share/imgview/gateb.jpg \
 	$(ALPINE_IMAGE_FILE) \
 	--layer $(SRC_LAYER_TAR)
 
@@ -540,7 +542,7 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(INDIUM_ASSETS)/imgview-gatea.png $(INDIUM_ASSETS)/imgview-gateb.jpg $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
