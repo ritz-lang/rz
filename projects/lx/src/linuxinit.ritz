@@ -1,6 +1,6 @@
 # linuxinit: drive /bin/linux as a user would, from a terminal in their home.
 #
-# Three stages, chosen by init's `stage=` word on the boot command line.
+# Four stages, chosen by init's `stage=` word on the boot command line.
 # Its `mirror=` and `fixture=` words are the host ports of
 # tools/alpine_mirror.py and tools/lx_net_fixture.py, which QEMU's user
 # network shows the guest at 10.0.2.2:
@@ -8,11 +8,14 @@
 #   stage=install (the default) the first `linux` makes the Alpine root
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
 #     writes ~/x, which is read back natively; an interactive shell that
-#     runs two dynamic programs, loses a `sleep` to Ctrl-C and exits; and
-#     `apk add` of a package from the test's mirror, which then runs.
+#     runs two dynamic programs, loses a busy loop and then a `sleep` to
+#     Ctrl-C and exits; and `apk add` of a package from the test's mirror, which then runs.
 #     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
 #     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
 #     back in `$?`, and the named error when /bin/lx is missing.
+#   stage=storm the same /home on four CPUs, where lx runs its vCPUs at
+#     once on two APs: a shell runs a command two hundred times, each child
+#     moving to the other vCPU at its exec while the shell waits.
 #   stage=persisted a reboot of the same /home: the package installed by
 #     the install stage runs without being fetched again.
 #   stage=net apk adds network and build tools. curl and wget fetch over
@@ -46,6 +49,8 @@ const FIRST_POLLS: i64 = 30000
 const TOOL_INSTALL_POLLS: i64 = 100000
 const POLLS: i64 = 6000
 const CTRL_C: u8 = 3
+# Ctrl-C presses before a job must have ended, each given a tenth of POLLS.
+const CTRL_C_TRIES: i64 = 4
 
 const RZSH: StrView = "/bin/rzsh"
 const RZSH_PROMPT: StrView = "rzsh> "
@@ -72,11 +77,16 @@ const PACKAGE_RAN: StrView = " directories, "
 # What the fixture's hello.txt and its repository's hello.txt say.
 const HELLO_TEXT: StrView = "lx-https-ok"
 const PROJECT_RESULT: StrView = "lx-count verified 12 1"
+# A shell's vfork and exec, many times over: with the vCPUs running at
+# once, each child leaves the shell's vCPU at its exec.
+const STORM: StrView = "i=0; while [ $i -lt 200 ]; do /bin/true; i=$((i+1)); done; echo storm-$i"
+const STORM_DONE: StrView = "storm-200"
 # The guest's server: QEMU forwards the fixture's probe to this port.
 const SERVE: StrView = "echo lx-served > /tmp/msg; nc -l -p 8080 < /tmp/msg; echo served-done"
 
 enum Stage
     Install
+    Storm
     Persisted
     Net
 
@@ -85,6 +95,8 @@ impl Stage
     fn named(name: StrView) -> Option<Stage>
         if name.eq("install")
             return Some(Stage.Install)
+        if name.eq("storm")
+            return Some(Stage.Storm)
         if name.eq("persisted")
             return Some(Stage.Persisted)
         if name.eq("net")
@@ -262,6 +274,14 @@ fn write_note() -> i32
     eprint("\nlinuxinit: note ok\n")
     0
 
+fn vfork_storm() -> Result<(), InitError>
+    var seen: Transcript = Transcript.new()
+    var words: [4]StrView = ["linux", "sh", "-c", STORM]
+    if not exited_with(one_shot(@words, STORM_DONE, FIRST_POLLS, @&seen), 0)
+        return Err(InitError.Step("vfork storm"))
+    eprint("\nlinuxinit: vfork storm ok\n")
+    Ok(())
+
 # Type `line`, wait for the line `mark` its command prints last, then for
 # the prompt after it, as a person would before typing again: busybox drops
 # what was typed ahead of a line it is still finishing. Every wait is for
@@ -273,6 +293,33 @@ fn run_line(guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView) -> 
         return false
     let master: @Fd = guest.pty.master_fd()
     if not seen.wait_line(master, mark, POLLS)
+        return false
+    seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+
+# Ctrl-C the foreground job until the shell prompts again: true when it
+# does. Until the job's child has set its own SIGINT action, a Ctrl-C is
+# the shell's, which ash's forked child takes and ignores, as on Linux; a
+# user presses again, and so does this.
+fn interrupt_job(guest: @Guest, seen: @&Transcript) -> bool
+    let master: @Fd = guest.pty.master_fd()
+    let prompts: i64 = seen.count(PROMPT)
+    for _ in 0..CTRL_C_TRIES
+        if not send_byte(@guest.pty, CTRL_C)
+            return false
+        if seen.wait_count(master, PROMPT, prompts + 1, POLLS / 10)
+            return true
+    false
+
+# Start a busy loop, wait for its marker, then Ctrl-C it: true when the
+# shell prompts again.
+fn run_spin(guest: @Guest, seen: @&Transcript) -> bool
+    let master: @Fd = guest.pty.master_fd()
+    if not send(@guest.pty, "sh -c 'echo spin-$((6 * 7)); while :; do :; done'\n")
+        return false
+    if not seen.wait_line(master, "spin-42", POLLS)
+        return false
+    let prompts: i64 = seen.count(PROMPT)
+    if not send_byte(@guest.pty, CTRL_C)
         return false
     seen.wait_count(master, PROMPT, prompts + 1, POLLS)
 
@@ -289,14 +336,18 @@ fn shell() -> i32
         return fail("ls")
     if not run_line(@guest, @&seen, "uname -m; echo mark-uname\n", "mark-uname") or not seen.has_line("x86_64")
         return fail("uname -m")
+    # A loop with no syscalls, in a process forked onto the other vCPU when
+    # the vCPUs run at once: Ctrl-C must reach it in ring 3. The marker is
+    # its output, not the echo of the line, so the loop has started.
+    if not run_spin(@guest, @&seen)
+        return fail("busy loop outlived Ctrl-C")
+    if not run_line(@guest, @&seen, "echo spin-status-$?\n", "spin-status-130")
+        return fail("status after Ctrl-C of a busy loop")
     if not send(@guest.pty, "sleep 30\n")
         return fail("type sleep")
     if not seen.wait_text(master, "sleep 30\n", POLLS)
         return fail("sleep not echoed")
-    let prompts: i64 = seen.count(PROMPT)
-    if not send_byte(@guest.pty, CTRL_C)
-        return fail("Ctrl-C")
-    if not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+    if not interrupt_job(@guest, @&seen)
         return fail("sleep outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo status-$?\n", "status-130")
         return fail("status after Ctrl-C")
@@ -504,6 +555,7 @@ pub fn main() -> i32
         Err(_) => return fail("chdir home")
     let finished: Result<(), InitError> = match args.stage
         Install => first_boot(args.mirror)
+        Storm => vfork_storm()
         Persisted => after_reboot()
         Net => net_boot(args.fixture)
     match finished
