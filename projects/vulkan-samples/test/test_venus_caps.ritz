@@ -1,0 +1,164 @@
+# The Venus device-extension query and what its reply lets a sample ask for.
+# The reply layout is Venus's vkEnumerateDeviceExtensionProperties reply:
+# command type, VkResult, the count pointer and its u32, the array size,
+# then 268-byte records (a 256 array size, the 256-byte name, specVersion).
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+
+import venus_caps {
+    DeviceCaps, EXT_RECORD_BYTES, EXT_REPLY_HEAD, caps_from_reply, extension_count_from_reply,
+}
+import venus_gpu { stage_extensions_command }
+
+const CMD_ENUMERATE_DEVICE_EXTENSIONS: u32 = 14
+const VK_SUCCESS: u32 = 0
+const VK_INCOMPLETE: u32 = 5
+const VK_ERROR_INITIALIZATION_FAILED: u32 = 0xfffffffd
+
+# A reply whose header claims `count` records, with `names` written into
+# the first records. Returns the reply's length.
+fn write_reply(buf: [u8], result: u32, count: u32, names: [StrView]) -> i64
+    endian_write_u32_le(buf, 0, CMD_ENUMERATE_DEVICE_EXTENSIONS)
+    endian_write_u32_le(buf, 4, result)
+    endian_write_u64_le(buf, 8, 1)
+    endian_write_u32_le(buf, 16, count)
+    endian_write_u64_le(buf, 20, count as u64)
+    for index in 0..names.len
+        let at: i64 = EXT_REPLY_HEAD + index * EXT_RECORD_BYTES
+        endian_write_u64_le(buf, at, 256)
+        let raw: [u8] = span_from_strview(names[index])
+        let _ = buf.slice(at + 8, at + 8 + raw.len).copy_from(raw)
+        endian_write_u32_le(buf, at + 8 + 256, 1)
+    EXT_REPLY_HEAD + names.len * EXT_RECORD_BYTES
+
+const RAY_NAMES: [7]StrView = [
+    "VK_EXT_host_image_copy",
+    "VK_KHR_deferred_host_operations",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_ray_tracing_pipeline",
+    "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_position_fetch",
+    "VK_KHR_swapchain",
+]
+
+[[test_helper]]
+fn caps_of(reply: [u8]) -> DeviceCaps
+    match caps_from_reply(reply)
+        Some(caps) => caps
+        None =>
+            assert false, "the reply parses"
+            DeviceCaps { mesh: false, ray: false, tensors: false, reorder: false }
+
+[[test]]
+fn test_stage_extensions_command_asks_for_count_then_records() -> i32
+    var buf: [256]u8 = [0; 256]
+    let buf_all: [u8] = @buf
+    let n: i64 = stage_extensions_command(@buf, 0)
+    assert n == 80, "set-reply plus the count-only query"
+    assert endian_read_u32_le(@buf, 36) == CMD_ENUMERATE_DEVICE_EXTENSIONS, "the enumerate command"
+    assert endian_read_u32_le(@buf, 40) == 1, "the command asks for a reply"
+    assert endian_read_u64_le(@buf, 44) == 0x401, "the physical device"
+    assert endian_read_u64_le(@buf, 52) == 0, "no layer name"
+    assert endian_read_u64_le(@buf, 60) == 1, "the count pointer is present"
+    assert endian_read_u32_le(@buf, 68) == 0, "count 0"
+    assert endian_read_u64_le(@buf, 72) == 0, "no record array"
+    let listed: i64 = stage_extensions_command(@buf, 120)
+    assert listed == 80, "the records are filled in by the host"
+    assert endian_read_u32_le(@buf, 68) == 120, "count 120"
+    assert endian_read_u64_le(@buf, 72) == 120, "a 120-record array"
+    var short: [64]u8 = [0; 64]
+    assert stage_extensions_command(@short, 0) == 0, "a short buffer encodes nothing"
+    0
+
+[[test]]
+fn test_extension_count_from_reply_reads_the_count_query() -> i32
+    var buf: [64]u8 = [0; 64]
+    let buf_all: [u8] = @buf
+    let names: [0]StrView = []
+    let n: i64 = write_reply(@buf, VK_SUCCESS, 173, @names)
+    match extension_count_from_reply(buf_all.slice(0, n))
+        Some(count) =>
+            assert count == 173, "the host's count"
+        None =>
+            assert false, "a successful count reply"
+    let _ = write_reply(@buf, VK_ERROR_INITIALIZATION_FAILED, 0, @names)
+    assert extension_count_from_reply(buf_all).is_none(), "a failed query has no count"
+    assert extension_count_from_reply(buf_all.slice(0, 12)).is_none(), "a short reply has no count"
+    0
+
+[[test]]
+fn test_caps_from_reply_offers_ray_only_with_all_five_extensions() -> i32
+    var buf: [4096]u8 = [0; 4096]
+    let buf_all: [u8] = @buf
+    let n: i64 = write_reply(@buf, VK_SUCCESS, 7, @RAY_NAMES)
+    let all: DeviceCaps = caps_of(buf_all.slice(0, n))
+    assert all.ray, "every ray extension is listed"
+    assert not all.mesh, "VK_EXT_mesh_shader is not listed"
+    var buf_less: [4096]u8 = [0; 4096]
+    let buf_less_all: [u8] = @buf_less
+    let less: [6]StrView = [
+        RAY_NAMES[0], RAY_NAMES[1], RAY_NAMES[2], RAY_NAMES[3], RAY_NAMES[4], RAY_NAMES[6]
+    ]
+    let less_n: i64 = write_reply(@buf_less, VK_SUCCESS, 6, @less)
+    assert not caps_of(buf_less_all.slice(0, less_n)).ray, "position fetch is missing"
+    0
+
+[[test]]
+fn test_caps_from_reply_offers_mesh_on_the_exact_name() -> i32
+    var buf: [2048]u8 = [0; 2048]
+    let buf_all: [u8] = @buf
+    let names: [3]StrView = ["VK_EXT_mesh_shader_x", "VK_NV_mesh_shader", "VK_EXT_host_image_copy"]
+    let n: i64 = write_reply(@buf, VK_SUCCESS, 3, @names)
+    assert not caps_of(buf_all.slice(0, n)).mesh, "neither a longer name nor NV's is the EXT"
+    let named: [2]StrView = ["VK_EXT_host_image_copy", "VK_EXT_mesh_shader"]
+    let named_n: i64 = write_reply(@buf, VK_SUCCESS, 2, @named)
+    assert caps_of(buf_all.slice(0, named_n)).mesh, "VK_EXT_mesh_shader"
+    0
+
+[[test]]
+fn test_caps_from_reply_offers_tensors_and_reorder_by_name() -> i32
+    var buf: [2048]u8 = [0; 2048]
+    let buf_all: [u8] = @buf
+    let names: [2]StrView = ["VK_ARM_tensors", "VK_NV_ray_tracing_invocation_reorder"]
+    let n: i64 = write_reply(@buf, VK_SUCCESS, 2, @names)
+    let both: DeviceCaps = caps_of(buf_all.slice(0, n))
+    assert both.tensors, "VK_ARM_tensors"
+    assert both.reorder, "VK_NV_ray_tracing_invocation_reorder"
+    assert not both.ray, "reorder alone is not ray tracing"
+    let other: [1]StrView = ["VK_ARM_data_graph"]
+    let other_n: i64 = write_reply(@buf, VK_SUCCESS, 1, @other)
+    let neither: DeviceCaps = caps_of(buf_all.slice(0, other_n))
+    assert not neither.tensors, "no tensors"
+    assert not neither.reorder, "no reorder"
+    0
+
+[[test]]
+fn test_caps_from_reply_takes_an_incomplete_list() -> i32
+    var buf: [2048]u8 = [0; 2048]
+    let buf_all: [u8] = @buf
+    let names: [1]StrView = ["VK_EXT_mesh_shader"]
+    let n: i64 = write_reply(@buf, VK_INCOMPLETE, 1, @names)
+    assert caps_of(buf_all.slice(0, n)).mesh, "VK_INCOMPLETE still lists what fit"
+    0
+
+[[test]]
+fn test_caps_from_reply_refuses_a_reply_that_does_not_hold_its_records() -> i32
+    var buf: [2048]u8 = [0; 2048]
+    let buf_all: [u8] = @buf
+    let names: [2]StrView = ["VK_EXT_host_image_copy", "VK_EXT_mesh_shader"]
+    let n: i64 = write_reply(@buf, VK_SUCCESS, 2, @names)
+    assert caps_from_reply(buf_all.slice(0, n - 1)).is_none(), "the last record is cut short"
+    let _ = write_reply(@buf, VK_ERROR_INITIALIZATION_FAILED, 2, @names)
+    assert caps_from_reply(buf_all.slice(0, n)).is_none(), "a failed query"
+    endian_write_u32_le(@buf, 0, CMD_ENUMERATE_DEVICE_EXTENSIONS)
+    endian_write_u32_le(@buf, 4, VK_SUCCESS)
+    endian_write_u64_le(@buf, 20, 3)
+    assert caps_from_reply(buf_all.slice(0, n)).is_none(), "the array size disagrees with the count"
+    let _ = write_reply(@buf, VK_SUCCESS, 2, @names)
+    endian_write_u64_le(@buf, EXT_REPLY_HEAD + EXT_RECORD_BYTES, 255)
+    assert caps_from_reply(buf_all.slice(0, n)).is_none(), "a record whose name is not 256 bytes"
+    0

@@ -2082,27 +2082,37 @@ def test_a_gl_display_is_read_from_the_guest_frame(tmp_path):
 
 @pytest.mark.unit
 def test_the_vulkan_sweep_is_judged_on_every_line_it_showed():
-    """AGAST #6352: `vulkan-samples sweep` in the Prism terminal passes once
-    it has opened the Venus device, passed hello_triangle and printed its
-    tally, judged on every line seen while the catalog scrolled past. A
-    refused open or a denied capability fails it at once; samples the
-    host's GPU cannot run are counted, not judged."""
+    """AGAST #6352, #6356: `vulkan-samples sweep` in the Prism terminal
+    passes once it has opened the Venus device, passed hello_triangle and
+    printed a tally with no failed sample, judged on every line seen while
+    the catalog scrolled past. A sample the host's device cannot run is a
+    skip, not a failure; a refused open or a denied capability fails it at
+    once."""
     ps = _prism_session()
     device = "device Virtio-GPU Venus (Intel(R) Graphics (RPL-S))"
     running = ["rzsh> vulkan-samples sweep", device, "sample hello_triangle pass"]
     assert ps.sweep_verdict(running) is None
-    done = running + ["sample hpp_mesh_shading fail device rejected the sample: venus ring is fatal",
-                      "34 samples failed"]
-    assert ps.sweep_verdict(done) == (True, f"{device}: 34 samples failed")
-    assert ps.sweep_verdict(running + ["114 samples passed"]) == (True, f"{device}: 114 samples passed")
+    skipped = running + ["sample hpp_mesh_shading skip mesh shaders are not on this device"]
+    assert ps.sweep_verdict(skipped) is None
+    passed = "80 samples passed, 34 skipped"
+    assert ps.sweep_verdict(skipped + [passed]) == (True, f"{device}: {passed}")
+    fatal = "sample hpp_ray_tracing fail device rejected the sample: venus ring is fatal"
+    failed = "1 samples failed, 79 passed, 34 skipped"
+    ok, why = ps.sweep_verdict(skipped + [fatal, failed])
+    assert not ok and failed in why and fatal in why, why
+    ok, why = ps.sweep_verdict(running + [failed])
+    assert not ok and why == failed, "the failing line scrolled past unseen"
+    ok, why = ps.sweep_verdict(skipped + [fatal, passed])
+    assert not ok and fatal in why, "a failure on screen outweighs the tally"
     for refused in ("sample sweep fail this process has no GPU capability",
                     "sample sweep fail no virtio-gpu: boot with a Venus GPU (make prism GPU=venus)",
                     "sample sweep fail device rejected the sample: virtio submit: Operation not permitted (errno 1)"):
-        assert ps.sweep_verdict(running[:1] + [refused, "1 samples failed"]) == (False, refused)
-    ok, why = ps.sweep_verdict(["rzsh> vulkan-samples sweep", "114 samples passed"])
+        assert ps.sweep_verdict(running[:1] + [refused, "1 samples failed, 0 passed, 0 skipped"]) == (False, refused)
+    ok, why = ps.sweep_verdict(["rzsh> vulkan-samples sweep", passed])
     assert not ok and "no `device Virtio-GPU Venus` line" in why, why
-    ok, why = ps.sweep_verdict(running[:2] + ["sample hello_triangle fail readback", "1 samples failed"])
+    ok, why = ps.sweep_verdict(running[:2] + ["sample hello_triangle skip ray tracing is not on this device", passed])
     assert not ok and "hello_triangle pass" in why, why
+    assert ps.sweep_verdict(running + ["114 samples passed"]) is None, "the old tally is not this sweep's"
 
 
 @pytest.mark.unit

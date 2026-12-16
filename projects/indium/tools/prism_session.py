@@ -608,13 +608,16 @@ STEVEN_WEATHER = f"{STEVEN_PLACE}: sunny +21C"
 # How long the app, run again, may take to print.
 STEVEN_RUN_TIMEOUT_S = 60.0
 # The --vulkan-sweep scenario: the samples catalog from the terminal. The
-# sweep prints `device NAME` once the device is open, `sample ID pass` or
+# sweep prints `device NAME` once the device is open, `sample ID pass`,
+# `sample ID skip REASON` (the device lacks what the sample needs) or
 # `sample ID fail REASON` for each sample (a refused open is `sample sweep
-# fail ...`), then `N samples passed` or `N samples failed`.
+# fail ...`), then `P samples passed, S skipped` or `F samples failed, P
+# passed, S skipped`.
 VULKAN_SWEEP = "vulkan-samples sweep"
 VULKAN_DEVICE = "device Virtio-GPU Venus"
 VULKAN_FIRST_SAMPLE = "sample hello_triangle pass"
-VULKAN_TALLY_RE = re.compile(r"^\d+ samples (passed|failed)$")
+VULKAN_TALLY_RE = re.compile(r"^\d+ samples (passed|failed)(, \d+ passed)?, \d+ skipped$")
+VULKAN_FAILED_RE = re.compile(r"^sample \S+ fail ")
 VULKAN_REFUSED = ("sample sweep fail", "no GPU capability", "Operation not permitted")
 # How long the whole catalog may take on KVM.
 VULKAN_SWEEP_TIMEOUT_S = 600.0
@@ -1864,14 +1867,22 @@ def sweep_verdict(seen: list[str]) -> tuple[bool, str] | None:
     """How `vulkan-samples sweep` went, judged on every line the screen
     showed while it ran: (False, the line) when the GPU was refused;
     (True, the tally) once it has opened the Venus device, passed
-    hello_triangle and printed its tally; (False, why) for a tally without
-    those; None while it runs."""
+    hello_triangle and printed a tally with no failed sample, and no
+    sample was seen failing; (False, why) for any other tally; None while
+    it runs. A skipped sample, one the host's device cannot run, is not a
+    failure."""
     for line in seen:
         if any(word in line for word in VULKAN_REFUSED):
             return (False, line)
-    tally = next((line for line in seen if VULKAN_TALLY_RE.match(line)), None)
-    if tally is None:
+    match = next((m for m in map(VULKAN_TALLY_RE.match, seen) if m), None)
+    if match is None:
         return None
+    tally = match.group(0)
+    failed = next((line for line in seen if VULKAN_FAILED_RE.match(line)), None)
+    if match.group(1) == "failed":
+        return (False, f"{tally}: {failed}" if failed else tally)
+    if failed is not None:
+        return (False, f"{tally}, but {failed}")
     device = next((line for line in seen if line.startswith(VULKAN_DEVICE)), None)
     if device is None:
         return (False, f"{tally}, and no `{VULKAN_DEVICE}` line")

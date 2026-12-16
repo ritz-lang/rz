@@ -37,7 +37,10 @@ import spirv {
     Binding, DescKind, Reflection, binding_fault, combined_kind, entry_model, extended_index_word, extended_map_word, extended_texture_count, extended_vertex_word, nerf_index_word, nerf_query_word, nerf_vertex_word, patch_vertices, pointer_word, reflect_stage,
     spirv_words, uniform_bits,
     MODEL_CLOSEST, MODEL_MESH, MODEL_MISS, MODEL_RAYGEN, MODEL_TASK,
-    cull_word, emits_lines,
+    cull_word, emits_lines, reorder_shader, tensor_shader,
+}
+import venus_caps {
+    DeviceCaps, EXT_RECORD_BYTES, EXT_REPLY_HEAD, caps_from_reply, extension_count_from_reply,
 }
 import venus_draw {
     FRAME_BYTES, FRAME_SIDE, MemNeed, PoolKind, SetBinding,
@@ -125,6 +128,7 @@ const CMD_ENUMERATE: u32 = 2
 const CMD_PROPERTIES: u32 = 6
 const CMD_QUEUE_FAMILIES: u32 = 7
 const CMD_CREATE_DEVICE: u32 = 11
+const CMD_ENUMERATE_DEVICE_EXTENSIONS: u32 = 14
 const CMD_SET_REPLY: u32 = 178
 const CMD_CREATE_RING: u32 = 188
 const CMD_NOTIFY: u32 = 190
@@ -174,6 +178,9 @@ const VK_INCOMPLETE: u32 = 5
 const NAME_COUNT: u64 = 256
 const MIN_NAME: i64 = 8
 
+# How many extension records the reply region holds.
+const EXTENSIONS_FIT: i64 = (EXTRA_BYTES - EXT_REPLY_HEAD) / EXT_RECORD_BYTES
+
 # One millisecond, this many times, is the ring wait.
 const WAIT_STEPS: i64 = 8000
 
@@ -194,6 +201,7 @@ pub struct VenusGpu
     ring_va: u64
     seq: u32
     queue_family: u32
+    caps: DeviceCaps
     drawn: bool
     # Set only when a compute shader was submitted. A shader this encoder
     # cannot represent does not set it, and does not clear an earlier submit.
@@ -246,22 +254,13 @@ impl VenusGpu
             Err(err) => return Err(fail_errno("gpu map", err))
         if (RESOURCE_BYTES as u64) > mapped.size
             return Err(rejected("virtio gpu blob is shorter than the ring"))
-        let base: u64 = mapped.va
-        span_from_ptr<u8>(base as *u8, RESOURCE_BYTES).zero()
-        create_ring(header)?
-        var seq: u32 = 1
-        seq = submit_instance(base, seq)?
-        seq = submit_enumerate(base, seq)?
-        let named: Named = submit_properties(base, seq)?
-        seq = named.seq
-        let family: u32 = submit_queues(base, @&seq)?
-        submit_device(base, @&seq, family)?
-        submit_queue(base, @&seq, family)?
+        let started: Started = start_ring(header, mapped.va)?
         Ok(VenusGpu {
-            name: named.name,
-            ring_va: base,
-            seq: seq,
-            queue_family: family,
+            name: started.name,
+            ring_va: mapped.va,
+            seq: started.seq,
+            queue_family: started.family,
+            caps: started.caps,
             drawn: false,
             ran_compute: false,
             sample_id: string_new(),
@@ -284,6 +283,50 @@ impl VenusGpu
             square_checked: false,
             square_held: false,
         })
+
+    # A fatal ring runs nothing more, so the sample after the one that made
+    # it fatal gets a new context on the same blob: the host drops the old
+    # context's ring and every object in it.
+    fn reopen(self: @&VenusGpu) -> Result<(), RunError>
+        let header: CtrlHeader = ctx_header()
+        exec(header, Gpu3dRequest.CtxDestroy)?
+        create_context(header)?
+        attach(header)?
+        let started: Started = start_ring(header, self.ring_va)?
+        self.seq = started.seq
+        self.queue_family = started.family
+        self.caps = started.caps
+        self.drawn = false
+        self.addr_held = false
+        self.refs_addr = 0
+        self.square = 0
+        self.square_checked = false
+        self.square_held = false
+        Ok(())
+
+# What a new ring found: its next sequence number, the device's name, its
+# graphics family and the optional devices it can make.
+struct Started
+    seq: u32
+    name: String
+    family: u32
+    caps: DeviceCaps
+
+# Publish a ring in the zeroed blob at `base`, then create the instance and
+# the ordinary device on it.
+fn start_ring(header: CtrlHeader, base: u64) -> Result<Started, RunError>
+    span_from_ptr<u8>(base as *u8, RESOURCE_BYTES).zero()
+    create_ring(header)?
+    var seq: u32 = 1
+    seq = submit_instance(base, seq)?
+    seq = submit_enumerate(base, seq)?
+    let named: Named = submit_properties(base, seq)?
+    seq = named.seq
+    let family: u32 = submit_queues(base, @&seq)?
+    let caps: DeviceCaps = submit_extensions(base, @&seq)?
+    submit_device(base, @&seq, family)?
+    submit_queue(base, @&seq, family)?
+    Ok(Started { seq: seq, name: named.name, family: family, caps: caps })
 
 # The device name in a vkGetPhysicalDeviceProperties reply. The reply
 # starts with the command type, five scalar words, and an 8-byte count
@@ -588,6 +631,23 @@ fn stage_queue_query(buf: [u8], count: u32, with_array: bool) -> Staged
 pub fn stage_queue_count_command(buf: [u8]) -> i64
     let staged: Staged = stage_queue_query(buf, 0, false)
     finish_staged(buf, staged)
+
+# vkEnumerateDeviceExtensionProperties for `count` records; 0 asks for the
+# count. The byte count, or 0 when `buf` is short.
+pub fn stage_extensions_command(buf: [u8], count: u32) -> i64
+    var cs: Cs = Cs.new(buf)
+    write_set_reply(@&cs)
+    let flag_at: i64 = cs.written() + 4
+    cs.write_u32(CMD_ENUMERATE_DEVICE_EXTENSIONS)
+    cs.write_u32(0)
+    cs.write_u64(PHYS_ID)
+    cs.write_u64(0)
+    write_present(@&cs, true)
+    cs.write_u32(count)
+    cs.write_u64(count as u64)
+    if cs.failed()
+        return 0
+    finish_staged(buf, Staged { len: cs.written(), flag_at: flag_at })
 
 # One enabled extension name, including its NUL, padded to four bytes.
 fn write_ext_name(cs: @&Cs, text: StrView)
@@ -1032,6 +1092,12 @@ fn notify(seq: u32) -> Result<(), RunError>
     let payload: [u8] = all[0..cs.written()]
     exec(ctx_header(), Gpu3dRequest.Submit3d { bytes: payload })
 
+# The host has stopped reading the ring. `base` is the mapped ring blob,
+# whose status word the host writes.
+fn ring_fatal(base: u64) -> bool
+    let status: u32 = atomic_load((base + STATUS_AT) as *u32)
+    (status & STATUS_FATAL) != 0
+
 fn wait_ring(base: u64) -> Result<(), RunError>
     var left: i64 = WAIT_STEPS
     while left > 0
@@ -1039,8 +1105,7 @@ fn wait_ring(base: u64) -> Result<(), RunError>
         let tail: u32 = atomic_load((base + TAIL_AT) as *u32)
         if head == tail
             return Ok(())
-        let status: u32 = atomic_load((base + STATUS_AT) as *u32)
-        if (status & STATUS_FATAL) != 0
+        if ring_fatal(base)
             return Err(rejected("venus ring is fatal"))
         sleep_ms(1)
         left -= 1
@@ -1169,6 +1234,29 @@ fn submit_queues(base: u64, seq: @&u32) -> Result<u32, RunError>
     match graphics_family_from_reply(extra(base))
         Some(family) => Ok(family)
         None => Err(rejected("venus has no graphics queue"))
+
+# The optional devices the host's extension list allows. A list longer
+# than the reply region is read as far as it fits.
+fn submit_extensions(base: u64, seq: @&u32) -> Result<DeviceCaps, RunError>
+    var buf: [256]u8 = [0; 256]
+    let counted: i64 = stage_extensions_command(@buf, 0)
+    let all: [u8] = @buf
+    if counted < 8
+        return Err(encode_failed("venus extension count"))
+    *seq = transact(base, *seq, all[0..counted])?
+    let host_count: u32 = match extension_count_from_reply(extra(base))
+        Some(found) => found
+        None => return Err(fail_reply("venus extension count", extra(base)))
+    var count: u32 = host_count
+    if (count as i64) > EXTENSIONS_FIT
+        count = EXTENSIONS_FIT as u32
+    let listed: i64 = stage_extensions_command(@buf, count)
+    if listed < 8
+        return Err(encode_failed("venus extensions"))
+    *seq = transact(base, *seq, all[0..listed])?
+    match caps_from_reply(extra(base))
+        Some(caps) => Ok(caps)
+        None => Err(fail_reply("venus extensions", extra(base)))
 
 fn submit_device(base: u64, seq: @&u32, family: u32) -> Result<(), RunError>
     var buf: [512]u8 = [0; 512]
@@ -1810,11 +1898,16 @@ pub fn mesh_draw_sample(id: StrView) -> bool
 pub fn sample_binds_extended_scene(sample: StrView) -> bool
     sample.eq("ray_tracing_extended") or sample.eq("ray_tracing_invocation_reorder")
 
-# None. The module is stored and submitted. A device that cannot create it
-# answers on the shader-module command.
-pub fn module_refusal(code: [u8]) -> Option<StrView>
+# Why `code` cannot run on a device with `caps`: a tensor or invocation
+# reorder module whose extension the device does not list. None otherwise:
+# the module is stored and submitted.
+pub fn module_refusal(code: [u8], caps: @DeviceCaps) -> Option<StrView>
     if code.len < 4
         return None
+    if tensor_shader(code) and not caps.tensors
+        return Some("tensor shaders are not on this device")
+    if reorder_shader(code) and not caps.reorder
+        return Some("invocation reorder is not on this device")
     None
 
 fn fill_word(item: Binding, at: i64) -> u32
@@ -1996,6 +2089,8 @@ impl VenusGpu
 
     # Replace the open device with one that has task and mesh shaders.
     fn renew_mesh(self: @&VenusGpu) -> Result<(), RunError>
+        if not self.caps.mesh
+            return Err(RunError.Unsupported("mesh shaders are not on this device"))
         var cmd: [1024]u8 = [0; 1024]
         let dead: i64 = stage_destroy_device(@cmd)
         self.submit_staged(@cmd, dead, "venus destroy device", false)?
@@ -3015,6 +3110,8 @@ impl VenusGpu
     # Replace the open device with one that accepts ray-tracing commands.
     # The ordinary device command is not used here.
     fn renew_ray(self: @&VenusGpu) -> Result<(), RunError>
+        if not self.caps.ray
+            return Err(RunError.Unsupported("ray tracing is not on this device"))
         var cmd: [2048]u8 = [0; 2048]
         let dead: i64 = stage_destroy_device(@cmd)
         self.submit_staged(@cmd, dead, "venus destroy device", false)?
@@ -3032,6 +3129,8 @@ impl VenusGpu
     # The ray device plus a runtime descriptor array. mobile_nerf_rayquery's
     # set 4 is that array. ray_queries keeps the ray device.
     fn renew_query(self: @&VenusGpu) -> Result<(), RunError>
+        if not self.caps.ray
+            return Err(RunError.Unsupported("ray tracing is not on this device"))
         var cmd: [2048]u8 = [0; 2048]
         let dead: i64 = stage_destroy_device(@cmd)
         self.submit_staged(@cmd, dead, "venus destroy device", false)?
@@ -3574,6 +3673,8 @@ impl Device for VenusGpu
             return Err(RunError.UnknownSample(id))
         if self.ring_va == 0 or self.seq == 0
             return Err(rejected("venus device is not open"))
+        if ring_fatal(self.ring_va)
+            self.reopen()?
         self.sample_id.clear()
         if not self.sample_id.push_str(id)
             return Err(rejected("venus sample name does not fit"))
@@ -3598,8 +3699,8 @@ impl Device for VenusGpu
     fn shader_module(self: @&VenusGpu, stage: Stage, code: [u8]) -> Result<i64, RunError>
         if self.ring_va == 0 or code.len < 4 or (code.len & 3) != 0
             return Err(rejected("venus shader is not a module"))
-        match module_refusal(code)
-            Some(why) => return Err(rejected(why))
+        match module_refusal(code, @self.caps)
+            Some(why) => return Err(RunError.Unsupported(why))
             None => pass
         match stage
             Vertex =>

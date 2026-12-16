@@ -24,6 +24,7 @@ import readback { hello_triangle_frame, pixel_hash, shader_pixels, shows_shader 
 import kind { Sample, SampleKind }
 import nbody { is_nbody, particle_integrated }
 import run { run_sample }
+import tally { Outcome, Tally, outcome_of }
 import triangle { is_hello_triangle }
 import venus_gpu { VenusGpu }
 import vk_gpu { VkGpu }
@@ -38,12 +39,26 @@ fn list_ids() -> i32
         index += 1
     0
 
-fn report(id: StrView, err: RunError) -> i32
+# `sample ID skip WHY` for a sample the device cannot run, else
+# `sample ID fail WHY`.
+fn report(id: StrView, err: RunError) -> Outcome
+    let outcome: Outcome = outcome_of(@err)
     let msg: String = err.describe()
-    eprint("sample {id} fail ")
-    eprints(msg.as_view())
-    eprint("\n")
-    1
+    match outcome
+        Skipped => print("sample {id} skip {msg.as_view()}\n")
+        Passed => unreachable("an error is not a pass")
+        Failed =>
+            eprint("sample {id} fail ")
+            eprints(msg.as_view())
+            eprint("\n")
+    outcome
+
+# One sample's exit status: 0 only when it ran and passed.
+fn exit_code(outcome: Outcome) -> i32
+    match outcome
+        Passed => 0
+        Skipped => 1
+        Failed => 1
 
 fn judge(sample: Sample, frame: @Frame) -> bool
     let pixels: Span<u8> = span_from_vec<u8>(@frame.pixels)
@@ -82,7 +97,7 @@ fn write_evidence(sample: Sample, frame: @Frame)
 fn accept(sample: Sample, frame: Frame) -> bool
     judge(sample, @frame)
 
-fn run_one<D: Device>(gpu: @&D, id: StrView) -> i32
+fn run_one<D: Device>(gpu: @&D, id: StrView) -> Outcome
     let sample: Sample = match find_sample(id)
         Some(found) => found
         None => return report(id, RunError.UnknownSample(id))
@@ -91,25 +106,25 @@ fn run_one<D: Device>(gpu: @&D, id: StrView) -> i32
             write_evidence(sample, @frame)
             if accept(sample, frame)
                 print("sample {id} pass\n")
-                0
+                Outcome.Passed
             else
                 eprint("sample {id} fail readback\n")
-                1
+                Outcome.Failed
         Err(err) => report(id, err)
 
 fn sweep<D: Device>(gpu: @&D) -> i32
+    var counted: Tally = Tally.new()
     var index: i64 = 0
     let total: i64 = sample_count()
-    var failed: i64 = 0
     while index < total
-        let id: StrView = sample_at(index).id
-        failed += run_one(gpu, id) as i64
+        counted.count(run_one(gpu, sample_at(index).id))
         index += 1
-    if failed != 0
-        eprint("{failed} samples failed\n")
-        return 1
-    print("{total} samples passed\n")
-    0
+    let line: String = counted.line()
+    if counted.ok()
+        print("{line.as_view()}\n")
+        return 0
+    eprint("{line.as_view()}\n")
+    1
 
 # Linux draws through the Vulkan loader.
 [[target_os = "linux"]]
@@ -118,15 +133,15 @@ fn open_run(args: Span<StrView>, sweep_all: bool) -> i32
         Ok(opened) => opened
         Err(err) =>
             if sweep_all
-                return report("sweep", err)
-            return report(args[2], err)
+                return exit_code(report("sweep", err))
+            return exit_code(report(args[2], err))
     let name: StrView = gpu.device_name()
     print("device {name}\n")
     # The Indium console carries a 6x6 frame. Judge the same picture here.
     gpu.use_link_frame()
     if sweep_all
         return sweep(@&gpu)
-    run_one(@&gpu, args[2])
+    exit_code(run_one(@&gpu, args[2]))
 
 # Harland draws through virtio-gpu. There is no host-link fallback:
 # a missing device is a failed open.
@@ -136,13 +151,13 @@ fn open_run(args: Span<StrView>, sweep_all: bool) -> i32
         Ok(opened) => opened
         Err(err) =>
             if sweep_all
-                return report("sweep", err)
-            return report(args[2], err)
+                return exit_code(report("sweep", err))
+            return exit_code(report(args[2], err))
     let name: StrView = gpu.device_name()
     print("device {name}\n")
     if sweep_all
         return sweep(@&gpu)
-    run_one(@&gpu, args[2])
+    exit_code(run_one(@&gpu, args[2]))
 
 # One write, so a kernel line cannot split the reply from its newline.
 fn write_reply(text: StrView)
@@ -175,7 +190,7 @@ fn read_stdin_line() -> Result<String, RunError>
 fn serve_main() -> i32
     var gpu: VkGpu = match VkGpu.open()
         Ok(opened) => opened
-        Err(err) => return report("serve", err)
+        Err(err) => return exit_code(report("serve", err))
     gpu.use_link_frame()
     let name: StrView = gpu.device_name()
     eprint("serve {name}\n")
