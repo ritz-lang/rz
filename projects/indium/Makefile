@@ -396,9 +396,11 @@ $(UEFI_DISK): kernel $(BUILD_DIR)/initramfs.tar
 EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 EC2_INITRAMFS = $(BUILD_DIR)/ec2-initramfs.tar
 #
-# The EC2 disk's command line is `make shell`'s, CMDLINE_shell: init boots
-# the instance to an rzsh prompt on the serial console instead of running
-# its test suite and powering off.
+# The EC2 disk's command line is `make shell`'s, CMDLINE_shell, with the
+# boot word sshd=on: init boots the instance to an rzsh prompt on the serial
+# console instead of running its test suite and powering off, and starts
+# /bin/sshd beside it (projects/ssh/etc/sshd.toml).
+CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on
 #
 # tools/mkec2disk.py builds the disk without root: no sudo, losetup, sgdisk
 # or mkfs.vfat, none of which a task room has.
@@ -425,7 +427,7 @@ $(EC2_DISK): kernel $(EC2_INITRAMFS) $(EC2_RESPONDER_STAMP)
 	@$(PHASE) "=== Creating EC2 Boot Disk (GPT + ESP) ==="
 	@mkdir -p $(BUILD_DIR)
 	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(EC2_INITRAMFS) $(EC2_DISK_ARGS) \
-		--cmdline '$(CMDLINE_shell)'
+		--cmdline '$(CMDLINE_ec2)'
 
 # One guarded boot on a real Nitro t3.micro: build, snapshot, apply, poll the
 # serial console for rzsh, save the log to boot-logs/, destroy everything.

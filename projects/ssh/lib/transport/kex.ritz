@@ -6,7 +6,8 @@
 # RFC 8731 §3.1 defines it -- a SHA-256 over the two identification lines,
 # the two KEXINIT payloads, K_S, Q_C, Q_S and the shared secret as an mpint.
 # `complete` derives the shared secret, computes H and verifies the host key
-# signature over it.
+# signature over it; `respond` is the server's half, which computes the same H
+# for the server to sign.
 
 import cryptosec.crypto_error { CryptoError }
 import ritzlib.sha256 { Sha256 }
@@ -77,6 +78,39 @@ impl EcdhReply
             server_public: server_public,
             signature: signature
         })
+
+# The client's KEX_ECDH_INIT: its ephemeral point Q_C, viewing the payload.
+pub struct EcdhInit
+    client_public: [u8]
+
+impl EcdhInit
+    pub fn client_public(self: @EcdhInit) -> [u8]
+        self.client_public
+
+    # Parse a packet payload whose first byte is KEX_ECDH_INIT. Q_C must be
+    # exactly a curve25519 point and nothing may follow it.
+    pub fn parse(payload: [u8]) -> Result<EcdhInit, KexError>
+        var reader: Reader = Reader.new(payload)
+        let kind: u8 = kex_read_byte(@&reader)?
+        if kind != KEX_ECDH_INIT
+            return Err(KexError.WrongType)
+        let client_public: [u8] = kex_read_string(@&reader)?
+        if client_public.len != POINT_BYTES
+            return Err(KexError.BadPoint)
+        if not reader.at_end()
+            return Err(KexError.Truncated)
+        Ok(EcdhInit { client_public: client_public })
+
+# KEX_ECDH_REPLY: the host key blob K_S, our point Q_S and the signature blob
+# over H.
+pub fn encode_ecdh_reply(host_key: [u8], server_public: [32]u8,
+                         signature: [u8]) -> Result<Vec<u8>, KexError>
+    var writer: Writer = Writer.new()
+    kex_write(writer.write_byte(KEX_ECDH_REPLY))?
+    kex_write(writer.write_string(host_key))?
+    kex_write(writer.write_string(span_of_bytes<[32]u8>(@&server_public)))?
+    kex_write(writer.write_string(signature))?
+    Ok(writer.into_vec())
 
 # KEX_ECDH_INIT carrying our 32-byte public point.
 pub fn encode_ecdh_init(client_public: [32]u8) -> Result<Vec<u8>, KexError>
@@ -192,6 +226,32 @@ pub fn complete(secret: @X25519Secret, client_public: [32]u8,
         Err(error) => return Err(KexError.HostKey(error))
     Ok(Finished { hash: hash, shared_raw: raw })
 
+# The server's half of the exchange: derive the shared secret from our
+# ephemeral `secret` and the client's point, and compute H over `host_key`
+# and both points. The caller signs H with the host key.
+pub fn respond(secret: @X25519Secret, init: @EcdhInit, host_key: [u8],
+               context: @KexContext) -> Result<Finished, KexError>
+    var point: [32]u8 = [0; 32]
+    for i in 0..POINT_BYTES
+        point[i] = init.client_public[i]
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(point)
+    let shared: SharedSecret = match secret.diffie_hellman(@peer)
+        Ok(value) => value
+        Err(error) => return Err(KexError.Crypto(error))
+    let raw: [32]u8 = shared.to_bytes()
+    var server_public: [32]u8 = client_point(secret)
+    let hash: Vec<u8> = exchange_hash(
+        context.client_version,
+        context.server_version,
+        context.client_kexinit,
+        context.server_kexinit,
+        host_key,
+        init.client_public,
+        span_of_bytes<[32]u8>(@&server_public),
+        @raw
+    )?
+    Ok(Finished { hash: hash, shared_raw: raw })
+
 # The canonical positive mpint bytes of a shared secret: redundant leading
 # zeros are stripped and a high bit gets the sign byte that keeps the value
 # positive, as OpenSSH's bignum encoding does.
@@ -208,7 +268,7 @@ pub fn shared_secret_mpint(raw: [u8]) -> Vec<u8>
         out.push(raw[i])
     out
 
-# Our public point for `secret`.
+# The public point for `secret`: Q_C for the client, Q_S for the server.
 pub fn client_point(secret: @X25519Secret) -> [32]u8
     secret.public().to_bytes()
 

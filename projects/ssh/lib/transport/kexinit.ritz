@@ -1,10 +1,12 @@
 # projects/ssh/lib/transport/kexinit.ritz - algorithm negotiation (RFC 4253 §7)
 #
 # KEXINIT carries ten comma-separated name-lists in preference order, a
-# 16-byte cookie, a guess flag and a reserved word. The client's list names
-# only what this tree implements; `negotiate` picks, per category, the first
-# client name the server also offers. Strict KEX is required: a server that
-# does not offer kex-strict-s-v00@openssh.com is refused.
+# 16-byte cookie, a guess flag and a reserved word. Each side's lists name
+# only what this tree implements; per category the first client name the
+# server also offers wins, whichever side is negotiating. Strict KEX is
+# required both ways: `negotiate` (the client) refuses a server without
+# kex-strict-s-v00@openssh.com, `negotiate_server` a client without
+# kex-strict-c-v00@openssh.com.
 
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
@@ -20,6 +22,10 @@ pub const CLIENT_HOST_KEY_ALGORITHMS: StrView = "ssh-ed25519,rsa-sha2-512,rsa-sh
 pub const CLIENT_CIPHERS: StrView = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com"
 pub const CLIENT_MACS: StrView = "hmac-sha2-256,hmac-sha2-512"
 pub const CLIENT_COMPRESSION: StrView = "none"
+
+# The server's offerings: the same ciphers, one host-key type.
+pub const SERVER_KEX_ALGORITHMS: StrView = "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com"
+pub const SERVER_HOST_KEY_ALGORITHMS: StrView = "ssh-ed25519"
 
 pub const STRICT_KEX_CLIENT: StrView = "kex-strict-c-v00@openssh.com"
 pub const STRICT_KEX_SERVER: StrView = "kex-strict-s-v00@openssh.com"
@@ -121,27 +127,38 @@ impl KexInit
             reserved: kexinit_read_u32(@&reader)?
         })
 
-    # Our KEXINIT as a packet payload, message type and cookie included.
+    # The client's KEXINIT as a packet payload, message type and cookie
+    # included.
     pub fn encode_client(cookie: [16]u8) -> Result<Vec<u8>, KexInitError>
-        var writer: Writer = Writer.new()
-        kexinit_write(writer.write_byte(KEXINIT_TYPE))?
-        kexinit_write(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))?
-        kexinit_write(writer.write_name_list(CLIENT_KEX_ALGORITHMS))?
-        kexinit_write(writer.write_name_list(CLIENT_HOST_KEY_ALGORITHMS))?
-        kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
-        kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
-        kexinit_write(writer.write_name_list(CLIENT_MACS))?
-        kexinit_write(writer.write_name_list(CLIENT_MACS))?
-        kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
-        kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
-        kexinit_write(writer.write_name_list(""))?
-        kexinit_write(writer.write_name_list(""))?
-        kexinit_write(writer.write_bool(false))?
-        kexinit_write(writer.write_u32(0))?
-        Ok(writer.into_vec())
+        encode_kexinit(cookie, CLIENT_KEX_ALGORITHMS, CLIENT_HOST_KEY_ALGORITHMS)
 
-# What the two KEXINITs agreed on. Every name views the list it was chosen
-# from; the client's lists are constants and the server's view its payload.
+    # The server's KEXINIT as a packet payload.
+    pub fn encode_server(cookie: [16]u8) -> Result<Vec<u8>, KexInitError>
+        encode_kexinit(cookie, SERVER_KEX_ALGORITHMS, SERVER_HOST_KEY_ALGORITHMS)
+
+# A KEXINIT offering `kex` and `host_key`, and the shared cipher, MAC and
+# compression lists.
+fn encode_kexinit(cookie: [16]u8, kex: StrView,
+                  host_key: StrView) -> Result<Vec<u8>, KexInitError>
+    var writer: Writer = Writer.new()
+    kexinit_write(writer.write_byte(KEXINIT_TYPE))?
+    kexinit_write(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))?
+    kexinit_write(writer.write_name_list(kex))?
+    kexinit_write(writer.write_name_list(host_key))?
+    kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
+    kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
+    kexinit_write(writer.write_name_list(CLIENT_MACS))?
+    kexinit_write(writer.write_name_list(CLIENT_MACS))?
+    kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
+    kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
+    kexinit_write(writer.write_name_list(""))?
+    kexinit_write(writer.write_name_list(""))?
+    kexinit_write(writer.write_bool(false))?
+    kexinit_write(writer.write_u32(0))?
+    Ok(writer.into_vec())
+
+# What the two KEXINITs agreed on. Every name views the client's KEXINIT it
+# was chosen from, which must outlive this value.
 pub struct Negotiated
     kex: StrView
     host_key: StrView
@@ -179,11 +196,23 @@ impl Negotiated
     pub fn ignore_next_packet(self: @Negotiated) -> bool
         self.ignore_next_packet
 
-# Negotiate against the peer's KEXINIT. Strict KEX is mandatory; each other
-# category must have at least one name in common.
+# Negotiate, as the client, against the server's KEXINIT. Strict KEX is
+# mandatory; each other category must have at least one name in common.
 pub fn negotiate(client: @KexInit, server: @KexInit) -> Result<Negotiated, KexInitError>
     if not contains_name(server.kex_algorithms, STRICT_KEX_SERVER)
         return Err(KexInitError.StrictKexUnavailable)
+    choose(client, server, server)
+
+# Negotiate, as the server, against the client's KEXINIT: the client must
+# offer strict KEX, and its preferences still win.
+pub fn negotiate_server(client: @KexInit, server: @KexInit) -> Result<Negotiated, KexInitError>
+    if not contains_name(client.kex_algorithms, STRICT_KEX_CLIENT)
+        return Err(KexInitError.StrictKexUnavailable)
+    choose(client, server, client)
+
+# The agreed names. `peer` is the side whose guessed first packet the
+# negotiating side may have to ignore.
+fn choose(client: @KexInit, server: @KexInit, peer: @KexInit) -> Result<Negotiated, KexInitError>
     let kex: StrView = first_common_kex(client.kex_algorithms, server.kex_algorithms)?
     let host_key: StrView = first_common(client.host_key_algorithms,
                                          server.host_key_algorithms,
@@ -200,9 +229,9 @@ pub fn negotiate(client: @KexInit, server: @KexInit) -> Result<Negotiated, KexIn
                                             server.compression_c2s,
                                             KexInitError.NoCommonCompression)?
     var ignore_next: bool = false
-    if server.first_kex_packet_follows
-        let guessed_kex: StrView = first_name(server.kex_algorithms)
-        let guessed_host_key: StrView = first_name(server.host_key_algorithms)
+    if peer.first_kex_packet_follows
+        let guessed_kex: StrView = first_name(peer.kex_algorithms)
+        let guessed_host_key: StrView = first_name(peer.host_key_algorithms)
         if not guessed_kex.eq(kex) or not guessed_host_key.eq(host_key)
             ignore_next = true
     Ok(Negotiated {

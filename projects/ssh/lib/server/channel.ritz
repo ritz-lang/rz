@@ -1,0 +1,381 @@
+# projects/ssh/lib/server/channel.ritz - the session channel, server side
+#
+# RFC 4254 after authentication: the client opens one `session` channel,
+# may ask for a pty (`pty-req`), then starts either a `shell` or an `exec`
+# command. The channel reports those as SessionEvents for the driver, which
+# runs the program and hands its output back through `write`; output waits
+# for the client's window and maximum packet. `finish` sends the exit status,
+# EOF and CLOSE once the output has drained. Any other channel type, a
+# second session, a forwarding request and an unknown channel request are
+# refused, never ignored into success.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.connection.messages {
+    ConnectionMessage, MessageParseError, OpenFailureReason, encode_channel_failure,
+    encode_channel_request, encode_channel_success, encode_close, encode_data,
+    encode_eof, encode_open_confirmation, encode_open_failure, encode_request_failure,
+    encode_window_adjust
+}
+import ssh.wire { Reader, WireError, Writer }
+
+# The window granted to the client and the largest packet taken from it:
+# OpenSSH's defaults.
+pub const SESSION_WINDOW: i64 = 2_097_152
+pub const SESSION_MAX_PACKET: i64 = 32_768
+# Caps on what a request may carry.
+pub const MAX_TERM_BYTES: i64 = 64
+pub const MAX_COMMAND_BYTES: i64 = 16_384
+pub const MAX_DIMENSION: u32 = 4096
+# RFC 4254 §5.2: a window may not grow past 2^32 - 1.
+const MAX_WINDOW: i64 = 4_294_967_295
+const LOCAL_CHANNEL: u32 = 0
+const SESSION_KIND: StrView = "session"
+
+# The terminal the client asked for.
+pub struct ClientPty
+    term: String
+    cols: u32
+    rows: u32
+
+impl ClientPty
+    pub fn term(self: @ClientPty) -> StrView
+        self.term.as_view()
+
+    pub fn cols(self: @ClientPty) -> u32
+        self.cols
+
+    pub fn rows(self: @ClientPty) -> u32
+        self.rows
+
+# What the driver acts on.
+pub enum SessionEvent
+    Shell(Option<ClientPty>)    # run the user's shell
+    Exec                         # run one command through the shell
+        command: String
+        pty: Option<ClientPty>
+    Input(Vec<u8>)               # bytes for the program's stdin
+    InputClosed                  # the client will send no more
+    Resize                       # the client's terminal changed size
+        cols: u32
+        rows: u32
+    Closed                       # the channel is gone: stop the program
+
+# Why the connection layer cannot go on.
+pub enum ChannelError
+    Message(MessageParseError)   # a payload is not a connection message
+    Wire(WireError)              # an outgoing message could not be built
+    UnknownChannel(u32)          # a message names a channel that is not open
+    PacketTooLarge               # one data packet past SESSION_MAX_PACKET
+    Unexpected(u8)               # a reply to a request we never made
+
+impl ChannelError
+    pub fn describe(self: ChannelError) -> StrView
+        match self
+            Message(error) => error.describe()
+            Wire(error) => error.describe()
+            UnknownChannel(_) => "message for a channel that is not open"
+            PacketTooLarge => "peer sent a packet past the maximum"
+            Unexpected(_) => "unexpected connection message"
+
+# Where the one session channel stands.
+enum ChannelState
+    Unopened
+    Open
+    Gone                         # closed both ways; no second session
+
+pub struct SessionChannel
+    state: ChannelState
+    peer: u32                    # the client's number for the channel
+    peer_window: i64
+    peer_max_packet: i64
+    received: i64                # bytes since the last WINDOW_ADJUST
+    pty: Option<ClientPty>
+    started: bool                # a shell or exec is running
+    pending: Vec<u8>             # output waiting for the client's window
+    exit_status: Option<u32>     # finish() was called
+    eof_sent: bool
+    close_sent: bool
+    close_received: bool
+    messages: Vec<Vec<u8>>       # payloads for the transport
+    events: Vec<SessionEvent>
+
+impl SessionChannel
+    pub fn new() -> SessionChannel
+        SessionChannel {
+            state: ChannelState.Unopened,
+            peer: 0,
+            peer_window: 0,
+            peer_max_packet: 0,
+            received: 0,
+            pty: None,
+            started: false,
+            pending: vec_new<u8>(),
+            exit_status: None,
+            eof_sent: false,
+            close_sent: false,
+            close_received: false,
+            messages: vec_new<Vec<u8>>(),
+            events: vec_new<SessionEvent>()
+        }
+
+    # The next payload to send, moved out.
+    pub fn take_message(self: @&SessionChannel) -> Option<Vec<u8>>
+        if self.messages.is_empty()
+            return None
+        Some(self.messages.remove(0))
+
+    # The next event for the driver, moved out.
+    pub fn next_event(self: @&SessionChannel) -> Option<SessionEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # True once the channel has closed both ways.
+    pub fn is_closed(self: @SessionChannel) -> bool
+        match self.state
+            Gone => true
+            Unopened | Open => false
+
+    # Output bytes the client's window has not admitted yet.
+    pub fn unsent(self: @SessionChannel) -> i64
+        self.pending.len()
+
+    # Queue the program's output for the client.
+    pub fn write(self: @&SessionChannel, data: [u8]) -> Result<(), ChannelError>
+        if not self.is_open() or self.exit_status.is_some()
+            return Ok(())
+        self.pending.push_span(data)
+        self.flush()
+
+    # The program exited with `status`: send it, EOF and CLOSE once the
+    # output has drained.
+    pub fn finish(self: @&SessionChannel, status: u32) -> Result<(), ChannelError>
+        if not self.is_open() or self.exit_status.is_some()
+            return Ok(())
+        self.exit_status = Some(status)
+        self.flush()
+
+    # Take one connection-protocol payload from the client.
+    pub fn handle(self: @&SessionChannel, payload: [u8]) -> Result<(), ChannelError>
+        let message: ConnectionMessage = match ConnectionMessage.parse(payload)
+            Ok(value) => value
+            Err(error) => return Err(ChannelError.Message(error))
+        match message
+            GlobalRequest(_, want_reply) =>
+                if want_reply
+                    self.queue(encode_request_failure())?
+                Ok(())
+            RequestSuccess => Err(ChannelError.Unexpected(81))
+            RequestFailure => Err(ChannelError.Unexpected(82))
+            ChannelOpen(kind, sender, window, max_packet) =>
+                self.open(kind, sender, window, max_packet)
+            OpenConfirmation(_, _, _, _) => Err(ChannelError.Unexpected(91))
+            OpenFailure(_, _, _) => Err(ChannelError.Unexpected(92))
+            WindowAdjust(recipient, bytes) =>
+                self.check(recipient)?
+                self.peer_window += bytes as i64
+                if self.peer_window > MAX_WINDOW
+                    self.peer_window = MAX_WINDOW
+                self.flush()
+            Data(recipient, data) =>
+                self.check(recipient)?
+                self.take_input(data.len)?
+                if not self.close_received
+                    var bytes: Vec<u8> = vec_new<u8>()
+                    bytes.push_span(data)
+                    self.events.push(SessionEvent.Input(bytes))
+                Ok(())
+            ExtendedData(recipient, _, data) =>
+                self.check(recipient)?
+                self.take_input(data.len)
+            Eof(recipient) =>
+                self.check(recipient)?
+                self.events.push(SessionEvent.InputClosed)
+                Ok(())
+            Close(recipient) =>
+                self.check(recipient)?
+                self.close_received = true
+                self.events.push(SessionEvent.Closed)
+                self.send_close()
+            ChannelRequest(recipient, name, want_reply, body) =>
+                self.check(recipient)?
+                self.request(name, want_reply, body)
+            ChannelSuccess(_) => Err(ChannelError.Unexpected(99))
+            ChannelFailure(_) => Err(ChannelError.Unexpected(100))
+
+    fn is_open(self: @SessionChannel) -> bool
+        match self.state
+            Open => true
+            Unopened | Gone => false
+
+    fn check(self: @SessionChannel, recipient: u32) -> Result<(), ChannelError>
+        if recipient != LOCAL_CHANNEL or not self.is_open()
+            return Err(ChannelError.UnknownChannel(recipient))
+        Ok(())
+
+    fn open(self: @&SessionChannel, kind: StrView, sender: u32, window: u32,
+            max_packet: u32) -> Result<(), ChannelError>
+        let fresh: bool = match self.state
+            Unopened => true
+            Open | Gone => false
+        if not kind.eq(SESSION_KIND)
+            return self.refuse_open(sender, OpenFailureReason.UnknownChannelType)
+        if not fresh or max_packet == 0
+            return self.refuse_open(sender, OpenFailureReason.AdministrativelyProhibited)
+        self.state = ChannelState.Open
+        self.peer = sender
+        self.peer_window = window as i64
+        self.peer_max_packet = max_packet as i64
+        self.queue(encode_open_confirmation(sender, LOCAL_CHANNEL, SESSION_WINDOW as u32,
+                                            SESSION_MAX_PACKET as u32))
+
+    fn refuse_open(self: @&SessionChannel, sender: u32,
+                   reason: OpenFailureReason) -> Result<(), ChannelError>
+        self.queue(encode_open_failure(sender, reason, reason.name()))
+
+    # Count `length` received bytes and grant them back once half the
+    # window is used. Input goes straight to the program as an event, so
+    # nothing here holds it; the window only paces the client.
+    fn take_input(self: @&SessionChannel, length: i64) -> Result<(), ChannelError>
+        if length > SESSION_MAX_PACKET
+            return Err(ChannelError.PacketTooLarge)
+        self.received += length
+        if self.received >= SESSION_WINDOW / 2 and not self.close_sent
+            self.queue(encode_window_adjust(self.peer, self.received as u32))?
+            self.received = 0
+        Ok(())
+
+    fn request(self: @&SessionChannel, name: StrView, want_reply: bool,
+               body: [u8]) -> Result<(), ChannelError>
+        let accepted: bool = match name
+            "pty-req" => self.pty_request(body)
+            "shell" => self.start_shell(body)
+            "exec" => self.start_exec(body)
+            "window-change" => self.window_change(body)
+            _ => false
+        if not want_reply
+            return Ok(())
+        if accepted
+            self.queue(encode_channel_success(self.peer))
+        else
+            self.queue(encode_channel_failure(self.peer))
+
+    fn pty_request(self: @&SessionChannel, body: [u8]) -> bool
+        if self.started
+            return false
+        var reader: Reader = Reader.new(body)
+        let term: StrView = match reader.read_utf8()
+            Ok(value) => value
+            Err(_) => return false
+        let size: Option<[2]u32> = read_size(@&reader)
+        match reader.read_string()
+            Ok(_) => pass
+            Err(_) => return false
+        if term.len > MAX_TERM_BYTES or not reader.at_end()
+            return false
+        match size
+            Some(cells) =>
+                let pty: ClientPty = ClientPty { term: string_from(term), cols: cells[0],
+                                                 rows: cells[1] }
+                self.pty = Some(pty)
+                true
+            None => false
+
+    fn start_shell(self: @&SessionChannel, body: [u8]) -> bool
+        if self.started or body.len != 0
+            return false
+        self.started = true
+        self.events.push(SessionEvent.Shell(self.take_pty()))
+        true
+
+    fn start_exec(self: @&SessionChannel, body: [u8]) -> bool
+        if self.started
+            return false
+        var reader: Reader = Reader.new(body)
+        let command: StrView = match reader.read_utf8()
+            Ok(value) => value
+            Err(_) => return false
+        if command.len == 0 or command.len > MAX_COMMAND_BYTES or not reader.at_end()
+            return false
+        self.started = true
+        self.events.push(SessionEvent.Exec { command: string_from(command), pty: self.take_pty() })
+        true
+
+    fn window_change(self: @&SessionChannel, body: [u8]) -> bool
+        var reader: Reader = Reader.new(body)
+        let size: Option<[2]u32> = read_size(@&reader)
+        if not reader.at_end()
+            return false
+        match size
+            Some(cells) =>
+                self.events.push(SessionEvent.Resize { cols: cells[0], rows: cells[1] })
+                true
+            None => false
+
+    fn take_pty(self: @&SessionChannel) -> Option<ClientPty>
+        let taken: Option<ClientPty> = match self.pty
+            Some(pty) => Some(ClientPty { term: pty.term.clone(), cols: pty.cols, rows: pty.rows })
+            None => None
+        self.pty = None
+        taken
+
+    # Send what the client's window and maximum packet admit; once all is
+    # sent after `finish`, the exit status, EOF and CLOSE.
+    fn flush(self: @&SessionChannel) -> Result<(), ChannelError>
+        while self.pending.len() > 0 and self.peer_window > 0 and not self.close_sent
+            var chunk: i64 = self.pending.len()
+            if chunk > self.peer_window
+                chunk = self.peer_window
+            if chunk > self.peer_max_packet
+                chunk = self.peer_max_packet
+            let head: Vec<u8> = self.pending.slice(0, chunk)
+            self.queue(encode_data(self.peer, span_from_vec<u8>(@head)))?
+            self.pending = self.pending.slice(chunk, self.pending.len())
+            self.peer_window -= chunk
+        if self.pending.len() > 0 or self.close_sent
+            return Ok(())
+        match self.exit_status
+            Some(status) =>
+                var writer: Writer = Writer.new()
+                match writer.write_u32(status)
+                    Ok(_) => pass
+                    Err(error) => return Err(ChannelError.Wire(error))
+                self.queue(encode_channel_request(self.peer, "exit-status", false, writer.bytes()))?
+                self.queue(encode_eof(self.peer))?
+                self.eof_sent = true
+                self.send_close()
+            None => Ok(())
+
+    fn send_close(self: @&SessionChannel) -> Result<(), ChannelError>
+        if not self.close_sent
+            self.queue(encode_close(self.peer))?
+            self.close_sent = true
+        if self.close_received
+            self.state = ChannelState.Gone
+            self.pending.clear()
+        Ok(())
+
+    fn queue(self: @&SessionChannel, built: Result<Vec<u8>, WireError>) -> Result<(), ChannelError>
+        match built
+            Ok(payload) =>
+                self.messages.push(payload)
+                Ok(())
+            Err(error) => Err(ChannelError.Wire(error))
+
+# A window size: columns and rows, then the pixel sizes, which are read and
+# ignored. None when short or past MAX_DIMENSION.
+fn read_size(reader: @&Reader) -> Option<[2]u32>
+    var fields: [4]u32 = [0; 4]
+    for i in 0..4
+        fields[i] = match reader.read_u32()
+            Ok(value) => value
+            Err(_) => return None
+    if fields[0] > MAX_DIMENSION or fields[1] > MAX_DIMENSION
+        return None
+    Some([fields[0], fields[1]])

@@ -1,0 +1,431 @@
+# projects/ssh/test/test_server.ritz - a whole server connection
+#
+# The tree's own client logs in to the server through memory: a key the
+# account holds opens a pty shell and an exec command, the program's output
+# and exit status reach the client, and an unknown key or a wrong user is
+# refused. A raw client transport then plays canned messages the real client
+# never sends: a channel before login, a truncated request, a forged
+# signature and a password guesser past the attempt cap.
+
+import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import ssh.agent { NoAgent }
+import ssh.client { ClientEvent, SshClient, ssh_client_new }
+import ssh.connection { ChannelEvent, ChannelId }
+import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
+import ssh.connection.messages { encode_channel_open }
+import ssh.keyfile { Ed25519Key }
+import ssh.secret { Secret }
+import ssh.server.server { Accounts, AuthRefusal, Server, ServerError, ServerEvent, serve }
+import ssh.server.userauth { MAX_AUTH_ATTEMPTS }
+import ssh.transport { HostPolicy, Transport, start }
+import ssh.userauth { AuthIdentity, AuthOptions }
+import ssh.userauth.requests {
+    SERVICE_CONNECTION, encode_password, encode_publickey_query, encode_publickey_signed,
+    encode_service_request, signature_blob
+}
+
+import test.support.kex_server { FixedRng }
+
+const MAX_ROUNDS: i64 = 64
+const USER: StrView = "alice"
+const MSG_PK_OK: u8 = 60
+const MSG_FAILURE: u8 = 51
+
+# One account, `alice`, holding the key of seed 3.
+struct OneAccount
+    key: Vec<u8>
+
+impl Accounts for OneAccount
+    fn authorizes(self: @&OneAccount, user: StrView, key_blob: [u8]) -> bool
+        user.eq(USER) and ct_eq(key_blob.as_strview(), span_from_vec<u8>(@self.key).as_strview())
+
+fn user_key(seed: u8) -> Ed25519Key
+    Ed25519Key.from_seed([seed; 32], "user")
+
+fn alice_account() -> OneAccount
+    OneAccount { key: user_key(3).public_blob().unwrap() }
+
+fn new_server() -> Server<FixedRng, OneAccount>
+    serve(FixedRng { next: 50 }, Ed25519Key.from_seed([7; 32], "host"), alice_account()).unwrap()
+
+fn new_client(user: StrView, seed: u8) -> SshClient<FixedRng, NoAgent>
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    identities.push(AuthIdentity.from_key(user_key(seed)).unwrap())
+    var options: AuthOptions = AuthOptions.new()
+    options.set_preferred("publickey")
+    options.set_batch_mode(true)
+    ssh_client_new(FixedRng { next: 1 }, HostPolicy.AcceptAny, 0, user, identities, NoAgent {},
+                   options).unwrap()
+
+# Move bytes both ways until neither side has more to send.
+[[test_helper]]
+fn pump(client: @&SshClient<FixedRng, NoAgent>, server: @&Server<FixedRng, OneAccount>)
+    for _ in 0..MAX_ROUNDS
+        client.advance(0).unwrap()
+        let to_server: Vec<u8> = client.take_output().unwrap()
+        let to_client: Vec<u8> = server.take_output()
+        if to_server.len() == 0 and to_client.len() == 0
+            return
+        server.feed(span_from_vec<u8>(@to_server))
+        client.feed(span_from_vec<u8>(@to_client))
+        match server.advance()
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the server advances"
+                return
+    assert false, "the exchange settles"
+
+# Every server event so far.
+fn server_events(server: @&Server<FixedRng, OneAccount>) -> Vec<ServerEvent>
+    var out: Vec<ServerEvent> = vec_new<ServerEvent>()
+    loop
+        match server.next()
+            Some(event) => out.push(event)
+            None => return out
+
+# Every channel event the client has seen.
+fn channel_events(client: @&SshClient<FixedRng, NoAgent>) -> Vec<ChannelEvent>
+    var out: Vec<ChannelEvent> = vec_new<ChannelEvent>()
+    loop
+        match client.next_event()
+            Some(event) =>
+                match event
+                    Channel(channel_event) => out.push(channel_event)
+                    _ => pass
+            None => return out
+
+fn logged_in(events: @Vec<ServerEvent>) -> bool
+    for i in 0..events.len()
+        match events[i]
+            Authenticated(user) =>
+                return user.as_view().eq(USER)
+            _ => pass
+    false
+
+fn refusals(events: @Vec<ServerEvent>) -> i64
+    var count: i64 = 0
+    for i in 0..events.len()
+        match events[i]
+            AuthRefused(_, _) =>
+                count += 1
+            _ => pass
+    count
+
+# Log in as alice and open a session channel.
+[[test_helper]]
+fn open_session(client: @&SshClient<FixedRng, NoAgent>,
+                server: @&Server<FixedRng, OneAccount>) -> ChannelId
+    pump(client, server)
+    assert client.authenticated(), "the client logged in"
+    let channel: ChannelId = client.channels().open_session().unwrap()
+    pump(client, server)
+    channel
+
+[[test]]
+fn test_server_logs_in_an_authorized_key() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client(USER, 3)
+    pump(@&client, @&server)
+    assert client.authenticated(), "the client is in"
+    assert server.authenticated(), "the server agrees"
+    let events: Vec<ServerEvent> = server_events(@&server)
+    assert logged_in(@events), "Authenticated names alice"
+    assert refusals(@events) == 0, "nothing was refused"
+    0
+
+[[test]]
+fn test_server_refuses_an_unknown_key() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client(USER, 4)
+    pump(@&client, @&server)
+    assert not client.authenticated(), "the client is not in"
+    assert not server.authenticated(), "nor does the server think so"
+    let events: Vec<ServerEvent> = server_events(@&server)
+    assert not logged_in(@events), "no login"
+    assert refusals(@events) == 1, "one refusal to log"
+    match events[0]
+        AuthRefused(user, reason) =>
+            assert user.as_view().eq(USER), "it names the user"
+            match reason
+                NotAuthorized => pass
+                _ =>
+                    assert false, "the key is not authorized"
+        _ =>
+            assert false, "the first event is the refusal"
+    0
+
+[[test]]
+fn test_server_refuses_the_right_key_for_the_wrong_user() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client("root", 3)
+    pump(@&client, @&server)
+    assert not client.authenticated(), "root is not alice"
+    let events: Vec<ServerEvent> = server_events(@&server)
+    assert refusals(@events) == 1, "the attempt is refused and logged"
+    0
+
+[[test]]
+fn test_server_runs_a_pty_shell_to_its_exit_status() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client(USER, 3)
+    let channel: ChannelId = open_session(@&client, @&server)
+    let pty: PtyRequest = PtyRequest { term: "xterm", size: TermSize.chars(100, 30),
+                                       modes: TerminalModes.new() }
+    client.channels().request_pty(channel, @pty).unwrap()
+    client.channels().request_shell(channel).unwrap()
+    pump(@&client, @&server)
+    let started: Vec<ServerEvent> = server_events(@&server)
+    var shell: bool = false
+    for i in 0..started.len()
+        match started[i]
+            Shell(requested) =>
+                match requested
+                    Some(terminal) =>
+                        shell = terminal.term().eq("xterm") and terminal.cols() == 100
+                        shell = shell and terminal.rows() == 30
+                    None => pass
+            _ => pass
+    assert shell, "a Shell event carries the pty"
+    client.channels().write(channel, span_from_strview("echo hi\n")).unwrap()
+    pump(@&client, @&server)
+    let typed: Vec<ServerEvent> = server_events(@&server)
+    var input: bool = false
+    for i in 0..typed.len()
+        match typed[i]
+            Input(data) =>
+                input = data.len() == 8
+            _ => pass
+    assert input, "the typed line arrives as Input"
+    server.write(span_from_strview("hi\r\n")).unwrap()
+    server.exit(3).unwrap()
+    pump(@&client, @&server)
+    let seen: Vec<ChannelEvent> = channel_events(@&client)
+    var output: bool = false
+    var status: i32 = -1
+    for i in 0..seen.len()
+        match seen[i]
+            Data(_, data) =>
+                output = data.len() == 4
+            Exited(_, exit) =>
+                status = exit.exit_code()
+            _ => pass
+    assert output, "the client sees the output"
+    assert status == 3, "and the exit status"
+    0
+
+[[test]]
+fn test_server_runs_an_exec_command() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client(USER, 3)
+    let channel: ChannelId = open_session(@&client, @&server)
+    client.channels().request_exec(channel, "uname -a").unwrap()
+    pump(@&client, @&server)
+    let events: Vec<ServerEvent> = server_events(@&server)
+    var command: bool = false
+    for i in 0..events.len()
+        match events[i]
+            Exec(text, pty) =>
+                command = text.as_view().eq("uname -a") and pty.is_none()
+            _ => pass
+    assert command, "Exec carries the command and no pty"
+    0
+
+[[test]]
+fn test_server_output_waits_for_the_client_window() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var client: SshClient<FixedRng, NoAgent> = new_client(USER, 3)
+    let channel: ChannelId = open_session(@&client, @&server)
+    client.channels().request_exec(channel, "cat big").unwrap()
+    pump(@&client, @&server)
+    var block: Vec<u8> = vec_new<u8>()
+    for i in 0..65536
+        block.push('x')
+    for i in 0..48
+        server.write(span_from_vec<u8>(@block)).unwrap()
+    assert server.unsent() > 0, "more than the client's window waits"
+    server.exit(0).unwrap()
+    pump(@&client, @&server)
+    assert server.unsent() == 0, "WINDOW_ADJUSTs drain it"
+    var received: i64 = 0
+    var status: i32 = -1
+    let seen: Vec<ChannelEvent> = channel_events(@&client)
+    for i in 0..seen.len()
+        match seen[i]
+            Data(_, data) =>
+                received += data.len()
+            Exited(_, exit) =>
+                status = exit.exit_code()
+            _ => pass
+    assert received == 48 * 65536, "every byte arrives"
+    assert status == 0, "then the status"
+    0
+
+# A raw client transport, handshaken with the server.
+[[test_helper]]
+fn raw_session(server: @&Server<FixedRng, OneAccount>) -> Transport<FixedRng>
+    var raw: Transport<FixedRng> = start(FixedRng { next: 1 }, HostPolicy.AcceptAny, 0).unwrap()
+    raw_pump(@&raw, server)
+    assert raw.established(), "the raw client is keyed"
+    raw
+
+# Move bytes both ways; the server's result is returned, not asserted.
+fn raw_pump(raw: @&Transport<FixedRng>,
+            server: @&Server<FixedRng, OneAccount>) -> Result<(), ServerError>
+    for _ in 0..MAX_ROUNDS
+        let to_server: Vec<u8> = raw.take_output()
+        let to_client: Vec<u8> = server.take_output()
+        if to_server.len() == 0 and to_client.len() == 0
+            return Ok(())
+        server.feed(span_from_vec<u8>(@to_server))
+        raw.feed(span_from_vec<u8>(@to_client))
+        server.advance()?
+        match raw.advance(0)
+            Ok(_) => pass
+            Err(_) => return Ok(())
+    Ok(())
+
+# Send `payload` from the raw client and run both sides.
+fn raw_send(raw: @&Transport<FixedRng>, server: @&Server<FixedRng, OneAccount>,
+            payload: @Vec<u8>) -> Result<(), ServerError>
+    raw.send(span_from_vec<u8>(payload)).unwrap()
+    raw_pump(raw, server)
+
+# The type byte of the last message the raw client received, or 0.
+fn last_reply(raw: @&Transport<FixedRng>) -> u8
+    var kind: u8 = 0
+    loop
+        match raw.next()
+            Some(event) =>
+                match event
+                    Packet(message_type, _) =>
+                        kind = message_type
+                    _ => pass
+            None => return kind
+
+[[test_helper]]
+fn ask_userauth(raw: @&Transport<FixedRng>, server: @&Server<FixedRng, OneAccount>)
+    let request: Vec<u8> = encode_service_request("ssh-userauth").unwrap()
+    match raw_send(raw, server, @request)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the service is accepted"
+
+[[test]]
+fn test_server_refuses_a_channel_before_login() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var raw: Transport<FixedRng> = raw_session(@&server)
+    let open: Vec<u8> = encode_channel_open("session", 0, 1024, 1024).unwrap()
+    match raw_send(@&raw, @&server, @open)
+        Ok(_) =>
+            assert false, "a channel before login ends the connection"
+        Err(error) =>
+            match error
+                NotAuthenticated(kind) =>
+                    assert kind == 90, "it names CHANNEL_OPEN"
+                _ =>
+                    assert false, "the error is NotAuthenticated"
+    assert server.closed(), "the server stops reading"
+    0
+
+[[test]]
+fn test_server_refuses_a_truncated_userauth_request() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var raw: Transport<FixedRng> = raw_session(@&server)
+    ask_userauth(@&raw, @&server)
+    let alice_blob: Vec<u8> = user_key(3).public_blob().unwrap()
+    var cut: Vec<u8> = encode_publickey_query(USER, SERVICE_CONNECTION, "ssh-ed25519",
+                                              span_from_vec<u8>(@alice_blob)).unwrap()
+    cut.truncate(cut.len() - 5)
+    match raw_send(@&raw, @&server, @cut)
+        Ok(_) =>
+            assert false, "a truncated request ends the connection"
+        Err(error) =>
+            match error
+                Auth(reason) =>
+                    match reason
+                        Wire(_) => pass
+                        _ =>
+                            assert false, "a wire error"
+                _ =>
+                    assert false, "a userauth error"
+    0
+
+[[test]]
+fn test_server_answers_a_key_query_with_pk_ok_only_for_an_authorized_key() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var raw: Transport<FixedRng> = raw_session(@&server)
+    ask_userauth(@&raw, @&server)
+    last_reply(@&raw)
+    let alice_blob: Vec<u8> = user_key(3).public_blob().unwrap()
+    let good: Vec<u8> = encode_publickey_query(USER, SERVICE_CONNECTION, "ssh-ed25519",
+                                               span_from_vec<u8>(@alice_blob)).unwrap()
+    raw_send(@&raw, @&server, @good).unwrap()
+    assert last_reply(@&raw) == MSG_PK_OK, "PK_OK for alice's key"
+    let other_blob: Vec<u8> = user_key(4).public_blob().unwrap()
+    let other: Vec<u8> = encode_publickey_query(USER, SERVICE_CONNECTION, "ssh-ed25519",
+                                                span_from_vec<u8>(@other_blob)).unwrap()
+    raw_send(@&raw, @&server, @other).unwrap()
+    assert last_reply(@&raw) == MSG_FAILURE, "FAILURE for another key"
+    assert not server.authenticated(), "a query logs no one in"
+    0
+
+[[test]]
+fn test_server_refuses_a_forged_signature() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var raw: Transport<FixedRng> = raw_session(@&server)
+    ask_userauth(@&raw, @&server)
+    server_events(@&server)
+    var forged: [64]u8 = [1; 64]
+    let signature: Vec<u8> = signature_blob("ssh-ed25519", span_of_bytes<[64]u8>(@&forged)).unwrap()
+    let alice_blob: Vec<u8> = user_key(3).public_blob().unwrap()
+    let request: Vec<u8> = encode_publickey_signed(USER, SERVICE_CONNECTION, "ssh-ed25519",
+                                                   span_from_vec<u8>(@alice_blob),
+                                                   span_from_vec<u8>(@signature)).unwrap()
+    raw_send(@&raw, @&server, @request).unwrap()
+    assert last_reply(@&raw) == MSG_FAILURE, "FAILURE"
+    assert not server.authenticated(), "nobody is in"
+    let events: Vec<ServerEvent> = server_events(@&server)
+    assert refusals(@events) == 1, "one refusal"
+    match events[0]
+        AuthRefused(_, reason) =>
+            match reason
+                BadSignature => pass
+                _ =>
+                    assert false, "the reason is the signature"
+        _ =>
+            assert false, "a refusal"
+    0
+
+[[test]]
+fn test_server_drops_a_password_guesser_at_the_attempt_cap() -> i32
+    var server: Server<FixedRng, OneAccount> = new_server()
+    var raw: Transport<FixedRng> = raw_session(@&server)
+    ask_userauth(@&raw, @&server)
+    var refused: i64 = 0
+    for attempt in 0..MAX_AUTH_ATTEMPTS
+        let secret: Secret = encode_password(USER, SERVICE_CONNECTION,
+                                             span_from_strview("hunter2")).unwrap()
+        var guess: Vec<u8> = vec_new<u8>()
+        guess.push_span(secret.expose())
+        match raw_send(@&raw, @&server, @guess)
+            Ok(_) =>
+                refused += 1
+            Err(error) =>
+                match error
+                    Auth(reason) =>
+                        match reason
+                            TooManyAttempts =>
+                                assert attempt == MAX_AUTH_ATTEMPTS - 1, "the last attempt ends it"
+                            _ =>
+                                assert false, "the cap is the reason"
+                    _ =>
+                        assert false, "a userauth error"
+    assert refused == MAX_AUTH_ATTEMPTS - 1, "each attempt before the cap is answered"
+    assert server.closed(), "and the connection is over"
+    assert not server.authenticated(), "no password is ever accepted"
+    0

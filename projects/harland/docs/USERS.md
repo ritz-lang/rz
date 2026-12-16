@@ -213,9 +213,11 @@ path (`..` folded, links followed) against the caller's NAMESPACE entries,
 and needs one entry that reaches it with every right the call needs. A root
 narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd`.
-authd's `session_view` (`authd/lib/view.ritz`) makes the seven mounts a
+authd's `session_view` (`authd/lib/view.ritz`) makes the eight mounts a
 session is spawned with, exact-caps: `/bin`, `/usr`, `/etc` and `/share`
-read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write.
+read-only; `/dev` (a terminal's pty), the home and `/tmp` read-write; and
+`/sys/boot` read-only, for `uname`. sshd gives a login's session the same
+view.
 - **Revoke:** ending a job covers the session case. A general cascading
   revoke, for grants to processes outside the job, can come later.
 

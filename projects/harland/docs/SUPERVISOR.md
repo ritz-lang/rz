@@ -229,7 +229,8 @@ The rules:
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET CLONE and SNAPSHOT on the system dataset; WRITE on the clones it made; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| svcd | started by init, not from a manifest | holds the union of what manifests may grant |
+| sshd | NAMESPACE `/` (read, write, create, list, execute, derive); `spawns = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed) |
+| svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may
 register only the prefixes its manifest lists (`kind = "sysfs"`,

@@ -1109,6 +1109,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_login_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/ssh/tools/test_sshd_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/tempest/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dns_acceptance_boot.sh",
@@ -2134,10 +2136,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     under lx #6317, the console login through authd #5952,
     /bin/deckard cloning and fetching over TLS #6331, and `linux` on a
     booted Indium #6348, and svcd restarting netd and the NIC handed
-    over whole #6204, and lx on `make shell`'s own machine and on a CPU
-    with no VMX or SVM #6495)."""
+    over whole #6204, lx on `make shell`'s own machine and on a CPU
+    with no VMX or SVM #6495, and the host's OpenSSH logging in to
+    sshd #6494)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 55, names
+    assert len(names) == 56, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

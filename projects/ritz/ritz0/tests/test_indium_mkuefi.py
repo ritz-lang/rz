@@ -142,9 +142,10 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     assert "sudo" not in ec2 and "mkfs" not in ec2 and "mount" not in ec2
     assert "--new=2:" not in ec2 and "seek=" not in ec2
     # The EC2 instance boots to rzsh: the default init, in the shell mode
-    # its command line names.
+    # its command line names, with sshd on so it can be reached over SSH.
     assert "--init" not in _recipe(text, "$(EC2_INITRAMFS)")
-    assert "--cmdline '$(CMDLINE_shell)'" in ec2
+    assert "--cmdline '$(CMDLINE_ec2)'" in ec2
+    assert "CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on" in text
 
 
 @pytest.mark.integration

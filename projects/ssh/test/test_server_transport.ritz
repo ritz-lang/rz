@@ -1,0 +1,308 @@
+# projects/ssh/test/test_server_transport.ritz - the server's transport
+#
+# The tree's own client transport, driven by a fixed RNG, talks to the
+# server transport through memory: a whole key exchange, sealed packets both
+# ways and a client-started rekey. Canned client bytes cover the refusals: no
+# strict-KEX marker, a message inside the exchange, a bad point and bytes
+# that arrive a few at a time.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.span { span_from_vec, span_of_bytes }
+
+import ssh.keyfile { Ed25519Key }
+import ssh.server.transport { ServerTransport, accept }
+import ssh.transport {
+    HostPolicy, REKEY_MS, SshTransportError, Transport, TransportEvent, start
+}
+import ssh.transport.kex { KexError }
+import ssh.transport.kexinit { KexInit, KexInitError }
+import ssh.transport.version { client_version_line }
+
+import test.support.kex_server { FixedRng, frame, server_kexinit }
+
+const MAX_ROUNDS: i64 = 32
+const MSG_IGNORE: u8 = 2
+const MSG_KEX_ECDH_INIT: u8 = 30
+const MSG_APP: u8 = 90
+
+fn host_key() -> Ed25519Key
+    Ed25519Key.from_seed([7; 32], "host")
+
+[[test_helper]]
+fn new_server() -> ServerTransport<FixedRng>
+    match accept(FixedRng { next: 50 }, host_key())
+        Ok(server) => server
+        Err(_) =>
+            assert false, "the server transport starts"
+            unreachable("assert stopped the test")
+
+[[test_helper]]
+fn new_client() -> Transport<FixedRng>
+    match start(FixedRng { next: 1 }, HostPolicy.AcceptAny, 0)
+        Ok(client) => client
+        Err(_) =>
+            assert false, "the client transport starts"
+            unreachable("assert stopped the test")
+
+# Move bytes both ways until neither side has anything to send. Fails the
+# calling test when either side errs.
+[[test_helper]]
+fn pump(client: @&Transport<FixedRng>, server: @&ServerTransport<FixedRng>, now_ms: i64)
+    for _ in 0..MAX_ROUNDS
+        let to_server: Vec<u8> = client.take_output()
+        let to_client: Vec<u8> = server.take_output()
+        if to_server.len() == 0 and to_client.len() == 0
+            return
+        server.feed(span_from_vec<u8>(@to_server))
+        client.feed(span_from_vec<u8>(@to_client))
+        match server.advance()
+            Ok(_) => pass
+            Err(e) =>
+                assert false, "the server advances"
+                eprintln("server: {e.describe()}")
+                return
+        match client.advance(now_ms)
+            Ok(_) => pass
+            Err(e) =>
+                assert false, "the client advances"
+                eprintln("client: {e.describe()}")
+                return
+    assert false, "the exchange settles"
+
+# Count the server's events of each kind the tests look for.
+fn server_saw_key(server: @&ServerTransport<FixedRng>) -> i64
+    var keys: i64 = 0
+    loop
+        match server.next()
+            Some(event) =>
+                match event
+                    KeyEstablished =>
+                        keys += 1
+                    _ => pass
+            None => return keys
+
+# The payload of the next Packet event, or an empty Vec.
+fn next_packet_client(client: @&Transport<FixedRng>) -> Vec<u8>
+    loop
+        match client.next()
+            Some(event) =>
+                match event
+                    Packet(_, payload) => return payload
+                    _ => pass
+            None => return vec_new<u8>()
+
+fn next_packet_server(server: @&ServerTransport<FixedRng>) -> Vec<u8>
+    loop
+        match server.next()
+            Some(event) =>
+                match event
+                    Packet(_, payload) => return payload
+                    _ => pass
+            None => return vec_new<u8>()
+
+[[test]]
+fn test_server_transport_completes_a_handshake_with_the_client() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    pump(@&client, @&server, 0)
+    assert server.established(), "the server is established"
+    assert client.established(), "the client is established"
+    assert server.has_session(), "the server fixed a session id"
+    let ours: [32]u8 = server.session_identifier()
+    let theirs: [32]u8 = client.session_identifier()
+    for i in 0..32
+        assert ours[i] == theirs[i], "both sides share the session id"
+    assert server.client_identification().eq("SSH-2.0-ritz_ssh_0.1"), "the client's line"
+    assert client.server_identification().eq("SSH-2.0-ritz_sshd_0.1"), "the server's line"
+    assert server_saw_key(@&server) == 1, "one KeyEstablished"
+    0
+
+[[test]]
+fn test_server_transport_seals_packets_both_ways() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    pump(@&client, @&server, 0)
+    var down: [3]u8 = [MSG_APP, 'h', 'i']
+    server.send(span_of_bytes<[3]u8>(@&down)).unwrap()
+    var up: [2]u8 = [MSG_APP, '!']
+    client.send(span_of_bytes<[2]u8>(@&up)).unwrap()
+    pump(@&client, @&server, 0)
+    let at_client: Vec<u8> = next_packet_client(@&client)
+    assert at_client.len() == 3, "the client opens the server's packet"
+    assert at_client.get(2) == 'i', "its bytes"
+    let at_server: Vec<u8> = next_packet_server(@&server)
+    assert at_server.len() == 2, "the server opens the client's packet"
+    assert at_server.get(1) == '!', "its bytes"
+    0
+
+[[test]]
+fn test_server_transport_answers_a_client_rekey() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    pump(@&client, @&server, 0)
+    assert server_saw_key(@&server) == 1, "the first exchange"
+    client.advance(REKEY_MS).unwrap()
+    pump(@&client, @&server, REKEY_MS)
+    assert server.established(), "the server is established again"
+    assert server_saw_key(@&server) == 1, "a second exchange"
+    var up: [2]u8 = [MSG_APP, 'k']
+    client.send(span_of_bytes<[2]u8>(@&up)).unwrap()
+    pump(@&client, @&server, REKEY_MS)
+    let at_server: Vec<u8> = next_packet_server(@&server)
+    assert at_server.len() == 2, "packets flow under the new keys"
+    0
+
+[[test]]
+fn test_server_transport_holds_packets_sent_during_a_rekey() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    pump(@&client, @&server, 0)
+    client.advance(REKEY_MS).unwrap()
+    let client_kexinit_bytes: Vec<u8> = client.take_output()
+    server.feed(span_from_vec<u8>(@client_kexinit_bytes))
+    server.advance().unwrap()
+    var down: [2]u8 = [MSG_APP, 'r']
+    server.send(span_of_bytes<[2]u8>(@&down)).unwrap()
+    assert server.held_bytes() == 2, "the packet waits for the new keys"
+    pump(@&client, @&server, REKEY_MS)
+    assert server.held_bytes() == 0, "and goes with them"
+    assert client.established(), "the rekey completes without a stray packet"
+    let at_client: Vec<u8> = next_packet_client(@&client)
+    assert at_client.len() == 2, "the held packet arrives under the new keys"
+    0
+
+[[test]]
+fn test_server_transport_waits_for_bytes_that_trickle_in() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    let opening: Vec<u8> = client.take_output()
+    for i in 0..opening.len()
+        var one: [1]u8 = [opening.get(i)]
+        server.feed(span_of_bytes<[1]u8>(@&one))
+        match server.advance()
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a partial packet is not an error"
+    let answer: Vec<u8> = server.take_output()
+    client.feed(span_from_vec<u8>(@answer))
+    client.advance(0).unwrap()
+    pump(@&client, @&server, 0)
+    assert server.established(), "the handshake completes"
+    0
+
+# The client's version line and a framed `kexinit`.
+fn client_hello(kexinit: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(client_version_line().as_bytes())
+    let framed: Vec<u8> = frame(span_from_vec<u8>(kexinit))
+    out.push_span(span_from_vec<u8>(@framed))
+    out
+
+fn client_kexinit() -> Vec<u8>
+    KexInit.encode_client([9; 16]).unwrap()
+
+[[test]]
+fn test_server_transport_refuses_a_client_without_strict_kex() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    let loose: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", false)
+    let hello: Vec<u8> = client_hello(@loose)
+    server.feed(span_from_vec<u8>(@hello))
+    match server.advance()
+        Ok(_) =>
+            assert false, "a client without kex-strict-c is refused"
+        Err(e) =>
+            match e
+                KexInit(reason) =>
+                    match reason
+                        StrictKexUnavailable => pass
+                        _ =>
+                            assert false, "the reason is the missing marker"
+                _ =>
+                    assert false, "a negotiation error"
+    0
+
+[[test]]
+fn test_server_transport_refuses_a_message_inside_the_exchange() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    let kexinit: Vec<u8> = client_kexinit()
+    let hello: Vec<u8> = client_hello(@kexinit)
+    server.feed(span_from_vec<u8>(@hello))
+    var ignore: [1]u8 = [MSG_IGNORE]
+    let framed: Vec<u8> = frame(span_of_bytes<[1]u8>(@&ignore))
+    server.feed(span_from_vec<u8>(@framed))
+    match server.advance()
+        Ok(_) =>
+            assert false, "IGNORE inside a strict exchange is refused"
+        Err(e) =>
+            match e
+                StrictKexViolation => pass
+                _ =>
+                    assert false, "the error names strict KEX"
+    0
+
+[[test]]
+fn test_server_transport_refuses_a_short_client_point() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    let kexinit: Vec<u8> = client_kexinit()
+    let hello: Vec<u8> = client_hello(@kexinit)
+    server.feed(span_from_vec<u8>(@hello))
+    var init: [9]u8 = [MSG_KEX_ECDH_INIT, 0, 0, 0, 4, 1, 2, 3, 4]
+    let framed: Vec<u8> = frame(span_of_bytes<[9]u8>(@&init))
+    server.feed(span_from_vec<u8>(@framed))
+    match server.advance()
+        Ok(_) =>
+            assert false, "a 4-byte point is refused"
+        Err(e) =>
+            match e
+                Kex(reason) =>
+                    match reason
+                        BadPoint => pass
+                        _ =>
+                            assert false, "the reason is the point"
+                _ =>
+                    assert false, "a key exchange error"
+    0
+
+[[test]]
+fn test_server_transport_refuses_a_point_with_trailing_bytes() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    let kexinit: Vec<u8> = client_kexinit()
+    let hello: Vec<u8> = client_hello(@kexinit)
+    server.feed(span_from_vec<u8>(@hello))
+    var init: Vec<u8> = vec_new<u8>()
+    init.push(MSG_KEX_ECDH_INIT)
+    var length: [4]u8 = [0, 0, 0, 32]
+    init.push_span(span_of_bytes<[4]u8>(@&length))
+    for i in 0..33
+        init.push(9)
+    let framed: Vec<u8> = frame(span_from_vec<u8>(@init))
+    server.feed(span_from_vec<u8>(@framed))
+    match server.advance()
+        Ok(_) =>
+            assert false, "bytes after Q_C are refused"
+        Err(e) =>
+            match e
+                Kex(reason) =>
+                    match reason
+                        Truncated => pass
+                        _ =>
+                            assert false, "the reason is the framing"
+                _ =>
+                    assert false, "a key exchange error"
+    0
+
+[[test]]
+fn test_server_transport_reports_a_client_disconnect() -> i32
+    var server: ServerTransport<FixedRng> = new_server()
+    var client: Transport<FixedRng> = new_client()
+    pump(@&client, @&server, 0)
+    var bye: Vec<u8> = vec_new<u8>()
+    var fields: [13]u8 = [1, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0]
+    bye.push_span(span_of_bytes<[13]u8>(@&fields))
+    client.send(span_from_vec<u8>(@bye)).unwrap()
+    let farewell: Vec<u8> = client.take_output()
+    server.feed(span_from_vec<u8>(@farewell))
+    server.advance().unwrap()
+    assert server.closed(), "the server stops after DISCONNECT"
+    0
