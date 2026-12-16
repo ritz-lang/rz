@@ -35,6 +35,10 @@ The suite root defaults to `--test262-dir`, else `$TEST262_DIR`, else the
 pinned cache entry under `~/.cache/z8/test262/<commit>`. Every option has a
 one-line description in `--test262 --help`.
 
+A file z8 runs under the runner's engine contract (`z8 FILE SOURCE GOAL`)
+gets test262's host object, `$262`, with `global` and `evalScript`; a script
+run as `z8 FILE.js` does not.
+
 Reference mode runs the same composed tests under pinned Node 22
 (`node.lock`, `tools/fetch-node.sh`), which validates the runner itself:
 Node's pass rate should be near-total, so a mismatch is a runner bug, not a

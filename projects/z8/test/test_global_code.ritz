@@ -1,0 +1,248 @@
+# test_global_code: scripts sharing one global environment. A script's
+# `let`, `const` and `class` live in the global declarative record, not on
+# the global object, and `$262.evalScript` runs another script against the
+# same record, refusing one whose declarations collide (ECMA-262
+# GlobalDeclarationInstantiation). Outputs are Node's, except where V8
+# departs from the specification that test262 checks; those cases say so.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Engine, Host, HostError, TimerId, config_default, engine_new }
+import lib.compile { CompiledProgram, GlobalDeclaration, compile_program }
+import lib.fault { EvalError }
+import lib.parse { ParsedScript, parse_script }
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Ok(1)
+
+# Run `source` with `$262` installed and return its console output,
+# followed by `Uncaught ` and the thrown value's description when it throws.
+[[test_helper]]
+fn run(source: StrView) -> String
+    var out: String = string_new()
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(e) =>
+            print("parse error: {e.message}\n")
+            assert false, "the script parses"
+            return out
+    var engine: Engine<ConsoleHost> = match engine_new(ConsoleHost { console: string_new() },
+                                                       config_default())
+        Ok(built) => built
+        Err(_) =>
+            assert false, "the engine starts"
+            return out
+    match engine.install_test262_host()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the engine installs $262"
+    let ran: Result<(), String> = match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                EvalError.Throw(value) => Err(engine.describe_thrown(value))
+                _ =>
+                    assert false, "the script runs without an engine failure"
+                    Ok(())
+    out.push_str(engine.host().console.as_view())
+    match ran
+        Ok(_) => pass
+        Err(thrown) =>
+            out.push_str("Uncaught ")
+            out.push_str(thrown.as_view())
+    out
+
+[[test_helper]]
+fn expect(source: StrView, want: StrView)
+    let got: String = run(source)
+    if not got.as_view().eq(want)
+        print("source: {source}got:  {got.as_view()}\nwant: {want}\n")
+    assert got.as_view().eq(want), "the script's output matches Node's"
+
+# `expect` for a script of several lines, each ended by a newline.
+[[test_helper]]
+fn expect_lines(lines: [StrView], want: StrView)
+    var source: String = string_new()
+    for line in lines
+        source.push_str(line)
+        source.push_str("\n")
+    expect(source.as_view(), want)
+
+[[test]]
+fn test_a_script_lists_its_global_declarations_by_kind() -> i32
+    let source: StrView = "var v; function f() {} let l; const c = 1; class K {} { let inner }"
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(_) =>
+            assert false, "the script parses"
+            return 1
+    match compile_program(@parsed.ast, parsed.root)
+        Ok(program) =>
+            let declared: [GlobalDeclaration] = program.global_declarations()
+            assert declared.len == 5, "v, f, l, c and K; not the block's own"
+            var functions: i64 = 0
+            var lexicals: i64 = 0
+            for i in 0..declared.len
+                if declared[i].is_function()
+                    functions += 1
+                    assert declared[i].name.as_view().eq("f"), "f is the function"
+                if declared[i].is_lexical()
+                    lexicals += 1
+            assert functions == 1, "one function"
+            assert lexicals == 3, "let, const and class are lexical"
+        Err(_) =>
+            assert false, "the script compiles"
+    0
+
+[[test]]
+fn test_a_scripts_lexical_declarations_are_not_global_properties() -> i32
+    let read: [2]StrView = [
+        "let a = 1; function f() { return a }",
+        "console.log(f(), this.hasOwnProperty('a'))"
+    ]
+    expect_lines(@read, "1 false\n")
+    expect("class C {} const k = 2; console.log(typeof C, k, 'C' in this, 'k' in this)\n",
+           "function 2 false false\n")
+    expect("let a = 1; console.log(delete a, a)\n", "false 1\n")
+    0
+
+[[test]]
+fn test_a_global_lexical_is_in_its_dead_zone_until_declared() -> i32
+    let read: [2]StrView = [
+        "try { a } catch (e) { console.log(e.constructor.name) }",
+        "let a = 1; console.log(a)"
+    ]
+    expect_lines(@read, "ReferenceError\n1\n")
+    expect("try { typeof a } catch (e) { console.log(e.constructor.name) } let a\n",
+           "ReferenceError\n")
+    expect("try { a = 0 } catch (e) { console.log(e.constructor.name) } let a\n",
+           "ReferenceError\n")
+    0
+
+[[test]]
+fn test_eval_script_shares_the_global_lexical_record() -> i32
+    let shared: [3]StrView = [
+        "let x = 1; $262.evalScript('x = 2; const k = 3;'); console.log(x, k)",
+        "try { k = 4 } catch (e) { console.log(e.constructor.name) }",
+        ""
+    ]
+    expect_lines(@shared, "2 3\nTypeError\n")
+    let late: [3]StrView = [
+        "$262.evalScript('let late = 1'); function get() { return late }",
+        "console.log(get()); $262.evalScript('late = 2')",
+        "console.log(get(), typeof late)"
+    ]
+    expect_lines(@late, "1\n2 number\n")
+    expect("console.log($262.evalScript('1 + 1'), $262.global === this)\n", "2 true\n")
+    expect("try { $262.evalScript('(') } catch (e) { console.log(e.constructor.name) }\n",
+           "SyntaxError\n")
+    0
+
+[[test]]
+fn test_a_script_redeclaring_a_lexical_is_refused_whole() -> i32
+    let over_let: [3]StrView = [
+        "let a; try { $262.evalScript('var x; let a;') }",
+        "catch (e) { console.log(e.constructor.name) }",
+        "console.log(typeof x)"
+    ]
+    expect_lines(@over_let, "SyntaxError\nundefined\n")
+    let over_var: [3]StrView = [
+        "let a; try { $262.evalScript('var x; var a;') }",
+        "catch (e) { console.log(e.constructor.name) }",
+        "console.log(typeof x)"
+    ]
+    expect_lines(@over_var, "SyntaxError\nundefined\n")
+    let over_function: [3]StrView = [
+        "let a; try { $262.evalScript('var x; function a() {}') }",
+        "catch (e) { console.log(e.constructor.name) }",
+        "console.log(typeof x)"
+    ]
+    expect_lines(@over_function, "SyntaxError\nundefined\n")
+    expect("let a; try { eval('var a') } catch (e) { console.log(e.constructor.name) }\n",
+           "SyntaxError\n")
+    0
+
+# V8 lets `let w` follow `eval('var w')`; the specification (and test262's
+# script-decl-lex-var-declared-via-eval) records w in [[VarNames]] and
+# refuses it, until `delete` removes the binding.
+[[test]]
+fn test_a_lexical_may_not_shadow_a_global_var() -> i32
+    let over_var: [2]StrView = [
+        "var v",
+        "try { $262.evalScript('let v') } catch (e) { console.log(e.constructor.name) }"
+    ]
+    expect_lines(@over_var, "SyntaxError\n")
+    let via_eval: [2]StrView = [
+        "eval('var w')",
+        "try { $262.evalScript('let w') } catch (e) { console.log(e.constructor.name) }"
+    ]
+    expect_lines(@via_eval, "SyntaxError\n")
+    let deleted: [2]StrView = [
+        "eval('var e1 = 1'); console.log(delete e1, typeof e1)",
+        "$262.evalScript('let e1 = 2'); console.log(e1)"
+    ]
+    expect_lines(@deleted, "true undefined\n2\n")
+    let restricted: [3]StrView = [
+        "try { $262.evalScript('var x; let undefined') }",
+        "catch (e) { console.log(e.constructor.name) }",
+        "console.log(typeof x)"
+    ]
+    expect_lines(@restricted, "SyntaxError\nundefined\n")
+    expect("let undefined;\n",
+           "Uncaught SyntaxError: Identifier 'undefined' has already been declared")
+    0
+
+# V8 answers a SyntaxError for the function over a fixed property; the
+# specification's CanDeclareGlobalFunction, which test262 checks, a TypeError.
+[[test]]
+fn test_a_script_the_global_object_refuses_does_not_run() -> i32
+    let fixed: [3]StrView = [
+        "Object.defineProperty(this, 'fixed', { value: 1 })",
+        "try { $262.evalScript('var x; function fixed() {}') }",
+        "catch (e) { console.log(e.constructor.name) } console.log(typeof x)"
+    ]
+    expect_lines(@fixed, "TypeError\nundefined\n")
+    let sealed: [4]StrView = [
+        "var ran = false; Object.preventExtensions(this)",
+        "try { $262.evalScript('ran = true; var fresh;') }",
+        "catch (e) { console.log(e.constructor.name) } console.log(ran)",
+        "$262.evalScript('let lex = 5'); console.log(lex)"
+    ]
+    expect_lines(@sealed, "TypeError\nfalse\n5\n")
+    let duplicates: [2]StrView = [
+        "$262.evalScript('function f() { return 1 } function f() { return 2 }')",
+        "console.log(f(), Object.getOwnPropertyDescriptor(this, 'f').configurable)"
+    ]
+    expect_lines(@duplicates, "2 false\n")
+    0
+
+[[test]]
+fn test_block_and_eval_scopes_still_shadow_a_global_lexical() -> i32
+    let shadowed: [2]StrView = [
+        "let g = 1; { let g = 2; console.log(g) }",
+        "console.log(g, eval('g'), (0, eval)('g'))"
+    ]
+    expect_lines(@shadowed, "2\n1 1 1\n")
+    expect("eval('let b = 1; var c = 2'); console.log(typeof b, c)\n", "undefined 2\n")
+    0
