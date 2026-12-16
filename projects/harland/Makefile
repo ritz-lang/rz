@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-jamz-play test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
+.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-usb-mouse test-hda test-jamz-play test-jamz-playlist test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -110,6 +110,11 @@ test-hda:
 # wav holds its decode, every frame, each sample within one step.
 test-jamz-play:
 	./tools/test_jamz_play_boot.sh
+
+# jamz plays a WAV then a FLAC, both 44.1 kHz, and the captured wav holds
+# the two resampled to 48 kHz and joined with no gap, sample for sample.
+test-jamz-playlist:
+	./tools/test_jamz_play_boot.sh playlist
 
 # The panic path exports the crash ring off the machine (docs/CRASH_EXPORT.md):
 # a boot with a NIC raises a #UD once the stack is up, and a host fixture

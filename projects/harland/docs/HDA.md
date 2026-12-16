@@ -300,7 +300,16 @@ test-jamz-play`) boots `/test/jamz_play_boot`, which plays the audio
 package's 48 kHz MP3 fixture through jamz's player loop and powers off.
 `wav_continuity.py match` then finds the file's decode in the capture:
 every frame, once and in order, each sample within one step of FFmpeg's
-decode, the reference the MP3 decoder is held to.
+decode, the reference the MP3 decoder is held to. The init plays what
+`/test/jamz/playlist.m3u` lists; the script writes it.
+
+`tools/test_jamz_play_boot.sh playlist` (`make test-jamz-playlist`) plays
+a two-track playlist, a WAV then a FLAC, both at 44.1 kHz, so both are
+resampled. `tools/jamz_reference.py` makes the WAV and the reference: each
+track's PCM through a Python port of the audio package's resampler, the
+two concatenated with nothing between them. It equals `jamz.linux --raw`'s
+output sample for sample, so the capture must hold it exactly: a gap, a
+repeat or a lost frame at the join is a mismatch.
 
 ## Code layout
 
