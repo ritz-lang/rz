@@ -4,7 +4,8 @@
 # zeroed run and copies its IOVA record into the caller. DrvNotifyWait
 # (231) posts a list of notes, then waits on the driver's IRQ.
 # DeviceAssign (0x809) makes the caller a device's owner, and
-# DeviceFreeze (0x80A) lets the owner hand it on whole. The sizes
+# DeviceFreeze (0x80A) lets the owner hand it on whole. QueueGrant
+# (0x80B) lends one queue pair to another process. The sizes
 # are the ones driver_abi/test/test_layout.ritz pins. A request the kernel
 # would reject is Inval or NoMem here, before the call. Linux has no
 # device calls, so a legal request is Err(NoSys).
@@ -25,6 +26,17 @@ const DMA_ALLOC_MAX: u64 = 4 * 1024 * 1024
 
 # driver_abi.wait WAIT_NOTIFY_CAP.
 const NOTIFY_CAP: i64 = 8
+
+# driver_abi.dma QUEUE_GRANT_RUNS_MAX.
+const QUEUE_GRANT_RUNS_MAX: i64 = 8
+
+# driver_abi.dma QueueGrantReq, the bytes QueueGrant copies in: 88 of them,
+# which driver_abi/test/test_layout.ritz pins.
+struct QueueGrantReq
+    irq: u64
+    notify: u64
+    count: u64
+    vaddrs: [QUEUE_GRANT_RUNS_MAX]u64
 
 # The user VA of the MMIO window `handle` names, mapped uncached. Err(Perm)
 # when this process does not hold the window. Err(Inval) when the object is
@@ -94,6 +106,32 @@ pub fn device_assign(device: @CapHandle) -> Result<(), Errno>
 pub fn device_freeze(device: @CapHandle) -> Result<(), Errno>
     freeze_device(device.packed())
 
+# Lend process `target_pid` one queue pair of the device this process owns:
+# `irq` is the device's CAP_TYPE_IRQ handle, `notify` the CAP_TYPE_MMIO
+# handle of its doorbell window, and `runs` the user VAs of the DMA runs
+# that hold the pair's rings and buffers, each the start of a run
+# drv_dma_alloc returned. The kernel maps each run in the target at the
+# same VA, and the doorbell window in its MMIO window, and returns the
+# target's VA of the window's first page (add the doorbell's offset in
+# the window). The target exits if this process exits or frees a run.
+# Err(Inval) for no runs or more than QUEUE_GRANT_RUNS_MAX, before the
+# call, and when a VA is not the start of one of this process's runs of
+# the device, or the window is not that device's doorbell window.
+# Err(Perm) when this process does not own the device's IRQ or hold the
+# window, or the target holds no CAP_TYPE_QUEUE with CAP_RIGHT_ASSIGN.
+# Err(Srch) when there is no such process. Err(Busy) when a run is lent
+# already, or the target already has DMA or a queue. Err(NoMem) when the
+# kernel's share table or the target's page tables are full. Err(NoSys)
+# on Linux.
+pub fn queue_grant(target_pid: u32, irq: u64, notify: u64, runs: [u64]) -> Result<u64, Errno>
+    if runs.len == 0 or runs.len > QUEUE_GRANT_RUNS_MAX
+        return Err(Errno.Inval)
+    let empty: [QUEUE_GRANT_RUNS_MAX]u64 = [0; QUEUE_GRANT_RUNS_MAX]
+    var req = QueueGrantReq { irq: irq, notify: notify, count: runs.len as u64, vaddrs: empty }
+    for i in 0..runs.len
+        req.vaddrs[i] = runs[i]
+    grant_queue(target_pid, req)
+
 fn device_rc(rc: i64) -> Result<i64, Errno>
     if rc < 0
         return Err(errno_from_raw(rc as i32))
@@ -123,6 +161,16 @@ fn freeze_device(handle: u64) -> Result<(), Errno>
 
 [[target_os = "linux"]]
 fn freeze_device(handle: u64) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn grant_queue(target_pid: u32, req: QueueGrantReq) -> Result<u64, Errno>
+    let req_ptr: i64 = @req as i64
+    let addr: i64 = device_rc(syscall2(SYS_QUEUE_GRANT, target_pid as i64, req_ptr))?
+    Ok(addr as u64)
+
+[[target_os = "linux"]]
+fn grant_queue(target_pid: u32, req: QueueGrantReq) -> Result<u64, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]

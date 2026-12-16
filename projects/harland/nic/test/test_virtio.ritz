@@ -13,16 +13,21 @@ import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, VIRTIO_WIN
 import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
-import virtio_abi.virtq { Virtqueue, VringDesc, VringUsed, VringAvail, vq_get_desc }
+import virtio_abi.virtq { Virtqueue, VringDesc, VringUsed, VringAvail, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, vq_get_desc, vq_alloc_desc }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun }
+import ritzlib.endian { endian_read_u16_le, endian_write_u16_le, endian_write_u64_le }
+import ritzlib.span { span_from_ptr }
 import test.support.one { recv_one, release_one, send_one }
 import nic.virtio {
     VirtioNic, VirtioDma, Pool, RxBad, BootBad, BootWindows, VNET_HDR_LEGACY, VNET_HDR_V1,
     VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, POOL_RUN_BUFFERS, POOL_RUNS, vnet_hdr_len, rx_frame,
-    net_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes,
-    common_device_status, status_driver_ok, VIRTIO_NET_F_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_F_DATA_VALID,
+    virtio_link_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes,
+    common_device_status, status_driver_ok, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_HDR_F_DATA_VALID, VirtioPair, PairGrant, MqDma, CtrlQueue, CtrlError, SteerFail, SteerCaps,
+    CTRL_BUF_BYTES, RSS_CONFIG_LEN, STEER_PAIRS, rss_config, steer_caps_fit, QueueLease, GRANT_RECORD_LEN,
+    grant_record, lease_of, grant_runs, NOTIFY_LEN,
 }
+import nic.rss { Steering, SteerError, RSS_TABLE_LEN, RSS_KEY_LEN }
 
 # ---------------------------------------------------------------------------
 # The fake device
@@ -61,7 +66,7 @@ fn fresh() -> @&VirtioNic
     let rx_base: u64 = @g_rx_pool as u64
     let tx_base: u64 = @g_tx_pool as u64
     let dma = VirtioDma { rx_ring: DmaRun { virt: @g_rx_ring as u64, iova: RX_RING_IOVA }, tx_ring: DmaRun { virt: @g_tx_ring as u64, iova: TX_RING_IOVA }, rx_pool: [DmaRun { virt: rx_base, iova: RX_POOL_IOVA }, DmaRun { virt: rx_base + bytes, iova: RX_RUN1_IOVA }], tx_pool: [DmaRun { virt: tx_base, iova: TX_POOL_IOVA }, DmaRun { virt: tx_base + bytes, iova: TX_RUN1_IOVA }] }
-    g_nic.layout(dma, QNUM, QNUM, net_info(mac(), true, None))
+    g_nic.layout(dma, QNUM, QNUM, virtio_link_info(mac(), true, None))
     @&g_nic
 
 # The device receives `frame` into the buffer descriptor `d` names (after
@@ -266,13 +271,13 @@ fn test_rx_frame_keeps_a_jumbo_frame() -> i32
 [[test]]
 fn test_net_info_clamps_the_mtu() -> i32
     let m: [6]u8 = mac()
-    let a: NetInfo = net_info(m, true, None)
+    let a: NetInfo = virtio_link_info(m, true, None)
     assert a.mtu == 1500 and a.link_up == 1 and a.device_type == NETDEV_TYPE_VIRTIO
     assert a.mac[0] == 0x52 and a.mac[5] == 0x56
-    let b: NetInfo = net_info(m, false, Some(9000))
+    let b: NetInfo = virtio_link_info(m, false, Some(9000))
     assert b.mtu == 9000 and b.link_up == 0
-    assert net_info(m, true, Some(1400)).mtu == 1400
-    assert net_info(m, true, Some(0)).mtu == 1500, "a zero report is no MTU"
+    assert virtio_link_info(m, true, Some(1400)).mtu == 1400
+    assert virtio_link_info(m, true, Some(0)).mtu == 1500, "a zero report is no MTU"
     0
 
 # A device that reports a jumbo MTU is the MTU the stack sends. Clamping
@@ -281,8 +286,8 @@ fn test_net_info_clamps_the_mtu() -> i32
 [[test]]
 fn test_a_jumbo_device_mtu_is_not_cut_to_a_frame_slot() -> i32
     let m: [6]u8 = mac()
-    assert net_info(m, true, Some(9000)).mtu == 9000, "9000 is inside a device buffer"
-    let huge: u32 = net_info(m, true, Some(65535)).mtu
+    assert virtio_link_info(m, true, Some(9000)).mtu == 9000, "9000 is inside a device buffer"
+    let huge: u32 = virtio_link_info(m, true, Some(65535)).mtu
     assert huge > 9000, "a jumbo device mtu is kept"
     assert huge < 65535, "the mtu stays inside the device buffer"
     0
@@ -375,7 +380,7 @@ fn test_layout_posts_every_rx_buffer() -> i32
         assert desc.len as u64 == VNET_BUF_SIZE and desc.flags == 2
     # Posted, so the first kick notifies the RX queue.
     n.kick()
-    assert n.rx_kicks == 1 and n.tx_kicks == 0
+    assert n.q.rx_kicks == 1 and n.q.tx_kicks == 0
     0
 
 [[test]]
@@ -414,7 +419,7 @@ fn test_rx_burst_takes_used_buffers_in_order_up_to_its_span() -> i32
     n.rx_release(@got)
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 2, "both reposted"
     n.kick()
-    assert n.rx_kicks == 2, "at one doorbell"
+    assert n.q.rx_kicks == 2, "at one doorbell"
     0
 
 # RING2_NET.md (D9): the device does not write a used buffer again until
@@ -431,7 +436,7 @@ fn test_a_buffer_is_not_reposted_before_its_release() -> i32
         None => return 1
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16
     n.kick()
-    assert n.rx_kicks == 1
+    assert n.q.rx_kicks == 1
     release_one(n, f)
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 1 and last_avail(@n.q.rx) == 5
     let desc: *VringDesc = vq_get_desc(@n.q.rx, 5)
@@ -439,7 +444,7 @@ fn test_a_buffer_is_not_reposted_before_its_release() -> i32
     # The repost is kicked once, with the next pass's doorbell.
     n.kick()
     n.kick()
-    assert n.rx_kicks == 2
+    assert n.q.rx_kicks == 2
     0
 
 # Two frames out at once; each release reposts its own buffer.
@@ -464,7 +469,7 @@ fn test_frames_are_released_independently() -> i32
 [[test]]
 fn test_the_first_frame_names_its_iova() -> i32
     let n = fresh()
-    assert n.first_rx_len == 0
+    assert n.q.first_rx_len == 0
     device_return(@n.q.rx, 2, VNET_HDR_V1)
     let a: [60]u8 = frame_of(42, 0x30)
     device_receive(n, 7, head(@a, 42))
@@ -472,7 +477,7 @@ fn test_the_first_frame_names_its_iova() -> i32
     device_receive(n, 9, head(@b, 60))
     let fa: RxFrame = must_rx(n)
     let fb: RxFrame = must_rx(n)
-    assert n.first_rx_iova == pool_buf_iova(n.q.rx_pool, 7) and n.first_rx_len == 42
+    assert n.q.first_rx_iova == pool_buf_iova(n.q.rx_pool, 7) and n.q.first_rx_len == 42
     release_one(n, fa)
     release_one(n, fb)
     0
@@ -487,7 +492,7 @@ fn test_bad_completions_are_dropped_and_reposted() -> i32
     vq_get_desc(@n.q.rx, 4).addr = RX_POOL_IOVA + 1
     device_return(@n.q.rx, 4, 100)
     assert recv_one(n).is_none()
-    assert n.rx_dropped == 3
+    assert n.q.rx_dropped == 3
     assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 1 and last_avail(@n.q.rx) == 3
     0
 
@@ -529,9 +534,9 @@ fn test_tx_burst_queues_the_frame_behind_a_zero_header() -> i32
     # One doorbell for everything submitted: the RX queue's first post and
     # this send, then nothing until the next submit.
     n.kick()
-    assert n.tx_kicks == 1
+    assert n.q.tx_kicks == 1
     n.kick()
-    assert n.tx_kicks == 1
+    assert n.q.tx_kicks == 1
     0
 
 # A TCP checksum the device finishes: NEEDS_CSUM, csum_start 34, csum_offset
@@ -540,7 +545,7 @@ fn test_tx_burst_queues_the_frame_behind_a_zero_header() -> i32
 [[test]]
 fn test_tx_burst_marks_a_tcp_checksum_for_the_device() -> i32
     let n = fresh()
-    n.features = VIRTIO_NET_F_CSUM
+    n.q.csum_offload = true
     assert n.tx_csum_offload()
     var t: TxFrame = match n.tx_buffer()
         Some(x) => x
@@ -559,7 +564,7 @@ fn test_tx_burst_marks_a_tcp_checksum_for_the_device() -> i32
     assert *((virt + 8) as *u8) == 16 and *((virt + 9) as *u8) == 0
     assert *((virt + 10) as *u8) == 0 and *((virt + 11) as *u8) == 0
     assert *((virt + 12) as *u8) == 0x11
-    n.features = 0
+    n.q.csum_offload = false
     assert not n.tx_csum_offload()
     0
 
@@ -610,11 +615,11 @@ fn test_a_runt_or_overlong_submit_gives_the_buffer_back() -> i32
     send_one(n, t, (ETH_HEADER_LEN - 1) as i64)
     let u: TxFrame = must_tx(n)
     send_one(n, u, u.bytes.len + 1)
-    assert avail_idx(@n.q.tx) == 0 and n.tx_refused == 2
+    assert avail_idx(@n.q.tx) == 0 and n.q.tx_refused == 2
     # Both buffers and descriptors are free again.
     assert n.q.tx.free_count == QNUM
     n.kick()
-    assert n.tx_kicks == 0
+    assert n.q.tx_kicks == 0
     0
 
 # A frame must be a prefix of its buffer: one that starts past it would
@@ -626,7 +631,7 @@ fn test_a_frame_off_its_buffer_start_is_refused() -> i32
     let past: [u8] = t.bytes.slice(1, 61)
     var off: [1]TxFrame = [TxFrame { bytes: past, token: t.token, csum_start: 0, csum_off: 0 }]
     n.tx_burst(@off)
-    assert avail_idx(@n.q.tx) == 0 and n.tx_refused == 1
+    assert avail_idx(@n.q.tx) == 0 and n.q.tx_refused == 1
     assert n.q.tx.free_count == QNUM, "the descriptor is free again"
     0
 
@@ -635,14 +640,14 @@ fn test_tx_return_gives_the_buffer_back_uncounted() -> i32
     let n = fresh()
     let t: TxFrame = must_tx(n)
     n.tx_return(t)
-    assert n.tx_refused == 0 and avail_idx(@n.q.tx) == 0
+    assert n.q.tx_refused == 0 and avail_idx(@n.q.tx) == 0
     assert n.q.tx.free_count == QNUM
     # A second return of the same buffer is ignored: its descriptor is
     # not freed twice.
     n.tx_return(t)
     assert n.q.tx.free_count == QNUM
     n.kick()
-    assert n.tx_kicks == 0
+    assert n.q.tx_kicks == 0
     0
 
 # With every buffer in flight tx_buffer is None, and a
@@ -752,4 +757,422 @@ fn test_status_driver_ok_is_bit_2() -> i32
     assert status_driver_ok(4), "DRIVER_OK alone"
     assert not status_driver_ok(11), "everything but DRIVER_OK"
     assert not status_driver_ok(0), "reset"
+    0
+
+# ---------------------------------------------------------------------------
+# Steering: the control queue, the RSS configuration, the granted pair
+# ---------------------------------------------------------------------------
+
+const CTRL_NUM: u16 = 64
+const CTRL_RING_IOVA: u64 = 0x40000000
+const CTRL_BUF_IOVA: u64 = 0x41000000
+const PAIR1_RX_RING_IOVA: u64 = 0x50000000
+const PAIR1_TX_RING_IOVA: u64 = 0x50010000
+const RPERF_PORT: u16 = 5201
+
+var g_ctrl_ring: [16384 / 8]u64
+var g_ctrl_buf: [4096 / 8]u64
+var g_ctrl: CtrlQueue
+
+fn ctrl_page() -> [u8]
+    span_from_ptr<u8>(@g_ctrl_buf as *u8, CTRL_BUF_BYTES as i64)
+
+fn fresh_ctrl() -> @&CtrlQueue
+    for i in 0..16384 / 8
+        g_ctrl_ring[i] = 0
+    for i in 0..4096 / 8
+        g_ctrl_buf[i] = 0
+    g_ctrl.layout(4, CTRL_NUM, DmaRun { virt: @g_ctrl_ring as u64, iova: CTRL_RING_IOVA }, DmaRun { virt: @g_ctrl_buf as u64, iova: CTRL_BUF_IOVA })
+    @&g_ctrl
+
+# The bring-up runs of a steering NIC: pair 1's rings and the control
+# queue's.
+fn mq_dma() -> MqDma
+    MqDma { rx_ring: DmaRun { virt: @g_pair1_rx_ring as u64, iova: PAIR1_RX_RING_IOVA }, tx_ring: DmaRun { virt: @g_pair1_tx_ring as u64, iova: PAIR1_TX_RING_IOVA }, ctrl_ring: DmaRun { virt: @g_ctrl_ring as u64, iova: CTRL_RING_IOVA }, ctrl_buf: DmaRun { virt: @g_ctrl_buf as u64, iova: CTRL_BUF_IOVA } }
+
+# Pool runs for the granted pair: pair 0's here (no test touches both).
+fn rx_pool_runs() -> [POOL_RUNS]DmaRun
+    let bytes: u64 = (POOL_RUN_BUFFERS as u64) * VNET_BUF_SIZE
+    let base: u64 = @g_rx_pool as u64
+    [DmaRun { virt: base, iova: RX_POOL_IOVA }, DmaRun { virt: base + bytes, iova: RX_RUN1_IOVA }]
+
+fn tx_pool_runs() -> [POOL_RUNS]DmaRun
+    let bytes: u64 = (POOL_RUN_BUFFERS as u64) * VNET_BUF_SIZE
+    let base: u64 = @g_tx_pool as u64
+    [DmaRun { virt: base, iova: TX_POOL_IOVA }, DmaRun { virt: base + bytes, iova: TX_RUN1_IOVA }]
+
+var g_pair1_rx_ring: [16384 / 8]u64
+var g_pair1_tx_ring: [16384 / 8]u64
+
+fn u16_at(b: [u8], at: i64) -> u16
+    endian_read_u16_le(b, at)
+
+[[test]]
+fn test_rss_config_hashes_tcp_and_udp_v4_and_steers_the_port_to_pair_1() -> i32
+    var s = Steering.new(0)
+    assert s.steer(RPERF_PORT, 1).is_ok()
+    let config = rss_config(@s, STEER_PAIRS)
+    let b: [u8] = @config
+    assert b.len == RSS_CONFIG_LEN
+    assert u16_at(b, 0) == 6 and u16_at(b, 2) == 0, "hash_types: TCPv4 | UDPv4"
+    assert u16_at(b, 4) == (RSS_TABLE_LEN - 1) as u16, "indirection_table_mask"
+    assert u16_at(b, 6) == 0, "unclassified frames to pair 0"
+    let slot: i64 = s.slot_of(RPERF_PORT)
+    for i in 0..RSS_TABLE_LEN
+        if i == slot
+            assert u16_at(b, 8 + 2 * i) == 1, "the port's slot names pair 1"
+        else
+            assert u16_at(b, 8 + 2 * i) == 0, "every other slot names pair 0"
+    let tail: i64 = 8 + 2 * RSS_TABLE_LEN
+    assert u16_at(b, tail) == STEER_PAIRS, "max_tx_vq"
+    assert b[tail + 2] as i64 == RSS_KEY_LEN, "hash_key_length"
+    for i in 0..RSS_KEY_LEN
+        assert b[tail + 3 + i] == s.key[i], "the steering key"
+    0
+
+[[test]]
+fn test_ctrl_post_chains_header_data_and_ack() -> i32
+    let c = fresh_ctrl()
+    let data: [3]u8 = [7, 8, 9]
+    assert c.post(4, 1, @data).is_ok()
+    let head: u16 = last_avail(@c.vq)
+    let d0: *VringDesc = vq_get_desc(@c.vq, head)
+    assert d0.addr == CTRL_BUF_IOVA and d0.len == 2 and d0.flags == VRING_DESC_F_NEXT, "the class and command"
+    let d1: *VringDesc = vq_get_desc(@c.vq, d0.next)
+    assert d1.addr == CTRL_BUF_IOVA + 16 and d1.len == 3 and d1.flags == VRING_DESC_F_NEXT, "the data"
+    let d2: *VringDesc = vq_get_desc(@c.vq, d1.next)
+    assert d2.addr == CTRL_BUF_IOVA + 4095 and d2.len == 1 and d2.flags == VRING_DESC_F_WRITE, "the ack, device-writable"
+    let page: [u8] = ctrl_page()
+    assert page[0] == 4 and page[1] == 1, "class and command in the page"
+    assert page[16] == 7 and page[17] == 8 and page[18] == 9, "data in the page"
+    assert page[4095] == 0xFF, "the ack starts unset"
+    0
+
+[[test]]
+fn test_ctrl_done_waits_for_the_device_then_frees_the_chain() -> i32
+    let c = fresh_ctrl()
+    let data: [1]u8 = [1]
+    assert c.post(4, 1, @data).is_ok()
+    assert c.done().is_none(), "nothing returned yet"
+    let head: u16 = last_avail(@c.vq)
+    let page: [u8] = ctrl_page()
+    page[4095] = 0
+    device_return(@c.vq, head as u32, 1)
+    match c.done()
+        Some(r) =>
+            assert r.is_ok(), "VIRTIO_NET_OK"
+        None =>
+            assert false, "the device returned it"
+    assert c.vq.free_count == CTRL_NUM, "all three descriptors free again"
+    assert c.post(4, 1, @data).is_ok(), "the next command may go"
+    0
+
+# The descriptor table is device-writable: a `next` the device rewrote
+# must not decide which descriptors go back on the free list.
+[[test]]
+fn test_ctrl_done_frees_only_the_posted_chain_when_the_device_rewrites_next() -> i32
+    let c = fresh_ctrl()
+    let data: [1]u8 = [1]
+    assert c.post(4, 1, @data).is_ok()
+    let head: u16 = last_avail(@c.vq)
+    let d0: *VringDesc = vq_get_desc(@c.vq, head)
+    d0.next = CTRL_NUM - 1
+    let page: [u8] = ctrl_page()
+    page[4095] = 0
+    device_return(@c.vq, head as u32, 1)
+    assert c.done().is_some(), "the device returned it"
+    assert c.vq.free_count == CTRL_NUM, "three descriptors back"
+    var seen: [CTRL_NUM]bool
+    for i in 0..CTRL_NUM
+        seen[i] = false
+    for i in 0..CTRL_NUM
+        let d: i32 = vq_alloc_desc(@c.vq)
+        assert d >= 0 and d < CTRL_NUM as i32, "a descriptor of the queue"
+        assert not seen[d], "each descriptor on the free list once"
+        seen[d] = true
+    0
+
+[[test]]
+fn test_ctrl_done_is_refused_without_an_ok_ack() -> i32
+    let c = fresh_ctrl()
+    let data: [1]u8 = [1]
+    assert c.post(4, 1, @data).is_ok()
+    device_return(@c.vq, last_avail(@c.vq) as u32, 1)
+    match c.done()
+        Some(r) =>
+            match r
+                Ok(_) =>
+                    assert false, "an ack the device never wrote is not OK"
+                Err(e) =>
+                    assert e == CtrlError.Refused
+        None =>
+            assert false, "the device returned it"
+    0
+
+[[test]]
+fn test_ctrl_post_refuses_a_second_command_and_overlong_data() -> i32
+    let c = fresh_ctrl()
+    let data: [1]u8 = [1]
+    assert c.post(4, 1, @data).is_ok()
+    match c.post(4, 1, @data)
+        Ok(_) =>
+            assert false, "one command at a time"
+        Err(e) =>
+            assert e == CtrlError.Busy
+    let other = fresh_ctrl()
+    let big: [u8] = span_from_ptr<u8>(@g_rx_pool as *u8, 4096)
+    match other.post(4, 1, big)
+        Ok(_) =>
+            assert false, "past the page"
+        Err(e) =>
+            assert e == CtrlError.TooLong
+    0
+
+[[test]]
+fn test_ctrl_send_times_out_on_a_silent_device() -> i32
+    let c = fresh_ctrl()
+    let data: [1]u8 = [1]
+    match c.send(4, 1, @data)
+        Ok(_) =>
+            assert false, "no device answered"
+        Err(e) =>
+            assert e == CtrlError.Timeout
+    0
+
+[[test]]
+fn test_steer_is_off_on_a_device_brought_up_without_steering() -> i32
+    let n = fresh()
+    assert not n.steers()
+    assert n.grant(rx_pool_runs(), tx_pool_runs()).is_none()
+    assert not n.port_steered(RPERF_PORT)
+    match n.steer(RPERF_PORT)
+        Ok(_) =>
+            assert false, "nothing to steer with"
+        Err(e) =>
+            match e
+                Off => pass
+                _ =>
+                    assert false, "Off"
+    0
+
+[[test]]
+fn test_steer_refuses_a_port_in_a_steered_slot_without_a_command() -> i32
+    let n = fresh()
+    let ctrl = fresh_ctrl()
+    n.layout_steering(mq_dma(), CTRL_NUM)
+    assert n.steering.steer(RPERF_PORT, 1).is_ok()
+    match n.steer(RPERF_PORT + RSS_TABLE_LEN as u16)
+        Ok(_) =>
+            assert false, "the slot is taken"
+        Err(e) =>
+            match e
+                Rule(_) => pass
+                _ =>
+                    assert false, "Rule"
+    assert avail_idx(@n.ctrl.vq) == 0, "nothing posted"
+    0
+
+[[test]]
+fn test_steer_keeps_the_old_table_when_the_device_does_not_answer() -> i32
+    let n = fresh()
+    let ctrl = fresh_ctrl()
+    n.layout_steering(mq_dma(), CTRL_NUM)
+    match n.steer(RPERF_PORT)
+        Ok(_) =>
+            assert false, "no device answered"
+        Err(e) =>
+            match e
+                Ctrl(c) =>
+                    assert c == CtrlError.Timeout
+                _ =>
+                    assert false, "Ctrl"
+    assert not n.port_steered(RPERF_PORT), "the table is the one the device holds"
+    0
+
+[[test]]
+fn test_layout_steering_grants_pair_1_over_the_pools_given() -> i32
+    let n = fresh()
+    let ctrl = fresh_ctrl()
+    n.layout_steering(mq_dma(), CTRL_NUM)
+    assert n.steers()
+    match n.grant(rx_pool_runs(), tx_pool_runs())
+        Some(g) =>
+            assert g.pair == 1
+            assert g.dma.rx_ring.iova == PAIR1_RX_RING_IOVA and g.dma.tx_ring.iova == PAIR1_TX_RING_IOVA
+            assert g.dma.rx_pool[1].iova == RX_RUN1_IOVA and g.dma.tx_pool[0].iova == TX_POOL_IOVA
+            assert g.rx_num == QNUM and g.tx_num == QNUM
+        None =>
+            assert false, "a steering NIC grants pair 1"
+    0
+
+[[test]]
+fn test_steer_caps_fit_needs_two_pairs_the_key_the_table_and_both_hashes() -> i32
+    let ok = SteerCaps { pairs: 2, key_len: 40, table_len: 128, hash_types: 0x1FF }
+    assert steer_caps_fit(ok)
+    assert not steer_caps_fit(SteerCaps { pairs: 1, key_len: 40, table_len: 128, hash_types: 0x1FF }), "one pair"
+    assert not steer_caps_fit(SteerCaps { pairs: 2, key_len: 39, table_len: 128, hash_types: 0x1FF }), "a short key"
+    assert not steer_caps_fit(SteerCaps { pairs: 2, key_len: 40, table_len: 64, hash_types: 0x1FF }), "a short table"
+    assert not steer_caps_fit(SteerCaps { pairs: 2, key_len: 40, table_len: 128, hash_types: 2 }), "no UDPv4 hash"
+    assert not steer_caps_fit(SteerCaps { pairs: 2, key_len: 40, table_len: 128, hash_types: 4 }), "no TCPv4 hash"
+    0
+
+var g_pair: VirtioPair
+
+[[test]]
+fn test_adopt_posts_pair_1_and_rings_its_own_doorbells() -> i32
+    for i in 0..16384 / 8
+        g_pair1_rx_ring[i] = 0
+        g_pair1_tx_ring[i] = 0
+    let rings = mq_dma()
+    let dma = VirtioDma { rx_ring: rings.rx_ring, tx_ring: rings.tx_ring, rx_pool: rx_pool_runs(), tx_pool: tx_pool_runs() }
+    let grant = PairGrant { dma: dma, pair: 1, rx_num: QNUM, tx_num: QNUM, rx_notify: 8, tx_notify: 12, csum_offload: true }
+    g_pair.adopt(grant, 0)
+    assert g_pair.rx.queue_index == 2 and g_pair.tx.queue_index == 3, "pair 1 is queues 2 and 3"
+    assert avail_idx(@g_pair.rx) == RX_BUFFERS as u16, "every RX buffer posted"
+    assert g_pair.rx_doorbell == 8 and g_pair.tx_doorbell == 12, "the notify window plus each offset"
+    assert g_pair.tx_csum_offload()
+    0
+
+# Where the record keeps each field (the layout grant_record documents).
+const RECORD_RX_NOTIFY_AT: i64 = 96
+const RECORD_TX_NOTIFY_AT: i64 = 104
+const RECORD_NOTIFY_AT: i64 = 112
+const RECORD_NOTIFY_LEN_AT: i64 = 120
+const RECORD_PAIR_AT: i64 = 128
+const RECORD_RX_NUM_AT: i64 = 130
+const RECORD_TX_NUM_AT: i64 = 132
+const RECORD_FLAG_AT: i64 = 134
+const RECORD_PAD_AT: i64 = 135
+const SAMPLE_NOTIFY: u64 = 0x7E8000003000
+const SAMPLE_NOTIFY_LEN: u64 = 4096
+# The first address past user space.
+const USER_VA_END: u64 = 0x0000_8000_0000_0000
+
+fn sample_lease() -> QueueLease
+    let rings = mq_dma()
+    let dma = VirtioDma {
+        rx_ring: rings.rx_ring,
+        tx_ring: rings.tx_ring,
+        rx_pool: rx_pool_runs(),
+        tx_pool: tx_pool_runs(),
+    }
+    let grant = PairGrant {
+        dma: dma,
+        pair: 1,
+        rx_num: 256,
+        tx_num: 128,
+        rx_notify: 8,
+        tx_notify: 12,
+        csum_offload: true,
+    }
+    QueueLease { grant: grant, notify: SAMPLE_NOTIFY, notify_len: SAMPLE_NOTIFY_LEN }
+
+# The sample lease's record with the u64 at `at` replaced by `v`.
+fn record_u64(at: i64, v: u64) -> [GRANT_RECORD_LEN]u8
+    var record = grant_record(sample_lease())
+    endian_write_u64_le(@record, at, v)
+    record
+
+# The sample lease's record with the u16 at `at` replaced by `v`.
+fn record_u16(at: i64, v: u16) -> [GRANT_RECORD_LEN]u8
+    var record = grant_record(sample_lease())
+    endian_write_u16_le(@record, at, v)
+    record
+
+[[test]]
+fn test_a_grant_record_round_trips() -> i32
+    let lease = sample_lease()
+    let record = grant_record(lease)
+    assert GRANT_RECORD_LEN == 136
+    match lease_of(@record)
+        Some(back) =>
+            assert back.notify == SAMPLE_NOTIFY
+            assert back.notify_len == SAMPLE_NOTIFY_LEN
+            assert back.grant.pair == 1
+            assert back.grant.rx_num == 256 and back.grant.tx_num == 128
+            assert back.grant.rx_notify == 8 and back.grant.tx_notify == 12
+            assert back.grant.csum_offload
+            assert back.grant.dma.rx_ring.virt == lease.grant.dma.rx_ring.virt
+            assert back.grant.dma.tx_ring.iova == PAIR1_TX_RING_IOVA
+            assert back.grant.dma.rx_pool[1].iova == RX_RUN1_IOVA
+            assert back.grant.dma.tx_pool[0].iova == TX_POOL_IOVA
+        None =>
+            assert false, "a record grant_record wrote is read back"
+    0
+
+[[test]]
+fn test_a_grant_record_is_little_endian_rings_first() -> i32
+    let record = grant_record(sample_lease())
+    let b: [u8] = @record
+    assert b[8] == 0x00 and b[11] == 0x50, "the RX ring's IOVA, 0x50000000, second"
+    assert b[16 + 8 + 2] == 0x01 and b[16 + 8 + 3] == 0x50, "the TX ring's IOVA, 0x50010000"
+    assert b[96] == 8 and b[104] == 12, "rx_notify and tx_notify after the six runs"
+    assert b[112] == 0x00 and b[113] == 0x30 and b[117] == 0x7E, "notify"
+    assert b[120] == 0x00 and b[121] == 0x10, "notify_len, 4096"
+    assert b[128] == 1 and b[130] == 0 and b[131] == 1, "pair 1, rx_num 256"
+    assert b[134] == 1 and b[135] == 0, "csum offload, then a zero byte"
+    0
+
+[[test]]
+fn test_lease_of_refuses_a_record_it_would_not_lay_out() -> i32
+    let good = grant_record(sample_lease())
+    let g: [u8] = @good
+    assert lease_of(g[0..GRANT_RECORD_LEN - 1]).is_none(), "short"
+    let pair0 = record_u16(RECORD_PAIR_AT, 0)
+    assert lease_of(@pair0).is_none(), "pair 0 is netd's"
+    let pair2 = record_u16(RECORD_PAIR_AT, 2)
+    assert lease_of(@pair2).is_none(), "pair 2 is not the one granted"
+    let pair_high = record_u16(RECORD_PAIR_AT, 0x8000)
+    assert lease_of(@pair_high).is_none(), "pair 0x8000"
+    let empty = record_u16(RECORD_TX_NUM_AT, 0)
+    assert lease_of(@empty).is_none(), "a TX queue of 0"
+    let huge = record_u16(RECORD_RX_NUM_AT, 512)
+    assert lease_of(@huge).is_none(), "an RX queue of 512"
+    var flag = grant_record(sample_lease())
+    flag[RECORD_FLAG_AT] = 2
+    assert lease_of(@flag).is_none(), "a flag of 2"
+    var tail = grant_record(sample_lease())
+    tail[RECORD_PAD_AT] = 1
+    assert lease_of(@tail).is_none(), "the last byte set"
+    0
+
+[[test]]
+fn test_lease_of_refuses_a_doorbell_outside_the_notify_window() -> i32
+    let last: u64 = SAMPLE_NOTIFY_LEN - NOTIFY_LEN as u64
+    let rx_last = record_u64(RECORD_RX_NOTIFY_AT, last)
+    assert lease_of(@rx_last).is_some(), "the window's last doorbell"
+    let rx_past = record_u64(RECORD_RX_NOTIFY_AT, last + 1)
+    assert lease_of(@rx_past).is_none(), "an RX doorbell running past the window"
+    let tx_past = record_u64(RECORD_TX_NOTIFY_AT, last + 1)
+    assert lease_of(@tx_past).is_none(), "a TX doorbell running past the window"
+    let rx_huge = record_u64(RECORD_RX_NOTIFY_AT, 0xFFFF_FFFF_FFFF_FFF0)
+    assert lease_of(@rx_huge).is_none(), "an RX doorbell that wraps the address"
+    let tx_huge = record_u64(RECORD_TX_NOTIFY_AT, 0xFFFF_FFFF_FFFF_FFF0)
+    assert lease_of(@tx_huge).is_none(), "a TX doorbell that wraps the address"
+    let short = record_u64(RECORD_NOTIFY_LEN_AT, NOTIFY_LEN as u64 - 1)
+    assert lease_of(@short).is_none(), "a window shorter than one doorbell"
+    let none = record_u64(RECORD_NOTIFY_LEN_AT, 0)
+    assert lease_of(@none).is_none(), "no window"
+    0
+
+[[test]]
+fn test_lease_of_refuses_a_notify_window_outside_user_space() -> i32
+    let kernel = record_u64(RECORD_NOTIFY_AT, 0xFFFF_8000_0000_0000)
+    assert lease_of(@kernel).is_none(), "a kernel address"
+    let at_end = record_u64(RECORD_NOTIFY_AT, USER_VA_END)
+    assert lease_of(@at_end).is_none(), "the first address past user space"
+    let straddles = record_u64(RECORD_NOTIFY_AT, USER_VA_END - SAMPLE_NOTIFY_LEN + 1)
+    assert lease_of(@straddles).is_none(), "a window that runs past user space"
+    let fits = record_u64(RECORD_NOTIFY_AT, USER_VA_END - SAMPLE_NOTIFY_LEN)
+    assert lease_of(@fits).is_some(), "a window that ends at user space's end"
+    let wide = record_u64(RECORD_NOTIFY_LEN_AT, 0xFFFF_FFFF_FFFF_F000)
+    assert lease_of(@wide).is_none(), "a window wider than user space"
+    0
+
+[[test]]
+fn test_grant_runs_lists_rings_then_pools() -> i32
+    let runs = grant_runs(sample_lease().grant)
+    assert runs[0].iova == PAIR1_RX_RING_IOVA and runs[1].iova == PAIR1_TX_RING_IOVA
+    assert runs[2].iova == RX_POOL_IOVA and runs[3].iova == RX_RUN1_IOVA
+    assert runs[4].iova == TX_POOL_IOVA and runs[5].iova == TX_RUN1_IOVA
     0

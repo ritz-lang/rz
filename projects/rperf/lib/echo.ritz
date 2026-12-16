@@ -1,0 +1,130 @@
+# echo: the UDP request/response server's answer to one Ethernet frame,
+# built in place, for a server that owns a NIC queue and runs no stack
+# (harland docs/NETWORK_FASTPATH.md section 2, tier 2).
+#
+# The reply is the request with both ends swapped: the Ethernet
+# addresses, the IPv4 addresses and the UDP ports. Swapping pairs leaves
+# both checksums as they were (the ones' complement sum does not depend on
+# the order), so nothing is recomputed.
+
+import ritzlib.endian { endian_read_u16_be }
+import nic.nic { Queue, RxFrame, TxFrame, BURST_MAX }
+
+const ETH_LEN: i64 = 14
+const ETHERTYPE_AT: i64 = 12
+const ETHERTYPE_IPV4: u16 = 0x0800
+const IPV4_MIN_HEADER: i64 = 20
+const IPV4_VERSION: u8 = 4
+const IPV4_VERSION_SHIFT: u8 = 4             # the version is the first byte's high nibble
+const IHL_MASK: u8 = 0x0F                    # the header length, the low nibble
+const IHL_UNIT: i64 = 4                      # IHL counts 32-bit words
+const IPV4_TOTAL_LEN_AT: i64 = 2
+const IP_PROTO_AT: i64 = 9
+const IP_SRC_AT: i64 = 12
+const IP_FLAGS_AT: i64 = 6
+const IP_MORE_FRAGMENTS: u8 = 0x20
+const IP_OFFSET_HIGH: u8 = 0x1F
+const IPPROTO_UDP: u8 = 17
+const UDP_LEN: i64 = 8
+const UDP_SRC_PORT_AT: i64 = 0
+const UDP_DST_PORT_AT: i64 = 2
+const UDP_LEN_AT: i64 = 4
+const UDP_PORT_LEN: i64 = 2
+const MAC_LEN: i64 = 6
+const ADDR_LEN: i64 = 4
+
+# What a frame asks of the server.
+pub enum Echo
+    Reply(i64)                       # the reply is in `out`, this many bytes
+    Stop                             # an empty datagram to the port: the client is done
+    Foreign                          # not a whole UDP/IPv4 datagram to the port
+
+fn swap(b: [u8], a: i64, c: i64, n: i64)
+    for i in 0..n
+        let t: u8 = b[a + i]
+        b[a + i] = b[c + i]
+        b[c + i] = t
+
+# The answer to `frame` for a server on UDP `port`: the reply built in
+# `out` (at least frame.len bytes) when it is a datagram to the port with
+# a payload, Stop when its payload is empty, Foreign otherwise (another
+# port or protocol, a fragment, a truncated or inconsistent header).
+pub fn udp_echo(frame: [u8], port: u16, out: [u8]) -> Echo
+    if frame.len < ETH_LEN + IPV4_MIN_HEADER + UDP_LEN
+        return Echo.Foreign
+    if endian_read_u16_be(frame, ETHERTYPE_AT) != ETHERTYPE_IPV4
+        return Echo.Foreign
+    let ip: i64 = ETH_LEN
+    let version_ihl: u8 = frame[ip]
+    let ihl: i64 = ((version_ihl & IHL_MASK) as i64) * IHL_UNIT
+    if (version_ihl >> IPV4_VERSION_SHIFT) != IPV4_VERSION or ihl < IPV4_MIN_HEADER
+        return Echo.Foreign
+    if frame[ip + IP_PROTO_AT] != IPPROTO_UDP
+        return Echo.Foreign
+    let flags: u8 = frame[ip + IP_FLAGS_AT]
+    let more_or_offset: bool = (flags & (IP_MORE_FRAGMENTS | IP_OFFSET_HIGH)) != 0
+    let fragment: bool = more_or_offset or frame[ip + IP_FLAGS_AT + 1] != 0
+    let ip_total: i64 = endian_read_u16_be(frame, ip + IPV4_TOTAL_LEN_AT) as i64
+    let udp: i64 = ip + ihl
+    if fragment or ip_total < ihl + UDP_LEN or ip + ip_total > frame.len
+        return Echo.Foreign
+    if endian_read_u16_be(frame, udp + UDP_DST_PORT_AT) != port
+        return Echo.Foreign
+    let udp_total: i64 = endian_read_u16_be(frame, udp + UDP_LEN_AT) as i64
+    if udp_total < UDP_LEN or udp_total > ip_total - ihl
+        return Echo.Foreign
+    if udp_total == UDP_LEN
+        return Echo.Stop
+    let n: i64 = ip + ip_total
+    if out.len < n
+        return Echo.Foreign
+    for i in 0..n
+        out[i] = frame[i]
+    swap(out, 0, MAC_LEN, MAC_LEN)
+    swap(out, ip + IP_SRC_AT, ip + IP_SRC_AT + ADDR_LEN, ADDR_LEN)
+    swap(out, udp + UDP_SRC_PORT_AT, udp + UDP_DST_PORT_AT, UDP_PORT_LEN)
+    Echo.Reply(n)
+
+# What the server's bursts have seen, added up.
+pub struct EchoTally
+    replies: i64                     # requests answered
+    foreign: i64                     # frames on the queue not for the port
+    unanswered: i64                  # frames left unread: no TX buffer was free
+    stopped: bool                    # the client's empty datagram came
+
+pub fn echo_tally() -> EchoTally
+    EchoTally { replies: 0, foreign: 0, unanswered: 0, stopped: false }
+
+# One rx_burst on `q`: each request to `port` answered from a TX buffer of
+# its own, the rest counted, every RX buffer released and one kick. The
+# frames the burst took (0 when the queue was empty).
+pub fn echo_burst<Q: Queue>(q: @&Q, port: u16, tally: @&EchoTally) -> i64
+    var frames: [BURST_MAX]RxFrame
+    let slots: [RxFrame] = @frames
+    let n: i64 = q.rx_burst(slots)
+    for i in 0..n
+        let request: [u8] = frames[i].bytes
+        let tx: TxFrame = match q.tx_buffer()
+            Some(t) => t
+            None =>
+                tally.unanswered += 1
+                continue
+        match udp_echo(request, port, tx.bytes)
+            Echo.Reply(len) =>
+                let reply: [1]TxFrame = [TxFrame {
+                    bytes: tx.bytes[0..len],
+                    token: tx.token,
+                    csum_start: 0,
+                    csum_off: 0,
+                }]
+                q.tx_burst(@reply)
+                tally.replies += 1
+            Echo.Stop =>
+                q.tx_return(tx)
+                tally.stopped = true
+            Echo.Foreign =>
+                q.tx_return(tx)
+                tally.foreign += 1
+    q.rx_release(slots[0..n])
+    q.kick()
+    n

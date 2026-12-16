@@ -98,6 +98,9 @@ NON_BLOCKING = {
     # CapInfo: copies one entry of the caller's own table (a handle's type,
     # rights and object: ritzlib.cap's is_type, cap_type, rights) and returns.
     "CapInfo",
+    # QueueGrant (0x80B): maps one queue pair into a QUEUE holder, records
+    # the share and returns; netd calls it when it grants APP_QUEUE.
+    "QueueGrant",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

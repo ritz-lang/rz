@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -37,6 +37,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
 | `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
 | `/sys/proc/<pid>/home` | File | ProcHome | the index of the CPU it is homed on, set at spawn; its user code runs only there |
+| `/sys/proc/<pid>/syscalls` | File | ProcSyscalls | syscalls it has made since it started; flat while it busy-polls |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, isolated, forwards |
@@ -106,8 +107,11 @@ each frame mapped into, faulted into or cleared from its address space
 (`mm/vmm.ritz`, "Resident pages"), and skips MMIO and shared memory, which
 is not the process's to free. `io_read_bytes` and `io_write_bytes` count
 what read and write on its file descriptors moved; pipes, ptys and the
-console are not files and do not count. All four are totals: a monitor
-takes the difference of two reads for a rate.
+console are not files and do not count. `/sys/proc/<pid>/syscalls` is
+every syscall the process has made that reached a handler, local or
+forwarded (`syscall/dispatch.ritz` counts it on the process's row): a
+server that busy-polls its own queue reads the same value twice. All five
+are totals: a monitor takes the difference of two reads for a rate.
 `/sys/pci/<addr>/irq` is the function's interrupt
 line from config space (`0xff` when firmware assigned none); a device using
 MSI-X raises its own vectors instead. `/sys/irq/<n>/count` counts each

@@ -31,9 +31,9 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_PORT, APP_PUBLISH, AppPublishReq, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_PORT, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, AppKeepalive, APP_PORT, APP_PUBLISH, APP_QUEUE, AppPublishReq, APP_REQ_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_PORT, EV_QUEUE, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX }
-import libnet.error { NetError, net_error, Lx0Error, lx0_error, ERRNO_NFILE }
+import libnet.error { NetError, net_error, Lx0Error, lx0_error, QueueRefusal, queue_refusal, ERRNO_NFILE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
 
@@ -232,6 +232,13 @@ pub enum PortOutcome
     Port(Ipv4Addr)
     Pending
     Failed(Lx0Error)
+
+# What net_queue got: the grant record's length, copied into the caller's
+# buffer; not yet; or why netd refused it.
+pub enum QueueResult
+    Granted(u32)
+    Pending
+    Refused(QueueRefusal)
 
 # The transport a published host port forwards.
 pub enum PublishProto
@@ -1158,6 +1165,24 @@ impl NetExchange
         if ev.kind == EV_ERROR
             return PortOutcome.Failed(lx0_error(ev.status as i32))
         PortOutcome.Failed(Lx0Error.Io)
+
+    # `APP_QUEUE`: the NIC's spare queue pair for this process, with flows
+    # to `port` steered to it (harland docs/NETWORK_FASTPATH.md section 2,
+    # tier 2). Granted(len): the grant record, `len` bytes of `dst`, for
+    # nic.virtio lease_of; the pair is already mapped into this process.
+    # Refused says why not (QueueRefusal); Io when netd is gone.
+    pub fn net_queue(self: @&NetExchange, port: u16, dst: @&AppBytes) -> QueueResult
+        let empty: [0]u8 = []
+        let ev = match self.pump(APP_QUEUE, port, app_addr_none(), @empty)
+            Pump.Reply(e) => e
+            Pump.Pending => return QueueResult.Pending
+            Pump.Gone => return QueueResult.Refused(QueueRefusal.Io)
+        if ev.kind == EV_QUEUE
+            *dst = ev.bytes
+            return QueueResult.Granted(ev.length)
+        if ev.kind == EV_ERROR and ev.status < 0
+            return QueueResult.Refused(queue_refusal(ev.status as i32))
+        QueueResult.Refused(QueueRefusal.Io)
 
     # `APP_PUBLISH`: forward host port `host_port` to `inside`, a bridge
     # port's address and port (`-p host:inside`). Needs the right to listen

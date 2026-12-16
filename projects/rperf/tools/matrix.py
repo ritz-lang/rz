@@ -746,6 +746,44 @@ def run_native_lx(b: Bench, mode: str, shell: ShellGuest) -> list[dict]:
     return runs
 
 
+# The tier 2 rows' rig (tools/test_queue_boot.sh): one boot serves both,
+# the queue server on 5201 and netd's on 5202.
+MQ_TOPOLOGY = "two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU"
+QUEUE_BOOT = TOOLS_DIR / "test_queue_boot.sh"
+MQ_PORTS = {"harland-linux-queue": 5201, "harland-linux-mq": 5202}
+FAIL_LINE_RE = re.compile(r"^FAIL: (.+)$", re.MULTILINE)
+
+
+def queue_rig(b: Bench) -> tuple[Path, list[str]]:
+    """test_queue_boot.sh's logs, from its one boot per matrix run, and the
+    checks it failed."""
+    work = b.scratch / "queue-rig"
+    report = work / "test.log"
+    if not report.is_file():
+        work.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, SKIP_BUILD="1", KEEP_WORK=str(work), OS_PROFILE=b.kernel.parent.name,
+                   RPERF_SECONDS=str(b.seconds), RPERF_SIZE=str(b.size))
+        b.note(f"=== the tier 2 rig: {QUEUE_BOOT.name} ===")
+        done = subprocess.run(["bash", str(QUEUE_BOOT)], env=env, capture_output=True, text=True,
+                              check=False, timeout=b.boot_timeout + 4 * b.seconds + 600)
+        report.write_text(done.stdout + done.stderr, encoding="utf-8")
+        if done.returncode == 3:
+            raise SetupError(f"{QUEUE_BOOT.name}: {done.stderr.strip()[-300:]}")
+    return work, FAIL_LINE_RE.findall(report.read_text(encoding="utf-8"))
+
+
+def run_harland_linux_mq(b: Bench, mode: str, port: int) -> list[dict]:
+    """host Linux → Harland UDP request/response on the two-queue NIC; a
+    failed check of the rig's boot test fails the run, numbers or not."""
+    work, failed = queue_rig(b)
+    log = work / f"client-{port}.log"
+    run = outcome(mode, "host Linux → Harland", log.read_text(errors="replace") if log.is_file() else "", "")
+    if failed and run["status"] == "ok":
+        run["status"] = "fail"
+        run["why"] = "; ".join(failed)
+    return [run]
+
+
 @dataclass(frozen=True)
 class Row:
     key: str
@@ -755,6 +793,7 @@ class Row:
     correctness_only: bool = False
     tcg_cpu: str | None = None      # the row runs under TCG with this CPU
     lx_net: str | None = None       # the lx tier (LX_NET) the row's guest sockets take
+    modes: tuple[str, ...] = MODES  # what the row measures
 
 
 ROWS = (
@@ -769,6 +808,11 @@ ROWS = (
     Row("native-lx-2g", "Harland native ↔ lx guest", "2g",
         "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
         correctness_only=True, tcg_cpu=LX_TCG_CPU, lx_net="2g"),
+    Row("harland-linux-queue", "Harland ↔ host Linux", "2",
+        f"{MQ_TOPOLOGY}: rperf on a queue pair of its own", modes=("udp-rr",)),
+    Row("harland-linux-mq", "Harland ↔ host Linux", "1",
+        f"{MQ_TOPOLOGY}: rperf on netd, beside a busy-polling tier 2 server on an unisolated CPU",
+        modes=("udp-rr",)),
 )
 ROW_BY_KEY = {r.key: r for r in ROWS}
 
@@ -793,6 +837,8 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
                     got = run_linux_loopback(b, mode)
                 elif row.key == "harland-linux":
                     got = run_harland_linux(b, mode)
+                elif row.key in MQ_PORTS:
+                    got = run_harland_linux_mq(b, mode, MQ_PORTS[row.key])
                 elif row.lx_net is not None:
                     assert shell is not None
                     got = run_native_lx(b, mode, shell)
@@ -870,7 +916,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     for key in keys:
         row = ROW_BY_KEY[key]
         started = _dt.datetime.now(_dt.timezone.utc)
-        runs = run_row(b, row, modes)
+        runs = run_row(b, row, tuple(m for m in modes if m in row.modes))
         doc = {
             "schema": SCHEMA,
             "row": row.key,

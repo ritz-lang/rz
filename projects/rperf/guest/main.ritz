@@ -23,8 +23,8 @@ import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis, now_nanos }
 import boot_abi.cmdline { cmdline_init_words }
 import libnet.attach { link_mtu }
-import libnet.client { BindResult, Datagram, NetExchange, RecvResult, SendResult, socket_of }
-import libnet.error { NetError }
+import libnet.client { BindResult, Datagram, NetExchange, QueueResult, RecvResult, SendResult, socket_of }
+import libnet.error { NetError, QueueRefusal }
 import libnet.records { net_addr }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.session { Session }
@@ -32,6 +32,7 @@ import libnet.tcp { TcpListener, TcpStream }
 import lib.hist { Histogram, LatencyReport, cycles_per_packet, emit_latency, percentiles, report_of, samples_new }
 import lib.plan { Plan, PlanError, Role, RunKind, Transport, parse_plan, MAX_RR_SIZE }
 import lib.summary { Summary, print_listening }
+import queue { QueueRun, serve_queue }
 import lib.xfer { Pipe, XferError, EmptyStep, RecvPhase, drain, empty_step, recv_counted, send_counted, wait_expired }
 
 # One read or write. A buffer the size of the exchange ring does not fit
@@ -534,6 +535,41 @@ fn udp_rr_client(plan: Plan, host: Ipv4Addr) -> i32
     let total: i64 = cycles_between(c0, read_tsc())
     finish_guest(Transport.Udp, @plan, @&samples, started, total)
 
+# The grant record for a queue pair with `port` steered to it, `n` bytes
+# of `dst`; or why netd refused it (Io when it never answered).
+fn request_queue(port: u16, dst: @&AppBytes) -> Result<i64, QueueRefusal>
+    let started: i64 = now_millis()
+    loop
+        if stalled(started)
+            return Err(QueueRefusal.Io)
+        match g_exchange.net_queue(port, dst)
+            QueueResult.Granted(n) => return Ok(n as i64)
+            QueueResult.Pending =>
+                wake()
+                park()
+            QueueResult.Refused(why) => return Err(why)
+
+# `-s --rr udp --queue`: the server on a queue pair of its own, then its
+# tally and the system calls it made in the steady state.
+fn udp_queue_serve(plan: Plan) -> i32
+    let port: u16 = plan.port as u16
+    var record: AppBytes = [0; 2048]
+    let n: i64 = match request_queue(port, @&record)
+        Ok(len) => len
+        Err(why) =>
+            eprint("rperf: no queue pair: {why.message()}\n")
+            return 1
+    let raw: [u8] = @record
+    let run: QueueRun = match serve_queue(raw[0..n], port)
+        Ok(r) => r
+        Err(e) =>
+            eprint("rperf: {e.message()}\n")
+            return 1
+    let t = run.tally
+    let steady: i64 = run.steady_syscalls
+    print("rperf: queue served {t.replies}, foreign {t.foreign}, unanswered {t.unanswered}, steady-state syscalls {steady}\n")
+    0
+
 fn run_latency(plan: Plan, transport: Transport) -> i32
     match transport
         Transport.Tcp =>
@@ -550,7 +586,10 @@ fn execute(plan: Plan) -> i32
         Ok(_) => pass
         Err(e) => return fail(e)
     match plan.kind
-        RunKind.Latency(transport) => return run_latency(plan, transport)
+        RunKind.Latency(transport) =>
+            if plan.queue
+                return udp_queue_serve(plan)
+            return run_latency(plan, transport)
         RunKind.Throughput => pass
     match plan.role
         Role.Listen =>
