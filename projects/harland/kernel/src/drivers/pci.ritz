@@ -12,6 +12,8 @@
 import klog { klog, klog_dec, klog_hex, klog_hex_width }
 import io { outl, inl }
 import mm.vmm { vmm_map_mmio, vmm_ensure_mapped }
+import ritzlib.option { Option }
+import drivers.sriov { ConfigSpace }
 import drivers.pci_ecam { mcfg_parse, mcfg_count, mcfg_seg, mcfg_base, mcfg_bus_start, mcfg_bus_end, mcfg_find, ecam_bus_phys, pci_sid, pci_bus_mark, pci_bus_unreached }
 
 # ============================================================================
@@ -76,6 +78,10 @@ pub const ENA_DEVICE_RESRV0: u16 = 0x0051   # Reserved
 # -device e1000e, and the X99 desktop's PCH LAN.
 pub const E1000E_DEVICE_82574L: u16 = 0x10D3
 pub const E1000E_DEVICE_I218V: u16 = 0x15A1
+
+# Intel 82576 (igb), QEMU's -device igb: the physical function. Its VFs'
+# device ID is its SR-IOV capability's to say.
+pub const IGB_DEVICE_82576: u16 = 0x10C9
 
 # BAR type masks
 const PCI_BAR_TYPE_MASK: u32 = 0x01
@@ -171,6 +177,8 @@ fn pci_config_address(bus: u8, device: u8, func: u8, offset: u8) -> u32
 # time it is reached, not a whole segment's 256 MiB up front; slot
 # entry * 256 + bus holds its kernel virtual address (0 = not yet mapped).
 var pci_ecam_on: bool = false
+# One function's config space, extended space included (ECAM).
+const PCI_CONFIG_SPACE_LEN: u16 = 0x1000
 var pci_ecam_bus_virt: [2048]u64       # PCI_MCFG_MAX * 256
 
 # Kernel virtual address of register `reg` of seg/bus:dev.func through ECAM,
@@ -268,6 +276,43 @@ pub fn pci_dev_write_config32(dev: *PciDevice, offset: u8, value: u32)
 
 pub fn pci_dev_write_config16(dev: *PciDevice, offset: u8, value: u16)
     pci_seg_write_config16((*dev).segment, (*dev).bus, (*dev).device, (*dev).function, offset, value)
+
+# Config dword at `offset` (dword-aligned, below 0x1000) of the device,
+# extended space included: ECAM only, so None without it, or for an offset
+# past the function's 4 KiB.
+pub fn pci_dev_ext_read32(dev: *PciDevice, offset: u16) -> Option<u32>
+    if not pci_ecam_on or offset >= PCI_CONFIG_SPACE_LEN
+        return None
+    let va: u64 = pci_dev_ecam_virt(dev, offset)
+    if va == 0
+        return None
+    Some(volatile_load(va as *u32))
+
+# ... and written: false where pci_dev_ext_read32 is None.
+pub fn pci_dev_ext_write32(dev: *PciDevice, offset: u16, value: u32) -> bool
+    if not pci_ecam_on or offset >= PCI_CONFIG_SPACE_LEN
+        return false
+    let va: u64 = pci_dev_ecam_virt(dev, offset)
+    if va == 0
+        return false
+    volatile_store(va as *u32, value)
+    true
+
+# The ECAM address of `dev`'s config dword at `offset`; 0 when unmapped.
+fn pci_dev_ecam_virt(dev: *PciDevice, offset: u16) -> u64
+    let bdf_dev: u32 = dev.device as u32
+    pci_ecam_virt(dev.segment as u32, dev.bus as u32, bdf_dev, dev.function as u32, offset as u32)
+
+# A device's whole config space as drivers.sriov reads it.
+pub struct PciConfig
+    dev: *PciDevice
+
+impl ConfigSpace for PciConfig
+    fn rd32(self: @PciConfig, off: u16) -> Option<u32>
+        pci_dev_ext_read32(self.dev, off)
+
+    fn wr32(self: @&PciConfig, off: u16, v: u32) -> bool
+        pci_dev_ext_write32(self.dev, off, v)
 
 # The device's requester ID: segment << 16 | bus << 8 | device << 3 | function
 # (the IOMMU's device table / source-ID key).
@@ -713,13 +758,75 @@ pub fn pci_find_e1000e() -> Option<*PciDevice>
         return None
     Some(pch)
 
+# The first igb physical function, if any.
+pub fn pci_find_igb() -> Option<*PciDevice>
+    let dev: *PciDevice = pci_find_device(PCI_VENDOR_INTEL, IGB_DEVICE_82576)
+    if dev == 0 as *PciDevice
+        return None
+    Some(dev)
+
 # The NIC a translating boot hands /bin/netd: one per boot, a virtio-net
-# before an e1000e (docs/E1000E.md "One netd, chosen at boot"), if any.
+# before an e1000e before an igb (docs/E1000E.md "One netd, chosen at
+# boot"), if any.
 pub fn pci_find_ring_nic() -> Option<*PciDevice>
     let vnet: *PciDevice = pci_find_virtio(VIRTIO_DEVICE_NET)
     if vnet != 0 as *PciDevice
         return Some(vnet)
-    pci_find_e1000e()
+    match pci_find_e1000e()
+        Some(e) => Some(e)
+        None => pci_find_igb()
+
+# A routing ID's fields: bus << 8 | device << 3 | function.
+pub const RID_BUS_SHIFT: u16 = 8
+pub const RID_DEV_SHIFT: u16 = 3
+pub const RID_DEV_MASK: u16 = 0x1F
+pub const RID_FN_MASK: u16 = 0x7
+
+# `dev`'s routing ID.
+pub fn pci_dev_rid(dev: *PciDevice) -> u16
+    let devfn: u16 = (dev.device as u16 << RID_DEV_SHIFT) | dev.function as u16
+    (dev.bus as u16 << RID_BUS_SHIFT) | devfn
+
+# Record a virtual function that `pf`'s SR-IOV capability enabled after
+# enumeration, at routing ID `rid` in `pf`'s segment: device `vf_device`
+# under `pf`'s vendor (a VF's own Vendor and Device ID registers read all
+# ones), its class from its own config space. Its BARs are empty: the
+# caller fills them from the PF's VF BARs. The record already there for
+# `rid`, if any. None when the table is full.
+pub fn pci_vf_register(pf: *PciDevice, rid: u16, vf_device: u16) -> Option<*PciDevice>
+    let bus: u8 = (rid >> RID_BUS_SHIFT) as u8
+    let device: u8 = ((rid >> RID_DEV_SHIFT) & RID_DEV_MASK) as u8
+    let func: u8 = (rid & RID_FN_MASK) as u8
+    for i in 0..pci_device_count
+        let known: *PciDevice = @pci_devices[i]
+        if known.segment == pf.segment and pci_dev_rid(known) == rid
+            return Some(known)
+    if pci_device_count >= PCI_MAX_DEVICES
+        pci_devices_dropped = pci_devices_dropped + 1
+        return None
+    let seg: u16 = pf.segment
+    var dev: PciDevice
+    dev.segment = seg
+    dev.bus = bus
+    dev.device = device
+    dev.function = func
+    dev.vendor_id = pf.vendor_id
+    dev.device_id = vf_device
+    dev.class_code = pci_seg_read_config8(seg, bus, device, func, PCI_REG_CLASS)
+    dev.subclass = pci_seg_read_config8(seg, bus, device, func, PCI_REG_SUBCLASS)
+    dev.prog_if = pci_seg_read_config8(seg, bus, device, func, PCI_REG_PROG_IF)
+    dev.revision = pci_seg_read_config8(seg, bus, device, func, PCI_REG_REVISION)
+    dev.header_type = PCI_HEADER_TYPE_DEVICE
+    dev.interrupt_line = 0
+    dev.interrupt_pin = 0
+    for b in 0..6
+        dev.bar[b] = 0
+        dev.bar_size[b] = 0
+        dev.bar_is_io[b] = 0
+        dev.bar_is_64bit[b] = 0
+    pci_devices[pci_device_count] = dev
+    pci_device_count = pci_device_count + 1
+    Some(@pci_devices[pci_device_count - 1])
 
 # Find the Nth VirtIO device of a given type (0-indexed), matching both its
 # transitional and its modern-only PCI device ID

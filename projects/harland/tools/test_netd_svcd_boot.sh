@@ -13,10 +13,21 @@
 #   - the kernel did not restart netd itself: svcd owns it;
 #   - no panic, exception or kernel complaint.
 #
+# With NIC=igb the NIC is QEMU's 82576 (`-device igb`) and netd runs on its
+# physical function, so the pings are tier 1 traffic on the PF
+# (docs/NETWORK_FASTPATH.md section 5). The igb checks besides:
+#
+#   - the kernel probed the 82576, enabled 2 VFs on its SR-IOV capability
+#     and put each in a DMA domain of its own with an MSI-X vector of its
+#     own;
+#   - netd brought the PF up and gave both VFs distinct MACs, neither the
+#     PF's, read back from the switch's RAR entries, once per netd start.
+#
 #   bash projects/harland/tools/test_netd_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
 #   COMPILER=ritz1 ...        which OS image (default ritz1_bootstrap)
+#   NIC=igb ...               the 82576 with SR-IOV instead of a virtio-net
 #
 # Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
 # missing (a SETUP ERROR).
@@ -45,6 +56,12 @@ fi
 . "$SCRIPT_DIR/accel.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
+NIC="${NIC:-virtio}"
+case "$NIC" in
+    virtio) nic_args=(-device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on) ;;
+    igb)    nic_args=(-device igb,netdev=net0,romfile=) ;;
+    *)      setup_error "NIC must be virtio or igb, not $NIC" ;;
+esac
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
@@ -86,7 +103,7 @@ done
 
 SERIAL="$WORK/serial.log"
 : >"$SERIAL"
-echo "=== Boot: mode=services, svcd supervising netd and netd_check, timeout ${TIMEOUT}s"
+echo "=== Boot: mode=services, svcd supervising netd and netd_check on a $NIC NIC, timeout ${TIMEOUT}s"
 qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
@@ -96,7 +113,7 @@ qemu-system-x86_64 -audio none \
     -drive "format=raw,file=fat:rw:$WORK/esp" \
     -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
-    -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
+    "${nic_args[@]}" \
     -netdev user,id=net0 \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
 QEMU_PID=$!
@@ -146,9 +163,36 @@ configured=$(grep -ac "^\[netd\] configured " "$LOG")
 [ "$configured" -ge 2 ] || fail "netd configured a lease $configured time(s), not once per start"
 has "[net] netd restart" && fail "the kernel restarted netd, which svcd owns"
 
+# igb_checks: the 82576's SR-IOV lines, the kernel's and netd's.
+igb_checks() {
+    grep -aqE "\[igb\] Probing 8086:10C9 at " "$LOG" || fail "the kernel did not probe the 82576"
+    has "[igb] SR-IOV: 2 of " || fail "the kernel did not enable 2 VFs"
+    mapfile -t doms < <(sed -n 's/.*\[igb\] VF [01] at [^:]*:[^:]*: DMA domain \([0-9]*\), MSI-X vector \([0-9]*\).*/\1 \2/p' "$LOG")
+    if [ "${#doms[@]}" -ne 2 ]; then
+        fail "the kernel logged ${#doms[@]} VF domains, not 2"
+    else
+        [ "${doms[0]% *}" != "${doms[1]% *}" ] || fail "both VFs are in DMA domain ${doms[0]% *}"
+        [ "${doms[0]#* }" != "${doms[1]#* }" ] || fail "both VFs have MSI-X vector ${doms[0]#* }"
+    fi
+    ups=$(grep -ac "^\[igb\] up: MAC published, 31 RX buffers posted" "$LOG")
+    [ "$ups" -ge 2 ] || fail "netd brought the PF up $ups time(s), not once per start"
+    mac0=$(sed -n 's/^\[igb\] VF 0: MAC \([0-9a-f:]*\),.*/\1/p' "$LOG" | head -1)
+    mac1=$(sed -n 's/^\[igb\] VF 1: MAC \([0-9a-f:]*\),.*/\1/p' "$LOG" | head -1)
+    [ -n "$mac0" ] && [ -n "$mac1" ] || fail "netd did not give both VFs a MAC"
+    [ "$mac0" != "$mac1" ] || fail "both VFs have MAC $mac0"
+    for m in "$mac0" "$mac1"; do
+        [ "$m" != "52:54:00:12:34:56" ] || fail "a VF has the PF's MAC"
+    done
+    vfs_up=$(grep -ac "^\[igb\] 2 VFs up" "$LOG")
+    [ "$vfs_up" -ge 2 ] || fail "netd set the VFs up $vfs_up time(s), not once per start"
+    has "[igb] VF 0 refused" && fail "netd's VF 0 settings were refused"
+    has "[igb] VF 1 refused" && fail "netd's VF 1 settings were refused"
+}
+[ "$NIC" = igb ] && igb_checks
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, netd, netd_check, net, init) ---"
-    grep -aE "^\[(svcd|netd|netd_check|net|init)\]" "$LOG" | tail -n 80
+    grep -aE "^\[(svcd|netd|netd_check|net|init|igb)\]" "$LOG" | tail -n 80
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
     echo "--- qemu ---"
@@ -157,4 +201,5 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: svcd started netd from its manifest and netd's ping reached 10.0.2.2"
 echo "PASS: netd killed through KILL on its job came back under svcd, not the kernel, and served again"
+[ "$NIC" = igb ] && echo "PASS: the 82576's PF carried the pings; 2 VFs in DMA domains of their own got distinct MACs ($mac0, $mac1)"
 exit 0

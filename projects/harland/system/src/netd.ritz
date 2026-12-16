@@ -10,7 +10,9 @@
 # object), the link page, and the frame object while the kernel holds the
 # seat. The NIC's driver is a library here, behind the Queue and
 # NicControl traits (nic.nic): nic.virtio for a virtio-net, nic.e1000e for
-# an e1000e (docs/E1000E.md "One netd, chosen at boot"). The kernel keeps
+# an e1000e (docs/E1000E.md "One netd, chosen at boot"), nic.igb for an
+# 82576's physical function, whose SR-IOV virtual functions netd configures
+# but never drives (docs/NETWORK_FASTPATH.md section 2). The kernel keeps
 # PCI, bus mastering, the MSI-X table and the IDT.
 #
 #   0. Holding a DEVICE capability, take the NIC (ritzlib.driver
@@ -25,7 +27,9 @@
 #      pools, and bring it up: VirtioNic.up resets, negotiates
 #      (VIRTIO_F_ACCESS_PLATFORM: DMA through the domain) and sets
 #      DRIVER_OK; E1000eNic.up resets the MAC, reads its address, lays the
-#      rings and starts the link. Publish NetInfo on the link page
+#      rings and starts the link; IgbNic.up does the same for the PF in its
+#      VMDq pool, and each VF the kernel enabled gets its MAC and spoof
+#      checking and is enabled in the switch. Publish NetInfo on the link page
 #      (link_seq 2) and NetPublish it. Steps 4-6 are one loop, generic over
 #      the kind (run<N: Queue + NicControl + ...>): compiled once for each,
 #      with no per-frame dispatch.
@@ -71,6 +75,7 @@
 # (CR4.TSD is clear) and divides by the kernel's calibration, which the
 # address page's ServiceBoot carries.
 
+import ritzlib.ascii { ascii_hex_digit }
 import ritzlib.cap { CapHandle, CAP_TYPE_DEVICE, seed_of_type, sysfs_register }
 import ritzlib.cpu { cpu_relax, read_tsc }
 import ritzlib.driver { device_assign, drv_mmio_map, drv_notify_wait }
@@ -81,7 +86,7 @@ import ritzlib.sched { sched_yield }
 import ritzlib.shm { shm_map_handle, shm_notify }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_of_bytes }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.link { NetInfo, link_publish }
@@ -90,7 +95,7 @@ import driver_abi.wait {
     EVENT_ATTACH, EVENT_SYS, WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
 import netstack.clock { NetClock }
-import nic.nic { Queue, NicControl, DmaRun }
+import nic.nic { Queue, NicControl, DmaRun, MacAddr }
 import nic.virtio {
     VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError,
 }
@@ -98,6 +103,10 @@ import nic.mmio { MmioRegs, Regs }
 import nic.e1000e {
     E1000eNic, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes,
     E1000ePart, e1000e_part, up_error_name, PhyPath
+}
+import nic.igb {
+    IgbNic, IgbDma, IgbMsix, IgbUpError, VfConfig, IGB_RING_USABLE, igb_msix, igb_ring_bytes,
+    igb_pool_bytes, vf_default_mac,
 }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
 import system.netsvc { NetSvc, AppNotify, AppWake, SNTP_CONFIGURED_SERVER, tcp_hold_map }
@@ -221,8 +230,10 @@ var g_service: ServiceBoot
 # The service on its NIC: one of the two runs, chosen at bring-up.
 type VirtioSvc = NetSvc<VirtioNic, NetdClock, ShmWake>
 type E1000eSvc = NetSvc<E1000eNic<MmioRegs>, NetdClock, ShmWake>
+type IgbSvc = NetSvc<IgbNic<MmioRegs>, NetdClock, ShmWake>
 var g_virtio: VirtioSvc
 var g_e1000e: E1000eSvc
+var g_igb: IgbSvc
 var g_seat: FrameSeat
 var g_link_va: u64
 # The link_up of the last NetInfo the kernel took.
@@ -260,6 +271,8 @@ enum InitError
     E1000ePart                       # 18: the record names an e1000e part or interrupt mode netd does not know
     Hold(Errno)                      # 19: the TCP holds would not map
     Assign(Errno)                    # 20: the DEVICE capability did not give it the NIC
+    IgbUp(IgbUpError)                # 21: the igb would not come up
+    IgbIrq                           # 22: no MSI-X, or entries the igb PF cannot use
 
 fn init_status(e: InitError) -> i32
     match e
@@ -274,6 +287,8 @@ fn init_status(e: InitError) -> i32
         InitError.E1000ePart => 18
         InitError.Hold(_) => 19
         InitError.Assign(_) => 20
+        InitError.IgbUp(_) => 21
+        InitError.IgbIrq => 22
 
 # ============================================================================
 # Bring-up: the NIC
@@ -421,6 +436,79 @@ fn e1000e_up(w: DriverWindow) -> Result<(), InitError>
     g_e1000e.nic.log_link()
     Ok(())
 
+# Step 3 on an igb: the PF's BAR0, whole, the rings and pools, IgbNic.up
+# with the VFs the kernel enabled, the first publish, then each VF's
+# settings. A VF netd cannot set stays disabled in the switch, logged; the
+# PF runs on.
+fn igb_up(w: DriverWindow) -> Result<(), InitError>
+    let msix: IgbMsix = match igb_msix(g_boot)
+        Some(m) => m
+        None => return Err(InitError.IgbIrq)
+    let bar0: u64 = match drv_mmio_map(w.handle)
+        Ok(va) => va
+        Err(e) => return Err(InitError.Map(e))
+    let runs = IgbDma {
+        rx_ring: dma(igb_ring_bytes())?,
+        tx_ring: dma(igb_ring_bytes())?,
+        rx_pool: dma(igb_pool_bytes())?,
+        tx_pool: dma(igb_pool_bytes())?
+    }
+    match g_igb.nic.up(MmioRegs { base: bar0 }, msix, g_boot.vf_count as u32, runs)
+        Ok(_) => pass
+        Err(e) =>
+            let why: StrView = e.name()
+            print("[igb] up refused: {why}\n")
+            return Err(InitError.IgbUp(e))
+    publish_up<IgbNic<MmioRegs>>(@&g_igb)?
+    let posted: u32 = IGB_RING_USABLE
+    print("[igb] up: MAC published, {posted} RX buffers posted\n")
+    igb_vfs_up()
+    g_igb.nic.log_link()
+    Ok(())
+
+# Each VF the kernel enabled: a MAC of its own derived from the PF's,
+# untagged, spoof checking on, no rate limit, then enabled in the switch.
+# The log line reads the MAC back from the VF's RAR entry.
+fn igb_vfs_up()
+    let pf: MacAddr = g_igb.nic.link().mac
+    let count: u32 = g_igb.nic.vfs()
+    for vf in 0..count
+        let mac: MacAddr = vf_default_mac(pf, vf)
+        let cfg = VfConfig { mac: mac, vlan: None, spoof_check: true, rate_mbps: None }
+        match g_igb.nic.vf_set(vf, cfg)
+            Ok(_) => log_vf(vf)
+            Err(e) =>
+                let why: StrView = e.name()
+                print("[igb] VF {vf} refused: {why}\n")
+    print("[igb] {count} VFs up\n")
+
+fn log_vf(vf: u32)
+    let mac: MacAddr = match g_igb.nic.vf_mac(vf)
+        Some(m) => m
+        None =>
+            print("[igb] VF {vf}: its MAC did not read back\n")
+            return
+    let text: MacText = mac_text(mac)
+    let shown: StrView = text.view()
+    print("[igb] VF {vf}: MAC {shown}, untagged, spoof check on, line rate\n")
+
+# `mac` as six colon-separated lower-case hex pairs, 52:54:00:12:34:56.
+struct MacText
+    bytes: [17]u8
+
+impl MacText
+    fn view(self: @MacText) -> StrView
+        strview_from_bytes(@self.bytes)
+
+fn mac_text(mac: MacAddr) -> MacText
+    var t: MacText
+    for i in 0..6
+        t.bytes[3 * i] = ascii_hex_digit(mac[i] >> 4, false)
+        t.bytes[3 * i + 1] = ascii_hex_digit(mac[i], false)
+        if i < 5
+            t.bytes[3 * i + 2] = ':'
+    t
+
 # ============================================================================
 # Shared: events, the link, the log
 # ============================================================================
@@ -431,8 +519,9 @@ struct FirstRx
     iova: u64
 
 # What netd's loop asks of its NIC beyond Queue and NicControl. A NIC that
-# keeps no record of its first frame answers None: VirtioNic keeps one, E1000eNic
-# does not (its ring's first slot is rewritten by the refill).
+# keeps no record of its first frame answers None: VirtioNic keeps one,
+# E1000eNic and IgbNic do not (a ring's first slot is rewritten by the
+# refill).
 trait FirstDma
     fn first_dma(self: @Self) -> Option<FirstRx>
 
@@ -444,6 +533,10 @@ impl FirstDma for VirtioNic
 
 impl<R: Regs> FirstDma for E1000eNic<R>
     fn first_dma(self: @E1000eNic<R>) -> Option<FirstRx>
+        None
+
+impl<R: Regs> FirstDma for IgbNic<R>
+    fn first_dma(self: @IgbNic<R>) -> Option<FirstRx>
         None
 
 # The link's state on netd's log, when it comes up or goes down.
@@ -467,6 +560,17 @@ impl<R: Regs> LinkLog for E1000eNic<R>
                 else
                     print("[e1000e] link up, {mbps} Mb/s half duplex\n")
             None => print("[e1000e] link down\n")
+
+impl<R: Regs> LinkLog for IgbNic<R>
+    fn log_link(self: @IgbNic<R>)
+        match self.link_state()
+            Some(l) =>
+                let mbps: u32 = l.mbps()
+                if l.full_duplex
+                    print("[igb] link up, {mbps} Mb/s full duplex\n")
+                else
+                    print("[igb] link up, {mbps} Mb/s half duplex\n")
+            None => print("[igb] link down\n")
 
 fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog>(svc: @NetSvc<N, NetdClock, ShmWake>)
     if g_dma_logged
@@ -933,4 +1037,8 @@ pub fn main(args: Span<StrView>) -> i32
         NicChoice.E1000e(w) =>
             match e1000e_up(w)
                 Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e)
+                Err(e) => init_failed(e)
+        NicChoice.Igb(w) =>
+            match igb_up(w)
+                Ok(_) => run<IgbNic<MmioRegs>>(@&g_igb)
                 Err(e) => init_failed(e)

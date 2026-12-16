@@ -12,9 +12,16 @@ and every layer dispatched statically. Status: design, Indium Hardening epic (#6
   shared-memory rings (`NetAttach`).
 - **The stack is already a Sans-IO library** (`harland/netstack`) and is
   compiled once per NIC type behind the `Queue` and `NicControl` traits. The pieces for placing it are there.
-- There is one RX and one TX queue (virtio-net, e1000e), with no RSS, multiqueue or
-  SR-IOV. AMD-Vi does interrupt remapping only, so an AMD machine falls back to the
+- There is one RX and one TX queue (virtio-net, e1000e, igb), with no RSS or
+  multiqueue. AMD-Vi does interrupt remapping only, so an AMD machine falls back to the
   in-kernel stack.
+- **SR-IOV control plane (F3):** on an 82576 (QEMU `-device igb`) netd drives the
+  physical function from VMDq pool 7, and the kernel enables 2 VFs on its SR-IOV
+  capability, each in a DMA domain of its own with an MSI-X vector of its own
+  (`kernel/src/drivers/igb.ritz`, `sriov.ritz`; `DriverBoot.vf_count`). netd gives each VF
+  its MAC, port VLAN, spoof checking and TX rate and enables it in the switch
+  (`nic/src/igb.ritz` `vf_set`); nothing drives a VF's queues yet (F4).
+  `tools/test_netd_svcd_boot.sh` with `NIC=igb` is its boot test.
 - Measured: under KVM, Harland to Harland rperf moves about 3 GiB/s over a tap with vhost
   on bangerang. Under TCG, UDP echo through netd has a median of 315-439 µs (RING2_NET.md
   rollout). Section 6's results table has throughput and request/response latency for each
