@@ -1,5 +1,6 @@
 # CombinedWrites: writes that land end to end reach the device as one
-# request, in the order they were made, and every read and flush sees them.
+# request, two runs at a time, writes to the same bytes in the order they
+# were made, and every read and flush sees them.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.span { span_from_vec }
@@ -99,18 +100,50 @@ fn test_combined_writes_a_read_sees_held_writes() -> i32
     assert d.device().sim.write_count() == 1, "sent before the read"
     0
 
+# A Dup chunk writes each block to two places: both runs are held, and
+# each reaches the device as one request.
 [[test]]
-fn test_combined_writes_a_write_elsewhere_sends_the_held_run_first() -> i32
+fn test_combined_writes_two_interleaved_runs_reach_the_device_as_two() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    let copy: i64 = 64 * BLOCK
+    for i in 0..3
+        put(@&d, i * BLOCK, (i + 1) as u8)
+        put(@&d, copy + i * BLOCK, (i + 1) as u8)
+    assert d.device().sim.write_count() == 0, "both runs held"
+    flushed(@&d)
+    assert d.device().sim.write_count() == 2, "six blocks, two requests"
+    assert first_byte_at(@&d, 2 * BLOCK) == 3, "the first run landed"
+    assert first_byte_at(@&d, copy + 2 * BLOCK) == 3, "the second run landed"
+    0
+
+[[test]]
+fn test_combined_writes_a_third_place_sends_the_least_recent_run() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
     put(@&d, BLOCK, 2)
     put(@&d, 8 * BLOCK, 3)
-    assert d.device().sim.write_count() == 1, "the first run went out; the new one is held"
+    assert d.device().sim.write_count() == 0, "two places are held"
+    put(@&d, 16 * BLOCK, 4)
+    assert d.device().sim.write_count() == 1, "the first run went out for the third place"
+    put(@&d, 8 * BLOCK + BLOCK, 5)
+    assert d.device().sim.write_count() == 1, "the second run still grows"
+    flushed(@&d)
+    assert d.device().sim.write_count() == 3, "three runs in all"
+    assert first_byte_at(@&d, 9 * BLOCK) == 5, "the grown run landed whole"
+    0
+
+[[test]]
+fn test_combined_writes_a_write_over_a_held_run_sends_it_first() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    put(@&d, 0, 1)
+    put(@&d, BLOCK, 2)
+    put(@&d, 8 * BLOCK, 3)
     put(@&d, 0, 4)
-    assert d.device().sim.write_count() == 2, "a write before the run is elsewhere too"
+    assert d.device().sim.write_count() == 1, "the run under the write went out before it"
     flushed(@&d)
     assert first_byte_at(@&d, 0) == 4, "the later write to block 0 wins"
-    assert first_byte_at(@&d, 8 * BLOCK) == 3, "the middle run landed"
+    assert first_byte_at(@&d, BLOCK) == 2, "the rest of the first run landed"
+    assert first_byte_at(@&d, 8 * BLOCK) == 3, "the other run landed"
     0
 
 [[test]]
@@ -130,9 +163,10 @@ fn test_combined_writes_a_run_stops_at_its_cap() -> i32
 fn test_combined_writes_a_run_that_fails_to_send_fails_the_next_flush() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
+    put(@&d, 8 * BLOCK, 2)
     d.device().sim.set_offline(true)
-    let b: Vec<u8> = block_of(2)
-    match d.write_at(8 * BLOCK, b[0..BLOCK])
+    let b: Vec<u8> = block_of(3)
+    match d.write_at(16 * BLOCK, b[0..BLOCK])
         Ok(_) =>
             assert false, "the held run could not be sent"
         Err(_) => pass
@@ -169,7 +203,10 @@ fn test_combined_writes_a_write_past_the_cap_goes_out_alone() -> i32
         Ok(_) => pass
         Err(_) =>
             assert false, "write"
-    assert d.device().sim.write_count() == 2, "the held block, then the big write, as they are"
+    assert d.device().sim.write_count() == 1, "the big write went out as it is"
+    flushed(@&d)
+    assert d.device().sim.write_count() == 2, "the held block beside it followed"
+    assert first_byte_at(@&d, 0) == 1, "the held block landed"
     0
 
 # `devs` after a format, FILES one-block files and a commit.
