@@ -1,0 +1,128 @@
+# Small PDFs for the page tests: one with a cross-reference table and a
+# nested page tree, one with its objects packed in a compressed object
+# stream and a predicted cross-reference stream.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.compress { Level, zlib_encode }
+import lib.pdf_syntax { push_xref_entry }
+
+# A PDF under construction: its bytes so far and where each object starts.
+pub struct PdfBuilder
+    text: String
+    offsets: Vec<i64>           # object n's offset at n - 1
+
+pub fn pdf_builder() -> PdfBuilder
+    var b: PdfBuilder = PdfBuilder { text: string_new(), offsets: vec_new<i64>() }
+    b.text.push_str("%PDF-1.7\n")
+    b
+
+impl PdfBuilder
+    # The next object, `body` as written.
+    pub fn add(self: @&PdfBuilder, body: StrView)
+        self.offsets.push(self.text.len())
+        let num: i64 = self.offsets.len()
+        format_into(@&self.text, "{num} 0 obj\n{body}\nendobj\n")
+
+    # The file, closed with a cross-reference table.
+    pub fn finish(self: @&PdfBuilder) -> String
+        let xref_at: i64 = self.text.len()
+        let size: i64 = self.offsets.len() + 1
+        format_into(@&self.text, "xref\n0 {size}\n0000000000 65535 f\r\n")
+        for i in 0..self.offsets.len()
+            push_xref_entry(@&self.text, self.offsets[i], 0)
+        format_into(@&self.text, "trailer\n<< /Size {size} /Root 1 0 R >>\n")
+        format_into(@&self.text, "startxref\n{xref_at}\n%%EOF\n")
+        self.text.clone()
+
+# Three pages, 4 0 R, 5 0 R and 6 0 R; the first two under an inner node.
+pub fn three_page_pdf() -> String
+    var b: PdfBuilder = pdf_builder()
+    b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    b.add("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 3 /MediaBox [0 0 612 792] >>")
+    b.add("<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 >>")
+    b.add("<< /Type /Page /Parent 3 0 R /Contents (page one \\) still) >>")
+    b.add("<< /Type /Page /Parent 3 0 R >>")
+    b.add("<< /Type /Page /Parent 2 0 R >>")
+    b.finish()
+
+# The pages of a catalog and page tree whose root, 2 0 R, has `kids`.
+pub fn pdf_with_kids(kids: StrView) -> String
+    var b: PdfBuilder = pdf_builder()
+    b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    var tree: String = string_new()
+    format_into(@&tree, "<< /Type /Pages /Kids {kids} /Count 1 >>")
+    b.add(tree.as_view())
+    b.add("<< /Type /Page /Parent 2 0 R >>")
+    b.finish()
+
+# Two pages, 3 0 R and 4 0 R. Objects 1 to 4 are packed in object stream
+# 5; the cross-reference stream, object 6, is PNG-Up predicted and both
+# streams are deflated.
+pub fn packed_pdf() -> String
+    var objects: [4]StrView = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]
+    var header: String = string_new()
+    var body: String = string_new()
+    for i in 0..4
+        format_into(@&header, "{i + 1} {body.len()} ")
+        body.push_str(objects[i])
+        body.push('\n')
+    let first: i64 = header.len()
+    header.push_str(body.as_view())
+    let packed: Vec<u8> = deflated(header.as_view())
+
+    var file: String = string_new()
+    file.push_str("%PDF-1.7\n")
+    let stream_at: i64 = file.len()
+    format_into(@&file, "5 0 obj\n<< /Type /ObjStm /N 4 /First {first} /Length {packed.len()} ")
+    file.push_str("/Filter /FlateDecode >>\nstream\n")
+    file.push_bytes(packed.as_view().as_bytes())
+    file.push_str("\nendstream\nendobj\n")
+    let xref_at: i64 = file.len()
+
+    # Rows of [type, 3-byte offset or stream, index], objects 0 to 6.
+    var rows: String = string_new()
+    push_row(@&rows, 0, 0, 255)
+    for i in 0..4
+        push_row(@&rows, 2, 5, i)
+    push_row(@&rows, 1, stream_at, 0)
+    push_row(@&rows, 1, xref_at, 0)
+    let table: Vec<u8> = deflated(predict_up(rows.as_view(), 5).as_view())
+    file.push_str("6 0 obj\n<< /Type /XRef /Size 7 /W [1 3 1] /Root 1 0 R ")
+    file.push_str("/Filter [ /FlateDecode ] /DecodeParms << /Predictor 12 /Columns 5 >> ")
+    format_into(@&file, "/Length {table.len()} >>\nstream\n")
+    file.push_bytes(table.as_view().as_bytes())
+    format_into(@&file, "\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n")
+    file
+
+fn push_row(out: @&String, kind: i64, second: i64, third: i64)
+    out.push(kind as u8)
+    out.push(((second >> 16) & 255) as u8)
+    out.push(((second >> 8) & 255) as u8)
+    out.push((second & 255) as u8)
+    out.push(third as u8)
+
+# `rows` of `columns` bytes, each led by PNG filter 2 (Up).
+fn predict_up(rows: StrView, columns: i64) -> String
+    var out: String = string_new()
+    for r in 0..(rows.len / columns)
+        out.push(2)
+        for c in 0..columns
+            let here: u8 = rows.get(r * columns + c)
+            let above: u8 = if r > 0 then rows.get((r - 1) * columns + c) else 0
+            out.push(here -% above)
+    out
+
+[[test_helper]]
+fn deflated(text: StrView) -> Vec<u8>
+    match zlib_encode(text.as_bytes(), Level.Default)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture deflates"
+            vec_new<u8>()

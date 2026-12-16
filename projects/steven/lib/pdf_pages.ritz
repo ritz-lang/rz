@@ -1,0 +1,546 @@
+# pdf_pages: a PDF's page tree, and the PDF cut down to a run of its pages.
+#
+# Read's `pages` sends the model only the pages asked for. Nothing is
+# rendered or re-encoded: the cut is an incremental update (PDF 32000-1,
+# 7.5.6), the file's own bytes followed by a new version of the page tree's
+# root whose Kids are the chosen pages, and a cross-reference section for
+# it. The reader only finds the page tree, through cross-reference tables or
+# streams and the object streams they point into.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_bytes, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.decompress { SqueezeError, zlib_decode }
+import lib.pdf_syntax { Cursor, Items, OBJECTS_MAX, ObjRef, PdfError, STREAMS_MAX_BYTES, as_int,
+                        as_ref, cursor_at, dict_get, dict_int, dict_need, is_white, items_of,
+                        push_xref_entry, skip_space, value_end }
+
+# The pages of a PDF, in order, and what an update to its page tree repeats.
+pub struct PdfPages
+    pages: Vec<ObjRef>
+    tree: ObjRef                # the page tree's root
+    inherited: String           # the root's entries its pages inherit, as written
+    trailer: String             # the newest trailer's entries an update repeats
+    size: i64                   # the newest trailer's /Size
+    xref_at: i64                # where the newest cross-reference section starts
+    xref_stream: bool           # that section is a stream, not a table
+
+# A file has at most this many cross-reference sections.
+const SECTIONS_MAX: i64 = 4096
+const TABLE_ENTRY_BYTES: i64 = 20
+# The update's cross-reference stream entries: a type byte, an eight-byte
+# offset, a two-byte generation.
+const UPDATE_OFFSET_BYTES: i64 = 8
+const UPDATE_GEN_BYTES: i64 = 2
+const UPDATE_ENTRY_BYTES: i64 = 11
+# A predicted stream's rows hold at most this many bytes.
+const COLUMNS_MAX: i64 = 65536
+
+const INHERITED_KEYS: [4]StrView = ["Resources", "MediaBox", "CropBox", "Rotate"]
+const TRAILER_KEYS: [4]StrView = ["Root", "Info", "ID", "Encrypt"]
+
+# The pages of the PDF `file`, in reading order.
+pub fn pdf_pages(file: StrView) -> Result<PdfPages, PdfError>
+    var reader: Reader = Reader {
+        file: file,
+        locs: vec_new<Loc>(),
+        packs: vec_new<Pack>(),
+        inflated: 0,
+    }
+    let newest: i64 = startxref(file)?
+    let top: Section = reader.read_section(newest)?
+    var prev: Option<i64> = top.prev
+    for hop in 0..SECTIONS_MAX
+        match prev
+            Some(at) => prev = reader.read_section(at)?.prev
+            None => break
+    if prev.is_some()
+        return Err(PdfError.Syntax)
+    let root: ObjRef = ref_value(dict_need(top.trailer, "Root")?)?
+    let catalog: StrView = reader.object(root.num)?
+    let tree: ObjRef = match dict_get(catalog, "Pages")?
+        Some(v) => ref_value(v)?
+        None => return Err(PdfError.NoPages)
+    let tree_dict: StrView = reader.object(tree.num)?
+    let pages: Vec<ObjRef> = reader.walk(tree)?
+    if pages.is_empty()
+        return Err(PdfError.NoPages)
+    Ok(PdfPages {
+        pages: pages,
+        tree: tree,
+        inherited: copy_entries(tree_dict, @INHERITED_KEYS)?,
+        trailer: copy_entries(top.trailer, @TRAILER_KEYS)?,
+        size: dict_int(top.trailer, "Size")?,
+        xref_at: newest,
+        xref_stream: top.stream,
+    })
+
+impl PdfPages
+    pub fn count(self: @PdfPages) -> i64
+        self.pages.len()
+
+    # `file`, the PDF these pages were read from, with an update appended
+    # that leaves only pages `first` to `last` (from 1, both kept); Range
+    # when they are not pages of it.
+    pub fn cut(self: @PdfPages, file: StrView, first: i64, last: i64) -> Result<String, PdfError>
+        if first < 1 or last < first or last > self.count()
+            return Err(PdfError.Range(self.count()))
+        var out: String = string_with_cap(file.len + 512)
+        out.push_str(file)
+        if not file.ends_with("\n")
+            out.push('\n')
+        let tree_at: i64 = out.len()
+        let count: i64 = last - first + 1
+        format_into(@&out, "{self.tree.num} {self.tree.gen} obj\n")
+        format_into(@&out, "<< /Type /Pages /Count {count} /Kids [")
+        for i in (first - 1)..last
+            let page: ObjRef = self.pages[i]
+            format_into(@&out, " {page.num} {page.gen} R")
+        format_into(@&out, " ]{self.inherited.as_view()} >>\nendobj\n")
+        let xref_at: i64 = out.len()
+        if self.xref_stream
+            self.push_xref_stream(@&out, tree_at, xref_at)
+        else
+            self.push_xref_table(@&out, tree_at)
+        format_into(@&out, "startxref\n{xref_at}\n%%EOF\n")
+        Ok(out)
+
+    fn push_xref_table(self: @PdfPages, out: @&String, tree_at: i64)
+        format_into(out, "xref\n{self.tree.num} 1\n")
+        push_xref_entry(out, tree_at, self.tree.gen)
+        format_into(out, "trailer\n<< /Size {self.size} /Prev {self.xref_at}")
+        format_into(out, "{self.trailer.as_view()} >>\n")
+
+    fn push_xref_stream(self: @PdfPages, out: @&String, tree_at: i64, xref_at: i64)
+        let own: i64 = self.size
+        let length: i64 = 2 * UPDATE_ENTRY_BYTES
+        format_into(out, "{own} 0 obj\n<< /Type /XRef /Size {own + 1} ")
+        format_into(out, "/W [1 {UPDATE_OFFSET_BYTES} {UPDATE_GEN_BYTES}] ")
+        format_into(out, "/Index [{self.tree.num} 1 {own} 1] /Length {length} /Prev {self.xref_at}")
+        format_into(out, "{self.trailer.as_view()} >>\nstream\n")
+        push_stream_entry(out, tree_at, self.tree.gen)
+        push_stream_entry(out, xref_at, 0)
+        out.push_str("\nendstream\nendobj\n")
+
+# A type-1 entry of the update's cross-reference stream.
+fn push_stream_entry(out: @&String, offset: i64, gen: i64)
+    out.push(1)
+    push_big_endian(out, offset, UPDATE_OFFSET_BYTES)
+    push_big_endian(out, gen, UPDATE_GEN_BYTES)
+
+fn push_big_endian(out: @&String, n: i64, width: i64)
+    var shift: i64 = 8 * width
+    while shift > 0
+        shift -= 8
+        out.push(((n >> shift) & 255) as u8)
+
+# ` /Key value` for each of `keys` that `dict` holds, values as written.
+fn copy_entries(dict: StrView, keys: [StrView]) -> Result<String, PdfError>
+    var out: String = string_new()
+    for key in keys
+        match dict_get(dict, key)?
+            Some(v) => format_into(@&out, " /{key} {v}")
+            None => pass
+    Ok(out)
+
+fn ref_value(value: StrView) -> Result<ObjRef, PdfError>
+    match as_ref(value)
+        Some(r) => Ok(r)
+        None => Err(PdfError.Syntax)
+
+# ---------------------------------------------------------------------------
+# Objects and cross-references
+# ---------------------------------------------------------------------------
+
+# Where an object lives.
+enum Loc
+    Unknown
+    At(i64, i64)                # its byte offset in the file, its generation
+    Packed(i64, i64)            # the object stream holding it, its index there
+
+# An object stream, inflated.
+struct Pack
+    num: i64
+    data: String
+
+# A cross-reference section: its trailer dictionary (a view into the file),
+# whether it is a stream, and the section before it.
+struct Section
+    trailer: StrView
+    stream: bool
+    prev: Option<i64>
+
+# The objects of `file`. The views it hands out point into `file` or into
+# the object streams it has inflated, and live as long as it does.
+struct Reader
+    file: StrView               # the caller's bytes
+    locs: Vec<Loc>              # by object number; the newest section's entry wins
+    packs: Vec<Pack>
+    inflated: i64               # bytes inflated so far, against STREAMS_MAX_BYTES
+
+impl Reader
+    # Record object `num` at `loc`, unless a newer section already has.
+    fn note(self: @&Reader, num: i64, loc: Loc) -> Result<(), PdfError>
+        if num < 0
+            return Err(PdfError.Syntax)
+        if num >= OBJECTS_MAX
+            return Err(PdfError.TooLarge)
+        while self.locs.len() <= num
+            self.locs.push(Loc.Unknown)
+        match self.locs[num]
+            Loc.Unknown => self.locs.set(num, loc)
+            _ => pass
+        Ok(())
+
+    # The cross-reference section at byte `at`, its entries noted.
+    fn read_section(self: @&Reader, at: i64) -> Result<Section, PdfError>
+        if at < 0 or at >= self.file.len
+            return Err(PdfError.NoXref)
+        let start: i64 = skip_space(self.file, at)
+        if self.file.skip(start).starts_with("xref")
+            return self.read_table(start + 4)
+        self.read_stream_section(start)
+
+    # The cross-reference stream at byte `at`; never a table, so a table's
+    # /XRefStm can't lead back to one.
+    fn read_stream_section(self: @&Reader, at: i64) -> Result<Section, PdfError>
+        match object_body(self.file, at, -1)
+            Ok(body) => self.read_xref_stream(body)
+            Err(_) => Err(PdfError.NoXref)
+
+    fn read_table(self: @&Reader, at: i64) -> Result<Section, PdfError>
+        var c: Cursor = cursor_at(self.file, at)
+        loop
+            if c.rest().starts_with("trailer")
+                break
+            let first: i64 = c.int()?
+            let count: i64 = c.int()?
+            if first < 0 or count < 0
+                return Err(PdfError.Syntax)
+            if first >= OBJECTS_MAX
+                return Err(PdfError.TooLarge)
+            if count > self.file.len / TABLE_ENTRY_BYTES
+                return Err(PdfError.Syntax)
+            for k in 0..count
+                let offset: i64 = c.int()?
+                let gen: i64 = c.int()?
+                let kind: StrView = c.word()
+                if kind.eq("n")
+                    self.note(first + k, Loc.At(offset, gen))?
+                else if not kind.eq("f")
+                    return Err(PdfError.Syntax)
+        let trailer: StrView = c.rest().skip(7)
+        # A hybrid file's table names a stream holding its compressed entries.
+        match dict_get(trailer, "XRefStm")?
+            Some(v) =>
+                match as_int(v)
+                    Some(stm) => self.read_stream_section(stm)?
+                    None => return Err(PdfError.Syntax)
+            None => pass
+        Ok(Section { trailer: trailer, stream: false, prev: prev_of(trailer)? })
+
+    fn read_xref_stream(self: @&Reader, body: StrView) -> Result<Section, PdfError>
+        match dict_get(body, "Type")?
+            Some(t) =>
+                if not t.eq("/XRef")
+                    return Err(PdfError.NoXref)
+            None => return Err(PdfError.NoXref)
+        let data: String = self.stream_of(body, -1)?
+        let widths: [3]i64 = entry_widths(dict_need(body, "W")?)?
+        let bounds: Vec<i64> = index_of(body)?
+        let row: i64 = widths[0] + widths[1] + widths[2]
+        let bytes: StrView = data.as_view()
+        var at: i64 = 0
+        var pair: i64 = 0
+        while pair < bounds.len()
+            let first: i64 = bounds[pair]
+            let count: i64 = bounds[pair + 1]
+            if first < 0 or count < 0
+                return Err(PdfError.Syntax)
+            if first >= OBJECTS_MAX
+                return Err(PdfError.TooLarge)
+            if count > (bytes.len - at) / row
+                return Err(PdfError.Syntax)
+            for k in 0..count
+                let kind: i64 = if widths[0] == 0 then 1 else field(bytes, at, widths[0])
+                let second: i64 = field(bytes, at + widths[0], widths[1])
+                let third: i64 = field(bytes, at + widths[0] + widths[1], widths[2])
+                if kind == 1
+                    self.note(first + k, Loc.At(second, third))?
+                else if kind == 2
+                    self.note(first + k, Loc.Packed(second, third))?
+                at += row
+            pair += 2
+        Ok(Section { trailer: body, stream: true, prev: prev_of(body)? })
+
+    # The value of object `num`: a view from its first byte to the end of
+    # the text holding it.
+    fn object(self: @&Reader, num: i64) -> Result<StrView, PdfError>
+        if num < 0 or num >= self.locs.len()
+            return Err(PdfError.NoObject(num))
+        match self.locs[num]
+            Loc.At(offset, _) => object_body(self.file, offset, num)
+            Loc.Packed(stream, index) => self.packed(num, stream, index)
+            Loc.Unknown => Err(PdfError.NoObject(num))
+
+    # Object `num`, which must not be in an object stream: a stream's
+    # /Length, read before any stream can be.
+    fn unpacked(self: @&Reader, num: i64) -> Result<StrView, PdfError>
+        if num < 0 or num >= self.locs.len()
+            return Err(PdfError.NoObject(num))
+        match self.locs[num]
+            Loc.At(offset, _) => object_body(self.file, offset, num)
+            _ => Err(PdfError.NoObject(num))
+
+    # Object `num`, the `index`th in object stream `stream`.
+    fn packed(self: @&Reader, num: i64, stream: i64, index: i64) -> Result<StrView, PdfError>
+        let data: StrView = self.pack(stream)?
+        let body: StrView = self.unpacked(stream)?
+        let first: i64 = dict_int(body, "First")?
+        if index < 0 or index >= dict_int(body, "N")? or first < 0 or first > data.len
+            return Err(PdfError.NoObject(num))
+        var c: Cursor = cursor_at(data, 0)
+        for skipped in 0..index
+            c.int()?
+            c.int()?
+        let found: i64 = c.int()?
+        let offset: i64 = c.int()?
+        if found != num or offset < 0 or offset >= data.len - first
+            return Err(PdfError.NoObject(num))
+        Ok(data.skip(first + offset))
+
+    # Object stream `num`'s contents, inflated once and kept. An object
+    # stream lives in the file itself, so packing never loops.
+    fn pack(self: @&Reader, num: i64) -> Result<StrView, PdfError>
+        for i in 0..self.packs.len()
+            if self.packs[i].num == num
+                return Ok(self.packs[i].data.as_view())
+        let body: StrView = self.unpacked(num)?
+        let data: String = self.stream_of(body, num)?
+        self.packs.push(Pack { num: num, data: data })
+        Ok(self.packs[self.packs.len() - 1].data.as_view())
+
+    # The decoded stream of object `num`, whose value is `body`.
+    fn stream_of(self: @&Reader, body: StrView, num: i64) -> Result<String, PdfError>
+        let dict_end: i64 = value_end(body, 0, 0)?
+        var i: i64 = skip_space(body, dict_end)
+        if not body.skip(i).starts_with("stream")
+            return Err(PdfError.BadStream(num))
+        i += 6
+        if i < body.len and body.get(i) == '\r'
+            i += 1
+        if i < body.len and body.get(i) == '\n'
+            i += 1
+        let length_value: StrView = dict_need(body, "Length")?
+        let length: i64 = match as_ref(length_value)
+            Some(r) => as_int(self.unpacked(r.num)?).unwrap_or(-1)
+            None => as_int(length_value).unwrap_or(-1)
+        if length < 0 or length > body.len - i
+            return Err(PdfError.BadStream(num))
+        let budget: i64 = STREAMS_MAX_BYTES - self.inflated
+        let data: String = decode(body, body.slice(i, i + length), num, budget)?
+        self.inflated += data.len()
+        Ok(data)
+
+# Byte offset of the newest cross-reference section, from the file's end.
+fn startxref(file: StrView) -> Result<i64, PdfError>
+    let at: i64 = file.rfind("startxref")
+    if at >= file.len
+        return Err(PdfError.NoXref)
+    var c: Cursor = cursor_at(file, at + 9)
+    match c.int()
+        Ok(n) => Ok(n)
+        Err(_) => Err(PdfError.NoXref)
+
+# The value of the object whose `num gen obj` header is at `at` in `text`.
+# `num` is the number expected there, or -1 for any.
+fn object_body(text: StrView, at: i64, num: i64) -> Result<StrView, PdfError>
+    if at < 0 or at >= text.len
+        return Err(PdfError.Syntax)
+    var c: Cursor = cursor_at(text, at)
+    let found: i64 = c.int()?
+    c.int()?
+    if not c.word().eq("obj")
+        return Err(PdfError.Syntax)
+    if num >= 0 and found != num
+        return Err(PdfError.NoObject(num))
+    Ok(c.rest())
+
+fn prev_of(trailer: StrView) -> Result<Option<i64>, PdfError>
+    match dict_get(trailer, "Prev")?
+        Some(v) =>
+            match as_int(v)
+                Some(n) => Ok(Some(n))
+                None => Err(PdfError.Syntax)
+        None => Ok(None)
+
+# A cross-reference stream's /W: three field widths of 0 to 8 bytes, an
+# entry at least one byte long.
+fn entry_widths(value: StrView) -> Result<[3]i64, PdfError>
+    var widths: [3]i64 = [0, 0, 0]
+    var items: Items = items_of(value)?
+    for k in 0..3
+        match items.next()?
+            Some(v) =>
+                let w: i64 = as_int(v).unwrap_or(-1)
+                if w < 0 or w > 8
+                    return Err(PdfError.Syntax)
+                widths[k] = w
+            None => return Err(PdfError.Syntax)
+    if widths[0] + widths[1] + widths[2] == 0
+        return Err(PdfError.Syntax)
+    Ok(widths)
+
+# A cross-reference stream's /Index: pairs of first object and count,
+# `[0 Size]` when it has none.
+fn index_of(body: StrView) -> Result<Vec<i64>, PdfError>
+    var bounds: Vec<i64> = vec_new<i64>()
+    match dict_get(body, "Index")?
+        Some(index) =>
+            var items: Items = items_of(index)?
+            loop
+                match items.next()?
+                    Some(v) => bounds.push(as_int(v).unwrap_or(-1))
+                    None => break
+        None =>
+            bounds.push(0)
+            bounds.push(dict_int(body, "Size")?)
+    if bounds.len() % 2 != 0
+        return Err(PdfError.Syntax)
+    Ok(bounds)
+
+# The big-endian number in the `width` bytes of `bytes` at `at`.
+fn field(bytes: StrView, at: i64, width: i64) -> i64
+    var n: i64 = 0
+    for k in 0..width
+        n = (n << 8) | (bytes.get(at + k) as i64)
+    n
+
+# ---------------------------------------------------------------------------
+# Filters
+# ---------------------------------------------------------------------------
+
+# `raw`, the stream of object `num` whose dictionary opens `dict`, decoded
+# to at most `limit` bytes.
+fn decode(dict: StrView, raw: StrView, num: i64, limit: i64) -> Result<String, PdfError>
+    let filter: StrView = match dict_get(dict, "Filter")?
+        Some(v) => v
+        None => return Ok(string_from(raw))
+    if not (filter.eq("/FlateDecode") or without_space(filter).eq("[/FlateDecode]"))
+        return Err(PdfError.BadStream(num))
+    let inflated: Vec<u8> = match zlib_decode(raw.as_bytes(), limit)
+        Ok(bytes) => bytes
+        Err(e) =>
+            match e
+                SqueezeError.OutputLimitExceeded => return Err(PdfError.TooLarge)
+                _ => return Err(PdfError.BadStream(num))
+    let predictor: i64 = match dict_get(dict, "DecodeParms")?
+        Some(parms) =>
+            match dict_get(parms, "Predictor")?
+                Some(v) => as_int(v).unwrap_or(0)
+                None => 1
+        None => 1
+    if predictor == 1
+        return Ok(string_from_bytes(inflated.as_view().as_bytes()))
+    if predictor < 10
+        return Err(PdfError.BadStream(num))
+    let columns: i64 = match dict_get(dict_need(dict, "DecodeParms")?, "Columns")?
+        Some(v) => as_int(v).unwrap_or(0)
+        None => 1
+    unpredict(inflated.as_view(), columns, num)
+
+# `filter` without white space, for `[ /FlateDecode ]`.
+fn without_space(text: StrView) -> String
+    var out: String = string_new()
+    for b in text
+        if not is_white(b)
+            out.push(b)
+    out
+
+# PNG-predicted rows of `columns` one-byte samples, each led by its filter
+# type, as the rows they predict.
+fn unpredict(data: StrView, columns: i64, num: i64) -> Result<String, PdfError>
+    if columns < 1 or columns > COLUMNS_MAX or data.len % (columns + 1) != 0
+        return Err(PdfError.BadStream(num))
+    let row: i64 = columns + 1
+    let rows: i64 = data.len / row
+    var out: String = string_with_cap(rows * columns)
+    for r in 0..rows
+        let kind: u8 = data.get(r * row)
+        let base: i64 = r * columns
+        for c in 0..columns
+            let made: StrView = out.as_view()
+            let left: u8 = if c > 0 then made.get(base + c - 1) else 0
+            let up: u8 = if r > 0 then made.get(base - columns + c) else 0
+            let corner: u8 = if c > 0 and r > 0 then made.get(base - columns + c - 1) else 0
+            let guess: u8 = match kind
+                0 => 0
+                1 => left
+                2 => up
+                3 => (((left as i64) + (up as i64)) / 2) as u8
+                4 => paeth(left, up, corner)
+                _ => return Err(PdfError.BadStream(num))
+            # PNG prediction is modulo 256.
+            out.push(data.get(r * row + 1 + c) +% guess)
+    Ok(out)
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8
+    let p: i64 = (left as i64) + (up as i64) - (corner as i64)
+    let to_left: i64 = distance(p, left)
+    let to_up: i64 = distance(p, up)
+    let to_corner: i64 = distance(p, corner)
+    if to_left <= to_up and to_left <= to_corner
+        return left
+    if to_up <= to_corner
+        return up
+    corner
+
+fn distance(p: i64, b: u8) -> i64
+    let d: i64 = p - (b as i64)
+    if d < 0 then -d else d
+
+# ---------------------------------------------------------------------------
+# The page tree
+# ---------------------------------------------------------------------------
+
+impl Reader
+    # The leaves under `tree`, in order. A node with /Kids is an inner
+    # node; any other is a page.
+    fn walk(self: @&Reader, tree: ObjRef) -> Result<Vec<ObjRef>, PdfError>
+        var pages: Vec<ObjRef> = vec_new<ObjRef>()
+        var todo: Vec<ObjRef> = vec_new<ObjRef>()
+        todo.push(tree)
+        var visits: i64 = 0
+        while not todo.is_empty()
+            let node: ObjRef = todo.pop()
+            visits += 1
+            if visits > self.locs.len() + 1
+                return Err(PdfError.Tangled)
+            match self.kids_of(node)?
+                Some(kids) =>
+                    var k: i64 = kids.len()
+                    while k > 0
+                        k -= 1
+                        todo.push(kids[k])
+                None => pages.push(node)
+        Ok(pages)
+
+    # The children of page tree node `node`; None for a page.
+    fn kids_of(self: @&Reader, node: ObjRef) -> Result<Option<Vec<ObjRef>>, PdfError>
+        let body: StrView = self.object(node.num)?
+        let kids_value: StrView = match dict_get(body, "Kids")?
+            Some(v) => v
+            None => return Ok(None)
+        let kids_text: StrView = match as_ref(kids_value)
+            Some(r) => self.object(r.num)?
+            None => kids_value
+        var kids: Vec<ObjRef> = vec_new<ObjRef>()
+        var items: Items = items_of(kids_text)?
+        loop
+            match items.next()?
+                Some(v) => kids.push(ref_value(v)?)
+                None => break
+        Ok(Some(kids))

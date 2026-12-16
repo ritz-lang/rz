@@ -8,7 +8,7 @@ API with a real account, beyond the scripted tests every row has.
 
 | Claude Code | Steven | Notes |
 |---|---|---|
-| Read (text, images, PDFs, notebooks, offset/limit) | yes, live | `cat -n` numbering, 2000-line default, 256 KiB cap; a notebook cell by cell, with its outputs |
+| Read (text, images, PDFs, notebooks, offset/limit, pages) | yes, live | `cat -n` numbering, 2000-line default, 256 KiB cap; a notebook cell by cell, with its outputs; `pages` sends a PDF cut to at most 20 pages (an incremental update whose page tree holds only those) rather than pages rendered as images |
 | Write, Edit, MultiEdit | yes, live | read-before-write, all-or-nothing MultiEdit |
 | NotebookEdit | yes, live | replace, insert, delete by cell id |
 | Glob, Grep | yes, live | Grep's output modes, context, types, multiline, head_limit |
