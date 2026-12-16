@@ -6,6 +6,8 @@
 
 import ritzlib.result { Result }
 
+import lib.owners { Owner }
+
 # The id that leaves a field unchanged: -1 as the guest's u32.
 pub const ID_KEEP: u32 = 0xFFFFFFFF
 # Supplementary groups kept per task.
@@ -25,6 +27,8 @@ pub const O_TRUNC: u64 = 0x200
 const ANY_EXEC: u32 = 0x49
 const CLASS_BITS: u32 = 7
 const OWNER_SHIFT: u32 = 6
+const GROUP_SHIFT: u32 = 3
+const STICKY: u32 = 512
 
 # Which of a task's ids a permission check asks as: access(2) asks as the
 # real user, AT_EACCESS, open and exec as the effective one.
@@ -37,6 +41,11 @@ pub enum Ids
 pub enum Target
     File
     Directory
+
+# Why a task may not add, remove or replace a name in a directory.
+pub enum NameRefusal
+    NoAccess                # EACCES: it may not write and search the directory
+    Sticky                  # EPERM: a sticky directory, and neither it nor the file is the task's
 
 # Why a change of ids is refused.
 pub enum CredError
@@ -87,11 +96,14 @@ impl Creds
         let e: u32 = self.euid
         r == target.ruid or r == target.suid or e == target.ruid or e == target.suid
 
-    # Whether these ids may `want` (R_OK, W_OK, X_OK) a file with
-    # permission bits `perm`. An island file has no owner, so every task
-    # is its owner and gets the owner's bits. Root reads and writes
-    # anything, and runs what has an execute bit or is a directory.
-    pub fn may_access(self: @Creds, perm: u32, target: Target, want: u64, ids: Ids) -> bool
+    # Whether these ids may `want` (R_OK, W_OK, X_OK) a file `file` owns
+    # with permission bits `perm`: the owner's bits when the uid is the
+    # file's, the group's when the task is in its group, else the others'.
+    # Root reads and writes anything, and runs what has an execute bit or
+    # is a directory.
+    pub fn may_access(
+        self: @Creds, file: Owner, perm: u32, target: Target, want: u64, ids: Ids
+    ) -> bool
         let uid: u32 = match ids
             Ids.Real => self.ruid
             Ids.Effective => self.euid
@@ -100,8 +112,65 @@ impl Creds
                 Target.Directory => true
                 Target.File => false
             return (want & X_OK) == 0 or searchable or (perm & ANY_EXEC) != 0
-        let granted: u64 = ((perm >> OWNER_SHIFT) & CLASS_BITS) as u64
+        let gid: u32 = match ids
+            Ids.Real => self.rgid
+            Ids.Effective => self.egid
+        var shift: u32 = 0
+        if uid == file.uid
+            shift = OWNER_SHIFT
+        else if gid == file.gid or self.in_supplementary(file.gid)
+            shift = GROUP_SHIFT
+        let granted: u64 = ((perm >> shift) & CLASS_BITS) as u64
         (want & granted) == want
+
+    # Whether `gid` is the task's effective group or one of its
+    # supplementary groups.
+    pub fn in_group(self: @Creds, gid: u32) -> bool
+        gid == self.egid or self.in_supplementary(gid)
+
+    fn in_supplementary(self: @Creds, gid: u32) -> bool
+        for i in 0..self.ngroups
+            if self.groups[i] == gid
+                return true
+        false
+
+    # Ok when the task may add a name to a directory `dir` owns with
+    # permission bits `dir_perm`: it may write and search it.
+    pub fn may_name_in(self: @Creds, dir: Owner, dir_perm: u32) -> Result<(), NameRefusal>
+        let want: u64 = W_OK | X_OK
+        if self.may_access(dir, dir_perm, Target.Directory, want, Ids.Effective)
+            return Ok(())
+        Err(NameRefusal.NoAccess)
+
+    # Ok when the task may remove or replace a file `file` owns from that
+    # directory: it may name in it and, when the directory is sticky
+    # (/tmp), it owns the file or the directory, or is root.
+    pub fn may_unname(
+        self: @Creds, dir: Owner, dir_perm: u32, file: Owner
+    ) -> Result<(), NameRefusal>
+        self.may_name_in(dir, dir_perm)?
+        if (dir_perm & STICKY) == 0 or self.privileged()
+            return Ok(())
+        if self.euid == file.uid or self.euid == dir.uid
+            return Ok(())
+        Err(NameRefusal.Sticky)
+
+    # Whether the task may change the mode of a file `file` owns: root or
+    # its owner.
+    pub fn may_chmod(self: @Creds, file: Owner) -> bool
+        self.privileged() or self.euid == file.uid
+
+    # Whether the task may give a file `file` owns the owner `uid` and group
+    # `gid`, each ID_KEEP to leave it. Root may give it to anyone; its owner
+    # may keep the owner and set a group it is in, or the one it has.
+    pub fn may_chown(self: @Creds, file: Owner, uid: u32, gid: u32) -> bool
+        if self.privileged()
+            return true
+        if self.euid != file.uid
+            return false
+        if uid != ID_KEEP and uid != file.uid
+            return false
+        gid == ID_KEEP or gid == file.gid or self.in_group(gid)
 
     fn may_take_uid(self: @Creds, id: u32) -> bool
         id == ID_KEEP or self.privileged() or one_of(id, self.ruid, self.euid, self.suid)

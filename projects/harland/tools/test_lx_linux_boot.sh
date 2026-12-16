@@ -303,7 +303,7 @@ if stage == "install":
         b"Linux ",
         b"linuxinit: uname ok",
         b"linuxinit: note ok",
-        b"alpine:~$ ",
+        b"alpine:~# ",
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",

@@ -2,8 +2,8 @@
 #
 # `TarReader.new(bytes)` walks the archive one entry at a time. It reads POSIX
 # ustar headers (the name joined to the 155-byte prefix), GNU long names and
-# long link targets ('L', 'K'), and pax extended headers ('x': `path` and
-# `linkpath`; the global 'g' header is read past). The archive is untrusted:
+# long link targets ('L', 'K'), and pax extended headers ('x': `path`,
+# `linkpath`, `uid` and `gid`; the global 'g' header is read past). The archive is untrusted:
 # every size and offset a header gives is checked against the bytes that are
 # left before it is used, and every header's checksum is verified.
 import ritzlib.option { Option }
@@ -20,6 +20,9 @@ const NAME_AT: i64 = 0
 const NAME_LEN: i64 = 100
 const MODE_AT: i64 = 100
 const MODE_LEN: i64 = 8
+const UID_AT: i64 = 108
+const GID_AT: i64 = 116
+const ID_LEN: i64 = 8
 const SIZE_AT: i64 = 124
 const SIZE_LEN: i64 = 12
 const CHECKSUM_AT: i64 = 148
@@ -62,6 +65,8 @@ pub struct TarEntry
     kind: TarKind
     link: StrView               # a link's target, a view into the archive; empty for other kinds
     mode: i64                   # the permission bits
+    uid: i64                    # the owner, from the header or a pax `uid`
+    gid: i64                    # the group, from the header or a pax `gid`
     data: Span<u8>              # the entry's bytes, a view into the archive
 
 # What is wrong with the archive.
@@ -102,11 +107,16 @@ pub struct TarReader
     done: bool
     long_path: Option<StrView>  # a pending 'L' or pax `path`, a view into `bytes`
     long_link: Option<StrView>  # a pending 'K' or pax `linkpath`
+    pax_uid: Option<i64>        # a pending pax `uid`
+    pax_gid: Option<i64>        # a pending pax `gid`
     pending_at: i64             # the header that left them pending
 
 impl TarReader
     pub fn new(bytes: [u8]) -> TarReader
-        TarReader { bytes: bytes, at: 0, done: false, long_path: None, long_link: None, pending_at: 0 }
+        TarReader {
+            bytes: bytes, at: 0, done: false, long_path: None, long_link: None,
+            pax_uid: None, pax_gid: None, pending_at: 0,
+        }
 
     # The next entry, or None after the end-of-archive blocks: two zero
     # blocks, or one that ends the bytes. Bytes after them are not read.
@@ -143,7 +153,11 @@ impl TarReader
                 TYPE_PAX_GLOBAL => pass
                 _ =>
                     let mode: i64 = number_field(header, MODE_AT, MODE_LEN, "mode", at)?
-                    return Ok(Some(self.entry(header, flag, mode, data)))
+                    let uid: i64 = number_field(header, UID_AT, ID_LEN, "uid", at)?
+                    let gid: i64 = number_field(header, GID_AT, ID_LEN, "gid", at)?
+                    let pax_uid: i64 = self.pax_uid.unwrap_or(uid)
+                    let owner = Owner { uid: pax_uid, gid: self.pax_gid.unwrap_or(gid) }
+                    return Ok(Some(self.entry(header, flag, mode, owner, data)))
 
     # The 512 bytes at `at`, or why there are not 512 there.
     fn header_at(self: @TarReader, at: i64) -> Result<[u8], TarError>
@@ -161,13 +175,16 @@ impl TarReader
             let second: [u8] = self.header_at(next)?
             if not is_zero_block(second)
                 return Err(TarError { kind: TarErrorKind.LoneZeroBlock, at: at })
-        if self.long_path.is_some() or self.long_link.is_some()
+        let names_pending: bool = self.long_path.is_some() or self.long_link.is_some()
+        if names_pending or self.pax_uid.is_some() or self.pax_gid.is_some()
             return Err(TarError { kind: TarErrorKind.DanglingExtension, at: self.pending_at })
         self.done = true
         Ok(())
 
     # The entry a plain header describes, with any pending long names applied.
-    fn entry(self: @&TarReader, header: [u8], flag: u8, mode: i64, data: [u8]) -> TarEntry
+    fn entry(
+        self: @&TarReader, header: [u8], flag: u8, mode: i64, owner: Owner, data: [u8]
+    ) -> TarEntry
         let path: String = match self.long_path
             Some(long) => string_from(long)
             None => header_path(header)
@@ -176,13 +193,18 @@ impl TarReader
             None => field_text(header, LINKNAME_AT, LINKNAME_LEN)
         self.long_path = None
         self.long_link = None
+        self.pax_uid = None
+        self.pax_gid = None
         let kind: TarKind = kind_of(flag)
         let target: StrView = match kind
             HardLink | Symlink => link
             _ => ""
-        TarEntry { path: path, kind: kind, link: target, mode: mode & PERMISSION_BITS, data: data }
+        TarEntry {
+            path: path, kind: kind, link: target, mode: mode & PERMISSION_BITS, uid: owner.uid,
+            gid: owner.gid, data: data,
+        }
 
-    # Take `path` and `linkpath` from a pax header's records, each
+    # Take `path`, `linkpath`, `uid` and `gid` from a pax header's records, each
     # "<length> <key>=<value>\n" with <length> counting the whole record.
     fn read_pax(self: @&TarReader, data: [u8], at: i64) -> Result<(), TarError>
         let bad = TarError { kind: TarErrorKind.BadPax, at: at }
@@ -204,9 +226,24 @@ impl TarReader
             match pair.before
                 "path" => self.long_path = Some(pair.after)
                 "linkpath" => self.long_link = Some(pair.after)
+                "uid" => self.pax_uid = Some(pax_id(pair.after, at)?)
+                "gid" => self.pax_gid = Some(pax_id(pair.after, at)?)
                 _ => pass
             rest = rest.skip(len)
         Ok(())
+
+# A pax `uid` or `gid`: decimal digits that fit in an i64.
+fn pax_id(text: StrView, at: i64) -> Result<i64, TarError>
+    if text.is_empty() or text.get(0) < '0' or text.get(0) > '9'
+        return Err(TarError { kind: TarErrorKind.BadPax, at: at })
+    match text.parse_i64()
+        Some(n) => Ok(n)
+        None => Err(TarError { kind: TarErrorKind.BadPax, at: at })
+
+# An entry's owner and group, as its headers give them.
+struct Owner
+    uid: i64
+    gid: i64
 
 fn kind_of(flag: u8) -> TarKind
     match flag

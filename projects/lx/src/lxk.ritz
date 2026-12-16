@@ -46,9 +46,13 @@ import lib.fdobj {
     signal_to_take, write_siginfo,
 }
 import lib.creds {
-    open_wants, CredError, Creds, Ids, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_ACCMODE, O_TRUNC, X_OK,
+    open_wants, CredError, Creds, Ids, NameRefusal, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_ACCMODE,
+    O_TRUNC, R_OK, X_OK,
 }
 import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
+import lib.owners {
+    is_owner_file, Owner, OwnerTable, OWNERS_GUEST_PATH, OWNERS_MAGIC, OWNERS_TEMP_GUEST_PATH,
+}
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     synth_lookup, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo, write_stat,
@@ -108,7 +112,8 @@ import lib.layout {
 import lib.linux {
     class_perm, creation_mode,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
-    bytes_view, join_path, path_ino, stat_class, host_dirents, write_dirent, DT_DIR,
+    bytes_view, drop_dirent, join_path, path_ino, put_stat_owner, stat_class, host_dirents,
+    write_dirent, DT_DIR,
     FlockResult, FlockTable,
     write_linux_stat, write_statx, write_sysinfo, write_uname,
 }
@@ -652,7 +657,10 @@ fn keep_path(path: @PathBuf) -> i64
     path.len
 
 # Where the guest path lives on the host. Err is ENAMETOOLONG.
+# A name reserved for the owner table is not there for the guest.
 fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
+    if is_owner_file(guest)
+        return Err(ENOENT)
     match host_path(g_root.view(), @g_binds, guest)
         Ok(p) => Ok(p)
         Err(_) => Err(ENAMETOOLONG)
@@ -1058,6 +1066,204 @@ fn deliver_stat(target: StatTarget, raw: [u8]) -> i64
                 return EFAULT
             copy_to_user_at(va, @out, 0, out.len)
 
+# Who owns each file of the guest (lib.owners), keyed as g_names keys a
+# file, and who owns a file with no entry: the user the guest started as.
+var g_owners: OwnerTable
+var g_default_owner: Owner
+# Whether end_guest writes the table back: the root is an island's, and
+# its table read whole or was not there yet.
+var g_owners_kept: bool
+# One run of the table's file on its way in or out.
+var g_owner_run: [OWNER_RUN_BYTES]u8
+const OWNER_RUN_BYTES: i64 = 4096
+const OWNERS_FILE_PERM: i64 = 384           # rw-------
+const S_ISUID: u32 = 2048
+const S_ISGID: u32 = 1024
+const GROUP_EXEC: u32 = 8
+
+# What /proc, /dev and /sys belong to.
+fn synth_owner() -> Owner
+    Owner { uid: 0, gid: 0 }
+
+fn owner_of(key: u64) -> Owner
+    match g_owners.get(key)
+        Some(o) => o
+        None => g_default_owner
+
+# The key of the file at g_path[0..n]: past a final link when `follow`.
+fn owner_key_at(n: i64, follow: bool) -> u64
+    g_names.inode(if follow then followed_ino(n) else path_ino(@g_path, n))
+
+fn same_owner(a: Owner, b: Owner) -> bool
+    a.uid == b.uid and a.gid == b.gid
+
+# Record that the task made the file at g_path[0..n]: it owns it, and its
+# group is the directory's when the directory is set-group-ID. The table
+# keeps only an owner that is not the default. A full table leaves the
+# file to the default user.
+fn record_created(n: i64, dir: DirInfo)
+    let creds: Creds = g_tasks[g_cur].creds
+    let gid: u32 = if (dir.perm & S_ISGID) != 0 then dir.owner.gid else creds.egid
+    let owner: Owner = Owner { uid: creds.euid, gid: gid }
+    let key: u64 = owner_key_at(n, false)
+    match g_owners.get(key)
+        Some(_) => pass
+        None =>
+            if same_owner(owner, g_default_owner)
+                return
+    match g_owners.set(key, owner)
+        Ok(_) => pass
+        Err(_) => pass
+
+# The directory a guest path is in: its owner and permission bits.
+struct DirInfo
+    owner: Owner
+    perm: u32
+
+# The directory holding g_path[0..n], or the errno its stat gave.
+fn parent_dir(n: i64) -> Result<DirInfo, i64>
+    var cut: i64 = n - 1
+    while cut > 0 and g_path[cut] != '/'
+        cut -= 1
+    let parent: StrView = if cut <= 0 then "/" else bytes_view(@g_path, cut)
+    let host: PathBuf = host_of_view(parent)?
+    var st: Stat
+    let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
+    if got < 0
+        return Err(got)
+    let key: u64 = g_names.inode(path_ino(parent.as_bytes(), parent.len))
+    Ok(DirInfo { owner: owner_of(key), perm: st.perm })
+
+# 0 when the task may add a name to the directory `dir`, else EACCES.
+fn may_change(dir: DirInfo) -> i64
+    name_errno(g_tasks[g_cur].creds.may_name_in(dir.owner, dir.perm))
+
+# 0 when the task may remove or replace the file `file` owns from the
+# directory `dir`, else EACCES or EPERM.
+fn may_remove(dir: DirInfo, file: Owner) -> i64
+    name_errno(g_tasks[g_cur].creds.may_unname(dir.owner, dir.perm, file))
+
+fn name_errno(got: Result<(), NameRefusal>) -> i64
+    match got
+        Ok(_) => 0
+        Err(e) =>
+            match e
+                NameRefusal.NoAccess => EACCES
+                NameRefusal.Sticky => EPERM
+
+# The directory of g_path[0..n] when the task may make a name there, else
+# the errno.
+fn creatable(n: i64) -> Result<DirInfo, i64>
+    let dir: DirInfo = parent_dir(n)?
+    let allowed: i64 = may_change(dir)
+    if allowed < 0
+        return Err(allowed)
+    Ok(dir)
+
+# Whether the guest's root is an island's own, which keeps an owner table.
+fn island_root() -> bool
+    let root: StrView = g_root.view()
+    root.len > 0 and not root.eq("/")
+
+# The host path of `guest`, a reserved name host_of_view refuses.
+fn owner_file_host(guest: StrView) -> Result<PathBuf, i64>
+    match host_path(g_root.view(), @g_binds, guest)
+        Ok(p) => Ok(p)
+        Err(_) => Err(ENAMETOOLONG)
+
+# Up to `want` bytes of the host file `fd` into g_owner_run, reading on
+# until they are all there or the file ends: how many, or an errno.
+fn read_owner_run(fd: i64, want: i64) -> i64
+    var got: i64 = 0
+    while got < want
+        let n: i64 = hypercall(NATIVE_READ, fd, (@g_owner_run[0] as i64) + got, want - got, 0)
+        if n < 0
+            return n
+        if n == 0
+            return got
+        got += n
+    got
+
+# Read the island's owner table. A root with none starts an empty one; a
+# table that does not read leaves every file to the default user and is
+# never written over.
+fn load_owners()
+    g_owners.clear()
+    g_owners_kept = false
+    if not island_root()
+        return
+    let host: PathBuf = match owner_file_host(OWNERS_GUEST_PATH)
+        Ok(hp) => hp
+        Err(_) => return
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
+    if fd == ENOENT
+        g_owners_kept = true
+        return
+    if fd < 0
+        return
+    let run: [u8] = @g_owner_run
+    let head: i64 = read_owner_run(fd, OWNERS_MAGIC.len)
+    var whole: bool = head == OWNERS_MAGIC.len and g_owners.load_magic(run[0..head]).is_ok()
+    while whole
+        let got: i64 = read_owner_run(fd, OWNER_RUN_BYTES)
+        if got <= 0
+            whole = got == 0
+            break
+        whole = g_owners.load_records(run[0..got]).is_ok()
+    let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    if not whole
+        g_owners.clear()
+        log_text("lxk: the island's owner table does not read; the default user owns every file\n")
+        return
+    g_owners_kept = true
+
+fn write_owner_run(fd: i64, len: i64) -> bool
+    var put: i64 = 0
+    while put < len
+        let n: i64 = hypercall(NATIVE_WRITE, fd, (@g_owner_run[0] as i64) + put, len - put, 0)
+        if n <= 0
+            return false
+        put += n
+    true
+
+# Write the owner table back when it changed: aside, committed, then
+# renamed into place, so a guest that ends mid-write keeps the old one.
+fn save_owners()
+    if not g_owners_kept or not g_owners.is_dirty()
+        return
+    let temp: PathBuf = match owner_file_host(OWNERS_TEMP_GUEST_PATH)
+        Ok(hp) => hp
+        Err(_) => return
+    let path: PathBuf = match owner_file_host(OWNERS_GUEST_PATH)
+        Ok(hp) => hp
+        Err(_) => return
+    let create: i64 = (O_WRONLY | O_CREAT | O_TRUNC) as i64
+    let fd: i64 = hypercall(NATIVE_OPEN, @temp.bytes[0] as i64, temp.len, create, OWNERS_FILE_PERM)
+    if fd < 0
+        log_text("lxk: the island's owner table could not be written\n")
+        return
+    for i in 0..OWNERS_MAGIC.len
+        g_owner_run[i] = OWNERS_MAGIC.get(i)
+    var written: bool = write_owner_run(fd, OWNERS_MAGIC.len)
+    var from: i64 = 0
+    let run: [u8] = @g_owner_run
+    while written
+        let n: i64 = g_owners.write_records(from, run)
+        if n == 0
+            break
+        written = write_owner_run(fd, n * OWNER_RECORD_BYTES)
+        from += n
+    written = written and hypercall(NATIVE_FSYNC, fd, 0, 0, 0) == 0
+    let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
+    if written and closed == 0
+        let moved: i64 = hypercall(
+            NATIVE_RENAME, @temp.bytes[0] as i64, temp.len, @path.bytes[0] as i64, path.len
+        )
+        if moved == 0
+            g_owners.mark_written()
+            return
+    log_text("lxk: the island's owner table could not be written\n")
+
 fn stat_to_user(statbuf: StatTarget) -> i64
     let kind: FileKind = g_stat.kind
     let size: u64 = g_stat.size
@@ -1066,6 +1272,9 @@ fn stat_to_user(statbuf: StatTarget) -> i64
     let nsec: i64 = g_stat.modified.tv_nsec
     var raw: [144]u8 = [0; 144]
     if not write_linux_stat(@raw, stat_class(kind), Some(g_stat.perm), ino, size, sec, nsec)
+        return EFAULT
+    let owner: Owner = owner_of(ino)
+    if not put_stat_owner(@raw, owner.uid, owner.gid)
         return EFAULT
     match g_names.access(ino)
         Some(ns) => put_timespec(@raw, 72, ns)
@@ -1288,7 +1497,7 @@ fn adjusted_flags(n: i64, flags: u64) -> Result<u64, i64>
         FileKind.Dir =>
             if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
                 return Err(EISDIR)
-            if (flags & O_PATH) == 0 and (g_stat.perm & 256) == 0 and not g_tasks[g_cur].creds.privileged()
+            if (flags & O_PATH) == 0 and not file_allows(n, g_stat.perm, Target.Directory, R_OK)
                 return Err(EACCES)
             var keep: u64 = O_DIRECTORY
             if (flags & O_CLOEXEC) != 0
@@ -1297,9 +1506,7 @@ fn adjusted_flags(n: i64, flags: u64) -> Result<u64, i64>
         FileKind.File =>
             if (flags & O_DIRECTORY) != 0
                 return Err(ENOTDIR)
-            let wants: u64 = open_wants(flags)
-            let creds: Creds = g_tasks[g_cur].creds
-            let allowed: bool = creds.may_access(g_stat.perm, Target.File, wants, Ids.Effective)
+            let allowed: bool = file_allows(n, g_stat.perm, Target.File, open_wants(flags))
             if (flags & O_PATH) == 0 and not allowed
                 return Err(EACCES)
             Ok(plain_flags(flags))
@@ -1311,6 +1518,12 @@ fn adjusted_flags(n: i64, flags: u64) -> Result<u64, i64>
             if (flags & O_DIRECTORY) != 0
                 return Err(ENOTDIR)
             Ok(plain_flags(flags))
+
+# Whether the task may `want` the file at g_path[0..n], past a final link,
+# whose permission bits are `perm`.
+fn file_allows(n: i64, perm: u32, target: Target, want: u64) -> bool
+    let owner: Owner = owner_of(owner_key_at(n, true))
+    g_tasks[g_cur].creds.may_access(owner, perm, target, want, Ids.Effective)
 
 # `.lx<n>` into `dest`. -1 when it does not fit.
 fn tmp_leaf(dest: [u8], n: i64) -> i64
@@ -1363,6 +1576,11 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
 fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if (flags & O_TMPFILE) != 0
         return open_unnamed(n, mode)
+    var made_in: Option<DirInfo> = None
+    if (flags & O_CREAT) != 0 and not host_has(n)
+        match creatable(n)
+            Ok(dir) => made_in = Some(dir)
+            Err(e) => return e
     let use: u64 = match adjusted_flags(n, flags)
         Ok(f) => f
         Err(e) => return e
@@ -1376,6 +1594,9 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got < 0
         return got
+    match made_in
+        Some(dir) => record_created(n, dir)
+        None => pass
     match g_fds.install_host(got, bytes_view(@g_path, n), access_of_flags(use))
         Ok(fd) =>
             g_host_refs.hold(got)
@@ -1386,6 +1607,12 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
             if closed < 0
                 return closed
             EMFILE
+
+# Whether the host has a file at g_path[0..n].
+fn host_has(n: i64) -> bool
+    match host_of(n)
+        Ok(host) => hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0) == 0
+        Err(_) => false
 
 fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     if n <= 0
@@ -1522,10 +1749,14 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
     let buf: [u8] = @raw
     if got > buf.len or not host_dirents(buf[0..got], @g_path, n, @g_names)
         return EINVAL
-    let copied: i64 = copy_to_user_at(va, @raw, 0, got)
+    let shown: i64 = drop_dirent(buf[0..got], OWNERS_GUEST_PATH.skip(1))
+    let left: i64 = drop_dirent(buf[0..shown], OWNERS_TEMP_GUEST_PATH.skip(1))
+    if left == 0
+        return dents_host(fd, va, count)
+    let copied: i64 = copy_to_user_at(va, @raw, 0, left)
     if copied < 0
         return copied
-    got
+    left
 
 fn linux_getdents(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
@@ -2659,6 +2890,8 @@ fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
     if target_n == 0
         return ENOENT
     let asked: StrView = bytes_view(@g_dest, target_n)
+    if is_owner_file(asked)
+        return EACCES
     let target: PathBuf = match host_link_target(g_root.view(), @g_binds, asked)
         Ok(t) => t
         Err(_) => return ENAMETOOLONG
@@ -2670,7 +2903,15 @@ fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
-    hypercall(NATIVE_SYMLINK, @target.bytes[0] as i64, target.len, @host.bytes[0] as i64, host.len)
+    let dir: DirInfo = match creatable(n)
+        Ok(d) => d
+        Err(e) => return e
+    let made: i64 = hypercall(
+        NATIVE_SYMLINK, @target.bytes[0] as i64, target.len, @host.bytes[0] as i64, host.len
+    )
+    if made == 0
+        record_created(n, dir)
+    made
 
 fn linux_symlink(target_va: u64, link_va: u64) -> i64
     symlink_at(target_va, cwd_fd(), link_va)
@@ -2774,7 +3015,8 @@ fn access_copied(n: i64, mode: u64, flags: u64) -> i64
         SynthHit.Missing => ENOENT
         SynthHit.Found(node) =>
             let class: StatClass = stat_class_of(node.class())
-            permits(class_perm(class), target_of(class == StatClass.Dir), mode, flags)
+            let directory: bool = class == StatClass.Dir
+            permits(synth_owner(), class_perm(class), target_of(directory), mode, flags)
         SynthHit.NotSynth =>
             let host: PathBuf = match host_of(n)
                 Ok(hp) => hp
@@ -2783,13 +3025,16 @@ fn access_copied(n: i64, mode: u64, flags: u64) -> i64
             let got: i64 = hypercall(nr, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
             if got < 0
                 return got
-            permits(g_stat.perm, target_of(g_stat.kind == FileKind.Dir), mode, flags)
+            let follow: bool = (flags & AT_SYMLINK_NOFOLLOW) == 0
+            let directory: bool = g_stat.kind == FileKind.Dir
+            let owner: Owner = owner_of(owner_key_at(n, follow))
+            permits(owner, g_stat.perm, target_of(directory), mode, flags)
 
 # 0 when the caller may `mode` a file with permission bits `perm`, EACCES
 # otherwise; AT_EACCESS in `flags` asks with the effective uid.
-fn permits(perm: u32, target: Target, mode: u64, flags: u64) -> i64
+fn permits(file: Owner, perm: u32, target: Target, mode: u64, flags: u64) -> i64
     let ids: Ids = if (flags & AT_EACCESS) != 0 then Ids.Effective else Ids.Real
-    if g_tasks[g_cur].creds.may_access(perm, target, mode, ids) then 0 else EACCES
+    if g_tasks[g_cur].creds.may_access(file, perm, target, mode, ids) then 0 else EACCES
 
 fn target_of(directory: bool) -> Target
     if directory then Target.Directory else Target.File
@@ -2824,10 +3069,16 @@ fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
+    let dir: DirInfo = match creatable(n)
+        Ok(d) => d
+        Err(e) => return e
     let made: i64 = hypercall(NATIVE_MKDIR, @host.bytes[0] as i64, host.len, 0, 0)
     if made < 0
         return made
-    let bits: u64 = creation_mode(mode, g_tasks[g_cur].umask)
+    record_created(n, dir)
+    var bits: u64 = creation_mode(mode, g_tasks[g_cur].umask)
+    if (dir.perm & S_ISGID) != 0
+        bits = bits | (S_ISGID as u64)
     hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, bits as i64, 0)
 
 fn linux_mkdir(path_va: u64, mode: u64) -> i64
@@ -2844,11 +3095,24 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
+    let dir: DirInfo = match parent_dir(n)
+        Ok(d) => d
+        Err(e) => return e
+    let key: u64 = owner_key_at(n, false)
+    let allowed: i64 = may_remove(dir, owner_of(key))
+    if allowed < 0
+        return allowed
     if flags == AT_REMOVEDIR
-        return hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+        let removed: i64 = hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+        if removed == 0
+            g_owners.forget(key)
+        return removed
+    let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
     if rc == 0
         g_names.unlink(path_ino(@g_path, n))
+        if last
+            g_owners.forget(key)
     rc
 
 fn linux_unlink(path_va: u64) -> i64
@@ -2927,6 +3191,10 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let dst: u64 = path_ino(@g_path, to_n)
     if nr == NATIVE_LINK and not g_names.can_link(src)
         return ENFILE
+    let allowed: i64 = may_name(nr, kept, to_n)
+    if allowed < 0
+        return allowed
+    let before: u64 = g_names.inode(src)
     let rc: i64 = hypercall(
         nr, @from_host.bytes[0] as i64, from_host.len, @to_host.bytes[0] as i64, to_host.len
     )
@@ -2935,7 +3203,39 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
             g_names.link(src, dst)
         else
             g_names.rename(src, dst)
+            g_owners.rename(before, g_names.inode(dst))
     rc
+
+# 0 when the task may make the name g_path[0..to_n] for the file
+# g_dest[0..from_n] (link), or move it there (rename): it may change the
+# new name's directory and, for a rename, take the name from the old one
+# and replace any file the new name holds.
+fn may_name(nr: i64, from_n: i64, to_n: i64) -> i64
+    let to_dir: DirInfo = match parent_dir(to_n)
+        Ok(d) => d
+        Err(e) => return e
+    let into: i64 = may_change(to_dir)
+    if into < 0 or nr == NATIVE_LINK
+        return into
+    if host_has(to_n)
+        let over: i64 = may_remove(to_dir, owner_of(owner_key_at(to_n, false)))
+        if over < 0
+            return over
+    var target: [GUEST_PATH_CAP]u8
+    let to_kept: i64 = take_bytes(@g_path, to_n, @target)
+    if to_kept < 0
+        return to_kept
+    let moved: i64 = take_bytes(@g_dest, from_n, @g_path)
+    if moved < 0
+        return moved
+    let from_dir: Result<DirInfo, i64> = parent_dir(from_n)
+    let from_key: u64 = owner_key_at(from_n, false)
+    let back: i64 = take_bytes(@target, to_kept, @g_path)
+    if back < 0
+        return back
+    match from_dir
+        Ok(d) => may_remove(d, owner_of(from_key))
+        Err(e) => e
 
 fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     two_names(NATIVE_RENAME, olddir, old_va, newdir, new_va)
@@ -3000,9 +3300,30 @@ fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
 
 fn linux_fchmod(fd: u64, mode: u64) -> i64
     match g_fds.sync_plan(fd_slot(fd))
-        SyncPlan.Host(host) => hypercall(NATIVE_FCHMOD, host, mode as i64, 0, 0)
+        SyncPlan.Host(host) =>
+            let n: i64 = path_of_fd(fd as i64, @g_path)
+            if n < 0
+                return n
+            let allowed: i64 = may_chmod(n, false)
+            if allowed < 0
+                return allowed
+            hypercall(NATIVE_FCHMOD, host, mode_kept(n, mode) as i64, 0, 0)
         SyncPlan.Nothing => EOPNOTSUPP
         SyncPlan.Bad => EBADF
+
+# 0 when the task may change the mode of the file at g_path[0..n]: root
+# or its owner. EPERM otherwise.
+fn may_chmod(n: i64, follow: bool) -> i64
+    if g_tasks[g_cur].creds.may_chmod(owner_of(owner_key_at(n, follow))) then 0 else EPERM
+
+# The bits a chmod to `mode` sets on the file at g_path[0..n]: a task
+# outside the file's group cannot make it set-group-ID, as on Linux.
+fn mode_kept(n: i64, mode: u64) -> u64
+    let creds: Creds = g_tasks[g_cur].creds
+    let group: u32 = owner_of(owner_key_at(n, true)).gid
+    if creds.privileged() or creds.in_group(group)
+        return mode
+    mode & ((S_ISGID as u64) ^ U64_MAX)
 
 fn linux_chmod_at(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
     if (flags & (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) != flags
@@ -3021,11 +3342,17 @@ fn linux_chmod_at(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
     var host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
-    hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, mode as i64, 0)
+    let allowed: i64 = may_chmod(n, true)
+    if allowed < 0
+        return allowed
+    hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, mode_kept(n, mode) as i64, 0)
 
-# Harland files have no owner: a change of owner to a file that exists is
-# taken and dropped.
-fn linux_chown_at(dirfd: u64, path_va: u64, flags: u64) -> i64
+# chown, lchown and fchownat: the owner and group lxk keeps for the file,
+# ID_KEEP leaving one as it is. A change of either takes the set-user-ID
+# bit off a file, and the set-group-ID bit when the group may run it.
+fn linux_chown_at(dirfd: u64, path_va: u64, uid: u64, gid: u64, flags: u64) -> i64
+    if (flags & (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) != flags
+        return EINVAL
     if path_va == 0
         return EFAULT
     let n: i64 = resolve_user(dirfd, path_va)
@@ -3033,14 +3360,60 @@ fn linux_chown_at(dirfd: u64, path_va: u64, flags: u64) -> i64
         return n
     if n == 0
         if (flags & AT_EMPTY_PATH) != 0
-            return linux_fchown(dirfd)
+            return linux_fchown(dirfd, uid, gid)
         return ENOENT
-    access_copied(n, F_OK, flags)
+    let found: i64 = access_copied(n, F_OK, flags)
+    if found < 0
+        return found
+    chown_path(n, (flags & AT_SYMLINK_NOFOLLOW) == 0, uid, gid)
 
-fn linux_fchown(fd: u64) -> i64
+fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
     match g_fds.kind_of(fd_slot(fd))
         FdKind.Empty => EBADF
-        FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
+        FdKind.Host =>
+            let n: i64 = path_of_fd(fd as i64, @g_path)
+            if n < 0
+                return n
+            chown_path(n, false, uid, gid)
+        FdKind.Stdio | FdKind.Synth | FdKind.Pipe => 0
+        FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
+
+# Give the file at g_path[0..n], past a final link when `follow`, the
+# owner `uid` and group `gid` (the guest's u32 ids; ID_KEEP keeps one).
+fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
+    let new_uid: u32 = (uid & 0xFFFFFFFF) as u32
+    let new_gid: u32 = (gid & 0xFFFFFFFF) as u32
+    let key: u64 = owner_key_at(n, follow)
+    let was: Owner = owner_of(key)
+    if not g_tasks[g_cur].creds.may_chown(was, new_uid, new_gid)
+        return EPERM
+    if new_uid == ID_KEEP and new_gid == ID_KEEP
+        return 0
+    let owner: Owner = Owner {
+        uid: if new_uid == ID_KEEP then was.uid else new_uid,
+        gid: if new_gid == ID_KEEP then was.gid else new_gid,
+    }
+    match g_owners.set(key, owner)
+        Ok(_) => pass
+        Err(_) => return ENOSPC
+    drop_set_id_bits(n, follow)
+
+# A file whose owner changed loses set-user-ID, and set-group-ID when its
+# group may run it. A directory keeps both.
+fn drop_set_id_bits(n: i64, follow: bool) -> i64
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    let nr: i64 = if follow then NATIVE_STAT else NATIVE_LSTAT
+    let got: i64 = hypercall(nr, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
+    if got < 0 or g_stat.kind != FileKind.File
+        return 0
+    var keep: u32 = g_stat.perm & (S_ISUID ^ 0xFFFFFFFF)
+    if (g_stat.perm & GROUP_EXEC) != 0
+        keep = keep & (S_ISGID ^ 0xFFFFFFFF)
+    if keep == g_stat.perm
+        return 0
+    hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, keep as i64, 0)
 
 fn linux_umask(mask: u64) -> i64
     let prior: u64 = g_tasks[g_cur].umask
@@ -3738,6 +4111,7 @@ fn end_forged_root(slot: i64, cr3: u64)
 
 # The guest is over, with `code` as its exit code.
 fn end_guest(code: u64) -> i64
+    save_owners()
     if g_argc == 0
         return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
     store_u64(EXIT_GPA, EXIT_MAGIC)
@@ -11163,13 +11537,13 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_EPOLL_WAIT or nr == LINUX_EPOLL_PWAIT
         return linux_epoll_wait(a1, a2, a3, poll_timeout_ms(a4))
     if nr == LINUX_CHOWN
-        return linux_chown_at(cwd_fd(), a1, 0)
+        return linux_chown_at(cwd_fd(), a1, a2, a3, 0)
     if nr == LINUX_LCHOWN
-        return linux_chown_at(cwd_fd(), a1, AT_SYMLINK_NOFOLLOW)
+        return linux_chown_at(cwd_fd(), a1, a2, a3, AT_SYMLINK_NOFOLLOW)
     if nr == LINUX_FCHOWNAT
-        return linux_chown_at(a1, a2, a5)
+        return linux_chown_at(a1, a2, a3, a4, a5)
     if nr == LINUX_FCHOWN
-        return linux_fchown(a1)
+        return linux_fchown(a1, a2, a3)
     if nr == LINUX_FCHMOD
         return linux_fchmod(a1, a2)
     if nr == LINUX_CHMOD
@@ -11719,6 +12093,8 @@ fn boot_guest() -> i64
                 GuestUser.Root => g_tasks[0].creds = Creds.of(0, 0)
                 GuestUser.Session => pass
         Err(_) => return stop()
+    g_default_owner = Owner { uid: g_tasks[0].creds.euid, gid: g_tasks[0].creds.egid }
+    load_owners()
     match read_cwd(setup_page)
         Ok(cwd) =>
             if cwd.len > 0

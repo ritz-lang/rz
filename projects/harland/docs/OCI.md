@@ -142,17 +142,35 @@ images.
 
 Harland records no file owners (USERS.md U-D6), so lxk keeps them per
 container (IH-D3, C12):
-- A table keyed by file identity (Harland's inode) holds uid, gid and mode,
-  setuid/setgid/sticky included. It lives in the container rootfs where the
-  guest cannot see it, and is snapshotted and cloned with each layer (C9).
-- The unpacker (C2) reports each tar entry's uid, gid and mode, which seed the
-  table, so an image's own ownership survives: `/etc/shadow` is
-  `root:shadow 0640`.
-- `stat` reports from the table, `chown`/`chmod` change it, and lxk enforces
-  the usual permission checks inside the island (uid 0 bypasses them, as on
-  Linux). Images that check ownership, like postgres with its data dir, work.
+- A table keyed by file identity holds each file's uid and gid. Harland's
+  stat reports no inode, so the identity is lxk's own: the hash of the
+  file's guest path, which hard links made in the island share and a
+  rename carries. The mode is Harland's own permission bits, which record
+  all of 07777, setuid/setgid/sticky included. The table lives in the
+  container rootfs as `/.lx-owners`, which the guest cannot see: a path
+  whose last name is the table's is not there for it, in any directory, a
+  link cannot target it and an image may not ship it. It is snapshotted
+  and cloned with each layer (C9).
+- The unpacker reports each tar entry's uid and gid (ustar fields and pax
+  records), which seed the table, so an image's own ownership survives:
+  `/etc/shadow` is `root:shadow 0640`.
+- `stat` reports from the table and `chown`/`chmod` change it, as their
+  owner or root may. lxk checks open, exec and access against the owner,
+  group and other bits, and creating, removing or renaming a name against
+  the directory's (the sticky bit included); uid 0 bypasses them, as on
+  Linux. A file a task creates is its own, in the directory's group when
+  that is set-group-ID. Images that check ownership, like postgres with its
+  data dir, work.
 - A file with no entry (created outside lx) reports the container's default
-  user. Nothing outside the island reads the table.
+  user. The table is read when the guest starts and written back, aside
+  and renamed into place, when it ends. Nothing outside the island reads
+  it.
+- **In lx now:** the table is `lx/lib/owners.ritz`; `linux` seeds it from
+  the minirootfs (`lx/lib/rootfs.ritz`); host tests
+  `lx/test/test_owners.ritz`, `test_rootfs.ritz`, `test_creds.ritz`; boot
+  test `indium/tools/test_linux_boot.sh`. A directory's rename does not yet
+  carry its files' entries, and the path's directories are not checked for
+  search.
 
 ## 7. Later
 
