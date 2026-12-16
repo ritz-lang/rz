@@ -5,9 +5,8 @@
 # This module joins the two: after install it finds each builtin by where
 # install put it (a holder object and a property name), records which
 # operation that function object performs, and runs the operation for a
-# call. A builtin that needs to call back into JavaScript (a replacer, a
-# reviver, a regex replacement function) has no binding yet, so calling it
-# is the TypeError an unbound builtin throws.
+# call. A builtin that calls back into JavaScript (a replacer, a reviver, a
+# regex replacement function) is a VmNative, which the VM runs itself.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -23,10 +22,6 @@ import lib.builtin.date { DateMethod, DateOp, date_prototype_methods, date_stati
 import lib.builtin.error { error_call, error_to_string }
 import lib.builtin.global {
     GlobalIntrinsics, boolean_call, boolean_to_string, boolean_value_of
-}
-import lib.builtin.json {
-    JsonFailure, JsonFailureKind, JsonOutput, JsonSpace, json_parse_js, json_space,
-    json_stringify_in
 }
 import lib.builtin.math { MATH_FUNCTIONS, MathFunction, MathRandom, math_call, math_random_seeded }
 import lib.builtin.number_format { NumberFormat }
@@ -50,7 +45,6 @@ import lib.builtin.string { StringMethod, StringOp, string_prototype_methods, st
 import lib.host { Host }
 import lib.object { MAX_ARRAY_LENGTH, ObjectError, PropertyRead }
 import lib.shape { PropertyKey }
-import lib.string { JSString }
 import lib.value { HeapHandle, Value, ValueTag }
 
 # The JavaScript error constructor a failure throws an instance of.
@@ -111,8 +105,6 @@ pub enum Native
     ErrorConstructor(HeapHandle)        # the prototype its instances link to
     ErrorToString
     ConsoleLog
-    JsonParse
-    JsonStringify
     Math(MathFunction)
     MathRandom
     Vm(VmNative)
@@ -172,6 +164,8 @@ pub enum VmNative
     RegExpGetter(RegExpAccessor)
     StringRegex(StringRegexMethod)
     String(StringOp)        # String and its methods but the RegExp ones
+    JsonParse
+    JsonStringify
 
 # The operation of every bound builtin, by function-object handle index,
 # and the Math.random generator, seeded from the host on its first call.
@@ -327,8 +321,8 @@ pub fn natives_bind(i: @&Intrinsics, g: @GlobalIntrinsics) -> Result<Natives, Bu
     bind(@&n, i, console, "info", Native.ConsoleLog)?
 
     let json: HeapHandle = g.json().object()
-    bind(@&n, i, json, "parse", Native.JsonParse)?
-    bind(@&n, i, json, "stringify", Native.JsonStringify)?
+    bind(@&n, i, json, "parse", Native.Vm(VmNative.JsonParse))?
+    bind(@&n, i, json, "stringify", Native.Vm(VmNative.JsonStringify))?
 
     bind(@&n, i, g.global(), "eval", Native.Vm(VmNative.Eval))?
     bind(@&n, i, g.global(), "parseInt", Native.Vm(VmNative.ParseInt))?
@@ -470,8 +464,6 @@ fn perform_native<H: Host>(n: @&Natives, i: @&Intrinsics, host: @&H, native: Nat
             match console_log(i, host, args)
                 Ok(_) => Ok(Value.from_undefined())
                 Err(cause) => Err(CallError.Builtin(cause))
-        JsonParse => json_parse_value(i, arg(args, 0))
-        JsonStringify => json_stringify_value(i, arg(args, 0), arg(args, 2))
         Math(function) => builtin(math_call(i, function, args))
         MathRandom => math_random(n, host)
         Vm(_) => Err(CallError.Builtin(BuiltinError.NotCallable))
@@ -479,7 +471,6 @@ fn perform_native<H: Host>(n: @&Natives, i: @&Intrinsics, host: @&H, native: Nat
 # Why a native's body failed, before it is a NativeFailure.
 enum CallError
     Builtin(BuiltinError)
-    Json(JsonFailure)
 
 fn builtin(result: Result<Value, BuiltinError>) -> Result<Value, CallError>
     match result
@@ -551,35 +542,6 @@ fn array_constructor(i: @&Intrinsics, args: [Value]) -> Result<Value, BuiltinErr
         i.object_set_element(array, at, args[at])?
     Ok(Value.from_object(array))
 
-fn json_parse_value(i: @&Intrinsics, text: Value) -> Result<Value, CallError>
-    let source: JSString = match js_text(i, text)
-        Ok(found) => found
-        Err(cause) => return Err(CallError.Builtin(cause))
-    match json_parse_js(i, @source)
-        Ok(v) => Ok(v)
-        Err(cause) => Err(CallError.Json(cause))
-
-fn json_stringify_value(i: @&Intrinsics, value: Value, space: Value) -> Result<Value, CallError>
-    let layout: JsonSpace = match json_space(i, space)
-        Ok(found) => found
-        Err(cause) => return Err(CallError.Json(cause))
-    match json_stringify_in(i, value, layout)
-        Ok(output) =>
-            match output
-                JsonOutput.Text(text) => builtin(i.string_value(text.as_view()))
-                JsonOutput.Undefined => Ok(Value.from_undefined())
-        Err(cause) => Err(CallError.Json(cause))
-
-# ToString of `value` as a JSString: a String's own code units, any other
-# value's display text.
-fn js_text(i: @&Intrinsics, value: Value) -> Result<JSString, BuiltinError>
-    if value.tag == ValueTag.String
-        match i.strings().text(value.payload)
-            Some(stored) => return Ok(stored.clone())
-            None => return Err(BuiltinError.NotAString)
-    let text: String = i.display_string(value)?
-    Ok(JSString.from_utf8(text.as_view()))
-
 fn math_random<H: Host>(n: @&Natives, host: @&H) -> Result<Value, CallError>
     match n.random
         Some(_) => pass
@@ -598,12 +560,6 @@ fn math_random<H: Host>(n: @&Natives, host: @&H) -> Result<Value, CallError>
 # The JavaScript error a failed builtin throws.
 fn failure_of(cause: CallError) -> NativeFailure
     match cause
-        CallError.Json(e) =>
-            let class: ErrorClass = match e.kind()
-                JsonFailureKind.SyntaxError => ErrorClass.SyntaxError
-                JsonFailureKind.TypeError => ErrorClass.TypeError
-                JsonFailureKind.RangeError => ErrorClass.RangeError
-            NativeFailure.Throw(class, e.describe())
         CallError.Builtin(e) => builtin_failure(e)
 
 # The JavaScript error a BuiltinError is: a full table is OutOfMemory, a
