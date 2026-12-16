@@ -66,8 +66,13 @@ borque skill has them:
 - the briefing is saved with a Bash here-doc, never the `Write` tool (a
   `Write` outside the host's workspace waits on an approval nobody gives).
 
+**Room `/tmp`:** room units run with `PrivateTmp=false`, so bwrap works in
+a room (#6534): `.claude/provision-room.sh` writes
+`adele-agent@ritz-task-<id>.service.d/65-rz-no-privatetmp.conf` before spawn
+first starts the unit, and `--remove` deletes it. No host step.
+
 **Exec-capable TMPDIR (bangerang, or any host whose `/tmp` is `noexec`):**
-room units run with `PrivateTmp=yes`, so a hand-run pytest that execs a built
+a room shares the host's `/tmp`, so a hand-run pytest that execs a built
 ritz1 from `tmp_path` fails there; gates are fine (`run-gate.sh` sets its own
 TMPDIR). `adele room spawn` does not create the drop-in: it is a host step.
 Before starting the unit the host creates `~/tmp/rz-room-<id>` and installs

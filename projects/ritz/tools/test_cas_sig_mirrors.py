@@ -147,7 +147,7 @@ def test_gc_evicts_mirrors_of_deleted_trees_past_the_grace(env, tmp_path):
 
 @pytest.mark.unit
 def test_gc_never_walks_private_mounts_the_store_or_from_a_private_store(env, tmp_path, monkeypatch):
-    """/tmp and /run are per-unit (room units run PrivateTmp=yes): a path gc
+    """/tmp and /run can be per-unit (a PrivateTmp unit's): a path gc
     cannot see may be a live gate's. The CAS's own objects are not mirrors.
     A private store's gc (a test's) leaves the environment's sig root alone."""
     dead = tmp_path / "trees" / "dead"

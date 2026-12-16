@@ -23,8 +23,8 @@ Run with:
 from __future__ import annotations
 
 import json
-import re
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -86,6 +86,7 @@ def _run(env, *args: str) -> subprocess.CompletedProcess:
         env=env["env"],
         capture_output=True,
         text=True,
+        check=False,
     )
 
 
@@ -261,12 +262,127 @@ def test_verify_requires_the_systemd_run_deny(env):
     assert "systemd-run" in r.stderr
 
 
-def _unit(tmp_path: Path, *args: str, cgroup: str = ROOM_CGROUP):
+# ---------------------------------------------------------------------------
+# the room unit's /tmp
+# ---------------------------------------------------------------------------
+#
+# Room units run with PrivateTmp=false so bwrap works in a room.  The drop-in
+# that says so must be in place before `adele room spawn` first starts the
+# unit, and spawn runs this script just before that.
+
+NO_PRIVATE_TMP = "65-rz-no-privatetmp.conf"
+
+
+@pytest.fixture()
+def room_env(env, tmp_path: Path):
+    """env's checkout with a worktree on branch ritz-task-9 (spawn's shape),
+    a scratch systemd user dir, a logging fake systemctl and no host.env
+    (no RZ_ROOM_ACCOUNTS: the room keeps the caller's account)."""
+    wt = tmp_path / "rz-task-9"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            env["main"],
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ritz-task-9",
+            str(wt),
+        ],
+        check=True,
+    )
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "systemctl").write_text(
+        f'#!/bin/sh\necho "$*" >> {tmp_path}/systemctl.log\n'
+    )
+    (bin_ / "systemctl").chmod(0o755)
+    units = tmp_path / "units"
+    e = dict(
+        env["env"],
+        PATH=f"{bin_}:{env['env']['PATH']}",
+        RZ_SYSTEMD_USER_DIR=str(units),
+        RZ_HOST_ENV=str(tmp_path / "no-host.env"),
+    )
+    dropin = units / "adele-agent@ritz-task-9.service.d" / NO_PRIVATE_TMP
+    return {
+        **env,
+        "wt": str(wt.resolve()),
+        "env": e,
+        "dropin": dropin,
+        "log": tmp_path / "systemctl.log",
+    }
+
+
+def test_apply_turns_the_rooms_private_tmp_off_before_it_starts(room_env):
+    r = _run(room_env, room_env["wt"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    body = room_env["dropin"].read_text().splitlines()
+    assert body[-2:] == ["[Service]", "PrivateTmp=false"]
+    assert "--user daemon-reload" in room_env["log"].read_text()
+    assert NO_PRIVATE_TMP in r.stdout
+    # Idempotent: a second apply rewrites nothing, so reloads nothing.
+    room_env["log"].unlink()
+    assert _run(room_env, room_env["wt"]).returncode == 0
+    assert not room_env["log"].exists()
+
+
+def test_verify_fails_without_the_private_tmp_dropin(room_env):
+    assert _run(room_env, room_env["wt"]).returncode == 0
+    # The hand-installed form hosts already have passes ...
+    room_env["dropin"].write_text("# installed by hand\n[Service]\nPrivateTmp=false\n")
+    assert _run(room_env, "--verify", room_env["wt"]).returncode == 0
+    room_env["dropin"].write_text("[Service]\nPrivateTmp=yes\n")
+    r = _run(room_env, "--verify", room_env["wt"])
+    assert r.returncode == 1
+    assert NO_PRIVATE_TMP in r.stderr
+    room_env["dropin"].unlink()
+    assert _run(room_env, "--verify", room_env["wt"]).returncode == 1
+
+
+def test_remove_deletes_the_private_tmp_dropin(room_env):
+    assert _run(room_env, room_env["wt"]).returncode == 0
+    r = _run(room_env, "--remove", room_env["wt"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not room_env["dropin"].exists()
+    assert not room_env["dropin"].parent.exists()
+
+
+def test_no_room_no_unit_dropin(room_env, tmp_path: Path):
+    """A worktree on another branch is no room: no unit to configure."""
+    r = _run(room_env, str(tmp_path / "main-task-1"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (tmp_path / "units").exists()
+
+
+def _unit(
+    tmp_path: Path, *args: str, cgroup: str = ROOM_CGROUP, private_tmp: str = "yes"
+):
+    """Dry-run room-unit.sh as room ritz-task-9.  A fake `systemctl` answers
+    `show -p PrivateTmp` for the room unit with `private_tmp` ("fail": exits
+    1) and logs its argv to tmp_path/systemctl.log."""
     cg = tmp_path / "cgroup"
     cg.write_text(cgroup)
-    e = dict(os.environ, ROOM_UNIT_DRY_RUN="1", ROOM_UNIT_CGROUP_FILE=str(cg))
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    fake = bin_ / "systemctl"
+    answer = "exit 1" if private_tmp == "fail" else f"echo {private_tmp}"
+    fake.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/systemctl.log\n{answer}\n')
+    fake.chmod(0o755)
+    e = dict(
+        os.environ,
+        ROOM_UNIT_DRY_RUN="1",
+        ROOM_UNIT_CGROUP_FILE=str(cg),
+        PATH=f"{bin_}:{os.environ['PATH']}",
+    )
     return subprocess.run(
-        ["bash", str(ROOM_UNIT), *args], env=e, capture_output=True, text=True
+        ["bash", str(ROOM_UNIT), *args],
+        env=e,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -303,10 +419,6 @@ def test_room_unit_pins_the_unit_inside_the_room(tmp_path: Path):
         "--property=MemoryMax=1G",
         "--property=CPUWeight=20",
         "--property=RuntimeMaxSec=900",
-        # The room's PrivateTmp: without these the unit sees the host's /tmp
-        # and 3567's /tmp/t3567probe never appeared to the room.
-        "--property=PrivateTmp=yes",
-        "--property=JoinsNamespaceOf=adele-agent@ritz-task-9.service",
     ):
         assert pin in head, (pin, head)
     assert "--unit=t3567-probe" in head
@@ -314,6 +426,85 @@ def test_room_unit_pins_the_unit_inside_the_room(tmp_path: Path):
     assert "--property=StandardError=file:/home/x/t3567.err" in head
     assert "--setenv=X=a $$ ${HOME} $HOME %h" in head
     assert cmd == ["/bin/bash", "-c", "echo hi"]
+
+
+def test_room_unit_joins_a_private_room_tmp(tmp_path: Path):
+    """A room unit with PrivateTmp=yes: the child joins its namespace, or
+    3567's /tmp/t3567probe never appears to the room."""
+    head = _argv(_unit(tmp_path, "--", "true"))
+    assert "--property=PrivateTmp=yes" in head
+    assert "--property=JoinsNamespaceOf=adele-agent@ritz-task-9.service" in head
+    log = (tmp_path / "systemctl.log").read_text()
+    assert log == "--user show -p PrivateTmp --value adele-agent@ritz-task-9.service\n"
+
+
+def test_room_unit_shares_the_hosts_tmp_with_a_room_that_does(tmp_path: Path):
+    """Rooms run with PrivateTmp off (65-rz-no-privatetmp.conf) so bwrap
+    works.  The room's /tmp is the host's: a child that set PrivateTmp=yes
+    would get a fresh private one of its own, the opposite of the room's."""
+    argv = _argv(_unit(tmp_path, "--pipe", "--", "true", private_tmp="no"))
+    assert not any("PrivateTmp" in a or "JoinsNamespaceOf" in a for a in argv)
+    assert "--slice=ritz-rooms.slice" in argv and "--property=MemoryMax=1G" in argv
+    # The manager's /tmp is the room's now: file: outputs there arrive.
+    argv = _argv(
+        _unit(
+            tmp_path, "-p", "StandardOutput=file:/tmp/x", "--", "true", private_tmp="no"
+        )
+    )
+    assert "--property=StandardOutput=file:/tmp/x" in argv
+
+
+def test_room_unit_refuses_when_systemd_cannot_say(tmp_path: Path):
+    """No answer about the room's /tmp: guessing either way hides the
+    child's files from the room, so nothing runs."""
+    r = _unit(tmp_path, "--", "true", private_tmp="fail")
+    assert r.returncode == 2 and r.stdout == ""
+    assert "PrivateTmp" in r.stderr
+
+
+def _in_room_unit() -> bool:
+    return (
+        re.search(
+            r"/ritz-rooms\.slice/adele-agent@[^/]+\.service(/|$)",
+            Path("/proc/self/cgroup").read_text(),
+        )
+        is not None
+    )
+
+
+@pytest.mark.skipif(not _in_room_unit(), reason="needs a live room unit")
+def test_room_unit_child_sees_the_rooms_tmp_and_can_unshare_users(tmp_path: Path):
+    """Live, from inside a room: a child unit reads a file the room wrote
+    under /tmp, and can make a user namespace (bwrap's need)."""
+    probe = Path(f"/tmp/room-unit-probe-{os.getpid()}")
+    probe.write_text("from the room\n")
+    try:
+        script = (
+            f"cat {probe} && unshare --user true && echo USERNS_OK"
+            " && { ! command -v bwrap >/dev/null"
+            " || { bwrap --ro-bind / / --unshare-user true && echo BWRAP_OK; }; }"
+        )
+        r = subprocess.run(
+            [
+                "bash",
+                str(ROOM_UNIT),
+                "--quiet",
+                "--pipe",
+                "--",
+                "/bin/bash",
+                "-c",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    finally:
+        probe.unlink()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "from the room" in r.stdout
+    assert "USERNS_OK" in r.stdout
 
 
 @pytest.mark.parametrize(
@@ -588,9 +779,13 @@ def test_briefing_template_is_at_most_150_words_and_points_at_room_md():
     room = ROOM.read_text()
     for step in ["0.", "1.", "2.", "2a.", "3.", "4.", "5.", "6.", "7.", "8.", "9."]:
         assert f"\n{step} **" in room, step
-    for head in ["**Never end a turn with work pending:**",
-                 "restart-self", "**Never** check out or push `main`",
-                 "## Remote host", "## Spot host"]:
+    for head in [
+        "**Never end a turn with work pending:**",
+        "restart-self",
+        "**Never** check out or push `main`",
+        "## Remote host",
+        "## Spot host",
+    ]:
         assert head in room, head
     # A "Messages" rule for agent-to-agent traffic stays in the skill.
     assert "### Messages" in text
@@ -613,22 +808,36 @@ def test_local_spawn_is_one_adele_room_spawn_call(doc):
         text = text[at : text.index("\n## ", at + 1)]
     flat = " ".join(text.split())
     # No hand-run step in any command block (prose may name them).
-    code = "\n".join(re.findall(r"```[a-z]*\n(.*?)```", text, re.S))
-    for step in (r"adele install\b", r"systemctl --user start\b", r"git worktree add\b",
-                 r"\.claude/provision-room\.sh --room", r"\.claude/host-budget\.sh ritz-task"):
+    code = "\n".join(re.findall(r"```[a-z]*\n(.*?)```", text, re.DOTALL))
+    for step in (
+        r"adele install\b",
+        r"systemctl --user start\b",
+        r"git worktree add\b",
+        r"\.claude/provision-room\.sh --room",
+        r"\.claude/host-budget\.sh ritz-task",
+    ):
         assert not re.search(rf"(?m)^\s*{step}", code), step
-    m = re.search(r"adele room spawn ritz-task-<id>(.*?)(?:\n\s*\n|```)", text, re.S)
+    m = re.search(
+        r"adele room spawn ritz-task-<id>(.*?)(?:\n\s*\n|```)", text, re.DOTALL
+    )
     assert m, "no `adele room spawn ritz-task-<id>` call"
     call = " ".join(m.group(1).replace("\\\n", " ").split())
-    for flag in ("--task <id>", "--callback rz", "--no-gatekeeper",
-                 "--no-claim", "--repo ~/dev/ritz-lang/rz",
-                 "--worktree ~/dev/ritz-lang/rz-task-<id>",
-                 "--briefing-file -"):
+    for flag in (
+        "--task <id>",
+        "--callback rz",
+        "--no-gatekeeper",
+        "--no-claim",
+        "--repo ~/dev/ritz-lang/rz",
+        "--worktree ~/dev/ritz-lang/rz-task-<id>",
+        "--briefing-file -",
+    ):
         assert flag in call, flag
     # Never a harness or model pin (spawn.md, "Fleet model").
     assert "--model" not in call and "--harness" not in call
     if doc == SPAWN_CMD:
-        for check in ("provision-room.sh --verify --room ritz-task-<id>",
-                      "host-budget.sh --verify ritz-task-<id>",
-                      "room-account.sh --verify ritz-task-<id>"):
+        for check in (
+            "provision-room.sh --verify --room ritz-task-<id>",
+            "host-budget.sh --verify ritz-task-<id>",
+            "room-account.sh --verify ritz-task-<id>",
+        ):
             assert check in flat, check

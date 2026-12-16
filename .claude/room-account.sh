@@ -57,8 +57,9 @@
 #    runs after every EnvironmentFile=.
 # 3. `adele room spawn` rewrites room.env at install and starts the unit at
 #    once, so nothing can be added to room.env before the first start.  A
-#    drop-in installed beforehand, like 50-ritz-host-budget.conf and
-#    60-rz-room-tmpdir.conf, is in place when the unit starts.
+#    drop-in installed beforehand, like 50-ritz-host-budget.conf,
+#    60-rz-room-tmpdir.conf and 65-rz-no-privatetmp.conf, is in place when
+#    the unit starts.
 # 4. `adele room spawn` without --account also writes 55-adele-account.conf,
 #    the parent room's account, which unsets the keys its file lacks.
 #    UnsetEnvironment= accumulates across drop-ins (systemd.exec(5)), so a

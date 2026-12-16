@@ -11,7 +11,9 @@
 #   account (AGAST #4699, .claude/room-account.sh) decides the config file,
 #   so trust and the allow list land in the .claude.json the room reads.
 #   Apply installs the room's account drop-in first and refuses a logged-out
-#   account; --verify checks the drop-in; --remove drops it.  Without
+#   account; --verify checks the drop-in; --remove drops it.  The room's
+#   unit also gets 65-rz-no-privatetmp.conf (PrivateTmp=false: bwrap
+#   needs the host's /tmp), the same way.  Without
 #   --room, a worktree on branch ritz-task-<id> is that room (how `adele
 #   room spawn` runs this hook); any other branch, the caller's
 #   environment decides.
@@ -146,6 +148,19 @@ fi
 
 SETTINGS="$WT/.claude/settings.json"
 
+# The room unit's PrivateTmp=false drop-in.  Written here, before
+# `adele room spawn` first starts the unit, so the room never runs with a
+# private /tmp (bwrap can't make its namespaces inside one).
+UNITS="${RZ_SYSTEMD_USER_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+TMP_DROPIN_DIR="$UNITS/adele-agent@$ROOM.service.d"
+TMP_DROPIN="$TMP_DROPIN_DIR/65-rz-no-privatetmp.conf"
+TMP_DROPIN_BODY="# Installed by .claude/provision-room.sh Do not edit by hand.
+# Removed on reap with: .claude/provision-room.sh --remove --room $ROOM <worktree>
+[Service]
+PrivateTmp=false"
+# By its setting, not its text: hosts installed this drop-in by hand first.
+tmp_dropin_current() { [[ -f "$TMP_DROPIN" ]] && grep -qx 'PrivateTmp=false' "$TMP_DROPIN"; }
+
 # The global config the CLI reads: $CLAUDE_CONFIG_DIR/.claude.json when that is
 # set, else ~/.claude.json.  The CLI's own warning names the file it consults.
 CLAUDE_JSON="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
@@ -265,6 +280,12 @@ print(f"  {'dropped' if gone is not None else 'no'} trust entry for {wt}")
 PY
     if [[ -n "$ROOM" ]]; then
         "$ROOM_ACCOUNT" --remove "$ROOM" | sed 's/^/  /'
+        if [[ -e "$TMP_DROPIN" ]]; then
+            rm -f "$TMP_DROPIN"
+            rmdir "$TMP_DROPIN_DIR" 2>/dev/null || true
+            systemctl --user daemon-reload
+            echo "  removed: $TMP_DROPIN"
+        fi
     fi
     exit 0
 fi
@@ -276,6 +297,12 @@ if [[ $MODE == verify ]]; then
         if out="$("$ROOM_ACCOUNT" --verify "$ROOM")"; then
             echo "  ✓ $out"
         else
+            rc=1
+        fi
+        if tmp_dropin_current; then
+            echo "  ✓ room unit runs with PrivateTmp=false: $TMP_DROPIN"
+        else
+            echo "  ✗ $TMP_DROPIN missing or stale: the room would get a private /tmp, where bwrap fails" >&2
             rc=1
         fi
     fi
@@ -492,6 +519,13 @@ if [[ -n "$ROOM" ]]; then
     "$ROOM_ACCOUNT" --install "$ROOM" | sed 's/^/  /'
     [[ ${PIPESTATUS[0]} -eq 0 ]] || exit 1
     room_claude_json || exit 1
+    if ! tmp_dropin_current; then
+        mkdir -p "$TMP_DROPIN_DIR"
+        printf '%s\n' "$TMP_DROPIN_BODY" > "$TMP_DROPIN.tmp"
+        mv -f "$TMP_DROPIN.tmp" "$TMP_DROPIN"
+        systemctl --user daemon-reload
+    fi
+    echo "  room unit PrivateTmp=false: $TMP_DROPIN"
 fi
 
 # Trust the workspace.  Read-modify-write via python so we never mangle the

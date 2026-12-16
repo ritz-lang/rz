@@ -28,7 +28,7 @@ and closes in `/agast`.
 
 One idempotent call, the briefing (template below) on stdin. It makes the
 worktree, runs `.claude/provision-room.sh` (which also applies the room's
-account, as the branch names the room) and `.claude/host-budget.sh`,
+account and its `PrivateTmp=false` drop-in, as the branch names the room) and `.claude/host-budget.sh`,
 creates and describes the server room, mints the room's agent credential,
 installs, posts the briefing, starts the unit and pokes it until its turn
 starts. Never hand-run `adele install` or `systemctl --user start`: that
