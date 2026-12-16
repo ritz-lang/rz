@@ -69,6 +69,12 @@ typedef unsigned int u32;
 #define SYS_pwritev2 328
 #define SYS_io_setup 206
 #define SYS_pidfd_open 434
+#define SYS_shmget 29
+#define SYS_shmat 30
+#define SYS_shmctl 31
+#define SYS_shmdt 67
+#define SYS_ftruncate 77
+#define SYS_memfd_create 319
 #define SYS_getrandom 318
 #define SYS_arch_prctl 158
 #define ARCH_GET_FS 0x1003
@@ -82,6 +88,17 @@ typedef unsigned int u32;
 #define EINTR 4
 #define ESPIPE 29
 #define ENOSYS 38
+#define EINVAL 22
+
+#define PROT_RW 3
+#define MAP_SHARED 1
+#define MAP_PRIVATE 2
+#define IPC_PRIVATE 0
+#define IPC_CREAT 01000
+#define IPC_EXCL 02000
+#define IPC_RMID 0
+#define IPC_STAT 2
+#define SIGBUS 7
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     i64 ret;
@@ -405,6 +422,110 @@ static void test_host_writes_break_cow(void) {
 }
 
 /* select with no limit wakes when a timerfd in its read set falls due. */
+/* The signal a forked child that touches `p` dies of, or 0 when it exits. */
+static i64 touch_dies_of(volatile char *p) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, *p == 0 ? 3 : 4);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return status & 0x7f;
+}
+
+static int mapped(char *p) {
+    return (u64)p < (u64)-4096;
+}
+
+static void test_memfd_mmap(void) {
+    i64 fd = sys2(SYS_memfd_create, "c6mem", 0);
+    check("memfd create", fd >= 0, fd);
+    i64 w = sys3(SYS_write, fd, "memfd bytes", 11);
+    check("memfd write", w == 11, w);
+    char *shared = (char *)sys6(SYS_mmap, 0, 8192, PROT_RW, MAP_SHARED, fd, 0);
+    check("memfd mmap shared", mapped(shared), (i64)shared);
+    if (!mapped(shared)) {
+        return;
+    }
+    check("memfd mapping reads the write", has(shared, 11, "memfd bytes"), shared[0]);
+    shared[0] = 'M';
+    char back[2] = {0, 0};
+    i64 r = sys4(SYS_pread64, fd, back, 2, 0);
+    check("memfd read sees a store through the mapping", r == 2 && back[0] == 'M', back[0]);
+    char *priv = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_PRIVATE, fd, 0);
+    check("memfd mmap private", mapped(priv) && priv[0] == 'M', (i64)priv);
+    if (mapped(priv)) {
+        priv[1] = 'X';
+        r = sys4(SYS_pread64, fd, back, 2, 0);
+        check("memfd private store stays private", back[1] == 'e' && shared[1] == 'e', back[1]);
+        sys2(SYS_munmap, priv, 4096);
+    }
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        shared[2] = 'C';
+        sys1(SYS_exit, 0);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("memfd shared mapping survives fork", shared[2] == 'C', shared[2]);
+    check("memfd page past the end is SIGBUS", touch_dies_of(shared + 4096) == SIGBUS, touch_dies_of(shared + 4096));
+    i64 t = sys2(SYS_ftruncate, fd, 0);
+    check("memfd truncate", t == 0, t);
+    check("memfd truncated page is SIGBUS", touch_dies_of(shared) == SIGBUS, touch_dies_of(shared));
+    sys2(SYS_munmap, shared, 8192);
+    sys1(SYS_close, fd);
+}
+
+/* struct shmid64_ds's attach count. */
+static i64 shm_nattch(i64 id) {
+    u64 ds[14];
+    i64 r = sys3(SYS_shmctl, id, IPC_STAT, ds);
+    return r < 0 ? r : (i64)ds[11];
+}
+
+static void test_shm(void) {
+    i64 key = 0x6430;
+    i64 id = sys3(SYS_shmget, key, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    check("shmget create", id >= 0, id);
+    i64 again = sys3(SYS_shmget, key, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    check("shmget exclusive is EEXIST", again == -EEXIST, again);
+    i64 found = sys3(SYS_shmget, key, 16, 0);
+    check("shmget finds the key", found == id, found);
+    i64 big = sys3(SYS_shmget, key, 8192, 0);
+    check("shmget larger than the segment is EINVAL", big == -EINVAL, big);
+    i64 none = sys3(SYS_shmget, 0x6431, 16, 0);
+    check("shmget absent key is ENOENT", none == -ENOENT, none);
+    volatile int *counter = (volatile int *)sys3(SYS_shmat, id, 0, 0);
+    check("shmat", mapped((char *)counter), (i64)counter);
+    if (!mapped((char *)counter)) {
+        return;
+    }
+    check("shmat counts the attachment", shm_nattch(id) == 1, shm_nattch(id));
+    *counter = 0;
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        for (int i = 0; i < 1000; i++) {
+            __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST);
+        }
+        sys1(SYS_exit, 0);
+    }
+    for (int i = 0; i < 1000; i++) {
+        __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("shm counter shared with a forked child", *counter == 2000, *counter);
+    check("the child's exit detached it", shm_nattch(id) == 1, shm_nattch(id));
+    i64 rm = sys3(SYS_shmctl, id, IPC_RMID, 0);
+    check("shmctl IPC_RMID", rm == 0, rm);
+    check("a removed segment stays while attached", *counter == 2000 && shm_nattch(id) == 1, shm_nattch(id));
+    i64 dt = sys1(SYS_shmdt, counter);
+    check("shmdt", dt == 0, dt);
+    check("the last detach frees a removed segment", shm_nattch(id) == -EINVAL, shm_nattch(id));
+    dt = sys1(SYS_shmdt, counter);
+    check("shmdt twice is EINVAL", dt == -EINVAL, dt);
+}
+
 static void test_select_timerfd(void) {
     i64 tfd = sys2(SYS_timerfd_create, 1, 0);
     struct itimerspec64 soon = {{0, 0}, {0, 30000000}};
@@ -1002,6 +1123,8 @@ int main(void) {
     test_epoll_oneshot_timer_quiet();
     test_epoll_wakes_before_its_timer();
     test_host_writes_break_cow();
+    test_memfd_mmap();
+    test_shm();
     test_select_timerfd();
     test_signalfd();
     test_prctl();
