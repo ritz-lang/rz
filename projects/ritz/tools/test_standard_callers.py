@@ -94,7 +94,7 @@ PINS = {
     # ritz/examples keeps 3, typed wrappers at a syscall boundary: time.sleep
     # (nanosleep; exempt only for its free-fn name) in 10_sleep and 40_watch,
     # process.exec (execve; owns the argv block) in 35_nohup.
-    "ritz": 806,
+    "ritz": 772,
     # rythoz: ritzlib.process.spawn_env_files x1, lib/exec.ritz. The function
     # is exempt for the argv/envp block it owns, so its first caller counts here;
     # named per the policy above.
@@ -160,12 +160,8 @@ RITZLIB_TEST_PINS = {
     # ritzlib.cstr: strlen, streq, strview_from_cstr, cstr_of ... on
     # NUL-terminated input, the C-string boundary.
     "test_cstr.ritz": 19,
-    # strview_join2 / strview_join3 (+ the free each result needs): the
-    # pointer-returning join is the subject.
-    "test_strview_join.ritz": 16,
     # String.into_view hands its buffer to the caller, who frees it with
-    # free(result.ptr) (the same exempt hand-off as strview_join2/3):
-    # each test frees the view it took.
+    # free(result.ptr): each test frees the view it took.
     "test_string_into_view.ritz": 6,
     # ritzlib.mapping's munmap and mmap_anon_shared: the mmap owner's own
     # API, tested directly; mmap_anon_shared is the shared mapping that
