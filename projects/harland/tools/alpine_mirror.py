@@ -211,7 +211,11 @@ def serve(args):
         sys.exit(EXIT_PORT_TAKEN)
     mirror.record("serving %s from %s: %s" % (SERVED_ROOT, branch, " ".join(sorted(files))))
     if args.lifetime > 0:
-        threading.Timer(args.lifetime, mirror.shutdown).start()
+        # A daemon: if the main thread dies (`ready` hits a closed pipe),
+        # the process exits instead of waiting out the lifetime.
+        timer = threading.Timer(args.lifetime, mirror.shutdown)
+        timer.daemon = True
+        timer.start()
     print("ready", SERVED_ROOT.rsplit("/" + ARCH + "/", 1)[0], flush=True)
     mirror.serve_forever()
 

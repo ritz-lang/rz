@@ -16,15 +16,25 @@ so a second run fetches nothing.
 a digest that is not the pin among them.
 """
 
+import contextlib
 import gzip
 import hashlib
+import http.client
 import os
 import shutil
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 
 MIRROR = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/"
+# A fetch's limits: seconds one connect or read may stall, tries in all, and
+# seconds before the second try (twice that before the third). Three stalled
+# tries take 195 s, inside the 300 s the boot test waits for its mirror.
+FETCH_TIMEOUT = 60
+FETCH_TRIES = 3
+FETCH_BACKOFF = 5
 REPOS = ("main", "community")
 ARCH = "x86_64"
 
@@ -47,13 +57,31 @@ def cache_dir():
 
 
 def fetch(url, dest):
+    """`dest`, fetched from `url` unless it is already there. A connection
+    that stalls for FETCH_TIMEOUT, or a 5xx, is retried; after FETCH_TRIES
+    tries (or any other error) it exits 1, leaving no partial file."""
     if os.path.exists(dest):
         return dest
     print("fetch", url, file=sys.stderr, flush=True)
     part = dest + ".part"
-    urllib.request.urlretrieve(url, part)
-    os.replace(part, dest)
-    return dest
+    for attempt in range(FETCH_TRIES):
+        if attempt:
+            time.sleep(FETCH_BACKOFF * attempt)
+            print("fetch", url, "again:", error, file=sys.stderr, flush=True)
+        try:
+            # read() in one call: it raises IncompleteRead on a short body,
+            # where read(n) in a copy loop ends quietly.
+            with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT) as response, open(part, "wb") as out:
+                out.write(response.read())
+            os.replace(part, dest)
+            return dest
+        except (OSError, http.client.HTTPException) as e:
+            error = e
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+                break
+    raise SystemExit("fetch %s: %s" % (url, error))
 
 
 def read_index(repo):
