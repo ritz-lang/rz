@@ -1,0 +1,240 @@
+# ociinit: lx's container commands against a local registry, in harland's
+# test_lx_oci_boot.sh. Its `registry=` word is the host port of
+# tools/oci_registry_fixture.py, which QEMU's user network shows the guest
+# at 10.0.2.2. Init does what a user at a terminal would:
+#
+#   1   name the registry as lx's mirror, and wait for netd's lease
+#   2   `lx run alpine:3.20 -- cat /etc/os-release`: pulled, unpacked and
+#       run, it prints Alpine's release and exits 0
+#   3   `lx images` lists alpine 3.20
+#   4   `lx run -it alpine:3.20 sh` on a terminal: `echo hi` prints hi, and
+#       `exit 3` is lx's exit status 3
+#   5   `lx ps -a` lists both runs, exited 0 and 3; `lx rmi` refuses the
+#       image they were made from
+#   6   `lx rm` each container, then `lx rmi alpine:3.20` untags it and
+#       frees its blobs; `lx images` lists nothing
+#
+# Each step prints `oci: ...` on the serial line; the first to fail is
+# `oci: FAIL <what>`, and init exits 1.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.fs { mkdir_all, read_file, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.int_ops { parse_int }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
+
+import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
+import oci.image { read_tags }
+import oci.pull { DEFAULT_ROOT }
+
+import lib.container { Container, ContainerStore }
+import lib.hostpty { guest_pty }
+import lib.netlink { network_up }
+import lib.transcript { Transcript }
+
+const LX: StrView = "/bin/lx"
+const CMDLINE: StrView = "/sys/boot/cmdline"
+const REGISTRY_KEY: StrView = "registry"
+const MIRROR_DIR: StrView = "/etc/lx"
+const MIRROR_FILE: StrView = "/etc/lx/mirror"
+const IMAGE: StrView = "alpine:3.20"
+const RELEASE: StrView = "PRETTY_NAME=\"Alpine Linux v3.20\""
+const LEASE_WAIT_MS: i64 = 60000
+# Polls of 20 ms: a pull and an unpack under an emulated CPU take minutes.
+const PULL_POLLS: i64 = 60000
+const POLLS: i64 = 15000
+const EXIT_CODE: i32 = 3
+const IN_USE: StrView = "lx: alpine:3.20 is used by 2 container(s); lx rm them, or lx rmi -f"
+
+# The registry's port on the host, from init's `registry=` word.
+fn registry_port() -> Option<u16>
+    let line: String = match read_file(CMDLINE)
+        Ok(t) => t
+        Err(_) => return None
+    var words: CmdlineWords = cmdline_init_words(line.as_view())
+    loop
+        let word: StrView = words.next()?
+        match word_value(word, REGISTRY_KEY)
+            Some(v) =>
+                match parse_int<u16>(v, 10)
+                    Ok(port) => return Some(port)
+                    Err(_) => return None
+            None => pass
+
+fn set_mirror() -> Result<(), StrView>
+    let port: u16 = match registry_port()
+        Some(p) => p
+        None => return Err("init's registry= word names no port")
+    match mkdir_all(MIRROR_DIR)
+        Ok(_) => pass
+        Err(_) => return Err("mkdir /etc/lx")
+    var url: String = string_new()
+    format_into(@&url, "http://10.0.2.2:{port}\n")
+    match write_file(MIRROR_FILE, url.as_view())
+        Ok(_) => pass
+        Err(_) => return Err("write /etc/lx/mirror")
+    if not network_up(LEASE_WAIT_MS)
+        return Err("netd took no lease")
+    eprint("\noci: mirror http://10.0.2.2:{port}\n")
+    Ok(())
+
+# An lx run on a fresh pty: its stdin is the pty when `interactive`, else
+# a pipe with no writer.
+struct Run
+    pty: Pty
+    child: Child
+
+fn spawn_lx(words: [StrView], interactive: bool) -> Option<Run>
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return None
+    var cmd: Command = command(LX, words)
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return None
+    if interactive
+        cmd.stdin_from(pty.slave_fd())
+    else
+        cmd.stdin_from(@ends.read)
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    let child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return None
+    match ends.read.close()
+        Ok(_) => pass
+        Err(_) => return None
+    match ends.write.close()
+        Ok(_) => pass
+        Err(_) => return None
+    match pty.close_slave()
+        Ok(_) => pass
+        Err(_) => return None
+    Some(Run { pty: pty, child: child })
+
+# Run `words` to its exit once `want` has appeared on its terminal: its
+# exit code, or None when `want` never came.
+fn one_shot(words: [StrView], want: StrView, polls: i64) -> Option<i32>
+    var run: Run = spawn_lx(words, false)?
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(run.pty.master_fd(), want, polls)
+        return None
+    seen.drain(run.pty.master_fd(), 10)
+    match run.child.wait()
+        Ok(code) => Some(code)
+        Err(_) => None
+
+# True when `words` printed `want` and exited `code`.
+fn ran(words: [StrView], want: StrView, polls: i64, code: i32) -> bool
+    match one_shot(words, want, polls)
+        Some(c) => c == code
+        None => false
+
+fn run_release() -> Result<(), StrView>
+    var argv: [6]StrView = [LX, "run", IMAGE, "--", "cat", "/etc/os-release"]
+    if not ran(@argv, RELEASE, PULL_POLLS, 0)
+        return Err("lx run alpine:3.20 -- cat /etc/os-release")
+    eprint("\noci: alpine's release printed, exit 0\n")
+    Ok(())
+
+fn run_shell() -> Result<(), StrView>
+    var argv: [5]StrView = [LX, "run", "-it", IMAGE, "sh"]
+    var run: Run = match spawn_lx(@argv, true)
+        Some(r) => r
+        None => return Err("spawn lx run -it")
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(run.pty.master_fd(), "# ", PULL_POLLS)
+        return Err("no shell prompt")
+    match run.pty.master_fd().write_all(span_from_strview("echo hi\n"))
+        Ok(_) => pass
+        Err(_) => return Err("send echo hi")
+    if not seen.wait_line(run.pty.master_fd(), "hi", POLLS)
+        return Err("echo hi printed no hi")
+    match run.pty.master_fd().write_all(span_from_strview("exit 3\n"))
+        Ok(_) => pass
+        Err(_) => return Err("send exit 3")
+    seen.drain(run.pty.master_fd(), 50)
+    match run.child.wait()
+        Ok(code) =>
+            if code != EXIT_CODE
+                return Err("lx run -it did not exit 3")
+        Err(_) => return Err("wait for lx run -it")
+    eprint("\noci: interactive shell said hi and exited 3\n")
+    Ok(())
+
+fn list_and_refuse() -> Result<(), StrView>
+    var images: [2]StrView = [LX, "images"]
+    if not ran(@images, "alpine               3.20", POLLS, 0)
+        return Err("lx images does not list alpine 3.20")
+    var ps: [3]StrView = [LX, "ps", "-a"]
+    match one_shot(@ps, "CONTAINER ID   IMAGE                COMMAND              STATUS", POLLS)
+        Some(code) =>
+            if code != 0
+                return Err("lx ps -a")
+        None => return Err("lx ps -a printed no header")
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let list: Vec<Container> = match store.list()
+        Ok(l) => l
+        Err(_) => return Err("list the containers")
+    if list.len != 2
+        return Err("not two containers")
+    var exits: i64 = 0
+    for i in 0..list.len
+        let status: String = list[i].status_text()
+        if status.as_view().eq("Exited (0)") or status.as_view().eq("Exited (3)")
+            exits += 1
+    if exits != 2
+        return Err("the containers did not exit 0 and 3")
+    var rmi: [3]StrView = [LX, "rmi", IMAGE]
+    if not ran(@rmi, IN_USE, POLLS, 1)
+        return Err("lx rmi did not refuse an image in use")
+    eprint("\noci: images and ps list them; rmi refuses an image in use\n")
+    Ok(())
+
+fn remove_all() -> Result<(), StrView>
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let list: Vec<Container> = match store.list()
+        Ok(l) => l
+        Err(_) => return Err("list the containers")
+    for i in 0..list.len
+        let id: StrView = list[i].id.as_view()
+        var rm: [3]StrView = [LX, "rm", id]
+        if not ran(@rm, id, POLLS, 0)
+            return Err("lx rm")
+    var rmi: [3]StrView = [LX, "rmi", IMAGE]
+    if not ran(@rmi, "Untagged: alpine:3.20", POLLS, 0)
+        return Err("lx rmi alpine:3.20")
+    match read_tags(DEFAULT_ROOT)
+        Ok(tags) =>
+            if tags.len != 0
+                return Err("a tag left after lx rmi")
+        Err(_) => return Err("read the tags")
+    match store.list()
+        Ok(l) =>
+            if l.len != 0
+                return Err("containers left after lx rm")
+        Err(_) => return Err("list the containers")
+    eprint("\noci: rm and rmi left no container and no image\n")
+    Ok(())
+
+fn steps() -> Result<(), StrView>
+    set_mirror()?
+    run_release()?
+    run_shell()?
+    list_and_refuse()?
+    remove_all()
+
+pub fn main(_args: Span<StrView>) -> i32
+    eprint("oci: start\n")
+    match steps()
+        Ok(_) =>
+            eprint("oci: all done\n")
+            0
+        Err(what) =>
+            eprint("\noci: FAIL {what}\n")
+            1

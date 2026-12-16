@@ -1,0 +1,341 @@
+# images: lx's container commands (docs/OCI.md).
+#
+#     lx run [FLAGS] IMAGE [--] [COMMAND...]    pull if absent, unpack, run
+#     lx pull IMAGE                             fetch IMAGE into the store
+#     lx images                                 the tags in the store
+#     lx ps [-a]                                running containers; -a all
+#     lx rm [-f] CONTAINER...                   delete exited containers
+#     lx rmi [-f] IMAGE...                      untag, free unshared blobs
+#
+# The store is oci's, /var/lib/lx. A run unpacks the image's layers into a
+# new container's rootfs, then starts `lx --root` on it, which confines
+# itself to that rootfs before the guest starts; this process stays
+# outside, waits, and records the exit. The entrypoint's exit status is
+# `lx run`'s; a run that never started is 125, as Docker's is. Harland only.
+
+import ritzlib.errno { Errno }
+import ritzlib.command { Child, Command, command }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import oci.config { ConfigError, IslandConfig, RunUser, merge }
+import oci.dirfs { DirFs, dir_new }
+import oci.error { PullError }
+import oci.image {
+    StoredImage, Tagged, collect_blobs, find_tag, read_blob, read_tags, remove_tag, stored_image,
+}
+import oci.pull { DEFAULT_ROOT, ImageRef, PullOutcome, parse_image, pull }
+import oci.unpack { UnpackError, caps_default, unpack_gzip }
+
+import lib.container {
+    Container, ContainerError, ContainerStore, RunRequest, RunWordsError, Status, LX_PATH,
+    ROOT_USER,
+    SHORT_ID, island_words, parse_run,
+}
+import lib.linuxcmd { EXIT_NOT_STARTED }
+import lib.mirror { Mirror, MirrorError, MIRROR_PATH, parse_mirror }
+import lib.registry { Registry }
+
+const OFFICIAL: StrView = "library/"
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+
+# Why a container command did not finish.
+pub enum ImagesError
+    Words(RunWordsError)
+    Pull(PullError)
+    Config(ConfigError)
+    Unpack(StrView, UnpackError)    # the layer's digest, and why it did not apply
+    Store(ContainerError)
+    Mirror(MirrorError)
+    MirrorUnreadable(Errno)         # the mirror setting exists and cannot be read
+    User(String)                    # an image user other than root, which lx cannot start as yet
+    Start(Errno)                    # the island's lx did not start
+    InUse(StrView, i64)             # rmi of an image that many containers were made from
+    NoImage(StrView)                # rmi of a tag the store does not hold
+
+impl ImagesError
+    # One line: what went wrong.
+    pub fn describe(self: @ImagesError) -> String
+        var out: String = string_new()
+        match self
+            Words(e) => out.push_string(@e.describe())
+            Pull(e) => format_into(@&out, "pull: {e.describe().as_view()}")
+            Config(e) => format_into(@&out, "image config: {e.describe().as_view()}")
+            Unpack(layer, e) => format_into(@&out, "layer {layer}: {e.describe().as_view()}")
+            Store(e) => out.push_string(@e.describe())
+            Mirror(e) => format_into(@&out, "{MIRROR_PATH}: {e.describe()}")
+            MirrorUnreadable(e) => format_into(@&out, "{MIRROR_PATH}: {e.message()}")
+            User(name) =>
+                let who: StrView = name.as_view()
+                format_into(@&out, "the image runs as `{who}`; lx runs containers as root only")
+            Start(e) => format_into(@&out, "{LX_PATH} did not start: {e.message()}")
+            InUse(image, n) =>
+                format_into(@&out, "{image} is used by {n} container(s); lx rm them, or lx rmi -f")
+            NoImage(image) => format_into(@&out, "no such image: {image}")
+        out
+
+# `lx run`: its exit status is the entrypoint's.
+pub fn lx_run(words: Span<StrView>) -> i32
+    match run_container(words)
+        Ok(code) => code
+        Err(e) => said(@e, EXIT_NOT_STARTED)
+
+# `lx pull IMAGE`.
+pub fn lx_pull(words: Span<StrView>) -> i32
+    if words.len != 1
+        eprint("usage: lx pull IMAGE\n")
+        return EXIT_USAGE
+    match fetch(words[0])
+        Ok(outcome) =>
+            print("{shown_name(outcome.name())}:{outcome.tag()} {outcome.manifest_digest()}\n")
+            0
+        Err(e) => said(@e, EXIT_FAILED)
+
+# `lx images`: one line per tag.
+pub fn lx_images(words: Span<StrView>) -> i32
+    if words.len != 0
+        eprint("usage: lx images\n")
+        return EXIT_USAGE
+    let tags: Vec<Tagged> = match read_tags(DEFAULT_ROOT)
+        Ok(t) => t
+        Err(e) => return said(@ImagesError.Pull(e), EXIT_FAILED)
+    print("REPOSITORY           TAG        IMAGE ID\n")
+    for i in 0..tags.len
+        let row: @Tagged = @tags[i]
+        let id: StrView = short_digest(row.digest())
+        print("{padded(shown_name(row.name()), 20)} {padded(row.tag(), 10)} {id}\n")
+    0
+
+# `lx ps [-a]`: running containers, or all of them.
+pub fn lx_ps(words: Span<StrView>) -> i32
+    let all: bool = words.len == 1 and words[0].eq("-a")
+    if words.len > 1 or (words.len == 1 and not all)
+        eprint("usage: lx ps [-a]\n")
+        return EXIT_USAGE
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let list: Vec<Container> = match store.list()
+        Ok(l) => l
+        Err(e) => return said(@ImagesError.Store(e), EXIT_FAILED)
+    print("CONTAINER ID   IMAGE                COMMAND              STATUS\n")
+    for i in 0..list.len
+        let c: @Container = @list[i]
+        let running: bool = match c.status
+            Running => true
+            Exited(_) => false
+            Dead => false
+        if not all and not running
+            continue
+        let id: StrView = c.id.as_view().take(SHORT_ID)
+        let image: StrView = c.image.as_view()
+        let cmd: StrView = c.command.as_view()
+        print("{id}   {padded(image, 20)} {padded(cmd, 20)} {c.status_text().as_view()}\n")
+    0
+
+# `lx rm [-f] CONTAINER...`: each removed one's id, as given.
+pub fn lx_rm(words: Span<StrView>) -> i32
+    let force: bool = words.len > 0 and words[0].eq("-f")
+    let names: Span<StrView> = if force then words.slice(1, words.len) else words
+    if names.len == 0
+        eprint("usage: lx rm [-f] CONTAINER...\n")
+        return EXIT_USAGE
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    var code: i32 = 0
+    for name in names
+        match store.remove(name, force)
+            Ok(_) => print("{name}\n")
+            Err(e) => code = said(@ImagesError.Store(e), EXIT_FAILED)
+    code
+
+# `lx rmi [-f] IMAGE...`: untag each, then free the blobs no tag needs.
+pub fn lx_rmi(words: Span<StrView>) -> i32
+    let force: bool = words.len > 0 and words[0].eq("-f")
+    let names: Span<StrView> = if force then words.slice(1, words.len) else words
+    if names.len == 0
+        eprint("usage: lx rmi [-f] IMAGE...\n")
+        return EXIT_USAGE
+    var code: i32 = 0
+    for name in names
+        match untag(name, force)
+            Ok(_) => print("Untagged: {name}\n")
+            Err(e) => code = said(@e, EXIT_FAILED)
+    match collect_blobs(DEFAULT_ROOT)
+        Ok(n) =>
+            if n > 0
+                print("Deleted: {n} blob(s)\n")
+        Err(e) => code = said(@ImagesError.Pull(e), EXIT_FAILED)
+    code
+
+# Print `e` and give `code`.
+fn said(e: @ImagesError, code: i32) -> i32
+    eprint("lx: {e.describe().as_view()}\n")
+    code
+
+fn untag(image: StrView, force: bool) -> Result<(), ImagesError>
+    let reference: ImageRef = pulled(parse_image(image))?
+    if not force
+        let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+        let n: i64 = stored(store.using(@reference))?
+        if n > 0
+            return Err(ImagesError.InUse(image, n))
+    let had: bool = pulled(remove_tag(DEFAULT_ROOT, reference.name(), reference.tag()))?
+    if not had
+        return Err(ImagesError.NoImage(image))
+    Ok(())
+
+# Pull `image` into the store, through the mirror when one is set.
+fn fetch(image: StrView) -> Result<PullOutcome, ImagesError>
+    var registry = Registry { mirror: mirror_setting()? }
+    eprint("lx: pulling {image}\n")
+    pulled(pull(@&registry, image, DEFAULT_ROOT))
+
+fn mirror_setting() -> Result<Option<Mirror>, ImagesError>
+    match read_file(MIRROR_PATH)
+        Err(e) =>
+            match e
+                NoEnt => Ok(None)
+                _ => Err(ImagesError.MirrorUnreadable(e))
+        Ok(text) =>
+            match parse_mirror(text.as_view())
+                Ok(m) => Ok(Some(m))
+                Err(e) => Err(ImagesError.Mirror(e))
+
+# The manifest digest `image` is in the store under, pulled first when absent.
+fn image_digest(image: StrView) -> Result<String, ImagesError>
+    let reference: ImageRef = pulled(parse_image(image))?
+    match pulled(find_tag(DEFAULT_ROOT, reference.name(), reference.tag()))?
+        Some(digest) => Ok(digest)
+        None =>
+            let outcome: PullOutcome = fetch(image)?
+            Ok(string_from(outcome.manifest_digest()))
+
+fn run_container(words: Span<StrView>) -> Result<i32, ImagesError>
+    let req: RunRequest = match parse_run(words)
+        Ok(r) => r
+        Err(e) => return Err(ImagesError.Words(e))
+    let digest: String = image_digest(req.image)?
+    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, digest.as_view()))?
+    var granted: Vec<StrView> = vec_new<StrView>()
+    for i in 0..req.flags.volumes.len
+        let text: StrView = req.flags.volumes[i].as_view()
+        granted.push(text.take(text.find_byte(':')))
+    let cfg: IslandConfig = match merge(@image.config, @req.flags, span_from_vec<StrView>(@granted))
+        Ok(c) => c
+        Err(e) => return Err(ImagesError.Config(e))
+    as_root(@cfg.user)?
+    var argv: Vec<StrView> = vec_new<StrView>()
+    for i in 0..cfg.argv.len
+        argv.push(cfg.argv[i].as_view())
+    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let id: String = stored(store.create(req.image, span_from_vec<StrView>(@argv)))?
+    let rootfs: String = store.rootfs(id.as_view())
+    # From here the container exists: it is marked exited however the run
+    # ends, 125 when it never started, and --rm removes it either way.
+    let outcome: Result<i32, ImagesError> = start(@image, @req, @cfg, rootfs.as_view())
+    let code: i32 = match @outcome
+        Ok(c) => c
+        Err(_) => EXIT_NOT_STARTED
+    stored(store.exited(id.as_view(), code))?
+    if req.remove
+        stored(store.remove(id.as_view(), true))?
+    outcome
+
+# Unpack the image into `rootfs`, then run its island: the exit code.
+fn start(
+    image: @StoredImage, req: @RunRequest, cfg: @IslandConfig, rootfs: StrView
+) -> Result<i32, ImagesError>
+    unpack_layers(image, rootfs)?
+    island(req, cfg, rootfs)
+
+# Each layer, base first, applied to `rootfs`.
+fn unpack_layers(image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError>
+    var fs: DirFs = dir_new(rootfs)
+    for i in 0..image.layers.len
+        let layer: StrView = image.layers[i].as_view()
+        let gz: String = pulled(read_blob(DEFAULT_ROOT, layer))?
+        match unpack_gzip(span_from_strview(gz.as_view()), @&fs, caps_default())
+            Ok(_) => pass
+            Err(e) => return Err(ImagesError.Unpack(layer, e))
+    Ok(())
+
+# Run `lx --root` over `rootfs` and wait for it: the guest's exit code.
+# Without -i the guest reads an empty stdin, as Docker's does.
+fn island(req: @RunRequest, cfg: @IslandConfig, rootfs: StrView) -> Result<i32, ImagesError>
+    let words: Vec<String> = island_words(cfg, rootfs)
+    var argv: Vec<StrView> = vec_new<StrView>()
+    for i in 0..words.len
+        argv.push(words[i].as_view())
+    var cmd: Command = command(LX_PATH, span_from_vec<StrView>(@argv))
+    var empty: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return Err(ImagesError.Start(e))
+    if not req.stdin_open
+        cmd.stdin_from(@empty.read)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    match empty.write.close()
+        Ok(_) => pass
+        Err(e) => return Err(ImagesError.Start(e))
+    match empty.read.close()
+        Ok(_) => pass
+        Err(e) => return Err(ImagesError.Start(e))
+    var child: Child = match spawned
+        Ok(c) => c
+        Err(e) => return Err(ImagesError.Start(e))
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(e) => Err(ImagesError.Start(e))
+
+# Ok when the image's user is root, by name or uid, or unset.
+fn as_root(user: @RunUser) -> Result<(), ImagesError>
+    match user
+        Absent => Ok(())
+        Name(name) =>
+            if name.as_view().eq(ROOT_USER)
+                return Ok(())
+            Err(ImagesError.User(string_from(name.as_view())))
+        Uid(uid) =>
+            if *uid == 0
+                return Ok(())
+            var text: String = string_new()
+            format_into(@&text, "{*uid}")
+            Err(ImagesError.User(text))
+        UidGid(uid, gid) =>
+            if *uid == 0
+                return Ok(())
+            var text: String = string_new()
+            format_into(@&text, "{*uid}:{*gid}")
+            Err(ImagesError.User(text))
+
+fn pulled<T>(r: Result<T, PullError>) -> Result<T, ImagesError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(ImagesError.Pull(e))
+
+fn stored<T>(r: Result<T, ContainerError>) -> Result<T, ImagesError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(ImagesError.Store(e))
+
+# A repository as Docker shows it: `alpine`, not `library/alpine`.
+fn shown_name(name: StrView) -> StrView
+    if name.starts_with(OFFICIAL)
+        return name.skip(OFFICIAL.len)
+    name
+
+# The first SHORT_ID hex digits of a `sha256:` digest.
+fn short_digest(digest: StrView) -> StrView
+    let hex: StrView = digest.skip(digest.find_byte(':') + 1)
+    hex.take(SHORT_ID)
+
+# `text` padded with spaces to `width`.
+fn padded(text: StrView, width: i64) -> String
+    var out: String = string_from(text)
+    while out.len() < width
+        out.push(' ')
+    out

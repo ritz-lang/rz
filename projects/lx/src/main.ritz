@@ -5,27 +5,30 @@
 # word. Each command is its own window and its own VM.
 
 import ritzlib.errno
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.fs { chdir, cwd, is_file, read_file }
 import ritzlib.os.env { env_get }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from }
 
 import lib.args { ARGV_CAP, Bind, GuestSetup, GuestUser }
-import lib.guestpath { PathBuf, guest_absolute, host_path }
-import lib.island { LxRun, parse_lx }
+import lib.guestpath { Binds, PathBuf, guest_absolute }
+import lib.images { lx_images, lx_ps, lx_pull, lx_rm, lx_rmi, lx_run }
+import lib.island { LxRun, island_env, parse_lx, path_in }
 import lib.launch { GuestEnv, Launch, guest_env, plan_launch, run_in_terminal }
 import lib.linuxcmd {
     LinuxError, EXIT_NOT_STARTED, LXK_PATH, ROOT_MARK, alpine_binds, guest_home,
 }
 import lib.memplan { GUEST_BYTES_DEFAULT }
 
+import lib.rootpath { Resolved, RootPathError, resolve_file }
 import lib.vmrun { GuestReport, run }
 
-# An island's HOME: its root's /root, as a container's.
-const ISLAND_HOME: StrView = "/root"
+# Ours, as a shell's: the program named is not in the island.
+const EXIT_NOT_FOUND: i32 = 127
 
 # The host's own tree, from `/`, with no environment.
 fn plain_setup(memory: u64) -> GuestSetup
@@ -102,6 +105,10 @@ fn boot() -> i32
         Ok(busy) => run_busybox(lxk_text, busy)
         Err(_) => run_hello(lxk_text)
 
+# The first word `run`, `pull`, `images`, `ps`, `rm` or `rmi` is a
+# container command (lib.images); a program of one of those names in the
+# working directory is `lx ./ps`.
+#
 # One Linux ELF and its arguments, after lx's flags (lib.island): with
 # --root, a guest path in that root, run in an island confined to it and
 # its binds, from its `/`; else an absolute host path, as a native shell
@@ -115,7 +122,9 @@ fn run_file(args: Span<StrView>) -> i32
         Ok(code) => code
         Err(e) =>
             eprint("lx: {e.describe().as_view()}\n{e.fix()}\n")
-            EXIT_NOT_STARTED
+            match e
+                NotFound(_) => EXIT_NOT_FOUND
+                _ => EXIT_NOT_STARTED
 
 # argv for the guest: the words after the path, or the path alone.
 fn argv_of(words: Span<StrView>) -> Result<Span<StrView>, LinuxError>
@@ -161,25 +170,74 @@ fn launch_host(run: @LxRun) -> Result<i32, LinuxError>
 fn launch_island(run: @LxRun, root: StrView) -> Result<i32, LinuxError>
     let words: Span<StrView> = argv_of(run.words)?
     let lxk: String = read_lxk()?
-    let exe: PathBuf = match guest_absolute("/", run.words[0])
-        Ok(p) => p
-        Err(_) => return Err(LinuxError.NotFound(run.words[0]))
-    let elf_path: PathBuf = match host_path(root, @run.binds, exe.view())
-        Ok(p) => p
-        Err(_) => return Err(LinuxError.NotFound(run.words[0]))
-    let elf: String = match read_file(elf_path.view())
+    let term: StrView = env_get("TERM").unwrap_or("xterm")
+    let env: Vec<String> = match island_env(span_from_vec<StrView>(@run.env), term)
+        Ok(e) => e
+        Err(e) => return Err(LinuxError.Island(e))
+    var env_views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..env.len()
+        env_views.push(env[i].as_view())
+    let start_in: PathBuf = match run.cwd
+        Some(dir) => dir
+        None => PathBuf.slash()
+    let path: StrView = path_in(@env)
+    let program: Resolved = find_program(root, @run.binds, path, start_in.view(), run.words[0])?
+    # The path has no link left in it, and nothing else writes the root
+    # before this guest starts: `lx run` gives each container its own.
+    let elf: String = match read_file(program.host.view())
         Ok(text) => text
         Err(e) => return Err(LinuxError.Unreadable(run.words[0], e))
-    let env: GuestEnv = guest_env(ISLAND_HOME)
-    var env_views: [5]StrView = env.views()
     let bind_views: Vec<Bind> = run.bind_views()
     let setup = GuestSetup {
-        cpus: run.cpus, root: root, cwd: "/", env: @env_views,
+        cpus: run.cpus, root: root, cwd: start_in.view(), env: span_from_vec<StrView>(@env_views),
         binds: span_from_vec<Bind>(@bind_views), memory: run.memory, user: run.user,
     }
-    run_in_terminal(lxk.as_view(), elf.as_view(), words, exe.view(), @setup)
+    run_in_terminal(lxk.as_view(), elf.as_view(), words, program.guest.view(), @setup)
+
+# The island's file `name` runs: with a slash, that path from `cwd`;
+# without, the first of `path`'s directories holding it, as a shell finds
+# a command. Links are the root's.
+fn find_program(
+    root: StrView, binds: @Binds, path: StrView, cwd: StrView, name: StrView
+) -> Result<Resolved, LinuxError>
+    if name.find_byte('/') < name.len
+        let exe: PathBuf = match guest_absolute(cwd, name)
+            Ok(p) => p
+            Err(_) => return Err(LinuxError.NotFound(name))
+        return match resolve_file(root, binds, exe.view())
+            Ok(found) => Ok(found)
+            Err(_) => Err(LinuxError.NotFound(name))
+    var dirs: StrView = path
+    while dirs.len > 0
+        let colon: i64 = dirs.find_byte(':')
+        let dir: StrView = dirs.take(colon)
+        dirs = dirs.skip(colon + 1)
+        if not dir.starts_with("/")
+            continue
+        let exe: PathBuf = match guest_absolute(dir, name)
+            Ok(p) => p
+            Err(_) => continue
+        match resolve_file(root, binds, exe.view())
+            Ok(found) => return Ok(found)
+            Err(_) => pass
+    Err(LinuxError.NotFound(name))
+
+# lx's container commands, by the first word.
+fn subcommand(args: Span<StrView>) -> Option<i32>
+    let rest: Span<StrView> = args.slice(1, args.len)
+    match args[0]
+        "run" => Some(lx_run(rest))
+        "pull" => Some(lx_pull(rest))
+        "images" => Some(lx_images(rest))
+        "ps" => Some(lx_ps(rest))
+        "rm" => Some(lx_rm(rest))
+        "rmi" => Some(lx_rmi(rest))
+        _ => None
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len >= 2
+        match subcommand(args.slice(1, args.len))
+            Some(code) => return code
+            None => pass
         return run_file(args.slice(1, args.len))
     boot()
