@@ -153,10 +153,14 @@ bytes are exact and that no segment was retransmitted (W2).
 #5781). The path from a build in the guest to a live swap:
 1. **N1:** in a boot test, `rz build harland/system --bin netd` runs inside Indium,
    and the result matches the host's build by hash.
-2. **N2:** `svc restart netd --binary <path>` restarts netd stop-start with that
-   binary, after W3. It needs svcd (#6011), and the dev build is signed with
-   the insecure local dev root (#6034, SUPERVISOR.md S-D6). Connections
-   drop and apps reconnect (X1).
+2. **N2 (done):** `svc restart netd --binary <path>` restarts netd stop-start
+   with that binary, after W3. It needs svcd (#6011), and the dev build is
+   signed with the insecure local dev root (#6034, SUPERVISOR.md S-D6).
+   Connections drop and apps reconnect (X1). `pkgsign` signs the build in
+   the guest; svcd checks the chain and the binary's hash and starts its
+   own copy of the bytes it checked (SUPERVISOR.md §14, "What runs
+   today"). `tools/test_netd_restart_boot.sh` builds netd in the guest,
+   is refused unsigned, restarts it signed, and grabs through it.
 3. **N3:** `svc rehearse netd --binary <path>` (W8), then
    `svc swap netd --binary <path>` does a live swap. In the boot test,
    an Indium terminal edits netd, builds it, swaps it, and the SSH session

@@ -1,0 +1,394 @@
+# Host tests for the package chain of trust (src/pkg_chain.ritz), against
+# records tools/pkgkeys.py made. Every key under test/fixtures/keys is a
+# throwaway TEST key that signs nothing outside these tests:
+#
+#     root.pub            a DEV root record
+#     release.cert        its release cert, sequence 3, valid
+#                         1797403332..2112763332
+#     release.key         that cert's secret key
+#     index.toml          an index: binary_sig's for service netd
+#     index.signed        index.toml signed by release.key, by pkgkeys.py
+#     prod_root.pub       a production root record
+#     prod_release.cert   its release cert, sequence 5, valid
+#                         1700000000..2100000000
+#     prod_index.signed   index.toml signed under the production chain
+#     dev_mismatch.signed a DEV cert under the production root, which
+#                         pkgkeys.py itself refuses to issue
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import pkg_chain {
+    CERT_LEN, ChainError, MAX_INDEX_LEN, Policy, Record, TrustedRoots,
+    parse_key_file, sign_index, trusted_roots_new, verify,
+}
+
+const KEYS: StrView = "test/fixtures/keys"
+# Inside both certs' validity windows.
+const NOW: u64 = 1800000000
+const DEV_NOT_BEFORE: u64 = 1797403332
+const DEV_NOT_AFTER: u64 = 2112763332
+const DEV_SEQUENCE: u64 = 3
+const PROD_SEQUENCE: u64 = 5
+
+# Where the cert starts in a signed index, and its sequence in the envelope.
+const CERT_AT: i64 = 16
+const CERT_SEQUENCE_AT: i64 = 32
+# Where the index starts in a signed index.
+const INDEX_AT: i64 = 184
+
+# The bytes of fixture `name`.
+[[test_helper]]
+fn fixture(name: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "{KEYS}/{name}")
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+fn bytes_of(s: @String) -> [u8]
+    s.as_view().as_bytes()
+
+# The root records named, each trusted.
+[[test_helper]]
+fn trusting(names: [StrView]) -> TrustedRoots
+    var roots: TrustedRoots = trusted_roots_new()
+    for name in names
+        let data: String = fixture(name)
+        match roots.add(bytes_of(@data))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the root record is trusted"
+    roots
+
+fn dev_roots() -> TrustedRoots
+    let names: [1]StrView = ["root.pub"]
+    trusting(@names)
+
+fn both_roots() -> TrustedRoots
+    let names: [2]StrView = ["prod_root.pub", "root.pub"]
+    trusting(@names)
+
+fn policy(allow_dev: bool, now: u64, min_sequence: u64) -> Policy
+    Policy { allow_dev: allow_dev, now: now, min_sequence: min_sequence }
+
+# The reason `signed` is refused; fails the calling test if it verifies.
+[[test_helper]]
+fn refusal(signed: [u8], roots: @TrustedRoots, p: Policy) -> ChainError
+    match verify(signed, roots, p)
+        Ok(_) =>
+            assert false, "the signed index is refused"
+            ChainError.BadKeyFile
+        Err(e) => e
+
+# The refusal's pkgkeys.py name.
+[[test_helper]]
+fn refused_as(signed: [u8], roots: @TrustedRoots, p: Policy) -> String
+    let e: ChainError = refusal(signed, roots, p)
+    string_from(e.name())
+
+[[test_helper]]
+fn release_key() -> Ed25519SecretKey
+    let text: String = fixture("release.key")
+    match parse_key_file(text.as_view())
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the release key parses"
+            Ed25519SecretKey.from_seed([0; 32])
+
+[[test]]
+fn test_dev_chain_verifies_where_dev_is_allowed() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let signed: String = fixture("index.signed")
+    let index: String = fixture("index.toml")
+    match verify(bytes_of(@signed), @roots, policy(true, NOW, 0))
+        Ok(v) =>
+            assert strview_from_bytes(v.index).eq(index.as_view()), "the index is index.toml"
+            assert v.cert.sequence == DEV_SEQUENCE
+            assert v.cert.not_before == DEV_NOT_BEFORE
+            assert v.cert.not_after == DEV_NOT_AFTER
+            assert v.is_dev(), "a DEV chain"
+        Err(e) =>
+            assert false, "the DEV chain verifies"
+            print("refused: {e.describe().as_view()}\n")
+    0
+
+[[test]]
+fn test_dev_chain_is_refused_where_dev_is_not_allowed() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let signed: String = fixture("index.signed")
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(false, NOW, 0))
+    assert why.eq("dev-chain")
+    0
+
+[[test]]
+fn test_production_chain_verifies_without_dev() -> i32
+    let roots: TrustedRoots = both_roots()
+    let signed: String = fixture("prod_index.signed")
+    match verify(bytes_of(@signed), @roots, policy(false, NOW, PROD_SEQUENCE))
+        Ok(v) =>
+            assert v.cert.sequence == PROD_SEQUENCE
+            assert not v.is_dev(), "a production chain"
+            assert v.index.len == 93, "index.toml's length"
+        Err(_) =>
+            assert false, "the production chain verifies"
+    0
+
+[[test]]
+fn test_verify_finds_the_cert_root_among_several() -> i32
+    let roots: TrustedRoots = both_roots()
+    let signed: String = fixture("index.signed")
+    match verify(bytes_of(@signed), @roots, policy(true, NOW, 0))
+        Ok(v) =>
+            assert v.is_dev(), "the DEV root, the second trusted"
+        Err(_) =>
+            assert false, "the DEV chain verifies beside a production root"
+    0
+
+[[test]]
+fn test_dev_cert_under_production_root_is_refused() -> i32
+    let roots: TrustedRoots = both_roots()
+    let signed: String = fixture("dev_mismatch.signed")
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert why.eq("dev-mismatch")
+    0
+
+[[test]]
+fn test_tampered_index_byte_fails_the_index_signature() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var signed: String = fixture("index.signed")
+    signed.set_char(INDEX_AT + 3, signed.get(INDEX_AT + 3) ^ 1)
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert why.eq("index-signature")
+    0
+
+[[test]]
+fn test_tampered_signature_byte_fails_the_index_signature() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var signed: String = fixture("index.signed")
+    let last: i64 = signed.len() - 1
+    signed.set_char(last, signed.get(last) ^ 0x10)
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert why.eq("index-signature")
+    0
+
+[[test]]
+fn test_tampered_cert_fails_the_cert_signature() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var signed: String = fixture("index.signed")
+    signed.set_char(CERT_SEQUENCE_AT, signed.get(CERT_SEQUENCE_AT) + 1)
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert why.eq("cert-signature")
+    0
+
+[[test]]
+fn test_untrusted_root_is_refused() -> i32
+    let names: [1]StrView = ["prod_root.pub"]
+    let roots: TrustedRoots = trusting(@names)
+    let signed: String = fixture("index.signed")
+    let why: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert why.eq("untrusted-root")
+    let none: TrustedRoots = trusted_roots_new()
+    let why_none: String = refused_as(bytes_of(@signed), @none, policy(true, NOW, 0))
+    assert why_none.eq("untrusted-root")
+    0
+
+[[test]]
+fn test_cert_is_valid_only_inside_its_window() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let signed: String = fixture("index.signed")
+    let at_end: String = refused_as(bytes_of(@signed), @roots, policy(true, DEV_NOT_AFTER, 0))
+    assert at_end.eq("cert-expired")
+    let before: String = refused_as(bytes_of(@signed), @roots, policy(true, DEV_NOT_BEFORE - 1, 0))
+    assert before.eq("cert-not-yet-valid")
+    let first: Policy = policy(true, DEV_NOT_BEFORE, 0)
+    assert verify(bytes_of(@signed), @roots, first).is_ok(), "from not_before"
+    let last: Policy = policy(true, DEV_NOT_AFTER - 1, 0)
+    assert verify(bytes_of(@signed), @roots, last).is_ok(), "until not_after"
+    0
+
+[[test]]
+fn test_cert_below_the_installed_sequence_is_refused() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let signed: String = fixture("index.signed")
+    match refusal(bytes_of(@signed), @roots, policy(true, NOW, DEV_SEQUENCE + 1))
+        CertSequence(seq, min) =>
+            assert seq == DEV_SEQUENCE
+            assert min == DEV_SEQUENCE + 1
+        _ =>
+            assert false, "refused for its sequence"
+    let at_min: Policy = policy(true, NOW, DEV_SEQUENCE)
+    assert verify(bytes_of(@signed), @roots, at_min).is_ok(), "at the minimum"
+    0
+
+[[test]]
+fn test_envelope_of_the_wrong_length_is_refused() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var signed: String = fixture("index.signed")
+    let whole: [u8] = bytes_of(@signed)
+    let short: String = refused_as(whole[0..(whole.len - 1)], @roots, policy(true, NOW, 0))
+    assert short.eq("truncated")
+    let head_only: String = refused_as(whole[0..15], @roots, policy(true, NOW, 0))
+    assert head_only.eq("truncated")
+    signed.push(0)
+    let long: String = refused_as(bytes_of(@signed), @roots, policy(true, NOW, 0))
+    assert long.eq("trailing-bytes")
+    0
+
+[[test]]
+fn test_envelope_head_is_checked() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var magic: String = fixture("index.signed")
+    magic.set_char(0, 'X')
+    assert refused_as(bytes_of(@magic), @roots, policy(true, NOW, 0)).eq("bad-magic")
+    var version: String = fixture("index.signed")
+    version.set_char(8, 2)
+    assert refused_as(bytes_of(@version), @roots, policy(true, NOW, 0)).eq("bad-version")
+    var flags: String = fixture("index.signed")
+    flags.set_char(10, 2)
+    assert refused_as(bytes_of(@flags), @roots, policy(true, NOW, 0)).eq("bad-flags")
+    # n = 0x100001: one byte past MAX_INDEX_LEN.
+    var huge: String = fixture("index.signed")
+    huge.set_char(12, 1)
+    huge.set_char(13, 0)
+    huge.set_char(14, 0x10)
+    match refusal(bytes_of(@huge), @roots, policy(true, NOW, 0))
+        IndexTooLarge(n) =>
+            assert n == MAX_INDEX_LEN + 1
+        _ =>
+            assert false, "refused as too large"
+    0
+
+[[test]]
+fn test_cert_head_is_checked() -> i32
+    let roots: TrustedRoots = dev_roots()
+    var magic: String = fixture("index.signed")
+    magic.set_char(CERT_AT + 2, 'X')
+    match refusal(bytes_of(@magic), @roots, policy(true, NOW, 0))
+        BadMagic(r) =>
+            match r
+                Cert => pass
+                Root | SignedIndex =>
+                    assert false, "the cert's magic"
+        _ =>
+            assert false, "refused for the cert's magic"
+    var reserved: String = fixture("index.signed")
+    reserved.set_char(CERT_AT + 12, 1)
+    assert refused_as(bytes_of(@reserved), @roots, policy(true, NOW, 0)).eq("bad-flags")
+    0
+
+[[test]]
+fn test_root_record_must_hold_its_self_signature() -> i32
+    var roots: TrustedRoots = trusted_roots_new()
+    var tampered: String = fixture("root.pub")
+    tampered.set_char(16, tampered.get(16) ^ 1)
+    match roots.add(bytes_of(@tampered))
+        Ok(_) =>
+            assert false, "a tampered root is not trusted"
+        Err(e) =>
+            assert e.name().eq("root-signature")
+    var reserved: String = fixture("root.pub")
+    reserved.set_char(12, 1)
+    match roots.add(bytes_of(@reserved))
+        Ok(_) =>
+            assert false, "a root with a reserved word set is not trusted"
+        Err(e) =>
+            assert e.name().eq("bad-flags")
+    let whole: String = fixture("root.pub")
+    let short: [u8] = bytes_of(@whole)
+    match roots.add(short[0..(short.len - 1)])
+        Ok(_) =>
+            assert false, "a short root is not trusted"
+        Err(e) =>
+            assert e.name().eq("truncated")
+    assert roots.len() == 0
+    0
+
+[[test]]
+fn test_sign_index_matches_pkgkeys_byte_for_byte() -> i32
+    let key: Ed25519SecretKey = release_key()
+    let cert: String = fixture("release.cert")
+    let index: String = fixture("index.toml")
+    let python: String = fixture("index.signed")
+    match sign_index(bytes_of(@cert), @key, bytes_of(@index), NOW)
+        Ok(envelope) =>
+            assert envelope.as_view().eq(python.as_view()), "the same bytes as pkgkeys.py"
+            let roots: TrustedRoots = dev_roots()
+            let now_dev: Policy = policy(true, NOW, 0)
+            assert verify(span_from_vec(@envelope), @roots, now_dev).is_ok(), "it verifies"
+        Err(_) =>
+            assert false, "the index signs"
+    0
+
+[[test]]
+fn test_sign_index_refuses_what_pkgkeys_refuses() -> i32
+    let key: Ed25519SecretKey = release_key()
+    let cert: String = fixture("release.cert")
+    let prod_cert: String = fixture("prod_release.cert")
+    let index: String = fixture("index.toml")
+    match sign_index(bytes_of(@prod_cert), @key, bytes_of(@index), NOW)
+        Ok(_) =>
+            assert false, "another cert's key"
+        Err(e) =>
+            assert e.name().eq("signer-mismatch")
+    match sign_index(bytes_of(@cert), @key, bytes_of(@index), DEV_NOT_AFTER)
+        Ok(_) =>
+            assert false, "an expired cert"
+        Err(e) =>
+            assert e.name().eq("cert-expired")
+    match sign_index(bytes_of(@cert), @key, bytes_of(@index), DEV_NOT_BEFORE - 1)
+        Ok(_) =>
+            assert false, "a cert not yet valid"
+        Err(e) =>
+            assert e.name().eq("cert-not-yet-valid")
+    let big: Vec<u8> = vec_zeroed<u8>(MAX_INDEX_LEN + 1)
+    match sign_index(bytes_of(@cert), @key, span_from_vec(@big), NOW)
+        Ok(_) =>
+            assert false, "an index past the limit"
+        Err(e) =>
+            assert e.name().eq("index-too-large")
+    let short_cert: [u8] = bytes_of(@cert)
+    match sign_index(short_cert[0..(CERT_LEN - 1)], @key, bytes_of(@index), NOW)
+        Ok(_) =>
+            assert false, "a short cert"
+        Err(e) =>
+            assert e.name().eq("truncated")
+    0
+
+[[test]]
+fn test_key_file_is_a_tag_and_a_hex_seed() -> i32
+    let seed: StrView = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    var good: String = string_new()
+    format_into(@&good, "  ritz-pkgkey-ed25519-seed-v1\n{seed}\n\n")
+    assert parse_key_file(good.as_view()).is_ok(), "tag and seed, any whitespace"
+    var wrong_tag: String = string_new()
+    format_into(@&wrong_tag, "ritz-pkgkey-ed25519-seed-v2\n{seed}\n")
+    var extra: String = string_new()
+    format_into(@&extra, "ritz-pkgkey-ed25519-seed-v1\n{seed}\nmore\n")
+    var not_hex: String = string_new()
+    format_into(@&not_hex, "ritz-pkgkey-ed25519-seed-v1\n{seed.take(63)}g\n")
+    var short: String = string_new()
+    format_into(@&short, "ritz-pkgkey-ed25519-seed-v1\n{seed.take(62)}\n")
+    let bad: [5]StrView = [
+        wrong_tag.as_view(), extra.as_view(), not_hex.as_view(), short.as_view(), "",
+    ]
+    for text in bad
+        match parse_key_file(text)
+            Ok(_) =>
+                assert false, "not a key file"
+            Err(e) =>
+                assert e.name().eq("bad-key-file")
+    0
+
+[[test]]
+fn test_chain_errors_describe_themselves() -> i32
+    let why: String = ChainError.CertSequence(3, 4).describe()
+    assert why.eq("cert-sequence: release cert 3 is below 4")
+    let shape: String = ChainError.Truncated(Record.Cert).describe()
+    assert shape.eq("truncated: release cert is cut short")
+    0

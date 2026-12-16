@@ -1,0 +1,179 @@
+# Host tests for svcd's decision on a binary (src/svc_trust.ritz): a DEV
+# chain only through the development roots, a release chain through the
+# release ones, and the index held to the service and the bytes. The keys
+# are test/fixtures/keys' throwaway TEST keys (test/test_pkg_chain.ritz
+# lists them).
+
+import ritzlib.fs { read_file, unlink, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import binary_sig { binary_index, sig_path }
+import pkg_chain { TrustedRoots, parse_key_file, sign_index }
+import svc_trust {
+    Roots, TrustError, check_signed_binary, roots_from, roots_new, verify_binary,
+}
+
+const KEYS: StrView = "test/fixtures/keys"
+# Inside both fixture certs' validity windows.
+const NOW: u64 = 1800000000
+const BINARY: StrView = "ELF: a netd built in the guest"
+
+# The bytes of fixture `name`.
+[[test_helper]]
+fn fixture(name: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "{KEYS}/{name}")
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+# Trust root record fixture `name` in `roots`.
+[[test_helper]]
+fn trust(roots: @&TrustedRoots, name: StrView)
+    let data: String = fixture(name)
+    match roots.add(data.as_view().as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the root record decodes"
+
+# BINARY's signed index for `service`, signed under the DEV fixture chain.
+[[test_helper]]
+fn dev_signed(service: StrView) -> Vec<u8>
+    let key_text: String = fixture("release.key")
+    let key: Ed25519SecretKey = match parse_key_file(key_text.as_view())
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the release key parses"
+            return vec_new<u8>()
+    let index: String = match binary_index(service, BINARY.as_bytes())
+        Ok(i) => i
+        Err(_) =>
+            assert false, "the index writes"
+            string_new()
+    let cert: String = fixture("release.cert")
+    match sign_index(cert.as_view().as_bytes(), @key, index.as_view().as_bytes(), NOW)
+        Ok(signed) => signed
+        Err(_) =>
+            assert false, "the index signs"
+            vec_new<u8>()
+
+# The refusal of BINARY as `service` with `signed` under `roots`, described;
+# fails the calling test if it is trusted.
+[[test_helper]]
+fn refusal(service: StrView, bytes: StrView, signed: [u8], roots: @Roots) -> String
+    match check_signed_binary(service, bytes.as_bytes(), signed, roots, NOW)
+        Ok(_) =>
+            assert false, "the binary is refused"
+            string_new()
+        Err(e) => e.describe()
+
+# Roots with the DEV fixture root where an image built for development
+# keeps it.
+[[test_helper]]
+fn dev_image() -> Roots
+    var roots: Roots = roots_new()
+    trust(@&roots.dev, "root.pub")
+    roots
+
+[[test]]
+fn test_a_dev_signed_binary_runs_on_a_development_image() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let roots: Roots = dev_image()
+    match check_signed_binary("netd", BINARY.as_bytes(), span_from_vec<u8>(@signed), @roots, NOW)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the dev-signed binary is trusted"
+    0
+
+[[test]]
+fn test_a_dev_root_among_the_release_roots_is_no_licence() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    var roots: Roots = roots_new()
+    trust(@&roots.release, "root.pub")
+    let why: String = refusal("netd", BINARY, span_from_vec<u8>(@signed), @roots)
+    assert why.as_view().eq("signature refused: dev-chain: signed by the insecure development root")
+    0
+
+[[test]]
+fn test_a_chain_to_no_root_on_the_image_is_refused() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let roots: Roots = roots_new()
+    let why: String = refusal("netd", BINARY, span_from_vec<u8>(@signed), @roots)
+    let want: StrView = "signature refused: untrusted-root: the cert's root is not trusted here"
+    assert why.as_view().eq(want)
+    0
+
+[[test]]
+fn test_a_release_chain_passes_the_release_roots() -> i32
+    let signed: String = fixture("prod_index.signed")
+    var roots: Roots = roots_new()
+    trust(@&roots.release, "prod_root.pub")
+    # The fixture index vouches for other bytes: the chain held, the hash did not.
+    let why: String = refusal("netd", BINARY, signed.as_view().as_bytes(), @roots)
+    assert why.as_view().eq("signature refused: the binary is not the one signed")
+    0
+
+[[test]]
+fn test_the_index_binds_the_service_and_the_bytes() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let roots: Roots = dev_image()
+    let other: String = refusal("resolvd", BINARY, span_from_vec<u8>(@signed), @roots)
+    assert other.as_view().eq("signature refused: signed for service `netd`")
+    let elsewhere: StrView = "ELF: a netd built elsewhere"
+    let changed: String = refusal("netd", elsewhere, span_from_vec<u8>(@signed), @roots)
+    assert changed.as_view().eq("signature refused: the binary is not the one signed")
+    0
+
+# verify_binary's answer for BINARY written to a scratch path, with `signed`
+# beside it when given; the files go before the answer is returned.
+fn verify_written(
+    service: StrView, signed: Option<[u8]>, roots: @Roots,
+) -> Result<String, String>
+    let path: String = sandbox_path("svc_trust", ".bin")
+    let sig: String = sig_path(path.as_view())
+    let _ = write_file_bytes(path.as_view(), BINARY.as_bytes())
+    match signed
+        Some(bytes) =>
+            let _ = write_file_bytes(sig.as_view(), bytes)
+        None => pass
+    let got: Result<String, TrustError> = verify_binary(service, path.as_view(), roots)
+    let _ = unlink(path.as_view())
+    let _ = unlink(sig.as_view())
+    match got
+        Ok(bytes) => Ok(bytes)
+        Err(e) => Err(e.describe())
+
+[[test]]
+fn test_verify_binary_reads_the_binary_and_its_signature_beside_it() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let roots: Roots = roots_from("test/fixtures/none", KEYS)
+    match verify_written("netd", Some(span_from_vec<u8>(@signed)), @roots)
+        Ok(bytes) =>
+            assert bytes.as_view().eq(BINARY), "the bytes it checked"
+        Err(_) =>
+            assert false, "the signed binary is trusted"
+    match verify_written("netd", None, @roots)
+        Ok(_) =>
+            assert false, "an unsigned binary is refused"
+        Err(why) =>
+            assert why.as_view().eq("no signature beside it (ENOENT)")
+    0
+
+[[test]]
+fn test_roots_from_reads_each_directory_into_its_own_set() -> i32
+    let signed: Vec<u8> = dev_signed("netd")
+    let release_only: Roots = roots_from(KEYS, "test/fixtures/none")
+    match verify_written("netd", Some(span_from_vec<u8>(@signed)), @release_only)
+        Ok(_) =>
+            assert false, "a DEV chain through the release roots is refused"
+        Err(why) =>
+            assert why.as_view().starts_with("signature refused: dev-chain: ")
+    0

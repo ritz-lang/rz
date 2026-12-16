@@ -1,0 +1,143 @@
+# svc_trust: whether svcd may start a service from a binary it was handed.
+#
+# The binary at `<path>` must carry its signed index at `<path>.sig`
+# (src/binary_sig.ritz), whose chain (src/pkg_chain.ritz) ends at a
+# trusted root and whose index names the service and the binary's SHA-256.
+# The roots are the records in two directories of the system image:
+#
+#     ROOT_DIR       release roots; a DEV chain is refused through them
+#     DEV_ROOT_DIR   insecure development roots, present only on an image
+#                    built for development; through them a DEV chain is
+#                    trusted, which is how such an image is told to allow it
+#
+# open #6012: no installed cert sequence is kept yet, so every cert's
+# sequence passes; the ratchet arrives with the package index (S2).
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { file_size, list_dir, path_join, read_file }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now }
+import binary_sig { BinaryIndexError, check_binary, sig_path }
+import pkg_chain { ChainError, Policy, TrustedRoots, Verified, trusted_roots_new, verify }
+
+pub const ROOT_DIR: StrView = "/etc/keys/root"
+pub const DEV_ROOT_DIR: StrView = "/etc/keys/dev"
+const ROOT_SUFFIX: StrView = ".pub"
+# The largest binary svcd reads to check: far past any service's.
+pub const MAX_BINARY_BYTES: i64 = 67108864
+# More than any signed index verify accepts (pkg_chain's MAX_INDEX_LEN and
+# its envelope).
+const MAX_SIGNATURE_BYTES: i64 = 2097152
+
+# Why svcd will not start a binary.
+pub enum TrustError
+    Unreadable(Errno)                   # the binary could not be read
+    TooLarge(i64)                       # the binary's size, past MAX_BINARY_BYTES
+    NoSignature(Errno)                  # nothing could be read at `<path>.sig`
+    SignatureTooLarge(i64)              # its size, past any signed index's
+    Chain(ChainError)                   # the signature's chain does not hold
+    Binary(BinaryIndexError)            # the signed index does not vouch for it
+
+impl TrustError
+    pub fn describe(self: @TrustError) -> String
+        var out: String = string_new()
+        match *self
+            Unreadable(e) => format_into(@&out, "unreadable ({e.name()})")
+            TooLarge(n) => format_into(@&out, "{n} bytes, past {MAX_BINARY_BYTES}")
+            NoSignature(e) => format_into(@&out, "no signature beside it ({e.name()})")
+            SignatureTooLarge(n) => format_into(@&out, "a {n}-byte signature is not one")
+            Chain(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "signature refused: {why.as_view()}")
+            Binary(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "signature refused: {why.as_view()}")
+        out
+
+# The roots svcd trusts: the release ones, and the development ones an
+# image built for development carries.
+pub struct Roots
+    release: TrustedRoots
+    dev: TrustedRoots
+
+# No roots: every chain is refused.
+pub fn roots_new() -> Roots
+    Roots { release: trusted_roots_new(), dev: trusted_roots_new() }
+
+# The binary `bytes` may run as `service`: `signed` is its signed index,
+# its chain holds at unix second `now_s` through the release roots (no DEV
+# chain) or the development ones (DEV allowed), and the index names
+# `service` and the SHA-256 of `bytes`.
+pub fn check_signed_binary(
+    service: StrView, bytes: [u8], signed: [u8], roots: @Roots, now_s: u64,
+) -> Result<(), TrustError>
+    let release: Policy = Policy { allow_dev: false, now: now_s, min_sequence: 0 }
+    let verified: Verified = match verify(signed, @roots.release, release)
+        Ok(v) => v
+        Err(e) =>
+            match e
+                UntrustedRoot =>
+                    let dev: Policy = Policy { allow_dev: true, now: now_s, min_sequence: 0 }
+                    match verify(signed, @roots.dev, dev)
+                        Ok(v) => v
+                        Err(dev_e) => return Err(TrustError.Chain(dev_e))
+                _ => return Err(TrustError.Chain(e))
+    match check_binary(verified.index, service, bytes)
+        Ok(_) => Ok(())
+        Err(e) => Err(TrustError.Binary(e))
+
+# The bytes of the binary at `path`, read once and checked as `service`'s
+# against `roots` at the wall clock's now: the caller starts exactly these.
+pub fn verify_binary(service: StrView, path: StrView, roots: @Roots) -> Result<String, TrustError>
+    match file_size(path)
+        Ok(n) =>
+            if n > MAX_BINARY_BYTES
+                return Err(TrustError.TooLarge(n))
+        Err(e) => return Err(TrustError.Unreadable(e))
+    let binary: String = match read_file(path)
+        Ok(b) => b
+        Err(e) => return Err(TrustError.Unreadable(e))
+    let sig: String = sig_path(path)
+    match file_size(sig.as_view())
+        Ok(n) =>
+            if n > MAX_SIGNATURE_BYTES
+                return Err(TrustError.SignatureTooLarge(n))
+        Err(e) => return Err(TrustError.NoSignature(e))
+    let signed: String = match read_file(sig.as_view())
+        Ok(s) => s
+        Err(e) => return Err(TrustError.NoSignature(e))
+    let now_s: u64 = now().tv_sec as u64
+    let binary_bytes: [u8] = span_from_strview(binary.as_view())
+    check_signed_binary(service, binary_bytes, span_from_strview(signed.as_view()), roots, now_s)?
+    Ok(binary)
+
+# The image's roots: ROOT_DIR's and DEV_ROOT_DIR's.
+pub fn load_roots() -> Roots
+    roots_from(ROOT_DIR, DEV_ROOT_DIR)
+
+# The root records (`*.pub`) in `release_dir` and `dev_dir`. A record that
+# is unreadable or does not decode is left out: it can only make a chain
+# fail. A directory that is missing holds no roots.
+pub fn roots_from(release_dir: StrView, dev_dir: StrView) -> Roots
+    var roots: Roots = roots_new()
+    add_dir(@&roots.release, release_dir)
+    add_dir(@&roots.dev, dev_dir)
+    roots
+
+fn add_dir(into: @&TrustedRoots, dir: StrView)
+    let names: Vec<String> = match list_dir(dir)
+        Ok(n) => n
+        Err(_) => return
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if not name.ends_with(ROOT_SUFFIX)
+            continue
+        let path: String = path_join(dir, name)
+        match read_file(path.as_view())
+            Ok(data) =>
+                let _ = into.add(span_from_strview(data.as_view()))
+            Err(_) => pass
