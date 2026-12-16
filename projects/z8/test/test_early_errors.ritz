@@ -1,0 +1,242 @@
+# test_early_errors: JavaScript source that parses but must be refused
+# before it runs, and its look-alikes that must not be. Each source is parsed
+# and validated as a script is: strict when its prologue says so. The
+# expectations are Node 22's.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.parse { ParsedScript, parse_script }
+import lib.validate { EarlyError, EarlyErrorKind, Strictness, validate }
+
+# The first early error `source` has, or None when it may run. A source that
+# does not parse fails the calling test.
+[[test_helper]]
+fn early_error(source: StrView) -> Option<EarlyErrorKind>
+    let script: ParsedScript = match parse_script(source)
+        Ok(parsed) => parsed
+        Err(e) =>
+            print("source: {source}\n  does not parse: {e.message}\n")
+            assert false, "the source parses"
+            return None
+    var strictness: Strictness = Strictness.Sloppy
+    if script.ast.has_use_strict(script.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@script.ast, script.root, strictness)
+    if errors.len == 0
+        return None
+    Some(errors.get(0).kind())
+
+# The first early error `source` has as module code, or None.
+[[test_helper]]
+fn module_error(source: StrView) -> Option<EarlyErrorKind>
+    let script: ParsedScript = match parse_script(source)
+        Ok(parsed) => parsed
+        Err(e) =>
+            print("source: {source}\n  does not parse: {e.message}\n")
+            assert false, "the source parses"
+            return None
+    let errors: Vec<EarlyError> = validate(@script.ast, script.root, Strictness.Module)
+    if errors.len == 0
+        return None
+    Some(errors.get(0).kind())
+
+[[test_helper]]
+fn expect_module_error(source: StrView, want: EarlyErrorKind)
+    match module_error(source)
+        Some(got) =>
+            if got != want
+                print("source: {source}\n  got: {got.message()}\n want: {want.message()}\n")
+            assert got == want, "the early error"
+        None =>
+            print("source: {source}\n  has no early error as a module\n")
+            assert false, "an early error"
+
+[[test_helper]]
+fn expect_error(source: StrView, want: EarlyErrorKind)
+    match early_error(source)
+        Some(got) =>
+            if got != want
+                print("source: {source}\n  got: {got.message()}\n want: {want.message()}\n")
+            assert got == want, "the early error"
+        None =>
+            print("source: {source}\n  has no early error\n")
+            assert false, "an early error"
+
+[[test_helper]]
+fn expect_clean(source: StrView)
+    match early_error(source)
+        Some(got) =>
+            print("source: {source}\n  refused: {got.message()}\n")
+            assert false, "no early error"
+        None => pass
+
+[[test_helper]]
+fn expect_unparsable(source: StrView)
+    match parse_script(source)
+        Ok(_) =>
+            print("source: {source}\n  parses\n")
+            assert false, "a SyntaxError from the parser"
+        Err(_) => pass
+
+[[test]]
+fn test_a_reserved_word_written_with_escapes_is_no_name() -> i32
+    expect_error("var \\u0062reak = 1;", EarlyErrorKind.ReservedWord)
+    expect_error("f\\u0061lse = 0;", EarlyErrorKind.ReservedWord)
+    expect_error("nul\\u006c: ;", EarlyErrorKind.ReservedWord)
+    expect_error("n\\u0065w.target;", EarlyErrorKind.ReservedWord)
+    expect_clean("var o = {}; o.v\\u0061r = 1; o = { \\u0062reak: 1 };")
+    expect_clean("var \\u0061b = 1;")
+    0
+
+[[test]]
+fn test_strict_code_reserves_names_it_reads() -> i32
+    expect_error("'use strict'; public = 42;", EarlyErrorKind.StrictReservedBinding)
+    expect_error("var x = function() { 'use strict'; ({ implements }); };",
+                 EarlyErrorKind.StrictReservedBinding)
+    expect_error("'use strict'; yi\\u0065ld: 1;", EarlyErrorKind.StrictReservedBinding)
+    expect_clean("public = 42; var o = { public: 1 };")
+    expect_clean("'use strict'; var o = { public: 1, static() {} }; o.public = 2;")
+    0
+
+[[test]]
+fn test_a_strict_function_body_makes_its_name_and_parameters_strict() -> i32
+    expect_error("function eval() { 'use strict'; }", EarlyErrorKind.StrictEvalOrArgumentsBinding)
+    expect_error("(function arguments() { 'use strict'; });",
+                 EarlyErrorKind.StrictEvalOrArgumentsBinding)
+    expect_error("function f(a, a) { 'use strict'; }", EarlyErrorKind.DuplicateParameter)
+    expect_error("function f(eval) { 'use strict'; }", EarlyErrorKind.StrictEvalOrArgumentsBinding)
+    expect_error("function f() { 'use strict'; function g() { eval = 1; } }",
+                 EarlyErrorKind.StrictEvalOrArgumentsAssignment)
+    expect_error("function f() { 'use strict'; with ({}) {} }", EarlyErrorKind.StrictWith)
+    expect_clean("function f(a, a) {} function g() { 'use strict'; } eval = 1;")
+    0
+
+[[test]]
+fn test_strict_code_refuses_legacy_octal_literals_and_escapes() -> i32
+    expect_error("'use strict'; var y = 010;", EarlyErrorKind.StrictLegacyOctal)
+    expect_error("'use strict'; 08;", EarlyErrorKind.StrictLegacyOctal)
+    expect_error("'use strict'; '\\1';", EarlyErrorKind.StrictLegacyOctal)
+    expect_error("'use strict'; '\\08';", EarlyErrorKind.StrictLegacyOctal)
+    expect_error("function f() { '\\8'; 'use strict'; }", EarlyErrorKind.StrictLegacyOctal)
+    expect_clean("'use strict'; 0; 0.5; 0x10; '\\0'; '\\\\1';")
+    expect_clean("var y = 010; '\\1';")
+    0
+
+[[test]]
+fn test_a_regular_expression_literal_must_compile() -> i32
+    expect_error("/./G;", EarlyErrorKind.InvalidRegExp)
+    expect_error("/./gig;", EarlyErrorKind.InvalidRegExp)
+    expect_error("/?/;", EarlyErrorKind.InvalidRegExp)
+    expect_error("/\\u{110000}/u;", EarlyErrorKind.InvalidRegExp)
+    expect_clean("/a+(b)?/gi; /\\u{10FFFF}/u;")
+    0
+
+[[test]]
+fn test_a_var_meets_the_lexical_names_of_every_enclosing_block() -> i32
+    expect_error("{ function f() {} var f; }", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_error("{ { var f; } let f; }", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_error("{ let f; { var f; } }", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_error("for (let x in {}) { var x; }", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_error("switch (0) { case 1: var f; default: function f() {} }",
+                 EarlyErrorKind.DuplicateLexicalBinding)
+    expect_error("try {} catch (e) { let e; }", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_clean("var f; function f() {} { function g() {} function g() {} }")
+    expect_clean("'use strict'; function f() {} var f; function f() {}")
+    expect_clean("try {} catch (e) { var e; } function h(a) { var a; }")
+    expect_clean("{ let f; } { var f; } var f;")
+    0
+
+[[test]]
+fn test_a_lexical_binding_is_never_named_let() -> i32
+    expect_error("let let = 1;", EarlyErrorKind.LexicalLet)
+    expect_error("for (const let in {}) {}", EarlyErrorKind.LexicalLet)
+    expect_clean("var let = 1;")
+    0
+
+[[test]]
+fn test_a_statement_position_holds_no_declaration() -> i32
+    expect_error("while (false) l1: l2: function f() {}", EarlyErrorKind.MisplacedDeclaration)
+    expect_error("if (false) l: function f() {}", EarlyErrorKind.MisplacedDeclaration)
+    expect_error("'use strict'; l: function f() {}", EarlyErrorKind.MisplacedDeclaration)
+    expect_clean("l: function f() {} l2: { function g() {} }")
+    expect_unparsable("if (true) class C {}")
+    expect_unparsable("while (false) let [a] = 0;")
+    expect_unparsable("if (false) ; else let x;")
+    expect_unparsable("if (false) ; else const x = 1;")
+    expect_clean("if (false) ; else let = 1; var let; let\nx = 1;")
+    0
+
+[[test]]
+fn test_super_needs_a_method_and_a_call_a_derived_constructor() -> i32
+    expect_error("function f() { super.x; }", EarlyErrorKind.UnexpectedSuper)
+    expect_error("var o = { f: function() { super.x; } };", EarlyErrorKind.UnexpectedSuper)
+    expect_error("var o = { m() { super(); } };", EarlyErrorKind.UnexpectedSuper)
+    expect_error("class A { constructor() { super(); } }", EarlyErrorKind.UnexpectedSuper)
+    expect_clean("var o = { m() { return () => super.x; }, get g() { return super.y; } };")
+    expect_clean("class A extends Object { constructor() { super(); super.x; } m() { super.m(); } }")
+    0
+
+[[test]]
+fn test_a_method_may_not_repeat_a_parameter() -> i32
+    expect_error("({ m(a, a) {} });", EarlyErrorKind.DuplicateParameter)
+    expect_error("class C { m(a, a) {} }", EarlyErrorKind.DuplicateParameter)
+    expect_clean("({ m: function(a, a) {} });")
+    0
+
+[[test]]
+fn test_a_class_is_strict_code() -> i32
+    expect_error("class static {}", EarlyErrorKind.StrictReservedBinding)
+    expect_error("var C = class yield {};", EarlyErrorKind.StrictReservedBinding)
+    expect_error("class C extends (function B() { with ({}); return B; }()) {}",
+                 EarlyErrorKind.StrictWith)
+    0
+
+[[test]]
+fn test_a_switch_has_one_default() -> i32
+    expect_error("switch (0) { default: break; default: break; }", EarlyErrorKind.DuplicateDefault)
+    expect_clean("switch (0) { case 0: default: }")
+    0
+
+[[test]]
+fn test_a_module_reserves_await_and_binds_top_level_functions_lexically() -> i32
+    expect_module_error("var await;", EarlyErrorKind.ReservedWord)
+    expect_module_error("class aw\\u0061it {}", EarlyErrorKind.ReservedWord)
+    expect_module_error("function x() {} function x() {}", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_module_error("var f; function f() {}", EarlyErrorKind.DuplicateLexicalBinding)
+    expect_module_error("var public;", EarlyErrorKind.StrictReservedBinding)
+    match module_error("function f() { var g; function g() {} } var x = { await: 1 };")
+        Some(got) =>
+            print("refused: {got.message()}\n")
+            assert false, "a function body binds its functions as vars"
+        None => pass
+    0
+
+[[test]]
+fn test_a_parameter_list_with_defaults_or_rest_is_not_simple() -> i32
+    expect_error("function f(a = 1) { 'use strict'; }", EarlyErrorKind.StrictNonSimpleParameters)
+    expect_error("function f(a, ...a) {}", EarlyErrorKind.DuplicateParameter)
+    expect_error("async function f(a = await 1) {}", EarlyErrorKind.AwaitInParameters)
+    expect_error("async function f() { function await() {} }", EarlyErrorKind.ReservedWord)
+    expect_clean("function f(a, a) {} function g(a = 1, ...b) {} var await = 1;")
+    expect_unparsable("function f(...a,) {}")
+    expect_unparsable("function f(...a, b) {}")
+    expect_unparsable("(a, b,);")
+    expect_unparsable("(...a, b) => a;")
+    0
+
+[[test]]
+fn test_a_generator_reserves_yield_as_a_name_and_in_its_parameters() -> i32
+    expect_error("({ *method(yield) {} });", EarlyErrorKind.ReservedWord)
+    expect_error("function* g() { var yield; }", EarlyErrorKind.ReservedWord)
+    expect_error("function* g(a = yield) {}", EarlyErrorKind.YieldInParameters)
+    expect_clean("function f(yield) { var yield; } function* g() { yield 1; }")
+    0
+
+[[test]]
+fn test_an_escaped_use_strict_is_no_directive() -> i32
+    expect_clean("function f() { 'use str\\x69ct'; var public = 1; }")
+    expect_error("function f() { 'use strict'; var public = 1; }",
+                 EarlyErrorKind.StrictReservedBinding)
+    0

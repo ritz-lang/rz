@@ -30,6 +30,90 @@ directory:
     projects/z8/build/debug/z8 --test262 --engine projects/z8/build/debug/z8 \
         --dir built-ins/Boolean --jobs 32 --quiet --json boolean.json
 
+## ZM2: z8 at ritz-task-6502 (#6502), run 2026-12-16
+
+Run from the branch `ritz-task-6502` on base `804af2192`, test262 pin
+`0b1abd5e`, `--jobs 40`, the default 10 s timeout and 1 GiB cap, the debug
+build.
+
+**14063 of the 14826 tests that need no later feature pass (94.9%): ZM2's
+bar (90%) is met.** Of all 33857 tests run, 18035 pass (53.3%). No test
+crashes. Two time out: `decodeURI/S15.1.3.1_A2.5_T1.js` and
+`decodeURIComponent/S15.1.3.2_A2.5_T1.js` each loop about a million times
+building strings, which the debug build does not finish in 10 s. Against the
+2026-12-08 baseline no feature-free test that passed fails; 17 tests with
+`features:` that passed only by accident (a missing method threw the
+TypeError the test expected) now reach the feature they test (`Symbol`,
+class fields, destructuring) and fail.
+
+What changed: array elements and an array's `length` carry attributes;
+wrapper objects; strict mode reaches every function; scripts declare their
+`var`s on the global object and keep a completion value; direct `eval`;
+`with` objects reach closures; `Function.prototype.bind` and the `Function`
+constructor; the ES5 Array, String, Number, Date, RegExp, JSON and Object
+methods and the global functions, each running user code through the
+machine; the early errors and syntax test262 checks most; property-name
+interning by hash rather than a scan.
+
+The largest remaining causes among the feature-free tests, by count: ES2015
+syntax inside feature-free directories (tagged templates, `super[x]`,
+destructuring parameters: about 65 "unexpected token"); async tests that need
+a job queue (46); mapped `arguments` objects that do not track their
+parameters (about 25); assignment-order and reference subtleties in
+`language/expressions` (`scope.x` after a `with`-scope delete, 30 "expected a
+TypeError but got a Test262Error"); defining an array `length` from an object
+value (24 RangeError).
+
+| Directory | Tests | No `features:` | of them pass | Skip | Pass | Fail | Crash | Timeout | Rate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `built-ins/Object` | 3402 | 3076 | 2949 | 1 | 2985 | 416 | 0 | 0 | 87.8% |
+| `built-ins/Array` | 3003 | 2470 | 2401 | 0 | 2455 | 548 | 0 | 0 | 81.8% |
+| `built-ins/String` | 1182 | 896 | 883 | 0 | 1021 | 161 | 0 | 0 | 86.4% |
+| `built-ins/Number` | 335 | 277 | 268 | 0 | 314 | 21 | 0 | 0 | 93.7% |
+| `built-ins/Boolean` | 51 | 46 | 46 | 0 | 48 | 3 | 0 | 0 | 94.1% |
+| `built-ins/Function` | 507 | 412 | 379 | 0 | 408 | 99 | 0 | 0 | 80.5% |
+| `built-ins/Error` | 41 | 34 | 33 | 0 | 34 | 7 | 0 | 0 | 82.9% |
+| `built-ins/NativeErrors` | 117 | 79 | 79 | 0 | 79 | 38 | 0 | 0 | 67.5% |
+| `built-ins/JSON` | 144 | 107 | 107 | 0 | 118 | 26 | 0 | 0 | 81.9% |
+| `built-ins/Math` | 311 | 275 | 272 | 0 | 307 | 4 | 0 | 0 | 98.7% |
+| `built-ins/Date` | 770 | 660 | 660 | 0 | 707 | 63 | 0 | 0 | 91.8% |
+| `built-ins/RegExp` | 1833 | 580 | 574 | 138 | 811 | 884 | 0 | 0 | 47.8% |
+| `built-ins/global` | 29 | 27 | 27 | 0 | 29 | 0 | 0 | 0 | 100.0% |
+| `built-ins/eval` | 10 | 8 | 8 | 0 | 10 | 0 | 0 | 0 | 100.0% |
+| `built-ins/parseInt` | 60 | 58 | 58 | 0 | 60 | 0 | 0 | 0 | 100.0% |
+| `built-ins/parseFloat` | 59 | 42 | 42 | 0 | 59 | 0 | 0 | 0 | 100.0% |
+| `built-ins/isNaN` | 17 | 9 | 9 | 0 | 10 | 7 | 0 | 0 | 58.8% |
+| `built-ins/isFinite` | 17 | 9 | 9 | 0 | 10 | 7 | 0 | 0 | 58.8% |
+| `built-ins/decodeURI` | 55 | 54 | 53 | 0 | 54 | 0 | 0 | 1 | 98.2% |
+| `built-ins/decodeURIComponent` | 55 | 54 | 53 | 0 | 54 | 0 | 0 | 1 | 98.2% |
+| `built-ins/encodeURI` | 31 | 30 | 30 | 0 | 31 | 0 | 0 | 0 | 100.0% |
+| `built-ins/encodeURIComponent` | 31 | 30 | 30 | 0 | 31 | 0 | 0 | 0 | 100.0% |
+| `built-ins/undefined` | 8 | 8 | 8 | 0 | 8 | 0 | 0 | 0 | 100.0% |
+| `built-ins/NaN` | 6 | 6 | 6 | 0 | 6 | 0 | 0 | 0 | 100.0% |
+| `built-ins/Infinity` | 6 | 6 | 6 | 0 | 6 | 0 | 0 | 0 | 100.0% |
+| `language/expressions` | 10705 | 2573 | 2318 | 27 | 4085 | 6593 | 0 | 0 | 38.3% |
+| `language/statements` | 9132 | 1430 | 1245 | 33 | 2522 | 6577 | 0 | 0 | 27.7% |
+| `language/types` | 113 | 109 | 109 | 0 | 109 | 4 | 0 | 0 | 96.5% |
+| `language/function-code` | 217 | 217 | 209 | 0 | 209 | 8 | 0 | 0 | 96.3% |
+| `language/global-code` | 43 | 32 | 16 | 0 | 26 | 17 | 0 | 0 | 60.5% |
+| `language/eval-code` | 347 | 208 | 206 | 0 | 244 | 103 | 0 | 0 | 70.3% |
+| `language/arguments-object` | 263 | 124 | 96 | 0 | 131 | 132 | 0 | 0 | 49.8% |
+| `language/asi` | 102 | 102 | 102 | 0 | 102 | 0 | 0 | 0 | 100.0% |
+| `language/comments` | 52 | 20 | 20 | 0 | 42 | 10 | 0 | 0 | 80.8% |
+| `language/directive-prologue` | 62 | 62 | 62 | 0 | 62 | 0 | 0 | 0 | 100.0% |
+| `language/identifiers` | 248 | 197 | 197 | 0 | 198 | 50 | 0 | 0 | 79.8% |
+| `language/identifier-resolution` | 14 | 12 | 11 | 0 | 12 | 2 | 0 | 0 | 85.7% |
+| `language/keywords` | 25 | 25 | 25 | 0 | 25 | 0 | 0 | 0 | 100.0% |
+| `language/future-reserved-words` | 55 | 55 | 55 | 0 | 55 | 0 | 0 | 0 | 100.0% |
+| `language/reserved-words` | 27 | 27 | 27 | 0 | 27 | 0 | 0 | 0 | 100.0% |
+| `language/line-terminators` | 41 | 41 | 41 | 0 | 41 | 0 | 0 | 0 | 100.0% |
+| `language/literals` | 534 | 262 | 257 | 83 | 411 | 40 | 0 | 0 | 91.1% |
+| `language/punctuators` | 11 | 11 | 11 | 0 | 11 | 0 | 0 | 0 | 100.0% |
+| `language/source-text` | 1 | 1 | 1 | 0 | 1 | 0 | 0 | 0 | 100.0% |
+| `language/white-space` | 67 | 65 | 65 | 0 | 67 | 0 | 0 | 0 | 100.0% |
+| **Total** | **34139** | **14826** | **14063** | **282** | **18035** | **15820** | **0** | **2** | **53.3%** |
+
+
 ## Baseline: z8 at the parser (#5973), run 2026-12-08
 
 Run from tree `55240d75c` (base `b2f3d837c`), test262 pin `0b1abd5e`,

@@ -13,7 +13,7 @@ import ritzlib.strview { StrView }
 
 import lib.builtin { BuiltinError, Intrinsics }
 import lib.property { PropertyContent, PropertyDescriptor, PropertySlot }
-import lib.shape { PropertyKey }
+import lib.shape { KeyKind, PropertyKey }
 import lib.value { HeapHandle, Value, ValueTag }
 
 # The Object constructor and its prototype object.
@@ -43,6 +43,8 @@ pub fn install_object(i: @&Intrinsics) -> Result<ObjectIntrinsics, BuiltinError>
         None => return Err(BuiltinError.MissingPrototype)
     let constructor: HeapHandle = i.define_constructor("Object", 1, prototype)?
     define_method(i, prototype, "hasOwnProperty", 1)?
+    define_method(i, prototype, "isPrototypeOf", 1)?
+    define_method(i, prototype, "propertyIsEnumerable", 1)?
     define_method(i, prototype, "toString", 0)?
     define_method(i, prototype, "valueOf", 0)?
     define_method(i, constructor, "keys", 1)?
@@ -58,6 +60,11 @@ pub fn install_object(i: @&Intrinsics) -> Result<ObjectIntrinsics, BuiltinError>
     define_method(i, constructor, "getOwnPropertyDescriptor", 2)?
     define_method(i, constructor, "getOwnPropertyDescriptors", 1)?
     define_method(i, constructor, "getPrototypeOf", 1)?
+    define_method(i, constructor, "getOwnPropertyNames", 1)?
+    define_method(i, constructor, "isExtensible", 1)?
+    define_method(i, constructor, "preventExtensions", 1)?
+    define_method(i, constructor, "seal", 1)?
+    define_method(i, constructor, "isSealed", 1)?
     Ok(ObjectIntrinsics { constructor: constructor, prototype: prototype })
 
 # The value `key` names in `source`: an element of a String primitive, or a
@@ -130,50 +137,147 @@ pub fn object_assign(i: @&Intrinsics, target: Value,
 pub fn object_is(i: @Intrinsics, a: Value, b: Value) -> bool
     i.same_value(a, b)
 
-# Object.freeze(value): make every named data property non-writable, every
-# named property non-configurable, and stop the object gaining properties.
-# An accessor keeps its functions. Element properties keep their attributes.
-pub fn object_freeze(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+# How far SetIntegrityLevel and TestIntegrityLevel go: sealed properties
+# are non-configurable; frozen ones are also non-writable when they hold data.
+pub enum IntegrityLevel
+    Sealed
+    Frozen
+
+# Object.seal(value) and Object.freeze(value) (SetIntegrityLevel): stop the
+# object gaining properties, then make every own property non-configurable
+# and, when frozen, every data property non-writable. An accessor keeps its
+# functions. A primitive is returned as it is.
+pub fn object_set_integrity(i: @&Intrinsics, value: Value,
+                            level: IntegrityLevel) -> Result<Value, BuiltinError>
     if value.tag != ValueTag.Object
-        return Err(BuiltinError.NotObject)
+        return Ok(value)
     let handle: HeapHandle = value.payload
+    i.object_set_extensible(handle, false)?
     let keys: Vec<PropertyKey> = i.object_own_keys(handle)?
-    var data: PropertyDescriptor = PropertyDescriptor.empty()
-    data.writable = Some(false)
-    data.configurable = Some(false)
-    var accessor: PropertyDescriptor = PropertyDescriptor.empty()
-    accessor.configurable = Some(false)
+    var sealed: PropertyDescriptor = PropertyDescriptor.empty()
+    sealed.configurable = Some(false)
+    var frozen: PropertyDescriptor = sealed
+    if level == IntegrityLevel.Frozen
+        frozen.writable = Some(false)
     for at in 0..keys.len
-        if keys[at].is_index()
-            continue
         match i.object_own_property(handle, keys[at])?
             Some(property) =>
                 match property.content
-                    PropertyContent.Data(_) => i.object_define_own(handle, keys[at], data)?
-                    PropertyContent.Accessor(_) => i.object_define_own(handle, keys[at], accessor)?
+                    PropertyContent.Data(_) => i.object_define_own(handle, keys[at], frozen)?
+                    PropertyContent.Accessor(_) => i.object_define_own(handle, keys[at], sealed)?
             None => pass
-    i.object_set_extensible(handle, false)?
     Ok(value)
 
-# Object.isFrozen(value): true when the object is non-extensible and every
-# named property is non-writable and non-configurable. An element stays
-# writable, so an array with an element is never frozen.
-pub fn object_is_frozen(i: @&Intrinsics, value: Value) -> Result<bool, BuiltinError>
+# Object.freeze(value): SetIntegrityLevel frozen.
+pub fn object_freeze(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    object_set_integrity(i, value, IntegrityLevel.Frozen)
+
+# Object.isSealed(value) and Object.isFrozen(value) (TestIntegrityLevel):
+# true when the object is non-extensible and every own property is
+# non-configurable and, for frozen, every data property non-writable. A
+# primitive is both.
+pub fn object_test_integrity(i: @&Intrinsics, value: Value,
+                             level: IntegrityLevel) -> Result<bool, BuiltinError>
     if value.tag != ValueTag.Object
-        return Err(BuiltinError.NotObject)
+        return Ok(true)
     let handle: HeapHandle = value.payload
     if i.object_is_extensible(handle)?
         return Ok(false)
     let keys: Vec<PropertyKey> = i.object_own_keys(handle)?
     for at in 0..keys.len
-        if keys[at].is_index()
-            return Ok(false)
-        match i.object_attributes(handle, keys[at])?
-            Some(attributes) =>
-                if attributes.writable or attributes.configurable
+        match i.object_own_property(handle, keys[at])?
+            Some(property) =>
+                if property.attributes.configurable
                     return Ok(false)
+                match property.content
+                    PropertyContent.Data(_) =>
+                        if level == IntegrityLevel.Frozen and property.attributes.writable
+                            return Ok(false)
+                    PropertyContent.Accessor(_) => pass
             None => pass
     Ok(true)
+
+# Object.isFrozen(value): TestIntegrityLevel frozen.
+pub fn object_is_frozen(i: @&Intrinsics, value: Value) -> Result<bool, BuiltinError>
+    object_test_integrity(i, value, IntegrityLevel.Frozen)
+
+# Object.isExtensible(value): false for a primitive.
+pub fn object_is_extensible(i: @&Intrinsics, value: Value) -> Result<bool, BuiltinError>
+    if value.tag != ValueTag.Object
+        return Ok(false)
+    i.object_is_extensible(value.payload)
+
+# Object.preventExtensions(value): the object stops gaining properties; a
+# primitive is returned as it is.
+pub fn object_prevent_extensions(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    if value.tag == ValueTag.Object
+        i.object_set_extensible(value.payload, false)?
+    Ok(value)
+
+# The own keys of ToObject(value): a String's code-unit indices and its
+# length, an object's own keys, nothing for another primitive. Undefined and
+# null have no object form.
+fn own_keys_of(i: @&Intrinsics, value: Value) -> Result<Vec<PropertyKey>, BuiltinError>
+    match value.tag
+        ValueTag.Undefined => Err(BuiltinError.NullishToObject)
+        ValueTag.Null => Err(BuiltinError.NullishToObject)
+        ValueTag.Object => i.object_own_keys(value.payload)
+        ValueTag.String =>
+            var keys: Vec<PropertyKey> = i.enumerable_keys(value)?
+            keys.push(PropertyKey.string(i.name_id("length")?))
+            Ok(keys)
+        _ => Ok(vec_new<PropertyKey>())
+
+# Object.getOwnPropertyNames(value): every own string key, as an array.
+pub fn object_get_own_property_names(i: @&Intrinsics,
+                                     value: Value) -> Result<HeapHandle, BuiltinError>
+    let keys: Vec<PropertyKey> = own_keys_of(i, value)?
+    let out: HeapHandle = i.new_array()?
+    var count: i64 = 0
+    for at in 0..keys.len
+        if keys[at].kind() == KeyKind.Symbol
+            continue
+        i.object_set_element(out, count, i.key_string(keys[at])?)?
+        count += 1
+    Ok(out)
+
+# Object.prototype.propertyIsEnumerable(key): true when ToObject(this) owns
+# an enumerable property `key`. The key is converted before the receiver.
+pub fn object_proto_property_is_enumerable(i: @&Intrinsics, receiver: Value,
+                                           key: Value) -> Result<bool, BuiltinError>
+    let property: PropertyKey = i.key_of(key)?
+    match receiver.tag
+        ValueTag.Undefined => Err(BuiltinError.NullishToObject)
+        ValueTag.Null => Err(BuiltinError.NullishToObject)
+        ValueTag.Object =>
+            match i.object_attributes(receiver.payload, property)?
+                Some(attributes) => Ok(attributes.enumerable)
+                None => Ok(false)
+        ValueTag.String =>
+            match i.strings().text(receiver.payload)
+                Some(stored) => Ok(property.is_index() and property.id() < stored.len())
+                None => Ok(false)
+        _ => Ok(false)
+
+# Object.prototype.isPrototypeOf(value): true when ToObject(this) is on
+# `value`'s prototype chain. A primitive `value` is false before the
+# receiver is looked at.
+pub fn object_proto_is_prototype_of(i: @&Intrinsics, receiver: Value,
+                                    value: Value) -> Result<bool, BuiltinError>
+    if value.tag != ValueTag.Object
+        return Ok(false)
+    if receiver.tag == ValueTag.Undefined or receiver.tag == ValueTag.Null
+        return Err(BuiltinError.NullishToObject)
+    if receiver.tag != ValueTag.Object
+        return Ok(false)
+    var current: Option<HeapHandle> = i.object_prototype_of(value.payload)?
+    loop
+        match current
+            Some(link) =>
+                if link.index() == receiver.payload.index()
+                    return Ok(true)
+                current = i.object_prototype_of(link)?
+            None => return Ok(false)
 
 # Object.create(prototype): a fresh object, or NotObject for a non-object
 # prototype (null means no prototype).
@@ -183,55 +287,6 @@ pub fn object_create(i: @&Intrinsics, prototype: Value) -> Result<HeapHandle, Bu
     if prototype.tag == ValueTag.Object
         return i.new_object_with(Some(prototype.payload))
     Err(BuiltinError.NotObject)
-
-# The `field` of the descriptor object, own or inherited (HasProperty), or
-# None when it is absent.
-fn descriptor_field(i: @&Intrinsics, descriptor: HeapHandle,
-                    field: StrView) -> Result<Option<Value>, BuiltinError>
-    let key: PropertyKey = PropertyKey.string(i.name_id(field)?)
-    if i.object_has(descriptor, key)?
-        return Ok(Some(i.object_get(descriptor, key)?))
-    Ok(None)
-
-# The boolean `field` of a descriptor (ToBoolean), or None when absent.
-fn descriptor_flag(i: @&Intrinsics, descriptor: HeapHandle,
-                   field: StrView) -> Result<Option<bool>, BuiltinError>
-    match descriptor_field(i, descriptor, field)?
-        Some(found) => Ok(Some(i.to_boolean(found)))
-        None => Ok(None)
-
-# The `get` or `set` field of a descriptor: None when absent, Some(None) for
-# undefined, Some(Some(f)) for a function, and NotCallable for anything else.
-fn descriptor_function(i: @&Intrinsics, descriptor: HeapHandle,
-                       field: StrView) -> Result<Option<Option<HeapHandle>>, BuiltinError>
-    match descriptor_field(i, descriptor, field)?
-        Some(found) =>
-            if found.tag == ValueTag.Undefined
-                return Ok(Some(None))
-            if not i.is_function_value(found)
-                return Err(BuiltinError.NotCallable)
-            Ok(Some(Some(found.payload)))
-        None => Ok(None)
-
-# ToPropertyDescriptor (§6.2.6.5): BadDescriptor for a non-object,
-# NotCallable for a get or set that is not a function or undefined, and
-# MixedDescriptor for one with both get/set and value/writable. Each is a
-# TypeError in JavaScript.
-pub fn to_property_descriptor(i: @&Intrinsics,
-                              descriptor: Value) -> Result<PropertyDescriptor, BuiltinError>
-    if descriptor.tag != ValueTag.Object
-        return Err(BuiltinError.BadDescriptor)
-    let from: HeapHandle = descriptor.payload
-    var desc: PropertyDescriptor = PropertyDescriptor.empty()
-    desc.enumerable = descriptor_flag(i, from, "enumerable")?
-    desc.configurable = descriptor_flag(i, from, "configurable")?
-    desc.value = descriptor_field(i, from, "value")?
-    desc.writable = descriptor_flag(i, from, "writable")?
-    desc.getter = descriptor_function(i, from, "get")?
-    desc.setter = descriptor_function(i, from, "set")?
-    if desc.is_accessor() and desc.is_data()
-        return Err(BuiltinError.MixedDescriptor)
-    Ok(desc)
 
 # A function field of a descriptor object: the function, or undefined.
 fn function_value(function: Option<HeapHandle>) -> Value
@@ -265,35 +320,6 @@ fn from_property_descriptor(i: @&Intrinsics,
 fn set_field(i: @&Intrinsics, target: HeapHandle, name: StrView,
              value: Value) -> Result<(), BuiltinError>
     i.object_set(target, PropertyKey.string(i.name_id(name)?), value)
-
-# Object.defineProperty(target, key, descriptor): [[DefineOwnProperty]] of
-# the descriptor on `target`; every refusal is a TypeError.
-pub fn object_define_property(i: @&Intrinsics, target: Value, key: Value,
-                              descriptor: Value) -> Result<Value, BuiltinError>
-    if target.tag != ValueTag.Object
-        return Err(BuiltinError.NotObject)
-    let property: PropertyKey = i.key_of(key)?
-    let desc: PropertyDescriptor = to_property_descriptor(i, descriptor)?
-    i.object_define_own(target.payload, property, desc)?
-    Ok(target)
-
-# Object.defineProperties(target, properties): every own enumerable property
-# of `properties` is a descriptor. All are read and checked before the first
-# is defined, as ObjectDefineProperties does.
-pub fn object_define_properties(i: @&Intrinsics, target: Value,
-                                properties: Value) -> Result<Value, BuiltinError>
-    if target.tag != ValueTag.Object
-        return Err(BuiltinError.NotObject)
-    if properties.tag != ValueTag.Object
-        return Err(BuiltinError.NotObject)
-    let keys: Vec<PropertyKey> = i.enumerable_keys(properties)?
-    var descriptors: Vec<PropertyDescriptor> = vec_new<PropertyDescriptor>()
-    for at in 0..keys.len
-        let field: Value = i.object_get(properties.payload, keys[at])?
-        descriptors.push(to_property_descriptor(i, field)?)
-    for at in 0..keys.len
-        i.object_define_own(target.payload, keys[at], descriptors[at])?
-    Ok(target)
 
 # Object.getOwnPropertyDescriptor(value, key): the descriptor object of the
 # own property, or undefined when there is none. A nullish value is
@@ -369,8 +395,18 @@ pub fn object_proto_to_string(i: @&Intrinsics,
         ValueTag.Object =>
             if i.object_is_array(receiver.payload)?
                 tag = "Array"
+            else if i.date_value(receiver).is_some()
+                tag = "Date"
+            else if i.is_error_value(receiver)
+                tag = "Error"
+            else if i.is_function_value(receiver)
+                tag = "Function"
             else
-                tag = "Object"
+                match i.primitive_of(receiver).tag
+                    ValueTag.Boolean => tag = "Boolean"
+                    ValueTag.Number => tag = "Number"
+                    ValueTag.String => tag = "String"
+                    _ => tag = "Object"
     var out: String = string_with_cap(16)
     format_into(@&out, "[object {tag}]")
     i.string_value(out.as_view())

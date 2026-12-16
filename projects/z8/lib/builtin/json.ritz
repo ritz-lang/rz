@@ -1,36 +1,28 @@
-# built-in JSON: parse and stringify (ECMA-262 25.5, DESIGN.md §7).
+# built-in JSON: the JSON text grammar (ECMA-262 25.5.1, DESIGN.md §7).
 #
-# JSON.parse is a strict RFC 8259 reader over UTF-16 code units, so a lone
-# surrogate survives exactly as it was written. It builds ordinary objects and
-# arrays from the realm's stores, keeps the last of duplicate keys, and makes
-# `__proto__` an own property because the object model has no prototype
-# setter. A reviver walks the result bottom-up with `this`/key/value and can
-# delete a property by returning undefined.
+# JSON.parse's reader is a strict RFC 8259 parser over UTF-16 code units, so
+# a lone surrogate survives exactly as it was written. It builds ordinary
+# objects and arrays from the realm's stores, keeps the last of duplicate
+# keys, and makes `__proto__` an own property, as CreateDataProperty does.
+# Reading the argument and walking a reviver run JavaScript, so they live in
+# lib/builtin/json_revive on a Machine; JSON.stringify is
+# lib/builtin/json_stringify.
 #
-# JSON.stringify honours toJSON and a replacer (function or property list),
-# omits undefined/function/symbol values in objects and writes null for them
-# in arrays, refuses BigInt and cycles with a TypeError, escapes lone
-# surrogates as \uXXXX, and formats numbers with the shortest round-trip
-# decimal the value layer uses. A callable toJSON or replacer needs the VM's
-# native call dispatch (ZM3); the caller supplies it through JsonCaller and
-# JsonReplacer, and the default has none, as String.prototype.replace does.
-#
-# Both directions cap the input and output they accept, because JSON text is
-# untrusted: depth, input length, token length and output length are named
+# JSON text is untrusted: depth, input length and token length are named
 # limits, and an error names the offset or the cap it hit.
 
-import ritzlib.float { float_bits, format_f64_into, parse_f64 }
-import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.float { parse_f64 }
+import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import lib.builtin { BuiltinError, Intrinsics }
 import lib.shape { PropertyKey }
 import lib.string { JSString }
-import lib.value { HeapHandle, Value, ValueTag }
+import lib.value { HeapHandle, Value }
 
 # How deeply an object or array may nest in either direction.
 pub const MAX_JSON_DEPTH: i64 = 256
@@ -38,15 +30,9 @@ pub const MAX_JSON_DEPTH: i64 = 256
 # The most UTF-16 code units of input a parse accepts.
 pub const MAX_JSON_INPUT_UNITS: i64 = 16 * 1024 * 1024
 
-# The most UTF-16 code units a stringify result may hold.
-pub const MAX_JSON_OUTPUT_UNITS: i64 = 16 * 1024 * 1024
-
 # The longest number token a parse accepts; past it the token is a cap error,
 # not a syntax error, so a caller can tell an absurd input from a malformed one.
 pub const MAX_JSON_NUMBER_UNITS: i64 = 4096
-
-# A `space` argument is read as at most ten code units, as the spec says.
-pub const MAX_JSON_GAP_UNITS: i64 = 10
 
 # JSON's insignificant whitespace, and the punctuation it scans.
 const JSON_UNIT_TAB: u16 = 0x09
@@ -75,23 +61,8 @@ const JSON_UNIT_LOWER_B: u16 = 0x62
 # An unescaped control character is below this, and invalid in JSON text.
 const JSON_UNIT_FIRST_PRINTABLE: u16 = 0x20
 
-const JSON_SURROGATE_HIGH_MIN: u16 = 0xD800
-const JSON_SURROGATE_HIGH_MAX: u16 = 0xDBFF
-const JSON_SURROGATE_LOW_MIN: u16 = 0xDC00
-const JSON_SURROGATE_LOW_MAX: u16 = 0xDFFF
-
 const JSON_HEX_PER_UNIT: i64 = 4
 const JSON_HEX_RADIX: i64 = 16
-
-const JSON_FLOAT_ABS_MASK: u64 = 0x7FFFFFFFFFFFFFFF
-const JSON_FLOAT_INFINITE_BITS: u64 = 0x7FF0000000000000
-
-# The shortest round-trip text of any f64 fits this; ritzlib requires at least
-# FLOAT_TEXT_MAX bytes and "--1.7976931348623157e+308" is 24.
-const JSON_NUMBER_TEXT_CAP: i64 = 32
-
-# Lowercase hexadecimal digits, as JSON.stringify spells an escape.
-const JSON_HEX_DIGITS: StrView = "0123456789abcdef"
 
 # --- The error type ---------------------------------------------------------
 
@@ -113,7 +84,6 @@ impl SyntaxFault
 # What kind of JavaScript error a JSON failure would raise.
 pub enum JsonFailureKind
     SyntaxError
-    TypeError
     RangeError
 
 # Why a JSON operation failed.
@@ -121,12 +91,7 @@ pub enum JsonFailure
     Syntax(SyntaxFault)         # malformed JSON text
     InputTooLong(i64)           # the input passed MAX_JSON_INPUT_UNITS
     DepthLimit(i64)             # nesting passed MAX_JSON_DEPTH
-    OutputTooLong(i64)          # the result passed MAX_JSON_OUTPUT_UNITS
     NumberTooLong(i64)          # a number token passed MAX_JSON_NUMBER_UNITS
-    Cycle(String)               # an object contains itself; the path names it
-    BigInt                      # a BigInt has no JSON form
-    UnsupportedCall             # a callable needs the VM's native dispatch
-    TypeError(StrView)          # a TypeError with the reason
     Engine(BuiltinError)        # an object or heap operation failed
 
 impl JsonFailure
@@ -136,12 +101,7 @@ impl JsonFailure
             Syntax(_) => JsonFailureKind.SyntaxError
             InputTooLong(_) => JsonFailureKind.RangeError
             DepthLimit(_) => JsonFailureKind.RangeError
-            OutputTooLong(_) => JsonFailureKind.RangeError
             NumberTooLong(_) => JsonFailureKind.RangeError
-            Cycle(_) => JsonFailureKind.TypeError
-            BigInt => JsonFailureKind.TypeError
-            UnsupportedCall => JsonFailureKind.TypeError
-            TypeError(_) => JsonFailureKind.TypeError
             Engine(_) => JsonFailureKind.RangeError
 
     # The offset a syntax failure names, or None for every other failure.
@@ -150,62 +110,32 @@ impl JsonFailure
             Syntax(fault) => Some(fault.offset())
             _ => None
 
-    # The path a cycle failure names, or None for every other failure. The
-    # view is into this error's text.
-    pub fn cycle_path(self: @JsonFailure) -> Option<StrView>
-        match self
-            Cycle(path) => Some(path.as_view())
-            _ => None
-
-    # The error's JavaScript name: "SyntaxError", "TypeError" or "RangeError".
+    # The error's JavaScript name: "SyntaxError" or "RangeError".
     pub fn name(self: @JsonFailure) -> StrView
         match self.kind()
             JsonFailureKind.SyntaxError => "SyntaxError"
-            JsonFailureKind.TypeError => "TypeError"
             JsonFailureKind.RangeError => "RangeError"
 
-    # A sentence naming the failure and, for a syntax error, the offset. The
-    # caller owns the returned text.
+    # The error's message: what failed and, for a syntax error, the offset.
+    # The caller owns the returned text.
     pub fn describe(self: JsonFailure) -> String
         var out: String = string_new()
         match self
             Syntax(fault) =>
-                format_into(@&out, "{self_name(fault.expected).as_view()}\n")
+                format_into(@&out, "expected {fault.expected} at position {fault.offset}")
             InputTooLong(limit) =>
-                format_into(@&out, "RangeError: the input passes {limit} code units")
+                format_into(@&out, "the input passes {limit} code units")
             DepthLimit(limit) =>
-                format_into(@&out, "RangeError: the structure nests past {limit} levels")
-            OutputTooLong(limit) =>
-                format_into(@&out, "RangeError: the result passes {limit} code units")
+                format_into(@&out, "the structure nests past {limit} levels")
             NumberTooLong(limit) =>
-                format_into(@&out, "RangeError: a number token passes {limit} code units")
-            Cycle(path) =>
-                format_into(@&out, "TypeError: converting a cycle at {path.as_view()}")
-            BigInt =>
-                format_into(@&out, "TypeError: a BigInt cannot become JSON")
-            UnsupportedCall =>
-                format_into(@&out, "TypeError: a callable needs the VM's native dispatch")
-            TypeError(reason) =>
-                format_into(@&out, "TypeError: {reason}")
+                format_into(@&out, "a number token passes {limit} code units")
             Engine(cause) =>
-                format_into(@&out, "RangeError: {cause.describe().as_view()}")
+                format_into(@&out, "{cause.describe().as_view()}")
         out
-
-# The sentence a syntax fault renders, keeping the offset visible.
-fn self_name(expected: StrView) -> String
-    var out: String = string_new()
-    format_into(@&out, "SyntaxError: expected {expected}")
-    out
 
 # A syntax fault at `offset`.
 fn syntax_at(offset: i64, expected: StrView) -> JsonFailure
     JsonFailure.Syntax(SyntaxFault { offset: offset, expected: expected })
-
-# Why a parse failed at `offset`, with the offset folded into the sentence.
-fn syntax_error(offset: i64, expected: StrView) -> String
-    var out: String = string_new()
-    format_into(@&out, "SyntaxError: expected {expected} at offset {offset}")
-    out
 
 # The JSON error wrapping a store failure.
 fn lift<T>(result: Result<T, BuiltinError>) -> Result<T, JsonFailure>
@@ -224,20 +154,6 @@ fn units_of(text: @JSString) -> Vec<u16>
             None => pass
     units
 
-# The String value at `handle`, as a JSString copy.
-fn string_of(i: @&Intrinsics, handle: HeapHandle) -> Result<JSString, JsonFailure>
-    match i.strings().text(handle)
-        Some(stored) => Ok(stored.clone())
-        None => Err(JsonFailure.TypeError("the string handle is not live"))
-
-# The text a property key spells, as a JSString: the interned name for a named
-# key, the decimal text for an index.
-pub fn json_key_text(i: @&Intrinsics, key: PropertyKey) -> Result<JSString, JsonFailure>
-    let value: Value = lift(i.key_string(key))?
-    match value.tag
-        ValueTag.String => string_of(i, value.payload)
-        _ => Err(JsonFailure.TypeError("a property key is not a string"))
-
 # True when `unit` is a JSON whitespace code unit.
 fn json_is_json_space(unit: u16) -> bool
     unit == JSON_UNIT_SPACE or unit == JSON_UNIT_TAB or unit == JSON_UNIT_LF or unit == JSON_UNIT_CR
@@ -254,15 +170,6 @@ fn json_hex_value(unit: u16) -> Option<u16>
 
 fn json_is_digit(unit: u16) -> bool
     unit >= JSON_UNIT_ZERO and unit <= JSON_UNIT_NINE
-
-fn json_is_high_surrogate(unit: u16) -> bool
-    unit >= JSON_SURROGATE_HIGH_MIN and unit <= JSON_SURROGATE_HIGH_MAX
-
-fn json_is_low_surrogate(unit: u16) -> bool
-    unit >= JSON_SURROGATE_LOW_MIN and unit <= JSON_SURROGATE_LOW_MAX
-
-fn json_is_surrogate(unit: u16) -> bool
-    unit >= JSON_SURROGATE_HIGH_MIN and unit <= JSON_SURROGATE_LOW_MAX
 
 # --- The parser -------------------------------------------------------------
 
@@ -564,436 +471,6 @@ pub fn json_parse_view(i: @&Intrinsics, text: StrView) -> Result<Value, JsonFail
 pub fn json_parse_js(i: @&Intrinsics, text: @JSString) -> Result<Value, JsonFailure>
     parse_document(i, units_of(text))
 
-# --- The reviver ------------------------------------------------------------
-
-# What a reviver does to one property: keep the value it returns, or delete
-# the property when it returns undefined.
-pub enum ReviverAction
-    Keep(Value)
-    Delete
-
-# The caller-supplied walk a parse performs bottom-up. A test or the VM (once
-# native dispatch exists) implements it; the engine's default keeps every
-# value, as a missing reviver does.
-pub trait Reviver
-    fn revive(self: @Self, i: @&Intrinsics, holder: Value, key: PropertyKey,
-              value: Value) -> Result<ReviverAction, JsonFailure>
-
-struct NoReviver
-
-impl Reviver for NoReviver
-    fn revive(self: @NoReviver, i: @&Intrinsics, holder: Value,
-              key: PropertyKey, value: Value) -> Result<ReviverAction, JsonFailure>
-        Ok(ReviverAction.Keep(value))
-
-# Walk `holder`'s property `key` and everything under it, then hand the result
-# to `reviver`. A returned undefined deletes the property from its holder.
-fn internalize<R: Reviver>(i: @&Intrinsics, holder: Value, key: PropertyKey,
-                           reviver: @R, depth: i64) -> Result<Value, JsonFailure>
-    if depth > MAX_JSON_DEPTH
-        return Err(JsonFailure.DepthLimit(MAX_JSON_DEPTH))
-    var value: Value = read_property(i, holder, key)?
-    if value.tag == ValueTag.Object
-        let handle: HeapHandle = value.payload
-        if lift(i.object_is_array(handle))?
-            let length: i64 = lift(i.object_array_length(handle))?
-            for index in 0..length
-                let child: Value = internalize(i, value, PropertyKey.index(index),
-                                               reviver, depth + 1)?
-                if child.tag == ValueTag.Undefined
-                    lift(i.object_delete_element(handle, index))?
-                else
-                    lift(i.object_set_element(handle, index, child))?
-        else
-            let keys: Vec<PropertyKey> = lift(i.enumerable_keys(value))?
-            for at in 0..keys.len
-                let property: PropertyKey = keys[at]
-                let child: Value = internalize(i, value, property, reviver, depth + 1)?
-                if child.tag == ValueTag.Undefined
-                    lift(i.object_delete(handle, property))?
-                else
-                    lift(i.object_set(handle, property, child))?
-    let action: ReviverAction = reviver.revive(i, holder, key, value)?
-    match action
-        ReviverAction.Keep(kept) => Ok(kept)
-        ReviverAction.Delete => Ok(Value.from_undefined())
-
-# Parse `text`, then walk the result with `reviver`.
-pub fn json_parse_with<R: Reviver>(i: @&Intrinsics, text: StrView,
-                                   reviver: @R) -> Result<Value, JsonFailure>
-    let js: JSString = JSString.from_utf8(text)
-    json_parse_js_with(i, @js, reviver)
-
-# Parse UTF-16 JSON `text`, then walk the result with `reviver`.
-pub fn json_parse_js_with<R: Reviver>(i: @&Intrinsics, text: @JSString,
-                                      reviver: @R) -> Result<Value, JsonFailure>
-    let root: Value = parse_document(i, units_of(text))?
-    let holder: HeapHandle = lift(i.new_object())?
-    let empty_id: i64 = lift(i.name_id(""))?
-    let empty: PropertyKey = PropertyKey.string(empty_id)
-    lift(i.object_set(holder, empty, root))?
-    internalize(i, Value.from_object(holder), empty, reviver, 0)
-
-# --- The stringify options --------------------------------------------------
-
-# A stringify `space`: no gap, `count` spaces per level, or the given text.
-pub enum JsonSpace
-    Compact
-    Indent(i64)
-    Text(JSString)
-
-# What stringify returns: the JSON text, or undefined when the root value is
-# one the spec omits (undefined, a function or a symbol).
-pub enum JsonOutput
-    Text(String)
-    Undefined
-
-# What a replacer does to one property: keep the value, or omit it.
-pub enum ReplacerAction
-    Keep(Value)
-    Omit
-
-# The caller-supplied replacer. A function replacer transforms each value; an
-# array replacer keeps only the named properties of an object. The default
-# keeps every value.
-pub trait JsonReplacer
-    fn replace(self: @Self, i: @&Intrinsics, holder: Value, key: PropertyKey,
-               value: Value) -> Result<ReplacerAction, JsonFailure>
-
-# The caller-supplied call of a builtin function value, which the VM owns once
-# native dispatch exists. A test supplies a fake.
-pub trait JsonCaller
-    fn call(self: @Self, function: Value, this: Value,
-             args: [Value]) -> Result<Value, JsonFailure>
-
-struct NoReplacer
-
-impl JsonReplacer for NoReplacer
-    fn replace(self: @NoReplacer, i: @&Intrinsics, holder: Value,
-               key: PropertyKey, value: Value) -> Result<ReplacerAction, JsonFailure>
-        Ok(ReplacerAction.Keep(value))
-
-struct NoCaller
-
-impl JsonCaller for NoCaller
-    fn call(self: @NoCaller, function: Value, this: Value,
-             args: [Value]) -> Result<Value, JsonFailure>
-        Err(JsonFailure.UnsupportedCall)
-
-# How a stringify `space` argument is read (ECMA-262 25.5.2 step 4).
-pub fn json_space(i: @&Intrinsics, value: Value) -> Result<JsonSpace, JsonFailure>
-    match value.tag
-        ValueTag.Number =>
-            let n: f64 = value.number
-            if n != n or n < 1.0
-                return Ok(JsonSpace.Compact)
-            if n >= MAX_JSON_GAP_UNITS as f64
-                return Ok(JsonSpace.Indent(MAX_JSON_GAP_UNITS))
-            Ok(JsonSpace.Indent(n as i64))
-        ValueTag.String =>
-            let text: JSString = string_of(i, value.payload)?
-            Ok(JsonSpace.Text(text.slice(0, MAX_JSON_GAP_UNITS)))
-        _ => Ok(JsonSpace.Compact)
-
-# The gap text repeated after each newline.
-fn gap_units(space: @JsonSpace) -> Vec<u16>
-    match space
-        JsonSpace.Compact => vec_new<u16>()
-        JsonSpace.Indent(count) =>
-            var units: Vec<u16> = vec_with_cap<u16>(count)
-            for at in 0..count
-                units.push(JSON_UNIT_SPACE)
-            units
-        JsonSpace.Text(text) => units_of(@text)
-
-# --- The serializer ---------------------------------------------------------
-
-# One step of the current location, for the path a cycle error names.
-enum PathPart
-    Key(PropertyKey)
-    Index(i64)
-
-# One stringify run. `i`, `replacer` and `caller` are borrowed for the run and
-# outlive it; `out`, `gap`, `stack` and `path` are owned here.
-struct Ctx<A: JsonReplacer, C: JsonCaller>
-    i: @&Intrinsics
-    out: Vec<u16>
-    gap: Vec<u16>
-    replacer: @A
-    caller: @C
-    stack: Vec<HeapHandle>
-    path: Vec<PathPart>
-    to_json: PropertyKey
-
-# A value's property through its holder, following prototypes.
-fn read_property(i: @&Intrinsics, holder: Value,
-                 key: PropertyKey) -> Result<Value, JsonFailure>
-    if holder.tag != ValueTag.Object
-        return Err(JsonFailure.TypeError("the serialization holder is not an object"))
-    lift(i.object_get(holder.payload, key))
-
-impl<A: JsonReplacer, C: JsonCaller> Ctx<A, C>
-    # Append one code unit, refusing output past the cap.
-    fn put(self: @&Ctx<A, C>, unit: u16) -> Result<(), JsonFailure>
-        if self.out.len >= MAX_JSON_OUTPUT_UNITS
-            return Err(JsonFailure.OutputTooLong(MAX_JSON_OUTPUT_UNITS))
-        self.out.push(unit)
-        Ok(())
-
-    # Append the ASCII text `text`.
-    fn put_ascii(self: @&Ctx<A, C>, text: StrView) -> Result<(), JsonFailure>
-        for at in 0..text.len
-            self.put(text.get(at) as u16)?
-        Ok(())
-
-    # Append the UTF-8 bytes of `text` as code units. `text` is ASCII in every
-    # caller, so a byte is its code unit.
-    fn put_bytes(self: @&Ctx<A, C>, text: StrView) -> Result<(), JsonFailure>
-        self.put_ascii(text)
-
-    # The path from the root to here, for a cycle error.
-    fn path_text(self: @&Ctx<A, C>) -> String
-        var out: String = string_from("$")
-        for at in 0..self.path.len
-            match self.path[at]
-                PathPart.Key(key) =>
-                    out.push_str(".")
-                    match json_key_text(self.i, key)
-                        Ok(text) =>
-                            out.push_str(text.to_utf8().as_view())
-                            pass
-                        Err(_) =>
-                            out.push_str("?")
-                            pass
-                    pass
-                PathPart.Index(index) =>
-                    format_into(@&out, "[{index}]")
-                    pass
-        out
-
-    # Refuse a handle already being serialized, else record it as open.
-    fn enter(self: @&Ctx<A, C>, handle: HeapHandle) -> Result<(), JsonFailure>
-        for at in 0..self.stack.len
-            if self.stack[at].eq(handle)
-                return Err(JsonFailure.Cycle(self.path_text()))
-        self.stack.push(handle)
-        Ok(())
-
-    # Mark the most recently opened container closed.
-    fn leave(self: @&Ctx<A, C>)
-        if self.stack.len > 0
-            self.stack.pop()
-
-    # The newline and `depth` gaps that precede a member.
-    fn newline(self: @&Ctx<A, C>, depth: i64) -> Result<(), JsonFailure>
-        self.put(JSON_UNIT_LF)?
-        for level in 0..depth
-            for at in 0..self.gap.len
-                self.put(self.gap[at])?
-        Ok(())
-
-    # A quoted JSON string, escaping what the grammar requires and every lone
-    # surrogate.
-    fn put_quoted(self: @&Ctx<A, C>, text: @JSString) -> Result<(), JsonFailure>
-        self.put(JSON_UNIT_QUOTE)?
-        var at: i64 = 0
-        while at < text.len()
-            let unit: u16 = text.code_unit_at(at).unwrap_or(0)
-            if unit == JSON_UNIT_QUOTE
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(JSON_UNIT_QUOTE)?
-            else if unit == JSON_UNIT_BACKSLASH
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(JSON_UNIT_BACKSLASH)?
-            else if unit == 0x08
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(JSON_UNIT_LOWER_B)?
-            else if unit == 0x0C
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(0x66)?
-            else if unit == JSON_UNIT_LF
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(0x6E)?
-            else if unit == JSON_UNIT_CR
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(0x72)?
-            else if unit == JSON_UNIT_TAB
-                self.put(JSON_UNIT_BACKSLASH)?
-                self.put(0x74)?
-            else if unit < JSON_UNIT_FIRST_PRINTABLE
-                self.put_escape(unit)?
-            else if json_is_high_surrogate(unit) and at + 1 < text.len()
-                let next: u16 = text.code_unit_at(at + 1).unwrap_or(0)
-                if json_is_low_surrogate(next)
-                    self.put(unit)?
-                    self.put(next)?
-                    at += 1
-                else
-                    self.put_escape(unit)?
-            else if json_is_surrogate(unit)
-                self.put_escape(unit)?
-            else
-                self.put(unit)?
-            at += 1
-        self.put(JSON_UNIT_QUOTE)
-
-    # `\uXXXX` with lowercase hexadecimal digits.
-    fn put_escape(self: @&Ctx<A, C>, unit: u16) -> Result<(), JsonFailure>
-        self.put(JSON_UNIT_BACKSLASH)?
-        self.put(JSON_UNIT_LOWER_U)?
-        self.put(JSON_HEX_DIGITS.get(((unit >> 12) & 0xF) as i64) as u16)?
-        self.put(JSON_HEX_DIGITS.get(((unit >> 8) & 0xF) as i64) as u16)?
-        self.put(JSON_HEX_DIGITS.get(((unit >> 4) & 0xF) as i64) as u16)?
-        self.put(JSON_HEX_DIGITS.get((unit & 0xF) as i64) as u16)?
-        Ok(())
-
-    # A number in its shortest round-trip form, or null for a non-finite one.
-    fn put_number(self: @&Ctx<A, C>, n: f64) -> Result<(), JsonFailure>
-        let bits: u64 = float_bits(n)
-        if (bits & JSON_FLOAT_ABS_MASK) >= JSON_FLOAT_INFINITE_BITS
-            return self.put_ascii("null")
-        if n == 0.0
-            return self.put_ascii("0")
-        var buf: [JSON_NUMBER_TEXT_CAP]u8 = [0; JSON_NUMBER_TEXT_CAP]
-        let text: StrView = format_f64_into(@buf, n)
-        self.put_bytes(text)
-
-    # Serialize the property `key` of `holder` at `depth`, appending it and
-    # returning false when the spec omits it.
-    fn serialize_property(self: @&Ctx<A, C>, holder: Value, key: PropertyKey,
-                          depth: i64) -> Result<bool, JsonFailure>
-        if depth > MAX_JSON_DEPTH
-            return Err(JsonFailure.DepthLimit(MAX_JSON_DEPTH))
-        var value: Value = read_property(self.i, holder, key)?
-        if value.tag == ValueTag.Object
-            let to_json: Value = lift<Value>(self.i.object_get(value.payload, self.to_json))?
-            if self.i.is_function_value(to_json)
-                let key_value: Value = lift<Value>(self.i.key_string(key))?
-                let args: [1]Value = [key_value]
-                value = self.caller.call(to_json, value, @args)?
-        match self.replacer.replace(self.i, holder, key, value)?
-            ReplacerAction.Keep(kept) => value = kept
-            ReplacerAction.Omit => return Ok(false)
-        match value.tag
-            ValueTag.Undefined => Ok(false)
-            ValueTag.Null =>
-                self.put_ascii("null")?
-                Ok(true)
-            ValueTag.Boolean =>
-                if value.number != 0.0
-                    self.put_ascii("true")?
-                else
-                    self.put_ascii("false")?
-                Ok(true)
-            ValueTag.Number =>
-                self.put_number(value.number)?
-                Ok(true)
-            ValueTag.String =>
-                let text: JSString = string_of(self.i, value.payload)?
-                self.put_quoted(@text)?
-                Ok(true)
-            ValueTag.Symbol => Ok(false)
-            ValueTag.BigInt => Err(JsonFailure.BigInt)
-            ValueTag.Object =>
-                if self.i.is_function_value(value)
-                    return Ok(false)
-                if lift<bool>(self.i.object_is_array(value.payload))?
-                    self.serialize_array(value.payload, depth)?
-                else
-                    self.serialize_object(value.payload, depth)?
-                Ok(true)
-
-    # A JSON object for `handle`.
-    fn serialize_object(self: @&Ctx<A, C>, handle: HeapHandle,
-                        depth: i64) -> Result<(), JsonFailure>
-        self.enter(handle)?
-        let object: Value = Value.from_object(handle)
-        let keys: Vec<PropertyKey> = lift<Vec<PropertyKey>>(self.i.enumerable_keys(object))?
-        self.put(JSON_UNIT_LBRACE)?
-        var first: bool = true
-        for at in 0..keys.len
-            let key: PropertyKey = keys[at]
-            let before: i64 = self.out.len
-            if not first
-                self.put(JSON_UNIT_COMMA)?
-            if self.gap.len > 0
-                self.newline(depth + 1)?
-            let key_text: JSString = json_key_text(self.i, key)?
-            self.put_quoted(@key_text)?
-            self.put(JSON_UNIT_COLON)?
-            if self.gap.len > 0
-                self.put(JSON_UNIT_SPACE)?
-            self.path.push(PathPart.Key(key))
-            let emitted: bool = self.serialize_property(Value.from_object(handle), key, depth + 1)?
-            self.path.pop()
-            if emitted
-                first = false
-            else
-                self.out.truncate(before)
-        if self.gap.len > 0 and not first
-            self.newline(depth)?
-        self.put(JSON_UNIT_RBRACE)?
-        self.leave()
-        Ok(())
-
-    # A JSON array for `handle`; an omitted element becomes null.
-    fn serialize_array(self: @&Ctx<A, C>, handle: HeapHandle,
-                       depth: i64) -> Result<(), JsonFailure>
-        self.enter(handle)?
-        let length: i64 = lift<i64>(self.i.object_array_length(handle))?
-        self.put(JSON_UNIT_LBRACKET)?
-        for index in 0..length
-            if index > 0
-                self.put(JSON_UNIT_COMMA)?
-            if self.gap.len > 0
-                self.newline(depth + 1)?
-            self.path.push(PathPart.Index(index))
-            let emitted: bool = self.serialize_property(
-                Value.from_object(handle), PropertyKey.index(index), depth + 1)?
-            self.path.pop()
-            if not emitted
-                self.put_ascii("null")?
-        if self.gap.len > 0 and length > 0
-            self.newline(depth)?
-        self.put(JSON_UNIT_RBRACKET)?
-        self.leave()
-        Ok(())
-
-# `value` as JSON text, with compact spacing, no replacer and no toJSON call.
-pub fn json_stringify(i: @&Intrinsics, value: Value) -> Result<JsonOutput, JsonFailure>
-    json_stringify_in(i, value, JsonSpace.Compact)
-
-# `value` as JSON text with `space`.
-pub fn json_stringify_in(i: @&Intrinsics, value: Value,
-                         space: JsonSpace) -> Result<JsonOutput, JsonFailure>
-    let replacer: NoReplacer = NoReplacer {}
-    let caller: NoCaller = NoCaller {}
-    json_stringify_with(i, value, space, @replacer, @caller)
-
-# `value` as JSON text with a caller-supplied replacer and toJSON caller.
-pub fn json_stringify_with<R: JsonReplacer, C: JsonCaller>(
-        i: @&Intrinsics, value: Value, space: JsonSpace,
-        replacer: @R, caller: @C) -> Result<JsonOutput, JsonFailure>
-    let holder: HeapHandle = lift(i.new_object())?
-    let empty_id: i64 = lift(i.name_id(""))?
-    let empty: PropertyKey = PropertyKey.string(empty_id)
-    lift(i.object_set(holder, empty, value))?
-    let to_json_id: i64 = lift(i.name_id("toJSON"))?
-    var ctx: Ctx<R, C> = Ctx<R, C> {
-        i: i,
-        out: vec_new<u16>(),
-        gap: gap_units(@space),
-        replacer: replacer,
-        caller: caller,
-        stack: vec_new<HeapHandle>(),
-        path: vec_new<PathPart>(),
-        to_json: PropertyKey.string(to_json_id)
-    }
-    let emitted: bool = ctx.serialize_property(Value.from_object(holder), empty, 0)?
-    if not emitted
-        return Ok(JsonOutput.Undefined)
-    let text: String = JSString.from_units(ctx.out).to_utf8()
-    Ok(JsonOutput.Text(text))
 
 # --- Installation -----------------------------------------------------------
 

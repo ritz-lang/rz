@@ -10,7 +10,12 @@
 # Properties are fast until FAST_PROPERTY_MAX, then a dictionary that preserves
 # insertion order; a delete moves the affected object to the dictionary and
 # leaves every other object sharing its shape untouched. The indexed store
-# and its kind transitions live in lib/elements.
+# and its kind transitions live in lib/elements; an element whose attributes
+# or kind that store cannot hold (read-only, hidden, sealed or an accessor)
+# lives in the object's element slots instead, and an index is in one of the
+# two at most. An array's `length` is its own data property, held in the
+# array's internal slot: never enumerable or configurable, writable until
+# made read-only.
 #
 # A named property (lib/property) is a data slot (a value) or an accessor slot
 # (a getter and a setter); its shape node records which. The store cannot call a function,
@@ -30,11 +35,12 @@ import lib.shape {
     shape_table_new
 }
 import lib.heap { Heap, heap_new }
-import lib.value { HeapHandle, Value }
+import lib.value { HeapHandle, Value, ValueTag }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.indexmap { IndexMap, indexmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sort { sort }
 import ritzlib.strview { StrView }
 
 # A fast object holds at most this many properties; the next one goes to the
@@ -58,8 +64,8 @@ pub enum ObjectError
     NotAnArray          # the object has no length internal slot
     NoSetter            # an assignment reached an accessor without a setter
     NeedsCall           # the property is an accessor: the caller must call it
-    ElementAttributes   # an array element only holds a plain writable value
     OutOfMemory         # a table could not grow
+    NotADate            # the object has no [[DateValue]] internal slot
 
 impl ObjectError
     # A sentence naming the failure, for a diagnostic.
@@ -74,12 +80,20 @@ impl ObjectError
             NotAnArray => "the object has no array length"
             NoSetter => "the accessor property has no setter"
             NeedsCall => "the property is an accessor and must be called"
-            ElementAttributes => "an array element cannot take these attributes"
             OutOfMemory => "the object table is out of memory"
+            NotADate => "the object is not a Date"
 
 # An array's length internal slot, kept apart from ordinary properties.
 pub struct ArraySlots
     length: i64
+    length_writable: bool
+
+# What a bound function calls: its target, the `this` it supplies and an
+# array of the arguments it puts first.
+pub struct BoundSlots
+    target: Value
+    this: Value
+    arguments: Value
 
 # The kind-specific part of an object. A match over it is how a caller tells
 # an array's length from an ordinary property.
@@ -87,6 +101,10 @@ pub enum InternalSlots
     Ordinary
     Array(ArraySlots)
     Function
+    Primitive(Value)        # a Boolean, Number, String or BigInt object's wrapped value
+    Bound(BoundSlots)       # a function Function.prototype.bind made
+    Error                   # [[ErrorData]]: an object an error constructor made
+    Date(f64)               # [[DateValue]]: the time value, NaN for an invalid date
 
 # What [[Get]] found: the value, or the getter to call with the receiver.
 pub enum PropertyRead
@@ -104,6 +122,7 @@ struct Object
     shape: ShapeId
     slots: Vec<PropertyContent>                        # fast properties, by shape offset
     elements: Elements
+    element_slots: IndexMap<i64, PropertySlot>        # elements `elements` cannot hold
     dictionary: IndexMap<PropertyKey, PropertySlot>   # authoritative when dictionary_mode
     dictionary_mode: bool
     prototype: Option<HeapHandle>
@@ -117,6 +136,7 @@ pub struct ObjectStore
     objects: Vec<Object>
     shapes: ShapeTable
     backing: Heap
+    length_key: Option<PropertyKey>     # the name an array's length answers to
 
 # The cap of a store nobody has capped yet: no allocation reaches it.
 const UNCAPPED_BYTES: i64 = 9223372036854775807
@@ -127,7 +147,8 @@ pub fn object_store_new() -> ObjectStore
     ObjectStore {
         objects: vec_with_cap<Object>(16),
         shapes: shape_table_new(),
-        backing: heap_new(UNCAPPED_BYTES)
+        backing: heap_new(UNCAPPED_BYTES),
+        length_key: None
     }
 
 # The bytes an object is charged against the heap cap: its table entry. Its
@@ -141,6 +162,7 @@ fn empty_object(shape: ShapeId) -> Object
         shape: shape,
         slots: vec_new<PropertyContent>(),
         elements: elements_new(),
+        element_slots: indexmap_new<i64, PropertySlot>(),
         dictionary: indexmap_new<PropertyKey, PropertySlot>(),
         dictionary_mode: false,
         prototype: None,
@@ -171,21 +193,59 @@ fn array_length_slot(entry: @Object) -> Option<i64>
     match @entry.internal
         InternalSlots.Array(slots) => Some(slots.length)
         InternalSlots.Ordinary => None
+        InternalSlots.Error => None
         InternalSlots.Function => None
+        InternalSlots.Primitive(_) => None
+        InternalSlots.Bound(_) => None
+        InternalSlots.Date(_) => None
 
 # True for an array (it has a length internal slot).
 fn object_is_array(entry: @Object) -> bool
     match entry.internal
         InternalSlots.Array(_) => true
         InternalSlots.Ordinary => false
+        InternalSlots.Error => false
         InternalSlots.Function => false
+        InternalSlots.Primitive(_) => false
+        InternalSlots.Bound(_) => false
+        InternalSlots.Date(_) => false
 
 # True for a function object (it has a [[Call]] internal slot).
 fn object_is_function(entry: @Object) -> bool
     match entry.internal
         InternalSlots.Function => true
+        InternalSlots.Bound(_) => true
         InternalSlots.Array(_) => false
         InternalSlots.Ordinary => false
+        InternalSlots.Error => false
+        InternalSlots.Primitive(_) => false
+        InternalSlots.Date(_) => false
+
+# The array slots of an array, or None for an object without them.
+fn array_slots(entry: @Object) -> Option<ArraySlots>
+    match @entry.internal
+        InternalSlots.Array(slots) => Some(slots)
+        InternalSlots.Ordinary => None
+        InternalSlots.Error => None
+        InternalSlots.Function => None
+        InternalSlots.Primitive(_) => None
+        InternalSlots.Bound(_) => None
+        InternalSlots.Date(_) => None
+
+# True when `key` is the name an array's length answers to.
+fn is_length_key(key: PropertyKey, length_key: Option<PropertyKey>) -> bool
+    match length_key
+        Some(length) => key.equals(@length)
+        None => false
+
+# An array's `length` as the data property it is.
+fn length_property(slots: ArraySlots) -> PropertySlot
+    let attributes: Attributes = Attributes {
+        enumerable: false,
+        writable: slots.length_writable,
+        configurable: false
+    }
+    PropertySlot.new(PropertyContent.Data(Value.from_number(slots.length as f64)), attributes)
 
 # The dictionary of an object in dictionary mode, lent, or None in fast mode.
 fn dictionary(entry: @Object) -> Option<@IndexMap<PropertyKey, PropertySlot>>
@@ -248,13 +308,21 @@ fn dictionary_store(entry: @&Object, key: PropertyKey,
 fn plain_data(value: Value) -> PropertySlot
     PropertySlot.new(PropertyContent.Data(value), attributes_data())
 
-# The own property `key` names, dispatching an index key to the elements,
-# whose properties are always plain writable data.
-fn own_property(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<PropertySlot>
+# The own property `key` names: an index key is an element slot or a plain
+# element, an array's length key is its length, and any other key is named.
+fn own_property(shapes: @ShapeTable, entry: @Object, key: PropertyKey,
+                length_key: Option<PropertyKey>) -> Option<PropertySlot>
     if key.is_index()
+        match entry.element_slots.get(key.id())
+            Some(slot) => return Some(*slot)
+            None => pass
         match entry.elements.get(key.id())
             Some(value) => return Some(plain_data(value))
             None => return None
+    if is_length_key(key, length_key)
+        match array_slots(entry)
+            Some(slots) => return Some(length_property(slots))
+            None => pass
     own_named(shapes, entry, key)
 
 # Move `entry` to dictionary mode: every fast key becomes an ordered entry and
@@ -291,39 +359,159 @@ fn add_named(shapes: @&ShapeTable, entry: @&Object, key: PropertyKey,
     entry.shape = next
     Ok(())
 
-# Store a defined element: only a plain writable, enumerable, configurable
-# value fits the indexed store.
+# Store a defined element: a plain writable, enumerable, configurable value
+# goes to the indexed store, anything else to the element slots.
 fn define_element(entry: @&Object, index: i64,
                   property: PropertySlot) -> Result<(), ObjectError>
-    let value: Value = match property.content
-        PropertyContent.Data(found) => found
-        PropertyContent.Accessor(_) => return Err(ObjectError.ElementAttributes)
-    if not attributes_equal(property.attributes, attributes_data())
-        return Err(ObjectError.ElementAttributes)
     if index < 0 or index >= MAX_ARRAY_LENGTH
         return Err(ObjectError.InvalidLength)
-    let is_array: bool = object_is_array(entry)
-    if not entry.elements.set(index, value)
-        return Err(ObjectError.OutOfMemory)
-    if is_array
-        grow_array_length(entry, index + 1)
+    match property.content
+        PropertyContent.Data(value) =>
+            if attributes_equal(property.attributes, attributes_data())
+                return store_plain_element(entry, index, value)
+        PropertyContent.Accessor(_) => pass
+    entry.elements.delete(index)
+    entry.element_slots.insert(index, property)
+    grow_array_length(entry, index + 1)
     Ok(())
 
-# Resize the indexed store when an array's length changes.
-fn resize_elements(entry: @&Object, old: i64, length: i64)
-    if length < old
-        entry.elements.truncate(length)
-    else if length > old and entry.elements.holes_needed_for(length)
+# Store `value` as the plain element `index`, out of the element slots.
+fn store_plain_element(entry: @&Object, index: i64, value: Value) -> Result<(), ObjectError>
+    if not entry.element_slots.is_empty()
+        entry.element_slots.shift_remove(index)
+    if not entry.elements.set(index, value)
+        return Err(ObjectError.OutOfMemory)
+    grow_array_length(entry, index + 1)
+    Ok(())
+
+# [[Set]] of the own element `index` once the prototype chain has allowed
+# it: a writable element slot keeps its attributes, a new element needs an
+# extensible object and, on an array, a length that may cover it.
+fn put_element(entry: @&Object, index: i64, value: Value) -> Result<(), ObjectError>
+    if index < 0 or index >= MAX_ARRAY_LENGTH
+        return Err(ObjectError.InvalidLength)
+    match entry.element_slots.get(index)
+        Some(slot) =>
+            let kept: PropertySlot = PropertySlot.new(PropertyContent.Data(value), slot.attributes)
+            entry.element_slots.insert(index, kept)
+            return Ok(())
+        None => pass
+    match entry.elements.get(index)
+        Some(_) => return store_plain_element(entry, index, value)
+        None => pass
+    if not entry.extensible
+        return Err(ObjectError.NotExtensible)
+    if not length_admits(entry, index)
+        return Err(ObjectError.NotWritable)
+    store_plain_element(entry, index, value)
+
+# Grow or shrink an array's elements to `length` and record it. A shrink
+# deletes from the top down and stops above the highest non-configurable
+# element in the way; the length it reached is returned, and the caller
+# refuses when that is not `length`.
+fn resize_array(entry: @&Object, slots: ArraySlots, length: i64) -> i64
+    var reached: i64 = length
+    if length < slots.length
+        var it = entry.element_slots.iter()
+        loop
+            match it.next()
+                Some(item) =>
+                    let index: i64 = *item.key
+                    if index >= reached and not item.value.attributes.configurable
+                        reached = index + 1
+                None => break
+        drop_element_slots_from(entry, reached)
+        entry.elements.truncate(reached)
+    else if length > slots.length and entry.elements.holes_needed_for(length)
         entry.elements.make_holey()
+    entry.internal = InternalSlots.Array(ArraySlots {
+        length: reached,
+        length_writable: slots.length_writable
+    })
+    reached
+
+# Remove every element slot at `from` or above.
+fn drop_element_slots_from(entry: @&Object, from: i64)
+    if entry.element_slots.is_empty()
+        return
+    var doomed: Vec<i64> = vec_new<i64>()
+    var it = entry.element_slots.iter()
+    loop
+        match it.next()
+            Some(item) =>
+                if *item.key >= from
+                    doomed.push(*item.key)
+            None => break
+    for index in doomed
+        entry.element_slots.shift_remove(index)
 
 # An array's length at least `needed`, when the object is an array.
 fn grow_array_length(entry: @&Object, needed: i64)
-    match @entry.internal
-        InternalSlots.Array(slots) =>
+    match array_slots(entry)
+        Some(slots) =>
             if needed > slots.length
-                entry.internal = InternalSlots.Array(ArraySlots { length: needed })
-        InternalSlots.Ordinary => pass
-        InternalSlots.Function => pass
+                entry.internal = InternalSlots.Array(ArraySlots {
+                    length: needed,
+                    length_writable: slots.length_writable
+                })
+        None => pass
+
+# False when `entry` is an array whose read-only length `index` would grow.
+fn length_admits(entry: @Object, index: i64) -> bool
+    match array_slots(entry)
+        Some(slots) => slots.length_writable or index < slots.length
+        None => true
+
+# The array length a descriptor's value names: a whole number in
+# 0..=MAX_ARRAY_LENGTH, else InvalidLength. The caller has applied ToNumber.
+fn length_of_value(value: Value) -> Result<i64, ObjectError>
+    if value.tag != ValueTag.Number
+        return Err(ObjectError.InvalidLength)
+    let n: f64 = value.number
+    if not (n >= 0.0 and n <= MAX_ARRAY_LENGTH as f64)
+        return Err(ObjectError.InvalidLength)
+    let length: i64 = n as i64
+    if length as f64 != n
+        return Err(ObjectError.InvalidLength)
+    Ok(length)
+
+# [[DefineOwnProperty]] of an array's `length` (ArraySetLength, §10.4.2.4):
+# the descriptor is checked against the non-configurable length property, a
+# new value resizes the array, and `writable: false` takes effect after the
+# resize, even one a non-configurable element cut short.
+fn define_array_length(entry: @&Object, slots: ArraySlots,
+                       desc: @PropertyDescriptor) -> Result<(), ObjectError>
+    let next_length: Option<i64> = match desc.value
+        Some(value) => Some(length_of_value(value)?)
+        None => None
+    if desc.configurable.unwrap_or(false) or desc.enumerable.unwrap_or(false) or
+            desc.is_accessor()
+        return Err(ObjectError.NotConfigurable)
+    if not slots.length_writable and desc.writable.unwrap_or(false)
+        return Err(ObjectError.NotConfigurable)
+    match next_length
+        Some(length) =>
+            if length != slots.length
+                if not slots.length_writable
+                    return Err(ObjectError.NotWritable)
+                if resize_array(entry, slots, length) != length
+                    make_length_read_only(entry, desc)
+                    return Err(ObjectError.NotConfigurable)
+        None => pass
+    make_length_read_only(entry, desc)
+    Ok(())
+
+# Clear the array's length writable bit when `desc` says writable: false.
+fn make_length_read_only(entry: @&Object, desc: @PropertyDescriptor)
+    if desc.writable.unwrap_or(true)
+        return
+    match array_slots(entry)
+        Some(slots) =>
+            entry.internal = InternalSlots.Array(ArraySlots {
+                length: slots.length,
+                length_writable: false
+            })
+        None => pass
 
 impl ObjectStore
     # The object `target` names, or StaleHandle when there is none.
@@ -381,6 +569,7 @@ impl ObjectStore
             shape: self.shapes.base_shape(prototype),
             slots: vec_new<PropertyContent>(),
             elements: elements_new(),
+            element_slots: indexmap_new<i64, PropertySlot>(),
             dictionary: indexmap_new<PropertyKey, PropertySlot>(),
             dictionary_mode: false,
             prototype: prototype,
@@ -404,7 +593,12 @@ impl ObjectStore
     # An array: an ordinary object plus a length internal slot, starting empty.
     pub fn create_array(self: @&ObjectStore,
                         prototype: Option<HeapHandle>) -> Result<HeapHandle, ObjectError>
-        self.create(prototype, InternalSlots.Array(ArraySlots { length: 0 }))
+        self.create(prototype, InternalSlots.Array(ArraySlots { length: 0, length_writable: true }))
+
+    # Name the key an array's `length` property answers to. Until it is
+    # named, an array's length is reachable only through `array_length`.
+    pub fn use_length_key(self: @&ObjectStore, key: PropertyKey)
+        self.length_key = Some(key)
 
     # The property `key` names on `target` or the nearest prototype that owns
     # it, or None when the chain has none. A chain deeper than
@@ -415,7 +609,7 @@ impl ObjectStore
         var depth: i64 = 0
         while depth <= PROTOTYPE_CHAIN_MAX
             let entry: @Object = self.object_at(current)?
-            match own_property(@self.shapes, entry, key)
+            match own_property(@self.shapes, entry, key, self.length_key)
                 Some(found) => return Ok(Some(found))
                 None => pass
             match entry.prototype
@@ -452,7 +646,7 @@ impl ObjectStore
     pub fn own(self: @ObjectStore, target: HeapHandle,
                key: PropertyKey) -> Result<Option<PropertySlot>, ObjectError>
         let entry: @Object = self.object_at(target)?
-        Ok(own_property(@self.shapes, entry, key))
+        Ok(own_property(@self.shapes, entry, key, self.length_key))
 
     # True when `key` is present on the object or its prototype chain.
     pub fn has(self: @ObjectStore, target: HeapHandle,
@@ -461,7 +655,7 @@ impl ObjectStore
         var depth: i64 = 0
         while depth <= PROTOTYPE_CHAIN_MAX
             let entry: @Object = self.object_at(current)?
-            match own_property(@self.shapes, entry, key)
+            match own_property(@self.shapes, entry, key, self.length_key)
                 Some(_) => return Ok(true)
                 None => pass
             match entry.prototype
@@ -474,7 +668,7 @@ impl ObjectStore
     pub fn has_own(self: @ObjectStore, target: HeapHandle,
                    key: PropertyKey) -> Result<bool, ObjectError>
         let entry: @Object = self.object_at(target)?
-        match own_property(@self.shapes, entry, key)
+        match own_property(@self.shapes, entry, key, self.length_key)
             Some(_) => Ok(true)
             None => Ok(false)
 
@@ -488,8 +682,8 @@ impl ObjectStore
     # follows it.
     pub fn put(self: @&ObjectStore, target: HeapHandle, key: PropertyKey,
                value: Value) -> Result<PropertyWrite, ObjectError>
-        if key.is_index()
-            self.set_element(target, key.id(), value)?
+        if is_length_key(key, self.length_key) and self.is_array(target)?
+            self.set_array_length(target, length_of_value(value)?)?
             return Ok(PropertyWrite.Stored)
         match self.find(target, key)?
             Some(found) =>
@@ -503,6 +697,9 @@ impl ObjectStore
                             return Err(ObjectError.NotWritable)
             None => pass
         let entry: @&Object = self.object_at_mut(target)?
+        if key.is_index()
+            put_element(entry, key.id(), value)?
+            return Ok(PropertyWrite.Stored)
         if entry.dictionary_mode
             match dictionary(entry)
                 Some(map) =>
@@ -548,7 +745,11 @@ impl ObjectStore
     pub fn define_own(self: @&ObjectStore, target: HeapHandle, key: PropertyKey,
                       desc: PropertyDescriptor) -> Result<(), ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
-        let current: Option<PropertySlot> = own_property(@self.shapes, entry, key)
+        if is_length_key(key, self.length_key)
+            match array_slots(entry)
+                Some(slots) => return define_array_length(entry, slots, @desc)
+                None => pass
+        let current: Option<PropertySlot> = own_property(@self.shapes, entry, key, self.length_key)
         match current
             Some(existing) =>
                 if not existing.attributes.configurable and not existing.accepts(@desc)
@@ -558,6 +759,8 @@ impl ObjectStore
                     return Err(ObjectError.NotExtensible)
         let next: PropertySlot = desc.apply_to(current)
         if key.is_index()
+            if not length_admits(entry, key.id())
+                return Err(ObjectError.NotWritable)
             return define_element(entry, key.id(), next)
         if entry.dictionary_mode
             return dictionary_store(entry, key, next)
@@ -583,6 +786,8 @@ impl ObjectStore
         if key.is_index()
             return self.delete_element(target, key.id())
         let entry: @&Object = self.object_at_mut(target)?
+        if is_length_key(key, self.length_key) and object_is_array(entry)
+            return Ok(false)
         if entry.dictionary_mode
             return dictionary_delete(entry, key)
         match self.shapes.offset_of(entry.shape, key)
@@ -594,14 +799,27 @@ impl ObjectStore
                 dictionary_delete(entry, key)
             None => Ok(true)
 
-    # Every own property key: array indices ascending first, then the named
-    # keys in insertion order, as the spec's OwnPropertyKeys orders them.
+    # Every own property key: array indices ascending first, then an array's
+    # length, then the named keys in insertion order, as the spec's
+    # OwnPropertyKeys orders them.
     pub fn own_keys(self: @ObjectStore, target: HeapHandle) -> Result<Vec<PropertyKey>, ObjectError>
         let entry: @Object = self.object_at(target)?
         var out: Vec<PropertyKey> = vec_new<PropertyKey>()
-        let indices: Vec<i64> = entry.elements.indices()
+        var indices: Vec<i64> = entry.elements.indices()
+        if not entry.element_slots.is_empty()
+            var it = entry.element_slots.iter()
+            loop
+                match it.next()
+                    Some(item) => indices.push(*item.key)
+                    None => break
+            sort<i64>(@&indices)
         for i in 0..indices.len
             out.push(PropertyKey.index(indices[i]))
+        match self.length_key
+            Some(length) =>
+                if object_is_array(entry)
+                    out.push(length)
+            None => pass
         match dictionary(entry)
             Some(map) =>
                 var it = map.iter()
@@ -694,27 +912,79 @@ impl ObjectStore
         let entry: @Object = self.object_at(target)?
         Ok(object_is_array(entry))
 
+    # The value a wrapper object holds, or None for any other object.
+    pub fn primitive_value(self: @ObjectStore,
+                           target: HeapHandle) -> Result<Option<Value>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match entry.internal
+            InternalSlots.Primitive(value) => Ok(Some(value))
+            InternalSlots.Ordinary => Ok(None)
+            InternalSlots.Error => Ok(None)
+            InternalSlots.Array(_) => Ok(None)
+            InternalSlots.Function => Ok(None)
+            InternalSlots.Bound(_) => Ok(None)
+            InternalSlots.Date(_) => Ok(None)
+
+    # True for an object an error constructor made.
+    pub fn is_error(self: @ObjectStore, target: HeapHandle) -> Result<bool, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match entry.internal
+            InternalSlots.Error => Ok(true)
+            _ => Ok(false)
+
+    # What a bound function calls, or None for any other object.
+    pub fn bound_slots(self: @ObjectStore,
+                       target: HeapHandle) -> Result<Option<BoundSlots>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match entry.internal
+            InternalSlots.Bound(slots) => Ok(Some(slots))
+            InternalSlots.Ordinary => Ok(None)
+            InternalSlots.Error => Ok(None)
+            InternalSlots.Array(_) => Ok(None)
+            InternalSlots.Function => Ok(None)
+            InternalSlots.Primitive(_) => Ok(None)
+            InternalSlots.Date(_) => Ok(None)
+
     # True when the object has a [[Call]] internal slot.
     pub fn is_function(self: @ObjectStore, target: HeapHandle) -> Result<bool, ObjectError>
         let entry: @Object = self.object_at(target)?
         Ok(object_is_function(entry))
 
+    # The object's [[DateValue]], or None when it is not a Date.
+    pub fn date_value(self: @ObjectStore, target: HeapHandle) -> Result<Option<f64>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match entry.internal
+            InternalSlots.Date(time) => Ok(Some(time))
+            InternalSlots.Ordinary => Ok(None)
+            InternalSlots.Error => Ok(None)
+            InternalSlots.Array(_) => Ok(None)
+            InternalSlots.Function => Ok(None)
+            InternalSlots.Primitive(_) => Ok(None)
+            InternalSlots.Bound(_) => Ok(None)
+
+    # Replace a Date's [[DateValue]] with `time`; NotADate for any other object.
+    pub fn set_date_value(self: @&ObjectStore, target: HeapHandle,
+                          time: f64) -> Result<(), ObjectError>
+        let entry: @&Object = self.object_at_mut(target)?
+        match entry.internal
+            InternalSlots.Date(_) => pass
+            InternalSlots.Ordinary => return Err(ObjectError.NotADate)
+            InternalSlots.Error => return Err(ObjectError.NotADate)
+            InternalSlots.Array(_) => return Err(ObjectError.NotADate)
+            InternalSlots.Function => return Err(ObjectError.NotADate)
+            InternalSlots.Primitive(_) => return Err(ObjectError.NotADate)
+            InternalSlots.Bound(_) => return Err(ObjectError.NotADate)
+        entry.internal = InternalSlots.Date(time)
+        Ok(())
+
     # The attributes `key` has on the object itself, or None when it owns no
-    # such property. An index key is an element, whose own attributes are the
-    # assignment defaults.
+    # such property.
     pub fn attributes(self: @ObjectStore, target: HeapHandle,
                       key: PropertyKey) -> Result<Option<Attributes>, ObjectError>
-        if key.is_index()
-            if self.has_own(target, key)?
-                return Ok(Some(attributes_data()))
-            return Ok(None)
         let entry: @Object = self.object_at(target)?
-        match dictionary(entry)
-            Some(map) =>
-                match map.get(key)
-                    Some(slot) => Ok(Some(slot.attributes))
-                    None => Ok(None)
-            None => Ok(self.shapes.attributes_of(entry.shape, key))
+        match own_property(@self.shapes, entry, key, self.length_key)
+            Some(slot) => Ok(Some(slot.attributes))
+            None => Ok(None)
 
     # The array length, or NotAnArray for an object without the slot.
     pub fn array_length(self: @ObjectStore, target: HeapHandle) -> Result<i64, ObjectError>
@@ -724,18 +994,24 @@ impl ObjectStore
             None => Err(ObjectError.NotAnArray)
 
     # Set an array's length: a smaller length drops the tail, a larger one
-    # leaves holes. Outside 0..=MAX_ARRAY_LENGTH is InvalidLength. The object
-    # must be an array and the new length is checked before anything changes.
+    # leaves holes. Outside 0..=MAX_ARRAY_LENGTH is InvalidLength, any write
+    # to a read-only length is NotWritable, and a shrink a non-configurable
+    # element stops is NotConfigurable, with the length left just above it.
+    # The object must be an array.
     pub fn set_array_length(self: @&ObjectStore, target: HeapHandle,
                             length: i64) -> Result<(), ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
-        let old: i64 = match array_length_slot(entry)
+        let slots: ArraySlots = match array_slots(entry)
             Some(found) => found
             None => return Err(ObjectError.NotAnArray)
         if length < 0 or length > MAX_ARRAY_LENGTH
             return Err(ObjectError.InvalidLength)
-        resize_elements(entry, old, length)
-        entry.internal = InternalSlots.Array(ArraySlots { length: length })
+        if not slots.length_writable
+            return Err(ObjectError.NotWritable)
+        if length == slots.length
+            return Ok(())
+        if resize_array(entry, slots, length) != length
+            return Err(ObjectError.NotConfigurable)
         Ok(())
 
     # The elements layout: packed or holey smi/double/object, or dictionary.
@@ -743,34 +1019,45 @@ impl ObjectStore
         let entry: @Object = self.object_at(target)?
         Ok(entry.elements.kind())
 
-    # The element at `index`, or undefined for a hole or an absent index.
+    # The element at `index`, or undefined for a hole or an absent index. An
+    # accessor element is NeedsCall: a caller that can run JavaScript uses
+    # `lookup`.
     pub fn get_element(self: @ObjectStore, target: HeapHandle,
                        index: i64) -> Result<Value, ObjectError>
         let entry: @Object = self.object_at(target)?
+        match entry.element_slots.get(index)
+            Some(slot) =>
+                match slot.content
+                    PropertyContent.Data(value) => return Ok(value)
+                    PropertyContent.Accessor(_) => return Err(ObjectError.NeedsCall)
+            None => pass
         match entry.elements.get(index)
             Some(found) => Ok(found)
             None => Ok(Value.from_undefined())
 
-    # Store `value` at element `index`. A gap makes the store holey, a wider
-    # value widens its class, an index past ELEMENTS_FAST_MAX moves the store
-    # to the dictionary, and an array's length grows to cover the index.
+    # Create or replace element `index` as plain writable data holding
+    # `value`, as building a fresh array does. A gap makes the store holey, a
+    # wider value widens its class, an index past ELEMENTS_FAST_MAX moves the
+    # store to the dictionary, and an array's length grows to cover the index.
     pub fn set_element(self: @&ObjectStore, target: HeapHandle, index: i64,
                        value: Value) -> Result<(), ObjectError>
         if index < 0 or index >= MAX_ARRAY_LENGTH
             return Err(ObjectError.InvalidLength)
         let entry: @&Object = self.object_at_mut(target)?
-        let is_array: bool = object_is_array(entry)
-        if not entry.elements.set(index, value)
-            return Err(ObjectError.OutOfMemory)
-        if is_array
-            grow_array_length(entry, index + 1)
-        Ok(())
+        store_plain_element(entry, index, value)
 
-    # Delete element `index`, leaving a hole; the length is unchanged. Always
-    # true, because an array index is configurable.
+    # Delete element `index`, leaving a hole; the length is unchanged. False
+    # when the element is not configurable.
     pub fn delete_element(self: @&ObjectStore, target: HeapHandle,
                           index: i64) -> Result<bool, ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
+        match entry.element_slots.get(index)
+            Some(slot) =>
+                if not slot.attributes.configurable
+                    return Ok(false)
+                entry.element_slots.shift_remove(index)
+                return Ok(true)
+            None => pass
         entry.elements.delete(index)
         Ok(true)
 
@@ -795,11 +1082,29 @@ impl ObjectStore
         match entry.prototype
             Some(parent) => out.push(Value.from_object(parent))
             None => pass
+        match entry.internal
+            InternalSlots.Primitive(value) => out.push(value)
+            InternalSlots.Bound(slots) =>
+                out.push(slots.target)
+                out.push(slots.this)
+                out.push(slots.arguments)
+            InternalSlots.Ordinary => pass
+            InternalSlots.Error => pass
+            InternalSlots.Array(_) => pass
+            InternalSlots.Function => pass
+            InternalSlots.Date(_) => pass
         for i in 0..entry.slots.len
             push_content(@entry.slots[i], out)
         var it = entry.dictionary.iter()
         loop
             match it.next()
+                Some(item) =>
+                    let slot: PropertySlot = *item.value
+                    push_content(@slot.content, out)
+                None => break
+        var at = entry.element_slots.iter()
+        loop
+            match at.next()
                 Some(item) =>
                     let slot: PropertySlot = *item.value
                     push_content(@slot.content, out)

@@ -1,0 +1,96 @@
+# json_revive: JSON.parse (ECMA-262 §25.5.1) on a Machine.
+#
+# The text is ToString of the argument, which can run its toString; the
+# grammar is lib/builtin/json's, which builds the value in the realm. A
+# callable reviver then walks the result bottom-up (InternalizeJSONProperty,
+# §25.5.1.1): each property is read through [[Get]], so a getter runs, and
+# the reviver's result replaces it, or deletes it when undefined. A replace
+# or delete the object refuses is skipped, as the spec's non-throwing
+# CreateDataProperty and [[Delete]] skip it; a throw passes through unchanged.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+
+import lib.builtin { BuiltinError }
+import lib.builtin.array_like { index_key, length_of_array_like, name_key }
+import lib.builtin.json { JsonFailure, JsonFailureKind, MAX_JSON_DEPTH, json_parse_js }
+import lib.convert { Machine, realm_try, to_js_string }
+import lib.fault { Abrupt, Fault }
+import lib.native { ErrorClass, NativeFailure, builtin_failure }
+import lib.property { PropertyDescriptor }
+import lib.shape { PropertyKey, attributes_data }
+import lib.string { JSString }
+import lib.value { HeapHandle, Value, ValueTag }
+
+# JSON.parse(text, reviver): the value the text spells, walked by the
+# reviver when it is callable.
+pub fn json_parse_in<M: Machine>(m: @&M, text: Value, reviver: Value) -> Result<Value, Abrupt>
+    let source: JSString = to_js_string(m, text)?
+    let parsed: Value = match json_parse_js(m.realm(), @source)
+        Ok(found) => found
+        Err(cause) => return Err(thrown(m, cause))
+    if not m.is_callable(reviver)
+        return Ok(parsed)
+    let made: Result<HeapHandle, BuiltinError> = m.realm().new_object()
+    let root: Value = Value.from_object(realm_try(m, made)?)
+    let empty: PropertyKey = name_key(m, "")?
+    m.create_data_property(root, empty, parsed)?
+    internalize(m, root, empty, reviver, 0)
+
+# The JavaScript error a parse failure throws; a store failure throws what
+# any builtin's does, and running out of memory is a fault.
+fn thrown<M: Machine>(m: @&M, cause: JsonFailure) -> Abrupt
+    match cause
+        JsonFailure.Engine(fault) =>
+            match builtin_failure(fault)
+                NativeFailure.OutOfMemory => return Abrupt.Fault(Fault.OutOfMemory)
+                NativeFailure.Throw(class, message) =>
+                    return m.throw_error(class, message.as_view())
+        _ => pass
+    let class: ErrorClass = match cause.kind()
+        JsonFailureKind.SyntaxError => ErrorClass.SyntaxError
+        JsonFailureKind.RangeError => ErrorClass.RangeError
+    m.throw_error(class, cause.describe().as_view())
+
+# InternalizeJSONProperty: revive everything under `holder[key]`, then call
+# the reviver on it with `holder` as this.
+fn internalize<M: Machine>(m: @&M, holder: Value, key: PropertyKey, reviver: Value,
+                           depth: i64) -> Result<Value, Abrupt>
+    if depth > MAX_JSON_DEPTH
+        return Err(m.throw_error(ErrorClass.RangeError, "Maximum JSON nesting depth exceeded"))
+    let value: Value = m.get(holder, key)?
+    if value.tag == ValueTag.Object
+        let is_array: Result<bool, BuiltinError> = m.realm().object_is_array(value.payload)
+        if realm_try(m, is_array)?
+            let length: i64 = length_of_array_like(m, value)?
+            for index in 0..length
+                revive_member(m, value, index_key(m, index)?, reviver, depth + 1)?
+        else
+            let listed: Result<Vec<PropertyKey>, BuiltinError> = m.realm().enumerable_keys(value)
+            let keys: Vec<PropertyKey> = realm_try(m, listed)?
+            for member in keys
+                revive_member(m, value, member, reviver, depth + 1)?
+    let name: Result<Value, BuiltinError> = m.realm().key_string(key)
+    let args: [2]Value = [realm_try(m, name)?, value]
+    m.call(reviver, holder, @args)
+
+# Replace `object[key]` with its revived value, or delete it when that is
+# undefined.
+fn revive_member<M: Machine>(m: @&M, object: Value, key: PropertyKey, reviver: Value,
+                             depth: i64) -> Result<(), Abrupt>
+    let revived: Value = internalize(m, object, key, reviver, depth)?
+    if revived.tag == ValueTag.Undefined
+        let deleted: Result<bool, BuiltinError> = m.realm().object_delete(object.payload, key)
+        return skip_refusal<bool>(deleted)
+    let desc: PropertyDescriptor = PropertyDescriptor.data(revived, attributes_data())
+    let defined: Result<(), BuiltinError> = m.realm().object_define_own(object.payload, key, desc)
+    skip_refusal<()>(defined)
+
+# A refused write is no error here; running out of memory still is.
+fn skip_refusal<T>(result: Result<T, BuiltinError>) -> Result<(), Abrupt>
+    match result
+        Ok(_) => Ok(())
+        Err(cause) =>
+            match builtin_failure(cause)
+                NativeFailure.OutOfMemory => Err(Abrupt.Fault(Fault.OutOfMemory))
+                NativeFailure.Throw(_, _) => Ok(())

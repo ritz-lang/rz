@@ -36,16 +36,47 @@ import ritzlib.strview { StrView }
 
 import lib.bigint { bigint_from_literal }
 import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
+import lib.builtin.array_build { array_from, array_of }
+import lib.builtin.array_methods {
+    ArrayIteration, Fold, Found, array_concat, array_copy_within, array_fill, array_find,
+    array_index_of, array_iterate, array_last_index_of, array_pop, array_push, array_reduce,
+    array_reverse, array_shift, array_slice, array_splice, array_unshift
+}
+import lib.builtin.array_sort { array_sort }
+import lib.builtin.array_text { array_join, array_to_locale_string, array_to_string }
+import lib.builtin.date { DateFault, DateIntrinsics, DateOp, date_construct, date_perform }
+import lib.builtin.date_machine { DateMachine, date_new, date_run }
 import lib.builtin.error { error_call }
 import lib.builtin.global { GlobalIntrinsics, install }
+import lib.builtin.global_functions {
+    global_decode_uri, global_decode_uri_component, global_encode_uri,
+    global_encode_uri_component, global_is_finite, global_is_nan, global_parse_float,
+    global_parse_int
+}
 import lib.builtin.object { object_assign }
-import lib.builtin.regexp { RegexpFault, regexp_new }
-import lib.builtin.string_regex { string_regex_split }
+import lib.builtin.function_bind { bind_in }
+import lib.builtin.json_revive { json_parse_in }
+import lib.builtin.json_stringify { json_stringify_in }
+import lib.builtin.number_format { number_format_in }
+import lib.builtin.object_define {
+    define_properties_in, define_property_in, object_create_in
+}
+import lib.builtin.regexp { RegexpFault, RegexpIntrinsics, regexp_new }
+import lib.builtin.string_regex { StringRegexMethod }
+import lib.regexp_calls {
+    RegExpCall, regexp_accessor_call, regexp_compile_call, regexp_construct, regexp_exec_call,
+    regexp_test_call, regexp_to_string_call, string_regex_call
+}
+import lib.builtin.string { StringOp }
+import lib.builtin.string_methods { string_run }
 import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
-import lib.compile { CompiledProgram, compile_program }
+import lib.compile {
+    CompileError, CompiledProgram, GlobalDeclaration, compile_eval, compile_program
+}
+import lib.eval_scope { EvalPlace, EvalSite }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, bitwise_not, compare,
     is_nullish, loosely_equal, negate, numeric_operation, realm_try, strictly_equal,
@@ -58,11 +89,11 @@ import lib.native {
     ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
     natives_bind
 }
-import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
+import lib.object { BoundSlots, MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
 import lib.parse { ParsedScript, parse_script }
 import lib.property { PropertyDescriptor }
 import lib.scope { DeclareKind, ScopeArena, ScopeError }
-import lib.shape { PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
+import lib.shape { Attributes, PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
 import lib.string { JSString }
 import lib.validate { EarlyError, Strictness, validate }
 import lib.value { HeapHandle, Value, ValueTag }
@@ -160,6 +191,7 @@ struct VmState<H: Host>
     collections: i64
     nested: i64                 # nested dispatch loops running (natives calling back)
     holds: Vec<Value>           # the embedder's handle table
+    joining: Vec<HeapHandle>    # the objects Array.prototype.join is inside, innermost last
 
 # A machine over a fresh realm with every intrinsic installed, `max_depth`
 # call frames, writing to `host`. The realm's own entries are permanent; the
@@ -203,7 +235,8 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             gc: GcMode.OnDemand,
             collections: 0,
             nested: 0,
-            holds: vec_new<Value>()
+            holds: vec_new<Value>(),
+            joining: vec_new<HeapHandle>()
         }
     })
 
@@ -316,6 +349,87 @@ impl<H: Host> Machine for VmState<H>
             OrdinaryMethod.ToString => self.keys.to_string
             OrdinaryMethod.ValueOf => self.keys.value_of
 
+    fn put(self: @&VmState<H>, receiver: Value, key: PropertyKey,
+           value: Value) -> Result<(), Abrupt>
+        if receiver.tag == ValueTag.Object
+            return put_object(self, receiver, key, value, true)
+        if is_nullish(receiver)
+            return Err(nullish_access(self, receiver, key, "set"))
+        if string_owns(self, receiver, key)?
+            return Err(raise(self, ErrorClass.TypeError,
+                             "Cannot assign to read only property of a string"))
+        Ok(())
+
+    fn has_property(self: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<bool, Abrupt>
+        if string_owns(self, receiver, key)?
+            return Ok(true)
+        match prototype_for(self, receiver)
+            Some(holder) => has_key(self, holder, key)
+            None => Err(nullish_access(self, receiver, key, "read"))
+
+    fn delete_property(self: @&VmState<H>, receiver: Value, key: PropertyKey) -> Result<(), Abrupt>
+        if receiver.tag == ValueTag.Object
+            delete_own(self, receiver.payload, key, true)?
+            return Ok(())
+        if is_nullish(receiver)
+            return Err(nullish_access(self, receiver, key, "delete"))
+        if string_owns(self, receiver, key)?
+            return Err(raise(self, ErrorClass.TypeError, "Cannot delete property of a string"))
+        Ok(())
+
+    fn is_callable(self: @VmState<H>, value: Value) -> bool
+        is_callable(self, value)
+
+    fn join_begin(self: @&VmState<H>, object: HeapHandle) -> Result<bool, Abrupt>
+        for held in self.joining
+            if same_handle(held, object)
+                return Ok(false)
+        if not self.joining.push(object)
+            return Err(out_of_memory())
+        Ok(true)
+
+    fn join_end(self: @&VmState<H>)
+        if self.joining.len > 0
+            self.joining.pop()
+
+    fn create_data_property(self: @&VmState<H>, receiver: Value, key: PropertyKey,
+                            value: Value) -> Result<(), Abrupt>
+        if receiver.tag != ValueTag.Object
+            return Err(raise(self, ErrorClass.TypeError, "Cannot define a property on a primitive"))
+        let desc: PropertyDescriptor = PropertyDescriptor.data(value, attributes_data())
+        realm_try(self, self.realm.object_define_own(receiver.payload, key, desc))
+
+    fn is_constructor(self: @VmState<H>, value: Value) -> bool
+        is_constructor(self, value)
+
+    fn construct(self: @&VmState<H>, callee: Value, args: [Value]) -> Result<Value, Abrupt>
+        if not is_constructor(self, callee)
+            return Err(not_constructor(self, callee))
+        construct_value(self, callee, args)
+
+# True when the String `value` itself has `key`: its `length` or one of its
+# code-unit indices. False for any other value.
+fn string_owns<H: Host>(s: @&VmState<H>, value: Value, key: PropertyKey) -> Result<bool, Abrupt>
+    if value.tag != ValueTag.String
+        return Ok(false)
+    if same_key(key, s.keys.length)
+        return Ok(true)
+    let length: i64 = match s.realm.strings().text(value.payload)
+        Some(stored) => stored.len()
+        None => return Err(internal("a string value names no string"))
+    Ok(key.is_index() and key.id() < length)
+# Date's operations reach the realm's Date records through the machine.
+impl<H: Host> DateMachine for VmState<H>
+    fn perform_date(self: @&VmState<H>, op: DateOp, this: Value,
+                    args: [Value]) -> Result<Value, DateFault>
+        date_perform(@&self.realm, @self.host, op, this, args)
+
+    fn construct_date(self: @&VmState<H>, args: [Value]) -> Result<HeapHandle, DateFault>
+        let dates: DateIntrinsics = self.globals.date()
+        date_construct(@&self.realm, @dates, @self.host, args)
+    fn regexps(self: @&VmState<H>) -> @&RegexpIntrinsics
+        self.globals.regexp_mut()
+
 impl<H: Host> Vm<H>
     # The host the machine writes to.
     pub fn host(self: @Vm<H>) -> @H
@@ -356,7 +470,7 @@ impl<H: Host> Vm<H>
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
         stress_point(@&self.state)
-        match load_code(@&self.state, program)
+        match load_code(@&self.state, program, None)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
 
@@ -711,6 +825,7 @@ fn family_of(op: Opcode) -> Family
         Opcode.Instanceof => Family.Operator
         Opcode.Negate => Family.Operator
         Opcode.UnaryPlus => Family.Operator
+        Opcode.ToNumeric => Family.Operator
         Opcode.Not => Family.Operator
         Opcode.BitNot => Family.Operator
         Opcode.Typeof => Family.Operator
@@ -740,6 +855,7 @@ fn family_of(op: Opcode) -> Family
         Opcode.StoreBinding => Family.Binding
         Opcode.LoadGlobal => Family.Binding
         Opcode.StoreGlobal => Family.Binding
+        Opcode.DeclareGlobalVar => Family.Binding
         Opcode.LoadThis => Family.Load
         Opcode.MakeClosure => Family.Load
         Opcode.DefineGetterConst => Family.Property
@@ -769,6 +885,7 @@ fn family_of(op: Opcode) -> Family
         Opcode.ArgumentsArray => Family.Load
         Opcode.MakeMethod => Family.Load
         Opcode.LoadHomeObject => Family.Load
+        Opcode.DirectEval => Family.Call
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -794,6 +911,10 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         _ =>
             for i in 0..(insn.c as i64)
                 args.push(get_reg(s, f, first + i)?)
+    if insn.op == Opcode.DirectEval and is_realm_eval(s, callee)
+        let source: Value = argument(span_from_vec<Value>(@args), 0)
+        let value: Value = direct_eval(s, f, code_index, insn.aux, source)?
+        return set_reg(s, f, callee_reg, value)
     if constructing
         return construct_at(s, f, callee_reg, span_from_vec<Value>(@args))
     var this: Value = Value.from_undefined()
@@ -805,12 +926,19 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
 
 # True when `value` is a function a call can run.
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
+    if value.tag != ValueTag.Object
+        return false
     if forward_of(s, value).is_some() or is_generator_next(s, value)
+        return true
+    if s.realm.bound_slots(value).is_some()
         return true
     s.natives.find(value).is_some() or s.functions.resolve(value).is_some()
 
 # True when `new` may run `value`.
 fn is_constructor<H: Host>(s: @VmState<H>, value: Value) -> bool
+    match s.realm.bound_slots(value)
+        Some(slots) => return is_constructor(s, slots.target)
+        None => pass
     if s.natives.find(value).is_some()
         match s.realm.function_info(value)
             Some(info) => return info.constructable
@@ -864,7 +992,7 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         Opcode.LoadCallee => s.stack[f].callee
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
         Opcode.CreateArguments => arguments_object(s, f)?
-        Opcode.ArgumentsArray => arguments_array(s, f)?
+        Opcode.ArgumentsArray => arguments_array(s, f, insn.b as i64)?
         Opcode.MakeMethod =>
             let home: HeapHandle = object_handle(get_reg(s, f, insn.c as i64)?)?
             make_function_at(s, f, code_index, insn.b as i64, Some(home))?
@@ -879,12 +1007,12 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
     set_reg(s, f, a, v)
 
 # The arguments of frame `f` as a new array.
-fn arguments_array<H: Host>(s: @&VmState<H>, f: i64) -> Result<Value, Abrupt>
+fn arguments_array<H: Host>(s: @&VmState<H>, f: i64, first: i64) -> Result<Value, Abrupt>
     let array: HeapHandle = realm_try(s, s.realm.new_array())?
     let count: i64 = s.stack[f].args.len
-    for i in 0..count
+    for i in first..count
         let arg: Value = s.stack[f].args[i]
-        realm_try(s, s.realm.object_set_element(array, i, arg))?
+        realm_try(s, s.realm.object_set_element(array, i - first, arg))?
     Ok(Value.from_object(array))
 
 # The `arguments` of frame `f`: an ordinary object holding each argument
@@ -972,6 +1100,7 @@ fn operator_step<H: Host>(s: @&VmState<H>, f: i64, insn: Insn) -> Result<(), Abr
         Opcode.Instanceof => Value.from_bool(instance_of(s, left, get_reg(s, f, c)?)?)
         Opcode.Negate => negate(s, left)?
         Opcode.UnaryPlus => Value.from_number(to_number_abstract(s, left)?)
+        Opcode.ToNumeric => to_numeric(s, left)?
         Opcode.Not => Value.from_bool(not s.realm.to_boolean(left))
         Opcode.BitNot => bitwise_not(s, left)?
         Opcode.Typeof => interned(s, s.realm.type_of(left))?
@@ -1168,6 +1297,7 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
             set_reg(s, f, a, v)
         Opcode.StoreGlobal =>
             store_global(s, f, code_index, insn.b, get_reg(s, f, a)?)
+        Opcode.DeclareGlobalVar => declare_global_var(s, code_index, insn.a)
         _ => Err(internal("a binding step was handed another opcode"))
 
 # Pop the top frame and either deliver its value to the caller's register or,
@@ -1235,6 +1365,15 @@ fn forward_of<H: Host>(s: @VmState<H>, value: Value) -> Option<Forward>
 fn same_handle(a: HeapHandle, b: HeapHandle) -> bool
     a.index() == b.index() and a.generation() == b.generation()
 
+# A bound function's leading arguments, then `args`, into `out`.
+fn bound_arguments_into<H: Host>(s: @&VmState<H>, slots: BoundSlots, args: [Value],
+                                 out: @&Vec<Value>) -> Result<(), Abrupt>
+    list_into(s, slots.arguments, out)?
+    for arg in args
+        if not out.push(arg)
+            return Err(out_of_memory())
+    Ok(())
+
 # Run `spec`, whose callee is a forwarder, as the call it stands for.
 fn push_forwarded<H: Host>(s: @&VmState<H>, spec: CallSpec,
                            forward: Forward) -> Result<CallOutcome, Abrupt>
@@ -1279,6 +1418,19 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         None => pass
     if is_generator_next(s, spec.callee)
         return Ok(CallOutcome.Done(generator_next(s, spec.this, spec.args)?))
+    match s.realm.bound_slots(spec.callee)
+        Some(slots) =>
+            var args: Vec<Value> = vec_new<Value>()
+            bound_arguments_into(s, slots, spec.args, @&args)?
+            let target_spec: CallSpec = CallSpec {
+                callee: slots.target,
+                args: span_from_vec<Value>(@args),
+                this: slots.this,
+                new_target: None,
+                ret: spec.ret
+            }
+            return push_call(s, target_spec)
+        None => pass
     match s.natives.find(spec.callee)
         Some(native) =>
             let v: Value = run_native(s, native, spec.this, spec.args)?
@@ -1346,20 +1498,44 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         return start_generator(s)
     Ok(CallOutcome.Pushed)
 
-# The generator function whose frame is on top has been called: park the
-# frame and hand back the generator object that will run it.
+# The generator function whose frame is on top has been called: run its
+# prologue, which binds the parameters and ends in a Suspend that parks the
+# frame, and hand back the generator object that will run the body. What
+# the prologue throws, the call throws.
 fn start_generator<H: Host>(s: @&VmState<H>) -> Result<CallOutcome, Abrupt>
-    var frame: Frame = s.stack.pop()
+    let base: i64 = s.stack.len - 1
     let record: i64 = s.generators.records.len
-    frame.generator = record
-    let object: HeapHandle = realm_try(s, s.realm.new_object_with(Some(s.generators.prototype)))?
+    s.stack[base].generator = record
+    let prototype: Option<HeapHandle> = Some(s.generators.prototype)
+    let made: Result<HeapHandle, Abrupt> = realm_try(s, s.realm.new_object_with(prototype))
+    let object: HeapHandle = match made
+        Ok(h) => h
+        Err(abrupt) =>
+            s.stack.truncate(base)
+            return Err(abrupt)
     s.generators.records.push(GeneratorRecord {
-        status: GeneratorStatus.SuspendedStart,
+        status: GeneratorStatus.Running,
         parked_at: s.generators.parked.len,
         resume_reg: NO_RESUME_REG
     })
-    s.generators.parked.push(frame)
     s.generators.by_object.insert(object.index(), record)
+    # The object is in no frame while the prologue runs; holding it keeps
+    # it, and the frame it parks, alive through a collection.
+    let held: i64 = s.holds.len
+    s.holds.push(Value.from_object(object))
+    s.generators.yielded = false
+    let outcome: Result<Value, Abrupt> = run_nested(s, base)
+    s.generators.yielded = false
+    s.holds.truncate(held)
+    match outcome
+        Ok(_) =>
+            if s.generators.records[record].status == GeneratorStatus.SuspendedYield
+                s.generators.records[record].status = GeneratorStatus.SuspendedStart
+            else
+                s.generators.records[record].status = GeneratorStatus.Completed
+        Err(abrupt) =>
+            s.generators.records[record].status = GeneratorStatus.Completed
+            return Err(abrupt)
     Ok(CallOutcome.Done(Value.from_object(object)))
 
 fn is_generator_next<H: Host>(s: @VmState<H>, value: Value) -> bool
@@ -1497,6 +1673,14 @@ fn construct_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64,
 # frame below.
 fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                            ret: i64) -> Result<CallOutcome, Abrupt>
+    match s.realm.bound_slots(callee)
+        Some(slots) =>
+            if not is_constructor(s, slots.target)
+                return Err(not_constructor(s, callee))
+            var all: Vec<Value> = vec_new<Value>()
+            bound_arguments_into(s, slots, args, @&all)?
+            return construct_call(s, slots.target, span_from_vec<Value>(@all), ret)
+        None => pass
     match s.natives.find(callee)
         Some(native) =>
             match s.realm.function_info(callee)
@@ -1504,7 +1688,21 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                     if not info.constructable
                         return Err(not_constructor(s, callee))
                 None => pass
-            let made: Value = run_native(s, native, Value.from_undefined(), args)?
+            if is_date_native(native)
+                return Ok(CallOutcome.Done(date_new(s, args)?))
+            match native
+                Native.FunctionPrototype => return Err(not_constructor(s, callee))
+                _ => pass
+            let made: Value = match native
+                Native.Vm(inner) =>
+                    match inner
+                        VmNative.RegExpConstructor =>
+                            regexp_construct(s, RegExpCall.Construct, args)?
+                        _ => run_vm_native(s, inner, Value.from_undefined(), args)?
+                _ => run_native(s, native, Value.from_undefined(), args)?
+            if wraps_when_constructed(native)
+                let wrapper: HeapHandle = realm_try(s, s.realm.to_object(made))?
+                return Ok(CallOutcome.Done(Value.from_object(wrapper)))
             return Ok(CallOutcome.Done(made))
         None => pass
     let info: ClosureInfo = match s.functions.resolve(callee)
@@ -1526,6 +1724,20 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
     }
     push_call(s, spec)
 
+# True for a constructor whose `new` boxes the primitive its call returns.
+fn wraps_when_constructed(native: Native) -> bool
+    match native
+        Native.BooleanConstructor => true
+        Native.NumberConstructor => true
+        Native.Vm(inner) =>
+            match inner
+                VmNative.String(op) =>
+                    match op
+                        StringOp.Call => true
+                        _ => false
+                _ => false
+        _ => false
+
 fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
                        args: [Value]) -> Result<Value, Abrupt>
     match native
@@ -1538,75 +1750,93 @@ fn run_native<H: Host>(s: @&VmState<H>, native: Native, this: Value,
 fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
                           args: [Value]) -> Result<Value, Abrupt>
     match native
-        VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
-        VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
-        VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
+        VmNative.ObjectCreate => object_create_in(s, argument(args, 0), argument(args, 1))
+        VmNative.ObjectDefineProperty =>
+            define_property_in(s, argument(args, 0), argument(args, 1), argument(args, 2))
+        VmNative.ObjectDefineProperties =>
+            define_properties_in(s, argument(args, 0), argument(args, 1))
+        VmNative.FunctionBind => bind_in(s, this, args)
+        VmNative.RestrictedProperty => restricted_property(s, this)
+        VmNative.NumberFormat(format) => number_format_in(s, format, this, args)
+        VmNative.FunctionConstructor => function_constructor(s, args)
+        VmNative.ArrayMap => array_iterate(s, ArrayIteration.Map, this, args)
+        VmNative.ArrayFilter => array_iterate(s, ArrayIteration.Filter, this, args)
+        VmNative.ArrayForEach => array_iterate(s, ArrayIteration.ForEach, this, args)
         VmNative.Eval =>
             global_eval(s, if args.len > 0 then args[0] else Value.from_undefined())
-        VmNative.StringSplit =>
-            match string_regex_split(@&s.realm, s.globals.regexp_mut(), this, args)
-                Ok(v) => Ok(v)
-                Err(fault) => Err(regexp_abrupt(s, fault))
+        VmNative.StringSplit => string_regex_call(s, StringRegexMethod.Split, this, args)
+        VmNative.RegExpConstructor => regexp_construct(s, RegExpCall.Call, args)
+        VmNative.RegExpExec => regexp_exec_call(s, this, args)
+        VmNative.RegExpTest => regexp_test_call(s, this, args)
+        VmNative.RegExpToString => regexp_to_string_call(s, this)
+        VmNative.RegExpCompile => regexp_compile_call(s, this, args)
+        VmNative.RegExpGetter(accessor) => regexp_accessor_call(s, accessor, this)
+        VmNative.StringRegex(method) => string_regex_call(s, method, this, args)
+        VmNative.ParseInt => global_parse_int(s, args)
+        VmNative.ParseFloat => global_parse_float(s, args)
+        VmNative.IsNaN => global_is_nan(s, args)
+        VmNative.IsFinite => global_is_finite(s, args)
+        VmNative.DecodeURI => global_decode_uri(s, args)
+        VmNative.DecodeURIComponent => global_decode_uri_component(s, args)
+        VmNative.EncodeURI => global_encode_uri(s, args)
+        VmNative.EncodeURIComponent => global_encode_uri_component(s, args)
+        VmNative.ArrayEvery => array_iterate(s, ArrayIteration.Every, this, args)
+        VmNative.ArraySome => array_iterate(s, ArrayIteration.Any, this, args)
+        VmNative.ArrayReduce => array_reduce(s, Fold.FromLeft, this, args)
+        VmNative.ArrayReduceRight => array_reduce(s, Fold.FromRight, this, args)
+        VmNative.ArrayIndexOf => array_index_of(s, this, args)
+        VmNative.ArrayLastIndexOf => array_last_index_of(s, this, args)
+        VmNative.ArrayReverse => array_reverse(s, this)
+        VmNative.ArrayConcat => array_concat(s, this, args)
+        VmNative.ArrayUnshift => array_unshift(s, this, args)
+        VmNative.ArraySplice => array_splice(s, this, args)
+        VmNative.ArraySort => array_sort(s, this, args)
+        VmNative.ArrayPush => array_push(s, this, args)
+        VmNative.ArrayPop => array_pop(s, this)
+        VmNative.ArrayShift => array_shift(s, this)
+        VmNative.ArraySlice => array_slice(s, this, args)
+        VmNative.ArrayJoin => array_join(s, this, args)
+        VmNative.ArrayToString => array_to_string(s, this)
+        VmNative.ArrayFind => array_find(s, Found.Element, this, args)
+        VmNative.ArrayFindIndex => array_find(s, Found.Index, this, args)
+        VmNative.ArrayFill => array_fill(s, this, args)
+        VmNative.ArrayCopyWithin => array_copy_within(s, this, args)
+        VmNative.ArrayToLocaleString => array_to_locale_string(s, this)
+        VmNative.ArrayOf => array_of(s, this, args)
+        VmNative.ArrayFrom => array_from(s, this, args)
+        VmNative.Date(op) => date_run(s, op, this, args)
+        VmNative.String(op) => string_run(s, op, this, args)
+        VmNative.JsonParse => json_parse_in(s, argument(args, 0), argument(args, 1))
+        VmNative.JsonStringify =>
+            json_stringify_in(s, argument(args, 0), argument(args, 1), argument(args, 2))
 
-# What an Array.prototype iteration builds from its callback's answers.
-enum Iteration
-    Map             # a same-length array of the answers, holes kept
-    Filter          # the elements whose answer is truthy
-    ForEach         # nothing: undefined
+# True for a Date builtin: the one of them `new` reaches is the constructor.
+fn is_date_native(native: Native) -> bool
+    match native
+        Native.Vm(inner) =>
+            match inner
+                VmNative.Date(_) => true
+                _ => false
+        _ => false
 
-# Array.prototype.map, filter or forEach on the array-like `this`: the
-# callback runs with (element, index, this) for each present element, in
-# order, with `this` bound to the second argument.
-fn array_iterate<H: Host>(s: @&VmState<H>, kind: Iteration, this: Value,
-                          args: [Value]) -> Result<Value, Abrupt>
-    if is_nullish(this)
-        return Err(raise(s, ErrorClass.TypeError,
-                         "Array.prototype method called on null or undefined"))
-    let callback: Value = if args.len > 0 then args[0] else Value.from_undefined()
-    if not is_callable(s, callback)
-        return Err(not_callable(s, callback))
-    let this_arg: Value = if args.len > 1 then args[1] else Value.from_undefined()
-    let length: i64 = length_of(to_number_abstract(s, get_value(s, this, s.keys.length)?)?)
-    let out: HeapHandle = realm_try(s, s.realm.new_array())?
-    var kept: i64 = 0
-    for at in 0..length
-        let key: PropertyKey = PropertyKey.index(at)
-        if this.tag == ValueTag.Object and not realm_try(s, s.realm.object_has(this.payload, key))?
-            continue
-        let item: Value = get_value(s, this, key)?
-        var call_args: Vec<Value> = vec_new<Value>()
-        call_args.push(item)
-        call_args.push(Value.from_number(at as f64))
-        call_args.push(this)
-        let answer: Value = call_function(s, callback, this_arg, span_from_vec<Value>(@call_args))?
-        match kind
-            Iteration.Map => realm_try(s, s.realm.object_set_element(out, at, answer))?
-            Iteration.Filter =>
-                if s.realm.to_boolean(answer)
-                    realm_try(s, s.realm.object_set_element(out, kept, item))?
-                    kept += 1
-            Iteration.ForEach => pass
-    match kind
-        Iteration.Map => realm_try(s, s.realm.object_set_array_length(out, length))?
-        Iteration.Filter => pass
-        Iteration.ForEach => return Ok(Value.from_undefined())
-    Ok(Value.from_object(out))
+# Argument `at`, or undefined past the end.
+fn argument(args: [Value], at: i64) -> Value
+    if at < args.len
+        return args[at]
+    Value.from_undefined()
 
-# ToLength, capped at the longest array the object store holds.
-fn length_of(n: f64) -> i64
-    if n != n or n <= 0.0
-        return 0
-    if n >= MAX_ARRAY_LENGTH as f64
-        return MAX_ARRAY_LENGTH
-    n as i64
 
 # Take every function of `program` and return its entry function, closed
 # over no scope.
-fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
+fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram,
+                       env: Option<i64>) -> Result<Value, Abrupt>
     let base: i64 = s.functions.code_count()
     let entry: i64 = program.entry
     var functions: Vec<Function> = program.functions
     let count: i64 = functions.len
+    if entry < 0 or entry >= count
+        return Err(internal("a program's entry names no function"))
+    let strict: bool = functions[entry].is_strict()
     # Reversed once, so each pop takes the next function in program order.
     for i in 0..count / 2
         functions.swap(i, count - 1 - i)
@@ -1618,17 +1848,18 @@ fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value
             return Err(out_of_memory())
     let bound: BoundCode = BoundCode {
         code: base + entry,
-        env: None,
+        env: env,
         home_object: None,
         kind: FunctionKind.Normal,
-        strict: false,
+        strict: strict,
         this: Value.from_undefined()
     }
     new_function_value(s, bound)
 
-# Indirect eval: a string is parsed, validated and run as a script with the
-# global object as `this`, and its value is eval's; any other value is
-# returned as it is. A script that does not parse is a SyntaxError.
+# Indirect eval: a string is parsed, validated and run as eval code in the
+# global scope, with the global object as `this`, and its value is eval's;
+# its sloppy `var`s and functions are global object properties. Any other
+# value is returned as it is. A script that does not parse is a SyntaxError.
 fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     if source.tag != ValueTag.String
         return Ok(source)
@@ -1642,12 +1873,147 @@ fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
     if errors.len > 0
         return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let global_scope: EvalSite = EvalSite.new(0, EvalPlace.Global, 0, 0)
+    let program: CompiledProgram = match compile_eval(@parsed.ast, parsed.root,
+                                                      @global_scope, false)
+        Ok(done) => done
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    check_global_declarations(s, @program)?
+    prepare_global_functions(s, @program)?
+    let entry: Value = load_code(s, program, None)?
+    call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
+
+# True when `callee` is the realm's own `eval`, which a call written
+# `eval(...)` runs as a direct eval.
+fn is_realm_eval<H: Host>(s: @VmState<H>, callee: Value) -> bool
+    match s.natives.find(callee)
+        Some(native) =>
+            match native
+                Native.Vm(inner) =>
+                    match inner
+                        VmNative.Eval => true
+                        _ => false
+                _ => false
+        None => false
+
+# Direct eval at frame `f`: a string is parsed and compiled into the scopes
+# its call site `slot` of code `code_index` recorded, then run closed over
+# the frame's scope record with the frame's `this`; it is strict when the
+# caller is. Any other value is returned as it is.
+fn direct_eval<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, slot: u32,
+                        source: Value) -> Result<Value, Abrupt>
+    if source.tag != ValueTag.String
+        return Ok(source)
+    let text: String = realm_try(s, s.realm.display_string(source))?
+    let parsed: ParsedScript = match parse_script(text.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    let caller_strict: bool = s.stack[f].strict
+    var strictness: Strictness = Strictness.Sloppy
+    if caller_strict or parsed.ast.has_use_strict(parsed.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let compiled: Result<CompiledProgram, CompileError> = match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.eval_site(slot)
+                Some(site) => compile_eval(@parsed.ast, parsed.root, site, caller_strict)
+                None => return Err(internal("a direct eval names no recorded call site"))
+        None => return Err(internal("the frame names no compiled code"))
+    let program: CompiledProgram = match compiled
+        Ok(done) => done
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    check_global_declarations(s, @program)?
+    prepare_global_functions(s, @program)?
+    let entry: Value = load_code(s, program, s.stack[f].scope)?
+    call_function(s, entry, s.stack[f].this, span_empty<Value>())
+
+# CanDeclareGlobalFunction and CanDeclareGlobalVar for what a direct eval
+# in global code is about to create: a TypeError, before any is created,
+# when the global object refuses one.
+fn check_global_declarations<H: Host>(s: @&VmState<H>,
+                                      program: @CompiledProgram) -> Result<(), Abrupt>
+    let global: HeapHandle = s.globals.global()
+    let extensible: bool = realm_try(s, s.realm.object_is_extensible(global))?
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        let name: StrView = declarations[i].name.as_view()
+        let key: PropertyKey = name_key(s, name)?
+        let definable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+            Some(attributes) =>
+                not declarations[i].function or attributes.configurable or
+                    (attributes.writable and attributes.enumerable)
+            None => extensible
+        if not definable
+            var message: String = string_new()
+            format_into(@&message, "cannot declare global {name}")
+            return Err(raise(s, ErrorClass.TypeError, message.as_view()))
+    Ok(())
+
+# CreateGlobalFunctionBinding's shape for each function a direct eval in
+# global code declares: a new or configurable global becomes a plain data
+# property, which the code's own store then gives its function.
+fn prepare_global_functions<H: Host>(s: @&VmState<H>,
+                                     program: @CompiledProgram) -> Result<(), Abrupt>
+    let global: HeapHandle = s.globals.global()
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        if declarations[i].function
+            let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
+            let replaceable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+                Some(attributes) => attributes.configurable
+                None => true
+            if replaceable
+                realm_try(s, s.realm.object_define(global, key, Value.from_undefined(),
+                                                   attributes_data()))?
+    Ok(())
+
+# Function.prototype's `caller` and `arguments` accessors: null for a sloppy
+# ordinary function, as V8 answers, and a TypeError for any other receiver.
+fn restricted_property<H: Host>(s: @&VmState<H>, this: Value) -> Result<Value, Abrupt>
+    match s.functions.resolve(this)
+        Some(info) =>
+            if not info.strict and info.kind == FunctionKind.Normal
+                return Ok(Value.from_null())
+        None => pass
+    Err(raise(s, ErrorClass.TypeError,
+              "'caller' and 'arguments' may not be accessed on strict mode functions"))
+
+# new Function(p1, ..., pn, body) and Function(...): the parameters joined
+# by commas and the body, parsed as one sloppy function expression and
+# closed over the global scope. Text that does not parse is a SyntaxError.
+fn function_constructor<H: Host>(s: @&VmState<H>, args: [Value]) -> Result<Value, Abrupt>
+    var source: String = string_from("(function anonymous(")
+    let body_at: i64 = args.len - 1
+    for at in 0..body_at
+        if at > 0
+            source.push_str(",")
+        let param: JSString = to_js_string(s, args[at])?
+        let text: String = param.to_utf8()
+        source.push_str(text.as_view())
+    source.push_str("\n) {\n")
+    if args.len > 0
+        let body: JSString = to_js_string(s, args[body_at])?
+        let text: String = body.to_utf8()
+        source.push_str(text.as_view())
+    source.push_str("\n})")
+    let parsed: ParsedScript = match parse_script(source.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, Strictness.Sloppy)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
     let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
         Ok(compiled) => compiled
         Err(cause) =>
             let message: String = cause.describe()
             return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
-    let entry: Value = load_code(s, program)?
+    let entry: Value = load_code(s, program, None)?
     call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
 # Create the function object for `bound`: a realm function linked to
@@ -1657,7 +2023,7 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
     let code: @Function = match s.functions.code_at(bound.code)
         Some(found) => found
         None => return Err(internal("the closure names no compiled code"))
-    let arity: i64 = code.frame.arity
+    let arity: i64 = code.length()
     let name: String = string_from(code.name())
     let kind: FunctionKind = bound.kind
     let proto: Option<HeapHandle> = s.realm.function_prototype()
@@ -1703,6 +2069,9 @@ fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i6
     let is_async: bool = match s.functions.code_at(code)
         Some(found) => found.is_async()
         None => false
+    let strict: bool = match s.functions.code_at(code)
+        Some(found) => found.is_strict()
+        None => false
     var kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
     if generator
         kind = FunctionKind.Generator
@@ -1713,7 +2082,7 @@ fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i6
         env: s.stack[f].scope,
         home_object: home,
         kind: kind,
-        strict: s.stack[f].strict,
+        strict: strict or s.stack[f].strict,
         this: Value.from_undefined()
     })
 
@@ -1776,9 +2145,9 @@ fn get_value<H: Host>(s: @&VmState<H>, receiver: Value, key: PropertyKey) -> Res
         if key.is_index() and key.id() < length
             return realm_try(s, s.realm.string_unit(receiver.payload, key.id()))
     if receiver.tag == ValueTag.Object and same_key(key, s.keys.length)
-        if realm_try(s, s.realm.object_is_array(receiver.payload))?
-            let length: i64 = realm_try(s, s.realm.object_array_length(receiver.payload))?
-            return Ok(Value.from_number(length as f64))
+        match inherited_array_length(s, receiver.payload)?
+            Some(length) => return Ok(Value.from_number(length as f64))
+            None => pass
     let holder: HeapHandle = match prototype_for(s, receiver)
         Some(h) => h
         None => return Err(nullish_access(s, receiver, key, "read"))
@@ -1786,6 +2155,21 @@ fn get_value<H: Host>(s: @&VmState<H>, receiver: Value, key: PropertyKey) -> Res
         PropertyRead.Value(v) => Ok(v)
         PropertyRead.Getter(getter) =>
             call_function(s, Value.from_object(getter), receiver, span_empty<Value>())
+
+# The array length `object` reads as its `length`: its own when it is an
+# array, else the first array's on its prototype chain, unless an object
+# before that array owns a `length` property. None when no array answers.
+fn inherited_array_length<H: Host>(s: @&VmState<H>,
+                                   object: HeapHandle) -> Result<Option<i64>, Abrupt>
+    var current: HeapHandle = object
+    loop
+        if realm_try(s, s.realm.object_is_array(current))?
+            return Ok(Some(realm_try(s, s.realm.object_array_length(current))?))
+        if realm_try(s, s.realm.object_has_own(current, s.keys.length))?
+            return Ok(None)
+        match realm_try(s, s.realm.object_prototype_of(current))?
+            Some(parent) => current = parent
+            None => return Ok(None)
 
 # [[Set]] of `key` on `target` to `value`, calling a setter with `target` as
 # this. A refused write is silent in sloppy code and a TypeError in strict
@@ -1798,13 +2182,21 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
         if s.stack[f].strict
             return Err(raise(s, ErrorClass.TypeError, "Cannot create property on a primitive"))
         return Ok(())
+    put_object(s, target, key, value, s.stack[f].strict)
+
+# [[Set]] of `key` on the object `target`; a refused write is a TypeError
+# when `strict` and silent otherwise.
+fn put_object<H: Host>(s: @&VmState<H>, target: Value, key: PropertyKey, value: Value,
+                       strict: bool) -> Result<(), Abrupt>
     let object: HeapHandle = target.payload
     if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
         let n: f64 = to_number_abstract(s, value)?
         let length: i64 = n as i64
         if n < 0.0 or n > (MAX_ARRAY_LENGTH as f64) or length as f64 != n
             return Err(raise(s, ErrorClass.RangeError, "Invalid array length"))
-        return realm_try(s, s.realm.object_set_array_length(object, length))
+        return match s.realm.object_set_array_length(object, length)
+            Ok(_) => Ok(())
+            Err(cause) => refused_write(s, strict, cause)
     match s.realm.object_put(object, key, value)
         Ok(done) =>
             match done
@@ -1815,16 +2207,20 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
                     let function: Value = Value.from_object(setter)
                     call_function(s, function, target, span_from_vec<Value>(@args))?
                     Ok(())
-        Err(cause) =>
-            match cause
-                BuiltinError.Object(_) =>
-                    match builtin_failure(cause)
-                        NativeFailure.OutOfMemory => Err(out_of_memory())
-                        NativeFailure.Throw(class, message) =>
-                            if s.stack[f].strict
-                                return Err(raise(s, class, message.as_view()))
-                            Ok(())
-                _ => Err(abrupt_of(s, builtin_failure(cause)))
+        Err(cause) => refused_write(s, strict, cause)
+
+# A store's refusal of a write: a TypeError when `strict`, silent
+# otherwise. A failure of the engine itself is never silent.
+fn refused_write<H: Host>(s: @&VmState<H>, strict: bool, cause: BuiltinError) -> Result<(), Abrupt>
+    match cause
+        BuiltinError.Object(_) =>
+            match builtin_failure(cause)
+                NativeFailure.OutOfMemory => Err(out_of_memory())
+                NativeFailure.Throw(class, message) =>
+                    if strict
+                        return Err(raise(s, class, message.as_view()))
+                    Ok(())
+        _ => Err(abrupt_of(s, builtin_failure(cause)))
 
 # `delete target[key]`: true unless the property refuses, which is a
 # TypeError in strict code.
@@ -1834,16 +2230,18 @@ fn delete_value<H: Host>(s: @&VmState<H>, f: i64, target: Value,
         if is_nullish(target)
             return Err(nullish_access(s, target, key, "delete"))
         return Ok(true)
-    let object: HeapHandle = target.payload
+    delete_own(s, target.payload, key, s.stack[f].strict)
+
+# Delete `key` from `object`: true unless the property refuses, which is a
+# TypeError when `strict`.
+fn delete_own<H: Host>(s: @&VmState<H>, object: HeapHandle, key: PropertyKey,
+                       strict: bool) -> Result<bool, Abrupt>
     if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
-        if s.stack[f].strict
+        if strict
             return Err(raise(s, ErrorClass.TypeError, "Cannot delete property 'length' of an array"))
         return Ok(false)
-    if key.is_index() and realm_try(s, s.realm.object_is_array(object))?
-        realm_try(s, s.realm.object_delete_element(object, key.id()))?
-        return Ok(true)
     let done: bool = realm_try(s, s.realm.object_delete(object, key))?
-    if not done and s.stack[f].strict
+    if not done and strict
         return Err(raise(s, ErrorClass.TypeError, "Cannot delete a non-configurable property"))
     Ok(done)
 
@@ -1853,9 +2251,13 @@ fn has_property<H: Host>(s: @&VmState<H>, key: Value, target: Value) -> Result<b
         return Err(raise(s, ErrorClass.TypeError,
                                "Cannot use 'in' operator to search for a key in a primitive"))
     let k: PropertyKey = to_property_key(s, key)?
-    if same_key(k, s.keys.length) and realm_try(s, s.realm.object_is_array(target.payload))?
+    has_key(s, target.payload, k)
+
+# HasProperty of `key` on `object`; an array owns its `length`.
+fn has_key<H: Host>(s: @&VmState<H>, object: HeapHandle, key: PropertyKey) -> Result<bool, Abrupt>
+    if same_key(key, s.keys.length) and realm_try(s, s.realm.object_is_array(object))?
         return Ok(true)
-    realm_try(s, s.realm.object_has(target.payload, k))
+    realm_try(s, s.realm.object_has(object, key))
 
 # `value instanceof target`: walk `value`'s prototype chain for
 # `target.prototype`.
@@ -1863,6 +2265,9 @@ fn instance_of<H: Host>(s: @&VmState<H>, value: Value, target: Value) -> Result<
     if not s.realm.is_function_value(target)
         return Err(raise(s, ErrorClass.TypeError,
                                "Right-hand side of 'instanceof' is not callable"))
+    match s.realm.bound_slots(target)
+        Some(slots) => return instance_of(s, value, slots.target)
+        None => pass
     if value.tag != ValueTag.Object
         return Ok(false)
     let wanted: Value = get_value(s, target, s.keys.prototype)?
@@ -2074,11 +2479,9 @@ fn key_code(key: PropertyKey) -> i64
     let kind: i64 = if key.is_index() then 1 else 0
     key.id() * 2 + kind
 
-# An element is enumerable; a named property is when its attributes say so.
+# True when the own property `key` of `holder` is enumerable.
 fn is_enumerable<H: Host>(s: @&VmState<H>, holder: HeapHandle,
                           key: PropertyKey) -> Result<bool, Abrupt>
-    if key.is_index()
-        return Ok(true)
     match realm_try(s, s.realm.object_attributes(holder, key))?
         Some(attributes) => Ok(attributes.enumerable)
         None => Ok(false)
@@ -2110,6 +2513,19 @@ fn store_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: u16,
         return Err(raise(s, ErrorClass.ReferenceError, message.as_view()))
     set_value(s, f, Value.from_object(global), key, value)
 
+# A script's `var` or function name: a writable, enumerable,
+# non-configurable property of the global object holding undefined, unless
+# the global object already has the property.
+fn declare_global_var<H: Host>(s: @&VmState<H>, code_index: i64,
+                               index: u16) -> Result<(), Abrupt>
+    let text: StrView = text_of(s, code_index, index)?
+    let key: PropertyKey = name_key(s, text)?
+    let global: HeapHandle = s.globals.global()
+    if realm_try(s, s.realm.object_has_own(global, key))?
+        return Ok(())
+    let declared: Attributes = Attributes { enumerable: true, writable: true, configurable: false }
+    realm_try(s, s.realm.object_define(global, key, Value.from_undefined(), declared))
+
 # ============================================================================
 # Conversions and operators
 # ============================================================================
@@ -2125,6 +2541,7 @@ fn error_prototype<H: Host>(s: @VmState<H>, class: ErrorClass) -> HeapHandle
         ErrorClass.RangeError => s.globals.error().range_error_kind().prototype()
         ErrorClass.ReferenceError => s.globals.error().reference_error_kind().prototype()
         ErrorClass.SyntaxError => s.globals.error().syntax_error_kind().prototype()
+        ErrorClass.URIError => s.globals.error().uri_error_kind().prototype()
 
 # A fresh `class` error object with `message`, as the throw that carries it.
 fn raise<H: Host>(s: @&VmState<H>, class: ErrorClass, message: StrView) -> Abrupt
@@ -2205,8 +2622,9 @@ fn nullish_access<H: Host>(s: @&VmState<H>, target: Value, key: PropertyKey,
             format_into(@&message, "Cannot {verb} properties of {what}")
     raise(s, ErrorClass.TypeError, message.as_view())
 
-# `Name: message` for an error object, or the message alone when it has no
-# name; ToString for any other value.
+# `Name: message` for a thrown object, or the name alone when it has no
+# message; the name is its own `name`, else its constructor's, else Error.
+# ToString for any other value.
 fn uncaught_text<H: Host>(s: @&VmState<H>, value: Value) -> Result<String, Abrupt>
     if value.tag != ValueTag.Object
         let js: JSString = to_js_string(s, value)?
@@ -2217,6 +2635,14 @@ fn uncaught_text<H: Host>(s: @&VmState<H>, value: Value) -> Result<String, Abrup
     if name.tag != ValueTag.Undefined
         let units: JSString = to_js_string(s, name)?
         name_text = units.to_utf8()
+    else
+        let constructor: Value = get_value(s, value, s.keys.constructor)?
+        if constructor.tag == ValueTag.Object
+            let constructor_name: Value = get_value(s, constructor, s.keys.name)?
+            if constructor_name.tag == ValueTag.String
+                let units: JSString = to_js_string(s, constructor_name)?
+                if units.len() > 0
+                    name_text = units.to_utf8()
     var message_text: String = string_new()
     if message.tag != ValueTag.Undefined
         let units: JSString = to_js_string(s, message)?
