@@ -303,7 +303,13 @@ def test_release_make_wiring():
     pack = text.split("\ndefine PACK_IMAGE\n", 1)[1].split("\nendef\n", 1)[0]
     assert "$(DEVBOX_INITRAMFS)" in pack and "--test-dir" not in pack
     assert _recipe(text, "$(RELEASE_TAR)") == "\t$(call PACK_IMAGE,)\n"
-    assert _recipe(text, "$(INDIUM_TAR)") == "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST))\n"
+    # The test tar adds the test layer and the image viewer gate's fixture
+    # pictures; the shipped tar carries neither.
+    assert _recipe(text, "$(INDIUM_TAR)") == (
+        "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES))\n"
+    )
+    assert "IMGVIEW_GATE" not in pack
+    assert "IMGVIEW_GATE" not in text.split("\n$(RELEASE_TAR):", 1)[1].split("\n\n", 1)[0]
     assert "$(RELEASE_TAR)" in _recipe(text, "$(EC2_DISK)")
     assert "EC2_INITRAMFS" not in text
     assert "dist/" in (ROOT / ".gitignore").read_text().splitlines()
