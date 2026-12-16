@@ -1256,15 +1256,16 @@ out="$(bash "$TR" show 2>&1)"; has "$out" "no train built" "and leaves no train"
 fetch; git -C "$M" checkout -q main
 two ra s/ra; bash "$TR" build "ra1:$c1" "ra2:$c2" >/dev/null 2>&1; t1="$(tipn 1)"
 l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"
-eq "$(bash "$TR" pending)" "FAIL train 1 n=2 tip=${t1:0:12} (red): fix forward on its tip, or eject: train.sh fail $l1" \
-    "a red train with nothing after its verdict is FAIL: fix forward on its tip"
+eq "$(bash "$TR" pending)" "FAIL train 1 n=2 tip=${t1:0:12} last=${t1:0:12} (red): fix forward on the last tail, or eject: train.sh fail $l1" \
+    "a red train with nothing after its verdict is FAIL: fix forward on the last tail"
 out="$(bash "$TR" gate --next 2>&1)"; rc=$?
-[[ $rc -ne 0 && -z "$(specof)" ]] && has "$out" "fix forward on its tip" "gate --next will not gate a red train again" \
+[[ $rc -ne 0 && -z "$(specof)" ]] && has "$out" "fix forward on the last train's tail" "gate --next will not gate a red train again" \
     || bad "gate --next will not gate a red train again (rc=$rc, spec: $(specof))"
 two rq s/rq; bash "$TR" build --next "rq1:$c1" "rq2:$c2" >/dev/null 2>&1
 st2="$(git -C "$T/train-2" rev-parse --absolute-git-dir)/RZ_TRAIN"
 sed -i "s/^BUILT=.*/BUILT=$(( $(stat -c %Y "$l1") - 5 ))/" "$st2"
 has "$(bash "$TR" pending)" "^FAIL train 1 " "a train stacked before the red verdict holds no fix: still FAIL"
+has "$(bash "$TR" pending)" "^FAIL train 1 n=2 tip=${t1:0:12} last=$(tipn 2 | cut -c1-12) " "and FAIL names the last train's tail for the fix, not the red tip"
 touch -d "@$(( $(date +%s) - 10 ))" "$l1"
 two rb s/rb; out="$(bash "$TR" build --next "rb1:$c1" "rb2:$c2" 2>&1)"; t2="$(tipn 2)"
 has "$out" "^TRAIN 2 base=${t1:0:12} .*n=4 gate=needed" "the fix stacks on the kept red train, with the cars already stacked there"
@@ -1490,10 +1491,10 @@ cars yf 2; bash "$TR" build "${items[@]}" >/dev/null 2>&1
 l1="$(bash "$TR" gate)"; running "$l1"
 cars yg 2; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t2="$(tipn 2)"
 l2="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>/dev/null)"; bash "$TR" wait "$l2" >/dev/null 2>&1
-eq "$(bash "$TR" pending)" "FAIL train 2 n=2 tip=${t2:0:12} (red): fix forward on its tip, or eject: train.sh fail $l2" \
+eq "$(bash "$TR" pending)" "FAIL train 2 n=2 tip=${t2:0:12} last=${t2:0:12} (red): fix forward on the last tail, or eject: train.sh fail $l2" \
     "a red deepest train is FAIL, never a bisect prefix"
 out="$(bash "$TR" gate 2>&1)"; rc=$?
-[[ $rc -ne 0 ]] && has "$out" "fix forward on its tip" "plain gate refuses a red deepest train" \
+[[ $rc -ne 0 ]] && has "$out" "fix forward on the last train's tail" "plain gate refuses a red deepest train" \
     || bad "plain gate refuses a red deepest train (rc=$rc)"
 out="$(bash "$TR" gate --next 2>&1)"; rc=$?
 [[ $rc -ne 0 && -z "$(specn 1)" ]] && ok "gate --next gates no shorter prefix under a red train" \
@@ -1519,9 +1520,9 @@ l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"; backdate "$l1"
 fx="$(room uhfix s/uhfix FIX "$t1")"; fetch; git -C "$M" checkout -q main
 bash "$TR" build --next "uhfix:$fx" >/dev/null 2>&1
 l2="$(RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>/dev/null)"; bash "$TR" wait "$l2" >/dev/null 2>&1
-has "$(bash "$TR" pending)" "^FAIL train 2 n=1 tip=${fx:0:12} \(red\)" "a red fix is FAIL on its own tip"
+has "$(bash "$TR" pending)" "^FAIL train 2 n=1 tip=${fx:0:12} last=${fx:0:12} \(red\)" "a red fix is FAIL on its own tip"
 out="$(bash "$TR" fail "$l2" 2>&1)"; has "$out" "^HELD +uhfix " "fail ejects the red fix"
-has "$(bash "$TR" pending)" "^FAIL train 1 n=2 tip=${t1:0:12} \(red\)" "the red train below is FAIL again"
+has "$(bash "$TR" pending)" "^FAIL train 1 n=2 tip=${t1:0:12} last=${t1:0:12} \(red\)" "the red train below is FAIL again"
 out="$(bash "$TR" fail "$l1" 2>&1)"; has "$out" "^HELD +uh1 " "and fail ejects it"
 has "$(bash "$TR" show 2>&1)" "no train built" "leaving no train"
 
