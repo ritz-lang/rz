@@ -114,6 +114,7 @@ import system.nicmap { MapError, map_virtio_regs, dma_run, virtio_dma_runs }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
+import svc.svc_control { control_seed_of }
 import system.netd_control { ControlLink, open_control, serve_control }
 import system.netd_rehearse { REHEARSE_FLAG, EXIT_USAGE, rehearsal_args }
 
@@ -967,7 +968,11 @@ fn run_once<N: Queue + NicControl + FirstDma + LinkLog>(
         poll(svc, poller)?
     park(svc)
 
-fn serve<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> i32
+# `control`: the seed svcd named as its control page (`--control SEED`),
+# None when the kernel started netd.
+fn serve<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
+) -> i32
     # netd owns /sys/net: the kernel forwards reads under it here.
     match register_sysfs()
         Ok(_) => print("[netd] /sys/net registered\n")
@@ -975,7 +980,9 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock,
     let hz: u64 = g_service.tsc_hz
     # The server a lease's DHCP option 42 does not override.
     svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
-    g_control = open_control()
+    g_control = match control
+        Some(seed) => open_control(seed)
+        None => None
     match g_control
         Some(_) => print("[netd] control page from svcd\n")
         None => pass
@@ -990,7 +997,9 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock,
 
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
-fn run<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, ShmWake>) -> i32
+fn run<N: Queue + NicControl + FirstDma + LinkLog>(
+    svc: @&NetSvc<N, NetdClock, ShmWake>, control: Option<u32>
+) -> i32
     # The ports must be unpredictable or the service must not start: a CPU
     # without RDSEED/RDRAND fails here, naming the syscall that refused.
     let seed: u32 = match random_seed()
@@ -1007,7 +1016,7 @@ fn run<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock, S
         if take_over(svc, seed)
             break
     print("[netd] ready: generation 2 published\n")
-    serve(svc)
+    serve(svc, control)
 
 fn init_failed(e: InitError) -> i32
     let code: i32 = init_status(e)
@@ -1024,6 +1033,7 @@ pub fn main(args: Span<StrView>) -> i32
             let why = e.describe()
             print("[netd] {why.as_view()}: usage: netd [{REHEARSE_FLAG} [--state LEN]]\n")
             return EXIT_USAGE
+    let control: Option<u32> = control_seed_of(args)
     let choice: NicChoice = match bring_up()
         Ok(c) => c
         Err(e) => return init_failed(e)
@@ -1032,13 +1042,13 @@ pub fn main(args: Span<StrView>) -> i32
     match choice
         NicChoice.Virtio(w) =>
             match virtio_up(w)
-                Ok(_) => run<VirtioNic>(@&g_virtio)
+                Ok(_) => run<VirtioNic>(@&g_virtio, control)
                 Err(e) => init_failed(e)
         NicChoice.E1000e(w) =>
             match e1000e_up(w)
-                Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e)
+                Ok(_) => run<E1000eNic<MmioRegs>>(@&g_e1000e, control)
                 Err(e) => init_failed(e)
         NicChoice.Igb(w) =>
             match igb_up(w)
-                Ok(_) => run<IgbNic<MmioRegs>>(@&g_igb)
+                Ok(_) => run<IgbNic<MmioRegs>>(@&g_igb, control)
                 Err(e) => init_failed(e)
