@@ -17,7 +17,7 @@ import goliath.uberblock { Uberblock, uberblock_slot }
 import goliath.uberblock_ring { ring_import }
 import goliath.file_data { file_create, file_write, file_unlink }
 import goliath.file_records { FileError, extent_of }
-import test.support.sim_device { SIM_SECTOR_SIZE }
+import test.support.sim_device { SIM_SECTOR_SIZE, SimImage }
 import test.support.sim_labels { SimLabels, sim_labels }
 import test.support.file_volume { owner, at, bytes_of, same }
 import test.support.sim_pool {
@@ -321,4 +321,71 @@ fn test_pool_open_refuses_an_empty_set_and_devices_with_no_label() -> i32
                 _ =>
                     assert false, "NoLabel"
             assert why.message().eq("no label of any device verifies"), "named"
+    0
+
+# Groups a mirror side misses while it is away.
+const AWAY_GROUPS: i64 = 3
+
+# A Mirror(2) pool whose side `side` holds what it held after the pool's
+# first group, as a disk taken away then that missed the AWAY_GROUPS the
+# other side committed, and the txg of the newest.
+struct StaleMirror
+    g: Groups<PoolDevices<SimLabels>, PoolSpace>
+    txg: u64
+
+[[test_helper]]
+fn stale_mirror(side: i64) -> StaleMirror
+    var g = opened(formatted_set(2))
+    file_of(@&g, 2, 9000, 0)
+    file_of(@&g, 3, 5000, 0)
+    commit(@&g)
+    let img: SimImage = g.device().device(side).sim.snapshot()
+    var txg: u64 = 0
+    for round in 1..AWAY_GROUPS + 1
+        file_of(@&g, 2, 9000, round)
+        file_of(@&g, 10 + round as u64, 5000, round)
+        txg = commit(@&g)
+    g.device().device(side).sim.return_stale(@img)
+    StaleMirror { g: g, txg: txg }
+
+# Every file `stale_mirror` wrote reads back as the newest state has it.
+[[test_helper]]
+fn reads_newest(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    same(@contents(g, 2), @bytes_of(9000, AWAY_GROUPS))
+    same(@contents(g, 3), @bytes_of(5000, 0))
+    for round in 1..AWAY_GROUPS + 1
+        same(@contents(g, 10 + round as u64), @bytes_of(5000, round))
+
+[[test]]
+fn test_pool_open_resilvers_a_side_that_returned_stale() -> i32
+    for side in 0..2
+        let stale: StaleMirror = stale_mirror(side)
+        var g = opened(stale.g.close().close())
+        match g.last_committed()
+            Some(c) =>
+                assert c.txg == stale.txg, "the newest state, from the side that stayed"
+            None =>
+                assert false, "a committed state"
+        checks_clean(g.device().all())
+        reads_newest(@&g)
+        assert g.device().read_findings().len == 0, "no read met a stale copy"
+        file_of(@&g, 20, 100, 9)
+        commit(@&g)
+        checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_pool_reads_of_a_side_gone_stale_under_an_open_pool_fail_verification_and_fall_back() -> i32
+    var stale: StaleMirror = stale_mirror(0)
+    reads_newest(@&stale.g)
+    let found: [Finding] = stale.g.device().read_findings()
+    assert found.len > 0, "reads met the stale side"
+    for i in 0..found.len
+        match found[i]
+            Finding.Node(d, _, _) =>
+                assert d == 0, "only the stale side"
+            Finding.Record(d, _) =>
+                assert d == 0, "only the stale side"
+            _ =>
+                assert false, "a copy that does not verify"
     0

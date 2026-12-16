@@ -15,7 +15,9 @@ import goliath.format { HASH_LEN, SECTOR_SIZE, UBERBLOCK_SLOTS, LABEL_COUNT }
 import goliath.ref { HASH_ALG_BLAKE3 }
 import goliath.uberblock { Uberblock, uberblock_slot, uberblock_decode }
 import goliath.uberblock_ring { RingError, ring_slot_byte }
-import test.support.sim_device { SimDevice, SIM_UNLIMITED, SIM_NO_ROT, sim_new }
+import test.support.sim_device {
+    SimDevice, SimImage, IoError, Lasting, WriteAim, SIM_UNLIMITED, SIM_NO_ROT, sim_new
+}
 import test.support.volume {
     Volume, VolumeError, MIRROR_SIDES, RECORD_HEADER, VOLUME_SECTORS, record_byte
 }
@@ -649,4 +651,103 @@ fn test_sim_power_loss_after_a_lying_flush_drops_what_it_claimed() -> i32
     assert first_byte(@&dev, 4) == 5, "the cache still shows it"
     dev.power_loss()
     assert first_byte(@&dev, 4) == 0, "the media never had it"
+    0
+
+# A sector whose bytes are all `b`.
+fn sector_of(b: u8) -> [512]u8
+    [b; 512]
+
+[[test]]
+fn test_sim_read_failure_once_fails_the_next_read_of_the_range_only() -> i32
+    var dev: SimDevice = sim_new(16)
+    let sector: [512]u8 = sector_of(3)
+    assert dev.write(5, @sector).is_ok(), "write"
+    dev.fail_reads(4, 2, Lasting.Once)
+    var two: [1024]u8 = [0; 1024]
+    match dev.read(3, @two)
+        Ok(_) =>
+            assert false, "a read that touches the range fails"
+        Err(why) =>
+            match why
+                IoError.Failed => pass
+                _ =>
+                    assert false, "Failed"
+    assert first_byte(@&dev, 5) == 3, "the next read of it succeeds"
+    assert first_byte(@&dev, 6) == 0, "a sector past the range reads"
+    0
+
+[[test]]
+fn test_sim_read_failure_for_good_fails_every_read_until_cleared() -> i32
+    var dev: SimDevice = sim_new(16)
+    let sector: [512]u8 = sector_of(4)
+    assert dev.write(8, @sector).is_ok(), "write"
+    dev.fail_reads(8, 1, Lasting.ForGood)
+    var back: [512]u8 = [0; 512]
+    for _ in 0..3
+        assert dev.read(8, @back).is_err(), "every read fails"
+    assert dev.write(8, @sector).is_ok(), "a write still lands"
+    assert dev.read(8, @back).is_err(), "and does not heal the sector"
+    assert first_byte(@&dev, 7) == 0, "the sector before reads"
+    assert first_byte(@&dev, 9) == 0, "the sector after reads"
+    dev.clear_read_faults()
+    assert first_byte(@&dev, 8) == 4, "cleared, it reads its bytes"
+    0
+
+[[test]]
+fn test_sim_misdirected_write_lands_elsewhere_and_its_own_sectors_keep_old_bytes() -> i32
+    var dev: SimDevice = sim_new(16)
+    let old: [512]u8 = sector_of(1)
+    let new: [512]u8 = sector_of(2)
+    assert dev.write(3, @old).is_ok(), "the old bytes"
+    dev.misdirect(WriteAim.Call(2), 12)
+    assert dev.write(0, @new).is_ok(), "the first write call lands where aimed"
+    assert dev.write(3, @new).is_ok(), "the second claims success"
+    assert dev.write_count() == 3, "every call counts"
+    assert first_byte(@&dev, 0) == 2, "the first landed at its own sector"
+    assert first_byte(@&dev, 3) == 1, "the second's own sector keeps its old bytes"
+    assert first_byte(@&dev, 12) == 2, "its bytes landed at the chosen sector"
+    assert dev.write(3, @new).is_ok(), "the third"
+    assert first_byte(@&dev, 3) == 2, "lands where aimed: one call was misdirected"
+    0
+
+[[test]]
+fn test_sim_misdirected_write_aimed_at_a_sector_takes_the_next_write_there() -> i32
+    var dev: SimDevice = sim_new(16)
+    var two: [1024]u8 = [0; 1024]
+    for i in 0..1024
+        two[i] = 6
+    dev.misdirect(WriteAim.Lba(4), 10)
+    let other: [512]u8 = sector_of(5)
+    assert dev.write(2, @other).is_ok(), "a write elsewhere"
+    assert first_byte(@&dev, 2) == 5, "is not the one aimed at"
+    assert dev.write(4, @two).is_ok(), "the write to sector 4"
+    assert first_byte(@&dev, 4) == 0, "missed sector 4"
+    assert first_byte(@&dev, 5) == 0, "and the rest of its run"
+    assert first_byte(@&dev, 10) == 6, "landed at 10"
+    assert first_byte(@&dev, 11) == 6, "the whole run"
+    assert dev.write(4, @two).is_ok(), "the next write to sector 4"
+    assert first_byte(@&dev, 4) == 6, "lands there"
+    0
+
+[[test]]
+fn test_sim_return_stale_holds_the_snapshot_as_a_disk_that_missed_every_write() -> i32
+    var dev: SimDevice = sim_new(16)
+    let first: [512]u8 = sector_of(1)
+    let later: [512]u8 = sector_of(2)
+    assert dev.write(3, @first).is_ok(), "write"
+    assert dev.flush().is_ok(), "flush"
+    assert dev.write(4, @first).is_ok(), "an unflushed write"
+    let img: SimImage = dev.snapshot()
+    dev.set_offline(true)
+    dev.set_offline(false)
+    assert dev.write(3, @later).is_ok(), "a later write"
+    assert dev.write(6, @later).is_ok(), "to a new sector"
+    assert dev.flush().is_ok(), "flushed"
+    dev.set_offline(true)
+    dev.return_stale(@img)
+    assert first_byte(@&dev, 3) == 1, "the sector holds what the snapshot held"
+    assert first_byte(@&dev, 6) == 0, "a sector written since holds nothing"
+    assert first_byte(@&dev, 4) == 0, "an unflushed write was never durable"
+    dev.power_loss()
+    assert first_byte(@&dev, 3) == 1, "the stale bytes are the durable ones"
     0
