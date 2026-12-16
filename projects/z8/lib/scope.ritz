@@ -11,6 +11,10 @@
 # A `let` or `const` slot starts in the temporal dead zone: a read or a
 # write before its InitBinding is the ReferenceError the VM throws, and a
 # write to an initialized `const` is the TypeError.
+#
+# A sloppy function's mapped parameter (ECMA-262 §10.4.4) is a Mapped slot:
+# its value is the arguments object, which holds the parameter, so a load or
+# a store hands the caller the link to read or write through.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -26,6 +30,7 @@ pub enum SlotState
     Constant                    # an initialized `const`
     UninitializedReadOnly       # a function expression's own name, before InitBinding
     ReadOnly                    # a function expression's own name
+    Mapped(i64)                 # a mapped parameter, held by the arguments object at this index
 
 # What DeclareBinding's kind operand asks for. The wire codes are the
 # compiler's: 0 initialized, 1 let, 2 const, 3 a function expression's own
@@ -43,6 +48,17 @@ pub enum ScopeError
     TemporalDeadZone            # the binding is not initialized yet
     AssignToConstant            # a write to an initialized `const`
     AssignToReadOnly            # a write to a function expression's own name
+
+# A mapped parameter: the arguments object holding it and its index there.
+pub struct ArgumentLink
+    arguments: Value
+    index: i64
+
+# What a load found: the slot's own value, or the link to the parameter a
+# mapped slot stands for.
+pub enum Held
+    Value(Value)
+    Parameter(ArgumentLink)
 
 struct Slot
     value: Value
@@ -167,37 +183,54 @@ impl ScopeArena
             SlotState.Uninitialized => SlotState.Live
             SlotState.UninitializedReadOnly => SlotState.ReadOnly
             SlotState.ReadOnly => SlotState.ReadOnly
+            SlotState.Mapped(_) => SlotState.Live
         self.records[scope].slots.set(slot, Slot { value: value, state: state })
         Ok(())
 
-    # The value of `slot` in the record `depth` steps out from `scope`.
+    # Make `slot` of `scope` the parameter `arguments` holds at `index`.
+    pub fn map_parameter(self: @&ScopeArena, scope: i64, slot: i64, arguments: Value,
+                         index: i64) -> Result<(), ScopeError>
+        self.check(scope, slot)?
+        let mapped: Slot = Slot { value: arguments, state: SlotState.Mapped(index) }
+        self.records[scope].slots.set(slot, mapped)
+        Ok(())
+
+    # The value of `slot` in the record `depth` steps out from `scope`, or
+    # the link to read a mapped parameter through.
     pub fn load(self: @ScopeArena, scope: i64, depth: i64,
-                slot: i64) -> Result<Value, ScopeError>
+                slot: i64) -> Result<Held, ScopeError>
         let at: i64 = self.walk(scope, depth)?
         self.check(at, slot)?
         let held: Slot = self.records[at].slots[slot]
         match held.state
-            SlotState.Live => Ok(held.value)
-            SlotState.Constant => Ok(held.value)
-            SlotState.ReadOnly => Ok(held.value)
+            SlotState.Live => Ok(Held.Value(held.value))
+            SlotState.Constant => Ok(Held.Value(held.value))
+            SlotState.ReadOnly => Ok(Held.Value(held.value))
+            SlotState.Mapped(index) =>
+                Ok(Held.Parameter(ArgumentLink { arguments: held.value, index: index }))
             SlotState.UninitializedReadOnly => Err(ScopeError.TemporalDeadZone)
             SlotState.Uninitialized => Err(ScopeError.TemporalDeadZone)
             SlotState.UninitializedConst => Err(ScopeError.TemporalDeadZone)
 
     # Assign `value` to `slot` in the record `depth` steps out from `scope`.
+    # A mapped parameter's slot keeps its link and returns it, for the
+    # caller to assign through.
     pub fn store(self: @&ScopeArena, scope: i64, depth: i64, slot: i64,
-                 value: Value) -> Result<(), ScopeError>
+                 value: Value) -> Result<Option<ArgumentLink>, ScopeError>
         let at: i64 = self.walk(scope, depth)?
         self.check(at, slot)?
-        match self.records[at].slots[slot].state
+        let held: Slot = self.records[at].slots[slot]
+        match held.state
             SlotState.Live => pass
+            SlotState.Mapped(index) =>
+                return Ok(Some(ArgumentLink { arguments: held.value, index: index }))
             SlotState.Constant => return Err(ScopeError.AssignToConstant)
             SlotState.ReadOnly => return Err(ScopeError.AssignToReadOnly)
             SlotState.UninitializedReadOnly => return Err(ScopeError.TemporalDeadZone)
             SlotState.Uninitialized => return Err(ScopeError.TemporalDeadZone)
             SlotState.UninitializedConst => return Err(ScopeError.TemporalDeadZone)
         self.records[at].slots.set(slot, Slot { value: value, state: SlotState.Live })
-        Ok(())
+        Ok(None)
 
     fn walk(self: @ScopeArena, scope: i64, depth: i64) -> Result<i64, ScopeError>
         var at: i64 = scope

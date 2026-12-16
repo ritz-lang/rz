@@ -66,6 +66,7 @@ pub enum ObjectError
     NeedsCall           # the property is an accessor: the caller must call it
     OutOfMemory         # a table could not grow
     NotADate            # the object has no [[DateValue]] internal slot
+    NotAParameter       # the index names no parameter of a mapped arguments object
 
 impl ObjectError
     # A sentence naming the failure, for a diagnostic.
@@ -82,6 +83,7 @@ impl ObjectError
             NeedsCall => "the property is an accessor and must be called"
             OutOfMemory => "the object table is out of memory"
             NotADate => "the object is not a Date"
+            NotAParameter => "the index names no parameter of an arguments object"
 
 # An array's length internal slot, kept apart from ordinary properties.
 pub struct ArraySlots
@@ -95,6 +97,24 @@ pub struct BoundSlots
     this: Value
     arguments: Value
 
+# A mapped arguments object's [[ParameterMap]] (ECMA-262 §10.4.4). Index `i`
+# below `count` stays mapped to parameter `i` until a delete, an accessor or a
+# read-only define unmaps it. While mapped, the parameter's value is the
+# element itself; once unmapped, the internal object `saved` holds the
+# parameter's value at `i`, so an element of `saved` is what marks an index
+# unmapped.
+pub struct ArgumentsSlots
+    count: i64
+    saved: HeapHandle
+
+# Where an index of an object keeps its parameter: a mapped index in the
+# element itself, an unmapped one in the saved-values object; an index of
+# any other object, or past the parameters, has no parameter.
+enum Mapping
+    Mapped(HeapHandle)          # the saved-values object, for an unmap to fill
+    Unmapped(HeapHandle)        # the saved-values object holding the parameter
+    NoParameter
+
 # The kind-specific part of an object. A match over it is how a caller tells
 # an array's length from an ordinary property.
 pub enum InternalSlots
@@ -105,6 +125,7 @@ pub enum InternalSlots
     Bound(BoundSlots)       # a function Function.prototype.bind made
     Error                   # [[ErrorData]]: an object an error constructor made
     Date(f64)               # [[DateValue]]: the time value, NaN for an invalid date
+    Arguments(ArgumentsSlots)   # a mapped arguments object
 
 # What [[Get]] found: the value, or the getter to call with the receiver.
 pub enum PropertyRead
@@ -198,6 +219,7 @@ fn array_length_slot(entry: @Object) -> Option<i64>
         InternalSlots.Primitive(_) => None
         InternalSlots.Bound(_) => None
         InternalSlots.Date(_) => None
+        InternalSlots.Arguments(_) => None
 
 # True for an array (it has a length internal slot).
 fn object_is_array(entry: @Object) -> bool
@@ -209,6 +231,7 @@ fn object_is_array(entry: @Object) -> bool
         InternalSlots.Primitive(_) => false
         InternalSlots.Bound(_) => false
         InternalSlots.Date(_) => false
+        InternalSlots.Arguments(_) => false
 
 # True for a function object (it has a [[Call]] internal slot).
 fn object_is_function(entry: @Object) -> bool
@@ -220,6 +243,7 @@ fn object_is_function(entry: @Object) -> bool
         InternalSlots.Error => false
         InternalSlots.Primitive(_) => false
         InternalSlots.Date(_) => false
+        InternalSlots.Arguments(_) => false
 
 # The array slots of an array, or None for an object without them.
 fn array_slots(entry: @Object) -> Option<ArraySlots>
@@ -231,6 +255,7 @@ fn array_slots(entry: @Object) -> Option<ArraySlots>
         InternalSlots.Primitive(_) => None
         InternalSlots.Bound(_) => None
         InternalSlots.Date(_) => None
+        InternalSlots.Arguments(_) => None
 
 # True when `key` is the name an array's length answers to.
 fn is_length_key(key: PropertyKey, length_key: Option<PropertyKey>) -> bool
@@ -742,8 +767,29 @@ impl ObjectStore
     # An index key holds only a plain writable data element; any other
     # descriptor for one is ElementAttributes. Changing a fast property's
     # attributes or kind moves the object to the dictionary.
+    #
+    # On a mapped arguments object (§10.4.4.2) a define at a mapped index
+    # also reaches its parameter, and an accessor or a read-only define
+    # unmaps the index, leaving the parameter the value it had.
     pub fn define_own(self: @&ObjectStore, target: HeapHandle, key: PropertyKey,
                       desc: PropertyDescriptor) -> Result<(), ObjectError>
+        if not key.is_index()
+            return self.define_ordinary(target, key, desc)
+        let index: i64 = key.id()
+        let saved: HeapHandle = match self.mapping(target, index)?
+            Mapping.Mapped(found) => found
+            Mapping.Unmapped(_) => return self.define_ordinary(target, key, desc)
+            Mapping.NoParameter => return self.define_ordinary(target, key, desc)
+        let before: Value = self.get_element(target, index)?
+        self.define_ordinary(target, key, desc)?
+        if desc.is_accessor()
+            return self.unmap(saved, index, before)
+        if desc.writable.unwrap_or(true)
+            return Ok(())
+        self.unmap(saved, index, desc.value.unwrap_or(before))
+
+    fn define_ordinary(self: @&ObjectStore, target: HeapHandle, key: PropertyKey,
+                       desc: PropertyDescriptor) -> Result<(), ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
         if is_length_key(key, self.length_key)
             match array_slots(entry)
@@ -924,6 +970,7 @@ impl ObjectStore
             InternalSlots.Function => Ok(None)
             InternalSlots.Bound(_) => Ok(None)
             InternalSlots.Date(_) => Ok(None)
+            InternalSlots.Arguments(_) => Ok(None)
 
     # True for an object an error constructor made.
     pub fn is_error(self: @ObjectStore, target: HeapHandle) -> Result<bool, ObjectError>
@@ -944,6 +991,51 @@ impl ObjectStore
             InternalSlots.Function => Ok(None)
             InternalSlots.Primitive(_) => Ok(None)
             InternalSlots.Date(_) => Ok(None)
+            InternalSlots.Arguments(_) => Ok(None)
+
+    # A mapped arguments object linked to `prototype`, its indices below
+    # `count` mapped to the parameters of the same index.
+    pub fn create_arguments(self: @&ObjectStore, prototype: Option<HeapHandle>,
+                            count: i64) -> Result<HeapHandle, ObjectError>
+        let saved: HeapHandle = self.create(None, InternalSlots.Ordinary)?
+        let slots: ArgumentsSlots = ArgumentsSlots { count: count, saved: saved }
+        self.create(prototype, InternalSlots.Arguments(slots))
+
+    # Parameter `index` of the mapped arguments object `target`: its element
+    # while mapped, the value it kept once unmapped. NotAParameter when
+    # `target` has no such parameter.
+    pub fn parameter(self: @ObjectStore, target: HeapHandle,
+                     index: i64) -> Result<Value, ObjectError>
+        match self.mapping(target, index)?
+            Mapping.Mapped(_) => self.get_element(target, index)
+            Mapping.Unmapped(saved) => self.get_element(saved, index)
+            Mapping.NoParameter => Err(ObjectError.NotAParameter)
+
+    # Assign parameter `index` of the mapped arguments object `target`; a
+    # mapped index's element changes with it. NotAParameter when `target`
+    # has no such parameter.
+    pub fn set_parameter(self: @&ObjectStore, target: HeapHandle, index: i64,
+                         value: Value) -> Result<(), ObjectError>
+        match self.mapping(target, index)?
+            Mapping.Mapped(_) => put_element(self.object_at_mut(target)?, index, value)
+            Mapping.Unmapped(saved) => store_plain_element(self.object_at_mut(saved)?, index, value)
+            Mapping.NoParameter => Err(ObjectError.NotAParameter)
+
+    fn mapping(self: @ObjectStore, target: HeapHandle, index: i64) -> Result<Mapping, ObjectError>
+        let slots: ArgumentsSlots = match self.object_at(target)?.internal
+            InternalSlots.Arguments(found) => found
+            _ => return Ok(Mapping.NoParameter)
+        if index < 0 or index >= slots.count
+            return Ok(Mapping.NoParameter)
+        match self.object_at(slots.saved)?.elements.get(index)
+            Some(_) => Ok(Mapping.Unmapped(slots.saved))
+            None => Ok(Mapping.Mapped(slots.saved))
+
+    # Unmap `index`: from here on its parameter is `value`, apart from the
+    # element.
+    fn unmap(self: @&ObjectStore, saved: HeapHandle, index: i64,
+             value: Value) -> Result<(), ObjectError>
+        store_plain_element(self.object_at_mut(saved)?, index, value)
 
     # True when the object has a [[Call]] internal slot.
     pub fn is_function(self: @ObjectStore, target: HeapHandle) -> Result<bool, ObjectError>
@@ -961,6 +1053,7 @@ impl ObjectStore
             InternalSlots.Function => Ok(None)
             InternalSlots.Primitive(_) => Ok(None)
             InternalSlots.Bound(_) => Ok(None)
+            InternalSlots.Arguments(_) => Ok(None)
 
     # Replace a Date's [[DateValue]] with `time`; NotADate for any other object.
     pub fn set_date_value(self: @&ObjectStore, target: HeapHandle,
@@ -968,6 +1061,7 @@ impl ObjectStore
         let entry: @&Object = self.object_at_mut(target)?
         match entry.internal
             InternalSlots.Date(_) => pass
+            InternalSlots.Arguments(_) => return Err(ObjectError.NotADate)
             InternalSlots.Ordinary => return Err(ObjectError.NotADate)
             InternalSlots.Error => return Err(ObjectError.NotADate)
             InternalSlots.Array(_) => return Err(ObjectError.NotADate)
@@ -1047,8 +1141,21 @@ impl ObjectStore
         store_plain_element(entry, index, value)
 
     # Delete element `index`, leaving a hole; the length is unchanged. False
-    # when the element is not configurable.
+    # when the element is not configurable. Deleting a mapped index of an
+    # arguments object unmaps it (§10.4.4.5).
     pub fn delete_element(self: @&ObjectStore, target: HeapHandle,
+                          index: i64) -> Result<bool, ObjectError>
+        let saved: HeapHandle = match self.mapping(target, index)?
+            Mapping.Mapped(found) => found
+            Mapping.Unmapped(_) => return self.delete_own_element(target, index)
+            Mapping.NoParameter => return self.delete_own_element(target, index)
+        let before: Value = self.get_element(target, index)?
+        let deleted: bool = self.delete_own_element(target, index)?
+        if deleted
+            self.unmap(saved, index, before)?
+        Ok(deleted)
+
+    fn delete_own_element(self: @&ObjectStore, target: HeapHandle,
                           index: i64) -> Result<bool, ObjectError>
         let entry: @&Object = self.object_at_mut(target)?
         match entry.element_slots.get(index)
@@ -1093,6 +1200,7 @@ impl ObjectStore
             InternalSlots.Array(_) => pass
             InternalSlots.Function => pass
             InternalSlots.Date(_) => pass
+            InternalSlots.Arguments(slots) => out.push(Value.from_object(slots.saved))
         for i in 0..entry.slots.len
             push_content(@entry.slots[i], out)
         var it = entry.dictionary.iter()

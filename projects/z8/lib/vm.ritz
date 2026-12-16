@@ -91,9 +91,16 @@ import lib.native {
 }
 import lib.object { BoundSlots, MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
 import lib.parse { ParsedScript, parse_script }
-import lib.property { PropertyDescriptor }
-import lib.scope { DeclareKind, ScopeArena, ScopeError }
-import lib.shape { Attributes, PropertyKey, attributes_data, attributes_fixed, attributes_hidden }
+import lib.property { AccessorPair, PropertyDescriptor }
+import lib.scope { ArgumentLink, DeclareKind, Held, ScopeArena, ScopeError }
+import lib.shape {
+    Attributes,
+    PropertyKey,
+    attributes_accessor,
+    attributes_data,
+    attributes_fixed,
+    attributes_hidden
+}
 import lib.string { JSString }
 import lib.validate { EarlyError, Strictness, validate }
 import lib.value { HeapHandle, Value, ValueTag }
@@ -856,6 +863,7 @@ fn family_of(op: Opcode) -> Family
         Opcode.LoadGlobal => Family.Binding
         Opcode.StoreGlobal => Family.Binding
         Opcode.DeclareGlobalVar => Family.Binding
+        Opcode.MapParameter => Family.Binding
         Opcode.LoadThis => Family.Load
         Opcode.MakeClosure => Family.Load
         Opcode.DefineGetterConst => Family.Property
@@ -991,7 +999,7 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         Opcode.LoadThis => s.stack[f].this
         Opcode.LoadCallee => s.stack[f].callee
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
-        Opcode.CreateArguments => arguments_object(s, f)?
+        Opcode.CreateArguments => arguments_object(s, f, insn.b != 0)?
         Opcode.ArgumentsArray => arguments_array(s, f, insn.b as i64)?
         Opcode.MakeMethod =>
             let home: HeapHandle = object_handle(get_reg(s, f, insn.c as i64)?)?
@@ -1015,20 +1023,31 @@ fn arguments_array<H: Host>(s: @&VmState<H>, f: i64, first: i64) -> Result<Value
         realm_try(s, s.realm.object_set_element(array, i - first, arg))?
     Ok(Value.from_object(array))
 
-# The `arguments` of frame `f`: an ordinary object holding each argument
-# under its index, with a hidden `length` and `callee`. Changing it does not
-# change the parameters.
-fn arguments_object<H: Host>(s: @&VmState<H>, f: i64) -> Result<Value, Abrupt>
-    let object: HeapHandle = realm_try(s, s.realm.new_object_with(s.realm.object_prototype()))?
+# The `arguments` of frame `f`, each argument under its index with a hidden
+# `length` (ECMA-262 §10.4.4.6-7). A mapped object's `callee` is the
+# function and MapParameter links its indices to the parameters; an unmapped
+# one's `callee` is the %ThrowTypeError% accessor.
+fn arguments_object<H: Host>(s: @&VmState<H>, f: i64, mapped: bool) -> Result<Value, Abrupt>
     let count: i64 = s.stack[f].args.len
+    let object: HeapHandle = if mapped
+        realm_try(s, s.realm.new_arguments_object(count))?
+    else
+        realm_try(s, s.realm.new_object_with(s.realm.object_prototype()))?
     for i in 0..count
         let arg: Value = s.stack[f].args[i]
         realm_try(s, s.realm.object_define(object, PropertyKey.index(i), arg, attributes_data()))?
     let length: Value = Value.from_number(count as f64)
     realm_try(s, s.realm.object_define(object, s.keys.length, length, attributes_hidden()))?
     let callee_key: PropertyKey = PropertyKey.string(realm_try(s, s.realm.name_id("callee"))?)
-    let callee: Value = s.stack[f].callee
-    realm_try(s, s.realm.object_define(object, callee_key, callee, attributes_hidden()))?
+    if mapped
+        let callee: Value = s.stack[f].callee
+        realm_try(s, s.realm.object_define(object, callee_key, callee, attributes_hidden()))?
+    else
+        let thrower: HeapHandle = s.globals.function().thrower()
+        let poisoned: AccessorPair = AccessorPair { getter: Some(thrower), setter: Some(thrower) }
+        let hidden_fixed: Attributes = attributes_accessor(false, false)
+        let desc: PropertyDescriptor = PropertyDescriptor.accessor(poisoned, hidden_fixed)
+        realm_try(s, s.realm.object_define_own(object, callee_key, desc))?
     Ok(Value.from_object(object))
 
 # Throw, or a `try` handler's entry or exit.
@@ -1266,13 +1285,23 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
             scope_try(s, s.scopes.initialize(current, a, v))
         Opcode.LoadBinding =>
             let current: i64 = current_scope(s, f)?
-            let v: Value = scope_value(s, s.scopes.load(current, b, c))?
+            let held: Held = match s.scopes.load(current, b, c)
+                Ok(found) => found
+                Err(cause) => return Err(scope_abrupt(s, cause))
+            let v: Value = match held
+                Held.Value(found) => found
+                Held.Parameter(link) => parameter_of(s, link)?
             set_reg(s, f, a, v)
         Opcode.StoreBinding =>
             let current: i64 = current_scope(s, f)?
             let v: Value = get_reg(s, f, a)?
             match s.scopes.store(current, b, c, v)
-                Ok(_) => Ok(())
+                Ok(mapped) =>
+                    match mapped
+                        Some(link) =>
+                            let arguments: HeapHandle = object_handle(link.arguments)?
+                            realm_try(s, s.realm.object_set_parameter(arguments, link.index, v))
+                        None => Ok(())
                 Err(cause) =>
                     let ignored: bool = cause == ScopeError.AssignToReadOnly and not s.stack[f].strict
                     if ignored
@@ -1298,6 +1327,11 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
         Opcode.StoreGlobal =>
             store_global(s, f, code_index, insn.b, get_reg(s, f, a)?)
         Opcode.DeclareGlobalVar => declare_global_var(s, code_index, insn.a)
+        Opcode.MapParameter =>
+            if b >= s.stack[f].args.len
+                return Ok(())
+            let current: i64 = current_scope(s, f)?
+            scope_try(s, s.scopes.map_parameter(current, c, get_reg(s, f, a)?, b))
         _ => Err(internal("a binding step was handed another opcode"))
 
 # Pop the top frame and either deliver its value to the caller's register or,
@@ -2578,10 +2612,9 @@ fn scope_try<H: Host>(s: @&VmState<H>, result: Result<(), ScopeError>) -> Result
         Ok(_) => Ok(())
         Err(cause) => Err(scope_abrupt(s, cause))
 
-fn scope_value<H: Host>(s: @&VmState<H>, result: Result<Value, ScopeError>) -> Result<Value, Abrupt>
-    match result
-        Ok(v) => Ok(v)
-        Err(cause) => Err(scope_abrupt(s, cause))
+# The parameter a mapped slot stands for, read from its arguments object.
+fn parameter_of<H: Host>(s: @&VmState<H>, link: ArgumentLink) -> Result<Value, Abrupt>
+    realm_try(s, s.realm.object_parameter(object_handle(link.arguments)?, link.index))
 
 fn scope_abrupt<H: Host>(s: @&VmState<H>, cause: ScopeError) -> Abrupt
     match cause
