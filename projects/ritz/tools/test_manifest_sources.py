@@ -144,3 +144,17 @@ def test_test_runner_reads_package_sources(tmp_path):
     assert deps["me"].sources == ["lib"]
     assert deps["dep"].sources == ["lib"]
     assert test_runner.project_source_roots(me) == [str(me / "lib")]
+
+
+@pytest.mark.parametrize("override, want", [('["lib"]', ["lib"]), ('"lib"', ["lib"])])
+def test_test_runner_honours_a_dependency_sources_override(tmp_path, override, want):
+    # A consumer may name which of a dependency's roots it imports from;
+    # resolve.parse_dependencies (rz build) reads the override; the test
+    # runner must resolve the same namespaces.
+    sys.path.insert(0, str(RITZ / "ritz0"))
+    test_runner = importlib.import_module("test_runner")
+    dep = _pkg(tmp_path, "dep", 'sources = ["src"]\n')
+    (dep / "src").mkdir()
+    me = _pkg(tmp_path, "me",
+              f'sources = "lib"\n[dependencies]\ndep = {{ path = "{dep}", sources = {override} }}\n')
+    assert test_runner.parse_project_dependencies(me)["dep"].sources == want

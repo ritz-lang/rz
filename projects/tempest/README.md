@@ -8,9 +8,9 @@ Web browser built on the Ritz ecosystem - multi-process architecture with full H
 
 Tempest is a web browser built entirely from the Ritz ecosystem libraries. It uses a multi-process architecture where the main browser process manages tabs, navigation, and network requests, while each tab runs in an isolated child process that handles DOM ownership, JavaScript execution, and rendering.
 
-The browser delegates to dedicated ecosystem libraries for each component: Lexis parses HTML and CSS, Sage executes JavaScript, Iris computes layout and painting, Prism composites the final output to the display, cryptosec provides TLS 1.3 for HTTPS, squeeze handles content-encoding, and http implements the wire protocol.
+The browser delegates to dedicated ecosystem libraries for each component: Lexis parses HTML and CSS, z8 executes JavaScript, Iris computes layout and painting, Prism composites the final output to the display, cryptosec provides TLS 1.3 for HTTPS, squeeze handles content-encoding, and http implements the wire protocol.
 
-Tempest demonstrates the Ritz ecosystem end-to-end: from raw TCP bytes arriving via Valet, through TLS decryption (cryptosec), HTTP parsing (http), HTML/CSS parsing (Lexis), JavaScript execution (Sage), layout (Iris), and final display (Prism).
+Tempest demonstrates the Ritz ecosystem end-to-end: from raw TCP bytes arriving via Valet, through TLS decryption (cryptosec), HTTP parsing (http), HTML/CSS parsing (Lexis), JavaScript execution (z8), layout (Iris), and final display (Prism).
 
 ## Features
 
@@ -19,7 +19,7 @@ Tempest demonstrates the Ritz ecosystem end-to-end: from raw TCP bytes arriving 
 - Multi-process architecture (browser process + per-tab processes)
 - HTML5 parsing via Lexis with streaming incremental rendering
 - CSS cascade and computed styles via Lexis
-- JavaScript execution via Sage (ECMAScript engine)
+- JavaScript execution via z8 (ECMAScript engine)
 - Layout engine via Iris (block, inline, flexbox)
 - Display compositing via Prism (windows, GPU layers)
 - HTTP/1.1, HTTP/2, and HTTP/3 via http library
@@ -75,7 +75,7 @@ Neither works yet: the URL argument is ignored.
 import http { Client }
 import cryptosec { TlsContext }
 import lexis { HtmlParser }
-import sage { Engine }
+import z8.api { Engine }
 import iris { RenderEngine }
 import prism { Window }
 
@@ -91,7 +91,7 @@ pub fn main(args: Span<StrView>) -> i32
 # Tab process entry point (tab_process.ritz)
 pub fn main(args: Span<StrView>) -> i32
     let renderer = iris_connect(prism_connect())
-    let js_engine = sage_create()
+    let js_engine = z8_create()
     let parser = lexis_create(renderer, js_engine)
     let net = http_client_new()
 
@@ -108,7 +108,7 @@ Browser Process
   Tab management | Navigation | Network | UI chrome
 
 Tab Process (one per tab)
-  Lexis (parse) -> DOM (owned) <- Sage (JS)
+  Lexis (parse) -> DOM (owned) <- z8 (JS)
                      |
                   StyleEvent
                      |
@@ -127,7 +127,7 @@ Prism (display server)
 - `squeeze` - Content-Encoding (gzip, deflate)
 - `lexis` - HTML5 and CSS parsing
 - `iris` - Layout, painting, and layer compositing
-- `sage` - JavaScript engine
+- `z8` - JavaScript engine
 - `prism` - Display server and window compositor
 
 ## Status
@@ -157,8 +157,20 @@ attributes through a function with no element to read them from.
 
 The `tempest` and `tempest-tab` binaries are scaffolding: the browser and tab
 processes, the multi-process architecture and basic navigation exist in
-source, but nothing is drawn. [sage](../sage) builds but ignores its
-arguments.
+source, but nothing is drawn.
+
+`tempest-dump` runs a page's scripts through [z8](../z8) before the text
+dump, in document order: inline ones, and external ones fetched the way the
+page was (`src` resolved against its address, or beside the file). A
+script sees a DOM subset over Tempest's own document (`lib/document.ritz`,
+`lib/z8_bridge.ritz`): `document.getElementById`, `querySelector` (tag,
+`#id`, `.class` and descendant combinators), `createElement`,
+`createTextNode`, `appendChild`, `removeChild`, `textContent`,
+`getAttribute`/`setAttribute`, `addEventListener`, `dispatchEvent` and
+`click()` with bubbling, and `DOMContentLoaded`/`load` once the scripts have
+run; `console.log` goes to stderr. A script that throws or does not parse is
+reported on stderr, the rest still run and the page is dumped.
+`test/fixtures/scripts/` holds pages and their expected dumps.
 
 What each piece does with a page today, measured, and the milestones from a
 headless dump to a Prism window: [docs/BROWSER.md](docs/BROWSER.md).

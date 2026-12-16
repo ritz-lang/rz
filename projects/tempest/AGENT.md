@@ -21,7 +21,7 @@ Tempest is a complete web browser built on the Ritz ecosystem. It consumes stand
         │               │               │
         ▼               ▼               ▼
    ┌─────────┐    ┌─────────┐    ┌─────────┐
-   │  IRIS   │    │  SAGE   │    │  LEXIS  │
+   │  IRIS   │    │   Z8    │    │  LEXIS  │
    │ Render  │    │   JS    │    │HTML/CSS │
    └─────────┘    └─────────┘    └─────────┘
         │               │               │
@@ -39,7 +39,7 @@ Tempest is a complete web browser built on the Ritz ecosystem. It consumes stand
 ### Dependencies
 
 - **Iris** — Rendering engine (layout, painting, compositing)
-- **Sage** — JavaScript engine
+- **z8** — JavaScript engine (`lib/z8_bridge.ritz`)
 - **Lexis** — HTML5 and CSS parser
 - **Valet** — HTTP client for network requests
 - **Cryptosec** — TLS 1.3 for HTTPS

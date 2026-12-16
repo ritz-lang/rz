@@ -165,20 +165,23 @@ def parse_project_dependencies(project_root: Path) -> dict:
             if dep_path:
                 dep_full_path = (project_root / dep_path).resolve()
                 if dep_full_path.exists():
-                    # Read the dependency's ritz.toml for sources
+                    # The consumer's own `sources` wins, as in
+                    # resolve.parse_dependencies; else the dependency's
+                    # ritz.toml says.
                     dep_toml = dep_full_path / "ritz.toml"
-                    sources = ["src"]  # default
-                    if dep_toml.exists():
+                    sources = spec.get("sources")
+                    if isinstance(sources, str):
+                        sources = [sources]
+                    if sources is None and dep_toml.exists():
                         with open(dep_toml, "rb") as f:
                             dep_config = tomllib.load(f)
                         sources = package_sources(dep_config, ["src"])
                         # Check if sources exist, otherwise use root
                         if sources == ["src"] and not (dep_full_path / "src").is_dir():
                             sources = ["."]
-                    else:
+                    elif sources is None:
                         # No ritz.toml - check if src/ exists
-                        if not (dep_full_path / "src").is_dir():
-                            sources = ["."]
+                        sources = ["src"] if (dep_full_path / "src").is_dir() else ["."]
                     dependencies[name] = DependencyMapping(
                         name=name,
                         path=dep_full_path,
