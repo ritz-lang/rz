@@ -65,8 +65,8 @@ def test_only_a_ring1_boot_with_a_published_link_hands_the_seat_over():
     handoff is a no-op unless step 2's netd published its link."""
     body = _fn_body(_code(RING1), "net_seat_handoff")
     guard = body.index("ring1_pid == 0")
-    assert guard < body.index("netd_service_page(pid)")
-    assert "ring_driver_published()" in body[: body.index("netd_service_page(pid)")]
+    assert guard < body.index("netd_service_page(pid, @none)")
+    assert "ring_driver_published()" in body[: body.index("netd_service_page(pid, @none)")]
     assert "process_spawn_program" not in body
 
 
@@ -80,7 +80,7 @@ def test_the_address_page_is_set_up_before_pid_1_yields():
     assert "cap_kernel_grant(" in _fn_body(_code(NET_RT), "net_service_page")
     assert "service_boot_at(" in _fn_body(_code(NET_RT), "net_service_boot")
     handoff = _fn_body(_code(RING1), "net_seat_handoff")
-    _in_order(handoff, "netd_service_page(pid)", "net_handoff_arm(", "sched_yield()")
+    _in_order(handoff, "netd_service_page(pid, @none)", "net_handoff_arm(", "sched_yield()")
 
 
 @pytest.mark.unit
