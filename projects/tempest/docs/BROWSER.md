@@ -116,6 +116,8 @@ they don't wait for B3.
 - **Computed styles move to Tempest's side**, as iris/docs/DESIGN.md §11
   says: Iris is a UI toolkit; CSS boxes are lowered onto it (I9), not
   modelled inside it.
-- **z8, not sage.** Tempest keeps sage in its `ritz.toml` until B5 replaces
-  `sage_bridge` with `z8_bridge` (z8's ZM5, DESIGN.md §8.3); no new work goes
-  into sage.
+- **z8, not sage.** B5 replaced `sage_bridge` with `z8_bridge` (z8's ZM5,
+  DESIGN.md §8.3) and took sage out of Tempest's `ritz.toml`; no new work
+  goes into sage. The DOM a script sees is JavaScript (`z8_bridge`'s
+  prelude) over a few natives that pass only primitives and node ids, so
+  the engine never holds a pointer into the tree.

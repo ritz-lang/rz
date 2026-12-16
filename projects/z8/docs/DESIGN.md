@@ -691,7 +691,7 @@ z8's embedding API must therefore provide:
 | read a result | `Value` accessors (`as_number`, `as_bool`, `as_str`, `as_object`), `to_display_string` |
 | create values / globals | `Engine.make_object`, `Engine.get_property`, `Engine.set_property`, `Engine.make_string`, `Engine.make_number` |
 | call a JS function | `Engine.call(self: @&Engine, f: Value, this: Value, args: [Value]) -> Result<Value, EvalError>` |
-| native methods (DOM) | a `Host` trait method `invoke_native(self: @&Self, id: NativeId, call: NativeCall) -> NativeResult`, registered per name; the host dispatches the id to its DOM code. No raw user pointer crosses the language boundary. |
+| native methods (DOM) | `Engine.define_native(name, id)` makes a global function; a call runs the `Host` method `invoke_native(self: @&Self, id: NativeId, args: [HostValue]) -> Result<HostValue, NativeError>`, the host dispatching the id to its DOM code. A `HostValue` is a primitive, owned text or `Opaque` (any object), and a `NativeError` is thrown as a TypeError. No raw user pointer, and no object, crosses the language boundary. |
 | timers / event loop | `Engine.run_jobs()`; `Host` receives macrotask requests (`setTimeout`, `setInterval`) and fires them back |
 | teardown | `Engine.destroy` retires every handle; a stale handle is a fault, not a crash |
 | strictness / limits | `Config { max_heap_bytes, max_stack_depth, max_regexp_steps, module_goal }` |
@@ -726,7 +726,7 @@ pub enum ModuleError
     Message(StrView)        # the host's reason, shown to the script
 
 pub trait Host
-    fn invoke_native(self: @&Self, id: NativeId, call: NativeCall) -> NativeResult
+    fn invoke_native(self: @&Self, id: NativeId, args: [HostValue]) -> Result<HostValue, NativeError>
     fn resolve(self: @&Self, spec: StrView, from: StrView) -> Result<String, ModuleError>
     fn now_ms(self: @Self) -> f64
 ```
@@ -740,10 +740,12 @@ monomorphizes once per host (`types.md`: traits are static). Tempest's bridge
 implements it by matching `NativeId` to `sage_bridge`'s existing DOM
 operations; the cut-over is mechanical, and z8 never imports Tempest.
 
-Cut-over is ZM5: implement `lib/z8_bridge.ritz` against z8, point
-`projects/tempest/ritz.toml` at z8, run Tempest's tests and a real page's
-scripts, then remove sage from Tempest's dependencies. Until then Tempest
-keeps sage and z8 changes cannot break it.
+Cut-over is ZM5. As built, Tempest's `lib/z8_bridge.ritz` defines its DOM
+natives on the engine and builds `document`, elements and events in a
+JavaScript prelude over them, so objects stay inside the engine and the
+host sees only primitives and node ids; Tempest depends on z8 and no longer
+on sage, and a z8 change that breaks the embedding breaks `./rz test
+tempest`.
 
 ## 9. The bar: test262 and Node
 

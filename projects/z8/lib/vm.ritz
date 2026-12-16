@@ -85,7 +85,7 @@ import lib.convert {
 }
 import lib.fault { Abrupt, Completion, Fault }
 import lib.gc { GcMode, HeapStats, LeakError }
-import lib.host { Host }
+import lib.host { Host, HostValue, NativeError, NativeId }
 import lib.native {
     ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
     natives_bind
@@ -600,6 +600,23 @@ impl<H: Host> Vm<H>
     # Scope records live.
     pub fn live_scopes(self: @Vm<H>) -> i64
         self.state.scopes.live_count()
+
+    # Define global function `name`, whose calls the host runs as native
+    # `id`. The function is held, so it outlives a script that deletes the
+    # global.
+    pub fn define_host_native(self: @&Vm<H>, name: StrView, id: NativeId) -> Result<(), Fault>
+        gc_point(@&self.state)
+        let function: HeapHandle = match self.state.realm.define_function(name, 0, false)
+            Ok(made) => made
+            Err(cause) => return Err(realm_fault(cause))
+        match self.state.natives.bind_host(function, id)
+            Ok(_) => pass
+            Err(cause) => return Err(realm_fault(cause))
+        let value: Value = Value.from_object(function)
+        self.hold(value)?
+        match self.state.realm.define(self.state.globals.global(), name, value)
+            Ok(_) => Ok(())
+            Err(cause) => Err(realm_fault(cause))
 
     # Keep `v` alive across collections until `release`: the embedder's
     # handle table. A value that names no heap entry needs no hold, and
@@ -2072,6 +2089,46 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
         VmNative.JsonParse => json_parse_in(s, argument(args, 0), argument(args, 1))
         VmNative.JsonStringify =>
             json_stringify_in(s, argument(args, 0), argument(args, 1), argument(args, 2))
+        VmNative.Host(id) => host_native_call(s, id, args)
+
+# Run the host's native `id`: each argument goes as a HostValue, the result
+# comes back as a Value, and a refusal throws a TypeError with its message.
+fn host_native_call<H: Host>(s: @&VmState<H>, id: NativeId, args: [Value]) -> Result<Value, Abrupt>
+    var host_args: Vec<HostValue> = vec_new<HostValue>()
+    for v in args
+        let converted: HostValue = match host_value_of(@&s.realm, v)
+            Ok(found) => found
+            Err(cause) => return Err(abrupt_of(s, builtin_failure(cause)))
+        if not host_args.push(converted)
+            return Err(out_of_memory())
+    let answer: HostValue = match s.host.invoke_native(id, span_from_vec<HostValue>(@host_args))
+        Ok(found) => found
+        Err(refusal) => return Err(raise(s, ErrorClass.TypeError, refusal.message()))
+    let returned: Value = match answer
+        HostValue.Undefined => Value.from_undefined()
+        HostValue.Null => Value.from_null()
+        HostValue.Bool(b) => Value.from_bool(b)
+        HostValue.Number(n) => Value.from_number(n)
+        HostValue.Text(text) =>
+            match s.realm.string_value(text.as_view())
+                Ok(made) => made
+                Err(cause) => return Err(abrupt_of(s, builtin_failure(cause)))
+        HostValue.Opaque =>
+            return Err(raise(s, ErrorClass.TypeError, "a host native returned an opaque value"))
+    Ok(returned)
+
+# `v` as a host native receives it: a string as its text, every heap kind
+# but a string as Opaque.
+fn host_value_of(realm: @&Intrinsics, v: Value) -> Result<HostValue, BuiltinError>
+    match v.tag
+        ValueTag.Undefined => Ok(HostValue.Undefined)
+        ValueTag.Null => Ok(HostValue.Null)
+        ValueTag.Boolean => Ok(HostValue.Bool(v.number != 0.0))
+        ValueTag.Number => Ok(HostValue.Number(v.number))
+        ValueTag.String => Ok(HostValue.Text(realm.display_string(v)?))
+        ValueTag.Symbol => Ok(HostValue.Opaque)
+        ValueTag.BigInt => Ok(HostValue.Opaque)
+        ValueTag.Object => Ok(HostValue.Opaque)
 
 # True for a Date builtin: the one of them `new` reaches is the constructor.
 fn is_date_native(native: Native) -> bool

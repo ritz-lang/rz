@@ -12,6 +12,8 @@
 #   /sjis      a page whose Content-Type declares Shift_JIS
 #   /styled    a page linking /sheet.css by a relative address
 #   /sheet.css its stylesheet
+#   /scripted  a page whose script, /app.js, is fetched by a relative address
+#   /app.js    that script
 #   /missing   404
 
 import gzip
@@ -28,6 +30,11 @@ PAGE = (
 GZIPPED_PAGE = gzip.compress(PAGE, 9, mtime=0)
 STYLED = b'<link rel="stylesheet" href="sheet.css"><p>styled</p>'
 SHEET = b"p { width: 7px; border: 1px solid }"
+SCRIPTED = (
+    b'<h1 id="t">static</h1><script src="app.js"></script>'
+    b'<script src="missing.js"></script><p>end</p>'
+)
+APP_JS = b"document.getElementById('t').textContent = 'from ' + 'app.js';"
 LIFETIME = 60
 
 
@@ -49,6 +56,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, STYLED, "text/html; charset=utf-8", None)
         elif self.path == "/sheet.css":
             self.reply(200, SHEET, "text/css", None)
+        elif self.path == "/scripted":
+            self.reply(200, SCRIPTED, "text/html; charset=utf-8", None)
+        elif self.path == "/app.js":
+            self.reply(200, APP_JS, "text/javascript", None)
         elif self.path == "/sjis":
             self.reply(200, b"<p>x</p>", "text/html; charset=Shift_JIS", None)
         else:

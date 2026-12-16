@@ -1,192 +1,446 @@
-# lib/document.ritz - DOM Types
+# document: the DOM Tempest owns. document_events builds one from lexis's
+# events and replays it to an EventSink; z8_bridge's scripts change it;
+# selector queries it.
 #
-# Tempest owns the DOM tree. This is the canonical representation
-# of the document structure. Changes are sent to Iris via StyleEvents.
-#
-# Simplified for TDD - using basic types only.
-# Written in RERITZ syntax.
+# Nodes live in one arena and refer to each other by DomNodeId, so a script can
+# hold a node that is no longer in the tree: removal detaches it, nothing is
+# freed until the Document goes.
 
-import ritzlib.gvec
-import ritzlib.strview
-import ritzlib.string
-import lexis.dom.tag { Tag }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new, strview_to_lower }
+import ritzlib.strview { StrView }
 
-## Unique identifier for DOM nodes.
-pub type NodeId = u32
+import ritzlib.ascii { ascii_is_space }
 
-## Sentinel value for "no node".
-pub const NODE_ID_NONE: NodeId = 0xFFFFFFFF
+import lexis.dom.tag { tag_from_name, tag_is_void }
 
-## Node types (subset of DOM NodeType).
-pub enum NodeType
-    NodeElement         # 1 - HTML element
-    NodeText            # 3 - Text content
-    NodeComment         # 8 - HTML comment
-    NodeDocument        # 9 - Document root
-    NodeDocumentType    # 10 - DOCTYPE
+# A node's index in its Document.
+pub type DomNodeId = u32
 
-## HTML element tags are lexis's `Tag` (lexis/lib/dom/tag.ritz): the parser
-## emits them, and Ritz types share one namespace (LANGUAGE_SPEC §15.3), so
-## tempest can't keep an enum of its own by that name once it imports lexis.
+# The document node: the root every other node of the tree hangs from.
+pub const DOCUMENT_NODE: DomNodeId = 0
 
-## A DOM node (simplified - no attributes/listeners for now).
-pub struct Node
-    id: NodeId
-    node_type: NodeType
-    tag: Tag                     # Only meaningful for Element nodes
+# What a node is.
+pub enum NodeKind
+    Document
+    Doctype
+    Element
+    Text
+    Comment
 
-    # Tree structure
-    parent: NodeId
-    first_child: NodeId
-    last_child: NodeId
-    prev_sibling: NodeId
-    next_sibling: NodeId
+# Why a change to the tree was refused.
+pub enum DomError
+    NoSuchNode(DomNodeId)
+    NotAParent(DomNodeId)       # text, a comment or a doctype has no children
+    WouldCycle                  # the child is the parent or one of its ancestors
+    NotAChild(DomNodeId)        # remove_child named a node that is not a child
+    NotAnElement(DomNodeId)     # attributes belong to elements
+    OutOfMemory
 
-    # Content
-    text: String                 # For Text nodes
+impl DomError
+    # One line for a script's TypeError.
+    pub fn describe(self: @DomError) -> String
+        var out: String = string_new()
+        match self
+            NoSuchNode(id) => format_into(@&out, "no node {id}")
+            NotAParent(id) => format_into(@&out, "node {id} cannot have children")
+            WouldCycle => out.push_str("the new child is an ancestor of the parent")
+            NotAChild(id) => format_into(@&out, "node {id} is not a child of this node")
+            NotAnElement(id) => format_into(@&out, "node {id} is not an element")
+            OutOfMemory => out.push_str("out of memory")
+        out
 
-## The DOM tree.
+# One attribute of an element, owned.
+pub struct Attr
+    name: String
+    value: String
+
+struct Node
+    kind: NodeKind
+    name: String                # element: its lower-case tag name; doctype: its name
+    data: String                # text and comment: the content
+    public_id: String           # doctype only
+    system_id: String           # doctype only
+    void: bool                  # an element with no end tag
+    attrs: Vec<Attr>
+    parent: Option<DomNodeId>
+    children: Vec<DomNodeId>
+
+fn node_of(kind: NodeKind) -> Node
+    Node {
+        kind: kind, name: string_new(), data: string_new(), public_id: string_new(),
+        system_id: string_new(), void: false, attrs: vec_new<Attr>(), parent: None,
+        children: vec_new<DomNodeId>()
+    }
+
+# A document: the document node and every node made for it, attached or not.
 pub struct Document
-    nodes: Vec<Node>             # All nodes (arena)
-    free_list: Vec<NodeId>       # Recycled node IDs
-    root: NodeId                 # Document node
-    body: NodeId                 # <body> element (cached)
-    head: NodeId                 # <head> element (cached)
+    nodes: Vec<Node>
 
-## Create a new empty document.
-pub fn document_new() -> Document
-    var doc: Document
-    doc.nodes = vec_new<Node>()
-    doc.free_list = vec_new<NodeId>()
+impl Document
+    # A document holding only the document node.
+    pub fn new() -> Document
+        var nodes: Vec<Node> = vec_new<Node>()
+        nodes.push(node_of(NodeKind.Document))
+        Document { nodes: nodes }
 
-    # Create the Document node (always id 0)
-    let root = node_new(0, NodeDocument, Unknown(""))
-    doc.nodes.push(root)
-    doc.root = 0
-    doc.body = NODE_ID_NONE
-    doc.head = NODE_ID_NONE
+    # How many nodes the document has made, the document node included.
+    pub fn node_count(self: @Document) -> i64
+        self.nodes.len
 
-    return doc
+    # True when `id` names a node of this document.
+    pub fn has(self: @Document, id: DomNodeId) -> bool
+        (id as i64) < self.nodes.len
 
-# Create a new node (internal)
-fn node_new(id: NodeId, node_type: NodeType, tag: Tag) -> Node
-    var node: Node
-    node.id = id
-    node.node_type = node_type
-    node.tag = tag
-    node.parent = NODE_ID_NONE
-    node.first_child = NODE_ID_NONE
-    node.last_child = NODE_ID_NONE
-    node.prev_sibling = NODE_ID_NONE
-    node.next_sibling = NODE_ID_NONE
-    node.text = string_new()
-    return node
+    # What node `id` is, or None when there is no such node.
+    pub fn kind(self: @Document, id: DomNodeId) -> Option<NodeKind>
+        if not self.has(id)
+            return None
+        Some(self.nodes[id as i64].kind)
 
-# ============================================================================
-# Node Creation
-# ============================================================================
+    # True for an element node.
+    pub fn is_element(self: @Document, id: DomNodeId) -> bool
+        match self.kind(id)
+            Some(kind) =>
+                match kind
+                    NodeKind.Element => true
+                    _ => false
+            None => false
 
-## Create an element node with the given tag.
-pub fn document_create_element(doc:& Document, tag: Tag) -> NodeId
-    let id = allocate_node_id(doc)
-    let node = node_new(id, NodeElement, tag)
+    # An element's lower-case tag name; empty for any other node.
+    pub fn tag_name(self: @Document, id: DomNodeId) -> StrView
+        if not self.is_element(id)
+            return ""
+        self.nodes[id as i64].name.as_view()
 
-    # Ensure we have space in the nodes vector
-    while doc.nodes.len() as u32 <= id
-        let placeholder = node_new(NODE_ID_NONE, NodeComment, Unknown(""))
-        doc.nodes.push(placeholder)
+    # The node `id` hangs from, or None for the document node, a detached
+    # node and an id that names nothing.
+    pub fn parent(self: @Document, id: DomNodeId) -> Option<DomNodeId>
+        if not self.has(id)
+            return None
+        self.nodes[id as i64].parent
 
-    # TODO: Set node at index when vec_set is available
-    # vec_set<Node>(@&doc.nodes, id as i64, node)
+    # The children of `id`, in order; none for an id that names nothing.
+    # Views the Document.
+    pub fn children(self: @Document, id: DomNodeId) -> Span<DomNodeId>
+        if not self.has(id)
+            return span_empty<DomNodeId>()
+        span_from_vec<DomNodeId>(@self.nodes[id as i64].children)
 
-    return id
+    # A new detached element named `name`, lower-cased as HTML names are; a
+    # void element (br, img, ...) has no end tag.
+    pub fn create_element(self: @&Document, name: StrView) -> Result<DomNodeId, DomError>
+        var node: Node = node_of(NodeKind.Element)
+        node.name = strview_to_lower(name)
+        node.void = tag_is_void(tag_from_name(node.name.as_view()))
+        self.add(node)
 
-## Create a text node with the given content.
-pub fn document_create_text(doc:& Document, text: StrView) -> NodeId
-    let id = allocate_node_id(doc)
-    var node = node_new(id, NodeText, Unknown(""))
-    node.text = string_from_strview(text)
+    # A new detached text node holding `text`.
+    pub fn create_text(self: @&Document, text: StrView) -> Result<DomNodeId, DomError>
+        var node: Node = node_of(NodeKind.Text)
+        node.data = string_from(text)
+        self.add(node)
 
-    # TODO: Set node at index
-    return id
+    # A new detached comment holding `text`.
+    pub fn create_comment(self: @&Document, text: StrView) -> Result<DomNodeId, DomError>
+        var node: Node = node_of(NodeKind.Comment)
+        node.data = string_from(text)
+        self.add(node)
 
-# Allocate a node ID (recycle from free list or allocate new)
-fn allocate_node_id(doc:& Document) -> NodeId
-    if doc.free_list.len() > 0
-        # TODO: Pop from free list when vec_pop is available
-        pass
+    fn add(self: @&Document, node: Node) -> Result<DomNodeId, DomError>
+        let id: DomNodeId = self.nodes.len as DomNodeId
+        if not self.nodes.push(node)
+            return Err(DomError.OutOfMemory)
+        Ok(id)
 
-    # Allocate new ID
-    return doc.nodes.len() as NodeId
+    # Make `child` the last child of `parent`, taking it from wherever it
+    # was. Refused when either names nothing, `parent` can't have children,
+    # or `child` is `parent` or one of its ancestors.
+    pub fn append_child(self: @&Document, parent: DomNodeId,
+                        child: DomNodeId) -> Result<(), DomError>
+        self.check_parent(parent)?
+        if not self.has(child)
+            return Err(DomError.NoSuchNode(child))
+        if child == DOCUMENT_NODE or self.is_inclusive_ancestor(child, parent)
+            return Err(DomError.WouldCycle)
+        self.detach(child)
+        if not self.nodes[parent as i64].children.push(child)
+            return Err(DomError.OutOfMemory)
+        self.nodes[child as i64].parent = Some(parent)
+        Ok(())
 
-# ============================================================================
-# Tree Manipulation
-# ============================================================================
+    # Detach `child` from `parent`. Refused when `child` is not one of
+    # `parent`'s children.
+    pub fn remove_child(self: @&Document, parent: DomNodeId,
+                        child: DomNodeId) -> Result<(), DomError>
+        if not self.has(parent)
+            return Err(DomError.NoSuchNode(parent))
+        if not self.has(child)
+            return Err(DomError.NoSuchNode(child))
+        match self.nodes[child as i64].parent
+            Some(p) =>
+                if p != parent
+                    return Err(DomError.NotAChild(child))
+            None => return Err(DomError.NotAChild(child))
+        self.detach(child)
+        Ok(())
 
-## Append child to parent.
-pub fn document_append_child(doc:& Document, parent: NodeId, child: NodeId)
-    # TODO: Implement tree manipulation
-    pass
+    fn check_parent(self: @Document, parent: DomNodeId) -> Result<(), DomError>
+        match self.kind(parent)
+            Some(kind) =>
+                match kind
+                    NodeKind.Document => Ok(())
+                    NodeKind.Element => Ok(())
+                    NodeKind.Doctype => Err(DomError.NotAParent(parent))
+                    NodeKind.Text => Err(DomError.NotAParent(parent))
+                    NodeKind.Comment => Err(DomError.NotAParent(parent))
+            None => Err(DomError.NoSuchNode(parent))
 
-## Insert child before reference node.
-pub fn document_insert_before(doc:& Document, parent: NodeId, child: NodeId, ref_node: NodeId)
-    # TODO: Implement
-    pass
+    # True when `ancestor` is `id` or lies on its path to the root.
+    fn is_inclusive_ancestor(self: @Document, ancestor: DomNodeId, id: DomNodeId) -> bool
+        var at: Option<DomNodeId> = Some(id)
+        loop
+            match at
+                Some(n) =>
+                    if n == ancestor
+                        return true
+                    at = self.nodes[n as i64].parent
+                None => return false
 
-## Remove child from parent.
-pub fn document_remove_child(doc:& Document, parent: NodeId, child: NodeId)
-    # TODO: Implement
-    pass
+    # Take `id` out of its parent's children, if it has a parent.
+    fn detach(self: @&Document, id: DomNodeId)
+        let parent: DomNodeId = match self.nodes[id as i64].parent
+            Some(p) => p
+            None => return
+        let siblings: @&Vec<DomNodeId> = @&self.nodes[parent as i64].children
+        for i in 0..siblings.len
+            if siblings[i] == id
+                siblings.remove_at(i)
+                break
+        self.nodes[id as i64].parent = None
 
-# ============================================================================
-# Node Access
-# ============================================================================
+    # The text of `id`: a text or comment node's own content, or every text
+    # node below an element or the document, in document order.
+    pub fn text_content(self: @Document, id: DomNodeId) -> String
+        var out: String = string_new()
+        if not self.has(id)
+            return out
+        match self.nodes[id as i64].kind
+            NodeKind.Text => out.push_str(self.nodes[id as i64].data.as_view())
+            NodeKind.Comment => out.push_str(self.nodes[id as i64].data.as_view())
+            NodeKind.Doctype => pass
+            NodeKind.Element => self.push_descendant_text(@&out, id)
+            NodeKind.Document => self.push_descendant_text(@&out, id)
+        out
 
-## The node with this ID, borrowed from the document; None if there is none.
-pub fn document_get_node(doc: @Document, id: NodeId) -> Option<@Node>
-    if id as i64 >= doc.nodes.len()
-        return None
-    Some(@doc.nodes[id as i64])
+    fn push_descendant_text(self: @Document, out: @&String, root: DomNodeId)
+        var walk: Descendants = Descendants.below(root)
+        loop
+            match walk.next(self)
+                Some(n) =>
+                    match self.nodes[n as i64].kind
+                        NodeKind.Text => out.push_str(self.nodes[n as i64].data.as_view())
+                        _ => pass
+                None => return
 
-## Get element by ID attribute.
-pub fn document_get_element_by_id(doc: Document, id: StrView) -> NodeId
-    # TODO: Implement when we have string hashmap
-    return NODE_ID_NONE
+    # Replace what `id` holds with `text`: a text or comment node's content,
+    # or every child of an element with one text node (none for "").
+    pub fn set_text_content(self: @&Document, id: DomNodeId,
+                            text: StrView) -> Result<(), DomError>
+        let kind: NodeKind = match self.kind(id)
+            Some(found) => found
+            None => return Err(DomError.NoSuchNode(id))
+        match kind
+            NodeKind.Text => self.nodes[id as i64].data = string_from(text)
+            NodeKind.Comment => self.nodes[id as i64].data = string_from(text)
+            NodeKind.Doctype => pass
+            NodeKind.Element => self.replace_children_with_text(id, text)?
+            NodeKind.Document => pass
+        Ok(())
 
-# ============================================================================
-# Attributes
-# ============================================================================
+    fn replace_children_with_text(self: @&Document, id: DomNodeId,
+                                  text: StrView) -> Result<(), DomError>
+        while self.nodes[id as i64].children.len > 0
+            self.detach(self.nodes[id as i64].children[0])
+        if text.len == 0
+            return Ok(())
+        let made: DomNodeId = self.create_text(text)?
+        self.append_child(id, made)
 
-## Set attribute on element.
-pub fn document_set_attribute(doc:& Document, node: NodeId, name: StrView, value: StrView)
-    # TODO: Get node, set attribute
-    pass
+    # The value of attribute `name` on element `id`, or None when it has no
+    # such attribute or is not an element. Views the Document.
+    pub fn attribute(self: @Document, id: DomNodeId, name: StrView) -> Option<StrView>
+        if not self.is_element(id)
+            return None
+        let attrs: @Vec<Attr> = @self.nodes[id as i64].attrs
+        for i in 0..attrs.len
+            if attrs[i].name.eq(name)
+                return Some(attrs[i].value.as_view())
+        None
 
-## Get attribute from element.
-pub fn document_get_attribute(doc: Document, node: NodeId, name: StrView) -> Option<StrView>
-    # TODO: Implement
-    return None
+    # Set attribute `name` (lower-cased) of element `id` to `value`.
+    pub fn set_attribute(self: @&Document, id: DomNodeId, name: StrView,
+                         value: StrView) -> Result<(), DomError>
+        if not self.has(id)
+            return Err(DomError.NoSuchNode(id))
+        if not self.is_element(id)
+            return Err(DomError.NotAnElement(id))
+        let lower: String = strview_to_lower(name)
+        let attrs: @&Vec<Attr> = @&self.nodes[id as i64].attrs
+        for i in 0..attrs.len
+            if attrs[i].name.eq(lower.as_view())
+                attrs[i].value = string_from(value)
+                return Ok(())
+        if not attrs.push(Attr { name: lower, value: string_from(value) })
+            return Err(DomError.OutOfMemory)
+        Ok(())
 
-# ============================================================================
-# Serialization (for debugging)
-# ============================================================================
+    # The first element in document order whose id attribute is `value`.
+    pub fn element_by_id(self: @Document, value: StrView) -> Option<DomNodeId>
+        var walk: Descendants = Descendants.below(DOCUMENT_NODE)
+        loop
+            let n: DomNodeId = match walk.next(self)
+                Some(found) => found
+                None => return None
+            if self.has_id(n, value)
+                return Some(n)
 
-## Convert tag to string for debugging.
-pub fn tag_to_str(tag: Tag) -> StrView
-    match tag
-        Html => "html"
-        Head => "head"
-        Body => "body"
-        Div => "div"
-        Span => "span"
-        P => "p"
-        A => "a"
-        H1 => "h1"
-        H2 => "h2"
-        H3 => "h3"
-        Ul => "ul"
-        Li => "li"
-        Img => "img"
-        Script => "script"
-        Style => "style"
-        _ => "unknown"
+    fn has_id(self: @Document, id: DomNodeId, value: StrView) -> bool
+        match self.attribute(id, "id")
+            Some(found) => found.eq(value)
+            None => false
+
+    # True when element `id`'s class attribute lists `class`.
+    pub fn has_class(self: @Document, id: DomNodeId, class: StrView) -> bool
+        var rest: StrView = self.attribute(id, "class").unwrap_or("")
+        while rest.len > 0
+            var word_end: i64 = 0
+            while word_end < rest.len and not ascii_is_space(rest.get(word_end))
+                word_end += 1
+            if word_end > 0 and rest.take(word_end).eq(class)
+                return true
+            rest = rest.skip(word_end)
+            while rest.len > 0 and ascii_is_space(rest.get(0))
+                rest = rest.skip(1)
+        false
+
+    # The first <body> in the tree, or None.
+    pub fn body(self: @Document) -> Option<DomNodeId>
+        self.first_named("body")
+
+    # The root element, the document node's first element child, or None.
+    pub fn document_element(self: @Document) -> Option<DomNodeId>
+        for child in self.children(DOCUMENT_NODE)
+            if self.is_element(child)
+                return Some(child)
+        None
+
+    # Every element in the tree named `name`, in document order.
+    pub fn elements_named(self: @Document, name: StrView) -> Vec<DomNodeId>
+        var found: Vec<DomNodeId> = vec_new<DomNodeId>()
+        var walk: Descendants = Descendants.below(DOCUMENT_NODE)
+        loop
+            match walk.next(self)
+                Some(n) =>
+                    if self.tag_name(n).eq(name)
+                        found.push(n)
+                None => return found
+
+    fn first_named(self: @Document, name: StrView) -> Option<DomNodeId>
+        var walk: Descendants = Descendants.below(DOCUMENT_NODE)
+        loop
+            match walk.next(self)
+                Some(n) =>
+                    if self.tag_name(n).eq(name)
+                        return Some(n)
+                None => return None
+
+    # ------------------------------------------------------------------------
+    # What document_events reads and writes: the parts of a node lexis's
+    # events carry.
+    # ------------------------------------------------------------------------
+
+    # A text or comment node's content; empty for any other node.
+    pub fn data(self: @Document, id: DomNodeId) -> StrView
+        match self.kind(id)
+            Some(kind) =>
+                match kind
+                    NodeKind.Text => self.nodes[id as i64].data.as_view()
+                    NodeKind.Comment => self.nodes[id as i64].data.as_view()
+                    _ => ""
+            None => ""
+
+    # An element's tag name or a doctype's name; empty for any other node.
+    pub fn node_name(self: @Document, id: DomNodeId) -> StrView
+        if not self.has(id)
+            return ""
+        self.nodes[id as i64].name.as_view()
+
+    # A doctype's public id; empty for any other node.
+    pub fn public_id(self: @Document, id: DomNodeId) -> StrView
+        if not self.has(id)
+            return ""
+        self.nodes[id as i64].public_id.as_view()
+
+    # A doctype's system id; empty for any other node.
+    pub fn system_id(self: @Document, id: DomNodeId) -> StrView
+        if not self.has(id)
+            return ""
+        self.nodes[id as i64].system_id.as_view()
+
+    # An element's attributes in the order they were set. Views the Document.
+    pub fn attributes(self: @Document, id: DomNodeId) -> Span<Attr>
+        if not self.has(id)
+            return span_empty<Attr>()
+        span_from_vec<Attr>(@self.nodes[id as i64].attrs)
+
+    # True for an element with no end tag.
+    pub fn is_void(self: @Document, id: DomNodeId) -> bool
+        self.is_element(id) and self.nodes[id as i64].void
+
+    # Mark element `id` as having an end tag or not, as its parse said.
+    pub fn set_void(self: @&Document, id: DomNodeId, void: bool)
+        if self.is_element(id)
+            self.nodes[id as i64].void = void
+
+    # A new detached doctype node.
+    pub fn create_doctype(self: @&Document, name: StrView, public_id: StrView,
+                          system_id: StrView) -> Result<DomNodeId, DomError>
+        var node: Node = node_of(NodeKind.Doctype)
+        node.name = string_from(name)
+        node.public_id = string_from(public_id)
+        node.system_id = string_from(system_id)
+        self.add(node)
+
+# A pre-order walk over the nodes below a root, the root excluded. It holds
+# no borrow: each step reads the Document it is given.
+pub struct Descendants
+    pending: Vec<DomNodeId>     # the nodes still to visit, the next one last
+    root: DomNodeId
+    started: bool
+
+impl Descendants
+    # A walk over the nodes below `root`.
+    pub fn below(root: DomNodeId) -> Descendants
+        Descendants { pending: vec_new<DomNodeId>(), root: root, started: false }
+
+    # The next node in document order, or None when the walk is over.
+    pub fn next(self: @&Descendants, doc: @Document) -> Option<DomNodeId>
+        if not self.started
+            self.started = true
+            self.push_children(doc, self.root)
+        if self.pending.len == 0
+            return None
+        let n: DomNodeId = self.pending.pop()
+        self.push_children(doc, n)
+        Some(n)
+
+    fn push_children(self: @&Descendants, doc: @Document, n: DomNodeId)
+        let kids: Span<DomNodeId> = doc.children(n)
+        var i: i64 = kids.len
+        while i > 0
+            i -= 1
+            self.pending.push(kids[i])
