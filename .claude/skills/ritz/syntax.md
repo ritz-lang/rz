@@ -152,6 +152,7 @@ pub fn main(args: Span<StrView>) -> i32
 | ``cannot use bool as an integer: write `b as i32` `` | a predicate returning `i32` | return `bool` |
 | `Expected expression, got EQ` at `x %= 3` | no such operator | `x = x % 3` |
 | `Expected expression, got LET` at `if let` | no `if let` | `match` |
+| `a compound assignment goes in a block arm: put it on its own line under the arm` | `0 => n += 1` | `0 =>`, then `n += 1` indented under it |
 | `closures aren't supported: write a named fn and pass it by name` | `\|x\| ...` | a named fn; state in a struct |
 | ``a string literal is a `StrView`; a `*u8` slot takes `c"..."` `` | you called a C-string API | find or add the `StrView` API; don't add the `c` |
 | ``a string literal is not a `String`: write `string_from("abc")` `` | implicit allocation | `string_from(..)` |
@@ -166,7 +167,7 @@ pub fn main(args: Span<StrView>) -> i32
 | `a reference or pointer doesn't fit a by-value slot` | `f(r)` with `r: @T` | `f(*r)` to copy the referent |
 | ``cannot write through an `@T`: make it `@&T` `` | writing via a read-only borrow | change the parameter to `@&T` |
 | ``cannot assign to `let` binding `x`; declare it `var` `` | | `var` |
-| ``cannot borrow match binding `c` as mutable; move it into a `var` first`` (or ``assign through``) | `Some(c) => c.n += 1` / `c.bump()`: the binding is a copy, the write would be lost | `var m = c` in the arm, or `var c = match ...` |
+| ``cannot borrow match binding `c` as mutable; move it into a `var` first`` (or ``assign through``) | `Some(c) => c.n = 1` / `c.bump()`: the binding is a copy, the write would be lost | `var m = c` in the arm, or `var c = match ...` |
 | ``use of moved value: `r` `` | a move-only value passed by value, then used | lend it (`@r`), or `r.clone()` if two owners are meant |
 | `cannot move out of a reference` | `*r` of a `Drop` type | borrow, or restructure so the owner hands it over |
 | ``cannot borrow `x` as mutable - `x` is already borrowed as immutable`` | an `@x` still live | read what you need into a local first, or narrow the borrow's block |

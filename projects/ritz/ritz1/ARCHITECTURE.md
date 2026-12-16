@@ -306,6 +306,11 @@ empty. A note that belongs to a move goes on that check's own entry.
 
 - `pass_value` — `pass` has no value (§2.4, §6.1).
 
+- `payload_check` — a variant's payload fits its fields: a float is no
+  integer (§7.5), so `Json.Number(1.0)`, Number an i64, is refused at the
+  value, in ritz0's words, for `V(..)` and `E.V(..)` alike. A generic enum's
+  fields are its instance's, which Sema doesn't see: those are not judged.
+
 - `ptr_arith` — pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`
   (§7.1, #4657); any other `+ - * / %` with a pointer or reference operand
   is refused at that operand, in ritz0's typing pass's words. An `@T` local
@@ -416,6 +421,7 @@ empty. A note that belongs to a move goes on that check's own entry.
 | `emitter_stmt_parts` | Statement lowering that never recurses into a statement or expression: `for` headers and element slots, if / match arm phi types, array and N-D row copies. Below the emission modules (AGAST #1818). |
 | `ir_operand` | What the text of an IR operand says: the digits of a register after `%.`, and whether it is the base of a GEP or the pointer of a load / store. The decisions behind the `format_into` sink, on StrViews alone so a unit test states them (AGAST #4696). A leaf module. |
 | `text_bridge` | The older `*u8` text APIs read as StrViews: the `(out_name, out_len)` lookups (`named_by`) and the null view `no_name()`. The type and attribute spelling tables return StrViews themselves (AGAST #4922). A ported file calls these instead of carrying a `*u8`; each goes when the API it reads is ported (AGAST #4696). |
+| `payload_check` | A float value in an integer field of a variant's payload, refused on Sema (the **Checks** entry). |
 | `payload_type` | A variant payload of another type than its slot: an integer local given to a struct or enum payload (`Err(e)` with `e: i64` in a `Result<i32, Errno>`) is refused at the argument, in ritz0's words, before `store_variant_value` stores it. |
 | `emitter_ir` | Typed IR builders (casts, load/store, alloca, branches): the spelling of an instruction lives here, not at each site. A leaf module, so it stays below the emission modules (AGAST #1817). |
 | `emitter_debug` | The module's debug metadata: a compile unit and source file, a `DISubprogram` per fn, and a `DILocation` per statement, which `emitter_core`'s `out_append` attaches as `!dbg` on the statement's instructions so clang writes DWARF 5 `.debug_line`. Renders the records at the module tail. Above `emitter_core`, below the emission modules. |

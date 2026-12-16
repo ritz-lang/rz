@@ -44,6 +44,24 @@ WHOLE_ARRAY_NOT_A_VALUE = ('a whole array is not a value here (index it, copy it
 WHOLE_ARRAY_INTO_POINTER = ('a whole array is not a pointer: '
                             '`@a[0]` points at its first element')
 
+# A `*[N]T` value where a Span goes.  A raw pointer vouches for nothing, so
+# the view is borrowed in writing.  ritz1 prints the same words, from
+# ref_value.ritz.
+RAW_ARRAY_POINTER_INTO_SPAN = ("a `*[N]T` doesn't fit a Span slot: "
+                               "write `@*p` to borrow the array it points at")
+
+# Ends the refusal of `p[lo..hi]` with `p` a `*[N]T`, `@[N]T` or `@&[N]T`: an
+# array doesn't slice, so neither does a pointer to one (LANGUAGE_SPEC §3.4),
+# and this is the way to a slice of it.  ritz1 prints the same words, from
+# emitter_expr_access.ritz.
+ARRAY_POINTER_SLICE_HINT = ": `let s: [T] = p` makes a Span of the array, and a Span slices"
+
+# `@p` or `@&p` of a `p: *[N]T`, `@[N]T` or `@&[N]T` where a Span goes:
+# a pointer to the pointer, not a view of the array.  `p` itself is one
+# (LANGUAGE_SPEC §3.4).  ritz1 prints the same words, from ref_value.ritz.
+ARRAY_POINTER_ADDR_INTO_SPAN = ('`@p` of a pointer to an array doesn\'t fit a Span slot: '
+                                'write `p`, which already points at the array')
+
 # `[]` through a reference to anything else (LARB R9).  ritz1 prints
 # the same words, from index_through.ritz.
 NOT_A_BUFFER = ('a reference is one value, not a buffer: '

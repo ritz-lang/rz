@@ -31,6 +31,15 @@ class RefChecksMixin:
         if isinstance(slot, (rast.PtrType, rast.RefType)):
             self._check_value_into_ref(expr, actual, slot)
             return
+        if self._is_span(slot) and self._is_written_ref(expr) and self._points_at_array(actual):
+            self._slot_reported.add(id(expr))
+            self._slot_error(array_rules.ARRAY_POINTER_ADDR_INTO_SPAN, expr.span)
+            return
+        if self._is_span(slot) and isinstance(actual, rast.PtrType) \
+                and isinstance(self._resolve_alias(actual.inner), rast.ArrayType):
+            self._slot_reported.add(id(expr))
+            self._slot_error(array_rules.RAW_ARRAY_POINTER_INTO_SPAN, expr.span)
+            return
         if self._is_span(slot) and isinstance(actual, rast.ArrayType):
             self._report_value_into_ref(expr, slot)
             return
@@ -46,6 +55,14 @@ class RefChecksMixin:
         addr = isinstance(expr, rast.UnaryOp) and expr.op in ('&', '@', '&mut', '@&')
         self._slot_error(ref_rules.ADDR_INTO_VALUE if addr else ref_rules.REF_INTO_VALUE,
                          expr.span)
+
+    def _points_at_array(self, actual: rast.Type) -> bool:
+        """`actual` is the type of `@p` with `p` a `*[N]T`, `@[N]T` or `@&[N]T`."""
+        pointers = (rast.PtrType, rast.RefType)
+        if not isinstance(actual, pointers):
+            return False
+        held = self._resolve_alias(actual.inner)
+        return isinstance(held, pointers) and isinstance(self._resolve_alias(held.inner), rast.ArrayType)
 
     def _span_of_other_element(self, actual: rast.Type, slot: rast.Type) -> bool:
         """`@a` with `a: [N]T1` into a `Span<T2>` / `[T2]` slot, T1 not T2

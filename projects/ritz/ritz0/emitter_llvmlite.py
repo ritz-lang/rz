@@ -10920,7 +10920,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if (isinstance(expr.expr, rast.Index) and not isinstance(expr.expr.index, rast.Range)
                 and self._is_pointer_array(self._infer_ritz_type(expr.expr.expr))):
             what = "an element of an array of pointers"
-        return EmitError(f"{what} can't be sliced (only String, Vec and Span can)", expr.span)
+        hint = array_rules.ARRAY_POINTER_SLICE_HINT if what == "a pointer to an array" else ""
+        return EmitError(f"{what} can't be sliced (only String, Vec and Span can){hint}", expr.span)
 
     @staticmethod
     def _is_pointer_array(ty: Optional[rast.Type]) -> bool:

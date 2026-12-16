@@ -264,7 +264,13 @@ class SlotInferMixin:
         types its payload into `Option<T>`, not the bare `T`."""
         enum = self.enums.get(enum_name) if enum_name else None
         fields = self._payload_slots(enum, variant, type_args) if enum else []
-        return self._infer_payload(args, fields)
+        types = self._infer_payload(args, fields)
+        for i, (arg, actual, field) in enumerate(zip(args, types, fields)):
+            # A float is no integer (§7.5).
+            if self._is_float(actual) and self._is_integer_type(field):
+                self._error(f"payload {i+1} of `{enum.name}.{variant}`: expected "
+                            f"{self._type_str(field)}, got {self._type_str(actual)}", arg.span)
+        return types
 
     def _infer_payload(self, args: List[rast.Expr],
                        fields: List[Optional[rast.Type]]) -> List[rast.Type]:

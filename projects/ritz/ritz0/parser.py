@@ -315,6 +315,12 @@ def resolve_type_name(name: str) -> str:
 _WRAPPING_OPS = {TokenType.PLUSPCT: '+', TokenType.MINUSPCT: '-', TokenType.STARPCT: '*'}
 _WRAPPING_ASSIGN_OPS = {TokenType.PLUSPCTEQ: '+', TokenType.MINUSPCTEQ: '-',
                         TokenType.STARPCTEQ: '*'}
+COMPOUND_ASSIGN_OPS = (TokenType.PLUSEQ, TokenType.MINUSEQ, TokenType.STAREQ,
+                       TokenType.SLASHEQ, *_WRAPPING_ASSIGN_OPS)
+# An inline arm (`P => expr`) takes an expression or a plain `=`; ritz1 says
+# the same (ast_stmt_syntax.ritz arm_compound_assign_refused).
+INLINE_ARM_COMPOUND_ASSIGN = ("a compound assignment goes in a block arm: put it "
+                              "on its own line under the arm")
 
 
 class Parser:
@@ -1871,6 +1877,10 @@ class Parser:
             value = self.parse_expr()
             return rast.AssignExpr(span, expr, value)
 
+        # An inline arm's one statement form is a plain `=`.
+        if self._at(*COMPOUND_ASSIGN_OPS):
+            raise ParseError(INLINE_ARM_COMPOUND_ASSIGN, self._current().span)
+
         return expr
 
     def parse_pattern(self) -> rast.Pattern:
@@ -2110,8 +2120,7 @@ class Parser:
         expr = self.parse_expr()
 
         # Check for assignment
-        if self._at(TokenType.EQ, TokenType.PLUSEQ, TokenType.MINUSEQ,
-                    TokenType.STAREQ, TokenType.SLASHEQ, *_WRAPPING_ASSIGN_OPS):
+        if self._at(TokenType.EQ, *COMPOUND_ASSIGN_OPS):
             op_tok = self._advance()
             value = self.parse_expr()
             wrap_op = _WRAPPING_ASSIGN_OPS.get(op_tok.type)
