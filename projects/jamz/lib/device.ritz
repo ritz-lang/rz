@@ -1,9 +1,8 @@
-# device: the PcmSink that plays on the HD Audio output stream.
-#
-# A StreamSink hands each block to a PcmOut: ritzlib's PcmStream on
-# Harland, a file descriptor taking raw PCM (`jamz --raw`), or a recording
-# fake in the tests. The stream takes every byte, waiting while its ring is
-# full, so the deck's next block follows the last with no gap.
+# device: the PcmSinks that play on the HD Audio output stream, through a
+# PcmOut: ritzlib's PcmStream on Harland, a file descriptor taking raw PCM
+# (`jamz --raw`), or a recording fake in the tests. A StreamSink waits
+# while the ring is full, for the terminal player; a RingSink never waits,
+# for a loop that also draws a window.
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
@@ -19,12 +18,18 @@ const BYTES_PER_SAMPLE: i64 = 2
 pub trait PcmOut
     # Queue all of `pcm`, waiting for room: Ok(bytes taken).
     fn queue(self: @&Self, pcm: [u8]) -> Result<i64, Errno>
+    # Queue what fits of `pcm` now, whole frames, without waiting: Ok(bytes
+    # taken), 0 when the ring is full.
+    fn offer(self: @&Self, pcm: [u8]) -> Result<i64, Errno>
     # Play what is queued to its end and close.
     fn finish(self: @&Self) -> Result<(), Errno>
 
 impl PcmOut for PcmStream
     fn queue(self: @&PcmStream, pcm: [u8]) -> Result<i64, Errno>
         self.write_all(pcm)
+
+    fn offer(self: @&PcmStream, pcm: [u8]) -> Result<i64, Errno>
+        self.write(pcm)
 
     fn finish(self: @&PcmStream) -> Result<(), Errno>
         self.drain()
@@ -42,6 +47,10 @@ impl PcmOut for RawOut
     fn queue(self: @&RawOut, pcm: [u8]) -> Result<i64, Errno>
         self.fd.write_all(pcm)?
         Ok(pcm.len)
+
+    # A descriptor has no ring to fill: it takes everything.
+    fn offer(self: @&RawOut, pcm: [u8]) -> Result<i64, Errno>
+        self.queue(pcm)
 
     fn finish(self: @&RawOut) -> Result<(), Errno>
         Ok(())
@@ -98,5 +107,24 @@ impl<O: PcmOut> PcmSink for StreamSink<O>
                 self.start()?
             return Ok(samples.len)
         match self.out.queue(bytes)
+            Ok(n) => Ok(n / BYTES_PER_SAMPLE)
+            Err(e) => Err(SinkError.Device(e))
+
+# A sink over an output stream `O` that takes what its ring has room for
+# now, 0 when it is full, and never waits. Dropping it drops the stream.
+pub struct RingSink<O>
+    out: O
+
+impl<O: PcmOut> RingSink<O>
+    pub fn new(out: O) -> RingSink<O>
+        RingSink { out: out }
+
+    # The stream, for a test to read back.
+    pub fn out(self: @RingSink<O>) -> @O
+        @self.out
+
+impl<O: PcmOut> PcmSink for RingSink<O>
+    fn write(self: @&RingSink<O>, samples: [i16]) -> Result<i64, SinkError>
+        match self.out.offer(samples.as_bytes())
             Ok(n) => Ok(n / BYTES_PER_SAMPLE)
             Err(e) => Err(SinkError.Device(e))

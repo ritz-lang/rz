@@ -1,0 +1,190 @@
+# window: jamz's main window on a prismd surface, playing to the HD Audio
+# output stream.
+#
+# Each turn of the loop pumps the deck until the output's ring refuses
+# more, takes what the display sent, scrolls the title when its step is
+# due and draws what changed; then it parks, never past the next scroll or
+# PUMP_MS. The ring holds about 1.4 s (harland/docs/HDA.md), so a slow
+# frame does not starve the audio. Each change of state is one line on
+# standard output: `jamz: play <index> <title>`, `jamz: pause`,
+# `jamz: stop`, `jamz: end`, or why the deck failed.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.instant { Instant }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+import ritzlib.pcm { PcmStream, pcm_error_message, pcm_open }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import angelo.font { Font, load_font }
+import iris.core.raster { GlyphSource }
+import iris.core.text { AngeloFace }
+import jamz.app { Action, JamzApp }
+import jamz.device { RingSink }
+import jamz.face { jamz_theme }
+import jamz.file { FileOpener, FileSource }
+import jamz.player { Msg, Player }
+import jamz.sink { PcmSink }
+import jamz.source { TrackOpener, TrackSource }
+import jamz.track { Track }
+import jamz.transport { FRAME_RATE }
+import prism.api.display_client { SurfaceSpec }
+import prism.api.display_protocol { Role }
+import prism.apphost.run { Host, HostStep }
+import prism.term.display { DisplayPort }
+import prism.term.display_link { DisplayLink, LinkError }
+import prism.term.endpoint { EndpointChannel, GrantedMemory, open_display_as }
+import prism.term.font { MONO_FONT_PATH }
+
+const MS_PER_SECOND: i64 = 1000
+
+# The audio one pump of the deck moves, and the longest a loop turn parks.
+pub const PUMP_MS: i64 = 50
+pub const BLOCK_FRAMES: i64 = FRAME_RATE * PUMP_MS / MS_PER_SECOND
+# How often the title scrolls a character.
+pub const SCROLL_MS: i64 = 250
+
+# The surface asked for before the app's size hint arrives, physical pixels.
+const FIRST_W: u32 = 400
+const FIRST_H: u32 = 480
+
+type Link = DisplayLink<EndpointChannel, GrantedMemory>
+
+# The window as it runs on Harland: files decoded into the output's ring.
+pub type FileWindow = Window<FileSource, FileOpener, RingSink<PcmStream>, Link, AngeloFace>
+
+# Why the window could not start.
+pub enum WindowError
+    Audio(Errno)                # the output stream did not open
+    Font(StrView)               # the font did not load: why
+    Display(LinkError)          # no surface on prismd
+
+impl WindowError
+    # One line naming the failure.
+    pub fn describe(self: WindowError) -> StrView
+        match self
+            Audio(e) => pcm_error_message(e)
+            Font(why) => why
+            Display(e) => e.message()
+
+# The player's app on display `D`, drawn with glyphs `G`: tracks `S`
+# opened by `O`, played into the sink `K`.
+pub struct Window<S, O, K, D, G>
+    host: Host<JamzApp<S, O, K>, Action, D, G>
+    said: String                # the status line last printed
+    scroll_in: i64              # milliseconds until the title scrolls
+
+impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink, D: DisplayPort, G: GlyphSource> Window<S, O, K, D, G>
+    # A window over a playlist of `files`, stopped until `start`.
+    pub fn new(files: [StrView], opener: O, sink: K, display: D, glyphs: G) -> Window<S, O, K, D, G>
+        var player: Player = Player.new()
+        for path in files
+            player.add(Track.new(path, None))
+        let app: JamzApp<S, O, K> = JamzApp.new(player, opener, sink, BLOCK_FRAMES)
+        Window {
+            host: Host.new(app, display, glyphs, jamz_theme()),
+            said: string_new(),
+            scroll_in: SCROLL_MS,
+        }
+
+    # The app, as the turns have left it.
+    pub fn app(self: @Window<S, O, K, D, G>) -> @JamzApp<S, O, K>
+        self.host.app()
+
+    # The display, as the turns have left it.
+    pub fn display(self: @Window<S, O, K, D, G>) -> @D
+        self.host.display()
+
+    # The display, to give it events between turns.
+    pub fn display_mut(self: @&Window<S, O, K, D, G>) -> @&D
+        self.host.display_mut()
+
+    # The status line last printed; empty before the first turn.
+    pub fn said(self: @Window<S, O, K, D, G>) -> StrView
+        self.said.as_view()
+
+    # Plays what the window was opened with, as Winamp does, then maps it.
+    pub fn start(self: @&Window<S, O, K, D, G>) -> HostStep
+        match self.host.send(Action.Control(Msg.Play))
+            HostStep.Exit => return HostStep.Exit
+            HostStep.Continue => pass
+        self.host.start()
+
+    # Runs the window until it closes or its surface goes away.
+    pub fn run(self: @&Window<S, O, K, D, G>)
+        match self.start()
+            HostStep.Exit => return
+            HostStep.Continue => pass
+        var clock: Instant = Instant.now()
+        loop
+            let passed: i64 = clock.elapsed().as_millis()
+            clock = Instant.now()
+            match self.turn(passed)
+                HostStep.Exit => break
+                HostStep.Continue => pass
+
+    # One turn, `passed` milliseconds after the last: the audio first, then
+    # the display's events, the title, a frame and the status; then a park.
+    pub fn turn(self: @&Window<S, O, K, D, G>, passed: i64) -> HostStep
+        match self.host.send(Action.Pump)
+            HostStep.Exit => return HostStep.Exit
+            HostStep.Continue => pass
+        match self.take_events()
+            HostStep.Exit => return HostStep.Exit
+            HostStep.Continue => pass
+        match self.follow_scroll(passed)
+            HostStep.Exit => return HostStep.Exit
+            HostStep.Continue => pass
+        match self.host.present()
+            HostStep.Exit => return HostStep.Exit
+            HostStep.Continue => pass
+        self.say()
+        self.host.park_for(duration_ms(int_min(self.scroll_in, PUMP_MS)))
+        HostStep.Continue
+
+    # Every event the display has waiting, drawn later in the turn.
+    fn take_events(self: @&Window<S, O, K, D, G>) -> HostStep
+        loop
+            match self.host.poll()
+                Some(event) =>
+                    match self.host.apply(event)
+                        HostStep.Exit => return HostStep.Exit
+                        HostStep.Continue => pass
+                None => return HostStep.Continue
+
+    # Scrolls the title once its step has passed.
+    fn follow_scroll(self: @&Window<S, O, K, D, G>, passed: i64) -> HostStep
+        self.scroll_in -= passed
+        if self.scroll_in > 0
+            return HostStep.Continue
+        self.scroll_in = SCROLL_MS
+        self.host.send(Action.Scroll)
+
+    # Prints the status line when it changed since the last turn.
+    fn say(self: @&Window<S, O, K, D, G>)
+        let line: String = self.host.app().status()
+        if line.as_view().eq(self.said.as_view())
+            return
+        print("jamz: {line.as_view()}\n")
+        self.said = line
+
+# A window playing `files` on the output stream, on a surface of the
+# display this process was granted on stdin.
+pub fn open_window(files: [StrView]) -> Result<FileWindow, WindowError>
+    let stream: PcmStream = match pcm_open()
+        Ok(s) => s
+        Err(e) => return Err(WindowError.Audio(e))
+    let font: Font = match load_font(MONO_FONT_PATH)
+        Ok(f) => f
+        Err(why) => return Err(WindowError.Font(why))
+    let stdin: Fd = fd_stdin()
+    let spec: SurfaceSpec = SurfaceSpec.new("jamz", "jamz", Role.Toplevel, FIRST_W, FIRST_H)
+    let display: Link = match open_display_as(@stdin, spec)
+        Ok(d) => d
+        Err(e) => return Err(WindowError.Display(e))
+    let window: FileWindow = Window.new(
+        files, FileOpener.new(), RingSink.new(stream), display, AngeloFace.new(font))
+    Ok(window)

@@ -339,15 +339,17 @@ def test_indium_declares_one_binary_and_each_moved_program_ships_from_its_owner(
 REGISTRY = PROJECTS / "prism" / "src" / "broker" / "registry.ritz"
 
 
-@pytest.mark.parametrize("app, package", [("imgview", "imgview"), ("calc", "calc")])
-def test_a_desktop_app_the_registry_launches_ships_at_its_path(plan, app, package):
+@pytest.mark.parametrize("package, bin", [
+    ("imgview", "imgview"), ("calc", "calc"), ("jamz", "jamz-window"),
+])
+def test_a_desktop_app_the_registry_launches_ships_at_its_path(plan, package, bin):
     """prism-open's built-in registry launches these by image path, so each
-    is a Harland bin of its own package at that path."""
-    path = f"/bin/{app}"
+    is a Harland bin of its own package at /bin/<bin>."""
+    path = f"/bin/{bin}"
     assert f"| {path} |" in REGISTRY.read_text(), f"the registry names {path}"
     paths = plan.by_path()
     assert path in paths, f"{path} is not in the image"
-    assert (paths[path].package, paths[path].bin) == (package, app)
+    assert (paths[path].package, paths[path].bin) == (package, bin)
 
 
 def test_buddhafinger_and_deckard_are_pinned_to_ritz1(plan):
