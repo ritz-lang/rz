@@ -238,6 +238,10 @@ event carries a **message value**, not a callback:
   payload is such a fn (L2, §10), so it is passed directly:
   `text_field(@s.query, Msg.QueryChanged)`. A named `fn(T) -> M` is for a
   message that needs more than the data.
+- A press that needs to know where it landed (an editor placing its caret,
+  a canvas) takes `.on_press(fn(Point) -> M)`. Iris calls it on every press,
+  before the release, with the point from the node's own top-left in logical
+  pixels: the node's offset and the surface's scale are already taken off.
 - A key the focused widget doesn't consume bubbles up to the nearest
   `.on_key(fn(Key) -> Option<M>)`. That is how a list gets Up/Down and an app
   gets Escape.
@@ -388,7 +392,10 @@ Hit testing divides back.
 prismd delivers pointer events in surface coordinates. Iris hit-tests the
 retained layout, top-most first and respecting clips and `stack` order. It
 updates hover and pressed state (visual state, §4.6) and fires the node's
-`.on_click` / `.on_scroll` / `.on_drag` message. A press captures the pointer to
+`.on_press(fn(Point) -> M)` message on the press, with the point from the
+node's top-left, and its `.on_click` / `.on_scroll` / `.on_drag` message
+after. `Ui.point_at_pixel` turns prismd's physical surface pixel into the
+logical point the runtime takes. A press captures the pointer to
 its node until release. A click outside every node of a `.modal()` root
 fires that root's `.on_outside(Msg)`; the launcher's dismiss uses this.
 
@@ -415,7 +422,8 @@ it from the tree it already has. It serves two consumers:
 
 1. **Tests.** `ui.find(Role.Option, "Terminal")`, `ui.focused()`,
    `ui.press(Key.Down)`, `ui.click(node)` drive an app headlessly, by meaning
-   rather than coordinates. This is the API every Iris consumer's tests use.
+   rather than coordinates; `ui.click_at(node, Point { x, y })` presses at a
+   point measured from a node's top-left, for an app that asks where. This is the API every Iris consumer's tests use.
 2. **Assistive technology**, through a prismd endpoint, later. The tree's
    shape is fixed now so that endpoint is a transport, not a redesign.
 
@@ -617,15 +625,16 @@ which the image viewer's canvas is; the natural-size `image` is not. `text_page`
 
 - A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
   call's type parameter is not yet inferred from the expected type.
-- `.on_key` takes the plain `fn(Key) -> Option<M>` of §4.5, but `Node` stores
-  it in a `KeyHandler<M>` struct, because ritz1 cannot yet hold a fn type as a
+- `.on_key` and `.on_press` take the plain `fn(..) -> ..` of §4.5, but `Node`
+  stores each in a `KeyHandler<M>` or `PressHandler<M>` struct, because ritz1 cannot yet hold a fn type as a
   generic argument (`Option<fn(..) -> ..>`, #6264).
 
 The runner on a prismd surface through `DisplayPort` is prism's
 `apphost/run.ritz`: it lays an app out at each size prismd configures,
 turns keys into messages, renders the images the app's image nodes index,
 and commits only frames that changed. The client `DisplayEvent` carries
-keys but no pointer events yet. The greeter (I5) is the QEMU boot that maps
+keys but no pointer events yet, so `on_click` and `on_press` are reached
+only from tests until it does. The greeter (I5) is the QEMU boot that maps
 an Iris surface: the `mode=prism-v2` stage of `test_prism_boot.sh`.
 
 `iris.core`'s layout node is `LayoutNode`, so that it and `iris.ui`'s `Node<M>`

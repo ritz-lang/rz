@@ -30,7 +30,7 @@ match viewer.update(Msg.ZoomInAt(cursor))
 | `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
 | `imgview.orientation` | `Orientation`: the eight turns and mirrors, `eq`, `apply_size`, `apply_image`, `to_display`, `to_source` |
 | `imgview.folder` | `folder_open(path)`, `folder_from(dir, @&names, current)`, `Folder` (`len`, `position`, `current_name`, `current_path`, `next`, `prev`), `NameSource`, `FolderError` |
-| `imgview.geometry` | `Extent`, `Point`, `Region` |
+| `imgview.geometry` | `Extent`, `Coord`, `Region` |
 
 ## The view
 
