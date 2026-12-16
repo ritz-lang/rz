@@ -98,11 +98,16 @@ def _main(monkeypatch, capsys, root: Path, *argv: str) -> tuple[int, str, str]:
 @pytest.fixture(scope="module")
 def packed(tmp_path_factory) -> Path:
     """The fixture packed once, at version 0.2.0 (it is not in a checkout).
-    Its users share one xdist group, so one worker compiles it."""
+    Its users share one xdist group, so one worker compiles it. The package
+    and the TMPDIR pack stages under are reached through a symlink, as a
+    ~/dev linked to another disk is: pack must still own its staged modules."""
     work = tmp_path_factory.mktemp("pack")
-    pkg = _fixture_package(work)
+    (work / "real" / "tmp").mkdir(parents=True)
+    (work / "link").symlink_to(work / "real", target_is_directory=True)
+    pkg = _fixture_package(work / "link")
     out = work / "pk.tar.gz"
-    r = _run("pack", str(pkg), "-o", str(out), root=work / "unused")
+    r = _run("pack", str(pkg), "-o", str(out), root=work / "unused",
+             TMPDIR=str(work / "link" / "tmp"))
     assert r.returncode == 0, r.stdout + r.stderr
     return out
 
