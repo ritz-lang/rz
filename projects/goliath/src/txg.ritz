@@ -133,6 +133,8 @@ pub enum TxgError
     Idle                    # no group is quiesced
     Poisoned                # an earlier sync failed; open the volume again
     ReadOnly                # the pool is mounted read-only: nothing may change
+    Locked                  # the tree was wiped by `lock`; `unlock` reads it again
+    Unsaved                 # `lock` with changes no commit made durable
 
 # Where a block of some blocks was given room: one run, or, when no free
 # run is long enough, a gang (gang.ritz) whose header is still to write.
@@ -244,6 +246,7 @@ pub struct Groups<D, A>
     dirty_bytes: i64
     poisoned: bool
     read_only: bool
+    locked: bool            # the tree is wiped; only `unlock` reads it again
 
 # A volume with an empty tree whose first group is 1. Nothing is on the
 # device until the first sync.
@@ -263,6 +266,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         dirty_bytes: 0,
         poisoned: false,
         read_only: false,
+        locked: false,
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -287,6 +291,7 @@ pub fn groups_open<D: NodeStore + RootSink, A: Space>(
         dirty_bytes: 0,
         poisoned: false,
         read_only: false,
+        locked: false,
     })
 
 impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
@@ -294,6 +299,11 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # with TxgError.ReadOnly.
     pub fn refuse_writes(self: @&Groups<D, A>)
         self.read_only = true
+
+    # True once `refuse_writes` ran: no change can be open, so nothing waits
+    # for a commit.
+    pub fn is_read_only(self: @Groups<D, A>) -> bool
+        self.read_only
 
     # The group changes go to.
     pub fn open_txg(self: @Groups<D, A>) -> u64
@@ -362,7 +372,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # True when the open group should close: it holds a change and is
     # `age_ns` old past the interval, or its changes passed the limit.
     pub fn close_due(self: @Groups<D, A>, age_ns: i64) -> bool
-        if not self.tree.is_dirty(self.tree.root())
+        if self.locked or not self.tree.is_dirty(self.tree.root())
             return false
         age_ns >= GROUP_INTERVAL_NS or self.dirty_bytes >= DIRTY_LIMIT
 
@@ -444,7 +454,45 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     fn check_usable(self: @Groups<D, A>) -> Result<(), TxgError>
         if self.poisoned
             return Err(TxgError.Poisoned)
+        if self.locked
+            return Err(TxgError.Locked)
         Ok(())
+
+    # Wipe the tree from memory, and every node the device kept for it,
+    # leaving only the committed root's Edge: what a dataset keeps while its
+    # key is away. Every tree operation fails with Locked until `unlock`.
+    # Unsaved when a change is not yet committed, or nothing ever was.
+    pub fn lock(self: @&Groups<D, A>) -> Result<(), TxgError>
+        self.check_usable()?
+        if self.frozen.is_some() or self.tree.is_dirty(self.tree.root()) or self.last.is_none()
+            return Err(TxgError.Unsaved)
+        self.tree.wipe()
+        self.dev.forget_kept()
+        self.locked = true
+        Ok(())
+
+    # Read the committed tree again after `lock`, its root verified as at
+    # mount. A root that does not read leaves the groups locked.
+    pub fn unlock(self: @&Groups<D, A>) -> Result<(), TxgError>
+        if not self.locked
+            return Ok(())
+        let last: Committed = match self.last
+            Some(c) => c
+            None => unreachable("lock refuses groups that never committed")
+        match tree_open(@&self.dev, self.tree.kind, self.tree.hash, last.root, last.txg + 1)
+            Ok(t) => self.tree = t
+            Err(e) => return Err(TxgError.Tree(e))
+        self.locked = false
+        Ok(())
+
+    # Refuse every operation from here, as a failed sync does: what is in
+    # memory is not a state any commit may make durable.
+    pub fn poison(self: @&Groups<D, A>)
+        self.poisoned = true
+
+    # True between `lock` and `unlock`.
+    pub fn is_locked(self: @Groups<D, A>) -> bool
+        self.locked
 
     fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
         let dirty: Vec<NodeId> = self.tree.dirty_postorder(frozen.root)

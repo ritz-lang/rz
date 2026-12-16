@@ -481,9 +481,16 @@ the proposal (5.7):
 `Inode` is kind 1, `Parent` kind 2, `Dirent` kind 4 and `Extent` kind 5.
 The intent log's head is kind 6, the one item keyed (0, 6, 0): object 0 is
 the dataset itself, since no inode is 0 (section 8, "The intent log").
-`Orphan` is kind 7, keyed (0, 7, ino) with an empty value. The other kinds
-take their numbers when the dataset tree first encodes them, and that
-change adds them to this table.
+`Orphan` is kind 7, keyed (0, 7, ino) with an empty value. A damage
+record is kind 8 ("Damage records", below). The key check is kind 9, the
+one item keyed (0, 9, 0), present only in a keyed dataset:
+32 bytes, HMAC-SHA256 under the dataset's master key of the ASCII label
+`goliath2 dataset key check 1` (`src/dataset_key.ritz`). A dataset that
+holds it mounts locked and is unlocked only by a key whose check matches
+(proposal 6.16, "Loading, unloading and a locked dataset"); until the
+dataset record exists in the root tree (F6), it stands in for that record's
+MAC. The other kinds take their numbers when the dataset tree first encodes
+them, and that change adds them to this table.
 
 **Damage records.** A file record no copy holds (every copy failed to
 read, hash or, for a gang, verify its header) is damage. The read that
@@ -1038,13 +1045,13 @@ test in the same commit (section 10).
 | # | Structure | Delta | Fits G1's format? | Card |
 |---|---|---|---|---|
 | F1 | Ref (section 4) | An encrypted Ref's stored bytes are the ciphertext and a 16-byte tag. `Raw`: stored = logical + 16. `Lz4`: stored ≤ logical + 16. `ref_decode` relaxes its length rule only when the encrypted flag is set. | Yes. The encrypted flag, key index and counter are already laid out and zero today | K2 #6004 |
-| F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees), K3 #6005 (dataset trees) |
+| F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees and dataset trees) |
 | F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
-| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K3 #6005 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
+| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet | K2 #6004 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and at most 11 items. G1 images are not migrated | K2 #6004 |
-| F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K3 fixes where the key index and the tag go | K3 #6005 |
+| F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K2 fixes where the key index and the tag go | K2 #6004 |
 
 Until K2 seals them, a sealed bitmap page or chunk table is refused
 (`SpaceError.Sealed`, `TableError.Sealed`), and no writer sets the

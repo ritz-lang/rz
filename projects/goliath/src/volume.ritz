@@ -19,6 +19,12 @@
 # NotADirectory, and `first_link` is how a caller finds the link to follow.
 # A file handle keeps a file readable after its last name goes; `commit`
 # reaps the orphans no handle holds (reaper.ritz) before the group closes.
+#
+# A keyed volume holds the check of its dataset's key (dataset_key.ritz) and
+# opens locked: its tree is not read past the check and its log is not
+# replayed until `load_key`. While locked, every operation in it fails with
+# Locked, handles opened before included; `unload_key` commits, wipes what
+# the volume read and drops the key.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.endian { endian_read_u64_be }
@@ -32,6 +38,7 @@ import goliath.directory {
     DirError, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
 }
 import goliath.damage { Damage, DamageError, damage_list }
+import goliath.dataset_key { DatasetKey, KeyCheck, key_check_key }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, symlink_read }
 import goliath.file_records { FileError }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
@@ -84,6 +91,11 @@ pub enum VolumeError
     NotOpen                 # a file handle already closed
     ReadOnly                # the pool is mounted read-only
     Damaged(u64)            # no copy holds the file's range from this byte: no bytes read
+    Locked                  # the dataset's key is not loaded
+    WrongKey                # the key is not the dataset's
+    NoKey                   # a key operation on a dataset that has none
+    Keyed                   # the dataset already has a key
+    KeyLoaded               # the dataset's key is already loaded
 
 # What a path is.
 pub struct VolumeStat
@@ -120,6 +132,7 @@ fn txg_error(why: TxgError) -> VolumeError
     match why
         TxgError.NoSpace => VolumeError.NoSpace
         TxgError.ReadOnly => VolumeError.ReadOnly
+        TxgError.Locked => VolumeError.Locked
         _ => VolumeError.Io
 
 fn file_error(why: FileError) -> VolumeError
@@ -277,6 +290,15 @@ pub struct Volume<D, A>
     log: IntentLog
     logged: bool                # changes run through `log`; without it, straight to `g`
     replayed: i64
+    pool_id: [16]u8
+    key: KeyState
+    replay_due: bool            # the log waits for the key
+
+# Whether a dataset has a key, and whether it is loaded.
+enum KeyState
+    Plain                       # no key: never locked
+    Loaded(DatasetKey)
+    Locked
 
 # The volume over `g`, the pool's open groups, its intent log replayed first:
 # the operations the log holds past the newest state are applied and
@@ -287,24 +309,54 @@ pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A:
     pool_id: [16]u8,
 ) -> Result<Volume<D, A>, VolumeError>
     var groups: Groups<D, A> = g
+    match stored_check(@&groups)?
+        Some(_) =>
+            via_txg<()>(groups.lock())?
+            var v: Volume<D, A> = Volume.blank(groups, IntentLog.detached(), true, 0, pool_id)
+            v.key = KeyState.Locked
+            v.replay_due = true
+            return Ok(v)
+        None => pass
     let names: SipNames = names_key()
     let replay: LogReplay = via_log<LogReplay>(log_replay(@&groups, @names, pool_id))?
-    Volume.assemble(groups, now, replay.log, true, replay.applied)
+    Volume.assemble(groups, now, replay.log, true, replay.applied, pool_id)
+
+# The key check `g`'s dataset holds, if it has one.
+fn stored_check<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+) -> Result<Option<KeyCheck>, VolumeError>
+    let key: [17]u8 = key_check_key()
+    let stored: Option<Vec<u8>> = via_txg<Option<Vec<u8>>>(g.get(@key))?
+    let value: Vec<u8> = match stored
+        Some(v) => v
+        None => return Ok(None)
+    match KeyCheck.decode(value[0..value.len()])
+        Some(check) => Ok(Some(check))
+        None => Err(VolumeError.Io)
 
 impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # The volume over `g`, the pool's open groups. An empty tree gets its
-    # root directory, in the open group, stamped `now`.
+    # root directory, in the open group, stamped `now`; a keyed tree opens
+    # locked.
     pub fn open(g: Groups<D, A>, now: i64) -> Result<Volume<D, A>, VolumeError>
-        Volume.assemble(g, now, IntentLog.detached(), false, 0)
+        var groups: Groups<D, A> = g
+        match stored_check(@&groups)?
+            Some(_) =>
+                via_txg<()>(groups.lock())?
+                var v: Volume<D, A> = Volume.blank(groups, IntentLog.detached(), false, 0, [0; 16])
+                v.key = KeyState.Locked
+                return Ok(v)
+            None => pass
+        Volume.assemble(groups, now, IntentLog.detached(), false, 0, [0; 16])
 
-    fn assemble(
+    fn blank(
         g: Groups<D, A>,
-        now: i64,
         log: IntentLog,
         logged: bool,
         replayed: i64,
-    ) -> Result<Volume<D, A>, VolumeError>
-        var v: Volume<D, A> = Volume {
+        pool_id: [16]u8,
+    ) -> Volume<D, A>
+        Volume {
             g: g,
             names: names_key(),
             next_ino: ROOT_INO + 1,
@@ -314,7 +366,20 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
             log: log,
             logged: logged,
             replayed: replayed,
+            pool_id: pool_id,
+            key: KeyState.Plain,
+            replay_due: false,
         }
+
+    fn assemble(
+        g: Groups<D, A>,
+        now: i64,
+        log: IntentLog,
+        logged: bool,
+        replayed: i64,
+        pool_id: [16]u8,
+    ) -> Result<Volume<D, A>, VolumeError>
+        var v: Volume<D, A> = Volume.blank(g, log, logged, replayed, pool_id)
         match file_stat(@&v.g, ROOT_INO)
             Ok(_) => pass
             Err(why) =>
@@ -328,6 +393,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # Run `op` on the open group, through the log when the volume has one.
     fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
+        self.unlocked()?
         if self.logged
             return via_log<()>(log_run(@&self.log, @&self.g, @self.names, @op))
         via_log<()>(log_apply(@&self.g, @self.names, @op))
@@ -360,6 +426,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # replayed unlink makes its orphan again, so the commit after a crash
     # redoes any reaping the crash lost.
     pub fn commit(self: @&Volume<D, A>) -> Result<Committed, VolumeError>
+        self.unlocked()?
         via_file<Reaped>(reap(@&self.g, @self.open, REAP_RECORDS))?
         if self.logged
             return via_log<Committed>(log_commit(@&self.log, @&self.g))
@@ -370,6 +437,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # this sync's error; until a commit starts a new chain, each later sync
     # is a commit.
     pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        self.unlocked()?
         if self.logged and not self.log.is_failed()
             return via_log<()>(log_sync(@&self.log, @&self.g))
         self.commit()?
@@ -394,6 +462,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         off: u64,
         out: [u8],
     ) -> Result<i64, VolumeError>
+        self.unlocked()?
         if not self.open.holds(h.ino)
             return Err(VolumeError.NotOpen)
         via_file<i64>(file_read(@&self.g, h.ino, off, out))
@@ -402,6 +471,83 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
     # last one closed lets the reaper take a file whose names are gone.
     pub fn close_file(self: @&Volume<D, A>, h: FileHandle) -> Result<(), VolumeError>
         if self.open.give_back(h.ino) then Ok(()) else Err(VolumeError.NotOpen)
+
+    # True while the dataset's key is not loaded.
+    pub fn is_locked(self: @Volume<D, A>) -> bool
+        match self.key
+            KeyState.Locked => true
+            KeyState.Plain => false
+            KeyState.Loaded(_) => false
+
+    fn unlocked(self: @Volume<D, A>) -> Result<(), VolumeError>
+        if self.is_locked() then Err(VolumeError.Locked) else Ok(())
+
+    # Give an unkeyed dataset the key `key`, loaded from here: its check is
+    # committed at once, so the dataset opens locked from the next mount.
+    pub fn assign_key(self: @&Volume<D, A>, key: DatasetKey) -> Result<(), VolumeError>
+        match self.key
+            KeyState.Plain => pass
+            KeyState.Loaded(_) => return Err(VolumeError.Keyed)
+            KeyState.Locked => return Err(VolumeError.Locked)
+        let check: KeyCheck = key.check()
+        let item: [17]u8 = key_check_key()
+        via_txg<()>(self.g.insert(@item, check.bytes()))?
+        self.commit()?
+        self.key = KeyState.Loaded(key)
+        Ok(())
+
+    # Load the dataset's key: the tree is read again from the committed
+    # root, and a log the mount left waiting is replayed. WrongKey, with the
+    # dataset still locked and nothing read kept, when `key` is not its key.
+    # A replay that fails leaves the volume refusing everything, as a failed
+    # sync does; the device and the log are as the mount found them.
+    pub fn load_key(self: @&Volume<D, A>, key: DatasetKey) -> Result<(), VolumeError>
+        match self.key
+            KeyState.Locked => pass
+            KeyState.Plain => return Err(VolumeError.NoKey)
+            KeyState.Loaded(_) => return Err(VolumeError.KeyLoaded)
+        via_txg<()>(self.g.unlock())?
+        let found: Option<KeyCheck> = match stored_check(@&self.g)
+            Ok(c) => c
+            Err(why) =>
+                via_txg<()>(self.g.lock())?
+                return Err(why)
+        let opens: bool = match found
+            Some(check) => key.opens(@check)
+            None => false
+        if not opens
+            via_txg<()>(self.g.lock())?
+            return Err(VolumeError.WrongKey)
+        self.key = KeyState.Loaded(key)
+        if self.replay_due
+            match log_replay(@&self.g, @self.names, self.pool_id)
+                Ok(replay) =>
+                    self.log = replay.log
+                    self.replayed = replay.applied
+                    self.replay_due = false
+                Err(why) =>
+                    self.g.poison()
+                    return Err(log_error(why))
+        self.scan()
+
+    # Commit what the dataset holds (a read-only pool holds no change), wipe
+    # its tree and every node the device kept, then wipe the key. NoKey for
+    # an unkeyed dataset, Locked when the key is already unloaded.
+    pub fn unload_key(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        match self.key
+            KeyState.Loaded(_) => pass
+            KeyState.Plain => return Err(VolumeError.NoKey)
+            KeyState.Locked => return Err(VolumeError.Locked)
+        if not self.g.is_read_only()
+            self.commit()?
+        via_txg<()>(self.g.lock())?
+        self.key = KeyState.Locked
+        Ok(())
+
+    # Debugging: how many tree nodes and unwritten log records of the
+    # dataset are in memory. Zero once the key is unloaded.
+    pub fn plaintext_resident(self: @Volume<D, A>) -> i64
+        self.g.tree().resident() + self.log.pending_records()
 
     fn stamp(self: @Volume<D, A>, now: i64) -> Stamp
         Stamp { time_ns: now, change: self.g.open_txg() }
@@ -437,6 +583,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
 
     # The inode `path` names; no link is followed.
     fn resolve(self: @&Volume<D, A>, path: StrView) -> Result<Child, VolumeError>
+        self.unlocked()?
         if path.len() == 0 or path.get(0) != SLASH
             return Err(VolumeError.BadPath)
         var cur: Child = Child { ino: ROOT_INO, kind: InodeKind.Directory }
@@ -476,6 +623,7 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         path: StrView,
         follow_last: bool,
     ) -> Result<Option<VolumeLink>, VolumeError>
+        self.unlocked()?
         if path.len() == 0 or path.get(0) != SLASH
             return Err(VolumeError.BadPath)
         var cur: u64 = ROOT_INO

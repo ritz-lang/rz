@@ -1,0 +1,343 @@
+# A dataset's key on simulated devices (docs/GOLIATH2_PROPOSAL.md 6.16,
+# "Loading, unloading and a locked dataset"): a keyed volume is locked until
+# its key is loaded, every operation in it fails with Locked while it is,
+# its intent log waits for the key, and unloading drops its plaintext.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.dataset_key {
+    DatasetKey, DatasetKeyError, KeyCheck, DATASET_KEY_LEN, KEY_CHECK_LEN, KIND_KEY_CHECK, key_check_key
+}
+import goliath.record { link_key }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.txg { Groups }
+import goliath.volume { Volume, VolumeError, FileHandle, MODE_DIR, MODE_FILE, volume_open_logged }
+import test.support.file_volume { bytes_of, same }
+import test.support.sim_device { SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set, opened, checks_clean }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+const T1: i64 = 1000
+const T2: i64 = 2000
+
+# A key whose bytes are `seed`, `seed + 1`, ...
+fn key_of(seed: u8) -> DatasetKey
+    var raw: [32]u8 = [0; 32]
+    for i in 0..32
+        raw[i] = seed +% (i as u8)
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+[[test_helper]]
+fn logged(g: Pool) -> Vol
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, T1, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn ok(r: Result<(), VolumeError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the operation runs"
+
+[[test_helper]]
+fn commit_now(v: @&Vol)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the volume commits"
+
+[[test_helper]]
+fn read_back(v: @&Vol, path: StrView) -> Vec<u8>
+    match v.read(path)
+        Ok(data) => data
+        Err(_) =>
+            assert false, "the file reads"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn locked_err<T>(r: Result<T, VolumeError>)
+    match r
+        Ok(_) =>
+            assert false, "Locked, not a result"
+        Err(why) =>
+            match why
+                VolumeError.Locked => pass
+                _ =>
+                    assert false, "Locked, not another error"
+
+# The key refusals by name, so a test can say which one it expects.
+fn refusal(why: VolumeError) -> StrView
+    match why
+        VolumeError.Locked => "Locked"
+        VolumeError.WrongKey => "WrongKey"
+        VolumeError.NoKey => "NoKey"
+        VolumeError.Keyed => "Keyed"
+        VolumeError.KeyLoaded => "KeyLoaded"
+        _ => "another error"
+
+[[test_helper]]
+fn fails_with(r: Result<(), VolumeError>, want: StrView)
+    match r
+        Ok(_) =>
+            assert false, "the operation is refused"
+        Err(why) =>
+            assert refusal(why).eq(want), "refused for the expected reason"
+
+# A fresh single-device pool's volume, with key `seed` assigned and committed.
+[[test_helper]]
+fn keyed_volume(seed: u8) -> Vol
+    var v: Vol = logged(opened(formatted_set(1)))
+    ok(v.assign_key(key_of(seed)))
+    commit_now(@&v)
+    v
+
+# Cut the power, losing what was not flushed, and open the pool again.
+[[test_helper]]
+fn crashed(v: Vol) -> Pool
+    var devs: Vec<SimLabels> = v.into_groups().close().close()
+    for d in 0..devs.len()
+        devs[d].sim.power_loss()
+        devs[d].sim.set_write_calls(SIM_UNLIMITED)
+    opened(devs)
+
+[[test_helper]]
+fn clean(v: Vol)
+    let devs: Vec<SimLabels> = v.into_groups().close().close()
+    checks_clean(devs[0..devs.len()])
+
+[[test]]
+fn test_dataset_key_takes_exactly_its_length() -> i32
+    let short: [31]u8 = [7; 31]
+    match DatasetKey.from_bytes(@short)
+        Ok(_) =>
+            assert false, "31 bytes are not a key"
+        Err(why) =>
+            match why
+                DatasetKeyError.Length(n) =>
+                    assert n == 31
+    let long: [33]u8 = [7; 33]
+    assert DatasetKey.from_bytes(@long).is_err(), "33 bytes are not a key"
+    let exact: [32]u8 = [7; 32]
+    assert DatasetKey.from_bytes(@exact).is_ok(), "32 bytes are a key"
+    assert DATASET_KEY_LEN == 32
+    0
+
+# HMAC-SHA256 under the key 00 01 .. 1f of "goliath2 dataset key check 1",
+# from Python's hmac module.
+const CHECK_OF_KEY_0: [32]u8 = [
+        0x63, 0x57, 0x43, 0xFC, 0x94, 0x4F, 0xDB, 0x9D,
+        0x02, 0x87, 0xE9, 0xA1, 0xBE, 0x10, 0x03, 0x96,
+        0xA4, 0xBB, 0xB0, 0x47, 0x3A, 0xF3, 0x50, 0xF0,
+        0xFD, 0x98, 0x55, 0xDF, 0x5B, 0x7F, 0x62, 0x63
+]
+
+[[test]]
+fn test_dataset_key_check_is_the_hmac_of_its_label() -> i32
+    let key: DatasetKey = key_of(0)
+    let check: KeyCheck = key.check()
+    let want: [32]u8 = CHECK_OF_KEY_0
+    let got: [u8] = check.bytes()
+    assert got.len == KEY_CHECK_LEN
+    for i in 0..KEY_CHECK_LEN
+        assert got[i] == want[i]
+    assert key.opens(@check), "a key opens its own check"
+    let item: [17]u8 = key_check_key()
+    let want_key: [17]u8 = link_key(0, 9, 0)
+    for i in 0..17
+        assert item[i] == want_key[i]
+    assert KIND_KEY_CHECK == 9
+    assert not key_of(1).opens(@check), "another key does not"
+    0
+
+[[test]]
+fn test_key_check_decodes_exactly_its_length() -> i32
+    let want: [32]u8 = CHECK_OF_KEY_0
+    match KeyCheck.decode(@want)
+        Some(c) =>
+            assert key_of(0).opens(@c), "the decoded check is the stored one"
+        None =>
+            assert false, "32 bytes are a check"
+    let whole: [u8] = @want
+    assert KeyCheck.decode(whole[0..31]).is_none(), "31 bytes are not"
+    let long: [33]u8 = [0; 33]
+    assert KeyCheck.decode(@long).is_none(), "33 bytes are not"
+    0
+
+[[test]]
+fn test_volume_key_unload_locks_and_load_reads_the_data_again() -> i32
+    var v: Vol = keyed_volume(1)
+    let data: Vec<u8> = bytes_of(9000, 4)
+    ok(v.make_dir("/d", MODE_DIR, T2))
+    ok(v.write("/d/f", data[0..data.len()], None, false, T2))
+    assert not v.is_locked(), "a loaded key"
+    ok(v.unload_key())
+    assert v.is_locked(), "the key went away"
+    locked_err<Vec<u8>>(v.read("/d/f"))
+    ok(v.load_key(key_of(1)))
+    assert not v.is_locked(), "the key is back"
+    same(@read_back(@&v, "/d/f"), @data)
+    clean(v)
+    0
+
+[[test]]
+fn test_volume_key_unloads_and_loads_on_a_read_only_pool() -> i32
+    var v: Vol = keyed_volume(8)
+    let data: Vec<u8> = bytes_of(3000, 5)
+    ok(v.write("/f", data[0..data.len()], None, false, T2))
+    commit_now(@&v)
+    v.groups().refuse_writes()
+    assert v.groups().is_read_only(), "the pool refuses writes"
+    ok(v.unload_key())
+    assert v.is_locked(), "the key went away with nothing to commit"
+    assert v.plaintext_resident() == 0, "nothing of the dataset is left"
+    ok(v.load_key(key_of(8)))
+    same(@read_back(@&v, "/f"), @data)
+    clean(v)
+    0
+
+[[test]]
+fn test_volume_key_every_operation_is_locked_without_the_key() -> i32
+    var v: Vol = keyed_volume(2)
+    let data: Vec<u8> = bytes_of(50, 5)
+    ok(v.make_dir("/d", MODE_DIR, T2))
+    ok(v.write("/d/f", data[0..data.len()], None, false, T2))
+    ok(v.unload_key())
+    locked_err<Vec<u8>>(v.read("/d/f"))
+    locked_err(v.stat("/d/f"))
+    locked_err(v.stat("/"))
+    locked_err(v.entries("/d"))
+    locked_err(v.open_file("/d/f"))
+    locked_err(v.first_link("/d/f", true))
+    locked_err<()>(v.write("/d/g", data[0..data.len()], None, false, T2))
+    locked_err<()>(v.make_dir("/e", MODE_DIR, T2))
+    locked_err<()>(v.remove("/d/f", T2))
+    locked_err<()>(v.move_to("/d/f", "/d/h", T2))
+    locked_err<()>(v.set_mode("/d/f", MODE_FILE, T2))
+    locked_err<()>(v.sync())
+    locked_err(v.commit())
+    ok(v.load_key(key_of(2)))
+    same(@read_back(@&v, "/d/f"), @data)
+    assert v.stat("/d/g").is_err(), "the write refused while locked did not happen"
+    0
+
+[[test]]
+fn test_volume_key_open_handle_is_locked_after_unload() -> i32
+    var v: Vol = keyed_volume(3)
+    let data: Vec<u8> = bytes_of(200, 6)
+    ok(v.write("/f", data[0..data.len()], None, false, T2))
+    let h: FileHandle = match v.open_file("/f")
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the file opens"
+            unreachable("the assert stops the test")
+    ok(v.unload_key())
+    var buf: [16]u8 = [0; 16]
+    locked_err<i64>(v.read_at(@h, 0, @buf))
+    ok(v.load_key(key_of(3)))
+    match v.read_at(@h, 0, @buf)
+        Ok(n) =>
+            assert n == 16
+        Err(_) =>
+            assert false, "the handle reads once the key is back"
+    0
+
+[[test]]
+fn test_volume_key_wrong_key_is_refused_and_stays_locked() -> i32
+    var v: Vol = keyed_volume(4)
+    ok(v.write("/f", span_from_strview("secret"), None, false, T2))
+    ok(v.unload_key())
+    fails_with(v.load_key(key_of(5)), "WrongKey")
+    assert v.is_locked(), "a wrong key unlocks nothing"
+    assert v.plaintext_resident() == 0, "a wrong key leaves no plaintext behind"
+    locked_err<Vec<u8>>(v.read("/f"))
+    ok(v.load_key(key_of(4)))
+    assert read_back(@&v, "/f").len() == 6
+    0
+
+[[test]]
+fn test_volume_key_unload_drops_every_cached_plaintext_node() -> i32
+    var v: Vol = keyed_volume(6)
+    for i in 0..40
+        let data: Vec<u8> = bytes_of(4000, i)
+        var name: [3]u8 = ['/', 'a' +% (i as u8 % 26), 'a' +% (i as u8 / 26)]
+        ok(v.write(strview_from_bytes(@name), data[0..data.len()], None, false, T2))
+    ok(v.sync())
+    assert v.plaintext_resident() > 1, "a written tree is resident"
+    ok(v.unload_key())
+    assert v.plaintext_resident() == 0, "nothing of the dataset is left in memory"
+    0
+
+[[test]]
+fn test_volume_key_keyed_volume_opens_locked_and_replays_its_log_at_load() -> i32
+    var v: Vol = keyed_volume(7)
+    let data: Vec<u8> = bytes_of(300, 8)
+    ok(v.make_dir("/d", MODE_DIR, T2))
+    ok(v.write("/d/f", data[0..data.len()], None, false, T2))
+    ok(v.sync())
+    var mounted: Vol = logged(crashed(v))
+    assert mounted.is_locked(), "a keyed dataset mounts locked"
+    assert mounted.replayed() == 0, "no replay without the key"
+    assert mounted.plaintext_resident() == 0, "nothing read while locked is kept"
+    locked_err<Vec<u8>>(mounted.read("/d/f"))
+    var again: Vol = logged(crashed(mounted))
+    assert again.is_locked(), "still locked after a crash while locked"
+    ok(again.load_key(key_of(7)))
+    assert again.replayed() > 0, "the log replayed when the key arrived"
+    same(@read_back(@&again, "/d/f"), @data)
+    clean(again)
+    0
+
+[[test]]
+fn test_volume_key_wrong_key_at_mount_leaves_the_log_for_the_right_one() -> i32
+    var v: Vol = keyed_volume(8)
+    let data: Vec<u8> = bytes_of(100, 9)
+    ok(v.write("/f", data[0..data.len()], None, false, T2))
+    ok(v.sync())
+    var mounted: Vol = logged(crashed(v))
+    fails_with(mounted.load_key(key_of(9)), "WrongKey")
+    assert mounted.replayed() == 0, "a wrong key replays nothing"
+    ok(mounted.load_key(key_of(8)))
+    same(@read_back(@&mounted, "/f"), @data)
+    0
+
+[[test]]
+fn test_volume_key_lifecycle_refusals() -> i32
+    var plain: Vol = logged(opened(formatted_set(1)))
+    fails_with(plain.unload_key(), "NoKey")
+    fails_with(plain.load_key(key_of(1)), "NoKey")
+    assert not plain.is_locked(), "an unkeyed dataset is never locked"
+    var v: Vol = keyed_volume(10)
+    fails_with(v.assign_key(key_of(11)), "Keyed")
+    fails_with(v.load_key(key_of(10)), "KeyLoaded")
+    ok(v.unload_key())
+    fails_with(v.unload_key(), "Locked")
+    fails_with(v.assign_key(key_of(11)), "Locked")
+    0
+
+[[test]]
+fn test_volume_key_damage_list_is_locked_without_the_key() -> i32
+    var v: Vol = keyed_volume(12)
+    ok(v.write("/f", span_from_strview("plain"), None, false, T2))
+    commit_now(@&v)
+    match v.damage()
+        Ok(found) =>
+            assert found.len() == 0, "a keyed dataset with no lost record lists none"
+        Err(_) =>
+            assert false, "the damage list reads"
+    ok(v.unload_key())
+    locked_err(v.damage())
+    ok(v.load_key(key_of(12)))
+    clean(v)
+    0
