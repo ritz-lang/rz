@@ -41,11 +41,14 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, namespace_readlink, namespace_exists, namespace_chmod, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link, namespace_copy_entry, namespace_move_dir, namespace_symlink }
+import goliath.namespace {
+    Namespace, NsStat, namespace_exists, namespace_chmod, namespace_stat, namespace_read,
+    namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode,
+    namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link,
+    namespace_copy_entry, namespace_move_dir, namespace_symlink
+}
 import goliath.error { ErrorCode }
-import goliath.volume { VolumeError, VolumeStat }
-import goliath.inode { InodeKind }
-import ritzlib.gvec { Vec }
+import goliath.volume { VolumeError }
 import fs.g2 { KernelVolume, g2_open, g2_bytes_written }
 import goliath.block_store { BlockDevice }
 import goliath.import_g1 { replace_from_namespace }
@@ -288,27 +291,12 @@ fn stamp(p: *Persist) -> i64
     let clock: fn() -> u64 = p.clock
     clock() as i64
 
-# Give `path` an inode of its own when it is a file other names share: a
-# link in the subtree is a second entry with the same bytes, which on the
-# pool is a hard link until one of its names is changed.
-fn unshare(p: *Persist, vol: *KernelVolume, path: StrView) -> Result<(), VolumeError>
-    let st: VolumeStat = match vol.v.stat(path)
-        Ok(found) => found
-        Err(why) =>
-            match why
-                VolumeError.NotFound => return Ok(())
-                _ => return Err(why)
-    if st.kind != InodeKind.File or st.links < 2
-        return Ok(())
-    let data: Vec<u8> = vol.v.read(path)?
-    vol.v.remove(path, stamp(p))?
-    vol.v.write(path, data[0..data.len], Some(st.mode), true, st.mtime_ns)
-
+# A file's names in the subtree are hard links of one inode on the pool, so
+# a change through any one of them is mirrored once, to the inode.
 fn mirror_file(p: *Persist, c: @FileCommit) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    mirrored(p, unshare(p, vol, c.path))?
     let mode: Option<u32> = match c.mode
         Keep => None
         Set(m) => Some(m)
@@ -339,21 +327,12 @@ fn mirror_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
         return Ok(())
     mirrored(p, (*vol).v.move_to(from, to, stamp(p)))
 
-# `to`, which the namespace has just made a second name of a file or link, as
-# a copy in the volume: a name in the namespace owns its own bytes, so a later
-# write to one must not reach the other.
+# `to`, which the namespace has just made a second name of the file or link
+# at `from`, as a second name of its inode on the pool.
 fn mirror_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    let st: NsStat = match namespace_stat((*p).ns, to)
-        Ok(found) => found
-        Err(_) => return mirrored(p, Err(VolumeError.Io))
-    if st.is_link
-        let target: StrView = match namespace_readlink((*p).ns, to)
-            Ok(t) => t
-            Err(_) => return mirrored(p, Err(VolumeError.Io))
-        return mirrored(p, (*vol).v.make_symlink(to, target, st.modified as i64))
     mirrored(p, vol.v.hard_link(from, to, stamp(p)))
 
 fn mirror_symlink(p: *Persist, path: StrView, target: StrView, modified: u64) -> Result<(), Errno>
@@ -366,14 +345,12 @@ fn mirror_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errn
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    mirrored(p, unshare(p, vol, path))?
     mirrored(p, (*vol).v.set_mtime(path, modified as i64))
 
 fn mirror_mode(p: *Persist, path: StrView, mode: u32) -> Result<(), Errno>
     let vol: *KernelVolume = volume_of(p)
     if vol == 0 as *KernelVolume
         return Ok(())
-    mirrored(p, unshare(p, vol, path))?
     mirrored(p, (*vol).v.set_mode(path, mode, stamp(p)))
 
 # Save the subtree. A failed save leaves `pending` as it was: every later
@@ -554,23 +531,28 @@ pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Err
     gate_leave(@(*p).gate)
     r
 
-# Give the file at `from` a second name at `to` in `ns`, either tree (link(2)):
-# PermissionDenied for a directory, AlreadyExists for a taken name,
-# NotFound for a missing `from` or `to`'s directory.
-pub fn link_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Errno>
+# Give the file at `from` a second name at `to` in `ns`, either tree
+# (link(2)): one file under both names. The file's identity
+# (goliath.namespace NsStat.file), or Perm for a directory, Exist for a
+# taken name, NoEnt for a missing `from` or `to`'s directory.
+pub fn link_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<u64, Errno>
     match namespace_link(ns, from, to)
-        Ok(_) => Ok(())
-        Err(code) => persist_checked(code)
+        Ok(file) => Ok(file)
+        Err(code) =>
+            persist_checked(code)?
+            Err(Errno.Io)
 
-# link_entry in the subtree, named now and owed a save. Nothing is owed when
-# the link is refused.
-pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
+# link_entry in the subtree, named now and owed a save: the file's identity.
+# Nothing is owed when the link is refused.
+pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<u64, Errno>
     gate_enter(@(*p).gate)?
-    var r: Result<(), Errno> = Err(Errno.Io)
+    var r: Result<u64, Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = link_entry((*p).ns, from, to)
         if r.is_ok()
-            r = mirror_link(p, from, to)
+            match mirror_link(p, from, to)
+                Ok(_) => pass
+                Err(e) => r = Err(e)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)

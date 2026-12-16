@@ -1,0 +1,258 @@
+# Hard links in the namespace: a link adds a name for one file, so a write,
+# a chmod or a new time through any name is what every name reads; nlink
+# counts the names, an unlink drops one, and a rename keeps the file.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.result
+import ritzlib.option
+import goliath.blob_store { MemoryBlobStore, memory_store_free }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, NsStat, namespace_new, namespace_read, namespace_write_at, namespace_write_mode,
+    namespace_mkdir, namespace_chmod, namespace_link, namespace_copy_entry, namespace_delete,
+    namespace_stat, namespace_name_of, namespace_fork, namespace_adopt, namespace_symlink
+}
+import goliath.error { ErrorCode }
+
+const MODE_0644: u32 = 420
+const MODE_0600: u32 = 384
+
+fn write(ns: *Namespace, path: StrView, text: StrView, modified: u64) -> ErrorCode
+    let data: Span<u8> = span_from_strview(text)
+    namespace_write_at(ns, path, @data, modified)
+
+# Whether `path` holds exactly `text`.
+fn reads(ns: *Namespace, path: StrView, text: StrView) -> bool
+    namespace_read(ns, path).as_strview().eq(text)
+
+# The stat of `path`; fails the calling test when it is missing.
+[[test_helper]]
+fn stat_of(ns: *Namespace, path: StrView) -> NsStat
+    match namespace_stat(ns, path)
+        Ok(st) => st
+        Err(_) =>
+            assert false, "the path is there"
+            unreachable("the assert stops the test")
+
+# The file `from` and `to` name after linking them; fails the test on Err.
+[[test_helper]]
+fn linked(ns: *Namespace, from: StrView, to: StrView) -> u64
+    match namespace_link(ns, from, to)
+        Ok(file) => file
+        Err(_) =>
+            assert false, "the link is made"
+            0
+
+[[test]]
+fn test_link_gives_both_names_one_file_and_two_links() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    assert stat_of(@ns, "/a").links == 1, "one name before the link"
+    assert stat_of(@ns, "/a").file == 0, "a file with one name has no identity yet"
+    let file: u64 = linked(@ns, "/a", "/b")
+    assert file != 0, "a linked file has an identity"
+    assert stat_of(@ns, "/a").file == file
+    assert stat_of(@ns, "/b").file == file
+    assert stat_of(@ns, "/a").links == 2
+    assert stat_of(@ns, "/b").links == 2
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_write_through_the_old_name_shows_under_the_new_one() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/d/b")
+    assert write(@ns, "/a", "two!", 20) == ErrorCode.Ok
+    assert reads(@ns, "/d/b", "two!"), "the new name reads the write"
+    let st: NsStat = stat_of(@ns, "/d/b")
+    assert st.size == 4
+    assert st.modified == 20
+    assert st.file == file, "the write keeps the identity"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_write_through_the_new_name_shows_under_the_old_one() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/b")
+    assert write(@ns, "/b", "three", 30) == ErrorCode.Ok
+    assert reads(@ns, "/a", "three")
+    assert stat_of(@ns, "/a").modified == 30
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_chmod_through_one_name_is_every_name_s_mode() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/b")
+    assert namespace_chmod(@ns, "/b", MODE_0600) == ErrorCode.Ok
+    assert stat_of(@ns, "/a").mode == MODE_0600
+    let data: Span<u8> = span_from_strview("x")
+    assert namespace_write_mode(@ns, "/a", @data, MODE_0644, 40) == ErrorCode.Ok
+    assert stat_of(@ns, "/b").mode == MODE_0644, "a write with a mode sets it for both"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_unlink_drops_one_name_and_the_file_lives_on() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/tmp1", "init", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/tmp1", "/name")
+    assert namespace_delete(@ns, "/tmp1") == ErrorCode.Ok
+    let st: NsStat = stat_of(@ns, "/name")
+    assert st.links == 1, "one name left"
+    assert st.file == file, "the file keeps its identity"
+    assert reads(@ns, "/name", "init")
+    assert write(@ns, "/name", "next", 20) == ErrorCode.Ok
+    assert reads(@ns, "/name", "next")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_name_of_finds_a_live_name_after_the_first_is_gone() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/shm") == ErrorCode.Ok
+    assert write(@ns, "/shm/sem.XXXX", "2", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/shm/sem.XXXX", "/shm/sem.NAME")
+    assert namespace_delete(@ns, "/shm/sem.XXXX") == ErrorCode.Ok
+    var buf: [64]u8 = [0; 64]
+    match namespace_name_of(@ns, file, @buf)
+        Some(name) =>
+            assert name.eq("/shm/sem.NAME"), "the surviving name"
+        None =>
+            assert false, "the file still has a name"
+    assert namespace_delete(@ns, "/shm/sem.NAME") == ErrorCode.Ok
+    assert namespace_name_of(@ns, file, @buf).is_none(), "no name once every one is gone"
+    assert namespace_name_of(@ns, 0, @buf).is_none(), "0 is no file"
+    var tiny: [4]u8 = [0; 4]
+    assert write(@ns, "/long-name", "x", 1) == ErrorCode.Ok
+    let other: u64 = linked(@ns, "/long-name", "/other-long")
+    assert namespace_name_of(@ns, other, @tiny).is_none(), "a name that does not fit is no name"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_rename_keeps_the_file() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/b")
+    assert namespace_copy_entry(@ns, "/b", "/c").is_ok()
+    assert namespace_delete(@ns, "/b") == ErrorCode.Ok
+    assert stat_of(@ns, "/c").file == file
+    assert write(@ns, "/c", "moved", 20) == ErrorCode.Ok
+    assert reads(@ns, "/a", "moved"), "the renamed name is still the file"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_rename_over_a_linked_name_leaves_its_other_names() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/b")
+    assert write(@ns, "/new", "other", 20) == ErrorCode.Ok
+    assert namespace_copy_entry(@ns, "/new", "/b").is_ok()
+    assert namespace_delete(@ns, "/new") == ErrorCode.Ok
+    assert stat_of(@ns, "/b").file != file, "the name now holds the other file"
+    assert stat_of(@ns, "/a").links == 1
+    assert write(@ns, "/b", "changed", 30) == ErrorCode.Ok
+    assert reads(@ns, "/a", "one"), "the first file is untouched"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_equal_bytes_without_a_link_stay_two_files() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "same", 10) == ErrorCode.Ok
+    assert write(@ns, "/b", "same", 10) == ErrorCode.Ok
+    assert write(@ns, "/a", "diff", 20) == ErrorCode.Ok
+    assert reads(@ns, "/b", "same")
+    assert stat_of(@ns, "/b").links == 1
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_each_link_of_two_files_gets_its_own_identity() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "a", 10) == ErrorCode.Ok
+    assert write(@ns, "/x", "x", 10) == ErrorCode.Ok
+    let first: u64 = linked(@ns, "/a", "/b")
+    let second: u64 = linked(@ns, "/x", "/y")
+    assert first != second
+    assert linked(@ns, "/b", "/c") == first, "a third name joins the file"
+    assert stat_of(@ns, "/a").links == 3
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_fork_shares_the_identity_and_numbers_past_it() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/b")
+    var fork: Namespace = namespace_fork(@ns)
+    assert write(@fork, "/b", "forked", 20) == ErrorCode.Ok
+    assert reads(@ns, "/a", "one"), "the live tree is untouched"
+    assert reads(@fork, "/a", "forked")
+    assert write(@fork, "/x", "x", 10) == ErrorCode.Ok
+    let other: u64 = linked(@fork, "/x", "/y")
+    assert other != file
+    namespace_adopt(@ns, @fork)
+    assert reads(@ns, "/a", "forked")
+    assert write(@ns, "/p", "p", 10) == ErrorCode.Ok
+    let third: u64 = linked(@ns, "/p", "/q")
+    assert third != file and third != other, "the adopted tree's identities are not reused"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_symbolic_link_can_be_hard_linked() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_symlink(@ns, "/s", "target", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/s", "/t")
+    let st: NsStat = stat_of(@ns, "/t")
+    assert st.is_link
+    assert st.links == 2
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_link_refusals_are_unchanged() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    match namespace_link(@ns, "/d", "/e")
+        Ok(_) =>
+            assert false, "a directory is refused"
+        Err(e) =>
+            assert e == ErrorCode.PermissionDenied
+    match namespace_link(@ns, "/a", "/d")
+        Ok(_) =>
+            assert false, "a taken name is refused"
+        Err(e) =>
+            assert e == ErrorCode.AlreadyExists
+    match namespace_link(@ns, "/gone", "/e")
+        Ok(_) =>
+            assert false, "a missing source is refused"
+        Err(e) =>
+            assert e == ErrorCode.NotFound
+    assert stat_of(@ns, "/a").links == 1, "a refused link adds no name"
+    assert stat_of(@ns, "/a").file == 0, "and gives no identity"
+    memory_store_free(@store)
+    0

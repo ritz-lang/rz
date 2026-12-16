@@ -1,7 +1,8 @@
 """Harland's stat record is ritzlib.harland.abi Stat.
 
 Linux keeps the 144-byte `struct stat` in ritzlib/sys.ritz. Harland's record
-is kind, permission bits, size, dataset, ino and one modified time, declared in
+is kind, permission bits, size, dataset, ino, one modified time and the count
+of the file's names, declared in
 ritzlib/harland/abi.ritz and repeated in sys.ritz so `import ritzlib.sys`
 still names Stat. The kernel imports the abi record and does not declare a
 second Stat. These tests lock the fields: a rename, a retype or a reorder
@@ -33,6 +34,7 @@ HARLAND_STAT = [
     ("dataset", "u64"),
     ("ino", "u64"),
     ("modified", "Timespec"),
+    ("links", "u64"),
 ]
 
 STATFS_FIELDS = [

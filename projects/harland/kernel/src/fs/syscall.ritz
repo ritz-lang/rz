@@ -29,7 +29,10 @@ import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill }
 import fs.route { route, Tree, route_is_sys }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
-import goliath.namespace { Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold, namespace_stat }
+import goliath.namespace {
+    Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
+    namespace_stat, namespace_name_of
+}
 import ritzlib.result
 import ritzlib.option
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
@@ -388,7 +391,10 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
         (*f).size = 0
         (*f).path = copy
         (*f).path_len = path.len as u64
-        (*f).meta = NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493 }
+        (*f).meta = NsStat {
+            is_dir: true, is_link: false, size: 0, modified: 0,
+            mode: 493, file: 0, links: 1
+        }
         (*f).dir = true
         (*f).sysdir = true
         return fd as i64
@@ -402,7 +408,10 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     (*f).size = snap.len
     (*f).path = 0 as *u8
     (*f).path_len = 0
-    (*f).meta = NsStat { is_dir: false, is_link: false, size: snap.len, modified: 0, mode: 292 }
+    (*f).meta = NsStat {
+        is_dir: false, is_link: false, size: snap.len, modified: 0,
+        mode: 292, file: 0, links: 1
+    }
     (*f).dir = false
     (*f).sys = true
     fd as i64
@@ -525,7 +534,10 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     (*f).sync_mark = kfs_sync_mark()
     if deferred
         # What the close will create: an empty regular file of this mode
-        (*f).meta = NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: mode }
+        (*f).meta = NsStat {
+            is_dir: false, is_link: false, size: 0, modified: 0,
+            mode: mode, file: 0, links: 1
+        }
     else
         (*f).meta = fs_open_meta(ns, path)
 
@@ -705,7 +717,10 @@ pub fn sys_open_at(base: StrView, path: StrView, flags: i32, mode: u32) -> i64
 fn fs_open_meta(ns: *Namespace, path: StrView) -> NsStat
     match namespace_stat(ns, path)
         Ok(st) => st
-        Err(_) => NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420 }
+        Err(_) => NsStat {
+            is_dir: false, is_link: false, size: 0, modified: 0,
+            mode: 420, file: 0, links: 1
+        }
 
 # ============================================================================
 # sys_fstat - The status of an open fd
@@ -1008,11 +1023,20 @@ fn fs_commit_bytes(old: Span<u8>, pending: Span<u8>, wpos: u64) -> Result<Commit
             kfree(merged)
             Err(Errno.Io)
 
-# Write `bytes` back through the path routing: the runtime tree always, and
-# the persistent subtree too when the path is at or below /var (which is the
-# namespace the blob was held in).
-fn fs_commit_to_path(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
-    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+# The name f's commits write through, into `buf`: a file opened before or
+# after it was linked commits to whichever of its names is still there, so
+# a write through an fd whose name was unlinked reaches the others. A file
+# never linked commits to the path it was opened by. None once every name
+# of a linked file is gone: its bytes then reach no file.
+fn fs_commit_target(f: *FsFile, buf: [u8]) -> Option<StrView>
+    if f.meta.file == 0
+        return Some(StrView { ptr: f.path, len: f.path_len as i64 })
+    namespace_name_of(f.ns, f.meta.file, buf)
+
+# Write `bytes` back as f's file at `path` (fs_commit_target) through the
+# path routing: the persistent subtree at or below /var, the runtime tree
+# anywhere else (the namespace the blob was held in either way).
+fn fs_commit_to_path(f: *FsFile, path: StrView, bytes: Span<u8>) -> Result<(), Errno>
     if fs_is_sync((*f).flags)
         # O_EXCL guards the create the open deferred to here; an open that
         # created the file has met it, and a later commit is no create.
@@ -1048,9 +1072,13 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
                 var bytes: Span<u8> = c.bytes
                 if bytes.len == 0
                     bytes = span_from_ptr<u8>(@empty, 0)
-                result = match fs_commit_to_path(f, bytes)
-                    Ok(_) => 0
-                    Err(e) => e as i32
+                var name_buf: [4096]u8
+                result = match fs_commit_target(f, span_from_ptr<u8>(@name_buf[0], AT_PATH_MAX))
+                    Some(path) =>
+                        match fs_commit_to_path(f, path, bytes)
+                            Ok(_) => 0
+                            Err(e) => e as i32
+                    None => 0
                 if c.owned != 0 as *u8
                     kfree(c.owned)
     if wbuf != 0 as *u8
@@ -1402,16 +1430,21 @@ fn fs_unit(rc: i32) -> Result<(), Errno>
         None => Err(Errno.Io)
 
 # Commit `bytes` as the whole file of f, a writable fd that stays open,
-# through its path; then f refers to the new blob. Its pending write run is
-# part of that blob, so close owes the file neither those bytes nor a
-# truncate nor a create. Err from the commit or, if the path vanished at
-# once, NoEnt; on Err f is unchanged.
+# through its name (fs_commit_target); then f refers to the new blob. Its
+# pending write run is part of that blob, so close owes the file neither
+# those bytes nor a truncate nor a create. Err from the commit or, if the
+# path vanished at once, NoEnt; on Err f is unchanged. A linked file whose
+# every name is gone commits nothing and keeps its run, so the fd still
+# reads what it wrote.
 fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
-    fs_commit_to_path(f, bytes)?
+    var name_buf: [4096]u8
+    let path: StrView = match fs_commit_target(f, span_from_ptr<u8>(@name_buf[0], AT_PATH_MAX))
+        Some(name) => name
+        None => return Ok(())
+    fs_commit_to_path(f, path, bytes)?
     # Holding the new blob before releasing the old one keeps the bytes
     # data_ptr points at alive either side.
     let ns: *Namespace = (*f).ns
-    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
     let new_id: BlobId = namespace_resolve(ns, path)
     if blob_id_is_zero(@new_id)
         return Err(Errno.NoEnt)
@@ -1483,17 +1516,39 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
 #
 # {from, to} as bytes and length, as rename's. A hard link changes both
 # trees' entries, so it needs CREATE by the rules mkdir follows; within one
-# tree as rename (Xdev between /var and the rest).
+# tree as rename (Xdev between /var and the rest). Both names are one file:
+# a write through either, or through an fd open on either, is what both
+# read.
 
 pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
     if route_is_sys(from) or route_is_sys(to)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
-    let r: Result<(), Errno> = kfs_link(from, to)
-    if r.is_ok() and kfs_is_durable(to)
+    let file: u64 = kfs_link(from, to)?
+    fs_identify_open(kfs_ns_for(from), from, file)
+    if kfs_is_durable(to)
         kfs_save_later()
-    r
+    Ok(())
+
+# Give every writable fd, in any process, open on `path` in `ns` before its
+# file had an identity the identity `file` a link just gave it, so its
+# commits reach the file's names rather than `path` alone (fs_commit_target).
+fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
+    for slot in 0..FS_MAX_PROCS
+        let p: *FsProc = fs_procs[slot]
+        if p == 0 as *FsProc
+            continue
+        for fd in 3..MAX_FDS
+            # A dup shares its owner's FsFile, so each file is seen once.
+            if fd_owner(@p.table, fd) != fd
+                continue
+            let f: *FsFile = fs_file(p, fd)
+            if f == 0 as *FsFile or f.dir or f.sys or f.path == 0 as *u8
+                continue
+            let name: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
+            if f.ns == ns and f.meta.file == 0 and name.eq(path)
+                f.meta.file = file
 
 # ============================================================================
 # Permissions are limited to rwx bits in the single-user namespace.

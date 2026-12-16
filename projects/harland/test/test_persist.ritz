@@ -204,7 +204,7 @@ fn durable(p: *Persist, path: StrView, text: StrView) -> Result<(), Errno>
     let c: FileCommit = commit_of(path, text, WriteMode.Keep)
     persist_commit_durable(p, @c)
 
-fn errno_of(r: Result<(), Errno>) -> i32
+fn errno_of<T>(r: Result<T, Errno>) -> i32
     match r
         Ok(_) => 0
         Err(e) => e as i32
@@ -865,7 +865,7 @@ fn test_open_plan() -> i32
 # Removing a file or directory: unlink and rmdir
 # ============================================================================
 
-fn errno_is(r: Result<(), Errno>, want: Errno) -> bool
+fn errno_is<T>(r: Result<T, Errno>, want: Errno) -> bool
     errno_of(r) == want as i32
 
 # remove_entry is what unlink and rmdir check in either tree: a file for
@@ -1265,40 +1265,75 @@ fn test_a_link_on_the_pool_shares_the_file_s_data() -> i32
     rig_end(r)
     0
 
-# Each name of a link is its own file, as the subtree serves it: writing
-# one leaves the other's bytes, on the pool as well as live.
+# The names of a link are one file: writing either is what both read, live
+# and on the pool.
 [[test]]
-fn test_writing_one_linked_name_leaves_the_other() -> i32
+fn test_writing_one_linked_name_is_what_the_other_reads() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     assert plain(@p, "/a", "one").is_ok()
     assert persist_link(@p, "/a", "/b").is_ok()
     assert plain(@p, "/b", "two").is_ok()
+    assert reads(@r.ns, "/a", "two"), "live"
     assert persist_save(@p).is_ok()
-    assert image_reads(@r.dev, "/a", "one")
+    assert image_reads(@r.dev, "/a", "two")
     assert image_reads(@r.dev, "/b", "two")
     assert plain(@p, "/a", "three").is_ok()
     assert persist_save(@p).is_ok()
     assert image_reads(@r.dev, "/a", "three")
-    assert image_reads(@r.dev, "/b", "two")
+    assert image_reads(@r.dev, "/b", "three")
+    rig_end(r)
+    0
+
+# A link survives a reboot as a link: the image loads both names as one
+# file, so a write through one after the reboot is what the other reads.
+[[test]]
+fn test_a_link_is_one_file_after_a_reboot() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@p, "/tmp1", "init").is_ok()
+    assert persist_link(@p, "/tmp1", "/name").is_ok()
+    assert persist_remove(@p, "/tmp1", RemoveKind.File).is_ok()
+    assert plain(@p, "/other", "init").is_ok()
+    assert persist_link(@p, "/other", "/other2").is_ok()
+    assert persist_save(@p).is_ok()
+    var store: MemoryBlobStore = memory_store_new()
+    var booted: Namespace
+    assert image_loaded(@r.dev, @store, @booted), "the image loads"
+    match namespace_stat(@booted, "/other2")
+        Ok(st) =>
+            assert st.links == 2, "both names, one file"
+        Err(_) =>
+            assert false, "the link is in the image"
+    let data: Span<u8> = span_from_strview("after")
+    assert namespace_write(@booted, "/other", @data) == ErrorCode.Ok
+    assert reads(@booted, "/other2", "after"), "the other name reads the write"
+    match namespace_stat(@booted, "/name")
+        Ok(st) =>
+            assert st.links == 1, "the unlinked name is gone"
+        Err(_) =>
+            assert false, "the surviving name is in the image"
+    memory_store_free(@store)
     rig_end(r)
     0
 
 const RETIMED_NS: u64 = 99
 
-# Setting one linked name's modified time leaves the other's.
+# Setting one linked name's modified time sets the file's, which both names
+# report.
 [[test]]
-fn test_retiming_one_linked_name_leaves_the_other() -> i32
+fn test_retiming_one_linked_name_retimes_the_file() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
     assert plain(@p, "/a", "one").is_ok()
     assert persist_link(@p, "/a", "/b").is_ok()
-    let before: u64 = live_modified(@r.ns, "/a")
     assert persist_set_modified(@p, "/b", RETIMED_NS).is_ok()
+    assert live_modified(@r.ns, "/a") == RETIMED_NS, "live"
     assert persist_save(@p).is_ok()
-    assert image_modified(@r.dev, "/a") == before
+    assert image_modified(@r.dev, "/a") == RETIMED_NS
     assert image_modified(@r.dev, "/b") == RETIMED_NS
     assert image_reads(@r.dev, "/b", "one")
     rig_end(r)
@@ -1324,10 +1359,10 @@ fn live_mode(ns: *Namespace, path: StrView) -> u32
             assert false, "the subtree holds the path"
             0
 
-# chmod(2) reaches the pool, so a reboot serves the new mode, and on one
-# linked name it leaves the other's.
+# chmod(2) reaches the pool, so a reboot serves the new mode, and through one
+# linked name it is the file's mode under every name.
 [[test]]
-fn test_chmod_reaches_the_pool_and_leaves_a_linked_name() -> i32
+fn test_chmod_reaches_the_pool_and_every_linked_name() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = rig_persist(r)
@@ -1339,8 +1374,9 @@ fn test_chmod_reaches_the_pool_and_leaves_a_linked_name() -> i32
     assert persist_chmod(@p, "/b", OWNER_ONLY).is_ok()
     assert live_mode(@r.ns, "/b") == OWNER_ONLY, "live"
     assert persist_save(@p).is_ok()
+    assert live_mode(@r.ns, "/a") == OWNER_ONLY, "live, the other name too"
     assert image_mode(@r.dev, "/b") == OWNER_ONLY, "the pool holds the new mode"
-    assert image_mode(@r.dev, "/a") == before, "the other name keeps its mode"
+    assert image_mode(@r.dev, "/a") == OWNER_ONLY, "for both names"
     assert image_reads(@r.dev, "/b", "one")
     rig_end(r)
     0

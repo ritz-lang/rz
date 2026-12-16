@@ -11,7 +11,8 @@ import goliath.blob_id { BlobId, blob_id_to_hex }
 import goliath.hosted { memory_store_new }
 import goliath.blob_store { MemoryBlobStore }
 import goliath.namespace {
-    Namespace, namespace_new, namespace_write_mode, namespace_mkdir_mode, namespace_symlink
+    Namespace, namespace_new, namespace_write_mode, namespace_mkdir_mode, namespace_symlink,
+    namespace_link, namespace_stat, namespace_read
 }
 import goliath.error { ErrorCode }
 import goliath.inode { InodeKind }
@@ -269,17 +270,17 @@ fn links_of(v: @&Vol, path: StrView) -> u32
             assert false, "stat"
             0
 
-# Goliath 1 names that share a blob, mode and time are one file on the pool
-# with a name each, so a tree of many links fits in the space of its files.
-# A name of the same bytes with its own mode is a file of its own.
+# Names of one Goliath 1 file (a hard link made them) are links of one inode
+# on the pool, so a tree of many links fits in the space of its files. Names
+# that only share bytes, mode and time are files of their own.
 [[test]]
-fn test_import_g1_names_of_one_blob_are_links_of_one_file() -> i32
+fn test_import_g1_names_of_one_file_are_links_of_one_inode() -> i32
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
     put(@ns, "/busybox", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
-    put(@ns, "/ls", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
-    put(@ns, "/cat", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
-    put(@ns, "/copy", @bytes_of(RECORD_LEN, 7), 0x1A4, MTIME)
+    assert namespace_link(@ns, "/busybox", "/ls").is_ok()
+    assert namespace_link(@ns, "/busybox", "/cat").is_ok()
+    put(@ns, "/copy", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
     var v: Vol = match Volume.open(opened(formatted_set(1)), 1)
         Ok(vol) => vol
         Err(_) =>
@@ -292,8 +293,46 @@ fn test_import_g1_names_of_one_blob_are_links_of_one_file() -> i32
             assert false, "the import runs"
     assert links_of(@&v, "/busybox") == 3
     assert links_of(@&v, "/cat") == 3
-    assert links_of(@&v, "/copy") == 1
+    assert links_of(@&v, "/copy") == 1, "equal bytes are not a link"
     has_file(@&v, "/ls", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
-    has_file(@&v, "/copy", @bytes_of(RECORD_LEN, 7), 0x1A4, MTIME)
+    has_file(@&v, "/copy", @bytes_of(RECORD_LEN, 7), 0x1ED, MTIME)
     checks_clean(v.groups().device().all())
+    0
+
+# The names of one inode load as one file: a write through one is what the
+# other reads, and nlink counts both. A file of its own stays one.
+[[test]]
+fn test_load_namespace_makes_an_inode_s_names_one_file() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    put(@ns, "/a", @bytes_of(INLINE_LEN, 1), 0x1A4, MTIME)
+    assert namespace_link(@ns, "/a", "/b").is_ok()
+    put(@ns, "/c", @bytes_of(INLINE_LEN, 1), 0x1A4, MTIME)
+    var v: Vol = match Volume.open(opened(formatted_set(1)), 1)
+        Ok(vol) => vol
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    assert import_namespace(@ns, @&v).is_ok(), "the import runs"
+    var store2: MemoryBlobStore = memory_store_new()
+    var loaded: Namespace = namespace_new(@store2)
+    match load_namespace(@&v, @loaded)
+        Ok(done) =>
+            assert done.files == 3, "every name"
+        Err(why) =>
+            report(why)
+            assert false, "the load runs"
+    match namespace_stat(@loaded, "/b")
+        Ok(st) =>
+            assert st.links == 2, "both names of the inode"
+        Err(_) =>
+            assert false, "stat /b"
+    match namespace_stat(@loaded, "/c")
+        Ok(st) =>
+            assert st.links == 1, "a file of its own"
+        Err(_) =>
+            assert false, "stat /c"
+    put(@loaded, "/a", @bytes_of(5, 9), 0x1A4, MTIME + 1)
+    assert namespace_read(@loaded, "/b").len == 5, "the other name reads the write"
+    assert namespace_read(@loaded, "/c").len == INLINE_LEN, "the other file does not"
     0

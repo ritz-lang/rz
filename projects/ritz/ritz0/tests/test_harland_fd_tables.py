@@ -105,13 +105,13 @@ pub fn klog_hex_prefix(n: u64) -> i32
 # so a test can see that a process's FsProc, path copies and write buffers
 # all go back.
 HEAP_STUB = """\
-var g_arena: [8388608]u8
+var g_arena: [16777216]u8
 var g_top: u64 = 0
 var g_live: i64 = 0
 
 pub fn kalloc(size: u64) -> *u8
     let n: u64 = (size + 15) & 18446744073709551600
-    if g_top + n > 8388608
+    if g_top + n > 16777216
         return 0 as *u8
     let p: *u8 = @g_arena[0] + g_top
     g_top = g_top + n
@@ -200,6 +200,7 @@ import goliath.blob_id { BlobId }
 import goliath.blob_store { MemoryBlobStore, blob_stub_store, blob_stub_set, memory_store_get }
 import goliath.error { ErrorCode }
 import ritzlib.result
+import ritzlib.option
 
 pub struct Namespace
     count: i32
@@ -211,6 +212,8 @@ pub struct NsStat
     size: u64
     modified: u64
     mode: u32
+    file: u64
+    links: u32
 
 var g_ns: Namespace
 var g_paths: [8][16]u8
@@ -291,10 +294,14 @@ pub fn ns_stub_write(path: StrView, data: *u8, size: u64) -> i32
 
 pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode>
     if is_stub_dir(path)
-        return Ok(NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493 })
+        return Ok(NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493, file: 0, links: 1 })
     if find(path) == 0
         return Err(ErrorCode.NotFound)
-    Ok(NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420 })
+    Ok(NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1 })
+
+# No stub file is linked, so no identity has a name.
+pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView>
+    None
 
 # Writes that carried data, whether `path` now holds `want`, and blob holds
 # not yet dropped.
@@ -462,7 +469,7 @@ pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: 
 pub fn kfs_clock() -> u64
     0
 
-pub fn kfs_link(from: StrView, to: StrView) -> Result<(), Errno>
+pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
     Err(Errno.NoEnt)
 
 pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
