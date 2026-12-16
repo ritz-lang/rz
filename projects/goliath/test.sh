@@ -154,6 +154,8 @@ expect g2_import_chk 0       ''                 -- "$G2" check "$TMP/pool2.img"
 expect g2_import_bad nonzero 'image file'       -- "$G2" import "$TMP/no-such.g1" "$TMP/pool2.img"
 expect g2_import_use nonzero 'import takes'     -- "$G2" import "$TMP/g1.img"
 expect g2_cat_use    nonzero 'cat takes'        -- "$G2" cat "$TMP/pool.img"
+expect g2_rollback_rw nonzero 'nothing to roll back' -- "$G2" rollback "$TMP/pool2.img"
+expect g2_rollback_use nonzero 'rollback takes'   -- "$G2" rollback
 expect g2_export_use nonzero 'export-g1 takes'  -- "$G2" export-g1 "$TMP/pool.img" "$TMP/g1.img"
 # One flipped byte in the root node (block 147, the body length): exit 1.
 printf '\x01' | dd of="$TMP/pool.img" bs=1 seek=$((147 * 4096 + 8)) conv=notrunc status=none
@@ -163,6 +165,8 @@ if [ $rc -eq 1 ] && grep -q '^device 0: node 147: hash mismatch$' "$TMP/g2.out";
 else
     fail "g2_check_finds: exit $rc, want 1: $(cat "$TMP/g2.out")"
 fi
+# A damaged first state has no earlier one to mount: nothing to roll back to.
+expect g2_rollback_none nonzero 'damaged'        -- "$G2" rollback "$TMP/pool.img"
 # A Mirror(2) pool of two images: clean, then one flipped byte in the second
 # image's root node is named on device 1.
 expect g2_mirror_format 0    ''                 -- "$G2" format "$TMP/m0.img" "$TMP/m1.img" --size 20M

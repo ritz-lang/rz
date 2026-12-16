@@ -707,8 +707,19 @@ writes each changed bitmap page to its other slot and the table to a new
 block the uberblock's bootstrap entry names; the old table is freed like
 any block the group stopped reaching). It walks the newest state and the
 held states before it, restores the frees still pending from the blocks
-each stopped reaching, and refuses a state whose tree does not verify
-on any one device (`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
+each stopped reaching, and finds the newest state's tree not verifying
+on any one device. `pool_open` then refuses (`MountError.Damaged`);
+`pool_mount` instead mounts the newest earlier state, within the held
+states, whose tree verifies, read-only (`MountMode.ReadOnly`, naming the
+damaged group and its first fault): every write, free and commit is refused
+(`TxgError.ReadOnly`, `StoreError.ReadOnly`, `VolumeError.ReadOnly`), the
+intent log is not replayed, and nothing is written to the devices.
+`pool_rollback(devs, to)` (`goliath2 rollback IMAGE`) returns it to
+read-write: it opens that state, rebuilds the space map from the blocks it
+reaches, and commits group highest seen + 1 naming its root, with the
+lineage renewed. The held states then end at the lineage change
+(`held_states`), so the abandoned states are not read again, and the blocks
+they held come back as free space in that commit. It holds, in the bitmaps it loaded, the intent
 log blocks those states reach that the newest space map does not yet
 record ("The intent log" below). A state only some labels hold, the trace
 of a commit cut part way through step 5, is first written to every label

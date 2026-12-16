@@ -14,7 +14,9 @@ import goliath.image_device { ImageDevice, Access }
 import goliath.pool { PoolError, FormatOptions, pool_format }
 import goliath.pool_check { Finding, pool_check }
 import goliath.pool_dump { DumpPart, pool_dump }
-import goliath.pool_mount { PoolDevices, PoolSpace, MountError, pool_open }
+import goliath.pool_mount {
+    PoolDevices, PoolSpace, MountError, MountMode, pool_open, pool_mount, pool_rollback
+}
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.tree { NodeStore }
 import goliath.g1_disk { G1Disk, g1_device }
@@ -39,6 +41,7 @@ pub enum ImageError
     Path(VolumeError)           # the tree opened; the path asked for did not resolve
     Import(ImportError)         # the import stopped
     Damaged(u64)                # the file asked for is lost from this byte on its devices
+    NotReadOnly                 # the pool mounts read-write: there is nothing to roll back
 
 impl ImageError
     # One line naming why the tool stopped.
@@ -55,6 +58,8 @@ impl ImageError
             ImageError.Path(why) => format_into(@&out, "{path_fault(why)}")
             ImageError.Damaged(offset) =>
                 format_into(@&out, "offset {offset}: damaged, no copy holds it")
+            ImageError.NotReadOnly =>
+                format_into(@&out, "the pool mounts read-write: nothing to roll back")
             ImageError.Import(why) =>
                 match why
                     ImportError.NotEmpty => format_into(@&out, "the pool already holds files")
@@ -82,6 +87,7 @@ fn path_fault(why: VolumeError) -> StrView
         VolumeError.NoSpace => "the pool is full"
         VolumeError.Io => "the pool's devices could not be read"
         VolumeError.NotOpen => "the file is not open"
+        VolumeError.ReadOnly => "the pool is mounted read-only"
         VolumeError.Damaged(_) => "the file is damaged"
 
 fn pool_step<T>(r: Result<T, PoolError>) -> Result<T, ImageError>
@@ -242,3 +248,34 @@ pub fn image_export_g1(paths: [StrView], target: StrView, bytes: i64) -> Result<
     match fd.close()
         Ok(_) => Ok(done)
         Err(why) => Err(ImageError.File(why))
+
+# A rollback done: the group the pool returned to, and the group that now
+# names its tree.
+pub struct Rolled
+    to: u64
+    at: u64
+
+# Return a pool that mounts read-only, its newest state damaged, to
+# read-write at the state it mounted (docs/GOLIATH2_FORMAT.md 5.2).
+pub fn image_rollback(paths: [StrView]) -> Result<Rolled, ImageError>
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadWrite)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    let mounted = match pool_mount<ImageDevice>(devs)
+        Ok(m) => m
+        Err(why) => return Err(ImageError.Mount(why))
+    match mounted.mode
+        MountMode.ReadWrite => return Err(ImageError.NotReadOnly)
+        MountMode.ReadOnly(_) => pass
+    let to: u64 = match mounted.groups.last_committed()
+        Some(c) => c.txg
+        None => return Err(ImageError.NotReadOnly)
+    let back: Vec<ImageDevice> = mounted.groups.close().close()
+    let rolled = match pool_rollback<ImageDevice>(back, to)
+        Ok(g) => g
+        Err(why) => return Err(ImageError.Mount(why))
+    match rolled.last_committed()
+        Some(c) => Ok(Rolled { to: to, at: c.txg })
+        None => Err(ImageError.NotReadOnly)

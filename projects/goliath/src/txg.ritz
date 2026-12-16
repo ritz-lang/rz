@@ -132,6 +132,7 @@ pub enum TxgError
     Busy                    # a quiesced group has not synced yet
     Idle                    # no group is quiesced
     Poisoned                # an earlier sync failed; open the volume again
+    ReadOnly                # the pool is mounted read-only: nothing may change
 
 # Where a block of some blocks was given room: one run, or, when no free
 # run is long enough, a gang (gang.ritz) whose header is still to write.
@@ -242,6 +243,7 @@ pub struct Groups<D, A>
     frees: Vec<DeferredFree>
     dirty_bytes: i64
     poisoned: bool
+    read_only: bool
 
 # A volume with an empty tree whose first group is 1. Nothing is on the
 # device until the first sync.
@@ -260,6 +262,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         frees: vec_new<DeferredFree>(),
         dirty_bytes: 0,
         poisoned: false,
+        read_only: false,
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -283,9 +286,15 @@ pub fn groups_open<D: NodeStore + RootSink, A: Space>(
         frees: vec_new<DeferredFree>(),
         dirty_bytes: 0,
         poisoned: false,
+        read_only: false,
     })
 
 impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
+    # Refuse every change from now on: each write, free and commit fails
+    # with TxgError.ReadOnly.
+    pub fn refuse_writes(self: @&Groups<D, A>)
+        self.read_only = true
+
     # The group changes go to.
     pub fn open_txg(self: @Groups<D, A>) -> u64
         self.tree.open_txg()
@@ -326,11 +335,13 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # reaching, once no tree among the three newest committed can reach it:
     # every run of a gang, read from its header now.
     pub fn free_later(self: @&Groups<D, A>, at: Laddr, blocks: u64) -> Result<(), TxgError>
+        self.check_writable()?
         self.free_place_in(self.tree.open_txg(), at, blocks)
 
     # Give back at once the `blocks`-block block at `at`, which no tree
     # reaches: every run of a gang, read from its header.
     pub fn release_now(self: @&Groups<D, A>, at: Laddr, blocks: u64) -> Result<(), TxgError>
+        self.check_writable()?
         let runs: Vec<FreeRun> = place_runs(@&self.dev, at, blocks)?
         for i in 0..runs.len()
             self.space.release(runs[i].at, runs[i].blocks)
@@ -370,6 +381,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Store `value` under `key` in the open group.
     pub fn insert(self: @&Groups<D, A>, key: [u8], value: [u8]) -> Result<(), TxgError>
+        self.check_writable()?
         self.check_usable()?
         match tree_insert(@&self.tree, @&self.dev, key, value)
             Ok(_) => pass
@@ -379,6 +391,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Remove `key` in the open group; false when it was not there.
     pub fn remove(self: @&Groups<D, A>, key: [u8]) -> Result<bool, TxgError>
+        self.check_writable()?
         self.check_usable()?
         match tree_remove(@&self.tree, @&self.dev, key)
             Ok(found) =>
@@ -390,6 +403,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # Close the open group and open the next. The closed group's tree is
     # frozen until `sync` writes it. Its number is returned.
     pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
+        self.check_writable()?
         self.check_usable()?
         if self.frozen.is_some()
             return Err(TxgError.Busy)
@@ -401,6 +415,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Write the quiesced group and make it the committed state.
     pub fn sync(self: @&Groups<D, A>) -> Result<Committed, TxgError>
+        self.check_writable()?
         self.check_usable()?
         let frozen: Frozen = match self.frozen
             Some(f) => f
@@ -420,6 +435,11 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             self.sync()?
         self.quiesce()?
         self.sync()
+
+    fn check_writable(self: @Groups<D, A>) -> Result<(), TxgError>
+        if self.read_only
+            return Err(TxgError.ReadOnly)
+        Ok(())
 
     fn check_usable(self: @Groups<D, A>) -> Result<(), TxgError>
         if self.poisoned

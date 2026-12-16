@@ -766,6 +766,7 @@ this table lists exactly its variants (checked by
 | -23 | ENFILE | NFile | Too many open files |
 | -25 | ENOTTY | NotTy | Not a terminal |
 | -28 | ENOSPC | NoSpc | No space left |
+| -30 | EROFS | RoFs | Read-only file system (/var after a damaged newest state) |
 | -32 | EPIPE | Pipe | Broken pipe (peer closed) |
 | -34 | ERANGE | Range | Buffer too small |
 | -36 | ENAMETOOLONG | NameTooLong | Name too long |
