@@ -1,11 +1,22 @@
 # heap: the z8 object table. A handle is an index into one slot table, never
 # an address, so a moving collector can arrive later without changing a
 # caller. Nothing outside this module and gc.ritz sees a slot address.
-# See docs/DESIGN.md §5.1, §5.2 and §5.4.
+#
+# Entries are young or old. Every allocation is young and listed in the
+# nursery; a sweep promotes what survives it. The owner of the payloads calls
+# `write_barrier` on each entry it is about to change, and an old entry
+# written since the last minor sweep is remembered, so a minor collection
+# marks the young entries from the roots and the remembered set alone and
+# sweeps only the nursery. See docs/DESIGN.md §5.1 to §5.4.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
+
+# Which entries a collection marks and sweeps: the young ones only, or all.
+pub enum Collection
+    Minor           # the nursery, from the roots and the remembered set
+    Major           # the whole table, from the roots
 
 # The largest generation a slot can hold. A slot that reaches it is retired:
 # its index is never reused, so a handle cannot outlive the entry it named.
@@ -45,12 +56,15 @@ impl HeapError
         out
 
 # One entry of the object table: its size, whether it is live, whether the
-# collector has marked it, and the generation that ties it to its handles.
-# A freed slot keeps its bytes until `allocate` overwrites them.
+# collector has marked it, the generation that ties it to its handles, and
+# whether it is old and remembered. A freed slot keeps its bytes until
+# `allocate` overwrites them.
 pub struct Slot
     generation: i64
     live: bool
     marked: bool
+    old: bool               # survived a sweep: a minor collection does not free it
+    remembered: bool        # old and written since the last minor sweep
     bytes: i64
 
 impl Slot
@@ -89,15 +103,20 @@ impl HeapHandle
     pub fn eq(self: @HeapHandle, other: HeapHandle) -> bool
         self.index == other.index and self.generation == other.generation
 
-# The object table: every slot, the free list, the embedder's roots and the
-# allocation cap.
+# The object table: every slot, the free list, the embedder's roots, the
+# allocation cap, the young entries and the remembered old ones.
 pub struct Heap
     slots: Vec<Slot>
     free: Vec<i64>          # indices of slots `allocate` may reuse
     roots: Vec<HeapHandle>      # the handle table: entries the embedder keeps alive
+    nursery: Vec<i64>           # slots allocated since the last sweep; may repeat
+    remembered: Vec<HeapHandle> # old entries written since the last minor sweep
+    remembered_lost: bool       # a write the remembered set could not record
     used_bytes: i64
+    young_bytes: i64            # bytes allocated since the last sweep
     max_bytes: i64
     live: i64
+    allocated: i64              # every allocation ever made
     pinned: i64                 # slots below this index are permanent roots
 
 # True when `index` names a live slot that still holds `generation`.
@@ -106,9 +125,10 @@ fn heap_slot_holds(slots: @Vec<Slot>, index: i64, generation: i64) -> bool
         return false
     slots[index].live and slots[index].generation == generation
 
-# A live, unmarked slot starting at `generation` with `bytes` charged.
+# A live, unmarked, young slot starting at `generation` with `bytes` charged.
 fn live_slot(generation: i64, bytes: i64) -> Slot
-    Slot { generation: generation, live: true, marked: false, bytes: bytes }
+    Slot { generation: generation, live: true, marked: false, old: false,
+           remembered: false, bytes: bytes }
 
 # An empty table that refuses an allocation passing `max_bytes`.
 pub fn heap_new(max_bytes: i64) -> Heap
@@ -117,9 +137,14 @@ pub fn heap_new(max_bytes: i64) -> Heap
         slots: vec_new<Slot>(),
         free: vec_new<i64>(),
         roots: vec_new<HeapHandle>(),
+        nursery: vec_new<i64>(),
+        remembered: vec_new<HeapHandle>(),
+        remembered_lost: false,
         used_bytes: 0,
+        young_bytes: 0,
         max_bytes: cap,
         live: 0,
+        allocated: 0,
         pinned: 0
     }
 
@@ -137,20 +162,29 @@ impl Heap
             return Err(HeapError.BadSize(bytes))
         if bytes > self.max_bytes - self.used_bytes
             return Err(HeapError.LimitExceeded { requested: bytes, limit: self.max_bytes })
+        if not self.nursery.ensure_cap(self.nursery.len + 1)
+            return Err(HeapError.OutOfMemory)
         if self.free.len > 0
             let index: i64 = self.free.pop()
             let slot: *Slot = self.slots.get_ptr(index)
             let generation: i64 = slot.generation
             self.slots.set(index, live_slot(generation, bytes))
-            self.used_bytes = self.used_bytes + bytes
-            self.live = self.live + 1
+            self.charge(index, bytes)
             return Ok(HeapHandle { index: index, generation: generation })
         let index: i64 = self.slots.len
         if not self.slots.push(live_slot(0, bytes))
             return Err(HeapError.OutOfMemory)
-        self.used_bytes = self.used_bytes + bytes
-        self.live = self.live + 1
+        self.charge(index, bytes)
         Ok(HeapHandle { index: index, generation: 0 })
+
+    # Account for the new young entry at `index` holding `bytes`. The
+    # nursery was reserved before the slot was taken, so the push holds.
+    fn charge(self: @&Heap, index: i64, bytes: i64)
+        self.nursery.push(index)
+        self.used_bytes = self.used_bytes + bytes
+        self.young_bytes = self.young_bytes + bytes
+        self.live = self.live + 1
+        self.allocated = self.allocated + 1
 
     # The entry `h` names, lent for as long as `self`, or StaleHandle once
     # its slot is freed or reused.
@@ -165,20 +199,8 @@ impl Heap
     pub fn release(self: @&Heap, h: HeapHandle) -> Result<(), HeapError>
         if not heap_slot_holds(@self.slots, h.index, h.generation)
             return Err(HeapError.StaleHandle)
-        let slot: *Slot = self.slots.get_ptr(h.index)
-        let generation: i64 = slot.generation
-        let bytes: i64 = slot.bytes
-        slot.live = false
-        slot.marked = false
-        slot.bytes = 0
-        self.used_bytes = self.used_bytes - bytes
-        self.live = self.live - 1
+        self.free_slot(h.index)
         self.forget_root(h)
-        match next_generation(generation)
-            Some(next) =>
-                slot.generation = next
-                self.free.push(h.index)
-            None => pass
         Ok(())
 
     # Make `h` a root, so collection keeps it alive: the embedder's handle
@@ -221,6 +243,30 @@ impl Heap
     pub fn live_count(self: @Heap) -> i64
         self.live
 
+    # Every allocation the heap has made, freed or not.
+    pub fn allocated_count(self: @Heap) -> i64
+        self.allocated
+
+    # Allocations since the last sweep: the nursery's length, which counts a
+    # slot freed by `release` and allocated again twice.
+    pub fn young_count(self: @Heap) -> i64
+        self.nursery.len
+
+    # Bytes allocated since the last sweep, freed or not.
+    pub fn young_bytes(self: @Heap) -> i64
+        self.young_bytes
+
+    # True when live entries hold three quarters of the cap or more: time to
+    # collect before an allocation is refused.
+    pub fn nearly_full(self: @Heap) -> bool
+        self.used_bytes >= self.max_bytes - self.max_bytes / 4
+
+    # True when `h` resolves to an entry that has survived a sweep.
+    pub fn is_old(self: @Heap, h: HeapHandle) -> bool
+        if not heap_slot_holds(@self.slots, h.index, h.generation)
+            return false
+        self.slots[h.index].old
+
     # Roots currently held.
     pub fn root_count(self: @Heap) -> i64
         self.roots.len
@@ -259,6 +305,112 @@ impl Heap
         slot.marked = true
         true
 
+    # Mark `h` when it resolves, is young and is unmarked: `try_mark` for a
+    # minor collection, which treats every old entry as live and never
+    # traces one unless it is remembered.
+    pub fn try_mark_young(self: @&Heap, h: HeapHandle) -> bool
+        if not heap_slot_holds(@self.slots, h.index, h.generation)
+            return false
+        let slot: *Slot = self.slots.get_ptr(h.index)
+        if slot.marked or slot.old
+            return false
+        slot.marked = true
+        true
+
+    # Mark `h` as `kind` marks: `try_mark_young` for a minor collection,
+    # `try_mark` for a major one.
+    pub fn mark_for(self: @&Heap, h: HeapHandle, kind: Collection) -> bool
+        match kind
+            Collection.Minor => self.try_mark_young(h)
+            Collection.Major => self.try_mark(h)
+
+    # Sweep as `kind` sweeps: `sweep_young_into` or `sweep_into`.
+    pub fn sweep_for(self: @&Heap, kind: Collection, freed: @&Vec<HeapHandle>) -> i64
+        match kind
+            Collection.Minor => self.sweep_young_into(freed)
+            Collection.Major => self.sweep_into(freed)
+
+    # The write barrier: the payload owner calls it before changing the
+    # entry `h` names. An old entry is added to the remembered set, once per
+    # minor cycle; a young or stale one needs nothing.
+    pub fn write_barrier(self: @&Heap, h: HeapHandle)
+        if not heap_slot_holds(@self.slots, h.index, h.generation)
+            return
+        let slot: *Slot = self.slots.get_ptr(h.index)
+        if not slot.old or slot.remembered
+            return
+        if self.remembered.push(h)
+            slot.remembered = true
+        else
+            self.remembered_lost = true
+
+    # True when a write since the last major sweep could not be remembered:
+    # a minor collection would miss what it stored, so only a major one may
+    # run until `sweep_into` clears it.
+    pub fn needs_major(self: @Heap) -> bool
+        self.remembered_lost
+
+    # Old entries written since the last minor sweep.
+    pub fn remembered_count(self: @Heap) -> i64
+        self.remembered.len
+
+    # The remembered entry at `i`, or None outside 0..remembered_count.
+    pub fn remembered_at(self: @Heap, i: i64) -> Option<HeapHandle>
+        if i < 0 or i >= self.remembered.len
+            return None
+        Some(self.remembered[i])
+
+    # The minor sweep: free every young entry left unmarked, adding its
+    # handle to `freed`, and promote every young survivor. Old entries are
+    # untouched and the remembered set is emptied, since no young entry is
+    # left for an old one to reference. Returns how many were freed.
+    pub fn sweep_young_into(self: @&Heap, freed: @&Vec<HeapHandle>) -> i64
+        var count: i64 = 0
+        for n in 0..self.nursery.len
+            let i: i64 = self.nursery[n]
+            let slot: *Slot = self.slots.get_ptr(i)
+            if not slot.live or slot.old
+                continue
+            if slot.marked
+                slot.marked = false
+                slot.old = true
+            else
+                freed.push(self.free_slot(i))
+                count = count + 1
+        self.nursery.clear()
+        self.young_bytes = 0
+        self.forget_remembered()
+        count
+
+    # Empty the remembered set, clearing each entry's flag.
+    fn forget_remembered(self: @&Heap)
+        for r in 0..self.remembered.len
+            let h: HeapHandle = self.remembered[r]
+            if heap_slot_holds(@self.slots, h.index, h.generation)
+                let slot: *Slot = self.slots.get_ptr(h.index)
+                slot.remembered = false
+        self.remembered.clear()
+
+    # Free live slot `i`, returning the handle it had. Its generation moves
+    # on, so that handle never resolves again.
+    fn free_slot(self: @&Heap, i: i64) -> HeapHandle
+        let slot: *Slot = self.slots.get_ptr(i)
+        let generation: i64 = slot.generation
+        let bytes: i64 = slot.bytes
+        slot.live = false
+        slot.marked = false
+        slot.old = false
+        slot.remembered = false
+        slot.bytes = 0
+        self.used_bytes = self.used_bytes - bytes
+        self.live = self.live - 1
+        match next_generation(generation)
+            Some(next) =>
+                slot.generation = next
+                self.free.push(i)
+            None => pass
+        HeapHandle { index: i, generation: generation }
+
     # Free every live unmarked entry, clearing the marks of the survivors.
     # Returns how many entries were freed. Call after marking.
     pub fn sweep(self: @&Heap) -> i64
@@ -266,27 +418,24 @@ impl Heap
         self.sweep_into(@&freed)
 
     # `sweep`, adding the handle each freed entry had to `freed`, so the
-    # owner of the payloads can drop them. Returns how many were freed.
+    # owner of the payloads can drop them. Every survivor is promoted and the
+    # nursery and the remembered set are emptied. Returns how many were
+    # freed.
     pub fn sweep_into(self: @&Heap, freed: @&Vec<HeapHandle>) -> i64
         var count: i64 = 0
         for i in 0..self.slots.len
             let slot: *Slot = self.slots.get_ptr(i)
             if slot.live and not slot.marked
-                let generation: i64 = slot.generation
-                let bytes: i64 = slot.bytes
-                slot.live = false
-                slot.bytes = 0
-                self.used_bytes = self.used_bytes - bytes
-                self.live = self.live - 1
-                freed.push(HeapHandle { index: i, generation: generation })
-                match next_generation(generation)
-                    Some(next) =>
-                        slot.generation = next
-                        self.free.push(i)
-                    None => pass
+                freed.push(self.free_slot(i))
                 count = count + 1
-            else
+            else if slot.live
                 slot.marked = false
+                slot.old = true
+        self.remembered_lost = false
+        self.nursery.clear()
+        self.young_bytes = 0
+        self.young_bytes = 0
+        self.forget_remembered()
         count
 
     # True when `h` resolves and the collector has marked it.
@@ -310,6 +459,10 @@ impl Heap
     # below the boundary is live.
     pub fn pin_all(self: @&Heap)
         self.pinned = self.slots.len
+        for i in 0..self.slots.len
+            let slot: *Slot = self.slots.get_ptr(i)
+            slot.old = true
+        self.nursery.clear()
 
     # How many slots are permanent.
     pub fn pinned_count(self: @Heap) -> i64

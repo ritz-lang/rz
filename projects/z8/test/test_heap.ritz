@@ -2,7 +2,7 @@
 
 import ritzlib.gvec { Vec, vec_new }
 
-import lib.heap { Heap, HeapHandle, HeapError, heap_new }
+import lib.heap { Collection, Heap, HeapHandle, HeapError, heap_new }
 
 const LIMIT: i64 = 1024
 
@@ -311,4 +311,116 @@ fn test_heap_cap_above_used_allows_exactly_that_much_more() -> i32
         Ok(_) =>
             assert false, "a negative room is none"
         Err(_) => pass
+    0
+
+# ============================================================================
+# Generations: the nursery, the write barrier and the minor sweep
+# ============================================================================
+
+[[test]]
+fn test_heap_counts_every_allocation() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let a: HeapHandle = store.allocate(100).unwrap()
+    store.allocate(50).unwrap()
+    store.release(a).unwrap()
+    assert store.allocated_count() == 2, "a released allocation still counts"
+    assert store.live_count() == 1, "one entry is live"
+    0
+
+[[test]]
+fn test_heap_allocates_young_and_a_minor_sweep_promotes_survivors() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let kept: HeapHandle = store.allocate(8).unwrap()
+    let dropped: HeapHandle = store.allocate(8).unwrap()
+    assert store.young_count() == 2, "both start in the nursery"
+    assert not store.is_old(kept), "a fresh entry is young"
+    store.clear_marks()
+    assert store.try_mark(kept), "a young entry marks"
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    assert store.sweep_young_into(@&freed) == 1, "the unmarked young entry is freed"
+    assert freed.len == 1 and freed[0].eq(dropped), "the freed handle is reported"
+    assert store.is_old(kept), "a survivor is promoted"
+    assert store.young_count() == 0, "the nursery is empty after a minor sweep"
+    0
+
+[[test]]
+fn test_heap_minor_marking_skips_old_entries() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let old: HeapHandle = store.allocate(8).unwrap()
+    store.pin_all()
+    assert store.is_old(old), "a pinned entry is old"
+    assert not store.try_mark_young(old), "minor marking never marks an old entry"
+    let young: HeapHandle = store.allocate(8).unwrap()
+    assert store.try_mark_young(young), "minor marking marks a young entry once"
+    assert not store.try_mark_young(young), "and only once"
+    0
+
+[[test]]
+fn test_heap_write_barrier_remembers_an_old_entry_once() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let old: HeapHandle = store.allocate(8).unwrap()
+    store.pin_all()
+    let young: HeapHandle = store.allocate(8).unwrap()
+    store.write_barrier(young)
+    assert store.remembered_count() == 0, "a young entry is never remembered"
+    store.write_barrier(old)
+    store.write_barrier(old)
+    assert store.remembered_count() == 1, "an old entry is remembered once"
+    match store.remembered_at(0)
+        Some(h) =>
+            assert h.eq(old), "the remembered entry is the written one"
+        None =>
+            assert false, "one entry is remembered"
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    store.clear_marks()
+    store.sweep_young_into(@&freed)
+    assert store.remembered_count() == 0, "a minor sweep empties the remembered set"
+    store.write_barrier(old)
+    assert store.remembered_count() == 1, "and the next write remembers it again"
+    0
+
+[[test]]
+fn test_heap_full_sweep_promotes_and_empties_the_nursery() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let kept: HeapHandle = store.allocate(8).unwrap()
+    store.allocate(8).unwrap()
+    store.clear_marks()
+    store.try_mark(kept)
+    assert store.sweep() == 1, "the unmarked entry is freed"
+    assert store.is_old(kept), "a full sweep promotes its survivors"
+    assert store.young_count() == 0, "and empties the nursery"
+    0
+
+[[test]]
+fn test_heap_counts_young_bytes_and_knows_when_it_is_nearly_full() -> i32
+    var store: Heap = heap_new(100)
+    store.allocate(70).unwrap()
+    assert store.young_bytes() == 70, "the allocation is young"
+    assert not store.nearly_full(), "70 of 100 is under three quarters"
+    store.allocate(5).unwrap()
+    assert store.nearly_full(), "75 of 100 is three quarters"
+    store.clear_marks()
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    store.sweep_young_into(@&freed)
+    assert store.young_bytes() == 0, "a sweep empties the nursery's bytes"
+    assert not store.nearly_full(), "and the unmarked entries' bytes"
+    0
+
+[[test]]
+fn test_heap_marks_and_sweeps_as_the_collection_kind_asks() -> i32
+    var store: Heap = heap_new(LIMIT)
+    let old: HeapHandle = store.allocate(8).unwrap()
+    store.pin_all()
+    let young: HeapHandle = store.allocate(8).unwrap()
+    store.allocate(8).unwrap()
+    store.clear_marks()
+    assert not store.mark_for(old, Collection.Minor), "a minor marking skips the old entry"
+    assert store.mark_for(young, Collection.Minor), "and marks a young one"
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    assert store.sweep_for(Collection.Minor, @&freed) == 1, "the unmarked young entry is freed"
+    assert store.live_count() == 2, "the old entry and the marked young one live"
+    store.clear_marks()
+    assert store.mark_for(old, Collection.Major), "a major marking marks an old entry"
+    assert store.sweep_for(Collection.Major, @&freed) == 1, "the major sweep frees the unmarked"
+    assert not store.needs_major(), "every write was remembered"
     0

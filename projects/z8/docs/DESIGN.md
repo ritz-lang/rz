@@ -447,6 +447,30 @@ entry, not every referring value, and a handle stays valid across a move.
 Promotion and card scanning are measured against the ZM4 heap benchmark before
 the mark-sweep collector is retired.
 
+As built, the first generational collector does not move anything: the handle
+table already gives every entry a stable name, so young and old are a bit in
+the entry, not two spaces. Each store's table lists the entries allocated
+since its last sweep (the nursery). Every change to an object goes through one
+accessor in `lib/object.ritz`, and that accessor is the write barrier: an old
+object is added to the table's remembered set before the caller can store a
+young value in it. Strings and BigInts reference nothing and need no barrier.
+A minor collection marks young entries only, from the machine's roots, the
+remembered objects, every live scope record and every suspended generator's
+frame (records and frames are written in place, with no barrier of their own,
+so all of them are roots until a major collection frees them), then sweeps the
+nursery and promotes every survivor; age one is the promotion age, so the
+remembered set is empty after every collection. A major collection is the
+mark-sweep of §5.2 and promotes what it keeps.
+
+`GcMode.Generational`, the engine's and the CLI's default, runs a minor
+collection when the nursery reaches 8192 entries or 4 MiB, and a major one
+when the live entries or the live scope records double since the last major
+collection, or a store is three quarters full. `GcMode.MarkSweep`
+(`z8 --gc-mark-sweep`) runs only major collections, on the same doubling and
+fullness triggers, for comparison. `GcMode.Stress` alternates a minor and a
+major collection at every allocation point, so the corpus exercises the
+barrier as well as the roots. `bench/RESULTS.md` holds the measurements.
+
 ### 5.4 Embedder safety
 
 The boundary Tempest sees is `Handle` plus `Value`, never a raw pointer into
@@ -517,6 +541,24 @@ when a prototype in the chain changes or when a shape is retired; a validity
 cell on the prototype and on the shape map makes that a compare, not a walk.
 Call ICs cache the function on the receiver's shape and the call mode (method,
 getter, constructor), because JS calls are as hot as property loads.
+
+As built, `lib/ic.ritz` holds each function's `Feedback`: the property key
+each text constant names, interned on first use instead of at every access;
+the shape-keyed sites of its named loads and stores (`GetProperty`,
+`SetProperty`, `LoadGlobal`, `StoreGlobal`); and the callee cache of its call
+sites. A load entry names a data slot of the receiver or of its direct
+prototype; a prototype entry also records the prototype's shape, and a hit
+checks it, because the receiver's shape fixes which object its prototype is
+but not what that prototype holds. Deeper prototypes and accessors are not
+cached. A store entry names an own writable data slot; a store that adds a
+property takes the runtime path. Only fast-mode objects are cached: an object
+in dictionary mode keeps its prototype's base shape, so its shape says nothing
+about its properties. A shape is never changed or reused once made, so no
+entry needs invalidating. A call site caches the closure it last called and
+that closure's payload, which never changes once the function object is made;
+a hit skips classifying the callee. A method call is a `GetProperty` (the
+load site caches the method on the receiver's shape) followed by a call site
+that caches the callee.
 
 ## 7. Builtins and prerequisites
 
@@ -847,7 +889,9 @@ under `bench/`; and a GC stress run keeps live-heap growth bounded. No
 regression in ZM1–ZM3 results.
 
 **First cards:** write barrier and minor GC; load/store/call ICs;
-megamorphic fallback; benchmark harness; heap accounting.
+megamorphic fallback; benchmark harness; heap accounting. These have landed:
+`bench/run.sh` runs the fixed set against pinned Node with
+`z8 --heap-stats` accounting, and `bench/RESULTS.md` records the numbers.
 
 ### ZM5 — Tempest cut-over
 
