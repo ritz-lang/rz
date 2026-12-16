@@ -214,11 +214,23 @@ struct Compiler
 
 # A `with` statement being compiled: the register holding its object, the
 # function it is in and how many scopes were open when it began, so a name
-# bound inside its body is not looked up on the object.
+# bound inside its body is not looked up on the object. The object is also
+# the one binding of the scope at `object_scope`, where a function created
+# in the body finds it.
 struct WithFrame
     object_reg: i64
     state: i64
     scope_len: i64
+    object_scope: i64
+
+# Where a `with` object a name could name is found: a register of the
+# running function, or the scope record `depth` scopes out.
+enum WithObject
+    Register(i64)
+    Scope(i64)
+
+# The name of the binding that holds a `with` object; no identifier spells it.
+const WITH_OBJECT_BINDING: StrView = "%with"
 
 # The result of compiling one Program or Function.
 pub struct CompiledProgram
@@ -270,6 +282,22 @@ pub fn compile_function(ast: @Ast, function_id: NodeId) -> Result<CompiledProgra
             Ok(CompiledProgram { functions: compiled, entry: entry })
         _ =>
             Err(CompileError.UnsupportedNode("compile_function needs a Function"))
+
+# True for a statement whose completion value is undefined unless its body
+# gives it one (UpdateEmpty(stmt, undefined)).
+fn resets_completion(node: Node) -> bool
+    match node
+        If(_, _, _) => true
+        While(_, _) => true
+        DoWhile(_, _) => true
+        For(_, _, _, _) => true
+        ForIn(_, _, _) => true
+        ForOf(_, _, _) => true
+        Labeled(_, _) => true
+        Switch(_, _) => true
+        Try(_, _, _) => true
+        With(_, _) => true
+        _ => false
 
 fn compiler_new(ast: @Ast) -> Compiler
     Compiler {
@@ -900,6 +928,8 @@ impl Compiler
             Some(found) => found
             None => return Err(CompileError.MissingBinding("a statement node"))
         let unlabelled: [StrView] = span_empty<StrView>()
+        if resets_completion(node)
+            self.reset_completion()?
         match node
             Program(_) =>
                 self.compile_block_run(id, FunctionPlacement.Block, depth)
@@ -1018,6 +1048,14 @@ impl Compiler
                 self.compile_expression_statement(id, depth)
             ForwardArguments =>
                 self.compile_expression_statement(id, depth)
+
+    # Make a script's completion value undefined, as an `if`, loop, `switch`,
+    # `try` or `with` does before its body can give it one.
+    fn reset_completion(self: @&Compiler) -> Result<(), CompileError>
+        match self.states[self.top()].completion
+            Some(completion_reg) => self.emit1(Opcode.LoadUndefined, completion_reg)?
+            None => pass
+        Ok(())
 
     # Compile an expression for its value: a script keeps it as its
     # completion value, a function discards it.
@@ -1830,30 +1868,52 @@ impl Compiler
         let value_reg: i64 = self.compile_expression(object, depth + 1)?
         self.emit2(Opcode.Move, object_reg, value_reg)?
         self.release(object_reg + 1)
+        let scope_len: i64 = self.scopes.len
+        var bindings: Vec<Binding> = vec_new<Binding>()
+        bindings.push(Binding { name: WITH_OBJECT_BINDING, slot: 0, kind: BindingKind.Const })
+        let object_scope: i64 = self.push_scope(bindings)
+        self.emit1(Opcode.PushScope, 1)?
+        self.emit2(Opcode.DeclareBinding, 0, kind_code(BindingKind.Const))?
+        self.emit2(Opcode.InitBinding, 0, object_reg)?
         self.withs.push(WithFrame {
             object_reg: object_reg,
             state: self.top(),
-            scope_len: self.scopes.len
+            scope_len: scope_len,
+            object_scope: object_scope
         })
         let compiled: Result<(), CompileError> = self.compile_statement(body, depth + 1)
         self.withs.truncate(self.withs.len - 1)
+        self.close_block_scope(scope_len)?
         self.release(base)
         compiled
 
-    # The `with` objects of the running function that `name` could name,
-    # innermost first: those entered after the scope that binds it.
-    fn with_objects(self: @Compiler, name: StrView) -> Vec<i64>
-        var out: Vec<i64> = vec_new<i64>()
+    # The `with` objects `name` could name, innermost first: those entered
+    # after the scope that binds it, in this function or one enclosing it.
+    fn with_objects(self: @Compiler, name: StrView) -> Vec<WithObject>
+        var out: Vec<WithObject> = vec_new<WithObject>()
         let binding_scopes: i64 = match self.resolve(name)
             Some(found) => self.scopes.len - found.depth
             None => 0
         var at: i64 = self.withs.len - 1
         while at >= 0
             let frame: WithFrame = self.withs[at]
-            if frame.state == self.top() and frame.scope_len >= binding_scopes
-                out.push(frame.object_reg)
+            if frame.scope_len >= binding_scopes
+                if frame.state == self.top()
+                    out.push(WithObject.Register(frame.object_reg))
+                else
+                    out.push(WithObject.Scope(self.scopes.len - 1 - frame.object_scope))
             at -= 1
         out
+
+    # The register holding the `with` object `object`, loading it from its
+    # scope into a fresh register when it belongs to an enclosing function.
+    fn with_object_reg(self: @&Compiler, object: WithObject) -> Result<i64, CompileError>
+        match object
+            WithObject.Register(reg) => Ok(reg)
+            WithObject.Scope(depth) =>
+                let reg: i64 = self.alloc(1)?
+                self.emit3(Opcode.LoadBinding, reg, depth, 0)?
+                Ok(reg)
 
     # Emit `name in object`, jumping past the next instruction run when the
     # object lacks it; returns the jump to patch.
@@ -1869,9 +1929,11 @@ impl Compiler
     # Load `name` into `dst`: from the innermost `with` object that has it,
     # else its binding or the global environment.
     fn load_identifier(self: @&Compiler, name: StrView, dst: i64) -> Result<(), CompileError>
-        let objects: Vec<i64> = self.with_objects(name)
+        let objects: Vec<WithObject> = self.with_objects(name)
         var done: Vec<i64> = vec_new<i64>()
-        for object_reg in objects
+        let base: i64 = self.reg_base()
+        for object in objects
+            let object_reg: i64 = self.with_object_reg(object)?
             let miss: i64 = self.emit_with_test(name, object_reg)?
             let key: i64 = self.intern_text(name)?
             let slot: u32 = self.reserve_feedback()
@@ -1883,14 +1945,17 @@ impl Compiler
         let end_at: i64 = self.pc()
         for jump in done
             self.patch(jump, end_at)?
+        self.release(base)
         Ok(())
 
     # Store `src` into `name`: on the innermost `with` object that has it,
     # else its binding or the global environment.
     fn store_identifier(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
-        let objects: Vec<i64> = self.with_objects(name)
+        let objects: Vec<WithObject> = self.with_objects(name)
         var done: Vec<i64> = vec_new<i64>()
-        for object_reg in objects
+        let base: i64 = self.reg_base()
+        for object in objects
+            let object_reg: i64 = self.with_object_reg(object)?
             let miss: i64 = self.emit_with_test(name, object_reg)?
             let key: i64 = self.intern_text(name)?
             let slot: u32 = self.reserve_feedback()
@@ -1902,6 +1967,7 @@ impl Compiler
         let end_at: i64 = self.pc()
         for jump in done
             self.patch(jump, end_at)?
+        self.release(base)
         Ok(())
 
     # Load `name` into `dst`, from its binding or the global environment.
