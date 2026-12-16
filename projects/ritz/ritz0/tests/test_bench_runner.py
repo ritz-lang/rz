@@ -155,9 +155,11 @@ class _Ran:
 
     def __init__(self):
         self.argv = None
+        self.cwd = None
 
-    def __call__(self, argv, **_kw):
+    def __call__(self, argv, **kw):
         self.argv = argv
+        self.cwd = kw.get("cwd")
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})
 
 
@@ -172,6 +174,18 @@ def test_run_file_passes_the_clock_to_the_driver(tmp_path, monkeypatch,
     assert ran.argv[0] == "bench-exe"
     tail = ran.argv[ran.argv.index("--clock"):] if "--clock" in ran.argv else []
     assert tail[:2] == want
+
+
+def test_run_file_runs_the_binary_in_the_package_dir(tmp_path, monkeypatch):
+    """A bench opens the package's files by paths relative to the package,
+    as a test does: run from anywhere else it loads nothing and measures 0."""
+    ran = _Ran()
+    monkeypatch.setattr(bench_runner, "build_bench_binary",
+                        lambda *_a, **_k: ("bench-exe", None))
+    monkeypatch.setattr(bench_runner.subprocess, "run", ran)
+    (tmp_path / "bench").mkdir()
+    bench_runner.run_file(tmp_path / "bench" / "one.ritz", None, None)
+    assert Path(ran.cwd).resolve() == tmp_path.resolve()
 
 
 def test_bench_project_hands_the_clock_to_collect(package, monkeypatch):
