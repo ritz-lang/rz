@@ -117,23 +117,42 @@ def test_a_whole_struct_deref_is_not_a_number(compile_with, name, compiler):
         assert "a whole struct is not a value here in ritz1" in comp.stderr
 
 
-# ritz0's arithmetic refusal is any struct's, not only a deref's: a local and a
-# `[N]S` element crashed the same way.
+def _on_local(stmt: str) -> str:
+    """`stmt`, line 7 of a main with a struct local `s`."""
+    return _S + "pub fn main() -> i32\n    var s: S\n    " + stmt + "\n    0\n"
+
+
+# An arithmetic, bitwise, shift, ordering or unary operator refuses a struct
+# operand, whatever spells it (a local, a param, a `[N]S` element, a deref), at
+# that operand, in one message on every compiler.  ritz1 took a plain local or
+# param and wrote the `%S` where clang wanted an i64.
+# Each row: (program, operator, line, column of the struct operand).
 STRUCT_ARITHMETIC = {
-    "local": _S + "pub fn main() -> i32\n    var s: S\n    let n: i64 = s + 1\n    return n as i32\n",
-    "element": _S + "pub fn main() -> i32\n    var a: [3]S\n    let n: i64 = a[1] * 2\n    return n as i32\n",
-    "deref": _f("    return *(q + 1) + 1"),
+    "local": (_on_local("let n: i64 = s + 1"), "+", 7, 18),
+    "on_the_right": (_on_local("let n: i64 = 1 + s"), "+", 7, 22),
+    "both": (_on_local("let n: i64 = s - s"), "-", 7, 18),
+    "shifted": (_on_local("let n: i64 = s << 1"), "<<", 7, 18),
+    "ordered": (_on_local("let b: bool = s < 1"), "<", 7, 19),
+    "negated": (_on_local("let n: i64 = -s"), "-", 7, 19),
+    "complemented": (_on_local("let n: i64 = ~s"), "~", 7, 19),
+    "param": (_S + "fn g(s: S) -> i64\n    return s * 2\n\npub fn main() -> i32\n"
+              "    var s: S\n    return g(s) as i32\n", "*", 6, 12),
+    "element": (_S + "pub fn main() -> i32\n    var a: [3]S\n    let n: i64 = a[1] * 2\n"
+                "    return n as i32\n", "*", 7, 18),
+    "deref": (_f("    return *(q + 1) + 1"), "+", 6, 12),
 }
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(STRUCT_ARITHMETIC))
-def test_ritz0_refuses_arithmetic_on_a_struct(compile_with, name):
-    comp, _, _ = compile_with("ritz0", name, STRUCT_ARITHMETIC[name])
+def test_arithmetic_on_a_struct_is_refused(compile_with, name, compiler):
+    program, op, line, col = STRUCT_ARITHMETIC[name]
+    comp, ll, _ = compile_with(compiler, name, program)
     assert comp.returncode != 0
-    assert "a struct is not an integer" in comp.stderr
-    line = 6 if name == "deref" else 7
-    assert re.search(rf"main\.ritz:{line}:\d+:", comp.stderr), comp.stderr[-2000:]
+    msg = f"`{op}` on struct `S`: a struct is not an integer (read one of its fields)"
+    assert re.search(rf"main\.ritz:{line}:{col}:.*{re.escape(msg)}", comp.stderr), comp.stderr[-2000:]
+    assert not ll.exists(), "a refused program emits no IR"
 
 
 # What stays legal: each a copy into a struct slot, or a field read.  All return 6,

@@ -180,6 +180,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `sema_walk` | Walks the module and calls each Sema check. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
+| `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering or unary `-` / `~` operator (#6548). |
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
 | `ptr_arith` | Pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`: any other arithmetic operand that is a pointer or reference is refused (§7.1, #4657). |
 | `intrinsic_check` | The x86 / SIMD intrinsics' table: each one's arity and operand types, refused in ritz0's words (#4657). |
@@ -366,6 +367,11 @@ empty. A note that belongs to a move goes on that check's own entry.
   #4000): build the other struct from the fields. `r as C` with `r` an `@C` /
   `@&C` / `*C` reads a copy of the referent (#3004), and `@c as *D` is a
   pointer cast; both stay legal.
+
+- `struct_operand` — an arithmetic, bitwise, shift or ordering operator,
+  and a unary `-` / `~`, refuse an operand Sema types as a struct by value
+  (a local, a param, an element, a `*q`), at the operand, in ritz0's words
+  (#6548). `==` / `!=` are `refuse_aggregate_eq`'s, `+%` is `wrapping`'s.
 
 - `struct_variants` — same-named structs (§15.3, §17.2, #4111): the parser
   notes every struct, `[[target_os]]`-filtered or not, with its target and a

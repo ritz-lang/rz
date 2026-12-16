@@ -12631,6 +12631,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 raise EmitError(ref_rules.ADDR_OF_VALUE, expr.span)
 
         operand = self._emit_expr(expr.operand)
+        if expr.op in ('-', '~'):
+            self._reject_struct_value(expr.op, operand, expr.operand)
 
         if expr.op == '-':
             if operand.type == self.i1:
@@ -15781,17 +15783,22 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if expr.op in ('==', '!='):
             return
         for val, side in ((left, expr.left), (right, expr.right)):
-            if has_no_value(val) or not isinstance(val.type, ir.BaseStructType):
-                continue
-            entry = self._enum_entry_of_type(val.type)
-            if entry is not None:
-                raise EmitError(
-                    f"`{expr.op}` on enum `{entry[0]}`: an enum is not an integer "
-                    f"(convert it with `as`)", self._value_span(side))
+            self._reject_struct_value(expr.op, val, side)
+
+    def _reject_struct_value(self, op: str, val: ir.Value, side: rast.Expr) -> None:
+        """`val`, the operand `side` of operator `op` (a binary one, or a
+        unary `-` / `~`), when it is a struct or an enum: located at `side`."""
+        if has_no_value(val) or not isinstance(val.type, ir.BaseStructType):
+            return
+        entry = self._enum_entry_of_type(val.type)
+        if entry is not None:
             raise EmitError(
-                f"`{expr.op}` on struct `{self._struct_spelling(val, side)}`: "
-                f"{self.STRUCT_AS_INTEGER} (read one of its fields)",
-                self._value_span(side))
+                f"`{op}` on enum `{entry[0]}`: an enum is not an integer "
+                f"(convert it with `as`)", self._value_span(side))
+        raise EmitError(
+            f"`{op}` on struct `{self._struct_spelling(val, side)}`: "
+            f"{self.STRUCT_AS_INTEGER} (read one of its fields)",
+            self._value_span(side))
 
     def _reject_enum_assign(self, target: rast.Expr, val: ir.Value, span) -> None:
         """`x = St.B` where `x` is an integer: _reject_enum_as_int for the

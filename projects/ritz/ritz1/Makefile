@@ -144,6 +144,7 @@ SOURCES = \
 	struct_cast \
 	float_compare \
 	array_compare \
+	struct_operand \
 	tail_value \
 	trait_bound \
 	wrapping \
