@@ -1529,6 +1529,12 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if isinstance(inner_type, rast.ArrayType) and expr.field == 'len':
             return rast.NamedType(expr.span, 'i64', [])
 
+        # `q.b` with `q: @[3]S`: an array has no fields but `len`; its
+        # elements do (`q[i].b`).
+        if isinstance(inner_type, rast.ArrayType):
+            self._refuse_non_struct_member(expr, base_type)
+            return rast.NamedType(expr.span, 'unknown', [])
+
         if not isinstance(inner_type, rast.NamedType):
             self._error(f"cannot access field on {self._type_str(base_type)}", expr.span)
             return rast.NamedType(expr.span, 'unknown', [])
@@ -1615,11 +1621,17 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         if (not isinstance(resolved, rast.NamedType) or resolved.args
                 or resolved.name not in PRIMITIVES or resolved.name in self.structs):
             return False
+        self._refuse_non_struct_member(expr, base_type)
+        return True
+
+    def _refuse_non_struct_member(self, expr: rast.Field, base_type: rast.Type) -> None:
+        """`base.field` on a base of no struct type: one located error at the
+        base, naming it and its type, in ritz1's words (emitter_expr_access.ritz,
+        primitive_member_refused; array_member.ritz)."""
         what = (f"`{expr.expr.name}`" if isinstance(expr.expr, rast.Ident)
                 else "this")
         self._slot_error(f"{what} has type `{self._type_str(base_type)}`, which is not a "
                          f"struct: it has no field `{expr.field}`", expr.expr.span)
-        return True
 
     def _deref_field(self, ty: rast.NamedType, field: str,
                      depth: int = 0) -> Optional[rast.Type]:

@@ -17,9 +17,22 @@ ritz0 is the oracle: 0 on every row.  The checks return the number of the
 first that failed, so a red cell says which access broke.
 """
 
+import re
+
 import pytest
 
 from test_ritz1_array_ptr_element import COMPILERS, run_with  # noqa: F401  (fixture)
+
+
+def not_a_struct(who: str, ty: str, field: str = "b") -> str:
+    """What all three compilers say to a field of an array, or of a pointer or
+    reference to one: `who` is "`q`" for a name, else "this"."""
+    return f"{who} has type `{ty}`, which is not a struct: it has no field `{field}`"
+
+
+def refused_with(name: str, words: str) -> str:
+    """run_with's failure for `name`, saying `words`."""
+    return f"failed on {name}:(?s:.*){re.escape(words)}"
 
 _S = "struct S\n    a: i32\n    b: i32\n\n"
 
@@ -125,6 +138,20 @@ NOT_AN_ELEMENT = {
     "ref_annotated_copy_field": "    let p: @[3]S = @x\n    let p2 = p\n    return p2.b\n",
 }
 
+# Who each is refused at, and its type.
+NOT_AN_ELEMENT_WORDS = {
+    "copy_field": ("`p`", "*[3]S"),
+    "copy_annotated_field": ("`p`", "*[3]S"),
+    "copy_inferred_field": ("`p`", "@&[3]S"),
+    "ref_deref_field": ("this", "*[3]S"),
+    "ref_annotated_deref_field": ("this", "*[3]S"),
+    "ref_copy_field": ("`p`", "*[3]S"),
+    "ref_annotated_field": ("`p`", "@[3]S"),
+    "mut_ref_annotated_field": ("`p`", "@&[3]S"),
+    "mut_ref_annotated_store_field": ("`p`", "@&[3]S"),
+    "ref_annotated_copy_field": ("`p2`", "@[3]S"),
+}
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -135,7 +162,7 @@ def test_struct_array_pointer_is_not_its_element(run_with, name, compiler):
         + "pub fn main() -> i32\n    var x: [3]S\n    var q: *[3]S = @x\n"
         + NOT_AN_ELEMENT[name]
     )
-    with pytest.raises(AssertionError, match=f"failed on {name}"):
+    with pytest.raises(AssertionError, match=refused_with(name, not_a_struct(*NOT_AN_ELEMENT_WORDS[name]))):
         run_with(compiler, name, program)
 
 
@@ -153,6 +180,16 @@ PARAM_NOT_AN_ELEMENT = {
 
 PARAM_TYPES = {"ptr": "*[3]S", "ref": "@[3]S", "mut_ref": "@&[3]S"}
 
+# Who each is refused at; a copy or a `*@q` keeps the param's type.
+PARAM_NOT_AN_ELEMENT_WHO = {
+    "param_field": "`q`",
+    "param_copy_field": "`p`",
+    "param_copy_annotated_field": "`p`",
+    "param_ref_deref_field": "this",
+    "param_ref_copy_field": "`p`",
+    "param_store_field": "`q`",
+}
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -168,7 +205,8 @@ def test_struct_array_pointer_param_is_not_its_element(run_with, name, pty, comp
         + PARAM_NOT_AN_ELEMENT[name].format(pty=ty)
         + "\npub fn main() -> i32\n    var x: [3]S\n    return f(@&x)\n"
     )
-    with pytest.raises(AssertionError, match=f"failed on {name}_{pty}"):
+    words = not_a_struct(PARAM_NOT_AN_ELEMENT_WHO[name], ty)
+    with pytest.raises(AssertionError, match=refused_with(f"{name}_{pty}", words)):
         run_with(compiler, f"{name}_{pty}", program)
 
 
@@ -207,7 +245,7 @@ _METHOD = _S + "struct H\n    n: i32\n\nimpl H\n    fn g(self: @H, q: *[3]S) -> 
 def test_struct_array_pointer_method_param_is_not_its_element(run_with, compiler):
     program = _METHOD.format(body="        return q.b\n") + (
         "\npub fn main() -> i32\n    var x: [3]S\n    var h: H\n    return h.g(@x)\n")
-    with pytest.raises(AssertionError, match="failed on method_field"):
+    with pytest.raises(AssertionError, match=refused_with("method_field", not_a_struct("`q`", "*[3]S"))):
         run_with(compiler, "method_field", program)
 
 
