@@ -847,8 +847,8 @@ A call that takes a path checks the path once it is resolved (absolute,
 `..` folded, links followed) and needs one NAMESPACE entry that reaches it
 with every right in the table above: open and openat, stat, lstat, statfs,
 readlink, readdir, chdir and the spawned program need READ (LIST for
-readdir); mkdir, mkdirat, symlink and the new name of link and rename need
-CREATE; unlink, rmdir and rename's old name need DELETE; utimensat and
+readdir); mkdir, mkdirat, symlink, symlinkat and the new name of link and
+rename need CREATE; unlink, unlinkat, rmdir and rename's old name need DELETE; utimensat and
 link's existing name need WRITE. A call on an open fd checks only that some
 NAMESPACE entry carries the right: the fd was checked when it was opened.
 
@@ -1034,7 +1034,8 @@ A binary with no `.note.harland` note is not ABI version 1.
   Spawn refuses an ELF without a version-1 note (`Errno.NotNative`).
   The session's launcher sends that binary to the lx island.
 - **Duplicates stay two calls.** Later cards: `Open`/`Openat`,
-  `Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
+  `Mkdir`/`Mkdirat`, `Unlink`/`Unlinkat`, `Symlink`/`Symlinkat`,
+  `Readdir`/`Getdents64`, and the five spawn calls
   `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
 - **`Smp`, `SmpUser` and `SmpUserLocal`** are kernel self-tests in the
   Debug group, so the dispatcher has one numbering. A user program does

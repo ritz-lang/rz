@@ -236,7 +236,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 28 calls:
+File (group 1), 32 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -268,6 +268,10 @@ File (group 1), 28 calls:
 | Readlink | — | 26 | 0x11A |
 | Lstat | — | 27 | 0x11B |
 | Fsync | — | 28 | 0x11C |
+| Chmod | — | 29 | 0x11D |
+| Fchmod | — | 30 | 0x11E |
+| Unlinkat | — | 31 | 0x11F |
+| Symlinkat | — | 32 | 0x120 |
 
 Process (group 2), 16 calls:
 
@@ -464,7 +468,8 @@ The session's launcher then sends that binary to the lx island.
 built from this tree, so A2 renumbers the kernel, ritzlib and every user
 program in one change. Behaviour stays. These pairs are the same operation
 twice and are later cards, not part of A2: `Open`/`Openat`,
-`Mkdir`/`Mkdirat`, `Readdir`/`Getdents64`, and the five spawn calls
+`Mkdir`/`Mkdirat`, `Unlink`/`Unlinkat`, `Symlink`/`Symlinkat`,
+`Readdir`/`Getdents64`, and the five spawn calls
 `Spawn`, `SpawnArgs`, `SpawnBg`, `SpawnIo`, `SpawnTraced`.
 
 PX-D6 is decided: the module is `ritzlib.harland.abi`. PX-D5 (#6058),

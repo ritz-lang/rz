@@ -398,6 +398,34 @@ pub fn stub_mkdir_was(path: StrView) -> bool
 pub fn stub_mkdir_mode() -> u32
     g_mkdir_mode
 
+# symlinkat's link: the last name and target a link asked for, as mkdirat's.
+var g_link: [128]u8
+var g_link_len: i64 = 0
+
+pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
+    g_link_len = 0
+    for i in 0..path.len
+        if g_link_len < 128
+            g_link[g_link_len] = *(path.ptr + i)
+            g_link_len += 1
+    if g_link_len < 128
+        g_link[g_link_len] = '>'
+        g_link_len += 1
+    for i in 0..target.len
+        if g_link_len < 128
+            g_link[g_link_len] = *(target.ptr + i)
+            g_link_len += 1
+    Ok(())
+
+# Whether the last link was `path` holding `target`, as "path>target".
+pub fn stub_link_was(both: StrView) -> bool
+    if g_link_len != both.len
+        return false
+    for i in 0..both.len
+        if g_link[i] != *(both.ptr + i)
+            return false
+    true
+
 pub fn kfs_write(ns: *Namespace, path: StrView, data: *u8, size: u64) -> i32
     ns_stub_write(path, data, size)
 
@@ -829,7 +857,7 @@ def test_directory_fd_lists_with_getdents64(compiler, tmp_path):
 # The flags are Linux's numbers, so one walk is the same code on both.
 OPENAT = FS_PRELUDE + """\
 import fs.vfs { O_NOFOLLOW, O_CLOEXEC }
-import fs.kfs { stub_mkdir_was, stub_mkdir_mode }
+import fs.kfs { stub_mkdir_was, stub_mkdir_mode, stub_link_was }
 
 fn main() -> i32
     if O_NOFOLLOW != 131072 or O_CLOEXEC != 524288 or O_DIRECTORY != 65536
@@ -864,6 +892,13 @@ fn main() -> i32
         return 11
     if not stub_mkdir_was("/d/made") or stub_mkdir_mode() != 493
         return 12
+    if sys_symlink_at(dpath, "ln", "../x").is_err() or not stub_link_was("/d/ln>../x")
+        return 15
+    match sys_unlink_at(dpath, "x", 1)
+        Ok(_) => return 16
+        Err(e) =>
+            if e as i64 != Errno.Inval as i64
+                return 16
     if sys_close(d as i32) != 0 or sys_close(f as i32) != 0 or sys_close(a as i32) != 0
         return 13
     if fs_process_end() != 0 or heap_live() != base_live
@@ -878,6 +913,8 @@ OPENAT_CLAIMS = {1: "O_NOFOLLOW/O_CLOEXEC/O_DIRECTORY are Linux's numbers",
                  8: "an absolute path ignores the base", 9: "an empty name is NoEnt",
                  10: "a file fd is no base", 11: "mkdirat creates under the base",
                  12: "mkdirat gives the new directory its mode",
+                 15: "symlinkat names the link under the base and keeps the target as given",
+                 16: "unlinkat refuses a flag other than AT_REMOVEDIR",
                  13: "the fds close", 14: "nothing left allocated"}
 
 

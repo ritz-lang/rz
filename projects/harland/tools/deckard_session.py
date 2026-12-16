@@ -10,7 +10,8 @@ and over TLS at TLS_PORT. The reference is git's own clone of the same
 server. Every command ends `; echo $?`, so each check reads deckard's exit
 code as well as what it printed:
 
-  clone over http                          0, every file's SHA-256 as git's
+  clone over http                          0, every file's SHA-256 as git's,
+                                           every symlink's target as git's
   status --short, fsck, log --oneline      clean, no errors, git's log
   fetch after the host commits more        0, origin/main is the new commit
   clone over https, system roots only      128, unknown issuer (the throwaway CA)
@@ -57,14 +58,30 @@ def git(*args: str, cwd: str | None = None) -> str:
 
 
 def manifest(root: str) -> dict[str, str]:
-    """Every file under `root` outside .git: relative path -> SHA-256."""
+    """Every file under `root` outside .git: relative path -> SHA-256. A
+    symlink is not a file here: links() has it."""
     found = {}
     for here, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d != ".git"]
         for name in names:
             path = os.path.join(here, name)
+            if os.path.islink(path):
+                continue
             with open(path, "rb") as f:
                 found[os.path.relpath(path, root)] = hashlib.sha256(f.read()).hexdigest()
+    return found
+
+
+def links(root: str) -> dict[str, str]:
+    """Every symlink under `root` outside .git, to a file or a directory:
+    relative path -> the target it holds."""
+    found = {}
+    for here, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in dirs + names:
+            path = os.path.join(here, name)
+            if os.path.islink(path):
+                found[os.path.relpath(path, root)] = os.readlink(path)
     return found
 
 
@@ -86,13 +103,24 @@ def checkout_matches(run, want: dict[str, str], guest_root: str, what: str) -> N
             lambda ls, expect=expect: _ends(ls, expect))
 
 
+def links_match(run, want: dict[str, str], guest_root: str, what: str) -> None:
+    """The guest's `stat -c %N` of every symlink: the link, not its target,
+    holding git's text."""
+    for p in sorted(want):
+        expect = [f"'{guest_root}/{p}' -> '{want[p]}'"]
+        run(f"stat -c %N {guest_root}/{p}", f"{what}: {p} links to {want[p]} as git's does",
+            lambda ls, expect=expect: _ends(ls, expect))
+
+
 def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: str) -> None:
     http_port, tls_port, ca_port = ports
     reference = os.path.join(work, "reference")
     git("clone", "-q", f"http://127.0.0.1:{http_port}/repo.git", reference)
     want = manifest(reference)
+    want_links = links(reference)
     subjects = git("log", "--format=%s", cwd=reference).split("\n")[:-1]
     assert "run.sh" in want and len(want) > 10
+    assert want_links == {"CLAUDE.md": "AGENTS.md", "grablib": "projects/grab/lib"}, want_links
 
     run("export GIT_AUTHOR_NAME=Boot GIT_AUTHOR_EMAIL=boot@example.com "
         "GIT_COMMITTER_NAME=Boot GIT_COMMITTER_EMAIL=boot@example.com; echo $?",
@@ -101,6 +129,7 @@ def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: 
     run(f"deckard clone http://{HOST}:{http_port}/repo.git /tmp/plain; echo $?",
         "deckard clone over http exits 0", lambda ls: _ends(ls, ["0"]))
     checkout_matches(run, want, "/tmp/plain", "http clone")
+    links_match(run, want_links, "/tmp/plain", "http clone")
     run("deckard -C /tmp/plain status --short; echo $?",
         "status --short: a clean checkout", lambda ls: _ends(ls, ["0"]) and len(ls) == 1)
     run("deckard -C /tmp/plain fsck; echo $?",
@@ -137,6 +166,7 @@ def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: 
     want_now = manifest(reference)
     want_now["added_later.txt"] = hashlib.sha256(b"committed after the clone\n").hexdigest()
     checkout_matches(run, want_now, "/tmp/secure", "https clone")
+    links_match(run, want_links, "/tmp/secure", "https clone")
 
 
 def main(argv: list[str]) -> int:

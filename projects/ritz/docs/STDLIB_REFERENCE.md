@@ -4351,8 +4351,9 @@ archive entry, a checkout, a URL path. A `ConfinedRoot` holds the directory's
 fd and walks every name one component at a time with `openat(2)` and
 `O_NOFOLLOW`, so neither `..` nor a symlink in the tree can carry an
 operation outside it. The root closes when it drops. `remove`, `remove_dir`
-and `symlink` rest on `unlinkat(2)` and `symlinkat(2)`, which Harland answers
-with `Io(NoSys)`.
+and `symlink` rest on `unlinkat(2)` and `symlinkat(2)`, on Linux and Harland
+alike: a link at the last name is removed, or refused with `Io(Exist)`,
+never followed.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
