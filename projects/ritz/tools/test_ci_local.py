@@ -2117,7 +2117,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 54 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 55 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2130,14 +2130,14 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     quiet #5957, svcd supervising a service from its manifest #6011, the
     VMX guest #6044, vidz playing a clip in sync on Prism #5873, calc
     showing 36 for 12*3 on prismd #5848, imgview showing a picture on
-    prismd, Alpine
+    prismd #6496, Alpine
     under lx #6317, the console login through authd #5952,
     /bin/deckard cloning and fetching over TLS #6331, and `linux` on a
     booted Indium #6348, and svcd restarting netd and the NIC handed
     over whole #6204, and lx on `make shell`'s own machine and on a CPU
     with no VMX or SVM #6495)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 54, names
+    assert len(names) == 55, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
