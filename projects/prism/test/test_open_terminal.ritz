@@ -1,0 +1,113 @@
+# prism-open's way to the session: the OSC it prints on the terminal it
+# runs in, read back by that terminal's grid as the request it was given.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_RDWR, O_TRUNC, fd_adopt, fd_open }
+import ritzlib.fs { read_file, unlink }
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import broker.registry { AppEntry, Registry, builtin_registry }
+import open.client { OpenArgs, Opened, SessionControl, open_path }
+import open.terminal { TerminalControl }
+import term.screen { Cells }
+
+# The secret the tests' terminal hands its shell.
+const TOKEN: StrView = "5ec7e7"
+const OWNER_RW: i32 = 384
+
+[[test_helper]]
+fn builtins() -> Registry
+    match builtin_registry()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the built-in registry parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+# A terminal control on `out` under TOKEN. Fails the calling test when
+# there is none.
+[[test_helper]]
+fn control_on(out: Fd) -> TerminalControl
+    match TerminalControl.new(TOKEN, out)
+        Some(c) => c
+        None =>
+            assert false, "a token makes a control"
+            TerminalControl.new("x", out).unwrap()
+
+# What the terminal at `path` printed, as the request a prismterm grid
+# accepting TOKEN takes from it; "" when it takes none.
+fn request_in(path: StrView) -> String
+    let printed: String = match read_file(path)
+        Ok(text) => text
+        Err(_) => return string_new()
+    var grid: Cells = Cells.new(80, 2)
+    grid.accept_requests(TOKEN)
+    grid.write(printed.as_view())
+    match grid.take_request()
+        Some(request) => request
+        None => string_new()
+
+[[test]]
+fn test_terminal_control_prints_the_request_its_terminal_takes() -> i32
+    let path: String = sandbox_path("open_terminal", "out")
+    let opened: Result<Fd, Errno> = fd_open(path.as_view(), O_RDWR | O_CREAT | O_TRUNC, OWNER_RW)
+    var sent: bool = false
+    match opened
+        Ok(fd) =>
+            var out: Fd = fd
+            var control: TerminalControl = control_on(out)
+            sent = control.send("launch calc").is_ok()
+            let _ = out.close()
+        Err(_) => pass
+    let request: String = request_in(path.as_view())
+    let _ = unlink(path.as_view())
+    assert opened.is_ok(), "the scratch file opens"
+    assert sent, "the request is written"
+    assert request.eq("launch calc"), "the terminal takes the request verbatim"
+    0
+
+[[test]]
+fn test_open_path_through_the_terminal_asks_for_buddhafinger() -> i32
+    let path: String = sandbox_path("open_terminal", "out")
+    let reg: Registry = builtins()
+    let args = OpenArgs { path: "/home/a/note.ritz", app: None }
+    var opened_app: bool = false
+    match fd_open(path.as_view(), O_RDWR | O_CREAT | O_TRUNC, OWNER_RW)
+        Ok(fd) =>
+            var out: Fd = fd
+            var control: TerminalControl = control_on(out)
+            match open_path(@reg, @args, @&control)
+                Ok(o) =>
+                    match o
+                        Opened.Sent(app) => opened_app = app.eq("buddhafinger")
+                        Opened.Ask => pass
+                Err(_) => pass
+            let _ = out.close()
+        Err(_) => pass
+    let request: String = request_in(path.as_view())
+    let _ = unlink(path.as_view())
+    assert opened_app, "buddhafinger opens a .ritz file"
+    assert request.eq("open --with buddhafinger /home/a/note.ritz"), "the session is asked for it"
+    0
+
+[[test]]
+fn test_terminal_control_needs_a_token() -> i32
+    assert TerminalControl.new("", fd_adopt(-1)).is_none(), "no token: not in a Prism terminal"
+    0
+
+[[test]]
+fn test_terminal_control_reports_a_closed_terminal() -> i32
+    var control: TerminalControl = control_on(fd_adopt(-1))
+    match control.send("launch calc")
+        Ok(_) =>
+            assert false, "nothing can be written to a closed fd"
+        Err(e) =>
+            match e
+                Errno.BadF => pass
+                _ =>
+                    assert false, "the write's errno is BadF"
+    0
