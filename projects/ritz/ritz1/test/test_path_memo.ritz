@@ -1,0 +1,104 @@
+# ritz1/test/test_path_memo.ritz - a compile's remembered path answers
+#
+# PathMemo and SymbolKeys hold what a compile already asked the filesystem.
+# A remembered answer is the one the filesystem gave first; a symbol key is
+# asked again once the file that decided it changes.  Run by `make
+# ritz1-unit` (tools/ritz1_unit.py).
+
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.option
+import ritzlib.fs { mkdir, rmdir, unlink, write_file }
+import ritzlib.testlib { sandbox_path }
+import diag
+import fn_cache
+import path_memo
+
+fn child(dir: @String, name: StrView) -> String
+    var s: String = string_from_strview(dir.as_view())
+    s.push('/')
+    s.push_str(name)
+    s
+
+# The canonical path `memo` gives `path`. Fails the calling test on None.
+[[test_helper]]
+fn canonical(memo: @&PathMemo, path: StrView) -> StrView
+    match canonical_path_in(memo, path)
+        Some(c) => c
+        None =>
+            assert false, "the path has a canonical form"
+            ""
+
+[[test]]
+fn test_path_memo_keeps_the_first_canonical_answer() -> i32
+    var memo: PathMemo = PathMemo.new()
+    let path: String = sandbox_path("memo", "canon.ritz")
+    assert canonical_path_in(@&memo, path.as_view()).is_none(), "no file yet"
+    assert write_file(path.as_view(), "ritz").is_ok(), "the file is made"
+    assert canonical_path_in(@&memo, path.as_view()).is_none(), "the miss is remembered"
+    var fresh: PathMemo = PathMemo.new()
+    var want: String = string_new()
+    assert push_canonical_path(@want, path.as_view()), "the file canonicalises"
+    assert canonical(@&fresh, path.as_view()).eq(want.as_view()), "a new memo asks"
+    unlink(path.as_view())
+    assert canonical(@&fresh, path.as_view()).eq(want.as_view()), "the hit is remembered"
+    0
+
+[[test]]
+fn test_path_memo_remembers_an_import_by_key() -> i32
+    var memo: PathMemo = PathMemo.new()
+    assert memo.import_of("dir\nlib.a").is_none(), "nothing asked yet"
+    var key: String = string_from("dir\nlib.a")
+    var path: String = string_from("/src/lib/a.ritz")
+    memo.remember_import(key.as_view(), path.as_view(), 1)
+    key.clear()
+    path.clear()
+    match memo.import_of("dir\nlib.a")
+        Some(hit) =>
+            assert hit.path.eq("/src/lib/a.ritz"), "the path outlives the caller's String"
+            assert hit.via == 1, "found through RITZ_PATH"
+        None =>
+            assert false, "the import is remembered"
+    assert memo.import_of("other\nlib.a").is_none(), "another source dir is another key"
+    0
+
+# A key decided by a package marker holds until the marker is rewritten,
+# then the walk runs again.
+[[test]]
+fn test_symbol_keys_ask_again_when_the_marker_changes() -> i32
+    var keys: SymbolKeys = SymbolKeys.new()
+    let root: String = sandbox_path("memo", "pkg")
+    let git: String = child(@root, ".git")
+    let pkg: String = child(@root, "lib")
+    let marker: String = child(@pkg, "ritz-package.toml")
+    let src: String = child(@pkg, "b.ritz")
+    assert mkdir(root.as_view(), 493).is_ok(), "root"
+    assert mkdir(git.as_view(), 493).is_ok(), ".git"
+    assert mkdir(pkg.as_view(), 493).is_ok(), "lib"
+    assert write_file(marker.as_view(), "[package]\nname = \"mylib\"\n").is_ok()
+    let first: StrView = diag_symbol_file_key_in(@&keys, src.as_view())
+    assert first.eq("pkg/mylib/b.ritz"), "the package names it"
+    assert keys.get(src.as_view(), "").is_some(), "the key is remembered"
+    assert write_file(marker.as_view(), "[package]\nversion = \"1\"\n").is_ok(), "rewrite"
+    assert keys.get(src.as_view(), "").is_none(), "a rewritten marker no longer holds"
+    let second: StrView = diag_symbol_file_key_in(@&keys, src.as_view())
+    assert second.eq("lib/b.ritz"), "the walk ran again"
+    unlink(marker.as_view())
+    rmdir(pkg.as_view())
+    rmdir(git.as_view())
+    rmdir(root.as_view())
+    0
+
+[[test]]
+fn test_symbol_keys_are_per_search_path() -> i32
+    var keys: SymbolKeys = SymbolKeys.new()
+    keys.remember("/x/a.ritz", "/share", "ritzlib/a.ritz", "")
+    match keys.get("/x/a.ritz", "/share")
+        Some(k) =>
+            assert k.eq("ritzlib/a.ritz"), "the key"
+        None =>
+            assert false, "a search-path answer has no marker and holds"
+    assert keys.get("/x/a.ritz", "/other").is_none(), "another search path asks again"
+    keys.remember("/x/b.ritz", "", "b.ritz", "/no/such/marker")
+    assert keys.get("/x/b.ritz", "").is_none(), "an unreadable marker is not remembered"
+    0

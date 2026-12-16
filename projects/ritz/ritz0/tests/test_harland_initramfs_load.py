@@ -88,6 +88,10 @@ pub fn disable_interrupts()
 pub fn enable_interrupts()
     return
 
+# kfs.ritz's publication wait spins on it; no reader runs here.
+pub fn cpu_pause()
+    return
+
 # kfs.ritz's save gate parks on proc/waitq.ritz (#4835), declared extern
 # there; one thread here, so the gate is never held.
 pub fn waitq_can_park() -> bool
@@ -212,7 +216,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`

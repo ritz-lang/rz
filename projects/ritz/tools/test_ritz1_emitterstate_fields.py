@@ -73,12 +73,15 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # - fcx.match_lends, which says the match being lowered is `match @&place`, so
 #   its payloads bind as `@&T`; saved and restored around each match beside
 #   match_scrut_struct.
+# - sym.file_keys, each source file's symbol key, remembered for the private
+#   fn, var and const symbols the emitter names (path_memo.ritz SymbolKeys):
+#   lowering's own cache of a filesystem answer, not a fact Sema knows.
 #
 # The count is EmitterState's own fields plus those of its four parts (PARTS),
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 91
+MEASURED_FIELDS = 92
 
 # EmitterState is these four parts (field -> struct), the
 # dispatch seam and the hooks.  Each part is a struct in emitter_core.ritz.

@@ -28,7 +28,7 @@ import drivers.rtc { realtime_ns_now }
 import fs.file_clock { FileClock }
 import mm.heap { kalloc, kfree, heap_get_free }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
-import io { disable_interrupts, enable_interrupts }
+import io { disable_interrupts, enable_interrupts, cpu_pause }
 import syscall.errno { Errno }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.fmt.digits { fmt_u64_into }
@@ -38,8 +38,10 @@ import goliath.namespace {
     Namespace, namespace_new, namespace_exists, namespace_read, namespace_write,
     namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir,
     namespace_mkdir_mode, namespace_list, namespace_max_modified, namespace_store,
-    namespace_stat, namespace_chmod, namespace_first_link, namespace_readlink, LinkHit
+    namespace_stat, namespace_chmod, namespace_first_link, namespace_readlink, LinkHit,
+    namespace_set_publish
 }
+import fs.publish { LiveGates }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelVolume }
 import goliath.txg { GROUP_INTERVAL_NS }
@@ -188,6 +190,35 @@ var g_kfs_fault_persist: bool = false
 var g_kfs_fault_sync: bool = false
 # The file clock (kfs_clock), started past the image when it mounts.
 var g_kfs_clock: FileClock = FileClock { base: 0, last: 0 }
+# The publication gates of the two live trees (docs/SMP_USER.md §2), keyed
+# by store: a fork of either tree shares its store, so it takes that gate.
+# Zero is both gates published, keyed to no store; kfs_init names the stores.
+var g_live: LiveGates
+
+# BSP side of the gate. An AP never calls this. Interrupts stay on, as
+# they do for every other BSP wait; a live commit is process context,
+# not an IRQ. A nested call finds no reader inside and does not wait.
+fn kfs_store_begin(store: *MemoryBlobStore)
+    g_live.begin(store)
+    while g_live.readers(store) != 0
+        cpu_pause()
+
+fn kfs_publish_begin(ns: *Namespace)
+    kfs_store_begin(namespace_store(ns))
+
+fn kfs_publish_end(ns: *Namespace)
+    g_live.end(namespace_store(ns))
+
+# An AP's Stat, Lstat or Readlink walks both live trees (a link may cross).
+# False when either gate is closed: the caller forwards, and neither count
+# is held. The BSP does not call this. Its own walks are exclusive with
+# its own commits because the kernel does not preempt itself.
+pub fn kfs_publish_enter() -> bool
+    g_live.enter()
+
+# Pairs with a kfs_publish_enter that returned true.
+pub fn kfs_publish_leave()
+    g_live.leave()
 
 # Start the kernel namespace: the runtime tree the initramfs loads into, and
 # an empty persistent namespace. The storage device's saved image is NOT
@@ -211,6 +242,8 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
     g_kfs_pstore = memory_store_new_in(kfs_allocator())
     g_kfs_ns = namespace_new(@g_kfs_store)
     g_kfs_pns = namespace_new(@g_kfs_pstore)
+    g_live = LiveGates.new(@g_kfs_store, @g_kfs_pstore)
+    namespace_set_publish(kfs_publish_begin, kfs_publish_end)
     g_kfs_initialized = true
     if namespace_exists(@g_kfs_ns, "/") == false
         return -1
@@ -254,6 +287,10 @@ pub fn kfs_mount() -> i32
         kfs_boot(0 as *VirtioBlkDevice)
         g_kfs_mounted = true
         return KFS_OK
+    # An encrypted volume mounts after APs run user code, and the claim
+    # loads into, or replaces, the persistent store and tree they read.
+    kfs_store_begin(@g_kfs_pstore)
+    defer g_live.end(@g_kfs_pstore)
     g_kfs_dev = BlockDevice {
         dev: g_kfs_storage as *u8,
         sectors: g_kfs_storage.capacity,

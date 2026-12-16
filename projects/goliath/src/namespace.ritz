@@ -89,6 +89,8 @@ pub fn namespace_open_whole(store: *MemoryBlobStore, root: *BlobId, ns_out: *Nam
 # names that the store doesn't hold, or that aren't well-formed directories
 # where a directory is named: 0 for a whole tree.
 pub fn namespace_recount(ns: *Namespace) -> i32
+    live_begin(ns)
+    defer live_end(ns)
     memory_store_mark_begin((*ns).store)
     let missing: i32 = mark_tree(ns, @(*ns).root, true)
     memory_store_sweep((*ns).store)
@@ -223,6 +225,8 @@ pub fn namespace_hold(ns: *Namespace, id: *BlobId) -> bool
 # Drop a namespace_hold. On the last reference the blob is freed, and a
 # directory releases the entries only it still named.
 pub fn namespace_unhold(ns: *Namespace, id: *BlobId)
+    live_begin(ns)
+    defer live_end(ns)
     release(ns, id)
 
 # ============================================================================
@@ -246,6 +250,8 @@ pub fn namespace_fork(ns: *Namespace) -> Namespace
 # Make `fork`'s tree the live tree of `ns`, releasing the one it replaces.
 # `fork` is left empty (a zero root). Can't fail: no blob is written.
 pub fn namespace_adopt(ns: *Namespace, fork: *Namespace)
+    live_begin(ns)
+    defer live_end(ns)
     var old_root: BlobId = blob_id_copy(@(*ns).root)
     (*ns).root = blob_id_copy(@(*fork).root)
     (*fork).root = blob_id_zero()
@@ -265,6 +271,8 @@ pub fn namespace_replace_root(ns: @&Namespace, root: BlobId)
 pub fn namespace_put_dir(ns: @&Namespace, entries: [NsEntry]) -> BlobId
     if entries.len > MAX_DIR_ENTRIES as i64
         return blob_id_zero()
+    live_begin(ns)
+    defer live_end(ns)
     let alloc: *Allocator = memory_store_allocator(ns.store)
     let size: u64 = dir_serialized_size(entries.len as u32)
     let buf: *u8 = allocator_alloc(alloc, size as i64)
@@ -279,6 +287,8 @@ pub fn namespace_put_dir(ns: @&Namespace, entries: [NsEntry]) -> BlobId
 
 # Drop `fork`: what only it reached is freed. `fork` is left empty.
 pub fn namespace_drop(fork: *Namespace)
+    live_begin(fork)
+    defer live_end(fork)
     var root: BlobId = blob_id_copy(@(*fork).root)
     (*fork).root = blob_id_zero()
     if not blob_id_is_zero(@root)
@@ -391,6 +401,37 @@ struct Ancestor
     name: StrView
     meta: Metadata
 
+# Live-tree publication (docs/SMP_USER.md §2). The kernel registers a pair
+# so every call that can put a blob into, or free one from, a store a live
+# tree reads (commit, namespace_adopt, namespace_drop, namespace_unhold,
+# namespace_put_dir, namespace_recount) excludes readers while it runs.
+# Until then both stay null and the flag stays false: a no-op, which is
+# also what Linux does. The hook is given the namespace; a fork shares its
+# live tree's store, so the kernel keys its gate on namespace_store.
+var g_publish_on: bool = false
+var g_publish_begin: fn(*Namespace) = null
+var g_publish_end: fn(*Namespace) = null
+
+# `begin` runs before a live commit or adopt mutates, `end` after, including
+# on the paths that return before the root moves. The flag is stored last,
+# so a reader that sees it set also sees both pointers.
+pub fn namespace_set_publish(begin: fn(*Namespace), end: fn(*Namespace))
+    g_publish_begin = begin
+    g_publish_end = end
+    g_publish_on = true
+
+fn live_begin(ns: *Namespace)
+    if not g_publish_on
+        return
+    let begin: fn(*Namespace) = g_publish_begin
+    begin(ns)
+
+fn live_end(ns: *Namespace)
+    if not g_publish_on
+        return
+    let end: fn(*Namespace) = g_publish_end
+    end(ns)
+
 # Change the final component of a path.
 fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) -> Result<BlobId, ErrorCode>
     let idx: i32 = find_entry_in_dir(ns, dir, name)
@@ -437,7 +478,12 @@ fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) ->
 
 # Descend once, then rebuild from leaf to root. Path depth consumes
 # allocator space instead of a kernel stack frame for each component.
+# The publication pair brackets the whole commit: the root swap and the
+# release of the old tree are the part a reader must not walk through,
+# and an early return still drops the pair.
 fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
+    live_begin(ns)
+    defer live_end(ns)
     var iter: PathIter = path_iter_new(path)
     var name: StrView = strview_empty()
     if not path_iter_next(@iter, @name)

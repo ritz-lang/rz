@@ -78,10 +78,11 @@ import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_tracing }
 import cap.table {
     CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_table_lookup,
     cap_inherit_ambient, cap_seed, cap_may_seed, cap_retire_held_shm,
+    cap_table_get, cap_table_insert,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_NAMESPACE, CAP_RIGHT_EXECUTE,
-    CAP_RIGHT_READ, CAP_RIGHT_CREATE, cap_handle_unpack,
+    CAP_RIGHT_READ, CAP_RIGHT_CREATE, cap_handle_unpack, cap_handle_is_valid,
 }
 import syscall.runtime.driver { drv_dma_process_end, driver_quiesce }
 import cap.namespace { cap_ns_allows }
@@ -541,16 +542,31 @@ pub const SPAWN_IMAGE_MAX_PAGES: u64 = 4
 # The child is runnable when this returns: its pid, or a negative errno with
 # nothing changed.
 pub fn process_spawn_image(image: Span<u8>, arg0: u64, arg1: u64) -> i64
-    spawn_image(image, arg0, arg1, PROC_BSP_CPU)
+    spawn_image(image, arg0, arg1, PROC_BSP_CPU, false)
 
 # process_spawn_image, homed on CPU `cpu`, as process_spawn_program_on
 # places one (the smp-user boot test): the child's pid, or the
 # errno with nothing changed.
 pub fn process_spawn_image_on(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> Result<u64, Errno>
-    errno_result(spawn_image(image, arg0, arg1, cpu))
+    errno_result(spawn_image(image, arg0, arg1, cpu, false))
 
-# Both spawns of an image: the pid, or a negative errno.
-fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> i64
+# process_spawn_image_on, and one NAMESPACE read of the whole tree. An
+# image otherwise holds nothing. The grant is written while the child is
+# still on the BSP (proc_new_child), before proc_set_home, so the insert
+# is local to this CPU. The smp-user file test is the caller.
+pub fn process_spawn_image_ns(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> Result<u64, Errno>
+    errno_result(spawn_image(image, arg0, arg1, cpu, true))
+
+# One NAMESPACE read of the whole tree in `pid`'s table. False when the
+# table is missing or full: the caller undoes the spawn.
+fn grant_namespace_read(pid: u64) -> bool
+    let table: *CapTable = cap_table_get(pid as u32)
+    let granted: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, 0)
+    cap_handle_is_valid(granted)
+
+# Both spawns of an image: the pid, or a negative errno. `ns_read` grants
+# the namespace read above; every other image spawn passes false.
+fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_read: bool) -> i64
     if image.is_empty() or image.len() as u64 > SPAWN_IMAGE_MAX_PAGES * PAGE_SIZE
         return Errno.Inval as i64
     let parent: *Proc = proc_current()
@@ -576,6 +592,9 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> i64
     let user_rsp: u64 = alloc_user_stack()
     vmm_switch_pml4(parent_pml4)
     if user_rsp == 0
+        spawn_undo(slot, parent_pid)
+        return Errno.NoMem as i64
+    if ns_read and not grant_namespace_read(child_pid)
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
 

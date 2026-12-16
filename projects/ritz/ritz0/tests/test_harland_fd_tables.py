@@ -1067,13 +1067,14 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # ambient capabilities: the kernel grants what it holds
     # (both image spawns share spawn_image; the pinned one names a home,
     # a home)
-    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU)" in _fn(PROCESS, "process_spawn_image")
+    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, false)" in _fn(PROCESS, "process_spawn_image")
     image = _fn(PROCESS, "spawn_image")
     assert "spawn_child_begin(parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), None)" in image
     assert begin.index("if kind == ChildCaps.Inherit") < begin.index("cap_inherit_ambient(")
     assert begin.index("spawn_seed_caps(") < begin.index("cap_inherit_ambient("), "seeds precede inheritance"
-    # every failure after the child exists gives its slot back
-    assert image.count("spawn_undo(slot, parent_pid)") == 2, image
+    # every failure after the child exists gives its slot back, the
+    # namespace grant of process_spawn_image_ns's child included
+    assert image.count("spawn_undo(slot, parent_pid)") == 3, image
     assert image.index("proc_start(slot)") > image.index("sched_prepare_user(slot, USER_IMAGE_BASE, user_rsp, arg0, arg1, 0)")
     # both spawn syscalls, and spawn_bg, go through it
     for spawn in ("spawn_and_block", "spawn_bg_from_user"):

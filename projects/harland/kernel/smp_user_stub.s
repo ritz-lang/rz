@@ -26,14 +26,28 @@
 # readings is time the CPU spent elsewhere. It reports the longest gap and
 # the number of long ones (OP_JITTER_REPORT, RSI and RDX) and exits with 0.
 #
+# MODE_CLOCK: RSI 0 reads CLOCK_MONOTONIC twice and reports each sample
+# (OP_CLOCK, RSI seconds, RDX nanoseconds), exiting 0 when both reads
+# succeed. RSI 1 reads CLOCK_REALTIME once and exits 0.
+#
+# MODE_FS: Lstats /tmp/smp-fs four times, then Reads the open file four
+# times. A read of zero (EOF) is success. Exits 0 when open, every lstat
+# and every read succeeded.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
+.equ SYS_READ,            0x101
+.equ SYS_OPEN,            0x103
 .equ SYS_EXIT,            0x201
+.equ SYS_LSTAT,           0x11B
+.equ SYS_CLOCK_GETTIME,   0x502
 .equ SYS_SHM_WAIT,        0xA02
 .equ SYS_SHM_NOTIFY,      0xA03
 .equ SYS_SMP_USER,        0xF03
 .equ SYS_SMP_USER_LOCAL,  0xF04
+.equ CLOCK_REALTIME,      0
+.equ CLOCK_MONOTONIC,     1
 .equ OP_ARRIVE,           1
 .equ OP_GO,               2
 .equ OP_BUMP,             3
@@ -45,10 +59,14 @@
 .equ OP_SPIN,             9
 .equ OP_JITTER_LONG,      10
 .equ OP_JITTER_REPORT,    11
+.equ OP_CLOCK,            12
 .equ MODE_COUNT,          1
 .equ MODE_WAKE,           3
 .equ MODE_SPIN,           4
 .equ MODE_JITTER,         5
+.equ MODE_CLOCK,          6
+.equ MODE_FS,             7
+.equ FS_N,                4
 .equ WAITS_FIRST,         0
 .equ EVENT_DATA,          1
 .equ WAKE_DEADLINE_MS,    5000
@@ -65,6 +83,10 @@ smp_user_stub_start:
     je .Lsmp_spin
     cmpq $MODE_JITTER, %r12
     je .Lsmp_jitter
+    cmpq $MODE_CLOCK, %r12
+    je .Lsmp_clock
+    cmpq $MODE_FS, %r12
+    je .Lsmp_fs
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -237,6 +259,106 @@ smp_user_stub_start:
     shlq $16, %rax
     orq %rax, %r14
     ret
+
+# Two CLOCK_MONOTONIC reads (RSI 0), or one CLOCK_REALTIME (RSI 1).
+# The timespec is the 16 bytes at rbx. The monotonic path calls
+# .Lsmp_clock_mono, and that call pushes its return address under the
+# buffer: a write through %rsp would store tv_sec over the return address
+# and ret would fetch it.
+.Lsmp_clock:
+    subq $16, %rsp
+    movq %rsp, %rbx
+    testq %r13, %r13
+    jnz .Lsmp_clock_real
+    call .Lsmp_clock_mono
+    testq %rax, %rax
+    jnz .Lsmp_clock_bad
+    call .Lsmp_clock_mono
+    testq %rax, %rax
+    jnz .Lsmp_clock_bad
+    addq $16, %rsp
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+.Lsmp_clock_real:
+    movl $SYS_CLOCK_GETTIME, %eax
+    movl $CLOCK_REALTIME, %edi
+    movq %rbx, %rsi
+    syscall
+    addq $16, %rsp
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+.Lsmp_clock_bad:
+    addq $16, %rsp
+    movl $1, %r14d
+    jmp .Lsmp_user_exit
+
+# One CLOCK_MONOTONIC read into the timespec at %rbx, reported with
+# OP_CLOCK. Returns 0, or the clock_gettime error. rbx is callee-saved
+# across syscall, so the buffer pointer survives the read.
+.Lsmp_clock_mono:
+    movl $SYS_CLOCK_GETTIME, %eax
+    movl $CLOCK_MONOTONIC, %edi
+    movq %rbx, %rsi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_clock_mono_ret
+    movq 0(%rbx), %rsi
+    movq 8(%rbx), %rdx
+    movl $SYS_SMP_USER_LOCAL, %eax
+    movl $OP_CLOCK, %edi
+    syscall
+    xorl %eax, %eax
+.Lsmp_clock_mono_ret:
+    ret
+
+# Four Lstats of /tmp/smp-fs, then four Reads of that open file.
+# The path lives in this image: call/pop, so the copy stays position-independent.
+.Lsmp_fs:
+    call .Lsmp_fs_path
+    .ascii "/tmp/smp-fs"
+    .byte 0
+.Lsmp_fs_path:
+    popq %r15
+    movl $SYS_OPEN, %eax
+    movq %r15, %rdi
+    movl $11, %esi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    syscall
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movq %rax, %r12
+    movl $FS_N, %r13d
+.Lsmp_fs_lstat:
+    subq $128, %rsp
+    movl $SYS_LSTAT, %eax
+    movq %r15, %rdi
+    movl $11, %esi
+    movq %rsp, %rdx
+    syscall
+    addq $128, %rsp
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_fs_lstat
+    movl $FS_N, %r13d
+.Lsmp_fs_read:
+    subq $16, %rsp
+    movl $SYS_READ, %eax
+    movl %r12d, %edi
+    movq %rsp, %rsi
+    movl $16, %edx
+    syscall
+    addq $16, %rsp
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_fs_read
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+.Lsmp_fs_bad:
+    movl $1, %r14d
+    jmp .Lsmp_user_exit
 
 .global smp_user_stub_end
 smp_user_stub_end:

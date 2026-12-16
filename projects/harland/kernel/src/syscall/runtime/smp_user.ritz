@@ -52,6 +52,19 @@
 #   [smp-user] single CPU: pinned spawn ran on the BSP
 #     no AP started: place_pinned falls back to the BSP, and the spawn runs
 #     there (SMP_USER.md §5).
+#   [smp-user] clock OK: cpu K monotonic forwarded 0, realtime forwarded 1
+#     the stub's MODE_CLOCK. A process on the BSP and one on AP K each read
+#     CLOCK_MONOTONIC twice. Neither read is earlier than the kernel's read
+#     before the spawns, the second is not earlier than the first, and the
+#     kernel's read after both have exited is not earlier than either.
+#     ClockGettime's forwarded count does not move, and the AP process
+#     forwarded only its exit. Then the AP reads CLOCK_REALTIME once, and
+#     that count moves by one: the wall-clock pair stays on the BSP.
+#   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0
+#     the stub's MODE_FS. The kernel plants /tmp/smp-fs first (kfs_write,
+#     not a syscall). A process on AP K opens it, Lstats it four times and
+#     Reads it four times. Lstat's and Read's forwarded counts do not move.
+#     Open and the process's Exit still forward.
 #
 # isolated_core_selftest, its own boot test, runs after it
 # (docs/NETWORK_FASTPATH.md F5, the boot carrying `isolate=K`):
@@ -72,7 +85,7 @@
 
 import klog { klog, klog_dec }
 import io { cpu_pause, rdtsc, disable_interrupts, enable_interrupts }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed, delay_ms, tsc_hz }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed, delay_ms, time_ns, tsc_hz }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import ritzlib.strview { StrView }
@@ -96,7 +109,8 @@ import arch.x86_64.apic { irq_route_dest }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
-import syscall.runtime.process { process_spawn_image_on, process_spawn_program_on, process_wait }
+import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
+import fs.kfs { kfs_get, kfs_write }
 import syscall.numbers { Syscall }
 import proc.forwards { forwards_of_process }
 import fs.sysdata { SysSnapshot, sys_snapshot }
@@ -117,6 +131,7 @@ const OP_PEER_DONE: u64 = 8  # local, RSI the role: 1 once the other role's wait
 const OP_SPIN: u64 = 9       # local: 1 once the spinner may stop
 const OP_JITTER_LONG: u64 = 10   # local: the TSC cycles of a long gap
 const OP_JITTER_REPORT: u64 = 11 # local, RSI the longest gap, RDX the long ones
+const OP_CLOCK: u64 = 12         # local, RSI seconds, RDX nanoseconds: one monotonic sample
 
 # The stub's modes (RDI at entry) and what it exits with: its local WHERE,
 # and its forwarded WHERE shifted left 8.
@@ -125,6 +140,14 @@ const MODE_WHERE: u64 = 2    # only the two WHEREs
 const MODE_WAKE: u64 = 3     # test (b): RSI the role
 const MODE_SPIN: u64 = 4     # test (d): OP_SPIN until told to stop
 const MODE_JITTER: u64 = 5   # isolated core: RSI the TSC deadline to read until
+const MODE_CLOCK: u64 = 6    # RSI 0: two monotonic reads; RSI 1: one realtime read
+const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, then four Reads
+
+# A timespec second that still fits a u64 nanosecond count with any fraction.
+const MAX_CLOCK_SEC: u64 = 18446744073
+const NS_PER_S: u64 = 1000000000
+# Samples MODE_CLOCK records on one CPU.
+const CLOCK_SAMPLES: u32 = 2
 
 # MODE_WAKE's roles, and the slots of wake_handle and wake_slot.
 const WAITS_FIRST: u64 = 0       # the AP process
@@ -195,6 +218,11 @@ var jitter_long: [64]u64
 # reading, and the interrupts taken while its threads read.
 var jitter_irqs_from: [64]u64
 var jitter_irqs: [64]u64
+# MODE_CLOCK, each CPU's own: the two monotonic samples it reported, and
+# how many of them have arrived.
+var clock_first: [64]u64
+var clock_second: [64]u64
+var clock_n: [64]u32
 
 fn reset()
     smp_shared = 0
@@ -209,6 +237,9 @@ fn reset()
         jitter_long[c] = 0
         jitter_irqs_from[c] = 0
         jitter_irqs[c] = 0
+        clock_first[c] = 0
+        clock_second[c] = 0
+        clock_n[c] = 0
         c = c + 1
     var r: i32 = 0
     while r < 2
@@ -274,11 +305,31 @@ pub fn sys_smp_user_local_handler(op: u64, a2: u64, a3: u64, a4: u64) -> i64
         jitter_long[cpu] = jitter_long[cpu] +% a3
         jitter_irqs[cpu] = jitter_irqs[cpu] + (irq_count_here() - jitter_irqs_from[cpu])
         return 0
+    if op == OP_CLOCK
+        return clock_stamp(cpu, a2, a3)
     if op == OP_HANDLE or op == OP_PEER_PARKED or op == OP_DONE or op == OP_PEER_DONE
         if a2 >= 2
             return Errno.Inval as i64
         return wake_op(op, a2 as i32)
     Errno.Inval as i64
+
+# One monotonic sample from the CPU that read it. The second is not stored
+# until the first is, so the two stay ordered.
+fn clock_stamp(cpu: i32, sec: u64, nsec: u64) -> i64
+    if cpu < 0 or cpu >= MAX_CPUS
+        return Errno.Inval as i64
+    if nsec >= NS_PER_S or sec >= MAX_CLOCK_SEC
+        return Errno.Inval as i64
+    let ns: u64 = sec * NS_PER_S + nsec
+    let n: u32 = clock_n[cpu]
+    if n == 0
+        clock_first[cpu] = ns
+    else if n == 1
+        clock_second[cpu] = ns
+    else
+        return Errno.Inval as i64
+    clock_n[cpu] = n + 1
+    0
 
 # MODE_WAKE's ops for role `role` (0 or 1), on the caller's CPU.
 fn wake_op(op: u64, role: i32) -> i64
@@ -644,6 +695,123 @@ fn cpu_time(ap: i32) -> bool
             klog("\n")
     true
 
+fn clock_forwarded() -> Option<u64>
+    syscall_file(Syscall.ClockGettime, "forwarded")
+
+fn spawn_clock(cpu: i32, kind: u64) -> u64
+    match process_spawn_image_on(stub(), MODE_CLOCK, kind, cpu)
+        Ok(p) => p
+        Err(_) => 0
+
+# `cpu`'s two samples sit between `t0` and `t1`, and the later is not earlier.
+fn clock_ordered(cpu: i32, t0: u64, t1: u64) -> bool
+    if clock_n[cpu] != CLOCK_SAMPLES
+        return fail("a CPU did not record two monotonic reads")
+    let first: u64 = clock_first[cpu]
+    let second: u64 = clock_second[cpu]
+    if first < t0 or second < first or t1 < second
+        return fail("a later monotonic read was earlier")
+    true
+
+# CLOCK_MONOTONIC on an AP does not forward and stays monotonic across the
+# BSP's reads around it. CLOCK_REALTIME on an AP still forwards once.
+fn clock_local(ap: i32) -> bool
+    clock_n[PROC_BSP_CPU] = 0
+    clock_n[ap] = 0
+    let before: u64 = match clock_forwarded()
+        Some(n) => n
+        None => return fail("ClockGettime's forwarded count did not read")
+    let t0: u64 = time_ns()
+    sched_start(proc_current_slot())
+    let bsp_pid: u64 = spawn_clock(PROC_BSP_CPU, 0)
+    let ap_pid: u64 = spawn_clock(ap, 0)
+    var bsp_status: i64 = -1
+    var ap_status: i64 = -1
+    if bsp_pid != 0
+        bsp_status = process_wait(bsp_pid as i32)
+    if ap_pid != 0
+        ap_status = process_wait(ap_pid as i32)
+    sched_stop()
+    let t1: u64 = time_ns()
+    let after: u64 = match clock_forwarded()
+        Some(n) => n
+        None => return fail("ClockGettime's forwarded count did not read")
+    if bsp_pid == 0 or ap_pid == 0
+        return fail("a clock-test spawn failed")
+    if bsp_status != 0 or ap_status != 0
+        return fail("a monotonic clock read failed")
+    if after != before
+        return fail("an AP monotonic ClockGettime was forwarded")
+    if forwards_of_process(ap_pid) != 1
+        return fail("the AP process forwarded more than its exit")
+    if not clock_ordered(PROC_BSP_CPU, t0, t1)
+        return false
+    if not clock_ordered(ap, t0, t1)
+        return false
+    sched_start(proc_current_slot())
+    let real_pid: u64 = spawn_clock(ap, 1)
+    var real_status: i64 = -1
+    if real_pid != 0
+        real_status = process_wait(real_pid as i32)
+    sched_stop()
+    let real_after: u64 = match clock_forwarded()
+        Some(n) => n
+        None => return fail("ClockGettime's forwarded count did not read")
+    if real_pid == 0 or real_status != 0
+        return fail("the realtime clock read did not run")
+    if real_after != after + 1
+        return fail("CLOCK_REALTIME on an AP was not forwarded once")
+    klog("[smp-user] clock OK: cpu ")
+    klog_dec(ap as i64)
+    klog(" monotonic forwarded 0, realtime forwarded 1\n")
+    true
+
+# /tmp/smp-fs, planted by the kernel so the plant itself is not a syscall.
+fn plant_fs_file() -> bool
+    let text: StrView = "smp-fs"
+    kfs_write(kfs_get(), "/tmp/smp-fs", text.ptr, text.len as u64) == 0
+
+fn fs_forwarded(call: Syscall) -> Option<u64>
+    syscall_file(call, "forwarded")
+
+fn spawn_fs(cpu: i32) -> u64
+    match process_spawn_image_ns(stub(), MODE_FS, 0, cpu)
+        Ok(p) => p
+        Err(_) => 0
+
+# An AP's four cache-hit Lstats and four Reads of an open file forward nothing.
+fn fs_local(ap: i32) -> bool
+    if not plant_fs_file()
+        return fail("the fs-test file was not planted")
+    let lstat_before: u64 = match fs_forwarded(Syscall.Lstat)
+        Some(n) => n
+        None => return fail("Lstat's forwarded count did not read")
+    let read_before: u64 = match fs_forwarded(Syscall.Read)
+        Some(n) => n
+        None => return fail("Read's forwarded count did not read")
+    sched_start(proc_current_slot())
+    let pid: u64 = spawn_fs(ap)
+    var status: i64 = -1
+    if pid != 0
+        status = process_wait(pid as i32)
+    sched_stop()
+    let lstat_after: u64 = match fs_forwarded(Syscall.Lstat)
+        Some(n) => n
+        None => return fail("Lstat's forwarded count did not read")
+    let read_after: u64 = match fs_forwarded(Syscall.Read)
+        Some(n) => n
+        None => return fail("Read's forwarded count did not read")
+    if pid == 0 or status != 0
+        return fail("the fs-test process did not read the planted file")
+    if lstat_after != lstat_before
+        return fail("an AP cache-hit Lstat was forwarded")
+    if read_after != read_before
+        return fail("an AP Read of an open file was forwarded")
+    klog("[smp-user] fs OK: cpu ")
+    klog_dec(ap as i64)
+    klog(" lstat forwarded 0, read forwarded 0\n")
+    true
+
 # The smp-user boot test, as pid 1 on its own kernel stack.
 pub fn smp_user_selftest() -> bool
     klog("\nTesting user processes on APs...\n")
@@ -662,7 +830,7 @@ pub fn smp_user_selftest() -> bool
     if ap == PROC_BSP_CPU
         ok = single_cpu()
     else
-        ok = concurrent(ap) and cross_wake(ap) and cpu_time(ap)
+        ok = clock_local(ap) and fs_local(ap) and concurrent(ap) and cross_wake(ap) and cpu_time(ap)
     smp_active = false
     ok
 

@@ -1,0 +1,129 @@
+# path_memo: a compile's remembered filesystem answers.
+#
+# A compile asks the same path questions many times: each file that names
+# an import resolves it again, an import key canonicalises the same file
+# again, and each private fn, var or const asks for its file's symbol key.
+# The answers live in maps the compile's contexts own (ParseCtx.paths,
+# SymTab.file_keys). Every key and text answer is kept on the
+# compile's Arena, so a map holds views that outlive any caller's String.
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.fs { lstat }
+import ritzlib.string { String, string_from }
+import ritzlib.sha256 { sha256_hex }
+import compile_arena { compile_keep }
+
+# A path's canonical form, or that it has none: the file does not appear
+# while the compiler runs, so a miss is an answer too.
+pub enum Canon
+    Found(StrView)
+    Missing
+
+# Where an import resolved: its path ("" when it did not), and whether
+# RITZ_PATH found it (try_open_import's found_via_ritz_path).
+pub struct ImportAnswer
+    path: StrView
+    via: i32
+
+# The parse phase's answers: canonical paths, and imports keyed by
+# import_cache_key.
+pub struct PathMemo
+    canon: HashMap<StrView, Canon>
+    imports: HashMap<StrView, ImportAnswer>
+
+impl PathMemo
+    pub fn new() -> PathMemo
+        PathMemo {
+            canon: hashmap_new<StrView, Canon>(),
+            imports: hashmap_new<StrView, ImportAnswer>()
+        }
+
+    pub fn canonical(self: @PathMemo, path: StrView) -> Option<Canon>
+        self.canon.get(path)
+
+    pub fn remember_canonical(self: @&PathMemo, path: StrView, answer: Canon)
+        let kept: Canon = match answer
+            Found(c) => Canon.Found(compile_keep(c))
+            Missing => Canon.Missing
+        self.canon.insert(compile_keep(path), kept)
+
+    pub fn import_of(self: @PathMemo, key: StrView) -> Option<ImportAnswer>
+        self.imports.get(key)
+
+    pub fn remember_import(self: @&PathMemo, key: StrView, path: StrView, via: i32)
+        self.imports.insert(compile_keep(key), ImportAnswer { path: compile_keep(path), via: via })
+
+# The file whose size and mtime decided a symbol key: the package file,
+# `.git` or `rz.toml`. An empty path is an answer from the search path,
+# which no file decides.
+pub struct Marker
+    path: StrView
+    sec: i64
+    nsec: i64
+    size: i64
+
+impl Marker
+    # `path`'s current stamp. None when it can't be read, so the answer it
+    # decided is not remembered.
+    pub fn of(path: StrView) -> Option<Marker>
+        if path.len == 0
+            return Some(Marker { path: path, sec: 0, nsec: 0, size: 0 })
+        match lstat(path)
+            Ok(st) =>
+                let kept: StrView = compile_keep(path)
+                let size: i64 = st.byte_size()
+                Some(Marker { path: kept, sec: st.mtime_sec(), nsec: st.mtime_nsec(), size: size })
+            Err(_) => None
+
+    # True when the marker is absent or still the file the walk read.
+    # Rewriting it asks the walk again.
+    pub fn holds(self: @Marker) -> bool
+        if self.path.len == 0
+            return true
+        match Marker.of(self.path)
+            Some(now) => now.sec == self.sec and now.nsec == self.nsec and now.size == self.size
+            None => false
+
+# One symbol key: the search path it was asked under, the key, and the
+# marker that decided it.
+pub struct SymbolKey
+    search: StrView
+    key: StrView
+    marker: Marker
+
+# The emit phase's symbol keys, by source path.
+pub struct SymbolKeys
+    rows: HashMap<StrView, SymbolKey>
+
+impl SymbolKeys
+    pub fn new() -> SymbolKeys
+        SymbolKeys { rows: hashmap_new<StrView, SymbolKey>() }
+
+    # The key remembered for `path` under `search`, while its marker holds.
+    pub fn get(self: @SymbolKeys, path: StrView, search: StrView) -> Option<StrView>
+        match self.rows.get(path)
+            Some(row) =>
+                if row.search.eq(search) and row.marker.holds()
+                    return Some(row.key)
+                None
+            None => None
+
+    # Remember `key` for `path`. Nothing is kept when the marker can't be
+    # read: the next ask walks again.
+    pub fn remember(self: @&SymbolKeys, path: StrView, search: StrView, key: StrView,
+                    marker: StrView)
+        match Marker.of(marker)
+            Some(m) =>
+                let row: SymbolKey = SymbolKey {
+                    search: compile_keep(search),
+                    key: compile_keep(key),
+                    marker: m
+                }
+                self.rows.insert(compile_keep(path), row)
+            None => pass
+
+# The 8 hex digits of `key`'s hash a private symbol and per-file name carry.
+pub fn symbol_file_tag(key: StrView) -> String
+    let hex: String = sha256_hex(key)
+    string_from(hex.as_view().take(8))

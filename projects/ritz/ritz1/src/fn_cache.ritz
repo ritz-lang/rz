@@ -74,6 +74,7 @@ import ritzlib.fs { stat, mkdir, rename, unlink, read_link, path_basename }
 import ritzlib.span { span_from_strview }
 import iface_text   # iface_text_path, iface_text_derive
 import compile_arena   # compile_new: the dependency record
+import path_memo { PathMemo, Canon }
 
 
 # ============================================================================
@@ -531,7 +532,23 @@ pub fn push_canonical_path(out: *String, path: StrView) -> bool
                 return false
             out.push_str(t.as_view())
             return true
-        Err(e) => return false
+        Err(_) => return false
+
+# `path`'s canonical form, remembered in `memo`: an import key asks again
+# for every file that names the import. None when it has none.
+pub fn canonical_path_in(memo: @&PathMemo, path: StrView) -> Option<StrView>
+    match memo.canonical(path)
+        Some(answer) =>
+            match answer
+                Found(c) => return Some(c)
+                Missing => return None
+        None => pass
+    var canon: String = string_new()
+    if not push_canonical_path(@canon, path)
+        memo.remember_canonical(path, Canon.Missing)
+        return None
+    memo.remember_canonical(path, Canon.Found(canon.as_view()))
+    Some(compile_keep(canon.as_view()))
 
 # The sig path for `src_path` (see the header), or an empty String when the
 # source cannot be canonicalised — callers then neither read nor write a sig.
@@ -659,25 +676,26 @@ pub fn dep_record_reset()
 # Record that import resolution probed `path` and found nothing there.  A
 # relative path is made absolute against the current directory, which is
 # where the resolver's probe looked.
-pub fn dep_record_miss(path: StrView)
+pub fn dep_record_miss(memo: @&PathMemo, path: StrView)
     var abs: String = string_new()
     if path.len == 0 or *(path.ptr) != '/'
-        if not push_canonical_path(@abs, ".")
-            g_miss_lost = 1
-            return
+        match canonical_path_in(memo, ".")
+            Some(cwd) => abs.push_str(cwd)
+            None =>
+                g_miss_lost = 1
+                return
         abs.push('/')
     abs.push_str(path)
     if not dep_record().add_miss(abs.as_view())
         g_miss_lost = 1
 
-pub fn dep_record_note(path: StrView, data: StrView)
-    var canon: String = string_new()
-    if push_canonical_path(@canon, path)
-        dep_record().add_dep(canon.as_view(), fnv1a_bytes(data))
-    else
-        # Unresolvable: record it under a path that can never be read back,
-        # so the next fast-path check fails closed.
-        dep_record().add_dep("", 0)
+pub fn dep_record_note(memo: @&PathMemo, path: StrView, data: StrView)
+    match canonical_path_in(memo, path)
+        Some(canon) => dep_record().add_dep(canon, fnv1a_bytes(data))
+        None =>
+            # Unresolvable: record it under a path that can never be read
+            # back, so the next fast-path check fails closed.
+            dep_record().add_dep("", 0)
 
 # Move the recorded dependencies into `sd` and mark it as carrying them
 # (a compile with no imports legitimately records none).

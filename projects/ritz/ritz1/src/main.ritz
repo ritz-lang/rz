@@ -57,6 +57,7 @@ import import_vis     # a plain import is private
 import sema_probe     # RITZ1_SEMA_PROBE
 import emitter
 import fn_cache
+import path_memo { PathMemo }
 import ritzlib.fd   # every path is a StrView up to fd_open
 import iface_text   # interface texts ritz1 writes
 import emitter_core
@@ -442,6 +443,10 @@ fn import_key(path: StrView) -> String
         key.push_str(path)
     key
 
+# import_key, its canonical path remembered in `memo`.
+fn import_key_in(memo: @&PathMemo, path: StrView) -> String
+    string_from_strview(canonical_path_in(memo, path).unwrap_or(path))
+
 # Return the parent directory view of `dir` (which is expected to end in '/').
 # E.g. parent_dir_view("/a/b/c/") -> "/a/b/" with len pointing at trailing slash.
 # Returns an empty StrView when there is no parent component.
@@ -506,12 +511,12 @@ fn build_import_path_with_sub(dir: StrView, imp: *ImportPath, sub: StrView) -> S
 
 # 1 when the import candidate at `candidate` opens.  A miss is recorded for
 # the sig's fast path (dep_record_miss).
-fn probe_candidate(candidate: StrView) -> bool
+fn probe_candidate(memo: @&PathMemo, candidate: StrView) -> bool
     var file: Fd = fd_open(candidate, O_RDONLY, 0).unwrap_or(fd_adopt(-1))
     if file.valid()
         file.close()
         return true
-    dep_record_miss(candidate)
+    dep_record_miss(memo, candidate)
     false
 
 # Does the first segment of this import path equal "ritzlib"?
@@ -545,7 +550,7 @@ var g_source_roots: StrView
 # Unlike ritz0, a miss falls through to the source-dir and RITZ_PATH probes:
 # those are what resolved every namespace before, and a dep that lacks
 # the module must not break a build that resolved it there.
-fn try_open_dep_import(imp: *ImportPath) -> String
+fn try_open_dep_import(memo: @&PathMemo, imp: *ImportPath) -> String
     let deps: StrView = g_deps
     if imp == null or deps.len == 0
         return string_new()
@@ -559,7 +564,7 @@ fn try_open_dep_import(imp: *ImportPath) -> String
             let eq: i64 = entry.find_byte('=')
             if eq + 1 < entry.len and imp.segment.eq(entry.take(eq))
                 var candidate: String = build_import_path(entry.skip(eq + 1), imp.next)
-                if probe_candidate(candidate.as_view())
+                if probe_candidate(memo, candidate.as_view())
                     return candidate
             ds = di + 1
         di = di + 1
@@ -568,7 +573,7 @@ fn try_open_dep_import(imp: *ImportPath) -> String
 # `import a.b` against each `--source-root <dir>`, in order: `<dir>/a/b.ritz`.
 # The first file that opens wins, named as a source-dir hit is; every miss
 # before it is recorded.  An empty String when none opens.
-fn try_open_source_root_import(imp: *ImportPath) -> String
+fn try_open_source_root_import(memo: @&PathMemo, imp: *ImportPath) -> String
     let roots: StrView = g_source_roots
     var rs: i64 = 0
     var ri: i64 = 0
@@ -576,8 +581,8 @@ fn try_open_source_root_import(imp: *ImportPath) -> String
         if ri == roots.len or roots.get(ri) == ':'
             if ri > rs
                 var candidate: String = build_import_path(roots.slice(rs, ri), imp)
-                if probe_candidate(candidate.as_view())
-                    return resolved_import_path(candidate.as_view())
+                if probe_candidate(memo, candidate.as_view())
+                    return resolved_import_path(memo, candidate.as_view())
             rs = ri + 1
         ri = ri + 1
     string_new()
@@ -587,11 +592,21 @@ fn try_open_source_root_import(imp: *ImportPath) -> String
 # realpath (ImportResolver's candidate.resolve()); under a relative source
 # dir ("./" for `ritz1 main.ritz`, "sub/") ritz1 named it relative, so a note
 # in it read "./a.ritz:8:1" where ritz0 says "/abs/a.ritz:8:1".
-fn resolved_import_path(candidate: StrView) -> String
-    var out: String = string_new()
-    if candidate.starts_with("/") or not push_canonical_path(@out, candidate)
-        out.push_str(candidate)
-    out
+fn resolved_import_path(memo: @&PathMemo, candidate: StrView) -> String
+    if candidate.starts_with("/")
+        return string_from_strview(candidate)
+    string_from_strview(canonical_path_in(memo, candidate).unwrap_or(candidate))
+
+# A resolved import's key in PathMemo. A ritzlib import does not depend on
+# the importing file's directory, so every file shares that answer. Any
+# other import is keyed with its source directory, where the walk starts.
+fn import_cache_key(imp: *ImportPath, source_dir: StrView) -> String
+    var key: String = string_new()
+    if not import_is_ritzlib(imp)
+        key.push_str(source_dir)
+        key.push('\n')
+    append_import_display(@key, imp)
+    key
 
 # Try to open an import file, checking source-dir first, then each colon-
 # separated entry in RITZ_PATH (mirroring ritz0/Python's os.pathsep semantics).
@@ -607,11 +622,25 @@ fn resolved_import_path(candidate: StrView) -> String
 # ...) and constructs RITZ_PATH like `/path/ritz:/path/zeus:/path/cryptosec`.
 # Earlier ritz1 only honored the first path, so any cross-project import
 # beyond ritzlib failed with "Could not read import: <module>".
-fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, found_via_ritz_path: *i32) -> String
+fn try_open_import(memo: @&PathMemo, imp: *ImportPath, source_dir: StrView, ritz_path: StrView,
+                   found_via_ritz_path: *i32) -> String
+    let cache_key: String = import_cache_key(imp, source_dir)
+    match memo.import_of(cache_key.as_view())
+        Some(hit) =>
+            *found_via_ritz_path = hit.via
+            return string_from_strview(hit.path)
+        None => pass
+    let resolved: String = try_open_import_walk(memo, imp, source_dir, ritz_path,
+                                                found_via_ritz_path)
+    memo.remember_import(cache_key.as_view(), resolved.as_view(), *found_via_ritz_path)
+    resolved
+
+fn try_open_import_walk(memo: @&PathMemo, imp: *ImportPath, source_dir: StrView,
+                        ritz_path: StrView, found_via_ritz_path: *i32) -> String
     *found_via_ritz_path = 0
 
     # Declared namespaces first, as ritz0 checks its --deps first.
-    var dep_hit: String = try_open_dep_import(imp)
+    var dep_hit: String = try_open_dep_import(memo, imp)
     if dep_hit.len() > 0
         return dep_hit
 
@@ -633,10 +662,10 @@ fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, fo
                 levels = 8
             else
                 var candidate: String = build_import_path(dir, imp)
-                if probe_candidate(candidate.as_view())
-                    return resolved_import_path(candidate.as_view())
+                if probe_candidate(memo, candidate.as_view())
+                    return resolved_import_path(memo, candidate.as_view())
                 if levels == 0
-                    var root_hit: String = try_open_source_root_import(imp)
+                    var root_hit: String = try_open_source_root_import(memo, imp)
                     if root_hit.len() > 0
                         return root_hit
 
@@ -670,7 +699,7 @@ fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, fo
                 # Direct probe: <entry>/<pkg>/<rest>.ritz
                 # Required for ritzlib (laid out flat under <entry>/ritzlib/).
                 var candidate: String = build_import_path(seg, imp)
-                if probe_candidate(candidate.as_view())
+                if probe_candidate(memo, candidate.as_view())
                     *found_via_ritz_path = 1
                     return candidate
 
@@ -682,12 +711,12 @@ fn try_open_import(imp: *ImportPath, source_dir: StrView, ritz_path: StrView, fo
                 # probe lib then src — those are the only two values used by
                 # the app stack, and ritz1 gets to skip the TOML parser.
                 var c_lib: String = build_import_path_with_sub(seg, imp, "lib")
-                if c_lib.len() > 0 and probe_candidate(c_lib.as_view())
+                if c_lib.len() > 0 and probe_candidate(memo, c_lib.as_view())
                     *found_via_ritz_path = 1
                     return c_lib
 
                 var c_src: String = build_import_path_with_sub(seg, imp, "src")
-                if c_src.len() > 0 and probe_candidate(c_src.as_view())
+                if c_src.len() > 0 and probe_candidate(memo, c_src.as_view())
                     *found_via_ritz_path = 1
                     return c_src
 
@@ -1299,7 +1328,7 @@ fn load_and_parse(ctx: *ParseCtx, path: @&String) -> *Module
     if not add_enum_from_fns(ctx, mod, file)
         return null
 
-    dep_record_note(file, dep_text)
+    dep_record_note(@&ctx.paths, file, dep_text)
 
     # Keep the lexed buffers alive: AST nodes point into them.
     keep_source_alive(String { data: src })
@@ -1362,13 +1391,14 @@ fn strip_to_interface(ctx: *ParseCtx, m: *Module)
 # Resolve imports recursively, merging into the main module.
 # `m_path` is m's own file (check_fn_conflicts' ordering).
 fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrView, ritz_path: StrView) -> bool
-    var m_key: String = import_key(m_path)
+    var m_key: String = import_key_in(@&ctx.paths, m_path)
     let vm: *VisMod = vis_module(m_key.as_view())
     var imp: *ImportDecl = m.imports
     while imp != null
         # Find the import file.
         var found_via_ritz_path: i32 = 0
-        var path: String = try_open_import(imp.path, source_dir, ritz_path, @found_via_ritz_path)
+        var path: String = try_open_import(@&ctx.paths, imp.path, source_dir, ritz_path,
+                                           @found_via_ritz_path)
         if path.is_empty()
             var msg: String = string_from("Cannot find module: ")
             append_import_display(@msg, imp.path)
@@ -1377,7 +1407,7 @@ fn resolve_imports(ctx: *ParseCtx, m: *Module, m_path: StrView, source_dir: StrV
             return false
 
         # Cycle detection.
-        var key: String = import_key(path.as_view())
+        var key: String = import_key_in(@&ctx.paths, path.as_view())
         vis_edge(vm, key.as_view(), imp)
         let import_vm: *VisMod = vis_module(key.as_view())
         if was_import_processed(@key)
@@ -1751,12 +1781,12 @@ fn parse_program(ctx: *ParseCtx, tokens: *Vec<Token>, input_path: StrView, sourc
     # An import cycle back to this file must not merge it again (as ritz0's
     # resolve() adds the main file to processed_files first): its fns would
     # conflict with themselves.
-    var main_key: String = import_key(input_path)
+    var main_key: String = import_key_in(@&ctx.paths, input_path)
     let main_vm: *VisMod = vis_module(main_key.as_view())
     vis_edges_reset(main_vm)   # a second pass lists its imports afresh
     vis_names(main_vm, m)   # before its imports merge in
     vis_type_names(ctx, main_vm, decl_mark)   # its enums and aliases
-    mark_import_processed(import_key(input_path))
+    mark_import_processed(import_key_in(@&ctx.paths, input_path))
     if not resolve_imports(ctx, m, input_path, source_dir, ritz_path)
         eprintln("Error: Import resolution failed")
         return null

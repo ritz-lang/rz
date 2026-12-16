@@ -25,7 +25,7 @@ ABI_STAT = RITZ_ROOT / "ritzlib" / "harland" / "stat.ritz"
 FD = RITZ_ROOT / "ritzlib" / "fd.ritz"
 FS = RITZ_ROOT / "ritzlib" / "fs.ritz"
 KERNEL_STAT = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "stat.ritz"
-KERNEL_SYSCALL = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "syscall.ritz"
+KERNEL_STATFS = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "statfs.ritz"
 
 HARLAND_STAT = [
     ("kind", "FileKind"),
@@ -124,16 +124,16 @@ def test_stat_and_fd_stat_are_portable():
 
 def test_kernel_statfs_is_linux_struct_statfs():
     """Fifteen i64s in Linux x86-64's order; ritzlib.fs reads them by index."""
-    fields = struct_fields(KERNEL_SYSCALL, "Statfs")
+    fields = struct_fields(KERNEL_STATFS, "Statfs")
     assert [name for name, _ in fields] == STATFS_FIELDS
     assert all(ty == "i64" for _, ty in fields)
 
 
 def test_statfs_mirror_diff_sees_a_drifted_field(tmp_path):
     """The list is not vacuous: a reordered field shows."""
-    drifted = tmp_path / "syscall.ritz"
+    drifted = tmp_path / "statfs.ritz"
     drifted.write_text(
-        KERNEL_SYSCALL.read_text().replace(
+        KERNEL_STATFS.read_text().replace(
             "    blocks: i64\n    free: i64", "    free: i64\n    blocks: i64"
         )
     )

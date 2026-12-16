@@ -21,10 +21,10 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync }
+import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_has_storage, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import fs.wcommit { rename_write, WriteRun, write_run, commit_size, commit_merge, read_window }
+import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill }
 import fs.route { route, Tree, route_is_sys }
@@ -884,11 +884,16 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
 # buffered per fd and written back to the namespace on close (see "What close
 # commits" below for when).
 
+# The buffer `f` already has. The syscall entry and reserve_run share its
+# test, so an AP is not sent a write that allocates (docs/SMP_USER.md §2).
+fn write_buffer_of(f: *FsFile) -> WriteBuffer
+    WriteBuffer { pos: f.wbuf_pos, size: f.wbuf_size, cap: f.wbuf_cap }
+
 # Preserve earlier writes when a seek changes the next write's offset.
 # Rebuild the run on growth or a backward extension. Contiguous appends
 # within the current allocation need only copy the incoming bytes.
 fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
-    if f.wbuf_cap >= run.size and f.wbuf_pos == run.start and run.at <= f.wbuf_size
+    if write_buffer_of(f).holds(run)
         return Ok(())
     var cap: u64 = if f.wbuf_cap == 0 then WRITE_BUFFER_INITIAL else f.wbuf_cap
     if cap < run.size
@@ -1615,54 +1620,6 @@ pub fn sys_set_modified(path: StrView, when: SetModified) -> Result<(), Errno>
     r
 
 # ============================================================================
-# sys_statfs - The namespace's space
-# ============================================================================
-#
-# Linux's struct statfs, fifteen i64s (f_type through f_spare[4]), which
-# ritzlib.fs FsSpace reads. The counts are in f_frsize units.
-
-# statfs(2)'s record, as the kernel fills it: Linux's x86-64 layout.
-pub struct Statfs
-    fs_type: i64
-    block_size: i64
-    blocks: i64
-    free: i64
-    available: i64
-    files: i64
-    files_free: i64
-    fsid: i64
-    namelen: i64
-    fragment_size: i64
-    flags: i64
-    spare0: i64
-    spare1: i64
-    spare2: i64
-    spare3: i64
-
-# The space of the file system holding `path`: the record, or an Errno.
-pub fn sys_statfs(path: StrView) -> Result<Statfs, Errno>
-    if kfs_get() == 0 as *Namespace
-        return Err(Errno.Inval)
-    let space: KfsSpace = kfs_space(path)?
-    Ok(Statfs {
-        fs_type: space.fs_type,
-        block_size: space.block_size,
-        blocks: space.blocks,
-        free: space.free,
-        available: space.available,
-        files: space.files,
-        files_free: space.files_free,
-        fsid: 0,
-        namelen: 255,
-        fragment_size: space.fragment_size,
-        flags: 0,
-        spare0: 0,
-        spare1: 0,
-        spare2: 0,
-        spare3: 0
-    })
-
-# ============================================================================
 # fs_sync - Flush the persistent subtree to the storage device
 # ============================================================================
 #
@@ -1679,6 +1636,20 @@ pub fn fs_sync() -> i32
 # FDs 0, 1, 2 are stdin/stdout/stderr (serial), never filesystem fds.
 pub fn is_fs_fd(fd: i32) -> bool
     fs_file(fs_current_proc(), fd) != 0 as *FsFile
+
+# True when a write of `count` bytes to `fd` touches only this process's
+# FsFile: it is a file fd, and either it changes nothing (a rejected or
+# empty write) or the bytes fit the buffer the fd already has. A write
+# that must allocate, or that is not a file, stays on the BSP.
+pub fn fs_write_is_local(fd: i32, count: u64) -> bool
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile
+        return false
+    let flags: i32 = f.flags
+    if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
+        return true
+    let buf: WriteBuffer = write_buffer_of(f)
+    write_stays_in_buffer(f.size, @buf, f.position, count, (flags & O_APPEND) != 0)
 
 # ============================================================================
 # Pipe fds

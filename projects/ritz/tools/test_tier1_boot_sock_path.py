@@ -92,6 +92,8 @@ FAKE_QEMU = textwrap.dedent("""\
                 " SmpUser forwarded 100001, SmpUserLocal forwarded 0 of 200070\\n"
                 "[smp-user] cross-CPU wake OK: woken on cpu 3 by cpu 0, on cpu 0 by cpu 3\\n"
                 "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\\n"
+                "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 1\\n"
+                "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0\\n"
                 "[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us, 998 long; cpu 1 ticks 0\\n"
                 "[test] ping nodev ... ping: NetAttach: Errno.NoDev (no network service) (-19)\\nPASS (exit=19)\\n"
                 "[test] udp-send nodev ... udp-send: NetAttach: Errno.NoDev (no network service) (-19)\\nPASS (exit=19)\\n"

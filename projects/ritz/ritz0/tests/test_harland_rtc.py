@@ -177,7 +177,7 @@ def test_fadt_exposes_the_century_register():
 def test_clock_gettime_answers_realtime_from_the_rtc():
     time_rt = _code(TIME_RT)
     handler = _body(time_rt, "sys_clock_gettime_handler")
-    assert "CLOCK_REALTIME" in handler and "realtime_ns_now()" in handler, handler
+    assert "ClockId.Realtime" in handler and "realtime_ns_now()" in handler, handler
     assert "Errno.Inval" in handler, "an unset wall clock is still Errno.Inval"
     # the monotonic clocks are unchanged
     assert "clock_is_monotonic" in handler and "time_ns()" in handler, handler
