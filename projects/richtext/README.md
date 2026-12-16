@@ -119,8 +119,9 @@ line saying whether the file is saved.
 - **Styles.** Ctrl+B, Ctrl+I and Ctrl+U (and the B, I and U buttons)
   toggle the style over the word at the caret: the characters other than
   spaces on both sides of it. With spaces on both sides they do nothing.
-  A heading or list button turns the caret's block into that kind, or
-  back into a paragraph when it is that kind already.
+  A heading or list button, or Ctrl+1, Ctrl+2 or Ctrl+3 for a heading
+  level, turns the caret's block into that kind, or back into a paragraph
+  when it is that kind already.
 - **History and files.** Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves the
   document as Markdown; Escape closes. A file that does not load (unreadable,
   or not UTF-8) opens as an empty document and is never written.
@@ -132,8 +133,10 @@ line saying whether the file is saved.
 `tools/test_richtext_boot.sh` is its QEMU gate: prismd with
 `/test/richtext_boot` as its one client opens `test/fixtures/boot_note.md`,
 `tools/richtext_keys.py` types an edit over QMP (a word typed at the end of
-the paragraph, then bolded, then Ctrl+S and Escape), and the file saved
-must equal `test/fixtures/boot_note.expected.md`.
+the paragraph and bolded, a word made italic and one underlined, the next
+block made a level-2 heading with Ctrl+2, Enter after a bullet item and a
+second item typed, a bold on it undone with Ctrl+Z, then Ctrl+S and
+Escape), and the file saved must equal `test/fixtures/boot_note.expected.md`.
 `test_the_boot_gate_edit_saves_the_expected_markdown` makes the same edit
 on the host.
 
