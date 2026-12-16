@@ -144,6 +144,8 @@ expect g2_no_image   nonzero 'image file'       -- "$G2" check "$TMP/no-such.img
 # file to cat, exports as an empty Goliath 1 image, and imports that into
 # another new pool (which then checks clean).
 expect g2_ls_empty   0       '^$'               -- "$G2" ls "$TMP/pool.img"
+expect g2_damage_none 0      '^$'               -- "$G2" damage "$TMP/pool.img"
+expect g2_damage_args nonzero 'damage takes'    -- "$G2" damage
 expect g2_cat_none   nonzero 'no such file' -- "$G2" cat "$TMP/pool.img" /nothing
 expect g2_export_g1  0       'exported 0 files' -- "$G2" export-g1 "$TMP/pool.img" "$TMP/g1.img" --size 1M
 expect g2_new_pool   0       ''                 -- "$G2" format "$TMP/pool2.img" --size 20M

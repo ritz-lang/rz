@@ -1,0 +1,171 @@
+# Layout and validation tests for the damage record codec and its key
+# (docs/GOLIATH2_FORMAT.md 6, "Damage records").
+
+import ritzlib.cmp { Ordering }
+import ritzlib.result { Result }
+import goliath.format { FormatError }
+import goliath.ref { Laddr }
+import goliath.tree_body { key_order }
+import goliath.record { KIND_DAMAGE, KIND_ORPHAN, KIND_EXTENT, orphan_key, link_key }
+import goliath.damage {
+    Damage, DamageWhy, DAMAGE_OBJECT, DAMAGE_KEY_SIZE, DAMAGE_KEY_OBJECT_OFF, DAMAGE_KEY_KIND_OFF,
+    DAMAGE_KEY_INO_OFF, DAMAGE_KEY_INDEX_OFF, DAMAGE_VALUE_SIZE, DAMAGE_OFFSET_OFF, DAMAGE_AT_OFF,
+    DAMAGE_TXG_OFF, DAMAGE_WHY_OFF, damage_key, is_damage_key
+}
+
+fn a_damage() -> Damage
+    Damage {
+        ino: 0x0102030405060708,
+        index: 0x1112131415161718,
+        offset: 0x2122232425262728,
+        at: Laddr { block: 0x3132333435363738 },
+        txg: 0x4142434445464748,
+        why: DamageWhy.Mismatch,
+    }
+
+[[test_helper]]
+fn decoded(key: [u8], value: [u8]) -> Damage
+    match Damage.decode(key, value)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the record decodes"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_damage_layout_is_normative() -> i32
+    assert DAMAGE_KEY_SIZE == 25, "a damage key is 25 bytes"
+    assert DAMAGE_KEY_OBJECT_OFF == 0, "the dataset's object first"
+    assert DAMAGE_KEY_KIND_OFF == 8, "kind"
+    assert DAMAGE_KEY_INO_OFF == 9, "inode"
+    assert DAMAGE_KEY_INDEX_OFF == 17, "record index"
+    assert DAMAGE_OBJECT == 0, "object 0 is the dataset"
+    assert KIND_DAMAGE == 8, "the damage kind byte"
+    assert DAMAGE_VALUE_SIZE == 25, "a damage value is 25 bytes"
+    assert DAMAGE_OFFSET_OFF == 0, "offset"
+    assert DAMAGE_AT_OFF == 8, "address"
+    assert DAMAGE_TXG_OFF == 16, "group"
+    assert DAMAGE_WHY_OFF == 24, "reason"
+    assert DamageWhy.Unreadable as u8 == 1, "Unreadable"
+    assert DamageWhy.Mismatch as u8 == 2, "Mismatch"
+    assert DamageWhy.Gang as u8 == 3, "Gang"
+    0
+
+[[test]]
+fn test_damage_key_is_big_endian_and_value_little_endian() -> i32
+    let d: Damage = a_damage()
+    let key: [25]u8 = damage_key(d.ino, d.index)
+    for i in 0..8
+        assert key[i] == 0, "object 0"
+    assert key[8] == KIND_DAMAGE, "kind"
+    assert key[9] == 0x01, "inode high byte first"
+    assert key[16] == 0x08, "inode low byte last"
+    assert key[17] == 0x11, "index high byte first"
+    assert key[24] == 0x18, "index low byte last"
+    var value: [25]u8 = [0; 25]
+    match d.encode(@value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    assert value[0] == 0x28, "offset low byte first"
+    assert value[7] == 0x21, "offset high byte last"
+    assert value[8] == 0x38, "address low byte first"
+    assert value[16] == 0x48, "group low byte first"
+    assert value[24] == 2, "Mismatch"
+    0
+
+[[test]]
+fn test_damage_record_roundtrips() -> i32
+    let d: Damage = a_damage()
+    let key: [25]u8 = damage_key(d.ino, d.index)
+    var value: [25]u8 = [0; 25]
+    match d.encode(@value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    let back: Damage = decoded(@key, @value)
+    assert back.ino == d.ino, "inode"
+    assert back.index == d.index, "index"
+    assert back.offset == d.offset, "offset"
+    assert back.at.block == d.at.block, "address"
+    assert back.txg == d.txg, "group"
+    assert back.why == DamageWhy.Mismatch, "reason"
+    0
+
+[[test]]
+fn test_damage_keys_sort_after_orphans_and_before_inode_one() -> i32
+    let first: [25]u8 = damage_key(0, 0)
+    let orphan: [17]u8 = orphan_key(0xFFFFFFFFFFFFFFFF)
+    let inode_one: [17]u8 = link_key(1, 0, 0)
+    assert key_order(@orphan, @first) == Ordering.Less, "the last orphan sorts first"
+    assert key_order(@first, @inode_one) == Ordering.Less, "inode 1's first item sorts after"
+    0
+
+[[test]]
+fn test_damage_decode_refuses_other_keys_and_bad_values() -> i32
+    let d: Damage = a_damage()
+    var value: [25]u8 = [0; 25]
+    match d.encode(@value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    let key: [25]u8 = damage_key(d.ino, d.index)
+    let orphan: [17]u8 = orphan_key(5)
+    match Damage.decode(@orphan, @value)
+        Ok(_) =>
+            assert false, "an Orphan key is no damage key"
+        Err(why) =>
+            match why
+                FormatError.BadLength(n) =>
+                    assert n == 17, "the key's length"
+                _ =>
+                    assert false, "BadLength"
+    var other: [25]u8 = key
+    other[DAMAGE_KEY_KIND_OFF] = KIND_EXTENT
+    assert not is_damage_key(@other), "another kind"
+    var object: [25]u8 = key
+    object[7] = 1
+    assert not is_damage_key(@object), "another object"
+    match Damage.decode(@object, @value)
+        Ok(_) =>
+            assert false, "another object is refused"
+        Err(why) =>
+            match why
+                FormatError.BadKind(_) => pass
+                _ =>
+                    assert false, "BadKind"
+    let whole: [u8] = @value
+    match Damage.decode(@key, whole[0..24])
+        Ok(_) =>
+            assert false, "a short value is refused"
+        Err(why) =>
+            match why
+                FormatError.BadLength(n) =>
+                    assert n == 24, "the value's length"
+                _ =>
+                    assert false, "BadLength"
+    var unknown: [25]u8 = value
+    unknown[DAMAGE_WHY_OFF] = 0
+    match Damage.decode(@key, @unknown)
+        Ok(_) =>
+            assert false, "reason 0 is refused"
+        Err(why) =>
+            match why
+                FormatError.BadKind(k) =>
+                    assert k == 0, "the reason byte"
+                _ =>
+                    assert false, "BadKind"
+    0
+
+[[test]]
+fn test_damage_encode_refuses_a_short_buffer() -> i32
+    let d: Damage = a_damage()
+    var small: [24]u8 = [0; 24]
+    match d.encode(@small)
+        Ok(_) =>
+            assert false, "24 bytes cannot hold a value"
+        Err(why) =>
+            match why
+                FormatError.Short => pass
+                _ =>
+                    assert false, "Short"
+    0

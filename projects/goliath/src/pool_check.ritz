@@ -27,6 +27,7 @@ import goliath.record {
     MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks, record_matches, orphan_key_decode
 }
 import goliath.inode { inode_key_decode, inode_decode }
+import goliath.damage { Damage, is_damage_key }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring { DeviceError, LabelDevice, RingError, label_byte, ring_import }
 import goliath.chunk { ChunkItem }
@@ -70,6 +71,8 @@ pub enum Finding
     Unreaped(i64, u64)          # an inode with no link and no Orphan item: nothing reaps it
     Orphan(i64, u64)            # an Orphan item that names no inode without links
     Gang(i64, Laddr, GangError) # the gang header there does not verify: its pieces are unknown
+    Damaged(Damage)             # a file range the pool records as lost (damage.ritz)
+    DamageRecord(i64, Laddr, FormatError)   # a damage record of the node there does not decode
 
 impl Finding
     # One line naming the fault and where it is.
@@ -123,6 +126,13 @@ impl Finding
             Finding.Gang(d, at, why) =>
                 let text: String = gang_error_text(why)
                 format_into(@&out, "device {d}: gang {at.base().block}: {text.as_view()}")
+            Finding.Damaged(lost) =>
+                let ino: u64 = lost.ino
+                let offset: u64 = lost.offset
+                let b: u64 = lost.at.block
+                format_into(@&out, "damage: inode {ino} offset {offset}: record {b} is lost")
+            Finding.DamageRecord(d, at, _) =>
+                format_into(@&out, "device {d}: node {at.block}: a damage record does not decode")
         out
 
 # The runs some states hold on one device, each once. A node already in
@@ -134,6 +144,7 @@ pub struct Held
     log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
     unlinked: Vec<u64>          # inodes with no link, in the nodes walked
     orphans: Vec<u64>           # objects the Orphan items walked name
+    damaged: Vec<Damage>        # the damage records walked
 
 impl Held
     pub fn new() -> Held
@@ -143,6 +154,7 @@ impl Held
             log_runs: vec_new<BlockRun>(),
             unlinked: vec_new<u64>(),
             orphans: vec_new<u64>(),
+            damaged: vec_new<Damage>(),
         }
 
     # True when a run starting at `block` is in the set.
@@ -248,14 +260,29 @@ pub fn pool_check<D: LabelDevice + NodeStore>(devs: [D]) -> Result<Vec<Finding>,
     if uber.bootstrap_count == 0
         findings.push(Finding.NoTable)
     let states: Vec<Uberblock> = held_states<D>(devs, @uber)
+    var damaged: Vec<Damage> = vec_new<Damage>()
     for d in 0..devs.len
         var held: Held = Held.new()
         for s in 0..states.len()
             state_runs<D>(devs, d, @states[s], @&findings, @&held)
             if s == 0
                 check_orphans(d, @held, @&findings)
+                damage_union(@&damaged, @held.damaged)
         check_space<D>(@&devs[d], d, @uber, @label, @&held, @&findings)
+    for i in 0..damaged.len()
+        findings.push(Finding.Damaged(damaged[i]))
     Ok(findings)
+
+# Add to `all` each record of `found` it lacks: every device of a mirror
+# holds the same records, and each is one finding.
+fn damage_union(all: @&Vec<Damage>, found: @Vec<Damage>)
+    for i in 0..found.len()
+        var known: bool = false
+        for j in 0..all.len()
+            if all[j].ino == found[i].ino and all[j].index == found[i].index
+                known = true
+        if not known
+            all.push(found[i])
 
 # `newest` and the states before it whose blocks its space map holds,
 # newest first: as many of the HELD_STATES groups up to `newest` as the
@@ -361,6 +388,7 @@ pub fn state_runs<D: LabelDevice + NodeStore>(
                     for i in 0..items.len()
                         leaf_record<D>(dev, d, at, @items[i], findings, held)
                         leaf_orphan(@items[i], held)
+                        leaf_damage(d, at, @items[i], findings, held)
                         match leaf_log_head(d, at, @items[i], findings)
                             Some(found) => head = Some(found)
                             None => pass
@@ -410,6 +438,14 @@ fn leaf_orphan(item: @LeafEntry, held: @&Held)
             if node.links == 0
                 held.unlinked.push(ino)
         Err(_) => pass
+
+# Note the damage record a leaf item holds, when it is one.
+fn leaf_damage(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>, held: @&Held)
+    if not is_damage_key(item.key)
+        return
+    match Damage.decode(item.key, item.value)
+        Ok(lost) => held.damaged.push(lost)
+        Err(why) => findings.push(Finding.DamageRecord(d, node, why))
 
 # An inode with no link is reached only through its Orphan item, and an
 # Orphan item names an object whose inode is still there and unlinked.

@@ -16,6 +16,8 @@
 # and each later group only after the GroupClosed of the one before it, then
 # commit so the head moves past what was replayed. Replay starts from the
 # exact state the records were made on, so records need not be idempotent.
+# An operation that needs a file record no copy holds changes nothing; the
+# record's range is recorded Damaged (damage.ritz) and replay carries on.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
@@ -374,7 +376,8 @@ pub fn log_commit<D: NodeStore + RootSink + RecordStore, A: Space>(
 # replay it: the operations its chain holds past the mounted state, each
 # whole batch in order, then a commit that moves the head past them. A
 # record that does not decode or an operation replay refuses ends it with
-# that error, the state left as the mount found it on the device.
+# that error, the state left as the mount found it on the device; an
+# operation that meets a damaged file record is passed over, not counted.
 pub fn log_replay<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
     h: @H,
@@ -430,6 +433,25 @@ fn fresh_log<D: NodeStore + RootSink + RecordStore, A: Space>(
     }
     Ok(LogReplay { log: log, applied: 0 })
 
+# Apply one replayed operation; false when it met a record no copy holds.
+# That record's range is already recorded Damaged and the operation changed
+# nothing, so replay carries on: the operations after it were acknowledged
+# too.
+fn replay_op<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
+    g: @&Groups<D, A>,
+    h: @H,
+    op: @LogOp,
+) -> Result<bool, LogError>
+    match log_apply(g, h, op)
+        Ok(_) => Ok(true)
+        Err(why) =>
+            match why
+                LogError.File(f) =>
+                    match f
+                        FileError.Damaged(_) => Ok(false)
+                        _ => Err(LogError.File(f))
+                _ => Err(why)
+
 # Apply the whole batches of `walk` past group `mounted`; the count applied.
 fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     g: @&Groups<D, A>,
@@ -462,7 +484,7 @@ fn replay_walk<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
                 match rec.entry
                     LogEntry.GroupClosed => applying = applying +% 1
                     LogEntry.Op(op) =>
-                        log_apply(g, h, @op)?
-                        applied += 1
+                        if replay_op(g, h, @op)?
+                            applied += 1
         first = i + 1
     Ok(applied)
