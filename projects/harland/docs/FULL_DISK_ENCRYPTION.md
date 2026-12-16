@@ -244,8 +244,13 @@ namespace, the initramfs loads into it, and no image is read. `kfs_mount` is
 phase 2: it attaches the block device (where the cipher wrapper plugs in),
 loads the persistent `/var` subtree, counts the boot and saves. An encrypted
 volume's mount refuses with `EPERM` until `BlockKeyInstall` has installed the
-key; the plain volume mounts at boot (`STORAGE_ENCRYPTED` in
-`kernel/src/fs/kfs.ritz` is off, which is the CI build).
+key; the plain volume mounts at boot. Which one the device holds is read
+from it at boot (`kernel/src/fs/storage_detect.ritz`): the header magic at
+the start of the primary or the backup header region makes the volume
+encrypted, even when the header behind it does not parse, so a damaged
+header reaches the unlock client's error and is never claimed as a foreign
+disk or formatted by `storage-format`. `/sys/storage/state` reads `locked`
+while the key is awaited and `mounted` once the pool is attached.
 
 The unlock prompt is a userspace program, not the compositor, for one
 reason: `prismd` will own the input device and route every keystroke to

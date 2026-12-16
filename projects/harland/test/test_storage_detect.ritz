@@ -1,0 +1,180 @@
+# Harland - which kind of volume the storage device holds, and the state
+# /sys/storage/state reports for it (docs/FULL_DISK_ENCRYPTION.md).
+#
+# A fake device of 512-byte sectors stands in for virtio-blk: each case
+# writes what a real disk would hold at the two header regions and checks
+# the mode the boot would pick.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.errno { Errno }
+import cryptosec.fde_header { HEADER_REGION_BYTES }
+import fs.storage_detect {
+    SectorRead, StorageMode, StorageState, DETECT_SECTOR_BYTES, detect_storage_mode, storage_state
+}
+
+const DISK_SECTORS: u64 = 1024
+const REGION_SECTORS: u64 = 128
+const FDE_MAGIC: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0x45, 0x30, 0x30, 0x31]
+# A Goliath 2 superblock's first bytes, as a plain disk holds them.
+const GOLIATH_START: [8]u8 = [0x47, 0x4F, 0x4C, 0x49, 0x41, 0x54, 0x48, 0x32]
+
+# A RAM disk whose `unreadable` sector, if any, fails to read.
+struct FakeDisk
+    data: Vec<u8>
+    sectors: u64
+    unreadable: Option<u64>
+
+fn is_unreadable(d: @FakeDisk, lba: u64) -> bool
+    match d.unreadable
+        Some(bad) => bad == lba
+        None => false
+
+impl SectorRead for FakeDisk
+    fn sectors(self: @FakeDisk) -> u64
+        self.sectors
+
+    fn read_sector(self: @&FakeDisk, lba: u64, out: [u8]) -> Result<(), Errno>
+        if is_unreadable(self, lba) or lba >= self.sectors or out.len < DETECT_SECTOR_BYTES
+            return Err(Errno.Io)
+        let at: i64 = lba as i64 * DETECT_SECTOR_BYTES
+        for i in 0..DETECT_SECTOR_BYTES
+            out[i] = self.data[at + i]
+        Ok(())
+
+fn disk(sectors: u64) -> FakeDisk
+    let data: Vec<u8> = vec_zeroed<u8>(sectors as i64 * DETECT_SECTOR_BYTES)
+    FakeDisk { data: data, sectors: sectors, unreadable: None }
+
+# Write `bytes` at the start of sector `lba`.
+fn put(d: @&FakeDisk, lba: u64, bytes: [u8])
+    let at: i64 = lba as i64 * DETECT_SECTOR_BYTES
+    for i in 0..bytes.len
+        d.data[at + i] = bytes[i]
+
+fn backup_lba(d: @FakeDisk) -> u64
+    d.sectors - REGION_SECTORS
+
+[[test]]
+fn test_storage_detect_region_is_the_fde_header_region() -> i32
+    assert REGION_SECTORS as i64 * DETECT_SECTOR_BYTES == HEADER_REGION_BYTES
+    0
+
+[[test]]
+fn test_storage_detect_plain_goliath_disk_is_plain() -> i32
+    var d = disk(DISK_SECTORS)
+    put(@&d, 0, @GOLIATH_START)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+[[test]]
+fn test_storage_detect_blank_disk_is_plain() -> i32
+    var d = disk(DISK_SECTORS)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+[[test]]
+fn test_storage_detect_empty_device_is_plain() -> i32
+    var d = disk(0)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+[[test]]
+fn test_storage_detect_primary_magic_is_encrypted() -> i32
+    var d = disk(DISK_SECTORS)
+    put(@&d, 0, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted
+    0
+
+# A lost primary region (zeroed, or overwritten by something else) still
+# leaves the volume encrypted when its backup survives.
+[[test]]
+fn test_storage_detect_backup_magic_alone_is_encrypted() -> i32
+    var d = disk(DISK_SECTORS)
+    put(@&d, 0, @GOLIATH_START)
+    let backup: u64 = backup_lba(@d)
+    put(@&d, backup, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted
+    0
+
+# The magic followed by a header that does not parse is still an encrypted
+# volume: the unlock client names the error; storage-format never sees it.
+[[test]]
+fn test_storage_detect_magic_with_a_damaged_header_is_encrypted() -> i32
+    var d = disk(DISK_SECTORS)
+    var sector: [12]u8 = [0xFF; 12]
+    for i in 0..8
+        sector[i] = FDE_MAGIC[i]
+    put(@&d, 0, @sector)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted
+    0
+
+# Half a magic is not an FDE header: the disk is plain, and the storage
+# claim then judges it (foreign, so left alone).
+[[test]]
+fn test_storage_detect_torn_magic_is_plain() -> i32
+    var d = disk(DISK_SECTORS)
+    let torn: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0, 0, 0, 0]
+    put(@&d, 0, @torn)
+    let backup: u64 = backup_lba(@d)
+    put(@&d, backup, @torn)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+# The magic one sector into the region is not at the region's start.
+[[test]]
+fn test_storage_detect_magic_off_the_region_start_is_plain() -> i32
+    var d = disk(DISK_SECTORS)
+    put(@&d, 1, @FDE_MAGIC)
+    let backup: u64 = backup_lba(@d)
+    put(@&d, backup - 1, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    0
+
+# An unreadable region is not a header, and does not hide the other one.
+[[test]]
+fn test_storage_detect_unreadable_region_reads_the_other() -> i32
+    var d = disk(DISK_SECTORS)
+    let backup: u64 = backup_lba(@d)
+    put(@&d, backup, @FDE_MAGIC)
+    d.unreadable = Some(0)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted, "backup behind an unreadable primary"
+    d.unreadable = Some(backup)
+    assert detect_storage_mode(@&d) == StorageMode.Plain, "the only header unreadable"
+    put(@&d, 0, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted, "primary beside an unreadable backup"
+    0
+
+# A device smaller than one header region has no backup to read.
+[[test]]
+fn test_storage_detect_tiny_device_reads_only_the_primary() -> i32
+    var d = disk(4)
+    assert detect_storage_mode(@&d) == StorageMode.Plain
+    put(@&d, 0, @FDE_MAGIC)
+    assert detect_storage_mode(@&d) == StorageMode.Encrypted
+    0
+
+[[test]]
+fn test_storage_state_names() -> i32
+    assert StorageState.NoDevice.name().eq("none")
+    assert StorageState.Plain.name().eq("plain")
+    assert StorageState.Locked.name().eq("locked")
+    assert StorageState.Mounted.name().eq("mounted")
+    assert StorageState.Unusable.name().eq("unusable")
+    0
+
+# The state follows the boot: no device; a plain volume before its mount;
+# an encrypted one before its key; then mounted, or unusable when the mount
+# did not claim the device.
+[[test]]
+fn test_storage_state_follows_the_mount() -> i32
+    assert storage_state(false, StorageMode.Plain, false, false) == StorageState.NoDevice
+    assert storage_state(false, StorageMode.Plain, true, false) == StorageState.NoDevice
+    assert storage_state(true, StorageMode.Plain, false, false) == StorageState.Plain
+    assert storage_state(true, StorageMode.Encrypted, false, false) == StorageState.Locked
+    assert storage_state(true, StorageMode.Plain, true, true) == StorageState.Mounted
+    assert storage_state(true, StorageMode.Encrypted, true, true) == StorageState.Mounted
+    assert storage_state(true, StorageMode.Plain, true, false) == StorageState.Unusable
+    assert storage_state(true, StorageMode.Encrypted, true, false) == StorageState.Unusable
+    0
