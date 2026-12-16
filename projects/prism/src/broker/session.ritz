@@ -19,6 +19,11 @@
 # the exit status. A child that already died is still reaped: `terminate`
 # treats Err(Srch) from kill and Err(Child) from reap as the postcondition.
 #
+# A `run` request starts the registry's terminal app as `prismterm -e
+# LINE`, and prismterm runs `rzsh -c LINE`: the argv a desktop pane runs a
+# launcher line with (session/launches.ritz), so a pipe or a quote means the
+# same in both sessions.
+#
 # A child asks for the GPU with a `gpu` request. The session holds the
 # login's GPU and passes it to no child at spawn; it grants the asking
 # child a copy that can submit and nothing more, when the registry entry
@@ -95,6 +100,7 @@ pub enum LaunchError
     BadRequest(RequestError)
     UnknownApp(String)           # the id is not in the registry
     NoHandler(String)            # no registered app accepts the path
+    NoTerminal                   # `run`, and no registered app is the terminal
     Spawn(Errno)
     Connect(Errno)               # prismd refused or could not grant
     NotALaunch                   # the request starts nothing: the session answers it
@@ -112,6 +118,8 @@ impl LaunchError
                 format_into(@&out, "no app `{id.as_view()}` in the registry")
             NoHandler(path) =>
                 format_into(@&out, "no app accepts `{path.as_view()}`")
+            NoTerminal =>
+                out.push_str("no terminal app in the registry to run it in")
             Spawn(e) =>
                 format_into(@&out, "cannot start it: {e.name()}")
             Connect(e) =>
@@ -167,6 +175,12 @@ struct Plan
     exec: String
     bundle: Bundle
     keeps_login: bool      # a user's app, not one of the session's own
+
+# What a plan's program is given after the words its registry entry implies.
+enum Extra
+    Nothing
+    File(StrView)          # the file it opens, last
+    Line(StrView)          # the terminal's command line: `-e LINE`
 
 # The supervisor: the runtime it spawns with, the registry it launches from,
 # and the children it has not torn down.
@@ -292,7 +306,7 @@ impl<I: BrokerIo> Session<I>
         let entry: @AppEntry = match self.registry.find(id)
             Some(e) => e
             None => return Err(LaunchError.UnknownApp(String.from(id)))
-        self.launch_plan(plan_for(entry), None)
+        self.launch_plan(plan_for(entry), Extra.Nothing)
 
     # A child exited on its own: revoke what it held, reap it and forget it.
     pub fn child_exited(self: @&Session<I>, pid: i32) -> Result<(), SessionError>
@@ -398,12 +412,15 @@ impl<I: BrokerIo> Session<I>
         match request
             ControlRequest.Launch { app } =>
                 let plan: Plan = self.plan_for_id(app)?
-                self.launch_plan(plan, None)
+                self.launch_plan(plan, Extra.Nothing)
             ControlRequest.Open { path, app } =>
                 let plan: Plan = match app
                     Some(id) => self.plan_for_id(id)?
                     None => self.plan_for_path(path.as_view())?
-                self.launch_plan(plan, Some(path.as_view()))
+                self.launch_plan(plan, Extra.File(path.as_view()))
+            ControlRequest.Run { line } =>
+                let plan: Plan = self.plan_for_terminal()?
+                self.launch_plan(plan, Extra.Line(line.as_view()))
             ControlRequest.Lock | ControlRequest.Gpu => Err(LaunchError.NotALaunch)
 
     # The plan for the registered app `id`.
@@ -418,26 +435,37 @@ impl<I: BrokerIo> Session<I>
             Some(entry) => Ok(plan_for(entry))
             None => Err(LaunchError.NoHandler(String.from(path)))
 
+    # The plan for the first registered app that is the terminal itself.
+    fn plan_for_terminal(self: @&Session<I>) -> Result<Plan, LaunchError>
+        for i in 0..self.registry.len()
+            match self.registry.entry(i)
+                Some(entry) =>
+                    if entry.exec.eq(TERMINAL_PROGRAM)
+                        return Ok(plan_for(entry))
+                None => pass
+        Err(LaunchError.NoTerminal)
+
     fn launch_plan(
         self: @&Session<I>,
         plan: Plan,
-        file: Option<StrView>
+        extra: Extra
     ) -> Result<i32, LaunchError>
         let terminal: bool = plan.bundle.is_terminal()
         let access: DisplayAccess = plan.bundle.access()
         # A terminal app runs as `prismterm -e EXEC [FILE]`, anything else
-        # as `EXEC [FILE]`. The terminal itself is the one terminal app that
-        # runs bare: its shell is the program.
+        # as `EXEC [FILE]`. The terminal itself runs bare, its shell the
+        # program, or as `prismterm -e LINE` for a command line.
         var args: Vec<StrView> = vec_new<StrView>()
         let program: StrView = if terminal then TERMINAL_PROGRAM else plan.exec.as_view()
         if terminal and not plan.exec.as_view().eq(TERMINAL_PROGRAM)
             if not (args.push("-e") and args.push(plan.exec.as_view()))
                 return Err(LaunchError.Spawn(Errno.NoMem))
-        match file
-            Some(f) =>
-                if not args.push(f)
-                    return Err(LaunchError.Spawn(Errno.NoMem))
-            None => pass
+        let pushed: bool = match extra
+            Extra.Nothing => true
+            Extra.File(f) => args.push(f)
+            Extra.Line(line) => args.push("-e") and args.push(line)
+        if not pushed
+            return Err(LaunchError.Spawn(Errno.NoMem))
         let pid: i32 = match self.io.spawn(program, span_from_vec(@args))
             Ok(p) => p
             Err(e) => return Err(LaunchError.Spawn(e))

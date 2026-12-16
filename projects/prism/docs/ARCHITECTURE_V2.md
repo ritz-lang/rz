@@ -351,8 +351,8 @@ window (`wmd/placer.ritz`, the layout tree's `floating_rect`) and the WM
 sends `Place`, which prismd applies by moving the surface and configuring
 it to the rect, within the buffers it granted. `` Alt+` `` shows the
 launcher (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen
-there goes to the session as `launch <id>` or `open <path>` on the WM's
-session-control line. The other chords reach it and do nothing yet.
+there goes to the session as `launch <id>`, `open <path>` or `run <line>`
+on the WM's session-control line (`wmd/launch.ritz`). The other chords reach it and do nothing yet.
 
 ### Layout tree
 
@@ -478,7 +478,7 @@ its apps and `PATH`, and its files join the rows when the answer comes.
 | Executable | spawn in a new terminal pane |
 | Directory | not listed |
 | File | the session-control request `open PATH`: `prism-session` spawns the app registered for it. The single-process desktop, with no `prism-session`, runs that app on the file in a new pane |
-| Command line with arguments or no match | new terminal pane running the line |
+| Command line with arguments or no match | the session-control request `run LINE`: `prism-session` starts the registry's terminal as `prismterm -e LINE`, which runs `rzsh -c LINE`. The single-process desktop runs the same `rzsh -c LINE` in a new pane |
 
 `Ctrl+Enter` on a file opens the **"Open with"** chooser instead of the
 default handler. The chooser lists handlers registered for the file's

@@ -5,13 +5,16 @@
 #     launch <id>
 #     open <path>
 #     open --with <id> <path>
+#     run <line>
 #     lock
 #     gpu
 #
 # The broker answers `launch` by starting the registered app, and `open` by
 # starting the app registered for the path's extension (or the named app,
-# for `--with`) on the path. `lock` locks the session: the session asks the
-# seat, which holds the display. `gpu` asks for the GPU for the sender
+# for `--with`) on the path. `run` hands the rest of the line, its ends
+# trimmed, to the registry's terminal app, which runs it as a shell command
+# line. `lock` locks the session: the session asks the seat, which holds the
+# display. `gpu` asks for the GPU for the sender
 # itself: the session grants it a copy that can submit, when the registry
 # lets the sender's app have one, and answers on the same line
 # (`protocol.control`). Parsing is structural only: the registry and
@@ -32,6 +35,9 @@ pub const MAX_REQUEST: i64 = 4096
 pub const MAX_PATH: i64 = 1024
 # The longest app id, which the registry's `id` field shares.
 pub const MAX_APP_ID: i64 = 64
+# The longest command line a `run` may carry: a line typed into the
+# launcher, not a script.
+pub const MAX_LINE: i64 = 1024
 # The request for the GPU, which takes no arguments.
 pub const GPU_COMMAND: StrView = "gpu"
 
@@ -44,6 +50,9 @@ pub enum ControlRequest
     Open
         path: String
         app: Option<String>
+
+    Run
+        line: String             # trimmed, never empty
 
     Lock
     Gpu
@@ -62,6 +71,9 @@ pub enum RequestError
     PathTooLong(String)
     RelativePath(String)         # `open` needs an absolute path
     BlankInPath(String)          # a space or tab would split the path
+    MissingCommand               # `run` with nothing to run
+    ControlInLine                # a control byte other than a tab in a `run` line
+    LineTooLong                  # a `run` line over MAX_LINE
 
 impl RequestError
     # One line for the console.
@@ -90,6 +102,12 @@ impl RequestError
                 format_into(@&out, "`{path.as_view()}` is not an absolute path")
             BlankInPath(path) =>
                 format_into(@&out, "`{path.as_view()}` has a space or tab in it")
+            MissingCommand =>
+                out.push_str("run needs a command line")
+            ControlInLine =>
+                out.push_str("the command line has a control byte in it")
+            LineTooLong =>
+                out.push_str("the command line is too long")
         out
 
 impl ControlRequest
@@ -99,6 +117,7 @@ impl ControlRequest
             Lock => true
             Launch { app } => false
             Open { path, app } => false
+            Run { line } => false
             Gpu => false
 
     # A request to open `path` in `app`, or in its default handler when
@@ -117,12 +136,23 @@ impl ControlRequest
             None =>
                 Ok(ControlRequest.Open { path: String.from(path), app: None })
 
+    # A request to run `line` in a terminal, its ends trimmed, checked as the
+    # session will check it.
+    pub fn run(line: StrView) -> Result<ControlRequest, RequestError>
+        for b in line
+            if b == 0 or b == '\n' or b == '\r'
+                return Err(RequestError.EmbeddedControl)
+        let trimmed: StrView = line.trim()
+        validate_line(trimmed)?
+        Ok(ControlRequest.Run { line: String.from(trimmed) })
+
     # True for a `gpu` request, which starts nothing.
     pub fn is_gpu(self: @ControlRequest) -> bool
         match *self
             Gpu => true
             Launch { app } => false
             Open { path, app } => false
+            Run { line } => false
             Lock => false
 
     # The message for the session-control endpoint: the line
@@ -138,6 +168,8 @@ impl ControlRequest
                         format_into(@&out, "open --with {id.as_view()} {path.as_view()}")
                     None =>
                         format_into(@&out, "open {path.as_view()}")
+            Run { line } =>
+                format_into(@&out, "run {line.as_view()}")
             Lock => out.push_str("lock")
             Gpu => out.push_str(GPU_COMMAND)
         out
@@ -157,6 +189,7 @@ pub fn parse_control_request(text: StrView) -> Result<ControlRequest, RequestErr
     match head.word
         "launch" => parse_launch(head.rest)
         "open" => parse_open(head.rest)
+        "run" => parse_run(head.rest)
         "lock" => no_arguments(head.rest, ControlRequest.Lock)
         "gpu" => no_arguments(head.rest, ControlRequest.Gpu)
         _ => Err(RequestError.UnknownCommand(String.from(head.word)))
@@ -170,6 +203,12 @@ fn parse_launch(rest: StrView) -> Result<ControlRequest, RequestError>
         None => pass
     validate_app_id(app.word)?
     Ok(ControlRequest.Launch { app: String.from(app.word) })
+
+# The rest of the request is the line, blanks inside it and all.
+fn parse_run(rest: StrView) -> Result<ControlRequest, RequestError>
+    let line: StrView = rest.trim_end()
+    validate_line(line)?
+    Ok(ControlRequest.Run { line: String.from(line) })
 
 # `request`, a command that takes no arguments, when nothing follows it.
 fn no_arguments(rest: StrView, request: ControlRequest) -> Result<ControlRequest, RequestError>
@@ -215,6 +254,18 @@ fn validate_app_id(id: StrView) -> Result<(), RequestError>
 fn is_id_byte(b: u8) -> bool
     (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or
     (b >= '0' and b <= '9') or b == '.' or b == '_' or b == '-'
+
+# A command line is text a shell reads: a tab may separate words, but any
+# other control byte would reach the terminal as a keystroke or escape.
+fn validate_line(line: StrView) -> Result<(), RequestError>
+    if line.len == 0
+        return Err(RequestError.MissingCommand)
+    if line.len > MAX_LINE
+        return Err(RequestError.LineTooLong)
+    for b in line
+        if (b < 0x20 and b != '\t') or b == 0x7f
+            return Err(RequestError.ControlInLine)
+    Ok(())
 
 # A path must be absolute: the session's working directory is not the
 # caller's, so a relative path would name the wrong file.
