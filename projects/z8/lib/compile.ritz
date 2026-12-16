@@ -176,11 +176,14 @@ enum ControlKind
     Finally(NodeId)             # a `try` with this finally block: leaving pops
                                 # its handler and runs the block
 
-# Where the function declarations of a run of statements bind: in the
-# block's own scope, or (a function's or script's body) in its `var` names.
+# Where the declarations of a run of statements bind: a block's in its own
+# scope; a function's functions in its `var` names; a script's functions as
+# global `var`s and its `let`, `const` and `class` in the global declarative
+# record.
 enum FunctionPlacement
     Block
     Function
+    Script
 
 # How a function body binds `this` and what a call of it starts.
 enum BodyKind
@@ -246,7 +249,7 @@ struct Compiler
     chain_exits: Vec<i64>       # jumps out of the optional chains being compiled
     withs: Vec<WithFrame>
     eval_caller: Option<EvalCaller>     # the call site, when compiling a direct eval's source
-    eval_globals: Vec<GlobalDeclaration>
+    globals: Vec<GlobalDeclaration>     # what the script, or eval code in global code, declares
 
 # A `with` statement being compiled: the register holding its object, the
 # function it is in and how many scopes were open when it began, so a name
@@ -304,17 +307,34 @@ const NEW_TARGET_BINDING: StrView = "%newtarget"
 pub struct CompiledProgram
     functions: Vec<Function>
     entry: i64
-    globals: Vec<GlobalDeclaration>     # what direct eval code in global code declares
+    globals: Vec<GlobalDeclaration>     # what a script or eval code in global code declares
 
-# A binding a sloppy direct eval in global code creates on the global
-# object: the VM checks that each can be made before any is.
+# How a global name is declared.
+pub enum GlobalKind
+    Var
+    Function
+    Let                         # `let` or `class`
+    Const
+
+# A global binding a script, or sloppy direct eval code in global code,
+# creates: the VM checks that each can be made before any is.
 pub struct GlobalDeclaration
     name: String
-    function: bool              # a function declaration, not a `var`
+    kind: GlobalKind
+
+impl GlobalDeclaration
+    # True for a function declaration, which replaces a global property a
+    # `var` would keep.
+    pub fn is_function(self: @GlobalDeclaration) -> bool
+        self.kind == GlobalKind.Function
+
+    # True for a `let`, `const` or `class` name.
+    pub fn is_lexical(self: @GlobalDeclaration) -> bool
+        self.kind == GlobalKind.Let or self.kind == GlobalKind.Const
 
 impl CompiledProgram
-    # The global object bindings the program creates when it runs, for a
-    # direct eval in global code; empty for any other program.
+    # The global bindings the program creates when it runs: a script's, or
+    # those of direct eval code in global code; empty for any other program.
     pub fn global_declarations(self: @CompiledProgram) -> [GlobalDeclaration]
         self.globals[0..self.globals.len]
 
@@ -344,7 +364,7 @@ pub fn compile_program(ast: @Ast, program: NodeId) -> Result<CompiledProgram, Co
             let no_params: Params = params_none()
             compiler.compile_function_body(0, @no_params, program, BodyKind.Ordinary, None, 0)?
             let compiled: Vec<Function> = compiler.functions
-            let globals: Vec<GlobalDeclaration> = vec_new<GlobalDeclaration>()
+            let globals: Vec<GlobalDeclaration> = compiler.globals
             Ok(CompiledProgram { functions: compiled, entry: 0, globals: globals })
         _ =>
             Err(CompileError.UnsupportedNode("compile_program needs a Program"))
@@ -383,7 +403,7 @@ pub fn compile_eval(ast: @Ast, program: NodeId, site: @EvalSite,
     let no_params: Params = params_none()
     compiler.compile_function_body(0, @no_params, program, BodyKind.Arrow, None, 0)?
     let compiled: Vec<Function> = compiler.functions
-    let globals: Vec<GlobalDeclaration> = compiler.eval_globals
+    let globals: Vec<GlobalDeclaration> = compiler.globals
     Ok(CompiledProgram { functions: compiled, entry: 0, globals: globals })
 
 # Compile a Function node as the entry function, for a host that already has
@@ -428,7 +448,7 @@ fn compiler_new(ast: @Ast) -> Compiler
         chain_exits: vec_new<i64>(),
         withs: vec_new<WithFrame>(),
         eval_caller: None,
-        eval_globals: vec_new<GlobalDeclaration>()
+        globals: vec_new<GlobalDeclaration>()
     }
 
 fn placeholder_function(ast: @Ast) -> Function
@@ -441,6 +461,13 @@ fn u16_of(value: i64) -> Result<u16, CompileError>
     if value < 0 or value > MAX_OPERAND
         return Err(CompileError.TooManySlots)
     Ok(value as u16)
+
+# `name` as a global `var`, or a function when `function_names` holds it.
+fn global_declaration(name: StrView, function_names: [StrView]) -> GlobalDeclaration
+    var kind: GlobalKind = GlobalKind.Var
+    if contains_name(function_names, name)
+        kind = GlobalKind.Function
+    GlobalDeclaration { name: string_from(name), kind: kind }
 
 fn contains_name(names: [StrView], name: StrView) -> bool
     for candidate in names
@@ -830,9 +857,11 @@ impl Compiler
         self.collect_body_functions(body, params, @&var_names)
         let is_eval_entry: bool = self.states.len == 0 and self.eval_caller.is_some()
         let is_script: bool = self.is_program(body) and not is_eval_entry
-        var global_names: Vec<StrView> = vec_new<StrView>()
         if is_script
-            global_names = var_names
+            var function_names: Vec<StrView> = vec_new<StrView>()
+            self.collect_body_functions(body, params, @&function_names)
+            for name in var_names
+                self.globals.push(global_declaration(name, function_names[0..function_names.len]))
             var_names = vec_new<StrView>()
         let strict: bool = self.inherits_strict() or self.has_use_strict_body(body)
         let calls_eval: bool = self.contains_direct_eval(body)
@@ -960,9 +989,6 @@ impl Compiler
             self.emit3(Opcode.StoreBinding, i, 0, param_slot)?
         for i in 0..var_slots.len
             self.emit2(Opcode.DeclareBinding, var_slots[i], 0)?
-        for name in global_names
-            let text: i64 = self.intern_text(name)?
-            self.emit1(Opcode.DeclareGlobalVar, text)?
         if wants_arguments
             let mapped: bool = not strict and param_list.is_simple()
             let arguments_reg: i64 = self.alloc(1)?
@@ -1005,7 +1031,10 @@ impl Compiler
                         let completion_reg: i64 = self.alloc(1)?
                         self.emit1(Opcode.LoadUndefined, completion_reg)?
                         self.states[current].completion = Some(completion_reg)
-                        self.compile_block_run(body, FunctionPlacement.Function, depth + 1)?
+                        var placement: FunctionPlacement = FunctionPlacement.Function
+                        if is_script
+                            placement = FunctionPlacement.Script
+                        self.compile_block_run(body, placement, depth + 1)?
                         self.emit1(Opcode.Return, completion_reg)?
                     _ =>
                         let value_reg: i64 = self.compile_expression(body, depth + 1)?
@@ -1140,16 +1169,23 @@ impl Compiler
         })
         Ok(())
 
+    # True when the script being compiled declares `name` with `let`,
+    # `const` or `class` at its top level.
+    fn declares_global_lexical(self: @Compiler, name: StrView) -> bool
+        if self.eval_caller.is_some()
+            return false
+        for i in 0..self.globals.len
+            if self.globals[i].is_lexical() and self.globals[i].name.as_view().eq(name)
+                return true
+        false
+
     # Note that a sloppy direct eval in global code creates the global `name`,
     # a function when `function_names` has it.
     fn declare_global(self: @&Compiler, name: StrView, function_names: [StrView])
         match self.eval_caller
             Some(caller) =>
                 if caller.place == EvalPlace.Global
-                    self.eval_globals.push(GlobalDeclaration {
-                        name: string_from(name),
-                        function: contains_name(function_names, name)
-                    })
+                    self.globals.push(global_declaration(name, function_names))
             None => pass
 
     # Create each of `names`, a sloppy direct eval's new `var`s, where its
@@ -1266,8 +1302,14 @@ impl Compiler
         var var_functions: Vec<LexDecl> = vec_new<LexDecl>()
         for i in 0..found.len
             let is_function: bool = found[i].kind == BindingKind.Function
-            if is_function and placement == FunctionPlacement.Function
+            if is_function and placement != FunctionPlacement.Block
                 var_functions.push(found[i])
+            else if placement == FunctionPlacement.Script
+                var kind: GlobalKind = GlobalKind.Let
+                if found[i].kind == BindingKind.Const
+                    kind = GlobalKind.Const
+                let name: String = string_from(found[i].name)
+                self.globals.push(GlobalDeclaration { name: name, kind: kind })
             else
                 decls.push(found[i])
         let scope_base: i64 = self.scopes.len
@@ -1580,18 +1622,15 @@ impl Compiler
             match kind
                 VarKind.Var =>
                     self.store_var(name, value_reg)?
-                VarKind.Let =>
+                VarKind.Let | VarKind.Const =>
                     match self.resolve(name)
                         Some(found) =>
                             self.emit2(Opcode.InitBinding, found.slot, value_reg)?
                         None =>
-                            return Err(CompileError.MissingBinding(name))
-                VarKind.Const =>
-                    match self.resolve(name)
-                        Some(found) =>
-                            self.emit2(Opcode.InitBinding, found.slot, value_reg)?
-                        None =>
-                            return Err(CompileError.MissingBinding(name))
+                            if not self.declares_global_lexical(name)
+                                return Err(CompileError.MissingBinding(name))
+                            let text: i64 = self.intern_text(name)?
+                            self.emit2(Opcode.InitGlobalLexical, value_reg, text)?
             self.release(base)
         Ok(())
 

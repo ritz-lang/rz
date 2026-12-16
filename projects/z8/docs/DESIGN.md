@@ -424,7 +424,8 @@ As built, the realm's three stores (objects, strings, BigInts) each own a
 `lib/heap` table, and a handle is a (slot, generation) pair in one of them.
 Everything the realm holds once its intrinsics are installed is pinned:
 permanent, a root of every collection, and outside the script's heap cap.
-The machine adds the embedder's held values, every live frame (registers,
+The machine adds the embedder's held values, the global lexical record
+(a script's top-level `let`, `const` and `class`), every live frame (registers,
 arguments, callee, `this`, `new.target`, its scope and its handlers'
 scopes), and, through the objects it reaches, each closure's scope record,
 home object and captured `this` and each suspended generator's parked frame.
@@ -455,9 +456,10 @@ accessor in `lib/object.ritz`, and that accessor is the write barrier: an old
 object is added to the table's remembered set before the caller can store a
 young value in it. Strings and BigInts reference nothing and need no barrier.
 A minor collection marks young entries only, from the machine's roots, the
-remembered objects, every live scope record and every suspended generator's
-frame (records and frames are written in place, with no barrier of their own,
-so all of them are roots until a major collection frees them), then sweeps the
+remembered objects, every live scope record, the global lexical record and
+every suspended generator's frame (records and frames are written in place,
+with no barrier of their own, so all of them are roots until a major
+collection frees them), then sweeps the
 nursery and promotes every survivor; age one is the promotion age, so the
 remembered set is empty after every collection. A major collection is the
 mark-sweep of §5.2 and promotes what it keeps.
