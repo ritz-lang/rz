@@ -93,9 +93,10 @@
 # keyboard alone.
 #
 # Every boot's screendumps are the virtio-gpu's scanout: the kernel's
-# driver shows the frame the session paints with TRANSFER_TO_HOST_2D and
-# RESOURCE_FLUSH, and the serial boot proves the kernel brought the device
-# up at the GOP mode. A VGA boot repeats the session on the std VGA, the
+# driver shows each frame the session presents by flipping between two
+# resources over its frame (TRANSFER_TO_HOST_2D into the one off the
+# screen, SET_SCANOUT, RESOURCE_FLUSH), and the serial boot proves the
+# kernel brought the device up at the GOP mode with the flip. A VGA boot repeats the session on the std VGA, the
 # GOP-only fallback (`make prism GPU=vga`): no virtio-gpu, the frame the
 # firmware's GOP set up, which the loader makes the largest mode within
 # 1920x1080.
@@ -831,6 +832,12 @@ run_split_stage() {
         echo "FAIL: -- mode=prism-v2 fell back to the v1 session (AGAST #5652)" >&2
         m1_rc=1
     fi
+    # prismd presents each frame it composites; the kernel flips to it.
+    if grep -aqF "prismd: present failed" "$WORK/m1-serial.log" 2>/dev/null; then
+        echo "FAIL: the kernel refused prismd's present (AGAST #5591):" >&2
+        grep -aF "present failed" "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
+        m1_rc=1
+    fi
     if [ "$m1_rc" -ne 0 ] && [ -f "$WORK/m1-serial.log" ]; then
         echo "----- mode=prism-v2 serial log (tail) -----" >&2
         tail -40 "$WORK/m1-serial.log" | sed 's/^/  m1: /' >&2
@@ -884,6 +891,13 @@ vgpu_up() {
             || ! grep -aqE "Host-visible memory: 0x[0-9A-Fa-f]+, ${VGPU_HOSTMEM_MIB} MiB" "$1"; then
         echo "FAIL: the kernel did not bring the virtio-gpu up at ${GOP_WIDTH}x${GOP_HEIGHT} (AGAST #5821):" >&2
         grep -aE "VirtIO GPU|Scanout 0|Features:|Host-visible" "$1" | sed 's/^/  serial: /' >&2
+        return 1
+    fi
+    # Presents flip between two resources over the frame, so a screendump
+    # (the resource on the scanout) never holds a half-copied frame.
+    if ! grep -aqF "Page flip: resources 1 and 2" "$1"; then
+        echo "FAIL: the kernel's virtio-gpu does not flip pages (AGAST #5591):" >&2
+        grep -aE "Page flip" "$1" | sed 's/^/  serial: /' >&2
         return 1
     fi
 }

@@ -5,11 +5,11 @@
 # set up the control and cursor queues, and note the host-visible shared
 # memory region when the device has one (common.ritz records it; mapping it
 # waits for blob resources). Then bring up scanout 0 with the virtio_abi.gpu
-# 2D commands Prism's driver sends: GET_DISPLAY_INFO, one B8G8R8X8 resource
-# the size of its mode, a physically contiguous guest frame attached as its
-# backing, SET_SCANOUT. The frame becomes the display (drivers/display), so
-# the console draws on it and fb_map hands it to the session, which paints
-# it as it paints a GOP frame.
+# 2D commands Prism's driver sends: GET_DISPLAY_INFO, two B8G8R8X8
+# resources the size of its mode, one physically contiguous guest frame
+# attached as the backing of both, SET_SCANOUT of the first. The frame
+# becomes the display (drivers/display), so the console draws on it and
+# fb_map hands it to the session, which paints it as it paints a GOP frame.
 #
 # A virtio-gpu shows nothing until it is told what changed. The BSP tick
 # does that (virtio_gpu_tick): TRANSFER_TO_HOST_2D of the whole frame, then
@@ -21,18 +21,20 @@
 # The tick does not know when a frame is finished, so a pair it sends while
 # the session paints shows half a frame. A display owner that paints whole
 # frames presents them instead (virtio_gpu_present, the fb_present
-# syscall): the rect it painted is transferred and flushed, and the call
-# returns once the device has both, so its next paint lands after the copy.
-# The guest frame is the back buffer, the host resource the front. From the
-# first present the tick stands down until the display epoch changes
-# (gpu_frame.ritz Presenter).
+# syscall), and a present flips pages (virtio_abi.gpu_flip says how), so
+# the host never shows a half-copied frame. The call returns once the
+# device has answered every command, so the owner's next paint lands after
+# the copy. From the first present the
+# tick stands down until the display epoch changes (gpu_frame.ritz
+# Presenter).
 #
 # The device raises a display event when the host's window changes size.
 # The tick only notes it: following it allocates and maps a frame, which an
 # interrupt must not. The display owner's input read follows it
-# (virtio_gpu_follow): GET_DISPLAY_INFO, a resource of the new mode on the
-# same frame when its rows fit, or on a new one, SET_SCANOUT, the old
-# resource unreferenced, and the display told (display_change). A userspace
+# (virtio_gpu_follow): GET_DISPLAY_INFO, the resource off the screen
+# rebuilt at the new mode on the same frame when its rows fit, or on a new
+# one, SET_SCANOUT of it, the other rebuilt beside it, and the display told
+# (display_change). A userspace
 # submit uses the same control queue, in slot 3. The tick, the follow and
 # the submit hold the device under g_gpu_lock. The tick never waits, so a
 # lock it cannot take is a skipped tick.
@@ -83,13 +85,14 @@ import virtio_abi.gpu {
     GpuCommand, GpuFormat, GpuRect, GpuRequest, GpuResponse, MemEntries, MemEntry,
     GET_CAPSET_INFO_BYTES, read_display_mode, write_get_capset_info,
 }
+import virtio_abi.gpu_flip { FlipStep, PageFlip }
 import virtio_abi.gpu_user {
     GPU_HOST_CAP, GPU_KERNEL_RESOURCE, GPU_KERNEL_RESOURCE_NEXT, GpuReply, gpu_reply_read,
 }
 
-# The two resources the driver alternates between (0 is "no resource"):
-# a display change creates the next while the last is on the scanout. And
-# the scanout they are shown on.
+# The two resources over the frame (0 is "no resource"): presents flip
+# between them, and a display change rebuilds the one off the screen first.
+# And the scanout they are shown on.
 const FRAME_RESOURCE: u32 = GPU_KERNEL_RESOURCE
 const FRAME_RESOURCE_NEXT: u32 = GPU_KERNEL_RESOURCE_NEXT
 const FRAME_SCANOUT: u32 = 0
@@ -101,12 +104,14 @@ const FLUSH_TICKS: u32 = (SCHED_HZ / FLUSH_HZ) as u32
 # How long bring-up waits for the device to answer one command: 1 s.
 const COMMAND_TIMEOUT_US: u64 = 1000000
 
-# The DMA page the driver's commands and responses live in: four slots of
+# The DMA pages the driver's commands and responses live in: slots of
 # SLOT_BYTES, each a command and, from RESPONSE_AT, the response to it (a
 # display-info response, the largest 2D one, is 408 bytes). Slot 0 is
-# bring-up's; the tick's pair uses slots 1 and 2. Slot 3 is the one
-# userspace command in flight. A command longer than the command half
-# would overlap the response, so it is refused.
+# bring-up's. A batch (the tick's or a present's) sends its transfer from
+# slot 1, its flush from slot 2, its flip from slot 4, and from slot 5 the
+# SET_SCANOUT that shows the front again when which resource is shown is
+# unknown. Slot 3 is the one userspace command in flight. A command longer
+# than the command half would overlap the response, so it is refused.
 pub const GPU_CMD_BYTES: i64 = 512
 pub const GPU_RESP_BYTES: i64 = 512
 const SLOT_BYTES: i64 = 1024
@@ -115,6 +120,9 @@ const SLOT_BRINGUP: i64 = 0
 const SLOT_TRANSFER: i64 = 1
 const SLOT_FLUSH: i64 = 2
 const SLOT_USER: i64 = 3
+const SLOT_SCANOUT: i64 = 4
+const SLOT_SETTLE: i64 = 5
+const DMA_PAGES: u64 = 2
 
 # Why there is no virtio-gpu display.
 pub enum GpuInitError
@@ -131,6 +139,12 @@ pub enum GpuInitError
     FramesHeld              # a larger frame, while every old one is still held
 
 impl GpuInitError
+    # True when the device answered `command` with an error.
+    fn refused(self: GpuInitError, command: GpuCommand) -> bool
+        match self
+            Refused(c) => c as u32 == command as u32
+            _ => false
+
     # The reason, for the boot log.
     pub fn describe(self: GpuInitError) -> StrView
         match self
@@ -160,11 +174,12 @@ struct GpuState
     dma: Span<u8>           # the same page, through the physmap
     frame_phys: u64
     frame_pages: u64        # the run at frame_phys; a smaller mode keeps it
-    resource: u32           # the resource on the scanout
+    flip: PageFlip          # the resource on the scanout, the other, what each lacks
+    batch: Batch            # the commands of the batch in flight
     layout: FrameLayout
     pacer: FlushPacer
     presenter: Presenter    # whether the display owner presents its own frames
-    pair_heads: u32         # descriptor chains of the pair in flight not yet collected
+    pair_heads: u32         # descriptor chains of the batch in flight not yet collected
     refusals: u64           # tick pairs the device answered with an error
     user_owed: bool         # slot 3 is still in the device
     ready: bool
@@ -203,6 +218,7 @@ pub fn virtio_gpu_boot()
             klog(", ")
             klog_dec(g_gpu.layout.pitch as i64)
             klog(" bytes a row\n")
+            log_flip()
             log_features(g_gpu.offered, g_gpu.dev.features)
             log_shm()
         Err(e) =>
@@ -217,9 +233,9 @@ pub fn virtio_gpu_boot()
                 _ => pass
             klog(")\n")
 
-# The BSP tick's share: collect the pair in flight, or take the device's
-# events and send the next pair when the pacer says so. Never waits for
-# the device.
+# The BSP tick's share: collect the batch in flight, or take the device's
+# events and send the next when the pacer says so. Never waits for the
+# device.
 pub fn virtio_gpu_tick()
     if not g_gpu.ready or not lapic_is_bsp()
         return
@@ -228,7 +244,7 @@ pub fn virtio_gpu_tick()
         None => return
     # Slot 3 may still be in the device after a submit timed out. Reap it
     # once and leave: the tick must not wait, and it must not post a
-    # scanout pair onto a queue that still holds that command.
+    # batch onto a queue that still holds that command.
     if g_gpu.user_owed
         if reclaim_one()
             g_gpu.user_owed = false
@@ -250,16 +266,18 @@ pub fn virtio_gpu_change_waiting() -> bool
 
 # The display owner's input read: when the device raised a display change,
 # put a frame of scanout 0's new mode on it and tell the display. Runs in
-# the reading process. When the tick holds the device, the change waits
-# for the next read.
+# the reading process. When the tick holds the device, or a command is
+# still out with it, the change waits for the next read.
 pub fn virtio_gpu_follow()
     if not g_gpu.ready or not virtio_gpu_change_waiting()
         return
     let guard: SpinGuard = match spin_trylock(@g_gpu_lock)
         Some(g) => g
         None => return
+    if not finish_pair()
+        spin_unlock(@g_gpu_lock, guard)
+        return
     atomic_store(@g_change_waiting, 0)
-    finish_pair()
     match rescan()
         Ok(_) => pass
         Err(e) =>
@@ -272,9 +290,11 @@ pub fn virtio_gpu_follow()
             klog("\n")
     spin_unlock(@g_gpu_lock, guard)
 
-# Wait out a userspace command still in slot 3, then the tick's pair.
-# The control queue is the follow's for the rest of the read.
-fn finish_pair()
+# Wait out a userspace command still in slot 3, then the batch in flight,
+# and close it. True when the control queue is quiet: it is the follow's
+# for the rest of the read. False when the deadline passed first; what is
+# still out stays counted, for the tick or the next read to collect.
+fn finish_pair() -> bool
     let deadline: u64 = deadline_after_us(COMMAND_TIMEOUT_US)
     while g_gpu.user_owed and not deadline_passed(deadline)
         if reclaim_one()
@@ -284,12 +304,16 @@ fn finish_pair()
     while g_gpu.pair_heads > 0 and not deadline_passed(deadline)
         if reclaim_one()
             g_gpu.pair_heads -= 1
-    g_gpu.pacer.done()
+            if g_gpu.pair_heads == 0
+                close_batch()
+        else
+            cpu_pause()
+    not g_gpu.user_owed and g_gpu.pair_heads == 0
 
 # Scanout 0's mode now, and a frame for it on the scanout when it changed:
 # the same run of pages when its rows fit, else a new run, the old one
-# handed to the display to hold. The old resource is unreferenced once the
-# new one is shown.
+# handed to the display to hold. The resource off the screen is rebuilt at
+# the new mode and shown, then the old front is rebuilt beside it.
 fn rescan() -> Result<(), GpuInitError>
     let layout: FrameLayout = ask_layout()?
     if layout.width == g_gpu.layout.width and layout.height == g_gpu.layout.height
@@ -306,9 +330,11 @@ fn rescan() -> Result<(), GpuInitError>
             return Err(GpuInitError.NoMemory)
         frame = FrameRun { phys: phys, pages: layout.pages }
         retired = Some(old)
-    var resource: u32 = FRAME_RESOURCE
-    if g_gpu.resource == FRAME_RESOURCE
-        resource = FRAME_RESOURCE_NEXT
+    let shown: u32 = g_gpu.flip.front()
+    let resource: u32 = other_resource(shown)
+    match g_gpu.flip.back()
+        Some(back) => unref(back)
+        None => pass
     match show_frame(resource, frame.phys, layout)
         Ok(_) => pass
         Err(e) =>
@@ -316,14 +342,17 @@ fn rescan() -> Result<(), GpuInitError>
             unref(resource)
             if grows
                 free_run(frame)
+            # show_frame may have put `resource` on the scanout before the
+            # unref, and `shown` is no longer known to be there.
+            g_gpu.flip = PageFlip.single(shown, g_gpu.layout.width, g_gpu.layout.height)
+            g_gpu.flip.lost()
             return Err(e)
-    let shown: u32 = g_gpu.resource
-    g_gpu.resource = resource
     g_gpu.frame_phys = frame.phys
     g_gpu.frame_pages = frame.pages
     g_gpu.layout = layout
     let mapped: bool = display_change(frame, layout.width, layout.height, layout.pitch, retired)
     unref(shown)
+    g_gpu.flip = pair_with(resource, shown, frame.phys, layout)
     if not mapped
         return Err(GpuInitError.DisplayRefused)
     klog("[virtio-gpu] scanout 0: ")
@@ -339,6 +368,22 @@ fn unref(resource: u32)
     match call(GpuRequest.ResourceUnref(resource), GpuResponse.OkNodata)
         Ok(_) => pass
         Err(_) => klog("[virtio-gpu] the device kept a resource it was told to drop\n")
+
+# The frame resource that is not `resource`.
+fn other_resource(resource: u32) -> u32
+    if resource == FRAME_RESOURCE then FRAME_RESOURCE_NEXT else FRAME_RESOURCE
+
+# The flip for `front`, on the scanout with `layout`, and `back` created over
+# the same frame at `frame_phys`. A device that refuses `back` leaves one
+# resource, presented in place.
+fn pair_with(front: u32, back: u32, frame_phys: u64, layout: FrameLayout) -> PageFlip
+    match make_resource(back, frame_phys, layout)
+        Ok(_) => PageFlip.new(front, back, layout.width, layout.height)
+        Err(e) =>
+            # Past a refused create the device may hold `back` unbacked.
+            if not e.refused(GpuCommand.ResourceCreate2d)
+                unref(back)
+            PageFlip.single(front, layout.width, layout.height)
 
 fn free_run(run: FrameRun)
     for i in 0..run.pages
@@ -357,6 +402,17 @@ fn take_events() -> GpuEvents
 fn note_events(events: GpuEvents)
     if events.display()
         atomic_store(@g_change_waiting, 1)
+
+# Whether presents flip pages, for a boot gate to see.
+fn log_flip()
+    if g_gpu.flip.flips()
+        klog("      Page flip: resources ")
+        klog_dec(FRAME_RESOURCE as i64)
+        klog(" and ")
+        klog_dec(FRAME_RESOURCE_NEXT as i64)
+        klog("\n")
+    else
+        klog("      Page flip: none, presents in place\n")
 
 fn log_command(c: GpuCommand)
     klog(": command 0x")
@@ -416,13 +472,13 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
     let cursor: *Virtqueue = vio_setup_queue(dev, VIRTIO_GPU_CURSOR_QUEUE)
     if cursor == 0 as *Virtqueue
         return Err(GpuInitError.NoQueue(VIRTIO_GPU_CURSOR_QUEUE))
-    let dma_phys: u64 = pmm_alloc_contig(1)
+    let dma_phys: u64 = pmm_alloc_contig(DMA_PAGES)
     if dma_phys == 0
         return Err(GpuInitError.NoMemory)
     g_gpu.ctrl = ctrl
     g_gpu.cursor = cursor
     g_gpu.dma_phys = dma_phys
-    g_gpu.dma = span_from_ptr<u8>(phys_to_virt(dma_phys) as *u8, PAGE_SIZE as i64)
+    g_gpu.dma = span_from_ptr<u8>(phys_to_virt(dma_phys) as *u8, (DMA_PAGES * PAGE_SIZE) as i64)
     g_gpu.dma.zero()
     if vio_device_ready(dev) != 0
         return Err(GpuInitError.NotReady)
@@ -431,13 +487,14 @@ fn virtio_gpu_init() -> Result<(), GpuInitError>
     g_gpu.pacer = FlushPacer.new(FLUSH_TICKS)
     g_gpu.presenter = Presenter.new()
     g_gpu.pair_heads = 0
+    g_gpu.batch = Batch.none()
     g_gpu.refusals = 0
     g_gpu.user_owed = false
     g_gpu.ready = true
     Ok(())
 
-# Scanout 0's mode, a zeroed frame for it attached to a new resource, the
-# resource on the scanout, and the frame as the display.
+# Scanout 0's mode, a frame for it attached to two new resources, the
+# first on the scanout, and the frame as the display.
 fn show_scanout() -> Result<(), GpuInitError>
     let layout: FrameLayout = ask_layout()?
     let frame_phys: u64 = pmm_alloc_contig(layout.pages)
@@ -448,9 +505,9 @@ fn show_scanout() -> Result<(), GpuInitError>
     # clears the frame through that one when it starts on it.
     g_gpu.frame_phys = frame_phys
     g_gpu.frame_pages = layout.pages
-    g_gpu.resource = FRAME_RESOURCE
     g_gpu.layout = layout
     show_frame(FRAME_RESOURCE, frame_phys, layout)?
+    g_gpu.flip = pair_with(FRAME_RESOURCE, FRAME_RESOURCE_NEXT, frame_phys, layout)
     let shown: i32 = display_init(
         frame_phys, layout.width, layout.height, layout.pitch, FRAME_BPP, PIXEL_FORMAT_BGRX)
     if shown != 0
@@ -471,6 +528,16 @@ fn ask_layout() -> Result<FrameLayout, GpuInitError>
 # `resource`, a B8G8R8X8 image of `layout` backed by the frame at
 # `frame_phys`, on scanout 0.
 fn show_frame(resource: u32, frame_phys: u64, layout: FrameLayout) -> Result<(), GpuInitError>
+    make_resource(resource, frame_phys, layout)?
+    call(GpuRequest.SetScanout {
+        rect: GpuRect.new(0, 0, layout.width, layout.height),
+        scanout: FRAME_SCANOUT,
+        resource: resource,
+    }, GpuResponse.OkNodata)
+
+# `resource`, a B8G8R8X8 image of `layout` backed by the frame at
+# `frame_phys`, off the scanout.
+fn make_resource(resource: u32, frame_phys: u64, layout: FrameLayout) -> Result<(), GpuInitError>
     call(GpuRequest.ResourceCreate2d {
         resource: resource,
         format: GpuFormat.B8G8R8X8 as u32,
@@ -484,19 +551,16 @@ fn show_frame(resource: u32, frame_phys: u64, layout: FrameLayout) -> Result<(),
         Some(e) => e
         None => return Err(GpuInitError.Refused(GpuCommand.ResourceAttachBacking))
     let attach = GpuRequest.AttachBacking { resource: resource, entries: entries }
-    call(attach, GpuResponse.OkNodata)?
-    call(GpuRequest.SetScanout {
-        rect: GpuRect.new(0, 0, layout.width, layout.height),
-        scanout: FRAME_SCANOUT,
-        resource: resource,
-    }, GpuResponse.OkNodata)?
-    Ok(())
+    call(attach, GpuResponse.OkNodata)
 
 # Bits per pixel of B8G8R8X8.
 const FRAME_BPP: u8 = 32
 
 fn whole_frame() -> GpuRect
     GpuRect.new(0, 0, g_gpu.layout.width, g_gpu.layout.height)
+
+fn no_rect() -> GpuRect
+    GpuRect.new(0, 0, 0, 0)
 
 # Send `req` from the bring-up slot, wait for the device to answer it, and
 # check the answer is `expect`.
@@ -516,43 +580,49 @@ fn call(req: GpuRequest, expect: GpuResponse) -> Result<(), GpuInitError>
         None => return Err(GpuInitError.Refused(command))
     Ok(())
 
-# Send the whole frame to the resource, then flush it to the scanout: two
-# chains, one notify. The control queue is the driver's alone, so its free
-# list holds both chains unless a pair was lost; then nothing is sent.
+# Send the whole frame to the resource on the scanout and flush it, in
+# place: the frame may have changed anywhere, so both resources lack all
+# of it. When which resource is shown is unknown, show the front instead,
+# and send the frame on a later tick. The control queue is the driver's
+# alone, so its free list holds a batch unless one was lost; then nothing
+# is sent.
 fn send_pair()
-    if g_gpu.ctrl.free_count < PAIR_DESCRIPTORS
+    if g_gpu.ctrl.free_count < BATCH_DESCRIPTORS
         return
-    let transfer = GpuRequest.TransferToHost2d {
-        rect: whole_frame(), offset: 0, resource: g_gpu.resource,
-    }
-    let flush = GpuRequest.ResourceFlush { rect: whole_frame(), resource: g_gpu.resource }
-    if not post(SLOT_TRANSFER, @transfer)
-        return
-    if not post(SLOT_FLUSH, @flush)
-        g_gpu.pair_heads = 1
-    else
-        g_gpu.pair_heads = 2
-    vq_notify(g_gpu.ctrl)
-    g_gpu.pacer.sent()
+    g_gpu.flip.damaged(whole_frame())
+    let front: u32 = g_gpu.flip.front()
+    let in_place: FlipStep = match g_gpu.flip.settle()
+        Some(_) =>
+            FlipStep { settle: Some(front), resource: front, transfer: no_rect(), flips: false }
+        None =>
+            FlipStep { settle: None, resource: front, transfer: whole_frame(), flips: false }
+    # A command that does not post leaves the batch short; the tick sends
+    # what did, and closes it like any other.
+    let _ = post_step(in_place)
+    send_posted()
 
-# Two descriptors (command, response) for each of the pair's two chains.
-const PAIR_DESCRIPTORS: u16 = 4
+# Two descriptors (command, response) for each of a batch's four chains.
+const BATCH_DESCRIPTORS: u16 = 8
 
-# Collect what the device finished of the pair in flight; once it has
-# answered both, count an error answer and let the pacer send again.
+# Collect what the device finished of the batch in flight; once it has
+# answered every command, close it.
 fn reap_pair()
     while g_gpu.pair_heads > 0 and reclaim_one()
         g_gpu.pair_heads -= 1
     if g_gpu.pair_heads > 0
         return
-    close_scanout_pair()
+    close_batch()
 
-# The pair is back. Count a refusal, then let the pacer send again.
-fn close_scanout_pair()
-    if not answered_ok(SLOT_TRANSFER) or not answered_ok(SLOT_FLUSH)
+# The batch is back: note on the flip what the device carried out, count a
+# refusal, and let the pacer send again.
+fn close_batch()
+    let batch: Batch = g_gpu.batch
+    g_gpu.batch = Batch.none()
+    if not batch.all_ok()
         if g_gpu.refusals == 0
             klog("[virtio-gpu] the device refused a frame update\n")
         g_gpu.refusals += 1
+    batch.note_on_flip()
     g_gpu.pacer.done()
 
 # Take the device until `deadline`. The lock does not change IF, so this
@@ -566,7 +636,7 @@ fn acquire_gpu(deadline: u64) -> Option<SpinGuard>
             return None
         cpu_pause()
 
-# Reap a scanout pair or a previous user command. The caller holds
+# Reap the batch in flight or a previous user command. The caller holds
 # g_gpu_lock, so the tick cannot post while this waits. False when the
 # deadline passes with a chain still out.
 fn drain_quiet(deadline: u64) -> bool
@@ -581,7 +651,7 @@ fn drain_quiet(deadline: u64) -> bool
         else if reclaim_one()
             g_gpu.pair_heads -= 1
             if g_gpu.pair_heads == 0
-                close_scanout_pair()
+                close_batch()
         else if deadline_passed(deadline)
             return false
         else
@@ -596,13 +666,15 @@ pub enum Presented
     NotVirtio
     NotOwner            # a client mapped the frame over the caller's
 
-# The display owner's present: transfer the w-by-h rect at (x, y), clipped to
-# the frame, to the scanout's resource and flush it, both in one notify, and
-# return once the device has answered both. Process `caller` is not the
+# The display owner's present: the w-by-h rect at (x, y), clipped to the
+# frame, changed. Fill the resource off the screen with what it lacks, put
+# it on the scanout and flush it, all three in one notify (after a notify
+# of its own that shows the front again, when which resource is shown is
+# unknown), and return once the device has answered every one. Process `caller` is not the
 # owner once a client has mapped the frame over it: its present shows
 # nothing and leaves the tick showing the client. Err(Io) when the device
 # does not answer by the deadline (the tick collects what is left) or
-# refuses either command. The caller has checked the capability.
+# refuses any of them. The caller has checked the capability.
 pub fn virtio_gpu_present(caller: u64, x: u64, y: u64, w: u64, h: u64) -> Result<Presented, Errno>
     if not g_gpu.ready
         return Ok(Presented.NotVirtio)
@@ -625,19 +697,25 @@ fn present_locked(
         None => return Ok(Presented.Nothing)
     if not drain_quiet(deadline)
         return Err(Errno.Io)
-    if g_gpu.ctrl.free_count < PAIR_DESCRIPTORS
+    var step: FlipStep = g_gpu.flip.step(rect)
+    if step.settle.is_some()
+        run_batch(step, deadline)?
+        step = g_gpu.flip.step(rect)
+    run_batch(step, deadline)?
+    Ok(Presented.Shown)
+
+# Send `step` as one batch and wait until the device has answered every
+# command, then close it. Err(Io) when it does not post whole, the device
+# does not answer by `deadline` (the tick closes the batch then), or it
+# refuses any command.
+fn run_batch(step: FlipStep, deadline: u64) -> Result<(), Errno>
+    if g_gpu.ctrl.free_count < BATCH_DESCRIPTORS
         return Err(Errno.Io)
-    let transfer = GpuRequest.TransferToHost2d {
-        rect: rect, offset: g_gpu.layout.offset_of(rect), resource: g_gpu.resource,
-    }
-    let flush = GpuRequest.ResourceFlush { rect: rect, resource: g_gpu.resource }
-    if not post(SLOT_TRANSFER, @transfer)
+    let posted: bool = post_step(step)
+    # What did post goes to the device either way, and is closed with it.
+    send_posted()
+    if not posted
         return Err(Errno.Io)
-    g_gpu.pair_heads = 1
-    if post(SLOT_FLUSH, @flush)
-        g_gpu.pair_heads = 2
-    vq_notify(g_gpu.ctrl)
-    g_gpu.pacer.sent()
     while g_gpu.pair_heads > 0
         if reclaim_one()
             g_gpu.pair_heads -= 1
@@ -645,10 +723,108 @@ fn present_locked(
             return Err(Errno.Io)
         else
             cpu_pause()
-    g_gpu.pacer.done()
-    if not answered_ok(SLOT_TRANSFER) or not answered_ok(SLOT_FLUSH)
+    let answered: bool = g_gpu.batch.all_ok()
+    close_batch()
+    if not answered
         return Err(Errno.Io)
-    Ok(Presented.Shown)
+    Ok(())
+
+# The commands of a batch that went to the device, each with the resource
+# it names, so its answers can be checked and noted on the flip.
+struct Batch
+    settle: Option<u32>     # SET_SCANOUT from SLOT_SETTLE
+    transfer: Option<u32>   # TRANSFER_TO_HOST_2D from SLOT_TRANSFER
+    scanout: Option<u32>    # SET_SCANOUT from SLOT_SCANOUT
+    flush: bool             # RESOURCE_FLUSH from SLOT_FLUSH
+
+impl Batch
+    fn none() -> Batch
+        Batch { settle: None, transfer: None, scanout: None, flush: false }
+
+    # True when the device answered every command that went out with OK.
+    fn all_ok(self: @Batch) -> bool
+        if self.settle.is_some() and not answered_ok(SLOT_SETTLE)
+            return false
+        if self.transfer.is_some() and not answered_ok(SLOT_TRANSFER)
+            return false
+        if self.scanout.is_some() and not answered_ok(SLOT_SCANOUT)
+            return false
+        not self.flush or answered_ok(SLOT_FLUSH)
+
+    # Note on the flip what the device carried out, in the order it was
+    # sent. A SET_SCANOUT answered with anything but OK leaves which
+    # resource is shown unknown.
+    fn note_on_flip(self: @Batch)
+        match self.settle
+            Some(r) => note_scanout(SLOT_SETTLE, r)
+            None => pass
+        match self.transfer
+            Some(r) =>
+                if answered_ok(SLOT_TRANSFER)
+                    g_gpu.flip.filled(r)
+            None => pass
+        match self.scanout
+            Some(r) => note_scanout(SLOT_SCANOUT, r)
+            None => pass
+
+fn note_scanout(slot: i64, resource: u32)
+    if answered_ok(slot)
+        g_gpu.flip.shown(resource)
+    else
+        g_gpu.flip.lost()
+
+# Post `step` as a batch: the settle alone when there is one; else the
+# transfer when the resource lacks anything, the SET_SCANOUT when it
+# flips, then the flush, of the rect transferred or of the whole frame.
+# g_gpu.batch and g_gpu.pair_heads hold what was posted. False when a
+# command does not post; those before it are still held.
+fn post_step(step: FlipStep) -> bool
+    g_gpu.batch = Batch.none()
+    g_gpu.pair_heads = 0
+    match step.settle
+        Some(front) =>
+            if not post_scanout(SLOT_SETTLE, front)
+                return false
+            g_gpu.batch.settle = Some(front)
+            return true
+        None => pass
+    var flushed: GpuRect = whole_frame()
+    if not step.transfer.is_empty()
+        let transfer = GpuRequest.TransferToHost2d {
+            rect: step.transfer, offset: g_gpu.layout.offset_of(step.transfer),
+            resource: step.resource,
+        }
+        if not post(SLOT_TRANSFER, @transfer)
+            return false
+        g_gpu.pair_heads += 1
+        g_gpu.batch.transfer = Some(step.resource)
+        flushed = step.transfer
+    if step.flips
+        if not post_scanout(SLOT_SCANOUT, step.resource)
+            return false
+        g_gpu.batch.scanout = Some(step.resource)
+    let flush = GpuRequest.ResourceFlush { rect: flushed, resource: step.resource }
+    if not post(SLOT_FLUSH, @flush)
+        return false
+    g_gpu.pair_heads += 1
+    g_gpu.batch.flush = true
+    true
+
+# Post SET_SCANOUT of `resource`, whole, from `slot`, and count its chain.
+fn post_scanout(slot: i64, resource: u32) -> bool
+    let scanout = GpuRequest.SetScanout {
+        rect: whole_frame(), scanout: FRAME_SCANOUT, resource: resource,
+    }
+    if not post(slot, @scanout)
+        return false
+    g_gpu.pair_heads += 1
+    true
+
+# Tell the device about the chains post_step posted, if any.
+fn send_posted()
+    if g_gpu.pair_heads > 0
+        vq_notify(g_gpu.ctrl)
+        g_gpu.pacer.sent()
 
 # One userspace control command in slot 3. Copies `cmd` into the driver's
 # slot and copies the response back. The command is not copied back: the

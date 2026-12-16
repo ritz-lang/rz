@@ -2,13 +2,13 @@
 #
 # The compositor paints into the guest-side frame, as it paints the GOP
 # mapping (backend/gop.ritz); each write also grows the frame's dirty
-# rectangle. virtio_gpu_present then moves exactly that rectangle to the
-# device: TRANSFER_TO_HOST_2D copies it from the backing into the host
-# resource, RESOURCE_FLUSH puts it on the scanout. Opening the device
-# reads scanout 0's mode, creates one B8G8R8X8 resource of that size,
-# attaches the frame as its backing and binds it to scanout 0. When the
-# device raises a display event, virtio_gpu_display_changed reads the new
-# mode and virtio_gpu_resize rebuilds that resource at its size.
+# rectangle. Opening the device reads scanout 0's mode and creates two
+# B8G8R8X8 resources of that size, both backed by the frame, the first on
+# scanout 0. virtio_gpu_present flips between them (virtio_abi.gpu_flip
+# says how), so no frame tears; a device that will not create the second
+# resource gets presents in place. When the device raises a display event,
+# virtio_gpu_display_changed reads the new mode and virtio_gpu_resize
+# rebuilds the resources at its size.
 #
 # The queue is a GpuTransport: the virtqueue on Harland, the byte-level
 # device of backend/virtio_gpu_mock.ritz in the host tests.
@@ -23,6 +23,7 @@ import ritzlib.string { String, string_new }
 
 import api.display_protocol { DisplayChanged }
 import backend.scanout { Scanout }
+import virtio_abi.gpu_flip { FlipStep, PageFlip }
 import virtio_abi.gpu {
     COMMAND_MAX_BYTES, DISPLAY_INFO_BYTES, PIXEL_BYTES,
     DisplayMode, GpuCommand, GpuEvents, GpuFormat, GpuRect, GpuRequest, GpuResponse,
@@ -30,8 +31,10 @@ import virtio_abi.gpu {
     header_code, read_display_mode,
 }
 
-# The one resource the driver creates.
+# The resources the driver creates: the first goes on the scanout, and
+# presents flip between the two.
 const FRAME_RESOURCE: u32 = 1
+const BACK_RESOURCE: u32 = 2
 # The resource id that names no resource: binding it turns a scanout off.
 const NO_RESOURCE: u32 = 0
 # The widest and tallest mode the driver takes, as QEMU's virtio-gpu
@@ -88,6 +91,7 @@ pub struct VirtioGpu
     height: i64
     frame: DmaRegion        # B8G8R8X8: a little-endian 0x00RRGGBB per pixel
     dirty: Option<GpuRect>  # the bounds of every write since the last present
+    flip: PageFlip          # which resource is on the scanout, and what each lacks
     cmd: Vec<u8>
     resp: Vec<u8>
 
@@ -95,6 +99,15 @@ impl VirtioGpu
     # The rectangle the next present sends, or None when nothing changed.
     pub fn dirty(self: @VirtioGpu) -> Option<GpuRect>
         self.dirty
+
+    # The resource on scanout 0.
+    pub fn shown(self: @VirtioGpu) -> u32
+        self.flip.front()
+
+    # True when presents flip between two resources; false when the device
+    # gave only one and presents go into the resource it shows.
+    pub fn flips(self: @VirtioGpu) -> bool
+        self.flip.flips()
 
     # Grow the dirty bounds by the x0..x1, y0..y1 block. Callers clip it to
     # the frame first.
@@ -162,6 +175,7 @@ pub fn virtio_gpu_open<T: GpuTransport>(dev: @&T, frame: DmaRegion) -> Result<Vi
         height: 0,
         frame: frame,
         dirty: None,
+        flip: PageFlip.single(FRAME_RESOURCE, 0, 0),
         cmd: vec_zeroed<u8>(COMMAND_MAX_BYTES),
         resp: vec_zeroed<u8>(DISPLAY_INFO_BYTES),
     }
@@ -184,11 +198,11 @@ pub fn virtio_gpu_display_changed<T: GpuTransport>(
     Ok(Some(DisplayChanged.new(mode.width, mode.height)))
 
 # Rebuild scanout 0 at `change`'s size over `frame`, the caller's new back
-# buffer: the old resource is unbound, detached and released, a new one is
-# created, backed by `frame` and bound, and the whole of it is dirty so the
-# next present sends every pixel. A frame too small for the size
-# (GpuError.SmallFrame) or a size too large (GpuError.ModeTooLarge) leaves
-# the device as it was.
+# buffer: the old resources are unbound, detached and released, new ones
+# are created, backed by `frame`, the first bound, and the whole frame is
+# dirty so the next present sends every pixel. A frame too small for the
+# size (GpuError.SmallFrame) or a size too large (GpuError.ModeTooLarge)
+# leaves the device as it was.
 pub fn virtio_gpu_resize<T: GpuTransport>(
     dev: @&T, gpu: @&VirtioGpu, frame: DmaRegion, change: DisplayChanged
 ) -> Result<(), GpuError>
@@ -197,9 +211,20 @@ pub fn virtio_gpu_resize<T: GpuTransport>(
     gpu_call(dev, gpu, GpuRequest.SetScanout {
         rect: GpuRect.new(0, 0, 0, 0), scanout: FRAME_SCANOUT, resource: NO_RESOURCE,
     }, GpuResponse.OkNodata)?
-    gpu_call(dev, gpu, GpuRequest.DetachBacking(FRAME_RESOURCE), GpuResponse.OkNodata)?
-    gpu_call(dev, gpu, GpuRequest.ResourceUnref(FRAME_RESOURCE), GpuResponse.OkNodata)?
+    let front: u32 = gpu.flip.front()
+    let back: Option<u32> = gpu.flip.back()
+    # Until bind_frame names new ones, a present names no resource.
+    gpu.flip = PageFlip.single(NO_RESOURCE, 0, 0)
+    release(dev, gpu, front)?
+    match back
+        Some(r) => release(dev, gpu, r)?
+        None => pass
     bind_frame(dev, gpu, frame, mode)
+
+# Detach `resource`'s backing and let the device drop it.
+fn release<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu, resource: u32) -> Result<(), GpuError>
+    gpu_call(dev, gpu, GpuRequest.DetachBacking(resource), GpuResponse.OkNodata)?
+    gpu_call(dev, gpu, GpuRequest.ResourceUnref(resource), GpuResponse.OkNodata)
 
 # Scanout 0's size as the device reports it, at the origin; an off or
 # empty mode is GpuError.NoDisplay.
@@ -222,17 +247,42 @@ fn check_frame(frame: DmaRegion, mode: GpuRect) -> Result<(), GpuError>
         return Err(GpuError.SmallFrame(frame.bytes.len()))
     Ok(())
 
-# Make `frame` the `mode`-sized picture on scanout 0: create the resource,
-# attach the frame as its backing and bind it. The whole frame is dirty.
+# Make `frame` the `mode`-sized picture on scanout 0: create the first
+# resource, attach the frame as its backing and bind it, then create the
+# second over the same frame for presents to flip to. A device that refuses
+# the second leaves one resource, presented in place. The whole frame is
+# dirty.
 fn bind_frame<T: GpuTransport>(
     dev: @&T, gpu: @&VirtioGpu, frame: DmaRegion, mode: GpuRect
 ) -> Result<(), GpuError>
     check_frame(frame, mode)?
-    let width: i64 = mode.width as i64
-    let height: i64 = mode.height as i64
-    let size: i64 = width * height * PIXEL_BYTES
+    make_resource(dev, gpu, FRAME_RESOURCE, frame, mode)?
+    gpu_call(dev, gpu, GpuRequest.SetScanout {
+        rect: mode, scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
+    }, GpuResponse.OkNodata)?
+    gpu.flip = match make_resource(dev, gpu, BACK_RESOURCE, frame, mode)
+        Ok(_) => PageFlip.new(FRAME_RESOURCE, BACK_RESOURCE, mode.width, mode.height)
+        Err(_) =>
+            # A create the device took and an attach it refused leaves a
+            # resource nothing names again; one the device never took is
+            # refused here too.
+            let unref = GpuRequest.ResourceUnref(BACK_RESOURCE)
+            let _ = gpu_call(dev, gpu, unref, GpuResponse.OkNodata)
+            PageFlip.single(FRAME_RESOURCE, mode.width, mode.height)
+    gpu.frame = frame
+    gpu.width = mode.width as i64
+    gpu.height = mode.height as i64
+    gpu.dirty = Some(rect_of(0, 0, gpu.width, gpu.height))
+    Ok(())
+
+# Create `resource`, a B8G8R8X8 image of `mode`, with `frame` as its
+# backing. `frame` was checked to hold the mode.
+fn make_resource<T: GpuTransport>(
+    dev: @&T, gpu: @&VirtioGpu, resource: u32, frame: DmaRegion, mode: GpuRect
+) -> Result<(), GpuError>
+    let size: i64 = (mode.width as i64) * (mode.height as i64) * PIXEL_BYTES
     gpu_call(dev, gpu, GpuRequest.ResourceCreate2d {
-        resource: FRAME_RESOURCE,
+        resource: resource,
         format: GpuFormat.B8G8R8X8 as u32,
         width: mode.width,
         height: mode.height,
@@ -242,33 +292,57 @@ fn bind_frame<T: GpuTransport>(
     let entries: MemEntries = match MemEntries.write(@run_bytes, @runs)
         Some(e) => e
         None => return Err(GpuError.Oversize(GpuCommand.ResourceAttachBacking))
-    let attach = GpuRequest.AttachBacking { resource: FRAME_RESOURCE, entries: entries }
-    gpu_call(dev, gpu, attach, GpuResponse.OkNodata)?
-    gpu_call(dev, gpu, GpuRequest.SetScanout {
-        rect: mode, scanout: FRAME_SCANOUT, resource: FRAME_RESOURCE,
-    }, GpuResponse.OkNodata)?
-    gpu.frame = frame
-    gpu.width = width
-    gpu.height = height
-    gpu.dirty = Some(rect_of(0, 0, width, height))
-    Ok(())
+    let attach = GpuRequest.AttachBacking { resource: resource, entries: entries }
+    gpu_call(dev, gpu, attach, GpuResponse.OkNodata)
 
-# Show what was painted since the last present: transfer the dirty
-# rectangle into the host resource, then flush it to the scanout. Sends
-# nothing when nothing was painted. The dirty bounds clear only once the
-# device has taken both, so a refused present is retried whole.
+# Show what was painted since the last present. With two resources: fill
+# the one off the screen with what it lacks (the dirty rectangle, and what
+# was presented while it was on screen), put it on scanout 0, flush it.
+# With one: transfer the dirty rectangle into it and flush. When an earlier
+# SET_SCANOUT's answer was lost, the front is put on scanout 0 first. Sends
+# nothing when nothing was painted. The flip notes each command the device
+# carried out, and the dirty bounds clear once it has carried out all of
+# them, so a refused present is retried whole.
 pub fn virtio_gpu_present<T: GpuTransport>(dev: @&T, gpu: @&VirtioGpu) -> Result<(), GpuError>
-    let rect: GpuRect = match gpu.dirty
+    let damage: GpuRect = match gpu.dirty
         Some(r) => r
         None => return Ok(())
-    let offset: i64 = ((rect.y as i64) * gpu.width + (rect.x as i64)) * PIXEL_BYTES
-    gpu_call(dev, gpu, GpuRequest.TransferToHost2d {
-        rect: rect, offset: offset as u64, resource: FRAME_RESOURCE,
-    }, GpuResponse.OkNodata)?
-    let flush = GpuRequest.ResourceFlush { rect: rect, resource: FRAME_RESOURCE }
+    let whole: GpuRect = rect_of(0, 0, gpu.width, gpu.height)
+    var step: FlipStep = gpu.flip.step(damage)
+    match step.settle
+        Some(front) =>
+            show_resource(dev, gpu, front, whole)?
+            step = gpu.flip.step(damage)
+        None => pass
+    var shown: GpuRect = whole
+    if not step.transfer.is_empty()
+        let rect: GpuRect = step.transfer
+        let offset: i64 = ((rect.y as i64) * gpu.width + (rect.x as i64)) * PIXEL_BYTES
+        gpu_call(dev, gpu, GpuRequest.TransferToHost2d {
+            rect: rect, offset: offset as u64, resource: step.resource,
+        }, GpuResponse.OkNodata)?
+        gpu.flip.filled(step.resource)
+        shown = rect
+    if step.flips
+        show_resource(dev, gpu, step.resource, whole)?
+    let flush = GpuRequest.ResourceFlush { rect: shown, resource: step.resource }
     gpu_call(dev, gpu, flush, GpuResponse.OkNodata)?
     gpu.dirty = None
     Ok(())
+
+# Put `resource` on scanout 0 and note it on the flip. Any answer but OK
+# leaves which resource is shown unknown to the flip.
+fn show_resource<T: GpuTransport>(
+    dev: @&T, gpu: @&VirtioGpu, resource: u32, whole: GpuRect
+) -> Result<(), GpuError>
+    let request = GpuRequest.SetScanout { rect: whole, scanout: FRAME_SCANOUT, resource: resource }
+    match gpu_call(dev, gpu, request, GpuResponse.OkNodata)
+        Ok(_) =>
+            gpu.flip.shown(resource)
+            Ok(())
+        Err(e) =>
+            gpu.flip.lost()
+            Err(e)
 
 # Send `req` and check the device answered `expect`. The response is
 # left in gpu.resp for a caller that reads more of it.
