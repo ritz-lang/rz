@@ -338,6 +338,23 @@ def test_every_reuse_is_reported(request, tmp_path, compiler):
 
 
 @pytest.mark.integration
+def test_a_reuse_past_8192_names_in_scope_is_reported(request, tmp_path):
+    """ritz1's scope stack has no cap: a name bound after 8192 others is still judged.
+
+    ritz1 only: ritz0's scopes were never capped, and one compile is the case's cost.
+    """
+    fillers = 8200
+    body = "".join(f"    let v{i}: i32 = 0\n" for i in range(fillers))
+    source = f"fn main() -> i32\n{body}    let x: i32 = 1\n    let x: i32 = 2\n    x\n"
+    first = fillers + 2
+    proc, ll = _compile(request, "ritz1", tmp_path, source)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0, f"ritz1 accepted the reuse:\n{out[-1500:]}"
+    assert _located("ritz1", out, first + 1, 9, _message("x", first, 9)), out[-1500:]
+    assert not ll.exists(), "ritz1 wrote IR"
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_module_value_name_is_r12s_error_alone(request, tmp_path, compiler):
     """`let K` twice over a const: R12 names each; neither is also called a reuse."""
