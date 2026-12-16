@@ -1,4 +1,4 @@
-# Harland Syscall Runtime - the block layer's cipher key
+# Harland Syscall Runtime - the block layer's cipher key and header regions
 #
 # BlockKeyInstall (240) and BlockKeyWipe (241). `rdi` points at the caller's
 # key and `rsi` is its length: 32 bytes for ChaCha20, 64 for AES-256-XTS.
@@ -6,11 +6,20 @@
 # into a kernel staging buffer, installs, then wipes the staging buffer, so
 # no pointer to the caller's memory survives. The CAP_TYPE_BLOCK gate and
 # the store are cap/syscall.ritz and fs/block_key.ritz.
+#
+# BlockHeaderRead (0xB12) reads the storage volume's header region into a
+# kernel staging buffer and copies it to the caller only after the device
+# has answered, so no user page is written while the read is parked.
 
 import ritzlib.span { span_from_ptr }
-import mm.uptr { uptr_check_read }
+import ritzlib.harland.abi { BLOCK_HEADER_REGION_BYTES }
+import mm.uptr { uptr_check_read, uptr_check_write }
+import mm.heap { kalloc, kfree }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read }
 import fs.block_key { BlockCipher }
-import cap.syscall { sys_block_key_install, sys_block_key_wipe }
+import fs.block_header { SectorRead }
+import fs.kfs { kfs_storage_device }
+import cap.syscall { sys_block_header_read, sys_block_key_install, sys_block_key_wipe }
 import syscall.errno { Errno }
 import syscall.runtime.process { current_pid }
 
@@ -36,3 +45,40 @@ pub fn sys_block_key_install_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> 
 # argument registers carry nothing.
 pub fn sys_block_key_wipe_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     return sys_block_key_wipe(current_pid())
+
+# The storage volume, as fs/block_header.ritz reads it.
+struct StorageSectors
+    dev: *VirtioBlkDevice
+
+impl SectorRead for StorageSectors
+    fn sectors(self: @StorageSectors) -> u64
+        if self.dev == 0 as *VirtioBlkDevice
+            return 0
+        self.dev.capacity
+
+    fn read_sector(self: @&StorageSectors, lba: u64, out: [u8]) -> bool
+        virtio_blk_read(self.dev, lba, 1, out.as_ptr()) == 0
+
+# block_header_read(region, buf, len) -> the device's size in sectors, or
+# -errno: the first `len` bytes of header region `region`. Errno.Inval for a
+# length outside 1..64 KiB, checked before anything is touched; Errno.Fault
+# for an unwritable buffer; Errno.NoMem when no staging buffer is free; the
+# capability gate and the device answer as sys_block_header_read.
+pub fn sys_block_header_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdx == 0 or rdx > BLOCK_HEADER_REGION_BYTES as u64
+        return Errno.Inval as i64
+    if uptr_check_write(rsi as *u8, rdx) != 0
+        return Errno.Fault as i64
+    let staging: *u8 = kalloc(rdx)
+    if staging == null
+        return Errno.NoMem as i64
+    defer kfree(staging)
+    let stage: [u8] = span_from_ptr<u8>(staging, rdx as i64)
+    var disk: StorageSectors = StorageSectors { dev: kfs_storage_device() }
+    let result: i64 = sys_block_header_read(current_pid(), @&disk, rdi, stage)
+    if result < 0
+        return result
+    if uptr_check_write(rsi as *u8, rdx) != 0
+        return Errno.Fault as i64
+    span_from_ptr<u8>(rsi as *u8, rdx as i64).copy_from(stage)
+    result

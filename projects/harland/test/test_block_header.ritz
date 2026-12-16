@@ -1,0 +1,271 @@
+# Harland header-region tests: BlockHeaderRead's bounds and its capability
+# gate. A fake device records every sector it is asked for, so a test shows
+# that a read stays inside the region it names and never reaches the
+# payload between the two.
+#
+# As in test_block_key.ritz the cap tables outlive each test function, so
+# each test uses pids of its own and never calls cap_table_init (it prints
+# through the serial port).
+
+import ritzlib.option { Option }
+import ritzlib.harland.abi { BLOCK_HEADER_REGION_BYTES, BLOCK_SECTOR_BYTES, HeaderRegion }
+import syscall.errno { Errno }
+import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import proc.table { MAX_PROCS }
+import cap.table { CapTable, cap_table_install, cap_table_alloc, cap_kernel_grant }
+import cap.syscall { sys_block_header_read }
+import fs.block_header { HeaderReadError, SectorRead, header_read, header_region_start }
+
+# The tables the kernel takes from its heap.
+var g_cap_tables: [MAX_PROCS]CapTable
+
+fn install_cap_tables()
+    cap_table_install(@g_cap_tables[0])
+
+# The last IRQ handle dropped quiesces its device; on the host none is bound.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+# sync/mbox.ritz declares this (syscall/runtime/net.ritz's NET_PUBLISH
+# handler); this test reaches mbox through cap.table but never touches net.
+pub fn net_publish_serve(pid: u64, handle: u64)
+    return
+
+# The host has one CPU, never idle.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+# Every host process is on CPU 0, so every unmap is local.
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# cap_kernel_grant's refused handle.
+const NO_HANDLE: u32 = 0xFFFFFFFF
+
+const PID_READ: u32 = 0xFFFFFB10
+const PID_WRITE: u32 = 0xFFFFFB11
+const PID_NONE: u32 = 0xFFFFFB12
+
+# One header region in sectors.
+const REGION: u64 = 128
+# A device with room for both regions and a 64-sector payload.
+const SECTORS: u64 = REGION * 2 + 64
+
+# No sector: what FakeDisk refuses and has seen when nothing is set.
+const NO_SECTOR: u64 = 0xFFFFFFFFFFFFFFFF
+
+# A device whose sector `n` holds the byte `n` throughout, and which
+# remembers the lowest and highest sector it was asked for. `fail_at` is a
+# sector it refuses.
+struct FakeDisk
+    sectors: u64
+    fail_at: u64
+    reads: i64
+    lowest: u64
+    highest: u64
+
+fn fake_disk(sectors: u64) -> FakeDisk
+    FakeDisk { sectors: sectors, fail_at: NO_SECTOR, reads: 0, lowest: NO_SECTOR, highest: 0 }
+
+impl SectorRead for FakeDisk
+    fn sectors(self: @FakeDisk) -> u64
+        self.sectors
+
+    fn read_sector(self: @&FakeDisk, lba: u64, out: [u8]) -> bool
+        self.reads += 1
+        if lba < self.lowest
+            self.lowest = lba
+        if lba > self.highest
+            self.highest = lba
+        if lba == self.fail_at or lba >= self.sectors
+            return false
+        for i in 0..out.len
+            out[i] = lba as u8
+        true
+
+# True for a NoDevice refusal.
+fn is_no_device(e: HeaderReadError) -> bool
+    match e
+        HeaderReadError.NoDevice => true
+        _ => false
+
+# The length a BadLength refusal names, or None for another refusal.
+fn bad_length(e: HeaderReadError) -> Option<i64>
+    match e
+        HeaderReadError.BadLength(len) => Some(len)
+        _ => None
+
+# The sector an Io refusal names, or None for another refusal.
+fn io_sector(e: HeaderReadError) -> Option<u64>
+    match e
+        HeaderReadError.Io(lba) => Some(lba)
+        _ => None
+
+[[test]]
+fn test_region_starts_at_either_end_of_the_device() -> i32
+    let region_bytes: u64 = REGION * BLOCK_SECTOR_BYTES as u64
+    assert region_bytes == BLOCK_HEADER_REGION_BYTES as u64, "128 sectors of 512"
+    match header_region_start(HeaderRegion.Primary, SECTORS)
+        Ok(first) =>
+            assert first == 0, "the primary is the first sector"
+        Err(_) =>
+            assert false, "the primary region"
+    match header_region_start(HeaderRegion.Backup, SECTORS)
+        Ok(first) =>
+            assert first == SECTORS - REGION, "the backup is the last 64 KiB"
+        Err(_) =>
+            assert false, "the backup region"
+    0
+
+[[test]]
+fn test_a_device_without_room_for_both_regions_and_a_payload_is_no_device() -> i32
+    match header_region_start(HeaderRegion.Backup, REGION * 2)
+        Err(e) =>
+            assert is_no_device(e), "two regions and no payload"
+        Ok(_) =>
+            assert false, "a device with no payload sector"
+    match header_region_start(HeaderRegion.Primary, 0)
+        Err(e) =>
+            assert is_no_device(e), "no device"
+        Ok(_) =>
+            assert false, "a zero-sector device"
+    match header_region_start(HeaderRegion.Primary, REGION * 2 + 1)
+        Ok(first) =>
+            assert first == 0, "one payload sector is enough"
+        Err(_) =>
+            assert false, "the smallest volume"
+    0
+
+# A read copies the region's bytes, and asks only for the sectors the buffer
+# covers, all of them inside the region.
+[[test]]
+fn test_read_copies_only_sectors_inside_the_region() -> i32
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var buf: [1000]u8 = [0xEE; 1000]
+    match header_read(@&disk, HeaderRegion.Backup, @buf)
+        Ok(sectors) =>
+            assert sectors == SECTORS, "the device's size"
+        Err(_) =>
+            assert false, "a backup read"
+    assert disk.reads == 2, "1000 bytes are two sectors"
+    assert disk.lowest == SECTORS - REGION, "from the backup's first sector"
+    assert disk.highest == SECTORS - REGION + 1, "to its second"
+    assert buf[0] == (SECTORS - REGION) as u8, "the first sector's bytes"
+    assert buf[999] == (SECTORS - REGION + 1) as u8, "the second sector's bytes"
+    0
+
+# A whole region is the longest read, and it ends at the region's last
+# sector: the primary's never reaches the payload's first.
+[[test]]
+fn test_a_whole_region_never_reaches_the_payload() -> i32
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var buf: [65536]u8
+    match header_read(@&disk, HeaderRegion.Primary, @buf)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a whole primary region"
+    assert disk.reads == REGION as i64, "every sector of the region once"
+    assert disk.lowest == 0, "from sector 0"
+    assert disk.highest == REGION - 1, "to the region's last sector"
+    0
+
+[[test]]
+fn test_read_refuses_an_empty_or_oversized_buffer_before_the_device() -> i32
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var none: [0]u8
+    var over: [65537]u8
+    match header_read(@&disk, HeaderRegion.Primary, @none)
+        Err(e) =>
+            assert bad_length(e).unwrap_or(-1) == 0, "an empty buffer"
+        Ok(_) =>
+            assert false, "an empty read"
+    match header_read(@&disk, HeaderRegion.Backup, @over)
+        Err(e) =>
+            assert bad_length(e).unwrap_or(-1) == 65537, "one byte past a region"
+        Ok(_) =>
+            assert false, "a read past the region"
+    assert disk.reads == 0, "the device is not asked"
+    0
+
+[[test]]
+fn test_a_refused_sector_is_an_io_error_naming_it() -> i32
+    var disk: FakeDisk = fake_disk(SECTORS)
+    disk.fail_at = 1
+    var buf: [1024]u8
+    match header_read(@&disk, HeaderRegion.Primary, @buf)
+        Err(e) =>
+            assert io_sector(e).unwrap_or(0) == 1, "sector 1"
+        Ok(_) =>
+            assert false, "a read over a refused sector"
+    0
+
+# The gate: READ on CAP_TYPE_BLOCK reads; WRITE alone, no capability and no
+# table are Errno.Perm, before the device is asked.
+[[test]]
+fn test_syscall_needs_block_read() -> i32
+    install_cap_tables()
+    assert cap_table_alloc(PID_READ) != null, "a table for the reader"
+    assert cap_table_alloc(PID_WRITE) != null, "a table for the writer"
+    assert cap_kernel_grant(PID_READ, CAP_TYPE_BLOCK, CAP_RIGHT_READ, 0).index != NO_HANDLE, "READ"
+    let write: u32 = CAP_RIGHT_WRITE
+    assert cap_kernel_grant(PID_WRITE, CAP_TYPE_BLOCK, write, 0).index != NO_HANDLE, "WRITE"
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var buf: [512]u8
+    let primary: u64 = HeaderRegion.Primary as u64
+    assert sys_block_header_read(PID_READ, @&disk, primary, @buf) == SECTORS as i64, "READ reads"
+    assert disk.reads == 1, "one sector"
+    let write_only: i64 = sys_block_header_read(PID_WRITE, @&disk, primary, @buf)
+    assert write_only == Errno.Perm as i64, "WRITE alone"
+    assert sys_block_header_read(PID_NONE, @&disk, primary, @buf) == Errno.Perm as i64, "no table"
+    assert disk.reads == 1, "a refused caller reaches no sector"
+    0
+
+# A region the ABI does not name is Inval; a device too small, or none, is
+# NoDev; a refused sector is Io.
+[[test]]
+fn test_syscall_maps_each_refusal_to_an_errno() -> i32
+    install_cap_tables()
+    let pid: u32 = PID_READ + 0x100
+    assert cap_table_alloc(pid) != null, "a table"
+    assert cap_kernel_grant(pid, CAP_TYPE_BLOCK, CAP_RIGHT_READ, 0).index != NO_HANDLE, "READ"
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var buf: [512]u8
+    var none: [0]u8
+    let primary: u64 = HeaderRegion.Primary as u64
+    let backup: u64 = HeaderRegion.Backup as u64
+    assert sys_block_header_read(pid, @&disk, 2, @buf) == Errno.Inval as i64, "region 2"
+    assert sys_block_header_read(pid, @&disk, primary, @none) == Errno.Inval as i64, "no bytes"
+    var small: FakeDisk = fake_disk(REGION * 2)
+    assert sys_block_header_read(pid, @&small, backup, @buf) == Errno.NoDev as i64, "too small"
+    var absent: FakeDisk = fake_disk(0)
+    assert sys_block_header_read(pid, @&absent, primary, @buf) == Errno.NoDev as i64, "no device"
+    disk.fail_at = SECTORS - REGION
+    assert sys_block_header_read(pid, @&disk, backup, @buf) == Errno.Io as i64, "a refused sector"
+    0
+
+# The syscall copies its staging buffer out whole on Ok, and that buffer is
+# not zeroed: a read must write every byte it returns, a short last sector
+# included, so no stale kernel byte reaches the caller.
+[[test]]
+fn test_read_refuses_to_leave_a_byte_unwritten() -> i32
+    var disk: FakeDisk = fake_disk(SECTORS)
+    var buf: [1300]u8 = [0xEE; 1300]
+    match header_read(@&disk, HeaderRegion.Primary, @buf)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a primary read"
+    for i in 0..1300
+        assert buf[i] == (i / 512) as u8, "each byte is its sector's"
+    0
