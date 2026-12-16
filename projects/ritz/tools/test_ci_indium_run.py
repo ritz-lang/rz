@@ -55,6 +55,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ci_local  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 REPO = ci_local.REPO_ROOT
 INDIUM = REPO / "projects" / "indium"
@@ -173,10 +174,13 @@ def test_smoke_scripts_take_the_accelerator_from_the_machine():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("target", UEFI_TARGETS)
-def test_hand_run_targets_boot_the_translating_machine(target):
+def test_hand_run_targets_boot_the_translating_machine():
     """AGAST #5086: q35, an IOMMU with interrupt remapping, and the NIC behind
     it, the vtd-shell machine test_msix_boot.sh proves `ping` needs."""
+    assert_rows(_check_translating_machine, [(t, (t,)) for t in UEFI_TARGETS])
+
+
+def _check_translating_machine(target):
     r = _make(target)
     assert r.returncode == 0, r.stderr
     qemu = _qemu_line(r.stdout)
@@ -202,11 +206,14 @@ def test_run_boots_the_uefi_image_not_the_bios_one():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("target", BIOS_TARGETS)
-def test_legacy_bios_targets_say_networking_needs_uefi(target):
+def test_legacy_bios_targets_say_networking_needs_uefi():
     """AGAST #5086: the BIOS machine has no IOMMU, so netd never starts and
     `ping` answers Errno.NoDev. The target says so instead of running
     silently."""
+    assert_rows(_check_networking_needs_uefi, [(t, (t,)) for t in BIOS_TARGETS])
+
+
+def _check_networking_needs_uefi(target):
     r = _make(target)
     assert r.returncode == 0, r.stderr
     assert "ring-3 networking" in r.stdout, r.stdout

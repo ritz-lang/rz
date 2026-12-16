@@ -32,6 +32,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 pytestmark = pytest.mark.integration  # every test starts a process
 
@@ -223,13 +224,24 @@ def test_remove_drops_only_the_room(tmp_path):
     assert _budget(tmp_path, env, "--remove", ROOM).returncode == 0
 
 
-@pytest.mark.parametrize("bad", ["", "../etc", "a/b", "x@y", "-rf", "a b"])
-def test_rejects_unsafe_room_names(tmp_path, bad):
-    env = _env(tmp_path)
-    r = _budget(tmp_path, env, bad)
+UNSAFE_ROOM_NAMES = ["", "../etc", "a/b", "x@y", "-rf", "a b"]
+
+
+def test_rejects_unsafe_room_names(tmp_path):
+    def row(i, bad):
+        root = tmp_path / f"row{i}"
+        root.mkdir()
+        _check_rejects_unsafe_room_names(root, bad)
+
+    assert_rows(row, [(repr(r), (i, r)) for i, r in enumerate(UNSAFE_ROOM_NAMES)])
+
+
+def _check_rejects_unsafe_room_names(root, bad):
+    env = _env(root)
+    r = _budget(root, env, bad)
     assert r.returncode != 0
-    assert not (tmp_path / "units").exists() or not any(
-        (tmp_path / "units").glob("adele-agent@*")
+    assert not (root / "units").exists() or not any(
+        (root / "units").glob("adele-agent@*")
     )
 
 
@@ -420,50 +432,69 @@ def test_verify_reports_the_values_in_effect(tmp_path):
     assert env["RZ_HOST_ENV"] in r.stdout
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "RZ_ROOMS_MEMORY_MAX=lots\n",  # not a size
-        "RZ_ROOMS_MEMORY_MAX=$(touch pwned)\n",  # parsed, never sourced
-        "RZ_ROOM_MEMORY_MAX=lots\n",  # per-room key, not a size
-        "RZ_ROOMS_MEMORY_HIGH=64G\nRZ_ROOMS_MEMORY_MAX=80G\n"
-        "RZ_ROOM_MEMORY_HIGH=12G\nRZ_ROOM_MEMORY_MAX=10G\n",  # room high > max
-        "RZ_ROOM_MEMORY_HIGH=9G\n",  # room high > its default max 5G
-        "RZ_ROOMS_MEMORY_HIGH=40G\nRZ_ROOMS_MEMORY_MAX=32G\n",  # high > max
-        "RZ_ROOMS_MEMORY_HIGH=9G\n",  # high > default max 8G
-        "RZ_GATE_SLOTS=0\n",
-        "RZ_TEST_BUDGET_SCALE=0\n",  # a scale must be > 0
-        "RZ_TEST_BUDGET_SCALE=0.0\n",
-        "RZ_TEST_BUDGET_SCALE=-1.5\n",
-        "RZ_TEST_BUDGET_SCALE=1.5x\n",
-        "RZ_TEST_BUDGET_SCALE=\n",
-        "RZ_CPU_FACTOR=0\n",  # a factor must be > 0 (shared check)
-        "RZ_CPU_FACTOR=fast\n",
-        "RZ_GATE_JOBS=0\n",  # a whole number >= 1
-        "RZ_GATE_JOBS=24x\n",
-        "RZ_GATE_JOBS=\n",
-    ],
-)
-def test_bad_config_is_refused_and_writes_nothing(tmp_path, text):
-    env = _env(tmp_path)
-    _host_env(tmp_path, text)
-    r = _budget(tmp_path, env, ROOM)
+BAD_HOST_ENVS = [
+    "RZ_ROOMS_MEMORY_MAX=lots\n",  # not a size
+    "RZ_ROOMS_MEMORY_MAX=$(touch pwned)\n",  # parsed, never sourced
+    "RZ_ROOM_MEMORY_MAX=lots\n",  # per-room key, not a size
+    "RZ_ROOMS_MEMORY_HIGH=64G\nRZ_ROOMS_MEMORY_MAX=80G\n"
+    "RZ_ROOM_MEMORY_HIGH=12G\nRZ_ROOM_MEMORY_MAX=10G\n",  # room high > max
+    "RZ_ROOM_MEMORY_HIGH=9G\n",  # room high > its default max 5G
+    "RZ_ROOMS_MEMORY_HIGH=40G\nRZ_ROOMS_MEMORY_MAX=32G\n",  # high > max
+    "RZ_ROOMS_MEMORY_HIGH=9G\n",  # high > default max 8G
+    "RZ_GATE_SLOTS=0\n",
+    "RZ_TEST_BUDGET_SCALE=0\n",  # a scale must be > 0
+    "RZ_TEST_BUDGET_SCALE=0.0\n",
+    "RZ_TEST_BUDGET_SCALE=-1.5\n",
+    "RZ_TEST_BUDGET_SCALE=1.5x\n",
+    "RZ_TEST_BUDGET_SCALE=\n",
+    "RZ_CPU_FACTOR=0\n",  # a factor must be > 0 (shared check)
+    "RZ_CPU_FACTOR=fast\n",
+    "RZ_GATE_JOBS=0\n",  # a whole number >= 1
+    "RZ_GATE_JOBS=24x\n",
+    "RZ_GATE_JOBS=\n",
+]
+
+
+def test_bad_config_is_refused_and_writes_nothing(tmp_path):
+    def row(i, text):
+        root = tmp_path / f"row{i}"
+        root.mkdir()
+        _check_bad_config_is_refused_and_writes_nothing(root, text)
+
+    assert_rows(row, [(repr(r), (i, r)) for i, r in enumerate(BAD_HOST_ENVS)])
+
+
+def _check_bad_config_is_refused_and_writes_nothing(root, text):
+    env = _env(root)
+    _host_env(root, text)
+    r = _budget(root, env, ROOM)
     assert r.returncode != 0
     assert "host.env" in r.stderr
-    assert not (tmp_path / "units").exists()
-    assert not (tmp_path / "pwned").exists()
-    assert _budget(tmp_path, env, "--verify", ROOM).returncode != 0
+    assert not (root / "units").exists()
+    assert not (root / "pwned").exists()
+    assert _budget(root, env, "--verify", ROOM).returncode != 0
 
 
-@pytest.mark.parametrize("scale", ["1.5", "2", "0.75", "10"])
-def test_config_accepts_a_test_budget_scale(tmp_path, scale):
+GOOD_TEST_BUDGET_SCALES = ["1.5", "2", "0.75", "10"]
+
+
+def test_config_accepts_a_test_budget_scale(tmp_path):
     """AGAST #4138: RZ_TEST_BUDGET_SCALE is the gate's budget-check scale
     (run-gate.sh passes it on); the room budget ignores it."""
-    env = _env(tmp_path)
-    _host_env(tmp_path, HUBURGHT_ENV + f"RZ_TEST_BUDGET_SCALE={scale}\n")
-    r = _budget(tmp_path, env, ROOM)
+    def row(i, scale):
+        root = tmp_path / f"row{i}"
+        root.mkdir()
+        _check_config_accepts_a_test_budget_scale(root, scale)
+
+    assert_rows(row, [(r, (i, r)) for i, r in enumerate(GOOD_TEST_BUDGET_SCALES)])
+
+
+def _check_config_accepts_a_test_budget_scale(root, scale):
+    env = _env(root)
+    _host_env(root, HUBURGHT_ENV + f"RZ_TEST_BUDGET_SCALE={scale}\n")
+    r = _budget(root, env, ROOM)
     assert r.returncode == 0, r.stderr
-    assert _props(_paths(tmp_path)[0])["MemoryMax"] == "32G"
+    assert _props(_paths(root)[0])["MemoryMax"] == "32G"
 
 
 def test_remove_works_despite_a_bad_config(tmp_path):
@@ -594,28 +625,36 @@ def test_clear_room_memory_keeps_the_budget(tmp_path):
     assert _calls(tmp_path) == []
 
 
-@pytest.mark.parametrize(
-    "args, why",
-    [
-        (["12G", "10G"], "MemoryHigh=12G is above MemoryMax=10G"),
-        (["6G", "9G"], "above the ritz-rooms.slice MemoryMax=8G"),  # default slice
-        (["lots", "6G"], "size"),
-        (["4G", "$(touch pwned)"], "size"),
-        (["0", "6G"], "size"),
-        (["4G"], "usage"),
-        (["4G", "6G", "7G"], "usage"),
-    ],
-)
-def test_room_memory_refuses_bad_values_and_writes_nothing(tmp_path, args, why):
-    env = _env(tmp_path)
-    assert _budget(tmp_path, env, ROOM).returncode == 0
-    (tmp_path / "calls.log").unlink()
-    r = _budget(tmp_path, env, "--room-memory", ROOM, *args)
+BAD_ROOM_MEMORY_ARGS = [
+    (["12G", "10G"], "MemoryHigh=12G is above MemoryMax=10G"),
+    (["6G", "9G"], "above the ritz-rooms.slice MemoryMax=8G"),  # default slice
+    (["lots", "6G"], "size"),
+    (["4G", "$(touch pwned)"], "size"),
+    (["0", "6G"], "size"),
+    (["4G"], "usage"),
+    (["4G", "6G", "7G"], "usage"),
+]
+
+
+def test_room_memory_refuses_bad_values_and_writes_nothing(tmp_path):
+    def row(i, args, why):
+        root = tmp_path / f"row{i}"
+        root.mkdir()
+        _check_room_memory_refuses_bad_values_and_writes_nothing(root, args, why)
+
+    assert_rows(row, [(" ".join(r[0]), (i, *r)) for i, r in enumerate(BAD_ROOM_MEMORY_ARGS)])
+
+
+def _check_room_memory_refuses_bad_values_and_writes_nothing(root, args, why):
+    env = _env(root)
+    assert _budget(root, env, ROOM).returncode == 0
+    (root / "calls.log").unlink()
+    r = _budget(root, env, "--room-memory", ROOM, *args)
     assert r.returncode != 0
     assert why in r.stderr
-    assert not (tmp_path / "control").exists()
-    assert not (tmp_path / "pwned").exists()
-    assert _calls(tmp_path) == []
+    assert not (root / "control").exists()
+    assert not (root / "pwned").exists()
+    assert _calls(root) == []
 
 
 def test_room_memory_may_equal_the_slice_cap(tmp_path):
