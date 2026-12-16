@@ -145,7 +145,9 @@
 #                        virtio-gpu machine: an app asks for the GPU),
 #                        launch (the split session: Alt+` and `calc` in
 #                        prism-wm's launcher start calc floating, centred
-#                        at its fixed size, and 12*3 shows 36),
+#                        at its fixed size, and 12*3 shows 36; then each
+#                        M3 chord reaches prism-wm once and tiles,
+#                        focuses, moves or switches desktops),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
@@ -677,7 +679,7 @@ boot_gpu_grant() {
 }
 
 # The split session to its first prompt, then calc from prism-wm's
-# launcher (prism_m1.py launch).
+# launcher and every M3 chord (prism_m1.py launch).
 boot_launch() {
     local dir="$WORK/launch"
     mkdir -p "$dir"
@@ -1314,7 +1316,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
@@ -1323,12 +1325,12 @@ stage_launch() {
     fi
     if [ "$rc" -ne 0 ] && [ -f "$WORK/launch-serial.log" ]; then
         echo "----- launch boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|calc:|prismd: (placed|chord|surface|refused)|session: (launched|control)" \
+        grep -aE "prism-wm|calc:|prismd: (placed|chord|surface|refused|FocusSurface|Assign)|session: (launched|control)" \
             "$WORK/launch-serial.log" | tail -40 | sed 's/^/  launch: /' >&2
         tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36"
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops"
 }
 
 stage_prismd() {

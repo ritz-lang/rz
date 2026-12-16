@@ -1,0 +1,200 @@
+# wmd/desk: what prism-wm does with the panes prismd reports and the chords
+# it grabs.
+#
+# prismd tells the WM each pane as it appears and as it goes; the Desk gives
+# each a place in the session's tiling (session/tiling.ritz, the ten
+# desktops, their presets and their focus) and answers every event with the
+# messages that make prismd show it: Assign for the desktop and whether the
+# pane is drawn, Place for its tile, FocusSurface for the pane that has the
+# keyboard. A chord that opens a terminal answers with the split to ask the
+# session for; the pane itself opens when the terminal's surface arrives.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace, SurfaceRef }
+import input.chords { ChordAction }
+import prismd.switch { SwitchTo }
+import session.tiling { MAX_DESKTOP_PANES, TileChange, Tiling }
+import types.hints { SizeHints }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.desktops { transition_between }
+import wm.layout { Place, Preset }
+import wm.splits { SplitDir }
+
+# What a chord asks of the WM.
+pub enum Chorded
+    Terminal(SplitDir)              # ask the session for a terminal, split this way
+    Send(Vec<ClientMessage>)        # send prismd these, in order; maybe none
+    Ignored                         # a chord the Desk does not own
+
+# A tiled surface: the tiling's name for it and prismd's.
+struct Window
+    pane: SurfaceId
+    client: u32
+    surface: u32
+
+# The tiling, the windows it holds, and the terminals asked for whose
+# panes have not arrived.
+pub struct Desk
+    tiling: Tiling
+    windows: Vec<Window>
+    asked: Vec<SplitDir>
+
+impl Desk
+    # An empty Desk over `area`, the screen.
+    pub fn new(area: Rect) -> Desk
+        Desk {
+            tiling: Tiling.new(area),
+            windows: vec_new<Window>(),
+            asked: vec_new<SplitDir>(),
+        }
+
+    # The desktop shown, 0 for desktop 1.
+    pub fn active(self: @Desk) -> i64
+        self.tiling.active()
+
+    # How many panes the shown desktop holds.
+    pub fn shown_panes(self: @Desk) -> i64
+        self.tiling.count_on(self.tiling.active())
+
+    # The shown desktop's layout.
+    pub fn preset(self: @Desk) -> Preset
+        self.tiling.preset()
+
+    # The surface with the keyboard on the shown desktop, or None when it
+    # holds no pane.
+    pub fn focused(self: @Desk) -> Option<SurfaceRef>
+        let pane: SurfaceId = match self.tiling.focused()
+            Some(p) => p
+            None => return None
+        match self.window_holding(pane)
+            Some(i) =>
+                let window: Window = self.windows.get(i)
+                Some(SurfaceRef { client: window.client, surface: window.surface })
+            None => None
+
+    # Whether client `client`'s `surface` is one of the Desk's panes.
+    pub fn tiles(self: @Desk, client: u32, surface: u32) -> bool
+        self.window_of(client, surface).is_some()
+
+    # What chord `action` does.
+    pub fn chord(self: @&Desk, action: ChordAction) -> Chorded
+        match action.desktop()
+            Some(desktop) => return self.switch(desktop)
+            None => pass
+        match action
+            ChordAction.NewTerminal => self.ask(SplitDir.Columns)
+            ChordAction.NewTerminalBelow => self.ask(SplitDir.Rows)
+            ChordAction.CycleLayout => self.tiled(action)
+            ChordAction.NextPane => self.tiled(action)
+            ChordAction.PrevPane => self.tiled(action)
+            ChordAction.MovePaneLater => self.tiled(action)
+            ChordAction.MovePaneEarlier => self.tiled(action)
+            ChordAction.ToggleLauncher => Chorded.Ignored
+            ChordAction.ResizeMode => Chorded.Ignored
+            ChordAction.Quit => Chorded.Ignored
+            _ => unreachable("every desktop chord switched above")
+
+    # A terminal's split, unless the shown desktop is full.
+    fn ask(self: @&Desk, dir: SplitDir) -> Chorded
+        if self.shown_panes() >= MAX_DESKTOP_PANES
+            return Chorded.Send(vec_new<ClientMessage>())
+        self.asked.push(dir)
+        Chorded.Terminal(dir)
+
+    # A chord that cycles the layout, or moves the focus or a pane.
+    fn tiled(self: @&Desk, action: ChordAction) -> Chorded
+        match self.tiling.apply(action)
+            TileChange.Cycled(_) => Chorded.Send(self.arrange())
+            TileChange.Focused => Chorded.Send(self.arrange())
+            TileChange.Moved => Chorded.Send(self.arrange())
+            TileChange.Unchanged => Chorded.Send(vec_new<ClientMessage>())
+            _ => unreachable("a layout, focus or move chord only cycles, focuses or moves")
+
+    fn switch(self: @&Desk, desktop: i64) -> Chorded
+        let from: i64 = self.tiling.active()
+        if not self.tiling.switch_to(desktop)
+            return Chorded.Send(vec_new<ClientMessage>())
+        var switched: Vec<ClientMessage> = vec_new<ClientMessage>()
+        switched.push(SwitchTo.new(desktop, transition_between(from, desktop)).message())
+        Chorded.Send(self.arrange_after(switched))
+
+    # A pane appeared: tile it on the shown desktop, in the split the
+    # oldest asked-for terminal wanted, beside the focus when none was asked
+    # for. Nothing for a pane already tiled or a desktop already full.
+    pub fn mapped(self: @&Desk, client: u32, surface: u32) -> Vec<ClientMessage>
+        if self.tiles(client, surface)
+            return vec_new<ClientMessage>()
+        let dir: SplitDir = if self.asked.len() > 0 then self.asked.remove(0) else SplitDir.Columns
+        match self.tiling.open(dir)
+            Some(pane) =>
+                self.windows.push(Window { pane: pane, client: client, surface: surface })
+                self.arrange()
+            None => vec_new<ClientMessage>()
+
+    # A pane went: the others take its place.
+    pub fn gone(self: @&Desk, client: u32, surface: u32) -> Vec<ClientMessage>
+        let i: i64 = match self.window_of(client, surface)
+            Some(found) => found
+            None => return vec_new<ClientMessage>()
+        let window: Window = self.windows.remove(i)
+        let _closed: bool = self.tiling.close(window.pane)
+        self.arrange()
+
+    # A pane set the sizes it can draw at: a fixed one floats.
+    pub fn hinted(self: @&Desk, client: u32, surface: u32, hints: SizeHints) -> Vec<ClientMessage>
+        let i: i64 = match self.window_of(client, surface)
+            Some(found) => found
+            None => return vec_new<ClientMessage>()
+        if not self.tiling.set_hints(self.windows.get(i).pane, hints)
+            return vec_new<ClientMessage>()
+        self.arrange()
+
+    # The screen changed size.
+    pub fn resized(self: @&Desk, area: Rect) -> Vec<ClientMessage>
+        self.tiling.resize(area)
+        self.arrange()
+
+    # The shown desktop as prismd must have it: each pane assigned and,
+    # when drawn, placed; then the keyboard on the focused pane.
+    fn arrange(self: @Desk) -> Vec<ClientMessage>
+        self.arrange_after(vec_new<ClientMessage>())
+
+    # `first`, then the messages `arrange` sends.
+    fn arrange_after(self: @Desk, first: Vec<ClientMessage>) -> Vec<ClientMessage>
+        var out: Vec<ClientMessage> = first
+        let desktop: u32 = self.tiling.active() as u32
+        let places: Vec<Place> = self.tiling.places()
+        for k in 0..places.len()
+            let place: Place = places.get(k)
+            let i: i64 = match self.window_holding(place.surface())
+                Some(found) => found
+                None => continue
+            let window: Window = self.windows.get(i)
+            out.push(ClientMessage.Assign(SurfaceAssign {
+                client: window.client, surface: window.surface,
+                desktop: desktop, visible: place.visible(),
+            }))
+            if place.visible()
+                out.push(ClientMessage.Place(SurfacePlace {
+                    client: window.client, surface: window.surface, rect: place.rect(),
+                }))
+        match self.focused()
+            Some(f) => out.push(ClientMessage.FocusSurface(f))
+            None => pass
+        out
+
+    fn window_of(self: @Desk, client: u32, surface: u32) -> Option<i64>
+        for i in 0..self.windows.len()
+            let w: Window = self.windows.get(i)
+            if w.client == client and w.surface == surface
+                return Some(i)
+        None
+
+    fn window_holding(self: @Desk, pane: SurfaceId) -> Option<i64>
+        for i in 0..self.windows.len()
+            if self.windows.get(i).pane.raw() == pane.raw()
+                return Some(i)
+        None

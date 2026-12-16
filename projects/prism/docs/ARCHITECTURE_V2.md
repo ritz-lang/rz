@@ -205,6 +205,8 @@ SetSizeHint { surface, min, preferred, max }
 SetFrame { client, surface, rim, width, radius }   # from the window manager
 ClaimChords { mega }                # from the window manager: the grab table
 Place { client, surface, rect }     # from the window manager
+FocusSurface { client, surface }    # from the window manager
+Assign { client, surface, desktop, visible }   # from the window manager
 ```
 
 ### Server → client
@@ -222,6 +224,8 @@ SurfaceEnter / SurfaceLeave
 GrabChord { action, mods }          # to the WM only
 PointerEntered { client, surface }  # to the WM only
 ToplevelHint { client, surface, min, preferred, max }   # to the WM only
+PaneMapped { client, surface }      # to the WM only
+PaneGone { client, surface }        # to the WM only
 DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
 ```
@@ -231,6 +235,7 @@ SessionState { attached: bool }     # to displays that care
 | Role | Behaviour |
 |---|---|
 | `toplevel` | WM-managed, may be tiled or fullscreen |
+| `pane` | a toplevel the WM tiles: buffers the size of the screen, filling it until placed |
 | `fullscreen` | fills an output; greeter, kiosk, DOOM |
 | `popup` | positioned relative to a parent (menus, tooltips) |
 | `layer` | wallpaper, panels, greeter, launcher; not WM-managed |
@@ -345,14 +350,28 @@ does: `Ctrl-A Enter` opens a terminal and `Ctrl-A Q` logs out.
 `prismd` executes: it composites, applies transforms, and routes input.
 
 The `prism-wm` the session starts today (`src/prism_wm.ritz`) claims the
-chords under Alt and does two things with them. prismd forwards each
-toplevel's `SetSizeHint` to it as `ToplevelHint`; a fixed hint floats the
-window (`wmd/placer.ritz`, the layout tree's `floating_rect`) and the WM
-sends `Place`, which prismd applies by moving the surface and configuring
-it to the rect, within the buffers it granted. `` Alt+` `` shows the
-launcher (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen
-there goes to the session as `launch <id>` or `open <path>` on the WM's
-session-control line. The other chords reach it and do nothing yet.
+chords under Alt and acts on each of them. A terminal's surface has the
+`Pane` role: buffers the size of the screen, so the WM can give it any
+tile. prismd tells the WM each pane as it comes and goes (`PaneMapped`,
+`PaneGone`; a WM that connects late hears of the panes already up), and
+the WM's Desk (`wmd/desk.ritz`, over `session/tiling.ritz`: the layout
+tree, the ten desktops and their focus, as v1 has them) answers every
+pane and every chord with the messages that show it: `Assign` puts a pane
+on a desktop and says whether it is drawn (`full` draws one), `Place`
+gives it its tile, which prismd applies by moving the surface and
+configuring it to the rect within the buffers it granted, and
+`FocusSurface` gives it the keyboard. `Alt+Enter` and `Alt+Shift+Enter`
+ask the session for `launch prismterm` on the WM's session-control line,
+and the pane joins the tree, beside or below the focus, when its surface
+arrives; a desktop chord sends `SwitchTo` before the new desktop's panes.
+prismd forwards each toplevel's `SetSizeHint` as `ToplevelHint`; a fixed
+hint floats the window, a pane through the Desk and any other toplevel
+through `wmd/placer.ritz`. `` Alt+` `` shows the launcher
+(`wm/launcher.ritz`) on a surface of the WM's own; the row chosen there
+goes to the session as `launch <id>` or `open <path>`. Every one of these
+messages is the WM's alone: prismd refuses it from any other connection.
+`Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
+nothing in this session yet.
 
 ### Layout tree
 
@@ -382,9 +401,10 @@ outside the tree (see "Size hints").
 Ten workspaces, each with its own tree and focus. Switching sends
 `SwitchTo(desktop, transition)` to `prismd`, which owns the execution:
 
-- each workspace is a scene subtree: the WM puts a surface in one with
-  `SetDesktop(surface, desktop)`, and a surface in none (a layer, the
-  cursor) is drawn on every desktop;
+- each workspace is a scene subtree: the WM puts a client's surface in one
+  with `Assign(client, surface, desktop, visible)` (a client may put its
+  own with `SetDesktop(surface, desktop)`), and a surface in none (a layer,
+  the cursor) is drawn on every desktop;
 - a transition is a transform on the outgoing and incoming subtrees;
 - a 2D slide, fade or both moves the two subtrees' transforms;
 - the carousel (`prismd/carousel.ritz`, the WM's default) renders each

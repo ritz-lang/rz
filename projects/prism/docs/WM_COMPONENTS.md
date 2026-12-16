@@ -3,7 +3,7 @@
 Status: **design (T0), decided.** §8 records the decisions; T1-T3 (§7)
 build on them.
 
-This is prism-wm (`src/wm/`, `src/prismd/wm.ritz`), Prism's window manager,
+This is prism-wm (`src/prism_wm.ritz`, `src/wmd/`, `src/wm/`), Prism's window manager,
 extended with two things it doesn't have today: apps that are
 [Iris](../../iris/docs/DESIGN.md) components in their own processes, and a
 workspace laid out by Iris's own flex engine. The WM decides where every
@@ -65,9 +65,11 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
    launches it as its entry says: a `direct` app is spawned with its
    registered role rather than under a terminal (T3).
 3. **Spawn.** prism-session starts `exec` with an explicit capability list
-   (#5550): one display channel, a role grant of `toplevel`. prismd learns
-   the grant through `Contract.connect`
-   ([`prismd/wm.ritz`](../src/prismd/wm.ritz)), which refuses any other role.
+   (#5550): one display channel and its grants. prismd learns them with
+   the channel ([`prismd/peers.ritz`](../src/prismd/peers.ritz)'s
+   `ClientEnd`): whether a layer it creates covers the output, and whether
+   it holds the WM authority that `Place`, `FocusSurface`, `Assign`,
+   `SwitchTo`, `SetFrame` and `ClaimChords` need.
 4. **Create.** The runner sends `Connect`, `CreateSurface(app_id, title,
    Toplevel, width, height, flags)` with its preferred size, then
    `SetSizeHint` (§4). The surface exists but isn't shown. `flags` has
@@ -328,7 +330,7 @@ Decided by Aaron on 2026-12-05.
 
 | # | Question | Decision |
 |---|---|---|
-| D1 | The name (#5880): `projects/tempest` is the browser | **Tempest stays the browser; the WM is prism-wm.** The code stays in `prism/src/wm` and `prism/src/prismd/wm.ritz`. |
+| D1 | The name (#5880): `projects/tempest` is the browser | **Tempest stays the browser; the WM is prism-wm.** The code stays in `prism/src/wm` and `prism/src/wmd`. |
 | D2 | Chrome: who draws it | **The WM** (§5): close must work when the app is hung, and non-Iris clients need chrome too. `CreateSurface` gets a reserved `flags` field for a later client opt-out; it also carries the modal flag (#5895). |
 | D3 | How an app states its size | **Iris measures the app**, with `App<M>.resize() -> Resize`, plus an optional preferred size in theme units, never pixels, for text-heavy apps (§4). It adds defaulted methods to the signed-off `App<M>` (DESIGN.md §4.1), so Iris's §4 gets them in T3. |
 | D4 | What `Close` does to an app | **The app may intercept it** with `on_close`. The runner acks the request at once; no ack within about 2 s means hung, and the WM offers a force-quit; a second close click while a prompt shows offers it too. An app waiting at a prompt is never killed (§5.1). |

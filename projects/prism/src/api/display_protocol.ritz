@@ -36,6 +36,8 @@
 #   SetTextAnchor  u32 surface, bool composing, Rect anchor (only when composing)
 #   ClaimChords    u32 mega
 #   Place          u32 client, u32 surface, Rect rect
+#   FocusSurface   u32 client, u32 surface
+#   Assign         u32 client, u32 surface, u32 desktop, bool visible
 #
 # Server messages ("Server -> client"):
 #
@@ -57,6 +59,8 @@
 #   PointerEntered u32 client, u32 surface
 #   CloseAcked     u32 client, u32 surface
 #   ToplevelHint   u32 client, u32 surface, then SetSizeHint's six u32s
+#   PaneMapped     u32 client, u32 surface
+#   PaneGone       u32 client, u32 surface
 #
 # CreateSurface carries the client-chosen surface id: every later message
 # names a surface, and the server has no separate reply to assign one.
@@ -87,8 +91,14 @@
 # prismd consumes those chords and sends the WM a GrabChord for each. Place
 # puts a client's toplevel, named as SetFrame names it, at `rect` on the
 # screen; prismd configures the surface to the rect's size when its buffers
-# hold it. ToplevelHint tells the WM the size hint a client set on a
-# toplevel, so the WM can place it.
+# hold it. A Pane is a toplevel whose buffers hold the whole screen, as a
+# Fullscreen's do, so the WM can place it at any tile; until it does it fills
+# the screen. ToplevelHint tells the WM the size hint a client set on a
+# toplevel, so the WM can place it. FocusSurface gives a client's surface the
+# keyboard focus and Assign puts it on a desktop and says whether it is
+# drawn; both name the surface as Place does, and both are the WM's alone.
+# PaneMapped and PaneGone tell the WM a pane was created and that it went,
+# so it can tile each.
 
 import ritzlib.endian {
     endian_read_u32_le, endian_read_u64_le, endian_write_u32_le,
@@ -156,6 +166,8 @@ const OP_CLOSE_ACK: u8 = 15
 const OP_SET_TEXT_ANCHOR: u8 = 16
 const OP_CLAIM_CHORDS: u8 = 17
 const OP_PLACE: u8 = 18
+const OP_FOCUS_SURFACE: u8 = 19
+const OP_ASSIGN: u8 = 20
 
 const OP_WELCOME: u8 = 1
 const OP_CREATE_BUFFER: u8 = 2
@@ -174,6 +186,8 @@ const OP_DISPLAY_CHANGED: u8 = 14
 const OP_POINTER_ENTERED: u8 = 15
 const OP_CLOSE_ACKED: u8 = 16
 const OP_TOPLEVEL_HINT: u8 = 17
+const OP_PANE_MAPPED: u8 = 18
+const OP_PANE_GONE: u8 = 19
 
 const RECT_WIRE_BYTES: i64 = 16
 
@@ -202,6 +216,7 @@ pub enum Role: u8
     Popup = 3
     Layer = 4
     Cursor = 5
+    Pane = 6                    # a toplevel the WM tiles: buffers the size of the screen
 
 impl Role
     # The role a wire byte names, or None.
@@ -212,6 +227,7 @@ impl Role
             3 => Some(Role.Popup)
             4 => Some(Role.Layer)
             5 => Some(Role.Cursor)
+            6 => Some(Role.Pane)
             _ => None
 
 # --- Client -> server ---
@@ -299,6 +315,18 @@ pub struct SurfacePlace
     surface: u32                # that client's id for it
     rect: Rect                  # on the screen, in pixels
 
+# A client's surface, named as the WM names it.
+pub struct SurfaceRef
+    client: u32                 # the surface's client, as PointerEntered names it
+    surface: u32                # that client's id for it
+
+# Puts a client's surface on a desktop, drawn or kept out of the scene.
+pub struct SurfaceAssign
+    client: u32
+    surface: u32
+    desktop: u32
+    visible: bool
+
 # One message a client sends to prismd.
 pub enum ClientMessage
     Connect(Connect)
@@ -319,6 +347,8 @@ pub enum ClientMessage
     SetTextAnchor(TextAnchor)
     ClaimChords(u32)            # the mega key's modifier bits
     Place(SurfacePlace)
+    FocusSurface(SurfaceRef)
+    Assign(SurfaceAssign)
 
 # --- Server -> client ---
 
@@ -425,6 +455,8 @@ pub enum ServerMessage
     PointerEntered(PointerEntered)
     CloseAcked(CloseAcked)
     ToplevelHint(ToplevelHint)
+    PaneMapped(SurfaceRef)
+    PaneGone(SurfaceRef)
 
 # The size hint a client set on its toplevel, for the WM.
 pub struct ToplevelHint
@@ -596,6 +628,16 @@ pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u32(p.client)?
             w.put_u32(p.surface)?
             w.put_rect(p.rect)?
+        ClientMessage.FocusSurface(f) =>
+            w.put_u8(OP_FOCUS_SURFACE)?
+            w.put_u32(f.client)?
+            w.put_u32(f.surface)?
+        ClientMessage.Assign(a) =>
+            w.put_u8(OP_ASSIGN)?
+            w.put_u32(a.client)?
+            w.put_u32(a.surface)?
+            w.put_u32(a.desktop)?
+            w.put_bool(a.visible)?
     Ok(w.at)
 
 # The frame `msg` encodes to, written into `out`; its length.
@@ -677,6 +719,14 @@ pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError
             w.put_u32(h.client)?
             w.put_u32(h.surface)?
             w.put_hints(@h.hints)?
+        ServerMessage.PaneMapped(m) =>
+            w.put_u8(OP_PANE_MAPPED)?
+            w.put_u32(m.client)?
+            w.put_u32(m.surface)?
+        ServerMessage.PaneGone(g) =>
+            w.put_u8(OP_PANE_GONE)?
+            w.put_u32(g.client)?
+            w.put_u32(g.surface)?
     Ok(w.at)
 
 # --- Decoding ---
@@ -880,6 +930,18 @@ pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
                 surface: r.read_u32()?,
                 rect: r.read_rect()?,
             })
+        OP_FOCUS_SURFACE =>
+            ClientMessage.FocusSurface(SurfaceRef {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+            })
+        OP_ASSIGN =>
+            ClientMessage.Assign(SurfaceAssign {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+                desktop: r.read_u32()?,
+                visible: r.read_bool()?,
+            })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
     if not r.done()
@@ -972,6 +1034,16 @@ pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
                 client: r.read_u32()?,
                 surface: r.read_u32()?,
                 hints: r.read_hints()?,
+            })
+        OP_PANE_MAPPED =>
+            ServerMessage.PaneMapped(SurfaceRef {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
+            })
+        OP_PANE_GONE =>
+            ServerMessage.PaneGone(SurfaceRef {
+                client: r.read_u32()?,
+                surface: r.read_u32()?,
             })
         _ =>
             return Err(ProtocolError.UnknownOp(op))
