@@ -38,7 +38,7 @@ PINS: dict[str, tuple[int, int]] = {
     "cstr.ritz": (0, 1),
     "gvec.ritz": (1, 3),     # as_str
     "iovec.ritz": (0, 1),
-    "memory.ritz": (0, 11),
+    "memory.ritz": (0, 12),  # + Allocator.calloc
     "span.ritz": (0, 2),
     "str.ritz": (0, 7),
     "string.ritz": (0, 1),

@@ -8,21 +8,22 @@ Milestone M1.3 (#1830) is "done when ritz-metrics on ritz1/src shows: no fn
 <= 40, no silent capacity limits".  None of those was a gate before this.
 
 A metric may improve; it may not get worse.  Improvements pass (so a good
-change is never blocked) and need no record.  A deliberate feature cost is
-accepted by `--update`, which writes **only that ticket's raised metrics** to
-`ratchet_accept/<ticket>.json`; the shared baseline blob is left untouched.
+change is never blocked) and `--update` records them: it lowers the shared
+baseline blob to the floor the tree measures, so the slack an improvement
+leaves cannot be spent by a later regression.  A deliberate feature cost is
+accepted by `--update` too, which writes **only that ticket's raised metrics**
+to `ratchet_accept/<ticket>.json`; a raise never touches the shared blob.
 One file per ticket is the repo's merge-magnet idiom (AGAST #3963): two rooms
 that both accept a cost, even on the same metric, add different files and
 cherry-pick in either order without rebasing.  Acceptances are *deltas*, so
 the train's gate can budget their superposition (base + d1 + d2) rather than
-the weaker max(v1, v2).  The allowance is monotonic: improvements are not
-written back, so a deliberate edit is needed to tighten it.  A regression
+the weaker max(v1, v2).  A regression
 outside the allowance exits 1 and names the metric, the baseline and the
 measured value.  An in-flight room running the old `--update` still writes a
 valid baseline blob, which is read as the base (AGAST #4447 trap 3).
 
     ritz1_ratchet.py                     # compare this tree to the allowance
-    ritz1_ratchet.py --update            # accept this tree's raised metrics
+    ritz1_ratchet.py --update            # record this tree's raises and improvements
     ritz1_ratchet.py --measured FILE     # compare a saved measurement
     ritz1_ratchet.py --src DIR --metrics PATH
     ritz1_ratchet.py --accept-dir DIR --ticket 4447
@@ -315,6 +316,40 @@ def acceptance_deltas(measured: dict, allowance: dict) -> dict:
     return out
 
 
+def lowered_baseline(baseline: dict, allowance: dict, measured: dict) -> dict:
+    """`baseline` with every improvement the tree measures recorded in it.
+
+    Each metric measured below its allowance falls by the difference, so
+    base + the acceptances' deltas is the measured floor and an acceptance
+    keeps meaning the same feature cost.  A long fn or large file the tree no
+    longer has leaves the base, as does a module that left the cycle.  Equal
+    to `baseline` when nothing improved.
+    """
+    doc = json.loads(json.dumps(baseline))
+    base_scalars = doc.get("scalars", {})
+    for name in SCALARS:
+        allowed = allowance.get("scalars", {}).get(name)
+        m = measured.get("scalars", {}).get(name)
+        if name in base_scalars and allowed is not None and m is not None and m < allowed:
+            base_scalars[name] = max(0, base_scalars[name] - (allowed - m))
+    for key in ("long_fns", "large_files"):
+        table = doc.get(key, {})
+        allowed_map = allowance.get(key, {})
+        measured_map = measured.get(key, {})
+        for item in list(table):
+            m = measured_map.get(item)
+            if m is None:
+                del table[item]
+            elif m < allowed_map.get(item, table[item]):
+                table[item] = max(0, table[item] - (allowed_map[item] - m))
+    if "cycle_module_names" in doc:
+        still = set(measured.get("cycle_module_names", []))
+        doc["cycle_module_names"] = sorted(
+            n for n in doc["cycle_module_names"] if n in still
+        )
+    return doc
+
+
 def _ticket_slug(explicit: str | None = None) -> str | None:
     """The file stem for this acceptance: an explicit ticket, else the room.
 
@@ -338,7 +373,7 @@ def compare(measured: dict, baseline: dict) -> list[Finding]:
     """Every place the tree moved against the baseline.
 
     Regressions are failures unless this ticket's acceptance covers them;
-    improvements are reported and need no record.  Equal metrics produce
+    improvements pass and are reported, for `--update` to record.  Equal metrics produce
     nothing.
     """
     out: list[Finding] = []
@@ -367,7 +402,7 @@ def compare(measured: dict, baseline: dict) -> list[Finding]:
                     b,
                     m,
                     f"{name} improved: baseline {b}, measured {m}; "
-                    "improvements need no record",
+                    "record it with --update",
                 )
             )
 
@@ -383,7 +418,7 @@ def compare(measured: dict, baseline: dict) -> list[Finding]:
                         item,
                         b,
                         None,
-                        f"{item} is now at most {unit}; improvements need no record",
+                        f"{item} is now at most {unit}; record it with --update",
                     )
                 )
             elif b is None:
@@ -414,7 +449,7 @@ def compare(measured: dict, baseline: dict) -> list[Finding]:
                         b,
                         m,
                         f"{item} improved: baseline {b}, measured {m}; "
-                        "improvements need no record",
+                        "record it with --update",
                     )
                 )
 
@@ -442,7 +477,7 @@ def compare(measured: dict, baseline: dict) -> list[Finding]:
                 name,
                 sorted(base_cycle),
                 sorted(meas_cycle),
-                f"`{name}` left the import cycle; improvements need no record",
+                f"`{name}` left the import cycle; record it with --update",
             )
         )
     return out
@@ -487,7 +522,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--update",
         action="store_true",
-        help="accept this tree's raised metrics in its own per-ticket file",
+        help="accept this tree's raised metrics in its own per-ticket file and "
+        "lower the baseline to its improved ones",
     )
     args = ap.parse_args(argv)
 
@@ -511,6 +547,10 @@ def main(argv: list[str] | None = None) -> int:
         slug = _ticket_slug(args.ticket)
         own = args.accept_dir / f"{slug}.json" if slug else None
         recomputed = effective_baseline(baseline, acceptances, exclude=own)
+        lowered = lowered_baseline(baseline, recomputed, measured)
+        if lowered != baseline:
+            args.baseline.write_text(json.dumps(lowered, indent=1, sort_keys=True) + "\n")
+            print(f"lowered {args.baseline} to the measured floor")
         deltas = acceptance_deltas(measured, recomputed)
         if not deltas:
             print("no metric raised above its allowance; nothing to accept")

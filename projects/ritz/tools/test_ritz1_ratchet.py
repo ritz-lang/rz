@@ -234,7 +234,7 @@ def test_better_scalar_passes_and_reports_the_improvement():
     msg = findings[0].detail
     assert "ptr_len_param_pair" in msg
     assert "916" in msg and "900" in msg
-    assert "no record" in msg
+    assert "--update" in msg  # how to record it
 
 
 def test_long_fn_growing_regresses_names_the_fn():
@@ -334,6 +334,64 @@ def test_main_exit_0_on_improvement_without_touching_baseline(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# --update records an improvement: the base falls to the floor the tree
+# measures, so a later regression back up to the old figure is caught.
+# --------------------------------------------------------------------------
+
+
+# Each row: what the tree measures, an acceptance already committed, then
+# the base's figures and this ticket's acceptance after --update.
+_LOWER_ROWS = (
+    ("an improved scalar falls to the measured floor",
+     _baseline(scalars={"i32_as_bool": 1600}), None,
+     {("scalars", "i32_as_bool"): 1600, ("scalars", "cstr_literal"): 6763}, None),
+    ("under an acceptance the base falls by the improvement, so base + delta "
+     "is the floor",
+     _baseline(scalars={"cstr_literal": 6770}), {"scalars": {"cstr_literal": 10}},
+     {("scalars", "cstr_literal"): 6760}, None),
+    ("a fixed long fn leaves, a large file shrinks, the cycle shrinks",
+     _baseline(long_fns={}, large_files={"hand": 3500}, cycle_module_names=["a"]),
+     None,
+     {("long_fns",): {}, ("large_files",): {"hand": 3500},
+      ("cycle_module_names",): ["a"]}, None),
+    ("a raise is accepted and an improvement recorded in one run",
+     _baseline(scalars={"i32_as_bool": 1600, "cstr_literal": 6765}), None,
+     {("scalars", "i32_as_bool"): 1600, ("scalars", "cstr_literal"): 6763},
+     {"cstr_literal": 2}),
+)
+
+
+def test_update_lowers_the_base_to_the_measured_floor(tmp_path):
+    """--update records an improvement, so a later regression back up to the
+    old figure is caught; the rest of the blob (its notes) is kept."""
+    for i, (why, measured, accepted, base_after, own_after) in enumerate(_LOWER_ROWS):
+        row = tmp_path / str(i)
+        row.mkdir()
+        bpath = row / "baseline.json"
+        _write_baseline(bpath, {**_baseline(), "notes": ["kept"]})
+        adir = row / "ratchet_accept"
+        if accepted:
+            _accept(adir / "4324.json", accepted)
+        mpath = row / "measured.json"
+        mpath.write_text(json.dumps(measured))
+        rc = main(["--measured", str(mpath), "--baseline", str(bpath),
+                   "--accept-dir", str(adir), "--ticket", "4447", "--update"])
+        assert rc == 0, why
+        doc = load_baseline(bpath)
+        assert doc["notes"] == ["kept"], why
+        for path, want in base_after.items():
+            got = doc
+            for key in path:
+                got = got[key]
+            assert got == want, (why, path)
+        own = adir / "4447.json"
+        got_own = json.loads(own.read_text())["scalars"] if own.exists() else None
+        assert got_own == own_after, why
+        allowance = effective_baseline(doc, load_acceptances(adir))
+        assert compare(measured, allowance) == [], why
+
+
+# --------------------------------------------------------------------------
 # One acceptance file per ticket: the shared blob is the base
 # and is never rewritten by a room, so two rooms raising the same metric touch
 # different files and cherry-pick in either order.  This is the repo's
@@ -407,31 +465,6 @@ def test_update_records_a_raise_as_a_delta_not_the_absolute_value(tmp_path):
     assert json.loads((adir / "4447.json").read_text())["scalars"] == {
         "ptr_len_param_pair": 8
     }
-
-
-def test_update_with_no_raise_writes_no_acceptance(tmp_path):
-    bpath = tmp_path / "baseline.json"
-    _write_baseline(bpath, _baseline())
-    adir = tmp_path / "ratchet_accept"
-    mpath = tmp_path / "measured.json"
-    mpath.write_text(json.dumps(_baseline(scalars={"ptr_len_param_pair": 900})))
-    assert (
-        main(
-            [
-                "--measured",
-                str(mpath),
-                "--baseline",
-                str(bpath),
-                "--accept-dir",
-                str(adir),
-                "--ticket",
-                "4447",
-                "--update",
-            ]
-        )
-        == 0
-    )
-    assert not adir.exists() or not list(adir.glob("*.json"))
 
 
 def test_re_running_update_rewrites_this_tickets_file_not_a_second_one(tmp_path):

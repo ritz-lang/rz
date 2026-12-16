@@ -57,5 +57,5 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
     assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 144}
     assert tree["ptr-len-param"] == {"violations": 0, "exempt": 32}
-    assert tree["null-return"] == {"violations": 0, "exempt": 9}
+    assert tree["null-return"] == {"violations": 0, "exempt": 10}  # + Allocator.calloc
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}
