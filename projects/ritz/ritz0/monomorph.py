@@ -1468,7 +1468,10 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                     struct_name = self.struct_instantiations[key]
                 return rast.StructLit(expr.span, struct_name, new_fields, type_args=[])
 
-            return rast.StructLit(expr.span, struct_name, new_fields, type_args=expr.type_args)
+            # The built-in Span is no generic struct here, but its args are
+            # the impl's as much as a declared one's are.
+            return rast.StructLit(expr.span, struct_name, new_fields,
+                                  type_args=[subst.apply(t) for t in expr.type_args])
 
         elif isinstance(expr, rast.BinOp):
             return rast.BinOp(expr.span, expr.op,
