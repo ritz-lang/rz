@@ -3,22 +3,22 @@
 # The process has one exchange with netd. Its calls never wait; `wait`
 # wakes netd for the requests made and parks on the exchange (ShmWait).
 
-import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
-import ritzlib.net_record { net_addr_into }
+import ritzlib.net_record { net_addr_into, net_info_into }
 import ritzlib.option { Option }
 import ritzlib.span { span_of_bytes }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 
-import driver_abi.link { NetAddr }
-import libnet.client {
-    BindResult, CloseResult, NetExchange, RecvResult, SendResult, TcpAcceptOutcome,
-    TcpConnectOutcome, TcpListenOutcome, TcpReadOutcome, TcpRequestOutcome, TcpWriteOutcome,
-}
+import driver_abi.link { NetAddr, NetInfo }
+import libnet.client { NetExchange }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.session { ParkNotice, Session }
-import lib.netcall { Inet4, EBADF, errno_of }
-import lib.netsvc { Got, Incoming, Listening, NetLink, ReadOnce, Step }
+import lib.exlink {
+    ex_tcp_accept, ex_tcp_connect, ex_tcp_listen, ex_tcp_read, ex_tcp_shutdown, ex_tcp_write,
+    ex_udp_bind, ex_udp_close, ex_udp_recv, ex_udp_send,
+}
+import lib.netcall { Inet4 }
+import lib.netsvc { Incoming, Listening, NetLink, ReadOnce, Step }
 
 const LEASE_POLL_MS: i32 = 50
 
@@ -41,6 +41,13 @@ fn lease() -> Option<NetAddr>
             None
         Err(_) => None
 
+# The MTU of the link netd drives, or None while no driver has published one.
+pub fn link_mtu() -> Option<u32>
+    var record: NetInfo
+    match net_info_into(span_of_bytes<NetInfo>(@&record))
+        Ok(_) => Some(record.mtu)
+        Err(_) => None
+
 # The lease's first DNS server, if netd holds a lease that names one.
 pub fn lease_dns_server() -> Option<[4]u8>
     match lease()
@@ -59,15 +66,6 @@ pub fn network_up(wait_ms: i64) -> bool
         if now_millis() >= until
             return false
         sleep_ms(LEASE_POLL_MS)
-
-fn socket_addr(addr: Inet4) -> SocketAddr
-    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(addr.ip)), addr.port)
-
-# `addr` as an IPv4 address and port; an IPv6 peer reads as 0.0.0.0.
-fn inet4_of(addr: SocketAddr) -> Inet4
-    match addr.ip()
-        IpAddr.V4(v) => Inet4 { ip: v.octets(), port: addr.port() }
-        IpAddr.V6(_) => Inet4 { ip: [0, 0, 0, 0], port: addr.port() }
 
 [[target_os = "harland"]]
 fn open_session() -> Option<Session>
@@ -131,75 +129,37 @@ impl NetLink for HarlandLink
         park_session(@self.session, self.exchange.take_published(), span, writer)
 
     fn tcp_connect(self: @&HarlandLink, peer: Inet4) -> Step
-        match self.exchange.tcp_connect(socket_addr(peer))
-            TcpConnectOutcome.Connected(h) => Step.Done(h as i64)
-            TcpConnectOutcome.Pending => Step.Later
-            TcpConnectOutcome.Failed(e) => Step.Failed(errno_of(e))
+        ex_tcp_connect(@&self.exchange, peer)
 
     fn tcp_read(self: @&HarlandLink, handle: u32, out: [u8]) -> ReadOnce
-        match self.exchange.tcp_read(handle, out)
-            TcpReadOutcome.Data(n) => ReadOnce.Got(Got { n: n, from: Inet4.any() })
-            TcpReadOutcome.Eof => ReadOnce.Got(Got { n: 0, from: Inet4.any() })
-            TcpReadOutcome.Empty => ReadOnce.Nothing
-            TcpReadOutcome.Failed(e) => ReadOnce.Failed(errno_of(e))
+        ex_tcp_read(@&self.exchange, handle, out)
 
     fn tcp_write(self: @&HarlandLink, handle: u32, bytes: [u8]) -> Step
-        match self.exchange.tcp_write(handle, bytes)
-            TcpWriteOutcome.Written(n) => Step.Done(n)
-            TcpWriteOutcome.Failed(e) => Step.Failed(errno_of(e))
+        ex_tcp_write(@&self.exchange, handle, bytes)
 
     fn tcp_shutdown(self: @&HarlandLink, handle: u32) -> Step
-        match self.exchange.tcp_shutdown(handle)
-            TcpRequestOutcome.Sent => Step.Done(0)
-            TcpRequestOutcome.Pending => Step.Later
-            TcpRequestOutcome.Failed(e) => Step.Failed(errno_of(e))
+        ex_tcp_shutdown(@&self.exchange, handle)
 
     fn tcp_release(self: @&HarlandLink, handle: u32)
         self.exchange.tcp_release(handle)
 
     fn tcp_listen(self: @&HarlandLink, local: Inet4) -> Listening
-        match self.exchange.tcp_listen(socket_addr(local))
-            TcpListenOutcome.Bound(h, bound) => Listening.Bound(h, bound.port())
-            TcpListenOutcome.Pending => Listening.Later
-            TcpListenOutcome.Failed(e) => Listening.Failed(errno_of(e))
+        ex_tcp_listen(@&self.exchange, local)
 
     fn tcp_accept(self: @&HarlandLink, listener: u32) -> Incoming
-        match self.exchange.tcp_accept(listener)
-            TcpAcceptOutcome.Accepted(h, peer) => Incoming.Conn(h, inet4_of(peer))
-            TcpAcceptOutcome.Pending => Incoming.Nothing
-            TcpAcceptOutcome.Failed(e) => Incoming.Failed(errno_of(e))
+        ex_tcp_accept(@&self.exchange, listener)
 
     fn udp_bind(self: @&HarlandLink, port: u16) -> Step
-        match self.exchange.net_bind(port)
-            BindResult.Bound(h) => Step.Done(h as i64)
-            BindResult.Pending => Step.Later
-            BindResult.Err(code) => Step.Failed(code as i64)
+        ex_udp_bind(@&self.exchange, port)
 
     fn udp_send(self: @&HarlandLink, handle: u32, bytes: [u8], to: Inet4) -> Step
-        match self.exchange.net_send_to(handle, bytes, to.ip, to.port, None)
-            SendResult.Sent => Step.Done(bytes.len)
-            SendResult.Pending => Step.Later
-            SendResult.Err(code) => Step.Failed(code as i64)
-            SendResult.BadF => Step.Failed(EBADF)
+        ex_udp_send(@&self.exchange, handle, bytes, to, link_mtu())
 
     fn udp_recv(self: @&HarlandLink, handle: u32, out: [u8]) -> ReadOnce
-        match self.exchange.net_recv_from(handle, @&self.dgram)
-            RecvResult.Datagram(d) =>
-                let len: i64 = d.length as i64
-                let n: i64 = if len < out.len then len else out.len
-                for i in 0..n
-                    out[i] = self.dgram[i]
-                ReadOnce.Got(Got { n: n, from: Inet4 { ip: d.addr.v4_octets(), port: d.port } })
-            RecvResult.Empty => ReadOnce.Nothing
-            RecvResult.Err(code) => ReadOnce.Failed(code as i64)
-            RecvResult.BadF => ReadOnce.Failed(EBADF)
+        ex_udp_recv(@&self.exchange, handle, @&self.dgram, out)
 
     fn udp_close(self: @&HarlandLink, handle: u32) -> Step
-        match self.exchange.net_close(handle)
-            CloseResult.Closed => Step.Done(0)
-            CloseResult.Pending => Step.Later
-            CloseResult.Err(code) => Step.Failed(code as i64)
-            CloseResult.BadF => Step.Failed(EBADF)
+        ex_udp_close(@&self.exchange, handle)
 
     fn detach(self: @&HarlandLink)
         if self.attached

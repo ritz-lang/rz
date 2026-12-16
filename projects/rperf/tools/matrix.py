@@ -754,6 +754,7 @@ class Row:
     topology: str
     correctness_only: bool = False
     tcg_cpu: str | None = None      # the row runs under TCG with this CPU
+    lx_net: str | None = None       # the lx tier (LX_NET) the row's guest sockets take
 
 
 ROWS = (
@@ -764,7 +765,10 @@ ROWS = (
         "two guests, dgram NICs through tools/l2_bridge, virtio-net + IOMMU"),
     Row("native-lx", "Harland native ↔ lx guest", "1g",
         "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
-        correctness_only=True, tcg_cpu=LX_TCG_CPU),
+        correctness_only=True, tcg_cpu=LX_TCG_CPU, lx_net="1g"),
+    Row("native-lx-2g", "Harland native ↔ lx guest", "2g",
+        "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
+        correctness_only=True, tcg_cpu=LX_TCG_CPU, lx_net="2g"),
 )
 ROW_BY_KEY = {r.key: r for r in ROWS}
 
@@ -773,10 +777,11 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
     runs: list[dict] = []
     bridge = L2Bridge(b) if row.key == "harland-harland" else None
     shell = None
-    if row.key == "native-lx":
+    if row.lx_net is not None:
         assert row.tcg_cpu is not None
         try:
-            shell = ShellGuest(b, "native-lx", "tcg", row.tcg_cpu)
+            shell = ShellGuest(b, row.key, "tcg", row.tcg_cpu)
+            shell.run(f"export LX_NET={row.lx_net}", 30)
         except RunFailed as e:
             b.note(f"FAIL: {e}")
             return [{"direction": "-", "mode": m, "status": "fail", "client": None, "why": str(e)} for m in modes]
@@ -788,7 +793,7 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
                     got = run_linux_loopback(b, mode)
                 elif row.key == "harland-linux":
                     got = run_harland_linux(b, mode)
-                elif row.key == "native-lx":
+                elif row.lx_net is not None:
                     assert shell is not None
                     got = run_native_lx(b, mode, shell)
                 else:

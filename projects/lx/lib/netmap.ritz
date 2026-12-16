@@ -1,0 +1,189 @@
+# netmap: the guest's sockets over netd's exchange mapped into guest
+# physical memory (NETWORK_FASTPATH.md section 3, tier 2g).
+#
+# lxk posts OP_NET_MAP once. /bin/linux attaches to netd, maps the
+# exchange region at EXCHANGE_GPA and a private page run for lxk's socket
+# state at NET_STATE_GPA, and answers with a MapRecord. From then lxk serves
+# each staged socket call itself (lib.netsvc over a GuestLink): requests go
+# onto the request ring and events come off the event ring in guest memory,
+# with no exit. The one hypercall is the wake (Doorbell.ring), made only
+# when netd has said it is parked. A refused map leaves the guest on the
+# hypercall path (1g).
+
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+
+import libnet.client { NetExchange }
+import libnet.ring { AppBytes, app_ev_ring, app_req_ring, app_service_parked }
+import lib.exlink {
+    ex_tcp_accept, ex_tcp_connect, ex_tcp_listen, ex_tcp_read, ex_tcp_shutdown, ex_tcp_write,
+    ex_udp_bind, ex_udp_close, ex_udp_recv, ex_udp_send,
+}
+import lib.netcall { Inet4 }
+import lib.netsvc { Incoming, Listening, NetLink, ReadOnce, Step }
+
+# What the host's answer to OP_NET_MAP says, at the slot's address.
+pub const MAP_RECORD_BYTES: i64 = 24
+const OFF_HANDLE: i64 = 0
+const OFF_HAS_DNS: i64 = 8
+const OFF_MTU: i64 = 12
+const OFF_DNS: i64 = 16
+
+# The longest one wait spins on the rings before it hands back to netsvc,
+# which asks again until its own deadline.
+pub const SPIN_MS: i64 = 2
+
+# The mapped exchange: the owner's handle the wake names, the lease's first
+# DNS server, and the link's MTU (None while netd has no link).
+pub struct MapRecord
+    handle: u64
+    dns: Option<[4]u8>
+    mtu: Option<u32>
+
+# Store `rec` at the start of `buf`. False when `buf` is shorter than a record.
+pub fn map_record_store(buf: [u8], rec: MapRecord) -> bool
+    if buf.len < MAP_RECORD_BYTES
+        return false
+    for i in 0..MAP_RECORD_BYTES
+        buf[i] = 0
+    endian_write_u64_le(buf, OFF_HANDLE, rec.handle)
+    match rec.dns
+        Some(ip) =>
+            buf[OFF_HAS_DNS] = 1
+            for j in 0..4
+                buf[OFF_DNS + j] = ip[j]
+        None => pass
+    match rec.mtu
+        Some(m) => endian_write_u32_le(buf, OFF_MTU, m)
+        None => pass
+    true
+
+# The record at the start of `buf`, or None when `buf` is short.
+pub fn map_record_load(buf: [u8]) -> Option<MapRecord>
+    if buf.len < MAP_RECORD_BYTES
+        return None
+    var dns: Option<[4]u8> = None
+    if buf[OFF_HAS_DNS] != 0
+        dns = Some([buf[OFF_DNS], buf[OFF_DNS + 1], buf[OFF_DNS + 2], buf[OFF_DNS + 3]])
+    let mtu: u32 = endian_read_u32_le(buf, OFF_MTU)
+    Some(MapRecord {
+        handle: endian_read_u64_le(buf, OFF_HANDLE),
+        dns: dns,
+        mtu: if mtu == 0 then None else Some(mtu),
+    })
+
+# What a GuestLink needs of the kernel it runs in.
+pub trait Doorbell
+    fn now_ms(self: @Self) -> i64
+    # Wake netd: post DATA on the exchange `handle` names.
+    fn ring(self: @&Self, handle: u64)
+    # One pause while a wait spins.
+    fn relax(self: @&Self)
+
+# lib.netsvc's NetLink over the mapped exchange at `region`. All zero but
+# the bell is a link `init` has not reached; the host's fresh pages are.
+pub struct GuestLink<B: Doorbell>
+    exchange: NetExchange
+    dgram: AppBytes
+    region: u64
+    handle: u64
+    dns: Option<[4]u8>
+    mtu: Option<u32>
+    wakes: u64                  # doorbells rung: the only exits the path makes
+    bell: B
+
+impl<B: Doorbell> GuestLink<B>
+    # Lay the link over the exchange the host mapped at `region`.
+    pub fn init(self: @&GuestLink<B>, region: u64, rec: MapRecord)
+        self.region = region
+        self.handle = rec.handle
+        self.dns = rec.dns
+        self.mtu = rec.mtu
+        self.wakes = 0
+        self.exchange.init(app_req_ring(region), app_ev_ring(region))
+
+    # Ring the bell for requests published since the last wake, if netd
+    # said it parks. A netd still in its pass re-checks every request ring
+    # after it says so, so a skipped ring loses nothing.
+    fn wake_parked(self: @&GuestLink<B>)
+        if self.exchange.take_published() == 0
+            return
+        if app_service_parked(self.region)
+            self.bell.ring(self.handle)
+            self.wakes += 1
+
+    # True once netd moved either ring since `events` and `used` were seen.
+    fn moved(self: @GuestLink<B>, events: u64, used: u64, writer: bool) -> bool
+        if self.exchange.ev.published_write() != events
+            return true
+        if not writer
+            return false
+        match self.exchange.req.used()
+            Ok(now) => now != used
+            Err(_) => true
+
+impl<B: Doorbell> NetLink for GuestLink<B>
+    fn attach(self: @&GuestLink<B>, wait_ms: i64) -> bool
+        true
+
+    fn lease_dns(self: @GuestLink<B>) -> Option<[4]u8>
+        self.dns
+
+    fn now_ms(self: @GuestLink<B>) -> i64
+        self.bell.now_ms()
+
+    # Wake a parked netd, then spin at most SPIN_MS (and at most `ms`) for
+    # it to answer, or with `writer`, to take requests. The guest kernel
+    # holds its lock here, so it never sleeps: netsvc asks again.
+    fn wait(self: @&GuestLink<B>, ms: i64, writer: bool) -> bool
+        self.wake_parked()
+        if ms <= 0
+            return true
+        let events: u64 = self.exchange.ev.published_write()
+        let used: u64 = match self.exchange.req.used()
+            Ok(n) => n
+            Err(_) => return false
+        let span: i64 = if ms < SPIN_MS then ms else SPIN_MS
+        let until: i64 = self.bell.now_ms() + span
+        while self.bell.now_ms() < until
+            if self.moved(events, used, writer)
+                return true
+            self.bell.relax()
+        true
+
+    fn tcp_connect(self: @&GuestLink<B>, peer: Inet4) -> Step
+        ex_tcp_connect(@&self.exchange, peer)
+
+    fn tcp_read(self: @&GuestLink<B>, handle: u32, out: [u8]) -> ReadOnce
+        ex_tcp_read(@&self.exchange, handle, out)
+
+    fn tcp_write(self: @&GuestLink<B>, handle: u32, bytes: [u8]) -> Step
+        ex_tcp_write(@&self.exchange, handle, bytes)
+
+    fn tcp_shutdown(self: @&GuestLink<B>, handle: u32) -> Step
+        ex_tcp_shutdown(@&self.exchange, handle)
+
+    fn tcp_release(self: @&GuestLink<B>, handle: u32)
+        self.exchange.tcp_release(handle)
+
+    fn tcp_listen(self: @&GuestLink<B>, local: Inet4) -> Listening
+        ex_tcp_listen(@&self.exchange, local)
+
+    fn tcp_accept(self: @&GuestLink<B>, listener: u32) -> Incoming
+        ex_tcp_accept(@&self.exchange, listener)
+
+    fn udp_bind(self: @&GuestLink<B>, port: u16) -> Step
+        ex_udp_bind(@&self.exchange, port)
+
+    fn udp_send(self: @&GuestLink<B>, handle: u32, bytes: [u8], to: Inet4) -> Step
+        ex_udp_send(@&self.exchange, handle, bytes, to, self.mtu)
+
+    fn udp_recv(self: @&GuestLink<B>, handle: u32, out: [u8]) -> ReadOnce
+        ex_udp_recv(@&self.exchange, handle, @&self.dgram, out)
+
+    fn udp_close(self: @&GuestLink<B>, handle: u32) -> Step
+        ex_udp_close(@&self.exchange, handle)
+
+    # The host holds the exchange and lets it go when the guest ends.
+    fn detach(self: @&GuestLink<B>)
+        pass

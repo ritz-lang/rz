@@ -172,7 +172,7 @@ import netstack.nat {
     NatTable, NatError, NatProto, Endpoint, PortInUse, DnatTable, DnatRule, PublishError,
     Side, Flow, nat_outbound, ipv4_flow, nat_rewrite, NAT_PORT_MIN, NAT_PORT_MAX,
 }
-import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
+import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring, app_mark_service }
 import ritzlib.span
 import ritzlib.option { Option }
 import ritzlib.errno { Errno }
@@ -487,6 +487,7 @@ pub struct AppAttach
     handle: u64                      # netd's CAP_TYPE_SHM handle
     serial: u32                      # which attachment this slot holds
     pid: u32                         # the process the kernel attached it for
+    region: u64                      # where netd mapped the exchange
     req: AppConsumer
     ev: AppProducer
     owed: [32]Owed                   # OWED_CAP, a FIFO
@@ -3814,6 +3815,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 self.apps[a].handle = handle
                 self.apps[a].serial = self.app_serial
                 self.apps[a].pid = pid
+                self.apps[a].region = region
                 self.apps[a].req = AppConsumer.new(app_req_ring(region))
                 self.apps[a].ev = AppProducer.new(app_ev_ring(region))
                 self.apps[a].owed_head = 0
@@ -3864,6 +3866,30 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 out[n] = WaitSource { handle: self.apps[a].handle, mask: mask, _pad: 0 }
                 n += 1
         n
+
+    # The deadline netd's park may wait with, having told every live app
+    # it is parked (net_abi's park word): `deadline`, or 0 when a request
+    # was published before the word was set, which the next pass serves
+    # instead of a sleep missing it. A zero deadline only checks, so it
+    # tells no app anything.
+    pub fn park_announce(self: @&NetSvc<N, C, W>, deadline: u64) -> u64
+        if deadline == 0
+            return 0
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live
+                app_mark_service(self.apps[a].region, true)
+        fence()
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live and self.apps[a].req.has_published()
+                return 0
+        deadline
+
+    # netd's park is over: every live app sees the service awake, so it
+    # publishes without a notify while netd runs its passes.
+    pub fn park_over(self: @&NetSvc<N, C, W>)
+        for a in 0..APP_ATTACH_CAP
+            if self.apps[a].live
+                app_mark_service(self.apps[a].region, false)
 
     # The next notify netd owes an attachment, cleared as it is taken.
     pub fn take_notify(self: @&NetSvc<N, C, W>) -> Option<AppNotify>
