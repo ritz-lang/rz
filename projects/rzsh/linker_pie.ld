@@ -26,6 +26,13 @@ SECTIONS
         *(.got)
     }
 
+    /* The sections the linker makes for a PIE, where ld.lld's orphan
+       placement would put them: .dynamic beside the GOT, the symbol and
+       hash tables after the relocations. */
+    .dynamic : {
+        *(.dynamic)
+    }
+
     .got.plt : {
         *(.got.plt)
     }
@@ -37,6 +44,22 @@ SECTIONS
 
     .rela.plt : {
         *(.rela.plt)
+    }
+
+    .dynsym : {
+        *(.dynsym)
+    }
+
+    .gnu.hash : {
+        *(.gnu.hash)
+    }
+
+    .hash : {
+        *(.hash)
+    }
+
+    .dynstr : {
+        *(.dynstr)
     }
 
     .data : {
