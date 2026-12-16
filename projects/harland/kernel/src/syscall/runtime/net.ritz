@@ -70,6 +70,7 @@
 # syscall/runtime/entry.ritz: syscall_table_init.
 
 import ritzlib.option
+import ritzlib.result { Result }
 import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import syscall.errno { Errno }
 import mm.uptr { uptr_check_write }
@@ -77,17 +78,21 @@ import mm.pmm { PAGE_SIZE }
 import mm.vmm { phys_to_virt }
 import mm.shm { shm_create, shm_destroy, shm_page, shm_map, shm_exists, shm_set_close_on_drop }
 import cap.types { CapHandle, CapEntry, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_PUBLISH, cap_handle_init }
-import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_kernel_grant, cap_revoke, cap_holds_object }
+import cap.table {
+    CapTable, cap_table_get, cap_table_lookup, cap_kernel_grant, cap_kernel_revoke_object, cap_revoke,
+    cap_holds_object,
+}
 import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_pid }
 import proc.sched { sched_yield }
 import proc.waitset {
     INBOX_CAP, waitset_inbox_len, waitset_inbox_post, waitset_inbox_post_grant, shm_latch_post
 }
 import sync.mbox { MboxMsg, MBOX_NET_PUBLISH, mbox_msg, mbox_post }
-import driver_abi.wait { EVENT_ATTACH, EVENT_LINK, APP_EXCHANGE_SIZE, APP_EXCHANGE_CAP }
+import driver_abi.wait { EVENT_ATTACH, EVENT_DATA, EVENT_LINK, APP_EXCHANGE_SIZE, APP_EXCHANGE_CAP }
 import driver_abi.link { NetInfo, LinkSample, LINK_SEQ_UNPUBLISHED, LINK_SEQ_FIRST_STABLE, link_sample }
 import driver_abi.link { NetAddr, AddrSample, addr_sample }
 import driver_abi.boot { ServiceBoot, SERVICE_BOOT_MAGIC, service_boot_at }
+import driver_abi.boot { HandedExchanges, handed_exchanges_at }
 import arch.x86_64.tsc { tsc_hz }
 
 # ============================================================================
@@ -537,6 +542,92 @@ fn attach_locked(app_pid: u32, service: u32) -> i64
     exchanges[slot].in_use = true
     packed(app) as i64
 
+# ============================================================================
+# The exchange handover (docs/NETD_LIVE_SWAP.md section 3)
+# ============================================================================
+#
+# A whole handover (ring1.ritz net_device_assign, from a frozen owner) moves
+# the server end of every exchange the owner holds to the taker in the same
+# call as the device and the service registration. It runs in two steps so
+# that nothing moves when any part fails:
+#
+#   1. stage: the taker is granted a read-write handle for each exchange
+#      (its insert makes its latch). Refused when its table is full, with
+#      every handle granted so far revoked.
+#   2. commit, once the device has moved: each of the owner's handles is
+#      revoked, which unmaps it from the owner and drops its latch; the
+#      object is not retired, so the app's latch gets no PEER_CLOSE and its
+#      parked ShmWait stays valid. Cannot fail.
+#
+# If the device does not move after step 1, unstage revokes the taker's
+# handles. The objects, their pages and the ring indices in them are never
+# touched.
+
+# The exchanges a whole handover is moving: the records' slots, and the
+# taker's handle for each.
+pub struct ExchangeMove
+    from: u32
+    to: u32
+    count: u32
+    _pad: u32
+    slots: [EXCHANGE_MAX]i32
+    handles: [EXCHANGE_MAX]CapHandle
+
+# Why a handover's exchanges could not be staged: nothing was granted.
+pub enum StageError
+    NoRoom(u32)                      # the taker's table has no room for this many exchanges
+
+# Exchange record `i` is live and its server end is `owner`'s.
+fn served_by(i: i32, owner: u32) -> bool
+    exchange_live(i) and cap_holds_object(owner, CAP_TYPE_SHM, exchanges[i].object_id)
+
+impl ExchangeMove
+    # Step 1: grant `to` a handle for every live exchange `from` serves.
+    pub fn stage(from: u32, to: u32) -> Result<ExchangeMove, StageError>
+        var m: ExchangeMove
+        m.from = from
+        m.to = to
+        m.count = 0
+        var wanted: u32 = 0
+        for i in 0..EXCHANGE_MAX
+            if served_by(i, from)
+                wanted = wanted + 1
+        let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+        for i in 0..EXCHANGE_MAX
+            if served_by(i, from)
+                let h: CapHandle = cap_kernel_grant(to, CAP_TYPE_SHM, rights, exchanges[i].object_id)
+                if not handle_ok(h)
+                    m.unstage()
+                    return Err(StageError.NoRoom(wanted))
+                m.slots[m.count] = i
+                m.handles[m.count] = h
+                m.count = m.count + 1
+        Ok(m)
+
+    # Undo step 1: revoke each handle the taker was granted.
+    pub fn unstage(self: @ExchangeMove)
+        for k in 0..self.count
+            revoke_packed(self.to, self.handles[k])
+
+    # Step 2: revoke the owner's handles and post DATA on each of the
+    # taker's latches, so its first wait looks at every ring once (a post
+    # the owner had not taken went with its latch). The taker's record of
+    # what it now serves: each handle and the app it was attached for.
+    pub fn commit(self: @ExchangeMove) -> HandedExchanges
+        var handed: HandedExchanges = HandedExchanges.empty()
+        for k in 0..self.count
+            let i: i32 = self.slots[k]
+            let object_id: u64 = exchanges[i].object_id
+            cap_kernel_revoke_object(self.from, CAP_TYPE_SHM, object_id)
+            let was: bool = interrupts_enabled()
+            disable_interrupts()
+            shm_latch_post(object_id, self.to as u64, EVENT_DATA)
+            if was
+                enable_interrupts()
+            # count <= EXCHANGE_MAX, the record's capacity: every push fits.
+            let _ = handed.push(packed(self.handles[k]), exchanges[i].app_pid)
+        handed
+
 # Boot tests only (net-attach): true when every exchange object the kernel
 # recorded has been reclaimed (each app's exit retired its exchange,
 # and the service's exit dropped its last mapping), freeing any that was
@@ -717,6 +808,12 @@ pub fn net_service_boot(page: ServicePage)
     boot.seat_rx_read = 0
     boot.seat_tx_write = 0
     *service_boot_at(phys_to_virt(shm_page(page.object_id, 0))) = boot
+
+# The HandedExchanges in `page`, written through the physmap before the
+# service maps it: what a whole handover moved to it (ExchangeMove.commit),
+# or a record with no entries.
+pub fn net_service_handed(page: ServicePage, handed: @HandedExchanges)
+    *handed_exchanges_at(phys_to_virt(shm_page(page.object_id, 0))) = *handed
 
 # {page.handle, ATTACH} on service `pid`'s inbox, before it is the
 # registered service, so it is the first ATTACH the service sees (NetAttach

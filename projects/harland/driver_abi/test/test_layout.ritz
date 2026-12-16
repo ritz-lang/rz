@@ -20,6 +20,10 @@ import driver_abi.wait {
 }
 import driver_abi.dma { DmaAlloc, DMA_ALLOC_MAX }
 import driver_abi.boot { NETD_POLL_US, NETD_POLL_SPIN, netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, DRIVER_BOOT_OFF, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE, NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN, IGB_WINDOW_BAR0, IGB_BAR0_LEN, driver_boot_at, ServiceBoot, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, ADDR_BOOT_OFF, service_boot_at }
+import driver_abi.boot {
+    HandedExchange, HandedExchanges, HANDED_EXCHANGES_MAGIC, HANDED_EXCHANGES_OFF,
+    handed_exchanges_at,
+}
 import driver_abi.link {
     NetInfo, NetAddr, LINK_INFO_OFF, LINK_SEQ_OFF, LINK_SEQ_UNPUBLISHED, LINK_SEQ_FIRST_STABLE,
     NETINFO_MTU_MAX, NETDEV_TYPE_VIRTIO, NETDEV_TYPE_ENA, ETH_HEADER_LEN, ADDR_RECORD_OFF, ADDR_SEQ_OFF
@@ -35,6 +39,7 @@ var g_net: NetInfo
 var g_addr: NetAddr
 var g_boot: DriverBoot
 var g_sboot: ServiceBoot
+var g_handed: HandedExchanges
 
 fn off(field: u64, base: u64) -> u64
     return field - base
@@ -472,6 +477,57 @@ fn test_service_boot_fits_past_the_address_record() -> i32
     if service_boot_at(0x10000) as u64 != 0x10000 + ADDR_BOOT_OFF
         return 3
     return 0
+
+[[test]]
+fn test_handed_exchanges_layout() -> i32
+    assert sizeof(HandedExchange) == 16, "a handle and an app pid, padded"
+    let per_exchange: i64 = 16 * (APP_EXCHANGE_CAP as i64)
+    assert sizeof(HandedExchanges) == 8 + per_exchange, "a header and one entry per exchange"
+    let b: u64 = @g_handed as u64
+    assert off(@g_handed.magic as u64, b) == 0, "magic first"
+    assert off(@g_handed.count as u64, b) == 4, "count after the magic"
+    assert off(@g_handed.entries as u64, b) == 8, "entries after the header"
+    let e: u64 = @g_handed.entries[1] as u64
+    assert off(@g_handed.entries[1].handle as u64, e) == 0, "handle first"
+    assert off(@g_handed.entries[1].app_pid as u64, e) == 8, "app pid after the handle"
+    # "NHX1" in memory order.
+    assert HANDED_EXCHANGES_MAGIC == 0x3158484E, "magic NHX1"
+    0
+
+[[test]]
+fn test_handed_exchanges_fit_past_the_service_boot() -> i32
+    assert HANDED_EXCHANGES_OFF >= ADDR_BOOT_OFF + (sizeof(ServiceBoot) as u64), "past ServiceBoot"
+    let end: u64 = HANDED_EXCHANGES_OFF + (sizeof(HandedExchanges) as u64)
+    assert end <= 4096, "inside the address page"
+    assert (HANDED_EXCHANGES_OFF % 64) == 0, "on a cache line"
+    assert handed_exchanges_at(0x10000) as u64 == 0x10000 + HANDED_EXCHANGES_OFF, "at its offset"
+    0
+
+[[test]]
+fn test_handed_exchanges_push_fills_to_the_cap() -> i32
+    var r: HandedExchanges = HandedExchanges.empty()
+    assert r.magic == HANDED_EXCHANGES_MAGIC, "an empty record has the magic"
+    assert r.entries().len == 0, "and no entries"
+    for i in 0..APP_EXCHANGE_CAP as i64
+        assert r.push(0x100 + i as u64, 10 + i as u32), "room for every exchange"
+    assert not r.push(0x999, 99), "one past the cap is refused"
+    let got: [HandedExchange] = r.entries()
+    assert got.len == APP_EXCHANGE_CAP as i64, "every pushed entry"
+    assert got[0].handle == 0x100, "first handle"
+    assert got[0].app_pid == 10, "first app"
+    assert got[63].handle == 0x13F, "last handle"
+    0
+
+[[test]]
+fn test_handed_exchanges_entries_refuse_a_bad_record() -> i32
+    var r: HandedExchanges = HandedExchanges.empty()
+    assert r.push(7, 3), "one entry"
+    r.count = APP_EXCHANGE_CAP + 1
+    assert r.entries().len == 0, "a count past the cap reads as none"
+    r.count = 1
+    r.magic = 0
+    assert r.entries().len == 0, "a record without the magic reads as none"
+    0
 
 [[test]]
 fn test_wait_lists_every_exchange() -> i32

@@ -108,9 +108,22 @@ session sees a keystroke arrive a few ms late.
   kernel checks that A froze and that every run moves; without both, it
   falls back to reset and quarantine. B learns where A's rings are from the
   snapshot.
-- **Exchange handover (W4):** the server end of each netd exchange moves
-  with the service name, in the same atomic step as `ServiceHandover`
-  (SUPERVISOR.md S-D2). Apps get no `PEER_CLOSE`, and their parked waits stay valid.
+- **Exchange handover (W4, done):** the server end of each netd exchange
+  moves with the service name, in the call that moves netd's name today:
+  `DeviceAssign` from a frozen owner. The kernel grants B a handle for every
+  exchange A serves, moves the device, then revokes A's handles; revoking
+  unmaps and drops A's latch without retiring the object, so apps get no
+  `PEER_CLOSE`, their parked waits stay valid, and the ring indices are
+  untouched. B's address page lists each handle with the app's pid
+  (`HandedExchanges`, driver_abi `boot.ritz`), and each of B's latches
+  starts with `DATA`, so B looks at every ring once. When B's table has no
+  room for them, `DeviceAssign` is `NoSpc` and nothing moves: A keeps the
+  device, frozen. When svcd's registry lands (SUPERVISOR.md S-D2),
+  `ServiceHandover` names this same step.
+  `tools/test_exchange_handover_boot.sh` is the gate: a client parked on a
+  toy service's exchange is woken through it by the second server, a taker
+  with a full table moves nothing, and the first server's exit closes
+  nothing.
 
 ## 4. Rehearsal and compatibility (W8, W6)
 

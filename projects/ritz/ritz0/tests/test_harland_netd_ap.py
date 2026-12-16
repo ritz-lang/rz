@@ -74,7 +74,7 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
               "deadline_passed(", "sched_yield()")
     body = _fn_body(_code(RING1), "net_netd_respawn")
     _in_order(body, 'process_spawn_program_held("/bin/netd")', "ring1_grant_to(",
-              "netd_service_page(pid)", "process_start_on(pid, ring1_home)")
+              "netd_service_page(pid, @none)", "process_start_on(pid, ring1_home)")
     assert "process_spawn_program(" not in body
     body = _fn_body(_code(RING1), "ring1_grant_to")
     assert "boot.cpu = ring1_home as u32" in body

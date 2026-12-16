@@ -102,6 +102,7 @@ import syscall.runtime.net {
     ServicePage, NETD_RESTARTS, net_service_page, net_service_boot, net_service_attach_page,
     net_restart_arm, net_restart_armed, net_restart_retire, net_service_pid,
     net_addr_configured_by, net_addr_snapshot, pml4_of,
+    ExchangeMove, StageError, net_service_handed,
 }
 import syscall.runtime.driver {
     HandOver, drv_device_bind, drv_device_fit, drv_device_unmask, drv_device_hand_over,
@@ -117,7 +118,7 @@ import drivers.igb { igb_ring1_probe }
 import drivers.virtio.window { VioWindow, vio_window_find }
 import syscall.stack { kstack_top }
 import driver_abi.boot { netd_poll_us, DriverBoot, DriverWindow, DRV_RING_BASE, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, NIC_KIND_E1000E, NIC_KIND_IGB, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI, driver_boot_at }
-import driver_abi.boot { ServiceBoot, service_boot_at }
+import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
 # RX and TX queues (each probe aims all three at the grant's vector).
@@ -479,16 +480,18 @@ fn seat_kept(why: StrView)
     klog(why)
     klog("\n")
 
-# netd `pid`'s address page (step a, and each restart): granted, its
-# ServiceBoot written, registered as the address object, and its handle
-# enqueued as ATTACH on netd's inbox, all before netd is the registered
-# service. The page, or None with nothing of it registered (a handle that
-# was granted goes with netd's exit, or stays unused).
-fn netd_service_page(pid: u64) -> Option<ServicePage>
+# netd `pid`'s address page (step a, each restart and each DeviceAssign):
+# granted, its ServiceBoot and HandedExchanges `handed` written, registered
+# as the address object, and its handle enqueued as ATTACH on netd's inbox,
+# all before netd is the registered service. The page, or None with
+# nothing of it registered (a handle that was granted goes with netd's
+# exit, or stays unused).
+fn netd_service_page(pid: u64, handed: @HandedExchanges) -> Option<ServicePage>
     let page: ServicePage = match net_service_page(pid as u32)
         Some(p) => p
         None => return None
     net_service_boot(page)
+    net_service_handed(page, handed)
     net_addr_register(page.object_id)
     if not net_service_attach_page(pid as u32, page)
         net_addr_register(0)
@@ -547,7 +550,8 @@ pub fn net_seat_handoff()
     if not netd_alive(pid)
         seat_kept("netd is gone")
         return
-    let page: ServicePage = match netd_service_page(pid)
+    let none: HandedExchanges = HandedExchanges.empty()
+    let page: ServicePage = match netd_service_page(pid, @none)
         Some(p) => p
         None =>
             seat_kept("netd's address page was not made")
@@ -623,7 +627,8 @@ pub fn net_netd_respawn() -> Respawn
         process_mark_exit(pid)
         process_start_on(pid, ring1_home)
         return Respawn.Grants
-    match netd_service_page(pid)
+    let none: HandedExchanges = HandedExchanges.empty()
+    match netd_service_page(pid, @none)
         Some(_) => pass
         None =>
             process_mark_exit(pid)
@@ -646,6 +651,7 @@ pub enum AssignError
     Unfit                            # a quiesce did not confirm the reset, or quarantined DMA
     Grants                           # the device grants or the link page were not made
     Page                             # the address page was not made
+    Exchanges                        # the caller's table has no room for the owner's exchanges
 
 # The process `pid` takes the NIC: the caller of DeviceAssign, holding a
 # DEVICE capability with ASSIGN, before it has mapped any shared object.
@@ -654,8 +660,12 @@ pub enum AssignError
 #
 #   - A frozen owner (DeviceFreeze) hands the device over whole: its DMA
 #     runs move to the caller at the same addresses, the domain and the
-#     device untouched, no reset (net_device_hand_over). If they can't all
-#     move, the owner is told to exit instead, as below.
+#     device untouched, no reset (net_device_hand_over), and with them the
+#     server end of every app exchange it serves (ExchangeMove.stage, then
+#     commit), listed in the caller's address page. When the caller's table
+#     has no room for the exchanges, nothing moves: Exchanges, the owner
+#     still owns the device, frozen. If the DMA runs can't all
+#     move, the exchanges stay and the owner is told to exit, as below.
 #   - Otherwise a new owner: a live owner is told to exit (Leaving: call
 #     again), and once it is gone the device goes over only if every
 #     quiesce confirmed its reset and quarantined nothing. The caller's
@@ -671,27 +681,50 @@ pub fn net_device_assign(pid: u64) -> Result<(), AssignError>
     if ring1_owner == pid
         return Ok(())
     if ring1_owner != 0 and ring1_frozen == ring1_owner
-        match net_device_hand_over(ring1_owner, pid)
-            Some(moved) => return ring1_take(pid, Taken.HandedOver(moved))
-            None => pass
+        let owner: u64 = ring1_owner
+        let moving: ExchangeMove = match ExchangeMove.stage(owner as u32, pid as u32)
+            Ok(m) => m
+            Err(e) =>
+                exchanges_refused(owner, pid, e)
+                return Err(AssignError.Exchanges)
+        match net_device_hand_over(owner, pid)
+            Some(runs) =>
+                let handed: HandedExchanges = moving.commit()
+                return ring1_take(pid, Taken.HandedOver(runs), @handed)
+            None => moving.unstage()
     if ring1_owner != 0
         net_device_evict(ring1_owner, pid)
         return Err(AssignError.Leaving)
     if not drv_device_fit(ring1_obj)
         return Err(AssignError.Unfit)
     drv_device_unmask(ring1_obj)
-    ring1_take(pid, Taken.Fresh)
+    let none: HandedExchanges = HandedExchanges.empty()
+    ring1_take(pid, Taken.Fresh, @none)
+
+# Logs "[device] nic: not handed over to pid P: no room for N exchanges of
+# pid A; nothing moved".
+fn exchanges_refused(owner: u64, taker: u64, e: StageError)
+    match e
+        StageError.NoRoom(wanted) =>
+            klog("[device] nic: not handed over to pid ")
+            klog_dec(taker as i64)
+            klog(": no room for ")
+            klog_dec(wanted as i64)
+            klog(" exchanges of pid ")
+            klog_dec(owner as i64)
+            klog("; nothing moved\n")
 
 # How the device came to its new owner.
 enum Taken
     Fresh                            # from no owner, its reset checked
     HandedOver(u32)                  # from a frozen owner, whole: how many DMA runs moved
 
-# Give `pid` the device's grants and address page, register it as the
-# service and record it as the owner. Logs "[device] nic -> pid P: a new
-# owner, its reset checked", or "[device] nic -> pid P: handed over whole
-# from frozen pid A, N DMA runs, no reset".
-fn ring1_take(pid: u64, how: Taken) -> Result<(), AssignError>
+# Give `pid` the device's grants and an address page listing the exchanges
+# `handed`, register it as the service and record it as the owner. Logs
+# "[device] nic -> pid P: a new owner, its reset checked", or "[device] nic
+# -> pid P: handed over whole from frozen pid A, N DMA runs, no reset" and
+# "[device] nic: M exchanges handed over from pid A to pid P".
+fn ring1_take(pid: u64, how: Taken, handed: @HandedExchanges) -> Result<(), AssignError>
     let from: u64 = ring1_owner
     # The owner from here on, grants or not: a handover already moved the
     # DMA runs and the IRQ to it, and its exit is what frees the device.
@@ -699,7 +732,7 @@ fn ring1_take(pid: u64, how: Taken) -> Result<(), AssignError>
     ring1_frozen = 0
     if not ring1_grant_to(pid, ring1_obj, ring1_grant, false, Home.Shared)
         return Err(AssignError.Grants)
-    match netd_service_page(pid)
+    match netd_service_page(pid, handed)
         Some(_) => pass
         None => return Err(AssignError.Page)
     net_service_register(pid as u32)
@@ -713,6 +746,13 @@ fn ring1_take(pid: u64, how: Taken) -> Result<(), AssignError>
             klog(", ")
             klog_dec(moved as i64)
             klog(" DMA runs, no reset\n")
+            klog("[device] nic: ")
+            klog_dec(handed.count as i64)
+            klog(" exchanges handed over from pid ")
+            klog_dec(from as i64)
+            klog(" to pid ")
+            klog_dec(pid as i64)
+            klog("\n")
     Ok(())
 
 # The owner that said it is frozen (DeviceFreeze), 0 for none: it stopped
