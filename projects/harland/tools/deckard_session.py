@@ -13,9 +13,15 @@ code as well as what it printed:
   clone over http                          0, every file's SHA-256 as git's,
                                            every symlink's target as git's
   status --short, fsck, log --oneline      clean, no errors, git's log
+  add, commit, push over http              0; host git: fsck --strict, main is
+                                           the guest's HEAD, its diff and modes
   fetch after the host commits more        0, origin/main is the new commit
+  push of a commit beside the host's       git's refusal and exit code, main kept
   clone over https, system roots only      128, unknown issuer (the throwaway CA)
   clone over https, http.sslCAInfo set     0, every file's SHA-256 as git's
+  add, commit, push over https             as over http
+
+The guest's author is the user.name and user.email of its own gitconfig.
 
 Every check prints one PASS or FAIL line. Exit 0 when every check passed,
 1 otherwise, 3 when QEMU could not be started.
@@ -25,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -39,6 +46,11 @@ from shell_session import (  # noqa: E402
 
 HOST = "10.0.2.2"
 FILES_PER_COMMAND = 4
+DOC = "projects/deckard/docs/DESIGN.md"
+GUEST_NAME = "Harland Guest"
+GUEST_EMAIL = "guest@harland.example"
+GUEST_IDENT = f"{GUEST_NAME} <{GUEST_EMAIL}>"
+COMMIT_LINE = re.compile(r"^commit ([0-9a-f]{40})\b")
 GIT_ENV = {
     **os.environ,
     "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -55,6 +67,25 @@ def git(*args: str, cwd: str | None = None) -> str:
         ["git", *args], cwd=cwd, env=GIT_ENV, check=True,
         capture_output=True, text=True,
     ).stdout
+
+
+def git_status(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
+    """git's exit code and output, for a command that may fail."""
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV,
+                          capture_output=True, text=True)
+
+
+def _shown(text: str) -> list[str]:
+    """Text as the console listing shows it: lines stripped, blanks dropped."""
+    return [ln.strip() for ln in text.split("\n") if ln.strip()]
+
+
+def _diff_of(lines: list[str]) -> list[str]:
+    """A `show`'s diff: everything from its first `diff --git` line."""
+    for i, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            return lines[i:]
+    return []
 
 
 def manifest(root: str) -> dict[str, str]:
@@ -112,7 +143,71 @@ def links_match(run, want: dict[str, str], guest_root: str, what: str) -> None:
             lambda ls, expect=expect: _ends(ls, expect))
 
 
-def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: str) -> None:
+def guest_commit(run, repo: str, name: str) -> tuple[str, list[str]]:
+    """On the guest: edit a tracked file, add an executable script and a new
+    directory, `deckard add` and `deckard commit` them. Returns the commit's
+    id and the diff `deckard show` prints for it."""
+    def step(command: str, what: str) -> None:
+        run(f"{command}; echo $?", f"{name}: {what}", lambda ls: _ends(ls, ["0"]))
+
+    step(f"echo edited on harland for {name} >> {repo}/{DOC}", "a tracked file edited")
+    step(f"mkdir -p {repo}/{name}/nested", "a new directory made")
+    step(f"echo a file in a new directory > {repo}/{name}/nested/notes.txt", "a file written in it")
+    step(f"echo echo pushed over {name} > {repo}/{name}.sh", "a script written")
+    step(f"chmod 755 {repo}/{name}.sh", "the script made executable")
+    step(f"deckard -C {repo} add {DOC} {name}.sh {name}", "deckard add exits 0")
+    step(f'deckard -C {repo} commit -m "pushed from harland over {name}"', "deckard commit -m exits 0")
+    log = run(f"deckard -C {repo} log --max-count=1; echo $?",
+              f"{name}: the commit's author is the guest gitconfig's user",
+              lambda ls: _ends(ls, ["0"]) and f"Author: {GUEST_IDENT}" in ls)
+    head = next((m.group(1) for m in map(COMMIT_LINE.match, log) if m), "")
+    shown = run(f"deckard -C {repo} show; echo $?", f"{name}: deckard show prints the commit's diff",
+                lambda ls: _ends(ls, ["0"]) and _diff_of(ls) != [])
+    return head, _diff_of(shown[:-1])
+
+
+def pushed_as_committed(verdict, bare: str, head: str, diff: list[str], name: str) -> None:
+    """Host git's view of what the guest pushed: a sound repository whose main
+    is the guest's commit, with the guest's diff and modes."""
+    fsck = git_status("-C", bare, "fsck", "--strict")
+    verdict(fsck.returncode == 0, f"{name} push: host git fsck --strict passes on the served repository",
+            fsck.stdout + fsck.stderr)
+    ref = git_status("-C", bare, "rev-parse", "refs/heads/main").stdout.strip()
+    verdict(head != "" and ref == head, f"{name} push: the served main is the guest's HEAD", f"{ref} != {head}")
+    raw = git_status("-C", bare, "diff-tree", "-r", "--no-commit-id", ref).stdout
+    changes = {}
+    for line in raw.splitlines():
+        meta, _, path = line.partition("\t")
+        old_mode, new_mode, _, _, status = meta.lstrip(":").split()
+        changes[path] = (old_mode, new_mode, status)
+    want = {DOC: ("100644", "100644", "M"),
+            f"{name}.sh": ("000000", "100755", "A"),
+            f"{name}/nested/notes.txt": ("000000", "100644", "A")}
+    verdict(changes == want, f"{name} push: the pushed commit's paths and modes are the guest's",
+            f"unexpected {sorted(set(changes.items()) - set(want.items()))}, "
+            f"missing {sorted(set(want.items()) - set(changes.items()))}")
+    patch = _shown(git_status("-C", bare, "log", "-p", "-1", "--format=", ref).stdout)
+    verdict(patch != [] and patch == diff, f"{name} push: host git log -p matches the guest's diff",
+            "\n".join(patch))
+    author = git_status("-C", bare, "log", "-1", "--format=%an <%ae>", ref).stdout.strip()
+    verdict(author == GUEST_IDENT, f"{name} push: the pushed commit's author is the guest's", author)
+
+
+def git_refused_push(work: str, http_port: int) -> tuple[int, list[str]]:
+    """What git prints, and its exit code, pushing a commit that does not
+    descend from the served main: the reference a refused deckard push matches."""
+    url = f"http://127.0.0.1:{http_port}/repo.git"
+    clone = os.path.join(work, "diverged")
+    git("clone", "-q", url, clone)
+    git("reset", "-q", "--hard", "HEAD~1", cwd=clone)
+    with open(os.path.join(clone, DOC), "a") as f:
+        f.write("diverged on the host\n")
+    git("commit", "-q", "-am", "diverged", cwd=clone)
+    push = git_status("push", cwd=clone)
+    return push.returncode, _shown(push.stderr.replace(f"127.0.0.1:{http_port}", f"{HOST}:{http_port}"))
+
+
+def deckard_checks(run, verdict, ports: tuple[int, int, int], bare: str, src: str, work: str) -> None:
     http_port, tls_port, ca_port = ports
     reference = os.path.join(work, "reference")
     git("clone", "-q", f"http://127.0.0.1:{http_port}/repo.git", reference)
@@ -122,9 +217,14 @@ def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: 
     assert "run.sh" in want and len(want) > 10
     assert want_links == {"CLAUDE.md": "AGENTS.md", "grablib": "projects/grab/lib"}, want_links
 
-    run("export GIT_AUTHOR_NAME=Boot GIT_AUTHOR_EMAIL=boot@example.com "
-        "GIT_COMMITTER_NAME=Boot GIT_COMMITTER_EMAIL=boot@example.com; echo $?",
-        "identity exported", lambda ls: _ends(ls, ["0"]))
+    # The guest's identity comes from its global gitconfig, which later also
+    # names the CA bundle.
+    run("export GIT_CONFIG_GLOBAL=/tmp/gitconfig; echo $?",
+        "GIT_CONFIG_GLOBAL set", lambda ls: _ends(ls, ["0"]))
+    run(f'deckard config --file /tmp/gitconfig --set user.name "{GUEST_NAME}"; echo $?',
+        "user.name set in the guest gitconfig", lambda ls: _ends(ls, ["0"]))
+    run(f"deckard config --file /tmp/gitconfig --set user.email {GUEST_EMAIL}; echo $?",
+        "user.email set in the guest gitconfig", lambda ls: _ends(ls, ["0"]))
 
     run(f"deckard clone http://{HOST}:{http_port}/repo.git /tmp/plain; echo $?",
         "deckard clone over http exits 0", lambda ls: _ends(ls, ["0"]))
@@ -139,17 +239,40 @@ def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: 
         lambda ls: [l.split(" ", 1)[1] for l in ls[:-1]][-len(subjects):] == subjects
         and ls[-1] == "0")
 
+    head, diff = guest_commit(run, "/tmp/plain", "http")
+    run("deckard -C /tmp/plain push; echo $?",
+        "deckard push over http exits 0", lambda ls: _ends(ls, ["0"]))
+    pushed_as_committed(verdict, bare, head, diff, "http")
+
+    # The host commits on top of what the guest pushed.
+    git("pull", "-q", "--ff-only", bare, "main", cwd=src)
     with open(os.path.join(src, "added_later.txt"), "w") as f:
         f.write("committed after the clone\n")
     git("add", "-A", cwd=src)
     git("commit", "-q", "-m", "after the clone", cwd=src)
     git("push", "-q", bare, "main", cwd=src)
-    newest = git("rev-parse", "--short", "HEAD", cwd=src).strip()
+    newest = git("rev-parse", "HEAD", cwd=src).strip()
     run("deckard -C /tmp/plain fetch; echo $?",
         "deckard fetch exits 0", lambda ls: _ends(ls, ["0"]))
     run("deckard -C /tmp/plain log --oneline --max-count=1 origin/main; echo $?",
         "origin/main is the commit made after the clone",
-        lambda ls: len(ls) >= 2 and newest in ls[-2] and ls[-1] == "0")
+        lambda ls: len(ls) >= 2 and newest[:7] in ls[-2] and ls[-1] == "0")
+
+    # A guest commit beside the host's: the push is refused as git refuses it.
+    git_rc, git_says = git_refused_push(work, http_port)
+    verdict(git_rc == 1 and any("[rejected]" in l for l in git_says),
+            "host git refuses the same non-fast-forward push (1)", "\n".join(git_says))
+    run(f"echo diverged on harland >> /tmp/plain/{DOC}; echo $?",
+        "non-fast-forward: a tracked file edited", lambda ls: _ends(ls, ["0"]))
+    run(f"deckard -C /tmp/plain add {DOC}; echo $?",
+        "non-fast-forward: the edit added", lambda ls: _ends(ls, ["0"]))
+    run('deckard -C /tmp/plain commit -m "diverged"; echo $?',
+        "non-fast-forward: a commit beside the host's", lambda ls: _ends(ls, ["0"]))
+    run("deckard -C /tmp/plain push; echo $?",
+        "non-fast-forward: deckard push prints git's refusal and exits as git does",
+        lambda ls: _ends(ls, git_says + [str(git_rc)]))
+    verdict(git("-C", bare, "rev-parse", "refs/heads/main").strip() == newest,
+            "non-fast-forward: the served main is unchanged")
 
     run(f"deckard clone https://{HOST}:{tls_port}/repo.git /tmp/untrusted; echo $?",
         "clone over https with only the system roots is refused for its issuer (128)",
@@ -157,16 +280,19 @@ def deckard_checks(run, ports: tuple[int, int, int], bare: str, src: str, work: 
 
     run(f"grab -s -o /tmp/ca.pem http://{HOST}:{ca_port}/ca.pem; echo $?",
         "the CA bundle is fetched over http", lambda ls: _ends(ls, ["0"]))
-    run("export GIT_CONFIG_GLOBAL=/tmp/gitconfig; echo $?",
-        "GIT_CONFIG_GLOBAL set", lambda ls: _ends(ls, ["0"]))
     run("deckard config --file /tmp/gitconfig --set http.sslCAInfo /tmp/ca.pem; echo $?",
         "http.sslCAInfo set", lambda ls: _ends(ls, ["0"]))
     run(f"deckard clone https://{HOST}:{tls_port}/repo.git /tmp/secure; echo $?",
         "deckard clone over verified https exits 0", lambda ls: _ends(ls, ["0"]))
-    want_now = manifest(reference)
-    want_now["added_later.txt"] = hashlib.sha256(b"committed after the clone\n").hexdigest()
-    checkout_matches(run, want_now, "/tmp/secure", "https clone")
+    served = os.path.join(work, "served-now")
+    git("clone", "-q", bare, served)
+    checkout_matches(run, manifest(served), "/tmp/secure", "https clone")
     links_match(run, want_links, "/tmp/secure", "https clone")
+
+    head, diff = guest_commit(run, "/tmp/secure", "https")
+    run("deckard -C /tmp/secure push; echo $?",
+        "deckard push over verified https exits 0", lambda ls: _ends(ls, ["0"]))
+    pushed_as_committed(verdict, bare, head, diff, "https")
 
 
 def main(argv: list[str]) -> int:
@@ -218,18 +344,25 @@ def main(argv: list[str]) -> int:
                 return 1
             time.sleep(1.0)          # let the lease line and its prompt redraw land
 
-            def run(command: str, what: str, check) -> None:
+            def run(command: str, what: str, check) -> list[str]:
+                """Type `command`, check what it printed; returns those lines."""
                 nonlocal rc
                 con.type_line(command)
                 out = con.expect(PROMPT, timeout)
                 if out is None:
                     print(f"FAIL: `{command}`: no prompt afterwards within {timeout:.0f}s")
                     rc = 1
-                    return
+                    return []
                 lines = _listing(_lines(out[: -len(PROMPT)]))
                 rc |= _ok(check(lines), what, out)
+                return lines
 
-            deckard_checks(run, ports, bare, src, work)
+            def verdict(cond: bool, what: str, detail: str = "") -> None:
+                """A check made on the host, reported as a guest one is."""
+                nonlocal rc
+                rc |= _ok(cond, what, detail.encode())
+
+            deckard_checks(run, verdict, ports, bare, src, work)
 
             con.type_line("exit")
             tail = con.drain(timeout)
