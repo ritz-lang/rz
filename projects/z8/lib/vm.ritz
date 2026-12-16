@@ -83,12 +83,13 @@ import lib.convert {
     to_js_string, to_number_abstract, to_property_key
 }
 import lib.fault { Abrupt, Completion, Fault }
-import lib.gc { GcMode, LeakError }
+import lib.gc { GcMode, HeapStats, LeakError }
 import lib.host { Host }
 import lib.native {
     ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
     natives_bind
 }
+import lib.feedback { Feedback }
 import lib.object { BoundSlots, MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
 import lib.parse { ParsedScript, parse_script }
 import lib.property { PropertyDescriptor }
@@ -108,6 +109,15 @@ const MAX_INTERNED_NAMES: i64 = 1_048_576
 
 # A step budget that never runs out.
 const UNLIMITED: i64 = -1
+
+# Allocations between minor collections under GcMode.Generational.
+const NURSERY_ENTRIES: i64 = 8192
+const NURSERY_BYTES: i64 = 4_194_304
+
+# The fewest live entries and scope records that trigger a major collection:
+# below them the heap is too small for a collection to pay for itself.
+const MAJOR_MIN_ENTRIES: i64 = 65536
+const MAJOR_MIN_SCOPES: i64 = 16384
 
 
 # One live call: the compiled code it runs, the instruction it is at, its
@@ -182,6 +192,7 @@ struct VmState<H: Host>
     generators: Generators
     functions: FunctionTable
     program_base: Vec<i64>      # per code index: the code index of its program's function 0
+    feedback: Vec<Feedback>     # per code index: its name keys and inline caches
     scopes: ScopeArena
     stack: Vec<Frame>
     max_depth: i64
@@ -189,6 +200,12 @@ struct VmState<H: Host>
     executed: i64
     gc: GcMode
     collections: i64
+    minor_collections: i64
+    peak_bytes: i64             # the most heap bytes live before any collection
+    next_major: i64             # live entries that trigger the next major collection
+    next_major_scopes: i64      # live scope records that trigger it
+    checked_allocated: i64      # allocations when the collector last looked
+    checked_scopes: i64         # live scope records when it last looked
     nested: i64                 # nested dispatch loops running (natives calling back)
     holds: Vec<Value>           # the embedder's handle table
     joining: Vec<HeapHandle>    # the objects Array.prototype.join is inside, innermost last
@@ -227,6 +244,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             generators: generators,
             functions: FunctionTable.new(),
             program_base: vec_new<i64>(),
+            feedback: vec_new<Feedback>(),
             scopes: ScopeArena.new(),
             stack: vec_new<Frame>(),
             max_depth: max_depth,
@@ -234,6 +252,12 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             executed: 0,
             gc: GcMode.OnDemand,
             collections: 0,
+            minor_collections: 0,
+            peak_bytes: 0,
+            next_major: MAJOR_MIN_ENTRIES,
+            next_major_scopes: MAJOR_MIN_SCOPES,
+            checked_allocated: 0,
+            checked_scopes: 0,
             nested: 0,
             holds: vec_new<Value>(),
             joining: vec_new<HeapHandle>()
@@ -446,7 +470,7 @@ impl<H: Host> Vm<H>
     # Make `def` into a function value: a realm function object running its
     # code. Fails with OutOfMemory when a table cannot grow.
     pub fn make_closure(self: @&Vm<H>, def: FunctionDef) -> Result<Value, Fault>
-        stress_point(@&self.state)
+        gc_point(@&self.state)
         let lexical: bool = def.code.has_lexical_this()
         let code: i64 = match self.state.functions.add_code(def.code)
             Ok(at) => at
@@ -469,7 +493,7 @@ impl<H: Host> Vm<H>
     # Take every function of `program` and return its entry function, ready
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
-        stress_point(@&self.state)
+        gc_point(@&self.state)
         match load_code(@&self.state, program, None)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
@@ -495,7 +519,7 @@ impl<H: Host> Vm<H>
 
     # An ordinary object with no properties, linked to Object.prototype.
     pub fn allocate_object(self: @&Vm<H>) -> Result<Value, Fault>
-        stress_point(@&self.state)
+        gc_point(@&self.state)
         match self.state.realm.new_object_with(self.state.realm.object_prototype())
             Ok(h) => Ok(Value.from_object(h))
             Err(cause) => Err(realm_fault(cause))
@@ -513,15 +537,27 @@ impl<H: Host> Vm<H>
     pub fn frames(self: @Vm<H>) -> i64
         self.state.stack.len
 
-    # Collect on demand only, or under Stress at every allocation point: each
-    # embedder allocation and each instruction of the outermost loop that
-    # may allocate.
+    # How the heap collects (a new Vm collects on demand only). A mode other
+    # than OnDemand is checked at each embedder allocation and each
+    # instruction of the outermost loop that may allocate.
     pub fn set_gc_mode(self: @&Vm<H>, mode: GcMode)
         self.state.gc = mode
 
-    # Collections this Vm has run, on demand and under stress.
+    # Collections this Vm has run, minor and major.
     pub fn collections(self: @Vm<H>) -> i64
         self.state.collections
+
+    # What the heap has done since the Vm was made.
+    pub fn heap_stats(self: @&Vm<H>) -> HeapStats
+        sample_peak(@&self.state)
+        HeapStats {
+            minor_collections: self.state.minor_collections,
+            major_collections: self.state.collections - self.state.minor_collections,
+            allocated: self.state.realm.allocated_entries(),
+            live: self.state.realm.live_entries(),
+            live_bytes: self.state.realm.used_bytes(),
+            peak_bytes: self.state.peak_bytes
+        }
 
     # Objects live beyond the realm's own.
     pub fn live_objects(self: @Vm<H>) -> i64
@@ -732,24 +768,22 @@ fn catch_throw<H: Host>(s: @&VmState<H>, base: i64, thrown: Value) -> Result<boo
 # Execute the instruction at the top frame's program counter.
 fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
     let code_index: i64 = s.stack[f].code
-    let code_len: i64 = match s.functions.code_at(code_index)
-        Some(code) => code.len()
+    let code: @Function = match s.functions.code_at(code_index)
+        Some(found) => found
         None => return Err(internal("the frame names no compiled code"))
+    let code_len: i64 = code.len()
     let pc: i64 = s.stack[f].pc
     if pc < 0 or pc > code_len
         return Err(internal("the program counter is outside the code"))
     if pc == code_len
         return finish_frame(s, base, Value.from_undefined())
-    let insn: Insn = match s.functions.code_at(code_index)
-        Some(code) =>
-            match code.at(pc)
-                Some(i) => i
-                None => return Err(internal("no instruction at the program counter"))
-        None => return Err(internal("the frame names no compiled code"))
+    let insn: Insn = match code.at(pc)
+        Some(i) => i
+        None => return Err(internal("no instruction at the program counter"))
     s.stack[f].pc = pc + 1
     let family: Family = family_of(insn.op)
     if may_allocate(family)
-        stress_point(s)
+        gc_point(s)
     match family
         Family.Return =>
             let v: Value = get_reg(s, f, insn.a as i64)?
@@ -896,10 +930,15 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
     let callee_reg: i64 = insn.a as i64
     let callee: Value = get_reg(s, f, callee_reg)?
     let first: i64 = insn.b as i64
+    let pc: i64 = s.stack[f].pc - 1
+    let plain_call: bool = insn.op == Opcode.Call or insn.op == Opcode.CallMethod
+    var known: Option<ClosureInfo> = None
+    if plain_call
+        known = cached_callee(s, code_index, pc, callee)
     let constructing: bool = insn.op == Opcode.Construct or insn.op == Opcode.ConstructSpread
     if constructing and not is_constructor(s, callee)
         return Err(not_callable_at(s, code_index, insn.aux, callee, "constructor"))
-    if not constructing and not is_callable(s, callee)
+    if not constructing and known.is_none() and not is_callable(s, callee)
         return Err(not_callable_at(s, code_index, insn.aux, callee, "function"))
     var args: Vec<Value> = vec_new<Value>()
     match insn.op
@@ -922,7 +961,46 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         if first < 1
             return Err(internal("a method call has no receiver register"))
         this = get_reg(s, f, first - 1)?
+    match known
+        Some(info) => return call_known(s, f, callee_reg, span_from_vec<Value>(@args), this, info)
+        None => pass
+    if plain_call
+        fill_callee(s, code_index, pc, callee)
     call_at(s, f, callee_reg, span_from_vec<Value>(@args), this)
+
+# Call the closure `info` describes, a call site's cached callee in
+# register `callee_reg`, as `call_at` calls any callee.
+fn call_known<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64, args: [Value],
+                       this: Value, info: ClosureInfo) -> Result<(), Abrupt>
+    let spec: CallSpec = CallSpec {
+        callee: get_reg(s, f, callee_reg)?,
+        args: args,
+        this: this,
+        new_target: None,
+        ret: callee_reg
+    }
+    match push_closure(s, spec, info)?
+        CallOutcome.Pushed => Ok(())
+        CallOutcome.Done(v) => set_reg(s, f, callee_reg, v)
+
+# The closure a call site cached when `callee` is the one it called last,
+# or None on a miss.
+fn cached_callee<H: Host>(s: @VmState<H>, code_index: i64, pc: i64,
+                          callee: Value) -> Option<ClosureInfo>
+    feedback_at(s, code_index)?.callee(pc, callee)
+
+# Cache `callee` at a call site when a call runs it as a closure: no
+# forwarder, generator `next`, bound function or native comes first.
+fn fill_callee<H: Host>(s: @&VmState<H>, code_index: i64, pc: i64, callee: Value)
+    if feedback_at(s, code_index).is_none()
+        return
+    if forward_of(s, callee).is_some() or is_generator_next(s, callee)
+        return
+    if s.realm.bound_slots(callee).is_some() or s.natives.find(callee).is_some()
+        return
+    match s.functions.resolve(callee)
+        Some(info) => s.feedback[code_index].fill_callee(pc, callee, info)
+        None => pass
 
 # True when `value` is a function a call can run.
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
@@ -1134,16 +1212,14 @@ fn property_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
     let c: i64 = insn.c as i64
     match insn.op
         Opcode.GetProperty =>
-            let key: PropertyKey = text_key(s, code_index, insn.c)?
-            let v: Value = get_value(s, get_reg(s, f, b)?, key)?
+            let v: Value = get_named(s, f, code_index, get_reg(s, f, b)?, insn.c)?
             set_reg(s, f, a, v)
         Opcode.GetIndex =>
             let key: PropertyKey = to_property_key(s, get_reg(s, f, c)?)?
             let v: Value = get_value(s, get_reg(s, f, b)?, key)?
             set_reg(s, f, a, v)
         Opcode.SetProperty =>
-            let key: PropertyKey = text_key(s, code_index, insn.c)?
-            set_value(s, f, get_reg(s, f, a)?, key, get_reg(s, f, b)?)
+            set_named(s, f, code_index, get_reg(s, f, a)?, insn.c, get_reg(s, f, b)?)
         Opcode.SetIndex =>
             let key: PropertyKey = to_property_key(s, get_reg(s, f, c)?)?
             set_value(s, f, get_reg(s, f, a)?, key, get_reg(s, f, b)?)
@@ -1279,17 +1355,15 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
                         return Ok(())
                     Err(scope_abrupt(s, cause))
         Opcode.DeleteGlobal =>
-            let text: StrView = text_of(s, code_index, insn.b)?
-            let key: PropertyKey = name_key(s, text)?
+            let key: PropertyKey = text_key(s, code_index, insn.b)?
             let global: Value = Value.from_object(s.globals.global())
             let done: bool = delete_value(s, f, global, key)?
             set_reg(s, f, a, Value.from_bool(done))
         Opcode.LoadGlobal =>
-            let v: Value = load_global(s, code_index, insn.b)?
+            let v: Value = load_global(s, f, code_index, insn.b)?
             set_reg(s, f, a, v)
         Opcode.LoadGlobalOrUndefined =>
-            let text: StrView = text_of(s, code_index, insn.b)?
-            let key: PropertyKey = name_key(s, text)?
+            let key: PropertyKey = text_key(s, code_index, insn.b)?
             let global: Value = Value.from_object(s.globals.global())
             if not realm_try(s, s.realm.object_has(global.payload, key))?
                 return set_reg(s, f, a, Value.from_undefined())
@@ -1439,6 +1513,12 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
     let info: ClosureInfo = match s.functions.resolve(spec.callee)
         Some(found) => found
         None => return Err(not_callable(s, spec.callee))
+    push_closure(s, spec, info)
+
+# The closure `info` describes, the callee of `spec`: push its frame, or
+# start it when it is a generator function.
+fn push_closure<H: Host>(s: @&VmState<H>, spec: CallSpec,
+                         info: ClosureInfo) -> Result<CallOutcome, Abrupt>
     match info.kind
         Normal => pass
         Method => pass
@@ -1841,10 +1921,14 @@ fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram,
     for i in 0..count / 2
         functions.swap(i, count - 1 - i)
     while functions.len > 0
-        match s.functions.add_code(functions.pop())
+        let code: Function = functions.pop()
+        let texts: i64 = code.text_count()
+        match s.functions.add_code(code)
             Ok(_) => pass
             Err(_) => return Err(out_of_memory())
         if not s.program_base.push(base)
+            return Err(out_of_memory())
+        if not s.feedback.push(Feedback.with_texts(texts))
             return Err(out_of_memory())
     let bound: BoundCode = BoundCode {
         code: base + entry,
@@ -2107,8 +2191,69 @@ fn interned<H: Host>(s: @&VmState<H>, text: StrView) -> Result<Value, Abrupt>
 # The property key a literal name spells: an element index for a canonical
 # array index, an interned name otherwise.
 fn text_key<H: Host>(s: @&VmState<H>, code_index: i64, index: u16) -> Result<PropertyKey, Abrupt>
-    let text: StrView = text_of(s, code_index, index)?
-    name_key(s, text)
+    match feedback_at(s, code_index)
+        Some(feedback) =>
+            match feedback.key_at(index as i64)
+                Some(key) => return Ok(key)
+                None => pass
+        None => return name_key(s, text_of(s, code_index, index)?)
+    let key: PropertyKey = name_key(s, text_of(s, code_index, index)?)?
+    s.feedback[code_index].remember_key(index as i64, key)
+    Ok(key)
+
+# The feedback of compiled function `code_index`, or None for code loaded
+# without any.
+fn feedback_at<H: Host>(s: @VmState<H>, code_index: i64) -> Option<@Feedback>
+    if code_index < 0 or code_index >= s.feedback.len
+        return None
+    Some(@s.feedback[code_index])
+
+# The value the load site at `pc` caches for `receiver`, or None on a miss.
+fn cached_load<H: Host>(s: @VmState<H>, code_index: i64, pc: i64, receiver: Value) -> Option<Value>
+    feedback_at(s, code_index)?.load(@s.realm, pc, receiver)
+
+# After a missed load of `key` on `receiver`, cache where it was found.
+fn fill_load_site<H: Host>(s: @&VmState<H>, code_index: i64, pc: i64, receiver: Value,
+                           key: PropertyKey)
+    if feedback_at(s, code_index).is_some()
+        s.feedback[code_index].fill_load(@s.realm, pc, receiver, key)
+
+# Store `value` through the store site at `pc`; false on a miss.
+fn cached_store<H: Host>(s: @&VmState<H>, code_index: i64, pc: i64, target: Value,
+                         value: Value) -> bool
+    match feedback_at(s, code_index)
+        Some(feedback) => feedback.store(@&s.realm, pc, target, value)
+        None => false
+
+# After a missed store of `key` on `target`, cache its slot.
+fn fill_store_site<H: Host>(s: @&VmState<H>, code_index: i64, pc: i64, target: Value,
+                            key: PropertyKey)
+    if feedback_at(s, code_index).is_some()
+        s.feedback[code_index].fill_store(@s.realm, pc, target, key)
+
+# `receiver.name`, where text constant `name` spells the name: through the
+# load site's cache on a hit, the runtime lookup on a miss.
+fn get_named<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, receiver: Value,
+                      name: u16) -> Result<Value, Abrupt>
+    let pc: i64 = s.stack[f].pc - 1
+    match cached_load(s, code_index, pc, receiver)
+        Some(v) => return Ok(v)
+        None => pass
+    let key: PropertyKey = text_key(s, code_index, name)?
+    let v: Value = get_value(s, receiver, key)?
+    fill_load_site(s, code_index, pc, receiver, key)
+    Ok(v)
+
+# `target.name = value`, through the store site's cache on a hit.
+fn set_named<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, target: Value,
+                      name: u16, value: Value) -> Result<(), Abrupt>
+    let pc: i64 = s.stack[f].pc - 1
+    if cached_store(s, code_index, pc, target, value)
+        return Ok(())
+    let key: PropertyKey = text_key(s, code_index, name)?
+    set_value(s, f, target, key, value)?
+    fill_store_site(s, code_index, pc, target, key)
+    Ok(())
 
 fn name_key<H: Host>(s: @&VmState<H>, text: StrView) -> Result<PropertyKey, Abrupt>
     let js: JSString = JSString.from_utf8(text)
@@ -2491,35 +2636,46 @@ fn is_enumerable<H: Host>(s: @&VmState<H>, holder: HeapHandle,
 # ============================================================================
 
 # A global name's value; a name the global object lacks is a ReferenceError.
-fn load_global<H: Host>(s: @&VmState<H>, code_index: i64, index: u16) -> Result<Value, Abrupt>
-    let text: StrView = text_of(s, code_index, index)?
-    let key: PropertyKey = name_key(s, text)?
+fn load_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
+                        index: u16) -> Result<Value, Abrupt>
+    let pc: i64 = s.stack[f].pc - 1
     let global: HeapHandle = s.globals.global()
+    match cached_load(s, code_index, pc, Value.from_object(global))
+        Some(v) => return Ok(v)
+        None => pass
+    let key: PropertyKey = text_key(s, code_index, index)?
     if not realm_try(s, s.realm.object_has(global, key))?
+        let text: StrView = text_of(s, code_index, index)?
         var message: String = string_new()
         format_into(@&message, "{text} is not defined")
         return Err(raise(s, ErrorClass.ReferenceError, message.as_view()))
-    get_value(s, Value.from_object(global), key)
+    let v: Value = get_value(s, Value.from_object(global), key)?
+    fill_load_site(s, code_index, pc, Value.from_object(global), key)
+    Ok(v)
 
 # Assign a global name: sloppy code creates it; strict code requires it.
 fn store_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: u16,
                          value: Value) -> Result<(), Abrupt>
-    let text: StrView = text_of(s, code_index, index)?
-    let key: PropertyKey = name_key(s, text)?
+    let pc: i64 = s.stack[f].pc - 1
     let global: HeapHandle = s.globals.global()
+    if cached_store(s, code_index, pc, Value.from_object(global), value)
+        return Ok(())
+    let key: PropertyKey = text_key(s, code_index, index)?
     if s.stack[f].strict and not realm_try(s, s.realm.object_has(global, key))?
+        let text: StrView = text_of(s, code_index, index)?
         var message: String = string_new()
         format_into(@&message, "{text} is not defined")
         return Err(raise(s, ErrorClass.ReferenceError, message.as_view()))
-    set_value(s, f, Value.from_object(global), key, value)
+    set_value(s, f, Value.from_object(global), key, value)?
+    fill_store_site(s, code_index, pc, Value.from_object(global), key)
+    Ok(())
 
 # A script's `var` or function name: a writable, enumerable,
 # non-configurable property of the global object holding undefined, unless
 # the global object already has the property.
 fn declare_global_var<H: Host>(s: @&VmState<H>, code_index: i64,
                                index: u16) -> Result<(), Abrupt>
-    let text: StrView = text_of(s, code_index, index)?
-    let key: PropertyKey = name_key(s, text)?
+    let key: PropertyKey = text_key(s, code_index, index)?
     let global: HeapHandle = s.globals.global()
     if realm_try(s, s.realm.object_has_own(global, key))?
         return Ok(())
@@ -2665,15 +2821,107 @@ fn uncaught_text<H: Host>(s: @&VmState<H>, value: Value) -> Result<String, Abrup
 # own code holds a value the roots miss: between instructions of the
 # outermost loop, and at an embedder call.
 
-# Collect before an allocation when Stress asks for it and no nested loop is
-# running: a native that calls back into the machine holds values the roots
-# cannot see.
-fn stress_point<H: Host>(s: @&VmState<H>)
-    if s.gc == GcMode.Stress and s.nested == 0
-        collect_state(s)
+# Collect before an allocation when the mode asks for it and no nested loop
+# is running: a native that calls back into the machine holds values the
+# roots cannot see.
+fn gc_point<H: Host>(s: @&VmState<H>)
+    if s.nested != 0
+        return
+    match s.gc
+        GcMode.OnDemand => pass
+        GcMode.Generational =>
+            if not allocated_since_check(s)
+                return
+            if nursery_full(s) or s.realm.nearly_full()
+                collect_minor(s)
+            if major_due(s) or s.realm.nearly_full()
+                collect_state(s)
+        GcMode.MarkSweep =>
+            if not allocated_since_check(s)
+                return
+            if major_due(s) or s.realm.young_entries() >= s.next_major or s.realm.nearly_full()
+                collect_state(s)
+        GcMode.Stress =>
+            if s.collections % 2 == 0
+                collect_minor(s)
+            else
+                collect_state(s)
 
-# One full collection. Returns how many objects were freed.
+# True when an entry was allocated or a scope record made since the last
+# check, recording the counts for the next one: otherwise nothing a policy
+# looks at has changed, and the check costs two reads.
+fn allocated_since_check<H: Host>(s: @&VmState<H>) -> bool
+    let allocated: i64 = s.realm.allocated_entries()
+    let scopes: i64 = s.scopes.live_count()
+    if allocated == s.checked_allocated and scopes == s.checked_scopes
+        return false
+    s.checked_allocated = allocated
+    s.checked_scopes = scopes
+    true
+
+# True when the nursery has taken its share of allocations or bytes.
+fn nursery_full<H: Host>(s: @VmState<H>) -> bool
+    s.realm.young_entries() >= NURSERY_ENTRIES or s.realm.young_bytes() >= NURSERY_BYTES
+
+# True when the live heap or the scope records have doubled since the last
+# major collection.
+fn major_due<H: Host>(s: @VmState<H>) -> bool
+    s.realm.live_entries() >= s.next_major or s.scopes.live_count() >= s.next_major_scopes
+
+# Twice `live`, or `floor` when that is more: the next collection's trigger.
+fn doubled_or(floor: i64, live: i64) -> i64
+    if 2 * live > floor then 2 * live else floor
+
+fn sample_peak<H: Host>(s: @&VmState<H>)
+    let used: i64 = s.realm.used_bytes()
+    if used > s.peak_bytes
+        s.peak_bytes = used
+
+# One minor collection: free the young entries the machine's roots and the
+# remembered objects do not reach, and promote the rest; a major one instead
+# when the remembered set lost a write. Scope records and
+# suspended generator frames are written in place with no barrier, so every
+# live one is a root; a major collection frees them. Returns how many objects
+# were freed.
+fn collect_minor<H: Host>(s: @&VmState<H>) -> i64
+    if s.realm.needs_major()
+        return collect_state(s)
+    sample_peak(s)
+    s.collections += 1
+    s.minor_collections += 1
+    var gray: Vec<HeapHandle> = s.realm.begin_minor_collection()
+    var values: Vec<Value> = vec_new<Value>()
+    for v in s.holds
+        values.push(v)
+    for f in 0..s.stack.len
+        frame_registers(@s.stack[f], @&values)
+    s.scopes.live_values(@&values)
+    for r in 0..s.generators.records.len
+        if is_parked(s.generators.records[r].status)
+            frame_registers(@s.generators.parked[s.generators.records[r].parked_at], @&values)
+    drain(s, @&gray, @&values)
+    var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
+    let count: i64 = s.realm.finish_collection(@&freed)
+    for gone in freed
+        forget_generator(s, gone)
+    count
+
+# Mark every value in `values` and trace every object in `gray`, with what
+# the machine keeps beside it, until both are empty.
+fn drain<H: Host>(s: @&VmState<H>, gray: @&Vec<HeapHandle>, values: @&Vec<Value>)
+    loop
+        while values.len > 0
+            s.realm.mark_value(values.pop(), gray)
+        if gray.len == 0
+            break
+        let h: HeapHandle = gray.pop()
+        s.realm.trace_object(h, gray)
+        trace_machine_payload(s, h, values)
+
+# One full collection. Returns how many objects were freed. The next one is
+# due when the live heap or the scope records double from here.
 fn collect_state<H: Host>(s: @&VmState<H>) -> i64
+    sample_peak(s)
     s.collections += 1
     mark_roots(s)
     var freed: Vec<HeapHandle> = vec_new<HeapHandle>()
@@ -2681,6 +2929,8 @@ fn collect_state<H: Host>(s: @&VmState<H>) -> i64
     s.scopes.sweep()
     for gone in freed
         forget_generator(s, gone)
+    s.next_major = doubled_or(MAJOR_MIN_ENTRIES, s.realm.live_entries())
+    s.next_major_scopes = doubled_or(MAJOR_MIN_SCOPES, s.scopes.live_count())
     count
 
 # Mark everything reachable from the realm and the machine.
@@ -2692,17 +2942,21 @@ fn mark_roots<H: Host>(s: @&VmState<H>)
         values.push(v)
     for f in 0..s.stack.len
         frame_values(@s.stack[f], @&s.scopes, @&values)
-    loop
-        while values.len > 0
-            s.realm.mark_value(values.pop(), @&gray)
-        if gray.len == 0
-            break
-        let h: HeapHandle = gray.pop()
-        s.realm.trace_object(h, @&gray)
-        trace_machine_payload(s, h, @&values)
+    drain(s, @&gray, @&values)
 
 # Add every value frame `frame` holds to `values`, marking its scopes.
 fn frame_values(frame: @Frame, scopes: @&ScopeArena, values: @&Vec<Value>)
+    frame_registers(frame, values)
+    match frame.scope
+        Some(scope) => scopes.mark(scope, values)
+        None => pass
+    for i in 0..frame.handlers.len
+        match frame.handlers[i].scope
+            Some(scope) => scopes.mark(scope, values)
+            None => pass
+
+# Add every value `frame` holds outside its scopes to `values`.
+fn frame_registers(frame: @Frame, values: @&Vec<Value>)
     for r in 0..frame.regs.len
         values.push(frame.regs[r])
     for a in 0..frame.args.len
@@ -2712,13 +2966,6 @@ fn frame_values(frame: @Frame, scopes: @&ScopeArena, values: @&Vec<Value>)
     match frame.new_target
         Some(v) => values.push(v)
         None => pass
-    match frame.scope
-        Some(scope) => scopes.mark(scope, values)
-        None => pass
-    for i in 0..frame.handlers.len
-        match frame.handlers[i].scope
-            Some(scope) => scopes.mark(scope, values)
-            None => pass
 
 # Add what the machine keeps beside object `h` to `values`: a closure's
 # scope, home object and captured `this`; a suspended generator's frame.

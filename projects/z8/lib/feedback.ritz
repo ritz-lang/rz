@@ -1,0 +1,148 @@
+# feedback: one function's runtime feedback, read and filled against a realm.
+#
+# The VM keeps a Feedback per compiled function: the property key each text
+# constant names, interned on first use; the shape-keyed inline caches of its
+# named load and store sites; and the callee cache of its call sites. The
+# tables themselves are lib/ic; this module decides what a site may cache and
+# answers a hit from the realm's object store. See docs/DESIGN.md §6.3.
+
+import ritzlib.option { Option }
+
+import lib.builtin { Intrinsics }
+import lib.closure { ClosureInfo }
+import lib.ic { CallCache, IcEntry, IcHolder, IcKey, IcKind, IcTable, NameKeys, ic_table_new }
+import lib.object { CachedSlot }
+import lib.shape { PropertyKey, ShapeId }
+import lib.value { HeapHandle, Value, ValueTag }
+
+# The largest shape index or slot offset an inline cache entry holds.
+const U32_MAX: i64 = 4_294_967_295
+
+# One function's feedback: its name keys, property sites and call sites.
+pub struct Feedback
+    names: NameKeys
+    sites: IcTable
+    calls: CallCache
+
+# The u32 an inline cache stores for `n`, or None when it does not fit.
+fn as_u32(n: i64) -> Option<u32>
+    if n < 0 or n > U32_MAX
+        return None
+    Some(n as u32)
+
+# The inline cache key for `shape` at a site of `kind`, or None when the
+# shape's index does not fit the cache.
+fn ic_key(shape: ShapeId, kind: IcKind) -> Option<IcKey>
+    Some(IcKey { shape: as_u32(shape.index())?, kind: kind })
+
+# The heap handle of `v` when it is an object, else None.
+fn object_of(v: Value) -> Option<HeapHandle>
+    if v.tag != ValueTag.Object
+        return None
+    Some(v.payload)
+
+impl Feedback
+    # Empty feedback for a function with `texts` text constants.
+    pub fn with_texts(texts: i64) -> Feedback
+        Feedback {
+            names: NameKeys.with_texts(texts),
+            sites: ic_table_new(0),
+            calls: CallCache.new()
+        }
+
+    # The key text constant `index` names, when a previous access cached it.
+    pub fn key_at(self: @Feedback, index: i64) -> Option<PropertyKey>
+        self.names.key_at(index)
+
+    # Cache `key` as the key text constant `index` names.
+    pub fn remember_key(self: @&Feedback, index: i64, key: PropertyKey)
+        self.names.remember(index, key)
+
+    # The value the load site at `pc` caches for `receiver`, or None on a
+    # miss. A prototype entry hits only while the prototype keeps the shape
+    # it had when the entry was filled.
+    pub fn load(self: @Feedback, realm: @Intrinsics, pc: i64, receiver: Value) -> Option<Value>
+        let target: HeapHandle = object_of(receiver)?
+        let key: IcKey = ic_key(realm.object_fast_shape(target)?, IcKind.Load)?
+        let entry: IcEntry = self.sites.lookup(as_u32(pc)?, key)?
+        match entry.holder
+            IcHolder.Receiver => realm.object_fast_slot(target, entry.slot as i64)
+            IcHolder.Prototype { object, shape } =>
+                let now: ShapeId = realm.object_fast_shape(object)?
+                if now.index() != shape as i64
+                    return None
+                realm.object_fast_slot(object, entry.slot as i64)
+
+    # After a load of `key` on `receiver` missed, cache where it is found
+    # now, when the realm says the site may cache it.
+    pub fn fill_load(self: @&Feedback, realm: @Intrinsics, pc: i64, receiver: Value,
+                     key: PropertyKey)
+        let target: HeapHandle = match object_of(receiver)
+            Some(h) => h
+            None => return
+        let site: CachedSlot = match realm.object_load_site(target, key)
+            Some(found) => found
+            None => return
+        let holder: IcHolder = match site.holder
+            Some(object) =>
+                match as_u32(site.holder_shape.index())
+                    Some(shape) => IcHolder.Prototype { object: object, shape: shape }
+                    None => return
+            None => IcHolder.Receiver
+        self.fill_site(pc, site, IcKind.Load, holder)
+
+    # Store `value` through the store site at `pc`; false on a miss, having
+    # stored nothing.
+    pub fn store(self: @Feedback, realm: @&Intrinsics, pc: i64, target: Value,
+                 value: Value) -> bool
+        let object: HeapHandle = match object_of(target)
+            Some(h) => h
+            None => return false
+        let shape: ShapeId = match realm.object_fast_shape(object)
+            Some(found) => found
+            None => return false
+        let entry: IcEntry = match self.store_entry(pc, shape)
+            Some(found) => found
+            None => return false
+        realm.object_set_fast_slot(object, entry.slot as i64, value)
+
+    # After a store of `key` on `target` missed, cache its slot when it is
+    # now an own writable data property.
+    pub fn fill_store(self: @&Feedback, realm: @Intrinsics, pc: i64, target: Value,
+                      key: PropertyKey)
+        let object: HeapHandle = match object_of(target)
+            Some(h) => h
+            None => return
+        match realm.object_store_site(object, key)
+            Some(site) => self.fill_site(pc, site, IcKind.Store, IcHolder.Receiver)
+            None => pass
+
+    # What `callee` is when it is the closure the call site at `pc` cached.
+    pub fn callee(self: @Feedback, pc: i64, callee: Value) -> Option<ClosureInfo>
+        self.calls.lookup(as_u32(pc)?, object_of(callee)?)
+
+    # Cache `callee`, a closure described by `info`, at the call site at `pc`.
+    pub fn fill_callee(self: @&Feedback, pc: i64, callee: Value, info: ClosureInfo)
+        match as_u32(pc)
+            Some(at) =>
+                match object_of(callee)
+                    Some(h) => self.calls.fill(at, h, info)
+                    None => pass
+            None => pass
+
+    # The store entry at `pc` for an object of `shape`, or None.
+    fn store_entry(self: @Feedback, pc: i64, shape: ShapeId) -> Option<IcEntry>
+        self.sites.lookup(as_u32(pc)?, ic_key(shape, IcKind.Store)?)
+
+    # Fill the site at `pc` with `site` as a `kind` entry held by `holder`,
+    # unless a number does not fit the cache.
+    fn fill_site(self: @&Feedback, pc: i64, site: CachedSlot, kind: IcKind, holder: IcHolder)
+        let at: u32 = match as_u32(pc)
+            Some(n) => n
+            None => return
+        let offset: u32 = match as_u32(site.offset)
+            Some(n) => n
+            None => return
+        match ic_key(site.shape, kind)
+            Some(key) => self.sites.fill_held(at, key, offset, holder)
+            None => pass
