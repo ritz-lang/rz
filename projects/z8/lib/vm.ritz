@@ -1605,6 +1605,8 @@ fn length_of(n: f64) -> i64
 fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
     let base: i64 = s.functions.code_count()
     let entry: i64 = program.entry
+    let strict: bool = entry >= 0 and entry < program.functions.len and
+        program.functions[entry].is_strict()
     var functions: Vec<Function> = program.functions
     let count: i64 = functions.len
     # Reversed once, so each pop takes the next function in program order.
@@ -1621,7 +1623,7 @@ fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value
         env: None,
         home_object: None,
         kind: FunctionKind.Normal,
-        strict: false,
+        strict: strict,
         this: Value.from_undefined()
     }
     new_function_value(s, bound)
@@ -1703,6 +1705,9 @@ fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i6
     let is_async: bool = match s.functions.code_at(code)
         Some(found) => found.is_async()
         None => false
+    let strict: bool = match s.functions.code_at(code)
+        Some(found) => found.is_strict()
+        None => false
     var kind: FunctionKind = if lexical then FunctionKind.Arrow else FunctionKind.Normal
     if generator
         kind = FunctionKind.Generator
@@ -1713,7 +1718,7 @@ fn make_function_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: i6
         env: s.stack[f].scope,
         home_object: home,
         kind: kind,
-        strict: s.stack[f].strict,
+        strict: strict or s.stack[f].strict,
         this: Value.from_undefined()
     })
 
@@ -1804,7 +1809,9 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
         let length: i64 = n as i64
         if n < 0.0 or n > (MAX_ARRAY_LENGTH as f64) or length as f64 != n
             return Err(raise(s, ErrorClass.RangeError, "Invalid array length"))
-        return realm_try(s, s.realm.object_set_array_length(object, length))
+        return match s.realm.object_set_array_length(object, length)
+            Ok(_) => Ok(())
+            Err(cause) => refused_write(s, f, cause)
     match s.realm.object_put(object, key, value)
         Ok(done) =>
             match done
@@ -1815,16 +1822,20 @@ fn set_value<H: Host>(s: @&VmState<H>, f: i64, target: Value, key: PropertyKey,
                     let function: Value = Value.from_object(setter)
                     call_function(s, function, target, span_from_vec<Value>(@args))?
                     Ok(())
-        Err(cause) =>
-            match cause
-                BuiltinError.Object(_) =>
-                    match builtin_failure(cause)
-                        NativeFailure.OutOfMemory => Err(out_of_memory())
-                        NativeFailure.Throw(class, message) =>
-                            if s.stack[f].strict
-                                return Err(raise(s, class, message.as_view()))
-                            Ok(())
-                _ => Err(abrupt_of(s, builtin_failure(cause)))
+        Err(cause) => refused_write(s, f, cause)
+
+# A store's refusal of a write: silent in sloppy code and a TypeError in
+# strict code. A failure of the engine itself is never silent.
+fn refused_write<H: Host>(s: @&VmState<H>, f: i64, cause: BuiltinError) -> Result<(), Abrupt>
+    match cause
+        BuiltinError.Object(_) =>
+            match builtin_failure(cause)
+                NativeFailure.OutOfMemory => Err(out_of_memory())
+                NativeFailure.Throw(class, message) =>
+                    if s.stack[f].strict
+                        return Err(raise(s, class, message.as_view()))
+                    Ok(())
+        _ => Err(abrupt_of(s, builtin_failure(cause)))
 
 # `delete target[key]`: true unless the property refuses, which is a
 # TypeError in strict code.
@@ -1839,9 +1850,6 @@ fn delete_value<H: Host>(s: @&VmState<H>, f: i64, target: Value,
         if s.stack[f].strict
             return Err(raise(s, ErrorClass.TypeError, "Cannot delete property 'length' of an array"))
         return Ok(false)
-    if key.is_index() and realm_try(s, s.realm.object_is_array(object))?
-        realm_try(s, s.realm.object_delete_element(object, key.id()))?
-        return Ok(true)
     let done: bool = realm_try(s, s.realm.object_delete(object, key))?
     if not done and s.stack[f].strict
         return Err(raise(s, ErrorClass.TypeError, "Cannot delete a non-configurable property"))
@@ -2074,11 +2082,9 @@ fn key_code(key: PropertyKey) -> i64
     let kind: i64 = if key.is_index() then 1 else 0
     key.id() * 2 + kind
 
-# An element is enumerable; a named property is when its attributes say so.
+# True when the own property `key` of `holder` is enumerable.
 fn is_enumerable<H: Host>(s: @&VmState<H>, holder: HeapHandle,
                           key: PropertyKey) -> Result<bool, Abrupt>
-    if key.is_index()
-        return Ok(true)
     match realm_try(s, s.realm.object_attributes(holder, key))?
         Some(attributes) => Ok(attributes.enumerable)
         None => Ok(false)
