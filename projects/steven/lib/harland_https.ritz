@@ -1,22 +1,20 @@
 # harland_https: one Messages POST from a Harland process.
 #
 # The bytes in are the HTTP request guest_reply built, bearer included.
-# This module writes them on a verified TLS connection and returns the
-# response body. A missing trust store, a bad chain, a hostname mismatch,
-# or an expired certificate stops the call. The bearer is not sent on an
+# This module writes them on a verified TLS connection and gives back the
+# response body as it arrives. A missing trust store, a bad chain, a
+# hostname mismatch, or an expired certificate stops the call. The bearer is not sent on an
 # unverified socket, and no error text includes the request.
 #
 # Imported only by the Harland entry, so the default test suite never
 # opens a socket.
 
-import ritzlib.ascii { ascii_hex_value }
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec }
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.ca_store { CaStore }
@@ -24,12 +22,15 @@ import cryptosec.tls13_stream {
     Read, TlsError, TlsStream, Write, tls_stream_connect,
 }
 import dns.resolver { ResolveError }
+import http.message { HttpError }
+import http.stream { Stream, StreamError }
 import libnet.blocking { BlockingTcp, net_attach }
 import libnet.error { NetError }
 import libnet.resolve_client { resolve }
 
 import lib.api { ApiError, status_error }
-import lib.transport { Chunks, Transport, chunks_new }
+import lib.transport { Transport }
+import lib.wire_reply { WireReply, wire_exchange }
 
 const HOST: StrView = "api.anthropic.com"
 const PORT: u16 = 443
@@ -37,9 +38,6 @@ const PORT: u16 = 443
 # Bound on each connect, read and write. A handshake on a software-emulated
 # CPU needs more than a few seconds.
 const TIMEOUT_MS: i64 = 120000
-
-# One response, headers and body, is enough for a short Messages reply.
-const READ_CAP: i64 = 1048576
 
 # The TCP stream cryptosec reads and writes.
 struct Pipe
@@ -63,50 +61,86 @@ impl Write for Pipe
                     NetError.Closed => Err(Errno.ConnReset)
                     _ => Err(Errno.Io)
 
+# cryptosec's TLS as http.client's byte stream. `failure` keeps the last
+# TLS failure, which the HTTP layer can only report as a closed stream.
+struct TlsConn
+    tls: TlsStream<Pipe>
+    failure: Option<TlsError>
+
+impl Stream for TlsConn
+    fn read(self: @&TlsConn, buf: [u8]) -> Result<i64, StreamError>
+        match self.tls.read(buf)
+            Ok(n) => Ok(n)
+            Err(e) => Err(noted(self, e))
+
+    fn write_all(self: @&TlsConn, data: [u8]) -> Result<(), StreamError>
+        match self.tls.write(data)
+            Ok(_) => Ok(())
+            Err(e) => Err(noted(self, e))
+
+fn noted(conn: @&TlsConn, e: TlsError) -> StreamError
+    conn.failure = Some(e)
+    StreamError.Closed
+
+# What went wrong on `conn`: the TLS failure when there was one, else the
+# HTTP layer's.
+fn http_failed(conn: @TlsConn, error: HttpError) -> ApiError
+    match conn.failure
+        Some(tls) => tls_failed(tls)
+        None =>
+            let why: String = error.describe()
+            remote_join("http: ", why.as_view())
+
 # A verified Messages connection. `status` is the HTTP status of the last
-# response, None until one arrives.
+# response, None until one arrives; `reply` is the response being read.
 pub struct Messages
     status: Option<i64>
-    out: Chunks
+    reply: Option<WireReply<TlsConn>>
 
 impl Messages
     # No connection yet.
     pub fn new() -> Messages
-        Messages { status: None, out: chunks_new() }
+        Messages { status: None, reply: None }
 
     # The HTTP status of the last response, None when there was none.
     pub fn http_status(self: @Messages) -> Option<i64>
         self.status
 
-# The response is read whole: it comes back from next_chunk in one piece.
+# The body comes back from next_chunk as the connection delivers it, so a
+# streamed reply is shown while it is still arriving.
 impl Transport for Messages
     fn send(self: @&Messages, request: StrView) -> Result<(), ApiError>
-        self.out.clear()
-        let body: String = self.post(request)?
-        self.out.put(body)
+        self.reply = None
+        let tls: TlsStream<Pipe> = open_tls()?
+        let conn: TlsConn = TlsConn { tls: tls, failure: None }
+        var reply: WireReply<TlsConn> = match wire_exchange(conn, request)
+            Ok(r) => r
+            Err(e) =>
+                let why: String = e.describe()
+                return Err(remote_join("http: ", why.as_view()))
+        self.status = Some(reply.status)
+        if reply.status != 200
+            return Err(refused(@&reply))
+        self.reply = Some(reply)
         Ok(())
 
     fn next_chunk(self: @&Messages) -> Result<Option<String>, ApiError>
-        Ok(self.out.take())
+        match @&self.reply
+            Some(reply) =>
+                match reply.next()
+                    Ok(piece) => Ok(piece)
+                    Err(e) => Err(http_failed(reply.stream(), e))
+            None => Ok(None)
 
-impl Messages
-    fn post(self: @&Messages, request: StrView) -> Result<String, ApiError>
-        var tls: TlsStream<Pipe> = open_tls()?
-        match tls.write(request.as_bytes())
-            Ok(_) => pass
-            Err(e) => return Err(tls_failed(e))
-        let raw: String = read_response(@&tls)?
-        let parsed: HttpReply = parse_http(raw.as_view())?
-        self.status = Some(parsed.status)
-        if parsed.status != 200
-            return Err(http_status_error(parsed.status))
-        Ok(parsed.body)
-
-# Status and body of one HTTP response. The body is the entity, not the
-# chunk framing.
-struct HttpReply
-    status: i64
-    body: String
+# A refusal's status, with the body the server explained it in.
+fn refused(reply: @&WireReply<TlsConn>) -> ApiError
+    let status: i64 = reply.status
+    let body: String = match reply.rest()
+        Ok(text) => text
+        Err(e) => e.describe()
+    var out: String = string_new()
+    format_into(@&out, "http {status}: {body.as_view()}")
+    status_error(status, out)
 
 fn remote(text: StrView) -> ApiError
     ApiError.Remote(string_from(text))
@@ -116,12 +150,6 @@ fn remote_join(prefix: StrView, detail: StrView) -> ApiError
     out.push_str(prefix)
     out.push_str(detail)
     ApiError.Remote(out)
-
-fn http_status_error(status: i64) -> ApiError
-    var out: String = string_new()
-    out.push_str("http ")
-    out.push_i64(status)
-    status_error(status, out)
 
 fn net_text(error: NetError) -> StrView
     match error
@@ -192,147 +220,3 @@ fn open_tls() -> Result<TlsStream<Pipe>, ApiError>
     match tls_stream_connect(Pipe { tcp: tcp }, HOST, roots)
         Ok(stream) => Ok(stream)
         Err(error) => Err(tls_failed(error))
-
-# Every byte until the peer closes, or until READ_CAP.
-fn read_response(tls: @&TlsStream<Pipe>) -> Result<String, ApiError>
-    var got: Vec<u8> = vec_new<u8>()
-    var buf: [4096]u8
-    loop
-        let n: i64 = match tls.read(@buf)
-            Ok(read_n) => read_n
-            Err(error) => return Err(tls_failed(error))
-        if n == 0
-            return Ok(string_from_bytes(span_from_vec<u8>(@got)))
-        if n < 0 or got.len() > READ_CAP - n
-            return Err(remote("http: response too large"))
-        let filled: [u8] = @buf
-        if not got.push_span(filled.slice(0, n))
-            return Err(remote("http: out of memory"))
-
-fn parse_http(raw: StrView) -> Result<HttpReply, ApiError>
-    let split: i64 = raw.find("\r\n\r\n")
-    if split >= raw.len
-        return Err(remote("http: malformed response"))
-    let head: StrView = raw.take(split)
-    let rest: StrView = raw.skip(split + 4)
-    let status: i64 = match status_code(head)
-        Some(code) => code
-        None => return Err(remote("http: malformed status line"))
-    match header_value(head, "transfer-encoding")
-        Some(value) =>
-            if contains_token(value, "chunked")
-                let body: String = match decode_chunks(rest)
-                    Ok(text) => text
-                    Err(_) => return Err(remote("http: malformed chunked body"))
-                return Ok(HttpReply { status: status, body: body })
-        None => pass
-    match header_value(head, "content-length")
-        Some(value) =>
-            match value.parse_i64()
-                Some(n) =>
-                    if n < 0 or n > rest.len
-                        return Err(remote("http: incomplete body"))
-                    return Ok(HttpReply { status: status, body: string_from(rest.take(n)) })
-                None => return Err(remote("http: malformed content length"))
-        None => pass
-    Ok(HttpReply { status: status, body: string_from(rest) })
-
-# The status code on the first line, `HTTP/1.1 200 OK`.
-fn status_code(head: StrView) -> Option<i64>
-    let line_end: i64 = head.find("\r\n")
-    let line: StrView = if line_end >= head.len then head else head.take(line_end)
-    let sp: i64 = line.find_byte(' ' as u8)
-    if sp <= 0 or sp + 1 >= line.len
-        return None
-    let after: StrView = line.skip(sp + 1)
-    let sp2: i64 = after.find_byte(' ' as u8)
-    let code: StrView = if sp2 >= after.len then after else after.take(sp2)
-    code.parse_i64()
-
-# The value of header `name`, compared without regard to case.
-fn header_value(head: StrView, name: StrView) -> Option<StrView>
-    let first: i64 = head.find("\r\n")
-    if first >= head.len
-        return None
-    var rest: StrView = head.skip(first + 2)
-    while not rest.is_empty()
-        let end: i64 = rest.find("\r\n")
-        let line: StrView = if end >= rest.len then rest else rest.take(end)
-        if end >= rest.len
-            rest = rest.skip(rest.len)
-        else
-            rest = rest.skip(end + 2)
-        let colon: i64 = line.find_byte(':' as u8)
-        if colon <= 0 or colon >= line.len
-            continue
-        if ascii_eq(line.take(colon).trim(), name)
-            return Some(line.skip(colon + 1).trim())
-    None
-
-fn contains_token(value: StrView, token: StrView) -> bool
-    var rest: StrView = value
-    while not rest.is_empty()
-        let comma: i64 = rest.find_byte(',' as u8)
-        let part: StrView = if comma >= rest.len then rest else rest.take(comma)
-        if ascii_eq(part.trim(), token)
-            return true
-        if comma >= rest.len
-            return false
-        rest = rest.skip(comma + 1)
-    false
-
-fn ascii_eq(a: StrView, b: StrView) -> bool
-    if a.len != b.len
-        return false
-    var i: i64 = 0
-    while i < a.len
-        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
-            return false
-        i += 1
-    true
-
-fn ascii_lower(c: u8) -> u8
-    let n: i64 = c as i64
-    if n >= 65 and n <= 90
-        return (n + 32) as u8
-    c
-
-# `size` as hexadecimal. A chunk extension after `;` is ignored.
-fn hex_size(line: StrView) -> Option<i64>
-    var n: i64 = 0
-    var i: i64 = 0
-    var saw: bool = false
-    while i < line.len
-        let c: u8 = line.get(i)
-        if c == (';' as u8)
-            break
-        let digit: u8 = ascii_hex_value(c)?
-        if n > 576460752303423487
-            return None
-        n = n * 16 + (digit as i64)
-        saw = true
-        i += 1
-    if not saw
-        return None
-    Some(n)
-
-fn decode_chunks(body: StrView) -> Result<String, ApiError>
-    var out: String = string_new()
-    var rest: StrView = body
-    loop
-        let nl: i64 = rest.find("\r\n")
-        if nl >= rest.len
-            return Err(remote("http: malformed chunked body"))
-        let size: i64 = match hex_size(rest.take(nl))
-            Some(n) => n
-            None => return Err(remote("http: malformed chunked body"))
-        rest = rest.skip(nl + 2)
-        if size == 0
-            return Ok(out)
-        if size > rest.len - 2
-            return Err(remote("http: malformed chunked body"))
-        out.push_str(rest.take(size))
-        rest = rest.skip(size)
-        if rest.len < 2 or not rest.take(2).eq("\r\n")
-            return Err(remote("http: malformed chunked body"))
-        rest = rest.skip(2)
