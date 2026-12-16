@@ -1,0 +1,379 @@
+# opt_arith: integer arithmetic folds. Signed division by a power of two,
+# trunc/extend chains, `select c, 1, 0`, small constant multiplies, shift
+# pairs and cancelling add/sub. Each is a pure rewrite; -O0 never calls them.
+# Division and remainder use the same wrapping the lowerer gives the opcodes.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+import rllvm.opt_local
+
+fn bin(m: @&Module, op: Opcode, ty: i64, a: i64, b: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(a)
+    ops.push(b)
+    keep.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid
+
+fn loc_retarget(m: @&Module, at: i64, op: Opcode, value: i64) -> bool
+    var inst: Inst = m.insts.get(at)
+    inst.op = op
+    m.insts.set(at, inst)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(value)
+    set_ops(m, at, @ops)
+    true
+
+# Signed division or remainder by a positive power of two becomes shifts.
+# A zext, or an `and` that clears the sign bit, is a logical shift. This runs
+# before `fold_div`, which would emit the magic multiply instead.
+pub fn fold_sdiv_pow2(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and sdiv_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn sdiv_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if sdiv_at(m, f, @inst, @&keep)
+                grew = true
+            else
+                keep.push(at)
+            k += 1
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+        b += 1
+    changed
+
+fn sdiv_at(m: @&Module, f: @Function, inst: @Inst, keep: @&Vec<i64>) -> bool
+    if inst.name.len == 0 or inst.count != 2
+        return false
+    if inst.op != Opcode.SDiv and inst.op != Opcode.SRem
+        return false
+    let n: i64 = operand(m, inst, 0)
+    let bits: i64 = int_bits_vid(m, n)
+    if bits < 2
+        return false
+    match int_of(m, n)
+        Some(_) => return false
+        None => pass
+    match int_of(m, operand(m, inst, 1))
+        None => false
+        Some(raw) =>
+            match pow2_k(raw, bits)
+                None => false
+                Some(k) =>
+                    let ty: i64 = m.values.get(n).ty
+                    let q: i64 = sdiv_q(m, f, ty, bits, n, k, keep)
+                    let result: i64 = if inst.op == Opcode.SRem then sdiv_r(m, ty, bits, n, q, k, proved_nonneg(m, f, n, bits), keep) else q
+                    rauw(m, f, inst.name, result)
+                    true
+
+fn pow2_k(raw: i64, bits: i64) -> Option<i64>
+    if not sign_clear(raw, bits)
+        return None
+    let u: i64 = mask_bits(raw, bits)
+    if u <= 1
+        return None
+    var v: i64 = u
+    var k: i64 = 0
+    while (v & 1) == 0
+        v = v >> 1
+        k += 1
+        if k >= bits
+            return None
+    if v != 1
+        return None
+    Some(k)
+
+fn proved_nonneg(m: @Module, f: @Function, vid: i64, bits: i64) -> bool
+    let def: i64 = def_at(m, f, vid)
+    if def < 0
+        return false
+    let inst: Inst = m.insts.get(def)
+    if inst.op == Opcode.ZExt and inst.count >= 1
+        let sb: i64 = int_bits_vid(m, operand(m, @inst, 0))
+        return sb > 0 and sb < bits
+    if inst.op == Opcode.And and inst.count == 2
+        match int_of(m, operand(m, @inst, 1))
+            Some(c) => return sign_clear(c, bits)
+            None => pass
+        match int_of(m, operand(m, @inst, 0))
+            Some(c) => return sign_clear(c, bits)
+            None => pass
+    false
+
+fn sdiv_q(m: @&Module, f: @Function, ty: i64, bits: i64, n: i64, k: i64, keep: @&Vec<i64>) -> i64
+    if proved_nonneg(m, f, n, bits)
+        return bin(m, Opcode.LShr, ty, n, add_int(m, ty, k), keep)
+    let sign: i64 = bin(m, Opcode.AShr, ty, n, add_int(m, ty, bits - 1), keep)
+    let corr: i64 = bin(m, Opcode.And, ty, sign, add_int(m, ty, loc_ones(k)), keep)
+    let sum: i64 = bin(m, Opcode.Add, ty, n, corr, keep)
+    bin(m, Opcode.AShr, ty, sum, add_int(m, ty, k), keep)
+
+fn sdiv_r(m: @&Module, ty: i64, bits: i64, n: i64, q: i64, k: i64, nonneg: bool, keep: @&Vec<i64>) -> i64
+    if nonneg
+        return bin(m, Opcode.And, ty, n, add_int(m, ty, loc_ones(k)), keep)
+    let scaled: i64 = bin(m, Opcode.Shl, ty, q, add_int(m, ty, k), keep)
+    bin(m, Opcode.Sub, ty, n, scaled, keep)
+
+# --------------------------------------------------------------------- casts
+
+# `trunc` of a widen to a third width, and a widen of the same widen.
+# `trunc (zext i8 %b to i64) to i32` becomes `zext i8 %b to i32`.
+pub fn fold_trunc_ext(m: @&Module) -> bool
+    each_inst(m, trunc_at)
+
+fn trunc_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.name.len == 0 or inst.count < 1
+        return false
+    if inst.op != Opcode.Trunc and inst.op != Opcode.ZExt and inst.op != Opcode.SExt
+        return false
+    let to_bits: i64 = int_bits_ty(m, inst.ty)
+    if to_bits <= 0
+        return false
+    let src: i64 = operand(m, @inst, 0)
+    let def: i64 = def_at(m, f, src)
+    if def < 0
+        return false
+    let inner: Inst = m.insts.get(def)
+    if inner.count < 1
+        return false
+    let origin: i64 = operand(m, @inner, 0)
+    let origin_bits: i64 = int_bits_vid(m, origin)
+    if origin_bits <= 0
+        return false
+    if inst.op == Opcode.ZExt or inst.op == Opcode.SExt
+        if inner.op != inst.op
+            return false
+        if origin_bits > to_bits
+            return false
+        if origin_bits == to_bits
+            rauw(m, f, inst.name, origin)
+            return true
+        return loc_retarget(m, at, inst.op, origin)
+    if inner.op != Opcode.ZExt and inner.op != Opcode.SExt
+        return false
+    if to_bits == origin_bits
+        return false
+    var op: Opcode = Opcode.Trunc
+    if to_bits > origin_bits
+        op = inner.op
+    loc_retarget(m, at, op, origin)
+
+# `select c, 1, 0` is `zext c` to that integer type.
+pub fn fold_select_bit(m: @&Module) -> bool
+    each_inst(m, select_at)
+
+fn select_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Select or inst.count != 3 or inst.name.len == 0
+        return false
+    let bits: i64 = result_bits(m, @inst)
+    if bits <= 1
+        return false
+    let cond: i64 = operand(m, @inst, 0)
+    if int_bits_vid(m, cond) != 1
+        return false
+    if not is_k(m, operand(m, @inst, 1), bits, 1) or not is_k(m, operand(m, @inst, 2), bits, 0)
+        return false
+    var typed: Inst = inst
+    typed.ty = op_result_ty(m, @inst)
+    m.insts.set(at, typed)
+    loc_retarget(m, at, Opcode.ZExt, cond)
+
+# --------------------------------------------------------------------- algebra
+
+# `mul` by 3, 5, 6, 9 or 10 becomes shifts and adds. The identity holds
+# when the multiply wraps.
+pub fn fold_mul_const(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and mul_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn mul_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if mul_at(m, f, @inst, @&keep)
+                grew = true
+            else
+                keep.push(at)
+            k += 1
+        if grew
+            rebuild_block(m, bi, @keep)
+            changed = true
+        b += 1
+    changed
+
+fn mul_at(m: @&Module, f: @Function, inst: @Inst, keep: @&Vec<i64>) -> bool
+    if inst.op != Opcode.Mul or inst.count != 2 or inst.name.len == 0
+        return false
+    let lhs: i64 = operand(m, inst, 0)
+    let rhs: i64 = operand(m, inst, 1)
+    var x: i64 = -1
+    var c: i64 = 0
+    var found: bool = false
+    match int_of(m, rhs)
+        Some(n) =>
+            match int_of(m, lhs)
+                Some(_) => pass
+                None =>
+                    c = n
+                    x = lhs
+                    found = true
+        None => pass
+    if not found
+        match int_of(m, lhs)
+            Some(n) =>
+                c = n
+                x = rhs
+                found = true
+            None => pass
+    if not found
+        return false
+    let bits: i64 = int_bits_vid(m, x)
+    if bits <= 0
+        return false
+    c = mask_bits(c, bits)
+    let ty: i64 = m.values.get(x).ty
+    let result: i64 = mul_seq(m, ty, x, c, keep)
+    if result < 0
+        return false
+    rauw(m, f, inst.name, result)
+    true
+
+fn mul_seq(m: @&Module, ty: i64, x: i64, c: i64, keep: @&Vec<i64>) -> i64
+    if c == 3
+        return bin(m, Opcode.Add, ty, bin(m, Opcode.Shl, ty, x, add_int(m, ty, 1), keep), x, keep)
+    if c == 5
+        return bin(m, Opcode.Add, ty, bin(m, Opcode.Shl, ty, x, add_int(m, ty, 2), keep), x, keep)
+    if c == 9
+        return bin(m, Opcode.Add, ty, bin(m, Opcode.Shl, ty, x, add_int(m, ty, 3), keep), x, keep)
+    if c == 6
+        let lo: i64 = bin(m, Opcode.Shl, ty, x, add_int(m, ty, 1), keep)
+        let hi: i64 = bin(m, Opcode.Shl, ty, x, add_int(m, ty, 2), keep)
+        return bin(m, Opcode.Add, ty, lo, hi, keep)
+    if c == 10
+        let lo: i64 = bin(m, Opcode.Shl, ty, x, add_int(m, ty, 1), keep)
+        let hi: i64 = bin(m, Opcode.Shl, ty, x, add_int(m, ty, 3), keep)
+        return bin(m, Opcode.Add, ty, lo, hi, keep)
+    -1
+
+# `(shl x, k)` then `(lshr _, k)` keeps the low bits. The reverse clears them.
+# Arithmetic shifts are left alone: the sign fill is not a mask.
+pub fn fold_shift_pairs(m: @&Module) -> bool
+    each_inst(m, shift_at)
+
+fn shift_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.name.len == 0 or inst.count != 2
+        return false
+    if inst.op != Opcode.Shl and inst.op != Opcode.LShr
+        return false
+    let bits: i64 = int_bits_vid(m, operand(m, @inst, 0))
+    if bits <= 1
+        return false
+    match int_of(m, operand(m, @inst, 1))
+        None => false
+        Some(kraw) =>
+            let k: i64 = mask_bits(kraw, bits)
+            if k <= 0 or k >= bits
+                return false
+            let def: i64 = def_at(m, f, operand(m, @inst, 0))
+            if def < 0
+                return false
+            let inner: Inst = m.insts.get(def)
+            if inner.count != 2
+                return false
+            let paired: bool = (inst.op == Opcode.LShr and inner.op == Opcode.Shl) or (inst.op == Opcode.Shl and inner.op == Opcode.LShr)
+            if not paired
+                return false
+            match int_of(m, operand(m, @inner, 1))
+                None => false
+                Some(inner_k) =>
+                    if mask_bits(inner_k, bits) != k
+                        return false
+                    let mask: i64 = if inst.op == Opcode.LShr then loc_ones(bits - k) else mask_bits(-1, bits) ^ loc_ones(k)
+                    var nw: Inst = inst
+                    nw.op = Opcode.And
+                    m.insts.set(at, nw)
+                    set_two(m, at, operand(m, @inner, 0), add_int(m, m.values.get(operand(m, @inner, 0)).ty, mask))
+                    true
+
+# `(add x, y) - y`, `(add x, y) - x` and `(sub x, y) + y`. Wrapping does not
+# change these. `(sub x, y) + x` is not one of them.
+pub fn fold_cancel_arith(m: @&Module) -> bool
+    each_inst(m, cancel_at)
+
+fn cancel_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.name.len == 0 or inst.count != 2
+        return false
+    let lhs: i64 = operand(m, @inst, 0)
+    let rhs: i64 = operand(m, @inst, 1)
+    if inst.op == Opcode.Sub
+        let def: i64 = def_at(m, f, lhs)
+        if def < 0
+            return false
+        let inner: Inst = m.insts.get(def)
+        if inner.op != Opcode.Add or inner.count != 2
+            return false
+        let a: i64 = operand(m, @inner, 0)
+        let b: i64 = operand(m, @inner, 1)
+        if same_val(m, rhs, b)
+            rauw(m, f, inst.name, a)
+            return true
+        if same_val(m, rhs, a)
+            rauw(m, f, inst.name, b)
+            return true
+        return false
+    if inst.op != Opcode.Add
+        return false
+    if cancel_sub(m, f, inst.name, lhs, rhs)
+        return true
+    cancel_sub(m, f, inst.name, rhs, lhs)
+
+fn cancel_sub(m: @&Module, f: @Function, name: StrView, side: i64, other: i64) -> bool
+    let def: i64 = def_at(m, f, side)
+    if def < 0
+        return false
+    let inner: Inst = m.insts.get(def)
+    if inner.op != Opcode.Sub or inner.count != 2
+        return false
+    if not same_val(m, other, operand(m, @inner, 1))
+        return false
+    rauw(m, f, name, operand(m, @inner, 0))
+    true

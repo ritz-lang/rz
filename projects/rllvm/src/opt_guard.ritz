@@ -1,0 +1,216 @@
+# opt_guard: facts a block inherits from its predecessors. An overflow test
+# a loop guard already rules out, and a phi that only copies one value around
+# a back edge. Each is a pure rewrite; -O0 never calls them.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+import rllvm.opt_local
+import rllvm.opt_range { swap_pred }
+
+# A fact that holds on every path into one block.
+struct Fact
+    kind: i64
+    bare: StrView
+
+# In a block reached only by `icmp slt %x, _`, `%x` is not the signed maximum,
+# so the overflow test of `%x + 1` is false. The unsigned form is the same
+# for `icmp ult`. The compare that establishes the fact is not in this block.
+pub fn fold_guarded_inc(m: @&Module) -> bool
+    each_inst_in_block(m, guard_at)
+
+fn guard_at(m: @&Module, f: @Function, at: i64, block: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.ICmp or inst.count != 2 or inst.name.len == 0
+        return false
+    let fact: Fact = block_fact(m, f, block)
+    if fact.kind == 0 or fact.bare.len == 0
+        return false
+    if fact.kind == 1
+        return guard_signed(m, f, at, @inst, fact.bare)
+    guard_unsigned(m, f, at, @inst, fact.bare)
+
+fn guard_signed(m: @&Module, f: @Function, at: i64, inst: @Inst, bare: StrView) -> bool
+    let lhs: i64 = operand(m, inst, 0)
+    let rhs: i64 = operand(m, inst, 1)
+    var pred: StrView = inst.pred
+    var val: i64 = lhs
+    var raw: i64 = 0
+    var saw: bool = false
+    match int_of(m, rhs)
+        Some(n) =>
+            raw = n
+            val = lhs
+            saw = true
+        None =>
+            match int_of(m, lhs)
+                Some(n) =>
+                    raw = n
+                    val = rhs
+                    pred = swap_pred(inst.pred)
+                    saw = true
+                None => pass
+    if not saw
+        return false
+    if not local_bare(m, val).eq(bare)
+        return false
+    let bits: i64 = int_bits_vid(m, val)
+    if bits <= 1
+        return false
+    let k: i64 = canon(raw, bits)
+    let top: i64 = loc_smax(bits)
+    if pred.eq("sgt") and k == top - 1
+        return loc_const(m, f, inst.name, TY_I1, 0)
+    if pred.eq("eq") and k == top
+        return loc_const(m, f, inst.name, TY_I1, 0)
+    false
+
+fn guard_unsigned(m: @&Module, f: @Function, at: i64, inst: @Inst, bare: StrView) -> bool
+    if inst.pred.eq("ult") and ult_add_one(m, f, inst, bare)
+        return loc_const(m, f, inst.name, TY_I1, 0)
+    let lhs: i64 = operand(m, inst, 0)
+    let rhs: i64 = operand(m, inst, 1)
+    var val: i64 = lhs
+    var raw: i64 = 0
+    var saw: bool = false
+    if inst.pred.eq("eq")
+        match int_of(m, rhs)
+            Some(n) =>
+                raw = n
+                val = lhs
+                saw = true
+            None =>
+                match int_of(m, lhs)
+                    Some(n) =>
+                        raw = n
+                        val = rhs
+                        saw = true
+                    None => pass
+    if not saw
+        return false
+    if not local_bare(m, val).eq(bare)
+        return false
+    let bits: i64 = int_bits_vid(m, val)
+    if bits <= 0
+        return false
+    if mask_bits(raw, bits) != loc_ones(bits)
+        return false
+    loc_const(m, f, inst.name, TY_I1, 0)
+
+fn ult_add_one(m: @Module, f: @Function, inst: @Inst, bare: StrView) -> bool
+    if not local_bare(m, operand(m, inst, 1)).eq(bare)
+        return false
+    let def: i64 = def_at(m, f, operand(m, inst, 0))
+    if def < 0
+        return false
+    let add: Inst = m.insts.get(def)
+    if add.op != Opcode.Add or add.count != 2
+        return false
+    let a: i64 = operand(m, @add, 0)
+    let b: i64 = operand(m, @add, 1)
+    if local_bare(m, a).eq(bare) and is_k(m, b, int_bits_vid(m, a), 1)
+        return true
+    local_bare(m, b).eq(bare) and is_k(m, a, int_bits_vid(m, b), 1)
+
+fn block_fact(m: @Module, f: @Function, target: i64) -> Fact
+    var preds: Vec<i64> = vec_new<i64>()
+    var b: i64 = 0
+    while b < f.nblocks
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&suc)
+        if contains_i64(@suc, target)
+            preds.push(b)
+        b += 1
+    if preds.len == 0
+        return Fact { kind: 0, bare: "" }
+    var kind: i64 = 0
+    var bare: StrView = ""
+    var i: i64 = 0
+    while i < preds.len
+        match edge_fact(m, f, preds.get(i), target)
+            None => return Fact { kind: 0, bare: "" }
+            Some(got) =>
+                if kind == 0
+                    kind = got.kind
+                    bare = got.bare
+                else if kind != got.kind or not bare.eq(got.bare)
+                    return Fact { kind: 0, bare: "" }
+        i += 1
+    Fact { kind: kind, bare: bare }
+
+fn edge_fact(m: @Module, f: @Function, pred: i64, target: i64) -> Option<Fact>
+    let blk: Block = m.blocks.get(f.first_block + pred)
+    if blk.count == 0
+        return None
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return None
+    let taken: i64 = dest_of(m, f, operand(m, @term, 1))
+    let other: i64 = dest_of(m, f, operand(m, @term, 2))
+    if taken != target or other == target
+        return None
+    let def: i64 = def_at(m, f, operand(m, @term, 0))
+    if def < 0
+        return None
+    let cmp: Inst = m.insts.get(def)
+    if cmp.op != Opcode.ICmp or cmp.count != 2
+        return None
+    if not cmp.pred.eq("slt") and not cmp.pred.eq("ult")
+        return None
+    let bare: StrView = local_bare(m, operand(m, @cmp, 0))
+    if bare.len == 0
+        return None
+    let kind: i64 = if cmp.pred.eq("slt") then 1 else 2
+    Some(Fact { kind: kind, bare: bare })
+
+fn dest_of(m: @Module, f: @Function, vid: i64) -> i64
+    if vid < 0 or vid >= m.values.len
+        return -1
+    block_by_label(m, f, m.values.get(vid).text)
+
+# A phi that copies one value around a back edge is that value. Loop-invariant
+# code can then leave the loop; `fold_same_phis` does not see this shape.
+pub fn fold_phi_copy(m: @&Module) -> bool
+    each_inst_in_block(m, phi_at)
+
+fn phi_at(m: @&Module, f: @Function, at: i64, block: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Phi or inst.name.len == 0 or inst.count < 2 or (inst.count & 1) != 0
+        return false
+    let self_name: StrView = sigil_name(inst.name)
+    var ext: i64 = -1
+    var i: i64 = 0
+    while i < inst.count
+        let v: i64 = operand(m, @inst, i)
+        let bare: StrView = local_bare(m, v)
+        if bare.len == 0 or not bare.eq(self_name)
+            if ext < 0
+                ext = v
+            else if not same_val(m, ext, v)
+                return false
+        i += 2
+    if ext < 0
+        return false
+    if not ty_eq(m, inst.ty, m.values.get(ext).ty)
+        return false
+    if not dominates_val(m, f, ext, block)
+        return false
+    rauw(m, f, inst.name, ext)
+    true
+
+fn dominates_val(m: @Module, f: @Function, vid: i64, block: i64) -> bool
+    if vid < 0 or vid >= m.values.len
+        return false
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int or v.kind == ValueKind.Zero or v.kind == ValueKind.Undef or v.kind == ValueKind.Null or v.kind == ValueKind.Global
+        return true
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return false
+    let bare: StrView = sigil_name(v.text)
+    if is_param(m, f, bare)
+        return true
+    let db: i64 = def_block(m, f, bare)
+    if db < 0 or db == block
+        return false
+    dominates(m, f, db, block)
