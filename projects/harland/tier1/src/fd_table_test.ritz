@@ -1,79 +1,115 @@
 # fd_table_test: a process's fd table hands out the lowest free fd, reuses a
-# closed one, and holds far more than 61 usable fds.
+# closed one, holds HOLD files open at once, and refuses the open past the
+# kernel's cap with EMFILE.
 #
-# Exit 0 = PASS. Every failure closes what it opened first, so a red run
-# does not leak fds into the rest of init's suite.
+# Exit 0 = PASS. Every check closes what it opened, so a red run does not
+# leak fds into the rest of init's suite.
 
-import ritzlib.sys { sys_open, sys_close, O_RDONLY }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_adopt, fd_open, O_RDONLY }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 
-# Held open at once. The old kernel-wide table had 61 usable fds (3..63).
-const HOLD: i32 = 100
+const FIRST_FD: i32 = 3             # 0-2 are stdio
+const HOLD: i32 = 2000              # far past the table's first size
+const FD_CAP: i32 = 4096            # fs/fd.ritz's FD_TABLE_CAP: fds per process
+const EMFILE: i32 = 24
 
-fn fail_eq(label: *u8, expected: i32, actual: i32) -> i32
+fn open_motd() -> Result<Fd, Errno>
+    fd_open("/etc/motd", O_RDONLY, 0)
+
+# The fd number an open gave, or the negative errno it failed with.
+fn opened_fd(r: Result<Fd, Errno>) -> i32
+    match r
+        Ok(f) => f.raw()
+        Err(e) => -e.code()
+
+# Close fd `n`; whether it was open.
+fn close_fd(n: i32) -> bool
+    var f: Fd = fd_adopt(n)
+    f.close().is_ok()
+
+# Close fds FIRST_FD up to `end`, which this process opened in order; how
+# many of them closed.
+fn close_from_first(end: i32) -> i32
+    var closed: i32 = 0
+    for n in FIRST_FD..end
+        if close_fd(n)
+            closed += 1
+    closed
+
+fn fail_eq(label: StrView, expected: i32, actual: i32) -> i32
     print("[fd_table_test] FAIL: {label} expected={expected} got={actual}\n")
-    return 1
+    1
 
 # Open, open, close the first, reopen: the freed fd comes back.
 fn test_reuse() -> i32
-    let fd1: i32 = sys_open(c"/etc/motd", O_RDONLY)
-    if fd1 != 3
-        if fd1 >= 0
-            sys_close(fd1)
-        return fail_eq(c"fd1", 3, fd1)
-    let fd2: i32 = sys_open(c"/etc/motd", O_RDONLY)
-    if fd2 != 4
-        sys_close(fd1)
-        if fd2 >= 0
-            sys_close(fd2)
-        return fail_eq(c"fd2", 4, fd2)
-    if sys_close(fd1) != 0
-        sys_close(fd2)
-        return fail_eq(c"close(fd1)", 0, -1)
-    let fd3: i32 = sys_open(c"/etc/motd", O_RDONLY)
-    sys_close(fd2)
-    if fd3 >= 0
-        sys_close(fd3)
-    if fd3 != 3
-        return fail_eq(c"fd3 reuse", 3, fd3)
-    return 0
+    let fd1: i32 = opened_fd(open_motd())
+    let fd2: i32 = opened_fd(open_motd())
+    let closed: bool = close_fd(fd1)
+    let fd3: i32 = opened_fd(open_motd())
+    close_from_first(FIRST_FD + 2)
+    if fd1 != FIRST_FD
+        return fail_eq("fd1", FIRST_FD, fd1)
+    if fd2 != FIRST_FD + 1
+        return fail_eq("fd2", FIRST_FD + 1, fd2)
+    if not closed
+        return fail_eq("close(fd1)", 0, -1)
+    if fd3 != FIRST_FD
+        return fail_eq("fd3 reuse", FIRST_FD, fd3)
+    0
 
-# Hold HOLD fds open at once (3..HOLD+2), then close them all.
-fn test_capacity() -> i32
-    var opened: i32 = 0
-    var bad: i32 = 0
-    while opened < HOLD
-        let fd: i32 = sys_open(c"/etc/motd", O_RDONLY)
-        if fd != opened + 3
-            bad = fd
-            if fd >= 0
-                sys_close(fd)
-            break
-        opened = opened + 1
-    var closed: i32 = 0
-    var i: i32 = 0
-    while i < opened
-        if sys_close(i + 3) == 0
-            closed = closed + 1
-        i = i + 1
-    if opened != HOLD
-        let nth: i32 = opened + 1
-        print("[fd_table_test] FAIL: capacity: open #{nth} returned {bad}\n")
+# Open fds in order until one does not come next; the first fd past the
+# last that did, and what the next open gave instead.
+struct Run
+    end: i32
+    stopped_by: i32
+
+fn open_run(limit: i32) -> Run
+    var next: i32 = FIRST_FD
+    while next < FIRST_FD + limit
+        let fd: i32 = opened_fd(open_motd())
+        if fd != next
+            if fd >= 0 and not close_fd(fd)
+                print("[fd_table_test] fd {fd} did not close\n")
+            return Run { end: next, stopped_by: fd }
+        next += 1
+    Run { end: next, stopped_by: 0 }
+
+# Hold HOLD fds open at once (3 up to HOLD + 2), then close them all.
+fn test_hold() -> i32
+    let run: Run = open_run(HOLD)
+    let closed: i32 = close_from_first(run.end)
+    if run.end != FIRST_FD + HOLD
+        let nth: i32 = run.end - FIRST_FD + 1
+        print("[fd_table_test] FAIL: hold: open #{nth} returned {run.stopped_by}\n")
         return 1
     if closed != HOLD
-        return fail_eq(c"capacity: closes", HOLD, closed)
-    # Everything was closed: the lowest fd is free again.
-    let fd: i32 = sys_open(c"/etc/motd", O_RDONLY)
-    if fd >= 0
-        sys_close(fd)
-    if fd != 3
-        return fail_eq(c"after capacity", 3, fd)
-    return 0
+        return fail_eq("hold: closes", HOLD, closed)
+    let after: i32 = opened_fd(open_motd())
+    close_from_first(after + 1)
+    if after != FIRST_FD
+        return fail_eq("after hold", FIRST_FD, after)
+    0
+
+# Open until the kernel refuses: every fd below FD_CAP opens, and the next
+# open is EMFILE.
+fn test_cap() -> i32
+    let run: Run = open_run(FD_CAP)
+    close_from_first(run.end)
+    if run.end != FD_CAP
+        return fail_eq("cap: fds opened up to", FD_CAP, run.end)
+    if run.stopped_by != -EMFILE
+        return fail_eq("cap: the refusal", -EMFILE, run.stopped_by)
+    0
 
 pub fn main() -> i32
     print("[fd_table_test] starting\n")
     if test_reuse() != 0
         return 1
-    if test_capacity() != 0
+    if test_hold() != 0
         return 2
+    if test_cap() != 0
+        return 3
     print("[fd_table_test] PASS\n")
-    return 0
+    0

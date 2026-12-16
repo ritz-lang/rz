@@ -105,7 +105,7 @@ fn sys_pipe(fds: *[2]i32) -> i32
   full, and is EPIPE once every read end is closed. `poll` reports POLLIN
   on a readable read end and POLLOUT on a writable write end. `fstat` says
   S_IFIFO. A pipe needs no capability. 64 pipes can be open at once.
-- **Returns**: 0, or ENFILE (no pipe or fd free), EFAULT
+- **Returns**: 0, or ENFILE (no pipe free), EMFILE (no fd free), ENOMEM, EFAULT
 
 #### SYS_SPAWN_IO (90)
 
@@ -166,7 +166,7 @@ fn sys_pty_open(fds: *[2]i32) -> i32
   says S_IFCHR. A closed master gives the slave EOF; a write to the slave
   without a master is EIO. A pty needs no capability. 8 pairs can be open at
   once.
-- **Returns**: 0, or ENFILE (no pty or fd free), EFAULT
+- **Returns**: 0, or ENFILE (no pty free), EMFILE (no fd free), ENOMEM, EFAULT
 
 #### SYS_WAIT_NOHANG (91), SYS_KILL (92)
 
@@ -763,7 +763,8 @@ this table lists exactly its variants (checked by
 | -20 | ENOTDIR | NotDir | Not a directory |
 | -21 | EISDIR | IsDir | Is a directory |
 | -22 | EINVAL | Inval | Invalid argument |
-| -23 | ENFILE | NFile | Too many open files |
+| -23 | ENFILE | NFile | Too many open files in the system (a pipe, pty or exchange pool is full) |
+| -24 | EMFILE | MFile | Too many open files in this process (its fd table is at its cap, 4096) |
 | -25 | ENOTTY | NotTy | Not a terminal |
 | -28 | ENOSPC | NoSpc | No space left |
 | -30 | EROFS | RoFs | Read-only file system (/var after a damaged newest state) |

@@ -1,209 +1,214 @@
-# File descriptor table.
+# A process's file descriptor table.
 #
-# One FdTable per process: fd_alloc hands out the lowest free fd from 3 up
-# (0, 1, 2 are stdin/stdout/stderr and always in use), fd_free releases it,
-# fd_get looks one up and fd_dup makes a second fd for the same open file
-# (ref-counted on the owning slot). The table only tracks which fds exist;
-# what an fd refers to lives with its owner (fs/syscall.ritz keeps a
-# per-process FsFile array indexed by owner fd: fd_owner, fd_heir).
+# Each fd is one entry: which fd owns its open file (itself, unless it is a
+# dup), how many fds share that file, and `data`, the per-file state the
+# table's user keeps (fs/syscall.ritz's FsFd). An open file's data lives on
+# its owner's entry, so every dup of a file sees one copy of it.
+#
+# The table starts with FD_TABLE_INITIAL entries and doubles as it fills, up
+# to FD_TABLE_CAP, so a process that opens few files pays for few. Growing
+# moves every entry: a reference into the table is good only until the next
+# alloc or dup.
+#
+# fds 0-2 are stdin, stdout and stderr: always open, never freed.
 
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import syscall.errno { Errno }
 
-# Reads go through `table.field`, not `(*table).field`: ritz0 lowers the
-# latter by loading the whole 9 KB FdTable first, onto a 4 KB syscall stack.
+pub const FD_TABLE_INITIAL: i32 = 16
+pub const FD_TABLE_CAP: i32 = 4096
+const STDIO_FDS: i32 = 3
 
-# Fds per process, 0-2 included.
-pub const MAX_FDS: i32 = 256
+# What an open fd refers to. The table only records it; the table's user
+# gives it meaning.
+pub enum FdKind
+    File
+    Pipe
+    Pty
+    Stdio
 
-pub const FD_KIND_NONE: u8 = 0
-pub const FD_KIND_FILE: u8 = 1
-pub const FD_KIND_DIRECTORY: u8 = 2
-pub const FD_KIND_SOCKET: u8 = 3
-pub const FD_KIND_PIPE: u8 = 4
-pub const FD_KIND_STDIO: u8 = 5
-pub const FD_KIND_PTY: u8 = 6
+# Where a table's entries live: the kernel heap, or a test's fake that runs
+# out on purpose.
+pub trait FdMemory
+    # `bytes` of memory, or None when there are none to give.
+    fn take(self: @&Self, bytes: u64) -> Option<*u8>
+    # Return memory `take` gave.
+    fn give(self: @&Self, ptr: *u8)
 
-pub struct FileDescriptor
-    kind: u8
-    flags: u32
-    position: u64
-    path_hash: u64
-    target_fd: i32      # the slot that owns the open file (itself unless a dup)
-    used: u8
+struct FdEntry<T>
+    used: bool
+    kind: FdKind
+    owner: i32          # the fd whose entry holds the open file (itself unless a dup)
+    refs: i32           # on the owner: how many fds share the open file
+    data: T             # on the owner: the open file's state
 
-pub struct FdTable
-    fds: [256]FileDescriptor
-    ref_counts: [256]i32
-    initialized: u8
+# One process's fds. Its entries are raw memory from `mem`, released by
+# `release`: an FdTable lives inside a record the kernel heap owns
+# (fs/syscall.ritz's FsProc), where no Drop would run.
+pub struct FdTable<T, M: FdMemory>
+    entries: *FdEntry<T>    # `cap` entries
+    cap: i32
+    mem: M
 
-fn fd_slot(table: *FdTable, fd: i32) -> *FileDescriptor
-    return @(*table).fds[fd]
+# A table whose fds 0-2 are open as stdio, or Err(NoMem) when `mem` has no
+# room for its first entries.
+pub fn fd_table_new<T, M: FdMemory>(mem: M) -> Result<FdTable<T, M>, Errno>
+    var table: FdTable<T, M> = FdTable<T, M> { entries: null, cap: 0, mem: mem }
+    table.grow()?
+    for fd in 0..STDIO_FDS
+        table.open_at(fd as i32, FdKind.Stdio)
+    Ok(table)
 
-fn fd_slot_clear(slot: *FileDescriptor)
-    (*slot).used = 0
-    (*slot).kind = FD_KIND_NONE
-    (*slot).flags = 0
-    (*slot).position = 0
-    (*slot).path_hash = 0
-    (*slot).target_fd = -1
+impl<T, M: FdMemory> FdTable<T, M>
+    # How many fds the table has room for now; every open fd is below it.
+    pub fn cap(self: @FdTable<T, M>) -> i32
+        self.cap
 
-# Empty the table, then reserve stdin/stdout/stderr.
-pub fn fd_table_init(table: *FdTable) -> i32
-    if table == 0 as *FdTable
-        return Errno.BadF as i32
-    var i: i32 = 0
-    while i < MAX_FDS
-        fd_slot_clear(fd_slot(table, i))
-        (*table).ref_counts[i] = 0
-        i = i + 1
-    i = 0
-    while i < 3
-        let s: *FileDescriptor = fd_slot(table, i)
-        (*s).kind = FD_KIND_STDIO
-        (*s).used = 1
-        (*s).target_fd = i
-        (*table).ref_counts[i] = 1
-        i = i + 1
-    (*table).initialized = 1
-    return 0
+    # The lowest free fd (3 or above), opened as a file of its own: the
+    # table grows when every fd below `cap` is open. Err(MFile) when
+    # FD_TABLE_CAP fds are open, Err(NoMem) when `mem` can't hold a bigger
+    # table; either way the table is as it was.
+    pub fn alloc(self: @&FdTable<T, M>) -> Result<i32, Errno>
+        for fd in STDIO_FDS..self.cap
+            if not self.entry(fd).used
+                self.open_at(fd, FdKind.File)
+                return Ok(fd)
+        let fd: i32 = self.cap
+        self.grow()?
+        self.open_at(fd, FdKind.File)
+        Ok(fd)
 
-# The lowest free fd >= 3, or Errno.NFile when all MAX_FDS are in use.
-pub fn fd_alloc(table: *FdTable) -> i32
-    if table == 0 as *FdTable
-        return Errno.BadF as i32
-    if table.initialized == 0
-        fd_table_init(table)
-    var i: i32 = 3
-    while i < MAX_FDS
-        let s: *FileDescriptor = fd_slot(table, i)
-        if (*s).used == 0
-            fd_slot_clear(s)
-            (*s).used = 1
-            (*s).kind = FD_KIND_FILE
-            (*s).target_fd = i
-            (*table).ref_counts[i] = 1
-            return i
-        i = i + 1
-    return Errno.NFile as i32
+    # A new fd for fd's open file, the lowest free one, or Err(BadF) if fd
+    # is not open; alloc's errors otherwise.
+    pub fn dup(self: @&FdTable<T, M>, fd: i32) -> Result<i32, Errno>
+        let owner: i32 = match self.owner(fd)
+            Some(o) => o
+            None => return Err(Errno.BadF)
+        let new_fd: i32 = self.alloc()?
+        let kind: FdKind = self.entry(owner).kind
+        let e: *FdEntry<T> = self.entry(new_fd)
+        e.kind = kind
+        e.owner = owner
+        e.refs = 0
+        let o: *FdEntry<T> = self.entry(owner)
+        o.refs = o.refs + 1
+        Ok(new_fd)
 
-# Release fd (>= 3). Closing the owner of a dup'd file hands ownership to
-# one of its dups, so the remaining fds keep working.
-pub fn fd_free(table: *FdTable, fd: i32) -> i32
-    if table == 0 as *FdTable
-        return Errno.BadF as i32
-    if fd < 3 or fd >= MAX_FDS
-        return Errno.BadF as i32
-    let slot: *FileDescriptor = fd_slot(table, fd)
-    if (*slot).used == 0
-        return Errno.BadF as i32
-    let owner_fd: i32 = (*slot).target_fd
-    if owner_fd < 0 or owner_fd >= MAX_FDS
-        return Errno.BadF as i32
-    let owner: *FileDescriptor = fd_slot(table, owner_fd)
-    if (*owner).used == 0
-        return Errno.BadF as i32
-    let refs: i32 = table.ref_counts[owner_fd] - 1
-    (*table).ref_counts[owner_fd] = refs
+    # Close fd (3 or above). When fd owns a file other fds still share, the
+    # lowest of them (`heir`) becomes its owner and takes its kind and data.
+    # Err(BadF) for fds 0-2 and for an fd that is not open.
+    pub fn free(self: @&FdTable<T, M>, fd: i32) -> Result<(), Errno>
+        if fd < STDIO_FDS
+            return Err(Errno.BadF)
+        let owner: i32 = match self.owner(fd)
+            Some(o) => o
+            None => return Err(Errno.BadF)
+        let o: *FdEntry<T> = self.entry(owner)
+        let refs: i32 = o.refs - 1
+        if owner != fd
+            o.refs = refs
+            self.entry(fd).used = false
+            return Ok(())
+        match self.heir(fd)
+            Some(heir) =>
+                let h: *FdEntry<T> = self.entry(heir)
+                h.kind = o.kind
+                h.data = o.data
+                h.refs = refs
+                for other in STDIO_FDS..self.cap
+                    let a: *FdEntry<T> = self.entry(other)
+                    if a.used and a.owner == fd
+                        a.owner = heir
+            None => pass
+        o.used = false
+        o.refs = 0
+        Ok(())
 
-    # A dup: drop it; the owner goes with its last reference.
-    if owner_fd != fd
-        fd_slot_clear(slot)
-        if refs <= 0
-            fd_slot_clear(owner)
-            (*table).ref_counts[owner_fd] = 0
-        return 0
+    # The fd that owns fd's open file (fd itself unless fd is a dup), or
+    # None if fd is not open.
+    pub fn owner(self: @FdTable<T, M>, fd: i32) -> Option<i32>
+        if fd < 0 or fd >= self.cap
+            return None
+        let e: *FdEntry<T> = self.entry(fd)
+        if not e.used
+            return None
+        Some(e.owner)
 
-    # The owner, with dups left: the first dup becomes the owner.
-    if refs > 0
-        let heir: i32 = fd_heir(table, fd)
-        if heir < 0
-            return Errno.BadF as i32
-        let h: *FileDescriptor = fd_slot(table, heir)
-        (*h).kind = (*owner).kind
-        (*h).flags = (*owner).flags
-        (*h).position = (*owner).position
-        (*h).path_hash = (*owner).path_hash
-        (*table).ref_counts[heir] = refs
-        var j: i32 = 3
-        while j < MAX_FDS
-            let a: *FileDescriptor = fd_slot(table, j)
-            if (*a).used != 0 and (*a).target_fd == owner_fd
-                (*a).target_fd = heir
-            j = j + 1
-    fd_slot_clear(slot)
-    (*table).ref_counts[owner_fd] = 0
-    return 0
+    # How many fds refer to fd's open file (1 unless it is dup'd), or 0 if
+    # fd is not open.
+    pub fn refs(self: @FdTable<T, M>, fd: i32) -> i32
+        match self.owner(fd)
+            Some(owner) => self.entry(owner).refs
+            None => 0
 
-# The fd that owns fd's open file (fd itself unless fd is a dup), or -1 if
-# fd is not open. Per-fd state kept outside the table (fs/syscall.ritz's
-# FsFile) lives at the owner's index, so every dup of a file shares it.
-pub fn fd_owner(table: *FdTable, fd: i32) -> i32
-    if table == 0 as *FdTable
-        return -1
-    if fd < 0 or fd >= MAX_FDS
-        return -1
-    let slot: *FileDescriptor = fd_slot(table, fd)
-    if (*slot).used == 0
-        return -1
-    let owner_fd: i32 = (*slot).target_fd
-    if owner_fd < 0 or owner_fd >= MAX_FDS
-        return -1
-    if (*fd_slot(table, owner_fd)).used == 0
-        return -1
-    return owner_fd
+    # The fd that `free` makes the owner of owner_fd's open file (the
+    # lowest of its dups), or None if it has no dups.
+    fn heir(self: @FdTable<T, M>, owner_fd: i32) -> Option<i32>
+        for fd in STDIO_FDS..self.cap
+            let e: *FdEntry<T> = self.entry(fd)
+            if fd != owner_fd and e.used and e.owner == owner_fd
+                return Some(fd)
+        None
 
-# How many fds refer to fd's open file (1 unless it is dup'd), or 0 if fd is
-# not open.
-pub fn fd_refs(table: *FdTable, fd: i32) -> i32
-    let owner_fd: i32 = fd_owner(table, fd)
-    if owner_fd < 0
-        return 0
-    return table.ref_counts[owner_fd]
+    # What fd's open file is, or None if fd is not open.
+    pub fn kind(self: @FdTable<T, M>, fd: i32) -> Option<FdKind>
+        match self.owner(fd)
+            Some(owner) => Some(self.entry(owner).kind)
+            None => None
 
-# The fd that takes over owner_fd's open file when owner_fd is freed with
-# dups left (the lowest of them), or -1 if it has none. fd_free hands
-# ownership to exactly this fd, so a caller can move per-fd state first.
-pub fn fd_heir(table: *FdTable, owner_fd: i32) -> i32
-    var i: i32 = 3
-    while i < MAX_FDS
-        let c: *FileDescriptor = fd_slot(table, i)
-        if i != owner_fd and (*c).used != 0 and (*c).target_fd == owner_fd
-            return i
-        i = i + 1
-    return -1
+    # Make fd's open file a `kind`. Err(BadF) if fd is not open.
+    pub fn set_kind(self: @&FdTable<T, M>, fd: i32, kind: FdKind) -> Result<(), Errno>
+        match self.owner(fd)
+            Some(owner) =>
+                self.entry(owner).kind = kind
+                Ok(())
+            None => Err(Errno.BadF)
 
-# The descriptor that owns fd's open file, or null if fd is not open.
-pub fn fd_get(table: *FdTable, fd: i32) -> *FileDescriptor
-    let owner_fd: i32 = fd_owner(table, fd)
-    if owner_fd < 0
-        return 0 as *FileDescriptor
-    return fd_slot(table, owner_fd)
+    # fd's open file's data, shared by all its dups, or None if fd is not
+    # open. Good until the next alloc or dup.
+    pub fn data(self: @&FdTable<T, M>, fd: i32) -> Option<@&T>
+        match self.owner(fd)
+            Some(owner) => Some(@&self.entry(owner).data)
+            None => None
 
-# A new fd for old_fd's open file, or an Errno.
-pub fn fd_dup(table: *FdTable, old_fd: i32) -> i32
-    let desc: *FileDescriptor = fd_get(table, old_fd)
-    if desc == 0 as *FileDescriptor
-        return Errno.BadF as i32
-    let new_fd: i32 = fd_alloc(table)
-    if new_fd < 0
-        return new_fd
-    let owner_fd: i32 = (*fd_slot(table, old_fd)).target_fd
-    let s: *FileDescriptor = fd_slot(table, new_fd)
-    (*s).kind = (*desc).kind
-    (*s).flags = (*desc).flags
-    (*s).position = (*desc).position
-    (*s).path_hash = (*desc).path_hash
-    (*s).target_fd = owner_fd
-    (*table).ref_counts[owner_fd] = table.ref_counts[owner_fd] + 1
-    (*table).ref_counts[new_fd] = 0
-    return new_fd
+    # Give the entries back to `mem`. The table has no fds after it.
+    pub fn release(self: @&FdTable<T, M>)
+        if self.cap > 0
+            self.mem.give(self.entries as *u8)
+        self.entries = null
+        self.cap = 0
 
-# Number of fds >= 3 in use.
-pub fn fd_count_open(table: *FdTable) -> i32
-    var n: i32 = 0
-    var i: i32 = 3
-    while i < MAX_FDS
-        if (*fd_slot(table, i)).used != 0
-            n = n + 1
-        i = i + 1
-    return n
+    # The entry for fd, which the caller has checked is below `cap`.
+    fn entry(self: @FdTable<T, M>, fd: i32) -> *FdEntry<T>
+        self.entries + fd as i64
+
+    # Open the free entry at fd as a file of its own.
+    fn open_at(self: @&FdTable<T, M>, fd: i32, kind: FdKind)
+        let e: *FdEntry<T> = self.entry(fd)
+        e.used = true
+        e.kind = kind
+        e.owner = fd
+        e.refs = 1
+
+    # Move the entries into memory for twice as many (FD_TABLE_INITIAL for
+    # an empty table), the new ones free. Err(MFile) at FD_TABLE_CAP,
+    # Err(NoMem) when `mem` refuses; either way the table is as it was.
+    fn grow(self: @&FdTable<T, M>) -> Result<(), Errno>
+        if self.cap >= FD_TABLE_CAP
+            return Err(Errno.MFile)
+        let doubled: i32 = if self.cap == 0 then FD_TABLE_INITIAL else self.cap * 2
+        let new_cap: i32 = if doubled < FD_TABLE_CAP then doubled else FD_TABLE_CAP
+        let bytes: u64 = new_cap as u64 * sizeof(FdEntry<T>) as u64
+        let raw: *u8 = match self.mem.take(bytes)
+            Some(r) => r
+            None => return Err(Errno.NoMem)
+        for i in 0..bytes
+            *(raw + i as i64) = 0
+        let moved: *FdEntry<T> = raw as *FdEntry<T>
+        for fd in 0..self.cap
+            *(moved + fd as i64) = *self.entry(fd)
+        self.release()
+        self.entries = moved
+        self.cap = new_cap
+        Ok(())

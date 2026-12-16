@@ -34,7 +34,7 @@ LINUX = {
     "Perm": 1, "NoEnt": 2, "Srch": 3, "Io": 5, "TooBig": 7, "NoExec": 8,
     "BadF": 9, "Child": 10, "Again": 11, "NoMem": 12, "Acces": 13, "Fault": 14,
     "Busy": 16, "Exist": 17, "Xdev": 18, "NoDev": 19, "NotDir": 20, "IsDir": 21, "Inval": 22,
-    "NFile": 23, "NotTy": 25, "NoSpc": 28, "RoFs": 30, "Pipe": 32, "Range": 34, "NameTooLong": 36,
+    "NFile": 23, "MFile": 24, "NotTy": 25, "NoSpc": 28, "RoFs": 30, "Pipe": 32, "Range": 34, "NameTooLong": 36,
     "NoSys": 38, "NotEmpty": 39, "Loop": 40,
     # Not a Linux errno. An ELF with no Harland ABI note, or another version.
     "NotNative": 256,
@@ -45,7 +45,7 @@ RITZLIB_NAME = {
     "Perm": "EPERM", "NoEnt": "ENOENT", "Srch": "ESRCH", "Io": "EIO",
     "NoExec": "ENOEXEC", "BadF": "EBADF", "Child": "ECHILD", "Again": "EAGAIN",
     "NoMem": "ENOMEM", "Acces": "EACCES", "Fault": "EFAULT", "Busy": "EBUSY", "Exist": "EEXIST", "Xdev": "EXDEV", "NoDev": "ENODEV",
-    "NotDir": "ENOTDIR", "IsDir": "EISDIR", "Inval": "EINVAL", "NFile": "ENFILE",
+    "NotDir": "ENOTDIR", "IsDir": "EISDIR", "Inval": "EINVAL", "NFile": "ENFILE", "MFile": "EMFILE",
     "NoSpc": "ENOSPC", "RoFs": "EROFS", "Pipe": "EPIPE", "NotEmpty": "ENOTEMPTY",
 }
 
@@ -149,18 +149,14 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", ASM_DEPS)
 def test_vfs_errors_are_errno(compiler, tmp_path):
-    # The fd table moved from vfs to fs/fd.ritz, one per process.
+    # The fd table's errors (BadF, MFile, NoMem) are harland/test/test_fd.ritz's.
     # vfs_stat, a stub that always failed, is gone: stat is fs/stat.ritz.
     cases = [
-        ("fd_free(@t, -1)", "Errno.BadF as i32"),
-        ("fd_free(@t, 256)", "Errno.BadF as i32"),
-        ("fd_free(@t, 5)", "Errno.BadF as i32"),      # never allocated
         ("vfs_mount(c\"/\", 1, 0)", "Errno.Inval as i32"),  # before vfs_init
         ("vfs_mkdir(c\"/x\", 2)", "Errno.NoEnt as i32"),
     ]
-    _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport fs.vfs\nimport fs.fd\n", cases,
-           ["syscall.errno", "fs.vfs", "fs.fd", *SERIAL],
-           prelude="    var t: FdTable\n    fd_table_init(@t)\n")
+    _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport fs.vfs\n", cases,
+           ["syscall.errno", "fs.vfs", *SERIAL])
 
 
 # ipc/channel.ritz wakes the waits that list an endpoint on every send and

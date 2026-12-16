@@ -295,6 +295,12 @@ ACCEPTED = {
         'fn pick(s: StrView) -> i64\n    s.len\nfn main() -> i32\n    let n: i64 = pick("AB")\n'
         "    n as i32\n", 2),
 
+    # An arm that leaves the function puts nothing into the `*u8` slot.
+    "ptr_arm_match_returns": (
+        'fn first(n: i64) -> Option<*u8>\n    if n > 0\n        return Some(c"A")\n    None\n'
+        "fn main() -> i32\n    let p: *u8 = match first(1)\n        Some(q) => q\n"
+        "        None => return 9\n    *p as i32\n", 65),
+
     # The ways out still work.
     "dot_ptr": ('fn take(p: *u8) -> i32\n    *p as i32\nfn main() -> i32\n'
                 '    let s: StrView = "A"\n    take(s.ptr)\n', 65),

@@ -8,8 +8,9 @@ origin/harland-main (3759515e, ed89529c, 7d8658ec, 242fdc09) added fd.ritz's
 FdTable and per-pid contexts, but never released a context, so the next child
 (children are always pid 2) inherited the last one's open fds.
 
-Now fs/fd.ritz is the FdTable (256 fds) and fs/syscall.ritz keeps one FsProc
-(FdTable + per-fd file state) per live process. syscall/runtime/process.ritz
+Now fs/fd.ritz is the FdTable (growing from 16 fds to FD_TABLE_CAP, its own
+unit tests are harland/test/test_fd.ritz) and fs/syscall.ritz keeps one FsProc
+(an FdTable of per-fd file state) per live process. syscall/runtime/process.ritz
 brackets each process: fs_process_start(pid) when it starts (process_enter_init
 for init, spawn)
 and fs_process_end() when it exits, which closes what it left open, flushing
@@ -618,7 +619,6 @@ def _run(compiler, tmp_path, src, modules):
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-FD_MODULES = ["fs/fd.ritz", "syscall/errno.ritz"]
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
@@ -637,69 +637,6 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz"
               str(RITZ_ROOT / "ritzlib" / "ascii.ritz"),
               # fs/syscall.ritz's rename hands a path to span_from_strview.
               str(RITZ_ROOT / "ritzlib" / "span.ritz")]
-
-# --- FdTable (fs/fd.ritz) ---------------------------------------------------------
-
-FDTABLE = """\
-import ritzlib.option
-import syscall.errno { Errno }
-import fs.fd
-
-var g_t: FdTable
-
-fn main() -> i32
-    let t: *FdTable = @g_t
-    if fd_table_init(t) != 0 or fd_count_open(t) != 0
-        return 1
-    # stdin/stdout/stderr are in use and can't be freed
-    if fd_get(t, 0) == 0 as *FileDescriptor or fd_get(t, 2) == 0 as *FileDescriptor
-        return 2
-    if fd_free(t, 1) != Errno.BadF as i32
-        return 3
-    # 3..255: MAX_FDS per table, then Errno.NFile
-    if MAX_FDS != 256
-        return 4
-    var want: i32 = 3
-    while want < 256
-        if fd_alloc(t) != want
-            return 5
-        want = want + 1
-    if fd_alloc(t) != Errno.NFile as i32
-        return 6
-    # the lowest freed fd comes back
-    if fd_free(t, 10) != 0 or fd_free(t, 7) != 0
-        return 7
-    if fd_free(t, 7) != Errno.BadF as i32 or fd_get(t, 7) != 0 as *FileDescriptor
-        return 8
-    if fd_alloc(t) != 7 or fd_alloc(t) != 10
-        return 9
-    # a dup shares the open file and keeps it alive after the original closes
-    if fd_free(t, 3) != 0
-        return 10
-    let d: i32 = fd_dup(t, 4)
-    if d != 3 or fd_get(t, d) != fd_get(t, 4)
-        return 11
-    if fd_free(t, 4) != 0 or fd_get(t, d) == 0 as *FileDescriptor or fd_get(t, 4) != 0 as *FileDescriptor
-        return 12
-    if fd_free(t, d) != 0 or fd_get(t, d) != 0 as *FileDescriptor
-        return 13
-    if fd_count_open(t) != 251
-        return 14
-    0
-"""
-
-FDTABLE_CLAIMS = {1: "init", 2: "stdio reserved", 3: "stdio unfreeable", 4: "MAX_FDS is 256",
-                  5: "alloc order 3..255", 6: "full table -> NFile", 7: "free", 8: "double free -> BadF",
-                  9: "lowest freed fd reused", 10: "free 3", 11: "dup shares the file",
-                  12: "dup outlives the original", 13: "last ref frees", 14: "open count"}
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_fd_table_alloc_free_reuse_dup(compiler, tmp_path):
-    rc = _run(compiler, tmp_path, FDTABLE, FD_MODULES)
-    assert rc == 0, f"{compiler}: FdTable claim failed: {FDTABLE_CLAIMS.get(rc, f'exit {rc}')}"
-
 
 # --- per-process tables (fs/syscall.ritz) -----------------------------------------
 
@@ -975,21 +912,24 @@ def test_exited_childrens_tables_are_reused(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {SEQUENTIAL_CLAIMS.get(rc, f'exit {rc}')}"
 
 
-# 253 fds open at once in one process (the old shared table had 61), then
-# Errno.NFile; closing them all frees fd 3 again.
+# Every fd up to the cap open at once in one process (the old shared table
+# had 61, the old per-process one 256), growing the table as it goes, then
+# Errno.MFile; closing them all frees fd 3 again.
 CAPACITY = FS_PRELUDE + """\
+import fs.fd { FD_TABLE_CAP }
+
 fn main() -> i32
     if fs_process_start(1) != 0
         return 1
     var want: i64 = 3
-    while want < 256
+    while want < FD_TABLE_CAP as i64
         if sys_open(c"/a", 2, O_RDONLY, 420) != want
             return 2
         want = want + 1
-    if sys_open(c"/a", 2, O_RDONLY, 420) != Errno.NFile as i64
+    if sys_open(c"/a", 2, O_RDONLY, 420) != Errno.MFile as i64
         return 3
     var fd: i32 = 3
-    while fd < 256
+    while fd < FD_TABLE_CAP
         if sys_close(fd) != 0
             return 4
         fd = fd + 1
@@ -1001,14 +941,14 @@ fn main() -> i32
     0
 """
 
-CAPACITY_CLAIMS = {1: "init gets a table", 2: "253 fds (3..255) open at once",
-                   3: "the 254th is Errno.NFile", 4: "all close", 5: "fd 3 free again",
+CAPACITY_CLAIMS = {1: "init gets a table", 2: "fds 3..FD_TABLE_CAP-1 open at once",
+                   3: "the next is Errno.MFile", 4: "all close", 5: "fd 3 free again",
                    6: "stdio is not an fs fd"}
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_process_holds_253_fds(compiler, tmp_path):
+def test_process_holds_fds_up_to_the_cap(compiler, tmp_path):
     rc = _run(compiler, tmp_path, CAPACITY, FS_MODULES)
     assert rc == 0, f"{compiler}: {CAPACITY_CLAIMS.get(rc, f'exit {rc}')}"
 

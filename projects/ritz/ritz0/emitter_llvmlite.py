@@ -14149,8 +14149,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _check_str_tail(self, val: ir.Value, tail: rast.Expr) -> None:
         """No conversion reaches `*u8` from a StrView or String, and a bare
         `"..."` literal is one of those two, never `*u8` (AGAST #4694): it was
-        refused at its slot before it was emitted, so it never gets here."""
-        if isinstance(val.type, ir.PointerType):
+        refused at its slot before it was emitted, so it never gets here.
+        A tail that leaves (`return`, `break`) is ir.Undefined: nothing lands."""
+        if val is ir.Undefined or isinstance(val.type, ir.PointerType):
             return
         name = self._get_struct_name_from_type(val.type)
         if name == 'String' or self._is_strview_llvm_type(val.type):

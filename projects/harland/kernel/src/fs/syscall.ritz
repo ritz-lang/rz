@@ -10,7 +10,7 @@
 import klog { klog }
 import serial { StrView }
 import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY, O_NOFOLLOW }
-import fs.fd { FdTable, FileDescriptor, MAX_FDS, FD_KIND_PIPE, FD_KIND_PTY, FD_KIND_STDIO, fd_table_init, fd_alloc, fd_free, fd_dup, fd_get, fd_owner, fd_refs, fd_heir }
+import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
     PtyEnd, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
@@ -46,8 +46,8 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 # Per-process file state
 # ============================================================================
 #
-# Each process has an FsProc: its own FdTable (fds 3..255) and, per fd, the
-# open file's blob, position and pending writes. The process layer
+# Each process has an FsProc: its own FdTable (fs/fd.ritz) and, per open
+# file, its blob, position and pending writes, or the pipe or pty end it is. The process layer
 # (syscall/runtime/process.ritz) brackets every process's life:
 # fs_process_start(pid) when it starts running (run_init for init, spawn for
 # a child) makes a fresh FsProc current; fs_process_end() when it exits
@@ -57,9 +57,8 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 # switch. So the fs layer never asks who is running, and imports nothing from
 # the process layer.
 #
-# An FsProc is ~36 KB and comes from the kernel heap only while its process
-# lives, so the BSS holds just the FS_MAX_PROCS pointers. Read its fields as
-# `p.field`: ritz0 lowers `(*p).field` by loading the whole FsProc first.
+# An FsProc and its fd table come from the kernel heap only while its
+# process lives, so the BSS holds just the FS_MAX_PROCS pointers.
 
 # One open file.
 struct FsFile
@@ -84,14 +83,36 @@ struct FsFile
                             # the index of the next child getdents64/readdir lists
     sync_mark: SyncMark     # The failed syncs its fsync has yet to report
 
+# A rename's change to one writable fd's path (sys_rename), held between
+# reserving it and committing or undoing it.
+enum PathChange
+    Keep
+    Drop                    # the fd stops writing back to a path
+    Replace(*u8)            # a heap copy of the path it writes back to now
+
+# What one open fd is: the field its FdKind names.
+struct FsFd
+    file: FsFile            # FdKind.File
+    pipe: PipeEnd           # FdKind.Pipe
+    pty: PtyEnd             # FdKind.Pty
+    change: PathChange      # FdKind.File, during a rename
+
+# Where every process's fd table lives.
+struct KernelHeap
+
+impl FdMemory for KernelHeap
+    fn take(self: @&KernelHeap, bytes: u64) -> Option<*u8>
+        let p: *u8 = kalloc(bytes)
+        if p == null then None else Some(p)
+
+    fn give(self: @&KernelHeap, ptr: *u8)
+        kfree(ptr)
+
 struct FsProc
     pid: u64
     parent: i32             # fs_procs index of the spawning process; -1 for none
     mmap_next: u64          # next kernel-chosen mmap address; 0 = region start
-    table: FdTable
-    files: [256]FsFile      # indexed by fd; meaningful while the fd is an open file
-    pipe_ends: [256]PipeEnd # indexed by fd; meaningful while the fd is FD_KIND_PIPE
-    pty_ends: [256]PtyEnd   # indexed by fd; meaningful while the fd is FD_KIND_PTY
+    fds: FdTable<FsFd, KernelHeap>
 
 # Live processes at once: proc/table.ritz's MAX_PROCS.
 pub const FS_MAX_PROCS: i32 = 128
@@ -129,33 +150,48 @@ fn fs_current_proc() -> *FsProc
     fs_procs[c]
 
 # p's open file at fd, or null if fd is not an open file of p. A dup'd fd
-# has no FsFile of its own: it shares its owner's (fd_owner), so dups see
-# one position and one write buffer, as POSIX dup does.
+# shares its owner's FsFile, so dups see one position and one write buffer,
+# as POSIX dup does. Good until p's next fd alloc or dup.
 fn fs_file(p: *FsProc, fd: i32) -> *FsFile
-    if p == 0 as *FsProc or fd < 3 or fd >= MAX_FDS
+    if p == 0 as *FsProc or not fs_kind_is(p, fd, FdKind.File)
         return 0 as *FsFile
-    let owner_fd: i32 = fd_owner(@(*p).table, fd)
-    if owner_fd < 0 or fs_is_pipe(p, fd) or fs_is_pty(p, fd)
-        return 0 as *FsFile
-    @(*p).files[owner_fd]
+    match p.fds.data(fd)
+        Some(d) => @&d.file as *FsFile
+        None => 0 as *FsFile
+
+# Whether fd is open in p and is a `kind`.
+fn fs_kind_is(p: *FsProc, fd: i32, kind: FdKind) -> bool
+    match p.fds.kind(fd)
+        Some(k) => k == kind
+        None => false
 
 # Whether fd is open in p and refers to a pipe end.
 fn fs_is_pipe(p: *FsProc, fd: i32) -> bool
-    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
-    desc != 0 as *FileDescriptor and (*desc).kind == FD_KIND_PIPE
+    fs_kind_is(p, fd, FdKind.Pipe)
 
-# The pipe end p's fd refers to, or None if it is no pipe fd of p. Like an
-# FsFile, the end lives at the owner fd's index.
+# The pipe end p's fd refers to, or None if it is no pipe fd of p.
 fn fs_pipe_of(p: *FsProc, fd: i32) -> Option<PipeEnd>
     if p == 0 as *FsProc or not fs_is_pipe(p, fd)
         return None
-    Some(p.pipe_ends[fd_owner(@(*p).table, fd)])
+    match p.fds.data(fd)
+        Some(d) => Some(d.pipe)
+        None => None
 
 # Make p's open fd refer to `end` (its count is the caller's business).
-fn fs_bind_pipe(p: *FsProc, fd: i32, end: PipeEnd)
-    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
-    (*desc).kind = FD_KIND_PIPE
-    (*p).pipe_ends[fd] = end
+# Err(BadF) if fd is not open.
+fn fs_bind_pipe(p: *FsProc, fd: i32, end: PipeEnd) -> Result<(), Errno>
+    p.fds.set_kind(fd, FdKind.Pipe)?
+    match p.fds.data(fd)
+        Some(d) =>
+            d.pipe = end
+            Ok(())
+        None => unreachable("set_kind found the fd open")
+
+# Close a fresh fd this module opened and has not handed out.
+fn fs_unopen(p: *FsProc, fd: i32)
+    match p.fds.free(fd)
+        Ok(_) => pass
+        Err(_) => unreachable("a fresh fd is open")
 
 # Close p's pipe fd: its end loses one fd. fds 0-2 are never freed (fs/fd.ritz):
 # a closed redirected stdio fd is the console again, as a child that was
@@ -164,30 +200,38 @@ fn fs_close_pipe(p: *FsProc, fd: i32)
     match fs_pipe_of(p, fd)
         Some(end) => pipe_release(end)
         None => return
-    if fd < 3
-        (*fd_get(@(*p).table, fd)).kind = FD_KIND_STDIO
+    fs_close_end(p, fd)
+
+# Close p's pipe or pty fd, whose end the caller has released.
+fn fs_close_end(p: *FsProc, fd: i32)
+    if fd >= 3
+        fs_unopen(p, fd)
         return
-    if fd_refs(@(*p).table, fd) > 1 and fd_owner(@(*p).table, fd) == fd
-        (*p).pipe_ends[fd_heir(@(*p).table, fd)] = p.pipe_ends[fd]
-    fd_free(@(*p).table, fd)
+    match p.fds.set_kind(fd, FdKind.Stdio)
+        Ok(_) => pass
+        Err(_) => unreachable("fds 0-2 are always open")
 
 # Whether fd is open in p and refers to a pty end (tty/pty.ritz).
 fn fs_is_pty(p: *FsProc, fd: i32) -> bool
-    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
-    desc != 0 as *FileDescriptor and (*desc).kind == FD_KIND_PTY
+    fs_kind_is(p, fd, FdKind.Pty)
 
-# The pty end p's fd refers to, or None. Like a pipe end, it lives at the
-# owner fd's index.
+# The pty end p's fd refers to, or None.
 fn fs_pty_of(p: *FsProc, fd: i32) -> Option<PtyEnd>
     if p == 0 as *FsProc or not fs_is_pty(p, fd)
         return None
-    Some(p.pty_ends[fd_owner(@(*p).table, fd)])
+    match p.fds.data(fd)
+        Some(d) => Some(d.pty)
+        None => None
 
 # Make p's open fd refer to `end` (its count is the caller's business).
-fn fs_bind_pty(p: *FsProc, fd: i32, end: PtyEnd)
-    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
-    (*desc).kind = FD_KIND_PTY
-    (*p).pty_ends[fd] = end
+# Err(BadF) if fd is not open.
+fn fs_bind_pty(p: *FsProc, fd: i32, end: PtyEnd) -> Result<(), Errno>
+    p.fds.set_kind(fd, FdKind.Pty)?
+    match p.fds.data(fd)
+        Some(d) =>
+            d.pty = end
+            Ok(())
+        None => unreachable("set_kind found the fd open")
 
 # Close p's pty fd: its end loses one fd. fds 0-2 are never freed (fs/fd.ritz):
 # a closed redirected stdio fd is the console again, as for a pipe.
@@ -195,12 +239,7 @@ fn fs_close_pty(p: *FsProc, fd: i32)
     match fs_pty_of(p, fd)
         Some(end) => pty_release(end)
         None => return
-    if fd < 3
-        (*fd_get(@(*p).table, fd)).kind = FD_KIND_STDIO
-        return
-    if fd_refs(@(*p).table, fd) > 1 and fd_owner(@(*p).table, fd) == fd
-        (*p).pty_ends[fd_heir(@(*p).table, fd)] = p.pty_ends[fd]
-    fd_free(@(*p).table, fd)
+    fs_close_end(p, fd)
 
 # A process starts running: give it an empty fd table and make it current.
 # 0, Errno.Again (FS_MAX_PROCS live already) or Errno.NoMem.
@@ -213,10 +252,14 @@ pub fn fs_process_start(pid: u64) -> i32
     let p: *FsProc = kalloc(sizeof(FsProc) as u64) as *FsProc
     if p == 0 as *FsProc
         return Errno.NoMem as i32
-    (*p).pid = pid
-    (*p).parent = fs_current()
-    (*p).mmap_next = 0
-    fd_table_init(@(*p).table)
+    p.fds = match fd_table_new<FsFd, KernelHeap>(KernelHeap {})
+        Ok(t) => t
+        Err(e) =>
+            kfree(p as *u8)
+            return e as i32
+    p.pid = pid
+    p.parent = fs_current()
+    p.mmap_next = 0
     fs_procs[slot] = p
     fs_set_current(slot)
     0
@@ -231,8 +274,7 @@ pub fn fs_process_end() -> i32
     if p == 0 as *FsProc
         return Errno.Srch as i32
     var closed: i32 = 0
-    var fd: i32 = 0
-    while fd < MAX_FDS
+    for fd in 0..p.fds.cap()
         if fs_is_pipe(p, fd)
             fs_close_pipe(p, fd)
             closed = closed + 1
@@ -242,9 +284,9 @@ pub fn fs_process_end() -> i32
         else if fs_file(p, fd) != 0 as *FsFile
             fs_close_file(p, fd, CloseBy.Exit)
             closed = closed + 1
-        fd = fd + 1
     fs_procs[fs_current()] = 0 as *FsProc
     fs_set_current(p.parent)
+    p.fds.release()
     kfree(p as *u8)
     closed
 
@@ -316,10 +358,10 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     if not want_dir and is_dir
         return Errno.IsDir as i64
 
-    let fd: i32 = fd_alloc(@(*p).table)
-    if fd < 0
-        return fd as i64
-    let f: *FsFile = @(*p).files[fd]
+    let fd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) => return e as i64
+    let f: *FsFile = fs_file(p, fd)
     (*f).ns = 0 as *Namespace
     (*f).blob_id = blob_id_zero()
     (*f).position = 0
@@ -335,7 +377,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     if want_dir
         let copy: *u8 = kalloc(path.len as u64 + 1)
         if copy == 0 as *u8
-            fd_free(@(*p).table, fd)
+            fs_unopen(p, fd)
             return Errno.NoMem as i64
         var i: i64 = 0
         while i < path.len
@@ -354,7 +396,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     let snap: SysSnapshot = match sys_snapshot(reader, path)
         Ok(s) => s
         Err(e) =>
-            fd_free(@(*p).table, fd)
+            fs_unopen(p, fd)
             return e as i64
     (*f).data_ptr = snap.ptr
     (*f).size = snap.len
@@ -445,9 +487,9 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     let deferred: bool = plan == OpenPlan.CreateAtClose
 
     # Allocate a file descriptor
-    let fd: i32 = fd_alloc(@(*p).table)
-    if fd < 0
-        return fd as i64
+    let fd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) => return e as i64
 
     # Hold the blob while the fd is open: a rewrite or delete of the path
     # then can't free the bytes data_ptr points at (fs_close_file unholds).
@@ -456,14 +498,14 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     var size: u64 = 0
     if not deferred
         if not namespace_hold(ns, @blob_id)
-            fd_free(@(*p).table, fd)
+            fs_unopen(p, fd)
             return Errno.NoEnt as i64
         let store: *MemoryBlobStore = namespace_store(ns)
         data_ptr = memory_store_get(store, @blob_id)
         size = memory_store_get_size(store, @blob_id)
 
     # Set up file state
-    let f: *FsFile = @(*p).files[fd]
+    let f: *FsFile = fs_file(p, fd)
     (*f).ns = ns
     (*f).blob_id = blob_id_copy(@blob_id)
     (*f).data_ptr = data_ptr
@@ -503,7 +545,7 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
         if copy == 0 as *u8
             if not deferred
                 namespace_unhold(ns, @blob_id)
-            fd_free(@(*p).table, fd)
+            fs_unopen(p, fd)
             return Errno.NoMem as i64
         var i: i64 = 0
         while i < path.len
@@ -542,12 +584,13 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
         *(copy + i) = *(path.ptr + i)
         i = i + 1
     *(copy + path.len) = 0
-    let fd: i32 = fd_alloc(@(*p).table)
-    if fd < 0
-        kfree(copy)
-        namespace_unhold(ns, @blob_id)
-        return fd as i64
-    let f: *FsFile = @(*p).files[fd]
+    let fd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            kfree(copy)
+            namespace_unhold(ns, @blob_id)
+            return e as i64
+    let f: *FsFile = fs_file(p, fd)
     (*f).ns = ns
     (*f).blob_id = blob_id_copy(@blob_id)
     (*f).data_ptr = 0 as *u8
@@ -709,7 +752,9 @@ pub fn sys_dup(fd: i32) -> i64
     let p: *FsProc = fs_current_proc()
     if fs_file(p, fd) == 0 as *FsFile
         return Errno.BadF as i64
-    fd_dup(@(*p).table, fd) as i64
+    match p.fds.dup(fd)
+        Ok(n) => n as i64
+        Err(e) => e as i64
 
 # ============================================================================
 # sys_close - Close a file descriptor
@@ -735,17 +780,15 @@ enum CloseBy
 
 # Free fd. Its open file's state goes only with the file's last fd: then
 # flush its pending writes and release it (0, or the flush's Errno). While
-# other fds share it, it stays; if fd owned it, it moves to the fd that
-# fd_free makes the new owner. Shared by sys_close and fs_process_end; `by`
+# other fds share it, it stays; if fd owned it, the fd table hands it to
+# the dup that becomes the owner. Shared by sys_close and fs_process_end; `by`
 # says which, for fs_close_commits.
 fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
-    let owner_fd: i32 = fd_owner(@(*p).table, fd)
-    if fd_refs(@(*p).table, fd) > 1
-        if owner_fd == fd
-            fs_file_move(@(*p).files[fd], @(*p).files[fd_heir(@(*p).table, fd)])
-        fd_free(@(*p).table, fd)
-        return 0
-    let f: *FsFile = @(*p).files[owner_fd]
+    if p.fds.refs(fd) > 1
+        return match p.fds.free(fd)
+            Ok(_) => 0
+            Err(e) => e as i32
+    let f: *FsFile = fs_file(p, fd)
     # Whether closing this fd committed bytes to the persistent subtree, and
     # so owes the storage device a (debounced) save.
     let wrote: bool = fs_close_commits(f, by)
@@ -770,31 +813,12 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     (*f).data_ptr = 0 as *u8
     (*f).position = 0
     (*f).create = WriteMode.Keep
-    fd_free(@(*p).table, fd)
+    match p.fds.free(fd)
+        Ok(_) => pass
+        Err(e) => return e as i32
     if wrote and persist and not durable and flush_result == KFS_OK
         kfs_save_later()
     flush_result
-
-# Move an open file's state from one fd's slot to another's.
-fn fs_file_move(src: *FsFile, dst: *FsFile)
-    (*dst).ns = (*src).ns
-    (*dst).blob_id = blob_id_copy(@(*src).blob_id)
-    (*dst).data_ptr = (*src).data_ptr
-    (*dst).size = (*src).size
-    (*dst).position = (*src).position
-    (*dst).flags = (*src).flags
-    (*dst).wbuf = (*src).wbuf
-    (*dst).wbuf_pos = (*src).wbuf_pos
-    (*dst).wbuf_size = (*src).wbuf_size
-    (*dst).wbuf_cap = (*src).wbuf_cap
-    (*dst).path = (*src).path
-    (*dst).path_len = (*src).path_len
-    (*dst).meta = (*src).meta
-    (*dst).create = (*src).create
-    (*dst).dir = (*src).dir
-    (*dst).sys = (*src).sys
-    (*dst).sysdir = (*src).sysdir
-    (*dst).sync_mark = (*src).sync_mark
 
 # ============================================================================
 # sys_read - Read from a file
@@ -1220,26 +1244,22 @@ pub fn sys_rmdir(path: StrView) -> Result<(), Errno>
         return Err(Errno.Inval)
     fs_removed(path, kfs_rmdir(path))
 
-# Reserve each replacement path before changing the namespace. Only
-# owner fds carry a write buffer, including when a dup outlives its fd.
-struct WriterMove
-    file: *FsFile
-    path: *u8
-
-fn collect_moves(p: *FsProc, from: StrView, to: StrView, moves: [WriterMove]) -> Result<(), Errno>
+# Reserve each writable file's replacement path (its FsFd.change) before
+# changing the namespace, so the rename can't fail half done. Each open
+# file is visited once, at its owner fd, which holds its FsFile.
+fn collect_moves(p: *FsProc, from: StrView, to: StrView) -> Result<(), Errno>
     if p == 0 as *FsProc
         return Ok(())
-    for slot in 3..moves.len
-        let fd: i32 = slot as i32
-        if fd_owner(@(*p).table, fd) != fd
+    for fd in 3..p.fds.cap()
+        if p.fds.owner(fd).unwrap_or(-1) != fd
             continue
         let f: *FsFile = fs_file(p, fd)
-        if f == 0 as *FsFile or (*f).path == 0 as *u8 or (*f).dir or (*f).sys
+        if f == 0 as *FsFile or f.path == 0 as *u8 or f.dir or f.sys
             continue
-        let name: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
-        match rename_write(name, from, to)
-            Keep => pass
-            Detach => moves[slot].file = f
+        let name: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
+        let change: PathChange = match rename_write(name, from, to)
+            Keep => PathChange.Keep
+            Detach => PathChange.Drop
             Move =>
                 let copy: *u8 = kalloc(to.len as u64 + 1)
                 if copy == 0 as *u8
@@ -1247,19 +1267,37 @@ fn collect_moves(p: *FsProc, from: StrView, to: StrView, moves: [WriterMove]) ->
                 let dst: Span<u8> = span_from_ptr<u8>(copy, to.len + 1)
                 dst.to(to.len).copy_from(span_from_strview(to))
                 dst[to.len] = 0
-                moves[slot] = WriterMove { file: f, path: copy }
+                PathChange.Replace(copy)
+        match p.fds.data(fd)
+            Some(d) => d.change = change
+            None => unreachable("fs_file found the fd open")
     Ok(())
 
-fn finish_moves(moves: [WriterMove], apply: bool, len: i64)
-    for slot in 3..moves.len
-        let f: *FsFile = moves[slot].file
-        let path: *u8 = moves[slot].path
-        if apply and f != 0 as *FsFile
-            kfree((*f).path)
-            (*f).path = path
-            (*f).path_len = if path == 0 as *u8 then 0 else len as u64
-        else if path != 0 as *u8
-            kfree(path)
+# Commit (`apply`) or undo what collect_moves reserved; `len` is the new
+# path's length.
+fn finish_moves(p: *FsProc, apply: bool, len: i64)
+    if p == 0 as *FsProc
+        return
+    for fd in 3..p.fds.cap()
+        let f: *FsFile = fs_file(p, fd)
+        let d: @&FsFd = match p.fds.data(fd)
+            Some(x) => x
+            None => continue
+        match d.change
+            Keep => pass
+            Drop =>
+                if apply
+                    kfree(f.path)
+                    f.path = 0 as *u8
+                    f.path_len = 0
+            Replace(path) =>
+                if apply
+                    kfree(f.path)
+                    f.path = path
+                    f.path_len = len as u64
+                else
+                    kfree(path)
+        d.change = PathChange.Keep
 
 # Move the file or directory at `from` to `to`, replacing a file (or an
 # empty directory) there: one
@@ -1274,11 +1312,11 @@ pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
-    var moves: [256]WriterMove = [WriterMove { file: 0 as *FsFile, path: 0 as *u8 }; 256]
-    let result: Result<(), Errno> = match collect_moves(fs_current_proc(), from, to, @moves)
+    let p: *FsProc = fs_current_proc()
+    let result: Result<(), Errno> = match collect_moves(p, from, to)
         Ok(_) => fs_removed(from, kfs_rename(from, to))
         Err(e) => Err(e)
-    finish_moves(@moves, result.is_ok(), to.len)
+    finish_moves(p, result.is_ok(), to.len)
     result
 
 # ============================================================================
@@ -1591,8 +1629,8 @@ pub fn is_fs_fd(fd: i32) -> bool
 # Pipe fds
 # ============================================================================
 #
-# An fd of FD_KIND_PIPE refers to one end of a pipe (fs/pipe.ritz), kept in
-# FsProc.pipe_ends at the fd's index. pipe(2) makes the two fds, a spawn
+# An fd of FdKind.Pipe refers to one end of a pipe (fs/pipe.ritz), kept in
+# its FsFd. pipe(2) makes the two fds, a spawn
 # hands ends to a child's 0-2 (fs_process_give_stdio), and close or exit
 # releases them (fs_close_pipe). The calls here never block: an empty read
 # or a full write is Err(Again), and syscall/runtime/pipe.ritz parks the
@@ -1604,8 +1642,8 @@ pub struct PipeFds
     write: i32
 
 # A new pipe as two fds of the current process, the lowest free ones:
-# Err(Srch) with none current, Err(NFile) with the pipe pool or the fd table
-# full, and nothing left behind.
+# Err(Srch) with none current, Err(NFile) with the pipe pool full, the fd
+# table's Err(MFile) or Err(NoMem), and nothing left behind.
 pub fn fs_pipe_open() -> Result<PipeFds, Errno>
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
@@ -1614,19 +1652,21 @@ pub fn fs_pipe_open() -> Result<PipeFds, Errno>
     match pipe_create()
         Ok(n) => pipe = n
         Err(e) => return Err(e)
-    let rfd: i32 = fd_alloc(@(*p).table)
-    if rfd < 0
-        pipe_release(pipe_reader(pipe))
-        pipe_release(pipe_writer(pipe))
-        return Err(Errno.NFile)
-    let wfd: i32 = fd_alloc(@(*p).table)
-    if wfd < 0
-        fd_free(@(*p).table, rfd)
-        pipe_release(pipe_reader(pipe))
-        pipe_release(pipe_writer(pipe))
-        return Err(Errno.NFile)
-    fs_bind_pipe(p, rfd, pipe_reader(pipe))
-    fs_bind_pipe(p, wfd, pipe_writer(pipe))
+    let rfd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            pipe_release(pipe_reader(pipe))
+            pipe_release(pipe_writer(pipe))
+            return Err(e)
+    let wfd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            fs_unopen(p, rfd)
+            pipe_release(pipe_reader(pipe))
+            pipe_release(pipe_writer(pipe))
+            return Err(e)
+    fs_bind_pipe(p, rfd, pipe_reader(pipe))?
+    fs_bind_pipe(p, wfd, pipe_writer(pipe))?
     Ok(PipeFds { read: rfd, write: wfd })
 
 # The pipe end the current process's fd refers to, or None if it is no pipe
@@ -1643,8 +1683,8 @@ pub fn is_pipe_fd(fd: i32) -> bool
 # Pty fds
 # ============================================================================
 #
-# An fd of FD_KIND_PTY refers to one end of a pty pair (tty/pty.ritz), kept
-# in FsProc.pty_ends at the fd's index. pty_open makes the two, a spawn
+# An fd of FdKind.Pty refers to one end of a pty pair (tty/pty.ritz), kept
+# in its FsFd. pty_open makes the two, a spawn
 # hands the slave end to a child's 0-2 (fs_process_give_stdio), and close or
 # exit releases them (fs_close_pty). The calls here never block: an empty
 # read or a full write is Err(Again), and syscall/runtime/pty.ritz parks the
@@ -1656,26 +1696,28 @@ pub struct PtyFds
     slave: i32
 
 # A new pty as two fds of the current process, the lowest free ones:
-# Err(Srch) with none current, Err(NFile) with the pty pool or the fd table
-# full, and nothing left behind.
+# Err(Srch) with none current, Err(NFile) with the pty pool full, the fd
+# table's Err(MFile) or Err(NoMem), and nothing left behind.
 pub fn fs_pty_open() -> Result<PtyFds, Errno>
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Err(Errno.Srch)
     let pty: i32 = pty_create()?
-    let mfd: i32 = fd_alloc(@(*p).table)
-    if mfd < 0
-        pty_release(pty_master(pty))
-        pty_release(pty_slave(pty))
-        return Err(Errno.NFile)
-    let sfd: i32 = fd_alloc(@(*p).table)
-    if sfd < 0
-        fd_free(@(*p).table, mfd)
-        pty_release(pty_master(pty))
-        pty_release(pty_slave(pty))
-        return Err(Errno.NFile)
-    fs_bind_pty(p, mfd, pty_master(pty))
-    fs_bind_pty(p, sfd, pty_slave(pty))
+    let mfd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            pty_release(pty_master(pty))
+            pty_release(pty_slave(pty))
+            return Err(e)
+    let sfd: i32 = match p.fds.alloc()
+        Ok(n) => n
+        Err(e) =>
+            fs_unopen(p, mfd)
+            pty_release(pty_master(pty))
+            pty_release(pty_slave(pty))
+            return Err(e)
+    fs_bind_pty(p, mfd, pty_master(pty))?
+    fs_bind_pty(p, sfd, pty_slave(pty))?
     Ok(PtyFds { master: mfd, slave: sfd })
 
 # The pty end the current process's fd refers to, or None.
@@ -1831,25 +1873,22 @@ fn spawn_stdio_source(map: SpawnStdio, n: i32) -> i32
 # console stdio fd. A file is not (its FsFile, position and write buffer
 # belong to one process).
 fn fs_stdio_source_ok(p: *FsProc, fd: i32) -> bool
-    if fs_is_pipe(p, fd) or fs_is_pty(p, fd)
-        return true
-    let desc: *FileDescriptor = fd_get(@(*p).table, fd)
-    desc != 0 as *FileDescriptor and (*desc).kind == FD_KIND_STDIO
+    fs_is_pipe(p, fd) or fs_is_pty(p, fd) or fs_kind_is(p, fd, FdKind.Stdio)
 
 # Hand child fd `n` from parent fd `src`: a pipe or pty end is shared (one
 # more fd on it); a console stdio fd leaves the child's console fd.
-fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32)
+fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     match fs_pipe_of(p, src)
         Some(end) =>
             pipe_hold(end)
-            fs_bind_pipe(c, n, end)
-        None =>
-            match fs_pty_of(p, src)
-                Some(end) =>
-                    pty_hold(end)
-                    fs_bind_pty(c, n, end)
-                None => pass
+            return fs_bind_pipe(c, n, end)
+        None => pass
+    match fs_pty_of(p, src)
+        Some(end) =>
+            pty_hold(end)
+            fs_bind_pty(c, n, end)
+        None => Ok(())
 
 # Give process `child_pid` (just started by fs_process_start, nothing run
 # yet) its fds 0-2 from the current process under `map`: a pipe end is shared
@@ -1871,7 +1910,7 @@ pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errn
         n = n + 1
     n = 0
     while n < 3
-        fs_give_stdio_one(c, n, spawn_stdio_source(map, n))
+        fs_give_stdio_one(c, n, spawn_stdio_source(map, n))?
         n = n + 1
     Ok(())
 
