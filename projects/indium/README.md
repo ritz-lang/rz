@@ -264,6 +264,17 @@ QEMU boot targets (`make run`, `make run-iso`, `make test-uefi-gui`,
 as part of this documentation pass — they need QEMU and a display/serial session.
 Treat their behaviour as unverified here.
 
+## Releases
+
+Indium is released as one versioned image, tagged `indium-v<ver>` and
+published as a GitHub release with a QEMU boot disk and an EC2 AMI.
+[`docs/RELEASE.md`](docs/RELEASE.md) is the process: what a release is,
+the checklist to cut one, verifying a download, and what to do about a bad
+one. Each release's notes are in [`release-notes/`](release-notes/), the
+first [`v1.0.0.md`](release-notes/v1.0.0.md); `tools/release_notes.py`
+generates their changes, ticket and known-issue sections from the tag
+range.
+
 ## License
 
 MIT License - see LICENSE file
