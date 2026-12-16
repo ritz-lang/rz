@@ -1,0 +1,316 @@
+# QueueGrant (0x80B): a device's owner lends one RX/TX queue pair to a
+# trusted service (docs/NETWORK_FASTPATH.md section 2, tier 2).
+#
+# netd owns the NIC: it holds the device's CAP_TYPE_IRQ handle, its MMIO
+# windows and the DMA runs its virtqueues live in. A service holding
+# CAP_TYPE_QUEUE with ASSIGN may be given one queue pair: the kernel maps
+# the owner's DMA runs of that pair into the service at the same user VA,
+# so the ring pointers and IOVAs inside them stay valid, and the device's
+# doorbell (notify) window into the service's MMIO window. The owner
+# chooses the pair and keeps the device; the kernel only maps, records the
+# share, and takes it back. What it lends is the IRQ's own device: the
+# doorbell window the kernel bound to that device when it handed it out,
+# and runs of that device, each lent to one target at a time.
+#
+#   - The owner exiting, quiescing the device, handing it over or freeing
+#     a shared run revokes the share first: the service's leaves are
+#     cleared on the CPU it runs on and it is told to exit, before any of
+#     the owner's frames can be freed or move.
+#   - The service exiting drops the record. Its leaves are PTE_DEVICE, so
+#     its page table's teardown frees none of the owner's frames.
+#
+# Logs "[queue] pid O -> pid T: N DMA runs, doorbells mapped" on a grant
+# and "[queue] pid T: queue from pid O revoked" on a revocation.
+#
+# ritz0/tests/test_harland_queue_grant.py compiles this module into a host
+# program with doubles for each import outside drivers.virtio.window,
+# mm.dma_runs, cap.types, driver_abi.dma and syscall.errno.
+
+import ritzlib.option
+import ritzlib.result { Result }
+import cap.table { cap_irq_owner, cap_process_has }
+import cap.types { CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_QUEUE, CAP_RIGHT_ASSIGN }
+import driver_abi.dma { QueueGrantReq, QUEUE_GRANT_RUNS_MAX }
+import drivers.virtio.window { VioWindow, vio_window_find, vio_window_pages, vio_window_guarded, vio_window_queue_regs }
+import klog { klog, klog_dec }
+import mm.dma_runs { DmaRun, dma_run_at }
+import mm.uptr { uptr_check_read }
+import mm.vmm { PTE_DEVICE, DRV_DMA_BASE, DRV_MMIO_BASE, vmm_slot_end }
+import proc.table { PROC_ZOMBIE, proc_at, proc_current_pid, proc_is_init, proc_slot_of, proc_state }
+import syscall.errno { Errno }
+import syscall.runtime.driver {
+    drv_dma_leaf, drv_mmio_leaf, held_object, map_run, unmap_run, window_room,
+}
+import syscall.runtime.net { pml4_of }
+import syscall.runtime.process { process_mark_exit }
+
+const SHARE_MAX: i32 = 4
+const PID_MAX: u64 = 0xFFFFFFFF
+
+# A range of leaves a share mapped in its target.
+struct Leaves
+    vaddr: u64
+    pages: u64
+
+# One queue pair lent: the owner's runs of device `object_id` and its
+# doorbell window, mapped in `target`.
+struct QueueShare
+    owner: u32
+    target: u32
+    object_id: u64
+    runs: [QUEUE_GRANT_RUNS_MAX]Leaves      # the first run_count are live
+    run_count: u64
+    doorbells: Leaves
+    in_use: bool
+    _pad: [7]u8
+
+# Only syscalls and exits touch it, run on the BSP, so there is no lock.
+var queue_shares: [SHARE_MAX]QueueShare
+
+# Why QueueGrant mapped nothing.
+pub enum GrantError
+    NotOwner                    # the caller holds no such IRQ handle, or does not own the IRQ
+    NoWindow                    # the caller holds no such MMIO handle, or it names no window
+    NotDoorbells                # another device's, or holds the MSI-X table or queue registers
+    BadCount                    # count is 0 or above QUEUE_GRANT_RUNS_MAX
+    NotARun                     # a VA repeats, or starts none of the caller's runs of the device
+    RunLent                     # a run is lent already
+    NoTarget                    # no such live process
+    NotEntitled                 # the target is init or holds no QUEUE with ASSIGN
+    TargetBusy                  # the target has a DMA window or a queue already
+    TableFull                   # SHARE_MAX shares are live
+    NoRoom                      # a page table of the target is full
+
+# queue_grant(target_pid, *QueueGrantReq) -> the target's VA of the
+# doorbell window's first page, or -errno: Fault (the request is not the
+# caller's memory), Perm (NotOwner, NoWindow, NotEntitled), Inval
+# (NotDoorbells, BadCount, NotARun), Srch, Busy (RunLent, TargetBusy),
+# NoMem (TableFull, NoRoom). Nothing is mapped on an errno. The request is
+# copied into the kernel once, before any check reads it.
+pub fn sys_queue_grant_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let ureq: *QueueGrantReq = rsi as *QueueGrantReq
+    if uptr_check_read(ureq as *u8, sizeof(QueueGrantReq) as u64) != 0
+        return Errno.Fault as i64
+    let req: QueueGrantReq = *ureq
+    let owner: u32 = proc_current_pid() as u32
+    match queue_grant(owner, rdi, @req)
+        Ok(vaddr) => vaddr as i64
+        Err(e) => grant_errno(e) as i64
+
+fn grant_errno(e: GrantError) -> Errno
+    match e
+        NotOwner => Errno.Perm
+        NoWindow => Errno.Perm
+        NotDoorbells => Errno.Inval
+        BadCount => Errno.Inval
+        NotARun => Errno.Inval
+        RunLent => Errno.Busy
+        NoTarget => Errno.Srch
+        NotEntitled => Errno.Perm
+        TargetBusy => Errno.Busy
+        TableFull => Errno.NoMem
+        NoRoom => Errno.NoMem
+
+# What the owner lends, checked: the device's doorbell window and the first
+# run_count of `runs`, nothing mapped yet.
+struct GrantPlan
+    object_id: u64
+    window: VioWindow
+    runs: [QUEUE_GRANT_RUNS_MAX]DmaRun
+    run_count: u64
+
+# The process the plan is lent to, checked.
+struct Target
+    pid: u32
+    pml4: u64
+
+# Lend `target_raw` the queue pair `req` names, for `owner`, the running
+# process: the target's VA of the doorbells. Every check comes before the
+# first map; a failed map unmaps what this call mapped.
+pub fn queue_grant(owner: u32, target_raw: u64, req: @QueueGrantReq) -> Result<u64, GrantError>
+    let plan: GrantPlan = check_owner(owner, req)?
+    let target: Target = check_target(target_raw)?
+    let slot: i32 = match free_share()
+        Some(s) => s
+        None => return Err(GrantError.TableFull)
+    let doorbell_va: u64 = map_share(@plan, target)?
+    record_share(slot, owner, @plan, target, doorbell_va)
+    klog("[queue] pid ")
+    klog_dec(owner as i64)
+    klog(" -> pid ")
+    klog_dec(target.pid as i64)
+    klog(": ")
+    klog_dec(plan.run_count as i64)
+    klog(" DMA runs, doorbells mapped\n")
+    Ok(doorbell_va)
+
+# The owner's side: it owns the IRQ, holds that device's doorbell window,
+# and names 1..=QUEUE_GRANT_RUNS_MAX distinct runs of its own on that
+# device, none of them lent already.
+fn check_owner(owner: u32, req: @QueueGrantReq) -> Result<GrantPlan, GrantError>
+    let object_id: u64 = match held_object(owner, req.irq, CAP_TYPE_IRQ)
+        Some(id) => id
+        None => return Err(GrantError.NotOwner)
+    if cap_irq_owner(object_id) != owner
+        return Err(GrantError.NotOwner)
+    let window_id: u64 = match held_object(owner, req.notify, CAP_TYPE_MMIO)
+        Some(id) => id
+        None => return Err(GrantError.NoWindow)
+    let window: VioWindow = match vio_window_find(window_id)
+        Some(w) => w
+        None => return Err(GrantError.NoWindow)
+    if window.device != object_id or vio_window_guarded(window) or vio_window_queue_regs(window)
+        return Err(GrantError.NotDoorbells)
+    if req.count == 0 or req.count > QUEUE_GRANT_RUNS_MAX
+        return Err(GrantError.BadCount)
+    let empty = DmaRun { pid: 0, dom: 0, object_id: 0, vaddr: 0, iova: 0, phys: 0, pages: 0 }
+    var runs: [QUEUE_GRANT_RUNS_MAX]DmaRun = [empty; QUEUE_GRANT_RUNS_MAX]
+    for i in 0..req.count
+        let vaddr: u64 = req.vaddrs[i]
+        for j in 0..i
+            if req.vaddrs[j] == vaddr
+                return Err(GrantError.NotARun)
+        runs[i] = match dma_run_at(owner, object_id, vaddr)
+            Some(run) => run
+            None => return Err(GrantError.NotARun)
+        if run_lent(owner, object_id, vaddr)
+            return Err(GrantError.RunLent)
+    Ok(GrantPlan { object_id: object_id, window: window, runs: runs, run_count: req.count })
+
+# The target's side: a live process other than init, entitled by QUEUE
+# with ASSIGN, with no DMA window and no queue of its own yet.
+fn check_target(target_raw: u64) -> Result<Target, GrantError>
+    if target_raw == 0 or target_raw > PID_MAX
+        return Err(GrantError.NoTarget)
+    let slot: i32 = match proc_slot_of(target_raw)
+        Some(s) => s
+        None => return Err(GrantError.NoTarget)
+    if proc_state(slot) == PROC_ZOMBIE
+        return Err(GrantError.NoTarget)
+    let pid: u32 = target_raw as u32
+    let pml4: u64 = pml4_of(pid)
+    if pml4 == 0
+        return Err(GrantError.NoTarget)
+    if proc_is_init(proc_at(slot)) or not cap_process_has(pid, CAP_TYPE_QUEUE, CAP_RIGHT_ASSIGN)
+        return Err(GrantError.NotEntitled)
+    if vmm_slot_end(pml4, DRV_DMA_BASE) != DRV_DMA_BASE or share_of_target(pid).is_some()
+        return Err(GrantError.TargetBusy)
+    Ok(Target { pid: pid, pml4: pml4 })
+
+# Map the plan's runs at their own VAs and the doorbell window in the
+# target's MMIO window: the doorbells' VA. All or nothing.
+fn map_share(plan: @GrantPlan, target: Target) -> Result<u64, GrantError>
+    # PTE_DEVICE: the target's teardown never frees the owner's frames.
+    let run_leaf: u64 = drv_dma_leaf() | PTE_DEVICE
+    for i in 0..plan.run_count
+        let run: DmaRun = plan.runs[i]
+        if not map_run(target.pml4, run.vaddr, run.phys, run.pages, run_leaf)
+            unmap_runs(plan, target, i)
+            return Err(GrantError.NoRoom)
+    let pages: u64 = vio_window_pages(plan.window)
+    let doorbell_va: u64 = match window_room(target.pml4, DRV_MMIO_BASE, pages)
+        Some(v) => v
+        None =>
+            unmap_runs(plan, target, plan.run_count)
+            return Err(GrantError.NoRoom)
+    if not map_run(target.pml4, doorbell_va, plan.window.page_base, pages, drv_mmio_leaf())
+        unmap_runs(plan, target, plan.run_count)
+        return Err(GrantError.NoRoom)
+    Ok(doorbell_va)
+
+# Clear the first `end` runs of `plan` from the target again.
+fn unmap_runs(plan: @GrantPlan, target: Target, end: u64)
+    for i in 0..end
+        unmap_run(target.pid, target.pml4, plan.runs[i].vaddr, plan.runs[i].pages)
+
+fn record_share(slot: i32, owner: u32, plan: @GrantPlan, target: Target, doorbell_va: u64)
+    var runs: [QUEUE_GRANT_RUNS_MAX]Leaves = [Leaves { vaddr: 0, pages: 0 }; QUEUE_GRANT_RUNS_MAX]
+    for i in 0..plan.run_count
+        runs[i] = Leaves { vaddr: plan.runs[i].vaddr, pages: plan.runs[i].pages }
+    let doorbells: Leaves = Leaves { vaddr: doorbell_va, pages: vio_window_pages(plan.window) }
+    queue_shares[slot] = QueueShare {
+        owner: owner, target: target.pid, object_id: plan.object_id, runs: runs,
+        run_count: plan.run_count, doorbells: doorbells, in_use: true, _pad: [0, 0, 0, 0, 0, 0, 0],
+    }
+
+# A live share of `owner` lends its run of `object_id` at `vaddr`.
+fn run_lent(owner: u32, object_id: u64, vaddr: u64) -> bool
+    for slot in 0..SHARE_MAX
+        let share: QueueShare = queue_shares[slot]
+        if share.in_use and share.owner == owner and share.object_id == object_id
+            if shares_run(@share, vaddr)
+                return true
+    false
+
+fn free_share() -> Option<i32>
+    for slot in 0..SHARE_MAX
+        if not queue_shares[slot].in_use
+            return Some(slot)
+    None
+
+fn share_of_target(target: u32) -> Option<i32>
+    for slot in 0..SHARE_MAX
+        if queue_shares[slot].in_use and queue_shares[slot].target == target
+            return Some(slot)
+    None
+
+# ============================================================================
+# Revocation
+# ============================================================================
+
+# Take share `slot` back: its leaves leave the target's page table on the
+# CPU the target runs on (unmap_run returns once they have), and the
+# target is told to exit.
+fn revoke(slot: i32)
+    let share: QueueShare = queue_shares[slot]
+    queue_shares[slot].in_use = false
+    let pml4: u64 = pml4_of(share.target)
+    if pml4 != 0
+        for i in 0..share.run_count
+            unmap_run(share.target, pml4, share.runs[i].vaddr, share.runs[i].pages)
+        unmap_run(share.target, pml4, share.doorbells.vaddr, share.doorbells.pages)
+    # One already on its way out is not an error: its exit drops nothing more.
+    let _ = process_mark_exit(share.target as u64)
+    klog("[queue] pid ")
+    klog_dec(share.target as i64)
+    klog(": queue from pid ")
+    klog_dec(share.owner as i64)
+    klog(" revoked\n")
+
+# Owner `pid` is exiting (driver_quiesce): every share it lent is revoked
+# before any of its frames is freed.
+pub fn queue_revoke_owner(pid: u32)
+    for slot in 0..SHARE_MAX
+        if queue_shares[slot].in_use and queue_shares[slot].owner == pid
+            revoke(slot)
+
+# Owner `pid` is giving up device `object_id` (a quiesce, or a handover
+# whole): every share of that device it lent is revoked first.
+pub fn queue_revoke_device(pid: u32, object_id: u64)
+    for slot in 0..SHARE_MAX
+        let share: QueueShare = queue_shares[slot]
+        if share.in_use and share.owner == pid and share.object_id == object_id
+            revoke(slot)
+
+# Owner `pid` is freeing its run of `object_id` at `vaddr` (DrvDmaFree):
+# every share that lent it is revoked before the frames go.
+pub fn queue_revoke_run(pid: u32, object_id: u64, vaddr: u64)
+    for slot in 0..SHARE_MAX
+        let share: QueueShare = queue_shares[slot]
+        if share.in_use and share.owner == pid and share.object_id == object_id
+            if shares_run(@share, vaddr)
+                revoke(slot)
+
+fn shares_run(share: @QueueShare, vaddr: u64) -> bool
+    for i in 0..share.run_count
+        if share.runs[i].vaddr == vaddr
+            return true
+    false
+
+# Process `pid` is exiting: a share lent to it is forgotten. Its leaves
+# are PTE_DEVICE, so its page table's teardown frees none of the owner's
+# frames; the owner keeps its runs.
+pub fn queue_target_exited(pid: u32)
+    for slot in 0..SHARE_MAX
+        if queue_shares[slot].in_use and queue_shares[slot].target == pid
+            queue_shares[slot].in_use = false

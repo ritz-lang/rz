@@ -252,14 +252,14 @@ def test_render_and_fill():
 
 @pytest.mark.unit
 def test_committed_results_cover_the_matrix():
-    """Every row has a document; each measured every mode; a run fails only
+    """Every row has a document; each measured every mode the row names; a run fails only
     in a correctness-only row, and says why; each file is named for its
     date, host and row."""
     docs = mx.load_results(mx.RESULTS_DIR)
     assert {d["row"] for d in docs} == set(mx.ROW_BY_KEY)
     for doc in docs:
         assert doc["host"]["virt"] in ("nested", "bare-metal")
-        assert {r["mode"] for r in doc["runs"]} == set(mx.MODES), doc["row"]
+        assert {r["mode"] for r in doc["runs"]} == set(mx.ROW_BY_KEY[doc["row"]].modes), doc["row"]
         for run in doc["runs"]:
             what = f"{doc['row']} {run['direction']} {run['mode']}"
             if run["status"] != "ok":

@@ -3461,13 +3461,16 @@ pub fn main() -> i32
 Harland's ring-1 device calls. `drv_mmio_map` maps a granted MMIO window.
 `drv_dma_alloc` returns one zeroed DMA run and copies its 16-byte IOVA
 record into the caller. `drv_notify_wait` posts up to eight 16-byte notes,
-then waits on the driver's IRQ. The sizes are the ones
+then waits on the driver's IRQ. `queue_grant` lends another process one
+queue pair of the device the caller owns: up to eight of its DMA runs,
+mapped at the same VAs, and the doorbell window. The sizes are the ones
 `driver_abi/test/test_layout.ritz` pins. A request the kernel would reject
 is `Err(Inval)` or `Err(NoMem)` before the call.
 
 **Targets**: Linux has no device calls, so a legal request is `Err(NoSys)`.
 A size of 0, a short record, a short wait request, a note of the wrong
-size, or more than eight notes is `Err(Inval)` on either target. A run
+size, more than eight notes, or no runs or more than eight for
+`queue_grant` is `Err(Inval)` on either target. A run
 above 4 MiB is `Err(NoMem)` on either target.
 
 ```ritz
@@ -3495,6 +3498,12 @@ fn wait_one(irq: u64) -> i32
     match drv_notify_wait<Note>(irq, @req, @notes)
         Ok(_) => 0
         Err(_) => 1
+
+fn lend_queue(target: u32, irq: u64, doorbells: u64, rx: u64, tx: u64) -> i32
+    let runs: [2]u64 = [rx, tx]
+    match queue_grant(target, irq, doorbells, @runs)
+        Ok(_) => 0
+        Err(_) => 1
 ```
 
 | Function | Signature | Description |
@@ -3502,6 +3511,7 @@ fn wait_one(irq: u64) -> i32
 | `drv_mmio_map` | `fn(u64) -> Result<u64, Errno>` | The user VA of the MMIO window. `Err(Perm)` without the window, `Err(Inval)` when it is not a window or a page holds the MSI-X table, `Err(NoMem)` when the window or a page table is full |
 | `drv_dma_alloc` | `fn(u64, u64, [u8]) -> Result<u64, Errno>` | One zeroed run for the IRQ, of the given size. The buffer holds one 16-byte record. Ok is the user VA. `Err(Inval)` for a size of 0 or a short buffer, `Err(NoMem)` above 4 MiB or when no run is free, `Err(Perm)` without the IRQ handle |
 | `drv_notify_wait` | `fn<N>(u64, [u8], [N]) -> Result<i64, Errno>` | Post the notes, then wait. The request is 40 bytes and each note is 16, at most 8. Ok is 0 for the IRQ, 1 at the deadline, 2 when events were copied. `Err(Inval)` for a short request, a note of another size, or a longer list. `Err(Perm)` without the IRQ handle or when a note names no shared object this process holds |
+| `queue_grant` | `fn(u32, u64, u64, [u64]) -> Result<u64, Errno>` | Lend the target pid one queue pair: the IRQ handle, the doorbell window's MMIO handle and the VAs of 1 to 8 of the caller's DMA runs. Ok is the target's VA of the doorbell window's first page. `Err(Inval)` for no runs or more than 8, a VA that does not start a run, or a window with the MSI-X table or queue registers; `Err(Perm)` when the caller does not own the IRQ or hold the window, or the target holds no QUEUE with ASSIGN; `Err(Srch)` for no such process; `Err(Busy)` when the target has DMA or a queue; `Err(NoMem)` when the share table or a page table is full |
 
 ### frame
 

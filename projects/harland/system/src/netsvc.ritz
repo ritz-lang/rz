@@ -94,6 +94,7 @@ import driver_abi.link { NetInfo, NetAddr, ADDR_SEARCH_MAX, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, BURST_MAX }
+import nic.rss { RSS_TABLE_LEN }
 import ritzlib.endian { endian_read_u16_be, endian_read_u32_be }
 import netstack.ethernet {
     MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
@@ -165,7 +166,7 @@ import net_abi.app {
     APP_DEPTH, APP_SLOT, APP_REQ_DEPTH, APP_REQ_SLOT, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
     EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
     EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF,
-    PING_DEADLINE_MS, EV_PORT, AppPublishReq, app_publish_req,
+    PING_DEADLINE_MS, EV_PORT, EV_QUEUE, AppPublishReq, app_publish_req,
 }
 import netstack.bridge { Bridge, BridgeConfig, BridgePort, BridgeError, Lx0Dest }
 import netstack.nat {
@@ -900,6 +901,21 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     lx0_head: i64
     lx0_count: i64
     lx0_moves: u64                   # frames delivered on lx0, for progress()
+    # Tier 2: the one APP_QUEUE waiting for netd to grant or refuse it, and
+    # whether the NIC's spare pair has gone to a process already.
+    queue_ask: Option<QueueRequest>
+    queue_given: bool
+
+const MAX_PORT: i64 = 65535
+
+# An APP_QUEUE netd has to answer: the attachment and the process that
+# sent it, its request id, and the port to steer.
+pub struct QueueRequest
+    att: i64
+    serial: u32
+    pid: u32
+    id: u32
+    port: u16
 
 # The host's sockets hold outside ports a masquerade mapping must not take:
 # a bound UDP port or a TCP listener's (AppPorts' host scope, one port
@@ -915,9 +931,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> PortInUse for NetSvc<N, C, 
             Udp => host_client_port(port) or self.host_holds(proto, port)
 
 impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
-    # A host socket or a -p rule holds `port` of `proto`.
+    # A host socket or a -p rule holds `port` of `proto`, or the NIC
+    # steers it to a queue pair of its own.
     fn host_holds(self: @NetSvc<N, C, W>, proto: NatProto, port: u16) -> bool
-        self.ports.owner(port).is_some() or self.dnat.holds(proto, port)
+        self.ports.owner(port).is_some() or self.dnat.holds(proto, port) or self.ports.steers(port)
 
     # The service over the address page at `addr_page`, nothing published,
     # on the NIC already in `nic` (netd brought it up). `seed` (any non-zero
@@ -962,6 +979,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.ports.init(seed)
         self.app_serial = 0
         self.app_more = false
+        self.queue_ask = None
+        self.queue_given = false
         self.out_app = None
         self.out_ping = false
         self.ping_ident = 0
@@ -3609,7 +3628,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             return
         let listening: bool = self.ports.owner(host_port).is_some()
         let bound: bool = listening or self.tcp_port_live(proto, host_port)
-        let taken: bool = bound or self.nat.holds(proto, host_port, now)
+        let steered: bool = self.ports.steers(host_port)
+        let taken: bool = bound or steered or self.nat.holds(proto, host_port, now)
         if (proto == NatProto.Udp and host_client_port(host_port)) or taken
             self.owe(a, EV_ERROR, id, 0, 0, APP_EEXIST)
             return
@@ -4039,10 +4059,101 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             AppReq.Keepalive(id, handle) => self.tcp_keepalive(a, id, handle, len, now)
             AppReq.Port(id) => self.lx0_open(a, id)
             AppReq.Publish(id, host_port) => self.lx0_publish(a, id, d, host_port, len, now)
+            AppReq.Queue(id, port) => self.queue_asked(a, id, port, now)
             AppReq.Inval(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             AppReq.BadF(id) => self.owe(a, EV_ERROR, id, 0, 0, APP_EBADF)
             AppReq.Bad =>
                 self.apps[a].counters.rejects += 1
+
+    # APP_QUEUE: held for netd, which owns the NIC, to grant or refuse
+    # (take_queue_request). EBUSY while one waits or once the pair is
+    # given; EEXIST when this stack uses a port of the port's class.
+    fn queue_asked(self: @&NetSvc<N, C, W>, a: i64, id: u32, port: u16, now: u64)
+        if self.queue_given or self.queue_ask.is_some()
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EBUSY)
+            return
+        if self.class_in_use(port, now)
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EEXIST)
+            return
+        self.steer_class(port)
+        self.queue_ask = Some(QueueRequest {
+            att: a,
+            serial: self.apps[a].serial,
+            pid: self.apps[a].pid,
+            id: id,
+            port: port,
+        })
+
+    # From now on no socket, connection, -p rule or mapping of this stack
+    # takes a port of `port`'s class: from the ask on, so none is taken
+    # while netd grants it.
+    fn steer_class(self: @&NetSvc<N, C, W>, port: u16)
+        self.ports.avoid_class(port, RSS_TABLE_LEN as u16)
+        g_tcp.avoid_class(port, RSS_TABLE_LEN as u16)
+
+    # True when this stack uses, over TCP or UDP, a port the NIC would
+    # steer away with `port`, one equal to it modulo RSS_TABLE_LEN: a
+    # socket's, a connection's, a -p rule's, a masquerade mapping's, or the
+    # DHCP or SNTP client's.
+    fn class_in_use(self: @NetSvc<N, C, W>, port: u16, now: u64) -> bool
+        var p: i64 = (port as i64) % RSS_TABLE_LEN
+        while p <= MAX_PORT
+            let q: u16 = p as u16
+            if q != 0 and self.port_in_use(q, now)
+                return true
+            p += RSS_TABLE_LEN
+        false
+
+    fn port_in_use(self: @NetSvc<N, C, W>, port: u16, now: u64) -> bool
+        let tcp: bool = self.in_use(NatProto.Tcp, port) or self.nat.holds(NatProto.Tcp, port, now)
+        tcp or self.in_use(NatProto.Udp, port) or self.nat.holds(NatProto.Udp, port, now)
+
+    # The APP_QUEUE waiting for an answer, taken: netd answers it with
+    # queue_granted or queue_refused.
+    pub fn take_queue_request(self: @&NetSvc<N, C, W>) -> Option<QueueRequest>
+        let r: Option<QueueRequest> = self.queue_ask
+        self.queue_ask = None
+        r
+
+    # True while `r`'s attachment is the one that asked.
+    fn queue_asker_live(self: @NetSvc<N, C, W>, r: QueueRequest) -> bool
+        r.att >= 0 and r.att < APP_ATTACH_CAP and self.apps[r.att].live and self.apps[r.att].serial == r.serial
+
+    # `r` granted: EV_QUEUE with `record` as its payload. The class stays
+    # steered (steer_class). A grant to an attachment gone since stays
+    # given: the pair went to that process.
+    pub fn queue_granted(self: @&NetSvc<N, C, W>, r: QueueRequest, record: [u8])
+        self.queue_given = true
+        if not self.queue_asker_live(r)
+            return
+        let a: i64 = r.att
+        self.post_owed(a)
+        var ev = self.apps[a].ev
+        match ev.publish(EV_QUEUE, r.id, 0, r.port, 0, app_addr_none(), record)
+            AppPublish.Done =>
+                self.apps[a].posted += 1
+                self.app_moves += 1
+            AppPublish.Full =>
+                self.apps[a].counters.ev_drops += 1
+            AppPublish.BadLength =>
+                self.apps[a].counters.ev_drops += 1
+            AppPublish.Close(_) =>
+                self.apps[a].ev = ev
+                self.close_app(a)
+                return
+        self.apps[a].ev = ev
+
+    # `r` refused with `status` (an APP_E* errno). `given` when the pair
+    # was mapped into the asker before the refusal: it is not the NIC's
+    # to grant again.
+    pub fn queue_refused(self: @&NetSvc<N, C, W>, r: QueueRequest, status: i16, given: bool)
+        if given
+            self.queue_given = true
+        else
+            self.ports.steer_none()
+            g_tcp.steer_none()
+        if self.queue_asker_live(r)
+            self.owe(r.att, EV_ERROR, r.id, 0, 0, status)
 
     fn owe(self: @&NetSvc<N, C, W>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
         self.owe_at(a, kind, id, handle, port, status, app_addr_none())

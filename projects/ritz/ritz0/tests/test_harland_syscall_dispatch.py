@@ -88,7 +88,7 @@ DISPATCHED = {
     "Exit", "Open", "Close", "Write", "DebugPrint", "Read", "Yield", "Getpid",
     "Readdir", "Spawn", "SpawnArgs", "SpawnBg", "Wait", "ChannelCreate", "IpcSend",
     "IpcRecv", "IpcClose", "CapGrant", "CapRevoke", "CapClose", "CapDerive", "CapInfo",
-    "CapCheck", "NsNarrow", "Mmap", "Munmap", "Getcwd", "Chdir", "Symlink", "Readlink", "Lstat", "Fsync", "InputPoll", "InputRead", "InputAxis", "DeviceAssign", "DeviceFreeze",
+    "CapCheck", "NsNarrow", "Mmap", "Munmap", "Getcwd", "Chdir", "Symlink", "Readlink", "Lstat", "Fsync", "InputPoll", "InputRead", "InputAxis", "DeviceAssign", "DeviceFreeze", "QueueGrant",
     "AcpiPoweroff", "FbInfo", "FbMap", "FbEpoch", "FbPresent", "IvshmemMap", "GpuSubmit", "GpuMap", "Lseek", "Mkdir", "TtyGetattr", "TtySetattr", "TtySetfg",
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
@@ -185,7 +185,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 129, len(abi)
+    assert len(abi) == 130, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8
@@ -260,7 +260,7 @@ fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_dispatch_table(compiler, tmp_path):
-    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch"]) == 0
+    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock"]) == 0
 
 
 # --- the net calls before a driver or service exists ---------------

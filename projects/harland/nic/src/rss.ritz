@@ -1,0 +1,153 @@
+# Receive-side scaling (harland docs/NETWORK_FASTPATH.md section 2, tier 2)
+#
+# A NIC with RSS hashes each received TCP or UDP flow with the Toeplitz
+# function over a key the driver gives it, and delivers the frame to the
+# queue the hash's slot in an indirection table names. Steering here is
+# that mechanism aimed at one destination port: port_steering_key makes the
+# hash read the destination port and nothing else, so a table slot is a
+# class of ports, and Steering fills the table so a steered port's class
+# goes to its queue and every other slot to the default one.
+#
+# A class is every port equal modulo RSS_TABLE_LEN, so Steering refuses a
+# second port in a class already steered, and steered_with tells a caller
+# choosing a port of its own (netd's ephemeral ports) which ones to skip.
+
+import ritzlib.endian { endian_write_u16_be }
+
+pub const RSS_KEY_LEN: i64 = 40                # the key virtio-net and the 82576 take
+pub const RSS_TABLE_LEN: i64 = 128             # indirection table slots; a power of two
+
+const IPV4_ADDR_LEN: i64 = 4
+const FLOW4_INPUT_LEN: i64 = 12                # src addr, dst addr, src port, dst port
+const FLOW4_SRC_PORT_AT: i64 = 8
+const FLOW4_DST_PORT_AT: i64 = 10
+const BITS_PER_BYTE: i64 = 8
+const WORD_BITS: i64 = 32
+
+# The one key bit port_steering_key sets. The hash's bit k (k = 0 the
+# least significant) XORs key bit i + 31 - k for each set input bit i. The
+# destination port's low bit j is input bit 95 - j, so key bit 120 reaches
+# hash bit k from port bit 6 - k: the hash's low seven bits are the port's
+# low seven reversed, and no other input bit, whose windows end before bit
+# 111, reaches a set key bit.
+const STEER_KEY_BYTE: i64 = 15                 # holds key bit 120 as its high bit
+const STEER_KEY_BIT: u8 = 0x80
+
+# A TCP or UDP flow over IPv4, as a received frame names it.
+pub struct Flow4
+    src: [4]u8
+    dst: [4]u8
+    src_port: u16
+    dst_port: u16
+
+# The Toeplitz hash of `input` under `key` (Microsoft's RSS specification):
+# for each set input bit, most significant first, XOR the 32 key bits that
+# start at that bit's index. Key bits past the key's end are zero.
+pub fn toeplitz(key: [u8], input: [u8]) -> u32
+    var window: u32 = 0
+    for i in 0..WORD_BITS
+        window = (window << 1) | key_bit(key, i)
+    var next: i64 = WORD_BITS
+    var hash: u32 = 0
+    for byte in input
+        var mask: u8 = 0x80
+        while mask != 0
+            if (byte & mask) != 0
+                hash = hash ^ window
+            window = (window << 1) | key_bit(key, next)
+            next += 1
+            mask = mask >> 1
+    hash
+
+fn key_bit(key: [u8], i: i64) -> u32
+    let byte: i64 = i / BITS_PER_BYTE
+    if byte >= key.len
+        return 0
+    let shift: u8 = (BITS_PER_BYTE - 1 - i % BITS_PER_BYTE) as u8
+    ((key[byte] >> shift) & 1) as u32
+
+# The hash input of a TCP or UDP IPv4 flow: the source and destination
+# addresses, then the source and destination ports, in network order.
+pub fn flow4_input(f: Flow4) -> [FLOW4_INPUT_LEN]u8
+    var input: [FLOW4_INPUT_LEN]u8
+    for i in 0..IPV4_ADDR_LEN
+        input[i] = f.src[i]
+        input[IPV4_ADDR_LEN + i] = f.dst[i]
+    endian_write_u16_be(@input, FLOW4_SRC_PORT_AT, f.src_port)
+    endian_write_u16_be(@input, FLOW4_DST_PORT_AT, f.dst_port)
+    input
+
+# The hash a NIC computes for `f` under `key` with TCP or UDP over IPv4
+# hashing on.
+pub fn flow4_hash(key: [u8], f: Flow4) -> u32
+    let input = flow4_input(f)
+    toeplitz(key, @input)
+
+# A key under which a TCP or UDP IPv4 flow's hash depends on its
+# destination port alone, and ports below RSS_TABLE_LEN have distinct slots.
+pub fn port_steering_key() -> [RSS_KEY_LEN]u8
+    var key: [RSS_KEY_LEN]u8
+    for i in 0..RSS_KEY_LEN
+        key[i] = 0
+    key[STEER_KEY_BYTE] = STEER_KEY_BIT
+    key
+
+# Why Steering.steer left the table as it was.
+pub enum SteerError
+    Taken(u16)                                 # the port steered through the same slot
+
+# A steered table slot: the port it was given for and the queue it sends
+# that port's class to.
+pub struct Steer
+    port: u16
+    queue: u16
+
+# An RSS configuration that steers chosen destination ports: the key, and
+# for each indirection table slot the steering it was given, if any. A
+# slot with none sends its flows to the default queue.
+pub struct Steering
+    key: [RSS_KEY_LEN]u8
+    slots: [RSS_TABLE_LEN]Option<Steer>
+    default_queue: u16
+
+impl Steering
+    # Every flow to `default_queue`, the port-steering key loaded.
+    pub fn new(default_queue: u16) -> Steering
+        var slots: [RSS_TABLE_LEN]Option<Steer>
+        for i in 0..RSS_TABLE_LEN
+            slots[i] = None
+        Steering { key: port_steering_key(), slots: slots, default_queue: default_queue }
+
+    # The table slot every flow to destination `port` hashes to.
+    pub fn slot_of(self: @Steering, port: u16) -> i64
+        let f = Flow4 { src: [0, 0, 0, 0], dst: [0, 0, 0, 0], src_port: 0, dst_port: port }
+        (flow4_hash(@self.key, f) as i64) % RSS_TABLE_LEN
+
+    # The queue indirection table slot `slot` (below RSS_TABLE_LEN) names.
+    pub fn queue_at(self: @Steering, slot: i64) -> u16
+        match self.slots[slot]
+            Some(s) => s.queue
+            None => self.default_queue
+
+    # Send flows to destination `port` to `queue`. Taken, and nothing
+    # changed, when another port already steers that slot; the same port
+    # again moves it.
+    pub fn steer(self: @&Steering, port: u16, queue: u16) -> Result<(), SteerError>
+        let slot: i64 = self.slot_of(port)
+        match self.slots[slot]
+            Some(s) =>
+                if s.port != port
+                    return Err(SteerError.Taken(s.port))
+            None => pass
+        self.slots[slot] = Some(Steer { port: port, queue: queue })
+        Ok(())
+
+    # True when flows to `port` share a slot some steered port holds, so
+    # they would reach that port's queue.
+    pub fn steered_with(self: @Steering, port: u16) -> bool
+        let held: Option<Steer> = self.slots[self.slot_of(port)]
+        held.is_some()
+
+    # The queue the NIC delivers `f` to under this configuration.
+    pub fn queue_of(self: @Steering, f: Flow4) -> u16
+        self.queue_at((flow4_hash(@self.key, f) as i64) % RSS_TABLE_LEN)

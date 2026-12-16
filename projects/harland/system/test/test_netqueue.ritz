@@ -1,0 +1,214 @@
+# Host tests of APP_QUEUE in the network service: the request netd holds
+# for its grant, the refusals the service answers itself, and the grant
+# and refusal netd sends back (harland docs/NETWORK_FASTPATH.md section 2,
+# tier 2).
+#
+# src/netsvc.ritz on a loopback NIC, as test_lx0.ritz drives it, with two
+# apps: ASKER, the process that asks for the queue pair, and OTHER, one
+# that holds sockets on the host.
+
+import driver_abi.link { NetInfo }
+import netstack.ethernet { MacAddr }
+import test.support.svc { TestSvc, at, host_reset }
+import system.netsvc { QueueRequest, tcp_hold_map }
+import net_abi.app {
+    AppDesc, app_addr_none, APP_REGION_SIZE, APP_REQ_ARENA_OFF, APP_SLOT, APP_BIND,
+    APP_QUEUE, EV_BOUND, EV_ERROR, EV_QUEUE,
+}
+import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, app_req_ring, app_ev_ring }
+
+const ASKER: i64 = 0
+const OTHER: i64 = 1
+
+const STEERED_PORT: u16 = 5201
+const CLASS_LEN: u16 = 128
+const DHCP_CLIENT: u16 = 68
+
+const STATUS_EPERM: i16 = -1
+const STATUS_EIO: i16 = -5
+const STATUS_EBUSY: i16 = -16
+const STATUS_EEXIST: i16 = -17
+
+var g_page: [512]u64
+var g_svc: TestSvc
+var g_asker_region: [APP_REGION_SIZE / 8]u64
+var g_other_region: [APP_REGION_SIZE / 8]u64
+var g_req: [2]AppProducer
+var g_ev: [2]AppConsumer
+var g_evd: AppDesc
+var g_evbuf: [APP_SLOT]u8
+
+fn link_info() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+[[test_helper]]
+fn started() -> @&TestSvc
+    for i in 0..512
+        g_page[i] = 0
+    g_svc.nic.init(link_info(), 32)
+    match tcp_hold_map()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the holds map"
+    host_reset(@&g_svc)
+    g_svc.init(@g_page as u64, 0x1234)
+    g_svc.ready(link_info())
+    at(@&g_svc, 0).set_link(link_info())
+    loop
+        match g_svc.nic.wire_take()
+            Some(_) => pass
+            None => break
+    @&g_svc
+
+fn region(app: i64) -> u64
+    if app == ASKER
+        return @g_asker_region as u64
+    @g_other_region as u64
+
+[[test_helper]]
+fn attach(svc: @&TestSvc, app: i64)
+    let r: u64 = region(app)
+    let words = r as *u64
+    var i: i64 = 0
+    while i < (APP_REQ_ARENA_OFF / 8) as i64
+        *(words + i) = 0
+        i += 1
+    g_req[app] = AppProducer.new(app_req_ring(r))
+    g_ev[app] = AppConsumer.new(app_ev_ring(r))
+    assert svc.attach((30 + app) as u64, r, (100 + app) as u32), "the service takes the exchange"
+
+fn nothing() -> [u8]
+    let b: [u8] = @g_evbuf
+    b[0..0]
+
+[[test_helper]]
+fn send(svc: @&TestSvc, app: i64, kind: u16, id: u32, port: u16)
+    var req = g_req[app]
+    let done = match req.publish(kind, id, 0, port, 0, app_addr_none(), nothing())
+        AppPublish.Done => true
+        _ => false
+    g_req[app] = req
+    assert done, "the request is published"
+    at(svc, 1).service()
+
+# The app's next event into g_evd (its payload in g_evbuf); false for none.
+fn event(app: i64) -> bool
+    var ev = g_ev[app]
+    let d = match ev.poll()
+        AppPoll.Ready(x) => x
+        _ => return false
+    let buf: [u8] = @g_evbuf
+    ev.copy_from_slot(d, 0, buf)
+    ev.consume()
+    g_ev[app] = ev
+    g_evd = d
+    true
+
+[[test_helper]]
+fn expect(app: i64, kind: u16, id: u32, status: i16)
+    assert event(app), "an event is posted"
+    assert g_evd.kind == kind, "its kind"
+    assert g_evd.id == id, "its request"
+    assert g_evd.status == status, "its status"
+
+# ASKER's APP_QUEUE for `port`, held for netd: the request it took.
+[[test_helper]]
+fn asked(svc: @&TestSvc, id: u32, port: u16) -> QueueRequest
+    send(svc, ASKER, APP_QUEUE, id, port)
+    assert not event(ASKER), "no answer until netd's"
+    match svc.take_queue_request()
+        Some(r) => r
+        None =>
+            assert false, "the request is held for netd"
+            QueueRequest { att: -1, serial: 0, pid: 0, id: 0, port: 0 }
+
+[[test]]
+fn test_queue_request_is_held_for_netd_with_the_askers_pid_and_port() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    let r = asked(svc, 1, STEERED_PORT)
+    assert r.pid == 100, "the asker's pid"
+    assert r.port == STEERED_PORT, "the port"
+    assert r.id == 1, "the request"
+    assert svc.take_queue_request().is_none(), "taken once"
+    0
+
+[[test]]
+fn test_queue_granted_sends_the_record_and_keeps_the_class_from_the_stack() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    let r = asked(svc, 1, STEERED_PORT)
+    let record: [3]u8 = [7, 8, 9]
+    svc.queue_granted(r, @record)
+    expect(ASKER, EV_QUEUE, 1, 0)
+    assert g_evd.length == 3, "the record's length"
+    assert g_evd.port == STEERED_PORT, "the port"
+    assert g_evbuf[0] == 7 and g_evbuf[2] == 9, "the record"
+    send(svc, ASKER, APP_QUEUE, 2, STEERED_PORT + 1)
+    expect(ASKER, EV_ERROR, 2, STATUS_EBUSY)
+    0
+
+[[test]]
+fn test_queue_is_busy_while_one_waits() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    attach(svc, OTHER)
+    send(svc, ASKER, APP_QUEUE, 1, STEERED_PORT)
+    send(svc, OTHER, APP_QUEUE, 2, STEERED_PORT + 1)
+    expect(OTHER, EV_ERROR, 2, STATUS_EBUSY)
+    0
+
+[[test]]
+fn test_queue_refuses_a_class_the_stack_uses() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    attach(svc, OTHER)
+    send(svc, OTHER, APP_BIND, 1, STEERED_PORT + CLASS_LEN)
+    expect(OTHER, EV_BOUND, 1, 0)
+    send(svc, ASKER, APP_QUEUE, 2, STEERED_PORT)
+    expect(ASKER, EV_ERROR, 2, STATUS_EEXIST)
+    send(svc, OTHER, APP_BIND, 3, STEERED_PORT + 1 - CLASS_LEN)
+    expect(OTHER, EV_BOUND, 3, 0)
+    send(svc, ASKER, APP_QUEUE, 4, STEERED_PORT + 1)
+    expect(ASKER, EV_ERROR, 4, STATUS_EEXIST)
+    send(svc, ASKER, APP_QUEUE, 5, DHCP_CLIENT + CLASS_LEN)
+    expect(ASKER, EV_ERROR, 5, STATUS_EEXIST)
+    assert svc.take_queue_request().is_none(), "nothing held for netd"
+    0
+
+[[test]]
+fn test_queue_refused_answers_the_asker_and_frees_the_pair_unless_given() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    let r = asked(svc, 1, STEERED_PORT)
+    svc.queue_refused(r, STATUS_EPERM, false)
+    at(svc, 2).service()
+    expect(ASKER, EV_ERROR, 1, STATUS_EPERM)
+    let again = asked(svc, 2, STEERED_PORT)
+    svc.queue_refused(again, STATUS_EIO, true)
+    at(svc, 3).service()
+    expect(ASKER, EV_ERROR, 2, STATUS_EIO)
+    send(svc, ASKER, APP_QUEUE, 3, STEERED_PORT)
+    expect(ASKER, EV_ERROR, 3, STATUS_EBUSY)
+    0
+
+[[test]]
+fn test_a_held_or_granted_class_refuses_an_explicit_bind_until_refused() -> i32
+    let svc = started()
+    attach(svc, ASKER)
+    attach(svc, OTHER)
+    let r = asked(svc, 1, STEERED_PORT)
+    send(svc, OTHER, APP_BIND, 2, STEERED_PORT + CLASS_LEN)
+    expect(OTHER, EV_ERROR, 2, STATUS_EEXIST)
+    svc.queue_refused(r, STATUS_EPERM, false)
+    at(svc, 2).service()
+    expect(ASKER, EV_ERROR, 1, STATUS_EPERM)
+    send(svc, OTHER, APP_BIND, 3, STEERED_PORT + CLASS_LEN)
+    expect(OTHER, EV_BOUND, 3, 0)
+    let again = asked(svc, 4, STEERED_PORT + 1)
+    let record: [3]u8 = [7, 8, 9]
+    svc.queue_granted(again, @record)
+    expect(ASKER, EV_QUEUE, 4, 0)
+    send(svc, OTHER, APP_BIND, 5, STEERED_PORT + 1 + CLASS_LEN)
+    expect(OTHER, EV_ERROR, 5, STATUS_EEXIST)
+    0
