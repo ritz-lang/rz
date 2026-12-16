@@ -1186,7 +1186,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 receiver.name in self.NUMERIC_TYPES
                 or receiver.name in BUILTIN_GENERICS
                 or receiver.name in ('bool', 'StrView'))):
-            self._infer_args(expr)
+            self._infer_builtin_args(receiver, expr)
             if self._is_strview_without(receiver, expr.method):
                 self._slot_error(ref_rules.no_method(expr.method, 'StrView'),
                                  expr.name_span or expr.span)
