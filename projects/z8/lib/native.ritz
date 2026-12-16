@@ -43,13 +43,7 @@ import lib.builtin.object {
     object_proto_to_string, object_proto_value_of, object_set_integrity,
     object_test_integrity, object_values
 }
-import lib.builtin.string {
-    string_call, string_char_at, string_char_code_at, string_concat,
-    string_from_char_code, string_from_code_point, string_includes,
-    string_ends_with, string_index_of, string_repeat, string_slice, string_starts_with,
-    string_substring, string_to_lower, string_to_string, string_to_upper, string_trim,
-    string_value_of
-}
+import lib.builtin.string { StringMethod, StringOp, string_prototype_methods, string_statics }
 import lib.host { Host }
 import lib.object { MAX_ARRAY_LENGTH, ObjectError, PropertyRead }
 import lib.shape { PropertyKey }
@@ -99,24 +93,6 @@ pub enum Native
     ThrowTypeError
     ArrayConstructor
     ArrayIsArray
-    StringConstructor
-    StringFromCharCode
-    StringFromCodePoint
-    StringCharAt
-    StringCharCodeAt
-    StringSlice
-    StringSubstring
-    StringConcat
-    StringIncludes
-    StringIndexOf
-    StringStartsWith
-    StringEndsWith
-    StringToUpperCase
-    StringToLowerCase
-    StringTrim
-    StringRepeat
-    StringToString
-    StringValueOf
     NumberConstructor
     NumberIsInteger
     NumberIsNaN
@@ -185,6 +161,7 @@ pub enum VmNative
     ArrayOf
     ArrayFrom
     Date(DateOp)            # Date and its methods, which convert through the VM
+    String(StringOp)        # String and its methods but the RegExp ones
 
 # The operation of every bound builtin, by function-object handle index,
 # and the Math.random generator, seeded from the host on its first call.
@@ -275,25 +252,14 @@ pub fn natives_bind(i: @&Intrinsics, g: @GlobalIntrinsics) -> Result<Natives, Bu
 
     let string_ctor: HeapHandle = g.string().constructor()
     let string_proto: HeapHandle = g.string().prototype()
-    bind_handle(@&n, string_ctor, Native.StringConstructor)?
-    bind(@&n, i, string_ctor, "fromCharCode", Native.StringFromCharCode)?
-    bind(@&n, i, string_ctor, "fromCodePoint", Native.StringFromCodePoint)?
-    bind(@&n, i, string_proto, "charAt", Native.StringCharAt)?
-    bind(@&n, i, string_proto, "charCodeAt", Native.StringCharCodeAt)?
-    bind(@&n, i, string_proto, "slice", Native.StringSlice)?
-    bind(@&n, i, string_proto, "substring", Native.StringSubstring)?
-    bind(@&n, i, string_proto, "concat", Native.StringConcat)?
-    bind(@&n, i, string_proto, "includes", Native.StringIncludes)?
-    bind(@&n, i, string_proto, "indexOf", Native.StringIndexOf)?
-    bind(@&n, i, string_proto, "startsWith", Native.StringStartsWith)?
-    bind(@&n, i, string_proto, "endsWith", Native.StringEndsWith)?
+    bind_handle(@&n, string_ctor, Native.Vm(VmNative.String(StringOp.Call)))?
+    let string_statics_table: [3]StringMethod = string_statics()
+    for method in string_statics_table
+        bind(@&n, i, string_ctor, method.name, Native.Vm(VmNative.String(method.op)))?
+    let string_methods_table: [27]StringMethod = string_prototype_methods()
+    for method in string_methods_table
+        bind(@&n, i, string_proto, method.name, Native.Vm(VmNative.String(method.op)))?
     bind(@&n, i, string_proto, "split", Native.Vm(VmNative.StringSplit))?
-    bind(@&n, i, string_proto, "toUpperCase", Native.StringToUpperCase)?
-    bind(@&n, i, string_proto, "toLowerCase", Native.StringToLowerCase)?
-    bind(@&n, i, string_proto, "trim", Native.StringTrim)?
-    bind(@&n, i, string_proto, "repeat", Native.StringRepeat)?
-    bind(@&n, i, string_proto, "toString", Native.StringToString)?
-    bind(@&n, i, string_proto, "valueOf", Native.StringValueOf)?
 
     let number_ctor: HeapHandle = g.number().constructor()
     let number_proto: HeapHandle = g.number().prototype()
@@ -443,24 +409,6 @@ fn perform_native<H: Host>(n: @&Natives, i: @&Intrinsics, host: @&H, native: Nat
             Err(CallError.Builtin(BuiltinError.Poisoned))
         ArrayConstructor => builtin(array_constructor(i, args))
         ArrayIsArray => Ok(Value.from_bool(array_is_array(i, arg(args, 0))))
-        StringConstructor => builtin(string_call(i, args))
-        StringFromCharCode => builtin(string_from_char_code(i, args))
-        StringFromCodePoint => builtin(string_from_code_point(i, args))
-        StringCharAt => builtin(string_char_at(i, this, args))
-        StringCharCodeAt => builtin(string_char_code_at(i, this, args))
-        StringSlice => builtin(string_slice(i, this, args))
-        StringSubstring => builtin(string_substring(i, this, args))
-        StringConcat => builtin(string_concat(i, this, args))
-        StringIncludes => builtin(string_includes(i, this, args))
-        StringIndexOf => builtin(string_index_of(i, this, args))
-        StringStartsWith => builtin(string_starts_with(i, this, args))
-        StringEndsWith => builtin(string_ends_with(i, this, args))
-        StringToUpperCase => builtin(string_to_upper(i, this))
-        StringToLowerCase => builtin(string_to_lower(i, this))
-        StringTrim => builtin(string_trim(i, this))
-        StringRepeat => builtin(string_repeat(i, this, args))
-        StringToString => builtin(string_to_string(i, this))
-        StringValueOf => builtin(string_value_of(i, this))
         NumberConstructor => builtin(number_call(i, args))
         NumberIsInteger => Ok(Value.from_bool(number_value_is_integer(arg(args, 0))))
         NumberIsNaN => Ok(Value.from_bool(number_value_is_nan(arg(args, 0))))
@@ -513,32 +461,17 @@ fn object_constructor(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinErr
         return Ok(Value.from_object(i.new_object_with(i.object_prototype())?))
     Ok(Value.from_object(i.to_object(value)?))
 
-# The receiver `native` works on: a Boolean, Number, String or BigInt method
-# reads the value a wrapper object holds; every other builtin takes `this`
+# The receiver `native` works on: a Boolean, Number or BigInt method reads
+# the value a wrapper object holds; every other builtin takes `this`
 # as it is.
 fn receiver_of(i: @Intrinsics, native: Native, this: Value) -> Value
     if reads_wrapped_receiver(native)
         return i.primitive_of(this)
     this
 
-# True for a method of Boolean, Number, String or BigInt.prototype.
+# True for a method of Boolean, Number or BigInt.prototype.
 fn reads_wrapped_receiver(native: Native) -> bool
     match native
-        StringCharAt => true
-        StringCharCodeAt => true
-        StringSlice => true
-        StringSubstring => true
-        StringConcat => true
-        StringIncludes => true
-        StringIndexOf => true
-        StringStartsWith => true
-        StringEndsWith => true
-        StringToUpperCase => true
-        StringToLowerCase => true
-        StringTrim => true
-        StringRepeat => true
-        StringToString => true
-        StringValueOf => true
         NumberToString => true
         NumberValueOf => true
         BigIntToString => true
@@ -646,7 +579,6 @@ pub fn builtin_failure(e: BuiltinError) -> NativeFailure
                 ObjectError.InvalidLength => ErrorClass.RangeError
                 _ => ErrorClass.TypeError
         BuiltinError.Range => ErrorClass.RangeError
-        BuiltinError.InvalidCount(_) => ErrorClass.RangeError
         BuiltinError.BigIntSyntax => ErrorClass.SyntaxError
         BuiltinError.Host(_) => ErrorClass.Error
         _ => ErrorClass.TypeError
