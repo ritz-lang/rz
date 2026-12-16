@@ -54,7 +54,7 @@ import syscall.runtime.argv {
     argv_store_attach, args_layout, cmdline_pack, env_capture, env_reset
 }
 import proc.table {
-    Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
+    Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
     proc_set_image_bias, proc_image_bias,
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
@@ -1104,6 +1104,63 @@ pub fn sys_wait_nohang_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if st != PROC_CHILD_EXITED
         return Errno.Child as i64
     return proc_wait(pid as u64)
+
+# The most pids one wait_any names: rz's widest -j is far below it.
+const WAIT_ANY_MAX: i64 = 64
+
+# Where a wait_any set stands.
+enum ChildSet
+    Exited(i64)         # the index of the first child in the set that has exited
+    Live                # every child in it still runs
+    Stranger            # a pid in it is no unreaped child of the caller
+
+# The first of the running process's children `pids` that has exited.
+fn child_set_state(pids: Span<i32>) -> ChildSet
+    for i in 0..pids.len
+        let pid: i32 = pids[i]
+        if pid <= 0
+            return ChildSet.Stranger
+        var code: i64 = 0
+        let st: i32 = proc_child_status(pid as u64, @code)
+        if st == PROC_CHILD_EXITED
+            return ChildSet.Exited(i)
+        if st != PROC_CHILD_LIVE
+            return ChildSet.Stranger
+    ChildSet.Live
+
+# wait_any(pids, count): sleep until one of the caller's children `pids`
+# (count i32s, 1 to WAIT_ANY_MAX) has exited: the index of the first in
+# the set that has. Nothing is reaped: wait(pid) or wait_nohang(pid) then
+# collects its code at once. Errno.Child when a pid is no unreaped child of
+# the caller, Errno.Inval for a count out of range, Errno.Fault for a set
+# the caller cannot read.
+pub fn sys_wait_any_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let count: i64 = rsi as i64
+    if count < 1 or count > WAIT_ANY_MAX
+        return Errno.Inval as i64
+    if uptr_check_read(rdi as *u8, (count * 4) as u64) != 0
+        return Errno.Fault as i64
+    var copy: [64]i32 = [0; 64]
+    let user: Span<i32> = span_from_ptr<i32>(rdi as *i32, count)
+    for i in 0..count
+        copy[i] = user[i]
+    let pids: Span<i32> = span_from_ptr<i32>(@copy[0], count)
+    disable_interrupts()
+    var state: ChildSet = child_set_state(pids)
+    while is_live(@state) and not proc_reap_pending(proc_current())
+        proc_block(BLOCK_CHILD, WAIT_ANY_CHILD)
+        sched_block()
+        state = child_set_state(pids)
+    enable_interrupts()
+    match state
+        Exited(i) => i
+        Live => Errno.Child as i64      # killed meanwhile: its return to user exits
+        Stranger => Errno.Child as i64
+
+fn is_live(state: @ChildSet) -> bool
+    match *state
+        Live => true
+        _ => false
 
 # kill(pid): process `pid` exits at its next return to user, with
 # PROC_REAP_STATUS (137, 128 + SIGKILL's 9), as a driver the kernel reaps

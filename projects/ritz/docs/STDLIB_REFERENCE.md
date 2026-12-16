@@ -5505,6 +5505,10 @@ and `wait`s: ritz-lsp's ritz1 check, on both targets.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `wait_any` | `fn(children: @&Vec<Child>) -> Result<Exited, Errno>` | Sleep until whichever of `children` exits first and collect it, as its `wait` would: `Exited { index, code }` (the first in the set when several have exited), that child now waited. `Err(Child)` for an empty set or a collected child (or no child of yours); Harland's `WaitAny` (0x210) takes at most 64 (`Err(Inval)`). Linux polls a pidfd per child, or, with no pidfds (before 5.3, lx), `try_wait`s the set a millisecond apart. `rz build -jN` refills a slot with it |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
 | `find_command` | `fn(name: StrView) -> Option<String>` | Search `$PATH`, or `/usr/local/bin:/usr/bin:/bin` and the sbin dirs if it is unset or empty (Harland's processes have no `PATH`: `/bin` is searched) |
 | `find_command_in` | `fn(name: StrView, path: StrView) -> Option<String>` | Search a `:`-separated dir list: the first `dir/name` that `ritzlib.fs` `access(X_OK)` accepts; an empty component is `.`; a name with `/` comes back as is |
 
