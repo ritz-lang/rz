@@ -1,0 +1,128 @@
+# Harland Tracing: Syscalls, Packets and the Tuning Loop
+
+| | |
+|---|---|
+| Status | Proposed (Aaron, 2026-12-16). Stages T1-T6 are AGAST cards under the tracing milestone |
+| Date | 2026-12-16 |
+| Audience | Harland kernel, netd, dash; whoever tunes Harland from inside it |
+| Builds on | SMP_USER.md §2 (a process is owned by the CPU it is on); the `/sys` forwarding counters (#6521); CAP_TYPE_JOB |
+
+## Why
+
+Harland can count, but it cannot watch. #6521 gave `/sys/syscall/<nr>/{count,forwarded}` and per-process forward counts, which is how we learned that 59% of a ritz1 compile's trips to the BSP are `Lstat`. It cannot say *which* paths ritz1 probes, how long each call took, or what netd put on the wire. On Linux that is `strace` and `tcpdump`. Harland needs both, built for its own model: capabilities for authority, shared memory for the data, and nothing on the hot path when no one is looking.
+
+The goal behind the tools is a loop that runs entirely inside Indium:
+
+1. measure (`trace -c`, `tcpdump`, dash);
+2. edit the service's source;
+3. rebuild it on Harland (`rz build`);
+4. swap it in without a reboot (`svc restart netd --binary`, N2 #6210; live swap W5 #6206);
+5. measure again.
+
+Steps 2-4 have cards already. This document is step 1. Its output is plain text and JSON, so a person or an agent can read it and choose the next edit.
+
+## Decisions
+
+### 1. One trace ring per traced process, written only by the CPU the process is on
+
+When a process is traced, the kernel writes one fixed-size record per syscall into a ring of shared memory that the tracer maps read-only.
+
+- **No lock.** SMP_USER.md §2 makes a process owned by the CPU it is on: its home, or the BSP during a forwarded call. Only one CPU runs a process's syscall at a time, so a ring has one writer, whichever CPU that is. Moving a process between CPUs already publishes its state with release ordering, so the next writer sees the last one's index.
+- **Off costs one branch.** `syscall_handler` (`syscall/runtime/entry.ritz`) reads a per-process `traced` byte that sits in a cache line it already touches. A process nobody traces pays nothing else.
+- **The record is written once, on the way out,** with both timestamps. `Exit` and a call that kills its caller never return, so they write their record on the way in, flagged `NO_RETURN`.
+- **The kernel never reads what the tracer writes.** The ring overwrites. The kernel advances its own `head` and the tracer keeps its own read index. A gap in `seq` is a drop, and the header counts drops. A tracer that falls behind loses records; it never slows or blocks the traced process.
+
+```
+ring header (64 B): magic u32 | version u16 | record_size u16 | slots u32 | pad u32
+                    head u64 (next seq the kernel writes) | drops u64 | pid u64 | flags u64 | pad
+record (128 B):     seq u64 | tsc_in u64 | tsc_out u64 | nr u32 | cpu u16 | flags u16
+                    args[4] u64 | result i64 | path_len u16 | pad[6]
+                    path[56]                          (only with TRACE_PATHS; else zero)
+flags: FORWARDED | BLOCKED (the call parked at least once) | NO_RETURN | PATH_TRUNCATED
+```
+
+The default ring holds 512 records (64 KiB plus the header page). `TraceAttach` takes a size of up to 8192 records.
+
+### 2. Authority: a new right on the job, TRACE
+
+`TraceAttach(job_handle, pid, flags, slots) -> shm handle` requires a `CAP_TYPE_JOB` handle with the new `CAP_RIGHT_TRACE`, and `pid` must be in that job or one of its child jobs. `INSPECT` is not enough: listing a job's processes is not the same as seeing their arguments.
+
+- `TraceDetach(shm handle)` stops the trace. So does the tracer closing the handle or exiting: the kernel clears `traced` and frees the ring when the last mapping goes away.
+- **One tracer per process.** A second attach returns `Busy`.
+- **Who gets the right:** the session's root job carries `TRACE` for the user's own processes, and the admin session carries it for svcd's job, which holds netd and the other services. A process cannot trace a process outside every job it holds.
+- `trace -- cmd` spawns `cmd` in a new child job and attaches before the child's first instruction (spawn with a `START_STOPPED` flag, then attach, then resume), so no early calls are missed.
+
+### 3. Arguments: registers in v1, paths on request, never buffers
+
+The kernel records the four argument registers as raw numbers. It does not copy the memory they point to. That keeps user-memory reads off the hot path, and file contents, keys and passwords never enter a ring.
+
+The one exception is a path. With `TRACE_PATHS`, the calls that take a path (`Open`, `Stat`, `Lstat`, `Readlink`, `Mkdir`, `Unlink`, `Rename`'s first path, the program of `Spawn` and `SpawnArgs`) copy up to 56 bytes of it through the existing `uptr_check_read` check, keeping the **end** of the path, because the leaf names the probe. `PATH_TRUNCATED` marks a cut. That is the data #6526 needs: the list of paths ritz1 `Lstat`s.
+
+Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it in ritzlib (name, argument kinds, which argument is a path) is shared by the kernel's `TRACE_PATHS` check and the `trace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
+
+### 4. `trace`: strace's jobs, Harland's output
+
+```
+trace -p PID                 live, one line per call
+trace -- CMD ARGS...         run CMD under trace; exit with its status
+trace -c ...                 summary when done or on Ctrl-C: per syscall the count,
+                             total and p50/p99 time, forwarded count, errors
+trace --paths ...            TRACE_PATHS; with -c, the top paths per syscall
+trace --json ...             one JSON object per call, or one summary object with -c
+```
+
+A live line reads like strace's, plus where the call ran:
+
+```
+ 12.003118 cpu2>bsp Lstat("…/ritzlib/toml/mod.ritz", 0x7f..) = -2 NoEnt  41us
+```
+
+`-c --json` is what an agent reads. It is stable and documented in the tool's `--help`.
+
+### 5. dash: a syscalls column, and a live view of one process
+
+- **The column.** The kernel keeps a per-process total next to #6521's per-process `forwards` (`/sys/proc/<pid>/syscalls`). dash shows calls per second and the forwarded share for each process, so a hot process stands out without a trace.
+- **The view.** Select a process and press `t`. dash attaches a trace ring, if its job handle carries `TRACE`, and shows `trace -c`'s table updating live, until you leave the view. With no `TRACE` right, the view says so and shows the counters only.
+
+There are no per-process, per-syscall counters in the kernel: `MAX_PROCS` × every syscall number is memory nobody reads most of the time. The ring gives that breakdown on demand.
+
+### 6. Packet capture: netd copies frames into a capture ring
+
+Every frame crosses netd: the NIC's driver is a library inside it (RING2_NET.md, D9). So capture lives in netd, not the kernel.
+
+- **The hooks:** where netd's run loop hands a received frame to netstack, and where it hands a frame to the NIC's `Queue` to send. When no capture is running, each hook is one load and one branch.
+- **The ring:** shared memory netd writes and the capturer maps read-only, with the same overwrite-and-count-drops rule as §1. Each record is a pcap packet header (seconds, microseconds, captured length, wire length) and the first `snaplen` bytes (default 128, up to 1514). A full ring drops; netd never waits.
+- **The filter** is a fixed struct netd evaluates before copying: direction, ethertype, IP protocol, one host, one port. No BPF in v1. It covers `host`, `port`, `tcp`/`udp`/`icmp` and `and`, which is most of what tcpdump is used for.
+- **Authority:** `CaptureStart` is a message on netd's control exchange. netd accepts it only from a client whose handle to the netd service carries `CAP_RIGHT_INSPECT`. Init grants that to the admin session, not to apps, because a capture shows other processes' plaintext.
+
+### 7. `tcpdump`: standard pcap out
+
+```
+tcpdump [-n] [-s SNAPLEN] [-c COUNT] [-w FILE.pcap] [EXPR]
+EXPR: host A | port N | tcp | udp | icmp | arp, joined by `and`
+```
+
+- **Without `-w`,** it prints one line per frame. The decoding reuses netstack's own parsers (`ethernet`, `ipv4`, `ipv6`, `tcp/segment`, `udp`, `icmp`), so there is no second set of parsers to drift.
+- **With `-w`,** it writes a classic pcap file (`LINKTYPE_ETHERNET`, microsecond timestamps). Wireshark or `tcpdump -r` on the host reads it once it has been copied off the guest.
+
+## What this is not
+
+- Not a debugger. Breakpoints and register writes are rdb's job.
+- Not a profiler. Sampling the CPU is a separate design. The `tsc_in`/`tsc_out` pairs give syscall time, not user time.
+- Not tracing of the kernel's own internals. `klog` and the `/sys` counters cover those.
+- Not BPF. The filter in §6 is a struct on purpose. Grow it only when a real capture needs more.
+
+## Stages
+
+Each stage is one card, lands with its boot test, and is green on its own.
+
+| Stage | What lands | Boot test |
+|---|---|---|
+| T1 | `CAP_RIGHT_TRACE`; `TraceAttach`/`TraceDetach`; the ring and the `traced` byte in `syscall_handler`; `START_STOPPED` spawn; the syscall table in `ritzlib.harland` | A child traced from its first instruction makes N `Getpid` and M `Open` calls, and the ring holds exactly those N+M records in order, with forwarded ones flagged. Attaching without `TRACE` returns `Perm`, a second attach returns `Busy`, and an untraced process's syscall count matches with tracing compiled in |
+| T2 | `trace` with `-p`, `--`, `-c`, `--paths`, `--json`; host unit tests for the decoder and the summary | `trace -c --paths -- ritz1 /share/ritzlib/toml.ritz …` shows `Lstat` at the top and lists the paths it probes |
+| T3 | `/sys/proc/<pid>/syscalls`; dash's syscalls column and its `t` view | dash's console screen test shows the column, and the view opens on a traced process |
+| T4 | netd's capture hooks, ring, filter, and `CaptureStart`/`CaptureStop` | One `ping` gives exactly one echo request and one echo reply under an `icmp` filter. Capture off costs no measurable rperf throughput |
+| T5 | `tcpdump` with the one-line printer and `-w` | A capture written on the guest is copied to the host and read by a host-side pcap check (Python's `struct`; `tcpdump -r` where the runner has it) |
+| T6 | The tuning loop, once: trace ritz1's `Lstat` paths, give them to #6526, and record before-and-after numbers | None; the before-and-after numbers go in this document |
+
+T1 comes first. T2 and T3 need T1. T4 and T5 need nothing from T1-T3 and can run beside them.
