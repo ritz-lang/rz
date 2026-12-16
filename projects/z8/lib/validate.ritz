@@ -11,7 +11,7 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import lib.ast {
-    Ast, NodeId, Node, ChildRun, UnOp, VarKind, FunctionKind
+    Ast, AssignOp, NodeId, Node, ChildRun, UnOp, VarKind, FunctionKind, PropertyKind
 }
 import lib.regexp { compile }
 
@@ -46,6 +46,7 @@ pub enum EarlyErrorKind
     ReturnOutsideFunction
     DuplicateLexicalBinding         # `let x; let x;`, `var x; let x;`
     MissingConstInitializer         # `const x;`
+    MissingPatternInitializer       # `let [a];`
     StrictReservedBinding           # `let static = 1` in strict code
     StrictEvalOrArgumentsBinding    # `let eval = 1` in strict code
     StrictEvalOrArgumentsAssignment # `eval = 1` in strict code
@@ -79,6 +80,7 @@ impl EarlyErrorKind
             ReturnOutsideFunction => "illegal return statement"
             DuplicateLexicalBinding => "identifier has already been declared"
             MissingConstInitializer => "missing initializer in const declaration"
+            MissingPatternInitializer => "missing initializer in destructuring declaration"
             StrictReservedBinding => "unexpected strict mode reserved word"
             StrictEvalOrArgumentsBinding => "unexpected eval or arguments in strict mode"
             StrictEvalOrArgumentsAssignment => "unexpected eval or arguments in strict mode"
@@ -360,9 +362,12 @@ impl Validator
             VariableDeclaration(_, _) => self.walk_declaration(ast, id, depth)
             VariableDeclarator(_, _) =>
                 self.walk_declarator(ast, VarKind.Var, id, Initializer.Written, depth)
-            Assignment(_, target, value) =>
-                self.check_target(ast, target, EarlyErrorKind.InvalidAssignmentTarget)
-                self.walk(ast, target, depth + 1)
+            Assignment(op, target, value) =>
+                if op == AssignOp.Assign and is_pattern(ast, target)
+                    self.walk_assignment_pattern(ast, target, depth + 1)
+                else
+                    self.check_target(ast, target, EarlyErrorKind.InvalidAssignmentTarget)
+                    self.walk(ast, target, depth + 1)
                 self.walk(ast, value, depth + 1)
             Update(_, _, operand) =>
                 self.check_target(ast, operand, EarlyErrorKind.InvalidUpdateTarget)
@@ -385,7 +390,7 @@ impl Validator
                     None => pass
             Catch(parameter, body) =>
                 self.open_scope()
-                self.declare_parameter(ast, parameter)
+                self.declare_parameter(ast, parameter, depth)
                 self.walk_scope_body(ast, body, depth)
                 self.close_scope()
             For(init_part, test_part, update_part, body) =>
@@ -431,6 +436,8 @@ impl Validator
             ArrayLiteral(_) => self.walk_children(ast, id, depth)
             ObjectLiteral(_) => self.walk_children(ast, id, depth)
             Property(_, key, value) =>
+                if ast.is_cover_init(id)
+                    self.fail(EarlyErrorKind.InvalidAssignmentTarget, id)
                 self.walk_property(ast, key, value, SuperReach.Property, depth)
             Spread(_) => self.walk_children(ast, id, depth)
             OptionalChain(_) => self.walk_children(ast, id, depth)
@@ -506,8 +513,11 @@ impl Validator
                                     self.walk_declarator(ast, kind, decl_id, Initializer.Given, depth)
                                 None => pass
                     _ =>
-                        self.check_target(ast, left, EarlyErrorKind.InvalidAssignmentTarget)
-                        self.walk(ast, left, depth + 1)
+                        if is_pattern(ast, left)
+                            self.walk_assignment_pattern(ast, left, depth + 1)
+                        else
+                            self.check_target(ast, left, EarlyErrorKind.InvalidAssignmentTarget)
+                            self.walk(ast, left, depth + 1)
             None => pass
         self.walk(ast, right, depth + 1)
         self.walk_loop_body(ast, body, depth)
@@ -693,7 +703,7 @@ impl Validator
                 if unique and self.current_has(name, Some(BindingKind.Parameter))
                     self.fail(EarlyErrorKind.DuplicateParameter, target)
                 self.declare(name, BindingKind.Parameter, target)
-            None => pass
+            None => self.walk_binding_pattern(ast, target, BindingKind.Parameter, unique, depth + 1)
 
     # A class is strict code throughout. Its first member is its constructor,
     # which may call `super(...)` when the class extends another.
@@ -825,17 +835,21 @@ impl Validator
                     self.fail(EarlyErrorKind.MissingConstInitializer, decl_id)
                 match binding_name(ast, target)
                     Some(name) => self.declare(name, var_binding_kind(kind), target)
-                    None => pass
+                    None =>
+                        if initializer == Initializer.Written and init.is_none()
+                            self.fail(EarlyErrorKind.MissingPatternInitializer, decl_id)
+                        let bound: BindingKind = var_binding_kind(kind)
+                        self.walk_binding_pattern(ast, target, bound, false, depth + 1)
                 match init
                     Some(value) => self.walk(ast, value, depth + 1)
                     None => pass
             _ => self.walk_children(ast, decl_id, depth)
 
     # A catch parameter binds in the handler's scope.
-    fn declare_parameter(self: @&Validator, ast: @Ast, parameter: NodeId)
+    fn declare_parameter(self: @&Validator, ast: @Ast, parameter: NodeId, depth: i64)
         match binding_name(ast, parameter)
             Some(name) => self.declare(name, BindingKind.CatchParameter, parameter)
-            None => pass
+            None => self.walk_binding_pattern(ast, parameter, BindingKind.Lexical, false, depth + 1)
 
     # An assignment or update target must name a place: a binding, member or
     # index. Strict code also refuses `eval`/`arguments` here.
@@ -913,6 +927,150 @@ impl Validator
                 if self.strict and is_identifier(ast, operand)
                     self.fail(EarlyErrorKind.StrictDeleteIdentifier, operand)
             Negate | Plus | Not | BitNot | Typeof | Void => pass
+
+    # A destructuring assignment's pattern: every target a place, a rest
+    # element last.
+    fn walk_assignment_pattern(self: @&Validator, ast: @Ast, id: NodeId, depth: i64)
+        if depth > MAX_VALIDATE_DEPTH
+            self.halt(EarlyErrorKind.TooDeep, id)
+            return
+        let count: i64 = ast.child_count(id)
+        let object: bool = is_object_literal(ast, id)
+        for at in 0..count
+            let child: NodeId = match ast.child(id, at)
+                Some(found) => found
+                None => return
+            let node: Node = match ast.node(child)
+                Some(found) => found
+                None => return
+            match node
+                Elision => pass
+                Spread(inner) =>
+                    if at != count - 1 or ast.is_comma_spread(child)
+                        self.fail(EarlyErrorKind.InvalidAssignmentTarget, child)
+                    if object and not is_simple_target(ast, inner)
+                        self.fail(EarlyErrorKind.InvalidAssignmentTarget, inner)
+                    self.walk_assignment_element(ast, inner, false, depth + 1)
+                Property(kind, key, value) =>
+                    if kind != PropertyKind.Init or ast.is_method(value)
+                        self.fail(EarlyErrorKind.InvalidAssignmentTarget, child)
+                    else
+                        if ast.is_computed_key(key) or not is_identifier(ast, key)
+                            self.walk(ast, key, depth + 1)
+                        self.walk_assignment_element(ast, value, true, depth + 1)
+                _ => self.walk_assignment_element(ast, child, true, depth + 1)
+
+    # One target of an assignment pattern: a place or a nested pattern, with
+    # a default when `allow_default`.
+    fn walk_assignment_element(self: @&Validator, ast: @Ast, id: NodeId, allow_default: bool,
+                               depth: i64)
+        let node: Node = match ast.node(id)
+            Some(found) => found
+            None => return
+        match node
+            Assignment(op, target, value) =>
+                if not allow_default or op != AssignOp.Assign
+                    self.fail(EarlyErrorKind.InvalidAssignmentTarget, id)
+                    return
+                self.walk_assignment_element(ast, target, false, depth + 1)
+                self.walk(ast, value, depth + 1)
+            ArrayLiteral(_) => self.walk_nested_assignment_pattern(ast, id, depth)
+            ObjectLiteral(_) => self.walk_nested_assignment_pattern(ast, id, depth)
+            _ =>
+                self.check_target(ast, id, EarlyErrorKind.InvalidAssignmentTarget)
+                self.walk(ast, id, depth + 1)
+
+    # A pattern nested in an assignment pattern; `([a])` is not one.
+    fn walk_nested_assignment_pattern(self: @&Validator, ast: @Ast, id: NodeId, depth: i64)
+        if ast.is_parenthesized(id)
+            self.fail(EarlyErrorKind.InvalidAssignmentTarget, id)
+        else
+            self.walk_assignment_pattern(ast, id, depth + 1)
+
+    # A binding pattern: every target a name it binds as `kind`, a rest
+    # element last. `unique` refuses a parameter name bound twice.
+    fn walk_binding_pattern(self: @&Validator, ast: @Ast, id: NodeId, kind: BindingKind,
+                            unique: bool, depth: i64)
+        if depth > MAX_VALIDATE_DEPTH
+            self.halt(EarlyErrorKind.TooDeep, id)
+            return
+        if not is_pattern(ast, id)
+            self.fail(EarlyErrorKind.InvalidAssignmentTarget, id)
+            return
+        let count: i64 = ast.child_count(id)
+        let object: bool = is_object_literal(ast, id)
+        for at in 0..count
+            let child: NodeId = match ast.child(id, at)
+                Some(found) => found
+                None => return
+            let node: Node = match ast.node(child)
+                Some(found) => found
+                None => return
+            match node
+                Elision => pass
+                Spread(inner) =>
+                    if at != count - 1 or ast.is_comma_spread(child) or
+                       (object and not is_identifier(ast, inner))
+                        self.fail(EarlyErrorKind.InvalidAssignmentTarget, child)
+                    self.walk_binding_element(ast, inner, kind, unique, false, depth + 1)
+                Property(property_kind, key, value) =>
+                    if property_kind != PropertyKind.Init or ast.is_method(value)
+                        self.fail(EarlyErrorKind.InvalidAssignmentTarget, child)
+                    else
+                        if ast.is_computed_key(key) or not is_identifier(ast, key)
+                            self.walk(ast, key, depth + 1)
+                        self.walk_binding_element(ast, value, kind, unique, true, depth + 1)
+                _ => self.walk_binding_element(ast, child, kind, unique, true, depth + 1)
+
+    # One target of a binding pattern: a name or a nested pattern, with a
+    # default when `allow_default`.
+    fn walk_binding_element(self: @&Validator, ast: @Ast, id: NodeId, kind: BindingKind,
+                            unique: bool, allow_default: bool, depth: i64)
+        let node: Node = match ast.node(id)
+            Some(found) => found
+            None => return
+        match node
+            Identifier(name) =>
+                if unique and self.current_has(name, Some(BindingKind.Parameter))
+                    self.fail(EarlyErrorKind.DuplicateParameter, id)
+                self.declare(name, kind, id)
+            Assignment(op, target, value) =>
+                if not allow_default or op != AssignOp.Assign
+                    self.fail(EarlyErrorKind.InvalidAssignmentTarget, id)
+                    return
+                self.walk(ast, value, depth + 1)
+                self.walk_binding_element(ast, target, kind, unique, false, depth + 1)
+            _ => self.walk_binding_pattern(ast, id, kind, unique, depth + 1)
+
+# True for an array or object literal that may stand as a pattern: one not
+# written inside `( )`.
+fn is_pattern(ast: @Ast, id: NodeId) -> bool
+    match ast.node(id)
+        Some(node) =>
+            match node
+                ArrayLiteral(_) => not ast.is_parenthesized(id)
+                ObjectLiteral(_) => not ast.is_parenthesized(id)
+                _ => false
+        None => false
+
+fn is_object_literal(ast: @Ast, id: NodeId) -> bool
+    match ast.node(id)
+        Some(node) =>
+            match node
+                ObjectLiteral(_) => true
+                _ => false
+        None => false
+
+# A name, property or element: what an object pattern's rest may assign.
+fn is_simple_target(ast: @Ast, id: NodeId) -> bool
+    match ast.node(id)
+        Some(node) =>
+            match node
+                Identifier(_) => true
+                Member(_, _) => true
+                Index(_, _) => true
+                _ => false
+        None => false
 
 # True when `body`, past any labels on it, is a loop.
 fn labels_a_loop(ast: @Ast, body: NodeId) -> bool

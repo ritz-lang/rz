@@ -165,6 +165,8 @@ struct Keys
     message: PropertyKey
     value_of: PropertyKey
     to_string: PropertyKey
+    next: PropertyKey
+    close: PropertyKey          # `return`, which closes an iterator early
 
 # One realm's machine: its object and string stores, the installed
 # intrinsics and their native bindings, the host, the compiled code, the
@@ -327,7 +329,9 @@ fn machine_keys(realm: @&Intrinsics) -> Result<Keys, BuiltinError>
         done: PropertyKey.string(realm.name_id("done")?),
         message: PropertyKey.string(realm.name_id("message")?),
         value_of: PropertyKey.string(realm.name_id("valueOf")?),
-        to_string: PropertyKey.string(realm.name_id("toString")?)
+        to_string: PropertyKey.string(realm.name_id("toString")?),
+        next: PropertyKey.string(realm.name_id("next")?),
+        close: PropertyKey.string(realm.name_id("return")?)
     })
 
 # The conversions in lib/convert run user code through the machine.
@@ -763,6 +767,7 @@ fn step<H: Host>(s: @&VmState<H>, f: i64, base: i64) -> Result<Flow, Abrupt>
         Family.Call => call_step(s, f, code_index, insn)?
         Family.Handler => handler_step(s, f, code_len, insn)?
         Family.Enumerate => enumerate_step(s, f, code_index, code_len, insn)?
+        Family.Destructure => destructure_step(s, f, code_index, insn)?
     Ok(Flow.Next)
 
 # True for a family whose instructions may allocate: every one but a
@@ -786,6 +791,7 @@ enum Family
     Call
     Handler
     Enumerate
+    Destructure
 
 fn family_of(op: Opcode) -> Family
     match op
@@ -886,6 +892,12 @@ fn family_of(op: Opcode) -> Family
         Opcode.MakeMethod => Family.Load
         Opcode.LoadHomeObject => Family.Load
         Opcode.DirectEval => Family.Call
+        Opcode.GetIterator => Family.Destructure
+        Opcode.IteratorStep => Family.Destructure
+        Opcode.IteratorClose => Family.Destructure
+        Opcode.IteratorRest => Family.Destructure
+        Opcode.RequireObjectCoercible => Family.Destructure
+        Opcode.CopyRest => Family.Destructure
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -2392,6 +2404,147 @@ fn enumerate_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, code_len: i
             set_reg(s, f, state + 1, Value.from_number((next + 1) as f64))?
             set_reg(s, f, insn.a as i64, item)
         _ => Err(internal("an enumerate step was handed another opcode"))
+
+# ============================================================================
+# Destructuring
+# ============================================================================
+
+# The iterator protocol a pattern reads through, and an object pattern's
+# rest. An iteration's state is three registers: the iterator (or the array
+# or String walked by index), its `next` (or the next index, a Number), and
+# whether it is done.
+fn destructure_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
+                             insn: Insn) -> Result<(), Abrupt>
+    let a: i64 = insn.a as i64
+    let b: i64 = insn.b as i64
+    match insn.op
+        Opcode.GetIterator =>
+            let iterable: Value = get_reg(s, f, b)?
+            if is_indexed_iterable(s, iterable)?
+                set_reg(s, f, a, iterable)?
+                set_reg(s, f, a + 1, Value.from_number(0.0))?
+                return set_reg(s, f, a + 2, Value.from_bool(false))
+            if generator_record(s, iterable).is_none()
+                return Err(not_iterable(s, code_index, insn.aux, iterable))
+            let next: Value = get_value(s, iterable, s.keys.next)?
+            set_reg(s, f, a, iterable)?
+            set_reg(s, f, a + 1, next)?
+            set_reg(s, f, a + 2, Value.from_bool(false))
+        Opcode.IteratorStep =>
+            let value: Value = iterator_step(s, f, b)?
+            set_reg(s, f, a, value)
+        Opcode.IteratorClose =>
+            iterator_close(s, f, a, b != 0)
+        Opcode.IteratorRest =>
+            let array: HeapHandle = realm_try(s, s.realm.new_array())?
+            set_reg(s, f, a, Value.from_object(array))?
+            var at: i64 = 0
+            loop
+                let value: Value = iterator_step(s, f, b)?
+                if is_done(s, f, b)?
+                    return Ok(())
+                realm_try(s, s.realm.object_set_element(array, at, value))?
+                at += 1
+        Opcode.RequireObjectCoercible =>
+            let value: Value = get_reg(s, f, a)?
+            if is_nullish(value)
+                return Err(raise(s, ErrorClass.TypeError, "cannot destructure null or undefined"))
+            Ok(())
+        Opcode.CopyRest =>
+            let prototype: Option<HeapHandle> = s.realm.object_prototype()
+            let object: HeapHandle = realm_try(s, s.realm.new_object_with(prototype))?
+            set_reg(s, f, a, Value.from_object(object))?
+            copy_rest(s, object, get_reg(s, f, b)?, get_reg(s, f, insn.c as i64)?)
+        _ => Err(internal("a destructure step was handed another opcode"))
+
+fn is_done<H: Host>(s: @VmState<H>, f: i64, state: i64) -> Result<bool, Abrupt>
+    let done: Value = get_reg(s, f, state + 2)?
+    Ok(done.tag == ValueTag.Boolean and done.number != 0.0)
+
+# IteratorStep and IteratorValue: the next value, or undefined once done. A
+# throw from `next` or the result marks the iteration done, so nothing
+# closes it.
+fn iterator_step<H: Host>(s: @&VmState<H>, f: i64, state: i64) -> Result<Value, Abrupt>
+    if is_done(s, f, state)?
+        return Ok(Value.from_undefined())
+    let iterator: Value = get_reg(s, f, state)?
+    let cursor: Value = get_reg(s, f, state + 1)?
+    match cursor.as_number()
+        Some(position) =>
+            let next: i64 = position as i64
+            if next >= indexed_length(s, iterator)?
+                set_reg(s, f, state + 2, Value.from_bool(true))?
+                return Ok(Value.from_undefined())
+            set_reg(s, f, state + 1, Value.from_number((next + 1) as f64))?
+            if iterator.tag == ValueTag.String
+                return realm_try(s, s.realm.string_unit(iterator.payload, next))
+            get_value(s, iterator, PropertyKey.index(next))
+        None =>
+            set_reg(s, f, state + 2, Value.from_bool(true))?
+            let result: Value = call_function(s, cursor, iterator, span_empty<Value>())?
+            if result.tag != ValueTag.Object
+                return Err(raise(s, ErrorClass.TypeError, "an iterator result is not an object"))
+            let done: Value = get_value(s, result, s.keys.done)?
+            if s.realm.to_boolean(done)
+                return Ok(Value.from_undefined())
+            let value: Value = get_value(s, result, s.keys.value)?
+            set_reg(s, f, state + 2, Value.from_bool(false))?
+            Ok(value)
+
+# IteratorClose: call the iterator's `return`, unless it is done or walked
+# by index. When `throwing`, a throw is already leaving and wins over
+# anything `return` does.
+fn iterator_close<H: Host>(s: @&VmState<H>, f: i64, state: i64,
+                           throwing: bool) -> Result<(), Abrupt>
+    if is_done(s, f, state)?
+        return Ok(())
+    set_reg(s, f, state + 2, Value.from_bool(true))?
+    let cursor: Value = get_reg(s, f, state + 1)?
+    if cursor.as_number().is_some()
+        return Ok(())
+    let iterator: Value = get_reg(s, f, state)?
+    let closed: Result<Value, Abrupt> = close_call(s, iterator)
+    if throwing
+        match closed
+            Ok(_) => return Ok(())
+            Err(abrupt) =>
+                match abrupt
+                    Abrupt.Throw(_) => return Ok(())
+                    Abrupt.Fault(_) => return Err(abrupt)
+    let result: Value = closed?
+    if result.tag != ValueTag.Object
+        return Err(raise(s, ErrorClass.TypeError, "an iterator's return result is not an object"))
+    Ok(())
+
+# Call `iterator.return()`, or give an object when it has none.
+fn close_call<H: Host>(s: @&VmState<H>, iterator: Value) -> Result<Value, Abrupt>
+    let close: Value = get_value(s, iterator, s.keys.close)?
+    if is_nullish(close)
+        return Ok(iterator)
+    call_function(s, close, iterator, span_empty<Value>())
+
+# CopyDataProperties: each enumerable own property of `source` that
+# `excluded` (an array of keys) does not name, read through its getter.
+fn copy_rest<H: Host>(s: @&VmState<H>, into: HeapHandle, source: Value,
+                      excluded: Value) -> Result<(), Abrupt>
+    if source.tag != ValueTag.Object
+        return Ok(())
+    var skip: Vec<PropertyKey> = vec_new<PropertyKey>()
+    let count: i64 = indexed_length(s, excluded)?
+    for at in 0..count
+        let key_value: Value = realm_try(s, s.realm.object_get_element(excluded.payload, at))?
+        skip.push(to_property_key(s, key_value)?)
+    let keys: Vec<PropertyKey> = realm_try(s, s.realm.enumerable_keys(source))?
+    for k in 0..keys.len
+        var left_out: bool = false
+        for i in 0..skip.len
+            if keys[k].equals(@skip[i])
+                left_out = true
+        if not left_out
+            let value: Value = get_value(s, source, keys[k])?
+            let desc: PropertyDescriptor = PropertyDescriptor.data(value, attributes_data())
+            realm_try(s, s.realm.object_define_own(into, keys[k], desc))?
+    Ok(())
 
 # The TypeError for-of throws for `value`: named as the source spells the
 # iterable, or by the value itself for a primitive, or by its type.
