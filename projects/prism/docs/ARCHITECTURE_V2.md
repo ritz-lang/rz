@@ -203,6 +203,8 @@ SwitchTo { desktop, transition, edge }   # from the window manager
 SetDesktop { surface, desktop }
 SetSizeHint { surface, min, preferred, max }
 SetFrame { client, surface, rim, width, radius }   # from the window manager
+ClaimChords { mega }                # from the window manager: the grab table
+Place { client, surface, rect }     # from the window manager
 ```
 
 ### Server → client
@@ -219,6 +221,8 @@ Pointer { x, y, buttons, axis }
 SurfaceEnter / SurfaceLeave
 GrabChord { action, mods }          # to the WM only
 PointerEntered { client, surface }  # to the WM only
+ToplevelHint { client, surface, min, preferred, max }   # to the WM only
+DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
 ```
 
@@ -293,6 +297,9 @@ The WM's policy (`wm.layout`):
 `prismd` is the only reader of the input device. It tracks modifier state
 and owns a **grab table** the WM registers:
 
+- The WM claims the chord table (`input/chords.ritz`) with `ClaimChords`,
+  naming its mega key by modifier bits; the table goes when the WM's
+  connection does (`prismd/grabs.ritz`).
 - A key matching a grab is consumed and sent to the WM as `GrabChord`.
 - Everything else goes to the focused surface.
 - Key repeats are flagged; a grab fires on the initial press only.
@@ -336,6 +343,16 @@ does: `Ctrl-A Enter` opens a terminal and `Ctrl-A Q` logs out.
 
 `prism-wm` is a client that decides geometry, focus and stacking intent.
 `prismd` executes: it composites, applies transforms, and routes input.
+
+The `prism-wm` the session starts today (`src/prism_wm.ritz`) claims the
+chords under Alt and does two things with them. prismd forwards each
+toplevel's `SetSizeHint` to it as `ToplevelHint`; a fixed hint floats the
+window (`wmd/placer.ritz`, the layout tree's `floating_rect`) and the WM
+sends `Place`, which prismd applies by moving the surface and configuring
+it to the rect, within the buffers it granted. `` Alt+` `` shows the
+launcher (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen
+there goes to the session as `launch <id>` or `open <path>` on the WM's
+session-control line. The other chords reach it and do nothing yet.
 
 ### Layout tree
 

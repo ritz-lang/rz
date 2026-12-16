@@ -1,0 +1,394 @@
+# prism-wm: the split session's window manager.
+#
+#     prism-wm
+#
+# The login's session starts it first, with the WM authority: its display
+# connection's handle comes on stdin, then its session-control line's. It
+# claims the chord table under Alt, so prismd sends it each chord rather than
+# the focused surface. A toplevel that sets a fixed size hint is floated at
+# that size, centred (wmd/placer). Alt+` shows the launcher (wm/launcher.ritz)
+# on a surface of its own, which holds the keyboard while it is up; the row
+# chosen there goes to the session as a request (wmd/launch), and the
+# launcher goes away.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import api.display_client { BufferStatus, DisplayClient, SurfaceSpec }
+import api.display_protocol {
+    ClientMessage, CreateBuffer, GrabChord, Key, MAX_CONTROL_MESSAGE, MOD_ALT,
+    PROTOCOL_VERSION, Role, ServerMessage, SurfacePlace, ToplevelHint, client_encode,
+}
+import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
+import input.chords { ChordAction }
+import input.key_event { keycode }
+import launcher.executables { Executables, PATH_DIR }
+import prismd.handles { read_granted }
+import protocol.event { KeyCode }
+import term.control { ControlChannel, ControlPort }
+import term.display_link { FrameChannel, modifiers_from }
+import term.endpoint { EndpointChannel }
+import term.font { MONO_FONT_PATH, MonoFont, px_for }
+import types.rect { Rect }
+import wm.iris_panel { Panel, panel_pixels }
+import wm.launcher { Launcher, Msg }
+import wmd.launch { LaunchAsk, launch_ask }
+import wmd.placer { place_for }
+
+# The launcher's surface, physical pixels: room for the field and a page of
+# rows.
+const LAUNCHER_W: u32 = 640
+const LAUNCHER_H: u32 = 480
+const LAUNCHER_BUFFERS: u8 = 2
+# How many 1 ms turns prismd gets to answer Connect.
+const HANDSHAKE_TRIES: i64 = 2000
+# The longest the loop parks with nothing to do.
+const IDLE_MS: i64 = 100
+const EXIT_NO_DISPLAY: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_NO_FONT: i32 = 3
+const BYTES_PER_PIXEL: i64 = 4
+# The widest evdev code a Key may carry for `keycode`.
+const MAX_KEY_CODE: u32 = 0xFFFF
+# How many turns the WM waits for prismd to say the screen's size.
+const SCREEN_TRIES: i64 = 2000
+
+# A buffer prismd granted the launcher's surface, mapped.
+struct Mapped
+    id: u32
+    stride: i64
+    shm: Shm
+    pixels: Span<u8>
+
+# The WM's state: its connection, the screen, and the launcher, whose
+# surface exists while it is up.
+struct Wm
+    client: DisplayClient
+    channel: EndpointChannel
+    control: ControlChannel
+    area: Rect
+    font: MonoFont                  # the launcher's face views into it
+    panel: Panel<Launcher, Msg>
+    surface: Option<u32>            # the launcher's, while it is up
+    buffers: Vec<Mapped>            # that surface's buffers
+    dirty: bool                     # it changed since the last commit
+
+impl Wm
+    # Handle every frame prismd sent, then draw the launcher if it changed.
+    fn turn(self: @&Wm)
+        loop
+            var frame: [MAX_CONTROL_MESSAGE]u8
+            let received: [u8] = @frame
+            let n: i64 = match self.channel.poll(received)
+                Some(n) => n
+                None => break
+            if n == 0
+                continue
+            match self.client.receive(received[0..n])
+                Ok(msg) => self.handle(msg)
+                Err(_) => pass
+        self.draw()
+
+    fn handle(self: @&Wm, msg: ServerMessage)
+        match msg
+            GrabChord(g) => self.chord(@g)
+            ToplevelHint(h) => self.place(@h)
+            DisplayChanged(d) => self.area = d.area()
+            CreateBuffer(b) => self.map(@b)
+            Configure(c) =>
+                if self.is_launcher(c.surface)
+                    self.send_ack(c.surface)
+            Key(k) => self.key(@k)
+            Close(surface) =>
+                if self.is_launcher(surface)
+                    self.dismiss()
+            _ => pass
+
+    # Whether `surface` is the launcher's, up now.
+    fn is_launcher(self: @Wm, surface: u32) -> bool
+        match self.surface
+            Some(s) => s == surface
+            None => false
+
+    # A chord prismd grabbed for this WM.
+    fn chord(self: @&Wm, g: @GrabChord)
+        match ChordAction.from_wire(g.action)
+            Some(action) =>
+                match action
+                    ChordAction.ToggleLauncher => self.toggle()
+                    _ => print("prism-wm: chord {g.action} does nothing in this session\n")
+            None => print("prism-wm: an unknown chord {g.action}\n")
+
+    # Float a toplevel whose hint fixes its size; leave any other alone.
+    fn place(self: @&Wm, h: @ToplevelHint)
+        let place: SurfacePlace = match place_for(h.client, h.surface, @h.hints, self.area)
+            Some(p) => p
+            None => return
+        let r: Rect = place.rect
+        let client: u32 = h.client
+        let id: u32 = h.surface
+        print("prism-wm: floats surface {id} of {client} at {r.x},{r.y} {r.width}x{r.height}\n")
+        self.send(ClientMessage.Place(place))
+
+    fn toggle(self: @&Wm)
+        match self.surface
+            Some(_) => self.dismiss()
+            None => self.show()
+
+    # Put the launcher up, its list fresh, on a new surface of its own.
+    fn show(self: @&Wm)
+        let _ = self.panel.send(Msg.Open)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        let spec: SurfaceSpec = SurfaceSpec.new(
+            "prism-launcher", "Run", Role.Toplevel, LAUNCHER_W, LAUNCHER_H,
+        ).with_buffers(LAUNCHER_BUFFERS)
+        match self.client.create_surface(out[0..MAX_CONTROL_MESSAGE], spec)
+            Ok(created) =>
+                let _ = self.channel.send(out[0..created.frame_len()])
+                self.surface = Some(created.surface())
+                self.dirty = true
+                print("prism-wm: the launcher is up\n")
+            Err(_) => print("prism-wm: the launcher has no surface\n")
+
+    # Take the launcher down: its surface goes, and its buffers with it.
+    fn dismiss(self: @&Wm)
+        let surface: u32 = match self.surface
+            Some(s) => s
+            None => return
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match self.client.destroy_surface(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => pass
+        for i in 0..self.buffers.len()
+            var mapped: Mapped = self.buffers.get(i)
+            let _ = mapped.shm.revoke()
+        self.buffers.clear()
+        self.surface = None
+        print("prism-wm: the launcher is down\n")
+
+    # Map a buffer prismd granted the launcher's surface.
+    fn map(self: @&Wm, grant: @CreateBuffer)
+        if self.surface.is_none()
+            return
+        let rows: i64 = grant.stride as i64 * grant.height as i64
+        if grant.bytes as i64 < rows or grant.handle == 0
+            return
+        if grant.width < LAUNCHER_W or grant.height < LAUNCHER_H
+            return
+        let shm: Shm = match Shm.from_handle(grant.handle as i64, grant.bytes as i64)
+            Ok(s) => s
+            Err(_) => return
+        let pixels: Span<u8> = match shm.map()
+            Ok(m) => m
+            Err(_) => return
+        self.buffers.push(Mapped {
+            id: grant.buffer, stride: grant.stride as i64, shm: shm, pixels: pixels,
+        })
+        self.dirty = true
+
+    # One key while the launcher is up: what it asks for, done.
+    fn key(self: @&Wm, k: @Key)
+        if self.surface.is_none() or not k.pressed or k.code > MAX_KEY_CODE
+            return
+        let code: KeyCode = match keycode(k.code as u16)
+            Some(c) => c
+            None => return
+        match launch_ask(self.panel.key(code, modifiers_from(k.mods)))
+            LaunchAsk.Stay => self.dirty = true
+            LaunchAsk.Dismiss => self.dismiss()
+            LaunchAsk.Session(request) =>
+                let text: String = request.encode()
+                match self.control.send(text.as_view())
+                    Ok(_) => print("prism-wm: asked the session: {text.as_view()}\n")
+                    Err(e) =>
+                        let why: StrView = e.describe()
+                        print("prism-wm: `{text.as_view()}` was not sent: {why}\n")
+                self.dismiss()
+            LaunchAsk.Refused(e) =>
+                let why: String = e.describe()
+                print("prism-wm: the launcher's row cannot be sent: {why.as_view()}\n")
+            LaunchAsk.Unsupported(action) =>
+                let asked: StrView = action.as_view()
+                print("prism-wm: the launcher asked `{asked}`, which needs a terminal\n")
+
+    # Draw the launcher into an idle buffer and commit it, when it changed
+    # and prismd is not still showing the last frame.
+    fn draw(self: @&Wm)
+        let surface: u32 = match self.surface
+            Some(s) => s
+            None => return
+        if not self.dirty or self.client.awaiting_frame(surface).is_some()
+            return
+        let target: Mapped = match idle_buffer(@self.client, @self.buffers)
+            Some(m) => m
+            None => return
+        copy_rows(panel_pixels(@&self.panel), target)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        let whole: [0]Rect = []
+        let message: [u8] = out[0..MAX_CONTROL_MESSAGE]
+        let attached = match self.client.attach(message, surface, target.id, @whole)
+            Ok(a) => a
+            Err(_) => return
+        let _ = self.channel.send(out[0..attached.frame_len()])
+        match self.client.commit(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+                self.dirty = false
+            Err(_) =>
+                let _ = self.client.detach(surface)
+
+    fn send_ack(self: @&Wm, surface: u32)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match self.client.ack_configure(out[0..MAX_CONTROL_MESSAGE], surface)
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => pass
+
+    # Send a WM message, which DisplayClient does not track.
+    fn send(self: @&Wm, msg: ClientMessage)
+        var frame: [MAX_CONTROL_MESSAGE]u8
+        let out: [u8] = @frame
+        match client_encode(msg, out[0..MAX_CONTROL_MESSAGE])
+            Ok(n) =>
+                let _ = self.channel.send(out[0..n])
+            Err(_) => print("prism-wm: a message too long for the channel\n")
+
+# The first granted buffer prismd is not holding, or None.
+fn idle_buffer(client: @DisplayClient, buffers: @Vec<Mapped>) -> Option<Mapped>
+    for i in 0..buffers.len()
+        let mapped: Mapped = buffers.get(i)
+        match client.buffer_status(mapped.id)
+            Some(status) =>
+                match status
+                    BufferStatus.Idle => return Some(mapped)
+                    _ => pass
+            None => pass
+    None
+
+# The panel's tight rows into `target`'s strided ones.
+fn copy_rows(pixels: Span<u8>, target: Mapped)
+    let row: i64 = LAUNCHER_W as i64 * BYTES_PER_PIXEL
+    for y in 0..LAUNCHER_H as i64
+        let to: i64 = y * target.stride
+        if to + row > target.pixels.len or (y + 1) * row > pixels.len
+            return
+        let _ = target.pixels.slice(to, to + row).copy_from(pixels.slice(y * row, (y + 1) * row))
+
+# The apps the launcher ranks: the registry, or the built-in table.
+fn session_apps() -> Registry
+    match load_registry(APPS_CONF)
+        Ok(registry) => registry
+        Err(_) =>
+            match builtin_registry()
+                Ok(registry) => registry
+                Err(_) => unreachable("the built-in app table parses")
+
+# The programs the launcher offers. An unreadable PATH_DIR offers none.
+fn listed_programs() -> Executables
+    match Executables.scan(PATH_DIR)
+        Ok(programs) => programs
+        Err(_) => Executables.from_names(vec_new<String>())
+
+# Connect on `channel`, waiting for Welcome. False when prismd never answers.
+fn handshake(client: @&DisplayClient, channel: @&EndpointChannel) -> bool
+    var frame: [MAX_CONTROL_MESSAGE]u8
+    let out: [u8] = @frame
+    let n: i64 = match client.connect(out[0..MAX_CONTROL_MESSAGE], PROTOCOL_VERSION)
+        Ok(n) => n
+        Err(_) => return false
+    match channel.send(out[0..n])
+        Ok(_) => pass
+        Err(_) => return false
+    for _ in 0..HANDSHAKE_TRIES
+        if client.is_connected()
+            return true
+        let received: [u8] = @frame
+        match channel.poll(received)
+            Some(got) =>
+                if got > 0
+                    let _ = client.receive(received[0..got])
+            None => channel.wait(duration_ms(1))
+    client.is_connected()
+
+# Turn `client`'s channel until prismd has said the screen's size: it sends
+# a WM DisplayChanged right after Welcome. None when it never does.
+fn wait_screen(client: @&DisplayClient, channel: @&EndpointChannel) -> Option<Rect>
+    var frame: [MAX_CONTROL_MESSAGE]u8
+    for _ in 0..SCREEN_TRIES
+        let received: [u8] = @frame
+        match channel.poll(received)
+            Some(got) =>
+                match screen_in(client, received[0..got])
+                    Some(area) => return Some(area)
+                    None => pass
+            None => channel.wait(duration_ms(1))
+    None
+
+# The screen a DisplayChanged in `frame` names; None for any other frame.
+fn screen_in(client: @&DisplayClient, frame: [u8]) -> Option<Rect>
+    if frame.len == 0
+        return None
+    match client.receive(frame)
+        Ok(msg) =>
+            match msg
+                DisplayChanged(d) => Some(d.area())
+                _ => None
+        Err(_) => None
+
+[[target_os = "harland"]]
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 1
+        eprint("usage: prism-wm\n")
+        return EXIT_USAGE
+    let stdin: Fd = fd_stdin()
+    let endpoint: CapHandle = match read_granted(@stdin)
+        Ok(h) => h
+        Err(_) =>
+            eprint("prism-wm: no display connection on stdin\n")
+            return EXIT_NO_DISPLAY
+    let control: ControlChannel = ControlChannel.granted(@stdin)
+    var client: DisplayClient = DisplayClient.new()
+    var channel: EndpointChannel = EndpointChannel.new(endpoint)
+    if not handshake(@&client, @&channel)
+        eprint("prism-wm: prismd did not answer\n")
+        return EXIT_NO_DISPLAY
+    let area: Rect = match wait_screen(@&client, @&channel)
+        Some(a) => a
+        None =>
+            eprint("prism-wm: prismd did not say the screen's size\n")
+            return EXIT_NO_DISPLAY
+    var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
+        Ok(f) => f
+        Err(e) =>
+            eprint("prism-wm: no face for the launcher: {e.describe()}\n")
+            return EXIT_NO_FONT
+    let face = font.face(px_for(area.width as i64))
+    let launcher: Launcher = Launcher.new(session_apps(), listed_programs())
+    var wm: Wm = Wm {
+        client: client,
+        channel: channel,
+        control: control,
+        area: area,
+        font: font,
+        panel: Panel.new(launcher, face, LAUNCHER_W as i64, LAUNCHER_H as i64),
+        surface: None,
+        buffers: vec_new<Mapped>(),
+        dirty: false,
+    }
+    wm.send(ClientMessage.ClaimChords(MOD_ALT))
+    print("prism-wm: up on a {area.width}x{area.height} screen, chords under Alt\n")
+    loop
+        wm.turn()
+        wm.channel.wait(duration_ms(IDLE_MS))
