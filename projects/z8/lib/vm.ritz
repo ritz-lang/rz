@@ -70,6 +70,7 @@ import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
 import lib.compile { CompileError, CompiledProgram, GlobalDeclaration, compile_eval, compile_program }
+import lib.eval_scope { EvalPlace, EvalSite }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, bitwise_not, compare,
     is_nullish, loosely_equal, negate, numeric_operation, realm_try, strictly_equal,
@@ -1817,9 +1818,10 @@ fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram,
     }
     new_function_value(s, bound)
 
-# Indirect eval: a string is parsed, validated and run as a script with the
-# global object as `this`, and its value is eval's; any other value is
-# returned as it is. A script that does not parse is a SyntaxError.
+# Indirect eval: a string is parsed, validated and run as eval code in the
+# global scope, with the global object as `this`, and its value is eval's;
+# its sloppy `var`s and functions are global object properties. Any other
+# value is returned as it is. A script that does not parse is a SyntaxError.
 fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     if source.tag != ValueTag.String
         return Ok(source)
@@ -1833,11 +1835,14 @@ fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
     if errors.len > 0
         return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
-    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+    let global_scope: EvalSite = EvalSite.new(0, EvalPlace.Global, 0, 0)
+    let program: CompiledProgram = match compile_eval(@parsed.ast, parsed.root, @global_scope, false)
         Ok(compiled) => compiled
         Err(cause) =>
             let message: String = cause.describe()
             return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    check_global_declarations(s, @program)?
+    prepare_global_functions(s, @program)?
     let entry: Value = load_code(s, program, None)?
     call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
@@ -1885,6 +1890,7 @@ fn direct_eval<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, slot: u32,
             let message: String = cause.describe()
             return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
     check_global_declarations(s, @program)?
+    prepare_global_functions(s, @program)?
     let entry: Value = load_code(s, program, s.stack[f].scope)?
     call_function(s, entry, s.stack[f].this, span_empty<Value>())
 
@@ -1908,6 +1914,24 @@ fn check_global_declarations<H: Host>(s: @&VmState<H>,
             var message: String = string_new()
             format_into(@&message, "cannot declare global {name}")
             return Err(raise(s, ErrorClass.TypeError, message.as_view()))
+    Ok(())
+
+# CreateGlobalFunctionBinding's shape for each function a direct eval in
+# global code declares: a new or configurable global becomes a plain data
+# property, which the code's own store then gives its function.
+fn prepare_global_functions<H: Host>(s: @&VmState<H>,
+                                     program: @CompiledProgram) -> Result<(), Abrupt>
+    let global: HeapHandle = s.globals.global()
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        if declarations[i].function
+            let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
+            let replaceable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+                Some(attributes) => attributes.configurable
+                None => true
+            if replaceable
+                realm_try(s, s.realm.object_define(global, key, Value.from_undefined(),
+                                                   attributes_data()))?
     Ok(())
 
 # new Function(p1, ..., pn, body) and Function(...): the parameters joined

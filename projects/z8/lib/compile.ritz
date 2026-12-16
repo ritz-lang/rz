@@ -826,7 +826,7 @@ impl Compiler
                 slot += 1
             None => pass
         var eval_vars_slot: i64 = -1
-        if calls_eval and not strict and not is_eval_entry
+        if (calls_eval or defaults_call_eval) and not strict and not is_eval_entry
             bindings.push(Binding { name: EVAL_VARS_BINDING, slot: slot, kind: BindingKind.Const })
             eval_vars_slot = slot
             slot += 1
@@ -883,12 +883,12 @@ impl Compiler
             self.emit1(Opcode.CreateArguments, arguments_reg)?
             self.emit3(Opcode.StoreBinding, arguments_reg, 0, arguments_slot)?
             self.release(arguments_reg)
-        self.states[current].in_parameters = true
-        self.compile_param_extras(param_list, first_param, depth)?
-        self.states[current].in_parameters = false
         let withs_base: i64 = self.withs.len
         if eval_vars_slot >= 0
             self.open_eval_vars(eval_vars_slot, scope_base)?
+        self.states[current].in_parameters = true
+        self.compile_param_extras(param_list, first_param, depth)?
+        self.states[current].in_parameters = false
         if eval_vars.len > 0
             self.declare_eval_vars(eval_vars[0..eval_vars.len])?
         if own_slot >= 0
@@ -1017,7 +1017,6 @@ impl Compiler
             EvalPlace.Parameters =>
                 if name.eq("arguments") and self.parameters_bind_arguments(caller.var_scope)
                     return Err(CompileError.VarRedeclared(name))
-                return Ok(VarHome.Own)
             _ => pass
         match self.nearest(name)
             Some(placed) =>
@@ -1869,8 +1868,11 @@ impl Compiler
             None => Err(CompileError.MissingBinding("a declarator target"))
 
     # Store `src` into the function-scoped `var` binding `name`, or the
-    # global of that name.
+    # global of that name. A `with` or `%evalvars` object that has the name
+    # takes the store first, as PutValue of the resolved reference would.
     fn store_var(self: @&Compiler, name: StrView, src: i64) -> Result<(), CompileError>
+        if self.with_objects(name).len > 0
+            return self.store_identifier(name, src)
         match self.resolve_var(name)
             Some(found) =>
                 self.emit3(Opcode.StoreBinding, src, found.depth, found.slot)?
@@ -2320,6 +2322,12 @@ impl Compiler
     # Load `name` into `dst`: from the innermost `with` object that has it,
     # else its binding or the global environment.
     fn load_identifier(self: @&Compiler, name: StrView, dst: i64) -> Result<(), CompileError>
+        self.load_name(name, dst, Opcode.LoadGlobal)
+
+    # Load `name` as load_identifier does, reading an unbound name with
+    # `global_op`: LoadGlobal, or LoadGlobalOrUndefined for `typeof`.
+    fn load_name(self: @&Compiler, name: StrView, dst: i64,
+                 global_op: Opcode) -> Result<(), CompileError>
         let objects: Vec<WithObject> = self.with_objects(name)
         var done: Vec<i64> = vec_new<i64>()
         let base: i64 = self.reg_base()
@@ -2332,7 +2340,7 @@ impl Compiler
             done.push(self.emit_jump(Opcode.Jump)?)
             let next_at: i64 = self.pc()
             self.patch(miss, next_at)?
-        self.load_binding(name, dst)?
+        self.load_binding(name, dst, global_op)?
         let end_at: i64 = self.pc()
         for jump in done
             self.patch(jump, end_at)?
@@ -2361,14 +2369,16 @@ impl Compiler
         self.release(base)
         Ok(())
 
-    # Load `name` into `dst`, from its binding or the global environment.
-    fn load_binding(self: @&Compiler, name: StrView, dst: i64) -> Result<(), CompileError>
+    # Load `name` into `dst`, from its binding or with `global_op` from the
+    # global environment.
+    fn load_binding(self: @&Compiler, name: StrView, dst: i64,
+                    global_op: Opcode) -> Result<(), CompileError>
         match self.resolve(name)
             Some(found) =>
                 self.emit3(Opcode.LoadBinding, dst, found.depth, found.slot)?
             None =>
                 let index: i64 = self.intern_text(name)?
-                self.emit2(Opcode.LoadGlobal, dst, index)?
+                self.emit2(global_op, dst, index)?
         Ok(())
 
     # Store `src` into `name`, in its binding or the global environment.
@@ -2478,8 +2488,7 @@ impl Compiler
                     Some(name) =>
                         let dst: i64 = self.alloc(1)?
                         let value_reg: i64 = self.alloc(1)?
-                        let index: i64 = self.intern_text(name)?
-                        self.emit2(Opcode.LoadGlobalOrUndefined, value_reg, index)?
+                        self.load_name(name, value_reg, Opcode.LoadGlobalOrUndefined)?
                         self.emit2(Opcode.Typeof, dst, value_reg)?
                         self.release(dst + 1)
                         Ok(dst)
@@ -2533,12 +2542,17 @@ impl Compiler
                         Ok(dst)
                     Identifier(name) =>
                         let dst: i64 = self.alloc(1)?
+                        let done: Vec<i64> = self.delete_from_withs(name, dst)?
                         match self.resolve(name)
                             Some(_) =>
                                 self.emit2(Opcode.LoadBoolean, dst, 0)?
                             None =>
                                 let index: i64 = self.intern_text(name)?
                                 self.emit2(Opcode.DeleteGlobal, dst, index)?
+                        let end_at: i64 = self.pc()
+                        for jump in done
+                            self.patch(jump, end_at)?
+                        self.release(dst + 1)
                         Ok(dst)
                     _ =>
                         let dst: i64 = self.alloc(1)?
@@ -2548,6 +2562,25 @@ impl Compiler
                         Ok(dst)
             None =>
                 Err(CompileError.MissingBinding("a delete operand"))
+
+    # Emit `delete name` on each `with` or `%evalvars` object that could hold
+    # `name`, innermost first, into `dst`; returns the jumps, taken once one
+    # object had it, to patch past the binding's own delete.
+    fn delete_from_withs(self: @&Compiler, name: StrView, dst: i64) -> Result<Vec<i64>, CompileError>
+        let objects: Vec<WithObject> = self.with_objects(name)
+        var done: Vec<i64> = vec_new<i64>()
+        let base: i64 = self.reg_base()
+        for object in objects
+            let object_reg: i64 = self.with_object_reg(object)?
+            let miss: i64 = self.emit_with_test(name, object_reg)?
+            let key: i64 = self.intern_text(name)?
+            let slot: u32 = self.reserve_feedback()
+            self.emit_aux(Opcode.DeleteProperty, dst, object_reg, key, slot)?
+            done.push(self.emit_jump(Opcode.Jump)?)
+            let next_at: i64 = self.pc()
+            self.patch(miss, next_at)?
+        self.release(base)
+        Ok(done)
 
     # Compile `++` and `--`, whose prefix form yields the new value and whose
     # postfix form yields the old one.
