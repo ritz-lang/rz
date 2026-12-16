@@ -30,6 +30,38 @@ directory:
     projects/z8/build/debug/z8 --test262 --engine projects/z8/build/debug/z8 \
         --dir built-ins/Boolean --jobs 32 --quiet --json boolean.json
 
+## The small directories at ritz-task-6516 (#6516), run 2026-12-16
+
+Run from the branch `ritz-task-6516` on base `47d008bcb`, test262 pin
+`0b1abd5e`, `--jobs 4`, the debug build. Mapped `arguments` objects (a
+sloppy function's parameters and its `arguments` indices are one value until
+a delete, an accessor or a read-only define unmaps an index) and the
+%ThrowTypeError% `callee` of an unmapped one take `language/arguments-object`
+from 96 to 123 of its 124 feature-free tests; the one left destructures its
+parameters. Against the base, across the directories below plus
+`built-ins/Object`, `built-ins/Array`, `built-ins/Function`,
+`language/expressions`, `language/statements`, `language/function-code`,
+`language/eval-code` and `language/global-code`, 36 more tests pass and none
+that passed fails.
+
+| Directory | No `features:` | of them pass | Rate |
+|---|---:|---:|---:|
+| `built-ins/Number` | 277 | 268 | 96.8% |
+| `built-ins/JSON` | 107 | 107 | 100.0% |
+| `built-ins/NativeErrors` | 79 | 79 | 100.0% |
+| `built-ins/Error` | 34 | 33 | 97.1% |
+| `built-ins/Boolean` | 46 | 46 | 100.0% |
+| `built-ins/global` | 27 | 27 | 100.0% |
+| `built-ins/Infinity`, `NaN`, `undefined` | 20 | 20 | 100.0% |
+| `language/arguments-object` | 124 | 123 | 99.2% |
+| `language/identifiers` | 197 | 197 | 100.0% |
+| `language/literals` | 262 | 257 | 98.1% |
+| `language/line-terminators` | 41 | 41 | 100.0% |
+| `language/reserved-words` | 27 | 27 | 100.0% |
+| `language/types` | 109 | 109 | 100.0% |
+| `language/comments` | 20 | 20 | 100.0% |
+| `language/white-space` | 65 | 65 | 100.0% |
+
 ## ZM2: z8 at ritz-task-6502 (#6502), run 2026-12-16
 
 Run from the branch `ritz-task-6502` on base `804af2192`, test262 pin
