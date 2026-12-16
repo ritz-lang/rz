@@ -27,6 +27,23 @@ the framebuffer, not by trusting a process's word.
           at exactly the size it fixed.
   CALC    12*3 and Enter in calc's window show 36.
 
+  prism_m1.py edit --qmp SOCK --serial LOG --shots DIR --timeout S \
+      -- QEMU ARGV...
+
+`edit` boots to the first prompt, then:
+
+  OPEN    `prism-open /tmp/native.txt` at the prompt asks the session to
+          open the file; it launches buddhafinger, the file's app, which
+          prismd connects beside the terminal.
+  WINDOW  prismd makes (or the WM places) buddhafinger's toplevel, and the
+          frame shows the editor drawn there in its own pixels: its message
+          line naming the new file, decoded from inside the window's rect,
+          not from a terminal's grid.
+  SAVED   `i`, the text, Esc and `:wq` go to the window; the editor
+          saves, quits and gives its connection back, and `cat` of the
+          file at the prompt shows the text, so the keys reached the editor
+          and not the shell.
+
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
   READY   prismd logs a line naming `prismd` and `ready` on the serial
@@ -280,6 +297,17 @@ CALC_ASKED = "prism-wm: asked the session: launch calc"
 CALC_READY = "calc: shows 0"
 CALC_SUM = "1 2 shift-8 3 ret"
 CALC_ANSWER = "calc: shows 36"
+# The edit stage: a file prism-open hands its app, the text typed into the
+# editor's window, and the editor's message line on opening a file that is
+# not there yet (its status line is bold, which the decoder does not read).
+EDIT_APP = "buddhafinger"
+EDIT_FILE = "/tmp/native.txt"
+EDIT_TEXT = "native"
+EDIT_OPENED = f'"{EDIT_FILE}" [New]'
+_REVOKED = re.compile(r"prismd: connection (\d+) revoked")
+# prismd's line for a surface it made: where it put it, for which connection.
+# A toplevel no WM places stays there, centred on the screen.
+_MADE = re.compile(r"prismd: surface \d+ (\d+)x(\d+) .*\bconnection (\d+) at (-?\d+),(-?\d+)")
 
 
 def wm_screen(text: str) -> tuple[int, int] | None:
@@ -1001,10 +1029,27 @@ def selftest() -> int:
     if not drawn_in(8, bytes(canvas), (2, 2, 3, 3)) or drawn_in(8, bytes(canvas), (5, 5, 2, 2)):
         print("FAIL: selftest drawn_in: a second colour inside the rect, and only there")
         return EXIT_FAIL
+    made = ("prismd: surface 1 1600x900 role 2 stride 6400 buffers 2, connection 3 at 0,0\n"
+            "prismd: surface 1 960x640 role 1 stride 3840 buffers 2, connection 4 at 320,130\n")
+    moved = made + "prismd: placed surface 1 of 14 at 800,0 800x900\n"
+    window_cases = [
+        (made, (320, 130, 960, 640)),                 # centred where prismd made it
+        (moved, (800, 0, 800, 900)),                  # then placed, named by its pid
+        (moved.replace("of 14", "of 4"), (800, 0, 800, 900)),   # or its connection
+        (moved.replace("of 14", "of 9"), (320, 130, 960, 640)),  # another client's place
+        (made.split("\n", 1)[0], None),               # only the terminal's surface yet
+    ]
+    for text, want in window_cases:
+        if window_rect(text, 4, 14) != want:
+            print(f"FAIL: selftest window rect {text!r}: got {window_rect(text, 4, 14)}, want {want}")
+            return EXIT_FAIL
+    if not revoked("prismd: connection 7 revoked\n", 7) or revoked("prismd: connection 17 revoked\n", 7):
+        print("FAIL: selftest revoked names one connection")
+        return EXIT_FAIL
     if launch_line(DOOM_APP) != DOOM_LAUNCH:
         print(f"FAIL: selftest launch line {launch_line(DOOM_APP)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, edit window)")
     return 0
 
 
@@ -1640,6 +1685,126 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def window_rect(text: str, conn: int, pid: int) -> tuple[int, int, int, int] | None:
+    """Where connection `conn` (process `pid`)'s window is on the screen:
+    the last rect prismd made one of its surfaces at or placed it at, in
+    the order the lines came; None before it has a surface. A Place names
+    its client by the connection or the pid."""
+    rect = None
+    for line in text.splitlines():
+        made = _MADE.search(line)
+        if made and int(made.group(3)) == conn:
+            w, h, _, x, y = (int(g) for g in made.groups())
+            rect = (x, y, w, h)
+            continue
+        placed = _PLACED.search(line)
+        if placed and int(placed.group(2)) in (conn, pid):
+            rect = tuple(int(g) for g in placed.groups()[2:])
+    return rect
+
+
+def revoked(text: str, conn: int) -> bool:
+    """Whether prismd has said connection `conn` is gone."""
+    return any(int(m.group(1)) == conn for m in _REVOKED.finditer(text))
+
+
+def window_lines(frame: Frame, rect: tuple[int, int, int, int]) -> list[str]:
+    """The text drawn inside `rect` of `frame`, read in whichever of prism's
+    faces reads the most: a window picks its face from its own width, not
+    the screen's."""
+    x, y, w, h = rect
+    best: list[str] = []
+    for face in _faces()[1].values():
+        fw, fh, _ = face
+        lines = prism_session.decode(
+            frame.width, frame.height, frame.rgb, face,
+            origin=(x, y), cols=max(w // fw, 1), rows=max(h // fh, 1),
+        )
+        if len([l for l in lines if l.strip()]) > len([l for l in best if l.strip()]):
+            best = lines
+    return best
+
+
+def _edit(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """OPEN, WINDOW and SAVED."""
+    serial = state.serial_path
+    before = len(prismd_connections(_serial(serial)))
+    since = len(_serial(serial))
+    state.send(qmp, type_keys(f"prism-open {EDIT_FILE}") + " ret")
+    launched = state.wait(
+        qmp, f"prism-session to launch {EDIT_APP}",
+        lambda _q: parse_launched(_serial_since(state, since), EDIT_APP),
+    )
+    if launched is None:
+        return False
+    conn = state.wait(
+        qmp, f"prismd's connection for {EDIT_APP}",
+        lambda _q: new_connection(prismd_connections(_serial(serial)), before, launched.pid),
+    )
+    if conn is None:
+        return False
+    print(f"OPEN prism-open asked for {EDIT_FILE}: {launched.line}, prismd connection {conn.id}")
+    rect = state.wait(
+        qmp, f"{EDIT_APP}'s window",
+        lambda _q: window_rect(_serial_since(state, since), conn.id, conn.pid),
+    )
+    if rect is None:
+        return False
+
+    def drawn(_q) -> list[str] | None:
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        lines = window_lines(frame, rect)
+        return lines if any(line.strip() == EDIT_OPENED for line in lines) else None
+
+    lines = state.wait(qmp, f"{EDIT_APP}'s {EDIT_OPENED} in its window", drawn)
+    if lines is None:
+        return False
+    print(f"WINDOW {EDIT_APP} drawn at {rect[0]},{rect[1]} {rect[2]}x{rect[3]}, "
+          f"its message line {EDIT_OPENED!r} read from the window's own pixels")
+    state.send(qmp, type_keys("i" + EDIT_TEXT) + " esc")
+    state.send(qmp, type_keys(":wq") + " ret")
+    if state.wait(qmp, f"{EDIT_APP} to give its connection back",
+                  lambda _q: revoked(_serial_since(state, since), conn.id) or None) is None:
+        return False
+    if state.wait_screen(qmp, "the prompt after the editor quit", lambda s: s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(f"cat {EDIT_FILE}") + " ret")
+    # The editor writes the buffer's bytes as they are: a new file's one
+    # line has no newline, so the prompt follows the text on its line.
+    if state.wait_screen(qmp, f"`cat {EDIT_FILE}` showing {EDIT_TEXT!r}",
+                         lambda s: any(line.startswith(EDIT_TEXT) for line in s.lines)) is None:
+        return False
+    print(f"SAVED the window took `i{EDIT_TEXT}`, Esc and :wq; connection {conn.id} revoked; "
+          f"cat {EDIT_FILE} shows {EDIT_TEXT!r}")
+    return True
+
+
+def edit(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not _to_prompt(state, qmp):
+            return EXIT_FAIL
+        if not _edit(state, qmp):
+            return EXIT_FAIL
+        print(f"PASS: prism-open opened {EDIT_FILE} in {EDIT_APP}'s own window, "
+              "which took the keys, saved and quit")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def launch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -1684,6 +1849,8 @@ def main(argv: list[str]) -> int:
     _live_args(g)
     lc = sub.add_parser("launch", help="boot QEMU to a prompt and launch calc from prism-wm's launcher")
     _live_args(lc)
+    ed = sub.add_parser("edit", help="boot QEMU to a prompt and prism-open a file in buddhafinger's window")
+    _live_args(ed)
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return selftest()
@@ -1695,6 +1862,8 @@ def main(argv: list[str]) -> int:
         return gpu(args)
     if args.cmd == "launch":
         return launch(args)
+    if args.cmd == "edit":
+        return edit(args)
     return watch(args)
 
 

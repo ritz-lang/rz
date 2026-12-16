@@ -146,6 +146,9 @@
 #                        launch (the split session: Alt+` and `calc` in
 #                        prism-wm's launcher start calc floating, centred
 #                        at its fixed size, and 12*3 shows 36),
+#                        edit (the split session: `prism-open` of a text
+#                        file at the prompt opens buddhafinger in its own
+#                        window, which takes `:wq` and saves),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk) and
@@ -209,7 +212,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu launch prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu launch edit prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu"
@@ -272,7 +275,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu launch home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu launch edit home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -684,6 +687,17 @@ boot_launch() {
     printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" launch --qmp "$dir/qmp.sock" \
         --serial "$WORK/launch-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+}
+
+# The split session to its first prompt, then a file prism-open hands
+# buddhafinger, edited in its own window (prism_m1.py edit).
+boot_edit() {
+    local dir="$WORK/edit"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prism-v2" > "$WORK/esp/harland/cmdline"
+    python3 "$SCRIPT_DIR/prism_m1.py" edit --qmp "$dir/qmp.sock" \
+        --serial "$WORK/edit-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
@@ -1329,6 +1343,29 @@ stage_launch() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36"
+}
+
+stage_edit() {
+    local rc=0 out marker
+    out="$(boot_edit)" || rc=1
+    printf '%s\n' "$out"
+    boot_times edit "$WORK/edit-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "OPEN " "WINDOW " "SAVED "; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the edit boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/edit-serial.log" ]; then
+        echo "----- edit boot serial log (tail) -----" >&2
+        grep -aE "prism-wm|buddhafinger|prismd: (placed|connection|surface|refused)|session: (launched|control)" \
+            "$WORK/edit-serial.log" | tail -40 | sed 's/^/  edit: /' >&2
+        tail -20 "$WORK/edit-serial.log" | sed 's/^/  edit: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: in the split session, prism-open opened a file in buddhafinger's own window, which took :wq and saved it"
 }
 
 stage_prismd() {
