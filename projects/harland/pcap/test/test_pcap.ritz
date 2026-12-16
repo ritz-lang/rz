@@ -1,0 +1,201 @@
+# The capture channel and the classic pcap bytes. docs/TRACING.md.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import pcap.channel { FrameCapture, PcapDrain, CAPTURE_SLOTS, CAPTURE_SNAPLEN }
+import pcap.encode {
+    pcap_header, pcap_record, PcapError, PCAP_HEADER_LEN, PCAP_MAGIC, PCAP_RECORD_LEN,
+}
+import pcap.sample { sample_pcap, write_sample_pcap, SAMPLE_PCAP_LEN }
+
+fn byte_is(buf: [u8], at: i64, want: u8) -> bool
+    at >= 0 and at < buf.len and buf[at] == want
+
+# A copied frame leaves the caller's bytes alone, and a longer frame keeps
+# only the snaplen prefix while orig_len stays the full length.
+[[test]]
+fn test_copy_keeps_the_prefix_and_leaves_the_caller() -> i32
+    var cap = FrameCapture.new()
+    var frame: [8]u8
+    for i in 0..8
+        frame[i] = (i + 1) as u8
+    cap.copy(@frame, 0)
+    frame[0] = 0xFF
+    var out: [8]u8
+    match cap.copy_out(0, @out)
+        Some(meta) =>
+            assert meta.saved == 8, "the whole short frame"
+            assert meta.orig_len == 8, "orig_len is the frame"
+            assert out[0] == 1, "the copy, not the caller's later write"
+            assert out[7] == 8, "the last byte"
+        None =>
+            assert false, "the frame was stored"
+    var long: [CAPTURE_SNAPLEN + 4]u8
+    for i in 0..long.len
+        long[i] = 0xAB
+    long[0] = 0x11
+    cap.copy(@long, 0)
+    var prefix: [4]u8
+    match cap.copy_out(1, @prefix)
+        Some(meta) =>
+            assert meta.saved == CAPTURE_SNAPLEN, "the prefix bound"
+            assert meta.orig_len == CAPTURE_SNAPLEN + 4, "the full frame"
+            assert prefix[0] == 0x11, "the first stored byte"
+        None =>
+            assert false, "the long frame was stored"
+    0
+
+# One copy past the bound is dropped. The copies that remain are the
+# first CAPTURE_SLOTS, whole and oldest first.
+[[test]]
+fn test_full_channel_drops_the_newest_copy() -> i32
+    var cap = FrameCapture.new()
+    var frame: [4]u8
+    for n in 0..CAPTURE_SLOTS + 1
+        frame[0] = (n + 1) as u8
+        cap.copy(@frame, 0)
+    var out: [4]u8
+    match cap.copy_out(0, @out)
+        Some(meta) =>
+            assert meta.saved == 4 and out[0] == 1, "the first copy, whole"
+        None =>
+            assert false, "the first copy"
+    match cap.copy_out(CAPTURE_SLOTS - 1, @out)
+        Some(_) =>
+            assert out[0] == CAPTURE_SLOTS as u8, "the last stored copy"
+        None =>
+            assert false, "the last stored copy"
+    assert cap.copy_out(CAPTURE_SLOTS, @out).is_none(), "the dropped copy is not stored"
+    0
+
+# The sample savefile is classic libpcap: magic, version 2.4, and two
+# records whose saved bytes are the frames and whose orig_len is the frame.
+[[test]]
+fn test_sample_pcap_is_classic_libpcap() -> i32
+    var buf: [SAMPLE_PCAP_LEN]u8
+    let n: i64 = match sample_pcap(@buf)
+        Ok(d) => d.bytes
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    assert n == SAMPLE_PCAP_LEN, "header, two records, two frames"
+    assert endian_read_u32_le(@buf, 0) == PCAP_MAGIC, "microsecond magic"
+    assert endian_read_u16_le(@buf, 4) == 2, "major"
+    assert endian_read_u16_le(@buf, 6) == 4, "minor"
+    assert endian_read_u32_le(@buf, 16) == CAPTURE_SNAPLEN as u32, "the channel's snaplen"
+    assert endian_read_u32_le(@buf, 20) == 1, "ethernet"
+    assert endian_read_u32_le(@buf, 24) == 100, "first timestamp"
+    assert endian_read_u32_le(@buf, 28) == 1, "first usec"
+    assert endian_read_u32_le(@buf, 32) == 32, "first incl_len"
+    assert endian_read_u32_le(@buf, 36) == 32, "first orig_len"
+    assert byte_is(@buf, 40, 1) and byte_is(@buf, 71, 32), "the first frame"
+    let second: i64 = 24 + 16 + 32
+    assert endian_read_u32_le(@buf, second + 8) == 48, "second incl_len"
+    assert endian_read_u32_le(@buf, second + 12) == 48, "second orig_len"
+    assert byte_is(@buf, second + 16, 0x40), "the second frame"
+    assert byte_is(@buf, second + 16 + 47, 0x6F), "its last byte"
+    0
+
+# A snaplen shorter than the frame saves the prefix and records the full length.
+[[test]]
+fn test_record_saves_the_prefix_and_the_full_length() -> i32
+    var buf: [64]u8
+    let at: i64 = match pcap_header(@buf, 4)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the header fits"
+            return 1
+    var frame: [8]u8
+    for i in 0..8
+        frame[i] = (0xA0 + i) as u8
+    match pcap_record(@buf, at, 1, 2, @frame, 8, 4)
+        Ok(end) =>
+            assert end == at + 16 + 4, "four saved bytes"
+            assert endian_read_u32_le(@buf, at + 8) == 4, "incl_len is the prefix"
+            assert endian_read_u32_le(@buf, at + 12) == 8, "orig_len is the frame"
+            assert byte_is(@buf, at + 16, 0xA0), "the first saved byte"
+            assert byte_is(@buf, at + 19, 0xA3), "the last saved byte"
+        Err(_) =>
+            assert false, "the record fits"
+    0
+
+# write_sample_pcap is what pcap-write's main calls. The file it writes
+# is the same bytes as sample_pcap.
+[[test]]
+fn test_write_sample_pcap_matches_sample_pcap() -> i32
+    var want: [SAMPLE_PCAP_LEN]u8
+    let n: i64 = match sample_pcap(@want)
+        Ok(d) => d.bytes
+        Err(_) =>
+            assert false, "the sample fits"
+            return 1
+    let tmp: TempDir = match TempDir.new()
+        Ok(d) => d
+        Err(_) => return 1
+    let file: String = path_join(tmp.path(), "sample.pcap")
+    match write_sample_pcap(file.as_view())
+        Ok(wrote) =>
+            assert wrote == n, "the file is the sample"
+        Err(_) =>
+            assert false, "the write"
+            return 1
+    match read_file(file.as_view())
+        Ok(text) =>
+            let got: StrView = text.as_view()
+            assert got.len == n, "the file length"
+            var i: i64 = 0
+            while i < n
+                assert got.get(i) == want[i], "the same byte"
+                i += 1
+        Err(_) =>
+            assert false, "the read"
+    0
+
+# A frame stored at a time is drained as a record at that second and
+# microsecond, and the drain empties the channel and its drops.
+[[test]]
+fn test_drain_pcap_writes_the_stored_frames_and_clears() -> i32
+    var cap = FrameCapture.new()
+    var frame: [4]u8
+    for n in 0..CAPTURE_SLOTS + 2
+        frame[0] = (n + 1) as u8
+        cap.copy(@frame, 7_000_005 + n as u64)
+    var buf: [PCAP_HEADER_LEN + CAPTURE_SLOTS * (PCAP_RECORD_LEN + 4)]u8
+    let d: PcapDrain = match cap.drain_pcap(@buf)
+        Ok(drained) => drained
+        Err(_) =>
+            assert false, "every stored frame fits"
+            return 1
+    assert d.frames == CAPTURE_SLOTS, "the stored frames"
+    assert d.dropped == 2, "the copies the full channel refused"
+    assert d.bytes == buf.len, "header and one record per frame"
+    assert endian_read_u32_le(@buf, PCAP_HEADER_LEN) == 7, "the first frame's second"
+    assert endian_read_u32_le(@buf, PCAP_HEADER_LEN + 4) == 5, "and its microsecond"
+    assert byte_is(@buf, PCAP_HEADER_LEN + PCAP_RECORD_LEN, 1), "the first frame's bytes"
+    let last: i64 = PCAP_HEADER_LEN + (CAPTURE_SLOTS - 1) * (PCAP_RECORD_LEN + 4)
+    assert byte_is(@buf, last + PCAP_RECORD_LEN, CAPTURE_SLOTS as u8), "the last stored frame"
+    assert cap.stored() == 0, "the drain empties the channel"
+    assert cap.dropped() == 0, "and clears its drops"
+    cap.copy(@frame, 0)
+    assert cap.stored() == 1, "and it takes frames again"
+    0
+
+# A savefile that does not fit is refused and the channel keeps its frames
+# and its drops for a drain that can hold them.
+[[test]]
+fn test_drain_pcap_short_buffer_leaves_the_channel() -> i32
+    var cap = FrameCapture.new()
+    var frame: [8]u8
+    for _ in 0..CAPTURE_SLOTS + 1
+        cap.copy(@frame, 0)
+    var short: [PCAP_HEADER_LEN + PCAP_RECORD_LEN]u8
+    match cap.drain_pcap(@short)
+        Ok(_) =>
+            assert false, "eight frames do not fit one record's room"
+        Err(e) =>
+            assert e == PcapError.Short, "Short"
+    assert cap.stored() == CAPTURE_SLOTS, "the frames stay"
+    assert cap.dropped() == 1, "and the drop"
+    0

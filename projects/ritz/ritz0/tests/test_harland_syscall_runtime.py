@@ -112,6 +112,8 @@ AREAS = {
     "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
     # QueueGrant (0x80B): the NIC's owner lends a queue pair to a QUEUE holder.
     "queue": ["sys_queue_grant_handler"],
+    # TraceRead (0xB13): one process's syscall events, behind the trace capability.
+    "trace": ["sys_trace_read_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -361,8 +363,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0x210, a wait on a set of children); 130 with Unlinkat and Symlinkat
     # (0x11F, 0x120); 131 with BlockHeaderRead (0xB12, the unlock client's
     # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
-    # QUEUE holder).
-    assert len(regs) == 132, regs
+    # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
+    # events).
+    assert len(regs) == 133, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

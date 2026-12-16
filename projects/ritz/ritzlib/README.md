@@ -122,6 +122,7 @@ pub fn main() -> i32
 | `happy_eyeballs.ritz` | `ritzlib.happy_eyeballs` | Happy Eyeballs v2 (RFC 8305) TCP connects over IPv6 and IPv4 |
 | `harland/abi.ritz` | `ritzlib.harland.abi` | Native syscall numbers and the records that cross the Harland boundary. |
 | `harland/stat.ritz` | `ritzlib.harland.stat` | The Harland file record. |
+| `harland/trace_event.ritz` | `ritzlib.harland.trace_event` | One syscall event as TraceRead copies it. |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |
@@ -196,6 +197,7 @@ pub fn main() -> i32
 | `timedread.ritz` | `ritzlib.timedread` | a read that gives up after a timeout, on Linux and Harland |
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser and writer: toml_parse, toml_write |
+| `trace.ritz` | `ritzlib.trace` | read one process's syscall events (Harland) |
 | `tty.ritz` | `ritzlib.tty` | Terminal detection and whether output should carry colour |
 | `tz.ritz` | `ritzlib.tz` | time zones: TZif v2/v3 files, POSIX TZ rules, local time |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |

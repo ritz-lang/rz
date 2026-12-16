@@ -324,7 +324,7 @@ Net (group 9): `NetInfo` 224 → `0x901`, `NetAddr` 225 → `0x902`,
 Shm (group 10): `ShmMap` 227 → `0xA01`, `ShmWait` 229 → `0xA02`,
 `ShmNotify` 230 → `0xA03`, `ShmCreate` 235 → `0xA04`.
 
-System (group 11), 18 calls:
+System (group 11), 19 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -346,6 +346,7 @@ System (group 11), 18 calls:
 | PcmClose | — | 16 | 0xB10 |
 | BootProgress | — | 17 | 0xB11 |
 | BlockHeaderRead | — | 18 | 0xB12 |
+| TraceRead | — | 19 | 0xB13 |
 
 Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.

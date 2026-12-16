@@ -171,6 +171,13 @@ forward. `/sys/syscall` lists the registered syscalls by number, so
 shows which syscalls a workload sends to the BSP. The numbers are
 `ritzlib.harland.abi`'s `Syscall` values in decimal (`Read`, 0x101, is 257).
 
+## Syscall totals
+
+`/sys/proc/<pid>/syscalls` counts every syscall that process has made
+since it started, in the process table, apart from the per-process event
+ring ([TRACING.md](TRACING.md)), so it includes calls the ring dropped. dash's SYSCALLS column reads this file. It is
+not the capability-gated event ring, and it is not a forwarding counter.
+
 ## The driver a PCI device is bound to
 
 `/sys/pci/<addr>/driver` is the program or kernel library that owns the

@@ -130,6 +130,7 @@ itself.
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
    - [profiler](#profiler) - Sample a process's CPU time with the kernel's profiler (Harland)
+   - [trace](#trace) - Read one process's syscall events (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -3426,6 +3427,62 @@ pub fn main() -> i32
                 Err(_) => pass
         Err(_) => pass                  # NoSys off Harland
     0
+```
+
+### trace
+
+**Module**: `ritzlib.trace`
+
+Read one process's syscall events (Harland; `Err(NoSys)` on Linux). The
+kernel keeps a ring of events per process. `trace_read` copies the oldest
+events into the caller's span, at most `TRACE_RING_EVENTS` per call, and
+reports how many the ring dropped since the previous read. The caller needs
+the trace capability (`projects/harland/docs/TRACING.md`).
+
+| Function | Signature | What it does |
+|----------|-----------|--------------|
+| `trace_read` | `fn(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>` | Copy `pid`'s oldest events into `out`: `count` written and `dropped` since the previous read; `Err(Inval)` for an empty span, `Err(Perm)` without the trace capability |
+
+The caller owns `out`; the first `TraceDrain.count` events are the read's.
+
+```ritz
+import ritzlib.harland.trace_event { SyscallEvent, TRACE_RING_EVENTS }
+import ritzlib.trace { trace_read }
+
+pub fn main() -> i32
+    var events: [TRACE_RING_EVENTS]SyscallEvent
+    match trace_read(1, @events)
+        Ok(_) => pass                  # events copied, and how many the ring dropped
+        Err(_) => pass                 # Perm without the trace capability, NoSys off Harland
+    0
+```
+
+### harland.trace_event
+
+**Module**: `ritzlib.harland.trace_event`
+
+One syscall event as TraceRead copies it: the native syscall number, then
+the value the call returned, 8 little-endian bytes each
+(`SYSCALL_EVENT_LEN`, 16). A negative result is its two's-complement bits.
+Heap-free; the kernel and a tracer share it. `TRACE_RING_EVENTS` (16) is
+the events the kernel keeps per process and the most one read copies.
+
+| Method | Signature | What it does |
+|--------|-----------|--------------|
+| `store` | `fn(self: @SyscallEvent, out: [u8], at: i64) -> bool` | Write the event's 16 bytes at `at`; false, writing nothing, when they do not all lie in `out` |
+| `SyscallEvent.load` | `fn(raw: [u8], at: i64) -> Option<SyscallEvent>` | The event at `at`; `None` when its 16 bytes do not all lie in `raw` |
+
+```ritz
+import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
+
+pub fn main() -> i32
+    var buf: [SYSCALL_EVENT_LEN]u8
+    let ev = SyscallEvent { nr: 0x101, result: -1 }
+    if not ev.store(@buf, 0)
+        return 1
+    match SyscallEvent.load(@buf, 0)
+        Some(back) => if back.result == -1 then 0 else 1
+        None => 1
 ```
 
 ### block

@@ -1,0 +1,150 @@
+# Harland syscall trace rings (kernel/src/trace/log.ritz): what TraceRead
+# reads, driven on the host.
+import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
+import proc.table { MAX_PROCS }
+import trace.log { trace_note, trace_read, trace_read_wire }
+import trace_abi.ring { Drain, TraceError, TracePermit, TraceReader, TRACE_CAP }
+
+# proc.table reaches the CPU through these hooks (arch/x86_64/percpu.ritz,
+# sync/idle.ritz in the kernel); nothing here runs them.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+const READER: u64 = 1
+
+fn holder() -> TraceReader
+    TraceReader { pid: READER, permit: TracePermit.Held }
+
+fn denied() -> TraceReader
+    TraceReader { pid: READER, permit: TracePermit.Denied }
+
+# Drain `pid`'s ring: the events it held, kept or lost. Fails the calling
+# test when refused.
+[[test_helper]]
+fn events_of(pid: u64) -> i64
+    var out: [TRACE_CAP]SyscallEvent
+    match trace_read(holder(), pid, @out)
+        Ok(d) => d.count + d.dropped as i64
+        Err(_) =>
+            assert false, "the holder reads"
+            0
+
+# `pid`'s events as TraceRead's bytes. Fails the calling test when refused.
+[[test_helper]]
+fn wire_of(pid: u64, out: [u8]) -> Drain
+    match trace_read_wire(holder(), pid, out)
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the holder reads"
+            Drain { count: 0, dropped: 0 }
+
+# Each test uses its own slots and pids: the rings are module state.
+
+# A slot reused by a new process hands it none of the old process's
+# events or loss.
+[[test]]
+fn test_reused_slot_does_not_leak_the_previous_process() -> i32
+    for i in 0..TRACE_CAP + 3
+        trace_note(10, 1001, 0x200, i)
+    trace_note(10, 1002, 0x101, 7)
+    var out: [TRACE_CAP]SyscallEvent
+    match trace_read(holder(), 1002, @out)
+        Ok(d) =>
+            assert d.count == 1, "only the new process's event"
+            assert d.dropped == 0, "not the old ring's loss"
+            assert out[0].nr == 0x101 and out[0].result == 7, "its call"
+        Err(_) =>
+            assert false, "the holder reads"
+    match trace_read(holder(), 1001, @out)
+        Ok(d) =>
+            assert d.count == 0, "the old pid reads nothing"
+        Err(_) =>
+            assert false, "the holder reads"
+    0
+
+# A slot outside the process table, or pid 0, records nothing.
+[[test]]
+fn test_out_of_range_slots_record_nothing() -> i32
+    trace_note(-1, 2001, 1, 1)
+    trace_note(MAX_PROCS, 2001, 1, 1)
+    trace_note(MAX_PROCS + 1000, 2001, 1, 1)
+    assert events_of(2001) == 0, "no slot took the call"
+    trace_note(20, 2003, 1, 1)
+    trace_note(20, 0, 1, 1)
+    assert events_of(2003) == 1, "pid 0 did not take 2003's slot"
+    trace_note(MAX_PROCS - 1, 2002, 1, 1)
+    assert events_of(2002) == 1, "the last slot is in the table"
+    0
+
+# Two pids in two slots keep their own events.
+[[test]]
+fn test_each_slot_keeps_its_own_pid() -> i32
+    trace_note(30, 3001, 0x10, 1)
+    trace_note(31, 3002, 0x20, 2)
+    trace_note(30, 3001, 0x11, 3)
+    var out: [4]SyscallEvent
+    match trace_read(holder(), 3001, @out)
+        Ok(d) =>
+            assert d.count == 2, "both of 3001's calls"
+            assert out[0].nr == 0x10 and out[1].nr == 0x11, "in order"
+        Err(_) =>
+            assert false, "the holder reads"
+    assert events_of(3002) == 1, "3002's call is its own"
+    0
+
+# The bytes TraceRead copies: whole little-endian events and the loss.
+[[test]]
+fn test_read_wire_writes_whole_events_and_the_loss() -> i32
+    for i in 0..TRACE_CAP + 2
+        trace_note(40, 4001, 0x300 + i as u64, -(i + 1))
+    var raw: [TRACE_CAP * SYSCALL_EVENT_LEN]u8
+    let d = wire_of(4001, @raw)
+    assert d.count == TRACE_CAP, "a full ring"
+    assert d.dropped == 2, "the two that did not fit"
+    match SyscallEvent.load(@raw, SYSCALL_EVENT_LEN)
+        Some(ev) =>
+            assert ev.nr == 0x301, "the second call"
+            assert ev.result == -2, "its failure"
+        None =>
+            assert false, "a whole event"
+    0
+
+# A buffer under one event takes nothing: the ring keeps its events and
+# its loss for a read that can report them.
+[[test]]
+fn test_read_wire_under_one_event_leaves_the_ring() -> i32
+    for i in 0..TRACE_CAP + 1
+        trace_note(50, 5001, 1, i)
+    var short: [SYSCALL_EVENT_LEN - 1]u8
+    assert wire_of(5001, @short).count == 0, "no whole event fits"
+    var raw: [SYSCALL_EVENT_LEN * 2]u8
+    let d = wire_of(5001, @raw)
+    assert d.count == 2, "as many as the buffer holds"
+    assert d.dropped == 1, "the loss survived the short read"
+    0
+
+# Without the capability nothing is written and the ring is left whole.
+[[test]]
+fn test_read_wire_denied_writes_nothing() -> i32
+    trace_note(60, 6001, 0x42, 9)
+    var raw: [SYSCALL_EVENT_LEN]u8
+    raw[0] = 0x5A
+    match trace_read_wire(denied(), 6001, @raw)
+        Ok(_) =>
+            assert false, "a denied read is not a drain"
+        Err(e) =>
+            assert e == TraceError.Denied, "Denied"
+            assert raw[0] == 0x5A, "nothing written"
+    match trace_read_wire(denied(), 6999, @raw)
+        Ok(_) =>
+            assert false, "an unknown pid still needs the capability"
+        Err(e) =>
+            assert e == TraceError.Denied, "Denied"
+    assert wire_of(6001, @raw).count == 1, "the event is still there"
+    0
