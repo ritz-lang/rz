@@ -55,6 +55,11 @@ ok
 error: not an assignment target
 error: too deep
 ok
+ok
+error: unexpected token
+ok
+error: unexpected token
+error: unexpected token
 OUT
 "$WORK/build/debug/js_host" >"$WORK/got"
 diff -u "$WORK/expected" "$WORK/got"
