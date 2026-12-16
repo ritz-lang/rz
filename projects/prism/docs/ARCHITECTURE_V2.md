@@ -376,7 +376,8 @@ prismd forwards each toplevel's `SetSizeHint` as `ToplevelHint`; a fixed
 hint floats the window, a pane through the Desk and any other toplevel
 through `wmd/placer.ritz`. `` Alt+` `` shows the launcher
 (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen there
-goes to the session as `launch <id>` or `open <path>`. Every one of these
+goes to the session as `launch <id>`, `open <path>` or `run <line>`
+(`wmd/launch.ritz`). Every one of these
 messages is the WM's alone: prismd refuses it from any other connection.
 `Alt+V` (resize mode) and `Alt+Shift+Q` (log out) reach the WM and do
 nothing in this session yet.
@@ -521,7 +522,7 @@ its apps and `PATH`, and its files join the rows when the answer comes.
 | Executable | spawn in a new terminal pane |
 | Directory | not listed |
 | File | the session-control request `open PATH`: `prism-session` spawns the app registered for it. The single-process desktop, with no `prism-session`, runs that app on the file in a new pane |
-| Command line with arguments or no match | new terminal pane running the line |
+| Command line with arguments or no match | the session-control request `run LINE`: `prism-session` starts the registry's terminal as `prismterm -e LINE`, which runs `rzsh -c LINE`. The single-process desktop runs the same `rzsh -c LINE` in a new pane |
 
 `Ctrl+Enter` on a file opens the **"Open with"** chooser instead of the
 default handler. The chooser lists handlers registered for the file's
