@@ -100,7 +100,7 @@ def test_the_step_script_and_guest_keep_their_contract():
     script = (REPO / SCRIPT).read_text()
     guest = GUEST.read_text()
     steps = _build_all()
-    [boot, netd] = _indices(steps, SCRIPT)
+    [boot, netd, release] = _indices(steps, SCRIPT)
     [selfhost] = _indices(steps, SELFHOST)
     step = steps[boot]
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
@@ -112,13 +112,17 @@ def test_the_step_script_and_guest_keep_their_contract():
 
     assert_rows(check, [
         ("order", (boot > selfhost, "runs after the self-host boot")),
-        ("upload", (bool(uploads) and min(uploads) > netd, "selfbuild.log is uploaded")),
+        ("upload", (bool(uploads) and min(uploads) > release, "selfbuild.log is uploaded")),
         ("netd", (netd == boot + 1 and steps[netd]["run"].rstrip().endswith("test_selfbuild_boot.sh netd")
                   and "boot-logs/selfbuild-netd" in steps[netd]["run"],
                   "the netd build boots next, into its own logs")),
+        ("release", (release == netd + 1
+                     and steps[release]["run"].rstrip().endswith("test_selfbuild_boot.sh netd-release")
+                     and "boot-logs/selfbuild-netd-release" in steps[release]["run"],
+                     "the release netd build boots after it, into its own logs")),
         ("gates", ("continue-on-error" not in step and "|| true" not in step["run"],
                    "the step gates for real")),
-        ("parsed", (len(parsed) == 2 and not any(p.is_setup for p in parsed), "ci_local runs both")),
+        ("parsed", (len(parsed) == 3 and not any(p.is_setup for p in parsed), "ci_local runs all three")),
         ("cap", (default < step["timeout-minutes"] * 60, "BOOT_TIMEOUT under the step timeout")),
         *[(word, (word in step["run"], f"the step sets {word}"))
           for word in ("REQUIRE_KVM=1", "SKIP_BUILD=1", "KEEP_WORK=", "boot-logs/selfbuild")],
@@ -134,13 +138,15 @@ def test_the_step_script_and_guest_keep_their_contract():
             "run=/test/selfbuild_check /src/rz/$PACKAGE $BIN", "selfbuild_copyout.py",
             "PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland",
             "PACKAGE=projects/harland/system; BIN=netd", '--bin "$BIN"', '--name "$BIN"',
+            "netd-release)", "PROFILE=release", '"${RZ_PROFILE[@]}"', "build/$PROFILE/$BIN",
+            "$BIN$GUEST_PROFILE",
             "GUEST_MEM=2G", '-m "$GUEST_MEM"', "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
             "data.img", "drive=data", '--goliath2 "$GOLIATH2"',
             "build --image-root", "SELFBUILD_SHA256",
             "guest sha256 $guest_sha, host sha256 $REF_SHA")],
         *[(f"guest {w}", (guest, w)) for w in (
-            '"/bin/rz"', '"build"', '"--bin"', '"/var"', "sync()",
+            '"/bin/rz"', '"build"', '"--bin"', '"--release"', '"build/release"', '"/var"', "sync()",
             '"SELFBUILD_SHA256 {sha')],
     ])
 

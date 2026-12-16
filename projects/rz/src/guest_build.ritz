@@ -32,6 +32,13 @@
 # have finished, then writes each archive a rebuilt object is part of,
 # printing the host build's progress lines (src.guest_progress) as it goes.
 #
+# A plan builds one profile of the package's (Package.build_profile), below
+# build/<profile>: each object is assembled at the profile's opt-level, and a
+# release build's at least at Harland's (src.opt_level), as the host's build
+# of a Harland program is. The debug profile keeps its own level, -O0 unless
+# the package declares one, so an edit at the prompt rebuilds without the
+# optimiser.
+#
 # Plan.run_through runs it against the machine's object store
 # (lib.object_cache): a stale module whose object the store holds is copied
 # from it, its compile and assemble skipped, and each object assembled is
@@ -53,12 +60,13 @@ import lib.cache { ArtifactStore, file_sha256 }
 import lib.cache_key { SourceDigests }
 import lib.manifest { Manifest }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
-import lib.manifest_types { Bin, Lib, OnlyFor, Package, span_at, string_at }
+import lib.manifest_types { Bin, Lib, OnlyFor, Package, Profile, span_at, string_at }
 import lib.object_cache { ObjectCache }
 import src.archive { ArchiveError, write_archive }
 import src.guest_progress { HOST_BIN, Progress }
 import src.deps { Dependencies, DepsError, dependency_order, import_namespaces }
 import src.imports { ImportGraph, ImportSearch }
+import src.opt_level { OptLevelError, harland_opt_level, opt_level_flag }
 import src.system_libs { LibraryError, SystemLibraries }
 
 const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
@@ -67,6 +75,8 @@ pub const GUEST_OS: StrView = "harland"
 const ARCHIVE_SUFFIX: StrView = ".a"
 # ritzunit's main, under the system workspace. It calls the test table.
 const RITZUNIT_MAIN: StrView = "projects/ritzunit/src/bin_main.ritz"
+# The profile whose opt-level is at least a Harland program's.
+const RELEASE_PROFILE: StrView = "release"
 
 # Where the tools and the link inputs a guest build runs are.
 pub struct Toolchain
@@ -122,7 +132,8 @@ pub struct ModuleSteps
 
 # Everything a package's build runs, in order.
 pub struct Plan
-    out_dir: String         # <package>/build/debug, made before the first step
+    out_dir: String         # <package>/build/<profile>, made before the first step
+    assemble_flags: Vec<String>  # rllvm's before the .ll: -c, then the profile's -O<n>
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
     archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
@@ -143,6 +154,7 @@ pub enum PlanError
     NotForHarland(StrView, StrView)  # the [[bin]] --bin named, and its system
     Dependencies(DepsError) # the [dependencies] do not resolve
     Unresolved(LibraryError)    # an import no namespace or system library has
+    OptLevel(i64)           # the profile's opt-level, outside 0-3
 
 impl PlanError
     # The failure as one line the caller prints.
@@ -168,7 +180,8 @@ impl PlanError
                 out.push_str(e.message().as_view())
             Unresolved(e) =>
                 out.push_str(e.message().as_view())
-                pass
+            OptLevel(level) =>
+                format_into(@&out, "opt-level {level} is not one of 0-3")
         out
 
 # Why a planned build or a built program did not run to success. The program
@@ -202,17 +215,18 @@ enum Targets
     Every
     OneBin(i64)             # the [[bin]] `--bin` named, by index
 
-# The steps that build the package `manifest` describes (loaded from its
-# directory) with `tools`.
-pub fn plan_build(manifest: @Manifest, tools: @Toolchain) -> Result<Plan, PlanError>
+# The steps that build `profile` of the package `manifest` describes (loaded
+# from its directory) with `tools`.
+pub fn plan_build(manifest: @Manifest, tools: @Toolchain,
+                  profile: @Profile) -> Result<Plan, PlanError>
     let pkg: @Package = manifest.package()
     if pkg.bins().len == 0 and pkg.libs().len == 0
         return Err(PlanError.NoTargets)
-    plan_resolved(manifest, tools, Targets.Every)
+    plan_resolved(manifest, tools, profile, Targets.Every)
 
-# The steps that build only the [[bin]] named `name` of the package
-# `manifest` describes, with `tools`: `rz build --bin NAME`.
-pub fn plan_one_bin(manifest: @Manifest, tools: @Toolchain,
+# The steps that build `profile` of only the [[bin]] named `name` of the
+# package `manifest` describes, with `tools`: `rz build --bin NAME`.
+pub fn plan_one_bin(manifest: @Manifest, tools: @Toolchain, profile: @Profile,
                     name: StrView) -> Result<Plan, PlanError>
     let bins: Span<Bin> = manifest.package().bins()
     let index: i64 = match bin_named(bins, name)
@@ -221,16 +235,18 @@ pub fn plan_one_bin(manifest: @Manifest, tools: @Toolchain,
     let bin: @Bin = span_at<Bin>(@bins, index)
     if not bin.target_os().eq(GUEST_OS)
         return Err(PlanError.NotForHarland(bin.name(), bin.target_os()))
-    plan_resolved(manifest, tools, Targets.OneBin(index))
+    plan_resolved(manifest, tools, profile, Targets.OneBin(index))
 
 # The steps that build the test file `test_source`: its import closure, with
 # `--test-table` only on that file, then ritzunit's bin_main.ritz (its `main`
 # runs the table) and one link of the objects. The program is
-# `<out_dir>/<stem>` of the test file. Err is the same resolution failure a
-# package build reports. Planning does not run the compiler.
+# `<out_dir>/<stem>` of the test file, built in the debug profile. Err is the
+# same resolution failure a package build reports. Planning does not run the
+# compiler.
 pub fn plan_test_binary(manifest: @Manifest, tools: @Toolchain,
                         test_source: StrView) -> Result<Plan, PlanError>
     let pkg_dir: StrView = manifest.package().dir()
+    let debug: Profile = manifest.package().build_profile("")
     var namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
         Ok(found) => found
         Err(e) => return Err(PlanError.Dependencies(e))
@@ -243,7 +259,7 @@ pub fn plan_test_binary(manifest: @Manifest, tools: @Toolchain,
         for i in 0..packages.len
             search.add_root(packages[i].as_view())
         var graph: ImportGraph = ImportGraph.with_search(search)
-        let plan: Plan = plan_one_test(manifest.package(), @&graph, tools, test_source)
+        let plan: Plan = plan_one_test(manifest.package(), @&graph, tools, @debug, test_source)?
         match system.adopt(@graph.missing, @&namespaces)
             Ok(added) =>
                 if not added
@@ -251,16 +267,16 @@ pub fn plan_test_binary(manifest: @Manifest, tools: @Toolchain,
             Err(e) => return Err(PlanError.Unresolved(e))
 
 # One test file's steps, once `graph` resolves every import it reaches.
-fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain,
-                 test_source: StrView) -> Plan
-    var plan: Plan = empty_plan(pkg)
+fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
+                 test_source: StrView) -> Result<Plan, PlanError>
+    var plan: Plan = empty_plan(pkg, profile)?
     var objects: Vec<String> = vec_new<String>()
     plan_closure(@&plan, graph, pkg.dir(), tools, test_source, test_source, @&objects)
     let main_path: String = path_join(tools.system_workspace.as_view(), RITZUNIT_MAIN)
     plan_closure(@&plan, graph, pkg.dir(), tools, main_path.as_view(), "", @&objects)
     let stem: String = object_stem(test_source, pkg.dir(), @graph.search)
     link_program(@&plan, stem.as_view(), @objects, tools)
-    plan
+    Ok(plan)
 
 # Compile and assemble `entry`'s closure. `--test-table` is set on
 # `table_root` only, and only when that view is not empty.
@@ -283,7 +299,7 @@ fn push_unique(objects: @&Vec<String>, path: StrView)
 # The plan of `targets` once every import it reaches resolves: each import
 # no namespace has adds the system library of its name, and the targets are
 # planned again with it.
-fn plan_resolved(manifest: @Manifest, tools: @Toolchain,
+fn plan_resolved(manifest: @Manifest, tools: @Toolchain, profile: @Profile,
                  targets: Targets) -> Result<Plan, PlanError>
     let pkg_dir: StrView = manifest.package().dir()
     var namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir)
@@ -298,7 +314,7 @@ fn plan_resolved(manifest: @Manifest, tools: @Toolchain,
         for i in 0..packages.len
             search.add_root(packages[i].as_view())
         var graph: ImportGraph = ImportGraph.with_search(search)
-        let plan: Plan = plan_targets(manifest.package(), @&graph, tools, targets)?
+        let plan: Plan = plan_targets(manifest.package(), @&graph, tools, profile, targets)?
         match system.adopt(@graph.missing, @&namespaces)
             Ok(added) =>
                 if not added
@@ -306,10 +322,10 @@ fn plan_resolved(manifest: @Manifest, tools: @Toolchain,
             Err(e) => return Err(PlanError.Unresolved(e))
 
 # The steps that build `targets` of `pkg`, resolving imports with `graph`.
-fn plan_targets(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain,
+fn plan_targets(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
                 targets: Targets) -> Result<Plan, PlanError>
     let bins: Span<Bin> = pkg.bins()
-    var plan: Plan = empty_plan(pkg)
+    var plan: Plan = empty_plan(pkg, profile)?
     match targets
         Every =>
             for i in 0..bins.len
@@ -330,17 +346,37 @@ fn bin_named(bins: Span<Bin>, name: StrView) -> Option<i64>
             return Some(i)
     None
 
-# A plan with no steps yet, writing below `pkg`'s build/debug.
-fn empty_plan(pkg: @Package) -> Plan
+# A plan of `profile` with no steps yet, writing below `pkg`'s
+# build/<profile>.
+fn empty_plan(pkg: @Package, profile: @Profile) -> Result<Plan, PlanError>
     let build_dir: String = path_join(pkg.dir(), "build")
-    Plan {
-        out_dir: path_join(build_dir.as_view(), "debug"),
+    Ok(Plan {
+        out_dir: path_join(build_dir.as_view(), profile.name()),
+        assemble_flags: assemble_flags(profile)?,
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(),
         skipped: vec_new<SkippedBin>(),
-    }
+    })
+
+# rllvm's flags for an object of `profile`: -c, then the -O<n> of the
+# profile's opt-level, which for release is at least a Harland program's.
+fn assemble_flags(profile: @Profile) -> Result<Vec<String>, PlanError>
+    var level: i64 = profile.opt_level()
+    if profile.name().eq(RELEASE_PROFILE)
+        level = harland_opt_level(level)
+    var flags: Vec<String> = vec_new<String>()
+    flags.push(string_from("-c"))
+    match opt_level_flag(level)
+        Ok(flag) =>
+            match flag
+                Some(f) => flags.push(string_from(f))
+                None => pass
+        Err(e) =>
+            match e
+                OutOfRange(n) => return Err(PlanError.OptLevel(n))
+    Ok(flags)
 
 # Compile and assemble each module of one [[bin]]'s import closure, then
 # link the objects. A module another target already planned is not planned
@@ -441,16 +477,20 @@ fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrVie
         plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, @graph.search, tools,
                                      test_table))
         let compile: i64 = plan.steps.len - 1
-        plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools))
+        let assemble: Step = assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools,
+                                           @plan.assemble_flags)
+        plan.steps.push(assemble)
         plan.modules.push(ModuleSteps {
             source: string_from(source), compile: compile, assemble: compile + 1,
         })
     obj
 
-# The object cache a guest build with `tools` keeps in `store`: keyed on the
-# compiler's and the assembler's bytes and the guest target. None when either
-# cannot be read; then every module compiles.
-pub fn guest_object_cache(tools: @Toolchain, store: ArtifactStore) -> Option<ObjectCache>
+# The object cache a guest build of `plan` with `tools` keeps in `store`:
+# keyed on the compiler's and the assembler's bytes, the plan's assemble
+# flags and the guest target, so a debug and a release object never share a
+# key. None when either tool cannot be read; then every module compiles.
+pub fn guest_object_cache(tools: @Toolchain, plan: @Plan,
+                          store: ArtifactStore) -> Option<ObjectCache>
     let compiler: String = match file_sha256(tools.compiler.as_view())
         Ok(d) => d
         Err(_) => return None
@@ -459,9 +499,13 @@ pub fn guest_object_cache(tools: @Toolchain, store: ArtifactStore) -> Option<Obj
         Err(_) => return None
     var producer: String = string_from("rllvm:")
     producer.push_str(assembler.as_view())
-    let flags: [5]StrView = ["-c", "--target", GUEST_TRIPLE, "--target-os", GUEST_OS]
+    var flags: Vec<StrView> = vec_new<StrView>()
+    for i in 0..plan.assemble_flags.len
+        flags.push(plan.assemble_flags[i].as_view())
+    let target: [4]StrView = ["--target", GUEST_TRIPLE, "--target-os", GUEST_OS]
+    flags.push_span(@target)
     Some(ObjectCache.new(store, path_basename(tools.compiler.as_view()), compiler.as_view(),
-                         GUEST_TRIPLE, producer.as_view(), @flags))
+                         GUEST_TRIPLE, producer.as_view(), span_from_vec<StrView>(@flags)))
 
 # An object's name: the module's path below the package or the first search
 # root that holds it, `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` ->
@@ -525,11 +569,13 @@ fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrVi
         output: string_from(ll), inputs: inputs, after: vec_new<i64>(),
     }
 
-# Assemble `ll`, which step `compile` makes, to `obj`.
-fn assemble_step(ll: StrView, obj: StrView, stem: StrView, compile: i64, tools: @Toolchain) -> Step
+# Assemble `ll`, which step `compile` makes, to `obj` with `flags`.
+fn assemble_step(ll: StrView, obj: StrView, stem: StrView, compile: i64, tools: @Toolchain,
+                 flags: @Vec<String>) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.assembler.as_view()))
-    argv.push(string_from("-c"))
+    for i in 0..flags.len
+        argv.push(string_from(flags[i].as_view()))
     argv.push(string_from(ll))
     argv.push(string_from("-o"))
     argv.push(string_from(obj))
