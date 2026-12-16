@@ -626,9 +626,12 @@ for _db, (_ddecl, _dsetup, _dname) in _DIRECT_BASES.items():
                                              + "pub fn main() -> i32\n    return f() as i32\n")
 
 
-# A `let`, a store and a `return` of the element are judged on Sema
-# (slot_kind.ritz), in ritz0's words; every other use is still the emitter's.
+# A `let`, a store, a `return` and an operator on the element are judged on
+# Sema (slot_kind.ritz, struct_operand.ritz), in ritz0's words; every other use
+# is still the emitter's.
 def _whole_struct_words(name):
+    if name.startswith("added"):
+        return "`+` on struct `S`: a struct is not an integer (read one of its fields)"
     if name.startswith("let_integer"):
         return "`n` is declared `i64` but its initialiser has type `S`"
     if name.startswith("assigned"):

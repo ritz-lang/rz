@@ -708,9 +708,10 @@ def _not_a_number(test, program, col, words):
 for _slot in sorted(INDEX_SLOTS):
     for _form in ["p[0]", "a[1][1]"]:
         _body, _col = INDEX_SLOTS[_slot]
-        # A `return` is judged on Sema, in ritz0's words.
-        _words = ("the fn returns `i32`, but this is struct `S`" if _slot == "returned"
-                  else "a whole struct is not a value here in ritz1")
+        # A `return` and a `+` are judged on Sema, in ritz0's words.
+        _words = {"returned": "the fn returns `i32`, but this is struct `S`",
+                  "added": "`+` on struct `S`: a struct is not an integer"}.get(
+                      _slot, "a whole struct is not a value here in ritz1")
         _not_a_number(_id("struct_pointee_index_is_not_a_number", _slot, _form),
                       _COPY_MAIN + _body.format(_form), _col, _words)
 
