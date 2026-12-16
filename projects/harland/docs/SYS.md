@@ -72,6 +72,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
 | `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
 | `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
+| `/sys/storage/state` | File | StorageState | none, plain (not yet mounted), locked (encrypted, waiting for its key), mounted, or unusable (the mount refused the device) |
 | `/sys/vm` | Dir | Dir | the virtual machine host |
 | `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
 | `/sys/syscall` | Dir | Dir | one directory per registered syscall, named by its number |

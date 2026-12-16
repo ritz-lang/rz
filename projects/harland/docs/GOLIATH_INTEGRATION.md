@@ -46,8 +46,9 @@ shadow an initramfs binary, and the save writes only the persistent
 subtree, so the image holds what was written, not the boot binaries. On a
 plain volume it runs at boot; on an encrypted volume it runs when
 userspace's `BlockKeyInstall` has installed the key, and it refuses with
-`EPERM` before then. The plain boot is what CI uses (`STORAGE_ENCRYPTED` in
-`kernel/src/fs/kfs.ritz`).
+`EPERM` before then. Which kind of volume the disk holds is read from its
+header regions at boot (`kernel/src/fs/storage_detect.ritz`); CI boots a
+plain disk.
 
 `tools/test_tier1_boot.sh` boots the GRUB image twice on one blank qcow2
 storage disk and requires `boot 1`, then `boot 2`.

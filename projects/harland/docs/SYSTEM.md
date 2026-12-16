@@ -324,8 +324,15 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   - a save writes only what changed.
 - **Encryption:** a full-disk-encryption layer
   ([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md),
-  `crypt_block.ritz`, `BlockKeyInstall`) is implemented and self-tested. The
-  shipped kernel does not mount through it (`STORAGE_ENCRYPTED = false`).
+  `crypt_block.ritz`, `BlockKeyInstall`) is implemented and self-tested.
+  One kernel boots both kinds of disk: at boot
+  [`K/fs/storage_detect.ritz`](../kernel/src/fs/storage_detect.ritz) reads
+  the first sector of the volume's primary and backup header regions, and
+  the FDE header magic in either makes it encrypted (a damaged header too,
+  so it is never taken for a foreign disk or formatted). An encrypted volume
+  logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key; any other
+  disk mounts at boot. `/sys/storage/state` reads `none`, `plain`,
+  `locked`, `mounted` or `unusable`.
 - **The initramfs** is a USTAR archive, committed into the runtime tree at
   boot ([`K/fs/initramfs.ritz`](../kernel/src/fs/initramfs.ritz),
   [`../tools/mkinitramfs.py`](../tools/mkinitramfs.py)).

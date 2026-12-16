@@ -62,27 +62,34 @@ pub import fs.layout { OlderSubtree }
 import fs.layout { Layout, persist_layout }
 import fs.storage_claim { StorageClaim, Claimed, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
+pub import fs.storage_detect { StorageMode, StorageState }
+import fs.storage_detect { SectorRead, DETECT_SECTOR_BYTES, detect_storage_mode, storage_state }
 
 pub const KFS_OK: i32 = 0
 
-# Whether the storage volume is plain or encrypted, which decides when its
-# image may be mounted. A plain volume is attached at boot; an encrypted
-# volume's cipher key arrives from userspace (BlockKeyInstall),
-# so kfs_mount waits for kfs_key_installed.
-pub enum StorageMode
-    Plain            # no cipher layer: mount at boot
-    Encrypted        # mount after the volume key is installed
+# The storage device as fs/storage_detect.ritz reads it.
+struct VirtioSectors
+    dev: *VirtioBlkDevice
 
-# Whether this kernel build is for an encrypted volume. The shipped kernel is
-# the plain build CI boots: the image is attached at boot as before. An FDE
-# build flips this, and the mount waits for BlockKeyInstall.
-const STORAGE_ENCRYPTED: bool = false
+impl SectorRead for VirtioSectors
+    fn sectors(self: @VirtioSectors) -> u64
+        self.dev.capacity
 
-# The storage mode this build uses.
-pub fn storage_mode() -> StorageMode
-    if STORAGE_ENCRYPTED
-        return StorageMode.Encrypted
-    StorageMode.Plain
+    fn read_sector(self: @&VirtioSectors, lba: u64, out: [u8]) -> Result<(), Errno>
+        if out.len < DETECT_SECTOR_BYTES
+            return Err(Errno.Inval)
+        if virtio_blk_read(self.dev, lba, 1, out.ptr) != 0
+            return Err(Errno.Io)
+        Ok(())
+
+# The mode of the volume on `storage`, read from its header regions: an
+# encrypted volume waits for its key, anything else mounts at boot. Plain
+# without a device.
+pub fn storage_mode(storage: *VirtioBlkDevice) -> StorageMode
+    if storage == 0 as *VirtioBlkDevice
+        return StorageMode.Plain
+    var sectors = VirtioSectors { dev: storage }
+    detect_storage_mode(@&sectors)
 
 # ============================================================================
 # Allocator and block device
@@ -323,7 +330,7 @@ fn kfs_lay_out()
 # the boot continues without persistent storage.
 pub fn kfs_mount_boot()
     if g_kfs_mode == StorageMode.Encrypted
-        klog("  [..] Persistent storage (waiting for the volume key)\n" as StrView)
+        klog("  [..] Persistent storage (encrypted; waiting for the volume key)\n" as StrView)
         return
     if kfs_mount() != 0
         # No "[..] Persistent storage" line was printed, so do not overwrite
@@ -349,6 +356,11 @@ pub fn kfs_storage_refusal() -> StrView
     if g_kfs_claim == StorageClaim.Foreign
         return "\r  [!!] Persistent storage (disk holds other data; boot option storage-format formats it)\n"
     "\r  [!!] Persistent storage (image unreadable)\n"
+
+# The storage volume's state, as /sys/storage/state reads it.
+pub fn kfs_storage_state() -> StorageState
+    let has_device: bool = g_kfs_initialized and g_kfs_storage != 0 as *VirtioBlkDevice
+    storage_state(has_device, g_kfs_mode, g_kfs_mounted, g_kfs_has_dev)
 
 # Whether the namespace has a storage device to save to
 pub fn kfs_has_storage() -> bool
