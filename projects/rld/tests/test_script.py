@@ -43,6 +43,11 @@ TREE_SCRIPTS = {
     "harland-user": RUNTIME_HARLAND / "user.ld",
     "harland-linker_spawned": RUNTIME_HARLAND / "linker_spawned.ld",
 }
+# The PIE script every Harland program links with, and the copies prism and
+# rzsh keep beside their manifests.
+PIE_SCRIPTS = [RUNTIME_HARLAND / "linker_pie.ld", PROJECTS / "prism" / "linker_pie.ld",
+               PROJECTS / "rzsh" / "linker_pie.ld"]
+PIE = ("--pie", "--no-dynamic-linker")
 MULTIBOOT2_MAGIC = struct.pack("<I", 0xE85250D6)
 MULTIBOOT_SEARCH = 32 * 1024
 SHT_NOBITS = 8
@@ -178,11 +183,12 @@ def rld() -> Path:
     return path
 
 
-def link_both(rld: Path, script: Path, objs: list[Path], tmp: Path):
+def link_both(rld: Path, script: Path, objs: list[Path], tmp: Path,
+              mode: tuple[str, ...] = ()):
     want, got = tmp / "lld.out", tmp / "rld.out"
-    r = run_tool(["ld.lld", "-T", script, "-o", want, *objs])
+    r = run_tool(["ld.lld", *mode, "-T", script, "-o", want, *objs])
     assert r.returncode == 0, f"ld.lld: {r.stderr}"
-    r = run_tool([rld, "-T", script, "-o", got, *objs])
+    r = run_tool([rld, *mode, "-T", script, "-o", got, *objs])
     assert r.returncode == 0, f"rld: exit {r.returncode}: {r.stderr}"
     return read_elf(want), read_elf(got), r
 
@@ -239,6 +245,36 @@ def test_tree_scripts_link_like_lld(rld, tmp_path, name):
     # .mydata is matched by no pattern in any of them: one line for it.
     orphans = [line for line in r.stdout.splitlines() if "orphan" in line]
     assert len(orphans) == 1 and ".mydata" in orphans[0], r.stdout
+
+
+@pytest.mark.parametrize("name", list(TREE_SCRIPTS))
+def test_debug_sections_are_no_orphans(rld, tmp_path, name):
+    """Every Ritz object carries `.debug_line`. A section that is not
+    allocated takes no address, so there is nothing for a script to place:
+    rld reports only the allocated .mydata."""
+    objs = program(tmp_path) + [assemble("as", SCRIPTS / "debug.s", tmp_path / "debug.o")]
+    want, got, r = link_both(rld, TREE_SCRIPTS[name], objs, tmp_path)
+    assert_same_image(want, got)
+    assert ".debug_line" in [s.name for s in got.sections]
+    orphans = [line for line in r.stdout.splitlines() if "orphan" in line]
+    assert len(orphans) == 1 and ".mydata" in orphans[0], r.stdout
+
+
+@pytest.mark.parametrize("script", PIE_SCRIPTS, ids=lambda p: p.parent.name)
+def test_harland_pie_link_prints_nothing(rld, tmp_path, script):
+    """A Harland program's link (`rld --pie --no-dynamic-linker -T
+    linker_pie.ld`): the script places the dynamic sections the linker makes
+    for a PIE, so rld places them as ld.lld does and prints nothing."""
+    objs = [assemble("as", SCRIPTS / "debug.s", tmp_path / "debug.o")]
+    want, got, r = link_both(rld, script, objs, tmp_path, PIE)
+    assert_same_image(want, got)
+    assert r.stdout == "" and r.stderr == "", "a Harland link leaves no orphan"
+
+
+def test_harland_pie_scripts_are_one_script():
+    """prism and rzsh link with their own copy of the runtime's script."""
+    texts = {p.read_text() for p in PIE_SCRIPTS}
+    assert len(texts) == 1, "the linker_pie.ld copies differ"
 
 
 def test_scripted_freestanding_link_emits_the_abi_note(rld, tmp_path):
