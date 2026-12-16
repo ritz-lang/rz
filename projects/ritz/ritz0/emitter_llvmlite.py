@@ -12221,10 +12221,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # enum, exactly as the AssignStmt path does — variant names are
         # global, so `Some` otherwise resolves to whichever Option was
         # specialized last (font.ritz: `Ok(cmap) => self.cmap = Some(cmap)`
-        # built an Option$Glyph).
+        # built an Option$Glyph).  A bare `None` the import resolver wrote
+        # `E.None` (`bare_carrier`) is the target's too, where that is an
+        # Option (jamz: `Ok(_) => self.fault = None` beside iris's
+        # `Effect.None` stored an Effect).
         target_ritz_type = None
         ctor = self._variant_ctor_name(expr.value)
-        if ctor is not None:
+        if ctor is not None or getattr(expr.value, 'bare_carrier', False):
             target_ritz_type = self._infer_ritz_type(expr.target)
             while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
                 target_ritz_type = target_ritz_type.inner
