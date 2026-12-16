@@ -271,6 +271,15 @@ else:
 """
 
 
+# harland/tools/check_no_avx.py: logs the binaries it was handed to
+# $AVX_LOG and exits $AVX_EXIT (0: the image is clean).
+NO_AVX_STUB = """import os, sys
+with open(os.environ["AVX_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+sys.exit(int(os.environ.get("AVX_EXIT", "0")))
+"""
+
+
 @pytest.fixture
 def os_tree(tmp_path):
     """A fake repo with build_os.sh and stubs for rz and indium_build.py."""
@@ -286,6 +295,7 @@ def os_tree(tmp_path):
     rz.chmod(0o755)
     (root / "projects/indium/tools/indium_build.py").write_text(STAGE_STUB)
     (root / "projects/indium/tools/indium_version.py").write_text(VERSION_STUB)
+    (root / "projects/harland/tools/check_no_avx.py").write_text(NO_AVX_STUB)
     # A clean git HEAD, so the source-tree key is non-empty and the build's
     # own output (ignored, as in the real tree) does not dirty it.
     (root / ".gitignore").write_text("build/\nout/\n")
@@ -300,7 +310,8 @@ def _build_os(root: Path, tmp: Path, rz_log: Path, stage_log: Path,
               compiler: str, **extra: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "INDIUM_VERSION"}
     env.update(RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log), REPO=str(root),
-               COMPILER=compiler, VERSION_LOG=str(tmp / "version.log"), **extra)
+               COMPILER=compiler, VERSION_LOG=str(tmp / "version.log"),
+               AVX_LOG=str(tmp / "avx.log"), **extra)
     return subprocess.run(
         ["/bin/bash", str(root / BUILD_OS), compiler],
         capture_output=True, text=True, cwd=root, env=env,
@@ -413,6 +424,23 @@ def test_build_os_records_the_ritz1_binary_it_built_with(os_tree):
     record = json.loads((root / "out/ritz1/debug/MANIFEST").read_text())
     assert record["compiler"] == "ritz1"
     assert record["compiler_sha256"] == hashlib.sha256(b"ritz1 bytes").hexdigest()
+
+
+def test_build_os_refuses_an_image_with_avx_code(os_tree):
+    """Every staged binary the kernel side runs goes through check_no_avx.py;
+    a refusal fails the build before the MANIFEST, so the image is never
+    taken as up to date and no boot consumes it."""
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    out = root / "out/ritz1/debug"
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz1", AVX_EXIT="1")
+    assert r.returncode == 1 and "the ritz1 image holds AVX code" in r.stdout, r.stdout + r.stderr
+    assert not (out / "MANIFEST").exists()
+    staged = [str(out / name) for name in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI")]
+    assert (tmp / "avx.log").read_text().split() == staged
+
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    assert r.returncode == 0 and "OS build complete: ritz1" in r.stdout, r.stdout + r.stderr
 
 
 @pytest.mark.integration

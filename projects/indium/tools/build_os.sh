@@ -107,6 +107,10 @@ python3 "$VERSION_PY" stamp-kernel "$PROJECTS_DIR/harland/build/debug/harland.el
     "$OUT_DIR/harland.elf" --root "$ROOT_DIR" || { echo "FAIL: stamping the kernel's version failed"; exit 1; }
 cp "$PROJECTS_DIR/harland/build/debug/BOOTX64.EFI" "$OUT_DIR/BOOTX64.EFI" || exit 1
 cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
+# The kernel and loaders run with AVX off on any x86-64-v2 CPU (TCG's
+# qemu64 too): a VEX/EVEX instruction there is #UD, so no image holds one.
+python3 -I "$PROJECTS_DIR/harland/tools/check_no_avx.py" "$OUT_DIR/harland.elf" "$OUT_DIR/BOOTX64.EFI" "$OUT_DIR/HWINV.EFI" \
+    || { echo "FAIL: the $COMPILER image holds AVX code"; exit 1; }
 COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
     --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
