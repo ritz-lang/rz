@@ -9,6 +9,7 @@ only inputs the target accepts must replay clean.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -305,3 +306,31 @@ def test_json_campaign_replays_the_same_admissions(package, capfd):
     assert first_names, "the campaign reached new edges and kept the inputs"
     assert first_edges == second_edges
     assert first_names == second_names
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1"])
+def test_rz_fuzz_resolves_a_real_package_without_ritz_path(tmp_path, compiler):
+    """`./rz fuzz` builds a goliath target from a bare environment (AGAST #6546).
+
+    `rz fuzz` runs its runner in rz0's own process, not under the RITZ_PATH
+    `rz test` gives build.py: every goliath target failed to find ritzlib.
+    The package is copied so the campaign's corpus lands in `tmp_path`.
+    """
+    workspace = RITZ_DIR.parents[1]
+    goliath = workspace / "projects" / "goliath"
+    pkg = tmp_path / "goliath"
+    shutil.copytree(goliath / "src", pkg / "src")
+    (pkg / "fuzz").mkdir()
+    shutil.copy(goliath / "fuzz" / "chunk.ritz", pkg / "fuzz")
+    manifest = (goliath / "ritz.toml").read_text()
+    (pkg / "ritz.toml").write_text(manifest.replace(
+        '"../cryptosec"', f'"{workspace / "projects" / "cryptosec"}"'))
+
+    env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
+    result = subprocess.run(
+        [str(workspace / "rz"), "fuzz", str(pkg), "chunk", "--runs", "1",
+         "--seed", "1", "--compiler", compiler],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 execution(s)" in result.stdout, result.stdout + result.stderr
