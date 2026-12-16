@@ -1,0 +1,89 @@
+# netd_control: netd's end of svcd's control page (svc.svc_control,
+# docs/NETD_LIVE_SWAP.md section 4). svcd seeds the page when netd's
+# manifest says `control = true`; netd serves it from its wait like an app
+# exchange: on DATA, it answers the request waiting there and posts DATA
+# back. A snapshot copy is written into the buffer svcd granted for it,
+# while netd keeps serving.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_SHM, seed_of_type }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm, shm_notify }
+import ritzlib.span { Span }
+import netstack.clock { NetClock }
+import nic.nic { Queue, NicControl }
+import svc.svc_control { Asked, Control, ControlOp, ControlRefusal, CONTROL_BYTES, control_at }
+import system.netsvc { NetSvc, AppWake }
+import system.netsvc_snapshot { svc_snapshot }
+
+# The snapshot's producer build: netd stamps none of its own yet, and a
+# reader keys on the records' tags, not on this.
+const SNAPSHOT_BUILD: u64 = 0
+# DATA, the bit an answer is announced with (driver_abi EVENT_DATA).
+const EVENT_DATA: u32 = 1
+
+# The control page svcd started netd with: its handle and its view.
+pub struct ControlLink
+    handle: u64
+    page: Control
+
+# The control page svcd seeded, mapped; None when there is none, or it is
+# not svcd's (no magic), which is dropped.
+pub fn open_control() -> Option<ControlLink>
+    let cap: CapHandle = match seed_of_type(CAP_TYPE_SHM)
+        Some(h) => h
+        None => return None
+    let shm: Shm = match Shm.from_handle(cap.packed() as i64, CONTROL_BYTES)
+        Ok(s) => s
+        Err(_) => return None
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(_) =>
+            let _ = cap.revoke()
+            return None
+    match control_at(bytes)
+        Some(page) =>
+            if page.valid()
+                return Some(ControlLink { handle: cap.packed(), page: page })
+        None => pass
+    let _ = cap.revoke()
+    None
+
+# Answer the request waiting on `link`'s page, if any, and wake svcd.
+pub fn serve_control<N: Queue + NicControl, C: NetClock, W: AppWake>(
+    link: @ControlLink, svc: @NetSvc<N, C, W>, now_ms: u64
+)
+    let asked: Asked = match link.page.next_asked()
+        Some(a) => a
+        None => return
+    let outcome: Result<u64, ControlRefusal> = match asked.op
+        Some(op) =>
+            match op
+                SnapshotCopy => snapshot_copy(svc, now_ms, asked.buf_handle, asked.buf_bytes)
+        None => Err(ControlRefusal.UnknownOp)
+    link.page.answer(asked.seq, outcome)
+    let _ = shm_notify(link.handle, EVENT_DATA)
+
+# A copy of the service's state into the buffer svcd granted, which netd
+# drops once written: the bytes written.
+fn snapshot_copy<N: Queue + NicControl, C: NetClock, W: AppWake>(
+    svc: @NetSvc<N, C, W>, now_ms: u64, handle: u64, bytes: u64
+) -> Result<u64, ControlRefusal>
+    var shm: Shm = match Shm.from_handle(handle as i64, bytes as i64)
+        Ok(s) => s
+        Err(_) => return Err(ControlRefusal.NoBuffer)
+    let buf: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(_) =>
+            let _ = shm.revoke()
+            return Err(ControlRefusal.NoBuffer)
+    let written = svc_snapshot(svc, now_ms, buf, SNAPSHOT_BUILD)
+    let _ = shm.revoke()
+    match written
+        Ok(n) => Ok(n as u64)
+        Err(e) =>
+            match e
+                Truncated => Err(ControlRefusal.TooSmall)
+                CapExceeded => Err(ControlRefusal.TooSmall)
+                BadTag => Err(ControlRefusal.Unwritable)
+                Missing(_) => Err(ControlRefusal.Unwritable)

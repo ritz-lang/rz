@@ -1,0 +1,121 @@
+# svcd's request queue and verdicts (src/svcd_trial.ritz), on the host's
+# filesystem: a request is taken until it has a verdict, a refused one is
+# named, and a binary is known by its bytes.
+
+import ritzlib.fs { mkdir_all, path_exists, read_file, remove_dir_all, write_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import svc_rehearse { Action, Outcome }
+import svcd_trial {
+    Queued, digest_of, finish_request, make_requests_dir, next_request, requests_dir,
+    verdict_path,
+}
+
+const REHEARSE: StrView = "action = \"rehearse\"\nservice = \"netd\"\nbinary = \"/b\"\nstate = true\n"
+
+fn same(a: [32]u8, b: [32]u8) -> bool
+    for i in 0..32
+        if a[i] != b[i]
+            return false
+    true
+
+[[test]]
+fn test_verdict_path_sits_beside_the_request() -> i32
+    let dir: String = requests_dir("/etc/services")
+    assert dir.as_view().eq("/etc/services/requests"), "the queue"
+    let v: String = verdict_path("/etc/services/requests/netd-1.toml")
+    assert v.as_view().eq("/etc/services/requests/netd-1.verdict"), "the suffix swapped"
+    let bare: String = verdict_path("/q/odd")
+    assert bare.as_view().eq("/q/odd.verdict"), "a name without the suffix"
+    0
+
+[[test]]
+fn test_a_request_is_taken_until_it_is_answered() -> i32
+    let root: String = sandbox_path("svcd_trial", "")
+    make_requests_dir(root.as_view())
+    let queue: String = requests_dir(root.as_view())
+    assert path_exists(queue.as_view()), "the queue is made"
+    assert next_request(root.as_view()).is_none(), "an empty queue"
+    var path: String = string_from(queue.as_view())
+    path.push_str("/netd-1.toml")
+    let wrote = write_file(path.as_view(), REHEARSE)
+    let taken: Option<Queued> = next_request(root.as_view())
+    finish_request(path.as_view(), Outcome.Passed, "would adopt")
+    let verdict = read_file(verdict_path(path.as_view()).as_view())
+    let gone: bool = not path_exists(path.as_view())
+    let again: Option<Queued> = next_request(root.as_view())
+    let _ = remove_dir_all(root.as_view())
+    assert wrote.is_ok(), "the request is written"
+    match taken
+        Some(q) =>
+            assert q.path.as_view().eq(path.as_view()), "its file"
+            match q.asked
+                Ok(r) =>
+                    assert r.service.as_view().eq("netd"), "what it asks"
+                Err(_) =>
+                    assert false, "a well-formed request"
+        None =>
+            assert false, "the request is taken"
+    match verdict
+        Ok(line) =>
+            assert line.as_view().eq("passed: would adopt\n"), "the verdict line"
+        Err(_) =>
+            assert false, "a verdict is written"
+    assert gone, "the request is removed"
+    assert again.is_none(), "an answered request is not taken again"
+    0
+
+[[test]]
+fn test_a_malformed_request_is_queued_with_its_refusal() -> i32
+    let root: String = sandbox_path("svcd_trial", "")
+    make_requests_dir(root.as_view())
+    var path: String = requests_dir(root.as_view())
+    path.push_str("/netd-2.toml")
+    let _ = write_file(path.as_view(), "action = \"restart\"\nservice = \"netd\"\nbinary = \"/b\"\n")
+    var other: String = requests_dir(root.as_view())
+    other.push_str("/notes.txt")
+    let _ = write_file(other.as_view(), "not a request")
+    let taken: Option<Queued> = next_request(root.as_view())
+    let _ = remove_dir_all(root.as_view())
+    match taken
+        Some(q) =>
+            match q.asked
+                Err(why) =>
+                    assert why.as_view().eq("`restart` is not rehearse or swap"), "named"
+                Ok(_) =>
+                    assert false, "refused"
+        None =>
+            assert false, "taken, to be answered"
+    0
+
+[[test]]
+fn test_a_binary_is_known_by_its_bytes() -> i32
+    let a: String = sandbox_path("svcd_trial_a", "")
+    let b: String = sandbox_path("svcd_trial_b", "")
+    let _ = write_file(a.as_view(), "netd build one")
+    let _ = write_file(b.as_view(), "netd build two")
+    let da = digest_of(a.as_view())
+    let da2 = digest_of(a.as_view())
+    let db = digest_of(b.as_view())
+    let missing = digest_of("/nonexistent/svcd_trial")
+    let _ = remove_dir_all(a.as_view())
+    let _ = remove_dir_all(b.as_view())
+    match da
+        Ok(x) =>
+            match da2
+                Ok(y) =>
+                    assert same(x, y), "the same bytes, the same digest"
+                Err(_) =>
+                    assert false, "read"
+            match db
+                Ok(z) =>
+                    assert not same(x, z), "other bytes, another digest"
+                Err(_) =>
+                    assert false, "read"
+        Err(_) =>
+            assert false, "read"
+    assert missing.is_err(), "a binary that is not there"
+    0

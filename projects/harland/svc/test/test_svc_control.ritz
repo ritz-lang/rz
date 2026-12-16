@@ -1,0 +1,137 @@
+# The control page (src/svc_control.ritz): svcd asks, the service sees the
+# request once and answers, and svcd reads the answer only after it is
+# written.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import svc_control {
+    Control, ControlPage, ControlOp, ControlRefusal, AnswerError, Asked, CONTROL_BYTES,
+    control_at,
+}
+
+var g_page: [4096]u8
+
+[[test_helper]]
+fn fresh() -> Control
+    for i in 0..4096
+        g_page[i] = 0xFF
+    let bytes: [u8] = @g_page
+    match control_at(bytes)
+        Some(c) =>
+            c.init()
+            c
+        None =>
+            assert false, "a page is long enough"
+            Control { base: 0 }
+
+[[test_helper]]
+fn asked(c: @Control) -> Asked
+    match c.next_asked()
+        Some(a) => a
+        None =>
+            assert false, "a request is waiting"
+            Asked { seq: 0, op: None, buf_handle: 0, buf_bytes: 0 }
+
+[[test]]
+fn test_control_page_fits_its_page() -> i32
+    assert sizeof(ControlPage) == 48, "the page's layout"
+    assert sizeof(ControlPage) as i64 <= CONTROL_BYTES, "within one page"
+    0
+
+[[test]]
+fn test_control_at_refuses_a_mapping_shorter_than_a_page() -> i32
+    let bytes: [u8] = @g_page
+    assert control_at(bytes[0..CONTROL_BYTES - 1]).is_none(), "one byte short"
+    assert control_at(bytes[0..CONTROL_BYTES]).is_some(), "a page"
+    0
+
+[[test]]
+fn test_control_init_makes_a_valid_page_with_nothing_asked() -> i32
+    let c = fresh()
+    assert c.valid(), "the magic"
+    assert c.next_asked().is_none(), "nothing asked"
+    g_page[0] = 0
+    assert not c.valid(), "a page without the magic"
+    0
+
+[[test]]
+fn test_a_snapshot_copy_is_seen_once_and_answered() -> i32
+    let c = fresh()
+    let seq = c.ask_snapshot_copy(77, 8192)
+    assert c.answer_of(seq).is_none(), "no answer before the service writes one"
+    let a = asked(@c)
+    assert a.seq == seq, "the request's sequence"
+    match a.op
+        Some(op) =>
+            match op
+                SnapshotCopy => pass
+        None =>
+            assert false, "a snapshot copy"
+    assert a.buf_handle == 77 and a.buf_bytes == 8192, "the buffer"
+    c.answer(a.seq, Ok(5000))
+    assert c.next_asked().is_none(), "answered once"
+    match c.answer_of(seq)
+        Some(r) =>
+            match r
+                Ok(len) =>
+                    assert len == 5000, "the bytes written"
+                Err(_) =>
+                    assert false, "done"
+        None =>
+            assert false, "answered"
+    0
+
+[[test]]
+fn test_a_refusal_reaches_svcd_by_name() -> i32
+    let c = fresh()
+    let seq = c.ask_snapshot_copy(1, 4096)
+    c.answer(asked(@c).seq, Err(ControlRefusal.TooSmall))
+    match c.answer_of(seq)
+        Some(r) =>
+            match r
+                Err(e) =>
+                    match e
+                        Refused(why) =>
+                            assert why.name().eq("the state does not fit the buffer"), "TooSmall"
+                        BadStatus(_) =>
+                            assert false, "a known refusal"
+                Ok(_) =>
+                    assert false, "refused"
+        None =>
+            assert false, "answered"
+    0
+
+[[test]]
+fn test_an_unknown_op_and_status_are_named_not_guessed() -> i32
+    let c = fresh()
+    let seq = c.ask_snapshot_copy(1, 4096)
+    let p = c.base as *ControlPage
+    p.op = 99
+    assert asked(@c).op.is_none(), "an op this build does not know"
+    c.answer(seq, Ok(0))
+    p.status = 42
+    match c.answer_of(seq)
+        Some(r) =>
+            match r
+                Err(e) =>
+                    match e
+                        BadStatus(s) =>
+                            assert s == 42, "the status as written"
+                        Refused(_) =>
+                            assert false, "no refusal has status 42"
+                Ok(_) =>
+                    assert false, "not done"
+        None =>
+            assert false, "answered"
+    0
+
+[[test]]
+fn test_an_answer_to_an_older_request_is_not_the_new_ones() -> i32
+    let c = fresh()
+    let first = c.ask_snapshot_copy(1, 4096)
+    c.answer(first, Ok(10))
+    let second = c.ask_snapshot_copy(2, 4096)
+    assert second != first, "a new sequence"
+    assert c.answer_of(second).is_none(), "the old answer is not the new one's"
+    assert asked(@c).seq == second, "the new request is waiting"
+    0

@@ -79,7 +79,8 @@ import ritzlib.net_record { net_publish, net_publish_async }
 import ritzlib.random { getrandom }
 import ritzlib.sched { sched_yield }
 import ritzlib.shm { shm_map_handle, shm_notify }
-import ritzlib.span { span_of_bytes }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
@@ -104,6 +105,8 @@ import system.nicmap { MapError, map_virtio_regs, dma_run, virtio_dma_runs }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 import system.tsc { ns_from_ticks }
+import system.netd_control { ControlLink, open_control, serve_control }
+import system.netd_rehearse { REHEARSE_FLAG, EXIT_USAGE, rehearsal_args }
 
 # What a notify-and-wait that did not fail saw.
 enum Woke
@@ -651,6 +654,33 @@ fn take_over<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>, seed: 
     true
 
 # ============================================================================
+# svcd's control page (system/src/netd_control.ritz)
+# ============================================================================
+
+# The control page svcd started netd with: none for the kernel's netd, or a
+# manifest without `control`.
+var g_control: Option<ControlLink> = None
+
+# The wait source for the control page after `count` app sources; the
+# sources' new count.
+fn with_control(count: i64) -> i64
+    if count >= WAIT_SOURCE_CAP as i64
+        return count
+    match g_control
+        Some(link) =>
+            g_sources[count] = WaitSource { handle: link.handle, mask: EVENT_DATA, _pad: 0 }
+            count + 1
+        None => count
+
+# Answer what svcd asked on the control page, if anything. Called after
+# every wait: the page's DATA ends the wait, and a request that raced it is
+# seen after the next.
+fn serve_asked<N: Queue + NicControl>(svc: @NetSvc<N, NetdClock, ShmWake>)
+    match g_control
+        Some(link) => serve_control(@link, svc, now_ns() / 1000000)
+        None => pass
+
+# ============================================================================
 # The service
 # ============================================================================
 
@@ -743,10 +773,11 @@ fn wait_and_take<N: Queue + NicControl + FirstDma + LinkLog>(
     deadline: u64
 ) -> Result<(), Errno>
     let sources: [WaitSource] = @g_sources
-    let apps = svc.app_sources(sources)
-    match wait_once(apps, deadline, app_notes(svc))
+    let apps = svc.app_sources(sources[0..WAIT_SOURCE_CAP as i64 - 1])
+    match wait_once(with_control(apps), deadline, app_notes(svc))
         Ok(events) =>
             svc.app_wake(events)
+            serve_asked(svc)
             for i in 0..events.len
                 if (events[i].bits & EVENT_ATTACH) != 0
                     attach(svc, events[i].handle, events[i].grant)
@@ -837,6 +868,10 @@ fn serve<N: Queue + NicControl + FirstDma + LinkLog>(svc: @&NetSvc<N, NetdClock,
     let hz: u64 = g_service.tsc_hz
     # The server a lease's DHCP option 42 does not override.
     svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
+    g_control = open_control()
+    match g_control
+        Some(_) => print("[netd] control page from svcd\n")
+        None => pass
     var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
     log_placement()
     while true
@@ -873,6 +908,15 @@ fn init_failed(e: InitError) -> i32
     code
 
 pub fn main(args: Span<StrView>) -> i32
+    match rehearsal_args(args)
+        Ok(asked) =>
+            match asked
+                Some(r) => return r.run()
+                None => pass
+        Err(e) =>
+            let why = e.describe()
+            print("[netd] {why.as_view()}: usage: netd [{REHEARSE_FLAG} [--state LEN]]\n")
+            return EXIT_USAGE
     let choice: NicChoice = match bring_up()
         Ok(c) => c
         Err(e) => return init_failed(e)
