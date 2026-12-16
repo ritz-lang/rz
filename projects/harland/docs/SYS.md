@@ -22,7 +22,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
 | `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
-| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes |
+| `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
 | `/sys/proc/<pid>/ppid` | File | ProcPpid | the pid of its parent, 0 for init |
@@ -35,14 +35,16 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/mem_bytes` | File | ProcMemBytes | bytes of RAM its own pages hold now, not shared or device memory |
 | `/sys/proc/<pid>/io_read_bytes` | File | ProcIoReadBytes | file bytes it has read since it started |
 | `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
+| `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
-| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, isolated |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, isolated, forwards |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
 | `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
 | `/sys/cpu/<n>/busy_ns` | File | CpuBusyNs | ns busy since the CPU joined the scheduler |
 | `/sys/cpu/<n>/idle_ns` | File | CpuIdleNs | ns idle since the CPU joined the scheduler |
 | `/sys/cpu/<n>/isolated` | File | CpuIsolated | 1 if the boot line isolated the CPU (isolate=), else 0 |
+| `/sys/cpu/<n>/forwards` | File | CpuForwards | syscalls made on it that were forwarded to the BSP; 0 on the BSP |
 | `/sys/mem` | Dir | Dir | the memory counters |
 | `/sys/mem/free_pages` | File | MemFreePages | pages free now |
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |
@@ -72,10 +74,15 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
 | `/sys/vm` | Dir | Dir | the virtual machine host |
 | `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
+| `/sys/syscall` | Dir | Dir | one directory per registered syscall, named by its number |
+| `/sys/syscall/<nr>` | Dir | Dir | a syscall's files: count, forwarded |
+| `/sys/syscall/<nr>/count` | File | SyscallCount | its dispatches since boot, on any CPU |
+| `/sys/syscall/<nr>/forwarded` | File | SyscallForwarded | those of them made on an AP and forwarded to the BSP |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
-0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
-(`0000:00:03.0`).
+0..255, under `/sys/irq`), `<addr>` a PCI address as sysfs spells it
+(`0000:00:03.0`), and `<nr>` a syscall's decimal native number
+(`group << 8 | index`, `ritzlib.harland.abi`).
 
 `/sys/proc/<pid>/cwd` is the working directory `getcwd` returns for that
 process. `/sys/proc/<pid>/cpu` is the Local APIC ID of the CPU its last
@@ -140,6 +147,23 @@ save without the noise of the shell around it.
 guests on, from CPUID at first use (`vm/backend.ritz`): `svm` when the CPU
 offers AMD SVM, `vmx` when it offers Intel VMX with EPT and no SVM, and
 `none` when it offers neither, in which case creating a vCPU fails.
+
+## Forwarding counters
+
+A syscall made on an AP that is not `SYS_LOCAL` is forwarded: its process
+moves to the BSP for the call and back (`docs/SMP_USER.md` §2). The kernel
+counts each one, on the caller's CPU, before it moves
+(`proc/forwards.ritz`). `/sys/cpu/<n>/forwards` is the forwards made on CPU
+`n` (always 0 on the BSP, which forwards nothing), `/sys/proc/<pid>/forwards`
+those the process made, and `/sys/syscall/<nr>/count` and `forwarded` one
+syscall's dispatches on any CPU and how many of them were forwarded. A
+`SYS_LOCAL` call counts in `count` only. An `Exit` from an AP counts as a
+forward. `/sys/syscall` lists the registered syscalls by number, so
+
+    for n in $(ls /sys/syscall); do echo "$n $(cat /sys/syscall/$n/forwarded)"; done
+
+shows which syscalls a workload sends to the BSP. The numbers are
+`ritzlib.harland.abi`'s `Syscall` values in decimal (`Read`, 0x101, is 257).
 
 ## The driver a PCI device is bound to
 

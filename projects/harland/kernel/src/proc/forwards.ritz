@@ -1,0 +1,92 @@
+# Harland forwarding counters (/sys/cpu/<n>/forwards,
+# /sys/proc/<pid>/forwards, /sys/syscall/<nr>/{count,forwarded})
+#
+# A syscall that is not SYS_LOCAL, made on an AP, is forwarded to the BSP
+# (docs/SMP_USER.md §2). syscall/runtime/entry.ritz and the VM host's
+# hypercall path note every dispatch here, on the caller's CPU, before they
+# forward it: which CPU sent it, which process, which syscall.
+#
+# Writers: a CPU's row is written only by that CPU and a process's row only
+# by the CPU running it, so both take plain stores. A syscall's rows are
+# written by every CPU at once, so they take atomic adds. Readers on other
+# CPUs (fs/sysdata.ritz) see a racy snapshot that is right by the next read.
+# No hardware access: the host tests run it as is (test/test_forwards.ritz).
+
+import arch.x86_64.cpu_map { MAX_CPUS }
+import proc.table { MAX_PROCS, proc_current_slot, proc_current_pid }
+import ritzlib.option { Option }
+import syscall.dispatch { SYSCALL_TABLE_SIZE, syscall_slot }
+
+# The process a syscall came from: its table slot and its pid.
+pub struct Caller
+    slot: i32
+    pid: u64
+
+# One syscall's dispatches since boot: all of them, and the forwarded ones.
+pub struct SyscallCounts
+    calls: u64
+    forwarded: u64
+
+var g_cpu_forwards: [MAX_CPUS]u64
+# A slot's count belongs to the pid beside it; a new pid in the slot starts
+# it again at its first forward.
+var g_proc_pid: [MAX_PROCS]u64
+var g_proc_forwards: [MAX_PROCS]u64
+var g_call_count: [SYSCALL_TABLE_SIZE]u64
+var g_call_forwarded: [SYSCALL_TABLE_SIZE]u64
+
+# The process running on this CPU, or None on its idle context.
+pub fn forwards_caller() -> Option<Caller>
+    let slot: i32 = proc_current_slot()
+    if slot < 0
+        return None
+    Some(Caller { slot: slot, pid: proc_current_pid() })
+
+# Note one dispatch of syscall `nr` on CPU `cpu`, `forwarded` when it goes to
+# the BSP. Without a caller it counts toward the CPU and the syscall only.
+pub fn forwards_note(nr: u64, cpu: i32, caller: Option<Caller>, forwarded: bool)
+    match syscall_slot(nr)
+        Some(i) =>
+            atomic_fetch_add(@g_call_count[i], 1)
+            if forwarded
+                atomic_fetch_add(@g_call_forwarded[i], 1)
+        None => pass
+    if not forwarded
+        return
+    if cpu >= 0 and cpu < MAX_CPUS
+        g_cpu_forwards[cpu] = g_cpu_forwards[cpu] + 1
+    match caller
+        Some(c) => note_process(c)
+        None => pass
+
+# One more forward on the caller's row, which it takes over from an older pid.
+fn note_process(c: Caller)
+    if c.slot < 0 or c.slot >= MAX_PROCS
+        return
+    if g_proc_pid[c.slot] != c.pid
+        g_proc_pid[c.slot] = c.pid
+        g_proc_forwards[c.slot] = 0
+    g_proc_forwards[c.slot] = g_proc_forwards[c.slot] + 1
+
+# The syscalls CPU `cpu` forwarded since boot; 0 for no such CPU.
+pub fn forwards_of_cpu(cpu: i32) -> u64
+    if cpu < 0 or cpu >= MAX_CPUS
+        return 0
+    g_cpu_forwards[cpu]
+
+# The syscalls process `pid` forwarded since it started: live, or exited
+# until another process's first forward takes its slot (pids are never
+# reused). 0 for a pid with no row.
+pub fn forwards_of_process(pid: u64) -> u64
+    for slot in 0..MAX_PROCS
+        if g_proc_pid[slot] == pid
+            return g_proc_forwards[slot]
+    0
+
+# Syscall `nr`'s counts, or None for a number the table cannot hold.
+pub fn syscall_counts(nr: u64) -> Option<SyscallCounts>
+    match syscall_slot(nr)
+        Some(i) =>
+            let calls: u64 = atomic_load(@g_call_count[i])
+            Some(SyscallCounts { calls: calls, forwarded: atomic_load(@g_call_forwarded[i]) })
+        None => None
