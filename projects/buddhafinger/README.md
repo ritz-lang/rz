@@ -8,8 +8,9 @@ event loop, lexical colors and the ritz-lsp client are in: `buddhafinger
 [FILE]` edits FILE on the terminal on stdin.
 On Harland, `buddhafinger [--rows N] [--cols N] [FILE]` edits it on the
 serial console (AGAST #4833), or in a terminal pane on the Prism desktop.
-Started by prism-session (the launcher's Buddhafinger row, or a file the
-launcher found), it is a window of its own: a Prism display client drawing
+Started by prism-session (the launcher's Buddhafinger row, a file the
+launcher found, or `prism-open FILE` at a Prism terminal's prompt), it is a
+window of its own: a Prism display client drawing
 the editor's cells in pixels.
 
 ## Pickers

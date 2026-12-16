@@ -543,10 +543,14 @@ extension first, then every registered app.
 4. the session spawns the handler on the file with the right capability
    bundle: `EXEC PATH`, or `prismterm -e EXEC PATH` for a terminal app.
 
-`prism-open` holds no authority. From a shell, `open FILE` (an rzsh
-builtin or a `/bin/open` wrapper) reaches the same path through the
-session-control endpoint every terminal is spawned with. `open --with APP
-FILE` skips the registry; the session checks the app. The line splits on
+`prism-open` holds no authority. From a shell in a Prism terminal,
+`/bin/prism-open FILE` (also installed as `/bin/open`; `src/prism_open.ritz`)
+resolves FILE against the working directory and reaches the same path
+through that terminal: it prints the request as the OSC 5466 quoting the
+token the terminal handed its shell, and prismterm relays it on the
+session-control endpoint it was spawned with (`open/terminal.ritz`,
+`term/control.ritz`). `open --with APP FILE` skips the registry; the
+session checks the app. The line splits on
 blanks, so a path with a space or tab in it is refused before it is sent.
 
 Defaults: source and text files → `buddhafinger`; directories → a
@@ -561,17 +565,18 @@ keys and the output.
 
 - **v1, terminal driver (today).** `prismterm -e "buddhafinger FILE"`.
   Zero new code; works over the pty; colors from SGR.
-- **v2, graphical driver (`platform/prism.ritz`).** Connect to `prismd`,
-  create a `toplevel`, implement `Painter` by rasterising rows into an
-  RGBA surface, take keys from the seat, and take size from `Configure`.
-  This drops the terminal escape round trip, gives crisp antialiased text,
-  real colors, mouse selection and multiple windows, and removes the
-  winsize race.
+- **v2, graphical driver (`platform/prism.ritz`).** A `direct` app: the
+  session grants it a display connection on stdin, and it creates a
+  `toplevel`, rasterises the `Painter`'s rows into an RGBA surface
+  (`platform/window.ritz`, `platform/raster.ritz`), takes keys from the
+  seat and its size from `Configure`. No pty, no escape round trip and
+  no winsize race; real colors, mouse selection and multiple windows
+  become possible. `buddhafinger FILE` started by `prism-open` runs this
+  way; run from a shell it has no grant and stays the terminal driver.
+  The `edit` stage of `test_prism_boot.sh` opens a file with `prism-open`
+  and edits and saves it in the window.
 
-The graphical driver is the right long-term answer, but it depends on the
-client protocol (M1) and the row-strip renderer (M4), so it lands after
-them. Until then, the terminal is the way to go, and `prism-open` does not
-care which driver runs.
+`prism-open` does not care which driver runs.
 
 ## Application precedent
 
