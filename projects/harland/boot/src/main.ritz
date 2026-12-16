@@ -1149,8 +1149,8 @@ fn build_boot_info()
     boot_info.rsdp_addr = rsdp_address
 
     # Set kernel info
-    boot_info.kernel_phys = kernel_entry
-    boot_info.kernel_size = kernel_size
+    boot_info.kernel_phys = kernel_held.base()
+    boot_info.kernel_size = kernel_held.end() - kernel_held.base()
 
     # Set page table info
     boot_info.pml4_phys = pml4_addr
@@ -1244,10 +1244,10 @@ enum KernelOnVolume
 # reads the file's ELF and program headers, claims every page the segments
 # write with AllocatePages(AllocateAddress) as EfiLoaderData, and stops if
 # firmware won't give them up. EfiLoaderData reaches the kernel's map as
-# HARLAND_MEM_RESERVED, and pmm_reserve_kernel reserves the image again from
-# its own linker symbols. OVMF keeps ACPI NVS from 8 MiB (0x800000), so an
-# image whose .bss runs past it is refused here: a large pool belongs in PMM
-# pages, as the ENA TX arena is.
+# HARLAND_MEM_RESERVED, and pmm_reserve_kernel reserves again the linked
+# pages the loader reports it holds (kernel_held). OVMF keeps ACPI NVS from
+# 8 MiB (0x800000): an image that runs past it has its higher half loaded
+# elsewhere (relocate_kernel), and holds only its boot sections where linked.
 # ----------------------------------------------------------------------------
 
 # The first page of the kernel file: its ELF header and program header table.
@@ -1257,6 +1257,11 @@ const KERNEL_HEADER_MAX: u64 = 4096
 const BOOT_FILE_MAX: u64 = 0x40000000
 var kernel_header: [4096]u8
 var kernel_range: LoadRange = LoadRange { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 }
+# The part of kernel_range the loader claimed: all of it, or the boot
+# sections alone when the higher half was relocated. The kernel is told it
+# (HarlandBootInfo.kernel_phys/kernel_size) and reserves only it, so the
+# rest of the linked range stays free RAM.
+var kernel_held: LoadRange = LoadRange { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 }
 
 # The range the part of the kernel's PT_LOAD segments writes, from the first
 # header_len bytes of its file in kernel_header. None if they are no ELF
@@ -1328,7 +1333,7 @@ fn relocate_kernel(header_len: u64) -> Result<u64, RelocateError>
     match kernel_header_range(header_len, ImagePart.Boot)
         Some(boot) =>
             match reserve_kernel_range(@boot)
-                Ok(_) => pass
+                Ok(_) => kernel_held = boot
                 Err(status) => return Err(RelocateError.BootRange(status))
         None => return Err(RelocateError.Layout)
     var addr: u64 = 0
@@ -1562,7 +1567,7 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
     fault_kernel_reserve(root_file, @kernel_range)
     var reserved: Result<u64, u64> = reserve_kernel_range(@kernel_range)
     match reserved
-        Ok(_) => pass
+        Ok(_) => kernel_held = kernel_range
         Err(refused) =>
             note("    Firmware keeps part of ")
             print_range(@kernel_range)
@@ -1602,7 +1607,7 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
             (root.close as EfiFn1)(root_file)
             return KernelOnVolume.Refused
     note("    Reserved kernel range ")
-    print_range(@kernel_range)
+    print_range(@kernel_held)
     note("\n")
     let st_rewind: u64 = (kfile.set_position as EfiFn2)(kernel_file, 0)
     if st_rewind != EFI_SUCCESS
