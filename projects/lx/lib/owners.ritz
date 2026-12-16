@@ -1,0 +1,200 @@
+# owners: who owns each file of an island.
+#
+# Harland records no file owner, so lx keeps one table per island root, in
+# the root's OWNERS_NAME, which the guest never sees (OCI.md section 6). A
+# file is named by lxk's identity for it, the hash of its guest path
+# (linux.path_ino), and the table holds its uid and gid. Its mode is
+# Harland's own permission bits, all of 07777. A file with no entry belongs
+# to the island's default user.
+#
+# The file is OWNERS_MAGIC, then one OWNER_RECORD_BYTES record per entry:
+# the key, uid and gid, little-endian.
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.linux { path_ino }
+
+# The table's file, a name in the island root's top directory.
+pub const OWNERS_NAME: StrView = ".lx-owners"
+# The table's file as the guest would name it, and the name lxk writes
+# it under before it renames it into place.
+pub const OWNERS_GUEST_PATH: StrView = "/.lx-owners"
+pub const OWNERS_TEMP_GUEST_PATH: StrView = "/.lx-owners.new"
+const OWNERS_TEMP_NAME: StrView = ".lx-owners.new"
+pub const OWNER_CAP: i64 = 4096
+pub const OWNERS_MAGIC: StrView = "LXOWNER1"
+pub const OWNER_RECORD_BYTES: i64 = 16
+# The largest table file: the magic and OWNER_CAP records.
+pub const OWNERS_FILE_MAX: i64 = 8 + OWNER_CAP * OWNER_RECORD_BYTES
+
+const KEY_AT: i64 = 0
+const UID_AT: i64 = 8
+const GID_AT: i64 = 12
+
+# A file's owner and group.
+pub struct Owner
+    uid: u32
+    gid: u32
+
+# Why a table cannot take an entry or read its file.
+pub enum OwnersError
+    Full                    # OWNER_CAP entries already
+    NotATable               # the file does not start with OWNERS_MAGIC
+    Torn                    # its records do not end on a record's boundary
+    TooLarge                # more records than OWNER_CAP
+
+struct Entry
+    key: u64
+    owner: Owner
+
+# The table's key for the file at `guest`, an absolute guest path.
+pub fn owner_key(guest: StrView) -> u64
+    path_ino(guest.as_bytes(), guest.len)
+
+# Whether the path `path` ends in a name reserved for the table, which no
+# guest path, link target or image entry may name in any directory: a
+# file reached through a link to a directory is still found by name.
+pub fn is_owner_file(path: StrView) -> bool
+    let slash: i64 = path.rfind("/")      # path.len when there is none
+    let last: StrView = if slash >= path.len then path else path.skip(slash + 1)
+    last.eq(OWNERS_NAME) or last.eq(OWNERS_TEMP_NAME)
+
+pub struct OwnerTable
+    entries: [OWNER_CAP]Entry
+    count: i64
+    dirty: bool             # changed since it was loaded or written
+
+impl OwnerTable
+    # Drop every entry. The table is clean afterwards.
+    pub fn clear(self: @&OwnerTable)
+        self.count = 0
+        self.dirty = false
+
+    pub fn len(self: @OwnerTable) -> i64
+        self.count
+
+    # Whether the table changed since `clear`, `load` or `mark_written`.
+    pub fn is_dirty(self: @OwnerTable) -> bool
+        self.dirty
+
+    pub fn mark_written(self: @&OwnerTable)
+        self.dirty = false
+
+    fn index(self: @OwnerTable, key: u64) -> Option<i64>
+        for i in 0..self.count
+            if self.entries[i].key == key
+                return Some(i)
+        None
+
+    # The owner of `key`, or None when the default user owns it.
+    pub fn get(self: @OwnerTable, key: u64) -> Option<Owner>
+        let i: i64 = self.index(key)?
+        Some(self.entries[i].owner)
+
+    # Record `owner` for `key`, replacing its entry. Err(Full) when it has
+    # none and there is no room for one.
+    pub fn set(self: @&OwnerTable, key: u64, owner: Owner) -> Result<(), OwnersError>
+        match self.index(key)
+            Some(i) => self.entries[i].owner = owner
+            None =>
+                if self.count >= OWNER_CAP
+                    return Err(OwnersError.Full)
+                self.entries[self.count] = Entry { key: key, owner: owner }
+                self.count += 1
+        self.dirty = true
+        Ok(())
+
+    # Drop the entry for `key`, if it has one: its file is gone.
+    pub fn forget(self: @&OwnerTable, key: u64)
+        match self.index(key)
+            Some(i) =>
+                self.count -= 1
+                self.entries[i] = self.entries[self.count]
+                self.dirty = true
+            None => pass
+
+    # The file `from` now has the key `to`. Whatever `to` named is gone.
+    pub fn rename(self: @&OwnerTable, from: u64, to: u64)
+        if from == to
+            return
+        self.forget(to)
+        match self.index(from)
+            Some(i) =>
+                self.entries[i].key = to
+                self.dirty = true
+            None => pass
+
+    # The bytes `write_to` needs.
+    pub fn encoded_len(self: @OwnerTable) -> i64
+        OWNERS_MAGIC.len + self.count * OWNER_RECORD_BYTES
+
+    # The table's file into `out`: its length, or None when `out` is
+    # shorter than `encoded_len`.
+    pub fn write_to(self: @OwnerTable, out: [u8]) -> Option<i64>
+        let total: i64 = self.encoded_len()
+        if out.len < total
+            return None
+        for i in 0..OWNERS_MAGIC.len
+            out[i] = OWNERS_MAGIC.get(i)
+        let _wrote: i64 = self.write_records(0, out[OWNERS_MAGIC.len..total])
+        Some(total)
+
+    # Records `from` onwards into `out`, as many as fit whole: how many.
+    # The file is OWNERS_MAGIC and then every record, written in runs.
+    pub fn write_records(self: @OwnerTable, from: i64, out: [u8]) -> i64
+        if from < 0 or from >= self.count
+            return 0
+        var n: i64 = out.len / OWNER_RECORD_BYTES
+        if n > self.count - from
+            n = self.count - from
+        for i in 0..n
+            let at: i64 = i * OWNER_RECORD_BYTES
+            let e: Entry = self.entries[from + i]
+            endian_write_u64_le(out, at + KEY_AT, e.key)
+            endian_write_u32_le(out, at + UID_AT, e.owner.uid)
+            endian_write_u32_le(out, at + GID_AT, e.owner.gid)
+        n
+
+    # Replace the table with the one in `bytes`, a table file. On Err the
+    # table is empty. Either way it is clean.
+    pub fn load(self: @&OwnerTable, bytes: [u8]) -> Result<(), OwnersError>
+        if bytes.len < OWNERS_MAGIC.len
+            self.clear()
+            return Err(OwnersError.NotATable)
+        self.load_magic(bytes[0..OWNERS_MAGIC.len])?
+        self.load_records(bytes[OWNERS_MAGIC.len..bytes.len])
+
+    # Empty the table to read a file in runs: Ok when `head` is the
+    # file's first OWNERS_MAGIC.len bytes, and load_records takes the rest.
+    pub fn load_magic(self: @&OwnerTable, head: [u8]) -> Result<(), OwnersError>
+        self.clear()
+        if head.len != OWNERS_MAGIC.len
+            return Err(OwnersError.NotATable)
+        for i in 0..OWNERS_MAGIC.len
+            if head[i] != OWNERS_MAGIC.get(i)
+                return Err(OwnersError.NotATable)
+        Ok(())
+
+    # Add the whole records in `body`, the next run of the file. On Err
+    # the table is empty. Either way it is clean.
+    pub fn load_records(self: @&OwnerTable, body: [u8]) -> Result<(), OwnersError>
+        if body.len % OWNER_RECORD_BYTES != 0
+            self.clear()
+            return Err(OwnersError.Torn)
+        let n: i64 = body.len / OWNER_RECORD_BYTES
+        if n > OWNER_CAP - self.count
+            self.clear()
+            return Err(OwnersError.TooLarge)
+        for i in 0..n
+            let at: i64 = i * OWNER_RECORD_BYTES
+            let uid: u32 = endian_read_u32_le(body, at + UID_AT)
+            let gid: u32 = endian_read_u32_le(body, at + GID_AT)
+            let key: u64 = endian_read_u64_le(body, at + KEY_AT)
+            self.entries[self.count + i] = Entry { key: key, owner: Owner { uid: uid, gid: gid } }
+        self.count += n
+        self.dirty = false
+        Ok(())

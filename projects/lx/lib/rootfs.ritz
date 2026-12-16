@@ -7,18 +7,27 @@
 # made once every file is written. A symlink that ends at a directory,
 # outside the root or at nothing is skipped and counted.
 import ritzlib.errno { Errno }
-import ritzlib.fs { chmod, hard_link, is_dir, is_file, mkdir_all, path_dirname, path_exists, path_join, unlink, write_file_bytes_mode }
+import ritzlib.fs {
+    chmod, hard_link, is_dir, is_file, mkdir_all, path_dirname, path_exists, path_join, rename,
+    unlink, write_file_bytes_mode,
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import squeeze.decompress { SqueezeError, gzip_decode }
 import squeeze.tar { TarEntry, TarError, TarKind, TarReader }
 
+import lib.owners {
+    is_owner_file, owner_key, Owner, OwnersError, OwnerTable, OWNERS_NAME, OWNERS_TEMP_GUEST_PATH,
+}
+
 # The most bytes a root archive may inflate to: the minirootfs is under 16 MiB.
 pub const ROOTFS_MAX_BYTES: i64 = 64 * 1024 * 1024
+# The owner table is lx's alone: rw-------.
+const OWNERS_FILE_MODE: i32 = 384
 # A chain of symlinks longer than this is a loop, as Linux's ELOOP judges it.
 pub const MAX_LINK_HOPS: i64 = 8
 
@@ -39,6 +48,8 @@ pub enum RootfsError
     Write(String, Errno)
     Link(String, Errno)
     Mode(String, Errno)         # a directory's mode could not be set
+    Owners(OwnersError)         # more owners than an island's table holds
+    Reserved(String)            # the entry names, or links to, lx's owner table
 
 impl RootfsError
     pub fn describe(self: @RootfsError) -> String
@@ -52,6 +63,8 @@ impl RootfsError
             Write(path, e) => format_into(@&out, "{path.as_view()}: cannot write: {e.message()}")
             Link(path, e) => format_into(@&out, "{path.as_view()}: cannot link: {e.message()}")
             Mode(path, e) => format_into(@&out, "{path.as_view()}: cannot set its mode: {e.message()}")
+            Reserved(path) => format_into(@&out, "{path.as_view()}: names lx's owner table")
+            Owners(_) => format_into(@&out, "the root archive has more files than lx can own")
         out
 
 # A link entry kept until the files it may name are written.
@@ -61,10 +74,14 @@ pub struct LinkEntry
 
 # Unpack the gzip-compressed tar `gz` under `root`, as unpack_rootfs does.
 pub fn unpack_rootfs_gz(gz: [u8], root: StrView) -> Result<Unpacked, RootfsError>
-    let tar: Vec<u8> = match gzip_decode(gz, ROOTFS_MAX_BYTES)
-        Ok(bytes) => bytes
-        Err(e) => return Err(RootfsError.Gzip(e))
+    let tar: Vec<u8> = inflate_rootfs(gz)?
     unpack_rootfs(@tar, root)
+
+# The tar inside the gzip-compressed root archive `gz`.
+pub fn inflate_rootfs(gz: [u8]) -> Result<Vec<u8>, RootfsError>
+    match gzip_decode(gz, ROOTFS_MAX_BYTES)
+        Ok(bytes) => Ok(bytes)
+        Err(e) => Err(RootfsError.Gzip(e))
 
 # Unpack the tar `archive` under `root`, making `root` if it is missing.
 # Directories and files first, in archive order (an existing file is replaced);
@@ -89,6 +106,7 @@ pub fn unpack_rootfs(archive: [u8], root: StrView) -> Result<Unpacked, RootfsErr
         let rel: String = match rootfs_path(entry.path.as_view())
             Some(p) => p
             None => return Err(RootfsError.Escapes(entry.path.clone()))
+        reserved_check(@entry)?
         match entry.kind
             Dir =>
                 make_dir(root, rel.as_view())?
@@ -132,6 +150,65 @@ pub fn unpack_rootfs(archive: [u8], root: StrView) -> Result<Unpacked, RootfsErr
             Ok(_) => pass
             Err(e) => return Err(RootfsError.Mode(dir_modes[i].path.clone(), e))
     Ok(done)
+
+# The owner of every entry of the tar `archive` that unpack_rootfs makes,
+# into `table`, keyed by its guest path. The number recorded. On Err the
+# table is empty.
+pub fn seed_owners(archive: [u8], table: @&OwnerTable) -> Result<i64, RootfsError>
+    table.clear()
+    var reader = TarReader.new(archive)
+    loop
+        let found: Option<TarEntry> = match reader.next()
+            Ok(f) => f
+            Err(e) =>
+                table.clear()
+                return Err(RootfsError.Archive(e))
+        let entry: TarEntry = match found
+            Some(e) => e
+            None => break
+        let rel: String = match rootfs_path(entry.path.as_view())
+            Some(p) => p
+            None =>
+                table.clear()
+                return Err(RootfsError.Escapes(entry.path.clone()))
+        match reserved_check(@entry)
+            Ok(_) => pass
+            Err(e) =>
+                table.clear()
+                return Err(e)
+        match entry.kind
+            Other(_) => continue
+            Dir | File | HardLink | Symlink => pass
+        var guest: String = string_from("/")
+        guest.push_str(rel.as_view())
+        let owner: Owner = Owner { uid: entry.uid as u32, gid: entry.gid as u32 }
+        match table.set(owner_key(guest.as_view()), owner)
+            Ok(_) => pass
+            Err(e) =>
+                table.clear()
+                return Err(RootfsError.Owners(e))
+    Ok(table.len())
+
+# Err(Reserved) when the entry is named as lx's owner table, or links to
+# a file that is: the guest must never reach the table.
+fn reserved_check(entry: @TarEntry) -> Result<(), RootfsError>
+    if is_owner_file(entry.path.as_view()) or is_owner_file(entry.link)
+        return Err(RootfsError.Reserved(entry.path.clone()))
+    Ok(())
+
+# Write `table` as the owner table of the island root `root`. It is
+# written aside and renamed into place, so no other name shares the file.
+pub fn write_owners(root: StrView, table: @OwnerTable) -> Result<(), Errno>
+    var bytes = vec_new<u8>()
+    for _ in 0..table.encoded_len()
+        bytes.push(0)
+    match table.write_to(span_from_vec(@bytes))
+        Some(_) => pass
+        None => unreachable("the buffer is encoded_len long")
+    let temp: String = path_join(root, OWNERS_TEMP_GUEST_PATH.skip(1))
+    let path: String = path_join(root, OWNERS_NAME)
+    write_file_bytes_mode(temp.as_view(), span_from_vec(@bytes), OWNERS_FILE_MODE)?
+    rename(temp.as_view(), path.as_view())
 
 # `path` relative to the root, normal: no empty, `.` or `..` component and no
 # leading `/` (an absolute path is taken from the root). "" is the root

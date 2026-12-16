@@ -1,0 +1,254 @@
+# An island's file owners: the table lxk keys by file identity, and its file.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import lib.owners {
+    is_owner_file, owner_key, Owner, OwnersError, OwnerTable, OWNER_CAP, OWNERS_FILE_MAX,
+    OWNERS_MAGIC,
+    OWNER_RECORD_BYTES,
+}
+
+var g_table: OwnerTable
+var g_again: OwnerTable
+
+const SHADOW_GID: u32 = 42
+
+fn shadow() -> Owner
+    Owner { uid: 0, gid: SHADOW_GID }
+
+[[test_helper]]
+fn owner_of(table: @OwnerTable, key: u64) -> Owner
+    match table.get(key)
+        Some(o) => o
+        None =>
+            assert false, "the file has an owner"
+            Owner { uid: 0xFFFF, gid: 0xFFFF }
+
+[[test_helper]]
+fn put(table: @&OwnerTable, key: u64, owner: Owner)
+    match table.set(key, owner)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the table takes the entry"
+
+# The table's file, as lxk writes it.
+[[test_helper]]
+fn encoded(table: @OwnerTable) -> Vec<u8>
+    var out = vec_new<u8>()
+    for _ in 0..table.encoded_len()
+        out.push(0)
+    let wrote: i64 = table.write_to(span_from_vec(@out)).unwrap_or(-1)
+    assert wrote == out.len, "the whole table is written"
+    out
+
+fn load_error(bytes: [u8]) -> Option<OwnersError>
+    match g_again.load(bytes)
+        Ok(_) => None
+        Err(e) => Some(e)
+
+[[test]]
+fn test_owner_key_is_the_guest_paths_identity() -> i32
+    assert owner_key("/etc/shadow") == owner_key("/etc/shadow"), "one path, one key"
+    assert owner_key("/etc/shadow") != owner_key("/etc/passwd"), "another path"
+    0
+
+[[test]]
+fn test_a_file_with_no_entry_has_no_owner_and_set_records_one() -> i32
+    g_table.clear()
+    let key: u64 = owner_key("/etc/shadow")
+    assert g_table.get(key).is_none(), "the default user owns it"
+    put(@&g_table, key, shadow())
+    assert owner_of(@g_table, key).gid == SHADOW_GID, "root:shadow"
+    put(@&g_table, key, Owner { uid: 70, gid: 70 })
+    assert owner_of(@g_table, key).uid == 70, "chown replaces it"
+    assert g_table.len() == 1, "one file, one entry"
+    0
+
+[[test]]
+fn test_rename_keeps_the_owner_and_replaces_the_target() -> i32
+    g_table.clear()
+    let from: u64 = owner_key("/var/lib/pg/new")
+    let to: u64 = owner_key("/var/lib/pg/old")
+    put(@&g_table, from, Owner { uid: 70, gid: 70 })
+    put(@&g_table, to, shadow())
+    g_table.rename(from, to)
+    assert g_table.get(from).is_none(), "the old name is gone"
+    assert owner_of(@g_table, to).uid == 70, "the file keeps its owner"
+    assert g_table.len() == 1, "the replaced file's entry is freed"
+    g_table.rename(owner_key("/nobody"), to)
+    assert g_table.get(to).is_none(), "a file with no entry replaces one that had"
+    0
+
+[[test]]
+fn test_forget_frees_the_entry() -> i32
+    g_table.clear()
+    let key: u64 = owner_key("/srv/f")
+    put(@&g_table, key, shadow())
+    put(@&g_table, owner_key("/srv/g"), shadow())
+    g_table.forget(key)
+    assert g_table.get(key).is_none(), "unlink drops it"
+    assert g_table.get(owner_key("/srv/g")).is_some(), "and only it"
+    assert g_table.len() == 1, "its slot is free"
+    g_table.forget(key)
+    assert g_table.len() == 1, "forgetting twice changes nothing"
+    0
+
+[[test]]
+fn test_a_full_table_refuses_a_new_file_but_not_a_known_one() -> i32
+    g_table.clear()
+    for i in 0..OWNER_CAP
+        put(@&g_table, i as u64, shadow())
+    match g_table.set(OWNER_CAP as u64, shadow())
+        Ok(_) =>
+            assert false, "no room"
+        Err(e) =>
+            match e
+                Full => pass
+                NotATable | Torn | TooLarge =>
+                    assert false, "Full"
+    put(@&g_table, 7, Owner { uid: 1, gid: 1 })
+    assert owner_of(@g_table, 7).uid == 1, "a known file still changes"
+    0
+
+[[test]]
+fn test_changes_mark_the_table_dirty_until_written() -> i32
+    g_table.clear()
+    assert not g_table.is_dirty(), "a cleared table"
+    put(@&g_table, 1, shadow())
+    assert g_table.is_dirty(), "set"
+    g_table.mark_written()
+    g_table.forget(2)
+    g_table.rename(3, 4)
+    assert not g_table.is_dirty(), "no entry changed"
+    g_table.rename(1, 5)
+    assert g_table.is_dirty(), "rename"
+    0
+
+[[test]]
+fn test_the_table_survives_its_file() -> i32
+    g_table.clear()
+    put(@&g_table, owner_key("/etc/shadow"), shadow())
+    put(@&g_table, owner_key("/var/lib/postgresql"), Owner { uid: 70, gid: 70 })
+    put(@&g_table, owner_key("/home/big"), Owner { uid: 0xFFFFFFFE, gid: 65534 })
+    let bytes: Vec<u8> = encoded(@g_table)
+    assert bytes.len == OWNERS_MAGIC.len + 3 * OWNER_RECORD_BYTES, "magic and three records"
+    match g_again.load(span_from_vec(@bytes))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file reads"
+    assert g_again.len() == 3, "every entry"
+    assert not g_again.is_dirty(), "a loaded table is clean"
+    assert owner_of(@g_again, owner_key("/etc/shadow")).gid == SHADOW_GID, "root:shadow"
+    assert owner_of(@g_again, owner_key("/var/lib/postgresql")).uid == 70, "postgres"
+    assert owner_of(@g_again, owner_key("/home/big")).uid == 0xFFFFFFFE, "a large uid"
+    assert owner_of(@g_again, owner_key("/home/big")).gid == 65534, "a large gid"
+    0
+
+[[test]]
+fn test_an_empty_table_is_only_its_magic() -> i32
+    g_table.clear()
+    let bytes: Vec<u8> = encoded(@g_table)
+    assert bytes.len == OWNERS_MAGIC.len, "the magic"
+    assert load_error(span_from_vec(@bytes)).is_none(), "reads back"
+    assert g_again.len() == 0, "no entries"
+    0
+
+[[test]]
+fn test_write_to_refuses_a_short_buffer() -> i32
+    g_table.clear()
+    put(@&g_table, 1, shadow())
+    var out: [23]u8
+    assert g_table.write_to(@out).is_none(), "one byte short"
+    0
+
+[[test]]
+fn test_load_refuses_what_is_not_a_table_and_leaves_it_empty() -> i32
+    g_table.clear()
+    put(@&g_table, 1, shadow())
+    var bytes: Vec<u8> = encoded(@g_table)
+    put(@&g_again, 9, shadow())
+    bytes.set(0, 'X')
+    assert is_not_a_table(load_error(span_from_vec(@bytes))), "the magic is wrong"
+    assert g_again.len() == 0, "nothing is kept"
+    assert is_not_a_table(load_error(span_from_vec(@bytes).slice(0, 3))), "shorter than the magic"
+    bytes.set(0, 'L')
+    bytes.push(0)
+    assert is_torn(load_error(span_from_vec(@bytes))), "a torn record"
+    0
+
+[[test]]
+fn test_load_refuses_more_records_than_the_table_holds() -> i32
+    var bytes = vec_new<u8>()
+    bytes.push_view(OWNERS_MAGIC)
+    for _ in 0..(OWNERS_FILE_MAX - OWNERS_MAGIC.len + OWNER_RECORD_BYTES)
+        bytes.push(0)
+    match load_error(span_from_vec(@bytes))
+        Some(e) =>
+            match e
+                TooLarge => pass
+                Full | NotATable | Torn =>
+                    assert false, "TooLarge"
+        None =>
+            assert false, "refused"
+    0
+
+fn is_not_a_table(got: Option<OwnersError>) -> bool
+    match got
+        Some(e) =>
+            match e
+                NotATable => true
+                Full | Torn | TooLarge => false
+        None => false
+
+fn is_torn(got: Option<OwnersError>) -> bool
+    match got
+        Some(e) =>
+            match e
+                Torn => true
+                Full | NotATable | TooLarge => false
+        None => false
+
+[[test]]
+fn test_the_file_reads_and_writes_in_runs() -> i32
+    g_table.clear()
+    for i in 0..5
+        put(@&g_table, owner_key("/f") +% (i as u64), Owner { uid: i as u32, gid: 7 })
+    var run: [32]u8
+    var whole = vec_new<u8>()
+    whole.push_view(OWNERS_MAGIC)
+    var from: i64 = 0
+    loop
+        let n: i64 = g_table.write_records(from, @run)
+        if n == 0
+            break
+        assert n <= 2, "two records fit a run"
+        let all: [u8] = @run
+        whole.push_span(all[0..n * OWNER_RECORD_BYTES])
+        from += n
+    let bytes: Vec<u8> = encoded(@g_table)
+    assert whole.len == bytes.len, "the runs are the file"
+    for i in 0..bytes.len
+        assert whole.get(i) == bytes.get(i), "byte for byte"
+    let file: [u8] = span_from_vec(@bytes)
+    assert g_again.load_magic(file[0..OWNERS_MAGIC.len]).is_ok(), "the magic"
+    let split: i64 = OWNERS_MAGIC.len + 3 * OWNER_RECORD_BYTES
+    assert g_again.load_records(file[OWNERS_MAGIC.len..split]).is_ok(), "a run"
+    assert g_again.load_records(file[split..file.len]).is_ok(), "the rest"
+    assert g_again.len() == 5, "every record"
+    assert owner_of(@g_again, owner_key("/f") +% 4).uid == 4, "the last"
+    assert g_table.write_records(5, @run) == 0, "nothing past the end"
+    assert g_table.write_records(-1, @run) == 0, "nor before the start"
+    0
+
+[[test]]
+fn test_is_owner_file_reserves_the_tables_names_in_any_directory() -> i32
+    assert is_owner_file("/.lx-owners"), "the table"
+    assert is_owner_file("/.lx-owners.new"), "the table being written"
+    assert is_owner_file("/srv/linked-root/.lx-owners"), "through a link to the root"
+    assert is_owner_file(".lx-owners"), "a relative name"
+    assert not is_owner_file("/.lx-owners2"), "a longer name"
+    assert not is_owner_file("/.lx-owners/x"), "a name below it"
+    assert not is_owner_file("/etc/shadow"), "any other file"
+    0
