@@ -2,8 +2,10 @@
 # The richtext gate: boot Indium with prismd and the editor as its one
 # client (`-- client=/test/richtext_boot FIXTURE /tmp/note.md`, init's
 # prismd boot). richtext_boot copies the fixture to /tmp, opens the editor on
-# the copy and says it is ready; tools/richtext_keys.py then types over QMP:
-# down to the paragraph, End, " Bold me", Left, Ctrl+B, Ctrl+S, Escape. When
+# the copy and says it is ready; tools/richtext_keys.py then types over QMP
+# an edit that bolds, italicises and underlines a word each, makes a block a
+# level-2 heading, continues a bulleted list, undoes one edit, saves with
+# Ctrl+S and closes with Escape. When
 # the editor closes, richtext_boot prints the saved file to the serial log,
 # which must equal test/fixtures/boot_note.expected.md byte for byte, and
 # the client and prismd must both exit 0.
@@ -162,4 +164,4 @@ if [ "$failed" -ne 0 ]; then
     echo "FAIL: $failed of $BOOTS richtext boot(s) failed"
     exit 1
 fi
-echo "PASS: $BOOTS richtext boot(s): typed, bolded a word, saved the expected Markdown"
+echo "PASS: $BOOTS richtext boot(s): styled, headed, listed, undid and saved the expected Markdown"

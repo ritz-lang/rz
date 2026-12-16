@@ -1,3 +1,8 @@
 # Notes
 
-Plain text here. Bold **me**
+*Plain* <u>text</u> here. Bold **me**
+
+## Section
+
+- one
+- two
