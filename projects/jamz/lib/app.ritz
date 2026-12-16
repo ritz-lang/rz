@@ -3,10 +3,10 @@
 # transport buttons beside the volume bar; then the playlist.
 #
 # The app owns the Player and the Deck. A control's message goes through
-# the deck to the Player, so the audio follows it at once. The host sends
-# Tick once a frame: it pumps one block and scrolls the title. The deck
-# plays into a ScopeSink in front of the host's sink, and the visualiser
-# shows its bars.
+# the deck to the Player, so the audio follows it at once. Its host sends
+# Pump as often as the sink needs topping up and Scroll at the title's own
+# rate, so the audio never waits for a frame. The deck plays into a
+# ScopeSink in front of the host's sink, and the visualiser shows its bars.
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -15,17 +15,17 @@ import hda_abi.pcm { PCM_RATE }
 import iris.core.geom { Length }
 import iris.core.style { Align }
 import iris.core.theme { Space, Surface, Tone, TypeRole }
-import iris.ui.app { App, Effect }
+import iris.ui.app { App, Effect, Preferred, Resize }
 import iris.ui.key { Key }
 import iris.ui.node { Node, Role, button, column, row, spacer, text }
 import iris.ui.window { Window, rows_around }
-import jamz.deck { Deck, DeckError }
+import jamz.deck { Deck, DeckError, Pumped }
 import jamz.face { clock, marquee, remaining }
 import jamz.player { Msg, Player }
 import jamz.scope { ScopeSink, SCOPE_LEVELS }
 import jamz.sink { PcmSink }
 import jamz.source { SourceError, TrackOpener, TrackSource }
-import jamz.transport { VOLUME_MAX }
+import jamz.transport { PlayState, VOLUME_MAX }
 
 # The seek bar's clickable steps across the track.
 pub const SEEK_STEPS: i64 = 20
@@ -54,7 +54,8 @@ pub enum Action
     SeekTo(i64)                 # a seek bar step, 0 until SEEK_STEPS
     SeekBy(i64)                 # seconds on, or back when negative
     VolumeBy(i64)               # percent up, or down when negative
-    Tick                        # a frame went by: pump a block, scroll
+    Pump                        # give the sink audio until it refuses more
+    Scroll                      # move the title on a character
     Close
 
 # The window over a Player whose tracks `O` opens as `S`, played into `K`.
@@ -63,6 +64,7 @@ pub struct JamzApp<S, O, K>
     deck: Deck<S, O, ScopeSink<K>>
     scrolled: i64               # characters the title has scrolled
     fault: Option<String>       # why the last control or pump failed
+    ended: bool                 # the playlist played out, and no control since
 
 impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
     # A window on `player`, stopped, playing through `opener` into `sink`
@@ -73,6 +75,7 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
             deck: Deck.new(opener, ScopeSink.new(sink, SCOPE_BARS), block_frames),
             scrolled: 0,
             fault: None,
+            ended: false,
         }
 
     # The playlist, transport and volume the window shows.
@@ -91,6 +94,26 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
     pub fn marquee_text(self: @JamzApp<S, O, K>) -> String
         marquee(self.current_title(), self.scrolled, MARQUEE_CHARS)
 
+    # The state in a few words, for a log to follow: why the deck failed;
+    # else `play <index> <title>`, `pause`, `end` once the playlist has
+    # played out, or `stop`.
+    pub fn status(self: @JamzApp<S, O, K>) -> String
+        var out: String = string_new()
+        match self.fault
+            Some(why) =>
+                out.push_str(why.as_view())
+                return out
+            None => pass
+        match self.player.transport.state
+            Playing =>
+                let index: i64 = match self.player.playlist.current()
+                    Some(i) => i
+                    None => unreachable("a player plays only its current track")
+                format_into(@&out, "play {index} {self.current_title()}")
+            Paused => out.push_str("pause")
+            Stopped => out.push_str(if self.ended then "end" else "stop")
+        out
+
     # The current track's title, or an empty view with none.
     fn current_title(self: @JamzApp<S, O, K>) -> StrView
         let index: i64 = match self.player.playlist.current()
@@ -101,15 +124,28 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
             None => ""
 
     fn control(self: @&JamzApp<S, O, K>, msg: Msg)
+        self.ended = false
         match self.deck.send(@&self.player, msg)
             Ok(_) => self.fault = None
             Err(e) => self.fault = Some(fault_text(self.current_title(), e))
 
-    fn tick(self: @&JamzApp<S, O, K>)
-        self.scrolled += 1
-        match self.deck.pump(@&self.player)
-            Ok(_) => pass
-            Err(e) => self.fault = Some(fault_text(self.current_title(), e))
+    # Pumps until the sink refuses a block or the deck has nothing to give.
+    # A playlist that runs out on the way has ended.
+    fn pump(self: @&JamzApp<S, O, K>)
+        let was_playing: bool = self.player.transport.is_playing()
+        loop
+            let pumped: Pumped = match self.deck.pump(@&self.player)
+                Ok(p) => p
+                Err(e) =>
+                    self.fault = Some(fault_text(self.current_title(), e))
+                    return
+            match pumped
+                Idle => break
+                Wrote(frames) =>
+                    if frames == 0
+                        break
+        if was_playing and self.player.transport.state == PlayState.Stopped
+            self.ended = true
 
     # The clock, the visualiser and the scrolling title on the dark well.
     fn display(self: @JamzApp<S, O, K>) -> Node<Action>
@@ -208,9 +244,21 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
             SeekTo(step) => self.control(Msg.Seek(transport.duration * step / SEEK_STEPS))
             SeekBy(seconds) => self.control(Msg.Seek(transport.position + seconds * PCM_RATE))
             VolumeBy(change) => self.control(Msg.SetVolume(self.player.volume.percent() + change))
-            Tick => self.tick()
+            Pump => self.pump()
+            Scroll =>
+                self.scrolled += 1
             Close => return Effect.Close
         Effect.None
+
+    fn resize(self: @JamzApp<S, O, K>) -> Resize
+        Resize.Free
+
+    fn preferred(self: @JamzApp<S, O, K>) -> Option<Preferred>
+        None
+
+    # Closing loses nothing: the window goes at once.
+    fn on_close(self: @JamzApp<S, O, K>) -> Option<Action>
+        None
 
 # One clickable segment of a slider, filled when `lit`.
 fn segment(lit: bool, pressed: Action) -> Node<Action>

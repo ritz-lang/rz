@@ -2,9 +2,10 @@
 #
 # A sink takes interleaved 48 kHz stereo s16 (transport.ritz). The device
 # sink writes into the HDA stream; FakeSink keeps every sample for a test,
-# and can refuse room or fail on purpose.
+# and can cap a write, stand for a ring that fills, or fail on purpose.
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { int_max, int_min }
 import ritzlib.option { Option }
 import ritzlib.pcm { pcm_error_message }
 import ritzlib.result { Result }
@@ -37,17 +38,27 @@ pub trait PcmSink
 pub struct FakeSink
     samples: Vec<i16>
     room: Option<i64>           # the most frames one write takes; None, no cap
+    ring: Option<i64>           # the frames the device can hold queued; None, no ring
+    plays: i64                  # frames the ring plays while a refused writer waits
+    queued: i64                 # frames in the ring, not yet played
+    refusals: i64               # writes the full ring took nothing from
     writes: i64                 # calls to write, taken or not
     fail: Option<SinkError>     # what every write fails with, when set
 
 impl FakeSink
     # A sink that takes all it is offered.
     pub fn new() -> FakeSink
-        FakeSink { samples: vec_new<i16>(), room: None, writes: 0, fail: None }
+        fake_sink(None, None, 0)
 
     # A sink that takes at most `frames` frames a write.
     pub fn with_room(frames: i64) -> FakeSink
-        FakeSink { samples: vec_new<i16>(), room: Some(frames), writes: 0, fail: None }
+        fake_sink(Some(frames), None, 0)
+
+    # A device ring of `frames` frames, starting empty. A write takes what
+    # fits; one that finds it full takes nothing, and the ring then plays
+    # `plays` frames: the wait a writer makes after a refusal.
+    pub fn with_ring(frames: i64, plays: i64) -> FakeSink
+        fake_sink(None, Some(frames), plays)
 
     # Fail every later write with `error`.
     pub fn fail_with(self: @&FakeSink, error: SinkError)
@@ -65,15 +76,53 @@ impl FakeSink
     pub fn writes(self: @FakeSink) -> i64
         self.writes
 
+    # The frames in the ring, not yet played; 0 without a ring.
+    pub fn queued(self: @FakeSink) -> i64
+        self.queued
+
+    # The writes a full ring took nothing from.
+    pub fn refusals(self: @FakeSink) -> i64
+        self.refusals
+
+    # The samples the next write may take: the cap and the ring's room.
+    fn space(self: @FakeSink, offered: i64) -> i64
+        var space: i64 = offered
+        match self.room
+            Some(frames) => space = int_min(space, frames * CHANNELS)
+            None => pass
+        match self.ring
+            Some(frames) => space = int_min(space, (frames - self.queued) * CHANNELS)
+            None => pass
+        space
+
+    # The ring is full: it plays while the writer waits.
+    fn refuse(self: @&FakeSink)
+        self.refusals += 1
+        self.queued = int_max(self.queued - self.plays, 0)
+
+fn fake_sink(room: Option<i64>, ring: Option<i64>, plays: i64) -> FakeSink
+    FakeSink {
+        samples: vec_new<i16>(),
+        room: room,
+        ring: ring,
+        plays: plays,
+        queued: 0,
+        refusals: 0,
+        writes: 0,
+        fail: None,
+    }
+
 impl PcmSink for FakeSink
     fn write(self: @&FakeSink, samples: [i16]) -> Result<i64, SinkError>
         self.writes += 1
         match self.fail
             Some(e) => return Err(e)
             None => pass
-        let cap: i64 = match self.room
-            Some(frames) => frames * CHANNELS
-            None => samples.len
-        let taken: i64 = if samples.len < cap then samples.len else cap
+        let taken: i64 = self.space(samples.len)
+        if taken == 0 and self.ring.is_some()
+            self.refuse()
+            return Ok(0)
         self.samples.push_span(samples[0..taken])
+        if self.ring.is_some()
+            self.queued += taken / CHANNELS
         Ok(taken)

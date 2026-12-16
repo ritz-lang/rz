@@ -1,12 +1,12 @@
 # jamz's main window driven through TestUi: the transport buttons, the seek
 # and volume bars, the playlist, the visualiser, the clock, the scrolling
-# title and the keys, played from ramps into a fake sink.
+# title, the keys and the status line, played from ramps into a fake ring.
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import hda_abi.pcm { PCM_RATE }
 import iris.core.geom { Rect, Size }
-import iris.ui.app { Effect }
+import iris.ui.app { App, Effect }
 import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.testui { TestUi }
@@ -33,10 +33,13 @@ const A_FIRST: i64 = 1000
 const A_FRAMES: i64 = 60 * PCM_RATE
 const B_FIRST: i64 = 5000
 const B_FRAMES: i64 = 2 * PCM_RATE
+const SHORT_FRAMES: i64 = 3 * BLOCK_FRAMES / 2
 const LONG_TITLE: StrView = "A Title Far Too Long For The Little Display"
 
-# The window on a player with "Alpha" and "Beta" queued, stopped.
-fn window() -> Window
+# The window on a player with "Alpha" and "Beta" queued, stopped, playing
+# into a ring of `ring_frames` frames that plays `plays` frames each time
+# the pump finds it full.
+fn window_over(ring_frames: i64, plays: i64) -> Window
     var shelf = RampShelf.new()
     shelf.put("/music/alpha.flac", A_FIRST, A_FRAMES)
     shelf.put("/music/beta.flac", B_FIRST, B_FRAMES)
@@ -44,9 +47,13 @@ fn window() -> Window
     player.add(Track.new("/music/alpha.flac", Some("Alpha")))
     player.add(Track.new("/music/beta.flac", Some("Beta")))
     TestUi.sized(
-        JamzApp.new(player, shelf, FakeSink.new(), BLOCK_FRAMES),
+        JamzApp.new(player, shelf, FakeSink.with_ring(ring_frames, plays), BLOCK_FRAMES),
         Size { width: SCREEN_W, height: SCREEN_H }
     )
+
+# The window over a ring a block long, so each pump hears one more block.
+fn window() -> Window
+    window_over(BLOCK_FRAMES, BLOCK_FRAMES)
 
 # Clicks the button named `name`; the test fails when there is none.
 [[test_helper]]
@@ -72,9 +79,23 @@ fn tap_segment(ui: @&Window, name: StrView, step: i64, count: i64)
     let segment: f32 = r.width / (count as f32)
     ui.tap(r.x + segment * (step as f32) + segment / 2.0, r.y + r.height / 2.0)
 
-fn tick(ui: @&Window, times: i64)
+fn pump(ui: @&Window, times: i64)
     for _ in 0..times
-        ui.ui_send(Action.Tick)
+        ui.ui_send(Action.Pump)
+
+fn scroll(ui: @&Window, times: i64)
+    for _ in 0..times
+        ui.ui_send(Action.Scroll)
+
+# The frames the sink has taken: what has played or is queued to.
+fn heard(ui: @Window) -> i64
+    ui.app().sink().frames()
+
+# Fails the calling test unless the status line reads `want`.
+[[test_helper]]
+fn says(ui: @Window, want: StrView)
+    let line: String = ui.app().status()
+    assert line.as_view().eq(want), "the status line"
 
 fn state(ui: @Window) -> PlayState
     ui.app().player().transport.state
@@ -106,38 +127,62 @@ fn test_the_window_has_every_control() -> i32
     0
 
 [[test]]
-fn test_play_loads_the_current_track_and_ticks_pump_it() -> i32
+fn test_play_loads_the_current_track_and_pumps_fill_the_ring() -> i32
     var ui = window()
     press_button(@&ui, "Play")
     assert state(@ui) == PlayState.Playing, "playing"
     assert ui.app().player().transport.duration == A_FRAMES, "the track loaded"
-    tick(@&ui, 3)
-    assert position(@ui) == 3 * BLOCK_FRAMES, "a block a tick"
+    pump(@&ui, 3)
+    assert heard(@ui) == 3 * BLOCK_FRAMES, "the block the ring played, a pump"
+    assert position(@ui) == 4 * BLOCK_FRAMES, "and the block it refused, waiting in the deck"
     let played = ui.app().sink().samples()
-    assert played.len == 3 * BLOCK_FRAMES * 2, "the sink took every block"
     assert played[0] == ramp_left(A_FIRST, 0), "from Alpha's first frame"
+    assert played[2 * BLOCK_FRAMES * 2] == ramp_left(A_FIRST, 2 * BLOCK_FRAMES), "with no gap"
+    0
+
+[[test]]
+fn test_a_pump_tops_the_ring_up_until_it_refuses() -> i32
+    var ui = window_over(3 * BLOCK_FRAMES, BLOCK_FRAMES)
+    press_button(@&ui, "Play")
+    pump(@&ui, 1)
+    assert heard(@ui) == 3 * BLOCK_FRAMES, "the whole ring in one pump"
+    assert ui.app().sink().refusals() == 1, "it stopped at the first refusal"
+    pump(@&ui, 1)
+    assert heard(@ui) == 4 * BLOCK_FRAMES, "the next tops up what played"
+    assert ui.app().sink().refusals() == 2, "and stops at its own refusal"
+    0
+
+[[test]]
+fn test_a_pump_while_stopped_moves_nothing() -> i32
+    var ui = window()
+    pump(@&ui, 3)
+    assert heard(@ui) == 0, "nothing plays before Play"
+    assert ui.app().sink().writes() == 0, "the sink is not asked"
     0
 
 [[test]]
 fn test_pause_stops_the_pump_and_play_resumes_where_it_was() -> i32
     var ui = window()
     press_button(@&ui, "Play")
-    tick(@&ui, 2)
+    pump(@&ui, 2)
     press_button(@&ui, "Pause")
     assert state(@ui) == PlayState.Paused, "paused"
-    tick(@&ui, 5)
-    assert position(@ui) == 2 * BLOCK_FRAMES, "nothing pumps while paused"
+    pump(@&ui, 5)
+    assert heard(@ui) == 2 * BLOCK_FRAMES, "nothing pumps while paused"
     press_button(@&ui, "Play")
     assert state(@ui) == PlayState.Playing, "resumed"
-    tick(@&ui, 1)
-    assert position(@ui) == 3 * BLOCK_FRAMES, "on from where it paused"
+    pump(@&ui, 1)
+    assert heard(@ui) == 3 * BLOCK_FRAMES, "on"
+    let played = ui.app().sink().samples()
+    let paused_at: i64 = 2 * BLOCK_FRAMES
+    assert played[paused_at * 2] == ramp_left(A_FIRST, paused_at), "from where it paused"
     0
 
 [[test]]
 fn test_stop_rewinds_and_empties_the_clock() -> i32
     var ui = window()
     press_button(@&ui, "Play")
-    tick(@&ui, 2)
+    pump(@&ui, 2)
     press_button(@&ui, "Stop")
     assert state(@ui) == PlayState.Stopped, "stopped"
     assert position(@ui) == 0, "rewound"
@@ -153,7 +198,7 @@ fn test_a_click_on_the_seek_bar_jumps_to_that_part_of_the_track() -> i32
     let target: i64 = A_FRAMES * half / SEEK_STEPS
     assert position(@ui) == target, "the clicked step"
     assert ui.find(Role.Status, "0:30").is_some(), "the clock follows"
-    tick(@&ui, 1)
+    pump(@&ui, 1)
     let played = ui.app().sink().samples()
     assert played[0] == ramp_left(A_FIRST, target), "the audio jumped too"
     0
@@ -185,7 +230,7 @@ fn test_next_and_previous_move_through_the_playlist() -> i32
     assert current(@ui) == 1, "Beta is current"
     assert ui.app().player().transport.duration == B_FRAMES, "and loaded"
     assert ui.find(Role.Heading, "Beta").is_some(), "its title shows"
-    tick(@&ui, 1)
+    pump(@&ui, 1)
     assert ui.app().sink().samples()[0] == ramp_left(B_FIRST, 0), "Beta plays"
     press_button(@&ui, "Previous")
     assert current(@ui) == 0, "Alpha again"
@@ -240,7 +285,7 @@ fn test_the_visualiser_shows_the_audio_only_while_it_plays() -> i32
     var ui = window()
     press_button(@&ui, "Play")
     assert not ui.app().visualiser_lit(), "dark before any audio"
-    tick(@&ui, 1)
+    pump(@&ui, 1)
     assert ui.app().visualiser_lit(), "the pumped block lights it"
     press_button(@&ui, "Pause")
     assert not ui.app().visualiser_lit(), "dark while paused"
@@ -256,7 +301,7 @@ fn test_the_clock_shows_elapsed_and_remaining_time() -> i32
     0
 
 [[test]]
-fn test_a_long_title_scrolls_on_each_tick() -> i32
+fn test_a_long_title_scrolls_a_character_a_scroll_and_plays_nothing() -> i32
     var shelf = RampShelf.new()
     shelf.put("long", A_FIRST, A_FRAMES)
     var player = Player.new()
@@ -267,8 +312,10 @@ fn test_a_long_title_scrolls_on_each_tick() -> i32
     )
     let before = ui.app().marquee_text()
     assert before.as_view().starts_with("A Title"), "from the start"
-    tick(@&ui, 2)
+    press_button(@&ui, "Play")
+    scroll(@&ui, 2)
     assert ui.app().marquee_text().as_view().starts_with("Title"), "two characters on"
+    assert ui.app().sink().writes() == 0, "a scroll pumps nothing"
     assert ui.find(Role.Heading, LONG_TITLE).is_some(), "named in full"
     0
 
@@ -304,4 +351,56 @@ fn test_the_close_button_and_escape_close_the_window() -> i32
         None =>
             assert false, "the window has a close button"
     assert ui.press(Key.Escape).closes(), "Escape"
+    0
+
+[[test]]
+fn test_the_status_names_the_track_playing_and_each_state() -> i32
+    var ui = window()
+    says(@ui, "stop")
+    press_button(@&ui, "Play")
+    says(@ui, "play 0 Alpha")
+    press_button(@&ui, "Pause")
+    says(@ui, "pause")
+    press_button(@&ui, "Next")
+    press_button(@&ui, "Play")
+    says(@ui, "play 1 Beta")
+    press_button(@&ui, "Stop")
+    says(@ui, "stop")
+    0
+
+[[test]]
+fn test_the_status_says_end_once_the_playlist_has_played_out() -> i32
+    var shelf = RampShelf.new()
+    shelf.put("/music/short.wav", A_FIRST, SHORT_FRAMES)
+    var player = Player.new()
+    player.add(Track.new("/music/short.wav", None))
+    var ui: Window = TestUi.sized(
+        JamzApp.new(player, shelf, FakeSink.new(), BLOCK_FRAMES),
+        Size { width: SCREEN_W, height: SCREEN_H }
+    )
+    press_button(@&ui, "Play")
+    says(@ui, "play 0 short")
+    pump(@&ui, 1)
+    assert heard(@ui) == SHORT_FRAMES, "a sink with room hears the whole track in one pump"
+    says(@ui, "end")
+    press_button(@&ui, "Play")
+    says(@ui, "play 0 short")
+    0
+
+[[test]]
+fn test_the_status_says_why_the_deck_failed() -> i32
+    var player = Player.new()
+    player.add(Track.new("/music/missing.flac", Some("Missing")))
+    var ui: Window = TestUi.sized(
+        JamzApp.new(player, RampShelf.new(), FakeSink.new(), BLOCK_FRAMES),
+        Size { width: SCREEN_W, height: SCREEN_H }
+    )
+    press_button(@&ui, "Play")
+    says(@ui, "Missing would not open")
+    0
+
+[[test]]
+fn test_a_close_request_closes_the_window_at_once() -> i32
+    let ui = window()
+    assert ui.app().on_close().is_none(), "nothing to save: no prompt"
     0
