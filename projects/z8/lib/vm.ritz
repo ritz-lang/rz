@@ -69,7 +69,7 @@ import lib.regexp_calls {
 }
 import lib.builtin.string { StringOp }
 import lib.builtin.string_methods { string_run }
-import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
+import lib.bytecode { ConstructorKind, Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
@@ -928,6 +928,9 @@ fn family_of(op: Opcode) -> Family
         Opcode.MakeMethod => Family.Load
         Opcode.LoadHomeObject => Family.Load
         Opcode.DirectEval => Family.Call
+        Opcode.LoadNewTarget => Family.Load
+        Opcode.SuperConstruct => Family.Binding
+        Opcode.DerivedResult => Family.Binding
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -1076,6 +1079,7 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         Opcode.Move => get_reg(s, f, insn.b as i64)?
         Opcode.LoadThis => s.stack[f].this
         Opcode.LoadCallee => s.stack[f].callee
+        Opcode.LoadNewTarget => s.stack[f].new_target.unwrap_or(Value.from_undefined())
         Opcode.MakeClosure => make_closure_at(s, f, code_index, insn.b as i64)?
         Opcode.CreateArguments => arguments_object(s, f, insn.b != 0)?
         Opcode.ArgumentsArray => arguments_array(s, f, insn.b as i64)?
@@ -1083,11 +1087,8 @@ fn load_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
             let home: HeapHandle = object_handle(get_reg(s, f, insn.c as i64)?)?
             make_function_at(s, f, code_index, insn.b as i64, Some(home))?
         Opcode.LoadHomeObject =>
-            match s.functions.resolve(s.stack[f].callee)
-                Some(info) =>
-                    match info.home_object
-                        Some(home) => Value.from_object(home)
-                        None => Value.from_undefined()
+            match frame_home_object(s, f)?
+                Some(home) => Value.from_object(home)
                 None => Value.from_undefined()
         _ => return Err(internal("a load step was handed another opcode"))
     set_reg(s, f, a, v)
@@ -1406,7 +1407,60 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
                 return Ok(())
             let current: i64 = current_scope(s, f)?
             scope_try(s, s.scopes.map_parameter(current, c, get_reg(s, f, a)?, b))
+        Opcode.SuperConstruct => super_construct(s, f, a, b, c)
+        Opcode.DerivedResult => derived_result(s, f, a, b, c)
         _ => Err(internal("a binding step was handed another opcode"))
+
+const DERIVED_RESULT_NOT_OBJECT: StrView = "Derived constructors return an object or undefined"
+const DERIVED_THIS_UNBOUND: StrView = "A derived constructor must call super() before it returns"
+
+# A derived constructor's return value in register `reg` of frame `f`, made
+# what `new` gives back: an object stays, undefined becomes the `this` at
+# `depth`, `slot`, which `super(...)` must have bound, and anything else is
+# a TypeError.
+fn derived_result<H: Host>(s: @&VmState<H>, f: i64, reg: i64, depth: i64,
+                           slot: i64) -> Result<(), Abrupt>
+    let value: Value = get_reg(s, f, reg)?
+    if value.tag == ValueTag.Object
+        return Ok(())
+    if value.tag != ValueTag.Undefined
+        return Err(raise(s, ErrorClass.TypeError, DERIVED_RESULT_NOT_OBJECT))
+    let current: i64 = current_scope(s, f)?
+    let held: Held = match s.scopes.load(current, depth, slot)
+        Ok(found) => found
+        Err(cause) =>
+            if cause == ScopeError.TemporalDeadZone
+                return Err(raise(s, ErrorClass.ReferenceError, DERIVED_THIS_UNBOUND))
+            return Err(scope_abrupt(s, cause))
+    let this: Value = match held
+        Held.Value(found) => found
+        Held.Parameter(link) => parameter_of(s, link)?
+    set_reg(s, f, reg, this)
+
+# `super(...)` at frame `f`: registers `first`.. hold the derived
+# constructor, its new.target and an array of the arguments. Construct the
+# derived constructor's parent for that new.target, bind the result as the
+# `this` at `depth`, `slot` and leave it in `first`.
+fn super_construct<H: Host>(s: @&VmState<H>, f: i64, first: i64, depth: i64,
+                            slot: i64) -> Result<(), Abrupt>
+    let derived: HeapHandle = object_handle(get_reg(s, f, first)?)?
+    let new_target: Value = get_reg(s, f, first + 1)?
+    let list: HeapHandle = object_handle(get_reg(s, f, first + 2)?)?
+    let parent: Value = match realm_try(s, s.realm.object_prototype_of(derived))?
+        Some(found) => Value.from_object(found)
+        None => Value.from_null()
+    if not is_constructor(s, parent)
+        return Err(raise(s, ErrorClass.TypeError, "Super constructor is not a constructor"))
+    var args: Vec<Value> = vec_new<Value>()
+    let count: i64 = realm_try(s, s.realm.object_array_length(list))?
+    for i in 0..count
+        args.push(realm_try(s, s.realm.object_get_element(list, i))?)
+    let made: Value = construct_value_for(s, parent, span_from_vec<Value>(@args), new_target)?
+    let current: i64 = current_scope(s, f)?
+    match s.scopes.bind_once(current, depth, slot, made)
+        Ok(_) => pass
+        Err(cause) => return Err(scope_abrupt(s, cause))
+    set_reg(s, f, first, made)
 
 # Pop the top frame and either deliver its value to the caller's register or,
 # when it is the `base` frame, finish the loop with it. A constructor's
@@ -1565,6 +1619,9 @@ fn push_closure<H: Host>(s: @&VmState<H>, spec: CallSpec,
         NativeConstructor => return Err(internal("no host function is bound"))
     if s.stack.len >= s.max_depth
         return Err(raise(s, ErrorClass.RangeError, "Maximum call stack size exceeded"))
+    if spec.new_target.is_none() and is_class_constructor(s, info.code)
+        return Err(raise(s, ErrorClass.TypeError,
+                         "Class constructor cannot be invoked without 'new'"))
     var frame_this: Value = spec.this
     if info.kind == FunctionKind.Arrow
         frame_this = info.this
@@ -1782,18 +1839,65 @@ fn construct_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64,
         CallOutcome.Pushed => Ok(())
         CallOutcome.Done(v) => set_reg(s, f, callee_reg, v)
 
+# [[Construct]] of `callee` for `new_target`, the constructor `new` named:
+# the object made takes its prototype from `new_target`. `super(...)` is the
+# path where the two differ.
+fn construct_value_for<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
+                                new_target: Value) -> Result<Value, Abrupt>
+    let base: i64 = s.stack.len
+    match construct_call_for(s, callee, args, 0, new_target)?
+        CallOutcome.Done(v) => Ok(v)
+        CallOutcome.Pushed => run_nested(s, base)
+
 # Start constructing `callee`: run a builtin constructor at once, or push the
 # compiled constructor's frame, its result bound for register `ret` of the
 # frame below.
 fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                            ret: i64) -> Result<CallOutcome, Abrupt>
+    construct_call_for(s, callee, args, ret, callee)
+
+# True when compiled code `code` is a class constructor, which only `new`
+# runs.
+fn is_class_constructor<H: Host>(s: @VmState<H>, code: i64) -> bool
+    match s.functions.code_at(code)
+        Some(function) =>
+            match function.constructor_kind()
+                ConstructorKind.Plain => false
+                ConstructorKind.ClassBase | ConstructorKind.ClassDerived => true
+        None => false
+
+# The prototype an object constructed for `new_target` gets: its `prototype`
+# when that is an object, else `fallback`.
+fn constructed_prototype<H: Host>(s: @&VmState<H>, new_target: Value,
+                          fallback: Option<HeapHandle>) -> Result<Option<HeapHandle>, Abrupt>
+    let proto_value: Value = get_value(s, new_target, s.keys.prototype)?
+    if proto_value.tag == ValueTag.Object
+        return Ok(Some(proto_value.payload))
+    Ok(fallback)
+
+# Give `made`, what a builtin constructor returned, the prototype
+# `new_target` asks for when it is not the builtin itself.
+fn adopt_new_target<H: Host>(s: @&VmState<H>, made: Value, callee: Value,
+                             new_target: Value) -> Result<Value, Abrupt>
+    if made.tag != ValueTag.Object or strictly_equal(s, callee, new_target)
+        return Ok(made)
+    let current: Option<HeapHandle> = realm_try(s, s.realm.object_prototype_of(made.payload))?
+    let proto: Option<HeapHandle> = constructed_prototype(s, new_target, current)?
+    realm_try(s, s.realm.object_set_prototype(made.payload, proto))?
+    Ok(made)
+
+fn construct_call_for<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
+                               ret: i64, new_target: Value) -> Result<CallOutcome, Abrupt>
     match s.realm.bound_slots(callee)
         Some(slots) =>
             if not is_constructor(s, slots.target)
                 return Err(not_constructor(s, callee))
             var all: Vec<Value> = vec_new<Value>()
             bound_arguments_into(s, slots, args, @&all)?
-            return construct_call(s, slots.target, span_from_vec<Value>(@all), ret)
+            var target_new: Value = new_target
+            if strictly_equal(s, callee, new_target)
+                target_new = slots.target
+            return construct_call_for(s, slots.target, span_from_vec<Value>(@all), ret, target_new)
         None => pass
     match s.natives.find(callee)
         Some(native) =>
@@ -1803,7 +1907,8 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                         return Err(not_constructor(s, callee))
                 None => pass
             if is_date_native(native)
-                return Ok(CallOutcome.Done(date_new(s, args)?))
+                let date: Value = date_new(s, args)?
+                return Ok(CallOutcome.Done(adopt_new_target(s, date, callee, new_target)?))
             match native
                 Native.FunctionPrototype => return Err(not_constructor(s, callee))
                 _ => pass
@@ -1816,24 +1921,28 @@ fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                 _ => run_native(s, native, Value.from_undefined(), args)?
             if wraps_when_constructed(native)
                 let wrapper: HeapHandle = realm_try(s, s.realm.to_object(made))?
-                return Ok(CallOutcome.Done(Value.from_object(wrapper)))
-            return Ok(CallOutcome.Done(made))
+                let wrapped: Value = Value.from_object(wrapper)
+                return Ok(CallOutcome.Done(adopt_new_target(s, wrapped, callee, new_target)?))
+            return Ok(CallOutcome.Done(adopt_new_target(s, made, callee, new_target)?))
         None => pass
     let info: ClosureInfo = match s.functions.resolve(callee)
         Some(found) => found
         None => return Err(not_constructor(s, callee))
     if not info.kind.can_construct()
         return Err(not_constructor(s, callee))
-    let proto_value: Value = get_value(s, callee, s.keys.prototype)?
-    var proto: Option<HeapHandle> = s.realm.object_prototype()
-    if proto_value.tag == ValueTag.Object
-        proto = Some(proto_value.payload)
-    let created: HeapHandle = realm_try(s, s.realm.new_object_with(proto))?
+    var this: Value = Value.from_undefined()
+    match s.functions.code_at(info.code)
+        Some(function) =>
+            if function.constructor_kind() != ConstructorKind.ClassDerived
+                let proto: Option<HeapHandle> = constructed_prototype(s, new_target,
+                                                                      s.realm.object_prototype())?
+                this = Value.from_object(realm_try(s, s.realm.new_object_with(proto))?)
+        None => return Err(internal("the function names no compiled code"))
     let spec: CallSpec = CallSpec {
         callee: callee,
         args: args,
-        this: Value.from_object(created),
-        new_target: Some(callee),
+        this: this,
+        new_target: Some(new_target),
         ret: ret
     }
     push_call(s, spec)
@@ -2165,10 +2274,34 @@ fn new_function_value<H: Host>(s: @&VmState<H>, bound: BoundCode) -> Result<Valu
 
 # MakeClosure: function `index` of the running program, closed over the
 # frame's current scope. An arrow reads `this` through that scope, from its
-# enclosing function's binding, so its closure captures no `this` of its own.
+# enclosing function's binding, so its closure captures no `this` of its own;
+# it reads `super` through its enclosing function's home object.
 fn make_closure_at<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
                             index: i64) -> Result<Value, Abrupt>
-    make_function_at(s, f, code_index, index, None)
+    if code_index < 0 or code_index >= s.program_base.len
+        return Err(internal("the frame's code has no program"))
+    let lexical: bool = match s.functions.code_at(s.program_base[code_index] + index)
+        Some(found) => found.has_lexical_this()
+        None => return Err(internal("MakeClosure names no function"))
+    let home: Option<HeapHandle> = if lexical then frame_home_object(s, f)? else None
+    make_function_at(s, f, code_index, index, home)
+
+# The object `super` reads through in frame `f`: its function's home object,
+# or for a class constructor the prototype object of its class.
+fn frame_home_object<H: Host>(s: @&VmState<H>, f: i64) -> Result<Option<HeapHandle>, Abrupt>
+    let callee: Value = s.stack[f].callee
+    let info: ClosureInfo = match s.functions.resolve(callee)
+        Some(found) => found
+        None => return Ok(None)
+    match info.home_object
+        Some(home) => return Ok(Some(home))
+        None => pass
+    if not is_class_constructor(s, info.code)
+        return Ok(None)
+    let proto: Value = get_value(s, callee, s.keys.prototype)?
+    if proto.tag != ValueTag.Object
+        return Ok(None)
+    Ok(Some(proto.payload))
 
 # The function value for function `index` of the frame's program, closed
 # over the frame's scope; a method's `home` is the object `super` reads
@@ -2782,6 +2915,8 @@ fn scope_abrupt<H: Host>(s: @&VmState<H>, cause: ScopeError) -> Abrupt
             raise(s, ErrorClass.TypeError, "Assignment to constant variable.")
         ScopeError.AssignToReadOnly =>
             raise(s, ErrorClass.TypeError, "Assignment to constant variable.")
+        ScopeError.AlreadyInitialized =>
+            raise(s, ErrorClass.ReferenceError, "Super constructor may only be called once")
 
 fn object_handle(v: Value) -> Result<HeapHandle, Abrupt>
     if v.tag != ValueTag.Object

@@ -30,6 +30,32 @@ directory:
     projects/z8/build/debug/z8 --test262 --engine projects/z8/build/debug/z8 \
         --dir built-ins/Boolean --jobs 32 --quiet --json boolean.json
 
+## `language/statements`: derived constructors, run 2026-12-16
+
+Run from the branch `ritz-task-6509` on base `47d008bcb`, test262 pin
+`0b1abd5e`, `--jobs 4`, the debug build.
+
+**1311 of the 1430 feature-free tests in `language/statements` pass
+(91.7%), up from 1245 (87.1%) on the base; 2589 of all 9132 tests run
+pass.** No test that passed on the base fails, here or in
+`language/expressions`, `language/arguments-object`, `language/eval-code`,
+`language/function-code`, `built-ins/Object`, `built-ins/Array`,
+`built-ins/Function`, `built-ins/Error` or `built-ins/NativeErrors`.
+
+What changed: a derived class's constructor starts with `this` unbound;
+`super(...)` constructs the parent for the derived constructor's new.target
+and binds the result once; the constructor's result is an object, or `this`
+for undefined, else a TypeError; calling a class constructor without `new`
+is a TypeError; builtin constructors honour new.target, so `class E extends
+Error` and `extends Array` make instances of the subclass; `extends null`;
+`super.x` in accessors, constructors and arrows.
+
+The largest remaining causes among the feature-free failures: async tests
+that need a job queue (19), early errors the validator does not report (8
+negative tests that run), ES2015 syntax the parser refuses (9 "unexpected
+token"), and builtins z8 does not have (`Symbol`, `Map`, `Set`, `Promise`,
+typed arrays).
+
 ## The small directories at ritz-task-6516 (#6516), run 2026-12-16
 
 Run from the branch `ritz-task-6516` on base `47d008bcb`, test262 pin
