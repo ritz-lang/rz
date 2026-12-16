@@ -1,0 +1,324 @@
+# prism-wm's Desk: each chord, and the toplevels it tiles, as the messages
+# prismd would receive.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import api.display_protocol { ClientMessage, SurfaceAssign, SurfacePlace }
+import input.chords { ChordAction }
+import types.hints { SizeHints }
+import types.rect { Rect, Size }
+import wm.layout { Preset }
+import wm.splits { SplitDir }
+import wmd.desk { Chorded, Desk }
+
+const SCREEN_W: u32 = 1600
+const SCREEN_H: u32 = 900
+const APP: u32 = 7
+
+[[test_helper]]
+fn desk() -> Desk
+    Desk.new(Rect.full(SCREEN_W, SCREEN_H))
+
+# What one reply of the Desk sends prismd, drained into copies.
+struct Sent
+    kinds: Vec<Kind>                # each message's kind, in order
+    places: Vec<SurfacePlace>
+    assigns: Vec<SurfaceAssign>
+    switches: Vec<u32>              # each SwitchTo's desktop
+    focused: u32                    # the surface focused last; 0 for none
+
+enum Kind
+    Place
+    Assign
+    Focus
+    Switch
+    Other
+
+impl Sent
+    fn count(self: @Sent, kind: Kind) -> i64
+        var n: i64 = 0
+        for i in 0..self.kinds.len()
+            if self.kinds.get(i) == kind
+                n += 1
+        n
+
+    # How many surfaces are assigned and not drawn.
+    fn hidden(self: @Sent) -> i64
+        var n: i64 = 0
+        for i in 0..self.assigns.len()
+            if not self.assigns.get(i).visible
+                n += 1
+        n
+
+    fn first(self: @Sent) -> Kind
+        if self.kinds.len() == 0 then Kind.Other else self.kinds.get(0)
+
+    # The rect `surface` of APP is placed at, or None.
+    fn rect_of(self: @Sent, surface: u32) -> Option<Rect>
+        for i in 0..self.places.len()
+            let p: SurfacePlace = self.places.get(i)
+            if p.surface == surface
+                return Some(p.rect)
+        None
+
+[[test_helper]]
+fn drain(out: Vec<ClientMessage>) -> Sent
+    var left: Vec<ClientMessage> = out
+    var sent: Sent = Sent {
+        kinds: vec_new<Kind>(),
+        places: vec_new<SurfacePlace>(),
+        assigns: vec_new<SurfaceAssign>(),
+        switches: vec_new<u32>(),
+        focused: 0,
+    }
+    while left.len() > 0
+        match left.remove(0)
+            ClientMessage.Place(p) =>
+                sent.kinds.push(Kind.Place)
+                sent.places.push(p)
+            ClientMessage.Assign(a) =>
+                sent.kinds.push(Kind.Assign)
+                sent.assigns.push(a)
+            ClientMessage.FocusSurface(f) =>
+                sent.kinds.push(Kind.Focus)
+                sent.focused = f.surface
+            ClientMessage.SwitchTo(s) =>
+                sent.kinds.push(Kind.Switch)
+                sent.switches.push(s.desktop)
+            _ => sent.kinds.push(Kind.Other)
+    sent
+
+# `surface` of APP mapped on `d`.
+[[test_helper]]
+fn map(d: @&Desk, surface: u32) -> Sent
+    drain(d.mapped(APP, surface))
+
+# What a chord sends; the chord must not ask for a terminal.
+[[test_helper]]
+fn sent(d: @&Desk, action: ChordAction) -> Sent
+    match d.chord(action)
+        Chorded.Send(out) => drain(out)
+        Chorded.Terminal(_) =>
+            assert false, "a chord that sends"
+            drain(vec_new<ClientMessage>())
+        Chorded.Ignored =>
+            assert false, "a chord the Desk owns"
+            drain(vec_new<ClientMessage>())
+
+# Where `out` places `surface`; the test fails when it does not.
+[[test_helper]]
+fn rect(out: @Sent, surface: u32) -> Rect
+    match out.rect_of(surface)
+        Some(r) => r
+        None =>
+            assert false, "the surface is placed"
+            Rect.full(0, 0)
+
+[[test]]
+fn test_alt_enter_asks_for_a_terminal_beside_and_alt_shift_enter_below() -> i32
+    var d: Desk = desk()
+    match d.chord(ChordAction.NewTerminal)
+        Chorded.Terminal(dir) =>
+            assert dir == SplitDir.Columns, "Alt+Enter splits beside"
+        _ =>
+            assert false, "Alt+Enter asks for a terminal"
+    match d.chord(ChordAction.NewTerminalBelow)
+        Chorded.Terminal(dir) =>
+            assert dir == SplitDir.Rows, "Alt+Shift+Enter splits below"
+        _ =>
+            assert false, "Alt+Shift+Enter asks for a terminal"
+    0
+
+[[test]]
+fn test_the_asked_terminals_pane_fills_the_screen_and_takes_the_focus() -> i32
+    var d: Desk = desk()
+    let _ask = d.chord(ChordAction.NewTerminal)
+    let out: Sent = map(@&d, 1)
+    let r: Rect = rect(@out, 1)
+    assert r.width == SCREEN_W and r.height == SCREEN_H, "one pane fills the screen"
+    assert out.count(Kind.Assign) == 1, "assigned to its desktop"
+    assert out.focused == 1, "the keyboard goes to it"
+    0
+
+[[test]]
+fn test_alt_enter_twice_tiles_two_columns() -> i32
+    var d: Desk = desk()
+    let _a = d.chord(ChordAction.NewTerminal)
+    let _first = map(@&d, 1)
+    let _b = d.chord(ChordAction.NewTerminal)
+    let out: Sent = map(@&d, 2)
+    let left: Rect = rect(@out, 1)
+    let right: Rect = rect(@out, 2)
+    assert right.x > left.x, "the new pane is to the right"
+    assert left.y == right.y, "side by side"
+    assert out.focused == 2, "the new pane has the keyboard"
+    0
+
+[[test]]
+fn test_alt_shift_enter_tiles_the_new_pane_below() -> i32
+    var d: Desk = desk()
+    let _a = d.chord(ChordAction.NewTerminal)
+    let _first = map(@&d, 1)
+    let _b = d.chord(ChordAction.NewTerminalBelow)
+    let out: Sent = map(@&d, 2)
+    let top: Rect = rect(@out, 1)
+    let low: Rect = rect(@out, 2)
+    assert low.y > top.y, "the new pane is below"
+    assert top.x == low.x, "one column"
+    0
+
+[[test]]
+fn test_alt_space_cycles_tiled_vsplit_hsplit_bento_full() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    let vsplit: Sent = sent(@&d, ChordAction.CycleLayout)
+    assert rect(@vsplit, 2).x > rect(@vsplit, 1).x, "vsplit: side by side"
+    let hsplit: Sent = sent(@&d, ChordAction.CycleLayout)
+    assert rect(@hsplit, 2).y > rect(@hsplit, 1).y, "hsplit: stacked"
+    assert rect(@hsplit, 2).x == rect(@hsplit, 1).x, "hsplit: one column"
+    let bento: Sent = sent(@&d, ChordAction.CycleLayout)
+    assert rect(@bento, 2).x > rect(@bento, 1).x, "bento: two panes side by side"
+    let full: Sent = sent(@&d, ChordAction.CycleLayout)
+    assert full.count(Kind.Assign) == 2, "both panes stay assigned"
+    assert full.count(Kind.Place) == 1, "only the focused pane is placed"
+    assert rect(@full, 2).width == SCREEN_W, "it fills the screen"
+    assert full.hidden() == 1, "the other is not drawn"
+    0
+
+[[test]]
+fn test_alt_bracket_moves_the_focus_and_alt_shift_tab_moves_it_back() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    let next: Sent = sent(@&d, ChordAction.NextPane)
+    assert next.focused == 1, "next wraps to the first pane"
+    let previous: Sent = sent(@&d, ChordAction.PrevPane)
+    assert previous.focused == 2, "previous goes back"
+    0
+
+[[test]]
+fn test_alt_shift_brackets_reorder_the_focused_pane_and_stop_at_the_ends() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    let _focus_first = sent(@&d, ChordAction.NextPane)
+    let later: Sent = sent(@&d, ChordAction.MovePaneLater)
+    assert rect(@later, 1).x > rect(@later, 2).x, "pane 1 moved right of pane 2"
+    assert later.focused == 1, "it keeps the focus"
+    let at_end: Sent = sent(@&d, ChordAction.MovePaneLater)
+    assert at_end.kinds.len() == 0, "the order does not wrap"
+    let earlier: Sent = sent(@&d, ChordAction.MovePaneEarlier)
+    assert rect(@earlier, 1).x < rect(@earlier, 2).x, "and back"
+    0
+
+[[test]]
+fn test_alt_digit_switches_desktops_once_and_the_panes_follow() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let out: Sent = sent(@&d, ChordAction.Desktop3)
+    assert d.active() == 2, "Alt+3 shows desktop 3"
+    assert out.first() == Kind.Switch, "the switch goes first"
+    assert out.switches.get(0) == 2, "the switch names desktop 3"
+    assert out.count(Kind.Place) == 0, "desktop 3 is empty"
+    let again: Sent = sent(@&d, ChordAction.Desktop3)
+    assert again.kinds.len() == 0, "the desktop already shown sends nothing"
+    let tail: Sent = map(@&d, 2)
+    assert tail.count(Kind.Assign) == 1, "the new pane is assigned"
+    assert tail.assigns.get(0).desktop == 2, "to desktop 3"
+    let back: Sent = sent(@&d, ChordAction.Desktop1)
+    assert back.count(Kind.Switch) == 1, "Alt+1 switches back"
+    assert back.focused == 1, "desktop 1's pane has the keyboard again"
+    0
+
+[[test]]
+fn test_each_desktop_chord_names_its_desktop() -> i32
+    var d: Desk = desk()
+    let chords: [10]ChordAction = [
+        ChordAction.Desktop2, ChordAction.Desktop3, ChordAction.Desktop4,
+        ChordAction.Desktop5, ChordAction.Desktop6, ChordAction.Desktop7,
+        ChordAction.Desktop8, ChordAction.Desktop9, ChordAction.Desktop10,
+        ChordAction.Desktop1,
+    ]
+    for i in 0..10
+        let out: Sent = sent(@&d, chords[i])
+        assert out.count(Kind.Switch) == 1, "one switch per chord"
+        let want: i64 = (i + 1) % 10
+        assert d.active() == want, "the chord's desktop is shown"
+    0
+
+[[test]]
+fn test_a_closed_pane_hands_the_screen_to_the_survivor() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    let out: Sent = drain(d.gone(APP, 2))
+    let r: Rect = rect(@out, 1)
+    assert r.width == SCREEN_W, "the survivor fills the screen"
+    assert out.focused == 1, "and has the keyboard"
+    assert d.shown_panes() == 1, "one pane left"
+    0
+
+[[test]]
+fn test_a_fixed_size_toplevel_floats_centred() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let out: Sent = drain(d.hinted(APP, 1, SizeHints.fixed(Size.new(272, 356))))
+    let r: Rect = rect(@out, 1)
+    assert r.width == 272 and r.height == 356, "its preferred size"
+    assert r.x == 664 and r.y == 272, "centred"
+    0
+
+[[test]]
+fn test_the_launcher_resize_and_quit_chords_are_not_the_desks() -> i32
+    var d: Desk = desk()
+    match d.chord(ChordAction.ToggleLauncher)
+        Chorded.Ignored => pass
+        _ =>
+            assert false, "the launcher is the WM's own"
+    match d.chord(ChordAction.Quit)
+        Chorded.Ignored => pass
+        _ =>
+            assert false, "quit is the session's"
+    0
+
+[[test]]
+fn test_the_desk_names_its_panes_focus_and_layout() -> i32
+    var d: Desk = desk()
+    assert d.focused().is_none(), "an empty desktop focuses nothing"
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    assert d.tiles(APP, 1) and d.tiles(APP, 2), "both panes are tiled"
+    assert not d.tiles(APP, 9), "a surface never mapped is not"
+    match d.focused()
+        Some(f) =>
+            assert f.client == APP and f.surface == 2, "the newest pane has the keyboard"
+        None =>
+            assert false, "a focused pane"
+    assert d.preset() == Preset.Tiled, "a new desktop is tiled"
+    let _cycled = sent(@&d, ChordAction.CycleLayout)
+    assert d.preset() == Preset.Vsplit, "Alt+Space goes to vsplit"
+    let _gone = d.gone(APP, 2)
+    assert not d.tiles(APP, 2), "a gone pane is untiled"
+    0
+
+[[test]]
+fn test_a_pane_mapped_twice_is_tiled_once() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let again: Sent = map(@&d, 1)
+    assert again.kinds.len() == 0, "nothing to send"
+    assert d.shown_panes() == 1, "one pane"
+    0
+
+[[test]]
+fn test_a_resized_screen_retiles_the_shown_panes() -> i32
+    var d: Desk = desk()
+    let _a = map(@&d, 1)
+    let _b = map(@&d, 2)
+    let out: Sent = drain(d.resized(Rect.full(800, 600)))
+    assert rect(@out, 2).x + rect(@out, 2).width as i32 <= 800, "the right pane fits the new width"
+    assert rect(@out, 1).height <= 600, "and the new height"
+    assert out.focused == 2, "the focus stays"
+    0
