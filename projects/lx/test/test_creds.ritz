@@ -4,9 +4,11 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.creds {
-    open_wants, CredError, Creds, Ids, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_TRUNC, R_OK, W_OK,
+    open_wants, CredError, Creds, Ids, NameRefusal, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_TRUNC,
+    R_OK, W_OK,
     X_OK,
 }
+import lib.owners { Owner }
 import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 
 fn refused(r: Result<(), CredError>) -> bool
@@ -23,6 +25,18 @@ const GROUP_RUNS: u32 = 0x1E8
 const OWNER_READS: u32 = 0x13F
 const OWNER_NOTHING: u32 = 0x3F
 const READ_ONLY: u32 = 0x124
+# r--r-----, ------rwx and r--------.
+const SHADOW: u32 = 0x120
+const OWNER_NOTHING_GROUP_NOTHING: u32 = 0x7
+const OWNER_ONLY: u32 = 0x100
+
+# The file a test asks about is owned by uid 101 and group 202.
+const FILE_UID: u32 = 101
+const FILE_GID: u32 = 202
+const STRANGER: u32 = 303
+
+fn owned() -> Owner
+    Owner { uid: FILE_UID, gid: FILE_GID }
 
 [[test]]
 fn test_may_access_lets_root_run_only_what_has_an_execute_bit() -> i32
@@ -30,24 +44,52 @@ fn test_may_access_lets_root_run_only_what_has_an_execute_bit() -> i32
     let dir: Target = Target.Directory
     let real: Ids = Ids.Real
     let root: Creds = Creds.of(0, 0)
-    assert root.may_access(PLAIN, file, R_OK | W_OK, real), "root reads and writes anything"
-    assert not root.may_access(PLAIN, file, X_OK, real), "no execute bit"
-    assert root.may_access(GROUP_RUNS, file, X_OK, real), "an execute bit"
-    assert root.may_access(PLAIN, dir, X_OK, real), "a directory is searchable"
+    assert root.may_access(owned(), OWNER_NOTHING, file, R_OK | W_OK, real), "root reads, writes"
+    assert not root.may_access(owned(), PLAIN, file, X_OK, real), "no execute bit"
+    assert root.may_access(owned(), GROUP_RUNS, file, X_OK, real), "an execute bit"
+    assert root.may_access(owned(), PLAIN, dir, X_OK, real), "a directory is searchable"
     0
 
 [[test]]
-fn test_may_access_gives_anyone_else_the_owners_bits() -> i32
+fn test_may_access_gives_the_owner_the_owners_bits() -> i32
+    let file: Target = Target.File
+    let real: Ids = Ids.Real
+    let user: Creds = Creds.of(FILE_UID, STRANGER)
+    assert user.may_access(owned(), PLAIN, file, R_OK | W_OK, real), "the owner reads and writes"
+    assert not user.may_access(owned(), PLAIN, file, X_OK, real), "but does not run rw-r--r--"
+    assert user.may_access(owned(), GROUP_RUNS, file, R_OK | X_OK, real), "rwx for the owner"
+    assert not user.may_access(owned(), OWNER_READS, file, W_OK, real), "not the group's bits"
+    assert not user.may_access(owned(), OWNER_NOTHING, file, R_OK, real), "nor the others'"
+    assert user.may_access(owned(), PLAIN, file, F_OK, real), "existence asks for nothing"
+    0
+
+[[test]]
+fn test_may_access_gives_a_group_member_the_groups_bits() -> i32
+    let file: Target = Target.File
+    let real: Ids = Ids.Real
+    let member: Creds = Creds.of(STRANGER, FILE_GID)
+    assert member.may_access(owned(), SHADOW, file, R_OK, real), "r--r----- lets the group read"
+    assert not member.may_access(owned(), SHADOW, file, W_OK, real), "but not write"
+    let others_only: u32 = OWNER_NOTHING_GROUP_NOTHING
+    assert not member.may_access(owned(), others_only, file, R_OK, real), "not the others' bits"
+    var extra: Creds = Creds.of(0, STRANGER)
+    let groups: [1]u32 = [FILE_GID]
+    assert extra.set_groups(@groups).is_ok(), "root sets the groups"
+    assert extra.set_uid(STRANGER).is_ok(), "then drops root"
+    assert extra.may_access(owned(), SHADOW, file, R_OK, real), "a supplementary group counts"
+    0
+
+[[test]]
+fn test_may_access_gives_anyone_else_the_others_bits() -> i32
     let file: Target = Target.File
     let dir: Target = Target.Directory
     let real: Ids = Ids.Real
-    let user: Creds = Creds.of(101, 101)
-    assert user.may_access(PLAIN, file, R_OK | W_OK, real), "the owner reads and writes"
-    assert not user.may_access(PLAIN, file, X_OK, real), "but does not run rw-r--r--"
-    assert user.may_access(GROUP_RUNS, file, R_OK | X_OK, real), "rwx for the owner"
-    assert not user.may_access(OWNER_READS, file, W_OK, real), "the group's bits do not count"
-    assert not user.may_access(OWNER_NOTHING, dir, X_OK, real), "nor the others'"
-    assert user.may_access(PLAIN, file, F_OK, real), "existence asks for nothing"
+    let other: Creds = Creds.of(STRANGER, STRANGER)
+    assert not other.may_access(owned(), SHADOW, file, R_OK, real), "/etc/shadow is not for others"
+    assert other.may_access(owned(), PLAIN, file, R_OK, real), "rw-r--r-- reads"
+    assert not other.may_access(owned(), PLAIN, file, W_OK, real), "but does not write"
+    assert other.may_access(owned(), OWNER_NOTHING, dir, X_OK, real), "---rwxrwx searches"
+    assert not other.may_access(owned(), GROUP_RUNS, dir, X_OK, real), "rwxr-x--- does not"
     0
 
 [[test]]
@@ -56,9 +98,38 @@ fn test_may_access_asks_with_the_real_ids_unless_told_effective() -> i32
     let real: Ids = Ids.Real
     let effective: Ids = Ids.Effective
     var c: Creds = Creds.of(0, 0)
-    assert c.set_resuid(101, 0, 0).is_ok(), "real 101, effective root"
-    assert not c.may_access(OWNER_READS, file, W_OK, real), "access(2) asks as the real user"
-    assert c.may_access(OWNER_READS, file, W_OK, effective), "AT_EACCESS asks as the effective one"
+    assert c.set_resuid(FILE_UID, STRANGER, 0).is_ok(), "real the owner, effective a stranger"
+    assert c.may_access(owned(), OWNER_ONLY, file, R_OK, real), "access(2) asks as the real user"
+    assert not c.may_access(owned(), OWNER_ONLY, file, R_OK, effective), "AT_EACCESS: the effective"
+    0
+
+[[test]]
+fn test_only_root_or_the_owner_changes_a_mode() -> i32
+    assert Creds.of(0, 0).may_chmod(owned()), "root"
+    assert Creds.of(FILE_UID, STRANGER).may_chmod(owned()), "the owner"
+    assert not Creds.of(STRANGER, FILE_GID).may_chmod(owned()), "not the group"
+    0
+
+[[test]]
+fn test_root_gives_a_file_to_anyone() -> i32
+    let root: Creds = Creds.of(0, 0)
+    assert root.may_chown(owned(), STRANGER, STRANGER), "any owner and group"
+    assert root.may_chown(owned(), ID_KEEP, ID_KEEP), "or none"
+    0
+
+[[test]]
+fn test_the_owner_changes_only_the_group_to_one_it_is_in() -> i32
+    var owner: Creds = Creds.of(0, STRANGER)
+    let groups: [1]u32 = [FILE_GID + 1]
+    assert owner.set_groups(@groups).is_ok(), "root sets the groups"
+    assert owner.set_uid(FILE_UID).is_ok(), "then becomes the owner"
+    assert owner.may_chown(owned(), ID_KEEP, STRANGER), "its own group"
+    assert owner.may_chown(owned(), FILE_UID, FILE_GID + 1), "a supplementary group, same uid"
+    assert owner.may_chown(owned(), ID_KEEP, FILE_GID), "the group the file has"
+    assert not owner.may_chown(owned(), ID_KEEP, FILE_GID + 2), "not a group it is not in"
+    assert not owner.may_chown(owned(), STRANGER, ID_KEEP), "never another owner"
+    let other: Creds = Creds.of(STRANGER, STRANGER)
+    assert not other.may_chown(owned(), ID_KEEP, STRANGER), "not someone else's file"
     0
 
 [[test]]
@@ -246,9 +317,47 @@ fn test_an_unprivileged_open_for_writing_needs_a_write_bit() -> i32
     let effective: Ids = Ids.Effective
     let user: Creds = Creds.of(1000, 1000)
     let wants: u64 = open_wants(2)
-    assert not user.may_access(READ_ONLY, file, wants, effective), "a read-only file"
-    assert user.may_access(PLAIN, file, wants, effective), "the owner's write bit"
-    assert Creds.of(0, 0).may_access(READ_ONLY, file, wants, effective), "root writes anything"
+    let mine: Owner = Owner { uid: 1000, gid: 1000 }
+    assert not user.may_access(mine, READ_ONLY, file, wants, effective), "a read-only file"
+    assert user.may_access(mine, PLAIN, file, wants, effective), "the owner's write bit"
+    let root: Creds = Creds.of(0, 0)
+    assert root.may_access(mine, READ_ONLY, file, wants, effective), "root writes anything"
+    0
+
+# rwxr-xr-x, rwxrwxrwt.
+const DIR_PLAIN: u32 = 0x1ED
+const DIR_STICKY: u32 = 0x3FF
+
+fn refusal(got: Result<(), NameRefusal>) -> StrView
+    match got
+        Ok(_) => "none"
+        Err(e) =>
+            match e
+                NoAccess => "NoAccess"
+                Sticky => "Sticky"
+
+[[test]]
+fn test_may_name_in_needs_write_and_search_on_the_directory() -> i32
+    let dir: Owner = Owner { uid: 0, gid: 0 }
+    let user: Creds = Creds.of(STRANGER, STRANGER)
+    assert refusal(user.may_name_in(dir, DIR_PLAIN)).eq("NoAccess"), "root's /etc"
+    assert refusal(Creds.of(0, 0).may_name_in(dir, DIR_PLAIN)).eq("none"), "root writes it"
+    assert refusal(user.may_name_in(dir, DIR_STICKY)).eq("none"), "anyone names in /tmp"
+    0
+
+[[test]]
+fn test_may_unname_keeps_others_files_in_a_sticky_directory() -> i32
+    let tmp: Owner = Owner { uid: 0, gid: 0 }
+    let user: Creds = Creds.of(STRANGER, STRANGER)
+    let theirs: Owner = Owner { uid: FILE_UID, gid: FILE_GID }
+    let mine: Owner = Owner { uid: STRANGER, gid: STRANGER }
+    assert refusal(user.may_unname(tmp, DIR_STICKY, theirs)).eq("Sticky"), "not another's file"
+    assert refusal(user.may_unname(tmp, DIR_STICKY, mine)).eq("none"), "its own"
+    assert refusal(Creds.of(0, 0).may_unname(tmp, DIR_STICKY, theirs)).eq("none"), "root"
+    let its_dir: Owner = Owner { uid: STRANGER, gid: STRANGER }
+    assert refusal(user.may_unname(its_dir, DIR_STICKY, theirs)).eq("none"), "the directory's owner"
+    assert refusal(user.may_unname(its_dir, DIR_PLAIN, theirs)).eq("none"), "a plain one it writes"
+    assert refusal(user.may_unname(tmp, DIR_PLAIN, mine)).eq("NoAccess"), "not where it can't write"
     0
 
 [[test]]

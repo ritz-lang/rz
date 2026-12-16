@@ -9,10 +9,19 @@
 #   alpine_tree.py check-image     the packed image has the minirootfs at
 #                                  lx's path, with the pinned digest
 #   linux                          the first run makes the Alpine root from
-#                                  it and opens ash at `alpine:...$ `
+#                                  it and opens ash, as the island's root,
+#                                  at `alpine:...# `
 #   cat /etc/alpine-release        the pinned release
-#   exit                           back at `rzsh> `, then rzsh's exit powers
-#                                  the machine off
+#   stat /etc/shadow               lxk's owner table, seeded from the layer:
+#                                  root:shadow 0640
+#   su to uid 1000: cat, chown     the session user (lxk's /etc/passwd has
+#                                  root and the session's accounts) may not
+#                                  read /etc/shadow or chown /etc/motd
+#   chown 70:70 /etc/motd          the island's root may
+#   ls -a /, cat /.lx-owners       the table is out of the guest's sight
+#   exit                           back at `rzsh> `
+#   linux stat /etc/motd           the next container sees 70:70; rzsh's
+#                                  exit powers the machine off
 #
 # Shell mode (`make print-shell-cmdline`), on q35 behind the IOMMU as `make
 # shell` boots it, with a fresh storage disk. lx runs its guest under SVM.
@@ -102,10 +111,13 @@ log, timeout, argv_file, tools_dir, version = sys.argv[1:6]
 sys.path.insert(0, tools_dir)
 import shell_session as ss
 
-# ash's prompt is PS1 `alpine:\w\$ `; the directory varies, so a step ends
-# at `alpine:` and the rest of the prompt leads the next step's echoed line,
+# ash's prompt is PS1 `alpine:\w\$ `, `#` for root; the directory varies,
+# so a step ends at `alpine:` and the rest of the prompt leads the next step's echoed line,
 # which no check reads.
 ALPINE = b"alpine:"
+# A shell as the session's user: the first account from 1000 in lxk's
+# /etc/passwd, which holds root and the session's accounts.
+SESSION_USER = 'su -s /bin/sh "$(awk -F: ' + "'$3 >= 1000 { print $1; exit }'" + ' /etc/passwd)"'
 
 ss.SESSION = [
     ("linux", "linux makes the Alpine root from the image's minirootfs and opens ash",
@@ -115,8 +127,23 @@ ss.SESSION = [
     ("cat /etc/alpine-release", f"the root is the pinned Alpine {version}",
      lambda ls: any(line.endswith(version) for line in ls)
      and not any("No such file" in line for line in ls), ALPINE),
+    ("stat -c shadow=%u:%g/%a /etc/shadow", "/etc/shadow is root:shadow 0640, as the layer gave it",
+     lambda ls: any(line.endswith("shadow=0:42/640") for line in ls), ALPINE),
+    (SESSION_USER + ' -c "cat /etc/shadow"', "the session user may not read it",
+     lambda ls: any("Permission denied" in line for line in ls)
+     and not any(line.startswith("root:") for line in ls), ALPINE),
+    (SESSION_USER + ' -c "chown 1000 /etc/motd"', "nor give itself root's file",
+     lambda ls: any("Operation not permitted" in line for line in ls), ALPINE),
+    ("chown 70:70 /etc/motd", "root may",
+     lambda ls: not any("chown:" in line for line in ls), ALPINE),
+    ("ls -a / | grep -c lx-owners", "the owner table is not listed in the guest's root",
+     lambda ls: any(line.strip() == "0" for line in ls), ALPINE),
+    ("cat /.lx-owners", "nor opened by its name",
+     lambda ls: any("No such file" in line for line in ls), ALPINE),
     ("exit", "ash exits back to rzsh",
      lambda ls: not any(line.startswith("linux:") for line in ls)),
+    ("linux stat -c motd=%u:%g /etc/motd", "the next container sees the chown",
+     lambda ls: any(line.endswith("motd=70:70") for line in ls)),
 ]
 ss.cmdline_session = lambda con, t: 0
 ss.tty_session = lambda con, t: 0

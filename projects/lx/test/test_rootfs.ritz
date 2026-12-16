@@ -1,6 +1,7 @@
 # Unpacking a root archive: entry paths kept under the root, symlinks
 # resolved to the file they end at, and a small archive unpacked for real.
-import ritzlib.fs { is_dir, is_file, read_file, remove_dir_all, stat }
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, is_file, path_join, read_file, remove_dir_all, stat }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -11,6 +12,7 @@ import ritzlib.testlib { sandbox_path }
 import squeeze.compress { Level, gzip_encode }
 import squeeze.tar { TAR_BLOCK }
 
+import lib.owners { owner_key, Owner, OwnerTable, OWNERS_NAME }
 import lib.rootfs
 
 const CHECKSUM_AT: i64 = 148
@@ -39,11 +41,19 @@ fn put_text(block: @&Vec<u8>, at: i64, text: StrView)
 
 impl Archive
     fn add(self: @&Archive, name: StrView, flag: u8, link: StrView, data: StrView)
+        self.add_owned(name, flag, link, data, Owner { uid: 0, gid: 0 }, 493)
+
+    fn add_owned(
+        self: @&Archive, name: StrView, flag: u8, link: StrView, data: StrView, owner: Owner,
+        mode: i64
+    )
         var block: Vec<u8> = vec_new<u8>()
         for _ in 0..TAR_BLOCK
             block.push(0)
         put_text(@&block, 0, name)
-        put_octal(@&block, 100, 8, 493)
+        put_octal(@&block, 100, 8, mode)
+        put_octal(@&block, 108, 8, owner.uid as i64)
+        put_octal(@&block, 116, 8, owner.gid as i64)
         put_octal(@&block, 124, 12, data.len)
         block.set(156, flag)
         put_text(@&block, 157, link)
@@ -320,4 +330,141 @@ fn test_unpack_rootfs_reports_a_broken_archive() -> i32
                 Gzip(_) => pass
                 _ =>
                     assert false, "a gzip error"
+    0
+
+var g_seeded: OwnerTable
+var g_read_back: OwnerTable
+
+const SHADOW_GID: u32 = 42
+const POSTGRES_ID: u32 = 70
+
+fn owned_archive() -> Archive
+    var a = archive_new()
+    a.add("./", '5', "", "")
+    a.add("./etc/", '5', "", "")
+    a.add_owned("./etc/shadow", '0', "", "root:*::0:::::\n", Owner { uid: 0, gid: SHADOW_GID }, 416)
+    let postgres: Owner = Owner { uid: POSTGRES_ID, gid: POSTGRES_ID }
+    a.add_owned("./var/lib/postgresql/", '5', "", "", postgres, 448)
+    a.add_owned("./etc/shadow-", '1', "./etc/shadow", "", Owner { uid: 0, gid: SHADOW_GID }, 416)
+    a.add("./bin/sh", '2', "busybox", "")
+    a.add("./dev/null", '3', "", "")
+    a.end()
+    a
+
+[[test_helper]]
+fn owner_at(table: @OwnerTable, guest: StrView) -> Owner
+    match table.get(owner_key(guest))
+        Some(o) => o
+        None =>
+            assert false, "the path has an entry"
+            Owner { uid: 0xFFFF, gid: 0xFFFF }
+
+[[test]]
+fn test_seed_owners_records_each_entrys_owner_by_its_guest_path() -> i32
+    let a = owned_archive()
+    match seed_owners(span_from_vec(@a.bytes), @&g_seeded)
+        Ok(n) =>
+            assert n == 6, "every entry but the device"
+        Err(_) =>
+            assert false, "the archive seeds"
+    assert owner_at(@g_seeded, "/etc/shadow").gid == SHADOW_GID, "root:shadow"
+    assert owner_at(@g_seeded, "/etc/shadow-").gid == SHADOW_GID, "a hard link's own entry"
+    assert owner_at(@g_seeded, "/var/lib/postgresql").uid == POSTGRES_ID, "a directory, no slash"
+    assert owner_at(@g_seeded, "/").uid == 0, "the root itself"
+    assert owner_at(@g_seeded, "/bin/sh").uid == 0, "a symlink"
+    assert g_seeded.get(owner_key("/dev/null")).is_none(), "lxk makes /dev"
+    0
+
+[[test]]
+fn test_seed_owners_refuses_an_entry_that_leaves_the_root() -> i32
+    var a = archive_new()
+    a.add("../outside", '0', "", "x")
+    a.end()
+    match seed_owners(span_from_vec(@a.bytes), @&g_seeded)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            match e
+                Escapes(path) =>
+                    assert path.eq("../outside"), "the entry"
+                _ =>
+                    assert false, "Escapes"
+    assert g_seeded.len() == 0, "nothing is seeded"
+    0
+
+[[test]]
+fn test_write_owners_puts_the_table_in_the_root_for_lxk() -> i32
+    let a = owned_archive()
+    let seeded: bool = seed_owners(span_from_vec(@a.bytes), @&g_seeded).is_ok()
+    let root: String = sandbox_path("lx_rootfs", "owners")
+    let made = unpack_rootfs(span_from_vec(@a.bytes), root.as_view())
+    let wrote: bool = made.is_ok() and write_owners(root.as_view(), @g_seeded).is_ok()
+    let file: String = path_join(root.as_view(), OWNERS_NAME)
+    let back: Result<String, Errno> = read_file(file.as_view())
+    let removed = remove_dir_all(root.as_view())
+    assert seeded, "the archive seeds"
+    assert wrote, "the table is written"
+    match back
+        Ok(text) =>
+            assert g_read_back.load(text.as_view().as_bytes()).is_ok(), "the file is a table"
+        Err(_) =>
+            assert false, "the file is in the root"
+    assert g_read_back.len() == g_seeded.len(), "every entry"
+    assert owner_at(@g_read_back, "/etc/shadow").gid == SHADOW_GID, "root:shadow survives"
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+[[test]]
+fn test_an_image_may_not_name_or_link_to_the_owner_table() -> i32
+    var named = archive_new()
+    named.add("./.lx-owners", '0', "", "LXOWNER1")
+    named.end()
+    var linked = archive_new()
+    linked.add("./etc/peek", '1', "./.lx-owners", "")
+    linked.end()
+    var aside = archive_new()
+    aside.add("./tmp/.lx-owners.new", '2', "/etc", "")
+    aside.end()
+    let root: String = sandbox_path("lx_rootfs", "reserved")
+    let at: StrView = root.as_view()
+    assert is_reserved(unpack_rootfs(span_from_vec(@named.bytes), at)), "a file named as the table"
+    assert is_reserved(unpack_rootfs(span_from_vec(@linked.bytes), at)), "a hard link to it"
+    assert is_reserved(unpack_rootfs(span_from_vec(@aside.bytes), at)), "the name it is made under"
+    let removed = remove_dir_all(root.as_view())
+    match seed_owners(span_from_vec(@named.bytes), @&g_seeded)
+        Ok(_) =>
+            assert false, "seeding refuses it too"
+        Err(_) => pass
+    assert removed.is_ok(), "the tree is removed"
+    0
+
+fn is_reserved(got: Result<Unpacked, RootfsError>) -> bool
+    match got
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Reserved(_) => true
+                _ => false
+
+[[test]]
+fn test_inflate_rootfs_gives_the_tar_or_names_bad_gzip() -> i32
+    let a = sample_archive()
+    let gz: Vec<u8> = match gzip_encode(span_from_vec(@a.bytes), Level.Default)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the archive compresses"
+            vec_new<u8>()
+    match inflate_rootfs(span_from_vec(@gz))
+        Ok(tar) =>
+            assert tar.len == a.bytes.len, "the tar's length"
+        Err(_) =>
+            assert false, "the archive inflates"
+    match inflate_rootfs(span_from_vec(@a.bytes))
+        Ok(_) =>
+            assert false, "a tar is not gzip"
+        Err(e) =>
+            match e
+                Gzip(_) => pass
+                _ =>
+                    assert false, "Gzip"
     0
