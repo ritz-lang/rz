@@ -81,9 +81,11 @@ def test_async_net_exports_no_integer_status_or_fd():
     assert offenders == []
 
 
-@pytest.mark.parametrize("name", DELETED + DELETED_FREE)
-def test_i32_form_is_deleted(name):
-    assert not re.search(rf"^\s*(pub\s+)?fn {name}\(", ASYNC_NET.read_text(), re.MULTILINE)
+def test_i32_form_is_deleted():
+    text = ASYNC_NET.read_text()
+    present = [name for name in DELETED + DELETED_FREE
+               if re.search(rf"^\s*(pub\s+)?fn {name}\(", text, re.MULTILINE)]
+    assert present == []
 
 
 def test_runtime_accept_returns_a_socket():

@@ -746,6 +746,7 @@ block it handed out is live, because the header points at it.
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `a.malloc(size)` | `fn(size: i64) -> *u8` | `size` bytes owned by `a` (null `a`: `malloc`) |
+| `a.calloc(count, size)` | `fn(count: i64, size: i64) -> *u8` | `count * size` zeroed bytes owned by `a`; null on overflow or a negative (null `a`: `calloc`) |
 | `ar.allocator()` | `fn() -> Allocator` | Bump from `ar`; `free` gives nothing back until reset/destroy |
 | `src.allocator()` | `fn() -> Allocator` | Each block its own whole-page mapping from `src`, unmapped there |
 | `h.init(src)` | `fn(src: PageSource)` | Fill `h` as a size-class heap whose slabs and large blocks map from `src` |
@@ -1256,6 +1257,7 @@ Modification:
 | `s.push_span(bytes)` | `fn(bytes: Span<u8>) -> bool` | Push a byte span |
 | `s.push_bytes(bytes)` | `fn(bytes: Span<u8>) -> bool` | Append a byte span; the print-sink protocol `format_into(@&s, "...")` appends through (AGAST #4555) |
 | `s.push_i64(n)` | `fn(n: i64) -> bool` | Push an integer in decimal (all of i64); replaces `itoa` |
+| `s.push_u64(n)` | `fn(n: u64) -> bool` | Push an unsigned integer in decimal (all of u64) |
 | `s.insert_str(at, text)` | `fn(at: i64, text: StrView) -> bool` | Insert `text` at byte offset `at` (0..=len, else exit 101); `text` may view `s` itself; false only when growing fails |
 | `s.remove_range(start, end)` | `fn(start: i64, end: i64)` | Remove the bytes in start..end (0 <= start <= end <= len, else exit 101); capacity stays |
 | `s.clear()` | `fn()` | Clear string |

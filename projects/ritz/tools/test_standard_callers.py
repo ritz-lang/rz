@@ -155,8 +155,8 @@ RITZLIB_TEST_PINS = {
     # memcmp, the allocator's own API, each tested directly.
     "test_memory.ritz": 116,
     # ritzlib.allocator: allocator_of / heap_alloc / heap_free and the raw
-    # blocks they hand out.
-    "test_allocator.ritz": 42,
+    # blocks they hand out, and Allocator.calloc.
+    "test_allocator.ritz": 43,
     # ritzlib.cstr: strlen, streq, strview_from_cstr, cstr_of ... on
     # NUL-terminated input, the C-string boundary.
     "test_cstr.ritz": 19,
