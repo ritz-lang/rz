@@ -17,10 +17,11 @@
 #   --slice=ritz-rooms.slice              never a different slice
 #   MemoryMax=1G CPUWeight=20             its own small cap, room CPU weight
 #   RuntimeMaxSec=900                     short-lived, by force
-#   PrivateTmp=yes + JoinsNamespaceOf=<this room's unit>
-#                                         the command sees the ROOM's /tmp.
-#                                         Without it, /tmp files a test unit
-#                                         writes never appear to the room.
+#   the room's /tmp                       the command sees the ROOM's /tmp.
+#     A room unit with PrivateTmp=no (65-rz-no-privatetmp.conf: bwrap
+#     needs it) shares the host's, so the unit gets no PrivateTmp either.
+#     One with PrivateTmp=yes gets PrivateTmp=yes + JoinsNamespaceOf=<room
+#     unit>.  Either way, /tmp files the unit writes appear to the room.
 #
 # Options accepted (anything else exits 2 and runs nothing):
 #   -q|--quiet  -P|--pipe  --wait  --collect|-G   (the last two are pinned anyway)
@@ -28,16 +29,17 @@
 #   --setenv=K=V | -E K=V
 #   -p|--property  KEY=VALUE       KEY: StandardInput, StandardOutput,
 #                                  StandardError, WorkingDirectory, Environment;
-#                                  no file:/append:/truncate: under /tmp (the
-#                                  manager opens those in the HOST's /tmp)
+#                                  in a PrivateTmp room, no file:/append:/
+#                                  truncate: under /tmp (the manager opens
+#                                  those in the HOST's /tmp)
 #   `--` then the command.  Required: options and command never mix.
 #
 # restart-self: the briefing's self-restart (a rejected MCP token).  Restarts
 # the unit this process runs in, 15s from now, and nothing else.
 #
 # Tests: projects/ritz/tools/test_provision_room.py.  ROOM_UNIT_DRY_RUN=1
-# prints the argv instead of running it; ROOM_UNIT_CGROUP_FILE replaces
-# /proc/self/cgroup.
+# prints the argv instead of running it (the room's PrivateTmp is still
+# asked of systemctl); ROOM_UNIT_CGROUP_FILE replaces /proc/self/cgroup.
 set -euo pipefail
 
 die() { echo "room-unit.sh: $*" >&2; exit 2; }
@@ -66,14 +68,23 @@ if [[ "${1:-}" == restart-self ]]; then
     exit 0
 fi
 
+UNIT="$(room_unit)"
+# The room's own PrivateTmp decides the unit's: see the header.
+PRIVATE_TMP="$(systemctl --user show -p PrivateTmp --value "$UNIT" 2>&1 || true)"
+case "$PRIVATE_TMP" in
+    yes) TMP_ARGS=(--property=PrivateTmp=yes "--property=JoinsNamespaceOf=$UNIT") ;;
+    no) TMP_ARGS=() ;;
+    *) die "can't tell whether $UNIT has PrivateTmp (systemctl: '$PRIVATE_TMP')" ;;
+esac
+
 USER_ARGS=()
 prop() {
     case "${1%%=*}" in
         StandardInput|StandardOutput|StandardError|WorkingDirectory|Environment)
             [[ "$1" == *=* ]] || die "property needs KEY=VALUE: $1"
             # The MANAGER opens file:/append:/truncate: targets, in the host's
-            # /tmp, not the room's: the file never appears to the room.
-            [[ "${1#*=}" =~ ^(file|append|truncate):/(var/)?tmp/ ]] \
+            # /tmp: in a PrivateTmp room, the file never appears to the room.
+            [[ $PRIVATE_TMP == yes && "${1#*=}" =~ ^(file|append|truncate):/(var/)?tmp/ ]] \
                 && die "${1%%=*} under /tmp lands in the HOST's /tmp, not the room's: use --pipe, or redirect inside the command (bash -c '... > /tmp/x')"
             USER_ARGS+=("--property=$1") ;;
         *) die "property not allowed: ${1%%=*} (only StandardInput/Output/Error, WorkingDirectory, Environment)" ;;
@@ -103,13 +114,11 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $# -gt 0 ]] || die "no command: usage: room-unit.sh [options] -- <command> [args...]"
 
-UNIT="$(room_unit)"
 run systemd-run --user --wait --collect \
     --slice=ritz-rooms.slice \
     --property=MemoryMax=1G \
     --property=CPUWeight=20 \
     --property=RuntimeMaxSec=900 \
-    --property=PrivateTmp=yes \
-    "--property=JoinsNamespaceOf=$UNIT" \
+    "${TMP_ARGS[@]}" \
     "${USER_ARGS[@]}" \
     -- "$@"
