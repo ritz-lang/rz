@@ -15,7 +15,7 @@ from conftest import run
 
 BODY = "define i32 @f() {\nentry:\n  ret i32 0\n}\n"
 # x86_64-unknown-none-elf is x86_64-none-elf as clang spells it, which the
-# pipeline passes and ritz0/ritz1 declare for harland's kernel (AGAST #4978).
+# pipeline passes and ritz0/ritz1 declare for harland's kernel.
 ELF_TRIPLES = ["x86_64-unknown-linux-gnu", "x86_64-pc-linux-gnu",
                "x86_64-none-elf", "x86_64-unknown-none-elf", "x86_64-unknown-none"]
 # COFF, the Win64 ABI (DESIGN.md "UEFI").
@@ -101,7 +101,7 @@ def test_baseline_march_is_accepted(rllvm_bin, tmp_path, march):
 
 
 def test_harland_argv_is_accepted(rllvm_bin, tmp_path):
-    # build_pipeline's argv for a target_os = "harland" binary (AGAST #4965):
+    # build_pipeline's argv for a target_os = "harland" binary:
     # -mno-avx is a no-op because rllvm emits no VEX instruction at all.
     m = module(tmp_path, BODY)
     p = rllvm(rllvm_bin, "-c", "--target=x86_64-unknown-none", "-ffreestanding",

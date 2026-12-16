@@ -8,7 +8,7 @@
 #   .claude/provision-room.sh --remove <worktree-path>   # drop worktree trust entry (reap)
 #
 #   --room ritz-task-<id>, before the path, with any mode: the room's Claude
-#   account (AGAST #4699, .claude/room-account.sh) decides the config file,
+#   account (.claude/room-account.sh) decides the config file,
 #   so trust and the allow list land in the .claude.json the room reads.
 #   Apply installs the room's account drop-in first and refuses a logged-out
 #   account; --verify checks the drop-in; --remove drops it.  Without
@@ -18,14 +18,14 @@
 #
 # Config file: ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json, or the room's
 # account's with --room.  Trust is set under the
-# MAIN checkout's path (the key the CLI checks for a worktree, AGAST #2746; for
-# a worktree of a BARE repo, the repo dir itself, #4256) and under the
+# MAIN checkout's path (the key the CLI checks for a worktree; for a worktree
+# of a BARE repo, the repo dir itself) and under the
 # worktree's own path.  See TRUST_KEY below.
 #
 # ---------------------------------------------------------------------------
-# WHY THIS EXISTS  (AGAST #1378 — measured 2026-09-08, not theorised)
+# WHY THIS EXISTS  (measured 2026-09-08, not theorised)
 # ---------------------------------------------------------------------------
-# ritz-task-1373 burned 30 minutes of wall clock doing nothing:
+# A task room burned 30 minutes of wall clock doing nothing:
 #
 #   21:35:53  DESTRUCTIVE tool requires approval: Write - /tmp/migrate_amp.py
 #   22:05:53  approval timed out after 1800.0s -> deny
@@ -45,7 +45,7 @@
 #
 # The parent room does not hit this because ~/dev/ritz-lang/rz has
 # hasTrustDialogAccepted: true.  In September 2026 each worktree needed its own
-# entry.  Since CLI 2.1.316 (AGAST #2746) the CLI looks a worktree up under the
+# entry.  Since CLI 2.1.316 the CLI looks a worktree up under the
 # MAIN checkout's key instead, so a host whose main checkout was never trusted
 # ignores every room's allow list.  This script now trusts both keys.
 #
@@ -79,8 +79,8 @@
 # blast radius to rooms that have no human in them by construction.
 #
 set -euo pipefail
-# Borque's hostd runs this as a hook with a clean environment (AGAST #3722,
-# .borque/profile.toml): maybe no HOME or PATH.  Supply the standard ones.
+# Borque's hostd runs this as a hook with a clean environment
+# (.borque/profile.toml): maybe no HOME or PATH.  Supply the standard ones.
 # With no PATH, the gate's venv goes first, as it does on a host's own PATH:
 # ~/dev/.venv (most hosts), then ~/dev/nevelis/.venv (omegalisk), if present.
 # "No PATH" includes bash's own fallback, which it sets but doesn't export.
@@ -166,19 +166,18 @@ room_claude_json() {
 
 # The key the CLI checks trust under.  For a git WORKTREE, Claude Code (at
 # least 2.1.316 .. 2.1.322) does NOT look up the worktree's own path: it looks
-# up the MAIN checkout's.  Measured (AGAST #1378, 2026-11-11), cwd = worktree:
+# up the MAIN checkout's.  Measured (2026-11-11), cwd = worktree:
 #   trusted: worktree only   -> "Ignoring 7 permissions.allow entries ...
 #                                set projects["<main checkout>"]..."  (callback hit)
 #   trusted: main checkout   -> entries honoured, callback never reached
-# This script used to trust only the worktree path, and --verify checked that
-# same path, so it passed while every Ritz room's allow list was ignored.
+# Trusting only the worktree path, and verifying that same path, passes
+# --verify while every room's allow list is ignored.
 # The CLI's key is the common git dir minus a trailing /.git: for a normal
 # checkout, its parent (the main checkout); for a BARE repo, the repo dir
-# itself.  Borque's hostd makes room worktrees from a bare mirror
-# (~/borque/mirrors/ritz.git), and this script used to fall back to the
-# worktree path there, so every Borque room's allow list was ignored while
-# --verify passed (AGAST #4256; measured on CLI 2.1.326 for bare, bare without
-# a .git suffix, and non-bare).  --verify checks this same key.  Not a
+# itself (measured on CLI 2.1.326 for bare, bare without a .git suffix, and
+# non-bare).  Borque's hostd makes room worktrees from a bare mirror
+# (~/borque/mirrors/ritz.git), so the bare case is every Borque room's.
+# --verify checks this same key.  Not a
 # worktree (or --remove after the dir is gone): fall back to the path itself.
 TRUST_KEY="$WT"
 if COMMON="$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
@@ -197,7 +196,7 @@ fi
 # two.  Read/Glob/Grep are read-only tiers adele auto-approves anyway; they are
 # listed for the same reason.
 #
-# DENY: direct systemd-run, every spelling (AGAST #3568).  The room's 5G cap
+# DENY: direct systemd-run, every spelling.  The room's 5G cap
 # is on its own unit (adele-agent@<room>.service MemoryMax), not on
 # ritz-rooms.slice (32G), so `systemd-run --user make ...` takes a build out
 # of the cap.  With bare Bash allowed it ran without a prompt.  A deny beats
@@ -210,10 +209,10 @@ fi
 # /tmp scratch (mktemp, cp, sed -i, rm under /tmp) needs no entry: bare Bash
 # and Write cover it, measured 2026-11-16 with CLI 2.1.322.
 #
-# One /tmp exception, also beyond any entry here (AGAST #4215, bisected with
+# One /tmp exception, also beyond any entry here (bisected with
 # `claude -p` and these settings on CLI 2.1.322): the CLI asks when ONE Bash
 # call combines `rm -rf`, a loop that backgrounds `bash -c '...' &` into a $!
-# array, and `kill` of that array (ritz-task-4078's load repro).  Drop any one
+# array, and `kill` of that array (a typical load repro).  Drop any one
 # part and it runs.  Adele tiers that ask "destructive" and holds it for a
 # human.  The same text run as `bash /tmp/<script>.sh`, or with the `rm -rf`
 # in a call of its own, does not ask; the briefing says so.
@@ -223,7 +222,7 @@ fi
 # into it), whatever the allow list, a path rule like Edit(/.claude/**), or a
 # PreToolUse hook answering "allow" say.  In a room that ask goes to adele's
 # callback, which auto-approves Edit, cp, sed -i and > but holds Write and
-# any `rm` for a human: that is what stalled ritz-task-3567.  The briefing
+# any `rm` for a human, and the room stalls.  The briefing
 # (rz-iterate SKILL.md) tells rooms how to work around it.
 read -r -d '' ALLOW_JSON <<'EOF' || true
 {
@@ -313,7 +312,7 @@ PY
 fi
 
 # --- host checks (apply only) -------------------------------------------------
-# What a room's gate needs that Borque's host probe can't see (AGAST #3722):
+# What a room's gate needs that Borque's host probe can't see:
 # the probe reports python/pytest/llvm/lld from PATH, not the venv's modules,
 # qemu, OVMF, lld-link, disk for a build, or a scratch dir that can run a binary.
 # A host missing one would pass the probe, take the room, and fail its gate
@@ -334,8 +333,7 @@ fi
 # bin dir and ~/.local/bin (where starbux and chungus keep lld-link) go on
 # PATH here.  A plain SSH/login shell is NOT the unit though: its PATH has
 # /usr/bin/python3, which has no llvmlite and no pytest, and refusing that
-# sent spawners off to "fix" a healthy machine (AGAST #4432, starbux
-# 2026-11-21).  room_python resolves the interpreter, using the venv the
+# sent spawners off to "fix" a healthy machine (starbux, 2026-11-21).  room_python resolves the interpreter, using the venv the
 # unit puts first when PATH's own python cannot gate, and the caller says
 # which one it judged.  No venv path is hardcoded in a branch: rz_venv_path
 # names ~/dev/.venv and ~/dev/nevelis/.venv (omegalisk).
@@ -382,7 +380,7 @@ PY
 # no python3 at all.  PATH's own python wins while it can gate.  When it
 # cannot and it is NOT one of the room venvs' interpreters, PATH is not the
 # unit's (a login shell's /usr/bin/python3), so take the venv the unit puts
-# first -- that is the #4432 fix; the venv is then judged like any other, so
+# first; the venv is then judged like any other, so
 # a broken one still refuses.  A python already selected FROM a room venv IS
 # the gate's: a second venv must not mask it.
 room_python() {
@@ -432,8 +430,8 @@ host_problems() {
         p+=("free disk ${free:-unknown} GB on $WT (need $min)")
     fi
     # A gate needs SOME dir that can run a binary, not $TMPDIR in particular:
-    # bangerang's /tmp is noexec for good (CIS policy), and #3704 gives each
-    # gate its own TMPDIR under the gate dir.  Pass on the first usable one.
+    # bangerang's /tmp is noexec for good (CIS policy), and each gate gets
+    # its own TMPDIR under the gate dir.  Pass on the first usable one.
     local dirs d ok=""
     dirs="${RZ_EXEC_DIRS:-${TMPDIR:+$TMPDIR:}/tmp:$HOME/tmp:${RZ_GATE_DIR:-$HOME/dev/ritz-lang/gate-logs}:$HOME}"
     local IFS=:
@@ -455,10 +453,10 @@ if [[ $MODE == check || "${RZ_PROVISION_HOST_CHECKS:-1}" != 0 ]]; then
     problems="$(host_problems)"
     if [[ -n "$problems" ]]; then
         echo "provision-room: host can't gate a room: $problems" >&2
-        # "Clear Ritz caches" did nothing when the CAS was empty: the space is
-        # stale sandbox working sets, which `rz cache gc` now evicts by age
-        # (AGAST #4421). Print the recipe that actually reclaims it. stdout,
-        # so the one-line refusal on stderr stays one line.
+        # "Clear Ritz caches" does nothing when the CAS is empty: the space is
+        # stale sandbox working sets, which `rz cache gc` evicts by age.
+        # Print the recipe that actually reclaims it. stdout, so the one-line
+        # refusal on stderr stays one line.
         if [[ "$problems" == *"free disk "* ]]; then
             cat <<'EOF'
 provision-room: free disk is below the gate floor (RZ_MIN_DISK_GB, default 20 GB). Reclaim it with:
@@ -475,7 +473,7 @@ EOF
         exit 1
     fi
     # Say which interpreter passed.  From a login shell this is a venv's, not
-    # PATH's first, and a spawner reading the log needs to see that (#4432).
+    # PATH's first, and a spawner reading the log needs to see that.
     echo "  python3 the gate will use: $(room_python)"
 fi
 if [[ $MODE == check ]]; then

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Print a local builder image ref for a commit's compiler sources (AGAST
-# #4834), for a host step that wants the image's ritz1 rather
-# than one of its own: `rz-builder os` builds the OS layer with it
+# Print a local builder image ref for a commit's compiler sources, for a
+# host step that wants the image's ritz1 rather than one of its own: `rz-builder os` builds the OS layer with it
 # (README.md, "The OS layer").
 #
 #   resolve_image.sh [<commit>]       <commit> defaults to HEAD
 #
-# The image is keyed by content, not by commit (AGAST #4903):
+# The image is keyed by content, not by commit:
 # projects/ritz/tools/builder_src_key.py hashes what the image's bootstrap
 # builds from, so every commit that leaves the compiler alone shares one
 # image. In order:
@@ -21,7 +20,7 @@
 #      The compiler bootstrap is the image build's, never the caller's.
 #
 # Each ref it resolves is stamped as used and the host's other builder images
-# are pruned to the newest RZ_BUILDER_KEEP (2) by last use (AGAST #5035):
+# are pruned to the newest RZ_BUILDER_KEEP (2) by last use:
 # projects/builder/prune_images.py, which removes only rz-builder:src-<key>
 # tags. RZ_BUILDER_IMAGE is never stamped or pruned around. A pulled image
 # keeps only its local tag; the bootstrap stage's image is removed whether
@@ -89,7 +88,7 @@ trap 'docker image rm "$boot_tag" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 git -C "$ROOT" archive --format=tar "$commit" > "$work/context.tar"
 build() { docker build -q -f projects/builder/Dockerfile "$@" - < "$work/context.tar" >&2; }
 # The bootstrap's make -j: the caller's RITZ1_JOBS (a gate's, from host.env's
-# RZ_GATE_JOBS; AGAST #4971), as projects/builder/test.sh passes it.  Unset,
+# RZ_GATE_JOBS), as projects/builder/test.sh passes it.  Unset,
 # no build-arg, so the Dockerfile's default (ritz1-jobs.sh's cap) stays in the
 # build cache key.
 boot_jobs=()

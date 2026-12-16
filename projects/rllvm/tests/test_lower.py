@@ -553,7 +553,7 @@ entry:
 
 
 # Float, SSE2 vector and atomic lowering (DESIGN "LLVM IR subset",
-# Instructions: Float, the vector types, atomics; AGAST #4805). Defined
+# Instructions: Float, the vector types, atomics). Defined
 # values only, no poison: every operand is picked so the result does not
 # depend on anything DESIGN leaves unspecified (an undef byte, a division
 # whose divisor could be zero).
@@ -839,7 +839,7 @@ def test_core_instructions_match_clang(rllvm_bin, tmp_path):
     assert ours == oracle
 
 
-# --- hex integer literals (AGAST #4808) -------------------------------------
+# --- hex integer literals --------------------------------------------------
 
 # ritz1 writes an ownership mask wider than i32 as `u0x` + hex words
 # (ritz1/src/ownership.ritz own_set_const). LLVM reads `u0x` and `s0x` at any
@@ -1155,7 +1155,7 @@ def test_variable_lane_index_matches_clang(rllvm_bin, tmp_path):
 # ritz1 reads a vector's element index twice (once for the load, once for the
 # call that compares it), so two geps share one index value. Scaling that
 # index in the register the value lives in corrupts the second gep; it must
-# scale a private copy (AGAST #5055, found on harland's tmp_test readdir).
+# scale a private copy.
 GEP_REUSE_IR = r"""
 %String = type { i64, i64 }
 
@@ -1200,11 +1200,10 @@ def test_gep_index_reuse_matches_clang(rllvm_bin, tmp_path):
 # --- select ---------------------------------------------------------------
 
 # A select picks the first value for a true condition and the second (here
-# -1) for a false one, including a zero payload. AGAST #5055: harland's
-# proc_ctl_test collected a Some(0) as None when the result's register was
-# the condition's and the copy of the first operand landed on it before the
-# `test`; the condition is tested first now, and its `mov` leaves the flags
-# alone.
+# -1) for a false one, including a zero payload. When the result's register
+# is the condition's, copying the first operand there before the `test`
+# would turn a Some(0) into None; the condition is tested first, and its
+# `mov` leaves the flags alone.
 SELECT_IR = r"""
 declare void @rt_hex(...)
 

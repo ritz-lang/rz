@@ -96,7 +96,7 @@ def test_main_yml_runs_the_drift_check_so_the_gate_does_too():
 
 
 @pytest.mark.unit
-def test_lock_keeps_the_pytest_cap_from_2251():
+def test_lock_keeps_the_pytest_cap():
     """The cap in requirements.txt stays until a pytest-xdist works with pytest
     >= 9.2 (ritz0/test_xdist_group_holds.py); the lock must respect it."""
     pins = python_deps.read_lock(LOCK)

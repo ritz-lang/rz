@@ -115,7 +115,7 @@ def test_extern_bound_symbols_stay_pub():
                 assert name in EXTERN_BOUND, f"{rel} binds {name}, which apic.ritz must export"
 
 
-def test_2118_forms_survive_the_move():
+def test_ap_entry_counts_atomically_and_binds_the_trampoline():
     code = _code(APIC)
     body = re.search(r"^pub fn ap_entry\(.*?(?=^\S)", code + "\nEND", re.M | re.S).group(0)
     assert "atomic_fetch_add(@ap_count as *u32, 1)" in body, body

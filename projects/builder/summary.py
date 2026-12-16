@@ -22,7 +22,7 @@ _BAD = re.compile(
     r"Σ ✗ (\d+) of (\d+) files FAILED: (.*) \| (\d+) file\(s\) passed, (\d+) tests passed"
 )
 _FAILED_N = re.compile(r"\((\d+) failed\)")
-# package_link.Swap.note: how one binary linked one package (AGAST #4866).
+# package_link.Swap.note: how one binary linked one package.
 _SWAP = re.compile(r"📦 (\S+) (\S+): (?:linking \S+ \((prebuilt)\)"
                    r"|compiling \d+ module\(s\) from source: (.*))$", re.M)
 
@@ -260,7 +260,7 @@ def main(argv: list[str]) -> int:
     fin.add_argument("--source", required=True)
     fin.add_argument("--manifest", required=True)
     fin.add_argument("--ritz1", required=True)
-    # AGAST #4857: a shared store. --since: a file whose mtime is the run's
+    # A shared store. --since: a file whose mtime is the run's
     # start; --cas-stats: the run's RITZ_CAS_STATS_LOG.
     fin.add_argument("--since")
     fin.add_argument("--cas-stats")

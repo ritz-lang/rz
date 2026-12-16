@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 2 == stage 3: ritz1 rebuilds itself byte for byte (AGAST #4822).
+# Stage 2 == stage 3: ritz1 rebuilds itself byte for byte.
 #
 #   bash projects/builder/check_fixed_point.sh [<ritz1 dir>]   # default projects/ritz/ritz1
 #

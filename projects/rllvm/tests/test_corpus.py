@@ -33,7 +33,7 @@ RUNS = {
     "win64": (["hosted/win64_a.ll", "hosted/win64_b.ll"], 0),
     "comdat": (["hosted/comdat_a.ll", "hosted/comdat_b.ll"], 0),
     "weak_strong": (["hosted/weak_strong.ll"], 7),
-    # The same sources through ritz0's typed-pointer dialect (#5038).
+    # The same sources through ritz0's typed-pointer dialect.
     "hello0": (["ritz0/hello.ll"], 30),
     "intrin_run0": (["ritz0/intrin_run.ll"], 1),
 }
@@ -56,9 +56,9 @@ FREESTANDING = {
     "ritz0/pic.ll": (None, True),
 }
 # Entries rllvm must compile: exit 2 on one is a failure, never an xfail.
-# abi_a/abi_b: the call ABI (#4804) linked against clang's object both ways;
+# abi_a/abi_b: the call ABI linked against clang's object both ways;
 # win64_a/win64_b the same for the Win64 ABI UEFI objects use.
-# ritz0/*: the dialect every ritz0 freestanding build hands rllvm (#5038).
+# ritz0/*: the dialect every ritz0 freestanding build hands rllvm.
 REQUIRED = {"hosted/abi_a.ll", "hosted/abi_b.ll",
             "hosted/win64_a.ll", "hosted/win64_b.ll",
             *(e.rel for e in c.entries() if e.rel.startswith("ritz0/"))}
@@ -282,7 +282,7 @@ def test_rllvm_harland_shim_links_pic(build, rllvm, tmp_path):
                        "pic.rllvm_shim", shim=shim)
 
 
-# --- ritz0's dialect: real modules (#5038) ----------------------------------
+# --- ritz0's dialect: real modules ------------------------------------------
 
 def global_symbols(obj: Path) -> tuple[set[tuple[str, int]], set[str]]:
     """The object's defined non-local symbols, with their binding, and the

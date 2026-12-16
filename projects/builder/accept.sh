@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host `./rz` versus the builder image, one package at a time (AGAST #4823).
+# Host `./rz` versus the builder image, one package at a time.
 #
 #   bash projects/builder/accept.sh <image>
 #

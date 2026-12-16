@@ -71,7 +71,7 @@ from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _lines, _ok 
 
 # The kernel prints this banner once it is up (klog.ritz); the loader prints
 # its own "Harland UEFI Bootloader" banner first. The two delimit the
-# firmware/loader and kernel phases of a boot (AGAST #5058).
+# firmware/loader and kernel phases of a boot.
 KERNEL_BANNER = b"Harland kernel starting..."
 
 
@@ -132,14 +132,13 @@ CONTRACT_CASES = [
 NOTES = "/var/notes.txt"
 NOTES_TEXT = "hello world"              # one line, then LF: 12 bytes
 # The editor's alternate screen has no prompt to settle on, so the frame
-# itself is the settle (AGAST #5058): wait for the status line's mode label
+# itself is the settle: wait for the status line's mode label
 # — the editor's prompt — or, with no expected mode, the next repaint, then
 # drain a short quiet (DRAIN) so the rest of the same frame (the message
 # line, the cursor) lands. The picker's query/backspace repaints change text,
 # not the mode, so those still settle on a QUIET with nothing new (their
 # change often lands while the keys are still being typed). The save path's
-# longer latency is Editor.save's wait for its message, not a quiet period
-# (AGAST #4808's gate).
+# longer latency is Editor.save's wait for its message, not a quiet period.
 DRAIN = float(os.environ.get("BF_DRAIN", "0.15"))   # frame-drain after the marker
 QUIET = float(os.environ.get("BF_QUIET", "0.4"))    # quiet settle for the picker's repaint
 SHORT = 0.02                                         # poll interval while settling
@@ -482,7 +481,7 @@ def failed_save(con: Console, fault: str, timeout: float) -> int:
                  f"{fault}: the editor starts on {NOTES}, its status line on row 29 of 30", ed.raw)
     # Harland's O_SYNC close fails with SaveError.Failed -> "not written:
     # <errno>" (SaveError.Unpersisted, "not saved to storage", is Linux's
-    # directory fsync only; AGAST #5058).
+    # directory fsync only).
     msg = ed.save(b"idraft \x1b:w\r", answer="not written: ")
     fails += _ok(ed.dirty(), f"{fault}: the buffer stays dirty ([+])", ed.scr.status().encode())
     fails += _ok(f'"{NOTES}" not written: ' in msg and "may already have changed" not in msg,
@@ -717,7 +716,7 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
     session, log_path, timeout, qemu = SESSIONS[argv[0]], argv[1], float(argv[2]), argv[4:]
-    # Under /tmp: sun_path is 107 bytes (shell_session.py, AGAST #4177).
+    # Under /tmp: sun_path is 107 bytes (shell_session.py).
     sock_dir = tempfile.mkdtemp(prefix="rz_bf_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
     srv = socket.socket(socket.AF_UNIX)

@@ -2,10 +2,10 @@
 # Test JSON builder functionality
 # Exit only 0 or 1: no set -e, whose curl exit 7 leaked out as the status.
 
-# The valet under test: $VALET, else ./rz build valet's debug binary (#1403)
+# The valet under test: $VALET, else ./rz build valet's debug binary
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VALET="${VALET:-$SCRIPT_DIR/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1

@@ -3,10 +3,10 @@
 # Borque's `verify` for ritz (.borque/profile.toml): gate a room's
 # HEAD and BLOCK until the verdict, exiting with the gate's own code.
 #
-#   .borque/verify.sh <worktree> <room>      e.g. ... ritz-task-3722
+#   .borque/verify.sh <worktree> <room>      e.g. ... ritz-task-<id>
 #
 # run-gate.sh starts the gate detached and prints its log; --wait blocks on
-# that log.  The gate is named after the task id (3722), as a room names it
+# that log.  The gate is named after the task id (<id>), as a room names it
 # by hand, so its log is <gate dir>/3722-<sha12>-<n>.log.
 #
 # Exit: the gate's code (0 pass, 2 fail, 98 no verdict, 99 HEAD moved), or

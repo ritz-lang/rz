@@ -81,8 +81,7 @@ part_cli() {
 expect help      0       'Usage'           -- "$BIN" --help
 expect version   0       'rz '             -- "$BIN" --version
 expect unknown   nonzero 'Unknown command' -- "$BIN" no-such-command-2460
-# `./rz compare` was deleted as dead code (AGAST #1836): rz must not
-# forward to it, so `compare` is unknown and spawns nothing.
+# There is no `./rz compare`: rz must not forward one, so `compare` is unknown and spawns nothing.
 expect compare   2       'Unknown command' -- inws compare
 if inws compare 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: compare: delegated to a deleted ./rz command"; fails=$((fails+1))
@@ -96,7 +95,7 @@ else
     echo "ok: help-no-stubs"
 fi
 
-# `run` is native (AGAST #5109): it resolves the project and builds it, so a
+# `run` is native: it resolves the project and builds it, so a
 # workspace with no such package reports that without touching the fake rz0.
 expect run-noproject 1 '^Error: Specify a project to run$' -- inws run
 expect run-unknown   1 "^Error: Project 'p' not found \\(no ritz.toml there\\)$" -- inws run p
@@ -115,7 +114,7 @@ fi
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
 
-# `build` is native (AGAST #5105): the error paths need no compiler, so they
+# `build` is native: the error paths need no compiler, so they
 # run here; a real build is covered by the parity harness (`build *` cases)
 # and by ./rz test rz's own project build.
 expect build-noproject 1 'Error: Specify a project' -- inws build
@@ -180,7 +179,7 @@ fi
 # --- part test-runner: `rz test`'s native runner: test.sh's compiler, snapshots, concurrent runs
 part_test_runner() {
 # `rz test` names the run's compiler to a package's test.sh in
-# RZ_TEST_COMPILER (AGAST #5905): a test-only fixture whose test.sh records it.
+# RZ_TEST_COMPILER: a test-only fixture whose test.sh records it.
 SW=$TMP/testshws
 mkdir -p "$SW/projects/shpkg"
 printf '%s\n' '[workspace]' 'name = "testshfixture"' 'version = "0.1.0"' \
@@ -201,7 +200,7 @@ for c in ritz0 ritz1; do
     fi
 done
 
-# --- native test (AGAST #5108) ---------------------------------------------
+# --- native test ------------------------------------------------------------
 # `test` no longer delegates: it resolves the project and runs the native
 # runner. In a workspace with no rz.toml it reports rz0's errors and spawns
 # nothing (the fake ./rz0 would print ARGV: if it were still forwarding).
@@ -256,7 +255,7 @@ for mode in check update; do
     fi
 done
 
-# --- concurrent runs must not share one outcome file (AGAST #5432) ----------
+# --- concurrent runs must not share one outcome file ------------------------
 # Every file run writes its verdict to $TMPDIR/rz-test/unit-result*.json, and
 # ci-local's parallel jobs share one TMPDIR. A fixed path let one `rz test`
 # unlink/read/write another's file: a passing run spuriously failed, and the
@@ -497,7 +496,7 @@ fi
 
 # --- part clean: native clean on a fixture workspace
 part_clean() {
-# --- native clean (AGAST #5102) --------------------------------------------
+# --- native clean -----------------------------------------------------------
 # clean removes build/ itself and needs no ./rz. The fixture has two projects
 # with build/, one without, and one [workspace].exclude with build/ (must be
 # left alone). It has no ./rz, so any delegation would fail outright.
@@ -573,7 +572,7 @@ fi
 
 # --- part jobs: -j bounds the compiler processes; a current binary or archive is reused
 part_jobs() {
-# --- -j bounds concurrent compiler processes (AGAST #5437) ------------------
+# --- -j bounds concurrent compiler processes --------------------------------
 # A single-package build runs one compiler process per module; `-j N` is the
 # ceiling on how many run at once. It used to be parsed and then ignored, so
 # every module compiled one at a time. Count the compiler runs with a python3
@@ -756,7 +755,7 @@ printf 'x' >>"$JW/projects/lp/build/debug/liblp.a"
 lrun; lcheck archive-uptodate-rewritten rebuilt
 lrun --no-cache; lcheck archive-uptodate-no-cache rebuilt
 
-# --- one object per module per machine (AGAST #6091) -------------------------
+# --- one object per module per machine --------------------------------------
 # Two packages import the same dependency modules. The first compiles them;
 # the second, and a rebuild of the first from scratch, take their objects
 # from the shared store and run no compiler for them. An edit misses for the
@@ -847,7 +846,7 @@ fi
 
 # --- part new: the deps-env reference, then native new (it adds a package to the real tree)
 part_new() {
-# --- dependency / namespace / child-env reference (AGAST #5104) ------------
+# --- dependency / namespace / child-env reference ---------------------------
 # test/test_deps_env_corpus.ritz holds the Ritz resolver to the checked-in
 # Python reference; this keeps the reference in step with the tree, so a
 # manifest change that moves a dependency, namespace or RITZ_PATH entry fails
@@ -861,7 +860,7 @@ else
     fails=$((fails+1))
 fi
 
-# --- native new (AGAST #5258) ----------------------------------------------
+# --- native new -------------------------------------------------------------
 # The scaffolded files and the refusals. The generated package is a member of
 # the workspace it lands in (projects/* here, projects/** at the root), so
 # build/test/run accept it without any rz.toml edit.
@@ -960,7 +959,7 @@ rm -rf "$GEN_DIR"
 # --- part dispatch: the root ./rz dispatcher
 part_dispatch() {
 # ---------------------------------------------------------------------------
-# The root ./rz (AGAST #5101): tools/rz-routes, the fall to rz0,
+# The root ./rz: tools/rz-routes, the fall to rz0,
 # the cached native build, and no silent fallback.
 # ---------------------------------------------------------------------------
 # A sandbox workspace holds the real dispatcher and routing table, a fake rz0
@@ -1032,7 +1031,7 @@ else
     echo "FAIL: dispatch-default-rz0: rc=$rc: $out"; fails=$((fails+1))
 fi
 
-# build/test/run are native in the table (AGAST #5109): `./rz` starts
+# build/test/run are native in the table: `./rz` starts
 # no Python for them, only rz. The fake native echoes its argv; the
 # fake rz0 logs every argv it receives, so a Python start would show up.
 for sub in build test run; do
@@ -1062,7 +1061,7 @@ else
     echo "FAIL: dispatch-impl-native: $out"; fails=$((fails+1))
 fi
 
-# `clean` is native in tools/rz-routes (#5102).
+# `clean` is native in tools/rz-routes.
 out=$(dispatch clean p 2>/dev/null); rc=$?
 if [ $rc -eq 0 ] && grep -qx 'NATIVE clean p' <<<"$out"; then
     echo "ok: dispatch-clean-native"
@@ -1113,7 +1112,7 @@ fi
 
 # --- part parity: rz against rz0 on the fixture cases, and a broken rz caught
 part_parity() {
-# --- rz parity harness (AGAST #5100) ---------------------------------------
+# --- rz parity harness ------------------------------------------------------
 # Run commands through rz0 and rz, each in its own fresh
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
 # output and produced files.
@@ -1121,7 +1120,7 @@ part_parity() {
 # `build-real-bin` builds the whole deckard package twice with `--no-cache`
 # (once per implementation), which is minutes of compilation, not seconds:
 # the 300 s per-run default reddened under a loaded gate and hid the real
-# error behind a timeout (AGAST #5540). rz0's deckard build takes ~900 s on
+# error behind a timeout. rz0's deckard build takes ~900 s on
 # a GitHub runner and passed 1200 s on a slow one: the limit is
 # 1.5x its slowest pass or more (projects/ritz/tools/test_ci_time_limits.py).
 if [ "$PARITY_COMPILER" != ritz0 ]; then
@@ -1199,7 +1198,7 @@ fi
 
 # --- part real: `rz test` against rz0 on real packages
 part_real() {
-# --- test parity on real projects (AGAST #5108) ----------------------------
+# --- test parity on real projects -------------------------------------------
 # The fixture cases prove the four outcomes; these two prove the runner on
 # real packages. Both implementations run from the workspace root and only
 # the verdict lines are compared (timings normalised): build chatter is not

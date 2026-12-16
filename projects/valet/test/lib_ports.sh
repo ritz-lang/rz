@@ -1,11 +1,11 @@
-# lib_ports.sh - free TCP ports for valet shell tests (AGAST #3685, #3694)
+# lib_ports.sh - free TCP ports for valet shell tests
 #
 # Source it:  . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 #
 # valet sets SO_REUSEPORT, so a second valet on the same port binds without
 # error and the kernel splits connections between the two. With fixed ports a
 # gate's client once finished its handshake with a room's mutated valet on the
-# same port (#3685). Two copies of a test at once, in two gate slots or a gate
+# same port. Two copies of a test at once, in two gate slots or a gate
 # and a room's by-hand run, must never share a port, so each run picks random
 # unused ones below the kernel's ephemeral range (32768 on), where no client
 # socket's local port can be. A port given by hand (PORT=...) is still

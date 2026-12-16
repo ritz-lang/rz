@@ -6,11 +6,10 @@
 #   bash .claude/room-unit.sh restart-self
 #
 # A room (adele-agent@ritz-task-<id>.service) runs under a 5G memory cap in
-# ritz-rooms.slice (#1811).  A direct `systemd-run --user make ...` starts a
+# ritz-rooms.slice.  A direct `systemd-run --user make ...` starts a
 # sibling unit with no cap of its own, so the build leaves the room.  The
 # room's settings (.claude/provision-room.sh) therefore DENY every direct
-# systemd-run spelling, and tests that need a real unit come through here
-# (AGAST #3568).
+# systemd-run spelling, and tests that need a real unit come through here.
 #
 # Every unit started here is pinned:
 #   --user --wait --collect               ends when the command does

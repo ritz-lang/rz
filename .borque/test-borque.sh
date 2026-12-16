@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for .borque/ (AGAST #3722): the profile parses with Borque's own
+# Tests for .borque/: the profile parses with Borque's own
 # validator, and verify.sh / train-gate.sh block and return the gate's code.
 #
 #   bash .borque/test-borque.sh
@@ -101,9 +101,8 @@ codes 0
 RZ_GATE_SCRIPT="$STUB" run "$V" "$W" >/dev/null 2>&1; rc=$?
 check '[[ $rc -ne 0 && $(starts) -eq 0 ]]' "verify.sh refuses a missing room argument (rc=$rc)"
 
-# train-gate.sh: what `train.sh gate` sets.  No package-test step (AGAST
-# #3970): the gate's test-all job tests every package (#3969), so a car
-# touching a package gates as a compiler-only one does.
+# train-gate.sh: what `train.sh gate` sets.  No package-test step: the
+# gate's test-all job tests every package, so a car touching a package gates as a compiler-only one does.
 TP="$T/train-pkg"; make_train "$TP" projects/pkg/a.ritz
 BASE="$(git -C "$TP" rev-parse origin/main)"
 codes 0
@@ -185,7 +184,7 @@ chmod +x "$T/bin/systemd-run" "$T/bin/systemctl" "$T/bin/ps" "$T/host-bin/ps"
     out="$(RZ_GATE_CMD='exit 2' run "$V" "$W" ritz-task-3722 2>&1)"; rc=$?
     check '[[ $rc -eq 2 ]]' "real gate: verify.sh exits 2 for a failing gate, got $rc" || why "${L%-1.log}-2.log"
 
-    # No package-test step after the gate command (AGAST #3970): a train
+    # No package-test step after the gate command: a train
     # touching a package passes or fails on the gate command alone.
     T12="$(git -C "$TP" rev-parse --short=12 HEAD)"
     out="$(RZ_PKG_TEST=false RZ_GATE_CMD='exit 0' run "$TG" "$TP" 2>&1)"; rc=$?

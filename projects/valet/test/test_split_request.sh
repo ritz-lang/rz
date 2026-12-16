@@ -1,9 +1,9 @@
 #!/bin/bash
 # test_split_request.sh - plain-HTTP requests that arrive over several reads
 #
-# valet_handle_connection parsed whatever the first recv returned. A request
-# whose headers had not all arrived parsed as incomplete, and valet closed the
-# connection with no response and no log line (AGAST #2201). The HTTPS twin of
+# A request whose headers have not all arrived in the first recv is
+# incomplete, not a reason to close the connection with no response and no
+# log line: valet_handle_connection reads until it is whole. The HTTPS twin of
 # this test is Test 5 in test_tls_socket.sh.
 #
 # Tests:
@@ -17,7 +17,7 @@
 # A step in main.yml's build-all job. Exit only 0 or 1 (see test_tls_socket.sh).
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1

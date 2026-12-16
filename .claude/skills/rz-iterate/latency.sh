@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Per-car merge latency: enqueue -> gate -> push -> CI green (AGAST #5065).
+# Per-car merge latency: enqueue -> gate -> push -> CI green.
 #
 # The train appends to a journal in the gate log dir, <gate dir>/latency.tsv
 # (RZ_LATENCY_LOG overrides), so the number is measured per car, not guessed:

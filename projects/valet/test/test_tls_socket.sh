@@ -3,8 +3,7 @@
 #
 # test_tls_e2e and the RFC 8448 tests call tls_server_process directly, so they
 # cannot see valet_handle_tls_connection: its recv/send submission, or how it
-# reads completions. Only a real client on a real socket exercises that layer
-# (AGAST #2190).
+# reads completions. Only a real client on a real socket exercises that layer.
 #
 # Tests:
 #   - Handshake completes with -groups X25519
@@ -12,25 +11,22 @@
 #   - A GET over the established session returns the response
 #   - Sequential connections each complete
 #   - CCS, Finished and the first request arriving in one write
-#   - A request whose headers span two records (AGAST #2201)
+#   - A request whose headers span two records
 #   - A body in a later record than its headers, then a keep-alive GET
 #   - Two pipelined requests in one record both answered
-#   - One record split across two TCP writes (AGAST #2197 item 1)
-#   - A request's two records in one TCP write (AGAST #2197 item 2)
+#   - One record split across two TCP writes
+#   - A request's two records in one TCP write
 #   - Headers over the 8 KiB request limit get a 413, not a silent close
 #   - A chunked body across records, then a keep-alive GET; Content-Length
-#     with Transfer-Encoding is a 400 (AGAST #1865)
+#     with Transfer-Encoding is a 400
 #   - A client hanging up mid-handshake does not spin the server
 #   - A client's close_notify is a clean close, not "decrypt failed"
-#     (AGAST #2197 item 4)
 #   - A client's KeyUpdate, update_requested, is honoured and answered
-#     (AGAST #3679)
 #   - Responses sent in short sends, under a small SO_SNDBUF, arrive intact
-#     (AGAST #2197 item 5)
 #   - A handshake flight sent in short sends, a big cert chain under a small
-#     SO_SNDBUF, completes (AGAST #3677)
+#     SO_SNDBUF, completes
 #   - Every connection valet closes ends with its close_notify, not a bare
-#     EOF (AGAST #2196)
+#     EOF
 #
 # Usage: bash projects/valet/test/test_tls_socket.sh  (after ./rz build valet)
 # PORT, SPORT and HPORT pin the three servers' ports; by default each run picks its own
@@ -86,10 +82,10 @@ fi
 # Ports. valet sets SO_REUSEPORT, so a second valet on the same port binds
 # without error and the kernel splits connections between the two. With fixed
 # ports, a gate's client once finished its handshake with a room's mutated
-# valet on the same port (AGAST #3685). Two copies of this script at once, in
+# valet on the same port. Two copies of this script at once, in
 # two gate slots or a gate and a room, must never share a port, so each picks
 # random unused ones below the kernel's ephemeral range (32768 on), where no
-# client socket's local port can be (lib_ports.sh, shared since #3694). PORT,
+# client socket's local port can be (lib_ports.sh, shared with the other suites). PORT,
 # SPORT and HPORT can still be given by hand, but a port that already has a
 # listener is refused, not shared.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
@@ -118,7 +114,7 @@ done
 # Send one GET through s_client; prints everything s_client printed. The sleep
 # holds stdin open so s_client does not hang up before the response arrives.
 # cat, not printf: bash's printf writes line by line, so s_client could send
-# the request as several records. valet must handle that (#2201, Test 5), but
+# the request as several records. valet must handle that (Test 5), but
 # these tests are about the handshake, so they send it in one.
 printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
     > "$WORK/request"
@@ -306,7 +302,7 @@ while True:
         break
     except ssl.SSLEOFError:
         # suppress_ragged_eofs=False semantics: a strict client calls the
-        # stream truncated (AGAST #2196).
+        # stream truncated.
         reply += b"\nTLS: EOF without close_notify\n"
         break
 sys.stdout.write(reply.decode("latin-1"))
@@ -315,8 +311,8 @@ EOF
 
 # Every connection valet closes ends with its close_notify: a client that
 # demands one (Python's suppress_ragged_eofs=False) sees anything else as a
-# truncated stream. valet queued the alert, then shut down and freed the
-# task before the send completed (AGAST #2196).
+# truncated stream, so the task must outlive the alert's send, not be shut
+# down and freed as soon as the alert is queued.
 check_close_notify() {
     if grep -q "^TLS: close_notify$" <<<"$2"; then
         pass "$1: ended with close_notify"
@@ -343,8 +339,8 @@ cpu_ticks() {
     sed 's/.*) //' "/proc/$SERVER_PID/stat" | cut -d' ' -f12,13 | awk '{print $1 + $2}'
 }
 
-# A request split across records used to be parsed one record at a time: the
-# first was incomplete, and valet closed without a response (AGAST #2201).
+# A request split across records is framed as a whole, not one record at a
+# time: the first record alone is incomplete, not a reason to close.
 echo "=== Test 5: request headers split across two records ==="
 OUT="$(raw_client split 2>&1)"
 check_close_notify "split headers" "$OUT"
@@ -415,8 +411,8 @@ else
     echo "--- server"; tail -5 "$WORK/server.log"
 fi
 
-# The framing a plain request gets, from http's lib/h1_framing.ritz
-# (AGAST #1865): a chunked body is read as part of its request.
+# The framing a plain request gets, from http's lib/h1_framing.ritz:
+# a chunked body is read as part of its request.
 echo "=== Test 10a: chunked body across records, then a keep-alive GET ==="
 OUT="$(raw_client chunkedbody 2>&1)"
 NRESP="$(grep -o "HTTP/1.1 [0-9]" <<<"$OUT" | wc -l)"
@@ -452,8 +448,8 @@ else
     fail "hangup: server spinning ($SPENT ticks in 1s)"
 fi
 
-# A client's close_notify came back from tls_server_read as -1, so every
-# normal hangup logged a warning (AGAST #2197 item 4).
+# A client's close_notify is a normal hangup: no "TLS decrypt failed" in the
+# log.
 echo "=== Test 12: client sends close_notify, then hangs up ==="
 BEFORE="$(grep -c "TLS decrypt failed" "$WORK/server.log")"
 OUT="$(raw_client closenotify 2>&1)"
@@ -471,8 +467,8 @@ else
     pass "close_notify: clean close, no decrypt warning"
 fi
 
-# A client's KeyUpdate (RFC 8446 4.6.3) came back from tls_server_read as -1:
-# the connection died with "TLS decrypt failed" (AGAST #3679). s_client's K
+# A client's KeyUpdate (RFC 8446 4.6.3) must not end the connection with
+# "TLS decrypt failed". s_client's K
 # command sends KeyUpdate(update_requested), so valet must rekey its reads
 # and send its own KeyUpdate before the next response. Without -ign_eof,
 # which turns s_client's commands off; the sleeps keep stdin open instead.
@@ -506,8 +502,8 @@ fi
 
 # A second server with the smallest send buffer: a 3500-byte response no
 # longer fits in one send while the client is not reading, so it goes out in
-# pieces. The TLS SEND state took the first piece for the whole record and
-# moved on, so the rest of the record never followed (AGAST #2197 item 5).
+# pieces. The TLS SEND state must send the rest of a record before it moves
+# on, not take the first piece for the whole record.
 echo "=== Test 13: short sends under a small SO_SNDBUF ==="
 cat > "$WORK/valet_sndbuf.json" <<EOF2
 {"server":{"port":$SPORT,"sndbuf":1024},"tls":{"enabled":true,"cert":"$WORK/cert.pem","key":"$WORK/key.pem"}}
@@ -593,8 +589,8 @@ fi
 { kill -9 "$SNDBUF_PID"; wait "$SNDBUF_PID"; } 2>/dev/null
 
 # The handshake flight goes out in short sends too, once the certificate chain
-# outgrows the send buffer. HANDSHAKE_SEND closed the connection on the first
-# short send instead of sending the rest from write_pos (AGAST #3677). Three
+# outgrows the send buffer. HANDSHAKE_SEND sends the rest from write_pos
+# rather than closing the connection on a short send. Three
 # filler certificates behind the leaf make a ~5.7 KB chain; valet reads at most
 # 8 KiB of PEM, and the chain is 7.9 KB of it.
 echo "=== Test 14: handshake flight in short sends (big cert chain) ==="
@@ -674,7 +670,7 @@ while True:
         break
     except ssl.SSLEOFError:
         # suppress_ragged_eofs=False semantics: a strict client calls the
-        # stream truncated (AGAST #2196).
+        # stream truncated.
         reply += b"\nTLS: EOF without close_notify\n"
         break
 sys.stdout.write(reply.decode("latin-1"))

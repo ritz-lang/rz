@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push a commit of main to Gitea (AGAST #4846).
+# Push a commit of main to Gitea.
 #
 #   push_to_gitea.sh <repo-url> <commit>
 #

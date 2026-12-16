@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wait until <image>:<commit> is in its registry (AGAST #4846).
+# Wait until <image>:<commit> is in its registry.
 #
 #   wait_for_builder_image.sh <image> <commit>
 #

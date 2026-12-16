@@ -1,5 +1,5 @@
 #!/bin/bash
-# z8's ported sage corpus gate (epic #5183).
+# z8's ported sage corpus gate.
 #
 # The 172 cases in test/js/ are the sage tests that belong to z8, ported to
 # end-to-end JavaScript; sage's two float.ritz tests moved to F1's ritzlib
@@ -18,7 +18,7 @@
 #
 # RITZ_REF_NODE=/path/to/node re-runs every case against the reference and
 # fails if an expectation has drifted. An unset or missing reference is a
-# counted SKIP with its reason, never a pass (ritzunit DF1, #5231).
+# counted SKIP with its reason, never a pass (ritzunit DF1).
 set -u
 cd "$(dirname "$0")"
 

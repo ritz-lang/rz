@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tag and push the builder image that projects/builder/test.sh built and
-# tested (AGAST #4824).  .github/workflows/builder.yml runs it.
+# tested.  .github/workflows/builder.yml runs it.
 #
 #   publish_builder.sh [--dry-run] [--commit-only] [--src-key <key>] <commit> <image> <ref>
 #
@@ -23,12 +23,12 @@
 # characters.  A tag that comes out as `main`, `ritz1-*` or a 40-hex commit
 # is refused: those tags are this script's, and a git tag must not move them.
 #
-# --commit-only (AGAST #4846) pushes <image>:<commit> alone, for a push to
+# --commit-only pushes <image>:<commit> alone, for a push to
 # main only: main.yml's builder-image job publishes every main commit's image
 # for huburght's Woodpecker, whose steps run it, and leaves :main to
 # builder.yml.
 #
-# --src-key <key> (AGAST #4903) also pushes <image>:src-<key>, <key> the hex
+# --src-key <key> also pushes <image>:src-<key>, <key> the hex
 # content key from projects/ritz/tools/builder_src_key.py: a later commit
 # whose key is the same finds this tag already in the registry and
 # retags it for its own commit instead of rebuilding. <key> must be

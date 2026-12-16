@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# restore-wip.sh — bring a re-spawned room's evacuated WIP back (AGAST #4287).
+# restore-wip.sh — bring a re-spawned room's evacuated WIP back.
 #
 #   restore-wip.sh [--remote <remote>] [--ref <ref>] <room> <worktree>
 #
@@ -55,8 +55,8 @@ marker="$(g rev-parse --git-path wip-restored)"
 [[ "$marker" == /* ]] || marker="$wt/$marker"
 
 # 1. The room's refs on the remote. A main ref's name is the room, or the room
-#    plus a -<stamp> fallback (starts with a digit, so ritz-task-9 never takes
-#    ritz-task-90 or ritz-task-9-foo). Anything else whose name starts with a
+#    plus a -<stamp> fallback (starts with a digit, so room x-9 never takes
+#    x-90 or x-9-foo). Anything else whose name starts with a
 #    main ref's name plus '+' or '.orig-head' belongs to that ref.
 listing="$(git -C "$wt" ls-remote "$remote" 'refs/wip/*' 2>/dev/null)" || die "git ls-remote $remote failed"
 declare -A sha_of=()

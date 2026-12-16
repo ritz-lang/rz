@@ -3,10 +3,10 @@
 #
 # A request bigger than the 8 KB read buffer is read into a per-task heap
 # buffer, and a response bigger than the 8 KB write buffer is built in one.
-# Both used the same per-task slot, and acquiring the response buffer
-# unmapped the request the handler was still reading (AGAST #3900): the
-# zeus proxy, sizing its reply before copying a large POST body, read freed
-# memory. POST /mirror (stand-alone mode) acquires its response buffer
+# They are separate buffers: if they shared one per-task slot, acquiring the
+# response buffer would unmap the request the handler is still reading, and
+# the zeus proxy, sizing its reply before copying a large POST body, would
+# read freed memory. POST /mirror (stand-alone mode) acquires its response buffer
 # first, then copies the request body into it.
 #
 # Tests:
@@ -19,7 +19,7 @@
 # No ab/wrk needed. Exit only 0 or 1.
 
 VALET="${VALET:-$(dirname "$0")/../build/debug/valet}"
-# A free port, never a fixed one: valet's SO_REUSEPORT would share it (#3694).
+# A free port, never a fixed one: valet's SO_REUSEPORT would share it.
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1

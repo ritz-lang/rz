@@ -1,11 +1,11 @@
 #!/bin/bash
 # test_short_send.sh - plain-HTTP responses that go out in short sends
 #
-# valet_handle_connection's SEND state resumed short sends only for BigBuf
-# responses. A response built in task.write_buf (up to 8 KiB) that the kernel
-# took only part of moved on to keep-alive with its tail unsent, so the next
-# response followed a truncated one (AGAST #3678). The HTTPS twin of this test
-# is Test 13 in test_tls_socket.sh (AGAST #2197 item 5).
+# valet_handle_connection's SEND state resumes short sends for every
+# response, not only BigBuf ones: a response built in task.write_buf (up to
+# 8 KiB) that the kernel took only part of must not move on to keep-alive with
+# its tail unsent, or the next response follows a truncated one. The HTTPS twin of this test
+# is Test 13 in test_tls_socket.sh.
 #
 # Tests:
 #   - write_buf responses under a small SO_SNDBUF arrive intact, one after
@@ -14,7 +14,7 @@
 #
 # Usage: bash projects/valet/test/test_short_send.sh  (after ./rz build valet)
 # PORT pins the server's port; by default each run picks its own (see
-# test_tls_socket.sh, "Ports", AGAST #3685).
+# test_tls_socket.sh, "Ports").
 #
 # A step in main.yml's build-all job. Exit only 0 or 1 (see test_tls_socket.sh).
 
@@ -63,7 +63,7 @@ fi
 
 # valet sets SO_REUSEPORT: a fixed port could share a listener with another
 # copy of this script (a gate and a room's mutant), so pick an unused one
-# below the ephemeral range (lib_ports.sh, AGAST #3685, #3694).
+# below the ephemeral range (lib_ports.sh).
 . "$(dirname "${BASH_SOURCE[0]}")/lib_ports.sh"
 PORT="${PORT:-$(pick_port)}"
 require_free_port "$PORT" || exit 1
@@ -85,7 +85,7 @@ done
 # closing), one at a time: each is sent while the client is not reading, so
 # the server's send backs up and goes out short; then the client reads that
 # response slowly and checks it arrived whole before sending the next.
-# Not pipelined: plain-HTTP valet treats one recv as one request (AGAST #1865).
+# Not pipelined: plain-HTTP valet treats one recv as one request.
 short_send_client() {
     timeout "$CLIENT_TIMEOUT" python3 - "$PORT" "$1" "$2" <<'EOF2'
 import socket, sys, time

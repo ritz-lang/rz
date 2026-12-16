@@ -354,7 +354,7 @@ def run_impl(cmd: list[str], root: Path, timeout: float,
     # otherwise resolves it against the repository it runs from. Point both
     # at the fixture's list so a `test --all` case compares the same excuses.
     # The `build` cases must not: the native `build --all` carries no
-    # known-failures gate (AGAST #5106), so a build excuse would xpass on one
+    # known-failures gate, so a build excuse would xpass on one
     # side only.
     if summary:
         env["RITZ_KNOWN_FAILURES"] = str(root / "known-failures")

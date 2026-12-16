@@ -478,10 +478,10 @@ def test_a_committed_nitro_boot_log_exists():
     assert "Harland kernel starting..." in text
 
 
-def test_the_1851_acceptance_log_records_dhcp_and_an_answered_peer_ping():
-    """AGAST #1851's acceptance, in the committed artefact: a VPC DHCP lease,
-    an echo request from the peer instance, harland's reply, and the peer's
-    own console confirming it got the reply."""
+def test_the_peer_ping_log_records_dhcp_and_an_answered_peer_ping():
+    """The committed Nitro networking log: a VPC DHCP lease, an echo request
+    from the peer instance, harland's reply, and the peer's own console
+    confirming it got the reply."""
     log = INDIUM / "boot-logs" / "2026-11-20-d6937a69d5a3.txt"
     text = log.read_text(errors="replace")
     assert re.search(r"^# peer: i-[0-9a-f]+ 172\.31\.", text, re.M)

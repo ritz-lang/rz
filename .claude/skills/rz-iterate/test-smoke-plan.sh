@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for smoke-plan.sh (AGAST #4580 item 9) in a scratch repo.
+# Tests for smoke-plan.sh in a scratch repo.
 # Run: bash test-smoke-plan.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -14,7 +14,7 @@ has() { grep -qE "$2" <<<"$1" && ok "$3" || { bad "$3"; echo "$1" | sed 's/^/   
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 R="$T/repo"; git init -q -b main "$R"; cd "$R" || exit 1
 # The rz package, which every real tree has; the planner drops a
-# pkg: whose directory the tip lacks (#5101), pkg:rz included.
+# pkg: whose directory the tip lacks, pkg:rz included.
 mkdir -p projects/rz; echo x > projects/rz/.keep
 echo x > README.md; git add .; git commit -qm init
 # change <path>...: one commit touching each path; prints its SHA.
@@ -42,14 +42,14 @@ change projects/ritz/tools/t.py >/dev/null;     eq "$(targets)" "smoke tools-rat
 change projects/ritz/scripts/s.sh >/dev/null;   eq "$(targets)" "smoke tools-ratchets harness-selftest" "scripts run the harness self-tests"
 change projects/ritz/build.py >/dev/null;       eq "$(targets)" "smoke suite-count tools-unit unit" "other ritz files run unit and tools-unit"
 change projects/nexus/src/n.ritz >/dev/null;    eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "a package builds the compilers, then its own build and tests"
-# AGAST #4822: projects/builder has no ritz.toml (a Dockerfile, not a
+# projects/builder has no ritz.toml (a Dockerfile, not a
 # package), so pkg:builder would be `./rz build builder`, which fails.  Its
 # own test builds the image, which bootstraps the compilers inside it.
 change projects/builder/Dockerfile >/dev/null;  eq "$(targets)" "smoke tools-ratchets builder" "the builder image runs its own image test, not a package build"
 has "$(bash "$SP" plan)" "^builder	bash projects/builder/test.sh$" "the builder target runs projects/builder/test.sh"
 change .claude/skills/rz-iterate/train.sh >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "a skill runs its own tests and tools-unit"
-# AGAST #4580 bounce: tools/test_provision_room.py and test_smoke.py assert
+# tools/test_provision_room.py and test_smoke.py assert
 # SKILL.md's text, so a .claude/ change (markdown included) runs tools-unit.
 change .claude/skills/rz-iterate/SKILL.md >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "a skill's SKILL.md runs tools-unit and the skill's tests"
@@ -66,28 +66,28 @@ change .claude/settings.json >/dev/null;        eq "$(targets)" "smoke tools-rat
 change .claude/host-env.sh >/dev/null;          eq "$(targets)" "smoke tools-ratchets tools-unit skill:rz-iterate" "host-env.sh runs tools-unit and rz-iterate's tests"
 toml="$(change rz.toml)";                       eq "$(targets)" "smoke tools-ratchets deps-env build-all" "the workspace manifest builds everything and checks the deps-env corpus"
 change .github/workflows/main.yml >/dev/null;   eq "$(targets)" "smoke tools-ratchets" "CI config is smoke and the ratchets (the train gate covers the rest)"
-# AGAST #4587: train 814a64f4 went red on tools/test_ritz1_kind_match.py, a
+# Train 814a64f4 went red on tools/test_ritz1_kind_match.py, a
 # ratchet that reads ritz1 sources, which the compiler set never ran.
 change projects/ritz/grammars/h.grammar >/dev/null
 has "$(bash "$SP" plan)" "^tools-ratchets	make -C projects/ritz tools-ratchets$" "tools-ratchets runs the Makefile's source-reading subset"
 # tools-unit runs all of tools/ and unit all of ritz0, so a diff that needs
-# both runs them instead (#4587, #4622).
+# both runs them instead.
 change projects/ritz/ritz1/src/k.ritz projects/ritz/tools/k.py >/dev/null
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all-ritz1" "tools-unit subsumes tools-ratchets"
 change projects/ritz/ritz1/src/k.ritz .claude/settings.json >/dev/null
 eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit ritz1-unit matrix build-all-ritz1" "and so does a .claude/ change's tools-unit"
 
-# AGAST #4672: every car runs the ratchets (~15 s), not only a compiler
-# change: #4653 and #4654 both broke a pin their smoke never ran.  Only
+# Every car runs the ratchets (~15 s), not only a compiler change: two cars
+# broke a pin their smoke never ran.  Only
 # tools-unit and unit together subsume them (tools/ and all of ritz0).
 change projects/ritz/tools/v.py >/dev/null
 has "$(bash "$SP" plan)" "^tools-ratchets	" "tools-unit alone does not subsume the ratchets (ritz0's -m inproc half)"
 change projects/ritz/build.py >/dev/null
 eq "$(targets)" "smoke suite-count tools-unit unit" "tools-unit and unit together do"
 
-# AGAST #4902: the tree guards (tracked *.orig/*.rej, liveness) run in
-# tools-ratchets and tools-unit, so every plan must hold one of the two.
-# #4773's car tracked ritz1/src/monomorph.ritz.orig and planned no tools-unit.
+# The tree guards (tracked *.orig/*.rej, liveness) run in tools-ratchets and
+# tools-unit, so every plan must hold one of the two.  A car once tracked
+# ritz1/src/monomorph.ritz.orig and planned no tools-unit.
 mark="$(git rev-parse HEAD)"
 change projects/ritz/ritz1/src/monomorph.ritz.orig >/dev/null
 has "$(bash "$SP" plan)" "^tools-ratchets	" "a ritz1-only leftover runs the tree guards (tools-ratchets)"
@@ -100,9 +100,9 @@ for p in docs/g.md projects/ritz/README.md projects/ritz/ritz0/g.py projects/rit
 done
 git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
 
-# AGAST #4777: two red trains from cars whose smoke passed.  #4772 changed
-# ritz1/src and broke ritz1/test (ritz1-unit, which nothing planned); #4739
-# changed a package that only ritz1 could not build (pkg: built with ritz0).
+# Two red trains from cars whose smoke passed.  One changed ritz1/src and
+# broke ritz1/test (ritz1-unit, which nothing planned); one changed a
+# package that only ritz1 could not build (pkg: built with ritz0).
 change projects/ritz/ritz1/test/test_v.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ritz1-unit matrix" "ritz1/test runs ritz1's unit suites (no package sweep: no compiler change)"
 has "$(bash "$SP" plan)" "^ritz1-unit	make -C projects/ritz ritz1-unit$" "ritz1-unit runs the Makefile's ritz1 unit suites"
@@ -113,10 +113,10 @@ change projects/ritz/docs/LANGUAGE_SPEC.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets build-all-ritz1" "a language spec change builds every package under ritz1"
 change projects/ritz/docs/TESTING.md >/dev/null
 eq "$(targets)" "smoke doc-examples tools-ratchets" "other ritz docs do not"
-# AGAST #5656: ritz0 and ritz1 are at parity, so a diff that does not touch
-# the language builds and tests a package under ritz1 alone: pkg:.
-# A diff that does gets parity:, the package under all three compilers
-# (#4777, #4917).  "Touches the language" is the gate's own rule (#5903):
+# ritz0 and ritz1 are at parity, so a diff that does not touch the language
+# builds and tests a package under ritz1 alone: pkg:.  A diff that does gets
+# parity:, the package under all three compilers.  "Touches the language" is
+# the gate's own rule:
 # the diff moves ritz1's build closure (tools/compiler_closure.py: the
 # compilers, the grammar, the runtime, the ritzlib modules ritz1 imports).
 mkdir -p projects/ritz/ritz1/src
@@ -192,8 +192,8 @@ for g in build parity; do
     (cd "$T/stub" && bash -c "$(cut -f2 <<<"$pp")" >out.log 2>&1)
     eq "$(grep -c -- '^test harland --compiler ritz1_bootstrap$' "$T/stub/rz.log")" 0 "parity: skips the ritz1_bootstrap tests on a \`$g\` entry"
 done
-# A nested package (its own ritz.toml) is built by itself too: #4739's
-# arp.ritz is in harland/netstack, which harland's own build never compiles.
+# A nested package (its own ritz.toml) is built by itself too: an
+# arp.ritz in harland/netstack, which harland's own build never compiles.
 # The enclosing package stays (harland builds its nested *_abi deps).  An
 # excluded dir (rz.toml [workspace.exclude]) is not a package of its own.
 printf '[workspace.exclude]\n"projects/harland/boot" = "harland builds it"\n' > rz.toml
@@ -207,7 +207,18 @@ eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harla
 nest="$(git rev-parse HEAD~2)"; git mv -k projects/harland/netstack/ritz.toml projects/harland/netstack/x.toml; git commit -qm unnest
 eq "$(targets "$nest^!")" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:harland/netstack" "the planned commit's tree decides, not the work tree"
 git reset -q --hard HEAD~1
-# AGAST #5828: a workspace member under projects/ritz/tools/ (ritzgen) is a
+# A top-level dir with no ritz.toml of its own but packages nested below it
+# (larb: standards docs, and the ritz-stats tool) is a container, not a
+# package: `./rz build larb` finds no project.  Its nested package's change
+# plans that package alone, and its other files plan none.
+mark="$(git rev-parse HEAD)"
+change projects/docs/tools/stats/ritz.toml >/dev/null
+change projects/docs/tools/stats/src/s.ritz >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:docs/tools/stats" "a container's nested package plans that package, not the container"
+change projects/docs/tools/metrics/metrics.py >/dev/null
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap" "a container's file outside any package plans no pkg:"
+git reset -q --hard "$mark"
+# A workspace member under projects/ritz/tools/ (ritzgen) is a
 # package like any other: its own build and test/ suites run, under its path
 # id (`./rz test ritzgen` finds no such project).  A tools/ file outside one
 # is tools-unit's alone, and so is a tools/ dir with no ritz.toml.
@@ -223,7 +234,7 @@ eq "$(targets)" "smoke tools-ratchets tools-unit" "a tools/*.py plans no package
 change projects/ritz/tools/fixtures/f.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit" "a tools/ dir with no ritz.toml plans no package"
 git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
-# AGAST #4813: a top-level package rz.toml excludes (buddhafinger: built with
+# A top-level package rz.toml excludes (buddhafinger: built with
 # ritz1 only) runs its dedicated entry, never pkg:'s
 # three-compiler build, which is the sweep the exclusion keeps it out of.
 printf '"projects/editor" = "make -C projects/editor test"\n' >> rz.toml
@@ -231,7 +242,7 @@ change projects/editor/ritz.toml >/dev/null
 change projects/editor/src/e.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap entry:editor" "an excluded top-level package runs its dedicated entry, not pkg:"
 has "$(bash "$SP" plan)" "^entry:editor	make -C projects/editor test$" "entry: runs the package's own make test"
-# #4822 x #4813: the two rules side by side.  buddhafinger keeps its entry:
+# The builder and excluded-package rules side by side.  buddhafinger keeps its entry:
 # when the same diff touches the builder image, and projects/builder stays
 # builder even if rz.toml excludes it (it has no make test to run).  Reset
 # after, so the range assertion below is unchanged.
@@ -255,7 +266,7 @@ change projects/rythoz/lib/l.ritz projects/editor/src/e.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap entry:editor" "an on-hold package beside another: only the other's targets"
 git reset -q --hard "$mark"
 
-# AGAST #4752: a CI boot script's pin.  Train e0f78f1e went red on
+# A CI boot script's pin.  Train e0f78f1e went red on
 # test_ci_msix_boot.py after a car changed test_msix_boot.sh, which only
 # pkg:harland covered.  A path a projects/ritz/tools/test_ci_*.py names
 # runs that file (ci:), read from the planned commit's tree.
@@ -276,8 +287,8 @@ change projects/ritz/tools/test_ci_msix_boot.py >/dev/null
 eq "$(targets)" "smoke tools-ratchets tools-unit" "a pin itself is tools-unit's (which runs it)"
 git reset -q --hard "$mark"
 
-# AGAST #4898: train 0000283f79b4 went red in [ritz0 unit tests] after #4882
-# changed harland's virtio/blk.ritz: ritz0/tests/test_harland_*.py compile
+# Train 0000283f79b4 went red in [ritz0 unit tests] after a car changed
+# harland's virtio/blk.ritz: ritz0/tests/test_harland_*.py compile
 # and read harland sources (kernel/src, boot, the *_abi trees, tools,
 # build.py, ritz.toml) by paths relative to the tree, which no ci: pin
 # names.  So any non-doc harland path runs unit; a harland doc does not.
@@ -294,8 +305,7 @@ change projects/nexus/src/m.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "nor does another package"
 git reset -q --hard "$mark"
 
-# AGAST #5024: three suite-cap reds on 2026-11-28 (#4999's train, #5005 with
-# #4955, #4978 at +23 tests) passed room smoke and were first caught by
+# Three suite-cap reds on 2026-11-28 (one at +23 tests) passed room smoke and were first caught by
 # `train.sh precheck`: neither unit nor tools-ratchets checks the ritz0
 # suite's test-count cap.  Whatever plans unit (the ritz0 suite) also plans
 # suite-count, which tools-unit + unit's subsumption of the ratchets keeps.
@@ -312,14 +322,14 @@ change projects/ritz/ritzlib/w.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritzlib ritzlib-ritz1 matrix build-all-ritz1" "a diff that plans no unit plans no suite-count"
 git reset -q --hard "$mark"
 
-# AGAST #5284: two cars passed smoke and turned a train gate red on a target
+# Two cars passed smoke and turned a train gate red on a target
 # their plan never listed.
-# 1. #5264 added projects/harland/hda_abi, a new workspace member.  pkg:rz
+# 1. One added projects/harland/hda_abi, a new workspace member.  pkg:rz
 #    runs `./rz test rz`, whose deps-env corpus pins every workspace project
 #    (its ritz.toml), so a ritz.toml added or removed anywhere under
 #    projects/ plans pkg:rz.  Modifying an existing one does not: the member
 #    set, not its contents, is what the corpus follows.
-# 2. #5242 added a ritzlib test that ritz0 accepted and ritz1 refused:
+# 2. One added a ritzlib test that ritz0 accepted and ritz1 refused:
 #    ritzlib's tests also run under ritz1_bootstrap and ritz1
 #    (ritzlib-tests-ritz1), so any ritzlib path plans ritzlib-ritz1 too.
 mark="$(git rev-parse HEAD)"
@@ -381,7 +391,7 @@ eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap t
     "a range plans every commit in it"
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
 
-# AGAST #5000: ritz1-bootstrap runs before every target that runs ritz1 or
+# ritz1-bootstrap runs before every target that runs ritz1 or
 # ritz1 (unit's ritz1 rows, tools-unit's ritz1 tests,
 # ritz1-unit, the matrix, the package sweeps).  Planned after them, a fresh
 # worktree failed ~6k unit rows on missing binaries and a reused one ran them
@@ -401,7 +411,7 @@ eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-
 git reset -q --hard "$s"
 has "$(bash "$SP" plan)" "^parity:spire	rc=0; for c in ritz0 ritz1_bootstrap ritz1; .*\./rz test spire [|][|] rc=1; .*\./rz test spire --compiler ritz1_bootstrap [|][|] rc=1; fi; exit .rc$" "a language diff's package builds under each compiler, then tests under ritz1 and ritz1_bootstrap"
 
-# AGAST #4777: the plan is the floor.  A room adds targets by judgment
+# The plan is the floor.  A room adds targets by judgment
 # (`+<target>`) and its quote names them, after the plan's, each once.
 eq "$(targets +ritzlib-ritz1 +pkg:nexus +smoke)" "smoke suite-count ritz1-bootstrap tools-unit unit matrix build-all-ritz1 parity:angelo parity:rz parity:spire ritzlib-ritz1 pkg:nexus" \
     "plan +<target> adds extras after the floor, each once"

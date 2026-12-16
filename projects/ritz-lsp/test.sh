@@ -1,23 +1,23 @@
 #!/bin/bash
-# ritz-lsp: what it advertises, it answers (AGAST #2460, #2789).
+# ritz-lsp: what it advertises, it answers.
 #
-# - The command line answers before the server starts (AGAST #3159).
+# - The command line answers before the server starts.
 # - initialize advertises textDocumentSync, hoverProvider,
 #   definitionProvider and completionProvider. An unknown method gets
 #   MethodNotFound (-32601).
 # - hover / definition on a function name in the open document answer with
 #   its signature / its declaration; on anything else they answer null.
 # - ... and on a function the document imports, the same from the imported
-#   file, resolved as ritz1 resolves it, exported names only (#3884).
+#   file, resolved as ritz1 resolves it, exported names only.
 # - didOpen / didChange publish diagnostics from a ritz1 compile of the
-#   buffer (#2789), once input pauses: a burst of changes the server has not
-#   yet read compiles once and publishes the last version only (#3902). A stub ritz1 (via $RITZ1) pins how its stderr becomes
+#   buffer, once input pauses: a burst of changes the server has not
+#   yet read compiles once and publishes the last version only. A stub ritz1 (via $RITZ1) pins how its stderr becomes
 #   diagnostics; the real ritz1, when it is built, pins the end-to-end
 #   answer and the default lookup next to the monorepo's ritz1.
 # - A ritz1 that hangs is killed at the deadline, reaped, reported as one
-#   "timed out" warning, and the server goes on answering (#3883).
+#   "timed out" warning, and the server goes on answering.
 # - Positions are UTF-16 code units both ways: hover, definition and a
-#   diagnostic after é, € and 😀 (a surrogate pair) on the same line (#3885).
+#   diagnostic after é, € and 😀 (a surrogate pair) on the same line.
 set -u
 cd "$(dirname "$0")"
 BIN=build/debug/ritz-lsp
@@ -35,7 +35,7 @@ def check(name, ok, detail):
     if not ok:
         fails.append(name)
 
-# Command line (#3159). -h/--help: usage on stdout, exit 0, before the server
+# Command line. -h/--help: usage on stdout, exit 0, before the server
 # starts. Any other argument except --stdio: usage on stderr, exit 2, stdout
 # untouched. stdin stays open (we hold the write end, as an editor would), so
 # a server that starts anyway times out here instead of passing on EOF.
@@ -74,7 +74,7 @@ def frame(obj):
 
 def frame_escaped(obj):
     # Non-ASCII as \uXXXX escapes, a surrogate pair for U+10000 and up: what
-    # json.dumps sends by default, as some clients do (#3914).
+    # json.dumps sends by default, as some clients do.
     b = json.dumps(obj, ensure_ascii=True).encode()
     return b"Content-Length: %d\r\n\r\n%s" % (len(b), b)
 
@@ -94,7 +94,7 @@ def session(msgs, argv=(), env=None, cwd=None, framer=frame):
         out.append(json.loads(p.stdout[m.end():m.end() + int(m.group(1))]))
     return p.returncode, out
 
-# Content-Length is read by ritzlib's strview_parse_i64 (#1958): digits only,
+# Content-Length is read by ritzlib's strview_parse_i64: digits only,
 # range-checked. A value that is not a positive length the server can buffer
 # closes the connection unanswered; the hand-written loop it replaced wrapped
 # 2^64 + n round to n and read "<n>x" as n, answering a frame it should not.
@@ -248,8 +248,8 @@ reqs = [
     req(14, "textDocument/hover", uri, 0, 20),        # helper, in a comment
     req(15, "textDocument/definition", uri, 5, 20),   # helper, in a string
 ]
-# The stderr log names what it handled, as text (#4565: these were
-# eprints_cstr chains; the uri now comes as a StrView from the JSON value).
+# The stderr log names what it handled, as text (the uri comes as a
+# StrView from the JSON value).
 log_msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"processId": None, "rootUri": None, "capabilities": {}}},
             did_open(uri, "fn f() -> i32\n    0\n"),
@@ -320,14 +320,14 @@ for argv in ([], ["--stdio"]):
           and d[0]["diagnostics"][0]["severity"] == 2
           and "cannot run ritz1 /" in d[0]["diagnostics"][0]["message"], repr(d))
 
-# --- hover / definition across imports (#3884) ------------------------------
+# --- hover / definition across imports ------------------------------
 # A fn the document imports is found in the imported file, resolved the way
 # ritz1 resolves it with the -I diagnostics passes: the document's directory
 # and its ancestors, the monorepo's projects/ritz (ritzlib), then $RITZ_PATH
 # (<entry>/<pkg>/<rest>.ritz, then <pkg>/lib/ and <pkg>/src/). A module's own
 # imports resolve from that module's directory. What a module exports is its
 # `pub` fns and, through `pub import`, what those modules export; a plain
-# import of an imported module is private to it (#3891), and so is a fn
+# import of an imported module is private to it, and so is a fn
 # without `pub`. The tree's path has a space, so the Location's uri must be
 # percent-encoded the way an editor encodes it.
 RITZLIB_STR = REAL_RITZ1.parents[2] / "ritzlib" / "cstr.ritz"
@@ -428,7 +428,7 @@ check("import: a non-file document still resolves ritzlib",
       res(15) == str_loc, repr(r.get(15)))
 check("import: clean exit", rc == 0, f"exit {rc}")
 
-# --- positions are UTF-16 code units (#3885) --------------------------------
+# --- positions are UTF-16 code units --------------------------------
 # LSP's `character` counts UTF-16 code units; the server works in bytes. A line
 # with é (2 bytes, 1 unit), € (3 bytes, 1 unit) and 😀 (4 bytes, a surrogate
 # pair: 2 units) before a name puts it 9 bytes but 4 units further along.
@@ -485,7 +485,7 @@ check("utf-16: hover after two runs of é€😀, range in units",
 check("utf-16: a position past the end of the line -> null",
       6 in r and "error" not in r[6] and r[6].get("result") is None, repr(r.get(6)))
 
-# --- the same document sent with \uXXXX escapes (#3914) ---------------------
+# --- the same document sent with \uXXXX escapes ---------------------
 # é€😀 escaped as \u00e9 \u20ac \ud83d\ude00 must decode to the same buffer as
 # the raw-UTF-8 run above: the pair combined into one 4-byte sequence, so the
 # positions after it land where they did.  Undecoded, each escape stays six
@@ -595,8 +595,8 @@ check("stub: -I puts the document's directory on the import path",
       "-I" in first and str(docdir) in first[first.index("-I") + 1].split(":")[0], repr(first))
 check("stub: nothing written next to the document", sorted(os.listdir(docdir)) == [], repr(os.listdir(docdir)))
 
-# Where the scratch copy goes without $XDG_RUNTIME_DIR: ritzlib.fs temp_dir
-# (AGAST #4957), so $TMPDIR when it is a directory by an absolute path, else
+# Where the scratch copy goes without $XDG_RUNTIME_DIR: ritzlib.fs temp_dir,
+# so $TMPDIR when it is a directory by an absolute path, else
 # /tmp; an unusable $TMPDIR no longer loses the compile.
 def scratch_input(tmpdir):
     env = {k: v for k, v in STUB.items() if k != "XDG_RUNTIME_DIR"}
@@ -615,13 +615,13 @@ check("scratch: under $TMPDIR when it is a directory",
 # An unusable $TMPDIR (relative) still compiles, in temp_dir's fallback: an
 # absolute <temp>/ritz-lsp-<uid>/. Which directory that is (/tmp) is pinned
 # by ritzlib's test_temp_dir_from_falls_back_to_tmp; naming the host's here
-# would share it (AGAST #3178).
+# would share it.
 got, d = scratch_input("relative/not-a-dir")
 check("scratch: an unusable $TMPDIR falls back to temp_dir's default",
       os.path.isabs(got) and f"/{uid_dir}/" in got and not got.startswith("relative")
       and d[-1:] and d[-1].get("diagnostics") == [], repr((got, d)))
 
-# ritz1 reports byte columns; the diagnostic's are UTF-16 units (#3885).
+# ritz1 reports byte columns; the diagnostic's are UTF-16 units.
 # Line 2 below has é€😀 before `nope` (9 bytes, 4 units); the stub reports
 # the byte column, computed here rather than hand-counted.
 mb_line = f"    f(c\"{MB}\", nope(1))"
@@ -636,7 +636,7 @@ check("stub: a byte column after é€😀 becomes a UTF-16 range over the name"
 check("stub: a byte column past the line end stays past it, in units",
       got[1].get("range", {}).get("start") == {"line": 1, "character": u16(mb_line) + 2}, repr(got[1]))
 
-# ritz1's line and column are read by ritzlib's strview_parse_i64 (#4040):
+# ritz1's line and column are read by ritzlib's strview_parse_i64:
 # one that is not an i64 >= 1 leaves the line unlocated (line 0, the whole
 # line as the message). The hand-written loop wrapped 2^64 + 1 round to 1
 # and put the error on the document's first line.
@@ -661,7 +661,7 @@ for k, (pos, start) in enumerate(num_cases):
         ok = g.get("range", {}).get("start") == start and g.get("message") == f"case {k}"
     check(f"stub: line:col {pos} -> {'located' if start else 'unlocated'}", ok, repr(g))
 
-# --- a burst of changes compiles once, for the last version (#3902) ---------
+# --- a burst of changes compiles once, for the last version ---------
 # Everything up to the first publish is in the server's stdin before it reads
 # any of it: two documents opened, one changed three times, then a hover. The
 # server answers the hover, compiles each document once for its latest text,
@@ -708,7 +708,7 @@ check("burst: shutdown publishes what is still pending, before replying",
       [(x["uri"], x["version"]) for x in diags(out)] == [(buri, 2)]
       and kinds[-2:] == ["textDocument/publishDiagnostics", 99], repr(kinds))
 
-# --- a ritz1 that hangs (#3883) ---------------------------------------------
+# --- a ritz1 that hangs ---------------------------------------------
 # The stub records its pid and sleeps, holding stderr open. The server must
 # kill it at its deadline (COMPILE_DEADLINE_SECS, 5s), publish one warning,
 # reap it (checked while the server still runs: an unreaped child stays in
@@ -752,7 +752,7 @@ try:
                 diag_at = time.monotonic() - t0
                 # The request comes after the timed-out compile, not with
                 # the open: a request queued behind a change is answered
-                # before the compile (#3902).
+                # before the compile.
                 srv.stdin.write(frame(req(2, "textDocument/hover", duri, 0, 4)))
                 srv.stdin.flush()
             if msg.get("id") == 2:
@@ -809,7 +809,7 @@ if REAL_RITZ1.is_file():
           and "nope" in got[0].get("message", ""), repr(d[0]))
     check("ritz1: ritzlib imports resolve with no RITZ_PATH set",
           d[1].get("diagnostics") == [], repr(d[1]))
-    # ritz1's byte column becomes UTF-16 units after é€😀 (#3885).
+    # ritz1's byte column becomes UTF-16 units after é€😀.
     mb_src = f'import ritzlib.cstr\n\nfn main() -> i32\n    (strlen(c"{MB}") + nope(1)) as i32\n'
     mb_l3 = mb_src.splitlines()[3]
     mc = u16(mb_l3[:mb_l3.index("nope")])

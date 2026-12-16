@@ -76,7 +76,7 @@ RITZ_DECISIONS = [
     re.compile(r"\bor\b"),
     re.compile(r"\?\s*$|\?\)|\?\s*[,.]"),  # `expr?` early-return try operator
 ]
-# A lookup `match` (AGAST #4566) counts as one decision, not one per arm: every
+# A lookup `match` counts as one decision, not one per arm: every
 # arm is a single line mapping constant patterns to a constant value, so it is
 # a data table spelled as a match.  A const array table (LANGUAGE_SPEC §4.3)
 # scores 1, and Ritz can't index one by an enum that carries data (`e as i32`

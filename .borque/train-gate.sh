@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# Borque's `train.gate` for ritz (.borque/profile.toml, AGAST #3722): gate a
+# Borque's `train.gate` for ritz (.borque/profile.toml): gate a
 # merge train's tip and BLOCK until the verdict, exiting with the gate's code.
 #
 #   .borque/train-gate.sh <train_worktree>
 #
 # The same gate `train.sh gate` starts: RZ_GATE_TRAIN=1 (train priority for the
-# gate slot, #3317) and RZ_GATE_BASE=<base>, named "train".  Then run-gate.sh
+# gate slot) and RZ_GATE_BASE=<base>, named "train".  Then run-gate.sh
 # --wait, as verify.sh does.  No package-test step: the gate's test-all job
-# tests every package (#3969, #3970).
+# tests every package.
 #
 # The base is `git merge-base HEAD origin/main` in the train worktree.  A
 # train is cars stacked on origin/main as it was when the train was built, so

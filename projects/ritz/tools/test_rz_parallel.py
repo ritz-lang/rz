@@ -557,7 +557,7 @@ class TestBuildPyUnits:
         assert got == ["src/has.ritz", "test/t.ritz"]
 
     @pytest.mark.parametrize("name", ["goliath", "spire"])
-    def test_test_array_packages_discover_as_before_3279(self, buildpy, name):
+    def test_test_array_packages_discover_only_their_test_dir(self, buildpy, name):
         # The two packages CI's test-all went red on: discovery must find
         # exactly test/*.ritz as it did on e800f872. Their `[[test]]` arrays,
         # read by nothing, are gone; test/ is what ran them.

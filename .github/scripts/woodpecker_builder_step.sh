@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One package of the builder matrix on huburght's Woodpecker (AGAST #4846).
+# One package of the builder matrix on huburght's Woodpecker.
 # .woodpecker/builder.yml runs it once per package, from the root of the
 # checkout Woodpecker cloned:
 #
@@ -8,9 +8,9 @@
 # Woodpecker's kubernetes backend runs the step as a pod whose image IS the
 # builder image of the commit (ghcr.io/ritz-lang/rz-builder:<commit>), so
 # there is no `docker run` here: this is run_builder_package.sh's container
-# half. The image's entrypoint (`rz-builder`, AGAST #4823) builds and tests
+# half. The image's entrypoint (`rz-builder`) builds and tests
 # the package with the image's ritz1, the checkout standing in
-# for the image's sources (RZ_ROOT, AGAST #4847), and writes its logs and
+# for the image's sources (RZ_ROOT), and writes its logs and
 # summary.json to a directory outside the checkout. check_builder_summary.py
 # then fails a run that reported zero tests, as on GitHub.
 #
@@ -18,7 +18,7 @@
 # ritz.toml (exit 2) and echoes its build and test logs as it runs.
 #
 # A failed run also files an AGAST task tagged with the package's epic
-# (report_builder_failure.py --file, AGAST #5194/#5235). The matrix is a
+# (report_builder_failure.py --file). The matrix is a
 # post-merge, non-gating run, so that task is how a failure in the skeleton
 # packages is tracked; AGAST_TOKEN is the pipeline's secret (Aaron adds it
 # in Woodpecker), and without it the report is printed instead.
@@ -42,7 +42,7 @@ fi
 [[ $# -eq 1 ]] || usage
 pkg=$1
 
-# A pipeline that started too late was GitHub's (AGAST #4846). main.yml's
+# A pipeline that started too late was GitHub's. main.yml's
 # builder-watch gives Woodpecker FALLBACK_SECONDS from the pipeline's creation
 # to start it and then runs the matrix on GitHub; without a token it can't
 # cancel the pipeline, which stays pending until an agent appears. Such a
@@ -75,7 +75,7 @@ RZ_ROOT=$PWD RZ_OUT=$out/out rz-builder "${mode[@]}" "$pkg" 2>&1 | tee "$run_log
 
 summary=$out/out/summary.json
 
-# AGAST #5194/#5235: a failed run is non-blocking and is filed as an AGAST
+# A failed run is non-blocking and is filed as an AGAST
 # task tagged with its epic (--file; without AGAST_TOKEN in the pod's env,
 # the reporter prints it and says so). Reporting never changes the step's
 # verdict; the captured run log names the first failing test for the dedup

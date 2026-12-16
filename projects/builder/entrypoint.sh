@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and test one package with the image's ritz1 (AGAST #4823).
+# Build and test one package with the image's ritz1.
 #
 #   docker run --rm --network=none --security-opt seccomp=unconfined \
 #     -v "$PWD/projects/sage:/src/projects/sage:ro" \
@@ -23,17 +23,17 @@
 # never used. The two must be the same file.
 #
 # The workspace is the image's /rz, or $RZ_ROOT: a whole checkout mounted
-# read-only (main.yml's builder-matrix, AGAST #4847), whose sources then
+# read-only (main.yml's builder-matrix), whose sources then
 # replace the image's. The compiler stays the image's: a checkout's own
 # ritz1/build is never used, and the image's ritz1 is linked where
 # the pipeline looks for it.
 #
 # The CAS (compiled modules: the package's, ritzlib's, ritzunit's) is private
 # to the run unless $RZ_BUILDER_CACHE names a writable directory, mounted
-# for the purpose (AGAST #4857). The store is then
-# $RZ_BUILDER_CACHE/<cache key>, so a run on the same compiler reuses the
-# objects of the last; any other `ritz1-*` store there (an older compiler)
-# is deleted unless a concurrent run is in it (AGAST #4927), and after the run the store is trimmed to
+# for the purpose. The store is then $RZ_BUILDER_CACHE/<cache key>, so a
+# run on the same compiler reuses the objects of the last; any other
+# `ritz1-*` store there (an older compiler) is deleted unless a concurrent
+# run is in it, and after the run the store is trimmed to
 # $RZ_BUILDER_CACHE_MAX_BYTES (default 1536MiB). A CAS key already covers
 # the compiler, clang, the flags and every source in a module's import
 # closure, so a stale object is never reused. Concurrent runs on one store
@@ -50,7 +50,7 @@
 #     -e RZ_ROOT=/ws -v "$PWD:/ws:ro" -v "$PWD/out:/out" \
 #     rz-builder:<tag> os --tree "$(python3 projects/indium/tools/os_build.py tree .)"
 #
-# builds the OS layer of the mounted checkout (AGAST #5070): its
+# builds the OS layer of the mounted checkout: its
 # projects/indium/tools/build_os.sh, with the image's ritz1 and nothing else,
 # into /out/ritz1/debug/ and its MANIFEST, which names the image's ritz1 by
 # sha256 and the tree by --tree (the image has no git). That is the host's
@@ -141,8 +141,8 @@ fi
 [[ -d $RZ_ROOT/projects/ritz ]] || { echo "rz-builder: $RZ_ROOT is not a builder workspace" >&2; exit 2; }
 # The image's rllvm, razm and rld (RITZ_RLLVM, RITZ_RAZM, RITZ_RLD) are built from the
 # image's sources, and its packed ritzlib's harland-user archive was keyed by
-# them (pack_tree.py, AGAST #4867). A mounted checkout brings its own
-# sources, so it builds its own producers from them, as before.
+# them (pack_tree.py). A mounted checkout brings its own sources, so it
+# builds its own producers from them.
 if [[ $RZ_ROOT != /rz ]]; then
     unset RITZ_RLLVM RITZ_RAZM RITZ_RLD
 fi
@@ -206,7 +206,7 @@ else
         "$OUT/build.log" "$OUT/test.log" "$OUT/cas-stats.jsonl"
 fi
 
-# One fixed path, not mktemp's (AGAST #4857): the workspace has no checkout
+# One fixed path, not mktemp's: the workspace has no checkout
 # or package marker, so a CAS key names the package's own modules by their
 # absolute path, and a random one missed them on every run of a persistent
 # store. A container has /tmp to itself; a path already taken (two runs on
@@ -224,7 +224,7 @@ trap cleanup EXIT
 # copied, anything else linked. Python resolves a script's symlink, so a
 # linked build.py would import build_pipeline from the source tree, look for
 # ritz1 there and put the runtime objects next to it, in a
-# read-only mount (AGAST #4847). Ritz sources stay links: the import
+# read-only mount. Ritz sources stay links: the import
 # resolver names a module by its real path, and a copy beside a link would
 # be two definitions of one module.
 place() {
@@ -345,7 +345,7 @@ if [[ $(readlink -f "$RITZ1") != $(readlink -f "$chosen") ]]; then
 fi
 export RITZ1
 
-# Runs on one host share a mounted cache (room and train gates, AGAST #4927),
+# Runs on one host share a mounted cache (room and train gates),
 # each in the store of its own compiler. A run holds <store>.lock shared for
 # its whole life (the fd is inherited by ./rz0 and everything it starts), and
 # a store is pruned only under that lock taken exclusively without waiting:
@@ -410,8 +410,8 @@ touch "$WS/run-start"
 export RITZ_BUILD_CACHE_DIR=$WS/bcache
 export PYTHONUNBUFFERED=1
 
-# rz0 reads RZ_ROOT as *its* workspace root (AGAST #5100: the parity harness
-# points it at a fixture copy). For the builder, RZ_ROOT names the mounted
+# rz0 reads RZ_ROOT as *its* workspace root (the parity harness points it
+# at a fixture copy). For the builder, RZ_ROOT names the mounted
 # checkout, whose sources were just materialized into $WS and must never be
 # built in place (the mount is read-only). The child runs from $WS, which its
 # script directory already makes the workspace root, so clear it.

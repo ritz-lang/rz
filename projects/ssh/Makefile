@@ -1,4 +1,4 @@
-# projects/ssh/Makefile - hermetic harness entry points (AGAST #5377)
+# projects/ssh/Makefile - hermetic harness entry points
 #
 # `test/` is also a directory, so every target here is .PHONY: a bare
 # `test:` target would otherwise be "up to date" because the directory

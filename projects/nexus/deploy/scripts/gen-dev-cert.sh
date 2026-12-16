@@ -7,7 +7,7 @@
 # --force is given.
 #
 # The pair is generated per checkout and never committed (*.pem is
-# git-ignored): a private key in git is a published key (AGAST #1870).
+# git-ignored): a private key in git is a published key.
 
 set -euo pipefail
 

@@ -132,7 +132,7 @@ def task_text(task: dict) -> str:
 
 
 #: The AGAST REST API's tasks endpoint, and the project a filed task lives
-#: under (AGAST #5235; the briefing's `project:1`).
+#: under (the briefing's `project:1`).
 AGAST_API_URL = "https://stage.agast.lab.amazingland.live"
 AGAST_PROJECT_ID = 1
 AGAST_TIMEOUT = 20

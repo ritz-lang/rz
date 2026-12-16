@@ -95,7 +95,7 @@ UNSHIPPED_PYTHON = {"projects/ritz/ritz0/ritz0.py"}
 # package, which tempest names as a dependency (`ritz = { path = "../ritz" }`).
 # buddhafinger's tests read ritz1's keyword table (test_lexer.ritz) and
 # rzsh's builtin list (test_lang_bash.ritz), so they pass in the image and
-# not only against a mounted checkout (AGAST #4867). angelo's, prism's and
+# not only against a mounted checkout. angelo's, prism's and
 # buddhafinger's tests rasterize the terminal face from angelo/fonts. `rz test`
 # checks each package's ticket references against ticket_ref_pins.toml.
 DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/tools/ticket_ref_pins.toml",
@@ -123,10 +123,10 @@ SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
 
 # Packages that ship even though no ritz.toml names them as a path
 # dependency. `rz test` links ritzunit's runner into every test binary.
-# The harland kernel is the in-tree `--build-only` package (AGAST #4823);
-# other manifests name harland's ABI subdirectories, not this package.
-# rllvm and razm write every object a build links (AGAST #4808,
-# ritz/producers.py) and rld links them (#4812): pack_tree.py builds all
+# The harland kernel is the in-tree `--build-only` package; other
+# manifests name harland's ABI subdirectories, not this package.
+# rllvm and razm write every object a build links (ritz/producers.py)
+# and rld links them: pack_tree.py builds all
 # three from these sources for the image, and a mounted checkout builds its
 # own (entrypoint.sh).
 ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm",

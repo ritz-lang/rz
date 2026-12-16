@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for latency.sh: the per-car merge-latency journal and its summary
-# (AGAST #5065).  Run: bash test-latency.sh
+# Tests for latency.sh: the per-car merge-latency journal and its summary.
+# Run: bash test-latency.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
