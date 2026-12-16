@@ -847,6 +847,26 @@ stat_ok() {
     return 1
 }
 
+# mtime_kept NAME FIRST: pass only if boot NAME (a reboot of FIRST's storage
+# disk) read the same mtime for FIRST's /var stat_test file as FIRST wrote
+# it with: the file clock's time is persisted, not recomputed. stat_ok has
+# already held FIRST's mtime to within a minute of its wall clock.
+mtime_kept() {
+    local wrote kept
+    wrote="$(tr -d '\r' < "$WORK/$2.log" | sed -nE 's/.*\[stat_test\] mtime (\/var\/stat_[0-9]+ [0-9]+).*/\1/p' | head -1)"
+    kept="$(tr -d '\r' < "$WORK/$1.log" | sed -nE 's/.*\[stat_test\] kept (\/var\/stat_[0-9]+ [0-9]+).*/\1/p' | head -1)"
+    if [ -z "$wrote" ] || [ -z "$kept" ]; then
+        grep -a "\[stat_test\]" "$WORK/$2.log" "$WORK/$1.log" | head -6
+        echo "FAIL ($1): no /var stat_test mtime written by $2 and read back after the reboot"
+        return 1
+    fi
+    if [ "$wrote" != "$kept" ]; then
+        echo "FAIL ($1): $2 wrote '$wrote', the reboot read '$kept'"
+        return 1
+    fi
+    echo "PASS ($1): $2's /var mtime survived the reboot ($kept ns)"
+}
+
 # fsync_ok NAME: pass only if indium's fsync_test checked /var as well as
 # /tmp: fsync commits a write fd's bytes with it open, and under /var saves
 # them. As stat_ok: the /tmp leg alone doesn't pass a boot with storage.
@@ -1201,6 +1221,7 @@ if [ "$MODE" = kvm ]; then
     persist_home_ok kvm || rc=1
     sys_ok kvm || rc=1
     spread_ok kvm || rc=1
+    stat_ok kvm || rc=1
     boot kvm-reboot "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
         "${KVM_STORAGE[@]}" || rc=1
     all_passed kvm-reboot || rc=1
@@ -1211,6 +1232,8 @@ if [ "$MODE" = kvm ]; then
     sys_ok kvm-reboot || rc=1
     spread_ok kvm-reboot || rc=1
     wall_clock kvm-reboot || rc=1
+    stat_ok kvm-reboot || rc=1
+    mtime_kept kvm-reboot kvm || rc=1
     exit $rc
 fi
 
@@ -1322,6 +1345,8 @@ EOF
     saved_subtree grub-reboot || rc=1
     pool_clean grub-reboot || rc=1
     wall_clock grub-reboot || rc=1
+    stat_ok grub-reboot || rc=1
+    mtime_kept grub-reboot grub || rc=1
     # A machine whose storage is still a Goliath 1 image: the pool above
     # taken back to one (goliath2 export-g1) boots once through the
     # conversion, and the boot after finds a pool. Both boot an older

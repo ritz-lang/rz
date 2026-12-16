@@ -194,6 +194,15 @@ pub fn time_ns() -> u64
     0
 """
 
+# kfs.ritz stamps a commit with the wall clock when one is set; this
+# harness has none, so the file clock runs on its image base.
+RTC_STUB = """\
+import ritzlib.option { Option }
+
+pub fn realtime_ns_now() -> Option<u64>
+    None
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
     "klog.ritz": KLOG_STUB,
@@ -201,8 +210,9 @@ STUBS = {
     "mm/heap.ritz": HEAP_STUB,
     "drivers/virtio/blk.ritz": BLK_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
+    "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["fs/kfs.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
+REAL = ["fs/kfs.ritz", "fs/file_clock.ritz", "fs/persist.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/g2.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
