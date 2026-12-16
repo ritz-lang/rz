@@ -34,7 +34,7 @@ import lib.shape {
     attributes_data,
     shape_table_new
 }
-import lib.heap { Heap, heap_new }
+import lib.heap { Collection, Heap, heap_new }
 import lib.value { HeapHandle, Value, ValueTag }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.indexmap { IndexMap, indexmap_new }
@@ -549,7 +549,9 @@ impl ObjectStore
             Err(_) => return Err(ObjectError.StaleHandle)
         Ok(@self.objects[index])
 
-    # The object `target` names, writable.
+    # The object `target` names, writable. Every change to an object goes
+    # through here, so this is the write barrier: an old object is
+    # remembered before the caller can store a young value in it.
     fn object_at_mut(self: @&ObjectStore, target: HeapHandle) -> Result<@&Object, ObjectError>
         let index: i64 = target.index() as i64
         if index < 0 or index >= self.objects.len
@@ -557,6 +559,7 @@ impl ObjectStore
         match self.backing.deref(target)
             Ok(_) => pass
             Err(_) => return Err(ObjectError.StaleHandle)
+        self.backing.write_barrier(target)
         Ok(@&self.objects[index])
 
     # True when following `prototype` from `ancestor` never reaches `target`,
@@ -1168,6 +1171,101 @@ impl ObjectStore
         entry.elements.delete(index)
         Ok(true)
 
+# Where an inline cache may read `key`: data slot `offset` of an object of
+# shape `shape` itself, or of its prototype `holder` while that prototype
+# has shape `holder_shape`.
+pub struct CachedSlot
+    shape: ShapeId
+    offset: i64
+    holder: Option<HeapHandle>
+    holder_shape: ShapeId
+
+# The inline caches' view of the store (DESIGN.md §6.3). Only fast objects
+# are cached: a dictionary-mode object keeps its prototype's base shape, so
+# its shape says nothing about its properties. A shape never changes after
+# it is made and an id is never reused, so a cached (shape, offset) pair
+# stays true for every object that has that shape.
+impl ObjectStore
+    # The shape of `target` when it is a live fast-mode object, else None.
+    pub fn fast_shape(self: @ObjectStore, target: HeapHandle) -> Option<ShapeId>
+        match self.object_at(target)
+            Ok(entry) =>
+                if entry.dictionary_mode
+                    return None
+                Some(entry.shape)
+            Err(_) => None
+
+    # The data value in slot `offset` of `target`, or None when it holds no
+    # data value there.
+    pub fn fast_slot(self: @ObjectStore, target: HeapHandle, offset: i64) -> Option<Value>
+        let entry: @Object = match self.object_at(target)
+            Ok(found) => found
+            Err(_) => return None
+        if offset < 0 or offset >= entry.slots.len
+            return None
+        match entry.slots[offset]
+            PropertyContent.Data(value) => Some(value)
+            PropertyContent.Accessor(_) => None
+
+    # Store `value` in data slot `offset` of `target`; false, storing
+    # nothing, when there is no data slot there. The caller has checked the
+    # shape says the slot is a writable data property.
+    pub fn set_fast_slot(self: @&ObjectStore, target: HeapHandle, offset: i64,
+                         value: Value) -> bool
+        let entry: @&Object = match self.object_at_mut(target)
+            Ok(found) => found
+            Err(_) => return false
+        if offset < 0 or offset >= entry.slots.len
+            return false
+        match entry.slots[offset]
+            PropertyContent.Data(_) =>
+                entry.slots.set(offset, PropertyContent.Data(value))
+                true
+            PropertyContent.Accessor(_) => false
+
+    # Where a load of the named `key` on `target` finds a data property an
+    # inline cache can keep: on `target` itself or on its direct prototype,
+    # each a fast object. None for anything else: an index or `length` key,
+    # an accessor, a dictionary-mode object, or a deeper prototype.
+    pub fn load_site(self: @ObjectStore, target: HeapHandle,
+                     key: PropertyKey) -> Option<CachedSlot>
+        if not self.cacheable_key(key)
+            return None
+        let shape: ShapeId = self.fast_shape(target)?
+        match self.shapes.data_offset_of(shape, key)
+            Some(offset) =>
+                return Some(CachedSlot { shape: shape, offset: offset, holder: None,
+                                         holder_shape: shape })
+            None => pass
+        if self.shapes.has_key(shape, key)
+            return None
+        let entry: @Object = match self.object_at(target)
+            Ok(found) => found
+            Err(_) => return None
+        let parent: HeapHandle = entry.prototype?
+        let parent_shape: ShapeId = self.fast_shape(parent)?
+        let offset: i64 = self.shapes.data_offset_of(parent_shape, key)?
+        Some(CachedSlot { shape: shape, offset: offset, holder: Some(parent),
+                          holder_shape: parent_shape })
+
+    # The shape of `target` and the slot of `key` when `key` is an own,
+    # writable data property of the fast object `target`: what a store
+    # inline cache keeps. None otherwise.
+    pub fn store_site(self: @ObjectStore, target: HeapHandle,
+                      key: PropertyKey) -> Option<CachedSlot>
+        if not self.cacheable_key(key)
+            return None
+        let shape: ShapeId = self.fast_shape(target)?
+        let offset: i64 = self.shapes.data_offset_of(shape, key)?
+        let attributes: Attributes = self.shapes.attributes_of(shape, key)?
+        if not attributes.writable
+            return None
+        Some(CachedSlot { shape: shape, offset: offset, holder: None, holder_shape: shape })
+
+    # True for a string or symbol key other than an array's `length`.
+    fn cacheable_key(self: @ObjectStore, key: PropertyKey) -> bool
+        not key.is_index() and not is_length_key(key, self.length_key)
+
 # The collector's view of the store: the heap its objects live in, the
 # values each object references, and the sweep that frees the payloads.
 impl ObjectStore
@@ -1222,8 +1320,12 @@ impl ObjectStore
     # Free every live object the collector left unmarked, dropping its
     # payload and adding its handle to `freed`. Returns how many it freed.
     pub fn sweep(self: @&ObjectStore, freed: @&Vec<HeapHandle>) -> i64
+        self.sweep_for(Collection.Major, freed)
+
+    # `sweep` over the entries `kind` collects.
+    pub fn sweep_for(self: @&ObjectStore, kind: Collection, freed: @&Vec<HeapHandle>) -> i64
         let first: i64 = freed.len
-        let count: i64 = self.backing.sweep_into(freed)
+        let count: i64 = self.backing.sweep_for(kind, freed)
         for i in first..freed.len
             let gone: HeapHandle = freed[i]
             let index: i64 = gone.index()

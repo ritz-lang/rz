@@ -22,10 +22,11 @@ import ritzlib.string { String, string_from, string_from_i64, string_new, string
 import ritzlib.strview { StrView }
 
 import lib.bigint { BigIntStore, bigint_store_new }
-import lib.heap { Heap, HeapError }
+import lib.heap { Collection, Heap, HeapError }
 import lib.host { HostError }
 import lib.object {
     BoundSlots,
+    CachedSlot,
     InternalSlots,
     ObjectError,
     ObjectStore,
@@ -37,6 +38,7 @@ import lib.property { PropertyContent, PropertyDescriptor, PropertySlot }
 import lib.shape {
     Attributes,
     PropertyKey,
+    ShapeId,
     attributes_constant,
     attributes_fixed,
     attributes_hidden
@@ -181,6 +183,7 @@ pub struct Intrinsics
     string_prototype: Option<HeapHandle>
     bigint_prototype: Option<HeapHandle>
     global: Option<HeapHandle>
+    collecting: Collection           # what the collection under way marks and sweeps
 
 # A realm with empty stores and no intrinsics installed yet. The string store
 # holds at most `max_string_heap_bytes` payload bytes and `max_interned`
@@ -194,6 +197,7 @@ pub fn intrinsics_new(max_string_heap_bytes: i64,
         names: vec_new<HeapHandle>(),
         name_index: indexmap_new<i64, i64>(),
         functions: vec_new<FunctionSlot>(),
+        collecting: Collection.Major,
         object_prototype: None,
         function_prototype: None,
         array_prototype: None,
@@ -837,6 +841,31 @@ impl Intrinsics
             Ok(found) => Ok(found)
             Err(cause) => Err(BuiltinError.Object(cause))
 
+    # The shape of `target` when it is a fast-mode object, for an inline
+    # cache; None otherwise.
+    pub fn object_fast_shape(self: @Intrinsics, target: HeapHandle) -> Option<ShapeId>
+        self.objects.fast_shape(target)
+
+    # The data value in fast slot `offset` of `target`, or None.
+    pub fn object_fast_slot(self: @Intrinsics, target: HeapHandle, offset: i64) -> Option<Value>
+        self.objects.fast_slot(target, offset)
+
+    # Store `value` in data slot `offset` of `target`; false when there is
+    # no data slot there.
+    pub fn object_set_fast_slot(self: @&Intrinsics, target: HeapHandle, offset: i64,
+                                value: Value) -> bool
+        self.objects.set_fast_slot(target, offset, value)
+
+    # Where a load of `key` on `target` may be cached, or None.
+    pub fn object_load_site(self: @Intrinsics, target: HeapHandle,
+                            key: PropertyKey) -> Option<CachedSlot>
+        self.objects.load_site(target, key)
+
+    # Where a store of `key` on `target` may be cached, or None.
+    pub fn object_store_site(self: @Intrinsics, target: HeapHandle,
+                             key: PropertyKey) -> Option<CachedSlot>
+        self.objects.store_site(target, key)
+
     # [[Set]] without the call: stored, or the setter the caller runs with
     # its receiver and `value`.
     pub fn object_put(self: @&Intrinsics, target: HeapHandle, key: PropertyKey,
@@ -1022,6 +1051,7 @@ impl Intrinsics
     # entries and the property-name table, which holds every interned text. Returns the
     # gray stack, reserved for every object slot so a push never reallocates.
     pub fn begin_collection(self: @&Intrinsics) -> Vec<HeapHandle>
+        self.collecting = Collection.Major
         var gray: Vec<HeapHandle> = vec_with_cap<HeapHandle>(self.objects.backing().slot_count())
         self.objects.backing_mut().clear_marks()
         self.strings.backing_mut().clear_marks()
@@ -1038,17 +1068,32 @@ impl Intrinsics
             self.strings.backing_mut().try_mark(self.names[i])
         gray
 
+    # Start a minor collection: mark the young property names and trace
+    # every remembered object, the old ones written since the last
+    # collection. Every other old entry counts as live and is never traced.
+    # Returns the gray stack of young objects reached so far.
+    pub fn begin_minor_collection(self: @&Intrinsics) -> Vec<HeapHandle>
+        self.collecting = Collection.Minor
+        var gray: Vec<HeapHandle> = vec_with_cap<HeapHandle>(self.objects.backing().young_count())
+        for i in 0..self.names.len
+            self.strings.backing_mut().try_mark_young(self.names[i])
+        for i in 0..self.objects.backing().remembered_count()
+            match self.objects.backing().remembered_at(i)
+                Some(h) => self.trace_object(h, @&gray)
+                None => pass
+        gray
+
     # Mark object `h`, adding it to `gray` the first time it is reached.
     pub fn mark_object(self: @&Intrinsics, h: HeapHandle, gray: @&Vec<HeapHandle>)
-        if self.objects.backing_mut().try_mark(h)
+        if self.objects.backing_mut().mark_for(h, self.collecting)
             gray.push(h)
 
     # Mark the heap entry `value` names, if any.
     pub fn mark_value(self: @&Intrinsics, value: Value, gray: @&Vec<HeapHandle>)
         match value.tag
             ValueTag.Object => self.mark_object(value.payload, gray)
-            ValueTag.String => self.strings.backing_mut().try_mark(value.payload)
-            ValueTag.BigInt => self.bigints.backing_mut().try_mark(value.payload)
+            ValueTag.String => self.strings.backing_mut().mark_for(value.payload, self.collecting)
+            ValueTag.BigInt => self.bigints.backing_mut().mark_for(value.payload, self.collecting)
             _ => pass
 
     # Mark everything object `h` references: its prototype, properties and
@@ -1064,7 +1109,7 @@ impl Intrinsics
     # many objects were freed.
     pub fn finish_collection(self: @&Intrinsics, freed: @&Vec<HeapHandle>) -> i64
         let first: i64 = freed.len
-        let count: i64 = self.objects.sweep(freed)
+        let count: i64 = self.objects.sweep_for(self.collecting, freed)
         for i in first..freed.len
             let at: i64 = freed[i].index()
             if at < self.functions.len
@@ -1072,8 +1117,8 @@ impl Intrinsics
                     present: false,
                     info: FunctionInfo { name: 0, arity: 0, constructable: false }
                 })
-        self.strings.sweep()
-        self.bigints.sweep()
+        self.strings.sweep_for(self.collecting)
+        self.bigints.sweep_for(self.collecting)
         count
 
     # Objects live beyond the realm's own permanent ones.
@@ -1092,6 +1137,36 @@ impl Intrinsics
                         Err(_) => pass
                 None => pass
         table.used_bytes() - permanent
+
+    # Allocations since the last collection across the three stores.
+    pub fn young_entries(self: @Intrinsics) -> i64
+        self.objects.backing().young_count() + self.strings.backing().young_count() +
+            self.bigints.backing().young_count()
+
+    # Bytes allocated since the last collection across the three stores.
+    pub fn young_bytes(self: @Intrinsics) -> i64
+        self.objects.backing().young_bytes() + self.strings.backing().young_bytes() +
+            self.bigints.backing().young_bytes()
+
+    # True when the object store lost a write barrier record, so the next
+    # collection must be a major one.
+    pub fn needs_major(self: @Intrinsics) -> bool
+        self.objects.backing().needs_major()
+
+    # True when any store holds three quarters of its cap or more.
+    pub fn nearly_full(self: @Intrinsics) -> bool
+        self.objects.backing().nearly_full() or self.strings.backing().nearly_full() or
+            self.bigints.backing().nearly_full()
+
+    # Every allocation the three stores have made.
+    pub fn allocated_entries(self: @Intrinsics) -> i64
+        self.objects.backing().allocated_count() + self.strings.backing().allocated_count() +
+            self.bigints.backing().allocated_count()
+
+    # Bytes charged to live entries across the three stores.
+    pub fn used_bytes(self: @Intrinsics) -> i64
+        self.objects.backing().used_bytes() + self.strings.backing().used_bytes() +
+            self.bigints.backing().used_bytes()
 
     # Live entries across the three stores.
     pub fn live_entries(self: @Intrinsics) -> i64

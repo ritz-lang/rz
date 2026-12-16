@@ -3,8 +3,9 @@
 # The parse is allocation-free: every field is a view into the argv the
 # kernel handed `main`. Only `load_script` allocates, for the source text.
 # The contract is sage's: only the first argument is a command and the rest
-# belong to the script, so the driver scans that argument itself. The one
-# exception is `--gc-stress`, an engine option that may precede the command.
+# belong to the script, so the driver scans that argument itself. The
+# exceptions are the engine options (`--gc-stress`, `--gc-mark-sweep`,
+# `--heap-stats`), which may precede the command.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
@@ -16,13 +17,13 @@ import ritzlib.strview { StrView }
 
 import lib.api { Engine, Goal, config_default, engine_new }
 import lib.fault { EvalError }
-import lib.gc { GcMode, LeakError }
+import lib.gc { GcMode, HeapStats, LeakError }
 import lib.parse { ParsedScript, parse_script }
 import lib.stdio_host { StdioHost }
 import lib.z8 { version_line }
 
 # The one-line usage a usage error repeats on stderr.
-pub const USAGE: StrView = "Usage: z8 [--help | --version] [--gc-stress] FILE.js\n"
+pub const USAGE: StrView = "Usage: z8 [--help | --version] [ENGINE OPTIONS] FILE.js\n"
 
 # The process exit statuses, as sage numbers them: success, a script that
 # could not run, and a usage mistake; then z8's own, a heap that leaked
@@ -35,10 +36,17 @@ const EXIT_USAGE: i32 = 2
 const MODULE_GOAL_AT: i64 = 2
 pub const EXIT_LEAK: i32 = 3
 
-# A script to run: where its source is and how the heap collects.
+# A script to run: where its source is, how the heap collects and whether
+# to report the heap when it ends.
 pub struct Script
     path: StrView
     gc: GcMode
+    heap_stats: bool
+
+# The engine options that precede the command.
+struct EngineOptions
+    gc: GcMode
+    heap_stats: bool
 
 # What the first argument asked for.
 pub enum Command
@@ -49,7 +57,7 @@ pub enum Command
 
 # Why the arguments are not a command.
 pub enum CliError
-    NoScript                # no arguments at all, or `--gc-stress` alone
+    NoScript                # no arguments at all, or engine options alone
     UnknownOption(StrView)  # the option as written, dashes included
     MissingModuleFile       # `--module` with no file after it
 
@@ -60,35 +68,53 @@ pub enum ScriptError
 
 # The command `args` (argv without the program name) asks for.
 #
-# A leading `--gc-stress` selects GcMode.Stress for the script after it.
-# NoScript when there is no command, UnknownOption for a first argument that
-# starts with '-', and MissingModuleFile when `--module` has no file.
+# Leading engine options apply to the script after them: `--gc-stress`
+# selects GcMode.Stress, `--gc-mark-sweep` GcMode.MarkSweep (the default is
+# Generational) and `--heap-stats` reports the heap at the end. NoScript when
+# there is no command, UnknownOption for a first argument that starts with
+# '-', and MissingModuleFile when `--module` has no file.
 pub fn parse_args(args: Span<StrView>) -> Result<Command, CliError>
-    if args.len > 0 and args.get(0).eq("--gc-stress")
-        return script_command(args.from(1), GcMode.Stress)
-    if args.len == 0
-        return Err(CliError.NoScript)
-    let first: StrView = args.get(0)
-    if first.eq("--help") or first.eq("-h")
-        return Ok(Command.Help)
-    if first.eq("--version") or first.eq("-V")
-        return Ok(Command.Version)
-    script_command(args, GcMode.OnDemand)
+    var options: EngineOptions = EngineOptions { gc: GcMode.Generational, heap_stats: false }
+    var at: i64 = 0
+    while at < args.len and read_engine_option(@&options, args.get(at))
+        at += 1
+    if at == 0 and args.len > 0
+        let first: StrView = args.get(0)
+        if first.eq("--help") or first.eq("-h")
+            return Ok(Command.Help)
+        if first.eq("--version") or first.eq("-V")
+            return Ok(Command.Version)
+    script_command(args.from(at), options)
 
-# The script command `args` names, run with `gc`.
-fn script_command(args: Span<StrView>, gc: GcMode) -> Result<Command, CliError>
+# Apply `arg` to `options` when it is an engine option; false when it is not.
+fn read_engine_option(options: @&EngineOptions, arg: StrView) -> bool
+    if arg.eq("--gc-stress")
+        options.gc = GcMode.Stress
+    else if arg.eq("--gc-mark-sweep")
+        options.gc = GcMode.MarkSweep
+    else if arg.eq("--heap-stats")
+        options.heap_stats = true
+    else
+        return false
+    true
+
+# The script command `args` names, run with `options`.
+fn script_command(args: Span<StrView>, options: EngineOptions) -> Result<Command, CliError>
     if args.len == 0
         return Err(CliError.NoScript)
     let first: StrView = args.get(0)
     if first.eq("--module")
         if args.len < 2
             return Err(CliError.MissingModuleFile)
-        return Ok(Command.RunModule(Script { path: args.get(1), gc: gc }))
+        return Ok(Command.RunModule(script_at(args.get(1), options)))
     if first.starts_with("-")
         return Err(CliError.UnknownOption(first))
     if args.len >= MODULE_GOAL_AT + 1 and args.get(MODULE_GOAL_AT).eq("module")
-        return Ok(Command.RunModule(Script { path: first, gc: gc }))
-    Ok(Command.RunFile(Script { path: first, gc: gc }))
+        return Ok(Command.RunModule(script_at(first, options)))
+    Ok(Command.RunFile(script_at(first, options)))
+
+fn script_at(path: StrView, options: EngineOptions) -> Script
+    Script { path: path, gc: options.gc, heap_stats: options.heap_stats }
 
 # The whole contents of the script at `path`: Missing when there is no file,
 # Unreadable when one is there but the read fails.
@@ -114,7 +140,10 @@ fn print_help()
     print("  -h, --help      Show this help and exit\n")
     print("  -V, --version   Show the version and exit\n")
     print("      --module    Run FILE.js as a module\n")
-    print("      --gc-stress Collect before every allocation; fail on a leak\n")
+    print("\nEngine options, before FILE.js:\n")
+    print("      --gc-stress      Collect before every allocation; fail on a leak\n")
+    print("      --gc-mark-sweep  Collect the whole heap only, never the nursery alone\n")
+    print("      --heap-stats     Report collections and heap bytes on stderr at exit\n")
 
 fn report_script_error(e: ScriptError)
     match e
@@ -163,9 +192,19 @@ fn run_script(script: Script, goal: Goal) -> i32
         Err(e) =>
             report_eval_error(@&engine, e)
             EXIT_SCRIPT
+    if script.heap_stats
+        report_heap(engine.heap_stats())
     match script.gc
         GcMode.Stress => exit_status(status, engine.end_script())
+        GcMode.Generational => status
+        GcMode.MarkSweep => status
         GcMode.OnDemand => status
+
+# One line on stderr: the collections run and the heap's size.
+fn report_heap(stats: HeapStats)
+    eprint("z8-heap: minor={stats.minor_collections} major={stats.major_collections}")
+    eprint(" allocated={stats.allocated} live={stats.live}")
+    eprint(" live_bytes={stats.live_bytes} peak_bytes={stats.peak_bytes}\n")
 
 # The exit status of a script that ended with `status` and whose
 # end-of-script check found `check`: a leak outranks how the script ended.

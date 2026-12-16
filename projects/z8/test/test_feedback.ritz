@@ -1,0 +1,102 @@
+# test_feedback: a function's feedback read and filled against a realm
+# (lib/feedback.ritz, DESIGN.md §6.3).
+
+import ritzlib.option { Option }
+
+import lib.builtin { Intrinsics, intrinsics_new }
+import lib.closure { ClosureInfo, FunctionKind }
+import lib.feedback { Feedback }
+import lib.shape { PropertyKey }
+import lib.value { HeapHandle, Value }
+
+const STRING_HEAP: i64 = 1_048_576
+const MAX_NAMES: i64 = 4096
+const PC: i64 = 3
+
+[[test_helper]]
+fn object_in(realm: @&Intrinsics, prototype: Option<HeapHandle>) -> HeapHandle
+    match realm.new_object_with(prototype)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "an object fits"
+            HeapHandle.new(0, 0)
+
+[[test_helper]]
+fn put(realm: @&Intrinsics, target: HeapHandle, key: PropertyKey, n: f64)
+    match realm.object_set(target, key, Value.from_number(n))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the property is stored"
+
+[[test_helper]]
+fn loaded(feedback: @Feedback, realm: @Intrinsics, receiver: HeapHandle) -> f64
+    match feedback.load(realm, PC, Value.from_object(receiver))
+        Some(v) => v.as_number().unwrap_or(-1.0)
+        None => -2.0
+
+[[test]]
+fn test_a_load_site_misses_until_filled_then_reads_the_slot() -> i32
+    var realm: Intrinsics = intrinsics_new(STRING_HEAP, MAX_NAMES)
+    var feedback: Feedback = Feedback.with_texts(1)
+    let key: PropertyKey = PropertyKey.string(5)
+    let a: HeapHandle = object_in(@&realm, None)
+    put(@&realm, a, key, 1.0)
+    assert loaded(@feedback, @realm, a) == -2.0, "an empty site misses"
+    feedback.fill_load(@realm, PC, Value.from_object(a), key)
+    assert loaded(@feedback, @realm, a) == 1.0, "a filled site reads the slot"
+    put(@&realm, a, key, 2.0)
+    assert loaded(@feedback, @realm, a) == 2.0, "the slot, not a copy of its value"
+    put(@&realm, a, PropertyKey.string(6), 0.0)
+    assert loaded(@feedback, @realm, a) == -2.0, "a new shape misses"
+    0
+
+[[test]]
+fn test_a_prototype_entry_misses_once_the_prototype_changes_shape() -> i32
+    var realm: Intrinsics = intrinsics_new(STRING_HEAP, MAX_NAMES)
+    var feedback: Feedback = Feedback.with_texts(1)
+    let method: PropertyKey = PropertyKey.string(7)
+    let proto: HeapHandle = object_in(@&realm, None)
+    put(@&realm, proto, method, 70.0)
+    let child: HeapHandle = object_in(@&realm, Some(proto))
+    feedback.fill_load(@realm, PC, Value.from_object(child), method)
+    assert loaded(@feedback, @realm, child) == 70.0, "the prototype's slot"
+    put(@&realm, proto, PropertyKey.string(8), 0.0)
+    assert loaded(@feedback, @realm, child) == -2.0, "a reshaped prototype misses"
+    0
+
+[[test]]
+fn test_a_store_site_writes_an_own_slot_and_misses_other_shapes() -> i32
+    var realm: Intrinsics = intrinsics_new(STRING_HEAP, MAX_NAMES)
+    var feedback: Feedback = Feedback.with_texts(1)
+    let key: PropertyKey = PropertyKey.string(5)
+    let a: HeapHandle = object_in(@&realm, None)
+    put(@&realm, a, key, 1.0)
+    let target: Value = Value.from_object(a)
+    assert not feedback.store(@&realm, PC, target, Value.from_number(9.0)), "an empty site misses"
+    feedback.fill_store(@realm, PC, target, key)
+    assert feedback.store(@&realm, PC, target, Value.from_number(9.0)), "a filled site stores"
+    assert realm.object_get(a, key).unwrap().as_number().unwrap_or(0.0) == 9.0, "into the property"
+    let other: HeapHandle = object_in(@&realm, None)
+    let stored: bool = feedback.store(@&realm, PC, Value.from_object(other), Value.from_number(1.0))
+    assert not stored, "another shape misses"
+    0
+
+[[test]]
+fn test_a_call_site_remembers_its_callee_and_name_keys_cache() -> i32
+    var feedback: Feedback = Feedback.with_texts(2)
+    let f: Value = Value.from_object(HeapHandle.new(4, 1))
+    let info: ClosureInfo = ClosureInfo { kind: FunctionKind.Normal, env: None, home_object: None,
+                                          strict: true, arity: 1, this: Value.from_undefined(),
+                                          code: 9 }
+    assert feedback.callee(PC, f).is_none(), "an empty call site misses"
+    feedback.fill_callee(PC, f, info)
+    match feedback.callee(PC, f)
+        Some(found) =>
+            assert found.code == 9, "the cached closure"
+        None =>
+            assert false, "the filled call site hits"
+    assert feedback.callee(PC, Value.from_number(1.0)).is_none(), "a non-object never hits"
+    assert feedback.key_at(1).is_none(), "no key yet"
+    feedback.remember_key(1, PropertyKey.string(3))
+    assert feedback.key_at(1).is_some(), "the remembered key"
+    0

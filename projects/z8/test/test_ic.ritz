@@ -2,9 +2,13 @@
 
 import ritzlib.option { Option }
 
+import lib.closure { ClosureInfo, FunctionKind }
+import lib.heap { HeapHandle }
 import lib.ic {
-    IC_MAX_POLY, IcKey, IcKind, IcState, IcTable, ic_table_new
+    IC_MAX_POLY, CallCache, IcHolder, IcKey, IcKind, IcState, IcTable, NameKeys, ic_table_new
 }
+import lib.value { Value }
+import lib.shape { PropertyKey }
 
 [[test_helper]]
 fn key(shape: u32, kind: IcKind) -> IcKey
@@ -144,4 +148,76 @@ fn test_lookup_neither_grows_the_table_nor_inserts_a_miss() -> i32
         assert hits(@table, 0, 1, IcKind.Load), "a repeated hit"
         assert not hits(@table, (200 + i) as u32, 9, IcKind.Load), "a repeated miss"
     assert table.site_count() == sites, "lookup allocates nothing and inserts nothing"
+    0
+
+[[test]]
+fn test_a_site_caches_where_the_slot_is_held() -> i32
+    var table: IcTable = ic_table_new(0)
+    let proto: HeapHandle = HeapHandle.new(7, 2)
+    table.fill(4, key(1, IcKind.Load), 0)
+    table.fill_held(4, key(2, IcKind.Call), 3, IcHolder.Prototype { object: proto, shape: 9 })
+    match table.lookup(4, key(1, IcKind.Load))
+        Some(entry) =>
+            assert entry.slot == 0, "the receiver's slot"
+            match entry.holder
+                IcHolder.Receiver => pass
+                IcHolder.Prototype { object, shape } =>
+                    assert false, "fill caches the receiver's own slot"
+        None =>
+            assert false, "the receiver entry hits"
+    match table.lookup(4, key(2, IcKind.Call))
+        Some(entry) =>
+            assert entry.slot == 3, "the prototype's slot"
+            match entry.holder
+                IcHolder.Prototype { object, shape } =>
+                    assert object.eq(proto), "the prototype it was found on"
+                    assert shape == 9, "and the shape it had"
+                IcHolder.Receiver =>
+                    assert false, "fill_held keeps the holder"
+        None =>
+            assert false, "the prototype entry hits"
+    assert state_is(@table, 4, IcState.Poly), "two shapes at one site"
+    0
+
+[[test]]
+fn test_name_keys_cache_each_text_index() -> i32
+    var names: NameKeys = NameKeys.with_texts(3)
+    assert names.key_at(1).is_none(), "nothing is cached at first"
+    names.remember(1, PropertyKey.string(42))
+    match names.key_at(1)
+        Some(found) =>
+            assert found.id() == 42, "the cached key"
+        None =>
+            assert false, "a remembered key is cached"
+    assert names.key_at(0).is_none(), "only the index remembered"
+    names.remember(9, PropertyKey.string(1))
+    assert names.key_at(9).is_none(), "an index outside the texts caches nothing"
+    0
+
+# A closure payload running compiled code `code`.
+[[test_helper]]
+fn closure_info(code: i64) -> ClosureInfo
+    ClosureInfo { kind: FunctionKind.Normal, env: None, home_object: None, strict: false,
+                  arity: 0, this: Value.from_undefined(), code: code }
+
+[[test]]
+fn test_a_call_site_hits_only_for_the_callee_it_cached() -> i32
+    var calls: CallCache = CallCache.new()
+    let f: HeapHandle = HeapHandle.new(3, 0)
+    let g: HeapHandle = HeapHandle.new(4, 0)
+    assert calls.lookup(8, f).is_none(), "an empty cache misses"
+    calls.fill(8, f, closure_info(11))
+    match calls.lookup(8, f)
+        Some(info) =>
+            assert info.code == 11, "the cached closure's code"
+        None =>
+            assert false, "the cached callee hits"
+    assert calls.lookup(8, g).is_none(), "another callee misses"
+    assert calls.lookup(8, HeapHandle.new(3, 1)).is_none(), "a reused slot is another callee"
+    assert calls.lookup(2, f).is_none(), "another site misses"
+    calls.fill(2, g, closure_info(12))
+    calls.fill(8, g, closure_info(12))
+    assert calls.site_count() == 2, "two sites, the second refilled in place"
+    assert calls.lookup(8, f).is_none(), "a refilled site forgets its old callee"
+    assert calls.lookup(8, g).is_some(), "and hits its new one"
     0
