@@ -4,8 +4,9 @@
 
 import ritzlib.gvec { Vec }
 import ritzlib.span { span_from_vec }
-import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.format { LABEL_COUNT }
 import goliath.ref { Laddr }
+import goliath.chunk_map { ChunkMap }
 import goliath.pool_check { Finding }
 import goliath.pool_mount {
     PoolDevices, PoolSpace, MountError, MountMode, Mounted, pool_mount, pool_open, pool_rollback
@@ -18,7 +19,9 @@ import goliath.uberblock { uberblock_slot }
 import goliath.uberblock_ring { ring_slot_byte, LabelDevice }
 import test.support.file_volume { owner, at, bytes_of, same }
 import test.support.sim_labels { SimLabels }
-import test.support.sim_pool { formatted_set, opened, checks_clean, contents, small_records }
+import test.support.sim_pool {
+    formatted_set, opened, checks_clean, contents, small_records, damage_copy
+}
 
 [[test_helper]]
 fn file_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
@@ -41,10 +44,11 @@ fn commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> u64
             0
 
 # A pool of `devices` devices committing file 2 and then file 3, so the
-# newest group holds nodes of its own. Its devices, the txg of each state and
-# the block of the newest root.
+# newest group holds nodes of its own. Its devices, where each copy of a
+# block is, the txg of each state and the block of the newest root.
 struct Pool
     devs: Vec<SimLabels>
+    map: ChunkMap
     older: u64
     newest: u64
     root: Laddr
@@ -61,13 +65,19 @@ fn two_states(devices: i64) -> Pool
         None =>
             assert false, "a committed state"
             Laddr { block: 0 }
-    Pool { devs: g.close().close(), older: older, newest: newest, root: root }
+    let map: ChunkMap = g.device().chunk_map()
+    Pool { devs: g.close().close(), map: map, older: older, newest: newest, root: root }
 
-# Rot the newest root on the first `copies` devices.
+# Rot the first `copies` copies of the newest root.
 [[test_helper]]
 fn rot_root(p: @&Pool, copies: i64)
-    for d in 0..copies
-        p.devs[d].sim.rot_byte(p.root.block as i64 * BLOCK_SIZE + 40, 0x01)
+    for c in 0..copies
+        damage_copy(span_from_vec<SimLabels>(@p.devs), @p.map, c, p.root, 40)
+
+# Rot every copy of the newest root: on one device its Meta chunk's two.
+[[test_helper]]
+fn rot_every_root(p: @&Pool)
+    rot_root(p, p.map.copies(p.root))
 
 [[test_helper]]
 fn mounted(devs: Vec<SimLabels>) -> Mounted<SimLabels>
@@ -87,7 +97,7 @@ fn is_read_only(mode: @MountMode) -> bool
 fn test_a_damaged_newest_state_mounts_the_previous_one_read_only() -> i32
     for devices in 1..3
         var p = two_states(devices)
-        rot_root(@&p, devices)
+        rot_every_root(@&p)
         var m = mounted(p.devs)
         match m.mode
             MountMode.ReadOnly(why) =>
@@ -115,7 +125,7 @@ fn test_a_damaged_newest_state_mounts_the_previous_one_read_only() -> i32
 [[test]]
 fn test_a_read_only_mount_refuses_every_write_by_name() -> i32
     var p = two_states(1)
-    rot_root(@&p, 1)
+    rot_every_root(@&p)
     var m = mounted(p.devs)
     let key: Vec<u8> = bytes_of(1, 7)
     let value: Vec<u8> = bytes_of(1, 9)
@@ -168,7 +178,7 @@ fn test_a_node_one_copy_repairs_does_not_make_the_mount_read_only() -> i32
 [[test]]
 fn test_pool_open_still_refuses_a_state_it_cannot_write() -> i32
     var p = two_states(1)
-    rot_root(@&p, 1)
+    rot_every_root(@&p)
     match pool_open<SimLabels>(p.devs)
         Ok(_) =>
             assert false, "pool_open mounts read-write only"
@@ -183,7 +193,7 @@ fn test_pool_open_still_refuses_a_state_it_cannot_write() -> i32
 fn test_rollback_mounts_read_write_at_the_highest_txg_plus_one() -> i32
     for devices in 1..3
         var p = two_states(devices)
-        rot_root(@&p, devices)
+        rot_every_root(@&p)
         var g = match pool_rollback<SimLabels>(p.devs, p.older)
             Ok(rolled) => rolled
             Err(_) =>

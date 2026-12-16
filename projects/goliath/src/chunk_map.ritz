@@ -1,0 +1,302 @@
+# chunk_map: where each copy of a pool block lives
+# (docs/GOLIATH2_FORMAT.md section 3)
+#
+# A pointer holds a logical block; the chunk holding it says how many
+# copies exist and where each one is. A chunk's logical blocks start at its
+# first stripe's block, and stripe s holds logical block b at its own block
+# plus b's offset in the chunk: a Mirror's stripes are the same blocks on
+# each device, a Dup's two places on one device. The map copies the
+# stripes of a chunk table's items, which no commit changes.
+#
+#   Striped<D>   reads copy c of a block from its stripe c and writes every
+#                stripe: the device set as the tree, the records and the
+#                intent log see it.
+#   OneCopy<D>   copy c of every block alone, so a walk can verify one copy
+#                of a whole state.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr, Ref }
+import goliath.chunk { ChunkItem, Stripe, MAX_STRIPES }
+import goliath.chunk_table { ChunkTable, MAX_TABLE_CHUNKS, chunk_table_open }
+import goliath.uberblock { Uberblock, BootstrapEntry }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import goliath.tree { NodeStore, NodeFault, StoreError }
+import goliath.tree_block { VerifiedNode }
+import goliath.zil_chain { CopySource }
+
+# The id of a pool's first device; the others follow it.
+pub const FIRST_DEVICE: u64 = 1
+
+# One chunk's logical blocks and the stripes that hold them.
+struct MapChunk
+    start: u64
+    stripe_count: i64
+    stripes: [4]Stripe
+
+# The stripes of each chunk of a pool, and the chunk size.
+pub struct ChunkMap
+    chunk_blocks: u64
+    count: i64
+    chunks: [MAX_TABLE_CHUNKS]MapChunk
+
+impl ChunkMap
+    # The map of a set of `devices` devices of `blocks` blocks each read as
+    # one chunk, each device a whole copy: for a check whose chunk table
+    # does not open.
+    pub fn whole(devices: i64, blocks: i64) -> ChunkMap
+        let none: Stripe = Stripe { device: 0, block: 0 }
+        var stripes: [4]Stripe = [none, none, none, none]
+        var n: i64 = 0
+        while n < devices and n < MAX_STRIPES
+            stripes[n] = Stripe { device: FIRST_DEVICE + n as u64, block: 0 }
+            n += 1
+        let one: MapChunk = MapChunk { start: 0, stripe_count: n, stripes: stripes }
+        ChunkMap { chunk_blocks: blocks as u64, count: 1, chunks: [one; MAX_TABLE_CHUNKS] }
+
+    # The map of `items`, chunks of `chunk_blocks` blocks. Items past the
+    # most a chunk table holds are not mapped: the table refuses them.
+    pub fn of(items: [ChunkItem], chunk_blocks: i64) -> ChunkMap
+        let none: Stripe = Stripe { device: 0, block: 0 }
+        let blank: MapChunk = MapChunk {
+            start: 0,
+            stripe_count: 0,
+            stripes: [none, none, none, none],
+        }
+        var map: ChunkMap = ChunkMap {
+            chunk_blocks: chunk_blocks as u64,
+            count: 0,
+            chunks: [blank; MAX_TABLE_CHUNKS],
+        }
+        for i in 0..items.len
+            if map.count == MAX_TABLE_CHUNKS
+                break
+            let item: @ChunkItem = @items[i]
+            map.chunks[map.count] = MapChunk {
+                start: item.stripes[0].block,
+                stripe_count: item.stripe_count as i64,
+                stripes: item.stripes,
+            }
+            map.count += 1
+        map
+
+    # The chunk holding logical block `block`, if any.
+    fn chunk_of(self: @ChunkMap, block: u64) -> Option<i64>
+        for c in 0..self.count
+            let start: u64 = self.chunks[c].start
+            if block >= start and block - start < self.chunk_blocks
+                return Some(c)
+        None
+
+    # How many copies the block at `at`, or the gang it heads, has: its
+    # chunk's stripes, or one for a block in no chunk, which no copy holds.
+    pub fn copies(self: @ChunkMap, at: Laddr) -> i64
+        match self.chunk_of(at.base().block)
+            Some(c) => self.chunks[c].stripe_count
+            None => 1
+
+    # The most copies any chunk keeps.
+    pub fn max_copies(self: @ChunkMap) -> i64
+        var most: i64 = 1
+        for c in 0..self.count
+            if self.chunks[c].stripe_count > most
+                most = self.chunks[c].stripe_count
+        most
+
+    # Where copy `copy` of the block at `at`, a plain address, is: a device
+    # id and a block on it. None for a copy its chunk does not keep, or a
+    # block in no chunk.
+    pub fn place(self: @ChunkMap, copy: i64, at: Laddr) -> Option<Stripe>
+        let block: u64 = at.base().block
+        let c: i64 = self.chunk_of(block)?
+        let chunk: @MapChunk = @self.chunks[c]
+        if copy < 0 or copy >= chunk.stripe_count
+            return None
+        let stripe: Stripe = chunk.stripes[copy]
+        Some(Stripe { device: stripe.device, block: stripe.block + (block - chunk.start) })
+
+    # Name the table at `at` in `u`: one bootstrap entry per copy, copy 0
+    # first, so a mount finds the table before it has the map.
+    pub fn name_table(self: @ChunkMap, u: @&Uberblock, at: Laddr)
+        let n: i64 = self.copies(at)
+        for i in 0..n
+            let stripe: Stripe = match self.place(i, at)
+                Some(s) => s
+                None => Stripe { device: FIRST_DEVICE, block: at.block }
+            u.bootstrap[i] = BootstrapEntry { device: stripe.device, block: stripe.block }
+        u.bootstrap_count = n as u16
+
+# Where bootstrap entry `i` of `u` says a copy of its chunk table is.
+pub fn table_copy(u: @Uberblock, i: i64) -> Stripe
+    Stripe { device: u.bootstrap[i].device, block: u.bootstrap[i].block }
+
+# The chunk table `u` names, from the first of its bootstrap entries that
+# reads and opens; None when none does.
+pub fn table_of<D: LabelDevice>(devs: [D], u: @Uberblock) -> Option<ChunkTable>
+    var block: [4096]u8 = [0; 4096]
+    for i in 0..u.bootstrap_count as i64
+        if stripe_read<D>(devs, table_copy(u, i), @block).is_err()
+            continue
+        match chunk_table_open(@block, u.txg)
+            Ok(t) => return Some(t)
+            Err(_) => pass
+    None
+
+# The index in a device set of the device with id `device`; None for an
+# id below the first.
+pub fn device_index(device: u64) -> Option<i64>
+    if device < FIRST_DEVICE
+        return None
+    Some((device - FIRST_DEVICE) as i64)
+
+fn store_io(r: Result<(), DeviceError>) -> Result<(), StoreError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                DeviceError.OutOfRange => Err(StoreError.OutOfRange)
+                _ => Err(StoreError.Io)
+
+# The byte offset on device `dev` of `blocks` blocks from `block`, when they
+# lie inside it.
+fn stripe_byte<D: LabelDevice>(dev: @D, block: u64, blocks: i64) -> Result<i64, StoreError>
+    let total: i64 = dev.byte_count() / BLOCK_SIZE
+    if blocks < 0 or blocks > total or block > (total - blocks) as u64
+        return Err(StoreError.OutOfRange)
+    Ok(block as i64 * BLOCK_SIZE)
+
+# Read `into` from block `block` of the device with id `device` in `devs`.
+pub fn stripe_read<D: LabelDevice>(
+    devs: [D],
+    at: Stripe,
+    into: [u8],
+) -> Result<(), StoreError>
+    let d: i64 = device_index(at.device).unwrap_or(devs.len)
+    if d >= devs.len
+        return Err(StoreError.OutOfRange)
+    let byte: i64 = stripe_byte<D>(@devs[d], at.block, into.len / BLOCK_SIZE)?
+    store_io(devs[d].read_at(byte, into))
+
+fn stripe_write<D: LabelDevice>(devs: [D], at: Stripe, from: [u8]) -> Result<(), StoreError>
+    let d: i64 = device_index(at.device).unwrap_or(devs.len)
+    if d >= devs.len
+        return Err(StoreError.OutOfRange)
+    let byte: i64 = stripe_byte<D>(@devs[d], at.block, from.len / BLOCK_SIZE)?
+    store_io(devs[d].write_at(byte, from))
+
+# Read copy `copy` of the blocks at `at` into `into`.
+pub fn map_read<D: LabelDevice>(
+    map: @ChunkMap,
+    devs: [D],
+    copy: i64,
+    at: Laddr,
+    into: [u8],
+) -> Result<(), StoreError>
+    match map.place(copy, at)
+        Some(stripe) => stripe_read<D>(devs, stripe, into)
+        None => Err(StoreError.OutOfRange)
+
+# Write `from` over copy `copy` of the blocks at `at`.
+pub fn map_write_copy<D: LabelDevice>(
+    map: @ChunkMap,
+    devs: [D],
+    copy: i64,
+    at: Laddr,
+    from: [u8],
+) -> Result<(), StoreError>
+    match map.place(copy, at)
+        Some(stripe) => stripe_write<D>(devs, stripe, from)
+        None => Err(StoreError.OutOfRange)
+
+# Write `from` to every copy of the blocks at `at`.
+pub fn map_write<D: LabelDevice>(
+    map: @ChunkMap,
+    devs: [D],
+    at: Laddr,
+    from: [u8],
+) -> Result<(), StoreError>
+    for c in 0..map.copies(at)
+        map_write_copy<D>(map, devs, c, at, from)?
+    Ok(())
+
+# A device set seen through its chunk map. It keeps no node, and a copy
+# that does not verify is the caller's to report.
+pub struct Striped<D>
+    devs: [D]
+    map: ChunkMap
+
+impl<D: LabelDevice> NodeStore for Striped<D>
+    fn node_copies(self: @&Striped<D>, at: Laddr) -> i64
+        self.map.copies(at)
+
+    fn read_node(self: @&Striped<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        map_read<D>(@self.map, self.devs, copy, at, into)
+
+    fn write_node(self: @&Striped<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        map_write<D>(@self.map, self.devs, at, from)
+
+    fn cached_node(self: @&Striped<D>, at: Laddr, want: @Ref) -> Option<VerifiedNode>
+        None
+
+    fn keep_node(self: @&Striped<D>, node: VerifiedNode)
+        pass
+
+    fn node_copy_failed(
+        self: @&Striped<D>,
+        copy: i64,
+        at: Laddr,
+        why: NodeFault,
+        good: Option<[u8]>,
+    )
+        pass
+
+impl<D: LabelDevice> CopySource for Striped<D>
+    fn copy_count(self: @&Striped<D>, at: Laddr) -> i64
+        self.map.copies(at)
+
+    fn read_copy(self: @&Striped<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        map_read<D>(@self.map, self.devs, copy, at, into)
+
+# Copy `copy` of every block of a device set, as a store of one copy. A
+# block whose chunk keeps fewer copies is read from its last, so a walk
+# of copy 1 still reaches what a Single chunk holds; `owns` says whether
+# the copy read is this one.
+pub struct OneCopy<D>
+    devs: [D]
+    map: ChunkMap
+    copy: i64
+
+impl<D: LabelDevice> OneCopy<D>
+    # True when the block at `at` has a copy `copy` of its own.
+    pub fn owns(self: @OneCopy<D>, at: Laddr) -> bool
+        self.map.copies(at) > self.copy
+
+    fn copy_of(self: @OneCopy<D>, at: Laddr) -> i64
+        let n: i64 = self.map.copies(at)
+        if self.copy < n then self.copy else n - 1
+
+impl<D: LabelDevice> NodeStore for OneCopy<D>
+    fn node_copies(self: @&OneCopy<D>, at: Laddr) -> i64
+        1
+
+    fn read_node(self: @&OneCopy<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        map_read<D>(@self.map, self.devs, self.copy_of(at), at, into)
+
+    fn write_node(self: @&OneCopy<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        map_write_copy<D>(@self.map, self.devs, self.copy_of(at), at, from)
+
+    fn cached_node(self: @&OneCopy<D>, at: Laddr, want: @Ref) -> Option<VerifiedNode>
+        None
+
+    fn keep_node(self: @&OneCopy<D>, node: VerifiedNode)
+        pass
+
+    fn node_copy_failed(
+        self: @&OneCopy<D>,
+        copy: i64,
+        at: Laddr,
+        why: NodeFault,
+        good: Option<[u8]>,
+    )
+        pass
