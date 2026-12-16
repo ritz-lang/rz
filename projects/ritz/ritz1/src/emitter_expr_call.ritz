@@ -570,10 +570,9 @@ fn try_emit_user_variant_ctor(s: *EmitterState, e: *Expr) -> i32
     # `Full(5)` in a `Slot<i32>` slot builds that instance.
     match slot_instance_variant(s, e.func_name)
         Some(inst) =>
-            let ikind: i32 = enum_variant_kind(s.sym.mono.pctx, inst.enum_idx, inst.variant)
             # a payload variant takes its fields' values (counted
             # by emit_variant_build).
-            if (ikind == ENUM_VARIANT_UNIT and e.args == null) or ((ikind == ENUM_VARIANT_TUPLE or ikind == ENUM_VARIANT_STRUCT) and e.args != null)
+            if enum_variant_kind(s.sym.mono.pctx, inst.enum_idx, inst.variant).has_payload() == (e.args != null)
                 let in_name: StrView = enum_name_at(s.sym.mono.pctx, inst.enum_idx)
                 return emit_variant_build(s, in_name, inst.variant, e.args)
         None => pass
@@ -608,15 +607,10 @@ fn emit_qualified_variant_ctor(s: *EmitterState, e: *Expr, ei: i32, vi: i32) -> 
     if enum_is_generic(s.sym.mono.pctx, ei)
         return emit_qualified_variant_error_sv(s, e, "is a variant of a generic enum: a qualified generic enum value is not supported (ritz0 rejects it too); write the unqualified form, e.g. Some(x) / Ok(x) / None")
     let en: StrView = enum_name_at(s.sym.mono.pctx, ei)
-    let kind: i32 = enum_variant_kind(s.sym.mono.pctx, ei, vi)
     # a tuple variant, or a struct one built positionally, takes
     # one value per field (emit_variant_build counts them, located); a unit
     # variant none.  The rest is the count's error, as unqualified.
-    if kind == ENUM_VARIANT_UNIT
-        if e.args == null
-            return emit_variant_build(s, en, vi, null)
-        return emit_payload_count_refusal(s, ei, vi, e)
-    if e.args == null
+    if enum_variant_kind(s.sym.mono.pctx, ei, vi).has_payload() != (e.args != null)
         return emit_payload_count_refusal(s, ei, vi, e)
     return emit_variant_build(s, en, vi, e.args)
 
@@ -1200,30 +1194,17 @@ fn emit_xgetbv(s: *EmitterState, e: *Expr) -> i32
     format_into(s, "  %.{r} = or i64 %.{half[0]}, %.{hi}\n")
     r
 
-# How many arguments the MEM_* builtin `id` takes.
-fn mem_builtin_arity(id: i32) -> i32
-    if id == MEM_FENCE
-        return 0
-    if id == MEM_VOLATILE_LOAD or id == MEM_ATOMIC_LOAD
-        return 1
-    if id == MEM_ATOMIC_CMPXCHG
-        return 3
-    2
-
-# The `atomicrmw` operation of a read-modify-write MEM_* builtin `id` (the
-# loads, stores, cmpxchg and fence are emit_mem_builtin's before it asks).
-fn atomicrmw_op(id: i32) -> StrView
-    if id == MEM_ATOMIC_XCHG
-        return "xchg"
-    if id == MEM_ATOMIC_ADD
-        return "add"
-    if id == MEM_ATOMIC_SUB
-        return "sub"
-    if id == MEM_ATOMIC_AND
-        return "and"
-    if id == MEM_ATOMIC_OR
-        return "or"
-    "xor"
+# The `atomicrmw` operation of a read-modify-write builtin `id`.
+fn atomicrmw_op(id: MemBuiltin) -> StrView
+    match id
+        AtomicXchg => "xchg"
+        AtomicAdd => "add"
+        AtomicSub => "sub"
+        AtomicAnd => "and"
+        AtomicOr => "or"
+        AtomicXor => "xor"
+        VolatileLoad | VolatileStore | AtomicLoad | AtomicStore | AtomicCmpxchg | Fence =>
+            unreachable("emit_mem_builtin lowers it without atomicrmw")
 
 # The arity refusal: `<name> takes N argument(s)`.
 fn mem_arity_error(s: *EmitterState, e: *Expr, want: i32)
@@ -1236,8 +1217,8 @@ fn mem_arity_error(s: *EmitterState, e: *Expr, want: i32)
     else
         mem_builtin_error(s, e, "takes 3 arguments")
 
-fn emit_mem_builtin(s: *EmitterState, e: *Expr, id: i32) -> i32
-    let want: i32 = mem_builtin_arity(id)
+fn emit_mem_builtin(s: *EmitterState, e: *Expr, id: MemBuiltin) -> i32
+    let want: i32 = id.arity()
     var argc: i32 = 0
     var a: *Expr = e.args
     while a != null
@@ -1246,7 +1227,7 @@ fn emit_mem_builtin(s: *EmitterState, e: *Expr, id: i32) -> i32
     if argc != want
         mem_arity_error(s, e, want)
         return 0
-    if id == MEM_FENCE
+    if id == MemBuiltin.Fence
         format_into(s, "  fence seq_cst\n")
         return 0
     let pty: TypeKind = mem_builtin_pointee(s, e.args)
@@ -1268,28 +1249,35 @@ fn emit_mem_builtin(s: *EmitterState, e: *Expr, id: i32) -> i32
         v2 = mem_narrow(s, emit_expr(s, e.args.next.next), bits)
     # LLVM requires an explicit alignment on atomics: the natural one.
     let align: i32 = bits / 8
-    if id == MEM_VOLATILE_STORE
-        format_into(s, "  store volatile i{bits} %.{v1}, ptr %.{ptr}\n")
-        return 0
-    if id == MEM_ATOMIC_STORE
-        format_into(s, "  store atomic i{bits} %.{v1}, ptr %.{ptr} seq_cst, align {align}\n")
-        return 0
-    let raw: i32 = next_reg(s)
-    if id == MEM_VOLATILE_LOAD
-        format_into(s, "  %.{raw} = load volatile i{bits}, ptr %.{ptr}\n")
-        return mem_widen(s, raw, bits, pty)
-    if id == MEM_ATOMIC_LOAD
-        format_into(s, "  %.{raw} = load atomic i{bits}, ptr %.{ptr} seq_cst, align {align}\n")
-        return mem_widen(s, raw, bits, pty)
-    if id == MEM_ATOMIC_CMPXCHG
-        # { iN, i1 }: the old value, and whether it equalled `expected`.
-        format_into(s, "  %.{raw} = cmpxchg ptr %.{ptr}, i{bits} %.{v1}, i{bits} %.{v2} seq_cst seq_cst\n")
-        let old: i32 = next_reg(s)
-        format_into(s, "  %.{old} = extractvalue {{ i{bits}, i1 }} %.{raw}, 0\n")
-        return mem_widen(s, old, bits, pty)
-    let op: StrView = atomicrmw_op(id)
-    format_into(s, "  %.{raw} = atomicrmw {op} ptr %.{ptr}, i{bits} %.{v1} seq_cst\n")
-    mem_widen(s, raw, bits, pty)
+    match id
+        VolatileStore =>
+            format_into(s, "  store volatile i{bits} %.{v1}, ptr %.{ptr}\n")
+            0
+        AtomicStore =>
+            format_into(s, "  store atomic i{bits} %.{v1}, ptr %.{ptr} seq_cst, align {align}\n")
+            0
+        VolatileLoad =>
+            let raw: i32 = next_reg(s)
+            format_into(s, "  %.{raw} = load volatile i{bits}, ptr %.{ptr}\n")
+            mem_widen(s, raw, bits, pty)
+        AtomicLoad =>
+            let raw: i32 = next_reg(s)
+            format_into(s, "  %.{raw} = load atomic i{bits}, ptr %.{ptr} seq_cst, align {align}\n")
+            mem_widen(s, raw, bits, pty)
+        AtomicCmpxchg =>
+            # { iN, i1 }: the old value, and whether it equalled `expected`.
+            let raw: i32 = next_reg(s)
+            format_into(s, "  %.{raw} = cmpxchg ptr %.{ptr}, i{bits} %.{v1}, i{bits} %.{v2} seq_cst seq_cst\n")
+            let old: i32 = next_reg(s)
+            format_into(s, "  %.{old} = extractvalue {{ i{bits}, i1 }} %.{raw}, 0\n")
+            mem_widen(s, old, bits, pty)
+        AtomicXchg | AtomicAdd | AtomicSub | AtomicAnd | AtomicOr | AtomicXor =>
+            let raw: i32 = next_reg(s)
+            let op: StrView = atomicrmw_op(id)
+            format_into(s, "  %.{raw} = atomicrmw {op} ptr %.{ptr}, i{bits} %.{v1} seq_cst\n")
+            mem_widen(s, raw, bits, pty)
+        Fence =>
+            unreachable("the fence returned above")
 
 # =============================================================================
 # sizeof (LANGUAGE_SPEC §7.9)
@@ -1436,9 +1424,9 @@ fn try_emit_call_builtin(s: *EmitterState, e: *Expr) -> Option<i32>
         return Some(emit_call_intrinsic(s, e, intrinsic))
     # volatile / atomic memory builtins.  Reserved names, as in
     # ritz0: checked before user fns, so they never become an extern.
-    let mem_id: i32 = mem_builtin_id(name)
-    if mem_id != 0
-        return Some(emit_mem_builtin(s, e, mem_id))
+    match mem_builtin_of(name)
+        Some(mem) => return Some(emit_mem_builtin(s, e, mem))
+        None => pass
     # ritzlib.int_ops's overflow builtins: element 1 (the flag, as an i64 0 or
     # 1) or element 0 (the wrapped value) of `llvm.<s|u><op>.with.overflow`.
     match overflow_probe_op(name)
