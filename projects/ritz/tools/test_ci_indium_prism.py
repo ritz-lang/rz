@@ -1323,8 +1323,10 @@ def _home_rebuild_fails_fast_on_a_cold_first_build(tmp_path: Path) -> None:
     build it started is not left running. A developer's own run (no
     SKIP_BUILD) may build cold and is not stopped."""
     pid_file = tmp_path / "compile.pid"
-    cold = ('echo "  🔨 harland <- kernel/main.ritz (x86_64-unknown-none, 6 asm files)"; '
-            f'sleep 120 & echo $! > "{pid_file}"; wait')
+    # The pid is written before the 🔨 line: the check may stop the build the
+    # moment it reads that line.
+    cold = (f'sleep 120 & echo $! > "{pid_file}"; '
+            'echo "  🔨 harland <- kernel/main.ritz (x86_64-unknown-none, 6 asm files)"; wait')
     began = time.monotonic()
     r, calls = _run_home_rebuild(tmp_path, "1", cold)
     assert time.monotonic() - began < 30, "the check waited for the cold build"
@@ -1414,13 +1416,12 @@ def _tells_a_client_frame_from_the_session_terminal():
     assert not ps.top_is_the_client_background(w, h, bytes(painted))
 
 
-def _frame_with_block(w: int, h: int, row: int, col: int) -> bytes:
+def _frame_with_block(w: int, h: int, cell: tuple[int, int], row: int, col: int) -> bytes:
     """A frame of the tile background with the cursor's solid block, in the
-    theme's TERM_CURSOR, painted at grid cell (row, col), as
-    session/desk.ritz draws it."""
+    theme's TERM_CURSOR, painted at grid cell (row, col) of a face whose cell
+    is `cell` (width, height), as session/desk.ritz draws it."""
     ps = _prism_session()
-    large_at, faces = ps.load_faces()
-    font_w, font_h, _ = faces["LARGE" if w > large_at else "SMALL"]
+    font_w, font_h = cell
     ox, oy = ps.tile_origin(w, h)
     tile_bg = bytes((0x1E, 0x1F, 0x22))
     cursor = bytes(ps.CURSOR)
@@ -1434,15 +1435,14 @@ def _frame_with_block(w: int, h: int, row: int, col: int) -> bytes:
     return bytes(pix)
 
 
-@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
+@pytest.mark.unit
 def test_boot_driver_finds_the_caret_block_at_the_prompt():
     """The terminal cursor is a solid TERM_CURSOR cell one column past the prompt;
     the screendump reader must find it, or the boot fails on text alone."""
     ps = _prism_session()
     w, h = 640, 400
-    large_at, faces = ps.load_faces()
-    face = faces["LARGE" if w > large_at else "SMALL"]
-    rgb = _frame_with_block(w, h, 2, len(ps.PROMPT))
+    face = (10, 21, {})
+    rgb = _frame_with_block(w, h, face[:2], 2, len(ps.PROMPT))
     assert ps.caret_cells(w, h, rgb, face) == [(2, len(ps.PROMPT))]
     lines = ["", "", "rzsh>"]
     assert ps.caret_problem(lines, [(2, len(ps.PROMPT))]) is None
@@ -1639,14 +1639,14 @@ def _prism_art():
     return prism_art
 
 
-@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
+@pytest.mark.unit
 def test_art_stage_at_the_boot_mode_matches_the_session():
     """The numbers prism/test/test_session.ritz pins for stage_layout at
-    1600x900: the driver's copy of the arithmetic gives the same."""
-    ps = _prism_session()
+    1600x900: the driver's copy of the arithmetic gives the same. The cell
+    is angelo's LARGE_PX face, the one 1600 wide draws, as `mono-face` prints
+    it: pinned beside the numbers it yields, as the Ritz test pins them."""
     pa = _prism_art()
-    large_at, faces = ps.load_faces()
-    font_w, font_h, _ = faces["LARGE" if GOP_WIDTH > large_at else "SMALL"]
+    font_w, font_h = 11, 23
     stage = pa.stage_layout(pa.load_consts(), 1254, 1254, GOP_WIDTH, GOP_HEIGHT, font_w, font_h)
     assert stage.cover.off_y == 380
     assert stage.bar == (400, 795, 800, 6)
@@ -2175,21 +2175,49 @@ def _decode_by_pixel(width, height, rgb, face, origin, cols, rows):
     return lines
 
 
+@pytest.mark.unit
+def test_load_face_reads_mono_faces_packed_coverage():
+    """`mono-face` packs 16 coverage levels two pixels a byte, high nibble
+    first, glyph after glyph; each line starts at the byte its glyph's first
+    pixel is in. A 1x3 cell puts the second glyph mid-byte. A pixel is ink
+    past half its glyph's darkest level, so a faint glyph reads as itself,
+    and the first of two glyphs with one mask names it."""
+    ps = _prism_session()
+    #           levels F 0 8 | 0 4 1 | F 0 F
+    dump = "1 3\nf080\n8041\nf0f0\n"
+    assert ps.load_face(dump, [ord("A"), ord("B"), ord("C")]) == (1, 3, {0b101: "A", 0b010: "B"})
+    with pytest.raises(ValueError, match="3 glyphs, mono.ritz names 2"):
+        ps.load_face(dump, [ord("A"), ord("B")])
+
+
+def _glyph_face(font_w: int, font_h: int, count: int, rng) -> tuple[int, int, dict[int, str]]:
+    """A face of `count` distinct glyphs, each inking under half its cell,
+    the blank cell among them, in load_face's (width, height, mask -> char)
+    shape."""
+    cell = font_w * font_h
+    glyphs = {0: " "}
+    while len(glyphs) < count:
+        mask = 0
+        for p in rng.sample(range(cell), rng.randrange(cell // 8, cell // 3)):
+            mask |= 1 << p
+        glyphs.setdefault(mask, chr(ord("!") + len(glyphs)))
+    return font_w, font_h, glyphs
+
+
 def _decoder_cache_reads_what_the_pixels_say():
     """AGAST #6106: the decoder reads each distinct cell once, keyed on its
-    pixels. A frame of real glyphs, reverse video, noise and repeats, read
-    twice (cold, then from the cache) and over the frame's edge, must read
-    exactly as the pixel-by-pixel decoder does."""
+    pixels. A frame of glyphs, reverse video, noise and repeats, read twice
+    (cold, then from the cache) and over the frame's edge, must read exactly
+    as the pixel-by-pixel decoder does."""
     import random
 
     ps = _prism_session()
-    _, faces = ps.load_faces()
-    font_w, font_h, glyphs = faces["SMALL"]
-    face = (font_w, font_h, glyphs)
-    masks = sorted(glyphs)[:40]
+    rng = random.Random(6106)
+    face = _glyph_face(10, 21, 40, rng)
+    font_w, font_h, glyphs = face
+    masks = sorted(glyphs)
     cols, rows = 9, 4
     width, height = cols * font_w + 5, rows * font_h + 3
-    rng = random.Random(6106)
     frame = bytearray(rng.randrange(256) for _ in range(width * height * 3))
     for row in range(rows):
         for col in range(cols):
@@ -2214,7 +2242,7 @@ def _decoder_cache_reads_what_the_pixels_say():
         == _decode_by_pixel(width, height, rgb, other, (0, 0), cols, rows)
 
 
-@pytest.mark.integration  # load_faces builds and runs angelo's mono-face
+@pytest.mark.unit
 def test_boot_driver_reads_the_screen():
     """The boot driver's frame readers, one row each (docs/TESTING.md's
     case-table pattern): scrollback, the client frame and the cached
