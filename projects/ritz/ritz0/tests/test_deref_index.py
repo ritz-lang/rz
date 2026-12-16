@@ -36,7 +36,8 @@ import pytest
 import ref_rules
 import test_ritz1_for_header as for_header
 import test_table_rows as table_rows
-from test_table_rows import ALL, Refused, Row, Run
+from test_table_rows import ALL, Refused, Row, Run, Whole
+from test_ritz1_struct_array_ptr_copy import not_a_struct
 
 pytestmark = pytest.mark.integration
 
@@ -178,7 +179,7 @@ PTR_ELEM_LOCAL_STORE = _ptr_elem_local("**", "@q", "    (*r)[1].v = 7\n    retur
 # `*q` is the array, not its first element: `(*q).v` is refused, on a param
 # and on a local, whether the array holds W or `*W`.  ritz1 read element 0's v
 # through an `@*[3]W` local, and naming `*W` above would have done it for `[3]*W`.
-# Any refusal will do, as before.
+# The words name the array `*q` is: a `q:& *[3]T` borrow reads as its `*[3]T`.
 def _array_field(where: str, elem: str) -> Refused:
     if where in ("param", "borrow"):
         # The `q:& *[3]T` borrow, bound as a `*[3]T` local, names no S either.
@@ -189,7 +190,8 @@ def _array_field(where: str, elem: str) -> Refused:
         around = "**" if where == "ptr_ptr_local" else "@*"
         program = (W + f"pub fn main() -> i32\n    var a: [3]{elem}\n    var q: *[3]{elem} = @a\n"
                    + f"    let r: {around}[3]{elem} = @q\n    return (*r).v as i32\n")
-    return Refused(program, None, located=False)
+    array = f"[3]{elem}" if where == "borrow" else f"*[3]{elem}"
+    return Refused(program, Whole(not_a_struct("this", array, "v")))
 
 
 # ---- the rows: each id is its old test's, less `test_` and the compiler -------

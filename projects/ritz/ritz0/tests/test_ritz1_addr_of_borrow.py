@@ -28,6 +28,7 @@ import pytest
 
 from ref_rules import ADDR_INTO_VALUE
 from test_borrow_param_ref_field import _compile, _run
+from test_ritz1_struct_array_ptr_copy import not_a_struct, refused_with
 
 TYPES = """\
 struct C
@@ -966,6 +967,10 @@ NOT_THE_ELEMENT = {
     "deref": _body("fn f(a:& [2]C) -> i32\n    let d: C = *@a\n    return d.x\n", MAIN_ELEMENTS),
     "untyped_field": _body("fn f(a:& [2]C) -> i32\n    let p = @a\n    return p.x\n", MAIN_ELEMENTS),
 }
+NOT_THE_ELEMENT_REFUSAL = {
+    "deref": "(failed on|would not link).*deref|deref.*would not link",
+    "untyped_field": refused_with("untyped_field", not_a_struct("`p`", "@[2]C", "x")),
+}
 
 GROUPS = {"struct": STRUCT, "argument": ARGUMENTS, "array": ARRAYS,
           "referent": OTHER_REFERENTS, "self": SELF, "control": CONTROLS}
@@ -1048,5 +1053,5 @@ def test_ritz1_deref_of_the_address_is_still_a_move_out(ritz1_bin, tmp_path, nam
 @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
 @pytest.mark.parametrize("name", sorted(NOT_THE_ELEMENT))
 def test_address_of_a_borrowed_array_is_not_its_element(ritz1_bin, tmp_path, name, compiler):
-    with pytest.raises(AssertionError, match=f"(failed on|would not link).*{name}|{name}.*would not link"):
+    with pytest.raises(AssertionError, match=NOT_THE_ELEMENT_REFUSAL[name]):
         _run(compiler, ritz1_bin, tmp_path, name, NOT_THE_ELEMENT[name])

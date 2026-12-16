@@ -197,6 +197,10 @@ empty. A note that belongs to a move goes on that check's own entry.
 
 - `array_compare` — a whole array is no `==` / `<` operand.
 
+- `array_member` — an array, or a pointer or reference to one, has no field
+  but `len`: `q.b` is refused at `q`, naming its type as written. Run from
+  `deref_field`'s member walk.
+
 - `binder_check` — a local can't take a module value's name, nor a name
   already in scope in its fn. Run by main over the whole module before
   monomorphisation.

@@ -95,6 +95,7 @@ SOURCES = \
 	narrowing \
 	let_check \
 	ref_check \
+	array_member \
 	deref_field \
 	ownership \
 	text_bridge \

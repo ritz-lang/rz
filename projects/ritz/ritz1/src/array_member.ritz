@@ -1,0 +1,187 @@
+# array_member.ritz - `q.b` where `q` is an array, or a pointer or reference
+# to one, refused on Sema.
+#
+# An array has no field but `len` (§3.3); its elements do, so `q.b` with
+# `q: @[3]S` is a mistake for `q[i].b`.  The refusal is located at the base
+# and names it and its type as the source spells it, in ritz0's words
+# (type_checker.py, _refuse_non_struct_member):
+#
+#   `q` has type `@[3]S`, which is not a struct: it has no field `b`
+#   this has type `*[3]*W`, which is not a struct: it has no field `v`
+#
+# The type is the TypeRef the name was declared with (SemaVar.tref, a
+# global's var_ty), carried through `*`, `@`, `@&`, `[i]` and `.f`; a base Sema
+# has no TypeRef for is left alone.
+
+import ritzlib.option
+import ritzlib.string
+import ritzlib.strview
+
+import ast
+import ast_expr_syntax   # primitive_arg_spelling
+import compile_arena     # what this pass builds lives until ritz1 exits
+import sema
+
+# A TypeRef the AST holds (null where it has none), as an Option.
+fn am_tref(tr: *TypeRef) -> Option<*TypeRef>
+    if tr == null
+        return None
+    Some(tr)
+
+# `@x` / `@&x` of a value typed `inner`.
+fn am_ref_to(kind: TypeKind, inner: *TypeRef) -> *TypeRef
+    let t: *TypeRef = compile_new<TypeRef>()   # zeroed
+    t.kind = kind
+    t.pointee = inner
+    t.ref_inner = inner.kind
+    t
+
+fn am_is_indirection(kind: TypeKind) -> bool
+    match kind
+        TypeKind.Ptr | TypeKind.PtrPtr | TypeKind.Ref | TypeKind.MutRef => true
+        _ => false
+
+fn am_unary_tref(sm: *Sema, x: *Expr) -> Option<*TypeRef>
+    let inner: *TypeRef = sema_expr_tref(sm, x.operand)?
+    match x.op
+        OpKind.Deref =>
+            if am_is_indirection(inner.kind)
+                return am_tref(inner.pointee)
+        OpKind.Addr =>
+            return Some(am_ref_to(TypeKind.Ref, inner))
+        OpKind.AddrMut =>
+            return Some(am_ref_to(TypeKind.MutRef, inner))
+        _ => pass
+    None
+
+# `x[i]`: an element of an array, of the array a pointer or reference points
+# at, or of a plain pointer.
+fn am_index_tref(sm: *Sema, x: *Expr) -> Option<*TypeRef>
+    if x.right == null or x.right.kind == ExprKind.Range
+        return None
+    let base: *TypeRef = sema_expr_tref(sm, x.left)?
+    if base.kind == TypeKind.Array
+        return am_tref(base.elem)
+    if not am_is_indirection(base.kind)
+        return None
+    let to: *TypeRef = am_tref(base.pointee)?
+    if to.kind == TypeKind.Array
+        return am_tref(to.elem)
+    if base.kind == TypeKind.Ptr or base.kind == TypeKind.PtrPtr
+        return Some(to)
+    None
+
+# The type under every pointer and reference of `tr`.
+fn am_under(tr: *TypeRef) -> Option<*TypeRef>
+    var t: *TypeRef = tr
+    while am_is_indirection(t.kind)
+        t = am_tref(t.pointee)?
+    Some(t)
+
+# `s.f`: the field's type as its struct declares it.
+fn am_member_tref(sm: *Sema, x: *Expr) -> Option<*TypeRef>
+    let base: *TypeRef = am_under(sema_expr_tref(sm, x.left)?)?
+    if base.kind != TypeKind.Struct
+        return None
+    let st: *StructDef = sema_find_struct(sm, base.name)
+    if st == null
+        return None
+    var f: *StructField = st.fields
+    while f != null
+        if f.name.eq(x.ident)
+            return am_tref(f.field_ty)
+        f = f.next
+    None
+
+# A local's TypeRef (None for one Sema can't spell, which shadows a global
+# all the same), else a global's.
+fn am_name_tref(sm: *Sema, name: StrView) -> Option<*TypeRef>
+    let v: *SemaVar = sema_find_local(sm, name)
+    if v != null
+        return v.tref
+    var g: *GlobalVarDef = sm.module.globals
+    while g != null
+        if g.name.eq(name)
+            return am_tref(g.var_ty)
+        g = g.next
+    None
+
+# The type `x` has as the source writes it: a name's declared (or a `let`'s
+# inferred) TypeRef, through `*`, `@`, `@&`, `[i]` and `.f`.  None when Sema
+# can't say.
+pub fn sema_expr_tref(sm: *Sema, x: *Expr) -> Option<*TypeRef>
+    if x == null
+        return None
+    match x.kind
+        ExprKind.Ident =>
+            return am_name_tref(sm, x.ident)
+        ExprKind.Unary =>
+            return am_unary_tref(sm, x)
+        ExprKind.Index =>
+            return am_index_tref(sm, x)
+        ExprKind.Member =>
+            return am_member_tref(sm, x)
+        _ => pass
+    None
+
+# `tr` as the source spells it (`@[3]S`, `**[3]*W`), onto `out`.  False when
+# a part of it has no spelling here (a fn type, a generic, an unfolded length).
+fn am_spell(tr: *TypeRef, out:& String) -> bool
+    if tr == null
+        return false
+    match tr.kind
+        TypeKind.Ptr | TypeKind.PtrPtr =>
+            out.push('*')
+            return am_spell(tr.pointee, out)
+        TypeKind.Ref =>
+            out.push('@')
+            return am_spell(tr.pointee, out)
+        TypeKind.MutRef =>
+            out.push_str("@&")
+            return am_spell(tr.pointee, out)
+        TypeKind.Array =>
+            if tr.count <= 0
+                return false
+            out.push('[')
+            out.push_i64(tr.count)
+            out.push(']')
+            return am_spell(tr.elem, out)
+        TypeKind.Struct =>
+            if tr.name.len == 0 or tr.name.find_byte('$') < tr.name.len
+                return false
+            out.push_str(tr.name)
+            return true
+        _ => pass
+    match primitive_arg_spelling(tr.kind)
+        Some(name) =>
+            out.push_str(name)
+            true
+        None => false
+
+# The refusal of the member `e` (`x.f`) when `x` is an array, or a pointer
+# or reference to one, and `f` is not `len`; None otherwise.  The caller
+# reports it at `x`.
+pub fn array_member_text(sm: *Sema, e: *Expr) -> Option<String>
+    let x: *Expr = e.left
+    if x == null or e.ident.eq("len")
+        return None
+    let tr: *TypeRef = sema_expr_tref(sm, x)?
+    let under: *TypeRef = am_under(tr)?
+    if under.kind != TypeKind.Array
+        return None
+    var ty: String = string_new()
+    if not am_spell(tr, ty)
+        return None
+    var m: String = string_new()
+    if x.kind == ExprKind.Ident
+        m.push('`')
+        m.push_str(x.ident)
+        m.push('`')
+    else
+        m.push_str("this")
+    m.push_str(" has type `")
+    m.push_string(@ty)
+    m.push_str("`, which is not a struct: it has no field `")
+    m.push_str(e.ident)
+    m.push('`')
+    Some(m)

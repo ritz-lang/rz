@@ -21,6 +21,7 @@ does for the annotated local, so `q.b` stays refused.  ritz0 is the oracle.
 import pytest
 
 from test_ritz1_array_ptr_element import COMPILERS, run_with  # noqa: F401  (fixture)
+from test_ritz1_struct_array_ptr_copy import not_a_struct, refused_with
 
 _S = "struct S\n    a: i32\n    b: i32\n\n"
 
@@ -151,6 +152,8 @@ NOT_AN_ELEMENT = {
     "field": "    return q.b\n",
     "copy_field": "    let q2 = q\n    return q2.b\n",
 }
+NOT_AN_ELEMENT_WHO = {"field": "`q`", "copy_field": "`q2`"}
+ROW_TYPES = {"ref": "@[3]S", "mut_ref": "@&[3]S", "ptr_annotated": "*[3]S"}
 
 
 @pytest.mark.integration
@@ -161,7 +164,8 @@ NOT_AN_ELEMENT = {
 def test_inferred_struct_row_is_not_its_element(run_with, name, base, op, compiler):
     program = _program("struct", base, OPS[op], NOT_AN_ELEMENT[name])
     tag = f"row_not_elem_{name}_{base}_{op}"
-    with pytest.raises(AssertionError, match=f"failed on {tag}"):
+    words = not_a_struct(NOT_AN_ELEMENT_WHO[name], ROW_TYPES[op])
+    with pytest.raises(AssertionError, match=refused_with(tag, words)):
         run_with(compiler, tag, program)
 
 
