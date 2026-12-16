@@ -170,6 +170,15 @@ the exchanges per second after it. Release builds of the OS image and rperf.
 | Harland ↔ Harland | 1 | Harland ↔ Harland | skronk-2 (nested, kvm) | two guests, dgram NICs through tools/l2_bridge, virtio-net + IOMMU | 1.29 | 463 / 5766 / 9044 (794 pps) | 394 / 5148 / 7970 (1,237 pps) |
 | Harland native ↔ lx guest | 1g | lx guest → Harland native | skronk-2 (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | fail: run failed: Bad address | 5016 / 9819 / 21904 (174 pps) | fail: No such device |
 | Harland native ↔ lx guest | 1g | Harland native → lx guest | skronk-2 (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 4689 / 7822 / 8844 (209 pps) | fail: No such device; timed out |
+| Harland ↔ host Linux (tap bridge) | 1 | host Linux → Harland | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.34 | 55 / 87 / 234 (17,913 pps) | 36 / 45 / 161 (26,520 pps) |
+| Harland ↔ host Linux (tap bridge) | 1 | Harland → host Linux | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 5.50 | 56 / 121 / 314 (16,458 pps) | 32 / 49 / 164 (28,764 pps) |
+| Harland ↔ Harland (tap bridge) | 1 | Harland ↔ Harland | bangerang (bare-metal, kvm) | two guests on one tap bridge with vhost, virtio-net + IOMMU, no slirp | 0.05 | 255 / 395 / 1079 (3,736 pps) | 232 / 329 / 828 (4,214 pps) |
+| Linux guest ↔ host Linux | 1 | Linux guest → host Linux | bangerang (bare-metal, kvm) | Linux guest, same virtio-net flags, tap bridge with vhost, no slirp | 3.54 | 42 / 128 / 188 (22,595 pps) | 27 / 79 / 155 (33,884 pps) |
+| Linux guest ↔ host Linux | 1 | host Linux → Linux guest | bangerang (bare-metal, kvm) | Linux guest, same virtio-net flags, tap bridge with vhost, no slirp | 3.58 | 41 / 105 / 169 (22,809 pps) | 26 / 72 / 135 (36,080 pps) |
+| Harland guest ↔ remote Linux | 1 | Harland → remote Linux | bangerang (bare-metal, kvm) | Harland guest via tap NAT to the remote Linux (99.79.128.50) | 0.01 | 93908 / 4901350 / 4901350 (2 pps) | 94265 / 111844 / 111844 (10 pps) |
+| Linux ↔ remote Linux | 1 | host Linux → remote Linux | bangerang (bare-metal, kvm) | host Linux to the remote Linux, the guest's path (99.79.128.50) | 0.00 | 92155 / 2510791 / 2510791 (5 pps) | 93903 / 117615 / 117615 (10 pps) |
+| Harland ↔ host Linux (tap bridge) (before) | 1 | host Linux → Harland | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 0.90 | 146 / 216 / 358 (6,647 pps) | 178 / 280 / 821 (5,909 pps) |
+| Harland ↔ host Linux (tap bridge) (before) | 1 | Harland → host Linux | bangerang (bare-metal, kvm) | tap bridge with vhost, virtio-net + IOMMU, no slirp | 1.08 | 146 / 186 / 327 (6,730 pps) | 128 / 227 / 468 (7,421 pps) |
 <!-- rperf matrix: end -->
 
 ## 7. Decisions

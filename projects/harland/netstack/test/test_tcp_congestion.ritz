@@ -272,6 +272,78 @@ fn test_conn_timeout_collapses_the_window() -> i32
     assert c.cc.ssthresh == 7300, "half the flight"
     0
 
+# A timeout resends one segment. The TSO cap is for new data: using it
+# here emits the queued frame and moves SND.NXT over bytes never sent.
+[[test]]
+fn test_a_timeout_resends_one_segment_under_tso() -> i32
+    var c = wide_client()
+    c.cc.cwnd = 3 * (OUR_MSS as u32)
+    c.set_tso_cap(16 * (OUR_MSS as i64))
+    let big: [u8] = @g_data
+    let queued = c.queue_write(big)
+    assert queued > 3 * (OUR_MSS as i64), "more is queued than one loss window"
+    let sent = c.pump(100)
+    assert sent.replies[0].len == 3 * (OUR_MSS as i64), "three segments are in flight"
+    let una = c.snd_una
+    let t = match c.next_deadline()
+        Some(at) => at
+        None => return 1
+    let retx = c.on_timer(t)
+    assert retx.reply_count == 1, "one segment resent"
+    assert retx.replies[0].len == OUR_MSS as i64, "one MSS, not the TSO frame"
+    assert retx.replies[0].seq == una, "it starts at SND.UNA"
+    assert retx.replies[0].gso_size == 0, "one segment is not split"
+    assert c.snd_nxt == seq_add(una, OUR_MSS as u32), "SND.NXT advances one MSS"
+    0
+
+# A short flight with more bytes queued. The resend is those bytes, not a
+# full segment that would mark the rest as sent.
+[[test]]
+fn test_a_timeout_does_not_resend_unsent_bytes() -> i32
+    var c = wide_client()
+    c.cc.cwnd = 100
+    c.set_tso_cap(16 * (OUR_MSS as i64))
+    let big: [u8] = @g_data
+    let queued = c.queue_write(big[0..500])
+    assert queued == 500, "five hundred bytes queued"
+    c.pump(100)
+    let una = c.snd_una
+    let nxt = c.snd_nxt
+    assert nxt == seq_add(una, 100), "a hundred bytes are in flight"
+    let t = match c.next_deadline()
+        Some(at) => at
+        None => return 1
+    let retx = c.on_timer(t)
+    assert retx.reply_count == 1, "one segment resent"
+    assert retx.replies[0].len == 100, "only the bytes already sent"
+    assert c.snd_nxt == nxt, "SND.NXT stays at the end of what was sent"
+    0
+
+# Fast retransmit leaves the congestion window large. The resend is still
+# one segment: the TSO cap would hand the device the whole flight.
+[[test]]
+fn test_fast_retransmit_under_tso_sends_one_segment() -> i32
+    var c = wide_client()
+    c.cc.cwnd = 3 * (OUR_MSS as u32)
+    c.set_tso_cap(16 * (OUR_MSS as i64))
+    let big: [u8] = @g_data
+    let n = 3 * (OUR_MSS as i64)
+    let queued = c.queue_write(big[0..n])
+    assert queued == n, "three segments queued, and nothing past them"
+    c.pump(100)
+    let una = c.snd_una
+    let nxt = c.snd_nxt
+    assert nxt == seq_add(una, n as u32), "three segments are in flight"
+    dup_ack(@&c, 110)
+    dup_ack(@&c, 111)
+    let third = dup_ack(@&c, 112)
+    assert third.reply_count >= 1, "the third resends"
+    assert third.replies[0].len == OUR_MSS as i64, "one MSS, not the TSO frame"
+    assert third.replies[0].seq == una, "the oldest segment"
+    assert third.replies[0].gso_size == 0, "one segment is not split"
+    assert c.snd_nxt == nxt, "fast retransmit does not rewind SND.NXT"
+    0
+
 [[test]]
 fn test_conn_slow_start_opens_the_window_per_ack() -> i32
     var c = wide_client()

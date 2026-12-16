@@ -16,7 +16,8 @@ import netstack.tcp.conn {
     Clock, Rng,
     EV_STREAM, EV_CONNECTED, EV_EOF, EV_WRITABLE, EV_ERROR, EV_CLOSED,
     APP_ECONNRESET, APP_ECONNREFUSED, APP_ETIMEDOUT,
-    OUR_MSS, MAX_SEG, SND_CAP, MAX_REPLIES, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
+    OUR_MSS, MAX_SEG, SND_CAP, MAX_REPLIES, MAX_SYN_RETRIES, DELAYED_ACK_MS,
+    DELAYED_ACK_SEGS, TIME_WAIT_MS,
     RCV_ARENA, RCV_CAP, RCV_CAP_MAX, OOO_MAX, no_actions, rst_for, rst_actions, earlier,
 }
 import netstack.tcp.rto { INITIAL_RTO_MS }
@@ -392,8 +393,13 @@ fn test_in_order_stream_is_the_segment_payload() -> i32
     assert bytes_eq(s.event_data(@a.events[0]), @seen), "in-order bytes are the segment"
     0
 
+# A short flight waits this long, not 200 ms: the loss ceilings reject
+# a round that long once an ACK covers ten segments.
+const ACK_TIMER_MS: u64 = 40
+
 [[test]]
-fn test_delayed_ack_waits_200ms_for_one_short_segment() -> i32
+fn test_delayed_ack_waits_out_its_timer_for_one_short_segment() -> i32
+    assert DELAYED_ACK_MS == ACK_TIMER_MS, "a short flight waits 40 ms"
     var c = new_client()
     var s = new_server()
     handshake(@&c, @&s, 0)
@@ -407,50 +413,39 @@ fn test_delayed_ack_waits_200ms_for_one_short_segment() -> i32
     let early = s.on_timer(110 + DELAYED_ACK_MS - 1)
     assert early.reply_count == 0, "not yet due"
     let due = s.on_timer(110 + DELAYED_ACK_MS)
-    assert due.reply_count == 1 and due.replies[0].flags == TCP_ACK, "an ACK at 200 ms"
+    assert due.reply_count == 1, "an ACK when the timer is due"
+    assert due.replies[0].flags == TCP_ACK, "the reply is an ACK"
     0
 
-[[test]]
-fn test_every_second_full_segment_is_acked_at_once() -> i32
-    var c = new_client()
-    var s = new_server()
-    handshake(@&c, @&s, 0)
-    let big: [u8] = @g_data
-    let seg = big[0..1460]
-    let first = c.on_app(AppCommand.Write(seg), 100)
-    let d1 = wire_seg(@c, @first.replies[0])
-    let a1 = s.on_segment(@d1, 110)
-    assert a1.reply_count == 0, "the first full segment delays"
-    # The client is Nagle-limited on 1460 unacked bytes; a second write waits.
-    c.set_nagle(false)
-    let second = c.on_app(AppCommand.Write(seg), 120)
-    let d2 = wire_seg(@c, @second.replies[0])
-    let a2 = s.on_segment(@d2, 130)
-    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
-    0
+# Feed one timestamped full segment. True when the server answered it.
+fn one_full(s: @&Conn, seq: u32, now: u64) -> bool
+    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
+    let bytes: [u8] = @g_jumbo
+    let seg = Segment.new(1, 2, seq, s.snd_una, TCP_ACK, PEER_WINDOW, bytes[0..full])
+    let a = s.on_segment(@seg, now)
+    a.reply_count > 0
 
-# The ACK of the second full segment starts the count over. The third
-# waits, the same way the first did, instead of being answered at once.
+# One initial congestion window (RFC 6928). Pinned here, so a quantum
+# of two full segments cannot pass this file.
+const ACK_QUANTUM: i64 = 10
+
+# Nine full segments wait. The tenth is ACKed at once, and the next
+# segment waits again.
 [[test]]
-fn test_third_full_segment_waits_after_the_ack() -> i32
+fn test_a_full_window_of_segments_is_acked_together() -> i32
+    assert DELAYED_ACK_SEGS == ACK_QUANTUM, "the ACK quantum is one initial window"
     var c = new_client()
     var s = new_server()
     handshake_offered(@&c, @&s)
-    c.set_nagle(false)
-    var payload: [2048]u8 = [0x5A; 2048]
-    let bytes: [u8] = @payload
-    let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
-    let piece: [u8] = bytes[0..full]
-    let first = c.on_app(AppCommand.Write(piece), 100)
-    let a1 = s.on_segment(@wire_offered(@c, @first.replies[0]), 110)
-    assert a1.reply_count == 0, "the first full segment delays"
-    let second = c.on_app(AppCommand.Write(piece), 120)
-    let a2 = s.on_segment(@wire_offered(@c, @second.replies[0]), 130)
-    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
+    let before = ACK_QUANTUM - 1
+    var seq = s.rcv_nxt
+    for i in 0..before
+        assert not one_full(@&s, seq, 100 + i as u64), "short of the quantum"
+        seq = s.rcv_nxt
+    assert one_full(@&s, seq, 100 + before as u64), "the quantum is ACKed now"
     assert s.delayed_ack_at.is_none(), "that ACK clears the delay"
-    let third = c.on_app(AppCommand.Write(piece), 140)
-    let a3 = s.on_segment(@wire_offered(@c, @third.replies[0]), 150)
-    assert a3.reply_count == 0, "the third full segment delays"
+    seq = s.rcv_nxt
+    assert not one_full(@&s, seq, 200), "the next segment waits again"
     assert s.delayed_ack_at.is_some(), "the delay is armed again"
     0
 
@@ -753,30 +748,36 @@ fn handshake_offered(c: @&Conn, s: @&Conn)
     if opened.reply_count > 0
         c.on_segment(@wire_offered(s, @opened.replies[0]), 0)
 
-# Timestamps take 12 bytes out of every full segment, so the payload is
-# the MSS minus those bytes. That payload is still a full segment: the
-# second one is acknowledged immediately, not after the delayed-ACK timer.
+# A coalesced frame is as many full segments as it holds, not one.
+# Ten MSS in one buffer is the whole quantum and is ACKed at once; one
+# less waits. Timestamps make the segment 12 bytes under the MSS, and
+# that shorter payload is still one full segment.
 [[test]]
-fn test_every_second_timestamped_segment_is_acked_at_once() -> i32
+fn test_a_coalesced_frame_counts_as_the_segments_it_holds() -> i32
     var c = new_client()
     var s = new_server()
     handshake_offered(@&c, @&s)
-    c.set_nagle(false)
-    var payload: [2048]u8 = [0x5A; 2048]
-    let bytes: [u8] = @payload
+    assert DELAYED_ACK_SEGS == ACK_QUANTUM, "the ACK quantum is one initial window"
     let full: i64 = OUR_MSS as i64 - TIMESTAMP_OPT_BYTES
-    let piece: [u8] = bytes[0..full]
-    let first = c.on_app(AppCommand.Write(piece), 100)
-    assert first.reply_count == 1, "one full segment"
-    assert first.replies[0].len == full, "timestamps come out of the MSS"
-    let d1 = wire_offered(@c, @first.replies[0])
-    let a1 = s.on_segment(@d1, 110)
-    assert a1.reply_count == 0, "the first full segment delays"
-    let second = c.on_app(AppCommand.Write(piece), 120)
-    assert second.reply_count == 1, "the next full segment"
-    let d2 = wire_offered(@c, @second.replies[0])
-    let a2 = s.on_segment(@d2, 130)
-    assert a2.reply_count == 1 and a2.replies[0].flags == TCP_ACK, "the second is ACKed now"
+    let bytes: [u8] = @g_jumbo
+    let whole = full * ACK_QUANTUM
+    let r = s.rcv_nxt
+    let big = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, bytes[0..whole])
+    let acked = s.on_segment(@big, 110)
+    assert acked.reply_count == 1, "a full quantum is ACKed now"
+    assert acked.replies[0].flags == TCP_ACK, "the reply is an ACK"
+    assert acked.event_count == 1, "one stream event"
+    assert acked.events[0].length == whole as u32, "the frame is delivered whole"
+    var t = new_client()
+    var u = new_server()
+    handshake_offered(@&t, @&u)
+    let short_n = full * (ACK_QUANTUM - 1)
+    let q = u.rcv_nxt
+    let small = Segment.new(1, 2, q, u.snd_una, TCP_ACK, PEER_WINDOW, bytes[0..short_n])
+    let held = u.on_segment(@small, 110)
+    assert held.reply_count == 0, "one segment short of the quantum waits"
+    assert held.event_count == 1, "the short frame is delivered"
+    assert held.events[0].length == short_n as u32, "the short frame is still delivered"
     0
 
 # A segment that leaves less than one MSS of receive window is acknowledged
@@ -1349,6 +1350,31 @@ fn test_segments_are_bounded_by_mss_and_the_peer_window() -> i32
     assert w2.reply_count == 3, "a wide window takes three segments"
     assert w2.replies[0].len == 1460 and w2.replies[1].len == 1460, "MSS then MSS"
     assert w2.replies[2].len == 80, "the tail"
+    0
+
+# A TSO cap larger than the congestion window is not one segment. Holding
+# for the whole cap, while more than the window is queued, sends nothing
+# and the window never opens. One frame of the window must leave, and the
+# ACK of that frame must release more.
+[[test]]
+fn test_tso_sends_while_the_congestion_window_is_under_the_cap() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = 65535
+    c.cc.cwnd = 4096
+    c.set_tso_cap(16 * (OUR_MSS as i64))
+    let big: [u8] = @g_data
+    let queued = c.queue_write(big)
+    assert queued == big.len, "the buffer takes the write"
+    let sent = c.pump(100)
+    assert sent.reply_count == 1, "one frame leaves under the TSO cap"
+    assert sent.replies[0].len == 4096, "it fills the congestion window"
+    assert sent.replies[0].gso_size == OUR_MSS, "the device splits on the MSS"
+    let ack = recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, 65535, 110)
+    var more: i64 = 0
+    for i in 0..ack.reply_count
+        more += ack.replies[i].len
+    assert more > 0, "the ACK releases more of the queue"
     0
 
 # One write stops at the reply budget. A later pass sends the next full

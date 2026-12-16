@@ -12,6 +12,11 @@ harland/cmdline.
     python3 projects/rperf/tools/matrix.py run [--rows R,R] [--scratch DIR]
     python3 projects/rperf/tools/matrix.py table     # print the doc table
     python3 projects/rperf/tools/matrix.py fill      # write it into the doc
+    python3 projects/rperf/tools/matrix.py ratios    # bridge ratios, internet rows
+
+Tap-bridge rows (bridge-*) and internet rows (internet-*, --peer) are
+measured by the same runner. An internet document's topology names the
+peer address. Linux-only rows do not need the Harland OS image.
 
 `run` writes one document per row, projects/rperf/results/
 <date>-<host>-<row>.json, and the raw serial and client output under the
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import importlib.util
 import json
 import os
 import platform
@@ -43,6 +49,34 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent
 RPERF_DIR = TOOLS_DIR.parent
 ROOT_DIR = RPERF_DIR.parents[1]
+
+
+def _load_live():
+    """The tap-bridge and internet runner. Loaded by path so a test that
+    imports this file as rperf_matrix does not cycle through it."""
+    spec = importlib.util.spec_from_file_location("rperf_matrix_live", TOOLS_DIR / "live.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rperf_matrix_live"] = mod
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+live = _load_live()
+
+regressed = live.regressed
+regression_reasons = live.regression_reasons
+bridge_ratios = live.bridge_ratios
+ratio_failures = live.ratio_failures
+cpio_newc = live.cpio_newc
+linux_guest_init_c = live.linux_guest_init_c
+archive_before = live.archive_before
+PERFORMANCE_ROWS = live.PERFORMANCE_ROWS
+OS_ROWS = live.OS_ROWS
+DIR_HOST_TO_HARLAND = live.DIR_HOST_TO_HARLAND
+DIR_HARLAND_TO_HOST = live.DIR_HARLAND_TO_HOST
+DIR_LINUX_TO_HOST = live.DIR_LINUX_TO_HOST
+DIR_HOST_TO_LINUX = live.DIR_HOST_TO_LINUX
 HARLAND_DIR = ROOT_DIR / "projects" / "harland"
 RESULTS_DIR = RPERF_DIR / "results"
 DOC_PATH = HARLAND_DIR / "docs" / "NETWORK_FASTPATH.md"
@@ -232,8 +266,11 @@ def render_table(docs: list[dict]) -> str:
             by_mode = {r["mode"]: r for r in doc["runs"] if r["direction"] == direction}
             host = f"{doc['host']['name']} ({doc['host']['virt']}, {doc['host']['accel']})"
             topo = doc["topology"] + (" — correctness only" if doc.get("correctness_only") else "")
+            pair = doc["pair"]
+            if str(doc["row"]).endswith("-before"):
+                pair = f"{pair} (before)"
             lines.append(
-                f"| {doc['pair']} | {doc['tier']} | {direction} | {host} | {topo} | "
+                f"| {pair} | {doc['tier']} | {direction} | {host} | {topo} | "
                 f"{cell(by_mode.get('tcp-bulk'))} | {cell(by_mode.get('tcp-rr'))} | "
                 f"{cell(by_mode.get('udp-rr'))} |"
             )
@@ -765,14 +802,37 @@ ROWS = (
     Row("native-lx", "Harland native ↔ lx guest", "1g",
         "one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2)",
         correctness_only=True, tcg_cpu=LX_TCG_CPU),
+    Row("bridge-harland-host", "Harland ↔ host Linux (tap bridge)", "1",
+        "tap bridge with vhost, virtio-net + IOMMU, no slirp"),
+    Row("bridge-harland-harland", "Harland ↔ Harland (tap bridge)", "1",
+        "two guests on one tap bridge with vhost, virtio-net + IOMMU, no slirp"),
+    Row("bridge-linux-guest", "Linux guest ↔ host Linux", "1",
+        "Linux guest, same virtio-net flags, tap bridge with vhost, no slirp"),
+    Row("internet-harland", "Harland guest ↔ remote Linux", "1",
+        "Harland guest via tap NAT to the remote Linux"),
+    Row("internet-linux", "Linux ↔ remote Linux", "1",
+        "host Linux to the remote Linux, the guest's path"),
 )
 ROW_BY_KEY = {r.key: r for r in ROWS}
 
 
-def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
+def _self():
+    return sys.modules[__name__]
+
+
+def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]:
     runs: list[dict] = []
-    bridge = L2Bridge(b) if row.key == "harland-harland" else None
+    l2 = L2Bridge(b) if row.key == "harland-harland" else None
+    tap = None
     shell = None
+    mx = _self()
+    gso = live.harland_gso_max(row.key)
+    if row.key in ("bridge-harland-host", "bridge-harland-harland", "bridge-linux-guest"):
+        tap = live.TapBridge(mx, b, gso_max_size=gso)
+    elif row.key == "internet-harland":
+        if peer is None:
+            raise SetupError("internet-harland needs --peer")
+        tap = live.TapBridge(mx, b, nat_iface=live.default_iface(mx, peer.ip), gso_max_size=gso)
     if row.key == "native-lx":
         assert row.tcg_cpu is not None
         try:
@@ -791,9 +851,23 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
                 elif row.key == "native-lx":
                     assert shell is not None
                     got = run_native_lx(b, mode, shell)
+                elif row.key == "harland-harland":
+                    assert l2 is not None
+                    got = run_harland_harland(b, mode, l2)
+                elif row.key == "bridge-harland-host":
+                    got = live.run_bridge_harland_host(mx, b, mode, tap)
+                elif row.key == "bridge-harland-harland":
+                    got = live.run_bridge_harland_harland(mx, b, mode, tap)
+                elif row.key == "bridge-linux-guest":
+                    got = live.run_bridge_linux_guest(mx, b, mode, tap)
+                elif row.key == "internet-linux":
+                    if peer is None:
+                        raise SetupError("internet-linux needs --peer")
+                    got = live.run_internet_linux(mx, b, mode, peer)
+                elif row.key == "internet-harland":
+                    got = live.run_internet_harland(mx, b, mode, tap, peer)
                 else:
-                    assert bridge is not None
-                    got = run_harland_harland(b, mode, bridge)
+                    raise SetupError(f"no runner for {row.key}")
             except RunFailed as e:
                 b.note(f"FAIL: {e}")
                 got = [{"direction": "-", "mode": mode, "status": "fail", "client": None, "why": str(e)}]
@@ -801,8 +875,10 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...]) -> list[dict]:
                 b.note(f"{run['direction']} {mode}: {run['status']} {json.dumps(run['client'])}")
             runs.extend(got)
     finally:
-        if bridge is not None:
-            bridge.close()
+        if l2 is not None:
+            l2.close()
+        if tap is not None:
+            tap.close()
         if shell is not None:
             shell.close()
     return runs
@@ -833,63 +909,122 @@ def find_ovmf() -> str:
     raise SetupError("OVMF firmware not found")
 
 
+def _previous(docs: list[dict], row: str, host: str, virt: str) -> dict | None:
+    found = None
+    for doc in docs:
+        if doc["row"] == row and doc["host"]["name"] == host and doc["host"]["virt"] == virt:
+            found = doc
+    return found
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     compiler = os.environ.get("COMPILER", "ritz1")
     out_dir = ROOT_DIR / "out" / compiler / args.profile
     accel = detect_accel()
     scratch = Path(args.scratch) if args.scratch else Path(os.environ.get("TMPDIR", "/tmp")) / f"rperf-matrix-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
-    b = Bench(scratch=scratch, accel=accel, ovmf=find_ovmf(),
-              linux_rperf=RPERF_DIR / "build" / args.profile / "rperf",
+    keys = args.rows.split(",") if args.rows else [r.key for r in ROWS]
+    for key in keys:
+        if key not in ROW_BY_KEY:
+            raise SetupError(f"unknown row {key}")
+    needs_os = any(k in OS_ROWS for k in keys)
+    needs_qemu = any(k not in ("internet-linux", "linux-loopback") for k in keys)
+    linux_rperf = RPERF_DIR / "build" / args.profile / "rperf"
+    if not linux_rperf.is_file():
+        raise SetupError(f"not built: {linux_rperf} (./rz build rperf"
+                         f"{' --release' if args.profile == 'release' else ''})")
+    if needs_qemu and shutil.which(QEMU_BOOT[0]) is None:
+        raise SetupError(f"{QEMU_BOOT[0]} not found")
+    if needs_os:
+        for f in (out_dir / "harland.elf", out_dir / "BOOTX64.EFI",
+                  out_dir / "initramfs" / "netd.elf", out_dir / "initramfs" / "rperf.elf"):
+            if not f.is_file():
+                raise SetupError(f"not built: {f} (PROFILE={args.profile} "
+                                 f"projects/indium/tools/build_os.sh {compiler})")
+        os_build = ROOT_DIR / "projects" / "indium" / "tools" / "os_build.py"
+        tree = subprocess.run([sys.executable, str(os_build), "tree", str(ROOT_DIR)],
+                              capture_output=True, text=True, check=False).stdout.strip()
+        fresh = subprocess.run([sys.executable, str(os_build), "check", str(out_dir), "--tree", tree,
+                                "--compiler", compiler], capture_output=True, text=True, check=False)
+        if fresh.returncode != 0:
+            raise SetupError(f"refusing to measure a stale OS build: {fresh.stderr.strip()[-300:]}")
+    peer = None
+    if any(k.startswith("internet-") for k in keys):
+        if not args.peer:
+            raise SetupError("internet rows need --peer")
+        dest = args.peer_ssh or f"aaron@{args.peer}"
+        peer = live.Peer(args.peer, dest, args.peer_bin, args.ssh_config, args.inbound_ip)
+    b = Bench(scratch=scratch, accel=accel, ovmf=find_ovmf() if needs_os else "",
+              linux_rperf=linux_rperf,
               kernel=out_dir / "harland.elf", loader=out_dir / "BOOTX64.EFI",
               bin_dir=out_dir / "initramfs", seconds=args.seconds, size=args.size,
               boot_timeout=args.boot_timeout)
-    for f in (b.linux_rperf, b.kernel, b.loader, b.bin_dir / "netd.elf", b.bin_dir / "rperf.elf"):
-        if not f.is_file():
-            raise SetupError(f"not built: {f} (PROFILE={args.profile} projects/indium/tools/build_os.sh"
-                             f" {compiler}; ./rz build rperf{' --release' if args.profile == 'release' else ''})")
-    if shutil.which(QEMU_BOOT[0]) is None:
-        raise SetupError(f"{QEMU_BOOT[0]} not found")
-    os_build = ROOT_DIR / "projects" / "indium" / "tools" / "os_build.py"
-    tree = subprocess.run([sys.executable, str(os_build), "tree", str(ROOT_DIR)],
-                          capture_output=True, text=True, check=False).stdout.strip()
-    fresh = subprocess.run([sys.executable, str(os_build), "check", str(out_dir), "--tree", tree,
-                            "--compiler", compiler], capture_output=True, text=True, check=False)
-    if fresh.returncode != 0:
-        raise SetupError(f"refusing to measure a stale OS build: {fresh.stderr.strip()[-300:]}")
     host = host_facts(accel)
     commit = git_commit()
-    keys = args.rows.split(",") if args.rows else [r.key for r in ROWS]
     modes = tuple(args.modes.split(",")) if args.modes else MODES
+    results = Path(args.results) if args.results else RESULTS_DIR
+    results.mkdir(parents=True, exist_ok=True)
+    previous_docs = load_results(results)
     failed = 0
     for key in keys:
         row = ROW_BY_KEY[key]
         started = _dt.datetime.now(_dt.timezone.utc)
-        runs = run_row(b, row, modes)
+        runs = run_row(b, row, modes, peer)
+        virt_host = dict(host, accel="tcg") if row.tcg_cpu else host
+        topology = row.topology
+        if row.key.startswith("internet-") and peer is not None:
+            topology = f"{row.topology} ({peer.ip})"
         doc = {
             "schema": SCHEMA,
             "row": row.key,
             "pair": row.pair,
             "tier": row.tier,
-            "topology": row.topology,
+            "topology": topology,
             "correctness_only": row.correctness_only,
             "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "commit": commit,
             "compiler": compiler,
             "profile": args.profile,
-            "host": dict(host, accel="tcg") if row.tcg_cpu else host,
+            "host": virt_host,
             "seconds": args.seconds,
             "rr_size": args.size,
             "runs": runs,
         }
         failed += sum(1 for r in runs if r["status"] != "ok")
-        results = Path(args.results) if args.results else RESULTS_DIR
-        results.mkdir(parents=True, exist_ok=True)
         path = results / result_name(started.strftime("%Y-%m-%d"), host["name"], row.key)
+        if args.archive_previous and path.exists():
+            archived = archive_before(path)
+            if archived is not None:
+                b.note(f"archived {archived}")
+        prior = _previous(previous_docs, row.key, host["name"], virt_host["virt"])
+        if prior is not None:
+            for reason in regression_reasons(prior, doc):
+                b.note(f"REGRESSION {reason}")
         path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         b.note(f"wrote {path}")
     b.note(f"scratch: {scratch}")
     return 1 if failed else 0
+
+
+def format_ratios(docs: list[dict]) -> str:
+    """Bridge ratios and which internet documents are present."""
+    newest = {(d["row"], d["host"]["name"], d["host"]["virt"]): d for d in newest_per_row(docs)}
+    lines = []
+    for (row, host, virt), doc in newest.items():
+        if row != "bridge-harland-host":
+            continue
+        guest = newest.get(("bridge-linux-guest", host, virt))
+        if guest is None:
+            lines.append(f"{host} {virt}: no Linux guest baseline")
+            continue
+        ratios = bridge_ratios(doc, guest)
+        lines.append(f"{host} {virt}: {json.dumps(ratios, sort_keys=True)}")
+        for miss in ratio_failures(ratios):
+            lines.append(f"MISS {host} {virt}: {miss}")
+    for (row, host, virt), doc in newest.items():
+        if row in ("internet-linux", "internet-harland"):
+            lines.append(f"internet {row} {host} {virt} {doc.get('topology', '')}")
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def cmd_table(_: argparse.Namespace) -> int:
@@ -901,6 +1036,11 @@ def cmd_fill(_: argparse.Namespace) -> int:
     table = render_table(load_results(RESULTS_DIR))
     DOC_PATH.write_text(fill_doc(DOC_PATH.read_text(encoding="utf-8"), table), encoding="utf-8")
     print(f"filled {DOC_PATH.relative_to(ROOT_DIR)}")
+    return 0
+
+
+def cmd_ratios(_: argparse.Namespace) -> int:
+    sys.stdout.write(format_ratios(load_results(RESULTS_DIR)))
     return 0
 
 
@@ -917,11 +1057,19 @@ def main(argv: list[str]) -> int:
     run.add_argument("--results", help="where the documents go (default: projects/rperf/results)")
     run.add_argument("--profile", default="release", choices=("release", "debug"),
                      help="the OS image and rperf build to measure")
+    run.add_argument("--peer", help="remote Linux address for an internet row")
+    run.add_argument("--peer-ssh", default="", help="ssh destination (default: aaron@peer)")
+    run.add_argument("--peer-bin", default="/home/aaron/rperf", help="rperf on the peer")
+    run.add_argument("--inbound-ip", default="", help="address the peer connects back to")
+    run.add_argument("--ssh-config", default="", help="ssh -F file; empty uses ssh's own config")
+    run.add_argument("--archive-previous", action="store_true",
+                     help="keep today's document for this row as <row>-before")
     sub.add_parser("table", help="print the doc table from the committed results")
     sub.add_parser("fill", help="write the doc table into NETWORK_FASTPATH.md")
+    sub.add_parser("ratios", help="print bridge ratios and which internet documents exist")
     args = ap.parse_args(argv)
     try:
-        return {"run": cmd_run, "table": cmd_table, "fill": cmd_fill}[args.cmd](args)
+        return {"run": cmd_run, "table": cmd_table, "fill": cmd_fill, "ratios": cmd_ratios}[args.cmd](args)
     except SetupError as e:
         print(f"SETUP ERROR: {e}", file=sys.stderr)
         return 3

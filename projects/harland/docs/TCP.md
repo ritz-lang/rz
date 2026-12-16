@@ -296,13 +296,20 @@ The timers, each rescheduled by the state machine:
   60 s, and the connection gives up after a bounded number of tries with
   `EV_ERROR` `-110`. A segment whose TSval is older than the last one
   echoed is an old duplicate: PAWS drops it and answers with an ACK.
-- **Delayed ACK.** At most 200 ms, or every second full segment,
-  whichever first (RFC 1122). A full segment is one payload of what the
-  MSS can carry once a timestamps option is on the connection; those
-  twelve bytes come out of the MSS, and a segment that fills the
-  remainder counts. A segment that leaves less than one MSS of receive
-  window is acknowledged immediately: the peer cannot send until that
-  ACK, and waiting out the timer holds the window shut.
+- **Delayed ACK.** At most 40 ms, or every ten full segments, whichever
+  first. Ten is one initial congestion window (RFC 6928). Linux sizes
+  its next TSO burst from the segments the previous ACK freed, and an
+  ACK every second segment (RFC 1122's SHOULD) leaves that burst at one
+  MSS once a full window is in flight. Forty milliseconds is inside
+  RFC 1122's half-second bound, long enough that those ten segments
+  arrive first on the bridge, and short enough that a flight under ten
+  (a congestion window collapsed by loss) does not wait 200 ms a round.
+  A full segment is one payload of what the MSS can carry once a
+  timestamps option is on the connection; those twelve bytes come out
+  of the MSS. A coalesced frame counts as every full segment it holds.
+  A segment that leaves less than one MSS of receive window is
+  acknowledged immediately: the peer cannot send until that ACK, and
+  waiting out the timer holds the window shut.
 - **SYN retransmit.** The same RTO schedule around the handshake; expiry
   fails the connect.
 - **TIME_WAIT.** 2 * MSL = 2 minutes after the active close completes
@@ -557,9 +564,9 @@ then both close, with a 10 ms one-way delay. The whole matrix takes under
 two seconds of host CPU, so it runs in CI with `./rz test`; there is no
 separate long run. Each case also has a ceiling (the baseline below plus
 a quarter), so a change that slows the core fails, and one that speeds it
-up lowers the ceiling. The 5% baseline is the seeded run at 710681 ms,
-with an ACK every two full segments; its ceiling is that time plus a
-quarter. The same seed replays a run exactly.
+up lowers the ceiling. The 5% ceiling is a quarter over the 710681 ms
+run it was set from. The mixed ceiling is a quarter over its 375192 ms
+run. The same seed replays a run exactly.
 
 `test/test_tcp_gbn.ritz` runs the guest boot test's up phase on the same
 simulated clock: one `BulkPeer` sends 16 MiB to `test/support/gbn.ritz`,

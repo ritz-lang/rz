@@ -21,7 +21,8 @@ import nic.virtio {
     VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, POOL_RUN_BUFFERS, POOL_RUNS, vnet_hdr_len, rx_frame,
     net_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes,
     common_device_status, status_driver_ok, VIRTIO_NET_F_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_GUEST_TSO4,
+    VIRTIO_NET_HDR_GSO_TCPV4, TSO_PAYLOAD_MAX, virtio_net_wanted_features,
 }
 
 # ---------------------------------------------------------------------------
@@ -89,6 +90,15 @@ fn device_receive_csum(n: @&VirtioNic, d: u16, flags: u8, csum_start: u16, csum_
     for i in 0..frame.len
         *((virt + VNET_HDR_V1 as u64 + i as u64) as *u8) = frame[i]
     device_return(@n.q.rx, d as u32, VNET_HDR_V1 + frame.len as u32)
+
+# As device_receive_csum, and byte 1 names the GSO type of one coalesced frame.
+fn device_receive_gso(
+    n: @&VirtioNic, d: u16, flags: u8, gso: u8, csum_start: u16, csum_off: u16, frame: [u8]
+)
+    device_receive_csum(n, d, flags, csum_start, csum_off, frame)
+    let desc: *VringDesc = vq_get_desc(@n.q.rx, d)
+    let virt: u64 = pool_cpu(n.q.rx_pool, desc.addr)
+    *((virt + 1) as *u8) = gso
 
 fn device_return(vq: *Virtqueue, id: u32, len: u32)
     let used: *VringUsed = vq.used
@@ -561,6 +571,62 @@ fn test_tx_burst_marks_a_tcp_checksum_for_the_device() -> i32
     assert *((virt + 12) as *u8) == 0x11
     n.features = 0
     assert not n.tx_csum_offload()
+    0
+
+# HOST_TSO4 is asked for, and reported only together with CSUM. The header
+# then names GSO_TCPV4, the header length and the segment size, and still
+# asks the device to finish the checksum.
+[[test]]
+fn test_tx_burst_marks_a_tcp_segment_for_the_device_to_split() -> i32
+    let wanted: u64 = virtio_net_wanted_features()
+    assert (wanted & VIRTIO_NET_F_HOST_TSO4) != 0, "the driver asks for HOST_TSO4"
+    let n = fresh()
+    n.features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+    assert n.tx_tso_bytes() == TSO_PAYLOAD_MAX, "both bits: one frame may carry sixteen segments"
+    n.features = VIRTIO_NET_F_CSUM
+    assert n.tx_tso_bytes() == 0, "CSUM alone is one segment"
+    n.features = VIRTIO_NET_F_HOST_TSO4
+    assert n.tx_tso_bytes() == 0, "HOST_TSO4 alone is one segment"
+    n.features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+    var t: TxFrame = match n.tx_buffer()
+        Some(x) => x
+        None => return 1
+    t.csum_start = 34
+    t.csum_off = 16
+    t.gso_size = 1460
+    t.hdr_len = 54
+    for i in 0..60
+        t.bytes[i] = 0x11
+    let start: u64 = t.bytes.ptr as u64
+    send_one(n, t, 60)
+    let virt: u64 = start - VNET_HDR_V1 as u64
+    assert *((virt + 0) as *u8) == VIRTIO_NET_HDR_F_NEEDS_CSUM, "the device finishes the checksum"
+    assert *((virt + 1) as *u8) == VIRTIO_NET_HDR_GSO_TCPV4, "the device splits IPv4 TCP"
+    let hdr_lo: u8 = *((virt + 2) as *u8)
+    let hdr_hi: u8 = *((virt + 3) as *u8)
+    assert hdr_lo == 54 and hdr_hi == 0, "hdr_len is the ethernet, IP and TCP headers"
+    assert *((virt + 4) as *u8) == 0xB4 and *((virt + 5) as *u8) == 0x05, "gso_size is 1460"
+    assert *((virt + 6) as *u8) == 34 and *((virt + 7) as *u8) == 0, "csum_start"
+    assert *((virt + 8) as *u8) == 16 and *((virt + 9) as *u8) == 0, "csum_offset"
+    0
+
+# GUEST_TSO4 is asked for, so the host may hand one coalesced IPv4 TCP
+# frame. That frame is the whole packet: NEEDS_CSUM is finished in place
+# and the bytes are not split into segments.
+[[test]]
+fn test_guest_tso4_is_asked_for_and_a_coalesced_frame_is_one_buffer() -> i32
+    let wanted: u64 = virtio_net_wanted_features()
+    assert (wanted & VIRTIO_NET_F_GUEST_TSO4) != 0, "the driver asks for GUEST_TSO4"
+    assert (wanted & VIRTIO_NET_F_HOST_TSO4) != 0, "HOST_TSO4 stays on"
+    let n = fresh()
+    var body: [4]u8 = [0x00, 0x01, 0x02, 0x03]
+    device_receive_gso(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, 0, 0, @body)
+    let done: RxFrame = match recv_one(n)
+        Some(f) => f
+        None => return 1
+    assert done.csum_ok, "a coalesced partial checksum is trusted"
+    assert done.bytes.len == 4, "the frame is the whole packet, not one segment"
+    assert done.bytes[0] == 0xFD and done.bytes[1] == 0xFB, "the field is the complemented sum"
     0
 
 # The device writes a virtio header, then the ethernet frame. DATA_VALID

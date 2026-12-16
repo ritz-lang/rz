@@ -127,8 +127,16 @@ const SACK_BLOCKS_WITH_TS: i64 = 3
 
 pub const MAX_SYN_RETRIES: i64 = 5
 pub const MAX_DATA_RETRIES: i64 = 5
-pub const DELAYED_ACK_MS: u64 = 200      # at most; or every second full segment
-pub const DELAYED_ACK_SEGS: i64 = 2
+# A flight shorter than the quantum waits this long. Ten full segments
+# arrive well inside it on the bridge, so a bulk transfer still ACKs on
+# the count. A 200 ms wait would cost a round for every short flight,
+# which the loss ceilings reject.
+pub const DELAYED_ACK_MS: u64 = 40
+# Full segments one ACK covers. Linux sizes its next TSO burst from the
+# segments the previous ACK freed, so an ACK every second segment leaves
+# that burst at one MSS once a full window is in flight. Ten is one
+# initial congestion window, and that frame fits one virtio buffer.
+pub const DELAYED_ACK_SEGS: i64 = 10
 pub const TIME_WAIT_MS: u64 = 120000     # 2 * MSL
 pub const PERSIST_BASE_MS: u64 = 1000    # zero-window probe
 pub const PERSIST_MAX_MS: u64 = 60000
@@ -271,6 +279,7 @@ pub struct Reply
     window: u16
     off: i64
     len: i64
+    gso_size: u16                    # segment payload when this reply is several; 0 is one
     emit_mss: bool
     mss: u16
     wscale: Option<u8>               # a window-scale option with this shift
@@ -370,6 +379,7 @@ fn reply(flags: u8, seq: u32, ack: u32, window: u16) -> Reply
         window: window,
         off: 0,
         len: 0,
+        gso_size: 0,
         emit_mss: false,
         mss: 0,
         wscale: None,
@@ -641,6 +651,7 @@ pub struct Conn
     snd_wl1: u32                     # segment seq of the last window update
     snd_wl2: u32                     # ack of the last window update
     mss: u16                         # peer's maximum segment size
+    tso_cap: i64                     # NIC TSO payload cap; 0 sends one segment
 
     rcv_nxt: u32
     rcv_cap: i64                     # the receive window's ceiling, in bytes
@@ -705,6 +716,7 @@ impl Conn
             snd_wl1: 0,
             snd_wl2: 0,
             mss: DEFAULT_PEER_MSS,
+            tso_cap: 0,
             rcv_nxt: 0,
             rcv_cap: RCV_CAP,
             rcv_unread: 0,
@@ -833,6 +845,16 @@ impl Conn
     # The most unacknowledged bytes this connection keeps.
     pub fn send_limit(self: @Conn) -> i64
         self.send.cap
+
+    # How many payload bytes one frame may carry when the NIC splits it.
+    # 0, or no more than one segment: the stack sends one segment. The
+    # service sets this from the NIC each pass; it is not connection state
+    # a snapshot restores.
+    pub fn set_tso_cap(self: @&Conn, bytes: i64)
+        if bytes > 0
+            self.tso_cap = bytes
+        else
+            self.tso_cap = 0
 
     # The unacknowledged send bytes, oldest first, as a view into the send
     # buffer. Valid until the next write.
@@ -1423,16 +1445,52 @@ impl Conn
         let limit = if cwnd < self.snd_wnd then cwnd else self.snd_wnd
         limit as i64
 
-    # Payload bytes one data segment can carry. The peer MSS counts data
-    # only; timestamps share that IP datagram, and a 1500-byte link drops
-    # a segment that still takes the whole MSS.
-    fn send_cap(self: @Conn) -> i64
+    # How many full segments `n` accepted payload bytes are. A short
+    # segment is none. A coalesced frame is the whole run, not one:
+    # the ACK quantum counts segments.
+    fn full_seg_count(self: @Conn, n: i64) -> i64
+        let unit = self.segment_payload()
+        if n < unit
+            return 0
+        n / unit
+
+    # Payload bytes of one TCP segment. The peer MSS counts data only;
+    # timestamps share that IP datagram, and a 1500-byte link drops a
+    # segment that still takes the whole MSS.
+    fn segment_payload(self: @Conn) -> i64
         var room = self.mss as i64
         if self.ts_recent.is_some()
             room -= TIMESTAMP_OPT_BYTES
         if room < 1
             return 1
         room
+
+    # Payload bytes one data frame can carry. One segment, unless the NIC
+    # splits a larger frame: then a whole number of segments, so the device
+    # cuts on the segment boundary. The last frame of a send may be shorter.
+    fn send_cap(self: @Conn) -> i64
+        let unit = self.segment_payload()
+        if self.tso_cap <= unit
+            return unit
+        let n = self.tso_cap / unit
+        n * unit
+
+    # Bytes one retransmission may carry. New data may fill a TSO frame.
+    # A loss sends one segment, and no more than the congestion window
+    # the loss just set.
+    fn retransmit_cap(self: @Conn) -> i64
+        let unit = self.segment_payload()
+        let cwnd = self.cc.cwnd() as i64
+        if cwnd < unit
+            return cwnd
+        unit
+
+    # Name the segment size on a frame the device will split. A single
+    # segment, and a frame no larger than one, stays unmarked.
+    fn note_gso(self: @Conn, r: @&Reply)
+        let unit = self.segment_payload()
+        if self.tso_cap > unit and r.len > unit
+            r.gso_size = unit as u16
 
     # Send buffered data allowed by the send window, the MSS and Nagle.
     fn flush_send(self: @&Conn, now_ms: u64, a: @&Actions)
@@ -1449,6 +1507,10 @@ impl Conn
             return
         let limit = self.send_window()
         let full = self.send_cap()
+        # One segment, not the TSO cap. The congestion window opens a
+        # segment at a time and is often under that cap; holding for the
+        # whole cap sends nothing, so the window never opens.
+        let unit = self.segment_payload()
         var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
         var cap = budget
         if cap > MAX_REPLIES
@@ -1467,14 +1529,15 @@ impl Conn
             let window_left = limit - in_flight
             if n > window_left
                 n = window_left
-            # Nagle: a short segment waits while earlier bytes are unacked.
-            # A half-close sends nothing more, so the remainder leaves with the FIN.
-            if self.nagle and in_flight > 0 and n < full and not self.fin_pending
+            # Nagle: a short frame waits while earlier bytes are unacked.
+            # Short is under one segment. A half-close sends nothing more,
+            # so the remainder leaves with the FIN.
+            if self.nagle and in_flight > 0 and n < unit and not self.fin_pending
                 break
             # Silly-window avoidance: a small peer window would make us
-            # dribble a sliver of the queued bytes. Hold it until a full
+            # dribble a sliver of the queued bytes. Hold it until one
             # segment fits, unless it already is all the data there is.
-            if self.nagle and n < full and buffered > n
+            if self.nagle and n < unit and buffered > n
                 break
             self.send_segment(in_flight, n, now_ms, a)
             in_flight += n
@@ -1484,6 +1547,7 @@ impl Conn
         var r = reply(TCP_ACK | TCP_PSH, self.snd_nxt, self.rcv_nxt, self.window())
         r.off = self.send.at(at)
         r.len = n
+        self.note_gso(@&r)
         a.push_reply(r)
         let end = seq_add(self.snd_nxt, n as u32)
         self.time_send(self.snd_nxt, end, now_ms)
@@ -1806,7 +1870,7 @@ impl Conn
                 Some(h) => h
                 None => return
             var n = seq_diff(hole.right, hole.left) as i64
-            let cap = self.send_cap()
+            let cap = self.retransmit_cap()
             if n > cap
                 n = cap
             let sent = self.resend_at(hole.left, n, a)
@@ -1826,6 +1890,7 @@ impl Conn
         var r = reply(TCP_ACK | TCP_PSH, seq, self.rcv_nxt, self.window())
         r.off = self.send.at(at)
         r.len = len
+        self.note_gso(@&r)
         a.push_reply(r)
         self.rtt_probe = None
         len
@@ -1865,11 +1930,11 @@ impl Conn
             # A segment that fills a gap is ACKed at once (RFC 5681 4.2).
             if queued > 0
                 return true
-            # A full-sized segment fills the payload this MSS can carry.
-            # Timestamps share the datagram, so that size is send_cap and
-            # not the raw MSS: a 1448-byte timestamped segment is full.
-            if n >= self.send_cap()
-                self.full_segs_since_ack += 1
+            # A full-sized segment fills one MSS of payload. Timestamps
+            # share the datagram, so that size is one segment and not the
+            # raw MSS. A coalesced frame counts as every segment it holds,
+            # so one of them can be the whole ACK quantum.
+            self.full_segs_since_ack += self.full_seg_count(n)
             if self.full_segs_since_ack >= DELAYED_ACK_SEGS
                 return true
             # Nothing more fits, so the peer is waiting on this ACK. A
@@ -2053,18 +2118,26 @@ impl Conn
             _ => pass
 
     # The segment at SND.UNA: the FIN when it is all that is outstanding,
-    # else up to one MSS of data. None when nothing is outstanding.
+    # else one segment of data already sent, and no more than the
+    # congestion window. A TSO cap is for new data, so a resend cannot
+    # pull bytes that were never sent. None when nothing is outstanding.
     fn oldest_segment(self: @Conn) -> Option<Reply>
         if self.fin_sent and self.snd_una == self.fin_seq
             return Some(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
         if self.send.len <= 0
             return None
-        var n = self.send_cap()
+        var n = self.retransmit_cap()
+        let outstanding = seq_diff(self.snd_nxt, self.snd_una) as i64
+        if n > outstanding
+            n = outstanding
         if n > self.send.len
             n = self.send.len
+        if n <= 0
+            return None
         var r = reply(TCP_ACK | TCP_PSH, self.snd_una, self.rcv_nxt, self.window())
         r.off = self.send.at(0)
         r.len = n
+        self.note_gso(@&r)
         Some(r)
 
     # A timeout or a smaller path MTU: resend the oldest segment and go

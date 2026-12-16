@@ -279,13 +279,32 @@ const NET_STATUS_LINK_UP: u16 = 1
 pub const VIRTIO_NET_F_CSUM: u64 = 1
 # Bit 1: the device may set DATA_VALID on a received checksum it checked.
 pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 2
+# Bit 7: the guest accepts one coalesced IPv4 TCP frame (GUEST_TSO4).
+# One buffer is 32768 bytes and this driver does not negotiate mergeable
+# receive buffers, so a larger host frame is dropped. The tap's
+# gso_max_size is what keeps the frame inside the buffer.
+pub const VIRTIO_NET_F_GUEST_TSO4: u64 = 0x80
+# Bit 11: the device accepts one IPv4 TCP frame and splits it (HOST_TSO4).
+# It is only meaningful together with CSUM.
+pub const VIRTIO_NET_F_HOST_TSO4: u64 = 0x800
 const VIRTIO_NET_F_MTU: u64 = 0x8
 const VIRTIO_NET_F_MAC: u64 = 0x20
 const VIRTIO_NET_F_STATUS: u64 = 0x10000
 
-# virtio-net header flags (virtio 1.1 section 5.1.6).
+# virtio-net header flags and GSO types (virtio 1.1 section 5.1.6).
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1
 pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1
+
+# TCP payload bytes one TSO frame may carry: sixteen 1460-byte segments.
+# The virtio, Ethernet, IPv4 and a full TCP header still fit VNET_BUF_SIZE.
+pub const TSO_PAYLOAD_MAX: i64 = 16 * 1460
+
+# The feature bits this driver asks a virtio-net device for.
+pub fn virtio_net_wanted_features() -> u64
+    VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS |
+        VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
+        VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_HOST_TSO4
 
 const RX_QUEUE: u16 = 0
 const TX_QUEUE: u16 = 1
@@ -603,7 +622,7 @@ impl VirtioNic
             self.tx_refused = self.tx_refused + 1
             self.tx_unsent(d)
             return
-        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off)
+        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off, f.gso_size, f.hdr_len)
         let desc: *VringDesc = vq_get_desc(@self.q.tx, d)
         desc.addr = pool_buf_iova(self.q.tx_pool, b)
         desc.len = self.q.hdr + f.bytes.len as u32
@@ -698,6 +717,14 @@ impl Queue for VirtioNic
     fn tx_csum_offload(self: @VirtioNic) -> bool
         (self.features & VIRTIO_NET_F_CSUM) != 0
 
+    # Payload bytes of one TSO frame when the device offered both CSUM and
+    # HOST_TSO4. Either bit missing: the stack sends one segment.
+    fn tx_tso_bytes(self: @VirtioNic) -> i64
+        let need: u64 = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+        if (self.features & need) == need
+            return TSO_PAYLOAD_MAX
+        0
+
     # No interrupt on a used buffer of either queue (a hint the device may
     # ignore: a stray one is a wake that finds nothing). The config vector
     # is not a queue's and stays live.
@@ -731,12 +758,19 @@ impl NicControl for VirtioNic
     fn leave_multicast(self: @&VirtioNic, mac: MacAddr)
         self.mc_leaves = self.mc_leaves + 1
 
-# A zero virtio-net header, or NEEDS_CSUM when `csum_start` is not zero.
-# The two little-endian fields are csum_start and csum_offset. GSO stays
-# off. A header shorter than the csum fields is left zero.
-fn vnet_hdr_store(hdr: [u8], csum_start: u16, csum_off: u16)
+# A zero virtio-net header, NEEDS_CSUM when `csum_start` is not zero, and
+# GSO_TCPV4 when `gso_size` is not zero. csum_start, csum_offset, hdr_len
+# and gso_size are little-endian. A header shorter than a field is left
+# without that field. gso_size 0 leaves the GSO bytes zero.
+fn vnet_hdr_store(hdr: [u8], csum_start: u16, csum_off: u16, gso_size: u16, hdr_len: u16)
     for i in 0..hdr.len
         hdr[i] = 0
+    if gso_size != 0 and hdr.len >= 12
+        hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4
+        hdr[2] = (hdr_len & 0xFF) as u8
+        hdr[3] = (hdr_len >> 8) as u8
+        hdr[4] = (gso_size & 0xFF) as u8
+        hdr[5] = (gso_size >> 8) as u8
     if csum_start == 0 or hdr.len < 10
         return
     hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM
@@ -779,7 +813,7 @@ fn negotiate(r: VirtioRegs) -> Result<u64, VirtioUpError>
     let lo: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
     wr32(r.common + COMMON_DEVICE_FEATURE_SELECT, 1)
     let hi: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
-    let wanted: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
+    let wanted: u64 = virtio_net_wanted_features()
     let accepted: u64 = virtio_driver_features(virtio_features_join(lo, hi), wanted)
     let required: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC
     if (accepted & required) != required
