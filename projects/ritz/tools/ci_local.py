@@ -81,7 +81,10 @@ A job starts once every job it needs has passed; the jobs that wait on one
 job start together (AGAST #5901). Each job started gets a share of the gate's
 -j (RZ_GATE_JOBS, else the CPUs, divided by the jobs then running) under
 every knob a tool reads, and the host's boot pool is split between the jobs
-that boot, so concurrent jobs do not each size themselves for the whole host. `--fail-fast`
+that boot, so concurrent jobs do not each size themselves for the whole host.
+The knobs are fixed when a job starts; its jobs file (JOBS_FILE_ENV) is
+rewritten with its share as the other jobs start and exit, for a tool that
+can widen as it runs (rz's package sweep). `--fail-fast`
 works across groups: a failing step in one job's group SIGTERMs the others.
 Each job's output goes to its own log section (the `[<step>] END <iso> <secs>s`
 lines stay), and the run ends with the concurrent wall time. The caller is
@@ -231,8 +234,11 @@ SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "instal
 BOOTSTRAP_JOBS = ("toolchain", "compiler-suites", "selfhosted-build",
                   "ritz0-os")
 DEFAULT_JOBS = BOOTSTRAP_JOBS
+# rz's parity with rz0: its own job, beside test-all's package sweep rather
+# than after it.
+RZ_PARITY_JOB = "rz-parity"
 # Every job a room or train gate runs (run-gate.sh's TOOLCHAIN_JOBS).
-GATE_JOBS = ("build-all", "test-all", "tools-tests", *BOOTSTRAP_JOBS)
+GATE_JOBS = ("build-all", "test-all", "tools-tests", RZ_PARITY_JOB, *BOOTSTRAP_JOBS)
 
 # The directory the toolchain job packs its build into and the jobs that need
 # it seed from (scripts/toolchain-handoff.sh).  CI's is under RUNNER_TEMP,
@@ -594,6 +600,20 @@ def gate_jobs_total() -> int:
 def job_share(total: int, running: int) -> int:
     """A job's -j when `running` jobs share `total` (>= 1)."""
     return max(1, total // max(1, running))
+
+
+# The file holding a running job's share, rewritten as the other jobs start
+# and exit (`--parallel`).  main.yml's Test workspace hands it to `rz test
+# --all --jobs-file`, which widens its pool when it is left alone on the host.
+JOBS_FILE_ENV = "RZ_GATE_JOBS_FILE"
+
+
+def write_share(path: Path, share: int) -> None:
+    """`share` into `path` as one line, by rename: a reader sees the old
+    count or the new one, never a half-written file."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(f"{share}\n")
+    os.replace(part, path)
 
 
 def share_env(share: int) -> dict[str, str]:
@@ -1521,7 +1541,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     so the toolchain job runs first and the jobs that need it then run side
     by side; a job whose need did not pass never starts.  Each job started
     gets `job_share` of the gate's -j for the jobs running at that moment,
-    and the host's boot pool is split between the jobs that boot.
+    and the host's boot pool is split between the jobs that boot.  Each
+    running job's jobs file follows its share as jobs exit (`reshare`).
     """
     needs = needs or {}
     by_job = {job: [s for s in chosen if s.job == job] for job in selected}
@@ -1547,6 +1568,9 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         tree = trees.get(job)
         spec_path = tmp / f"{job}.spec.json"
         env = share_env(share)
+        jobs_file = tmp / f"{job}.jobs"
+        write_share(jobs_file, share)
+        env[JOBS_FILE_ENV] = str(jobs_file)
         if job in boot_shares:
             env["RZ_BOOT_POOL"] = str(boot_shares[job])
         spec_path.write_text(json.dumps({
@@ -1587,12 +1611,21 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         share = job_share(total_jobs, running + len(batch))
         return {job: start(job, share) for job in batch}
 
+    def reshare() -> None:
+        """Every running job's jobs file to its share of the jobs running
+        now: a job left alone on the host may take all of it."""
+        alive = [job for job, (p, _, _) in procs.items() if p.poll() is None]
+        share = job_share(total_jobs, len(alive))
+        for job in alive:
+            write_share(tmp / f"{job}.jobs", share)
+
     def on_exit(job: str, rc: int) -> dict[str, subprocess.Popen]:
         running = sum(1 for p, _, _ in procs.values() if p.poll() is None)
         started = start_ready(running)
         if started:
             print(f"[ci-local] {job} passed: starting {', '.join(started)}",
                   flush=True)
+        reshare()
         return started
 
     try:

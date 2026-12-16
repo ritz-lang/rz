@@ -342,6 +342,7 @@ compiles one module at a time, so the sweep's `-j` stays the ceiling.
 | `build <p> [-j N] [--release]`     | the native pipeline (`src/build_one.ritz`)           |
 | `build --all [-j N]`               | the native scheduler; each package through `build_one` |
 | `test <p>` / `test --all`          | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
+| `test --all [-j N] [--jobs-file F]` | the sweep on `-j N` workers; with `--jobs-file`, the worker count is re-read from F (a decimal, at most once a second), so the gate can widen it as its other jobs exit |
 | `run <p> [--release] [-- ARGS]`    | the native pipeline, then exec the program it built  |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<id>/build`)      |
 

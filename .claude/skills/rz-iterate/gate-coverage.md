@@ -36,7 +36,8 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 | main.yml job | before merge | after merge (CI) |
 |---|---|---|
 | `build-all` (`./rz build --all`) | yes (#2141) | yes |
-| `test-all` (`./rz test --all --compiler ritz1`, the one package test sweep, #6104; rz's parity with rz0 runs only in a compiler gate) | yes (#3969, Aaron 2026-11-18) | yes |
+| `test-all` (`./rz test --all --compiler ritz1`, the one package test sweep, #6104; under ci-local `--parallel` it follows its share of the host through `--jobs-file`, widening as the other jobs exit, #6501) | yes (#3969, Aaron 2026-11-18) | yes |
+| `rz-parity` (rz's parity with rz0 under ritz0, beside test-all's sweep rather than after it, #6500; a compiler step: it runs only in a compiler gate or for a change to rz or rz0) | yes | yes |
 | `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |
 | `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 and the native rz once and hands them to `build-all`, `test-all` and the three jobs below, which `needs: toolchain` and run side by side; no other job builds a compiler, and ci-local fails a gate whose log shows one built, #6103) | yes (#5901: the old serial `bootstrap` job, split) | yes |
 | `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |

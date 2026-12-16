@@ -332,7 +332,8 @@ ritz0-os job (AGAST #6107).
 The compiler steps (`ci_local.py`'s `COMPILER_STEPS`: the ritz0 and ritz1
 unit suites, `make matrix-full`, the enum-layout and three-way
 differentials, rz's parity with rz0 under ritz0, and the ritz0 OS image and
-its Tier-1 boot) prove the compilers. A train whose closure key (`tools/compiler_closure.py key`)
+its Tier-1 boot) prove the compilers. rz's parity runs in its own job,
+`rz-parity`, beside test-all's sweep rather than after it. A train whose closure key (`tools/compiler_closure.py key`)
 equals its base's cannot change what they prove. With `--compiler-gate
 auto`, the default, the gate skips them and prints both keys; ritz1's
 build, the one package test sweep under ritz1 (test-all), ritzlib's tests,

@@ -465,8 +465,10 @@ TOOLCHAIN_FETCH=0
 # need the toolchain job beside build-all and test-all (AGAST #5901); those
 # two and tools-tests need a compiler but not this commit's compiler suites
 # (AGAST #5476), and the toolchain job builds or fetches the compiler they
-# all take (AGAST #6103).
-COMPILER_JOBS="--job build-all --job test-all --job tools-tests --job toolchain"
+# all take (AGAST #6103).  rz-parity is rz's own check, run beside
+# test-all's sweep; ci_local skips its step unless the
+# closure, rz or rz0 changed.
+COMPILER_JOBS="--job build-all --job test-all --job tools-tests --job toolchain --job rz-parity"
 TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites --job selfhosted-build --job ritz0-os"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""

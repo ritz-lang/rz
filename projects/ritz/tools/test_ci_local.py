@@ -406,7 +406,7 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
                          if line.startswith("COMPILER_JOBS="))
     compiler_jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", compiler_line))
     assert compiler_jobs == {"build-all", "test-all", "tools-tests",
-                             "toolchain"}, compiler_line
+                             "toolchain", "rz-parity"}, compiler_line
     # The default job list: all four, concurrently.
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
@@ -1563,6 +1563,7 @@ SPEC_TIER_STEPS = [
     ("build-all", "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"),
     ("test-all", "Seed the toolchain job's build"),
     ("test-all", "Test workspace"),
+    ("rz-parity", "Seed the toolchain job's build"),
     ("tools-tests", "tools/ unit tests"),
     ("toolchain", "Smoke"),
     ("toolchain", "Python dependencies match requirements.lock"),
@@ -1668,12 +1669,19 @@ def test_spec_tier_skips_the_regression_steps_and_tests_the_spec_lists(
             ("release", None, [])):
         env = {**os.environ, **sweep.env, ci_local.TIER_ENV: tier, "RZ_GATE_JOBS": "3"}
         env.pop(full, None)
+        env.pop(ci_local.JOBS_FILE_ENV, None)
         if touched is not None:
             env[full] = touched
         subprocess.run(["bash", "-e", "-o", "pipefail", "-c", sweep.run],
                        cwd=tmp_path, env=env, check=True)
         argv = (tmp_path / "argv").read_text().split("\n")[:-1]
         assert argv == ["test", "--all", "--compiler", "ritz1", *expect, "-j", "3"], (tier, touched)
+    # Under --parallel the sweep follows its job's share as it changes.
+    env[ci_local.JOBS_FILE_ENV] = str(tmp_path / "share")
+    subprocess.run(["bash", "-e", "-o", "pipefail", "-c", sweep.run],
+                   cwd=tmp_path, env=env, check=True)
+    argv = (tmp_path / "argv").read_text().split("\n")[:-1]
+    assert argv[-4:] == ["-j", "3", "--jobs-file", str(tmp_path / "share")], argv
     monkeypatch.setattr(ci_local, "WORKFLOW", wf)
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
     assert ci_local.main(["--job", "alpha", "--tier", "spec"]) == 0
@@ -2595,6 +2603,70 @@ def test_parallel_runs_a_job_after_its_needs_with_a_share_and_the_handoff(
     assert not Path(handoff).exists(), "the hand-off directory outlived the run"
 
 
+@pytest.mark.unit
+def test_rz_parity_runs_beside_the_package_sweep_not_after_it():
+    """The parity step (~600 s) ran after Test workspace (~1,000 s) in
+    test-all, the gate's last job on most compiler trains.  Its own job,
+    needing only the toolchain, runs it beside the sweep; every gate runs it
+    (run-gate.sh's COMPILER_JOBS), and ci_local still skips its step when
+    neither the closure nor rz changed."""
+    jobs = yaml.safe_load(ci_local.WORKFLOW.read_text())["jobs"]
+    owners = [name for name, job in jobs.items()
+              if any(s.get("name") == ci_local.RZ_PARITY_STEP
+                     for s in job.get("steps") or [])]
+    assert owners == [ci_local.RZ_PARITY_JOB], owners
+    assert jobs[ci_local.RZ_PARITY_JOB]["needs"] == ["toolchain"]
+    assert ci_local.RZ_PARITY_JOB in ci_local.GATE_JOBS
+    assert ci_local.RZ_PARITY_JOB in jobs["release-seed"]["needs"]
+
+
+PARITY_FREED_WF = """\
+jobs:
+  quick:
+    steps:
+      - name: Quick
+        run: sleep 0.3
+  sweep:
+    steps:
+      - name: Sweep
+        run: |
+          echo START=$RZ_GATE_JOBS/$(cat "$RZ_GATE_JOBS_FILE")
+          timeout 30 bash -c 'until [ "$(cat "$RZ_GATE_JOBS_FILE")" = 12 ]; do sleep 0.02; done'
+          echo WIDENED=$(cat "$RZ_GATE_JOBS_FILE")
+"""
+
+
+@pytest.mark.integration
+def test_parallel_raises_a_running_jobs_share_as_others_exit(
+        tmp_path, monkeypatch, capsys):
+    # The sweep ran on its start-time share (4 of ~28 CPUs on a compiler
+    # train) for its whole run, though it ran alone for the last ~500 s.
+    # quick and sweep start together on 12: 6 each, in RZ_GATE_JOBS and in
+    # the job's jobs file.  When quick exits, sweep's file says 12.
+    wf = tmp_path / "main.yml"
+    wf.write_text(PARITY_FREED_WF)
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_GATE_JOBS", "12")
+    assert ci_local.main(["--parallel", "--job", "quick", "--job", "sweep"]) == 0
+    out = capsys.readouterr().out
+    assert "START=6/6" in out and "WIDENED=12" in out, out
+
+
+@pytest.mark.unit
+def test_write_share_replaces_the_file_whole(tmp_path):
+    # rz reads the file while the gate rewrites it: a reader sees the old
+    # count or the new one, never an empty or half-written file.
+    path = tmp_path / "test-all.jobs"
+    ci_local.write_share(path, 4)
+    assert path.read_text() == "4\n"
+    with open(path) as reading:
+        ci_local.write_share(path, 28)
+        assert reading.read() == "4\n", "rewritten in place, under a reader"
+    assert path.read_text() == "28\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["test-all.jobs"]
+
+
 @pytest.mark.integration
 def test_a_job_whose_need_failed_never_starts(tmp_path, monkeypatch, capsys):
     # No --fail-fast: an independent job runs on; a dependent cannot, in
@@ -2761,7 +2833,7 @@ def test_every_compiler_step_is_a_gate_step_and_packages_are_not():
     steps = {s.name: s for s in ci_local.load_steps()
              if s.job in ci_local.GATE_JOBS}
     assert ci_local.RZ_PARITY_STEP in ci_local.COMPILER_STEPS
-    assert steps[ci_local.RZ_PARITY_STEP].job == "test-all"
+    assert steps[ci_local.RZ_PARITY_STEP].job == ci_local.RZ_PARITY_JOB
     for name in ci_local.COMPILER_STEPS:
         assert name in steps, name
     for name in steps:
