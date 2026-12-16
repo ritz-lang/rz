@@ -80,6 +80,8 @@ AREAS = {
         "sys_readlink_handler", "sys_lstat_handler",
         "sys_utimensat_handler", "sys_statfs_handler",
         "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
+        # Unlinkat (0x11F), Symlinkat (0x120): ritzlib.confined's remove and link
+        "user_at_path", "sys_unlinkat_handler", "sys_symlinkat_handler",
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -352,8 +354,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
     # process is refused: only a guest makes them; 125 with FbPresent
     # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E); 128 with WaitAny
-    # (0x210, a wait on a set of children).
-    assert len(regs) == 128, regs
+    # (0x210, a wait on a set of children); 130 with Unlinkat and Symlinkat
+    # (0x11F, 0x120).
+    assert len(regs) == 130, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

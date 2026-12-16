@@ -96,7 +96,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "TtyAttach",
     "WaitNohang", "WaitAny", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
-    "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod",
+    "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod", "Unlinkat", "Symlinkat",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "PcmOpen", "PcmWrite", "PcmStatus", "PcmClose", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
     "BlockKeyInstall", "BlockKeyWipe", "ProfStart", "ProfStop", "ProfDrain",
@@ -185,11 +185,11 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 129, len(abi)
+    assert len(abi) == 131, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8
-        assert n >= 0x100 and 1 <= index < 32 and group in SYSCALL_GROUPS, (name, hex(n))
+        assert n >= 0x100 and 1 <= index < 64 and group in SYSCALL_GROUPS, (name, hex(n))
         assert n == (group << 8) | index
     numbers = (KERNEL_SRC / "syscall" / "numbers.ritz").read_text()
     assert "pub enum Syscall" not in numbers

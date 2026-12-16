@@ -21,7 +21,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve, SyncMark, kfs_sync_mark, kfs_fsync }
+import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_space, KfsSpace, kfs_has_storage, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync }
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { rename_write, WriteRun, write_run, commit_size, commit_merge, read_window }
@@ -37,7 +37,7 @@ import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree }
 import cap.namespace { cap_ns_allows }
-import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE }
+import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE }
 
 # Syscall numbers are `enum Syscall` in syscall/numbers.ritz; main.ritz
 # registers this module's handlers in the dispatch table (syscall/dispatch.ritz).
@@ -1128,18 +1128,66 @@ fn sys_mkdir_mode(path: StrView, mode: u32) -> i64
 # as sys_mkdir makes an absolute one: 0 or an Errno as i64.
 pub fn sys_mkdir_at(base: StrView, path: StrView, mode: u32) -> i64
     var buf: [4096]u8
-    let n: i64 = match at_compose(base, path, span_from_ptr<u8>(@buf[0], AT_PATH_MAX))
-        Ok(len) => len
-        Err(e) => return e as i64
     var link_buf: [4096]u8
-    let composed: StrView = StrView { ptr: @buf[0], len: n }
-    match kfs_resolve(composed, Follow.Parents, span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX))
+    let at: Span<u8> = span_from_ptr<u8>(@buf[0], AT_PATH_MAX)
+    match at_last_name(base, path, at, span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX))
         Ok(resolved) =>
-            let p: *FsProc = fs_current_proc()
-            if p == 0 as *FsProc or not cap_ns_allows(p.pid as u32, resolved, CAP_RIGHT_CREATE)
+            if not current_allows(resolved, CAP_RIGHT_CREATE)
                 return Errno.Perm as i64
             sys_mkdir_mode(resolved, mode)
         Err(e) => e as i64
+
+# The namespace path an *at call names: `path` under `base` (at_compose,
+# into `at`), with every link before its last name followed and the last
+# name itself left as it is, into `out`. A link there is the entry acted on,
+# never its target.
+fn at_last_name(base: StrView, path: StrView, at: Span<u8>, out: Span<u8>) -> Result<StrView, Errno>
+    let n: i64 = at_compose(base, path, at)?
+    kfs_resolve(StrView { ptr: at.ptr, len: n }, Follow.Parents, out)
+
+# Whether the current process's namespace capability grants `right` at
+# `path`: false when no process is running.
+fn current_allows(path: StrView, right: u32) -> bool
+    let p: *FsProc = fs_current_proc()
+    p != 0 as *FsProc and cap_ns_allows(p.pid as u32, path, right)
+
+# unlinkat(2)'s flag: remove an empty directory, as rmdir does.
+pub const AT_REMOVEDIR: i32 = 512
+
+# unlinkat(2) of `path` relative to the directory at absolute path `base`:
+# the file or link there with `flags` 0, as unlink; the empty directory with
+# AT_REMOVEDIR, as rmdir. A link at the last name is removed itself. Inval
+# for any other flag; Perm without DELETE there.
+pub fn sys_unlink_at(base: StrView, path: StrView, flags: i32) -> Result<(), Errno>
+    if flags != 0 and flags != AT_REMOVEDIR
+        return Err(Errno.Inval)
+    var buf: [4096]u8
+    var link_buf: [4096]u8
+    let at: Span<u8> = span_from_ptr<u8>(@buf[0], AT_PATH_MAX)
+    let out: Span<u8> = span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX)
+    let resolved: StrView = at_last_name(base, path, at, out)?
+    if not current_allows(resolved, CAP_RIGHT_DELETE)
+        return Err(Errno.Perm)
+    if flags == AT_REMOVEDIR
+        return sys_rmdir(resolved)
+    sys_unlink(resolved)
+
+# symlinkat(2): make `path`, relative to the directory at absolute path
+# `base`, a link holding `target`, stored as given and never resolved here.
+# Exist when anything has that name, a link included; Perm under /sys or
+# without CREATE there.
+pub fn sys_symlink_at(base: StrView, path: StrView, target: StrView) -> Result<(), Errno>
+    var buf: [4096]u8
+    var link_buf: [4096]u8
+    let at: Span<u8> = span_from_ptr<u8>(@buf[0], AT_PATH_MAX)
+    let out: Span<u8> = span_from_ptr<u8>(@link_buf[0], AT_PATH_MAX)
+    let resolved: StrView = at_last_name(base, path, at, out)?
+    if route_is_sys(resolved) or not current_allows(resolved, CAP_RIGHT_CREATE)
+        return Err(Errno.Perm)
+    let r: Result<(), Errno> = kfs_symlink(resolved, target)
+    if r.is_ok() and kfs_is_durable(resolved)
+        kfs_save_later()
+    r
 
 # ============================================================================
 # sys_unlink / sys_rmdir - Remove a file or an empty directory

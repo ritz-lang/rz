@@ -12,7 +12,7 @@
 # third server hands out the CA's bundle. tools/deckard_session.py then types
 # the deckard commands and checks each one's output, exit code and the files
 # it wrote: a clone over http, the same files' SHA-256 against git's own
-# clone, deckard's status, fsck and log, a fetch of a commit made after the
+# clone, every symlink's target against git's, deckard's status, fsck and log, a fetch of a commit made after the
 # clone, a clone over https refused for an untrusted certificate and then
 # accepted with http.sslCAInfo set to the CA grab fetched.
 #
@@ -63,7 +63,7 @@ os_out_build
 BACKEND="$PROJECTS_DIR/deckard/test/http_backend_server.py"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
-         "$INITRAMFS_BIN/sha256sum.elf" "$INITRAMFS_BIN/rzsh.elf" "$BACKEND"; do
+         "$INITRAMFS_BIN/sha256sum.elf" "$INITRAMFS_BIN/stat.elf" "$INITRAMFS_BIN/rzsh.elf" "$BACKEND"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -91,7 +91,10 @@ fi
 
 # The served repository: two commits over a slice of this tree, the second
 # editing a file and adding an executable one, so the pack carries deltas
-# and the checkout carries a mode.
+# and the checkout carries a mode. The first also carries the monorepo's
+# kinds of symlink: CLAUDE.md -> AGENTS.md beside it, and a link to a
+# directory (grablib -> projects/grab/lib), so the checkout makes them
+# through ritzlib.confined's symlinkat.
 make_repo() {
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
     export GIT_AUTHOR_NAME=Boot GIT_AUTHOR_EMAIL=boot@example.com
@@ -100,6 +103,9 @@ make_repo() {
     mkdir -p "$src" &&
     git -C "$ROOT_DIR" archive HEAD projects/deckard/lib/object projects/deckard/docs projects/grab/lib \
         | tar -x -C "$src" &&
+    printf '# Agents\n\nThe file CLAUDE.md links to.\n' > "$src/AGENTS.md" &&
+    ln -s AGENTS.md "$src/CLAUDE.md" &&
+    ln -s projects/grab/lib "$src/grablib" &&
     git -C "$src" init -q -b main &&
     git -C "$src" add -A && git -C "$src" commit -q -m "slice of the monorepo" &&
     printf '\n# edited by the second commit\n' >> "$src/projects/deckard/docs/DESIGN.md" &&
