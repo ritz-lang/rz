@@ -29,6 +29,16 @@ const STRICT_RESERVED: [9]StrView = [
     "protected", "public", "static", "yield"
 ]
 
+# The words no identifier may be, however it is written. The lexer reads one
+# written plainly as its keyword, so only a name spelled with `\u` escapes
+# reaches the tree as one of these.
+const RESERVED_WORDS: [36]StrView = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+    "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
+    "function", "if", "import", "in", "instanceof", "new", "null", "return", "super",
+    "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with"
+]
+
 # Why a program has an early error.
 pub enum EarlyErrorKind
     InvalidAssignmentTarget         # `1 = x`, `f() = x`
@@ -47,7 +57,15 @@ pub enum EarlyErrorKind
     DuplicateLabel                  # `l: l: x`, or `l:` inside another `l:`
     StrictWith                      # `with` in strict code
     YieldOutsideGenerator           # `yield` in a function not written `function*`
-    InvalidRegExp                   # `/a**/`, `/a/gg`: the literal's pattern or flags
+    ReservedWord                    # `var \u0062reak`: a reserved word as a name
+    LexicalLet                      # `let let`, `const let`
+    StrictLegacyOctal               # `010` or `"\1"` in strict code
+    InvalidRegExp                   # `/?/`, `/./gg`
+    MisplacedDeclaration            # `if (x) let y;`, `while (x) l: function f() {}`
+    UnexpectedSuper                 # `super.x` outside a method, `super()` outside a derived constructor
+    DuplicateDefault                # two `default:` clauses in one switch
+    StrictNonSimpleParameters       # `function f(a = 1) { "use strict" }`
+    AwaitInParameters               # `async function f(a = await 1) {}`
     TooDeep                         # the tree outran the walk's depth cap
     TooManyErrors                   # the report reached MAX_ERRORS
 
@@ -71,7 +89,15 @@ impl EarlyErrorKind
             DuplicateLabel => "label has already been declared"
             StrictWith => "strict mode code may not include a with statement"
             YieldOutsideGenerator => "yield is only valid in generator functions"
+            ReservedWord => "unexpected reserved word"
+            LexicalLet => "let is disallowed as a lexically bound name"
+            StrictLegacyOctal => "octal literals and escapes are not allowed in strict mode"
             InvalidRegExp => "invalid regular expression"
+            MisplacedDeclaration => "a declaration is not allowed in statement position"
+            UnexpectedSuper => "'super' keyword unexpected here"
+            DuplicateDefault => "more than one default clause in switch statement"
+            StrictNonSimpleParameters => "illegal 'use strict' directive in function with non-simple parameter list"
+            AwaitInParameters => "await is not allowed in formal parameters"
             TooDeep => "program nests too deeply"
             TooManyErrors => "too many errors"
 
@@ -90,19 +116,33 @@ impl EarlyError
         self.span
 
 # Whether the code is strict. Strict code reserves names and refuses some
-# assignments that sloppy code accepts.
+# assignments that sloppy code accepts; a module is strict code that also
+# reserves `await` and binds its top-level functions lexically.
 pub enum Strictness
     Sloppy
     Strict
+    Module
 
 # What a name is in its scope. A lexical name conflicts with any binding of
-# the same name; a `var` or function name conflicts only with a lexical one;
-# a parameter conflicts with another parameter, and only where the language
-# says so.
+# the same name in its scope; a `var` conflicts with a lexical name or block
+# function anywhere between it and its function; a function declared in a
+# block is lexical there, except that sloppy code may repeat one; a parameter
+# conflicts with another parameter, and only where the language says so; a
+# catch parameter conflicts with what the handler declares lexically.
 enum BindingKind
     Lexical
     Variable
+    BlockFunction
     Parameter
+    CatchParameter
+
+# Which `super` forms the running function may use: none in a plain
+# function, `super.x` in a method, and `super(...)` too in the constructor
+# of a class that extends another. An arrow uses its enclosing function's.
+enum SuperReach
+    Neither
+    Property
+    PropertyAndCall
 
 # One `var`/`let`/`const`, parameter or catch binding live in a scope.
 struct Binding
@@ -132,8 +172,14 @@ struct JumpScope
 # binding list, the labels and jump targets in force, and the report so far.
 struct Validator
     strict: bool
+    module: bool                # module code: top-level functions are lexical
     function_depth: i64
+    function_scope: i64         # the scope_starts index of the innermost function's scope
     in_generator: bool          # the innermost enclosing function is a generator
+    in_async: bool              # `await` is reserved: inside an async function
+    in_parameters: bool         # walking a parameter list, where `await x` may not stand
+    super_reach: SuperReach
+    method_reach: SuperReach    # what the next method walked may use; Neither when it is no method
     bindings: Vec<Binding>
     scope_starts: Vec<i64>
     labels: Vec<Label>
@@ -147,11 +193,18 @@ struct Validator
 pub fn validate(ast: @Ast, root: NodeId, strictness: Strictness) -> Vec<EarlyError>
     let strict: bool = match strictness
         Sloppy => false
-        Strict => true
+        Strict | Module => true
+    let module: bool = strictness == Strictness.Module
     var validator: Validator = Validator {
         strict: strict,
+        module: module,
         function_depth: 0,
+        function_scope: 0,
         in_generator: false,
+        in_async: module,
+        in_parameters: false,
+        super_reach: SuperReach.Neither,
+        method_reach: SuperReach.Neither,
         bindings: vec_new<Binding>(),
         scope_starts: vec_new<i64>(),
         labels: vec_new<Label>(),
@@ -191,12 +244,27 @@ impl Validator
         if not self.scope_starts.push(self.bindings.len)
             self.stopped = true
 
-    # Drop the bindings the innermost scope added.
+    # Drop the bindings the innermost scope added. A `var` in a block belongs
+    # to its function, so it stays, as a binding of the enclosing scope.
     fn close_scope(self: @&Validator)
         if self.scope_starts.is_empty()
             return
+        let closing: i64 = self.scope_starts.len - 1
         let start: i64 = self.scope_starts.pop()
-        self.bindings.truncate(start)
+        var kept: i64 = start
+        if closing > self.function_scope
+            for at in start..self.bindings.len
+                let bound: Binding = self.bindings.get(at)
+                if bound.kind == BindingKind.Variable
+                    self.bindings.set(kept, bound)
+                    kept += 1
+        self.bindings.truncate(kept)
+
+    # Where the innermost function's bindings start in the binding list.
+    fn function_bindings_start(self: @Validator) -> i64
+        if self.function_scope >= self.scope_starts.len
+            return 0
+        self.scope_starts.get(self.function_scope)
 
     # Whether the innermost scope binds `name`. `wanted` narrows the search
     # to one kind of binding; None accepts any.
@@ -209,21 +277,61 @@ impl Validator
                 return true
         false
 
+    # Whether a `var` named `name` meets a lexical name or block function
+    # anywhere between here and its function's scope.
+    fn var_clashes(self: @Validator, name: StrView) -> bool
+        for at in self.function_bindings_start()..self.bindings.len
+            let bound: Binding = self.bindings.get(at)
+            if bound.name.eq(name)
+                match bound.kind
+                    Lexical | BlockFunction => return true
+                    Variable | Parameter | CatchParameter => pass
+        false
+
+    # Whether a function declared in this block meets a binding of `name`.
+    fn block_function_clashes(self: @Validator, name: StrView) -> bool
+        let start: i64 = match self.scope_starts.is_empty()
+            true => 0
+            false => self.scope_starts.get(self.scope_starts.len - 1)
+        for at in start..self.bindings.len
+            let bound: Binding = self.bindings.get(at)
+            if bound.name.eq(name)
+                match bound.kind
+                    BlockFunction =>
+                        if self.strict
+                            return true
+                    Lexical | Variable | Parameter | CatchParameter => return true
+        false
+
+    # A name a reference or label uses: never a reserved word, and in strict
+    # code never one strict code reserves.
+    fn check_name(self: @&Validator, name: StrView, span: NodeId)
+        if is_reserved_word(name) or (self.in_async and name.eq("await"))
+            self.fail(EarlyErrorKind.ReservedWord, span)
+        else if self.strict and is_strict_reserved(name)
+            self.fail(EarlyErrorKind.StrictReservedBinding, span)
+
+    # A name a binding introduces: a name, and in strict code not `eval` or
+    # `arguments` either.
+    fn check_binding_name(self: @&Validator, name: StrView, span: NodeId)
+        if self.strict and (name.eq("eval") or name.eq("arguments"))
+            self.fail(EarlyErrorKind.StrictEvalOrArgumentsBinding, span)
+        else
+            self.check_name(name, span)
+
     # Bind `name`, reporting the strict-mode and duplicate checks for it.
     fn declare(self: @&Validator, name: StrView, kind: BindingKind, span: NodeId)
-        if self.strict
-            if name.eq("eval") or name.eq("arguments")
-                self.fail(EarlyErrorKind.StrictEvalOrArgumentsBinding, span)
-            else if is_strict_reserved(name)
-                self.fail(EarlyErrorKind.StrictReservedBinding, span)
-        match kind
+        self.check_binding_name(name, span)
+        let clash: bool = match kind
             Lexical =>
-                if self.current_has(name, None)
-                    self.fail(EarlyErrorKind.DuplicateLexicalBinding, span)
-            Variable =>
-                if self.current_has(name, Some(BindingKind.Lexical))
-                    self.fail(EarlyErrorKind.DuplicateLexicalBinding, span)
-            Parameter => pass
+                if name.eq("let")
+                    self.fail(EarlyErrorKind.LexicalLet, span)
+                self.current_has(name, None)
+            Variable => self.var_clashes(name)
+            BlockFunction => self.block_function_clashes(name)
+            Parameter | CatchParameter => false
+        if clash
+            self.fail(EarlyErrorKind.DuplicateLexicalBinding, span)
         let binding: Binding = Binding { name: name, kind: kind }
         if not self.bindings.push(binding)
             self.stopped = true
@@ -270,7 +378,7 @@ impl Validator
             Catch(parameter, body) =>
                 self.open_scope()
                 self.declare_parameter(ast, parameter)
-                self.walk(ast, body, depth + 1)
+                self.walk_scope_body(ast, body, depth)
                 self.close_scope()
             For(init_part, test_part, update_part, body) =>
                 self.open_scope()
@@ -293,7 +401,8 @@ impl Validator
             DoWhile(body, test) =>
                 self.walk_loop_body(ast, body, depth)
                 self.walk(ast, test, depth + 1)
-            Switch(_, _) =>
+            Switch(_, cases) =>
+                self.check_defaults(ast, id, cases)
                 self.open_scope()
                 self.jumps.breakables += 1
                 self.walk_children(ast, id, depth)
@@ -302,9 +411,10 @@ impl Validator
             Labeled(label, body) => self.walk_labelled(ast, id, label, body, depth)
             Break(label) => self.check_break(label, id)
             Continue(label) => self.check_continue(label, id)
-            With(_, _) =>
+            With(_, body) =>
                 if self.strict
                     self.fail(EarlyErrorKind.StrictWith, id)
+                self.check_substatement(ast, body)
                 self.walk_children(ast, id, depth)
             Binary(_, _, _) => self.walk_children(ast, id, depth)
             Call(_, _) => self.walk_children(ast, id, depth)
@@ -312,19 +422,33 @@ impl Validator
             Index(_, _) => self.walk_children(ast, id, depth)
             ArrayLiteral(_) => self.walk_children(ast, id, depth)
             ObjectLiteral(_) => self.walk_children(ast, id, depth)
-            Property(_, _, _) => self.walk_children(ast, id, depth)
+            Property(_, key, value) => self.walk_property(ast, key, value, SuperReach.Property, depth)
             Spread(_) => self.walk_children(ast, id, depth)
             OptionalChain(_) => self.walk_children(ast, id, depth)
             OptionalLink(_) => self.walk_children(ast, id, depth)
-            Class(_, _, _) => self.walk_children(ast, id, depth)
+            Class(name, heritage, members) =>
+                self.walk_class(ast, id, name, heritage, members, depth)
             StaticMember(_) => self.walk_children(ast, id, depth)
-            SuperCall(_) => self.walk_children(ast, id, depth)
-            Await(_) => self.walk_children(ast, id, depth)
-            SuperMember(_) => pass
+            SuperCall(_) =>
+                if self.super_reach != SuperReach.PropertyAndCall
+                    self.fail(EarlyErrorKind.UnexpectedSuper, id)
+                self.walk_children(ast, id, depth)
+            Await(_) =>
+                if self.in_parameters
+                    self.fail(EarlyErrorKind.AwaitInParameters, id)
+                self.walk_children(ast, id, depth)
+            SuperMember(_) =>
+                if self.super_reach == SuperReach.Neither
+                    self.fail(EarlyErrorKind.UnexpectedSuper, id)
             ForwardArguments => pass
             Conditional(_, _, _) => self.walk_children(ast, id, depth)
             ExpressionStatement(_) => self.walk_children(ast, id, depth)
-            If(_, _, _) => self.walk_children(ast, id, depth)
+            If(_, consequent, alternate) =>
+                self.check_substatement(ast, consequent)
+                match alternate
+                    Some(branch) => self.check_substatement(ast, branch)
+                    None => pass
+                self.walk_children(ast, id, depth)
             Throw(_) => self.walk_children(ast, id, depth)
             Try(_, _, _) => self.walk_children(ast, id, depth)
             New(_, _) => self.walk_children(ast, id, depth)
@@ -334,23 +458,24 @@ impl Validator
             RegExpLiteral(pattern, flags) =>
                 match compile(pattern, flags)
                     Ok(_) => pass
-                    Err(cause) =>
-                        if cause.is_syntax()
+                    Err(e) =>
+                        if e.is_syntax()
                             self.fail(EarlyErrorKind.InvalidRegExp, id)
             Elision => pass
             Debugger => pass
-            NumberLiteral(_) => pass
+            NumberLiteral(_) => self.check_legacy_octal(ast, id)
             BigIntLiteral(_) => pass
-            StringLiteral(_) => pass
+            StringLiteral(_) => self.check_legacy_octal(ast, id)
             BooleanLiteral(_) => pass
             NullLiteral => pass
             UndefinedLiteral => pass
-            Identifier(_) => pass
+            Identifier(name) => self.check_name(name, id)
             This => pass
             EmptyStatement => pass
 
     # A loop's body, where `break` and `continue` have a loop to reach.
     fn walk_loop_body(self: @&Validator, ast: @Ast, body: NodeId, depth: i64)
+        self.check_substatement(ast, body)
         self.jumps.loops += 1
         self.jumps.breakables += 1
         self.walk(ast, body, depth + 1)
@@ -383,9 +508,12 @@ impl Validator
     # names a loop when `body`, past any further labels, is one.
     fn walk_labelled(self: @&Validator, ast: @Ast, id: NodeId, label: StrView,
                      body: NodeId, depth: i64)
+        self.check_name(label, id)
         match self.find_label(label)
             Some(_) => self.fail(EarlyErrorKind.DuplicateLabel, id)
             None => pass
+        if self.strict and is_function_declaration(ast, body)
+            self.fail(EarlyErrorKind.MisplacedDeclaration, body)
         let entry: Label = Label { name: label, is_loop: labels_a_loop(ast, body) }
         if not self.labels.push(entry)
             self.stopped = true
@@ -454,50 +582,200 @@ impl Validator
                 None => pass
 
     # A function declaration binds its name outside, and its parameters and
-    # body share one scope.
+    # body share one scope. A `"use strict"` body makes the function strict
+    # from its name on.
     fn walk_function(self: @&Validator, ast: @Ast, id: NodeId, kind: FunctionKind,
                      name_opt: Option<StrView>, params: ChildRun, body: NodeId, depth: i64)
+        let reach: SuperReach = self.method_reach
+        self.method_reach = SuperReach.Neither
+        let outer_strict: bool = self.strict
+        match kind
+            Declaration =>
+                match name_opt
+                    Some(name) => self.declare(name, self.function_binding_kind(), id)
+                    None => pass
+            Expression | Arrow => pass
+        let outer_async: bool = self.in_async
+        if kind != FunctionKind.Arrow
+            self.in_async = ast.is_async(id)
+        let simple: bool = has_simple_parameters(ast, id, params)
+        if ast.has_use_strict(body)
+            self.strict = true
+            if not simple
+                self.fail(EarlyErrorKind.StrictNonSimpleParameters, id)
         match name_opt
-            Some(name) => self.declare_function(name, kind, id)
+            Some(name) =>
+                if kind != FunctionKind.Declaration or not outer_strict
+                    self.check_function_name(name, kind, id)
             None => pass
+        let outer_reach: SuperReach = self.super_reach
+        if kind != FunctionKind.Arrow
+            self.super_reach = reach
+        let outer_scope: i64 = self.function_scope
         self.open_scope()
+        self.function_scope = self.scope_starts.len - 1
         self.function_depth += 1
         let outer_generator: bool = self.in_generator
         self.in_generator = ast.is_generator(id)
         let outer_jumps: JumpScope = self.jumps
         self.jumps = JumpScope { label_base: self.labels.len, loops: 0, breakables: 0 }
-        self.walk_parameters(ast, id, kind, params)
+        let unique: bool = self.strict or kind == FunctionKind.Arrow or ast.is_method(id) or
+            not simple
+        let outer_parameters: bool = self.in_parameters
+        self.in_parameters = true
+        self.walk_parameters(ast, id, unique, params, depth)
+        self.in_parameters = false
         self.walk_function_body(ast, body, depth)
+        self.in_parameters = outer_parameters
+        self.in_async = outer_async
         self.jumps = outer_jumps
         self.in_generator = outer_generator
         self.function_depth -= 1
         self.close_scope()
+        self.function_scope = outer_scope
+        self.super_reach = outer_reach
+        self.strict = outer_strict
 
-    # A declaration binds its name outside the function; an expression or
-    # arrow name binds only inside, which this pass does not resolve.
-    fn declare_function(self: @&Validator, name: StrView, kind: FunctionKind, id: NodeId)
+    # A function's own name, under the function's strictness. A declaration's
+    # name was checked when it was bound, so only what a strict body adds is
+    # left for it.
+    fn check_function_name(self: @&Validator, name: StrView, kind: FunctionKind, id: NodeId)
         match kind
-            Declaration => self.declare(name, function_binding_kind(self.strict), id)
-            Expression | Arrow => pass
+            Declaration =>
+                if self.strict and (name.eq("eval") or name.eq("arguments"))
+                    self.fail(EarlyErrorKind.StrictEvalOrArgumentsBinding, id)
+                else if self.strict and is_strict_reserved(name)
+                    self.fail(EarlyErrorKind.StrictReservedBinding, id)
+            Expression | Arrow => self.check_binding_name(name, id)
+
+    # What a function declaration binds here: a var at the top of a function
+    # or script, a lexical name in a block or at the top of a module.
+    fn function_binding_kind(self: @Validator) -> BindingKind
+        if self.scope_starts.len - 1 > self.function_scope
+            return BindingKind.BlockFunction
+        if self.module and self.function_depth == 0
+            return BindingKind.Lexical
+        BindingKind.Variable
 
     # The parameter list. A parameter shares the function's scope, so a
-    # duplicate `let` in the body conflicts with it.
-    fn walk_parameters(self: @&Validator, ast: @Ast, id: NodeId, kind: FunctionKind,
-                       params: ChildRun)
+    # duplicate `let` in the body conflicts with it. `unique` says a name may
+    # not repeat: in strict code, an arrow, a method and a list with a default
+    # or a rest parameter.
+    fn walk_parameters(self: @&Validator, ast: @Ast, id: NodeId, unique: bool, params: ChildRun,
+                       depth: i64)
         for at in 0..params.count
             match ast.child(id, at)
-                Some(param_id) => self.walk_parameter(ast, kind, param_id)
+                Some(param_id) => self.walk_parameter(ast, unique, param_id, depth)
                 None => pass
 
-    # One parameter: a repeated name is an error in strict code and in every
-    # arrow.
-    fn walk_parameter(self: @&Validator, ast: @Ast, kind: FunctionKind, param_id: NodeId)
-        match binding_name(ast, param_id)
+    # One parameter: `name`, `name = default` or `...name`.
+    fn walk_parameter(self: @&Validator, ast: @Ast, unique: bool, param_id: NodeId, depth: i64)
+        let node: Node = match ast.node(param_id)
+            Some(found) => found
+            None => return
+        let target: NodeId = match node
+            Assignment(_, name_id, value) =>
+                self.walk(ast, value, depth + 1)
+                name_id
+            Spread(name_id) => name_id
+            _ => param_id
+        match binding_name(ast, target)
             Some(name) =>
-                if self.strict or kind == FunctionKind.Arrow
-                    if self.current_has(name, Some(BindingKind.Parameter))
-                        self.fail(EarlyErrorKind.DuplicateParameter, param_id)
-                self.declare(name, BindingKind.Parameter, param_id)
+                if unique and self.current_has(name, Some(BindingKind.Parameter))
+                    self.fail(EarlyErrorKind.DuplicateParameter, target)
+                self.declare(name, BindingKind.Parameter, target)
+            None => pass
+
+    # A class is strict code throughout. Its first member is its constructor,
+    # which may call `super(...)` when the class extends another.
+    fn walk_class(self: @&Validator, ast: @Ast, id: NodeId, name_opt: Option<StrView>,
+                  heritage: Option<NodeId>, members: ChildRun, depth: i64)
+        let outer_strict: bool = self.strict
+        self.strict = true
+        match name_opt
+            Some(name) => self.check_binding_name(name, id)
+            None => pass
+        var first_member: i64 = 0
+        var constructor_reach: SuperReach = SuperReach.Property
+        match heritage
+            Some(base) =>
+                self.walk(ast, base, depth + 1)
+                first_member = 1
+                constructor_reach = SuperReach.PropertyAndCall
+            None => pass
+        for at in 0..members.count
+            let member: NodeId = match ast.child(id, first_member + at)
+                Some(found) => found
+                None => break
+            let node: Node = match ast.node(member)
+                Some(found) => found
+                None => break
+            match node
+                Property(_, key, value) =>
+                    let reach: SuperReach = if at == 0 then constructor_reach else SuperReach.Property
+                    self.walk_property(ast, key, value, reach, depth + 1)
+                _ => self.walk(ast, member, depth + 1)
+        self.strict = outer_strict
+
+    # One property of an object literal or class. A key written as a name is
+    # no reference; a method's body may use `super` as `reach` says.
+    fn walk_property(self: @&Validator, ast: @Ast, key: NodeId, value: NodeId,
+                     reach: SuperReach, depth: i64)
+        if not is_identifier(ast, key)
+            self.walk(ast, key, depth + 1)
+        if ast.is_method(value)
+            self.method_reach = reach
+        self.walk(ast, value, depth + 1)
+        self.method_reach = SuperReach.Neither
+
+    # The body of an if, a loop, `with` or a label: a statement, never a
+    # lexical declaration or a labelled function.
+    fn check_substatement(self: @&Validator, ast: @Ast, body: NodeId)
+        match ast.node(body)
+            Some(node) =>
+                match node
+                    VariableDeclaration(kind, _) =>
+                        if kind != VarKind.Var
+                            self.fail(EarlyErrorKind.MisplacedDeclaration, body)
+                    Labeled(_, _) =>
+                        if is_labelled_function(ast, body)
+                            self.fail(EarlyErrorKind.MisplacedDeclaration, body)
+                    _ =>
+                        if is_function_declaration(ast, body)
+                            self.fail(EarlyErrorKind.MisplacedDeclaration, body)
+            None => pass
+
+    # A switch may have one `default:` clause.
+    fn check_defaults(self: @&Validator, ast: @Ast, id: NodeId, cases: ChildRun)
+        var defaults: i64 = 0
+        for at in 0..cases.count
+            let clause: NodeId = match ast.child(id, at + 1)
+                Some(found) => found
+                None => return
+            match ast.node(clause)
+                Some(node) =>
+                    match node
+                        SwitchCase(test, _) =>
+                            if test.is_none()
+                                defaults += 1
+                                if defaults > 1
+                                    self.fail(EarlyErrorKind.DuplicateDefault, clause)
+                        _ => pass
+                None => pass
+
+    # Strict code has no legacy octal number or escape.
+    fn check_legacy_octal(self: @&Validator, ast: @Ast, id: NodeId)
+        if self.strict and ast.is_legacy_octal(id)
+            self.fail(EarlyErrorKind.StrictLegacyOctal, id)
+
+    # A catch handler's block shares the catch parameter's scope, so a
+    # lexical redeclaration of the parameter conflicts with it.
+    fn walk_scope_body(self: @&Validator, ast: @Ast, body: NodeId, depth: i64)
+        match ast.node(body)
+            Some(node) =>
+                match node
+                    Block(run) => self.walk_run(ast, body, run, depth)
+                    _ => self.walk(ast, body, depth + 1)
             None => pass
 
     # A function body's block is the function scope itself; anything else
@@ -542,10 +820,10 @@ impl Validator
                     None => pass
             _ => self.walk_children(ast, decl_id, depth)
 
-    # A catch parameter is a lexical binding in the handler's scope.
+    # A catch parameter binds in the handler's scope.
     fn declare_parameter(self: @&Validator, ast: @Ast, parameter: NodeId)
         match binding_name(ast, parameter)
-            Some(name) => self.declare(name, BindingKind.Lexical, parameter)
+            Some(name) => self.declare(name, BindingKind.CatchParameter, parameter)
             None => pass
 
     # An assignment or update target must name a place: a binding, member or
@@ -665,12 +943,35 @@ fn binding_matches(bound: Binding, name: StrView, wanted: Option<BindingKind>) -
         Some(kind) => bound.kind == kind
         None => true
 
-# What a function declaration binds: lexical in strict code, var-like in
-# sloppy code.
-fn function_binding_kind(strict: bool) -> BindingKind
-    match strict
-        true => BindingKind.Lexical
-        false => BindingKind.Variable
+# Whether every parameter of the Function node `id` is a plain name.
+fn has_simple_parameters(ast: @Ast, id: NodeId, params: ChildRun) -> bool
+    for at in 0..params.count
+        match ast.child(id, at)
+            Some(param_id) =>
+                if not is_identifier(ast, param_id)
+                    return false
+            None => pass
+    true
+
+# True when `body`, past any labels on it, is a function declaration.
+fn is_labelled_function(ast: @Ast, body: NodeId) -> bool
+    var at: NodeId = body
+    loop
+        match ast.node(at)
+            Some(node) =>
+                match node
+                    Labeled(_, inner) => at = inner
+                    _ => return is_function_declaration(ast, at)
+            None => return false
+
+# Whether `id` is a function declaration.
+fn is_function_declaration(ast: @Ast, id: NodeId) -> bool
+    match ast.node(id)
+        Some(node) =>
+            match node
+                Function(kind, _, _, _) => kind == FunctionKind.Declaration
+                _ => false
+        None => false
 
 # What a `var`/`let`/`const` declaration binds.
 fn var_binding_kind(kind: VarKind) -> BindingKind
@@ -685,6 +986,13 @@ fn missing_const_value(kind: VarKind, init: Option<NodeId>) -> bool
     match init
         Some(_) => false
         None => true
+
+# Whether `name` is a reserved word.
+fn is_reserved_word(name: StrView) -> bool
+    for reserved in RESERVED_WORDS
+        if name.eq(reserved)
+            return true
+    false
 
 # Whether `name` is one strict mode reserves.
 fn is_strict_reserved(name: StrView) -> bool
