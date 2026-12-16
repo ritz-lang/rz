@@ -1,0 +1,111 @@
+# built-in Date as a running script calls it (ECMA-262 §21.4).
+#
+# lib/builtin/date performs each Date operation on primitive arguments. This
+# module converts a call's arguments first, through the machine, so an
+# object's own valueOf and toString run in the order the spec reads them, and
+# a receiver that is no Date throws before any of them runs. toJSON, which
+# calls back into the receiver's toISOString, lives here whole.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+
+import lib.builtin { BuiltinError }
+import lib.builtin.date { DateFault, DateOp }
+import lib.convert {
+    Hint, Machine, is_nullish, realm_try, to_js_string, to_number_abstract, to_primitive
+}
+import lib.fault { Abrupt, Fault }
+import lib.native { ErrorClass, NativeFailure, builtin_failure }
+import lib.shape { PropertyKey }
+import lib.time_value { COMPONENT_COUNT }
+import lib.value { HeapHandle, Value, ValueTag }
+
+# What Date needs of the machine beyond conversions: the realm's Date
+# records, and the operations of lib/builtin/date over them.
+pub trait DateMachine
+    # The time value of the Date `value` names, or None for any other value.
+    fn date_time(self: @Self, value: Value) -> Option<f64>
+
+    # Perform `op` on a call whose arguments are already primitives.
+    fn perform_date(self: @&Self, op: DateOp, this: Value,
+                    args: [Value]) -> Result<Value, DateFault>
+
+    # A new Date of arguments already converted: a Date, a String or Numbers.
+    fn construct_date(self: @&Self, args: [Value]) -> Result<HeapHandle, DateFault>
+
+# The exception `fault` throws.
+fn date_abrupt<M: Machine>(m: @&M, fault: DateFault) -> Abrupt
+    match fault
+        Type => m.throw_error(ErrorClass.TypeError, fault.message())
+        Range => m.throw_error(ErrorClass.RangeError, fault.message())
+        Realm(cause) =>
+            match builtin_failure(cause)
+                NativeFailure.OutOfMemory => Abrupt.Fault(Fault.OutOfMemory)
+                NativeFailure.Throw(class, message) => m.throw_error(class, message.as_view())
+
+# The first `count` arguments as Numbers, converted left to right.
+fn numbers_of<M: Machine>(m: @&M, args: [Value], count: i64) -> Result<Vec<Value>, Abrupt>
+    var out: Vec<Value> = vec_new<Value>()
+    for at in 0..args.len
+        if at >= count
+            break
+        out.push(Value.from_number(to_number_abstract(m, args[at])?))
+    Ok(out)
+
+# Call the Date function performing `op` with receiver `this` and `args`.
+pub fn date_run<M: Machine + DateMachine>(m: @&M, op: DateOp, this: Value,
+                                          args: [Value]) -> Result<Value, Abrupt>
+    match op
+        ToJson => return date_json(m, this)
+        SetTime | Set =>
+            if m.date_time(this).is_none()
+                return Err(date_abrupt(m, DateFault.Type))
+        _ => pass
+    var converted: Vec<Value> = numbers_of(m, args, op.number_arity())?
+    match op
+        Parse =>
+            let given: Value = if args.len > 0 then args[0] else Value.from_undefined()
+            let made: Result<Value, BuiltinError> = m.realm().make_js_string(to_js_string(m, given)?)
+            converted.push(realm_try(m, made)?)
+        _ => pass
+    match m.perform_date(op, this, span_from_vec<Value>(@converted))
+        Ok(v) => Ok(v)
+        Err(fault) => Err(date_abrupt(m, fault))
+
+# new Date(...args): one argument is a Date to copy, or its primitive (the
+# default hint) as a String to parse or a Number; several are Numbers.
+pub fn date_new<M: Machine + DateMachine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    var converted: Vec<Value> = vec_new<Value>()
+    if args.len == 1
+        let arg: Value = args[0]
+        if m.date_time(arg).is_some()
+            converted.push(arg)
+        else
+            let primitive: Value = to_primitive(m, arg, Hint.Default)?
+            if primitive.tag == ValueTag.String
+                converted.push(primitive)
+            else
+                converted.push(Value.from_number(to_number_abstract(m, primitive)?))
+    else
+        converted = numbers_of(m, args, COMPONENT_COUNT)?
+    match m.construct_date(span_from_vec<Value>(@converted))
+        Ok(handle) => Ok(Value.from_object(handle))
+        Err(fault) => Err(date_abrupt(m, fault))
+
+# Date.prototype.toJSON (§21.4.4.37): null when the receiver's number
+# primitive is not finite, else the result of its own toISOString.
+fn date_json<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
+    if is_nullish(this)
+        return Err(m.throw_error(ErrorClass.TypeError,
+                                 "Date.prototype.toJSON called on null or undefined"))
+    let primitive: Value = to_primitive(m, this, Hint.Number)?
+    if primitive.tag == ValueTag.Number and primitive.number - primitive.number != 0.0
+        return Ok(Value.from_null())
+    let name: Result<i64, BuiltinError> = m.realm().name_id("toISOString")
+    let key: PropertyKey = PropertyKey.string(realm_try(m, name)?)
+    let method: Value = m.get(this, key)?
+    if not m.realm().is_function_value(method)
+        return Err(m.throw_error(ErrorClass.TypeError, "toISOString is not a function"))
+    m.call(method, this, span_empty<Value>())
