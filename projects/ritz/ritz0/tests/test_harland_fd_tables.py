@@ -299,9 +299,21 @@ pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode
         return Err(ErrorCode.NotFound)
     Ok(NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1 })
 
-# No stub file is linked, so no identity has a name.
+# A link (kfs_link's stand-in) gives its file identity STUB_FILE, whose one
+# name is the link's new name; no other identity has a name.
+pub const STUB_FILE: u64 = 9
+var g_linked: i32 = 0
+
+pub fn ns_stub_link(to: StrView) -> u64
+    g_linked = find(to)
+    if g_linked == 0
+        g_linked = add(to.ptr, to.len, c"", 0)
+    STUB_FILE
+
 pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView>
-    None
+    if file != STUB_FILE or g_linked == 0
+        return None
+    Some(StrView { ptr: @g_paths[g_linked][0], len: g_lens[g_linked] })
 
 # Writes that carried data, whether `path` now holds `want`, and blob holds
 # not yet dropped.
@@ -464,13 +476,13 @@ pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: 
     ns_stub_write(path, data.ptr, data.len as u64)
     Ok(())
 
-# The stub keeps no times and links nothing: the tests that use this tree
-# are about fd tables, so utimensat/link are NoEnt and statfs is empty.
+# The stub keeps no times: utimensat is NoEnt and statfs is empty. A link
+# names the namespace stand-in's one linked file (ns_stub_link).
 pub fn kfs_clock() -> u64
     0
 
 pub fn kfs_link(from: StrView, to: StrView) -> Result<u64, Errno>
-    Err(Errno.NoEnt)
+    Ok(ns_stub_link(to))
 
 pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
     Err(Errno.NoEnt)
@@ -1016,6 +1028,60 @@ DUP_CLAIMS = {1: "init gets a table", 2: "open /a as 3, dup as 4",
 def test_dup_shares_the_open_file(compiler, tmp_path):
     rc = _run(compiler, tmp_path, DUP, FS_MODULES)
     assert rc == 0, f"{compiler}: {DUP_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# A link gives a file an identity: every fd already open on the
+# linked name, in any process, takes it, so its commit reaches the file's
+# names (here, the link /l) and not only the path it was opened by. A dup is
+# the same open file; an fd on another name keeps committing to its path.
+LINK = FS_PRELUDE + """\
+import serial { StrView }
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if sys_open(c"/a", 2, O_WRONLY, 420) != 3 or sys_dup(3) != 4
+        return 2
+    if sys_open(c"/b", 2, O_WRONLY, 420) != 5
+        return 3
+    if fs_process_start(2) != 0 or sys_open(c"/a", 2, O_WRONLY, 420) != 3
+        return 4
+    if sys_fs_write(3, c"kid", 3) != 3
+        return 5
+    let from: StrView = StrView { ptr: c"/a", len: 2 }
+    let to: StrView = StrView { ptr: c"/l", len: 2 }
+    if sys_link(from, to).is_err()
+        return 6
+    if sys_close(3) != 0 or not stub_holds(c"/l", 2, c"kid", 3)
+        return 7
+    if fs_process_end() != 0 or fs_process_pid() != 1
+        return 8
+    if sys_fs_write(4, c"hi", 2) != 2 or sys_close(4) != 0 or sys_close(3) != 0
+        return 9
+    if not stub_holds(c"/l", 2, c"hi", 2) or stub_holds(c"/a", 2, c"hi", 2)
+        return 10
+    if sys_fs_write(5, c"yo", 2) != 2 or sys_close(5) != 0 or not stub_holds(c"/b", 2, c"yo", 2)
+        return 11
+    if fs_process_end() != 0 or heap_live() != base or stub_open_holds() != 0
+        return 12
+    0
+"""
+
+LINK_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3, dup as 4",
+               3: "open /b for writing as 5", 4: "a child opens /a for writing as its 3",
+               5: "the child writes", 6: "link /a to /l",
+               7: "the child's fd, open before the link, commits to the file's name /l",
+               8: "the child exits", 9: "init writes through the dup and closes both",
+               10: "init's fd commits to /l, not /a", 11: "the fd on /b still commits to /b",
+               12: "exit leaks nothing"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_link_reaches_every_fd_open_on_its_name(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, LINK, FS_MODULES)
+    assert rc == 0, f"{compiler}: {LINK_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 # --- where the process layer calls fs ---------------------------------------------
