@@ -153,7 +153,7 @@ fn main() -> i32
 )
 
 # LOW and TOO_BIG name consts declared after them, so the parser leaves them
-# unfolded (CONST_FOLD_PENDING) for emit_module to resolve.  Sema runs first
+# unfolded (ConstFold.Pending) for emit_module to resolve.  Sema runs first
 # and resolves what it reads: unresolved, a const has no type for the check,
 # and TOO_BIG's i64 into an i32 went unrefused.  LOW's mask still proves fit.
 LATE_CONSTS = (

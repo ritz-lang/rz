@@ -37,16 +37,17 @@
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.string
+import ritzlib.option
 
 import ast
 import ast_helpers
 import diag
 
-# The shapes `main_abi_shape` answers (ritz0's None, 'c', 'span', 'unit').
-pub const MAIN_SHAPE_NONE: i32 = 0
-pub const MAIN_SHAPE_C: i32 = 1
-pub const MAIN_SHAPE_SPAN: i32 = 2
-pub const MAIN_SHAPE_UNIT: i32 = 3
+# The shapes `main_abi_shape` answers (ritz0's 'c', 'span', 'unit').
+pub enum MainShape
+    C       # C's `(argc: i32, argv: **u8[, envp: **u8])`, refused
+    Span    # a Ritz-native `Span<StrView>` param list
+    Unit    # `()`
 
 fn ma_eq(a: StrView, b: StrView) -> bool
     if a.len != b.len or a.ptr == null
@@ -67,12 +68,10 @@ fn ma_is_span_strview(p: *Param) -> bool
 # `**u8`: exactly two plain-pointer levels over u8 (`***u8` packs a depth
 # into the slot, `*@u8` marks an inner reference).
 fn ma_is_ptr_ptr_u8(p: *Param) -> i32
-    (p.param_type == TypeKind.PtrPtr and p.param_inner_pointee_type == (TypeKind.U8 as i32) and p.param_inner_ref == INNER_REF_NONE) as i32
+    (p.param_type == TypeKind.PtrPtr and p.param_inner_pointee_type == (TypeKind.U8 as i32) and p.param_inner_ref == InnerRef.Plain) as i32
 
-# MAIN_SHAPE_UNIT for `()`, MAIN_SHAPE_SPAN for a Ritz-native param list,
-# MAIN_SHAPE_C for C's refused `(argc: i32, argv: **u8[, envp: **u8])`,
-# MAIN_SHAPE_NONE for anything else (ritz0's shape()).
-pub fn main_abi_shape(f: *FnDef) -> i32
+# The shape of `f`'s params, or None for any other list (ritz0's shape()).
+pub fn main_abi_shape(f: *FnDef) -> Option<MainShape>
     var n: i32 = 0
     var all_span: i32 = 1
     var p: *Param = f.params
@@ -82,17 +81,17 @@ pub fn main_abi_shape(f: *FnDef) -> i32
         n += 1
         p = p.next
     if n == 0
-        return MAIN_SHAPE_UNIT
+        return Some(MainShape.Unit)
     if all_span == 1 and n <= 2
-        return MAIN_SHAPE_SPAN
+        return Some(MainShape.Span)
     if (n == 2 or n == 3) and f.params.param_type == TypeKind.I32
         var q: *Param = f.params.next
         while q != null
             if ma_is_ptr_ptr_u8(q) == 0
-                return MAIN_SHAPE_NONE
+                return None
             q = q.next
-        return MAIN_SHAPE_C
-    MAIN_SHAPE_NONE
+        return Some(MainShape.C)
+    None
 
 # This file's own `main` (the first top-level fn of that name), or null.
 # Called on the input file's module before its imports merge, as ritz0's
@@ -109,22 +108,34 @@ pub fn main_abi_find(m: *Module) -> *FnDef
 # `file:line:col: error: <msg>` (ritz0's check_main).  Returns the count.
 pub fn main_abi_check(ctx: *ParseCtx, f: *FnDef, path: StrView) -> bool
     let at: SrcSpan = diag_span(f.line, f.col)
-    let kind: i32 = main_abi_shape(f)
     # A written `fn main(..) = extern` is ritz0's is_decl; ritz1 has no
     # separate `extern fn` spelling, so fn_is_decl covers both.
-    if kind == MAIN_SHAPE_NONE or f.type_params != null or fn_is_decl(ctx, f)
-        diag_error(path, at, "`main` must take `()`, `(args: Span<StrView>)` or `(args: Span<StrView>, env: Span<StrView>)`")
+    let shape: MainShape = match main_abi_shape(f)
+        Some(k) => k
+        None =>
+            ma_shape_error(path, at)
+            return true
+    if f.type_params != null or fn_is_decl(ctx, f)
+        ma_shape_error(path, at)
         return true
-    if kind == MAIN_SHAPE_C
-        diag_error(path, at, "`main` takes `Span<StrView>`, not C's `argc`/`argv`: write `pub fn main(args: Span<StrView>)`")
-        return true
+    match shape
+        C =>
+            diag_error(path, at, "`main` takes `Span<StrView>`, not C's `argc`/`argv`: write `pub fn main(args: Span<StrView>)`")
+            return true
+        Span | Unit => pass
     if f.return_type != TypeKind.Void and f.return_type != TypeKind.I32
         diag_error(path, at, "`main` must return `i32` or nothing")
         return true
-    if kind == MAIN_SHAPE_SPAN and not f.is_pub
-        diag_error(path, at, "`main` taking `Span<StrView>` must be `pub`: write `pub fn main(...)`")
-        return true
+    match shape
+        Span =>
+            if not f.is_pub
+                diag_error(path, at, "`main` taking `Span<StrView>` must be `pub`: write `pub fn main(...)`")
+                return true
+        C | Unit => pass
     false
+
+fn ma_shape_error(path: StrView, at: SrcSpan)
+    diag_error(path, at, "`main` must take `()`, `(args: Span<StrView>)` or `(args: Span<StrView>, env: Span<StrView>)`")
 
 # ritz0's MSG_CALL: once main took the adapter, `main` is the
 # adapter's (argc, argv, envp), so call_check's cc_adapted_main refuses a
@@ -133,7 +144,13 @@ pub fn main_abi_call_msg() -> StrView
     "`main` is the program's entry point and cannot be called"
 
 pub fn main_abi_needs_adapter(f: *FnDef) -> i32
-    (main_abi_shape(f) == MAIN_SHAPE_SPAN or f.return_type == TypeKind.Void) as i32
+    let span: bool = match main_abi_shape(f)
+        Some(k) =>
+            match k
+                Span => true
+                C | Unit => false
+        None => false
+    (span or f.return_type == TypeKind.Void) as i32
 
 fn ma_param_count(f: *FnDef) -> i32
     var n: i32 = 0

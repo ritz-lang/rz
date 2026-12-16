@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import ritz1_text_ratchet as rt
+from case_table import assert_rows
 
 pytestmark = pytest.mark.unit
 
@@ -300,11 +301,13 @@ def _signature(text: str, fn: str) -> str | None:
     return next((line for line in text.splitlines() if pat.match(line)), None)
 
 
-@pytest.mark.parametrize("module,fn", [(m, f) for m, fns in SPELLING_TABLES.items() for f in fns])
-def test_a_spelling_table_takes_and_returns_a_view(module, fn):
-    sig = _signature((rt.DEFAULT_SRC / f"{module}.ritz").read_text(), fn)
-    assert sig is not None, f"{module}.{fn} is gone"
-    assert "*u8" not in sig
+def test_a_spelling_table_takes_and_returns_a_view():
+    def check(module, fn):
+        sig = _signature((rt.DEFAULT_SRC / f"{module}.ritz").read_text(), fn)
+        assert sig is not None, f"{module}.{fn} is gone"
+        assert "*u8" not in sig
+
+    assert_rows(check, [(f"{m}-{f}", (m, f)) for m, fns in SPELLING_TABLES.items() for f in fns])
 
 
 def test_no_c_string_is_measured_back_into_a_spelling():

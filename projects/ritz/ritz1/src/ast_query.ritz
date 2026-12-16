@@ -415,8 +415,7 @@ pub fn user_enum_tuple_field(ctx: *ParseCtx, name_sv: StrView, sel: i32) -> *Str
     var k: i32 = sel / VARIANT_FIELD_STRIDE
     if vi >= enum_variant_count(ctx, ei)
         return null
-    let kind: i32 = enum_variant_kind(ctx, ei, vi)
-    if kind != ENUM_VARIANT_TUPLE and kind != ENUM_VARIANT_STRUCT
+    if not enum_variant_kind(ctx, ei, vi).has_payload()
         return null
     var f: *StructField = enum_variant_fields(ctx, ei, vi)
     while f != null and k > 0
@@ -439,16 +438,9 @@ pub fn user_variant_ctor_enum(ctx: *ParseCtx, e: *Expr) -> StrView
         Some(v) => at = v
         None => return strview_empty()
     let ei: i32 = at.enum_idx
-    let kind: i32 = enum_variant_kind(ctx, ei, at.variant)
-    if kind == ENUM_VARIANT_UNIT
-        if e.args != null
-            return strview_empty()
-    else if kind == ENUM_VARIANT_TUPLE or kind == ENUM_VARIANT_STRUCT
-        # One value per field, `Rect(w, h)`, a struct variant's
-        # positionally; emit_variant_build checks the count, located.
-        if e.args == null
-            return strview_empty()
-    else
+    # A payload variant takes one value per field, `Rect(w, h)`, a struct
+    # variant's positionally; emit_variant_build checks the count, located.
+    if enum_variant_kind(ctx, ei, at.variant).has_payload() != (e.args != null)
         return strview_empty()
     enum_name_at(ctx, ei)
 
@@ -509,51 +501,58 @@ pub fn ret_ref_scalar_pointee(f: *FnDef) -> TypeKind
 
 # The volatile and atomic memory builtins (LANGUAGE_SPEC §18.4-§18.5);
 # emitter_core lowers them.
-const MEM_VOLATILE_LOAD: i32 = 1
-const MEM_VOLATILE_STORE: i32 = 2
-const MEM_ATOMIC_LOAD: i32 = 3
-const MEM_ATOMIC_STORE: i32 = 4
-const MEM_ATOMIC_XCHG: i32 = 5
-const MEM_ATOMIC_CMPXCHG: i32 = 6
-const MEM_ATOMIC_ADD: i32 = 7
-const MEM_ATOMIC_SUB: i32 = 8
-const MEM_ATOMIC_AND: i32 = 9
-const MEM_ATOMIC_OR: i32 = 10
-const MEM_ATOMIC_XOR: i32 = 11
-const MEM_FENCE: i32 = 12
+pub enum MemBuiltin
+    VolatileLoad
+    VolatileStore
+    AtomicLoad
+    AtomicStore
+    AtomicXchg
+    AtomicCmpxchg
+    AtomicAdd
+    AtomicSub
+    AtomicAnd
+    AtomicOr
+    AtomicXor
+    Fence
+
+impl MemBuiltin
+    # How many arguments it takes.
+    pub fn arity(self: MemBuiltin) -> i32
+        match self
+            Fence => 0
+            VolatileLoad | AtomicLoad => 1
+            AtomicCmpxchg => 3
+            VolatileStore | AtomicStore => 2
+            AtomicXchg | AtomicAdd | AtomicSub | AtomicAnd | AtomicOr | AtomicXor => 2
+
+    # True for the stores and the fence, which yield no value.
+    pub fn is_void(self: MemBuiltin) -> bool
+        match self
+            VolatileStore | AtomicStore | Fence => true
+            VolatileLoad | AtomicLoad | AtomicCmpxchg => false
+            AtomicXchg | AtomicAdd | AtomicSub | AtomicAnd | AtomicOr | AtomicXor => false
 
 # `needs_drop<T>()`: a compile-time bool, true when T is move-only
 # (LANGUAGE_SPEC §7.10). Reserved, like sizeof; ritz0 says the same.
 pub const NEEDS_DROP: StrView = "needs_drop"
 pub const NEEDS_DROP_SHAPE: StrView = "needs_drop takes one type argument and no arguments: needs_drop<T>()"
 
-# The MEM_* id of a builtin name, 0 for any other name.
-pub fn mem_builtin_id(name_sv: StrView) -> i32
-    if name_sv.eq("volatile_load")
-        return MEM_VOLATILE_LOAD
-    if name_sv.eq("volatile_store")
-        return MEM_VOLATILE_STORE
-    if name_sv.eq("atomic_load")
-        return MEM_ATOMIC_LOAD
-    if name_sv.eq("atomic_store")
-        return MEM_ATOMIC_STORE
-    if name_sv.eq("atomic_xchg")
-        return MEM_ATOMIC_XCHG
-    if name_sv.eq("atomic_cmpxchg")
-        return MEM_ATOMIC_CMPXCHG
-    if name_sv.eq("atomic_fetch_add")
-        return MEM_ATOMIC_ADD
-    if name_sv.eq("atomic_fetch_sub")
-        return MEM_ATOMIC_SUB
-    if name_sv.eq("atomic_fetch_and")
-        return MEM_ATOMIC_AND
-    if name_sv.eq("atomic_fetch_or")
-        return MEM_ATOMIC_OR
-    if name_sv.eq("atomic_fetch_xor")
-        return MEM_ATOMIC_XOR
-    if name_sv.eq("fence")
-        return MEM_FENCE
-    0
+# The memory builtin `name_sv` names, or None for any other name.
+pub fn mem_builtin_of(name_sv: StrView) -> Option<MemBuiltin>
+    match name_sv
+        "volatile_load" => Some(MemBuiltin.VolatileLoad)
+        "volatile_store" => Some(MemBuiltin.VolatileStore)
+        "atomic_load" => Some(MemBuiltin.AtomicLoad)
+        "atomic_store" => Some(MemBuiltin.AtomicStore)
+        "atomic_xchg" => Some(MemBuiltin.AtomicXchg)
+        "atomic_cmpxchg" => Some(MemBuiltin.AtomicCmpxchg)
+        "atomic_fetch_add" => Some(MemBuiltin.AtomicAdd)
+        "atomic_fetch_sub" => Some(MemBuiltin.AtomicSub)
+        "atomic_fetch_and" => Some(MemBuiltin.AtomicAnd)
+        "atomic_fetch_or" => Some(MemBuiltin.AtomicOr)
+        "atomic_fetch_xor" => Some(MemBuiltin.AtomicXor)
+        "fence" => Some(MemBuiltin.Fence)
+        _ => None
 
 # =============================================================================
 # Builtin constants (kept out of emitter_core so the check modules
@@ -757,13 +756,13 @@ struct LocalVar
     # A local declared `: bool`. emit_var_decl stores bools
     # in an i64 slot, so the chain alone cannot say (its kind is TypeKind.I64).
     is_bool: bool
-    # Refinement bits, see LV_BK_*.
+    # Refinement bits, see LV_BK_*_BIT.
     bk: i32
     # A `let` binding (set by emit_stmt from Stmt.var_is_let).
     # add_local_full clears it, so a `var`, param, range loop or match binding
     # that shadows a `let` is mutable.  See let_check.ritz.
     is_let: bool
-    # Binding-mode bits, see LV_LENT_*.
+    # Binding-mode bits, see LV_LENT_*_BIT.
     lent: i32
     # 1 when the binding certainly holds no fn value;
     # NOT_FN_PENDING while its own initialiser is emitted.
@@ -777,57 +776,57 @@ struct LocalVar
     place: i32
 
 # `bk` bits.
-const LV_BK_UNSURE: i32 = 1
-const LV_BK_PTR: i32 = 2
+const LV_BK_UNSURE_BIT: i32 = 1
+const LV_BK_PTR_BIT: i32 = 2
 # Lent bits.
-const LV_LENT: i32 = 1
-const LV_LENT_HOLDS_PTR: i32 = 2
-const LV_LENT_SELF: i32 = 4
+const LV_LENT_BIT: i32 = 1
+const LV_LENT_HOLDS_PTR_BIT: i32 = 2
+const LV_LENT_SELF_BIT: i32 = 4
 
 pub fn lv_bk_unsure(v: *LocalVar) -> bool
-    ((v.bk & LV_BK_UNSURE) != 0)
+    ((v.bk & LV_BK_UNSURE_BIT) != 0)
 
 pub fn lv_bk_ptr(v: *LocalVar) -> bool
-    ((v.bk & LV_BK_PTR) != 0)
+    ((v.bk & LV_BK_PTR_BIT) != 0)
 
 pub fn lv_set_bk_unsure(v: *LocalVar, x: i32)
     if x != 0
-        v.bk = v.bk | LV_BK_UNSURE
+        v.bk = v.bk | LV_BK_UNSURE_BIT
     else
-        v.bk = v.bk & (0 - 1 - LV_BK_UNSURE)
+        v.bk = v.bk & (0 - 1 - LV_BK_UNSURE_BIT)
 
 pub fn lv_set_bk_ptr(v: *LocalVar, x: i32)
     if x != 0
-        v.bk = v.bk | LV_BK_PTR
+        v.bk = v.bk | LV_BK_PTR_BIT
     else
-        v.bk = v.bk & (0 - 1 - LV_BK_PTR)
+        v.bk = v.bk & (0 - 1 - LV_BK_PTR_BIT)
 
 pub fn lv_is_lent(v: *LocalVar) -> i32
-    ((v.lent & LV_LENT) != 0) as i32
+    ((v.lent & LV_LENT_BIT) != 0) as i32
 
 pub fn lv_holds_lent_ptr(v: *LocalVar) -> i32
-    ((v.lent & LV_LENT_HOLDS_PTR) != 0) as i32
+    ((v.lent & LV_LENT_HOLDS_PTR_BIT) != 0) as i32
 
 pub fn lv_is_lent_self(v: *LocalVar) -> i32
-    ((v.lent & LV_LENT_SELF) != 0) as i32
+    ((v.lent & LV_LENT_SELF_BIT) != 0) as i32
 
 pub fn lv_set_is_lent(v: *LocalVar, x: i32)
     if x != 0
-        v.lent = v.lent | LV_LENT
+        v.lent = v.lent | LV_LENT_BIT
     else
-        v.lent = v.lent & (0 - 1 - LV_LENT)
+        v.lent = v.lent & (0 - 1 - LV_LENT_BIT)
 
 pub fn lv_set_holds_lent_ptr(v: *LocalVar, x: i32)
     if x != 0
-        v.lent = v.lent | LV_LENT_HOLDS_PTR
+        v.lent = v.lent | LV_LENT_HOLDS_PTR_BIT
     else
-        v.lent = v.lent & (0 - 1 - LV_LENT_HOLDS_PTR)
+        v.lent = v.lent & (0 - 1 - LV_LENT_HOLDS_PTR_BIT)
 
 pub fn lv_set_is_lent_self(v: *LocalVar, x: i32)
     if x != 0
-        v.lent = v.lent | LV_LENT_SELF
+        v.lent = v.lent | LV_LENT_SELF_BIT
     else
-        v.lent = v.lent & (0 - 1 - LV_LENT_SELF)
+        v.lent = v.lent & (0 - 1 - LV_LENT_SELF_BIT)
 
 pub fn lv_has_place(v: *LocalVar) -> bool
     v.place != 0
@@ -976,7 +975,7 @@ pub fn lv_pointee_type(v: *LocalVar) -> TypeKind
 pub fn lv_inner_pointee_type(v: *LocalVar) -> i32
     tr_var_inner_pointee(v.ty)
 
-pub fn lv_inner_ref(v: *LocalVar) -> i32
+pub fn lv_inner_ref(v: *LocalVar) -> InnerRef
     tr_inner_ref(v.ty)
 
 # The fn signature of the local's type (was LocalVar.fn_sig).
@@ -1183,7 +1182,7 @@ pub fn lv_set_inner_pointee_type(v: *LocalVar, k: i32)
     else
         tr_set_slot(slot.pointee.pointee, k)
 
-pub fn lv_set_inner_ref(v: *LocalVar, r: i32)
+pub fn lv_set_inner_ref(v: *LocalVar, r: InnerRef)
     if v.ty != null
         v.ty.inner_ref = r
 
@@ -1325,13 +1324,7 @@ pub fn user_variant_ctor_miscounted(ctx: *ParseCtx, e: *Expr) -> Option<VariantA
     if e == null or e.kind != ExprKind.Call
         return None
     let at: VariantAt = enum_of_variant_unique(ctx, e.func_name).unique()?
-    let kind: i32 = enum_variant_kind(ctx, at.enum_idx, at.variant)
-    var miscounted: bool = false
-    if kind == ENUM_VARIANT_UNIT
-        miscounted = e.args != null
-    else if kind == ENUM_VARIANT_TUPLE or kind == ENUM_VARIANT_STRUCT
-        miscounted = e.args == null
-    if not miscounted
+    if enum_variant_kind(ctx, at.enum_idx, at.variant).has_payload() == (e.args != null)
         return None
     Some(at)
 
@@ -1624,7 +1617,7 @@ pub fn ptr_ptr_ident_levels(slot: i32) -> i32
 # declaration is tracked), and not a qualified `C.G` (no span of its own).
 # The emitter binds by it and Sema types the binding by it, so they agree.
 pub fn arm_binds_enum_value(ctx: *ParseCtx, arm: *MatchArm, enum_name_sv: StrView) -> bool
-    if arm.pattern_kind != PAT_IDENT or arm.pattern_span.line == 0
+    if arm.pattern_kind != PatKind.Ident or arm.pattern_span.line == 0
         return false
     let name: StrView = arm.pattern_name
     # A monomorphised `E$T` is declared as `E`.

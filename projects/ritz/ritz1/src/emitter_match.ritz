@@ -435,8 +435,11 @@ fn instance_ctor_arm_type(s: *EmitterState, e: *Expr) -> StrView
             inst = slot_instance_variant(s, func_name_sv(e))
             match inst
                 Some(at) =>
-                    let kind: i32 = enum_variant_kind(s.sym.mono.pctx, at.enum_idx, at.variant)
-                    if not ((kind == ENUM_VARIANT_UNIT and e.args == null) or (kind == ENUM_VARIANT_TUPLE and e.args != null and e.args.next == null))
+                    let one_value: bool = match enum_variant_kind(s.sym.mono.pctx, at.enum_idx, at.variant)
+                        Unit => e.args == null
+                        Tuple => e.args != null and e.args.next == null
+                        Struct => false
+                    if not one_value
                         return no_name()
                 None => pass
         ExprKind.Ident =>
@@ -447,7 +450,7 @@ fn instance_ctor_arm_type(s: *EmitterState, e: *Expr) -> StrView
             inst = slot_instance_variant(s, ident_sv(e))
             match inst
                 Some(at) =>
-                    if enum_variant_kind(s.sym.mono.pctx, at.enum_idx, at.variant) != ENUM_VARIANT_UNIT
+                    if enum_variant_kind(s.sym.mono.pctx, at.enum_idx, at.variant) != VariantShape.Unit
                         return no_name()
                 None => pass
         _ => pass
@@ -767,7 +770,7 @@ fn lent_payload_scalar(s: *EmitterState, arm: *MatchArm, enum_name: StrView, sel
 # Bind the payload binding `arm` has selected (arm_select_bind), as a local
 # of the field's type for the rest of the arm.
 fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_slot: i32, enum_name: StrView)
-    if arm.pattern_inner_kind != PAT_IDENT or arm.pattern_inner_name.len <= 0
+    if arm.pattern_inner_kind != PatKind.Ident or arm.pattern_inner_name.len <= 0
         return
     let is_wildcard_name: bool = arm.pattern_inner_name.len == 1 and *arm.pattern_inner_name.ptr == '_'
     if is_wildcard_name
@@ -876,7 +879,7 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
         bool_note_binding(s, payload_bool_kind(s, arm, enum_name))
 
 # Emit match body, returning (result_reg, exit_label) via MatchResult slot.
-# For PAT_VARIANT arms with PAT_IDENT inner (e.g. `Ok(v) => v`), the inner
+# For PatKind.Variant arms with PatKind.Ident inner (e.g. `Ok(v) => v`), the inner
 # name is bound to the extracted payload for the duration of the arm body,
 # then popped via (s.fcx.locals.len() as i32) rollback.
 fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_slot: i32, enum_name: StrView, result: *MatchResult, arm_index: i32, end_label: i32)
@@ -888,7 +891,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
 
     # Bind variant payload to inner pattern name on `Constructor(binding)`;
     # every binding of `V(a, b, ..)`, each field at its offset.
-    if arm.pattern_kind == PAT_VARIANT
+    if arm.pattern_kind == PatKind.Variant
         if user_arm_arity_ok(s, arm, enum_name)
             let nb: i32 = arm_bind_count(arm)
             for k in 0..nb
@@ -899,7 +902,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     # A catch-all name over a scalar (`other => other + 1`) binds the
     # scrutinee, as in ritz0 (LANGUAGE_SPEC §8.2).  Not a const (that arm
     # compares) and not `None` (the tagged-enum null test above).
-    if arm.pattern_kind == PAT_IDENT and unnamed(enum_name)
+    if arm.pattern_kind == PatKind.Ident and unnamed(enum_name)
         if s.fcx.match_scrut_str == 1
             # a name over a StrView binds the StrView.
             let str_reg: i32 = next_reg(s)
@@ -922,7 +925,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     # the scrutinee too (§8.2): a copy of the `%E` value, so a repr enum's
     # `other as i32` sees a discriminant naming no variant.  ritz0's twin is
     # `binds_scrutinee` in _emit_enum_match.
-    if arm.pattern_kind == PAT_IDENT and not unnamed(enum_name)
+    if arm.pattern_kind == PatKind.Ident and not unnamed(enum_name)
         let binds_value: bool = arm_binds_enum_value(s.sym.mono.pctx, arm, enum_name)
         if binds_value
             let enum_bind: i32 = next_reg(s)
@@ -1137,7 +1140,7 @@ fn match_arm_array_into(s: *EmitterState, arm: *MatchArm, into: *ArrayInto)
 
 # Emit one arm's condition + body.  `scrut_slot` is an alloca holding the
 # scrutinee struct (when enum_name is non-null), or 0 for scalar scrutinees.
-# does the StrView in `scrut_reg` equal a PAT_STR arm's bytes?
+# does the StrView in `scrut_reg` equal a PatKind.Str arm's bytes?
 # The length first: unequal, it branches to `miss` (the next arm); equal, a
 # block compares every byte, none past the end, and its i1 is returned for
 # emit_match_arm's branch.  ritz0's twin is _emit_strview_match.
@@ -1178,55 +1181,54 @@ fn emit_pattern_test(s: *EmitterState, pat: *MatchArm, scrut_reg: i32, scrut_slo
     var cond_reg: i32 = 0
     let is_enum_match: bool = not unnamed(enum_name)
 
-    if pat.pattern_kind == PAT_INT_LIT or pat.pattern_kind == PAT_CHAR or pat.pattern_kind == PAT_BOOL
-        cond_reg = next_reg(s)
-        format_into(s, "  %.{cond_reg} = icmp eq i64 %.{scrut_reg}, {pat.pattern_int}\n")
-    else if pat.pattern_kind == PAT_STR
-        cond_reg = emit_str_pattern_test(s, pat, scrut_reg, miss)
-    else if pat.pattern_kind == PAT_WILDCARD
-        *always = 1
-    else if pat.pattern_kind == PAT_IDENT
-        # Ident pattern — unit variant (None/Err/Light/Dark) or a binding.
-        # First try the user-enum tracker so user-declared variants resolve
-        # to their proper tag index; fall back to None/Err special-casing
-        # for tagged enums; otherwise treat as a binding (*always).
-        if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
-            let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
-            if user_idx >= 0
-                cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
-        if cond_reg == 0 and arm_name(pat).eq("None")
-            # "None": null variant → tag != 0
-            if is_enum_match
-                cond_reg = emit_variant_tag_check(s, scrut_slot, enum_name, false)
-            else
-                cond_reg = emit_variant_tag_check_i64(s, scrut_reg, false)
-        # A constant pattern (LANGUAGE_SPEC §8.2): a name that
-        # is an integer const compares, as ritz0 does; any other binds.
-        if cond_reg == 0 and not is_enum_match
-            let ce: *ConstEntry = find_const_entry(s, arm_name(pat))
-            if ce != null and is_int_const_type(ce.const_type)
-                cond_reg = next_reg(s)
-                format_into(s, "  %.{cond_reg} = icmp eq i64 %.{scrut_reg}, {ce.value}\n")
-        if cond_reg == 0
+    match pat.pattern_kind
+        IntLit | Char | Bool =>
+            cond_reg = next_reg(s)
+            format_into(s, "  %.{cond_reg} = icmp eq i64 %.{scrut_reg}, {pat.pattern_int}\n")
+        Str =>
+            cond_reg = emit_str_pattern_test(s, pat, scrut_reg, miss)
+        Wildcard =>
             *always = 1
-    else if pat.pattern_kind == PAT_VARIANT
-        # User-declared enum: look up the variant's tag index from the
-        # parser's enum tracker (Shade.Light=0, Shade.Dark=1).  Falls back
-        # to the binary Some/Ok-vs-None/Err mapping for tagged enums.
-        if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
-            let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
-            if user_idx >= 0
-                cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
-            else
+        Ident =>
+            # Ident pattern — unit variant (None/Err/Light/Dark) or a binding.
+            # First try the user-enum tracker so user-declared variants resolve
+            # to their proper tag index; fall back to None/Err special-casing
+            # for tagged enums; otherwise treat as a binding (*always).
+            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
+                let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
+                if user_idx >= 0
+                    cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
+            if cond_reg == 0 and arm_name(pat).eq("None")
+                # "None": null variant → tag != 0
+                if is_enum_match
+                    cond_reg = emit_variant_tag_check(s, scrut_slot, enum_name, false)
+                else
+                    cond_reg = emit_variant_tag_check_i64(s, scrut_reg, false)
+            # A constant pattern (LANGUAGE_SPEC §8.2): a name that
+            # is an integer const compares, as ritz0 does; any other binds.
+            if cond_reg == 0 and not is_enum_match
+                let ce: *ConstEntry = find_const_entry(s, arm_name(pat))
+                if ce != null and is_int_const_type(ce.const_type)
+                    cond_reg = next_reg(s)
+                    format_into(s, "  %.{cond_reg} = icmp eq i64 %.{scrut_reg}, {ce.value}\n")
+            if cond_reg == 0
                 *always = 1
-        else
-            let tag_one: bool = variant_is_tag_one(arm_name(pat))
-            if is_enum_match
-                cond_reg = emit_variant_tag_check(s, scrut_slot, enum_name, tag_one)
+        Variant =>
+            # User-declared enum: look up the variant's tag index from the
+            # parser's enum tracker (Shade.Light=0, Shade.Dark=1).  Falls back
+            # to the binary Some/Ok-vs-None/Err mapping for tagged enums.
+            if is_enum_match and is_enum_type(s.sym.mono.pctx, enum_name) == 1
+                let user_idx: i32 = enum_variant_index(s.sym.mono.pctx, enum_name, arm_name(pat)).unwrap_or(-1)
+                if user_idx >= 0
+                    cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
+                else
+                    *always = 1
             else
-                cond_reg = emit_variant_tag_check_i64(s, scrut_reg, tag_one)
-    else
-        *always = 1
+                let tag_one: bool = variant_is_tag_one(arm_name(pat))
+                if is_enum_match
+                    cond_reg = emit_variant_tag_check(s, scrut_slot, enum_name, tag_one)
+                else
+                    cond_reg = emit_variant_tag_check_i64(s, scrut_reg, tag_one)
 
     cond_reg
 
@@ -1291,7 +1293,7 @@ pub fn emit_enum_to_int(s: *EmitterState, cast: *Expr, raw_reg: i32) -> Option<E
     let en: StrView = enum_name_view(s.sym.mono.pctx, ei)
     let n: i32 = enum_variant_count(s.sym.mono.pctx, ei)
     for vi in 0..n
-        if enum_variant_kind(s.sym.mono.pctx, ei, vi) != ENUM_VARIANT_UNIT
+        if enum_variant_kind(s.sym.mono.pctx, ei, vi) != VariantShape.Unit
             var vf: *StructField = enum_variant_fields(s.sym.mono.pctx, ei, vi)
             diag_error_at(emitter_error_file(), cast.span)
             eprints("cannot convert enum '")
@@ -1493,7 +1495,7 @@ fn match_arms_enum_arm(s: *EmitterState, scr: *Expr, arms: *MatchArm) -> *MatchA
         return null
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_VARIANT or arm.pattern_kind == PAT_IDENT
+        if arm.pattern_kind == PatKind.Variant or arm.pattern_kind == PatKind.Ident
             if user_enum_declares(s.sym.mono.pctx, arm.pattern_name)
                 return arm
         arm = arm.next
@@ -1714,9 +1716,9 @@ fn match_gap_end(s: *EmitterState, count: i32)
 
 # A name that is an integer const compares (§8.2, as emit_match_arm reads it).
 fn match_arm_is_catch_all(s: *EmitterState, arm: *MatchArm) -> bool
-    if arm.pattern_kind == PAT_WILDCARD
+    if arm.pattern_kind == PatKind.Wildcard
         return true
-    if arm.pattern_kind != PAT_IDENT
+    if arm.pattern_kind != PatKind.Ident
         return false
     if s.fcx.match_scrut_str == 1   # an integer const tests only an integer
         return true
@@ -1728,7 +1730,7 @@ fn match_arms_name(arms: *MatchArm, name: StrView) -> bool
     var arm: *MatchArm = arms
     var pat: *MatchArm = arms
     while pat != null
-        if pat.pattern_kind == PAT_IDENT or pat.pattern_kind == PAT_VARIANT
+        if pat.pattern_kind == PatKind.Ident or pat.pattern_kind == PatKind.Variant
             if arm_name(pat).eq(name)
                 return true
         pat = arm_pattern_next(@arm, pat)
@@ -1739,9 +1741,9 @@ fn match_arms_name(arms: *MatchArm, name: StrView) -> bool
 fn match_check_enum(s: *EmitterState, arms: *MatchArm, ei: i32, line: i32, col: i32)
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_WILDCARD
+        if arm.pattern_kind == PatKind.Wildcard
             return
-        if arm.pattern_kind == PAT_IDENT and not enum_declares_variant(s.sym.mono.pctx, ei, arm_name(arm))
+        if arm.pattern_kind == PatKind.Ident and not enum_declares_variant(s.sym.mono.pctx, ei, arm_name(arm))
             return
         arm = arm.next
     var count: i32 = 0
@@ -1759,7 +1761,7 @@ fn match_check_bool(s: *EmitterState, arms: *MatchArm, line: i32, col: i32)
     while pat != null
         if match_arm_is_catch_all(s, pat)
             return
-        if pat.pattern_kind == PAT_BOOL
+        if pat.pattern_kind == PatKind.Bool
             if pat.pattern_int == 1
                 has_true = true
             else
@@ -1790,7 +1792,7 @@ const MATCH_RESULT: i32 = 2
 fn match_arms_builtin(arms: *MatchArm) -> i32
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_VARIANT or arm.pattern_kind == PAT_IDENT
+        if arm.pattern_kind == PatKind.Variant or arm.pattern_kind == PatKind.Ident
             if arm_name(arm).eq("Some") or arm_name(arm).eq("None")
                 return MATCH_OPTION
             if arm_name(arm).eq("Ok") or arm_name(arm).eq("Err")
@@ -1802,9 +1804,9 @@ fn match_arms_builtin(arms: *MatchArm) -> i32
 fn match_check_pair(s: *EmitterState, arms: *MatchArm, a: StrView, b: StrView, line: i32, col: i32)
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_WILDCARD
+        if arm.pattern_kind == PatKind.Wildcard
             return
-        if arm.pattern_kind == PAT_IDENT
+        if arm.pattern_kind == PatKind.Ident
             if not arm_name(arm).eq(a) and not arm_name(arm).eq(b)
                 return
         arm = arm.next
@@ -1851,7 +1853,7 @@ fn match_refuse_arm_names(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i
     var arm: *MatchArm = arms
     while arm != null
         # A qualified `E.V` has no span: it is always a variant.
-        if arm.pattern_kind == PAT_IDENT and arm.pattern_span.line > 0 and not match_arm_name_tests(s, arm, ei, builtin)
+        if arm.pattern_kind == PatKind.Ident and arm.pattern_span.line > 0 and not match_arm_name_tests(s, arm, ei, builtin)
             let kind: i32 = binder_module_value_kind(s.sym.mono.pctx, arm_name(arm))
             if kind != BINDER_NONE
                 let at: SrcSpan = arm.pattern_span
@@ -1872,9 +1874,9 @@ fn match_refuse_arm_names(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i
 
 # True when `arm` names a variant: a payload pattern, or a qualified unit one.
 fn match_arm_names_a_variant(arm: *MatchArm) -> bool
-    if arm.pattern_kind == PAT_VARIANT
+    if arm.pattern_kind == PatKind.Variant
         return true
-    arm.pattern_kind == PAT_IDENT and arm.pattern_span.line == 0 and arm.head_span.line > 0
+    arm.pattern_kind == PatKind.Ident and arm.pattern_span.line == 0 and arm.head_span.line > 0
 
 # How many arms named a variant enum `name` doesn't declare, each said at its
 # pattern.  `name` is the scrutinee's own, maybe an instantiation (`Option$i64`).
@@ -1929,15 +1931,18 @@ fn match_refuse_or_alternatives(s: *EmitterState, arms: *MatchArm, ei: i32, buil
         if arm.or_next == null
             alt = null
         while alt != null
-            if alt.pattern_kind == PAT_WILDCARD
-                match_report_at(s, alt.head_span, "`_` can't be an alternative of an or-pattern: it matches everything; give it an arm of its own\n", "  ; ERROR: `_` in an or-pattern\n")
-                refused = refused + 1
-            else if alt.pattern_kind == PAT_VARIANT
-                match_report_at(s, alt.head_span, "an or-pattern alternative can't have a payload list: give that variant an arm of its own\n", "  ; ERROR: a payload list in an or-pattern\n")
-                refused = refused + 1
-            else if alt.pattern_kind == PAT_IDENT and alt.pattern_span.line > 0 and not match_arm_name_tests(s, alt, ei, builtin)
-                match_report_at(s, alt.head_span, "an or-pattern can't bind a name: each alternative is a literal, a const or a variant\n", "  ; ERROR: a binding in an or-pattern\n")
-                refused = refused + 1
+            match alt.pattern_kind
+                Wildcard =>
+                    match_report_at(s, alt.head_span, "`_` can't be an alternative of an or-pattern: it matches everything; give it an arm of its own\n", "  ; ERROR: `_` in an or-pattern\n")
+                    refused = refused + 1
+                Variant =>
+                    match_report_at(s, alt.head_span, "an or-pattern alternative can't have a payload list: give that variant an arm of its own\n", "  ; ERROR: a payload list in an or-pattern\n")
+                    refused = refused + 1
+                Ident =>
+                    if alt.pattern_span.line > 0 and not match_arm_name_tests(s, alt, ei, builtin)
+                        match_report_at(s, alt.head_span, "an or-pattern can't bind a name: each alternative is a literal, a const or a variant\n", "  ; ERROR: a binding in an or-pattern\n")
+                        refused = refused + 1
+                IntLit | Bool | Str | Char => pass
             alt = alt.or_next
         arm = arm.next
     refused
@@ -1959,8 +1964,7 @@ fn match_variant_field_count(ctx: *ParseCtx, ei: i32, builtin: i32, name: StrVie
     for vi in 0..enum_variant_count(ctx, ei)
         let vname: StrView = enum_variant_name(ctx, ei, vi)
         if name.eq(vname)
-            let kind: i32 = enum_variant_kind(ctx, ei, vi)
-            if kind == ENUM_VARIANT_UNIT
+            if not enum_variant_kind(ctx, ei, vi).has_payload()
                 return Some(0)
             # a tuple variant has as many as it declares too.
             var n: i32 = 0
@@ -1979,7 +1983,7 @@ fn match_refuse_field_counts(s: *EmitterState, arms: *MatchArm, ei: i32, builtin
     var refused: i32 = 0
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_VARIANT
+        if arm.pattern_kind == PatKind.Variant
             let has: i32 = match_variant_field_count(s.sym.mono.pctx, ei, builtin, arm_name(arm)).unwrap_or(-1)
             let lists: i32 = arm_bind_count(arm)
             if has >= 0 and has != lists
@@ -2019,9 +2023,9 @@ fn match_arms_test_same(s: *EmitterState, a: *MatchArm, b: *MatchArm, ei: i32, b
         if match_arm_is_variant(s, a, ei, builtin) == 0 or match_arm_is_variant(s, b, ei, builtin) == 0
             return false
         return arm_name(a).eq(arm_name(b))
-    if a.pattern_kind == PAT_BOOL or b.pattern_kind == PAT_BOOL
+    if a.pattern_kind == PatKind.Bool or b.pattern_kind == PatKind.Bool
         return a.pattern_kind == b.pattern_kind and a.pattern_int == b.pattern_int
-    if a.pattern_kind == PAT_STR or b.pattern_kind == PAT_STR
+    if a.pattern_kind == PatKind.Str or b.pattern_kind == PatKind.Str
         return a.pattern_kind == b.pattern_kind and arm_name(a).eq(arm_name(b))
     match match_arm_int_value(s, a)
         Some(va) =>
@@ -2032,7 +2036,7 @@ fn match_arms_test_same(s: *EmitterState, a: *MatchArm, b: *MatchArm, ei: i32, b
 
 # 1 when `arm` names a variant of the scrutinee's enum, whatever it binds.
 fn match_arm_is_variant(s: *EmitterState, arm: *MatchArm, ei: i32, builtin: i32) -> i32
-    if arm.pattern_kind != PAT_IDENT and arm.pattern_kind != PAT_VARIANT
+    if arm.pattern_kind != PatKind.Ident and arm.pattern_kind != PatKind.Variant
         return 0
     match_arm_name_tests(s, arm, ei, builtin) as i32
 
@@ -2040,9 +2044,9 @@ fn match_arm_is_variant(s: *EmitterState, arm: *MatchArm, ei: i32, builtin: i32)
 fn match_arm_int_value(s: *EmitterState, arm: *MatchArm) -> Option<i64>
     # A char pattern is an integer literal pattern (LARB R72): `'('`
     # and `40` are the same test, so one after the other is unreachable.
-    if arm.pattern_kind == PAT_INT_LIT or arm.pattern_kind == PAT_CHAR
+    if arm.pattern_kind == PatKind.IntLit or arm.pattern_kind == PatKind.Char
         return Some(arm.pattern_int)
-    if arm.pattern_kind == PAT_IDENT and not match_arm_is_catch_all(s, arm)
+    if arm.pattern_kind == PatKind.Ident and not match_arm_is_catch_all(s, arm)
         let ce: *ConstEntry = find_const_entry(s, arm.pattern_name)
         return Some(ce.value)
     None
@@ -2098,7 +2102,7 @@ fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i3
         var catch_all: bool = false
         var counts: i32 = 0
         if is_enum
-            catch_all = arm.pattern_kind == PAT_WILDCARD or (arm.pattern_kind == PAT_IDENT and match_arm_is_variant(s, arm, ei, builtin) == 0)
+            catch_all = arm.pattern_kind == PatKind.Wildcard or (arm.pattern_kind == PatKind.Ident and match_arm_is_variant(s, arm, ei, builtin) == 0)
         else
             catch_all = match_arm_is_catch_all(s, arm)
         # Every alternative counts once: a repeat was refused above.
@@ -2107,7 +2111,7 @@ fn match_check_reachable(s: *EmitterState, arms: *MatchArm, ei: i32, builtin: i3
             if is_enum
                 counts = counts + match_arm_is_variant(s, alt, ei, builtin)
             else
-                counts = counts + (is_bool == 1 and alt.pattern_kind == PAT_BOOL) as i32
+                counts = counts + (is_bool == 1 and alt.pattern_kind == PatKind.Bool) as i32
             alt = alt.or_next
         seen = seen + counts
         if catch_all or (total > 0 and seen == total)
@@ -2153,21 +2157,21 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
     if match_refuse_field_counts(s, arms, ei, builtin) > 0
         return
     # on a scalar no enum is in play, so a variant pattern (`Some(v)`,
-    # `R(v)`, a qualified `C.G`, which is the one PAT_IDENT with no
+    # `R(v)`, a qualified `C.G`, which is the one PatKind.Ident with no
     # pattern_span) tests nothing: `R(v)` took every value, as ritz0 dropped it.
     let scalar: bool = ei < 0 and builtin == 0 and (is_str or match_scrutinee_is_scalar(s, scrutinee) == 1)
     # Each alternative of an or-pattern is judged as an arm's pattern is.
     var arm: *MatchArm = arms
     var pat: *MatchArm = arms
     while pat != null
-        let qualified: bool = pat.pattern_kind == PAT_IDENT and pat.pattern_span.line == 0
+        let qualified: bool = pat.pattern_kind == PatKind.Ident and pat.pattern_span.line == 0
         # `mod.CONST =>` (angelo's `instructions.POP`) is module access,
         # refused at the arm (§15.3); the bare `CONST =>` compares.
         if qualified and pat.qualifier.ptr != null
             if is_module_item(s, pat.qualifier, pat.pattern_name)
                 emit_module_item_error(s, pat.qualifier, pat.pattern_name, pat.head_span.line, pat.head_span.col)
                 return
-        if scalar and (pat.pattern_kind == PAT_VARIANT or qualified)
+        if scalar and (pat.pattern_kind == PatKind.Variant or qualified)
             match_err_prefix(pat.head_span.line, pat.head_span.col)
             eprints("a variant pattern needs an enum scrutinee\n")
             format_into(s, "  ; ERROR: variant pattern on a non-enum scrutinee\n")
@@ -2177,25 +2181,25 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
         # scrutinee takes its pattern.  A wider integer, bool, StrView or
         # enum is an error at the pattern.  `s.fcx.match_scrut_int` is the
         # scrutinee's integer kind, or not TypeKind.U8 for every other type.
-        if pat.pattern_kind == PAT_CHAR and s.fcx.match_scrut_int != TypeKind.U8
+        if pat.pattern_kind == PatKind.Char and s.fcx.match_scrut_int != TypeKind.U8
             match_report_at(s, pat.head_span, "a character pattern needs a u8 scrutinee\n", "  ; ERROR: character pattern on a non-u8 scrutinee\n")
             return
         # a literal compares an integer, so on an enum (`5 =>` on a
         # `C` or an Option) it compared the `%C` aggregate to an i64.
         # a string arm compares a StrView, and a StrView only that.
-        if pat.pattern_kind == PAT_STR and not is_str
+        if pat.pattern_kind == PatKind.Str and not is_str
             match_report_at(s, pat.head_span, "a string pattern needs a StrView scrutinee\n", "  ; ERROR: string pattern on a non-StrView scrutinee\n")
             return
-        if pat.pattern_kind == PAT_INT_LIT and is_str
+        if pat.pattern_kind == PatKind.IntLit and is_str
             match_report_at(s, pat.head_span, "a literal pattern needs an integer scrutinee\n", "  ; ERROR: literal pattern on a StrView scrutinee\n")
             return
-        if pat.pattern_kind == PAT_INT_LIT and ei >= 0
+        if pat.pattern_kind == PatKind.IntLit and ei >= 0
             match_err_prefix(pat.head_span.line, pat.head_span.col)
             eprints("a literal pattern needs an integer scrutinee\n")
             format_into(s, "  ; ERROR: literal pattern on an enum scrutinee\n")
             s.diag.error_count = s.diag.error_count + 1
             return
-        if pat.pattern_kind == PAT_BOOL and is_bool == 0
+        if pat.pattern_kind == PatKind.Bool and is_bool == 0
             match_err_prefix(pat.bool_span.line, pat.bool_span.col)
             eprints("a `true` or `false` pattern needs a bool scrutinee\n")
             format_into(s, "  ; ERROR: bool pattern on a non-bool scrutinee\n")
@@ -2347,9 +2351,9 @@ fn match_traps_no_variant(s: *EmitterState, arms: *MatchArm, enum_name: StrView)
         return false
     var arm: *MatchArm = arms
     while arm != null
-        if arm.pattern_kind == PAT_WILDCARD
+        if arm.pattern_kind == PatKind.Wildcard
             return false
-        if arm.pattern_kind == PAT_IDENT and match_arm_is_variant(s, arm, ei, 0) == 0
+        if arm.pattern_kind == PatKind.Ident and match_arm_is_variant(s, arm, ei, 0) == 0
             return false
         arm = arm.next
     true

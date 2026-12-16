@@ -14,6 +14,7 @@ import ritzlib.io
 import ritzlib.sys
 import ritzlib.str
 import ritzlib.strview    # strview_eq (was the local buf_eq)
+import ritzlib.option
 import ast_expr_syntax   # Split out of this file
 import ast_type_syntax   # Split out of this file
 
@@ -22,38 +23,26 @@ fn asm_error(ctx: *ParseCtx, line: i32, col: i32, pre: StrView, name: StrView, p
     ctx.attr_errors = ctx.attr_errors + 1
     diag_error_name(ctx.parse_file, diag_span(line, col), pre, name, post)
 
-# The x86_64 general register `name` names by its 64-bit name, as an index
-# (the order of the hardware encoding), or ASM_REG_NONE.
-pub fn asm_reg_index(name: StrView) -> i32
-    if name.eq("rax")
-        return 0
-    if name.eq("rcx")
-        return 1
-    if name.eq("rdx")
-        return 2
-    if name.eq("rbx")
-        return 3
-    if name.eq("rsp")
-        return ASM_REG_RSP
-    if name.eq("rbp")
-        return ASM_REG_RBP
-    if name.eq("rsi")
-        return 6
-    if name.eq("rdi")
-        return 7
-    # r8 .. r15
-    if name.len >= 2 and name.len <= 3 and name.get(0) == 'r'
-        var n: i32 = 0
-        var i: i32 = 1
-        while i < name.len
-            let c: i32 = (name.get(i)) as i32
-            if c < '0' or c > '9'
-                return ASM_REG_NONE
-            n = n * 10 + (c - 48)
-            i = i + 1
-        if name.get(1) != '0' and n >= 8 and n <= 15
-            return n
-    ASM_REG_NONE
+# The x86_64 general register `name` names by its 64-bit name, or None.
+pub fn asm_reg_index(name: StrView) -> Option<GpReg>
+    match name
+        "rax" => Some(GpReg.Rax)
+        "rcx" => Some(GpReg.Rcx)
+        "rdx" => Some(GpReg.Rdx)
+        "rbx" => Some(GpReg.Rbx)
+        "rsp" => Some(GpReg.Rsp)
+        "rbp" => Some(GpReg.Rbp)
+        "rsi" => Some(GpReg.Rsi)
+        "rdi" => Some(GpReg.Rdi)
+        "r8" => Some(GpReg.R8)
+        "r9" => Some(GpReg.R9)
+        "r10" => Some(GpReg.R10)
+        "r11" => Some(GpReg.R11)
+        "r12" => Some(GpReg.R12)
+        "r13" => Some(GpReg.R13)
+        "r14" => Some(GpReg.R14)
+        "r15" => Some(GpReg.R15)
+        _ => None
 
 fn asm_is_name_start(c: i32) -> i32
     ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_') as i32
@@ -72,16 +61,13 @@ pub fn asm_clause_new(p: *Parser, kind_sv: StrView, kline: i32, kcol: i32, name_
     o.kind = kind_sv
     o.kind_span.line = kline
     o.kind_span.col = kcol
-    o.dir = ASM_UNKNOWN
-    if kind_sv.eq("in")
-        o.dir = ASM_IN
-    else if kind_sv.eq("out")
-        o.dir = ASM_OUT
-    else if kind_sv.eq("inout")
-        o.dir = ASM_INOUT
-    else if kind_sv.eq("clobber")
-        o.dir = ASM_CLOBBER
-    o.reg = ASM_REG_NONE
+    o.dir = match kind_sv
+        "in" => AsmDir.In
+        "out" => AsmDir.Out
+        "inout" => AsmDir.InOut
+        "clobber" => AsmDir.Clobber
+        _ => AsmDir.Unknown
+    o.reg = None
     o.reg_name = reg_sv
     o.reg_span.line = rline
     o.reg_span.col = rcol
@@ -129,18 +115,19 @@ fn asm_append_operand(b: *AsmBlock, o: *AsmOperand)
         t = t.next
     t.next = o
 
-# 1 if register `reg`, written `text` at `at`, may be pinned or clobbered;
-# reports it (when `report` is 1) if not.
-fn asm_reg_ok(ctx: *ParseCtx, reg: i32, text_sv: StrView, at: SrcSpan, report: i32) -> bool
-    if reg == ASM_REG_NONE
-        if report == 1
-            asm_error(ctx, at.line, at.col, "'", text_sv, "' is not a general register (rax, rbx, rcx, rdx, rsi, rdi, r8-r15)")
-        return false
-    if reg == ASM_REG_RSP or reg == ASM_REG_RBP
-        if report == 1
-            asm_error(ctx, at.line, at.col, "asm can't pin or clobber '", text_sv, "'")
-        return false
-    true
+# The register `text`, written at `at`, if it may be pinned or clobbered;
+# else None, reported (when `report` is 1).
+fn asm_reg_ok(ctx: *ParseCtx, text_sv: StrView, at: SrcSpan, report: i32) -> Option<GpReg>
+    match asm_reg_index(text_sv)
+        Some(reg) =>
+            if not reg.is_stack()
+                return Some(reg)
+            if report == 1
+                asm_error(ctx, at.line, at.col, "asm can't pin or clobber '", text_sv, "'")
+        None =>
+            if report == 1
+                asm_error(ctx, at.line, at.col, "'", text_sv, "' is not a general register (rax, rbx, rcx, rdx, rsi, rdi, r8-r15)")
+    None
 
 # Sort a block's clauses, in order: a clobber sets its bit in b.clobbers,
 # any other is appended to b.operands.  Reports what is wrong with each.
@@ -152,30 +139,34 @@ fn asm_take_clauses(ctx: *ParseCtx, b: *AsmBlock, clauses: *AsmOperand, report: 
         b.clause_count = b.clause_count + 1
         if b.first_clause.line == 0
             b.first_clause = o.kind_span
-        if o.dir == ASM_UNKNOWN
-            if report == 1
-                asm_error(ctx, o.kind_span.line, o.kind_span.col, "unknown asm clause '", o.kind, "' (in, out, inout or clobber)")
-        else if o.dir == ASM_CLOBBER
-            if o.reg_name.ptr != null
+        match o.dir
+            Unknown =>
                 if report == 1
-                    asm_error(ctx, o.reg_span.line, o.reg_span.col, "'clobber' takes one register, not '", o.name, ": ...'")
-            else
-                let reg: i32 = asm_reg_index(o.name)
-                if asm_reg_ok(ctx, reg, o.name, o.span, report)
-                    b.clobbers = b.clobbers | (1 << reg)
-        else if asm_find_operand(b, o.name) != null
-            if report == 1
-                asm_error(ctx, o.span.line, o.span.col, "'", o.name, "' is named in two asm clauses")
-        else
-            if o.reg_name.ptr != null
-                if not asm_reg_ok(ctx, o.reg, o.reg_name, o.reg_span, report)
-                    o.reg = ASM_REG_NONE
-                else if (pinned & (1 << o.reg)) != 0
+                    asm_error(ctx, o.kind_span.line, o.kind_span.col, "unknown asm clause '", o.kind, "' (in, out, inout or clobber)")
+            Clobber =>
+                if o.reg_name.ptr != null
                     if report == 1
-                        asm_error(ctx, o.reg_span.line, o.reg_span.col, "asm register '", o.reg_name, "' is pinned twice")
+                        asm_error(ctx, o.reg_span.line, o.reg_span.col, "'clobber' takes one register, not '", o.name, ": ...'")
                 else
-                    pinned = pinned | (1 << o.reg)
-            asm_append_operand(b, o)
+                    match asm_reg_ok(ctx, o.name, o.span, report)
+                        Some(reg) => b.clobbers = b.clobbers | reg.bit()
+                        None => pass
+            In | Out | InOut =>
+                if asm_find_operand(b, o.name) != null
+                    if report == 1
+                        asm_error(ctx, o.span.line, o.span.col, "'", o.name, "' is named in two asm clauses")
+                else
+                    if o.reg_name.ptr != null
+                        o.reg = asm_reg_ok(ctx, o.reg_name, o.reg_span, report)
+                        match o.reg
+                            Some(reg) =>
+                                if (pinned & reg.bit()) != 0
+                                    if report == 1
+                                        asm_error(ctx, o.reg_span.line, o.reg_span.col, "asm register '", o.reg_name, "' is pinned twice")
+                                else
+                                    pinned = pinned | reg.bit()
+                            None => pass
+                    asm_append_operand(b, o)
         o = nxt
 
 # A named label at the start of line `l` (`loop:`, `.L1:`), reported; only
@@ -193,7 +184,7 @@ fn asm_check_label(ctx: *ParseCtx, l: *AsmLine, report: i32)
         if report == 1
             asm_error(ctx, l.span.line, l.span.col, "named label '", l.text.take(i as i64), "' in asm: use a numeric local label (1:, jumped to as 1b or 1f)")
 
-# The `{name}`s of line `l`: each name no operand has yet becomes an ASM_IN
+# The `{name}`s of line `l`: each name no operand has yet becomes an AsmDir.In
 # operand; each operand found is marked as in the text.  `{{` and `}}` are a
 # literal brace.  A `{` that isn't closed, or isn't a name, is reported.
 fn asm_scan_line(p: *Parser, b: *AsmBlock, l: *AsmLine, report: i32)
@@ -217,8 +208,8 @@ fn asm_scan_line(p: *Parser, b: *AsmBlock, l: *AsmLine, report: i32)
                     o.name = name
                     o.span.line = l.span.line
                     o.span.col = l.span.col + i + 1
-                    o.dir = ASM_IN
-                    o.reg = ASM_REG_NONE
+                    o.dir = AsmDir.In
+                    o.reg = None
                     o.reg_name = strview_empty()
                     o.in_clause = 0
                     o.text_span.line = 0
@@ -993,40 +984,40 @@ pub fn stmt_link(first: *Stmt, rest: *Stmt) -> *Stmt
 # Expression helpers
 # =============================================================================
 
-# pattern : NUMBER  →  PAT_INT_LIT.  Token text comes raw from the lexer; we
+# pattern : NUMBER  →  PatKind.IntLit.  Token text comes raw from the lexer; we
 # parse it into an i64 here so the action stays a single function call.
 pub fn pattern_lit_int(p: *Parser, start_sv: StrView) -> *MatchArm
     return match_arm_int(p, int_literal_value(start_sv))
 
-# pattern : CHAR  →  PAT_CHAR, its byte in pattern_int.  A char literal is u8
+# pattern : CHAR  →  PatKind.Char, its byte in pattern_int.  A char literal is u8
 # (§2.6), so its pattern is an integer literal pattern typed u8 (LANGUAGE_SPEC
-# §8.2, LARB R72): it compares as PAT_INT_LIT does, and only a u8
+# §8.2, LARB R72): it compares as PatKind.IntLit does, and only a u8
 # scrutinee takes it (match_check_reachable).
 pub fn pattern_char(p: *Parser, tok: Token) -> *MatchArm
     let a: *MatchArm = match_arm_int(p, char_token_value(tok))
-    a.pattern_kind = PAT_CHAR
+    a.pattern_kind = PatKind.Char
     return a
 
-# pattern : TRUE | FALSE  →  PAT_BOOL.  A PAT_INT_LIT of 1 or 0 would not do:
+# pattern : TRUE | FALSE  →  PatKind.Bool.  A PatKind.IntLit of 1 or 0 would not do:
 # a bool match must be covered by `true` and `false`, not by the integers they
 # lower to, and neither may stand on an integer scrutinee.
 pub fn pattern_bool(p: *Parser, val: i64, line: i32, col: i32) -> *MatchArm
     let a: *MatchArm = match_arm_int(p, val)
-    a.pattern_kind = PAT_BOOL
+    a.pattern_kind = PatKind.Bool
     a.bool_span.line = line
     a.bool_span.col = col
     return a
 
-# pattern : STRING  →  PAT_STR, holding the literal's cooked bytes, the ones a
+# pattern : STRING  →  PatKind.Str, holding the literal's cooked bytes, the ones a
 # "..." expression has, so an arm equals exactly the values it reads as.  It
 # compares a StrView scrutinee (LANGUAGE_SPEC §8.2).
 pub fn pattern_str(p: *Parser, tok: Token) -> *MatchArm
     let a: *MatchArm = match_arm_int(p, 0)
-    a.pattern_kind = PAT_STR
+    a.pattern_kind = PatKind.Str
     a.pattern_name = tok.string_val
     return a
 
-# pattern : IDENT  →  PAT_WILDCARD if `_`, else PAT_IDENT.
+# pattern : IDENT  →  PatKind.Wildcard if `_`, else PatKind.Ident.
 pub fn pattern_ident_or_wildcard(p: *Parser, name: StrView) -> *MatchArm
     if name.len == 1
         if name.get(0) == '_'  # '_'
@@ -1037,7 +1028,7 @@ pub fn pattern_ident_or_wildcard(p: *Parser, name: StrView) -> *MatchArm
 # it tests, and a binding can't take a module value's name.
 pub fn pattern_ident_at(p: *Parser, name_sv: StrView, line: i32, col: i32) -> *MatchArm
     let a: *MatchArm = pattern_ident_or_wildcard(p, name_sv)
-    if a.pattern_kind == PAT_IDENT
+    if a.pattern_kind == PatKind.Ident
         a.pattern_span.line = line
         a.pattern_span.col = col
     return a
@@ -1074,7 +1065,7 @@ pub fn pattern_qualified_by(arm: *MatchArm, start_sv: StrView) -> *MatchArm
 # expression otherwise.  A `pass` sets is_pass = true with no body, and keeps only
 # its position; otherwise store the body expr.  Returns arm.
 pub fn match_arm_set_body_or_pass(arm: *MatchArm, body: *Expr) -> *MatchArm
-    if body.kind == ExprKind.IntLit and body.lit_kind == LIT_PASS
+    if body.kind == ExprKind.IntLit and body.lit_kind == LitKind.Pass
         match_arm_set_body(arm, null as *Expr, true)
         arm.pass_span.line = body.span.line
         arm.pass_span.col = body.span.col
@@ -1082,11 +1073,11 @@ pub fn match_arm_set_body_or_pass(arm: *MatchArm, body: *Expr) -> *MatchArm
         match_arm_set_body(arm, body, false)
     return arm
 
-# postfix_op : '?'  →  POSTFIX_TRY.  apply_postfix_p wraps the running
+# postfix_op : '?'  →  PostfixKind.Try.  apply_postfix_p wraps the running
 # postfix result in an ExprKind.Try node when it sees this op.
 pub fn postfix_try_new(p: *Parser) -> *PostfixOp
     let op: *PostfixOp = parser_new<PostfixOp>(p)
-    op.kind = POSTFIX_TRY
+    op.kind = PostfixKind.Try
     op.next = null
     return op
 
@@ -1097,7 +1088,7 @@ pub fn postfix_try_new(p: *Parser) -> *PostfixOp
 # An index_close_* op comes back without that expression; postfix_index_close
 # puts it in.
 
-# postfix_op : '[' ':' expr ']' and index_close's ranges  →  POSTFIX_INDEX
+# postfix_op : '[' ':' expr ']' and index_close's ranges  →  PostfixKind.Index
 # wrapping an ExprKind.Range { lo, hi }; `lo` is null until
 # postfix_index_close fills it.  Monomorph rewrites a String, Vec or Span
 # slice into `.slice(lo, hi)`; emit_expr_index refuses the rest.
@@ -1179,7 +1170,7 @@ pub fn enum_def_end(p: *Parser, is_pub: bool) -> i32
         # Noted for type_twins.ritz, as structs are.
         if not p.skip_item
             e.decl_key = type_note(p.tokens, p.pos, e.name,
-                                   parse_file_copy_shared(p), 0, 1, TYPE_NOTE_ENUM)
+                                   parse_file_copy_shared(p), 0, 1, TypeNote.Enum)
     return 0
 
 # ============================================================================
