@@ -21,7 +21,9 @@ import nic.virtio {
     VNET_BUF_SIZE, RX_BUFFERS, TX_BUFFERS, POOL_RUN_BUFFERS, POOL_RUNS, vnet_hdr_len, rx_frame,
     net_info, boot_windows, pool_index_of, pool_buf_iova, pool_cpu, virtio_pool_bytes,
     common_device_status, status_driver_ok, VIRTIO_NET_F_CSUM, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_GUEST_TSO4,
+    VIRTIO_NET_HDR_GSO_TCPV4, TSO_PAYLOAD_MAX, virtio_net_wanted_features,
+    VIRTIO_NET_F_MRG_RXBUF, RX_MERGE_MAX, virtio_net_accepted_features,
 }
 
 # ---------------------------------------------------------------------------
@@ -89,6 +91,54 @@ fn device_receive_csum(n: @&VirtioNic, d: u16, flags: u8, csum_start: u16, csum_
     for i in 0..frame.len
         *((virt + VNET_HDR_V1 as u64 + i as u64) as *u8) = frame[i]
     device_return(@n.q.rx, d as u32, VNET_HDR_V1 + frame.len as u32)
+
+# As device_receive_csum, and byte 1 names the GSO type of one coalesced frame.
+fn device_receive_gso(
+    n: @&VirtioNic, d: u16, flags: u8, gso: u8, csum_start: u16, csum_off: u16, frame: [u8]
+)
+    device_receive_csum(n, d, flags, csum_start, csum_off, frame)
+    let desc: *VringDesc = vq_get_desc(@n.q.rx, d)
+    let virt: u64 = pool_cpu(n.q.rx_pool, desc.addr)
+    *((virt + 1) as *u8) = gso
+
+# The byte at offset i of a merged test frame.
+fn merged_byte(i: i64) -> u8
+    (i % 251) as u8
+
+# The device writes a `len`-byte frame over the buffers `descs` name, as
+# MRG_RXBUF lets it: a zero header naming descs.len buffers in num_buffers,
+# then the frame, filling each buffer before the next. It returns the
+# first `ready` of them.
+fn device_receive_merged(n: @&VirtioNic, descs: [u16], len: i64, ready: i64)
+    var at: i64 = 0
+    for k in 0..descs.len
+        let virt: u64 = pool_cpu(n.q.rx_pool, vq_get_desc(@n.q.rx, descs[k]).addr)
+        var skip: i64 = 0
+        if k == 0
+            for i in 0..VNET_HDR_V1 as u64
+                *((virt + i) as *u8) = 0
+            *((virt + 10) as *u8) = descs.len as u8
+            skip = VNET_HDR_V1 as i64
+        var n_here: i64 = VNET_BUF_SIZE as i64 - skip
+        if n_here > len - at
+            n_here = len - at
+        for i in 0..n_here
+            *((virt + (skip + i) as u64) as *u8) = merged_byte(at + i)
+        at += n_here
+        if k < ready
+            device_return(@n.q.rx, descs[k] as u32, (skip + n_here) as u32)
+
+# Return the rest of a merged frame's buffers: `descs[from..]`, each full
+# but the last, which ends the `len`-byte frame.
+fn device_return_rest(n: @&VirtioNic, descs: [u16], len: i64, from: i64)
+    var at: i64 = VNET_BUF_SIZE as i64 - VNET_HDR_V1 as i64
+    for k in 1..descs.len
+        var n_here: i64 = VNET_BUF_SIZE as i64
+        if n_here > len - at
+            n_here = len - at
+        if k >= from
+            device_return(@n.q.rx, descs[k] as u32, n_here as u32)
+        at += n_here
 
 fn device_return(vq: *Virtqueue, id: u32, len: u32)
     let used: *VringUsed = vq.used
@@ -563,6 +613,167 @@ fn test_tx_burst_marks_a_tcp_checksum_for_the_device() -> i32
     assert not n.tx_csum_offload()
     0
 
+# HOST_TSO4 is asked for, and reported only together with CSUM. The header
+# then names GSO_TCPV4, the header length and the segment size, and still
+# asks the device to finish the checksum.
+[[test]]
+fn test_tx_burst_marks_a_tcp_segment_for_the_device_to_split() -> i32
+    let wanted: u64 = virtio_net_wanted_features()
+    assert (wanted & VIRTIO_NET_F_HOST_TSO4) != 0, "the driver asks for HOST_TSO4"
+    let n = fresh()
+    n.features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+    assert n.tx_tso_bytes() == TSO_PAYLOAD_MAX, "both bits: one frame may carry sixteen segments"
+    n.features = VIRTIO_NET_F_CSUM
+    assert n.tx_tso_bytes() == 0, "CSUM alone is one segment"
+    n.features = VIRTIO_NET_F_HOST_TSO4
+    assert n.tx_tso_bytes() == 0, "HOST_TSO4 alone is one segment"
+    n.features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+    var t: TxFrame = match n.tx_buffer()
+        Some(x) => x
+        None => return 1
+    t.csum_start = 34
+    t.csum_off = 16
+    t.gso_size = 1460
+    t.hdr_len = 54
+    for i in 0..60
+        t.bytes[i] = 0x11
+    let start: u64 = t.bytes.ptr as u64
+    send_one(n, t, 60)
+    let virt: u64 = start - VNET_HDR_V1 as u64
+    assert *((virt + 0) as *u8) == VIRTIO_NET_HDR_F_NEEDS_CSUM, "the device finishes the checksum"
+    assert *((virt + 1) as *u8) == VIRTIO_NET_HDR_GSO_TCPV4, "the device splits IPv4 TCP"
+    let hdr_lo: u8 = *((virt + 2) as *u8)
+    let hdr_hi: u8 = *((virt + 3) as *u8)
+    assert hdr_lo == 54 and hdr_hi == 0, "hdr_len is the ethernet, IP and TCP headers"
+    assert *((virt + 4) as *u8) == 0xB4 and *((virt + 5) as *u8) == 0x05, "gso_size is 1460"
+    assert *((virt + 6) as *u8) == 34 and *((virt + 7) as *u8) == 0, "csum_start"
+    assert *((virt + 8) as *u8) == 16 and *((virt + 9) as *u8) == 0, "csum_offset"
+    0
+
+# GUEST_TSO4 is asked for, so the host may hand one coalesced IPv4 TCP
+# frame. That frame is the whole packet: NEEDS_CSUM is finished in place
+# and the bytes are not split into segments.
+[[test]]
+fn test_guest_tso4_is_asked_for_and_a_coalesced_frame_is_one_buffer() -> i32
+    let wanted: u64 = virtio_net_wanted_features()
+    assert (wanted & VIRTIO_NET_F_GUEST_TSO4) != 0, "the driver asks for GUEST_TSO4"
+    assert (wanted & VIRTIO_NET_F_HOST_TSO4) != 0, "HOST_TSO4 stays on"
+    let n = fresh()
+    var body: [4]u8 = [0x00, 0x01, 0x02, 0x03]
+    device_receive_gso(n, 5, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, 0, 0, @body)
+    let done: RxFrame = match recv_one(n)
+        Some(f) => f
+        None => return 1
+    assert done.csum_ok, "a coalesced partial checksum is trusted"
+    assert done.bytes.len == 4, "the frame is the whole packet, not one segment"
+    assert done.bytes[0] == 0xFD and done.bytes[1] == 0xFB, "the field is the complemented sum"
+    0
+
+# Without mergeable buffers the spec wants 65562-byte RX buffers for
+# GUEST_TSO4 (virtio 1.1 section 5.1.6.3.1); these are 32768. The driver
+# asks for MRG_RXBUF, and takes GUEST_TSO4 only together with it.
+[[test]]
+fn test_guest_tso4_is_accepted_only_with_mergeable_rx_buffers() -> i32
+    let wanted: u64 = virtio_net_wanted_features()
+    assert (wanted & VIRTIO_NET_F_MRG_RXBUF) != 0, "the driver asks for MRG_RXBUF"
+    let both: u64 = virtio_net_accepted_features(VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_MRG_RXBUF)
+    assert both == (VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_MRG_RXBUF), "both offered: both taken"
+    let alone: u64 = virtio_net_accepted_features(VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_CSUM)
+    assert alone == VIRTIO_NET_F_CSUM, "GUEST_TSO4 without MRG_RXBUF is declined"
+    0
+
+[[test_helper]]
+fn assert_merged_frame(f: RxFrame, len: i64)
+    assert f.bytes.len == len, "the whole frame"
+    assert f.bytes[0] == merged_byte(0), "the first buffer's bytes"
+    let first: i64 = VNET_BUF_SIZE as i64 - VNET_HDR_V1 as i64
+    assert f.bytes[first - 1] == merged_byte(first - 1), "the first buffer's last byte"
+    assert f.bytes[first] == merged_byte(first), "the second buffer follows it"
+    assert f.bytes[len - 1] == merged_byte(len - 1), "the last byte"
+
+# A 65550-byte frame over three buffers is one frame, in order. Its
+# buffers go back to the device at once; its release reposts nothing.
+[[test]]
+fn test_a_frame_over_several_buffers_is_one_frame() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_MRG_RXBUF
+    let descs: [3]u16 = [5, 9, 2]
+    device_receive_merged(n, @descs, RX_MERGE_MAX, 3)
+    let f: RxFrame = must_rx(n)
+    assert_merged_frame(f, RX_MERGE_MAX)
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 3, "the three buffers are reposted"
+    assert recv_one(n).is_none(), "nothing more"
+    release_one(n, f)
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 3, "the release reposts nothing"
+    assert n.rx_dropped == 0, "nothing dropped"
+    0
+
+# The device returned two of a frame's three buffers. Nothing is taken
+# until the third is on the used ring.
+[[test]]
+fn test_a_merged_frame_waits_for_its_last_buffer() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_MRG_RXBUF
+    let descs: [3]u16 = [5, 9, 2]
+    let len: i64 = 40000
+    device_receive_merged(n, @descs, len, 2)
+    assert recv_one(n).is_none(), "the frame is not complete"
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16, "no buffer was taken"
+    device_return_rest(n, @descs, len, 2)
+    let f: RxFrame = must_rx(n)
+    assert_merged_frame(f, len)
+    release_one(n, f)
+    0
+
+# One frame is merged at a time. The second waits on the used ring until
+# the first is released.
+[[test]]
+fn test_a_second_merged_frame_waits_for_the_first_release() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_MRG_RXBUF
+    let a: [2]u16 = [5, 9]
+    let b: [2]u16 = [7, 3]
+    device_receive_merged(n, @a, 40000, 2)
+    device_receive_merged(n, @b, 50000, 2)
+    let first: RxFrame = must_rx(n)
+    assert_merged_frame(first, 40000)
+    assert recv_one(n).is_none(), "the merge buffer is out"
+    release_one(n, first)
+    let second: RxFrame = must_rx(n)
+    assert_merged_frame(second, 50000)
+    release_one(n, second)
+    0
+
+# A frame longer than the merge buffer, or over more buffers than one
+# can fill, is dropped and every buffer it names goes back.
+[[test]]
+fn test_a_merged_frame_too_long_is_dropped() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_MRG_RXBUF
+    let three: [3]u16 = [5, 9, 2]
+    device_receive_merged(n, @three, 3 * (VNET_BUF_SIZE as i64) - VNET_HDR_V1 as i64, 3)
+    assert recv_one(n).is_none(), "three full buffers are too long"
+    assert n.rx_dropped == 1, "counted once"
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 3, "all three go back"
+    let four: [4]u16 = [11, 12, 13, 14]
+    device_receive_merged(n, @four, 4 * 100, 1)
+    assert recv_one(n).is_none(), "four buffers are more than a frame needs"
+    assert n.rx_dropped == 2, "counted"
+    assert last_avail(@n.q.rx) == 11, "the head goes back"
+    0
+
+# num_buffers means nothing unless MRG_RXBUF was negotiated: the buffer
+# is one frame.
+[[test]]
+fn test_num_buffers_is_ignored_without_mrg_rxbuf() -> i32
+    let n = fresh()
+    let descs: [3]u16 = [5, 9, 2]
+    device_receive_merged(n, @descs, 100, 1)
+    let f: RxFrame = must_rx(n)
+    assert f.bytes.len == 100, "one buffer, one frame"
+    release_one(n, f)
+    0
+
 # The device writes a virtio header, then the ethernet frame. DATA_VALID
 # is trusted and not rewritten. NEEDS_CSUM is finished in the frame: the
 # one's complement of 0x0001 + 0x0203 is 0xFDFB, stored at the field.
@@ -752,4 +963,25 @@ fn test_status_driver_ok_is_bit_2() -> i32
     assert status_driver_ok(4), "DRIVER_OK alone"
     assert not status_driver_ok(11), "everything but DRIVER_OK"
     assert not status_driver_ok(0), "reset"
+    0
+
+# The device names a merged frame's later buffers on the used ring. An id
+# past the queue, or a descriptor rewritten to name no pool buffer, is
+# not followed: the frame is dropped and the buffers it did name go back.
+[[test]]
+fn test_rx_merge_refuses_a_buffer_the_pool_does_not_hold() -> i32
+    let n = fresh()
+    n.features = VIRTIO_NET_F_MRG_RXBUF
+    let descs: [2]u16 = [5, 9]
+    device_receive_merged(n, @descs, 40000, 1)
+    device_return(@n.q.rx, QNUM as u32 + 7, 100)
+    assert recv_one(n).is_none(), "an id past the queue drops the frame"
+    assert n.rx_dropped == 1, "counted"
+    assert last_avail(@n.q.rx) == 5, "the head goes back"
+    device_receive_merged(n, @descs, 40000, 1)
+    vq_get_desc(@n.q.rx, 9).addr = RX_POOL_IOVA + 1
+    device_return(@n.q.rx, 9, 100)
+    assert recv_one(n).is_none(), "a descriptor naming no buffer drops the frame"
+    assert n.rx_dropped == 2, "counted"
+    assert avail_idx(@n.q.rx) == RX_BUFFERS as u16 + 2, "only the heads go back"
     0

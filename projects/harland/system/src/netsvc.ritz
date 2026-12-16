@@ -37,8 +37,10 @@
 # starve other processes: netd checks its wait once, yields, and the next
 # pass drains on. Otherwise the pass runs the timers and the app exchanges
 # and rings one doorbell when TX_KICK_BATCH frames have been submitted
-# or RX_REPOST_BATCH buffers released since the last one. The re-arm rings
-# a shorter tail of either, then arms the interrupt and looks at RX once more,
+# or RX_REPOST_BATCH buffers released since the last one. A quiet poll
+# rings a shorter tail, so one reply does not wait out the idle window
+# for the park. The re-arm rings whatever a quiet pass has not, then arms
+# the interrupt and looks at RX once more,
 # so a frame that landed during the re-arm is taken now, not stranded
 # until the next interrupt. TX completions are armed only while a send
 # waits in the pending-TX queue: a reply that went out needs no wake-up,
@@ -148,6 +150,7 @@ import netstack.tcp.segment {
     Segment, SegError, TCP_SYN, TCP_FIN, TCP_RST, TCP_ACK,
     TCP_CSUM_START, TCP6_CSUM_START, TCP_CSUM_OFF,
     parse, parse_v6, parse_trusted, tcp_frame_write, tcp_frame_write_partial,
+    tcp_frame_write_partial_tso,
     tcp6_frame_write, tcp6_frame_write_partial,
 }
 import netstack.tcp.conn {
@@ -780,6 +783,10 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # and clears them, so the next frame does not inherit the hint.
     tx_csum_start: u16
     tx_csum_off: u16
+    # Virtio GSO for the frame in `cur`. Zero means one segment. submit
+    # copies these onto the TxFrame and clears them with the checksum hint.
+    tx_gso_size: u16
+    tx_hdr_len: u16
     # Where the frame being built is: tx_held's bytes, or `out`.
     cur: [u8]
     # The address page (netd's mapping): only this service writes it.
@@ -848,8 +855,8 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     rx_batch: i64
     rx_flushes: i64
     # Frames submitted and RX buffers released since the last doorbell. A
-    # poll pass rings at TX_KICK_BATCH or RX_REPOST_BATCH; the re-arm rings
-    # whatever is still unannounced.
+    # busy poll rings at TX_KICK_BATCH or RX_REPOST_BATCH; a quiet poll
+    # rings whatever is still unannounced, and so does the re-arm.
     tx_since_kick: i64
     rx_since_kick: i64
     # Doorbells rung since init. The bulk account reads this after the transfer.
@@ -927,6 +934,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.tx_held = None
         self.tx_csum_start = 0
         self.tx_csum_off = 0
+        self.tx_gso_size = 0
+        self.tx_hdr_len = 0
         self.cur = @self.out
         self.addr_page = addr_page
         self.link = NetInfo { mac: [0, 0, 0, 0, 0, 0], link_up: 0, device_type: 0, mtu: 0 }
@@ -1160,10 +1169,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # One poll pass (RING2_NET.md "Polling on a dedicated
     # core"): service's pass with the interrupt left masked, masked here
     # only if a park armed it since. Whether it found work: a frame
-    # received or sent, an app request taken or an event posted. A pass
-    # that found nothing wrote no register, and a short burst does not
-    # either: the doorbell waits for TX_KICK_BATCH or the re-arm. netd
-    # on its own AP can spin on a quiet pass.
+    # received or sent, an app request taken or an event posted. A busy
+    # pass rings at TX_KICK_BATCH. A quiet pass rings a shorter tail, so
+    # one reply is not held until the idle window ends and netd parks.
+    # A quiet pass with nothing held writes no register.
     pub fn poll(self: @&NetSvc<N, C, W>) -> bool
         let now: u64 = self.read_clock()
         let before: u64 = self.progress()
@@ -1171,7 +1180,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.nic.irq_mask()
             self.masked = true
         self.drain_pass(now)
-        self.progress() != before
+        let worked: bool = self.progress() != before
+        self.release_if_idle(worked)
+        worked
 
     # `poll`, adding each section's cycles to `phases`, read from the
     # clock's cycle counter on the boundaries. The work matches
@@ -1211,12 +1222,15 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let t7: u64 = self.clock.cycles()
         phases.tail +%= (t7 -% t6)
         phases.polls +%= 1
-        self.progress() != before
+        let worked: bool = self.progress() != before
+        self.release_if_idle(worked)
+        worked
 
     # The body both passes share: queued frames out, RX drained with its
     # flush points, the timers and the app exchanges, queued frames out
     # again, and a doorbell when the batch is full. A shorter burst stays
-    # unannounced until the re-arm or a later pass fills the batch.
+    # unannounced until a quiet pass, the re-arm, or a later pass that
+    # fills the batch.
     fn drain_pass(self: @&NetSvc<N, C, W>, now: u64)
         self.v6_now = now
         self.cap_windows(now)
@@ -1398,10 +1412,14 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             bytes: bytes,
             token: t.token,
             csum_start: self.tx_csum_start,
-            csum_off: self.tx_csum_off
+            csum_off: self.tx_csum_off,
+            gso_size: self.tx_gso_size,
+            hdr_len: self.tx_hdr_len
         }
         self.tx_csum_start = 0
         self.tx_csum_off = 0
+        self.tx_gso_size = 0
+        self.tx_hdr_len = 0
         self.counters.tx_frames += 1
         self.counters.tx_bytes += frame.len as u64
         self.tx_since_kick += 1
@@ -1430,10 +1448,18 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             doorbells: self.doorbells,
         }
 
-    # Ring when this burst has filled either batch. A shorter one waits.
+    # Ring when this burst has filled either batch. A shorter one waits
+    # for a quiet pass, the park, or a wait check.
     fn kick_batch(self: @&NetSvc<N, C, W>)
         if self.tx_since_kick >= TX_KICK_BATCH or self.rx_since_kick >= RX_REPOST_BATCH
             self.ring_doorbell()
+
+    # A quiet pass announces what the batches have not filled. A busy
+    # pass does not: a stream still rings once per batch. Waiting for
+    # the park would add the idle window to one request and its reply.
+    fn release_if_idle(self: @&NetSvc<N, C, W>, worked: bool)
+        if not worked
+            self.kick_tail()
 
     # Ring what the batches have not filled: frames to send, and RX buffers
     # the device can't fill until it is told. Quiet when neither waits.
@@ -2420,6 +2446,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                         self.counters.rx_drops += 1
                         return
                 self.cap_window(i, now)
+                self.arm_tso(i, MAX_REPLIES, now)
                 let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
                 self.tcp_actions(routed.index, routed.actions, now)
                 if self.tcp_slots[routed.index].pend_len > 0
@@ -2498,6 +2525,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         # until APP_ACCEPT has a handle to deliver the peer's bytes under.
         g_tcp.conn(slot).hold_window_until_accept()
         self.cap_window(slot, now)
+        self.arm_tso(slot, MAX_REPLIES, now)
         let routed: Routed = g_tcp.on_segment(@seg, @src, @dst, now)
         self.tcp_actions(routed.index, routed.actions, now)
         # An accept is already waiting and scaling was negotiated: the
@@ -2576,7 +2604,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         match local
             V4(from) =>
                 match remote
-                    V4(to) => self.tcp_send_v4(from.to_u32(), to.to_u32(), @seg, now)
+                    V4(to) => self.tcp_send_v4(from.to_u32(), to.to_u32(), @seg, out.gso_size, now)
                     V6(_) =>
                         self.counters.send_fails += 1
             V6(from) =>
@@ -2588,7 +2616,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # One TCP segment on the IPv4/ARP send path. The destination MAC is
     # filled by send_ip once the next hop resolves; until then the frame
     # waits.
-    fn tcp_send_v4(self: @&NetSvc<N, C, W>, local_ip: u32, remote_ip: u32, seg: @Segment, now: u64)
+    fn tcp_send_v4(
+        self: @&NetSvc<N, C, W>, local_ip: u32, remote_ip: u32,
+        seg: @Segment, gso: u16, now: u64
+    )
         let hop = match self.next_hop_v4(remote_ip)
             Ok(h) => h
             Err(_) =>
@@ -2596,25 +2627,30 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 return
         let no_mac: MacAddr = [0, 0, 0, 0, 0, 0]
         let frame: [u8] = self.out_buf()
-        # A jumbo frame cannot sit in the pending queue, which keeps no
-        # checksum hint. Only one whose next hop is already resolved goes
-        # out in place, so only that one may leave the pseudo-header sum
-        # for the device. A short segment, and anything waiting on ARP,
-        # carries the complemented checksum.
         let frame_len: i64 = TCP_CSUM_START as i64 + seg.header_len() + seg.payload.len
-        # A frame lx0 routes is translated or delivered here, so it carries
-        # the whole checksum.
+        # lx0 is delivered here, so it carries a finished checksum. A TSO
+        # frame is larger than the link MTU; the device splits it. The
+        # pending queue keeps neither hint, and only a resolved next hop
+        # submits in place, so only that frame may carry one.
         let resolved: bool = self.arp.lookup(hop, now).is_some()
         let lx0: BridgeConfig = self.lx0.config()
         let on_lx0: bool = lx0.contains(local_ip) or lx0.contains(remote_ip)
         let big: bool = frame_len > FRAME_MAX as i64
-        let offload: bool = self.nic.tx_csum_offload() and big and resolved and not on_lx0
-        let written = if offload
+        let device: bool = resolved and not on_lx0 and self.pend_count == 0
+        let finishes: bool = self.nic.tx_csum_offload() and device
+        let use_gso: bool = gso != 0 and self.nic.tx_tso_bytes() > 0 and finishes
+        let offload: bool = finishes and (use_gso or big)
+        let written = if use_gso
+            tcp_frame_write_partial_tso(frame, self.link, no_mac, local_ip, remote_ip, seg)
+        else if offload
             tcp_frame_write_partial(frame, self.link, no_mac, local_ip, remote_ip, seg)
         else
             tcp_frame_write(frame, self.link, no_mac, local_ip, remote_ip, seg)
         match written
             Ok(n) =>
+                if use_gso
+                    self.tx_gso_size = gso
+                    self.tx_hdr_len = (TCP_CSUM_START as i64 + seg.header_len()) as u16
                 if offload
                     self.tx_csum_start = TCP_CSUM_START
                     self.tx_csum_off = TCP_CSUM_OFF
@@ -2622,6 +2658,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     Sent.Failed =>
                         self.tx_csum_start = 0
                         self.tx_csum_off = 0
+                        self.tx_gso_size = 0
+                        self.tx_hdr_len = 0
                     _ => pass
             Err(_) =>
                 self.counters.send_fails += 1
@@ -2647,6 +2685,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     Sent.Failed =>
                         self.tx_csum_start = 0
                         self.tx_csum_off = 0
+                        self.tx_gso_size = 0
+                        self.tx_hdr_len = 0
                     _ => pass
             Err(_) =>
                 self.counters.send_fails += 1
@@ -3107,6 +3147,55 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             if g_tcp.is_used(i) and g_tcp.conn(i).is_synchronized()
                 self.pump_one(i, now)
 
+    # The NIC's segmentation cap for this connection, for a call that may
+    # emit up to `frames` segments. A jumbo frame leaves only from the
+    # device buffer it was built in, so the cap needs a resolved next hop,
+    # nothing queued ahead and a free transmit buffer for every frame: the
+    # pending queue, the ARP wait store and the private frame hold one
+    # link frame, and a refused segment is lost after SND.NXT advanced.
+    # lx0 and IPv6 stay one segment; GSO_TCPV4 does not describe them.
+    fn arm_tso(self: @&NetSvc<N, C, W>, slot: i64, frames: i64, now: u64)
+        if slot < 0 or slot >= MAX_CONN or not g_tcp.is_used(slot)
+            return
+        var cap: i64 = 0
+        if self.pend_count == 0 and self.next_hop_known(g_tcp.conn(slot), now)
+            cap = self.tso_offer(g_tcp.conn(slot))
+        if cap > 0 and self.tx_room() < frames
+            cap = 0
+        g_tcp.conn(slot).set_tso_cap(cap)
+
+    # True when the IPv4 next hop to `c`'s peer has a live ARP entry.
+    fn next_hop_known(self: @&NetSvc<N, C, W>, c: @Conn, now: u64) -> bool
+        match c.remote_ip
+            V4(remote_addr) =>
+                match self.next_hop_v4(remote_addr.to_u32())
+                    Ok(hop) => self.arp.lookup(hop, now).is_some()
+                    Err(_) => false
+            V6(_) => false
+
+    # Payload bytes one IPv4 frame may carry for `c` when the NIC splits
+    # it. Zero on lx0, on IPv6, and when the NIC does not both segment and
+    # finish the checksum: a TSO frame always carries a partial one.
+    fn tso_offer(self: @&NetSvc<N, C, W>, c: @Conn) -> i64
+        let offered: i64 = self.nic.tx_tso_bytes()
+        if offered <= 0 or not self.nic.tx_csum_offload() or not self.tso_v4(c)
+            return 0
+        offered
+
+    # Both ends are IPv4, and neither address is on lx0.
+    fn tso_v4(self: @&NetSvc<N, C, W>, c: @Conn) -> bool
+        match c.local_ip
+            V4(local_addr) => self.tso_v4_remote(local_addr.to_u32(), c)
+            V6(_) => false
+
+    fn tso_v4_remote(self: @&NetSvc<N, C, W>, local: u32, c: @Conn) -> bool
+        match c.remote_ip
+            V4(remote_addr) =>
+                let lx0: BridgeConfig = self.lx0.config()
+                let remote: u32 = remote_addr.to_u32()
+                not lx0.contains(local) and not lx0.contains(remote)
+            V6(_) => false
+
     # Transmit buffers a segment can be built into: free ones, plus a buffer
     # already held for the frame being built.
     fn tx_room(self: @&NetSvc<N, C, W>) -> i64
@@ -3128,6 +3217,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             var budget = room
             if budget > MAX_REPLIES
                 budget = MAX_REPLIES
+            self.arm_tso(slot, budget, now)
             let acts: Actions = g_tcp.conn(slot).pump_within(now, budget)
             if acts.reply_count == 0
                 break
@@ -3140,6 +3230,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let n: i64 = self.tcp_slots[slot].pend_len as i64
         if n <= 0 or not g_tcp.is_used(slot)
             return
+        self.arm_tso(slot, MAX_REPLIES, now)
         let base: i64 = slot * TCP_PEND_ROW + self.tcp_slots[slot].pend_at
         let bytes: [u8] = span_from_ptr<u8>(@self.tcp_pend[base], n)
         let acts: Actions = g_tcp.conn(slot).on_app(AppCommand.Write(bytes), now)
@@ -3735,6 +3826,8 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.lx0_count += 1
         self.tx_csum_start = 0
         self.tx_csum_off = 0
+        self.tx_gso_size = 0
+        self.tx_hdr_len = 0
         Sent.Queued
 
     # Deliver the lx0 queue oldest first, at most LX0_DRAIN_MAX frames. A

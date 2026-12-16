@@ -12,7 +12,6 @@
 
 import driver_abi.frame_ring { FRAME_MAX }
 import driver_abi.link { NetInfo, NetAddr, AddrSample, addr_sample }
-import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_ATTACH }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame }
 import nic.loopback { LoopNic, LOOP_CAP }
@@ -31,7 +30,9 @@ import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
     seq_add, seq_diff, seq_ge, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
 }
-import netstack.tcp.conn { DELAYED_ACK_MS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES }
+import netstack.tcp.conn {
+    DELAYED_ACK_MS, DELAYED_ACK_SEGS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES,
+}
 import netstack.tcp.rto { INITIAL_RTO_MS }
 import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.app { APP_ATTACH_CAP }
@@ -43,7 +44,7 @@ import netstack.ndp {
 import netstack.neighbor { NaFlags, ns_write, na_write }
 import netstack.mcast { ALL_NODES, ALL_ROUTERS, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
-import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
+import netstack.arp { ARP_ENTRY_TTL_MS, ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
 import system.netsvc {
@@ -78,7 +79,8 @@ const PAYLOAD_AT: i64 = 14 + 20 + 8
 
 var g_page: [512]u64
 var g_svc: TestSvc
-var g_got: FrameBytes
+# A TSO frame is several segments. FrameBytes is one 2048-byte slot.
+var g_got: [32768]u8
 var g_frame: [2048]u8
 var g_held: [2048]u8
 var g_msg: [576]u8
@@ -1975,8 +1977,8 @@ fn test_xfer_account_starts_clear_and_bulk_seen_is_the_threshold() -> i32
 
 # A poll pass answers an echo with the interrupt left masked: one mask on
 # the way in, no arm on the way out. A single reply is under TX_KICK_BATCH,
-# so neither that pass nor the idle pass after it rings the doorbell. A
-# pass that finds nothing touches no register.
+# so the busy pass holds it. The quiet pass rings that tail once; the park
+# does not ring it again. A full batch still rings on the busy pass.
 [[test]]
 fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
     let svc = bound(0)
@@ -1993,9 +1995,9 @@ fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
         return 2
     if at(svc, 21).poll()
         return 3
-    if g_svc.nic.kicks != kicks
+    if g_svc.nic.kicks != kicks + 1
         return 4
-    # The park's re-arm announces the tail the polls held.
+    # The quiet pass announced the tail. The park's re-arm finds nothing left.
     at(svc, 22).service()
     if g_svc.nic.kicks != kicks + 1
         return 5
@@ -2029,8 +2031,8 @@ fn test_a_poll_holds_a_short_burst_and_rings_a_full_batch() -> i32
 
 # A poll pass answers an echo with the interrupt left masked: one mask on
 # the way in, no arm on the way out. A single reply is under the doorbell
-# batch, so this pass does not ring, and neither does a pass that finds
-# nothing: no mask (it is still masked), no arm, no doorbell.
+# batch, so this pass does not ring. The quiet pass rings that one reply
+# and still does not mask or arm: the interrupt stays masked.
 [[test]]
 fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
     let svc = bound(0)
@@ -2050,8 +2052,34 @@ fn test_a_poll_answers_an_echo_and_leaves_the_interrupt_masked() -> i32
     drv_take_all()
     if at(svc, 21).poll()
         return 4
-    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks
+    if g_svc.nic.masks != masks + 1 or g_svc.nic.arms != arms or g_svc.nic.kicks != kicks + 1
         return 5
+    0
+
+# Back-to-back busy polls hold a short burst. It rings on the quiet poll,
+# once, not on each pass and not only when netd parks.
+[[test]]
+fn test_busy_polls_hold_a_short_burst_until_a_quiet_poll() -> i32
+    let svc = bound(0)
+    drv_arp(1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], PEER_IP, peer_mac(), OUR_IP)
+    at(svc, 10).service()
+    drv_take_all()
+    let kicks: u64 = g_svc.nic.kicks
+    let rounds: i64 = TX_KICK_BATCH - 1
+    for i in 0..rounds
+        drv_ping(PEER_IP, peer_mac())
+        if not at(svc, 20 + i as u64).poll()
+            return 1
+        if g_svc.nic.kicks != kicks
+            return 2
+    if at(svc, 40).poll()
+        return 3
+    if g_svc.nic.kicks != kicks + 1
+        return 4
+    if at(svc, 41).poll()
+        return 5
+    if g_svc.nic.kicks != kicks + 1
+        return 6
     0
 
 # The park after a poll is a full pass: it arms the interrupt, and the
@@ -4129,7 +4157,8 @@ const ACTIVE_SHIFT: u8 = 7
 # One unscaled window. A scaled cap has to stay above this while the app reads.
 const UNSCALED_WINDOW: i64 = 65535
 # Segments one connection may have on the loopback ring beside the other
-# connection's burst. Even, so the second segment of the pair draws the ACK.
+# connection's burst. A multiple of the ACK quantum, so the burst ends
+# on an ACK.
 # 60 * 1460 is more than one unscaled window and 120 segments fit in
 # LOOP_CAP with the app ring's 128 slots.
 const BURST_SEGS: i64 = 60
@@ -4160,8 +4189,8 @@ fn segs_within(window_bytes: i64) -> i64
     var n = window_bytes / FULL_SEG
     if n > BURST_SEGS
         n = BURST_SEGS
-    if n % 2 != 0
-        n -= 1
+    if DELAYED_ACK_SEGS > 1 and n % DELAYED_ACK_SEGS != 0
+        n -= n % DELAYED_ACK_SEGS
     n
 
 # Queue `segs` in-order MSS segments starting at `seq`. No service between
@@ -5050,6 +5079,95 @@ fn test_tcp_one_service_sends_the_initial_window_when_a_shut_window_opens() -> i
     assert sent.segs == HELD_CWND_SEGS, "one pass sends the whole initial window"
     assert sent.bytes == HELD_BYTES, "every queued byte of that window is on the wire"
     assert svc.counters.send_fails == 0, "none of those segments failed to send"
+    0
+
+# Three full segments leave as one frame when the NIC splits it. The
+# device is told the segment size. One segment per frame is three frames.
+[[test]]
+fn test_tcp_one_service_sends_several_segments_as_one_tso_frame() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8100)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert publish_held(st.handle, HELD_MSS * 3), "three segments are published"
+    at(svc, 30).service()
+    let held = take_data()
+    assert held.segs == 0, "a shut window queues the bytes"
+    # The one jumbo buffer has to still be free for this frame.
+    svc.nic.tso_bytes = 16 * HELD_MSS
+    assert open_shut_window(8100, @st), "the window opens"
+    at(svc, 40).service()
+    let sent = take_data()
+    assert sent.segs == 1, "the NIC is offered one frame of three segments"
+    assert sent.bytes == HELD_MSS * 3, "that frame carries every queued byte"
+    assert svc.nic.tso_gso_size == HELD_MSS as u16, "the device is told the segment size"
+    assert svc.counters.send_fails == 0, "the frame fits the buffer"
+    0
+
+# A stream with three segments queued behind a shut window, on a NIC that
+# splits frames of up to sixteen.
+fn three_segments_held(svc: @&TestSvc, port: u16) -> Option<TcpTestStream>
+    let st = match establish_shut(svc, port)
+        Some(s) => s
+        None => return None
+    if not publish_held(st.handle, HELD_MSS * 3)
+        return None
+    at(svc, 30).service()
+    if take_data().segs != 0
+        return None
+    svc.nic.tso_bytes = 16 * HELD_MSS
+    Some(st)
+
+# The next hop's ARP entry has expired. A segment that waits for ARP is
+# copied to the wait store, which holds one link frame: a TSO frame there
+# fails after SND.NXT moved. The window opens to one segment per frame.
+[[test]]
+fn test_tcp_no_tso_frame_waits_for_arp() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match three_segments_held(svc, 8101)
+        Some(s) => s
+        None =>
+            assert false, "three segments held behind a shut window"
+            return 1
+    let stale: u64 = 40 + ARP_ENTRY_TTL_MS
+    assert open_shut_window(8101, @st), "the window opens"
+    at(svc, stale).service()
+    assert svc.counters.send_fails == 0, "every segment waits for ARP, none fails"
+    assert resolve_peer(svc), "the next hop is asked again"
+    at(svc, stale + 1).service()
+    let sent = take_data()
+    assert sent.bytes == HELD_MSS * 3, "every queued byte leaves once ARP answers"
+    assert sent.segs == 3, "one segment per frame"
+    0
+
+# Every transmit buffer is on the wire. A segment is then built in the
+# private frame and queued, which holds one link frame: a TSO frame there
+# fails after SND.NXT moved. The window opens to one segment per frame.
+[[test]]
+fn test_tcp_no_tso_frame_without_a_free_transmit_buffer() -> i32
+    let room: u32 = 2
+    let svc = bound_tx(10, room)
+    app_attach(svc)
+    let st = match three_segments_held(svc, 8102)
+        Some(s) => s
+        None =>
+            assert false, "three segments held behind a shut window"
+            return 1
+    # The frame slots and the jumbo buffer.
+    for i in 0..(room + 1)
+        assert svc.send_frame(filler(i as u8)) == Sent.Published, "a filler takes a buffer"
+    assert open_shut_window(8102, @st), "the window opens"
+    at(svc, 40).service()
+    assert svc.counters.send_fails == 0, "every segment is queued, none fails"
+    let first = take_data()
+    at(svc, 41).service()
+    let rest = take_data()
+    assert first.bytes + rest.bytes == HELD_MSS * 3, "every queued byte leaves once a buffer frees"
+    assert first.segs + rest.segs == 3, "one segment per frame"
     0
 
 # Fewer transmit buffers than the initial window. One pass fills every

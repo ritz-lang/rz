@@ -7,12 +7,14 @@
 # from). Each is parsed and re-serialised byte for byte.
 
 import netstack.checksum { inet_finish }
+import netstack.ipv4 { IpProto, IPV4_TOTAL_MAX, ipv4_frame_write, ipv4_frame_write_within }
 import netstack.tcp.segment {
     Segment, SegError, SackBlock,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_ECE, TCP_CWR,
     TCP_CSUM_START, TCP6_CSUM_START, TCP_CSUM_OFF,
     parse, parse_v6, parse_trusted, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
-    tcp_frame_write, tcp_frame_write_partial, tcp6_frame_write, tcp6_frame_write_partial,
+    tcp_frame_write, tcp_frame_write_partial, tcp_frame_write_partial_tso,
+    tcp6_frame_write, tcp6_frame_write_partial,
 }
 import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_chain }
@@ -84,6 +86,8 @@ const UNKNOWN: [32]u8 = [
 ]
 
 var g_out: [2048]u8
+var g_jumbo: [8192]u8
+var g_jumbo_part: [8192]u8
 
 fn same(a: [u8], b: [u8]) -> bool
     if a.len != b.len
@@ -491,6 +495,60 @@ fn test_sequence_arithmetic_wraps() -> i32
     assert seq_between(0xFFFFFFFF, 0xFFFFFFFE, 1), "inside across the wrap"
     assert seq_between(0, 0xFFFFFFFE, 1), "the far side of the wrap"
     assert not seq_between(1, 0xFFFFFFFE, 1), "the end is exclusive across the wrap"
+    0
+
+# A frame the device will split is larger than the link MTU. The link
+# writer refuses it. The TSO writer sends it with DF set, and leaves the
+# checksum for the device to finish.
+[[test]]
+fn test_tso_frame_exceeds_the_link_mtu_and_keeps_df() -> i32
+    var body: [2000]u8 = [0xAB; 2000]
+    let payload: [u8] = @body
+    let seg = Segment.new(44000, 80, 1, 2, TCP_PSH | TCP_ACK, 65535, payload)
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 1500 }
+    let dst_mac: MacAddr = [9, 9, 9, 9, 9, 9]
+    let frame: [u8] = @g_jumbo
+    match tcp_frame_write(frame, link, dst_mac, OUR_IP, PEER_IP, @seg)
+        Ok(_) =>
+            assert false, "the link MTU refuses the frame"
+        Err(_) => pass
+    let part: [u8] = @g_jumbo_part
+    let m = match tcp_frame_write_partial_tso(part, link, dst_mac, OUR_IP, PEER_IP, @seg)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "tcp_frame_write_partial_tso accepts it"
+            return 2
+    let tcp_at: i64 = ETH_PAYLOAD_OFF + 20
+    let tcp_len: i64 = seg.header_len() + 2000
+    assert m == tcp_at + tcp_len, "the whole payload is in the frame"
+    assert part[ETH_PAYLOAD_OFF + 6] == 0x40, "DF stays set"
+    match parse(part[tcp_at..m], OUR_IP, PEER_IP)
+        Ok(_) =>
+            assert false, "a partial checksum does not verify"
+        Err(e) =>
+            match e
+                SegError.Checksum => pass
+                _ =>
+                    assert false, "the partial field fails the checksum"
+    let finished = inet_finish(part[TCP_CSUM_START as i64..m], TCP_CSUM_OFF as i64)
+    assert finished, "the device can finish it"
+    match parse(part[tcp_at..m], OUR_IP, PEER_IP)
+        Ok(done) =>
+            assert done.payload.len == 2000, "the finished payload"
+        Err(_) =>
+            assert false, "the finished segment verifies"
+    let wide = match ipv4_frame_write_within(
+        frame, link, dst_mac, IpProto.Tcp, OUR_IP, PEER_IP, tcp_len, IPV4_TOTAL_MAX as u32
+    )
+        Ok(w) => w
+        Err(_) =>
+            assert false, "ipv4_frame_write_within allows the ceiling"
+            return 3
+    assert wide == ETH_PAYLOAD_OFF + 20 + tcp_len, "the datagram length"
+    match ipv4_frame_write(frame, link, dst_mac, IpProto.Tcp, OUR_IP, PEER_IP, tcp_len)
+        Ok(_) =>
+            assert false, "the link MTU still refuses it"
+        Err(_) => pass
     0
 
 # The service's frame writer: Ethernet and IPv4 headers around the segment,

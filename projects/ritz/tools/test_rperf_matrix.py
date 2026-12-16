@@ -16,9 +16,11 @@ Run with:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -236,6 +238,15 @@ def _fill_between_markers():
 
 
 @pytest.mark.unit
+def test_a_before_row_is_labeled_in_the_table():
+    doc = _doc("bridge-harland-host", "2026-01-01T00:00:00Z", 1000)
+    doc["row"] = "bridge-harland-host-before"
+    table = mx.render_table([doc])
+    assert "Harland ↔ host Linux (tap bridge) (before)" in table
+    plain = mx.render_table([_doc("bridge-harland-host", "2026-01-01T00:00:00Z", 1000)])
+    assert "(before)" not in plain
+
+
 def test_render_and_fill():
     assert_rows(lambda check: check(), [
         ("the newest document per row and host", (_newest_wins,)),
@@ -250,14 +261,27 @@ def test_render_and_fill():
 # The committed results and the doc
 
 
+# Rows the matrix had before the tap bridge. They stay committed.
+BASE_ROWS = ("linux-loopback", "harland-linux", "harland-harland", "native-lx")
+
+
+def _base_row(row: str) -> str:
+    if row.endswith("-before"):
+        return row[: -len("-before")]
+    return row
+
+
 @pytest.mark.unit
 def test_committed_results_cover_the_matrix():
-    """Every row has a document; each measured every mode; a run fails only
-    in a correctness-only row, and says why; each file is named for its
+    """The original rows stay committed. A newer row is committed only once
+    it has been measured, and then every mode is present. A run fails only
+    in a correctness-only row, and says why. Each file is named for its
     date, host and row."""
     docs = mx.load_results(mx.RESULTS_DIR)
-    assert {d["row"] for d in docs} == set(mx.ROW_BY_KEY)
+    assert set(BASE_ROWS) <= set(mx.ROW_BY_KEY)
+    assert set(BASE_ROWS) <= {d["row"] for d in docs}
     for doc in docs:
+        assert _base_row(doc["row"]) in mx.ROW_BY_KEY, doc["row"]
         assert doc["host"]["virt"] in ("nested", "bare-metal")
         assert {r["mode"] for r in doc["runs"]} == set(mx.MODES), doc["row"]
         for run in doc["runs"]:
@@ -265,10 +289,149 @@ def test_committed_results_cover_the_matrix():
             if run["status"] != "ok":
                 assert doc["correctness_only"], f"{what} failed in a performance row"
                 assert run.get("why"), f"{what} failed without saying why"
+            elif doc["row"] in mx.PERFORMANCE_ROWS:
+                client = run["client"]
+                if run["mode"] == "tcp-bulk":
+                    assert client["bytes"] > 0, what
+                else:
+                    assert client["count"] > 0, what
     for path in mx.RESULTS_DIR.glob("*.json"):
         doc = json.loads(path.read_text(encoding="utf-8"))
         if doc.get("schema") == mx.SCHEMA:
             assert path.name == mx.result_name(doc["started"][:10], doc["host"]["name"], doc["row"])
+
+
+def _ok(direction: str, mode: str, **client) -> dict:
+    return {"direction": direction, "mode": mode, "status": "ok", "client": client}
+
+
+@pytest.mark.unit
+def test_bridge_ratios_and_the_regression_ratchet():
+    """Exactly 15%, 80%, 50% and 2x pass. One step past fails."""
+    assert mx.regressed(1000, 849, higher_is_worse=False)
+    assert not mx.regressed(1000, 850, higher_is_worse=False)
+    assert mx.regressed(1000, 1151, higher_is_worse=True)
+    assert not mx.regressed(1000, 1150, higher_is_worse=True)
+    assert not mx.regressed(0, 1, higher_is_worse=False)
+
+    harland = {"runs": [
+        _ok(mx.DIR_HARLAND_TO_HOST, "tcp-bulk", bits_per_sec=80),
+        _ok(mx.DIR_HOST_TO_HARLAND, "tcp-bulk", bits_per_sec=100),
+        _ok(mx.DIR_HARLAND_TO_HOST, "tcp-rr", p50_ns=200, p99_ns=400),
+        _ok(mx.DIR_HOST_TO_HARLAND, "tcp-rr", p50_ns=100, p99_ns=200),
+    ]}
+    guest = {"runs": [
+        _ok(mx.DIR_LINUX_TO_HOST, "tcp-bulk", bits_per_sec=160),
+        _ok(mx.DIR_HOST_TO_LINUX, "tcp-bulk", bits_per_sec=200),
+        _ok(mx.DIR_LINUX_TO_HOST, "tcp-rr", p50_ns=100, p99_ns=200),
+        _ok(mx.DIR_HOST_TO_LINUX, "tcp-rr", p50_ns=50, p99_ns=100),
+    ]}
+    on_the_line = mx.bridge_ratios(harland, guest)
+    assert on_the_line["tx_balance"] == 0.80
+    assert on_the_line["bulk_harland_to_host_over_linux"] == 0.50
+    assert on_the_line["rr_harland_to_host_p50_times"] == 2.0
+    assert on_the_line["rr_harland_to_host_p99_times"] == 2.0
+    assert mx.ratio_failures(on_the_line) == []
+
+    harland["runs"][0]["client"]["bits_per_sec"] = 79
+    short = mx.bridge_ratios(harland, guest)
+    assert short["tx_balance"] < 0.80
+    assert any("tx balance" in item for item in mx.ratio_failures(short))
+    harland["runs"][0]["client"]["bits_per_sec"] = 80
+    harland["runs"][2]["client"]["p50_ns"] = 201
+    slow = mx.bridge_ratios(harland, guest)
+    assert any(item.startswith("rr_harland_to_host_p50_times") for item in mx.ratio_failures(slow))
+
+    for key in mx.PERFORMANCE_ROWS:
+        assert key in mx.ROW_BY_KEY
+        topo = mx.ROW_BY_KEY[key].topology
+        if key.startswith("bridge"):
+            assert "tap bridge" in topo, key
+        if key == "bridge-linux-guest":
+            assert "same virtio" in topo
+        if key.startswith("internet"):
+            assert "remote" in topo, key
+
+
+@pytest.mark.unit
+def test_an_internet_peer_is_named_by_host_never_by_address():
+    """Results are committed and published; the peer's address is not."""
+    assert mx.peer_label("skronk", "aaron@203.0.113.9") == "skronk"
+    assert mx.peer_label("", "aaron@skronk") == "skronk"
+    assert mx.peer_label("", "skronk") == "skronk"
+    assert mx.peer_label("", "") == "the peer"
+
+
+@pytest.mark.unit
+def test_harland_taps_cap_gso_to_one_virtio_buffer():
+    """A Harland guest posts 32768-byte buffers and asks for GUEST_TSO4.
+    The Linux guest row stays uncapped: its baseline was measured that way."""
+    room = 32768 - 12 - 14
+    assert mx.live.harland_gso_max("bridge-harland-host") == room
+    assert mx.live.harland_gso_max("bridge-harland-harland") == room
+    assert mx.live.harland_gso_max("internet-harland") == room
+    assert mx.live.harland_gso_max("bridge-linux-guest") is None
+    assert mx.live.harland_gso_max("internet-linux") is None
+    assert mx.live.HARLAND_GSO_MAX <= room
+
+
+@pytest.mark.unit
+def test_gso_cap_covers_the_bridge_the_route_uses():
+    """A socket's size goal is the bridge's, because that is the route.
+    Dropping the bridge from the cap brings back one-MSS software segmentation."""
+    both = mx.live.gso_cap_commands("rperfbr0", ("rperfa",), 16000)
+    assert [cmd[3] for cmd in both] == ["rperfbr0", "rperfa"]
+    assert all(cmd[-1] == "16000" for cmd in both)
+    two = mx.live.gso_cap_commands("rperfbr0", ("rperfa", "rperfb"), 16000)
+    assert [cmd[3] for cmd in two] == ["rperfbr0", "rperfa", "rperfb"]
+    assert mx.live.gso_cap_commands("rperfbr0", ("rperfa",), None) == []
+    assert "_cap_gso" in inspect.getsource(mx.live.TapBridge._up)
+    assert "_cap_gso" in inspect.getsource(mx.live.TapBridge.nic)
+
+
+@pytest.mark.unit
+def test_linux_guest_init_assigns_eth0_before_exec():
+    """The guest kernel does not apply ip=. rperf is a child of init,
+    so its exit does not panic and drop the summary still in the UART."""
+    src = mx.linux_guest_init_c(["-c", "10.99.0.1", "-p", "9", "-t", "5"])
+    assert "SIOCSIFADDR" in src
+    assert "10.99.0.20" in src
+    assert "/sys/class/net/eth0" in src
+    assert src.index("SIOCSIFADDR") < src.index('execv("/rperf"')
+    assert src.index("fork()") < src.index('execv("/rperf"')
+    assert src.index('execv("/rperf"') < src.index("waitpid(")
+    assert "pause()" in src
+    assert "-t" in src and "5" in src
+
+
+@pytest.mark.unit
+def test_cpio_and_archive_before():
+    blob = mx.cpio_newc([("bin/rperf", b"hello", 0o100755)])
+    assert blob.startswith(b"070701")
+    assert b"TRAILER!!!" in blob
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        src = directory / "2026-12-16-bangerang-bridge-harland-host.json"
+        src.write_text(json.dumps({
+            "row": "bridge-harland-host",
+            "started": "2026-12-16T01:02:03Z",
+            "host": {"name": "bangerang"},
+        }), encoding="utf-8")
+        dest = mx.archive_before(src)
+        assert dest is not None
+        assert dest.name == "2026-12-16-bangerang-bridge-harland-host-before.json"
+        assert json.loads(dest.read_text(encoding="utf-8"))["row"] == "bridge-harland-host-before"
+        first = dest.read_text(encoding="utf-8")
+        src.write_text(json.dumps({
+            "row": "bridge-harland-host",
+            "started": "2026-12-16T04:05:06Z",
+            "host": {"name": "bangerang"},
+            "later": True,
+        }), encoding="utf-8")
+        again = mx.archive_before(src)
+        assert again == dest
+        assert dest.read_text(encoding="utf-8") == first
+        assert mx.archive_before(dest) is None
 
 
 @pytest.mark.unit
