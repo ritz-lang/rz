@@ -1,0 +1,284 @@
+# sshd_session.ritz - the program a login runs, under the user's view
+#
+# A session is rzsh, or `rzsh -c COMMAND` for `ssh host COMMAND`, started as
+# authd starts a console session: with exactly the user's view of the tree
+# (authd's lib/view.ritz: the system read-only, /dev, the home and /tmp
+# read-write) and SPAWN on sshd's job so the shell can run programs, with
+# HOME, USER and TERM set. When the client asked for a terminal the program
+# runs on a new pty sized as asked; otherwise its stdin and stdout are pipes
+# and its stderr shares stdout. The view's handles are revoked when the
+# session ends, and with them every copy the program made.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, TryRead, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.job { CAP_TYPE_JOB, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Winsize }
+import ritzlib.term { Pty, pty_open, set_winsize }
+import ritzlib.timedread { wait_readable }
+
+import lib.view { ViewError, revoke_all, session_view }
+
+import ssh.server.channel { ClientPty }
+
+pub const SHELL: StrView = "/bin/rzsh"
+const DEFAULT_TERM: StrView = "dumb"
+const MAX_DIM: u32 = 1000
+
+# Why a session's program did not start.
+pub enum LoginError
+    NoNamespace                  # sshd holds no namespace to narrow
+    NoJob                        # sshd holds no job to spawn in
+    View(ViewError)              # the user's view could not be made
+    Pty(Errno)
+    Pipe(Errno)
+    Spawn(Errno)
+
+impl LoginError
+    pub fn describe(self: LoginError) -> StrView
+        match self
+            NoNamespace => "no namespace to narrow"
+            NoJob => "no job to spawn in"
+            View(_) => "the user's view could not be made"
+            Pty(_) => "no pty"
+            Pipe(_) => "no pipe"
+            Spawn(_) => "the shell did not start"
+
+# What one look at the program's output found.
+pub enum Output
+    Bytes(i64)                   # this many bytes were read
+    Nothing                      # nothing waiting
+    Ended                        # the program's end is closed
+
+# A running login: the program, the ends sshd holds and the view it was
+# given.
+pub struct Login
+    child: Child
+    pty: Option<Pty>             # the terminal; its master is input and output
+    stdin: Option<Fd>            # the write end of stdin's pipe, without a pty
+    stdout: Option<Fd>           # the read end of stdout's pipe, without a pty
+    view: Vec<CapHandle>
+    job: CapHandle               # the narrowed job the program was given
+    exited: Option<i32>
+
+impl Login
+    # Hand `data` to the program's input. False once its end is gone.
+    pub fn write(self: @Login, data: [u8]) -> bool
+        let written: Result<(), Errno> = match self.pty
+            Some(p) => p.master_fd().write_all(data)
+            None =>
+                match self.stdin
+                    Some(fd) => fd.write_all(data)
+                    None => return false
+        match written
+            Ok(_) => true
+            Err(_) => false
+
+    # The client sent EOF: close the program's input. On a pty that is the
+    # terminal's end-of-file character.
+    pub fn close_input(self: @&Login)
+        match self.pty
+            Some(p) =>
+                var eof: [1]u8 = [4]
+                let _ = p.master_fd().write_all(@eof)
+            None =>
+                match self.stdin
+                    Some(fd) =>
+                        var end: Fd = fd
+                        let _ = end.close()
+                        self.stdin = None
+                    None => pass
+
+    # Read what the program wrote into `buf`, without waiting.
+    pub fn read(self: @Login, buf: [u8]) -> Output
+        let raw: i32 = match self.pty
+            Some(p) => p.master_fd().raw()
+            None =>
+                match self.stdout
+                    Some(fd) => fd.raw()
+                    None => return Output.Ended
+        match wait_readable(raw, 0)
+            Ok(ready) =>
+                if not ready
+                    return Output.Nothing
+            Err(_) => return Output.Ended
+        let read: Result<i64, Errno> = match self.pty
+            Some(p) => p.master_fd().read(buf)
+            None =>
+                match self.stdout
+                    Some(fd) => fd.read(buf)
+                    None => return Output.Ended
+        match read
+            Ok(n) =>
+                if n == 0
+                    Output.Ended
+                else
+                    Output.Bytes(n)
+            Err(_) => Output.Ended
+
+    # The terminal was resized; nothing without a pty.
+    pub fn resize(self: @Login, cols: u32, rows: u32)
+        match self.pty
+            Some(p) =>
+                let _ = set_winsize(p.master_fd().raw(), @winsize(cols, rows))
+            None => pass
+
+    # The program's exit status once it has exited, collected once.
+    pub fn exit_status(self: @&Login) -> Option<i32>
+        match self.exited
+            Some(code) => return Some(code)
+            None => pass
+        match self.child.try_wait()
+            Ok(state) =>
+                match state
+                    Some(code) =>
+                        self.exited = Some(code)
+                        Some(code)
+                    None => None
+            Err(_) =>
+                self.exited = Some(-1)
+                Some(-1)
+
+    # Stop the program if it still runs and revoke everything it was given.
+    pub fn end(self: @&Login)
+        if self.exited.is_none()
+            self.child.stop()
+        for i in 0..self.view.len()
+            let _ = self.view[i].revoke()
+        let _ = self.job.revoke()
+        match self.pty
+            Some(p) =>
+                var held: Pty = p
+                let _ = held.close()
+            None => pass
+
+fn winsize(cols: u32, rows: u32) -> Winsize
+    Winsize { ws_row: clamp(rows), ws_col: clamp(cols), ws_xpixel: 0, ws_ypixel: 0 }
+
+fn clamp(n: u32) -> u16
+    if n == 0 or n > MAX_DIM
+        return 0
+    n as u16
+
+# Start `user`'s session: rzsh, or `rzsh -c command`, in `home`, on a pty
+# when `pty` is Some.
+pub fn start_session(user: StrView, home: StrView, pty: Option<ClientPty>,
+                     cmd_line: Option<StrView>) -> Result<Login, LoginError>
+    let whole: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
+        Some(h) => h
+        None => return Err(LoginError.NoNamespace)
+    let own: CapHandle = match seed_of_type(CAP_TYPE_JOB)
+        Some(h) => h
+        None => return Err(LoginError.NoJob)
+    let view: Vec<CapHandle> = match session_view(user, @whole)
+        Ok(v) => v
+        Err(e) => return Err(LoginError.View(e))
+    let job: CapHandle = match own.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
+        Ok(h) => h
+        Err(e) =>
+            revoke_all(@view)
+            return Err(LoginError.Spawn(e))
+    var term: String = string_new()
+    match @pty
+        Some(p) =>
+            let asked: StrView = p.term()
+            let name: StrView = if asked.is_empty() then DEFAULT_TERM else asked
+            format_into(@&term, "TERM={name}")
+        None => format_into(@&term, "TERM={DEFAULT_TERM}")
+    var env_home: String = string_new()
+    format_into(@&env_home, "HOME={home}")
+    var env_user: String = string_new()
+    format_into(@&env_user, "USER={user}")
+    let env: [3]StrView = [env_home.as_view(), env_user.as_view(), term.as_view()]
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("rzsh")
+    match cmd_line
+        Some(line) =>
+            argv.push("-c")
+            argv.push(line)
+        None => pass
+    var cmd: Command = command(SHELL, span_from_vec<StrView>(@argv))
+    cmd.exact_caps()
+    cmd.environment(@env)
+    let seeded: Result<(), Errno> = seed_all(@&cmd, @view, @job)
+    match seeded
+        Ok(_) => pass
+        Err(e) =>
+            abandon(@view, @job)
+            return Err(LoginError.Spawn(e))
+    match pty
+        Some(request) => spawn_on_pty(@&cmd, @request, view, job)
+        None => spawn_on_pipes(@&cmd, view, job)
+
+fn seed_all(cmd: @&Command, view: @Vec<CapHandle>, job: @CapHandle) -> Result<(), Errno>
+    cmd.seed_cap(job)?
+    for i in 0..view.len()
+        cmd.seed_cap(@view[i])?
+    Ok(())
+
+fn abandon(view: @Vec<CapHandle>, job: @CapHandle)
+    revoke_all(view)
+    let _ = job.revoke()
+
+fn spawn_on_pty(cmd: @&Command, request: @ClientPty, view: Vec<CapHandle>,
+                job: CapHandle) -> Result<Login, LoginError>
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(e) =>
+            abandon(@view, @job)
+            return Err(LoginError.Pty(e))
+    let _ = set_winsize(pty.master_fd().raw(), @winsize(request.cols(), request.rows()))
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    # The program holds its own 0-2; sshd's slave would hide its exit.
+    let _ = pty.close_slave()
+    match spawned
+        Ok(child) =>
+            Ok(Login {
+                child: child, pty: Some(pty), stdin: None, stdout: None,
+                view: view, job: job, exited: None
+            })
+        Err(e) =>
+            let _ = pty.close()
+            abandon(@view, @job)
+            Err(LoginError.Spawn(e))
+
+fn spawn_on_pipes(cmd: @&Command, view: Vec<CapHandle>,
+                  job: CapHandle) -> Result<Login, LoginError>
+    var input: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            abandon(@view, @job)
+            return Err(LoginError.Pipe(e))
+    var output: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            let _ = input.close()
+            abandon(@view, @job)
+            return Err(LoginError.Pipe(e))
+    cmd.stdin_from(@input.read)
+    cmd.stdout_to(@output.write)
+    cmd.stderr_to(@output.write)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    let _ = input.read.close()
+    let _ = output.write.close()
+    match spawned
+        Ok(child) =>
+            Ok(Login {
+                child: child, pty: None, stdin: Some(input.write), stdout: Some(output.read),
+                view: view, job: job, exited: None
+            })
+        Err(e) =>
+            let _ = input.write.close()
+            let _ = output.read.close()
+            abandon(@view, @job)
+            Err(LoginError.Spawn(e))

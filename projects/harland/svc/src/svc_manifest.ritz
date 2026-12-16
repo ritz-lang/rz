@@ -7,6 +7,8 @@
 #     args = ["--serve"]           # argv[1..]; argv[0] is exec
 #     restart = "on-failure"       # on-failure | always | never
 #     managed = "supervisor"       # supervisor | kernel (listed, not started)
+#     spawns = false               # true: SPAWN on its own job, which takes
+#                                  # one of the spawn's seeds
 #
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | job
@@ -25,7 +27,7 @@
 import ritzlib.cap {
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
     CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
-    CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, SPAWN_SEEDS_MAX,
+    CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_DERIVE, SPAWN_SEEDS_MAX,
 }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT }
 import ritzlib.gvec { Vec, vec_new }
@@ -36,6 +38,9 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 pub import svc_restart { RestartPolicy }
+
+# Where svcd reads manifests when its command line names no directory.
+pub const DEFAULT_SERVICES_DIR: StrView = "/etc/services"
 
 # The only namespace the kernel can hand out today: the whole tree.
 const NAMESPACE_ROOT: StrView = "/"
@@ -76,6 +81,7 @@ pub struct Manifest
     restart: RestartPolicy
     managed: Managed
     caps: Vec<CapGrant>
+    spawns: bool                # seeded SPAWN on its own job, to start programs
 
 # Why a manifest is refused. Each carries the key, value or word at fault.
 pub enum ManifestError
@@ -124,13 +130,16 @@ struct RightWord
     word: StrView
     bit: u32
 
-const NAMESPACE_RIGHTS: [6]RightWord = [
+# `derive` lets a service narrow its tree into views it passes on, as sshd
+# does for a login's session; every seed carries GRANT already.
+const NAMESPACE_RIGHTS: [7]RightWord = [
     RightWord { word: "read", bit: CAP_RIGHT_READ },
     RightWord { word: "write", bit: CAP_RIGHT_WRITE },
     RightWord { word: "execute", bit: CAP_RIGHT_EXECUTE },
     RightWord { word: "create", bit: CAP_RIGHT_CREATE },
     RightWord { word: "delete", bit: CAP_RIGHT_DELETE },
     RightWord { word: "list", bit: CAP_RIGHT_LIST },
+    RightWord { word: "derive", bit: CAP_RIGHT_DERIVE },
 ]
 
 const CHANNEL_RIGHTS: [2]RightWord = [
@@ -159,6 +168,14 @@ const JOB_RIGHTS: [2]RightWord = [
 # the machine's power.
 const NEVER_GRANTABLE: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
 
+# The manifest directory svcd's command line `args` names (`svcd [DIR]`), or
+# DEFAULT_SERVICES_DIR. init starts a second svcd on an image's optional
+# services, such as sshd's, so they never mix with /etc/services.
+pub fn services_dir(args: Span<StrView>) -> StrView
+    if args.len > 1
+        return args[1]
+    DEFAULT_SERVICES_DIR
+
 # The manifest `text` holds, or why it is refused.
 pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
     let doc: TomlDocument = match toml_parse(text)
@@ -176,6 +193,7 @@ pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
     let exec: StrView = required_text(@doc, "exec")?
     if not exec.starts_with("/") or exec.contains("..")
         return Err(ManifestError.BadPath(string_from(exec)))
+    let spawns: bool = spawns_of(@doc)?
 
     Ok(Manifest {
         name: string_from(name),
@@ -183,12 +201,13 @@ pub fn parse_manifest(text: StrView) -> Result<Manifest, ManifestError>
         args: args_of(@doc)?,
         restart: restart_of(@doc)?,
         managed: managed_of(@doc)?,
-        caps: caps_of(@doc)?,
+        caps: caps_of(@doc, spawns)?,
+        spawns: spawns,
     })
 
 fn is_manifest_key(key: StrView) -> bool
     key.eq("name") or key.eq("exec") or key.eq("args") or key.eq("restart") or
-        key.eq("managed") or key.eq("cap")
+        key.eq("managed") or key.eq("cap") or key.eq("spawns")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -200,6 +219,14 @@ fn text_of(v: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
     match v.get_string()
         Some(s) => Ok(s)
         None => Err(ManifestError.WrongType(string_from(key)))
+
+fn spawns_of(doc: @TomlDocument) -> Result<bool, ManifestError>
+    match doc.get("spawns")
+        Some(v) =>
+            match v.get_bool()
+                Some(b) => Ok(b)
+                None => Err(ManifestError.WrongType(string_from("spawns")))
+        None => Ok(false)
 
 fn args_of(doc: @TomlDocument) -> Result<Vec<String>, ManifestError>
     var args: Vec<String> = vec_new<String>()
@@ -237,14 +264,17 @@ fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
         return Ok(Managed.Kernel)
     Err(ManifestError.BadValue("managed", string_from(word)))
 
-fn caps_of(doc: @TomlDocument) -> Result<Vec<CapGrant>, ManifestError>
+# The [[cap]] tables. They and the job a spawning service is seeded share
+# the spawn's seeds.
+fn caps_of(doc: @TomlDocument, spawns: bool) -> Result<Vec<CapGrant>, ManifestError>
     var caps: Vec<CapGrant> = vec_new<CapGrant>()
     let v: @TomlValue = match doc.get("cap")
         Some(found) => found
         None => return Ok(caps)
     let tables: Span<TomlValue> = v.items()
-    if tables.len > SPAWN_SEEDS_MAX as i64
-        return Err(ManifestError.TooManyCaps(tables.len))
+    let seeds: i64 = if spawns then tables.len + 1 else tables.len
+    if seeds > SPAWN_SEEDS_MAX as i64
+        return Err(ManifestError.TooManyCaps(seeds))
     for i in 0..tables.len
         caps.push(cap_of(@tables[i])?)
     Ok(caps)

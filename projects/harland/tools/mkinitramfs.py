@@ -40,6 +40,12 @@ ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 CA_BUNDLE_PATH = (Path(__file__).resolve().parent.parent.parent
                    / "cryptosec" / "certs" / "ca-certificates.crt")
 
+# sshd's service manifest, shipped at /etc/sshd/sshd.toml: the boot word
+# sshd=on starts a svcd on /etc/sshd (indium's src/init_modes.ritz).
+SSHD_MANIFEST_PATH = (Path(__file__).resolve().parent.parent.parent
+                      / "ssh" / "etc" / "sshd.toml")
+SSHD_MANIFEST_DEST = "./etc/sshd/sshd.toml"
+
 # The terminal's face, which prism's session, terminal and unlock prompt
 # rasterize at run time (angelo's MonoFont; prism term/font.ritz
 # MONO_FONT_PATH), from angelo's copy (SIL OFL, angelo/fonts/OFL.txt).
@@ -315,6 +321,13 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
             elif ca_bundle is not None:
                 raise SystemExit(
                     f"mkinitramfs: --ca-bundle {ca_bundle}: not a file")
+
+            # sshd's manifest, for the svcd sshd=on starts.
+            if SSHD_MANIFEST_PATH.is_file():
+                add_dir("./etc/sshd")
+                added.add("./etc/sshd")
+                tar.add(str(SSHD_MANIFEST_PATH), arcname=SSHD_MANIFEST_DEST,
+                        filter=_reproducible_mode(0o644))
 
             # The terminal face, readable by every user job.
             if MONO_FONT_PATH.is_file():

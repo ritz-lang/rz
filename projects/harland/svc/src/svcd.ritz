@@ -2,7 +2,8 @@
 #
 # init starts svcd in the `system` job, seeded with that job (every right)
 # and with CHANNEL, NAMESPACE, RESOLVER and DEVICE, and nothing else. svcd reads
-# every manifest in /etc/services (src/svc_manifest.ritz) and starts each
+# every manifest in /etc/services, or in the directory its one argument
+# names (src/svc_manifest.ritz), and starts each
 # service in a job of its own under `system`, with exactly the
 # capabilities its manifest lists, each narrowed to the manifest's rights.
 # When a service exits, svcd ends its job, so no helper outlives it, and
@@ -25,18 +26,20 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { list_dir, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
-import ritzlib.job { Job, CAP_TYPE_JOB }
+import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest }
+import svc_manifest { CapGrant, CapKind, Managed, Manifest, parse_manifest, services_dir }
 import svc_restart { Restarts, Verdict, restarts_new }
 
-const SERVICES_DIR: StrView = "/etc/services"
 const MANIFEST_SUFFIX: StrView = ".toml"
+# What a `spawns = true` service holds on its own job: starting programs in
+# it and passing that on to them, never ending or listing it.
+const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DERIVE
 const POLL_MS: i64 = 100
 const EXIT_NO_SYSTEM_JOB: i32 = 2
 # The exit code svcd records for a service whose exit it could not collect.
@@ -233,6 +236,14 @@ fn spawn_into(
         match cmd.seed_cap(@handle)
             Ok(_) => pass
             Err(e) => return Err(StartError.Seed(e))
+    if manifest.spawns
+        let own: CapHandle = match job.handle().narrow(SERVICE_JOB_RIGHTS)
+            Ok(h) => h
+            Err(e) => return Err(StartError.Narrow(CapKind.Job, e))
+        narrowed.push(own)
+        match cmd.seed_cap(@own)
+            Ok(_) => pass
+            Err(e) => return Err(StartError.Seed(e))
     match cmd.spawn()
         Ok(child) => Ok(child)
         Err(e) => Err(StartError.Spawn(e))
@@ -291,7 +302,7 @@ pub fn main(args: Span<StrView>) -> i32
         resolver: seed_of_type(CAP_TYPE_RESOLVER),
         device: seed_of_type(CAP_TYPE_DEVICE),
     }
-    var services: Vec<Service> = load_services(SERVICES_DIR)
+    var services: Vec<Service> = load_services(services_dir(args))
     print("[svcd] supervising {services.len()} service(s)\n")
     let clock: Instant = Instant.now()
     loop

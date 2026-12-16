@@ -1,0 +1,266 @@
+# projects/ssh/lib/server/userauth.ritz - user authentication, server side
+#
+# RFC 4252 over the `ssh-userauth` service, publickey only and ssh-ed25519
+# only (RFC 8709). The client asks for the service, may probe with `none` or
+# with an unsigned publickey query (answered PK_OK when the key would be
+# accepted), and logs in with a signature over the session identifier and
+# the request. Every other method is refused. Whether a user may log in with
+# a key is the `Accounts` trait's decision, so the platform owns the user
+# database and the authorized_keys files. Each message gets exactly one
+# reply; after MAX_AUTH_ATTEMPTS refusals the layer gives up.
+
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519Signature }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.userauth.messages {
+    ALGORITHM_ED25519, MSG_FAILURE, MSG_PK_OK, MSG_SUCCESS, MSG_USERAUTH_REQUEST
+}
+import ssh.userauth.requests {
+    METHOD_PUBLICKEY, SERVICE_CONNECTION, SERVICE_USERAUTH, signed_data
+}
+import ssh.wire { Reader, WireError, Writer }
+
+# OpenSSH's MaxAuthTries default: refusals before the connection is dropped.
+pub const MAX_AUTH_ATTEMPTS: i64 = 6
+
+const MSG_SERVICE_REQUEST: u8 = 5
+const MSG_SERVICE_ACCEPT: u8 = 6
+const METHOD_NONE: StrView = "none"
+const KEY_BYTES: i64 = 32
+const SIGNATURE_BYTES: i64 = 64
+
+# Who may log in with which key: the platform's user database.
+pub trait Accounts
+    # True when `user` may log in with the public-key blob `key_blob`
+    # (RFC 4253 §6.6). An unknown user, root, or a key not in the user's
+    # authorized_keys is false.
+    fn authorizes(self: @&Self, user: StrView, key_blob: [u8]) -> bool
+
+# Why a login attempt was refused, for the log and the throttle. The client
+# is told only FAILURE.
+pub enum AuthRefusal
+    NotAuthorized               # no such user, or the key is not theirs
+    BadSignature                # the key is theirs but the signature fails
+    UnsupportedMethod           # password, keyboard-interactive, ...
+    UnsupportedKey              # a key type other than ssh-ed25519
+
+impl AuthRefusal
+    pub fn describe(self: AuthRefusal) -> StrView
+        match self
+            NotAuthorized => "key not authorized for user"
+            BadSignature => "signature does not verify"
+            UnsupportedMethod => "method not offered"
+            UnsupportedKey => "key type not supported"
+
+# What one message did to the authentication.
+pub enum AuthStep
+    Continue                    # a service accept, a probe or a PK_OK
+    Refused
+        user: String
+        reason: AuthRefusal
+    Accepted(String)            # the user now logged in
+
+# Why authentication cannot go on: the connection should be dropped.
+pub enum ServerAuthError
+    Wire(WireError)             # a field is short, or bytes trail the request
+    Unexpected(u8)              # a message this phase does not take
+    WrongService                # a service other than ssh-userauth / ssh-connection
+    TooManyAttempts             # MAX_AUTH_ATTEMPTS refusals
+
+impl ServerAuthError
+    pub fn describe(self: ServerAuthError) -> StrView
+        match self
+            Wire(_) => "malformed userauth message"
+            Unexpected(_) => "unexpected message during userauth"
+            WrongService => "unknown service requested"
+            TooManyAttempts => "too many authentication failures"
+
+# One message's answer: the payload to send and what it meant.
+pub struct AuthReply
+    reply: Vec<u8>
+    step: AuthStep
+
+# A publickey request's fields, viewing the request payload.
+struct PublicKeyRequest
+    algorithm: StrView
+    key_blob: [u8]
+    signature: [u8]             # empty for a query
+    signed: bool
+
+pub struct ServerAuth<A: Accounts>
+    accounts: A
+    service_accepted: bool
+    refusals: i64
+    accepted: bool
+
+impl<A: Accounts> ServerAuth<A>
+    # Authentication that asks `accounts` about each key.
+    pub fn new(accounts: A) -> ServerAuth<A>
+        ServerAuth { accounts: accounts, service_accepted: false, refusals: 0, accepted: false }
+
+    # True once a user has logged in.
+    pub fn accepted(self: @ServerAuth<A>) -> bool
+        self.accepted
+
+    # Take one message payload, type byte first. `session_id` is the
+    # transport's session identifier, which a signature covers.
+    pub fn handle(self: @&ServerAuth<A>, session_id: [32]u8,
+                  payload: [u8]) -> Result<AuthReply, ServerAuthError>
+        if payload.len == 0
+            return Err(ServerAuthError.Unexpected(0))
+        let kind: u8 = payload[0]
+        if not self.service_accepted
+            if kind != MSG_SERVICE_REQUEST
+                return Err(ServerAuthError.Unexpected(kind))
+            return self.accept_service(payload)
+        if kind != MSG_USERAUTH_REQUEST or self.accepted
+            return Err(ServerAuthError.Unexpected(kind))
+        self.request(session_id, payload)
+
+    fn accept_service(self: @&ServerAuth<A>, payload: [u8]) -> Result<AuthReply, ServerAuthError>
+        var reader: Reader = Reader.new(payload)
+        wire(reader.read_byte())?
+        let service: StrView = wire(reader.read_utf8())?
+        if not reader.at_end()
+            return Err(ServerAuthError.Wire(WireError.Truncated))
+        if not service.eq(SERVICE_USERAUTH)
+            return Err(ServerAuthError.WrongService)
+        self.service_accepted = true
+        var writer: Writer = Writer.new()
+        wire(writer.write_byte(MSG_SERVICE_ACCEPT))?
+        wire(writer.write_utf8(SERVICE_USERAUTH))?
+        Ok(AuthReply { reply: writer.into_vec(), step: AuthStep.Continue })
+
+    fn request(self: @&ServerAuth<A>, session_id: [32]u8,
+               payload: [u8]) -> Result<AuthReply, ServerAuthError>
+        var reader: Reader = Reader.new(payload)
+        wire(reader.read_byte())?
+        let user: StrView = wire(reader.read_utf8())?
+        let service: StrView = wire(reader.read_utf8())?
+        let method: StrView = wire(reader.read_utf8())?
+        if not service.eq(SERVICE_CONNECTION)
+            return Err(ServerAuthError.WrongService)
+        if method.eq(METHOD_NONE)
+            if not reader.at_end()
+                return Err(ServerAuthError.Wire(WireError.Truncated))
+            return Ok(AuthReply { reply: failure()?, step: AuthStep.Continue })
+        if not method.eq(METHOD_PUBLICKEY)
+            return self.refuse(user, AuthRefusal.UnsupportedMethod)
+        let request: PublicKeyRequest = read_publickey(@&reader)?
+        if not request.algorithm.eq(ALGORITHM_ED25519) or not is_ed25519_blob(request.key_blob)
+            return self.refuse(user, AuthRefusal.UnsupportedKey)
+        if not self.accounts.authorizes(user, request.key_blob)
+            return self.refuse(user, AuthRefusal.NotAuthorized)
+        if not request.signed
+            return Ok(AuthReply {
+                reply: pk_ok(request.algorithm, request.key_blob)?,
+                step: AuthStep.Continue
+            })
+        let data: Vec<u8> = match signed_data(session_id, user, service,
+                                              request.algorithm, request.key_blob)
+            Ok(bytes) => bytes
+            Err(_) => return Err(ServerAuthError.Wire(WireError.AllocationFailed))
+        if not signature_verifies(request.key_blob, request.signature, span_from_vec<u8>(@data))
+            return self.refuse(user, AuthRefusal.BadSignature)
+        self.accepted = true
+        var writer: Writer = Writer.new()
+        wire(writer.write_byte(MSG_SUCCESS))?
+        Ok(AuthReply { reply: writer.into_vec(), step: AuthStep.Accepted(string_from(user)) })
+
+    # Answer FAILURE and count the refusal; past the cap, give up.
+    fn refuse(self: @&ServerAuth<A>, user: StrView,
+              reason: AuthRefusal) -> Result<AuthReply, ServerAuthError>
+        self.refusals += 1
+        if self.refusals >= MAX_AUTH_ATTEMPTS
+            return Err(ServerAuthError.TooManyAttempts)
+        Ok(AuthReply {
+            reply: failure()?,
+            step: AuthStep.Refused { user: string_from(user), reason: reason }
+        })
+
+# The rest of a publickey request after the method name: the signed flag,
+# the algorithm, the key blob and, when signed, the signature blob.
+fn read_publickey(reader: @&Reader) -> Result<PublicKeyRequest, ServerAuthError>
+    let signed: bool = wire(reader.read_bool())?
+    let algorithm: StrView = wire(reader.read_utf8())?
+    let key_blob: [u8] = wire(reader.read_string())?
+    var signature: [u8] = key_blob.slice(0, 0)
+    if signed
+        signature = wire(reader.read_string())?
+    if not reader.at_end()
+        return Err(ServerAuthError.Wire(WireError.Truncated))
+    Ok(PublicKeyRequest {
+        algorithm: algorithm, key_blob: key_blob, signature: signature, signed: signed
+    })
+
+# True when `blob` is exactly `string "ssh-ed25519", string key[32]`.
+fn is_ed25519_blob(blob: [u8]) -> bool
+    var reader: Reader = Reader.new(blob)
+    let name: [u8] = match reader.read_string()
+        Ok(value) => value
+        Err(_) => return false
+    if not name.as_strview().eq(ALGORITHM_ED25519)
+        return false
+    let key: [u8] = match reader.read_string()
+        Ok(value) => value
+        Err(_) => return false
+    key.len == KEY_BYTES and reader.at_end()
+
+# True when `signature_blob` (`string "ssh-ed25519", string sig[64]`) is the
+# key in `key_blob`'s signature over `data`. The key blob is already checked.
+fn signature_verifies(key_blob: [u8], signature_blob: [u8], data: [u8]) -> bool
+    var key_reader: Reader = Reader.new(key_blob)
+    match key_reader.read_string()
+        Ok(_) => pass
+        Err(_) => return false
+    let key_bytes: [u8] = match key_reader.read_string()
+        Ok(value) => value
+        Err(_) => return false
+    var sig_reader: Reader = Reader.new(signature_blob)
+    let sig_name: [u8] = match sig_reader.read_string()
+        Ok(value) => value
+        Err(_) => return false
+    if not sig_name.as_strview().eq(ALGORITHM_ED25519)
+        return false
+    let sig_bytes: [u8] = match sig_reader.read_string()
+        Ok(value) => value
+        Err(_) => return false
+    if sig_bytes.len != SIGNATURE_BYTES or not sig_reader.at_end()
+        return false
+    var key: [32]u8 = [0; 32]
+    for i in 0..KEY_BYTES
+        key[i] = key_bytes[i]
+    var signature: [64]u8 = [0; 64]
+    for i in 0..SIGNATURE_BYTES
+        signature[i] = sig_bytes[i]
+    let public_key: Ed25519PublicKey = match Ed25519PublicKey.from_bytes(key)
+        Ok(value) => value
+        Err(_) => return false
+    match public_key.verify(data, @Ed25519Signature.from_bytes(signature))
+        Ok(_) => true
+        Err(_) => false
+
+# USERAUTH_FAILURE naming the one method offered, no partial success.
+fn failure() -> Result<Vec<u8>, ServerAuthError>
+    var writer: Writer = Writer.new()
+    wire(writer.write_byte(MSG_FAILURE))?
+    wire(writer.write_name_list(METHOD_PUBLICKEY))?
+    wire(writer.write_bool(false))?
+    Ok(writer.into_vec())
+
+# USERAUTH_PK_OK echoing the queried algorithm and key.
+fn pk_ok(algorithm: StrView, key_blob: [u8]) -> Result<Vec<u8>, ServerAuthError>
+    var writer: Writer = Writer.new()
+    wire(writer.write_byte(MSG_PK_OK))?
+    wire(writer.write_utf8(algorithm))?
+    wire(writer.write_string(key_blob))?
+    Ok(writer.into_vec())
+
+fn wire<T>(result: Result<T, WireError>) -> Result<T, ServerAuthError>
+    match result
+        Ok(value) => Ok(value)
+        Err(error) => Err(ServerAuthError.Wire(error))

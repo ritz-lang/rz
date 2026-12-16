@@ -6,8 +6,9 @@ terminal or random source. The platform is supplied through five traits. This
 document is the contract the layers are built against; RFC references are
 normative where they are cited.
 
-The client targets OpenSSH servers. It is a **client only**: no listening
-socket, no server.
+The client targets OpenSSH servers. The same layers also run the other way
+round as `sshd` (§1b), the server Indium ships on Harland, built for OpenSSH
+clients.
 
 ## 1. Layers
 
@@ -159,6 +160,39 @@ a slash, or is `.` or `..`, ends the transfer, a status message's control
 bytes are replaced before they are printed, and a control line is capped at
 4 KiB. The exit code is the remote scp's, or 1 when it was happy but a file
 was skipped or the stream ended mid-file.
+
+## 1b. sshd
+
+`lib/server/` is the server side of the same layers, sans-IO like the client
+and tested the same way: the tree's own client logs in to it through memory
+(`test/test_server.ritz`).
+
+| Layer | Module | Role |
+|---|---|---|
+| Transport | `server/transport.ritz` | sends its version and KEXINIT first, answers KEX_ECDH_INIT with a reply signed by the ed25519 host key, answers every client-started rekey |
+| Userauth | `server/userauth.ritz` | `publickey` with `ssh-ed25519` only; PK_OK to a query for a key the account holds; FAILURE to everything else |
+| Session | `server/channel.ritz` | one `session` channel: `pty-req`, `shell`, `exec`, `window-change`; output paced by the client's window |
+| Facade | `server/server.ritz` | `serve`, `feed`/`advance`/`take_output`, `ServerEvent`s, `write`, `exit` |
+
+- **Algorithms** are the client's list (§3) with one host-key type,
+  `ssh-ed25519`. Strict KEX is required both ways: a client that does not
+  offer `kex-strict-c-v00@openssh.com` is refused (`negotiate_server`).
+- **Who may log in** is the platform's `Accounts` trait: a user name and a
+  key blob in, yes or no out. The Harland binary answers from authd's
+  accounts and the user's `~/.ssh/authorized_keys`; root never logs in.
+  There is no password or keyboard-interactive method, and the `none` probe
+  is answered with FAILURE naming `publickey`.
+- **Attempts are capped**: after `MAX_AUTH_ATTEMPTS` (6, OpenSSH's
+  MaxAuthTries) refused attempts the server sends DISCONNECT
+  `NO_MORE_AUTH_METHODS_AVAILABLE`. Each refusal is an `AuthRefused` event so
+  the driver can log it and throttle the peer's address.
+- **Nothing of the connection protocol is taken before login**: a message
+  numbered 80 or more ends the connection.
+- **One session per connection.** A second `session`, any other channel
+  type, `subsystem`, agent and X11 forwarding are refused. TERM is capped at
+  64 bytes, a command at 16 KiB and a dimension at 4096.
+- **Exit**: `exit(status)` sends `exit-status`, EOF and CLOSE once the
+  output the client's window held back has gone.
 
 ## 2. Platform traits
 
@@ -343,7 +377,9 @@ a malicious server. They are not assumed to control the client's machine.
 
 ## 6. Out of scope
 
-- SSH **server** (no listening side).
+- In the server: password and keyboard-interactive authentication, host
+  keys other than ed25519, more than one session per connection, and
+  server-started rekeys (the client starts them).
 - **Agent server** (`SSH_AUTH_SOCK` serving) and agent forwarding.
 - **Port forwarding**: `direct-tcpip`, `tcpip-forward`, remote forwarding.
 - **sftp** and the SFTP subsystem. `scp` speaks the legacy protocol (§1a); `-p` (preserved times), `-3`, `-l`, `-S` and remote-to-remote copies are not offered.

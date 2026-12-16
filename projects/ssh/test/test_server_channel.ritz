@@ -1,0 +1,175 @@
+# projects/ssh/test/test_server_channel.ritz - the server's session channel
+#
+# Canned client payloads against SessionChannel alone: one session per
+# connection, no other channel type, a pty only before the program starts,
+# caps on what a request carries, unknown requests refused, and data past
+# the maximum packet.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.connection.messages {
+    encode_channel_open, encode_channel_request, encode_data, encode_eof
+}
+import ssh.server.channel {
+    ChannelError, MAX_COMMAND_BYTES, MAX_TERM_BYTES, SESSION_MAX_PACKET, SESSION_WINDOW,
+    SessionChannel, SessionEvent
+}
+import ssh.wire { Writer }
+
+const CLIENT_CHANNEL: u32 = 7
+const MSG_OPEN_CONFIRMATION: u8 = 91
+const MSG_OPEN_FAILURE: u8 = 92
+const MSG_WINDOW_ADJUST: u8 = 93
+const MSG_CHANNEL_SUCCESS: u8 = 99
+const MSG_CHANNEL_FAILURE: u8 = 100
+
+[[test_helper]]
+fn feed(channel: @&SessionChannel, payload: Vec<u8>)
+    match channel.handle(span_from_vec<u8>(@payload))
+        Ok(_) => pass
+        Err(error) =>
+            assert false, "the channel takes the message"
+
+# The type byte of the last message the channel queued, or 0.
+fn last_sent(channel: @&SessionChannel) -> u8
+    var kind: u8 = 0
+    loop
+        match channel.take_message()
+            Some(payload) =>
+                kind = payload.get(0)
+            None => return kind
+
+[[test_helper]]
+fn opened() -> SessionChannel
+    var channel: SessionChannel = SessionChannel.new()
+    feed(@&channel, encode_channel_open("session", CLIENT_CHANNEL, 65536, 32768).unwrap())
+    assert last_sent(@&channel) == MSG_OPEN_CONFIRMATION, "the session opens"
+    channel
+
+fn pty_body(term: StrView, cols: u32) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    writer.write_utf8(term).unwrap()
+    writer.write_u32(cols).unwrap()
+    writer.write_u32(24).unwrap()
+    writer.write_u32(0).unwrap()
+    writer.write_u32(0).unwrap()
+    writer.write_string(span_from_strview("")).unwrap()
+    writer.into_vec()
+
+fn text_body(text: StrView) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    writer.write_utf8(text).unwrap()
+    writer.into_vec()
+
+fn request(name: StrView, body: @Vec<u8>) -> Vec<u8>
+    encode_channel_request(0, name, true, span_from_vec<u8>(body)).unwrap()
+
+[[test]]
+fn test_server_channel_refuses_a_second_session_and_other_kinds() -> i32
+    var channel: SessionChannel = opened()
+    feed(@&channel, encode_channel_open("session", 8, 65536, 32768).unwrap())
+    assert last_sent(@&channel) == MSG_OPEN_FAILURE, "one session per connection"
+    feed(@&channel, encode_channel_open("direct-tcpip", 9, 65536, 32768).unwrap())
+    assert last_sent(@&channel) == MSG_OPEN_FAILURE, "no port forwarding"
+    0
+
+[[test]]
+fn test_server_channel_takes_a_pty_only_before_the_program_starts() -> i32
+    var channel: SessionChannel = opened()
+    let pty: Vec<u8> = pty_body("vt100", 80)
+    feed(@&channel, request("pty-req", @pty))
+    assert last_sent(@&channel) == MSG_CHANNEL_SUCCESS, "the pty is granted"
+    let empty: Vec<u8> = vec_new<u8>()
+    feed(@&channel, request("shell", @empty))
+    assert last_sent(@&channel) == MSG_CHANNEL_SUCCESS, "the shell starts"
+    feed(@&channel, request("pty-req", @pty))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "no pty after the start"
+    feed(@&channel, request("shell", @empty))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "no second program"
+    match channel.next_event()
+        Some(event) =>
+            match event
+                Shell(pty_given) =>
+                    assert pty_given.is_some(), "the shell has its pty"
+                _ =>
+                    assert false, "the event is Shell"
+        None =>
+            assert false, "a Shell event"
+    0
+
+[[test]]
+fn test_server_channel_refuses_requests_past_their_caps() -> i32
+    var channel: SessionChannel = opened()
+    var long_term: Vec<u8> = vec_new<u8>()
+    for i in 0..(MAX_TERM_BYTES + 1)
+        long_term.push('x')
+    let wide: Vec<u8> = pty_body(span_from_vec<u8>(@long_term).as_strview(), 80)
+    feed(@&channel, request("pty-req", @wide))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "a TERM past the cap"
+    let huge: Vec<u8> = pty_body("xterm", 70000)
+    feed(@&channel, request("pty-req", @huge))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "a width past MAX_DIMENSION"
+    var long_command: Vec<u8> = vec_new<u8>()
+    for i in 0..(MAX_COMMAND_BYTES + 1)
+        long_command.push('a')
+    let command: Vec<u8> = text_body(span_from_vec<u8>(@long_command).as_strview())
+    feed(@&channel, request("exec", @command))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "a command past the cap"
+    assert channel.next_event().is_none(), "nothing starts"
+    0
+
+[[test]]
+fn test_server_channel_refuses_unknown_requests() -> i32
+    var channel: SessionChannel = opened()
+    let body: Vec<u8> = text_body("sftp")
+    feed(@&channel, request("subsystem", @body))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "no subsystems"
+    let agent: Vec<u8> = vec_new<u8>()
+    feed(@&channel, request("auth-agent-req@openssh.com", @agent))
+    assert last_sent(@&channel) == MSG_CHANNEL_FAILURE, "no agent forwarding"
+    0
+
+[[test]]
+fn test_server_channel_regrants_its_window_and_caps_a_packet() -> i32
+    var channel: SessionChannel = opened()
+    var chunk: Vec<u8> = vec_new<u8>()
+    for i in 0..SESSION_MAX_PACKET
+        chunk.push('d')
+    var sent: i64 = 0
+    var adjusted: bool = false
+    while sent + SESSION_MAX_PACKET <= SESSION_WINDOW
+        feed(@&channel, encode_data(0, span_from_vec<u8>(@chunk)).unwrap())
+        if last_sent(@&channel) == MSG_WINDOW_ADJUST
+            adjusted = true
+        sent += SESSION_MAX_PACKET
+    assert adjusted, "the window is granted back as it is used"
+    var oversized: Vec<u8> = vec_new<u8>()
+    for i in 0..(SESSION_MAX_PACKET + 1)
+        oversized.push('o')
+    let payload: Vec<u8> = encode_data(0, span_from_vec<u8>(@oversized)).unwrap()
+    match channel.handle(span_from_vec<u8>(@payload))
+        Ok(_) =>
+            assert false, "a packet past the maximum is refused"
+        Err(error) =>
+            match error
+                PacketTooLarge => pass
+                _ =>
+                    assert false, "the error names the packet size"
+    0
+
+[[test]]
+fn test_server_channel_refuses_a_message_for_another_channel() -> i32
+    var channel: SessionChannel = opened()
+    let eof: Vec<u8> = encode_eof(5).unwrap()
+    match channel.handle(span_from_vec<u8>(@eof))
+        Ok(_) =>
+            assert false, "channel 5 is not open"
+        Err(error) =>
+            match error
+                UnknownChannel(number) =>
+                    assert number == 5, "it names the channel"
+                _ =>
+                    assert false, "UnknownChannel"
+    0

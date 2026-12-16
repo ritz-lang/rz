@@ -1,0 +1,72 @@
+# sshd_accounts.ritz - who may log in to sshd, and with which keys
+#
+# A login names an authd account (the store in /etc/authd) other than root,
+# and signs with a key listed in that account's ~/.ssh/authorized_keys. Only
+# plain `ssh-ed25519 <base64> [comment]` lines count: a line with options,
+# another key type or one that does not parse authorizes nothing, so a line
+# sshd does not understand can only refuse. Both files are read afresh for
+# each attempt, so an added or removed key takes effect at the next login.
+
+import ritzlib.fs { path_join, read_file }
+import ritzlib.option { Option }
+import ritzlib.span { Bytes }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.account { Account }
+import lib.store { AccountStore }
+
+import ssh.keyfile { KEY_TYPE }
+import ssh.pubkey { PublicKeyLine, parse_line }
+import ssh.server.userauth { Accounts }
+
+pub const AUTHD_STORE_DIR: StrView = "/etc/authd"
+const AUTHORIZED_KEYS: StrView = ".ssh/authorized_keys"
+const ROOT: StrView = "root"
+
+# True when one plain ssh-ed25519 line of `text`, an authorized_keys file,
+# holds exactly `key_blob`.
+pub fn authorized_in(text: StrView, key_blob: [u8]) -> bool
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        rest = if end >= rest.len then "" else rest.skip(end + 1)
+        let trimmed: StrView = line.trim()
+        if trimmed.is_empty() or trimmed.starts_with("#")
+            continue
+        match parse_line(trimmed)
+            Ok(parsed) =>
+                if parsed.key_type().eq(KEY_TYPE) and parsed.blob().eq(@key_blob)
+                    return true
+            Err(_) => pass
+    false
+
+# The home of the authd account `user` in the store at `store_dir`; None for
+# root, an unknown name or a store that can't be read.
+pub fn account_home(store_dir: StrView, user: StrView) -> Option<String>
+    if user.eq(ROOT)
+        return None
+    let store: AccountStore = match AccountStore.open(store_dir)
+        Ok(s) => s
+        Err(_) => return None
+    match store.find(user)
+        Some(account) => Some(account.home.clone())
+        None => None
+
+# The accounts sshd serves: authd's store and each home's authorized_keys.
+pub struct StoreAccounts
+    store_dir: String
+
+pub fn store_accounts(store_dir: StrView) -> StoreAccounts
+    StoreAccounts { store_dir: string_from(store_dir) }
+
+impl Accounts for StoreAccounts
+    fn authorizes(self: @&StoreAccounts, user: StrView, key_blob: [u8]) -> bool
+        let home: String = match account_home(self.store_dir.as_view(), user)
+            Some(h) => h
+            None => return false
+        let path: String = path_join(home.as_view(), AUTHORIZED_KEYS)
+        match read_file(path.as_view())
+            Ok(text) => authorized_in(text.as_view(), key_blob)
+            Err(_) => false

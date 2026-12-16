@@ -23,7 +23,7 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
-import boot_mode { RunCommand, run_gets_gpu }
+import boot_mode { BootMode, RunCommand, run_gets_gpu }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
@@ -56,6 +56,8 @@ const INIT_RESOLVER_HANDLE: u64 = (5 << 32) | 4
 const INIT_DEVICE_HANDLE: u64 = (10 << 32) | 9
 
 const SVCD_PATH: StrView = "/bin/svcd"
+# Where sshd=on's svcd reads its manifests.
+const SSHD_SERVICES_DIR: StrView = "/etc/sshd"
 pub const AUTHD_PATH: StrView = "/bin/authd"
 
 # How long prismd gets to map the frame and enter its loop before init
@@ -497,7 +499,44 @@ fn run_svcd(root: @Job) -> Result<i32, Errno>
 
 fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     let args: [1]StrView = [SVCD_PATH]
-    var cmd: Command = command(SVCD_PATH, @args)
+    var cmd: Command = svcd_command(system, @args)?
+    var child: Child = cmd.spawn()?
+    print("[init] svcd started (pid {child.pid()})\n")
+    child.wait()
+
+# sshd=on: start sshd's svcd when `mode` keeps the machine up; a boot that
+# powers off after one program has no use for it.
+pub fn start_sshd_beside(mode: @BootMode)
+    match *mode
+        Shell | Login | Prism | PrismV2 | Services | Unlock => start_sshd_services()
+        Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
+
+# The sshd=on boot word: a second svcd, in a `system` job of its own,
+# supervising the manifests in /etc/sshd (sshd's, shipped in every image)
+# beside whatever the mode runs. init does not wait for it, and a failure to
+# start it leaves the mode running without sshd.
+fn start_sshd_services()
+    let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
+    let system: Job = match root.create_child()
+        Ok(j) => j
+        Err(e) =>
+            print("[init] no job for sshd's svcd (errno {e.code()})\n")
+            return
+    let args: [2]StrView = [SVCD_PATH, SSHD_SERVICES_DIR]
+    var cmd: Command = match svcd_command(@system, @args)
+        Ok(c) => c
+        Err(e) =>
+            print("[init] sshd's svcd did not start (errno {e.code()})\n")
+            return
+    let started: Result<Child, Errno> = cmd.spawn()
+    match started
+        Ok(child) => print("[init] sshd's svcd started (pid {child.pid()})\n")
+        Err(e) => print("[init] sshd's svcd did not start (errno {e.code()})\n")
+
+# svcd's command line `args` in `system`, holding the job with every right
+# and init's CHANNEL, NAMESPACE, RESOLVER and DEVICE, and nothing else.
+fn svcd_command(system: @Job, args: Span<StrView>) -> Result<Command, Errno>
+    var cmd: Command = command(SVCD_PATH, args)
     cmd.in_job(system)
     cmd.exact_caps()
     let job: CapHandle = system.handle()
@@ -508,9 +547,7 @@ fn spawn_svcd(system: @Job) -> Result<i32, Errno>
     for packed in seeds
         let handle: CapHandle = CapHandle.from_packed(packed)
         cmd.seed_cap(@handle)?
-    var child: Child = cmd.spawn()?
-    print("[init] svcd started (pid {child.pid()})\n")
-    child.wait()
+    Ok(cmd)
 
 # authd's command line `args`, holding the capabilities
 # projects/authd/lib/seat.ritz's AUTHD_SEED_* lists first, in that order:

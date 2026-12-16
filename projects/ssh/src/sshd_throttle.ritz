@@ -1,0 +1,154 @@
+# sshd_throttle.ritz - how often a peer may fail to log in to sshd
+#
+# Each address that fails gets a window: MAX_FAILURES refused logins within
+# WINDOW_MS shut it out for BLOCK_MS, and its next connection is dropped
+# before the key exchange. A login that succeeds forgets the address. The
+# table is bounded: a new address takes a free row, else the row least
+# recently failed, so a flood of addresses can't grow it.
+#
+# Pure: the [[test]]s below run it on the host with a fake clock.
+
+import ritzlib.net_addr { IpAddr, Ipv4Addr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+pub const MAX_FAILURES: i64 = 5
+pub const WINDOW_MS: i64 = 60_000
+pub const BLOCK_MS: i64 = 60_000
+const ROWS: i64 = 32
+
+# One address's recent failures.
+struct Row
+    addr: IpAddr
+    failures: i64
+    first_ms: i64            # when the window of `failures` opened
+    last_ms: i64             # the latest failure, for eviction
+    blocked_until: i64       # 0 when not blocked
+
+pub struct Throttle
+    rows: Vec<Row>               # at most ROWS
+
+pub fn throttle_new() -> Throttle
+    Throttle { rows: vec_new<Row>() }
+
+impl Throttle
+    # False while `addr` is shut out at `now_ms`.
+    pub fn allows(self: @Throttle, addr: @IpAddr, now_ms: i64) -> bool
+        match self.find(addr)
+            Some(i) => now_ms >= self.rows[i].blocked_until
+            None => true
+
+    # One refused login from `addr` at `now_ms`. True when this failure
+    # shuts the address out.
+    pub fn failed(self: @&Throttle, addr: @IpAddr, now_ms: i64) -> bool
+        let slot: i64 = match self.find(addr)
+            Some(i) => i
+            None => self.claim(addr, now_ms)
+        var row: Row = self.rows[slot]
+        if now_ms - row.first_ms >= WINDOW_MS
+            row.failures = 0
+            row.first_ms = now_ms
+        row.failures += 1
+        row.last_ms = now_ms
+        var blocked: bool = false
+        if row.failures >= MAX_FAILURES
+            row.blocked_until = now_ms + BLOCK_MS
+            row.failures = 0
+            row.first_ms = now_ms
+            blocked = true
+        self.rows.set(slot, row)
+        blocked
+
+    # A login from `addr` succeeded: forget its failures.
+    pub fn succeeded(self: @&Throttle, addr: @IpAddr)
+        match self.find(addr)
+            Some(i) =>
+                self.rows.remove_at(i)
+            None => pass
+
+    fn find(self: @Throttle, addr: @IpAddr) -> Option<i64>
+        for i in 0..self.rows.len()
+            if self.rows[i].addr.equals(addr)
+                return Some(i)
+        None
+
+    # A fresh row for a new address: a new one while fewer than ROWS exist,
+    # else the one whose latest failure is oldest and that is not shut out
+    # at `now_ms`, else the first.
+    fn claim(self: @&Throttle, addr: @IpAddr, now_ms: i64) -> i64
+        let fresh: Row = Row { addr: *addr, failures: 0, first_ms: now_ms, last_ms: now_ms,
+                               blocked_until: 0 }
+        if self.rows.len() < ROWS
+            self.rows.push(fresh)
+            return self.rows.len() - 1
+        var oldest: i64 = 0
+        var oldest_ms: i64 = 0
+        var found: bool = false
+        for i in 0..self.rows.len()
+            let row: @Row = @self.rows[i]
+            let idle: bool = now_ms >= row.blocked_until
+            if idle and (not found or row.last_ms < oldest_ms)
+                oldest = i
+                oldest_ms = row.last_ms
+                found = true
+        self.rows.set(oldest, fresh)
+        oldest
+
+fn v4(last: u8) -> IpAddr
+    IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, last]))
+
+[[test]]
+fn test_throttle_blocks_after_max_failures_in_the_window() -> i32
+    var t: Throttle = throttle_new()
+    let peer: IpAddr = v4(2)
+    for i in 0..MAX_FAILURES - 1
+        assert not t.failed(@peer, i * 1000), "under the limit"
+        assert t.allows(@peer, i * 1000), "still allowed"
+    assert t.failed(@peer, 5000), "the fifth failure blocks"
+    assert not t.allows(@peer, 5000), "blocked"
+    assert not t.allows(@peer, 5000 + BLOCK_MS - 1), "blocked until the end"
+    assert t.allows(@peer, 5000 + BLOCK_MS), "allowed again"
+    0
+
+[[test]]
+fn test_throttle_failures_outside_the_window_do_not_add_up() -> i32
+    var t: Throttle = throttle_new()
+    let peer: IpAddr = v4(3)
+    for i in 0..MAX_FAILURES * 3
+        assert not t.failed(@peer, i * WINDOW_MS / 2), "two per window at most"
+    assert t.allows(@peer, MAX_FAILURES * 3 * WINDOW_MS), "never blocked"
+    0
+
+[[test]]
+fn test_throttle_success_forgets_the_failures() -> i32
+    var t: Throttle = throttle_new()
+    let peer: IpAddr = v4(4)
+    for i in 0..MAX_FAILURES - 1
+        let _ = t.failed(@peer, i)
+    t.succeeded(@peer)
+    assert not t.failed(@peer, 10), "the count started again"
+    0
+
+[[test]]
+fn test_throttle_keeps_addresses_apart() -> i32
+    var t: Throttle = throttle_new()
+    let bad: IpAddr = v4(5)
+    let good: IpAddr = v4(6)
+    for i in 0..MAX_FAILURES
+        let _ = t.failed(@bad, i)
+    assert not t.allows(@bad, 10), "the failing peer is blocked"
+    assert t.allows(@good, 10), "another peer is not"
+    0
+
+[[test]]
+fn test_throttle_table_is_bounded_and_keeps_blocked_rows() -> i32
+    var t: Throttle = throttle_new()
+    let bad: IpAddr = v4(1)
+    for i in 0..MAX_FAILURES
+        let _ = t.failed(@bad, i)
+    for n in 0..200
+        let octets: [4]u8 = [192, 168, (n / 250) as u8, (n % 250) as u8]
+        let other: IpAddr = IpAddr.V4(Ipv4Addr.from_octets(octets))
+        let _ = t.failed(@other, 100 + n)
+    assert not t.allows(@bad, 300), "a flood of new addresses does not free the blocked one"
+    0

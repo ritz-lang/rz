@@ -1,0 +1,440 @@
+# sshd_harland.ritz - the SSH server on Harland, shipped as /bin/sshd
+#
+#     sshd [-p PORT]
+#
+# svcd starts it for the boot word sshd=on (projects/ssh/etc/sshd.toml). It
+# listens on PORT (22) through netd and serves up to MAX_CONNECTIONS at
+# once with the sans-IO server (ssh.server.server): publickey logins only
+# (ssh-ed25519), for an authd account other than root whose
+# ~/.ssh/authorized_keys lists the key (sshd_accounts.ritz), then the user's
+# shell or one command on a pty or pipes, under the user's view
+# (sshd_session.ritz). An address that keeps failing is shut out for a while
+# (sshd_throttle.ritz).
+#
+# The host key is made on the first start and kept at
+# /var/lib/sshd/ssh_host_ed25519_key, which persists where /var does.
+#
+# Every line it prints starts `sshd:`; the boot test reads them.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, read_file, write_file_bytes_mode }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import libnet.blocking { g_exchange, g_net_session, net_attach }
+import libnet.error { NetError }
+import libnet.session { Session }
+import libnet.tcp { TcpListener, TcpStream }
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.random { random_bytes }
+
+import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
+import ssh.transport { Rng }
+import ssh.server.channel { ClientPty }
+import ssh.server.server { Server, ServerEvent, serve }
+import ssh.server.userauth { AuthRefusal }
+
+import sshd_accounts { AUTHD_STORE_DIR, StoreAccounts, account_home, store_accounts }
+import sshd_session { Login, Output, start_session }
+import sshd_startups { Startup, startup_to_drop }
+import sshd_throttle { Throttle, throttle_new }
+
+const LISTEN_PORT: u16 = 22
+const HOST_KEY_DIR: StrView = "/var/lib/sshd"
+const HOST_KEY_PATH: StrView = "/var/lib/sshd/ssh_host_ed25519_key"
+const HOST_KEY_MODE: i32 = 384               # 0600
+const HOST_KEY_COMMENT: StrView = "sshd@harland"
+
+const EXIT_USAGE: i32 = 2
+const EXIT_NO_KEY: i32 = 3
+const EXIT_NO_NET: i32 = 4
+
+# How long a client has from connecting to logging in.
+const LOGIN_GRACE_MS: i64 = 30_000
+# Connections served at once; of them, at most MAX_STARTUPS may still be
+# logging in (sshd_startups.ritz).
+const MAX_CONNECTIONS: i64 = 8
+# A park lasts at most this long, so a session's output is forwarded within
+# it; every network event ends it sooner. sshd serves no inbox clients, so
+# what a park returns needs no answer.
+const PARK_MS: u64 = 20
+const READ_CHUNK: i64 = 16384
+# The program's output is read only while less than this waits for the
+# client's window or the socket, so a fast writer can't grow sshd.
+const MAX_BACKLOG: i64 = 262_144
+
+# The Harland CSPRNG (getrandom). harland_client has the same one, but
+# importing it brings the resolver's names, which clash with authd's.
+struct HarlandRng
+
+impl Rng for HarlandRng
+    fn fill(self: @&HarlandRng, buf: [u8]) -> Result<(), CryptoError>
+        if random_bytes(buf.ptr, buf.len as u64) == 0
+            return Ok(())
+        Err(CryptoError.RandomFailed)
+
+pub fn main(args: Span<StrView>) -> i32
+    let port: u16 = match port_of(args)
+        Some(p) => p
+        None =>
+            print("sshd: usage: sshd [-p PORT]\n")
+            return EXIT_USAGE
+    let key_text: String = match host_key_text()
+        Ok(text) => text
+        Err(why) =>
+            print("sshd: no host key: {why}\n")
+            return EXIT_NO_KEY
+    match net_attach()
+        Ok(_) => pass
+        Err(_) =>
+            print("sshd: no network service\n")
+            return EXIT_NO_NET
+    let net: Session = g_net_session
+    let listener: TcpListener = match listen(@net, port)
+        Ok(l) => l
+        Err(e) =>
+            print("sshd: cannot listen on port {port}: {e.message()}\n")
+            return EXIT_NO_NET
+    print("sshd: listening on port {port}\n")
+    var throttle: Throttle = throttle_new()
+    var slots: Vec<Slot> = vec_new<Slot>()
+    var chunk: [READ_CHUNK]u8
+    let buf: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
+    loop
+        var moved: bool = false
+        if slots.len() < MAX_CONNECTIONS
+            match listener.accept()
+                Ok(found) =>
+                    match found
+                        Some(stream) =>
+                            admit(@&slots, stream, key_text.as_view(), @throttle)
+                            moved = true
+                        None => pass
+                Err(e) =>
+                    print("sshd: the listener failed: {e.message()}\n")
+                    return EXIT_NO_NET
+        for i in 0..slots.len()
+            if slots[i].step(buf, @&throttle)
+                moved = true
+        var i: i64 = slots.len()
+        while i > 0
+            i -= 1
+            if slots[i].done
+                slots[i].conn.finish()
+                slots.remove_at(i)
+        wake(@net)
+        if not moved
+            let _ = net.park(PARK_MS)
+
+# `-p PORT` or nothing; None for anything else.
+fn port_of(args: Span<StrView>) -> Option<u16>
+    if args.len <= 1
+        return Some(LISTEN_PORT)
+    if args.len != 3 or not args[1].eq("-p")
+        return None
+    match args[2].parse_i64()
+        Some(n) =>
+            if n < 1 or n > 65535
+                return None
+            Some(n as u16)
+        None => None
+
+# The armored host key, made and saved on the first start.
+fn host_key_text() -> Result<String, StrView>
+    match read_file(HOST_KEY_PATH)
+        Ok(text) =>
+            match parse_private(text.as_view(), "")
+                Ok(key) =>
+                    log_fingerprint(@key)
+                    return Ok(text)
+                Err(_) => return Err("the saved host key does not parse")
+        Err(e) =>
+            match e
+                NoEnt => pass
+                _ => return Err("the saved host key can't be read")
+    let key: Ed25519Key = match Ed25519Key.generate(HOST_KEY_COMMENT)
+        Ok(k) => k
+        Err(_) => return Err("no randomness for a new host key")
+    let text: String = match key.private_armored("")
+        Ok(t) => t
+        Err(_) => return Err("the new host key can't be encoded")
+    match mkdir_all(HOST_KEY_DIR)
+        Ok(_) => pass
+        Err(_) => print("sshd: {HOST_KEY_DIR} can't be made; the host key lasts this boot only\n")
+    match write_file_bytes_mode(HOST_KEY_PATH, text.as_view().as_bytes(), HOST_KEY_MODE)
+        Ok(_) => print("sshd: made a host key at {HOST_KEY_PATH}\n")
+        Err(_) =>
+            print("sshd: {HOST_KEY_PATH} can't be written; the host key lasts this boot only\n")
+    log_fingerprint(@key)
+    Ok(text)
+
+fn log_fingerprint(key: @Ed25519Key)
+    match key.fingerprint()
+        Ok(line) => print("sshd: host key {line.as_view()}\n")
+        Err(_) => pass
+
+fn wake(net: @Session)
+    net.wake(g_exchange.take_published())
+
+fn listen(net: @Session, port: u16) -> Result<TcpListener, NetError>
+    let any: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), port)
+    loop
+        match TcpListener.bind(@&g_exchange, any)?
+            Some(l) => return Ok(l)
+            None => pass
+        wake(net)
+        let _ = net.park(PARK_MS)
+
+# One connection's state beside the protocol: the login, the program it
+# runs and what is still to be sent.
+struct Conn
+    peer: IpAddr
+    user: Option<String>
+    login: Option<Login>
+    pending: Vec<u8>             # bytes for the socket the ring did not take
+    exited: bool                 # exit() was sent
+    peer_gone: bool
+
+# One served connection: the socket, the protocol and the state beside it.
+struct Slot
+    stream: TcpStream
+    server: Server<HarlandRng, StoreAccounts>
+    conn: Conn
+    started: i64
+    done: bool
+
+impl Slot
+    # Move whatever is ready one step: the socket's bytes into the server,
+    # its events into the program, the program's output back. True when
+    # anything moved; `done` once the connection is over.
+    fn step(self: @&Slot, buf: [u8], throttle: @&Throttle) -> bool
+        var moved: bool = false
+        if not self.conn.peer_gone
+            match self.stream.read(buf)
+                Ok(got) =>
+                    match got
+                        Some(n) =>
+                            if n == 0
+                                self.conn.peer_gone = true
+                            else
+                                self.server.feed(buf[0..n])
+                                moved = true
+                        None => pass
+                Err(_) => self.conn.peer_gone = true
+        let advanced: bool = match self.server.advance()
+            Ok(_) => true
+            Err(e) =>
+                let from: String = self.conn.peer.to_string()
+                print("sshd: connection from {from.as_view()} ended: {e.describe()}\n")
+                false
+        if handle_events(@&self.server, @&self.conn, throttle)
+            moved = true
+        if forward_output(@&self.server, @&self.conn, buf)
+            moved = true
+        let out: Vec<u8> = self.server.take_output()
+        self.conn.pending.push_span(span_from_vec<u8>(@out))
+        if not flush(@self.stream, @&self.conn)
+            self.conn.peer_gone = true
+        if not advanced or self.conn.peer_gone
+            self.done = true
+        if self.server.closed() and self.conn.pending.len() == 0
+            self.done = true
+        if not self.server.authenticated() and now_millis() - self.started > LOGIN_GRACE_MS
+            let from: String = self.conn.peer.to_string()
+            print("sshd: {from.as_view()} did not log in in time\n")
+            self.done = true
+        moved
+
+    fn logging_in(self: @Slot) -> bool
+        not self.done and not self.server.authenticated()
+
+# Take a new connection: refuse an address the throttle has shut out, make
+# room among the logins in progress, and start its protocol. The key is
+# parsed afresh for each connection: the transport owns and wipes its copy.
+fn admit(slots: @&Vec<Slot>, stream: TcpStream, key_text: StrView, throttle: @Throttle)
+    let peer: IpAddr = stream.peer().ip()
+    let now: i64 = now_millis()
+    if not throttle.allows(@peer, now)
+        let from: String = peer.to_string()
+        print("sshd: dropped {from.as_view()}: too many failed logins\n")
+        return
+    make_room(slots)
+    let key: Ed25519Key = match parse_private(key_text, "")
+        Ok(k) => k
+        Err(_) =>
+            print("sshd: the host key does not parse\n")
+            return
+    let accounts: StoreAccounts = store_accounts(AUTHD_STORE_DIR)
+    let server: Server<HarlandRng, StoreAccounts> = match serve(HarlandRng {}, key, accounts)
+        Ok(s) => s
+        Err(e) =>
+            print("sshd: cannot start a connection: {e.describe()}\n")
+            return
+    let conn: Conn = Conn {
+        peer: peer, user: None, login: None, pending: vec_new<u8>(),
+        exited: false, peer_gone: false
+    }
+    slots.push(Slot { stream: stream, server: server, conn: conn, started: now, done: false })
+
+# With MAX_STARTUPS logins in progress, end the one that started first.
+fn make_room(slots: @&Vec<Slot>)
+    var seen: Vec<Startup> = vec_new<Startup>()
+    for i in 0..slots.len()
+        seen.push(Startup { started_ms: slots[i].started, logging_in: slots[i].logging_in() })
+    match startup_to_drop(span_from_vec<Startup>(@seen))
+        Some(o) =>
+            let from: String = slots[o].conn.peer.to_string()
+            print("sshd: dropped {from.as_view()}: too many logins in progress\n")
+            slots[o].done = true
+        None => pass
+
+# Act on the server's events. True when any came.
+fn handle_events(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn,
+                 throttle: @&Throttle) -> bool
+    var any: bool = false
+    loop
+        let event: ServerEvent = match server.next()
+            Some(e) => e
+            None => return any
+        any = true
+        match event
+            Authenticated(user) =>
+                let from: String = conn.peer.to_string()
+                print("sshd: session start user={user.as_view()} from={from.as_view()}\n")
+                throttle.succeeded(@conn.peer)
+                conn.user = Some(user)
+            AuthRefused(user, reason) =>
+                let from: String = conn.peer.to_string()
+                let why: StrView = reason.describe()
+                print("sshd: refused user={user.as_view()} from={from.as_view()} reason={why}\n")
+                if counts_against(reason) and throttle.failed(@conn.peer, now_millis())
+                    print("sshd: shutting out {from.as_view()} for a while\n")
+            Shell(pty) => start_program(server, conn, pty, None)
+            Exec(command, pty) => start_program(server, conn, pty, Some(command))
+            Input(data) =>
+                match @conn.login
+                    Some(login) =>
+                        let _ = login.write(span_from_vec<u8>(@data))
+                    None => pass
+            InputClosed =>
+                match @&conn.login
+                    Some(login) => login.close_input()
+                    None => pass
+            Resize(cols, rows) =>
+                match @conn.login
+                    Some(login) => login.resize(cols, rows)
+                    None => pass
+            Closed => conn.peer_gone = true
+
+# True for a refusal the throttle counts: a key that was offered and
+# refused. Asking which methods there are (`none`) is how every client
+# starts, not a guess.
+fn counts_against(reason: AuthRefusal) -> bool
+    match reason
+        NotAuthorized | BadSignature | UnsupportedKey => true
+        UnsupportedMethod => false
+
+# Start the user's shell, or `command`, for the logged-in user.
+fn start_program(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn,
+                 pty: Option<ClientPty>, command: Option<String>)
+    if conn.login.is_some()
+        return
+    let user: String = match @conn.user
+        Some(u) => u.clone()
+        None => return
+    let home: String = match account_home(AUTHD_STORE_DIR, user.as_view())
+        Some(h) => h
+        None =>
+            let _ = server.exit(1)
+            return
+    let line: Option<StrView> = match @command
+        Some(c) => Some(c.as_view())
+        None => None
+    match start_session(user.as_view(), home.as_view(), pty, line)
+        Ok(login) => conn.login = Some(login)
+        Err(e) =>
+            print("sshd: user={user.as_view()}: {e.describe()}\n")
+            let _ = server.exit(1)
+            conn.exited = true
+
+# Move the program's output to the client, and its exit once the output has
+# ended. True when anything moved.
+fn forward_output(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn, buf: [u8]) -> bool
+    if conn.exited or server.unsent() + conn.pending.len() > MAX_BACKLOG
+        return false
+    let drained: Drained = match @&conn.login
+        Some(login) => drain_output(server, login, buf)
+        None => return false
+    match drained.status
+        Some(status) =>
+            let _ = server.exit(status)
+            conn.exited = true
+            true
+        None => drained.moved
+
+# What one look at a program's output did.
+struct Drained
+    moved: bool
+    status: Option<i32>          # the exit status, once the output has ended
+
+# Read what `login`'s program has written into the server, until nothing is
+# waiting or its output ends.
+fn drain_output(server: @&Server<HarlandRng, StoreAccounts>, login: @&Login,
+                buf: [u8]) -> Drained
+    var moved: bool = false
+    loop
+        match login.read(buf)
+            Bytes(n) =>
+                let _ = server.write(buf[0..n])
+                moved = true
+            Nothing => return Drained { moved: moved, status: None }
+            Ended => return Drained { moved: true, status: Some(wait_status(login)) }
+
+# The program's status once its output has ended; it exits soon after.
+fn wait_status(login: @&Login) -> i32
+    for _ in 0..500
+        match login.exit_status()
+            Some(code) => return code
+            None => sleep_ms(10)
+    1
+
+# Hand pending bytes to the socket. False when the stream failed.
+fn flush(stream: @TcpStream, conn: @&Conn) -> bool
+    if conn.pending.len() == 0
+        return true
+    match stream.write_all(span_from_vec<u8>(@conn.pending))
+        Ok(n) =>
+            if n >= conn.pending.len()
+                conn.pending.clear()
+            else if n > 0
+                conn.pending = conn.pending.slice(n, conn.pending.len())
+            true
+        Err(_) => false
+
+impl Conn
+    # The connection is over: stop the program and log the end.
+    fn finish(self: @&Conn)
+        match @&self.login
+            Some(login) =>
+                let status: Option<i32> = login.exit_status()
+                login.end()
+                match @self.user
+                    Some(u) =>
+                        let name: StrView = u.as_view()
+                        match status
+                            Some(code) => print("sshd: session end user={name} status={code}\n")
+                            None => print("sshd: session end user={name} status=stopped\n")
+                    None => pass
+            None =>
+                match @self.user
+                    Some(u) => print("sshd: session end user={u.as_view()} status=none\n")
+                    None => pass
+        self.login = None
