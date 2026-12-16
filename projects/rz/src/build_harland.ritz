@@ -6,6 +6,8 @@
 # image's own ritz1 -> rllvm -> rld, with the runtime's link inputs
 # in /lib and ritzlib's sources under /share. It runs -j N steps at once, one
 # per CPU without it, and reuses each object and program that is current.
+# build and run take --release, the package's release profile; test builds
+# and runs the debug one, and refuses --release.
 #
 # `run` builds, then runs the first [[bin]] with the arguments after `--` and
 # this process's stdio, and exits with its code. `clean` removes each
@@ -17,6 +19,7 @@
 import ritzlib.fmt
 import ritzlib.fs { is_dir, path_join, remove_dir_all }
 import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String }
@@ -24,6 +27,7 @@ import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore }
 import lib.manifest { Manifest }
 import lib.manifest_types { Bin, span_at }
+import lib.object_cache { ObjectCache }
 import src.args { Args }
 import src.guest_build {
     GUEST_OS, Plan, RunError, RunReport, Toolchain, guest_object_cache, harland_toolchain,
@@ -31,7 +35,7 @@ import src.guest_build {
 }
 import src.guest_packages {
     EXIT_USAGE, build_package, build_packages, chosen_packages, load, load_and_build,
-    one_package, refuse_release, step_jobs, target_os_ok
+    one_package, profile_named, refuse_release_tests, step_jobs, target_os_ok
 }
 import src.guest_progress { Progress }
 import src.test_discovery { discover_test_files }
@@ -45,7 +49,7 @@ fn test_package(dir: StrView, jobs: i64) -> i32
         None => return 1
     let tools: Toolchain = harland_toolchain()
     if has_harland_target(@manifest)
-        if build_package(@manifest, @tools, jobs, None).is_none()
+        if build_package(@manifest, @tools, "", jobs, None).is_none()
             return 1
     match discover_test_files(dir, manifest.package(), manifest.document())
         Ok(files) => run_test_files(@manifest, @tools, @files, jobs)
@@ -102,7 +106,8 @@ fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: 
 # Run `plan` the way a package build does. 0 when every step exits 0.
 fn execute_plan(plan: @Plan, tools: @Toolchain, jobs: i64, name: StrView) -> i32
     var progress: Progress = Progress.start(name)
-    let ran: Result<RunReport, RunError> = match guest_object_cache(tools, ArtifactStore.new())
+    let shared: Option<ObjectCache> = guest_object_cache(tools, plan, ArtifactStore.new())
+    let ran: Result<RunReport, RunError> = match shared
         Some(cache) => plan.run_through(jobs, cache, @&progress)
         None => plan.run(jobs, @&progress)
     match ran
@@ -137,8 +142,6 @@ pub fn cmd_build(args: Args) -> i32
 # `run [PROJECT] [-- ARGS]`: build, then run the first [[bin]] with ARGS and
 # exit with its code.
 pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
-    if args.release_mode
-        return refuse_release()
     if not target_os_ok(@args)
         return EXIT_USAGE
     let jobs: i64 = match step_jobs(@args)
@@ -148,7 +151,9 @@ pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
         Some(d) => d
         None => return 1
     let tools: Toolchain = harland_toolchain()
-    let plan: Plan = match load_and_build(dir.as_view(), @tools, jobs, args.bin)
+    let built: Option<Plan> = load_and_build(dir.as_view(), @tools, profile_named(@args), jobs,
+                                             args.bin)
+    let plan: Plan = match built
         Some(p) => p
         None => return 1
     if plan.programs.len == 0
@@ -166,7 +171,7 @@ pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
 # `test [PROJECT | --all]`.
 pub fn cmd_test(args: Args) -> i32
     if args.release_mode
-        return refuse_release()
+        return refuse_release_tests()
     if not target_os_ok(@args)
         return EXIT_USAGE
     let jobs: i64 = match step_jobs(@args)

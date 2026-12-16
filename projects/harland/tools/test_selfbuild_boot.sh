@@ -9,6 +9,9 @@
 #   netd    `rz build projects/harland/system --bin netd`: the network
 #           service, the first step to swapping in a netd built on the guest
 #           (docs/NETD_LIVE_SWAP.md section 7, N1)
+#   netd-release
+#           the same with `--release`: the optimised netd the host ships,
+#           which N2/N3 swap in (NETD_LIVE_SWAP.md section 7)
 #
 # The image is the dev box's (projects/indium/Makefile, DEVBOX_INITRAMFS),
 # assembled from the gate's OS build like every boot step:
@@ -22,12 +25,13 @@
 #
 # The TAR is \harland\initramfs.tar on the ESP, as `make shell` boots it: the
 # loader keeps it in boot memory and the kernel adopts its files in place.
-# \harland\cmdline is `-- run=/test/selfbuild_check /src/rz/PACKAGE BIN`, so
+# \harland\cmdline is `-- run=/test/selfbuild_check /src/rz/PACKAGE BIN
+# [release]`, so
 # init starts the program, prints "[init] run /test/selfbuild_check exited N"
 # and powers off.
 #
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
-# `rz build /src/rz/PACKAGE --bin BIN`, prints the linked ELF's size and
+# `rz build /src/rz/PACKAGE --bin BIN [--release]`, prints the linked ELF's size and
 # sha256 (the sha256 again alone, as "SELFBUILD_SHA256 <hex>"), writes it to
 # /var/BIN and syncs /var. kfs saves /var to
 # virtio-blk device 1, a blank raw disk here (device 0 is an empty
@@ -52,7 +56,7 @@
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
 # gate.
 #
-# Usage: tools/test_selfbuild_boot.sh [ritz1|netd]   (default ritz1)
+# Usage: tools/test_selfbuild_boot.sh [ritz1|netd|netd-release]   (default ritz1)
 #        SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N  seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR   copy the serial log (selfbuild.log), the host's
@@ -73,13 +77,24 @@ ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-# PACKAGE (below /src/rz), BIN, and the known-failures/ unit of its hash.
+# PACKAGE (below /src/rz), BIN, its build PROFILE, and the known-failures/
+# unit of its hash.
 TARGET="${1:-ritz1}"
+PROFILE=debug
 case "$TARGET" in
     ritz1) PACKAGE=projects/ritz/ritz1; BIN=ritz1.harland; SHA_CHECK=selfbuild-sha256 ;;
     netd) PACKAGE=projects/harland/system; BIN=netd; SHA_CHECK=netd-sha256 ;;
-    *) echo "usage: $0 [ritz1|netd]" >&2; exit 2 ;;
+    netd-release) PACKAGE=projects/harland/system; BIN=netd; PROFILE=release
+        SHA_CHECK=netd-release-sha256 ;;
+    *) echo "usage: $0 [ritz1|netd|netd-release]" >&2; exit 2 ;;
 esac
+# The release profile's words: rz's flag, and selfbuild_check's argument.
+RZ_PROFILE=()
+GUEST_PROFILE=""
+if [ "$PROFILE" = release ]; then
+    RZ_PROFILE=(--release)
+    GUEST_PROFILE=" release"
+fi
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -167,12 +182,13 @@ ln -s "$HOST_RLD" "$REF/bin/rld"
 ln -s "$SHIM" "$REF/lib/ritz_start.o"
 ln -s "$LINK_SCRIPT" "$REF/lib/linker_pie.ld"
 REFERENCE="$WORK/$BIN.reference"
-(cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN") > "$WORK/ref.log" 2>&1 \
+(cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN" "${RZ_PROFILE[@]}") \
+    > "$WORK/ref.log" 2>&1 \
     || { cat "$WORK/ref.log"; echo "FAIL: the host's reference build of $BIN failed"; exit 1; }
-cp "$REF/src/rz/$PACKAGE/build/debug/$BIN" "$REFERENCE"
+cp "$REF/src/rz/$PACKAGE/build/$PROFILE/$BIN" "$REFERENCE"
 rm -rf "$REF"
 REF_SHA="$(sha256sum "$REFERENCE" | cut -d' ' -f1)"
-echo "reference: $BIN $(stat -c %s "$REFERENCE") bytes sha256 $REF_SHA (host, the guest's plan)"
+echo "reference: $BIN ($PROFILE) $(stat -c %s "$REFERENCE") bytes sha256 $REF_SHA (host, the guest's plan)"
 
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
@@ -184,7 +200,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 echo "image: $(stat -c %s "$ESP/harland/initramfs.tar") bytes, /src/rz layer $(stat -c %s "$WORK/src/src.tar") bytes"
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN" > "$ESP/harland/cmdline"
+printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN$GUEST_PROFILE" > "$ESP/harland/cmdline"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -201,7 +217,7 @@ truncate -s 1M "$WORK/placeholder.img"
 truncate -s 256M "$WORK/data.img"
 
 LOG="$WORK/selfbuild.log"
-echo "--- boot: selfbuild_check $PACKAGE $BIN (timeout ${TIMEOUT}s)"
+echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
 started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
@@ -296,5 +312,5 @@ if [ "$rc" -ne 0 ]; then
     echo "-----------------------"
     exit 1
 fi
-echo "PASS: the guest built $BIN with ritz1 -> rllvm -> rld, $identical ($ACCEL)"
+echo "PASS: the guest built $BIN ($PROFILE) with ritz1 -> rllvm -> rld, $identical ($ACCEL)"
 exit 0

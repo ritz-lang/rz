@@ -17,6 +17,8 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore }
 import lib.manifest { Manifest, manifest_load }
+import lib.manifest_types { Profile }
+import lib.object_cache { ObjectCache }
 import src.args { Args }
 import src.guest_build {
     GUEST_OS, Plan, PlanError, RunError, RunReport, Toolchain, guest_object_cache, plan_build,
@@ -94,11 +96,16 @@ pub fn target_os_ok(args: @Args) -> bool
             false
         None => true
 
-# The guest builds the debug profile only; a --release build that quietly
-# made a debug one would claim work it did not do. Prints why, and returns
+# The profile `args` names, as Package.build_profile takes it: "release" for
+# --release, else "", the debug profile.
+pub fn profile_named(args: @Args) -> StrView
+    if args.release_mode then "release" else ""
+
+# The guest tests the debug build only; a --release test run that quietly
+# tested a debug one would claim work it did not do. Prints why, and returns
 # the exit status.
-pub fn refuse_release() -> i32
-    eprint("Error: Harland builds debug only: --release is refused\n")
+pub fn refuse_release_tests() -> i32
+    eprint("Error: Harland tests the debug build only: --release is refused\n")
     EXIT_USAGE
 
 # A [[bin]] name selects within one package; --all names none. Prints why,
@@ -129,15 +136,17 @@ pub fn step_jobs(args: @Args) -> Option<i64>
             eprint("Error: {e.message()}\n")
             None
 
-# Build the package `manifest` describes with `tools`, `jobs` steps at once
-# (only [[bin]] `bin`, when given), and return its plan, whose programs now
-# exist. None, with the reason printed, when it does not build.
-pub fn build_package(manifest: @Manifest, tools: @Toolchain, jobs: i64,
+# Build the profile named `profile` (profile_named) of the package
+# `manifest` describes with `tools`, `jobs` steps at once (only [[bin]]
+# `bin`, when given), and return its plan, whose programs now exist. None,
+# with the reason printed, when it does not build.
+pub fn build_package(manifest: @Manifest, tools: @Toolchain, profile: StrView, jobs: i64,
                      bin: Option<StrView>) -> Option<Plan>
     let name: StrView = manifest.package().name()
+    let chosen: Profile = manifest.package().build_profile(profile)
     let planned: Result<Plan, PlanError> = match bin
-        Some(only) => plan_one_bin(manifest, tools, only)
-        None => plan_build(manifest, tools)
+        Some(only) => plan_one_bin(manifest, tools, @chosen, only)
+        None => plan_build(manifest, tools, @chosen)
     let plan: Plan = match planned
         Ok(p) => p
         Err(e) =>
@@ -147,7 +156,8 @@ pub fn build_package(manifest: @Manifest, tools: @Toolchain, jobs: i64,
     progress.building()
     for i in 0..plan.skipped.len
         progress.skipped(plan.skipped[i].name.as_view(), plan.skipped[i].target_os.as_view())
-    let ran: Result<RunReport, RunError> = match guest_object_cache(tools, ArtifactStore.new())
+    let shared: Option<ObjectCache> = guest_object_cache(tools, @plan, ArtifactStore.new())
+    let ran: Result<RunReport, RunError> = match shared
         Some(cache) => plan.run_through(jobs, cache, @&progress)
         None => plan.run(jobs, @&progress)
     match ran
@@ -158,17 +168,17 @@ pub fn build_package(manifest: @Manifest, tools: @Toolchain, jobs: i64,
     progress.summary()
     Some(plan)
 
-# Build the package at `dir` with `tools` (only [[bin]] `bin`, when given).
-# None, with the reason printed, when it does not load or build.
-pub fn load_and_build(dir: StrView, tools: @Toolchain, jobs: i64,
+# Build the profile named `profile` of the package at `dir` with `tools`
+# (only [[bin]] `bin`, when given). None, with the reason printed, when it
+# does not load or build.
+pub fn load_and_build(dir: StrView, tools: @Toolchain, profile: StrView, jobs: i64,
                       bin: Option<StrView>) -> Option<Plan>
     let manifest: Manifest = load(dir)?
-    build_package(@manifest, tools, jobs, bin)
+    build_package(@manifest, tools, profile, jobs, bin)
 
-# Build each package `args` chooses with `tools`: 0 when every one builds.
+# Build the profile `args` names of each package it chooses with `tools`: 0
+# when every one builds.
 pub fn build_packages(args: Args, tools: @Toolchain) -> i32
-    if args.release_mode
-        return refuse_release()
     if not target_os_ok(@args)
         return EXIT_USAGE
     let jobs: i64 = match step_jobs(@args)
@@ -181,6 +191,7 @@ pub fn build_packages(args: Args, tools: @Toolchain) -> i32
         None => return 1
     var status: i32 = 0
     for i in 0..dirs.len
-        if load_and_build(dirs[i].as_view(), tools, jobs, args.bin).is_none()
+        if load_and_build(dirs[i].as_view(), tools, profile_named(@args), jobs,
+                          args.bin).is_none()
             status = 1
     status
