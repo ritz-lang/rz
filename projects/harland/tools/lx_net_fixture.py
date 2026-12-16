@@ -166,7 +166,11 @@ def serve(args):
         if args.probe:
             threading.Thread(target=probe, args=(args.probe, server), daemon=True).start()
         if args.lifetime > 0:
-            threading.Timer(args.lifetime, server.shutdown).start()
+            # A daemon: if the main thread dies (`ready` hits a closed
+            # pipe), the process exits instead of waiting out the lifetime.
+            timer = threading.Timer(args.lifetime, server.shutdown)
+            timer.daemon = True
+            timer.start()
         print("ready", flush=True)
         server.serve_forever()
     finally:

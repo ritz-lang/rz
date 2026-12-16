@@ -117,6 +117,7 @@ fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1000}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
+. "$SCRIPT_DIR/server_ready.sh"
 os_out_build
 
 # Use the exact binaries covered by the OS manifest for all four boots.
@@ -199,14 +200,10 @@ start_mirror() {
     exec 4< <(exec python3 -I "$SCRIPT_DIR/alpine_mirror.py" serve --port "$MIRROR_PORT" \
         --log "$log" --minirootfs "$ROOTFS" --lifetime "$((TIMEOUT + 60))" "$PACKAGE" $NET_PACKAGES 2>"$err")
     MIRROR_PID=$!
-    local ready=""
-    read -r -t 300 ready <&4
-    exec 4<&-
-    case "$ready" in
-        ready*) return 0 ;;
-    esac
-    wait "$MIRROR_PID"
+    await_ready "$MIRROR_PID" 4 300
     local mrc=$?
+    exec 4<&-
+    [ "$mrc" -eq 0 ] && return 0
     MIRROR_PID=""
     cat "$err" >&2
     [ "$mrc" -eq "$EXIT_SETUP" ] && setup_error "the mirror's port $MIRROR_PORT is taken"
@@ -223,12 +220,10 @@ start_fixture() {
     exec 5< <(exec python3 -I "$SCRIPT_DIR/lx_net_fixture.py" serve --port "$FIXTURE_PORT" \
         --log "$log" --probe "$SERVE_PORT" --lifetime "$((TIMEOUT + 60))" 2>"$err")
     FIXTURE_PID=$!
-    local ready=""
-    read -r -t 120 ready <&5
-    exec 5<&-
-    [ "$ready" = "ready" ] && return 0
-    wait "$FIXTURE_PID"
+    await_ready "$FIXTURE_PID" 5 120
     local frc=$?
+    exec 5<&-
+    [ "$frc" -eq 0 ] && return 0
     FIXTURE_PID=""
     cat "$err" >&2
     [ "$frc" -eq "$EXIT_SETUP" ] && setup_error "the fixture's port $FIXTURE_PORT is taken, or openssl is missing"

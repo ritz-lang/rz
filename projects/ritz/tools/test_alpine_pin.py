@@ -33,10 +33,10 @@ def alpine(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    def no_network(url, dest):
+    def no_network(url, *args, **kwargs):
         raise AssertionError("fetched " + url)
 
-    monkeypatch.setattr(mod.urllib.request, "urlretrieve", no_network)
+    monkeypatch.setattr(mod.urllib.request, "urlopen", no_network)
     return mod
 
 
