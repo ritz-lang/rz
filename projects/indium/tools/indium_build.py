@@ -45,6 +45,20 @@ or staged.
 
 Whenever a pin applies, ritz1 is brought up to date first, once.
 
+  indium_build.py release check
+                  refuse a dirty tree, an INDIUM_VERSION override and,
+                  unless RELEASE_DEV=1, a commit with no indium-v* tag;
+                  print the release version
+  indium_build.py release pack --dist DIR --efi F --kernel F --initramfs F
+                  --cmdline TEXT --plan F --compiler NAME --compiler-bin F
+                  --toolchain-key KEY [--seeds F]
+                  check again, then write DIR/indium-<ver>/ (see
+                  release_artifacts): the boot disk holding exactly the
+                  four boot files, its zstd, the loose files, manifest.json
+                  and SHA256SUMS. Refuses an initramfs with a /test entry,
+                  one whose /etc/os-release names another version, and a
+                  layer over its size budget (LAYER_BUDGETS)
+
 Environment: COMPILER, the compiler for packages without an applied pin
 (unset: rz's default); INDIUM_WORKSPACE (default: the repository holding
 this file), the workspace whose rz.toml is scanned; RZ_CLI (default
@@ -63,12 +77,14 @@ Standard library only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -79,6 +95,7 @@ except ImportError:  # Python < 3.11
     import tomli as tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import indium_version  # noqa: E402
 import phase  # noqa: E402
 
 TARGET_OS = "harland"
@@ -379,7 +396,7 @@ def stage_one(src: Path, dest: Path, want: str) -> bool:
 
 USAGE = ("usage: indium_build.py plan [--json] | packages | "
          "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only")
+         "stage --build-only | release check | release pack ...")
 
 
 def usage() -> int:
@@ -422,10 +439,276 @@ def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
     return stager.stage_all({BIN_DIR: dirs[0], TEST_DIR: dirs[1]})
 
 
+# --- the release -------------------------------------------------------------
+
+RELEASE_DEV_ENV = "RELEASE_DEV"
+RELEASE_COMPILER = "ritz1"
+ARCH = "x86_64"
+ZSTD_LEVEL = 19
+MANIFEST_SCHEMA = 1
+
+# The initramfs's layers (docs/DISTRIBUTION.md section 7.2), by image path:
+# the first prefix that matches names an entry's layer; anything else is the
+# dev-box layer. `test` is never in a release.
+LAYER_PREFIXES = (
+    ("test", ("test",)),
+    ("src", ("src", "share/ritzlib")),
+    ("bin", ("bin",)),
+    ("base", ("etc", "tmp", "usr/lib/os-release", "usr/share/zoneinfo")),
+)
+DEVBOX_LAYER = "devbox"
+# The most each layer of the shipped initramfs may take, in tar bytes, and
+# the disk image: docs/IMAGE_SIZE.md, "Budgets", holds the same table.
+MIB = 1024 * 1024
+LAYER_BUDGETS = {
+    "base": MIB // 2,
+    "bin": 192 * MIB,
+    "devbox": 16 * MIB,
+    "src": 176 * MIB,
+}
+IMAGE_BUDGET = 384 * MIB
+
+
+class ReleaseError(Exception):
+    """The tree, or what was built from it, is not a release."""
+
+
+def release_artifacts(version: str) -> tuple[str, ...]:
+    """Every file in dist/indium-<version>/, in SHA256SUMS order."""
+    img = f"indium-{version}-{ARCH}.img"
+    return (img, f"{img}.zst", "BOOTX64.EFI", "kernel.elf", "initramfs.tar",
+            "manifest.json", "SHA256SUMS")
+
+
+def _git(root: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise ReleaseError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def release_version(root: Path, env: dict) -> indium_version.Version:
+    """The version of the release `root`'s HEAD makes; ReleaseError when
+    it makes none."""
+    if indium_version.VERSION_ENV in env:
+        raise ReleaseError(f"{indium_version.VERSION_ENV} is set: a release takes its "
+                           f"version from its tag alone; unset it")
+    if _git(root, "status", "--porcelain", "--untracked-files=normal"):
+        raise ReleaseError("the tree is dirty: a release builds a committed tree "
+                           "(git status lists the changes)")
+    try:
+        v = indium_version.compute(root, {})
+    except indium_version.VersionError as e:
+        raise ReleaseError(str(e)) from e
+    if "-dev+" in v.version and env.get(RELEASE_DEV_ENV) != "1":
+        raise ReleaseError(f"HEAD has no {indium_version.TAG_PREFIX}* tag "
+                           f"({indium_version.TAG_PREFIX}X.Y.Z, decision R-D1): tag it, "
+                           f"or set {RELEASE_DEV_ENV}=1 for a {v.version} build")
+    return v
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def layer_of(name: str) -> str:
+    """The layer an initramfs entry belongs to, by its image path."""
+    path = name.removeprefix("./").strip("/")
+    for layer, prefixes in LAYER_PREFIXES:
+        if any(path == p or path.startswith(p + "/") for p in prefixes):
+            return layer
+    return DEVBOX_LAYER
+
+
+def _tar_bytes(member: tarfile.TarInfo) -> int:
+    """What one entry takes in the tar: its header and its padded data."""
+    data = member.size if member.isreg() else 0
+    return tarfile.BLOCKSIZE + -(-data // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+
+
+def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
+    """{layer: {"entries", "bytes", "sha256"}} for a shipped initramfs; a
+    layer's sha256 covers its entries' names, kinds and contents in order.
+    ReleaseError for a /test entry or an /etc/os-release of another
+    version."""
+    layers: dict[str, dict] = {}
+    digests: dict[str, "hashlib._Hash"] = {}
+    os_release = None
+    with tarfile.open(tar_path) as tar:
+        for m in tar:
+            layer = layer_of(m.name)
+            if layer == "test":
+                raise ReleaseError(f"{tar_path}: {m.name} is the test layer, "
+                                   f"which a release never ships")
+            entry = layers.setdefault(layer, {"entries": 0, "bytes": 0})
+            entry["entries"] += 1
+            entry["bytes"] += _tar_bytes(m)
+            h = digests.setdefault(layer, hashlib.sha256())
+            h.update(f"{m.name}\0{m.type.decode()}\0{m.linkname}\0{m.mode:o}\0".encode())
+            if m.isreg():
+                data = tar.extractfile(m).read()
+                h.update(data)
+                if m.name.removeprefix("./") == "etc/os-release":
+                    os_release = data.decode()
+    if os_release != indium_version.os_release(v):
+        raise ReleaseError(f"{tar_path}: /etc/os-release is not version {v.version}'s: "
+                           f"rebuild the initramfs on this commit")
+    for layer, entry in layers.items():
+        entry["sha256"] = digests[layer].hexdigest()
+    return dict(sorted(layers.items()))
+
+
+def check_budgets(layers: dict, image_bytes: int) -> None:
+    over = [f"layer {name}: {entry['bytes']} bytes, budget {LAYER_BUDGETS[name]}"
+            for name, entry in layers.items() if entry["bytes"] > LAYER_BUDGETS[name]]
+    if image_bytes > IMAGE_BUDGET:
+        over.append(f"image: {image_bytes} bytes, budget {IMAGE_BUDGET}")
+    if over:
+        raise ReleaseError("over the size budget (docs/IMAGE_SIZE.md, Budgets):\n  "
+                           + "\n  ".join(over))
+
+
+def ritz1_release(seeds: Path, commit: str) -> str | None:
+    """The ritz1 release cut from `commit` (projects/ritz/release/seeds),
+    or None."""
+    if not seeds.exists():
+        return None
+    for line in seeds.read_text().splitlines():
+        fields = line.split("#", 1)[0].split()
+        if len(fields) >= 5 and fields[0] == "release" and fields[4] == commit:
+            return fields[1]
+    return None
+
+
+def compress(src: Path, dest: Path) -> None:
+    """`src` as zstd at ZSTD_LEVEL on one thread, which zstd keeps
+    byte-identical from run to run; a frame carries no name or time."""
+    zstd = shutil.which("zstd")
+    if zstd is None:
+        raise ReleaseError("zstd not found on PATH")
+    with open(dest, "wb") as out:
+        subprocess.run([zstd, "-q", f"-{ZSTD_LEVEL}", "-T1", "--no-progress", "-c", str(src)],
+                       stdout=out, check=True)
+
+
+@dataclass(frozen=True)
+class ReleaseInputs:
+    efi: Path
+    kernel: Path
+    initramfs: Path
+    cmdline: str
+    plan: Path
+    compiler: str
+    compiler_bin: Path
+    toolchain_key: str
+    seeds: Path
+
+
+def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Path:
+    """Write dist/indium-<version>/ and return it. Nothing is left behind
+    on a failure; an earlier dist for the same version is replaced whole."""
+    # Here, not at the top: the disk packer reaches into harland's tree,
+    # which `plan` and `stage` never need.
+    import mkec2disk
+    v = release_version(root, env)
+    if inputs.compiler != RELEASE_COMPILER:
+        raise ReleaseError(f"a release is built with {RELEASE_COMPILER}, not {inputs.compiler}")
+    names = release_artifacts(v.version)
+    img_name, zst_name = names[0], names[1]
+    out = dist / f"indium-{v.version}"
+    work = dist / f".indium-{v.version}.tmp"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    try:
+        layers = initramfs_layers(inputs.initramfs, v)
+        for src, name in ((inputs.efi, "BOOTX64.EFI"), (inputs.kernel, "kernel.elf"),
+                          (inputs.initramfs, "initramfs.tar")):
+            shutil.copyfile(src, work / name)
+        mkec2disk.build_release(work / img_name, work / "BOOTX64.EFI", work / "kernel.elf",
+                                work / "initramfs.tar", inputs.cmdline, v.version)
+        check_budgets(layers, (work / img_name).stat().st_size)
+        compress(work / img_name, work / zst_name)
+        files = [{"name": n, "sha256": sha256_file(work / n), "size": (work / n).stat().st_size}
+                 for n in names if n not in ("manifest.json", "SHA256SUMS")]
+        commit = _git(root, "rev-parse", "HEAD")
+        manifest = {
+            "schema": MANIFEST_SCHEMA,
+            "version": v.version,
+            "version_id": v.version_id,
+            "build_id": v.build_id,
+            "commit": commit,
+            "arch": ARCH,
+            "compiler": {"name": inputs.compiler, "sha256": sha256_file(inputs.compiler_bin)},
+            "toolchain_key": inputs.toolchain_key,
+            "ritz1_release": ritz1_release(inputs.seeds, commit),
+            "cmdline": inputs.cmdline,
+            "files": files,
+            "layers": layers,
+            "budgets": {"layers": dict(sorted(LAYER_BUDGETS.items())), "image": IMAGE_BUDGET},
+            "plan": json.loads(inputs.plan.read_text()),
+        }
+        (work / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+        sums = "".join(f"{sha256_file(work / n)}  {n}\n" for n in names if n != "SHA256SUMS")
+        (work / "SHA256SUMS").write_text(sums)
+        shutil.rmtree(out, ignore_errors=True)
+        work.replace(out)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    return out
+
+
+def _release_args(args: list[str]) -> dict[str, str] | None:
+    want = {"--dist", "--efi", "--kernel", "--initramfs", "--cmdline", "--plan",
+            "--compiler", "--compiler-bin", "--toolchain-key", "--seeds"}
+    got: dict[str, str] = {}
+    it = iter(args)
+    for a in it:
+        value = next(it, None)
+        if a not in want or a in got or value is None:
+            return None
+        got[a] = value
+    return got
+
+
+def cmd_release(root: Path, args: list[str]) -> int:
+    env = dict(os.environ)
+    try:
+        if args == ["check"]:
+            print(release_version(root, env).version)
+            return 0
+        if not args or args[0] != "pack":
+            return usage()
+        got = _release_args(args[1:])
+        required = {"--dist", "--efi", "--kernel", "--initramfs", "--cmdline", "--plan",
+                    "--compiler", "--compiler-bin", "--toolchain-key"}
+        if got is None or not required <= got.keys():
+            return usage()
+        seeds = got.get("--seeds", str(root / "projects" / "ritz" / "release" / "seeds"))
+        inputs = ReleaseInputs(Path(got["--efi"]), Path(got["--kernel"]),
+                               Path(got["--initramfs"]), got["--cmdline"],
+                               Path(got["--plan"]), got["--compiler"],
+                               Path(got["--compiler-bin"]), got["--toolchain-key"],
+                               Path(seeds))
+        out = pack_release(root, Path(got["--dist"]), inputs, env)
+    except (ReleaseError, OSError, subprocess.CalledProcessError, tarfile.TarError) as e:
+        print(f"FAIL: release: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    print(f"release: {out}")
+    print((out / "SHA256SUMS").read_text(), end="")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         return usage()
     root = Path(os.environ.get("INDIUM_WORKSPACE", default_workspace()))
+    if argv[0] == "release":
+        return cmd_release(root, argv[1:])
     try:
         plan = make_plan(root)
     except PlanError as e:

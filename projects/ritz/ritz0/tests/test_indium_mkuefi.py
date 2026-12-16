@@ -138,12 +138,12 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     # test_indium_ec2_run.py::test_built_disk_holds_the_initramfs). The
     # recipe's job is to hand it the initramfs target and stay rootless.
     assert "tools/mkec2disk.py" in ec2
-    assert "$(EC2_INITRAMFS)" in ec2
+    assert "$(RELEASE_TAR)" in ec2
     assert "sudo" not in ec2 and "mkfs" not in ec2 and "mount" not in ec2
     assert "--new=2:" not in ec2 and "seek=" not in ec2
     # The EC2 instance boots to rzsh: the default init, in the shell mode
     # its command line names, with sshd on so it can be reached over SSH.
-    assert "--init" not in _recipe(text, "$(EC2_INITRAMFS)")
+    assert "--init" not in _recipe(text, "$(RELEASE_TAR)")
     assert "--cmdline '$(CMDLINE_ec2)'" in ec2
     assert "CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on" in text
 

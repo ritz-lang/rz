@@ -266,11 +266,14 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
 
             # Add directory structure first (required by Harland kernel)
             print("  Adding directories...")
-            added = {"./etc", "./bin", "./test", "./tmp"}
-            add_dir("./etc")
-            add_dir("./bin")
-            add_dir("./test")
-            add_dir("./tmp")
+            # /test only in an image given the test layer: the shipped
+            # image has none.
+            base_dirs = ["./etc", "./bin", "./tmp"]
+            if test_dir is not None:
+                base_dirs.insert(2, "./test")
+            added = set(base_dirs)
+            for d in base_dirs:
+                add_dir(d)
 
             # Add /etc files
             print("  Adding /etc...")

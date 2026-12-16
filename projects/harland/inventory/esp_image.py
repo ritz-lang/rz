@@ -29,6 +29,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import struct
 import sys
 import uuid
@@ -158,6 +159,27 @@ def _lfn_entries(name, name11):
     return out
 
 
+class EspIds:
+    """The disk's GPT GUID, the ESP's partition GUID and the FAT volume id."""
+
+    def __init__(self, disk_guid=DISK_GUID, part_guid=PART_GUID, volume_id=VOLUME_ID):
+        self.disk_guid = disk_guid
+        self.part_guid = part_guid
+        self.volume_id = volume_id
+
+    @classmethod
+    def derived(cls, seed):
+        """Ids that follow `seed` (a release's version): the same seed gives
+        the same ids, another seed other ids, and nothing is random."""
+        digest = hashlib.sha256(f"esp-ids:{seed}".encode()).digest()
+        return cls(uuid.UUID(bytes=digest[0:16], version=4),
+                   uuid.UUID(bytes=digest[16:32], version=4),
+                   int.from_bytes(digest[0:4], "little"))
+
+
+DEFAULT_IDS = EspIds()
+
+
 def _dirent(name11, attr, cluster, size):
     return struct.pack("<11sBBBHHHHHHHI", name11, attr, 0, 0, DOS_TIME, DOS_DATE, DOS_DATE,
                        cluster >> 16, DOS_TIME, DOS_DATE, cluster & 0xFFFF, size)
@@ -200,7 +222,7 @@ class _Fat32:
         for i in range(0, max(len(payload), 1), self.csize):
             self.data[first + i // self.csize] = payload[i:i + self.csize]
 
-    def render(self, label=VOLUME_LABEL):
+    def render(self, label=VOLUME_LABEL, volume_id=VOLUME_ID):
         data_start = self.rsvd + 2 * self.fatsz
         out = bytearray(self.total * SECTOR)
         bpb = bytearray(SECTOR)
@@ -209,7 +231,7 @@ class _Fat32:
         struct.pack_into("<HBHBHHBHHHII", bpb, 11, SECTOR, self.spc, self.rsvd, 2, 0, 0,
                          0xF8, 0, 63, 255, PART_START, self.total)
         struct.pack_into("<IHHIHH", bpb, 36, self.fatsz, 0, 0, 2, 1, 6)
-        struct.pack_into("<BBBI11s8s", bpb, 64, 0x80, 0, 0x29, VOLUME_ID, label, b"FAT32   ")
+        struct.pack_into("<BBBI11s8s", bpb, 64, 0x80, 0, 0x29, volume_id, label, b"FAT32   ")
         bpb[510:512] = b"\x55\xAA"
         free = self.clusters - (self.next - 2)
         fsinfo = bytearray(SECTOR)
@@ -328,30 +350,31 @@ def fit_size_mib(files):
     return size
 
 
-def _gpt_header(my_lba, alt_lba, entries_lba, last_usable, entries_crc):
+def _gpt_header(my_lba, alt_lba, entries_lba, last_usable, entries_crc, disk_guid):
     hdr = bytearray(92)
     struct.pack_into("<8sIII", hdr, 0, b"EFI PART", 0x00010000, 92, 0)
     struct.pack_into("<QQQQ", hdr, 24, my_lba, alt_lba, 34, last_usable)
-    hdr[56:72] = DISK_GUID.bytes_le
+    hdr[56:72] = disk_guid.bytes_le
     struct.pack_into("<QIII", hdr, 72, entries_lba, GPT_ENTRIES, GPT_ENTRY_SIZE, entries_crc)
     struct.pack_into("<I", hdr, 16, zlib.crc32(bytes(hdr)))
     return bytes(hdr).ljust(SECTOR, b"\0")
 
 
-def build_image(out, files, size_mib=64, label=VOLUME_LABEL):
+def build_image(out, files, size_mib=64, label=VOLUME_LABEL, ids=DEFAULT_IDS):
     """Write a GPT + FAT32 ESP image of size_mib MiB holding `files`
     ({"EFI/BOOT/BOOTX64.EFI": bytes, ...}; long names get LFN entries).
-    `label` is the FAT volume label, 11 bytes (padded)."""
+    `label` is the FAT volume label, 11 bytes (padded); `ids` are the
+    disk's GUIDs and volume id (EspIds)."""
     total = size_mib * 1024 * 1024 // SECTOR
     last_lba = total - 1
     last_usable = last_lba - 1 - GPT_ENTRY_SECTORS
     part_sectors = _part_sectors(size_mib)
     part_end = PART_START + part_sectors - 1
-    part = _layout(part_sectors, files, label).render(label)
+    part = _layout(part_sectors, files, label).render(label, ids.volume_id)
 
     entry = bytearray(GPT_ENTRY_SIZE)
     entry[0:16] = ESP_TYPE.bytes_le
-    entry[16:32] = PART_GUID.bytes_le
+    entry[16:32] = ids.part_guid.bytes_le
     struct.pack_into("<QQQ", entry, 32, PART_START, part_end, 0)
     entry[56:56 + 2 * len("EFI System")] = "EFI System".encode("utf-16-le")
     table = bytes(entry).ljust(GPT_ENTRIES * GPT_ENTRY_SIZE, b"\0")
@@ -364,11 +387,12 @@ def build_image(out, files, size_mib=64, label=VOLUME_LABEL):
 
     img = bytearray(total * SECTOR)
     img[0:SECTOR] = mbr
-    img[SECTOR:2 * SECTOR] = _gpt_header(1, last_lba, 2, last_usable, crc)
+    img[SECTOR:2 * SECTOR] = _gpt_header(1, last_lba, 2, last_usable, crc, ids.disk_guid)
     img[2 * SECTOR:2 * SECTOR + len(table)] = table
     back_entries = last_lba - GPT_ENTRY_SECTORS
     img[back_entries * SECTOR:back_entries * SECTOR + len(table)] = table
-    img[last_lba * SECTOR:] = _gpt_header(last_lba, 1, back_entries, last_usable, crc)
+    img[last_lba * SECTOR:] = _gpt_header(last_lba, 1, back_entries, last_usable, crc,
+                                          ids.disk_guid)
     img[PART_START * SECTOR:PART_START * SECTOR + len(part)] = part
     Path(out).write_bytes(bytes(img))
 
@@ -467,10 +491,19 @@ def read_files(img):
     return dict(_FatReader(partition_bytes(img)).walk())
 
 
+def read_ids(img):
+    """The EspIds an image was built with."""
+    data = Path(img).read_bytes()
+    part = partition_bytes(img)
+    return EspIds(uuid.UUID(bytes_le=data[SECTOR + 56:SECTOR + 72]),
+                  uuid.UUID(bytes_le=data[2 * SECTOR + 16:2 * SECTOR + 32]),
+                  struct.unpack_from("<I", part, 67)[0])
+
+
 def put_file(img, dest, src):
     """Add or replace one file on img's ESP, rebuilding the same image.
 
-    The other files, the FAT volume label and the image size are kept, so the
+    The other files, the FAT volume label, the ids and the image size are kept, so the
     caller (the laptop boot test, adding a fault marker) updates the stick it
     just built rather than describing a new one.
     """
@@ -483,7 +516,7 @@ def put_file(img, dest, src):
     total = Path(img).stat().st_size
     if total % (1024 * 1024):
         raise ValueError(f"{img}: size is not a whole number of MiB")
-    build_image(img, files, size_mib=total // (1024 * 1024), label=label)
+    build_image(img, files, size_mib=total // (1024 * 1024), label=label, ids=read_ids(img))
     return data
 
 
