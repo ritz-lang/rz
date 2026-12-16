@@ -444,6 +444,11 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
   - `projects/indium/tools/build_os.sh` is the CI build;
   - [`IMAGE_SIZE.md`](../../indium/docs/IMAGE_SIZE.md) covers the image's
     size.
+- **Release:** one version for the whole image (`indium-v<ver>` tags;
+  `/etc/os-release`, `/sys/boot/version`, `uname`).
+  [`RELEASE.md`](../../indium/docs/RELEASE.md) is how one is cut, published
+  and verified; each release's notes are in
+  [`release-notes/`](../../indium/release-notes/).
 
 | Path | Holds |
 |---|---|
