@@ -2,83 +2,29 @@
 # and the Object statics that read and change them, run by an Engine and
 # compared with what Node prints for the same script.
 
-import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import lib.api { Engine, Host, HostError, TimerId, config_default, engine_new }
-import lib.fault { EvalError }
-import lib.parse { ParsedScript, parse_script }
+import test.support.script_run { expect, expect_lines }
 
-# A host that keeps what the script writes to the console.
-struct ConsoleHost
-    console: String
+# The descriptor of `o[k]` as `value,writable,enumerable,configurable` or
+# `get,set,enumerable,configurable`, one line per call.
+const SHOW: [5]StrView = [
+    "function show(o, k) { var d = Object.getOwnPropertyDescriptor(o, k);",
+    "  if (d === undefined) { console.log('none'); return; }",
+    "  console.log(('value' in d) ? [d.value, d.writable, d.enumerable, d.configurable].join()",
+    "    : [typeof d.get, typeof d.set, d.enumerable, d.configurable].join()); }",
+    ""
+]
 
-impl Host for ConsoleHost
-    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
-        self.console.push_str(text)
-        Ok(())
-
-    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
-        Ok(0.0)
-
-    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
-        Err(HostError.Timer)
-
-    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
-                    referrer: StrView) -> Result<String, HostError>
-        Err(HostError.Fetch)
-
-    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
-        Ok(1)
-
-# Run `source` and return its console output, followed by `Uncaught ` and
-# the thrown value's description when it throws.
+# The lines of `SHOW`, then `body`.
 [[test_helper]]
-fn run(source: StrView) -> String
-    var out: String = string_new()
-    let parsed: ParsedScript = match parse_script(source)
-        Ok(tree) => tree
-        Err(e) =>
-            print("parse error: {e.message}\n")
-            assert false, "the script parses"
-            return out
-    var engine: Engine<ConsoleHost> = match engine_new(ConsoleHost { console: string_new() },
-                                                       config_default())
-        Ok(built) => built
-        Err(_) =>
-            assert false, "the engine starts"
-            return out
-    let ran: Result<(), String> = match engine.run_script(@parsed.ast, parsed.root)
-        Ok(_) => Ok(())
-        Err(e) =>
-            match e
-                EvalError.Throw(value) => Err(engine.describe_thrown(value))
-                _ =>
-                    assert false, "the script runs without an engine failure"
-                    Ok(())
-    out.push_str(engine.host().console.as_view())
-    match ran
-        Ok(_) => pass
-        Err(thrown) =>
-            out.push_str("Uncaught ")
-            out.push_str(thrown.as_view())
-    out
-
-[[test_helper]]
-fn expect(source: StrView, want: StrView)
-    let got: String = run(source)
-    if not got.as_view().eq(want)
-        print("got:  {got.as_view()}\nwant: {want}\n")
-    assert got.as_view().eq(want), "the script's output matches Node's"
-
-# `expect` for a script of several lines, each ended by a newline.
-[[test_helper]]
-fn expect_lines(lines: [StrView], want: StrView)
+fn expect_shown(body: StrView, want: StrView)
     var source: String = string_new()
-    for line in lines
+    for line in SHOW
         source.push_str(line)
         source.push_str("\n")
+    source.push_str(body)
     expect(source.as_view(), want)
 
 # `expect_shown` for a script of several lines, each ended by a newline.
@@ -89,23 +35,6 @@ fn expect_shown_lines(lines: [StrView], want: StrView)
         source.push_str(line)
         source.push_str("\n")
     expect_shown(source.as_view(), want)
-
-# ============================================================================
-# Array.prototype
-# ============================================================================
-
-
-# The descriptor of `o[k]` as `value,writable,enumerable,configurable` or
-# `get,set,enumerable,configurable`, one line per call.
-const SHOW: StrView = "function show(o, k) { var d = Object.getOwnPropertyDescriptor(o, k); if (d === undefined) { console.log('none'); return; } console.log(('value' in d) ? [d.value, d.writable, d.enumerable, d.configurable].join() : [typeof d.get, typeof d.set, d.enumerable, d.configurable].join()); }\n"
-
-# `SHOW`, then `body`.
-[[test_helper]]
-fn expect_shown(body: StrView, want: StrView)
-    var source: String = string_new()
-    source.push_str(SHOW)
-    source.push_str(body)
-    expect(source.as_view(), want)
 
 # ============================================================================
 # Array elements with attributes
@@ -295,4 +224,26 @@ fn test_a_string_object_owns_read_only_code_units() -> i32
         "for (var k in s) console.log(k);"
     ]
     expect_shown_lines(@lines, "a,false,true,false\n2,false,false,false\na [ '0', '1' ] false\n0\n1\n")
+    0
+
+[[test]]
+fn test_define_property_refuses_malformed_descriptors() -> i32
+    let lines: [5]StrView = [
+        "function refused(d) { try { Object.defineProperty({}, 'x', d); return 'no'; }",
+        "  catch (e) { return e instanceof TypeError; } }",
+        "console.log(refused(1), refused({ get: 5 }), refused({ get: function () {}, value: 1 }));",
+        "var o = Object.defineProperty({}, 'x', { set: undefined }); show(o, 'x');",
+        "var f = function () { return 1; }; show(Object.defineProperty({}, 'y', { get: f }), 'y');"
+    ]
+    expect_shown_lines(@lines, "true true true\nundefined,undefined,false,false\nfunction,undefined,false,false\n")
+    0
+
+[[test]]
+fn test_define_properties_checks_every_descriptor_first() -> i32
+    let lines: [3]StrView = [
+        "var o = {};",
+        "try { Object.defineProperties(o, { a: { value: 1 }, b: { get: 5 } }); } catch (e) { console.log(e instanceof TypeError); }",
+        "console.log(o.hasOwnProperty('a'));"
+    ]
+    expect_lines(@lines, "true\nfalse\n")
     0
