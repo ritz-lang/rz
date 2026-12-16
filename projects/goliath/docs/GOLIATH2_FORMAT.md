@@ -228,8 +228,11 @@ Pages are written plain today, and `ChunkBitmap.load` refuses a sealed
 page (`Sealed`) rather than read ciphertext as bits.
 
 **The chunk table** (`src/chunk_table.ritz`). Until the chunk tree is
-built, a pool's chunk items live in one 4 KiB block that uberblock
-bootstrap entry 0 names:
+built, a pool's chunk items live in one 4 KiB block that the uberblock's
+bootstrap entries name, one entry per copy its chunk keeps: entry c is
+the device and physical block of copy c, so a mount finds the table
+before it knows where the copies are, and entry 0 is the table's logical
+address:
 
 | Offset | Width | Field |
 |---:|---:|---|
@@ -259,29 +262,43 @@ other block.
 **A pool's layout** (`src/pool.ritz`). Logical block n is block n of the
 device. Chunks start at block 144, just past the front labels, and are
 laid out whole up to the end labels: 16 MiB chunks on a device with room
-for fewer than four of 256 MiB, 256 MiB chunks otherwise. `format` writes
+for fewer than four of 256 MiB, 256 MiB chunks otherwise. A chunk's
+logical blocks start at its first stripe's block, and stripe s holds
+block b at its own block plus b's offset in the chunk
+(`src/chunk_map.ritz`); copy c of a block is stripe c of its chunk. On one
+device with room for two chunk-sized regions the Meta chunk (chunk 0) is
+`Dup`: its second stripe is the device's last region, which is then no
+chunk of its own, so a 36 MiB device has one chunk and a 52 MiB one a
+Meta and a Data chunk. Data chunks stay `Single`; a device with one
+region keeps a `Single` Meta chunk. `ProfileKind.meta_copies` is what one
+block of metadata costs a chunk: 2 for `Dup`. `format` writes
 the four labels; allocates the chunk table and the tree's empty root leaf
 from chunk 0 (so a fresh pool has its bitmap slots at blocks 144 and 145,
 the table at 146 and the root node at 147); commits every bitmap page into
 its chunk's item; writes the table; and commits txg 1 through the ring.
-A device past 11 chunks is refused (`TooBig`) until the chunk tree lifts
-the table's limit.
+Every block is written to each copy its chunk keeps. A device past 11
+chunks is refused (`TooBig`) until the chunk tree lifts the table's limit.
 
-`check` (`pool_check`) verifies every label and ring slot and, on each
-device of the set, walks the tree of the chosen state and of the held
-states before it (section 8), verifying each node against its parent's
-Ref and level and each file record against its Extent item's Ref. It
-opens the chunk table, loads each chunk's bitmap and compares it with the
-runs those trees, their records and their tables hold
-(`ChunkBitmap.check`). Each fault is a `Finding` naming its device, with
-a `message()`; the hosted `goliath2` tool exits 1 when there is any.
+`check` (`pool_check`) verifies every label and ring slot and, in each
+copy (copy c of every block, or the last copy of a block whose chunk
+keeps fewer, its faults left to that copy's walk), walks the tree of the
+chosen state and of the held states before it (section 8), verifying
+each node against its parent's Ref and level and each file record against
+its Extent item's Ref. It opens the chunk table, loads each chunk's bitmap
+and compares it with the runs those trees, their records and their tables
+hold
+(`ChunkBitmap.check`). Each fault is a `Finding` naming its device, or
+for a node, record, table or bitmap its copy, with a `message()`
+(`copy 0: node 147: hash mismatch`); the hosted `goliath2` tool exits 1
+when there is any.
 
 **Mirror(2).** `format` takes one device or two. On two, each device gets
 its own labels (device ids 1 and 2) and every other block is the same on
 both, at the same address: the chunks are laid out for the smaller
 device, each chunk item is `Mirror` with `mirror_n` 2 and a stripe per
-device, and the uberblock names both devices. `dump` prints the labels, the valid ring slots and
-the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
+device, and the uberblock names both devices. `dump` prints the labels,
+the valid ring slots, each chunk's use, profile and stripes (`--chunks`),
+and the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
 
 ## 4. Pointers: Ref and Place
 
@@ -668,18 +685,24 @@ work until the volume is opened again.
 **A pool opened** (`src/pool_mount.ritz`). `pool_open` imports the rings
 of one device or a Mirror(2), takes the newest state, loads its chunk
 table and bitmaps, and opens its tree as a Groups over two halves: the
-device set (nodes and records written to every device and read from
-each device in turn until a copy verifies against the Ref that names it;
+device set (nodes and records written to every copy their chunk keeps
+and read from each copy in turn until one verifies against the Ref that
+names it;
 each copy that did not is a finding, `PoolDevices.read_findings`, and is
 rewritten in place from the verified bytes before the next flush, at an
 address a committed state still holds; a commit flushes them all and
 writes the uberblock through `ring_commit`), and the space map (sealing a group
 writes each changed bitmap page to its other slot and the table to a new
-block the uberblock's bootstrap entry names; the old table is freed like
-any block the group stopped reaching). It walks the newest state and the
-held states before it, restores the frees still pending from the blocks
-each stopped reaching, and refuses a state whose tree does not verify
-on any one device (`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
+block the uberblock's bootstrap entries name; the old table is freed like
+any block the group stopped reaching). The space map gives a block a
+chunk of its own use where one has room, nodes, log blocks and the table
+a Meta, System or Log chunk and records a Data chunk, and another chunk
+where none does;
+a node, log block or table placed in a Data chunk is flagged for migration
+back (`PoolSpace.migrating`) until it is freed. It walks the newest state
+and the held states before it, restores the frees still pending from the
+blocks each stopped reaching, and refuses a state whose tree does not
+verify in any one copy (`MountError.Damaged`). It holds, in the bitmaps it loaded, the intent
 log blocks those states reach that the newest space map does not yet
 record ("The intent log" below). A state only some labels hold, the trace
 of a commit cut part way through step 5, is first written to every label

@@ -4,14 +4,18 @@
 # The engine behind the hosted `goliath2` tool, over any device that is both
 # a LabelDevice (labels and the uberblock ring) and a NodeStore (the tree).
 # A pool is one device, or a Mirror(2) of two: each device a whole copy at
-# the same addresses, its chunks laid out for the smaller of the two.
+# the same addresses, its chunks laid out for the smaller of the two. On
+# one device the Meta chunk is Dup: its second stripe is the device's last
+# chunk-sized region, which is then no chunk of its own.
 # pool_check, pool_dump and pool_open read what pool_format writes.
 #
 # A pool's blocks are laid out as the format names them: four labels, and
 # between the front and end labels whole chunks of the size the label
 # records, each with its bitmap at its front. Logical block n is block n of
-# the device. The chunk items live in the chunk table block (chunk_table)
-# that uberblock bootstrap entry 0 names.
+# the device, and of the first stripe of its chunk; the chunk map
+# (chunk_map) places the other copies. The chunk items live in the chunk
+# table block (chunk_table) that the uberblock's bootstrap entries name,
+# one entry per copy.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -29,6 +33,7 @@ import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, label_byte, ring_commit
 }
 import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage }
+import goliath.chunk_map { ChunkMap, Striped, FIRST_DEVICE, map_write }
 import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
 import goliath.chunk_table { ChunkTable, TableError, MAX_TABLE_CHUNKS }
 import goliath.node { TreeKind }
@@ -43,9 +48,6 @@ import goliath.tree_body { BodyError }
 
 # The group format commits: the pool's first state.
 pub const FIRST_TXG: u64 = 1
-
-# The id of a pool's first device; the others follow it.
-pub const FIRST_DEVICE: u64 = 1
 
 # The devices of a Mirror(2) pool.
 pub const MIRROR_DEVICES: i64 = 2
@@ -95,9 +97,11 @@ pub struct FormatOptions
     pool_id: [16]u8
     time_ns: u64
 
-# How a device is cut into chunks.
+# How a device is cut into chunks: `regions` chunk-sized runs, of which
+# `chunks` are chunks and the rest hold the Meta chunk's second stripe.
 struct Geometry
     chunk_blocks: i64
+    regions: i64
     chunks: i64
 
 # A device's refusal as a PoolError.
@@ -115,6 +119,14 @@ fn tree_step<T>(r: Result<T, TreeError>) -> Result<T, PoolError>
     match r
         Ok(v) => Ok(v)
         Err(why) => Err(PoolError.Tree(why))
+
+fn store_step(r: Result<(), StoreError>) -> Result<(), PoolError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                StoreError.OutOfRange => Err(PoolError.Io(DeviceError.OutOfRange))
+                StoreError.Io => Err(PoolError.Io(DeviceError.Failed))
 
 fn ring_step<T>(r: Result<T, RingError>) -> Result<T, PoolError>
     match r
@@ -147,44 +159,60 @@ pub fn pool_capacity<D: LabelDevice>(devs: [D]) -> i64
 pub fn device_id(index: i64) -> u64
     FIRST_DEVICE + index as u64
 
-# Write `block` at `byte` on every device of the set.
-fn write_every<D: LabelDevice>(devs: [D], byte: i64, block: [u8]) -> Result<(), PoolError>
-    for d in 0..devs.len
-        pool_io(devs[d].write_at(byte, block))?
-    Ok(())
-
-# The chunks between the front and end labels of a device of `bytes`.
-fn geometry(bytes: i64) -> Result<Geometry, PoolError>
+# The chunks between the front and end labels of a device of `bytes`, in
+# a set of `devices`. One device with room for two keeps its Meta chunk
+# Dup, its second stripe in the last region.
+fn geometry(bytes: i64, devices: i64) -> Result<Geometry, PoolError>
     let end_labels: i64 = match label_byte(bytes, FRONT_LABELS)
         Some(at) => at
         None => return Err(PoolError.TooSmall(bytes))
     let usable: i64 = end_labels / BLOCK_SIZE - DATA_START
     let small: bool = usable < LARGE_CHUNKS_MIN * LARGE_CHUNK_BLOCKS
     let chunk_blocks: i64 = if small then SMALL_CHUNK_BLOCKS else LARGE_CHUNK_BLOCKS
-    let chunks: i64 = usable / chunk_blocks
-    if chunks < 1
+    let regions: i64 = usable / chunk_blocks
+    if regions < 1
         return Err(PoolError.TooSmall(bytes))
+    let chunks: i64 = if devices == 1 and regions > 1 then regions - 1 else regions
     if chunks > MAX_TABLE_CHUNKS
         return Err(PoolError.TooBig(chunks))
-    Ok(Geometry { chunk_blocks: chunk_blocks, chunks: chunks })
+    Ok(Geometry { chunk_blocks: chunk_blocks, regions: regions, chunks: chunks })
 
 fn chunk_start(chunk_blocks: i64, chunk: i64) -> i64
     DATA_START + chunk * chunk_blocks
 
-# The item of a chunk at `start` on each of `devices` devices, before its
-# bitmap is committed into it: Single on one, Mirror on more.
-fn chunk_item_at(start: i64, purpose: ChunkUse, devices: i64) -> ChunkItem
+# The profile a chunk of `purpose` takes on `devices` devices: Mirror on
+# more than one; on one, Dup for Meta and System when `room` holds a second
+# stripe, else Single.
+pub fn chunk_profile(purpose: ChunkUse, devices: i64, room: bool) -> ProfileKind
+    if devices > 1
+        return ProfileKind.Mirror
+    match purpose
+        ChunkUse.Meta | ChunkUse.System => if room then ProfileKind.Dup else ProfileKind.Single
+        ChunkUse.Data | ChunkUse.Log => ProfileKind.Single
+
+# The item of chunk `c` of `geo` on each of `devices` devices, before its
+# bitmap is committed into it.
+fn chunk_item_at(geo: @Geometry, c: i64, purpose: ChunkUse, devices: i64) -> ChunkItem
+    let start: u64 = chunk_start(geo.chunk_blocks, c) as u64
     let none: Stripe = Stripe { device: 0, block: 0 }
     let blank: BitmapPage = BitmapPage.plain(0, hash256_zero())
     var stripes: [4]Stripe = [none, none, none, none]
-    for d in 0..devices
-        stripes[d] = Stripe { device: device_id(d), block: start as u64 }
-    let mirrored: bool = devices > 1
+    let profile: ProfileKind = chunk_profile(purpose, devices, geo.regions > geo.chunks)
+    var count: i64 = devices
+    match profile
+        ProfileKind.Dup =>
+            let second: u64 = chunk_start(geo.chunk_blocks, geo.regions - 1) as u64
+            stripes[0] = Stripe { device: FIRST_DEVICE, block: start }
+            stripes[1] = Stripe { device: FIRST_DEVICE, block: second }
+            count = 2
+        ProfileKind.Single | ProfileKind.Mirror =>
+            for d in 0..devices
+                stripes[d] = Stripe { device: device_id(d), block: start }
     ChunkItem {
         purpose: purpose,
-        profile: if mirrored then ProfileKind.Mirror else ProfileKind.Single,
-        mirror_n: if mirrored then devices as u16 else 0,
-        stripe_count: devices as u16,
+        profile: profile,
+        mirror_n: if devices > 1 then devices as u16 else 0,
+        stripe_count: count as u16,
         bitmap_page_count: 0,
         free_blocks: 0,
         largest_free_run: 0,
@@ -209,7 +237,13 @@ fn alloc_blocks(
                     _ => return Err(PoolError.Space(why))
     Err(PoolError.Space(SpaceError.NoSpace))
 
-fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64, count: i64) -> Uberblock
+fn pool_uberblock(
+    opts: @FormatOptions,
+    root: Edge,
+    map: @ChunkMap,
+    table: Laddr,
+    count: i64,
+) -> Uberblock
     var devices: [16]u64 = [0; 16]
     for d in 0..count
         devices[d] = device_id(d)
@@ -217,16 +251,15 @@ fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64, count: i64
     var bootstrap: [8]BootstrapEntry
     for i in 0..MAX_BOOTSTRAP
         bootstrap[i] = none
-    bootstrap[0] = BootstrapEntry { device: FIRST_DEVICE, block: table_block }
     var signature: [64]u8 = [0; 64]
-    Uberblock {
+    var u: Uberblock = Uberblock {
         flags: 0,
         pool_id: opts.pool_id,
         txg: FIRST_TXG,
         lineage: 0,
         config_gen: 1,
         device_count: count as u16,
-        bootstrap_count: 1,
+        bootstrap_count: 0,
         writer_version: 1,
         time_ns: opts.time_ns,
         root: root,
@@ -235,6 +268,8 @@ fn pool_uberblock(opts: @FormatOptions, root: Edge, table_block: u64, count: i64
         hash: hash256_zero(),
         signature: signature,
     }
+    map.name_table(@&u, table)
+    u
 
 # Write device `d`'s four labels.
 fn write_labels<D: LabelDevice>(
@@ -268,15 +303,15 @@ fn write_labels<D: LabelDevice>(
 
 # Make the devices a new, empty pool: four labels on each, an empty tree,
 # the chunk bitmaps and table, and the first uberblock in every label's
-# ring, every block but the labels the same on each device. Ok once the
-# whole state is durable.
+# ring, each block written to every copy its chunk keeps. Ok once the whole
+# state is durable.
 pub fn pool_format<D: LabelDevice + NodeStore>(
     devs: [D],
     opts: @FormatOptions,
 ) -> Result<(), PoolError>
     pool_devices<D>(devs)?
     let bytes: i64 = pool_capacity<D>(devs)
-    let geo: Geometry = geometry(bytes)?
+    let geo: Geometry = geometry(bytes, devs.len)?
     for d in 0..devs.len
         write_labels<D>(@&devs[d], d, opts, @geo)?
     var block: [4096]u8 = [0; 4096]
@@ -284,33 +319,39 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
     var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
     for _ in 0..geo.chunks
         bitmaps.push(space(ChunkBitmap.new(geo.chunk_blocks))?)
-    let table_block: u64 = alloc_blocks(@&bitmaps, @geo, 1)?
+    let table_at: Laddr = Laddr { block: alloc_blocks(@&bitmaps, @geo, 1)? }
+
+    var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: vec_new<ChunkItem>() }
+    for c in 0..geo.chunks
+        let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
+        table.items.push(chunk_item_at(@geo, c, purpose, devs.len))
+    var store: Striped<D> = Striped {
+        devs: devs,
+        map: ChunkMap.of(table.items[0..table.items.len()], geo.chunk_blocks),
+    }
 
     var tree = tree_new(POOL_TREE, HashId.Blake3, FIRST_TXG)
     let dirty = tree.dirty_postorder(tree.root())
     for i in 0..dirty.len()
         let at: u64 = alloc_blocks(@&bitmaps, @geo, NODE_BLOCKS as i64)?
         tree.set_address(dirty[i], Laddr { block: at })
-    for d in 0..devs.len
-        for i in 0..dirty.len()
-            tree_step(tree_write_node(@&tree, @&devs[d], dirty[i], FIRST_TXG))?
+    for i in 0..dirty.len()
+        tree_step(tree_write_node(@&tree, @&store, dirty[i], FIRST_TXG))?
     let root: Edge = match tree.edge_of(tree.root())
         Some(e) => e
         None => return Err(PoolError.Tree(TreeError.Unwritten))
 
-    var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: vec_new<ChunkItem>() }
     for c in 0..geo.chunks
         let start: i64 = chunk_start(geo.chunk_blocks, c)
-        let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
-        var item: ChunkItem = chunk_item_at(start, purpose, devs.len)
+        let item: @&ChunkItem = @&table.items[c]
         for p in 0..bitmaps[c].page_count()
-            let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, @&item, @block))?
-            write_every<D>(devs, (start + rel) * BLOCK_SIZE, @block)?
-        table.items.push(item)
+            let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, item, @block))?
+            let page_at: Laddr = Laddr { block: (start + rel) as u64 }
+            store_step(map_write<D>(@store.map, devs, page_at, @block))?
     table_step(table.seal(@block))?
-    write_every<D>(devs, table_block as i64 * BLOCK_SIZE, @block)?
+    store_step(map_write<D>(@store.map, devs, table_at, @block))?
 
-    let uber: Uberblock = pool_uberblock(opts, root, table_block, devs.len)
+    let uber: Uberblock = pool_uberblock(opts, root, @store.map, table_at, devs.len)
     var ring: Ring = Ring.new()
     ring_step(ring_commit<D>(@&ring, devs, @uber))
 

@@ -167,7 +167,7 @@ superseded root directory and grows.
 ```bash
 goliath2 format pool.img --size 64M    # four labels, an empty tree, txg 1
 goliath2 check pool.img                # one line per fault; exit 1 if any
-goliath2 dump pool.img --tree          # or --labels, --uberblocks; all by default
+goliath2 dump pool.img --tree          # or --labels, --uberblocks, --chunks; all by default
 goliath2 format a.img b.img --size 64M # a Mirror(2) pool; check and dump take both
 ```
 

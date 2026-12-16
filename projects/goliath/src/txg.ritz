@@ -32,6 +32,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { HashId }
 import goliath.ref { Edge, Laddr }
+import goliath.chunk { ChunkUse }
 import goliath.chunk_bitmap { SpaceError }
 import goliath.chunk_table { TableError }
 import goliath.node { TreeKind }
@@ -79,12 +80,13 @@ impl SpaceSeal
         SpaceSeal { blocks: vec_new<SpaceBlock>(), table: None, retired: None }
 
 # Where node blocks come from and go back to: the chunk bitmaps, or a
-# test's table. `alloc` gives `blocks` contiguous free blocks or None.
+# test's table. `alloc` gives `blocks` contiguous free blocks for a block
+# of use `purpose`, from a chunk of that use where it can, or None.
 # `seal` allocates whatever its own record of group `txg` needs, then
 # releases `due`, then returns the blocks to write before the group's flush:
 # the record shows `due` free and holds the group's last allocation.
 pub trait Space
-    fn alloc(self: @&Self, blocks: u64) -> Option<Laddr>
+    fn alloc(self: @&Self, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
     fn release(self: @&Self, at: Laddr, blocks: u64)
     fn seal(self: @&Self, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
 
@@ -100,8 +102,9 @@ pub enum RecordFault
 # names it, so the group's flush makes it durable ahead of the root that
 # reaches it.
 pub trait RecordStore
-    fn record_copies(self: @&Self) -> i64
-    # Read copy `copy`, below record_copies(), of the blocks at `at`.
+    # How many copies the blocks at `at` have.
+    fn record_copies(self: @&Self, at: Laddr) -> i64
+    # Read copy `copy`, below record_copies(at), of the blocks at `at`.
     fn read_blocks(self: @&Self, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
     fn write_blocks(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
     # Copy `copy` of the record at `at` was not believed, for `why`. `good`
@@ -163,20 +166,25 @@ fn gang_runs(out: @&Vec<FreeRun>, header: Laddr, h: @GangHeader)
 # gang of shorter runs behind a header block, its header hashed with
 # `hash_alg`. None only when the free blocks cannot hold the block and a
 # header, or the block is longer than a gang can list.
-pub fn place_alloc<A: Space>(space: @&A, blocks: u64, hash_alg: u8) -> Option<Placed>
-    match space.alloc(blocks)
+pub fn place_alloc<A: Space>(
+    space: @&A,
+    blocks: u64,
+    hash_alg: u8,
+    purpose: ChunkUse,
+) -> Option<Placed>
+    match space.alloc(blocks, purpose)
         Some(at) => return Some(Placed.Run(at))
         None => pass
     if blocks < 2 or blocks > GANG_MAX_PIECES as u64
         return None
-    let header: Laddr = space.alloc(1)?
+    let header: Laddr = space.alloc(1, purpose)?
     var h: GangHeader = GangHeader.new(hash_alg)
     var left: u64 = blocks
     var size: u64 = blocks / 2
     while left > 0
         if size > left
             size = left
-        match space.alloc(size)
+        match space.alloc(size, purpose)
             Some(at) =>
                 h.pieces.push(GangPiece { at: at, blocks: size })
                 left -= size
@@ -429,7 +437,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     fn write_group(self: @&Groups<D, A>, frozen: Frozen) -> Result<Committed, TxgError>
         let dirty: Vec<NodeId> = self.tree.dirty_postorder(frozen.root)
         for i in 0..dirty.len()
-            let placed: Placed = match place_alloc(@&self.space, NODE_BLOCKS, self.tree.hash as u8)
+            let hash: u8 = self.tree.hash as u8
+            let placed: Placed = match place_alloc(@&self.space, NODE_BLOCKS, hash, ChunkUse.Meta)
                 Some(p) => p
                 None => return Err(TxgError.NoSpace)
             self.tree.set_address(dirty[i], placed.address())

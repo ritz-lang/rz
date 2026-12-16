@@ -1,0 +1,226 @@
+# The chunk map: where copy c of a pool block is, by its chunk's stripes,
+# and the reads and writes that go through it.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import goliath.format { BLOCK_SIZE, hash256_zero }
+import goliath.ref { Edge, Ref, Place, Laddr, Txg, Codec, GANG_BIT, HASH_ALG_BLAKE3 }
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, ChunkState, Stripe, BitmapPage }
+import goliath.chunk_map {
+    ChunkMap, FIRST_DEVICE, device_index, table_copy, stripe_read, map_read, map_write,
+    map_write_copy
+}
+import goliath.pool { chunk_profile }
+import goliath.tree { StoreError }
+import goliath.uberblock { Uberblock, BootstrapEntry }
+import test.support.sim_labels { SimLabels, sim_labels }
+
+const CHUNK: i64 = 64
+const DUP_START: u64 = 10
+const DUP_COPY: u64 = 200
+const SINGLE_START: u64 = 74
+
+# A chunk item of a stripe at each of `blocks`, all on the first device.
+fn item_at(profile: ProfileKind, blocks: [u64]) -> ChunkItem
+    let none: Stripe = Stripe { device: 0, block: 0 }
+    let blank: BitmapPage = BitmapPage.plain(0, hash256_zero())
+    var stripes: [4]Stripe = [none, none, none, none]
+    for s in 0..blocks.len
+        stripes[s] = Stripe { device: FIRST_DEVICE, block: blocks[s] }
+    ChunkItem {
+        purpose: ChunkUse.Meta,
+        profile: profile,
+        mirror_n: 0,
+        stripe_count: blocks.len as u16,
+        bitmap_page_count: 0,
+        free_blocks: 0,
+        largest_free_run: 0,
+        state: ChunkState.Active,
+        shared: false,
+        stripes: stripes,
+        bitmap_pages: [blank, blank, blank, blank],
+    }
+
+# A Dup chunk at DUP_START, its copy at DUP_COPY, and a Single one at
+# SINGLE_START.
+fn dup_and_single() -> ChunkMap
+    var items: Vec<ChunkItem> = vec_new<ChunkItem>()
+    var dup: [2]u64 = [DUP_START, DUP_COPY]
+    var single: [1]u64 = [SINGLE_START]
+    items.push(item_at(ProfileKind.Dup, @dup))
+    items.push(item_at(ProfileKind.Single, @single))
+    ChunkMap.of(items[0..items.len()], CHUNK)
+
+[[test]]
+fn test_chunk_map_places_each_copy_at_its_stripe_and_offset() -> i32
+    let map: ChunkMap = dup_and_single()
+    let at: Laddr = Laddr { block: DUP_START + 5 }
+    assert map.copies(at) == 2, "a Dup block has two copies"
+    match map.place(0, at)
+        Some(s) =>
+            assert s.device == FIRST_DEVICE, "on the device"
+            assert s.block == DUP_START + 5, "copy 0 is the logical block"
+        None =>
+            assert false, "copy 0"
+    match map.place(1, at)
+        Some(s) =>
+            assert s.block == DUP_COPY + 5, "copy 1 at the same offset in the second stripe"
+        None =>
+            assert false, "copy 1"
+    assert map.place(2, at).is_none(), "no third copy"
+    assert map.place(-1, at).is_none(), "no copy -1"
+    assert map.max_copies() == 2, "the most any chunk keeps"
+    0
+
+[[test]]
+fn test_chunk_map_a_single_block_has_one_copy_and_a_stray_block_none() -> i32
+    let map: ChunkMap = dup_and_single()
+    let single: Laddr = Laddr { block: SINGLE_START + CHUNK as u64 - 1 }
+    assert map.copies(single) == 1, "the last block of the Single chunk"
+    assert map.place(1, single).is_none(), "has no copy 1"
+    let stray: Laddr = Laddr { block: SINGLE_START + CHUNK as u64 }
+    assert map.copies(stray) == 1, "a block in no chunk counts one copy"
+    assert map.place(0, stray).is_none(), "which nothing holds"
+    0
+
+[[test]]
+fn test_chunk_map_places_a_gang_by_its_header_block() -> i32
+    let map: ChunkMap = dup_and_single()
+    let gang: Laddr = Laddr { block: (DUP_START + 3) | GANG_BIT }
+    assert map.copies(gang) == 2, "the header's chunk"
+    match map.place(1, gang)
+        Some(s) =>
+            assert s.block == DUP_COPY + 3, "the header's second copy"
+        None =>
+            assert false, "copy 1"
+    0
+
+# An Edge of zeros, for an uberblock no test reads the root of.
+fn zero_edge() -> Edge
+    Edge {
+        want: Ref {
+            hash: hash256_zero(),
+            stored_len: 0,
+            logical_len: 0,
+            codec: Codec.Raw,
+            hash_alg: HASH_ALG_BLAKE3,
+            flags: 0,
+            key_index: 0,
+            counter: 0,
+        },
+        hint: Place {
+            at: Laddr { block: 0 },
+            born: Txg { raw: 0 },
+            written: Txg { raw: 0 },
+        },
+    }
+
+[[test]]
+fn test_chunk_map_names_each_copy_of_the_table_in_the_uberblock() -> i32
+    let map: ChunkMap = dup_and_single()
+    let none: BootstrapEntry = BootstrapEntry { device: 0, block: 0 }
+    var u: Uberblock = Uberblock {
+        flags: 0,
+        pool_id: [0; 16],
+        txg: 1,
+        lineage: 0,
+        config_gen: 1,
+        device_count: 1,
+        bootstrap_count: 0,
+        writer_version: 1,
+        time_ns: 0,
+        root: zero_edge(),
+        devices: [0; 16],
+        bootstrap: [none; 8],
+        hash: hash256_zero(),
+        signature: [0; 64],
+    }
+    map.name_table(@&u, Laddr { block: DUP_START + 2 })
+    assert u.bootstrap_count == 2, "an entry a copy"
+    assert table_copy(@u, 0).block == DUP_START + 2, "entry 0 the logical block"
+    assert table_copy(@u, 1).block == DUP_COPY + 2, "entry 1 the second copy"
+    assert table_copy(@u, 1).device == FIRST_DEVICE, "on the device"
+    0
+
+[[test]]
+fn test_chunk_map_whole_reads_each_device_as_a_copy() -> i32
+    let map: ChunkMap = ChunkMap.whole(2, 100)
+    let at: Laddr = Laddr { block: 99 }
+    assert map.copies(at) == 2, "a copy a device"
+    match map.place(1, at)
+        Some(s) =>
+            assert s.device == FIRST_DEVICE + 1, "the second device"
+            assert s.block == 99, "at the same block"
+        None =>
+            assert false, "copy 1"
+    assert map.copies(Laddr { block: 100 }) == 1, "past the devices: no chunk"
+    0
+
+[[test]]
+fn test_chunk_map_device_index_refuses_an_id_below_the_first() -> i32
+    assert device_index(FIRST_DEVICE).unwrap_or(-1) == 0, "the first device"
+    assert device_index(FIRST_DEVICE + 1).unwrap_or(-1) == 1, "the second"
+    assert device_index(0).is_none(), "id 0 names no device"
+    0
+
+[[test]]
+fn test_chunk_map_writes_every_copy_and_reads_each() -> i32
+    let map: ChunkMap = dup_and_single()
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(sim_labels(4096))
+    let set = span_from_vec<SimLabels>(@devs)
+    let at: Laddr = Laddr { block: DUP_START + 1 }
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    block.set(0, 0xAB)
+    assert map_write<SimLabels>(@map, set, at, block[0..BLOCK_SIZE]).is_ok(), "write"
+    var back: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    for c in 0..2
+        back.set(0, 0)
+        assert map_read<SimLabels>(@map, set, c, at, back[0..BLOCK_SIZE]).is_ok(), "read"
+        assert back[0] == 0xAB, "each copy holds the block"
+    block.set(0, 0xCD)
+    assert map_write_copy<SimLabels>(@map, set, 1, at, block[0..BLOCK_SIZE]).is_ok(), "one copy"
+    let second: Stripe = Stripe { device: FIRST_DEVICE, block: DUP_COPY + 1 }
+    assert stripe_read<SimLabels>(set, second, back[0..BLOCK_SIZE]).is_ok(), "the stripe"
+    assert back[0] == 0xCD, "copy 1 rewritten alone"
+    assert map_read<SimLabels>(@map, set, 0, at, back[0..BLOCK_SIZE]).is_ok(), "copy 0"
+    assert back[0] == 0xAB, "copy 0 kept"
+    0
+
+[[test]]
+fn test_chunk_map_refuses_a_copy_off_the_set() -> i32
+    let map: ChunkMap = dup_and_single()
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(sim_labels(4096))
+    let set = span_from_vec<SimLabels>(@devs)
+    var back: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    let stray: Laddr = Laddr { block: 4000 }
+    match map_read<SimLabels>(@map, set, 0, stray, back[0..BLOCK_SIZE])
+        Ok(_) =>
+            assert false, "a block in no chunk reads nothing"
+        Err(why) =>
+            assert why == StoreError.OutOfRange, "out of range"
+    let other: Stripe = Stripe { device: FIRST_DEVICE + 1, block: 0 }
+    match stripe_read<SimLabels>(set, other, back[0..BLOCK_SIZE])
+        Ok(_) =>
+            assert false, "no second device"
+        Err(why) =>
+            assert why == StoreError.OutOfRange, "out of range"
+    let past: Stripe = Stripe { device: FIRST_DEVICE, block: 512 }
+    match stripe_read<SimLabels>(set, past, back[0..BLOCK_SIZE])
+        Ok(_) =>
+            assert false, "past the device"
+        Err(why) =>
+            assert why == StoreError.OutOfRange, "out of range"
+    0
+
+[[test]]
+fn test_chunk_map_profile_by_use_and_devices() -> i32
+    assert chunk_profile(ChunkUse.Meta, 1, true) == ProfileKind.Dup, "Meta on one device"
+    assert chunk_profile(ChunkUse.System, 1, true) == ProfileKind.Dup, "System on one device"
+    assert chunk_profile(ChunkUse.Data, 1, true) == ProfileKind.Single, "Data stays Single"
+    assert chunk_profile(ChunkUse.Log, 1, true) == ProfileKind.Single, "Log chunks too"
+    assert chunk_profile(ChunkUse.Meta, 1, false) == ProfileKind.Single, "no room: Single"
+    assert chunk_profile(ChunkUse.Meta, 2, true) == ProfileKind.Mirror, "Mirror on two"
+    assert chunk_profile(ChunkUse.Data, 2, false) == ProfileKind.Mirror, "data too"
+    0
