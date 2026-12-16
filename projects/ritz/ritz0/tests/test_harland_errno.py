@@ -34,7 +34,7 @@ LINUX = {
     "Perm": 1, "NoEnt": 2, "Srch": 3, "Io": 5, "TooBig": 7, "NoExec": 8,
     "BadF": 9, "Child": 10, "Again": 11, "NoMem": 12, "Acces": 13, "Fault": 14,
     "Busy": 16, "Exist": 17, "Xdev": 18, "NoDev": 19, "NotDir": 20, "IsDir": 21, "Inval": 22,
-    "NFile": 23, "NotTy": 25, "NoSpc": 28, "Pipe": 32, "Range": 34, "NameTooLong": 36,
+    "NFile": 23, "NotTy": 25, "NoSpc": 28, "RoFs": 30, "Pipe": 32, "Range": 34, "NameTooLong": 36,
     "NoSys": 38, "NotEmpty": 39, "Loop": 40,
     # Not a Linux errno. An ELF with no Harland ABI note, or another version.
     "NotNative": 256,
@@ -46,7 +46,7 @@ RITZLIB_NAME = {
     "NoExec": "ENOEXEC", "BadF": "EBADF", "Child": "ECHILD", "Again": "EAGAIN",
     "NoMem": "ENOMEM", "Acces": "EACCES", "Fault": "EFAULT", "Busy": "EBUSY", "Exist": "EEXIST", "Xdev": "EXDEV", "NoDev": "ENODEV",
     "NotDir": "ENOTDIR", "IsDir": "EISDIR", "Inval": "EINVAL", "NFile": "ENFILE",
-    "NoSpc": "ENOSPC", "Pipe": "EPIPE", "NotEmpty": "ENOTEMPTY",
+    "NoSpc": "ENOSPC", "RoFs": "EROFS", "Pipe": "EPIPE", "NotEmpty": "ENOTEMPTY",
 }
 
 # The modules a host program needs to link the kernel's log path: klog (the

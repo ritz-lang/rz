@@ -11,12 +11,15 @@
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
+import ritzlib.string { String }
 import ritzlib.span { span_from_vec }
+import klog { klog }
 import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
 import goliath.combined_writes { CombinedWrites }
 import goliath.uberblock_ring { LabelDevice, DeviceError }
 import goliath.pool { FormatOptions, PoolError, pool_cover_bytes, pool_format }
-import goliath.pool_mount { PoolDevices, PoolSpace, MountError, pool_open }
+import goliath.txg { Groups }
+import goliath.pool_mount { PoolDevices, PoolSpace, MountError, MountMode, Mounted, pool_mount }
 pub import goliath.volume { Volume, VolumeError, volume_open_logged }
 
 # The storage device as a Goliath 2 device: byte n of the pool is byte n of
@@ -85,6 +88,7 @@ type PoolDisk = CombinedWrites<KernelDisk>
 # The kernel's volume: the pool's one device and its directory tree.
 pub struct KernelVolume
     v: Volume<PoolDevices<PoolDisk>, PoolSpace>
+    read_only: bool         # mounted at the state before a damaged one: writes refuse
 
 # Why a pool did not open or format.
 pub enum G2Error
@@ -103,18 +107,41 @@ fn mount_error(why: MountError) -> G2Error
                 _ => G2Error.Damaged
         MountError.Damaged(_) => G2Error.Damaged
         MountError.Txg(_) => G2Error.Damaged
+        MountError.NoRollback(_) => G2Error.Damaged
 
+# The volume over `groups`, mounted read-only: the intent log is not
+# replayed and every change the volume is asked for is refused.
+fn read_only_volume(
+    groups: Groups<PoolDevices<PoolDisk>, PoolSpace>,
+    why: StrView,
+    now: i64,
+) -> Result<KernelVolume, G2Error>
+    klog("[g2] ")
+    klog(why)
+    klog("\n")
+    match Volume.open(groups, now)
+        Ok(opened) => Ok(KernelVolume { v: opened, read_only: true })
+        Err(_) => Err(G2Error.Damaged)
+
+# The volume on the pool `disk` holds. A pool whose newest state is damaged
+# mounts at the one before it, read-only, and the reason is logged: every
+# change is refused with VolumeError.ReadOnly (Errno.RoFs at /var) until
+# `goliath2 rollback`.
 fn volume_of(disk: KernelDisk, now: i64) -> Result<KernelVolume, G2Error>
     var devs: Vec<PoolDisk> = vec_new<PoolDisk>()
     devs.push(CombinedWrites.new(disk))
-    var groups = match pool_open<PoolDisk>(devs)
-        Ok(g) => g
+    var mounted: Mounted<PoolDisk> = match pool_mount<PoolDisk>(devs)
+        Ok(m) => m
         Err(why) =>
             return Err(mount_error(why))
-    let pool_id: [16]u8 = groups.device().pool_id()
-    match volume_open_logged(groups, now, pool_id)
-        Ok(opened) => Ok(KernelVolume { v: opened })
-        Err(_) => Err(G2Error.Damaged)
+    let reason: String = mounted.mode.message()
+    match mounted.mode
+        MountMode.ReadOnly(_) => read_only_volume(mounted.groups, reason.as_view(), now)
+        MountMode.ReadWrite =>
+            let pool_id: [16]u8 = mounted.groups.device().pool_id()
+            match volume_open_logged(mounted.groups, now, pool_id)
+                Ok(opened) => Ok(KernelVolume { v: opened, read_only: false })
+                Err(_) => Err(G2Error.Damaged)
 
 # The pool on `dev`, opened at its newest state with its log replayed over
 # it. NoPool when no label of the disk verifies, which is what a blank disk
