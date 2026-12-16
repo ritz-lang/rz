@@ -45,7 +45,9 @@
 #                                    ✓ build/debug/libgreet.a
 #   cd /src/rz/projects/ritz/ritzlib; rz build
 #                                 -> ✓ build/debug/libritzlib.a: the guest's own
-#                                    deterministic ar writer
+#                                    deterministic ar writer, and ♻ N of M: the
+#                                    modules devbox-pkg's build (run from /)
+#                                    compiled come from the shared store
 #   ritz1 .../devbox-pkg/src/main.ritz; rllvm; rld with that archive
 #   /tmp/pkg                      -> package ok: 2 names, first ritz, and the
 #                                    math line, linked from libritzlib.a
@@ -244,6 +246,14 @@ def built(package, *outputs, steps=()):
     return check
 
 
+SHARED_CACHE = re.compile(r"♻ ([0-9]+) of [0-9]+ module object\(s\) from the shared cache")
+
+
+def from_shared_cache(ls):
+    """rz build copied at least one module's object from the shared store."""
+    return any(int(m.group(1)) > 0 for m in map(SHARED_CACHE.search, nonempty(ls)) if m)
+
+
 # devbox-pkg's ritzlib.math line: sqrt(2.25), sin(pi/6), cos(pi/3) in
 # millionths.
 PKG_MATH = "math ok: sqrt 1500000 sin 500000 cos 500000"
@@ -363,8 +373,11 @@ DEVBOX_SESSION = [
     # then links a program against that archive instead of the module
     # sources, so rld has to pull the members the program uses out of it.
     ("cd /src/rz/projects/ritz/ritzlib", "enters the ritzlib package", no_error("cd:")),
-    ("rz build", "the guest archives every ritzlib module",
-     built("ritzlib", "build/debug/libritzlib.a")),
+    # devbox-pkg's build above, run from /, compiled the ritzlib modules it
+    # imports: this build, run from inside the workspace, copies those
+    # objects from the machine's shared store instead of compiling them again.
+    ("rz build", "the guest archives every ritzlib module, reusing devbox-pkg's objects",
+     lambda ls: built("ritzlib", "build/debug/libritzlib.a")(ls) and from_shared_cache(ls)),
     ("echo $?", "the ritzlib archive build exits 0", only("0")),
     (f"ritz1 {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
      "--target x86_64-unknown-none --target-os harland -I /share",
