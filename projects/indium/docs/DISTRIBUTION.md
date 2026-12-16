@@ -1049,7 +1049,7 @@ Init arguments (after `--`), read by indium's `init`:
 | `mode=prism` | start the Prism desktop, the v1 single-process `/bin/prism_session` (splash, login, wallpaper, tiled terminals, the ALT chords), and stay alive (`init_prism`'s behaviour). It stays the v1 session until the split one has its window manager (prism `ARCHITECTURE_V2.md`, M3) |
 | `mode=prism-session` | the same as `mode=prism`; the word the laptop image boots |
 | `mode=prism-v2` | start the split session, `/bin/prismd --broker` + `/bin/prism-session` (which runs `/bin/prism-greeter`, then one fullscreen `/bin/prismterm` after a login, and the greeter again when it exits), falling back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits; stay alive |
-| `mode=unlock` | the FDE boot order: run `/bin/fde_unlock` with DISPLAY and INPUT seeded, revoke both when it exits, then start the split session as `mode=prism-v2` once the kernel has mounted the volume; a failed client or no mount halts before the compositor |
+| `mode=unlock` | the FDE boot order: run `/bin/fde_unlock` with DISPLAY, INPUT and BLOCK seeded, revoke all three when it exits, then start the split session as `mode=prism-v2` once the kernel has mounted the volume; a failed client or no mount halts before the compositor |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 | `mode=prismd` | `/bin/prismd` with `/bin/prism_client` as its one client, granted the display endpoint on stdin; power off when the client exits (the prism boot test's prismd stage) |

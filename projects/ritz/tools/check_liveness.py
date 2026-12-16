@@ -69,8 +69,6 @@ RITZLIB_ALLOWLIST = {
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",
-    "block.ritz": "the storage volume's cipher key (FDE E1.3, AGAST #5600); its "
-                  "first production importer is the Harland unlock path",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
