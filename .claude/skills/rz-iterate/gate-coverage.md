@@ -101,3 +101,12 @@ since nothing lands by PR) and the advisory `lint-all` job were deleted.
 ritz-lint is a local pre-commit hook
 (`projects/ritz/tools/ritz-lint/install-hook.sh`).
 
+The boot pool starts each run of boots longest first (#6642), by the
+seconds in `projects/ritz/tools/boot_costs.toml`; a boot with no entry
+sorts as the longest, and `tools/test_ci_local.py` fails when a main.yml
+boot has none. `ci_local.py --list` shows the pool's order with each
+boot's cost. Refresh the table from recent train gates, and model the
+pool's wall at a width:
+
+    python3 projects/ritz/tools/boot_costs.py refresh $(ls -t ~/dev/ritz-lang/gate-logs/train-*.log | head -30)
+    python3 projects/ritz/tools/boot_costs.py makespan --width 6

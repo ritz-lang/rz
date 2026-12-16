@@ -214,6 +214,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boot_costs
 import boot_pool
 import compiler_closure
 import likely_tests
@@ -1011,6 +1012,24 @@ def plan_boot_order(steps: list[Step], boot_names: set[str], *,
     return out
 
 
+def plan_boot_groups(order: list[Step], boot_by_name: dict[str, Step],
+                     costs: dict[str, float]) -> list[list[Step]]:
+    """The pool's groups: each run of consecutive pooled boots in `order`,
+    longest first by `costs` (tools/boot_costs.py), so a long boot never
+    starts last and adds its whole length to the pool's wall."""
+    groups: list[list[Step]] = []
+    current: list[Step] = []
+    for s in order:
+        if s.name in boot_by_name:
+            current.append(boot_by_name[s.name])
+        elif current:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return [boot_costs.longest_first(g, costs, lambda s: s.name) for g in groups]
+
+
 def _slug(name: str, index: int) -> str:
     """A filesystem-safe, unique boot-log subdirectory name."""
     stem = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60]
@@ -1160,16 +1179,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
         print("likely boot failure first: the boots run after the steps that "
               "build their image, before the rest of the job "
               "(tools/ritz0_scope.py BOOTS, AGAST #5064)", flush=True)
-    boot_groups: list[list[Step]] = []
-    current: list[Step] = []
-    for s in order:
-        if s.name in boot_by_name:
-            current.append(boot_by_name[s.name])
-        elif current:
-            boot_groups.append(current)
-            current = []
-    if current:
-        boot_groups.append(current)
+    boot_groups = plan_boot_groups(order, boot_by_name, boot_costs.load())
     group_of = {s.name: g for g in boot_groups for s in g}
     pool_width = boot_pool.pool_width()
     ran_boots: set[str] = set()
@@ -1753,10 +1763,16 @@ def main(argv: list[str] | None = None) -> int:
     needs = load_needs()
 
     if args.list:
+        costs = boot_costs.load()
         for job in available:
             print(f"--- {job} ---")
-            for s in (x for x in steps if x.job == job):
-                tags = []
+            job_steps = [x for x in steps if x.job == job]
+            boots = {x.name: x for x in job_steps if is_boot_step(x.name)}
+            # Each run of boots in the order the pool starts it.
+            pooled = iter([b for g in plan_boot_groups(job_steps, boots, costs) for b in g])
+            for s in (next(pooled) if x.name in boots else x for x in job_steps):
+                tags = [f"~{boot_costs.cost_of(s.name, costs):.0f}s"] \
+                    if s.name in boots else []
                 if s.is_setup:
                     tags.append("setup")
                 if is_release_only(s):
@@ -1959,16 +1975,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
         print("likely boot failure first: the boots run after the steps that "
               "build their image, before the rest of the job "
               "(tools/ritz0_scope.py BOOTS, AGAST #5064)", flush=True)
-    boot_groups: list[list[Step]] = []
-    current: list[Step] = []
-    for s in order:
-        if s.name in boot_by_name:
-            current.append(boot_by_name[s.name])
-        elif current:
-            boot_groups.append(current)
-            current = []
-    if current:
-        boot_groups.append(current)
+    boot_groups = plan_boot_groups(order, boot_by_name, boot_costs.load())
     group_of = {s.name: g for g in boot_groups for s in g}
     pool_width = boot_pool.pool_width()
     ran_boots: set[str] = set()
