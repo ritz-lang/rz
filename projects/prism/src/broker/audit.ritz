@@ -1,0 +1,127 @@
+# broker/audit: the lines of the elevation audit log (docs/ELEVATION.md §7.3).
+#
+# One line per event, as `key=value` words:
+#
+#     t=1500 event=grant app=prismterm pid=104 uid=1000 session=7 kind=clock
+#         scope="" rights=0x4002 lifetime=once
+#
+# (one line in the log, wrapped here)
+#
+# A line holds what was asked for, by whom, and what came of it. It never
+# holds a password or anything typed: none reaches this module. The
+# requester's reason is cut to REASON_LOGGED bytes and written as
+# `claimed-reason`, the requester's own words and not a fact. Quoted text
+# escapes `"` and `\`, so a scope or reason cannot end its field early or
+# forge another.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import protocol.elevate { ElevateRefusal }
+import protocol.prompt { ElevateKind, Lifetime }
+
+# The most of a reason a line keeps.
+pub const REASON_LOGGED: i64 = 64
+
+# What happened.
+pub enum AuditEvent
+    Request
+    Grant
+    Refuse(ElevateRefusal)
+    Cancel
+    Expire                      # the lease ran out
+    Revoke(RevokeCause)
+
+# Why a grant was revoked before its lease ran out.
+pub enum RevokeCause
+    HolderExited
+    Logout
+    Unanswered                  # the requester did not hear its grant
+
+impl AuditEvent
+    fn word(self: AuditEvent) -> StrView
+        match self
+            Request => "request"
+            Grant => "grant"
+            Refuse(_) => "refuse"
+            Cancel => "cancel"
+            Expire => "expire"
+            Revoke(_) => "revoke"
+
+impl RevokeCause
+    fn name(self: RevokeCause) -> StrView
+        match self
+            HolderExited => "holder-exited"
+            Logout => "logout"
+            Unanswered => "unanswered"
+
+# Who asked. The text views the caller's.
+pub struct AuditWho
+    app: StrView                # the registry id of the requester's app
+    pid: i32
+    uid: u32
+    session: u64
+
+# What was asked for. The text views the caller's.
+pub struct AuditWhat
+    kind: ElevateKind
+    scope: StrView
+    rights: u32
+    lifetime: Lifetime
+
+# The line for `event` at `now_ms` about `who` asking for `what`. `reason`
+# is the requester's, written cut and marked; None leaves it out.
+pub fn audit_line(now_ms: i64, event: AuditEvent, who: @AuditWho, what: @AuditWhat,
+                  reason: Option<StrView>) -> String
+    var out: String = head(now_ms, event, who)
+    format_into(@&out, " kind={what.kind.name()} scope=")
+    push_quoted(@&out, what.scope)
+    out.push_str(" rights=")
+    out.push_str(String.from_hex(what.rights as u64).as_view())
+    match what.lifetime
+        Once => out.push_str(" lifetime=once")
+        For(seconds) => format_into(@&out, " lifetime={seconds}s")
+    match reason
+        Some(r) =>
+            out.push_str(" claimed-reason=")
+            push_quoted(@&out, cut(r))
+        None => pass
+    out
+
+# The line for a request from `who` that did not parse, refused NotAllowed:
+# `problem` names what was wrong with it, never its contents.
+pub fn malformed_line(now_ms: i64, who: @AuditWho, problem: StrView) -> String
+    var out: String = head(now_ms, AuditEvent.Refuse(ElevateRefusal.NotAllowed), who)
+    out.push_str(" malformed=")
+    push_quoted(@&out, problem)
+    out
+
+fn head(now_ms: i64, event: AuditEvent, who: @AuditWho) -> String
+    var out: String = string_new()
+    format_into(@&out, "t={now_ms} event={event.word()}")
+    match event
+        Refuse(why) => format_into(@&out, " outcome={why.name()}")
+        Revoke(cause) => format_into(@&out, " outcome={cause.name()}")
+        Request | Grant | Cancel | Expire => pass
+    format_into(@&out, " app={who.app} pid={who.pid} uid={who.uid} session={who.session}")
+    out
+
+# At most REASON_LOGGED bytes of `text`, cut where no UTF-8 sequence is
+# split.
+fn cut(text: StrView) -> StrView
+    if text.len <= REASON_LOGGED
+        return text
+    var end: i64 = REASON_LOGGED
+    while end > 0 and (text.get(end) & 0xC0) == 0x80
+        end -= 1
+    text.take(end)
+
+# `text` in double quotes, with `"` and `\` escaped.
+fn push_quoted(out: @&String, text: StrView)
+    out.push('"')
+    for b in text
+        if b == '"' or b == '\\'
+            out.push('\\')
+        out.push(b)
+    out.push('"')

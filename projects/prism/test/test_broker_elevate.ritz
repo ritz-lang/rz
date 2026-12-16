@@ -1,0 +1,563 @@
+# The elevation authority: policy, the prompt queue and its rates, leases
+# and their revocation, and the audit log, against a mock ElevateIo.
+
+import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
+import ritzlib.gvec { vec_new }
+import ritzlib.job { JOB_RIGHT_KILL }
+import ritzlib.option { Option }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import broker.elevate {
+    Authority, BACKOFF_MS, LOCKOUT_MS, MAX_LEASE_SECONDS, MAX_WAITING, PasswordVerdict,
+    Requester, grantable_rights,
+}
+import broker.registry { AppEntry, Registry, parse_registry }
+import protocol.elevate { ElevateAnswer, ElevateRefusal, ElevateRequest, Scope }
+import protocol.prompt { ElevateKind, Lifetime, Verdict }
+import test.support.elevate_mock {
+    FIRST_PROMPT_PID, HELD_BASE, MockElevateIo, SOURCE_BASE, SentAnswer,
+}
+
+const APPS: StrView = "prismterm | Terminal | /bin/prismterm | | terminal | pane | | namespace,power,clock,resolver-write,service,process\nsettings | Settings | /bin/settings | | toplevel | direct | | clock\nviewer | Viewer | /bin/viewer | | toplevel\n"
+
+const TERM: i32 = 104
+const TERM2: i32 = 105
+const SETTINGS: i32 = 210
+const VIEWER: i32 = 300
+const PASSWORD: StrView = "hunter2-correct-horse"
+const UID: u32 = 1000
+const SESSION: u64 = 7
+
+[[test_helper]]
+fn registry() -> Registry
+    match parse_registry(APPS)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the fixture parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+fn authority() -> Authority<MockElevateIo>
+    Authority.new(MockElevateIo.new(), Some("blue heron at dawn"))
+
+fn who(pid: i32, app: StrView) -> Requester
+    Requester { pid: pid, app: string_from(app), uid: UID, session: SESSION }
+
+fn clock_request() -> ElevateRequest
+    ElevateRequest {
+        kind: ElevateKind.Clock, scope: Scope.Whole, rights: CAP_RIGHT_WRITE,
+        lifetime: Lifetime.Once, reason: "date -s 12:00",
+    }
+
+fn ask(a: @&Authority<MockElevateIo>, reg: @Registry, now: i64, pid: i32, app: StrView,
+       request: ElevateRequest)
+    a.submit(now, reg, who(pid, app), @request)
+
+# The refusal in `sent`; fails the test when it is a grant.
+[[test_helper]]
+fn refusal(sent: @SentAnswer) -> ElevateRefusal
+    match sent.answer
+        Refused(why) => why
+        Granted(_) =>
+            assert false, "a refusal"
+            ElevateRefusal.NotAllowed
+
+# Type the password and have it accepted, at `now`.
+fn approve(a: @&Authority<MockElevateIo>, now: i64)
+    match a.prompt_pid()
+        Some(pid) =>
+            a.password(now, pid, PASSWORD)
+            a.password_verdict(now, PasswordVerdict.Accepted)
+        None => pass
+
+# Type a wrong password, at `now`.
+fn mistype(a: @&Authority<MockElevateIo>, now: i64)
+    match a.prompt_pid()
+        Some(pid) =>
+            a.password(now, pid, "wrong")
+            a.password_verdict(now, PasswordVerdict.Rejected)
+        None => pass
+
+# ============================================================================
+# A grant
+# ============================================================================
+
+[[test]]
+fn test_elevate_prompts_and_grants_what_was_asked() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 1000, TERM, "prismterm", clock_request())
+    assert a.prompting(), "the prompt is up"
+    assert a.io().prompt_count() == 1
+    let shown = a.io().prompt_at(0)
+    assert shown.kind == ElevateKind.Clock
+    assert shown.rights == CAP_RIGHT_WRITE
+    assert shown.app.eq("Terminal"), "the registry's name for the app"
+    assert shown.reason.eq("date -s 12:00"), "the requester's reason"
+    assert shown.phrase.eq("blue heron at dawn"), "the user's phrase"
+    assert a.io().answer_count() == 0, "nothing is answered until the user decides"
+    approve(@&a, 1500)
+    assert a.io().check_count() == 1, "the password went to the checker"
+    assert a.io().verdict_count() == 1
+    assert a.io().verdict_at(0) == Verdict.Accepted
+    assert a.io().grant_count() == 1
+    let grant = a.io().grant_at(0)
+    assert grant.pid == TERM, "granted to the requester"
+    assert grant.kind == ElevateKind.Clock
+    assert a.io().answer_count() == 1
+    let sent = a.io().last_answer()
+    assert sent.pid == TERM
+    match sent.answer
+        Granted(g) =>
+            assert g.handle == HELD_BASE, "the handle in the requester's table"
+            match g.lifetime
+                Once => pass
+                For(_) =>
+                    assert false, "a Once lease"
+        Refused(_) =>
+            assert false, "the request is granted"
+    assert a.lease_count() == 1
+    assert not a.prompting(), "the prompt is down"
+    assert a.io().ended_prompt_count() == 1
+    0
+
+[[test]]
+fn test_elevate_grants_seed_and_never_grant() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    approve(@&a, 10)
+    let rights: u32 = a.io().grant_at(0).rights
+    assert rights == (CAP_RIGHT_WRITE | CAP_RIGHT_SEED), "what was asked, plus SEED"
+    assert (rights & CAP_RIGHT_GRANT) == 0, "never GRANT"
+    0
+
+# ============================================================================
+# Policy
+# ============================================================================
+
+[[test]]
+fn test_elevate_refuses_an_app_its_registry_entry_does_not_allow() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, VIEWER, "viewer", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    var power: ElevateRequest = clock_request()
+    power.kind = ElevateKind.Power
+    ask(@&a, @reg, 0, SETTINGS, "settings", power)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    ask(@&a, @reg, 0, 999, "not-registered", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    assert a.io().prompt_count() == 0, "a refused request never prompts"
+    ask(@&a, @reg, 0, SETTINGS, "settings", clock_request())
+    assert a.prompting(), "settings may ask for the clock"
+    0
+
+[[test]]
+fn test_elevate_refuses_rights_outside_the_kinds_row() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    let asked: [3]u32 = [0, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT, CAP_RIGHT_READ]
+    for rights in asked
+        var r: ElevateRequest = clock_request()
+        r.rights = rights
+        ask(@&a, @reg, 0, TERM, "prismterm", r)
+        assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    assert a.io().prompt_count() == 0
+    0
+
+[[test]]
+fn test_elevate_grantable_rights_follow_the_policy_table() -> i32
+    assert grantable_rights(ElevateKind.Power) == CAP_RIGHT_WRITE
+    assert grantable_rights(ElevateKind.Process) == JOB_RIGHT_KILL
+    assert (grantable_rights(ElevateKind.Namespace) & CAP_RIGHT_READ) != 0, "namespace reads"
+    let kinds: [6]ElevateKind = [
+        ElevateKind.Namespace, ElevateKind.Power, ElevateKind.Clock,
+        ElevateKind.ResolverWrite, ElevateKind.Service, ElevateKind.Process,
+    ]
+    for k in kinds
+        assert (grantable_rights(k) & (CAP_RIGHT_GRANT | CAP_RIGHT_SEED)) == 0, "no row grants GRANT or SEED"
+    0
+
+[[test]]
+fn test_elevate_refuses_scopes_it_cannot_grant() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    let root: ElevateRequest = ElevateRequest {
+        kind: ElevateKind.Namespace, scope: Scope.Path("/"), rights: CAP_RIGHT_READ,
+        lifetime: Lifetime.Once, reason: "",
+    }
+    ask(@&a, @reg, 0, TERM, "prismterm", root)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.ScopeUnsupported
+    let service: ElevateRequest = ElevateRequest {
+        kind: ElevateKind.Service, scope: Scope.Service("dhcp"), rights: 4,
+        lifetime: Lifetime.Once, reason: "",
+    }
+    ask(@&a, @reg, 0, TERM, "prismterm", service)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.ScopeUnsupported
+    assert a.io().prompt_count() == 0
+    let etc: ElevateRequest = ElevateRequest {
+        kind: ElevateKind.Namespace, scope: Scope.Path("/etc"), rights: CAP_RIGHT_READ,
+        lifetime: Lifetime.Once, reason: "",
+    }
+    ask(@&a, @reg, 0, TERM, "prismterm", etc)
+    assert a.prompting(), "a subtree is granted"
+    assert a.io().prompt_at(0).scope.eq("/etc"), "the prompt states the scope"
+    0
+
+[[test]]
+fn test_elevate_process_must_be_outside_the_askers_app() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    a.io().place(TERM2 as u32, "prismterm")
+    a.io().place(SETTINGS as u32, "settings")
+    var own: ElevateRequest = clock_request()
+    own.kind = ElevateKind.Process
+    own.scope = Scope.Pid(TERM2 as u32)
+    own.rights = JOB_RIGHT_KILL
+    ask(@&a, @reg, 0, TERM, "prismterm", own)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    own.scope = Scope.Pid(1)
+    ask(@&a, @reg, 0, TERM, "prismterm", own)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    assert a.io().prompt_count() == 0, "neither prompts"
+    own.scope = Scope.Pid(SETTINGS as u32)
+    ask(@&a, @reg, 0, TERM, "prismterm", own)
+    assert a.prompting(), "another app's process"
+    assert a.io().prompt_at(0).scope.eq("210"), "the pid is shown"
+    0
+
+[[test]]
+fn test_elevate_refuses_a_malformed_frame_and_logs_why() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    let junk: [3]u8 = [99, 0, 0]
+    a.receive(0, @reg, who(TERM, "prismterm"), @junk)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.NotAllowed
+    assert a.io().last_answer().pid == TERM
+    assert a.io().audit_count() == 1
+    assert a.io().audit_at(0).contains("event=refuse outcome=not-allowed"), "the refusal"
+    assert a.io().audit_at(0).contains("malformed="), "why"
+    assert a.io().prompt_count() == 0
+    0
+
+[[test]]
+fn test_elevate_receive_parses_a_frame_and_prompts() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    var buf: [64]u8 = [0; 64]
+    let r: ElevateRequest = clock_request()
+    match r.encode(@buf)
+        Ok(n) =>
+            let frame: [u8] = @buf
+            a.receive(0, @reg, who(TERM, "prismterm"), frame[0..n])
+        Err(_) =>
+            assert false, "the request encodes"
+    assert a.prompting(), "a well-formed frame prompts"
+    0
+
+# ============================================================================
+# The queue and its rates
+# ============================================================================
+
+[[test]]
+fn test_elevate_prompts_one_at_a_time_and_is_busy_past_four() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    for i in 0..(MAX_WAITING + 1)
+        ask(@&a, @reg, 0, TERM + (i as i32), "prismterm", clock_request())
+    assert a.io().prompt_count() == 1, "one prompt"
+    assert a.waiting_count() == MAX_WAITING
+    assert a.io().answer_count() == 0, "nobody is refused yet"
+    ask(@&a, @reg, 0, 900, "prismterm", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.Busy
+    assert a.io().last_answer().pid == 900
+    approve(@&a, 10)
+    assert a.io().prompt_count() == 2, "the next request is prompted"
+    assert a.waiting_count() == MAX_WAITING - 1
+    match a.prompt_pid()
+        Some(pid) =>
+            assert pid == FIRST_PROMPT_PID + 1, "the second prompt"
+        None =>
+            assert false, "a prompt is up"
+    0
+
+[[test]]
+fn test_elevate_after_a_cancel_the_app_waits_before_asking_again() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 1000, TERM, "prismterm", clock_request())
+    a.cancelled(2000, FIRST_PROMPT_PID)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.Cancelled
+    assert not a.prompting()
+    ask(@&a, @reg, 2000 + BACKOFF_MS - 1, TERM, "prismterm", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.TooSoon
+    ask(@&a, @reg, 2001, SETTINGS, "settings", clock_request())
+    assert a.prompting(), "another app does not wait"
+    a.cancelled(2002, FIRST_PROMPT_PID + 1)
+    ask(@&a, @reg, 2000 + BACKOFF_MS, TERM, "prismterm", clock_request())
+    assert a.prompting(), "the backoff has run"
+    0
+
+[[test]]
+fn test_elevate_a_cancel_refuses_the_apps_waiting_requests_too() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    ask(@&a, @reg, 0, TERM2, "prismterm", clock_request())
+    ask(@&a, @reg, 0, SETTINGS, "settings", clock_request())
+    a.cancelled(10, FIRST_PROMPT_PID)
+    assert a.io().answer_count() == 2
+    assert a.io().answer_at(0).pid == TERM
+    assert refusal(a.io().answer_at(0)) == ElevateRefusal.Cancelled
+    assert a.io().answer_at(1).pid == TERM2
+    assert refusal(a.io().answer_at(1)) == ElevateRefusal.TooSoon
+    assert a.prompting(), "settings is prompted next"
+    assert a.io().prompt_at(1).app.eq("Settings")
+    0
+
+[[test]]
+fn test_elevate_three_wrong_passwords_lock_elevation() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    ask(@&a, @reg, 0, SETTINGS, "settings", clock_request())
+    mistype(@&a, 10)
+    mistype(@&a, 20)
+    assert a.prompting(), "two wrong: the prompt asks again"
+    assert a.io().verdict_at(0) == Verdict.Wrong
+    assert a.io().verdict_at(1) == Verdict.Wrong
+    assert a.io().answer_count() == 0
+    mistype(@&a, 30)
+    assert a.io().verdict_at(2) == Verdict.Locked
+    assert not a.prompting()
+    assert a.io().answer_at(0).pid == TERM
+    assert refusal(a.io().answer_at(0)) == ElevateRefusal.WrongPassword
+    assert a.io().answer_at(1).pid == SETTINGS
+    assert refusal(a.io().answer_at(1)) == ElevateRefusal.TooSoon
+    ask(@&a, @reg, 30 + LOCKOUT_MS - 1, SETTINGS, "settings", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.TooSoon
+    ask(@&a, @reg, 30 + LOCKOUT_MS, SETTINGS, "settings", clock_request())
+    assert a.prompting(), "the lockout has run"
+    0
+
+[[test]]
+fn test_elevate_wrong_passwords_count_only_in_a_row() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    mistype(@&a, 1)
+    mistype(@&a, 2)
+    approve(@&a, 3)
+    ask(@&a, @reg, 4, TERM, "prismterm", clock_request())
+    mistype(@&a, 5)
+    mistype(@&a, 6)
+    assert a.prompting(), "an accepted password started the count again"
+    0
+
+[[test]]
+fn test_elevate_a_throttled_check_locks_elevation() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    a.password(1, FIRST_PROMPT_PID, PASSWORD)
+    a.password_verdict(1, PasswordVerdict.Throttled)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.WrongPassword
+    ask(@&a, @reg, 2, SETTINGS, "settings", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.TooSoon
+    0
+
+[[test]]
+fn test_elevate_only_the_prompt_may_send_a_password() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    a.password_verdict(0, PasswordVerdict.Accepted)
+    assert a.io().grant_count() == 0, "a verdict with no check grants nothing"
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    a.password(1, TERM, PASSWORD)
+    assert a.io().check_count() == 0, "the requester cannot answer its own prompt"
+    a.password_verdict(1, PasswordVerdict.Accepted)
+    assert a.io().grant_count() == 0, "nothing was being checked"
+    a.password(2, FIRST_PROMPT_PID, PASSWORD)
+    a.password(2, FIRST_PROMPT_PID, PASSWORD)
+    assert a.io().check_count() == 1, "one password at a time"
+    a.cancelled(3, TERM)
+    assert a.prompting(), "only the prompt can cancel"
+    0
+
+# ============================================================================
+# Failures fail closed
+# ============================================================================
+
+[[test]]
+fn test_elevate_a_prompt_that_cannot_start_is_unavailable() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    a.io().prompts_fail()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    assert refusal(a.io().last_answer()) == ElevateRefusal.Unavailable
+    assert not a.prompting()
+    0
+
+[[test]]
+fn test_elevate_a_failed_check_or_grant_is_unavailable() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    a.io().checks_fail()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    a.password(1, FIRST_PROMPT_PID, PASSWORD)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.Unavailable
+    var b: Authority<MockElevateIo> = authority()
+    b.io().grants_fail()
+    ask(@&b, @reg, 0, TERM, "prismterm", clock_request())
+    approve(@&b, 1)
+    assert refusal(b.io().last_answer()) == ElevateRefusal.Unavailable
+    assert b.lease_count() == 0
+    0
+
+[[test]]
+fn test_elevate_a_grant_the_requester_cannot_hear_is_revoked() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    a.io().deafen(TERM)
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    approve(@&a, 1)
+    assert a.io().grant_count() == 1
+    assert a.io().revoke_count() == 1, "revoked at once"
+    assert a.io().revoked_at(0) == SOURCE_BASE
+    assert a.lease_count() == 0
+    assert a.io().audit_mentions("event=revoke outcome=unanswered"), "logged"
+    0
+
+# ============================================================================
+# Leases
+# ============================================================================
+
+[[test]]
+fn test_elevate_a_lease_is_revoked_when_it_runs_out() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    var r: ElevateRequest = clock_request()
+    r.lifetime = Lifetime.For(600)
+    ask(@&a, @reg, 0, TERM, "prismterm", r)
+    approve(@&a, 1000)
+    a.tick(1000 + 600 * 1000 - 1)
+    assert a.lease_count() == 1, "not yet"
+    assert a.io().revoke_count() == 0
+    a.tick(1000 + 600 * 1000)
+    assert a.lease_count() == 0
+    assert a.io().revoked_at(0) == SOURCE_BASE, "the source, which takes every copy"
+    assert a.io().audit_mentions("event=expire"), "logged"
+    0
+
+[[test]]
+fn test_elevate_a_long_lease_is_cut_to_fifteen_minutes() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    var r: ElevateRequest = clock_request()
+    r.lifetime = Lifetime.For(3600)
+    ask(@&a, @reg, 0, TERM, "prismterm", r)
+    approve(@&a, 0)
+    match a.io().last_answer().answer
+        Granted(g) =>
+            match g.lifetime
+                For(s) =>
+                    assert s == MAX_LEASE_SECONDS
+                Once =>
+                    assert false, "a timed lease"
+        Refused(_) =>
+            assert false, "granted"
+    a.tick(MAX_LEASE_SECONDS as i64 * 1000)
+    assert a.lease_count() == 0, "gone at fifteen minutes"
+    0
+
+[[test]]
+fn test_elevate_a_holders_exit_revokes_its_leases_alone() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    approve(@&a, 1)
+    ask(@&a, @reg, 2, SETTINGS, "settings", clock_request())
+    approve(@&a, 3)
+    assert a.lease_count() == 2
+    a.tick(1_000_000_000)
+    assert a.lease_count() == 2, "a Once lease does not run out"
+    a.holder_exited(5, TERM)
+    assert a.lease_count() == 1
+    assert a.io().revoke_count() == 1
+    assert a.io().revoked_at(0) == SOURCE_BASE, "the terminal's grant"
+    assert a.io().audit_mentions("event=revoke outcome=holder-exited app=prismterm pid=104"), "logged"
+    0
+
+[[test]]
+fn test_elevate_a_requesters_exit_drops_its_requests() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    ask(@&a, @reg, 0, TERM2, "prismterm", clock_request())
+    ask(@&a, @reg, 0, SETTINGS, "settings", clock_request())
+    a.holder_exited(1, TERM2)
+    assert a.waiting_count() == 1, "the waiting request went"
+    a.holder_exited(2, TERM)
+    assert a.io().ended_prompt_count() == 1, "its prompt came down"
+    assert a.prompting(), "the next request is prompted"
+    assert a.io().prompt_at(1).app.eq("Settings")
+    assert a.io().answer_count() == 0, "nobody is left to answer"
+    0
+
+[[test]]
+fn test_elevate_logout_revokes_every_grant_and_refuses_every_request() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    approve(@&a, 1)
+    ask(@&a, @reg, 2, SETTINGS, "settings", clock_request())
+    ask(@&a, @reg, 2, TERM2, "prismterm", clock_request())
+    a.logout(3)
+    assert a.lease_count() == 0
+    assert a.io().revoke_count() == 1
+    assert not a.prompting()
+    assert a.waiting_count() == 0
+    assert refusal(a.io().answer_at(1)) == ElevateRefusal.Cancelled
+    assert refusal(a.io().answer_at(2)) == ElevateRefusal.Cancelled
+    assert a.io().audit_mentions("event=revoke outcome=logout"), "logged"
+    0
+
+[[test]]
+fn test_elevate_a_prompt_that_goes_away_cancels_its_request() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, TERM, "prismterm", clock_request())
+    a.prompt_gone(1, 12345)
+    assert a.prompting(), "another pid is not the prompt"
+    a.prompt_gone(1, FIRST_PROMPT_PID)
+    assert refusal(a.io().last_answer()) == ElevateRefusal.Cancelled
+    assert not a.prompting()
+    0
+
+# ============================================================================
+# The audit log
+# ============================================================================
+
+[[test]]
+fn test_elevate_logs_request_and_grant_without_the_password() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 1000, TERM, "prismterm", clock_request())
+    approve(@&a, 1500)
+    assert a.io().audit_count() == 2
+    assert a.io().audit_at(0).eq("t=1000 event=request app=prismterm pid=104 uid=1000 session=7 kind=clock scope=\"\" rights=0x2 lifetime=once claimed-reason=\"date -s 12:00\""), "the request"
+    assert a.io().audit_at(1).eq("t=1500 event=grant app=prismterm pid=104 uid=1000 session=7 kind=clock scope=\"\" rights=0x4002 lifetime=once"), "the grant"
+    assert not a.io().audit_mentions(PASSWORD), "never the password"
+    0
+
+[[test]]
+fn test_elevate_logs_every_refusal_and_cancel() -> i32
+    let reg: Registry = registry()
+    var a: Authority<MockElevateIo> = authority()
+    ask(@&a, @reg, 0, VIEWER, "viewer", clock_request())
+    assert a.io().audit_at(1).contains("event=refuse outcome=not-allowed app=viewer"), "a refusal"
+    ask(@&a, @reg, 1, TERM, "prismterm", clock_request())
+    a.cancelled(2, FIRST_PROMPT_PID)
+    assert a.io().audit_at(3).contains("t=2 event=cancel app=prismterm"), "a cancel"
+    0

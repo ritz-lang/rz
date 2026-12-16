@@ -72,6 +72,13 @@ Prism:
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
 - `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
+- The authority of §3 and §7 is `broker/elevate.ritz`: the policy, the
+  prompt queue and its rates, the leases and their revocation, over an
+  `ElevateIo` trait that host tests mock (`test_broker_elevate`). The
+  request and answer frames are `protocol/elevate.ritz`, the audit lines
+  `broker/audit.ritz`. Each registry entry has its `elevate` field, and a
+  bundle says whether its app holds an elevation endpoint
+  (`DisplayAccess.elevate`).
 
 The users epic (#5948, `harland/docs/USERS.md`) designs what this one
 stands on: a uid for attribution and never for authority (U1 #5950), a
@@ -132,7 +139,11 @@ ElevateRequest
 
 The answer is `Granted { handle, expires }` or `Refused(ElevateRefusal)`.
 `ElevateRefusal` is a named enum: `NotAllowed`, `Cancelled`,
-`WrongPassword`, `Busy`, `TooSoon` or `ScopeUnsupported`. A wrong password
+`WrongPassword`, `Busy`, `TooSoon`, `ScopeUnsupported` or `Unavailable`
+(the prompt could not start, the password could not be checked, or the
+kernel refused the grant: the authority fails closed). A request that does
+not parse is refused `NotAllowed`, and the log says what was wrong with
+it. A wrong password
 refuses the request: the requester asks again if it wants to. The prompt
 allows three tries before it answers.
 
@@ -293,7 +304,7 @@ elevated, not the process. This is the cap-scoped equivalent of
 | Clock | — | WRITE | set the wall clock |
 | ResolverWrite | — | WRITE | change resolvd's configuration |
 | Service | a service name | EXECUTE | start, stop, restart (once services exist) |
-| Process | a pid outside the asker's app | KILL | end another app's process |
+| Process | a pid outside the asker's app | KILL (`JOB_RIGHT_KILL`) | end another app's process |
 
 Never grantable, whatever the policy says: DISPLAY, INPUT, BLOCK, IRQ,
 MMIO, SHM and SPAWN. Those are the compositor's, the kernel's or the
@@ -320,8 +331,12 @@ authority's own. A policy row naming one is a parse error, not a refusal.
   - Kernel-side expiry is then optional: the authority's timer is enough,
     and P1 covers the case where the authority crashes.
 - **Rate:** one prompt at a time; later requests queue (`Busy` after 4).
-  After a refusal or a cancel, the same app's next request waits 5 s
-  (`TooSoon`). Three wrong passwords in a row lock elevation for 60 s.
+  After a prompt ends without a grant (a cancel, the password), the same
+  app's next request waits 5 s (`TooSoon`), and what it has queued is
+  refused `TooSoon` too. Three wrong passwords in a row lock elevation for
+  60 s, and every queued request is refused `TooSoon`. A request refused
+  before it prompts (by policy) starts no backoff: it never reached the
+  user.
 
 ### 7.3 Audit log
 
