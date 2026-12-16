@@ -2105,6 +2105,7 @@ struct Span<T>
 | `s.to(end)` | `fn(end: i64) -> Span<T>` | From the beginning to `end` |
 | `s.copy_from(src)` | `fn(src: Span<T>) -> i64` | Copy `min(s.len, src.len)` elements of `src` to the front of `s`, overlap-safe; returns the count. Replaces `memcpy`/`memmove` |
 | `s.fill(v)` | `fn(v: T)` | Set every element to `v`. Replaces `memset` |
+| `s.swap(i, j)` | `fn(i: i64, j: i64) -> bool` | Exchange the elements at `i` and `j` in place; `false` (nothing moves) when either is out of bounds. As `Vec.swap` |
 | `s.as_bytes()` | `fn() -> Span<u8>` | The elements' bytes, `len * sizeof(T)` of them, viewing the same memory: read a file straight into a buffer of plain-data words |
 | `s.zero()` | `fn()` | Zero every byte (`len * sizeof(T)`). Replaces `memzero(p, n)` |
 | `s.secure_zero()` | `fn()` | Zero every byte with volatile stores the optimiser cannot remove: wipe keys with `key.secure_zero()`. Replaces `secure_zero(p, n)` |
@@ -2132,6 +2133,7 @@ selective `import ritzlib.span { Span }` reaches them too.
 | `s.ends_with(@x)` | `fn(suffix: @Span<u8>) -> bool` | Suffix check |
 | `h.find(@n)` | `fn(needle: @Span<u8>) -> i64` | Index of `n`, or `h.len` when absent |
 | `s.find_byte(c)` | `fn(c: u8) -> i64` | Index of `c`, or `s.len` when absent |
+| `s.count_byte(c)` | `fn(c: u8) -> i64` | How many bytes are `c`: all zero is `s.count_byte(0) == s.len` |
 
 ---
 
@@ -2275,6 +2277,9 @@ Slicing (no allocation):
 | `s.trim_start_byte(c)` | `fn(c: u8) -> StrView` | Drop the leading run of byte `c` (none: the whole view) |
 | `s.split_digits()` | `fn() -> SplitPair` | `before`: the leading ASCII decimal digits (maybe empty); `after`: the rest. Read the number with `p.before.parse_i64()` |
 | `s.split_once(delim)` | `fn(delim: u8) -> Option<SplitPair>` | Split at the first `delim`: `Some` of `{before, after}`, the delimiter in neither (either may be empty), or `None` when `delim` is absent |
+| `s.split(sep)` | `fn(sep: u8) -> SplitIter` | Every piece between `sep`s, in order, as views into `s`: `it.next()` is `Some(piece)` until the last, then `None`. Empty pieces count, so `""` gives one empty piece and `"a,,b"` gives `a`, `""`, `b`. No allocation |
+| `SplitIter` | `struct` | The iterator `s.split(sep)` returns: the text not yet split and the separator. A copy type that borrows `s`, so it must not outlive it |
+| `it.next()` | `fn(self: @&SplitIter) -> Option<StrView>` | The next piece, a view into the split text; `None` once the piece after the last separator has been given, and on every call after |
 
 Search:
 
@@ -3187,6 +3192,15 @@ module-private.
 
 `EPERM`, `ENOENT`, `EINTR`, `EIO`, `EAGAIN`, `ENOMEM`, `EACCES`, `EEXIST`, `ENOTDIR`, `EISDIR`, `EINVAL`, `ENOSPC`, `EPIPE`
 
+#### Terminal Attributes
+
+`Termios` is the Linux TCGETS record `ritzlib.term` reads and writes.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Termios.echoes` | `fn(self: @Termios) -> bool` | Linux: whether ECHO is set (the terminal echoes what is typed) |
+| `Termios.canonical` | `fn(self: @Termios) -> bool` | Linux: whether ICANON is set (input edited a line at a time) |
+
 ---
 
 ### cap
@@ -3292,7 +3306,7 @@ pub struct Job
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `job_of` | `fn(i32) -> Result<u64, Errno>` | The id of the job process `pid` is in (`/sys/proc/<pid>/job`); `Err(NoEnt)` for no such process |
+| `job_of` | `fn(i32) -> Result<u64, Errno>` | The id of the job process `pid` is in (`/sys/proc/<pid>/job`); `Err(NoEnt)` for no such process; `Err(NoSys)` on Linux |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -3387,6 +3401,7 @@ drains the samples as 32-byte records in prof_abi's wire form
 | Member | Signature | What it does |
 |--------|-----------|--------------|
 | `ProfileSession.start` | `fn(pid: i32) -> Result<ProfileSession, Errno>` | Start sampling `pid` (0: the caller); `Err(Srch)` for a process that is not the caller or a live child, `Err(Again)` while another process's session runs |
+| `ProfileSession.start_self` | `fn() -> Result<ProfileSession, Errno>` | Start sampling the caller; `start`'s errors, `Err(NoSys)` off Harland |
 | `ProfileSession.source` | `fn() -> SampleSource` | `Timer` or `Pmu`: what raises the samples |
 | `ProfileSession.drain` | `fn(out: [u8]) -> Result<i64, Errno>` | Move the oldest whole records into `out`: the bytes written, 0 when none waits; `Err(Inval)` under one record |
 | `ProfileSession.stop` | `fn() -> Result<u64, Errno>` | Stop sampling: the samples the kernel's ring dropped since the start; the rest stay drainable |
@@ -3398,7 +3413,7 @@ import ritzlib.profiler { ProfileSession, PROFILE_RECORD_LEN }
 import ritzlib.errno { Errno }
 
 pub fn main() -> i32
-    match ProfileSession.start(0)
+    match ProfileSession.start_self()
         Ok(session) =>
             var buf: [8 * PROFILE_RECORD_LEN]u8
             match session.drain(@buf)
@@ -3759,6 +3774,7 @@ pub enum Errno
     NotDir          # ENOTDIR 20
     IsDir           # EISDIR 21
     Inval           # EINVAL 22
+    NotTy           # ENOTTY 25
     NoSpc           # ENOSPC 28
     Pipe            # EPIPE 32
     NameTooLong     # ENAMETOOLONG 36
@@ -3945,6 +3961,7 @@ fn roll() -> u64
 | `Rng.fill` | `fn(self: @&Self, bytes: [u8])` | Fill bytes with little-endian words |
 | `Rng.next_f64` | `fn(self: @&Self) -> f64` | A value in [0, 1), from 53 bits |
 | `Rng.range` | `fn(self: @&Self, lo: u64, hi: u64) -> u64` | A value in `lo..hi`, without modulo bias |
+| `shuffle` | `fn<T, R: Rng>(rng: @&R, items: [T])` | Fisher-Yates in place; the same state gives the same order |
 
 ---
 
@@ -4311,6 +4328,8 @@ kernel commits a written file whole at its close,
 | `write_atomic` | `fn(path: StrView, bytes: Span<u8>) -> Result<(), Errno>` | Acquire, write and commit. `Err(Exist)` while another writer holds it |
 | `LockError.errno` | `fn(self: LockError) -> Errno` | `Held` is `Exist`; `Failed(e)` is `e` |
 | `CommitError.errno` | `fn(self: CommitError) -> Errno` | The errno of the failed commit step |
+| `LockError.describe` | `fn(self: @LockError) -> String` | One line for the user; `Failed(e)` carries `e`'s message |
+| `CommitError.describe` | `fn(self: @CommitError) -> String` | One line naming the failed step and its errno's message |
 
 A regular target's permission bits are carried to the replacement. A symlink
 is replaced by a regular file at mode 0644 and its target is left untouched,
@@ -4360,6 +4379,7 @@ never followed.
 | `confined_root_with_deny` | `fn(root: StrView, deny: Span<StrView>) -> Result<ConfinedRoot, Errno>` | The same, refusing any component in `deny` (borrowed) |
 | `ConfinedRoot.join` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<String, ConfineError>` | The normal relative form, or `Absolute`, `Escape`, `Empty`, `Nul`, `Denied`, `TooLong` |
 | `ConfinedRoot.open_file` | `fn(self: @ConfinedRoot, rel: StrView, flags: i32) -> Result<Fd, ConfineError>` | Open an existing file; `Symlink` for a link at the end |
+| `ConfinedRoot.open_read` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<Fd, ConfineError>` | Open an existing file read-only, with `open_file`'s errors |
 | `ConfinedRoot.create` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>` | Create or truncate for writing |
 | `ConfinedRoot.create_new` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<Fd, ConfineError>` | Create for writing; `Io(Exist)` if the name is taken |
 | `ConfinedRoot.mkdir` | `fn(self: @ConfinedRoot, rel: StrView, mode: i32) -> Result<(), ConfineError>` | Create one directory under an existing parent |
@@ -4368,6 +4388,8 @@ never followed.
 | `ConfinedRoot.remove_dir` | `fn(self: @ConfinedRoot, rel: StrView) -> Result<(), ConfineError>` | Remove an empty directory; `Io(NotEmpty)`, `Io(NotDir)` |
 | `ConfinedRoot.symlink` | `fn(self: @ConfinedRoot, rel: StrView, target: StrView) -> Result<(), ConfineError>` | Create a link holding `target`, which is only text; `Nul`, `Empty`, `TooLong`, `Io(Exist)` |
 | `ConfinedRoot.close` | `fn(self: @&ConfinedRoot) -> Result<(), Errno>` | Close early; a second close is a no-op |
+| `ConfineError.name` | `fn(self: @ConfineError) -> StrView` | The variant's name: `"Escape"`, `"Io"`, ... |
+| `ConfineError.describe` | `fn(self: @ConfineError) -> String` | One line for the user; `Io(e)` is `e`'s message |
 
 ---
 
@@ -4531,8 +4553,8 @@ Every append returns `Result<i32, IovecError>`, written `R` below;
 **Module**: `ritzlib.net_record`
 
 Harland's published network records (docs/RING2_NET.md). `net_info_into`
-copies one 12-byte NetInfo and `net_addr_into` one 392-byte NetAddr, the
-sizes `driver_abi/test/test_layout.ritz` pins. A shorter buffer is
+copies one NetInfo (`NET_INFO_BYTES`, 12) and `net_addr_into` one NetAddr
+(`NET_ADDR_BYTES`, 432), the sizes `driver_abi/test/test_layout.ritz` pins. A shorter buffer is
 `Err(Inval)` before the kernel writes. `net_exchange` returns the app's
 exchange. `net_publish` and `net_publish_async` publish a record the
 caller holds. No published record is the kernel's ENODEV, as `Other(19)`.
@@ -4546,7 +4568,7 @@ either target.
 import ritzlib.net_record
 
 fn read_link() -> i32
-    var info: [12]u8 = [0; 12]
+    var info: [NET_INFO_BYTES]u8 = [0; NET_INFO_BYTES]
     match net_info_into(@info)
         Ok(_) => 0
         Err(_) => 1
@@ -4555,10 +4577,15 @@ fn read_link() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `net_info_into` | `fn([u8]) -> Result<(), Errno>` | Copy the link record into the buffer. `Err(Inval)` under 12 bytes, `Other(19)` while nothing is published, `Other(14)` when the buffer is not writable |
-| `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 392 bytes, `Other(19)` with no lease, `Other(14)` when the buffer is not writable |
+| `net_addr_into` | `fn([u8]) -> Result<(), Errno>` | Copy the address record into the buffer. `Err(Inval)` under 432 bytes, `Other(19)` with no lease, `Other(14)` when the buffer is not writable |
 | `net_exchange` | `fn() -> Result<CapHandle, Errno>` | The app's exchange with the network service. `Other(19)` while no service is published. The generation may set the high bit |
 | `net_publish` | `fn(u64) -> Result<(), Errno>` | Publish the record the handle names. `Err(Perm)` without a publish right on the link or the address object, `Err(Again)` while its generation is not yet stable |
 | `net_publish_async` | `fn(u64) -> Result<(), Errno>` | Ask the kernel to publish and return without waiting. The call itself does not fail on Harland; a refused handle is reported on the service's next publish |
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `NET_INFO_BYTES` | `12` | The bytes of one NetInfo record |
+| `NET_ADDR_BYTES` | `432` | The bytes of one NetAddr record |
 
 ```ritz
 import ritzlib.net_record
@@ -4609,6 +4636,10 @@ fn is_loopback(text: StrView) -> bool
 | `Ipv6Addr.parse(s)` | `fn(s: StrView) -> Result<Ipv6Addr, AddrParseError>` | RFC 4291 §2.2, `::`, embedded IPv4 |
 | `IpAddr.parse(s)` | `fn(s: StrView) -> Result<IpAddr, AddrParseError>` | Either family; a colon means IPv6 |
 | `SocketAddr.parse(s)` | `fn(s: StrView) -> Result<SocketAddr, AddrParseError>` | `1.2.3.4:53`, `[::1]:53`, `[fe80::1%2]:53` |
+| `Ipv4Addr.localhost()` | `fn() -> Ipv4Addr` | `127.0.0.1` |
+| `Ipv6Addr.localhost()` | `fn() -> Ipv6Addr` | `::1` |
+| `SocketAddr.localhost_v4(port)` | `fn(port: u16) -> SocketAddr` | `127.0.0.1:port` |
+| `SocketAddr.localhost_v6(port)` | `fn(port: u16) -> SocketAddr` | `[::1]:port` |
 | `addr.to_string()` | `fn() -> String` | The text form in a new `String` |
 | `addr.write_into(out)` | `fn(out: @&String)` | Append the text form to a `String` |
 
@@ -5493,7 +5524,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child `entries` (`"KEY=VALUE"` views, alive until the spawn). On Linux that list replaces the caller's environment. On Harland the kernel still places `TMPDIR=/tmp` first and does not write a supplied copy of that same entry again; more than 64 entries is `Err(TooBig)` |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
-| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory (Linux checks before forking), `Err(BadF)` for a closed stream fd |
+| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory, a symlink to one included (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
@@ -7426,6 +7457,7 @@ caller's bytes. `SnapError.Missing`'s name views the schema.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `FieldSlot.bytes` | `fn(self: @FieldSlot, body: [u8]) -> Option<[u8]>` | A Bytes field's payload, a view into the parsed `body` (`Some` of length 0 for a present, empty field); `None` when absent or outside `body` |
 | `SnapError.describe` | `fn(self: @SnapError) -> String` | One line; `Missing` includes the field name |
 | `SnapWriter.begin` | `fn(self: @&SnapWriter, type_tag: u16) -> Result<(), SnapError>` | Start a record. Tag 0 is `BadTag`; past the record cap is `CapExceeded` |
 | `SnapWriter.end` | `fn(self: @&SnapWriter) -> Result<(), SnapError>` | Close the open record |
@@ -7526,6 +7558,8 @@ caller's buffer (AGAST #5246).
 | `hex_encode_upper` | `fn(data: [u8]) -> String` | Upper-case hex into a new String |
 | `hex_encode_into` | `fn(out: [u8], data: [u8]) -> Result<i64, HexError>` | Lower-case hex into a buffer |
 | `hex_encode_into_upper` | `fn(out: [u8], data: [u8]) -> Result<i64, HexError>` | Upper-case hex into a buffer |
+| `hex_push_u64` | `fn(out: @&String, value: u64, min_digits: i64) -> bool` | A number in lower-case hex, zero-padded to `min_digits`, appended; false when `out` could not grow |
+| `hex_push_u64_upper` | `fn(out: @&String, value: u64, min_digits: i64) -> bool` | `hex_push_u64` in upper case (`U+00E9`) |
 | `hex_decode` | `fn(text: StrView) -> Result<Vec<u8>, HexError>` | Decode into a new Vec |
 | `hex_decode_into` | `fn(out: [u8], text: StrView) -> Result<i64, HexError>` | Decode into a buffer |
 | `hex_encoded_len` | `fn(data_len: i64) -> Result<i64, HexError>` | Characters a byte count encodes to |

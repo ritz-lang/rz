@@ -71,15 +71,6 @@ RITZLIB_ALLOWLIST = {
                      "test and docs name it now",
     "block.ritz": "the storage volume's cipher key (FDE E1.3, AGAST #5600); its "
                   "first production importer is the Harland unlock path",
-    "unicode/grapheme.ritz": "UAX #29 extended grapheme clusters for "
-                             "Buddhafinger's cursor and Deckard's columns (#5253, "
-                             "epic #5183); their first importers land with them",
-    "unicode/width.ritz": "terminal cell widths for Buddhafinger's cursor and "
-                          "Deckard's diff/stat alignment (#5253, epic #5183); "
-                          "their first importers land with them",
-    "fs/temp.ritz": "TempDir/TempFile scratch paths (AGAST #5242); its first "
-                    "production importers are Deckard's checkout (epic #5181) "
-                    "and squeeze, landing with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

@@ -1852,7 +1852,8 @@ let s = "hello"       # StrView
 A generic call takes its type arguments from its arguments. A call `f(args)` to a
 generic `f<T...>` binds each `T` by matching each parameter's type against its
 argument's type, structurally: `T`, `@T`, `@&T`, `*T`, `Vec<T>`, `@Vec<T>`, and
-so on. An explicit `f<T>(...)` still works and wins. An integer literal argument
+so on. A `[T]` parameter takes `@a` / `@&a` of an array `a: [N]E` as it
+takes it without generics, binding `T` to `E`. An explicit `f<T>(...)` still works and wins. An integer literal argument
 to a bare `T` parameter binds `T` to the literal's default type, `i64` (as
 `let x = 3` would), unless another argument binds `T`. Then the literal takes
 that type, so `put(@&v, 42)` on a `Vec<i32>` is `put<i32>`:

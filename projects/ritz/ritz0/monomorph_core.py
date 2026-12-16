@@ -203,6 +203,16 @@ def unify_type_params(param: rast.Type, arg: rast.Type, params: List[str],
             conflict.add(param.name)
         return
     ptrs = (rast.PtrType, rast.RefType)
+    # `@[N]T` / `@&[N]T` passed to a `[T]` (`Span<T>`) parameter: the
+    # element type binds T, as the non-generic coercion accepts it.  A raw
+    # `*[N]T` binds T the same way; the type check then refuses it, as it
+    # refuses one into a non-generic `[T]`.
+    if (isinstance(param, rast.NamedType) and param.name == 'Span'
+            and len(param.args) == 1 and isinstance(arg, ptrs)
+            and isinstance(resolve(arg.inner), rast.ArrayType)):
+        unify_type_params(param.args[0], resolve(arg.inner).inner,
+                          params, bound, conflict, resolve)
+        return
     if isinstance(param, ptrs) and isinstance(arg, ptrs):
         unify_type_params(param.inner, arg.inner, params, bound, conflict, resolve)
     elif isinstance(param, rast.NamedType) and isinstance(arg, rast.NamedType):
