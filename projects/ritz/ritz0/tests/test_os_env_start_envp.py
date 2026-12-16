@@ -182,8 +182,8 @@ def _reads_global(arity: int) -> str:
 
 
 def _shim(name: str) -> Path:
-    obj = RUNTIME / f"{name}.x86_64.o"
-    assert ensure_runtime_object(obj), f"could not build {obj}"
+    obj = ensure_runtime_object(RUNTIME / f"{name}.x86_64.o")
+    assert obj is not None, f"could not build the {name} shim"
     return obj
 
 

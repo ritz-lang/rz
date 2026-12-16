@@ -1,14 +1,15 @@
 # Tests for src/runtime_shim.ritz: a shim object is lowered again when its
-# `.ll` changes, and reused while it does not.
+# `.ll` or its producer changes and reused while neither does, and the
+# rllvm and clang lowerings are two objects.
 
-import ritzlib.fs { mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.fs { chmod, mkdir, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import src.build_proc { EnvUpdate, as_strings, environment }
-import src.runtime_shim { ensure_runtime_shim }
+import src.runtime_shim { ShimLowering, ensure_runtime_shim, shim_stamp }
 
 # A runtime shim whose one global holds `marker`, so two markers lower to
 # two different objects.
@@ -29,22 +30,38 @@ fn write_shim(root: StrView, marker: StrView)
         Err(_) =>
             assert false, "write runtime/shim.ll"
 
-# The bytes of `<root>/runtime/shim.o` after ensure_runtime_shim.
+# Lowering by clang alone, stamped with `version` as clang's.
+fn clang_lowering(version: StrView) -> ShimLowering
+    ShimLowering { rllvm: string_new(), stamp: shim_stamp(version, "", "") }
+
+# Lowering by the rllvm at `rllvm`.
+fn rllvm_lowering(rllvm: StrView) -> ShimLowering
+    ShimLowering { rllvm: string_from(rllvm), stamp: shim_stamp("clang 1", "r", "z") }
+
+# The path ensure_runtime_shim provided under `lowering`.
 [[test_helper]]
-fn ensured_shim(root: StrView) -> String
+fn ensured(root: StrView, lowering: @ShimLowering) -> String
     let updates: Vec<EnvUpdate> = vec_new<EnvUpdate>()
     let entries: Vec<String> = environment(span_from_vec<EnvUpdate>(@updates))
     let views: Vec<StrView> = as_strings(@entries)
-    match ensure_runtime_shim(root, "shim", span_from_vec<StrView>(@views))
-        Ok(_) => pass
+    match ensure_runtime_shim(root, "shim", lowering, span_from_vec<StrView>(@views))
+        Ok(path) => path
         Err(_) =>
             assert false, "the shim lowers"
-    let obj: String = path_join(root, "runtime/shim.o")
-    match read_file(obj.as_view())
+            string_new()
+
+# The bytes at `path`, or "" when it can't be read.
+fn contents(path: StrView) -> String
+    match read_file(path)
         Ok(bytes) => bytes
-        Err(_) =>
-            assert false, "the shim object is there"
-            string_from("")
+        Err(_) => string_new()
+
+# The bytes of `<root>/runtime/shim.o` after ensure_runtime_shim by clang.
+[[test_helper]]
+fn ensured_shim(root: StrView) -> String
+    let lowering: ShimLowering = clang_lowering("clang 1")
+    let path: String = ensured(root, @lowering)
+    contents(path.as_view())
 
 # A sandbox ritz root with an empty runtime/ directory.
 [[test_helper]]
@@ -78,13 +95,15 @@ fn test_ensure_runtime_shim_relowers_a_changed_source() -> i32
     assert not first.eq(second.as_view()), "the changed source is lowered again"
     0
 
-# An unchanged `.ll` reuses the object it lowered: a repeat build is free.
+# An unchanged `.ll` lowered by the same producer reuses its object: a
+# repeat build is free.
 [[test]]
 fn test_ensure_runtime_shim_reuses_the_object_of_an_unchanged_source() -> i32
     let root: String = shim_root("shim_same")
     write_shim(root.as_view(), "1")
-    let lowered: String = ensured_shim(root.as_view())
-    let obj: String = path_join(root.as_view(), "runtime/shim.o")
+    let lowering: ShimLowering = clang_lowering("clang 1")
+    let obj: String = ensured(root.as_view(), @lowering)
+    let lowered: String = contents(obj.as_view())
     let written: bool = match write_file(obj.as_view(), "sentinel")
         Ok(_) => true
         Err(_) => false
@@ -95,4 +114,92 @@ fn test_ensure_runtime_shim_reuses_the_object_of_an_unchanged_source() -> i32
     assert not lowered.is_empty(), "an object"
     assert written, "overwrite the object"
     assert again.eq("sentinel"), "the object is not lowered again"
+    0
+
+# An object whose `.producer` record names another producer is lowered
+# again and stamped with this one, as build.py's ensure_runtime_object does.
+[[test]]
+fn test_ensure_runtime_shim_relowers_an_object_of_another_producer() -> i32
+    let root: String = shim_root("shim_producer")
+    write_shim(root.as_view(), "1")
+    let before: ShimLowering = clang_lowering("clang 1")
+    let obj: String = ensured(root.as_view(), @before)
+    let written: bool = match write_file(obj.as_view(), "sentinel")
+        Ok(_) => true
+        Err(_) => false
+    let after: ShimLowering = clang_lowering("clang 2")
+    let again: String = ensured(root.as_view(), @after)
+    let stamp_path: String = path_join(root.as_view(), "runtime/shim.clang.o.producer")
+    let stamp: String = contents(stamp_path.as_view())
+    let bytes: String = contents(again.as_view())
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert written, "overwrite the object"
+    assert not bytes.eq("sentinel"), "the other producer's object is lowered again"
+    assert stamp.eq(after.stamp.as_view()), "the stamp names this producer"
+    0
+
+# Lowered by clang alone, the shim goes to `<shim>.clang.o` and leaves
+# rllvm's `<shim>.o` as it was: a producer build and every other build of
+# the tree link their own `_start`.
+[[test]]
+fn test_ensure_runtime_shim_by_clang_leaves_the_rllvm_object_alone() -> i32
+    let root: String = shim_root("shim_beside")
+    write_shim(root.as_view(), "1")
+    let rllvm_obj: String = path_join(root.as_view(), "runtime/shim.o")
+    let planted: bool = match write_file(rllvm_obj.as_view(), "rllvm object")
+        Ok(_) => true
+        Err(_) => false
+    let lowering: ShimLowering = clang_lowering("clang 1")
+    let provided: String = ensured(root.as_view(), @lowering)
+    let want: String = path_join(root.as_view(), "runtime/shim.clang.o")
+    let rllvm_bytes: String = contents(rllvm_obj.as_view())
+    let clang_bytes: String = contents(provided.as_view())
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert planted, "plant rllvm's object"
+    assert provided.eq(want.as_view()), "clang's object is <shim>.clang.o"
+    assert not clang_bytes.is_empty(), "clang lowered the shim"
+    assert rllvm_bytes.eq("rllvm object"), "rllvm's object is untouched"
+    0
+
+# With an rllvm, the shim is lowered by it into `<shim>.o`, as a module's
+# `.ll` is.
+[[test]]
+fn test_ensure_runtime_shim_lowers_through_rllvm() -> i32
+    let root: String = shim_root("shim_rllvm")
+    write_shim(root.as_view(), "1")
+    let rllvm: String = path_join(root.as_view(), "rllvm")
+    var script: String = string_from("#!/bin/sh\n")
+    script.push_str("while [ $# -gt 1 ]; do shift; done\n")
+    script.push_str("printf 'obj by rllvm' > \"$1\"\n")
+    let made: bool = match write_file(rllvm.as_view(), script.as_view())
+        Ok(_) => true
+        Err(_) => false
+    let executable: bool = match chmod(rllvm.as_view(), 493)
+        Ok(_) => true
+        Err(_) => false
+    let lowering: ShimLowering = rllvm_lowering(rllvm.as_view())
+    let provided: String = ensured(root.as_view(), @lowering)
+    let want: String = path_join(root.as_view(), "runtime/shim.o")
+    let bytes: String = contents(provided.as_view())
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert made and executable, "the fake rllvm"
+    assert provided.eq(want.as_view()), "rllvm's object is <shim>.o"
+    assert bytes.eq("obj by rllvm"), "rllvm lowered the shim"
+    0
+
+# The stamp is the line producers.stamp_text writes for the same identity:
+# `json.dumps(identity, sort_keys=True)`.
+[[test]]
+fn test_shim_stamp_matches_producers_stamp_text() -> i32
+    let routed: String = shim_stamp("clang \"21\"", "r1", "z1")
+    let alone: String = shim_stamp("clang 21", "", "")
+    let want: StrView = "{\"clang\": \"clang \\\"21\\\"\", \"razm_lib\": \"z1\", \"rllvm\": \"r1\"}"
+    assert routed.eq(want), "routed"
+    assert alone.eq("{\"clang\": \"clang 21\"}"), "clang alone"
     0

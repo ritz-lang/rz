@@ -108,11 +108,12 @@ def test_runtime_object_is_not_written_in_place(buildpy, tmp_path, monkeypatch,
                                                 clang_producer):
     ll = tmp_path / "ritz_start.x86_64.ll"
     ll.write_text("; shim\n")
-    obj = ll.with_suffix(".o")
+    # Under the clang producer the shim is lowered to its own object.
+    obj = tmp_path / "ritz_start.x86_64.clang.o"
     seen: list = []
     monkeypatch.setattr(buildpy, "compile_ll_to_obj", _fake_compile(obj, ok=True, seen=seen))
 
-    assert buildpy.ensure_runtime_object(obj) is True
+    assert buildpy.ensure_runtime_object(ll.with_suffix(".o")) == obj
 
     assert len(seen) == 1
     assert seen[0]["out"] != obj, "the compile wrote straight onto the shared runtime object"
@@ -130,11 +131,11 @@ def test_failed_runtime_build_publishes_nothing(buildpy, tmp_path, monkeypatch,
                                                 clang_producer):
     ll = tmp_path / "ritz_start.x86_64.ll"
     ll.write_text("; shim\n")
-    obj = ll.with_suffix(".o")
+    obj = tmp_path / "ritz_start.x86_64.clang.o"
     seen: list = []
     monkeypatch.setattr(buildpy, "compile_ll_to_obj", _fake_compile(obj, ok=False, seen=seen))
 
-    assert buildpy.ensure_runtime_object(obj) is False
+    assert buildpy.ensure_runtime_object(ll.with_suffix(".o")) is None
 
     assert not obj.exists(), (
         "a failed compile left a partial object a later build would trust")

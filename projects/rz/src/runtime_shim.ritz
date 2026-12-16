@@ -1,49 +1,103 @@
 # runtime_shim.ritz - the runtime shim objects a link takes its `_start` from.
 #
-# `runtime/<shim>.ll` is tracked; `runtime/<shim>.o` is lowered from it and
-# shared by every build of the tree. `<shim>.o.source` holds the sha256 of
-# the `.ll` the object was lowered from, the record build_pipeline's
-# ensure_runtime_object keeps too: an object is reused only for the text it
-# came from, whatever the files' mtimes say.
+# `runtime/<shim>.ll` is tracked; its objects are lowered from it and shared
+# by every build of the tree, as build_pipeline's ensure_runtime_object
+# keeps them: `<shim>.o` lowered through rllvm, `<shim>.clang.o` by clang
+# alone (RITZ_OBJ_PRODUCER=clang, which every producer build sets). Beside
+# each object, `.source` holds the sha256 of the `.ll` it was lowered from
+# and `.producer` the producer's identity (producers.stamp_text); an object
+# is reused only while both match, whatever the files' mtimes say.
 
+import lib.cache { file_sha256 }
 import ritzlib.fs { path_exists, read_file, rename, unlink, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.process { process_id }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView, strview_empty }
-import src.build_proc { Output, run_merged }
-import src.build_step { HOSTED_TRIPLE, StepError }
+import src.build_ctx { BuildContext, json_string }
+import src.build_prov { clang_version, obj_producer, razm_lib_sha }
+import src.build_step { HOSTED_TRIPLE, StepError, object_with }
+import src.build_tools { ensure_tool }
 
-# `runtime/ritz_start.<arch>.o`, the hosted `_start`.
-pub fn ensure_runtime_object(ritz_root: StrView, env: Span<StrView>) -> Result<String, StepError>
-    ensure_runtime_shim(ritz_root, "ritz_start.x86_64", env)
+# How this build lowers a shim, and the `.producer` record that names it.
+pub struct ShimLowering
+    rllvm: String               # the rllvm binary tried first; empty: clang alone
+    stamp: String               # producers.stamp_text of the identity
 
-# `runtime/<shim>.o` for `runtime/<shim>.ll` as it is now: the object there
-# when its record names this text, else one lowered with `-c` and the triple
-# the shim declares. The object and its record are each written to a
-# private file and renamed into place, the object first: a reader that pairs
-# the new object with the old record lowers it again, and none pairs an old
-# object with a new record.
-pub fn ensure_runtime_shim(ritz_root: StrView, shim: StrView,
+# The lowering this build's object producer gives a shim: through rllvm by
+# default, by clang alone under RITZ_OBJ_PRODUCER=clang.
+pub fn shim_lowering(ctx: @BuildContext, env: Span<StrView>) -> Result<ShimLowering, StepError>
+    let use_rllvm: bool = match obj_producer(env)
+        Ok(b) => b
+        Err(message) => return Err(StepError.Missing(message))
+    let clang: String = clang_version(ctx.root.as_view(), env)
+    if not use_rllvm
+        return Ok(ShimLowering { rllvm: string_new(), stamp: shim_stamp(clang.as_view(), "", "") })
+    let rllvm: String = match ensure_tool(ctx, "rllvm", env)
+        Ok(path) => path
+        Err(message) => return Err(StepError.Missing(message))
+    let rllvm_sha: String = match file_sha256(rllvm.as_view())
+        Ok(digest) => digest
+        Err(_) =>
+            var message: String = string_new()
+            format_into(@&message, "cannot hash {rllvm.as_view()}")
+            return Err(StepError.Missing(message))
+    let razm: String = razm_lib_sha(rllvm.as_view(), ctx.root.as_view())
+    let stamp: String = shim_stamp(clang.as_view(), rllvm_sha.as_view(), razm.as_view())
+    Ok(ShimLowering { rllvm: rllvm, stamp: stamp })
+
+# The `.producer` line for a shim lowered by clang `clang` alone (`rllvm`
+# empty) or through rllvm: producers.stamp_text, the identity's JSON with
+# its keys sorted.
+pub fn shim_stamp(clang: StrView, rllvm: StrView, razm_lib: StrView) -> String
+    var out: String = string_from("{\"clang\": ")
+    json_string(clang, @&out)
+    if rllvm.len > 0
+        out.push_str(", \"razm_lib\": ")
+        json_string(razm_lib, @&out)
+        out.push_str(", \"rllvm\": ")
+        json_string(rllvm, @&out)
+    out.push('}')
+    out
+
+# `runtime/ritz_start.<arch>`'s object, the hosted `_start`.
+pub fn ensure_runtime_object(ctx: @BuildContext, env: Span<StrView>) -> Result<String, StepError>
+    let lowering: ShimLowering = shim_lowering(ctx, env)?
+    ensure_runtime_shim(ctx.root.as_view(), "ritz_start.x86_64", @lowering, env)
+
+# The object `runtime/<shim>.ll` as it is now lowers to under `lowering`:
+# the one there when its records name this text and this producer, else one
+# lowered with `-c` and the triple the shim declares. The object and its
+# records are each written to a private file and renamed into place, the
+# object first: a reader that pairs the new object with an old record
+# lowers it again, and none pairs an old object with a new record.
+pub fn ensure_runtime_shim(ritz_root: StrView, shim: StrView, lowering: @ShimLowering,
                            env: Span<StrView>) -> Result<String, StepError>
-    let obj: String = runtime_path(ritz_root, shim, ".o")
+    let suffix: StrView = if lowering.rllvm.is_empty() then ".clang.o" else ".o"
+    let obj: String = runtime_path(ritz_root, shim, suffix)
     let ll: String = runtime_path(ritz_root, shim, ".ll")
-    let record: String = runtime_path(ritz_root, shim, ".o.source")
+    var source_record: String = string_from(obj.as_view())
+    source_record.push_str(".source")
+    var producer_record: String = string_from(obj.as_view())
+    producer_record.push_str(".producer")
     let text: String = read_shim(ll.as_view())?
     let digest: String = sha256_hex(text.as_view())
-    if path_exists(obj.as_view()) and recorded_source(record.as_view()).eq(digest.as_view())
+    let same_producer: bool = recorded(producer_record.as_view()).eq(lowering.stamp.as_view())
+    let same_source: bool = recorded(source_record.as_view()).eq(digest.as_view())
+    if path_exists(obj.as_view()) and same_producer and same_source
         return Ok(obj)
     let tmp_obj: String = private_beside(obj.as_view())
-    match lower_shim(text.as_view(), ll.as_view(), tmp_obj.as_view(), env)
+    match lower_shim(text.as_view(), ll.as_view(), tmp_obj.as_view(), lowering.rllvm.as_view(), env)
         Ok(_) => pass
         Err(e) =>
             discard(tmp_obj.as_view())
             return Err(e)
     replace_with(tmp_obj.as_view(), obj.as_view())?
-    publish(record.as_view(), digest.as_view())?
+    publish(producer_record.as_view(), lowering.stamp.as_view())?
+    publish(source_record.as_view(), digest.as_view())?
     Ok(obj)
 
 # `<ritz_root>/runtime/<shim><suffix>`.
@@ -62,16 +116,17 @@ fn read_shim(ll: StrView) -> Result<String, StepError>
             format_into(@&message, "Runtime source not found: {ll}")
             Err(StepError.Missing(message))
 
-# The sha256 a shim's `.source` record holds, or "" when there is none.
-fn recorded_source(record: StrView) -> String
+# What a record holds, or "" when there is none.
+fn recorded(record: StrView) -> String
     match read_file(record)
         Ok(text) => text
         Err(_) => string_new()
 
-# Lower the shim `ll`, whose text is `text`, to `obj` with clang: `-c` and
-# the triple it declares (the host's when it names none), not a module's
-# flags.
-fn lower_shim(text: StrView, ll: StrView, obj: StrView,
+# Lower the shim `ll`, whose text is `text`, to `obj` as a module's `.ll`
+# is lowered (object_with: `rllvm` first when given, clang on its exit 2),
+# with `-c` and the triple it declares (the host's when it names none), not
+# a module's flags.
+fn lower_shim(text: StrView, ll: StrView, obj: StrView, rllvm: StrView,
               env: Span<StrView>) -> Result<(), StepError>
     let triple: StrView = declared_triple(text)
     var target_flag: String = string_from("--target=")
@@ -79,18 +134,10 @@ fn lower_shim(text: StrView, ll: StrView, obj: StrView,
         target_flag.push_str(triple)
     else
         target_flag.push_str(HOSTED_TRIPLE)
-    var args: Vec<StrView> = vec_new<StrView>()
-    args.push("-c")
-    args.push(target_flag.as_view())
-    args.push(ll)
-    args.push("-o")
-    args.push(obj)
-    let result: Output = match run_merged("clang", span_from_vec<StrView>(@args), env)
-        Ok(o) => o
-        Err(e) => return Err(StepError.Proc(e))
-    if result.code != 0
-        return Err(StepError.Object(string_from(result.out.as_view())))
-    Ok(())
+    var flags: Vec<StrView> = vec_new<StrView>()
+    flags.push("-c")
+    flags.push(target_flag.as_view())
+    object_with(@flags, ll, obj, ll, rllvm, env)
 
 # The triple a `.ll` declares (`target triple = "..."`), or "".
 fn declared_triple(text: StrView) -> StrView
