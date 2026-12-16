@@ -1,13 +1,15 @@
 # pool_dump: a Goliath 2 pool's structures as stable text
 # (docs/GOLIATH2_FORMAT.md sections 2 and 5)
 #
-# One line per label, per ring slot that verifies and per node, each field
-# named, so two dumps diff cleanly and a test can pin one as a snapshot.
+# One line per label, per ring slot that verifies, per chunk of the newest
+# state and per node, each field named, so two dumps diff cleanly and a
+# test can pin one as a snapshot.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.hex { hex_encode }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
 import goliath.format { BLOCK_SIZE, NODE_SIZE, LABEL_COUNT, UBERBLOCK_SLOTS }
 import goliath.ref { Edge, Laddr }
 import goliath.label { PoolLabel, label_verify }
@@ -16,6 +18,8 @@ import goliath.uberblock_ring {
     LabelDevice, label_byte, ring_slot_byte, ring_import, uberblock_verify
 }
 import goliath.node { NodeView }
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind }
+import goliath.chunk_map { table_of }
 import goliath.tree { NodeStore, NodeFault, NODE_BLOCKS }
 import goliath.tree_body { decode_leaf_body, decode_branch_body }
 import goliath.pool {
@@ -29,6 +33,7 @@ pub enum DumpPart
     All
     Labels
     Uberblocks
+    Chunks
     Tree
 
 impl DumpPart
@@ -38,9 +43,10 @@ impl DumpPart
             DumpPart.All => true
             DumpPart.Labels => section == DumpPart.Labels
             DumpPart.Uberblocks => section == DumpPart.Uberblocks
+            DumpPart.Chunks => section == DumpPart.Chunks
             DumpPart.Tree => section == DumpPart.Tree
 
-# The structures `part` names, labels then ring slots then the tree.
+# The structures `part` names: labels, ring slots, chunks, then the tree.
 pub fn pool_dump<D: LabelDevice + NodeStore>(
     devs: [D],
     part: DumpPart,
@@ -55,9 +61,52 @@ pub fn pool_dump<D: LabelDevice + NodeStore>(
         out.push_str("uberblocks\n")
         for d in 0..devs.len
             dump_rings<D>(@&devs[d], d, @&out)?
+    if part.shows(DumpPart.Chunks)
+        dump_chunks<D>(devs, @&out)
     if part.shows(DumpPart.Tree)
         dump_tree<D>(devs, @&out)
     Ok(out)
+
+fn use_name(purpose: ChunkUse) -> StrView
+    match purpose
+        ChunkUse.Meta => "meta"
+        ChunkUse.Data => "data"
+        ChunkUse.Log => "log"
+        ChunkUse.System => "system"
+
+fn profile_name(profile: ProfileKind) -> StrView
+    match profile
+        ProfileKind.Single => "single"
+        ProfileKind.Dup => "dup"
+        ProfileKind.Mirror => "mirror"
+
+# The chunk items of the newest state, from the first copy of its table
+# that opens: one line each, with every stripe as device:block.
+fn dump_chunks<D: LabelDevice>(devs: [D], out: @&String)
+    out.push_str("chunks\n")
+    let uber: Uberblock = match ring_import<D>(devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(why) =>
+                    format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
+                    return
+        Err(why) =>
+            format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
+            return
+    match table_of<D>(devs, @uber)
+        Some(table) =>
+            for c in 0..table.items.len()
+                dump_chunk(c, @table.items[c], out)
+        None => out.push_str("  no copy of the chunk table opens\n")
+
+fn dump_chunk(c: i64, item: @ChunkItem, out: @&String)
+    let purpose: StrView = use_name(item.purpose)
+    let profile: StrView = profile_name(item.profile)
+    format_into(out, "  chunk {c} use {purpose} profile {profile} stripes")
+    for s in 0..item.stripe_count as i64
+        format_into(out, " {item.stripes[s].device}:{item.stripes[s].block}")
+    format_into(out, " free {item.free_blocks} largest {item.largest_free_run}\n")
 
 fn dump_labels<D: LabelDevice>(dev: @&D, d: i64, out: @&String) -> Result<(), PoolError>
     let bytes: i64 = dev.byte_count()

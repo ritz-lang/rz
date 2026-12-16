@@ -1,0 +1,381 @@
+# Dup metadata on one device: the Meta chunk keeps two stripes on the one
+# device, every node is written to both, a read whose first copy does not
+# verify is served by the second and heals the first, and a node neither
+# copy holds is Damaged. Data chunks stay Single, a Mirror stays a Mirror,
+# and a node placed in a Data chunk for want of Meta space is flagged.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import goliath.format { BLOCK_SIZE, NODE_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.chunk { ChunkItem, ChunkUse, ProfileKind, Stripe }
+import goliath.chunk_map { ChunkMap, table_copy, table_of }
+import goliath.chunk_table { TableError }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { ring_import }
+import goliath.pool { DATA_START, SMALL_CHUNK_BLOCKS, node_verified }
+import goliath.pool_check { Finding }
+import goliath.pool_dump { DumpPart, pool_dump }
+import goliath.pool_mount { PoolDevices, PoolSpace }
+import goliath.txg { Groups, Space, TxgError }
+import goliath.tree { NODE_BLOCKS, TreeError }
+import goliath.tree_block { BlockFault }
+import goliath.tree_body { BranchEntry, decode_branch_body }
+import goliath.file_data { file_create, file_write, file_read }
+import goliath.file_records { FileError, extent_of }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import test.support.sim_pool {
+    POOL_SECTORS, formatted_set, formatted_on, opened, findings, checks_clean, contents,
+    small_records, damage_copy
+}
+
+# A byte inside a node's hashed body.
+const NODE_DAMAGE: i64 = 40
+
+# A file this long takes enough Extent items to split the tree's root.
+const SPLITTING_FILE: i64 = 1048576
+
+# 52 MiB: the labels and three 16 MiB regions, so one device keeps a Dup
+# Meta chunk and a Single Data chunk.
+const ROOMY_SECTORS: i64 = 106496
+
+# The first block of region `r` of a device cut into small chunks.
+fn region(r: i64) -> u64
+    (DATA_START + r * SMALL_CHUNK_BLOCKS) as u64
+
+[[test_helper]]
+fn file_of(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, seed: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+[[test_helper]]
+fn root_of(g: @Groups<PoolDevices<SimLabels>, PoolSpace>) -> Edge
+    match g.last_committed()
+        Some(c) => c.root
+        None =>
+            assert false, "a committed state"
+            unreachable("the assert stops the test")
+
+# The first child the root names, read from its first copy; the root is a
+# branch.
+[[test_helper]]
+fn first_child(devs: [SimLabels], root: @Edge) -> Laddr
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    match node_verified<SimLabels>(@&devs[0], root, block[0..NODE_SIZE])
+        Ok(view) =>
+            assert view.header.level > 0, "the root is a branch"
+            match decode_branch_body(view.body, view.places, view.header.count as i64)
+                Ok(children) =>
+                    let child: BranchEntry = children[0]
+                    child.hint.at
+                Err(_) =>
+                    assert false, "the root's items decode"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "the root verifies"
+            Laddr { block: 0 }
+
+[[test_helper]]
+fn chunk(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, c: i64) -> ChunkItem
+    let items: [ChunkItem] = g.space().chunks()
+    assert c < items.len, "the pool has the chunk"
+    items[c]
+
+[[test]]
+fn test_dup_meta_one_device_meta_chunk_is_dup_with_two_stripes() -> i32
+    var g = opened(formatted_set(1))
+    assert g.space().chunks().len == 1, "one chunk: the second region is its copy"
+    let meta: ChunkItem = chunk(@&g, 0)
+    assert meta.purpose == ChunkUse.Meta, "the Meta chunk"
+    assert meta.profile == ProfileKind.Dup, "Dup"
+    assert meta.stripe_count == 2, "two stripes"
+    assert meta.mirror_n == 0, "no mirror count"
+    assert meta.stripes[0].device == 1, "first stripe on the device"
+    assert meta.stripes[1].device == 1, "second stripe on the same device"
+    assert meta.stripes[0].block == region(0), "first stripe is the chunk's own region"
+    assert meta.stripes[1].block == region(1), "second stripe is the last region"
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_dup_meta_one_device_keeps_data_chunks_single() -> i32
+    var g = opened(formatted_on(1, ROOMY_SECTORS))
+    assert g.space().chunks().len == 2, "a Meta chunk and a Data chunk"
+    let meta: ChunkItem = chunk(@&g, 0)
+    assert meta.profile == ProfileKind.Dup, "Meta is Dup"
+    assert meta.stripes[1].block == region(2), "its copy in the last region"
+    let data: ChunkItem = chunk(@&g, 1)
+    assert data.purpose == ChunkUse.Data, "the Data chunk"
+    assert data.profile == ProfileKind.Single, "Single"
+    assert data.stripe_count == 1, "one stripe"
+    assert data.stripes[0].block == region(1), "in its own region"
+    0
+
+[[test]]
+fn test_dup_meta_a_device_with_one_region_keeps_meta_single() -> i32
+    var g = opened(formatted_on(1, POOL_SECTORS))
+    let meta: ChunkItem = chunk(@&g, 0)
+    assert meta.profile == ProfileKind.Single, "no room for a second stripe"
+    assert meta.stripe_count == 1, "one stripe"
+    0
+
+[[test]]
+fn test_dup_meta_a_mirror_stays_a_mirror() -> i32
+    var g = opened(formatted_set(2))
+    let meta: ChunkItem = chunk(@&g, 0)
+    assert meta.profile == ProfileKind.Mirror, "Mirror"
+    assert meta.mirror_n == 2, "of two"
+    assert meta.stripes[0].device == 1, "device 1"
+    assert meta.stripes[1].device == 2, "device 2"
+    assert meta.stripes[0].block == meta.stripes[1].block, "at the same block"
+    0
+
+[[test]]
+fn test_dup_meta_copies_per_profile() -> i32
+    assert ProfileKind.Single.meta_copies(0) == 1, "Single"
+    assert ProfileKind.Dup.meta_copies(0) == 2, "Dup counts twice"
+    assert ProfileKind.Mirror.meta_copies(2) == 2, "Mirror(2)"
+    0
+
+[[test]]
+fn test_dup_meta_first_copy_damaged_is_read_from_the_second_and_heals() -> i32
+    var g = opened(formatted_set(1))
+    file_of(@&g, 2, 100, 1)
+    commit(@&g)
+    let root: Laddr = root_of(@g).hint.at
+    let map: ChunkMap = g.device().chunk_map()
+    var devs: Vec<SimLabels> = g.close().close()
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, 0, root, NODE_DAMAGE)
+    let checked: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "check names one copy"
+    match checked[0]
+        Finding.Node(copy, where, _) =>
+            assert copy == 0, "the first copy"
+            assert where.block == root.block, "the root"
+        _ =>
+            assert false, "a node finding"
+    assert checked[0].message().as_view().starts_with("copy 0: node"), "named as a copy"
+    var again = opened(devs)
+    let want: Vec<u8> = bytes_of(100, 1)
+    let got: Vec<u8> = contents(@&again, 2)
+    same(@got, @want)
+    let found: [Finding] = again.device().read_findings()
+    assert found.len == 1, "the read names the copy once"
+    match found[0]
+        Finding.Node(copy, where, fault) =>
+            assert copy == 0, "the first copy"
+            assert where.block == root.block, "the root"
+            match fault
+                BlockFault.Hash => pass
+                _ =>
+                    assert false, "a hash mismatch"
+        _ =>
+            assert false, "a node finding"
+    file_of(@&again, 3, 100, 2)
+    commit(@&again)
+    checks_clean(again.device().all())
+    0
+
+[[test]]
+fn test_dup_meta_both_copies_damaged_is_damaged_and_never_forged() -> i32
+    var g = opened(formatted_set(1))
+    file_of(@&g, 2, SPLITTING_FILE, 1)
+    commit(@&g)
+    let root: Edge = root_of(@g)
+    let map: ChunkMap = g.device().chunk_map()
+    let leaf: Laddr = first_child(g.device().all(), @root)
+    assert map.copies(leaf) == 2, "the leaf has two copies"
+    var again = opened(g.close().close())
+    for c in 0..2
+        damage_copy(again.device().all(), @map, c, leaf, NODE_DAMAGE)
+    var out: Vec<u8> = vec_zeroed<u8>(100)
+    match file_read(@&again, 2, 0, out[0..100])
+        Ok(_) =>
+            assert false, "no bytes under a node no copy holds"
+        Err(why) =>
+            match why
+                FileError.Txg(e) =>
+                    match e
+                        TxgError.Tree(t) =>
+                            match t
+                                TreeError.Damaged(where, _) =>
+                                    assert where.block == leaf.block, "the leaf"
+                                _ =>
+                                    assert false, "Damaged"
+                        _ =>
+                            assert false, "a tree error"
+                _ =>
+                    assert false, "a group error"
+    let found: [Finding] = again.device().read_findings()
+    assert found.len == 2, "the read names each copy"
+    let checked: Vec<Finding> = findings(again.device().all())
+    var named: i64 = 0
+    for i in 0..checked.len()
+        match checked[i]
+            Finding.Node(copy, where, _) =>
+                assert where.block == leaf.block, "the leaf"
+                assert copy == named, "each copy in turn"
+                named += 1
+            _ => pass
+    assert named == 2, "check names both copies"
+    0
+
+[[test]]
+fn test_dup_meta_a_node_in_a_data_chunk_is_flagged_for_migration() -> i32
+    var g = opened(formatted_on(1, ROOMY_SECTORS))
+    let data_start: u64 = region(1)
+    let record: Laddr = match g.space().alloc(1, ChunkUse.Data)
+        Some(found) => found
+        None =>
+            assert false, "room for data"
+            Laddr { block: 0 }
+    assert record.block >= data_start, "data goes to the Data chunk"
+    assert g.space().migrating().len == 0, "data in a Data chunk is not flagged"
+    var placed: Laddr = Laddr { block: 0 }
+    for _ in 0..SMALL_CHUNK_BLOCKS
+        match g.space().alloc(NODE_BLOCKS, ChunkUse.Meta)
+            Some(found) =>
+                placed = found
+                if found.block >= data_start
+                    break
+            None =>
+                assert false, "the Data chunk has room"
+    assert placed.block >= data_start, "a full Meta chunk sends a node to the Data chunk"
+    let flagged: [Laddr] = g.space().migrating()
+    assert flagged.len == 1, "that node alone is flagged"
+    assert flagged[0].block == placed.block, "by its address"
+    g.space().release(placed, NODE_BLOCKS)
+    assert g.space().migrating().len == 0, "a freed node is no longer flagged"
+    0
+
+[[test]]
+fn test_dup_meta_dump_shows_each_chunk_profile() -> i32
+    var devs: Vec<SimLabels> = formatted_on(1, ROOMY_SECTORS)
+    match pool_dump<SimLabels>(span_from_vec<SimLabels>(@devs), DumpPart.Chunks)
+        Ok(text) =>
+            let view: StrView = text.as_view()
+            assert view.starts_with("chunks\n"), "the chunks section"
+            let meta: StrView = "  chunk 0 use meta profile dup stripes 1:144 1:8336 "
+            let data: StrView = "  chunk 1 use data profile single stripes 1:4240 "
+            assert view.contains(meta), "Meta, Dup, a stripe in the first and last regions"
+            assert view.contains(data), "Data, Single, in the second region"
+        Err(_) =>
+            assert false, "dump reads the device"
+    0
+
+# The newest state on `devs`.
+[[test_helper]]
+fn newest(devs: [SimLabels]) -> Uberblock
+    match ring_import<SimLabels>(devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    unreachable("the assert stops the test")
+        Err(_) =>
+            assert false, "import"
+            unreachable("the assert stops the test")
+
+[[test]]
+fn test_dup_meta_table_first_copy_damaged_is_named_and_mounts_from_the_second() -> i32
+    var devs: Vec<SimLabels> = formatted_set(1)
+    let uber: Uberblock = newest(span_from_vec<SimLabels>(@devs))
+    assert uber.bootstrap_count == 2, "a bootstrap entry per copy of the table"
+    let first: Stripe = table_copy(@uber, 0)
+    let second: Stripe = table_copy(@uber, 1)
+    assert first.block != second.block, "two places on the device"
+    devs[0].sim.damage_byte(first.block as i64 * BLOCK_SIZE + 100, 0x01)
+    let checked: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "check names one copy"
+    match checked[0]
+        Finding.Table(copy, why) =>
+            assert copy == 0, "the first copy"
+            match why
+                TableError.Hash => pass
+                _ =>
+                    assert false, "a hash mismatch"
+        _ =>
+            assert false, "a table finding"
+    var g = opened(devs)
+    assert g.space().chunks().len == 1, "the table read from its second copy"
+    0
+
+[[test]]
+fn test_dup_meta_bitmap_first_copy_damaged_is_named_and_mounts_from_the_second() -> i32
+    var devs: Vec<SimLabels> = formatted_set(1)
+    let header: i64 = region(0) as i64 * BLOCK_SIZE
+    devs[0].sim.damage_byte(header + 10, 0x01)
+    devs[0].sim.damage_byte(header + BLOCK_SIZE + 10, 0x01)
+    let checked: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "check names one copy"
+    match checked[0]
+        Finding.Bitmap(copy, c, _) =>
+            assert copy == 0, "the first copy"
+            assert c == 0, "chunk 0"
+        _ =>
+            assert false, "a bitmap finding"
+    var g = opened(devs)
+    file_of(@&g, 2, 100, 1)
+    commit(@&g)
+    0
+
+[[test]]
+fn test_dup_meta_a_damaged_single_record_is_named_once_as_copy_0() -> i32
+    var g = opened(formatted_on(1, ROOMY_SECTORS))
+    file_of(@&g, 2, 5000, 1)
+    commit(@&g)
+    let record: Laddr = match extent_of(@&g, 2, 0)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "the record exists"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "extent"
+            Laddr { block: 0 }
+    assert record.block >= region(1), "the record is in the Data chunk"
+    assert g.device().chunk_map().copies(record) == 1, "which keeps one copy"
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[0].sim.damage_byte(record.block as i64 * BLOCK_SIZE + 7, 0x01)
+    let checked: Vec<Finding> = findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "named once, not again in the second copy's walk"
+    match checked[0]
+        Finding.Record(copy, where) =>
+            assert copy == 0, "its only copy"
+            assert where.block == record.block, "the record"
+        _ =>
+            assert false, "a record finding"
+    0
+
+[[test]]
+fn test_dup_meta_table_of_takes_the_first_copy_that_opens() -> i32
+    var devs: Vec<SimLabels> = formatted_set(1)
+    let uber: Uberblock = newest(span_from_vec<SimLabels>(@devs))
+    for c in 0..2
+        match table_of<SimLabels>(span_from_vec<SimLabels>(@devs), @uber)
+            Some(t) =>
+                assert t.items.len() == 1, "the pool's chunk"
+            None =>
+                assert false, "a copy of the table opens"
+        let copy: Stripe = table_copy(@uber, c)
+        devs[0].sim.damage_byte(copy.block as i64 * BLOCK_SIZE + 100, 0x01)
+    assert table_of<SimLabels>(span_from_vec<SimLabels>(@devs), @uber).is_none(), "no copy opens"
+    0
