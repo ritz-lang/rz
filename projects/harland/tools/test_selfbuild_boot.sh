@@ -33,7 +33,11 @@
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
 # `rz build /src/rz/PACKAGE --bin BIN [--release]`, prints the linked ELF's size and
 # sha256 (the sha256 again alone, as "SELFBUILD_SHA256 <hex>"), writes it to
-# /var/BIN and syncs /var. kfs saves /var to
+# /var/BIN and syncs /var. While rz runs it samples /sys/proc: rz starts its
+# build steps as batch work (SPAWN_BATCH, docs/SMP_USER.md §5), so it fails
+# unless it saw one and no ritz1, rllvm or rld is homed on the BSP
+# (/sys/proc/<pid>/home; "[selfbuild] placement N build steps sampled, M
+# homed on the BSP"). kfs saves /var to
 # virtio-blk device 1, a blank raw disk here (device 0 is an empty
 # placeholder: the initramfs comes from the ESP). After power-off
 # tools/selfbuild_copyout.py takes the file out of the disk's Goliath 2 pool
