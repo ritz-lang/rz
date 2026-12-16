@@ -134,6 +134,15 @@ pub fn gi_array_spell(size: i32, elem: TypeKind, elem_name: StrView, elem_pointe
     # Kept for the life of the compile, NUL-terminated for the emitter.
     Some(gi_new(TypeKind.Array, name.into_view(), TypeKind.Void))
 
+# A `@[N]E` / `@&[N]E` / `*[N]E` (kind) as `@a` types one: the pointee
+# spelled by gi_array_spell, so a `[T]` param binds T to E.  A pointee
+# a suffix can't spell types as the bare pointer, binding nothing.
+fn gi_ref_to_array(kind: TypeKind, size: i32, elem: TypeKind, elem_name: StrView,
+                   elem_pointee: TypeKind) -> GiType
+    match gi_array_spell(size, elem, elem_name, elem_pointee)
+        Some(a) => gi_new(kind, a.name, TypeKind.Array)
+        None => gi_new(kind, strview_empty(), TypeKind.Void)
+
 # 1 for a primitive TYPE_* that a suffix can spell.
 fn gi_is_prim(k: TypeKind) -> i32
     match primitive_arg_spelling(k)
@@ -849,9 +858,24 @@ fn gi_unify_named(ctx: *ParseCtx, m: *Module, tps: *TypeParam, pname_sv: StrView
     if t.kind == TypeKind.Struct
         gi_match_mangled(ctx, m, tps, pname_sv, t.name, b)
 
+# `@[N]E` / `@&[N]E` (its array spelled `arr` N `_` E) into a `[T]`
+# (`Span$T`) param: matched as a `Span$E`, as the non-generic coercion
+# accepts it.  A raw `*[N]E` binds T the same way; the call check then
+# refuses it, as it refuses one into a non-generic `[E]`.
+fn gi_unify_array_into_span(ctx: *ParseCtx, m: *Module, tps: *TypeParam, span_name: StrView,
+                            array_name: StrView, b: @&GiBind)
+    let cut: i64 = array_name.find_byte('_')
+    if cut + 1 >= array_name.len
+        return
+    gi_match_mangled(ctx, m, tps, span_name, compile_join2("Span$", array_name.skip(cut + 1)), b)
+
 fn gi_unify_param(ctx: *ParseCtx, m: *Module, tps: *TypeParam, p: *Param, t: GiType, b: @&GiBind)
     let pk: TypeKind = p.param_type
     if p.param_type_name.ptr == null or p.param_type_name.len <= 0
+        return
+    let span_param: bool = pk == TypeKind.Struct and p.param_type_name.starts_with("Span$")
+    if span_param and gi_is_ptr_kind(t.kind) and t.pointee == TypeKind.Array
+        gi_unify_array_into_span(ctx, m, tps, p.param_type_name, t.name, b)
         return
     # `x:& T` takes T's value; its argument is the referent itself.
     if p.is_borrow or pk == TypeKind.Struct
@@ -1060,6 +1084,12 @@ fn gi_note_decl(mono: *MonoCtx, m: *Module, s: *Stmt)
                     Some(a) => t = a
                     None => pass
             gi_add_local(s.var_name, t)
+            return
+        if gi_is_ptr_kind(s.var_type) and s.var_pointee_type == TypeKind.Array
+            gi_add_local(s.var_name, gi_ref_to_array(s.var_type, s.var_pointee_array_size,
+                                                     s.var_pointee_array_elem_type,
+                                                     s.var_pointee_array_elem_name,
+                                                     s.var_pointee_array_elem_pointee))
             return
         gi_add_local(s.var_name, gi_new(s.var_type, s.var_type_name, s.var_pointee_type))
         return
@@ -1605,6 +1635,9 @@ fn gi_walk_fn(mono: *MonoCtx, m: *Module, f: *FnDef, impl_name_sv: StrView)
             t = gi_new(TypeKind.Struct, p.param_type_name, TypeKind.Void)
         else if p.is_borrow
             t = gi_new(p.param_pointee_type, strview_empty(), TypeKind.Void)
+        else if gi_is_ptr_kind(p.param_type) and p.param_pointee_type == TypeKind.Array
+            t = gi_ref_to_array(p.param_type, p.param_pointee_array_size, p.param_pointee_array_elem_type,
+                                p.param_type_name, p.param_pointee_array_elem_pointee)
         else
             t = gi_new(p.param_type, p.param_type_name, p.param_pointee_type)
         gi_add_local(p.name, t)

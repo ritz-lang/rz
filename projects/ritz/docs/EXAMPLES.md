@@ -76,6 +76,14 @@ The ritzlib text and encoding modules each have an example in
 | 44 | shlex | ✅ | `shlex`: POSIX word splitting, quoting, joining |
 | 45 | paths | ✅ | `path`, `path_norm`, `glob` (shell patterns and git's wildmatch) |
 | 46 | url | ✅ | `url`: RFC 3986 parse, normalise, join, percent-encoding |
+| 78 | unicode_text | ✅ | `unicode`, `unicode.grapheme`, `unicode.width`, `unicode_normalization`: code points, clusters, columns, NFC/NFD/NFKC |
+| 79 | text_split | ✅ | `xdiff.split`, `merge3.text`: changed-item marks, hand-built conflict blocks |
+| 80 | fs_tree | ✅ | `fs.temp`, `fs.atomic`, `fs.copy`, `fs.walk`: scratch dirs, atomic writes and locks, a sorted walk |
+| 81 | confined | ✅ | `confined`, `file_mapping`: opens beneath a root, each refusal by variant, a mapped read |
+| 82 | random | ✅ | `random`, `rand`: the OS CSPRNG, seeded generators, `shuffle` |
+| 83 | os_info | ✅ | `os.uname`, `os.user`, `os.pid` |
+| 84 | snapshot | ✅ | `snapshot`, `profiler`: versioned records read by an older reader |
+| 85 | children | ✅ | `children`: the `Children<C>` trait and a trailing child block |
 
 ---
 
@@ -95,6 +103,15 @@ Directory operations, file metadata, permissions, recursive traversal.
 | 28 | chmod | ✅ | Octal/symbolic mode parsing, recursive |
 | 29 | du | ✅ | Recursive size calculation, human-readable (`-h`) |
 | 30 | find | ✅ | Tree walk, glob matching, type/depth filters |
+
+The process, terminal and network modules have theirs in
+`examples/tier3_coreutils/`:
+
+| # | Name | Status | ritzlib modules |
+|---|------|--------|-----------------|
+| 86 | command | ✅ | `command`, `job`, `ls`: spawn, capture, kill, lookup errors |
+| 87 | terminal | ✅ | `termsession`, `keyflags`, `term`, `timedread`, `term_palette`, `pager`: key decoding, a pty, raw mode |
+| 88 | net_addr | ✅ | `net_addr`, `happy_eyeballs`, `net_record`: address parsing, a loopback connection race |
 
 ---
 
