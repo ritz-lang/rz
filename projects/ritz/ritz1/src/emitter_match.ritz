@@ -878,6 +878,17 @@ fn emit_arm_payload_bind(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut
     if bind_ft == TypeKind.Void
         bool_note_binding(s, payload_bool_kind(s, arm, enum_name))
 
+# Bind `name` to a copy of the `%<ty>` scrutinee `scrut_reg`, a struct or an
+# enum, as a struct local of the arm.
+fn bind_scrutinee_copy(s: *EmitterState, name: StrView, ty: StrView, scrut_reg: i32)
+    let reg: i32 = next_reg(s)
+    entry_alloca_reg_begin_named(s, reg)
+    emit_name(s, ty)
+    format_into(s, "  ; match binding\n")
+    entry_alloca_reg_end(s)
+    emit_struct_store_or_copy(s, TypeKind.Struct, ty, scrut_reg, reg)
+    add_local_struct(s, name, reg, TypeKind.Struct, ty)
+
 # Emit match body, returning (result_reg, exit_label) via MatchResult slot.
 # For PatKind.Variant arms with PatKind.Ident inner (e.g. `Ok(v) => v`), the inner
 # name is bound to the extracted payload for the duration of the arm body,
@@ -903,7 +914,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     # scrutinee, as in ritz0 (LANGUAGE_SPEC §8.2).  Not a const (that arm
     # compares) and not `None` (the tagged-enum null test above).
     if arm.pattern_kind == PatKind.Ident and unnamed(enum_name)
-        if s.fcx.match_scrut_str == 1
+        if scrut_is_strview(s)
             # a name over a StrView binds the StrView.
             let str_reg: i32 = next_reg(s)
             entry_alloca_reg_begin(s, str_reg)
@@ -911,6 +922,8 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
             entry_alloca_reg_end(s)
             format_into(s, "  store %StrView %.{scrut_reg}, ptr %.{str_reg}\n")
             add_local_struct(s, arm_name(arm), str_reg, TypeKind.Struct, "StrView")
+        else if not unnamed(s.fcx.match_scrut_struct)
+            bind_scrutinee_copy(s, arm_name(arm), s.fcx.match_scrut_struct, scrut_reg)
         else if find_const_entry(s, arm_name(arm)) == null and not is_ident_none_name(arm_name(arm))
             let bind_reg: i32 = next_reg(s)
             entry_alloca_reg_begin(s, bind_reg)
@@ -928,13 +941,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     if arm.pattern_kind == PatKind.Ident and not unnamed(enum_name)
         let binds_value: bool = arm_binds_enum_value(s.sym.mono.pctx, arm, enum_name)
         if binds_value
-            let enum_bind: i32 = next_reg(s)
-            entry_alloca_reg_begin_named(s, enum_bind)
-            emit_name(s, enum_name)
-            format_into(s, "  ; match binding\n")
-            entry_alloca_reg_end(s)
-            emit_struct_store_or_copy(s, TypeKind.Struct, enum_name, scrut_reg, enum_bind)
-            add_local_struct(s, arm_name(arm), enum_bind, TypeKind.Struct, enum_name)
+            bind_scrutinee_copy(s, arm_name(arm), enum_name, scrut_reg)
             let whole_at: i32 = match_place_base(s)
             if whole_at != 0
                 last_local_at(s, whole_at)
@@ -1488,6 +1495,23 @@ fn match_scrutinee_is_strview(s: *EmitterState, scr: *Expr) -> i32
     let name: StrView = match_scrutinee_type(s, scr)
     (not unnamed(name) and name.eq("StrView")) as i32
 
+# The struct `scr` is, or no_name().  No pattern tests a struct, so its arms
+# are `_` or a name (§8.2); a StrView is the one struct a pattern compares.
+fn match_scrutinee_struct(s: *EmitterState, scr: *Expr) -> StrView
+    if match_scrutinee_is_strview(s, scr) == 1
+        return "StrView"
+    var name: StrView = match_scrutinee_type(s, scr)
+    if scr.kind == ExprKind.Unary and scr.op == OpKind.Deref
+        name = deref_pointee_struct_name(s, scr.operand)
+    if unnamed(name) or find_struct(s, name) == null
+        return no_name()
+    name
+
+# True when the match being emitted is on a StrView, which string arms compare.
+fn scrut_is_strview(s: *EmitterState) -> bool
+    let name: StrView = s.fcx.match_scrut_struct
+    not unnamed(name) and name.eq("StrView")
+
 # The first arm that names a user enum's variant, for a scrutinee no rule above
 # could type, or null.  A scalar scrutinee keeps its bindings.
 fn match_arms_enum_arm(s: *EmitterState, scr: *Expr, arms: *MatchArm) -> *MatchArm
@@ -1720,7 +1744,7 @@ fn match_arm_is_catch_all(s: *EmitterState, arm: *MatchArm) -> bool
         return true
     if arm.pattern_kind != PatKind.Ident
         return false
-    if s.fcx.match_scrut_str == 1   # an integer const tests only an integer
+    if scrut_is_strview(s)   # an integer const tests only an integer
         return true
     let ce: *ConstEntry = find_const_entry(s, arm_name(arm))
     not (ce != null and is_int_const_type(ce.const_type))
@@ -1840,7 +1864,7 @@ fn match_arm_name_tests(s: *EmitterState, arm: *MatchArm, ei: i32, builtin: i32)
         return arm_name(arm).eq("Ok") or arm_name(arm).eq("Err")
     # On a StrView no name tests: an integer const compares only
     # an integer, so there it binds, and binder_report refuses it.
-    if s.fcx.match_scrut_str == 1
+    if scrut_is_strview(s)
         return false
     # An integer const, which is_int_const_type takes a bool for: ritz0 compares
     # neither a bool const nor a float one.
@@ -2132,7 +2156,7 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
     # E, and the match was "non-exhaustive: missing Bad".
     let named_builtin: bool = not unnamed(name) and is_tagged_enum_type(name)
     # a StrView is no enum, whatever its arms name.
-    let is_str: bool = s.fcx.match_scrut_str == 1
+    let is_str: bool = scrut_is_strview(s)
     if ei < 0 and not named_builtin and not is_str
         ei = match_arms_enum(s, scrutinee, arms).unwrap_or(-1)
     var builtin: i32 = 0
@@ -2161,6 +2185,8 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
     # `R(v)`, a qualified `C.G`, which is the one PatKind.Ident with no
     # pattern_span) tests nothing: `R(v)` took every value, as ritz0 dropped it.
     let scalar: bool = ei < 0 and builtin == 0 and (is_str or match_scrutinee_is_scalar(s, scrutinee) == 1)
+    # a struct is tested by no pattern: only `_` or a name takes one.
+    let on_struct: bool = not unnamed(s.fcx.match_scrut_struct) and not is_str
     # Each alternative of an or-pattern is judged as an arm's pattern is.
     var arm: *MatchArm = arms
     var pat: *MatchArm = arms
@@ -2191,8 +2217,13 @@ fn match_check_coverage(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, enu
         if pat.pattern_kind == PatKind.Str and not is_str
             match_report_at(s, pat.head_span, "a string pattern needs a StrView scrutinee\n", "  ; ERROR: string pattern on a non-StrView scrutinee\n")
             return
-        if pat.pattern_kind == PatKind.IntLit and is_str
-            match_report_at(s, pat.head_span, "a literal pattern needs an integer scrutinee\n", "  ; ERROR: literal pattern on a StrView scrutinee\n")
+        if on_struct and (pat.pattern_kind == PatKind.Variant or qualified)
+            let what: StrView = "a variant pattern needs an enum scrutinee\n"
+            match_report_at(s, pat.head_span, what, "  ; ERROR: variant pattern on a struct\n")
+            return
+        if pat.pattern_kind == PatKind.IntLit and (is_str or on_struct)
+            let what: StrView = "a literal pattern needs an integer scrutinee\n"
+            match_report_at(s, pat.head_span, what, "  ; ERROR: literal pattern on a non-integer\n")
             return
         if pat.pattern_kind == PatKind.IntLit and ei >= 0
             match_err_prefix(pat.head_span.line, pat.head_span.col)
@@ -2413,15 +2444,16 @@ pub fn emit_match_into(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span
     # ... and the same integer type.
     let outer_int: TypeKind = s.fcx.match_scrut_int
     s.fcx.match_scrut_int = match_scrutinee_int(s, scrutinee)
-    # ... and whether string arms compare it.
-    let outer_str: i32 = s.fcx.match_scrut_str
-    s.fcx.match_scrut_str = match_scrutinee_is_strview(s, scrutinee)
+    # ... and the struct it is: string arms compare a StrView, and only a
+    # catch-all takes any other.
+    let outer_struct: StrView = s.fcx.match_scrut_struct
+    s.fcx.match_scrut_struct = match_scrutinee_struct(s, scrutinee)
     let outer_binds: PayloadBind = s.fcx.match_binds
     s.fcx.match_binds = if match_lends_payload(scrutinee) then PayloadBind.Lend else PayloadBind.Copy
     let result: i32 = emit_match_arms(s, scrutinee, arms, span, into)
     s.fcx.match_scrut_kind = outer_kind
     s.fcx.match_scrut_int = outer_int
-    s.fcx.match_scrut_str = outer_str
+    s.fcx.match_scrut_struct = outer_struct
     s.fcx.match_binds = outer_binds
     result
 
