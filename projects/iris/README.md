@@ -62,6 +62,14 @@ fn place<M: Measure>(m: @&M, icon: i64, label: i64)
 A second `layout` of an unchanged tree arranges nothing; `mark_dirty` on a
 node re-lays out that node and its ancestors only.
 
+An `iris.ui` node says what input means as a message, never a callback into
+app state. `.on_click(Msg.Save)` carries a message built while `view` runs;
+an event that produces data takes a `fn(T) -> M`, which a message variant
+with that payload already is. `.on_press(Msg.PlaceCaret)` is called with
+the point a press landed on, from the node's top-left in logical pixels,
+whatever the node's offset or the surface's scale. A test presses there
+with `TestUi.click_at(node, Point { x: 30.0, y: 20.0 })`.
+
 ## Building and testing
 
 ```bash
@@ -72,11 +80,12 @@ node re-lays out that node and its ancestors only.
 
 ## Status
 
-**Milestone I1 (`iris.core` layout) in progress.** `iris.core` has the node
-tree, flex rows and columns, the track grid, stacks, the measure protocol and
-diff by key (`test_core_tree`, `test_core_layout`, `test_core_diff`). Paint,
-damage and `iris.ui` are not built yet; the launcher is the first app to move
-onto Iris. `./rz test iris` passes 7 files, 83 tests.
+**Milestone I3 (`iris.ui`) in progress.** `iris.core` has the node tree,
+flex rows and columns, the track grid, stacks, the measure protocol, diff by
+key, paint, damage and the rasterizer. `iris.ui` has nodes and their
+modifiers, the `App` trait, the frame runtime (hit testing, presses, focus,
+keys, input methods, the accessibility tree) and `TestUi`; where I3 stands
+is `docs/DESIGN.md` §12.1. `./rz test iris` passes 21 files, 201 tests.
 
 The older `lib/` code (`style`, `tree`, `layout/box`, `composite`, `paint`,
 `hit`) is the CSS render tree Iris used to be. It is replaced, not migrated:

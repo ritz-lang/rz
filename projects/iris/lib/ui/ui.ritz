@@ -24,7 +24,7 @@ import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
 import iris.core.diff { reconcile }
-import iris.core.geom { Insets, Rect, Size, larger, smaller }
+import iris.core.geom { Insets, Point, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout, measure_node }
 import iris.core.page { TextPage }
 import iris.core.paint { Damage, ImagePart, PaintKey, PaintList, PaintOp }
@@ -37,7 +37,9 @@ import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
 import iris.ui.preedit { Preedit }
-import iris.ui.node { EditHandler, ImagePlacement, KeyHandler, Node, Role, Truncate, Widget }
+import iris.ui.node {
+    EditHandler, ImagePlacement, KeyHandler, Node, PressHandler, Role, Truncate, Widget
+}
 
 # A line box is this many times its type size tall.
 pub const LINE_HEIGHT: f32 = 1.25
@@ -79,6 +81,7 @@ struct Element<M>
     type_role: TypeRole
     rounded: bool
     click: Option<i64>          # its slot in `Ui.messages`
+    press: Option<i64>          # its slot in `Ui.pressers`
     on_key: Option<i64>         # its slot in `Ui.handlers`
     edit: Option<i64>           # its slot in `Ui.editors`
     outside: Option<i64>        # its slot in `Ui.messages`
@@ -114,6 +117,7 @@ pub struct Ui<M, G>
     elements: Vec<Element<M>>
     messages: Vec<Option<M>>    # each clickable element's message, until sent
     handlers: Vec<KeyHandler<M>>    # each `on_key` element's handler
+    pressers: Vec<PressHandler<M>>  # each `on_press` element's handler
     editors: Vec<EditHandler<M>>    # each text field's handler
     leaves: LeafSizes           # each leaf's measure, for probing the tree
     tree: LayoutTree
@@ -137,6 +141,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             elements: vec_new<Element<M>>(),
             messages: vec_new<Option<M>>(),
             handlers: vec_new<KeyHandler<M>>(),
+            pressers: vec_new<PressHandler<M>>(),
             editors: vec_new<EditHandler<M>>(),
             leaves: LeafSizes { sizes: vec_new<Size>() },
             tree: layout_tree_new(),
@@ -164,6 +169,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.elements.clear()
         self.messages.clear()
         self.handlers.clear()
+        self.pressers.clear()
         self.editors.clear()
         var next: LayoutTree = layout_tree_new()
         var sizes: LeafSizes = LeafSizes { sizes: vec_new<Size>() }
@@ -255,18 +261,31 @@ impl<M, G: GlyphSource> Ui<M, G>
 
     # ---- pointer -------------------------------------------------------------
 
-    # A press at (`x`, `y`), in logical pixels: the clickable node under it is
-    # pressed, and takes focus if it can.
-    pub fn pointer_down(self: @&Ui<M, G>, x: f32, y: f32)
-        match self.hit(x, y)
-            Some(i) =>
-                let el: @Element<M> = @self.elements[i]
-                self.pressed = Some(el.id)
-                if el.focusable
-                    self.focus = Some(el.id)
-                    self.drop_stale_preedit()
-            None => self.pressed = None
+    # A press at (`x`, `y`), in logical pixels: the top-most node under it
+    # that takes the pointer is pressed, and takes focus if it can. Returns
+    # the message its `on_press` makes of the point from its top-left, or
+    # None when it has no `on_press` or nothing is under the press.
+    pub fn pointer_down(self: @&Ui<M, G>, x: f32, y: f32) -> Option<M>
+        let i: i64 = match self.hit(x, y)
+            Some(at) => at
+            None =>
+                self.pressed = None
+                self.repaint()
+                return None
+        let id: u64 = self.elements[i].id
+        self.pressed = Some(id)
+        if self.elements[i].focusable
+            self.focus = Some(id)
+            self.drop_stale_preedit()
         self.repaint()
+        let slot: i64 = self.elements[i].press?
+        let local: Point = self.bounds(UiNode { index: i }).local(Point { x: x, y: y })
+        Some((self.pressers[slot].handle)(local))
+
+    # Where physical surface pixel (`x`, `y`), as prismd reports a pointer,
+    # is in the logical pixels `pointer_down` and `pointer_up` take.
+    pub fn point_at_pixel(self: @Ui<M, G>, x: i64, y: i64) -> Point
+        Point { x: (x as f32) / self.scale, y: (y as f32) / self.scale }
 
     # A release at (`x`, `y`): a click when it is over the node the press
     # was, whose message it returns; else the `on_outside` message of the
@@ -283,7 +302,8 @@ impl<M, G: GlyphSource> Ui<M, G>
                 self.take_slot(self.elements[i].click?)
             None => self.outside(x, y)
 
-    # The top-most clickable node at (`x`, `y`), or None.
+    # The top-most node at (`x`, `y`) that a click or a press sends from,
+    # or None.
     pub fn hit_test(self: @Ui<M, G>, x: f32, y: f32) -> Option<UiNode>
         let i: i64 = self.hit(x, y)?
         Some(UiNode { index: i })
@@ -524,6 +544,12 @@ impl<M, G: GlyphSource> Ui<M, G>
         if n.on_click.is_some()
             click = Some(self.messages.len())
             self.messages.push(n.on_click)
+        var press: Option<i64> = None
+        match n.on_press
+            Some(handler) =>
+                press = Some(self.pressers.len())
+                self.pressers.push(handler)
+            None => pass
         var on_key: Option<i64> = None
         match n.on_key
             Some(handler) =>
@@ -557,6 +583,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             type_role: n.type_role,
             rounded: rounded,
             click: click,
+            press: press,
             on_key: on_key,
             edit: edit,
             outside: outside,
@@ -688,12 +715,10 @@ impl<M, G: GlyphSource> Ui<M, G>
         while i > 0
             i -= 1
             let el: @Element<M> = @self.elements[i]
-            if el.click.is_some()
-                match self.tree.rect(el.layout)
-                    Some(r) =>
-                        if x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height
-                            return Some(i)
-                    None => pass
+            if el.click.is_none() and el.press.is_none()
+                continue
+            if self.tree.rect(el.layout).unwrap_or(empty_rect()).contains(Point { x: x, y: y })
+                return Some(i)
         None
 
     fn take_slot(self: @&Ui<M, G>, slot: i64) -> Option<M>
@@ -707,7 +732,7 @@ impl<M, G: GlyphSource> Ui<M, G>
                 Some(s) => s
                 None => continue
             let r: Rect = self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
-            if x < r.x or y < r.y or x >= r.x + r.width or y >= r.y + r.height
+            if not r.contains(Point { x: x, y: y })
                 return self.take_slot(slot)
         None
 
