@@ -60,8 +60,12 @@ def run_linked(obj: Path, exe: Path) -> tuple[int, bytes]:
     return ran.returncode, ran.stdout
 
 
-def optimize(rllvm: str, tmp: Path, name: str, body: str) -> dict:
-    """Compile, link and run `body` at rllvm -O0, rllvm -O2 and clang -O2."""
+def optimize(rllvm: str, tmp: Path, name: str, body: str, rewrites: bool = True) -> dict:
+    """Compile, link and run `body` at rllvm -O0, rllvm -O2 and clang -O2.
+
+    `rewrites=False` is for a witness that -O2 must leave alone: its object
+    may then equal the -O0 one.
+    """
     src = tmp / f"{name}.ll"
     src.write_text(HEAD + body)
     out = {}
@@ -79,7 +83,8 @@ def optimize(rllvm: str, tmp: Path, name: str, body: str) -> dict:
         o0["stdout"], o2["stdout"], clang["stdout"])
     assert o2["status"] == clang["status"] == o0["status"], (
         o0["status"], o2["status"], clang["status"])
-    assert o0["obj"].read_bytes() != o2["obj"].read_bytes()
+    if rewrites:
+        assert o0["obj"].read_bytes() != o2["obj"].read_bytes()
     undefined = c.read_elf(o2["obj"]).undefined()
     assert not any(bad in name for bad in FORBIDDEN for name in undefined), undefined
     return out
@@ -584,11 +589,11 @@ def test_cse_reaches_a_block_the_first_dominates(rllvm_bin, tmp_path):
     """`3 * x` in `high` repeats `x * 3` in the entry, which dominates it.
     The two arms are pure, so they become one select in the entry. `y * 5`
     from `low` then dominates the same multiply in `join`, and that one goes
-    too. Two multiplies remain: `x * 3` and `y * 5`."""
+    too. Two multiplies remain, each a shift and an add: `x * 3` and `y * 5`."""
     got = optimize(rllvm_bin, tmp_path, "cse_dom", CSE_ACROSS)
     assert got["o2"]["stdout"] == printed(16 + 20 + 20 + 20)
     f2 = objdump(got["o2"]["obj"], "f")
-    assert f2.count("imul") == 2, f2
+    assert len(re.findall(r"\bshl\b", f2)) == 2, f2
 
 
 # `%z` is false, so `entry` stops reaching `join`; `mid` then merges into
