@@ -7,6 +7,7 @@
 #     open --with <id> <path>
 #     lock
 #     gpu
+#     force-quit <pid>
 #
 # The broker answers `launch` by starting the registered app, and `open` by
 # starting the app registered for the path's extension (or the named app,
@@ -14,7 +15,9 @@
 # seat, which holds the display. `gpu` asks for the GPU for the sender
 # itself: the session grants it a copy that can submit, when the registry
 # lets the sender's app have one, and answers on the same line
-# (`protocol.control`). Parsing is structural only: the registry and
+# (`protocol.control`). `force-quit` asks the session to stop a program it
+# launched, by pid, without waiting for it to close: only the WM may send
+# it. Parsing is structural only: the registry and
 # the caller's authority are checked by the session, which owns both.
 # Words are split on blanks, so a path holding a space or a tab cannot be
 # sent; `ControlRequest.open` refuses one rather than send another path.
@@ -32,6 +35,8 @@ pub const MAX_REQUEST: i64 = 4096
 pub const MAX_PATH: i64 = 1024
 # The longest app id, which the registry's `id` field shares.
 pub const MAX_APP_ID: i64 = 64
+# The largest pid a request may name: Harland's pids are i32.
+const MAX_PID: i64 = 0x7FFFFFFF
 # The request for the GPU, which takes no arguments.
 pub const GPU_COMMAND: StrView = "gpu"
 
@@ -48,6 +53,9 @@ pub enum ControlRequest
     Lock
     Gpu
 
+    ForceQuit
+        pid: i32
+
 # Why a request is not one the broker accepts. Every variant owns the text
 # it names, so the error is safe to print after the message is reused.
 pub enum RequestError
@@ -62,6 +70,8 @@ pub enum RequestError
     PathTooLong(String)
     RelativePath(String)         # `open` needs an absolute path
     BlankInPath(String)          # a space or tab would split the path
+    MissingPid
+    BadPid(String)               # not a decimal pid above 0
 
 impl RequestError
     # One line for the console.
@@ -90,6 +100,10 @@ impl RequestError
                 format_into(@&out, "`{path.as_view()}` is not an absolute path")
             BlankInPath(path) =>
                 format_into(@&out, "`{path.as_view()}` has a space or tab in it")
+            MissingPid =>
+                out.push_str("force-quit needs a pid")
+            BadPid(word) =>
+                format_into(@&out, "`{word.as_view()}` is not a pid")
         out
 
 impl ControlRequest
@@ -100,6 +114,7 @@ impl ControlRequest
             Launch { app } => false
             Open { path, app } => false
             Gpu => false
+            ForceQuit { pid } => false
 
     # A request to open `path` in `app`, or in its default handler when
     # None, checked as the session will check it.
@@ -124,6 +139,16 @@ impl ControlRequest
             Launch { app } => false
             Open { path, app } => false
             Lock => false
+            ForceQuit { pid } => false
+
+    # The pid a `force-quit` names, or None for any other request.
+    pub fn force_quit_target(self: @ControlRequest) -> Option<i32>
+        match *self
+            ForceQuit { pid } => Some(pid)
+            Launch { app } => None
+            Open { path, app } => None
+            Lock => None
+            Gpu => None
 
     # The message for the session-control endpoint: the line
     # `parse_control_request` reads back as this request.
@@ -140,6 +165,7 @@ impl ControlRequest
                         format_into(@&out, "open {path.as_view()}")
             Lock => out.push_str("lock")
             Gpu => out.push_str(GPU_COMMAND)
+            ForceQuit { pid } => format_into(@&out, "force-quit {pid}")
         out
 
 # The request `text` names, or why it is not one.
@@ -159,6 +185,7 @@ pub fn parse_control_request(text: StrView) -> Result<ControlRequest, RequestErr
         "open" => parse_open(head.rest)
         "lock" => no_arguments(head.rest, ControlRequest.Lock)
         "gpu" => no_arguments(head.rest, ControlRequest.Gpu)
+        "force-quit" => parse_force_quit(head.rest)
         _ => Err(RequestError.UnknownCommand(String.from(head.word)))
 
 fn parse_launch(rest: StrView) -> Result<ControlRequest, RequestError>
@@ -170,6 +197,20 @@ fn parse_launch(rest: StrView) -> Result<ControlRequest, RequestError>
         None => pass
     validate_app_id(app.word)?
     Ok(ControlRequest.Launch { app: String.from(app.word) })
+
+fn parse_force_quit(rest: StrView) -> Result<ControlRequest, RequestError>
+    let target: Token = match next_token(rest)
+        Some(t) => t
+        None => return Err(RequestError.MissingPid)
+    match next_token(target.rest)
+        Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
+        None => pass
+    let pid: i64 = match target.word.parse_i64()
+        Some(n) => n
+        None => return Err(RequestError.BadPid(String.from(target.word)))
+    if pid < 1 or pid > MAX_PID
+        return Err(RequestError.BadPid(String.from(target.word)))
+    Ok(ControlRequest.ForceQuit { pid: pid as i32 })
 
 # `request`, a command that takes no arguments, when nothing follows it.
 fn no_arguments(rest: StrView, request: ControlRequest) -> Result<ControlRequest, RequestError>

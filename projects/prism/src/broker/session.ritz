@@ -23,6 +23,10 @@
 # login's GPU and passes it to no child at spawn; it grants the asking
 # child a copy that can submit and nothing more, when the registry entry
 # the child was launched from lists `gpu`, and answers either way.
+#
+# The WM, and only the WM, may force-quit a program the session launched
+# (`force-quit <pid>`): the hung app it could not close is torn down in the
+# same order, and the login ends if it was the last user's app.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -120,6 +124,25 @@ impl LaunchError
                 out.push_str("the request starts no program")
         out
 
+# Why a force-quit stopped nothing.
+pub enum ForceQuitError
+    NotTheWm(i32)                # the sender's pid: it holds no WM authority
+    NotLaunched(i32)             # the pid named: no child of this session
+    Teardown(SessionError)       # the child is forgotten; a step of its teardown failed
+
+impl ForceQuitError
+    # One line for the console, and the reason the WM is refused.
+    pub fn describe(self: ForceQuitError) -> String
+        var out: String = string_new()
+        match self
+            NotTheWm(pid) =>
+                format_into(@&out, "pid {pid} is not the window manager")
+            NotLaunched(pid) =>
+                format_into(@&out, "pid {pid} is not a program this session launched")
+            Teardown(e) =>
+                out.push_str(e.describe().as_view())
+        out
+
 # Why the broker could not tear a child down.
 pub enum SessionError
     UnknownChild(i32)
@@ -158,6 +181,7 @@ pub struct SessionChild
     app: String            # the registry id it was launched as
     connection: Option<i64> # the display connection the broker granted
     control: bool          # holds the session-control endpoint
+    wm: bool               # holds the WM authority: may force-quit the others
     keeps_login: bool      # a user's app: the login lasts while one runs
 
 # What a request resolves to before anything is started: the registry
@@ -227,8 +251,8 @@ impl<I: BrokerIo> Session<I>
             Ok(r) => Ok(r)
             Err(e) => Err(LaunchError.BadRequest(e))
 
-    # Start the program `request` names. A request that names none, Lock
-    # or Gpu, is Err(NotALaunch): the caller answers those.
+    # Start the program `request` names. A request that names none, Lock,
+    # Gpu or ForceQuit, is Err(NotALaunch): the caller answers those.
     pub fn launch(self: @&Session<I>, request: ControlRequest) -> Result<LaunchReply, LaunchError>
         let pid: i32 = self.dispatch(request)?
         self.next_request += 1
@@ -262,10 +286,32 @@ impl<I: BrokerIo> Session<I>
     # the caller ends the job they are in.
     pub fn after_exit(self: @&Session<I>, pid: i32) -> Result<AfterExit, SessionError>
         self.child_exited(pid)?
+        Ok(self.after_teardown())
+
+    # The WM `from_pid` asks to stop the child `pid` it could not close:
+    # revoke, kill and reap it as `terminate` does, then say whether the
+    # session goes on, as after any exit. Refused unless `from_pid` is the
+    # WM and `pid` a child of this session.
+    pub fn force_quit(self: @&Session<I>, from_pid: i32,
+                      pid: i32) -> Result<AfterExit, ForceQuitError>
+        let is_wm: bool = match self.child(from_pid)
+            Some(c) => c.wm
+            None => false
+        if not is_wm
+            return Err(ForceQuitError.NotTheWm(from_pid))
+        if self.index_of(pid).is_none()
+            return Err(ForceQuitError.NotLaunched(pid))
+        match self.terminate(pid)
+            Ok(_) => pass
+            Err(e) => return Err(ForceQuitError.Teardown(e))
+        Ok(self.after_teardown())
+
+    # Whether the session goes on: while any user's app runs.
+    fn after_teardown(self: @&Session<I>) -> AfterExit
         for i in 0..self.children.len()
             if self.children.get_ptr(i).keeps_login
-                return Ok(AfterExit.Continue)
-        Ok(AfterExit.LoggedOut)
+                return AfterExit.Continue
+        AfterExit.LoggedOut
 
     # Start the user session: each of `SESSION_APPS` the registry lists, in
     # that order. If one fails, the ones already started are torn down and
@@ -405,6 +451,7 @@ impl<I: BrokerIo> Session<I>
                     None => self.plan_for_path(path.as_view())?
                 self.launch_plan(plan, Some(path.as_view()))
             ControlRequest.Lock | ControlRequest.Gpu => Err(LaunchError.NotALaunch)
+            ControlRequest.ForceQuit { pid } => Err(LaunchError.NotALaunch)
 
     # The plan for the registered app `id`.
     fn plan_for_id(self: @&Session<I>, id: String) -> Result<Plan, LaunchError>
@@ -452,6 +499,7 @@ impl<I: BrokerIo> Session<I>
             app: plan.app_id,
             connection: connection,
             control: access.control,
+            wm: access.wm,
             keeps_login: plan.keeps_login,
         }
         if not self.children.push(child)

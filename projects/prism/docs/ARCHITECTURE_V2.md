@@ -54,7 +54,7 @@ The mega key is **ALT**. It is a configuration value, not a constant.
 |---|---|---|
 | `prismd` | `CAP_DISPLAY`, `CAP_INPUT`, SHM create | scanout, scene graph, compositing, frame pacing, input routing, grab table |
 | `prism-session` | broker channel, authd's login and seat lines, GRANT on each session's job | the seat: runs the greeter while nobody is logged in, connection brokering for each session |
-| `session` | its login's job, the account's bundle and view | one per login, spawned by authd: app registry, spawn with a capability bundle, session lifetime |
+| `session` | its login's job, the account's bundle and view | one per login, spawned by authd: app registry, spawn with a capability bundle, force-quit for the WM, session lifetime |
 | `prism-greeter` | display client, authd's login channel | splash and login as an ordinary fullscreen client; exits once someone logs in |
 | `prism-wm` | display client + WM role | layout tree, focus, desktops, grabs registration, animation requests |
 | `prismterm` | display client + pty | one pane: pty, shell, VT parser, cell grid, RGBA surface |
@@ -205,6 +205,8 @@ SetSizeHint { surface, min, preferred, max }
 SetFrame { client, surface, rim, width, radius }   # from the window manager
 ClaimChords { mega }                # from the window manager: the grab table
 Place { client, surface, rect }     # from the window manager
+CloseAck { surface }                # the surface's Close arrived
+RequestClose { client, surface }    # from the window manager: Close to its owner
 ```
 
 ### Server → client
@@ -222,6 +224,7 @@ SurfaceEnter / SurfaceLeave
 GrabChord { action, mods }          # to the WM only
 PointerEntered { client, surface }  # to the WM only
 ToplevelHint { client, surface, min, preferred, max }   # to the WM only
+CloseAcked { client, surface }      # to the WM only: the owner answered its Close
 DisplayChanged { width, height }    # to the WM, on connect and each mode change
 SessionState { attached: bool }     # to displays that care
 ```
@@ -353,6 +356,21 @@ it to the rect, within the buffers it granted. `` Alt+` `` shows the
 launcher (`wm/launcher.ritz`) on a surface of the WM's own; the row chosen
 there goes to the session as `launch <id>` or `open <path>` on the WM's
 session-control line. The other chords reach it and do nothing yet.
+
+### Closing a window
+
+The WM closes a client's toplevel in two steps, neither of which trusts the
+client. It sends `RequestClose { client, surface }`; prismd sends `Close`
+for that surface to the connection holding it (`prismd/close.ritz`) and
+drops the request when it comes from any connection but the WM's, or names
+a surface nobody holds. A client that is alive answers with `CloseAck`,
+which reaches the WM as `CloseAcked`, and destroys the surface when it is
+ready. A client that never answers is hung: the WM sends `force-quit <pid>`
+on its session-control line, and the session tears that child down as if it
+had exited (revoke its display connection, kill, reap; `broker/session.ritz`),
+ending the login if it was the last user's app. The session refuses a
+force-quit from any line but the WM's, and of any pid it did not launch,
+and logs the reason.
 
 ### Layout tree
 
