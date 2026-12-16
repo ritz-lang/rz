@@ -1,8 +1,9 @@
 # test_virtio_gpu.ritz - prismd's GPU path, on the in-memory virtio-gpu
 #
 # The driver opens scanout 0 on the mock device, the compositor paints
-# into the guest frame, and a present transfers and flushes the dirty
-# rectangle. The tests read the bytes the device put on its screen.
+# into the guest frame, and a present fills the resource off the screen and
+# flips to it. The tests read the bytes the device put on its screen, and
+# count the transfers that wrote into the resource it was showing.
 
 import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
@@ -48,6 +49,15 @@ fn presented(dev: @&MockGpu, gpu: @&VirtioGpu)
         Ok(_) => pass
         Err(_) =>
             assert false, "the mock takes the present"
+
+# Paint `rgb` at (x, y) and present it twice, so both resources hold the
+# whole frame and the next present sends only what changed after.
+[[test_helper]]
+fn settle(dev: @&MockGpu, gpu: @&VirtioGpu, x: i64, y: i64, rgb: u32)
+    gpu.put(x, y, rgb)
+    presented(dev, gpu)
+    gpu.put(x, y, rgb)
+    presented(dev, gpu)
 
 # The response type the device gives `req`.
 [[test_helper]]
@@ -95,12 +105,76 @@ fn test_open_creates_attaches_and_binds_scanout_zero() -> i32
     assert gpu.width() == 16, "the mode's width"
     assert gpu.height() == 8, "the mode's height"
     let sent = dev.commands()
-    assert sent.len() == 4, "four commands"
+    assert sent.len() == 6, "six commands"
     assert sent[0] as u32 == GpuCommand.GetDisplayInfo as u32, "the mode first"
     assert sent[1] as u32 == GpuCommand.ResourceCreate2d as u32, "then the resource"
     assert sent[2] as u32 == GpuCommand.ResourceAttachBacking as u32, "then its backing"
     assert sent[3] as u32 == GpuCommand.SetScanout as u32, "then the scanout"
+    assert sent[4] as u32 == GpuCommand.ResourceCreate2d as u32, "then the second resource"
+    assert sent[5] as u32 == GpuCommand.ResourceAttachBacking as u32, "over the same frame"
     assert gpu.dirty().is_none(), "nothing to present yet"
+    assert gpu.flips(), "presents flip between the two"
+    match dev.shown_resource()
+        Some(r) =>
+            assert r == gpu.shown(), "the first is on the scanout"
+        None =>
+            assert false, "a resource on the scanout"
+    0
+
+[[test]]
+fn test_present_flips_to_the_resource_it_filled() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    let before: u32 = gpu.shown()
+    gpu.put(1, 1, RED_RGB)
+    presented(@&dev, @&gpu)
+    assert gpu.shown() != before, "the other resource is shown"
+    match dev.shown_resource()
+        Some(r) =>
+            assert r == gpu.shown(), "the device shows the one the driver flipped to"
+        None =>
+            assert false, "a resource on the scanout"
+    let sent = dev.commands()
+    let n: i64 = sent.len()
+    assert sent[n - 3] as u32 == GpuCommand.TransferToHost2d as u32, "fill it"
+    assert sent[n - 2] as u32 == GpuCommand.SetScanout as u32, "show it"
+    assert sent[n - 1] as u32 == GpuCommand.ResourceFlush as u32, "flush it"
+    0
+
+[[test]]
+fn test_no_present_transfers_into_the_resource_on_screen() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
+    var gpu = opened(@&dev, @ram)
+    for i in 0..10
+        gpu.fill_rect(i, 0, 2, HEIGHT as i64, if i % 2 == 0 then RED_RGB else TEAL_RGB)
+        presented(@&dev, @&gpu)
+        for x in 0..(WIDTH as i64)
+            for y in 0..(HEIGHT as i64)
+                let want: u32 = endian_read_u32_le(span_from_vec(@ram), (y * 16 + x) * 4)
+                assert dev.screen_pixel(x, y) == want, "the screen is the whole painted frame"
+    assert dev.shown_transfers() == 0, "every transfer went off the screen"
+    0
+
+[[test]]
+fn test_a_device_with_room_for_one_resource_presents_in_place() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = MockGpu.with_resource_limit(WIDTH, HEIGHT, region(@ram), 1)
+    var gpu = opened(@&dev, @ram)
+    assert not gpu.flips(), "one resource"
+    gpu.put(2, 2, RED_RGB)
+    presented(@&dev, @&gpu)
+    assert dev.screen_pixel(2, 2) == RED_RGB, "shown"
+    assert dev.shown_transfers() == 1, "into the resource on screen"
+    gpu.put(3, 3, TEAL_RGB)
+    presented(@&dev, @&gpu)
+    match dev.last_transfer()
+        Some(r) =>
+            assert r.x == 3 and r.y == 3 and r.width == 1 and r.height == 1, "only the damage"
+        None =>
+            assert false, "a transfer"
+    assert dev.screen_pixel(3, 3) == TEAL_RGB, "the second paint"
     0
 
 [[test]]
@@ -158,6 +232,7 @@ fn test_present_sends_only_the_dirty_rectangle() -> i32
     var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
     var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
     var gpu = opened(@&dev, @ram)
+    settle(@&dev, @&gpu, 3, 1, TEAL_RGB)
     gpu.put(3, 1, TEAL_RGB)
     gpu.put(5, 4, TEAL_RGB)
     # A pixel changed behind the driver's back is outside the dirty bounds.
@@ -187,7 +262,7 @@ fn test_present_with_nothing_painted_sends_nothing() -> i32
     var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
     var gpu = opened(@&dev, @ram)
     presented(@&dev, @&gpu)
-    assert dev.commands().len() == 4, "only the open's commands"
+    assert dev.commands().len() == 6, "only the open's commands"
     0
 
 [[test]]
@@ -196,7 +271,8 @@ fn test_a_refused_present_keeps_the_frame_dirty() -> i32
     var dev = MockGpu.new(WIDTH, HEIGHT, region(@ram))
     var gpu = opened(@&dev, @ram)
     gpu.put(0, 0, RED_RGB)
-    assert answer(@&dev, GpuRequest.DetachBacking(1)) == GpuResponse.OkNodata as u32, "detached"
+    let shown: u32 = gpu.shown()
+    assert answer(@&dev, GpuRequest.DetachBacking(2)) == GpuResponse.OkNodata as u32, "detached"
     match virtio_gpu_present(@&dev, @&gpu)
         Ok(_) =>
             assert false, "a transfer with no backing is refused"
@@ -208,7 +284,131 @@ fn test_a_refused_present_keeps_the_frame_dirty() -> i32
                 _ =>
                     assert false, "Refused"
     assert gpu.dirty().is_some(), "the next present sends it again"
+    assert gpu.shown() == shown, "no flip"
     assert dev.screen_pixel(0, 0) == 0, "nothing shown"
+    0
+
+# How FlakyGpu fails the command it is armed for.
+enum Flake
+    Refuse              # answered ERR_UNSPEC, not carried out
+    LoseAnswer          # carried out, its answer never written
+
+# The mock, failing the next `command` once armed.
+struct FlakyGpu
+    dev: MockGpu
+    command: GpuCommand
+    flake: Flake
+    armed: bool
+
+impl FlakyGpu
+    fn arm(self: @&FlakyGpu, command: GpuCommand, flake: Flake)
+        self.command = command
+        self.flake = flake
+        self.armed = true
+
+impl GpuTransport for FlakyGpu
+    fn submit(self: @&FlakyGpu, cmd: [u8], resp: [u8])
+        if not self.armed or endian_read_u32_le(cmd, 0) != self.command as u32
+            self.dev.submit(cmd, resp)
+            return
+        self.armed = false
+        match self.flake
+            Refuse => endian_write_u32_le(resp, 0, GpuResponse.ErrUnspec as u32)
+            LoseAnswer =>
+                self.dev.submit(cmd, resp)
+                resp.zero()
+
+    fn take_events(self: @&FlakyGpu) -> GpuEvents
+        self.dev.take_events()
+
+fn flaky(ram: @Vec<u8>) -> FlakyGpu
+    FlakyGpu {
+        dev: MockGpu.new(WIDTH, HEIGHT, region(ram)),
+        command: GpuCommand.ResourceFlush,
+        flake: Flake.Refuse,
+        armed: false,
+    }
+
+# Every pixel of the screen is the painted frame's, and the driver's front
+# is the resource the device shows.
+[[test_helper]]
+fn screen_is_the_frame(dev: @MockGpu, gpu: @VirtioGpu, ram: @Vec<u8>)
+    for x in 0..(WIDTH as i64)
+        for y in 0..(HEIGHT as i64)
+            let want: u32 = endian_read_u32_le(span_from_vec(ram), (y * 16 + x) * 4)
+            assert dev.screen_pixel(x, y) == want, "the screen is the whole painted frame"
+    match dev.shown_resource()
+        Some(r) =>
+            assert r == gpu.shown(), "the driver knows what is shown"
+        None =>
+            assert false, "a resource on the scanout"
+
+[[test]]
+fn test_a_refused_flush_still_takes_the_flip() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = flaky(@ram)
+    var gpu = opened(@&dev.dev, @ram)
+    settle(@&dev.dev, @&gpu, 1, 1, RED_RGB)
+    dev.arm(GpuCommand.ResourceFlush, Flake.Refuse)
+    gpu.put(2, 2, TEAL_RGB)
+    assert virtio_gpu_present(@&dev, @&gpu).is_err(), "the flush is refused"
+    match dev.dev.shown_resource()
+        Some(r) =>
+            assert r == gpu.shown(), "the flip the device took is noted"
+        None =>
+            assert false, "a resource on the scanout"
+    gpu.put(3, 3, RED_RGB)
+    match virtio_gpu_present(@&dev, @&gpu)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the next present is taken"
+    assert dev.dev.shown_transfers() == 0, "no transfer into the resource on screen"
+    screen_is_the_frame(@dev.dev, @gpu, @ram)
+    0
+
+[[test]]
+fn test_a_lost_scanout_answer_shows_the_front_before_the_next_transfer() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = flaky(@ram)
+    var gpu = opened(@&dev.dev, @ram)
+    settle(@&dev.dev, @&gpu, 1, 1, RED_RGB)
+    dev.arm(GpuCommand.SetScanout, Flake.LoseAnswer)
+    gpu.put(2, 2, TEAL_RGB)
+    match virtio_gpu_present(@&dev, @&gpu)
+        Ok(_) =>
+            assert false, "no answer to the SET_SCANOUT"
+        Err(e) =>
+            match e
+                Garbled(command) =>
+                    assert command as u32 == GpuCommand.SetScanout as u32, "the scanout"
+                _ =>
+                    assert false, "Garbled"
+    gpu.put(3, 3, RED_RGB)
+    match virtio_gpu_present(@&dev, @&gpu)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the next present is taken"
+    assert dev.dev.shown_transfers() == 0, "no transfer into the resource on screen"
+    screen_is_the_frame(@dev.dev, @gpu, @ram)
+    0
+
+[[test]]
+fn test_a_refused_settle_transfers_nothing() -> i32
+    var ram: Vec<u8> = vec_zeroed<u8>(FRAME_BYTES)
+    var dev = flaky(@ram)
+    var gpu = opened(@&dev.dev, @ram)
+    settle(@&dev.dev, @&gpu, 1, 1, RED_RGB)
+    dev.arm(GpuCommand.SetScanout, Flake.LoseAnswer)
+    gpu.put(2, 2, TEAL_RGB)
+    assert virtio_gpu_present(@&dev, @&gpu).is_err(), "the flip's answer is lost"
+    let sent: i64 = dev.dev.commands().len()
+    dev.arm(GpuCommand.SetScanout, Flake.Refuse)
+    assert virtio_gpu_present(@&dev, @&gpu).is_err(), "the settle is refused"
+    assert dev.dev.commands().len() == sent, "nothing reached the device after it"
+    assert dev.dev.shown_transfers() == 0, "no transfer into the resource on screen"
+    assert virtio_gpu_present(@&dev, @&gpu).is_ok(), "the next present settles and flips"
+    assert dev.dev.shown_transfers() == 0, "still none"
+    screen_is_the_frame(@dev.dev, @gpu, @ram)
     0
 
 # A device that answers the display query and then goes silent.
@@ -357,9 +557,13 @@ fn test_prismd_composites_a_frame_onto_the_gpu_scanout() -> i32
     assert dev.screen_pixel(0, 0) == BACKGROUND, "the background"
     assert dev.screen_pixel(15, 7) == BACKGROUND, "the far corner"
 
-    # The client draws again and commits: only its block goes to the device.
+    # The client draws again and commits twice: once both resources hold
+    # the frame, only its block goes to the device.
     for i in 0..pixels.len()
         pixels.set(i, BLUE_RGBA)
+    assert scene.damage_surface(id), "the surface is in the scene"
+    composite(@&scene, @&gpu)
+    presented(@&dev, @&gpu)
     assert scene.damage_surface(id), "the surface is in the scene"
     composite(@&scene, @&gpu)
     presented(@&dev, @&gpu)

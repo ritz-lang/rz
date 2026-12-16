@@ -1,0 +1,216 @@
+# test_gpu_flip.ritz - page flipping between two resources over one frame
+#
+# A present fills the resource off the screen with every pixel it lacks,
+# then flips to it; the shown resource is never a transfer's target. With
+# one resource a present transfers in place. The driver reports each
+# command the device carried out, and a SET_SCANOUT whose answer is lost
+# is followed by a step that only shows the front again.
+
+import ritzlib.option { Option }
+
+import virtio_abi.gpu { GpuRect }
+import virtio_abi.gpu_flip { FlipStep, PageFlip }
+
+const FRONT: u32 = 1
+const BACK: u32 = 2
+
+# The device carried out every command of `step`.
+fn carried_out(flip: @&PageFlip, step: FlipStep)
+    match step.settle
+        Some(r) => flip.shown(r)
+        None => pass
+    if not step.transfer.is_empty()
+        flip.filled(step.resource)
+    if step.flips
+        flip.shown(step.resource)
+
+# A double-buffered 100x50 frame whose resources have both been brought up
+# to date by two whole presents.
+[[test_helper]]
+fn settled() -> PageFlip
+    var flip: PageFlip = PageFlip.new(FRONT, BACK, 100, 50)
+    let first: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    carried_out(@&flip, first)
+    let second: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    carried_out(@&flip, second)
+    flip
+
+[[test]]
+fn test_flip_first_present_fills_the_back_whole_and_flips_to_it() -> i32
+    var flip: PageFlip = PageFlip.new(FRONT, BACK, 100, 50)
+    let step: FlipStep = flip.step(GpuRect.new(10, 10, 5, 5))
+    assert step.resource == BACK, "the resource off the screen is filled"
+    assert step.flips, "then shown"
+    assert step.transfer.eq(GpuRect.new(0, 0, 100, 50)), "it has never been sent a pixel"
+    carried_out(@&flip, step)
+    assert flip.front() == BACK, "the filled resource is on the scanout"
+    match flip.back()
+        Some(r) =>
+            assert r == FRONT, "the other is the back"
+        None =>
+            assert false, "two resources"
+    0
+
+[[test]]
+fn test_flip_never_transfers_into_the_shown_resource() -> i32
+    var flip: PageFlip = PageFlip.new(FRONT, BACK, 100, 50)
+    for i in 0..6
+        let shown: u32 = flip.front()
+        let step: FlipStep = flip.step(GpuRect.new(i as u32, 0, 1, 1))
+        assert step.resource != shown, "the transfer goes off the screen"
+        carried_out(@&flip, step)
+        assert flip.front() == step.resource, "and the flip shows it"
+    0
+
+[[test]]
+fn test_flip_back_catches_up_on_the_frame_it_missed() -> i32
+    var flip: PageFlip = settled()
+    let a: FlipStep = flip.step(GpuRect.new(0, 0, 10, 10))
+    assert a.transfer.eq(GpuRect.new(0, 0, 10, 10)), "its own damage"
+    carried_out(@&flip, a)
+    let b: FlipStep = flip.step(GpuRect.new(50, 20, 10, 10))
+    assert b.transfer.eq(GpuRect.new(0, 0, 60, 30)), "the last present's damage too"
+    carried_out(@&flip, b)
+    let c: FlipStep = flip.step(GpuRect.new(50, 20, 10, 10))
+    assert c.transfer.eq(GpuRect.new(50, 20, 10, 10)), "the first is up to date again"
+    0
+
+[[test]]
+fn test_flip_refused_step_is_planned_again_whole() -> i32
+    var flip: PageFlip = settled()
+    let refused: FlipStep = flip.step(GpuRect.new(0, 0, 10, 10))
+    let shown: u32 = flip.front()
+    let again: FlipStep = flip.step(GpuRect.new(90, 40, 10, 10))
+    assert flip.front() == shown, "no flip until the device shows it"
+    assert again.resource == refused.resource, "the same back"
+    assert again.transfer.eq(GpuRect.new(0, 0, 100, 50)), "both damages"
+    0
+
+[[test]]
+fn test_flip_damage_past_the_edge_is_clipped() -> i32
+    var flip: PageFlip = settled()
+    let step: FlipStep = flip.step(GpuRect.new(95, 45, 4000000000, 4000000000))
+    assert step.transfer.eq(GpuRect.new(95, 45, 5, 5)), "clipped to the frame"
+    carried_out(@&flip, step)
+    let off: FlipStep = flip.step(GpuRect.new(100, 0, 1, 1))
+    assert off.transfer.eq(GpuRect.new(95, 45, 5, 5)), "a rect off the frame adds nothing"
+    0
+
+[[test]]
+fn test_flip_nothing_owed_transfers_an_empty_rect() -> i32
+    var flip: PageFlip = settled()
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert step.transfer.is_empty(), "both resources hold the frame"
+    assert step.flips, "the flip still happens"
+    0
+
+[[test]]
+fn test_flip_damaged_makes_both_resources_owe_it() -> i32
+    var flip: PageFlip = settled()
+    flip.damaged(GpuRect.new(0, 0, 100, 50))
+    let a: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert a.transfer.eq(GpuRect.new(0, 0, 100, 50)), "the back owes it"
+    carried_out(@&flip, a)
+    let b: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert b.transfer.eq(GpuRect.new(0, 0, 100, 50)), "the old front owes it"
+    0
+
+[[test]]
+fn test_flip_shown_or_filled_for_another_resource_changes_nothing() -> i32
+    var flip: PageFlip = settled()
+    let shown: u32 = flip.front()
+    flip.shown(7)
+    flip.filled(7)
+    assert flip.front() == shown, "no flip to a resource it does not hold"
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert step.transfer.is_empty(), "and nothing owed changed"
+    0
+
+[[test]]
+fn test_flip_showing_the_front_again_changes_nothing() -> i32
+    var flip: PageFlip = settled()
+    let shown: u32 = flip.front()
+    flip.shown(shown)
+    assert flip.front() == shown, "still shown"
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert step.resource != shown, "the other is still the back"
+    0
+
+[[test]]
+fn test_flip_refused_flush_still_flips() -> i32
+    var flip: PageFlip = settled()
+    assert flip.settle().is_none(), "the scanout is known"
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 10, 10))
+    flip.filled(step.resource)
+    flip.shown(step.resource)
+    assert flip.front() == step.resource, "the device shows what it was told to"
+    let next: FlipStep = flip.step(GpuRect.new(0, 0, 1, 1))
+    assert next.resource != step.resource, "the next transfer goes off the screen"
+    assert next.settle.is_none(), "the scanout is known"
+    0
+
+[[test]]
+fn test_flip_refused_transfer_with_the_flip_taken_keeps_what_it_owes() -> i32
+    var flip: PageFlip = settled()
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 10, 10))
+    flip.shown(step.resource)
+    let next: FlipStep = flip.step(GpuRect.new(90, 40, 10, 10))
+    assert next.resource != step.resource, "off the screen"
+    let after: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    carried_out(@&flip, next)
+    let again: FlipStep = flip.step(GpuRect.new(0, 0, 0, 0))
+    assert again.resource == step.resource, "back to the one never filled"
+    assert again.transfer.eq(GpuRect.new(0, 0, 100, 50)), "it still lacks both damages"
+    assert after.transfer.eq(next.transfer), "planning again adds nothing"
+    0
+
+[[test]]
+fn test_flip_lost_scanout_shows_the_front_before_the_next_transfer() -> i32
+    var flip: PageFlip = settled()
+    let step: FlipStep = flip.step(GpuRect.new(0, 0, 10, 10))
+    flip.filled(step.resource)
+    flip.lost()
+    let next: FlipStep = flip.step(GpuRect.new(0, 0, 1, 1))
+    match next.settle
+        Some(r) =>
+            assert r == flip.front(), "the front is shown again first"
+        None =>
+            assert false, "the shown resource is unknown"
+    assert next.transfer.is_empty(), "nothing is transferred until it is answered"
+    assert not next.flips, "and nothing flips"
+    carried_out(@&flip, next)
+    let later: FlipStep = flip.step(GpuRect.new(0, 0, 1, 1))
+    assert later.settle.is_none(), "known again"
+    assert later.resource != flip.front(), "the transfer goes off the screen"
+    assert later.transfer.eq(GpuRect.new(0, 0, 1, 1)), "the back was filled before"
+    0
+
+[[test]]
+fn test_flip_lost_stays_until_a_scanout_is_shown() -> i32
+    var flip: PageFlip = settled()
+    flip.lost()
+    match flip.settle()
+        Some(r) =>
+            assert r == flip.front(), "the front is the one to show"
+        None =>
+            assert false, "unknown until shown"
+    let refused: FlipStep = flip.step(GpuRect.new(0, 0, 1, 1))
+    assert refused.settle.is_some(), "settle"
+    let again: FlipStep = flip.step(GpuRect.new(0, 0, 1, 1))
+    assert again.settle.is_some(), "a settle the device refused is sent again"
+    0
+
+[[test]]
+fn test_single_presents_in_place_and_owes_nothing_after() -> i32
+    var flip: PageFlip = PageFlip.single(FRONT, 100, 50)
+    assert not flip.flips(), "one resource"
+    assert flip.back().is_none(), "no back"
+    let first: FlipStep = flip.step(GpuRect.new(1, 1, 1, 1))
+    assert first.resource == FRONT, "into the shown resource"
+    assert not first.flips, "no flip"
+    assert first.transfer.eq(GpuRect.new(0, 0, 100, 50)), "never sent a pixel"
+    carried_out(@&flip, first)
+    let second: FlipStep = flip.step(GpuRect.new(3, 4, 5, 6))
+    assert second.transfer.eq(GpuRect.new(3, 4, 5, 6)), "only the damage"
+    assert flip.front() == FRONT, "still the one resource"
+    0

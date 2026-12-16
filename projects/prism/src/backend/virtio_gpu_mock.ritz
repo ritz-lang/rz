@@ -4,12 +4,14 @@
 # queue, decodes them with virtio_abi.gpu, and answers as the
 # virtio 1.2 specification (5.7.6) and QEMU do: 2D resources held on the
 # host side, guest memory attached as their backing, TRANSFER_TO_HOST_2D
-# copying backing into a resource, SET_SCANOUT binding one to scanout 0,
-# RESOURCE_FLUSH putting a rectangle of it on the screen. A test drives a
-# frame through it and reads back the screen's bytes, which hold only what
-# was transferred and then flushed. `change_display` plugs in a display of
-# another size and raises VIRTIO_GPU_EVENT_DISPLAY, as a host window resize
-# does on QEMU.
+# copying backing into a resource, SET_SCANOUT showing one whole on
+# scanout 0, RESOURCE_FLUSH putting a rectangle of it on the screen again. A
+# test drives a frame through it and reads back the screen's bytes, which
+# hold only what reached the resource on the scanout. A transfer into that
+# resource changes the picture while it is shown, so the device counts each
+# one: a page-flipping driver makes none. `change_display` plugs in a
+# display of another size and raises VIRTIO_GPU_EVENT_DISPLAY, as a host
+# window resize does on QEMU.
 
 import ritzlib.int_ops { int_max, int_min }
 import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
@@ -34,6 +36,8 @@ import virtio_abi.gpu3d {
 # The most a resource may hold: a 4096x4096 frame. A larger create is
 # refused as out of memory rather than allocated.
 const MAX_RESOURCE_BYTES: i64 = 67108864
+# How many 2D resources the device holds unless a test says fewer.
+const MAX_RESOURCES: i64 = 64
 # The one scanout the device has.
 const SCANOUT_ZERO: u32 = 0
 # A nearest blit: vkCmdDraw of a 6-vertex quad, then the view and the
@@ -115,6 +119,8 @@ pub struct MockGpu
     last_submit_len: i64        # payload bytes of the latest SUBMIT_3D
     last_submit: Vec<u8>        # those bytes
     scanout_blob: Option<BlobScanout>
+    max_resources: i64          # a create past this many is out of memory
+    shown_transfers: i64        # transfers into the resource on the scanout
 
 impl MockGpu
     # A device whose scanout 0 is a width-by-height display, black until
@@ -137,12 +143,21 @@ impl MockGpu
             last_submit_len: 0,
             last_submit: vec_new<u8>(),
             scanout_blob: None,
+            max_resources: MAX_RESOURCES,
+            shown_transfers: 0,
         }
 
     # The same device, answering the Venus capset.
     pub fn with_venus(width: u32, height: u32, ram: DmaRegion) -> MockGpu
         var dev: MockGpu = MockGpu.new(width, height, ram)
         dev.venus = true
+        dev
+
+    # The same device with room for `n` 2D resources: one more create is
+    # answered ERR_OUT_OF_MEMORY.
+    pub fn with_resource_limit(width: u32, height: u32, ram: DmaRegion, n: i64) -> MockGpu
+        var dev: MockGpu = MockGpu.new(width, height, ram)
+        dev.max_resources = n
         dev
 
     # A device with no display attached: scanout 0 is reported off.
@@ -175,6 +190,17 @@ impl MockGpu
     # The rectangle of the latest transfer the device carried out.
     pub fn last_transfer(self: @MockGpu) -> Option<GpuRect>
         self.last_transfer
+
+    # The resource scanout 0 shows, or None when it shows none.
+    pub fn shown_resource(self: @MockGpu) -> Option<u32>
+        match self.binding
+            Some(b) => Some(b.resource)
+            None => None
+
+    # How many transfers wrote into the resource scanout 0 showed at the
+    # time: each could have shown a half-copied picture.
+    pub fn shown_transfers(self: @MockGpu) -> i64
+        self.shown_transfers
 
     # The rectangle of the latest flush the device carried out.
     pub fn last_flush(self: @MockGpu) -> Option<GpuRect>
@@ -264,7 +290,7 @@ impl MockGpu
             return GpuResponse.ErrInvalidParameter
         let w: i64 = width as i64
         let h: i64 = height as i64
-        if w * h > MAX_RESOURCE_BYTES / PIXEL_BYTES
+        if w * h > MAX_RESOURCE_BYTES / PIXEL_BYTES or self.resources.len() >= self.max_resources
             return GpuResponse.ErrOutOfMemory
         self.resources.push(HostResource {
             id: id,
@@ -322,6 +348,7 @@ impl MockGpu
         if rect.is_empty() or not rect.fits(self.resources[i].width, self.resources[i].height)
             return GpuResponse.ErrInvalidParameter
         self.binding = Some(Binding { resource: id, rect: rect })
+        self.show(i, rect)
         GpuResponse.OkNodata
 
     # Copy `rect` of `id` from its backing, whose rows are the resource's
@@ -354,6 +381,11 @@ impl MockGpu
             let dst: i64 = ((rect.y as i64) + h) * stride + (rect.x as i64) * PIXEL_BYTES
             gather(@res.backing, ram, ram_phys, src, pixels[dst..dst + run])
         self.last_transfer = Some(rect)
+        match self.binding
+            Some(b) =>
+                if b.resource == id
+                    self.shown_transfers += 1
+            None => pass
         GpuResponse.OkNodata
 
     # Show `rect` of `id` on scanout 0 when that is the resource it shows.
@@ -369,8 +401,15 @@ impl MockGpu
             None => return GpuResponse.OkNodata
         if bound.resource != id
             return GpuResponse.OkNodata
-        # The flushed rect, clipped to what the scanout shows and the screen.
-        let view: GpuRect = bound.rect
+        self.show(i, rect)
+        GpuResponse.OkNodata
+
+    # Copy `rect` of resource `i`, the one bound to scanout 0, to the
+    # screen, clipped to what the scanout shows and to the screen.
+    fn show(self: @&MockGpu, i: i64, rect: GpuRect)
+        let view: GpuRect = match self.binding
+            Some(b) => b.rect
+            None => return
         let x0: i64 = int_max(rect.x as i64, view.x as i64)
         let y0: i64 = int_max(rect.y as i64, view.y as i64)
         let x1: i64 = int_min(
@@ -380,7 +419,7 @@ impl MockGpu
             int_min((rect.y + rect.height) as i64, (view.y + view.height) as i64),
             (view.y as i64) + (self.mode.height as i64))
         if x1 <= x0 or y1 <= y0
-            return GpuResponse.OkNodata
+            return
         let src_stride: i64 = self.resources[i].width * PIXEL_BYTES
         let dst_stride: i64 = (self.mode.width as i64) * PIXEL_BYTES
         let run: i64 = (x1 - x0) * PIXEL_BYTES
@@ -390,7 +429,6 @@ impl MockGpu
             let src: i64 = y * src_stride + x0 * PIXEL_BYTES
             let dst: i64 = (y - (view.y as i64)) * dst_stride + (x0 - (view.x as i64)) * PIXEL_BYTES
             let _ = screen[dst..dst + run].copy_from(pixels[src..src + run])
-        GpuResponse.OkNodata
 
     # True when `run` lies wholly inside the guest memory.
     fn in_ram(self: @MockGpu, run: MemEntry) -> bool
