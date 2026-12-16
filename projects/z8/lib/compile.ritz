@@ -123,6 +123,24 @@ struct Found
     depth: i64
     slot: i64
 
+# A function's parameters: every name in order, the defaults the prologue
+# evaluates for an argument left undefined, and which one, if any, is the
+# rest parameter. `length` is the function's `length`: how many come before
+# the first default or rest parameter.
+struct Params
+    names: Vec<StrView>
+    defaults: Vec<ParamDefault>
+    rest: Option<i64>
+    length: i64
+
+# The parameter at `index` and the expression its default is.
+struct ParamDefault
+    index: i64
+    value: NodeId
+
+fn params_none() -> Params
+    Params { names: vec_new<StrView>(), defaults: vec_new<ParamDefault>(), rest: None, length: 0 }
+
 # A lexical declaration found while preparing a block's bindings.
 struct LexDecl
     name: StrView
@@ -248,7 +266,7 @@ pub fn compile_program(ast: @Ast, program: NodeId) -> Result<CompiledProgram, Co
         Program(_) =>
             var compiler: Compiler = compiler_new(ast)
             compiler.functions.push(placeholder_function(ast))
-            var no_params: Vec<StrView> = vec_new<StrView>()
+            let no_params: Params = params_none()
             compiler.compile_function_body(0, @no_params, program, false, None, 0)?
             let compiled: Vec<Function> = compiler.functions
             Ok(CompiledProgram { functions: compiled, entry: 0 })
@@ -552,18 +570,7 @@ impl Compiler
     fn compile_function_node(self: @&Compiler, id: NodeId, kind: FunctionKind,
                              own_name: Option<StrView>, param_run: ChildRun, body: NodeId,
                              depth: i64) -> Result<i64, CompileError>
-        var params: Vec<StrView> = vec_new<StrView>()
-        for at in 0..param_run.count
-            let param_id: NodeId = match self.ast.child(id, at)
-                Some(found) => found
-                None => return Err(CompileError.MissingBinding("a parameter"))
-            match self.ast.node(param_id)
-                Some(param_node) =>
-                    match param_node
-                        Identifier(name) => params.push(name)
-                        _ => return Err(CompileError.MissingBinding("a parameter name"))
-                None =>
-                    return Err(CompileError.MissingBinding("a parameter name"))
+        let params: Params = self.params_of(id, param_run)?
         let index: i64 = self.functions.len
         self.functions.push(placeholder_function(self.ast))
         let is_arrow: bool = kind == FunctionKind.Arrow
@@ -573,6 +580,46 @@ impl Compiler
         if self.ast.is_async(id)
             self.functions[index].mark_async()
         Ok(index)
+
+    # The parameters of the Function node `id`: `name`, `name = default` (an
+    # Assignment) or `...name` (a Spread).
+    fn params_of(self: @Compiler, id: NodeId, param_run: ChildRun) -> Result<Params, CompileError>
+        var params: Params = params_none()
+        params.length = param_run.count
+        for at in 0..param_run.count
+            let param_id: NodeId = match self.ast.child(id, at)
+                Some(found) => found
+                None => return Err(CompileError.MissingBinding("a parameter"))
+            var target: NodeId = param_id
+            match self.ast.node(param_id)
+                Some(param_node) =>
+                    match param_node
+                        Assignment(_, name_id, value) =>
+                            target = name_id
+                            params.defaults.push(ParamDefault { index: at, value: value })
+                            if params.length > at
+                                params.length = at
+                        Spread(name_id) =>
+                            target = name_id
+                            params.rest = Some(at)
+                            if params.length > at
+                                params.length = at
+                        _ => pass
+                None => return Err(CompileError.MissingBinding("a parameter"))
+            match self.ast.node(target)
+                Some(target_node) =>
+                    match target_node
+                        Identifier(name) => params.names.push(name)
+                        _ => return Err(CompileError.MissingBinding("a parameter name"))
+                None => return Err(CompileError.MissingBinding("a parameter name"))
+        Ok(params)
+
+    # True when a parameter's default reads the function's `arguments`.
+    fn defaults_read_arguments(self: @Compiler, params: @Params) -> bool
+        for fallback in params.defaults
+            if self.reads_arguments(fallback.value)
+                return true
+        false
 
     # True when the function body `body` (a Program or a Block) opens with a
     # "use strict" directive; an arrow's expression body has no prologue.
@@ -614,15 +661,17 @@ impl Compiler
     # Emit one function's prologue and body, then store it in the table. The
     # prologue binds `this`, the parameters, the `var` names, `arguments` when
     # the body reads it, and `own_name` to the function itself.
-    fn compile_function_body(self: @&Compiler, index: i64, params: [StrView],
+    fn compile_function_body(self: @&Compiler, index: i64, param_list: @Params,
                              body: NodeId, is_arrow: bool, own_name: Option<StrView>,
                              depth: i64) -> Result<(), CompileError>
+        let params: [StrView] = param_list.names[0..param_list.names.len]
         let arity: i64 = params.len
         var var_names: Vec<StrView> = vec_new<StrView>()
         self.collect_vars(body, params, @&var_names)?
         self.collect_body_functions(body, params, @&var_names)
         let has_own_arguments: bool = not is_arrow and not contains_name(params, "arguments")
-        let wants_arguments: bool = has_own_arguments and self.reads_arguments(body)
+        let wants_arguments: bool = has_own_arguments and
+            (self.reads_arguments(body) or self.defaults_read_arguments(param_list))
         if wants_arguments
             add_var(@&var_names, params, "arguments")
         var arguments_slot: i64 = -1
@@ -672,8 +721,9 @@ impl Compiler
             self.states[current].func.mark_strict()
         if is_arrow
             self.states[current].func.mark_lexical_this()
-        if wants_arguments
+        if wants_arguments or param_list.rest.is_some()
             self.states[current].func.mark_arguments_object()
+        self.states[current].func.set_length(param_list.length)
         self.emit1(Opcode.PushScope, slot)?
         if not is_arrow
             self.emit2(Opcode.DeclareBinding, this_slot, 0)?
@@ -693,6 +743,7 @@ impl Compiler
             self.emit1(Opcode.CreateArguments, arguments_reg)?
             self.emit3(Opcode.StoreBinding, arguments_reg, 0, arguments_slot)?
             self.release(arguments_reg)
+        self.compile_param_extras(param_list, first_param, depth)?
         if own_slot >= 0
             self.emit2(Opcode.DeclareBinding, own_slot, OWN_NAME_KIND)?
             let callee_reg: i64 = self.alloc(1)?
@@ -723,6 +774,35 @@ impl Compiler
         let done_index: i64 = finished.index
         self.functions.set(done_index, finished.func)
         self.scopes.truncate(scope_base)
+        Ok(())
+
+    # The prologue's part for a parameter list with a rest parameter or
+    # defaults: the rest parameter is the arguments from its position on, as
+    # an array, and each default replaces an undefined argument, in order.
+    fn compile_param_extras(self: @&Compiler, params: @Params, first_param: i64,
+                            depth: i64) -> Result<(), CompileError>
+        match params.rest
+            Some(at) =>
+                let rest_reg: i64 = self.alloc(1)?
+                self.emit2(Opcode.ArgumentsArray, rest_reg, at)?
+                self.emit3(Opcode.StoreBinding, rest_reg, 0, first_param + at)?
+                self.release(rest_reg)
+            None => pass
+        for fallback in params.defaults
+            let slot: i64 = first_param + fallback.index
+            let base: i64 = self.reg_base()
+            let value_reg: i64 = self.alloc(1)?
+            let missing_reg: i64 = self.alloc(1)?
+            self.emit3(Opcode.LoadBinding, value_reg, 0, slot)?
+            self.emit1(Opcode.LoadUndefined, missing_reg)?
+            self.emit3(Opcode.StrictEqual, missing_reg, value_reg, missing_reg)?
+            let skip: i64 = self.emit_jump_if(Opcode.JumpIfFalse, missing_reg)?
+            self.release(base)
+            let given: i64 = self.compile_expression(fallback.value, depth + 1)?
+            self.emit3(Opcode.StoreBinding, given, 0, slot)?
+            self.release(base)
+            let end_at: i64 = self.pc()
+            self.patch(skip, end_at)?
         Ok(())
 
     # Compile a Program or Block's statements in a fresh lexical scope; its

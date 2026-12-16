@@ -64,6 +64,8 @@ pub enum EarlyErrorKind
     MisplacedDeclaration            # `if (x) let y;`, `while (x) l: function f() {}`
     UnexpectedSuper                 # `super.x` outside a method, `super()` outside a derived constructor
     DuplicateDefault                # two `default:` clauses in one switch
+    StrictNonSimpleParameters       # `function f(a = 1) { "use strict" }`
+    AwaitInParameters               # `async function f(a = await 1) {}`
     TooDeep                         # the tree outran the walk's depth cap
     TooManyErrors                   # the report reached MAX_ERRORS
 
@@ -94,6 +96,8 @@ impl EarlyErrorKind
             MisplacedDeclaration => "a declaration is not allowed in statement position"
             UnexpectedSuper => "'super' keyword unexpected here"
             DuplicateDefault => "more than one default clause in switch statement"
+            StrictNonSimpleParameters => "illegal 'use strict' directive in function with non-simple parameter list"
+            AwaitInParameters => "await is not allowed in formal parameters"
             TooDeep => "program nests too deeply"
             TooManyErrors => "too many errors"
 
@@ -169,6 +173,8 @@ struct Validator
     function_depth: i64
     function_scope: i64         # the scope_starts index of the innermost function's scope
     in_generator: bool          # the innermost enclosing function is a generator
+    in_async: bool              # `await` is reserved: inside an async function
+    in_parameters: bool         # walking a parameter list, where `await x` may not stand
     super_reach: SuperReach
     method_reach: SuperReach    # what the next method walked may use; Neither when it is no method
     bindings: Vec<Binding>
@@ -190,6 +196,8 @@ pub fn validate(ast: @Ast, root: NodeId, strictness: Strictness) -> Vec<EarlyErr
         function_depth: 0,
         function_scope: 0,
         in_generator: false,
+        in_async: false,
+        in_parameters: false,
         super_reach: SuperReach.Neither,
         method_reach: SuperReach.Neither,
         bindings: vec_new<Binding>(),
@@ -293,7 +301,7 @@ impl Validator
     # A name a reference or label uses: never a reserved word, and in strict
     # code never one strict code reserves.
     fn check_name(self: @&Validator, name: StrView, span: NodeId)
-        if is_reserved_word(name)
+        if is_reserved_word(name) or (self.in_async and name.eq("await"))
             self.fail(EarlyErrorKind.ReservedWord, span)
         else if self.strict and is_strict_reserved(name)
             self.fail(EarlyErrorKind.StrictReservedBinding, span)
@@ -420,7 +428,10 @@ impl Validator
                 if self.super_reach != SuperReach.PropertyAndCall
                     self.fail(EarlyErrorKind.UnexpectedSuper, id)
                 self.walk_children(ast, id, depth)
-            Await(_) => self.walk_children(ast, id, depth)
+            Await(_) =>
+                if self.in_parameters
+                    self.fail(EarlyErrorKind.AwaitInParameters, id)
+                self.walk_children(ast, id, depth)
             SuperMember(_) =>
                 if self.super_reach == SuperReach.Neither
                     self.fail(EarlyErrorKind.UnexpectedSuper, id)
@@ -579,8 +590,14 @@ impl Validator
                     Some(name) => self.declare(name, self.function_binding_kind(), id)
                     None => pass
             Expression | Arrow => pass
+        let outer_async: bool = self.in_async
+        if kind != FunctionKind.Arrow
+            self.in_async = ast.is_async(id)
+        let simple: bool = has_simple_parameters(ast, id, params)
         if ast.has_use_strict(body)
             self.strict = true
+            if not simple
+                self.fail(EarlyErrorKind.StrictNonSimpleParameters, id)
         match name_opt
             Some(name) =>
                 if kind != FunctionKind.Declaration or not outer_strict
@@ -597,9 +614,15 @@ impl Validator
         self.in_generator = ast.is_generator(id)
         let outer_jumps: JumpScope = self.jumps
         self.jumps = JumpScope { label_base: self.labels.len, loops: 0, breakables: 0 }
-        let unique: bool = self.strict or kind == FunctionKind.Arrow or ast.is_method(id)
-        self.walk_parameters(ast, id, unique, params)
+        let unique: bool = self.strict or kind == FunctionKind.Arrow or ast.is_method(id) or
+            not simple
+        let outer_parameters: bool = self.in_parameters
+        self.in_parameters = true
+        self.walk_parameters(ast, id, unique, params, depth)
+        self.in_parameters = false
         self.walk_function_body(ast, body, depth)
+        self.in_parameters = outer_parameters
+        self.in_async = outer_async
         self.jumps = outer_jumps
         self.in_generator = outer_generator
         self.function_depth -= 1
@@ -629,19 +652,31 @@ impl Validator
 
     # The parameter list. A parameter shares the function's scope, so a
     # duplicate `let` in the body conflicts with it. `unique` says a name may
-    # not repeat: in strict code, an arrow and a method.
-    fn walk_parameters(self: @&Validator, ast: @Ast, id: NodeId, unique: bool, params: ChildRun)
+    # not repeat: in strict code, an arrow, a method and a list with a default
+    # or a rest parameter.
+    fn walk_parameters(self: @&Validator, ast: @Ast, id: NodeId, unique: bool, params: ChildRun,
+                       depth: i64)
         for at in 0..params.count
             match ast.child(id, at)
-                Some(param_id) => self.walk_parameter(ast, unique, param_id)
+                Some(param_id) => self.walk_parameter(ast, unique, param_id, depth)
                 None => pass
 
-    fn walk_parameter(self: @&Validator, ast: @Ast, unique: bool, param_id: NodeId)
-        match binding_name(ast, param_id)
+    # One parameter: `name`, `name = default` or `...name`.
+    fn walk_parameter(self: @&Validator, ast: @Ast, unique: bool, param_id: NodeId, depth: i64)
+        let node: Node = match ast.node(param_id)
+            Some(found) => found
+            None => return
+        let target: NodeId = match node
+            Assignment(_, name_id, value) =>
+                self.walk(ast, value, depth + 1)
+                name_id
+            Spread(name_id) => name_id
+            _ => param_id
+        match binding_name(ast, target)
             Some(name) =>
                 if unique and self.current_has(name, Some(BindingKind.Parameter))
-                    self.fail(EarlyErrorKind.DuplicateParameter, param_id)
-                self.declare(name, BindingKind.Parameter, param_id)
+                    self.fail(EarlyErrorKind.DuplicateParameter, target)
+                self.declare(name, BindingKind.Parameter, target)
             None => pass
 
     # A class is strict code throughout. Its first member is its constructor,
@@ -900,6 +935,16 @@ fn binding_matches(bound: Binding, name: StrView, wanted: Option<BindingKind>) -
     match wanted
         Some(kind) => bound.kind == kind
         None => true
+
+# Whether every parameter of the Function node `id` is a plain name.
+fn has_simple_parameters(ast: @Ast, id: NodeId, params: ChildRun) -> bool
+    for at in 0..params.count
+        match ast.child(id, at)
+            Some(param_id) =>
+                if not is_identifier(ast, param_id)
+                    return false
+            None => pass
+    true
 
 # True when `body`, past any labels on it, is a function declaration.
 fn is_labelled_function(ast: @Ast, body: NodeId) -> bool
