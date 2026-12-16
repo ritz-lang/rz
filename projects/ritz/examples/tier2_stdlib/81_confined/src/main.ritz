@@ -1,0 +1,153 @@
+# confineddemo: open untrusted relative names only beneath a root, and map
+# a file's bytes.
+#
+# The program builds its own fixtures in a scratch directory: a `site/` tree
+# that is the confined root, and a `secret.txt` beside it that no name given
+# to the root may reach. ritzlib.confined refuses each escape as a
+# ConfineError variant; ritzlib.file_mapping maps a file opened through the
+# root and reads its bytes. Nothing host-specific is printed.
+
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open, confined_root_with_deny }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.file_mapping { MappedFile, map_read }
+import ritzlib.fs { mkdir_all, path_join, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.io
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.sys { Stat }
+
+# 0644: a file the demo creates through the root.
+const FILE_MODE: i32 = 420
+# 0755: a directory it asks for.
+const DIR_MODE: i32 = 493
+const EXIT_FAILED: i32 = 1
+
+# The whole file at `rel` under `root`, read through a confined open.
+fn read_confined(root: @ConfinedRoot, rel: StrView) -> Result<String, ConfineError>
+    var file: Fd = root.open_read(rel)?
+    defer file.close()
+    var text: String = string_new()
+    match file.read_to_end(@&text)
+        Ok(_) => Ok(text)
+        Err(e) => Err(ConfineError.Io(e))
+
+fn show_open(root: @ConfinedRoot, rel: StrView)
+    match read_confined(root, rel)
+        Ok(text) => print("open `{rel}`: {text.as_view().trim()}\n")
+        Err(e) => print("open `{rel}`: refused, {e.name()}: {e.describe().as_view()}\n")
+
+fn show_join(root: @ConfinedRoot, rel: StrView)
+    match root.join(rel)
+        Ok(path) => print("join `{rel}`: {path.as_view()}\n")
+        Err(e) => print("join `{rel}`: refused, {e.name()}: {e.describe().as_view()}\n")
+
+# site/index.html, site/css/style.css, and secret.txt outside the root.
+fn make_fixtures(base: StrView) -> Result<(), Errno>
+    let site: String = path_join(base, "site")
+    mkdir_all(path_join(site.as_view(), "css").as_view())?
+    write_file(path_join(site.as_view(), "index.html").as_view(), "<h1>hello</h1>\n")?
+    write_file(path_join(site.as_view(), "css/style.css").as_view(), "h1 { color: red }\n")?
+    write_file(path_join(base, "secret.txt").as_view(), "outside the root\n")?
+    Ok(())
+
+fn confined_reads(root: @ConfinedRoot)
+    show_open(root, "index.html")
+    show_open(root, "./css/style.css")
+    show_open(root, "../secret.txt")
+    show_open(root, "css/../../secret.txt")
+    show_open(root, "/etc/hostname")
+    show_open(root, "css//style.css")
+    show_open(root, "missing.txt")
+    show_join(root, "./css/./style.css")
+    show_join(root, "")
+
+# A link planted in the tree is text: no open walks through it.
+fn planted_link(root: @ConfinedRoot)
+    match root.symlink("escape", "../secret.txt")
+        Ok(_) => show_open(root, "escape")
+        Err(e) => print("symlink escape: refused, {e.name()}: {e.describe().as_view()}\n")
+    match root.remove("escape")
+        Ok(_) => print("remove escape: ok\n")
+        Err(e) => print("remove escape: refused, {e.name()}: {e.describe().as_view()}\n")
+
+# create_new makes a file once; a second create_new of the name is refused.
+fn creates(root: @ConfinedRoot)
+    match root.create_new("notes.txt", FILE_MODE)
+        Ok(f) =>
+            var file: Fd = f
+            defer file.close()
+            match file.write_str("written through the root\n")
+                Ok(_) => pass
+                Err(e) => print("write notes.txt: {e.message()}\n")
+        Err(e) => print("create_new notes.txt: refused, {e.name()}: {e.describe().as_view()}\n")
+    show_open(root, "notes.txt")
+    print("create_new notes.txt again: ")
+    match root.create_new("notes.txt", FILE_MODE)
+        Ok(f) =>
+            var again: Fd = f
+            match again.close()
+                Ok(_) => print("created\n")
+                Err(e) => print("created, close failed: {e.message()}\n")
+        Err(e) => print("refused, {e.name()}: {e.describe().as_view()}\n")
+    match root.mkdir_all("../up", DIR_MODE)
+        Ok(_) => print("mkdir_all ../up: created\n")
+        Err(e) => print("mkdir_all ../up: refused, {e.name()}: {e.describe().as_view()}\n")
+
+# A root that refuses a `.git` component anywhere in a name.
+fn denied(site: StrView) -> Result<(), Errno>
+    let deny: [1]StrView = [".git"]
+    let root: ConfinedRoot = confined_root_with_deny(site, @deny)?
+    show_open(@root, ".git/config")
+    show_open(@root, "css/.git")
+    Ok(())
+
+# The file at `rel` mapped read-only, its length taken from fstat.
+fn map_confined(root: @ConfinedRoot, rel: StrView) -> Result<MappedFile, ConfineError>
+    var file: Fd = root.open_read(rel)?
+    defer file.close()
+    let st: Stat = match file.stat()
+        Ok(s) => s
+        Err(e) => return Err(ConfineError.Io(e))
+    match map_read(@file, st.byte_size())
+        Ok(m) => Ok(m)
+        Err(e) => Err(ConfineError.Io(e))
+
+fn mapping(root: @ConfinedRoot)
+    match map_confined(root, "css/style.css")
+        Ok(mapped) =>
+            let bytes: Span<u8> = mapped.bytes()
+            print("mapped css/style.css: {bytes.len} bytes\n")
+            print("mapped text: {strview_from_bytes(bytes).trim()}\n")
+            print("first byte: {bytes.get(0) as i64}\n")
+        Err(e) => print("map css/style.css: refused, {e.name()}: {e.describe().as_view()}\n")
+    match root.open_read("index.html")
+        Ok(f) =>
+            var file: Fd = f
+            defer file.close()
+            match map_read(@file, 0)
+                Ok(_) => print("map 0 bytes: mapped\n")
+                Err(e) => print("map 0 bytes: refused, {e.name()}\n")
+        Err(e) => print("open index.html: refused, {e.name()}: {e.describe().as_view()}\n")
+
+fn run() -> Result<(), Errno>
+    let scratch: TempDir = TempDir.new()?
+    make_fixtures(scratch.path())?
+    let site: String = path_join(scratch.path(), "site")
+    let root: ConfinedRoot = confined_root_open(site.as_view())?
+    confined_reads(@root)
+    planted_link(@root)
+    creates(@root)
+    denied(site.as_view())?
+    mapping(@root)
+    Ok(())
+
+pub fn main() -> i32
+    match run()
+        Ok(_) => 0
+        Err(e) =>
+            eprint("confineddemo: {e.message()}\n")
+            EXIT_FAILED

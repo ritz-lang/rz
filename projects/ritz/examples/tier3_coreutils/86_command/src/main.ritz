@@ -1,0 +1,221 @@
+# commanddemo: run programs with ritzlib.command, list a directory with
+# ritzlib.ls, and see what ritzlib.job answers on Linux.
+#
+# The children are /bin/echo, /bin/sh and sleep, nothing beyond POSIX. Each
+# run's stdout and stderr come back through pipes and are printed with its
+# exit code. The listing is of a scratch directory this program makes and
+# removes; its path is never printed, so the output is the same on every run.
+
+import ritzlib.cap { seeded_handle }
+import ritzlib.command { Child, Command, command, find_command, find_command_in }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { mkdir, path_join, write_file, write_file_bytes_mode }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.io
+import ritzlib.job { Job, JOB_RIGHT_KILL, job_of }
+import ritzlib.ls { LsOutput, ls_collect }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const DIR_MODE: i32 = 493       # 0755
+const EXEC_MODE: i32 = 493      # 0755
+const KILLED_EXIT: i32 = 137    # 128 + SIGKILL
+const EXIT_FAILED: i32 = 1
+
+# What a finished child left behind.
+struct Captured
+    out: String
+    err: String
+    code: i32
+
+fn yes_no(b: bool) -> StrView
+    if b then "yes" else "no"
+
+# One line of a child's output, or "(none)" when it wrote nothing.
+fn shown(text: @String) -> StrView
+    let line: StrView = text.as_view().trim_end()
+    if line.is_empty() then "(none)" else line
+
+# Everything left in `fd` until its writers are gone.
+fn drain(fd: @Fd) -> Result<String, Errno>
+    var text: String = string_new()
+    fd.read_to_end(@&text)?
+    Ok(text)
+
+# Run `path` with argv `args`, its stdout and stderr each into a pipe, and
+# wait for it. The child's output is small, so reading one pipe to its end
+# before the other cannot stall it. Each run defers Child.stop: a child an
+# early return leaves behind is killed and collected, and after wait() it
+# does nothing.
+fn run_captured(path: StrView, args: Span<StrView>) -> Result<Captured, Errno>
+    var out: Pipe = pipe()?
+    var err: Pipe = pipe()?
+    var cmd: Command = command(path, args)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@err.write)
+    var child: Child = cmd.spawn()?
+    defer child.stop()
+    out.write.close()?
+    err.write.close()?
+    let out_text: String = drain(@out.read)?
+    let err_text: String = drain(@err.read)?
+    let code: i32 = child.wait()?
+    out.read.close()?
+    err.read.close()?
+    Ok(Captured { out: out_text, err: err_text, code: code })
+
+fn show(label: StrView, path: StrView, args: Span<StrView>)
+    match run_captured(path, args)
+        Ok(run) =>
+            print("{label}: exit {run.code}\n")
+            print("  stdout: {shown(@run.out)}\n")
+            print("  stderr: {shown(@run.err)}\n")
+        Err(e) => print("{label}: cannot run: {e.name()} ({e.message()})\n")
+
+fn run_programs()
+    let echo: [3]StrView = ["echo", "hello", "from echo"]
+    show("echo", "/bin/echo", @echo)
+    let shell: [3]StrView = ["sh", "-c", "echo out; echo oops >&2; exit 3"]
+    show("sh -c", "/bin/sh", @shell)
+    let missing: [1]StrView = ["no-such-program"]
+    show("missing", "/nonexistent/no-such-program", @missing)
+    let dir: [1]StrView = ["root"]
+    show("a directory", "/", @dir)
+
+fn run_with_environment() -> Result<(), Errno>
+    let args: [3]StrView = ["sh", "-c", "echo \"GREETING=$GREETING HOME=${HOME-unset}\""]
+    let env: [1]StrView = ["GREETING=hi"]
+    var out: Pipe = pipe()?
+    var cmd: Command = command("/bin/sh", @args)
+    cmd.environment(@env)
+    cmd.stdout_to(@out.write)
+    var child: Child = cmd.spawn()?
+    defer child.stop()
+    out.write.close()?
+    let text: String = drain(@out.read)?
+    out.read.close()?
+    let code: i32 = child.wait()?
+    print("environment: exit {code}, {text.as_view().trim_end()}\n")
+    Ok(())
+
+# Feed a child its stdin through a pipe: `tr` upper-cases what it reads.
+fn run_with_stdin() -> Result<(), Errno>
+    let args: [3]StrView = ["sh", "-c", "tr a-z A-Z"]
+    var input: Pipe = pipe()?
+    var output: Pipe = pipe()?
+    var cmd: Command = command("/bin/sh", @args)
+    cmd.stdin_from(@input.read)
+    cmd.stdout_to(@output.write)
+    var child: Child = cmd.spawn()?
+    defer child.stop()
+    input.read.close()?
+    output.write.close()?
+    input.write.write_str("shout this\n")?
+    input.write.close()?
+    let text: String = drain(@output.read)?
+    output.read.close()?
+    let code: i32 = child.wait()?
+    print("stdin: exit {code}, {text.as_view().trim_end()}\n")
+    Ok(())
+
+# A bounded run: the child is still running when asked, then killed.
+fn run_and_kill() -> Result<(), Errno>
+    let sleep_path: String = match find_command("sleep")
+        Some(p) => p
+        None => return Err(Errno.NoEnt)
+    let args: [2]StrView = ["sleep", "30"]
+    var cmd: Command = command(sleep_path.as_view(), @args)
+    var child: Child = cmd.spawn()?
+    defer child.stop()
+    let running: bool = child.try_wait()?.is_none()
+    print("sleep running after spawn: {yes_no(running)}\n")
+    child.kill()?
+    let code: i32 = child.wait()?
+    print("sleep after kill: exit {code} (128 + SIGKILL: {yes_no(code == KILLED_EXIT)})\n")
+    match child.wait()
+        Ok(_) => print("a second wait: Ok\n")
+        Err(e) => print("a second wait: {e.name()}\n")
+    Ok(())
+
+fn show_lookup(name: StrView, path: StrView)
+    match find_command_in(name, path)
+        Some(found) => print("find_command_in({name}): {found.as_view()}\n")
+        None => print("find_command_in({name}): not found\n")
+
+fn lookups()
+    show_lookup("sh", "/nonexistent:/bin")
+    show_lookup("no-such-program", "/bin")
+    show_lookup("./local/tool", "/bin")
+
+# Jobs are Harland's: on Linux every job call is refused with ENOSYS, and so
+# is a Command told to start in one. The handle is the first one a parent
+# seeds, where a Harland child finds a job it was given.
+fn jobs()
+    let job: Job = Job.from_handle(seeded_handle(0))
+    match job.create_child()
+        Ok(_) => print("job create_child: Ok\n")
+        Err(e) => print("job create_child: {e.name()}\n")
+    match job.narrow(JOB_RIGHT_KILL)
+        Ok(_) => print("job narrow: Ok\n")
+        Err(e) => print("job narrow: {e.name()}\n")
+    match job_of(process_id())
+        Ok(_) => print("job_of(self): Ok\n")
+        Err(e) => print("job_of(self): {e.name()}\n")
+    let args: [2]StrView = ["echo", "unreachable"]
+    var cmd: Command = command("/bin/echo", @args)
+    cmd.in_job(@job)
+    match cmd.spawn()
+        Ok(_) => print("spawn in a job: started\n")
+        Err(e) => print("spawn in a job: {e.name()}\n")
+
+fn make_fixtures(dir: StrView) -> Result<(), Errno>
+    write_file(path_join(dir, "notes.txt").as_view(), "notes\n")?
+    write_file_bytes_mode(path_join(dir, "run.sh").as_view(), "#!/bin/sh\n", EXEC_MODE)?
+    mkdir(path_join(dir, "sub").as_view(), DIR_MODE)?
+    write_file(path_join(dir, ".hidden").as_view(), "")?
+    Ok(())
+
+fn show_listing(label: StrView, args: Span<StrView>)
+    let listing: LsOutput = ls_collect(args, false)
+    print("{label}: status {listing.status}\n")
+    prints(listing.out.as_view())
+    print("  stderr: {shown(@listing.err)}\n")
+
+fn listings(dir: StrView)
+    let plain: [2]StrView = ["ls", dir]
+    show_listing("ls", @plain)
+    let classify: [3]StrView = ["ls", "-aF", dir]
+    show_listing("ls -aF", @classify)
+    let bad: [2]StrView = ["ls", "-z"]
+    show_listing("ls -z", @bad)
+
+# The scratch directory is a TempDir under $TMPDIR, removed when it is dropped.
+fn list_scratch() -> Result<(), Errno>
+    let scratch: TempDir = TempDir.new()?
+    make_fixtures(scratch.path())?
+    listings(scratch.path())
+    Ok(())
+
+pub fn main() -> i32
+    run_programs()
+    lookups()
+    match run_with_environment()
+        Ok(_) => pass
+        Err(e) => print("environment: {e.name()}\n")
+    match run_with_stdin()
+        Ok(_) => pass
+        Err(e) => print("stdin: {e.name()}\n")
+    match run_and_kill()
+        Ok(_) => pass
+        Err(e) => print("sleep: {e.name()}\n")
+    jobs()
+    match list_scratch()
+        Ok(_) => 0
+        Err(e) =>
+            eprint("commanddemo: scratch directory: {e.name()}\n")
+            EXIT_FAILED

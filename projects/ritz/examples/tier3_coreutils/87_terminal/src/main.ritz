@@ -1,0 +1,393 @@
+# terminaldemo: the terminal modules with no terminal on stdin or stdout.
+#
+# Keys are decoded from byte strings (ritzlib.termsession's KeyDecoder, in
+# ritzlib.keyflags' words), escape output is built into a TermOut buffer and
+# printed with ESC shown as `\e`, and the palette (ritzlib.term_palette) is
+# printed as #RRGGBB. ritzlib.timedread waits on a pipe this program makes.
+# The terminal itself is a pty this program opens: ritzlib.term sizes it and
+# reads its attributes, and termsession puts it in raw mode and reads keys
+# typed into its master end. ritzlib.pager, with stdout a pipe, passes text
+# through unchanged.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.hex { hex_push_u64_upper }
+import ritzlib.io
+import ritzlib.keyflags {
+    KEYS_ALL_AS_ESCAPES, KEYS_DISAMBIGUATE, KEYS_REPORT_EVENTS, KeyTransition
+}
+import ritzlib.option { Option }
+import ritzlib.pager { Pager }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Termios, Winsize }
+import ritzlib.term { Pty, get_winsize, pty_open, set_winsize, tcgetattr, termios_raw }
+import ritzlib.term_palette {
+    TERM_ANSI_16, TERM_BACKGROUND, TERM_CURSOR, TERM_FOREGROUND, TERM_SELECTION
+}
+import ritzlib.termsession {
+    Color, InputEnd, Key, KeyDecoder, KeyMods, KeyReader, KeyReport, Modifier, Style, TermOut,
+    TermSession,
+    key_decoder, key_reader, style_plain, term_enter_raw, term_out
+}
+import ritzlib.timedread { TimedRead, read_timeout, wait_readable }
+
+const EXIT_FAILED: i32 = 1
+const ESC: u8 = 27
+const FIRST_PRINTABLE: u32 = 32
+const DEL: u32 = 127
+const NO_WAIT_MS: i32 = 0
+const SHORT_WAIT_MS: i32 = 20
+const KEY_WAIT_MS: i32 = 2000       # typed keys cross the pty's line discipline
+const PTY_ROWS: u16 = 30
+const PTY_COLS: u16 = 100
+const RGB_DIGITS: i64 = 6
+const CODEPOINT_DIGITS: i64 = 4
+const BYTE_DIGITS: i64 = 2
+const RED_SHIFT: u32 = 16           # 0xRRGGBB: red in bits 16-23
+const GREEN_SHIFT: u32 = 8
+const CHANNEL_MASK: u32 = 255
+const ANSI_RED: u8 = 1
+
+fn yes_no(b: bool) -> StrView
+    if b then "yes" else "no"
+
+fn is_printable(c: u32) -> bool
+    c >= FIRST_PRINTABLE and c < DEL
+
+# ============================================================================
+# Keys
+# ============================================================================
+
+fn modifier_name(m: Modifier) -> StrView
+    match m
+        Modifier.Shift => "Shift"
+        Modifier.Ctrl => "Ctrl"
+        Modifier.Alt => "Alt"
+        Modifier.Logo => "Logo"
+
+fn key_name(key: Key) -> String
+    var name: String = string_new()
+    match key
+        Key.Char(c) =>
+            if is_printable(c)
+                name.push_str("Char('")
+                name.push(c as u8)
+                name.push_str("')")
+            else
+                name.push_str("Char(U+")
+                hex_push_u64_upper(@&name, c as u64, CODEPOINT_DIGITS)
+                name.push(')')
+        Key.Ctrl(c) =>
+            name.push_str("Ctrl('")
+            name.push(c)
+            name.push_str("')")
+        Key.Enter => name.push_str("Enter")
+        Key.Tab => name.push_str("Tab")
+        Key.Backspace => name.push_str("Backspace")
+        Key.Escape => name.push_str("Escape")
+        Key.Up => name.push_str("Up")
+        Key.Down => name.push_str("Down")
+        Key.Left => name.push_str("Left")
+        Key.Right => name.push_str("Right")
+        Key.Home => name.push_str("Home")
+        Key.End => name.push_str("End")
+        Key.PageUp => name.push_str("PageUp")
+        Key.PageDown => name.push_str("PageDown")
+        Key.Insert => name.push_str("Insert")
+        Key.Delete => name.push_str("Delete")
+        Key.F(n) => format_into(@&name, "F{n as u32}")
+        Key.Mod(m) => format_into(@&name, "Mod({modifier_name(m)})")
+        Key.Unknown => name.push_str("Unknown")
+    name
+
+fn transition_name(t: KeyTransition) -> StrView
+    match t
+        KeyTransition.Press => "press"
+        KeyTransition.Repeat => "repeat"
+        KeyTransition.Release => "release"
+
+fn mods_text(m: @KeyMods) -> String
+    var text: String = string_new()
+    if m.shift
+        text.push_str("+shift")
+    if m.alt
+        text.push_str("+alt")
+    if m.ctrl
+        text.push_str("+ctrl")
+    if m.logo
+        text.push_str("+logo")
+    text
+
+fn print_report(r: @KeyReport)
+    let name: String = key_name(r.key)
+    let mods: String = mods_text(@r.mods)
+    print("  {name.as_view()}{mods.as_view()} {transition_name(r.action)}\n")
+
+# `bytes` with ESC written as `\e` and every other control byte as `\xNN`,
+# so a sequence prints readably.
+fn visible(bytes: StrView) -> String
+    var out: String = string_new()
+    for b in bytes
+        if b == ESC
+            out.push_str("\\e")
+        else if b < FIRST_PRINTABLE as u8 or b == DEL as u8
+            out.push_str("\\x")
+            hex_push_u64_upper(@&out, b as u64, BYTE_DIGITS)
+        else
+            out.push(b)
+    out
+
+# Every key event `bytes` decodes to, as one terminal write would deliver it.
+fn decode(label: StrView, bytes: StrView)
+    let shown: String = visible(bytes)
+    print("{label} \"{shown.as_view()}\":\n")
+    var decoder: KeyDecoder = key_decoder()
+    for b in bytes
+        match decoder.feed_event(b)
+            Some(r) => print_report(@r)
+            None => pass
+        match decoder.take_held_event()
+            Some(r) => print_report(@r)
+            None => pass
+    match decoder.flush()
+        Some(k) =>
+            let name: String = key_name(k)
+            print("  {name.as_view()} (flushed: nothing followed in time)\n")
+        None => pass
+    match decoder.key_flags()
+        Some(f) => print("  the terminal reports key flags {f}\n")
+        None => pass
+
+fn keys()
+    print("== keys ==\n")
+    decode("text", "hé")
+    decode("legacy", "\e[A\e[3~\eOP\x03\r\x7f")
+    decode("alt-x", "\ex")
+    decode("lone escape", "\e")
+    decode("kitty", "\e[97;5u\e[97;1:2u\e[97;1:3u\e[57441;2u")
+    decode("kitty arrows", "\e[1;3A\e[1;6:3D")
+    decode("flags answer", "\e[?11u")
+
+# ============================================================================
+# Escape output
+# ============================================================================
+
+fn print_out(label: StrView, out: @TermOut)
+    let shown: String = visible(out.as_view())
+    print("{label}: {shown.as_view()}\n")
+
+fn rgb(c: u32) -> Color
+    let red: u32 = (c >> RED_SHIFT) & CHANNEL_MASK
+    let green: u32 = (c >> GREEN_SHIFT) & CHANNEL_MASK
+    Color.Rgb(red as u8, green as u8, (c & CHANNEL_MASK) as u8)
+
+fn escapes()
+    print("== escapes ==\n")
+    var out: TermOut = term_out()
+    out.enter_alt_screen()
+    out.clear_screen()
+    out.cursor_to(PTY_ROWS as i32, 1)
+    out.clear_to_eol()
+    print_out("screen", @out)
+
+    var moves: TermOut = term_out()
+    moves.cursor_up(2)
+    moves.cursor_right(5)
+    moves.cursor_left(0)
+    moves.cursor_column(0)
+    moves.save_cursor()
+    moves.restore_cursor()
+    moves.hide_cursor()
+    moves.show_cursor()
+    print_out("moves", @moves)
+
+    var styled: TermOut = term_out()
+    var s: Style = style_plain()
+    s.bold = true
+    s.fg = Color.Index(ANSI_RED)
+    styled.style(s)
+    styled.text("error")
+    s = style_plain()
+    s.underline = true
+    s.fg = rgb(TERM_FOREGROUND)
+    s.bg = rgb(TERM_SELECTION)
+    styled.style(s)
+    styled.text("picked")
+    styled.reset_style()
+    print_out("style", @styled)
+
+    var flags: TermOut = term_out()
+    flags.push_key_flags(KEYS_DISAMBIGUATE | KEYS_REPORT_EVENTS | KEYS_ALL_AS_ESCAPES)
+    flags.query_key_flags()
+    flags.pop_key_flags()
+    flags.leave_alt_screen()
+    print_out("key flags", @flags)
+
+# ============================================================================
+# Palette
+# ============================================================================
+
+# `c`, 0xRRGGBB, as `#RRGGBB`.
+fn hex_rgb(c: u32) -> String
+    var out: String = string_new()
+    out.push('#')
+    hex_push_u64_upper(@&out, c as u64, RGB_DIGITS)
+    out
+
+fn palette()
+    print("== palette ==\n")
+    for i in 0..16
+        let hex: String = hex_rgb(TERM_ANSI_16[i])
+        print("ansi {i}: {hex.as_view()}\n")
+    let fg: String = hex_rgb(TERM_FOREGROUND)
+    let bg: String = hex_rgb(TERM_BACKGROUND)
+    let cursor: String = hex_rgb(TERM_CURSOR)
+    let selection: String = hex_rgb(TERM_SELECTION)
+    print("foreground: {fg.as_view()}\nbackground: {bg.as_view()}\n")
+    print("cursor: {cursor.as_view()}\nselection: {selection.as_view()}\n")
+
+# ============================================================================
+# Timed reads on a pipe
+# ============================================================================
+
+fn timed_read_text(fd: @Fd, wait_ms: i32) -> Result<String, Errno>
+    var buf: [16]u8
+    var text: String = string_new()
+    match read_timeout(fd.raw(), @buf, wait_ms)?
+        TimedRead.TimedOut => text.push_str("timed out")
+        TimedRead.Read(n) =>
+            if n == 0
+                text.push_str("end of input")
+            else
+                format_into(@&text, "read {n} bytes")
+    Ok(text)
+
+fn timed_reads() -> Result<(), Errno>
+    print("== timedread ==\n")
+    var p: Pipe = pipe()?
+    print("readable while empty: {yes_no(wait_readable(p.read.raw(), NO_WAIT_MS)?)}\n")
+    let empty: String = timed_read_text(@p.read, SHORT_WAIT_MS)?
+    print("empty pipe, 20 ms: {empty.as_view()}\n")
+    p.write.write_str("ready")?
+    print("readable once written: {yes_no(wait_readable(p.read.raw(), NO_WAIT_MS)?)}\n")
+    let data: String = timed_read_text(@p.read, SHORT_WAIT_MS)?
+    print("written pipe: {data.as_view()}\n")
+    p.write.close()?
+    let ended: String = timed_read_text(@p.read, SHORT_WAIT_MS)?
+    print("closed pipe: {ended.as_view()}\n")
+    p.read.close()
+
+# ============================================================================
+# A pty: size, attributes, raw mode and keys
+# ============================================================================
+
+# A pipe is not a terminal: ENOTTY.
+fn not_a_terminal() -> Result<(), Errno>
+    var p: Pipe = pipe()?
+    match get_winsize(p.read.raw())
+        Ok(_) => print("pipe window size: Ok\n")
+        Err(e) => print("pipe window size: {e.name()}\n")
+    match term_enter_raw(p.read.raw())
+        Ok(_) => print("pipe raw mode: Ok\n")
+        Err(e) => print("pipe raw mode: {e.name()}\n")
+    p.close()
+
+fn pty_size(pty: @Pty, tty: @Fd) -> Result<(), Errno>
+    let want: Winsize = Winsize { ws_row: PTY_ROWS, ws_col: PTY_COLS, ws_xpixel: 0, ws_ypixel: 0 }
+    set_winsize(pty.master_fd().raw(), @want)?
+    let got: Winsize = get_winsize(tty.raw())?
+    print("pty size: {got.ws_row as u32}x{got.ws_col as u32}\n")
+    let attrs: Termios = tcgetattr(tty.raw())?
+    let raw: Termios = termios_raw(@attrs)
+    print("pty echoes: {yes_no(attrs.echoes())}, canonical: {yes_no(attrs.canonical())}\n")
+    print("termios_raw echoes: {yes_no(raw.echoes())}, canonical: {yes_no(raw.canonical())}\n")
+    Ok(())
+
+fn read_keys(reader: @&KeyReader, count: i64, wait_ms: i32)
+    for i in 0..count
+        match reader.poll_key(wait_ms)
+            Ok(found) => match found
+                Some(k) =>
+                    let name: String = key_name(k)
+                    print("  {name.as_view()}\n")
+                None => print("  no key\n")
+            Err(end) =>
+                match end
+                    InputEnd.Eof => print("  input ended\n")
+                    InputEnd.Failed(e) => print("  read failed: {e.name()}\n")
+                return
+
+fn pty_keys(pty: @Pty, tty: @Fd) -> Result<(), Errno>
+    var session: TermSession = term_enter_raw(tty.raw())?
+    print("raw mode: {yes_no(session.is_raw())}\n")
+    let now: Termios = tcgetattr(tty.raw())?
+    print("raw pty echoes: {yes_no(now.echoes())}\n")
+    pty.master_fd().write_str("q\e[B\x03")?
+    print("keys typed into the master:\n")
+    var reader: KeyReader = key_reader(tty.raw())
+    read_keys(@&reader, 3, KEY_WAIT_MS)
+    print("nothing more typed:\n")
+    read_keys(@&reader, 1, SHORT_WAIT_MS)
+    pty.master_fd().write_str("\e")?
+    print("a lone ESC typed:\n")
+    read_keys(@&reader, 1, KEY_WAIT_MS)
+    session.restore()?
+    print("restored: raw {yes_no(session.is_raw())}\n")
+    let after: Termios = tcgetattr(tty.raw())?
+    print("restored pty echoes: {yes_no(after.echoes())}\n")
+    Ok(())
+
+fn terminal() -> Result<(), Errno>
+    print("== term ==\n")
+    not_a_terminal()?
+    var pty: Pty = pty_open()?
+    var tty: Fd = pty.open_slave()?
+    pty_size(@pty, @tty)?
+    pty_keys(@pty, @tty)?
+    tty.close()?
+    pty.close()
+
+# ============================================================================
+# Pager
+# ============================================================================
+
+fn page(label: StrView, command: StrView, is_tty: bool)
+    let env: [1]StrView = ["PATH=/usr/bin:/bin"]
+    var pager: Pager = Pager.open_with(command, is_tty, @env)
+    print("{label}: active {yes_no(pager.active())}\n")
+    match pager.write(span_from_strview("  paged text\n"))
+        Ok(_) => pass
+        Err(e) => print("  write: {e.name()}\n")
+    print("{label}: exit {pager.finish()}\n")
+
+fn paging()
+    print("== pager ==\n")
+    var pager: Pager = Pager.open()
+    print("stdout a pipe: active {yes_no(pager.active())}\n")
+    match pager.write(span_from_strview("  passed through\n"))
+        Ok(_) => pass
+        Err(e) => print("  write: {e.name()}\n")
+    print("stdout a pipe: exit {pager.finish()}\n")
+    page("less, not a tty", "less", false)
+    page("cat on a tty", "cat", true)
+    page("tr on a tty", "/bin/sh -c 'tr a-z A-Z'", true)
+
+pub fn main() -> i32
+    keys()
+    escapes()
+    palette()
+    match timed_reads()
+        Ok(_) => pass
+        Err(e) =>
+            eprint("terminaldemo: pipe: {e.name()}\n")
+            return EXIT_FAILED
+    match terminal()
+        Ok(_) => pass
+        Err(e) =>
+            eprint("terminaldemo: pty: {e.name()}\n")
+            return EXIT_FAILED
+    paging()
+    0
