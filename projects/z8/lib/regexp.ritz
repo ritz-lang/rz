@@ -24,18 +24,20 @@ pub const MAX_REGEXP_STEPS: i64 = 1_000_000
 pub const MAX_REGEXP_FRAMES: i64 = 10_000
 
 const MAX_GROUPS: i64 = 512
-const MAX_REPEAT: i64 = 1_000_000_000
+# Repeat counts saturate here: no string is longer, so a larger count
+# matches exactly as this one does (2^53 - 1, the largest count the spec's
+# DecimalDigits MV needs).
+const MAX_REPEAT: i64 = 9_007_199_254_740_991
 const MAX_PROGRAM_INSNS: i64 = 100_000
 const MAX_PARSE_DEPTH: i64 = 256
 const MAX_LOOKAROUND_DEPTH: i64 = 64
 
-const RX_FIRST_SURROGATE: u32 = 0xD800
-const RX_LAST_SURROGATE: u32 = 0xDFFF
 const RX_HIGH_SURROGATE_FIRST: u32 = 0xD800
 const RX_HIGH_SURROGATE_LAST: u32 = 0xDBFF
 const RX_LOW_SURROGATE_FIRST: u32 = 0xDC00
 const RX_LOW_SURROGATE_LAST: u32 = 0xDFFF
 const RX_SUPPLEMENTARY_FIRST: u32 = 0x10000
+const DASH: u32 = 0x2D
 
 # The flags a compiled pattern carries.
 pub struct RegExpFlags
@@ -68,7 +70,6 @@ pub enum RegExpSyntaxKind
     InvalidBackReference
     DuplicateName
     InvalidClassRange
-    QuantifierTooLarge
     InvalidFlag
     TooManyGroups
     ProgramTooLarge
@@ -386,7 +387,6 @@ enum CountedParse
         min: i64
         max: i64
         next: i64
-    TooLarge
 
 # One class member as read: a single code point that can be a range end, or
 # a predicate that cannot.
@@ -475,8 +475,12 @@ impl Compiler
             return self.parse_escape_atom()
         if unit == '*' as u16 or unit == '+' as u16 or unit == '?' as u16
             return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
-        if unit == '{' as u16 and self.unicode
-            return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+        if unit == '{' as u16
+            if self.unicode
+                return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
+            match self.parse_counted()?
+                CountedParse.NotCounted => pass
+                _ => return Err(self.syntax(RegExpSyntaxKind.NothingToRepeat))
         if self.unicode and (unit == ']' as u16 or unit == '}' as u16)
             return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
         if self.unicode
@@ -513,8 +517,6 @@ impl Compiler
                     min_q = min
                     max_q = max
                     self.pos = next
-                CountedParse.TooLarge =>
-                    return Err(self.syntax(RegExpSyntaxKind.QuantifierTooLarge))
                 CountedParse.NotCounted =>
                     if self.unicode
                         return Err(self.syntax(RegExpSyntaxKind.InvalidQuantifier))
@@ -546,43 +548,36 @@ impl Compiler
         self.program.set(slot, Insn.Repeat(id))
         Ok(())
 
-    # `{m,n}` at the cursor: the counts and the index after `}`, NotCounted
-    # when it is no quantifier, TooLarge when a count exceeds MAX_REPEAT.
+    # `{m,n}` at the cursor: the counts and the index after `}`, or
+    # NotCounted when it is no quantifier. A count past MAX_REPEAT is
+    # MAX_REPEAT.
     fn parse_counted(self: @&Compiler) -> Result<CountedParse, RegExpError>
         var i: i64 = self.pos + 1
-        var lo: i64 = 0
-        var lo_digits: i64 = 0
-        var too_big: bool = false
+        let lo_start: i64 = i
         while i < self.units.len() and is_ascii_digit(self.units.get(i))
-            if not too_big
-                lo = lo * 10 + (self.units.get(i) - 48) as i64
-                if lo > MAX_REPEAT
-                    too_big = true
-                    lo = MAX_REPEAT + 1
-            lo_digits += 1
             i += 1
-        if lo_digits == 0
+        if i == lo_start
             return Ok(CountedParse.NotCounted)
+        let lo: i64 = self.count_value(lo_start, i)
         var hi: i64 = lo
         if i < self.units.len() and self.units.get(i) == ',' as u16
             i += 1
-            var hi_digits: i64 = 0
-            hi = 0
+            let hi_start: i64 = i
             while i < self.units.len() and is_ascii_digit(self.units.get(i))
-                if not too_big
-                    hi = hi * 10 + (self.units.get(i) - 48) as i64
-                    if hi > MAX_REPEAT
-                        too_big = true
-                        hi = MAX_REPEAT + 1
-                hi_digits += 1
                 i += 1
-            if hi_digits == 0
-                hi = -1
+            hi = if i == hi_start then -1 else self.count_value(hi_start, i)
         if i < self.units.len() and self.units.get(i) == '}' as u16
-            if too_big
-                return Ok(CountedParse.TooLarge)
             return Ok(CountedParse.Counted { min: lo, max: hi, next: i + 1 })
         Ok(CountedParse.NotCounted)
+
+    # The decimal digits `start..end` of the pattern, saturated at MAX_REPEAT.
+    fn count_value(self: @Compiler, start: i64, end: i64) -> i64
+        var n: i64 = 0
+        for at in start..end
+            n = n * 10 + (self.units.get(at) - 48) as i64
+            if n > MAX_REPEAT
+                return MAX_REPEAT
+        n
 
     fn parse_group(self: @&Compiler, depth: i64) -> Result<bool, RegExpError>
         if self.pos >= self.units.len()
@@ -834,9 +829,9 @@ impl Compiler
                 value = value * 16 + digit
                 self.pos += 1
                 digits += 1
-            if digits == 0 or digits > 6 or not self.eat('}' as u16)
+            if digits == 0 or not self.eat('}' as u16)
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
-            if value > 0x10FFFF or (value >= RX_FIRST_SURROGATE and value <= RX_LAST_SURROGATE)
+            if value > 0x10FFFF
                 return Err(self.syntax(RegExpSyntaxKind.InvalidEscape))
             return Ok(value)
         let unit_value: u32 = self.read_hex(4)?
@@ -878,16 +873,28 @@ impl Compiler
             if self.at(']' as u16)
                 break
             let first: ClassElement = self.parse_class_element()?
-            if first.single and self.at('-' as u16) and self.pos + 1 < self.units.len() and self.units.get(self.pos + 1) != ']' as u16
-                self.pos += 1
-                let second: ClassElement = self.parse_class_element()?
-                if not second.single
+            let dash_follows: bool = self.at('-' as u16) and self.pos + 1 < self.units.len() and
+                self.units.get(self.pos + 1) != ']' as u16
+            if not dash_follows or not first.single
+                if dash_follows and self.unicode
                     return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
-                if first.value > second.value
-                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
-                self.class_items.push(ClassItem.Range(first.value, second.value))
-            else
                 self.class_items.push(first.item)
+                count += 1
+                continue
+            self.pos += 1
+            let second: ClassElement = self.parse_class_element()?
+            if not second.single
+                # Annex B: outside unicode mode `[a-\d]` is `a`, `-` and `\d`.
+                if self.unicode
+                    return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+                self.class_items.push(first.item)
+                self.class_items.push(ClassItem.Range(DASH, DASH))
+                self.class_items.push(second.item)
+                count += 3
+                continue
+            if first.value > second.value
+                return Err(self.syntax(RegExpSyntaxKind.InvalidClassRange))
+            self.class_items.push(ClassItem.Range(first.value, second.value))
             count += 1
         self.pos += 1
         self.emit(Insn.Class(start, count, negated))
