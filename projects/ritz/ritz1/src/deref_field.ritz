@@ -48,18 +48,20 @@ import sema
 import sema_type
 import ritzlib.strview
 
-# Which traits a struct implements, as a mask.
-const DF_DEREF: i32 = 1
-const DF_DEREF_MUT: i32 = 2
+# Which of the deref traits a struct implements.
+struct DerefTraits
+    deref: bool
+    deref_mut: bool
 
 # How a place is used, which picks the method (and spells a refusal).
-const DF_READ: i32 = 0
-const DF_STORE: i32 = 1       # `s.f = v`, `s.f[i] = v`, `s.f.g = v`
-const DF_COMPOUND: i32 = 2    # `s.f op= v`
-const DF_ADDR_MUT: i32 = 3    # `@&s.f`, a `:&` argument
-const DF_MUT_CALL: i32 = 4    # `s.f.m()` with a mutating `m` (g_df_call)
+enum PlaceUse
+    Read
+    Store       # `s.f = v`, `s.f[i] = v`, `s.f.g = v`
+    Compound    # `s.f op= v`
+    AddrMut     # `@&s.f`, a `:&` argument
+    MutCall     # `s.f.m()` with a mutating `m` (g_df_call)
 
-var g_df_call: StrView     # the mutating method's name, under DF_MUT_CALL
+var g_df_call: StrView     # the mutating method's name, under PlaceUse.MutCall
 var g_df_once: i32 = 0      # 1 while walking the place of `x op= v`
 var g_df_changed: i32 = 0   # the steps made, so a statement form knows to convert
 
@@ -249,8 +251,8 @@ fn df_base_len(name: StrView) -> i32
 
 # The traits `st` implements: a non-generic impl names it, a generic one its base
 # (`impl<T> Deref for Box<T>` is `Box$H`'s).
-fn df_traits(sm: *Sema, st: *StructDef) -> i32
-    var mask: i32 = 0
+fn df_traits(sm: *Sema, st: *StructDef) -> DerefTraits
+    var traits: DerefTraits = DerefTraits { deref: false, deref_mut: false }
     let bl: i32 = df_base_len(st.name)
     var ib: *ImplBlock = sm.module.impls
     while ib != null
@@ -262,11 +264,11 @@ fn df_traits(sm: *Sema, st: *StructDef) -> i32
                 hit = ib.type_name.eq(st.name.take(bl as i64))
             if hit
                 if ib.trait_name.eq("Deref")
-                    mask = mask | DF_DEREF
+                    traits.deref = true
                 else if ib.trait_name.eq("DerefMut")
-                    mask = mask | DF_DEREF_MUT
+                    traits.deref_mut = true
         ib = ib.next
-    mask
+    traits
 
 # `st`'s `deref`, whose `-> @T` names the T it reaches; null when there's none.
 fn df_deref_fn(sm: *Sema, st: *StructDef) -> *FnDef
@@ -311,7 +313,7 @@ fn df_peek_struct(sm: *Sema, x: *Expr) -> *StructDef
         let bst: *StructDef = df_peek_struct(sm, x.left)
         if bst != null
             var f: *StructField = df_field(bst, x.ident)
-            if f == null and (df_traits(sm, bst) & DF_DEREF) != 0
+            if f == null and df_traits(sm, bst).deref
                 let dfd: *FnDef = df_deref_fn(sm, bst)
                 if dfd != null
                     f = df_field(sema_find_struct(sm, dfd.return_type_name), x.ident)
@@ -399,26 +401,29 @@ fn df_neither(sm: *Sema, e: *Expr, st: *StructDef, t_sv: StrView)
 
 # 5(c): the use is spelled with the place stopping at the field reached through
 # the trait (`r.a = …` for `r.a[1] = 7`); `is_method` for `r.m()` itself.
-fn df_needs_mut(sm: *Sema, e: *Expr, st: *StructDef, ctx: i32, is_method: i32)
+fn df_needs_mut(sm: *Sema, e: *Expr, st: *StructDef, ctx: PlaceUse, is_method: i32)
     var m: String = string_new()
     m.push('`')
-    if ctx == DF_ADDR_MUT
+    if ctx == PlaceUse.AddrMut
         m.push_str("@&")
     df_spell(e.left, m)
     m.push('.')
     m.push_str(e.ident)
     if is_method == 1
         m.push_str("()")
-    else if ctx == DF_STORE
-        m.push_str(" = ")
-        df_put_ellipsis(m)
-    else if ctx == DF_COMPOUND
-        m.push_str(" op= ")
-        df_put_ellipsis(m)
-    else if ctx == DF_MUT_CALL
-        m.push('.')
-        m.push_str(g_df_call)
-        m.push_str("()")
+    else
+        match ctx
+            Store =>
+                m.push_str(" = ")
+                df_put_ellipsis(m)
+            Compound =>
+                m.push_str(" op= ")
+                df_put_ellipsis(m)
+            MutCall =>
+                m.push('.')
+                m.push_str(g_df_call)
+                m.push_str("()")
+            Read | AddrMut => pass
     m.push_str("` needs `DerefMut`, and `")
     df_display(sm, st.name, m)
     m.push_str("` implements only `Deref`")
@@ -463,20 +468,20 @@ fn df_step(sm: *Sema, x: *Expr, st: *StructDef, mutable: bool) -> *Expr
     g_df_changed += 1
     call
 
-fn df_mutable(ctx: i32) -> bool
-    ctx != DF_READ
+fn df_mutable(ctx: PlaceUse) -> bool
+    ctx != PlaceUse.Read
 
 # `x.f`, its base already walked: through the trait when f isn't S's own.
-fn df_member(sm: *Sema, e: *Expr, ctx: i32)
+fn df_member(sm: *Sema, e: *Expr, ctx: PlaceUse)
     let x: *Expr = e.left
     if x == null
         return
     let st: *StructDef = df_struct_of(sm, x)
     if st == null or find_field_index(st, e.ident).is_some()
         return
-    let mask: i32 = df_traits(sm, st)
+    let traits: DerefTraits = df_traits(sm, st)
     var dfd: *FnDef = null
-    if (mask & DF_DEREF) != 0
+    if traits.deref
         dfd = df_deref_fn(sm, st)
     if dfd == null
         df_no_field(sm, e, st)
@@ -486,13 +491,13 @@ fn df_member(sm: *Sema, e: *Expr, ctx: i32)
         df_neither(sm, e, st, dfd.return_type_name)
         return
     let mutable: bool = df_mutable(ctx)
-    if mutable and (mask & DF_DEREF_MUT) == 0
+    if mutable and not traits.deref_mut
         df_needs_mut(sm, e, st, ctx, 0)
         return
     e.left = si_deref(df_step(sm, x, st, mutable), x.span.line, x.span.col)
 
 # The context the base of a place takes: a mutable use mutates what it's in.
-fn df_down(ctx: i32) -> i32
+fn df_down(ctx: PlaceUse) -> PlaceUse
     ctx
 
 fn df_args(sm: *Sema, a0: *Expr, p0: *Param)
@@ -500,9 +505,9 @@ fn df_args(sm: *Sema, a0: *Expr, p0: *Param)
     var p: *Param = p0
     while a != null
         if p != null and p.is_borrow
-            df_walk(sm, a, DF_ADDR_MUT)
+            df_walk(sm, a, PlaceUse.AddrMut)
         else
-            df_walk(sm, a, DF_READ)
+            df_walk(sm, a, PlaceUse.Read)
         if p != null
             p = p.next
         a = a.next
@@ -583,7 +588,7 @@ fn df_method(sm: *Sema, e: *Expr)
     let rst: *StructDef = df_peek_struct(sm, x)
     if rst != null
         fd = sema_method_fn(sm, rst.name, e.ident)
-        if fd == null and (df_traits(sm, rst) & DF_DEREF) != 0
+        if fd == null and df_traits(sm, rst).deref
             let dfd: *FnDef = df_deref_fn(sm, rst)
             if dfd != null
                 let tst: *StructDef = sema_find_struct(sm, dfd.return_type_name)
@@ -595,15 +600,15 @@ fn df_method(sm: *Sema, e: *Expr)
     let saved: StrView = g_df_call
     if mutates
         g_df_call = e.ident
-        df_walk(sm, x, DF_MUT_CALL)
+        df_walk(sm, x, PlaceUse.MutCall)
     else
-        df_walk(sm, x, DF_READ)
+        df_walk(sm, x, PlaceUse.Read)
     g_df_call = saved
     if through == 1
         let xst: *StructDef = df_struct_of(sm, e.left)
         if xst != null
-            if mutates and (df_traits(sm, xst) & DF_DEREF_MUT) == 0
-                df_needs_mut(sm, e, xst, DF_MUT_CALL, 1)
+            if mutates and not df_traits(sm, xst).deref_mut
+                df_needs_mut(sm, e, xst, PlaceUse.MutCall, 1)
             else
                 e.left = df_step(sm, e.left, xst, mutates)
     var p: *Param = null
@@ -623,10 +628,10 @@ fn df_call_fn(sm: *Sema, e: *Expr) -> *FnDef
 fn df_walk_list(sm: *Sema, a0: *Expr)
     var a: *Expr = a0
     while a != null
-        df_walk(sm, a, DF_READ)
+        df_walk(sm, a, PlaceUse.Read)
         a = a.next
 
-fn df_walk(sm: *Sema, e: *Expr, ctx: i32)
+fn df_walk(sm: *Sema, e: *Expr, ctx: PlaceUse)
     if e == null
         return
     let k: ExprKind = e.kind
@@ -643,7 +648,7 @@ fn df_walk(sm: *Sema, e: *Expr, ctx: i32)
             if df_is_step(e) == 1
                 return
             if e.func_name.len == 0
-                df_walk(sm, e.left, DF_READ)
+                df_walk(sm, e.left, PlaceUse.Read)
                 df_args(sm, e.args, null)
                 return
             var p: *Param = null
@@ -653,41 +658,41 @@ fn df_walk(sm: *Sema, e: *Expr, ctx: i32)
             df_args(sm, e.args, p)
         ExprKind.Unary =>
             if e.op == OpKind.AddrMut
-                df_walk(sm, e.operand, DF_ADDR_MUT)
+                df_walk(sm, e.operand, PlaceUse.AddrMut)
             else
-                df_walk(sm, e.operand, DF_READ)
+                df_walk(sm, e.operand, PlaceUse.Read)
         ExprKind.Index =>
             df_walk(sm, e.left, df_down(ctx))
-            df_walk(sm, e.right, DF_READ)
+            df_walk(sm, e.right, PlaceUse.Read)
         ExprKind.Binary | ExprKind.Range =>
-            df_walk(sm, e.left, DF_READ)
-            df_walk(sm, e.right, DF_READ)
+            df_walk(sm, e.left, PlaceUse.Read)
+            df_walk(sm, e.right, PlaceUse.Read)
         ExprKind.Cast | ExprKind.Try | ExprKind.ArrayFill =>
-            df_walk(sm, e.left, DF_READ)
+            df_walk(sm, e.left, PlaceUse.Read)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
-                df_walk(sm, fi.value, DF_READ)
+                df_walk(sm, fi.value, PlaceUse.Read)
                 fi = fi.next
         ExprKind.ArrayLit =>
             df_walk_list(sm, e.args)
         ExprKind.If =>
             # An `if`'s arms bind nothing; a `match`'s arms do, and Sema's walk
             # resolves them with their bindings in scope (deref_field_expr).
-            df_walk(sm, e.left, DF_READ)
+            df_walk(sm, e.left, PlaceUse.Read)
             var arm: *MatchArm = e.args as *MatchArm
             while arm != null
                 if not arm.is_pass and arm.body != null
-                    df_walk(sm, arm.body, DF_READ)
+                    df_walk(sm, arm.body, PlaceUse.Read)
                 arm = arm.next
         ExprKind.Match =>
-            df_walk(sm, e.left, DF_READ)
+            df_walk(sm, e.left, PlaceUse.Read)
         _ => pass
 
 # An expression outside any statement: a match arm's value, walked by Sema
 # once the arm's bindings are in scope.
 pub fn deref_field_expr(sm: *Sema, e: *Expr)
-    df_walk(sm, e, DF_READ)
+    df_walk(sm, e, PlaceUse.Read)
 
 fn df_ident(name_sv: StrView, line: i32, col: i32) -> *Expr
     let id: *Expr = si_new_expr(ExprKind.Ident, line, col)
@@ -716,9 +721,9 @@ fn df_store(sm: *Sema, stmt: *Stmt, t: *Expr, compound: i32)
     g_df_changed = 0
     g_df_once = compound
     if compound == 1
-        df_walk(sm, t, DF_COMPOUND)
+        df_walk(sm, t, PlaceUse.Compound)
     else
-        df_walk(sm, t, DF_STORE)
+        df_walk(sm, t, PlaceUse.Store)
     g_df_once = 0
     if g_df_changed > 0
         stmt.kind = StmtKind.Assign
@@ -726,7 +731,7 @@ fn df_store(sm: *Sema, stmt: *Stmt, t: *Expr, compound: i32)
         stmt.assign_target = strview_empty()
         if compound == 1
             stmt.assign_value.left = t
-    df_walk(sm, stmt.assign_value, DF_READ)
+    df_walk(sm, stmt.assign_value, PlaceUse.Read)
 
 fn df_is_compound(v: *Expr) -> i32
     (v != null and v.kind == ExprKind.Binary and v.left != null) as i32
@@ -740,10 +745,10 @@ pub fn deref_field_stmt(sm: *Sema, stmt: *Stmt)
     let v: *Expr = stmt.assign_value
     match k
         StmtKind.VarDecl | StmtKind.TupleDecl =>
-            df_walk(sm, stmt.var_init, DF_READ)
+            df_walk(sm, stmt.var_init, PlaceUse.Read)
         StmtKind.Assign =>
             if stmt.assign_target.len > 0
-                df_walk(sm, v, DF_READ)
+                df_walk(sm, v, PlaceUse.Read)
                 return
             let t: *Expr = stmt.if_cond
             var compound: i32 = 0
@@ -751,11 +756,11 @@ pub fn deref_field_stmt(sm: *Sema, stmt: *Stmt)
                 compound = 1
             g_df_once = compound
             if compound == 1
-                df_walk(sm, t, DF_COMPOUND)
+                df_walk(sm, t, PlaceUse.Compound)
             else
-                df_walk(sm, t, DF_STORE)
+                df_walk(sm, t, PlaceUse.Store)
             g_df_once = 0
-            df_walk(sm, v, DF_READ)
+            df_walk(sm, v, PlaceUse.Read)
         StmtKind.LocalFieldAssign =>
             var t: *Expr = null
             var compound: i32 = 0
@@ -790,19 +795,19 @@ pub fn deref_field_stmt(sm: *Sema, stmt: *Stmt)
                 compound = 1
             df_store(sm, stmt, t, compound)
         StmtKind.IndexAssign =>
-            df_walk(sm, stmt.while_cond, DF_READ)
-            df_walk(sm, v, DF_READ)
+            df_walk(sm, stmt.while_cond, PlaceUse.Read)
+            df_walk(sm, v, PlaceUse.Read)
         StmtKind.Return =>
-            df_walk(sm, stmt.return_value, DF_READ)
+            df_walk(sm, stmt.return_value, PlaceUse.Read)
         StmtKind.Expr =>
-            df_walk(sm, stmt.expr, DF_READ)
+            df_walk(sm, stmt.expr, PlaceUse.Read)
         StmtKind.If | StmtKind.Match | StmtKind.Assert =>
-            df_walk(sm, stmt.if_cond, DF_READ)
+            df_walk(sm, stmt.if_cond, PlaceUse.Read)
         StmtKind.While =>
-            df_walk(sm, stmt.while_cond, DF_READ)
+            df_walk(sm, stmt.while_cond, PlaceUse.Read)
         StmtKind.For =>
-            df_walk(sm, stmt.for_start, DF_READ)
-            df_walk(sm, stmt.for_end, DF_READ)
+            df_walk(sm, stmt.for_start, PlaceUse.Read)
+            df_walk(sm, stmt.for_end, PlaceUse.Read)
         _ => pass
 
 # ----------------------------------------------------------------------------

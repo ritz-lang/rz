@@ -1,6 +1,6 @@
 # bool_kind.ritz - the emitter's bool kind of an expression (LARB R4)
 #
-# What an expression is, as far as `bool` cares (BK_*, bool_check.ritz), read
+# What an expression is, as far as `bool` cares (BoolKind, bool_check.ritz), read
 # off the emitter's own state mid-lowering: its LocalVar scope, get_expr_type
 # and the receiver resolution the lowering uses.  Codegen reads it (a bool
 # local's i1 store, print's `true` / `false`, a match scrutinee's binding).
@@ -22,12 +22,12 @@ import ast_query          # NEEDS_DROP
 import emitter_core
 import emitter_types   # type inference moved out of emitter_core
 import array_len       # fixed_array_len: `xs.len` of an `[N]T` is an integer
-import bool_check          # BK_*, bk_of_type, bk_tagged_payload
+import bool_check          # bk_of_type, bk_tagged_payload
 import interp_text         # interp_split_literal: the print builtins
 import text_bridge         # unnamed
 import ritzlib.option
 
-fn bk_name(s: *EmitterState, name_sv: StrView) -> i32
+fn bk_name(s: *EmitterState, name_sv: StrView) -> BoolKind
     var len: i32 = name_sv.len as i32
     let ce: *ConstEntry = find_const_entry(s, name_sv)
     if ce != null
@@ -36,21 +36,21 @@ fn bk_name(s: *EmitterState, name_sv: StrView) -> i32
     if idx >= 0
         let loc: *LocalVar = local_at(s, idx)
         if loc.is_bool
-            return BK_BOOL
+            return BoolKind.Bool
         if lv_bk_ptr(loc)
-            return BK_PTR
+            return BoolKind.Ptr
         if lv_bk_unsure(loc)
-            return BK_UNSURE
+            return BoolKind.Unsure
         return bk_of_type(lv_var_type(loc), lv_name(loc))
     let g: *GlobalVarDef = find_global(s, name_sv)
     if g != null
         return bk_of_type(g.var_type, g.type_name)
     if find_fn(s, name_sv) != null
-        return BK_PTR
-    BK_UNSURE
+        return BoolKind.Ptr
+    BoolKind.Unsure
 
 # What `name[i]` is, for a local or global `name`.
-pub fn bk_element(s: *EmitterState, name_sv: StrView) -> i32
+pub fn bk_element(s: *EmitterState, name_sv: StrView) -> BoolKind
     var len: i32 = name_sv.len as i32
     # through a pointer or reference, the buffer's element.
     let through: TypeKind = through_named_elem(s, name_sv)
@@ -68,16 +68,16 @@ pub fn bk_element(s: *EmitterState, name_sv: StrView) -> i32
                     return bk_of_type(lv_pointee_array_elem_type(loc), lv_name(loc))
                 return bk_of_type(lv_pointee_type(loc), lv_name(loc))
             _ => pass
-        return BK_UNSURE
+        return BoolKind.Unsure
     let g: *GlobalVarDef = find_global(s, name_sv)
     if g == null
         # `KS[i]` of `const KS: [N]T` takes its element T from
         # the ConstEntry, as Sema's sbk_element does.  get_expr_type guessed
-        # an i64 for a struct element, so a `const [N]StrView` was BK_INT.
+        # an i64 for a struct element, so a `const [N]StrView` was BoolKind.Int.
         let ce: *ConstEntry = find_const_entry(s, name_sv)
         if ce != null and ce.const_type == TypeKind.Array
             return bk_of_type(ce.array_elem_type, ce.array_elem_type_name)
-        return BK_UNSURE
+        return BoolKind.Unsure
     # `g[i]` of a `[T]` global is a T, as the emitter reads it.
     if is_span_global(g)
         return bk_of_type(span_global_elem(g), span_global_elem_name(g))
@@ -87,11 +87,11 @@ pub fn bk_element(s: *EmitterState, name_sv: StrView) -> i32
         TypeKind.Ptr =>
             return bk_of_type(g.pointee_type, g.type_name)
         _ => pass
-    BK_UNSURE
+    BoolKind.Unsure
 
-fn bk_index(s: *EmitterState, e: *Expr) -> i32
+fn bk_index(s: *EmitterState, e: *Expr) -> BoolKind
     if e.right != null and e.right.kind == ExprKind.Range
-        return BK_PTR
+        return BoolKind.Ptr
     # a full-rank `x[i][j]` over an N-D `[N][M]T` (local, global
     # or field) is its leaf T.  Its base is an index, not a name, so it fell to
     # get_expr_type's i64 and `x[1][1] = true` was "cannot use bool as an
@@ -110,8 +110,8 @@ fn bk_index(s: *EmitterState, e: *Expr) -> i32
     let base: *Expr = e.left
     match base.kind
         ExprKind.Ident =>
-            let k: i32 = bk_element(s, base.ident)
-            if k != BK_UNSURE
+            let k: BoolKind = bk_element(s, base.ident)
+            if k != BoolKind.Unsure
                 return k
         ExprKind.Member =>
             let f: *StructField = member_field_def(s, base)
@@ -119,27 +119,27 @@ fn bk_index(s: *EmitterState, e: *Expr) -> i32
                 if f.field_type == TypeKind.Array
                     return bk_of_type(f.array_elem_type, f.array_elem_type_name)
                 if f.field_type == TypeKind.Ptr and get_member_pointee_type_exact(s, base) == TypeKind.Bool
-                    return BK_BOOL
+                    return BoolKind.Bool
         _ => pass
     bk_of_type(expr_slot_ty(e), strview_empty())
 
 # The first arm with a value: a `return` arm has none, and ritz0's phi skips it.
-fn bk_arms(s: *EmitterState, arms: *MatchArm) -> i32
+fn bk_arms(s: *EmitterState, arms: *MatchArm) -> BoolKind
     var arm: *MatchArm = arms
     while arm != null
         if not arm.is_pass and arm.body != null
-            let k: i32 = bool_kind(s, arm.body)
-            if k != BK_UNSURE
+            let k: BoolKind = bool_kind(s, arm.body)
+            if k != BoolKind.Unsure
                 return k
         arm = arm.next
-    BK_UNSURE
+    BoolKind.Unsure
 
 # What `e?` or `e.unwrap()` gives, for `e` an Option or Result.
-fn bk_payload_of(s: *EmitterState, e: *Expr) -> i32
+fn bk_payload_of(s: *EmitterState, e: *Expr) -> BoolKind
     var name: StrView = strview_empty()
     bk_receiver(s, e, @name)
     if name.ptr == null or name.len <= 0 or not is_tagged_enum_type(name)
-        return BK_UNSURE
+        return BoolKind.Unsure
     bk_tagged_payload(name, 0)
 
 # The fn a method call dispatches to, or null.
@@ -158,19 +158,19 @@ fn bk_method_recv(s: *EmitterState, e: *Expr) -> StrView
         return strview_empty()
     tn
 
-fn bk_method(s: *EmitterState, e: *Expr) -> i32
+fn bk_method(s: *EmitterState, e: *Expr) -> BoolKind
     if e.ident.eq("is_some") or e.ident.eq("is_none")
-        return BK_BOOL
+        return BoolKind.Bool
     if e.ident.eq("is_ok") or e.ident.eq("is_err")
-        return BK_BOOL
+        return BoolKind.Bool
     # The carrier's own methods hand back its payload.
     if e.ident.eq("unwrap") or e.ident.eq("unwrap_or")
-        let pk: i32 = bk_payload_of(s, e.left)
-        if pk != BK_UNSURE
+        let pk: BoolKind = bk_payload_of(s, e.left)
+        if pk != BoolKind.Unsure
             return pk
     let tn: StrView = bk_method_recv(s, e)
     if bk_is_strview_as_bytes(tn, e)
-        return BK_OTHER
+        return BoolKind.Other
     let fd: *FnDef = bk_method_def(s, e)
     if fd == null
         return bk_span_builtin(tn, e)
@@ -179,22 +179,22 @@ fn bk_method(s: *EmitterState, e: *Expr) -> i32
 # A `Span<T>` method no FnDef defines, lowered by the emitter itself
 # (try_emit_len_builtin, try_emit_span_builtin): `len` an i64, `is_empty` a
 # bool, `ptr` a pointer, `slice` a span.  A `[u8]` that is no
-# StrView reaches these, not `impl StrView`'s.  BK_UNSURE for anything else.
-fn bk_span_builtin(tn: StrView, e: *Expr) -> i32
+# StrView reaches these, not `impl StrView`'s.  BoolKind.Unsure for anything else.
+fn bk_span_builtin(tn: StrView, e: *Expr) -> BoolKind
     if not tn.starts_with("Span$")
-        return BK_UNSURE
+        return BoolKind.Unsure
     if e.args == null
         if e.ident.eq("len")
-            return BK_INT
+            return BoolKind.Int
         if e.ident.eq("is_empty")
-            return BK_BOOL
+            return BoolKind.Bool
         if e.ident.eq("ptr")
-            return BK_PTR
+            return BoolKind.Ptr
     if e.ident.eq("slice")
-        return BK_OTHER
-    BK_UNSURE
+        return BoolKind.Other
+    BoolKind.Unsure
 
-fn bk_call(s: *EmitterState, e: *Expr) -> i32
+fn bk_call(s: *EmitterState, e: *Expr) -> BoolKind
     # A call through a local: its signature, not a fn of that name.
     if e.func_name.len > 0
         let idx: i32 = find_local_idx(s, e.func_name).unwrap_or(-1)
@@ -202,22 +202,22 @@ fn bk_call(s: *EmitterState, e: *Expr) -> i32
             let loc: *LocalVar = local_at(s, idx)
             if lv_fn_sig(loc) != null
                 return bk_of_fn(lv_fn_sig(loc))
-            return BK_UNSURE
+            return BoolKind.Unsure
     if mem_builtin_id(e.func_name) != 0
         return bk_of_type(expr_slot_ty(e), strview_empty())
     # A print builtin's value is errno_check's Result (Sema's sbk_call too).
     if interp_split_literal(e).is_some()
         let check: *FnDef = find_fn(s, print_result_fn())
         if check == null or not is_print_value_call(e)
-            return BK_UNSURE
+            return BoolKind.Unsure
         return bk_of_fn(check)
     # needs_drop<T>() is a compile-time bool intrinsic (LANGUAGE_SPEC §7.10),
     # not a fn for find_call_fn to find.
     if e.func_name.eq(NEEDS_DROP)
-        return BK_BOOL
+        return BoolKind.Bool
     let fd: *FnDef = find_call_fn(s, e)
     if fd == null
-        return BK_UNSURE
+        return BoolKind.Unsure
     bk_of_fn(fd)
 
 # The struct a method call returns, or empty; reaches a method on a call result.
@@ -281,9 +281,9 @@ fn bk_receiver(s: *EmitterState, e: *Expr, out: *StrView)
                 if resolved.ptr == null and e.kind == ExprKind.Method
                     *out = bk_method_return_name(s, e)
 
-fn bk_member(s: *EmitterState, e: *Expr) -> i32
+fn bk_member(s: *EmitterState, e: *Expr) -> BoolKind
     if e.ident.eq("len") and fixed_array_len(s, e.left).is_some()
-        return BK_INT
+        return BoolKind.Int
     var f: *StructField = member_field_def(s, e)
     # `colors.ON`: a const reached through its module.
     if f == null and e.left.kind == ExprKind.Ident and find_local_idx(s, e.left.ident).is_none()
@@ -294,58 +294,58 @@ fn bk_member(s: *EmitterState, e: *Expr) -> i32
         var name: StrView = strview_empty()
         bk_receiver(s, e.left, @name)
         if name.ptr == null or name.len <= 0
-            return BK_UNSURE
+            return BoolKind.Unsure
         let st: *StructDef = find_struct(s, name)
         if st == null
-            return BK_UNSURE
+            return BoolKind.Unsure
         let idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
         if idx < 0
-            return BK_UNSURE
+            return BoolKind.Unsure
         f = get_field_type(st, idx)
     bk_of_type(f.field_type, f.field_type_name)
 
-# What `e` is, or BK_UNSURE.  See the header.
-pub fn bool_kind(s: *EmitterState, e: *Expr) -> i32
+# What `e` is, or BoolKind.Unsure.  See the header.
+pub fn bool_kind(s: *EmitterState, e: *Expr) -> BoolKind
     if e == null
-        return BK_UNSURE
+        return BoolKind.Unsure
     let k: ExprKind = e.kind
     match k
         ExprKind.IntLit =>
             if e.lit_kind == LIT_TRUE or e.lit_kind == LIT_FALSE
-                return BK_BOOL
+                return BoolKind.Bool
             if e.lit_kind == LIT_PASS
-                return BK_UNSURE
-            return BK_INT
+                return BoolKind.Unsure
+            return BoolKind.Int
         ExprKind.CharLit =>
-            return BK_INT
+            return BoolKind.Int
         ExprKind.FloatLit =>
-            return BK_FLOAT
+            return BoolKind.Float
         ExprKind.CstringLit | ExprKind.NilLit =>
-            return BK_PTR
+            return BoolKind.Ptr
         ExprKind.StringLit | ExprKind.StructLit | ExprKind.ArrayLit | ExprKind.ArrayFill =>
-            return BK_OTHER
+            return BoolKind.Other
         ExprKind.Ident =>
             return bk_name(s, e.ident)
         ExprKind.Binary =>
             if op_is_cmp_or_logic(e.op)
-                return BK_BOOL
-            let l: i32 = bool_kind(s, e.left)
-            let r: i32 = bool_kind(s, e.right)
-            if l == BK_BOOL or r == BK_BOOL
-                return BK_BAD
+                return BoolKind.Bool
+            let l: BoolKind = bool_kind(s, e.left)
+            let r: BoolKind = bool_kind(s, e.right)
+            if l == BoolKind.Bool or r == BoolKind.Bool
+                return BoolKind.Bad
             if op_is_bitwise(e.op)
-                return BK_INT
+                return BoolKind.Int
             return bk_arithmetic(l, r)
         ExprKind.Unary =>
             match e.op
                 OpKind.Not =>
-                    return BK_BOOL
+                    return BoolKind.Bool
                 OpKind.Addr | OpKind.AddrMut =>
-                    return BK_PTR
+                    return BoolKind.Ptr
                 OpKind.Neg | OpKind.BitNot =>
-                    let o: i32 = bool_kind(s, e.operand)
-                    if o == BK_BOOL
-                        return BK_BAD
+                    let o: BoolKind = bool_kind(s, e.operand)
+                    if o == BoolKind.Bool
+                        return BoolKind.Bad
                     return o
                 _ => pass
             # `*h` of an integer or `bool` borrow `h:& T` is `h`.
@@ -367,12 +367,12 @@ pub fn bool_kind(s: *EmitterState, e: *Expr) -> i32
         ExprKind.Try =>
             return bk_payload_of(s, e.left)
         _ => pass
-    BK_UNSURE
+    BoolKind.Unsure
 
 # The local just added is a pattern's binding, of kind `k`.  Its slot is an i64
 # whatever the value is, so TypeKind.I64 says nothing.
-pub fn bool_note_binding(s: *EmitterState, k: i32)
+pub fn bool_note_binding(s: *EmitterState, k: BoolKind)
     let loc: *LocalVar = local_at(s, (s.fcx.locals.len() as i32) - 1)
-    loc.is_bool = k == BK_BOOL
-    lv_set_bk_unsure(loc, (k != BK_BOOL and k != BK_INT) as i32)
-    lv_set_bk_ptr(loc, (k == BK_PTR) as i32)
+    loc.is_bool = k == BoolKind.Bool
+    lv_set_bk_unsure(loc, (k != BoolKind.Bool and k != BoolKind.Int) as i32)
+    lv_set_bk_ptr(loc, (k == BoolKind.Ptr) as i32)

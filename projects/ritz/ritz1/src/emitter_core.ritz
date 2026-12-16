@@ -68,9 +68,10 @@ struct NarrowDecl
 #
 # `off` is an offset into s.ir.out, i.e. into the function body being emitted.
 # It is shifted when splice_entry_allocas inserts the entry-block buffer.
-const DLOAD_PENDING: i32 = 0
-const DLOAD_KEEP: i32 = 1
-const DLOAD_DROPPED: i32 = 2
+pub enum DeferredLoadState
+    Pending     # held: not yet paired with a store, kept or dropped
+    Keep        # written back at `off`
+    Dropped     # replaced by a copy call, or a dead load
 
 struct DeferredLoad
     reg: i32          # the load's result register (already burned)
@@ -78,7 +79,7 @@ struct DeferredLoad
     src_reg: i32      # `ptr %.N` source, or -1 when it is a named global
     src_name: StrView     # `ptr @<name>` source when src_reg < 0
     ty: StrView          # the struct type name, internal (pre-emit_name) spelling
-    state: i32
+    state: DeferredLoadState
     used: i32         # 1 once the IR referenced the register as an operand
 
 # A fn's debug scope (its DISubprogram) and one statement's line.  The IR
@@ -98,14 +99,25 @@ struct DbgLoc
 # The metadata nodes every module opens with: the compile unit, its file,
 # the subroutine type and its empty type list, and the two module flags
 # (Dwarf Version 5, Debug Info Version 3).  Fn and location records are
-# numbered from DBG_FIRST_ID as they are emitted.
-const DBG_CU_ID: i32 = 0
-const DBG_FILE_ID: i32 = 1
-const DBG_SUBROUTINE_TYPE_ID: i32 = 2
-const DBG_EMPTY_ID: i32 = 3
-const DBG_FLAG_DWARF_ID: i32 = 4
-const DBG_FLAG_DEBUG_ID: i32 = 5
-const DBG_FIRST_ID: i32 = 6
+# numbered from DbgNode.first_record_id() as they are emitted.  A variant's
+# value is its `!N`.
+pub enum DbgNode: i32
+    Cu = 0
+    File = 1
+    SubroutineType = 2
+    Empty = 3
+    FlagDwarf = 4
+    FlagDebug = 5
+
+impl DbgNode
+    # The node's `!N`.
+    pub fn id(self: DbgNode) -> i32
+        self as i32
+
+    # The id of the first fn or location record: the one after the last
+    # fixed node.
+    pub fn first_record_id() -> i32
+        DbgNode.FlagDebug.id() + 1
 
 # The module's IR as it is written: the output String and its
 # entry-block redirect, the deferred loads, and the per-module sets of what
@@ -166,13 +178,8 @@ struct IrBuf
     assert_helpers_used: i32
     assert_site_used: i32
     assert_file_str: i32
-    # Freestanding stops: PSTOP_* bits.  emit_module sets
-    # PSTOP_FREESTANDING from `--target` (a kernel's traps and failing
-    # asserts stop through ritz_platform_fatal, never an exit syscall); each
-    # such call sets PSTOP_USED, and emit_platform_hooks sets PSTOP_DEFINED
-    # when it defines the weak hook, so the module tail declares it only
-    # when needed (emit_platform_fatal_decl).
-    platform_stop: i32
+    # Freestanding stops (PlatformStop).
+    platform_stop: PlatformStop
     # Source-line metadata for debuggers.  dbg_on is 1 once the module's
     # compile unit is live; dbg_scope_id / dbg_loc_id are the DISubprogram
     # and DILocation an instruction carries, and dbg_line / dbg_col are
@@ -317,7 +324,7 @@ struct FnCtx
     #                the array-scan fallback when the map points to a stale
     #                (idx >= (s.fcx.locals.len() as i32)) or name-mismatched entry.
     local_map: HashMapI64
-    match_scrut_kind: i32   # BK_* of the scrutinee of the match being emitted
+    match_scrut_kind: BoolKind   # the scrutinee of the match being emitted
     match_scrut_int: TypeKind    # its integer type kind, or 0
     match_scrut_str: i32    # 1 when it is a StrView, which string arms compare
     match_binds: PayloadBind    # how the match being emitted binds its payloads
@@ -345,15 +352,15 @@ struct FnCtx
     narrow_decl_overflow: i32
     # Assert lowering (emit_assert_stmt, emitter_print.ritz;
     # IrBuf has the module-tail half).
-    # fn_assert_kind: ASSERT_FN_* of the fn being emitted, set by emit_fn /
+    # fn_assert_kind: the fn being emitted's, set by emit_fn /
     # emit_impl_method.
     # assert_cap_*: emit_expr_binary records the i64 operand registers of
     # the comparison assert_cap_expr (assert_cap_ok = 1 once it has).
-    fn_assert_kind: i32
-    # X86F_* bits: the ISA-extension intrinsics this fn's body
-    # calls, set by add_extern as each is named; tag_intrinsic_target_features
+    fn_assert_kind: AssertFnKind
+    # What the ISA-extension intrinsics this fn's body calls need, noted by
+    # add_extern as each is named; tag_intrinsic_target_features
     # (emitter.ritz) turns them into the define line's "target-features".
-    x86_features: i32
+    x86_features: X86Features
     assert_cap_expr: *Expr
     assert_cap_ok: i32
     assert_cap_l: i32
@@ -459,10 +466,14 @@ struct EmitTable
     # `@a` of an array as the Span slot's value (coerce_array_to_span).
     span_of_array: fn(*EmitterState, *Expr, i32, StrView) -> i32
 
-# EmitterState.platform_stop bits.
-pub const PSTOP_FREESTANDING: i32 = 1
-pub const PSTOP_USED: i32 = 2
-pub const PSTOP_DEFINED: i32 = 4
+# How a module stops on a trap or a failing assert (IrBuf.platform_stop).
+# A freestanding one (a kernel's) calls ritz_platform_fatal, never an exit
+# syscall; the module tail declares that hook only when a stop used it and
+# emit_platform_hooks did not define it (emit_platform_fatal_decl).
+pub struct PlatformStop
+    freestanding: bool    # from `--target`, set by emit_module
+    used: bool            # a stop called ritz_platform_fatal
+    defined: bool         # emit_platform_hooks defined the weak hook
 
 # True when this module is compiled for Harland. Linux, the default, is
 # the other hosted target. A freestanding stop uses ritz_platform_fatal
@@ -945,7 +956,7 @@ impl EmitterState
         match reg_operand_of(self, text)
             None => emit_sv(self, text)
             Some(reg) =>
-                let kind: i32 = reg_operand_kind(self)
+                let kind: RegOperand = reg_operand_kind(self)
                 dload_note_use(self, reg)
                 out_append(self, text)
                 reg_operand_after(self, reg, kind)
@@ -1133,32 +1144,32 @@ pub fn emitter_error_file() -> StrView
 pub fn emitter_current_fn() -> *FnDef
     g_emit_fn
 
-# EmitterState.fn_assert_kind: where `assert` may appear.
-const ASSERT_FN_PLAIN: i32 = 0    # not allowed
-const ASSERT_FN_TEST: i32 = 1     # [[test]]: records call sites for helpers
-const ASSERT_FN_HELPER: i32 = 2   # [[test_helper]]: reports the test's call site
+# The fn being emitted, to `assert` (FnCtx.fn_assert_kind).
+pub enum AssertFnKind
+    Plain       # not allowed
+    Test        # [[test]]: records call sites for helpers
+    Helper      # [[test_helper]]: reports the test's call site
 
 # What a register operand about to be written means to the packed-align
-# tracking: REG_PLAIN, or after a `, ptr ` the base of a
-# getelementptr (REG_GEP_BASE) or the pointer of a load/store (REG_ACCESS_PTR).
-# Decided from the line before the register: its `%.` is already written,
-# its digits are not.
-fn reg_operand_kind(s: *EmitterState) -> i32
+# tracking.  Decided from the line before the register: its `%.` is already
+# written, its digits are not.
+fn reg_operand_kind(s: *EmitterState) -> RegOperand
     let whole: StrView = packed_line(s)
     reg_operand_kind_of(whole.take(whole.len - 2))
 
 # After `%.reg` is written: a packed-derived register keeps its provenance
 # through a GEP and is accessed `align 1`.
-fn reg_operand_after(s: *EmitterState, reg: i32, kind: i32)
-    if kind == REG_PLAIN or not packed_marked(s, reg)
+fn reg_operand_after(s: *EmitterState, reg: i32, kind: RegOperand)
+    if not packed_marked(s, reg)
         return
-    if kind == REG_GEP_BASE
-        # `getelementptr ... ptr %.reg`: the result inherits provenance.
-        match packed_gep_dst(s)
-            Some(n) => packed_mark(s, n)
-            None => pass
-    else
-        out_append(s, ", align 1")
+    match kind
+        Plain => pass
+        GepBase =>
+            # `getelementptr ... ptr %.reg`: the result inherits provenance.
+            match packed_gep_dst(s)
+                Some(n) => packed_mark(s, n)
+                None => pass
+        AccessPtr => out_append(s, ", align 1")
 
 # The register `text` names when it is the digits of a register operand, i.e.
 # the IR so far ends in `%.`; else None.
@@ -1199,7 +1210,7 @@ fn dload_note_use(s: *EmitterState, reg: i32)
     var i: i32 = 0
     while i < (s.ir.dloads.len() as i32)
         let r: *DeferredLoad = s.ir.dloads.get_ptr(i as i64)
-        if r.state != DLOAD_DROPPED and r.reg == reg
+        if r.state != DeferredLoadState.Dropped and r.reg == reg
             r.used = 1
             return
         i += 1
@@ -1267,7 +1278,7 @@ pub fn dload_add(s: *EmitterState, reg: i32, ty: StrView, src_reg: i32, src_name
     r.src_reg = src_reg
     r.src_name = emit_keep(src_name)
     r.ty = emit_keep(ty)
-    r.state = DLOAD_PENDING
+    r.state = DeferredLoadState.Pending
     r.used = 0
     let _: bool = s.ir.dloads.push(r)
 
@@ -1290,17 +1301,17 @@ pub fn splice_deferred_struct_loads(s: *EmitterState)
     var j: i32 = 0
     while j < (s.ir.dloads.len() as i32)
         let r: *DeferredLoad = s.ir.dloads.get_ptr(j as i64)
-        if r.state == DLOAD_PENDING
+        if r.state == DeferredLoadState.Pending
             if r.used == 0
-                r.state = DLOAD_DROPPED
+                r.state = DeferredLoadState.Dropped
             else
-                r.state = DLOAD_KEEP
+                r.state = DeferredLoadState.Keep
         j += 1
     var i: i32 = 0
     var shift: i64 = 0
     while i < (s.ir.dloads.len() as i32)
         let r: *DeferredLoad = s.ir.dloads.get_ptr(i as i64)
-        if r.state == DLOAD_KEEP
+        if r.state == DeferredLoadState.Keep
             # Render through the ordinary emitters into a scratch buffer, so
             # the line is spelled exactly as the load site spells it.
             var line: String = string_new()
@@ -2328,27 +2339,32 @@ pub fn namelist_count(l: *NameList) -> i32
 pub fn namelist_view(l: *NameList, i: i32) -> StrView
     l.items.get(i as i64)
 
-# EmitterState.fcx.x86_features bits: the CPU feature
-# an x86 intrinsic the fn calls needs (llvm.x86.sse2.* is baseline: none).
-pub const X86F_AES: i32 = 1
-pub const X86F_PCLMUL: i32 = 2
-pub const X86F_SHA: i32 = 4
+# The CPU features the x86 intrinsics a fn calls need (FnCtx.x86_features);
+# llvm.x86.sse2.* is baseline and needs none.
+pub struct X86Features
+    aes: bool
+    pclmul: bool
+    sha: bool
 
-# The X86F_* bit intrinsic `name` needs, or 0.
-fn x86_feature_of(name: StrView) -> i32
-    if not name.starts_with("llvm.x86.")
-        return 0
-    if name.starts_with("llvm.x86.sha")
-        return X86F_SHA
-    if name.starts_with("llvm.x86.aesni.")
-        return X86F_AES
-    if name.starts_with("llvm.x86.pclmulqdq")
-        return X86F_PCLMUL
-    0
+impl X86Features
+    pub fn none() -> X86Features
+        X86Features { aes: false, pclmul: false, sha: false }
+
+    pub fn any(self: @X86Features) -> bool
+        self.aes or self.pclmul or self.sha
+
+    # The fn calls the intrinsic `name`: add the feature it needs.
+    pub fn note(self: @&X86Features, name: StrView)
+        if name.starts_with("llvm.x86.sha")
+            self.sha = true
+        else if name.starts_with("llvm.x86.aesni.")
+            self.aes = true
+        else if name.starts_with("llvm.x86.pclmulqdq")
+            self.pclmul = true
 
 pub fn add_extern(s: *EmitterState, name_sv: StrView)
     # Before the already-registered return: every fn calling it needs the bit.
-    s.fcx.x86_features = s.fcx.x86_features | x86_feature_of(name_sv)
+    s.fcx.x86_features.note(name_sv)
     if namelist_find(@s.ir.externs, name_sv).is_some()
         return  # Already registered
     # Own a copy: the caller's view may be over a stack buffer.

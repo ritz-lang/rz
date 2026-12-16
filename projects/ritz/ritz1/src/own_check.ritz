@@ -93,32 +93,33 @@ import compile_arena  # compile_new: the checker's state, a fn's OwnedBinds
 const OC_INIT_CAP: i32 = 16
 # Deeper than any real struct nesting; stops a malformed recursive type.
 const OC_MAX_DEPTH: i32 = 32
-# OcState.match_scrut for a match that owns nothing.
-const OC_MATCH_LENT: i32 = 0 - 2
+# What the match being walked owns.
+enum MatchScrut
+    Untracked     # no match, or one whose scrutinee is not move-only
+    Lent          # a match that owns nothing: its payload bindings are lent
+    Owned(i32)    # a scrutinee it moved: that binding's index in `live`
 
 # Loop move-check events: one LoopEvent, whose fields are kind, id and depth,
 # then a..f.  `id` is the binding's identity and `depth` the loop nesting depth.
-# Loop entry: a = shadow before, b = moved, c:d = its move, e = fmoved,
-# f = fshadow before.
-const OC_EV_SAVE: i32 = 1
-# A use while shadowed: a = 1 for a borrow + 2 when the whole binding was
-# shadowed, c:d = where, e = the paths it would be using moved (fshadow bits),
-# b:f = the `defer` it is in (0:0 for none), where it is reported.
-const OC_EV_USE: i32 = 2
-# `continue` / `break` with it (partly) moved: b = moved, c:d = the move,
-# e = fmoved.
-const OC_EV_HEAD: i32 = 3
-const OC_EV_BREAK: i32 = 4
+enum LoopEventKind
+    # Loop entry: a = shadow before, b = moved, c:d = its move, e = fmoved,
+    # f = fshadow before.
+    Save
+    # A use while shadowed: a = 1 for a borrow + 2 when the whole binding was
+    # shadowed, c:d = where, e = the paths it would be using moved (fshadow
+    # bits), b:f = the `defer` it is in (0:0 for none), where it is reported.
+    Use
+    # `continue` (Head) / `break` (Break) with it (partly) moved: b = moved,
+    # c:d = the move, e = fmoved.
+    Head
+    Break
 
 
-# A block on the hook stack: one that is a block for the move check (its own
-# scope), or one that isn't: the fn body, held by own_check_begin_fn's scope,
-# whose end is the fn's `ret`; an `unsafe` block, whose bindings are the
-# enclosing block's.
-const OC_BLOCK_NONE: i32 = 0
-const OC_BLOCK_SCOPE: i32 = 1
-const OC_BLOCK_BODY: i32 = 2
-const OC_BLOCK_UNSAFE: i32 = 3
+# A block on the hook stack.
+enum OcBlock
+    Scope     # a block for the move check: its own scope
+    Body      # the fn body, held by own_check_begin_fn's scope; its end is the fn's `ret`
+    Unsafe    # an `unsafe` block, whose bindings are the enclosing block's
 
 # A binding that owns a value of a move-only type.
 pub struct OcBind
@@ -150,7 +151,7 @@ struct OcLent
     name: StrView
 
 struct LoopEvent
-    kind: i32
+    kind: LoopEventKind
     id: i32
     depth: i32
     a: i32
@@ -205,7 +206,7 @@ struct OcState
     # flat `*i32` of columns with a count and a `_cap`).
     loop_ev: Vec<LoopEvent>
     fm_loc: Vec<FieldMove>
-    match_scrut: i32
+    match_scrut: MatchScrut
     defer_stmts: Vec<*Stmt>
     cur_defer: *Stmt
     in_ret: i32
@@ -215,13 +216,14 @@ struct OcState
     lent: Vec<OcLent>
     # The hook stack: block kinds, and the saved state of the `if`s, arms,
     # matches and loops being walked.
-    blocks: Vec<i32>
+    blocks: Vec<OcBlock>
     saved: Vec<i64>
+    scruts: Vec<MatchScrut>   # the enclosing matches' match_scrut
     # The hook stack's snapshots: an `if`'s states before and after its
     # then-arm, the arms' state before them and the join of those that fall
     # through.
     snaps: Vec<OcSnap>
-    body_pending: i32    # the kind the next statement list is (OC_BLOCK_*), or 0
+    body_pending: Option<OcBlock>    # the kind the next statement list is
     # How many diagnostics oc_out holds (own_check_flush).
     errors: i32
     # the instance whose instantiation notes the last error
@@ -241,8 +243,9 @@ fn oc() -> *OcState
     let o: *OcState = compile_new<OcState>()
     OC_STATE = o
     o.loop_base = 0 - 1
-    o.match_scrut = 0 - 1
+    o.match_scrut = MatchScrut.Untracked
     o.has_drop = 0 - 1
+    o.body_pending = None
     o
 
 fn oc_live_at(o: *OcState, i: i32) -> *OcBind
@@ -251,7 +254,7 @@ fn oc_live_at(o: *OcState, i: i32) -> *OcBind
 fn oc_ev_at(o: *OcState, i: i32) -> *LoopEvent
     o.loop_ev.get_ptr(i as i64)
 
-fn oc_ev_push(o: *OcState, kind: i32, id: i32, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32)
+fn oc_ev_push(o: *OcState, kind: LoopEventKind, id: i32, a: i32, b: i32, c: i32, d: i32, e: i32, f: i32)
     var ev: LoopEvent
     ev.kind = kind
     ev.id = id
@@ -318,13 +321,13 @@ fn oc_save(o: *OcState, v: i64)
 fn oc_restore_saved(o: *OcState) -> i64
     o.saved.pop()
 
-fn oc_block_push(o: *OcState, kind: i32)
+fn oc_block_push(o: *OcState, kind: OcBlock)
     let _: bool = o.blocks.push(kind)
 
-fn oc_block_pop(o: *OcState) -> i32
+fn oc_block_pop(o: *OcState) -> Option<OcBlock>
     if o.blocks.len() == 0
-        return OC_BLOCK_NONE
-    o.blocks.pop()
+        return None
+    Some(o.blocks.pop())
 
 # --- Diagnostics (buffered) ----------------------------------------------------------
 
@@ -832,7 +835,7 @@ fn oc_note_use_ev(o: *OcState, id: i32, a: i32, line: i32, col: i32, fs: i32)
     if d != null
         dl = d.span.line
         dc = d.span.col
-    oc_ev_push(o, OC_EV_USE, id, a, dl, line, col, fs, dc)
+    oc_ev_push(o, LoopEventKind.Use, id, a, dl, line, col, fs, dc)
 
 # A use of an unmoved binding inside a loop: if the binding is shadowed,
 # record the use for oc_loop_exit.
@@ -1387,17 +1390,16 @@ fn oc_scrutinee_mv(sm: *Sema, e: *Expr) -> bool
 # own_check_lent_read / own_check_lent_value_stmt ran this where the emitter
 # lowered each read, until.
 
-# How a `:&` param is read (oc_lent_name): by value where a slot wants it
-# (emit_lent_referent: `c:& C`, `self:& C`, `a:& [N]T`), as a block's value
-# (`c:& C`, `a:& [N]T`), through `*@c` (lent_struct_local) or `*a`.
-const OC_READ_SLOT: i32 = 0
-const OC_READ_VALUE: i32 = 1
-const OC_READ_ADDR: i32 = 2
-const OC_READ_DEREF: i32 = 3
+# How a `:&` param is read (oc_lent_name).
+enum LentRead
+    Slot     # by value where a slot wants it (emit_lent_referent: `c:& C`, `self:& C`, `a:& [N]T`)
+    Value    # as a block's value (`c:& C`, `a:& [N]T`)
+    Addr     # through `*@c` (lent_struct_local)
+    Deref    # `*a`
 
 # The struct (an `a:& [N]T`'s element T) a `:&` param `e` names, when reading
-# `e` as `how` (OC_READ_*) reads the referent; null otherwise.
-fn oc_lent_name(sm: *Sema, e: *Expr, how: i32) -> StrView
+# `e` as `how` reads the referent; null otherwise.
+fn oc_lent_name(sm: *Sema, e: *Expr, how: LentRead) -> StrView
     if e == null or e.kind != ExprKind.Ident
         return strview_empty()
     let v: *SemaVar = sema_find_local(sm, e.ident)
@@ -1410,24 +1412,23 @@ fn oc_lent_name(sm: *Sema, e: *Expr, how: i32) -> StrView
     let arr: i32 = (lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.Array) as i32   # lent_array_ident
     let referent: i32 = (lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct) as i32
     var ok: i32 = 0
-    if how == OC_READ_SLOT
-        ok = arr | referent
-        if p.is_self_borrow and lv_pointee_type(loc) == TypeKind.Struct and (lv_var_type(loc) == TypeKind.Ptr or lv_var_type(loc) == TypeKind.MutRef)
-            ok = 1   # lent_self_local
-    else if how == OC_READ_VALUE
-        ok = arr | referent
-    else if how == OC_READ_ADDR
-        # lent_struct_local: a `:&` param (an impl's `self:&` too) held as a
-        # reference to a struct.
-        ok = ((lv_var_type(loc) == TypeKind.MutRef or lv_var_type(loc) == TypeKind.Ptr) and lv_pointee_type(loc) == TypeKind.Struct) as i32
-    else
-        ok = arr
+    match how
+        Slot =>
+            ok = arr | referent
+            if p.is_self_borrow and lv_pointee_type(loc) == TypeKind.Struct and (lv_var_type(loc) == TypeKind.Ptr or lv_var_type(loc) == TypeKind.MutRef)
+                ok = 1   # lent_self_local
+        Value => ok = arr | referent
+        Addr =>
+            # lent_struct_local: a `:&` param (an impl's `self:&` too) held as a
+            # reference to a struct.
+            ok = ((lv_var_type(loc) == TypeKind.MutRef or lv_var_type(loc) == TypeKind.Ptr) and lv_pointee_type(loc) == TypeKind.Struct) as i32
+        Deref => ok = arr
     if ok == 0
         return strview_empty()
     lv_name(loc)
 
 # `e`, a `:&` param, read by value.
-fn oc_lent_read(sm: *Sema, e: *Expr, how: i32)
+fn oc_lent_read(sm: *Sema, e: *Expr, how: LentRead)
     let name_sv: StrView = oc_lent_name(sm, e, how)
     if name_sv.ptr == null or not oc_move_only(sm, name_sv)
         return
@@ -1442,15 +1443,15 @@ fn oc_lent_walk(sm: *Sema, e: *Expr, mv: i32)
     match k
         ExprKind.Ident =>
             if mv == 1
-                oc_lent_read(sm, e, OC_READ_SLOT)
+                oc_lent_read(sm, e, LentRead.Slot)
         ExprKind.Unary =>
             # `*@c` reads `c:& C` by value, as `c` itself does; and
             # `*a` the whole `a:& [N]T`.
             if e.op == OpKind.Deref and mv == 1 and e.operand != null and e.operand.kind == ExprKind.Unary and e.operand.op == OpKind.Addr
-                oc_lent_read(sm, e.operand.operand, OC_READ_ADDR)
+                oc_lent_read(sm, e.operand.operand, LentRead.Addr)
                 return
             if e.op == OpKind.Deref and mv == 1 and e.operand != null and e.operand.kind == ExprKind.Ident
-                oc_lent_read(sm, e.operand, OC_READ_DEREF)
+                oc_lent_read(sm, e.operand, LentRead.Deref)
                 return
             if e.op == OpKind.Addr or e.op == OpKind.AddrMut
                 return
@@ -1509,7 +1510,7 @@ fn oc_lent_walk(sm: *Sema, e: *Expr, mv: i32)
 fn oc_lent_value_stmt(sm: *Sema, e: *Expr)
     if oc().cur_defer != null
         return
-    oc_lent_read(sm, e, OC_READ_VALUE)
+    oc_lent_read(sm, e, LentRead.Value)
 
 # The reads of a statement's own expressions, as oc_check_stmt walks them.
 fn oc_lent_stmt(sm: *Sema, stmt: *Stmt)
@@ -2078,7 +2079,7 @@ fn oc_loop_enter() -> i32
     var i: i32 = 0
     while i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
-        oc_ev_push(o, OC_EV_SAVE, b.id, b.shadow, b.moved as i32, b.move_line, b.move_col, b.fmoved, b.fshadow)
+        oc_ev_push(o, LoopEventKind.Save, b.id, b.shadow, b.moved as i32, b.move_line, b.move_col, b.fmoved, b.fshadow)
         b.shadow = (not b.moved) as i32
         b.fshadow = 0
         if not b.moved
@@ -2086,7 +2087,7 @@ fn oc_loop_enter() -> i32
         i += 1
     old
 
-fn oc_ev_find(o: *OcState, kind: i32, id: i32, depth: i32) -> *LoopEvent
+fn oc_ev_find(o: *OcState, kind: LoopEventKind, id: i32, depth: i32) -> *LoopEvent
     var j: i32 = 0
     while j < (o.loop_ev.len() as i32)
         let ev: *LoopEvent = oc_ev_at(o, j)
@@ -2137,7 +2138,7 @@ fn oc_loop_exit(sm: *Sema, old: i32)
                 h.moved = true
                 h.move_line = b.move_line
                 h.move_col = b.move_col
-        let hv: *LoopEvent = oc_ev_find(o, OC_EV_HEAD, b.id, depth)
+        let hv: *LoopEvent = oc_ev_find(o, LoopEventKind.Head, b.id, depth)
         if hv != null
             if not h.moved and hv.b == 1
                 h.moved = true
@@ -2149,7 +2150,7 @@ fn oc_loop_exit(sm: *Sema, old: i32)
     var j: i32 = 0
     while j < (o.loop_ev.len() as i32)
         let ev: *LoopEvent = oc_ev_at(o, j)
-        if ev.kind == OC_EV_USE and ev.depth == depth
+        if ev.kind == LoopEventKind.Use and ev.depth == depth
             var bi: i32 = n - 1
             while bi >= 0
                 let cb: *OcBind = oc_live_at(o, bi)
@@ -2161,7 +2162,7 @@ fn oc_loop_exit(sm: *Sema, old: i32)
                 reported = oc_report_loop_use(sm, ev, oc_live_at(o, bi), @heads[bi as i64])
             if bi >= 0 and not reported and depth > 1
                 # Still shadowed in the enclosing loop.
-                let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, ev.id, depth)
+                let sv: *LoopEvent = oc_ev_find(o, LoopEventKind.Save, ev.id, depth)
                 if sv != null
                     var a: i32 = ev.a & 1
                     if sv.a == 1
@@ -2176,8 +2177,8 @@ fn oc_loop_exit(sm: *Sema, old: i32)
     while i < n
         let b: *OcBind = oc_live_at(o, i)
         let h: OcHead = heads[i as i64]
-        let sv: *LoopEvent = oc_ev_find(o, OC_EV_SAVE, b.id, depth)
-        let bv: *LoopEvent = oc_ev_find(o, OC_EV_BREAK, b.id, depth)
+        let sv: *LoopEvent = oc_ev_find(o, LoopEventKind.Save, b.id, depth)
+        let bv: *LoopEvent = oc_ev_find(o, LoopEventKind.Break, b.id, depth)
         var am: bool = false
         var al: i32 = 0
         var ac: i32 = 0
@@ -2234,9 +2235,9 @@ fn oc_loop_jump(sm: *Sema, is_continue: i32)
     if (o.defer_stmts.len() as i32) > dbase
         snap = oc_snapshot()
         oc_unwind(sm, dbase)
-    var kind: i32 = OC_EV_BREAK
+    var kind: LoopEventKind = LoopEventKind.Break
     if is_continue == 1
-        kind = OC_EV_HEAD
+        kind = LoopEventKind.Head
     var i: i32 = 0
     while i < o.loop_base and i < (o.live.len() as i32)
         let b: *OcBind = oc_live_at(o, i)
@@ -2650,11 +2651,11 @@ fn oc_scrut_enum(sm: *Sema, typed: *Expr) -> StrView
 
 
 # Before a match's arms: the match owns a scrutinee it moved.  The old
-# match_scrut goes on the hook stack for oc_match_end.
+# match_scrut goes on the scruts stack for oc_match_end.
 fn oc_match_begin(sm: *Sema, scrut: *Expr)
     let o: *OcState = oc()
-    oc_save(o, o.match_scrut as i64)
-    o.match_scrut = 0 - 1
+    let _: bool = o.scruts.push(o.match_scrut)
+    o.match_scrut = MatchScrut.Untracked
     if scrut == null
         return
     var typed: *Expr = scrut
@@ -2672,12 +2673,12 @@ fn oc_match_begin(sm: *Sema, scrut: *Expr)
         owned = typed
     if oc_scrutinee_moved(sm, owned) == 0
         if oc_match_lent(sm, owned) == 1
-            o.match_scrut = OC_MATCH_LENT
+            o.match_scrut = MatchScrut.Lent
         return
     oc_push_scope()
     let b: *OcBind = oc_new_bind(o)
     b.type_name = name_sv
-    o.match_scrut = (o.live.len() as i32) - 1
+    o.match_scrut = MatchScrut.Owned((o.live.len() as i32) - 1)
 
 # The struct an arm's payload binding holds, as sema_walk bound it
 # (sema_arm_payload_ty: a variant's payload of the scrutinee's enum, `Some(v)`
@@ -2698,28 +2699,32 @@ fn oc_payload_struct_ty(pt: *SemaTy) -> StrView
 # match owns nothing, it is lent (Rust's E0507).
 fn oc_match_payload(sm: *Sema, arm: *MatchArm, name_sv: StrView)
     let o: *OcState = oc()
-    if o.match_scrut < 0 and o.match_scrut != OC_MATCH_LENT
-        return
+    var lent: bool = false
+    match o.match_scrut
+        Untracked => return
+        Lent => lent = true
+        Owned(_) => pass
     let vi: i32 = oc_var_index(sm, name_sv).unwrap_or(-1)
     if vi < 0
         return
     var pname_sv: StrView = oc_payload_struct(sm.scope.get_ptr(vi as i64))
-    if pname_sv.ptr == null and o.match_scrut >= 0
-        # Sema can't type the scrutinee (`x.unwrap`'s, say),
-        # but oc_match_begin owns it by ref_check's typing: its payload is
-        # the binding's, or the binding is never registered and the
-        # scrutinee drops what the arm moved out (a use after free).
-        let sb: *OcBind = oc_live_at(o, o.match_scrut)
-        var pt: SemaTy
-        sema_named_payload_ty(sm, arm, sb.type_name, @pt)
-        pname_sv = oc_payload_struct_ty(@pt)
     if pname_sv.ptr == null
+        match o.match_scrut
+            Owned(at) =>
+                # Sema can't type the scrutinee (`x.unwrap`'s, say),
+                # but oc_match_begin owns it by ref_check's typing: its payload is
+                # the binding's, or the binding is never registered and the
+                # scrutinee drops what the arm moved out (a use after free).
+                let sb: *OcBind = oc_live_at(o, at)
+                var pt: SemaTy
+                sema_named_payload_ty(sm, arm, sb.type_name, @pt)
+                pname_sv = oc_payload_struct_ty(@pt)
+            Untracked | Lent => pass
+    if pname_sv.ptr == null or not oc_move_only(sm, pname_sv)
         return
-    if o.match_scrut == OC_MATCH_LENT
-        if oc_move_only(sm, pname_sv)
-            oc_lend(sm, vi)
-        return
-    if oc_move_only(sm, pname_sv)
+    if lent
+        oc_lend(sm, vi)
+    else
         oc_register_as(sm, name_sv, pname_sv, 0)
 
 # A non-owning match lent the binding `vi`, a copy of the owner's value:
@@ -2738,17 +2743,19 @@ fn oc_scrut_binding(sm: *Sema, arm: *MatchArm, scrut: *Expr)
     let o: *OcState = oc()
     if scrut == null or arm.pattern_kind != PAT_IDENT
         return
-    if o.match_scrut < 0 and o.match_scrut != OC_MATCH_LENT
-        return
     var name_sv: StrView = strview_empty()
-    if o.match_scrut >= 0
-        let sb: *OcBind = oc_live_at(o, o.match_scrut)
-        name_sv = sb.type_name
-    else
-        var typed: *Expr = scrut
-        if scrut.kind == ExprKind.Unary and (scrut.op == OpKind.Addr or scrut.op == OpKind.AddrMut) and scrut.operand != null
-            typed = scrut.operand
-        name_sv = oc_scrut_enum(sm, typed)
+    var lent: bool = false
+    match o.match_scrut
+        Untracked => return
+        Lent =>
+            lent = true
+            var typed: *Expr = scrut
+            if scrut.kind == ExprKind.Unary and (scrut.op == OpKind.Addr or scrut.op == OpKind.AddrMut) and scrut.operand != null
+                typed = scrut.operand
+            name_sv = oc_scrut_enum(sm, typed)
+        Owned(at) =>
+            let sb: *OcBind = oc_live_at(o, at)
+            name_sv = sb.type_name
     if name_sv.ptr == null or not oc_move_only(sm, name_sv)
         return
     if not arm_binds_enum_value(sm.pctx, arm, name_sv)
@@ -2757,7 +2764,7 @@ fn oc_scrut_binding(sm: *Sema, arm: *MatchArm, scrut: *Expr)
     let vi: i32 = oc_var_index(sm, bound).unwrap_or(-1)
     if vi < 0
         return
-    if o.match_scrut == OC_MATCH_LENT
+    if lent
         oc_lend(sm, vi)
     else
         oc_register_as(sm, bound, name_sv, 0)
@@ -2766,9 +2773,10 @@ fn oc_scrut_binding(sm: *Sema, arm: *MatchArm, scrut: *Expr)
 # restore the enclosing match's state.
 fn oc_match_end(sm: *Sema)
     let o: *OcState = oc()
-    if o.match_scrut >= 0
-        oc_pop_scope(sm)
-    o.match_scrut = oc_restore_saved(o) as i32
+    match o.match_scrut
+        Owned(_) => oc_pop_scope(sm)
+        Untracked | Lent => pass
+    o.match_scrut = o.scruts.pop()
 
 # --- `defer` (LANGUAGE_SPEC §13.7, LARB R14) -----------------------------------
 #
@@ -2827,46 +2835,46 @@ fn oc_defer_error(sm: *Sema, d: *Stmt, msg: StrView)
     oc_puts(msg)
     oc_puts("\n")
 
-# What would leave a deferred statement: 0 nothing, 1 `return`, 2 `?`,
-# 3 `break`, 4 `continue`.  `loops` counts the loops entered inside it.
-const DEFER_OK: i32 = 0
-const DEFER_RETURN: i32 = 1
-const DEFER_TRY: i32 = 2
-const DEFER_BREAK: i32 = 3
-const DEFER_CONTINUE: i32 = 4
+# What would leave a deferred statement (None: nothing does).  `loops`
+# counts the loops entered inside it.
+enum DeferExit
+    Return
+    Try        # `?`
+    Break
+    Continue
 
-fn oc_defer_leaves_arms(arms: *MatchArm, loops: i32) -> i32
+fn oc_defer_leaves_arms(arms: *MatchArm, loops: i32) -> Option<DeferExit>
     var arm: *MatchArm = arms
     while arm != null
-        var r: i32 = oc_defer_leaves_stmts(arm.body_stmts, loops)
-        if r == DEFER_OK
+        var r: Option<DeferExit> = oc_defer_leaves_stmts(arm.body_stmts, loops)
+        if r.is_none()
             r = oc_defer_leaves_expr(arm.body, loops)
-        if r != DEFER_OK
+        if r.is_some()
             return r
         arm = arm.next
-    DEFER_OK
+    None
 
-fn oc_defer_leaves_list(e: *Expr, loops: i32) -> i32
+fn oc_defer_leaves_list(e: *Expr, loops: i32) -> Option<DeferExit>
     var a: *Expr = e
     while a != null
-        let r: i32 = oc_defer_leaves_expr(a, loops)
-        if r != DEFER_OK
+        let r: Option<DeferExit> = oc_defer_leaves_expr(a, loops)
+        if r.is_some()
             return r
         a = a.next
-    DEFER_OK
+    None
 
-fn oc_defer_leaves_expr(e: *Expr, loops: i32) -> i32
+fn oc_defer_leaves_expr(e: *Expr, loops: i32) -> Option<DeferExit>
     if e == null
-        return DEFER_OK
+        return None
     let k: ExprKind = e.kind
     match k
         ExprKind.Try =>
-            return DEFER_TRY
+            return Some(DeferExit.Try)
         ExprKind.Unary =>
             return oc_defer_leaves_expr(e.operand, loops)
         ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
-            let r: i32 = oc_defer_leaves_expr(e.left, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(e.left, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_expr(e.right, loops)
         ExprKind.Member | ExprKind.Cast =>
@@ -2874,55 +2882,55 @@ fn oc_defer_leaves_expr(e: *Expr, loops: i32) -> i32
         ExprKind.Call | ExprKind.ArrayLit =>
             return oc_defer_leaves_list(e.args, loops)
         ExprKind.Method =>
-            let r: i32 = oc_defer_leaves_expr(e.left, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(e.left, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_list(e.args, loops)
         ExprKind.StructLit =>
             var fi: *FieldInit = e.args as *FieldInit
             while fi != null
-                let r: i32 = oc_defer_leaves_expr(fi.value, loops)
-                if r != DEFER_OK
+                let r: Option<DeferExit> = oc_defer_leaves_expr(fi.value, loops)
+                if r.is_some()
                     return r
                 fi = fi.next
-            return DEFER_OK
+            return None
         ExprKind.Match | ExprKind.If =>
-            let r: i32 = oc_defer_leaves_expr(e.left, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(e.left, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_arms(e.args as *MatchArm, loops)
         _ => pass
-    DEFER_OK
+    None
 
-fn oc_defer_leaves_stmt(st: *Stmt, loops: i32) -> i32
+fn oc_defer_leaves_stmt(st: *Stmt, loops: i32) -> Option<DeferExit>
     let k: StmtKind = st.kind
     match k
         StmtKind.Return =>
-            return DEFER_RETURN
+            return Some(DeferExit.Return)
         StmtKind.Break =>
             if loops == 0
-                return DEFER_BREAK
-            return DEFER_OK
+                return Some(DeferExit.Break)
+            return None
         StmtKind.Continue =>
             if loops == 0
-                return DEFER_CONTINUE
-            return DEFER_OK
+                return Some(DeferExit.Continue)
+            return None
         StmtKind.Expr =>
             return oc_defer_leaves_expr(st.expr, loops)
         StmtKind.VarDecl | StmtKind.TupleDecl =>
             return oc_defer_leaves_expr(st.var_init, loops)
         StmtKind.If =>
-            var r: i32 = oc_defer_leaves_expr(st.if_cond, loops)
-            if r == DEFER_OK
+            var r: Option<DeferExit> = oc_defer_leaves_expr(st.if_cond, loops)
+            if r.is_none()
                 r = oc_defer_leaves_stmts(st.if_then, loops)
-            if r == DEFER_OK
+            if r.is_none()
                 r = oc_defer_leaves_stmts(st.if_else, loops)
             return r
         StmtKind.Assert =>
             return oc_defer_leaves_expr(st.if_cond, loops)
         StmtKind.While =>
-            let r: i32 = oc_defer_leaves_expr(st.while_cond, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(st.while_cond, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_stmts(st.while_body, loops + 1)
         StmtKind.Loop =>
@@ -2931,46 +2939,46 @@ fn oc_defer_leaves_stmt(st: *Stmt, loops: i32) -> i32
             return oc_defer_leaves_stmts(st.while_body, loops)   # a block, not a loop
         StmtKind.Asm =>
             # Control leaves an asm block at its end (§18.6).
-            return DEFER_OK
+            return None
         StmtKind.For =>
-            var r: i32 = oc_defer_leaves_expr(st.for_start, loops)
-            if r == DEFER_OK
+            var r: Option<DeferExit> = oc_defer_leaves_expr(st.for_start, loops)
+            if r.is_none()
                 r = oc_defer_leaves_expr(st.for_end, loops)
-            if r == DEFER_OK
+            if r.is_none()
                 r = oc_defer_leaves_stmts(st.for_body, loops + 1)
             return r
         StmtKind.Match =>
-            let r: i32 = oc_defer_leaves_expr(st.if_cond as *Expr, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(st.if_cond as *Expr, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_arms(st.if_then as *MatchArm, loops)
         StmtKind.Assign =>
             if st.assign_target.len == 0
-                let r: i32 = oc_defer_leaves_expr(st.if_cond as *Expr, loops)
-                if r != DEFER_OK
+                let r: Option<DeferExit> = oc_defer_leaves_expr(st.if_cond as *Expr, loops)
+                if r.is_some()
                     return r
             return oc_defer_leaves_expr(st.assign_value, loops)
         StmtKind.MemberAssign | StmtKind.LocalFieldAssign =>
             return oc_defer_leaves_expr(st.assign_value, loops)
         StmtKind.IndexAssign | StmtKind.LocalFieldIndexAssign | StmtKind.MemberIndexAssign =>
-            let r: i32 = oc_defer_leaves_expr(st.while_cond, loops)
-            if r != DEFER_OK
+            let r: Option<DeferExit> = oc_defer_leaves_expr(st.while_cond, loops)
+            if r.is_some()
                 return r
             return oc_defer_leaves_expr(st.assign_value, loops)
         _ => pass
-    DEFER_OK
+    None
 
-fn oc_defer_leaves_stmts(list: *Stmt, loops: i32) -> i32
+fn oc_defer_leaves_stmts(list: *Stmt, loops: i32) -> Option<DeferExit>
     var st: *Stmt = list
     while st != null
-        let r: i32 = oc_defer_leaves_stmt(st, loops)
-        if r != DEFER_OK
+        let r: Option<DeferExit> = oc_defer_leaves_stmt(st, loops)
+        if r.is_some()
             return r
         st = st.next
-    DEFER_OK
+    None
 
-# The error a `defer` can't be registered with, reported at the `defer`; 1 if
-# there was one.
+# The error a `defer` can't be registered with, reported at the `defer`; true
+# if there was one.
 fn oc_defer_refusal(sm: *Sema, d: *Stmt) -> bool
     let body: *Stmt = d.while_body
     if body == null
@@ -2979,18 +2987,16 @@ fn oc_defer_refusal(sm: *Sema, d: *Stmt) -> bool
     if d.defer_is_block == 0 and (body.kind == StmtKind.VarDecl or body.kind == StmtKind.TupleDecl)
         oc_defer_error(sm, d, "a deferred `let` or `var` would die at once")
         return true
-    let r: i32 = oc_defer_leaves_stmts(body, 0)
-    if r == DEFER_RETURN
-        oc_defer_error(sm, d, "`return` can't leave a deferred statement")
-    else if r == DEFER_TRY
-        oc_defer_error(sm, d, "`?` can't leave a deferred statement")
-    else if r == DEFER_BREAK
-        oc_defer_error(sm, d, "`break` can't leave a deferred statement")
-    else if r == DEFER_CONTINUE
-        oc_defer_error(sm, d, "`continue` can't leave a deferred statement")
-    if r != DEFER_OK
-        return true
-    false
+    let exit: DeferExit = match oc_defer_leaves_stmts(body, 0)
+        Some(x) => x
+        None => return false
+    let msg: StrView = match exit
+        Return => "`return` can't leave a deferred statement"
+        Try => "`?` can't leave a deferred statement"
+        Break => "`break` can't leave a deferred statement"
+        Continue => "`continue` can't leave a deferred statement"
+    oc_defer_error(sm, d, msg)
+    true
 
 # A StmtKind.Defer is reached: register it with the innermost block.
 fn oc_defer(sm: *Sema, d: *Stmt)
@@ -3233,7 +3239,7 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     o.loop_depth = 0
     o.last_pop_dead = 0
     o.fm_loc.clear()
-    o.match_scrut = 0 - 1
+    o.match_scrut = MatchScrut.Untracked
     o.defer_stmts.clear()
     o.cur_defer = null
     o.in_ret = 0
@@ -3241,6 +3247,7 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
     o.lent.clear()
     o.blocks.clear()
     o.saved.clear()
+    o.scruts.clear()
     o.snaps.clear()
     o.last_line = 0
     o.last_col = 0
@@ -3251,7 +3258,7 @@ pub fn own_check_begin_fn(sm: *Sema, f: *FnDef)
         if p.param_type == TypeKind.Struct or p.param_type == TypeKind.Array
             oc_register(sm, p.name)
         p = p.next
-    o.body_pending = OC_BLOCK_BODY
+    o.body_pending = Some(OcBlock.Body)
 
 # The fn is done (its `ret` ran its deferred statements at the body's end,
 # own_check_block_leave).
@@ -3270,11 +3277,13 @@ pub fn own_check_block_enter(sm: *Sema)
     let o: *OcState = oc()
     if o.mute > 0
         return
-    if o.body_pending != 0
-        oc_block_push(o, o.body_pending)
-        o.body_pending = 0
-        return
-    oc_block_push(o, OC_BLOCK_SCOPE)
+    match o.body_pending
+        Some(pending) =>
+            oc_block_push(o, pending)
+            o.body_pending = None
+            return
+        None => pass
+    oc_block_push(o, OcBlock.Scope)
     oc_push_scope()
 
 # The statement list ends, with its bindings still in Sema's scope.
@@ -3282,20 +3291,23 @@ pub fn own_check_block_leave(sm: *Sema)
     let o: *OcState = oc()
     if o.mute > 0
         return
-    let kind: i32 = oc_block_pop(o)
-    if kind == OC_BLOCK_SCOPE
-        oc_pop_scope(sm)
-    else if kind == OC_BLOCK_BODY
-        # The fn's own `ret`, with the body's bindings still in scope.
-        oc_before_ret(sm)
-        if oc_scope_is_dead(o) == 0
-            oc_check_unwritten_drop(sm, 0, 0, 0)
+    match oc_block_pop(o)
+        Some(kind) =>
+            match kind
+                Scope => oc_pop_scope(sm)
+                Body =>
+                    # The fn's own `ret`, with the body's bindings still in scope.
+                    oc_before_ret(sm)
+                    if oc_scope_is_dead(o) == 0
+                        oc_check_unwritten_drop(sm, 0, 0, 0)
+                Unsafe => pass
+        None => pass
 
 # The next statement list is an `unsafe` block's: no block of its own.
 pub fn own_check_unsafe()
     let o: *OcState = oc()
     if o.mute == 0
-        o.body_pending = OC_BLOCK_UNSAFE
+        o.body_pending = Some(OcBlock.Unsafe)
 
 # A `defer` body: the walk visits it where it is written, the emitter only
 # at its exits; `delta` +1 before, -1 after.

@@ -38,13 +38,15 @@ import ast_helpers
 import ast_query     # the name queries (was resolved through emitter_core's
                      # pub import; binder_mark_decl moved to emitter_stmt)
 
-const BINDER_NONE: i32 = 0
-const BINDER_CONST: i32 = 1
-const BINDER_GLOBAL: i32 = 2
-const BINDER_VARIANT: i32 = 3
+# What a module-level name a local may not take is.
+pub enum ModuleValue
+    Const
+    Global
+    Variant
 
-# fnv1a(name) -> a BINDER_* kind, a hint only: a hit is confirmed by
-# binder_kind_exact, since the map is keyed by the hash alone.
+# fnv1a(name) -> 1 when some module value's name hashes to it, a hint only:
+# a hit is confirmed by binder_kind_exact, since the map is keyed by the hash
+# alone.
 var g_binder_map: *HashMapI64 = null
 var g_binder_module: *Module = null
 
@@ -70,75 +72,76 @@ fn binder_is_variant(ctx: *ParseCtx, name_sv: StrView) -> bool
 
 # What `name` is, by the lists themselves: a const outranks a global, and both
 # a variant.
-fn binder_kind_exact(ctx: *ParseCtx, m: *Module, name_sv: StrView) -> i32
+fn binder_kind_exact(ctx: *ParseCtx, m: *Module, name_sv: StrView) -> Option<ModuleValue>
     var c: *ConstEntry = m.constants
     while c != null
         if c.name.eq(name_sv)
-            return BINDER_CONST
+            return Some(ModuleValue.Const)
         c = c.next
     var g: *GlobalVarDef = m.globals
     while g != null
         if g.name.eq(name_sv)
-            return BINDER_GLOBAL
+            return Some(ModuleValue.Global)
         g = g.next
     if binder_is_variant(ctx, name_sv)
-        return BINDER_VARIANT
-    BINDER_NONE
+        return Some(ModuleValue.Variant)
+    None
 
-fn binder_map_note(name: StrView, kind: i32)
-    (*g_binder_map).insert(fnv1a_str(span_from_strview(name)) as i64, kind as i64)
+fn binder_map_note(name: StrView)
+    (*g_binder_map).insert(fnv1a_str(span_from_strview(name)) as i64, 1)
 
 # The table every lookup reads: built once, from the merged module.
 fn binder_build_map(ctx: *ParseCtx, m: *Module)
     g_binder_module = m
     g_binder_map = compile_new<HashMapI64>()
     *g_binder_map = hashmap_i64_with_cap(1024)
-    binder_map_note("Some", BINDER_VARIANT)
-    binder_map_note("None", BINDER_VARIANT)
-    binder_map_note("Ok", BINDER_VARIANT)
-    binder_map_note("Err", BINDER_VARIANT)
+    binder_map_note("Some")
+    binder_map_note("None")
+    binder_map_note("Ok")
+    binder_map_note("Err")
     var ei: i32 = 0
     while ei < enum_count(ctx)
         var vi: i32 = 0
         while vi < enum_variant_count(ctx, ei)
             let vname: StrView = enum_variant_name(ctx, ei, vi)
-            binder_map_note(vname, BINDER_VARIANT)
+            binder_map_note(vname)
             vi = vi + 1
         ei = ei + 1
     var g: *GlobalVarDef = m.globals
     while g != null
-        binder_map_note(g.name, BINDER_GLOBAL)
+        binder_map_note(g.name)
         g = g.next
     var c: *ConstEntry = m.constants
     while c != null
-        binder_map_note(c.name, BINDER_CONST)
+        binder_map_note(c.name)
         c = c.next
 
-# The BINDER_* kind of module value `name` names, BINDER_NONE for none.
-pub fn binder_module_value_kind(ctx: *ParseCtx, name: StrView) -> i32
+# The module value `name` names, if any.
+pub fn binder_module_value_kind(ctx: *ParseCtx, name: StrView) -> Option<ModuleValue>
     if g_binder_module == null or name.ptr == null or name.len <= 0
-        return BINDER_NONE
+        return None
     if (*g_binder_map).get(fnv1a_str(span_from_strview(name)) as i64).unwrap_or(0) == 0
-        return BINDER_NONE
+        return None
     binder_kind_exact(ctx, g_binder_module, name)
 
-fn binder_kind_word(kind: i32) -> StrView
-    if kind == BINDER_CONST
-        return "const"
-    if kind == BINDER_GLOBAL
-        return "global"
-    "variant"
+impl ModuleValue
+    # The kind's word in a diagnostic.
+    fn word(self: ModuleValue) -> StrView
+        match self
+            Const => "const"
+            Global => "global"
+            Variant => "variant"
 
 # `file:line:col: error: a local can't take the name of a <kind>: '<name>' —
 # rename the local`, for a binder of kind `kind`.  Returns 1 (one error).
-pub fn binder_report(file: StrView, line: i32, col: i32, name_sv: StrView, kind: i32) -> bool
+pub fn binder_report(file: StrView, line: i32, col: i32, name_sv: StrView, kind: ModuleValue) -> bool
     eprints(file)
     eprint_char(':')
     eprint_i64(line as i64)
     eprint_char(':')
     eprint_i64(col as i64)
     eprints(": error: a local can't take the name of a ")
-    eprints(binder_kind_word(kind))
+    eprints(kind.word())
     eprints(": '")
     eprint_bytes(name_sv)
     eprints("' — rename the local\n")
@@ -190,9 +193,9 @@ fn binder_reuse_report(file: StrView, span: SrcSpan, name_sv: StrView, at_line: 
 fn binder_judge(ctx: *ParseCtx, file: StrView, span: SrcSpan, name: StrView) -> bool
     if name.ptr == null or name.len <= 0
         return false
-    let kind: i32 = binder_module_value_kind(ctx, name)
-    if kind != BINDER_NONE
-        return binder_report(file, span.line, span.col, name, kind)
+    match binder_module_value_kind(ctx, name)
+        Some(kind) => return binder_report(file, span.line, span.col, name, kind)
+        None => pass
     let at: i32 = binder_scope_find(name).unwrap_or(-1)
     if at < 0
         return false
@@ -202,7 +205,7 @@ fn binder_judge(ctx: *ParseCtx, file: StrView, span: SrcSpan, name: StrView) -> 
 fn binder_bind(ctx: *ParseCtx, span: SrcSpan, name: StrView)
     if name.ptr == null or name.len <= 0 or binder_is_wildcard(name) == 1
         return
-    if binder_module_value_kind(ctx, name) != BINDER_NONE or g_scope_top >= BINDER_SCOPE_CAP
+    if binder_module_value_kind(ctx, name).is_some() or g_scope_top >= BINDER_SCOPE_CAP
         return
     g_scope_name[g_scope_top] = name
     g_scope_line[g_scope_top] = span.line
@@ -219,7 +222,7 @@ fn binder_check_tail(ctx: *ParseCtx, file: StrView, s: *Stmt) -> i32
         let judged: bool = binder_judge(ctx, file, tn.span, tn.name)
         if judged
             errors += 1
-        if not judged and binder_is_wildcard(tn.name) == 0 and binder_module_value_kind(ctx, tn.name) == BINDER_NONE
+        if not judged and binder_is_wildcard(tn.name) == 0 and binder_module_value_kind(ctx, tn.name).is_none()
             var at: SrcSpan = s.name_span
             var hit: bool = s.var_name.eq(tn.name)
             if not hit
@@ -257,7 +260,7 @@ fn binder_check_arms(ctx: *ParseCtx, file: StrView, arms: *MatchArm) -> i32
         # A bare top-level name naming a module value is the match lowering's
         # (binder_arm_refuse); any other binds.  A qualified `E.V` has no span.
         else if arm.pattern_kind == PAT_IDENT and arm.pattern_span.line > 0
-            if binder_module_value_kind(ctx, arm.pattern_name) == BINDER_NONE
+            if binder_module_value_kind(ctx, arm.pattern_name).is_none()
                 errors = errors + binder_judge_bind(ctx, file, arm.pattern_span, arm.pattern_name)
         errors = errors + binder_check_stmts(ctx, file, arm.body_stmts)
         errors = errors + binder_check_expr(ctx, file, arm.body)
@@ -292,7 +295,7 @@ fn binder_check_stmts(ctx: *ParseCtx, file: StrView, first: *Stmt) -> i32
                 if binder_judge(ctx, file, s.name_span, s.var_name)
                     errors += 1
                 # The second name against the first too: neither is bound yet.
-                if binder_is_wildcard(s.var_name) == 0 and binder_module_value_kind(ctx, s.var_name) == BINDER_NONE and binder_module_value_kind(ctx, s.assign_target) == BINDER_NONE and binder_scope_find(s.assign_target).is_none() and s.var_name.eq(s.assign_target)
+                if binder_is_wildcard(s.var_name) == 0 and binder_module_value_kind(ctx, s.var_name).is_none() and binder_module_value_kind(ctx, s.assign_target).is_none() and binder_scope_find(s.assign_target).is_none() and s.var_name.eq(s.assign_target)
                     if binder_reuse_report(file, s.name2_span, s.assign_target, s.name_span.line, s.name_span.col)
                         errors += 1
                 else

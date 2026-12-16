@@ -2,7 +2,7 @@
 
 THE GAP
 
-Sema bound a `for` loop variable untyped, so sema_bool_kind answered BK_UNSURE
+Sema bound a `for` loop variable untyped, so sema_bool_kind answered BoolKind.Unsure
 for a field or method of it, and bool_check refused `if w.d` / `if w.dirty()`
 with "ritz1 cannot tell that it is" (prism's compositor/mod.ritz:287 `for
 window in self.windows`, angelo's ttf.ritz:64 `for entry in @self.tables`).
