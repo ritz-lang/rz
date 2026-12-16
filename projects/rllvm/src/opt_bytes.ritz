@@ -1,0 +1,478 @@
+# opt_bytes: four adjacent little-endian i8 loads, shifted and ored, become one i32 load.
+# -O0 never calls this.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+fn int_bits_ty(m: @Module, ty: i64) -> i64
+    if ty < 0 or ty >= m.types.len
+        return -1
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return -1
+    let t: Type = m.types.get(id)
+    if t.kind != TypeKind.Int or t.width <= 0 or t.width > 64
+        return -1
+    t.width
+
+# Binary ops leave the result type on the operands: the parser keeps
+# `inst.ty` at -1. Casts, loads, phis and compares store it.
+fn result_ty(m: @Module, inst: @Inst) -> i64
+    if inst.ty >= 0
+        return inst.ty
+    if inst.count < 1
+        return -1
+    m.values.get(operand(m, inst, 0)).ty
+
+fn result_bits(m: @Module, inst: @Inst) -> i64
+    int_bits_ty(m, result_ty(m, inst))
+
+fn def_at(m: @Module, f: @Function, vid: i64) -> i64
+    if vid < 0 or vid >= m.values.len
+        return -1
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return -1
+    find_def(m, f, v.text)
+
+fn loc_listed(xs: @&Vec<i64>, v: i64) -> bool
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i) == v
+            return true
+        i += 1
+    false
+
+
+# One byte of a load that an `or` tree shifts into place.
+struct Piece
+    shift: i64
+    load_at: i64
+    ptr: i64
+    off: i64
+    base: i64
+
+# A byte-load combine, with the replacement instructions already emitted.
+struct Combine
+    root: i64
+    early: i64
+    result: i64
+    repl0: i64
+    repln: i64
+
+# Where a pointer sits, as a byte offset from one base.
+struct Addr
+    base: i64
+    off: i64
+
+# Four adjacent little-endian i8 loads, shifted and ored, are one i32 load.
+# The load is placed at the earliest byte load, so a later store is not re-read.
+pub fn fold_le_loads(m: @&Module) -> bool
+    fold_bytes(m)
+
+fn fold_bytes(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and bytes_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn bytes_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        if bytes_block(m, f, b)
+            changed = true
+        b += 1
+    changed
+
+fn bytes_block(m: @&Module, f: @Function, block: i64) -> bool
+    let bi: i64 = f.first_block + block
+    let blk: Block = m.blocks.get(bi)
+    var dead: Vec<i64> = vec_new<i64>()
+    var combines: Vec<Combine> = vec_new<Combine>()
+    var nodes: Vec<i64> = vec_new<i64>()
+    var pieces: Vec<Piece> = vec_new<Piece>()
+    var extras: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        nodes.clear()
+        pieces.clear()
+        extras.clear()
+        if inst.op == Opcode.Or and inst.count == 2 and inst.name.len > 0 and not loc_listed(@&dead, at)
+            if accept_or(m, f, @inst, block, blk.first, blk.count, @&nodes, @&pieces, @&extras, @&dead)
+                let early: i64 = earliest_at(@&pieces)
+                let ptr: i64 = min_ptr(@&pieces)
+                let before: i64 = m.insts.len
+                let result: i64 = emit_bytes(m, result_ty(m, @inst), result_bits(m, @inst), ptr)
+                bury(@&dead, @nodes, @pieces, @extras, at)
+                let repln: i64 = m.insts.len - before
+                combines.push(Combine { root: at, early: early, result: result, repl0: before, repln: repln })
+        k += 1
+    if combines.len == 0
+        return false
+    var c: i64 = 0
+    while c < combines.len
+        let got: Combine = combines.get(c)
+        rauw(m, f, m.insts.get(got.root).name, got.result)
+        c += 1
+    var keep: Vec<i64> = vec_new<i64>()
+    k = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let which: i64 = combine_at(@combines, at)
+        if which >= 0
+            let got: Combine = combines.get(which)
+            var r: i64 = 0
+            while r < got.repln
+                keep.push(got.repl0 + r)
+                r += 1
+        else if not loc_listed(@&dead, at)
+            keep.push(at)
+        k += 1
+    rebuild_block(m, bi, @keep)
+    true
+
+fn accept_or(m: @Module, f: @Function, inst: @Inst, block: i64, first: i64, count: i64, nodes: @&Vec<i64>, pieces: @&Vec<Piece>, extras: @&Vec<i64>, dead: @&Vec<i64>) -> bool
+    let bits: i64 = result_bits(m, inst)
+    if bits < 32
+        return false
+    if not take_tree(m, f, operand(m, inst, 0), nodes, pieces, dead, bits, 0)
+        return false
+    if not take_tree(m, f, operand(m, inst, 1), nodes, pieces, dead, bits, 0)
+        return false
+    if not pieces_ok(m, pieces)
+        return false
+    if not span_here(nodes, first, count)
+        return false
+    if not loads_here(pieces, first, count)
+        return false
+    if not nodes_single(m, f, nodes)
+        return false
+    if not range_clean(m, pieces)
+        return false
+    if not ptr_ready(m, f, min_ptr(pieces), earliest_at(pieces), block, first, count)
+        return false
+    if not loads_private(m, f, pieces, nodes, extras, first, count)
+        return false
+    not overlaps(dead, nodes, pieces, extras)
+
+fn take_tree(m: @Module, f: @Function, vid: i64, nodes: @&Vec<i64>, pieces: @&Vec<Piece>, dead: @&Vec<i64>, width: i64, depth: i64) -> bool
+    if depth > 6
+        return false
+    let def: i64 = def_at(m, f, vid)
+    if def < 0 or loc_listed(dead, def) or loc_listed(nodes, def)
+        return false
+    let inst: Inst = m.insts.get(def)
+    if inst.op == Opcode.Or and inst.count == 2
+        if result_bits(m, @inst) != width
+            return false
+        nodes.push(def)
+        if not take_tree(m, f, operand(m, @inst, 0), nodes, pieces, dead, width, depth + 1)
+            return false
+        return take_tree(m, f, operand(m, @inst, 1), nodes, pieces, dead, width, depth + 1)
+    take_arm(m, f, def, nodes, pieces, width)
+
+fn take_arm(m: @Module, f: @Function, def: i64, nodes: @&Vec<i64>, pieces: @&Vec<Piece>, width: i64) -> bool
+    let inst: Inst = m.insts.get(def)
+    var shift: i64 = 0
+    var zdef: i64 = def
+    if inst.op == Opcode.Shl and inst.count == 2
+        if result_bits(m, @inst) != width
+            return false
+        let lhs: i64 = operand(m, @inst, 0)
+        let rhs: i64 = operand(m, @inst, 1)
+        var src: i64 = -1
+        var got: bool = false
+        # The right operand is the shift. `shl 8, %byte` is `8 << %byte`.
+        match int_of(m, rhs)
+            Some(kr) =>
+                shift = kr
+                src = lhs
+                got = true
+            None => pass
+        if not got or src < 0
+            return false
+        if shift != 8 and shift != 16 and shift != 24
+            return false
+        nodes.push(def)
+        zdef = def_at(m, f, src)
+        if zdef < 0
+            return false
+    if loc_listed(nodes, zdef)
+        return false
+    let zinst: Inst = m.insts.get(zdef)
+    if zinst.op != Opcode.ZExt or zinst.count < 1 or zinst.name.len == 0
+        return false
+    if int_bits_ty(m, zinst.ty) != width
+        return false
+    let loaded: i64 = operand(m, @zinst, 0)
+    let ldef: i64 = def_at(m, f, loaded)
+    if ldef < 0
+        return false
+    let load: Inst = m.insts.get(ldef)
+    if load.op != Opcode.Load or load.count < 1 or load.name.len == 0
+        return false
+    if load.is_volatile or load.is_atomic or int_bits_ty(m, load.ty) != 8
+        return false
+    let ptr: i64 = operand(m, @load, 0)
+    match byte_addr(m, f, ptr)
+        None => false
+        Some(addr) =>
+            nodes.push(zdef)
+            pieces.push(Piece { shift: shift, load_at: ldef, ptr: ptr, off: addr.off, base: addr.base })
+            true
+
+fn byte_addr(m: @Module, f: @Function, vid: i64) -> Option<Addr>
+    let def: i64 = def_at(m, f, vid)
+    if def < 0
+        return Some(Addr { base: vid, off: 0 })
+    let inst: Inst = m.insts.get(def)
+    if inst.op == Opcode.Gep and inst.count == 2 and int_bits_ty(m, inst.ty) == 8
+        match int_of(m, operand(m, @inst, 1))
+            Some(off) => return Some(Addr { base: operand(m, @inst, 0), off: off })
+            None => pass
+    # A pointer computed in this block, including a scaled index, is a base.
+    # The byte offsets are the constant i8 steps off that pointer.
+    Some(Addr { base: vid, off: 0 })
+
+fn pieces_ok(m: @Module, pieces: @&Vec<Piece>) -> bool
+    if pieces.len != 4
+        return false
+    let base0: i64 = pieces.get(0).base
+    var min: i64 = pieces.get(0).off
+    var i: i64 = 1
+    while i < 4
+        let p: Piece = pieces.get(i)
+        if not same_val(m, base0, p.base)
+            return false
+        if p.off < min
+            min = p.off
+        i += 1
+    var s0: bool = false
+    var s1: bool = false
+    var s2: bool = false
+    var s3: bool = false
+    i = 0
+    while i < 4
+        let p: Piece = pieces.get(i)
+        let d: i64 = p.off -% min
+        if d < 0 or d > 3
+            return false
+        if p.shift != want_shift(d)
+            return false
+        if d == 0
+            if s0
+                return false
+            s0 = true
+        else if d == 1
+            if s1
+                return false
+            s1 = true
+        else if d == 2
+            if s2
+                return false
+            s2 = true
+        else if s3
+            return false
+        else
+            s3 = true
+        i += 1
+    s0 and s1 and s2 and s3
+
+fn want_shift(d: i64) -> i64
+    d * 8
+
+fn span_here(nodes: @&Vec<i64>, first: i64, count: i64) -> bool
+    var i: i64 = 0
+    while i < nodes.len
+        let at: i64 = nodes.get(i)
+        if at < first or at >= first + count
+            return false
+        i += 1
+    true
+
+fn loads_here(pieces: @&Vec<Piece>, first: i64, count: i64) -> bool
+    var i: i64 = 0
+    while i < pieces.len
+        let at: i64 = pieces.get(i).load_at
+        if at < first or at >= first + count
+            return false
+        i += 1
+    true
+
+fn nodes_single(m: @Module, f: @Function, nodes: @&Vec<i64>) -> bool
+    var i: i64 = 0
+    while i < nodes.len
+        let inst: Inst = m.insts.get(nodes.get(i))
+        if inst.name.len == 0 or use_count(m, f, inst.name) != 1
+            return false
+        i += 1
+    true
+
+fn range_clean(m: @Module, pieces: @&Vec<Piece>) -> bool
+    var lo: i64 = pieces.get(0).load_at
+    var hi: i64 = lo
+    var i: i64 = 1
+    while i < pieces.len
+        let at: i64 = pieces.get(i).load_at
+        if at < lo
+            lo = at
+        if at > hi
+            hi = at
+        i += 1
+    var cur: i64 = lo
+    while cur <= hi
+        if not piece_load(pieces, cur)
+            let inst: Inst = m.insts.get(cur)
+            if inst.is_volatile or inst.is_atomic or stops_bytes(inst.op)
+                return false
+        cur += 1
+    true
+
+fn stops_bytes(op: Opcode) -> bool
+    op == Opcode.Store or op == Opcode.Call or op == Opcode.Fence or op == Opcode.AtomicRmw or op == Opcode.Cmpxchg or op == Opcode.Br or op == Opcode.Switch or op == Opcode.Ret or op == Opcode.Unreachable
+
+fn piece_load(pieces: @&Vec<Piece>, at: i64) -> bool
+    var i: i64 = 0
+    while i < pieces.len
+        if pieces.get(i).load_at == at
+            return true
+        i += 1
+    false
+
+fn ptr_ready(m: @Module, f: @Function, ptr: i64, early: i64, block: i64, first: i64, count: i64) -> bool
+    let def: i64 = def_at(m, f, ptr)
+    if def < 0
+        return true
+    if def >= first and def < first + count
+        return def < early
+    let bare: StrView = local_bare(m, ptr)
+    let db: i64 = def_block(m, f, bare)
+    if db < 0 or db == block
+        return false
+    dominates(m, f, db, block)
+
+fn loads_private(m: @Module, f: @Function, pieces: @&Vec<Piece>, nodes: @&Vec<i64>, extras: @&Vec<i64>, first: i64, count: i64) -> bool
+    var i: i64 = 0
+    while i < pieces.len
+        let load: Inst = m.insts.get(pieces.get(i).load_at)
+        if not users_ok(m, f, sigil_name(load.name), nodes, extras, first, count)
+            return false
+        i += 1
+    true
+
+fn users_ok(m: @Module, f: @Function, bare: StrView, nodes: @&Vec<i64>, extras: @&Vec<i64>, first: i64, count: i64) -> bool
+    if bare.len == 0
+        return false
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if uses_bare(m, @inst, bare)
+                if not loc_listed(nodes, at)
+                    if not pure_op(inst.op) or inst.is_volatile or inst.is_atomic or inst.name.len == 0
+                        return false
+                    if use_count(m, f, inst.name) != 0
+                        return false
+                    if at < first or at >= first + count
+                        return false
+                    if not loc_listed(extras, at)
+                        extras.push(at)
+            k += 1
+        b += 1
+    true
+
+fn uses_bare(m: @Module, inst: @Inst, bare: StrView) -> bool
+    var i: i64 = 0
+    while i < inst.count
+        if local_bare(m, operand(m, inst, i)).eq(bare)
+            return true
+        i += 1
+    false
+
+fn overlaps(dead: @&Vec<i64>, nodes: @&Vec<i64>, pieces: @&Vec<Piece>, extras: @&Vec<i64>) -> bool
+    var i: i64 = 0
+    while i < nodes.len
+        if loc_listed(dead, nodes.get(i))
+            return true
+        i += 1
+    i = 0
+    while i < pieces.len
+        if loc_listed(dead, pieces.get(i).load_at)
+            return true
+        i += 1
+    i = 0
+    while i < extras.len
+        if loc_listed(dead, extras.get(i))
+            return true
+        i += 1
+    false
+
+fn bury(dead: @&Vec<i64>, nodes: @Vec<i64>, pieces: @Vec<Piece>, extras: @Vec<i64>, root: i64)
+    var i: i64 = 0
+    while i < nodes.len
+        dead.push(nodes.get(i))
+        i += 1
+    i = 0
+    while i < pieces.len
+        dead.push(pieces.get(i).load_at)
+        i += 1
+    i = 0
+    while i < extras.len
+        dead.push(extras.get(i))
+        i += 1
+    dead.push(root)
+
+fn earliest_at(pieces: @&Vec<Piece>) -> i64
+    var best: i64 = pieces.get(0).load_at
+    var i: i64 = 1
+    while i < pieces.len
+        let at: i64 = pieces.get(i).load_at
+        if at < best
+            best = at
+        i += 1
+    best
+
+fn min_ptr(pieces: @&Vec<Piece>) -> i64
+    var best: Piece = pieces.get(0)
+    var i: i64 = 1
+    while i < pieces.len
+        let p: Piece = pieces.get(i)
+        if p.off < best.off
+            best = p
+        i += 1
+    best.ptr
+
+fn combine_at(cs: @Vec<Combine>, at: i64) -> i64
+    var i: i64 = 0
+    while i < cs.len
+        if cs.get(i).early == at
+            return i
+        i += 1
+    -1
+
+fn emit_bytes(m: @&Module, ty: i64, bits: i64, ptr: i64) -> i64
+    var scratch: Vec<i64> = vec_new<i64>()
+    let loaded: i64 = one(m, Opcode.Load, TY_I32, ptr, @&scratch)
+    if bits == 32
+        return loaded
+    one(m, Opcode.ZExt, ty, loaded, @&scratch)
+
+fn one(m: @&Module, op: Opcode, ty: i64, a: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(a)
+    keep.push(emit(m, inst_blank(op, name, ty), @ops))
+    vid

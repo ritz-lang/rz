@@ -1,0 +1,528 @@
+# opt_agg: private aggregate allocas become values.
+#
+# ritz1 stores a by-value struct into an alloca and loads it back, and it
+# builds an Option or a Result by storing zeroinitializer and then the tag
+# and the payload. Both are one reaching definition per load. A load that
+# sits in a cycle is rewritten only from a store in its own block: a store
+# on the back edge does not dominate the load.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { Member, is_aggregate, member, member_count }
+import rllvm.opt_ir
+
+# A store or a load of one private aggregate alloca.
+struct AggUse
+    block: i64
+    index: i64
+    at: i64
+    field: i64          # -1: the whole aggregate
+    value: i64
+
+# insertvalue chain that replaces one load.
+struct AggPlan
+    at: i64
+    base: i64
+    load_field: i64
+    first: i64
+    count: i64
+
+# Forward a whole aggregate store to the loads it reaches. Field stores
+# stay as they are: `rebuild_agg_fields` owns those allocas.
+pub fn forward_agg_copies(m: @&Module) -> bool
+    promote_aggs(m, false)
+
+# Field stores on top of one dominating whole store become insertvalue.
+pub fn rebuild_agg_fields(m: @&Module) -> bool
+    promote_aggs(m, true)
+
+fn promote_aggs(m: @&Module, fields: bool) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and agg_promote(m, @f, fields)
+            changed = true
+        fi += 1
+    changed
+
+fn agg_promote(m: @&Module, f: @Function, fields: bool) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op == Opcode.Alloca and agg_cell(m, @inst) and rewrite_alloca(m, f, at, fields)
+                changed = true
+            k += 1
+        b += 1
+    changed
+
+# One aggregate, not an array of them.
+fn agg_cell(m: @Module, inst: @Inst) -> bool
+    if inst.name.len == 0 or inst.is_volatile
+        return false
+    if inst.count > 1
+        return false
+    if inst.count == 1
+        match int_of(m, operand(m, inst, 0))
+            Some(n) =>
+                if n != 1
+                    return false
+            None => return false
+    if inst.ty < 0 or inst.ty >= m.types.len
+        return false
+    let body: i64 = m.resolve(inst.ty)
+    if body < 0 or body >= m.types.len
+        return false
+    is_aggregate(m, inst.ty)
+
+fn rewrite_alloca(m: @&Module, f: @Function, alloca_at: i64, want_fields: bool) -> bool
+    let alloca: Inst = m.insts.get(alloca_at)
+    let bare: StrView = sigil_name(alloca.name)
+    let ty: i64 = alloca.ty
+    var stores: Vec<AggUse> = vec_new<AggUse>()
+    var loads: Vec<AggUse> = vec_new<AggUse>()
+    var geps: Vec<StrView> = vec_new<StrView>()
+    if not collect_uses(m, f, bare, ty, @&stores, @&loads, @&geps)
+        return false
+    if loads.len == 0
+        return false
+    var field_stores: i64 = 0
+    var s: i64 = 0
+    while s < stores.len
+        if stores.get(s).field >= 0
+            field_stores += 1
+        s += 1
+    if want_fields and field_stores == 0
+        return false
+    if not want_fields and field_stores != 0
+        return false
+    var plans: Vec<AggPlan> = vec_new<AggPlan>()
+    var overs_f: Vec<i64> = vec_new<i64>()
+    var overs_v: Vec<i64> = vec_new<i64>()
+    var n: i64 = 0
+    while n < loads.len
+        if not plan_load(m, f, bare, ty, @stores, loads.get(n), @&plans, @&overs_f, @&overs_v)
+            return false
+        n += 1
+    apply_plans(m, f, bare, ty, @plans, @overs_f, @overs_v, @&geps)
+    true
+
+# Every use is a plain load, a plain store, or a constant field gep that is
+# itself only loaded or stored. False when the address escapes.
+fn collect_uses(m: @Module, f: @Function, bare: StrView, ty: i64, stores: @&Vec<AggUse>, loads: @&Vec<AggUse>, geps: @&Vec<StrView>) -> bool
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op == Opcode.Gep and inst.name.len > 0 and inst.count >= 1 and traces_alloca(m, f, @inst, bare, 0)
+                if gep_base_is(m, @inst, bare)
+                    match field_index(m, @inst, ty)
+                        Some(_) => geps.push(inst.name)
+                        None => return false
+                else
+                    return false
+            k += 1
+        b += 1
+    b = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.is_volatile or inst.is_atomic
+                if touches(m, @inst, bare, geps)
+                    return false
+            else if inst.op == Opcode.Load and inst.count >= 1 and inst.name.len > 0
+                match ptr_field(m, f, operand(m, @inst, 0), bare, ty)
+                    Some(field) =>
+                        if not load_ty_ok(m, ty, inst.ty, field)
+                            return false
+                        loads.push(AggUse { block: b, index: k, at: at, field: field, value: 0 })
+                    None =>
+                        if agg_names(m, operand(m, @inst, 0), bare) or gep_named(m, operand(m, @inst, 0), geps)
+                            return false
+            else if inst.op == Opcode.Store and inst.count >= 2
+                match ptr_field(m, f, operand(m, @inst, 1), bare, ty)
+                    Some(field) =>
+                        let stored: i64 = operand(m, @inst, 0)
+                        if not store_ty_ok(m, ty, stored, field)
+                            return false
+                        stores.push(AggUse { block: b, index: k, at: at, field: field, value: stored })
+                    None =>
+                        if agg_names(m, operand(m, @inst, 1), bare) or gep_named(m, operand(m, @inst, 1), geps)
+                            return false
+            else if inst.op != Opcode.Gep and inst.op != Opcode.Alloca and not dbg_call(m, @inst) and touches(m, @inst, bare, geps)
+                return false
+            k += 1
+        b += 1
+    true
+
+fn plan_load(m: @Module, f: @Function, bare: StrView, ty: i64, stores: @Vec<AggUse>, load: AggUse, plans: @&Vec<AggPlan>, overs_f: @&Vec<i64>, overs_v: @&Vec<i64>) -> bool
+    var best: i64 = -1
+    var s: i64 = 0
+    while s < stores.len
+        let st: AggUse = stores.get(s)
+        if st.field < 0 and pos_dom(m, f, st.block, st.index, load.block, load.index)
+            var later: bool = false
+            var o: i64 = 0
+            while o < stores.len
+                let other: AggUse = stores.get(o)
+                if o != s and other.field < 0 and pos_dom(m, f, other.block, other.index, load.block, load.index) and pos_dom(m, f, st.block, st.index, other.block, other.index)
+                    later = true
+                o += 1
+            if not later
+                if best >= 0
+                    return false
+                best = s
+        s += 1
+    if best < 0
+        return false
+    let base: AggUse = stores.get(best)
+    var found_f: Vec<i64> = vec_new<i64>()
+    var found_v: Vec<i64> = vec_new<i64>()
+    var found_b: Vec<i64> = vec_new<i64>()
+    var found_i: Vec<i64> = vec_new<i64>()
+    var found_at: Vec<i64> = vec_new<i64>()
+    if not between(m, f, bare, ty, base.block, base.index, load.block, load.index, @&found_f, @&found_v, @&found_b, @&found_i, @&found_at)
+        return false
+    var keep_f: Vec<i64> = vec_new<i64>()
+    var keep_v: Vec<i64> = vec_new<i64>()
+    var keep_b: Vec<i64> = vec_new<i64>()
+    var keep_i: Vec<i64> = vec_new<i64>()
+    var u: i64 = 0
+    while u < found_f.len
+        if not listed_at(@found_at, found_at.get(u), u) and pos_dom(m, f, found_b.get(u), found_i.get(u), load.block, load.index)
+            keep_f.push(found_f.get(u))
+            keep_v.push(found_v.get(u))
+            keep_b.push(found_b.get(u))
+            keep_i.push(found_i.get(u))
+        else if not pos_dom(m, f, found_b.get(u), found_i.get(u), load.block, load.index)
+            return false
+        u += 1
+    sort_fields(@&keep_f, @&keep_v, @&keep_b, @&keep_i, m, f)
+    let first: i64 = overs_f.len
+    var j: i64 = 0
+    while j < keep_f.len
+        overs_f.push(keep_f.get(j))
+        overs_v.push(keep_v.get(j))
+        j += 1
+    plans.push(AggPlan { at: load.at, base: base.value, load_field: load.field, first: first, count: keep_f.len })
+    true
+
+# True when `at` was already kept at an earlier index. A path that sees one
+# store twice must apply it once.
+fn listed_at(ats: @Vec<i64>, at: i64, limit: i64) -> bool
+    var i: i64 = 0
+    while i < limit
+        if ats.get(i) == at
+            return true
+        i += 1
+    false
+
+fn sort_fields(fields: @&Vec<i64>, values: @&Vec<i64>, blocks: @&Vec<i64>, indexes: @&Vec<i64>, m: @Module, f: @Function)
+    var i: i64 = 1
+    while i < fields.len
+        let field: i64 = fields.get(i)
+        let value: i64 = values.get(i)
+        let block: i64 = blocks.get(i)
+        let index: i64 = indexes.get(i)
+        var j: i64 = i
+        while j > 0 and pos_dom(m, f, block, index, blocks.get(j - 1), indexes.get(j - 1))
+            fields.set(j, fields.get(j - 1))
+            values.set(j, values.get(j - 1))
+            blocks.set(j, blocks.get(j - 1))
+            indexes.set(j, indexes.get(j - 1))
+            j -= 1
+        fields.set(j, field)
+        values.set(j, value)
+        blocks.set(j, block)
+        indexes.set(j, index)
+        i += 1
+
+# Field stores strictly after the whole store and before the load. False when
+# another whole store is in that span, or the load's block can reach itself
+# and the store is in another block.
+fn between(m: @Module, f: @Function, bare: StrView, ty: i64, sb: i64, si: i64, lb: i64, li: i64, fields: @&Vec<i64>, values: @&Vec<i64>, blocks: @&Vec<i64>, indexes: @&Vec<i64>, ats: @&Vec<i64>) -> bool
+    if sb == lb
+        return scan_span(m, f, bare, ty, sb, si + 1, li, fields, values, blocks, indexes, ats)
+    if in_cycle(m, f, lb)
+        return false
+    if not scan_span(m, f, bare, ty, sb, si + 1, -1, fields, values, blocks, indexes, ats)
+        return false
+    var seen: Vec<i64> = vec_new<i64>()
+    var n: i64 = 0
+    while n < f.nblocks
+        seen.push(0)
+        n += 1
+    seen.set(sb, 1)
+    var stack: Vec<i64> = vec_new<i64>()
+    var suc: Vec<i64> = vec_new<i64>()
+    edges(m, f, sb, @&suc)
+    var e: i64 = 0
+    while e < suc.len
+        stack.push(suc.get(e))
+        e += 1
+    var walk: bool = true
+    while walk and stack.len > 0
+        let b: i64 = stack.pop()
+        if b != sb and seen.get(b) == 0
+            seen.set(b, 1)
+            let stop: i64 = if b == lb then li else -1
+            if not scan_span(m, f, bare, ty, b, 0, stop, fields, values, blocks, indexes, ats)
+                walk = false
+            if walk and b != lb
+                suc.clear()
+                edges(m, f, b, @&suc)
+                e = 0
+                while e < suc.len
+                    stack.push(suc.get(e))
+                    e += 1
+    walk
+
+fn scan_span(m: @Module, f: @Function, bare: StrView, ty: i64, block: i64, from_k: i64, to_k: i64, fields: @&Vec<i64>, values: @&Vec<i64>, blocks: @&Vec<i64>, indexes: @&Vec<i64>, ats: @&Vec<i64>) -> bool
+    let blk: Block = m.blocks.get(f.first_block + block)
+    let limit: i64 = if to_k < 0 then blk.count else to_k
+    var k: i64 = from_k
+    while k < limit
+        let inst: Inst = m.insts.get(blk.first + k)
+        if inst.op == Opcode.Store and inst.count >= 2 and not inst.is_volatile
+            match ptr_field(m, f, operand(m, @inst, 1), bare, ty)
+                Some(field) =>
+                    if field < 0
+                        return false
+                    fields.push(field)
+                    values.push(operand(m, @inst, 0))
+                    blocks.push(block)
+                    indexes.push(k)
+                    ats.push(blk.first + k)
+                None => pass
+        k += 1
+    true
+
+fn in_cycle(m: @Module, f: @Function, b: i64) -> bool
+    var seen: Vec<i64> = vec_new<i64>()
+    var n: i64 = 0
+    while n < f.nblocks
+        seen.push(0)
+        n += 1
+    var stack: Vec<i64> = vec_new<i64>()
+    var suc: Vec<i64> = vec_new<i64>()
+    edges(m, f, b, @&suc)
+    var e: i64 = 0
+    while e < suc.len
+        stack.push(suc.get(e))
+        e += 1
+    var found: bool = false
+    while not found and stack.len > 0
+        let x: i64 = stack.pop()
+        if x == b
+            found = true
+        else if seen.get(x) == 0
+            seen.set(x, 1)
+            suc.clear()
+            edges(m, f, x, @&suc)
+            e = 0
+            while e < suc.len
+                stack.push(suc.get(e))
+                e += 1
+    found
+
+fn apply_plans(m: @&Module, f: @Function, bare: StrView, ty: i64, plans: @Vec<AggPlan>, overs_f: @Vec<i64>, overs_v: @Vec<i64>, geps: @&Vec<StrView>)
+    var b: i64 = 0
+    while b < f.nblocks
+        let bi: i64 = f.first_block + b
+        let blk: Block = m.blocks.get(bi)
+        var keep: Vec<i64> = vec_new<i64>()
+        var grew: bool = false
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.op == Opcode.Alloca and sigil_name(inst.name).eq(bare)
+                grew = true
+            else if inst.op == Opcode.Gep and gep_base_is(m, @inst, bare)
+                grew = true
+            else if inst.op == Opcode.Store and inst.count >= 2 and ours(m, operand(m, @inst, 1), bare, geps)
+                grew = true
+            else if inst.op == Opcode.Load and inst.name.len > 0 and ours(m, operand(m, @inst, 0), bare, geps)
+                match find_plan(plans, at)
+                    Some(p) =>
+                        let result: i64 = emit_chain(m, ty, p, overs_f, overs_v, @&keep)
+                        rauw(m, f, inst.name, result)
+                        grew = true
+                    None => keep.push(at)
+            else
+                keep.push(at)
+            k += 1
+        if grew
+            rebuild_block(m, bi, @keep)
+        b += 1
+
+fn find_plan(plans: @Vec<AggPlan>, at: i64) -> Option<AggPlan>
+    var i: i64 = 0
+    while i < plans.len
+        let p: AggPlan = plans.get(i)
+        if p.at == at
+            return Some(p)
+        i += 1
+    None
+
+fn emit_chain(m: @&Module, ty: i64, plan: AggPlan, overs_f: @Vec<i64>, overs_v: @Vec<i64>, keep: @&Vec<i64>) -> i64
+    var cur: i64 = plan.base
+    var i: i64 = 0
+    while i < plan.count
+        cur = emit_insert(m, ty, cur, overs_v.get(plan.first + i), overs_f.get(plan.first + i), keep)
+        i += 1
+    if plan.load_field < 0
+        return cur
+    emit_extract(m, ty, cur, plan.load_field, keep)
+
+fn emit_insert(m: @&Module, ty: i64, base: i64, value: i64, field: i64, keep: @&Vec<i64>) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(base)
+    ops.push(value)
+    var inst: Inst = inst_blank(Opcode.InsertValue, name, ty)
+    inst.idx_first = m.ints.len
+    inst.idx_count = 1
+    m.ints.push(field)
+    keep.push(emit(m, inst, @ops))
+    vid
+
+fn emit_extract(m: @&Module, ty: i64, base: i64, field: i64, keep: @&Vec<i64>) -> i64
+    let part: Member = member(m, ty, field)
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, part.ty, name)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(base)
+    var inst: Inst = inst_blank(Opcode.ExtractValue, name, part.ty)
+    inst.idx_first = m.ints.len
+    inst.idx_count = 1
+    m.ints.push(field)
+    keep.push(emit(m, inst, @ops))
+    vid
+
+fn pos_dom(m: @Module, f: @Function, sb: i64, si: i64, lb: i64, li: i64) -> bool
+    if sb == lb
+        return si < li
+    dominates(m, f, sb, lb)
+
+fn gep_base_is(m: @Module, inst: @Inst, bare: StrView) -> bool
+    inst.count >= 1 and agg_names(m, operand(m, inst, 0), bare)
+
+# The field selected by `gep base, 0, field`, when that field exists.
+fn field_index(m: @Module, inst: @Inst, ty: i64) -> Option<i64>
+    if inst.count != 3
+        return None
+    match int_of(m, operand(m, inst, 1))
+        Some(zero) =>
+            if zero != 0
+                return None
+        None => return None
+    match int_of(m, operand(m, inst, 2))
+        Some(field) =>
+            if field < 0 or field >= member_count(m, ty)
+                return None
+            Some(field)
+        None => None
+
+# -1 is the whole alloca. A gep of it is the field. None is some other pointer.
+fn ptr_field(m: @Module, f: @Function, vid: i64, bare: StrView, ty: i64) -> Option<i64>
+    if agg_names(m, vid, bare)
+        return Some(-1)
+    let text: StrView = local_text(m, vid)
+    if text.len == 0
+        return None
+    let def: i64 = find_def(m, f, text)
+    if def < 0
+        return None
+    let inst: Inst = m.insts.get(def)
+    if inst.op != Opcode.Gep or not gep_base_is(m, @inst, bare)
+        return None
+    field_index(m, @inst, ty)
+
+fn local_text(m: @Module, vid: i64) -> StrView
+    if vid < 0 or vid >= m.values.len
+        return ""
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Local and v.ty != TY_LABEL
+        return v.text
+    ""
+
+fn agg_names(m: @Module, vid: i64, bare: StrView) -> bool
+    if vid < 0 or vid >= m.values.len or bare.len == 0
+        return false
+    let v: IrValue = m.values.get(vid)
+    v.kind == ValueKind.Local and v.ty != TY_LABEL and sigil_name(v.text).eq(bare)
+
+fn gep_named(m: @Module, vid: i64, geps: @&Vec<StrView>) -> bool
+    let text: StrView = local_text(m, vid)
+    if text.len == 0
+        return false
+    let want: StrView = sigil_name(text)
+    var i: i64 = 0
+    while i < geps.len
+        if sigil_name(geps.get(i)).eq(want)
+            return true
+        i += 1
+    false
+
+fn ours(m: @Module, vid: i64, bare: StrView, geps: @&Vec<StrView>) -> bool
+    agg_names(m, vid, bare) or gep_named(m, vid, geps)
+
+fn touches(m: @Module, inst: @Inst, bare: StrView, geps: @&Vec<StrView>) -> bool
+    var i: i64 = 0
+    while i < inst.count
+        if ours(m, operand(m, inst, i), bare, geps)
+            return true
+        i += 1
+    false
+
+# A direct or indirect gep of `bare`. A chain makes the alloca ineligible.
+fn traces_alloca(m: @Module, f: @Function, inst: @Inst, bare: StrView, depth: i64) -> bool
+    if depth > 8 or inst.count < 1
+        return true
+    if gep_base_is(m, inst, bare)
+        return true
+    let text: StrView = local_text(m, operand(m, inst, 0))
+    if text.len == 0
+        return false
+    let def: i64 = find_def(m, f, text)
+    if def < 0
+        return false
+    let inner: Inst = m.insts.get(def)
+    if inner.op != Opcode.Gep
+        return false
+    traces_alloca(m, f, @inner, bare, depth + 1)
+
+fn dbg_call(m: @Module, inst: @Inst) -> bool
+    if inst.op != Opcode.Call or inst.count < 1
+        return false
+    let callee: IrValue = m.values.get(operand(m, inst, 0))
+    callee.kind == ValueKind.Global and sigil_name(callee.text).starts_with("llvm.dbg.")
+
+fn agg_same_ty(m: @Module, a: i64, b: i64) -> bool
+    a >= 0 and b >= 0 and m.resolve(a) == m.resolve(b)
+
+fn load_ty_ok(m: @Module, agg: i64, got: i64, field: i64) -> bool
+    if field < 0
+        return agg_same_ty(m, agg, got)
+    if field >= member_count(m, agg)
+        return false
+    agg_same_ty(m, member(m, agg, field).ty, got)
+
+fn store_ty_ok(m: @Module, agg: i64, stored: i64, field: i64) -> bool
+    if stored < 0 or stored >= m.values.len
+        return false
+    load_ty_ok(m, agg, m.values.get(stored).ty, field)
