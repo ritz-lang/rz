@@ -5,8 +5,9 @@
 #
 #   linux uname -a                 the first run makes the Alpine root
 #   linux sh -c 'echo hi > ~/x'    then ~/x is read natively, on the host
-#   linux                          an interactive ash: ls, uname -m, then a
-#                                  sleep that Ctrl-C ends (status 130), exit
+#   linux                          an interactive ash: ls, uname -m, a busy
+#                                  loop and then a sleep that Ctrl-C ends
+#                                  (status 130), exit
 #   linux sh -c 'echo ... > /etc/apk/repositories'
 #   linux apk add --no-progress tree   fetched from tools/alpine_mirror.py
 #   linux tree /etc/apk            the package runs
@@ -47,7 +48,13 @@
 # backend under KVM with the host CPU, and skips without KVM or VMX. The
 # tier-1 list does not name this boot.
 #
-# A fourth boot logs in to Prism and repeats the clone and build from a tile.
+# Boot 4 (`-- stage=storm`), the same disk on four CPUs: lx's runners are
+# then two APs, so its vCPUs run at once (vm/runner.ritz runner_spread
+# leaves the BSP out). `linux sh -c` runs /bin/true 200 times, and
+# each vfork child moves to the other vCPU at its exec while the shell
+# waits; the log has to show vCPUs entering on two APs and none on the BSP.
+#
+# A fifth boot logs in to Prism and repeats the clone and build from a tile.
 # Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds each boot may take (default 1000; TCG: x4)
@@ -231,10 +238,11 @@ start_fixture() {
     exit 1
 }
 
-# boot NAME STAGE: one boot of the ESP and the /home disk with linuxinit in
-# STAGE; its serial log is $LOGDIR/lx_linux_NAME.log.
+# boot NAME STAGE [CPUS]: one boot of the ESP and the /home disk with
+# linuxinit in STAGE, on CPUS CPUs (default 3); its serial log is
+# $LOGDIR/lx_linux_NAME.log.
 boot() {
-    local name="$1" stage="$2"
+    local name="$1" stage="$2" cpus="${3:-3}"
     local log="$LOGDIR/lx_linux_$name.log"
     : > "$log"
     # The net stage homes every user spawn on the AP, netd's CPU, so lx's
@@ -248,9 +256,10 @@ boot() {
         start_fixture "$name"
         netdev="$netdev,hostfwd=tcp:127.0.0.1:$SERVE_PORT-:$GUEST_SERVE_PORT"
     fi
-    echo "--- boot $name: linux from a terminal, stage=$stage (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+    echo "--- boot $name: linux from a terminal, stage=$stage, $cpus CPUs (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+    local started=$SECONDS
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split \
-        "${ACCEL_ARGS[@]}" -smp 3 -m 2G \
+        "${ACCEL_ARGS[@]}" -smp "$cpus" -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none -serial "file:$log" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
@@ -261,6 +270,7 @@ boot() {
         -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
         -netdev "$netdev"
     local rc=$?
+    echo "--- boot $name took $((SECONDS - started))s"
     stop_mirror
     if [ "$rc" -eq 124 ]; then
         echo "FAIL: boot $name timed out after ${TIMEOUT}s"
@@ -274,6 +284,7 @@ boot() {
 check() {
     python3 -I - "$LOGDIR/lx_linux_$1.log" "$LOGDIR/mirror-$1.log" "$2" "$PACKAGE" "$LOGDIR/fixture-$1.log" "$BACKEND" <<'PY'
 import os
+import re
 import sys
 log = open(sys.argv[1], "rb").read()
 served = open(sys.argv[2], "rb").read()
@@ -361,6 +372,20 @@ elif stage == "net":
     on_ap = b"[vm] a vcpu first enters on cpu 1" in log or b"[vm] a vcpu first enters on cpu 2" in log
     if backend == "svm" and not on_ap:
         bad("runners: no lx guest ran on an AP")
+elif stage == "storm":
+    marks = [
+        b"linuxinit: start",
+        b"storm-200",
+        b"linuxinit: vfork storm ok",
+        b"linuxinit: done",
+        b"[exit] init exited with code 0",
+    ]
+    entered = set(re.findall(rb"\[vm\] a vcpu first enters on cpu (\d+)", log))
+    if backend == "svm":
+        if b"0" in entered:
+            bad("runners: a vCPU ran on the BSP")
+        if len(entered - {b"0"}) < 2:
+            bad("runners: the vCPUs did not run on two APs")
 else:
     marks = [
         b"[OK] Persistent storage (goliath image: boot 2",
@@ -406,6 +431,9 @@ echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched a
 boot net net || exit 1
 check net net || exit 1
 echo "PASS (net): apk add $NET_PACKAGES, HTTPS clone, make check, nc -l served the host"
+boot storm storm 4 || exit 1
+check storm storm || exit 1
+echo "PASS (storm): 200 vfork+execs with lx's vCPUs at once on two APs"
 
 # Boot the desktop against the same /home that apk populated. A separate
 # destination forces a fresh clone and build. Read the result from VGA.
