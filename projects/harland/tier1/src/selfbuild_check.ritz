@@ -1,15 +1,15 @@
 # selfbuild_check: the guest builds one [[bin]] of a package, reports its hash
 # and leaves the binary on its disk. projects/harland/tools/
 # test_selfbuild_boot.sh boots the dev-box image with
-# `-- run=/test/selfbuild_check PACKAGE BIN` and a blank data disk, reads its
+# `-- run=/test/selfbuild_check PACKAGE BIN [release]` and a blank data disk, reads its
 # lines on COM1, compares the hash with the one the host's build of the same
 # tree makes, and takes the ELF out of the disk's goliath image after
 # power-off (tools/selfbuild_copyout.py).
 #
-#   build             /bin/rz build PACKAGE --bin BIN, with the image's own
-#                     ritz1 -> rllvm -> rld; its progress goes to
-#                     the console
-#   elf               the linked PACKAGE/build/debug/BIN's size and sha256
+#   build             /bin/rz build PACKAGE --bin BIN (and --release when
+#                     asked), with the image's own ritz1 -> rllvm -> rld;
+#                     its progress goes to the console
+#   elf               the linked PACKAGE/build/<profile>/BIN's size and sha256
 #   SELFBUILD_SHA256  that sha256 again, alone on its line, for the host to
 #                     compare
 #   saved             the ELF written to /var/BIN and synced, and how long
@@ -20,6 +20,7 @@
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.fs { path_join, read_file, sync, write_file_bytes }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_strview }
@@ -29,22 +30,42 @@ import ritzlib.timer { now_nanos }
 
 # The persistent disk, where the host reads the ELF after power-off.
 const VAR: StrView = "/var"
-const OUT_DIR: StrView = "build/debug"
 const NS_PER_MS: i64 = 1000000
 const STATUS_OK: i32 = 0
 const STATUS_FAIL: i32 = 1
-# argv: the program, PACKAGE, BIN.
+# argv: the program, PACKAGE, BIN, then the profile when it is not debug.
 const ARG_COUNT: i64 = 3
+const RELEASE: StrView = "release"
 
-# What to build: the package's directory and the [[bin]] in it.
+# The build profile rz builds.
+enum Profile
+    Debug
+    Release
+
+impl Profile
+    # The profile the optional argv word names: none is debug, `release` is
+    # release, any other word is None.
+    fn named(word: Option<StrView>) -> Option<Profile>
+        match word
+            None => Some(Profile.Debug)
+            Some(w) => if w.eq(RELEASE) then Some(Profile.Release) else None
+
+    # PACKAGE's build directory for this profile.
+    fn out_dir(self: Profile) -> StrView
+        match self
+            Debug => "build/debug"
+            Release => "build/release"
+
+# What to build: the package's directory, the [[bin]] in it and the profile.
 struct Target
     package: StrView
     bin: StrView
+    profile: Profile
 
 impl Target
-    # PACKAGE/build/debug/BIN, the ELF rz links.
+    # PACKAGE/build/<profile>/BIN, the ELF rz links.
     fn elf(self: @Target) -> String
-        let out_dir: String = path_join(self.package, OUT_DIR)
+        let out_dir: String = path_join(self.package, self.profile.out_dir())
         path_join(out_dir.as_view(), self.bin)
 
     # /var/BIN, where the ELF is saved.
@@ -76,10 +97,14 @@ impl Failure
 fn elapsed_ms(since: i64) -> i64
     (now_nanos() - since) / NS_PER_MS
 
-# Run `rz build PACKAGE --bin BIN` with this process's console.
+# Run `rz build PACKAGE --bin BIN`, with --release for the release profile,
+# with this process's console.
 fn build(target: @Target) -> Result<(), Failure>
-    let args: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
-    let cmd: Command = command("/bin/rz", @args)
+    let debug: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
+    let release: [6]StrView = ["rz", "build", target.package, "--bin", target.bin, "--release"]
+    let cmd: Command = match target.profile
+        Debug => command("/bin/rz", @debug)
+        Release => command("/bin/rz", @release)
     var child: Child = match cmd.spawn()
         Ok(c) => c
         Err(e) => return Err(Failure.Spawn(e.code()))
@@ -115,12 +140,19 @@ fn run(target: @Target) -> Result<(), Failure>
     print("[selfbuild] saved {target.saved().as_view()} in {elapsed_ms(save_start)} ms\n")
     Ok(())
 
+fn usage() -> i32
+    print("[selfbuild] FAIL usage: selfbuild_check PACKAGE BIN [release]\n")
+    STATUS_FAIL
+
 # Build PACKAGE's BIN and save it: 0 once the ELF is on the disk, else 1.
 pub fn main(args: Span<StrView>) -> i32
-    if args.len != ARG_COUNT
-        print("[selfbuild] FAIL usage: selfbuild_check PACKAGE BIN\n")
-        return STATUS_FAIL
-    let target: Target = Target { package: args[1], bin: args[2] }
+    if args.len < ARG_COUNT or args.len > ARG_COUNT + 1
+        return usage()
+    let word: Option<StrView> = if args.len > ARG_COUNT then Some(args[ARG_COUNT]) else None
+    let profile: Profile = match Profile.named(word)
+        Some(p) => p
+        None => return usage()
+    let target: Target = Target { package: args[1], bin: args[2], profile: profile }
     print("[selfbuild] building {target.bin} of {target.package} on the guest\n")
     match run(@target)
         Ok(_) =>
