@@ -1,40 +1,23 @@
-# array_methods: Array.prototype's methods (ECMA-262 §23.1.3), generic over
-# array-likes.
-#
-# Each method takes `this` as the object ToObject makes of it, reads its
-# `length` through [[Get]] (a getter or a valueOf may run), asks HasProperty
-# before reading an index so a hole, own or inherited, is told from an
-# undefined, and writes through [[Set]] with a refusal thrown. That is why
-# they run on a Machine: any step may call back into JavaScript. A
-# primitive `this` other than undefined and null stands for its wrapper,
-# which z8 does not build: reads go to its prototype and writes vanish.
+# array_methods: Array.prototype's searching, callback, adding, removing,
+# copying and reordering methods (ECMA-262 §23.1.3), generic over
+# array-likes as lib/builtin/array_like reads and writes them. They run on
+# a Machine because any step may call back into JavaScript.
 #
 # Results are made by ArraySpeciesCreate, which without symbols is always
 # ArrayCreate.
 
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.math.round { trunc }
 import ritzlib.result { Result }
-import ritzlib.span { span_empty }
-import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
 
-import lib.builtin { BuiltinError }
 import lib.builtin.array { array_is_array }
-import lib.builtin.object { object_proto_to_string }
-import lib.convert {
-    Machine, is_nullish, realm_try, strictly_equal, to_js_string, to_number_abstract,
-    to_property_key
+import lib.builtin.array_like {
+    MAX_SAFE_LENGTH, array_species_create, clamp_relative, element_create, element_delete,
+    element_get, element_has, element_move, element_put, index_value, length_of_array_like,
+    nth_argument, relative_end, require_callable, require_object, set_length,
+    throw_type_error, to_integer_or_infinity
 }
-import lib.fault { Abrupt, Fault }
-import lib.native { ErrorClass }
-import lib.object { MAX_ARRAY_LENGTH }
-import lib.shape { PropertyKey }
-import lib.string { JSString }
-import lib.value { HeapHandle, Value, ValueTag }
-
-# 2^53 - 1: the longest length ToLength gives.
-const MAX_SAFE_LENGTH: i64 = 9_007_199_254_740_991
+import lib.convert { Machine, strictly_equal }
+import lib.fault { Abrupt }
+import lib.value { Value }
 
 # The methods that call a callback once per present element.
 pub enum ArrayIteration
@@ -54,152 +37,19 @@ pub enum Fold
     FromLeft
     FromRight
 
-# The argument at `at`, or undefined past the end.
-fn arg(args: [Value], at: i64) -> Value
-    if at < args.len
-        return args[at]
-    Value.from_undefined()
-
-fn type_error<M: Machine>(m: @&M, message: StrView) -> Abrupt
-    m.throw_error(ErrorClass.TypeError, message)
-
-fn out_of_memory() -> Abrupt
-    Abrupt.Fault(Fault.OutOfMemory)
-
-# The TypeError for a callback or comparator that cannot be called.
-fn not_a_function<M: Machine>(m: @&M, value: Value) -> Abrupt
-    var message: String = string_new()
-    format_into(@&message, "{m.realm().type_of(value)} is not a function")
-    type_error(m, message.as_view())
-
-# ToObject (§7.1.18) of a method's `this`: undefined and null throw.
-fn require_object<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
-    if is_nullish(this)
-        return Err(type_error(m, "Array.prototype method called on null or undefined"))
-    Ok(this)
-
-fn name_key<M: Machine>(m: @&M, text: StrView) -> Result<PropertyKey, Abrupt>
-    let id: Result<i64, BuiltinError> = m.realm().name_id(text)
-    Ok(PropertyKey.string(realm_try(m, id)?))
-
-# The key of index `k`: an array index below 2^32 - 1, its digits above.
-fn index_key<M: Machine>(m: @&M, k: i64) -> Result<PropertyKey, Abrupt>
-    if k >= 0 and k < MAX_ARRAY_LENGTH
-        return Ok(PropertyKey.index(k))
-    to_property_key(m, Value.from_number(k as f64))
-
-fn get_at<M: Machine>(m: @&M, o: Value, k: i64) -> Result<Value, Abrupt>
-    let key: PropertyKey = index_key(m, k)?
-    m.get(o, key)
-
-fn has_at<M: Machine>(m: @&M, o: Value, k: i64) -> Result<bool, Abrupt>
-    let key: PropertyKey = index_key(m, k)?
-    m.has_property(o, key)
-
-fn put_at<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
-    let key: PropertyKey = index_key(m, k)?
-    m.put(o, key, value)
-
-# CreateDataPropertyOrThrow of index `k`: how a result array is filled.
-fn create_at<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
-    let key: PropertyKey = index_key(m, k)?
-    m.create_data_property(o, key, value)
-
-fn delete_at<M: Machine>(m: @&M, o: Value, k: i64) -> Result<(), Abrupt>
-    let key: PropertyKey = index_key(m, k)?
-    m.delete_property(o, key)
-
-# Element `from` moved to `to`, or `to` deleted when `from` is a hole.
-fn move_element<M: Machine>(m: @&M, o: Value, from: i64, to: i64) -> Result<(), Abrupt>
-    if has_at(m, o, from)?
-        let value: Value = get_at(m, o, from)?
-        return put_at(m, o, to, value)
-    delete_at(m, o, to)
-
-fn set_length<M: Machine>(m: @&M, o: Value, length: i64) -> Result<(), Abrupt>
-    let key: PropertyKey = name_key(m, "length")?
-    m.put(o, key, Value.from_number(length as f64))
-
-# ToLength (§7.1.20): the integer part, clamped to 0..=2^53 - 1.
-pub fn to_length(n: f64) -> i64
-    if n != n or n <= 0.0
-        return 0
-    if n >= MAX_SAFE_LENGTH as f64
-        return MAX_SAFE_LENGTH
-    n as i64
-
-# LengthOfArrayLike (§7.3.18).
-fn length_of_array_like<M: Machine>(m: @&M, o: Value) -> Result<i64, Abrupt>
-    let key: PropertyKey = name_key(m, "length")?
-    let length: Value = m.get(o, key)?
-    let n: f64 = to_number_abstract(m, length)?
-    Ok(to_length(n))
-
-# ToIntegerOrInfinity (§7.1.5): NaN is 0, an infinity stays one.
-fn to_integer_or_infinity<M: Machine>(m: @&M, value: Value) -> Result<f64, Abrupt>
-    let n: f64 = to_number_abstract(m, value)?
-    if n != n
-        return Ok(0.0)
-    if n - n != 0.0
-        return Ok(n)
-    Ok(trunc(n))
-
-# A relative position resolved against `length`: a negative one counts back
-# from the end; the result is clamped to 0..=length.
-fn clamp_relative(relative: f64, length: i64) -> i64
-    if relative < 0.0
-        let back: f64 = length as f64 + relative
-        return if back < 0.0 then 0 else back as i64
-    if relative > length as f64 then length else relative as i64
-
-# ArrayCreate (§10.4.2.2): a fresh array of `length`, a RangeError past 2^32 - 1.
-fn array_create<M: Machine>(m: @&M, length: i64) -> Result<Value, Abrupt>
-    if length > MAX_ARRAY_LENGTH
-        return Err(m.throw_error(ErrorClass.RangeError, "Invalid array length"))
-    let made: Result<HeapHandle, BuiltinError> = m.realm().new_array()
-    let array: HeapHandle = realm_try(m, made)?
-    let sized: Result<(), BuiltinError> = m.realm().object_set_array_length(array, length)
-    realm_try(m, sized)?
-    Ok(Value.from_object(array))
-
-# ArraySpeciesCreate (§10.4.2.3) as far as z8 can take it: an array's
-# `constructor` is read, and one that is neither undefined nor an object is
-# a TypeError. z8 has no symbols, so no @@species names another
-# constructor and the result is always ArrayCreate's.
-fn array_species_create<M: Machine>(m: @&M, original: Value, length: i64) -> Result<Value, Abrupt>
-    if array_is_array(m.realm(), original)
-        let key: PropertyKey = name_key(m, "constructor")?
-        let constructor: Value = m.get(original, key)?
-        if constructor.tag != ValueTag.Undefined and constructor.tag != ValueTag.Object
-            return Err(type_error(m, "object.constructor is not a constructor"))
-    array_create(m, length)
-
-fn index_value(k: i64) -> Value
-    Value.from_number(k as f64)
-
-# A callback that must be callable, checked after `length` is read.
-fn require_callable<M: Machine>(m: @&M, callback: Value) -> Result<Value, Abrupt>
-    if not m.is_callable(callback)
-        return Err(not_a_function(m, callback))
-    Ok(callback)
-
-# ============================================================================
-# Searching
-# ============================================================================
-
 # Array.prototype.indexOf(searchElement, fromIndex) (§23.1.3.17).
 pub fn array_index_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
     if length == 0
         return Ok(index_value(-1))
-    let n: f64 = to_integer_or_infinity(m, arg(args, 1))?
+    let n: f64 = to_integer_or_infinity(m, nth_argument(args, 1))?
     if n >= length as f64
         return Ok(index_value(-1))
-    let target: Value = arg(args, 0)
+    let target: Value = nth_argument(args, 0)
     for k in clamp_relative(n, length)..length
-        if has_at(m, o, k)?
-            let element: Value = get_at(m, o, k)?
+        if element_has(m, o, k)?
+            let element: Value = element_get(m, o, k)?
             if strictly_equal(m, element, target)
                 return Ok(index_value(k))
     Ok(index_value(-1))
@@ -221,18 +71,14 @@ pub fn array_last_index_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Re
         k = back as i64
     else if n < k as f64
         k = n as i64
-    let target: Value = arg(args, 0)
+    let target: Value = nth_argument(args, 0)
     while k >= 0
-        if has_at(m, o, k)?
-            let element: Value = get_at(m, o, k)?
+        if element_has(m, o, k)?
+            let element: Value = element_get(m, o, k)?
             if strictly_equal(m, element, target)
                 return Ok(index_value(k))
         k -= 1
     Ok(index_value(-1))
-
-# ============================================================================
-# Callbacks
-# ============================================================================
 
 # forEach, map, filter, every and some (§23.1.3): the callback runs with
 # (element, index, object) and `this` bound to the second argument, once
@@ -241,26 +87,26 @@ pub fn array_iterate<M: Machine>(m: @&M, kind: ArrayIteration, this: Value,
                                  args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let callback: Value = require_callable(m, arg(args, 0))?
-    let this_arg: Value = arg(args, 1)
+    let callback: Value = require_callable(m, nth_argument(args, 0))?
+    let this_arg: Value = nth_argument(args, 1)
     let out: Value = match kind
         ArrayIteration.Map => array_species_create(m, o, length)?
         ArrayIteration.Filter => array_species_create(m, o, 0)?
         _ => Value.from_undefined()
     var kept: i64 = 0
     for k in 0..length
-        if not has_at(m, o, k)?
+        if not element_has(m, o, k)?
             continue
-        let element: Value = get_at(m, o, k)?
+        let element: Value = element_get(m, o, k)?
         let call_args: [3]Value = [element, index_value(k), o]
         let answer: Value = m.call(callback, this_arg, @call_args)?
         let truthy: bool = m.realm().to_boolean(answer)
         match kind
             ArrayIteration.ForEach => pass
-            ArrayIteration.Map => create_at(m, out, k, answer)?
+            ArrayIteration.Map => element_create(m, out, k, answer)?
             ArrayIteration.Filter =>
                 if truthy
-                    create_at(m, out, kept, element)?
+                    element_create(m, out, kept, element)?
                     kept += 1
             ArrayIteration.Every =>
                 if not truthy
@@ -282,24 +128,24 @@ pub fn array_reduce<M: Machine>(m: @&M, fold: Fold, this: Value,
                                 args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let callback: Value = require_callable(m, arg(args, 0))?
+    let callback: Value = require_callable(m, nth_argument(args, 0))?
     let step: i64 = match fold
         Fold.FromLeft => 1
         Fold.FromRight => -1
     var k: i64 = if step > 0 then 0 else length - 1
-    var accumulator: Value = arg(args, 1)
+    var accumulator: Value = nth_argument(args, 1)
     if args.len < 2
         var started: bool = false
         while not started and k >= 0 and k < length
-            if has_at(m, o, k)?
-                accumulator = get_at(m, o, k)?
+            if element_has(m, o, k)?
+                accumulator = element_get(m, o, k)?
                 started = true
             k += step
         if not started
-            return Err(type_error(m, "Reduce of empty array with no initial value"))
+            return Err(throw_type_error(m, "Reduce of empty array with no initial value"))
     while k >= 0 and k < length
-        if has_at(m, o, k)?
-            let element: Value = get_at(m, o, k)?
+        if element_has(m, o, k)?
+            let element: Value = element_get(m, o, k)?
             let call_args: [4]Value = [accumulator, element, index_value(k), o]
             accumulator = m.call(callback, Value.from_undefined(), @call_args)?
         k += step
@@ -311,10 +157,10 @@ pub fn array_find<M: Machine>(m: @&M, found: Found, this: Value,
                               args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let predicate: Value = require_callable(m, arg(args, 0))?
-    let this_arg: Value = arg(args, 1)
+    let predicate: Value = require_callable(m, nth_argument(args, 0))?
+    let this_arg: Value = nth_argument(args, 1)
     for k in 0..length
-        let element: Value = get_at(m, o, k)?
+        let element: Value = element_get(m, o, k)?
         let call_args: [3]Value = [element, index_value(k), o]
         let answer: Value = m.call(predicate, this_arg, @call_args)?
         if m.realm().to_boolean(answer)
@@ -325,18 +171,14 @@ pub fn array_find<M: Machine>(m: @&M, found: Found, this: Value,
         Found.Element => Ok(Value.from_undefined())
         Found.Index => Ok(index_value(-1))
 
-# ============================================================================
-# Adding and removing
-# ============================================================================
-
 # Array.prototype.push(...items) (§23.1.3.23): the new length.
 pub fn array_push<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
     if args.len > MAX_SAFE_LENGTH - length
-        return Err(type_error(m, "Pushing past the longest array-like length"))
+        return Err(throw_type_error(m, "Pushing past the longest array-like length"))
     for at in 0..args.len
-        put_at(m, o, length + at, args[at])?
+        element_put(m, o, length + at, args[at])?
     set_length(m, o, length + args.len)?
     Ok(index_value(length + args.len))
 
@@ -348,8 +190,8 @@ pub fn array_pop<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
     if length == 0
         set_length(m, o, 0)?
         return Ok(Value.from_undefined())
-    let element: Value = get_at(m, o, length - 1)?
-    delete_at(m, o, length - 1)?
+    let element: Value = element_get(m, o, length - 1)?
+    element_delete(m, o, length - 1)?
     set_length(m, o, length - 1)?
     Ok(element)
 
@@ -361,10 +203,10 @@ pub fn array_shift<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
     if length == 0
         set_length(m, o, 0)?
         return Ok(Value.from_undefined())
-    let first: Value = get_at(m, o, 0)?
+    let first: Value = element_get(m, o, 0)?
     for k in 1..length
-        move_element(m, o, k, k - 1)?
-    delete_at(m, o, length - 1)?
+        element_move(m, o, k, k - 1)?
+    element_delete(m, o, length - 1)?
     set_length(m, o, length - 1)?
     Ok(first)
 
@@ -376,13 +218,13 @@ pub fn array_unshift<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<V
     let count: i64 = args.len
     if count > 0
         if count > MAX_SAFE_LENGTH - length
-            return Err(type_error(m, "Unshifting past the longest array-like length"))
+            return Err(throw_type_error(m, "Unshifting past the longest array-like length"))
         var k: i64 = length
         while k > 0
-            move_element(m, o, k - 1, k + count - 1)?
+            element_move(m, o, k - 1, k + count - 1)?
             k -= 1
         for j in 0..count
-            put_at(m, o, j, args[j])?
+            element_put(m, o, j, args[j])?
     set_length(m, o, length + count)?
     Ok(index_value(length + count))
 
@@ -391,7 +233,7 @@ pub fn array_unshift<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<V
 pub fn array_splice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let start: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 0))?, length)
+    let start: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 0))?, length)
     var removed: i64 = 0
     if args.len == 1
         removed = length - start
@@ -400,47 +242,43 @@ pub fn array_splice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Va
         removed = clamp_relative(if wanted < 0.0 then 0.0 else wanted, length - start)
     let items: [Value] = if args.len > 2 then args.from(2) else args.from(args.len)
     if items.len - removed > MAX_SAFE_LENGTH - length
-        return Err(type_error(m, "Splicing past the longest array-like length"))
+        return Err(throw_type_error(m, "Splicing past the longest array-like length"))
     let out: Value = array_species_create(m, o, removed)?
     for k in 0..removed
-        if has_at(m, o, start + k)?
-            let element: Value = get_at(m, o, start + k)?
-            create_at(m, out, k, element)?
+        if element_has(m, o, start + k)?
+            let element: Value = element_get(m, o, start + k)?
+            element_create(m, out, k, element)?
     set_length(m, out, removed)?
     if items.len < removed
         for k in start..(length - removed)
-            move_element(m, o, k + removed, k + items.len)?
+            element_move(m, o, k + removed, k + items.len)?
         var k: i64 = length
         while k > length - removed + items.len
-            delete_at(m, o, k - 1)?
+            element_delete(m, o, k - 1)?
             k -= 1
     else if items.len > removed
         var k: i64 = length - removed
         while k > start
-            move_element(m, o, k + removed - 1, k + items.len - 1)?
+            element_move(m, o, k + removed - 1, k + items.len - 1)?
             k -= 1
     for j in 0..items.len
-        put_at(m, o, start + j, items[j])?
+        element_put(m, o, start + j, items[j])?
     set_length(m, o, length - removed + items.len)?
     Ok(out)
-
-# ============================================================================
-# Copying and reordering
-# ============================================================================
 
 # Array.prototype.slice(start, end) (§23.1.3.28): the range as a new array,
 # holes kept.
 pub fn array_slice<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let start: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 0))?, length)
-    let end: i64 = relative_end(m, arg(args, 1), length)?
+    let start: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 0))?, length)
+    let end: i64 = relative_end(m, nth_argument(args, 1), length)?
     let count: i64 = if end > start then end - start else 0
     let out: Value = array_species_create(m, o, count)?
     for n in 0..count
-        if has_at(m, o, start + n)?
-            let element: Value = get_at(m, o, start + n)?
-            create_at(m, out, n, element)?
+        if element_has(m, o, start + n)?
+            let element: Value = element_get(m, o, start + n)?
+            element_create(m, out, n, element)?
     set_length(m, out, count)?
     Ok(out)
 
@@ -455,35 +293,29 @@ pub fn array_concat<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Va
         if array_is_array(m.realm(), item)
             let length: i64 = length_of_array_like(m, item)?
             if length > MAX_SAFE_LENGTH - n
-                return Err(type_error(m, "Concatenating past the longest array-like length"))
+                return Err(throw_type_error(m, "Concatenating past the longest array-like length"))
             for k in 0..length
-                if has_at(m, item, k)?
-                    let element: Value = get_at(m, item, k)?
-                    create_at(m, out, n + k, element)?
+                if element_has(m, item, k)?
+                    let element: Value = element_get(m, item, k)?
+                    element_create(m, out, n + k, element)?
             n += length
         else
             if n >= MAX_SAFE_LENGTH
-                return Err(type_error(m, "Concatenating past the longest array-like length"))
-            create_at(m, out, n, item)?
+                return Err(throw_type_error(m, "Concatenating past the longest array-like length"))
+            element_create(m, out, n, item)?
             n += 1
     set_length(m, out, n)?
     Ok(out)
-
-# The end of a range from an optional argument: `length` when undefined.
-fn relative_end<M: Machine>(m: @&M, value: Value, length: i64) -> Result<i64, Abrupt>
-    if value.tag == ValueTag.Undefined
-        return Ok(length)
-    Ok(clamp_relative(to_integer_or_infinity(m, value)?, length))
 
 # Array.prototype.fill(value, start, end) (§23.1.3.7): `value` stored at each
 # index of the range.
 pub fn array_fill<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    let start: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 1))?, length)
-    let end: i64 = relative_end(m, arg(args, 2), length)?
+    let start: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 1))?, length)
+    let end: i64 = relative_end(m, nth_argument(args, 2), length)?
     for k in start..end
-        put_at(m, o, k, arg(args, 0))?
+        element_put(m, o, k, nth_argument(args, 0))?
     Ok(o)
 
 # Array.prototype.copyWithin(target, start, end) (§23.1.3.4): the range
@@ -492,9 +324,9 @@ pub fn array_fill<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Valu
 pub fn array_copy_within<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
     let o: Value = require_object(m, this)?
     let length: i64 = length_of_array_like(m, o)?
-    var to: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 0))?, length)
-    var from: i64 = clamp_relative(to_integer_or_infinity(m, arg(args, 1))?, length)
-    let end: i64 = relative_end(m, arg(args, 2), length)?
+    var to: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 0))?, length)
+    var from: i64 = clamp_relative(to_integer_or_infinity(m, nth_argument(args, 1))?, length)
+    let end: i64 = relative_end(m, nth_argument(args, 2), length)?
     var count: i64 = if end - from < length - to then end - from else length - to
     var step: i64 = 1
     if from < to and to < from + count
@@ -502,106 +334,11 @@ pub fn array_copy_within<M: Machine>(m: @&M, this: Value, args: [Value]) -> Resu
         from += count - 1
         to += count - 1
     while count > 0
-        move_element(m, o, from, to)?
+        element_move(m, o, from, to)?
         from += step
         to += step
         count -= 1
     Ok(o)
-
-# Array.of(...items) (§23.1.2.3): the items in a new `this` when it is a
-# constructor, given their count, else in a new array.
-pub fn array_of<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
-    var out: Value = Value.from_undefined()
-    if m.is_constructor(this)
-        let count: [1]Value = [index_value(args.len)]
-        out = m.construct(this, @count)?
-    else
-        out = array_create(m, args.len)?
-    for k in 0..args.len
-        create_at(m, out, k, args[k])?
-    set_length(m, out, args.len)?
-    Ok(out)
-
-# Array.from(items, mapfn, thisArg) (§23.1.2.1): a new `this` (when it is
-# a constructor) or array of the items, each passed through `mapfn` with
-# its index. z8 has no @@iterator, so an array and a String stand in for
-# the iterables: an array is walked as its iterator walks it, reading
-# `length` afresh at each step, and a String by code point. Anything else
-# is read as an array-like.
-pub fn array_from<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
-    let items: Value = arg(args, 0)
-    let mapper: Value = arg(args, 1)
-    if mapper.tag != ValueTag.Undefined and not m.is_callable(mapper)
-        return Err(not_a_function(m, mapper))
-    if is_nullish(items)
-        return Err(type_error(m, "Array.from needs an iterable or array-like object"))
-    let map: Mapper = Mapper { function: mapper, this_arg: arg(args, 2) }
-    if items.tag == ValueTag.String
-        return from_code_points(m, this, items, @map)
-    if array_is_array(m.realm(), items)
-        return from_iterated_array(m, this, items, @map)
-    let length: i64 = length_of_array_like(m, items)?
-    let count: [1]Value = [index_value(length)]
-    let out: Value = construct_or_create(m, this, @count, length)?
-    for k in 0..length
-        let element: Value = get_at(m, items, k)?
-        create_at(m, out, k, map_element(m, @map, element, k)?)?
-    set_length(m, out, length)?
-    Ok(out)
-
-# Array.from's optional mapping function and its `this`.
-struct Mapper
-    function: Value             # undefined when there is no mapping
-    this_arg: Value
-
-# `element` at index `k` through the mapping function, or itself without one.
-fn map_element<M: Machine>(m: @&M, map: @Mapper, element: Value, k: i64) -> Result<Value, Abrupt>
-    if map.function.tag == ValueTag.Undefined
-        return Ok(element)
-    let call_args: [2]Value = [element, index_value(k)]
-    m.call(map.function, map.this_arg, @call_args)
-
-# `new C(...args)` when `this` is a constructor, else ArrayCreate(length).
-fn construct_or_create<M: Machine>(m: @&M, this: Value, args: [Value],
-                                   length: i64) -> Result<Value, Abrupt>
-    if m.is_constructor(this)
-        return m.construct(this, args)
-    array_create(m, length)
-
-fn from_iterated_array<M: Machine>(m: @&M, this: Value, items: Value,
-                                   map: @Mapper) -> Result<Value, Abrupt>
-    let out: Value = construct_or_create(m, this, span_empty<Value>(), 0)?
-    var k: i64 = 0
-    while k < length_of_array_like(m, items)?
-        let element: Value = get_at(m, items, k)?
-        create_at(m, out, k, map_element(m, map, element, k)?)?
-        k += 1
-    set_length(m, out, k)?
-    Ok(out)
-
-fn from_code_points<M: Machine>(m: @&M, this: Value, items: Value,
-                                map: @Mapper) -> Result<Value, Abrupt>
-    let text: JSString = to_js_string(m, items)?
-    let out: Value = construct_or_create(m, this, span_empty<Value>(), 0)?
-    var at: i64 = 0
-    var k: i64 = 0
-    while at < text.len()
-        let width: i64 = code_point_width(@text, at)
-        let made: Result<Value, BuiltinError> = m.realm().make_js_string(text.slice(at, at + width))
-        let element: Value = realm_try(m, made)?
-        create_at(m, out, k, map_element(m, map, element, k)?)?
-        at += width
-        k += 1
-    set_length(m, out, k)?
-    Ok(out)
-
-# 2 when a surrogate pair starts at `at`, else 1.
-fn code_point_width(text: @JSString, at: i64) -> i64
-    let lead: u16 = text.code_unit_at(at).unwrap_or(0 as u16)
-    let trail: u16 = text.code_unit_at(at + 1).unwrap_or(0 as u16)
-    let is_lead: bool = lead >= 0xD800 and lead <= 0xDBFF
-    let is_trail: bool = trail >= 0xDC00 and trail <= 0xDFFF
-    if is_lead and is_trail then 2 else 1
 
 # Array.prototype.reverse() (§23.1.3.26): the elements swapped end for end
 # in place, a hole swapped as a hole.
@@ -611,188 +348,20 @@ pub fn array_reverse<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
     let middle: i64 = length / 2
     for lower in 0..middle
         let upper: i64 = length - lower - 1
-        let lower_exists: bool = has_at(m, o, lower)?
+        let lower_exists: bool = element_has(m, o, lower)?
         var lower_value: Value = Value.from_undefined()
         if lower_exists
-            lower_value = get_at(m, o, lower)?
-        let upper_exists: bool = has_at(m, o, upper)?
+            lower_value = element_get(m, o, lower)?
+        let upper_exists: bool = element_has(m, o, upper)?
         var upper_value: Value = Value.from_undefined()
         if upper_exists
-            upper_value = get_at(m, o, upper)?
+            upper_value = element_get(m, o, upper)?
         if upper_exists
-            put_at(m, o, lower, upper_value)?
+            element_put(m, o, lower, upper_value)?
         else if lower_exists
-            delete_at(m, o, lower)?
+            element_delete(m, o, lower)?
         if lower_exists
-            put_at(m, o, upper, lower_value)?
+            element_put(m, o, upper, lower_value)?
         else if upper_exists
-            delete_at(m, o, upper)?
+            element_delete(m, o, upper)?
     Ok(o)
-
-# ============================================================================
-# Text
-# ============================================================================
-
-fn push_units(out: @&Vec<u16>, text: @JSString) -> Result<(), Abrupt>
-    for i in 0..text.len()
-        if not out.push(text.code_unit_at(i).unwrap_or(0 as u16))
-            return Err(out_of_memory())
-    Ok(())
-
-# Array.prototype.join(separator) (§23.1.3.18): each element's ToString,
-# undefined and null as the empty string, "," by default. An object already
-# being joined further up (a cyclic array) joins as the empty string.
-pub fn array_join<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
-    let o: Value = require_object(m, this)?
-    let length: i64 = length_of_array_like(m, o)?
-    let given: Value = arg(args, 0)
-    let separator: JSString = if given.tag == ValueTag.Undefined then JSString.from_utf8(",") else to_js_string(m, given)?
-    if o.tag == ValueTag.Object and not m.join_begin(o.payload)
-        return empty_string(m)
-    let joined: Result<Vec<u16>, Abrupt> = join_elements(m, o, length, @separator)
-    if o.tag == ValueTag.Object
-        m.join_end()
-    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.from_units(joined?))
-    realm_try(m, made)
-
-fn join_elements<M: Machine>(m: @&M, o: Value, length: i64,
-                             separator: @JSString) -> Result<Vec<u16>, Abrupt>
-    var units: Vec<u16> = vec_new<u16>()
-    for k in 0..length
-        if k > 0
-            push_units(@&units, separator)?
-        let element: Value = get_at(m, o, k)?
-        if not is_nullish(element)
-            let text: JSString = to_js_string(m, element)?
-            push_units(@&units, @text)?
-    Ok(units)
-
-# Array.prototype.toLocaleString() (§23.1.3.32): each element's own
-# toLocaleString, called and converted, joined by ",".
-pub fn array_to_locale_string<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
-    let o: Value = require_object(m, this)?
-    let length: i64 = length_of_array_like(m, o)?
-    if o.tag == ValueTag.Object and not m.join_begin(o.payload)
-        return empty_string(m)
-    let joined: Result<Vec<u16>, Abrupt> = locale_elements(m, o, length)
-    if o.tag == ValueTag.Object
-        m.join_end()
-    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.from_units(joined?))
-    realm_try(m, made)
-
-fn locale_elements<M: Machine>(m: @&M, o: Value, length: i64) -> Result<Vec<u16>, Abrupt>
-    let separator: JSString = JSString.from_utf8(",")
-    let key: PropertyKey = name_key(m, "toLocaleString")?
-    var units: Vec<u16> = vec_new<u16>()
-    for k in 0..length
-        if k > 0
-            push_units(@&units, @separator)?
-        let element: Value = get_at(m, o, k)?
-        if not is_nullish(element)
-            let method: Value = m.get(element, key)?
-            let callable: Value = require_callable(m, method)?
-            let answer: Value = m.call(callable, element, span_empty<Value>())?
-            let text: JSString = to_js_string(m, answer)?
-            push_units(@&units, @text)?
-    Ok(units)
-
-fn empty_string<M: Machine>(m: @&M) -> Result<Value, Abrupt>
-    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.new())
-    realm_try(m, made)
-
-# Array.prototype.toString() (§23.1.3.36): the object's own `join`, or
-# Object.prototype.toString when it has none that is callable.
-pub fn array_to_string<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
-    let o: Value = require_object(m, this)?
-    let key: PropertyKey = name_key(m, "join")?
-    let join: Value = m.get(o, key)?
-    if m.is_callable(join)
-        return m.call(join, o, span_empty<Value>())
-    let text: Result<Value, BuiltinError> = object_proto_to_string(m.realm(), o)
-    realm_try(m, text)
-
-# ============================================================================
-# Sorting
-# ============================================================================
-
-# Array.prototype.sort(comparefn) (§23.1.3.30): the present elements sorted
-# stably, undefined after every other value and the holes after those. A
-# comparator that answers inconsistently gives some order of the same
-# elements; one that throws leaves the object untouched.
-pub fn array_sort<M: Machine>(m: @&M, this: Value, args: [Value]) -> Result<Value, Abrupt>
-    let comparator: Value = arg(args, 0)
-    if comparator.tag != ValueTag.Undefined and not m.is_callable(comparator)
-        return Err(type_error(m, "The comparison function must be either a function or undefined"))
-    let o: Value = require_object(m, this)?
-    let length: i64 = length_of_array_like(m, o)?
-    var items: Vec<Value> = vec_new<Value>()
-    var undefineds: i64 = 0
-    for k in 0..length
-        if has_at(m, o, k)?
-            let element: Value = get_at(m, o, k)?
-            if element.tag == ValueTag.Undefined
-                undefineds += 1
-            else if not items.push(element)
-                return Err(out_of_memory())
-    merge_sort(m, @&items, comparator)?
-    let present: i64 = items.len + undefineds
-    for at in 0..present
-        let value: Value = if at < items.len then items[at] else Value.from_undefined()
-        put_at(m, o, at, value)?
-    for at in present..length
-        delete_at(m, o, at)?
-    Ok(o)
-
-# Sort `items` in place, stably, by `comparator` (undefined: string order).
-# Bottom-up merge sort: each pass merges runs of `width` through `scratch`.
-fn merge_sort<M: Machine>(m: @&M, items: @&Vec<Value>, comparator: Value) -> Result<(), Abrupt>
-    let n: i64 = items.len
-    var scratch: Vec<Value> = items.clone()
-    var width: i64 = 1
-    while width < n
-        var lo: i64 = 0
-        while lo < n - width
-            let mid: i64 = lo + width
-            let hi: i64 = if n - mid > width then mid + width else n
-            merge_runs(m, items, @&scratch, lo, mid, hi, comparator)?
-            lo = hi
-        width *= 2
-    Ok(())
-
-# Merge the sorted runs lo..mid and mid..hi of `items`; on equal elements
-# the left run's comes first.
-fn merge_runs<M: Machine>(m: @&M, items: @&Vec<Value>, scratch: @&Vec<Value>, lo: i64,
-                          mid: i64, hi: i64, comparator: Value) -> Result<(), Abrupt>
-    var left: i64 = lo
-    var right: i64 = mid
-    for out in lo..hi
-        var take_right: bool = left >= mid
-        if left < mid and right < hi
-            take_right = sort_compare(m, items[left], items[right], comparator)? > 0.0
-        if take_right and right < hi
-            scratch.set(out, items[right])
-            right += 1
-        else
-            scratch.set(out, items[left])
-            left += 1
-    for at in lo..hi
-        items.set(at, scratch[at])
-    Ok(())
-
-# SortCompare (§23.1.3.30.2) of two values that are not undefined:
-# negative when `x` sorts first, positive when `y` does, 0 when either may.
-fn sort_compare<M: Machine>(m: @&M, x: Value, y: Value, comparator: Value) -> Result<f64, Abrupt>
-    if comparator.tag != ValueTag.Undefined
-        let call_args: [2]Value = [x, y]
-        let answer: Value = m.call(comparator, Value.from_undefined(), @call_args)?
-        let order: f64 = to_number_abstract(m, answer)?
-        return Ok(if order != order then 0.0 else order)
-    let xs: JSString = to_js_string(m, x)?
-    let ys: JSString = to_js_string(m, y)?
-    let shared: i64 = if xs.len() < ys.len() then xs.len() else ys.len()
-    for i in 0..shared
-        let a: u16 = xs.code_unit_at(i).unwrap_or(0 as u16)
-        let b: u16 = ys.code_unit_at(i).unwrap_or(0 as u16)
-        if a != b
-            return Ok(if a < b then -1.0 else 1.0)
-    Ok((xs.len() - ys.len()) as f64)

@@ -1,0 +1,181 @@
+# array_like: the abstract operations Array's methods share (ECMA-262 §7.3,
+# §10.4.2), on an array-like through a Machine.
+#
+# An array-like is any value but undefined and null: its `length` is read
+# through [[Get]] (a getter or a valueOf may run) and clamped by ToLength,
+# an index is asked with HasProperty before it is read so a hole, own or
+# inherited, is told from an undefined, and writes go through [[Set]] with
+# a refusal thrown. A primitive stands for the wrapper ToObject would make,
+# which z8 does not build: reads go to its prototype and writes vanish.
+
+import ritzlib.gvec { Vec }
+import ritzlib.math.round { trunc }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError }
+import lib.builtin.array { array_is_array }
+import lib.convert { Machine, is_nullish, realm_try, to_number_abstract, to_property_key }
+import lib.fault { Abrupt, Fault }
+import lib.native { ErrorClass }
+import lib.object { MAX_ARRAY_LENGTH }
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { HeapHandle, Value, ValueTag }
+
+# 2^53 - 1: the longest length ToLength gives.
+pub const MAX_SAFE_LENGTH: i64 = 9_007_199_254_740_991
+
+# The argument at `at`, or undefined past the end.
+pub fn nth_argument(args: [Value], at: i64) -> Value
+    if at < args.len
+        return args[at]
+    Value.from_undefined()
+
+pub fn throw_type_error<M: Machine>(m: @&M, message: StrView) -> Abrupt
+    m.throw_error(ErrorClass.TypeError, message)
+
+pub fn out_of_memory() -> Abrupt
+    Abrupt.Fault(Fault.OutOfMemory)
+
+# The TypeError for a callback or comparator that cannot be called.
+pub fn not_a_function<M: Machine>(m: @&M, value: Value) -> Abrupt
+    var message: String = string_new()
+    format_into(@&message, "{m.realm().type_of(value)} is not a function")
+    throw_type_error(m, message.as_view())
+
+# ToObject (§7.1.18) of a method's `this`: undefined and null throw.
+pub fn require_object<M: Machine>(m: @&M, this: Value) -> Result<Value, Abrupt>
+    if is_nullish(this)
+        return Err(throw_type_error(m, "Array.prototype method called on null or undefined"))
+    Ok(this)
+
+pub fn name_key<M: Machine>(m: @&M, text: StrView) -> Result<PropertyKey, Abrupt>
+    let id: Result<i64, BuiltinError> = m.realm().name_id(text)
+    Ok(PropertyKey.string(realm_try(m, id)?))
+
+# The key of index `k`: an array index below 2^32 - 1, its digits above.
+pub fn index_key<M: Machine>(m: @&M, k: i64) -> Result<PropertyKey, Abrupt>
+    if k >= 0 and k < MAX_ARRAY_LENGTH
+        return Ok(PropertyKey.index(k))
+    to_property_key(m, Value.from_number(k as f64))
+
+pub fn element_get<M: Machine>(m: @&M, o: Value, k: i64) -> Result<Value, Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.get(o, key)
+
+pub fn element_has<M: Machine>(m: @&M, o: Value, k: i64) -> Result<bool, Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.has_property(o, key)
+
+pub fn element_put<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.put(o, key, value)
+
+# CreateDataPropertyOrThrow of index `k`: how a result array is filled.
+pub fn element_create<M: Machine>(m: @&M, o: Value, k: i64, value: Value) -> Result<(), Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.create_data_property(o, key, value)
+
+pub fn element_delete<M: Machine>(m: @&M, o: Value, k: i64) -> Result<(), Abrupt>
+    let key: PropertyKey = index_key(m, k)?
+    m.delete_property(o, key)
+
+# Element `from` moved to `to`, or `to` deleted when `from` is a hole.
+pub fn element_move<M: Machine>(m: @&M, o: Value, from: i64, to: i64) -> Result<(), Abrupt>
+    if element_has(m, o, from)?
+        let value: Value = element_get(m, o, from)?
+        return element_put(m, o, to, value)
+    element_delete(m, o, to)
+
+pub fn set_length<M: Machine>(m: @&M, o: Value, length: i64) -> Result<(), Abrupt>
+    let key: PropertyKey = name_key(m, "length")?
+    m.put(o, key, Value.from_number(length as f64))
+
+# ToLength (§7.1.20): the integer part, clamped to 0..=2^53 - 1.
+fn to_length(n: f64) -> i64
+    if n != n or n <= 0.0
+        return 0
+    if n >= MAX_SAFE_LENGTH as f64
+        return MAX_SAFE_LENGTH
+    n as i64
+
+# LengthOfArrayLike (§7.3.18).
+pub fn length_of_array_like<M: Machine>(m: @&M, o: Value) -> Result<i64, Abrupt>
+    let key: PropertyKey = name_key(m, "length")?
+    let length: Value = m.get(o, key)?
+    let n: f64 = to_number_abstract(m, length)?
+    Ok(to_length(n))
+
+# ToIntegerOrInfinity (§7.1.5): NaN is 0, an infinity stays one.
+pub fn to_integer_or_infinity<M: Machine>(m: @&M, value: Value) -> Result<f64, Abrupt>
+    let n: f64 = to_number_abstract(m, value)?
+    if n != n
+        return Ok(0.0)
+    if n - n != 0.0
+        return Ok(n)
+    Ok(trunc(n))
+
+# A relative position resolved against `length`: a negative one counts back
+# from the end; the result is clamped to 0..=length.
+pub fn clamp_relative(relative: f64, length: i64) -> i64
+    if relative < 0.0
+        let back: f64 = length as f64 + relative
+        return if back < 0.0 then 0 else back as i64
+    if relative > length as f64 then length else relative as i64
+
+# The end of a range from an optional argument: `length` when undefined.
+pub fn relative_end<M: Machine>(m: @&M, value: Value, length: i64) -> Result<i64, Abrupt>
+    if value.tag == ValueTag.Undefined
+        return Ok(length)
+    Ok(clamp_relative(to_integer_or_infinity(m, value)?, length))
+
+# ArrayCreate (§10.4.2.2): a fresh array of `length`, a RangeError past 2^32 - 1.
+pub fn array_create<M: Machine>(m: @&M, length: i64) -> Result<Value, Abrupt>
+    if length > MAX_ARRAY_LENGTH
+        return Err(m.throw_error(ErrorClass.RangeError, "Invalid array length"))
+    let made: Result<HeapHandle, BuiltinError> = m.realm().new_array()
+    let array: HeapHandle = realm_try(m, made)?
+    let sized: Result<(), BuiltinError> = m.realm().object_set_array_length(array, length)
+    realm_try(m, sized)?
+    Ok(Value.from_object(array))
+
+# ArraySpeciesCreate (§10.4.2.3) as far as z8 can take it: an array's
+# `constructor` is read, and one that is neither undefined nor an object is
+# a TypeError. z8 has no symbols, so no @@species names another
+# constructor and the result is always ArrayCreate's.
+pub fn array_species_create<M: Machine>(m: @&M, original: Value,
+                                        length: i64) -> Result<Value, Abrupt>
+    if array_is_array(m.realm(), original)
+        let key: PropertyKey = name_key(m, "constructor")?
+        let constructor: Value = m.get(original, key)?
+        if constructor.tag != ValueTag.Undefined and constructor.tag != ValueTag.Object
+            return Err(throw_type_error(m, "object.constructor is not a constructor"))
+    array_create(m, length)
+
+# `new C(...args)` when `this` is a constructor, else ArrayCreate(length).
+pub fn construct_or_create<M: Machine>(m: @&M, this: Value, args: [Value],
+                                   length: i64) -> Result<Value, Abrupt>
+    if m.is_constructor(this)
+        return m.construct(this, args)
+    array_create(m, length)
+
+pub fn index_value(k: i64) -> Value
+    Value.from_number(k as f64)
+
+# A callback that must be callable, checked after `length` is read.
+pub fn require_callable<M: Machine>(m: @&M, callback: Value) -> Result<Value, Abrupt>
+    if not m.is_callable(callback)
+        return Err(not_a_function(m, callback))
+    Ok(callback)
+
+pub fn push_units(out: @&Vec<u16>, text: @JSString) -> Result<(), Abrupt>
+    for i in 0..text.len()
+        if not out.push(text.code_unit_at(i).unwrap_or(0 as u16))
+            return Err(out_of_memory())
+    Ok(())
+
+pub fn empty_string<M: Machine>(m: @&M) -> Result<Value, Abrupt>
+    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.new())
+    realm_try(m, made)
