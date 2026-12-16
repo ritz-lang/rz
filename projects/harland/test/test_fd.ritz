@@ -1,7 +1,7 @@
 # fs/fd.ritz: a process's fd table, which starts small and grows to
 # FD_TABLE_CAP fds.
 
-import ritzlib.memory { malloc, free }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import fs.fd { FdKind, FdMemory, FdTable, FD_TABLE_CAP, FD_TABLE_INITIAL, fd_table_new }
@@ -9,41 +9,57 @@ import syscall.errno { Errno }
 
 const NO_LIMIT: i64 = 0x7FFF_FFFF_FFFF_FFFF
 # Poisoned bytes either side of each block, so a read outside the table
-# sees an fd that looks open instead of whatever malloc left there.
-const GUARD: u64 = 256
+# sees an fd that looks open instead of whatever the allocator left there.
+const GUARD: i64 = 256
 const POISON: u8 = 0xFF
 
 # What a test keeps per open file: a mark that says which open made it.
 struct Note
     mark: i64
 
-# Host memory that gives `takes_left` blocks and then refuses, and counts
-# what is out, so a test sees growth give back the table it moved out of.
+# Host memory that gives `takes_left` blocks and then refuses. It owns every
+# block it has given, so a test sees growth give back the table it moved out
+# of, and whatever the table never gives back is freed with the Budget.
 # Every byte it gives starts as POISON, and so do GUARD bytes either side.
 struct Budget
     takes_left: i64
-    live: i64           # takes not yet given back
-    taken: i64          # takes ever
+    taken: i64              # takes ever
+    strays: i64             # gives of a block it never took
+    blocks: Vec<Vec<u8>>    # takes not yet given back
+
+impl Budget
+    # Blocks given and not yet given back.
+    fn live(self: @Budget) -> i64
+        self.blocks.len()
 
 impl FdMemory for Budget
     fn take(self: @&Budget, bytes: u64) -> Option<*u8>
         if self.takes_left == 0
             return None
+        var block: Vec<u8> = vec_new<u8>()
+        for _ in 0..(bytes as i64 + 2 * GUARD)
+            if not block.push(POISON)
+                return None
+        let start: *u8 = block.as_ptr() + GUARD
+        if not self.blocks.push(block)
+            return None
         self.takes_left -= 1
-        self.live += 1
         self.taken += 1
-        let total: u64 = bytes + 2 * GUARD
-        let block: *u8 = malloc(total as i64)
-        for i in 0..total
-            *(block + i as i64) = POISON
-        Some(block + GUARD as i64)
+        Some(start)
 
     fn give(self: @&Budget, ptr: *u8)
-        self.live -= 1
-        free(ptr - GUARD as i64)
+        for i in 0..self.blocks.len()
+            if self.blocks.get_ptr(i).as_ptr() + GUARD == ptr
+                self.blocks.remove_at(i)
+                return
+        self.strays += 1
+
+# `takes` blocks, then refusal.
+fn budget(takes: i64) -> Budget
+    Budget { takes_left: takes, taken: 0, strays: 0, blocks: vec_new<Vec<u8>>() }
 
 fn unlimited() -> Budget
-    Budget { takes_left: NO_LIMIT, live: 0, taken: 0 }
+    budget(NO_LIMIT)
 
 # A fresh table on `mem`. Fails the calling test when there is none.
 [[test_helper]]
@@ -103,14 +119,15 @@ fn test_fd_table_new_opens_stdio_and_starts_small() -> i32
     assert is_stdio(@t, 1), "stdout"
     assert is_stdio(@t, 2), "stderr"
     assert opened(@&t) == 3, "the first fd a process opens is 3"
-    assert t.mem.live == 1, "one block of entries"
+    assert t.mem.live() == 1, "one block of entries"
     t.release()
-    assert t.mem.live == 0, "release gives the entries back"
+    assert t.mem.live() == 0, "release gives the entries back"
+    assert t.mem.strays == 0, "every give was of a block it took"
     0
 
 [[test]]
 fn test_fd_table_new_without_memory_is_nomem() -> i32
-    let mem = Budget { takes_left: 0, live: 0, taken: 0 }
+    let mem = budget(0)
     match fd_table_new<Note, Budget>(mem)
         Ok(_) =>
             assert false, "no table without memory"
@@ -126,7 +143,8 @@ fn test_fd_table_alloc_grows_by_doubling() -> i32
     let next: i32 = opened(@&t)
     assert next == FD_TABLE_INITIAL, "the first fd past the old size"
     assert t.cap() == FD_TABLE_INITIAL * 2, "twice the size"
-    assert t.mem.live == 1, "the old entries were given back"
+    assert t.mem.live() == 1, "the old entries were given back"
+    assert t.mem.strays == 0, "every give was of a block it took"
     assert t.mem.taken == 2, "one take per size"
     for fd in 3..FD_TABLE_INITIAL
         assert mark_of(@&t, fd as i32) == fd as i64, "an open file's data moves with the table"
@@ -217,7 +235,7 @@ fn test_fd_table_alloc_refuses_at_the_cap_with_mfile() -> i32
 
 [[test]]
 fn test_fd_table_alloc_without_memory_to_grow_is_nomem() -> i32
-    var t = table_on(Budget { takes_left: 1, live: 0, taken: 0 })
+    var t = table_on(budget(1))
     fill(@&t)
     let cap: i32 = t.cap()
     match t.alloc()
