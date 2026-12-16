@@ -24,7 +24,7 @@ match viewer.update(Msg.ZoomInAt(cursor))
 
 | Module | API |
 |---|---|
-| `imgview.app` | `ImgView` (`open`, `images`, `canvas`, `loader`, `wake_in`) as `App<Input>`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
+| `imgview.app` | `ImgView` (`open`, `status`, `canvas`, `loader`, `wake_in`) as `App<Input>` and `AppImages`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
 | `imgview.playback` | `Playback` (`new(delays_ms, looping)`, `frame`, `advance(ms)`, `wake_in`): which frame of an animation shows |
 | `imgview.viewer` | `Viewer` (`new`, `update`, `view`, `folder`), `Msg`, `Then` |
 | `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
@@ -54,8 +54,9 @@ A toolbar (Fit, 1:1, Rotate, the status line, Previous, Next) over a canvas
 that fills the rest of the window. The canvas is an iris.ui `image_part`:
 the app keeps the decoded file's frames, and a copy of the one shown turned
 as the view displays it when it is turned, and paints `shown_rect` of it at
-`dest_rect`, scaled by nearest pixel and cut to the canvas. Hand `images()`
-to the surface's render.
+`dest_rect`, scaled by nearest pixel and cut to the canvas. Its `images()`
+(`AppImages`) are what the surface's render indexes: Prism's app host draws
+them with `start_pictures`, `step_pictures` and `present_pictures`.
 
 An animated GIF plays: the host sends `Input.Tick(ms)` as time passes, and
 `wake_in()` says how many milliseconds until the next frame is due (None
@@ -85,6 +86,16 @@ names a decoder in `imaging` (`format_for_extension`), in natural order
 wrapping around. A file that turns out not to decode is the loader's to
 report.
 
+## On Indium
+
+`/bin/imgview FILE` opens FILE in a window on prismd, which is how the
+desktop launches it for a picture. It prints its status line on standard
+output each time it changes. Without a display, or when FILE is not an
+image it reads, it prints `imgview: <why>` on standard error and exits 1.
+The image ships `/usr/share/indium/imgview-sample.png`, a 64x48 picture in
+one colour.
+
 ```bash
 ./rz test imgview
+bash projects/imgview/tools/test_imgview_boot.sh   # the sample on prismd, under QEMU
 ```

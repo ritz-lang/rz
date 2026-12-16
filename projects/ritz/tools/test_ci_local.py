@@ -1126,6 +1126,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'bash projects/vidz/tools/test_vidz_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/calc" SKIP_BUILD=1 '
         'bash projects/calc/tools/test_calc_boot.sh',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 '
+        'bash projects/imgview/tools/test_imgview_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="home vkcube panda" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2113,7 +2115,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 49 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 54 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2125,13 +2127,14 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     self-hosted image's Tier-1 boot #6107, plus the loader's splash under
     quiet #5957, svcd supervising a service from its manifest #6011, the
     VMX guest #6044, vidz playing a clip in sync on Prism #5873, calc
-    showing 36 for 12*3 on prismd #5848, Alpine
+    showing 36 for 12*3 on prismd #5848, imgview showing a picture on
+    prismd, Alpine
     under lx #6317, the console login through authd #5952,
     /bin/deckard cloning and fetching over TLS #6331, and `linux` on a
     booted Indium #6348, and svcd restarting netd and the NIC handed
     over whole #6204)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 53, names
+    assert len(names) == 54, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

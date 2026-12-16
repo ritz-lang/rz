@@ -88,7 +88,8 @@ RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = ../ritz/runtime/harland/linker_pie.ld
 # Freedoom's first map. /bin/doom opens this path.
 DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
-# Prism's splash and wallpaper, which the session reads from /usr/share/indium.
+# Prism's splash and wallpaper, which the session reads from /usr/share/indium,
+# and imgview-sample.png, a picture for the image viewer to open.
 # The splash ships pre-decoded (prism session/art.ritz's .xrgb), written from
 # its PNG here, so the greeter's first frame has no PNG to decode.
 INDIUM_ASSETS = $(REPO_ROOT)/projects/indium/assets
@@ -119,6 +120,7 @@ DEVBOX_INITRAMFS = \
 	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--file $(SPLASH_XRGB):/usr/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/usr/share/indium/indium-wallpaper.png \
+	--file $(INDIUM_ASSETS)/imgview-sample.png:/usr/share/indium/imgview-sample.png \
 	$(ALPINE_IMAGE_FILE) \
 	--layer $(SRC_LAYER_TAR)
 
@@ -528,7 +530,7 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+$(INDIUM_TAR): initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
