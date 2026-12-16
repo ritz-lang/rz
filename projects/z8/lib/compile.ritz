@@ -35,7 +35,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.float { float_bits }
 
@@ -47,6 +47,7 @@ import lib.bytecode {
     Opcode, Insn, Function, FrameShape, SourceSpan, PatchError,
     UNPATCHED_TARGET
 }
+import lib.eval_scope { BindingKind, EvalSite, EvalPlace, EVAL_VARS_BINDING }
 
 # How deeply expressions, statements and nested functions may nest before the
 # compiler refuses the tree, so a hostile source cannot overflow the native
@@ -65,6 +66,7 @@ pub enum CompileError
     DepthCap                    # nesting passed MAX_COMPILE_DEPTH
     TooManySlots                # a slot or constant index does not fit an operand
     NoJumpTarget(StrView)       # a break or continue with no statement to leave
+    VarRedeclared(StrView)      # a direct eval's `var` names a lexical binding of its caller
 
 impl CompileError
     # The failure as a line the caller reports. The caller owns the String.
@@ -85,16 +87,9 @@ impl CompileError
                 format_into(@&out, "more slots than an operand can name")
             NoJumpTarget(what) =>
                 format_into(@&out, "no statement for this jump to leave: {what}")
+            VarRedeclared(name) =>
+                format_into(@&out, "redeclaration of {name}")
         out
-
-# How a name is bound. `Param` and `Var` are function-scoped; `Let` and
-# `Const` are block-scoped; `Function` is a hoisted block declaration.
-enum BindingKind: u8
-    Param = 0
-    Var = 1
-    Let = 2
-    Const = 3
-    Function = 4
 
 # The DeclareBinding kind of a named function expression's own name: read
 # only, a write ignored in sloppy code and a TypeError in strict code.
@@ -157,6 +152,9 @@ struct FuncState
     index: i64
     control_base: i64
     completion: Option<i64>     # a script's register for the value of its last expression statement
+    var_scope: i64              # the position of the function scope its sloppy direct evals declare in
+    place: EvalPlace            # where a sloppy direct eval in its body puts its `var`s
+    in_parameters: bool         # its parameter defaults are being compiled
 
 # What a statement being compiled does to a break, continue or return that
 # leaves it.
@@ -229,23 +227,51 @@ struct Compiler
     controls: Vec<Control>
     chain_exits: Vec<i64>       # jumps out of the optional chains being compiled
     withs: Vec<WithFrame>
+    eval_caller: Option<EvalCaller>     # the call site, when compiling a direct eval's source
+    eval_globals: Vec<GlobalDeclaration>
 
 # A `with` statement being compiled: the register holding its object, the
 # function it is in and how many scopes were open when it began, so a name
 # bound inside its body is not looked up on the object. The object is also
-# the one binding of the scope at `object_scope`, where a function created
-# in the body finds it.
+# the binding at `object_slot` of the scope at `object_scope`, where a
+# function created in the body finds it. A function's `%evalvars` object is
+# looked up the same way, from its function scope, and has no register.
 struct WithFrame
-    object_reg: i64
+    object_reg: i64             # NO_REGISTER when only the scope holds it
     state: i64
     scope_len: i64
     object_scope: i64
+    object_slot: i64
+
+const NO_REGISTER: i64 = -1
 
 # Where a `with` object a name could name is found: a register of the
-# running function, or the scope record `depth` scopes out.
+# running function, or slot `slot` of the scope record `depth` scopes out.
 enum WithObject
     Register(i64)
-    Scope(i64)
+    Scope(ScopeSlot)
+
+struct ScopeSlot
+    depth: i64
+    slot: i64
+
+# The direct eval whose source is being compiled: where its sloppy `var`s
+# go and the position of its caller's function scope.
+struct EvalCaller
+    place: EvalPlace
+    var_scope: i64
+    strict: bool
+
+# Where a `var` of sloppy direct eval code lives.
+enum VarHome
+    Own                         # the eval code's own scope
+    Caller                      # a binding the caller already has
+    Dynamic                     # the caller's `%evalvars` object or the global object
+
+# A binding and the position of its scope on the scope stack.
+struct Placed
+    scope: i64
+    binding: Binding
 
 # The name of the binding that holds a `with` object; no identifier spells it.
 const WITH_OBJECT_BINDING: StrView = "%with"
@@ -254,8 +280,20 @@ const WITH_OBJECT_BINDING: StrView = "%with"
 pub struct CompiledProgram
     functions: Vec<Function>
     entry: i64
+    globals: Vec<GlobalDeclaration>     # what direct eval code in global code declares
+
+# A binding a sloppy direct eval in global code creates on the global
+# object: the VM checks that each can be made before any is.
+pub struct GlobalDeclaration
+    name: String
+    function: bool              # a function declaration, not a `var`
 
 impl CompiledProgram
+    # The global object bindings the program creates when it runs, for a
+    # direct eval in global code; empty for any other program.
+    pub fn global_declarations(self: @CompiledProgram) -> [GlobalDeclaration]
+        self.globals[0..self.globals.len]
+
     # The index of the top-level function.
     pub fn entry(self: @CompiledProgram) -> i64
         self.entry
@@ -282,9 +320,46 @@ pub fn compile_program(ast: @Ast, program: NodeId) -> Result<CompiledProgram, Co
             let no_params: Params = params_none()
             compiler.compile_function_body(0, @no_params, program, false, None, 0)?
             let compiled: Vec<Function> = compiler.functions
-            Ok(CompiledProgram { functions: compiled, entry: 0 })
+            Ok(CompiledProgram { functions: compiled, entry: 0, globals: vec_new<GlobalDeclaration>() })
         _ =>
             Err(CompileError.UnsupportedNode("compile_program needs a Program"))
+
+# Compile `program`, the source a direct eval at `site` was given, as the
+# entry function of code that runs closed over the caller's scope record:
+# the site's scopes are pushed first, so its names resolve to the caller's
+# bindings. `strict` is the caller's strictness, which eval code inherits.
+pub fn compile_eval(ast: @Ast, program: NodeId, site: @EvalSite,
+                    strict: bool) -> Result<CompiledProgram, CompileError>
+    var compiler: Compiler = compiler_new(ast)
+    while compiler.scopes.len < site.scope_count
+        compiler.scopes.push(Scope { bindings: vec_new<Binding>() })
+    for i in 0..site.bindings.len
+        let name: StrView = site.bindings[i].name.as_view()
+        let scope: i64 = site.bindings[i].scope
+        let slot: i64 = site.bindings[i].slot
+        let kind: BindingKind = site.bindings[i].kind
+        if scope < 0 or scope >= site.scope_count
+            return Err(CompileError.MissingBinding("an eval site's scope"))
+        compiler.scopes[scope].bindings.push(Binding { name: name, slot: slot, kind: kind })
+        if name.eq(WITH_OBJECT_BINDING) or name.eq(EVAL_VARS_BINDING)
+            compiler.withs.push(WithFrame {
+                object_reg: NO_REGISTER,
+                state: NO_REGISTER,
+                scope_len: scope,
+                object_scope: scope,
+                object_slot: slot
+            })
+    compiler.eval_caller = Some(EvalCaller {
+        place: site.place,
+        var_scope: site.var_scope,
+        strict: strict
+    })
+    compiler.functions.push(placeholder_function(ast))
+    let no_params: Params = params_none()
+    compiler.compile_function_body(0, @no_params, program, true, None, 0)?
+    let compiled: Vec<Function> = compiler.functions
+    let globals: Vec<GlobalDeclaration> = compiler.eval_globals
+    Ok(CompiledProgram { functions: compiled, entry: 0, globals: globals })
 
 # Compile a Function node as the entry function, for a host that already has
 # one expression to run.
@@ -297,7 +372,7 @@ pub fn compile_function(ast: @Ast, function_id: NodeId) -> Result<CompiledProgra
             var compiler: Compiler = compiler_new(ast)
             let entry: i64 = compiler.compile_nested(function_id, 0)?
             let compiled: Vec<Function> = compiler.functions
-            Ok(CompiledProgram { functions: compiled, entry: entry })
+            Ok(CompiledProgram { functions: compiled, entry: entry, globals: vec_new<GlobalDeclaration>() })
         _ =>
             Err(CompileError.UnsupportedNode("compile_function needs a Function"))
 
@@ -325,7 +400,9 @@ fn compiler_new(ast: @Ast) -> Compiler
         functions: vec_new<Function>(),
         controls: vec_new<Control>(),
         chain_exits: vec_new<i64>(),
-        withs: vec_new<WithFrame>()
+        withs: vec_new<WithFrame>(),
+        eval_caller: None,
+        eval_globals: vec_new<GlobalDeclaration>()
     }
 
 fn placeholder_function(ast: @Ast) -> Function
@@ -698,11 +775,29 @@ impl Compiler
         var var_names: Vec<StrView> = vec_new<StrView>()
         self.collect_vars(body, params, @&var_names)?
         self.collect_body_functions(body, params, @&var_names)
+        let is_eval_entry: bool = self.states.len == 0 and self.eval_caller.is_some()
+        let strict: bool = self.inherits_strict() or self.has_use_strict_body(body)
+        let calls_eval: bool = self.contains_direct_eval(body)
+        let defaults_call_eval: bool = self.defaults_call_eval(param_list)
         let has_own_arguments: bool = not is_arrow and not contains_name(params, "arguments")
         let wants_arguments: bool = has_own_arguments and
-            (self.reads_arguments(body) or self.defaults_read_arguments(param_list))
+            (calls_eval or defaults_call_eval or self.reads_arguments(body) or
+             self.defaults_read_arguments(param_list))
         if wants_arguments
             add_var(@&var_names, params, "arguments")
+        var eval_vars: Vec<StrView> = vec_new<StrView>()
+        if is_eval_entry and not strict
+            var function_names: Vec<StrView> = vec_new<StrView>()
+            self.collect_body_functions(body, params, @&function_names)
+            var kept: Vec<StrView> = vec_new<StrView>()
+            for i in 0..var_names.len
+                match self.eval_var_home(var_names[i])?
+                    VarHome.Own => kept.push(var_names[i])
+                    VarHome.Caller => pass
+                    VarHome.Dynamic =>
+                        eval_vars.push(var_names[i])
+                        self.declare_global(var_names[i], function_names[0..function_names.len])
+            var_names = kept
         var arguments_slot: i64 = -1
         var bindings: Vec<Binding> = vec_new<Binding>()
         var var_slots: Vec<i64> = vec_new<i64>()
@@ -730,10 +825,22 @@ impl Compiler
                 own_slot = slot
                 slot += 1
             None => pass
-        let inherits_strict: bool = self.states.len > 0 and
-            self.states[self.top()].func.is_strict()
-        let strict: bool = inherits_strict or self.has_use_strict_body(body)
+        var eval_vars_slot: i64 = -1
+        if calls_eval and not strict and not is_eval_entry
+            bindings.push(Binding { name: EVAL_VARS_BINDING, slot: slot, kind: BindingKind.Const })
+            eval_vars_slot = slot
+            slot += 1
         let scope_base: i64 = self.scopes.len
+        var place: EvalPlace = EvalPlace.Function
+        var var_scope: i64 = scope_base
+        match self.eval_caller
+            Some(caller) =>
+                if is_eval_entry
+                    place = caller.place
+                    var_scope = caller.var_scope
+            None => pass
+        if not is_eval_entry and self.is_program(body)
+            place = EvalPlace.Global
         self.push_scope(bindings)
         self.states.push(FuncState {
             func: Function.new(
@@ -744,7 +851,10 @@ impl Compiler
             max_reg: arity,
             index: index,
             control_base: self.controls.len,
-            completion: None
+            completion: None,
+            var_scope: var_scope,
+            place: place,
+            in_parameters: false
         })
         let current: i64 = self.top()
         if strict
@@ -773,7 +883,14 @@ impl Compiler
             self.emit1(Opcode.CreateArguments, arguments_reg)?
             self.emit3(Opcode.StoreBinding, arguments_reg, 0, arguments_slot)?
             self.release(arguments_reg)
+        self.states[current].in_parameters = true
         self.compile_param_extras(param_list, first_param, depth)?
+        self.states[current].in_parameters = false
+        let withs_base: i64 = self.withs.len
+        if eval_vars_slot >= 0
+            self.open_eval_vars(eval_vars_slot, scope_base)?
+        if eval_vars.len > 0
+            self.declare_eval_vars(eval_vars[0..eval_vars.len])?
         if own_slot >= 0
             self.emit2(Opcode.DeclareBinding, own_slot, OWN_NAME_KIND)?
             let callee_reg: i64 = self.alloc(1)?
@@ -804,8 +921,199 @@ impl Compiler
         let finished: FuncState = self.states.pop()
         let done_index: i64 = finished.index
         self.functions.set(done_index, finished.func)
+        self.withs.truncate(withs_base)
         self.scopes.truncate(scope_base)
         Ok(())
+
+    # True when an enclosing function, or a direct eval's caller, is strict.
+    fn inherits_strict(self: @Compiler) -> bool
+        if self.states.len > 0
+            return self.states[self.top()].func.is_strict()
+        match self.eval_caller
+            Some(caller) => caller.strict
+            None => false
+
+    fn is_program(self: @Compiler, body: NodeId) -> bool
+        match self.ast.node(body)
+            Some(node) =>
+                match node
+                    Program(_) => true
+                    _ => false
+            None => false
+
+    # True when `id` holds a call written `eval(...)` outside any nested
+    # function: one that may be a direct eval of this function's code.
+    fn contains_direct_eval(self: @Compiler, id: NodeId) -> bool
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Function(_, _, _, _) =>
+                        return false
+                    Call(callee, _) =>
+                        if self.is_eval_name(callee)
+                            return true
+                    _ =>
+                        pass
+            None =>
+                return false
+        let count: i64 = self.ast.child_count(id)
+        for at in 0..count
+            match self.ast.child(id, at)
+                Some(child) =>
+                    if self.contains_direct_eval(child)
+                        return true
+                None => pass
+        false
+
+    fn is_eval_name(self: @Compiler, id: NodeId) -> bool
+        match self.ast.node(id)
+            Some(node) =>
+                match node
+                    Identifier(name) => name.eq("eval")
+                    _ => false
+            None => false
+
+    # True when a parameter's default calls `eval(...)`.
+    fn defaults_call_eval(self: @Compiler, params: @Params) -> bool
+        for fallback in params.defaults
+            if self.contains_direct_eval(fallback.value)
+                return true
+        false
+
+    # The nearest binding of `name` and where its scope is.
+    fn nearest(self: @Compiler, name: StrView) -> Option<Placed>
+        var at: i64 = self.scopes.len - 1
+        while at >= 0
+            for i in 0..self.scopes[at].bindings.len
+                let binding: Binding = self.scopes[at].bindings[i]
+                if binding.name.eq(name)
+                    return Some(Placed { scope: at, binding: binding })
+            at -= 1
+        None
+
+    # True when the scope at `scope` binds the parameter `name`.
+    fn scope_binds_param(self: @Compiler, scope: i64, name: StrView) -> bool
+        for i in 0..self.scopes[scope].bindings.len
+            let binding: Binding = self.scopes[scope].bindings[i]
+            if binding.kind == BindingKind.Param and binding.name.eq(name)
+                return true
+        false
+
+    # True when a parameter list's scope has an `arguments` binding: a
+    # parameter of that name, or the arguments object every function that
+    # binds its own `this` has.
+    fn parameters_bind_arguments(self: @Compiler, scope: i64) -> bool
+        self.scope_binds_param(scope, "arguments") or self.scope_binds_param(scope, "this")
+
+    # Where a `var` of sloppy direct eval code binds (EvalDeclarationInstantiation):
+    # a `var` the caller already has is that binding; one a lexical binding
+    # between the eval and its caller's function scope declares is a
+    # SyntaxError, as is `arguments` in a parameter list that has one.
+    fn eval_var_home(self: @Compiler, name: StrView) -> Result<VarHome, CompileError>
+        let caller: EvalCaller = match self.eval_caller
+            Some(found) => found
+            None => return Ok(VarHome.Own)
+        match caller.place
+            EvalPlace.Parameters =>
+                if name.eq("arguments") and self.parameters_bind_arguments(caller.var_scope)
+                    return Err(CompileError.VarRedeclared(name))
+                return Ok(VarHome.Own)
+            _ => pass
+        match self.nearest(name)
+            Some(placed) =>
+                let lexical: bool = placed.binding.kind.is_lexical()
+                if lexical and placed.scope > caller.var_scope
+                    return Err(CompileError.VarRedeclared(name))
+                if not lexical and placed.scope >= caller.var_scope
+                    return Ok(VarHome.Caller)
+                Ok(VarHome.Dynamic)
+            None =>
+                Ok(VarHome.Dynamic)
+
+    # Give a function that may run sloppy direct eval its `%evalvars` object
+    # in `slot`: a prototype-less object the eval's new `var`s live on,
+    # consulted like a `with` object for every name the function's own
+    # scopes do not bind.
+    fn open_eval_vars(self: @&Compiler, slot: i64, scope_base: i64) -> Result<(), CompileError>
+        let base: i64 = self.reg_base()
+        let object_reg: i64 = self.alloc(1)?
+        let proto_reg: i64 = self.alloc(1)?
+        self.emit1(Opcode.NewObject, object_reg)?
+        self.emit1(Opcode.LoadNull, proto_reg)?
+        self.emit2(Opcode.SetPrototype, object_reg, proto_reg)?
+        self.emit2(Opcode.DeclareBinding, slot, kind_code(BindingKind.Const))?
+        self.emit2(Opcode.InitBinding, slot, object_reg)?
+        self.release(base)
+        self.withs.push(WithFrame {
+            object_reg: NO_REGISTER,
+            state: self.top(),
+            scope_len: scope_base,
+            object_scope: scope_base,
+            object_slot: slot
+        })
+        Ok(())
+
+    # Note that a sloppy direct eval in global code creates the global `name`,
+    # a function when `function_names` has it.
+    fn declare_global(self: @&Compiler, name: StrView, function_names: [StrView])
+        match self.eval_caller
+            Some(caller) =>
+                if caller.place == EvalPlace.Global
+                    self.eval_globals.push(GlobalDeclaration {
+                        name: string_from(name),
+                        function: contains_name(function_names, name)
+                    })
+            None => pass
+
+    # Create each of `names`, a sloppy direct eval's new `var`s, where its
+    # caller keeps them: undefined unless the name already exists there.
+    fn declare_eval_vars(self: @&Compiler, names: [StrView]) -> Result<(), CompileError>
+        let place: EvalPlace = match self.eval_caller
+            Some(caller) => caller.place
+            None => return Ok(())
+        let base: i64 = self.reg_base()
+        match place
+            EvalPlace.Global =>
+                for name in names
+                    let index: i64 = self.intern_text(name)?
+                    let value_reg: i64 = self.alloc(1)?
+                    self.emit2(Opcode.LoadGlobalOrUndefined, value_reg, index)?
+                    self.emit2(Opcode.StoreGlobal, value_reg, index)?
+                    self.release(base)
+            _ =>
+                let found: Found = match self.resolve(EVAL_VARS_BINDING)
+                    Some(at) => at
+                    None => return Err(CompileError.MissingBinding("the caller's eval variables"))
+                let object_reg: i64 = self.alloc(1)?
+                self.emit3(Opcode.LoadBinding, object_reg, found.depth, found.slot)?
+                for name in names
+                    let key_reg: i64 = self.alloc(1)?
+                    let index: i64 = self.intern_text(name)?
+                    self.emit2(Opcode.LoadString, key_reg, index)?
+                    self.emit3(Opcode.In, key_reg, key_reg, object_reg)?
+                    let present: i64 = self.emit_jump_if(Opcode.JumpIfTrue, key_reg)?
+                    self.emit1(Opcode.LoadUndefined, key_reg)?
+                    let feedback: u32 = self.reserve_feedback()
+                    self.emit_aux(Opcode.SetProperty, object_reg, key_reg, index, feedback)?
+                    let end_at: i64 = self.pc()
+                    self.patch(present, end_at)?
+                    self.release(key_reg)
+        self.release(base)
+        Ok(())
+
+    # Record, for the DirectEval with feedback slot `slot`, every scope open
+    # here and where a sloppy eval's `var`s go.
+    fn record_eval_site(self: @&Compiler, slot: u32)
+        let top: i64 = self.top()
+        var place: EvalPlace = self.states[top].place
+        if self.states[top].in_parameters
+            place = EvalPlace.Parameters
+        var site: EvalSite = EvalSite.new(slot, place, self.scopes.len, self.states[top].var_scope)
+        for at in 0..self.scopes.len
+            for i in 0..self.scopes[at].bindings.len
+                let binding: Binding = self.scopes[at].bindings[i]
+                site.add(binding.name, at, binding.slot, binding.kind)
+        self.states[top].func.add_eval_site(site)
 
     # The prologue's part for a parameter list with a rest parameter or
     # defaults: the rest parameter is the arguments from its position on, as
@@ -1567,8 +1875,7 @@ impl Compiler
             Some(found) =>
                 self.emit3(Opcode.StoreBinding, src, found.depth, found.slot)?
             None =>
-                let index: i64 = self.intern_text(name)?
-                self.emit2(Opcode.StoreGlobal, src, index)?
+                self.store_identifier(name, src)?
         Ok(())
 
     # Store `src` into the assignment target `target`: a name, a property or
@@ -1959,7 +2266,8 @@ impl Compiler
             object_reg: object_reg,
             state: self.top(),
             scope_len: scope_len,
-            object_scope: object_scope
+            object_scope: object_scope,
+            object_slot: 0
         })
         let compiled: Result<(), CompileError> = self.compile_statement(body, depth + 1)
         self.withs.truncate(self.withs.len - 1)
@@ -1978,10 +2286,13 @@ impl Compiler
         while at >= 0
             let frame: WithFrame = self.withs[at]
             if frame.scope_len >= binding_scopes
-                if frame.state == self.top()
+                if frame.state == self.top() and frame.object_reg != NO_REGISTER
                     out.push(WithObject.Register(frame.object_reg))
                 else
-                    out.push(WithObject.Scope(self.scopes.len - 1 - frame.object_scope))
+                    out.push(WithObject.Scope(ScopeSlot {
+                        depth: self.scopes.len - 1 - frame.object_scope,
+                        slot: frame.object_slot
+                    }))
             at -= 1
         out
 
@@ -1990,9 +2301,9 @@ impl Compiler
     fn with_object_reg(self: @&Compiler, object: WithObject) -> Result<i64, CompileError>
         match object
             WithObject.Register(reg) => Ok(reg)
-            WithObject.Scope(depth) =>
+            WithObject.Scope(place) =>
                 let reg: i64 = self.alloc(1)?
-                self.emit3(Opcode.LoadBinding, reg, depth, 0)?
+                self.emit3(Opcode.LoadBinding, reg, place.depth, place.slot)?
                 Ok(reg)
 
     # Emit `name in object`, jumping past the next instruction run when the
@@ -2469,6 +2780,11 @@ impl Compiler
                         self.compile_super_method_call(node_id, name, depth)
                     Index(object, key) =>
                         self.compile_computed_call(node_id, target.link, object, key, depth)
+                    Identifier(name) =>
+                        if name.eq("eval") and target.link == CalleeLink.Plain
+                            return self.compile_callee_and_args(Opcode.DirectEval, node_id,
+                                                                callee, depth)
+                        self.compile_plain_call(node_id, callee, depth)
                     _ =>
                         self.compile_plain_call(node_id, callee, depth)
             None =>
@@ -2595,6 +2911,8 @@ impl Compiler
             self.emit2(Opcode.Move, arg_base + i, arg_reg)?
         let slot: u32 = self.reserve_feedback()
         self.name_callee(slot, callee)
+        if op == Opcode.DirectEval
+            self.record_eval_site(slot)
         self.emit_aux(op, dst, arg_base, argc, slot)?
         self.release(dst + 1)
         Ok(dst)

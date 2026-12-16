@@ -69,7 +69,7 @@ import lib.bytecode { Function, Insn, Opcode, UNPATCHED_TARGET }
 import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
-import lib.compile { CompiledProgram, compile_program }
+import lib.compile { CompileError, CompiledProgram, GlobalDeclaration, compile_eval, compile_program }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, bitwise_not, compare,
     is_nullish, loosely_equal, negate, numeric_operation, realm_try, strictly_equal,
@@ -463,7 +463,7 @@ impl<H: Host> Vm<H>
     # to run, closed over no scope.
     pub fn load_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Value, Fault>
         stress_point(@&self.state)
-        match load_code(@&self.state, program)
+        match load_code(@&self.state, program, None)
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
 
@@ -876,6 +876,7 @@ fn family_of(op: Opcode) -> Family
         Opcode.ArgumentsArray => Family.Load
         Opcode.MakeMethod => Family.Load
         Opcode.LoadHomeObject => Family.Load
+        Opcode.DirectEval => Family.Call
 
 # Call, CallMethod or Construct: callee in `a`, `c` arguments from `b`, the
 # result back into `a`; a method's receiver is the register before `b`. The
@@ -901,6 +902,10 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
         _ =>
             for i in 0..(insn.c as i64)
                 args.push(get_reg(s, f, first + i)?)
+    if insn.op == Opcode.DirectEval and is_realm_eval(s, callee)
+        let source: Value = argument(span_from_vec<Value>(@args), 0)
+        let value: Value = direct_eval(s, f, code_index, insn.aux, source)?
+        return set_reg(s, f, callee_reg, value)
     if constructing
         return construct_at(s, f, callee_reg, span_from_vec<Value>(@args))
     var this: Value = Value.from_undefined()
@@ -1784,7 +1789,8 @@ fn argument(args: [Value], at: i64) -> Value
 
 # Take every function of `program` and return its entry function, closed
 # over no scope.
-fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value, Abrupt>
+fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram,
+                       env: Option<i64>) -> Result<Value, Abrupt>
     let base: i64 = s.functions.code_count()
     let entry: i64 = program.entry
     var functions: Vec<Function> = program.functions
@@ -1803,7 +1809,7 @@ fn load_code<H: Host>(s: @&VmState<H>, program: CompiledProgram) -> Result<Value
             return Err(out_of_memory())
     let bound: BoundCode = BoundCode {
         code: base + entry,
-        env: None,
+        env: env,
         home_object: None,
         kind: FunctionKind.Normal,
         strict: strict,
@@ -1832,8 +1838,77 @@ fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
         Err(cause) =>
             let message: String = cause.describe()
             return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
-    let entry: Value = load_code(s, program)?
+    let entry: Value = load_code(s, program, None)?
     call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
+
+# True when `callee` is the realm's own `eval`, which a call written
+# `eval(...)` runs as a direct eval.
+fn is_realm_eval<H: Host>(s: @VmState<H>, callee: Value) -> bool
+    match s.natives.find(callee)
+        Some(native) =>
+            match native
+                Native.Vm(inner) =>
+                    match inner
+                        VmNative.Eval => true
+                        _ => false
+                _ => false
+        None => false
+
+# Direct eval at frame `f`: a string is parsed and compiled into the scopes
+# its call site `slot` of code `code_index` recorded, then run closed over
+# the frame's scope record with the frame's `this`; it is strict when the
+# caller is. Any other value is returned as it is.
+fn direct_eval<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, slot: u32,
+                        source: Value) -> Result<Value, Abrupt>
+    if source.tag != ValueTag.String
+        return Ok(source)
+    let text: String = realm_try(s, s.realm.display_string(source))?
+    let parsed: ParsedScript = match parse_script(text.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    let caller_strict: bool = s.stack[f].strict
+    var strictness: Strictness = Strictness.Sloppy
+    if caller_strict or parsed.ast.has_use_strict(parsed.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let compiled: Result<CompiledProgram, CompileError> = match s.functions.code_at(code_index)
+        Some(code) =>
+            match code.eval_site(slot)
+                Some(site) => compile_eval(@parsed.ast, parsed.root, site, caller_strict)
+                None => return Err(internal("a direct eval names no recorded call site"))
+        None => return Err(internal("the frame names no compiled code"))
+    let program: CompiledProgram = match compiled
+        Ok(done) => done
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    check_global_declarations(s, @program)?
+    let entry: Value = load_code(s, program, s.stack[f].scope)?
+    call_function(s, entry, s.stack[f].this, span_empty<Value>())
+
+# CanDeclareGlobalFunction and CanDeclareGlobalVar for what a direct eval
+# in global code is about to create: a TypeError, before any is created,
+# when the global object refuses one.
+fn check_global_declarations<H: Host>(s: @&VmState<H>,
+                                      program: @CompiledProgram) -> Result<(), Abrupt>
+    let global: HeapHandle = s.globals.global()
+    let extensible: bool = realm_try(s, s.realm.object_is_extensible(global))?
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        let name: StrView = declarations[i].name.as_view()
+        let key: PropertyKey = name_key(s, name)?
+        let definable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+            Some(attributes) =>
+                not declarations[i].function or attributes.configurable or
+                    (attributes.writable and attributes.enumerable)
+            None => extensible
+        if not definable
+            var message: String = string_new()
+            format_into(@&message, "cannot declare global {name}")
+            return Err(raise(s, ErrorClass.TypeError, message.as_view()))
+    Ok(())
 
 # new Function(p1, ..., pn, body) and Function(...): the parameters joined
 # by commas and the body, parsed as one sloppy function expression and
@@ -1864,7 +1939,7 @@ fn function_constructor<H: Host>(s: @&VmState<H>, args: [Value]) -> Result<Value
         Err(cause) =>
             let message: String = cause.describe()
             return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
-    let entry: Value = load_code(s, program)?
+    let entry: Value = load_code(s, program, None)?
     call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
 # Create the function object for `bound`: a realm function linked to
