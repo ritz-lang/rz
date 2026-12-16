@@ -1,0 +1,137 @@
+# test_function_object: Function.prototype.bind, the Function constructor,
+# the poisoned caller and arguments of strict functions, and a script's
+# completion value, run by an Engine and compared with what Node prints.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.api { Engine, Host, HostError, TimerId, config_default, engine_new }
+import lib.fault { EvalError }
+import lib.parse { ParsedScript, parse_script }
+
+# A host that keeps what the script writes to the console.
+struct ConsoleHost
+    console: String
+
+impl Host for ConsoleHost
+    fn write_console(self: @&ConsoleHost, text: StrView) -> Result<(), HostError>
+        self.console.push_str(text)
+        Ok(())
+
+    fn now_ms(self: @ConsoleHost) -> Result<f64, HostError>
+        Ok(0.0)
+
+    fn schedule_timer(self: @&ConsoleHost, delay_ms: i64) -> Result<TimerId, HostError>
+        Err(HostError.Timer)
+
+    fn fetch_module(self: @&ConsoleHost, specifier: StrView,
+                    referrer: StrView) -> Result<String, HostError>
+        Err(HostError.Fetch)
+
+    fn random_seed(self: @&ConsoleHost) -> Result<u64, HostError>
+        Ok(1)
+
+# Run `source` and return its console output, followed by `Uncaught ` and
+# the thrown value's description when it throws.
+[[test_helper]]
+fn run(source: StrView) -> String
+    var out: String = string_new()
+    let parsed: ParsedScript = match parse_script(source)
+        Ok(tree) => tree
+        Err(e) =>
+            print("parse error: {e.message}\n")
+            assert false, "the script parses"
+            return out
+    var engine: Engine<ConsoleHost> = match engine_new(ConsoleHost { console: string_new() },
+                                                       config_default())
+        Ok(built) => built
+        Err(_) =>
+            assert false, "the engine starts"
+            return out
+    let ran: Result<(), String> = match engine.run_script(@parsed.ast, parsed.root)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                EvalError.Throw(value) => Err(engine.describe_thrown(value))
+                _ =>
+                    assert false, "the script runs without an engine failure"
+                    Ok(())
+    out.push_str(engine.host().console.as_view())
+    match ran
+        Ok(_) => pass
+        Err(thrown) =>
+            out.push_str("Uncaught ")
+            out.push_str(thrown.as_view())
+    out
+
+[[test_helper]]
+fn expect(source: StrView, want: StrView)
+    let got: String = run(source)
+    if not got.as_view().eq(want)
+        print("got:  {got.as_view()}\nwant: {want}\n")
+    assert got.as_view().eq(want), "the script's output matches Node's"
+
+# `expect` for a script of several lines, each ended by a newline.
+[[test_helper]]
+fn expect_lines(lines: [StrView], want: StrView)
+    var source: String = string_new()
+    for line in lines
+        source.push_str(line)
+        source.push_str("\n")
+    expect(source.as_view(), want)
+
+# ============================================================================
+# Array.prototype
+# ============================================================================
+
+
+[[test]]
+fn test_bind_fixes_this_and_leading_arguments() -> i32
+    let lines: [3]StrView = [
+        "function add(a, b, c) { return [this.k, a, b, c].join(); }",
+        "var b = add.bind({ k: 'K' }, 1);",
+        "console.log(b(2, 3), b.length, b.name, typeof b, b.hasOwnProperty('prototype'));"
+    ]
+    expect_lines(@lines, "K,1,2,3 2 bound add function false\n")
+    0
+
+[[test]]
+fn test_new_on_a_bound_function_constructs_its_target() -> i32
+    let lines: [3]StrView = [
+        "function P(x, y) { this.x = x; this.y = y; } var BP = P.bind({ ignored: 1 }, 7);",
+        "var o = new BP(8); console.log(o.x, o.y, o instanceof P, o instanceof BP);",
+        "try { Function.prototype.bind.call({}); } catch (e) { console.log(e instanceof TypeError); }"
+    ]
+    expect_lines(@lines, "7 8 true true\ntrue\n")
+    0
+
+[[test]]
+fn test_the_function_constructor_compiles_its_arguments() -> i32
+    let lines: [4]StrView = [
+        "var F = new Function('a', 'b', 'return a + b'); console.log(F(2, 3), F.length, F.name);",
+        "var G = Function('return typeof this'); console.log(G());",
+        "try { Function('a)', 'b'); } catch (e) { console.log(e instanceof SyntaxError); }",
+        "console.log(Function.prototype(), Object.getPrototypeOf(F) === Function.prototype);"
+    ]
+    expect_lines(@lines, "5 2 anonymous\nobject\ntrue\nundefined true\n")
+    0
+
+[[test]]
+fn test_a_strict_functions_caller_is_poisoned() -> i32
+    let lines: [3]StrView = [
+        "'use strict'; function s() {}",
+        "try { s.caller; } catch (e) { console.log(e instanceof TypeError); }",
+        "try { s.arguments = 1; } catch (e) { console.log(e instanceof TypeError); }"
+    ]
+    expect_lines(@lines, "true\ntrue\n")
+    0
+
+[[test]]
+fn test_eval_returns_the_last_expression_statements_value() -> i32
+    let lines: [2]StrView = [
+        "var g = eval; console.log(g('1 + 1'), g('var q = 2; q * 5'), typeof g('(function () {})'));",
+        "console.log(g('if (true) { 3; } else { 4; }'), g('var z = 1;'));"
+    ]
+    expect_lines(@lines, "2 10 function\n3 undefined\n")
+    0

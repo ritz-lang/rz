@@ -1,0 +1,97 @@
+# function_bind: Function.prototype.bind (ECMA-262 §20.2.3.2).
+#
+# A bound function is an object with a Bound internal slot naming its
+# target, the `this` it supplies and an array of the arguments it puts
+# first; the machine calls and constructs through it. Reading the target's
+# `length` and `name` may run getters, so bind runs on a Machine.
+
+import ritzlib.float { float_from_bits }
+import ritzlib.math.round { trunc }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError }
+import lib.convert { Machine, realm_try }
+import lib.fault { Abrupt }
+import lib.native { ErrorClass }
+import lib.object { BoundSlots }
+import lib.shape { PropertyKey, attributes_fixed }
+import lib.value { HeapHandle, Value, ValueTag }
+
+const INFINITY_BITS: u64 = 0x7FF0000000000000
+
+# Function.prototype.bind(thisArg, ...args) on the receiver `target`.
+pub fn bind_in<M: Machine>(m: @&M, target: Value, args: [Value]) -> Result<Value, Abrupt>
+    if not m.realm().is_function_value(target)
+        return Err(m.throw_error(ErrorClass.TypeError, "Bind must be called on a function"))
+    let bound_this: Value = if args.len > 0 then args[0] else Value.from_undefined()
+    let leading: Value = leading_arguments(m, args)?
+    let link: Result<Option<HeapHandle>, BuiltinError> = m.realm().object_prototype_of(target.payload)
+    let prototype: Option<HeapHandle> = realm_try(m, link)?
+    let slots: BoundSlots = BoundSlots { target: target, this: bound_this, arguments: leading }
+    let made: Result<HeapHandle, BuiltinError> = m.realm().new_bound_function(prototype, slots)
+    let bound: HeapHandle = realm_try(m, made)?
+    let bound_count: i64 = if args.len > 1 then args.len - 1 else 0
+    let length: f64 = bound_length(m, target, bound_count)?
+    define_fixed(m, bound, "length", Value.from_number(length))?
+    let name: Value = bound_name(m, target)?
+    define_fixed(m, bound, "name", name)?
+    Ok(Value.from_object(bound))
+
+# The arguments after thisArg, as a fresh array.
+fn leading_arguments<M: Machine>(m: @&M, args: [Value]) -> Result<Value, Abrupt>
+    let made: Result<HeapHandle, BuiltinError> = m.realm().new_array()
+    let array: HeapHandle = realm_try(m, made)?
+    for at in 1..args.len
+        let stored: Result<(), BuiltinError> = m.realm().object_set_element(array, at - 1,
+                                                                           args[at])
+        realm_try(m, stored)?
+    Ok(Value.from_object(array))
+
+# The bound function's length: the target's own numeric `length` less the
+# bound arguments, never below zero; 0 when the target has none.
+fn bound_length<M: Machine>(m: @&M, target: Value, bound_count: i64) -> Result<f64, Abrupt>
+    let key: PropertyKey = name_key(m, "length")?
+    let owned: Result<bool, BuiltinError> = m.realm().object_has_own(target.payload, key)
+    if not realm_try(m, owned)?
+        return Ok(0.0)
+    let length: Value = m.get(target, key)?
+    if length.tag != ValueTag.Number
+        return Ok(0.0)
+    let n: f64 = length.number
+    let infinity: f64 = float_from_bits(INFINITY_BITS)
+    if n == infinity
+        return Ok(infinity)
+    if n != n or n == -infinity
+        return Ok(0.0)
+    let whole: f64 = trunc(n) - bound_count as f64
+    if whole < 0.0
+        return Ok(0.0)
+    Ok(whole)
+
+# "bound " and the target's `name` when it is a String, else "bound ".
+fn bound_name<M: Machine>(m: @&M, target: Value) -> Result<Value, Abrupt>
+    let key: PropertyKey = name_key(m, "name")?
+    let name: Value = m.get(target, key)?
+    var text: String = string_from("bound ")
+    if name.tag == ValueTag.String
+        let shown: Result<String, BuiltinError> = m.realm().display_string(name)
+        let target_name: String = realm_try(m, shown)?
+        text.push_str(target_name.as_view())
+    let made: Result<Value, BuiltinError> = m.realm().string_value(text.as_view())
+    realm_try(m, made)
+
+fn name_key<M: Machine>(m: @&M, name: StrView) -> Result<PropertyKey, Abrupt>
+    let id: Result<i64, BuiltinError> = m.realm().name_id(name)
+    Ok(PropertyKey.string(realm_try(m, id)?))
+
+# Define `name` on `bound` as a non-writable, non-enumerable, configurable
+# data property.
+fn define_fixed<M: Machine>(m: @&M, bound: HeapHandle, name: StrView,
+                            value: Value) -> Result<(), Abrupt>
+    let key: PropertyKey = name_key(m, name)?
+    let defined: Result<(), BuiltinError> = m.realm().object_define(bound, key, value,
+                                                                   attributes_fixed())
+    realm_try(m, defined)

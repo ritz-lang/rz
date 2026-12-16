@@ -44,6 +44,7 @@ import lib.builtin.global_functions {
     global_parse_int
 }
 import lib.builtin.object { object_assign }
+import lib.builtin.function_bind { bind_in }
 import lib.builtin.object_define {
     define_properties_in, define_property_in, object_create_in
 }
@@ -66,7 +67,7 @@ import lib.native {
     ErrorClass, Native, NativeFailure, Natives, VmNative, builtin_failure, call_native,
     natives_bind
 }
-import lib.object { MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
+import lib.object { BoundSlots, MAX_ARRAY_LENGTH, PropertyRead, PropertyWrite }
 import lib.parse { ParsedScript, parse_script }
 import lib.property { PropertyDescriptor }
 import lib.scope { DeclareKind, ScopeArena, ScopeError }
@@ -815,10 +816,15 @@ fn call_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -> R
 fn is_callable<H: Host>(s: @VmState<H>, value: Value) -> bool
     if forward_of(s, value).is_some() or is_generator_next(s, value)
         return true
+    if s.realm.bound_slots(value).is_some()
+        return true
     s.natives.find(value).is_some() or s.functions.resolve(value).is_some()
 
 # True when `new` may run `value`.
 fn is_constructor<H: Host>(s: @VmState<H>, value: Value) -> bool
+    match s.realm.bound_slots(value)
+        Some(slots) => return is_constructor(s, slots.target)
+        None => pass
     if s.natives.find(value).is_some()
         match s.realm.function_info(value)
             Some(info) => return info.constructable
@@ -1243,6 +1249,15 @@ fn forward_of<H: Host>(s: @VmState<H>, value: Value) -> Option<Forward>
 fn same_handle(a: HeapHandle, b: HeapHandle) -> bool
     a.index() == b.index() and a.generation() == b.generation()
 
+# A bound function's leading arguments, then `args`, into `out`.
+fn bound_arguments_into<H: Host>(s: @&VmState<H>, slots: BoundSlots, args: [Value],
+                                 out: @&Vec<Value>) -> Result<(), Abrupt>
+    list_into(s, slots.arguments, out)?
+    for arg in args
+        if not out.push(arg)
+            return Err(out_of_memory())
+    Ok(())
+
 # Run `spec`, whose callee is a forwarder, as the call it stands for.
 fn push_forwarded<H: Host>(s: @&VmState<H>, spec: CallSpec,
                            forward: Forward) -> Result<CallOutcome, Abrupt>
@@ -1287,6 +1302,19 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         None => pass
     if is_generator_next(s, spec.callee)
         return Ok(CallOutcome.Done(generator_next(s, spec.this, spec.args)?))
+    match s.realm.bound_slots(spec.callee)
+        Some(slots) =>
+            var args: Vec<Value> = vec_new<Value>()
+            bound_arguments_into(s, slots, spec.args, @&args)?
+            let target_spec: CallSpec = CallSpec {
+                callee: slots.target,
+                args: span_from_vec<Value>(@args),
+                this: slots.this,
+                new_target: None,
+                ret: spec.ret
+            }
+            return push_call(s, target_spec)
+        None => pass
     match s.natives.find(spec.callee)
         Some(native) =>
             let v: Value = run_native(s, native, spec.this, spec.args)?
@@ -1505,6 +1533,14 @@ fn construct_at<H: Host>(s: @&VmState<H>, f: i64, callee_reg: i64,
 # frame below.
 fn construct_call<H: Host>(s: @&VmState<H>, callee: Value, args: [Value],
                            ret: i64) -> Result<CallOutcome, Abrupt>
+    match s.realm.bound_slots(callee)
+        Some(slots) =>
+            if not is_constructor(s, slots.target)
+                return Err(not_constructor(s, callee))
+            var all: Vec<Value> = vec_new<Value>()
+            bound_arguments_into(s, slots, args, @&all)?
+            return construct_call(s, slots.target, span_from_vec<Value>(@all), ret)
+        None => pass
     match s.natives.find(callee)
         Some(native) =>
             match s.realm.function_info(callee)
@@ -1561,6 +1597,8 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
             define_property_in(s, argument(args, 0), argument(args, 1), argument(args, 2))
         VmNative.ObjectDefineProperties =>
             define_properties_in(s, argument(args, 0), argument(args, 1))
+        VmNative.FunctionBind => bind_in(s, this, args)
+        VmNative.FunctionConstructor => function_constructor(s, args)
         VmNative.ArrayMap => array_iterate(s, Iteration.Map, this, args)
         VmNative.ArrayFilter => array_iterate(s, Iteration.Filter, this, args)
         VmNative.ArrayForEach => array_iterate(s, Iteration.ForEach, this, args)
@@ -1679,6 +1717,38 @@ fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     if parsed.ast.has_use_strict(parsed.root)
         strictness = Strictness.Strict
     let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+        Ok(compiled) => compiled
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    let entry: Value = load_code(s, program)?
+    call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
+
+# new Function(p1, ..., pn, body) and Function(...): the parameters joined
+# by commas and the body, parsed as one sloppy function expression and
+# closed over the global scope. Text that does not parse is a SyntaxError.
+fn function_constructor<H: Host>(s: @&VmState<H>, args: [Value]) -> Result<Value, Abrupt>
+    var source: String = string_from("(function anonymous(")
+    let body_at: i64 = args.len - 1
+    for at in 0..body_at
+        if at > 0
+            source.push_str(",")
+        let param: JSString = to_js_string(s, args[at])?
+        let text: String = param.to_utf8()
+        source.push_str(text.as_view())
+    source.push_str("\n) {\n")
+    if args.len > 0
+        let body: JSString = to_js_string(s, args[body_at])?
+        let text: String = body.to_utf8()
+        source.push_str(text.as_view())
+    source.push_str("\n})")
+    let parsed: ParsedScript = match parse_script(source.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, Strictness.Sloppy)
     if errors.len > 0
         return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
     let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
@@ -1908,6 +1978,9 @@ fn instance_of<H: Host>(s: @&VmState<H>, value: Value, target: Value) -> Result<
     if not s.realm.is_function_value(target)
         return Err(raise(s, ErrorClass.TypeError,
                                "Right-hand side of 'instanceof' is not callable"))
+    match s.realm.bound_slots(target)
+        Some(slots) => return instance_of(s, value, slots.target)
+        None => pass
     if value.tag != ValueTag.Object
         return Ok(false)
     let wanted: Value = get_value(s, target, s.keys.prototype)?
