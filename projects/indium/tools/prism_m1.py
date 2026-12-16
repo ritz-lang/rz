@@ -26,6 +26,11 @@ the framebuffer, not by trusting a process's word.
           prismd places it centred on the screen, and calc is configured
           at exactly the size it fixed.
   CALC    12*3 and Enter in calc's window show 36.
+  VIEW    (first, from the shell's prompt) the shell asks the session to
+          `open /share/imgview/gatea.png`, the request prism-open sends:
+          the registry's image viewer shows the PNG (its pixels, counted
+          on the screen), Right shows the folder's next file, a JPEG, `=`
+          zooms a step and Escape quits it.
 
 Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
 
@@ -280,6 +285,27 @@ CALC_ASKED = "prism-wm: asked the session: launch calc"
 CALC_READY = "calc: shows 0"
 CALC_SUM = "1 2 shift-8 3 ret"
 CALC_ANSWER = "calc: shows 36"
+# The image viewer, opened as prism-open does, by `open PATH` to the
+# session over the control endpoint a terminal is spawned with (the
+# launcher's file rows need the file index prism-wm does not run yet). The
+# picture's folder is
+# /share/imgview (imgview/tools/make_gate_fixtures.py: 160x120, solid, a
+# PNG then a JPEG), the viewer prints `imgview: NAME  N/M  ZOOM%` for each
+# status, and a solid picture's area in pixels is its colour's count.
+VIEW_OPEN = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;open /share/imgview/gatea.png\\007"'
+VIEW_PNG_STATUS = "imgview: gatea.png  1/2  100%"
+VIEW_JPEG_STATUS = "imgview: gateb.jpg  2/2  100%"
+VIEW_ZOOMED_STATUS = "imgview: gateb.jpg  2/2  125%"
+VIEW_NEXT = "right"
+VIEW_ZOOM_IN = "equal"
+VIEW_QUIT = "esc"
+VIEW_PNG_RGB = (0xE0, 0x30, 0x7A)
+VIEW_JPEG_RGB = (0x30, 0xB0, 0x50)
+VIEW_JPEG_TOLERANCE = 12
+VIEW_AREA = 160 * 120
+VIEW_ZOOMED_AREA = 200 * 150
+# The painted area may differ from the picture's by an edge row or column.
+VIEW_AREA_SLACK = 0.03
 
 
 def wm_screen(text: str) -> tuple[int, int] | None:
@@ -335,6 +361,24 @@ def drawn_in(width: int, rgb: bytes, rect: tuple[int, int, int, int]) -> bool:
             if len(seen) > 1:
                 return True
     return False
+
+
+def colour_count(rgb: bytes, want: tuple[int, int, int], tolerance: int) -> int:
+    """How many pixels of a screendump's RGB rows are within `tolerance` of
+    `want` in every channel."""
+    r, g, b = want
+    n = 0
+    for i in range(0, len(rgb) - 2, 3):
+        if abs(rgb[i] - r) <= tolerance and abs(rgb[i + 1] - g) <= tolerance \
+                and abs(rgb[i + 2] - b) <= tolerance:
+            n += 1
+    return n
+
+
+def area_is(count: int, area: int) -> bool:
+    """Whether `count` pixels are a solid picture of `area`, an edge row or
+    column apart."""
+    return abs(count - area) <= area * VIEW_AREA_SLACK
 
 
 # The GPU probe, under its two registry entries (prism broker/registry.ritz):
@@ -1004,7 +1048,16 @@ def selftest() -> int:
     if launch_line(DOOM_APP) != DOOM_LAUNCH:
         print(f"FAIL: selftest launch line {launch_line(DOOM_APP)!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float)")
+    tile = bytes((0xE0, 0x30, 0x7A) * 6 + (0x30, 0xB0, 0x50) * 2 + (0x34, 0xB4, 0x4C) + (0, 0, 0))
+    if colour_count(tile, VIEW_PNG_RGB, 0) != 6 or colour_count(tile, VIEW_JPEG_RGB, 0) != 2 \
+            or colour_count(tile, VIEW_JPEG_RGB, VIEW_JPEG_TOLERANCE) != 3:
+        print("FAIL: selftest colour_count: exact and within tolerance")
+        return EXIT_FAIL
+    if not area_is(VIEW_AREA + 500, VIEW_AREA) or area_is(VIEW_ZOOMED_AREA, VIEW_AREA) \
+            or not area_is(VIEW_ZOOMED_AREA - 100, VIEW_ZOOMED_AREA):
+        print("FAIL: selftest area_is: an edge apart is the picture, a zoom step is not")
+        return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area)")
     return 0
 
 
@@ -1640,6 +1693,60 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def _wait_count(state: Watch, qmp: fbcon_screen.Qmp, what: str, colour: tuple[int, int, int],
+                tolerance: int, area: int) -> int | None:
+    """The pixels of `colour` once they are a picture of `area`."""
+
+    def check(_q):
+        frame = state.shot(qmp)
+        if frame is None:
+            return None
+        count = colour_count(frame.rgb, colour, tolerance)
+        return count if area_is(count, area) else None
+
+    return state.wait(qmp, what, check)
+
+
+def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """VIEW: open the PNG as prism-open does, page to the JPEG, zoom, quit."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(VIEW_OPEN) + " ret")
+    if not _wait_line(state, qmp, VIEW_PNG_STATUS, since):
+        return False
+    png = _wait_count(state, qmp, "the PNG's pixels", VIEW_PNG_RGB, 0, VIEW_AREA)
+    if png is None:
+        return False
+    print(f"VIEW open of gatea.png showed the PNG: {png} pixels of the PNG's colour")
+    state.send(qmp, VIEW_NEXT)
+    if not _wait_line(state, qmp, VIEW_JPEG_STATUS, since):
+        return False
+    jpeg = _wait_count(state, qmp, "the JPEG's pixels", VIEW_JPEG_RGB, VIEW_JPEG_TOLERANCE, VIEW_AREA)
+    if jpeg is None:
+        return False
+    frame = state.shot(qmp)
+    left = colour_count(frame.rgb, VIEW_PNG_RGB, 0) if frame is not None else 0
+    if left != 0:
+        print(f"FAIL: VIEW Right left {left} pixels of the PNG's colour on screen")
+        return False
+    print(f"VIEW Right showed the next file, gateb.jpg: {jpeg} pixels of the JPEG's colour")
+    state.send(qmp, VIEW_ZOOM_IN)
+    if not _wait_line(state, qmp, VIEW_ZOOMED_STATUS, since):
+        return False
+    zoomed = _wait_count(state, qmp, "the zoomed JPEG's pixels", VIEW_JPEG_RGB, VIEW_JPEG_TOLERANCE,
+                         VIEW_ZOOMED_AREA)
+    if zoomed is None:
+        return False
+    print(f"VIEW = zoomed in a step: {zoomed} pixels, the area x1.5625")
+    state.send(qmp, VIEW_QUIT)
+    gone = state.wait_frame(
+        qmp, "the viewer's quit",
+        lambda f: colour_count(f.rgb, VIEW_JPEG_RGB, VIEW_JPEG_TOLERANCE) == 0)
+    if gone is None:
+        return False
+    print("VIEW Escape quit the viewer, its picture is off the screen")
+    return True
+
+
 def launch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -1649,10 +1756,13 @@ def launch(args: argparse.Namespace) -> int:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
         if not _to_prompt(state, qmp):
             return EXIT_FAIL
+        if not _view_images(state, qmp):
+            return EXIT_FAIL
         if not _launch_calc(state, qmp):
             return EXIT_FAIL
         print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
-              "and centred at its fixed size, and 12*3 showed 36")
+              "and centred at its fixed size, and 12*3 showed 36; `open` showed a PNG in "
+              "the image viewer, Right showed a JPEG, = zoomed and Escape quit it")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")

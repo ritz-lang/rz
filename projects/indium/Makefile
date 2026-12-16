@@ -559,8 +559,13 @@ define PACK_IMAGE
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 endef
 
-$(INDIUM_TAR): $(IMAGE_INPUTS)
-	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST))
+# The image viewer's open gate pictures (projects/imgview/README.md): test
+# fixtures, so INDIUM_TAR carries them and RELEASE_TAR does not.
+IMGVIEW_GATE_FIXTURES = $(INDIUM_ASSETS)/imgview-gatea.png $(INDIUM_ASSETS)/imgview-gateb.jpg
+IMGVIEW_GATE_FILES = --file $(INDIUM_ASSETS)/imgview-gatea.png:/share/imgview/gatea.png --file $(INDIUM_ASSETS)/imgview-gateb.jpg:/share/imgview/gateb.jpg
+
+$(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES)
+	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES))
 
 $(RELEASE_TAR): $(IMAGE_INPUTS)
 	$(call PACK_IMAGE,)
