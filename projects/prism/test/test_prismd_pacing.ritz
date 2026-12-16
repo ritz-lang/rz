@@ -1,0 +1,212 @@
+# test_prismd_pacing.ritz - prismd's frame grid and the callbacks it owes.
+#
+# The pacer runs on a clock the test hands it, in microseconds, so a second
+# of two animating clients is simulated turn by turn with no sleeping.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import api.display_protocol { FrameCallback }
+import prismd.pacing {
+    FRAME_PERIOD_US, FramePacer, FrameStats, Owed, OwedCallbacks, Visibility, take_shown,
+}
+import prismd.scene { ROLE_TOPLEVEL, Scene, SurfaceView }
+
+const SECOND_US: i64 = 1000000
+# One turn of the simulated server loop.
+const TURN_US: i64 = 1000
+
+# The surfaces a test says are on screen, by connection and surface id.
+struct Shown
+    hidden_conn: u32            # every surface of this connection is hidden
+
+impl Visibility for Shown
+    fn shows(self: @Shown, conn: u32, surface: u32) -> bool
+        conn != self.hidden_conn
+
+fn done(surface: u32, serial: u32) -> FrameCallback
+    FrameCallback { surface: surface, serial: serial }
+
+# How long the pacer says to wait at `now`. Fails the calling test when it
+# says no frame is wanted.
+[[test_helper]]
+fn wait_of(pacer: @FramePacer, now: i64) -> i64
+    match pacer.wait(now)
+        Some(us) => us
+        None =>
+            assert false, "a frame is wanted"
+            0
+
+[[test]]
+fn test_pacer_wants_no_frame_until_asked() -> i32
+    let pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    assert pacer.wait(5 * SECOND_US).is_none(), "nothing asked for a frame"
+    assert not pacer.is_due(5 * SECOND_US), "so none is due"
+    0
+
+[[test]]
+fn test_pacer_draws_the_first_frame_after_a_pause_at_once() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    let now: i64 = 3 * SECOND_US + 123
+    pacer.request(now)
+    assert pacer.is_due(now), "an idle grid does not hold the first frame back"
+    assert wait_of(@pacer, now) == 0, "no wait"
+    0
+
+[[test]]
+fn test_pacer_holds_a_request_made_between_deadlines_to_the_next() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(SECOND_US)
+    pacer.presented(SECOND_US + 2000)
+    let early: i64 = SECOND_US + 5000
+    pacer.request(early)
+    assert not pacer.is_due(early), "a client early for its slot waits for it"
+    assert wait_of(@pacer, early) == FRAME_PERIOD_US - 5000, "until the next deadline"
+    assert pacer.is_due(SECOND_US + FRAME_PERIOD_US), "due on the deadline"
+    0
+
+[[test]]
+fn test_pacer_takes_a_request_late_for_its_slot_at_once_on_the_grid() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(SECOND_US)
+    pacer.presented(SECOND_US + 1000)
+    let late: i64 = SECOND_US + FRAME_PERIOD_US + 3000
+    pacer.request(late)
+    assert pacer.is_due(late), "the slot it missed by less than a period is still open"
+    pacer.presented(late + 1000)
+    pacer.request(late + 2000)
+    assert wait_of(@pacer, late + 2000) == FRAME_PERIOD_US - 5000, "the grid kept its phase"
+    assert pacer.stats().dropped == 0, "nothing was dropped"
+    0
+
+[[test]]
+fn test_pacer_counts_each_deadline_a_slow_composite_overran_as_dropped() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(SECOND_US)
+    pacer.presented(SECOND_US + 2 * FRAME_PERIOD_US + 10)
+    let stats: FrameStats = pacer.stats()
+    assert stats.frames == 1, "one frame was drawn"
+    assert stats.dropped == 2, "two deadlines passed while it was drawn"
+    let after: i64 = SECOND_US + 2 * FRAME_PERIOD_US + 20
+    pacer.request(after)
+    assert wait_of(@pacer, after) == FRAME_PERIOD_US - 20, "the next is the first deadline after it"
+    0
+
+[[test]]
+fn test_pacer_does_not_count_an_idle_grid_as_dropped() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(0)
+    pacer.presented(100)
+    pacer.request(10 * SECOND_US)
+    pacer.presented(10 * SECOND_US + 100)
+    assert pacer.stats().frames == 2, "two frames"
+    assert pacer.stats().dropped == 0, "ten idle seconds drop nothing"
+    0
+
+[[test]]
+fn test_owed_callbacks_go_only_to_surfaces_on_screen() -> i32
+    var owed: OwedCallbacks = OwedCallbacks.new()
+    owed.owe(1, done(10, 5))
+    owed.owe(2, done(20, 6))
+    let shown: Shown = Shown { hidden_conn: 2 }
+    let sent: Vec<Owed> = take_shown(@&owed, @shown)
+    assert sent.len() == 1, "the hidden surface's callback is held"
+    assert sent.get(0).conn == 1, "the shown one goes"
+    assert sent.get(0).done.serial == 5, "with its serial"
+    assert owed.len() == 1, "the held one still waits"
+    let all: Shown = Shown { hidden_conn: 0 }
+    let later: Vec<Owed> = take_shown(@&owed, @all)
+    assert later.len() == 1, "once shown it goes"
+    assert later.get(0).done.serial == 6, "the serial it was owed"
+    assert owed.len() == 0, "nothing waits"
+    0
+
+[[test]]
+fn test_owed_callbacks_hold_one_per_surface_however_often_it_commits() -> i32
+    var owed: OwedCallbacks = OwedCallbacks.new()
+    for serial in 1..1000
+        owed.owe(2, done(20, serial as u32))
+    owed.owe(2, done(21, 7))
+    assert owed.len() == 2, "a hidden surface that keeps committing holds one"
+    let all: Shown = Shown { hidden_conn: 0 }
+    let sent: Vec<Owed> = take_shown(@&owed, @all)
+    assert sent.get(0).done.serial == 999, "the latest commit's serial"
+    0
+
+[[test]]
+fn test_owed_callbacks_forget_a_surface_and_a_connection() -> i32
+    var owed: OwedCallbacks = OwedCallbacks.new()
+    owed.owe(1, done(10, 1))
+    owed.owe(1, done(11, 2))
+    owed.owe(2, done(10, 3))
+    owed.forget_surface(1, 10)
+    assert owed.len() == 2, "only connection 1's surface 10 went"
+    owed.forget_connection(1)
+    assert owed.len() == 1, "connection 1's others went with it"
+    let all: Shown = Shown { hidden_conn: 0 }
+    assert take_shown(@&owed, @all).get(0).conn == 2, "connection 2's stays"
+    0
+
+# Two clients that commit the moment their callback arrives, and a key
+# every millisecond, run for a second of a 1 kHz server loop: the frames
+# hold to the grid, both clients draw every one of them, and every turn
+# between deadlines is free for input.
+[[test]]
+fn test_two_animating_clients_share_the_frame_budget_without_starving_input() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    var owed: OwedCallbacks = OwedCallbacks.new()
+    var drawn: Vec<i64> = vec_new<i64>()
+    drawn.push(0)
+    drawn.push(0)
+    var in_flight: Vec<bool> = vec_new<bool>()
+    in_flight.push(false)
+    in_flight.push(false)
+    var serial: u32 = 0
+    var input_turns: i64 = 0
+    let all: Shown = Shown { hidden_conn: 0 }
+    for turn in 0..SECOND_US / TURN_US
+        let now: i64 = turn * TURN_US
+        for c in 0..2
+            if not in_flight.get(c)
+                serial += 1
+                owed.owe((c + 1) as u32, done(1, serial))
+                in_flight.set(c, true)
+                pacer.request(now)
+        if pacer.is_due(now)
+            pacer.presented(now + 500)
+            for sent in take_shown(@&owed, @all)
+                let client: i64 = sent.conn as i64 - 1
+                in_flight.set(client, false)
+                drawn.set(client, drawn.get(client) + 1)
+                pacer.called_back(1)
+        else
+            input_turns += 1
+    let stats: FrameStats = pacer.stats()
+    assert stats.frames >= 59 and stats.frames <= 61, "about 60 frames, never more"
+    assert drawn.get(0) == stats.frames as i64, "the first client draws every frame"
+    assert drawn.get(1) == stats.frames as i64, "and so does the second"
+    assert stats.callbacks == 2 * stats.frames, "one callback per client per frame"
+    assert stats.dropped == 0, "no frame was dropped"
+    assert input_turns >= 900, "input had every turn between frames"
+    0
+
+[[test]]
+fn test_scene_shows_a_surface_on_the_active_desktop_and_on_screen() -> i32
+    var scene: Scene = Scene.new(64, 64)
+    var pixels: Vec<u32> = vec_new<u32>()
+    for _ in 0..16
+        pixels.push(0xFF0000FF)
+    let view: SurfaceView = SurfaceView.new(4, 4, 4, span_from_vec(@pixels), ROLE_TOPLEVEL, true)
+    let id: u64 = scene.add_surface(view, 2, 2, 0)
+    assert scene.is_shown(id), "a fresh surface is on screen"
+    assert scene.set_desktop(id, 1), "desktop 2 exists"
+    assert not scene.is_shown(id), "a surface on a desktop not shown is hidden"
+    scene.show_desktop(1)
+    assert scene.is_shown(id), "shown with its desktop"
+    assert scene.set_position(id, 100, 100), "the surface exists"
+    assert not scene.is_shown(id), "a surface off the screen is hidden"
+    assert scene.set_position(id, 2, 2), "the surface exists"
+    assert scene.set_visible(id, false), "the surface exists"
+    assert not scene.is_shown(id), "an invisible surface is hidden"
+    assert not scene.is_shown(99), "an unknown surface is not shown"
+    0
