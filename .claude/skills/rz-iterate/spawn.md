@@ -77,6 +77,10 @@ Rules: read .claude/skills/rz-iterate/ROOM.md first and follow it.
 Host <host>, spot, deadline <HH:MM>Z
 ```
 
+- **Hold the base first:** `train.sh hold-tail <tail12>` before sending
+  any briefing that names it. A REAP boarding mid-spawn rebuilds the train
+  and unpublishes the old tail, and the room's first fetch fails (2026-12-16:
+  `dcbb0cad5fa7` vanished under 24 spawns).
 - **No train built:** the base line is `Base: origin/main.`
 - **The `Host` line** is only for a remote room; `, spot, deadline
   <HH:MM>Z` only for a spot host.
