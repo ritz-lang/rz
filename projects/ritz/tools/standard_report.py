@@ -60,6 +60,9 @@ fns are never counted.
                    parameter of a fn-type parameter (``handler: fn(*Task)
                    -> i32``): a raw pointer in a callback type makes every
                    callback take one (#4929).
+  raw-fd-param     each ``i32`` parameter of an API fn named ``fd`` or
+                   ending in ``fd`` (``in_fd``, ``newfd``): a descriptor
+                   the fn uses and does not own is an ``@Fd`` (#6537).
   ptr-len-param    API fn with a ``*T`` parameter followed directly by an
                    integer parameter named in LENGTH_NAMES or ending in
                    ``_len``.
@@ -143,6 +146,7 @@ RULES: dict[str, tuple[str, str]] = {
     "out-param": ("S-RESULT-3", "result written through a parameter"),
     "null-return": ("S-OPTION-1", "absence signalled by returning null"),
     "raw-ptr-param": ("S-PTR-1", "raw *T parameter on an API fn"),
+    "raw-fd-param": ("S-PTR-1", "raw i32 file descriptor parameter: @Fd instead"),
     "ptr-len-param": ("S-PTR-2", "(*T, length) pair instead of Span<T>/StrView"),
     "free-fn-method": ("S-IMPL-1", "free fn on a type this module declares"),
     "raw-receiver": ("S-IMPL-3", "method takes a raw *T self, not @T / @&T"),
@@ -162,6 +166,9 @@ PREDICATE_WORDS = {
     "is", "has", "can", "contains", "exists", "eq", "equals", "starts", "ends",
     "valid", "empty", "matches",
 }
+# A parameter that names a file descriptor: `fd`, `in_fd`, `master_fd`, `newfd`.
+FD_PARAM_RE = re.compile(r"^\w*fd$")
+
 LENGTH_NAMES = {"len", "n", "size", "count", "cap", "nbytes", "length"}
 ALLOC_FNS = ("malloc", "free", "realloc", "calloc", "heap_alloc", "heap_free",
              "heap_realloc", "sys_mmap", "sys_munmap", "mmap", "munmap")
@@ -533,6 +540,8 @@ def _fn_sites(fn: Fn, types: set[str]) -> list[tuple[str, int, str]]:
             # A callback type with a raw `*T` makes every callback take one.
             for raw in fn_type_raw_params(ty):
                 out.append(("raw-ptr-param", fn.line, f"{name}: {ty} ({raw})"))
+            if name != "self" and ty == "i32" and FD_PARAM_RE.match(name):
+                out.append(("raw-fd-param", fn.line, f"{name}: {ty}"))
             if name == "self" or not ty.startswith("*"):
                 continue
             out.append(("raw-ptr-param", fn.line, f"{name}: {ty}"))

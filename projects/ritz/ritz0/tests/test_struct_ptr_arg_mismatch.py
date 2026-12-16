@@ -67,10 +67,11 @@ def _compile(compiler, tmp_path, src, name="t"):
 GROWBUF_AS_VEC = """\
 import ritzlib.sys
 import ritzlib.buf
-import ritzlib.io  # vec_read_all_fd (gvec's until AGAST #4119)
+import ritzlib.fd { Fd, fd_stdin }
 fn main() -> i32
+    let input: Fd = fd_stdin()
     var g: GrowBuf = growbuf_new()
-    let n: i64 = vec_read_all_fd(0, @&g)
+    let n: i64 = input.read_to_vec(@&g)
     return n as i32
 """
 
@@ -164,7 +165,7 @@ fn main() -> i32
 
 REJECTS = {
     # name: (source, line of the bad call, callee, argument number)
-    "growbuf_as_vec": (GROWBUF_AS_VEC, 6, "vec_read_all_fd", 2),
+    "growbuf_as_vec": (GROWBUF_AS_VEC, 7, "read_to_vec", 2),
     "addr_of_local": (ADDR_OF_LOCAL, 21, "take_b", 2),
     "ptr_local": (PTR_LOCAL, 22, "take_b", 2),
     "mut_ref": (MUT_REF, 21, "take_c", 1),

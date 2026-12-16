@@ -135,11 +135,11 @@ fn report(what: StrView)
 # editor quits or a signal ends it. Returns the exit status: EXIT_OK after
 # `:q`, 128 + the signal after SIGTERM, SIGINT or SIGHUP, EXIT_FAILED when
 # the file can't be read, `tty` isn't a terminal or the terminal fails.
-pub fn run_editor(tty: i32, path: StrView) -> i32
+pub fn run_editor(tty: @Fd, path: StrView) -> i32
     run_editor_with(tty, path, lang_config_from_env())
 
 # run_editor with the language server `lang` (lang.server empty: none).
-pub fn run_editor_with(tty: i32, path: StrView, lang: LangConfig) -> i32
+pub fn run_editor_with(tty: @Fd, path: StrView, lang: LangConfig) -> i32
     let config = config_path_from_env()
     run_editor_configured(tty, path, lang, config.as_view())
 
@@ -174,7 +174,7 @@ fn terminal_truecolor() -> bool
         None => false
 
 # run_editor_with the config file `config` (empty: none).
-pub fn run_editor_configured(tty: i32, path: StrView, lang: LangConfig, config: StrView) -> i32
+pub fn run_editor_configured(tty: @Fd, path: StrView, lang: LangConfig, config: StrView) -> i32
     var files = linux_files()
     var ed: Editor = match open_file(@&files, path)
         Some(e) => e
@@ -204,7 +204,7 @@ pub fn run_editor_configured(tty: i32, path: StrView, lang: LangConfig, config: 
             return EXIT_FAILED
     var painter = painter_new(query_size(tty))
     painter.set_truecolor(terminal_truecolor())
-    var s = Session { tty: tty, term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, map_deadline: None, painter: painter, out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>(), journal_deadline: None }
+    var s = Session { tty: fd_borrow(tty.raw()), term: term, signals: signals, decoder: key_decoder(), escape_ms: ESCAPE_TIMEOUT_MS as i64, deadline: None, map_deadline: None, painter: painter, out: term_out(), dirty: true, suspended: false, lang: lang_idle(), config: lang, uris: vec_new<UriOf>(), journal_deadline: None }
     s.size_changed(@&ed)
     s.enter_screen()
     let exit = s.run(@&ed, @&files)
@@ -241,7 +241,7 @@ fn open_file(files: @&LinuxFiles, path: StrView) -> Option<Editor>
                     None
 
 # The terminal's size, or 24 x 80 when it reports none.
-fn query_size(tty: i32) -> Size
+fn query_size(tty: @Fd) -> Size
     match get_winsize(tty)
         Ok(ws) =>
             if ws.ws_row > 0 and ws.ws_col > 0
@@ -259,7 +259,7 @@ struct UriOf
     uri: String
 
 struct Session
-    tty: i32
+    tty: Fd
     term: TermSession       # raw mode; restored by finish() and on drop
     signals: Fd             # the signalfd (owned)
     decoder: KeyDecoder
@@ -286,7 +286,7 @@ impl Session
                 match self.paint(ed)
                     Ok(_) => pass
                     Err(e) => return Exit.Failed(e)
-            fds[SLOT_TTY] = PollFd { fd: self.tty, events: POLLIN, revents: 0 }
+            fds[SLOT_TTY] = PollFd { fd: self.tty.raw(), events: POLLIN, revents: 0 }
             fds[SLOT_SIGNALS] = PollFd { fd: self.signals.raw(), events: POLLIN, revents: 0 }
             self.lang.poll_fds(span_from_ptr<PollFd>(@fds[SLOT_LANG], 3))
             match poll(span_from_ptr<PollFd>(@fds[0], POLL_SLOTS), self.timeout())
@@ -354,8 +354,7 @@ impl Session
     # sequence still open at the end (a lone ESC) waits for the deadline.
     fn read_keys(self: @&Session, ed: @&Editor, files: @&LinuxFiles) -> Option<Exit>
         var buf: [256]u8
-        let tty = fd_borrow(self.tty)
-        let n: i64 = match tty.read(Span<u8> { ptr: @buf[0], len: READ_CHUNK })
+        let n: i64 = match self.tty.read(Span<u8> { ptr: @buf[0], len: READ_CHUNK })
             Ok(k) => k
             Err(e) =>
                 match e
@@ -470,7 +469,7 @@ impl Session
     # A new size, or the old one with the screen's contents unknown: lay
     # out again and repaint everything.
     fn size_changed(self: @&Session, ed: @&Editor)
-        let size = query_size(self.tty)
+        let size = query_size(@self.tty)
         self.painter.resize(size)
         ed.resize(size)
         self.dirty = true
@@ -491,20 +490,20 @@ impl Session
         let hint = string_from(self.diagnostic_at(uri.as_view(), ed.cursor.line, ed.text_revision()))
         self.painter.compose(ed, self.lang.tag(uri.as_view()), hint.as_view(), @&self.out)
         self.dirty = false
-        self.out.flush(self.tty)
+        self.out.flush(@self.tty)
 
     # Onto the alternate screen; the next paint draws everything.
     fn enter_screen(self: @&Session)
         self.out.enter_alt_screen()
         self.painter.invalidate_terminal()
-        let flushed = self.out.flush(self.tty)
+        let flushed = self.out.flush(@self.tty)
 
     # Back to the shell's screen, in the default style, cursor shown.
     fn leave_screen(self: @&Session)
         self.out.reset_style()
         self.out.show_cursor()
         self.out.leave_alt_screen()
-        let flushed = self.out.flush(self.tty)
+        let flushed = self.out.flush(@self.tty)
 
     # The terminal as it was found, the signalfd closed, the language
     # server gone.
