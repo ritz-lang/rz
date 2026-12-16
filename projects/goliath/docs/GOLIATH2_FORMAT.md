@@ -485,6 +485,34 @@ the dataset itself, since no inode is 0 (section 8, "The intent log").
 take their numbers when the dataset tree first encodes them, and that
 change adds them to this table.
 
+**Damage records.** A file record no copy holds (every copy failed to
+read, hash or, for a gang, verify its header) is damage. The read that
+meets it returns no bytes: it fails `FileError.Damaged`, naming the inode,
+the record and why, and records the range in the open group, once. While
+the root and dataset trees share one tree, a damage record is keyed
+(0, 8, ino, record index): object 0 is the dataset, as for Orphan items,
+and the key is 25 bytes, big-endian, so the records of a dataset lie in
+one run after its orphans. Its value is 25 bytes, little-endian
+(`src/damage.ritz`):
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | offset: the record's first byte in the file |
+| 8 | 8 | the record's address, as its Place held it |
+| 16 | 8 | the group that wrote the record |
+| 24 | 1 | why: `Unreadable` 1, `Mismatch` 2, `Gang` 3 |
+
+Any change that replaces the record (a write of the whole record, a
+truncate at or below its start, the reaper dropping an unlinked file's
+records) clears its damage record in the same group. A partial write into
+a damaged record needs its old bytes, so it fails `Damaged` and changes
+nothing. Damage never takes the pool offline: a mount does not refuse a
+state whose file records fail to verify, only one whose tree does.
+Replay records the damage an operation meets and carries on (section 8).
+`goliath2 damage` lists the records by path, through the Parent items of
+the file and each directory above it, and `goliath2 check` reports each
+once (`Damaged`), and one that does not decode (`DamageRecord`).
+
 Unlinking the last name of a file or symbolic link sets its link count to
 zero and adds its Orphan item in the same group; the inode keeps its bytes
 and records, so a handle open on it reads on. Each group, before it
@@ -597,7 +625,8 @@ committed tree, and its blocks come back at once. An operation that fails before
 new blocks back and changes nothing; a crash before the next commit
 leaves the last committed file. A read checks a record's Ref against R
 (`record_check`) before reading it, and its bytes against the Ref's hash
-before using them: a mismatch is `FileError.Corrupt(i)`.
+before using them: when no copy matches, the read fails
+`FileError.Damaged` and the range is recorded (section 6, "Damage records").
 
 A record's bytes carry no header: its Extent item's Ref carries the hash,
 the stored and logical lengths, and the codec, and its Place carries the
@@ -802,8 +831,11 @@ present, since an incomplete batch was never acknowledged. Skip records of
 groups up to M, apply those of M + 1, and those of each later group only
 after the GroupClosed of the one before it. Then commit, which moves the
 head past what was walked. A record that does not decode or an operation
-that is refused ends replay with that error and changes nothing durable.
-Records written as copies of their bytes need no block outside the log;
+that is refused ends replay with that error and changes nothing durable,
+except an operation that needs a file record no copy holds: that record's
+range is recorded as damage (section 6), the operation changes nothing
+else, and replay carries on, since the operations after it were
+acknowledged too (the proposal's 6.2, step 4). Records written as copies of their bytes need no block outside the log;
 the proposal's `WriteRecord` and `ShareRecord`, which name a record
 already on the device, are not encoded by this revision.
 
@@ -826,7 +858,8 @@ what it has been shown not to do.
   `test_gang.ritz`, `test_format_chunk.ritz`, `test_format_record.ritz`,
   `test_format_inode.ritz`,
   `test_format_node.ritz`, `test_format_uberblock.ritz`,
-  `test_format_label.ritz` and `test_format_log.ritz` assert every
+  `test_format_label.ritz`, `test_format_log.ritz` and
+  `test_format_damage.ritz` assert every
   size, every field offset, encode, round trip, and each refusal a decoder
   can return. A layout change without its test is a failing test.
 - **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
@@ -836,7 +869,8 @@ what it has been shown not to do.
   `record_check` and `record_decode`) and inode (the Inode item, half the
   rounds with a plausible header that must decode, and its key) and the
   intent log (records, half the rounds a Write record with one byte
-  flipped, the head, and a block that must fail its hash), 128 for
+  flipped, the head, and a block that must fail its hash) and the damage
+  record (half the rounds a real key and a value of the right length), 128 for
   node and 64 each for the
   uberblock and the pool label, each followed by an all-ones buffer that
   must be refused. A finding replays from the seed.
@@ -844,8 +878,9 @@ what it has been shown not to do.
   one `[[fuzz]]` target per decoder: `ref` (Ref, Place and Edge),
   `gang` (the header, and its round trip), `chunk`, `record` (the Extent key, and `record_decode` under a Ref the
   input chooses), `inode` (the Inode item and its key), `node` (the envelope, then the leaf or branch body),
-  `uberblock` (decode and verify), `label` (decode and verify) and `log`
-  (the head, the records and a block).
+  `uberblock` (decode and verify), `label` (decode and verify), `log`
+  (the head, the records and a block) and `damage` (a key and value the
+  input splits).
   `fuzz/<codec>/corpus/` holds valid encodings as seeds and the inputs
   campaigns kept for new coverage. `./rz fuzz goliath` runs a campaign;
   `./rz test goliath` replays every corpus and crash file on each change.

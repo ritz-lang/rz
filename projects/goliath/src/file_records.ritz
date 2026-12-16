@@ -11,7 +11,7 @@
 # applied hands its new blocks back.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
-import ritzlib.int_ops { checked_add }
+import ritzlib.int_ops { checked_add, checked_mul }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { hash_256 }
@@ -23,6 +23,7 @@ import goliath.record {
 }
 import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read, gang_header_write }
 import goliath.gang { GangHeader }
+import goliath.damage { Damage, DamageWhy, damage_note, damage_clear }
 import goliath.txg {
     Groups, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, Placed, place_alloc,
     place_release, txg_place_error
@@ -39,7 +40,7 @@ pub enum FileError
     NotAFile(u64)           # the inode is a directory or a symbolic link
     NotALink(u64)           # the inode is not a symbolic link
     TooLarge                # the file would pass FILE_SIZE_MAX bytes
-    Corrupt(u64)            # the record at this index, or its gang header, does not verify
+    Damaged(Damage)         # no copy of the record holds it: recorded, and no bytes returned
     NoSpace                 # no free run for a record
     Store(StoreError)       # the device refused a record's read or write
     Format(FormatError)     # a stored item, or one to store, does not decode
@@ -110,28 +111,29 @@ fn record_copy_fault<D: NodeStore + RecordStore>(
         Ok(same) => Ok(if same then None else Some(RecordFault.Mismatch))
         Err(e) => Err(FileError.Format(e))
 
-# Why no copy of record `index` was believed: Corrupt when some copy, or
-# its gang header, read but did not verify, else the first copy's read
-# error.
-fn lost_record(index: u64, failed: @Vec<FailedRecord>) -> FileError
-    var out: FileError = FileError.Store(StoreError.Io)
+# Why no copy was believed: Mismatch when some copy read but did not hash
+# to its Ref, else Gang when some gang header did not verify, else
+# Unreadable.
+fn lost_why(failed: @Vec<FailedRecord>) -> DamageWhy
+    var why: DamageWhy = DamageWhy.Unreadable
     for i in 0..failed.len()
         match failed[i].why
-            RecordFault.Mismatch => return FileError.Corrupt(index)
-            RecordFault.Gang(_) => return FileError.Corrupt(index)
-            RecordFault.Unreadable(e) =>
-                if i == 0
-                    out = FileError.Store(e)
-    out
+            RecordFault.Mismatch => return DamageWhy.Mismatch
+            RecordFault.Gang(_) => why = DamageWhy.Gang
+            RecordFault.Unreadable(_) => pass
+    why
 
-# Read record `index`, which `edge` names in a file of `r`-byte records, into
-# the front of `into`. Its Ref is checked against `r` before anything is
-# read, and its bytes against the Ref's hash before any is used: the first
-# copy whose bytes do is the one used. Every copy tried before it, or every
-# copy when none does, is reported to the device with the good blocks when
-# there are some.
+# Read record `index` of inode `ino`, which `edge` names in a file of
+# `r`-byte records, into the front of `into`. Its Ref is checked against `r`
+# before anything is read, and its bytes against the Ref's hash before any
+# is used: the first copy whose bytes do is the one used. Every copy tried
+# before it, or every copy when none does, is reported to the device with
+# the good blocks when there are some. When none does, the record is
+# Damaged: its range is recorded in the open group (damage.ritz) and
+# nothing is copied into `into`.
 pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
+    ino: u64,
     edge: @Edge,
     index: u64,
     r: i64,
@@ -163,7 +165,20 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
                 return Ok(())
     for i in 0..failed.len()
         dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
-    Err(lost_record(index, @failed))
+    let offset: u64 = match checked_mul<u64>(index, r as u64)
+        Some(o) => o
+        None => return Err(FileError.Format(FormatError.Overflow))
+    let lost: Damage = Damage {
+        ino: ino,
+        index: index,
+        offset: offset,
+        at: at,
+        txg: edge.hint.written.raw,
+        why: lost_why(@failed),
+    }
+    match damage_note(g, @lost)
+        Ok(_) => Err(FileError.Damaged(lost))
+        Err(te) => Err(FileError.Txg(te))
 
 # Read copy `copy` of the record blocks `at` names into `into`: one run,
 # or each piece of a gang in order behind that copy's header.
@@ -333,7 +348,8 @@ pub fn plan_abandon<D: NodeStore + RootSink, A: Space>(plan: @Plan, g: @&Groups<
             g.space().release(runs[r].at, runs[r].blocks)
 
 # Name each new record in its Extent item, or remove the item of a
-# record that became a hole, and give back each replaced record's blocks.
+# record that became a hole, give back each replaced record's blocks, and
+# clear the damage record of each changed range.
 pub fn plan_apply<D: NodeStore + RootSink, A: Space>(
     plan: @Plan,
     g: @&Groups<D, A>,
@@ -359,6 +375,9 @@ pub fn plan_apply<D: NodeStore + RootSink, A: Space>(
         match c.old
             Some(e) => record_drop(g, @e)?
             None => pass
+        match damage_clear(g, ino, c.index)
+            Ok(_) => pass
+            Err(te) => return Err(FileError.Txg(te))
     Ok(())
 
 # Give back a replaced record's blocks: at once when the open group wrote

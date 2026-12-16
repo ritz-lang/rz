@@ -25,9 +25,13 @@ import ritzlib.endian { endian_read_u64_be }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_strview }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import goliath.directory { DirError, DirPage, Child, ROOT_INO, lookup, readdir }
+import goliath.directory {
+    DirError, DirPage, Child, Link, ROOT_INO, DEPTH_MAX, lookup, readdir, links_of
+}
+import goliath.damage { Damage, DamageError, damage_list }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, symlink_read }
 import goliath.file_records { FileError }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
@@ -78,6 +82,7 @@ pub enum VolumeError
     NoSpace
     Io
     NotOpen                 # a file handle already closed
+    Damaged(u64)            # no copy holds the file's range from this byte: no bytes read
 
 # What a path is.
 pub struct VolumeStat
@@ -92,6 +97,13 @@ pub struct VolumeStat
 pub struct VolumeEntry
     name: Vec<u8>
     stat: VolumeStat
+
+# A damaged range of a file: its first byte, and the file's path, or None
+# for a file no name reaches any more.
+pub struct DamagedPath
+    ino: u64
+    path: Option<String>
+    offset: u64
 
 # The first symbolic link on a path: the bytes of the path through the
 # link's own name, and where it points.
@@ -117,7 +129,7 @@ fn file_error(why: FileError) -> VolumeError
         FileError.TooLarge => VolumeError.TooLarge
         FileError.NoSpace => VolumeError.NoSpace
         FileError.Txg(t) => txg_error(t)
-        FileError.Corrupt(_) => VolumeError.Io
+        FileError.Damaged(d) => VolumeError.Damaged(d.offset)
         FileError.Store(_) => VolumeError.Io
         FileError.Format(_) => VolumeError.Io
 
@@ -498,6 +510,43 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         if got != st.size as i64
             return Err(VolumeError.Io)
         Ok(out)
+
+    # Every damaged range the volume records (damage.ritz), by inode and
+    # then offset, each named by its file's path.
+    pub fn damage(self: @&Volume<D, A>) -> Result<Vec<DamagedPath>, VolumeError>
+        let found: Vec<Damage> = match damage_list(@&self.g)
+            Ok(list) => list
+            Err(why) =>
+                match why
+                    DamageError.Txg(t) => return Err(txg_error(t))
+                    DamageError.Format(_) => return Err(VolumeError.Io)
+        var out: Vec<DamagedPath> = vec_new<DamagedPath>()
+        for i in 0..found.len()
+            let d: Damage = found[i]
+            out.push(DamagedPath { ino: d.ino, path: self.path_of(d.ino)?, offset: d.offset })
+        Ok(out)
+
+    # The path of inode `ino` through the first link of it and of each
+    # directory above it; None when no name reaches it.
+    fn path_of(self: @&Volume<D, A>, ino: u64) -> Result<Option<String>, VolumeError>
+        var path: String = string_new()
+        var at: u64 = ino
+        for _ in 0..DEPTH_MAX
+            if at == ROOT_INO
+                if path.len() == 0
+                    path.push(SLASH)
+                return Ok(Some(path))
+            let links: Vec<Link> = via_dir<Vec<Link>>(links_of(@&self.g, at))?
+            if links.len() == 0
+                return Ok(None)
+            let first: @Link = @links[0]
+            var longer: String = string_new()
+            longer.push(SLASH)
+            longer.push_bytes(span_from_vec<u8>(@first.name))
+            longer.push_bytes(span_from_strview(path.as_view()))
+            path = longer
+            at = first.dir
+        Err(VolumeError.Loop)
 
     # The target of the symbolic link at `path`.
     pub fn read_link(self: @&Volume<D, A>, path: StrView) -> Result<Vec<u8>, VolumeError>
