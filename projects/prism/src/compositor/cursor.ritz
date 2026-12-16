@@ -1,7 +1,8 @@
-# compositor/cursor: the pointer's arrow, and the pixels it covers.
+# compositor/cursor: the pointer's shapes, and the pixels one covers.
 #
-# The arrow is white with a black outline, so it shows on a light desktop
-# as well as a dark one, and its hotspot is the tip at its top-left pixel.
+# Each shape is white with a black outline, so it shows on a light desktop
+# as well as a dark one. The arrow's hotspot is the tip at its top-left
+# pixel; a resize shape's is its centre, the point a border is gripped at.
 # A painter that composes the whole scene (prismd) takes the arrow as a
 # surface, arrow_rgba(); one that paints only what changed (the v1
 # workspace) draws it with cursor_show over the finished frame, keeping the
@@ -16,8 +17,15 @@ import ritzlib.strview { StrView }
 
 import backend.scanout { Scanout }
 
+# The arrow's box.
 pub const CURSOR_WIDTH: i64 = 12
 pub const CURSOR_HEIGHT: i64 = 19
+# The resize shapes: a double arrow RESIZE_LONG pixels along the way it
+# moves a border and RESIZE_SHORT across it.
+pub const RESIZE_LONG: i64 = 17
+pub const RESIZE_SHORT: i64 = 9
+# A square every shape's box fits in.
+const BOX: i64 = 19
 # The arrow's two colours on a 0x00RRGGBB scanout.
 pub const CURSOR_OUTLINE: u32 = 0x00000000
 pub const CURSOR_FILL: u32 = 0x00FFFFFF
@@ -49,39 +57,96 @@ const ARROW: [19]StrView = [
     ".......##..."
 ]
 
-# What the arrow has at one pixel of its box.
+# '#' outline, 'o' fill, '.' clear: the left-right double arrow, hotspot
+# at its centre. The up-down one is the same table read with x and y
+# swapped.
+const SIDEWAYS: [9]StrView = [
+    "....#.......#....",
+    "...##.......##...",
+    "..#o#########o#..",
+    ".#ooooooooooooo#.",
+    "#ooooooooooooooo#",
+    ".#ooooooooooooo#.",
+    "..#o#########o#..",
+    "...##.......##...",
+    "....#.......#...."
+]
+
+# What the pointer looks like.
+pub enum CursorShape
+    Arrow
+    ResizeColumns           # over a border between columns: left-right
+    ResizeRows              # over a border between rows: up-down
+
+impl CursorShape
+    # The width of the shape's box.
+    pub fn width(self: CursorShape) -> i64
+        match self
+            CursorShape.Arrow => CURSOR_WIDTH
+            CursorShape.ResizeColumns => RESIZE_LONG
+            CursorShape.ResizeRows => RESIZE_SHORT
+
+    # The height of the shape's box.
+    pub fn height(self: CursorShape) -> i64
+        match self
+            CursorShape.Arrow => CURSOR_HEIGHT
+            CursorShape.ResizeColumns => RESIZE_SHORT
+            CursorShape.ResizeRows => RESIZE_LONG
+
+    # How far right of the box's left edge the hotspot is.
+    fn hot_x(self: CursorShape) -> i64
+        match self
+            CursorShape.Arrow => 0
+            CursorShape.ResizeColumns => RESIZE_LONG / 2
+            CursorShape.ResizeRows => RESIZE_SHORT / 2
+
+    # How far below the box's top edge the hotspot is.
+    fn hot_y(self: CursorShape) -> i64
+        match self
+            CursorShape.Arrow => 0
+            CursorShape.ResizeColumns => RESIZE_SHORT / 2
+            CursorShape.ResizeRows => RESIZE_LONG / 2
+
+    # The shape's pixel at (x, y) from its box's top-left corner; Clear
+    # outside the box.
+    pub fn pixel(self: CursorShape, x: i64, y: i64) -> CursorPixel
+        if x < 0 or y < 0 or x >= self.width() or y >= self.height()
+            return CursorPixel.Clear
+        let mark: u8 = match self
+            CursorShape.Arrow => ARROW[y].get(x)
+            CursorShape.ResizeColumns => SIDEWAYS[y].get(x)
+            CursorShape.ResizeRows => SIDEWAYS[x].get(y)
+        match mark
+            '#' => CursorPixel.Outline
+            'o' => CursorPixel.Fill
+            _ => CursorPixel.Clear
+
+# What a shape has at one pixel of its box.
 pub enum CursorPixel
     Clear
     Outline
     Fill
 
-# The arrow's pixel at (x, y) from its hotspot; Clear outside its box.
-pub fn cursor_pixel(x: i64, y: i64) -> CursorPixel
-    if x < 0 or y < 0 or x >= CURSOR_WIDTH or y >= CURSOR_HEIGHT
-        return CursorPixel.Clear
-    match ARROW[y].get(x)
-        '#' => CursorPixel.Outline
-        'o' => CursorPixel.Fill
-        _ => CursorPixel.Clear
-
 # The arrow as a CURSOR_WIDTH by CURSOR_HEIGHT surface, row by row.
 pub fn arrow_rgba() -> Vec<u32>
+    let arrow: CursorShape = CursorShape.Arrow
     var pixels: Vec<u32> = vec_new<u32>()
     for y in 0..CURSOR_HEIGHT
         for x in 0..CURSOR_WIDTH
-            let rgba: u32 = match cursor_pixel(x, y)
+            let rgba: u32 = match arrow.pixel(x, y)
                 Clear => CLEAR_RGBA
                 Outline => OUTLINE_RGBA
                 Fill => FILL_RGBA
             pixels.push(rgba)
     pixels
 
-# Where the arrow's hotspot is on the frame.
+# Where a shape's box is on the frame: its top-left corner.
 struct Spot
+    shape: CursorShape
     x: i64
     y: i64
 
-# The arrow drawn over a frame: where it is, and the frame's pixels under
+# A shape drawn over a frame: which, where, and the frame's pixels under
 # its box, row by row, while it is shown.
 pub struct Cursor
     under: Vec<u32>
@@ -90,31 +155,33 @@ pub struct Cursor
 impl Cursor
     # A cursor not on any frame.
     pub fn new() -> Cursor
-        Cursor { under: vec_zeroed<u32>(CURSOR_WIDTH * CURSOR_HEIGHT), shown: None }
+        Cursor { under: vec_zeroed<u32>(BOX * BOX), shown: None }
 
-# Draw the arrow with its hotspot at (x, y), keeping the pixels it covers
+# Draw `shape` with its hotspot at (x, y), keeping the pixels it covers
 # for cursor_hide. Pixels past the frame's edge are neither kept nor drawn.
-pub fn cursor_show<S: Scanout>(c: @&Cursor, out: @&S, x: i64, y: i64)
-    for row in 0..CURSOR_HEIGHT
-        for col in 0..CURSOR_WIDTH
-            let colour: u32 = match cursor_pixel(col, row)
+pub fn cursor_show<S: Scanout>(c: @&Cursor, out: @&S, shape: CursorShape, x: i64, y: i64)
+    let left: i64 = x - shape.hot_x()
+    let top: i64 = y - shape.hot_y()
+    for row in 0..shape.height()
+        for col in 0..shape.width()
+            let colour: u32 = match shape.pixel(col, row)
                 Clear => continue
                 Outline => CURSOR_OUTLINE
                 Fill => CURSOR_FILL
-            c.under.set(row * CURSOR_WIDTH + col, out.get(x + col, y + row))
-            out.put(x + col, y + row, colour)
-    c.shown = Some(Spot { x: x, y: y })
+            c.under.set(row * BOX + col, out.get(left + col, top + row))
+            out.put(left + col, top + row, colour)
+    c.shown = Some(Spot { shape: shape, x: left, y: top })
 
-# Put back the pixels the shown arrow covers. Call it before anything else
-# paints `out`: a later paint under the arrow would be overwritten. Nothing
-# happens when the arrow is not shown.
+# Put back the pixels the shown shape covers. Call it before anything else
+# paints `out`: a later paint under the shape would be overwritten. Nothing
+# happens when no shape is shown.
 pub fn cursor_hide<S: Scanout>(c: @&Cursor, out: @&S)
     let spot: Spot = match c.shown
         Some(s) => s
         None => return
-    for row in 0..CURSOR_HEIGHT
-        for col in 0..CURSOR_WIDTH
-            if cursor_pixel(col, row) == CursorPixel.Clear
+    for row in 0..spot.shape.height()
+        for col in 0..spot.shape.width()
+            if spot.shape.pixel(col, row) == CursorPixel.Clear
                 continue
-            out.put(spot.x + col, spot.y + row, c.under.get(row * CURSOR_WIDTH + col))
+            out.put(spot.x + col, spot.y + row, c.under.get(row * BOX + col))
     c.shown = None

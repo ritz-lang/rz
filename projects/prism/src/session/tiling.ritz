@@ -6,7 +6,8 @@
 # (Alt+Space cycles it), its own focus and its own tiled tree: a new pane
 # splits the focused one (Alt+Enter beside it, Alt+Shift+Enter below it),
 # whichever preset is shown, so the tree is whole when Alt+Space comes back
-# round to `tiled`. Only the shown desktop is laid
+# round to `tiled`. A border between tiles can also be dragged with the
+# pointer (`start_drag`, `drag_to`, `end_drag`). Only the shown desktop is laid
 # out on screen: the panes of the others keep running, unseen, until their
 # desktop is shown again. A desktop whose last pane closed is empty, and
 # still a place to switch to. A pane whose size hint fixes its size, or
@@ -21,10 +22,13 @@ import api.display_protocol { DESKTOP_COUNT }
 import input.chords { ChordAction }
 import types.hints { SizeHints }
 import types.id { SurfaceId }
-import types.rect { Rect }
+import types.rect { Point, Rect }
 import iris.core.theme { Space, Theme }
 import wm.layout { Place, Preset, Toplevel, Tree }
-import wm.resize { Border, Side, border_on, border_rect, first_side, next_side, nudge }
+import wm.resize {
+    Border, Side, border_at, border_on, border_rect, border_start, first_side, move_border_to,
+    next_side, nudge,
+}
 import wm.splits { EQUAL_WEIGHT, SplitDir, Splits }
 
 # The most panes one desktop tiles. Eight columns of a 1600-pixel screen are
@@ -61,6 +65,12 @@ struct Target
     focus: SurfaceId
     border: Border
 
+# A border the pointer holds: which one, and how far into its strip the
+# press landed, so the strip keeps that offset from the pointer.
+struct Drag
+    border: Border
+    grip: i64
+
 # Every pane of the ten desktops, in the order they opened.
 pub struct Tiling
     area: Rect              # where the shown desktop's panes are laid out
@@ -68,6 +78,7 @@ pub struct Tiling
     desks: Vec<Desk>        # DESKTOP_COUNT entries
     active: i64
     resize: Option<Side>    # the border Alt+V selected on the shown desktop
+    drag: Option<Drag>      # the border the pointer is dragging on the shown desktop
     next: u64               # the raw id the next pane gets
 
 impl Tiling
@@ -79,7 +90,13 @@ impl Tiling
                 preset: Preset.Tiled, focus: None, splits: Splits.new(), flat: vec_new<f32>()
             })
         Tiling {
-            area: area, panes: vec_new<Tiled>(), desks: desks, active: 0, resize: None, next: 1
+            area: area,
+            panes: vec_new<Tiled>(),
+            desks: desks,
+            active: 0,
+            resize: None,
+            drag: None,
+            next: 1
         }
 
     # Lay the panes out in `area` from now on: the display changed size.
@@ -124,6 +141,7 @@ impl Tiling
             return None
         let surface: SurfaceId = SurfaceId.new(self.next)
         self.next += 1
+        self.drag = None
         self.panes.push(Tiled { surface: surface, desktop: self.active, hints: SizeHints.none() })
         let desk: @&Desk = @&self.desks[self.active]
         desk.flat.push(EQUAL_WEIGHT)
@@ -150,6 +168,7 @@ impl Tiling
             Some(found) => found
             None => return false
         let successor: Option<SurfaceId> = heir(self, surface)
+        self.drag = None
         let seat: i64 = seat_on_desktop(self, i)
         let gone: Tiled = self.panes.remove(i)
         let desk: @&Desk = @&self.desks[gone.desktop]
@@ -170,6 +189,7 @@ impl Tiling
             return false
         self.active = desktop
         self.resize = None
+        self.drag = None
         true
 
     # Focus `surface` when it is a pane of the shown desktop. False when
@@ -190,6 +210,7 @@ impl Tiling
 
     # Switch the shown desktop to the next layout preset, and return it.
     pub fn cycle_layout(self: @&Tiling) -> Preset
+        self.drag = None
         let desk: @&Desk = @&self.desks[self.active]
         desk.preset = desk.preset.cycled()
         desk.preset
@@ -309,6 +330,69 @@ impl Tiling
             return false
         self.keep_tree(target.tree)
         true
+
+    # The direction of the border under (x, y), the way a drag from there
+    # moves it. None away from every border, over a floating pane, and in
+    # the layouts with no borders to move (bento, full).
+    pub fn border_under(self: @Tiling, x: i64, y: i64) -> Option<SplitDir>
+        match self.hit_border(x, y)
+            Some(border) => Some(border.dir)
+            None => None
+
+    # Grip the border under (x, y) for a drag. False, starting none, when
+    # there is no border there.
+    pub fn start_drag(self: @&Tiling, x: i64, y: i64) -> bool
+        let border: Border = match self.hit_border(x, y)
+            Some(b) => b
+            None => return false
+        let tree: Splits = match self.edit_tree()
+            Some(t) => t
+            None => return false
+        let placed: Vec<Place> = self.places()
+        match border_start(@tree, border, @placed)
+            Some(start) =>
+                self.drag = Some(Drag { border: border, grip: along(border.dir, x, y) - start })
+                true
+            None => false
+
+    # Move the gripped border with the pointer, now at (x, y), stopping
+    # where a tile reaches its least size. False when no drag is on or the
+    # border did not move.
+    pub fn drag_to(self: @&Tiling, x: i64, y: i64) -> bool
+        let drag: Drag = match self.drag
+            Some(d) => d
+            None => return false
+        var tree: Splits = match self.edit_tree()
+            Some(t) => t
+            None => return false
+        let placed: Vec<Place> = self.places()
+        let start: i64 = along(drag.border.dir, x, y) - drag.grip
+        if not move_border_to(@&tree, drag.border, start, @placed)
+            return false
+        self.keep_tree(tree)
+        true
+
+    # Let go of the dragged border. False when none was held.
+    pub fn end_drag(self: @&Tiling) -> bool
+        let was: bool = self.drag.is_some()
+        self.drag = None
+        was
+
+    # The direction of the border being dragged, or None when none is.
+    pub fn dragging(self: @Tiling) -> Option<SplitDir>
+        match self.drag
+            Some(d) => Some(d.border.dir)
+            None => None
+
+    # The border under (x, y) in the shown desktop's tree; a floating pane
+    # there is on top of it.
+    fn hit_border(self: @Tiling, x: i64, y: i64) -> Option<Border>
+        let placed: Vec<Place> = self.places()
+        if floating_at(@placed, x, y)
+            return None
+        match self.edit_tree()
+            Some(tree) => border_at(@tree, x, y, @placed)
+            None => None
 
     # The shown desktop's tree as a resize edits it: its own in `tiled`, a
     # single split over the panes in `vsplit` and `hsplit`, and None in the
@@ -432,6 +516,21 @@ impl Tiling
 
     fn set_focus(self: @&Tiling, desktop: i64, focus: Option<SurfaceId>)
         self.desks[desktop].focus = focus
+
+# The coordinate of (x, y) along a split in `dir`.
+fn along(dir: SplitDir, x: i64, y: i64) -> i64
+    match dir
+        SplitDir.Columns => x
+        SplitDir.Rows => y
+
+# True when a shown floating pane covers (x, y).
+fn floating_at(placed: @Vec<Place>, x: i64, y: i64) -> bool
+    let at: Point = Point.new(x as i32, y as i32)
+    for i in 0..placed.len()
+        let p: Place = placed.get(i)
+        if p.floating() and p.visible() and p.rect().contains_point(at)
+            return true
+    false
 
 # The pixels one resize step moves a border: the theme's medium spacing.
 fn step_px() -> i64
