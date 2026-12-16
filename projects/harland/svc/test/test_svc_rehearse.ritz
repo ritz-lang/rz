@@ -1,0 +1,264 @@
+# Rehearsal requests, the ledger and the swap gate (src/svc_rehearse.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import svc_rehearse {
+    Action, Request, RequestError, Outcome, Ledger, Clearance, SwapRefusal, Invocation,
+    UsageError, parse_request, outcome_of, ledger_new,
+    parse_invocation,
+}
+
+const SERVICE: StrView = "netd"
+
+fn digest_of(b: u8) -> [32]u8
+    var d: [32]u8 = [0; 32]
+    d[0] = b
+    d
+
+[[test_helper]]
+fn parsed(text: StrView) -> Request
+    match parse_request(text)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the request parses"
+            Request { action: Action.Rehearse(false), service: string_from(""), binary: string_from("") }
+
+[[test_helper]]
+fn refusal(text: StrView) -> String
+    match parse_request(text)
+        Ok(_) =>
+            assert false, "refused"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_rehearsal_with_state_parses() -> i32
+    let r = parsed("action = \"rehearse\"\nservice = \"netd\"\nbinary = \"/test/netd\"\nstate = true\n")
+    assert r.service.as_view().eq("netd"), "the service"
+    assert r.binary.as_view().eq("/test/netd"), "the binary"
+    match r.action
+        Rehearse(state) =>
+            assert state, "with the live state"
+        Swap(_) =>
+            assert false, "a rehearsal"
+    0
+
+[[test]]
+fn test_a_swap_defaults_to_needing_a_rehearsal() -> i32
+    let r = parsed("action = \"swap\"\nservice = \"netd\"\nbinary = \"/bin/netd\"\n")
+    match r.action
+        Swap(skip) =>
+            assert not skip, "rehearsal is required unless skipped"
+        Rehearse(_) =>
+            assert false, "a swap"
+    0
+
+[[test]]
+fn test_request_text_reads_back_as_the_same_request() -> i32
+    let asked = Request { action: Action.Swap(true), service: string_from("netd"), binary: string_from("/test/netd") }
+    let text: String = asked.text()
+    let r = parsed(text.as_view())
+    assert r.service.as_view().eq("netd") and r.binary.as_view().eq("/test/netd"), "the names"
+    match r.action
+        Swap(skip) =>
+            assert skip, "skip_rehearsal"
+        Rehearse(_) =>
+            assert false, "a swap"
+    let rehearse = Request { action: Action.Rehearse(true), service: string_from("netd"), binary: string_from("/test/netd") }
+    let again: String = rehearse.text()
+    match parsed(again.as_view()).action
+        Rehearse(state) =>
+            assert state, "state"
+        Swap(_) =>
+            assert false, "a rehearsal"
+    0
+
+[[test]]
+fn test_a_request_is_refused_by_name() -> i32
+    let unknown: String = refusal("action = \"rehearse\"\nservice = \"netd\"\nbinary = \"/b\"\nforce = true\n")
+    assert unknown.as_view().eq("unknown key `force`"), "an unknown key"
+    let missing: String = refusal("action = \"rehearse\"\nbinary = \"/b\"\n")
+    assert missing.as_view().eq("no `service`"), "no service"
+    let action: String = refusal("action = \"replace\"\nservice = \"netd\"\nbinary = \"/b\"\n")
+    assert action.as_view().eq("`replace` is not rehearse or swap"), "an unknown action"
+    let name: String = refusal("action = \"swap\"\nservice = \"a/b\"\nbinary = \"/b\"\n")
+    assert name.as_view().eq("`a/b` is not a service name"), "a name with a /"
+    let path: String = refusal("action = \"swap\"\nservice = \"netd\"\nbinary = \"/x/../bin/sh\"\n")
+    assert path.as_view().eq("binary `/x/../bin/sh` is not an absolute path without .."), "a path with .."
+    let relative: String = refusal("action = \"swap\"\nservice = \"netd\"\nbinary = \"netd\"\n")
+    assert relative.as_view().eq("binary `netd` is not an absolute path without .."), "a relative path"
+    let wrong: String = refusal("action = \"rehearse\"\nservice = \"netd\"\nbinary = \"/b\"\nstate = \"yes\"\n")
+    assert wrong.as_view().eq("`state` has the wrong type"), "a flag that is not a bool"
+    let state: String = refusal("action = \"swap\"\nservice = \"netd\"\nbinary = \"/b\"\nstate = true\n")
+    assert state.as_view().eq("`state` is not a key of a swap request"), "state on a swap"
+    let skip: String = refusal("action = \"rehearse\"\nservice = \"netd\"\nbinary = \"/b\"\nskip_rehearsal = true\n")
+    assert skip.as_view().eq("`skip_rehearsal` is not a key of a rehearse request"), "skip on a rehearsal"
+    let syntax: String = refusal("action = \n")
+    assert syntax.as_view().starts_with("not TOML: "), "not TOML"
+    0
+
+[[test]]
+fn test_a_verdict_line_reads_back_as_its_outcome() -> i32
+    let line: String = Outcome.Passed.line("would adopt 1 connection")
+    assert line.as_view().eq("passed: would adopt 1 connection\n"), "the line"
+    match outcome_of(line.as_view())
+        Some(o) =>
+            match o
+                Passed => pass
+                Failed | Refused =>
+                    assert false, "passed"
+        None =>
+            assert false, "an outcome"
+    let failed: String = Outcome.Failed.line("x")
+    match outcome_of(failed.as_view())
+        Some(o) =>
+            match o
+                Failed => pass
+                Passed | Refused =>
+                    assert false, "failed"
+        None =>
+            assert false, "an outcome"
+    let refused: String = Outcome.Refused.line("x")
+    match outcome_of(refused.as_view())
+        Some(o) =>
+            match o
+                Refused => pass
+                Passed | Failed =>
+                    assert false, "refused"
+        None =>
+            assert false, "an outcome"
+    assert outcome_of("pass").is_none(), "any other text"
+    0
+
+[[test]]
+fn test_the_gate_refuses_a_binary_never_rehearsed() -> i32
+    let ledger: Ledger = ledger_new()
+    match ledger.gate(SERVICE, digest_of(1), false)
+        Err(e) =>
+            match e
+                NotRehearsed => pass
+                RehearsalFailed =>
+                    assert false, "never rehearsed"
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_the_gate_refuses_a_failed_rehearsal_and_passes_a_passed_one() -> i32
+    var ledger: Ledger = ledger_new()
+    ledger.record(SERVICE, digest_of(1), false)
+    ledger.record(SERVICE, digest_of(2), true)
+    match ledger.gate(SERVICE, digest_of(1), false)
+        Err(e) =>
+            match e
+                RehearsalFailed => pass
+                NotRehearsed =>
+                    assert false, "it failed"
+        Ok(_) =>
+            assert false, "refused"
+    match ledger.gate(SERVICE, digest_of(2), false)
+        Ok(c) =>
+            match c
+                Rehearsed => pass
+                Skipped =>
+                    assert false, "rehearsed"
+        Err(_) =>
+            assert false, "cleared"
+    match ledger.gate("resolvd", digest_of(2), false)
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "a rehearsal as netd does not clear it for another service"
+    0
+
+[[test]]
+fn test_the_latest_rehearsal_of_a_binary_counts() -> i32
+    var ledger: Ledger = ledger_new()
+    ledger.record(SERVICE, digest_of(3), true)
+    ledger.record(SERVICE, digest_of(3), false)
+    assert ledger.entries.len() == 1, "one entry per binary"
+    match ledger.passed(SERVICE, digest_of(3))
+        Some(p) =>
+            assert not p, "the latest"
+        None =>
+            assert false, "recorded"
+    0
+
+[[test]]
+fn test_skip_rehearsal_clears_any_binary() -> i32
+    let ledger: Ledger = ledger_new()
+    match ledger.gate(SERVICE, digest_of(9), true)
+        Ok(c) =>
+            match c
+                Skipped => pass
+                Rehearsed =>
+                    assert false, "skipped"
+        Err(_) =>
+            assert false, "cleared"
+    0
+
+fn invoked(words: [StrView]) -> Result<Invocation, UsageError>
+    let span: Span<StrView> = words
+    parse_invocation(span, "/etc/services")
+
+[[test_helper]]
+fn usage(words: [StrView]) -> String
+    match invoked(words)
+        Ok(_) =>
+            assert false, "refused"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_svc_rehearse_with_state_is_a_rehearsal_request() -> i32
+    var words: [6]StrView = ["svc", "rehearse", "netd", "--binary", "/test/netd", "--state"]
+    match invoked(@words)
+        Ok(inv) =>
+            assert inv.dir.eq("/etc/services"), "the default directory"
+            assert inv.request.service.as_view().eq("netd"), "the service"
+            assert inv.request.binary.as_view().eq("/test/netd"), "the binary"
+            match inv.request.action
+                Rehearse(state) =>
+                    assert state, "--state"
+                Swap(_) =>
+                    assert false, "a rehearsal"
+        Err(_) =>
+            assert false, "parses"
+    0
+
+[[test]]
+fn test_svc_swap_takes_skip_rehearsal_and_a_directory() -> i32
+    var words: [8]StrView = ["svc", "swap", "netd", "--skip-rehearsal", "--binary", "/b", "--dir", "/srv"]
+    match invoked(@words)
+        Ok(inv) =>
+            assert inv.dir.eq("/srv"), "--dir"
+            match inv.request.action
+                Swap(skip) =>
+                    assert skip, "--skip-rehearsal"
+                Rehearse(_) =>
+                    assert false, "a swap"
+        Err(_) =>
+            assert false, "parses"
+    0
+
+[[test]]
+fn test_svc_command_line_is_refused_by_name() -> i32
+    var none: [1]StrView = ["svc"]
+    assert usage(@none).as_view().eq("no action: rehearse or swap"), "no action"
+    var other: [3]StrView = ["svc", "restart", "netd"]
+    assert usage(@other).as_view().eq("`restart` is not rehearse or swap"), "an unknown action"
+    var noservice: [4]StrView = ["svc", "swap", "--binary", "/b"]
+    assert usage(@noservice).as_view().eq("no service named"), "no service"
+    var nobinary: [3]StrView = ["svc", "swap", "netd"]
+    assert usage(@nobinary).as_view().eq("no --binary"), "no binary"
+    var novalue: [4]StrView = ["svc", "swap", "netd", "--binary"]
+    assert usage(@novalue).as_view().eq("--binary takes a value"), "no value"
+    var state: [6]StrView = ["svc", "swap", "netd", "--binary", "/b", "--state"]
+    assert usage(@state).as_view().eq("--state is not a flag of swap"), "--state on a swap"
+    var skip: [6]StrView = ["svc", "rehearse", "netd", "--binary", "/b", "--skip-rehearsal"]
+    assert usage(@skip).as_view().eq("--skip-rehearsal is not a flag of rehearse"), "--skip on a rehearsal"
+    var unknown: [6]StrView = ["svc", "swap", "netd", "--binary", "/b", "--force"]
+    assert usage(@unknown).as_view().eq("unknown argument `--force`"), "an unknown flag"
+    0

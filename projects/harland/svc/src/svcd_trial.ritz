@@ -1,0 +1,312 @@
+# svcd_trial: svcd's side of `svc rehearse` and `svc swap`
+# (docs/NETD_LIVE_SWAP.md section 4, src/svc_rehearse.ritz): the control
+# page a `control = true` service is started with, the request queue,
+# the copy of a live service's state, and the candidate's sandbox.
+#
+# A candidate runs in a fresh job under `system` with exact capabilities:
+# no device and nothing of the live service's but, with `state`, a
+# read-only copy of its snapshot. It is the live service's binary's
+# business to rehearse itself (netd: `--rehearse [--state LEN]`) and to
+# exit 0 when it would serve; svcd ends its job after REHEARSAL_LIMIT_MS
+# whatever it is doing.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_GRANT }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir, mkdir_all, path_exists, path_join, read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE, shm_notify }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+import svc_control { AnswerError, Control, CONTROL_BYTES, control_at }
+import svc_rehearse {
+    Outcome, Request, REQUESTS_SUBDIR, REQUEST_SUFFIX, VERDICT_SUFFIX, parse_request,
+}
+
+# The largest state a copy carries: a netd at its caps (256 connections,
+# their buffers and holds) fits.
+pub const STATE_COPY_BYTES: i64 = 16 * 1024 * 1024
+# How long the live service has to write the copy.
+const COPY_LIMIT_MS: i64 = 5000
+const COPY_POLL_MS: i64 = 5
+# How long a candidate has to rehearse before svcd ends its job.
+pub const REHEARSAL_LIMIT_MS: i64 = 30000
+# DATA, the bit a control-page write is announced with (driver_abi EVENT_DATA).
+const EVENT_DATA: u32 = 1
+
+# The control page a service was started with: svcd's handle and its view.
+pub struct ControlShm
+    shm: Shm
+    page: Control
+
+# A fresh control page, ready to seed.
+pub fn control_new() -> Result<ControlShm, Errno>
+    var shm: Shm = Shm.create(CONTROL_BYTES)?
+    let bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) =>
+            let _ = shm.revoke()
+            return Err(e)
+    let page: Control = match control_at(bytes)
+        Some(c) => c
+        None =>
+            let _ = shm.revoke()
+            return Err(Errno.Inval)
+    page.init()
+    Ok(ControlShm { shm: shm, page: page })
+
+impl ControlShm
+    # The handle a spawn seeds.
+    pub fn handle(self: @ControlShm) -> CapHandle
+        CapHandle.from_packed(self.shm.handle as u64)
+
+    # Drop svcd's handle: the page goes once the service's has gone too.
+    pub fn close(self: @&ControlShm)
+        let _ = self.shm.revoke()
+
+    # Ask the service `pid` on this page for a copy of its state, and wait
+    # for it. The service keeps serving throughout. Harland only: the
+    # buffer is a shared object; tools/test_netd_rehearse_boot.sh runs it.
+    pub fn copy_state(self: @ControlShm, pid: i32) -> Result<StateCopy, CopyError>
+        var buffer: Shm = match Shm.create(STATE_COPY_BYTES)
+            Ok(s) => s
+            Err(e) => return Err(CopyError.Buffer(e))
+        match ask_copy(self, @buffer, pid)
+            Ok(seq) =>
+                match await_copy(@self.page, seq)
+                    Ok(len) => return Ok(StateCopy { buffer: buffer, len: len })
+                    Err(e) =>
+                        let _ = buffer.revoke()
+                        Err(e)
+            Err(e) =>
+                let _ = buffer.revoke()
+                Err(e)
+
+# Why the live service's state was not copied.
+pub enum CopyError
+    Buffer(Errno)               # no buffer, or it would not be granted
+    Notify(Errno)               # the service could not be woken
+    NoAnswer                    # nothing within COPY_LIMIT_MS
+    Answer(AnswerError)         # the service refused, or answered nonsense
+
+impl CopyError
+    pub fn describe(self: @CopyError) -> String
+        var out: String = string_new()
+        match *self
+            Buffer(e) => format_into(@&out, "no buffer for the copy: {e.name()}")
+            Notify(e) => format_into(@&out, "could not wake the service: {e.name()}")
+            NoAnswer => format_into(@&out, "the service did not answer in {COPY_LIMIT_MS} ms")
+            Answer(e) =>
+                match e
+                    Refused(why) => format_into(@&out, "the service refused: {why.name()}")
+                    BadStatus(s) => format_into(@&out, "the service answered status {s}")
+        out
+
+# A copy of a live service's state: the buffer and the bytes in it.
+pub struct StateCopy
+    buffer: Shm
+    len: u64
+
+# Grant `buffer` to the service and ask for the copy in it: the request's
+# sequence.
+fn ask_copy(control: @ControlShm, buffer: @Shm, pid: i32) -> Result<u32, CopyError>
+    let theirs: i64 = match buffer.grant_to(pid, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+        Ok(h) => h
+        Err(e) => return Err(CopyError.Buffer(e))
+    let seq: u32 = control.page.ask_snapshot_copy(theirs as u64, STATE_COPY_BYTES as u64)
+    match shm_notify(control.shm.handle as u64, EVENT_DATA)
+        Ok(_) => Ok(seq)
+        Err(e) => Err(CopyError.Notify(e))
+
+# The bytes the service wrote for request `seq`, waiting up to
+# COPY_LIMIT_MS.
+fn await_copy(page: @Control, seq: u32) -> Result<u64, CopyError>
+    let started: i64 = now_millis()
+    while now_millis() - started < COPY_LIMIT_MS
+        match page.answer_of(seq)
+            Some(answered) =>
+                match answered
+                    Ok(len) => return Ok(len)
+                    Err(e) => return Err(CopyError.Answer(e))
+            None => sleep_ms(COPY_POLL_MS)
+    Err(CopyError.NoAnswer)
+
+# A candidate rehearsing: its process, its job, and the state copy it
+# holds, which svcd drops when it is done.
+pub struct Candidate
+    child: Child
+    job: Job
+    started_ms: i64
+    state: Option<StateCopy>
+
+# Start `binary` as a rehearsal candidate in a fresh job under `system`:
+# `binary --rehearse`, and with a state copy `--state LEN` and the copy
+# seeded read-only, and nothing else. The copy is the candidate's to drop;
+# on a failed start it is dropped here. Harland only (jobs, shared
+# objects); tools/test_netd_rehearse_boot.sh runs it.
+pub fn start_candidate(
+    system: @Job, binary: StrView, state: Option<StateCopy>,
+) -> Result<Candidate, Errno>
+    match spawn_candidate(system, binary, state)
+        Ok(c) => Ok(c)
+        Err(e) =>
+            drop_copy(state)
+            Err(e)
+
+fn drop_copy(state: Option<StateCopy>)
+    match state
+        Some(copy) =>
+            var buffer: Shm = copy.buffer
+            let _ = buffer.revoke()
+        None => pass
+
+fn spawn_candidate(
+    system: @Job, binary: StrView, state: Option<StateCopy>,
+) -> Result<Candidate, Errno>
+    let job: Job = system.create_child()?
+    var len_text: String = string_new()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(binary)
+    argv.push("--rehearse")
+    var seed: Option<CapHandle> = None
+    match state
+        Some(copy) =>
+            format_into(@&len_text, "{copy.len}")
+            argv.push("--state")
+            argv.push(len_text.as_view())
+            let own: CapHandle = CapHandle.from_packed(copy.buffer.handle as u64)
+            match own.narrow((SHM_RIGHT_READ as u32) | CAP_RIGHT_GRANT)
+                Ok(h) => seed = Some(h)
+                Err(e) =>
+                    end_quietly(@job)
+                    return Err(e)
+        None => pass
+    var cmd: Command = command(binary, span_from_vec<StrView>(@argv))
+    cmd.in_job(@job)
+    cmd.exact_caps()
+    match seed
+        Some(h) =>
+            match cmd.seed_cap(@h)
+                Ok(_) => pass
+                Err(e) =>
+                    let _ = h.close()
+                    end_quietly(@job)
+                    return Err(e)
+        None => pass
+    let spawned = cmd.spawn()
+    match seed
+        Some(h) =>
+            let _ = h.close()
+        None => pass
+    match spawned
+        Ok(child) =>
+            Ok(Candidate { child: child, job: job, started_ms: now_millis(), state: state })
+        Err(e) =>
+            end_quietly(@job)
+            Err(e)
+
+fn end_quietly(job: @Job)
+    let _ = job.end()
+    let _ = job.handle().revoke()
+
+# How a candidate's rehearsal ended.
+pub enum Finish
+    Exited(i32)
+    TimedOut
+    Lost(Errno)                 # its exit could not be collected
+
+impl Candidate
+    # The rehearsal's end, None while the candidate runs within its limit.
+    # Once it has ended, the job is ended and the state copy dropped.
+    pub fn poll(self: @&Candidate, now_ms: i64) -> Option<Finish>
+        let found: Option<Finish> = self.finish_of(now_ms)
+        match found
+            Some(_) =>
+                end_quietly(@self.job)
+                drop_copy(self.state)
+                self.state = None
+            None => pass
+        found
+
+    fn finish_of(self: @&Candidate, now_ms: i64) -> Option<Finish>
+        let exited: Option<i32> = match self.child.try_wait()
+            Ok(e) => e
+            Err(e) => return Some(Finish.Lost(e))
+        match exited
+            Some(code) => Some(Finish.Exited(code))
+            None =>
+                let late: bool = now_ms - self.started_ms >= REHEARSAL_LIMIT_MS
+                if late then Some(Finish.TimedOut) else None
+
+# The SHA-256 of the file at `path`: how the ledger knows a binary.
+pub fn digest_of(path: StrView) -> Result<[32]u8, Errno>
+    let bytes: String = read_file(path)?
+    Ok(sha256_digest(span_from_strview(bytes.as_view())))
+
+# A request waiting in the queue: its file and what it asks, or why it is
+# refused.
+pub struct Queued
+    path: String
+    asked: Result<Request, String>
+
+# The requests directory under services directory `dir`.
+pub fn requests_dir(dir: StrView) -> String
+    path_join(dir, REQUESTS_SUBDIR)
+
+# The first request in `dir`'s queue that has no verdict yet.
+pub fn next_request(dir: StrView) -> Option<Queued>
+    let queue: String = requests_dir(dir)
+    let names: Vec<String> = match list_dir(queue.as_view())
+        Ok(n) => n
+        Err(_) => return None
+    for i in 0..names.len()
+        let file: StrView = names[i].as_view()
+        if not file.ends_with(REQUEST_SUFFIX)
+            continue
+        let path: String = path_join(queue.as_view(), file)
+        if path_exists(verdict_path(path.as_view()).as_view())
+            continue
+        let asked: Result<Request, String> = match read_file(path.as_view())
+            Ok(text) =>
+                match parse_request(text.as_view())
+                    Ok(r) => Ok(r)
+                    Err(e) => Err(e.describe())
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "unreadable (errno {e.code()})")
+                Err(why)
+        return Some(Queued { path: path, asked: asked })
+    None
+
+# Where request `path`'s verdict goes: beside it, its request suffix, if
+# it has one, swapped for the verdict's.
+pub fn verdict_path(path: StrView) -> String
+    var stem: StrView = path
+    if path.ends_with(REQUEST_SUFFIX)
+        stem = path.take(path.len - REQUEST_SUFFIX.len)
+    var out: String = string_from(stem)
+    out.push_str(VERDICT_SUFFIX)
+    out
+
+# Answer request `path`: its verdict line beside it, the request removed.
+pub fn finish_request(path: StrView, outcome: Outcome, detail: StrView)
+    let line: String = outcome.line(detail)
+    print("[svcd] {line.as_view()}")
+    match write_file(verdict_path(path).as_view(), line.as_view())
+        Ok(_) => pass
+        Err(e) => print("[svcd] could not write the verdict of {path} (errno {e.code()})\n")
+    let _ = unlink(path)
+
+# Make the requests directory, so a client can write into it.
+pub fn make_requests_dir(dir: StrView)
+    let queue: String = requests_dir(dir)
+    match mkdir_all(queue.as_view())
+        Ok(_) => pass
+        Err(e) => print("[svcd] no requests directory {queue.as_view()} (errno {e.code()})\n")

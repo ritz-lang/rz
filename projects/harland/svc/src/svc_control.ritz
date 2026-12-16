@@ -1,0 +1,147 @@
+# svc_control: the control page svcd shares with each service whose
+# manifest says `control = true` (docs/SUPERVISOR.md section 5.1): one
+# page svcd creates and seeds at spawn, on which svcd asks and the service
+# answers, each posting DATA on the page after it writes.
+#
+# One request at a time. svcd writes the request fields, then stores the
+# next `asked` sequence. The service sees `asked` ahead of `answered`,
+# reads the request, writes the answer fields, then stores `answered`.
+# Each sequence store follows a fence(), so the plain fields written before
+# it are visible to whoever loads that sequence (LANGUAGE_SPEC §18.5).
+#
+# Pure: a Control views a mapping the caller made;
+# test/test_svc_control.ritz drives both ends over a page in memory.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+pub const CONTROL_MAGIC: u32 = 0x4C525443       # "CTRL"
+pub const CONTROL_BYTES: i64 = 4096
+
+const ASKED_OFF: u64 = 8
+const ANSWERED_OFF: u64 = 12
+
+# What svcd asks.
+pub enum ControlOp: u32
+    SnapshotCopy = 1            # a copy of your state into the granted buffer; keep serving
+
+# Why a service did not do what it was asked.
+pub enum ControlRefusal: u32
+    UnknownOp = 1               # an op this build does not know
+    NoBuffer = 2                # the buffer handle would not map
+    TooSmall = 3                # the state does not fit the buffer
+    Unwritable = 4              # the state would not serialize
+
+impl ControlRefusal
+    pub fn name(self: ControlRefusal) -> StrView
+        match self
+            UnknownOp => "unknown op"
+            NoBuffer => "the buffer would not map"
+            TooSmall => "the state does not fit the buffer"
+            Unwritable => "the state would not serialize"
+
+# Why svcd could not read an answer.
+pub enum AnswerError
+    Refused(ControlRefusal)
+    BadStatus(u32)              # a status no refusal has
+
+# The page's layout. `asked` and `answered` are read and written only
+# through the atomics below; the rest are plain.
+pub struct ControlPage
+    magic: u32
+    op: u32
+    asked: u32
+    answered: u32
+    status: u32                 # 0 done, else a ControlRefusal
+    _pad: u32
+    buf_handle: u64             # the service's handle of the buffer svcd granted
+    buf_bytes: u64              # its size
+    len: u64                    # bytes the service wrote into it
+
+# A request the service has not answered yet.
+pub struct Asked
+    seq: u32
+    op: Option<ControlOp>       # None: an op this build does not know
+    buf_handle: u64
+    buf_bytes: u64
+
+# A control page as one end maps it.
+pub struct Control
+    base: u64
+
+# The control page in `bytes`, a mapping at least CONTROL_BYTES long; None
+# for a shorter one.
+pub fn control_at(bytes: [u8]) -> Option<Control>
+    if bytes.len < CONTROL_BYTES
+        return None
+    Some(Control { base: bytes.ptr as u64 })
+
+impl Control
+    fn page(self: @Control) -> *ControlPage
+        self.base as *ControlPage
+
+    fn seq_word(self: @Control, off: u64) -> *u32
+        (self.base + off) as *u32
+
+    # A fresh page: the magic and no request. svcd, before it seeds it.
+    pub fn init(self: @Control)
+        *self.page() = ControlPage {
+            magic: CONTROL_MAGIC, op: 0, asked: 0, answered: 0, status: 0, _pad: 0,
+            buf_handle: 0, buf_bytes: 0, len: 0,
+        }
+
+    # The page svcd made: the service checks this before it serves it.
+    pub fn valid(self: @Control) -> bool
+        (*self.page()).magic == CONTROL_MAGIC
+
+    # svcd: ask for a copy of the service's state in the buffer the service
+    # holds as `buf_handle`, `buf_bytes` long. The request's sequence.
+    pub fn ask_snapshot_copy(self: @Control, buf_handle: u64, buf_bytes: u64) -> u32
+        let p = self.page()
+        # The sequence only has to differ from the last one answered.
+        let seq: u32 = atomic_load(self.seq_word(ASKED_OFF)) +% 1
+        p.op = ControlOp.SnapshotCopy as u32
+        p.buf_handle = buf_handle
+        p.buf_bytes = buf_bytes
+        p.len = 0
+        p.status = 0
+        fence()
+        atomic_store(self.seq_word(ASKED_OFF), seq)
+        seq
+
+    # svcd: the answer to request `seq`, None until the service has written
+    # it. Ok(the bytes written), or why it refused.
+    pub fn answer_of(self: @Control, seq: u32) -> Option<Result<u64, AnswerError>>
+        if atomic_load(self.seq_word(ANSWERED_OFF)) != seq
+            return None
+        fence()
+        let p = self.page()
+        if p.status == 0
+            return Some(Ok(p.len))
+        match ControlRefusal.from(p.status)
+            Some(r) => Some(Err(AnswerError.Refused(r)))
+            None => Some(Err(AnswerError.BadStatus(p.status)))
+
+    # The service: the request it has not answered, if any.
+    pub fn next_asked(self: @Control) -> Option<Asked>
+        let seq: u32 = atomic_load(self.seq_word(ASKED_OFF))
+        if seq == atomic_load(self.seq_word(ANSWERED_OFF))
+            return None
+        fence()
+        let p = self.page()
+        let op: Option<ControlOp> = ControlOp.from(p.op)
+        Some(Asked { seq: seq, op: op, buf_handle: p.buf_handle, buf_bytes: p.buf_bytes })
+
+    # The service: answer request `seq` with the bytes written, or a refusal.
+    pub fn answer(self: @Control, seq: u32, outcome: Result<u64, ControlRefusal>)
+        let p = self.page()
+        match outcome
+            Ok(len) =>
+                p.len = len
+                p.status = 0
+            Err(r) =>
+                p.len = 0
+                p.status = r as u32
+        fence()
+        atomic_store(self.seq_word(ANSWERED_OFF), seq)

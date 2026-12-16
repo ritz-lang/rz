@@ -1,0 +1,135 @@
+# rehearse_check: the service tools/test_netd_rehearse_boot.sh runs beside
+# netd under svcd.
+#
+# It opens a TCP connection through netd to the host's echo fixture and
+# keeps it, so the live state holds a connection. Then it asks svcd, through
+# /bin/svc, to:
+#
+#   1. rehearse /bin/netd with a copy of the live state: it passes;
+#   2. swap netd to /test/netd_bad_tcb, never rehearsed: refused;
+#   3. rehearse /test/netd_bad_tcb with the live state: it fails, its TCB
+#      decoder misreading the held connection;
+#   4. swap netd to /test/netd_bad_tcb: refused, its rehearsal failed.
+#
+# Last, it echoes on the held connection again: the rehearsals left the live
+# netd's connection alone. Each step prints a line the test reads; a step
+# that goes wrong prints FAIL and why, and the service exits 1.
+
+import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
+import ritzlib.command { Child, Command, command }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.job { CAP_TYPE_JOB, Job }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import libnet.blocking { BlockingTcp, net_attach }
+
+const SVC: StrView = "/bin/svc"
+const NETD: StrView = "/bin/netd"
+const BAD_TCB: StrView = "/test/netd_bad_tcb"
+# The host's echo fixture, through QEMU's user network.
+const ECHO_PORT: u16 = 8089
+const ECHO_TIMEOUT_MS: i64 = 10000
+const PROBE: StrView = "rehearsal probe\n"
+const EXIT_FAIL: i32 = 1
+# svc's exit statuses (src/svc.ritz).
+const SVC_PASSED: i32 = 0
+const SVC_FAILED: i32 = 1
+
+pub fn main(args: Span<StrView>) -> i32
+    match net_attach()
+        Ok(_) => pass
+        Err(_) =>
+            print("[rehearse_check] FAIL: netd never configured a lease\n")
+            return EXIT_FAIL
+    let peer = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 2])), ECHO_PORT)
+    var held: BlockingTcp = match BlockingTcp.connect(peer, Some(ECHO_TIMEOUT_MS))
+        Ok(s) => s
+        Err(_) =>
+            print("[rehearse_check] FAIL: no connection to the echo fixture\n")
+            return EXIT_FAIL
+    if not echoed(@&held)
+        print("[rehearse_check] FAIL: the held connection did not echo\n")
+        return EXIT_FAIL
+    print("[rehearse_check] holding a connection through netd\n")
+    var argv1: [6]StrView = ["svc", "rehearse", "netd", "--binary", NETD, "--state"]
+    if not svc_says(@argv1, SVC_PASSED, "rehearsal of /bin/netd passed")
+        return EXIT_FAIL
+    var argv2: [5]StrView = ["svc", "swap", "netd", "--binary", BAD_TCB]
+    if not svc_says(@argv2, SVC_FAILED, "unrehearsed swap refused")
+        return EXIT_FAIL
+    var argv3: [6]StrView = ["svc", "rehearse", "netd", "--binary", BAD_TCB, "--state"]
+    if not svc_says(@argv3, SVC_FAILED, "rehearsal of /test/netd_bad_tcb failed")
+        return EXIT_FAIL
+    var argv4: [5]StrView = ["svc", "swap", "netd", "--binary", BAD_TCB]
+    if not svc_says(@argv4, SVC_FAILED, "swap after a failed rehearsal refused")
+        return EXIT_FAIL
+    if not echoed(@&held)
+        print("[rehearse_check] FAIL: the held connection broke during the rehearsals\n")
+        return EXIT_FAIL
+    print("[rehearse_check] the held connection still echoes\n")
+    print("[rehearse_check] done\n")
+    # svcd restarts a service that exits; idle instead.
+    loop
+        sleep_ms(60000)
+
+# One probe written and read back whole.
+fn echoed(stream: @&BlockingTcp) -> bool
+    match stream.write_all(span_from_strview(PROBE))
+        Ok(_) => pass
+        Err(_) => return false
+    var buf: [64]u8 = [0; 64]
+    var got: i64 = 0
+    while got < PROBE.len
+        let room: [u8] = @buf
+        match stream.read(room[got..PROBE.len])
+            Ok(n) =>
+                if n == 0
+                    return false
+                got += n
+            Err(_) => return false
+    let back: [u8] = @buf
+    back[0..got].eq(@span_from_strview(PROBE))
+
+# Run /bin/svc with `argv` and check it exits `want`: "[rehearse_check]
+# <what>", or FAIL with what it did.
+fn svc_says(argv: [StrView], want: i32, what: StrView) -> bool
+    match run_svc(argv)
+        Ok(code) =>
+            if code == want
+                print("[rehearse_check] {what}\n")
+                return true
+            print("[rehearse_check] FAIL: {what}: svc exited {code}, not {want}\n")
+            false
+        Err(why) =>
+            print("[rehearse_check] FAIL: {what}: {why}\n")
+            false
+
+# /bin/svc in this service's job, holding this service's namespace: its
+# exit status.
+fn run_svc(argv: [StrView]) -> Result<i32, StrView>
+    let job_cap: CapHandle = match seed_of_type(CAP_TYPE_JOB)
+        Some(h) => h
+        None => return Err("no job to start svc in (spawns = true)")
+    let namespace: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
+        Some(h) => h
+        None => return Err("no namespace to give svc")
+    let job: Job = Job.from_handle(job_cap)
+    var words: Vec<StrView> = vec_new<StrView>()
+    for w in argv
+        words.push(w)
+    var cmd: Command = command(SVC, span_from_vec<StrView>(@words))
+    cmd.in_job(@job)
+    cmd.exact_caps()
+    match cmd.seed_cap(@namespace)
+        Ok(_) => pass
+        Err(_) => return Err("could not seed svc's namespace")
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return Err("svc did not start")
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(_) => Err("svc's exit was lost")

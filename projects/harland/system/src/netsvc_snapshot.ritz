@@ -27,6 +27,7 @@ import ritzlib.strview { StrView }
 import driver_abi.frame_ring { FRAME_MAX }
 import net_abi.app { AppAddr }
 import netstack.app { APP_ATTACH_CAP }
+import netstack.dhcp { DhcpClient }
 import netstack.neighbor { NEIGHBOR_CACHE_CAP, NEIGHBOR_ROUTER_CAP }
 import netstack.netsnap {
     arp_snapshot, arp_restore_record, ports_snapshot, ports_restore_record, ports_check,
@@ -645,6 +646,78 @@ pub fn svc_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
         Ok(_) => pass
         Err(_) => svc_reset(svc, @&pend)
     result
+
+# What a dry-run restore found: what a successor restoring the same
+# snapshot would adopt.
+pub struct Adoption
+    attachments: i64
+    listeners: i64
+    connections: i64
+    unacked_bytes: i64               # sent and not yet acknowledged, every connection
+    held_bytes: i64                  # stream bytes received and not yet delivered
+    endpoints: i64                   # bound ports, every attachment
+    slaac: i64                       # SLAAC addresses
+    lease: Option<u32>               # the DHCP lease's address
+
+# The service's own values a restore overwrites and svc_reset does not put
+# back.
+struct Own
+    up: bool
+    ipv6: bool
+    rand: u32
+    app_serial: u32
+    ping_ident: u16
+    generation: u64
+    dhcp: DhcpClient
+
+fn own_of<N: Queue + NicControl, C: NetClock, W: AppWake>(svc: @NetSvc<N, C, W>) -> Own
+    Own {
+        up: svc.up, ipv6: svc.ipv6, rand: svc.rand, app_serial: svc.app_serial,
+        ping_ident: svc.ping_ident, generation: svc.generation, dhcp: svc.dhcp,
+    }
+
+fn own_put<N: Queue + NicControl, C: NetClock, W: AppWake>(svc: @&NetSvc<N, C, W>, own: @Own)
+    svc.up = own.up
+    svc.ipv6 = own.ipv6
+    svc.rand = own.rand
+    svc.app_serial = own.app_serial
+    svc.ping_ident = own.ping_ident
+    svc.generation = own.generation
+    svc.dhcp = own.dhcp
+
+fn adoption_of<N: Queue + NicControl, C: NetClock, W: AppWake>(svc: @NetSvc<N, C, W>) -> Adoption
+    var found = Adoption {
+        attachments: 0, listeners: 0, connections: g_tcp.count(), unacked_bytes: 0,
+        held_bytes: 0, endpoints: 0, slaac: svc.slaac.len(), lease: svc.address(),
+    }
+    for a in 0..APP_ATTACH_CAP
+        if svc.apps[a].live
+            found.attachments += 1
+            found.endpoints += svc.ports.live_count(a) as i64
+    for i in 0..MAX_LISTENERS
+        if svc.listeners[i].live
+            found.listeners += 1
+    for i in 0..MAX_CONN
+        if g_tcp.is_used(i)
+            found.unacked_bytes += g_tcp.conn(i).send_unacked().len
+        found.held_bytes += g_hold_len[i]
+    found
+
+# Restore `snap` into `svc` as svc_restore would, decoding and checking
+# every record, and report what it holds; then put `svc` back as it was,
+# whether the snapshot passed or not. Nothing is sent: `svc` makes no pass.
+# `svc` is one `init` has just reset, as for svc_restore.
+pub fn svc_dry_run<N: Queue + NicControl, C: NetClock, W: AppWake>(
+    svc: @&NetSvc<N, C, W>, snap: [u8], now_ms: u64
+) -> Result<Adoption, RestoreError>
+    let own = own_of(svc)
+    var pend = pending_new()
+    let found = match svc_restore_all(svc, snap, now_ms, @&pend)
+        Ok(_) => Ok(adoption_of(svc))
+        Err(e) => Err(e)
+    svc_reset(svc, @&pend)
+    own_put(svc, @own)
+    found
 
 fn svc_restore_all<N: Queue + NicControl, C: NetClock, W: AppWake>(
     svc: @&NetSvc<N, C, W>, snap: [u8], now_ms: u64, pend: @&Pending

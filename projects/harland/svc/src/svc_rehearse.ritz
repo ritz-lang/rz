@@ -1,0 +1,316 @@
+# svc_rehearse: what `svc rehearse` and `svc swap` ask svcd, the ledger of
+# binaries svcd has rehearsed, and the gate a swap passes
+# (docs/NETD_LIVE_SWAP.md section 4).
+#
+# A request is a TOML file in svcd's requests directory
+# (<services dir>/requests): writing there takes the same authority as
+# writing a manifest, which already chooses what a service runs.
+#
+#     action = "rehearse"         # rehearse | swap
+#     service = "netd"
+#     binary = "/test/netd"       # the candidate
+#     state = true                # rehearse: dry-run a copy of the live state
+#     skip_rehearsal = false      # swap: allowed without a passed rehearsal
+#
+# svcd answers each request in <request>.verdict, one line that starts
+# with its outcome word.
+#
+# A binary is known by the SHA-256 of its bytes, so a rebuild at the same
+# path is a new candidate. The ledger lives in svcd's memory: a restarted
+# svcd has rehearsed nothing.
+#
+# Pure: test/test_svc_rehearse.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+
+pub const REQUESTS_SUBDIR: StrView = "requests"
+pub const REQUEST_SUFFIX: StrView = ".toml"
+pub const VERDICT_SUFFIX: StrView = ".verdict"
+
+# What a request asks.
+pub enum Action
+    Rehearse(bool)              # with a dry run of a copy of the live state
+    Swap(bool)                  # allowed without a passed rehearsal
+
+pub struct Request
+    action: Action
+    service: String
+    binary: String
+
+# Why a request is refused. Each carries the key or value at fault.
+pub enum RequestError
+    Syntax(TomlError)
+    UnknownKey(String)
+    Missing(StrView)
+    WrongType(StrView)
+    BadAction(String)
+    BadName(String)                     # empty, or holds a '/'
+    BadPath(String)                     # not absolute, or holds ".."
+    NotFor(StrView, StrView)            # a key the action has no use for: key, action
+
+impl RequestError
+    pub fn describe(self: @RequestError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) =>
+                format_into(@&out, "not TOML: {e.message()} at line {e.line}, column {e.column}")
+            UnknownKey(k) => format_into(@&out, "unknown key `{k.as_view()}`")
+            Missing(k) => format_into(@&out, "no `{k}`")
+            WrongType(k) => format_into(@&out, "`{k}` has the wrong type")
+            BadAction(a) => format_into(@&out, "`{a.as_view()}` is not rehearse or swap")
+            BadName(n) => format_into(@&out, "`{n.as_view()}` is not a service name")
+            BadPath(p) =>
+                format_into(@&out, "binary `{p.as_view()}` is not an absolute path without ..")
+            NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
+        out
+
+# The request `text` holds, or why it is refused.
+pub fn parse_request(text: StrView) -> Result<Request, RequestError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(RequestError.Syntax(e))
+    let entries: Span<TomlEntry> = doc.entries()
+    for i in 0..entries.len
+        let key: StrView = entries[i].key.as_view()
+        if not is_request_key(key)
+            return Err(RequestError.UnknownKey(string_from(key)))
+    let service: StrView = required_text(@doc, "service")?
+    if service.len == 0 or service.contains("/")
+        return Err(RequestError.BadName(string_from(service)))
+    let binary: StrView = required_text(@doc, "binary")?
+    if not binary.starts_with("/") or binary.contains("..")
+        return Err(RequestError.BadPath(string_from(binary)))
+    let action: Action = action_of(@doc, required_text(@doc, "action")?)?
+    Ok(Request { action: action, service: string_from(service), binary: string_from(binary) })
+
+# The action `word` names, with its flag; a key of the other action is
+# refused.
+fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
+    if word.eq("rehearse")
+        refuse_key(doc, "skip_rehearsal", "rehearse")?
+        return Ok(Action.Rehearse(flag(doc, "state")?))
+    if word.eq("swap")
+        refuse_key(doc, "state", "swap")?
+        return Ok(Action.Swap(flag(doc, "skip_rehearsal")?))
+    Err(RequestError.BadAction(string_from(word)))
+
+impl Request
+    # The request as the file svcd reads.
+    pub fn text(self: @Request) -> String
+        var out: String = string_new()
+        let service: StrView = self.service.as_view()
+        let binary: StrView = self.binary.as_view()
+        match self.action
+            Rehearse(state) =>
+                format_into(@&out, "action = \"rehearse\"\nservice = \"{service}\"\n")
+                format_into(@&out, "binary = \"{binary}\"\nstate = {state}\n")
+            Swap(skip) =>
+                format_into(@&out, "action = \"swap\"\nservice = \"{service}\"\n")
+                format_into(@&out, "binary = \"{binary}\"\nskip_rehearsal = {skip}\n")
+        out
+
+fn is_request_key(key: StrView) -> bool
+    key.eq("action") or key.eq("service") or key.eq("binary") or key.eq("state") or
+        key.eq("skip_rehearsal")
+
+fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, RequestError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_string()
+                Some(s) => Ok(s)
+                None => Err(RequestError.WrongType(key))
+        None => Err(RequestError.Missing(key))
+
+fn flag(doc: @TomlDocument, key: StrView) -> Result<bool, RequestError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_bool()
+                Some(b) => Ok(b)
+                None => Err(RequestError.WrongType(key))
+        None => Ok(false)
+
+fn refuse_key(doc: @TomlDocument, key: StrView, action: StrView) -> Result<(), RequestError>
+    match doc.get(key)
+        Some(_) => Err(RequestError.NotFor(key, action))
+        None => Ok(())
+
+# How a request ended, the first word of its verdict line.
+pub enum Outcome
+    Passed                      # a rehearsal passed; a swap was made
+    Failed                      # a rehearsal failed, or could not run
+    Refused                     # the request was not carried out
+
+impl Outcome
+    pub fn word(self: Outcome) -> StrView
+        match self
+            Passed => "passed"
+            Failed => "failed"
+            Refused => "refused"
+
+    # The verdict line: the outcome's word, then `detail`.
+    pub fn line(self: Outcome, detail: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.word()}: {detail}\n")
+        out
+
+
+# The outcome a verdict line starts with; None for any other text.
+pub fn outcome_of(line: StrView) -> Option<Outcome>
+    if line.starts_with("passed:")
+        return Some(Outcome.Passed)
+    if line.starts_with("failed:")
+        return Some(Outcome.Failed)
+    if line.starts_with("refused:")
+        return Some(Outcome.Refused)
+    None
+
+# One rehearsal's result.
+pub struct Rehearsed
+    service: String
+    digest: [32]u8
+    passed: bool
+
+# The rehearsals svcd has run, the latest per service and binary.
+pub struct Ledger
+    entries: Vec<Rehearsed>
+
+pub fn ledger_new() -> Ledger
+    Ledger { entries: vec_new<Rehearsed>() }
+
+impl Ledger
+    # Record a rehearsal of `service` on the binary with `digest`; it
+    # replaces an earlier one of the same pair.
+    pub fn record(self: @&Ledger, service: StrView, digest: [32]u8, passed: bool)
+        for i in 0..self.entries.len()
+            let e: @&Rehearsed = @&self.entries[i]
+            if e.service.as_view().eq(service) and same_digest(@e.digest, @digest)
+                e.passed = passed
+                return
+        let entry = Rehearsed { service: string_from(service), digest: digest, passed: passed }
+        self.entries.push(entry)
+
+    # Whether the latest rehearsal of the pair passed; None when it never ran.
+    pub fn passed(self: @Ledger, service: StrView, digest: [32]u8) -> Option<bool>
+        for i in 0..self.entries.len()
+            let e: @Rehearsed = @self.entries[i]
+            if e.service.as_view().eq(service) and same_digest(@e.digest, @digest)
+                return Some(e.passed)
+        None
+
+    # The gate `svc swap` passes: the binary with `digest` passed its latest
+    # rehearsal as `service`, or the caller skipped rehearsal.
+    pub fn gate(
+        self: @Ledger, service: StrView, digest: [32]u8, skip: bool,
+    ) -> Result<Clearance, SwapRefusal>
+        if skip
+            return Ok(Clearance.Skipped)
+        match self.passed(service, digest)
+            Some(passed) =>
+                if passed then Ok(Clearance.Rehearsed) else Err(SwapRefusal.RehearsalFailed)
+            None => Err(SwapRefusal.NotRehearsed)
+
+fn same_digest(a: @[32]u8, b: @[32]u8) -> bool
+    let x: [u8] = a
+    let y: [u8] = b
+    x.eq(@y)
+
+# Why a swap may go ahead.
+pub enum Clearance
+    Rehearsed                   # the binary passed a rehearsal
+    Skipped                     # --skip-rehearsal
+
+# Why a swap is refused.
+pub enum SwapRefusal
+    NotRehearsed
+    RehearsalFailed
+
+impl SwapRefusal
+    pub fn name(self: SwapRefusal) -> StrView
+        match self
+            NotRehearsed => "this binary has not been rehearsed (svc rehearse, or --skip-rehearsal)"
+            RehearsalFailed => "this binary failed its rehearsal"
+
+# The `svc` command line: the request it makes and the services directory
+# whose queue it goes in.
+pub struct Invocation
+    request: Request
+    dir: StrView
+
+# Why the `svc` command line is refused.
+pub enum UsageError
+    NoAction
+    BadAction(StrView)
+    NoService
+    NoBinary
+    NoValue(StrView)            # a flag that takes a value, given none
+    NotFor(StrView, StrView)    # a flag the action has no use for: flag, action
+    Unknown(StrView)
+
+impl UsageError
+    pub fn describe(self: @UsageError) -> String
+        var out: String = string_new()
+        match *self
+            NoAction => format_into(@&out, "no action: rehearse or swap")
+            BadAction(a) => format_into(@&out, "`{a}` is not rehearse or swap")
+            NoService => format_into(@&out, "no service named")
+            NoBinary => format_into(@&out, "no --binary")
+            NoValue(f) => format_into(@&out, "{f} takes a value")
+            NotFor(f, a) => format_into(@&out, "{f} is not a flag of {a}")
+            Unknown(a) => format_into(@&out, "unknown argument `{a}`")
+        out
+
+pub const USAGE_REHEARSE: StrView = "usage: svc rehearse SERVICE --binary PATH [--state] [--dir DIR]"
+pub const USAGE_SWAP: StrView = "       svc swap SERVICE --binary PATH [--skip-rehearsal] [--dir DIR]"
+
+# `svc ACTION SERVICE --binary PATH [flags]` as the request it makes. The
+# request's own checks (a service name, an absolute binary path) are
+# svcd's, on the file.
+pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Invocation, UsageError>
+    if args.len < 2
+        return Err(UsageError.NoAction)
+    let word: StrView = args[1]
+    let rehearse: bool = word.eq("rehearse")
+    if not rehearse and not word.eq("swap")
+        return Err(UsageError.BadAction(word))
+    if args.len < 3 or args[2].starts_with("-")
+        return Err(UsageError.NoService)
+    var binary: Option<StrView> = None
+    var dir: StrView = default_dir
+    var state: bool = false
+    var skip: bool = false
+    var i: i64 = 3
+    while i < args.len
+        let flag: StrView = args[i]
+        if flag.eq("--binary") or flag.eq("--dir")
+            if i + 1 >= args.len
+                return Err(UsageError.NoValue(flag))
+            if flag.eq("--binary")
+                binary = Some(args[i + 1])
+            else
+                dir = args[i + 1]
+            i += 2
+            continue
+        if flag.eq("--state")
+            if not rehearse
+                return Err(UsageError.NotFor(flag, word))
+            state = true
+        else if flag.eq("--skip-rehearsal")
+            if rehearse
+                return Err(UsageError.NotFor(flag, word))
+            skip = true
+        else
+            return Err(UsageError.Unknown(flag))
+        i += 1
+    let path: StrView = match binary
+        Some(b) => b
+        None => return Err(UsageError.NoBinary)
+    let action: Action = if rehearse then Action.Rehearse(state) else Action.Swap(skip)
+    let service: String = string_from(args[2])
+    let request = Request { action: action, service: service, binary: string_from(path) }
+    Ok(Invocation { request: request, dir: dir })
