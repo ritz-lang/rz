@@ -187,7 +187,9 @@ def run_file(source: Path, filter_expr: Optional[str], budget_ms: Optional[int],
     """Build `source` and run its bench binary; (results, error).
 
     `clock` is the driver's `--clock`: None for its default (the monotonic
-    clock), `cpu` to time the bench thread's CPU time.
+    clock), `cpu` to time the bench thread's CPU time. The binary runs in the
+    package directory, as a test binary does: a bench opens the package's
+    files (a font, a fixture) by paths relative to it.
     """
     with tempfile.TemporaryDirectory(prefix=f"rz-bench-{source.stem}-") as tmp:
         exe, error = build_bench_binary(str(source), tmp, compiler)
@@ -204,8 +206,9 @@ def run_file(source: Path, filter_expr: Optional[str], budget_ms: Optional[int],
             args += ["--time", str(budget_ms)]
         if clock is not None:
             args += ["--clock", clock]
+        package = Path(source).resolve().parent.parent
         proc = subprocess.run([exe, *args], check=False, capture_output=True,
-                              text=True)
+                              text=True, cwd=package)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip().splitlines()
             return [], (f"bench binary exited {proc.returncode}"
