@@ -44,7 +44,7 @@ import lib.ast {
     VarKind, FunctionKind, ChildRun, PropertyKind
 }
 import lib.bytecode {
-    Opcode, Insn, Function, FrameShape, SourceSpan, PatchError,
+    ConstructorKind, Opcode, Insn, Function, FrameShape, SourceSpan, PatchError,
     UNPATCHED_TARGET
 }
 import lib.eval_scope { BindingKind, EvalSite, EvalPlace, EVAL_VARS_BINDING }
@@ -182,6 +182,14 @@ enum FunctionPlacement
     Block
     Function
 
+# How a function body binds `this` and what a call of it starts.
+enum BodyKind
+    Ordinary                    # its own `this`, from the call
+    Arrow                       # `this` from the scope it is written in
+    Generator                   # a call makes a generator object
+    BaseConstructor             # a class's constructor: `new` only
+    DerivedConstructor          # a class's constructor whose `this` super(...) binds
+
 # Whether a named function expression binds its name inside its body.
 enum OwnName
     Bound
@@ -286,6 +294,12 @@ struct Placed
 # The name of the binding that holds a `with` object; no identifier spells it.
 const WITH_OBJECT_BINDING: StrView = "%with"
 
+# The bindings a derived constructor keeps for the `super(...)` calls in its
+# body and its arrows: the constructor itself and the new.target it was
+# constructed with. No identifier spells them.
+const DERIVED_CONSTRUCTOR_BINDING: StrView = "%derived"
+const NEW_TARGET_BINDING: StrView = "%newtarget"
+
 # The result of compiling one Program or Function.
 pub struct CompiledProgram
     functions: Vec<Function>
@@ -328,7 +342,7 @@ pub fn compile_program(ast: @Ast, program: NodeId) -> Result<CompiledProgram, Co
             var compiler: Compiler = compiler_new(ast)
             compiler.functions.push(placeholder_function(ast))
             let no_params: Params = params_none()
-            compiler.compile_function_body(0, @no_params, program, false, false, None, 0)?
+            compiler.compile_function_body(0, @no_params, program, BodyKind.Ordinary, None, 0)?
             let compiled: Vec<Function> = compiler.functions
             let globals: Vec<GlobalDeclaration> = vec_new<GlobalDeclaration>()
             Ok(CompiledProgram { functions: compiled, entry: 0, globals: globals })
@@ -367,7 +381,7 @@ pub fn compile_eval(ast: @Ast, program: NodeId, site: @EvalSite,
     })
     compiler.functions.push(placeholder_function(ast))
     let no_params: Params = params_none()
-    compiler.compile_function_body(0, @no_params, program, true, false, None, 0)?
+    compiler.compile_function_body(0, @no_params, program, BodyKind.Arrow, None, 0)?
     let compiled: Vec<Function> = compiler.functions
     let globals: Vec<GlobalDeclaration> = compiler.eval_globals
     Ok(CompiledProgram { functions: compiled, entry: 0, globals: globals })
@@ -673,7 +687,8 @@ impl Compiler
                         if kind == FunctionKind.Expression and own == OwnName.Bound
                             own_name = name
                         let index: i64 = self.compile_function_node(id, kind, own_name, params,
-                                                                    body, depth)?
+                                                                    body, ConstructorKind.Plain,
+                                                                    depth)?
                         match name
                             Some(text) => self.functions[index].set_name(text)
                             None => pass
@@ -684,16 +699,25 @@ impl Compiler
 
     # Compile Function node `id`, of `kind` with `param_run` and `body`, into a
     # new table entry and return its index. `own_name` is the name a named
-    # function expression binds to itself inside its body.
+    # function expression binds to itself inside its body; `constructor` says
+    # whether it is a class's constructor.
     fn compile_function_node(self: @&Compiler, id: NodeId, kind: FunctionKind,
                              own_name: Option<StrView>, param_run: ChildRun, body: NodeId,
+                             constructor: ConstructorKind,
                              depth: i64) -> Result<i64, CompileError>
         let params: Params = self.params_of(id, param_run)?
         let index: i64 = self.functions.len
         self.functions.push(placeholder_function(self.ast))
-        let is_arrow: bool = kind == FunctionKind.Arrow
-        let generator: bool = self.ast.is_generator(id) and not self.ast.is_async(id)
-        self.compile_function_body(index, @params, body, is_arrow, generator, own_name, depth)?
+        var body_kind: BodyKind = BodyKind.Ordinary
+        if kind == FunctionKind.Arrow
+            body_kind = BodyKind.Arrow
+        else if self.ast.is_generator(id) and not self.ast.is_async(id)
+            body_kind = BodyKind.Generator
+        match constructor
+            ConstructorKind.Plain => pass
+            ConstructorKind.ClassBase => body_kind = BodyKind.BaseConstructor
+            ConstructorKind.ClassDerived => body_kind = BodyKind.DerivedConstructor
+        self.compile_function_body(index, @params, body, body_kind, own_name, depth)?
         if self.ast.is_generator(id)
             self.functions[index].mark_generator()
         if self.ast.is_async(id)
@@ -794,8 +818,11 @@ impl Compiler
     # throws what its parameter defaults throw) before handing back the
     # generator object.
     fn compile_function_body(self: @&Compiler, index: i64, param_list: @Params,
-                             body: NodeId, is_arrow: bool, generator: bool,
+                             body: NodeId, body_kind: BodyKind,
                              own_name: Option<StrView>, depth: i64) -> Result<(), CompileError>
+        let is_arrow: bool = body_kind == BodyKind.Arrow
+        let generator: bool = body_kind == BodyKind.Generator
+        let derived: bool = body_kind == BodyKind.DerivedConstructor
         let params: [StrView] = param_list.names[0..param_list.names.len]
         let arity: i64 = params.len
         var var_names: Vec<StrView> = vec_new<StrView>()
@@ -858,6 +885,14 @@ impl Compiler
                 own_slot = slot
                 slot += 1
             None => pass
+        var derived_slot: i64 = -1
+        if derived
+            bindings.push(Binding { name: DERIVED_CONSTRUCTOR_BINDING, slot: slot,
+                                    kind: BindingKind.Const })
+            bindings.push(Binding { name: NEW_TARGET_BINDING, slot: slot + 1,
+                                    kind: BindingKind.Const })
+            derived_slot = slot
+            slot += 2
         var eval_vars_slot: i64 = -1
         if (calls_eval or defaults_call_eval) and not strict and not is_eval_entry
             bindings.push(Binding { name: EVAL_VARS_BINDING, slot: slot, kind: BindingKind.Const })
@@ -894,11 +929,25 @@ impl Compiler
             self.states[current].func.mark_strict()
         if is_arrow
             self.states[current].func.mark_lexical_this()
+        match body_kind
+            BodyKind.BaseConstructor =>
+                self.states[current].func.mark_constructor(ConstructorKind.ClassBase)
+            BodyKind.DerivedConstructor =>
+                self.states[current].func.mark_constructor(ConstructorKind.ClassDerived)
+            _ => pass
         if wants_arguments or param_list.rest.is_some()
             self.states[current].func.mark_arguments_object()
         self.states[current].func.set_length(param_list.length)
         self.emit1(Opcode.PushScope, slot)?
-        if not is_arrow
+        if derived
+            self.emit2(Opcode.DeclareBinding, this_slot, kind_code(BindingKind.Let))?
+            let derived_reg: i64 = self.alloc(1)?
+            self.emit1(Opcode.LoadCallee, derived_reg)?
+            self.emit2(Opcode.InitBinding, derived_slot, derived_reg)?
+            self.emit1(Opcode.LoadNewTarget, derived_reg)?
+            self.emit2(Opcode.InitBinding, derived_slot + 1, derived_reg)?
+            self.release(arity)
+        else if not is_arrow
             self.emit2(Opcode.DeclareBinding, this_slot, 0)?
             let this_reg: i64 = self.alloc(1)?
             self.emit1(Opcode.LoadThis, this_reg)?
@@ -950,6 +999,7 @@ impl Compiler
                         self.compile_block_run(body, FunctionPlacement.Function, depth + 1)?
                         let undefined_reg: i64 = self.alloc(1)?
                         self.emit1(Opcode.LoadUndefined, undefined_reg)?
+                        self.emit_derived_result(undefined_reg, 0)?
                         self.emit1(Opcode.Return, undefined_reg)?
                     Program(_) =>
                         let completion_reg: i64 = self.alloc(1)?
@@ -1624,6 +1674,19 @@ impl Compiler
             self.pop_scopes(scope_depth - target_depth)?
         Ok(())
 
+    # How many scopes are open at runtime once leave_to(`target`, -1, ..) has
+    # run: each try it leaves pops back to where that try was entered.
+    fn scope_count_leaving(self: @Compiler, target: i64) -> i64
+        var count: i64 = self.scopes.len
+        var at: i64 = self.controls.len - 1
+        while at > target
+            match self.controls[at].kind
+                Handler => count = self.controls[at].scope_depth
+                Finally(_) => count = self.controls[at].scope_depth
+                Loop | Switch | Labelled => pass
+            at -= 1
+        count
+
     # Compile the finally `block` of control `at` where a jump leaves it. The
     # block sees only the statements and scopes outside its `try`, so a jump
     # inside it resolves outward; both stacks are restored afterwards.
@@ -2122,7 +2185,9 @@ impl Compiler
                 self.emit1(Opcode.LoadUndefined, undefined_reg)?
                 undefined_reg
         let function_base: i64 = self.states[self.top()].control_base
+        let popped: i64 = self.scopes.len - self.scope_count_leaving(function_base - 1)
         self.leave_to(function_base - 1, -1, depth)?
+        self.emit_derived_result(value_reg, popped)?
         self.emit1(Opcode.Return, value_reg)?
         self.release(value_reg)
         Ok(())
@@ -3174,19 +3239,18 @@ impl Compiler
                 first_member = 1
             None => pass
         let constructor: NodeId = self.class_member_value(id, first_member)?
-        let function_index: i64 = self.compile_class_constructor(constructor, name, depth)?
+        let constructor_kind: ConstructorKind = match heritage
+            Some(_) => ConstructorKind.ClassDerived
+            None => ConstructorKind.ClassBase
+        let function_index: i64 = self.compile_class_constructor(constructor, name,
+                                                                 constructor_kind, depth)?
         self.emit2(Opcode.MakeClosure, dst, function_index)?
         let prototype_key: i64 = self.intern_text("prototype")?
         let get_slot: u32 = self.reserve_feedback()
         self.emit_aux(Opcode.GetProperty, proto_reg, dst, prototype_key, get_slot)?
         match heritage
             Some(_) =>
-                let parent_proto: i64 = self.alloc(1)?
-                let parent_slot: u32 = self.reserve_feedback()
-                self.emit_aux(Opcode.GetProperty, parent_proto, parent_reg, prototype_key, parent_slot)?
-                self.emit2(Opcode.SetPrototype, proto_reg, parent_proto)?
-                self.emit2(Opcode.SetPrototype, dst, parent_reg)?
-                self.release(proto_reg + 1)
+                self.link_heritage(dst, proto_reg, parent_reg, prototype_key)?
             None => pass
         let count: i64 = self.ast.child_count(id)
         for at in (first_member + 1)..count
@@ -3206,6 +3270,28 @@ impl Compiler
             self.release(proto_reg + 1)
         self.release(dst + 1)
         Ok(dst)
+
+    # Link the class constructor in `constructor` and its prototype object in
+    # `proto` to the heritage value in `parent`. `extends null` leaves the
+    # constructor's own prototype Function.prototype and gives the prototype
+    # object none.
+    fn link_heritage(self: @&Compiler, constructor: i64, proto: i64, parent: i64,
+                     prototype_key: i64) -> Result<(), CompileError>
+        let parent_proto: i64 = self.alloc(1)?
+        self.emit1(Opcode.LoadNull, parent_proto)?
+        self.emit3(Opcode.StrictEqual, parent_proto, parent, parent_proto)?
+        let not_null: i64 = self.emit_jump_if(Opcode.JumpIfFalse, parent_proto)?
+        self.emit1(Opcode.LoadNull, parent_proto)?
+        self.emit2(Opcode.SetPrototype, proto, parent_proto)?
+        let done: i64 = self.emit_jump(Opcode.Jump)?
+        self.patch(not_null, self.pc())?
+        let parent_slot: u32 = self.reserve_feedback()
+        self.emit_aux(Opcode.GetProperty, parent_proto, parent, prototype_key, parent_slot)?
+        self.emit2(Opcode.SetPrototype, proto, parent_proto)?
+        self.emit2(Opcode.SetPrototype, constructor, parent)?
+        self.patch(done, self.pc())?
+        self.release(parent_proto)
+        Ok(())
 
     # Define the `static` member `inner` on the class constructor in `target`.
     fn compile_static_member(self: @&Compiler, target: i64, inner: NodeId,
@@ -3233,13 +3319,14 @@ impl Compiler
     # Compile a class's constructor function; a named class is its name, and
     # its body sees that name bound to the class.
     fn compile_class_constructor(self: @&Compiler, function: NodeId, name: Option<StrView>,
+                                 constructor: ConstructorKind,
                                  depth: i64) -> Result<i64, CompileError>
         match self.ast.node(function)
             Some(node) =>
                 match node
                     Function(kind, _, params, body) =>
                         let index: i64 = self.compile_function_node(function, kind, name, params,
-                                                                    body, depth + 1)?
+                                                                    body, constructor, depth + 1)?
                         match name
                             Some(text) => self.functions[index].set_name(text)
                             None => pass
@@ -3325,49 +3412,42 @@ impl Compiler
                 self.emit1(Opcode.LoadThis, dst)?
         Ok(())
 
-    # Compile `super(args)` in a derived constructor: the parent constructor
-    # (the running constructor's prototype) called with this constructor's
-    # `this`, which the call's value is.
+    # Compile `super(args)` in a derived constructor or an arrow inside one:
+    # the parent constructor (the derived constructor's prototype)
+    # constructed for the derived one's new.target, its result bound as
+    # `this` and the call's value.
     fn compile_super_call(self: @&Compiler, id: NodeId, depth: i64) -> Result<i64, CompileError>
-        let dst: i64 = self.alloc(1)?
-        let this_reg: i64 = self.alloc(1)?
-        self.emit1(Opcode.LoadCallee, dst)?
-        self.emit2(Opcode.GetPrototype, dst, dst)?
-        self.load_this(this_reg)?
-        let argc: i64 = self.ast.child_count(id)
-        let slot: u32 = self.reserve_feedback()
-        if self.has_spread_child(id)
-            let args_reg: i64 = self.alloc(1)?
-            self.emit1(Opcode.NewArray, args_reg)?
-            self.push_elements(args_reg, id, 0, depth)?
-            self.emit_aux(Opcode.CallSpread, dst, args_reg, 0, slot)?
-        else
-            let arg_base: i64 = self.alloc(argc)?
-            for i in 0..argc
-                let arg_id: NodeId = match self.ast.child(id, i)
-                    Some(found) => found
-                    None => return Err(CompileError.MissingBinding("an argument"))
-                let arg_reg: i64 = self.compile_expression(arg_id, depth + 1)?
-                self.emit2(Opcode.Move, arg_base + i, arg_reg)?
-            self.emit_aux(Opcode.CallMethod, dst, arg_base, argc, slot)?
-        self.emit2(Opcode.Move, dst, this_reg)?
-        self.release(dst + 1)
-        Ok(dst)
+        let derived: Found = self.require_binding(DERIVED_CONSTRUCTOR_BINDING)?
+        let new_target: Found = self.require_binding(NEW_TARGET_BINDING)?
+        let this_binding: Found = self.require_binding("this")?
+        let base: i64 = self.alloc(3)?
+        self.emit3(Opcode.LoadBinding, base, derived.depth, derived.slot)?
+        self.emit3(Opcode.LoadBinding, base + 1, new_target.depth, new_target.slot)?
+        self.emit1(Opcode.NewArray, base + 2)?
+        self.push_elements(base + 2, id, 0, depth)?
+        self.emit3(Opcode.SuperConstruct, base, this_binding.depth, this_binding.slot)?
+        self.release(base + 1)
+        Ok(base)
 
-    # True when one of `id`'s children is a `...spread`.
-    fn has_spread_child(self: @Compiler, id: NodeId) -> bool
-        let count: i64 = self.ast.child_count(id)
-        for at in 0..count
-            match self.ast.child(id, at)
-                Some(child) =>
-                    match self.ast.node(child)
-                        Some(child_node) =>
-                            match child_node
-                                Spread(_) => return true
-                                _ => pass
-                        None => pass
-                None => pass
-        false
+    # Where `name`, a binding the compiler itself declared, lives.
+    fn require_binding(self: @Compiler, name: StrView) -> Result<Found, CompileError>
+        match self.resolve(name)
+            Some(found) => Ok(found)
+            None => Err(CompileError.MissingBinding(name))
+
+    # In a derived constructor, turn the value in `value_reg` into what `new`
+    # gives back: DerivedResult throws for a primitive and reads `this` for
+    # undefined. `popped` is how many of the compiler's scopes the code has
+    # already left at runtime. Other functions return the value as it is.
+    fn emit_derived_result(self: @&Compiler, value_reg: i64,
+                           popped: i64) -> Result<(), CompileError>
+        match self.states[self.top()].func.constructor_kind()
+            ConstructorKind.ClassDerived =>
+                let this_binding: Found = self.require_binding("this")?
+                self.emit3(Opcode.DerivedResult, value_reg, this_binding.depth - popped,
+                           this_binding.slot)?
+            ConstructorKind.Plain | ConstructorKind.ClassBase => pass
+        Ok(())
 
     # Compile an object literal, including spreads.
     fn compile_object(self: @&Compiler, node_id: NodeId, depth: i64) -> Result<i64, CompileError>
@@ -3407,32 +3487,33 @@ impl Compiler
                 match key_node
                     Identifier(name) =>
                         let key: i64 = self.intern_text(name)?
-                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
+                        let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
+                                                                         depth)?
                         self.emit3(ops.by_name, dst, value_reg, key)?
                     StringLiteral(text) =>
                         let key: i64 = self.intern_text(text)?
-                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
+                        let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
+                                                                         depth)?
                         self.emit3(ops.by_name, dst, value_reg, key)?
                     _ =>
                         let key_reg: i64 = self.compile_expression(key_id, depth + 1)?
-                        let value_reg: i64 = self.compile_property_value(kind, value_id, depth)?
+                        let value_reg: i64 = self.compile_property_value(dst, kind, value_id,
+                                                                         depth)?
                         self.emit3(ops.computed, dst, key_reg, value_reg)?
             None =>
                 return Err(CompileError.MissingBinding("a property key"))
         Ok(())
 
     # A property's value: an expression, or for a getter or setter its
-    # function, which does not bind its key as its own name.
-    fn compile_property_value(self: @&Compiler, kind: PropertyKind, value_id: NodeId,
-                              depth: i64) -> Result<i64, CompileError>
+    # function, which does not bind its key as its own name and reads
+    # `super` through `home`, the object it is defined on.
+    fn compile_property_value(self: @&Compiler, home: i64, kind: PropertyKind,
+                              value_id: NodeId, depth: i64) -> Result<i64, CompileError>
         match kind
             PropertyKind.Init =>
                 self.compile_expression(value_id, depth + 1)
             PropertyKind.Get | PropertyKind.Set =>
-                let function_index: i64 = self.compile_closure(value_id, OwnName.Unbound, depth + 2)?
-                let value_reg: i64 = self.alloc(1)?
-                self.emit2(Opcode.MakeClosure, value_reg, function_index)?
-                Ok(value_reg)
+                self.compile_method_value(value_id, home, depth)
 
     # UnsupportedNode(`what`) unless `id` is a Function node.
     fn require_function(self: @Compiler, id: NodeId, what: StrView) -> Result<(), CompileError>
