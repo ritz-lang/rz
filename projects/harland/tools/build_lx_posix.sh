@@ -15,7 +15,9 @@ cd testcases/open_posix_testsuite
 # This stress case stores the clock ID but its child record lacks the field.
 # Restore the declaration without changing the scenario or its assertions.
 sed -i '/^static struct childdata {$/a\    clockid_t cid;' stress/threads/pthread_cond_wait/stress1.c
-CC=gcc CFLAGS=-Os LDFLAGS=-s ./configure
+# -march=x86-64: the guest CPU is qemu64, and a newer gcc targets
+# x86-64-v3 by default.
+CC=gcc CFLAGS="-Os -march=x86-64" LDFLAGS=-s ./configure
 make -j"${JOBS:-4}" all
 # The recursive rules visit only immediate children with a Makefile.
 # The generator also emits leaves beneath parents without one.

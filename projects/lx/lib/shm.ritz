@@ -1,0 +1,389 @@
+# shm: XSI shared memory segments and the mappings of shared memory lxk
+# keeps per address space.
+#
+# A segment's bytes are a MemoryFile whose pages lxk maps; this table keeps
+# what Linux keeps beside them: the key, the ids and mode, the attach count
+# and a removal deferred to the last detach. The map table records each
+# segment attachment, so shmdt, fork, exec and exit can find them, and
+# each mapping of a memfd, so a truncation can reach the pages it maps.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.creds { Creds }
+import lib.fdobj { MemoryFile }
+import lib.layout { EACCES, EEXIST, EINVAL, ENOENT, ENOSPC, EPERM }
+
+# The key shmget always makes a new segment for.
+pub const IPC_PRIVATE: i32 = 0
+# shmget's flags: make the segment, and refuse one that exists.
+pub const IPC_CREAT: u64 = 0x200
+pub const IPC_EXCL: u64 = 0x400
+# shmat's flags: attach read-only, round the address down, allow execution.
+pub const SHM_RDONLY: u64 = 0x1000
+pub const SHM_RND: u64 = 0x2000
+pub const SHM_EXEC: u64 = 0x8000
+# Segments that exist at once.
+pub const SEG_CAP: i64 = 64
+# The largest segment: the largest MemoryFile.
+pub const SHM_SIZE_MAX: u64 = 1073741824
+# struct shmid64_ds on x86-64.
+pub const SHMID_DS_BYTES: i64 = 112
+# Mappings recorded at once.
+pub const MAP_CAP: i64 = 256
+
+const MODE_BITS: u32 = 0x1FF
+# The mode bit IPC_STAT shows on a removed segment.
+const SHM_DEST: u32 = 0x200
+# Linux's IPCMNI: an id is a sequence number times this plus the slot, so
+# the id of a removed segment does not name the next one in its slot.
+const ID_STRIDE: i64 = 32768
+const SEQ_LIMIT: i64 = 65536
+const OWNER_SHIFT: u32 = 6
+const GROUP_SHIFT: u32 = 3
+const CLASS_BITS: u32 = 7
+const READ_BIT: u32 = 4
+const WRITE_BIT: u32 = 2
+
+# Why a shmget, shmat or shmctl is refused.
+pub enum ShmError
+    NotFound                # ENOENT: no segment has the key
+    Exists                  # EEXIST: IPC_CREAT | IPC_EXCL of a key in use
+    Invalid                 # EINVAL: a size out of range, or a stale id
+    Denied                  # EACCES: the mode refuses the caller
+    NotPermitted            # EPERM: only the owner or creator may do this
+    NoSpace                 # ENOSPC: every segment slot is taken
+
+impl ShmError
+    # The negative errno Linux returns for it.
+    pub fn errno(self: ShmError) -> i64
+        match self
+            ShmError.NotFound => ENOENT
+            ShmError.Exists => EEXIST
+            ShmError.Invalid => EINVAL
+            ShmError.Denied => EACCES
+            ShmError.NotPermitted => EPERM
+            ShmError.NoSpace => ENOSPC
+
+# One segment. `key` is IPC_PRIVATE once removed, so the key is free.
+pub struct ShmSegment
+    used: bool
+    removed: bool
+    key: i32
+    seq: i64
+    size: u64
+    file: MemoryFile
+    uid: u32
+    gid: u32
+    cuid: u32
+    cgid: u32
+    mode: u32
+    nattch: u64
+    cpid: i64
+    lpid: i64
+    atime: u64
+    dtime: u64
+    ctime: u64
+
+impl ShmSegment
+    # The access bits the mode grants `who`: the owner's, the group's or
+    # everyone else's.
+    fn granted(self: @ShmSegment, who: @Creds) -> u32
+        if who.euid == self.uid or who.euid == self.cuid
+            return (self.mode >> OWNER_SHIFT) & CLASS_BITS
+        if who.in_group(self.gid) or who.in_group(self.cgid)
+            return (self.mode >> GROUP_SHIFT) & CLASS_BITS
+        self.mode & CLASS_BITS
+
+    # Whether `who` may have the access bits in `want`. Root may have any.
+    fn permits(self: @ShmSegment, who: @Creds, want: u32) -> bool
+        who.privileged() or (want & ~self.granted(who)) == 0
+
+    # Whether `who` owns or created the segment, or is root.
+    fn owned_by(self: @ShmSegment, who: @Creds) -> bool
+        who.privileged() or who.euid == self.uid or who.euid == self.cuid
+
+    # The mode IPC_STAT reports.
+    pub fn shown_mode(self: @ShmSegment) -> u32
+        if self.removed then self.mode | SHM_DEST else self.mode
+
+# Every segment, by slot.
+pub struct SegTable
+    segs: [SEG_CAP]ShmSegment
+
+# The access a shmget's flags ask of an existing segment: the owner,
+# group and other bits of its mode argument folded together, as Linux does.
+fn asked(flags: u64) -> u32
+    let mode: u32 = (flags as u32) & MODE_BITS
+    ((mode >> OWNER_SHIFT) | (mode >> GROUP_SHIFT) | mode) & CLASS_BITS
+
+impl SegTable
+    # A table with no segment.
+    pub fn new() -> SegTable
+        SegTable { segs: [ShmSegment {
+            used: false, removed: false, key: 0, seq: 0, size: 0, file: MemoryFile.new(),
+            uid: 0, gid: 0, cuid: 0, cgid: 0, mode: 0, nattch: 0, cpid: 0, lpid: 0,
+            atime: 0, dtime: 0, ctime: 0,
+        }; SEG_CAP] }
+
+    # shmget: the id of the segment with `key`, made when IPC_CREAT asks
+    # and none has it, or always for IPC_PRIVATE. `who` creates it with the
+    # low nine bits of `flags` as its mode, `pid` and `now` (seconds) are
+    # its creator and creation time.
+    pub fn get(
+        self: @&SegTable, key: i32, size: u64, flags: u64, who: @Creds, pid: i64, now: u64
+    ) -> Result<i64, ShmError>
+        if key != IPC_PRIVATE
+            for slot in 0..SEG_CAP
+                let seg: @ShmSegment = @self.segs[slot]
+                if seg.used and not seg.removed and seg.key == key
+                    if (flags & IPC_CREAT) != 0 and (flags & IPC_EXCL) != 0
+                        return Err(ShmError.Exists)
+                    if not seg.permits(who, asked(flags))
+                        return Err(ShmError.Denied)
+                    if size > seg.size
+                        return Err(ShmError.Invalid)
+                    return Ok(seg.seq * ID_STRIDE + slot)
+            if (flags & IPC_CREAT) == 0
+                return Err(ShmError.NotFound)
+        if size == 0 or size > SHM_SIZE_MAX
+            return Err(ShmError.Invalid)
+        for slot in 0..SEG_CAP
+            if not self.segs[slot].used
+                let seq: i64 = (self.segs[slot].seq + 1) % SEQ_LIMIT
+                self.segs[slot] = ShmSegment {
+                    used: true, removed: false, key: key, seq: seq, size: size,
+                    file: MemoryFile { root: 0, size: size, position: 0 },
+                    uid: who.euid, gid: who.egid, cuid: who.euid, cgid: who.egid,
+                    mode: (flags as u32) & MODE_BITS, nattch: 0, cpid: pid, lpid: 0, atime: 0, dtime: 0, ctime: now,
+                }
+                return Ok(seq * ID_STRIDE + slot)
+        Err(ShmError.NoSpace)
+
+    # The slot of the segment `id` names. Err(Invalid) for an id no live
+    # segment has.
+    pub fn find(self: @SegTable, id: i64) -> Result<i64, ShmError>
+        if id < 0
+            return Err(ShmError.Invalid)
+        let slot: i64 = id % ID_STRIDE
+        if slot >= SEG_CAP
+            return Err(ShmError.Invalid)
+        let seg: @ShmSegment = @self.segs[slot]
+        if not seg.used or seg.seq != id / ID_STRIDE
+            return Err(ShmError.Invalid)
+        Ok(slot)
+
+    # The segment in `slot`, as it is now.
+    pub fn at(self: @SegTable, slot: i64) -> ShmSegment
+        self.segs[slot]
+
+    # The segment in `slot` keeps `file` as its bytes.
+    pub fn set_file(self: @&SegTable, slot: i64, file: MemoryFile)
+        self.segs[slot].file = file
+
+    # shmat's half: `who` attaches segment `id` for reading, or reading and
+    # writing. Its slot, with one more attachment counted.
+    pub fn attach(
+        self: @&SegTable, id: i64, who: @Creds, read_only: bool, pid: i64, now: u64
+    ) -> Result<i64, ShmError>
+        let slot: i64 = self.find(id)?
+        let want: u32 = if read_only then READ_BIT else READ_BIT | WRITE_BIT
+        if not self.segs[slot].permits(who, want)
+            return Err(ShmError.Denied)
+        self.segs[slot].nattch += 1
+        self.segs[slot].lpid = pid
+        self.segs[slot].atime = now
+        Ok(slot)
+
+    # One more attachment of `slot`: a fork copied one.
+    pub fn hold(self: @&SegTable, slot: i64)
+        self.segs[slot].nattch += 1
+
+    # One attachment of `slot` fewer. The segment's file when that was the
+    # last of a removed segment, which is then gone: the caller frees it.
+    pub fn detach(self: @&SegTable, slot: i64, pid: i64, now: u64) -> Option<MemoryFile>
+        let seg: @&ShmSegment = @&self.segs[slot]
+        if seg.nattch > 0
+            seg.nattch -= 1
+        seg.lpid = pid
+        seg.dtime = now
+        if seg.removed and seg.nattch == 0
+            seg.used = false
+            return Some(seg.file)
+        None
+
+    # IPC_RMID: the key is free at once, the segment goes with its last
+    # attachment. Its file when that is now, for the caller to free.
+    pub fn remove(
+        self: @&SegTable, id: i64, who: @Creds, now: u64
+    ) -> Result<Option<MemoryFile>, ShmError>
+        let slot: i64 = self.find(id)?
+        let seg: @&ShmSegment = @&self.segs[slot]
+        if not seg.owned_by(who)
+            return Err(ShmError.NotPermitted)
+        seg.removed = true
+        seg.key = IPC_PRIVATE
+        seg.ctime = now
+        if seg.nattch > 0
+            return Ok(None)
+        seg.used = false
+        Ok(Some(seg.file))
+
+    # IPC_SET: the owner's ids and the mode's low nine bits.
+    pub fn set(
+        self: @&SegTable, id: i64, who: @Creds, uid: u32, gid: u32, mode: u32, now: u64
+    ) -> Result<(), ShmError>
+        let slot: i64 = self.find(id)?
+        let seg: @&ShmSegment = @&self.segs[slot]
+        if not seg.owned_by(who)
+            return Err(ShmError.NotPermitted)
+        seg.uid = uid
+        seg.gid = gid
+        seg.mode = mode & MODE_BITS
+        seg.ctime = now
+        Ok(())
+
+    # IPC_STAT: the segment `id` names, which `who` must be able to read.
+    pub fn stat(self: @SegTable, id: i64, who: @Creds) -> Result<ShmSegment, ShmError>
+        let slot: i64 = self.find(id)?
+        if not self.segs[slot].permits(who, READ_BIT)
+            return Err(ShmError.Denied)
+        Ok(self.segs[slot])
+
+# `seg` as struct shmid64_ds: the ipc64_perm (key, uid, gid, cuid, cgid,
+# mode, seq) in the first 48 bytes, then the size, the three times, the
+# creator and last pids and the attach count. `out` is SHMID_DS_BYTES long.
+pub fn write_shmid_ds(out: [u8], seg: @ShmSegment)
+    out.fill(0)
+    endian_write_u32_le(out, 0, seg.key as u32)
+    endian_write_u32_le(out, 4, seg.uid)
+    endian_write_u32_le(out, 8, seg.gid)
+    endian_write_u32_le(out, 12, seg.cuid)
+    endian_write_u32_le(out, 16, seg.cgid)
+    endian_write_u32_le(out, 20, seg.shown_mode())
+    endian_write_u16_le(out, 24, (seg.seq & 0xFFFF) as u16)
+    endian_write_u64_le(out, 48, seg.size)
+    endian_write_u64_le(out, 56, seg.atime)
+    endian_write_u64_le(out, 64, seg.dtime)
+    endian_write_u64_le(out, 72, seg.ctime)
+    endian_write_u32_le(out, 80, seg.cpid as u32)
+    endian_write_u32_le(out, 84, seg.lpid as u32)
+    endian_write_u64_le(out, 88, seg.nattch)
+
+# What IPC_SET takes from a struct shmid64_ds: the uid, gid and mode.
+pub fn read_shm_set(raw: [u8]) -> (u32, u32, u32)
+    (endian_read_u32_le(raw, 4), endian_read_u32_le(raw, 8), endian_read_u32_le(raw, 20))
+
+# What a recorded mapping maps.
+pub enum Backing
+    Segment(i64)            # the segment table slot
+    Memory(i64, u64)        # a memfd's object id, and the file offset at `start`
+
+# A mapping of shared memory in the address space whose page-table root is
+# `space`.
+pub struct Mapping
+    space: u64
+    start: u64
+    bytes: u64
+    backing: Backing
+
+impl Mapping
+    # Whether this is a mapping of memfd `id`.
+    fn maps_object(self: @Mapping, id: i64) -> bool
+        match self.backing
+            Backing.Memory(obj, _) => obj == id
+            Backing.Segment(_) => false
+
+    # Where this mapping maps byte `off` of memfd `id`, or None when it
+    # does not.
+    pub fn memory_va(self: @Mapping, id: i64, off: u64) -> Option<u64>
+        match self.backing
+            Backing.Memory(obj, first) =>
+                if obj != id or off < first or off - first >= self.bytes
+                    return None
+                Some(self.start + (off - first))
+            Backing.Segment(_) => None
+
+    # Whether the whole mapping lies in `[start, end)`.
+    fn inside(self: @Mapping, start: u64, end: u64) -> bool
+        self.start >= start and self.start < end and self.bytes <= end - self.start
+
+# A segment attachment shmdt took from the table: the range to unmap and
+# the segment to detach.
+pub struct Attached
+    start: u64
+    bytes: u64
+    slot: i64
+
+struct MapRow
+    used: bool
+    map: Mapping
+
+# The recorded mappings.
+pub struct MapTable
+    rows: [MAP_CAP]MapRow
+
+impl MapTable
+    # A table with no mapping.
+    pub fn new() -> MapTable
+        let none: Mapping = Mapping { space: 0, start: 0, bytes: 0, backing: Backing.Segment(0) }
+        MapTable { rows: [MapRow { used: false, map: none }; MAP_CAP] }
+
+    # How many rows `row` reads.
+    pub fn capacity(self: @MapTable) -> i64
+        MAP_CAP
+
+    # Record `map`. False when the table is full.
+    pub fn add(self: @&MapTable, map: Mapping) -> bool
+        for i in 0..MAP_CAP
+            if not self.rows[i].used
+                self.rows[i] = MapRow { used: true, map: map }
+                return true
+        false
+
+    # The mapping in row `i`, or None for an empty row.
+    pub fn row(self: @MapTable, i: i64) -> Option<Mapping>
+        if i < 0 or i >= MAP_CAP or not self.rows[i].used
+            return None
+        Some(self.rows[i].map)
+
+    # shmdt's: the segment attachment starting at `start` in `space`,
+    # removed from the table, or None.
+    pub fn take_segment_at(self: @&MapTable, space: u64, start: u64) -> Option<Attached>
+        for i in 0..MAP_CAP
+            let row: @MapRow = @self.rows[i]
+            if row.used and row.map.space == space and row.map.start == start
+                match row.map.backing
+                    Backing.Segment(slot) =>
+                        self.rows[i].used = false
+                        return Some(Attached { start: start, bytes: row.map.bytes, slot: slot })
+                    Backing.Memory(_, _) => pass
+        None
+
+    # Any mapping of `space`, removed from the table, or None when it has
+    # none left: an exec or an exit takes them all.
+    pub fn take_next_in(self: @&MapTable, space: u64) -> Option<Mapping>
+        for i in 0..MAP_CAP
+            if self.rows[i].used and self.rows[i].map.space == space
+                self.rows[i].used = false
+                return Some(self.rows[i].map)
+        None
+
+    # munmap of `[start, end)` in `space`: the memfd mappings wholly inside
+    # it are gone. A segment's attachment stays until shmdt.
+    pub fn forget_within(self: @&MapTable, space: u64, start: u64, end: u64)
+        for i in 0..MAP_CAP
+            let row: @MapRow = @self.rows[i]
+            if row.used and row.map.space == space and row.map.inside(start, end)
+                match row.map.backing
+                    Backing.Memory(_, _) => self.rows[i].used = false
+                    Backing.Segment(_) => pass
+
+    # The memfd object `id` is gone, and the rows naming it.
+    pub fn forget_object(self: @&MapTable, id: i64)
+        for i in 0..MAP_CAP
+            if self.rows[i].used and self.rows[i].map.maps_object(id)
+                self.rows[i].used = false

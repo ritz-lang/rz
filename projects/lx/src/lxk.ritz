@@ -48,6 +48,10 @@ import lib.fdobj {
 import lib.creds {
     open_wants, CredError, Creds, Ids, Target, F_OK, ID_KEEP, NGROUPS_CAP, O_ACCMODE, O_TRUNC, X_OK,
 }
+import lib.shm {
+    read_shm_set, write_shmid_ds, Attached, Backing, MapTable, Mapping, SegTable, ShmSegment,
+    SHMID_DS_BYTES, SHM_EXEC, SHM_RDONLY, SHM_RND,
+}
 import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, SynthHit, TaskView, fd_dirents, proc_self_fd, readlink_bytes, synth_dirents,
@@ -84,7 +88,7 @@ import lib.layout {
     LINUX_SIGNALFD, LINUX_TIMERFD_CREATE, LINUX_EVENTFD,
     LINUX_TIMERFD_SETTIME, LINUX_TIMERFD_GETTIME, LINUX_TIMER_CREATE, LINUX_TIMER_SETTIME,
     LINUX_TIMER_GETTIME, LINUX_TIMER_GETOVERRUN, LINUX_TIMER_DELETE,
-    LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC,
+    LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC, EOVERFLOW,
     LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT, LINUX_STATFS, LINUX_CREAT, LINUX_FTRUNCATE, NATIVE_FTRUNCATE,
     LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP, LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_IO_SETUP,
     LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2, LINUX_PWRITEV2, LINUX_PIDFD_OPEN, LINUX_IO_URING_SETUP, EINTR,
@@ -302,6 +306,8 @@ var g_plan: GuestPlan
 var g_arena_used: *u8
 var g_refs: *i64
 var g_cache: FileCache
+var g_segs: SegTable
+var g_maps: MapTable
 var g_names: FileNames
 var g_hdr: [8192]u8
 var g_cow_used: *u8
@@ -1747,7 +1753,8 @@ fn mmap_file(
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Host => pass
-        FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Object | FdKind.Epoll => return ENODEV
+        FdKind.Object => return mmap_object(addr, len, bytes, flags, fd, off, fixed)
+        FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Epoll => return ENODEV
     let host: i64 = g_fds.host_of(slot)
     if host < 0
         return ENODEV
@@ -1787,6 +1794,79 @@ fn mmap_file(
                         return EFAULT
                     mark_past_eof(got, bytes, off, host, path_n)
                     got as i64
+
+# A memfd's pages at a place mmap picks. MAP_SHARED maps the file's own
+# pages, MAP_PRIVATE copies one on its first write, and a page wholly past
+# the end of the file faults with SIGBUS.
+fn mmap_object(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fixed: bool) -> i64
+    let id: i64 = match object_id(fd)
+        Ok(found) => found
+        Err(e) => return e
+    var file: MemoryFile = match memory_file(id)
+        Some(found) => found
+        None => return ENODEV
+    if off > U64_MAX - bytes
+        return EOVERFLOW
+    let got: u64 = match place_backed(addr, len, bytes, fixed)
+        Ok(start) => start
+        Err(e) => return e
+    let mapped: bool = map_memory(got, bytes, @&file, off, (flags & MAP_SHARED) != 0)
+    g_objs.set(id, Obj.Memory(file))
+    if not mapped
+        let _undone: i64 = linux_munmap(got, bytes)
+        return ENOMEM
+    let _recorded: bool = g_maps.add(Mapping {
+        space: space_of(read_cr3()), start: got, bytes: bytes, backing: Backing.Memory(id, off)
+    })
+    got as i64
+
+# Room for `bytes` of shared memory at `addr` (or where it fits), every
+# page backed for `map_memory` to replace: its start, or an errno.
+fn place_backed(addr: u64, len: u64, bytes: u64, fixed: bool) -> Result<u64, i64>
+    if not space_allows(bytes)
+        return Err(ENOMEM)
+    let spot: AnonPlace = match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
+        Ok(place) => place
+        Err(fail) => return Err(mmap_refused(fail, len, fixed))
+    match spot
+        AnonPlace.Fresh(got) =>
+            if map_user_range(got, bytes)
+                return Ok(got)
+            release_fresh(got, bytes)
+            log_dec('p', 't', bytes)
+            Err(ENOMEM)
+        AnonPlace.Kept(got) =>
+            if map_user_range(got, bytes) then Ok(got) else Err(ENOMEM)
+
+# Map `bytes` of `file` from offset `off` at `start`, whose pages are
+# backed. A page in the file is the file's own: shared, or copy-on-write.
+# A page wholly past its end keeps its fresh page and faults with SIGBUS.
+# False when memory runs out.
+fn map_memory(start: u64, bytes: u64, file: @&MemoryFile, off: u64, shared: bool) -> bool
+    let cr3: u64 = read_cr3()
+    for n in 0..(bytes / PAGE) as i64
+        let done: u64 = (n as u64) * PAGE
+        let va: u64 = start + done
+        let at: u64 = off + done
+        let inside: bool = at < file.size
+        if inside
+            let page: u64 = memory_page(file, at, true)
+            if page == 0 or not map_leaf(cr3, va, page, true)
+                return false
+        let leaf: LeafRef = match find_leaf(cr3, va)
+            Some(found) => found
+            None => return false
+        var raw: u64 = past_eof(leaf.raw)
+        if inside
+            raw = if shared then leaf.raw | PTE_SHARED else pte_share(leaf.raw)
+        pte_store(leaf.table, leaf.slot, raw)
+        invlpg(va)
+    true
+
+# The address space a page-table root names, whatever flags the root
+# carries.
+fn space_of(cr3: u64) -> u64
+    cr3 & PTE_ADDR
 
 # The mapped pages at `start` wholly past the end of host file `host`,
 # which `off` is the offset of, fault with SIGBUS when touched, as Linux's
@@ -2319,6 +2399,7 @@ fn linux_munmap(addr: u64, len: u64) -> i64
                             Some(part) => unmap_pages(part)
                             None => pass
                     None => pass
+            g_maps.forget_within(space_of(read_cr3()), addr, addr + bytes)
             0
         Err(e) =>
             match e
@@ -5848,7 +5929,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].brk = brk
     g_tasks[child].anon = anon
     match how
-        Copy => pass
+        Copy => copy_mappings(space_of(old), space_of(fresh))
         Borrow(stack) =>
             if stack != 0
                 regs.rsp = stack
@@ -5895,6 +5976,7 @@ fn release_task(idx: i64) -> i64
     let gone: u64 = g_tasks[idx].cr3
     let threaded: bool = g_tasks[idx].thread
     if not threaded and gone != 0 and (gone & PTE_ADDR) != PT_GPA
+        drop_mappings(gone, g_tasks[idx].tgid)
         release_lines(gone, 0, U64_MAX)
         drop_level(gone & PTE_ADDR, 0)
         free_tree(gone & PTE_ADDR, 0)
@@ -6216,6 +6298,7 @@ fn commit_image(image: Image, store: [u8], lens: [i64], argc: i64, path_n: i64, 
         g_tasks[g_cur].cr3 = cr3
         write_cr3(cr3)
     else
+        drop_mappings(cr3, self_tgid())
         release_lines(cr3, 0, U64_MAX)
         drop_level(cr3 & PTE_ADDR, 0)
         tables_changed()
@@ -9411,12 +9494,15 @@ fn memory_file(id: i64) -> Option<MemoryFile>
         Memory(file) => Some(file)
         Event | Timer | Signal | Mqueue | Uring => None
 
-fn memory_page(file: @&MemoryFile, allocate: bool) -> u64
+# The page of `file` holding byte `at`, below MEMORY_LIMIT: 0 when there
+# is none. With `allocate`, a missing page is made, the file holding one
+# reference to it and each mapping of it one more.
+fn memory_page(file: @&MemoryFile, at: u64, allocate: bool) -> u64
     if file.root == 0 and allocate
         file.root = alloc_cow()
     if file.root == 0
         return 0
-    let number: u64 = file.position / PAGE
+    let number: u64 = at / PAGE
     let top: i64 = (number / 512) as i64
     let slot: i64 = (number % 512) as i64
     var table: u64 = pte_load(file.root, top)
@@ -9428,10 +9514,17 @@ fn memory_page(file: @&MemoryFile, allocate: bool) -> u64
     var page: u64 = pte_load(table, slot)
     if page == 0 and allocate
         page = alloc_cow()
+        let idx: i64 = ref_slot(page)
+        if page != 0 and idx >= 0
+            g_refs[idx] = 1
         pte_store(table, slot, page)
     page
 
-fn shrink_memory(root: u64, size: u64)
+# Drop the pages of the file indexed at `root` from byte `size` on, zeroing
+# the tail of a page `size` cuts. A dropped page a mapping still holds
+# lives until that mapping goes; the mappings of memfd `owner` fault with
+# SIGBUS on it from now on.
+fn shrink_memory(root: u64, size: u64, owner: Option<i64>)
     if root == 0
         return
     for top in 0..512
@@ -9444,7 +9537,7 @@ fn shrink_memory(root: u64, size: u64)
                     let start: u64 = ((top * 512 + slot) as u64) * PAGE
                     if start >= size
                         pte_store(table, slot, 0)
-                        free_cow(page)
+                        drop_file_page(owner, start, page)
                     else
                         kept = true
                         if start + PAGE > size
@@ -9472,11 +9565,44 @@ fn release_object(id: i64) -> bool
         None => pass
     match prior
         Some(file) =>
-            if file.root != 0
-                shrink_memory(file.root, 0)
-                free_cow(file.root)
+            g_maps.forget_object(id)
+            release_memory(file)
         None => pass
     true
+
+# A file's hold on its page `gpa`, at offset `off`, dropped: the mappings
+# of memfd `owner` fault with SIGBUS on it from now on.
+fn drop_file_page(owner: Option<i64>, off: u64, gpa: u64)
+    match owner
+        Some(id) => bus_mappings(id, off, gpa)
+        None => pass
+    drop_user_page(gpa)
+
+# `file`'s hold on its pages dropped and its index freed.
+fn release_memory(file: MemoryFile)
+    if file.root != 0
+        shrink_memory(file.root, 0, None)
+        free_cow(file.root)
+
+# Memfd `id`'s page `gpa`, at file offset `off`, is past its end: every
+# mapping of it faults with SIGBUS from now on.
+fn bus_mappings(id: i64, off: u64, gpa: u64)
+    for i in 0..g_maps.capacity()
+        let map: Mapping = match g_maps.row(i)
+            Some(found) => found
+            None => continue
+        let va: u64 = match map.memory_va(id, off)
+            Some(at) => at
+            None => continue
+        let leaf: LeafRef = match find_leaf(map.space, va)
+            Some(found) => found
+            None => continue
+        if not user_leaf(leaf.raw) or (leaf.raw & PTE_ADDR) != gpa
+            continue
+        pte_store(leaf.table, leaf.slot, past_eof(leaf.raw))
+        if map.space == space_of(read_cr3())
+            invlpg(va)
+        tables_changed()
 
 fn memory_io(id: i64, opened: MemoryFile, va: u64, count: u64, writing: bool) -> i64
     var file: MemoryFile = opened
@@ -9491,7 +9617,7 @@ fn memory_io(id: i64, opened: MemoryFile, va: u64, count: u64, writing: bool) ->
     if not writing and want > file.size - file.position
         want = file.size - file.position
     let n: i64 = want as i64
-    let page: u64 = memory_page(@&file, writing)
+    let page: u64 = memory_page(@&file, file.position, writing)
     g_objs.set(id, Obj.Memory(file))
     var result: i64 = 0
     if writing
@@ -9510,6 +9636,23 @@ fn memory_io(id: i64, opened: MemoryFile, va: u64, count: u64, writing: bool) ->
         file.size = file.position
     g_objs.set(id, Obj.Memory(file))
     n
+
+# pread or pwrite of a memfd at `off`, its position left where it was. Any
+# other object has no offset: ESPIPE.
+fn memory_at(slot: i64, off: u64, va: u64, count: u64, write: bool) -> i64
+    let id: i64 = g_fds.object_of(slot).unwrap_or(-1)
+    var file: MemoryFile = match memory_file(id)
+        Some(found) => found
+        None => return ESPIPE
+    if (off as i64) < 0
+        return EINVAL
+    let kept: u64 = file.position
+    file.position = off
+    let done: i64 = memory_io(id, file, va, count, write)
+    var after: MemoryFile = memory_file(id).unwrap_or(file)
+    after.position = kept
+    g_objs.set(id, Obj.Memory(after))
+    done
 
 fn seek_memory(slot: i64, offset: u64, whence: u64) -> i64
     let id: i64 = g_fds.object_of(slot).unwrap_or(-1)
@@ -9531,7 +9674,7 @@ fn truncate_memory(id: i64, size: u64) -> i64
     if size > MEMORY_LIMIT
         return EFBIG
     if size < file.size
-        shrink_memory(file.root, size)
+        shrink_memory(file.root, size, Some(id))
     file.size = size
     g_objs.set(id, Obj.Memory(file))
     0
@@ -9547,6 +9690,167 @@ fn install_obj(obj: Obj, nonblocking: bool, cloexec: bool) -> i64
         Err(_) =>
             let _freed: bool = g_objs.release(id)
             EMFILE
+
+# XSI shared memory. A segment is a MemoryFile in g_segs; an attachment
+# maps its pages shared, and g_maps finds it again for shmdt, a fork, an
+# exec or an exit.
+const LINUX_SHMGET: u64 = 29
+const LINUX_SHMAT: u64 = 30
+const LINUX_SHMCTL: u64 = 31
+const LINUX_SHMDT: u64 = 67
+const IPC_RMID: u64 = 0
+const IPC_SET: u64 = 1
+const IPC_STAT: u64 = 2
+const SHM_LOCK: u64 = 11
+const SHM_UNLOCK: u64 = 12
+# shmctl's version flag, which x86-64 never needs.
+const IPC_64: u64 = 0x100
+const SHM_REMAP: u64 = 0x4000
+
+fn wall_seconds() -> u64
+    now_ns(CLOCK_REALTIME) / NS_PER_SEC
+
+fn caller_creds() -> Creds
+    g_tasks[g_cur].creds
+
+fn linux_shmget(key: u64, size: u64, flags: u64) -> i64
+    match g_segs.get(c_int(key) as i32, size, flags, @caller_creds(), self_tgid(), wall_seconds())
+        Ok(id) => id
+        Err(e) => e.errno()
+
+# shmat. A given address is page-aligned, or rounded down with SHM_RND,
+# and may cover an existing mapping only with SHM_REMAP.
+fn linux_shmat(id: u64, addr: u64, flags: u64) -> i64
+    var at: u64 = addr
+    if (flags & SHM_RND) != 0
+        at = at & ~(PAGE - 1)
+    if (at & (PAGE - 1)) != 0
+        return EINVAL
+    let read_only: bool = (flags & SHM_RDONLY) != 0
+    let who: Creds = caller_creds()
+    let slot: i64 = match g_segs.attach(c_int(id), @who, read_only, self_tgid(), wall_seconds())
+        Ok(found) => found
+        Err(e) => return e.errno()
+    let placed: i64 = attach_segment(slot, at, flags)
+    if placed < 0
+        detach_segment(slot, self_tgid())
+    placed
+
+fn attach_segment(slot: i64, at: u64, flags: u64) -> i64
+    let seg: ShmSegment = g_segs.at(slot)
+    var file: MemoryFile = seg.file
+    let bytes: u64 = (seg.size + PAGE - 1) & ~(PAGE - 1)
+    let fixed: bool = at != 0
+    if fixed
+        if at > TASK_SIZE - bytes
+            return EINVAL
+        if (flags & SHM_REMAP) == 0 and any_resident(at, bytes)
+            return EINVAL
+        match vm_prots().clear(at, at + bytes)
+            Ok(_) => pass
+            Err(_) => return ENOMEM
+    let got: u64 = match place_backed(at, bytes, bytes, fixed)
+        Ok(start) => start
+        Err(e) => return e
+    let mapped: bool = map_memory(got, bytes, @&file, 0, true)
+    g_segs.set_file(slot, file)
+    let attached: Mapping = Mapping {
+        space: space_of(read_cr3()), start: got, bytes: bytes, backing: Backing.Segment(slot)
+    }
+    if not mapped or not g_maps.add(attached)
+        let _undone: i64 = linux_munmap(got, bytes)
+        return ENOMEM
+    var prot: u64 = PROT_READ
+    if (flags & SHM_RDONLY) == 0
+        prot = prot | PROT_WRITE
+    if (flags & SHM_EXEC) != 0
+        prot = prot | PROT_EXEC
+    protect_new(got as i64, bytes, prot)
+
+# Whether any page of `[start, start + bytes)` is mapped.
+fn any_resident(start: u64, bytes: u64) -> bool
+    for page in 0..(bytes / PAGE) as i64
+        if resident(start + (page as u64) * PAGE)
+            return true
+    false
+
+# One attachment of segment `slot` fewer, by process `pid`; the segment's
+# memory goes with the last attachment of a removed one.
+fn detach_segment(slot: i64, pid: i64)
+    match g_segs.detach(slot, pid, wall_seconds())
+        Some(file) => release_memory(file)
+        None => pass
+
+fn linux_shmdt(addr: u64) -> i64
+    let gone: Attached = match g_maps.take_segment_at(space_of(read_cr3()), addr)
+        Some(found) => found
+        None => return EINVAL
+    let _unmapped: i64 = linux_munmap(gone.start, gone.bytes)
+    detach_segment(gone.slot, self_tgid())
+    0
+
+fn linux_shmctl(id_arg: u64, cmd_arg: u64, buf: u64) -> i64
+    let id: i64 = c_int(id_arg)
+    let cmd: u64 = cmd_arg & ~IPC_64
+    let who: Creds = caller_creds()
+    if cmd == IPC_RMID
+        let freed: Option<MemoryFile> = match g_segs.remove(id, @who, wall_seconds())
+            Ok(found) => found
+            Err(e) => return e.errno()
+        match freed
+            Some(file) => release_memory(file)
+            None => pass
+        return 0
+    var raw: [SHMID_DS_BYTES]u8 = [0; SHMID_DS_BYTES]
+    let ds: [u8] = @raw
+    if cmd == IPC_STAT
+        let seg: ShmSegment = match g_segs.stat(id, @who)
+            Ok(found) => found
+            Err(e) => return e.errno()
+        write_shmid_ds(ds, @seg)
+        if copy_to_user_at(buf, ds, 0, ds.len) < 0
+            return EFAULT
+        return 0
+    if cmd == IPC_SET
+        if copy_from_user(buf, ds, ds.len) < 0
+            return EFAULT
+        let asked: (u32, u32, u32) = read_shm_set(ds)
+        return match g_segs.set(id, @who, asked.0, asked.1, asked.2, wall_seconds())
+            Ok(_) => 0
+            Err(e) => e.errno()
+    if cmd == SHM_LOCK or cmd == SHM_UNLOCK
+        return match g_segs.find(id)
+            Ok(_) => 0
+            Err(e) => e.errno()
+    EINVAL
+
+# A fork's copies of `parent`'s shared-memory mappings, for `child`: each
+# segment counts one more attachment. A full table records no more.
+fn copy_mappings(parent: u64, child: u64)
+    for i in 0..g_maps.capacity()
+        let map: Mapping = match g_maps.row(i)
+            Some(found) => found
+            None => continue
+        if map.space != parent
+            continue
+        let copy: Mapping = Mapping {
+            space: child, start: map.start, bytes: map.bytes, backing: map.backing
+        }
+        if g_maps.add(copy)
+            match map.backing
+                Backing.Segment(slot) => g_segs.hold(slot)
+                Backing.Memory(_, _) => pass
+
+# `space` is being emptied by an exec or an exit of process `pid`: its
+# segments are detached and its mappings forgotten.
+fn drop_mappings(space: u64, pid: i64)
+    loop
+        let map: Mapping = match g_maps.take_next_in(space_of(space))
+            Some(found) => found
+            None => return
+        match map.backing
+            Backing.Segment(slot) => detach_segment(slot, pid)
+            Backing.Memory(_, _) => pass
 
 # Linux x86-64 message queue ABI. An open description holds one queue
 # reference, shared by dup and fork. Unlink drops only the name.
@@ -10697,7 +11001,8 @@ fn at_offset(fd: u64, off: u64, va: u64, count: u64, write: bool) -> i64
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Host => pass
-        FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Object | FdKind.Epoll => return ESPIPE
+        FdKind.Object => return memory_at(slot, off, va, count, write)
+        FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Epoll => return ESPIPE
     if (off as i64) < 0
         return EINVAL
     if count == 0
@@ -11109,6 +11414,14 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_flock(a1, a2)
     if nr == LINUX_MEMFD_CREATE
         return linux_memfd(a1, a2)
+    if nr == LINUX_SHMGET
+        return linux_shmget(a1, a2, a3)
+    if nr == LINUX_SHMAT
+        return linux_shmat(a1, a2, a3)
+    if nr == LINUX_SHMDT
+        return linux_shmdt(a1)
+    if nr == LINUX_SHMCTL
+        return linux_shmctl(a1, a2, a3)
     if nr == LINUX_FTRUNCATE
         match g_fds.object_of(fd_slot(a1))
             Some(id) => return truncate_memory(id, a2)
