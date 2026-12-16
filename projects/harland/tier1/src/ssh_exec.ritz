@@ -1,0 +1,168 @@
+# ssh_exec: a Harland program runs remote commands through ssh.harland.exec
+#
+# Usage: ssh_exec PORT USER
+#
+# Against the hermetic sshd that projects/ssh/tools/test_ssh_boot.sh starts on
+# the host (10.0.2.2), with `~` at /home/guest: its known_hosts holds the
+# server's key, known_hosts_changed another key for the same host. A command
+# given GIT_PROTOCOL in its environment echoes it and its stdin and exits 7;
+# the stdout and the exit status must round-trip. The same login against an
+# empty known_hosts, and against the changed one, must be refused before
+# authentication.
+#
+# Prints `[ssh_exec] PASS` when every claim held. The exit code is the
+# failing claim's (Failed.code).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.cli { CommandOption, ConfigFiles, Invocation, TtyRequest }
+import ssh.exec { EnvVar, ExecError }
+import ssh.harland.exec { ExecChannel, exec_open_in }
+
+const SSH_HOST: StrView = "10.0.2.2"
+const SSH_KEY: StrView = "/keys/id_ed25519"
+const HOME: StrView = "/home/guest"
+const LOCAL_USER: StrView = "guest"
+const BATCH: StrView = "BatchMode=yes"
+const NO_HOSTS: StrView = "UserKnownHostsFile=/home/guest/.ssh/known_hosts_none"
+const CHANGED: StrView = "UserKnownHostsFile=/home/guest/.ssh/known_hosts_changed"
+const COMMAND: StrView = "printf '%s:' \"$GIT_PROTOCOL\"; cat; exit 7"
+const INPUT: StrView = "ping\n"
+const EXPECTED: StrView = "version=2:ping\n"
+const EXIT_STATUS: i32 = 7
+const UNKNOWN_REFUSAL: StrView = "Host key verification failed."
+const CHANGED_REFUSAL: StrView = "REMOTE HOST IDENTIFICATION HAS CHANGED"
+
+# Which claim failed.
+enum Failed
+    Usage
+    Open(ExecError)              # the command did not start
+    Io(ExecError)                # a read, write or finish failed
+    Output(String)               # the command's stdout was not EXPECTED
+    Status(i32)                  # the command's exit status was not EXIT_STATUS
+    Accepted(StrView)            # a login with this known_hosts setting was let through
+    WrongRefusal(String)         # a refusal, but not for the host key
+
+impl Failed
+    fn code(self: @Failed) -> i32
+        match *self
+            Usage => 2
+            Open(_) => 30
+            Io(_) => 31
+            Output(_) => 32
+            Status(_) => 33
+            Accepted(_) => 34
+            WrongRefusal(_) => 35
+
+    fn report(self: Failed)
+        match self
+            Usage => print("[ssh_exec] usage: ssh_exec PORT USER\n")
+            Open(e) =>
+                let why: String = e.describe()
+                print("[ssh_exec] FAIL: the command did not start: {why.as_view()}\n")
+            Io(e) => print("[ssh_exec] FAIL: the command's pipe: {e.describe().as_view()}\n")
+            Output(text) => print("[ssh_exec] FAIL: stdout was '{text.as_view()}'\n")
+            Status(code) => print("[ssh_exec] FAIL: the command exited {code}\n")
+            Accepted(setting) => print("[ssh_exec] FAIL: -o {setting} let the login through\n")
+            WrongRefusal(text) =>
+                print("[ssh_exec] FAIL: refused, but not for the key: {text.as_view()}\n")
+
+# The login to the host as `user` on `port` with the packed key, never
+# prompting, with `setting` as one more -o when it is not empty.
+fn invocation(port: i64, user: StrView, setting: StrView) -> Invocation
+    var keys: Vec<StrView> = vec_new<StrView>()
+    keys.push(SSH_KEY)
+    var options: Vec<CommandOption> = vec_new<CommandOption>()
+    options.push(CommandOption.Setting(BATCH))
+    if setting.len > 0
+        options.push(CommandOption.Setting(setting))
+    Invocation {
+        host: SSH_HOST,
+        destination_user: Some(user),
+        port: Some(port),
+        identity_files: keys,
+        options: options,
+        config_files: ConfigFiles.NoFiles,
+        tty: TtyRequest.Never,
+        verbosity: 0,
+        command: vec_new<StrView>()
+    }
+
+# Everything left on the command's stdout.
+fn read_all(channel: @&ExecChannel) -> Result<String, Failed>
+    var out: String = string_new()
+    var chunk: [256]u8 = [0; 256]
+    loop
+        let n: i64 = match channel.read(span_of_bytes<[256]u8>(@&chunk))
+            Ok(count) => count
+            Err(e) => return Err(Failed.Io(e))
+        if n == 0
+            return Ok(out)
+        for i in 0..n
+            out.push(chunk[i])
+
+# COMMAND started with GIT_PROTOCOL set.
+fn open_command(port: i64, user: StrView) -> Result<ExecChannel, Failed>
+    let inv: Invocation = invocation(port, user, "")
+    var env: Vec<EnvVar> = vec_new<EnvVar>()
+    env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
+    match exec_open_in(@inv, COMMAND, span_from_vec<EnvVar>(@env), HOME, LOCAL_USER)
+        Ok(channel) => Ok(channel)
+        Err(e) => Err(Failed.Open(e))
+
+# COMMAND with GIT_PROTOCOL set and INPUT on its stdin.
+fn round_trip(port: i64, user: StrView) -> Result<(), Failed>
+    var channel: ExecChannel = open_command(port, user)?
+    match channel.write_all(span_from_strview(INPUT))
+        Ok(_) => pass
+        Err(e) => return Err(Failed.Io(e))
+    let status: i32 = match channel.finish()
+        Ok(code) => code
+        Err(e) => return Err(Failed.Io(e))
+    let out: String = read_all(@&channel)?
+    if not out.as_view().eq(EXPECTED)
+        return Err(Failed.Output(out))
+    if status != EXIT_STATUS
+        return Err(Failed.Status(status))
+    Ok(())
+
+# The login under `setting` must be refused for its host key, the refusal
+# naming `why`.
+fn refused(port: i64, user: StrView, setting: StrView, why: StrView) -> Result<(), Failed>
+    let inv: Invocation = invocation(port, user, setting)
+    match exec_open_in(@inv, "true", span_empty<EnvVar>(), HOME, LOCAL_USER)
+        Ok(_) => Err(Failed.Accepted(setting))
+        Err(e) =>
+            let text: String = e.describe()
+            if text.as_view().contains(why)
+                return Ok(())
+            Err(Failed.WrongRefusal(text))
+
+fn run(args: Span<StrView>) -> Result<(), Failed>
+    if args.len != 3
+        return Err(Failed.Usage)
+    let port: i64 = match args[1].parse_i64()
+        Some(value) => value
+        None => return Err(Failed.Usage)
+    let user: StrView = args[2]
+    round_trip(port, user)?
+    print("[ssh_exec] command, environment and stdin round-tripped\n")
+    refused(port, user, NO_HOSTS, UNKNOWN_REFUSAL)?
+    print("[ssh_exec] an unknown host key was refused\n")
+    refused(port, user, CHANGED, CHANGED_REFUSAL)?
+    print("[ssh_exec] a changed host key was refused\n")
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) =>
+            print("[ssh_exec] PASS\n")
+            0
+        Err(failed) =>
+            let code: i32 = failed.code()
+            failed.report()
+            code

@@ -236,8 +236,16 @@ the client does not forward the agent to the far side (§6).
 
 | Platform | SocketStream | Tty | Clock | Rng | KeyStore | Agent |
 |---|---|---|---|---|---|---|
-| Linux | none: `src/main.ritz` drives `ritzlib.net`'s `Socket` directly | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
-| Harland | `libnet.TcpStream` through netd (`src/ssh_harland_net.ritz`) | the console (`src/ssh_harland_tty.ritz`) | `ritzlib.timer` | `getrandom` | none: keys come from `-i` only | none: `AgentError.Unavailable` |
+| Linux | `lib/linux/socket.ritz` for the exec channel; `src/main.ritz` drives `ritzlib.net`'s `Socket` directly | `ritzlib.term` | `ritzlib.time` | `cryptosec.random` | `~/.ssh/known_hosts` via `ritzlib.fs` | the `$SSH_AUTH_SOCK` UNIX socket |
+| Harland | `libnet.TcpStream` through netd (`lib/harland/net.ritz`) | the console (`lib/harland/tty.ritz`) | `ritzlib.timer` | `getrandom` | `~/.ssh/known_hosts` for the exec channel and `scp`; `/bin/ssh` checks none and takes keys from `-i` only | none: `AgentError.Unavailable` |
+
+A program that needs one remote command as a byte pipe (deckard's ssh
+remotes) imports `ssh.linux.exec` or `ssh.harland.exec`: each reaches the
+host its own way (ssh_config and `~` alike, the socket, RNG and terminal its
+platform's) and hands the connection to `ssh.exec`'s `ExecSession`, which
+settles the host key through `ssh.host_check`, authenticates and carries the
+command's stdin, stdout and exit status, or an scp transfer. `scp` on
+Harland is that channel with a transfer on it.
 
 The test fakes are the second implementation each trait earns its place on
 (§5): a scripted socket, a recording terminal, a fixed clock, a seeded Rng and

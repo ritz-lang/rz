@@ -201,6 +201,9 @@ class Sshd:
                 "GatewayPorts no\n"
                 "X11Forwarding no\n"
                 "PrintMotd no\n"
+                # A git client's protocol version, as a git server's sshd
+                # passes it (ssh.harland.exec's boot test sets it).
+                "AcceptEnv GIT_PROTOCOL\n"
                 f"Ciphers {CIPHER}\n"
                 f"KexAlgorithms {KEX}\n"
                 f"HostKeyAlgorithms {HOST_KEY_ALGORITHM}\n"

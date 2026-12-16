@@ -1,30 +1,30 @@
-# harland_client.ritz - what the Harland `ssh` and `scp` share
+# projects/ssh/lib/harland/client.ritz - reaching a host from a Harland process
 #
 # The CSPRNG, the key files named by -i, and a TCP connection to a host: the
 # name resolved through the resolver capability, the first IPv4 address
-# preferred, the stream made through netd. Each failure is said on stderr
-# under the caller's program name and ends in None.
+# preferred, the stream made through netd. A failure comes back as an
+# SshConnectError in OpenSSH's words.
 
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.io { eprints }
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.random { random_bytes }
 
-import ssh.driver { load_identity }
+import ssh.identity { load_identity }
+import ssh.host_check { SshConnectError }
 import ssh.transport { Rng }
 import ssh.userauth { AuthIdentity, merge_identities }
 
 import libnet.resolve_client { resolve }
-import libnet.session { Session }
+import libnet.blocking { net_attach }
 
-import ssh_harland_net { HarlandSocket, connect, net_init, wait_for_service }
-import ssh_harland_tty { ConsoleTty }
+import ssh.harland.net { HarlandSocket, connect }
+import ssh.harland.tty { ConsoleTty }
 
 # The Harland CSPRNG (getrandom, the kernel's ChaCha20).
 pub struct HarlandRng
@@ -50,8 +50,8 @@ fn socket_address(addrs: @Vec<IpAddr>, port: i64) -> Option<SocketAddr>
         Some(ip) => Some(SocketAddr.new(ip, port as u16))
         None => None
 
-# The identities in the key files `paths` name. A key file has to exist in
-# the image: without HOME there is no default ~/.ssh/id_ed25519.
+# The identities in the key files `paths` name, each one that cannot be
+# used said on stderr under `program`.
 pub fn load_identities(program: StrView, tty: @&ConsoleTty,
                        paths: @Vec<StrView>) -> Vec<AuthIdentity>
     var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
@@ -63,29 +63,28 @@ pub fn load_identities(program: StrView, tty: @&ConsoleTty,
     merge_identities(vec_new<AuthIdentity>(), file_keys, false)
 
 # A TCP connection to `host` on `port`.
-pub fn dial(program: StrView, host: StrView, port: i64) -> Option<HarlandSocket>
-    if not wait_for_service()
-        eprint("{program}: no network service\n")
-        return None
-    let session: Session = match Session.attach()
-        Ok(value) => value
-        Err(error) =>
-            eprint("{program}: cannot attach to the network service: {error.message()}\n")
-            return None
-    net_init(@session)
+pub fn dial(host: StrView, port: i64) -> Result<HarlandSocket, SshConnectError>
+    match net_attach()
+        Ok(_) => pass
+        Err(_) => return Err(unreachable_host(host, port, "no network service"))
     let resolved: Vec<IpAddr> = match resolve(host)
         Ok(value) => value
         Err(error) =>
             let text: String = error.describe()
-            eprint("{program}: cannot resolve the host: {text.as_view()}\n")
-            return None
+            return Err(unresolved(host, text.as_view()))
     let addr: SocketAddr = match socket_address(@resolved, port)
         Some(value) => value
-        None =>
-            eprint("{program}: the host resolved to no address\n")
-            return None
-    match connect(@session, addr)
-        Ok(socket) => Some(socket)
-        Err(error) =>
-            eprint("{program}: cannot connect: {error.message()}\n")
-            None
+        None => return Err(unresolved(host, "no addresses"))
+    match connect(addr)
+        Ok(socket) => Ok(socket)
+        Err(error) => Err(unreachable_host(host, port, error.message()))
+
+fn unresolved(host: StrView, why: StrView) -> SshConnectError
+    var out: String = string_new()
+    format_into(@&out, "ssh: Could not resolve hostname {host}: {why}\n")
+    SshConnectError.Resolve(out)
+
+fn unreachable_host(host: StrView, port: i64, why: StrView) -> SshConnectError
+    var out: String = string_new()
+    format_into(@&out, "ssh: connect to host {host} port {port}: {why}\n")
+    SshConnectError.Unreachable(out)

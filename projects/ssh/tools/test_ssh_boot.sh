@@ -8,11 +8,13 @@
 # `ssh.harland` bin is /bin/ssh. A throwaway OpenSSH sshd runs on the host
 # (the harness's own hermetic server: loopback only, generated keys, no PAM),
 # reached from the guest at QEMU's slirp gateway 10.0.2.2. The user key whose
-# public half sshd authorizes is packed at /keys/id_ed25519, so the guest
-# needs no known_hosts and no agent: it is the client's `-i` path
-# (docs/DESIGN.md section 2).
+# public half sshd authorizes is packed at /keys/id_ed25519: it is the
+# client's `-i` path (docs/DESIGN.md section 2). /home/guest/.ssh/known_hosts
+# names the server's host key for [10.0.2.2]:PORT, and
+# /home/guest/.ssh/known_hosts_changed names another key (the user key's
+# public half) for the same host.
 #
-# Four boots share that image and server:
+# Five boots share that image and server:
 #
 #   run    the ESP's harland/cmdline is
 #          `-- run=/bin/ssh -i /keys/id_ed25519 -p PORT -l USER 10.0.2.2 id`.
@@ -21,8 +23,17 @@
 #          `[init] run /bin/ssh exited 0`. This is the transport, userauth
 #          and connection layers end to end against a real server.
 #
+#   exec   `-- run=/test/ssh_exec PORT USER` (harland/tier1's ssh_exec): a
+#          program opens ssh.harland.exec channels with `~` at /home/guest.
+#          A command given GIT_PROTOCOL echoes it and its stdin and exits 7,
+#          and both must round-trip; the same login against an empty
+#          known_hosts and against known_hosts_changed must each be refused
+#          for the host key. init reports `[init] run /test/ssh_exec exited 0`
+#          after its `[ssh_exec] PASS`.
+#
 #   scp    `-- run=/test/scp_roundtrip PORT USER REMOTE` (harland/tier1's
-#          scp_roundtrip): the shipped /bin/scp uploads /keys/id_ed25519 to a
+#          scp_roundtrip): the shipped /bin/scp, with HOME=/home/guest so
+#          the host key is checked against its known_hosts, uploads /keys/id_ed25519 to a
 #          file on the host, downloads it back and compares the bytes, and a
 #          download of a path the host lacks exits 1. The host compares the
 #          uploaded file with the key. init reports
@@ -156,18 +167,29 @@ os_out_build
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/ssh.elf" "$INITRAMFS_BIN/scp.elf" "$INITRAMFS_BIN/prism_session.elf" \
-         "$INITRAMFS_TEST/ssh_idle.elf" "$INITRAMFS_TEST/scp_roundtrip.elf"; do
+         "$INITRAMFS_TEST/ssh_idle.elf" "$INITRAMFS_TEST/scp_roundtrip.elf" \
+         "$INITRAMFS_TEST/ssh_exec.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
-# The image with the identity key at /keys/id_ed25519 and the splash the
-# prism session draws (test_prism_boot.sh packs it the same way).
+# The guest's known_hosts: the server's host key, and for the refusal the
+# user key's public half under the same host name.
+HOST_PUB="$WORK/sshd/host_ed25519.pub"
+[ -f "$HOST_PUB" ] || { echo "FAIL: sshd's host key has no public half: $HOST_PUB"; exit 1; }
+awk -v host="[10.0.2.2]:$SSH_PORT" '{print host, $1, $2}' "$HOST_PUB" > "$WORK/known_hosts"
+awk -v host="[10.0.2.2]:$SSH_PORT" '{print host, $1, $2}' "$SSH_KEY.pub" > "$WORK/known_hosts_changed"
+
+# The image with the identity key at /keys/id_ed25519, the guest's
+# known_hosts, and the splash the prism session draws (test_prism_boot.sh
+# packs it the same way).
 INDIUM_DIR="$PROJECTS_DIR/indium"
 python3 "$INDIUM_DIR/tools/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SSH_KEY:/keys/id_ed25519" \
+    --file "$WORK/known_hosts:/home/guest/.ssh/known_hosts" \
+    --file "$WORK/known_hosts_changed:/home/guest/.ssh/known_hosts_changed" \
     --file "$WORK/indium.xrgb:/usr/share/indium/indium.xrgb" \
     --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
@@ -215,7 +237,41 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS (run): /bin/ssh handshake and command round-trip at 10.0.2.2:$SSH_PORT"
 fi
 
-# --- boot 2: /bin/scp copies a file each way ------------------------------
+# --- boot 2: a program runs remote commands through ssh.harland.exec -----
+if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "-- run=/test/ssh_exec $SSH_PORT $SSH_USER" > "$WORK/esp/harland/cmdline"
+    EXEC_LOG="$WORK/exec.log"
+    echo "--- boot: run /test/ssh_exec $SSH_PORT $SSH_USER"
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        -device intel-iommu,intremap=on,eim=on \
+        -device "$NIC_DEV" -netdev user,id=net0 \
+        -display none -no-reboot -monitor none \
+        -serial "file:$EXEC_LOG" \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" >"$WORK/qemu-exec.err" 2>&1
+    qrc=$?
+    exec_fail() { echo "FAIL (exec): $*" >&2; rc=1; }
+    grep -a '^\[ssh_exec\]' "$EXEC_LOG" | tr -d '\r'
+    grep -aqF '[ssh_exec] PASS' "$EXEC_LOG" \
+        || exec_fail "ssh_exec did not pass"
+    grep -aqF '[init] run /test/ssh_exec exited 0' "$EXEC_LOG" \
+        || exec_fail "init did not report /test/ssh_exec's exit 0"
+    grep -aqE 'KERNEL PANIC|!!! EXCEPTION !!!' "$EXEC_LOG" \
+        && exec_fail "kernel exception or panic on the serial console"
+    grep -aqF '[fault]' "$EXEC_LOG" && exec_fail "a process faulted"
+    if [ "$qrc" -eq 124 ]; then exec_fail "the boot did not power off within ${TIMEOUT}s"; fi
+    if [ "$qrc" -ne 0 ]; then exec_fail "QEMU exited $qrc"; fi
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS (exec): a remote command's environment, stdin, stdout and exit status round-tripped through ssh.harland.exec, and an unknown and a changed host key were refused"
+    else
+        echo "----- serial tail (exec) -----"
+        tail -c 3000 "$EXEC_LOG" 2>/dev/null | tr -d '\r'
+        echo
+    fi
+fi
+
+# --- boot 3: /bin/scp copies a file each way ------------------------------
 if [ "$rc" -eq 0 ]; then
     SCP_REMOTE="$WORK/sshd/scp_uploaded"
     printf '%s\n' "-- run=/test/scp_roundtrip $SSH_PORT $SSH_USER $SCP_REMOTE" > "$WORK/esp/harland/cmdline"
@@ -252,7 +308,7 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
-# --- boot 3: /bin/ssh idles on a pty without spinning ---------------------
+# --- boot 4: /bin/ssh idles on a pty without spinning ---------------------
 if [ "$rc" -eq 0 ]; then
     printf '%s\n' "-- run=/test/ssh_idle $SSH_PORT $SSH_USER" > "$WORK/esp/harland/cmdline"
     IDLE_LOG="$WORK/idle.log"
@@ -286,7 +342,7 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
-# --- boot 4: a prismterm runs the same binary ----------------------------
+# --- boot 5: a prismterm runs the same binary ----------------------------
 if [ "$rc" -eq 0 ]; then
     printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
     echo "--- boot: prism session, /bin/ssh in the terminal"

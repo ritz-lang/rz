@@ -1,0 +1,254 @@
+# projects/ssh/test/test_exec.ritz - lib/exec.ritz against the in-process server
+#
+# The socket the exec session runs over is ssh.server's Server behind a
+# fake stream: it says `$ <command>` when the command starts, echoes stdin
+# as `cat` would and exits with a fixed status when stdin ends. Every test
+# is hermetic: the host key, the user key and the known_hosts text are made
+# here.
+
+import ritzlib.ct { ct_eq }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.agent { NoAgent }
+import ssh.cli { TtyRequest }
+import ssh.config_scan { StrictHostKeyChecking }
+import ssh.exec { EnvVar, ExecCommand, ExecError, ExecIo, ExecSession, exec_start }
+import ssh.host_check { KnownHosts }
+import ssh.keyfile { Ed25519Key }
+import ssh.known_hosts_write { HostKey, Layout }
+import ssh.secret { Secret }
+import ssh.scp_transfer { Transfer }
+import ssh.server.server { Accounts, Server, ServerEvent, serve }
+import ssh.socket { SocketStream, Wake }
+import ssh.target { Target }
+import ssh.terminal { Tty, TtyError }
+import ssh.userauth { AuthIdentity }
+
+import test.support.kex_server { FixedRng }
+
+const USER: StrView = "alice"
+const HOST: StrView = "server.test"
+const PORT: i64 = 2222
+const HOST_SEED: u8 = 7
+const OTHER_HOST_SEED: u8 = 8
+const USER_SEED: u8 = 3
+const EXIT_STATUS: i32 = 3
+# Empty receives in a row after which the fake server hangs up, so a
+# session that waits for something never sent fails instead of spinning.
+const MAX_IDLE_RECEIVES: i64 = 64
+
+# One account, `alice`, holding the key of USER_SEED.
+struct OneAccount
+    key: Vec<u8>
+
+impl Accounts for OneAccount
+    fn authorizes(self: @&OneAccount, user: StrView, key_blob: [u8]) -> bool
+        user.eq(USER) and ct_eq(key_blob.as_strview(), span_from_vec<u8>(@self.key).as_strview())
+
+# A prompt nobody answers.
+struct SilentTty
+
+impl Tty for SilentTty
+    fn show(self: @&SilentTty, _text: StrView)
+        pass
+
+    fn read_line(self: @&SilentTty, _prompt: StrView, _echo: bool) -> Result<Secret, TtyError>
+        Err(TtyError.NotATerminal)
+
+# The in-process server as a byte stream. `quiet` receives report
+# Errno.Again before any byte arrives, as a Harland socket does when its
+# read deadline passes on a quiet connection.
+struct ServerSocket
+    server: Server<FixedRng, OneAccount>
+    pending: Vec<u8>            # server output not yet received
+    quiet: i64
+    idle: i64                   # empty receives in a row
+
+impl ServerSocket
+    # Run the server over what it was fed and play the remote program.
+    fn serve_events(self: @&ServerSocket)
+        match self.server.advance()
+            Ok(_) => pass
+            Err(_) => return
+        loop
+            let event: ServerEvent = match self.server.next()
+                Some(value) => value
+                None => return
+            match event
+                Exec(command, _) =>
+                    var line: String = string_new()
+                    format_into(@&line, "$ {command.as_view()}\n")
+                    self.server.write(span_from_strview(line.as_view())).unwrap()
+                Input(data) => self.server.write(span_from_vec<u8>(@data)).unwrap()
+                InputClosed => self.server.exit(EXIT_STATUS).unwrap()
+                _ => pass
+
+impl SocketStream for ServerSocket
+    fn recv_into(self: @&ServerSocket, buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>
+        if self.quiet > 0
+            self.quiet -= 1
+            return Err(Errno.Again)
+        let more: Vec<u8> = self.server.take_output()
+        self.pending.push_span(span_from_vec<u8>(@more))
+        if self.pending.len() == 0
+            self.idle += 1
+            if self.server.closed() or self.idle > MAX_IDLE_RECEIVES
+                return Ok(0)
+            return Err(Errno.Again)
+        self.idle = 0
+        let count: i64 = if self.pending.len() < max then self.pending.len() else max
+        for i in 0..count
+            buf.push(self.pending[i])
+        for _ in 0..count
+            self.pending.remove(0)
+        Ok(count)
+
+    fn recv_within(self: @&ServerSocket, buf: @&Vec<u8>, max: i64, _wait_ms: i32,
+                   _watch: Wake) -> Result<i64, Errno>
+        self.recv_into(buf, max)
+
+    fn send_all(self: @&ServerSocket, data: Span<u8>) -> Result<i64, Errno>
+        self.server.feed(data)
+        self.serve_events()
+        Ok(data.len)
+
+    fn close(self: @&ServerSocket)
+        pass
+
+type TestExec = ExecSession<ServerSocket, FixedRng, NoAgent, SilentTty>
+
+fn host_key(seed: u8) -> Ed25519Key
+    Ed25519Key.from_seed([seed; 32], "host")
+
+fn user_key() -> Ed25519Key
+    Ed25519Key.from_seed([USER_SEED; 32], "user")
+
+fn server_socket(quiet: i64) -> ServerSocket
+    let account: OneAccount = OneAccount { key: user_key().public_blob().unwrap() }
+    ServerSocket {
+        server: serve(FixedRng { next: 50 }, host_key(HOST_SEED), account).unwrap(),
+        pending: vec_new<u8>(),
+        quiet: quiet,
+        idle: 0
+    }
+
+# known_hosts naming the key of `seed` for HOST:PORT.
+fn known_hosts_with(seed: u8) -> KnownHosts
+    let blob: Vec<u8> = host_key(seed).public_blob().unwrap()
+    let entry: HostKey = HostKey {
+        host: HOST,
+        port: PORT,
+        key_type: "ssh-ed25519",
+        key: span_from_vec<u8>(@blob),
+        comment: ""
+    }
+    KnownHosts.from_text(entry.render(Layout.Plain))
+
+# HOST:PORT as alice, publickey only and never prompting.
+fn target() -> Target
+    Target {
+        host: HOST,
+        port: PORT,
+        user: USER,
+        known_hosts: string_from("/nonexistent/known_hosts"),
+        checking: StrictHostKeyChecking.Ask,
+        batch: true,
+        identity_files: vec_new<StrView>(),
+        identities_only: true,
+        preferred_authentications: Some("publickey"),
+        password_prompts: None,
+        tty: TtyRequest.Never,
+        verbosity: 0
+    }
+
+fn alice_keys() -> Vec<AuthIdentity>
+    var keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    keys.push(AuthIdentity.from_key(user_key()).unwrap())
+    keys
+
+fn start(quiet: i64, known: KnownHosts, command: StrView) -> Result<TestExec, ExecError>
+    let t: Target = target()
+    var env: Vec<EnvVar> = vec_new<EnvVar>()
+    env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
+    let io = ExecIo<ServerSocket, FixedRng, NoAgent, SilentTty> {
+        socket: server_socket(quiet),
+        rng: FixedRng { next: 1 },
+        agent: NoAgent {},
+        tty: SilentTty {}
+    }
+    let run: ExecCommand = ExecCommand { line: command, env: span_from_vec<EnvVar>(@env) }
+    exec_start(io, @t, known, alice_keys(), run)
+
+# Everything the command wrote to stdout, read in small pieces.
+[[test_helper]]
+fn read_all(exec: @&TestExec) -> String
+    var out: String = string_new()
+    var chunk: [4]u8 = [0; 4]
+    loop
+        let n: i64 = exec.read(span_of_bytes<[4]u8>(@&chunk)).unwrap()
+        if n == 0
+            return out
+        for i in 0..n
+            out.push(chunk[i])
+
+# The refusal's text, or "" when `result` is not a refused host key.
+fn host_key_refusal(result: Result<TestExec, ExecError>) -> String
+    match result
+        Ok(_) => string_new()
+        Err(error) =>
+            match error
+                Connect(refused) => refused.describe()
+                _ => string_new()
+
+[[test]]
+fn test_exec_runs_the_command_over_its_stdin_to_its_exit_status() -> i32
+    var exec: TestExec = start(0, known_hosts_with(HOST_SEED), "cat").unwrap()
+    exec.write_all(span_from_strview("hello")).unwrap()
+    let status: i32 = exec.finish().unwrap()
+    assert status == EXIT_STATUS, "finish returns the command's exit status"
+    let out: String = read_all(@&exec)
+    assert out.as_view().eq("$ cat\nhello"), "stdout is the command line, then stdin echoed"
+    0
+
+[[test]]
+fn test_exec_waits_through_receives_that_find_nothing() -> i32
+    var exec: TestExec = start(5, known_hosts_with(HOST_SEED), "cat").unwrap()
+    exec.write_all(span_from_strview("x")).unwrap()
+    assert exec.finish().unwrap() == EXIT_STATUS, "a quiet socket is not a lost one"
+    0
+
+[[test]]
+fn test_exec_refuses_a_host_key_known_hosts_does_not_hold() -> i32
+    let text: String = host_key_refusal(start(0, KnownHosts.from_text(string_new()), "cat"))
+    let expected: StrView = "Host key verification failed.\n"
+    assert text.as_view().eq(expected), "an unknown key is refused when nobody can be asked"
+    0
+
+[[test]]
+fn test_exec_refuses_a_changed_host_key() -> i32
+    let text: String = host_key_refusal(start(0, known_hosts_with(OTHER_HOST_SEED), "cat"))
+    let warning: StrView = "REMOTE HOST IDENTIFICATION HAS CHANGED"
+    assert text.as_view().contains(warning), "a key other than the recorded one is refused"
+    assert text.as_view().contains("[server.test]:2222"), "the warning names the host"
+    0
+
+[[test]]
+fn test_exec_run_transfer_fails_on_a_reply_scp_does_not_send() -> i32
+    var exec: TestExec = start(0, known_hosts_with(HOST_SEED), "scp -t /tmp").unwrap()
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(string_from("test/fixtures/keys/ed25519_none"))
+    match exec.run_transfer(Transfer.upload(paths, false))
+        Ok(_) =>
+            assert false, "a reply that is not an scp acknowledgement ends the transfer"
+        Err(error) =>
+            match error
+                Transfer(_) => pass
+                _ =>
+                    assert false, "the failure is the transfer's"
+    0
