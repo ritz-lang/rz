@@ -7,7 +7,7 @@ import ritzlib.strview { StrView }
 
 import broker.registry { AppEntry, Registry, parse_registry }
 import broker.session {
-    AfterExit, GpuDenied, GpuGrantError, LaunchError, LaunchReply, Session,
+    AfterExit, ForceQuitError, GpuDenied, GpuGrantError, LaunchError, LaunchReply, Session,
     SessionError,
 }
 import protocol.control { GpuAnswer, GpuRefusal }
@@ -971,4 +971,105 @@ fn test_session_gpu_is_no_launch() -> i32
                 _ =>
                     assert false, "NotALaunch"
     assert s.io().gpu_grant_count() == 0, "submit grants nothing: the caller answers gpu"
+    0
+
+# ============================================================================
+# Force-quit from the WM
+# ============================================================================
+
+# The standard session, pids 100 (the WM), 101 (the terminal) and 102 (the
+# launcher), with doom launched by the WM as pid 103.
+[[test_helper]]
+fn session_running_doom() -> Session<MockIo>
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "launch doom")
+        Ok(reply) =>
+            assert reply.pid == 103, "doom's pid"
+        Err(_) =>
+            assert false, "the WM launches doom"
+    s
+
+[[test]]
+fn test_session_force_quit_from_the_wm_tears_the_app_down() -> i32
+    var s: Session<MockIo> = session_running_doom()
+    match s.force_quit(100, 103)
+        Ok(next) =>
+            match next
+                AfterExit.Continue => pass
+                AfterExit.LoggedOut =>
+                    assert false, "the terminal still keeps the login"
+        Err(_) =>
+            assert false, "the WM may force-quit an app the session launched"
+    assert s.child(103).is_none(), "doom is forgotten"
+    assert s.child_count() == 3, "the session's own processes remain"
+    assert s.io().revoke_count() == 1, "its connection was revoked"
+    assert s.io().revoked_at(0) == 4, "doom's connection"
+    assert s.io().kill_count() == 1, "it was stopped"
+    assert s.io().killed_at(0) == 103, "doom's pid"
+    assert s.io().reap_count() == 1, "it was reaped"
+    assert s.io().reaped_at(0) == 103, "doom's pid"
+    0
+
+[[test]]
+fn test_session_force_quit_of_the_last_user_app_ends_the_login() -> i32
+    var s: Session<MockIo> = session_running_doom()
+    match s.force_quit(100, 101)
+        Ok(next) =>
+            match next
+                AfterExit.Continue => pass
+                AfterExit.LoggedOut =>
+                    assert false, "doom still keeps the login"
+        Err(_) =>
+            assert false, "the terminal was launched by the session"
+    match s.force_quit(100, 103)
+        Ok(next) =>
+            match next
+                AfterExit.LoggedOut => pass
+                AfterExit.Continue =>
+                    assert false, "no user's app is left"
+        Err(_) =>
+            assert false, "doom was launched by the session"
+    0
+
+[[test]]
+fn test_session_force_quit_refuses_a_pid_it_did_not_launch() -> i32
+    var s: Session<MockIo> = session_running_doom()
+    match s.force_quit(100, 999)
+        Ok(_) =>
+            assert false, "999 is no child of the session"
+        Err(e) =>
+            match e
+                ForceQuitError.NotLaunched(pid) =>
+                    assert pid == 999, "the pid"
+                _ =>
+                    assert false, "the error is NotLaunched"
+            assert e.describe().eq("pid 999 is not a program this session launched"), "the reason"
+    assert s.io().kill_count() == 0, "nothing was stopped"
+    assert s.child_count() == 4, "every child remains"
+    0
+
+[[test]]
+fn test_session_force_quit_refuses_a_sender_that_is_not_the_wm() -> i32
+    var s: Session<MockIo> = session_running_doom()
+    let senders: [3]i32 = [101, 103, 999]
+    for sender in senders
+        match s.force_quit(sender, 103)
+            Ok(_) =>
+                assert false, "only the WM may force-quit"
+            Err(e) =>
+                match e
+                    ForceQuitError.NotTheWm(pid) =>
+                        assert pid == sender, "the sender"
+                    _ =>
+                        assert false, "the error is NotTheWm"
+    match s.force_quit(101, 103)
+        Ok(_) => pass
+        Err(e) =>
+            assert e.describe().eq("pid 101 is not the window manager"), "the reason"
+    assert s.io().kill_count() == 0, "nothing was stopped"
+    assert s.child(103).is_some(), "doom still runs"
     0

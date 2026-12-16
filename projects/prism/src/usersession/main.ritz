@@ -16,7 +16,8 @@
 # that line, which locks the display until the account's password is typed
 # into the trusted prompt. There the GPU passes to no child at spawn: a
 # program asks for it on its control line (`gpu`), and gets a copy when the
-# registry lists `gpu` for its app. On the text console (--console) it runs
+# registry lists `gpu` for its app. The WM may `force-quit` a program the
+# session launched, which it tears down as if it had exited. On the text console (--console) it runs
 # rzsh on the console it inherited.
 #
 # The login ends when the last of the user's programs exits: the session
@@ -129,7 +130,9 @@ fn run_prism() -> i32
             eprint("session: cannot start: {e.describe().as_view()}\n")
             return EXIT_FAILED
     loop
-        serve_control(@&session)
+        match serve_control(@&session)
+            AfterExit.Continue => pass
+            AfterExit.LoggedOut => return 0
         match session.poll_exit()
             Some(pid) =>
                 match session.after_exit(pid)
@@ -142,39 +145,58 @@ fn run_prism() -> i32
                         return EXIT_FAILED
             None => sleep_ms(POLL_MS)
 
-# Start what the session's processes have asked for, up to CONTROL_BATCH
-# requests.
-fn serve_control(session: @&Session<ProcessIo>)
+# Do what the session's processes have asked for, up to CONTROL_BATCH
+# requests: LoggedOut when a force-quit took the last user's app.
+fn serve_control(session: @&Session<ProcessIo>) -> AfterExit
     var msg: Message = Message.new(MSG_CONTROL)
     for _ in 0..CONTROL_BATCH
         match session.io().control_message(@&msg)
-            Some(m) => answer_control(session, m)
-            None => return
+            Some(m) =>
+                match answer_control(session, m)
+                    AfterExit.Continue => pass
+                    AfterExit.LoggedOut => return AfterExit.LoggedOut
+            None => return AfterExit.Continue
+    AfterExit.Continue
 
-# Do what `message` asks: lock the session, or start a program; or say
-# why not.
-fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage)
+# Do what `message` asks: lock the session, start or force-quit a program;
+# or say why not. LoggedOut when the force-quit took the last user's app.
+fn answer_control(session: @&Session<ProcessIo>, message: ControlMessage) -> AfterExit
     let pid: i32 = message.pid
     let text: StrView = match message.request
         Ok(t) => t
         Err(refusal) =>
             let why: String = refusal.describe()
             print("session: control request from {pid} refused: {why.as_view()}\n")
-            return
+            return AfterExit.Continue
     let request: ControlRequest = match session.check(pid, text)
         Ok(r) => r
         Err(e) =>
             refused(pid, e)
-            return
+            return AfterExit.Continue
     if request.is_lock()
         lock(session)
-        return
+        return AfterExit.Continue
     if request.is_gpu()
         give_gpu(session, pid)
-        return
+        return AfterExit.Continue
+    match request.force_quit_target()
+        Some(target) => return force_quit(session, pid, target)
+        None => pass
     match session.launch(request)
         Ok(reply) => report_launch(session, reply.pid, text)
         Err(e) => refused(pid, e)
+    AfterExit.Continue
+
+# Stop the program `target` for the WM `pid`, or say why not.
+fn force_quit(session: @&Session<ProcessIo>, pid: i32, target: i32) -> AfterExit
+    match session.force_quit(pid, target)
+        Ok(next) =>
+            print("session: force-quit pid {target} for pid {pid}\n")
+            next
+        Err(e) =>
+            let why: String = e.describe()
+            print("session: force-quit from {pid} refused: {why.as_view()}\n")
+            AfterExit.Continue
 
 fn report_launch(session: @&Session<ProcessIo>, pid: i32, text: StrView)
     match session.child(pid)
