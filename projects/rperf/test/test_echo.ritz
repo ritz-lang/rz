@@ -1,0 +1,163 @@
+# Host tests of lib.echo: the reply a queue-owning UDP server builds in place.
+
+import driver_abi.link { NetInfo }
+import nic.loopback { LoopNic }
+import lib.echo { Echo, EchoTally, udp_echo, echo_burst, echo_tally }
+
+const PORT: u16 = 5201
+
+var g_frame: [128]u8
+var g_out: [128]u8
+
+# A UDP/IPv4 frame 52:54:00:00:00:02 -> 52:54:00:12:34:56, 10.0.2.2:40000
+# -> 10.0.2.15:`dst_port`, `payload` bytes of 0xAB, header checksum
+# filled, UDP checksum 0x1234 (not checked by the echo).
+fn build(dst_port: u16, payload: i64) -> [u8]
+    let f: [u8] = @g_frame
+    for i in 0..128
+        f[i] = 0
+    let eth: [14]u8 = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x52, 0x54, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00]
+    for i in 0..14
+        f[i] = eth[i]
+    let total: i64 = 20 + 8 + payload
+    let ip: [20]u8 = [0x45, 0, (total >> 8) as u8, (total & 0xFF) as u8, 0, 1, 0x40, 0, 64, 17, 0, 0, 10, 0, 2, 2, 10, 0, 2, 15]
+    for i in 0..20
+        f[14 + i] = ip[i]
+    f[34] = (40000 >> 8) as u8
+    f[35] = (40000 & 0xFF) as u8
+    f[36] = (dst_port >> 8) as u8
+    f[37] = (dst_port & 0xFF) as u8
+    f[38] = ((8 + payload) >> 8) as u8
+    f[39] = ((8 + payload) & 0xFF) as u8
+    f[40] = 0x12
+    f[41] = 0x34
+    for i in 0..payload
+        f[42 + i] = 0xAB
+    f[0..14 + total]
+
+[[test]]
+fn test_udp_echo_swaps_both_ends_and_keeps_the_rest() -> i32
+    let frame = build(PORT, 16)
+    match udp_echo(frame, PORT, @g_out)
+        Echo.Reply(n) =>
+            assert n == 58, "the whole frame"
+            assert g_out[0] == 0x52 and g_out[5] == 0x02, "to the sender's MAC"
+            assert g_out[6] == 0x52 and g_out[11] == 0x56, "from the receiver's MAC"
+            assert g_out[26] == 10 and g_out[29] == 15, "from 10.0.2.15"
+            assert g_out[30] == 10 and g_out[33] == 2, "to 10.0.2.2"
+            assert g_out[34] == 0x14 and g_out[35] == 0x51, "from port 5201"
+            assert g_out[36] == 0x9C and g_out[37] == 0x40, "to port 40000"
+            assert g_out[40] == 0x12 and g_out[41] == 0x34, "the UDP checksum untouched"
+            assert g_out[42] == 0xAB and g_out[57] == 0xAB, "the payload"
+        _ =>
+            assert false, "a datagram to the port is answered"
+    0
+
+[[test]]
+fn test_udp_echo_stops_on_an_empty_datagram() -> i32
+    match udp_echo(build(PORT, 0), PORT, @g_out)
+        Echo.Stop => pass
+        _ =>
+            assert false, "the client's empty datagram ends the run"
+    0
+
+[[test]]
+fn test_udp_echo_leaves_other_ports_and_protocols_alone() -> i32
+    match udp_echo(build(PORT + 1, 16), PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "another port is foreign"
+    let tcp = build(PORT, 16)
+    tcp[23] = 6
+    match udp_echo(tcp, PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "TCP is foreign"
+    let arp = build(PORT, 16)
+    arp[12] = 0x08
+    arp[13] = 0x06
+    match udp_echo(arp, PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "ARP is foreign"
+    0
+
+[[test]]
+fn test_udp_echo_refuses_fragments_and_inconsistent_lengths() -> i32
+    let frag = build(PORT, 16)
+    frag[20] = 0x20
+    match udp_echo(frag, PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "a first fragment is foreign"
+    let long_udp = build(PORT, 16)
+    long_udp[39] = 200
+    match udp_echo(long_udp, PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "a UDP length past the IP datagram"
+    let short = build(PORT, 16)
+    match udp_echo(short[0..40], PORT, @g_out)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "a truncated frame"
+    let small: [8]u8 = [0; 8]
+    match udp_echo(build(PORT, 16), PORT, @small)
+        Echo.Foreign => pass
+        _ =>
+            assert false, "no room for the reply"
+    0
+
+var g_nic: LoopNic
+
+fn fresh_nic(tx_limit: u32) -> @&LoopNic
+    g_nic.init(NetInfo { mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }, tx_limit)
+    @&g_nic
+
+[[test]]
+fn test_echo_burst_answers_its_port_and_counts_the_rest() -> i32
+    let nic = fresh_nic(0)
+    assert nic.inject(build(PORT, 16)), "a request"
+    assert nic.inject(build(PORT + 1, 16)), "another port"
+    assert nic.inject(build(PORT, 32)), "a second request"
+    var tally: EchoTally = echo_tally()
+    assert echo_burst(nic, PORT, @&tally) == 3, "three frames"
+    assert tally.replies == 2, "both requests answered"
+    assert tally.foreign == 1, "the other port counted"
+    assert tally.unanswered == 0, "a buffer for each"
+    assert not tally.stopped, "no stop yet"
+    assert nic.wire_count() == 2, "two replies on the wire"
+    match nic.wire_take()
+        Some(reply) =>
+            assert reply.len == 58, "the first reply, whole"
+            assert reply[34] == 0x14 and reply[35] == 0x51, "from the port"
+        None =>
+            assert false, "a reply was sent"
+    assert nic.rx_out() == 0, "every RX buffer released"
+    assert nic.tx_held() == 0, "the foreign frame's TX buffer went back"
+    assert echo_burst(nic, PORT, @&tally) == 0, "nothing more"
+    0
+
+[[test]]
+fn test_echo_burst_stops_on_an_empty_datagram() -> i32
+    let nic = fresh_nic(0)
+    assert nic.inject(build(PORT, 0)), "the stop"
+    var tally: EchoTally = echo_tally()
+    assert echo_burst(nic, PORT, @&tally) == 1, "one frame"
+    assert tally.stopped, "stopped"
+    assert tally.replies == 0, "nothing answered"
+    assert nic.wire_count() == 0, "nothing sent"
+    assert nic.tx_held() == 0, "its TX buffer went back"
+    0
+
+[[test]]
+fn test_echo_burst_counts_a_request_with_no_tx_buffer() -> i32
+    let nic = fresh_nic(1)
+    assert nic.inject(build(PORT, 16)), "a request"
+    assert nic.inject(build(PORT, 16)), "a second, with the one buffer on the wire"
+    var tally: EchoTally = echo_tally()
+    assert echo_burst(nic, PORT, @&tally) == 2, "two frames"
+    assert tally.replies == 1, "the first answered"
+    assert tally.unanswered == 1, "the second had no buffer"
+    assert nic.rx_out() == 0, "both RX buffers released"
+    0

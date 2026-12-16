@@ -170,6 +170,15 @@ fn main() -> i32
         return 13
     if dma_runs_held(4) != 1 or dma_runs_held(2) != 1
         return 13
+    # 14: QueueGrant finds a run by its pid, device and first VA, and
+    # leaves it live
+    let found: DmaRun = match dma_run_at(2, NIC, BASE)
+        Some(x) => x
+        None => return 14
+    if found.pid != 2 or found.pages != 1 or dma_runs_held(2) != 1
+        return 14
+    if dma_run_at(3, NIC, BASE).is_some() or dma_run_at(2, BLK, BASE).is_some() or dma_run_at(2, NIC, BASE + P).is_some()
+        return 14
     0
 """
 

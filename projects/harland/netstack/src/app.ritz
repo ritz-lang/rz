@@ -24,6 +24,7 @@ import net_abi.app {
 }
 import driver_abi.wait { APP_EXCHANGE_CAP }
 import netstack.ipv4 { DHCP_SERVER_PORT, DHCP_CLIENT_PORT }
+import netstack.steered { SteeredClass, steered_none }
 import netstack.tcp.conn { Keepalive }
 
 # AppDesc.status values of an EV_ERROR.
@@ -79,6 +80,7 @@ pub struct AppPorts
     next_handle: [APP_ATTACH_CAP]u32     # the next handle of each attachment
     scope: [APP_ATTACH_CAP]u32           # each attachment's port space: 0 the host's
     rng: u32                         # port-0 start points: seeded by netd
+    steered: SteeredClass            # ports port 0 must not assign
 
 impl AppPorts
     pub fn init(self: @&AppPorts, seed: u32)
@@ -88,6 +90,21 @@ impl AppPorts
             self.next_handle[a] = 1
             self.scope[a] = 0
         self.rng = seed
+        self.steered = steered_none()
+
+    # From now on the host binds no port equal to `port` modulo `len`, by
+    # name or as port 0's pick: the NIC steers those away from this stack.
+    # A bridge port's own space is not the NIC's, and keeps them.
+    pub fn avoid_class(self: @&AppPorts, port: u16, len: u16)
+        self.steered = SteeredClass { port: port, len: len }
+
+    # Every port is the host's again.
+    pub fn steer_none(self: @&AppPorts)
+        self.steered = steered_none()
+
+    # True when the NIC steers `port` away from this stack.
+    pub fn steers(self: @AppPorts, port: u16) -> bool
+        self.steered.holds(port)
 
     # A new attachment in slot `att`: no endpoints, handles from 1. A
     # restart into a reused slot inherits nothing.
@@ -132,6 +149,8 @@ impl AppPorts
             return Err(BindError.Exist)
         let scope: u32 = self.scope[att]
         if port != 0 and self.owner_in(scope, port).is_some()
+            return Err(BindError.Exist)
+        if port != 0 and scope == 0 and self.steered.holds(port)
             return Err(BindError.Exist)
         if self.live_count(att) >= MAX_ENDPOINTS
             return Err(BindError.NFile)
@@ -210,7 +229,7 @@ impl AppPorts
         var i: u32 = 0
         while i < span
             let p: u16 = (APP_PORT_EPHEMERAL_MIN as u32 + (start + i) % span) as u16
-            if self.owner_in(scope, p).is_none()
+            if self.owner_in(scope, p).is_none() and not self.steered.holds(p)
                 return Some(p)
             i += 1
         None
@@ -240,6 +259,8 @@ pub enum AppReq
     # APP_PUBLISH: the desc's addr is the bridge port, its payload an
     # AppPublishReq.
     Publish(u32, u16)                # id, host port
+    # APP_QUEUE: the spare queue pair, with flows to the port steered to it.
+    Queue(u32, u16)                  # id, port
     Inval(u32)                       # id: a reply kind whose fields are wrong
     BadF(u32)                        # id: a close of handle 0
     Bad                              # not dispatched: no kind, no id, or a status
@@ -303,6 +324,10 @@ pub fn app_request(d: AppDesc) -> AppReq
             if not fields_ok or d.length != APP_PUBLISH_BYTES
                 return AppReq.Inval(d.id)
             AppReq.Publish(d.id, d.port)
+        APP_QUEUE =>
+            if d.handle != 0 or d.length != 0 or d.port == 0 or d.family != APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Queue(d.id, d.port)
         _ => AppReq.Bad
 
 # The little-endian u32 at `at`; the caller has checked the length.

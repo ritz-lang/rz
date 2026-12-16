@@ -632,6 +632,7 @@ pre-flag-day draft. The live values are `DrvIrqWait` `0x801`,
 | 227 | `ShmMap` | `CAP_TYPE_SHM` | Map a shared-memory object (frame rings) |
 | `0x809` | `DeviceAssign` | `CAP_TYPE_DEVICE` (ASSIGN) | Take the ring NIC as its owner: from a frozen owner whole (its DMA runs at the same addresses, no reset), else once the old owner is gone and the reset confirmed; grants the IRQ, MMIO windows, link and address pages ([SUPERVISOR.md](SUPERVISOR.md) §4.3) |
 | `0x80A` | `DeviceFreeze` | `CAP_TYPE_DEVICE` (ASSIGN) | The owner stops touching the device, so the next `DeviceAssign` takes it whole |
+| `0x80B` | `QueueGrant` | `CAP_TYPE_IRQ` owner and `CAP_TYPE_MMIO` (caller); `CAP_TYPE_QUEUE` (ASSIGN, target) | The device's owner lends a process one queue pair: up to 8 of its DMA runs of the device, none lent already, mapped in the target at the same VA (`PTE_DEVICE`), and that device's doorbell window (not the MSI-X table or queue registers) in its MMIO window; returns the doorbells' VA. Revoked, the target told to exit, before the owner exits, quiesces, hands the device over or frees a shared run ([NETWORK_FASTPATH.md](NETWORK_FASTPATH.md) §2) |
 
 **IRQ acknowledgement is not a syscall.** The kernel owns the IDT and sends
 the LAPIC EOI itself; a driver never acknowledges an interrupt.

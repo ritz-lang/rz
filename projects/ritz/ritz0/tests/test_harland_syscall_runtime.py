@@ -110,6 +110,8 @@ AREAS = {
     "gpu": ["sys_gpu_submit_handler", "sys_gpu_map_handler"],
     # DeviceAssign (0x809): a DEVICE holder takes the NIC.
     "device": ["sys_device_assign_handler", "sys_device_freeze_handler"],
+    # QueueGrant (0x80B): the NIC's owner lends a queue pair to a QUEUE holder.
+    "queue": ["sys_queue_grant_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -358,8 +360,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E); 128 with WaitAny
     # (0x210, a wait on a set of children); 130 with Unlinkat and Symlinkat
     # (0x11F, 0x120); 131 with BlockHeaderRead (0xB12, the unlock client's
-    # header copies).
-    assert len(regs) == 131, regs
+    # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
+    # QUEUE holder).
+    assert len(regs) == 132, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

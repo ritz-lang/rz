@@ -56,6 +56,34 @@ and `NetSvc` and `AppWake` in `system/src/netsvc.ritz`.
   that owns a queue could point descriptors at its neighbours' buffers. Hardware with
   PASID (Intel Scalable IOV) fixes this, but we don't have any. So tier 2 is for
   first-party services, and anything untrusted gets a VF (IH-D5).
+- **How a queue is handed out:** the service holds a QUEUE capability with
+  ASSIGN, which svcd grants from its manifest (`kind = "queue"`,
+  `rights = ["assign"]`). netd calls `QueueGrant` (0x80B, ritzlib.driver
+  `queue_grant`) with the device's IRQ handle, its doorbell window's MMIO
+  handle and the DMA runs of one queue pair. The kernel maps those runs in the
+  service at netd's VAs, so ring addresses and IOVAs stay valid, and the
+  doorbell window in its MMIO window. If netd exits, quiesces or hands the NIC
+  over, or frees a shared run, the kernel unmaps the runs from the service and
+  tells the service to exit before any frame is freed.
+- **How a port is steered:** the service asks netd with `APP_QUEUE` (libnet
+  `net_queue`) for a port. netd brings a virtio-net with `VIRTIO_NET_F_MQ` and
+  `VIRTIO_NET_F_RSS` up with two queue pairs and keeps pair 1 back. Its RSS
+  key (`nic/src/rss.ritz`) makes the Toeplitz hash read only the destination
+  port, so each slot of the 128-slot indirection table is a class of ports,
+  those equal modulo 128. A grant points the port's slot at pair 1, which
+  steers its whole class: netd refuses a port whose class its own stack
+  uses (`EEXIST`), and draws none of its later ephemeral ports from it. The
+  EV_QUEUE reply carries the grant record (`nic.virtio` `lease_of`) the
+  service lays the pair out from. The pair is granted once per netd.
+- **The test:** `projects/rperf/tools/test_queue_boot.sh` boots svcd with
+  netd, `rperf -s --rr udp --queue -p 5201` on pair 1, and a plain rperf
+  server on 5202, on QEMU's virtio-net with `mq=on,rss=on` over a two-queue
+  tap. A multiqueue tap needs `CAP_NET_ADMIN`, so the rig runs in a rootless
+  runc container's user and network namespaces (runc is what AppArmor lets
+  an unprivileged user make those with). The host's rperf measures each
+  server in turn. The queue server must see no other port's frame and make
+  no system call between its first reply and the stop
+  (`/sys/proc/<pid>/syscalls`, less its own reads of it).
 - **The load balancer** Aaron described is tier 3: a VF with its own MAC
   and IP, its own RX/TX queues and MSI-X vector, polled from an isolated core
   (F5). Ideally it makes no system calls at all in the steady state.
@@ -114,7 +142,7 @@ Traffic between islands, or between an island and a native app, on the same mach
 ## 5. Hardware and test bed
 
 - **CI (QEMU, TCG, hermetic):**
-  - virtio-net multiqueue (`mq=on`) tests tier 2.
+  - virtio-net multiqueue (`mq=on,rss=on` on a two-queue tap) tests tier 2.
   - QEMU's `igb` (82576) with SR-IOV tests tier 3. It has 7 VFs and an `igbvf` driver, and QEMU 10.2
     on our hosts has it.
   - These runs prove the code works, not how fast it is.
@@ -172,6 +200,12 @@ the exchanges per second after it. Release builds of the OS image and rperf.
   lx runs on SVM only, which on an Intel host means TCG, so that row is a
   correctness check, not a performance number. A failed cell gives the
   error the run printed.
+- The tier 2 rows (`harland-linux-queue`, and `harland-linux-mq` beside it on
+  netd) come from one boot of `tools/test_queue_boot.sh`: QEMU's tap backend
+  with software RSS, UDP request/response only. Their host end is on the
+  tap's link, not behind slirp. No CPU is isolated for the queue server
+  yet (F5), so its busy poll can share a CPU with the server on netd, whose
+  row then shows the scheduler's tick.
 - skronk-2 is an EC2 c8i.12xlarge shared with other build jobs, so its tails
   (p99, p99.9) carry their noise.
 
@@ -188,6 +222,8 @@ the exchanges per second after it. Release builds of the OS image and rperf.
 | Harland native ↔ lx guest | 1g | Harland native → lx guest | skronk-2 (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 4689 / 7822 / 8844 (209 pps) | fail: No such device; timed out |
 | Harland native ↔ lx guest | 2g | lx guest → Harland native | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 2303 / 4499 / 5845 (389 pps) | 1501 / 2742 / 4889 (592 pps) |
 | Harland native ↔ lx guest | 2g | Harland native → lx guest | skronk (nested, tcg) | one guest: /bin/rperf and the Linux rperf under /bin/lx, through slirp (10.0.2.2) — correctness only | 0.02 | 2088 / 3844 / 6126 (462 pps) | fail: timed out |
+| Harland ↔ host Linux | 2 | host Linux → Harland | skronk (nested, kvm) | two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU: rperf on a queue pair of its own | — | — | 48 / 84 / 131 (19,175 pps) |
+| Harland ↔ host Linux | 1 | host Linux → Harland | skronk (nested, kvm) | two-queue tap in a rootless netns, virtio-net mq + RSS + IOMMU: rperf on netd, beside a busy-polling tier 2 server on an unisolated CPU | — | — | 10022 / 10146 / 10311 (99 pps) |
 <!-- rperf matrix: end -->
 
 ## 7. Decisions

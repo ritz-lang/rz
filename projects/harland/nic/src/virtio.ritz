@@ -17,15 +17,29 @@
 # front of it. VirtioNic.layout is the bring-up without registers, so
 # test/test_virtio.ritz drives the queues against a "device" that is stores
 # to the used ring; its doorbells are counted, not written.
+#
+# One queue pair is a VirtioPair: its rings, pools and everything the
+# packet path keeps, and the Queue trait. VirtioNic is pair 0 and the
+# device. Given the runs of a second pair and a control queue (MqDma), up()
+# also takes VIRTIO_NET_F_MQ, CTRL_VQ and RSS when the device offers them,
+# programs pair 1 with no interrupt and leaves its rings empty, and turns
+# RSS on with every flow on pair 0. steer() then sends one destination port
+# to pair 1 (nic.rss, NETWORK_FASTPATH.md section 2 tier 2), and the
+# process that owns pair 1 lays it out from its PairGrant and polls it.
 
 import driver_abi.boot { DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE }
 import driver_abi.dma { DMA_ALLOC_MAX }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features { VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo, virtio_features_hi, virtio_features_join }
 import virtio_abi.virtq { TX_SLOTS_MAX }
-import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
+import virtio_abi.virtq { Virtqueue, VringDesc, VringAvail, VringUsedElem, TxSlots, VIRTQ_MAX_SIZE, VRING_DESC_F_WRITE, VRING_DESC_F_NEXT, virtq_ring_bytes, virtq_init, virtq_desc_phys, virtq_avail_phys, virtq_used_phys, vq_alloc_desc, vq_free_desc, vq_get_desc, vq_submit, vq_get_used, vq_peek_used, tx_slots_init, tx_slots_take, tx_slots_post, tx_slots_release, vq_reclaim_tx }
 import netstack.checksum { inet_finish }
 import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, ipv6_all_nodes_mac }
+import nic.rss { Steering, SteerError, RSS_KEY_LEN, RSS_TABLE_LEN }
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le,
+    endian_write_u64_le,
+}
 import ritzlib.span
 
 # ============================================================================
@@ -169,7 +183,7 @@ pub fn rx_frame(buf: [u8], used_len: u32, hdr: u32) -> Result<[u8], RxBad>
 # is 1500, so a user-net peer stays a LAN segment.
 pub const VNET_DEFAULT_MTU: u32 = 1500
 
-pub fn net_info(mac: [6]u8, link_up: bool, device_mtu: Option<u16>) -> NetInfo
+pub fn virtio_link_info(mac: [6]u8, link_up: bool, device_mtu: Option<u16>) -> NetInfo
     var mtu: u32 = VNET_DEFAULT_MTU
     match device_mtu
         Some(m) =>
@@ -269,11 +283,21 @@ const STATUS_FAILED: u8 = 128
 
 const MSI_NO_VECTOR: u16 = 0xFFFF
 
-# virtio-net device configuration: mac[6], status u16, max pairs u16, mtu u16
+# virtio-net device configuration: mac[6], status u16, max pairs u16, mtu u16,
+# speed u32, duplex u8, rss_max_key_size u8, rss_max_indirection_table_length
+# u16, supported_hash_types u32
 const NET_CFG_MAC: u64 = 0
 const NET_CFG_STATUS: u64 = 6
+const NET_CFG_MAX_PAIRS: u64 = 8
 const NET_CFG_MTU: u64 = 10
+const NET_CFG_RSS_MAX_KEY: u64 = 17
+const NET_CFG_RSS_MAX_TABLE: u64 = 18
+const NET_CFG_HASH_TYPES: u64 = 20
 const NET_STATUS_LINK_UP: u16 = 1
+
+# The device configuration a driver that steers reads: through
+# supported_hash_types. A shorter window steers nothing.
+pub const NET_CFG_RSS_LEN: u32 = 24
 
 # Bit 0: the driver may leave a partial TCP checksum (NEEDS_CSUM).
 pub const VIRTIO_NET_F_CSUM: u64 = 1
@@ -282,13 +306,43 @@ pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 2
 const VIRTIO_NET_F_MTU: u64 = 0x8
 const VIRTIO_NET_F_MAC: u64 = 0x20
 const VIRTIO_NET_F_STATUS: u64 = 0x10000
+pub const VIRTIO_NET_F_CTRL_VQ: u64 = 0x20000              # bit 17: a control queue
+pub const VIRTIO_NET_F_MQ: u64 = 0x400000                  # bit 22: more than one queue pair
+pub const VIRTIO_NET_F_RSS: u64 = 0x1000000000000000       # bit 60: the device steers by RSS
+
+# What steering takes: a control queue to send the RSS configuration on,
+# the second pair, and RSS itself.
+const STEERING_FEATURES: u64 = VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ | VIRTIO_NET_F_RSS
+
+# supported_hash_types and the RSS configuration's hash_types (virtio 1.2
+# section 5.1.6.4.3): the flows nic.rss steers, TCP and UDP over IPv4.
+# Every other frame (ARP, ICMP, IPv6, a fragment) is unclassified and goes
+# to the unclassified queue, pair 0.
+pub const VIRTIO_NET_RSS_HASH_TYPE_TCPV4: u32 = 2
+pub const VIRTIO_NET_RSS_HASH_TYPE_UDPV4: u32 = 4
+const STEER_HASH_TYPES: u32 = VIRTIO_NET_RSS_HASH_TYPE_TCPV4 | VIRTIO_NET_RSS_HASH_TYPE_UDPV4
+
+# The control queue's command class and command for RSS (virtio 1.2
+# section 5.1.6.5.7), and the ack of a command the device took.
+const VIRTIO_NET_CTRL_MQ: u8 = 4
+const VIRTIO_NET_CTRL_MQ_RSS_CONFIG: u8 = 1
+const VIRTIO_NET_OK: u8 = 0
+
+# Pairs a steering device runs: pair 0 is netd's, pair 1 the granted one.
+pub const STEER_PAIRS: u16 = 2
+const GRANTED_PAIR: u16 = 1
 
 # virtio-net header flags (virtio 1.1 section 5.1.6).
 pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1
 pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2
 
-const RX_QUEUE: u16 = 0
-const TX_QUEUE: u16 = 1
+# Pair p's queues are 2p (RX) and 2p + 1 (TX); the control queue follows
+# the last pair the device has.
+fn rx_queue_of(pair: u16) -> u16
+    pair * 2
+
+fn tx_queue_of(pair: u16) -> u16
+    pair * 2 + 1
 
 # VRING_AVAIL_F_NO_INTERRUPT (virtio 1.1 section 2.6.7): the driver asks the
 # device not to interrupt on a used buffer. irq_mask sets it on both
@@ -317,6 +371,7 @@ pub struct VirtioRegs
     notify_len: u32
     notify_mult: u32
     device: u64
+    device_len: u32                  # the device config window's bytes
 
 # The MSI-X table indexes the kernel handed over (DriverBoot): config
 # changes, then each queue.
@@ -371,41 +426,70 @@ pub enum VirtioUpError
     Vector                           # an MSI-X vector read back NO_VECTOR
     Queue                            # a queue is missing or its doorbell is outside the window
     NeedsReset                       # DEVICE_NEEDS_RESET after DRIVER_OK
+    Steering(CtrlError)              # the first RSS configuration was not taken
 
 # What VirtioNic.up brought up, for netd's log: each queue's size and the
-# device's maximum, and whether the link is up.
+# device's maximum, and the pairs it runs (1, or STEER_PAIRS when it
+# steers).
 pub struct VirtioUp
     rx_num: u16
     rx_max: u16
     tx_num: u16
     tx_max: u16
+    pairs: u16
 
 # ============================================================================
-# The NIC
+# One queue pair
 # ============================================================================
 
-# Both device queues and their buffer pools. Queue 0 is RX, queue 1 TX.
-# RX descriptors are allocated once, one per RX buffer, and reposted as
-# they are released; TX descriptors come off the free list per buffer and
-# go back on it when the used ring returns them (vq_reclaim_tx).
-pub struct NetQueues
+# The runs netd allocates at bring-up for steering: the second pair's
+# rings, the control queue's rings, and one page for a command, its data
+# and its ack. The pair's buffer pools are allocated when it is granted.
+pub struct MqDma
+    rx_ring: DmaRun
+    tx_ring: DmaRun
+    ctrl_ring: DmaRun
+    ctrl_buf: DmaRun
+
+# The granted pair as the device was told of it: its rings, each queue's
+# size, and each doorbell's offset in the notify window.
+pub struct PairRings
+    rx_ring: DmaRun
+    tx_ring: DmaRun
+    rx_num: u16
+    tx_num: u16
+    rx_notify: u64
+    tx_notify: u64
+
+pub const CTRL_BUF_BYTES: u64 = 4096
+
+# Everything the owner of a granted pair needs to drive it: the pair's
+# runs (mapped at the same addresses in the owner), which pair it is, each
+# queue's size, each doorbell's offset in the notify window, and whether
+# the device finishes a TCP checksum.
+pub struct PairGrant
+    dma: VirtioDma
+    pair: u16
+    rx_num: u16
+    tx_num: u16
+    rx_notify: u64
+    tx_notify: u64
+    csum_offload: bool
+
+# One RX and TX queue pair and its buffer pools. RX descriptors are
+# allocated once, one per RX buffer, and reposted as they are released; TX
+# descriptors come off the free list per buffer and go back on it when the
+# used ring returns them (vq_reclaim_tx).
+pub struct VirtioPair
     rx: Virtqueue
     tx: Virtqueue
     rx_pool: Pool
     tx_pool: Pool
     tx_slots: TxSlots
     hdr: u32
-
-pub struct VirtioNic
-    q: NetQueues
-    regs: VirtioRegs                 # zero before up(): no registers (host tests)
-    features: u64
-    mac: [6]u8
-    mtu: Option<u16>
-    # The link record layout() was given; link() reads the status register
-    # instead once up() has mapped one.
-    info: NetInfo
-    # Each queue's doorbell: notify + queue_notify_off * notify_multiplier.
+    csum_offload: bool               # the device finishes a TCP checksum (VIRTIO_NET_F_CSUM)
+    # Each queue's doorbell: notify + queue_notify_off * notify_multiplier,
+    # 0 with no registers (host tests).
     rx_doorbell: u64
     tx_doorbell: u64
     # A buffer was reposted or submitted since the last kick.
@@ -418,10 +502,6 @@ pub struct VirtioNic
     tx_refused: u64                  # submits of a runt or overlong frame
     # Buffer b is handed out by tx_buffer and not yet sent or returned.
     tx_held: [TX_SLOTS_MAX]bool
-    # Group joins and leaves. The device's RX filter is all-multicast (see
-    # join_multicast), so these count the calls and write no register.
-    mc_joins: u64
-    mc_leaves: u64
     # The first received frame: the IOVA of the RX buffer the device wrote
     # it to, and its length (0 for none yet). netd logs it once, as
     # evidence of DMA into a granted page.
@@ -438,29 +518,27 @@ fn token_desc(t: u32) -> u16
 fn token_buf(t: u32) -> u32
     t >> 16
 
-impl VirtioNic
-    # The queues over `dma`, `rx_num` and `tx_num` descriptors (each at
-    # most VIRTQ_MAX_SIZE, the size ring_run_bytes covers), with the link
-    # record `info`; every RX buffer posted, nothing kicked yet. The rings
-    # are zeroed memory (a DrvDmaAlloc run is). up() calls it once the
-    # device has said its queue sizes; host tests call it alone.
-    pub fn layout(self: @&VirtioNic, dma: VirtioDma, rx_num: u16, tx_num: u16, info: NetInfo)
-        virtq_init(@self.q.rx, RX_QUEUE, rx_num, dma.rx_ring.virt, dma.rx_ring.iova)
-        virtq_init(@self.q.tx, TX_QUEUE, tx_num, dma.tx_ring.virt, dma.tx_ring.iova)
-        self.q.rx_pool = pool_of(dma.rx_pool, RX_BUFFERS)
-        self.q.tx_pool = pool_of(dma.tx_pool, TX_BUFFERS)
+impl VirtioPair
+    # Pair `pair`'s queues over `dma`, `rx_num` and `tx_num` descriptors
+    # (each at most VIRTQ_MAX_SIZE, the size ring_run_bytes covers), every
+    # RX buffer posted, nothing kicked yet. The rings are zeroed memory, or
+    # rings the device has been given and not yet a buffer on.
+    pub fn layout(self: @&VirtioPair, dma: VirtioDma, pair: u16, rx_num: u16, tx_num: u16)
+        virtq_init(@self.rx, rx_queue_of(pair), rx_num, dma.rx_ring.virt, dma.rx_ring.iova)
+        virtq_init(@self.tx, tx_queue_of(pair), tx_num, dma.tx_ring.virt, dma.tx_ring.iova)
+        self.rx_pool = pool_of(dma.rx_pool, RX_BUFFERS)
+        self.tx_pool = pool_of(dma.tx_pool, TX_BUFFERS)
         # Never more buffers in flight than the queue has descriptors.
         var tx_count: u32 = TX_BUFFERS
         if (tx_num as u32) < tx_count
             tx_count = tx_num as u32
-        tx_slots_init(@self.q.tx_slots, tx_count)
+        tx_slots_init(@self.tx_slots, tx_count)
         for b in 0..TX_SLOTS_MAX
             self.tx_held[b] = false
-        self.q.hdr = vnet_hdr_len(true)
-        self.info = info
-        self.mac = info.mac
-        # net_info already clamped it, so the link record round-trips.
-        self.mtu = Some(info.mtu as u16)
+        self.hdr = vnet_hdr_len(true)
+        self.csum_offload = false
+        self.rx_doorbell = 0
+        self.tx_doorbell = 0
         self.rx_due = false
         self.tx_due = false
         self.rx_kicks = 0
@@ -470,30 +548,456 @@ impl VirtioNic
         self.first_rx_iova = 0
         self.first_rx_len = 0
         var b: u32 = 0
-        while b < self.q.rx_pool.count
-            let d: i32 = vq_alloc_desc(@self.q.rx)
+        while b < self.rx_pool.count
+            let d: i32 = vq_alloc_desc(@self.rx)
             if d < 0
                 break
             self.rx_post(d as u16, b)
             b = b + 1
+
+    # A granted pair, laid out by its new owner over the notify window it
+    # mapped at `notify`: every RX buffer posted, and the first kick tells
+    # the device.
+    pub fn adopt(self: @&VirtioPair, g: PairGrant, notify: u64)
+        self.layout(g.dma, g.pair, g.rx_num, g.tx_num)
+        self.csum_offload = g.csum_offload
+        self.rx_doorbell = notify + g.rx_notify
+        self.tx_doorbell = notify + g.tx_notify
+
+    # Give RX buffer `b` to the device on descriptor `d`.
+    fn rx_post(self: @&VirtioPair, d: u16, b: u32)
+        let desc: *VringDesc = vq_get_desc(@self.rx, d)
+        desc.addr = pool_buf_iova(self.rx_pool, b)
+        desc.len = VNET_BUF_SIZE as u32
+        desc.flags = VRING_DESC_F_WRITE
+        desc.next = 0
+        vq_submit(@self.rx, d)
+        self.rx_due = true
+
+    # A TX buffer handed out and not sent goes back: its descriptor to the
+    # free list, its slot free. A descriptor no slot holds is left alone.
+    fn tx_unsent(self: @&VirtioPair, d: u16)
+        if tx_slots_release(@self.tx_slots, d)
+            vq_free_desc(@self.tx, d)
+
+    # The next completed RX buffer's frame, header stripped, in the buffer.
+    # A completion with no frame (RxBad) is counted and its buffer reposted
+    # at once; one whose id or address names no buffer is dropped. The
+    # caller has fenced since the device stored the used idx.
+    fn rx_one(self: @&VirtioPair) -> Option<RxFrame>
+        while true
+            let elem: VringUsedElem = match vq_peek_used(@self.rx)
+                Some(e) => e
+                None => return None
+            vq_get_used(@self.rx)
+            if elem.id >= self.rx.num as u32
+                # Names no descriptor: nothing to repost.
+                self.rx_dropped = self.rx_dropped + 1
+                continue
+            let d: u16 = elem.id as u16
+            let b: u32 = match pool_index_of(self.rx_pool, vq_get_desc(@self.rx, d).addr)
+                Some(x) => x
+                None =>
+                    self.rx_dropped = self.rx_dropped + 1
+                    continue
+            let raw: [u8] = pool_buf(self.rx_pool, b)
+            match rx_frame(raw, elem.len, self.hdr)
+                Ok(frame) =>
+                    if self.first_rx_len == 0
+                        self.first_rx_iova = pool_buf_iova(self.rx_pool, b)
+                        self.first_rx_len = frame.len as u32
+                    let trust: bool = rx_l4_csum(raw, self.hdr, frame)
+                    return Some(RxFrame { bytes: frame, token: token_of(d, b), csum_ok: trust })
+                Err(_) =>
+                    self.rx_dropped = self.rx_dropped + 1
+                    self.rx_post(d, b)
+
+    # Repost the frame's buffer on its descriptor; the next kick tells the
+    # device. A token that names no buffer is ignored.
+    fn rx_repost(self: @&VirtioPair, f: RxFrame)
+        let d: u16 = token_desc(f.token)
+        let b: u32 = token_buf(f.token)
+        if d >= self.rx.num or b >= self.rx_pool.count
+            return
+        self.rx_post(d, b)
+
+    # Write the virtio-net header in front of the frame and make the
+    # descriptor available. A checksum hint (csum_start not zero) is
+    # NEEDS_CSUM at that offset; anything else is a zero header, which is a
+    # full checksum already in the frame. A frame not at the buffer's
+    # start, a runt (shorter than an Ethernet header) or a frame past the
+    # buffer is not sent: the buffer goes back.
+    fn tx_post(self: @&VirtioPair, f: TxFrame)
+        let d: u16 = token_desc(f.token)
+        let b: u32 = token_buf(f.token)
+        if d >= self.tx.num or b >= self.tx_slots.count or not self.tx_held[b]
+            return
+        self.tx_held[b] = false
+        let buf: [u8] = pool_buf(self.tx_pool, b)
+        let room: i64 = buf.len - self.hdr as i64
+        let start: u64 = buf.ptr as u64 + self.hdr as u64
+        let runt: bool = f.bytes.len < ETH_HEADER_LEN as i64
+        if f.bytes.ptr as u64 != start or runt or f.bytes.len > room
+            self.tx_refused = self.tx_refused + 1
+            self.tx_unsent(d)
+            return
+        vnet_hdr_store(buf[0..self.hdr as i64], f.csum_start, f.csum_off)
+        let desc: *VringDesc = vq_get_desc(@self.tx, d)
+        desc.addr = pool_buf_iova(self.tx_pool, b)
+        desc.len = self.hdr + f.bytes.len as u32
+        desc.flags = 0
+        desc.next = 0
+        vq_submit(@self.tx, d)
+        self.tx_due = true
+
+impl Queue for VirtioPair
+    # Up to frames.len completed RX frames, after one fence: the used idx
+    # the device stored is read before its elements.
+    fn rx_burst(self: @&VirtioPair, frames: [RxFrame]) -> i64
+        fence()
+        for i in 0..frames.len
+            match self.rx_one()
+                Some(f) => frames[i] = f
+                None => return i
+        frames.len
+
+    fn rx_release(self: @&VirtioPair, frames: [RxFrame])
+        for f in frames
+            self.rx_repost(f)
+
+    # Reclaim what the device has sent, then a free buffer on a free
+    # descriptor, or None with every buffer in flight. The buffer is
+    # recorded busy on that descriptor now, so it is not handed out again
+    # before the device returns it.
+    fn tx_buffer(self: @&VirtioPair) -> Option<TxFrame>
+        fence()
+        vq_reclaim_tx(@self.tx, @self.tx_slots)
+        let d: i32 = vq_alloc_desc(@self.tx)
+        if d < 0
+            return None
+        let b: u32 = match tx_slots_take(@self.tx_slots)
+            Some(x) => x
+            None =>
+                vq_free_desc(@self.tx, d as u16)
+                return None
+        tx_slots_post(@self.tx_slots, b, d as u16)
+        self.tx_held[b] = true
+        let buf: [u8] = pool_buf(self.tx_pool, b)
+        Some(TxFrame {
+            bytes: buf[self.hdr as i64..buf.len],
+            token: token_of(d as u16, b),
+            csum_start: 0,
+            csum_off: 0,
+        })
+
+    # Reclaim, then buffers the device is not reading. A buffer handed out
+    # and not yet submitted is busy, so it is not counted here. The free
+    # descriptor list is the other limit: a buffer with no descriptor
+    # cannot be queued.
+    fn tx_free(self: @&VirtioPair) -> i64
+        fence()
+        vq_reclaim_tx(@self.tx, @self.tx_slots)
+        var spare: i64 = 0
+        let slots: u32 = self.tx_slots.count
+        for b in 0..slots
+            if not self.tx_slots.busy[b]
+                spare += 1
+        let descs: i64 = self.tx.free_count as i64
+        if spare > descs
+            return descs
+        spare
+
+    fn tx_return(self: @&VirtioPair, frame: TxFrame)
+        let d: u16 = token_desc(frame.token)
+        let b: u32 = token_buf(frame.token)
+        if d < self.tx.num and b < self.tx_slots.count and self.tx_held[b]
+            self.tx_held[b] = false
+            self.tx_unsent(d)
+
+    fn tx_burst(self: @&VirtioPair, frames: [TxFrame])
+        for f in frames
+            self.tx_post(f)
+
+    # One doorbell per queue with something new: RX buffers reposted, TX
+    # frames submitted. The avail idx vq_submit stored is visible before
+    # the doorbell. Without registers (host tests) it only counts.
+    fn kick(self: @&VirtioPair)
+        if not self.rx_due and not self.tx_due
+            return
+        fence()
+        if self.rx_due
+            self.rx_due = false
+            self.rx_kicks = self.rx_kicks + 1
+            if self.rx_doorbell != 0
+                wr16(self.rx_doorbell, self.rx.queue_index)
+        if self.tx_due
+            self.tx_due = false
+            self.tx_kicks = self.tx_kicks + 1
+            if self.tx_doorbell != 0
+                wr16(self.tx_doorbell, self.tx.queue_index)
+
+    # True when the device offered VIRTIO_NET_F_CSUM. The stack may then
+    # leave a TCP checksum as a pseudo-header sum on a jumbo frame.
+    fn tx_csum_offload(self: @VirtioPair) -> bool
+        self.csum_offload
+
+    # No interrupt on a used buffer of either queue (a hint the device may
+    # ignore: a stray one is a wake that finds nothing). The config vector
+    # is not a queue's and stays live.
+    fn irq_mask(self: @&VirtioPair)
+        avail_interrupts(self.rx.avail, false)
+        avail_interrupts(self.tx.avail, false)
+
+    # Interrupt on the next used RX buffer, and on the next used TX buffer
+    # when `on` says so. The flags are stored before the caller's next
+    # rx_burst reads the used idx (its fence): a buffer the device used
+    # before it saw the flag is found by that poll.
+    fn irq_arm(self: @&VirtioPair, on: IrqOn)
+        avail_interrupts(self.rx.avail, true)
+        avail_interrupts(self.tx.avail, on == IrqOn.RxAndTx)
+        fence()
+
+# ============================================================================
+# The control queue
+# ============================================================================
+
+# Why a control command did not take effect.
+pub enum CtrlError
+    Busy                             # a command is already in flight
+    TooLong                          # the data does not fit the command page
+    Timeout                          # the device never returned the command
+    Refused                          # the ack was not VIRTIO_NET_OK
+
+# The command page: the class and command, the data, and the ack the
+# device writes.
+const CTRL_HDR_LEN: u32 = 2
+const CTRL_DATA_OFF: u64 = 16
+const CTRL_ACK_OFF: u64 = 4095
+const CTRL_DATA_MAX: u64 = CTRL_ACK_OFF - CTRL_DATA_OFF
+const CTRL_ACK_UNSET: u8 = 0xFF
+const CTRL_ACK_LEN: u32 = 1
+const CTRL_CHAIN_LEN: u16 = 3                # header, data, ack
+
+# How many times a command's completion is polled. The device takes a
+# control command when the doorbell is written; the count bounds a device
+# that never does.
+const CTRL_POLLS: u32 = 10000000
+
+# The three descriptors of the command in flight, as post() chained them.
+# done() frees these and no others: the `next` fields in the table are
+# device-writable and are never followed back.
+pub struct CtrlChain
+    header: u16
+    data: u16
+    ack: u16
+
+# The control queue and its command page. One command is in flight at a
+# time: three descriptors, header, data and ack.
+pub struct CtrlQueue
+    vq: Virtqueue
+    buf: DmaRun
+    doorbell: u64                    # 0: no registers (host tests)
+    chain: Option<CtrlChain>         # the command in flight
+
+impl CtrlQueue
+    # The control queue `index`, `num` descriptors over `ring`, its page
+    # `buf`; nothing in flight.
+    pub fn layout(self: @&CtrlQueue, index: u16, num: u16, ring: DmaRun, buf: DmaRun)
+        virtq_init(@self.vq, index, num, ring.virt, ring.iova)
+        self.buf = buf
+        self.doorbell = 0
+        self.chain = None
+
+    fn page(self: @CtrlQueue) -> [u8]
+        span_from_ptr<u8>(self.buf.virt as *u8, CTRL_BUF_BYTES as i64)
+
+    fn link(self: @&CtrlQueue, d: u16, iova: u64, len: u32, flags: u16, next: u16)
+        let desc: *VringDesc = vq_get_desc(@self.vq, d)
+        desc.addr = iova
+        desc.len = len
+        desc.flags = flags
+        desc.next = next
+
+    fn alloc_chain(self: @&CtrlQueue) -> Option<CtrlChain>
+        if self.vq.free_count < CTRL_CHAIN_LEN
+            return None
+        let header: u16 = vq_alloc_desc(@self.vq) as u16
+        let data: u16 = vq_alloc_desc(@self.vq) as u16
+        let ack: u16 = vq_alloc_desc(@self.vq) as u16
+        Some(CtrlChain { header: header, data: data, ack: ack })
+
+    # Make the command `class`/`cmd` with `data` available and ring the
+    # doorbell. Busy with one in flight; TooLong past the page.
+    pub fn post(self: @&CtrlQueue, class: u8, cmd: u8, data: [u8]) -> Result<(), CtrlError>
+        if self.chain.is_some()
+            return Err(CtrlError.Busy)
+        if data.len as u64 > CTRL_DATA_MAX
+            return Err(CtrlError.TooLong)
+        let d: CtrlChain = match self.alloc_chain()
+            Some(x) => x
+            None => return Err(CtrlError.Busy)
+        let page: [u8] = self.page()
+        page[0] = class
+        page[1] = cmd
+        for i in 0..data.len
+            page[CTRL_DATA_OFF as i64 + i] = data[i]
+        page[CTRL_ACK_OFF as i64] = CTRL_ACK_UNSET
+        let data_len: u32 = data.len as u32
+        self.link(d.header, self.buf.iova, CTRL_HDR_LEN, VRING_DESC_F_NEXT, d.data)
+        self.link(d.data, self.buf.iova + CTRL_DATA_OFF, data_len, VRING_DESC_F_NEXT, d.ack)
+        self.link(d.ack, self.buf.iova + CTRL_ACK_OFF, CTRL_ACK_LEN, VRING_DESC_F_WRITE, 0)
+        vq_submit(@self.vq, d.header)
+        self.chain = Some(d)
+        fence()
+        if self.doorbell != 0
+            wr16(self.doorbell, self.vq.queue_index)
+        Ok(())
+
+    # The in-flight command's outcome once the device has returned it, its
+    # descriptors freed; None while it has not (or with none in flight).
+    pub fn done(self: @&CtrlQueue) -> Option<Result<(), CtrlError>>
+        let chain: CtrlChain = match self.chain
+            Some(c) => c
+            None => return None
+        fence()
+        let elem: VringUsedElem = match vq_peek_used(@self.vq)
+            Some(e) => e
+            None => return None
+        vq_get_used(@self.vq)
+        if elem.id != chain.header as u32
+            # Not the command posted: the device is broken. Leave it in flight.
+            return None
+        vq_free_desc(@self.vq, chain.header)
+        vq_free_desc(@self.vq, chain.data)
+        vq_free_desc(@self.vq, chain.ack)
+        self.chain = None
+        let page: [u8] = self.page()
+        if page[CTRL_ACK_OFF as i64] != VIRTIO_NET_OK
+            return Some(Err(CtrlError.Refused))
+        Some(Ok(()))
+
+    # post, then poll done until the device returns it.
+    pub fn send(self: @&CtrlQueue, class: u8, cmd: u8, data: [u8]) -> Result<(), CtrlError>
+        self.post(class, cmd, data)?
+        var polls: u32 = 0
+        while polls < CTRL_POLLS
+            match self.done()
+                Some(r) => return r
+                None => pass
+            polls = polls + 1
+        Err(CtrlError.Timeout)
+
+# The RSS configuration (virtio 1.2 section 5.1.6.5.7.1): hash_types le32,
+# indirection_table_mask le16, unclassified_queue le16,
+# indirection_table[RSS_TABLE_LEN] le16, max_tx_vq le16, hash_key_length u8,
+# hash_key_data.
+const RSS_HASH_TYPES_AT: i64 = 0
+const RSS_TABLE_MASK_AT: i64 = 4
+const RSS_UNCLASSIFIED_AT: i64 = 6
+const RSS_TABLE_AT: i64 = 8
+const RSS_MAX_TX_VQ_AT: i64 = RSS_TABLE_AT + 2 * RSS_TABLE_LEN
+const RSS_KEY_LEN_AT: i64 = RSS_MAX_TX_VQ_AT + 2
+const RSS_KEY_AT: i64 = RSS_KEY_LEN_AT + 1
+pub const RSS_CONFIG_LEN: i64 = RSS_KEY_AT + RSS_KEY_LEN
+
+# `s` as the device's RSS configuration, TCP and UDP over IPv4 hashed,
+# everything else to pair 0, transmitting on `pairs` queues.
+pub fn rss_config(s: @Steering, pairs: u16) -> [RSS_CONFIG_LEN]u8
+    var out: [RSS_CONFIG_LEN]u8
+    let b: [u8] = @out
+    endian_write_u32_le(b, RSS_HASH_TYPES_AT, STEER_HASH_TYPES)
+    endian_write_u16_le(b, RSS_TABLE_MASK_AT, (RSS_TABLE_LEN - 1) as u16)
+    endian_write_u16_le(b, RSS_UNCLASSIFIED_AT, s.default_queue)
+    for i in 0..RSS_TABLE_LEN
+        endian_write_u16_le(b, RSS_TABLE_AT + 2 * i, s.queue_at(i))
+    endian_write_u16_le(b, RSS_MAX_TX_VQ_AT, pairs)
+    b[RSS_KEY_LEN_AT] = RSS_KEY_LEN as u8
+    for i in 0..RSS_KEY_LEN
+        b[RSS_KEY_AT + i] = s.key[i]
+    out
+
+# ============================================================================
+# The NIC
+# ============================================================================
+
+# Why VirtioNic.steer changed nothing.
+pub enum SteerFail
+    Off                              # the device was brought up without steering
+    Rule(SteerError)                 # the port shares a steered slot
+    Ctrl(CtrlError)                  # the device did not take the new table
+
+# Pair 0, the device, and when it steers, the control queue and pair 1's
+# grant.
+pub struct VirtioNic
+    q: VirtioPair
+    regs: VirtioRegs                 # zero before up(): no registers (host tests)
+    features: u64
+    mac: [6]u8
+    mtu: Option<u16>
+    # The link record layout() was given; link() reads the status register
+    # instead once up() has mapped one.
+    info: NetInfo
+    # Group joins and leaves. The device's RX filter is all-multicast (see
+    # join_multicast), so these count the calls and write no register.
+    mc_joins: u64
+    mc_leaves: u64
+    # Steering: the control queue, the table the device holds, and pair 1's
+    # rings. `pair1` is None on a device that does not steer.
+    ctrl: CtrlQueue
+    steering: Steering
+    pair1: Option<PairRings>
+
+impl VirtioNic
+    # Pair 0 over `dma`, `rx_num` and `tx_num` descriptors, with the link
+    # record `info`; every RX buffer posted, nothing kicked yet, no
+    # steering. up() calls it once the device has said its queue sizes;
+    # host tests call it alone.
+    pub fn layout(self: @&VirtioNic, dma: VirtioDma, rx_num: u16, tx_num: u16, info: NetInfo)
+        self.q.layout(dma, 0, rx_num, tx_num)
+        self.info = info
+        self.mac = info.mac
+        # virtio_link_info already clamped it, so the link record round-trips.
+        self.mtu = Some(info.mtu as u16)
         self.mc_joins = 0
         self.mc_leaves = 0
+        self.pair1 = None
+        self.steering = Steering.new(0)
         # up() restores the negotiated set after this. A host test that
         # calls layout alone has no device features.
         self.features = 0
         self.join_multicast(ipv6_all_nodes_mac())
 
+    # Steering as up() leaves it on a device that steers, without
+    # registers: the control queue over `mq`'s runs, pair 1's rings the
+    # size of pair 0's, with no doorbells. Host tests call it after
+    # layout().
+    pub fn layout_steering(self: @&VirtioNic, mq: MqDma, ctrl_num: u16)
+        self.ctrl.layout(rx_queue_of(STEER_PAIRS), ctrl_num, mq.ctrl_ring, mq.ctrl_buf)
+        self.pair1 = Some(PairRings {
+            rx_ring: mq.rx_ring,
+            tx_ring: mq.tx_ring,
+            rx_num: self.q.rx.num,
+            tx_num: self.q.tx.num,
+            rx_notify: 0,
+            tx_notify: 0,
+        })
+
     # Bring the device up from reset over the mapped registers `r`, the DMA
     # runs and the MSI-X table indexes: reset, ACKNOWLEDGE | DRIVER;
     # VERSION_1 (bit 32), ACCESS_PLATFORM (bit 33: DMA through the domain;
     # without it the device would DMA to guest-physical addresses, not
-    # these IOVAs) and MAC, plus STATUS and MTU when offered; FEATURES_OK;
-    # both queues laid over their runs and programmed, each signalling its
-    # MSI-X index; DRIVER_OK. Every RX buffer is posted; the first kick
-    # notifies the RX queue.
-    pub fn up(self: @&VirtioNic, r: VirtioRegs, dma: VirtioDma, msix: VirtioMsix) -> Result<VirtioUp, VirtioUpError>
+    # these IOVAs) and MAC, plus STATUS and MTU when offered, and with `mq`
+    # the steering features when the device can steer; FEATURES_OK; pair 0
+    # laid over its runs and programmed, each queue signalling its MSI-X
+    # index; when steering, pair 1 and the control queue programmed with no
+    # interrupt; DRIVER_OK; and when steering, RSS on with every flow on
+    # pair 0. Every RX buffer of pair 0 is posted; the first kick notifies
+    # its RX queue.
+    pub fn up(
+        self: @&VirtioNic, r: VirtioRegs, dma: VirtioDma, msix: VirtioMsix, mq: Option<MqDma>
+    ) -> Result<VirtioUp, VirtioUpError>
         self.regs = r
-        self.features = negotiate(r)?
+        self.features = negotiate(r, mq.is_some())?
         for i in 0..6
             self.mac[i] = rd8(r.device + NET_CFG_MAC + i as u64)
         self.mtu = None
@@ -502,36 +1006,123 @@ impl VirtioNic
         wr16(r.common + COMMON_MSIX_CONFIG, msix.config)
         if rd16(r.common + COMMON_MSIX_CONFIG) == MSI_NO_VECTOR
             return Err(VirtioUpError.Vector)
-        let rx_max: u16 = queue_max(r, RX_QUEUE)?
-        let tx_max: u16 = queue_max(r, TX_QUEUE)?
+        let rx_max: u16 = queue_max(r, rx_queue_of(0))?
+        let tx_max: u16 = queue_max(r, tx_queue_of(0))?
         let rx_num: u16 = capped(rx_max)
         let tx_num: u16 = capped(tx_max)
         let mac = self.mac
         let accepted: u64 = self.features
-        self.layout(dma, rx_num, tx_num, net_info(mac, true, self.mtu))
+        self.layout(dma, rx_num, tx_num, virtio_link_info(mac, true, self.mtu))
         self.features = accepted
-        self.rx_doorbell = program_queue(r, @self.q.rx, RX_QUEUE, msix.rx)?
-        self.tx_doorbell = program_queue(r, @self.q.tx, TX_QUEUE, msix.tx)?
+        self.q.csum_offload = (accepted & VIRTIO_NET_F_CSUM) != 0
+        self.q.rx_doorbell = program_queue(r, @self.q.rx, Some(msix.rx))?
+        self.q.tx_doorbell = program_queue(r, @self.q.tx, Some(msix.tx))?
+        var pairs: u16 = 1
+        if (accepted & STEERING_FEATURES) == STEERING_FEATURES
+            match mq
+                Some(m) =>
+                    self.program_steering(r, m)?
+                    pairs = STEER_PAIRS
+                None => pass
         add_status(r, STATUS_DRIVER_OK)
         if (status(r) & STATUS_NEEDS_RESET) != 0
             return Err(VirtioUpError.NeedsReset)
-        Ok(VirtioUp { rx_num: rx_num, rx_max: rx_max, tx_num: tx_num, tx_max: tx_max })
+        if pairs == STEER_PAIRS
+            match self.load_steering(self.steering)
+                Ok(_) => pass
+                Err(e) => return Err(VirtioUpError.Steering(e))
+        Ok(VirtioUp {
+            rx_num: rx_num,
+            rx_max: rx_max,
+            tx_num: tx_num,
+            tx_max: tx_max,
+            pairs: pairs,
+        })
 
-    # Give RX buffer `b` to the device on descriptor `d`.
-    fn rx_post(self: @&VirtioNic, d: u16, b: u32)
-        let desc: *VringDesc = vq_get_desc(@self.q.rx, d)
-        desc.addr = pool_buf_iova(self.q.rx_pool, b)
-        desc.len = VNET_BUF_SIZE as u32
-        desc.flags = VRING_DESC_F_WRITE
-        desc.next = 0
-        vq_submit(@self.q.rx, d)
-        self.rx_due = true
+    # Pair 1's queues over `m`'s rings, programmed with no interrupt and
+    # left without buffers for their owner, and the control queue after the
+    # device's last pair, polled. Records pair 1's rings.
+    fn program_steering(self: @&VirtioNic, r: VirtioRegs, m: MqDma) -> Result<(), VirtioUpError>
+        let device_pairs: u16 = rd16(r.device + NET_CFG_MAX_PAIRS)
+        let rx_index: u16 = rx_queue_of(GRANTED_PAIR)
+        let tx_index: u16 = tx_queue_of(GRANTED_PAIR)
+        let rx_num: u16 = capped(queue_max(r, rx_index)?)
+        let tx_num: u16 = capped(queue_max(r, tx_index)?)
+        var rx: Virtqueue
+        var tx: Virtqueue
+        virtq_init(@rx, rx_index, rx_num, m.rx_ring.virt, m.rx_ring.iova)
+        virtq_init(@tx, tx_index, tx_num, m.tx_ring.virt, m.tx_ring.iova)
+        let rx_bell: u64 = program_queue(r, @rx, None)?
+        let tx_bell: u64 = program_queue(r, @tx, None)?
+        let ctrl_index: u16 = rx_queue_of(device_pairs)
+        let ctrl_num: u16 = capped(queue_max(r, ctrl_index)?)
+        self.ctrl.layout(ctrl_index, ctrl_num, m.ctrl_ring, m.ctrl_buf)
+        self.ctrl.doorbell = program_queue(r, @self.ctrl.vq, None)?
+        self.pair1 = Some(PairRings {
+            rx_ring: m.rx_ring,
+            tx_ring: m.tx_ring,
+            rx_num: rx_num,
+            tx_num: tx_num,
+            rx_notify: rx_bell - r.notify,
+            tx_notify: tx_bell - r.notify,
+        })
+        Ok(())
 
-    # A TX buffer handed out and not sent goes back: its descriptor to the
-    # free list, its slot free. A descriptor no slot holds is left alone.
-    fn tx_unsent(self: @&VirtioNic, d: u16)
-        if tx_slots_release(@self.q.tx_slots, d)
-            vq_free_desc(@self.q.tx, d)
+    # Send `s` to the device as its RSS configuration.
+    fn load_steering(self: @&VirtioNic, s: Steering) -> Result<(), CtrlError>
+        let config = rss_config(@s, STEER_PAIRS)
+        self.ctrl.send(VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_RSS_CONFIG, @config)
+
+    # Send flows to destination `port` to the granted pair. Off on a device
+    # that does not steer; Rule when another steered port has its slot;
+    # Ctrl when the device did not take the table. On any failure the
+    # device keeps the table it had.
+    pub fn steer(self: @&VirtioNic, port: u16) -> Result<(), SteerFail>
+        if self.pair1.is_none()
+            return Err(SteerFail.Off)
+        var next: Steering = self.steering
+        match next.steer(port, GRANTED_PAIR)
+            Ok(_) => pass
+            Err(e) => return Err(SteerFail.Rule(e))
+        match self.load_steering(next)
+            Ok(_) => pass
+            Err(e) => return Err(SteerFail.Ctrl(e))
+        self.steering = next
+        Ok(())
+
+    # True when flows to `port` would reach the granted pair: a port netd
+    # binds for itself must not.
+    pub fn port_steered(self: @VirtioNic, port: u16) -> bool
+        self.pair1.is_some() and self.steering.steered_with(port)
+
+    # Pair 1 for its owner over the buffer pools `rx_pool` and `tx_pool`
+    # (POOL_RUNS runs each, as virtio_dma_runs allocates them); None on a
+    # device that does not steer.
+    pub fn grant(
+        self: @VirtioNic, rx_pool: [POOL_RUNS]DmaRun, tx_pool: [POOL_RUNS]DmaRun
+    ) -> Option<PairGrant>
+        let rings: PairRings = match self.pair1
+            Some(p) => p
+            None => return None
+        let dma = VirtioDma {
+            rx_ring: rings.rx_ring,
+            tx_ring: rings.tx_ring,
+            rx_pool: rx_pool,
+            tx_pool: tx_pool,
+        }
+        Some(PairGrant {
+            dma: dma,
+            pair: GRANTED_PAIR,
+            rx_num: rings.rx_num,
+            tx_num: rings.tx_num,
+            rx_notify: rings.rx_notify,
+            tx_notify: rings.tx_notify,
+            csum_offload: self.q.csum_offload,
+        })
+
+    # True when the device was brought up steering, with pair 1 to grant.
+    pub fn steers(self: @VirtioNic) -> bool
+        self.pair1.is_some()
 
     fn link_up(self: @VirtioNic) -> bool
         if self.regs.device == 0
@@ -542,188 +1133,48 @@ impl VirtioNic
             return true
         (rd16(self.regs.device + NET_CFG_STATUS) & NET_STATUS_LINK_UP) != 0
 
-    # The next completed RX buffer's frame, header stripped, in the buffer.
-    # A completion with no frame (RxBad) is counted and its buffer reposted
-    # at once; one whose id or address names no buffer is dropped. The
-    # caller has fenced since the device stored the used idx.
-    fn rx_one(self: @&VirtioNic) -> Option<RxFrame>
-        while true
-            let elem: VringUsedElem = match vq_peek_used(@self.q.rx)
-                Some(e) => e
-                None => return None
-            vq_get_used(@self.q.rx)
-            if elem.id >= self.q.rx.num as u32
-                # Names no descriptor: nothing to repost.
-                self.rx_dropped = self.rx_dropped + 1
-                continue
-            let d: u16 = elem.id as u16
-            let b: u32 = match pool_index_of(self.q.rx_pool, vq_get_desc(@self.q.rx, d).addr)
-                Some(x) => x
-                None =>
-                    self.rx_dropped = self.rx_dropped + 1
-                    continue
-            let raw: [u8] = pool_buf(self.q.rx_pool, b)
-            match rx_frame(raw, elem.len, self.q.hdr)
-                Ok(frame) =>
-                    if self.first_rx_len == 0
-                        self.first_rx_iova = pool_buf_iova(self.q.rx_pool, b)
-                        self.first_rx_len = frame.len as u32
-                    let trust: bool = rx_l4_csum(raw, self.q.hdr, frame)
-                    return Some(RxFrame { bytes: frame, token: token_of(d, b), csum_ok: trust })
-                Err(_) =>
-                    self.rx_dropped = self.rx_dropped + 1
-                    self.rx_post(d, b)
-
-    # Repost the frame's buffer on its descriptor; the next kick tells the
-    # device. A token that names no buffer is ignored.
-    fn rx_repost(self: @&VirtioNic, f: RxFrame)
-        let d: u16 = token_desc(f.token)
-        let b: u32 = token_buf(f.token)
-        if d >= self.q.rx.num or b >= self.q.rx_pool.count
-            return
-        self.rx_post(d, b)
-
-    # Write the virtio-net header in front of the frame and make the
-    # descriptor available. A checksum hint (csum_start not zero) is
-    # NEEDS_CSUM at that offset; anything else is a zero header, which is a
-    # full checksum already in the frame. A frame not at the buffer's
-    # start, a runt (shorter than an Ethernet header) or a frame past the
-    # buffer is not sent: the buffer goes back.
-    fn tx_post(self: @&VirtioNic, f: TxFrame)
-        let d: u16 = token_desc(f.token)
-        let b: u32 = token_buf(f.token)
-        if d >= self.q.tx.num or b >= self.q.tx_slots.count or not self.tx_held[b]
-            return
-        self.tx_held[b] = false
-        let buf: [u8] = pool_buf(self.q.tx_pool, b)
-        let room: i64 = buf.len - self.q.hdr as i64
-        let start: u64 = buf.ptr as u64 + self.q.hdr as u64
-        let runt: bool = f.bytes.len < ETH_HEADER_LEN as i64
-        if f.bytes.ptr as u64 != start or runt or f.bytes.len > room
-            self.tx_refused = self.tx_refused + 1
-            self.tx_unsent(d)
-            return
-        vnet_hdr_store(buf[0..self.q.hdr as i64], f.csum_start, f.csum_off)
-        let desc: *VringDesc = vq_get_desc(@self.q.tx, d)
-        desc.addr = pool_buf_iova(self.q.tx_pool, b)
-        desc.len = self.q.hdr + f.bytes.len as u32
-        desc.flags = 0
-        desc.next = 0
-        vq_submit(@self.q.tx, d)
-        self.tx_due = true
-
+# netd's queue is pair 0.
 impl Queue for VirtioNic
-    # Up to frames.len completed RX frames, after one fence: the used idx
-    # the device stored is read before its elements.
     fn rx_burst(self: @&VirtioNic, frames: [RxFrame]) -> i64
-        fence()
-        for i in 0..frames.len
-            match self.rx_one()
-                Some(f) => frames[i] = f
-                None => return i
-        frames.len
+        self.q.rx_burst(frames)
 
     fn rx_release(self: @&VirtioNic, frames: [RxFrame])
-        for f in frames
-            self.rx_repost(f)
+        self.q.rx_release(frames)
 
-    # Reclaim what the device has sent, then a free buffer on a free
-    # descriptor, or None with every buffer in flight. The buffer is
-    # recorded busy on that descriptor now, so it is not handed out again
-    # before the device returns it.
     fn tx_buffer(self: @&VirtioNic) -> Option<TxFrame>
-        fence()
-        vq_reclaim_tx(@self.q.tx, @self.q.tx_slots)
-        let d: i32 = vq_alloc_desc(@self.q.tx)
-        if d < 0
-            return None
-        let b: u32 = match tx_slots_take(@self.q.tx_slots)
-            Some(x) => x
-            None =>
-                vq_free_desc(@self.q.tx, d as u16)
-                return None
-        tx_slots_post(@self.q.tx_slots, b, d as u16)
-        self.tx_held[b] = true
-        let buf: [u8] = pool_buf(self.q.tx_pool, b)
-        Some(TxFrame { bytes: buf[self.q.hdr as i64..buf.len], token: token_of(d as u16, b), csum_start: 0, csum_off: 0 })
+        self.q.tx_buffer()
 
-    # Reclaim, then buffers the device is not reading. A buffer handed out
-    # and not yet submitted is busy, so it is not counted here. The free
-    # descriptor list is the other limit: a buffer with no descriptor
-    # cannot be queued.
     fn tx_free(self: @&VirtioNic) -> i64
-        fence()
-        vq_reclaim_tx(@self.q.tx, @self.q.tx_slots)
-        var spare: i64 = 0
-        let slots: u32 = self.q.tx_slots.count
-        for b in 0..slots
-            if not self.q.tx_slots.busy[b]
-                spare += 1
-        let descs: i64 = self.q.tx.free_count as i64
-        if spare > descs
-            return descs
-        spare
+        self.q.tx_free()
 
     fn tx_return(self: @&VirtioNic, frame: TxFrame)
-        let d: u16 = token_desc(frame.token)
-        let b: u32 = token_buf(frame.token)
-        if d < self.q.tx.num and b < self.q.tx_slots.count and self.tx_held[b]
-            self.tx_held[b] = false
-            self.tx_unsent(d)
+        self.q.tx_return(frame)
 
     fn tx_burst(self: @&VirtioNic, frames: [TxFrame])
-        for f in frames
-            self.tx_post(f)
+        self.q.tx_burst(frames)
 
-    # One doorbell per queue with something new: RX buffers reposted, TX
-    # frames submitted. The avail idx vq_submit stored is visible before
-    # the doorbell. Without registers (host tests) it only counts.
     fn kick(self: @&VirtioNic)
-        if not self.rx_due and not self.tx_due
-            return
-        fence()
-        if self.rx_due
-            self.rx_due = false
-            self.rx_kicks = self.rx_kicks + 1
-            if self.rx_doorbell != 0
-                wr16(self.rx_doorbell, RX_QUEUE)
-        if self.tx_due
-            self.tx_due = false
-            self.tx_kicks = self.tx_kicks + 1
-            if self.tx_doorbell != 0
-                wr16(self.tx_doorbell, TX_QUEUE)
+        self.q.kick()
 
-    # True when the device offered VIRTIO_NET_F_CSUM. The stack may then
-    # leave a TCP checksum as a pseudo-header sum on a jumbo frame.
     fn tx_csum_offload(self: @VirtioNic) -> bool
-        (self.features & VIRTIO_NET_F_CSUM) != 0
+        self.q.tx_csum_offload()
 
-    # No interrupt on a used buffer of either queue (a hint the device may
-    # ignore: a stray one is a wake that finds nothing). The config vector
-    # is not a queue's and stays live.
     fn irq_mask(self: @&VirtioNic)
-        avail_interrupts(self.q.rx.avail, false)
-        avail_interrupts(self.q.tx.avail, false)
+        self.q.irq_mask()
 
-    # Interrupt on the next used RX buffer, and on the next used TX buffer
-    # when `on` says so. The flags are stored before the caller's next
-    # rx_burst reads the used idx (its fence): a buffer the device used
-    # before it saw the flag is found by that poll.
     fn irq_arm(self: @&VirtioNic, on: IrqOn)
-        avail_interrupts(self.q.rx.avail, true)
-        avail_interrupts(self.q.tx.avail, on == IrqOn.RxAndTx)
-        fence()
+        self.q.irq_arm(on)
 
 impl NicControl for VirtioNic
     # The link record: the MAC, link_up from the status register (a config
     # interrupt may mean it changed), the MTU.
     fn link(self: @VirtioNic) -> NetInfo
-        net_info(self.mac, self.link_up(), self.mtu)
+        virtio_link_info(self.mac, self.link_up(), self.mtu)
 
     # The basic virtio-net has no multicast table, and this driver
-    # negotiates no control queue, so there is no filter to program: the
-    # device's RX filter is all-multicast and every group reaches netd. The
-    # join is counted rather than written.
+    # programs no RX filter on the control queue, so the device's RX filter
+    # is all-multicast and every group reaches netd. The join is counted
+    # rather than written.
     fn join_multicast(self: @&VirtioNic, mac: MacAddr)
         self.mc_joins = self.mc_joins + 1
 
@@ -765,8 +1216,11 @@ fn rx_l4_csum(raw: [u8], hdr: u32, frame: [u8]) -> bool
 # Bring-up steps
 # ============================================================================
 
-# Reset, then negotiate. Returns the accepted features.
-fn negotiate(r: VirtioRegs) -> Result<u64, VirtioUpError>
+const BASE_FEATURES: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
+
+# Reset, then negotiate; the steering features too when `steer` and the
+# device can steer what nic.rss asks. Returns the accepted features.
+fn negotiate(r: VirtioRegs, steer: bool) -> Result<u64, VirtioUpError>
     wr8(r.common + COMMON_DEVICE_STATUS, 0)
     var polls: u32 = 0
     while status(r) != 0
@@ -779,8 +1233,11 @@ fn negotiate(r: VirtioRegs) -> Result<u64, VirtioUpError>
     let lo: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
     wr32(r.common + COMMON_DEVICE_FEATURE_SELECT, 1)
     let hi: u32 = rd32(r.common + COMMON_DEVICE_FEATURE)
-    let wanted: u64 = VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM
-    let accepted: u64 = virtio_driver_features(virtio_features_join(lo, hi), wanted)
+    let offered: u64 = virtio_features_join(lo, hi)
+    var wanted: u64 = BASE_FEATURES
+    if steer and can_steer(r, offered)
+        wanted = wanted | STEERING_FEATURES
+    let accepted: u64 = virtio_driver_features(offered, wanted)
     let required: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC
     if (accepted & required) != required
         add_status(r, STATUS_FAILED)
@@ -795,6 +1252,33 @@ fn negotiate(r: VirtioRegs) -> Result<u64, VirtioUpError>
         return Err(VirtioUpError.FeaturesOk)
     Ok(accepted)
 
+# The device offers every steering feature, its config window reaches the
+# RSS fields, and it has the pairs, key, table and hash types nic.rss
+# needs.
+fn can_steer(r: VirtioRegs, offered: u64) -> bool
+    if (offered & STEERING_FEATURES) != STEERING_FEATURES or r.device_len < NET_CFG_RSS_LEN
+        return false
+    let caps = SteerCaps {
+        pairs: rd16(r.device + NET_CFG_MAX_PAIRS),
+        key_len: rd8(r.device + NET_CFG_RSS_MAX_KEY),
+        table_len: rd16(r.device + NET_CFG_RSS_MAX_TABLE),
+        hash_types: rd32(r.device + NET_CFG_HASH_TYPES),
+    }
+    steer_caps_fit(caps)
+
+# What a device says of its steering in its configuration.
+pub struct SteerCaps
+    pairs: u16
+    key_len: u8
+    table_len: u16
+    hash_types: u32
+
+# True when `c` holds the pairs, key, indirection table and hash types the
+# steering here programs.
+pub fn steer_caps_fit(c: SteerCaps) -> bool
+    let sized: bool = c.key_len as i64 >= RSS_KEY_LEN and c.table_len as i64 >= RSS_TABLE_LEN
+    c.pairs >= STEER_PAIRS and sized and (c.hash_types & STEER_HASH_TYPES) == STEER_HASH_TYPES
+
 # Queue `idx`'s maximum size; Queue when the device has no such queue.
 fn queue_max(r: VirtioRegs, idx: u16) -> Result<u16, VirtioUpError>
     wr16(r.common + COMMON_QUEUE_SELECT, idx)
@@ -808,14 +1292,18 @@ fn capped(max: u16) -> u16
         return VIRTQ_MAX_SIZE
     max
 
-# Tell the device where queue `idx` (laid out in `vq`) is and that it
-# signals MSI-X table index `vector`; enable it. Returns its doorbell.
-fn program_queue(r: VirtioRegs, vq: *Virtqueue, idx: u16, vector: u16) -> Result<u64, VirtioUpError>
-    wr16(r.common + COMMON_QUEUE_SELECT, idx)
+# Tell the device where the queue laid out in `vq` is and that it signals
+# MSI-X table index `vector`, or nothing for a polled queue (None); enable
+# it. Returns its doorbell.
+fn program_queue(r: VirtioRegs, vq: *Virtqueue, vector: Option<u16>) -> Result<u64, VirtioUpError>
+    wr16(r.common + COMMON_QUEUE_SELECT, vq.queue_index)
     wr16(r.common + COMMON_QUEUE_SIZE, vq.num)
-    wr16(r.common + COMMON_QUEUE_MSIX_VECTOR, vector)
-    if rd16(r.common + COMMON_QUEUE_MSIX_VECTOR) == MSI_NO_VECTOR
-        return Err(VirtioUpError.Vector)
+    match vector
+        Some(v) =>
+            wr16(r.common + COMMON_QUEUE_MSIX_VECTOR, v)
+            if rd16(r.common + COMMON_QUEUE_MSIX_VECTOR) == MSI_NO_VECTOR
+                return Err(VirtioUpError.Vector)
+        None => wr16(r.common + COMMON_QUEUE_MSIX_VECTOR, MSI_NO_VECTOR)
     let off: u64 = (rd16(r.common + COMMON_QUEUE_NOTIFY_OFF) as u64) * (r.notify_mult as u64)
     if off + 2 > r.notify_len as u64
         return Err(VirtioUpError.Queue)
@@ -824,3 +1312,121 @@ fn program_queue(r: VirtioRegs, vq: *Virtqueue, idx: u16, vector: u16) -> Result
     wr64(r.common + COMMON_QUEUE_DEVICE, virtq_used_phys(vq))
     wr16(r.common + COMMON_QUEUE_ENABLE, 1)
     Ok(r.notify + off)
+
+# ============================================================================
+# The grant record
+# ============================================================================
+
+# A granted pair and where its notify window lies in the owner: what netd
+# sends the owner (EV_QUEUE's payload) and what it lays the pair out from.
+pub struct QueueLease
+    grant: PairGrant
+    notify: u64                      # the owner's address of the notify window's block
+    notify_len: u64                  # bytes the owner has mapped from `notify` on
+
+# The record, little-endian: the rings' and then each pool's runs as
+# (virt, iova) u64 pairs; rx_notify, tx_notify, notify and notify_len
+# (u64); pair, rx_num and tx_num (u16); csum_offload (u8, 0 or 1); one
+# zero byte.
+pub const RECORD_RUNS: i64 = 2 + 2 * POOL_RUNS
+const RECORD_RUN_BYTES: i64 = 16
+const RECORD_RX_NOTIFY_AT: i64 = RECORD_RUNS * RECORD_RUN_BYTES
+const RECORD_TX_NOTIFY_AT: i64 = RECORD_RX_NOTIFY_AT + 8
+const RECORD_NOTIFY_AT: i64 = RECORD_TX_NOTIFY_AT + 8
+const RECORD_NOTIFY_LEN_AT: i64 = RECORD_NOTIFY_AT + 8
+const RECORD_PAIR_AT: i64 = RECORD_NOTIFY_LEN_AT + 8
+const RECORD_RX_NUM_AT: i64 = RECORD_PAIR_AT + 2
+const RECORD_TX_NUM_AT: i64 = RECORD_RX_NUM_AT + 2
+const RECORD_FLAG_AT: i64 = RECORD_TX_NUM_AT + 2
+const RECORD_PAD_AT: i64 = RECORD_FLAG_AT + 1
+pub const GRANT_RECORD_LEN: i64 = RECORD_PAD_AT + 1
+
+# The first address past user space (x86-64's lower canonical half). A
+# notify window in a lease lies wholly below it.
+const USER_VA_END: u64 = 0x0000_8000_0000_0000
+
+# Every DMA run of `g`, rings first: the runs netd maps into the owner.
+pub fn grant_runs(g: PairGrant) -> [RECORD_RUNS]DmaRun
+    var runs: [RECORD_RUNS]DmaRun
+    runs[0] = g.dma.rx_ring
+    runs[1] = g.dma.tx_ring
+    for i in 0..POOL_RUNS
+        runs[2 + i] = g.dma.rx_pool[i]
+        runs[2 + POOL_RUNS + i] = g.dma.tx_pool[i]
+    runs
+
+# `lease` as its record.
+pub fn grant_record(lease: QueueLease) -> [GRANT_RECORD_LEN]u8
+    var out: [GRANT_RECORD_LEN]u8
+    let b: [u8] = @out
+    for i in 0..GRANT_RECORD_LEN
+        b[i] = 0
+    let runs = grant_runs(lease.grant)
+    for i in 0..RECORD_RUNS
+        endian_write_u64_le(b, i * RECORD_RUN_BYTES, runs[i].virt)
+        endian_write_u64_le(b, i * RECORD_RUN_BYTES + 8, runs[i].iova)
+    endian_write_u64_le(b, RECORD_RX_NOTIFY_AT, lease.grant.rx_notify)
+    endian_write_u64_le(b, RECORD_TX_NOTIFY_AT, lease.grant.tx_notify)
+    endian_write_u64_le(b, RECORD_NOTIFY_AT, lease.notify)
+    endian_write_u64_le(b, RECORD_NOTIFY_LEN_AT, lease.notify_len)
+    endian_write_u16_le(b, RECORD_PAIR_AT, lease.grant.pair)
+    endian_write_u16_le(b, RECORD_RX_NUM_AT, lease.grant.rx_num)
+    endian_write_u16_le(b, RECORD_TX_NUM_AT, lease.grant.tx_num)
+    if lease.grant.csum_offload
+        b[RECORD_FLAG_AT] = 1
+    out
+
+# True when a doorbell at `off` lies wholly inside a notify window of
+# `window` bytes. Compared against what is left, so no sum can wrap.
+fn doorbell_fits(off: u64, window: u64) -> bool
+    window >= NOTIFY_LEN as u64 and off <= window - NOTIFY_LEN as u64
+
+# The lease a record names, or None for one this driver would not lay out:
+# the wrong length, a pair other than GRANTED_PAIR, a queue of 0
+# descriptors or more than VIRTQ_MAX_SIZE, a flag byte other than 0 or 1,
+# the last byte set, or a notify window that leaves user space or holds
+# neither doorbell. The record comes from another process: every field
+# that later becomes an address is bounded here.
+pub fn lease_of(b: [u8]) -> Option<QueueLease>
+    if b.len != GRANT_RECORD_LEN
+        return None
+    let pair: u16 = endian_read_u16_le(b, RECORD_PAIR_AT)
+    let rx_num: u16 = endian_read_u16_le(b, RECORD_RX_NUM_AT)
+    let tx_num: u16 = endian_read_u16_le(b, RECORD_TX_NUM_AT)
+    let flag: u8 = b[RECORD_FLAG_AT]
+    if pair != GRANTED_PAIR or rx_num == 0 or tx_num == 0
+        return None
+    if rx_num > VIRTQ_MAX_SIZE or tx_num > VIRTQ_MAX_SIZE
+        return None
+    if flag > 1 or b[RECORD_PAD_AT] != 0
+        return None
+    let rx_notify: u64 = endian_read_u64_le(b, RECORD_RX_NOTIFY_AT)
+    let tx_notify: u64 = endian_read_u64_le(b, RECORD_TX_NOTIFY_AT)
+    let notify: u64 = endian_read_u64_le(b, RECORD_NOTIFY_AT)
+    let notify_len: u64 = endian_read_u64_le(b, RECORD_NOTIFY_LEN_AT)
+    if notify >= USER_VA_END or notify_len > USER_VA_END - notify
+        return None
+    if not doorbell_fits(rx_notify, notify_len) or not doorbell_fits(tx_notify, notify_len)
+        return None
+    var runs: [RECORD_RUNS]DmaRun
+    for i in 0..RECORD_RUNS
+        runs[i] = DmaRun {
+            virt: endian_read_u64_le(b, i * RECORD_RUN_BYTES),
+            iova: endian_read_u64_le(b, i * RECORD_RUN_BYTES + 8),
+        }
+    var rx_pool: [POOL_RUNS]DmaRun
+    var tx_pool: [POOL_RUNS]DmaRun
+    for i in 0..POOL_RUNS
+        rx_pool[i] = runs[2 + i]
+        tx_pool[i] = runs[2 + POOL_RUNS + i]
+    let dma = VirtioDma { rx_ring: runs[0], tx_ring: runs[1], rx_pool: rx_pool, tx_pool: tx_pool }
+    let grant = PairGrant {
+        dma: dma,
+        pair: pair,
+        rx_num: rx_num,
+        tx_num: tx_num,
+        rx_notify: rx_notify,
+        tx_notify: tx_notify,
+        csum_offload: flag == 1,
+    }
+    Some(QueueLease { grant: grant, notify: notify, notify_len: notify_len })

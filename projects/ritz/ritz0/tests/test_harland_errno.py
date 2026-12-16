@@ -261,7 +261,7 @@ def test_unknown_syscall_is_errno_nosys(compiler, tmp_path):
     cases = [("syscall_dispatch(5, 0, 0, 0, 0)", "Errno.NoSys as i64"),
              ("syscall_dispatch(0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0)", "-38")]
     header = "import ritzlib.option\nimport syscall.errno\nimport syscall.numbers\nimport syscall.dispatch\n"
-    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch"])
+    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.runclock"])
 
 
 # --- the ELF loader has its own error type ------------------------------------------
