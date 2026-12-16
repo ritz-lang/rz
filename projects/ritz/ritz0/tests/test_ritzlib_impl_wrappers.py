@@ -69,7 +69,7 @@ STRING_METHODS = STRING_STATIC | {
     "push_str", "push_string", "push_bytes", "push_span", "clear", "pop",
     "eq", "eq_string", "hash", "clone", "starts_with_string",
     "ends_with_string", "contains_string", "find", "slice", "char_at",
-    "set_char", "starts_with", "ends_with", "contains", "push_i64",
+    "set_char", "starts_with", "ends_with", "contains", "push_i64", "push_u64",
     "push_char", "to_lower", "eq_strview", "deinit", "insert_str",
     "remove_range", "secure_clear", "replace_all",
 }

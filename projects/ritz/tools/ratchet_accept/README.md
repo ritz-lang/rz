@@ -38,7 +38,10 @@ merge train gates the superposition of two rooms' feature costs; an absolute
 value would under-budget the second room (`max(v1, v2)`), and the train would
 fail even though neither room regressed on its own base.
 
-The budget is monotonic: improvements pass (`improvements need no record`) but
-are not written back, so tightening it is a deliberate edit. An in-flight room
+Improvements pass, and `--update` writes them back: it lowers the shared
+baseline to the measured floor (by the improvement, so base plus the deltas
+still equals what the tree measures). A room that improves a metric runs it
+and commits the lowered baseline, or the slack is there for a later
+regression to spend. An in-flight room
 still running the old tool rewrites the baseline blob instead; that format is
 still read as the base, so the transition is tolerant.
