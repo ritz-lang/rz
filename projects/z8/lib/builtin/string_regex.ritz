@@ -9,10 +9,10 @@
 #
 # A string argument follows the spec's per-method rule: match, matchAll and
 # search build a RegExp from its text, while split, replace and replaceAll use
-# it as literal text. A callable replacer needs a synchronous call back into
-# the VM's bytecode, which ZM2 does not have (native call dispatch is ZM3), so
-# the JS method rejects one with a TypeError; the algorithm itself is written
-# against the Replacer trait and tested with in-package replacers.
+# it as literal text. The algorithm is written against the Replacer trait. A
+# callable replacer runs JavaScript, so lib/regexp_calls runs it: it replaces
+# with a ReplaceRecorder to collect the matches, then calls the function for
+# each; string_regex_replace itself rejects one with a TypeError.
 #
 # matchAll is an ES2020 method built on the iterator protocol, also ZM3. Until
 # then it returns the match arrays a script would spread out of the iterator;
@@ -130,6 +130,7 @@ pub enum StringRegexMethod
     Match
     MatchAll
     Search
+    Split
     Replace
     ReplaceAll
 
@@ -148,14 +149,44 @@ fn replaces_all(mode: ReplaceMode) -> bool
 # template through GetSubstitution; a callable replacer would answer here too
 # once the VM can run it.
 pub trait Replacer
-    fn replacement(self: @Self, view: @ReplaceView) -> Result<JSString, RegexpFault>
+    fn replacement(self: @&Self, view: @ReplaceView) -> Result<JSString, RegexpFault>
+
+# One match a ReplaceRecorder saw: where it lies in the input and the text
+# of each capture group (1-based, None when it did not take part).
+pub struct RecordedMatch
+    start: i64
+    end: i64
+    groups: Vec<Option<JSString>>
+
+# A replacer that only records each match, replacing it with nothing, for a
+# caller that computes the replacements afterwards: a JavaScript function
+# replacer runs once every match is found, as RegExp.prototype[@@replace]
+# collects its results first.
+pub struct ReplaceRecorder
+    matches: Vec<RecordedMatch>
+
+pub fn replace_recorder_new() -> ReplaceRecorder
+    ReplaceRecorder { matches: vec_new<RecordedMatch>() }
+
+impl ReplaceRecorder
+    # The matches seen, in input order.
+    pub fn matches(self: @ReplaceRecorder) -> @Vec<RecordedMatch>
+        @self.matches
+
+impl Replacer for ReplaceRecorder
+    fn replacement(self: @&ReplaceRecorder, view: @ReplaceView) -> Result<JSString, RegexpFault>
+        var groups: Vec<Option<JSString>> = vec_with_cap<Option<JSString>>(view.group_count())
+        for group in 1..(view.group_count() + 1)
+            groups.push(view.group(group))
+        self.matches.push(RecordedMatch { start: view.start, end: view.end, groups: groups })
+        Ok(JSString.new())
 
 # A replacement-string template.
 struct TemplateReplacer
     template: JSString
 
 impl Replacer for TemplateReplacer
-    fn replacement(self: @TemplateReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
+    fn replacement(self: @&TemplateReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
         var out: Vec<u16> = vec_new<u16>()
         expand_template(@&out, @self.template, view)
         Ok(JSString.from_units(out))
@@ -615,7 +646,7 @@ fn template_for(i: @&Intrinsics, value: Value) -> Result<TemplateReplacer, Regex
 fn replace_regex<R: Replacer>(i: @&Intrinsics, handle: HeapHandle,
                               record: @RegExpRecord, input: @JSString,
                               units: [u16], flags: RegExpFlags,
-                              replacer: @R,
+                              replacer: @&R,
                               out: @&Vec<u16>) -> Result<(), RegexpFault>
     let global: bool = flags.global
     let sticky: bool = flags.sticky
@@ -655,7 +686,7 @@ fn replace_regex<R: Replacer>(i: @&Intrinsics, handle: HeapHandle,
 
 # Replace every occurrence of a literal needle in `units`.
 fn replace_literal<R: Replacer>(input: @JSString, units: [u16], needle: [u16],
-                                mode: ReplaceMode, replacer: @R,
+                                mode: ReplaceMode, replacer: @&R,
                                 out: @&Vec<u16>) -> Result<(), RegexpFault>
     let global: bool = replaces_all(mode)
     var tail: i64 = 0
@@ -685,7 +716,7 @@ fn replace_literal<R: Replacer>(input: @JSString, units: [u16], needle: [u16],
 # The common body of replace and replaceAll.
 fn replace_body<R: Replacer>(i: @&Intrinsics, re: @&RegexpIntrinsics,
                              this: Value, args: [Value], mode: ReplaceMode,
-                             replacer: @R) -> Result<Value, RegexpFault>
+                             replacer: @&R) -> Result<Value, RegexpFault>
     let input: JSString = this_string(i, this)?
     let search_value: Value = arg_at(args, 0)
     let units: Vec<u16> = regexp_js_units(@input)
@@ -708,14 +739,14 @@ fn replace_body<R: Replacer>(i: @&Intrinsics, re: @&RegexpIntrinsics,
 # String.prototype.replace(searchValue, replaceValue).
 pub fn string_regex_replace(i: @&Intrinsics, re: @&RegexpIntrinsics,
                             this: Value, args: [Value]) -> Result<Value, RegexpFault>
-    let replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
-    replace_body(i, re, this, args, ReplaceMode.First, @replacer)
+    var replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
+    replace_body(i, re, this, args, ReplaceMode.First, @&replacer)
 
 # String.prototype.replaceAll(searchValue, replaceValue).
 pub fn string_regex_replace_all(i: @&Intrinsics, re: @&RegexpIntrinsics,
                                 this: Value, args: [Value]) -> Result<Value, RegexpFault>
-    let replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
-    replace_body(i, re, this, args, ReplaceMode.All, @replacer)
+    var replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
+    replace_body(i, re, this, args, ReplaceMode.All, @&replacer)
 
 # replace/replaceAll with a caller-supplied replacer. A JS callable needs the
 # VM to run it for each match, which the ZM2 object layer cannot do; a caller
@@ -724,5 +755,5 @@ pub fn string_regex_replace_with<R: Replacer>(i: @&Intrinsics,
                                               re: @&RegexpIntrinsics,
                                               this: Value, args: [Value],
                                               mode: ReplaceMode,
-                                              replacer: @R) -> Result<Value, RegexpFault>
+                                              replacer: @&R) -> Result<Value, RegexpFault>
     replace_body(i, re, this, args, mode, replacer)

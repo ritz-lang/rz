@@ -7,17 +7,20 @@
 # lastIndex) go through the Machine here, in the order ECMA-262 22.2 gives
 # them, so a conversion's side effects are seen and its throw propagates.
 
+import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.builtin { BuiltinError }
 import lib.builtin.regexp {
     ExecHit, RegExpAccessor, RegexpFault, arg_at, regexp_accessor_value, regexp_compile,
-    regexp_exec_at, regexp_make_string, regexp_new
+    regexp_exec_at, regexp_js_units, regexp_make_string, regexp_new
 }
 import lib.builtin.string_regex {
-    StringRegexMethod, string_regex_match, string_regex_match_all, string_regex_replace, string_regex_replace_all,
+    RecordedMatch, ReplaceMode, ReplaceRecorder, StringRegexMethod, replace_recorder_new,
+    string_regex_replace_with, string_regex_split, string_regex_match, string_regex_match_all, string_regex_replace, string_regex_replace_all,
     string_regex_search
 }
 import lib.convert { Machine, is_nullish, realm_try, to_js_string, to_number_abstract }
@@ -213,24 +216,98 @@ pub fn regexp_compile_call<M: Machine>(m: @&M, this: Value, args: [Value]) -> Re
     let done: Result<Value, RegexpFault> = regexp_compile(m.realm(), m.regexps(), this, args)
     regexp_try(m, done)
 
-# A String.prototype regex method on `this`: RequireObjectCoercible first,
-# then ToString of a receiver that is not a String, which may run script.
+# ToString of `value` as a String value: a String is itself, and anything
+# else converts, an object through its toString or valueOf.
+fn string_value_of<M: Machine>(m: @&M, value: Value) -> Result<Value, Abrupt>
+    if value.tag == ValueTag.String
+        return Ok(value)
+    let text: JSString = to_js_string(m, value)?
+    let made: Result<Value, BuiltinError> = m.realm().make_js_string(text)
+    realm_try(m, made)
+
+# A String.prototype method that takes a RegExp, on `this`. The conversions
+# that can run script happen here, in the spec's order: RequireObjectCoercible
+# and ToString of the receiver, a split limit's ToNumber, then ToString of a
+# pattern, search value or separator that is not a RegExp and of a
+# replacement that is not a function. A function replacement is called once
+# per match after every match is found.
 pub fn string_regex_call<M: Machine>(m: @&M, method: StringRegexMethod, this: Value,
                                      args: [Value]) -> Result<Value, Abrupt>
     if is_nullish(this)
         return Err(m.throw_error(ErrorClass.TypeError,
                                  "String.prototype method called on null or undefined"))
-    var receiver: Value = this
-    if this.tag != ValueTag.String
-        let text: JSString = to_js_string(m, this)?
-        let made: Result<Value, BuiltinError> = m.realm().make_js_string(text)
-        receiver = realm_try(m, made)?
+    let receiver: Value = string_value_of(m, this)?
+    var argv: Vec<Value> = vec_with_cap<Value>(args.len)
+    for arg in args
+        argv.push(arg)
+    if method == StringRegexMethod.Split and argv.len > 1 and argv[1].tag == ValueTag.Object
+        let limit: f64 = to_number_abstract(m, argv[1])?
+        argv.set(1, Value.from_number(limit))
+    if argv.len > 0 and argv[0].tag == ValueTag.Object and not m.regexps().is_regexp(argv[0])
+        argv.set(0, string_value_of(m, argv[0])?)
+    let replaces: bool = method == StringRegexMethod.Replace or method == StringRegexMethod.ReplaceAll
+    if replaces and argv.len > 1
+        if m.realm().is_function_value(argv[1])
+            let mode: ReplaceMode = if method == StringRegexMethod.Replace then ReplaceMode.First else ReplaceMode.All
+            return replace_by_function(m, mode, receiver, span_from_vec(@argv))
+        if argv[1].tag == ValueTag.Object
+            argv.set(1, string_value_of(m, argv[1])?)
+    let given: [Value] = span_from_vec(@argv)
     let done: Result<Value, RegexpFault> = match method
-        StringRegexMethod.Match => string_regex_match(m.realm(), m.regexps(), receiver, args)
+        StringRegexMethod.Match => string_regex_match(m.realm(), m.regexps(), receiver, given)
         StringRegexMethod.MatchAll =>
-            string_regex_match_all(m.realm(), m.regexps(), receiver, args)
-        StringRegexMethod.Search => string_regex_search(m.realm(), m.regexps(), receiver, args)
-        StringRegexMethod.Replace => string_regex_replace(m.realm(), m.regexps(), receiver, args)
+            string_regex_match_all(m.realm(), m.regexps(), receiver, given)
+        StringRegexMethod.Search => string_regex_search(m.realm(), m.regexps(), receiver, given)
+        StringRegexMethod.Split => string_regex_split(m.realm(), m.regexps(), receiver, given)
+        StringRegexMethod.Replace => string_regex_replace(m.realm(), m.regexps(), receiver, given)
         StringRegexMethod.ReplaceAll =>
-            string_regex_replace_all(m.realm(), m.regexps(), receiver, args)
+            string_regex_replace_all(m.realm(), m.regexps(), receiver, given)
     regexp_try(m, done)
+
+# replace or replaceAll on the String `receiver` with the function `args[1]`:
+# every match is found first, then the function is called with the match,
+# each capture (undefined when it did not take part), the position and the
+# whole string, and ToString of its answer replaces the match.
+fn replace_by_function<M: Machine>(m: @&M, mode: ReplaceMode, receiver: Value,
+                                   args: [Value]) -> Result<Value, Abrupt>
+    var recorder: ReplaceRecorder = replace_recorder_new()
+    let found: Result<Value, RegexpFault> = string_regex_replace_with(m.realm(), m.regexps(), receiver,
+                                                                      args, mode, @&recorder)
+    regexp_try(m, found)?
+    let input: JSString = to_js_string(m, receiver)?
+    let units: Vec<u16> = regexp_js_units(@input)
+    let function: Value = args[1]
+    var out: Vec<u16> = vec_with_cap<u16>(units.len)
+    var tail: i64 = 0
+    let matches: @Vec<RecordedMatch> = recorder.matches()
+    for at in 0..matches.len
+        let hit: @RecordedMatch = @matches[at]
+        append_units(@&out, @units, tail, hit.start)
+        let replacement: JSString = call_replacer(m, function, @input, hit, receiver)?
+        append_units(@&out, @regexp_js_units(@replacement), 0, replacement.len())
+        tail = hit.end
+    append_units(@&out, @units, tail, units.len)
+    let made: Result<Value, BuiltinError> = m.realm().make_js_string(JSString.from_units(out))
+    realm_try(m, made)
+
+# ToString of what `function` answers for one recorded match of `input`.
+fn call_replacer<M: Machine>(m: @&M, function: Value, input: @JSString, hit: @RecordedMatch,
+                             receiver: Value) -> Result<JSString, Abrupt>
+    var call_args: Vec<Value> = vec_with_cap<Value>(hit.groups.len + 3)
+    let matched: Result<Value, BuiltinError> = m.realm().make_js_string(input.slice(hit.start, hit.end))
+    call_args.push(realm_try(m, matched)?)
+    for group in hit.groups
+        match group
+            Some(text) =>
+                let made: Result<Value, BuiltinError> = m.realm().make_js_string(text.clone())
+                call_args.push(realm_try(m, made)?)
+            None => call_args.push(Value.from_undefined())
+    call_args.push(Value.from_number(hit.start as f64))
+    call_args.push(receiver)
+    let answer: Value = m.call(function, Value.from_undefined(), span_from_vec(@call_args))?
+    to_js_string(m, answer)
+
+# Append units `start..end` of `units` to `out`.
+fn append_units(out: @&Vec<u16>, units: @Vec<u16>, start: i64, end: i64)
+    for at in start..end
+        out.push(units[at])
