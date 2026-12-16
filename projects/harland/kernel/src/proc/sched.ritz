@@ -66,12 +66,13 @@ import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
-import proc.tick { ap_tick_wanted }
+import proc.tick { ap_tick_wanted, deadline_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox { MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain }
 import arch.x86_64.apic {
-    lapic_timer_start, lapic_timer_stop, lapic_tick_advance, lapic_watchdog_expired, lapic_local_tick_start
+    lapic_timer_start, lapic_timer_stop, lapic_tick_advance, lapic_watchdog_expired,
+    lapic_local_tick_start, lapic_deadline_arm
 }
 import fs.syscall { fs_process_select }
 import syscall.stack { kstack_top }
@@ -82,7 +83,7 @@ import proc.table {
     proc_run_start, proc_run_stop
 }
 import arch.x86_64.simd { simd_reset_slot }
-import proc.waitset { waitset_tick, waitset_any_armed }
+import proc.waitset { waitset_tick, waitset_any_armed, waitset_deadlines }
 import mm.shm { shm_detach_expired, shm_detach_wake_due }
 
 extern fn sched_switch(save_ksp: *u64, new_ksp: u64)
@@ -138,6 +139,8 @@ struct SchedCounts
     # every tick: a program running alone (waiting on a slow disk, say) adds
     # ticks that no scheduler could preempt on.
     contended: u64
+    # Early tick shots that fired for a wait-set deadline between two ticks.
+    deadline_shots: u64
 
 # Each CPU's own, by CPU index (literal length: MAX_CPUS); the reports sum
 # them (sched_totals).
@@ -156,7 +159,9 @@ var sched_moves_out: [64]u64
 
 # Every CPU's counters, summed (a racy sum: each is its CPU's own).
 fn sched_totals() -> SchedCounts
-    var t: SchedCounts = SchedCounts { ticks: 0, switches: 0, cr3_switches: 0, preemptions: 0, contended: 0 }
+    var t: SchedCounts = SchedCounts {
+        ticks: 0, switches: 0, cr3_switches: 0, preemptions: 0, contended: 0, deadline_shots: 0
+    }
     var c: i32 = 0
     while c < MAX_CPUS
         t.ticks = t.ticks + sched_counts[c].ticks
@@ -164,6 +169,7 @@ fn sched_totals() -> SchedCounts
         t.cr3_switches = t.cr3_switches + sched_counts[c].cr3_switches
         t.preemptions = t.preemptions + sched_counts[c].preemptions
         t.contended = t.contended + sched_counts[c].contended
+        t.deadline_shots = t.deadline_shots + sched_counts[c].deadline_shots
         c = c + 1
     t
 
@@ -221,6 +227,7 @@ fn sched_idle_main()
         # The process that just left this CPU for another (sched_move).
         sched_finish_move(cpu)
         sched_ap_tick_update(cpu)
+        sched_deadline_arm(cpu)
         # The detach timeout for holders whose waits do not sweep:
         # those on an AP (driver.ritz wait_collect). No kernel path is
         # part-way through the PMM or a page table here.
@@ -461,6 +468,8 @@ pub fn sched_block()
     disable_interrupts()
     let cpu: i32 = cpu_index()
     let me: i32 = proc_current_slot()
+    # The caller's own deadline, if it armed one, may fall before the tick.
+    sched_deadline_arm(cpu)
     while proc_state(me) != PROC_RUNNING
         let next: i32 = proc_pick_next()
         if next >= 0
@@ -507,6 +516,7 @@ pub fn sched_tick(from_user: bool)
     # sched_ap_tick_update keeps an AP's own tick running while any such
     # deadline is armed, so this runs on every CPU.
     waitset_tick(rdtsc())
+    sched_deadline_arm(cpu)
     # A driver wait's watchdog rides its own CPU's tick (arch/x86_64/apic.ritz).
     lapic_tick_advance()
     # The rest of the global duties are the BSP's, for every slot
@@ -520,6 +530,25 @@ pub fn sched_tick(from_user: bool)
     if next >= 0 and next != proc_current_slot()
         sched_counts[cpu].preemptions = sched_counts[cpu].preemptions + 1
         sched_switch_to(next)
+
+# The timer fired early on this CPU for a wait-set deadline due between two
+# ticks (apic.ritz lapic_tick_fired): wake whoever is due, and aim the next
+# shot. Not a tick: nothing is preempted and nothing counted in ticks moves.
+pub fn sched_deadline_fired()
+    let cpu: i32 = cpu_index()
+    sched_counts[cpu].deadline_shots = sched_counts[cpu].deadline_shots + 1
+    waitset_tick(rdtsc())
+    sched_deadline_arm(cpu)
+
+# While this CPU's tick runs, its timer fires early for the next wait-set
+# deadline due before the tick (any process's: the wake reaches the
+# sleeper's CPU from here). IF=0.
+fn sched_deadline_arm(cpu: i32)
+    if not sched_running[cpu]
+        return
+    match deadline_next(waitset_deadlines(), rdtsc())
+        Some(t) => lapic_deadline_arm(t)
+        None => pass
 
 # The BSP tick's remaining duties for the whole machine.
 fn sched_tick_global(from_user: bool)
@@ -589,6 +618,10 @@ pub fn sched_tick_count(cpu: i32) -> u64
     if cpu < 0 or cpu >= MAX_CPUS
         return 0
     volatile_load(@sched_counts[cpu].ticks)
+
+# How many early tick shots have fired for a wait-set deadline, every CPU's.
+pub fn sched_deadline_shot_count() -> u64
+    sched_totals().deadline_shots
 
 # How many process switches, and how many of them loaded another page
 # table, since boot (the latency window's before/after).

@@ -17,8 +17,8 @@
 import ritzlib.result
 import klog { klog, klog_dec, klog_hex }
 import ritzlib.cpu { CpuidRegs, cpuid }
-import io { outb, inb, cpu_pause, rdmsr, wrmsr, enable_interrupts }
-import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed }
+import io { outb, inb, cpu_pause, rdmsr, wrmsr, enable_interrupts, rdtsc }
+import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed, tsc_hz }
 import arch.x86_64.tsc_calc { LAPIC_CAL_WINDOW_US, lapic_timer_hz, lapic_timer_initial }
 import mm.pmm { Mb2BootInfo }
 import boot_abi.handoff { HarlandBootInfo }
@@ -32,7 +32,7 @@ import arch.x86_64.cpu_map {
 import arch.x86_64.idt { idt_load_current }
 import arch.x86_64.percpu { cpu_index, cpu_bringup, cpu_boot_stack_top, cpu_stack_alloc }
 import arch.x86_64.cpu_smp { smp_ap_run, smp_ap_idle }
-import arch.x86_64.lapic_timer { TimerOp, CpuTimer }
+import arch.x86_64.lapic_timer { TimerOp, CpuTimer, counts_until, shot_counts }
 import arch.x86_64.irq_dest {
     irq_dest_pick, irq_ext_dest_from_cpuid, ioapic_rte_hi, ioapic_rte_dest, msi_addr_lo, IRQ_DEST_NONE,
     IOAPIC_RTE_LEVEL, ioapic_rte_mode, ioapic_has_eoi_reg, ioapic_needs_directed_eoi, ioapic_eoi_value
@@ -338,6 +338,10 @@ fn lapic_timer_program(op: TimerOp)
             lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
             lapic_write(LAPIC_TIMER, LAPIC_WATCHDOG_VECTOR)
             lapic_write(LAPIC_TIMER_INITIAL, ticks)
+        TickShot(counts) =>
+            lapic_write(LAPIC_TIMER_DIVIDE, LAPIC_TIMER_DIV16)
+            lapic_write(LAPIC_TIMER, LAPIC_TIMER_VECTOR)
+            lapic_write(LAPIC_TIMER_INITIAL, counts)
         Mask =>
             lapic_write(LAPIC_TIMER_INITIAL, 0)
             lapic_write(LAPIC_TIMER, LAPIC_TIMER_MASKED)
@@ -364,6 +368,28 @@ pub fn lapic_watchdog_expired() -> bool
 # One tick passed on this CPU: count it against this CPU's watchdog.
 pub fn lapic_tick_advance()
     lapic_cpu_timers[cpu_index()].watchdog_tick()
+
+# A wait-set deadline is due at TSC `deadline`: this CPU's tick, if it
+# holds the timer, fires early for it when it falls before the next tick.
+# IF=0.
+pub fn lapic_deadline_arm(deadline: u64)
+    let now: u64 = rdtsc()
+    let delta: u64 = if deadline > now then deadline - now else 0
+    let rate: u64 = lapic_timer_rate_hz
+    let counts: u64 = shot_counts(counts_until(delta, tsc_hz(), rate), rate)
+    let t: *CpuTimer = @lapic_cpu_timers[cpu_index()]
+    lapic_timer_program(t.deadline_arm(counts, lapic_read(LAPIC_TIMER_CURRENT)))
+
+# The tick's vector fired on this CPU: true for a tick, false for an early
+# deadline shot alone. Programs what comes next. IF=0.
+pub fn lapic_tick_fired() -> bool
+    match lapic_cpu_timers[cpu_index()].tick_fired()
+        Tick(op) =>
+            lapic_timer_program(op)
+            true
+        Deadline(op) =>
+            lapic_timer_program(op)
+            false
 
 # Disarm this CPU's watchdog; a one-shot gives the timer back to this CPU's
 # tick, or masks it.

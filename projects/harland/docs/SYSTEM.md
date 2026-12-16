@@ -115,8 +115,12 @@ enabled. Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 
 The scheduler is preemptive round robin with no priorities, at
 `SCHED_HZ = 100`, a 10 ms LAPIC tick
-([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). Only ring 3 is
-preempted. The kernel is never preempted, and a syscall leaves the CPU only
+([`K/proc/sched.ritz`](../kernel/src/proc/sched.ritz)). A sleep or
+wait-set deadline due between two ticks does not wait for the next one: a
+CPU whose tick runs takes an early one-shot to it, then one back to the
+tick's phase
+([`K/arch/x86_64/lapic_timer.ritz`](../kernel/src/arch/x86_64/lapic_timer.ritz)).
+Only ring 3 is preempted. The kernel is never preempted, and a syscall leaves the CPU only
 by blocking.
 
 - **CPUs:** up to 64. A process is placed at spawn on the least-loaded CPU

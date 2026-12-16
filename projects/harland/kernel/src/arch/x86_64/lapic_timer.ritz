@@ -1,8 +1,17 @@
-# Harland - one CPU's LAPIC timer: its periodic scheduler tick and the
-# watchdog that bounds a sleep waiting on a device interrupt
+# Harland - one CPU's LAPIC timer: its periodic scheduler tick, the early
+# shots that meet a wait-set deadline between two ticks, and the watchdog
+# that bounds a sleep waiting on a device interrupt
 #
 # Every CPU has its own LAPIC timer, so every CPU has its own CpuTimer, and
-# only that CPU reads or writes it. The watchdog (drivers/irq_wait.ritz)
+# only that CPU reads or writes it.
+#
+# A deadline due before the next tick (deadline_arm) borrows the tick's
+# timer: a one-shot on the tick's vector to the deadline, then a one-shot to
+# where the tick was due, then the periodic tick again. So a sleep wakes on
+# its deadline, not on the tick after it, and the tick keeps its phase: the
+# work counted in ticks keeps its real durations.
+#
+# The watchdog (drivers/irq_wait.ritz)
 # rides the tick when this CPU's tick runs: it counts tick periods down and
 # never reprograms the timer, so preemption goes on. With no tick it owns
 # the timer as a one-shot, and the tick is put back when it stops. A tick
@@ -13,13 +22,27 @@
 # the ops.
 
 const U32_MAX: u64 = 0xFFFFFFFF
+const AIM_SHORT_DIV: u64 = 8                # a shot aims this fraction short
+const AIM_WHOLE_DIV: u64 = 10000            # 100 us: aimed whole
 
 # What to program into the LAPIC timer. Counts are in bus clock / 16.
 pub enum TimerOp
     Keep                        # leave the timer as it is
     Periodic(u32)               # periodic on the tick's vector, reloading this count
     OneShot(u32)                # one-shot on the watchdog's vector, firing after this count
+    TickShot(u32)               # one-shot on the tick's vector, firing after this count
     Mask                        # masked and not counting
+
+# Where the tick's vector is while the periodic tick holds the timer.
+pub enum TickPhase
+    Steady                      # periodic: the next fire is a tick
+    Early(u32)                  # a one-shot to a deadline; the tick is due this many counts later
+    Bridge                      # a one-shot to the tick, then periodic again
+
+# What a fire on the tick's vector was, and what to program next.
+pub enum Fired
+    Tick(TimerOp)               # a tick: its period passed
+    Deadline(TimerOp)           # an early shot only: a deadline is due, no tick
 
 # What the watchdog is doing on one CPU.
 pub enum Watchdog
@@ -31,6 +54,24 @@ pub enum Watchdog
 pub struct CpuTimer
     tick_initial: u32           # the periodic tick's count; 0 while it has none
     watchdog: Watchdog
+    phase: TickPhase
+
+# `delta` TSC cycles in timer counts at `timer_hz`, rounded up so a shot
+# never fires before its deadline. Capped at one second's counts, longer
+# than any tick, as is a TSC rate not yet known.
+pub fn counts_until(delta: u64, tsc_hz: u64, timer_hz: u64) -> u64
+    if tsc_hz == 0 or delta >= tsc_hz
+        return timer_hz
+    (delta * timer_hz + tsc_hz - 1) / tsc_hz
+
+# The counts to aim a shot at for a deadline `counts` away: an eighth
+# short, so a timer rate calibrated up to an eighth high (a loaded host
+# skews the calibration) still fires before the deadline, and the fire
+# re-aims at what is left. Within AIM_WHOLE_DIV of a second, the whole way.
+pub fn shot_counts(counts: u64, timer_hz: u64) -> u64
+    if counts <= timer_hz / AIM_WHOLE_DIV
+        return counts
+    counts - counts / AIM_SHORT_DIV
 
 fn clamp_u32(n: u64) -> u32
     if n > U32_MAX then U32_MAX as u32 else n as u32
@@ -43,6 +84,7 @@ impl CpuTimer
         if initial == 0
             return TimerOp.Keep
         self.tick_initial = initial
+        self.phase = TickPhase.Steady
         match self.watchdog
             OneShot => TimerOp.Keep
             Off | Riding => TimerOp.Periodic(initial)
@@ -54,6 +96,7 @@ impl CpuTimer
         if initial == 0
             return TimerOp.Keep
         self.tick_initial = 0
+        self.phase = TickPhase.Steady
         match self.watchdog
             Riding(left) =>
                 self.watchdog = Watchdog.OneShot
@@ -69,11 +112,49 @@ impl CpuTimer
             self.watchdog = Watchdog.OneShot
             return TimerOp.OneShot(ticks)
         let op: TimerOp = match self.watchdog
-            OneShot => TimerOp.Periodic(initial)
+            OneShot => self.periodic()
             Off | Riding => TimerOp.Keep
         let periods: u64 = ((ticks as u64) + (initial as u64) - 1) / (initial as u64)
         self.watchdog = Watchdog.Riding(clamp_u32(if periods == 0 then 1 else periods))
         op
+
+    # A wait-set deadline is due `counts` from now, the timer reading
+    # `current`. Before the next tick it takes an early shot to it; at or
+    # after the tick, or with no tick holding the timer, Keep.
+    pub fn deadline_arm(self: @&CpuTimer, counts: u64, current: u32) -> TimerOp
+        if self.tick_initial == 0
+            return TimerOp.Keep
+        match self.watchdog
+            OneShot => return TimerOp.Keep
+            Off | Riding => pass
+        let to_tick: u64 = match self.phase
+            Steady | Bridge => current as u64
+            Early(after) =>
+                if counts >= (current as u64)
+                    return TimerOp.Keep
+                (current as u64) + (after as u64)
+        if counts >= to_tick
+            return TimerOp.Keep
+        let shot: u64 = if counts == 0 then 1 else counts
+        self.phase = TickPhase.Early(clamp_u32(to_tick - shot))
+        TimerOp.TickShot(shot as u32)
+
+    # The tick's vector fired. An early shot's fire is a deadline alone,
+    # and the next shot goes to where the tick was due; any other is a tick.
+    pub fn tick_fired(self: @&CpuTimer) -> Fired
+        if self.tick_initial == 0
+            return Fired.Tick(TimerOp.Keep)
+        match self.phase
+            Steady => Fired.Tick(TimerOp.Keep)
+            Early(after) =>
+                self.phase = TickPhase.Bridge
+                Fired.Deadline(TimerOp.TickShot(after))
+            Bridge => Fired.Tick(self.periodic())
+
+    # The periodic tick takes the timer back.
+    fn periodic(self: @&CpuTimer) -> TimerOp
+        self.phase = TickPhase.Steady
+        TimerOp.Periodic(self.tick_initial)
 
     # One of this CPU's ticks passed: count it against a watchdog riding it.
     pub fn watchdog_tick(self: @&CpuTimer)
@@ -96,7 +177,7 @@ impl CpuTimer
     pub fn watchdog_stop(self: @&CpuTimer) -> TimerOp
         let initial: u32 = self.tick_initial
         let op: TimerOp = match self.watchdog
-            OneShot => if initial != 0 then TimerOp.Periodic(initial) else TimerOp.Mask
+            OneShot => if initial != 0 then self.periodic() else TimerOp.Mask
             Off | Riding => TimerOp.Keep
         self.watchdog = Watchdog.Off
         op

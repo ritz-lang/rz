@@ -49,10 +49,10 @@ const HANDOFF_US: u64 = 1000000
 const HALT_US: u64 = 100000
 const RESET_US: u64 = 1000000
 
-# A running controller's USBSTS is checked every HEALTH_TICKS BSP ticks
-# (100 ms): a Host Controller Error and a vanished controller raise no
-# interrupt, so only a look finds them.
-const HEALTH_TICKS: u32 = 10
+# A running controller's USBSTS is checked every HEALTH_US, on the first
+# BSP tick after it: a Host Controller Error and a vanished controller
+# raise no interrupt, so only a look finds them.
+const HEALTH_US: u64 = 100000
 
 # Supported Protocol capabilities kept; a controller lists two or three.
 const PROTOCOLS_MAX: u32 = 8
@@ -139,8 +139,7 @@ struct Xhci
     protocols: [8]PortProtocol
     nprotocols: u32
     state: HcState
-    deadline: u64           # the recovery step's TSC deadline
-    ticks: u32              # BSP ticks since the last health check
+    deadline: u64           # Running: the next health check; else the recovery step's, TSC
 
 var xhcs: [4]Xhci
 var nxhcs: u8 = 0
@@ -491,6 +490,7 @@ fn bring_up(h: *Xhci, mode: UsbIrqMode) -> Result<bool, XhciError>
     if not op_wait(h, OP_USBSTS, USBSTS_HCH, 0, HALT_US)
         return Err(XhciError.StartTimeout)
     h.state = HcState.Running
+    h.deadline = deadline_after_us(HEALTH_US)
     power_ports(h)
 
     log_hc(h)
@@ -586,16 +586,15 @@ fn give_up(h: *Xhci, why: StrView) -> HcStep
     HcStep.GaveUp
 
 # One BSP tick for controller `hc`: a running controller's health is
-# checked every HEALTH_TICKS; a recovering one's step is checked every
+# checked every HEALTH_US; a recovering one's step is checked every
 # tick. Interrupts are off (the tick's handler).
 pub fn xhci_tick(hc: u8) -> HcStep
     let h: *Xhci = hc_of(hc)
     match h.state
         Running =>
-            h.ticks += 1
-            if h.ticks < HEALTH_TICKS
+            if not deadline_passed(h.deadline)
                 return HcStep.Idle
-            h.ticks = 0
+            h.deadline = deadline_after_us(HEALTH_US)
             if not dead(h)
                 watch_vector(h)
                 return HcStep.Idle
@@ -633,7 +632,7 @@ pub fn xhci_tick(hc: u8) -> HcStep
                     return give_up(h, "start timed out")
                 return HcStep.Idle
             h.state = HcState.Running
-            h.ticks = 0
+            h.deadline = deadline_after_us(HEALTH_US)
             power_ports(h)
             log_hc(h)
             klog(": reset done, ports re-enumerating\n")

@@ -1,0 +1,121 @@
+# Harland sleep-wake boot test: a sleep wakes on its deadline, not on the
+# scheduler tick after it.
+#
+# Run in boot-test mode, as pid 1 (postinit.ritz driver_process_tests), with
+# the scheduler started. A batch is SLEEP_RUNS sleeps on nanosleep's own
+# park (tty_console_wait with a deadline, its wait set's), each for a length
+# that lands at a different point between two ticks, timed against its
+# deadline. A wake that waits for the next 10 ms tick is late by the rest of
+# the period, so the batch's deadlines, spread across it, are mostly a
+# millisecond or more late; one the early tick shot delivers
+# (arch/x86_64/lapic_timer.ritz) is late by the interrupt's path alone.
+#
+# The verdict is on the mechanism, which a loaded host cannot fake or
+# hide: a batch passes when early shots fired during all but SHOTLESS_MAX
+# of its sleeps (a deadline the tick's own handler reaches first is woken
+# there, on time). How late the wakes were is reported, not judged: a host
+# that deschedules the vCPU makes any wake late (load 130 on 48 cores: a
+# median of 3.6 ms), and a quiet KVM host measures it (a median of ~0.15 ms).
+# Up to SLEEP_BATCHES batches are tried. The line tools/test_tier1_boot.sh
+# reads (B: the batch that passed, or the last):
+#   [sleep-wake] OK: batch B, W of N wakes by early shot, median M us late,
+#   max X us, L late by 1 ms or more
+import klog { klog, klog_dec }
+import io { rdtsc }
+import arch.x86_64.tsc { tsc_hz, deadline_after_us }
+import tty.console { tty_console_wait }
+import proc.table { proc_current_slot }
+import proc.sched { sched_start, sched_stop, sched_deadline_shot_count }
+
+const SLEEP_RUNS: i32 = 12
+const SLEEP_BASE_US: u64 = 2000
+# Each run's sleep is this much longer than the last: eleven steps cover
+# 8.5 ms, most of a 10 ms tick period, so the deadlines fall all through it.
+const SLEEP_STEP_US: u64 = 770
+const LATE_US: u64 = 1000
+const SLEEP_BATCHES: i32 = 4
+const SHOTLESS_MAX: i32 = 3
+const US_PER_S: u64 = 1000000
+
+# TSC cycles as microseconds.
+fn cycles_us(cycles: u64) -> u64
+    cycles * US_PER_S / tsc_hz()
+
+# How late, in microseconds, a sleep of `us` woke against its deadline.
+fn sleep_lateness_us(us: u64) -> u64
+    let deadline: u64 = deadline_after_us(us)
+    tty_console_wait(false, Some(deadline))
+    let woke: u64 = rdtsc()
+    if woke > deadline then cycles_us(woke - deadline) else 0
+
+# The middle of `xs`, sorted in place (the upper middle for an even count).
+fn median(xs: [u64]) -> u64
+    let n: i64 = xs.len
+    if n == 0
+        return 0
+    for i in 1..n
+        var j: i64 = i
+        while j > 0 and xs[j - 1] > xs[j]
+            let t: u64 = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            j = j - 1
+    xs[n / 2]
+
+# One batch's wakes.
+struct Batch
+    median_us: u64
+    worst_us: u64
+    late_runs: i32          # wakes LATE_US or more late
+    shot_wakes: i32         # sleeps an early tick shot fired during
+
+impl Batch
+    fn passed(self: @Batch) -> bool
+        self.shot_wakes >= SLEEP_RUNS - SHOTLESS_MAX
+
+fn sleep_batch() -> Batch
+    var late: [SLEEP_RUNS]u64
+    var late_runs: i32 = 0
+    var shot_wakes: i32 = 0
+    var worst: u64 = 0
+    for i in 0..SLEEP_RUNS
+        let shots_before: u64 = sched_deadline_shot_count()
+        let l: u64 = sleep_lateness_us(SLEEP_BASE_US + (i as u64) * SLEEP_STEP_US)
+        if sched_deadline_shot_count() > shots_before
+            shot_wakes = shot_wakes + 1
+        late[i] = l
+        if l >= LATE_US
+            late_runs = late_runs + 1
+        if l > worst
+            worst = l
+    Batch {
+        median_us: median(@late), worst_us: worst, late_runs: late_runs, shot_wakes: shot_wakes
+    }
+
+pub fn sleep_wake_selftest() -> bool
+    klog("\nTesting sleep wakes against their deadlines...\n")
+    sched_start(proc_current_slot())
+    var b: Batch = sleep_batch()
+    var tried: i32 = 1
+    while not b.passed() and tried < SLEEP_BATCHES
+        b = sleep_batch()
+        tried = tried + 1
+    sched_stop()
+    let ok: bool = b.passed()
+    if ok
+        klog("[sleep-wake] OK: batch ")
+    else
+        klog("[sleep-wake] FAIL: batch ")
+    klog_dec(tried as i64)
+    klog(", ")
+    klog_dec(b.shot_wakes as i64)
+    klog(" of ")
+    klog_dec(SLEEP_RUNS as i64)
+    klog(" wakes by early shot, median ")
+    klog_dec(b.median_us as i64)
+    klog(" us late, max ")
+    klog_dec(b.worst_us as i64)
+    klog(" us, ")
+    klog_dec(b.late_runs as i64)
+    klog(" late by 1 ms or more\n")
+    ok
