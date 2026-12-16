@@ -2233,6 +2233,81 @@ def test_plan_boot_order_keeps_declared_order_when_not_likely():
         "Build the OS image (ritz0)", "E2E unrelated", "Boot a"]
 
 
+def test_every_main_yml_boot_has_a_cost():
+    """#6642: a new boot cannot land without a cost (it would sort as the
+    longest, unmeasured), and a removed one leaves no stale entry."""
+    boots = {s.name for s in ci_local.load_steps() if ci_local.is_boot_step(s.name)}
+    costs = ci_local.boot_costs.load()
+    assert sorted(boots - costs.keys()) == [], "boots with no boot_costs.toml entry"
+    assert sorted(costs.keys() - boots) == [], "boot_costs.toml entries main.yml lacks"
+    assert all(secs > 0 for secs in costs.values())
+
+
+def test_boot_groups_run_longest_first():
+    """#6642: each pooled group is sorted by cost, longest first; an unknown
+    boot sorts as the table's longest; ties and the groups themselves keep
+    their order (a non-pooled step still splits them)."""
+    def row(costs, names, pooled, want):
+        steps = [_step("j", n) for n in names]
+        by_name = {s.name: s for s in steps if s.name in pooled}
+        got = [[s.name for s in g]
+               for g in ci_local.plan_boot_groups(steps, by_name, costs)]
+        assert got == want, got
+
+    assert_rows(row, [
+        ("longest first", ({"Boot a": 10, "Boot b": 600, "Boot c": 60},
+                           ["Build x", "Boot a", "Boot b", "Boot c"],
+                           {"Boot a", "Boot b", "Boot c"},
+                           [["Boot b", "Boot c", "Boot a"]])),
+        ("unknown is the max", ({"Boot a": 10, "Boot b": 600},
+                                ["Boot a", "Boot new", "Boot b"],
+                                {"Boot a", "Boot new", "Boot b"},
+                                [["Boot new", "Boot b", "Boot a"]])),
+        ("ties keep order", ({"Boot a": 5, "Boot b": 5, "Boot c": 9},
+                             ["Boot a", "Boot b", "Boot c"],
+                             {"Boot a", "Boot b", "Boot c"},
+                             [["Boot c", "Boot a", "Boot b"]])),
+        ("groups stay apart", ({"Boot a": 1, "Boot b": 2, "Boot c": 3, "Boot d": 4},
+                               ["Boot a", "Boot b", "E2E", "Boot c", "Boot d"],
+                               {"Boot a", "Boot b", "Boot c", "Boot d"},
+                               [["Boot b", "Boot a"], ["Boot d", "Boot c"]])),
+        ("a skipped boot splits", ({"Boot a": 1, "Boot b": 2, "Boot c": 3},
+                                   ["Boot a", "Boot b", "Boot c"],
+                                   {"Boot a", "Boot c"},
+                                   [["Boot a"], ["Boot c"]])),
+    ])
+
+
+def test_boot_cost_model():
+    """The makespan model run_pool's scheduling implies, and the refresh
+    tool's p50 over gate logs' passing END lines."""
+    bc = ci_local.boot_costs
+
+    def span(jobs, width, want):
+        assert bc.makespan(jobs, width) == want
+
+    assert_rows(span, [
+        ("long boot last", ([(10, None)] * 5 + [(100, None)], 2, 120)),
+        ("long boot first", ([(100, None)] + [(10, None)] * 5, 2, 100)),
+        ("a lane serialises", ([(50, "p"), (50, "p"), (10, None)], 3, 100)),
+        ("a free job passes a busy lane", ([(50, "p"), (50, "p"), (10, None)], 2, 100)),
+        ("empty", ([], 6, 0)),
+    ])
+    log1 = ("[Boot a] START 2026-12-15T10:00:00+00:00\n"
+            "[Boot a] END 2026-12-15T10:01:40+00:00 100.0s rc=0\n"
+            "[Boot b] END 2026-12-15T10:01:40+00:00 900.0s rc=1\n"
+            "[E2E x] END 2026-12-15T10:01:40+00:00 50.0s rc=0\n")
+    log2 = "[Boot a] END 2026-12-15T11:00:00+00:00 300.4s rc=0\n"
+    log3 = "[Boot a] END 2026-12-15T12:00:00+00:00 200.6s rc=0\n"
+    got = bc.p50_costs({"1": log1, "2": log2, "3": log3}, {"Boot b": 7.0, "Boot a": 1.0})
+    assert got == {"Boot a": 201.0, "Boot b": 7.0}, got
+    text = bc.render({"Boot \"q\" a": 5.0, "Boot b": 9.0}, ["train-1.log"])
+    assert "#   train-1.log" in text
+    assert text.index("Boot b") < text.index("Boot \\\"q\\\" a")
+    import tomllib
+    assert tomllib.loads(text)["boots"] == {"Boot \"q\" a": 5, "Boot b": 9}
+
+
 POOL_WF = """\
 jobs:
   build-all:
@@ -2288,20 +2363,27 @@ def test_boot_steps_run_as_one_pool(pool_wf, monkeypatch):
 
 
 @pytest.mark.integration
-def test_likely_boots_run_before_the_unrelated_rest(pool_wf, monkeypatch):
-    """G8: a reachable boot read set pulls the boots ahead of E2E."""
+def test_likely_boots_run_before_the_unrelated_rest(pool_wf, monkeypatch, capsys):
+    """G8: a reachable boot read set pulls the boots ahead of E2E, and
+    within them the longest starts first (#6642), in the pool and in --list."""
     _, ran = pool_wf
     calls, _ = _spy_pool(monkeypatch)
+    monkeypatch.setattr(ci_local.boot_costs, "load",
+                        lambda: {"Boot one": 10.0, "Boot two": 600.0})
     monkeypatch.setattr(
         ci_local.ritz0_scope, "decide",
         lambda repo, base, step=ci_local.ritz0_scope.RITZ0:
         ci_local.ritz0_scope.Decision(False, [f"running {step.name}"]))
     assert ci_local.main(["--job", "build-all", "--diff-base", BASE]) == 0
-    assert calls == [["Boot one", "Boot two"]]
+    assert calls == [["Boot two", "Boot one"]]
     got = ran()
     assert got[0] == "build"
     assert set(got[1:3]) == {"boot1", "boot2"}
     assert got[-1] == "e2e"
+    capsys.readouterr()
+    assert ci_local.main(["--list"]) == 0
+    listed = [ln.strip() for ln in capsys.readouterr().out.splitlines() if "Boot " in ln]
+    assert listed == ["[.] Boot two  (~600s)", "[.] Boot one  (~10s)"], listed
 
 
 FAILING_BOOT_WF = """\
