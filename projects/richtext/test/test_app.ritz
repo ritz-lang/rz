@@ -8,7 +8,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.testlib { sandbox_path }
 
-import iris.core.geom { Size }
+import iris.core.geom { Rect, Size }
 import iris.core.page { Look, SetRun, TextPage }
 import iris.core.paint { PaintList, PaintOp }
 import iris.core.theme { Tone }
@@ -27,6 +27,14 @@ import test.support.grid { GridMetrics, PLAIN_ADVANCE, grid_metrics }
 const PATH: StrView = "note.md"
 const VIEW_W: f32 = 700.0
 const VIEW_H: f32 = 600.0
+# A window short enough that a few dozen lines overflow it.
+const SHORT_H: f32 = 200.0
+# A plain line's box in GridMetrics: 8 above the baseline, 2 below.
+const LINE: f32 = 10.0
+const PLAIN_ASCENT: f32 = 8.0
+const PLAIN_DESCENT: f32 = 2.0
+# Room for float rounding when a test adds up pixels the app scrolled by.
+const EPSILON: f32 = 0.01
 
 fn editor_over(files: MemFiles) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
     let app: RichText<GridMetrics, MemFiles> = RichText.open(PATH, grid_metrics(), files)
@@ -34,6 +42,48 @@ fn editor_over(files: MemFiles) -> TestUi<RichText<GridMetrics, MemFiles>, Input
 
 fn editor_of(markdown: StrView) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
     editor_over(MemFiles.holding(markdown))
+
+fn editor_sized(markdown: StrView, height: f32) -> TestUi<RichText<GridMetrics, MemFiles>, Input>
+    let files: MemFiles = MemFiles.holding(markdown)
+    let app: RichText<GridMetrics, MemFiles> = RichText.open(PATH, grid_metrics(), files)
+    TestUi.sized(app, Size { width: VIEW_W, height: height })
+
+# `count` one-line paragraphs, "line 0" to "line <count - 1>".
+fn long_document(count: i64) -> String
+    var out: String = String.new()
+    for i in 0..count
+        format_into(@&out, "line {i}\n\n")
+    out
+
+fn near(a: f32, b: f32) -> bool
+    let d: f32 = a - b
+    d < EPSILON and d > 0.0 - EPSILON
+
+# How tall iris laid the page out. Fails the calling test when it is not on
+# show.
+[[test_helper]]
+fn page_height(ui: @TestUi<RichText<GridMetrics, MemFiles>, Input>) -> f32
+    match ui.find_role(Role.Document)
+        Some(node) => ui.ui().bounds(node).height
+        None =>
+            assert false, "the page is on show"
+            0.0
+
+# The caret's mark on the page. Fails the calling test when it is not drawn.
+[[test_helper]]
+fn caret_mark(ui: @TestUi<RichText<GridMetrics, MemFiles>, Input>) -> Rect
+    let page: TextPage = page_of(ui)
+    match page.mark_at(0)
+        Some(m) => m.area
+        None =>
+            assert false, "the caret is drawn"
+            Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+# The page on show below the caret's line and the margin under it: 0 when
+# the page scrolled the least that shows them, negative when they are cut.
+[[test_helper]]
+fn room_below_caret(ui: @TestUi<RichText<GridMetrics, MemFiles>, Input>) -> f32
+    page_height(ui) - (caret_mark(ui).y + LINE + PAGE_MARGIN)
 
 fn ctrl(c: StrView) -> Key
     Key.Ctrl(c.as_bytes()[0] as u32)
@@ -380,4 +430,118 @@ fn test_disk_files_open_a_missing_file_empty_and_save_it() -> i32
             assert text.as_view().eq("a\n"), "the save is on disk"
         Err(_) =>
             assert false, "the saved file reads"
+    0
+
+[[test]]
+fn test_typing_past_the_bottom_scrolls_by_exactly_the_overflow() -> i32
+    var ui = editor_sized("", SHORT_H)
+    let height: f32 = page_height(@ui)
+    let lines: i64 = (height / LINE) as i64 + 4
+    let lowest: f32 = height - PAGE_MARGIN - LINE
+    for i in 1..lines
+        ui.type_text("x")
+        ui.press(Key.Enter)
+        let unscrolled: f32 = PAGE_MARGIN + LINE * (i as f32)
+        let expected: f32 = if unscrolled < lowest then unscrolled else lowest
+        let caret: Rect = caret_mark(@ui)
+        assert near(caret.y, expected), "the least scroll that shows the line and the margin"
+    let page: TextPage = page_of(@ui)
+    let first: SetRun = run_showing(@page, "x")
+    assert first.baseline < PAGE_MARGIN, "the first lines went up past the top"
+    0
+
+[[test]]
+fn test_up_at_the_top_line_scrolls_back_to_the_start() -> i32
+    let text: String = long_document(60)
+    var ui = editor_sized(text.as_view(), SHORT_H)
+    press_n(@&ui, Key.Down, 59)
+    assert ui.app().caret().eq(Pos.new(59, 0))
+    assert room_below_caret(@ui) > 0.0 - EPSILON, "the last line in view"
+    press_n(@&ui, Key.Up, 59)
+    assert ui.app().caret().eq(Pos.new(0, 0))
+    assert near(caret_mark(@ui).y, PAGE_MARGIN), "the page's top margin in view again"
+    let page: TextPage = page_of(@ui)
+    assert near(run_showing(@page, "line 0").baseline, PAGE_MARGIN + PLAIN_ASCENT)
+    0
+
+[[test]]
+fn test_page_down_moves_a_page_keeping_the_column_and_page_up_returns() -> i32
+    let text: String = long_document(80)
+    var ui = editor_sized(text.as_view(), SHORT_H)
+    let page_lines: i64 = (page_height(@ui) / LINE) as i64
+    press_n(@&ui, Key.Down, 3)
+    press_n(@&ui, Key.Right, 3)
+    let start: Pos = ui.app().caret()
+    let on_screen: f32 = caret_mark(@ui).y
+    ui.press(Key.PageDown)
+    let down: Pos = ui.app().caret()
+    assert down.block - start.block >= page_lines - 1, "about a page of lines down"
+    assert down.offset == 3, "the same column"
+    assert near(caret_mark(@ui).y, on_screen), "the page scrolled with the caret"
+    ui.press(Key.PageUp)
+    assert ui.app().caret().eq(start), "back where it was"
+    assert near(caret_mark(@ui).y, on_screen)
+    ui.press(Key.PageUp)
+    assert ui.app().caret().block == 0, "a page up near the top stops at the first line"
+    assert ui.app().caret().offset == 3, "in the column it kept"
+    0
+
+[[test]]
+fn test_page_down_at_the_end_stays_on_the_last_line() -> i32
+    let text: String = long_document(30)
+    var ui = editor_sized(text.as_view(), SHORT_H)
+    press_n(@&ui, Key.PageDown, 10)
+    assert ui.app().caret().block == 29
+    assert near(room_below_caret(@ui), 0.0), "the page's end at the window's bottom, not above it"
+    0
+
+[[test]]
+fn test_page_up_and_down_keep_the_column_across_short_lines() -> i32
+    var text: String = String.from("a long first line\n\n")
+    for _ in 0..60
+        text.push_str("x\n\n")
+    var ui = editor_sized(text.as_view(), SHORT_H)
+    ui.press(Key.End)
+    ui.press(Key.PageDown)
+    assert ui.app().caret().offset == 1, "the end of a short line"
+    ui.press(Key.PageUp)
+    assert ui.app().caret().eq(Pos.new(0, 17)), "back at the column it aimed for"
+    0
+
+[[test]]
+fn test_a_smaller_window_keeps_the_caret_in_view() -> i32
+    let text: String = long_document(60)
+    var ui = editor_sized(text.as_view(), VIEW_H)
+    press_n(@&ui, Key.Down, 30)
+    assert near(caret_mark(@ui).y, PAGE_MARGIN + 30.0 * LINE), "in view unscrolled"
+    ui.resize(Size { width: VIEW_W, height: SHORT_H })
+    let caret: Rect = caret_mark(@ui)
+    assert near(room_below_caret(@ui), 0.0), "scrolled the least that shows it"
+    ui.resize(Size { width: VIEW_W, height: VIEW_H })
+    let taller: Rect = caret_mark(@ui)
+    assert taller.y >= caret.y, "a taller window scrolls back only as far as the page's end needs"
+    assert room_below_caret(@ui) > 0.0 - EPSILON, "and the caret stays in view"
+    0
+
+[[test]]
+fn test_only_the_lines_in_view_are_set_on_the_page() -> i32
+    let text: String = long_document(100)
+    var ui = editor_sized(text.as_view(), SHORT_H)
+    let height: f32 = page_height(@ui)
+    var expected: i64 = 0
+    for i in 0..100
+        if PAGE_MARGIN + LINE * (i as f32) < height
+            expected += 1
+    assert page_of(@ui).run_count() == expected
+    press_n(@&ui, Key.PageDown, 3)
+    let page: TextPage = page_of(@ui)
+    for i in 0..page.run_count()
+        match page.run(i)
+            Some(run) =>
+                let below_top: bool = run.baseline + PLAIN_DESCENT > 0.0
+                let meets: bool = below_top and run.baseline - PLAIN_ASCENT < height
+                assert meets, "a line that meets the page"
+            None => pass
+    let most: i64 = (height / LINE) as i64 + 2
+    assert page.run_count() <= most, "scrolled, a line cut at each edge at most"
     0

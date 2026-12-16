@@ -3,12 +3,16 @@
 # shows the document as `richtext.layout` sets it, with the caret, and a
 # status line naming the file and whether it is saved.
 #
-# Keys: text types at the caret; Enter, Backspace, Delete, the arrows, Home
-# and End edit and move as usual (Enter on an empty list item ends the
-# list); Ctrl+B, Ctrl+I and Ctrl+U toggle a style over the word at the
-# caret; Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves; Escape closes. A
-# heading or list button turns the caret's block into that kind, or back
-# into a paragraph when it is that kind already.
+# Keys: text types at the caret; Enter, Backspace, Delete, the arrows, Home,
+# End, PageUp and PageDown edit and move as usual (Enter on an empty list
+# item ends the list); Ctrl+B, Ctrl+I and Ctrl+U toggle a style over the
+# word at the caret; Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves; Escape
+# closes. A heading or list button turns the caret's block into that kind,
+# or back into a paragraph when it is that kind already.
+#
+# A document taller than the page scrolls: after every edit and move the
+# page scrolls the least that shows the caret's line and a margin's worth of
+# page either side of it, and only the lines in view are set.
 #
 # The file is Markdown (`richtext.markdown`), read and written through
 # `Files` so a test runs with no disk. A file that does not load is never
@@ -21,7 +25,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
-import iris.core.geom { Length, Rect }
+import iris.core.geom { Length, Rect, Size }
 import iris.core.page { Look, TextPage }
 import iris.core.theme { Space, Surface, Tone }
 import iris.ui.app { App, Effect, Preferred, Resize }
@@ -65,6 +69,8 @@ pub enum Motion
     Down
     Home                        # the start of the caret's line
     End
+    PageUp                      # a page's height up, keeping the column as Up does
+    PageDown
 
 # What the user did.
 pub enum Input
@@ -79,6 +85,7 @@ pub enum Input
     Redo
     Save
     Quit
+    PageSized(Size)             # the size iris laid the page out at
 
 # Where documents are read from and written to: the file system, or a
 # test's fake.
@@ -122,6 +129,8 @@ pub struct RichText<T, F>
     saved: Saved
     revision: u64               # bumped whenever the page draws differently
     drawn: TextPage             # the page as set after the last message
+    viewport: f32               # the page's height on screen; 0 until iris says
+    scroll: f32                 # how far down the page's top edge shows, pixels
 
 impl<T: TextMetrics, F: Files> RichText<T, F>
     # The editor of the Markdown file at `path`: what it holds, or an
@@ -153,7 +162,9 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             goal_x: None,
             saved: saved,
             revision: 0,
-            drawn: TextPage.new(0)
+            drawn: TextPage.new(0),
+            viewport: 0.0,
+            scroll: 0.0
         }
         app.drawn = app.page()
         app
@@ -225,7 +236,11 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
                     self.edited()
             Save => self.save()
             Quit => return Ok(Effect.Close)
+            PageSized(size) =>
+                self.viewport = size.height
+                self.goal_x = goal_before
         self.caret = self.clamped(self.caret)
+        self.follow_caret()
         self.revision += 1
         self.drawn = self.page()
         Ok(Effect.None)
@@ -254,6 +269,49 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             Down => self.step_line(self.shown.down(self.caret, goal), goal)
             Home => self.caret = Pos.new(self.caret.block, self.line_of_caret().start)
             End => self.caret = Pos.new(self.caret.block, self.line_end())
+            PageUp => self.page_by(-self.viewport, goal)
+            PageDown => self.page_by(self.viewport, goal)
+
+    # Moves the caret `distance` pixels down the page (up when negative) to
+    # the stop nearest `goal`, or its own x when there is none, and scrolls
+    # the page as far as the caret moved, so it stays where it was on screen.
+    fn page_by(self: @&RichText<T, F>, distance: f32, goal: Option<f32>)
+        let from: Rect = self.caret_box()
+        let x: f32 = goal.unwrap_or(from.x)
+        self.caret = self.shown.hit(x, from.y + from.height / 2.0 + distance)
+        self.goal_x = Some(x)
+        self.scroll += self.caret_box().y - from.y
+
+    # The caret's rect, from the top of the document.
+    fn caret_box(self: @RichText<T, F>) -> Rect
+        match self.shown.caret_rect(self.caret)
+            Some(r) => r
+            None => unreachable("the caret is always a position of the document")
+
+    # Scrolls the least that shows the caret's line with a margin either
+    # side, and no further than the page goes.
+    fn follow_caret(self: @&RichText<T, F>)
+        if self.viewport <= 0.0
+            return
+        let caret: Rect = self.caret_box()
+        let bottom: f32 = caret.y + caret.height + 2.0 * PAGE_MARGIN
+        if bottom - self.scroll > self.viewport
+            self.scroll = bottom - self.viewport
+        if caret.y < self.scroll
+            self.scroll = caret.y
+        let furthest: f32 = self.page_height() - self.viewport
+        if self.scroll > furthest
+            self.scroll = furthest
+        if self.scroll < 0.0
+            self.scroll = 0.0
+
+    # The page's whole height: the document and the margins round it.
+    fn page_height(self: @RichText<T, F>) -> f32
+        self.shown.size().height + 2.0 * PAGE_MARGIN
+
+    # True when `height` pixels of the page from `top` meet the part on show.
+    fn in_view(self: @RichText<T, F>, top: f32, height: f32) -> bool
+        top + height > self.scroll and top < self.scroll + self.viewport
 
     # Takes a move to the line above or below, or stays put keeping `goal`.
     fn step_line(self: @&RichText<T, F>, step: Option<CaretMove>, goal: Option<f32>)
@@ -357,11 +415,13 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             return None
         Some(TextRange.new(Pos.new(self.caret.block, start), Pos.new(self.caret.block, end)))
 
-    # The page: every block's runs line by line, list markers, the caret.
+    # The page as it shows: the runs of the lines in view, their list
+    # markers, the caret. `top` and the y of what is set are from the page's
+    # top edge on screen.
     fn page(self: @&RichText<T, F>) -> TextPage
         var page: TextPage = TextPage.new(self.revision)
         let doc: @Document = self.editor.document()
-        var top: f32 = PAGE_MARGIN
+        var top: f32 = PAGE_MARGIN - self.scroll
         var number: i64 = 0
         for i in 0..doc.block_count()
             let block: @Block = match doc.block(i)
@@ -374,12 +434,13 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             self.set_marker(@&page, block, para, top, number)
             self.set_block(@&page, block, para, top)
             top += para.size().height
-        match self.shown.caret_rect(self.caret)
-            Some(r) =>
-                page.mark(Rect {
-                    x: PAGE_MARGIN + r.x, y: PAGE_MARGIN + r.y, width: CARET_WIDTH, height: r.height
-                }, Tone.Accent)
-            None => pass
+        let r: Rect = self.caret_box()
+        let y: f32 = PAGE_MARGIN + r.y
+        if self.in_view(y, r.height)
+            let caret: Rect = Rect {
+                x: PAGE_MARGIN + r.x, y: y - self.scroll, width: CARET_WIDTH, height: r.height
+            }
+            page.mark(caret, Tone.Accent)
         page
 
     # A list item's bullet or number, on its first line before its text.
@@ -388,6 +449,8 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
         let line: Line = match para.line(0)
             Some(l) => l
             None => return
+        if not self.shows(top, line)
+            return
         let size: f32 = self.metrics.size(block.kind)
         let x: f32 = PAGE_MARGIN
         match block.kind
@@ -405,14 +468,20 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
         let size: f32 = self.metrics.size(block.kind)
         for k in 0..para.line_count()
             match para.line(k)
-                Some(line) => set_line(page, block, para, line, top, size)
+                Some(line) =>
+                    if self.shows(top, line)
+                        set_line(page, block, para, line, top, size)
                 None => unreachable("k is below line_count()")
+
+    # True when `line` of the block whose top is `top` on screen meets the
+    # part of the page on show.
+    fn shows(self: @RichText<T, F>, top: f32, line: Line) -> bool
+        self.in_view(top + self.scroll + line.y, line.height)
 
 impl<T: TextMetrics, F: Files> App<Input> for RichText<T, F>
     fn view(self: @RichText<T, F>) -> Node<Input>
         let line: String = self.status()
         let words: String = self.editor.document().to_text()
-        let laid: f32 = self.shown.size().height + 2.0 * PAGE_MARGIN
         column<Input>().on_key(key_msg)
             row<Input>().height(Length.Px(TOOLBAR_HEIGHT)).gap(Space.S).pad(Space.S)
                 tool("B", "Bold", Input.Toggle(InlineStyle.Bold))
@@ -427,10 +496,10 @@ impl<T: TextMetrics, F: Files> App<Input> for RichText<T, F>
                 tool("Save", "Save", Input.Save)
             text_page<Input>(self.drawn.clone())
                 .width(Length.Px(PAGE_WIDTH + 2.0 * PAGE_MARGIN))
-                .height(Length.Px(laid))
+                .grow(1.0)
+                .on_size(Input.PageSized)
                 .label(words.as_view())
                 .surface(Surface.Sunken)
-            spacer<Input>(1.0)
             text<Input>(line.as_view()).role(Role.Status).pad(Space.S)
 
     fn update(self: @&RichText<T, F>, msg: Input) -> Effect
@@ -502,5 +571,7 @@ fn key_msg(key: Key) -> Option<Input>
         Down => Some(Input.Move(Motion.Down))
         Home => Some(Input.Move(Motion.Home))
         End => Some(Input.Move(Motion.End))
+        PageUp => Some(Input.Move(Motion.PageUp))
+        PageDown => Some(Input.Move(Motion.PageDown))
         Escape => Some(Input.Quit)
-        Tab | BackTab | PageUp | PageDown | Compose => None
+        Tab | BackTab | Compose => None

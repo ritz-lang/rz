@@ -115,7 +115,13 @@ line saying whether the file is saved.
 - **Keys.** Text types at the caret. Enter splits the block; on an empty
   list item it ends the list. Backspace and Delete remove a character and
   join blocks at a block's edge. The arrows, Home and End move the caret;
-  Up and Down keep their column across short lines.
+  PageUp and PageDown move it a page's height. Up, Down, PageUp and
+  PageDown keep their column across short lines.
+- **Scrolling.** The page fills the window between the toolbar and the
+  status line; iris tells the app its height (`on_size`). After every edit
+  and move the page scrolls the least that shows the caret's line with the
+  page margin either side, never past the document's end; PageUp and
+  PageDown scroll it with the caret.
 - **Styles.** Ctrl+B, Ctrl+I and Ctrl+U (and the B, I and U buttons)
   toggle the style over the word at the caret: the characters other than
   spaces on both sides of it. With spaces on both sides they do nothing.
@@ -127,7 +133,7 @@ line saying whether the file is saved.
 - **Drawing.** The page is an iris `text_page` leaf: the app sets each line
   of each run itself and hands iris the runs, each with its pen position,
   baseline, size and look (bold, italic, underline), and the caret as a
-  mark. Code shows in the accent tone.
+  mark. Only the lines in view are set. Code shows in the accent tone.
 
 `tools/test_richtext_boot.sh` is its QEMU gate: prismd with
 `/test/richtext_boot` as its one client opens `test/fixtures/boot_note.md`,
