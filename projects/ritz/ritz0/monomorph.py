@@ -913,8 +913,11 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
 
     def _want_method(self, receiver: Optional[rast.Type], method: str) -> None:
         """A call names `method` on `receiver`, a type (None: unknown)."""
+        # An alias under a pointer (`@Viewer`, `type Viewer = View<Fl>`) is
+        # the instance it names, as one at the top is (_type_of).
+        receiver = resolve_alias(receiver) if receiver is not None else None
         while isinstance(receiver, (rast.RefType, rast.PtrType)):
-            receiver = receiver.inner
+            receiver = resolve_alias(receiver.inner)
         if receiver is None or (isinstance(receiver, rast.NamedType)
                                 and receiver.name == 'unknown'):
             # Its receiver can't be told: wanted on every instance, so a
