@@ -72,7 +72,7 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 #   the module tail renders;
 # - fcx.match_lends, which says the match being lowered is `match @&place`, so
 #   its payloads bind as `@&T`; saved and restored around each match beside
-#   match_scrut_str.
+#   match_scrut_struct.
 #
 # The count is EmitterState's own fields plus those of its four parts (PARTS),
 # so moving a field between parts is not a new field, and a new one counts

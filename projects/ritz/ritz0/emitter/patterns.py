@@ -130,12 +130,7 @@ class PatternEmitter:
         # Check if matching on an integer type
         if isinstance(match_val.type, ir.IntType):
             return self._emit_integer_match(expr, match_val)
-
-        # A char pattern is refused on every scrutinee but a u8 (LARB R72);
-        # a type none of the above took (a pointer, say) says so at
-        # the pattern rather than with the generic "not supported" below.
-        self._refuse_char_arms(expr, False)
-        raise NotImplementedError(f"Match on type {match_val.type} not yet supported")
+        return self._emit_untested_match(expr, match_val)
 
     def _is_ref_scrutinee(self, scrut: rast.Expr) -> bool:
         """`match @place`, or a scrutinee whose type is a reference: the
@@ -1530,6 +1525,37 @@ class PatternEmitter:
 
         return self._emit_scalar_arm_bodies(expr, match_val, arm_blocks, merge_block,
                                             binds, rast.NamedType(None, 'StrView', []))
+
+    def _emit_untested_match(self, expr: rast.Match, match_val: ir.Value) -> ir.Value:
+        """Emit a match on a value no pattern can test: a struct, a pointer,
+        a float, a tuple.
+
+        match p
+            q => q.a
+
+        `_` and a name match anything (§8.2), so they are its only arms, and
+        the first of them is taken. Any other pattern is refused at the
+        pattern, by what it would need the scrutinee to be.
+        """
+        self._refuse_or_alternatives(expr, lambda name: False)
+        self._refuse_char_arms(expr, False)
+        self._resolve_module_consts(expr)
+        self._refuse_pattern_kind(expr, rast.VariantPattern, rast.LitPattern)
+        self._refuse_arm_names(expr, lambda name: False)
+        self._require_reachable(expr, lambda arms: match_coverage.scalar_gap(arms, ()),
+                                match_coverage.scalar_test({}))
+
+        arm_blocks = [self.current_fn.append_basic_block(f"match.arm.{i}")
+                      for i in range(len(expr.arms))]
+        merge_block = self.current_fn.append_basic_block("match.merge")
+        # Reachability leaves one arm, a catch-all.
+        self.builder.branch(arm_blocks[0])
+
+        def binds(pattern):
+            return isinstance(pattern, rast.IdentPattern)
+
+        return self._emit_scalar_arm_bodies(expr, match_val, arm_blocks, merge_block,
+                                            binds, self._infer_ritz_type(expr.expr))
 
     def _emit_scalar_arm_bodies(self, expr: rast.Match, match_val: ir.Value,
                                 arm_blocks: list, merge_block, binds,
