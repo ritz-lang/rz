@@ -217,7 +217,7 @@ def test_hung_runtime_object_compile_fails(hung_tools, tmp_path, capsys, monkeyp
     b = _load_build()
     obj = tmp_path / "rt.o"
     obj.with_suffix(".ll").write_text("; empty\n")
-    assert b.ensure_runtime_object(obj) is False
+    assert b.ensure_runtime_object(obj) is None
     assert "timed out after 1s" in capsys.readouterr().err
 
 

@@ -820,8 +820,16 @@ def report_compile_failures(failures: List[Tuple[Path, str]], compiler: str) -> 
     print(file=sys.stderr)
 
 
-def ensure_runtime_object(obj_path: Path) -> bool:
-    """Build a runtime `_start` object from its tracked `.ll` if needed.
+def ensure_runtime_object(base: Path) -> Optional[Path]:
+    """Build a runtime `_start` object from its tracked `.ll` if needed, and
+    return the object to link; None once a failure has been reported.
+
+    `base` is `runtime/<shim>.o`, the object rllvm lowers. Under
+    RITZ_OBJ_PRODUCER=clang (every producer build, and the back-out switch)
+    the shim is lowered to `runtime/<shim>.clang.o` instead
+    (`runtime_object_path`): one shared object for both made each kind of
+    build rewrite the other's, and a concurrent build linked whichever
+    `_start` was there last.
 
     The runtime objects under `runtime/` are *derived* artifacts: the `.ll`
     sources are tracked in git, the `.o` files are gitignored. Previously
@@ -848,19 +856,18 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     clang on its exit 2), with the shim's flags, `-c` alone. The producer
     that wrote it is in `<obj>.producer` (`runtime_stamp_path`); a missing
     or different stamp rebuilds the shim.
-
-    Returns True if `obj_path` exists (or was just built) and is current.
     """
-    ll_path = obj_path.with_suffix(".ll")
+    ll_path = base.with_suffix(".ll")
     if not ll_path.exists():
         print(f"  ✗ Runtime source not found: {ll_path}", file=sys.stderr)
-        return False
+        return None
 
     try:
         stamp = producers.stamp_text(producers.obj_identity(RUNTIME_OBJ_FLAGS))
+        obj_path = runtime_object_path(base, producers.routes_to_rllvm(RUNTIME_OBJ_FLAGS))
     except producers.ProducerError as e:
-        print(f"  ✗ Failed to build runtime object {obj_path.name}: {e}", file=sys.stderr)
-        return False
+        print(f"  ✗ Failed to build runtime object {base.name}: {e}", file=sys.stderr)
+        return None
     stamp_path = runtime_stamp_path(obj_path)
     source_path = runtime_source_path(obj_path)
     source = hashlib.sha256(ll_path.read_bytes()).hexdigest()
@@ -868,7 +875,7 @@ def ensure_runtime_object(obj_path: Path) -> bool:
     # Up to date? Nothing to do.
     if (obj_path.exists() and _read_text(stamp_path) == stamp
             and _read_text(source_path) == source):
-        return True
+        return obj_path
 
     # Build into a private temp file and rename it into place.
     # The object is at a fixed path shared by every concurrent build (xdist
@@ -884,7 +891,7 @@ def ensure_runtime_object(obj_path: Path) -> bool:
         if error is not None:
             print(f"  ✗ Failed to build runtime object {obj_path.name}:\n{error}",
                   file=sys.stderr)
-            return False
+            return None
         os.replace(tmp_path, obj_path)
         # The records after the object: a concurrent reader at worst pairs a
         # new object with an old record and rebuilds it, never an old object
@@ -897,7 +904,15 @@ def ensure_runtime_object(obj_path: Path) -> bool:
         tmp_path.unlink(missing_ok=True)
         tmp_stamp.unlink(missing_ok=True)
         tmp_source.unlink(missing_ok=True)
-    return True
+    return obj_path
+
+
+def runtime_object_path(base: Path, lowered_by_rllvm: bool) -> Path:
+    """The object a shim lowered by rllvm (`base`, `runtime/<shim>.o`) or by
+    clang alone (`runtime/<shim>.clang.o`) is published as."""
+    if lowered_by_rllvm:
+        return base
+    return base.with_name(base.name.removesuffix(".o") + ".clang.o")
 
 
 # The shim's object flags: `-c` alone (no -O2, no -fPIC), as `clang -c -o
@@ -2113,11 +2128,10 @@ def compile_binary(name: str, src_path: Path, out_dir: Path, additional_sources:
     else:
         artifact_dir = scratch_dir(cache)
 
-    # One entry path: the same `_start` whatever shape `main` has.
-    runtime_obj = RITZ_START
-
-    # Build the runtime object on demand — it is derived from a tracked .ll.
-    if not ensure_runtime_object(runtime_obj):
+    # One entry path: the same `_start` whatever shape `main` has, built on
+    # demand from its tracked .ll.
+    runtime_obj = ensure_runtime_object(RITZ_START)
+    if runtime_obj is None:
         return None
 
     try:
@@ -2488,15 +2502,14 @@ def freestanding_runtime_path(bin_config: BinaryConfig) -> Path:
 def freestanding_runtime_object(bin_config: BinaryConfig) -> Optional[Path]:
     """The _start shim a link_runtime [[bin]] links first: it calls main()
     and then sys_exit(). None once a failure has been reported."""
-    runtime_path = freestanding_runtime_path(bin_config)
-    runtime_name = runtime_path.name
-
-    if not ensure_runtime_object(runtime_path):
+    base = freestanding_runtime_path(bin_config)
+    runtime_path = ensure_runtime_object(base)
+    if runtime_path is None:
         # A freestanding/UEFI target can legitimately have no shim,
         # but link_runtime was explicitly requested — so this is fatal.
-        print(f"  ✗ Could not provide runtime object: {runtime_path}", file=sys.stderr)
+        print(f"  ✗ Could not provide runtime object: {base}", file=sys.stderr)
         return None
-    print(f"  📦 Linking with runtime: {runtime_name}")
+    print(f"  📦 Linking with runtime: {runtime_path.name}")
     return runtime_path
 
 

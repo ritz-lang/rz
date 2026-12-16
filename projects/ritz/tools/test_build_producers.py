@@ -336,20 +336,20 @@ def _stamp(obj: Path) -> Path:
 
 def test_shim_goes_to_rllvm_and_is_stamped(build, fakes, tmp_path):
     obj = _shim(tmp_path)
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     (call,) = fakes.calls()
     assert call["tool"] == "rllvm" and call["args"][0] == "-c"
     assert obj.read_text() == "obj by rllvm"
     import producers
     assert _stamp(obj).read_text() == producers.stamp_text(producers.obj_identity(["-c"]))
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert len(fakes.calls()) == 1, "a current, stamped shim is not rebuilt"
 
 
 def test_shim_exit_2_falls_back_to_clang(build, fakes, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_RLLVM_MODE", "unsupported")
     obj = _shim(tmp_path)
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert [c["tool"] for c in fakes.calls()] == ["rllvm", "clang"]
     assert obj.read_text() == "obj by clang"
 
@@ -357,7 +357,7 @@ def test_shim_exit_2_falls_back_to_clang(build, fakes, tmp_path, monkeypatch):
 def test_shim_rllvm_failure_publishes_nothing(build, fakes, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_RLLVM_MODE", "fail")
     obj = _shim(tmp_path)
-    assert build.ensure_runtime_object(obj) is False
+    assert build.ensure_runtime_object(obj) is None
     assert fakes.calls("clang") == []
     assert not obj.exists() and not _stamp(obj).exists()
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == [
@@ -370,7 +370,7 @@ def test_missing_or_different_stamp_rebuilds_the_shim(build, fakes, tmp_path, st
     obj.write_text("old object")
     if stamp is not None:
         _stamp(obj).write_text(stamp)
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert obj.read_text() == "obj by rllvm"
 
 
@@ -379,21 +379,33 @@ def test_changed_source_rebuilds_the_shim_whatever_its_mtime(build, fakes, tmp_p
     object that is newer than it still lowers again."""
     obj = _shim(tmp_path)
     ll = obj.with_suffix(".ll")
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert obj.with_name(obj.name + ".source").read_text() == build.hashlib.sha256(b"; shim\n").hexdigest()
     ll.write_text("; the other branch's shim\n")
     older = obj.stat().st_mtime_ns - 10**9
     os.utime(ll, ns=(older, older))
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert len(fakes.calls()) == 2, "the changed source was not lowered again"
 
 
-def test_switching_producer_rebuilds_the_shim(build, fakes, tmp_path, monkeypatch):
+def test_clang_producer_lowers_its_own_shim_beside_rllvms(build, fakes, tmp_path,
+                                                         monkeypatch):
+    """A producer build (RITZ_OBJ_PRODUCER=clang) and every other build of
+    the tree link their own `_start`: lowered into one shared object, each
+    rewrote the other's, and a build linked whichever was there last."""
     obj = _shim(tmp_path)
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
+    rllvm_stamp = _stamp(obj).read_text()
     monkeypatch.setenv("RITZ_OBJ_PRODUCER", "clang")
-    assert build.ensure_runtime_object(obj) is True
-    assert obj.read_text() == "obj by clang"
+    clang_obj = tmp_path / "ritz_start.x86_64.clang.o"
+    assert build.ensure_runtime_object(obj) == clang_obj
+    assert clang_obj.read_text() == "obj by clang"
+    assert obj.read_text() == "obj by rllvm", "the clang lowering rewrote rllvm's shim"
+    assert _stamp(obj).read_text() == rllvm_stamp
+    monkeypatch.delenv("RITZ_OBJ_PRODUCER")
+    assert build.ensure_runtime_object(obj) == obj
+    assert [c["tool"] for c in fakes.calls()] == ["rllvm", "clang"], (
+        "switching back lowered rllvm's shim again")
 
 
 def test_stamp_is_written_after_the_object_is_replaced(build, fakes, tmp_path,
@@ -409,7 +421,7 @@ def test_stamp_is_written_after_the_object_is_replaced(build, fakes, tmp_path,
         return real(src, dst)
 
     monkeypatch.setattr(build.os, "replace", spy)
-    assert build.ensure_runtime_object(obj) is True
+    assert build.ensure_runtime_object(obj) == obj
     assert seen and seen[0] != _stamp(obj).read_text(), (
         "the new stamp existed before the new object: a reader could pair "
         "an old object with a new stamp")
