@@ -50,19 +50,27 @@ import test_runner  # noqa: E402
 
 
 @pytest.mark.unit
-def test_scratch_dir_is_under_the_system_temp_dir():
+@pytest.mark.parametrize("behind_a_link", [False, True])
+def test_scratch_dir_is_under_the_system_temp_dir(behind_a_link, tmp_path, monkeypatch):
     """The helper places scratch outside the tree under test.
 
     Asserting `is_relative_to(gettempdir())` rather than merely "not inside the
     repo" states the positive invariant: we know where scratch goes, so the OS
-    reclaims a leak and no walk of the source tree can ever reach it.
+    reclaims a leak and no walk of the source tree can ever reach it. Both
+    sides are resolved, so a temp dir behind a symlink is still the temp dir.
     """
+    if behind_a_link:
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "link"))
     scratch = Path(test_runner.make_scratch_dir())
     try:
-        assert scratch.is_relative_to(Path(tempfile.gettempdir()).resolve()), (
-            f"scratch dir {scratch} is not under {tempfile.gettempdir()}"
+        temp = Path(tempfile.gettempdir())
+        assert scratch.resolve().is_relative_to(temp.resolve()), (
+            f"scratch dir {scratch} is not under {temp}"
         )
-        assert not scratch.is_relative_to(RITZ_DIR), (
+        assert not scratch.resolve().is_relative_to(RITZ_DIR.resolve()), (
             f"scratch dir {scratch} is inside the tree under test"
         )
     finally:
@@ -78,10 +86,10 @@ def test_scratch_dir_is_not_relative_to_the_current_directory(tmp_path, monkeypa
     directory under /tmp. Changing cwd to somewhere outside the temp dir and
     re-checking is what distinguishes "uses gettempdir" from "uses cwd".
     """
-    monkeypatch.chdir(tmp_path if not tmp_path.is_relative_to(Path(tempfile.gettempdir()).resolve()) else RITZ_DIR)
+    monkeypatch.chdir(tmp_path if not tmp_path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()) else RITZ_DIR)
     scratch = Path(test_runner.make_scratch_dir())
     try:
-        assert scratch.parent != Path.cwd().resolve(), (
+        assert scratch.resolve().parent != Path.cwd().resolve(), (
             "scratch dir was created in the current directory"
         )
     finally:

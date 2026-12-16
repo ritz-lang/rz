@@ -468,10 +468,11 @@ def _the_library(pkg_dir: Path, config: dict):
 
 
 def _module_set(pkg_dir: Path, lib) -> list[str]:
+    root = Path(pkg_dir).resolve()
     rels = []
     for m in lib.modules:
         try:
-            rels.append(Path(m).resolve().relative_to(pkg_dir).as_posix())
+            rels.append(Path(m).resolve().relative_to(root).as_posix())
         except ValueError:
             raise PackageError(f"lib{lib.name}: {m} is outside {pkg_dir}") from None
     return sorted(rels)
@@ -567,6 +568,7 @@ def build_archive(pkg_dir: Path, profile: str, compiler: str, out_dir: Path,
     import build_pipeline as bp
     import manifest
     from resolve import package_import_namespaces, package_sources
+    pkg_dir = Path(pkg_dir).resolve()
     config = manifest.load(pkg_dir / "ritz.toml")
     lib = archive_modules(pkg_dir, profile)
     if namespaces is None:
