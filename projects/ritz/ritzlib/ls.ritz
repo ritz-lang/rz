@@ -48,6 +48,7 @@ import ritzlib.sort { sort }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.fmt.digits { fmt_i64_into, fmt_u64_into }
 import ritzlib.sys { Stat }
+import ritzlib.time { now }
 
 # Default terminal width for -C, as before in the shell builtin.
 const LS_WIDTH: i64 = 80
@@ -78,6 +79,7 @@ pub struct LsOptions
     columns: bool     # -C (false: -1, one per line)
     color: bool       # type color around the name
     width: i64        # visible columns available to -C
+    now: Option<i64>  # the wall clock in Unix seconds, for -l's date; None when unset
 
 # The listing as data: stdout text (newline-terminated lines), stderr text,
 # and the exit status. `live` writes each line to fd 1/2 as it is produced
@@ -211,7 +213,8 @@ fn apply_short(opts: @&LsOptions, a: StrView) -> Result<(), LsArgError>
 fn parse_args(args: Span<StrView>, default_columns: bool) -> Result<Parsed, LsArgError>
     var opts: LsOptions = LsOptions {
         long: false, all: false, classify: false,
-        columns: default_columns, color: default_columns, width: LS_WIDTH
+        columns: default_columns, color: default_columns, width: LS_WIDTH,
+        now: wall_seconds()
     }
     var operands: Vec<StrView> = vec_new<StrView>()
     var flags_done: bool = false
@@ -445,10 +448,28 @@ fn push_two(line: @&String, n: i64)
         line.push('0')
     line.push_str(s)
 
-# "Nov 30 00:47" in UTC, GNU ls's shape for a recent file; the year is not
-# printed, so the column never widens. (The ticket compares mode, size and
-# name with GNU ls; the timestamp is informational.)
-fn push_time(line: @&String, t: i64)
+# Half a mean Gregorian year (365.2425 days) in seconds: GNU ls's "recent".
+const HALF_YEAR_SECONDS: i64 = 15778476
+
+# The wall clock in Unix seconds, or None while the system has none (Harland
+# before its RTC is read, where now() reports the epoch).
+fn wall_seconds() -> Option<i64>
+    let secs: i64 = now().tv_sec
+    if secs <= 0
+        return None
+    Some(secs)
+
+# Whether -l shows `t` with its time of day rather than its year: GNU ls's
+# rule, no later than `now` and less than half a year before it. With no
+# wall clock every time is recent.
+fn is_recent(t: i64, now_secs: Option<i64>) -> bool
+    match now_secs
+        Some(n) => t <= n and n - t < HALF_YEAR_SECONDS
+        None => true
+
+# `t` in UTC as GNU ls's -l column: "Nov 30 00:47" when recent (is_recent),
+# else "Nov 30  2025". Both are twelve characters wide.
+fn push_time(line: @&String, t: i64, now_secs: Option<i64>)
     var days: i64 = t / 86400
     var secs: i64 = t - days * 86400
     if secs < 0
@@ -463,9 +484,13 @@ fn push_time(line: @&String, t: i64)
         line.push(' ')
     line.push_i64(c.day)
     line.push(' ')
-    push_two(line, hour)
-    line.push(':')
-    push_two(line, minute)
+    if is_recent(t, now_secs)
+        push_two(line, hour)
+        line.push(':')
+        push_two(line, minute)
+    else
+        line.push(' ')
+        line.push_i64(c.year)
 
 # One -l line: mode, size (right-aligned to `size_width`), mtime, then the
 # name as push_name writes it. `stat` is None for an entry that could not
@@ -479,7 +504,7 @@ fn long_line(name: StrView, stat: Option<Stat>, size_width: i64, opts: @LsOption
             pad_spaces(@&line, size_width - digits_i64(st.byte_size()))
             line.push_i64(st.byte_size())
             line.push(' ')
-            push_time(@&line, st.mtime_sec())
+            push_time(@&line, st.mtime_sec(), opts.now)
             line.push(' ')
             push_name(@&line, name, mark_of(st.type_mode(), opts.classify), opts)
         None =>

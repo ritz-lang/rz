@@ -2,10 +2,10 @@
 # Fd.stat.
 #
 # The record is a kind, the permission bits open(O_CREAT, mode) gave the
-# file, a size and one modified time on the file clock (kernel/src/fs/kfs.ritz
-# kfs_clock: strictly increasing over every commit). A write fd's bytes reach
-# the file on close,
-# so that is when stat sees a new size and a new mtime. Each step runs on a
+# file, a size and one modified time on the file clock (kernel/src/fs/
+# file_clock.ritz: the wall clock, strictly increasing over every commit). A
+# write fd's bytes reach the file on close, so that is when stat sees a new
+# size and a new mtime, within a minute of `date`. Each step runs on a
 # RAM path (/tmp) and, when the boot has a storage disk, on /var, which goes
 # through the persistent subtree too. Each exit code names the step that
 # failed: 10 + step for /tmp, 30 + step for /var, 50 + step for the console
@@ -14,18 +14,24 @@
 # The file is created fresh each run. Its name carries the boot count
 # (/var/boots), as a reboot keeps /var. tools/test_tier1_boot.sh requires
 # the final PASS line to name /var, so the /var leg cannot skip unnoticed
-# on a boot that has the disk.
+# on a boot that has the disk. The /var file's final mtime is printed
+# ("mtime /var/stat_N <ns>"), and the next boot prints the mtime it reads
+# for it ("kept /var/stat_N <ns>"): the boot test checks the two agree.
 
 import ritzlib.fs { stat, read_file }
 import ritzlib.fd { Fd, fd_open, fd_stdout, Stat, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC }
 import ritzlib.harland.abi { FileKind }
 import ritzlib.errno { Errno }
 import ritzlib.option
+import ritzlib.fmt.digits { fmt_i64_into }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import ritzlib.time { now }
 
 const NS_PER_SEC: i64 = 1000000000
+# How far a just-written file's mtime may be from the wall clock.
+const WALL_SLACK_SEC: i64 = 60
 const MODE_0750: i32 = 488
 const MODE_0644: i32 = 420
 const MODE_100750: i32 = 33256     # a regular file, 0750, as st_mode
@@ -86,6 +92,13 @@ fn run_steps(dir: StrView, path: StrView) -> i32
         return fail(2, "stat size after writing 5 bytes is not 5")
     if mtime_of(@first) <= 0
         return fail(2, "stat mtime after a write is 0")
+    let wall: i64 = now().tv_sec
+    if wall <= 0
+        return fail(2, "the wall clock is not set")
+    let skew: i64 = first.modified.tv_sec - wall
+    if skew > WALL_SLACK_SEC or skew < 0 - WALL_SLACK_SEC
+        print("[stat_test] mtime {first.modified.tv_sec} s, wall clock {wall} s\n")
+        return fail(2, "stat mtime is not within a minute of the wall clock")
 
     # 3. Rewrite and close: size and mtime move, the kind and mode stay.
     match write_through(path, O_WRONLY | O_TRUNC, MODE_0644, "hello, world")
@@ -130,6 +143,26 @@ fn run_steps(dir: StrView, path: StrView) -> i32
             _ => return fail(9, "stat of a missing path is not NoEnt")
     0
 
+# The mtime of `path` in nanoseconds, printed as "<what> <path> <ns>" for
+# the boot test; nothing when it can't be read.
+fn report_mtime(what: StrView, path: StrView)
+    match stat(path)
+        Ok(st) =>
+            let ns: i64 = mtime_of(@st)
+            print("[stat_test] {what} {path} {ns}\n")
+        Err(_) => pass
+
+# The previous boot's /var file, named by the boot count before `boots`;
+# None on the first boot or a count that isn't a number.
+fn previous_file(boots: StrView) -> Option<String>
+    match boots.trim().parse_i64()
+        Some(n) =>
+            if n <= 1
+                return None
+            var prev: [24]u8
+            Some(file_in("/var", fmt_i64_into(@prev, n - 1)))
+        None => None
+
 # `dir` + "/stat_" + `tag`: a name no earlier boot used.
 fn file_in(dir: StrView, tag: StrView) -> String
     var s: String = string_from(dir)
@@ -162,10 +195,14 @@ pub fn main() -> i32
         print("[stat_test] PASS: /tmp (no storage disk, /var skipped)\n")
         return 0
 
+    match previous_file(boots.as_view())
+        Some(prev) => report_mtime("kept", prev.as_view())
+        None => pass
     let var_file: String = file_in("/var", boots.as_view())
     let persist: i32 = run_steps("/var", var_file.as_view())
     if persist != 0
         return 30 + persist
+    report_mtime("mtime", var_file.as_view())
 
     print("[stat_test] PASS: /tmp and /var\n")
     0

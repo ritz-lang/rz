@@ -4001,9 +4001,9 @@ link to a directory is `false`):
 `st_mtime_ns` the same way on each. Harland (#4832) fills `st_mode` (type and
 permission bits: the `O_CREAT` mode a file was created with, 0644 otherwise,
 0755 for a directory), `st_size`, `st_nlink`, `st_blksize`, `st_blocks`, and
-`st_mtime` / `st_mtime_ns` from its file clock: nanoseconds that only move
-forward, across reboots too, and differ on every commit (a written fd's
-close), but are no wall-clock date. `st_atime` and `st_ctime` repeat
+`st_mtime` / `st_mtime_ns` from its file clock: the wall clock (nanoseconds
+since the epoch) once the RTC has set it, moved forward when needed so each
+commit (a written fd's close) gets a later time than the last. `st_atime` and `st_ctime` repeat
 `st_mtime`; the rest is 0.
 
 `Stat` is the kernel's x86_64 `struct stat`, defined once in `ritzlib.sys`
