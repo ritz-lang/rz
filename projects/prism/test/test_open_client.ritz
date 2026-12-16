@@ -12,8 +12,8 @@ import ritzlib.strview { StrView }
 import broker.registry { AppEntry, Registry, builtin_registry, parse_registry }
 import broker.request { ControlRequest, RequestError, parse_control_request }
 import open.client {
-    FileAction, OpenArgs, OpenError, Opened, SessionControl,
-    file_action, open_path, open_spec, parse_open_args,
+    ControlError, FileAction, OpenArgs, OpenError, Opened, Output, SessionControl, TerminalControl,
+    file_action, open_path, open_spec, parse_open_args, print_choices,
 }
 import protocol.event { Modifiers }
 
@@ -34,6 +34,32 @@ impl SessionControl for FakeControl
         self.last = String.from(message)
         self.sent += 1
         Ok(())
+
+# Output kept in memory, or refused as a closed stdout.
+struct Capture
+    text: String
+    refuse: bool
+
+impl Capture
+    fn empty() -> Capture
+        Capture { text: string_new(), refuse: false }
+
+impl Output for Capture
+    fn write_all(self: @&Capture, text: StrView) -> Result<(), Errno>
+        if self.refuse
+            return Err(Errno.Pipe)
+        self.text.push_str(text)
+        Ok(())
+
+# The request that opens the boot image's map in DOOM.
+const OPEN_WAD: StrView = "open --with doom /share/doom/e1m1.wad"
+
+# A terminal endpoint printing into a fresh Capture, quoting `token`.
+fn quoting(token: Option<StrView>) -> Result<TerminalControl<Capture>, ControlError>
+    TerminalControl.new(token, Capture.empty())
+
+# The working directory the open_path tests run in.
+const CWD: StrView = "/home/aaron"
 
 [[test_helper]]
 fn builtins() -> Registry
@@ -140,7 +166,7 @@ fn test_open_path_sends_ritz_source_to_buddhafinger() -> i32
     let reg = builtins()
     var control = fake()
     let args = OpenArgs { path: "/home/aaron/hello.rz", app: None }
-    assert sent_app(open_path(@reg, @args, @&control)).eq("buddhafinger"), "the default"
+    assert sent_app(open_path(@reg, @args, CWD, @&control)).eq("buddhafinger"), "the default"
     assert control.sent == 1, "one message"
     assert control.last.eq("open --with buddhafinger /home/aaron/hello.rz"), "the line"
     0
@@ -150,13 +176,13 @@ fn test_open_path_sends_a_wad_to_doom_when_registered() -> i32
     let reg = builtins()
     var control = fake()
     let args = OpenArgs { path: "/var/doom1.wad", app: None }
-    assert sent_app(open_path(@reg, @args, @&control)).eq("doom"), "doom takes a wad"
+    assert sent_app(open_path(@reg, @args, CWD, @&control)).eq("doom"), "doom takes a wad"
     assert control.last.eq("open --with doom /var/doom1.wad"), "the line"
     let bare: Registry = match parse_registry("ed | Ed | /bin/ed | rz | terminal\n")
         Ok(r) => r
         Err(_) => return 1
     var quiet = fake()
-    match open_path(@bare, @args, @&quiet)
+    match open_path(@bare, @args, CWD, @&quiet)
         Ok(o) =>
             match o
                 Opened.Ask => pass
@@ -171,7 +197,7 @@ fn test_open_path_asks_and_sends_nothing_when_nothing_matches() -> i32
     let reg = builtins()
     var control = fake()
     let args = OpenArgs { path: "/var/blob.bin", app: None }
-    match open_path(@reg, @args, @&control)
+    match open_path(@reg, @args, CWD, @&control)
         Ok(o) =>
             match o
                 Opened.Ask => pass
@@ -189,7 +215,7 @@ fn test_open_path_with_skips_the_registry() -> i32
         Err(_) => return 1
     var control = fake()
     let args = OpenArgs { path: "/var/blob.bin", app: Some("hexview") }
-    assert sent_app(open_path(@reg, @args, @&control)).eq("hexview"), "registered or not"
+    assert sent_app(open_path(@reg, @args, CWD, @&control)).eq("hexview"), "registered or not"
     assert control.last.eq("open --with hexview /var/blob.bin"), "the session checks the app"
     0
 
@@ -197,21 +223,8 @@ fn test_open_path_with_skips_the_registry() -> i32
 fn test_open_path_refuses_what_the_session_would_refuse() -> i32
     let reg = builtins()
     var control = fake()
-    let relative = OpenArgs { path: "notes.rz", app: None }
-    match open_path(@reg, @relative, @&control)
-        Ok(_) =>
-            assert false, "a relative path names the session's file, not ours"
-        Err(e) =>
-            match e
-                OpenError.BadRequest(r) =>
-                    match r
-                        RelativePath(_) => pass
-                        _ =>
-                            assert false, "a relative path"
-                OpenError.Unreachable(_) =>
-                    assert false, "nothing was sent"
     let spaced = OpenArgs { path: "/home/a/my notes.rz", app: None }
-    match open_path(@reg, @spaced, @&control)
+    match open_path(@reg, @spaced, CWD, @&control)
         Ok(_) =>
             assert false, "a blank would split the path on the wire"
         Err(e) =>
@@ -224,8 +237,10 @@ fn test_open_path_refuses_what_the_session_would_refuse() -> i32
                             assert false, "a blank in the path"
                 OpenError.Unreachable(_) =>
                     assert false, "nothing was sent"
+                OpenError.BadPath(_) =>
+                    assert false, "nothing was sent"
     let bad_id = OpenArgs { path: "/a.rz", app: Some("no/such") }
-    match open_path(@reg, @bad_id, @&control)
+    match open_path(@reg, @bad_id, CWD, @&control)
         Ok(_) =>
             assert false, "an id the session cannot hold"
         Err(e) =>
@@ -237,6 +252,8 @@ fn test_open_path_refuses_what_the_session_would_refuse() -> i32
                             assert false, "a bad id"
                 OpenError.Unreachable(_) =>
                     assert false, "nothing was sent"
+                OpenError.BadPath(_) =>
+                    assert false, "nothing was sent"
     assert control.sent == 0, "nothing was sent"
     0
 
@@ -246,7 +263,7 @@ fn test_open_path_reports_an_unreachable_session() -> i32
     var control = fake()
     control.refuse = true
     let args = OpenArgs { path: "/a.rz", app: None }
-    match open_path(@reg, @args, @&control)
+    match open_path(@reg, @args, CWD, @&control)
         Ok(_) =>
             assert false, "nothing was delivered"
         Err(e) =>
@@ -255,6 +272,8 @@ fn test_open_path_reports_an_unreachable_session() -> i32
                     assert errno.code() == 32, "the endpoint's error"
                 OpenError.BadRequest(_) =>
                     assert false, "the request is good"
+                OpenError.BadPath(_) =>
+                    assert false, "the request is good"
     0
 
 [[test]]
@@ -262,7 +281,7 @@ fn test_open_path_message_is_what_the_session_parses() -> i32
     let reg = builtins()
     var control = fake()
     let args = OpenArgs { path: "/src/main.rz", app: None }
-    let _app: StrView = sent_app(open_path(@reg, @args, @&control))
+    let _app: StrView = sent_app(open_path(@reg, @args, CWD, @&control))
     match parse_control_request(control.last.as_view())
         Ok(r) =>
             match r
@@ -279,6 +298,131 @@ fn test_open_path_message_is_what_the_session_parses() -> i32
                     assert false, "an open"
         Err(_) =>
             assert false, "the session parses it"
+    0
+
+[[test]]
+fn test_open_path_resolves_a_relative_path_against_the_cwd() -> i32
+    let reg = builtins()
+    var control = fake()
+    let relative = OpenArgs { path: "notes/todo.txt", app: None }
+    let editor: StrView = sent_app(open_path(@reg, @relative, CWD, @&control))
+    assert editor.eq("buddhafinger"), "the handler of the resolved path"
+    let sent: StrView = control.last.as_view()
+    assert sent.eq("open --with buddhafinger /home/aaron/notes/todo.txt"), "an absolute path"
+    let dotted = OpenArgs { path: "./../e1m1.wad", app: None }
+    assert sent_app(open_path(@reg, @dotted, CWD, @&control)).eq("doom"), "doom takes a wad"
+    assert control.last.eq("open --with doom /home/e1m1.wad"), "normalised"
+    let absolute = OpenArgs { path: "/share//doom/e1m1.wad", app: Some("doom") }
+    let _app: StrView = sent_app(open_path(@reg, @absolute, CWD, @&control))
+    assert control.last.eq(OPEN_WAD), "an absolute path ignores the cwd"
+    0
+
+[[test]]
+fn test_open_path_refuses_a_path_it_cannot_resolve() -> i32
+    let reg = builtins()
+    var control = fake()
+    let empty = OpenArgs { path: "", app: Some("doom") }
+    match open_path(@reg, @empty, CWD, @&control)
+        Ok(_) =>
+            assert false, "an empty path names no file"
+        Err(e) =>
+            match e
+                OpenError.BadPath(errno) =>
+                    assert errno.code() == 2, "ENOENT, as open(2) says"
+                OpenError.BadRequest(_) =>
+                    assert false, "the path is refused before a request is made"
+                OpenError.Unreachable(_) =>
+                    assert false, "the path is refused before a request is made"
+    assert control.sent == 0, "nothing was sent"
+    0
+
+# ============================================================================
+# The terminal's control endpoint
+# ============================================================================
+
+[[test]]
+fn test_terminal_control_prints_the_request_as_osc_5466() -> i32
+    let made: Result<TerminalControl<Capture>, ControlError> = quoting(Some("5ec7e7"))
+    var control: TerminalControl<Capture> = match made
+        Ok(c) => c
+        Err(_) => return 1
+    let sent: Result<(), Errno> = control.send(OPEN_WAD)
+    assert sent.is_ok(), "stdout took it"
+    let printed: StrView = control.out.text.as_view()
+    assert printed.eq("\e]5466;5ec7e7;open --with doom /share/doom/e1m1.wad\x07"), "the bytes"
+    0
+
+[[test]]
+fn test_terminal_control_reports_a_closed_stdout() -> i32
+    var out = Capture.empty()
+    out.refuse = true
+    var control: TerminalControl<Capture> = match TerminalControl.new(Some("5ec7e7"), out)
+        Ok(c) => c
+        Err(_) => return 1
+    let reg = builtins()
+    let args = OpenArgs { path: "/a.wad", app: None }
+    match open_path(@reg, @args, CWD, @&control)
+        Ok(_) =>
+            assert false, "nothing was printed"
+        Err(e) =>
+            match e
+                OpenError.Unreachable(errno) =>
+                    assert errno.code() == 32, "EPIPE, stdout's error"
+                OpenError.BadRequest(_) =>
+                    assert false, "the request is good"
+                OpenError.BadPath(_) =>
+                    assert false, "the request is good"
+    0
+
+[[test]]
+fn test_terminal_control_needs_the_token() -> i32
+    let unset: Result<TerminalControl<Capture>, ControlError> = quoting(None)
+    match unset
+        Ok(_) =>
+            assert false, "no token: not a program in a prismterm"
+        Err(e) =>
+            match e
+                ControlError.NoToken =>
+                    assert e.describe().starts_with("PRISM_CONTROL_TOKEN is not set"), "names it"
+    let empty: Result<TerminalControl<Capture>, ControlError> = quoting(Some(""))
+    assert empty.is_err(), "an empty token is none: the terminal accepts no request under it"
+    0
+
+# ============================================================================
+# The chooser's apps, printed
+# ============================================================================
+
+[[test]]
+fn test_print_choices_lists_the_apps_best_first() -> i32
+    var table: String = string_new()
+    format_into(@&table, "wm | WM | /bin/wm | | wm\ned | Ed | /bin/ed | .txt | terminal\n")
+    format_into(@&table, "any | Any | /bin/any | * | toplevel\n")
+    format_into(@&table, "view | View | /bin/view | .txt | toplevel\n")
+    let reg: Registry = match parse_registry(table.as_view())
+        Ok(r) => r
+        Err(_) => return 1
+    var out = Capture.empty()
+    assert print_choices(@reg, "/home/a/x.txt", @&out).is_ok(), "printed"
+    var want: String = string_new()
+    format_into(@&want, "prism-open: choose an app for /home/a/x.txt with --with APP:\n")
+    format_into(@&want, "  ed    Ed\n  view  View\n  any   Any\n")
+    assert out.text.eq(want.as_view()), "its apps first, then any file's; never the session's own"
+    0
+
+[[test]]
+fn test_print_choices_lists_every_app_when_none_is_registered() -> i32
+    let reg = builtins()
+    var out = Capture.empty()
+    assert print_choices(@reg, "/var/blob.bin", @&out).is_ok(), "printed"
+    var want: String = string_new()
+    format_into(@&want, "prism-open: choose an app for /var/blob.bin with --with APP:\n")
+    format_into(@&want, "  prismterm        Terminal\n  buddhafinger     Buddhafinger\n")
+    format_into(@&want, "  doom             DOOM\n")
+    assert out.text.starts_with(want.as_view()), "file order"
+    assert not out.text.as_view().contains("prism-greeter"), "the greeter is the session's"
+    var closed = Capture.empty()
+    closed.refuse = true
+    assert print_choices(@reg, "/var/blob.bin", @&closed).is_err(), "a closed stdout is reported"
     0
 
 # ============================================================================

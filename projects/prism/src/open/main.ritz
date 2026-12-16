@@ -1,0 +1,97 @@
+# open/main: the prism-open command.
+#
+#     prism-open [--with APP] [--] FILE
+#
+# Asks the session, through the Prism terminal it runs in, to open FILE in
+# APP or in FILE's default handler. Exits 0 once the request is printed, 1
+# when no app is registered for FILE (the apps `--with` can name are
+# listed) or the request could not be printed, 2 for a bad command line or
+# a request the session would refuse, and when it is not in a Prism
+# terminal.
+
+import ritzlib.argspec { ArgSpec }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.path { current_dir }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import broker.registry { APPS_CONF, Registry, load_registry }
+import open.client {
+    OpenArgs, OpenError, Opened, Output, TerminalControl,
+    open_path, open_spec, parse_open_args, print_choices,
+}
+import term.control { CONTROL_TOKEN_VAR }
+
+const EXIT_OPENED: i32 = 0
+const EXIT_NOT_OPENED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# The process's stdout: the terminal the request is printed to.
+struct Stdout
+    fd: Fd
+
+impl Stdout
+    fn new() -> Stdout
+        Stdout { fd: fd_stdout() }
+
+impl Output for Stdout
+    fn write_all(self: @&Stdout, text: StrView) -> Result<(), Errno>
+        self.fd.write_str(text)
+
+pub fn main(args: Span<StrView>) -> i32
+    let spec: ArgSpec = open_spec()
+    let open: OpenArgs = match parse_open_args(args.from(1))
+        Ok(a) => a
+        Err(e) =>
+            spec.error_print(@e)
+            return EXIT_USAGE
+    let token: Option<StrView> = env_get(CONTROL_TOKEN_VAR)
+    var control: TerminalControl<Stdout> = match TerminalControl.new(token, Stdout.new())
+        Ok(c) => c
+        Err(e) =>
+            eprint("prism-open: {e.describe()}\n")
+            return EXIT_USAGE
+    let cwd: String = match current_dir()
+        Ok(d) => d
+        Err(e) =>
+            eprint("prism-open: no working directory: {e.message()}\n")
+            return EXIT_NOT_OPENED
+    let registry: Registry = match load_registry(APPS_CONF)
+        Ok(r) => r
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("prism-open: {APPS_CONF}: {why.as_view()}\n")
+            return EXIT_NOT_OPENED
+    let opened: Opened = match open_path(@registry, @open, cwd.as_view(), @&control)
+        Ok(o) => o
+        Err(e) => return report(open.path, e)
+    match opened
+        Opened.Sent(_) => EXIT_OPENED
+        Opened.Ask => ask(@registry, open.path)
+
+# List the apps `--with` can name for `path`, which none is registered for.
+fn ask(registry: @Registry, path: StrView) -> i32
+    var out: Stdout = Stdout.new()
+    match print_choices(registry, path, @&out)
+        Ok(_) => pass
+        Err(e) => eprint("prism-open: cannot list the apps: {e.message()}\n")
+    EXIT_NOT_OPENED
+
+# Say why `path` was not opened; the exit status for it.
+fn report(path: StrView, e: OpenError) -> i32
+    match e
+        OpenError.BadPath(errno) =>
+            eprint("prism-open: {path}: {errno.message()}\n")
+            EXIT_USAGE
+        OpenError.BadRequest(r) =>
+            let why: String = r.describe()
+            eprint("prism-open: {path}: {why.as_view()}\n")
+            EXIT_USAGE
+        OpenError.Unreachable(errno) =>
+            eprint("prism-open: the terminal did not take the request: {errno.message()}\n")
+            EXIT_NOT_OPENED
