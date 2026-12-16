@@ -82,9 +82,11 @@
 # each show their empty desktop (the indicator's dot is read off the frame),
 # on a machine with the tablet the pointer is moved across the empty desktop
 # 10 by QMP input-send-event and must leave no trail, its old place the
-# desktop again, Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
-# they were, and `exit` empties desktop 10 and retiles desktop 1 to two rows,
-# then one pane. Alt+\` then shows the launcher: `term` and Enter run the
+# desktop again, Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's
+# rows back as they were; there the pointer turns into the resize arrow over
+# the first rows' gap, and a left drag moves that border with it, growing the
+# first row and shrinking the second, and back. Then `exit` empties desktop
+# 10 and retiles desktop 1 to two rows, then one pane. Alt+\` then shows the launcher: `term` and Enter run the
 # Terminal app in a new tiled pane, whose `exit` retiles, and Escape puts
 # the launcher away.
 #

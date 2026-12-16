@@ -206,6 +206,20 @@ CURSOR_W, CURSOR_H = 12, 19
 POINTER_A = (8000, 8000)
 POINTER_B = (24000, 22000)
 POINTER_PARK = (32767, 32767)
+# The border drag (prism/src/wm/resize.ritz): after the flick the pointer
+# goes to the gap between desktop 1's first two rows, a quarter of the way
+# across, clear of the tile checks at the middle, and must turn into the
+# up-down resize arrow (compositor/cursor.ritz: its hotspot on the shaft's
+# white, the black tip RESIZE_LONG // 2 above). A left drag of DRAG_PX
+# down, in DRAG_STEPS moves, must give the first row that much and take
+# it from the second; the drag back gives three equal rows again.
+RESIZE_LONG = 17
+CURSOR_FILL_RGB = (0xFF, 0xFF, 0xFF)
+CURSOR_OUTLINE_RGB = (0, 0, 0)
+DRAG_PX = 48
+DRAG_STEPS = 12
+DRAG_GAP_S = 0.03
+DRAG_TIMEOUT_S = 30
 # The flick: the pointer thrown between the top and bottom of three rows at
 # FLICK_HZ for FLICK_S, each crossing moving the focus. The session reports
 # it on COM1 once the pointer rests (prism/src/session/pointer_lag.ritz).
@@ -2410,6 +2424,41 @@ def pointer_to(qmp: fbcon_screen.Qmp, width: int, height: int, x: int, y: int,
         raise ConnectionError(f"input-send-event pointer: {reply['error']}")
 
 
+def row_gap_grip(width: int, height: int) -> tuple[int, int]:
+    """Where the border drag grips the gap between desktop 1's first two
+    rows: a quarter of the way across, in the middle of the gap."""
+    x, y, w, h = tiled_rects("rows", 3, width, height)[0]
+    return x + w // 4, y + h + GAP // 2
+
+
+def dragged_rows(width: int, height: int, by: int) -> list[tuple[int, int, int, int]]:
+    """Three rows after the border between the first two moved `by` pixels
+    down: wm/resize.ritz's nudge gives the pair weights in proportion to
+    their new heights, keeping their sum, and the layout divides as ever."""
+    rows = tiled_rects("rows", 3, width, height)
+    pair = rows[0][3] + rows[1][3]
+    grown = 2.0 * (rows[0][3] + by) / pair
+    area = tiled_rects("rows", 1, width, height)[0]
+    return weighted_rects("rows", [grown, 2.0 - grown, 1.0], area)
+
+
+def resize_arrow_at(rgb: bytes, width: int, x: int, y: int) -> bool:
+    """Whether the up-down resize arrow's hotspot is at (x, y)."""
+    return pixel(rgb, width, x, y) == CURSOR_FILL_RGB \
+        and pixel(rgb, width, x, y - RESIZE_LONG // 2) == CURSOR_OUTLINE_RGB
+
+
+def drag_border(qmp: fbcon_screen.Qmp, width: int, height: int,
+                x: int, y_from: int, y_to: int) -> None:
+    """Press the left button at (x, y_from), move to (x, y_to) in
+    DRAG_STEPS moves, and release there."""
+    pointer_to(qmp, width, height, x, y_from, True)
+    for step in range(1, DRAG_STEPS + 1):
+        time.sleep(DRAG_GAP_S)
+        pointer_to(qmp, width, height, x, y_from + (y_to - y_from) * step // DRAG_STEPS)
+    pointer_to(qmp, width, height, x, y_to, False)
+
+
 def drag_across_panda(qmp: fbcon_screen.Qmp, width: int, height: int) -> int:
     """Drag left to right across the panda window's middle, left button
     held. The input events sent."""
@@ -4059,15 +4108,67 @@ def watch(args: argparse.Namespace) -> int:
                             why = f"the pointer stuttered in the flick: {problem}"
                             break
                     print("FLICK focus ended on the pane under the pointer")
-                    tablet_to(qmp, POINTER_PARK)
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
-                    phase = "chord-ten-kept"
+                    pointer_to(qmp, width, height, *row_gap_grip(width, height))
+                    phase_at = time.monotonic()
+                    phase = "drag-hover"
                 elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
                     if host_wait is not None:
                         host_wait.close()
                     save(shots, "flick-unsettled", shot, text)
                     why = ("after the flick the focus was not on the pane under the pointer"
                            if not focused else "the session never reported the flick")
+                    break
+                time.sleep(0.1)
+                continue
+            # The border between two rows follows a left drag: over it the
+            # pointer is the resize arrow, a drag down grows the first row
+            # by as much as it shrinks the second, and the focus stays on
+            # the last row throughout.
+            if phase == "drag-hover":
+                gx, gy = row_gap_grip(width, height)
+                if settled and resize_arrow_at(rgb, width, gx, gy):
+                    save(shots, "drag-hover", shot, text)
+                    print(f"DRAG over the row border at {gx},{gy} the pointer is the resize arrow")
+                    drag_border(qmp, width, height, gx, gy, gy + DRAG_PX)
+                    phase_at = time.monotonic()
+                    phase = "drag-down"
+                elif time.monotonic() - phase_at > DRAG_TIMEOUT_S:
+                    save(shots, "drag-hover-unseen", shot, text)
+                    why = f"over the row border at {gx},{gy} the pointer never became the resize arrow"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "drag-down":
+                # A tablet position may land a pixel off the one asked for.
+                moved = next((rows for rows in (dragged_rows(width, height, by)
+                                                for by in (DRAG_PX, DRAG_PX - 1, DRAG_PX + 1))
+                              if tiles_problem(width, height, rgb, "rows", rows, 2) is None), None)
+                if settled and moved is not None:
+                    save(shots, "drag-down", shot, text)
+                    print(f"DRAG the row border followed the pointer {DRAG_PX}px down "
+                          f"{describe_rects(moved)}")
+                    gx, gy = row_gap_grip(width, height)
+                    drag_border(qmp, width, height, gx, gy + DRAG_PX, gy)
+                    phase_at = time.monotonic()
+                    phase = "drag-back"
+                elif time.monotonic() - phase_at > DRAG_TIMEOUT_S:
+                    save(shots, "drag-down-unmoved", shot, text)
+                    want = describe_rects(dragged_rows(width, height, DRAG_PX))
+                    why = f"a drag of the row border {DRAG_PX}px down did not give rows {want}"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "drag-back":
+                rects = tiled_rects("rows", 3, width, height)
+                if settled and tiles_problem(width, height, rgb, "rows", rects, 2) is None:
+                    save(shots, "drag-back", shot, text)
+                    print("DRAG the row border dragged back: three equal rows again")
+                    tablet_to(qmp, POINTER_PARK)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
+                    phase = "chord-ten-kept"
+                elif time.monotonic() - phase_at > DRAG_TIMEOUT_S:
+                    save(shots, "drag-back-unmoved", shot, text)
+                    why = "the row border dragged back did not give three equal rows"
                     break
                 time.sleep(0.1)
                 continue

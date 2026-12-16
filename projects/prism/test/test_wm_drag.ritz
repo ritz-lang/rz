@@ -1,0 +1,287 @@
+# Mouse resize: which border the pointer is over, and the maths of dragging
+# it. A border is hit within BORDER_REACH pixels of its gap; a drag keeps
+# the pointer where it gripped the gap and stops at the same least tile
+# sizes as the keyboard's resize.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import session.tiling { Tiling }
+import types.hints { SizeHints }
+import types.id { SurfaceId }
+import types.rect { Point, Rect, Size }
+import wm.layout { MIN_TILE_HEIGHT, MIN_TILE_WIDTH, Place, Preset }
+import wm.resize { BORDER_REACH, Border, border_at, border_start, move_border_to }
+import wm.splits { SplitDir, Splits }
+
+const AREA: Rect = Rect { x: 40, y: 40, width: 1000, height: 600 }
+
+[[test_helper]]
+fn opened(t: @&Tiling, dir: SplitDir) -> SurfaceId
+    match t.open(dir)
+        Some(surface) => surface
+        None =>
+            assert false, "the desktop has room for a pane"
+            SurfaceId.invalid()
+
+[[test_helper]]
+fn rect_of(t: @Tiling, surface: SurfaceId) -> Rect
+    let places: Vec<Place> = t.places()
+    for i in 0..places.len()
+        if places.get(i).surface().raw() == surface.raw()
+            return places.get(i).rect()
+    assert false, "the surface is laid out"
+    AREA
+
+# `a | b`.
+[[test_helper]]
+fn two_columns(t: @&Tiling) -> Vec<SurfaceId>
+    var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Columns))
+    out
+
+# `a | (b over c)`.
+[[test_helper]]
+fn column_and_stack(t: @&Tiling) -> Vec<SurfaceId>
+    var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Columns))
+    out.push(opened(t, SplitDir.Rows))
+    out
+
+fn is_dir(got: Option<SplitDir>, want: SplitDir) -> bool
+    match got
+        Some(d) => d == want
+        None => false
+
+fn mid_y(r: Rect) -> i64
+    r.top() as i64 + r.height as i64 / 2
+
+fn mid_x(r: Rect) -> i64
+    r.left() as i64 + r.width as i64 / 2
+
+fn near(a: i64, b: i64) -> bool
+    a - b >= -1 and a - b <= 1
+
+# --- hit-testing --------------------------------------------------------------
+
+[[test]]
+fn test_the_gap_between_two_columns_is_a_column_border() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let gap_mid: i64 = (a.right() as i64 + b.left() as i64) / 2
+    assert is_dir(t.border_under(gap_mid, mid_y(a)), SplitDir.Columns), "the gap's middle"
+    let first: Option<SplitDir> = t.border_under(a.right() as i64, mid_y(a))
+    assert is_dir(first, SplitDir.Columns), "the gap's first pixel"
+    0
+
+[[test]]
+fn test_a_border_reaches_a_few_pixels_into_each_tile() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let y: i64 = mid_y(a)
+    let inside_a: i64 = a.right() as i64 - BORDER_REACH
+    let inside_b: i64 = b.left() as i64 + BORDER_REACH - 1
+    assert is_dir(t.border_under(inside_a, y), SplitDir.Columns), "reach into the left tile"
+    assert is_dir(t.border_under(inside_b, y), SplitDir.Columns), "reach into the right tile"
+    assert t.border_under(inside_a - 1, y).is_none(), "past the reach on the left"
+    assert t.border_under(inside_b + 1, y).is_none(), "past the reach on the right"
+    0
+
+[[test]]
+fn test_a_tiles_middle_and_the_area_edge_are_not_borders() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    assert t.border_under(mid_x(a), mid_y(a)).is_none(), "the middle of a tile"
+    assert t.border_under(a.left() as i64, mid_y(a)).is_none(), "the area's own edge"
+    assert t.border_under(mid_x(a), a.top() as i64).is_none(), "the top edge"
+    0
+
+[[test]]
+fn test_a_border_spans_only_the_tiles_it_divides() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let c: Rect = rect_of(@t, ids.get(2))
+    let row_gap: i64 = (b.bottom() as i64 + c.top() as i64) / 2
+    let col_gap: i64 = (a.right() as i64 + b.left() as i64) / 2
+    assert is_dir(t.border_under(mid_x(b), row_gap), SplitDir.Rows), "the stack's gap"
+    assert is_dir(t.border_under(col_gap, mid_y(b)), SplitDir.Columns), "beside the stack"
+    assert t.border_under(mid_x(a), row_gap).is_none(), "the row gap does not cross a"
+    0
+
+[[test]]
+fn test_layouts_without_weights_have_no_borders() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let x: i64 = (a.right() as i64 + b.left() as i64) / 2
+    let y: i64 = mid_y(a)
+    assert t.cycle_layout() == Preset.Vsplit
+    assert t.border_under(x, y).is_some(), "vsplit has a border"
+    assert t.cycle_layout() == Preset.Hsplit
+    assert t.cycle_layout() == Preset.Bento
+    assert t.border_under(x, y).is_none(), "bento has none"
+    assert t.cycle_layout() == Preset.Full
+    assert t.border_under(x, y).is_none(), "full has none"
+    0
+
+[[test]]
+fn test_a_floating_pane_hides_the_border_under_it() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let float: SurfaceId = opened(@&t, SplitDir.Columns)
+    assert t.set_hints(float, SizeHints.fixed(Size.new(300, 200)))
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let over: Rect = rect_of(@t, float)
+    let x: i64 = (a.right() as i64 + b.left() as i64) / 2
+    let y: i64 = mid_y(over)
+    assert over.contains_point(Point.new(x as i32, y as i32)), "the float covers the gap"
+    assert t.border_under(x, y).is_none(), "the floating pane is on top"
+    assert t.border_under(x, a.top() as i64 + 2).is_some(), "the gap above it is still a border"
+    0
+
+# --- dragging -----------------------------------------------------------------
+
+[[test]]
+fn test_a_drag_moves_the_border_with_the_pointer() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let b: Rect = rect_of(@t, ids.get(1))
+    let x: i64 = a.right() as i64 + 2
+    let y: i64 = mid_y(a)
+    assert t.start_drag(x, y), "a press on the gap grips it"
+    assert is_dir(t.dragging(), SplitDir.Columns)
+    assert t.drag_to(x + 100, y + 37), "the border follows"
+    let a2: Rect = rect_of(@t, ids.get(0))
+    let b2: Rect = rect_of(@t, ids.get(1))
+    assert near(a2.right() as i64, a.right() as i64 + 100), "the gap kept its grip"
+    assert near(b2.right() as i64, b.right() as i64), "the far edge stays put"
+    let both: i64 = a.width as i64 + b.width as i64
+    assert near(a2.width as i64 + b2.width as i64, both), "no length lost"
+    assert t.drag_to(x - 50, y), "and back past where it began"
+    assert near(rect_of(@t, ids.get(0)).right() as i64, a.right() as i64 - 50)
+    assert t.end_drag(), "the release ends it"
+    assert t.dragging().is_none()
+    assert not t.end_drag(), "only once"
+    0
+
+[[test]]
+fn test_a_row_border_drags_along_y_only() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    let b: Rect = rect_of(@t, ids.get(1))
+    let x: i64 = mid_x(b)
+    let y: i64 = b.bottom() as i64 + 1
+    assert t.start_drag(x, y)
+    assert is_dir(t.dragging(), SplitDir.Rows)
+    assert not t.drag_to(x + 200, y), "sideways moves nothing"
+    assert t.drag_to(x, y - 60)
+    assert near(rect_of(@t, ids.get(1)).height as i64, b.height as i64 - 60)
+    0
+
+[[test]]
+fn test_a_drag_stops_at_the_least_tile_size() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let x: i64 = a.right() as i64
+    let y: i64 = mid_y(a)
+    assert t.start_drag(x, y)
+    assert t.drag_to(0, y), "far past the left"
+    assert near(rect_of(@t, ids.get(0)).width as i64, MIN_TILE_WIDTH), "left tile at its least"
+    assert not t.drag_to(-500, y), "pinned there"
+    assert t.drag_to(5000, y)
+    assert near(rect_of(@t, ids.get(1)).width as i64, MIN_TILE_WIDTH), "right tile at its least"
+    0
+
+[[test]]
+fn test_a_drag_resizes_the_stack_beside_it_as_one() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = column_and_stack(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    let c: Rect = rect_of(@t, ids.get(2))
+    assert t.start_drag(a.right() as i64, mid_y(a))
+    assert t.drag_to(a.right() as i64 + 40, mid_y(a))
+    assert near(rect_of(@t, ids.get(1)).width as i64, c.width as i64 - 40), "b narrows"
+    assert near(rect_of(@t, ids.get(2)).width as i64, c.width as i64 - 40), "c with it"
+    assert near(rect_of(@t, ids.get(2)).height as i64, c.height as i64), "heights alone"
+    0
+
+[[test]]
+fn test_a_press_off_a_border_starts_no_drag() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    assert not t.start_drag(mid_x(a), mid_y(a))
+    assert t.dragging().is_none()
+    assert not t.drag_to(mid_x(a) + 50, mid_y(a)), "no drag to move"
+    0
+
+[[test]]
+fn test_a_layout_change_drops_the_drag() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let a: Rect = rect_of(@t, ids.get(0))
+    assert t.start_drag(a.right() as i64, mid_y(a))
+    let _p: Preset = t.cycle_layout()
+    assert t.dragging().is_none(), "cycling the layout lets go"
+    assert t.start_drag(a.right() as i64, mid_y(a))
+    let _c: SurfaceId = opened(@&t, SplitDir.Rows)
+    assert t.dragging().is_none(), "a new pane lets go"
+    assert t.start_drag(rect_of(@t, ids.get(0)).right() as i64, mid_y(a))
+    assert t.close(ids.get(1))
+    assert t.dragging().is_none(), "a closed pane lets go"
+    0
+
+# --- the tree-level calls the tiling makes -----------------------------------
+
+[[test]]
+fn test_border_at_names_the_split_and_the_child_before_the_gap() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    let tree: Splits = Splits.columns(span_from_vec<SurfaceId>(@ids))
+    let placed: Vec<Place> = t.places()
+    let a: Rect = rect_of(@t, ids.get(0))
+    let border: Border = match border_at(@tree, a.right() as i64 + 1, mid_y(a), @placed)
+        Some(found) => found
+        None =>
+            assert false, "the gap is a border"
+            return 1
+    let start: i64 = match border_start(@tree, border, @placed)
+        Some(s) => s
+        None =>
+            assert false, "a border between two tiles has a start"
+            return 1
+    assert start == a.right() as i64, "the strip starts where a ends"
+    assert border_at(@tree, mid_x(a), mid_y(a), @placed).is_none(), "a tile's middle"
+    0
+
+[[test]]
+fn test_move_border_to_puts_the_strip_where_asked_and_refuses_a_no_move() -> i32
+    var t: Tiling = Tiling.new(AREA)
+    let ids: Vec<SurfaceId> = two_columns(@&t)
+    var tree: Splits = Splits.columns(span_from_vec<SurfaceId>(@ids))
+    let placed: Vec<Place> = t.places()
+    let a: Rect = rect_of(@t, ids.get(0))
+    let border: Border = match border_at(@tree, a.right() as i64, mid_y(a), @placed)
+        Some(b) => b
+        None =>
+            assert false, "the gap is a border"
+            return 1
+    assert not move_border_to(@&tree, border, a.right() as i64, @placed), "already there"
+    assert move_border_to(@&tree, border, a.right() as i64 + 30, @placed)
+    let grew: f32 = tree.weight(1) - tree.weight(2)
+    assert grew > 0.0, "the child before the gap took the share"
+    0

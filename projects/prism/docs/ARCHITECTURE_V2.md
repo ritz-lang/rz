@@ -332,6 +332,11 @@ so it must be rebindable and the serial path needs either a prefix key
 Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
 pane is shown.
 
+The mouse resizes too: within a few pixels of the gap between two tiles
+(`tiled`, `vsplit`, `hsplit`) the pointer turns into a double arrow across
+it, and a left drag from there moves that border with the pointer, stopping
+at the same least tile sizes as `Alt+V`. The drag moves no focus.
+
 The login opens an empty desktop: no terminal, the wallpaper, the desktop
 dots and a clock (the wall clock's `HH:MM`, at the right end of the top
 margin). A terminal closing, by `exit` or by its window closing, closes its
