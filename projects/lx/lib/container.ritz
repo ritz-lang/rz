@@ -1,0 +1,410 @@
+# container: `lx run`'s words, and the containers it leaves under the store.
+#
+#     lx run [-i] [-t] [--rm] [-e KEY=VALUE]... [-w DIR] [-v HOST:CTR]...
+#            [--entrypoint PATH] [--memory MIB] [--cpus N] IMAGE [--] [ARGS...]
+#
+# Each container is a directory under `<store>/containers/<id>`: `rootfs`,
+# the image's layers unpacked, and `state`, three `key value` lines
+# (image, command, status). The id is 64 random hex digits; a container is
+# named by any unique prefix of it, as Docker's are.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir, list_dir, mkdir, mkdir_all, path_exists, path_join, read_file, remove_dir_all,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import oci.config { IslandConfig, RunFlags }
+import oci.pull { ImageRef, parse_image }
+
+import lib.memplan { memory_of_mib }
+import lib.proc { cpu_count, CPU_LIMIT }
+
+# The lx that runs a container's island: this program, by its installed path.
+pub const LX_PATH: StrView = "/bin/lx"
+# The island user a container starts as.
+pub const ROOT_USER: StrView = "root"
+# How many hex digits of an id `lx ps` shows.
+pub const SHORT_ID: i64 = 12
+
+const CONTAINERS: StrView = "containers"
+const ROOTFS: StrView = "rootfs"
+const STATE: StrView = "state"
+# rwxr-xr-x for the rootfs (an image's own `/` mode comes with its layer),
+# rwx------ for the container's directory.
+const ROOTFS_MODE: i32 = 493
+const CONTAINER_MODE: i32 = 448
+const EXITED: StrView = "exited "
+const MIB: i64 = 1024 * 1024
+
+# Why `lx run`'s words name no run.
+pub enum RunWordsError
+    NoImage                     # no IMAGE after the flags
+    NoValue(StrView)            # a flag with nothing after it: the flag
+    UnknownFlag(StrView)        # a word starting `-` before IMAGE that is no flag of run's
+    BadMemory(StrView)          # --memory's text, not whole MiB from 1 to 1024
+    BadCpus(StrView)            # --cpus's text, not a count from 1 to CPU_LIMIT
+
+impl RunWordsError
+    # One line: what went wrong.
+    pub fn describe(self: @RunWordsError) -> String
+        var out: String = string_new()
+        match self
+            NoImage => format_into(@&out, "run needs an image: lx run IMAGE [COMMAND...]")
+            NoValue(flag) => format_into(@&out, "{flag} needs a value")
+            UnknownFlag(flag) => format_into(@&out, "{flag}: not an lx run flag")
+            BadMemory(text) => format_into(@&out, "--memory takes whole MiB, 1 to 1024: {text}")
+            BadCpus(text) =>
+                format_into(@&out, "--cpus takes a count from 1 to {CPU_LIMIT}: {text}")
+        out
+
+# What `lx run` was asked: the image, the flags the image config is merged
+# with, and what only lx reads.
+pub struct RunRequest
+    image: StrView              # a view of the caller's words
+    flags: RunFlags
+    stdin_open: bool            # -i: the caller's stdin is the container's
+    tty: bool                   # -t
+    remove: bool                # --rm: the container goes when it exits
+
+# The words after `lx run`. Flags come before IMAGE; a `--` right after
+# IMAGE is dropped, and every word after it is the command.
+pub fn parse_run(words: Span<StrView>) -> Result<RunRequest, RunWordsError>
+    var req = RunRequest {
+        image: "", flags: RunFlags.new(), stdin_open: false, tty: false, remove: false,
+    }
+    var at: i64 = 0
+    while at < words.len and words[at].starts_with("-")
+        let flag: StrView = words[at]
+        if switch(@&req, flag)
+            at += 1
+            continue
+        if at + 1 >= words.len
+            if is_valued(flag)
+                return Err(RunWordsError.NoValue(flag))
+            return Err(RunWordsError.UnknownFlag(flag))
+        valued(@&req, flag, words[at + 1])?
+        at += 2
+    if at >= words.len
+        return Err(RunWordsError.NoImage)
+    req.image = words[at]
+    at += 1
+    if at < words.len and words[at].eq("--")
+        at += 1
+    for i in at..words.len
+        req.flags.push_arg(words[i])
+    req.flags.set_interactive(req.stdin_open and req.tty)
+    Ok(req)
+
+# A flag that takes no value, applied. False when `flag` is not one.
+fn switch(req: @&RunRequest, flag: StrView) -> bool
+    match flag
+        "-i" =>
+            req.stdin_open = true
+        "-t" =>
+            req.tty = true
+        "-it" | "-ti" =>
+            req.stdin_open = true
+            req.tty = true
+        "--rm" =>
+            req.remove = true
+        _ => return false
+    true
+
+fn is_valued(flag: StrView) -> bool
+    match flag
+        "-e" | "-w" | "-v" | "--entrypoint" | "--memory" | "--cpus" => true
+        _ => false
+
+fn valued(req: @&RunRequest, flag: StrView, value: StrView) -> Result<(), RunWordsError>
+    match flag
+        "-e" => req.flags.push_env(value)
+        "-w" => req.flags.set_working_dir(value)
+        "-v" => req.flags.push_volume(value)
+        "--entrypoint" => req.flags.set_entrypoint(value)
+        "--memory" =>
+            match memory_of_mib(value)
+                Some(bytes) => req.flags.set_memory_bytes(bytes as i64)
+                None => return Err(RunWordsError.BadMemory(value))
+        "--cpus" =>
+            match cpu_count(value)
+                Some(n) => req.flags.set_cpus(n)
+                None => return Err(RunWordsError.BadCpus(value))
+        _ => return Err(RunWordsError.UnknownFlag(flag))
+    Ok(())
+
+# The words that run `cfg` in an island over `rootfs`, owned: `lx --root`,
+# its flags, `--`, the program, then the container's whole argv (lx's
+# PATH ARGS, whose ARGS start at argv[0]).
+pub fn island_words(cfg: @IslandConfig, rootfs: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    out.push(string_from(LX_PATH))
+    flag(@&out, "--root", rootfs)
+    flag(@&out, "--user", ROOT_USER)
+    var mib: String = string_new()
+    format_into(@&mib, "{mib_of(cfg.memory_bytes)}")
+    flag(@&out, "--memory", mib.as_view())
+    match cfg.cpus
+        Some(n) =>
+            var cpus: String = string_new()
+            format_into(@&cpus, "{n}")
+            flag(@&out, "--cpus", cpus.as_view())
+        None => pass
+    for i in 0..cfg.volumes.len
+        var bind: String = string_new()
+        let host: StrView = cfg.volumes[i].host.as_view()
+        let guest: StrView = cfg.volumes[i].container.as_view()
+        format_into(@&bind, "{host}:{guest}")
+        flag(@&out, "-v", bind.as_view())
+    for i in 0..cfg.env.len
+        flag(@&out, "-e", cfg.env[i].as_view())
+    if cfg.working_dir.len() > 0
+        flag(@&out, "-w", cfg.working_dir.as_view())
+    out.push(string_from("--"))
+    if cfg.argv.len > 0
+        out.push(string_from(cfg.argv[0].as_view()))
+    for i in 0..cfg.argv.len
+        out.push(string_from(cfg.argv[i].as_view()))
+    out
+
+fn flag(out: @&Vec<String>, name: StrView, value: StrView)
+    out.push(string_from(name))
+    out.push(string_from(value))
+
+# Whole MiB of `bytes`, as lx's --memory takes it.
+pub fn mib_of(bytes: i64) -> i64
+    bytes / MIB
+
+# Why the container store could not answer.
+pub enum ContainerError
+    Io(StrView, Errno)          # what was being done, and why it failed
+    NoSuch(String)              # no container's id starts with this
+    Ambiguous(String)           # more than one does
+    Running(String)             # this container has not exited
+    BadState(String)            # this container's state file is not three lines
+
+impl ContainerError
+    # One line: what went wrong.
+    pub fn describe(self: @ContainerError) -> String
+        var out: String = string_new()
+        match self
+            Io(step, e) => format_into(@&out, "{step}: {e.message()}")
+            NoSuch(id) => format_into(@&out, "no such container: {id.as_view()}")
+            Ambiguous(id) => format_into(@&out, "{id.as_view()} names more than one container")
+            Running(id) => format_into(@&out, "container {id.as_view()} is running; stop it first")
+            BadState(id) => format_into(@&out, "container {id.as_view()} has a damaged state file")
+        out
+
+# Where a container is in its life.
+pub enum Status
+    Running
+    Exited(i32)                 # the entrypoint's exit code
+    # No readable state: damaged, or its lx stopped (or has not yet got)
+    # between making its directory and writing the state.
+    Dead
+
+# A container as `lx ps` lists it.
+pub struct Container
+    id: String
+    image: String               # as the run named it, `alpine:3.20`
+    command: String             # the argv, joined by spaces
+    status: Status
+
+impl Container
+    # `Up` or `Exited (N)`, as Docker words a status.
+    pub fn status_text(self: @Container) -> String
+        var out: String = string_new()
+        match self.status
+            Running => out.push_str("Up")
+            Exited(code) => format_into(@&out, "Exited ({code})")
+            Dead => out.push_str("Dead")
+        out
+
+# The containers under `store`, one place to ask about them.
+pub struct ContainerStore
+    dir: String                 # `<store>/containers`
+
+impl ContainerStore
+    # The containers of the image store at `store` (/var/lib/lx).
+    pub fn at(store: StrView) -> ContainerStore
+        ContainerStore { dir: path_join(store, CONTAINERS) }
+
+    # A new container of `image` that will run `command`, marked running,
+    # with an empty rootfs to unpack into. Its id. The command is kept for
+    # `lx ps` on one line: a newline in a word is shown as a space.
+    pub fn create(
+        self: @ContainerStore, image: StrView, command: [StrView]
+    ) -> Result<String, ContainerError>
+        match mkdir_all(self.dir.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(ContainerError.Io("create the container store", e))
+        let id: String = self.fresh_dir()?
+        var joined: String = string_new()
+        for word in command
+            if joined.len() > 0
+                joined.push(' ')
+            for b in word
+                joined.push(if b == '\n' then ' ' else b)
+        let made = Container {
+            id: id, image: string_from(image), command: joined, status: Status.Running,
+        }
+        self.write_state(@made)?
+        let rootfs: String = self.rootfs(made.id.as_view())
+        match mkdir(rootfs.as_view(), ROOTFS_MODE)
+            Ok(_) => Ok(made.id)
+            Err(e) => Err(ContainerError.Io("create the rootfs", e))
+
+    # The host directory that is the container's `/`.
+    pub fn rootfs(self: @ContainerStore, id: StrView) -> String
+        let dir: String = path_join(self.dir.as_view(), id)
+        path_join(dir.as_view(), ROOTFS)
+
+    # Mark the container exited with `code`.
+    pub fn exited(self: @ContainerStore, id: StrView, code: i32) -> Result<(), ContainerError>
+        var found: Container = self.read(id)?
+        found.status = Status.Exited(code)
+        self.write_state(@found)
+
+    # Every container, in the order the store lists them. None yet is empty.
+    # One whose state cannot be read is listed Dead, so it can be removed.
+    pub fn list(self: @ContainerStore) -> Result<Vec<Container>, ContainerError>
+        var out: Vec<Container> = vec_new<Container>()
+        if not is_dir(self.dir.as_view())
+            return Ok(out)
+        let names: Vec<String> = match list_dir(self.dir.as_view())
+            Ok(n) => n
+            Err(e) => return Err(ContainerError.Io("list containers", e))
+        for i in 0..names.len
+            let id: StrView = names[i].as_view()
+            match self.read(id)
+                Ok(c) => out.push(c)
+                Err(_) => out.push(Container {
+                    id: string_from(id), image: string_new(), command: string_new(),
+                    status: Status.Dead,
+                })
+        Ok(out)
+
+    # The one container whose id starts with `prefix`.
+    pub fn find(self: @ContainerStore, prefix: StrView) -> Result<Container, ContainerError>
+        var all: Vec<Container> = self.list()?
+        var hit: Option<i64> = None
+        for i in 0..all.len
+            if prefix.len > 0 and all[i].id.as_view().starts_with(prefix)
+                if hit.is_some()
+                    return Err(ContainerError.Ambiguous(string_from(prefix)))
+                hit = Some(i)
+        match hit
+            Some(at) => Ok(all.remove(at))
+            None => Err(ContainerError.NoSuch(string_from(prefix)))
+
+    # Delete the container named by `prefix` and its rootfs. A running one
+    # stays unless `force`. The full id of the one removed.
+    pub fn remove(
+        self: @ContainerStore, prefix: StrView, force: bool
+    ) -> Result<String, ContainerError>
+        let found: Container = self.find(prefix)?
+        match found.status
+            Running =>
+                if not force
+                    return Err(ContainerError.Running(found.id))
+            Exited(_) => pass
+            Dead => pass
+        let dir: String = path_join(self.dir.as_view(), found.id.as_view())
+        match remove_dir_all(dir.as_view())
+            Ok(_) => Ok(found.id)
+            Err(e) => Err(ContainerError.Io("remove the container", e))
+
+    # How many containers were made from `image`, however each run spelled
+    # it (`alpine:3.20`, `library/alpine:3.20`).
+    pub fn using(self: @ContainerStore, image: @ImageRef) -> Result<i64, ContainerError>
+        let all: Vec<Container> = self.list()?
+        var n: i64 = 0
+        for i in 0..all.len
+            match parse_image(all[i].image.as_view())
+                Ok(made_from) =>
+                    if made_from.name().eq(image.name()) and made_from.tag().eq(image.tag())
+                        n += 1
+                Err(_) => pass
+        Ok(n)
+
+    fn read(self: @ContainerStore, id: StrView) -> Result<Container, ContainerError>
+        let dir: String = path_join(self.dir.as_view(), id)
+        let path: String = path_join(dir.as_view(), STATE)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(e) => return Err(ContainerError.Io("read a container's state", e))
+        match state_of(id, text.as_view())
+            Some(c) => Ok(c)
+            None => Err(ContainerError.BadState(string_from(id)))
+
+    fn write_state(self: @ContainerStore, c: @Container) -> Result<(), ContainerError>
+        let dir: String = path_join(self.dir.as_view(), c.id.as_view())
+        let path: String = path_join(dir.as_view(), STATE)
+        var text: String = string_new()
+        let image: StrView = c.image.as_view()
+        let command: StrView = c.command.as_view()
+        format_into(@&text, "image {image}\ncommand {command}\nstatus ")
+        match c.status
+            Running => text.push_str("running\n")
+            Exited(code) => format_into(@&text, "{EXITED}{code}\n")
+            Dead => unreachable("a Dead container is one with no state to write")
+        match write_file(path.as_view(), text.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(ContainerError.Io("write a container's state", e))
+
+    # A new directory named by a random id; mkdir refuses one already there.
+    fn fresh_dir(self: @ContainerStore) -> Result<String, ContainerError>
+        loop
+            var raw: [32]u8 = [0; 32]
+            match random_fill(@raw)
+                Ok(_) => pass
+                Err(e) => return Err(ContainerError.Io("draw a container id", e))
+            let id: String = hex_encode(@raw)
+            let dir: String = path_join(self.dir.as_view(), id.as_view())
+            if path_exists(dir.as_view())
+                continue
+            match mkdir(dir.as_view(), CONTAINER_MODE)
+                Ok(_) => return Ok(id)
+                Err(e) => return Err(ContainerError.Io("create the container", e))
+
+# The state file's three lines as a container; None when they are not.
+fn state_of(id: StrView, text: StrView) -> Option<Container>
+    var rest: StrView = text
+    let image: StrView = keyed(@&rest, "image ")?
+    let command: StrView = keyed(@&rest, "command ")?
+    let status_text: StrView = keyed(@&rest, "status ")?
+    let status: Status = match status_text
+        "running" => Status.Running
+        _ => exit_status(status_text)?
+    Some(Container {
+        id: string_from(id), image: string_from(image), command: string_from(command),
+        status: status,
+    })
+
+# `exited N` as a status.
+fn exit_status(text: StrView) -> Option<Status>
+    if not text.starts_with(EXITED)
+        return None
+    match text.skip(EXITED.len).parse_i64()
+        Some(code) =>
+            if code < 0 or code > 255
+                return None
+            Some(Status.Exited(code as i32))
+        None => None
+
+# The next line of `rest`, which must start with `key`, without it.
+fn keyed(rest: @&StrView, key: StrView) -> Option<StrView>
+    let nl: i64 = rest.find_byte('\n')
+    let line: StrView = rest.take(nl)
+    *rest = if nl < rest.len then rest.skip(nl + 1) else rest.skip(nl)
+    if not line.starts_with(key)
+        return None
+    Some(line.skip(key.len))

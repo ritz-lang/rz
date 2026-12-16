@@ -1,0 +1,142 @@
+# A guest path's file in an island root: links are the image's, followed
+# inside the root, never on the host.
+
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, symlink, write_file }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.guestpath { Binds }
+import lib.rootpath { Resolved, RootPathError, resolve_file }
+
+[[test_helper]]
+fn put_dir(root: StrView, rel: StrView)
+    match mkdir_all(path_join(root, rel).as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the directory is made"
+
+[[test_helper]]
+fn put_file(root: StrView, rel: StrView, text: StrView)
+    match write_file(path_join(root, rel).as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is written"
+
+[[test_helper]]
+fn put_link(root: StrView, rel: StrView, target: StrView)
+    match symlink(target, path_join(root, rel).as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is made"
+
+# A root holding /bin/busybox, links to it, an absolute /lib link, and
+# links that would leave the root on the host.
+[[test_helper]]
+fn make_root() -> String
+    let root: String = sandbox_path("lx", "rootpath")
+    let r: StrView = root.as_view()
+    put_dir(r, "bin")
+    put_dir(r, "usr/lib")
+    put_file(r, "bin/busybox", "elf")
+    put_file(r, "usr/lib/libc.so", "libc")
+    put_link(r, "bin/cat", "/bin/busybox")
+    put_link(r, "bin/sh", "busybox")
+    put_link(r, "lib", "/usr/lib")
+    put_link(r, "bin/up", "../../../../../../etc/hostname")
+    put_link(r, "bin/loop1", "/bin/loop2")
+    put_link(r, "bin/loop2", "/bin/loop1")
+    root
+
+[[test_helper]]
+fn guest_of(root: StrView, path: StrView) -> String
+    let binds = Binds {}
+    match resolve_file(root, @binds, path)
+        Ok(found) =>
+            let host: StrView = found.host.view()
+            assert host.starts_with(root), "the host path is in the root"
+            string_from(found.guest.view())
+        Err(_) =>
+            assert false, "the path resolves"
+            string_new()
+
+[[test_helper]]
+fn refused_with(root: StrView, path: StrView) -> RootPathError
+    let binds = Binds {}
+    match resolve_file(root, @binds, path)
+        Ok(_) =>
+            assert false, "the path is refused"
+            RootPathError.NotFound
+        Err(e) => e
+
+[[test]]
+fn test_resolve_file_follows_absolute_and_relative_links_in_the_root() -> i32
+    let root: String = make_root()
+    let cat: String = guest_of(root.as_view(), "/bin/cat")
+    let sh: String = guest_of(root.as_view(), "/bin/sh")
+    let lib: String = guest_of(root.as_view(), "/lib/libc.so")
+    let plain: String = guest_of(root.as_view(), "/bin/busybox")
+    remove_dir_all(root.as_view())
+    assert cat.as_view().eq("/bin/busybox"), "an absolute link is the root's"
+    assert sh.as_view().eq("/bin/busybox"), "a relative link is its directory's"
+    assert lib.as_view().eq("/usr/lib/libc.so"), "a directory link on the way"
+    assert plain.as_view().eq("/bin/busybox"), "a plain file is itself"
+    0
+
+[[test]]
+fn test_resolve_file_never_climbs_out_of_the_root() -> i32
+    let root: String = make_root()
+    let up = refused_with(root.as_view(), "/bin/up")
+    let dotdot = refused_with(root.as_view(), "/../../../etc/hostname")
+    remove_dir_all(root.as_view())
+    match up
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "`..` in a link stops at the root, where there is no etc/hostname"
+    match dotdot
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "`..` in the path stops at the root"
+    0
+
+[[test]]
+fn test_resolve_file_names_a_loop_a_directory_and_a_missing_file() -> i32
+    let root: String = make_root()
+    let looped = refused_with(root.as_view(), "/bin/loop1")
+    let dir = refused_with(root.as_view(), "/usr/lib")
+    let missing = refused_with(root.as_view(), "/bin/nothing")
+    let through_file = refused_with(root.as_view(), "/bin/busybox/x")
+    remove_dir_all(root.as_view())
+    match looped
+        Loop => pass
+        NotFound | TooLong | NotFile | Io =>
+            assert false, "two links naming each other are a loop"
+    match dir
+        NotFile => pass
+        NotFound | TooLong | Loop | Io =>
+            assert false, "a directory is not a program"
+    match missing
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "a missing file"
+    match through_file
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "a file is not a directory on the way"
+    0
+
+[[test]]
+fn test_resolve_file_reads_a_trailing_slash_as_a_directory() -> i32
+    let root: String = make_root()
+    let slashed = refused_with(root.as_view(), "/bin/busybox/")
+    let linked = refused_with(root.as_view(), "/bin/cat/")
+    remove_dir_all(root.as_view())
+    match slashed
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "a file named as a directory is ENOTDIR"
+    match linked
+        NotFound => pass
+        Loop | TooLong | NotFile | Io =>
+            assert false, "so is a link to one"
+    0

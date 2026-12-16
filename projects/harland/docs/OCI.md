@@ -77,7 +77,7 @@ the session must already be able to reach `host`.
 - The island's root is a NAMESPACE capability narrowed to the container rootfs
   (U5). Bind mounts are additional plain mounts, as USERS.md decided.
   **In lx now:** `lx [--cpus N] [--memory MIB] [--user root] --root DIR
-  [-v HOST:GUEST]... PATH ARGS...`
+  [-v HOST:GUEST]... [-e NAME=VALUE]... [-w DIR] [--] PATH ARGS...`
   (`lx/lib/island.ritz`). Before the guest starts, lx narrows its NAMESPACE
   capabilities to the root and each bind's host directory and closes the
   rest, so lxk and a guest's own hypercall alike reach nothing else of the
@@ -91,6 +91,23 @@ the session must already be able to reach `host`.
 - The guest memory size is `--memory` (default 512 MiB) and the vCPU count is `--cpus`.
 - An interactive `-it` run attaches the Prism terminal or the rzsh tty to the
   container's pts, as `linux` does (#6143).
+- **In lx now:** `lx run [-i] [-t] [--rm] [-e K=V]... [-w DIR] [-v H:C]...
+  [--entrypoint P] [--memory MIB] [--cpus N] IMAGE [--] [CMD...]`, and `lx
+  pull`, `images`, `ps [-a]`, `rm [-f]`, `rmi [-f]` (`lx/lib/images.ritz`).
+  A run pulls the image when the store lacks it, unpacks its layers into
+  `/var/lib/lx/containers/<id>/rootfs`, merges its config with the flags
+  (`oci/lib/config.ritz`) and starts `lx --root` there, which looks the
+  command up in the image's PATH with the image's links followed inside
+  the root (`lx/lib/rootpath.ritz`), then confines itself. The command's
+  exit status is `lx run`'s; one that never started is 125, a command the
+  image lacks 127. Without `-i` the container reads an empty stdin.
+  `/etc/lx/mirror` (`http://HOST:PORT`) sends every registry request to a
+  mirror over plain HTTP, as Docker's `registry-mirrors` does; without it
+  lx pulls from Docker Hub over TLS. A container runs as the island's root:
+  an image naming another user is refused until lxk keeps owners (C12).
+  Boot test: `tools/test_lx_oci_boot.sh`, against
+  `tools/oci_registry_fixture.py`, which serves the alpine:3.20 oci's
+  tests recorded from Docker Hub.
 
 ## 3. What lxk is missing today (from the code, 2026-12-10)
 

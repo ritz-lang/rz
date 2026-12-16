@@ -1,0 +1,339 @@
+# `lx run`'s words, and the container store `lx ps` and `lx rm` read.
+
+import ritzlib.fs { is_dir, mkdir_all, path_join, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.container {
+    Container, ContainerError, ContainerStore, RunRequest, RunWordsError, Status, SHORT_ID,
+    island_words, mib_of, parse_run,
+}
+import oci.config { ImageConfig, merge }
+import oci.pull { ImageRef, parse_image }
+
+[[test_helper]]
+fn parsed(words: Span<StrView>) -> RunRequest
+    match parse_run(words)
+        Ok(req) => req
+        Err(_) =>
+            assert false, "the words parse"
+            var none: [1]StrView = ["x"]
+            match parse_run(@none)
+                Ok(r) => r
+                Err(_) => unreachable("one image word parses")
+
+[[test_helper]]
+fn refused(words: Span<StrView>, expect: StrView)
+    match parse_run(words)
+        Ok(_) =>
+            assert false, "the words are refused"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq(expect), "the refusal names the word"
+
+[[test]]
+fn test_parse_run_takes_the_image_and_drops_one_dashdash() -> i32
+    var words: [5]StrView = ["alpine:3.20", "--", "cat", "--", "/etc/os-release"]
+    let req: RunRequest = parsed(@words)
+    assert req.image.eq("alpine:3.20"), "the image"
+    assert req.flags.args.len == 3, "the command keeps a later --"
+    assert req.flags.args[0].as_view().eq("cat"), "the command"
+    assert req.flags.args[1].as_view().eq("--"), "only the first -- is lx's"
+    assert not req.stdin_open, "no -i"
+    assert not req.tty, "no -t"
+    assert not req.remove, "no --rm"
+    0
+
+[[test]]
+fn test_parse_run_reads_every_flag() -> i32
+    var words: [16]StrView = [
+        "-it", "--rm", "-e", "A=1", "-w", "/srv", "-v", "/home/u:/data", "--entrypoint", "/bin/env",
+        "--memory", "256", "--cpus", "2", "alpine:3.20", "sh",
+    ]
+    let req: RunRequest = parsed(@words)
+    assert req.stdin_open, "-it opens stdin"
+    assert req.tty, "-it is a tty"
+    assert req.flags.interactive, "-it is interactive"
+    assert req.remove, "--rm"
+    assert req.flags.env.len == 1, "-e"
+    assert req.flags.volumes.len == 1, "-v"
+    match req.flags.working_dir
+        Some(dir) =>
+            assert dir.as_view().eq("/srv"), "-w"
+        None =>
+            assert false, "-w is set"
+    match req.flags.entrypoint
+        Some(bin) =>
+            assert bin.as_view().eq("/bin/env"), "--entrypoint"
+        None =>
+            assert false, "--entrypoint is set"
+    match req.flags.memory_bytes
+        Some(bytes) =>
+            assert mib_of(bytes) == 256, "--memory is MiB"
+        None =>
+            assert false, "--memory is set"
+    match req.flags.cpus
+        Some(n) =>
+            assert n == 2, "--cpus"
+        None =>
+            assert false, "--cpus is set"
+    assert req.image.eq("alpine:3.20"), "the image after the flags"
+    0
+
+[[test]]
+fn test_parse_run_separate_i_and_t() -> i32
+    var words: [3]StrView = ["-i", "-t", "alpine:3.20"]
+    let req: RunRequest = parsed(@words)
+    assert req.stdin_open and req.tty, "-i and -t"
+    var only_i: [2]StrView = ["-i", "alpine:3.20"]
+    let piped: RunRequest = parsed(@only_i)
+    assert piped.stdin_open, "-i alone"
+    assert not piped.flags.interactive, "-i alone is not a terminal session"
+    0
+
+[[test]]
+fn test_parse_run_refuses_what_names_no_run() -> i32
+    var empty: [0]StrView = []
+    refused(@empty, "run needs an image: lx run IMAGE [COMMAND...]")
+    var flags_only: [1]StrView = ["--rm"]
+    refused(@flags_only, "run needs an image: lx run IMAGE [COMMAND...]")
+    var no_value: [1]StrView = ["-e"]
+    refused(@no_value, "-e needs a value")
+    var unknown: [2]StrView = ["-p", "80:80"]
+    refused(@unknown, "-p: not an lx run flag")
+    var unknown_last: [1]StrView = ["--detach"]
+    refused(@unknown_last, "--detach: not an lx run flag")
+    var memory: [3]StrView = ["--memory", "512m", "alpine:3.20"]
+    refused(@memory, "--memory takes whole MiB, 1 to 1024: 512m")
+    var cpus: [3]StrView = ["--cpus", "99", "alpine:3.20"]
+    refused(@cpus, "--cpus takes a count from 1 to 4: 99")
+    0
+
+[[test_helper]]
+fn image_ref(text: StrView) -> ImageRef
+    match parse_image(text)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the reference parses"
+            unreachable("assert stopped the test")
+
+[[test_helper]]
+fn created(store: @ContainerStore, image: StrView, command: [StrView]) -> String
+    match store.create(image, command)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the container is created"
+            string_new()
+
+[[test]]
+fn test_container_store_creates_lists_and_marks_exits() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [2]StrView = ["cat", "/etc/os-release"]
+    let id: String = created(@store, "alpine:3.20", @cmd)
+    let rootfs_made: bool = is_dir(store.rootfs(id.as_view()).as_view())
+    let before = store.find(id.as_view().take(SHORT_ID))
+    let marked = store.exited(id.as_view(), 3)
+    let after = store.list()
+    remove_dir_all(root.as_view())
+    assert id.len() == 64, "a 64-digit id"
+    assert rootfs_made, "an empty rootfs to unpack into"
+    match before
+        Ok(c) =>
+            assert c.image.as_view().eq("alpine:3.20"), "the image"
+            assert c.command.as_view().eq("cat /etc/os-release"), "the command"
+            assert c.status_text().as_view().eq("Up"), "running until it exits"
+        Err(_) =>
+            assert false, "a short id finds it"
+    match marked
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the exit is recorded"
+    match after
+        Ok(list) =>
+            assert list.len == 1, "one container"
+            assert list[0].status_text().as_view().eq("Exited (3)"), "the exit code"
+        Err(_) =>
+            assert false, "the store lists"
+    0
+
+[[test]]
+fn test_container_store_of_nothing_lists_nothing() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    let listed = store.list()
+    let found = store.find("abc")
+    match listed
+        Ok(list) =>
+            assert list.len == 0, "no containers"
+        Err(_) =>
+            assert false, "an absent store is empty"
+    match found
+        Ok(_) =>
+            assert false, "nothing is found"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq("no such container: abc"), "NoSuch names the prefix"
+    0
+
+[[test]]
+fn test_container_store_removes_only_exited_unless_forced() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [1]StrView = ["sh"]
+    let one: String = created(@store, "alpine:3.20", @cmd)
+    let two: String = created(@store, "library/alpine:3.20", @cmd)
+    let _other: String = created(@store, "alpine:3.21", @cmd)
+    let alpine: ImageRef = image_ref("alpine:3.20")
+    let in_use = store.using(@alpine)
+    let running = store.remove(one.as_view(), false)
+    let _done = store.exited(one.as_view(), 0)
+    let removed = store.remove(one.as_view(), false)
+    let forced = store.remove(two.as_view(), true)
+    let left = store.list()
+    let ambiguous = store.find("")
+    remove_dir_all(root.as_view())
+    match in_use
+        Ok(n) =>
+            assert n == 2, "both spellings of alpine:3.20, not 3.21"
+        Err(_) =>
+            assert false, "using reads"
+    match running
+        Ok(_) =>
+            assert false, "a running container stays"
+        Err(e) =>
+            match e
+                Running(_) => pass
+                Io | NoSuch | Ambiguous | BadState =>
+                    assert false, "Running"
+    match removed
+        Ok(id) =>
+            assert id.as_view().eq(one.as_view()), "the exited one goes"
+        Err(_) =>
+            assert false, "an exited container is removed"
+    match forced
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "--force removes a running one"
+    match left
+        Ok(list) =>
+            assert list.len == 1, "only 3.21 is left"
+        Err(_) =>
+            assert false, "lists"
+    match ambiguous
+        Ok(_) =>
+            assert false, "an empty prefix names nothing"
+        Err(e) =>
+            match e
+                NoSuch(_) => pass
+                Io | Running | Ambiguous | BadState =>
+                    assert false, "NoSuch"
+    0
+
+[[test]]
+fn test_container_store_refuses_an_ambiguous_prefix() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [1]StrView = ["sh"]
+    var ids: Vec<String> = vec_new<String>()
+    for i in 0..40
+        ids.push(created(@store, "alpine:3.20", @cmd))
+    # 40 random ids share a first hex digit somewhere: find that digit.
+    var shared: String = string_new()
+    for i in 0..ids.len
+        for k in (i + 1)..ids.len
+            if shared.len() == 0 and ids[i].as_view().take(1).eq(ids[k].as_view().take(1))
+                shared.push_str(ids[i].as_view().take(1))
+    let found = store.find(shared.as_view())
+    remove_dir_all(root.as_view())
+    assert shared.len() == 1, "the pigeonhole: 40 ids over 16 digits"
+    match found
+        Ok(_) =>
+            assert false, "a shared prefix names no one container"
+        Err(e) =>
+            match e
+                Ambiguous(_) => pass
+                Io | Running | NoSuch | BadState =>
+                    assert false, "Ambiguous"
+    0
+
+[[test]]
+fn test_island_words_run_the_merged_config_under_lx_root() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_cmd("/bin/sh")
+    image.push_env("PATH=/usr/bin:/bin")
+    image.set_working_dir("/srv")
+    var words: [10]StrView = [
+        "--cpus", "2", "--memory", "256", "-e", "A=1", "-v", "/home/u:/data", "alpine:3.20", "env",
+    ]
+    let req: RunRequest = parsed(@words)
+    var granted: [1]StrView = ["/home/u"]
+    match merge(@image, @req.flags, @granted)
+        Ok(cfg) =>
+            let got: Vec<String> = island_words(@cfg, "/var/lib/lx/containers/c/rootfs")
+            let expect: [20]StrView = [
+                "/bin/lx", "--root", "/var/lib/lx/containers/c/rootfs", "--user", "root",
+                "--memory", "256", "--cpus", "2", "-v", "/home/u:/data",
+                "-e", "PATH=/usr/bin:/bin", "-e", "A=1", "-w", "/srv", "--", "env", "env",
+            ]
+            assert got.len == 20, "twenty words"
+            for i in 0..got.len
+                assert got[i].as_view().eq(expect[i]), "each word in order"
+        Err(_) =>
+            assert false, "the config merges"
+    0
+
+[[test]]
+fn test_island_words_leave_out_unset_cpus_and_working_dir() -> i32
+    var image: ImageConfig = ImageConfig.new()
+    image.push_entrypoint("/docker-entrypoint.sh")
+    var words: [1]StrView = ["nginx:alpine"]
+    let req: RunRequest = parsed(@words)
+    var granted: [0]StrView = []
+    match merge(@image, @req.flags, @granted)
+        Ok(cfg) =>
+            let got: Vec<String> = island_words(@cfg, "/r")
+            assert got.len == 10, "lx, root, user, memory, --, the program, argv"
+            assert got[6].as_view().eq("512"), "Docker's 512 MiB default"
+            assert got[7].as_view().eq("--"), "no --cpus, -e or -w"
+            assert got[8].as_view().eq("/docker-entrypoint.sh"), "the program"
+            assert got[9].as_view().eq("/docker-entrypoint.sh"), "argv[0]"
+        Err(_) =>
+            assert false, "the config merges"
+    0
+
+[[test]]
+fn test_container_store_lists_a_container_with_no_state_as_dead() -> i32
+    let root: String = sandbox_path("lx", "containers")
+    let store: ContainerStore = ContainerStore.at(root.as_view())
+    var cmd: [3]StrView = ["sh", "-c", "echo a\necho b"]
+    let id: String = created(@store, "alpine:3.20", @cmd)
+    let half: String = path_join(path_join(root.as_view(), "containers").as_view(), "not-hex")
+    let made = mkdir_all(half.as_view())
+    let listed = store.list()
+    let removed = store.remove("not-hex", false)
+    let found = store.find(id.as_view())
+    remove_dir_all(root.as_view())
+    match made
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a container directory with no state"
+    match listed
+        Ok(list) =>
+            assert list.len == 2, "both are listed"
+        Err(_) =>
+            assert false, "one damaged container does not stop the list"
+    match removed
+        Ok(gone) =>
+            assert gone.as_view().eq("not-hex"), "a dead container is removed without -f"
+        Err(_) =>
+            assert false, "the dead one is removed"
+    match found
+        Ok(c) =>
+            assert c.command.as_view().eq("sh -c echo a echo b"), "the command on one line"
+        Err(_) =>
+            assert false, "the newline did not damage the state"
+    0

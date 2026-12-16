@@ -1,9 +1,13 @@
 # island: a Linux guest rooted at a host directory, the container's
 # rootfs, with host directories bound into it (docs/OCI.md, Run).
 #
-#     lx [--cpus N] [--memory MIB] [--user root] [--root DIR [-v HOST:GUEST]...]
-#        PATH [ARGS...]
+#     lx [--cpus N] [--memory MIB] [--user root] [--root DIR [-v HOST:GUEST]...
+#        [-e NAME=VALUE]... [-w DIR]] [--] PATH [ARGS...]
 #
+# In an island PATH is the guest's: a word with no slash is looked up in
+# the guest's PATH, and links are the root's (lib.rootpath). -e adds to or
+# replaces the guest's environment; -w is its working directory, `/` when
+# not given.
 # --user root starts the program as the island's root (uid 0), which rules
 # the guest's tasks and clocks and nothing of the host's.
 #
@@ -21,10 +25,10 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import lib.args { Bind, GuestUser }
+import lib.args { Bind, GuestUser, ENV_CAP }
 import lib.guestpath { Binds, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, guest_absolute }
 import lib.memplan { memory_of_mib, GUEST_BYTES_DEFAULT }
 import lib.proc { cpu_count, CPU_LIMIT }
@@ -35,7 +39,15 @@ const USER_FLAG: StrView = "--user"
 const ROOT_USER: StrView = "root"
 const ROOT_FLAG: StrView = "--root"
 const BIND_FLAG: StrView = "-v"
+const ENV_FLAG: StrView = "-e"
+const CWD_FLAG: StrView = "-w"
+const END_OF_FLAGS: StrView = "--"
 const WHOLE_TREE: StrView = "/"
+# The PATH a guest starts with when -e sets none: Alpine's, and Docker's.
+pub const DEFAULT_PATH: StrView = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# An island's HOME when -e sets none: its root's /root, as a container's.
+const ISLAND_HOME: StrView = "/root"
+const PATH_PREFIX: StrView = "PATH="
 # The kernel's capability table size (CAP_TABLE_SIZE): every slot a
 # process can hold a handle in.
 const TABLE_SLOTS: u32 = 128
@@ -55,7 +67,9 @@ pub enum IslandError
     WholeTree(StrView)          # a root or bind that is the host's `/`, which confines nothing
     BadBind(StrView)            # -v's text, not HOST:GUEST
     TooManyBinds                # more than BINDS_MAX
-    BindsNeedRoot               # -v without --root
+    TooManyEnv(i64)             # more environment strings than the guest takes: how many
+    BindsNeedRoot               # -v, -e or -w without --root
+    BadEnv(StrView)             # -e's text, not NAME=VALUE with a name
     NoProgram                   # no PATH after the flags
     UnknownFlag(StrView)        # a word starting `-` before PATH that is no flag of lx's
     Unreachable(StrView, Errno) # a directory none of lx's capabilities reaches: it, and why
@@ -76,7 +90,10 @@ impl IslandError
             WholeTree(text) => format_into(@&out, "{text}: an island cannot be the whole host tree")
             BadBind(text) => format_into(@&out, "-v {text}: not HOST:GUEST")
             TooManyBinds => format_into(@&out, "more than {BINDS_MAX} binds")
-            BindsNeedRoot => format_into(@&out, "-v binds into an island: give --root")
+            TooManyEnv(n) =>
+                format_into(@&out, "{n} environment strings; the guest takes at most {ENV_CAP}")
+            BindsNeedRoot => format_into(@&out, "-v, -e and -w are an island's: give --root")
+            BadEnv(text) => format_into(@&out, "-e {text}: not NAME=VALUE")
             NoProgram => format_into(@&out, "no program to run")
             UnknownFlag(flag) => format_into(@&out, "{flag}: not an lx flag")
             Unreachable(path, e) =>
@@ -92,6 +109,8 @@ pub struct LxRun
     user: GuestUser             # who the program starts as
     root: Option<PathBuf>       # the island's root; None for the host's own tree
     binds: Binds                # only with a root; each host directory absolute and normal
+    env: Vec<StrView>           # -e, in order: views of the caller's words
+    cwd: Option<PathBuf>        # -w, absolute and normal
     words: Span<StrView>        # the program's path, then its arguments: a view of the caller's
 
 impl LxRun
@@ -102,6 +121,42 @@ impl LxRun
             let bound = @self.binds.at[k]
             out.push(Bind { host: bound.host.view(), guest: bound.guest.view() })
         out
+
+# An island's environment: HOME, PATH and TERM (`term`), then each of
+# `lines` (NAME=VALUE), replacing the string of the same name or added
+# after. Err(TooManyEnv) past ENV_CAP.
+pub fn island_env(lines: [StrView], term: StrView) -> Result<Vec<String>, IslandError>
+    var out: Vec<String> = vec_new<String>()
+    var home: String = string_new()
+    format_into(@&home, "HOME={ISLAND_HOME}")
+    out.push(home)
+    var path: String = string_new()
+    format_into(@&path, "{PATH_PREFIX}{DEFAULT_PATH}")
+    out.push(path)
+    var term_line: String = string_new()
+    format_into(@&term_line, "TERM={term}")
+    out.push(term_line)
+    for line in lines
+        let name: StrView = line.take(line.find_byte('=') + 1)
+        var replaced: bool = false
+        for i in 0..out.len()
+            if out[i].as_view().starts_with(name)
+                out.set(i, string_from(line))
+                replaced = true
+                break
+        if not replaced
+            out.push(string_from(line))
+    if out.len() > ENV_CAP
+        return Err(IslandError.TooManyEnv(out.len()))
+    Ok(out)
+
+# The PATH value in `env`'s NAME=VALUE strings; DEFAULT_PATH when none.
+pub fn path_in(env: @Vec<String>) -> StrView
+    for i in 0..env.len()
+        let line: StrView = env[i].as_view()
+        if line.starts_with(PATH_PREFIX)
+            return line.skip(PATH_PREFIX.len)
+    DEFAULT_PATH
 
 # A host directory an island may have, absolute and normal: Err when it
 # is relative, too long, or `/`.
@@ -114,6 +169,14 @@ fn island_dir(text: StrView) -> Result<PathBuf, IslandError>
     if dir.view().eq(WHOLE_TREE)
         return Err(IslandError.WholeTree(text))
     Ok(dir)
+
+# A guest directory -w names: absolute, normalised, `/` allowed.
+fn guest_dir(text: StrView) -> Result<PathBuf, IslandError>
+    if not text.starts_with("/")
+        return Err(IslandError.NotAbsolute(text))
+    match guest_absolute(WHOLE_TREE, text)
+        Ok(p) => Ok(p)
+        Err(_) => Err(IslandError.TooLong(text))
 
 # `HOST:GUEST` added to `binds`.
 fn add_bind(binds: @&Binds, text: StrView) -> Result<(), IslandError>
@@ -140,18 +203,29 @@ fn value_after(args: Span<StrView>, at: i64) -> Result<StrView, IslandError>
 # Whether `flag` is one of lx's.
 fn known_flag(flag: StrView) -> bool
     let run_flag: bool = flag.eq(CPUS_FLAG) or flag.eq(MEMORY_FLAG) or flag.eq(USER_FLAG)
-    run_flag or flag.eq(ROOT_FLAG) or flag.eq(BIND_FLAG)
+    let island_flag: bool = flag.eq(ROOT_FLAG) or flag.eq(BIND_FLAG) or flag.eq(ENV_FLAG)
+    run_flag or island_flag or flag.eq(CWD_FLAG)
+
+# `NAME=VALUE` with a name, as -e takes it.
+fn env_line(text: StrView) -> Result<StrView, IslandError>
+    let eq: i64 = text.find_byte('=')
+    if eq == 0 or eq >= text.len
+        return Err(IslandError.BadEnv(text))
+    Ok(text)
 
 # lx's words after its own name: flags, then the program and its
 # arguments. A view of `args` is kept as the words.
 pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
     var run = LxRun {
         cpus: 1, memory: GUEST_BYTES_DEFAULT, user: GuestUser.Session, root: None, binds: Binds {},
-        words: args,
+        env: vec_new<StrView>(), cwd: None, words: args,
     }
     var at: i64 = 0
     while at < args.len and args[at].starts_with("-")
         let flag: StrView = args[at]
+        if flag.eq(END_OF_FLAGS)
+            at += 1
+            break
         if not known_flag(flag)
             return Err(IslandError.UnknownFlag(flag))
         let value: StrView = value_after(args, at)?
@@ -169,12 +243,17 @@ pub fn parse_lx(args: Span<StrView>) -> Result<LxRun, IslandError>
                 None => return Err(IslandError.BadMemory(value))
         else if flag.eq(ROOT_FLAG)
             run.root = Some(island_dir(value)?)
+        else if flag.eq(ENV_FLAG)
+            run.env.push(env_line(value)?)
+        else if flag.eq(CWD_FLAG)
+            run.cwd = Some(guest_dir(value)?)
         else
             add_bind(@&run.binds, value)?
         at += 2
     if at >= args.len
         return Err(IslandError.NoProgram)
-    if run.binds.len > 0 and run.root.is_none()
+    let island_only: bool = run.binds.len > 0 or run.env.len() > 0 or run.cwd.is_some()
+    if island_only and run.root.is_none()
         return Err(IslandError.BindsNeedRoot)
     run.words = args.slice(at, args.len)
     Ok(run)

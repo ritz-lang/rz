@@ -1,0 +1,83 @@
+# registry: oci's `Exchange` over Harland's TCP, for `lx pull`.
+#
+# With a mirror (lib.mirror) every request goes to it over plain HTTP;
+# without one, each request dials its own host on 443 over TLS, checked
+# against the system's roots, as oci-pull does on Linux. One connection
+# per request: the pull is a handful of them. Harland only.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import http.client { client_new }
+import http.message { Request }
+import http.netd { NetdStream, netd_connect }
+import http.tls { Trust, TlsSetupError, secure_conn }
+import libnet.resolve_client { lookup_host }
+
+import oci.error { PullError }
+import oci.pull { Exchange, Reply, http_exchange }
+
+import lib.mirror { Mirror }
+
+const HTTPS_PORT: u16 = 443
+# Bound on each connect, read and write: a layer under an emulated CPU,
+# or a handshake, takes seconds.
+const TIMEOUT_MS: i64 = 120000
+
+# Where `lx pull`'s requests go.
+pub struct Registry
+    mirror: Option<Mirror>
+
+impl Exchange for Registry
+    fn call(self: @&Registry, host: StrView, req: @Request) -> Result<Reply, PullError>
+        match self.mirror
+            Some(m) => plain(m.host.as_view(), m.port, req)
+            None => secure(host, req)
+
+fn plain(host: StrView, port: u16, req: @Request) -> Result<Reply, PullError>
+    let addrs: Vec<SocketAddr> = addresses(host, port)?
+    match netd_connect(span_from_vec<SocketAddr>(@addrs), Some(TIMEOUT_MS))
+        Ok(stream) =>
+            var client = client_new(stream)
+            http_exchange(@&client, req)
+        Err(e) => Err(transport("connect", e.describe().as_view()))
+
+fn secure(host: StrView, req: @Request) -> Result<Reply, PullError>
+    let addrs: Vec<SocketAddr> = addresses(host, HTTPS_PORT)?
+    let stream: NetdStream = match netd_connect(span_from_vec<SocketAddr>(@addrs), Some(TIMEOUT_MS))
+        Ok(s) => s
+        Err(e) => return Err(transport("connect", e.describe().as_view()))
+    match secure_conn(stream, host, Trust.System)
+        Ok(conn) =>
+            var client = client_new(conn)
+            http_exchange(@&client, req)
+        Err(e) =>
+            match e
+                CertificateStore(text) => Err(transport("tls", text.as_view()))
+                Handshake(err) => Err(transport("tls", err.describe().as_view()))
+
+# `host`'s addresses on `port`: itself when it is an address, else what
+# the resolver gives.
+fn addresses(host: StrView, port: u16) -> Result<Vec<SocketAddr>, PullError>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    match IpAddr.parse(host)
+        Ok(ip) =>
+            out.push(SocketAddr.new(ip, port))
+            return Ok(out)
+        Err(_) => pass
+    let found: Vec<IpAddr> = match lookup_host(host)
+        Ok(ips) => ips
+        Err(e) => return Err(transport("lookup", e.describe().as_view()))
+    for i in 0..found.len()
+        out.push(SocketAddr.new(found[i], port))
+    Ok(out)
+
+fn transport(step: StrView, detail: StrView) -> PullError
+    var out: String = string_new()
+    format_into(@&out, "{step}: {detail}")
+    PullError.Transport(out)

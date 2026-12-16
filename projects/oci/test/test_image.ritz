@@ -1,0 +1,305 @@
+# Images already in the store: their config, their tags, and the blobs a
+# removed tag leaves behind.
+
+import ritzlib.fs { path_exists, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.config { ImageConfig }
+import lib.error { PullError }
+import lib.image {
+    StoredImage, Tagged, collect_blobs, find_tag, image_config_of, read_blob, read_tags,
+    remove_tag, stored_image,
+}
+import lib.pull { parse_image }
+import lib.store { blob_path, digest_of, prepare_store, record_tag, store_blob }
+
+const ALPINE_CONFIG: StrView = "{\"architecture\":\"amd64\",\"config\":{\"Env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\"Cmd\":[\"/bin/sh\"],\"WorkingDir\":\"\"},\"os\":\"linux\"}"
+
+const NGINX_CONFIG: StrView = "{\"config\":{\"User\":\"\",\"ExposedPorts\":{\"80/tcp\":{}},\"Env\":[\"PATH=/bin\",\"NGINX_VERSION=1.27\"],\"Entrypoint\":[\"/docker-entrypoint.sh\"],\"Cmd\":[\"nginx\",\"-g\",\"daemon off;\"],\"WorkingDir\":\"/srv\",\"StopSignal\":\"SIGQUIT\"}}"
+
+fn bytes_of(text: StrView) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for b in text
+        out.push(b)
+    out
+
+# Store `text` at its own digest; the digest.
+[[test_helper]]
+fn put_blob(root: StrView, text: StrView) -> String
+    let body: Vec<u8> = bytes_of(text)
+    let digest: String = digest_of(span_from_strview(text))
+    match store_blob(root, digest.as_view(), @body)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the blob is stored"
+    digest
+
+# A manifest naming `config` and `layers`, as a registry sends one.
+fn manifest_text(config: StrView, layers: [StrView]) -> String
+    var out: String = string_new()
+    format_into(@&out, "{{\"schemaVersion\":2,\"config\":{{\"digest\":\"{config}\"}},\"layers\":[")
+    var i: i64 = 0
+    while i < layers.len
+        if i > 0
+            out.push(',')
+        let layer: StrView = layers[i]
+        format_into(@&out, "{{\"digest\":\"{layer}\"}}")
+        i += 1
+    out.push_str("]}")
+    out
+
+# An image in `root` with one config and the given layer texts, tagged
+# `name tag`; its manifest digest.
+[[test_helper]]
+fn put_image(root: StrView, name: StrView, tag: StrView, config: StrView, layer: StrView) -> String
+    match prepare_store(root)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the store is made"
+    let config_digest: String = put_blob(root, config)
+    let layer_digest: String = put_blob(root, layer)
+    var layers: [1]StrView = [layer_digest.as_view()]
+    let manifest: String = manifest_text(config_digest.as_view(), @layers)
+    let digest: String = put_blob(root, manifest.as_view())
+    match record_tag(root, name, tag, digest.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tag is recorded"
+    digest
+
+[[test_helper]]
+fn config_of(text: StrView) -> ImageConfig
+    match image_config_of(span_from_strview(text))
+        Ok(cfg) => cfg
+        Err(e) =>
+            assert false, "the config parses"
+            let _said: String = e.describe()
+            ImageConfig.new()
+
+[[test]]
+fn test_image_config_reads_alpine_cmd_and_env() -> i32
+    let cfg: ImageConfig = config_of(ALPINE_CONFIG)
+    assert cfg.entrypoint.len == 0, "no entrypoint"
+    assert cfg.cmd.len == 1, "one cmd word"
+    assert cfg.cmd[0].as_view().eq("/bin/sh"), "cmd"
+    assert cfg.env.len == 1, "one env line"
+    assert cfg.env[0].as_view().starts_with("PATH=/usr/local/sbin"), "PATH"
+    assert cfg.working_dir.len() == 0, "no working dir"
+    assert cfg.user.len() == 0, "no user"
+    0
+
+[[test]]
+fn test_image_config_reads_every_field_nginx_sets() -> i32
+    let cfg: ImageConfig = config_of(NGINX_CONFIG)
+    assert cfg.entrypoint.len == 1, "one entrypoint word"
+    assert cfg.entrypoint[0].as_view().eq("/docker-entrypoint.sh"), "entrypoint"
+    assert cfg.cmd.len == 3, "three cmd words"
+    assert cfg.cmd[2].as_view().eq("daemon off;"), "the last cmd word"
+    assert cfg.env.len == 2, "two env lines"
+    assert cfg.working_dir.as_view().eq("/srv"), "working dir"
+    assert cfg.exposed.len == 1, "one exposed port"
+    assert cfg.exposed[0].as_view().eq("80/tcp"), "exposed"
+    0
+
+[[test]]
+fn test_image_config_without_a_config_object_sets_nothing() -> i32
+    let cfg: ImageConfig = config_of("{\"architecture\":\"amd64\",\"config\":null}")
+    assert cfg.cmd.len == 0, "no cmd"
+    assert cfg.env.len == 0, "no env"
+    0
+
+[[test_helper]]
+fn config_refused(text: StrView, expect: StrView)
+    match image_config_of(span_from_strview(text))
+        Ok(_) =>
+            assert false, "the config is refused"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().eq(expect), "the refusal names the field"
+            match e
+                BadConfig(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | DigestMismatch | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "the error is BadConfig"
+
+[[test]]
+fn test_image_config_refuses_what_is_not_an_image_config() -> i32
+    config_refused("not json", "bad image config `not JSON`")
+    config_refused("[1]", "bad image config `not an object`")
+    config_refused("{\"config\":{\"Cmd\":\"/bin/sh\"}}", "bad image config `Cmd is not an array of strings`")
+    config_refused("{\"config\":{\"Env\":[1]}}", "bad image config `Env is not an array of strings`")
+    config_refused("{\"config\":{\"WorkingDir\":7}}", "bad image config `WorkingDir is not a string`")
+    config_refused("{\"config\":{\"User\":[]}}", "bad image config `User is not a string`")
+    config_refused("{\"config\":{\"ExposedPorts\":[]}}", "bad image config `ExposedPorts is not an object`")
+    0
+
+[[test]]
+fn test_parse_image_names_the_hub_repository() -> i32
+    match parse_image("alpine:3.20")
+        Ok(r) =>
+            assert r.name().eq("library/alpine"), "official images are library/"
+            assert r.tag().eq("3.20"), "tag"
+        Err(_) =>
+            assert false, "alpine:3.20 parses"
+    match parse_image("grafana/grafana:11.0")
+        Ok(r) =>
+            assert r.name().eq("grafana/grafana"), "a user repository is as typed"
+        Err(_) =>
+            assert false, "grafana/grafana:11.0 parses"
+    0
+
+[[test]]
+fn test_read_tags_of_an_empty_store_is_empty() -> i32
+    let root: String = sandbox_path("oci", "tags")
+    let tags = read_tags(root.as_view())
+    remove_dir_all(root.as_view())
+    match tags
+        Ok(list) =>
+            assert list.len == 0, "no tags"
+        Err(_) =>
+            assert false, "an absent tag map is no tags"
+    0
+
+[[test]]
+fn test_read_tags_lists_each_image_once_in_order() -> i32
+    let root: String = sandbox_path("oci", "tags")
+    let alpine: String = put_image(root.as_view(), "library/alpine", "3.20", ALPINE_CONFIG, "a")
+    let nginx: String = put_image(root.as_view(), "library/nginx", "alpine", NGINX_CONFIG, "n")
+    let again: String = put_image(root.as_view(), "library/alpine", "3.20", ALPINE_CONFIG, "b")
+    let tags = read_tags(root.as_view())
+    let found = find_tag(root.as_view(), "library/alpine", "3.20")
+    let missing = find_tag(root.as_view(), "library/alpine", "edge")
+    remove_dir_all(root.as_view())
+    match tags
+        Ok(list) =>
+            assert list.len == 2, "a retag replaces the line"
+            assert list[0].name().eq("library/nginx"), "nginx first: alpine was re-recorded"
+            assert list[0].digest().eq(nginx.as_view()), "nginx digest"
+            assert list[1].tag().eq("3.20"), "alpine tag"
+            assert list[1].digest().eq(again.as_view()), "the newer alpine"
+            assert not list[1].digest().eq(alpine.as_view()), "not the older"
+        Err(_) =>
+            assert false, "the tags read"
+    match found
+        Ok(digest) =>
+            match digest
+                Some(d) =>
+                    assert d.as_view().eq(again.as_view()), "find_tag names the digest"
+                None =>
+                    assert false, "alpine:3.20 is found"
+        Err(_) =>
+            assert false, "find reads"
+    match missing
+        Ok(digest) =>
+            assert digest.is_none(), "an absent tag is None"
+        Err(_) =>
+            assert false, "find reads"
+    0
+
+[[test]]
+fn test_stored_image_reads_config_and_layers() -> i32
+    let root: String = sandbox_path("oci", "stored")
+    let digest: String = put_image(root.as_view(), "library/alpine", "3.20", ALPINE_CONFIG, "layer")
+    let layer: String = digest_of(span_from_strview("layer"))
+    let image = stored_image(root.as_view(), digest.as_view())
+    remove_dir_all(root.as_view())
+    match image
+        Ok(img) =>
+            assert img.layers.len == 1, "one layer"
+            assert img.layers[0].as_view().eq(layer.as_view()), "the layer digest"
+            assert img.config.cmd[0].as_view().eq("/bin/sh"), "the config is read"
+        Err(_) =>
+            assert false, "the image reads"
+    0
+
+[[test]]
+fn test_read_blob_refuses_a_blob_whose_bytes_changed() -> i32
+    let root: String = sandbox_path("oci", "blob")
+    match prepare_store(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the store is made"
+    let digest: String = put_blob(root.as_view(), "original")
+    let good = read_blob(root.as_view(), digest.as_view())
+    let path: String = match blob_path(root.as_view(), digest.as_view())
+        Ok(p) => p
+        Err(_) => string_new()
+    match write_file(path.as_view(), "tampered")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the blob is rewritten"
+    let bad = read_blob(root.as_view(), digest.as_view())
+    let absent = read_blob(root.as_view(), digest_of(span_from_strview("never stored")).as_view())
+    remove_dir_all(root.as_view())
+    match good
+        Ok(text) =>
+            assert text.as_view().eq("original"), "the bytes"
+        Err(_) =>
+            assert false, "an intact blob reads"
+    match bad
+        Ok(_) =>
+            assert false, "a changed blob is refused"
+        Err(e) =>
+            match e
+                DigestMismatch(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | BadConfig | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "DigestMismatch"
+    match absent
+        Ok(_) =>
+            assert false, "an absent blob is refused"
+        Err(e) =>
+            match e
+                Store(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | BadConfig | DigestMismatch | BadDigest | UnexpectedStatus | TooLarge | Transport =>
+                    assert false, "Store"
+    0
+
+[[test]]
+fn test_remove_tag_then_collect_frees_only_unshared_blobs() -> i32
+    let root: String = sandbox_path("oci", "rmi")
+    let alpine: String = put_image(root.as_view(), "library/alpine", "3.20", ALPINE_CONFIG, "base")
+    let nginx: String = put_image(root.as_view(), "library/nginx", "alpine", NGINX_CONFIG, "base")
+    let removed = remove_tag(root.as_view(), "library/nginx", "alpine")
+    let again = remove_tag(root.as_view(), "library/nginx", "alpine")
+    let freed = collect_blobs(root.as_view())
+    let nginx_path: String = match blob_path(root.as_view(), nginx.as_view())
+        Ok(p) => p
+        Err(_) => string_new()
+    let alpine_path: String = match blob_path(root.as_view(), alpine.as_view())
+        Ok(p) => p
+        Err(_) => string_new()
+    let base_path: String = match blob_path(root.as_view(), digest_of(span_from_strview("base")).as_view())
+        Ok(p) => p
+        Err(_) => string_new()
+    let nginx_gone: bool = not path_exists(nginx_path.as_view())
+    let alpine_kept: bool = path_exists(alpine_path.as_view())
+    let base_kept: bool = path_exists(base_path.as_view())
+    let tags = read_tags(root.as_view())
+    remove_dir_all(root.as_view())
+    match removed
+        Ok(was) =>
+            assert was, "the tag was there"
+        Err(_) =>
+            assert false, "remove reads"
+    match again
+        Ok(was) =>
+            assert not was, "a second remove finds nothing"
+        Err(_) =>
+            assert false, "remove reads"
+    match freed
+        Ok(n) =>
+            assert n == 2, "nginx's manifest and config"
+        Err(_) =>
+            assert false, "collect runs"
+    assert nginx_gone, "nginx's manifest is freed"
+    assert alpine_kept, "alpine's manifest is kept"
+    assert base_kept, "the shared layer is kept"
+    match tags
+        Ok(list) =>
+            assert list.len == 1, "alpine remains"
+        Err(_) =>
+            assert false, "tags read"
+    0

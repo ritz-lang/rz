@@ -1,0 +1,101 @@
+# rootpath: a guest path's file in an island's root, each link on the way
+# followed inside the root.
+#
+# An image's links are the guest's: `/bin/sh -> /bin/busybox` means the
+# root's busybox, and `/lib -> ../usr/lib` cannot climb out of the root.
+# The host would follow them against its own tree, so lx walks the path a
+# component at a time, reads each link itself and folds its target onto
+# the guest path, as Linux's own lookup does under a chroot. The host
+# path it gives has no link left in it. `..` stops at the root.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { lstat, mode_is_dir, mode_is_file, mode_is_link, read_link }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.guestpath { Binds, PathBuf, guest_absolute, host_path }
+
+# The most links one lookup follows, Linux's MAXSYMLINKS.
+pub const LINK_HOPS_MAX: i64 = 40
+
+# Why a guest path names no file in the root.
+pub enum RootPathError
+    NotFound            # a component is missing, or a non-final one is not a directory
+    Loop                # more than LINK_HOPS_MAX links
+    TooLong             # past a guest path's length, links folded in
+    NotFile             # the path ends at something other than a regular file
+    Io(Errno)           # a component could not be looked at for another reason
+
+# Where a guest file is: its guest path with every link followed, and the
+# host path of that.
+pub struct Resolved
+    guest: PathBuf
+    host: PathBuf
+
+# The regular file `guest` (absolute) names in `root` and `binds`.
+pub fn resolve_file(root: StrView, binds: @Binds, guest: StrView) -> Result<Resolved, RootPathError>
+    var done: PathBuf = PathBuf.slash()
+    var pending: String = string_new()
+    pending.push_str(guest)
+    var hops: i64 = 0
+    var at: i64 = 0
+    var is_file: bool = false
+    while at < pending.len()
+        let rest: StrView = pending.as_view().skip(at)
+        let slash: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(slash)
+        let more: bool = slash < rest.len       # a slash follows: a directory is named
+        at += slash + 1
+        if part.len == 0 or part.eq(".")
+            continue
+        let next: PathBuf = joined(done.view(), part)?
+        let host: PathBuf = placed(root, binds, next.view())?
+        let st = match lstat(host.view())
+            Ok(s) => s
+            Err(e) => return Err(missing_or(e))
+        if mode_is_link(st.type_mode())
+            hops += 1
+            if hops > LINK_HOPS_MAX
+                return Err(RootPathError.Loop)
+            let target: String = match read_link(host.view())
+                Ok(t) => t
+                Err(e) => return Err(missing_or(e))
+            if target.as_view().starts_with("/")
+                done = PathBuf.slash()
+            var unwalked: String = string_new()
+            unwalked.push_str(target.as_view())
+            if more
+                unwalked.push('/')
+            if at < pending.len()
+                unwalked.push_str(pending.as_view().skip(at))
+            pending = unwalked
+            at = 0
+            continue
+        # `/bin/sh/` names a directory, as Linux reads it: a file there is ENOTDIR.
+        if more and not mode_is_dir(st.type_mode())
+            return Err(RootPathError.NotFound)
+        if not more and not mode_is_file(st.type_mode())
+            return Err(RootPathError.NotFile)
+        is_file = not more
+        done = next
+    if not is_file
+        return Err(RootPathError.NotFile)
+    let host: PathBuf = placed(root, binds, done.view())?
+    Ok(Resolved { guest: done, host: host })
+
+fn joined(dir: StrView, part: StrView) -> Result<PathBuf, RootPathError>
+    match guest_absolute(dir, part)
+        Ok(p) => Ok(p)
+        Err(_) => Err(RootPathError.TooLong)
+
+fn placed(root: StrView, binds: @Binds, guest: StrView) -> Result<PathBuf, RootPathError>
+    match host_path(root, binds, guest)
+        Ok(p) => Ok(p)
+        Err(_) => Err(RootPathError.TooLong)
+
+# NotFound for a missing file, Io for any other failure to look.
+fn missing_or(e: Errno) -> RootPathError
+    match e
+        NoEnt | NotDir => RootPathError.NotFound
+        _ => RootPathError.Io(e)
