@@ -56,6 +56,29 @@ negative tests that run), ES2015 syntax the parser refuses (9 "unexpected
 token"), and builtins z8 does not have (`Symbol`, `Map`, `Set`, `Promise`,
 typed arrays).
 
+## Global code: z8 at ritz-task-6515 (#6515), run 2026-12-16
+
+Run on base `47d008bcb`, test262 pin `0b1abd5e`, `--jobs 4`, the debug
+build, for the four directories of strict mode, eval and function code.
+Each holds ZM2's bar among its tests that need no later feature:
+
+| Directory | Tests | No `features:` | of them pass | Pass | Fail | Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| `language/function-code` | 217 | 217 | 209 | 209 | 8 | 96.3% |
+| `language/global-code` | 43 | 32 | 31 | 41 | 2 | 95.3% |
+| `language/eval-code` | 347 | 208 | 206 | 246 | 101 | 70.9% |
+| `language/directive-prologue` | 62 | 62 | 62 | 62 | 0 | 100.0% |
+
+What changed: a script's `let`, `const` and `class` live in the global
+declarative record, which later scripts share, and every script runs
+GlobalDeclarationInstantiation before any of it does (its collisions are a
+SyntaxError, a global object that refuses a binding a TypeError); the
+runner's tests get `$262.evalScript`. global-code went from 16 to 31 of its
+32 feature-free tests. The one left, `yield-non-strict.js`, is `yield` as a
+sloppy identifier, which the parser refuses. No test that passed on the base
+fails in `language/{statements,expressions,block-scope,arguments-object,
+identifier-resolution}` or `built-ins/{eval,global,Function}`.
+
 ## The small directories at ritz-task-6516 (#6516), run 2026-12-16
 
 Run from the branch `ritz-task-6516` on base `47d008bcb`, test262 pin

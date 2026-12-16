@@ -74,9 +74,10 @@ import lib.closure {
     BoundCode, ClosureInfo, FunctionDef, FunctionKind, FunctionTable
 }
 import lib.compile {
-    CompileError, CompiledProgram, GlobalDeclaration, compile_eval, compile_program
+    CompileError, CompiledProgram, GlobalDeclaration, GlobalKind, compile_eval, compile_program
 }
 import lib.eval_scope { EvalPlace, EvalSite }
+import lib.global_env { GlobalEnv, LexicalKind }
 import lib.convert {
     Machine, NumberOp, OrdinaryMethod, Relation, add_operands, bitwise_not, compare,
     is_nullish, loosely_equal, negate, numeric_operation, realm_try, strictly_equal,
@@ -201,6 +202,7 @@ struct VmState<H: Host>
     program_base: Vec<i64>      # per code index: the code index of its program's function 0
     feedback: Vec<Feedback>     # per code index: its name keys and inline caches
     scopes: ScopeArena
+    global_env: GlobalEnv
     stack: Vec<Frame>
     max_depth: i64
     budget: i64                 # instructions left; negative is unlimited
@@ -253,6 +255,7 @@ pub fn vm_new<H: Host>(host: H, max_depth: i64, max_heap_bytes: i64) -> Result<V
             program_base: vec_new<i64>(),
             feedback: vec_new<Feedback>(),
             scopes: ScopeArena.new(),
+            global_env: GlobalEnv.new(),
             stack: vec_new<Frame>(),
             max_depth: max_depth,
             budget: UNLIMITED,
@@ -505,11 +508,31 @@ impl<H: Host> Vm<H>
             Ok(v) => Ok(v)
             Err(abrupt) => Err(fault_of(abrupt))
 
+    # Give the global object `$262`, test262's host API, for a runner's
+    # tests. OutOfMemory when the global object cannot grow.
+    pub fn install_test262_host(self: @&Vm<H>) -> Result<(), Fault>
+        let global: HeapHandle = self.state.globals.global()
+        let host: Value = Value.from_object(self.state.globals.test262_host())
+        let key: PropertyKey = match name_key(@&self.state, "$262")
+            Ok(found) => found
+            Err(abrupt) => return Err(fault_of(abrupt))
+        match self.state.realm.object_define(global, key, host, attributes_hidden())
+            Ok(_) => Ok(())
+            Err(cause) => Err(realm_fault(cause))
+
     # Load `program` and run it as a script: its `this` is the global object.
+    # A script whose declarations the global environment refuses throws
+    # before any of it runs.
     pub fn run_program(self: @&Vm<H>, program: CompiledProgram) -> Result<Completion, Fault>
-        let entry: Value = self.load_program(program)?
         if self.state.stack.len != 0
             return Err(Fault.Internal("a program run while a call is in progress"))
+        match instantiate_script(@&self.state, @program)
+            Ok(_) => pass
+            Err(abrupt) =>
+                match abrupt
+                    Abrupt.Throw(v) => return Ok(Completion.Throw(v))
+                    Abrupt.Fault(f) => return Err(f)
+        let entry: Value = self.load_program(program)?
         let spec: CallSpec = CallSpec {
             callee: entry,
             args: span_empty<Value>(),
@@ -896,8 +919,8 @@ fn family_of(op: Opcode) -> Family
         Opcode.StoreBinding => Family.Binding
         Opcode.LoadGlobal => Family.Binding
         Opcode.StoreGlobal => Family.Binding
-        Opcode.DeclareGlobalVar => Family.Binding
         Opcode.MapParameter => Family.Binding
+        Opcode.InitGlobalLexical => Family.Binding
         Opcode.LoadThis => Family.Load
         Opcode.MakeClosure => Family.Load
         Opcode.DefineGetterConst => Family.Property
@@ -1386,14 +1409,24 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
                     Err(scope_abrupt(s, cause))
         Opcode.DeleteGlobal =>
             let key: PropertyKey = text_key(s, code_index, insn.b)?
+            if s.global_env.has_lexical(key)
+                return set_reg(s, f, a, Value.from_bool(false))
             let global: Value = Value.from_object(s.globals.global())
             let done: bool = delete_value(s, f, global, key)?
+            if done
+                s.global_env.remove_var_name(key)
             set_reg(s, f, a, Value.from_bool(done))
         Opcode.LoadGlobal =>
             let v: Value = load_global(s, f, code_index, insn.b)?
             set_reg(s, f, a, v)
         Opcode.LoadGlobalOrUndefined =>
             let key: PropertyKey = text_key(s, code_index, insn.b)?
+            match s.global_env.load(key)
+                Some(read) =>
+                    match read
+                        Ok(v) => return set_reg(s, f, a, v)
+                        Err(cause) => return Err(scope_abrupt(s, cause))
+                None => pass
             let global: Value = Value.from_object(s.globals.global())
             if not realm_try(s, s.realm.object_has(global.payload, key))?
                 return set_reg(s, f, a, Value.from_undefined())
@@ -1401,7 +1434,6 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
             set_reg(s, f, a, v)
         Opcode.StoreGlobal =>
             store_global(s, f, code_index, insn.b, get_reg(s, f, a)?)
-        Opcode.DeclareGlobalVar => declare_global_var(s, code_index, insn.a)
         Opcode.MapParameter =>
             if b >= s.stack[f].args.len
                 return Ok(())
@@ -1409,6 +1441,12 @@ fn binding_step<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, insn: Insn) -
             scope_try(s, s.scopes.map_parameter(current, c, get_reg(s, f, a)?, b))
         Opcode.SuperConstruct => super_construct(s, f, a, b, c)
         Opcode.DerivedResult => derived_result(s, f, a, b, c)
+        Opcode.InitGlobalLexical =>
+            let text: StrView = text_of(s, code_index, insn.b)?
+            let key: PropertyKey = name_key(s, text)?
+            if not s.global_env.initialize(key, get_reg(s, f, a)?)
+                return Err(internal("a script initializes a lexical it did not declare"))
+            Ok(())
         _ => Err(internal("a binding step was handed another opcode"))
 
 const DERIVED_RESULT_NOT_OBJECT: StrView = "Derived constructors return an object or undefined"
@@ -1987,6 +2025,8 @@ fn run_vm_native<H: Host>(s: @&VmState<H>, native: VmNative, this: Value,
         VmNative.ArrayForEach => array_iterate(s, ArrayIteration.ForEach, this, args)
         VmNative.Eval =>
             global_eval(s, if args.len > 0 then args[0] else Value.from_undefined())
+        VmNative.EvalScript =>
+            eval_script(s, if args.len > 0 then args[0] else Value.from_undefined())
         VmNative.StringSplit => string_regex_call(s, StringRegexMethod.Split, this, args)
         VmNative.RegExpConstructor => regexp_construct(s, RegExpCall.Call, args)
         VmNative.RegExpExec => regexp_exec_call(s, this, args)
@@ -2112,6 +2152,31 @@ fn global_eval<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
     let entry: Value = load_code(s, program, None)?
     call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
 
+# $262.evalScript: `source`, as a string, parsed and run as another script
+# against the same global environment; its completion value is the call's.
+# Text that does not parse, or declarations the global environment refuses,
+# throw before any of the script runs.
+fn eval_script<H: Host>(s: @&VmState<H>, source: Value) -> Result<Value, Abrupt>
+    let js: JSString = to_js_string(s, source)?
+    let text: String = js.to_utf8()
+    let parsed: ParsedScript = match parse_script(text.as_view())
+        Ok(tree) => tree
+        Err(e) => return Err(raise(s, ErrorClass.SyntaxError, e.message))
+    var strictness: Strictness = Strictness.Sloppy
+    if parsed.ast.has_use_strict(parsed.root)
+        strictness = Strictness.Strict
+    let errors: Vec<EarlyError> = validate(@parsed.ast, parsed.root, strictness)
+    if errors.len > 0
+        return Err(raise(s, ErrorClass.SyntaxError, errors[0].kind().message()))
+    let program: CompiledProgram = match compile_program(@parsed.ast, parsed.root)
+        Ok(done) => done
+        Err(cause) =>
+            let message: String = cause.describe()
+            return Err(raise(s, ErrorClass.SyntaxError, message.as_view()))
+    instantiate_script(s, @program)?
+    let entry: Value = load_code(s, program, None)?
+    call_function(s, entry, Value.from_object(s.globals.global()), span_empty<Value>())
+
 # True when `callee` is the realm's own `eval`, which a call written
 # `eval(...)` runs as a direct eval.
 fn is_realm_eval<H: Host>(s: @VmState<H>, callee: Value) -> bool
@@ -2160,44 +2225,73 @@ fn direct_eval<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, slot: u32,
     let entry: Value = load_code(s, program, s.stack[f].scope)?
     call_function(s, entry, s.stack[f].this, span_empty<Value>())
 
-# CanDeclareGlobalFunction and CanDeclareGlobalVar for what a direct eval
-# in global code is about to create: a TypeError, before any is created,
-# when the global object refuses one.
+# EvalDeclarationInstantiation's checks for what eval code in global code
+# is about to create, before any is created: a SyntaxError when a script's
+# lexical has the name, a TypeError when the global object refuses it.
 fn check_global_declarations<H: Host>(s: @&VmState<H>,
                                       program: @CompiledProgram) -> Result<(), Abrupt>
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
+        if s.global_env.has_lexical(key)
+            return Err(redeclared(s, @declarations[i]))
+    check_global_definable(s, declarations)
+
+# CanDeclareGlobalFunction and CanDeclareGlobalVar for each function and
+# `var` of `declarations`: a TypeError, naming the first, when the global
+# object refuses one.
+fn check_global_definable<H: Host>(s: @&VmState<H>,
+                                   declarations: [GlobalDeclaration]) -> Result<(), Abrupt>
     let global: HeapHandle = s.globals.global()
     let extensible: bool = realm_try(s, s.realm.object_is_extensible(global))?
-    let declarations: [GlobalDeclaration] = program.global_declarations()
     for i in 0..declarations.len
-        let name: StrView = declarations[i].name.as_view()
-        let key: PropertyKey = name_key(s, name)?
-        let definable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
-            Some(attributes) =>
-                not declarations[i].function or attributes.configurable or
-                    (attributes.writable and attributes.enumerable)
-            None => extensible
-        if not definable
-            var message: String = string_new()
-            format_into(@&message, "cannot declare global {name}")
-            return Err(raise(s, ErrorClass.TypeError, message.as_view()))
+        let declaration: @GlobalDeclaration = @declarations[i]
+        if not declaration.is_lexical()
+            let name: StrView = declaration.name.as_view()
+            let key: PropertyKey = name_key(s, name)?
+            let definable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+                Some(attributes) =>
+                    not declaration.is_function() or attributes.configurable or
+                        (attributes.writable and attributes.enumerable)
+                None => extensible
+            if not definable
+                var message: String = string_new()
+                format_into(@&message, "cannot declare global {name}")
+                return Err(raise(s, ErrorClass.TypeError, message.as_view()))
     Ok(())
 
-# CreateGlobalFunctionBinding's shape for each function a direct eval in
-# global code declares: a new or configurable global becomes a plain data
-# property, which the code's own store then gives its function.
+# The SyntaxError for a declaration of a name the global environment
+# already holds.
+fn redeclared<H: Host>(s: @&VmState<H>, declaration: @GlobalDeclaration) -> Abrupt
+    let name: StrView = declaration.name.as_view()
+    var message: String = string_new()
+    format_into(@&message, "Identifier '{name}' has already been declared")
+    raise(s, ErrorClass.SyntaxError, message.as_view())
+
+# CreateGlobalFunctionBinding's first step: the global function `key`
+# replaces a new or configurable property with one of `attributes`, which
+# the code's own store then gives its function; a fixed one keeps its own.
+fn prepare_global_function<H: Host>(s: @&VmState<H>, key: PropertyKey,
+                                    attributes: Attributes) -> Result<(), Abrupt>
+    let global: HeapHandle = s.globals.global()
+    let replaceable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
+        Some(found) => found.configurable
+        None => true
+    if replaceable
+        realm_try(s, s.realm.object_define(global, key, Value.from_undefined(), attributes))?
+    Ok(())
+
+# Each function eval code in global code declares becomes a configurable
+# global property (prepare_global_function), and every name it declares
+# joins the [[VarNames]].
 fn prepare_global_functions<H: Host>(s: @&VmState<H>,
                                      program: @CompiledProgram) -> Result<(), Abrupt>
-    let global: HeapHandle = s.globals.global()
     let declarations: [GlobalDeclaration] = program.global_declarations()
     for i in 0..declarations.len
-        if declarations[i].function
-            let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
-            let replaceable: bool = match realm_try(s, s.realm.object_attributes(global, key))?
-                Some(attributes) => attributes.configurable
-                None => true
-            if replaceable
-                realm_try(s, s.realm.object_define(global, key, Value.from_undefined(),
-                                                   attributes_data()))?
+        let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
+        s.global_env.add_var_name(key)
+        if declarations[i].is_function()
+            prepare_global_function(s, key, attributes_data())?
     Ok(())
 
 # Function.prototype's `caller` and `arguments` accessors: null for a sloppy
@@ -2802,15 +2896,23 @@ fn is_enumerable<H: Host>(s: @&VmState<H>, holder: HeapHandle,
 # Globals
 # ============================================================================
 
-# A global name's value; a name the global object lacks is a ReferenceError.
+# A global name's value: a script's lexical, else the global object's
+# property; a name neither has is a ReferenceError. A lexical is looked up
+# before the global object's load cache, since it shadows the property.
 fn load_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
                         index: u16) -> Result<Value, Abrupt>
     let pc: i64 = s.stack[f].pc - 1
+    let key: PropertyKey = text_key(s, code_index, index)?
+    match s.global_env.load(key)
+        Some(read) =>
+            match read
+                Ok(v) => return Ok(v)
+                Err(cause) => return Err(scope_abrupt(s, cause))
+        None => pass
     let global: HeapHandle = s.globals.global()
     match cached_load(s, code_index, pc, Value.from_object(global))
         Some(v) => return Ok(v)
         None => pass
-    let key: PropertyKey = text_key(s, code_index, index)?
     if not realm_try(s, s.realm.object_has(global, key))?
         let text: StrView = text_of(s, code_index, index)?
         var message: String = string_new()
@@ -2820,14 +2922,21 @@ fn load_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64,
     fill_load_site(s, code_index, pc, Value.from_object(global), key)
     Ok(v)
 
-# Assign a global name: sloppy code creates it; strict code requires it.
+# Assign a global name: a script's lexical, else a property of the global
+# object, which sloppy code creates and strict code requires.
 fn store_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: u16,
                          value: Value) -> Result<(), Abrupt>
     let pc: i64 = s.stack[f].pc - 1
+    let key: PropertyKey = text_key(s, code_index, index)?
+    match s.global_env.store(key, value)
+        Some(written) =>
+            match written
+                Ok(_) => return Ok(())
+                Err(cause) => return Err(scope_abrupt(s, cause))
+        None => pass
     let global: HeapHandle = s.globals.global()
     if cached_store(s, code_index, pc, Value.from_object(global), value)
         return Ok(())
-    let key: PropertyKey = text_key(s, code_index, index)?
     if s.stack[f].strict and not realm_try(s, s.realm.object_has(global, key))?
         let text: StrView = text_of(s, code_index, index)?
         var message: String = string_new()
@@ -2837,17 +2946,68 @@ fn store_global<H: Host>(s: @&VmState<H>, f: i64, code_index: i64, index: u16,
     fill_store_site(s, code_index, pc, Value.from_object(global), key)
     Ok(())
 
-# A script's `var` or function name: a writable, enumerable,
-# non-configurable property of the global object holding undefined, unless
-# the global object already has the property.
-fn declare_global_var<H: Host>(s: @&VmState<H>, code_index: i64,
-                               index: u16) -> Result<(), Abrupt>
-    let key: PropertyKey = text_key(s, code_index, index)?
+# GlobalDeclarationInstantiation: refuse `program`, a script, before any
+# binding is made when one of its declarations collides with a global
+# lexical, a `var` or a property the global object will not give up (a
+# SyntaxError), or the global object cannot take one of its functions or
+# `var`s (a TypeError). Otherwise create its lexicals in their dead zone and
+# its functions and `var`s on the global object.
+fn instantiate_script<H: Host>(s: @&VmState<H>, program: @CompiledProgram) -> Result<(), Abrupt>
+    let declarations: [GlobalDeclaration] = program.global_declarations()
+    for i in 0..declarations.len
+        let key: PropertyKey = name_key(s, declarations[i].name.as_view())?
+        if script_redeclares(s, @declarations[i], key)?
+            return Err(redeclared(s, @declarations[i]))
+    check_global_definable(s, declarations)?
+    for i in 0..declarations.len
+        create_global_binding(s, @declarations[i])?
+    Ok(())
+
+# True when the script's `declaration` names a binding the global
+# environment already has: any lexical, and for a lexical also a `var`, a
+# function or a non-configurable global property.
+fn script_redeclares<H: Host>(s: @&VmState<H>, declaration: @GlobalDeclaration,
+                              key: PropertyKey) -> Result<bool, Abrupt>
+    if s.global_env.has_lexical(key)
+        return Ok(true)
+    if not declaration.is_lexical()
+        return Ok(false)
+    if s.global_env.has_var_name(key)
+        return Ok(true)
+    restricted_global(s, s.globals.global(), key)
+
+# Create a script's `declaration`: a lexical in its dead zone, or a function
+# or `var` as a non-configurable global property, a `var` keeping one the
+# global object already has. A function or `var` joins the [[VarNames]].
+fn create_global_binding<H: Host>(s: @&VmState<H>,
+                                  declaration: @GlobalDeclaration) -> Result<(), Abrupt>
+    let key: PropertyKey = name_key(s, declaration.name.as_view())?
     let global: HeapHandle = s.globals.global()
-    if realm_try(s, s.realm.object_has_own(global, key))?
-        return Ok(())
     let declared: Attributes = Attributes { enumerable: true, writable: true, configurable: false }
-    realm_try(s, s.realm.object_define(global, key, Value.from_undefined(), declared))
+    match declaration.kind
+        GlobalKind.Let =>
+            if not s.global_env.declare(key, LexicalKind.Let)
+                return Err(out_of_memory())
+        GlobalKind.Const =>
+            if not s.global_env.declare(key, LexicalKind.Const)
+                return Err(out_of_memory())
+        GlobalKind.Function =>
+            prepare_global_function(s, key, declared)?
+            s.global_env.add_var_name(key)
+        GlobalKind.Var =>
+            if not realm_try(s, s.realm.object_has_own(global, key))?
+                realm_try(s, s.realm.object_define(global, key, Value.from_undefined(),
+                                                   declared))?
+            s.global_env.add_var_name(key)
+    Ok(())
+
+# HasRestrictedGlobalProperty: the global object's own non-configurable
+# property `key`, which no lexical declaration may shadow.
+fn restricted_global<H: Host>(s: @&VmState<H>, global: HeapHandle,
+                              key: PropertyKey) -> Result<bool, Abrupt>
+    match realm_try(s, s.realm.object_attributes(global, key))?
+        Some(attributes) => Ok(not attributes.configurable)
+        None => Ok(false)
 
 # ============================================================================
 # Conversions and operators
@@ -3047,9 +3207,9 @@ fn sample_peak<H: Host>(s: @&VmState<H>)
 
 # One minor collection: free the young entries the machine's roots and the
 # remembered objects do not reach, and promote the rest; a major one instead
-# when the remembered set lost a write. Scope records and
-# suspended generator frames are written in place with no barrier, so every
-# live one is a root; a major collection frees them. Returns how many objects
+# when the remembered set lost a write. Scope records, the global lexicals
+# and suspended generator frames are written in place with no barrier, so
+# every live one is a root; a major collection frees them. Returns how many objects
 # were freed.
 fn collect_minor<H: Host>(s: @&VmState<H>) -> i64
     if s.realm.needs_major()
@@ -3061,6 +3221,7 @@ fn collect_minor<H: Host>(s: @&VmState<H>) -> i64
     var values: Vec<Value> = vec_new<Value>()
     for v in s.holds
         values.push(v)
+    s.global_env.values_into(@&values)
     for f in 0..s.stack.len
         frame_registers(@s.stack[f], @&values)
     s.scopes.live_values(@&values)
@@ -3108,6 +3269,7 @@ fn mark_roots<H: Host>(s: @&VmState<H>)
     var values: Vec<Value> = vec_new<Value>()
     for v in s.holds
         values.push(v)
+    s.global_env.values_into(@&values)
     for f in 0..s.stack.len
         frame_values(@s.stack[f], @&s.scopes, @&values)
     drain(s, @&gray, @&values)
