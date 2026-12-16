@@ -23,14 +23,21 @@
 #
 # Lookup, insert, remove and seek are loops over a path of at most
 # MAX_HEIGHT nodes; nothing recurses over what the device supplied.
+#
+# A tree under the machine key (`tree_open`, `Tree.seal_under`) seals
+# every node it writes with its node sealer and opens every encrypted node
+# it reads (tree_block.ritz); its size rules count the tag and Ref copies a
+# sealed node stores, so a node that fits in memory fits on the device.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { HashId }
-import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT }
-import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, place_encode }
+import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT, TAG_LEN }
+import goliath.ref {
+    Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, REF_SIZE, place_encode, ref_encode
+}
 import goliath.node {
     NodeHeader, NodeView, TreeKind, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
 }
@@ -39,6 +46,7 @@ import goliath.tree_body {
     leaf_value_max, encode_leaf_item, encode_branch_item, decode_leaf_body, decode_branch_body
 }
 import goliath.tree_block { BlockFault, VerifiedNode, node_seal, node_verify }
+import goliath.pool_key { Sealer }
 import goliath.gang { GangHeader, GangError }
 
 # The blocks one node takes on the device.
@@ -146,6 +154,7 @@ pub struct Tree
     root: NodeId
     open: u64               # the group changes go to
     retired: Vec<Retired>
+    keys: Option<Sealer>    # the machine key's node sealer; None for a plain tree
 
 fn owned_copy(src: [u8]) -> Vec<u8>
     var out: Vec<u8> = vec_with_cap<u8>(src.len)
@@ -181,18 +190,22 @@ pub fn tree_new(kind: TreeKind, hash: HashId, txg: u64) -> Tree
         root: NodeId { index: 0 },
         open: txg,
         retired: vec_new<Retired>(),
+        keys: None,
     }
     t.root = t.add_node(empty_node(0, txg))
     t
 
 # The committed tree whose root `root` points at, taking changes in group
 # `txg`. The root node is read and verified here; the rest on first use.
+# Under the machine key, `keys` opens its encrypted nodes and seals every
+# node it writes; None for a plain tree.
 pub fn tree_open<S: NodeStore>(
     store: @&S,
     kind: TreeKind,
     hash: HashId,
     root: Edge,
     txg: u64,
+    keys: Option<Sealer>,
 ) -> Result<Tree, TreeError>
     var t: Tree = Tree {
         kind: kind,
@@ -202,15 +215,52 @@ pub fn tree_open<S: NodeStore>(
         root: NodeId { index: 0 },
         open: txg,
         retired: vec_new<Retired>(),
+        keys: keys,
     }
     let lowest: Vec<u8> = vec_new<u8>()
     t.root = load_node(@&t, store, root, None, all_bytes(@lowest))?
     Ok(t)
 
+# Read the committed tree at `root` into `t` again, wiped first, keeping its
+# kind, hash and node sealer: a tree locked and opened again, its open group
+# `txg`. A root that does not read leaves `t` empty.
+pub fn tree_reload<S: NodeStore>(
+    t: @&Tree,
+    store: @&S,
+    root: Edge,
+    txg: u64,
+) -> Result<(), TreeError>
+    t.wipe()
+    t.open = txg
+    let lowest: Vec<u8> = vec_new<u8>()
+    t.root = load_node(t, store, root, None, all_bytes(@lowest))?
+    Ok(())
+
 impl Tree
     # The root of the open group's tree.
     pub fn root(self: @Tree) -> NodeId
         self.root
+
+    # Seal every node written from here with `keys`, and open encrypted
+    # nodes with it: a new tree of a pool under the machine key.
+    pub fn seal_under(self: @&Tree, keys: Sealer)
+        self.keys = Some(keys)
+
+    # True when the tree seals its nodes under the machine key.
+    fn is_sealed(self: @Tree) -> bool
+        self.keys.is_some()
+
+    # The sealer the tree opens its nodes with; None for a plain tree.
+    fn sealer(self: @Tree) -> Option<@Sealer>
+        match @self.keys
+            Some(k) => Some(@k)
+            None => None
+
+    # The sealer the tree seals its nodes with; None for a plain tree.
+    fn sealer_mut(self: @&Tree) -> Option<@&Sealer>
+        match @&self.keys
+            Some(k) => Some(@&*k)
+            None => None
 
     # The group changes go to.
     pub fn open_txg(self: @Tree) -> u64
@@ -241,7 +291,7 @@ impl Tree
 
     # Zero the keys and values of every node in the arena, then drop them
     # all: nothing the tree read or made stays in memory. The tree holds no
-    # root afterwards, so only `tree_open` makes one usable again.
+    # root afterwards, so only `tree_reload` makes it usable again.
     pub fn wipe(self: @&Tree)
         for i in 0..self.nodes.len()
             let n: @TreeNode = @self.nodes[i]
@@ -347,6 +397,8 @@ impl Tree
     fn node_bytes(self: @Tree, node: NodeId) -> i64
         let n: @TreeNode = @self.nodes[node.index]
         var total: i64 = NODE_HEADER_LEN + NODE_TRAILER_LEN
+        if self.is_sealed()
+            total += TAG_LEN + n.branches.len() * REF_SIZE
         for i in 0..n.leaves.len()
             total += leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
         for i in 0..n.branches.len()
@@ -407,7 +459,8 @@ impl Tree
         let n: @TreeNode = @self.nodes[node.index]
         if n.level == 0
             return leaf_item_len(n.leaves[i].key.len(), n.leaves[i].value.len()) + PLACE_SIZE
-        branch_item_len(n.branches[i].first.len()) + PLACE_SIZE
+        let copy: i64 = if self.is_sealed() then REF_SIZE else 0
+        branch_item_len(n.branches[i].first.len()) + PLACE_SIZE + copy
 
     fn first_key(self: @Tree, node: NodeId) -> Vec<u8>
         let n: @TreeNode = @self.nodes[node.index]
@@ -477,6 +530,7 @@ fn read_verified<S: NodeStore>(
     copy: i64,
     edge: @Edge,
     kind: TreeKind,
+    keys: Option<@Sealer>,
 ) -> Result<VerifiedNode, NodeFault>
     let at: Laddr = edge.hint.at
     var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
@@ -486,7 +540,7 @@ fn read_verified<S: NodeStore>(
             match why
                 PlaceError.Store(e) => return Err(NodeFault.Unreadable(e))
                 PlaceError.Gang(e) => return Err(NodeFault.Gang(e))
-    match node_verify(buf, @edge.want, at, kind)
+    match node_verify(buf, @edge.want, at, kind, keys)
         Ok(node) => Ok(node)
         Err(fault) => Err(NodeFault.Damaged(fault))
 
@@ -511,7 +565,12 @@ fn lost_node(at: Laddr, failed: @Vec<FailedCopy>) -> TreeError
 # the store's kept copy, or else the first of its copies that node_verify
 # believes. Every copy tried before it, or every copy when none verifies,
 # is reported to the store with the good bytes when there are some.
-fn fetch_node<S: NodeStore>(store: @&S, edge: @Edge, kind: TreeKind) -> Result<Fetched, TreeError>
+fn fetch_node<S: NodeStore>(
+    store: @&S,
+    edge: @Edge,
+    kind: TreeKind,
+    keys: Option<@Sealer>,
+) -> Result<Fetched, TreeError>
     let at: Laddr = edge.hint.at
     match store.cached_node(at, @edge.want)
         Some(node) =>
@@ -520,7 +579,7 @@ fn fetch_node<S: NodeStore>(store: @&S, edge: @Edge, kind: TreeKind) -> Result<F
             pass
     var failed: Vec<FailedCopy> = vec_new<FailedCopy>()
     for c in 0..store.node_copies(at)
-        match read_verified(store, c, edge, kind)
+        match read_verified(store, c, edge, kind, keys)
             Ok(node) =>
                 for i in 0..failed.len()
                     store.node_copy_failed(failed[i].copy, at, failed[i].why, Some(node.bytes()))
@@ -547,7 +606,7 @@ fn load_node<S: NodeStore>(
     floor: [u8],
 ) -> Result<NodeId, TreeError>
     let at: Laddr = edge.hint.at
-    let fetched: Fetched = fetch_node(store, @edge, t.kind)?
+    let fetched: Fetched = fetch_node(store, @edge, t.kind, t.sealer())?
     let view: NodeView = match fetched.node.view(t.kind)
         Ok(v) => v
         Err(fault) => return Err(TreeError.Damaged(at, fault))
@@ -768,6 +827,9 @@ pub fn tree_write_node<S: NodeStore>(
     var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)
     let count: i64 = t.item_count(node)
     var places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
+    let is_branch: bool = t.nodes[node.index].level > 0
+    let branch_copies: i64 = if is_branch and t.is_sealed() then count else 0
+    var copies: Vec<u8> = vec_zeroed<u8>(branch_copies * REF_SIZE)
     if t.nodes[node.index].level == 0
         for i in 0..count
             let item: @Item = @t.nodes[node.index].leaves[i]
@@ -784,6 +846,10 @@ pub fn tree_write_node<S: NodeStore>(
             match encode_branch_item(@&body, all_bytes(first), @child.want)
                 Ok(_) => pass
                 Err(e) => return Err(TreeError.Encode(e))
+            if t.is_sealed()
+                match ref_encode(@child.want, copies[i * REF_SIZE..(i + 1) * REF_SIZE])
+                    Ok(_) => pass
+                    Err(e) => return Err(TreeError.Encode(e))
             match place_encode(@child.hint, places[i * PLACE_SIZE..(i + 1) * PLACE_SIZE])
                 Ok(_) => pass
                 Err(e) => return Err(TreeError.Encode(e))
@@ -794,12 +860,17 @@ pub fn tree_write_node<S: NodeStore>(
         body_len: body.len() as u32,
         stored_body_len: body.len() as u32,
         codec: Codec.Raw,
+        encrypted: false,
     }
     var out: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
     let block: [u8] = out[0..NODE_SIZE]
     let body_view: [u8] = all_bytes(@body)
     let places_view: [u8] = all_bytes(@places)
-    let want: Ref = match node_seal(t.hash, @header, body_view, places_view, at, block)
+    let hash: HashId = t.hash
+    let copies_view: [u8] = all_bytes(@copies)
+    let keys: Option<@&Sealer> = t.sealer_mut()
+    let sealed = node_seal(hash, @header, body_view, copies_view, places_view, at, block, keys)
+    let want: Ref = match sealed
         Ok(r) => r
         Err(fault) => return Err(TreeError.Seal(fault))
     match place_write(store, at, block)

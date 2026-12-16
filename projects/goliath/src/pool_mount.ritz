@@ -2,7 +2,7 @@
 # committing through the chunk bitmaps, the chunk table and the uberblock
 # ring (docs/GOLIATH2_FORMAT.md sections 2, 3 and 8)
 #
-# `pool_open` imports the rings, takes the newest state and opens its tree
+# `pool_mount` imports the rings, takes the newest state and opens its tree
 # as a Groups over two halves of the pool:
 #
 #   PoolDevices  the device set: nodes and records read from each copy
@@ -24,12 +24,20 @@
 # newest commit (zil.ritz) are reached but not yet recorded, so the mount
 # holds them before anything allocates. A commit cut after some copies of
 # its uberblock landed is finished: the state is written to every label
-# again.
+# again. A newest state whose tree does not verify mounts read-only at the
+# state before it; `pool_rollback` makes that state the newest again.
 #
 # Each state, the chunk table and each bitmap are read from the first copy
 # that verifies, and a device whose own labels are older than the newest
 # state (it missed groups) is resilvered before the newest state is written
 # to its labels (pool_copies.ritz).
+#
+# A pool sealed under a machine key mounts only with it (`pool_mount_sealed`).
+# The mount reads the key table the uberblock names, keeps the entries some
+# block it reaches still names, and adds one for its own salt: everything
+# it writes is sealed under that new index, its counters starting over, so
+# no key and nonce pair is ever used twice, even when a commit is retried by
+# a later mount. The key table goes out with the mount's first commit.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
@@ -44,22 +52,26 @@ import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit,
     ring_rewrite
 }
-import goliath.chunk_bitmap { ChunkBitmap, BlockRun, SpaceError, bitmap_header_blocks }
-import goliath.chunk { ChunkItem, ChunkUse }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
+import goliath.chunk { ChunkItem }
 import goliath.chunk_map {
     ChunkMap, map_read, map_write, map_write_copy, stripe_read, table_copy
 }
-import goliath.chunk_table { ChunkTable, chunk_table_open }
+import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
 import goliath.tree { NodeStore, NodeFault, StoreError, gang_header_any }
 import goliath.gang { GangHeader }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
-    Groups, Committed, Space, SpaceSeal, SpaceBlock, FreeRun, RootSink, RecordStore, RecordFault,
-    TxgError, groups_open, HELD_STATES
+    Groups, Committed, Space, RootSink, RecordStore, RecordFault, TxgError, groups_open,
+    groups_open_sealed, HELD_STATES
 }
 import ritzlib.string { String, string_with_cap }
 import goliath.pool { PoolError, POOL_TREE, pool_devices }
+import goliath.pool_space { PoolSpace, SpaceKeys }
+import goliath.pool_read { key_fits_label, key_table_read, node_sealer, space_sealer }
+import goliath.pool_text { key_error_name }
+import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer }
 import goliath.pool_check { Finding, Held, held_states }
 import goliath.pool_copies { PageCopy, StateRuns, finding_copy, runs_of, lagging, resilver }
 import goliath.zil_chain { CopySource }
@@ -70,6 +82,10 @@ pub enum MountError
     NoLabel                     # no label of any device verifies
     Damaged(Finding)            # a state the mount reads does not verify
     Txg(TxgError)
+    NeedsKey                    # the pool is sealed under a machine key, and none was given
+    NotSealed                   # a machine key was given, and the pool is not sealed under one
+    KeyRefused                  # the machine key given does not open the pool
+    Key(KeyError)               # the mount's keys could not be made
     NoRollback(u64)             # no state of this txg that a rollback may return to
 
 impl MountError
@@ -87,6 +103,14 @@ impl MountError
                 format_into(@&out, "damaged: {text.as_view()}")
             MountError.Txg(_) =>
                 format_into(@&out, "the newest tree does not open")
+            MountError.NeedsKey =>
+                format_into(@&out, "the pool is sealed: give its machine key")
+            MountError.NotSealed =>
+                format_into(@&out, "a machine key was given, and the pool is not sealed")
+            MountError.KeyRefused =>
+                format_into(@&out, "the machine key given does not open the pool")
+            MountError.Key(why) =>
+                format_into(@&out, "machine key: {key_error_name(why)}")
             MountError.NoRollback(txg) =>
                 format_into(@&out, "no state at group {txg} to roll back to")
         out
@@ -338,13 +362,14 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
     fn write_block(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         self.write_every(at, from)
 
-    # The uberblock of `txg`, naming `root` and the chunk table at `table`,
-    # to every label of every device: flush, write, flush.
+    # The uberblock of `txg`, naming `root`, the chunk table at `table` and
+    # the key table `keys`, to every label of every device.
     fn commit_root(
         self: @&PoolDevices<D>,
         txg: u64,
         root: @Edge,
         table: Option<Laddr>,
+        keys: Option<Edge>,
     ) -> Result<(), StoreError>
         if self.read_only
             return Err(StoreError.ReadOnly)
@@ -353,6 +378,9 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         if self.renew_lineage
             u.lineage += 1
         u.root = *root
+        match keys
+            Some(e) => u.key_table = Some(e)
+            None => pass
         match table
             Some(at) => self.map.name_table(@&u, at)
             None => pass
@@ -365,136 +393,6 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         self.next = u
         self.renew_lineage = false
         Ok(())
-
-# The allocation state of an open pool: each chunk's bitmap, the table that
-# records them, and where the newest table is. A block goes to a chunk of
-# its own use where one has room, and to another where none does; a
-# metadata block placed in a Data chunk is flagged for migration back.
-pub struct PoolSpace
-    chunk_blocks: i64
-    bitmaps: Vec<ChunkBitmap>
-    table: ChunkTable
-    table_at: Option<Laddr>     # None after a rollback, until the first seal
-    fault: Option<SpaceError>   # a release the bitmaps refused; the next seal fails with it
-    migrating: Vec<Laddr>       # metadata blocks in a Data chunk, still allocated
-
-# True for a use whose blocks belong in a metadata chunk.
-fn is_meta(purpose: ChunkUse) -> bool
-    match purpose
-        ChunkUse.Meta | ChunkUse.System | ChunkUse.Log => true
-        ChunkUse.Data => false
-
-impl PoolSpace
-    # The pool block chunk `c` starts at.
-    fn chunk_start(self: @PoolSpace, c: i64) -> i64
-        self.table.items[c].stripes[0].block as i64
-
-    # The chunk holding block `b`, if any.
-    fn chunk_of(self: @PoolSpace, b: i64) -> Option<i64>
-        for c in 0..self.bitmaps.len()
-            let start: i64 = self.chunk_start(c)
-            if b >= start and b < start + self.chunk_blocks
-                return Some(c)
-        None
-
-    # Hold the run at `at`: the blocks of it not yet allocated become so.
-    pub fn hold(self: @&PoolSpace, at: Laddr, blocks: u64) -> Result<(), SpaceError>
-        let b: i64 = at.block as i64
-        match self.chunk_of(b)
-            Some(c) => self.bitmaps[c].hold(b - self.chunk_start(c), blocks as i64)
-            None => Err(SpaceError.OutOfRange(b))
-
-    # Free blocks across every chunk.
-    pub fn free_blocks(self: @PoolSpace) -> i64
-        var n: i64 = 0
-        for c in 0..self.bitmaps.len()
-            n += self.bitmaps[c].free_blocks()
-        n
-
-    # The chunk items of the newest state, chunk 0 first.
-    pub fn chunks(self: @PoolSpace) -> [ChunkItem]
-        self.table.items[0..self.table.items.len()]
-
-    # Where each copy of a block of this space map's chunks is.
-    pub fn chunk_map(self: @PoolSpace) -> ChunkMap
-        ChunkMap.of(self.chunks(), self.chunk_blocks)
-
-    # The metadata blocks placed in a Data chunk for want of metadata
-    # space, still allocated: what a migration moves back.
-    pub fn migrating(self: @PoolSpace) -> [Laddr]
-        self.migrating[0..self.migrating.len()]
-
-    # A run from the lowest chunk with room whose use is metadata when
-    # `meta` and data otherwise.
-    fn alloc_in(self: @&PoolSpace, blocks: u64, meta: bool) -> Option<Laddr>
-        for c in 0..self.bitmaps.len()
-            if is_meta(self.table.items[c].purpose) != meta
-                continue
-            match self.bitmaps[c].alloc(blocks as i64)
-                Ok(rel) => return Some(Laddr { block: (self.chunk_start(c) + rel) as u64 })
-                Err(_) => pass
-        None
-
-impl Space for PoolSpace
-    # A run from the lowest chunk of `purpose`'s kind with room, else from
-    # the lowest of the other kind with room.
-    fn alloc(self: @&PoolSpace, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
-        let meta: bool = is_meta(purpose)
-        match self.alloc_in(blocks, meta)
-            Some(at) => return Some(at)
-            None => pass
-        let at: Laddr = self.alloc_in(blocks, not meta)?
-        if meta
-            self.migrating.push(at)
-        Some(at)
-
-    fn release(self: @&PoolSpace, at: Laddr, blocks: u64)
-        for i in 0..self.migrating.len()
-            if self.migrating[i].block == at.block
-                self.migrating.remove_at(i)
-                break
-        let b: i64 = at.block as i64
-        let refused: Option<SpaceError> = match self.chunk_of(b)
-            Some(c) =>
-                match self.bitmaps[c].free(b - self.chunk_start(c), blocks as i64)
-                    Ok(_) => None
-                    Err(why) => Some(why)
-            None => Some(SpaceError.OutOfRange(b))
-        if self.fault.is_none()
-            self.fault = refused
-
-    # A block for the new table, then `due` released, then each changed
-    # bitmap page into its other slot and the table, sealed at `txg`.
-    fn seal(self: @&PoolSpace, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
-        let table_at: Laddr = match self.alloc(1, ChunkUse.System)
-            Some(at) => at
-            None => return Err(TxgError.NoSpace)
-        for run in due
-            self.release(run.at, run.blocks)
-        match self.fault
-            Some(why) => return Err(TxgError.Space(why))
-            None => pass
-        var blocks: Vec<SpaceBlock> = vec_new<SpaceBlock>()
-        for c in 0..self.bitmaps.len()
-            let start: i64 = self.chunk_start(c)
-            for p in 0..self.bitmaps[c].page_count()
-                if not self.bitmaps[c].is_dirty(p)
-                    continue
-                var page: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
-                let item: @&ChunkItem = @&self.table.items[c]
-                let rel: i64 = match self.bitmaps[c].commit_page(p, txg, item, page[0..BLOCK_SIZE])
-                    Ok(r) => r
-                    Err(why) => return Err(TxgError.Space(why))
-                blocks.push(SpaceBlock { at: Laddr { block: (start + rel) as u64 }, bytes: page })
-        self.table.txg = txg
-        var encoded: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
-        match self.table.seal(encoded[0..BLOCK_SIZE])
-            Ok(_) => pass
-            Err(why) => return Err(TxgError.Table(why))
-        blocks.push(SpaceBlock { at: table_at, bytes: encoded })
-        let retired: Option<Laddr> = self.table_at
-        self.table_at = Some(table_at)
-        Ok(SpaceSeal { blocks: blocks, table: Some(table_at), retired: retired })
 
 # The first of the device's labels that reads and verifies.
 fn device_label<D: LabelDevice>(dev: @&D) -> Result<Option<PoolLabel>, MountError>
@@ -522,9 +420,15 @@ fn pool_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, MountError>
 fn device_fault_of(why: StoreError) -> MountError
     MountError.Pool(PoolError.Io(device_fault(why)))
 
-# The chunk table `uber` names, from the first of its bootstrap entries
-# that reads and opens; the first entry's fault when none does.
-fn load_table<D: LabelDevice>(devs: [D], uber: @Uberblock) -> Result<ChunkTable, MountError>
+# The chunk table `uber` names, opened with `keys`, from the first of its
+# bootstrap entries that reads and opens. When none does, KeyRefused if any
+# copy refused the key, since a damaged copy fails its hash first; else the
+# first entry's fault.
+fn load_table<D: LabelDevice>(
+    devs: [D],
+    uber: @Uberblock,
+    keys: Option<@Sealer>,
+) -> Result<ChunkTable, MountError>
     if uber.bootstrap_count == 0
         return Err(MountError.Damaged(Finding.NoTable))
     var block: [4096]u8 = [0; 4096]
@@ -532,34 +436,48 @@ fn load_table<D: LabelDevice>(devs: [D], uber: @Uberblock) -> Result<ChunkTable,
     for i in 0..uber.bootstrap_count as i64
         let fault: MountError = match stripe_read<D>(devs, table_copy(uber, i), @block)
             Ok(_) =>
-                match chunk_table_open(@block, uber.txg)
+                match chunk_table_open(@block, uber.txg, keys)
                     Ok(t) => return Ok(t)
-                    Err(why) => MountError.Pool(PoolError.Table(why))
+                    Err(why) => table_refused(why)
             Err(why) => device_fault_of(why)
-        if first.is_none()
+        let refused: bool = match fault
+            MountError.KeyRefused => true
+            _ => false
+        if refused or first.is_none()
             first = Some(fault)
     match first
         Some(why) => Err(why)
         None => unreachable("a bootstrap count above zero tried an entry")
+
+# A chunk table that does not open: KeyRefused when the tag does not verify
+# under the key given, which is what another machine key looks like.
+fn table_refused(why: TableError) -> MountError
+    match why
+        TableError.Key(e) =>
+            match e
+                KeyError.Refused => MountError.KeyRefused
+                _ => MountError.Pool(PoolError.Table(why))
+        _ => MountError.Pool(PoolError.Table(why))
 
 # A chunk's bitmap and the copy, its stripe, it was loaded from.
 struct LoadedBitmap
     bitmap: ChunkBitmap
     from: i64
 
-# Chunk `item`'s bitmap, from the first of its stripes that reads and
-# loads; the first stripe's fault when none does.
+# Chunk `item`'s bitmap, its pages opened with `keys`, from the first of
+# its stripes that reads and loads; the first stripe's fault when none does.
 fn load_bitmap<D: LabelDevice>(
     devs: [D],
     item: @ChunkItem,
     chunk_blocks: i64,
     header: [u8],
+    keys: Option<@Sealer>,
 ) -> Result<LoadedBitmap, MountError>
     var first: Option<MountError> = None
     for s in 0..item.stripe_count as i64
         let fault: MountError = match stripe_read<D>(devs, item.stripes[s], header)
             Ok(_) =>
-                match ChunkBitmap.load(chunk_blocks, item, header)
+                match ChunkBitmap.load(chunk_blocks, item, header, keys)
                     Ok(bm) => return Ok(LoadedBitmap { bitmap: bm, from: s })
                     Err(why) => MountError.Pool(PoolError.Space(why))
             Err(why) => device_fault_of(why)
@@ -612,13 +530,14 @@ impl SpaceLoad
         out
 
 # The space map state `uber` committed: its chunk table and each chunk's
-# bitmap.
+# bitmap, opened with `keys`.
 fn load_space<D: LabelDevice>(
     devs: [D],
     uber: @Uberblock,
     label: @PoolLabel,
+    keys: Option<@Sealer>,
 ) -> Result<SpaceLoad, MountError>
-    let table: ChunkTable = load_table<D>(devs, uber)?
+    let table: ChunkTable = load_table<D>(devs, uber, keys)?
     let chunk_blocks: i64 = label.chunk_blocks as i64
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
     var header: Vec<u8> = vec_zeroed<u8>(header_len)
@@ -626,7 +545,8 @@ fn load_space<D: LabelDevice>(
     var from: Vec<i64> = vec_new<i64>()
     for c in 0..table.items.len()
         let item: @ChunkItem = @table.items[c]
-        let loaded: LoadedBitmap = load_bitmap<D>(devs, item, chunk_blocks, header[0..header_len])?
+        let page: [u8] = header[0..header_len]
+        let loaded: LoadedBitmap = load_bitmap<D>(devs, item, chunk_blocks, page, keys)?
         bitmaps.push(loaded.bitmap)
         from.push(loaded.from)
     let space: PoolSpace = PoolSpace {
@@ -636,6 +556,7 @@ fn load_space<D: LabelDevice>(
         table_at: Some(Laddr { block: uber.bootstrap[0].block }),
         fault: None,
         migrating: vec_new<Laddr>(),
+        keys: None,
     }
     Ok(SpaceLoad { space: space, from: from })
 
@@ -650,32 +571,34 @@ fn held_reach<D: LabelDevice + NodeStore>(
     map: @ChunkMap,
     state: @Uberblock,
     first: StateRuns,
+    keys: Option<@Sealer>,
 ) -> Result<Reach, MountError>
     let states: Vec<Uberblock> = held_states<D>(set, state)
     var held: Vec<StateRuns> = vec_new<StateRuns>()
     held.push(first)
     for s in 1..states.len()
-        match runs_of<D>(set, map, @states[s])
+        match runs_of<D>(set, map, @states[s], keys)
             Ok(runs) => held.push(runs)
             Err(fault) => return Err(MountError.Damaged(fault))
     Ok(Reach { states: states, held: held })
 
 # Replace the bitmaps of `space`, those of the newest state, with the ones
-# `reach` implies and the table block `keep` names: what a rollback leaves
-# behind is the blocks of the states it abandons, and they come back as free
-# space. `keep` is the abandoned newest state's table, which the mount of
-# that state needs until the rollback commits. Each page is written at the
-# next commit, into the slot the newest state does not use.
+# `reach` implies and the blocks `keep` names: what a rollback leaves behind
+# is the blocks of the states it abandons, and they come back as free space.
+# `keep` is the abandoned newest state's chunk table and key table, which the
+# mount of that state needs until the rollback commits. Each page is written
+# at the next commit, into the slot the newest state does not use.
 fn rebuild_space<D: LabelDevice>(
     set: [D],
     space: @&PoolSpace,
     reach: @Reach,
-    keep: Laddr,
+    keep: [Laddr],
 ) -> Result<(), MountError>
     var held: Held = Held.new()
     for s in 0..reach.held.len()
         held.merge(@reach.held[s].held)
-    held.merge_run(keep.block as i64, 1)
+    for k in 0..keep.len
+        held.merge_run(keep[k].block as i64, 1)
     let chunk_blocks: i64 = space.chunk_blocks
     let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
     var header: Vec<u8> = vec_zeroed<u8>(header_len)
@@ -698,23 +621,83 @@ struct Opening
     last: Committed             # what the groups continue from
     read_only: bool
     forked: bool                # a rollback: a new lineage, and the space map `reach` implies
-    keep: Laddr                 # a rollback: the abandoned newest state's table block
+    keep: Vec<Laddr>            # a rollback: the abandoned newest state's tables
+    key_table: Option<Laddr>    # the key table the mount's first commit replaces
+    salt: [16]u8                # the salt of the mount's key table entry, under a machine key
+
+# The readers of a pool mounted under `key`: Some for a sealed pool, from
+# the key table the newest state `uber` names, after checking `key` against
+# what the label says; None for a plain pool mounted without one. The
+# space map, loaded with them before any tree is read, is where another key
+# is refused: a node that does not open under it would look like damage.
+fn mount_keys<D: LabelDevice>(
+    set: [D],
+    label: @PoolLabel,
+    uber: @Uberblock,
+    key: Option<@MachineKey>,
+) -> Result<Option<PoolKeys>, MountError>
+    match key_fits_label(label, key.is_some())
+        Ok(_) => pass
+        Err(why) =>
+            match why
+                PoolError.NeedsKey => return Err(MountError.NeedsKey)
+                PoolError.NotSealed => return Err(MountError.NotSealed)
+                _ => return Err(MountError.Pool(why))
+    match key
+        Some(k) =>
+            match key_table_read<D>(set, uber)
+                Ok(table) =>
+                    match PoolKeys.reader(k, @table)
+                        Ok(readers) => Ok(Some(readers))
+                        Err(why) => Err(MountError.Key(why))
+                Err(why) => Err(MountError.Pool(why))
+        None => Ok(None)
+
+# The keys the groups open and seal with: `readers` themselves for a
+# read-only mount, which writes nothing; else the table `readers` holds,
+# less the entries no block of `reach` or `table` still names, and one new
+# entry for `salt`. None for a plain pool.
+fn mount_sealers(
+    key: Option<@MachineKey>,
+    readers: Option<PoolKeys>,
+    reach: @Reach,
+    table: @ChunkTable,
+    opening: @Opening,
+) -> Result<Option<PoolKeys>, MountError>
+    let k: @MachineKey = match key
+        Some(given) => given
+        None => return Ok(None)
+    let r: PoolKeys = match readers
+        Some(found) => found
+        None => unreachable("mount_keys gives readers with every key")
+    if opening.read_only
+        return Ok(Some(r))
+    var kept: KeyTable = r.table.clone()
+    let used: Vec<u32> = keys_in_use(@reach.held, table)
+    kept.retain(used[0..used.len()])
+    match PoolKeys.new(k, @kept, opening.salt)
+        Ok(w) => Ok(Some(w))
+        Err(why) => Err(MountError.Key(why))
 
 # Groups over `devs` for `reach`, the states held from the one `opening.last`
 # names: `loaded`, the space map of `opening.newest`, with the intent log
-# blocks held and the pending frees restored.
+# blocks held and the pending frees restored. Under machine key `key`,
+# opened with `readers`, everything a read-write mount writes is sealed
+# under a new key table entry.
 fn open_with<D: LabelDevice + NodeStore>(
     devs: Vec<D>,
     loaded: SpaceLoad,
     ring: Ring,
     opening: Opening,
     reach: Reach,
+    key: Option<@MachineKey>,
+    readers: Option<PoolKeys>,
 ) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
     let set: [D] = span_from_vec<D>(@devs)
     var space: PoolSpace = loaded.space
     let map: ChunkMap = space.chunk_map()
     if opening.forked
-        rebuild_space<D>(set, @&space, @reach, opening.keep)?
+        rebuild_space<D>(set, @&space, @reach, opening.keep[0..opening.keep.len()])?
     for s in 0..reach.held.len()
         let log_runs: @Vec<BlockRun> = @reach.held[s].held.log_runs
         for r in 0..log_runs.len()
@@ -722,6 +705,7 @@ fn open_with<D: LabelDevice + NodeStore>(
             match space.hold(Laddr { block: run.start as u64 }, run.count as u64)
                 Ok(_) => pass
                 Err(why) => return Err(MountError.Pool(PoolError.Space(why)))
+    let sealers: Option<PoolKeys> = mount_sealers(key, readers, @reach, @space.table, @opening)?
     let pool: PoolDevices<D> = PoolDevices {
         devs: devs,
         map: map,
@@ -732,7 +716,14 @@ fn open_with<D: LabelDevice + NodeStore>(
         read_only: opening.read_only,
         renew_lineage: opening.forked,
     }
-    let opened = groups_open(pool, space, POOL_TREE, HashId.Blake3, opening.last)
+    let opened = match sealers
+        Some(w) =>
+            if not opening.read_only
+                let at: Option<Laddr> = opening.key_table
+                let keys = SpaceKeys { sealer: w.space, table: w.table, at: at, written: false }
+                space.keys = Some(keys)
+            groups_open_sealed(pool, space, POOL_TREE, HashId.Blake3, opening.last, w.node, w.data)
+        None => groups_open(pool, space, POOL_TREE, HashId.Blake3, opening.last)
     var g: Groups<PoolDevices<D>, PoolSpace> = match opened
         Ok(o) => o
         Err(why) => return Err(MountError.Txg(why))
@@ -754,6 +745,7 @@ fn previous_state<D: LabelDevice + NodeStore>(
     set: [D],
     map: @ChunkMap,
     newest: @Uberblock,
+    keys: Option<@Sealer>,
 ) -> Option<Uberblock>
     var bound: u64 = newest.txg
     while true
@@ -765,7 +757,7 @@ fn previous_state<D: LabelDevice + NodeStore>(
             Err(_) => return None
         if newest.txg - older.txg >= HELD_STATES or older.lineage != newest.lineage
             return None
-        match runs_of<D>(set, map, @older)
+        match runs_of<D>(set, map, @older, keys)
             Ok(_) => return Some(older)
             Err(_) => pass
         bound = older.txg
@@ -796,8 +788,49 @@ fn resilver_lagging<D: LabelDevice>(
 # state's tree does not verify, and no copy repairs it, the pool mounts the
 # newest earlier state that does, read-only, and says why in `mode`; the way
 # back to read-write is `pool_rollback`. A torn uberblock is not that case: it
-# fails its hash and the state before it is the newest.
+# fails its hash and the state before it is the newest. NeedsKey for a pool
+# sealed under a machine key: `pool_mount_sealed` mounts that.
 pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>, MountError>
+    mount_under<D>(devs, None, [0; 16])
+
+# `pool_mount` of a pool sealed under machine key `key`: KeyRefused when the
+# key does not open its space map. Everything the mount writes is sealed
+# under a new key table entry for `salt`.
+pub fn pool_mount_sealed<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    key: @MachineKey,
+    salt: [16]u8,
+) -> Result<Mounted<D>, MountError>
+    mount_under<D>(devs, Some(key), salt)
+
+# Open the pool on `devs` at its newest state, for reading and writing.
+# Its next group is the one after that state. A pool whose newest state is
+# damaged does not open here: `pool_mount` mounts it read-only.
+pub fn pool_open<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    read_write<D>(mount_under<D>(devs, None, [0; 16])?)
+
+# `pool_open` of a pool sealed under machine key `key`, as `pool_mount_sealed`.
+pub fn pool_open_sealed<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    key: @MachineKey,
+    salt: [16]u8,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    read_write<D>(mount_under<D>(devs, Some(key), salt)?)
+
+fn read_write<D>(mounted: Mounted<D>) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    match mounted.mode
+        MountMode.ReadWrite => Ok(mounted.groups)
+        MountMode.ReadOnly(why) => Err(MountError.Damaged(why.fault))
+
+# The mount: under machine key `key`, lent for the mount, with a new key
+# table entry for `salt`; a plain mount when `key` is None, `salt` unused.
+fn mount_under<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    key: Option<@MachineKey>,
+    salt: [16]u8,
+) -> Result<Mounted<D>, MountError>
     let set: [D] = span_from_vec<D>(@devs)
     match pool_devices<D>(set)
         Ok(_) => pass
@@ -805,15 +838,17 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
     let label: PoolLabel = pool_label<D>(set)?
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
     let uber: Uberblock = ring_step(scan.choice())?
-    let loaded: SpaceLoad = load_space<D>(set, @uber, @label)?
+    let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @uber, key)?
+    let loaded: SpaceLoad = load_space<D>(set, @uber, @label, space_sealer(@readers))?
     let map: ChunkMap = loaded.space.chunk_map()
-    let newest_runs: StateRuns = match runs_of<D>(set, @map, @uber)
+    let nodes: Option<@Sealer> = node_sealer(@readers)
+    let newest_runs: StateRuns = match runs_of<D>(set, @map, @uber, nodes)
         Ok(held) => held
         Err(fault) =>
-            let earlier: Uberblock = match previous_state<D>(set, @map, @uber)
+            let earlier: Uberblock = match previous_state<D>(set, @map, @uber, nodes)
                 Some(u) => u
                 None => return Err(MountError.Damaged(fault))
-            let first: StateRuns = match runs_of<D>(set, @map, @earlier)
+            let first: StateRuns = match runs_of<D>(set, @map, @earlier, nodes)
                 Ok(held) => held
                 Err(again) => return Err(MountError.Damaged(again))
             var states: Vec<Uberblock> = vec_new<Uberblock>()
@@ -826,12 +861,14 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
                 last: Committed { txg: earlier.txg, root: earlier.root },
                 read_only: true,
                 forked: false,
-                keep: Laddr { block: 0 },
+                keep: vec_new<Laddr>(),
+                key_table: uber.key_table_at(),
+                salt: salt,
             }
-            let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
+            let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
             let why: Fallback = Fallback { damaged: uber.txg, fault: fault }
             return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(why) })
-    let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs)?
+    let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs, nodes)?
     resilver_lagging<D>(set, @map, @uber, @reach, @loaded)?
     if scan.copies() < LABEL_COUNT * set.len
         ring_step(ring_rewrite<D>(set, @uber))?
@@ -840,21 +877,12 @@ pub fn pool_mount<D: LabelDevice + NodeStore>(devs: Vec<D>) -> Result<Mounted<D>
         last: Committed { txg: uber.txg, root: uber.root },
         read_only: false,
         forked: false,
-        keep: Laddr { block: 0 },
+        keep: vec_new<Laddr>(),
+        key_table: uber.key_table_at(),
+        salt: salt,
     }
-    let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
+    let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     Ok(Mounted<D> { groups: groups, mode: MountMode.ReadWrite })
-
-# Open the pool on `devs` at its newest state, for reading and writing.
-# Its next group is the one after that state. A pool whose newest state is
-# damaged does not open here: `pool_mount` mounts it read-only.
-pub fn pool_open<D: LabelDevice + NodeStore>(
-    devs: Vec<D>,
-) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
-    let mounted: Mounted<D> = pool_mount<D>(devs)?
-    match mounted.mode
-        MountMode.ReadWrite => Ok(mounted.groups)
-        MountMode.ReadOnly(why) => Err(MountError.Damaged(why.fault))
 
 # Return the pool on `devs` to read-write at the state of group `to`, one of
 # the held states older than the newest: commit a group numbered the highest
@@ -865,6 +893,24 @@ pub fn pool_rollback<D: LabelDevice + NodeStore>(
     devs: Vec<D>,
     to: u64,
 ) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    rollback_under<D>(devs, to, None, [0; 16])
+
+# `pool_rollback` of a pool sealed under machine key `key`: the rollback's
+# commit is sealed under a new key table entry for `salt`.
+pub fn pool_rollback_sealed<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    to: u64,
+    key: @MachineKey,
+    salt: [16]u8,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
+    rollback_under<D>(devs, to, Some(key), salt)
+
+fn rollback_under<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    to: u64,
+    key: Option<@MachineKey>,
+    salt: [16]u8,
+) -> Result<Groups<PoolDevices<D>, PoolSpace>, MountError>
     let set: [D] = span_from_vec<D>(@devs)
     match pool_devices<D>(set)
         Ok(_) => pass
@@ -872,18 +918,24 @@ pub fn pool_rollback<D: LabelDevice + NodeStore>(
     let label: PoolLabel = pool_label<D>(set)?
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
     let newest: Uberblock = ring_step(scan.choice())?
+    let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @newest, key)?
     if to >= newest.txg or newest.txg - to >= HELD_STATES
         return Err(MountError.NoRollback(to))
     let back: RingScan = ring_step(ring_import<D>(set, Some(to + 1)))?
     let target: Uberblock = ring_step(back.choice())?
     if target.txg != to or target.lineage != newest.lineage
         return Err(MountError.NoRollback(to))
-    let loaded: SpaceLoad = load_space<D>(set, @newest, @label)?
+    let loaded: SpaceLoad = load_space<D>(set, @newest, @label, space_sealer(@readers))?
     let map: ChunkMap = loaded.space.chunk_map()
-    let first: StateRuns = match runs_of<D>(set, @map, @target)
+    let first: StateRuns = match runs_of<D>(set, @map, @target, node_sealer(@readers))
         Ok(held) => held
         Err(fault) => return Err(MountError.Damaged(fault))
     let abandoned: Laddr = Laddr { block: newest.bootstrap[0].block }
+    let key_tables: Vec<Laddr> = rollback_key_tables(@newest, @target)
+    var keep: Vec<Laddr> = vec_new<Laddr>()
+    keep.push(abandoned)
+    for k in 0..key_tables.len()
+        keep.push(key_tables[k])
     var states: Vec<Uberblock> = vec_new<Uberblock>()
     states.push(target)
     var held: Vec<StateRuns> = vec_new<StateRuns>()
@@ -894,13 +946,46 @@ pub fn pool_rollback<D: LabelDevice + NodeStore>(
         last: Committed { txg: newest.txg, root: target.root },
         read_only: false,
         forked: true,
-        keep: abandoned,
+        keep: keep,
+        key_table: None,
+        salt: salt,
     }
     resilver_lagging<D>(set, @map, @newest, @reach, @loaded)?
-    var g = open_with<D>(devs, loaded, scan.ring(), opening, reach)?
+    var g = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     g.free_made_in(0, abandoned, 1)
+    for k in 0..key_tables.len()
+        g.free_made_in(0, key_tables[k], 1)
     if target.bootstrap_count > 0
         g.free_made_in(0, Laddr { block: target.bootstrap[0].block }, 1)
     match g.commit()
         Ok(_) => Ok(g)
         Err(why) => Err(MountError.Txg(why))
+
+# The key tables of `newest` and `target`, each once. A rollback frees
+# both at its commit, which writes a new one: the target's is not retired
+# like a table a commit replaces, since no state of the new lineage before
+# it would hold it until the free.
+fn rollback_key_tables(newest: @Uberblock, target: @Uberblock) -> Vec<Laddr>
+    var out: Vec<Laddr> = vec_new<Laddr>()
+    match newest.key_table_at()
+        Some(at) => out.push(at)
+        None => pass
+    match target.key_table_at()
+        Some(at) =>
+            if out.len() == 0 or out[0].block != at.block
+                out.push(at)
+        None => pass
+    out
+
+# Every key index a block of the held states names: their nodes and
+# records, and each chunk's bitmap pages in `table`. An entry no other
+# block names belongs to a mount whose blocks are all gone.
+fn keys_in_use(reach: @Vec<StateRuns>, table: @ChunkTable) -> Vec<u32>
+    var used: Vec<u32> = vec_new<u32>()
+    for s in 0..reach.len()
+        for k in reach[s].held.keys
+            used.push(k)
+    for c in 0..table.items.len()
+        for p in 0..table.items[c].bitmap_page_count as i64
+            used.push(table.items[c].bitmap_pages[p].key_index)
+    used

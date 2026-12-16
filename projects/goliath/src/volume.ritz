@@ -44,6 +44,7 @@ import goliath.damage { Damage, DamageError, damage_list }
 import goliath.dataset_key { DatasetKey, KeyCheck, key_check_key }
 import goliath.file_data { Owner, Stamp, file_stat, file_read, symlink_read }
 import goliath.file_records { FileError }
+import goliath.pool_key { KeyError }
 import goliath.inode { Inode, InodeKind, INLINE_MAX, inode_decode, inode_key_decode }
 import goliath.names { NameError, SipNames }
 import goliath.record { RecordSize, link_key }
@@ -99,6 +100,7 @@ pub enum VolumeError
     NoKey                   # a key operation on a dataset that has none
     Keyed                   # the dataset already has a key
     KeyLoaded               # the dataset's key is already loaded
+    LogUnsealed             # the pool seals its records; its intent log cannot be sealed yet
 
 # What a path is.
 pub struct VolumeStat
@@ -154,6 +156,16 @@ fn file_error(why: FileError) -> VolumeError
                 StoreError.ReadOnly => VolumeError.ReadOnly
                 _ => VolumeError.Io
         FileError.Format(_) => VolumeError.Io
+        FileError.Sealed(_) => VolumeError.Locked
+        FileError.Plain(_) => VolumeError.Io
+        FileError.Seal(k) =>
+            match k
+                KeyError.Locked => VolumeError.Locked
+                _ => VolumeError.Io
+        FileError.Key(_, k) =>
+            match k
+                KeyError.Locked => VolumeError.Locked
+                _ => VolumeError.Io
 
 fn dir_error(why: DirError) -> VolumeError
     match why
@@ -316,11 +328,15 @@ enum KeyState
 # The volume over `g`, the pool's open groups, its intent log replayed first:
 # the operations the log holds past the newest state are applied and
 # committed. Every change after runs through the log. `pool_id` is the pool's.
+# A pool that seals its records is refused with LogUnsealed: the intent log
+# writes its records in the clear (docs/GOLIATH2_FORMAT.md section 12.1).
 pub fn volume_open_logged<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     g: Groups<D, A>,
     now: i64,
     pool_id: [16]u8,
 ) -> Result<Volume<D, A>, VolumeError>
+    if g.seals_data()
+        return Err(VolumeError.LogUnsealed)
     var groups: Groups<D, A> = g
     match stored_check(@&groups)?
         Some(_) =>
@@ -412,9 +428,13 @@ impl<D: NodeStore + RootSink + RecordStore, A: Space> Volume<D, A>
         Ok(())
 
     # Run `op` on the open group, through the log when the volume has one.
-    # An op refused Busy waits for the reaper: commit, and run it again.
+    # An op refused Busy waits for the reaper: commit, and run it again. A
+    # logged volume whose records came to be sealed refuses it: the log
+    # would write the op's bytes and names in the clear.
     fn run(self: @&Volume<D, A>, op: LogOp) -> Result<(), VolumeError>
         self.unlocked()?
+        if self.logged and self.g.seals_data()
+            return Err(VolumeError.LogUnsealed)
         loop
             let ran: Result<(), LogError> = if self.logged
                 log_run(@&self.log, @&self.g, @self.names, @op)

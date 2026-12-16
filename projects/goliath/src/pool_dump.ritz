@@ -3,9 +3,12 @@
 #
 # One line per label, per ring slot that verifies, per chunk of the newest
 # state and per node, each field named, so two dumps diff cleanly and a
-# test can pin one as a snapshot.
+# test can pin one as a snapshot. A sealed pool's tree and chunk table read
+# only with its machine key (`pool_dump_sealed`); without it each node
+# prints as sealed.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.hex { hex_encode }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
@@ -21,11 +24,13 @@ import goliath.node { NodeView }
 import goliath.chunk { ChunkItem, ChunkUse, ProfileKind }
 import goliath.chunk_map { table_of }
 import goliath.tree { NodeStore, NodeFault, NODE_BLOCKS }
+import goliath.tree_block { VerifiedNode }
+import goliath.pool_key { MachineKey, KeyTable, PoolKeys }
 import goliath.tree_body { decode_leaf_body, decode_branch_body }
-import goliath.pool {
-    PoolError, pool_devices, pool_io, node_verified, store_error_name, gang_error_text,
-    ring_error_text,
-    block_fault_text, body_error_text
+import goliath.pool { PoolError, POOL_TREE, pool_devices, pool_io }
+import goliath.pool_read { node_verified, key_table_read, node_sealer, space_sealer }
+import goliath.pool_text {
+    store_error_name, gang_error_text, ring_error_text, block_fault_text, body_error_text
 }
 
 # Which structures `pool_dump` prints.
@@ -51,6 +56,21 @@ pub fn pool_dump<D: LabelDevice + NodeStore>(
     devs: [D],
     part: DumpPart,
 ) -> Result<String, PoolError>
+    dump_under<D>(devs, part, None)
+
+# `pool_dump` of a pool sealed under machine key `key`: its tree opened.
+pub fn pool_dump_sealed<D: LabelDevice + NodeStore>(
+    devs: [D],
+    part: DumpPart,
+    key: @MachineKey,
+) -> Result<String, PoolError>
+    dump_under<D>(devs, part, Some(key))
+
+fn dump_under<D: LabelDevice + NodeStore>(
+    devs: [D],
+    part: DumpPart,
+    key: Option<@MachineKey>,
+) -> Result<String, PoolError>
     pool_devices<D>(devs)?
     var out: String = string_new()
     if part.shows(DumpPart.Labels)
@@ -62,9 +82,9 @@ pub fn pool_dump<D: LabelDevice + NodeStore>(
         for d in 0..devs.len
             dump_rings<D>(@&devs[d], d, @&out)?
     if part.shows(DumpPart.Chunks)
-        dump_chunks<D>(devs, @&out)
+        dump_chunks<D>(devs, key, @&out)
     if part.shows(DumpPart.Tree)
-        dump_tree<D>(devs, @&out)
+        dump_tree<D>(devs, key, @&out)
     Ok(out)
 
 fn use_name(purpose: ChunkUse) -> StrView
@@ -80,9 +100,25 @@ fn profile_name(profile: ProfileKind) -> StrView
         ProfileKind.Dup => "dup"
         ProfileKind.Mirror => "mirror"
 
+# The readers of the state `uber` under machine key `key`, from the key
+# table it names; None without a key.
+fn readers_of<D: LabelDevice>(
+    devs: [D],
+    uber: @Uberblock,
+    key: Option<@MachineKey>,
+) -> Result<Option<PoolKeys>, PoolError>
+    match key
+        Some(k) =>
+            let table: KeyTable = key_table_read<D>(devs, uber)?
+            match PoolKeys.reader(k, @table)
+                Ok(readers) => Ok(Some(readers))
+                Err(why) => Err(PoolError.Key(why))
+        None => Ok(None)
+
 # The chunk items of the newest state, from the first copy of its table
-# that opens: one line each, with every stripe as device:block.
-fn dump_chunks<D: LabelDevice>(devs: [D], out: @&String)
+# that opens, under `key` when sealed: one line each, with every stripe as
+# device:block.
+fn dump_chunks<D: LabelDevice>(devs: [D], key: Option<@MachineKey>, out: @&String)
     out.push_str("chunks\n")
     let uber: Uberblock = match ring_import<D>(devs, None)
         Ok(scan) =>
@@ -94,7 +130,12 @@ fn dump_chunks<D: LabelDevice>(devs: [D], out: @&String)
         Err(why) =>
             format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
             return
-    match table_of<D>(devs, @uber)
+    let keys: Option<PoolKeys> = match readers_of<D>(devs, @uber, key)
+        Ok(k) => k
+        Err(why) =>
+            format_into(out, "  key table: {why.message().as_view()}\n")
+            return
+    match table_of<D>(devs, @uber, space_sealer(@keys))
         Some(table) =>
             for c in 0..table.items.len()
                 dump_chunk(c, @table.items[c], out)
@@ -151,12 +192,15 @@ fn dump_uberblock(u: @Uberblock, out: @&String)
     format_into(out, " txg {u.txg} lineage {u.lineage} config {u.config_gen}")
     format_into(out, " devices {u.device_count} time {u.time_ns} root {u.root.hint.at.block}")
     format_into(out, " root-hash {root.as_view()} table {u.bootstrap[0].block}")
+    match u.key_table
+        Some(e) => format_into(out, " keys {e.hint.at.block}")
+        None => pass
     format_into(out, " sum {sum.as_view()}\n")
 
 # The tree of the newest state, one line per node and one per item, depth
 # first in key order. Stops at as many nodes as the device holds: a tree
 # that names more revisits some.
-fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], out: @&String)
+fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], key: Option<@MachineKey>, out: @&String)
     out.push_str("tree\n")
     let scan = match ring_import<D>(devs, None)
         Ok(s) => s
@@ -169,9 +213,13 @@ fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], out: @&String)
             format_into(out, "  no state: {ring_error_text(why).as_view()}\n")
             return
     format_into(out, "  txg {uber.txg}\n")
+    let keys: Option<PoolKeys> = match readers_of<D>(devs, @uber, key)
+        Ok(k) => k
+        Err(why) =>
+            format_into(out, "  key table: {why.message().as_view()}\n")
+            return
     let max_nodes: i64 = devs[0].byte_count() / (NODE_BLOCKS as i64 * BLOCK_SIZE)
     var visited: i64 = 0
-    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
     var todo: Vec<Edge> = vec_new<Edge>()
     todo.push(uber.root)
     while todo.len() > 0
@@ -181,7 +229,7 @@ fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], out: @&String)
         visited += 1
         let edge: Edge = todo.pop()
         let at: Laddr = edge.hint.at
-        let view = match node_verified<D>(@&devs[0], @edge, block[0..NODE_SIZE])
+        let node: VerifiedNode = match node_verified<D>(@&devs[0], @edge, node_sealer(@keys))
             Ok(v) => v
             Err(fault) =>
                 match fault
@@ -193,6 +241,11 @@ fn dump_tree<D: LabelDevice + NodeStore>(devs: [D], out: @&String)
                     NodeFault.Gang(why) =>
                         let text = gang_error_text(why)
                         format_into(out, "  node {at.block}: {text.as_view()}\n")
+                continue
+        let view: NodeView = match node.view(POOL_TREE)
+            Ok(v) => v
+            Err(why) =>
+                format_into(out, "  node {at.block}: {block_fault_text(why).as_view()}\n")
                 continue
         let sum = hex_encode(@edge.want.hash.bytes)
         let count: i64 = view.header.count as i64

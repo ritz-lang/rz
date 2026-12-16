@@ -14,6 +14,7 @@ import goliath.chunk_bitmap {
 }
 import cryptosec.hash { hash_256 }
 import goliath.ref { HASH_ALG_DEFAULT }
+import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer }
 import test.support.fuzz { fuzz_next }
 
 const SMALL: i64 = 4096            # one page, a two-block header
@@ -64,7 +65,7 @@ fn commit_all(bm: @&ChunkBitmap, txg: u64, item: @&ChunkItem, header: @&Vec<u8>)
     var page: [4096]u8
     for p in 0..bm.page_count()
         if bm.is_dirty(p)
-            match bm.commit_page(p, txg, item, @page)
+            match bm.commit_page(p, txg, item, @page, None)
                 Ok(block) =>
                     for i in 0..BLOCK_SIZE
                         header.set(block * BLOCK_SIZE + i, page[i])
@@ -286,7 +287,7 @@ fn test_chunk_bitmap_page_bits_are_lsb_first() -> i32
     var item = empty_item()
     assert allocated(@&bm, 1) == 2, "block 2"
     assert allocated(@&bm, 7) == 3, "blocks 3..10"
-    match bm.commit_page(0, 1, @&item, @page)
+    match bm.commit_page(0, 1, @&item, @page, None)
         Ok(block) =>
             assert block == 0, "the first commit writes slot A"
         Err(_) =>
@@ -303,7 +304,7 @@ fn test_chunk_bitmap_pad_bits_past_the_chunk_are_zero() -> i32
     var page: [4096]u8
     var item = empty_item()
     assert allocated(@&bm, BITS_PER_PAGE) == 4, "the whole chunk"
-    match bm.commit_page(1, 1, @&item, @page)
+    match bm.commit_page(1, 1, @&item, @page, None)
         Ok(_) => pass
         Err(_) =>
             assert false, "commit"
@@ -332,12 +333,12 @@ fn test_chunk_bitmap_commit_alternates_slots() -> i32
     for txg in 1..5
         let expected: i64 = if txg % 2 == 1 then 1 else 3
         assert allocated(@&bm, 1) >= 4, "a change to page 0"
-        match bm.commit_page(1, txg as u64, @&item, @page)
+        match bm.commit_page(1, txg as u64, @&item, @page, None)
             Ok(block) =>
                 assert block == expected, "page 1 alternates A, B"
             Err(_) =>
                 assert false, "commit"
-    match bm.commit_page(4, 1, @&item, @page)
+    match bm.commit_page(4, 1, @&item, @page, None)
         Ok(_) =>
             assert false, "no page 4"
         Err(why) =>
@@ -347,7 +348,7 @@ fn test_chunk_bitmap_commit_alternates_slots() -> i32
                 _ =>
                     assert false, "NoPage"
     var short: [100]u8
-    match bm.commit_page(0, 1, @&item, @short)
+    match bm.commit_page(0, 1, @&item, @short, None)
         Ok(_) =>
             assert false, "short buffer"
         Err(why) =>
@@ -369,7 +370,7 @@ fn test_chunk_bitmap_load_roundtrips_a_commit() -> i32
         Err(_) =>
             assert false, "free"
     commit_all(@&bm, 3, @&item, @&header)
-    match ChunkBitmap.load(TWO_PAGES, @item, @header)
+    match ChunkBitmap.load(TWO_PAGES, @item, @header, None)
         Ok(loaded) =>
             same_bits(@loaded, @bm)
             assert not loaded.is_dirty(0), "loaded pages are clean"
@@ -389,14 +390,14 @@ fn test_chunk_bitmap_load_ignores_a_slot_written_after_the_item() -> i32
     assert allocated(@&bm, 10) == 12, "state 2"
     commit_all(@&bm, 2, @&item, @&header)
     # The crash: slot B holds state 2, but the uberblock naming it never landed.
-    match ChunkBitmap.load(SMALL, @committed, @header)
+    match ChunkBitmap.load(SMALL, @committed, @header, None)
         Ok(loaded) =>
             assert loaded.is_allocated(11), "state 1"
             assert not loaded.is_allocated(12), "not state 2"
             assert loaded.free_blocks() == SMALL - 12, "state 1's count"
         Err(_) =>
             assert false, "slot A still matches the committed item"
-    match ChunkBitmap.load(SMALL, @item, @header)
+    match ChunkBitmap.load(SMALL, @item, @header, None)
         Ok(loaded) =>
             assert loaded.is_allocated(12), "state 2 once committed"
         Err(_) =>
@@ -413,12 +414,12 @@ fn test_chunk_bitmap_loaded_block_is_the_slot_the_item_believes() -> i32
     let first: ChunkItem = item
     assert allocated(@&bm, 10) == 12, "state 2"
     commit_all(@&bm, 2, @&item, @&header)
-    match ChunkBitmap.load(SMALL, @first, @header)
+    match ChunkBitmap.load(SMALL, @first, @header, None)
         Ok(loaded) =>
             assert loaded.loaded_block(0) == BitmapSlot.A.block(0, 1), "state 1 is in slot A"
         Err(_) =>
             assert false, "state 1 loads"
-    match ChunkBitmap.load(SMALL, @item, @header)
+    match ChunkBitmap.load(SMALL, @item, @header, None)
         Ok(loaded) =>
             assert loaded.loaded_block(0) == BitmapSlot.B.block(0, 1), "state 2 is in slot B"
         Err(_) =>
@@ -433,7 +434,7 @@ fn test_chunk_bitmap_load_refuses_a_rotted_or_lost_slot() -> i32
     assert allocated(@&bm, 10) == 2, "a run"
     commit_all(@&bm, 1, @&item, @&header)
     header.set(5, header.get(5) ^ 0x10)
-    match ChunkBitmap.load(SMALL, @item, @header)
+    match ChunkBitmap.load(SMALL, @item, @header, None)
         Ok(_) =>
             assert false, "a rotted slot is never believed"
         Err(why) =>
@@ -443,7 +444,7 @@ fn test_chunk_bitmap_load_refuses_a_rotted_or_lost_slot() -> i32
                 _ =>
                     assert false, "Stale"
     let blank = header_for(SMALL)
-    match ChunkBitmap.load(SMALL, @item, @blank)
+    match ChunkBitmap.load(SMALL, @item, @blank, None)
         Ok(_) =>
             assert false, "a write that never landed"
         Err(why) =>
@@ -468,7 +469,7 @@ fn test_chunk_bitmap_load_refuses_a_summary_that_disagrees() -> i32
     wrong_pages.bitmap_page_count = 2
     let wrongs: [3]ChunkItem = [wrong_free, wrong_run, wrong_pages]
     for i in 0..3
-        match ChunkBitmap.load(SMALL, @wrongs[i], @header)
+        match ChunkBitmap.load(SMALL, @wrongs[i], @header, None)
             Ok(_) =>
                 assert false, "a summary that disagrees is refused"
             Err(why) =>
@@ -477,7 +478,7 @@ fn test_chunk_bitmap_load_refuses_a_summary_that_disagrees() -> i32
                     _ =>
                         assert false, "Summary"
     var short: [4096]u8
-    match ChunkBitmap.load(SMALL, @item, @short)
+    match ChunkBitmap.load(SMALL, @item, @short, None)
         Ok(_) =>
             assert false, "one slot is not the header"
         Err(why) =>
@@ -523,7 +524,7 @@ fn test_chunk_bitmap_load_refuses_an_authentic_page_that_breaks_the_layout() -> 
         item.free_blocks = (blocks - 2) as u64
         item.largest_free_run = (blocks - 2) as u64
         forged(@&page, @&header, @&item)
-        match ChunkBitmap.load(blocks, @item, @header)
+        match ChunkBitmap.load(blocks, @item, @header, None)
             Ok(_) =>
                 assert c == 2, "only the well-formed page loads"
             Err(why) =>
@@ -545,7 +546,7 @@ fn test_chunk_bitmap_load_refuses_a_sealed_page() -> i32
     item.largest_free_run = (blocks - 2) as u64
     forged(@&page, @&header, @&item)
     item.bitmap_pages[0].counter = 1
-    match ChunkBitmap.load(blocks, @item, @header)
+    match ChunkBitmap.load(blocks, @item, @header, None)
         Ok(_) =>
             assert false, "a page under a key is not read as bits"
         Err(why) =>
@@ -626,7 +627,7 @@ fn test_chunk_bitmap_rebuild_writes_the_slot_the_item_does_not_name() -> i32
     match ChunkBitmap.rebuild(SMALL, @item, @header, @runs)
         Ok(rebuilt) =>
             var r = rebuilt
-            match r.commit_page(0, 2, @&item, @page)
+            match r.commit_page(0, 2, @&item, @page, None)
                 Ok(block) =>
                     assert block == 1, "slot A is current, so B"
                 Err(_) =>
@@ -781,7 +782,7 @@ fn test_chunk_bitmap_property_commit_load_and_rebuild_agree() -> i32
             for step in 0..40
                 model_step(@&bm, @&m, @&rng)
             commit_all(@&bm, txg as u64, @&item, @&header)
-            match ChunkBitmap.load(TWO_PAGES, @item, @header)
+            match ChunkBitmap.load(TWO_PAGES, @item, @header, None)
                 Ok(loaded) =>
                     agrees(@loaded, @m)
                     match loaded.check(@m.runs)
@@ -811,11 +812,136 @@ fn test_chunk_bitmap_property_a_damaged_header_never_loads_wrong_bits() -> i32
         let at: i64 = ((fuzz_next(@&rng) >> 33) as i64) % damaged.len()
         let flip: u8 = ((fuzz_next(@&rng) >> 40) % 255 + 1) as u8
         damaged.set(at, damaged.get(at) ^ flip)
-        match ChunkBitmap.load(TWO_PAGES, @item, @damaged)
+        match ChunkBitmap.load(TWO_PAGES, @item, @damaged, None)
             Ok(loaded) => agrees(@loaded, @m)
             Err(why) =>
                 match why
                     Stale(_) => pass
                     _ =>
                         assert false, "damage is Stale or harmless"
+    0
+
+# The keys of a pool's first mount under a fixed machine key and salt.
+[[test_helper]]
+fn machine_keys() -> PoolKeys
+    let master: MachineKey = MachineKey.new([0x5A; 32])
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@master, @empty, [0x11; 16])
+        Ok(k) => k
+        Err(_) =>
+            assert false, "an empty table takes an entry"
+            unreachable("asserted")
+
+# Write every dirty page of `bm` into `header` sealed under `keys`.
+[[test_helper]]
+fn commit_all_sealed(
+    bm: @&ChunkBitmap,
+    txg: u64,
+    item: @&ChunkItem,
+    header: @&Vec<u8>,
+    keys: @&Sealer
+)
+    var page: [4096]u8
+    for p in 0..bm.page_count()
+        if bm.is_dirty(p)
+            match bm.commit_page(p, txg, item, @page, Some(keys))
+                Ok(block) =>
+                    for i in 0..BLOCK_SIZE
+                        header.set(block * BLOCK_SIZE + i, page[i])
+                Err(_) =>
+                    assert false, "a dirty page commits sealed"
+
+[[test]]
+fn test_chunk_bitmap_sealed_page_round_trips() -> i32
+    var keys: PoolKeys = machine_keys()
+    var bm = fresh(SMALL)
+    var item = empty_item()
+    var header = header_for(SMALL)
+    assert allocated(@&bm, 10) == 2, "a run"
+    commit_all_sealed(@&bm, 1, @&item, @&header, @&keys.space)
+    let slot: @BitmapPage = @item.bitmap_pages[0]
+    assert slot.is_sealed(), "the slot names the key"
+    assert slot.key_index == 1, "the mount's key index"
+    assert slot.counter == 1, "the first counter"
+    assert header[0] != 0xFF or header[1] != 0x0F, "the page on the device is not the bits"
+    var digest: [32]u8 = [0; 32]
+    match hash_256(HASH_ALG_DEFAULT, header[0..BLOCK_SIZE], @digest)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "hash"
+    for i in 0..32
+        assert digest[i] == slot.hash.bytes[i], "the hash is over the ciphertext"
+    match ChunkBitmap.load(SMALL, @item, @header, Some(@keys.space))
+        Ok(loaded) =>
+            same_bits(@loaded, @bm)
+        Err(_) =>
+            assert false, "the machine key opens the page"
+    match ChunkBitmap.load(SMALL, @item, @header, None)
+        Ok(_) =>
+            assert false, "no key, no bits"
+        Err(why) =>
+            match why
+                Sealed(p) =>
+                    assert p == 0, "names the page"
+                _ =>
+                    assert false, "Sealed"
+    0
+
+[[test]]
+fn test_chunk_bitmap_sealed_page_refuses_a_flipped_byte_or_tag() -> i32
+    var keys: PoolKeys = machine_keys()
+    var bm = fresh(SMALL)
+    var item = empty_item()
+    var header = header_for(SMALL)
+    assert allocated(@&bm, 10) == 2, "a run"
+    commit_all_sealed(@&bm, 1, @&item, @&header, @&keys.space)
+    header.set(7, header.get(7) ^ 0x01)
+    match ChunkBitmap.load(SMALL, @item, @header, Some(@keys.space))
+        Ok(_) =>
+            assert false, "a flipped ciphertext byte"
+        Err(why) =>
+            match why
+                Stale(p) =>
+                    assert p == 0, "the hash over the ciphertext fails first"
+                _ =>
+                    assert false, "Stale"
+    header.set(7, header.get(7) ^ 0x01)
+    var forged: ChunkItem = item
+    forged.bitmap_pages[0].tag[3] = forged.bitmap_pages[0].tag[3] ^ 0x40
+    match ChunkBitmap.load(SMALL, @forged, @header, Some(@keys.space))
+        Ok(_) =>
+            assert false, "a flipped tag"
+        Err(why) =>
+            match why
+                Unsealed(p, k) =>
+                    assert p == 0, "names the page"
+                    match k
+                        Refused => pass
+                        _ =>
+                            assert false, "the AEAD refuses it"
+                _ =>
+                    assert false, "Unsealed"
+    match ChunkBitmap.load(SMALL, @item, @header, Some(@keys.space))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the untouched page still opens"
+    0
+
+[[test]]
+fn test_chunk_bitmap_load_under_the_machine_key_refuses_a_plain_page() -> i32
+    let keys: PoolKeys = machine_keys()
+    var bm = fresh(SMALL)
+    var item = empty_item()
+    var header = header_for(SMALL)
+    assert allocated(@&bm, 10) == 2, "a run"
+    commit_all(@&bm, 1, @&item, @&header)
+    match ChunkBitmap.load(SMALL, @item, @header, Some(@keys.space))
+        Ok(_) =>
+            assert false, "a sealed pool's pages are sealed"
+        Err(why) =>
+            match why
+                Plain(p) =>
+                    assert p == 0, "names the page"
+                _ =>
+                    assert false, "Plain"
     0

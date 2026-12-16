@@ -4,9 +4,11 @@
 # A pool's chunk items live in one block, named by uberblock bootstrap
 # entry 0. The block carries the txg that wrote it and its own hash, so a
 # rotted or torn table fails its hash and one left from another group is
-# refused as stale. The key fields let the items be sealed under the
-# machine key with the header in plaintext; a plain table has them zero, and
-# this module opens only a plain one. Integers little-endian:
+# refused as stale. A pool under the machine key seals the items, bytes 80
+# to 4096, with the header (its hash and tag zero) as associated data, so the
+# header stays plaintext but cannot be changed apart from the items; a plain
+# table has its key fields zero. The hash is over the stored block either
+# way, so a check verifies it without the key. Integers little-endian:
 #
 #   0    magic      u32           (GCT2)
 #   4    version    u16           (2)
@@ -20,7 +22,7 @@
 #   80   items      count x CHUNK_ITEM_SIZE
 #   zero to 4096
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.result { Result }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
@@ -30,6 +32,7 @@ import cryptosec.hash { hash_256 }
 import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, TAG_LEN, format_fits, format_zero }
 import goliath.chunk { ChunkItem, CHUNK_ITEM_SIZE, chunk_encode, chunk_decode }
 import goliath.ref { HASH_ALG_DEFAULT }
+import goliath.pool_key { KeyError, Sealer, SealTag }
 
 pub const TABLE_MAGIC: u32 = 0x32544347
 pub const TABLE_VERSION: u16 = 2
@@ -54,7 +57,9 @@ pub enum TableError
     TooMany(i64)            # more chunks than one block holds
     Hash                    # the block does not hash to the hash it carries
     Stale(u64)              # the table of this txg, not the uberblock's
-    Sealed                  # the items are ciphertext under a key
+    Sealed                  # the items are ciphertext under a key, and no key was given
+    Key(KeyError)           # the items did not seal, or did not open under the machine key
+    Plain                   # a plain table where the machine key requires a sealed one
 
 # Every chunk of a pool, as of one transaction group.
 pub struct ChunkTable
@@ -81,8 +86,17 @@ fn table_digest(block: [u8]) -> Result<[32]u8, TableError>
 
 impl ChunkTable
     # The table encoded into the first BLOCK_SIZE bytes of `out`, with its
-    # hash filled in.
-    pub fn seal(self: @ChunkTable, out: [u8]) -> Result<(), TableError>
+    # hash filled in. With `keys` the items are sealed under them, which
+    # spends a counter, and the header names the seal.
+    pub fn seal(self: @ChunkTable, out: [u8], keys: Option<@&Sealer>) -> Result<(), TableError>
+        self.encode_into(out)?
+        match keys
+            Some(k) => seal_items(out, k)?
+            None => pass
+        table_hash_in(out)
+
+    # The header and items in plaintext, hash and key fields zero.
+    fn encode_into(self: @ChunkTable, out: [u8]) -> Result<(), TableError>
         let count: i64 = self.items.len()
         if count > MAX_TABLE_CHUNKS
             return Err(TableError.TooMany(count))
@@ -94,14 +108,55 @@ impl ChunkTable
         for i in 0..count
             let at: i64 = TABLE_ITEMS_OFF + i * CHUNK_ITEM_SIZE
             lift(chunk_encode(@self.items[i], out[at..at + CHUNK_ITEM_SIZE]))?
-        let digest: [32]u8 = table_digest(out)?
-        for i in 0..HASH_LEN
-            out[TABLE_HASH_OFF + i] = digest[i]
         Ok(())
 
+# Seal the items of the table encoded in `out` under `keys`, which spends a
+# counter, and write the key index, counter and tag into its header.
+fn seal_items(out: [u8], keys: @&Sealer) -> Result<(), TableError>
+    var plain: Vec<u8> = vec_with_cap<u8>(BLOCK_SIZE - TABLE_ITEMS_OFF)
+    plain.push_span(out.slice(TABLE_ITEMS_OFF, BLOCK_SIZE))
+    let aad: [80]u8 = table_aad(out)?
+    let sealed_items: [u8] = out.slice(TABLE_ITEMS_OFF, BLOCK_SIZE)
+    let sealed: SealTag = match keys.seal(@aad, plain[0..plain.len()], sealed_items)
+        Ok(s) => s
+        Err(why) => return Err(TableError.Key(why))
+    endian_write_u32_le(out, TABLE_KEY_INDEX_OFF, sealed.key_index)
+    endian_write_u64_le(out, TABLE_COUNTER_OFF, sealed.counter)
+    for i in 0..TAG_LEN
+        out[TABLE_TAG_OFF + i] = sealed.tag[i]
+    Ok(())
+
+# Fill in the hash field of the encoded table in `out`.
+fn table_hash_in(out: [u8]) -> Result<(), TableError>
+    let digest: [32]u8 = table_digest(out)?
+    for i in 0..HASH_LEN
+        out[TABLE_HASH_OFF + i] = digest[i]
+    Ok(())
+
+# The associated data a sealed table's items are authenticated with: its
+# header with the hash, key index, counter and tag zero, which the seal
+# fills in after. The key index and counter are bound anyway: they choose
+# the key and the nonce.
+fn table_aad(block: [u8]) -> Result<[80]u8, TableError>
+    if not format_fits(block, 0, TABLE_ITEMS_OFF)
+        return Err(TableError.Format(FormatError.Short))
+    var aad: [80]u8 = [0; 80]
+    for i in 0..TABLE_ITEMS_OFF
+        aad[i] = block[i]
+    lift(format_zero(@aad, TABLE_HASH_OFF, HASH_LEN))?
+    lift(format_zero(@aad, TABLE_KEY_INDEX_OFF, TABLE_ITEMS_OFF - TABLE_KEY_INDEX_OFF))?
+    Ok(aad)
+
 # The table in `block` if its hash verifies, it decodes and it was written
-# at `txg`, the group of the uberblock that names it.
-pub fn chunk_table_open(block: [u8], txg: u64) -> Result<ChunkTable, TableError>
+# at `txg`, the group of the uberblock that names it. With `keys` a sealed
+# table's items are opened with them, Key(Refused) names a table whose
+# header or items are not the ones its tag authenticates, and a plain
+# table is refused (Plain); without, a sealed table is refused (Sealed).
+pub fn chunk_table_open(
+    block: [u8],
+    txg: u64,
+    keys: Option<@Sealer>,
+) -> Result<ChunkTable, TableError>
     let digest: [32]u8 = table_digest(block)?
     for i in 0..HASH_LEN
         if digest[i] != block[TABLE_HASH_OFF + i]
@@ -119,21 +174,36 @@ pub fn chunk_table_open(block: [u8], txg: u64) -> Result<ChunkTable, TableError>
         return Err(TableError.Stale(written))
     if endian_read_u32_le(block, TABLE_RESERVED_OFF) != 0
         return Err(TableError.Format(FormatError.Reserved))
-    if endian_read_u32_le(block, TABLE_KEY_INDEX_OFF) != 0
-        return Err(TableError.Sealed)
-    if endian_read_u64_le(block, TABLE_COUNTER_OFF) != 0
-        return Err(TableError.Sealed)
-    for i in TABLE_TAG_OFF..TABLE_ITEMS_OFF
-        if block[i] != 0
-            return Err(TableError.Sealed)
+    var tag: [16]u8 = [0; 16]
+    for i in 0..TAG_LEN
+        tag[i] = block[TABLE_TAG_OFF + i]
+    let named: SealTag = SealTag {
+        key_index: endian_read_u32_le(block, TABLE_KEY_INDEX_OFF),
+        counter: endian_read_u64_le(block, TABLE_COUNTER_OFF),
+        tag: tag,
+    }
+    var opened: Vec<u8> = vec_with_cap<u8>(BLOCK_SIZE)
+    opened.push_span(block.slice(0, BLOCK_SIZE))
+    match keys
+        Some(k) =>
+            if not named.is_sealed()
+                return Err(TableError.Plain)
+            let cleartext: [u8] = opened[TABLE_ITEMS_OFF..BLOCK_SIZE]
+            let aad: [80]u8 = table_aad(block)?
+            match k.open(@named, @aad, block.slice(TABLE_ITEMS_OFF, BLOCK_SIZE), cleartext)
+                Ok(_) => pass
+                Err(why) => return Err(TableError.Key(why))
+        None =>
+            if named.is_sealed()
+                return Err(TableError.Sealed)
     let end: i64 = TABLE_ITEMS_OFF + count as i64 * CHUNK_ITEM_SIZE
     for i in end..BLOCK_SIZE
-        if block[i] != 0
+        if opened[i] != 0
             return Err(TableError.Format(FormatError.Reserved))
     var items: Vec<ChunkItem> = vec_new<ChunkItem>()
     for i in 0..count as i64
         let at: i64 = TABLE_ITEMS_OFF + i * CHUNK_ITEM_SIZE
-        match chunk_decode(block[at..at + CHUNK_ITEM_SIZE])
+        match chunk_decode(opened[at..at + CHUNK_ITEM_SIZE])
             Ok(item) => items.push(item)
             Err(why) => return Err(TableError.Format(why))
     Ok(ChunkTable { txg: txg, items: items })

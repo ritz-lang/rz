@@ -22,6 +22,7 @@ import goliath.chunk { Stripe }
 import goliath.chunk_map { ChunkMap, device_index }
 import goliath.tree { NodeStore }
 import goliath.pool { block_byte }
+import goliath.pool_key { Sealer }
 import goliath.pool_check { Finding, Held, state_runs }
 
 # A copy of a block: its index among its chunk's stripes, and the block.
@@ -43,18 +44,21 @@ pub fn finding_copy(f: @Finding) -> Option<CopyAt>
 # True for a fault that leaves unknown which blocks a state holds. A file
 # record whose bytes do not read or verify is not one: its Extent item
 # names its blocks, and a read of it is refused Damaged (damage.ritz), so
-# a lost record never keeps the pool from mounting.
+# a lost record never keeps the pool from mounting. Nor is a key table
+# copy: the mount read a copy that verifies before it walked any state.
 fn hides_runs(f: @Finding) -> bool
     match *f
         Finding.Record(_, _) => false
         Finding.RecordUnreadable(_, _, _) => false
+        Finding.KeyTableUnreadable(_, _) => false
+        Finding.KeyTableCopy(_) => false
         _ => true
 
 # What a state holds, read from the copy all of it verified in.
 pub struct StateRuns
     held: Held
     from: i64
-    suspect: Vec<Laddr>         # records whose copy `from` did not verify
+    suspect: Vec<Laddr>         # records and key table whose copy `from` did not verify
 
 impl StateRuns
     # True for a run a resilver leaves alone: an intent log block, which
@@ -69,26 +73,39 @@ impl StateRuns
                 return true
         false
 
+# The block a finding says this copy does not hold as it should: a node or
+# record, or the key table `uber` names.
+fn suspect_block(f: @Finding, uber: @Uberblock) -> Option<Laddr>
+    match *f
+        Finding.KeyTableUnreadable(_, _) => uber.key_table_at()
+        Finding.KeyTableCopy(_) => uber.key_table_at()
+        _ =>
+            match finding_copy(f)
+                Some(seen) => Some(seen.at)
+                None => None
+
 # The runs `uber` holds, its tree read from the first copy of which all of
-# it verifies; the first copy's first fault when it verifies in none.
+# it verifies, opened with `keys`; the first copy's first fault when it
+# verifies in none.
 pub fn runs_of<D: LabelDevice + NodeStore>(
     devs: [D],
     map: @ChunkMap,
     uber: @Uberblock,
+    keys: Option<@Sealer>,
 ) -> Result<StateRuns, Finding>
     var first: Option<Finding> = None
     for c in 0..map.max_copies()
         var findings: Vec<Finding> = vec_new<Finding>()
         var held: Held = Held.new()
-        state_runs<D>(devs, map, c, uber, @&findings, @&held)
+        state_runs<D>(devs, map, c, uber, keys, @&findings, @&held)
         var fault: Option<Finding> = None
         var suspect: Vec<Laddr> = vec_new<Laddr>()
         for i in 0..findings.len()
             if hides_runs(@findings[i])
                 fault = Some(findings[i])
                 break
-            match finding_copy(@findings[i])
-                Some(seen) => suspect.push(seen.at)
+            match suspect_block(@findings[i], uber)
+                Some(at) => suspect.push(at)
                 None => pass
         match fault
             Some(f) =>

@@ -615,6 +615,17 @@ fn collect_from_stmt(mono: *MonoCtx, m: *Module, s: *Stmt)
                             None => track_impl_method_local(mono, m, s.var_name, rsv, s.var_init)
                 else
                     track_method_init_local(mono, m, s.var_name, s.var_init)
+            else if s.var_init != null and s.var_init.kind == ExprKind.Try
+                # Un-annotated `let t = S.make(n)?`: the Ok (or Some) payload
+                # of what the operand returns, as `let t: S = ..` would say.
+                # Untracked, `t.words.get(i)` would want `get` at every Vec
+                # instance in reach, and a move-only one refuses it.
+                let pay: StrView = try_payload_instance(mono, m, s.var_init)
+                if pay.len > 0 and mangled_ref_prefix(pay) == 0
+                    track_typed_local(mono, s.var_name, TypeKind.Struct, pay)
+            else if s.var_init != null and s.var_init.kind == ExprKind.Ident
+                # Un-annotated `let t = u`: whatever `u` is tracked as.
+                copy_local_track(mono, s.var_name, s.var_init.ident)
             else if s.var_init != null and s.var_init.kind == ExprKind.Match
                 let scrut_tn: StrView = scrutinee_instance(mono, m, s.var_init.left)
                 track_match_init_local(mono, m, s.var_name, s.var_init, scrut_tn)
@@ -3023,6 +3034,32 @@ fn method_result_type_name(mono: *MonoCtx, m: *Module, tn: StrView, meth: StrVie
     let d: i32 = find_dollar_sign(tn).unwrap_or(-1)
     let args: Vec<StrView> = instance_args(mono.pctx, m, tn.skip(d as i64), count_type_params(tp))?
     Some(substitute_params_in_mangled(mono, tp, @args, rn))
+
+# The struct `e?` (an ExprKind.Try) yields: the Ok payload of the Result,
+# or the Some payload of the Option, its operand is, as receiver_instance
+# types the operand. Empty when the operand is untyped.
+fn try_payload_instance(mono: *MonoCtx, m: *Module, e: *Expr) -> StrView
+    if e.left == null
+        return strview_empty()
+    let tn: StrView = receiver_instance(mono, m, e.left)
+    if tn.ptr == null or tn.len <= 0
+        return strview_empty()
+    let ok: StrView = variant_payload_type(mono.pctx, m, tn, "Ok")
+    if ok.ptr != null and ok.len > 0
+        return ok
+    variant_payload_type(mono.pctx, m, tn, "Some")
+
+# Track `name` as local `from` is tracked, when it is.
+fn copy_local_track(mono: *MonoCtx, name: StrView, from: StrView)
+    let idx: i32 = match find_local_var_idx(mono, from)
+        Some(i) => i
+        None => return
+    let src: MonoLocal = mono.locals.get(idx as i64)
+    add_local_var(mono, name, src.collection, src.suffix)
+    let dst: *MonoLocal = mono.locals.get_ptr(lv_count(mono) - 1)
+    dst.type_name = src.type_name
+    dst.by_value = src.by_value
+    dst.shared = src.shared
 
 # The instance a method call's receiver is a value of ("W$i32"), or null when
 # the tracker can't tell.  `&x`, `@x`, `*p` are x's / p's; `x`, `a.b`, `p[i]`

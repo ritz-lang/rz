@@ -1,5 +1,6 @@
-# pool: format a Goliath 2 pool on a set of devices, and what checking and
-# dumping one share (docs/GOLIATH2_FORMAT.md sections 2, 3, 5 and 8)
+# pool: format a Goliath 2 pool on a set of devices, and the error type
+# reading one reports (docs/GOLIATH2_FORMAT.md sections 2, 3, 5 and 8).
+# pool_read and pool_text hold what checking, dumping and mounting share.
 #
 # The engine behind the hosted `goliath2` tool, over any device that is both
 # a LabelDevice (labels and the uberblock ring) and a NodeStore (the tree).
@@ -16,18 +17,26 @@
 # (chunk_map) places the other copies. The chunk items live in the chunk
 # table block (chunk_table) that the uberblock's bootstrap entries name,
 # one entry per copy.
+#
+# A pool formatted under a machine key (section 12) sets the encryption
+# feature bit in its labels. Its tree nodes, bitmap pages and chunk table
+# are sealed under keys derived from the machine key and the salts of its
+# key table, a plain block the uberblock's key table Edge names and hashes.
+# Each mount that writes adds a salt, so no (key, nonce) pair repeats. A
+# block is sealed once and the same ciphertext goes to each of its copies.
 
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new, string_with_cap }
-import ritzlib.strview { StrView }
-import cryptosec.hash { HashId }
+import ritzlib.string { String, string_with_cap }
+import cryptosec.hash { HashId, hash_256 }
 import goliath.format {
-    FormatError, BLOCK_SIZE, LABEL_GAP, LABEL_SIZE, LABEL_COUNT, FRONT_LABELS, hash256_zero
+    FormatError, Hash256, BLOCK_SIZE, NODE_SIZE, LABEL_GAP, LABEL_SIZE, LABEL_COUNT, FRONT_LABELS,
+    hash256_zero
 }
-import goliath.ref { Edge, Laddr, HASH_ALG_DEFAULT }
-import goliath.label { PoolLabel }
+import goliath.ref { Edge, Laddr, Ref, Place, Txg, Codec, HASH_ALG_DEFAULT }
+import goliath.label { PoolLabel, FEATURE_ENCRYPTION }
+import goliath.pool_key { MachineKey, KeyTable, KeyPurpose, KeyError, Sealer }
 import goliath.uberblock { Uberblock, BootstrapEntry, MAX_BOOTSTRAP }
 import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, label_byte, ring_commit
@@ -38,13 +47,11 @@ import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
 import goliath.chunk_table { ChunkTable, TableError, MAX_TABLE_CHUNKS }
 import goliath.node { TreeKind }
 import goliath.tree {
-    NodeStore, NodeFault, StoreError, TreeError, PlaceError, NODE_BLOCKS, tree_new,
-    tree_write_node, place_read
+    Tree, NodeId, NodeStore, TreeError, NODE_BLOCKS, tree_new, tree_write_node
 }
-import goliath.gang { GangError }
-import goliath.node { NodeView }
-import goliath.tree_block { BlockFault, node_open }
-import goliath.tree_body { BodyError }
+import goliath.pool_text {
+    device_error_name, ring_error_text, space_error_text, table_error_text, key_error_name
+}
 
 # The group format commits: the pool's first state.
 pub const FIRST_TXG: u64 = 1
@@ -90,6 +97,13 @@ pub enum PoolError
     Space(SpaceError)
     Table(TableError)
     Tree(TreeError)
+    NeedsKey                    # the pool is sealed under a machine key, and none was given
+    NotSealed                   # a machine key was given, and the pool is not sealed under one
+    NoKeyTable                  # a sealed pool's uberblock names no key table
+    KeyTableHash                # no copy of the key table hashes to the uberblock's Edge
+    KeyTable(FormatError)       # the key table hashes and does not decode
+    Key(KeyError)
+    NoMemory                    # a buffer could not be allocated
 
 # What format writes beyond what the device decides: given, so a test can
 # make an image byte for byte the same twice.
@@ -192,6 +206,25 @@ pub fn chunk_profile(purpose: ChunkUse, devices: i64, room: bool) -> ProfileKind
 
 # The item of chunk `c` of `geo` on each of `devices` devices, before its
 # bitmap is committed into it.
+# The chunk items a pool of `geo` on `devices` devices is formatted with:
+# chunk 0 Meta, the rest Data. No commit moves a chunk's stripes.
+fn format_items(geo: @Geometry, devices: i64) -> Vec<ChunkItem>
+    var items: Vec<ChunkItem> = vec_new<ChunkItem>()
+    for c in 0..geo.chunks
+        let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
+        items.push(chunk_item_at(geo, c, purpose, devices))
+    items
+
+# Where each copy of a block is in a pool of `devices` devices of `bytes`
+# bytes each, from the layout its format gave it: for what must be read
+# before the chunk table opens, the key table. Each copy read is verified
+# against the hash that names it, so a layout this gets wrong only fails
+# to verify.
+pub fn format_map(bytes: i64, devices: i64) -> Result<ChunkMap, PoolError>
+    let geo: Geometry = geometry(bytes, devices)?
+    let items: Vec<ChunkItem> = format_items(@geo, devices)
+    Ok(ChunkMap.of(items[0..items.len()], geo.chunk_blocks))
+
 fn chunk_item_at(geo: @Geometry, c: i64, purpose: ChunkUse, devices: i64) -> ChunkItem
     let start: u64 = chunk_start(geo.chunk_blocks, c) as u64
     let none: Stripe = Stripe { device: 0, block: 0 }
@@ -242,6 +275,7 @@ fn pool_uberblock(
     root: Edge,
     map: @ChunkMap,
     table: Laddr,
+    keys: Option<Edge>,
     count: i64,
 ) -> Uberblock
     var devices: [16]u64 = [0; 16]
@@ -267,6 +301,7 @@ fn pool_uberblock(
         bootstrap: bootstrap,
         hash: hash256_zero(),
         signature: signature,
+        key_table: keys,
     }
     map.name_table(@&u, table)
     u
@@ -277,13 +312,14 @@ fn write_labels<D: LabelDevice>(
     d: i64,
     opts: @FormatOptions,
     geo: @Geometry,
+    incompat: u64,
 ) -> Result<(), PoolError>
     let bytes: i64 = dev.byte_count()
     let label: PoolLabel = PoolLabel {
         hash_alg: HASH_ALG_DEFAULT,
         compat: 0,
         ro_compat: 0,
-        incompat: 0,
+        incompat: incompat,
         pool_id: opts.pool_id,
         device_id: device_id(d),
         device_bytes: bytes as u64,
@@ -309,11 +345,42 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
     devs: [D],
     opts: @FormatOptions,
 ) -> Result<(), PoolError>
+    format_under<D>(devs, opts, None)
+
+# The keys a sealed pool is formatted under: the key table's one entry,
+# and a writer for the tree and one for the space map.
+struct FormatKeys
+    table: KeyTable
+    node: Sealer
+    space: Sealer
+
+# `pool_format` under machine key `key`: the labels carry the encryption
+# feature, and every node, bitmap page and the chunk table are sealed
+# under the key table's first entry, for `salt`. The caller draws `salt`
+# from the system's random source.
+pub fn pool_format_sealed<D: LabelDevice + NodeStore>(
+    devs: [D],
+    opts: @FormatOptions,
+    key: @MachineKey,
+    salt: [16]u8,
+) -> Result<(), PoolError>
+    var table: KeyTable = KeyTable.new()
+    let index: u32 = key_step(table.add(salt))?
+    let node: Sealer = key_step(Sealer.writer(key, @table, KeyPurpose.Node, index))?
+    let space: Sealer = key_step(Sealer.writer(key, @table, KeyPurpose.Space, index))?
+    format_under<D>(devs, opts, Some(FormatKeys { table: table, node: node, space: space }))
+
+fn format_under<D: LabelDevice + NodeStore>(
+    devs: [D],
+    opts: @FormatOptions,
+    keys: Option<FormatKeys>,
+) -> Result<(), PoolError>
     pool_devices<D>(devs)?
     let bytes: i64 = pool_capacity<D>(devs)
     let geo: Geometry = geometry(bytes, devs.len)?
+    let incompat: u64 = if keys.is_some() then FEATURE_ENCRYPTION else 0
     for d in 0..devs.len
-        write_labels<D>(@&devs[d], d, opts, @geo)?
+        write_labels<D>(@&devs[d], d, opts, @geo, incompat)?
     var block: [4096]u8 = [0; 4096]
 
     var bitmaps: Vec<ChunkBitmap> = vec_new<ChunkBitmap>()
@@ -321,16 +388,29 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
         bitmaps.push(space(ChunkBitmap.new(geo.chunk_blocks))?)
     let table_at: Laddr = Laddr { block: alloc_blocks(@&bitmaps, @geo, 1)? }
 
-    var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: vec_new<ChunkItem>() }
-    for c in 0..geo.chunks
-        let purpose: ChunkUse = if c == 0 then ChunkUse.Meta else ChunkUse.Data
-        table.items.push(chunk_item_at(@geo, c, purpose, devs.len))
+    var table: ChunkTable = ChunkTable { txg: FIRST_TXG, items: format_items(@geo, devs.len) }
     var store: Striped<D> = Striped {
         devs: devs,
         map: ChunkMap.of(table.items[0..table.items.len()], geo.chunk_blocks),
     }
+    var key_edge: Option<Edge> = None
+    match @keys
+        Some(k) =>
+            let at: Laddr = Laddr { block: alloc_blocks(@&bitmaps, @geo, 1)? }
+            let edge: Edge = match key_table_edge(@k.table, at, FIRST_TXG, @block)
+                Ok(e) => e
+                Err(why) => return Err(PoolError.Format(why))
+            store_step(map_write<D>(@store.map, devs, at, @block))?
+            key_edge = Some(edge)
+        None => pass
 
     var tree = tree_new(POOL_TREE, HashId.Blake3, FIRST_TXG)
+    var space_keys: Option<Sealer> = None
+    match keys
+        Some(k) =>
+            tree.seal_under(k.node)
+            space_keys = Some(k.space)
+        None => pass
     let dirty = tree.dirty_postorder(tree.root())
     for i in 0..dirty.len()
         let at: u64 = alloc_blocks(@&bitmaps, @geo, NODE_BLOCKS as i64)?
@@ -345,38 +425,53 @@ pub fn pool_format<D: LabelDevice + NodeStore>(
         let start: i64 = chunk_start(geo.chunk_blocks, c)
         let item: @&ChunkItem = @&table.items[c]
         for p in 0..bitmaps[c].page_count()
-            let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, item, @block))?
+            let sealer: Option<@&Sealer> = lend(@&space_keys)
+            let rel: i64 = space(bitmaps[c].commit_page(p, FIRST_TXG, item, @block, sealer))?
             let page_at: Laddr = Laddr { block: (start + rel) as u64 }
             store_step(map_write<D>(@store.map, devs, page_at, @block))?
-    table_step(table.seal(@block))?
+    table_step(table.seal(@block, lend(@&space_keys)))?
     store_step(map_write<D>(@store.map, devs, table_at, @block))?
 
-    let uber: Uberblock = pool_uberblock(opts, root, @store.map, table_at, devs.len)
+    let uber: Uberblock = pool_uberblock(opts, root, @store.map, table_at, key_edge, devs.len)
     var ring: Ring = Ring.new()
     ring_step(ring_commit<D>(@&ring, devs, @uber))
 
-# ============================================================================
-# Reading
-# ============================================================================
+# The sealer `keys` holds, lent for writing.
+fn lend(keys: @&Option<Sealer>) -> Option<@&Sealer>
+    match @&*keys
+        Some(k) => Some(@&*k)
+        None => None
 
-# The node `edge` names, read from device `dev`, which holds one copy,
-# into `block` (NODE_SIZE bytes) and verified against the Edge's Ref. The
-# view points into `block`.
-pub fn node_verified<D: NodeStore>(
-    dev: @&D,
-    edge: @Edge,
-    block: [u8],
-) -> Result<NodeView, NodeFault>
-    let at: Laddr = edge.hint.at
-    match place_read(dev, 0, at, block)
-        Ok(_) => pass
-        Err(why) =>
-            match why
-                PlaceError.Store(e) => return Err(NodeFault.Unreadable(e))
-                PlaceError.Gang(e) => return Err(NodeFault.Gang(e))
-    match node_open(block, @edge.want, at, POOL_TREE)
+fn key_step<T>(r: Result<T, KeyError>) -> Result<T, PoolError>
+    match r
         Ok(v) => Ok(v)
-        Err(why) => Err(NodeFault.Damaged(why))
+        Err(why) => Err(PoolError.Key(why))
+
+# Encode `table` into `block` and name it: the Edge of a plain block at
+# `at`, written in group `txg`.
+pub fn key_table_edge(
+    table: @KeyTable,
+    at: Laddr,
+    txg: u64,
+    block: [u8],
+) -> Result<Edge, FormatError>
+    table.encode(block)?
+    var digest: [32]u8 = [0; 32]
+    match hash_256(HASH_ALG_DEFAULT, block[0..BLOCK_SIZE], @digest)
+        Ok(_) => pass
+        Err(_) => return Err(FormatError.BadHashAlg(HASH_ALG_DEFAULT))
+    let want: Ref = Ref {
+        hash: Hash256 { bytes: digest },
+        stored_len: BLOCK_SIZE as u32,
+        logical_len: BLOCK_SIZE as u32,
+        codec: Codec.Raw,
+        hash_alg: HASH_ALG_DEFAULT,
+        flags: 0,
+        key_index: 0,
+        counter: 0,
+    }
+    let hint: Place = Place { at: at, born: Txg { raw: txg }, written: Txg { raw: txg } }
+    Ok(Edge { want: want, hint: hint })
 
 # The byte offset of `count` blocks from `block` when they all lie inside a
 # device of `device_bytes`; None for a run past the end, whatever a block
@@ -386,112 +481,6 @@ pub fn block_byte(block: u64, count: i64, device_bytes: i64) -> Option<i64>
     if count < 0 or count > blocks or block > (blocks - count) as u64
         return None
     Some(block as i64 * BLOCK_SIZE)
-
-# ============================================================================
-# Names
-# ============================================================================
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn device_error_name(why: DeviceError) -> StrView
-    match why
-        DeviceError.Offline => "offline"
-        DeviceError.OutOfRange => "out of range"
-        DeviceError.Failed => "failed"
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn store_error_name(why: StoreError) -> StrView
-    match why
-        StoreError.Io => "i/o error"
-        StoreError.OutOfRange => "out of range"
-        StoreError.ReadOnly => "read-only"
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn ring_error_text(why: RingError) -> String
-    var out: String = string_new()
-    match why
-        RingError.Io(e) => format_into(@&out, "device {device_error_name(e)}")
-        RingError.NoDevice => format_into(@&out, "no device")
-        RingError.TooSmall => format_into(@&out, "device too small for four labels")
-        RingError.Format(_) => format_into(@&out, "uberblock does not encode")
-        RingError.Hash => format_into(@&out, "unknown uberblock hash id")
-        RingError.BadTxg => format_into(@&out, "txg not newer than the newest")
-        RingError.RecentSlot => format_into(@&out, "slot holds a recent state")
-        RingError.NoState => format_into(@&out, "no uberblock verifies")
-        RingError.Diverged(txg) => format_into(@&out, "two states claim txg {txg}")
-    out
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn block_fault_text(why: BlockFault) -> String
-    var out: String = string_new()
-    match why
-        BlockFault.Format(_) => format_into(@&out, "envelope does not decode")
-        BlockFault.HashId(id) => format_into(@&out, "unknown hash id {id}")
-        BlockFault.Compressed => format_into(@&out, "compressed node")
-        BlockFault.Length(n) => format_into(@&out, "stored length {n} is not the header and body")
-        BlockFault.Hash => format_into(@&out, "hash mismatch")
-        BlockFault.Trailer => format_into(@&out, "trailer check fails")
-        BlockFault.Misplaced(at) => format_into(@&out, "trailer names block {at}")
-        BlockFault.Kind(k) => format_into(@&out, "node of tree kind {k}")
-    out
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn body_error_text(why: BodyError) -> String
-    var out: String = string_new()
-    match why
-        BodyError.Format(_) => format_into(@&out, "a Ref or Place does not decode")
-        BodyError.PastBody(i) => format_into(@&out, "item {i} runs past the body")
-        BodyError.KeyTooLong(i) => format_into(@&out, "item {i} key too long")
-        BodyError.TooBig(i) => format_into(@&out, "item {i} too big")
-        BodyError.KeyOrder(i) => format_into(@&out, "item {i} key out of order")
-        BodyError.PlaceNotZero(i) => format_into(@&out, "item {i} has a Place")
-        BodyError.Trailing => format_into(@&out, "bytes after the last item")
-    out
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn table_error_text(why: TableError) -> String
-    var out: String = string_new()
-    match why
-        TableError.Format(_) => format_into(@&out, "does not decode")
-        TableError.TooMany(n) => format_into(@&out, "{n} chunks, more than a block holds")
-        TableError.Hash => format_into(@&out, "hash mismatch")
-        TableError.Stale(txg) => format_into(@&out, "written at txg {txg}, not the uberblock's")
-        TableError.Sealed => format_into(@&out, "sealed under a key")
-    out
-
-# A phrase naming `why`, for a Finding or a PoolError message.
-pub fn space_error_text(why: SpaceError) -> String
-    var out: String = string_new()
-    match why
-        SpaceError.BadSize(n) => format_into(@&out, "no bitmap layout for {n} blocks")
-        SpaceError.BadRun(n) => format_into(@&out, "run of {n} blocks")
-        SpaceError.NoSpace => format_into(@&out, "no space")
-        SpaceError.NoMemory => format_into(@&out, "out of memory")
-        SpaceError.OutOfRange(b) => format_into(@&out, "run at block {b} leaves the chunk")
-        SpaceError.Header(b) => format_into(@&out, "run at block {b} covers the bitmap")
-        SpaceError.NotAllocated(b) => format_into(@&out, "block {b} already free")
-        SpaceError.Overlap(b) => format_into(@&out, "block {b} held twice")
-        SpaceError.NoPage(p) => format_into(@&out, "no page {p}")
-        SpaceError.BadBuffer(n) => format_into(@&out, "buffer of {n} bytes")
-        SpaceError.Stale(p) => format_into(@&out, "page {p} matches neither slot")
-        SpaceError.Sealed(p) => format_into(@&out, "page {p} sealed under a key")
-        SpaceError.Summary => format_into(@&out, "summary disagrees with the pages")
-        SpaceError.Leaked(b) => format_into(@&out, "block {b} allocated but held by nothing")
-        SpaceError.Unrecorded(b) => format_into(@&out, "block {b} held but free in the bitmap")
-        SpaceError.Hash(_) => format_into(@&out, "page hash refused")
-    out
-
-pub fn gang_error_text(why: GangError) -> String
-    var out: String = string_new()
-    match why
-        GangError.Short(n) => format_into(@&out, "gang header of {n} bytes")
-        GangError.Magic(m) => format_into(@&out, "not a gang header (magic {m})")
-        GangError.Count(n) => format_into(@&out, "gang of {n} pieces")
-        GangError.HashAlg(a) => format_into(@&out, "gang header hash id {a}")
-        GangError.Piece(i) => format_into(@&out, "gang piece {i} is not a run")
-        GangError.Reserved => format_into(@&out, "gang header reserved bytes set")
-        GangError.Hash => format_into(@&out, "gang header hash mismatch")
-        GangError.Blocks(n) => format_into(@&out, "gang of {n} blocks, not the block's length")
-    out
 
 impl PoolError
     # One line naming why the tool stopped.
@@ -512,4 +501,12 @@ impl PoolError
             PoolError.Table(why) =>
                 format_into(@&out, "chunk table: {table_error_text(why).as_view()}")
             PoolError.Tree(_) => format_into(@&out, "the tree could not be written")
+            PoolError.NeedsKey => format_into(@&out, "the pool is sealed: give its machine key")
+            PoolError.NotSealed =>
+                format_into(@&out, "a machine key was given, and the pool is not sealed")
+            PoolError.NoKeyTable => format_into(@&out, "key table: the uberblock names none")
+            PoolError.KeyTableHash => format_into(@&out, "key table: hash mismatch")
+            PoolError.KeyTable(_) => format_into(@&out, "key table: does not decode")
+            PoolError.Key(why) => format_into(@&out, "machine key: {key_error_name(why)}")
+            PoolError.NoMemory => format_into(@&out, "out of memory")
         out

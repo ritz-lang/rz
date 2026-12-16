@@ -1,0 +1,92 @@
+# scrub: read every copy of every file record, and rewrite each copy that
+# does not verify from one that does (docs/GOLIATH2_FORMAT.md section 12)
+#
+# A record's Ref hashes its bytes as stored, the ciphertext of a sealed
+# one, so a scrub needs no key: the records of a locked dataset are checked
+# and repaired like any other. A repair writes over a damaged copy the
+# bytes the record's Ref names, so the scrub flushes its repairs itself,
+# outside any group.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { FormatError, BLOCK_SIZE }
+import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
+import goliath.record { MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks }
+import goliath.tree { NodeStore, Item }
+import goliath.txg { Groups, Space, RootSink, RecordStore, RecordFault }
+import goliath.file_records { FileError, record_copy_fault }
+
+# What a scrub did.
+pub struct ScrubReport
+    records: i64                # records whose every copy was read
+    repaired: i64               # copies queued for rewrite from a copy that verifies
+    lost: i64                   # records of which no copy verifies
+
+struct BadCopy
+    copy: i64
+    why: RecordFault
+
+# Read every copy of every record the tree's Extent items name, in key
+# order. Each copy that does not verify is reported to the device with
+# the bytes of one that does, or with none when no copy verifies, and the
+# repairs are written and flushed before it returns. Err when an Extent
+# item does not decode, a read fails outright or the flush fails.
+pub fn scrub_records<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+) -> Result<ScrubReport, FileError>
+    var report: ScrubReport = ScrubReport { records: 0, repaired: 0, lost: 0 }
+    var from: Vec<u8> = vec_new<u8>()
+    loop
+        let item: Item = match g.seek(from[0..from.len()])
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => break
+            Err(e) => return Err(FileError.Txg(e))
+        if is_extent_key(item.key[0..item.key.len()])
+            scrub_record(g, @item, @&report)?
+        from = item.key
+        from.push(0)
+    match g.device().flush()
+        Ok(_) => Ok(report)
+        Err(e) => Err(FileError.Store(e))
+
+fn scrub_record<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    item: @Item,
+    report: @&ScrubReport,
+) -> Result<(), FileError>
+    if item.value.len() != EDGE_SIZE
+        return Err(FileError.Format(FormatError.BadLength(item.value.len() as u32)))
+    let edge: Edge = match edge_decode(item.value[0..EDGE_SIZE])
+        Ok(e) => e
+        Err(why) => return Err(FileError.Format(why))
+    let stored_len: i64 = edge.want.stored_len as i64
+    match record_check(@edge.want, stored_len, MAX_RECORD_SIZE)
+        Ok(_) => pass
+        Err(why) => return Err(FileError.Format(why))
+    let at: Laddr = edge.hint.at
+    var buf: Vec<u8> = vec_zeroed<u8>(record_blocks(@edge.want) as i64 * BLOCK_SIZE)
+    let blocks: [u8] = buf[0..buf.len()]
+    var good: Vec<u8> = vec_new<u8>()
+    var bad: Vec<BadCopy> = vec_new<BadCopy>()
+    let dev: @&D = g.device()
+    for c in 0..dev.record_copies(at)
+        match record_copy_fault(dev, c, at, @edge.want, blocks, blocks[0..stored_len])?
+            Some(why) => bad.push(BadCopy { copy: c, why: why })
+            None =>
+                if good.len() == 0
+                    good.push_span(blocks)
+    report.records += 1
+    if bad.len() == 0
+        return Ok(())
+    if good.len() == 0
+        report.lost += 1
+        for i in 0..bad.len()
+            dev.record_copy_failed(bad[i].copy, at, bad[i].why, None)
+        return Ok(())
+    for i in 0..bad.len()
+        dev.record_copy_failed(bad[i].copy, at, bad[i].why, Some(good[0..good.len()]))
+    report.repaired += bad.len()
+    Ok(())

@@ -16,11 +16,13 @@ import goliath.record {
     ExtentKey, RecordSize, KIND_EXTENT, EXTENT_KEY_SIZE, DEFAULT_RECORD_SIZE, extent_key_encode
 }
 import goliath.txg { Groups }
+import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys }
 import goliath.inode { Inode, INLINE_MAX }
 import goliath.file_records {
     FileError, Plan, FILE_SIZE_MAX, extent_of, extent_at_or_after, record_read, plan_rewrite,
-    plan_abandon, plan_apply, plan_drop_from
+    plan_abandon, plan_apply, plan_drop_from, record_copy_fault
 }
+import goliath.txg { RecordFault }
 import goliath.file_data { file_read, file_write, file_truncate }
 import goliath.damage { DamageWhy }
 import goliath.intent { truncate_pending }
@@ -687,4 +689,97 @@ fn test_file_records_a_plan_writes_first_and_names_its_records_only_when_applied
             assert false, "rewrite"
     plan_abandon(@spare, @&g)
     assert g.space().released.len() == before + 1, "an abandoned plan hands its block back"
+    0
+
+# A data key the plain volume below never sealed under.
+fn data_key() -> PoolKeys
+    let master: MachineKey = MachineKey.new([0x5A; 32])
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@master, @empty, [0x11; 16])
+        Ok(k) => k
+        Err(_) => unreachable("an empty table takes an entry")
+
+[[test]]
+fn test_file_records_a_sealed_dataset_refuses_a_plain_record() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(2 * R, 3)
+    wrote(@&g, 0, @data, 2)
+    let keys: PoolKeys = data_key()
+    g.load_data_key(Some(keys.data))
+    var out: [16]u8 = [0; 16]
+    match file_read(@&g, INO, 0, @out)
+        Ok(_) =>
+            assert false, "a record the dataset's key never sealed is not believed"
+        Err(why) =>
+            match why
+                FileError.Plain(i) =>
+                    assert i == 0, "names the record"
+                _ =>
+                    assert false, "Plain"
+    0
+
+# A data key of the same index as data_key()'s under another salt: another key.
+fn other_data_key() -> PoolKeys
+    let master: MachineKey = MachineKey.new([0x5A; 32])
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@master, @empty, [0x22; 16])
+        Ok(k) => k
+        Err(_) => unreachable("an empty table takes an entry")
+
+[[test]]
+fn test_file_records_a_record_another_key_sealed_is_refused_by_index() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let sealing: PoolKeys = data_key()
+    g.load_data_key(Some(sealing.data))
+    let data: Vec<u8> = bytes_of(2 * R, 3)
+    wrote(@&g, 0, @data, 2)
+    let other: PoolKeys = other_data_key()
+    g.load_data_key(Some(other.data))
+    var out: [16]u8 = [0; 16]
+    match file_read(@&g, INO, R, @out)
+        Ok(_) =>
+            assert false, "a record sealed under another key does not open"
+        Err(why) =>
+            match why
+                FileError.Key(i, e) =>
+                    assert i == 1, "names the record"
+                    match e
+                        KeyError.Refused => pass
+                        _ =>
+                            assert false, "Refused"
+                _ =>
+                    assert false, "Key"
+    0
+
+[[test]]
+fn test_record_copy_fault_believes_a_copy_only_when_it_hashes_to_its_ref() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(R, 5)
+    wrote(@&g, 0, @data, 2)
+    let edge: Edge = edge_of(@&g, 0)
+    var buf: Vec<u8> = vec_zeroed<u8>(R)
+    let blocks: [u8] = buf[0..R]
+    let n: i64 = edge.want.stored_len as i64
+    match record_copy_fault(g.device(), 0, edge.hint.at, @edge.want, blocks, blocks[0..n])
+        Ok(fault) =>
+            assert fault.is_none(), "the copy written verifies"
+        Err(_) =>
+            assert false, "the Ref's hash id is known"
+    var forged: Ref = edge.want
+    forged.hash.bytes[0] = forged.hash.bytes[0] ^ 1
+    match record_copy_fault(g.device(), 0, edge.hint.at, @forged, blocks, blocks[0..n])
+        Ok(fault) =>
+            match fault
+                Some(why) =>
+                    match why
+                        RecordFault.Mismatch => pass
+                        _ =>
+                            assert false, "Mismatch"
+                None =>
+                    assert false, "bytes that hash to another Ref are not believed"
+        Err(_) =>
+            assert false, "the Ref's hash id is known"
     0

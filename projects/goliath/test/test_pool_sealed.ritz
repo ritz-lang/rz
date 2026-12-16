@@ -1,0 +1,818 @@
+# A pool under the machine key (docs/GOLIATH2_FORMAT.md section 12, F1-F4
+# and F7): mount, check and scrub on simulated devices. Mount needs the
+# machine key and names its absence; check needs it too; scrub repairs a
+# block of a locked dataset, whose key the pool does not hold, because
+# Refs hash the ciphertext.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr, FLAG_ENCRYPTED }
+import goliath.pool {
+    PoolError, FormatOptions, pool_format, pool_format_sealed, key_table_edge, format_map,
+    pool_capacity
+}
+import goliath.pool_read { key_table_read }
+import goliath.pool_text { key_error_name }
+import goliath.pool_dump { DumpPart, pool_dump, pool_dump_sealed }
+import goliath.record { record_matches }
+import goliath.pool_check { Finding, pool_check, pool_check_sealed }
+import goliath.pool_mount {
+    PoolDevices, MountError, MountMode, pool_open, pool_open_sealed, pool_mount_sealed,
+    pool_rollback_sealed
+}
+import goliath.pool_space { PoolSpace }
+import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer, key_table_decode }
+import goliath.txg { Groups, HELD_STATES }
+import cryptosec.crypto_error { CryptoError }
+import goliath.file_data { file_create, file_write, file_read, file_stat }
+import goliath.file_records { FileError, extent_of }
+import goliath.scrub { scrub_records }
+import goliath.volume { VolumeError, volume_open_logged }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { ring_import }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.sim_device { SIM_UNLIMITED, SimImage }
+import test.support.file_volume { owner, at, bytes_of, same }
+import goliath.chunk_map { ChunkMap }
+import test.support.sim_pool {
+    POOL_SECTORS, pool_sectors, pool_options, small_records, contents, damage_copy
+}
+
+const MARKER: StrView = "SEALED-POOL-PLAINTEXT-MARKER"
+
+fn machine_key() -> MachineKey
+    MachineKey.new([0x5A; 32])
+
+fn salt_of(n: u8) -> [16]u8
+    var salt: [16]u8 = [0; 16]
+    salt[0] = n
+    salt[15] = 0xA5
+    salt
+
+# `devices` blank simulated devices formatted as a pool under machine_key().
+[[test_helper]]
+fn sealed_set(devices: i64) -> Vec<SimLabels>
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    for _ in 0..devices
+        devs.push(sim_labels(pool_sectors(devices)))
+    let opts: FormatOptions = pool_options()
+    let key: MachineKey = machine_key()
+    match pool_format_sealed<SimLabels>(span_from_vec<SimLabels>(@devs), @opts, @key, salt_of(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "format under the machine key"
+    devs
+
+# The pool on `devs` mounted with machine_key(), writing under `salt`.
+[[test_helper]]
+fn unlocked(devs: Vec<SimLabels>, salt: u8) -> Groups<PoolDevices<SimLabels>, PoolSpace>
+    let key: MachineKey = machine_key()
+    match pool_open_sealed<SimLabels>(devs, @key, salt_of(salt))
+        Ok(g) => g
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the machine key mounts the pool"
+            unreachable("asserted")
+
+# The findings of a check with machine_key().
+[[test_helper]]
+fn sealed_findings(devs: [SimLabels]) -> Vec<Finding>
+    let key: MachineKey = machine_key()
+    match pool_check_sealed<SimLabels>(devs, @key)
+        Ok(f) =>
+            for i in 0..f.len()
+                eprintln("finding: {f[i].message().as_view()}")
+            f
+        Err(_) =>
+            assert false, "check reads the devices with the machine key"
+            vec_new<Finding>()
+
+# A file of the marker, repeated to `len` bytes, as inode `ino`.
+[[test_helper]]
+fn marked_file(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    var data: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        data.set(i, MARKER.get(i % MARKER.len))
+    match file_write(g, ino, 0, data[0..len], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+# True when any device of `devs` holds the marker anywhere.
+fn device_holds_marker(devs: @&Vec<SimLabels>) -> bool
+    var sector: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    for d in 0..devs.len()
+        let blocks: i64 = devs[d].sim.byte_count() / BLOCK_SIZE
+        for b in 0..blocks
+            match devs[d].sim.read(b * (BLOCK_SIZE / 512), sector[0..BLOCK_SIZE])
+                Ok(_) => pass
+                Err(_) => return false
+            for i in 0..BLOCK_SIZE - MARKER.len
+                var hit: bool = true
+                for j in 0..MARKER.len
+                    if sector[i + j] != MARKER.get(j)
+                        hit = false
+                        break
+                if hit
+                    return true
+    false
+
+# The first record of file `ino`.
+[[test_helper]]
+fn first_record(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64) -> Laddr
+    match extent_of(g, ino, 0)
+        Ok(found) =>
+            match found
+                Some(e) =>
+                    assert (e.want.flags & FLAG_ENCRYPTED) != 0, "the record's Ref names a key"
+                    e.hint.at
+                None =>
+                    assert false, "record 0"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "extent"
+            Laddr { block: 0 }
+
+[[test]]
+fn test_pool_sealed_mount_without_the_machine_key_is_refused_by_name() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "a pool under a machine key does not mount without it"
+        Err(why) =>
+            match why
+                MountError.NeedsKey => pass
+                _ =>
+                    assert false, "NeedsKey"
+            assert why.message().len() > 0, "named"
+    0
+
+[[test]]
+fn test_pool_sealed_mount_refuses_another_key() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let wrong: MachineKey = MachineKey.new([0x33; 32])
+    match pool_open_sealed<SimLabels>(devs, @wrong, salt_of(2))
+        Ok(_) =>
+            assert false, "another key opens nothing"
+        Err(why) =>
+            match why
+                MountError.KeyRefused => pass
+                _ =>
+                    assert false, "KeyRefused"
+    0
+
+[[test]]
+fn test_pool_sealed_another_key_is_refused_by_name_when_a_table_copy_is_damaged() -> i32
+    var devs: Vec<SimLabels> = sealed_set(1)
+    let first: Uberblock = state_on(span_from_vec<SimLabels>(@devs))
+    let copy: Laddr = Laddr { block: first.bootstrap[0].block }
+    devs[0].sim.damage_byte(copy.block as i64 * BLOCK_SIZE + 20, 0x01)
+    let wrong: MachineKey = MachineKey.new([0x33; 32])
+    match pool_open_sealed<SimLabels>(devs, @wrong, salt_of(2))
+        Ok(_) =>
+            assert false, "another key opens nothing"
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            match why
+                MountError.KeyRefused => pass
+                _ =>
+                    assert false, "KeyRefused, not the damaged copy's fault"
+    0
+
+[[test]]
+fn test_pool_sealed_commits_reopens_and_checks_clean_with_the_key() -> i32
+    var g = unlocked(sealed_set(1), 2)
+    marked_file(@&g, 2, 9000)
+    commit(@&g)
+    var devs: Vec<SimLabels> = g.close().close()
+    assert not device_holds_marker(@&devs), "no file byte reaches the device in the clear"
+    let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert found.len() == 0, "check with the machine key is clean"
+    match pool_check<SimLabels>(span_from_vec<SimLabels>(@devs))
+        Ok(_) =>
+            assert false, "check needs the machine key"
+        Err(why) =>
+            match why
+                PoolError.NeedsKey => pass
+                _ =>
+                    assert false, "NeedsKey"
+    var again = unlocked(devs, 3)
+    var back: Vec<u8> = vec_zeroed<u8>(9000)
+    match file_read(@&again, 2, 0, back[0..9000])
+        Ok(n) =>
+            assert n == 9000, "the whole file"
+        Err(_) =>
+            assert false, "read through the machine key"
+    for i in 0..9000
+        assert back[i] == MARKER.get(i % MARKER.len), "the bytes written"
+    0
+
+[[test]]
+fn test_pool_sealed_counters_never_repeat_across_commits_and_mounts() -> i32
+    var g = unlocked(sealed_set(1), 2)
+    marked_file(@&g, 2, 100)
+    commit(@&g)
+    let first: Uberblock = newest_state(@&g)
+    marked_file(@&g, 3, 100)
+    commit(@&g)
+    let second: Uberblock = newest_state(@&g)
+    assert first.key_table.is_some(), "the uberblock names the key table"
+    let a = first.root.want
+    let b = second.root.want
+    assert a.key_index == b.key_index, "one mount seals under one index"
+    assert b.counter > a.counter, "and every seal takes a new counter"
+    let devs: Vec<SimLabels> = g.close().close()
+    var again = unlocked(devs, 3)
+    marked_file(@&again, 4, 100)
+    commit(@&again)
+    let third: Uberblock = newest_state(@&again)
+    assert third.root.want.key_index > b.key_index, "a new mount writes under a new index"
+    0
+
+# A mount whose first commit is cut short leaves sealed blocks under an index
+# the committed key table lacks. The next mount takes that index again under
+# a new salt, commits, and the pool checks clean.
+[[test]]
+fn test_pool_sealed_a_first_commit_cut_short_leaves_a_pool_the_next_mount_writes() -> i32
+    var cut: Groups<PoolDevices<SimLabels>, PoolSpace> = unlocked(sealed_set(1), 2)
+    marked_file(@&cut, 2, 9000)
+    cut.device().device(0).sim.set_write_calls(2)
+    match cut.commit()
+        Ok(_) =>
+            assert false, "the device drops the commit's later writes"
+        Err(_) => pass
+    var devs: Vec<SimLabels> = cut.close().close()
+    devs[0].sim.set_write_calls(SIM_UNLIMITED)
+    devs[0].sim.power_loss_keeping_all()
+    let before: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert before.len() == 0, "the formatted state is whole"
+    var next: Groups<PoolDevices<SimLabels>, PoolSpace> = unlocked(devs, 3)
+    marked_file(@&next, 3, 9000)
+    commit(@&next)
+    let state: Uberblock = newest_state(@&next)
+    assert state.root.want.key_index == 2, "the cut mount's index recurs"
+    let after: Vec<SimLabels> = next.close().close()
+    let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@after))
+    assert found.len() == 0, "the next mount's commit checks clean"
+    0
+
+# The newest state on `g`'s devices.
+[[test_helper]]
+fn newest_state(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Uberblock
+    match ring_import<SimLabels>(g.device().all(), None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    unreachable("asserted")
+        Err(_) =>
+            assert false, "the rings read"
+            unreachable("asserted")
+
+# The data sealer of a user's dataset: a key the pool does not hold.
+[[test_helper]]
+fn user_data_key() -> Sealer
+    let user: MachineKey = MachineKey.new([0x77; 32])
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@user, @empty, salt_of(9))
+        Ok(k) => k.data
+        Err(_) =>
+            assert false, "the user's keys"
+            unreachable("asserted")
+
+[[test]]
+fn test_pool_sealed_scrub_repairs_a_locked_datasets_block() -> i32
+    var g = unlocked(sealed_set(2), 2)
+    g.load_data_key(Some(user_data_key()))
+    marked_file(@&g, 2, 5000)
+    commit(@&g)
+    let record: Laddr = first_record(@&g, 2)
+    g.load_data_key(None)
+    var probe: [16]u8 = [0; 16]
+    match file_read(@&g, 2, 0, @probe)
+        Ok(_) =>
+            assert false, "a locked dataset's file does not read"
+        Err(why) =>
+            match why
+                FileError.Sealed(_) => pass
+                _ =>
+                    assert false, "Sealed"
+    var fill: Vec<u8> = vec_zeroed<u8>(5000)
+    for i in 0..5000
+        fill.set(i, 7)
+    match file_create(@&g, 5, @owner(), at(3))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    match file_write(@&g, 5, 0, fill[0..5000], at(3), small_records())
+        Ok(_) =>
+            assert false, "a locked dataset takes no write"
+        Err(why) =>
+            match why
+                FileError.Seal(e) =>
+                    match e
+                        KeyError.Locked => pass
+                        _ =>
+                            assert false, "Locked"
+                _ =>
+                    assert false, "a seal error"
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[1].sim.damage_byte(record.block as i64 * BLOCK_SIZE + 9, 0x04)
+    let damaged: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert damaged.len() == 1, "check finds the damaged copy without the user's key"
+    match damaged[0]
+        Finding.Record(d, where) =>
+            assert d == 1, "on the second device"
+            assert where.block == record.block, "the record"
+        _ =>
+            assert false, "a record finding"
+    var locked = unlocked(devs, 3)
+    match scrub_records(@&locked)
+        Ok(report) =>
+            assert report.records >= 1, "the record was scrubbed"
+            assert report.repaired == 1, "one copy repaired"
+        Err(_) =>
+            assert false, "scrub needs no user key"
+    let healed: Vec<SimLabels> = locked.close().close()
+    let after: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@healed))
+    assert after.len() == 0, "the copy was rewritten from the good one"
+    0
+
+# Write file `ino` over, `len` bytes of `fill`.
+[[test_helper]]
+fn rewrite(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, len: i64, fill: i64)
+    var data: Vec<u8> = vec_zeroed<u8>(len)
+    for i in 0..len
+        data.set(i, (fill + 1) as u8)
+    match file_write(g, ino, 0, data[0..len], at(3), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite"
+
+# The indices of the key table the newest state on `g`'s devices names.
+[[test_helper]]
+fn key_indices(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>) -> Vec<u32>
+    let uber: Uberblock = newest_state(g)
+    match key_table_read<SimLabels>(g.device().all(), @uber)
+        Ok(table) => table.indices()
+        Err(_) =>
+            assert false, "the key table verifies"
+            vec_new<u32>()
+
+fn holds(indices: @Vec<u32>, index: u32) -> bool
+    for i in 0..indices.len()
+        if indices[i] == index
+            return true
+    false
+
+[[test]]
+fn test_pool_sealed_key_table_drops_an_entry_no_block_names() -> i32
+    var g = unlocked(sealed_set(1), 2)
+    marked_file(@&g, 2, 9000)
+    commit(@&g)
+    let after_two: Vec<u32> = key_indices(@&g)
+    assert holds(@after_two, 2), "the writing mount's entry"
+    let devs: Vec<SimLabels> = g.close().close()
+    var three = unlocked(devs, 3)
+    for round in 0..5
+        rewrite(@&three, 2, 9000, round)
+        commit(@&three)
+    let later: Vec<SimLabels> = three.close().close()
+    var four = unlocked(later, 4)
+    marked_file(@&four, 3, 100)
+    commit(@&four)
+    let now: Vec<u32> = key_indices(@&four)
+    for i in 0..now.len()
+        eprintln("index {now[i]}")
+    assert holds(@now, 4), "this mount's entry"
+    assert holds(@now, 3), "the entry the file's records name"
+    assert not holds(@now, 2), "no block names the second mount's entry"
+    0
+
+[[test]]
+fn test_pool_sealed_dump_reads_the_tree_only_with_the_key() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let key: MachineKey = machine_key()
+    match pool_dump_sealed<SimLabels>(set, DumpPart.Tree, @key)
+        Ok(text) =>
+            assert text.as_view().contains(" level 0 items 0"), "the root leaf, opened"
+            assert not text.as_view().contains("sealed node"), "every node opens"
+        Err(_) =>
+            assert false, "dump with the key"
+    match pool_dump<SimLabels>(set, DumpPart.Tree)
+        Ok(text) =>
+            assert text.as_view().contains("sealed node: needs the machine key"), "named, not read"
+        Err(_) =>
+            assert false, "dump without the key still prints"
+    match pool_dump<SimLabels>(set, DumpPart.Uberblocks)
+        Ok(text) =>
+            assert text.as_view().contains(" keys "), "the uberblock names its key table"
+        Err(_) =>
+            assert false, "dump the rings"
+    0
+
+[[test]]
+fn test_pool_sealed_key_table_edge_hashes_the_block_it_names() -> i32
+    var table: KeyTable = KeyTable.new()
+    match table.add(salt_of(4))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "add"
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    match key_table_edge(@table, Laddr { block: 300 }, 7, block[0..BLOCK_SIZE])
+        Ok(edge) =>
+            assert edge.hint.at.block == 300, "where it is"
+            assert edge.hint.born.raw == 7 and edge.hint.written.raw == 7, "when"
+            assert edge.want.stored_len == 4096 and edge.want.logical_len == 4096, "one plain block"
+            assert (edge.want.flags & FLAG_ENCRYPTED) == 0, "plain: it holds only salts"
+            match record_matches(block[0..BLOCK_SIZE], @edge.want)
+                Ok(same) =>
+                    assert same, "the Ref hashes the block"
+                Err(_) =>
+                    assert false, "hash id"
+        Err(_) =>
+            assert false, "encode"
+    match key_table_decode(block[0..BLOCK_SIZE])
+        Ok(back) =>
+            assert back.len() == 1, "the block is the table"
+        Err(_) =>
+            assert false, "decode"
+    0
+
+[[test]]
+fn test_pool_sealed_key_errors_are_named() -> i32
+    let all: [10]KeyError = [
+        KeyError.NoEntry(3), KeyError.Refused, KeyError.TableFull, KeyError.Length(5),
+        KeyError.ReadOnly, KeyError.Exhausted, KeyError.Locked, KeyError.Generation(2),
+        KeyError.Cipher(CryptoError.InvalidLength), KeyError.NoMemory,
+    ]
+    for i in 0..10
+        let text: StrView = key_error_name(all[i])
+        assert text.len > 0, "every key error has a name"
+        for j in 0..i
+            assert not text.eq(key_error_name(all[j])), "and no two share one"
+    0
+
+[[test]]
+fn test_pool_sealed_a_key_given_to_a_plain_pool_is_refused_by_name() -> i32
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(sim_labels(POOL_SECTORS))
+    let opts: FormatOptions = pool_options()
+    match pool_format<SimLabels>(span_from_vec<SimLabels>(@devs), @opts)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a plain format"
+    let key: MachineKey = machine_key()
+    match pool_check_sealed<SimLabels>(span_from_vec<SimLabels>(@devs), @key)
+        Ok(_) =>
+            assert false, "check refuses a key the pool was not sealed under"
+        Err(why) =>
+            match why
+                PoolError.NotSealed => pass
+                _ =>
+                    assert false, "PoolError.NotSealed"
+    match pool_open_sealed<SimLabels>(devs, @key, salt_of(2))
+        Ok(_) =>
+            assert false, "nothing is written plain for a caller who meant to seal"
+        Err(why) =>
+            match why
+                MountError.NotSealed =>
+                    assert why.message().len() > 0, "named"
+                _ =>
+                    assert false, "MountError.NotSealed"
+    0
+
+# The intent log writes its records in the clear, so a pool that seals its
+# records refuses a logged volume rather than leak a file's bytes through it.
+[[test]]
+fn test_pool_sealed_refuses_a_logged_volume() -> i32
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = unlocked(sealed_set(1), 2)
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, 1, id)
+        Ok(_) =>
+            assert false, "the intent log cannot be sealed yet"
+        Err(why) =>
+            match why
+                VolumeError.LogUnsealed => pass
+                _ =>
+                    assert false, "LogUnsealed"
+    0
+
+# The newest state on `devs`.
+[[test_helper]]
+fn state_on(devs: [SimLabels]) -> Uberblock
+    match ring_import<SimLabels>(devs, None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    unreachable("asserted")
+        Err(_) =>
+            assert false, "the rings read"
+            unreachable("asserted")
+
+# True when `found` holds a key table finding.
+fn names_the_key_table(found: @Vec<Finding>) -> bool
+    for i in 0..found.len()
+        match found[i]
+            Finding.KeyTable(_) => return true
+            _ => pass
+    false
+
+# A key table the state does not name, one of the wrong size, and one whose
+# block no longer hashes as its Ref says are each refused by name, and a
+# check reports the last as a finding.
+[[test]]
+fn test_pool_sealed_key_table_read_refuses_a_missing_short_or_damaged_table() -> i32
+    var devs: Vec<SimLabels> = sealed_set(1)
+    let state: Uberblock = state_on(span_from_vec<SimLabels>(@devs))
+    var unnamed: Uberblock = state
+    unnamed.key_table = None
+    match key_table_read<SimLabels>(span_from_vec<SimLabels>(@devs), @unnamed)
+        Ok(_) =>
+            assert false, "no key table edge"
+        Err(why) =>
+            match why
+                PoolError.NoKeyTable => pass
+                _ =>
+                    assert false, "NoKeyTable"
+    let edge: Edge = match state.key_table
+        Some(e) => e
+        None =>
+            assert false, "a sealed pool's state names its key table"
+            unreachable("asserted")
+    var short: Uberblock = state
+    var short_edge: Edge = edge
+    short_edge.want.stored_len = 100
+    short.key_table = Some(short_edge)
+    match key_table_read<SimLabels>(span_from_vec<SimLabels>(@devs), @short)
+        Ok(_) =>
+            assert false, "a key table is one block"
+        Err(why) =>
+            match why
+                PoolError.KeyTable(_) => pass
+                _ =>
+                    assert false, "KeyTable"
+    let layout: ChunkMap = match format_map(pool_capacity<SimLabels>(devs[0..devs.len()]), 1)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the pool's format layout"
+            unreachable("asserted")
+    let table_at: Laddr = edge.hint.at
+    assert layout.copies(table_at) == 2, "the key table has a copy in each stripe"
+    for c in 0..layout.copies(table_at)
+        damage_copy(span_from_vec<SimLabels>(@devs), @layout, c, table_at, 20)
+    match key_table_read<SimLabels>(span_from_vec<SimLabels>(@devs), @state)
+        Ok(_) =>
+            assert false, "both copies damaged"
+        Err(why) =>
+            match why
+                PoolError.KeyTableHash => pass
+                _ =>
+                    assert false, "KeyTableHash"
+    let found: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert names_the_key_table(@found), "check reports the damaged key table"
+    0
+
+# Where the key table `u` names is; block 0 for none.
+fn key_table_block(u: @Uberblock) -> u64
+    match u.key_table
+        Some(e) => e.hint.at.block
+        None => 0
+
+# File `ino` holding `data`.
+[[test_helper]]
+fn file_with(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>, ino: u64, data: @Vec<u8>)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    match file_write(g, ino, 0, data[0..data.len()], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+# A rollback across `between` + 1 mounts: the damaged newest state's key
+# table is another block than the target's, and is held until the rollback
+# commits; a key table of a mount in between is in neither and comes back as
+# free space. The pool then checks clean, and a later mount writes and reads
+# it.
+[[test_helper]]
+fn rollback_across(between: i64)
+    let key: MachineKey = machine_key()
+    let kept: Vec<u8> = bytes_of(100, 1)
+    var first = unlocked(sealed_set(1), 2)
+    file_with(@&first, 2, @kept)
+    commit(@&first)
+    let older: Uberblock = newest_state(@&first)
+    var devs: Vec<SimLabels> = first.close().close()
+    for m in 0..between
+        var middle = unlocked(devs, 10 + m as u8)
+        file_with(@&middle, 5 + m as u64, @bytes_of(200, 3))
+        commit(@&middle)
+        devs = middle.close().close()
+    var last = unlocked(devs, 3)
+    file_with(@&last, 3, @bytes_of(5000, 2))
+    commit(@&last)
+    let newest: Uberblock = newest_state(@&last)
+    assert key_table_block(@newest) != key_table_block(@older), "each mount wrote a key table"
+    let map: ChunkMap = last.device().chunk_map()
+    var rotten: Vec<SimLabels> = last.close().close()
+    let root: Laddr = newest.root.hint.at
+    for c in 0..map.copies(root)
+        damage_copy(span_from_vec<SimLabels>(@rotten), @map, c, root, SEALED_BODY_BYTE)
+    let fallen: Vec<SimLabels> = match pool_mount_sealed<SimLabels>(rotten, @key, salt_of(4))
+        Ok(m) =>
+            match m.mode
+                MountMode.ReadOnly(_) => pass
+                MountMode.ReadWrite =>
+                    assert false, "a damaged newest state mounts read-only"
+            var g = m.groups
+            same(@contents(@&g, 2), @kept)
+            g.close().close()
+        Err(why) =>
+            eprintln("mount: {why.message().as_view()}")
+            assert false, "the previous state mounts"
+            unreachable("asserted")
+    var rolled = match pool_rollback_sealed<SimLabels>(fallen, older.txg, @key, salt_of(5))
+        Ok(g) => g
+        Err(why) =>
+            eprintln("rollback: {why.message().as_view()}")
+            assert false, "the rollback commits"
+            unreachable("asserted")
+    assert newest_state(@&rolled).txg == newest.txg + 1, "the rollback's group"
+    assert sealed_findings(rolled.device().all()).len() == 0, "clean after the rollback"
+    match file_stat(@&rolled, 3)
+        Ok(_) =>
+            assert false, "file 3 went with the damaged group"
+        Err(_) => pass
+    let more: Vec<u8> = bytes_of(3000, 4)
+    file_with(@&rolled, 4, @more)
+    commit(@&rolled)
+    var again = unlocked(rolled.close().close(), 6)
+    same(@contents(@&again, 2), @kept)
+    same(@contents(@&again, 4), @more)
+    assert sealed_findings(again.device().all()).len() == 0, "clean after a later mount"
+
+[[test]]
+fn test_pool_sealed_rollback_across_a_mount_checks_clean_and_writes() -> i32
+    rollback_across(0)
+    0
+
+[[test]]
+fn test_pool_sealed_rollback_past_a_mount_between_checks_clean_and_writes() -> i32
+    rollback_across(1)
+    0
+
+# A sealed pool's tree locked and opened again reads with its node sealer,
+# and what it writes after is still sealed and checks clean.
+[[test]]
+fn test_pool_sealed_lock_and_unlock_read_the_sealed_tree_again() -> i32
+    let kept: Vec<u8> = bytes_of(3000, 7)
+    var g = unlocked(sealed_set(1), 2)
+    file_with(@&g, 2, @kept)
+    commit(@&g)
+    match g.lock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a committed tree locks"
+    match g.unlock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sealed root reads again"
+    same(@contents(@&g, 2), @kept)
+    file_with(@&g, 3, @kept)
+    commit(@&g)
+    assert sealed_findings(g.device().all()).len() == 0, "clean after the unlock"
+    0
+
+# A byte inside a sealed node's ciphertext, past its 32-byte header.
+const SEALED_BODY_BYTE: i64 = 40
+
+# A file small enough to live inline in the root, so the root is the only
+# block a damaged copy of it hides from that copy's check.
+const MARKED_INLINE: i64 = 100
+
+# The root of the newest state `g` committed.
+[[test_helper]]
+fn committed_root(g: @Groups<PoolDevices<SimLabels>, PoolSpace>) -> Laddr
+    match g.last_committed()
+        Some(c) => c.root.hint.at
+        None =>
+            assert false, "a committed state"
+            Laddr { block: 0 }
+
+[[test]]
+fn test_pool_sealed_a_dup_nodes_damaged_first_copy_reads_from_the_second_and_heals() -> i32
+    var g = unlocked(sealed_set(1), 2)
+    let map: ChunkMap = g.device().chunk_map()
+    marked_file(@&g, 2, MARKED_INLINE)
+    commit(@&g)
+    let root: Laddr = committed_root(@g)
+    assert map.copies(root) == 2, "one device keeps the root in a Dup chunk"
+    var devs: Vec<SimLabels> = g.close().close()
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, 0, root, SEALED_BODY_BYTE)
+    let checked: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "check names the one damaged copy"
+    match checked[0]
+        Finding.Node(copy, where, _) =>
+            assert copy == 0, "the first copy"
+            assert where.block == root.block, "the root"
+        _ =>
+            assert false, "a node finding"
+    var again = unlocked(devs, 3)
+    var back: Vec<u8> = vec_zeroed<u8>(MARKED_INLINE)
+    match file_read(@&again, 2, 0, back[0..MARKED_INLINE])
+        Ok(n) =>
+            assert n == MARKED_INLINE, "the whole file"
+        Err(_) =>
+            assert false, "read through the second copy"
+    for i in 0..MARKED_INLINE
+        assert back[i] == MARKER.get(i % MARKER.len), "the bytes written"
+    assert again.device().read_findings().len == 1, "the read names the copy once"
+    marked_file(@&again, 3, 100)
+    commit(@&again)
+    var healed: Vec<SimLabels> = again.close().close()
+    let after: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@healed))
+    assert after.len() == 0, "the first copy is rewritten from the second"
+    0
+
+[[test]]
+fn test_pool_sealed_a_dup_key_tables_damaged_first_copy_is_named_and_mounts_from_the_second() -> i32
+    var g = unlocked(sealed_set(1), 2)
+    let map: ChunkMap = g.device().chunk_map()
+    file_with(@&g, 2, @bytes_of(100, 7))
+    commit(@&g)
+    var devs: Vec<SimLabels> = g.close().close()
+    let uber: Uberblock = state_on(span_from_vec<SimLabels>(@devs))
+    let table: Laddr = match uber.key_table
+        Some(e) => e.hint.at
+        None =>
+            assert false, "a sealed state names its key table"
+            return 1
+    assert map.copies(table) == 2, "the key table is written to both stripes"
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, 0, table, SEALED_BODY_BYTE)
+    let checked: Vec<Finding> = sealed_findings(span_from_vec<SimLabels>(@devs))
+    assert checked.len() == 1, "check names the one damaged copy"
+    match checked[0]
+        Finding.KeyTableCopy(copy) =>
+            assert copy == 0, "the first copy"
+        _ =>
+            assert false, "a key table copy finding"
+    assert checked[0].message().as_view().starts_with("copy 0: key table"), "named as a copy"
+    var again = unlocked(devs, 3)
+    same(@contents(@&again, 2), @bytes_of(100, 7))
+    file_with(@&again, 3, @bytes_of(100, 8))
+    commit(@&again)
+    assert key_table_block(@newest_state(@&again)) != table.block, "a new key table is named"
+    for i in 0..HELD_STATES
+        file_with(@&again, 10 + i, @bytes_of(100, 9))
+        commit(@&again)
+    let after: Vec<Finding> = sealed_findings(again.device().all())
+    assert after.len() == 0, "the damaged table is freed once no held state names it"
+    0
+
+# A device whose labels lag (device 1, returned to the state before the
+# newest) still holds the one good copy of the key table: the resilver that
+# brings it up to the newest state must not copy the damaged copy over it.
+[[test]]
+fn test_pool_sealed_a_resilver_keeps_the_only_good_key_table_copy() -> i32
+    var g = unlocked(sealed_set(2), 2)
+    let map: ChunkMap = g.device().chunk_map()
+    file_with(@&g, 2, @bytes_of(100, 7))
+    commit(@&g)
+    let before: Uberblock = newest_state(@&g)
+    let img: SimImage = g.device().device(1).sim.snapshot()
+    file_with(@&g, 3, @bytes_of(100, 8))
+    commit(@&g)
+    let after: Uberblock = newest_state(@&g)
+    assert key_table_block(@after) == key_table_block(@before), "one mount writes one key table"
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[1].sim.return_stale(@img)
+    let table: Laddr = Laddr { block: key_table_block(@after) }
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, 0, table, SEALED_BODY_BYTE)
+    var again = unlocked(devs, 3)
+    same(@contents(@&again, 3), @bytes_of(100, 8))
+    let healed: Vec<SimLabels> = again.close().close()
+    match key_table_read<SimLabels>(span_from_vec<SimLabels>(@healed), @after)
+        Ok(_) => pass
+        Err(why) =>
+            eprintln("key table: {why.message().as_view()}")
+            assert false, "the lagging side's copy of the key table still verifies"
+    0

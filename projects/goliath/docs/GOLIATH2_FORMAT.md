@@ -122,7 +122,8 @@ The uberblock is the root of one committed state. Its block is
 | 64 | 80 | root | the Edge (section 4) to the root tree |
 | 144 | 128 | device set | 16 × u64 |
 | 272 | 128 | bootstrap map | 8 × {device u64, block u64} |
-| 400 | 560 | reserved | zero |
+| 400 | 80 | key table | the Edge to the machine key's key table (section 12.1); zero for a plain pool |
+| 480 | 480 | reserved | zero |
 | 960 | 32 | hash | the pool hash, BLAKE3-256 |
 | 992 | 64 | signature | optional Ed25519 over the hash |
 
@@ -224,8 +225,10 @@ A page is *sealed* when its slot's key index, counter or tag is non-zero
 under the machine key named by the key index, with the counter as its
 nonce; the tag sits in the slot, so the page stays one block. The hash is
 over the ciphertext, so check and scrub verify a page without the key.
-Pages are written plain today, and `ChunkBitmap.load` refuses a sealed
-page (`Sealed`) rather than read ciphertext as bits.
+A pool with the encryption feature writes every page sealed under its
+space key (section 12.1); `ChunkBitmap.load` given the key opens a sealed
+page and refuses one whose tag does not verify (`Unsealed`), and given none
+refuses a sealed page (`Sealed`) rather than read ciphertext as bits.
 
 **The chunk table** (`src/chunk_table.ritz`). Until the chunk tree is
 built, a pool's chunk items live in one 4 KiB block that the uberblock's
@@ -254,9 +257,12 @@ held 252-byte items with no key fields, and G1's images are test images
 that are not migrated), and a header, item or tail that does not decode.
 A table whose key index, counter or tag is non-zero is sealed: bytes 80 to
 4,096 are ciphertext under the machine key, the header is plaintext and
-authenticated with them, and the hash is over the stored block. Tables are
-written plain today and `chunk_table_open` refuses a sealed one
-(`Sealed`). The table block is allocated in its chunk's bitmap like any
+authenticated with them, and the hash is over the stored block. The
+associated data is the 80-byte header with the hash and bytes 48 to 80
+zero, since those are filled in after sealing. A pool with the encryption
+feature writes its table sealed; `chunk_table_open` given the machine key
+opens it and refuses a tag that does not verify (`Key`), and given none
+refuses a sealed one (`Sealed`). The table block is allocated in its chunk's bitmap like any
 other block.
 
 **A pool's layout** (`src/pool.ritz`). Logical block n is block n of the
@@ -413,7 +419,7 @@ Header, integers little-endian:
 | 8 | 4 | body length, raw |
 | 12 | 4 | stored body length, on the device |
 | 16 | 1 | codec: `Raw` 0 or `Lz4` 1 |
-| 17 | 1 | flags, zero |
+| 17 | 1 | flags: bit 0 *encrypted* (section 12, F2) |
 | 18 | 2 | reserved, zero |
 | 20 | 12 | reserved, zero |
 
@@ -453,8 +459,11 @@ the header and stored body, `32 + stored_body_len` bytes.
 `decode_node_header` refuses a short block, a wrong magic, an unknown
 kind, a level of 8 or more, a count past 1024, a raw or stored body
 length past the node, an unknown codec, a `Raw` node whose two lengths
-differ, an `Lz4` node whose stored length exceeds its raw length, and any
-non-zero flag or reserved byte. `decode_node` additionally refuses a node
+differ (or, encrypted, a stored length other than the raw length, the
+16-byte tag and a 56-byte Ref copy per child of a branch), an `Lz4` node
+whose stored length exceeds its raw length, any flag other than bit 0, and
+any non-zero reserved byte. A node whose flag disagrees with its parent
+Ref's encrypted flag is refused (`BlockFault.Flag`). `decode_node` additionally refuses a node
 whose total length exceeds 16 KiB or runs past the bytes given, and a
 non-zero trailer reserved field. The reader refuses a child whose level is
 not exactly one below its parent's, or whose first key is below the
@@ -745,7 +754,8 @@ names it;
 each copy that did not is a finding, `PoolDevices.read_findings`, and is
 rewritten in place from the verified bytes before the next flush, at an
 address a committed state still holds; a commit flushes them all and
-writes the uberblock through `ring_commit`), and the space map (sealing a group
+writes the uberblock through `ring_commit`), and the space map
+(`src/pool_space.ritz`: sealing a group
 writes each changed bitmap page to its other slot and the table to a new
 block the uberblock's bootstrap entries name; the old table is freed like
 any block the group stopped reaching). The space map gives a block a
@@ -771,7 +781,13 @@ they held come back as free space in that commit. It holds, in the bitmaps it lo
 log blocks those states reach that the newest space map does not yet
 record ("The intent log" below). A state only some labels hold, the trace
 of a commit cut part way through step 5, is first written to every label
-(`ring_rewrite`).
+(`ring_rewrite`). A pool sealed under a machine key (section 12) mounts and rolls
+back the same way with the key (`pool_mount_sealed`, `pool_rollback_sealed`,
+`goliath2 rollback --key`). The key is checked against the newest chunk
+table before any tree is read, and the newest state's key table opens the
+older state. A read-only mount opens with that table alone and adds no
+entry. A rollback holds the newest state's key table until its commit,
+which writes a new one and frees the newest state's and the target's.
 
 ### The durability contract
 
@@ -1039,6 +1055,19 @@ what it has been shown not to do.
   refuses a damaged newest tree, and names the mirror device holding a
   damaged record.
 
+- **The machine key.** `test/test_pool_key.ritz` pins the key table's
+  layout and refusals, and seals and opens under each purpose's key, a
+  flipped byte, a flipped tag, another key and another purpose refused.
+  `test/test_pool_sealed.ritz` formats a pool under a machine key on
+  simulated devices: mount without the key is `NeedsKey` and with another
+  `KeyRefused`; a file written through it reaches no device in the clear,
+  reopens and checks clean with the key and `NeedsKey` without; counters
+  rise across commits and each mount writes under a new index; an entry no
+  block names is dropped; and a scrub repairs a mirror copy of a record of
+  a locked dataset. Sealed bitmap pages, chunk tables and nodes round-trip
+  and refuse a flipped ciphertext byte (hash) and a flipped tag (AEAD) in
+  `test_chunk_bitmap.ritz`, `test_chunk_table.ritz` and `test_tree_block.ritz`.
+
 - **Inline files over the groups.** `test/test_file_data.ritz` creates,
   writes, reads and truncates inline files through the groups and reads
   each result back from a copy of the device opened at its newest
@@ -1078,8 +1107,9 @@ document applies each. None is open.
 
 Proposal section 6.16 encrypts each block once, under its owner's key: pool
 metadata and the system dataset under the machine key, each user or shared
-dataset under its own master key. Nothing in sections 2 to 8 is encrypted
-yet. Each delta below is checked against what G1 already writes
+dataset under its own master key. K2 encrypts pool metadata and the system
+dataset under the machine key (F1 to F4, F7; section 12.1); the rest is
+plain until its card lands. Each delta below is checked against what G1 already writes
 (`src/label.ritz`, `uberblock.ritz`, `ref.ritz`, `node.ritz`,
 `chunk.ritz`, `chunk_table.ritz`, `chunk_bitmap.ritz`). Each delta's card
 fixes its byte layout and changes this page, the decoder and its layout
@@ -1096,8 +1126,81 @@ test in the same commit (section 10).
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and at most 11 items. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the ciphertext and a 16-byte tag, and the hash covers the stored bytes. | Yes. The block header stays plain; K2 fixes where the key index and the tag go | K2 #6004 |
 
-Until K2 seals them, a sealed bitmap page or chunk table is refused
-(`SpaceError.Sealed`, `TableError.Sealed`), and no writer sets the
-encryption feature bit. The chunk table holds at most 11 chunks; the
-chunk tree replaces it, and takes its encryption from the Ref (F1, F2),
-before a pool past that size ships.
+The chunk table holds at most 11 chunks; the chunk tree replaces it, and
+takes its encryption from the Ref (F1, F2), before a pool past that size
+ships.
+
+### 12.1 The machine key
+
+A pool formatted with a machine key (`pool_format_sealed`, `goliath2 format
+--key FILE`) sets incompatible feature bit 0 in its labels. Mount, check and
+dump refuse it without the key (`MountError.NeedsKey`, `PoolError.NeedsKey`)
+and take it with one (`pool_open_sealed`, `pool_check_sealed`,
+`pool_dump_sealed`, `--key FILE`); a key that does not open the chunk
+table is `MountError.KeyRefused`.
+
+**The key table** (F4, `src/pool_key.ritz`) is one plain block, integers
+little-endian, named and hashed by the uberblock's key table Edge (F3):
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | magic `0x32544B47` (`GKT2`) |
+| 4 | 2 | version, 1 |
+| 6 | 2 | entry count, at most 170 |
+| 8 | 8 | reserved, zero |
+| 16 | 24 × count | entries: key index u32, master key generation u32, salt [16]u8 |
+
+The block is zero past the last entry. `key_table_decode` refuses a wrong
+magic or version, a count past the block, a non-zero reserved field or
+tail, a zero index and indices that do not strictly increase.
+
+**Keys.** Entry i's key for a purpose is HKDF-SHA256 with the entry's
+salt, the 32-byte machine key as input key material and the purpose as
+info: `goliath2 node` for tree nodes, `goliath2 space` for bitmap pages
+and the chunk table, `goliath2 data` for the system dataset's records.
+Blocks are sealed with ChaCha20-Poly1305 under that key; the nonce is the
+Ref's or slot's counter, u64 little-endian, then four zero bytes. The
+associated data is a node's 32-byte header, the chunk table's header
+(section 3), and nothing for a bitmap page or a record, whose hash is held
+by an authenticated parent.
+
+**Copies.** A block is sealed once, and every copy its chunk keeps (a
+Mirror's devices, a Dup chunk's two stripes, section 3) holds the same
+ciphertext. The key table is read before the chunk table that says where
+a block's copies are, since that table opens only with the keys it holds,
+so its copies are found by the layout the pool was formatted with
+(`format_map`: the label's geometry, which no commit moves). The mount
+takes the first copy that hashes to the Edge; `pool_check` verifies each
+copy (`Finding.KeyTableCopy`). A damaged copy is not repaired in place:
+the next mount that writes names a new table, and the damaged one is freed
+once no held state names it. Because the ciphertext is the same on every
+copy, the resilver of a lagging device (`pool_copies.ritz`) copies sealed
+blocks as raw bytes, needing no key. It leaves alone a key table whose
+copy did not verify in the copy it resilvers from, since the lagging
+device's copy may be the only good one.
+
+**Nonces never repeat.** Each mount that writes adds an entry with a salt
+from the system's random source and seals everything under that new index,
+its counters starting at 1 and spent before each seal. Its key table goes
+out with its first commit. Within a mount a counter is never spent twice,
+retried commits included. A mount cut short before its first commit leaves
+its index out of the committed table, so the next mount takes that index
+and counts from 1 again; its new salt makes the index name a new key, so no
+(key, nonce) pair seals two plaintexts. When it
+adds its entry, a mount drops every entry no block it reaches names: the
+Refs of the held states' nodes and records and the chunk table's bitmap
+slots. The 170 entries bound the mounts whose blocks are still reachable,
+not the mounts over the pool's life.
+
+**Scrub without the key.** A Ref hashes the stored bytes, the ciphertext,
+so `pool_check` and `scrub_records` (`src/scrub.ritz`) verify every copy
+of a record whose key they do not hold, and a scrub rewrites a damaged copy
+from one that verifies. A Groups whose data key is not loaded
+(`load_data_key(None)`) is locked: a sealed record reads as
+`FileError.Sealed` and a write is refused (`KeyError.Locked`).
+
+**No intent log yet.** Intent log records are written in the clear until
+F8 seals them, so `volume_open_logged` refuses a pool that seals its
+records (`VolumeError.LogUnsealed`) rather than write a file's bytes and
+names through the log, and a sealed pool's changes reach the device only
+by commits.

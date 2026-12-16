@@ -21,7 +21,7 @@
 #            8   body length       u32   (raw)
 #            12  stored body length u32  (on the device)
 #            16  codec             u8    (Raw or Lz4)
-#            17  flags             u8    (zero)
+#            17  flags             u8    (bit 0: encrypted)
 #            18  reserved          u16   (zero)
 #            20  reserved          12 x u8 (zero)
 #   body     32  stored_body_length bytes
@@ -31,8 +31,10 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
-import goliath.format { FormatError, NODE_SIZE, MAX_HEIGHT, format_fits, format_transfer, format_zero }
-import goliath.ref { Codec, PLACE_SIZE }
+import goliath.format {
+    FormatError, NODE_SIZE, MAX_HEIGHT, TAG_LEN, format_fits, format_transfer, format_zero
+}
+import goliath.ref { Codec, PLACE_SIZE, REF_SIZE }
 
 pub const NODE_MAGIC: u32 = 0x324E4C47
 pub const NODE_HEADER_LEN: i64 = 32
@@ -54,6 +56,12 @@ pub const NODE_TRAILER_ADDR_IN: i64 = 0
 pub const NODE_TRAILER_HASH_IN: i64 = 8
 pub const NODE_TRAILER_RESERVED_IN: i64 = 24
 
+# Header flag bit 0: the stored body is the ciphertext of the items, the
+# 16-byte AEAD tag, and a plaintext copy of each Ref the items hold (one
+# per item of a branch, none in a leaf), so a walk without the key can still
+# follow the tree (format section 12, F2).
+pub const NODE_FLAG_ENCRYPTED: u8 = 1
+
 # The tree a node belongs to. The object index is a hint tree (5.6).
 pub enum TreeKind: u8
     Root = 1
@@ -69,6 +77,7 @@ pub struct NodeHeader
     body_len: u32
     stored_body_len: u32
     codec: Codec
+    encrypted: bool         # flag bit 0: the stored body is sealed
 
 # A decoded node: the envelope's header and views of its body and Places,
 # plus the trailer's own address and 128-bit check. The views point into the
@@ -87,6 +96,11 @@ pub fn node_trailer_offset(h: @NodeHeader) -> i64
 # The node's whole length, header through trailer.
 pub fn node_total_len(h: @NodeHeader) -> i64
     node_trailer_offset(h) + NODE_TRAILER_LEN
+
+# The bytes an encrypted node stores past its raw body: the tag and a copy
+# of each Ref of a branch's items.
+pub fn node_seal_overhead(level: u8, count: i64) -> i64
+    if level == 0 then TAG_LEN else TAG_LEN + count * REF_SIZE
 
 # The largest body a node can hold, with no Places.
 pub fn node_max_body_len() -> i64
@@ -117,15 +131,19 @@ pub fn decode_node_header(block: [u8]) -> Result<NodeHeader, FormatError>
     let codec: Codec = match Codec.from(block[NODE_CODEC_OFF])
         Some(c) => c
         None => return Err(FormatError.BadCodec(block[NODE_CODEC_OFF]))
+    let flags: u8 = block[NODE_FLAGS_OFF]
+    if (flags & ~NODE_FLAG_ENCRYPTED) != 0
+        return Err(FormatError.Reserved)
+    let encrypted: bool = flags == NODE_FLAG_ENCRYPTED
+    let extra: i64 = if encrypted then node_seal_overhead(level, count as i64) else 0
+    let stored: i64 = stored_body_len as i64
     match codec
         Raw =>
-            if stored_body_len != body_len
+            if stored != body_len as i64 + extra
                 return Err(FormatError.BadLength(stored_body_len))
         Lz4 =>
-            if stored_body_len > body_len
+            if stored > body_len as i64 + extra
                 return Err(FormatError.BadLength(stored_body_len))
-    if block[NODE_FLAGS_OFF] != 0
-        return Err(FormatError.Reserved)
     if endian_read_u16_le(block, NODE_RESERVED_OFF) != 0
         return Err(FormatError.Reserved)
     for i in 0..12
@@ -138,6 +156,7 @@ pub fn decode_node_header(block: [u8]) -> Result<NodeHeader, FormatError>
         body_len: body_len,
         stored_body_len: stored_body_len,
         codec: codec,
+        encrypted: encrypted,
     })
 
 # Decode a whole node: header, body, Places and trailer. The body and Places
@@ -195,7 +214,7 @@ pub fn encode_node(
     endian_write_u32_le(out, NODE_BODY_LEN_OFF, h.body_len)
     endian_write_u32_le(out, NODE_STORED_BODY_LEN_OFF, h.stored_body_len)
     out[NODE_CODEC_OFF] = h.codec as u8
-    out[NODE_FLAGS_OFF] = 0
+    out[NODE_FLAGS_OFF] = if h.encrypted then NODE_FLAG_ENCRYPTED else 0
     endian_write_u16_le(out, NODE_RESERVED_OFF, 0)
     format_transfer(out, NODE_BODY_OFF, body, 0, body.len)?
     let places_at: i64 = NODE_BODY_OFF + body.len

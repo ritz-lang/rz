@@ -31,6 +31,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { HashId }
+import goliath.format { FormatError }
 import goliath.ref { Edge, Laddr }
 import goliath.chunk { ChunkUse }
 import goliath.chunk_bitmap { SpaceError }
@@ -38,9 +39,10 @@ import goliath.chunk_table { TableError }
 import goliath.node { TreeKind }
 import goliath.tree {
     Tree, NodeId, Item, NodeStore, StoreError, TreeError, PlaceError, NODE_BLOCKS, tree_new,
-    tree_open, tree_get, tree_insert, tree_remove, tree_seek, tree_write_node, gang_header_any,
-    gang_header_write
+    tree_open, tree_reload, tree_get, tree_insert, tree_remove, tree_seek, tree_write_node,
+    gang_header_any, gang_header_write
 }
+import goliath.pool_key { KeyError, Sealer, SealTag }
 import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES }
 
 # Groups between a free and the reuse of the block.
@@ -55,7 +57,7 @@ pub const GROUP_INTERVAL_NS: i64 = 5000000000
 # A group closes once this many bytes of keys and values have changed.
 pub const DIRTY_LIMIT: i64 = 64 * 1024 * 1024
 
-# The length of the run a SpaceSeal retires: the table it replaces.
+# The length of each run a SpaceSeal retires: a table it replaces.
 pub const SEAL_RETIRED_BLOCKS: u64 = 1
 
 # A run of blocks to give back.
@@ -72,12 +74,18 @@ pub struct SpaceBlock
 pub struct SpaceSeal
     blocks: Vec<SpaceBlock>
     table: Option<Laddr>        # the block the group's uberblock names, if any
-    retired: Option<Laddr>      # a block (SEAL_RETIRED_BLOCKS) the group stops reaching
+    keys: Option<Edge>          # a new key table for the uberblock to name, if any
+    retired: Vec<Laddr>         # blocks (SEAL_RETIRED_BLOCKS each) the group stops reaching
 
 impl SpaceSeal
     # A seal that writes nothing: a space map kept only in memory.
     pub fn nothing() -> SpaceSeal
-        SpaceSeal { blocks: vec_new<SpaceBlock>(), table: None, retired: None }
+        SpaceSeal {
+            blocks: vec_new<SpaceBlock>(),
+            table: None,
+            keys: None,
+            retired: vec_new<Laddr>(),
+        }
 
 # Where node blocks come from and go back to: the chunk bitmaps, or a
 # test's table. `alloc` gives `blocks` contiguous free blocks for a block
@@ -113,7 +121,8 @@ pub trait RecordStore
 
 # What makes a group durable: a flush, the space map's blocks, and the
 # write of the uberblock that names the group's root and, when the space map
-# keeps one, its table.
+# keeps them, its table and its key table. A None keeps what the last
+# uberblock named.
 pub trait RootSink
     fn flush(self: @&Self) -> Result<(), StoreError>
     fn write_block(self: @&Self, at: Laddr, from: [u8]) -> Result<(), StoreError>
@@ -122,6 +131,7 @@ pub trait RootSink
         txg: u64,
         root: @Edge,
         table: Option<Laddr>,
+        keys: Option<Edge>,
     ) -> Result<(), StoreError>
 
 # Why a group operation did not complete.
@@ -131,6 +141,7 @@ pub enum TxgError
     NoSpace                 # no free run for a dirty node or the space map's table
     Space(SpaceError)       # the space map could not record the group
     Table(TableError)       # nor encode its chunk table
+    Keys(FormatError)       # nor encode its key table
     Gang(Laddr, GangError)  # the gang header there does not verify: its runs are unknown
     Busy                    # a quiesced group has not synced yet
     Idle                    # no group is quiesced
@@ -255,6 +266,18 @@ pub struct Groups<D, A>
     poisoned: bool
     read_only: bool
     locked: bool            # the tree is wiped; only `unlock` reads it again
+    data: DataKey
+
+# How a file record was written: as it is, or sealed under the data key.
+pub enum Sealing
+    Plain
+    Sealed(SealTag)
+
+# The key a Groups seals and opens file records with.
+enum DataKey
+    Plain                   # a pool without a machine key: records as they are
+    Sealed(Sealer)
+    Locked                  # records are sealed, and the key is not loaded
 
 # A volume with an empty tree whose first group is 1. Nothing is on the
 # device until the first sync.
@@ -275,6 +298,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         poisoned: false,
         read_only: false,
         locked: false,
+        data: DataKey.Plain,
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -285,8 +309,32 @@ pub fn groups_open<D: NodeStore + RootSink, A: Space>(
     hash: HashId,
     last: Committed,
 ) -> Result<Groups<D, A>, TxgError>
+    groups_open_under(dev, space, kind, hash, last, None, DataKey.Plain)
+
+# `groups_open` for a pool under the machine key: its tree's nodes are
+# sealed and opened with `node`, its file records with `data`.
+pub fn groups_open_sealed<D: NodeStore + RootSink, A: Space>(
+    dev: D,
+    space: A,
+    kind: TreeKind,
+    hash: HashId,
+    last: Committed,
+    node: Sealer,
+    data: Sealer,
+) -> Result<Groups<D, A>, TxgError>
+    groups_open_under(dev, space, kind, hash, last, Some(node), DataKey.Sealed(data))
+
+fn groups_open_under<D: NodeStore + RootSink, A: Space>(
+    dev: D,
+    space: A,
+    kind: TreeKind,
+    hash: HashId,
+    last: Committed,
+    node: Option<Sealer>,
+    data: DataKey,
+) -> Result<Groups<D, A>, TxgError>
     var device: D = dev
-    let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1)
+    let tree: Tree = match tree_open(@&device, kind, hash, last.root, last.txg + 1, node)
         Ok(t) => t
         Err(e) => return Err(TxgError.Tree(e))
     Ok(Groups {
@@ -300,6 +348,7 @@ pub fn groups_open<D: NodeStore + RootSink, A: Space>(
         poisoned: false,
         read_only: false,
         locked: false,
+        data: data,
     })
 
 impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
@@ -312,6 +361,38 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # for a commit.
     pub fn is_read_only(self: @Groups<D, A>) -> bool
         self.read_only
+
+    # True when file records are sealed: under a key, or locked without one.
+    pub fn seals_data(self: @Groups<D, A>) -> bool
+        match @self.data
+            DataKey.Plain => false
+            DataKey.Sealed(_) => true
+            DataKey.Locked => true
+
+    # Seal a file record's `pt` into `ct` under the data key: Plain for a
+    # plain pool, whose records are written as they are, and Locked when the
+    # key is not loaded.
+    pub fn seal_data(self: @&Groups<D, A>, pt: [u8], ct: [u8]) -> Result<Sealing, KeyError>
+        match @&self.data
+            DataKey.Plain => Ok(Sealing.Plain)
+            DataKey.Sealed(k) => Ok(Sealing.Sealed(k.seal("", pt, ct)?))
+            DataKey.Locked => Err(KeyError.Locked)
+
+    # Open a sealed record's `ct` into `pt` under the key `tag` names:
+    # Locked when no data key is loaded, NoEntry on a plain pool, which
+    # holds no key.
+    pub fn open_data(self: @Groups<D, A>, tag: @SealTag, ct: [u8], pt: [u8]) -> Result<(), KeyError>
+        match @self.data
+            DataKey.Sealed(k) => k.open(tag, "", ct, pt)
+            DataKey.Plain => Err(KeyError.NoEntry(tag.key_index))
+            DataKey.Locked => Err(KeyError.Locked)
+
+    # Seal and open file records with `data` from now on, or, with None,
+    # lock them: a sealed record then neither reads nor is written.
+    pub fn load_data_key(self: @&Groups<D, A>, data: Option<Sealer>)
+        self.data = match data
+            Some(k) => DataKey.Sealed(k)
+            None => DataKey.Locked
 
     # The group changes go to.
     pub fn open_txg(self: @Groups<D, A>) -> u64
@@ -487,8 +568,8 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
         let last: Committed = match self.last
             Some(c) => c
             None => unreachable("lock refuses groups that never committed")
-        match tree_open(@&self.dev, self.tree.kind, self.tree.hash, last.root, last.txg + 1)
-            Ok(t) => self.tree = t
+        match tree_reload(@&self.tree, @&self.dev, last.root, last.txg + 1)
+            Ok(_) => pass
             Err(e) => return Err(TxgError.Tree(e))
         self.locked = false
         Ok(())
@@ -533,11 +614,10 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             match self.dev.write_block(block.at, block.bytes[0..block.bytes.len()])
                 Ok(_) => pass
                 Err(e) => return Err(TxgError.Store(e))
-        match sealed.retired
-            Some(at) => self.free_made_in(frozen.txg, at, SEAL_RETIRED_BLOCKS)
-            None => pass
+        for i in 0..sealed.retired.len()
+            self.free_made_in(frozen.txg, sealed.retired[i], SEAL_RETIRED_BLOCKS)
         self.flushed()?
-        match self.dev.commit_root(frozen.txg, @root, sealed.table)
+        match self.dev.commit_root(frozen.txg, @root, sealed.table, sealed.keys)
             Ok(_) => pass
             Err(e) => return Err(TxgError.Store(e))
         self.flushed()?

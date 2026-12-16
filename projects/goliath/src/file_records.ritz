@@ -15,9 +15,12 @@ import ritzlib.int_ops { checked_add, checked_mul }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import cryptosec.hash { hash_256 }
-import goliath.format { FormatError, Hash256, BLOCK_SIZE, HASH_LEN, hash256_zero }
-import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, edge_encode, edge_decode }
+import goliath.format { FormatError, Hash256, BLOCK_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
+import goliath.ref {
+    Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, FLAG_ENCRYPTED, edge_encode, edge_decode
+}
 import goliath.chunk { ChunkUse }
+import goliath.pool_key { KeyError, SealTag }
 import goliath.record {
     ExtentKey, RecordMeta, KIND_EXTENT, EXTENT_KEY_SIZE, EXTENT_KEY_INDEX_OFF, extent_key_encode,
     extent_key_decode, record_check, record_decode, record_blocks, record_matches
@@ -26,8 +29,8 @@ import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read,
 import goliath.gang { GangHeader }
 import goliath.damage { Damage, DamageWhy, damage_note, damage_clear }
 import goliath.txg {
-    Groups, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, Placed, place_alloc,
-    place_release, txg_place_error
+    Groups, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, Placed, Sealing,
+    place_alloc, place_release, txg_place_error
 }
 
 # The largest file size: every offset and record bound below it, and one
@@ -47,6 +50,10 @@ pub enum FileError
     Store(StoreError)       # the device refused a record's read or write
     Format(FormatError)     # a stored item, or one to store, does not decode
     Txg(TxgError)
+    Sealed(u64)             # the record at this index is sealed, and its key is not loaded
+    Key(u64, KeyError)      # the record at this index did not seal or open under its key
+    Plain(u64)              # the record at this index is plain where its dataset is sealed
+    Seal(KeyError)          # a record to write did not seal
 
 # The Extent key of record `index` of inode `ino`.
 fn extent_key(ino: u64, index: u64) -> Result<[17]u8, FileError>
@@ -95,7 +102,7 @@ struct FailedRecord
 # Why copy `copy` of the record `want` names, read into `blocks`, is not
 # believed; None when its `stored` bytes, a view into `blocks`, hash to
 # `want`.
-fn record_copy_fault<D: NodeStore + RecordStore>(
+pub fn record_copy_fault<D: NodeStore + RecordStore>(
     dev: @&D,
     copy: i64,
     at: Laddr,
@@ -162,9 +169,7 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
             None =>
                 for i in 0..failed.len()
                     dev.record_copy_failed(failed[i].copy, at, failed[i].why, Some(blocks))
-                for i in 0..meta.logical_len
-                    into[i] = stored[i]
-                return Ok(())
+                return record_unseal(g, @edge.want, index, stored, into[0..meta.logical_len])
     for i in 0..failed.len()
         dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
     let offset: u64 = match checked_mul<u64>(index, r as u64)
@@ -181,6 +186,38 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
     match damage_note(g, @lost)
         Ok(_) => Err(FileError.Damaged(lost))
         Err(te) => Err(FileError.Txg(te))
+
+# The plaintext of a verified record's `stored` bytes, into `into` (its
+# logical length): the bytes themselves for a plain record, or the
+# ciphertext opened under the data key with the tag that follows it.
+fn record_unseal<D: NodeStore + RootSink + RecordStore, A: Space>(
+    g: @&Groups<D, A>,
+    want: @Ref,
+    index: u64,
+    stored: [u8],
+    into: [u8],
+) -> Result<(), FileError>
+    let n: i64 = into.len
+    if (want.flags & FLAG_ENCRYPTED) == 0
+        if g.seals_data()
+            return Err(FileError.Plain(index))
+        if stored.len < n
+            return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
+        for i in 0..n
+            into[i] = stored[i]
+        return Ok(())
+    if stored.len != n + TAG_LEN
+        return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
+    var tag: [16]u8 = [0; 16]
+    for i in 0..TAG_LEN
+        tag[i] = stored[n + i]
+    let named: SealTag = SealTag { key_index: want.key_index, counter: want.counter, tag: tag }
+    match g.open_data(@named, stored[0..n], into)
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                KeyError.Locked => Err(FileError.Sealed(index))
+                _ => Err(FileError.Key(index, why))
 
 # Read copy `copy` of the record blocks `at` names into `into`: one run,
 # or each piece of a gang in order behind that copy's header.
@@ -237,16 +274,28 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
         len -= 1
     if len == 0
         return Ok(None)
-    let blocks: u64 = blocks_for(len) as u64
+    let sealed: bool = g.seals_data()
+    let stored: i64 = if sealed then len + TAG_LEN else len
+    let blocks: u64 = blocks_for(stored) as u64
     let alg: u8 = g.hash_id() as u8
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks as i64 * BLOCK_SIZE)
+    var tag: SealTag = SealTag.plain()
+    match g.seal_data(data[0..len], buf[0..len])
+        Ok(how) =>
+            match how
+                Sealing.Sealed(t) =>
+                    tag = t
+                    for i in 0..TAG_LEN
+                        buf.set(len + i, tag.tag[i])
+                Sealing.Plain =>
+                    for i in 0..len
+                        buf.set(i, data[i])
+        Err(why) => return Err(FileError.Seal(why))
     let placed: Placed = match place_alloc(g.space(), blocks, alg, ChunkUse.Data)
         Some(p) => p
         None => return Err(FileError.NoSpace)
-    var buf: Vec<u8> = vec_zeroed<u8>(blocks as i64 * BLOCK_SIZE)
-    for i in 0..len
-        buf.set(i, data[i])
     var digest: [32]u8 = [0; 32]
-    match hash_256(alg, buf[0..len], @digest)
+    match hash_256(alg, buf[0..stored], @digest)
         Ok(_) => pass
         Err(_) =>
             place_release(g.space(), @placed, blocks)
@@ -266,13 +315,13 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     let edge: Edge = Edge {
         want: Ref {
             hash: hash,
-            stored_len: len as u32,
+            stored_len: stored as u32,
             logical_len: len as u32,
             codec: Codec.Raw,
             hash_alg: alg,
-            flags: 0,
-            key_index: 0,
-            counter: 0,
+            flags: if sealed then FLAG_ENCRYPTED else 0,
+            key_index: tag.key_index,
+            counter: tag.counter,
         },
         hint: Place { at: placed.address(), born: txg, written: txg },
     }

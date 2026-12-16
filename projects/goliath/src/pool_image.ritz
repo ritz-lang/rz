@@ -2,26 +2,33 @@
 #
 # Opens the images and hands them to goliath.pool. `image_format` creates
 # its file at the size asked for; check and dump open theirs read-only, so
-# neither can change the pool they report on.
+# neither can change the pool they report on. A pool sealed under a machine
+# key is used with it: every tool takes the key, Some for a sealed pool, and
+# a mount draws its key table salt from the host's random source.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_with_cap, string_from }
 import ritzlib.strview { StrView }
 import goliath.image_device { ImageDevice, Access }
-import goliath.pool { PoolError, FormatOptions, pool_format }
-import goliath.pool_check { Finding, pool_check }
-import goliath.pool_dump { DumpPart, pool_dump }
+import goliath.pool { PoolError, FormatOptions, pool_format, pool_format_sealed }
+import goliath.pool_check { Finding, pool_check, pool_check_sealed }
+import goliath.pool_dump { DumpPart, pool_dump, pool_dump_sealed }
 import goliath.pool_mount {
-    PoolDevices, PoolSpace, MountError, MountMode, pool_open, pool_mount, pool_rollback
+    PoolDevices, MountError, MountMode, Mounted, pool_open, pool_open_sealed, pool_mount,
+    pool_mount_sealed, pool_rollback, pool_rollback_sealed
 }
+import goliath.pool_space { PoolSpace }
+import goliath.pool_key { MachineKey, MACHINE_KEY_LEN }
 import goliath.txg { Groups, Space, RootSink, RecordStore }
 import goliath.tree { NodeStore }
 import goliath.g1_disk { G1Disk, g1_device }
 import goliath.block_store { block_store_load, block_store_save }
-import ritzlib.fd { Fd, fd_open, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC }
 import goliath.blob_store { MemoryBlobStore }
 import goliath.error { ErrorCode }
 import goliath.hosted { memory_store_new }
@@ -42,6 +49,8 @@ pub enum ImageError
     Import(ImportError)         # the import stopped
     Damaged(u64)                # the file asked for is lost from this byte on its devices
     NotReadOnly                 # the pool mounts read-write: there is nothing to roll back
+    KeyFile(i64)                # the key file's length, read up to MACHINE_KEY_LEN + 1
+    Random(Errno)               # the host gave no randomness for a salt
 
 impl ImageError
     # One line naming why the tool stopped.
@@ -66,6 +75,13 @@ impl ImageError
                     ImportError.Volume(_) => format_into(@&out, "the pool refused an entry")
                     ImportError.Unknown(_) => format_into(@&out, "the image holds an entry of an unknown kind")
                     ImportError.Namespace(_) => format_into(@&out, "the namespace refused an entry")
+            ImageError.KeyFile(n) =>
+                if n > MACHINE_KEY_LEN
+                    format_into(@&out, "the key file holds more than {MACHINE_KEY_LEN} bytes")
+                else
+                    format_into(@&out, "the key file holds {n} bytes, not {MACHINE_KEY_LEN}")
+            ImageError.Random(why) =>
+                format_into(@&out, "no randomness for a key salt (errno {why.code()})")
         out
 
 # Why a path of an open tree did not resolve, as a tool prints it.
@@ -94,6 +110,7 @@ fn path_fault(why: VolumeError) -> StrView
         VolumeError.NoKey => "the dataset has no key"
         VolumeError.Keyed => "the dataset already has a key"
         VolumeError.KeyLoaded => "the dataset's key is already loaded"
+        VolumeError.LogUnsealed => "a sealed pool's intent log cannot be sealed yet"
 
 fn pool_step<T>(r: Result<T, PoolError>) -> Result<T, ImageError>
     match r
@@ -108,31 +125,92 @@ fn open_all(paths: [StrView]) -> Result<Vec<ImageDevice>, ImageError>
             Err(why) => return Err(ImageError.File(why))
     Ok(devs)
 
+# The machine key in the file at `path`: exactly MACHINE_KEY_LEN bytes.
+pub fn machine_key_load(path: StrView) -> Result<MachineKey, ImageError>
+    var fd: Fd = match fd_open(path, O_RDONLY + O_CLOEXEC, 0)
+        Ok(f) => f
+        Err(why) => return Err(ImageError.File(why))
+    defer fd.close()
+    var buf: [33]u8 = [0; 33]
+    let bytes: [u8] = @buf
+    let read: Result<i64, Errno> = fd.read_full(bytes)
+    let key: Option<MachineKey> = match read
+        Ok(n) =>
+            if n == MACHINE_KEY_LEN then MachineKey.from_bytes(bytes[0..MACHINE_KEY_LEN]) else None
+        Err(_) => None
+    bytes.secure_zero()
+    match key
+        Some(k) => Ok(k)
+        None =>
+            match read
+                Ok(n) => Err(ImageError.KeyFile(n))
+                Err(why) => Err(ImageError.File(why))
+
+# A salt for a new key table entry, from the host's random source.
+fn fresh_salt() -> Result<[16]u8, ImageError>
+    var salt: [16]u8 = [0; 16]
+    match random_fill(@salt)
+        Ok(_) => Ok(salt)
+        Err(why) => Err(ImageError.Random(why))
+
 # A new pool of `bytes`-byte devices at `paths`, one image or the two of a
-# Mirror(2), replacing any file there.
-pub fn image_format(paths: [StrView], bytes: i64, opts: @FormatOptions) -> Result<(), ImageError>
+# Mirror(2), replacing any file there; sealed under `key` when it is Some.
+pub fn image_format(
+    paths: [StrView],
+    bytes: i64,
+    opts: @FormatOptions,
+    key: Option<@MachineKey>,
+) -> Result<(), ImageError>
     var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
     for path in paths
         match ImageDevice.create(path, bytes)
             Ok(dev) => devs.push(dev)
             Err(why) => return Err(ImageError.File(why))
-    match pool_format<ImageDevice>(span_from_vec<ImageDevice>(@devs), opts)
-        Ok(_) => Ok(())
-        Err(why) => Err(ImageError.Pool(why))
+    let set: [ImageDevice] = span_from_vec<ImageDevice>(@devs)
+    match key
+        Some(k) => pool_step(pool_format_sealed<ImageDevice>(set, opts, k, fresh_salt()?))
+        None => pool_step(pool_format<ImageDevice>(set, opts))
 
 # Every fault on the pool whose devices are the images at `paths`.
-pub fn image_check(paths: [StrView]) -> Result<Vec<Finding>, ImageError>
+pub fn image_check(paths: [StrView], key: Option<@MachineKey>) -> Result<Vec<Finding>, ImageError>
     let devs: Vec<ImageDevice> = open_all(paths)?
-    pool_step(pool_check<ImageDevice>(span_from_vec<ImageDevice>(@devs)))
+    let set: [ImageDevice] = span_from_vec<ImageDevice>(@devs)
+    match key
+        Some(k) => pool_step(pool_check_sealed<ImageDevice>(set, k))
+        None => pool_step(pool_check<ImageDevice>(set))
 
 # The dump of `part` of the pool whose devices are the images at `paths`.
-pub fn image_dump(paths: [StrView], part: DumpPart) -> Result<String, ImageError>
+pub fn image_dump(
+    paths: [StrView],
+    part: DumpPart,
+    key: Option<@MachineKey>
+) -> Result<String, ImageError>
     let devs: Vec<ImageDevice> = open_all(paths)?
-    pool_step(pool_dump<ImageDevice>(span_from_vec<ImageDevice>(@devs), part))
+    let set: [ImageDevice] = span_from_vec<ImageDevice>(@devs)
+    match key
+        Some(k) => pool_step(pool_dump_sealed<ImageDevice>(set, part, k))
+        None => pool_step(pool_dump<ImageDevice>(set, part))
+
+# The pool on `devs` opened, with `key` for a sealed one.
+fn mount(
+    devs: Vec<ImageDevice>,
+    key: Option<@MachineKey>,
+) -> Result<Groups<PoolDevices<ImageDevice>, PoolSpace>, ImageError>
+    let opened = match key
+        Some(k) => pool_open_sealed<ImageDevice>(devs, k, fresh_salt()?)
+        None => pool_open<ImageDevice>(devs)
+    match opened
+        Ok(g) => Ok(g)
+        Err(why) => Err(ImageError.Mount(why))
 
 # Import the Goliath 1 image file at `source` into the empty, formatted pool
 # whose devices are the images at `paths`. `now` stamps the pool's root.
-pub fn image_import(source: StrView, paths: [StrView], now: i64) -> Result<Imported, ImageError>
+pub fn image_import(
+    source: StrView,
+    paths: [StrView],
+    now: i64,
+    key: Option<@MachineKey>,
+) -> Result<Imported, ImageError>
     var disk: G1Disk = match G1Disk.open(source)
         Ok(d) => d
         Err(why) => return Err(ImageError.File(why))
@@ -148,9 +226,7 @@ pub fn image_import(source: StrView, paths: [StrView], now: i64) -> Result<Impor
         match ImageDevice.open(path, Access.ReadWrite)
             Ok(d) => devs.push(d)
             Err(why) => return Err(ImageError.File(why))
-    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
-        Ok(g) => g
-        Err(why) => return Err(ImageError.Mount(why))
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = mount(devs, key)?
     var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, now)
         Ok(v) => v
         Err(why) => return Err(ImageError.Volume(why))
@@ -182,38 +258,29 @@ fn list_below<D: NodeStore + RootSink + RecordStore, A: Space>(
 
 # Every path of the directory tree of the pool at `paths`, depth first, a
 # directory's ending in a slash. The images are opened read-only.
-pub fn image_list(paths: [StrView]) -> Result<Vec<String>, ImageError>
-    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
-    for path in paths
-        match ImageDevice.open(path, Access.ReadOnly)
-            Ok(d) => devs.push(d)
-            Err(why) => return Err(ImageError.File(why))
-    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
-        Ok(g) => g
-        Err(why) => return Err(ImageError.Mount(why))
-    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = match Volume.open(groups, 0)
-        Ok(v) => v
-        Err(why) => return Err(ImageError.Volume(why))
+pub fn image_list(paths: [StrView], key: Option<@MachineKey>) -> Result<Vec<String>, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
     var out: Vec<String> = vec_new<String>()
     list_below(@&volume, "/", @&out)?
     Ok(out)
 
-fn open_volume(paths: [StrView]) -> Result<Volume<PoolDevices<ImageDevice>, PoolSpace>, ImageError>
-    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
-    for path in paths
-        match ImageDevice.open(path, Access.ReadOnly)
-            Ok(d) => devs.push(d)
-            Err(why) => return Err(ImageError.File(why))
-    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = match pool_open<ImageDevice>(devs)
-        Ok(g) => g
-        Err(why) => return Err(ImageError.Mount(why))
+fn open_volume(
+    paths: [StrView],
+    key: Option<@MachineKey>,
+) -> Result<Volume<PoolDevices<ImageDevice>, PoolSpace>, ImageError>
+    let devs: Vec<ImageDevice> = open_all(paths)?
+    let groups: Groups<PoolDevices<ImageDevice>, PoolSpace> = mount(devs, key)?
     match Volume.open(groups, 0)
         Ok(v) => Ok(v)
         Err(why) => Err(ImageError.Volume(why))
 
 # The bytes of the file at `path` in the pool at `paths`, opened read-only.
-pub fn image_cat(paths: [StrView], path: StrView) -> Result<Vec<u8>, ImageError>
-    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths)?
+pub fn image_cat(
+    paths: [StrView],
+    path: StrView,
+    key: Option<@MachineKey>
+) -> Result<Vec<u8>, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
     match volume.read(path)
         Ok(data) => Ok(data)
         Err(why) =>
@@ -223,8 +290,11 @@ pub fn image_cat(paths: [StrView], path: StrView) -> Result<Vec<u8>, ImageError>
 
 # Every damaged range the pool at `paths` records, each named by its file's
 # path. The images are opened read-only.
-pub fn image_damage(paths: [StrView]) -> Result<Vec<DamagedPath>, ImageError>
-    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths)?
+pub fn image_damage(
+    paths: [StrView],
+    key: Option<@MachineKey>,
+) -> Result<Vec<DamagedPath>, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
     match volume.damage()
         Ok(found) => Ok(found)
         Err(why) => Err(ImageError.Volume(why))
@@ -232,8 +302,13 @@ pub fn image_damage(paths: [StrView]) -> Result<Vec<DamagedPath>, ImageError>
 # The pool at `paths` as a Goliath 1 image file of `bytes` bytes at `target`:
 # the way back to a kernel that has no Goliath 2. Modification times of
 # directories are not carried (Goliath 1 keeps none).
-pub fn image_export_g1(paths: [StrView], target: StrView, bytes: i64) -> Result<Imported, ImageError>
-    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths)?
+pub fn image_export_g1(
+    paths: [StrView],
+    target: StrView,
+    bytes: i64,
+    key: Option<@MachineKey>,
+) -> Result<Imported, ImageError>
+    var volume: Volume<PoolDevices<ImageDevice>, PoolSpace> = open_volume(paths, key)?
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
     let done: Imported = match load_namespace(@&volume, @ns)
@@ -261,14 +336,18 @@ pub struct Rolled
     at: u64
 
 # Return a pool that mounts read-only, its newest state damaged, to
-# read-write at the state it mounted (docs/GOLIATH2_FORMAT.md 5.2).
-pub fn image_rollback(paths: [StrView]) -> Result<Rolled, ImageError>
+# read-write at the state it mounted (docs/GOLIATH2_FORMAT.md 5.2), with
+# `key` for a sealed one.
+pub fn image_rollback(paths: [StrView], key: Option<@MachineKey>) -> Result<Rolled, ImageError>
     var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
     for path in paths
         match ImageDevice.open(path, Access.ReadWrite)
             Ok(d) => devs.push(d)
             Err(why) => return Err(ImageError.File(why))
-    let mounted = match pool_mount<ImageDevice>(devs)
+    let opened = match key
+        Some(k) => pool_mount_sealed<ImageDevice>(devs, k, fresh_salt()?)
+        None => pool_mount<ImageDevice>(devs)
+    let mounted: Mounted<ImageDevice> = match opened
         Ok(m) => m
         Err(why) => return Err(ImageError.Mount(why))
     match mounted.mode
@@ -278,7 +357,10 @@ pub fn image_rollback(paths: [StrView]) -> Result<Rolled, ImageError>
         Some(c) => c.txg
         None => return Err(ImageError.NotReadOnly)
     let back: Vec<ImageDevice> = mounted.groups.close().close()
-    let rolled = match pool_rollback<ImageDevice>(back, to)
+    let back_to = match key
+        Some(k) => pool_rollback_sealed<ImageDevice>(back, to, k, fresh_salt()?)
+        None => pool_rollback<ImageDevice>(back, to)
+    let rolled = match back_to
         Ok(g) => g
         Err(why) => return Err(ImageError.Mount(why))
     match rolled.last_committed()

@@ -167,6 +167,25 @@ else
 fi
 # A damaged first state has no earlier one to mount: nothing to roll back to.
 expect g2_rollback_none nonzero 'damaged'        -- "$G2" rollback "$TMP/pool.img"
+
+# A pool sealed under a machine key: format, check, dump and ls take the
+# key; without it check and ls say the pool is sealed, and another key
+# does not open it.
+head -c 32 /dev/urandom > "$TMP/machine.key"
+head -c 32 /dev/urandom > "$TMP/other.key"
+head -c 31 /dev/urandom > "$TMP/short.key"
+expect g2_key_format 0       ''                 -- "$G2" format "$TMP/sealed.img" --size 20M --key "$TMP/machine.key"
+expect g2_key_check  0       ''                 -- "$G2" check "$TMP/sealed.img" --key "$TMP/machine.key"
+expect g2_key_dump   0       '^  node [0-9]+ level 0' -- "$G2" dump "$TMP/sealed.img" --tree --key "$TMP/machine.key"
+expect g2_key_ls     0       '^$'               -- "$G2" --key "$TMP/machine.key" ls "$TMP/sealed.img"
+expect g2_key_needed nonzero 'machine key'      -- "$G2" check "$TMP/sealed.img"
+expect g2_key_ls_no  nonzero 'machine key'      -- "$G2" ls "$TMP/sealed.img"
+expect g2_key_wrong  nonzero 'does not open'    -- "$G2" ls "$TMP/sealed.img" --key "$TMP/other.key"
+expect g2_key_short  nonzero '31 bytes'         -- "$G2" check "$TMP/sealed.img" --key "$TMP/short.key"
+expect g2_key_none   nonzero '--key takes'      -- "$G2" check "$TMP/sealed.img" --key
+expect g2_key_plain  nonzero 'not sealed'       -- "$G2" check "$TMP/pool2.img" --key "$TMP/machine.key"
+expect g2_key_damage 0       '^$'               -- "$G2" damage "$TMP/sealed.img" --key "$TMP/machine.key"
+expect g2_key_rollback nonzero 'nothing to roll back' -- "$G2" rollback "$TMP/sealed.img" --key "$TMP/machine.key"
 # A Mirror(2) pool of two images: clean, then one flipped byte in the second
 # image's root node is named on device 1.
 expect g2_mirror_format 0    ''                 -- "$G2" format "$TMP/m0.img" "$TMP/m1.img" --size 20M

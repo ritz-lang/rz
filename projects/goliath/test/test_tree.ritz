@@ -11,14 +11,16 @@ import goliath.node { TreeKind }
 import goliath.tree_body { TREE_KEY_MAX, leaf_value_max, encode_leaf_item }
 import ritzlib.result { Result }
 import goliath.format { NODE_SIZE }
-import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE }
+import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, FLAG_ENCRYPTED }
 import goliath.node { NodeHeader }
-import goliath.tree_block { node_seal }
+import goliath.tree_block { BlockFault, node_seal }
+import goliath.pool_key { MachineKey, KeyTable, KeyPurpose, PoolKeys, Sealer }
 import goliath.tree {
     Tree, Item, NodeId, TreeError, NodeStore, NODE_BLOCKS, tree_new, tree_get, tree_insert,
     tree_remove, tree_seek, tree_write_node, tree_open
 }
 import test.support.tree_disk { TreeDisk, NODE_AREA, tree_disk_new, disk_end }
+import test.support.sealers { reader_of }
 
 const SCRAMBLE: u64 = 7919
 
@@ -360,8 +362,12 @@ fn open_sealed(disk: @&TreeDisk, level: u8, count: i64, body: @Vec<u8>) -> Resul
         body_len: body.len() as u32,
         stored_body_len: body.len() as u32,
         codec: Codec.Raw,
+        encrypted: false,
     }
-    let want: Ref = match node_seal(HashId.Blake3, @h, view(body), view(@places), at, view(@block))
+    let out: [u8] = view(@block)
+    let no_copies: [u8] = out[0..0]
+    let sealed = node_seal(HashId.Blake3, @h, view(body), no_copies, view(@places), at, out, None)
+    let want: Ref = match sealed
         Ok(r) => r
         Err(_) =>
             assert false, "seal"
@@ -371,7 +377,7 @@ fn open_sealed(disk: @&TreeDisk, level: u8, count: i64, body: @Vec<u8>) -> Resul
         Err(_) =>
             assert false, "write"
     let root: Edge = Edge { want: want, hint: written_at(NODE_AREA) }
-    tree_open(disk, TreeKind.Dataset, HashId.Blake3, root, 2)
+    tree_open(disk, TreeKind.Dataset, HashId.Blake3, root, 2, None)
 
 [[test]]
 fn test_tree_open_refuses_items_out_of_order() -> i32
@@ -421,7 +427,7 @@ fn test_tree_open_refuses_an_empty_branch_root() -> i32
 fn test_tree_open_refuses_an_address_off_the_device() -> i32
     var disk: TreeDisk = tree_disk_new()
     let root: Edge = Edge { want: Ref { stored_len: 100 }, hint: written_at(disk_end()) }
-    match tree_open(@&disk, TreeKind.Dataset, HashId.Blake3, root, 2)
+    match tree_open(@&disk, TreeKind.Dataset, HashId.Blake3, root, 2, None)
         Ok(_) =>
             assert false, "nothing is there"
         Err(e) =>
@@ -435,4 +441,61 @@ fn test_tree_open_refuses_an_address_off_the_device() -> i32
                             assert false, "OutOfRange"
                 _ =>
                     assert false, "Store"
+    0
+
+fn machine_master() -> MachineKey
+    MachineKey.new([0x5A; 32])
+
+# The node sealer of a pool's first mount under machine_master().
+[[test_helper]]
+fn node_keys(table: @&KeyTable) -> Sealer
+    let master: MachineKey = machine_master()
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(@master, @empty, [0x11; 16])
+        Ok(k) =>
+            *table = k.table.clone()
+            k.node
+        Err(_) =>
+            assert false, "an empty table takes an entry"
+            unreachable("asserted")
+
+[[test]]
+fn test_tree_sealed_writes_and_reopens_under_the_machine_key() -> i32
+    var table: KeyTable = KeyTable.new()
+    var t: Tree = fresh()
+    t.seal_under(node_keys(@&table))
+    var disk: TreeDisk = tree_disk_new()
+    let n: u64 = 1200
+    for i in 0..n
+        put(@&t, @&disk, scrambled(i, n), 300)
+    assert t.height() >= 1, "branches, whose items carry Ref copies"
+    write_all(@&t, @&disk, 1, NODE_AREA)
+    let root: Edge = match t.edge_of(t.root())
+        Some(e) => e
+        None =>
+            assert false, "the root was written"
+            unreachable("asserted")
+    assert (root.want.flags & FLAG_ENCRYPTED) != 0, "the root's Ref names a key"
+    let master: MachineKey = machine_master()
+    let reader: Sealer = reader_of(@master, @table, KeyPurpose.Node)
+    var disk2: TreeDisk = disk
+    match tree_open(@&disk2, TreeKind.Dataset, HashId.Blake3, root, 2, Some(reader))
+        Ok(back) =>
+            var opened: Tree = back
+            for i in 0..n
+                assert holds(@&opened, @&disk2, i, 300), "every key reads back through sealed nodes"
+        Err(_) =>
+            assert false, "the machine key opens the tree"
+    match tree_open(@&disk2, TreeKind.Dataset, HashId.Blake3, root, 2, None)
+        Ok(_) =>
+            assert false, "no key, no tree"
+        Err(why) =>
+            match why
+                Damaged(_, fault) =>
+                    match fault
+                        Sealed => pass
+                        _ =>
+                            assert false, "Sealed"
+                _ =>
+                    assert false, "Damaged"
     0

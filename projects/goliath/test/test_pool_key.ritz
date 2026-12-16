@@ -1,0 +1,431 @@
+# The machine key, its key table and the sealers derived from it
+# (docs/GOLIATH2_FORMAT.md section 12, F4). The offsets are normative.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.endian { endian_write_u32_le }
+import goliath.format { FormatError, BLOCK_SIZE }
+import goliath.pool_key {
+    MachineKey, KeyTable, KeyError, KeyPurpose, Sealer, SealTag, PoolKeys, MACHINE_KEY_GENERATION,
+    KEY_TABLE_MAGIC_OFF,
+    KEY_TABLE_VERSION_OFF, KEY_TABLE_COUNT_OFF, KEY_TABLE_RESERVED_OFF, KEY_TABLE_ENTRIES_OFF,
+    KEY_ENTRY_SIZE, MAX_KEY_ENTRIES, key_table_decode
+}
+import test.support.sealers { reader_of }
+
+fn key_of(seed: u8) -> MachineKey
+    var bytes: [32]u8 = [0; 32]
+    for i in 0..32
+        bytes[i] = seed +% (i as u8)
+    MachineKey.new(bytes)
+
+fn salt_of(seed: u8) -> [16]u8
+    var salt: [16]u8 = [0; 16]
+    for i in 0..16
+        salt[i] = seed +% (3 * i as u8)
+    salt
+
+# The keys of a pool's first writing mount under `master`.
+[[test_helper]]
+fn first_keys(master: @MachineKey) -> PoolKeys
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(master, @empty, salt_of(7))
+        Ok(k) => k
+        Err(_) =>
+            assert false, "an empty table takes an entry"
+            unreachable("asserted")
+
+fn text_of(n: i64) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(n)
+    for i in 0..n
+        v.set(i, (i % 251) as u8)
+    v
+
+[[test]]
+fn test_key_table_layout_is_normative() -> i32
+    assert KEY_TABLE_MAGIC_OFF == 0, "magic"
+    assert KEY_TABLE_VERSION_OFF == 4, "version"
+    assert KEY_TABLE_COUNT_OFF == 6, "count"
+    assert KEY_TABLE_RESERVED_OFF == 8, "reserved"
+    assert KEY_TABLE_ENTRIES_OFF == 16, "entries"
+    assert KEY_ENTRY_SIZE == 24, "index, generation, salt"
+    assert MAX_KEY_ENTRIES == 170, "170 entries fit a block"
+    0
+
+[[test]]
+fn test_key_table_round_trips() -> i32
+    var table: KeyTable = KeyTable.new()
+    match table.add(salt_of(1))
+        Ok(i) =>
+            assert i == 1, "the first index is 1"
+        Err(_) =>
+            assert false, "add"
+    match table.add(salt_of(2))
+        Ok(i) =>
+            assert i == 2, "indices increase"
+        Err(_) =>
+            assert false, "add"
+    let indices: Vec<u32> = table.indices()
+    assert indices.len() == 2, "every index"
+    assert indices[0] == 1 and indices[1] == 2, "in order"
+    var block: [4096]u8 = [0; 4096]
+    match table.encode(@block)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    assert block[0] == 'G' and block[1] == 'K' and block[2] == 'T' and block[3] == '2', "GKT2"
+    match key_table_decode(@block)
+        Ok(back) =>
+            assert back.len() == 2, "both entries"
+            match back.entry(2)
+                Some(e) =>
+                    assert e.salt[5] == salt_of(2)[5], "the salt"
+                    assert e.generation == 1, "generation 1"
+                None =>
+                    assert false, "entry 2"
+        Err(_) =>
+            assert false, "decode"
+    0
+
+[[test]]
+fn test_key_table_decode_refuses_bad_entries() -> i32
+    var table: KeyTable = KeyTable.new()
+    match table.add(salt_of(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "add"
+    match table.add(salt_of(2))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "add"
+    var block: [4096]u8 = [0; 4096]
+    match table.encode(@block)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "encode"
+    var zero_index: [4096]u8 = block
+    endian_write_u32_le(@zero_index, KEY_TABLE_ENTRIES_OFF, 0)
+    match key_table_decode(@zero_index)
+        Ok(_) =>
+            assert false, "index 0 marks a plain block and is never an entry"
+        Err(e) =>
+            match e
+                BadKey => pass
+                _ =>
+                    assert false, "index 0 marks a plain block and is never an entry"
+    var backwards: [4096]u8 = block
+    endian_write_u32_le(@backwards, KEY_TABLE_ENTRIES_OFF + KEY_ENTRY_SIZE, 1)
+    match key_table_decode(@backwards)
+        Ok(_) =>
+            assert false, "indices strictly increase"
+        Err(e) =>
+            match e
+                BadKey => pass
+                _ =>
+                    assert false, "indices strictly increase"
+    var tail: [4096]u8 = block
+    tail[BLOCK_SIZE - 1] = 1
+    match key_table_decode(@tail)
+        Ok(_) =>
+            assert false, "the block is zero past the entries"
+        Err(e) =>
+            match e
+                Reserved => pass
+                _ =>
+                    assert false, "the block is zero past the entries"
+    var magic: [4096]u8 = block
+    magic[0] = 0
+    match key_table_decode(@magic)
+        Ok(_) =>
+            assert false, "magic"
+        Err(e) =>
+            match e
+                BadMagic => pass
+                _ =>
+                    assert false, "magic"
+    0
+
+[[test]]
+fn test_key_table_is_full_at_its_limit() -> i32
+    var table: KeyTable = KeyTable.new()
+    for i in 0..MAX_KEY_ENTRIES
+        match table.add(salt_of(i as u8))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "below the limit"
+    match table.add(salt_of(0))
+        Ok(_) =>
+            assert false, "one past the limit"
+        Err(e) =>
+            match e
+                TableFull => pass
+                _ =>
+                    assert false, "one past the limit"
+    0
+
+[[test]]
+fn test_sealer_round_trips_and_spends_a_counter_per_seal() -> i32
+    let master: MachineKey = key_of(1)
+    var keys: PoolKeys = first_keys(@master)
+    let text: Vec<u8> = text_of(4096)
+    let pt: [u8] = text[0..4096]
+    var a: Vec<u8> = vec_zeroed<u8>(4096)
+    var b: Vec<u8> = vec_zeroed<u8>(4096)
+    let first: SealTag = match keys.space.seal("aad", pt, a[0..4096])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    let second: SealTag = match keys.space.seal("aad", pt, b[0..4096])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    assert first.key_index == 1, "the mount's entry"
+    assert first.counter == 1, "counters start at 1"
+    assert second.counter == 2, "every seal takes the next counter"
+    var differ: bool = false
+    for i in 0..4096
+        if a[i] != b[i]
+            differ = true
+    assert differ, "one plaintext under two nonces gives two ciphertexts"
+    let reader: Sealer = reader_of(@master, @keys.table, KeyPurpose.Space)
+    var back: Vec<u8> = vec_zeroed<u8>(4096)
+    match reader.open(@second, "aad", b[0..4096], back[0..4096])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "open"
+    for i in 0..4096
+        assert back[i] == text[i], "the plaintext"
+    0
+
+[[test]]
+fn test_sealer_refuses_a_flipped_byte_a_flipped_tag_and_another_key() -> i32
+    let master: MachineKey = key_of(1)
+    var keys: PoolKeys = first_keys(@master)
+    let text: Vec<u8> = text_of(64)
+    var ct: Vec<u8> = vec_zeroed<u8>(64)
+    let sealed: SealTag = match keys.node.seal("", text[0..64], ct[0..64])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    var pt: Vec<u8> = vec_zeroed<u8>(64)
+    ct.set(10, ct[10] ^ 1)
+    match keys.node.open(@sealed, "", ct[0..64], pt[0..64])
+        Ok(_) =>
+            assert false, "a flipped ciphertext byte"
+        Err(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "a flipped ciphertext byte"
+    ct.set(10, ct[10] ^ 1)
+    var bad_tag: SealTag = sealed
+    bad_tag.tag[0] = bad_tag.tag[0] ^ 0x80
+    match keys.node.open(@bad_tag, "", ct[0..64], pt[0..64])
+        Ok(_) =>
+            assert false, "a flipped tag"
+        Err(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "a flipped tag"
+    let other: MachineKey = key_of(2)
+    let stranger: Sealer = reader_of(@other, @keys.table, KeyPurpose.Node)
+    match stranger.open(@sealed, "", ct[0..64], pt[0..64])
+        Ok(_) =>
+            assert false, "another machine key"
+        Err(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "another machine key"
+    let data: Sealer = reader_of(@master, @keys.table, KeyPurpose.Data)
+    match data.open(@sealed, "", ct[0..64], pt[0..64])
+        Ok(_) =>
+            assert false, "a node is not opened with the data key"
+        Err(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "a node is not opened with the data key"
+    match keys.node.open(@sealed, "", ct[0..64], pt[0..64])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the untouched block still opens"
+    0
+
+[[test]]
+fn test_sealer_reader_cannot_seal_and_names_a_missing_entry() -> i32
+    let master: MachineKey = key_of(1)
+    let keys: PoolKeys = first_keys(@master)
+    var reader: Sealer = reader_of(@master, @keys.table, KeyPurpose.Node)
+    var out: [8]u8 = [0; 8]
+    let pt: [8]u8 = [1; 8]
+    match reader.seal("", @pt, @out)
+        Ok(_) =>
+            assert false, "a reader draws no counter"
+        Err(e) =>
+            match e
+                ReadOnly => pass
+                _ =>
+                    assert false, "a reader draws no counter"
+    var unknown: SealTag = SealTag.plain()
+    unknown.key_index = 9
+    unknown.counter = 1
+    match reader.open(@unknown, "", @pt, @out)
+        Ok(_) =>
+            assert false, "an index the table lacks"
+        Err(e) =>
+            match e
+                NoEntry(got) =>
+                    assert got == 9, "an index the table lacks"
+                _ =>
+                    assert false, "an index the table lacks"
+    0
+
+[[test]]
+fn test_a_second_mount_writes_under_a_new_entry() -> i32
+    let master: MachineKey = key_of(1)
+    let first: PoolKeys = first_keys(@master)
+    match PoolKeys.new(@master, @first.table, salt_of(7))
+        Ok(second) =>
+            assert second.node.key_index() == 2, "the next index"
+            assert second.table.len() == 2, "the first entry stays"
+        Err(_) =>
+            assert false, "a second mount"
+    0
+
+# Buffers of unequal length are named Length, apart from Refused, so a
+# caller tells its own mistake from a forged block.
+[[test]]
+fn test_sealer_names_unequal_buffers_apart_from_a_forgery() -> i32
+    let master: MachineKey = key_of(1)
+    var keys: PoolKeys = first_keys(@master)
+    let text: Vec<u8> = text_of(64)
+    var ct: Vec<u8> = vec_zeroed<u8>(64)
+    let sealed: SealTag = match keys.node.seal("", text[0..64], ct[0..64])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    var short: Vec<u8> = vec_zeroed<u8>(63)
+    match keys.node.open(@sealed, "", ct[0..64], short[0..63])
+        Ok(_) =>
+            assert false, "a plaintext buffer one byte short"
+        Err(e) =>
+            match e
+                Length(n) =>
+                    assert n == 63, "the plaintext buffer's length"
+                _ =>
+                    assert false, "Length"
+    0
+
+# The keys of a mount of a pool whose key table is `table`, writing under `salt`.
+[[test_helper]]
+fn mount_keys(master: @MachineKey, table: @KeyTable, salt: [16]u8) -> PoolKeys
+    match PoolKeys.new(master, table, salt)
+        Ok(k) => k
+        Err(_) =>
+            assert false, "a writing mount"
+            unreachable("asserted")
+
+# A mount cut short before its first commit leaves its index out of the
+# committed table, so the next mount takes the same index and counters from
+# 1 again. Its new salt makes that index name a new key: the same plaintext
+# at the same (key index, counter) seals to other bytes.
+[[test]]
+fn test_a_reused_index_under_a_new_salt_names_a_new_key() -> i32
+    let master: MachineKey = key_of(1)
+    let empty: KeyTable = KeyTable.new()
+    var cut: PoolKeys = mount_keys(@master, @empty, salt_of(7))
+    var next: PoolKeys = mount_keys(@master, @empty, salt_of(8))
+    let text: Vec<u8> = text_of(64)
+    var a: Vec<u8> = vec_zeroed<u8>(64)
+    var b: Vec<u8> = vec_zeroed<u8>(64)
+    let first: SealTag = match cut.node.seal("", text[0..64], a[0..64])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    let again: SealTag = match next.node.seal("", text[0..64], b[0..64])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    assert first.key_index == again.key_index, "the index recurs"
+    assert first.counter == again.counter, "and so does the counter"
+    var differ: bool = false
+    for i in 0..64
+        if a[i] != b[i]
+            differ = true
+    assert differ, "the new salt derives a new key"
+    0
+
+[[test]]
+fn test_pool_keys_reader_opens_every_purpose_and_seals_nothing() -> i32
+    let master: MachineKey = key_of(1)
+    var writer: PoolKeys = first_keys(@master)
+    let reader: PoolKeys = match PoolKeys.reader(@master, @writer.table)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "a reader's keys are allocated"
+            return 1
+    let pt: [8]u8 = [3; 8]
+    var ct: [8]u8 = [0; 8]
+    var back: [8]u8 = [0; 8]
+    match writer.space.seal("", @pt, @ct)
+        Ok(tag) =>
+            assert reader.space.open(@tag, "", @ct, @back).is_ok(), "the space key opens"
+            assert back[0] == 3, "the plaintext"
+            assert reader.node.open(@tag, "", @ct, @back).is_err(), "the node key does not"
+        Err(_) =>
+            assert false, "seal"
+    assert reader.data.key_index() == 0, "a reader seals under no index"
+    assert reader.table.len() == 1, "the table it read"
+    0
+
+[[test]]
+fn test_sealer_refuses_an_entry_of_another_master_key_generation() -> i32
+    let master: MachineKey = key_of(1)
+    let keys: PoolKeys = first_keys(@master)
+    var table: KeyTable = keys.table.clone()
+    match table.add(salt_of(8))
+        Ok(i) =>
+            assert i == 2, "a second entry"
+        Err(_) =>
+            assert false, "add"
+    table.entries[1].generation = MACHINE_KEY_GENERATION + 1
+    match Sealer.writer(@master, @table, KeyPurpose.Node, 2)
+        Ok(_) =>
+            assert false, "no writer under a generation not held"
+        Err(e) =>
+            match e
+                Generation(g) =>
+                    assert g == MACHINE_KEY_GENERATION + 1, "names the generation"
+                _ =>
+                    assert false, "Generation"
+    let reader: Sealer = reader_of(@master, @table, KeyPurpose.Node)
+    var named: SealTag = SealTag.plain()
+    named.key_index = 2
+    named.counter = 1
+    let ct: [8]u8 = [1; 8]
+    var pt: [8]u8 = [0; 8]
+    match reader.open(@named, "", @ct, @pt)
+        Ok(_) =>
+            assert false, "nothing opens under a generation not held"
+        Err(e) =>
+            match e
+                Generation(_) => pass
+                _ =>
+                    assert false, "Generation"
+    0
+
+# A mount on the kernel's boot stack carries its keys through every frame
+# it moves a group or a space map through: each sealer's keys live on the
+# heap, so carrying a pool's keys costs a few words.
+[[test]]
+fn test_pool_keys_are_handles_not_the_keys() -> i32
+    assert sizeof(Sealer) <= 8, "a Sealer keeps its keys off the stack"
+    assert sizeof(PoolKeys) <= 64, "the pool's keys: a table and three handles"
+    0

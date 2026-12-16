@@ -13,14 +13,18 @@
 # name and records that page's txg and pool hash (BLAKE3-256) in the item.
 # A load believes a slot only when its hash is the one the item holds; when
 # no slot matches, the chunk's bitmap is rebuilt from the runs the trees
-# reach, and `check` compares a bitmap with those runs. Pages are written
-# plain; a load refuses a page the item marks sealed under a key rather
-# than read ciphertext as bits.
+# reach, and `check` compares a bitmap with those runs.
+#
+# A pool under the machine key seals each page in place: the block is the
+# ciphertext of the bits, and the item's slot names the key index, the
+# counter (the nonce) and the AEAD tag. The hash is over the ciphertext, so
+# a page is matched to its slot without the key. A load given no key refuses
+# a sealed page rather than read ciphertext as bits.
 #
 # A free here is immediate. Deferring it three groups (invariant I1) is the
 # commit's job: it frees a run when the group three after the free commits.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
@@ -28,6 +32,7 @@ import cryptosec.hash { HashError, hash_256 }
 import goliath.format { BLOCK_SIZE, HASH_LEN, Hash256, hash256_zero }
 import goliath.chunk { ChunkItem, BitmapPage, MAX_BITMAP_PAGES }
 import goliath.ref { HASH_ALG_DEFAULT }
+import goliath.pool_key { KeyError, Sealer, SealTag }
 
 pub const BITS_PER_PAGE: i64 = BLOCK_SIZE * 8
 pub const MAX_CHUNK_BLOCKS: i64 = MAX_BITMAP_PAGES * BITS_PER_PAGE
@@ -54,7 +59,9 @@ pub enum SpaceError
     NoPage(i64)             # the chunk has no such page
     BadBuffer(i64)          # a buffer of this length is not the size required
     Stale(i64)              # neither slot of this page hashes to the item's
-    Sealed(i64)             # this page is ciphertext under a key
+    Sealed(i64)             # this page is ciphertext under a key, and no key was given
+    Unsealed(i64, KeyError) # this page did not open under the machine key
+    Plain(i64)              # this page is plain where the machine key requires it sealed
     Summary                 # the item's counts disagree with its pages
     Leaked(i64)             # allocated in the bitmap, reached by no run
     Unrecorded(i64)         # reached by a run, free in the bitmap
@@ -142,26 +149,55 @@ impl ChunkBitmap
     # The bitmap a commit left in `header`, the chunk's first
     # bitmap_header_blocks(blocks) blocks, believed only where a slot hashes
     # to what `item` records and only when `item`'s counts describe it.
-    # Stale names a page to rebuild from the trees.
+    # Stale names a page to rebuild from the trees. With `keys` a sealed
+    # page is opened with them, Unsealed names one whose tag does not
+    # verify and Plain a page that is not sealed; without, Sealed names a
+    # sealed page.
     pub fn load(
         blocks: i64,
         item: @ChunkItem,
         header: [u8],
+        keys: Option<@Sealer>,
     ) -> Result<ChunkBitmap, SpaceError>
         var bm = ChunkBitmap.blank(blocks)?
         if header.len != bitmap_header_blocks(blocks) * BLOCK_SIZE
             return Err(SpaceError.BadBuffer(header.len))
         if item.bitmap_page_count as i64 != bm.pages
             return Err(SpaceError.Summary)
+        var plain: Vec<u8> = vec_new<u8>()
+        if keys.is_some()
+            plain = vec_zeroed<u8>(BLOCK_SIZE)
+            if plain.len() != BLOCK_SIZE
+                return Err(SpaceError.NoMemory)
+        let opened: [u8] = plain[0..plain.len()]
         for p in 0..bm.pages
-            if item.bitmap_pages[p].is_sealed()
-                return Err(SpaceError.Sealed(p))
+            let sealed: bool = item.bitmap_pages[p].is_sealed()
+            match keys
+                Some(_) =>
+                    if not sealed
+                        return Err(SpaceError.Plain(p))
+                None =>
+                    if sealed
+                        return Err(SpaceError.Sealed(p))
             let slot: BitmapSlot = match bm.matching_slot(item, header, p)?
                 Some(s) => s
                 None => return Err(SpaceError.Stale(p))
             let at: i64 = slot.block(p, bm.pages) * BLOCK_SIZE
+            let stored: [u8] = header.slice(at, at + BLOCK_SIZE)
+            let bits: [u8] = match keys
+                Some(k) =>
+                    let page: @BitmapPage = @item.bitmap_pages[p]
+                    let named: SealTag = SealTag {
+                        key_index: page.key_index,
+                        counter: page.counter,
+                        tag: page.tag,
+                    }
+                    match k.open(@named, "", stored, opened)
+                        Ok(_) => opened
+                        Err(why) => return Err(SpaceError.Unsealed(p, why))
+                None => stored
             for w in 0..WORDS_PER_PAGE
-                let word: u64 = endian_read_u64_le(header, at + w * WORD_BYTES)
+                let word: u64 = endian_read_u64_le(bits, w * WORD_BYTES)
                 bm.words.set(p * WORDS_PER_PAGE + w, word)
             bm.next[p] = slot.other()
             bm.dirty[p] = false
@@ -260,21 +296,43 @@ impl ChunkBitmap
     # Encode `page` into `out`, one block, and record it in `item`: the
     # page's txg and hash, and the chunk's page count and free summary. The
     # result is the chunk-relative block `out` must be written to before the
-    # uberblock naming `item` is.
+    # uberblock naming `item` is. With `keys`, `out` is the page sealed
+    # under them, which spends a counter, and the slot names the seal.
     pub fn commit_page(
         self: @&ChunkBitmap,
         page: i64,
         txg: u64,
         item: @&ChunkItem,
         out: [u8],
+        keys: Option<@&Sealer>,
     ) -> Result<i64, SpaceError>
         if page < 0 or page >= self.pages
             return Err(SpaceError.NoPage(page))
         if out.len != BLOCK_SIZE
             return Err(SpaceError.BadBuffer(out.len))
-        for w in 0..WORDS_PER_PAGE
-            endian_write_u64_le(out, w * WORD_BYTES, self.words.get(page * WORDS_PER_PAGE + w))
-        item.bitmap_pages[page] = BitmapPage.plain(txg, page_hash(out)?)
+        let first_word: i64 = page * WORDS_PER_PAGE
+        match keys
+            Some(k) =>
+                var plain: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+                if plain.len() != BLOCK_SIZE
+                    return Err(SpaceError.NoMemory)
+                let bits: [u8] = plain[0..BLOCK_SIZE]
+                for w in 0..WORDS_PER_PAGE
+                    endian_write_u64_le(bits, w * WORD_BYTES, self.words.get(first_word + w))
+                let sealed: SealTag = match k.seal("", bits, out)
+                    Ok(s) => s
+                    Err(why) => return Err(SpaceError.Unsealed(page, why))
+                item.bitmap_pages[page] = BitmapPage {
+                    txg: txg,
+                    key_index: sealed.key_index,
+                    counter: sealed.counter,
+                    hash: page_hash(out)?,
+                    tag: sealed.tag,
+                }
+            None =>
+                for w in 0..WORDS_PER_PAGE
+                    endian_write_u64_le(out, w * WORD_BYTES, self.words.get(first_word + w))
+                item.bitmap_pages[page] = BitmapPage.plain(txg, page_hash(out)?)
         item.bitmap_page_count = self.pages as u16
         item.free_blocks = self.free as u64
         item.largest_free_run = self.largest_free_run() as u64

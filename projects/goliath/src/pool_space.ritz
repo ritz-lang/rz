@@ -1,0 +1,217 @@
+# pool_space: the allocation state of an open pool (docs/GOLIATH2_FORMAT.md
+# section 3): each chunk's bitmap and the chunk table that records them, as
+# the Space a Groups allocates from and seals at each commit. In a sealed
+# pool the seal also writes the mount's key table once (section 12.1).
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.chunk { ChunkItem, ChunkUse }
+import goliath.chunk_map { ChunkMap }
+import goliath.chunk_bitmap { ChunkBitmap, SpaceError }
+import goliath.chunk_table { ChunkTable }
+import goliath.txg { Space, SpaceSeal, SpaceBlock, FreeRun, TxgError }
+import goliath.pool { key_table_edge }
+import goliath.pool_key { KeyTable, Sealer }
+
+# The space map's share of a sealed pool's keys.
+pub struct SpaceKeys
+    sealer: Sealer              # seals bitmap pages and the chunk table
+    table: KeyTable             # the key table with this mount's entry
+    at: Option<Laddr>           # the key table block the newest state names
+    written: bool               # `table` is in a block a seal wrote
+
+# This mount's key table, encoded into the block a seal writes it to.
+struct KeyTableWrite
+    block: SpaceBlock
+    edge: Edge                  # what the uberblock names it by
+    retired: Option<Laddr>      # the key table block it replaces
+
+impl SpaceKeys
+    # Encode the key table into a block at `at`, written in group `txg`, and
+    # note it as the newest: the block it replaces is retired.
+    fn table_write(self: @&SpaceKeys, at: Laddr, txg: u64) -> Result<KeyTableWrite, TxgError>
+        var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        let edge: Edge = match key_table_edge(@self.table, at, txg, block[0..BLOCK_SIZE])
+            Ok(e) => e
+            Err(why) => return Err(TxgError.Keys(why))
+        let retired: Option<Laddr> = self.at
+        self.at = Some(at)
+        self.written = true
+        let written: SpaceBlock = SpaceBlock { at: at, bytes: block }
+        Ok(KeyTableWrite { block: written, edge: edge, retired: retired })
+
+# The sealer `keys` seals bitmap pages and the chunk table with; None for
+# a plain pool.
+fn writing(keys: @&Option<SpaceKeys>) -> Option<@&Sealer>
+    match @&*keys
+        Some(k) => Some(@&k.sealer)
+        None => None
+
+# The allocation state of an open pool: each chunk's bitmap, the table that
+# records them, and where the newest table is. A block goes to a chunk of
+# its own use where one has room, and to another where none does; a
+# metadata block placed in a Data chunk is flagged for migration back.
+pub struct PoolSpace
+    chunk_blocks: i64
+    bitmaps: Vec<ChunkBitmap>
+    table: ChunkTable
+    table_at: Option<Laddr>     # None after a rollback, until the first seal
+    fault: Option<SpaceError>   # a release the bitmaps refused; the next seal fails with it
+    migrating: Vec<Laddr>       # metadata blocks in a Data chunk, still allocated
+    keys: Option<SpaceKeys>     # None for a plain pool
+
+# True for a use whose blocks belong in a metadata chunk.
+fn is_meta(purpose: ChunkUse) -> bool
+    match purpose
+        ChunkUse.Meta | ChunkUse.System | ChunkUse.Log => true
+        ChunkUse.Data => false
+
+impl PoolSpace
+    # The pool block chunk `c` starts at.
+    pub fn chunk_start(self: @PoolSpace, c: i64) -> i64
+        self.table.items[c].stripes[0].block as i64
+
+    # The chunk holding block `b`, if any.
+    fn chunk_of(self: @PoolSpace, b: i64) -> Option<i64>
+        for c in 0..self.bitmaps.len()
+            let start: i64 = self.chunk_start(c)
+            if b >= start and b < start + self.chunk_blocks
+                return Some(c)
+        None
+
+    # Hold the run at `at`: the blocks of it not yet allocated become so.
+    pub fn hold(self: @&PoolSpace, at: Laddr, blocks: u64) -> Result<(), SpaceError>
+        let b: i64 = at.block as i64
+        match self.chunk_of(b)
+            Some(c) => self.bitmaps[c].hold(b - self.chunk_start(c), blocks as i64)
+            None => Err(SpaceError.OutOfRange(b))
+
+    # Free blocks across every chunk.
+    pub fn free_blocks(self: @PoolSpace) -> i64
+        var n: i64 = 0
+        for c in 0..self.bitmaps.len()
+            n += self.bitmaps[c].free_blocks()
+        n
+
+    # The chunk items of the newest state, chunk 0 first.
+    pub fn chunks(self: @PoolSpace) -> [ChunkItem]
+        self.table.items[0..self.table.items.len()]
+
+    # Where each copy of a block of this space map's chunks is.
+    pub fn chunk_map(self: @PoolSpace) -> ChunkMap
+        ChunkMap.of(self.chunks(), self.chunk_blocks)
+
+    # The metadata blocks placed in a Data chunk for want of metadata
+    # space, still allocated: what a migration moves back.
+    pub fn migrating(self: @PoolSpace) -> [Laddr]
+        self.migrating[0..self.migrating.len()]
+
+    # A run from the lowest chunk with room whose use is metadata when
+    # `meta` and data otherwise.
+    fn alloc_in(self: @&PoolSpace, blocks: u64, meta: bool) -> Option<Laddr>
+        for c in 0..self.bitmaps.len()
+            if is_meta(self.table.items[c].purpose) != meta
+                continue
+            match self.bitmaps[c].alloc(blocks as i64)
+                Ok(rel) => return Some(Laddr { block: (self.chunk_start(c) + rel) as u64 })
+                Err(_) => pass
+        None
+
+    # True when this mount's key table is in no block yet.
+    fn key_table_unwritten(self: @PoolSpace) -> bool
+        match @self.keys
+            Some(k) => not k.written
+            None => false
+
+    # This mount's key table in a block of its own, when no seal has written
+    # it; None once one has, and for a plain pool.
+    fn key_table_due(self: @&PoolSpace, txg: u64) -> Result<Option<KeyTableWrite>, TxgError>
+        if not self.key_table_unwritten()
+            return Ok(None)
+        let at: Laddr = match self.alloc(1, ChunkUse.System)
+            Some(a) => a
+            None => return Err(TxgError.NoSpace)
+        match @&self.keys
+            Some(k) => Ok(Some(k.table_write(at, txg)?))
+            None => Ok(None)
+
+impl Space for PoolSpace
+    # A run from the lowest chunk of `purpose`'s kind with room, else from
+    # the lowest of the other kind with room.
+    fn alloc(self: @&PoolSpace, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
+        let meta: bool = is_meta(purpose)
+        match self.alloc_in(blocks, meta)
+            Some(at) => return Some(at)
+            None => pass
+        let at: Laddr = self.alloc_in(blocks, not meta)?
+        if meta
+            self.migrating.push(at)
+        Some(at)
+
+    fn release(self: @&PoolSpace, at: Laddr, blocks: u64)
+        for i in 0..self.migrating.len()
+            if self.migrating[i].block == at.block
+                self.migrating.remove_at(i)
+                break
+        let b: i64 = at.block as i64
+        let refused: Option<SpaceError> = match self.chunk_of(b)
+            Some(c) =>
+                match self.bitmaps[c].free(b - self.chunk_start(c), blocks as i64)
+                    Ok(_) => None
+                    Err(why) => Some(why)
+            None => Some(SpaceError.OutOfRange(b))
+        if self.fault.is_none()
+            self.fault = refused
+
+    # A block for the new table, and for the key table when this mount's
+    # is not written yet, then `due` released, then each changed bitmap
+    # page into its other slot and the table, sealed at `txg`. A failed
+    # seal poisons the Groups, so nothing it noted is written after it.
+    fn seal(self: @&PoolSpace, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
+        let table_at: Laddr = match self.alloc(1, ChunkUse.System)
+            Some(at) => at
+            None => return Err(TxgError.NoSpace)
+        let key_write: Option<KeyTableWrite> = self.key_table_due(txg)?
+        for run in due
+            self.release(run.at, run.blocks)
+        match self.fault
+            Some(why) => return Err(TxgError.Space(why))
+            None => pass
+        var blocks: Vec<SpaceBlock> = vec_new<SpaceBlock>()
+        var retired: Vec<Laddr> = vec_new<Laddr>()
+        var key_edge: Option<Edge> = None
+        match key_write
+            Some(w) =>
+                key_edge = Some(w.edge)
+                match w.retired
+                    Some(old) => retired.push(old)
+                    None => pass
+                blocks.push(w.block)
+            None => pass
+        for c in 0..self.bitmaps.len()
+            let start: i64 = self.chunk_start(c)
+            for p in 0..self.bitmaps[c].page_count()
+                if not self.bitmaps[c].is_dirty(p)
+                    continue
+                var page: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+                let item: @&ChunkItem = @&self.table.items[c]
+                let sealer: Option<@&Sealer> = writing(@&self.keys)
+                let slot = self.bitmaps[c].commit_page(p, txg, item, page[0..BLOCK_SIZE], sealer)
+                let rel: i64 = match slot
+                    Ok(r) => r
+                    Err(why) => return Err(TxgError.Space(why))
+                blocks.push(SpaceBlock { at: Laddr { block: (start + rel) as u64 }, bytes: page })
+        self.table.txg = txg
+        var encoded: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        match self.table.seal(encoded[0..BLOCK_SIZE], writing(@&self.keys))
+            Ok(_) => pass
+            Err(why) => return Err(TxgError.Table(why))
+        blocks.push(SpaceBlock { at: table_at, bytes: encoded })
+        match self.table_at
+            Some(old) => retired.push(old)
+            None => pass
+        self.table_at = Some(table_at)
+        Ok(SpaceSeal { blocks: blocks, table: Some(table_at), keys: key_edge, retired: retired })

@@ -852,7 +852,7 @@ struct Box<T>
 | `b.as_ptr()` | `fn() -> *T` | Get pointer to value |
 | `b.set(value)` | `fn(value: T)` | Set new value |
 | `b.valid()` | `fn() -> bool` | Check if valid |
-| `b.drop()` | `fn()` | Free the box now (`Box` implements `Drop`: it also runs at scope end) |
+| `b.drop()` | `fn()` | Free the box now (`Box` implements `Drop`: it also runs at scope end). The value drops, then its block is wiped before it is freed |
 
 **The `heap` keyword is not a `Box`.** `heap 42` is a raw allocation
 expression of type `*i64`: dereference it with `*p` and free it with
