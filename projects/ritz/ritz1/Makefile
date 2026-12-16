@@ -54,6 +54,7 @@ SOURCES = \
 	types \
 	diag \
 	compile_arena \
+	field_repeat \
 	ast_helpers \
 	ast_expr_syntax \
 	ast_type_syntax \

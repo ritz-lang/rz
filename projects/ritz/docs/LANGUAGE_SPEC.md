@@ -4831,6 +4831,11 @@ fn main() -> i32
 A field's type is a type in scope: `String` comes from `ritzlib.string`, and a
 type name that names nothing is "unknown type `Nope`" at the name (AGAST #3932).
 
+A field name appears once per struct, and once per struct-style enum variant
+(§10): a second `url` is "field `url` is declared twice in `P` (first at line
+2)", at the second name. Two structs, or two variants of one enum, may each
+have a field of the same name.
+
 ```ritz
 import ritzlib.string
 

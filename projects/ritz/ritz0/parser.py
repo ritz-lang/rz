@@ -2732,8 +2732,10 @@ class Parser:
         if self._at(TokenType.INDENT):
             self._advance()
 
+            first_line = {}
             while not self._at(TokenType.DEDENT, TokenType.EOF):
                 field_name = self._expect(TokenType.IDENT)
+                _refuse_repeated_field(first_line, field_name, name_tok.value)
                 # Support :& for struct fields: it wraps the type in a RefType
                 # (mutable reference).  `:=` is a parameter modifier, not a
                 # field form, and is refused here at the `:=` like ritz1;
@@ -2830,8 +2832,11 @@ class Parser:
                 self._skip_newlines()
                 if self._at(TokenType.INDENT):
                     self._advance()
+                    first_line = {}
                     while not self._at(TokenType.DEDENT, TokenType.EOF):
                         field_name = self._expect(TokenType.IDENT)
+                        _refuse_repeated_field(first_line, field_name,
+                                               var_name.value)
                         # `name:& T` is a borrow field, wrapped in a RefType
                         # exactly as in a struct body.  `:=` is not a
                         # field form and is refused at the `:=` like ritz1,
@@ -2868,13 +2873,6 @@ class Parser:
                             f"field block; omit the block for a bare variant",
                             var_span)
 
-                    dupes = [n for n in set(var_field_names)
-                             if var_field_names.count(n) > 1]
-                    if dupes:
-                        raise ParseError(
-                            f"Duplicate field '{sorted(dupes)[0]}' in enum "
-                            f"variant '{var_name.value}'",
-                            var_span)
 
             variants.append(rast.Variant(var_span, var_name.value, var_fields,
                                          field_names=var_field_names,
@@ -3420,6 +3418,19 @@ INT_RANGES = {
     "u8": (0, (1 << 8) - 1), "u16": (0, (1 << 16) - 1),
     "u32": (0, (1 << 32) - 1), "u64": (0, (1 << 64) - 1),
 }
+
+
+def _refuse_repeated_field(first_line: dict, field_name: Token, owner: str) -> None:
+    """Refuse `field_name` when `first_line` (name -> line, for the struct or
+    struct-style variant `owner` being parsed) already has it; else note it.
+    ritz1 prints the same words (ritz1/src/field_repeat.ritz)."""
+    name = field_name.value
+    if name in first_line:
+        raise ParseError(
+            f"field `{name}` is declared twice in `{owner}` "
+            f"(first at line {first_line[name]})",
+            field_name.span)
+    first_line[name] = field_name.span.line
 
 
 def _repr_name(enum_def: rast.EnumDef) -> Optional[str]:
