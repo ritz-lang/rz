@@ -14,6 +14,7 @@ the module's, not a fixture's guess.
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import subprocess
@@ -79,8 +80,18 @@ def git(repo: Path, *args: str) -> str:
 @pytest.fixture
 def repo(tmp_path: Path):
     """A committed tree; returns (repo, base sha)."""
-    r = tmp_path / "repo"
-    r.mkdir()
+    return _make_repo(tmp_path)
+
+
+def _row_roots(tmp_path: Path):
+    """A fresh directory per table row, so a row that commits builds its own repo."""
+    return (tmp_path / f"row{i}" for i in itertools.count())
+
+
+def _make_repo(root: Path) -> tuple[Path, str]:
+    """TREE committed in a new repo under *root*; returns (repo, base sha)."""
+    r = root / "repo"
+    r.mkdir(parents=True)
     git(r, "init", "-q")
     git(r, "config", "user.email", "t@t")
     git(r, "config", "user.name", "t")
@@ -115,22 +126,28 @@ def decide(r: Path, base: str | None):
 # Skips: every changed path is in a category that cannot reach the step.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("edits", [
-    pytest.param([("docs/guide.md", "# new\n")], id="root-docs-md"),
-    pytest.param([("PROJECTS.md", "# new\n")], id="root-md"),
-    pytest.param([(".claude/skills/x/run.sh", "echo bye\n")], id="claude"),
-    pytest.param([(".claude/skills/y/new.sh", "echo\n")], id="claude-added"),
-    pytest.param([("projects/lonely/src/main.ritz", "fn main() -> i32\n    1\n")],
-                 id="unnamed-package-source"),
-    pytest.param([("projects/lonely/docs/notes.md", None)], id="unnamed-package-doc-deleted"),
-    pytest.param([("PROJECTS.md", "# a\n"), ("docs/guide.md", "# b\n"),
-                  (".claude/skills/x/SKILL.md", "# c\n")], id="mixed-safe"),
-])
-def test_a_change_outside_every_input_skips(repo, edits):
-    r, base = repo
-    change(r, *edits)
-    d = decide(r, base)
-    assert d.skip, d.lines
+OUTSIDE_EVERY_INPUT_ROWS = [
+    ("root-docs-md", [("docs/guide.md", "# new\n")]),
+    ("root-md", [("PROJECTS.md", "# new\n")]),
+    ("claude", [(".claude/skills/x/run.sh", "echo bye\n")]),
+    ("claude-added", [(".claude/skills/y/new.sh", "echo\n")]),
+    ("unnamed-package-source", [("projects/lonely/src/main.ritz", "fn main() -> i32\n    1\n")]),
+    ("unnamed-package-doc-deleted", [("projects/lonely/docs/notes.md", None)]),
+    ("mixed-safe", [("PROJECTS.md", "# a\n"), ("docs/guide.md", "# b\n"),
+                    (".claude/skills/x/SKILL.md", "# c\n")]),
+]
+
+
+def test_a_change_outside_every_input_skips(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(edits):
+        r, base = _make_repo(next(roots))
+        change(r, *edits)
+        d = decide(r, base)
+        assert d.skip, d.lines
+
+    assert_rows(check, [(name, (edits,)) for name, edits in OUTSIDE_EVERY_INPUT_ROWS])
 
 
 def test_the_skip_line_names_the_inputs_and_the_base(repo):
@@ -152,7 +169,7 @@ def test_the_skip_line_names_the_inputs_and_the_base(repo):
 # Runs: anything the step reads, or anything not measured.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path", [
+INPUT_PATHS = [
     "projects/ritz/ritz0/parser.py",
     "projects/ritz/ritz1/src/main.ritz",
     "projects/ritz/ritzlib/io.ritz",
@@ -161,16 +178,23 @@ def test_the_skip_line_names_the_inputs_and_the_base(repo):
     "projects/ritz/build.py",
     "projects/ritz/ritz.toml",
     ".github/workflows/main.yml",
-])
-def test_a_change_to_an_input_runs(repo, path):
-    r, base = repo
-    change(r, (path, "changed\n"))
-    d = decide(r, base)
-    assert not d.skip
-    assert path in d.lines[0], d.lines
+]
 
 
-@pytest.mark.parametrize("path, why", [
+def test_a_change_to_an_input_runs(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(path):
+        r, base = _make_repo(next(roots))
+        change(r, (path, "changed\n"))
+        d = decide(r, base)
+        assert not d.skip
+        assert path in d.lines[0], d.lines
+
+    assert_rows(check, [(path, (path,)) for path in INPUT_PATHS])
+
+
+NAMED_OR_UNKNOWN_ROWS = [
     ("docs/KERNEL_CONTRACT.md", "a .md a ritz source names by basename"),
     # test_ritz1_bin_staleness copies projects/ritz whole, and
     # test_fn_cache_ritz0_identity copies ritz0/: read_guard saw them open
@@ -186,13 +210,21 @@ def test_a_change_to_an_input_runs(repo, path):
     ("rz.toml", "the workspace manifest"),
     ("newtop/thing.txt", "an unknown top-level dir"),
     ("projects/ritz/examples/x/new.ritz", "anything else under projects/ritz"),
-])
-def test_a_named_or_unknown_path_runs(repo, path, why):
-    r, base = repo
-    change(r, (path, "changed\n"))
-    d = decide(r, base)
-    assert not d.skip, why
-    assert path in d.lines[0], d.lines
+]
+
+
+def test_a_named_or_unknown_path_runs(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(path, why):
+        r, base = _make_repo(next(roots))
+        change(r, (path, "changed\n"))
+        d = decide(r, base)
+        assert not d.skip, why
+        assert path in d.lines[0], d.lines
+
+    assert_rows(check, [(f"{path}-{why}", (path, why))
+                        for path, why in NAMED_OR_UNKNOWN_ROWS])
 
 
 def test_one_input_among_safe_changes_runs(repo):
@@ -279,13 +311,17 @@ def test_the_harness_step_covers_every_ritz_top_level_dir():
 # The base: no base, a bad base, an empty diff, uncommitted work.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("base", [None, "", "not-a-rev", "0" * 40])
-def test_no_usable_base_runs(repo, base):
-    r, _ = repo
-    change(r, ("docs/guide.md", "# x\n"))
-    d = decide(r, base)
-    assert not d.skip
-    assert "base" in d.lines[0], d.lines
+def test_no_usable_base_runs(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(base):
+        r, _ = _make_repo(next(roots))
+        change(r, ("docs/guide.md", "# x\n"))
+        d = decide(r, base)
+        assert not d.skip
+        assert "base" in d.lines[0], d.lines
+
+    assert_rows(check, [(repr(base), (base,)) for base in (None, "", "not-a-rev", "0" * 40)])
 
 
 def test_an_empty_diff_runs(repo):
@@ -321,54 +357,61 @@ def test_a_git_failure_runs(tmp_path):
 # then modifies lonely's source.
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("rel, text", [
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", "x = 1  # see projects/lonely/src\n",
-                 id="py-comment"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py",
-                 '"""Like projects/lonely/src, but smaller."""\nx = 1\n', id="py-module-docstring"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py",
-                 'def f():\n    """reads "lonely" once"""\n    return 1\n', id="py-function-docstring"),
-    pytest.param("projects/ritz/tools/smoke_stack/hollow.py", 'P = ROOT / "lonely"\n',
-                 id="smoke-stack-is-never-run"),
-    pytest.param("projects/ritz/ritz0/test/t.ritz", "# ../lonely/src/main.ritz does this too\n",
-                 id="ritz-comment"),
-    pytest.param("projects/ritz/scripts/t.sh", "# ../lonely is not built here\n", id="sh-comment"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", 'URL = "lonely://example.com/x"\n',
-                 id="url-scheme"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", 'CMD = "lonely --help"\n',
-                 id="command-string"),
-])
-def test_a_mention_that_cannot_read_a_package_does_not_name_it(repo, rel, text):
-    r, _ = repo
-    change(r, (rel, text))
-    head = git(r, "rev-parse", "HEAD")
-    change(r, ("projects/lonely/src/main.ritz", "fn main() -> i32\n    3\n"))
-    d = decide(r, head)
-    assert d.skip, d.lines
-    assert "lonely" not in ritz0_scope.named_packages(r)
+CANNOT_READ_MENTION_ROWS = [
+    ("py-comment", "projects/ritz/ritz0/tests/test_c.py", "x = 1  # see projects/lonely/src\n"),
+    ("py-module-docstring", "projects/ritz/ritz0/tests/test_c.py",
+     '"""Like projects/lonely/src, but smaller."""\nx = 1\n'),
+    ("py-function-docstring", "projects/ritz/ritz0/tests/test_c.py",
+     'def f():\n    """reads "lonely" once"""\n    return 1\n'),
+    ("smoke-stack-is-never-run", "projects/ritz/tools/smoke_stack/hollow.py",
+     'P = ROOT / "lonely"\n'),
+    ("ritz-comment", "projects/ritz/ritz0/test/t.ritz",
+     "# ../lonely/src/main.ritz does this too\n"),
+    ("sh-comment", "projects/ritz/scripts/t.sh", "# ../lonely is not built here\n"),
+    ("url-scheme", "projects/ritz/ritz0/tests/test_c.py", 'URL = "lonely://example.com/x"\n'),
+    ("command-string", "projects/ritz/ritz0/tests/test_c.py", 'CMD = "lonely --help"\n'),
+]
 
 
-@pytest.mark.parametrize("rel, text", [
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", 'P = PROJECTS / "lonely"\n', id="py-path"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", 'P = f"{PROJECTS}/lonely/src"\n',
-                 id="py-fstring-path"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py",
-                 'PROG = """\nimport lonely.main\nfn main() -> i32\n    0\n"""\n',
-                 id="ritz-import-in-py-string"),
-    pytest.param("projects/ritz/ritz0/test/t.ritz", "import lonely.main { f }\n",
-                 id="ritz-import"),
-    pytest.param("projects/ritz/scripts/t.sh", "RITZ_PATH=$ROOT/lonely:$ROOT/x\n",
-                 id="sh-search-path"),
-    pytest.param("projects/ritz/ritz0/tests/test_c.py", 'P = PROJECTS / "lonely"\ndef f(:\n',
-                 id="unparsable-py-is-read-raw"),
-])
-def test_a_mention_that_can_read_a_package_names_it(repo, rel, text):
-    r, _ = repo
-    change(r, (rel, text))
-    head = git(r, "rev-parse", "HEAD")
-    change(r, ("projects/lonely/src/main.ritz", "fn main() -> i32\n    3\n"))
-    assert not decide(r, head).skip
-    assert "lonely" in ritz0_scope.named_packages(r)
+def test_a_mention_that_cannot_read_a_package_does_not_name_it(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(rel, text):
+        r, _ = _make_repo(next(roots))
+        change(r, (rel, text))
+        head = git(r, "rev-parse", "HEAD")
+        change(r, ("projects/lonely/src/main.ritz", "fn main() -> i32\n    3\n"))
+        d = decide(r, head)
+        assert d.skip, d.lines
+        assert "lonely" not in ritz0_scope.named_packages(r)
+
+    assert_rows(check, [(name, (rel, text)) for name, rel, text in CANNOT_READ_MENTION_ROWS])
+
+
+CAN_READ_MENTION_ROWS = [
+    ("py-path", "projects/ritz/ritz0/tests/test_c.py", 'P = PROJECTS / "lonely"\n'),
+    ("py-fstring-path", "projects/ritz/ritz0/tests/test_c.py", 'P = f"{PROJECTS}/lonely/src"\n'),
+    ("ritz-import-in-py-string", "projects/ritz/ritz0/tests/test_c.py",
+     'PROG = """\nimport lonely.main\nfn main() -> i32\n    0\n"""\n'),
+    ("ritz-import", "projects/ritz/ritz0/test/t.ritz", "import lonely.main { f }\n"),
+    ("sh-search-path", "projects/ritz/scripts/t.sh", "RITZ_PATH=$ROOT/lonely:$ROOT/x\n"),
+    ("unparsable-py-is-read-raw", "projects/ritz/ritz0/tests/test_c.py",
+     'P = PROJECTS / "lonely"\ndef f(:\n'),
+]
+
+
+def test_a_mention_that_can_read_a_package_names_it(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(rel, text):
+        r, _ = _make_repo(next(roots))
+        change(r, (rel, text))
+        head = git(r, "rev-parse", "HEAD")
+        change(r, ("projects/lonely/src/main.ritz", "fn main() -> i32\n    3\n"))
+        assert not decide(r, head).skip
+        assert "lonely" in ritz0_scope.named_packages(r)
+
+    assert_rows(check, [(name, (rel, text)) for name, rel, text in CAN_READ_MENTION_ROWS])
 
 
 def test_the_real_tree_measures_the_packages_ritz0_tests_read():
@@ -437,8 +480,13 @@ NARROW_TREE = {
 
 
 @pytest.fixture
-def narrow(repo):
-    r, _ = repo
+def narrow(tmp_path: Path):
+    return _make_narrow(tmp_path)
+
+
+def _make_narrow(root: Path) -> tuple[Path, str]:
+    """TREE then NARROW_TREE committed under *root*; returns (repo, head sha)."""
+    r, _ = _make_repo(root)
     change(r, *NARROW_TREE.items())
     return r, git(r, "rev-parse", "HEAD")
 
@@ -447,7 +495,7 @@ def decide_narrow(r: Path, base: str):
     return ritz0_scope.decide(r, base, NARROW)
 
 
-@pytest.mark.parametrize("status, path", [
+NARROW_SKIP_ROWS = [
     ("M", "projects/ritz/ritz0/parser.py"),
     ("M", "projects/ritz/ritz1/src/main.ritz"),
     ("A", "projects/ritz/ritz0/new_test.py"),          # ritz0/ is not listed
@@ -458,13 +506,21 @@ def decide_narrow(r: Path, base: str):
     ("M", "docs/guide.md"),
     ("M", ".claude/skills/x/run.sh"),
     ("M", "projects/lonely/src/main.ritz"),
-])
-def test_a_narrow_step_skips_a_change_outside_its_read_set(narrow, status, path):
-    r, base = narrow
-    change(r, (path, None if status == "D" else "changed\n"))
-    d = decide_narrow(r, base)
-    assert d.skip, d.lines
-    assert d.lines[0].startswith("SKIPPED narrow step: "), d.lines
+]
+
+
+def test_a_narrow_step_skips_a_change_outside_its_read_set(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(status, path):
+        r, base = _make_narrow(next(roots))
+        change(r, (path, None if status == "D" else "changed\n"))
+        d = decide_narrow(r, base)
+        assert d.skip, d.lines
+        assert d.lines[0].startswith("SKIPPED narrow step: "), d.lines
+
+    assert_rows(check, [(f"{status}-{path}", (status, path))
+                        for status, path in NARROW_SKIP_ROWS])
 
 
 def test_the_ritz0_step_still_runs_where_a_narrow_step_skips(narrow):
@@ -474,7 +530,7 @@ def test_the_ritz0_step_still_runs_where_a_narrow_step_skips(narrow):
     assert not ritz0_scope.decide(r, base).skip
 
 
-@pytest.mark.parametrize("status, path, why", [
+NARROW_RUN_ROWS = [
     ("M", "projects/ritz/scripts/regression.sh", "a file it reads"),
     ("A", "projects/ritz/scripts/test-regression-new.sh", "under a directory it reads"),
     ("M", "projects/ritz/examples/hello/src/main.ritz", "the corpus"),
@@ -490,13 +546,21 @@ def test_the_ritz0_step_still_runs_where_a_narrow_step_skips(narrow):
     ("M", "known-failures/1.toml", "an unknown top-level dir"),
     ("A", "projects/lonely/src/new.ritz", "an add in a package can change a build plan"),
     ("M", "projects/lonely/ritz.toml", "a package manifest"),
-])
-def test_a_narrow_step_runs_on_a_change_to_its_inputs(narrow, status, path, why):
-    r, base = narrow
-    change(r, (path, None if status == "D" else "changed\n"))
-    d = decide_narrow(r, base)
-    assert not d.skip, why
-    assert path in d.lines[0], d.lines
+]
+
+
+def test_a_narrow_step_runs_on_a_change_to_its_inputs(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(status, path, why):
+        r, base = _make_narrow(next(roots))
+        change(r, (path, None if status == "D" else "changed\n"))
+        d = decide_narrow(r, base)
+        assert not d.skip, why
+        assert path in d.lines[0], d.lines
+
+    assert_rows(check, [(f"{status}-{path}-{why}", (status, path, why))
+                        for status, path, why in NARROW_RUN_ROWS])
 
 
 def test_a_narrow_steps_sources_name_its_packages(narrow):
@@ -529,10 +593,13 @@ def test_decide_steps_judges_every_step_on_one_diff(narrow):
     assert not out[ritz0_scope.STEP].skip and out["narrow step"].skip
 
 
-@pytest.mark.parametrize("base", [None, "", "not-a-rev"])
-def test_a_narrow_step_with_no_usable_base_runs(narrow, base):
-    r, _ = narrow
-    assert not ritz0_scope.decide(r, base, NARROW).skip
+def test_a_narrow_step_with_no_usable_base_runs(narrow):
+    r, _ = narrow  # the rows only read the repo: one serves them all
+
+    def check(base):
+        assert not ritz0_scope.decide(r, base, NARROW).skip
+
+    assert_rows(check, [(repr(base), (base,)) for base in (None, "", "not-a-rev")])
 
 
 def test_a_narrow_step_on_an_empty_diff_runs(narrow):
@@ -565,19 +632,25 @@ def test_every_scoped_step_is_a_step_main_yml_declares():
         assert step.name in names, step.name
 
 
-@pytest.mark.parametrize("status, path", [
+COMPILER_FREE_ROWS = [
     ("M", "projects/ritz/tools/ci_local.py"),
     ("M", "projects/ritz/docs/TESTING.md"),
     ("M", "projects/ritz/ritz0/tests/test_parser.py"),
     ("M", "projects/ritz/ritzlib/tests/test_argspec_errors.ritz"),
     ("M", "projects/ritz/ritzlib/README.md"),
     ("M", ".claude/skills/rz-iterate/run-gate.sh"),
-])
-def test_a_compiler_free_change_skips_both_regression_steps(real_scopes, status, path):
-    for step in (ritz0_scope.HARNESS, ritz0_scope.REGRESSION):
-        if path.startswith("projects/ritz/ritz0/") and step is ritz0_scope.REGRESSION:
-            continue  # ritz0 is the regression's Stage 1 compiler
-        assert _real(step, status, path, real_scopes) is not None, (step.name, path)
+]
+
+
+def test_a_compiler_free_change_skips_both_regression_steps(real_scopes):
+    def check(status, path):
+        for step in (ritz0_scope.HARNESS, ritz0_scope.REGRESSION):
+            if path.startswith("projects/ritz/ritz0/") and step is ritz0_scope.REGRESSION:
+                continue  # ritz0 is the regression's Stage 1 compiler
+            assert _real(step, status, path, real_scopes) is not None, (step.name, path)
+
+    assert_rows(check, [(f"{status}-{path}", (status, path))
+                        for status, path in COMPILER_FREE_ROWS])
 
 
 def test_the_scope_tool_is_a_harness_input(real_scopes):
@@ -687,7 +760,7 @@ def test_boots_run_on_a_compiler_or_runtime_change(repo):
                                             "projects/ritz/runtime/start.ll")])
 
 
-@pytest.mark.parametrize("path", [
+OS_PACKAGE_PATHS = [
     "projects/harland/kernel/src/kernel.ritz",
     "projects/harland/system/src/netd.ritz",
     "projects/indium/src/init.ritz",
@@ -695,23 +768,32 @@ def test_boots_run_on_a_compiler_or_runtime_change(repo):
     "projects/prism/src/main.ritz",
     "projects/buddhafinger/src/main.ritz",
     "projects/ritz-lsp/src/main.ritz",
-])
-def test_boots_run_on_an_os_package_change(repo, path):
-    r, base = repo
-    change(r, (path, "x\n"))  # an added file in an OS package reaches them
-    assert not decide_boots(r, base).skip
+]
 
 
-@pytest.mark.parametrize("path", [
-    "projects/ritz/tools/check_test_budget.py",
-    "projects/ritz/build.py",
-    "projects/lonely/src/main.ritz",
-])
-def test_boots_skip_a_tools_or_library_only_change(repo, path):
+def test_boots_run_on_an_os_package_change(tmp_path):
+    roots = _row_roots(tmp_path)
+
+    def check(path):
+        r, base = _make_repo(next(roots))
+        change(r, (path, "x\n"))  # an added file in an OS package reaches them
+        assert not decide_boots(r, base).skip
+
+    assert_rows(check, [(path, (path,)) for path in OS_PACKAGE_PATHS])
+
+
+def test_boots_skip_a_tools_or_library_only_change(tmp_path):
     """A tools/ or non-OS-library change cannot reach the boots."""
-    r, base = repo
-    change(r, (path, "changed\n"))
-    assert decide_boots(r, base).skip
+    roots = _row_roots(tmp_path)
+
+    def check(path):
+        r, base = _make_repo(next(roots))
+        change(r, (path, "changed\n"))
+        assert decide_boots(r, base).skip
+
+    assert_rows(check, [(path, (path,)) for path in ("projects/ritz/tools/check_test_budget.py",
+                                                     "projects/ritz/build.py",
+                                                     "projects/lonely/src/main.ritz")])
 
 
 def test_boots_skip_a_file_added_or_deleted_in_a_package_they_never_build(repo):
