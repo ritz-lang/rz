@@ -19,9 +19,14 @@ The fix threads the expectation through if/match arm tails and block tails,
 clearing it at statement boundaries so nested statements do not inherit it.
 """
 
+import os
+from pathlib import Path
+
 import pytest
 
 from ritz0_inproc import run_ritz0
+
+RITZ_ROOT = Path(__file__).resolve().parents[2]
 
 pytestmark = pytest.mark.integration
 
@@ -142,4 +147,77 @@ def test_variant_assigned_in_match_arm_uses_target_enum(tmp_path):
     result = _compile(tmp_path, ASSIGN_IN_ARM)
     assert result.returncode == 0, (
         f"variant assignment in match arm failed to compile:\n{result.stderr}"
+    )
+
+
+# jamz's app.ritz imports iris's `Effect`, which declares its own
+# `None`, and another enum in the closure, which app.ritz doesn't see, declares
+# one too. So the import resolver writes a bare `None` as `Effect.None` and
+# marks it `bare_carrier` (`_qualify_seen_variants`); an Option slot takes it back as Option's `None`
+# (`_slot_carrier_ctor`). The `AssignStmt` path did; the match-arm assignment
+# (`Ok(_) => self.fault = None`) did not, and stored an Effect into the
+# Option:
+#
+#     cannot store %"enum...Effect" to %"enum...Option$String"*
+EFFECT_MODULE = """\
+import hidden_mod { hidden_id }
+
+pub enum Effect
+    None
+    Close
+"""
+
+# Imported by effect_mod only: unit.ritz doesn't see `Hidden`.
+HIDDEN_MODULE = """\
+pub enum Hidden
+    None
+    Shown
+
+pub fn hidden_id() -> i32
+    1
+"""
+
+IMPORTED_NONE_IN_ARM = """\
+import effect_mod { Effect }
+
+struct Holder
+    slot: Option<i32>
+    last: Effect
+
+# The control: the same bare `None` into an Effect slot is Effect's.
+fn settle(h:& Holder, n: i32)
+    match n
+        1 => h.last = None
+        _ => h.last = Effect.Close
+
+fn clear(h:& Holder, n: i32) -> Effect
+    match n
+        1 => h.slot = None
+        _ => h.slot = Some(n)
+    Effect.Close
+
+fn main() -> i32
+    var h = Holder { slot: Some(3), last: Effect.Close }
+    clear(@&h, 1)
+    settle(@&h, 1)
+    match h.slot
+        Some(x) => x
+        None => 0
+"""
+
+
+def test_imported_enums_none_assigned_in_match_arm_is_options(tmp_path):
+    """`h.slot = None` as an arm body, with an imported enum declaring `None`,
+    builds the Option slot's `None`, not the imported enum's."""
+    (tmp_path / "effect_mod.ritz").write_text(EFFECT_MODULE)
+    (tmp_path / "hidden_mod.ritz").write_text(HIDDEN_MODULE)
+    src = tmp_path / "unit.ritz"
+    src.write_text(IMPORTED_NONE_IN_ARM)
+    result = run_ritz0(
+        [str(src), "-o", str(tmp_path / "unit.ll"), "--no-runtime"],
+        cwd=tmp_path,
+        env={**os.environ, "RITZ_PATH": f"{tmp_path}:{RITZ_ROOT}"},
+    )
+    assert result.returncode == 0, (
+        f"imported None assigned in a match arm failed to compile:\n{result.stderr}"
     )
