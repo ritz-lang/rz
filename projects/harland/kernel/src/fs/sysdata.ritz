@@ -30,6 +30,7 @@ import ritzlib.boot_progress { BOOT_PROGRESS_LINE_MAX }
 import serial { StrView }
 import fs.sys {
     SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, sys_parse,
+    SYS_ROOT_CHILDREN_LEN, sys_root_child, sys_vm_child,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view
 }
 import fs.stat { FileKind, Stat, stat_record }
@@ -60,6 +61,7 @@ import fs.sysservice {
     MountKind, MountFile, MountStat
 }
 import fs.syslist { mount_dirent_fill, mount_readdir_names }
+import vm.backend { Backend }
 
 # net/ring1.ritz's scalar state (see the header). 0 when no NIC was handed
 # to the ring-1 driver.
@@ -75,6 +77,9 @@ extern fn cap_process_has(pid: u32, cap_type: u8, right: u32) -> bool
 # arch/x86_64/exceptions.ritz's per-vector delivery count (/sys/irq/<n>/
 # count); declared so this module stays below the interrupt layer.
 extern fn irq_vector_count(vector: u64) -> u64
+# vm/svm.ritz's cached backend probe (/sys/vm/backend); declared because
+# that module imports the process layer.
+extern fn vm_backend() -> Backend
 
 # A file's text, owned by the caller (kfree(ptr)) once read.
 pub struct SysSnapshot
@@ -234,6 +239,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.BootProgress => snapshot_progress()
         SysPath.BootVersion => snapshot_line(harland_version_line())
         SysPath.StorageField(field) => snapshot_storage(field)
+        SysPath.VmBackend => snapshot_text(vm_backend().name())
         SysPath.Unknown =>
             if sysfs_has_mount(path)
                 let f: MountFile = sysfs_open(reader, path)?
@@ -252,6 +258,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.IrqVector(_) => Err(Errno.IsDir)
         SysPath.BootRoot => Err(Errno.IsDir)
         SysPath.StorageRoot => Err(Errno.IsDir)
+        SysPath.VmRoot => Err(Errno.IsDir)
 
 # `s` and its newline in a heap snapshot sized to fit, for text longer than
 # snapshot_text's stack buffer.
@@ -408,6 +415,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.IrqVector(_) => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.BootRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.StorageRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
+        SysPath.VmRoot => return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.Klog => pass
         SysPath.CpuCount => pass
         SysPath.ProcField(_, _) => pass
@@ -420,6 +428,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.BootProgress => pass
         SysPath.BootVersion => pass
         SysPath.StorageField(_) => pass
+        SysPath.VmBackend => pass
     match sys_snapshot(reader, path)
         Ok(snap) =>
             let size: u64 = snap.len
@@ -458,6 +467,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.IrqVector(_) => true
         SysPath.BootRoot => true
         SysPath.StorageRoot => true
+        SysPath.VmRoot => true
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
@@ -471,6 +481,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.BootProgress => false
         SysPath.BootVersion => false
         SysPath.StorageField(_) => false
+        SysPath.VmBackend => false
 
 # Whether the `index`th child of the directory `path` is a directory.
 fn child_is_dir(path: StrView, index: i32) -> bool
@@ -500,6 +511,8 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.BootVersion => false
         SysPath.StorageRoot => false
         SysPath.StorageField(_) => false
+        SysPath.VmRoot => false
+        SysPath.VmBackend => false
 
 # The child `index` of the directory `path`: its name written into `out`
 # (the caller keeps the buffer while the Child is used). None past the last
@@ -522,32 +535,23 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
         SysPath.IrqVector(_) => irq_vector_child(index, out)
         SysPath.BootRoot => boot_root_child(index, out)
         SysPath.StorageRoot => storage_root_child(index, out)
+        SysPath.VmRoot => fixed_child(sys_vm_child(index), out)
         _ => 0
     if n <= 0
         return None
     Some(Child { name: out.slice(0, n).as_strview(), dir: child_is_dir(path, index) })
 
-# The kernel's own children of /sys, which a service's mounts follow.
-const ROOT_KERNEL_CHILDREN: i32 = 8
-
+# The kernel's own children of /sys, then a service's mounts.
 fn root_child(index: i32, out: Span<u8>) -> i64
-    if index == 0
-        return copy_name(out, "klog")
-    if index == 1
-        return copy_name(out, "proc")
-    if index == 2
-        return copy_name(out, "cpu")
-    if index == 3
-        return copy_name(out, "mem")
-    if index == 4
-        return copy_name(out, "pci")
-    if index == 5
-        return copy_name(out, "irq")
-    if index == 6
-        return copy_name(out, "boot")
-    if index == 7
-        return copy_name(out, "storage")
-    sysfs_mount_child("/sys", index - ROOT_KERNEL_CHILDREN, out)
+    if index < SYS_ROOT_CHILDREN_LEN
+        return fixed_child(sys_root_child(index), out)
+    sysfs_mount_child("/sys", index - SYS_ROOT_CHILDREN_LEN, out)
+
+# A child named by fs/sys.ritz's fixed listings, or 0 past the last.
+fn fixed_child(name: Option<StrView>, out: Span<u8>) -> i64
+    match name
+        Some(n) => copy_name(out, n)
+        None => 0
 
 fn proc_root_child(reader: u64, index: i32, out: Span<u8>) -> i64
     let slot: i32 = proc_slot_at(reader, index)

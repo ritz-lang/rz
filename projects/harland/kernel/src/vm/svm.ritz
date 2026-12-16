@@ -46,6 +46,7 @@ import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
 import syscall.dispatch { syscall_dispatch, syscall_is_local }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
+import vm.backend { Backend }
 import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
@@ -261,33 +262,20 @@ const NO_CALLER: u64 = 0
 # A hypercall made with no process (a boot test) is the CPU's.
 const CPU_CALLER: u64 = 0x8000000000000000
 
-# SVM wins when it is present, so the measured path never reads a VMX MSR.
-enum Backend
-    Unset
-    Svm
-    Vmx
-    Absent
+var g_backend_known: bool = false
+var g_backend: Backend = Backend.Absent
 
-var g_backend: Backend = Backend.Unset
-
-fn backend() -> Backend
-    match g_backend
-        Backend.Svm => Backend.Svm
-        Backend.Vmx => Backend.Vmx
-        Backend.Absent => Backend.Absent
-        Backend.Unset =>
-            if vm_svm_present()
-                g_backend = Backend.Svm
-            else if vm_vmx_present()
-                g_backend = Backend.Vmx
-            else
-                g_backend = Backend.Absent
-            g_backend
+# The backend this CPU runs guests on, read from CPUID and the MSRs once.
+pub fn vm_backend() -> Backend
+    if not g_backend_known
+        g_backend = Backend.pick(vm_svm_present(), vm_vmx_present())
+        g_backend_known = true
+    g_backend
 
 fn on_vmx() -> bool
-    match backend()
+    match vm_backend()
         Backend.Vmx => true
-        Backend.Unset | Backend.Svm | Backend.Absent => false
+        Backend.Svm | Backend.Absent => false
 
 # True when this CPU can run an SVM guest with nested paging. Silent when
 # it cannot: a boot without SVM logs neither PASS nor FAIL.
@@ -775,7 +763,8 @@ fn free_vcpu_slot() -> Option<i64>
             return Some(i)
     None
 
-# The id of a new vCPU of `vm_id`. NoSuchVm when the VM is gone,
+# The id of a new vCPU of `vm_id`. NoSuchVm when the VM is gone, NoVirt on
+# a CPU with neither SVM nor VMX,
 # NoBackend when SVM or VMX cannot be switched on, the VMCS set up or the
 # guest's SIMD state kept in a page,
 # NoVcpuSlot at the host's limit, OutOfPages without a VMCB page.
@@ -788,6 +777,7 @@ pub fn vcpu_alloc(vm_id: i64) -> Result<i64, VmError>
 fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     if vm_index(vm_id) < 0
         return Err(VmError.NoSuchVm)
+    vm_backend().require()?
     if on_vmx()
         if not vmx_host_on()
             return Err(VmError.NoBackend)

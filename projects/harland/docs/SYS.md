@@ -70,6 +70,8 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
 | `/sys/storage/last_save_bytes` | File | StorageLastSaveBytes | pool bytes the last of them made durable: all written since the save before |
 | `/sys/storage/subtrees` | File | StorageSubtrees | `/var /home` with the storage pool mounted, else empty |
+| `/sys/vm` | Dir | Dir | the virtual machine host |
+| `/sys/vm/backend` | File | VmBackend | the hardware virtualization guests run on: svm, vmx, or none when the CPU offers neither |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
@@ -133,6 +135,11 @@ flushes. A failed save leaves all three as
 they were. Without a storage device they stay 0. Reading `last_save_ns`
 right after a save to `/home` returns is how `test_prism_boot.sh` times a
 save without the noise of the shell around it.
+
+`/sys/vm/backend` names the hardware virtualization the VM host runs its
+guests on, from CPUID at first use (`vm/backend.ritz`): `svm` when the CPU
+offers AMD SVM, `vmx` when it offers Intel VMX with EPT and no SVM, and
+`none` when it offers neither, in which case creating a vCPU fails.
 
 ## The driver a PCI device is bound to
 
