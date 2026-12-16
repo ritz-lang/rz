@@ -1,0 +1,293 @@
+# pdf_syntax: PDF's object syntax, read in place (PDF 32000-1, 7.2-7.3).
+#
+# A value is a view of its text as written; nothing is built. Dictionaries
+# and arrays are walked entry by entry, so a lookup reads only up to the key
+# it wants. `pdf_pages` finds a page tree with these.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Why a file's page tree could not be read.
+pub enum PdfError
+    NoXref                      # no cross-reference section where startxref points
+    Syntax                      # an object or cross-reference entry that does not parse
+    NoObject(i64)               # an object the file refers to and does not hold, by number
+    BadStream(i64)              # this object's stream has an unknown filter or does not decode
+    NoPages                     # the catalog names no page tree, or the tree holds no page
+    Tangled                     # the page tree loops back on itself
+    TooLarge                    # past OBJECTS_MAX objects, or STREAMS_MAX_BYTES inflated
+    Range(i64)                  # a cut asked for pages outside 1 to this many
+
+# The most objects a file may number, and the most bytes its streams may
+# inflate to in all: what reading one PDF may cost.
+pub const OBJECTS_MAX: i64 = 1048576
+pub const STREAMS_MAX_BYTES: i64 = 67108864
+
+impl PdfError
+    # What went wrong, appended to `out`.
+    pub fn write_to(self: PdfError, out: @&String)
+        match self
+            PdfError.NoXref => out.push_str("no cross-reference section where startxref points")
+            PdfError.Syntax => out.push_str("an object or cross-reference entry does not parse")
+            PdfError.NoObject(n) => format_into(out, "object {n} is referred to and missing")
+            PdfError.BadStream(n) => format_into(out, "object {n}'s stream does not decode")
+            PdfError.NoPages => out.push_str("the document has no pages")
+            PdfError.Tangled => out.push_str("the page tree loops back on itself")
+            PdfError.TooLarge =>
+                format_into(out, "more than {OBJECTS_MAX} objects, ")
+                format_into(out, "or more than {STREAMS_MAX_BYTES} bytes of streams")
+            PdfError.Range(n) => format_into(out, "the document has {n} pages")
+
+# An indirect reference, `num gen R`.
+pub struct ObjRef
+    num: i64
+    gen: i64
+
+# Dictionaries and arrays nest at most this deep.
+const NESTING_MAX: i64 = 64
+# The digits of a cross-reference table entry's offset and generation.
+const OFFSET_DIGITS: i64 = 10
+const GEN_DIGITS: i64 = 5
+
+# A cross-reference table entry for an object in use: `oooooooooo ggggg n`
+# and a two-byte end of line, twenty bytes in all.
+pub fn push_xref_entry(out: @&String, offset: i64, gen: i64)
+    push_padded(out, offset, OFFSET_DIGITS)
+    out.push(' ')
+    push_padded(out, gen, GEN_DIGITS)
+    out.push_str(" n\r\n")
+
+# `n` in decimal, zero-padded on the left to `width` digits.
+fn push_padded(out: @&String, n: i64, width: i64)
+    var digits: String = string_new()
+    digits.push_i64(n)
+    for i in digits.len()..width
+        out.push('0')
+    out.push_str(digits.as_view())
+
+# PDF white space: NUL, tab, line feed, form feed, carriage return, space.
+pub fn is_white(b: u8) -> bool
+    b == 0 or b == 9 or b == 10 or b == 12 or b == 13 or b == 32
+
+fn is_delimiter(b: u8) -> bool
+    match b
+        '(' => true
+        ')' => true
+        '<' => true
+        '>' => true
+        '[' => true
+        ']' => true
+        '{' => true
+        '}' => true
+        '/' => true
+        '%' => true
+        _ => false
+
+# The first index at or after `at` that is neither white space nor in a
+# comment; `text.len` when there is none.
+pub fn skip_space(text: StrView, at: i64) -> i64
+    var i: i64 = at
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == '%'
+            while i < text.len and text.get(i) != '\n' and text.get(i) != '\r'
+                i += 1
+        else if is_white(b)
+            i += 1
+        else
+            return i
+    i
+
+# The index just past the regular characters starting at `at`.
+pub fn token_end(text: StrView, at: i64) -> i64
+    var i: i64 = at
+    while i < text.len and not is_white(text.get(i)) and not is_delimiter(text.get(i))
+        i += 1
+    i
+
+# A place in PDF text, read forward a token at a time.
+pub struct Cursor
+    text: StrView               # the caller's text
+    at: i64
+
+pub fn cursor_at(text: StrView, at: i64) -> Cursor
+    Cursor { text: text, at: at }
+
+impl Cursor
+    # The integer next, moved past; Syntax, and no move, when the next
+    # token is not one.
+    pub fn int(self: @&Cursor) -> Result<i64, PdfError>
+        let start: i64 = skip_space(self.text, self.at)
+        let end: i64 = token_end(self.text, start)
+        match self.text.slice(start, end).parse_i64()
+            Some(n) =>
+                self.at = end
+                Ok(n)
+            None => Err(PdfError.Syntax)
+
+    # The keyword next (`obj`, `n`, `R`), moved past; "" before a delimiter.
+    pub fn word(self: @&Cursor) -> StrView
+        let start: i64 = skip_space(self.text, self.at)
+        let end: i64 = token_end(self.text, start)
+        self.at = end
+        self.text.slice(start, end)
+
+    # The text from the next token on.
+    pub fn rest(self: @Cursor) -> StrView
+        self.text.skip(skip_space(self.text, self.at))
+
+# The index just past the value that starts at or after `at`, `depth`
+# containers deep.
+pub fn value_end(text: StrView, at: i64, depth: i64) -> Result<i64, PdfError>
+    if depth > NESTING_MAX
+        return Err(PdfError.Syntax)
+    let i: i64 = skip_space(text, at)
+    if i >= text.len
+        return Err(PdfError.Syntax)
+    let b: u8 = text.get(i)
+    if text.skip(i).starts_with("<<")
+        var entries: Entries = Entries { text: text, at: i + 2, depth: depth + 1 }
+        loop
+            match entries.next()?
+                Some(_) => pass
+                None => return Ok(entries.at)
+    if b == '<'
+        let close: i64 = i + text.skip(i).find_byte('>')
+        if close >= text.len
+            return Err(PdfError.Syntax)
+        return Ok(close + 1)
+    if b == '('
+        return string_end(text, i)
+    if b == '['
+        var items: Items = Items { text: text, at: i + 1, depth: depth + 1 }
+        loop
+            match items.next()?
+                Some(_) => pass
+                None => return Ok(items.at)
+    if b == '/'
+        return Ok(token_end(text, i + 1))
+    let end: i64 = token_end(text, i)
+    if end == i
+        return Err(PdfError.Syntax)
+    Ok(ref_end(text, i, end).unwrap_or(end))
+
+# The end of `num gen R` when the token at `start..end` opens one.
+fn ref_end(text: StrView, start: i64, end: i64) -> Option<i64>
+    if text.slice(start, end).parse_i64().is_none()
+        return None
+    let gen_at: i64 = skip_space(text, end)
+    let gen_end: i64 = token_end(text, gen_at)
+    if gen_end == gen_at or text.slice(gen_at, gen_end).parse_i64().is_none()
+        return None
+    let r: i64 = skip_space(text, gen_end)
+    if r < text.len and text.get(r) == 'R' and token_end(text, r) == r + 1
+        return Some(r + 1)
+    None
+
+# The index just past the literal string opening at `at`.
+fn string_end(text: StrView, at: i64) -> Result<i64, PdfError>
+    var open: i64 = 0
+    var i: i64 = at
+    while i < text.len
+        let b: u8 = text.get(i)
+        if b == '\\'
+            i += 1
+        else if b == '('
+            open += 1
+        else if b == ')'
+            open -= 1
+            if open == 0
+                return Ok(i + 1)
+        i += 1
+    Err(PdfError.Syntax)
+
+# One `/Key value` of a dictionary, as written.
+pub struct Entry
+    key: StrView
+    value: StrView
+
+# The entries of a dictionary, from just past its `<<`.
+pub struct Entries
+    text: StrView
+    at: i64                     # past the last entry; past `>>` when done
+    depth: i64
+
+impl Entries
+    pub fn next(self: @&Entries) -> Result<Option<Entry>, PdfError>
+        let i: i64 = skip_space(self.text, self.at)
+        if self.text.skip(i).starts_with(">>")
+            self.at = i + 2
+            return Ok(None)
+        if i >= self.text.len or self.text.get(i) != '/'
+            return Err(PdfError.Syntax)
+        let key_end: i64 = token_end(self.text, i + 1)
+        let value_at: i64 = skip_space(self.text, key_end)
+        let end: i64 = value_end(self.text, value_at, self.depth)?
+        self.at = end
+        let key: StrView = self.text.slice(i + 1, key_end)
+        Ok(Some(Entry { key: key, value: self.text.slice(value_at, end) }))
+
+# The items of an array, from just past its `[`.
+pub struct Items
+    text: StrView
+    at: i64                     # past the last item; past `]` when done
+    depth: i64
+
+impl Items
+    pub fn next(self: @&Items) -> Result<Option<StrView>, PdfError>
+        let i: i64 = skip_space(self.text, self.at)
+        if i < self.text.len and self.text.get(i) == ']'
+            self.at = i + 1
+            return Ok(None)
+        let end: i64 = value_end(self.text, i, self.depth)?
+        self.at = end
+        Ok(Some(self.text.slice(i, end)))
+
+# The items of the array that opens `array`.
+pub fn items_of(array: StrView) -> Result<Items, PdfError>
+    let i: i64 = skip_space(array, 0)
+    if i >= array.len or array.get(i) != '['
+        return Err(PdfError.Syntax)
+    Ok(Items { text: array, at: i + 1, depth: 1 })
+
+# The value of `/key` in the dictionary that opens `text`, as written.
+pub fn dict_get(text: StrView, key: StrView) -> Result<Option<StrView>, PdfError>
+    let i: i64 = skip_space(text, 0)
+    if not text.skip(i).starts_with("<<")
+        return Err(PdfError.Syntax)
+    var entries: Entries = Entries { text: text, at: i + 2, depth: 1 }
+    loop
+        match entries.next()?
+            Some(entry) =>
+                if entry.key.eq(key)
+                    return Ok(Some(entry.value))
+            None => return Ok(None)
+
+# The value of `/key`, which the dictionary must have.
+pub fn dict_need(text: StrView, key: StrView) -> Result<StrView, PdfError>
+    match dict_get(text, key)?
+        Some(v) => Ok(v)
+        None => Err(PdfError.Syntax)
+
+# The integer `/key` holds, which the dictionary must have.
+pub fn dict_int(text: StrView, key: StrView) -> Result<i64, PdfError>
+    match as_int(dict_need(text, key)?)
+        Some(n) => Ok(n)
+        None => Err(PdfError.Syntax)
+
+pub fn as_int(value: StrView) -> Option<i64>
+    value.trim().parse_i64()
+
+pub fn as_ref(value: StrView) -> Option<ObjRef>
+    var c: Cursor = cursor_at(value, 0)
+    let num: i64 = match c.int()
+        Ok(n) => n
+        Err(_) => return None
+    let gen: i64 = match c.int()
+        Ok(n) => n
+        Err(_) => return None
+    if c.word().eq("R") and c.rest().is_empty()
+        return Some(ObjRef { num: num, gen: gen })
+    None

@@ -1,0 +1,151 @@
+# PDF object syntax read in place: dictionaries, arrays, references, and
+# the cross-reference table entry an update writes.
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.pdf_syntax { Cursor, Items, ObjRef, PdfError, as_int, as_ref, cursor_at, dict_get,
+                        dict_int, dict_need, is_white, items_of, push_xref_entry, skip_space,
+                        token_end, value_end }
+
+const PAGE: StrView = "<< /Type /Page /Kids [1 0 R << /A [(x)] >>] /Note (a (b\\) c)) /N 12 >>"
+
+# The value `key` has in `dict`. Fails the calling test when it has none.
+[[test_helper]]
+fn value_of(dict: StrView, key: StrView) -> StrView
+    match dict_get(dict, key)
+        Ok(found) =>
+            match found
+                Some(v) => v
+                None =>
+                    assert false, "the key is there"
+                    ""
+        Err(_) =>
+            assert false, "the dictionary parses"
+            ""
+
+[[test]]
+fn test_dict_get_reads_past_nested_values() -> i32
+    assert value_of(PAGE, "Type").eq("/Page")
+    assert value_of(PAGE, "Kids").eq("[1 0 R << /A [(x)] >>]")
+    assert value_of(PAGE, "Note").eq("(a (b\\) c))")
+    assert value_of(PAGE, "N").eq("12")
+    match dict_get(PAGE, "Absent")
+        Ok(found) =>
+            assert found.is_none(), "a key it lacks is None"
+        Err(_) =>
+            assert false, "the dictionary parses"
+    match dict_int(PAGE, "N")
+        Ok(n) =>
+            assert n == 12
+        Err(_) =>
+            assert false, "an integer"
+    0
+
+[[test]]
+fn test_dict_get_refuses_what_is_not_a_dictionary() -> i32
+    let broken: [5]StrView = ["[1 2]", "<< /A", "<< 1 2 >>", "<< /A (open >>", "<< /A <ab >>"]
+    for text in broken
+        match dict_get(text, "B")
+            Ok(_) =>
+                assert false, "not a whole dictionary"
+            Err(e) =>
+                match e
+                    PdfError.Syntax => pass
+                    _ =>
+                        assert false, "a syntax error"
+    match dict_need(PAGE, "Absent")
+        Ok(_) =>
+            assert false, "a needed key that is absent"
+        Err(_) => pass
+    match dict_int(PAGE, "Type")
+        Ok(_) =>
+            assert false, "a name is not an integer"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_nesting_past_the_limit_is_refused() -> i32
+    var deep: String = string_new()
+    for i in 0..100
+        deep.push('[')
+    for i in 0..100
+        deep.push(']')
+    match value_end(deep.as_view(), 0, 0)
+        Ok(_) =>
+            assert false, "a hundred arrays deep"
+        Err(_) => pass
+    match value_end("[[[1]]] tail", 0, 0)
+        Ok(end) =>
+            assert end == 7
+        Err(_) =>
+            assert false, "three deep is fine"
+    0
+
+[[test]]
+fn test_items_of_walks_an_array_and_as_ref_reads_references() -> i32
+    match items_of(" [4 0 R /Name 7 2 R 9]")
+        Ok(found) =>
+            var items: Items = found
+            let want: [4]StrView = ["4 0 R", "/Name", "7 2 R", "9"]
+            for w in want
+                match items.next()
+                    Ok(item) =>
+                        assert item.unwrap_or("").eq(w), "the items in order"
+                    Err(_) =>
+                        assert false, "the array parses"
+            match items.next()
+                Ok(item) =>
+                    assert item.is_none(), "and then no more"
+                Err(_) =>
+                    assert false, "the array closes"
+        Err(_) =>
+            assert false, "an array"
+    let r: ObjRef = as_ref(" 7 2 R ").unwrap_or(ObjRef { num: -1, gen: -1 })
+    assert r.num == 7
+    assert r.gen == 2
+    assert as_ref("7 2").is_none(), "no R"
+    assert as_ref("7 2 Rx").is_none(), "R is a token of its own"
+    assert as_int(" 42 ").unwrap_or(0) == 42
+    assert as_int("/Name").is_none(), "a name is not a number"
+    0
+
+[[test]]
+fn test_space_tokens_and_integers() -> i32
+    let text: StrView = " \t% a comment\r\n12/Next"
+    assert is_white(0), "NUL is PDF white space"
+    assert not is_white('a')
+    assert skip_space(text, 0) == 15, "past the comment"
+    assert token_end(text, 15) == 17, "a token ends at a delimiter"
+    var c: Cursor = cursor_at(text, 0)
+    match c.int()
+        Ok(n) =>
+            assert n == 12
+        Err(_) =>
+            assert false, "an integer"
+    match c.int()
+        Ok(_) =>
+            assert false, "a name is not an integer"
+        Err(_) =>
+            assert c.rest().eq("/Next"), "and the cursor stays"
+    assert c.word().eq(""), "a delimiter is no keyword"
+    var obj: Cursor = cursor_at("7 0 obj<< >>", 0)
+    match obj.int()
+        Ok(n) =>
+            assert n == 7
+        Err(_) =>
+            assert false, "the object number"
+    match obj.int()
+        Ok(n) =>
+            assert n == 0
+        Err(_) =>
+            assert false, "the generation"
+    assert obj.word().eq("obj"), "a keyword ends at a delimiter"
+    assert obj.rest().eq("<< >>")
+    0
+
+[[test]]
+fn test_push_xref_entry_is_twenty_bytes() -> i32
+    var out: String = string_new()
+    push_xref_entry(@&out, 1234, 7)
+    assert out.as_view().eq("0000001234 00007 n\r\n")
+    0

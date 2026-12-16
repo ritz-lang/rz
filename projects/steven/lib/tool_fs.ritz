@@ -5,6 +5,7 @@
 # only a file this session has Read (or written) already, so the model
 # never replaces text it has not seen. A new file needs no Read.
 
+import ritzlib.ascii { ascii_is_digit }
 import ritzlib.base64 { Alphabet, base64_encode }
 import ritzlib.confined { ConfineError, ConfinedRoot }
 import ritzlib.errno { Errno }
@@ -20,8 +21,11 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { O_RDONLY }
 
 import lib.notebook_view { render_notebook }
+import lib.pdf_pages { PdfPages, pdf_pages }
 import lib.api { AttachKind, Attachment }
-import lib.tool_core { READ_MAX_BYTES, Reach, ToolError, ToolOutcome, field_flag, field_int, is_absolute, line_at, need, open_workspace, tool_attached, tool_path, tool_ok, workspace_rel,  }
+import lib.tool_core { PAGES_MAX, READ_MAX_BYTES, Reach, ToolError, ToolOutcome, field_flag,
+                       field_int, is_absolute, line_at, need, open_workspace, tool_attached,
+                       tool_path, tool_ok, workspace_rel }
 
 # The lines Read returns when the input sets no limit.
 pub const READ_DEFAULT_LINES: i64 = 2000
@@ -70,7 +74,7 @@ fn read_any(
     root: StrView, config: StrView, input: @Json, path: StrView, seen: @&Seen
 ) -> Result<ToolOutcome, ToolError>
     match media_of(path)
-        Some(media) => read_media(root, config, path, media, seen)
+        Some(media) => read_media(root, config, input, path, media, seen)
         None => Ok(tool_ok(read_numbered(root, config, input, seen)?))
 
 # A file Read hands the model to see rather than as text, by its extension.
@@ -100,25 +104,86 @@ fn media_of(path: StrView) -> Option<Media>
 fn image_media(media_type: StrView) -> Media
     Media { kind: AttachKind.Image, media_type: media_type, max_bytes: IMAGE_MAX_BYTES }
 
-# An image or a PDF as an attachment, with a line saying what it is.
+# An image or a PDF as an attachment, with a line saying what it is. With
+# `pages`, only those pages of a PDF.
 fn read_media(
-    root: StrView, config: StrView, path: StrView, media: Media, seen: @&Seen
+    root: StrView, config: StrView, input: @Json, path: StrView, media: Media, seen: @&Seen
 ) -> Result<ToolOutcome, ToolError>
     let abs: String = read_target(root, config, path)?
-    let attachment: Attachment = load_media(abs.as_view(), media)?
+    let bytes: String = load_bytes(abs.as_view(), media)?
     seen.note(abs.as_view())
-    let size: i64 = match stat(abs.as_view())
-        Ok(st) => st.byte_size()
-        Err(e) => return Err(ToolError.Io(e))
     var said: String = string_new()
-    format_into(@&said, "{path} ({media.media_type}, {size} bytes)")
+    format_into(@&said, "{path} ({media.media_type}, ")
+    let attachment: Attachment = match input.get_field("pages")
+        Some(v) =>
+            let pages: StrView = v.get_string().unwrap_or("")
+            let cut: String = pages_of(bytes.as_view(), media, pages, @&said)?
+            attach(media, cut.as_view())
+        None => attach(media, bytes.as_view())
+    format_into(@&said, "{bytes.len()} bytes)")
     Ok(tool_attached(said, attachment))
+
+# The PDF `file` cut to the `pages` asked for ("3", "1-5"), and which they
+# are, of how many, appended to `said`.
+fn pages_of(
+    file: StrView, media: Media, pages: StrView, said: @&String
+) -> Result<String, ToolError>
+    match media.kind
+        AttachKind.Document => pass
+        AttachKind.Image => return Err(ToolError.NotPdf)
+    let range: PageRange = match parse_pages(pages)
+        Some(r) => r
+        None => return Err(ToolError.BadPages(pages))
+    let pdf: PdfPages = match pdf_pages(file)
+        Ok(p) => p
+        Err(e) => return Err(ToolError.Pdf(e))
+    let cut: String = match pdf.cut(file, range.first, range.last)
+        Ok(c) => c
+        Err(e) => return Err(ToolError.Pdf(e))
+    let total: i64 = pdf.count()
+    if range.first == range.last
+        format_into(said, "page {range.first} of {total}, ")
+    else
+        format_into(said, "pages {range.first}-{range.last} of {total}, ")
+    if cut.len() > media.max_bytes
+        return Err(ToolError.TooLarge(cut.len()))
+    Ok(cut)
+
+# The pages `first` to `last` of a document, from 1, both kept.
+struct PageRange
+    first: i64
+    last: i64
+
+# `N` or `N-M`: at least page 1, and at most PAGES_MAX pages.
+fn parse_pages(text: StrView) -> Option<PageRange>
+    let range: PageRange = match text.split_once('-')
+        Some(pair) =>
+            let first: i64 = page_number(pair.before)?
+            PageRange { first: first, last: page_number(pair.after)? }
+        None =>
+            let page: i64 = page_number(text)?
+            PageRange { first: page, last: page }
+    if range.first < 1 or range.last < range.first or range.last - range.first >= PAGES_MAX
+        return None
+    Some(range)
+
+# A page number, digits only: "-2" splits on its dash and is no number.
+fn page_number(text: StrView) -> Option<i64>
+    let digits: StrView = text.trim()
+    if digits.is_empty()
+        return None
+    for b in digits
+        if not ascii_is_digit(b)
+            return None
+    digits.parse_i64()
 
 # The image or PDF at the absolute `path`, as an attachment; Err when it
 # is not one, is a directory, is too large or does not read.
 pub fn attachment_at(path: StrView) -> Result<Attachment, ToolError>
     match media_of(path)
-        Some(media) => load_media(path, media)
+        Some(media) =>
+            let bytes: String = load_bytes(path, media)?
+            Ok(attach(media, bytes.as_view()))
         None => Err(ToolError.BadField("file_path"))
 
 # True when Read hands the file at `path` to the model as an image or a PDF.
@@ -127,7 +192,8 @@ pub fn is_media(path: StrView) -> bool
         Some(_) => true
         None => false
 
-fn load_media(abs: StrView, media: Media) -> Result<Attachment, ToolError>
+# The file at the absolute `abs`, within the API's limit for its kind.
+fn load_bytes(abs: StrView, media: Media) -> Result<String, ToolError>
     if is_dir(abs)
         return Err(ToolError.IsDir)
     let size: i64 = match stat(abs)
@@ -135,14 +201,16 @@ fn load_media(abs: StrView, media: Media) -> Result<Attachment, ToolError>
         Err(e) => return Err(ToolError.Io(e))
     if size > media.max_bytes
         return Err(ToolError.TooLarge(size))
-    let bytes: String = match read_file(abs)
-        Ok(b) => b
-        Err(e) => return Err(ToolError.Io(e))
-    Ok(Attachment {
+    match read_file(abs)
+        Ok(bytes) => Ok(bytes)
+        Err(e) => Err(ToolError.Io(e))
+
+fn attach(media: Media, bytes: StrView) -> Attachment
+    Attachment {
         kind: media.kind,
         media_type: string_from(media.media_type),
-        data: base64_encode(bytes.as_view().as_bytes(), Alphabet.Standard),
-    })
+        data: base64_encode(bytes.as_bytes(), Alphabet.Standard),
+    }
 
 fn field_path(input: @Json) -> StrView
     match input.get_field("file_path")
