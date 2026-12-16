@@ -70,6 +70,10 @@
 # wait() is 137 (128 + SIGKILL's 9) on both targets. ritz-lsp's ritz1
 # check polls the child's pipes and try_wait until a deadline, then kills.
 #
+# Several at once: wait_any(@&children) sleeps until whichever of them
+# exits first and collects it: Exited { index, code }. A build running -jN
+# refills a slot as soon as any step ends.
+#
 #     match find_command("ritz1")                # Option<String>
 #         Some(p) => ...                         # "/bin/ritz1"
 #         None => ...
@@ -88,6 +92,7 @@ import ritzlib.fs { access, is_dir }
 import ritzlib.term { make_controlling_tty, new_session }
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
+import ritzlib.time { sleep_ms }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -291,6 +296,36 @@ impl Child
             Ok(_) => pass
             Err(_) => pass
 
+# How long wait_any sleeps between try_wait rounds where Linux has no pidfds.
+const TRY_WAIT_ROUND_MS: i64 = 1
+
+# A child wait_any collected: where it was in the set, and its exit code
+# as wait() gives it.
+pub struct Exited
+    index: i64
+    code: i32
+
+# Sleep until one of `children` has exited and collect it, as its wait()
+# would: Ok(where it is and its code), the first in `children` when several
+# have exited. Err(Child) for an empty set or a child already collected (or
+# no child of the caller's); on Harland Err(Inval) past 64 children. On
+# Linux each child gets a pidfd; where there are none (before 5.3, lx) the
+# set is polled with try_wait, a millisecond apart.
+pub fn wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
+    if children.len == 0
+        return Err(Errno.Child)
+    for i in 0..children.len
+        if children[i].waited
+            return Err(Errno.Child)
+    children_wait_any(children)
+
+# Collect child `index` of `children`, which has exited.
+fn collect_at(children: @&Vec<Child>, index: i64) -> Result<Exited, Errno>
+    var child: Child = children[index]
+    let code: i32 = child.wait()?
+    children.set(index, child)
+    Ok(Exited { index: index, code: code })
+
 # ============================================================================
 # find_command / find_command_in -> Option<String>
 # ============================================================================
@@ -458,6 +493,61 @@ fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
         return Ok(Some((status >> 8) & 255))
     Ok(Some(128 + (status & 127)))
 
+# Collect the first child to exit: found by poll(2) on a pidfd per child,
+# or by try_wait rounds where there are no pidfds.
+[[target_os = "linux"]]
+fn children_wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
+    var exits: Vec<PollFd> = vec_new<PollFd>()
+    let r: Result<i64, Errno> = poll_exits(children, @&exits)
+    for i in 0..exits.len
+        var pidfd: Fd = fd_adopt(exits[i].fd)
+        match pidfd.close()
+            Ok(_) => pass
+            Err(_) => pass
+    match r
+        Ok(i) => collect_at(children, i)
+        Err(e) =>
+            match e
+                NoSys => try_wait_rounds(children)
+                _ => Err(e)
+
+# Open a pidfd per child into `exits`, then poll them until one has exited.
+[[target_os = "linux"]]
+fn poll_exits(children: @Vec<Child>, exits: @&Vec<PollFd>) -> Result<i64, Errno>
+    for i in 0..children.len
+        let fd: i64 = syscall2(SYS_PIDFD_OPEN, children[i].pid as i64, 0)
+        if fd < 0
+            return Err(errno_from_raw(fd as i32))
+        if not exits.push(PollFd { fd: fd as i32, events: POLLIN, revents: 0 })
+            var unlisted: Fd = fd_adopt(fd as i32)
+            match unlisted.close()
+                Ok(_) => pass
+                Err(_) => pass
+            return Err(Errno.NoMem)
+    loop
+        let rc: i32 = sys_poll(exits.as_ptr(), exits.len, -1)
+        if rc < 0
+            match errno_from_raw(rc)
+                Intr => continue
+                e => return Err(e)
+        for i in 0..exits.len
+            if exits[i].revents != 0
+                return Ok(i)
+
+# try_wait each child in turn, TRY_WAIT_ROUND_MS between rounds, until one
+# has exited.
+[[target_os = "linux"]]
+fn try_wait_rounds(children: @&Vec<Child>) -> Result<Exited, Errno>
+    loop
+        for i in 0..children.len
+            var child: Child = children[i]
+            match child.try_wait()?
+                Some(code) =>
+                    children.set(i, child)
+                    return Ok(Exited { index: i, code: code })
+                None => pass
+        sleep_ms(TRY_WAIT_ROUND_MS)
+
 # kill(2) with SIGKILL.
 [[target_os = "linux"]]
 fn child_kill(pid: i32) -> Result<(), Errno>
@@ -537,6 +627,21 @@ fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
     match errno_from_raw(rc as i32)
         Again => Ok(None)
         e => Err(e)
+
+# Harland's wait_any(pids, count): the index of the first child that has
+# exited, sleeping until one has; then collect it.
+[[target_os = "harland"]]
+fn children_wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
+    var pids: Vec<i32> = vec_new<i32>()
+    for i in 0..children.len
+        if not pids.push(children[i].pid)
+            return Err(Errno.NoMem)
+    let rc: i64 = syscall2(SYS_WAIT_ANY, pids.as_ptr() as i64, pids.len)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    if rc >= children.len
+        return Err(Errno.Child)
+    collect_at(children, rc)
 
 # Harland's kill(pid) (92): the child exits with 137 at its next return to
 # user.

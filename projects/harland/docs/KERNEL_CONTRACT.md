@@ -189,6 +189,24 @@ fn sys_kill(pid: i32) -> i64
   child of the caller has that pid); kill 0, or ESRCH (no child of the
   caller has that pid)
 
+#### SYS_WAIT_ANY (0x210)
+
+```ritz
+# Sleep until one of a set of the caller's children has exited
+fn sys_wait_any(pids: *i32, count: i64) -> i64
+```
+
+- The index in `pids` of the first child that has exited, sleeping until
+  one has; any child's exit wakes the caller, which looks at its set again
+  (`proc/table.ritz` `WAIT_ANY_CHILD`). Nothing is reaped: `wait(pid)` or
+  `wait_nohang(pid)` then collects the code at once. `count` is 1 to 64.
+  `ritzlib.command`'s `wait_any` is the portable API, which collects the
+  child too (Linux: a pidfd per child), so `rz build -jN` refills a slot
+  as soon as any step ends.
+- **Returns**: the index, or EINVAL (`count` out of range), EFAULT (a set
+  the caller cannot read), ECHILD (a pid is no unreaped child of the
+  caller)
+
 #### SYS_NANOSLEEP (93), SYS_CLOCK_GETTIME (94)
 
 ```ritz

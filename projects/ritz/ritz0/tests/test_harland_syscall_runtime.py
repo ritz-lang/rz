@@ -54,7 +54,7 @@ AREAS = {
         "sys_exit_handler", "sys_open_handler", "sys_spawn_handler", "sys_spawn_args_handler",
         "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
-        "sys_wait_handler", "sys_wait_nohang_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
+        "sys_wait_handler", "sys_wait_nohang_handler", "sys_wait_any_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
         "sys_reboot_handler",
         "sys_boot_progress_handler",
     ],
@@ -351,8 +351,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 0x80A); 124 with VcpuStart and VcpuWait (0xC09, 0xC0A, a vCPU on a
     # runner CPU of its own) and VmIpi and VmIdle (0xC0B, 0xC0C), which a
     # process is refused: only a guest makes them; 125 with FbPresent
-    # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E).
-    assert len(regs) == 127, regs
+    # (0x707); 127 with Chmod and Fchmod (0x11D, 0x11E); 128 with WaitAny
+    # (0x210, a wait on a set of children).
+    assert len(regs) == 128, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

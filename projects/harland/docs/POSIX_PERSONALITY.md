@@ -269,7 +269,7 @@ File (group 1), 28 calls:
 | Lstat | — | 27 | 0x11B |
 | Fsync | — | 28 | 0x11C |
 
-Process (group 2), 15 calls:
+Process (group 2), 16 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -288,6 +288,7 @@ Process (group 2), 15 calls:
 | JobKill | 246 | 13 | 0x20D |
 | JobList | 247 | 14 | 0x20E |
 | ProcessAncestry | — | 15 | 0x20F |
+| WaitAny | — | 16 | 0x210 |
 
 Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
 `IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.

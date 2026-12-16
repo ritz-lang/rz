@@ -21,10 +21,14 @@
 #   6  rzsh -c cat, asleep in wait (wait_for_child) on its cat, which sleeps
 #      on our pipe: kill stops the waiting parent too, 137; closing the
 #      pipe then lets the orphaned cat exit
+#   7  /test/spin, then /bin/true: wait_any (WaitAny 0x210) wakes for the
+#      second and collects its 0, the first still running; a set holding a
+#      collected child, or init's pid, is Err(Child)
 #
 # Exit 0 only if every claim held; each failure has its own code.
 
 import ritzlib.strview { StrView }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.fd
@@ -207,6 +211,49 @@ fn kill_waiting() -> i32
     inp.write.close()
     0
 
+# wait_any()'s Err as -1000 - errno; Ok as the index, its code in `code`.
+fn any_of(children: @&Vec<Child>) -> Exited
+    match wait_any(children)
+        Ok(exited) => exited
+        Err(e) => Exited { index: (-1000 - e.code()) as i64, code: -1 }
+
+# 7: wait on a set of children; the one that exits first is collected.
+fn wait_first() -> i32
+    var out: Pipe = Pipe { read: fd_adopt(-1), write: fd_adopt(-1) }
+    match new_pipe()
+        Some(p) => out = p
+        None => return 70
+    let spin_args: [1]StrView = ["spin"]
+    var spin_cmd: Command = command("/test/spin", @spin_args)
+    spin_cmd.stdout_to(@out.write)
+    var children: Vec<Child> = vec_new<Child>()
+    match spin_cmd.spawn()
+        Ok(c) => children.push(c)
+        Err(_) => return fail(71, "spawn /test/spin")
+    out.write.close()
+    let true_args: [1]StrView = ["true"]
+    match command("/bin/true", @true_args).spawn()
+        Ok(c) => children.push(c)
+        Err(_) => return fail(71, "spawn /bin/true")
+    let first: Exited = any_of(@&children)
+    let spin_was_running: bool = try_of(@&children[0]) == -1
+    let quick_after: i32 = wait_of(@&children[1])
+    children[0].stop()
+    out.read.close()
+    if first.index != 1 or first.code != 0
+        return fail(72, "wait_any did not collect /bin/true's 0 while /test/spin ran")
+    if not spin_was_running
+        return fail(73, "/test/spin was not still running")
+    if quick_after != -1000 - 10
+        return fail(74, "wait after wait_any collected was not Err(Child)")
+    if any_of(@&children).index != -1000 - 10
+        return fail(75, "wait_any on collected children was not Err(Child)")
+    var init: Vec<Child> = vec_new<Child>()
+    init.push(Child { pid: 1, waited: false })
+    if any_of(@&init).index != -1000 - 10
+        return fail(76, "wait_any on a pid that is no child (init) was not Err(Child)")
+    0
+
 pub fn main() -> i32
     var rc: i32 = clock()
     if rc != 0
@@ -226,5 +273,8 @@ pub fn main() -> i32
     rc = kill_waiting()
     if rc != 0
         return rc
-    print("[proc_ctl_test] ok: wall clock, sleep, try_wait, kill, kill in wait\n")
+    rc = wait_first()
+    if rc != 0
+        return rc
+    print("[proc_ctl_test] ok: wall clock, sleep, try_wait, kill, kill in wait, wait_any\n")
     0
