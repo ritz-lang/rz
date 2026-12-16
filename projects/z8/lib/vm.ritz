@@ -1488,20 +1488,44 @@ fn push_call<H: Host>(s: @&VmState<H>, spec: CallSpec) -> Result<CallOutcome, Ab
         return start_generator(s)
     Ok(CallOutcome.Pushed)
 
-# The generator function whose frame is on top has been called: park the
-# frame and hand back the generator object that will run it.
+# The generator function whose frame is on top has been called: run its
+# prologue, which binds the parameters and ends in a Suspend that parks the
+# frame, and hand back the generator object that will run the body. What
+# the prologue throws, the call throws.
 fn start_generator<H: Host>(s: @&VmState<H>) -> Result<CallOutcome, Abrupt>
-    var frame: Frame = s.stack.pop()
+    let base: i64 = s.stack.len - 1
     let record: i64 = s.generators.records.len
-    frame.generator = record
-    let object: HeapHandle = realm_try(s, s.realm.new_object_with(Some(s.generators.prototype)))?
+    s.stack[base].generator = record
+    let prototype: Option<HeapHandle> = Some(s.generators.prototype)
+    let made: Result<HeapHandle, Abrupt> = realm_try(s, s.realm.new_object_with(prototype))
+    let object: HeapHandle = match made
+        Ok(h) => h
+        Err(abrupt) =>
+            s.stack.truncate(base)
+            return Err(abrupt)
     s.generators.records.push(GeneratorRecord {
-        status: GeneratorStatus.SuspendedStart,
+        status: GeneratorStatus.Running,
         parked_at: s.generators.parked.len,
         resume_reg: NO_RESUME_REG
     })
-    s.generators.parked.push(frame)
     s.generators.by_object.insert(object.index(), record)
+    # The object is in no frame while the prologue runs; holding it keeps
+    # it, and the frame it parks, alive through a collection.
+    let held: i64 = s.holds.len
+    s.holds.push(Value.from_object(object))
+    s.generators.yielded = false
+    let outcome: Result<Value, Abrupt> = run_nested(s, base)
+    s.generators.yielded = false
+    s.holds.truncate(held)
+    match outcome
+        Ok(_) =>
+            if s.generators.records[record].status == GeneratorStatus.SuspendedYield
+                s.generators.records[record].status = GeneratorStatus.SuspendedStart
+            else
+                s.generators.records[record].status = GeneratorStatus.Completed
+        Err(abrupt) =>
+            s.generators.records[record].status = GeneratorStatus.Completed
+            return Err(abrupt)
     Ok(CallOutcome.Done(Value.from_object(object)))
 
 fn is_generator_next<H: Host>(s: @VmState<H>, value: Value) -> bool
