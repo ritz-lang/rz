@@ -53,6 +53,7 @@ SOURCES = \
 	ast \
 	types \
 	diag \
+	out_of_memory \
 	compile_arena \
 	field_repeat \
 	path_memo \

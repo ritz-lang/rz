@@ -8,7 +8,10 @@
 import klog { klog, klog_hex, klog_dec }
 import serial { StrView }
 import ritzlib.result { Result }
-import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages, pmm_fail_allocs_after, pmm_fail_allocs_off }
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages, pmm_get_total_pages,
+    pmm_fail_allocs_after, pmm_fail_allocs_off
+}
 import mm.vmm {
     PTE_WRITABLE, PTE_USER, DRV_RING_BASE, DRV_DMA_BASE, DRV_MMIO_BASE,
     DemandError, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, vmm_nx_flag,
@@ -202,6 +205,16 @@ pub fn user_mmap_reserve(num_pages: u64) -> Result<u64, Errno>
         return Err(Errno.NoMem)
     Ok(addr)
 
+# False for a mapping of more pages than the PMM manages: no amount of
+# waiting could back it, so it fails as NoMem, which an allocator reports,
+# instead of a kill when a touch finds no frame. Anything smaller is
+# reserved, as Linux's heuristic overcommit does: a program may reserve far
+# more than is free now and touch only what it uses (ritz1 reserves 1 KiB of
+# parser arena per token), and refusing on today's free count fails builds
+# that fit.
+fn mmap_fits_in_memory(num_pages: u64) -> bool
+    num_pages <= pmm_get_total_pages()
+
 # Unmap and free `count` pages mapped or reserved at addr: a failed
 # sys_mmap_impl's rollback, so NoMem leaves no page behind,
 # and the user stack's teardown and allocation unwind. Each page was mapped
@@ -277,6 +290,10 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
 
     if (map_addr + num_pages * PAGE_SIZE) > USER_MMAP_END
         klog("[mmap] ERROR: mapping would exceed mmap region\n")
+        return Errno.NoMem as i64
+
+    if not mmap_fits_in_memory(num_pages)
+        klog("[mmap] ERROR: more pages than the machine has\n")
         return Errno.NoMem as i64
 
     # Compute page table flags from protection
@@ -512,8 +529,30 @@ pub fn mmap_failure_self_test() -> bool
     let pt_addr: u64 = USER_MMAP_START + MMAP_PT_SPAN - 4 * PAGE_SIZE
     if not mmap_fail_case("page table", pt_addr)
         return false
+    if not mmap_over_memory_case()
+        return false
     klog("  mmap failure test PASSED!\n")
     return true
+
+# A mapping of one page more than the machine has, so more than is free, is
+# NoMem before any page is reserved or any table built.
+fn mmap_over_memory_case() -> bool
+    let flags: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
+    let prot: u64 = PROT_READ | PROT_WRITE
+    let addr: u64 = USER_MMAP_START
+    let length: u64 = (pmm_get_total_pages() + 1) * PAGE_SIZE
+    let before: u64 = pmm_get_free_pages()
+    let result: i64 = sys_mmap_impl(addr, length, prot, flags)
+    let after: u64 = pmm_get_free_pages()
+    if result != Errno.NoMem as i64
+        klog("  mmap failure test FAILED: a mapping larger than memory was not NoMem\n")
+        if result == addr as i64
+            sys_munmap_impl(addr, length)
+        return false
+    if any_page_in_use(addr, MMAP_FAIL_TEST_PAGES) or after != before
+        klog("  mmap failure test FAILED: a refused mapping took a page\n")
+        return false
+    true
 
 # ============================================================================
 # Boot self-test: mmap over a live mapping leaks no page
