@@ -1,0 +1,201 @@
+# sysrate: each process's syscalls a second over a window, and the
+# syscalls that made them, from the kernel's counters (docs/TRACING.md).
+#
+# Usage: sysrate [--after DELAY] [--out FILE] SECONDS [BUDGET [NAME=N ...]]
+#
+# The window opens DELAY seconds from the start (default 0); the report goes
+# to FILE, or to stdout. With BUDGET, every process (sysrate aside) is held to BUDGET calls a
+# second, or N for those named NAME; the last line is `SYSRATE OK`, or
+# `SYSRATE OVER` and the exit status 1.
+import ritzlib.fs { DirIter, dir_open, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+import ritzlib.time { sleep_ms }
+import tracetools.rates
+
+const PROC_ROOT: StrView = "/sys/proc"
+const SYSCALL_ROOT: StrView = "/sys/syscall"
+const SELF_NAME: StrView = "sysrate"
+const MS_PER_SECOND: i64 = 1000
+# The processes that made calls are listed, busiest first, then the
+# syscalls behind them.
+const BUSIEST_SYSCALLS: i64 = 12
+
+const EXIT_OVER: i32 = 1
+const EXIT_USAGE: i32 = 2
+const USAGE: StrView = "usage: sysrate [--after DELAY] [--out FILE] SECONDS [BUDGET [NAME=N ...]]\n"
+const AFTER_FLAG: StrView = "--after"
+const OUT_FLAG: StrView = "--out"
+
+# The numeric directory names under `root`.
+fn ids_under(root: StrView) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    var it: DirIter = match dir_open(root)
+        Ok(opened) => opened
+        Err(_) => return ids
+    loop
+        let entry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.kind != DT_DIR
+            continue
+        match entry.name.parse_i64()
+            Some(n) => ids.push(n)
+            None => pass
+    it.close()
+    ids
+
+# `<root>/<id>/<leaf>`'s trimmed text, or None once it is gone.
+fn leaf_text(root: StrView, id: i64, leaf: StrView) -> Option<String>
+    let num = string_from_i64(id)
+    let dir = path_join(root, num.as_view())
+    let path = path_join(dir.as_view(), leaf)
+    match read_file(path.as_view())
+        Ok(text) => Some(String.from(text.as_view().trim()))
+        Err(_) => None
+
+fn leaf_number(root: StrView, id: i64, leaf: StrView) -> Option<i64>
+    match leaf_text(root, id, leaf)
+        Some(text) => text.as_view().parse_i64()
+        None => None
+
+# Every live process's syscall count now.
+fn process_counts() -> Vec<Count>
+    var out: Vec<Count> = vec_new<Count>()
+    let pids = ids_under(PROC_ROOT)
+    for i in 0..pids.len()
+        let name = match leaf_text(PROC_ROOT, pids[i], "name")
+            Some(text) => text
+            None => continue
+        match leaf_number(PROC_ROOT, pids[i], "syscalls")
+            Some(n) => out.push(Count { id: pids[i], name: name, calls: n })
+            None => pass
+    out
+
+# Every syscall's dispatches since boot, named by its number.
+fn syscall_counts() -> Vec<Count>
+    var out: Vec<Count> = vec_new<Count>()
+    let nrs = ids_under(SYSCALL_ROOT)
+    for i in 0..nrs.len()
+        match leaf_number(SYSCALL_ROOT, nrs[i], "count")
+            Some(n) =>
+                out.push(Count { id: nrs[i], name: string_from_i64(nrs[i]), calls: n })
+            None => pass
+    out
+
+# The budget the arguments after SECONDS give, or None without one.
+fn budget_of(rest: Span<StrView>) -> Result<Option<Budget>, BudgetError>
+    if rest.len == 0
+        return Ok(None)
+    var budget: Budget = parse_budget(rest[0])?
+    for i in 1..rest.len
+        let a: Allowance = parse_allowance(rest[i])?
+        budget.allow(a.name.as_view(), a.per_second)
+    Ok(Some(budget))
+
+# Whole seconds above 0, or None.
+fn positive_seconds(text: StrView) -> Option<i64>
+    match text.parse_i64()
+        Some(n) => if n > 0 then Some(n) else None
+        None => None
+
+fn describe(err: BudgetError) -> String
+    var out: String = string_new()
+    match err
+        BudgetError.NotANumber(text) => format_into(@&out, "not a count: {text}")
+        BudgetError.NoName(text) => format_into(@&out, "not NAME=N: {text}")
+    out
+
+# The leading flags: the window's delay, the report's file, and where
+# SECONDS is.
+struct Flags
+    delay: i64
+    out: Option<StrView>
+    first: i64
+
+# `--after DELAY` and `--out FILE`, in either order, before SECONDS; None
+# for a flag without its value, or a DELAY that is not a count.
+fn flags_of(args: Span<StrView>) -> Option<Flags>
+    var flags = Flags { delay: 0, out: None, first: 1 }
+    while flags.first + 1 < args.len
+        let flag: StrView = args[flags.first]
+        let value: StrView = args[flags.first + 1]
+        if flag.eq(AFTER_FLAG)
+            flags.delay = positive_seconds(value)?
+        else if flag.eq(OUT_FLAG)
+            flags.out = Some(value)
+        else
+            break
+        flags.first += 2
+    Some(flags)
+
+# The window's report, and whether every process was within the budget
+# (true without one).
+struct Report
+    text: String
+    within: bool
+
+fn report(procs: @Vec<Rate>, calls: @Vec<Rate>, ms: i64, budget: Option<Budget>) -> Report
+    var text: String = string_new()
+    let active = busiest(procs, procs.len())
+    let proc_text = rate_lines(@active)
+    let top = busiest(calls, BUSIEST_SYSCALLS)
+    let call_text = rate_lines(@top)
+    format_into(@&text, "SYSRATE {ms} ms\n{proc_text.as_view()}SYSCALLS\n{call_text.as_view()}")
+    match budget
+        Some(b) =>
+            let over = over_budget(procs, @b, SELF_NAME)
+            if over.len() == 0
+                text.push_str("SYSRATE OK\n")
+                return Report { text: text, within: true }
+            let over_text = rate_lines(@over)
+            format_into(@&text, "SYSRATE OVER\n{over_text.as_view()}")
+            Report { text: text, within: false }
+        None => Report { text: text, within: true }
+
+pub fn main(args: Span<StrView>) -> i32
+    let flags: Flags = match flags_of(args)
+        Some(f) => f
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    if args.len <= flags.first
+        eprint("{USAGE}")
+        return EXIT_USAGE
+    let seconds: i64 = match positive_seconds(args[flags.first])
+        Some(n) => n
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    let budget: Option<Budget> = match budget_of(args.from(flags.first + 1))
+        Ok(b) => b
+        Err(err) =>
+            let why = describe(err)
+            eprint("sysrate: {why.as_view()}\n")
+            return EXIT_USAGE
+    sleep_ms(flags.delay * MS_PER_SECOND)
+    let calls_before = syscall_counts()
+    let procs_before = process_counts()
+    let started = Instant.now()
+    sleep_ms(seconds * MS_PER_SECOND)
+    let procs_after = process_counts()
+    let ms: i64 = started.elapsed().as_millis()
+    let calls_after = syscall_counts()
+    let procs = rates_between(@procs_before, @procs_after, ms)
+    let calls = rates_between(@calls_before, @calls_after, ms)
+    let done: Report = report(@procs, @calls, ms, budget)
+    match flags.out
+        Some(path) =>
+            match write_file(path, done.text.as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    let why: StrView = e.message()
+                    eprint("sysrate: {path}: {why}\n")
+                    return EXIT_USAGE
+        None => print("{done.text.as_view()}")
+    if done.within then 0 else EXIT_OVER

@@ -61,6 +61,8 @@ pub enum SysFormat
     ProcForwards        # syscalls it forwarded to the BSP
     ProcHome            # the index of the CPU it is homed on
     ProcSyscalls        # syscalls it has made
+    ProcTable           # every process, one tab-separated line each
+    CpuTable            # every CPU, one tab-separated line each
     CpuCount            # how many CPUs the MADT recorded
     CpuApicId           # that CPU's Local APIC ID
     CpuStarted          # 1 once the CPU has started, 0 otherwise
@@ -107,12 +109,13 @@ pub struct SysEntry
 
 # The row count (array lengths must be literals; the doc check keeps this
 # and the table's declared length in step).
-pub const SYS_TABLE_LEN: i64 = 63
+pub const SYS_TABLE_LEN: i64 = 65
 
-pub const SYS_TABLE: [63]SysEntry = [
+pub const SYS_TABLE: [65]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
     SysEntry { path: "/sys/klog", kind: SysKind.File, format: SysFormat.Klog, doc: "the whole kernel log ring, oldest first (dmesg)" },
-    SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per live process, named by pid" },
+    SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "table, then one directory per live process, named by pid" },
+    SysEntry { path: "/sys/proc/table", kind: SysKind.File, format: SysFormat.ProcTable, doc: "one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space" },
     SysEntry { path: "/sys/proc/<pid>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls" },
     SysEntry { path: "/sys/proc/<pid>/name", kind: SysKind.File, format: SysFormat.ProcName, doc: "the process's name" },
     SysEntry { path: "/sys/proc/<pid>/pid", kind: SysKind.File, format: SysFormat.ProcPid, doc: "the process's pid" },
@@ -129,8 +132,9 @@ pub const SYS_TABLE: [63]SysEntry = [
     SysEntry { path: "/sys/proc/<pid>/forwards", kind: SysKind.File, format: SysFormat.ProcForwards, doc: "syscalls it made on an AP that were forwarded to the BSP" },
     SysEntry { path: "/sys/proc/<pid>/home", kind: SysKind.File, format: SysFormat.ProcHome, doc: "the index of the CPU it is homed on, set at spawn; its user code runs only there" },
     SysEntry { path: "/sys/proc/<pid>/syscalls", kind: SysKind.File, format: SysFormat.ProcSyscalls, doc: "syscalls it has made since it started; flat while it busy-polls" },
-    SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count" },
+    SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count and table" },
     SysEntry { path: "/sys/cpu/count", kind: SysKind.File, format: SysFormat.CpuCount, doc: "the CPUs the MADT recorded" },
+    SysEntry { path: "/sys/cpu/table", kind: SysKind.File, format: SysFormat.CpuTable, doc: "one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated" },
     SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, isolated, forwards" },
     SysEntry { path: "/sys/cpu/<n>/apic_id", kind: SysKind.File, format: SysFormat.CpuApicId, doc: "that CPU's Local APIC ID" },
     SysEntry { path: "/sys/cpu/<n>/started", kind: SysKind.File, format: SysFormat.CpuStarted, doc: "1 once the CPU has started, else 0" },
@@ -284,10 +288,12 @@ pub enum SysPath
     Root
     Klog
     ProcRoot
+    ProcTable
     Proc(u64)
     ProcField(u64, ProcField)
     CpuRoot
     CpuCount
+    CpuTable
     Cpu(i32)
     CpuField(i32, CpuField)
     MemRoot
@@ -319,6 +325,7 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
         Root => Some(SysFormat.Dir)
         Klog => Some(SysFormat.Klog)
         ProcRoot => Some(SysFormat.Dir)
+        ProcTable => Some(SysFormat.ProcTable)
         Proc(_) => Some(SysFormat.Dir)
         ProcField(_, f) =>
             match f
@@ -339,6 +346,7 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 ProcField.Syscalls => Some(SysFormat.ProcSyscalls)
         CpuRoot => Some(SysFormat.Dir)
         CpuCount => Some(SysFormat.CpuCount)
+        CpuTable => Some(SysFormat.CpuTable)
         Cpu(_) => Some(SysFormat.Dir)
         CpuField(_, f) =>
             match f
@@ -644,6 +652,8 @@ pub fn sys_parse(path: StrView) -> SysPath
 fn sys_parse_proc(tail: StrView) -> SysPath
     if tail.len == 0
         return SysPath.ProcRoot
+    if tail.eq("table")
+        return SysPath.ProcTable
     let first: SplitPair = split_slash(tail)
     let number: Option<i64> = object_number(first.before)
     match number
@@ -662,6 +672,8 @@ fn sys_parse_cpu(tail: StrView) -> SysPath
         return SysPath.CpuRoot
     if tail.eq("count")
         return SysPath.CpuCount
+    if tail.eq("table")
+        return SysPath.CpuTable
     let first: SplitPair = split_slash(tail)
     match object_number(first.before)
         None => return SysPath.Unknown
@@ -846,6 +858,91 @@ fn put_hex_padded(out: Span<u8>, at: i64, v: u64, width: i32) -> i64
         padded = put_byte(out, padded, '0')
         pad = pad - 1
     put(out, padded, digits)
+
+# ============================================================================
+# The tables: one line per object, tab-separated
+# ============================================================================
+
+# One process's /sys/proc/table columns, each as its own file would hold
+# it. `mem_bytes` is None when the resident count is unknown.
+pub struct ProcRow
+    pid: u64
+    ppid: u64
+    job: u64
+    state: StrView
+    cpu_ns: u64
+    mem_bytes: Option<u64>
+    io_read_bytes: u64
+    io_write_bytes: u64
+    syscalls: u64
+    name: StrView
+    cmdline: StrView
+
+# One CPU's /sys/cpu/table columns.
+pub struct CpuRow
+    cpu: u64
+    apic_id: u64
+    started: u64
+    busy_ns: u64
+    idle_ns: u64
+
+const TAB: u8 = 9
+const SPACE: u8 = 32
+
+fn put_u64(out: Span<u8>, at: i64, v: u64) -> i64
+    var buf: [64]u8
+    put(out, at, fmt_u64_into(@buf, v))
+
+# `v` and a tab.
+fn put_column(out: Span<u8>, at: i64, v: u64) -> i64
+    put_byte(out, put_u64(out, at, v), TAB)
+
+# `s` with every byte below 0x20 written as a space: a column holds no tab
+# or newline, and a cmdline's NULs come out as the spaces between its words.
+fn put_spaced(out: Span<u8>, at: i64, s: StrView) -> i64
+    if at < 0 or at + s.len > out.len()
+        return -1
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        *out.get_ptr(at + i) = if b < SPACE then SPACE else b
+        i = i + 1
+    at + s.len
+
+# One /sys/proc/table line: the bytes written, or None if `out` is too
+# small.
+pub fn fmt_proc_row(row: @ProcRow, out: Span<u8>) -> Option<i64>
+    var at: i64 = put_column(out, 0, row.pid)
+    at = put_column(out, at, row.ppid)
+    at = put_column(out, at, row.job)
+    at = put_byte(out, put(out, at, row.state), TAB)
+    at = put_column(out, at, row.cpu_ns)
+    at = match row.mem_bytes
+        Some(n) => put_column(out, at, n)
+        None => put_byte(out, put_byte(out, at, '-'), TAB)
+    at = put_column(out, at, row.io_read_bytes)
+    at = put_column(out, at, row.io_write_bytes)
+    at = put_column(out, at, row.syscalls)
+    at = put_byte(out, put_spaced(out, at, row.name), TAB)
+    at = put_spaced(out, at, row.cmdline)
+    line_end(out, at)
+
+# One /sys/cpu/table line: the bytes written, or None if `out` is too small.
+pub fn fmt_cpu_row(row: @CpuRow, out: Span<u8>) -> Option<i64>
+    var at: i64 = put_column(out, 0, row.cpu)
+    at = put_column(out, at, row.apic_id)
+    at = put_column(out, at, row.started)
+    at = put_column(out, at, row.busy_ns)
+    at = put_u64(out, at, row.idle_ns)
+    line_end(out, at)
+
+# A table line's newline after the `at` bytes written, and the line's
+# length; None when a column did not fit (`at` is -1) or the newline does not.
+fn line_end(out: Span<u8>, at: i64) -> Option<i64>
+    if at < 0
+        return None
+    let n: i64 = put_newline(out, at)
+    if n < 0 then None else Some(n)
 
 # The state name a proc/table.ritz state byte spells, for /state and ps:
 # NEW, RUNNING, BLOCKED, ZOMBIE, or FREE for a slot with no process.

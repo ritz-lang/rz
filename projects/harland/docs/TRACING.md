@@ -181,6 +181,20 @@ calls were made, and their results, take the trace capability. The forwarding co
 (`/sys/cpu/<n>/forwards`, `/sys/proc/<pid>/forwards`,
 `/sys/syscall/<nr>/count`, `/sys/syscall/<nr>/forwarded`) are unchanged.
 
+### Syscall rates
+
+`/bin/sysrate [--after DELAY] [--out FILE] SECONDS [BUDGET [NAME=N ...]]`
+reads every process's `/sys/proc/<pid>/syscalls` and every
+`/sys/syscall/<nr>/count` at the start and the end of a window SECONDS
+long, opening DELAY seconds after it starts, and prints each process that
+made calls, busiest first, as `<pid> <name> <rate>/s`, then the busiest
+syscalls by number. The syscall section includes sysrate's own reads of
+`/sys/syscall`, which land inside the window; the process section leaves
+sysrate out. With BUDGET it holds every process to BUDGET calls a second,
+or N for those named NAME, and ends `SYSRATE OK` or `SYSRATE OVER` with
+the processes over (exit 1). The report goes to FILE, or to stdout. Prism's
+`idle` boot stage runs it over an idle desktop.
+
 ### Dash syscalls column
 
 dash draws one more column, `SYSCALLS`, after `NET` and before `COMMAND`.

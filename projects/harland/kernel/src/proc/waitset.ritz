@@ -249,9 +249,10 @@ pub fn waitset_disarm(slot: i32)
     waitset_input[slot] = false
 
 # The process in `slot` parks on `plan`: a send or close on any endpoint
-# wakes it if the plan lists one, an input record if it is under
-# WAIT_INPUT, and console input or any pipe or pty change if it is under
-# WAIT_STDIN (each such wake re-checks fd 0), until waitset_disarm. IF=0.
+# wakes it if the plan lists one, any pipe or pty change if it lists an fd,
+# an input record if it is under WAIT_INPUT, and console input or any pipe
+# or pty change if it is under WAIT_STDIN (each such wake re-checks its fds),
+# until waitset_disarm. IF=0.
 pub fn waitset_watch_plan(slot: i32, plan: @WaitPlan)
     if slot < 0
         return
@@ -259,6 +260,9 @@ pub fn waitset_watch_plan(slot: i32, plan: @WaitPlan)
         match plan.sources[s as i32].kind
             SourceKind.Channel => waitset_channels[slot] = true
             SourceKind.Shm => pass
+            SourceKind.Fd =>
+                waitset_pipes[slot] = true
+                waitset_ptys[slot] = true
     waitset_input[slot] = plan.with_input
     if plan.with_stdin
         waitset_console[slot] = true
@@ -580,6 +584,7 @@ pub fn waitset_forget_pid(pid: u64)
 pub enum SourceKind: u32
     Shm         # a shm object: its latch
     Channel     # a channel endpoint: its queue and its peer
+    Fd          # the caller's pipe or pty fd: read by the syscall, not here
 
 # The bits a channel endpoint reports.
 const CHANNEL_BITS: u32 = EVENT_DATA | EVENT_PEER_CLOSE
@@ -661,6 +666,19 @@ impl WaitPlan
     pub fn add_input(self: @&WaitPlan)
         self.with_input = true
 
+    # List the caller's fd `fd` (SOURCE_FD), a pipe or pty end the syscall
+    # checked. False when the plan already holds WAIT_SOURCE_CAP sources.
+    pub fn add_fd(self: @&WaitPlan, fd: i32) -> bool
+        if self.source_count >= WAIT_SOURCE_CAP or fd < 0
+            return false
+        let i: i32 = self.source_count as i32
+        self.sources[i].handle = fd as u64
+        self.sources[i].object_id = 0
+        self.sources[i].mask = EVENT_DATA
+        self.sources[i].kind = SourceKind.Fd
+        self.source_count = self.source_count + 1
+        true
+
     # Make the caller's fd 0 a source (WAIT_STDIN).
     pub fn add_stdin(self: @&WaitPlan)
         self.with_stdin = true
@@ -674,6 +692,7 @@ fn source_bits(src: PlanSource) -> u32
 # latch's bits under the source's mask, or a channel endpoint's state.
 fn source_ready(src: PlanSource, pid: u64) -> u32
     match src.kind
+        SourceKind.Fd => 0
         SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
         SourceKind.Shm =>
             let i: i32 = latch_slot(src.object_id, pid)
@@ -686,6 +705,7 @@ fn source_ready(src: PlanSource, pid: u64) -> u32
 # cleared by reading its messages, not here.
 fn take_source(src: PlanSource, pid: u64) -> u32
     match src.kind
+        SourceKind.Fd => 0
         SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
         SourceKind.Shm =>
             let i: i32 = latch_slot(src.object_id, pid)

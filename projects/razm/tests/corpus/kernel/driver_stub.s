@@ -26,7 +26,7 @@
 #                   5  the same again        -> 1 at the deadline:
 #                      out_count 0, out[0] kept
 #                   6  deadline SHM_WAIT_LONG_MS -> 1 at DEVICE_WAIT_MS, the
-#                      cap (the kernel's test gives the stub one second)
+#                      cap (the kernel's test gives the stub three seconds)
 #                   7  deadline 0            -> 1: checks once
 #   mode 4 (CONSOLE_POLL, #4829): one poll(2) on { fd 0, POLLIN } with
 #                   timeout RSI ms; the exit status is
@@ -326,7 +326,7 @@
 .equ ERRNO_NODEV,     -19
 .equ SHM_WAIT_LONG_MS, 5000
 # driver_abi/src/wait.ritz: DrvIrqWait's cap on WaitRequest.deadline
-.equ DEVICE_WAIT_MS, 100
+.equ DEVICE_WAIT_MS, 1000
 # Modes 7-9 (postinit.ritz ATTACH_* and LINK_TEST_*; driver_abi/src/link.ritz)
 .equ EVENT_ATTACH,    64
 .equ ERRNO_AGAIN,     -11

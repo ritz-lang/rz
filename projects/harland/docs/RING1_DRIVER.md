@@ -199,7 +199,7 @@ If the status readback does not return 0, or the IOTLB invalidation does not com
 
 ### 4. One waitable interrupt
 
-Syscall `DrvIrqWait` = 220. It is the driver's wait over its process wait set, and this device's `CAP_TYPE_IRQ` object is one source on that set. The handler checks that the caller holds the IRQ handle. The other sources are the shm objects the caller lists, including the frame object, so a TX `ShmNotify` has a defined target. `DEVICE_WAIT_MS` is 100. That deadline is the quiet-link backstop for the whole set. The 300-send burst does not depend on it firing.
+Syscall `DrvIrqWait` = 220. It is the driver's wait over its process wait set, and this device's `CAP_TYPE_IRQ` object is one source on that set. The handler checks that the caller holds the IRQ handle. The other sources are the shm objects the caller lists, including the frame object, so a TX `ShmNotify` has a defined target. `DEVICE_WAIT_MS` is 1000. That deadline is the quiet-link backstop for the whole set. The 300-send burst does not depend on it firing.
 
 ```ritz
 disable_interrupts()

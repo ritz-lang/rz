@@ -467,6 +467,54 @@ DASH_STALL_GAP_S = 2.0
 # for long enough to outlast the stage, and its row must show a non-zero NET
 # side (`<.01` counts: slirp under TCG moves well under 10 MB/s).
 DASH_NET_SECONDS = 120
+# The idle scenario (`--idle`): /bin/sysrate in the background, then dash
+# in the terminal, nothing typed or drawn but dash's refreshes. sysrate's
+# window opens IDLE_AFTER_S after it starts, once dash has drawn, and lasts
+# IDLE_WINDOW_S; dash quits IDLE_MARGIN_S after it, and the shell prints
+# sysrate's verdict from IDLE_OUT. Every process must stay under IDLE_BUDGET
+# syscalls a second, or its allowance.
+IDLE_AFTER_S = 4
+IDLE_WINDOW_S = 5
+IDLE_MARGIN_S = 2
+IDLE_BUDGET = 10
+# The processes whose idle work is dash's refresh, each allowed its cost
+# with room to spare (measured, KVM: dash 38, prism_session 16, netd 10):
+# - dash: every 800 ms it reads /sys/cpu/table, /sys/proc/table, two
+#   /sys/mem files and netd's /sys/net/procs and /sys/net/links (open,
+#   read, read to the end, close), NetInfo, NetAddr and the window size,
+#   writes one frame and polls its keys: about 30 calls a refresh.
+# - prism_session: one wake per dash frame reads the pty, paints, presents
+#   and parks again: about 13 calls a frame.
+# - netd: answers dash's two /sys/net reads a refresh (a request page
+#   mapped and a wait each), and wakes once a second on DrvIrqWait's
+#   quiet-link backstop.
+IDLE_ALLOWANCES: tuple[str, ...] = ("dash=45", "prism_session=25", "netd=15")
+IDLE_OUT = "/tmp/idle.txt"
+IDLE_RESULT_WAIT_S = 30.0
+# One process's line, as sysrate prints it: `<pid> <name> <rate>/s`.
+IDLE_RATE = re.compile(r"(\d+) (\S+) (\d+\.\d)/s")
+
+
+def idle_command() -> str:
+    """The background sysrate line the idle scenario types first."""
+    words = ["sysrate", "--after", str(IDLE_AFTER_S), "--out", IDLE_OUT,
+             str(IDLE_WINDOW_S), str(IDLE_BUDGET), *IDLE_ALLOWANCES, "&"]
+    return " ".join(words)
+
+
+def idle_verdict(lines: list[str]) -> str | None:
+    """`OK` or `OVER` once sysrate printed its verdict, else None."""
+    for line in lines:
+        if "SYSRATE OK" in line:
+            return "OK"
+        if "SYSRATE OVER" in line:
+            return "OVER"
+    return None
+
+
+def idle_rates(lines: list[str]) -> list[str]:
+    """Each `<pid> <name> <rate>/s` sysrate drew on the screen."""
+    return [" ".join(m.groups()) for line in lines for m in IDLE_RATE.finditer(line)]
 DASH_NET_COMMAND = "rperf"
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
@@ -3567,6 +3615,8 @@ def watch(args: argparse.Namespace) -> int:
     ctrl_at = 0.0
     # The DOOM scenario: when its phase began, and the pictures seen.
     phase_at = 0.0
+    idle_table_seen = False
+    idle_started = 0.0
     open_at = 0.0
     doom_sigs: set[int] = set()
     walk_held_s = DOOM_WALK_S
@@ -3770,6 +3820,11 @@ def watch(args: argparse.Namespace) -> int:
                     if args.dash:
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                         phase, after_desktop = "desktop", "dash-terminal"
+                        time.sleep(0.1)
+                        continue
+                    if args.idle:
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase, after_desktop = "desktop", "idle-terminal"
                         time.sleep(0.1)
                         continue
                     if args.vkcube_gpu:
@@ -4746,6 +4801,72 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "echo"
                 time.sleep(0.1)
                 continue
+            if phase == "idle-terminal":
+                # sysrate runs in the background, its window opening after
+                # dash has started and drawn, and writes its verdict to a
+                # file the shell prints after dash quits.
+                if terminal_ready(lines):
+                    save(shots, phase, shot, text)
+                    command = idle_command()
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(command)))
+                    print(f"IDLE WINDOW {command}")
+                    idle_started = time.monotonic()
+                    phase = "idle-started"
+                time.sleep(0.1)
+                continue
+            if phase == "idle-started":
+                if job_prompt_back(lines, "sysrate --after"):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH))
+                    phase_at = time.monotonic()
+                    phase = "idle-dash"
+                time.sleep(0.1)
+                continue
+            if phase == "idle-dash":
+                # dash's table up through the whole window, then q.
+                verdict = dash_table_verdict(lines) if settled else None
+                if verdict is not None and verdict[0] and not idle_table_seen:
+                    save(shots, "idle-dash", shot, text)
+                    idle_table_seen = True
+                    if time.monotonic() - idle_started >= IDLE_AFTER_S:
+                        why = (f"dash's table came up after sysrate's window opened "
+                               f"({IDLE_AFTER_S} s): raise IDLE_AFTER_S")
+                        break
+                if idle_table_seen and time.monotonic() - idle_started >= IDLE_AFTER_S + IDLE_WINDOW_S + IDLE_MARGIN_S:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(DASH_QUIT))
+                    phase = "idle-quit"
+                elif not idle_table_seen and time.monotonic() - phase_at >= DASH_DRAW_WAIT_S:
+                    save(shots, "idle-dash", shot, text)
+                    why = f"dash drew no process table within {DASH_DRAW_WAIT_S:.0f} s of `dash`"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "idle-quit":
+                if terminal_ready(lines) and dash_table_verdict(lines) is None:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(typed_line(f"cat {IDLE_OUT}")))
+                    phase_at = time.monotonic()
+                    phase = "idle-rate"
+                time.sleep(0.1)
+                continue
+            if phase == "idle-rate":
+                verdict_word = idle_verdict(lines) if settled else None
+                if verdict_word is not None:
+                    save(shots, phase, shot, text)
+                    for rate in idle_rates(lines):
+                        print(f"IDLE RATE {rate}")
+                    if verdict_word == "OK":
+                        print("IDLE BUDGET every process under its budget")
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                    else:
+                        why = f"an idle process is over its syscall budget: {idle_rates(lines)}"
+                    break
+                if time.monotonic() - phase_at >= IDLE_RESULT_WAIT_S:
+                    save(shots, phase, shot, text)
+                    why = f"sysrate's verdict was not in {IDLE_OUT} within {IDLE_RESULT_WAIT_S:.0f} s"
+                    break
+                time.sleep(0.1)
+                continue
             if phase == "dash-terminal":
                 if terminal_ready(lines):
                     save(shots, "dash-terminal", shot, text)
@@ -5612,6 +5733,13 @@ def main(argv: list[str]) -> int:
              "table with every command readable at the COMMAND column across "
              "refreshes, /test/spin started first shows CPU above 0%%, and q "
              "returns to the prompt",
+    )
+    w.add_argument(
+        "--idle",
+        action="store_true",
+        help="the idle scenario: dash in one pane and /bin/sysrate in a "
+             "second; every process stays under its syscall budget while "
+             "nothing is typed",
     )
     w.add_argument(
         "--dash-net",

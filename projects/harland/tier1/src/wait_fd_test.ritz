@@ -1,0 +1,123 @@
+# wait_fd_test: a Watch (ShmWait) over pipe and pty fds, the wait an idle
+# terminal session parks in.
+#
+#   1  a pipe's read end: the wait times out while it is empty, ends once a
+#      byte is written, times out again once the byte is read, and ends
+#      when the last writer is gone (end of file)
+#   2  a pty master: the wait times out while the slave has written
+#      nothing and ends once it has
+#   3  an fd that is no pipe read end and no pty (a pipe's write end, a
+#      file) makes the wait Err(BadF)
+#
+# Exit 0 only if every claim held; each failure has its own code.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, O_RDONLY, fd_open, pipe }
+import ritzlib.ipc { Watch }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.time { duration_ms }
+
+# Long enough to see a wait end at its timeout, short enough for the boot.
+const QUIET_MS: i64 = 30
+# Far longer than a ready source takes: a wait that runs this long missed it.
+const READY_MS: i64 = 5000
+const THIS_PROGRAM: StrView = "/test/wait_fd_test"
+
+# What one wait on `fd` alone gave.
+enum Woke
+    Ready
+    TimedOut
+    Refused(Errno)
+
+fn wait_on(fd: @Fd, ms: i64) -> Woke
+    var watch: Watch = Watch.new()
+    if not watch.add_fd(fd)
+        return Woke.Refused(Errno.Inval)
+    match watch.wait(duration_ms(ms))
+        Ok(ready) => if ready then Woke.Ready else Woke.TimedOut
+        Err(e) => Woke.Refused(e)
+
+fn is_ready(w: Woke) -> bool
+    match w
+        Woke.Ready => true
+        Woke.TimedOut => false
+        Woke.Refused(_) => false
+
+fn is_timeout(w: Woke) -> bool
+    match w
+        Woke.TimedOut => true
+        Woke.Ready => false
+        Woke.Refused(_) => false
+
+fn is_badf(w: Woke) -> bool
+    match w
+        Woke.Refused(e) => e.code() == Errno.BadF.code()
+        Woke.Ready | Woke.TimedOut => false
+
+fn say(what: StrView)
+    print("[wait_fd_test] FAIL: {what}\n")
+
+fn check_pipe() -> i32
+    var p: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) => return 10
+    if not is_timeout(wait_on(@p.read, QUIET_MS))
+        say("an empty pipe was ready")
+        return 11
+    match p.write.write_str("x")
+        Ok(_) => pass
+        Err(_) => return 12
+    if not is_ready(wait_on(@p.read, READY_MS))
+        say("a pipe holding a byte was not ready")
+        return 13
+    var byte: [1]u8
+    match p.read.read(span_from_ptr<u8>(@byte[0], 1))
+        Ok(n) =>
+            if n != 1
+                return 14
+        Err(_) => return 14
+    if not is_timeout(wait_on(@p.read, QUIET_MS))
+        say("a drained pipe was ready")
+        return 15
+    if not is_badf(wait_on(@p.write, QUIET_MS))
+        say("a pipe's write end was not refused")
+        return 16
+    let _closed = p.write.close()
+    if not is_ready(wait_on(@p.read, READY_MS))
+        say("a pipe with no writer left was not ready")
+        return 17
+    0
+
+fn check_pty() -> i32
+    let pty: Pty = match pty_open()
+        Ok(made) => made
+        Err(_) => return 20
+    if not is_timeout(wait_on(pty.master_fd(), QUIET_MS))
+        say("a quiet pty master was ready")
+        return 21
+    match pty.slave_fd().write_str("y")
+        Ok(_) => pass
+        Err(_) => return 22
+    if not is_ready(wait_on(pty.master_fd(), READY_MS))
+        say("a pty master with output was not ready")
+        return 23
+    0
+
+fn check_file() -> i32
+    let file: Fd = match fd_open(THIS_PROGRAM, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return 30
+    if not is_badf(wait_on(@file, QUIET_MS))
+        say("a file was not refused")
+        return 31
+    0
+
+pub fn main() -> i32
+    let piped: i32 = check_pipe()
+    if piped != 0
+        return piped
+    let ptyd: i32 = check_pty()
+    if ptyd != 0
+        return ptyd
+    check_file()

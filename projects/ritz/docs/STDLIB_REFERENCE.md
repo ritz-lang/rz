@@ -3662,8 +3662,9 @@ Fixed-size messages between processes over a channel endpoint (Harland;
 either end sends `Message`s of 4096 bytes: a 16-byte header and up to 4080
 payload bytes. `recv` is non-blocking and answers `Err(Again)` when the
 queue is empty. A server with nothing left to read parks on a `Watch` of
-its endpoints (and, for the display server, the input device) instead of
-sleeping between polls: a message, a closed peer or a key wakes it.
+its endpoints, its pipe and pty fds (and, for the display server, the input
+device) instead of sleeping between polls: a message, a closed peer, bytes
+to read or a key wakes it.
 
 **Targets**: Harland only.
 
@@ -3694,9 +3695,11 @@ pub struct Received
 |----------------|-----------|-------------|
 | `Watch.new` | `fn() -> Watch` | A watch on nothing; its wait only times out |
 | `w.add_endpoint(h)` | `fn(@CapHandle) -> bool` | Watch an endpoint too; false past `WAIT_ENDPOINTS_MAX` (8) |
+| `w.add_fd(fd)` | `fn(@Fd) -> bool` | Watch a pipe's read end or a pty end too; false past `WAIT_FDS_MAX` (64) |
 | `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
-| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, or input has a record (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability |
+| `w.fds()` | `fn() -> i64` | How many fds are watched |
+| `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd can be read (bytes, or the other side gone), or input has a record (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

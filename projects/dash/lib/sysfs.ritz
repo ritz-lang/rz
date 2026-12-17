@@ -1,14 +1,14 @@
-# sysfs: the CPU, memory and process files Harland's kernel serves under
+# sysfs: the CPU, memory and process tables Harland's kernel serves under
 # /sys, read into samples and a ConsoleView. Every reader takes the tree's
 # root (SYSFS_ROOT, or a test's fake tree). A file that cannot be read is
-# empty, so a reader never fails.
-import ritzlib.fs { DirIter, dir_open, path_join, read_file }
+# empty, so a reader never fails. One refresh reads each table once: a file
+# per CPU or process field would cost the idle monitor hundreds of syscalls
+# a second.
+import ritzlib.fs { path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.sort { sort }
 import ritzlib.string { String, string_from_i64, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.sys { DT_DIR }
 
 import lib.console
 import lib.counters
@@ -18,60 +18,44 @@ import lib.sysnet
 # Where the kernel serves its tree on Harland.
 pub const SYSFS_ROOT: StrView = "/sys"
 
-# One CPU's counters from a single read of `<root>/cpu/<n>`.
+# `<root>/cpu/table`'s columns: cpu, apic_id, started, busy_ns, idle_ns.
+const CPU_COLUMNS: i64 = 5
+# `<root>/proc/table`'s columns: pid, ppid, job, state, cpu_ns, mem_bytes,
+# io_read_bytes, io_write_bytes, syscalls, name, cmdline.
+const PROC_COLUMNS: i64 = 11
+
+# One CPU's counters from one line of `<root>/cpu/table`.
 pub struct CpuSample
     index: i64
     started: String
     times: CpuTimes
 
-# One read of the CPU and process counters: what an interval's rates are
-# measured between.
+# The text the console shows for one process: its job, state word, name and
+# arguments (joined by spaces).
+pub struct ProcText
+    pid: i64
+    job: String
+    state: String
+    name: String
+    cmdline: String
+
+# One read of the CPU and process tables: what an interval's rates are
+# measured between, and what the console lists.
 pub struct Reading
     cpus: Vec<CpuSample>
     procs: Vec<ProcCounters>
+    texts: Vec<ProcText>
 
 impl Reading
     # The tree under `root` now; its `net` directory is netd's.
     pub fn of(root: StrView) -> Reading
-        Reading { cpus: read_cpu_samples(root), procs: read_proc_counters(root) }
-
-# `<root>/<dir>`'s CPUs or processes: the numeric directory names, ascending.
-fn dir_ids(root: StrView, dir: StrView) -> Vec<i64>
-    var ids: Vec<i64> = vec_new<i64>()
-    let path = path_join(root, dir)
-    var it: DirIter = match dir_open(path.as_view())
-        Ok(opened) => opened
-        Err(_) => return ids
-    loop
-        let entry = match it.next_entry()
-            Some(found) => found
-            None => break
-        if entry.kind != DT_DIR
-            continue
-        match entry.name.parse_i64()
-            Some(n) =>
-                if n >= 0
-                    ids.push(n)
-            None => pass
-    it.close()
-    sort(@&ids)
-    ids
-
-# `<root>/<dir>/<id>/<leaf>`'s text, or None when it cannot be read.
-fn node_file(root: StrView, dir: StrView, id: i64, leaf: StrView) -> Option<String>
-    let num = string_from_i64(id)
-    let base = path_join(root, dir)
-    let child = path_join(base.as_view(), num.as_view())
-    let path = path_join(child.as_view(), leaf)
-    match read_file(path.as_view())
-        Ok(text) => Some(text)
-        Err(_) => None
-
-# `<root>/<dir>/<id>/<leaf>`'s text, or empty when it cannot be read.
-fn node_text(root: StrView, dir: StrView, id: i64, leaf: StrView) -> String
-    match node_file(root, dir, id, leaf)
-        Some(text) => text
-        None => string_new()
+        var reading = Reading {
+            cpus: read_cpu_samples(root),
+            procs: vec_new<ProcCounters>(),
+            texts: vec_new<ProcText>(),
+        }
+        read_proc_table(root, @&reading)
+        reading
 
 # `<root>/<path>`'s text, or empty when it cannot be read.
 fn root_text(root: StrView, path: StrView) -> String
@@ -80,20 +64,104 @@ fn root_text(root: StrView, path: StrView) -> String
         Ok(text) => text
         Err(_) => string_new()
 
-# `<root>/cpu` as one read found it, by index.
+# `line`'s tab-separated cells into `cells`, the last taking the rest of the
+# line. None when the line has fewer cells than `cells`.
+fn split_cells(line: StrView, cells: [StrView]) -> Option<()>
+    var rest = line
+    for i in 0..cells.len - 1
+        let pair = rest.split_once('\t')?
+        cells[i] = pair.before
+        rest = pair.after
+    cells[cells.len - 1] = rest
+    Some(())
+
+# The next line of `rest`, which moves past it; the last line need not end
+# in a newline.
+fn take_line(rest: @&StrView) -> StrView
+    match rest.split_once('\n')
+        Some(pair) =>
+            *rest = pair.after
+            pair.before
+        None =>
+            let last = *rest
+            *rest = ""
+            last
+
+# One line of `<root>/cpu/table`, or None when it is not one.
+pub fn parse_cpu_line(line: StrView) -> Option<CpuSample>
+    var cells: [CPU_COLUMNS]StrView = [""; CPU_COLUMNS]
+    split_cells(line, @&cells)?
+    let index = counter_value(cells[0])?
+    Some(CpuSample {
+        index: index,
+        started: String.from(cells[2]),
+        times: CpuTimes.busy_idle(file_number(cells[3]), file_number(cells[4])),
+    })
+
+# `<root>/cpu/table` as one read found it, by index; a line that is not a
+# CPU's is skipped.
 fn read_cpu_samples(root: StrView) -> Vec<CpuSample>
     var out: Vec<CpuSample> = vec_new<CpuSample>()
-    let ids = dir_ids(root, "cpu")
-    for i in 0..ids.len()
-        let id = ids[i]
-        let busy = node_text(root, "cpu", id, "busy_ns")
-        let idle = node_text(root, "cpu", id, "idle_ns")
-        out.push(CpuSample {
-            index: id,
-            started: node_text(root, "cpu", id, "started"),
-            times: CpuTimes.busy_idle(file_number(busy.as_view()), file_number(idle.as_view())),
-        })
+    let text = root_text(root, "cpu/table")
+    var rest = text.as_view()
+    while rest.len > 0
+        match parse_cpu_line(take_line(@&rest))
+            Some(cpu) => out.push(cpu)
+            None => pass
     out
+
+# One process's line of `<root>/proc/table`.
+pub struct ProcLine
+    counters: ProcCounters
+    text: ProcText
+
+# One line of `<root>/proc/table`, or None when it is not one. A counter
+# that is not a number (the kernel's `-` for an unknown one) is unknown.
+pub fn parse_proc_line(line: StrView) -> Option<ProcLine>
+    var cells: [PROC_COLUMNS]StrView = [""; PROC_COLUMNS]
+    split_cells(line, @&cells)?
+    let pid = counter_value(cells[0])?
+    Some(ProcLine {
+        counters: ProcCounters {
+            pid: pid,
+            cpu_ns: counter_value(cells[4]),
+            mem_bytes: counter_value(cells[5]),
+            io_read: counter_value(cells[6]),
+            io_write: counter_value(cells[7]),
+            net_rx: None,
+            net_tx: None,
+            syscalls: counter_value(cells[8]),
+        },
+        text: ProcText {
+            pid: pid,
+            job: String.from(cells[2]),
+            state: String.from(cells[3]),
+            name: String.from(cells[9]),
+            cmdline: String.from(cells[10].trim()),
+        },
+    })
+
+# Each process's counters and text now into `reading`: `<root>/proc/table`
+# for CPU, memory, file bytes and syscalls, netd's `<root>/net/procs` for
+# network bytes (unknown without netd).
+fn read_proc_table(root: StrView, reading: @&Reading)
+    let net_root = path_join(root, "net")
+    let net = read_net_procs(net_root.as_view())
+    let text = root_text(root, "proc/table")
+    var rest = text.as_view()
+    while rest.len > 0
+        let found = match parse_proc_line(take_line(@&rest))
+            Some(line) => line
+            None => continue
+        var counters = found.counters
+        match @net
+            Some(rows) =>
+                let moved = net_bytes_of(@rows, counters.pid)
+                counters.net_rx = Some(moved.rx)
+                counters.net_tx = Some(moved.tx)
+            None => pass
+        reading.procs.push(counters)
+        reading.texts.push(found.text)
 
 # How many CPUs have started: what a process's CPU share is out of.
 fn started_cpus(cpus: @Vec<CpuSample>) -> i64
@@ -114,40 +182,6 @@ fn load_cpus(view: @&ConsoleView, prev: @Vec<CpuSample>, now: @Vec<CpuSample>)
                 milli = cur.times.busy_milli_since(@prev[k].times)
         view.add_cpu(cur.index, cur.started.as_view(), milli)
 
-# `<root>/proc/<pid>/<leaf>` as a counter, or None when it cannot be read.
-fn node_counter(root: StrView, pid: i64, leaf: StrView) -> Option<i64>
-    match node_file(root, "proc", pid, leaf)
-        Some(text) => counter_value(text.as_view())
-        None => None
-
-# Each process's counters now: `<root>/proc` for CPU, memory and file bytes,
-# netd's `<root>/net/procs` for network bytes (unknown without netd).
-fn read_proc_counters(root: StrView) -> Vec<ProcCounters>
-    var out: Vec<ProcCounters> = vec_new<ProcCounters>()
-    let net_root = path_join(root, "net")
-    let net = read_net_procs(net_root.as_view())
-    let pids = dir_ids(root, "proc")
-    for i in 0..pids.len()
-        let pid = pids[i]
-        var counters = ProcCounters {
-            pid: pid,
-            cpu_ns: node_counter(root, pid, "cpu_ns"),
-            mem_bytes: node_counter(root, pid, "mem_bytes"),
-            io_read: node_counter(root, pid, "io_read_bytes"),
-            io_write: node_counter(root, pid, "io_write_bytes"),
-            net_rx: None,
-            net_tx: None,
-            syscalls: node_counter(root, pid, "syscalls"),
-        }
-        match @net
-            Some(rows) =>
-                let moved = net_bytes_of(@rows, pid)
-                counters.net_rx = Some(moved.rx)
-                counters.net_tx = Some(moved.tx)
-            None => pass
-        out.push(counters)
-    out
-
 # The screen's snapshot of the tree under `root`: memory now, and each CPU's
 # and process's use from `prev` to `now`, `ms` apart. The link and the
 # network block are the caller's to fill.
@@ -159,22 +193,14 @@ pub fn take_snapshot(root: StrView, prev: @Reading, now: @Reading, ms: i64) -> C
     load_cpus(@&view, @prev.cpus, @now.cpus)
     let interval = Interval { ms: ms, cpus: started_cpus(@now.cpus) }
     for i in 0..now.procs.len()
-        let counters = @now.procs[i]
-        let pid = counters.pid
-        let pid_text = node_text(root, "proc", pid, "pid")
-        let name_text = node_text(root, "proc", pid, "name")
-        let state_text = node_text(root, "proc", pid, "state")
-        let job_text = node_text(root, "proc", pid, "job")
-        let cmdline = node_file(root, "proc", pid, "cmdline")
-        let args: Option<StrView> = match @cmdline
-            Some(text) => Some(text.as_view())
-            None => None
+        let text = @now.texts[i]
+        let pid_text = string_from_i64(text.pid)
         let files = ProcFiles {
             pid: pid_text.as_view(),
-            name: name_text.as_view(),
-            state: state_text.as_view(),
-            job: job_text.as_view(),
-            cmdline: args,
+            name: text.name.as_view(),
+            state: text.state.as_view(),
+            job: text.job.as_view(),
+            cmdline: Some(text.cmdline.as_view()),
         }
-        view.add_proc(files, usage_since(@prev.procs, counters, interval))
+        view.add_proc(files, usage_since(@prev.procs, @now.procs[i], interval))
     view

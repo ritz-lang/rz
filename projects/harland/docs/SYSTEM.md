@@ -171,8 +171,10 @@ Programs do not issue syscalls by hand. They call ritzlib (section 6).
   latches are `ShmWait`/`ShmNotify`. Driver and service rings are SPSC rings
   in such regions ([`RING1_DRIVER.md`](RING1_DRIVER.md)).
 - **One wait:** a process blocks on a set of IRQ latches, a deadline, pipes,
-  the console, shm latches and channels
-  ([`K/proc/waitset.ritz`](../kernel/src/proc/waitset.ritz)).
+  the console, shm latches, channels, the input device and its own pipe and
+  pty fds ([`K/proc/waitset.ritz`](../kernel/src/proc/waitset.ritz);
+  ritzlib's `Watch`). An idle process parks there until its next real
+  deadline; `/bin/sysrate` shows the rate of any that does not.
 
 ### Terminals and VMs
 

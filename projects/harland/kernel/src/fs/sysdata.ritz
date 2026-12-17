@@ -32,7 +32,8 @@ import fs.sys {
     SysPath, ProcField, CpuField, MemField, PciField, IrqField, StorageField, SyscallField,
     sys_parse,
     SYS_ROOT_CHILDREN_LEN, sys_root_child, sys_vm_child, sys_syscall_child,
-    state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view
+    state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
+    ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row
 }
 import fs.stat { FileKind, Stat, stat_record }
 import fs.persist { SaveStats }
@@ -238,6 +239,8 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
     match sys_parse(path)
         SysPath.Klog => snapshot_klog()
         SysPath.CpuCount => snapshot_u64(num_cpus as u64)
+        SysPath.ProcTable => snapshot_proc_table(reader)
+        SysPath.CpuTable => snapshot_cpu_table()
         SysPath.ProcField(pid, field) => snapshot_proc(pid, field)
         SysPath.CpuField(index, field) => snapshot_cpu(index, field)
         SysPath.MemField(field) => snapshot_mem(field)
@@ -302,6 +305,98 @@ fn snapshot_klog() -> Result<SysSnapshot, Errno>
         kfree(ptr)
         return Err(Errno.Io)
     Ok(SysSnapshot { ptr: ptr, len: n as u64 })
+
+# The longest table line: eleven columns, the name and the cmdline (256
+# bytes each at most, proc/table.ritz) and twenty digits for each number.
+const TABLE_LINE_MAX: i64 = 1024
+
+# Each listed process's row of /sys/proc/table, rendered into a buffer that
+# fits every process, then copied to one sized to what was written.
+fn snapshot_proc_table(reader: u64) -> Result<SysSnapshot, Errno>
+    let bound: i64 = MAX_PROCS as i64 * TABLE_LINE_MAX
+    let ptr: *u8 = kalloc(bound as u64)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let all: Span<u8> = span_from_ptr<u8>(ptr, bound)
+    var at: i64 = 0
+    var index: i32 = 0
+    loop
+        let slot: i32 = proc_slot_at(reader, index)
+        if slot < 0
+            break
+        let row: ProcRow = proc_row(slot)
+        let n: i64 = match fmt_proc_row(@row, all.slice(at, bound))
+            Some(written) => written
+            None =>
+                kfree(ptr)
+                return Err(Errno.Range)
+        at = at + n
+        index = index + 1
+    let snap: Result<SysSnapshot, Errno> = copy_table(all, at)
+    kfree(ptr)
+    snap
+
+# The /sys/proc/table columns of the process in `slot`.
+fn proc_row(slot: i32) -> ProcRow
+    let mem: Option<u64> = match vmm_resident_pages(proc_at(slot).pml4)
+        Some(pages) => Some(pages * PAGE_SIZE)
+        None => None
+    ProcRow {
+        pid: proc_at(slot).pid,
+        ppid: proc_parent_pid(slot),
+        job: proc_job(slot),
+        state: state_name(proc_state(slot)),
+        cpu_ns: tsc_cycles_to_ns(tsc_hz(), proc_run_cycles(slot, rdtsc())),
+        mem_bytes: mem,
+        io_read_bytes: proc_io_bytes(slot, IoDir.Read),
+        io_write_bytes: proc_io_bytes(slot, IoDir.Write),
+        syscalls: proc_syscalls(slot),
+        name: proc_name(slot),
+        cmdline: proc_cmdline(slot),
+    }
+
+# Every CPU's row of /sys/cpu/table.
+fn snapshot_cpu_table() -> Result<SysSnapshot, Errno>
+    let bound: i64 = MAX_CPUS as i64 * TABLE_LINE_MAX
+    let ptr: *u8 = kalloc(bound as u64)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let all: Span<u8> = span_from_ptr<u8>(ptr, bound)
+    var at: i64 = 0
+    var index: i32 = 0
+    while index < MAX_CPUS and (index as u32) < num_cpus
+        let times: CpuTime = cputime_now(index)
+        let row = CpuRow {
+            cpu: index as u64,
+            apic_id: cpu_apic_ids[index] as u64,
+            started: cpu_map_started(index) as u64,
+            busy_ns: tsc_cycles_to_ns(tsc_hz(), times.busy),
+            idle_ns: tsc_cycles_to_ns(tsc_hz(), times.idle),
+        }
+        let n: i64 = match fmt_cpu_row(@row, all.slice(at, bound))
+            Some(written) => written
+            None =>
+                kfree(ptr)
+                return Err(Errno.Range)
+        at = at + n
+        index = index + 1
+    let snap: Result<SysSnapshot, Errno> = copy_table(all, at)
+    kfree(ptr)
+    snap
+
+# The first `n` bytes of a table's render buffer in a snapshot of their own.
+# An empty table (a reader that may list no process) is a snapshot of no
+# bytes, not an error.
+fn copy_table(all: Span<u8>, n: i64) -> Result<SysSnapshot, Errno>
+    let size: u64 = if n > 0 then n as u64 else 1
+    let ptr: *u8 = kalloc(size)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    var i: i64 = 0
+    while i < n
+        *(ptr + i) = all.get(i)
+        i = i + 1
+    Ok(SysSnapshot { ptr: ptr, len: if n > 0 then n as u64 else 0 })
 
 fn snapshot_proc(pid: u64, field: ProcField) -> Result<SysSnapshot, Errno>
     let slot: i32 = proc_slot(pid)
@@ -452,6 +547,8 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
             return Ok(stat_record(FileKind.Dir, SYS_DIR_PERM, 0, 0))
         SysPath.Klog => pass
         SysPath.CpuCount => pass
+        SysPath.ProcTable => pass
+        SysPath.CpuTable => pass
         SysPath.ProcField(_, _) => pass
         SysPath.CpuField(_, _) => pass
         SysPath.MemField(_) => pass
@@ -509,7 +606,9 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
+        SysPath.ProcTable => false
         SysPath.CpuCount => false
+        SysPath.CpuTable => false
         SysPath.CpuField(_, _) => false
         SysPath.MemField(_) => false
         SysPath.PciAddrField(_, _) => false
@@ -527,15 +626,17 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
 fn child_is_dir(path: StrView, index: i32) -> bool
     match sys_parse(path)
         SysPath.Root => index != 0                     # klog is the file
-        SysPath.ProcRoot => true
-        SysPath.CpuRoot => index != 0                  # count is the file
+        SysPath.ProcRoot => index != 0                 # table is the file
+        SysPath.CpuRoot => index >= 2                  # count and table are files
         SysPath.PciRoot => true
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.Proc(_) => false
         SysPath.ProcField(_, _) => false
+        SysPath.ProcTable => false
         SysPath.Cpu(_) => false
         SysPath.CpuCount => false
+        SysPath.CpuTable => false
         SysPath.CpuField(_, _) => false
         SysPath.MemRoot => false
         SysPath.MemField(_) => false
@@ -604,7 +705,9 @@ fn fixed_child(name: Option<StrView>, out: Span<u8>) -> i64
         None => 0
 
 fn proc_root_child(reader: u64, index: i32, out: Span<u8>) -> i64
-    let slot: i32 = proc_slot_at(reader, index)
+    if index == 0
+        return copy_name(out, "table")
+    let slot: i32 = proc_slot_at(reader, index - 1)
     if slot < 0
         return 0
     var buf: [32]u8
@@ -651,7 +754,9 @@ fn proc_dir_child(pid: u64, index: i32, out: Span<u8>) -> i64
 fn cpu_root_child(index: i32, out: Span<u8>) -> i64
     if index == 0
         return copy_name(out, "count")
-    let which: i32 = index - 1
+    if index == 1
+        return copy_name(out, "table")
+    let which: i32 = index - 2
     if which < 0 or which as u32 >= num_cpus
         return 0
     var buf: [32]u8

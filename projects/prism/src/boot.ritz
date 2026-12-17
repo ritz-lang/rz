@@ -79,8 +79,12 @@ import types.picture { Picture }
 const SPLASH_FADE_MS: i64 = 250
 const SPLASH_BACKSTOP_MS: i64 = 60000
 const SPLASH_POLL_MS: i64 = 20
-# The pause between checks once there is nothing to do.
+# The pause between checks while something is polled: a client holding the
+# frame, a guest tile, the panda window, a flick being measured, a shell
+# that may exit unseen.
 const IDLE_MS: i64 = 10
+# The longest park with nothing due: the clock's minute is the slowest timer.
+const PARK_MAX_MS: i64 = 60000
 const READ_CHUNK: i64 = 256
 # A frame slower than this is logged: a full repaint is the session's largest
 # step, and a measured line shows a slow framebuffer on the serial transcript.
@@ -95,6 +99,7 @@ const SHARED_IDLE_MS: i64 = 2
 # pump keeps draining between paints, so a fast producer costs one frame per
 # interval, not one per read.
 const FRAME_MS: i64 = 16
+const US_PER_MS: i64 = 1000
 
 # Paint the session and log the frame when it took long enough to notice.
 fn paint(s: @&Session, gop: @&Gop)
@@ -339,7 +344,7 @@ fn run_workspace<C: ControlPort>(
     clock.sample(epoch_word())
     let started: Instant = Instant.now()
     var frame_at: Instant = started
-    var painted_at: Instant = started
+    var painted_us: i64 = 0
     var panda_at: Instant = started
     var lag: PointerLag = PointerLag.new(POINTER_BUDGET_US)
     var rate: GuestRate = GuestRate.new(0)
@@ -410,7 +415,8 @@ fn run_workspace<C: ControlPort>(
         let _forwarded: i64 = forward_launches(ws, control)
         if ws.expire_overlays()
             changed = true
-        if ws.tick_clock(wall_seconds())
+        let wall: Option<i64> = wall_seconds()
+        if ws.tick_clock(wall)
             changed = true
         if ws.logged_out()
             return Ok(DesktopEnd.LoggedOut)
@@ -443,48 +449,74 @@ fn run_workspace<C: ControlPort>(
                         else if not sharing
                             frame_at = Instant.now()
                 None => pass
+        let before_paint_us: i64 = started.elapsed().as_micros()
         if sharing
-            match rate.report(started.elapsed().as_micros())
+            match rate.report(before_paint_us)
                 Some(r) => report_rate(@r)
                 None => pass
         else
-            rate = GuestRate.new(started.elapsed().as_micros())
+            rate = GuestRate.new(before_paint_us)
         # While output streams, the paint waits for the frame interval; the
         # workspace stays dirty, so the paint after the last burst still comes.
-        let paced: bool = streaming and painted_at.elapsed().as_millis() < FRAME_MS
+        let since_paint_ms: i64 = (before_paint_us - painted_us) / US_PER_MS
+        let paced: bool = streaming and since_paint_ms < FRAME_MS
+        var parked: i64 = before_paint_us
         if changed and clock.paint_after_input() and not paced
-            let paint_at: Instant = Instant.now()
             workspace_paint(ws, gop)
             show(gop)
-            painted_at = Instant.now()
+            painted_us = started.elapsed().as_micros()
+            parked = painted_us
             if fresh_guest
                 let drawn: i64 = ws.shared_frame_micros().unwrap_or(0)
-                let now_us: i64 = started.elapsed().as_micros()
-                rate.shown(now_us, drawn, paint_at.elapsed().as_micros())
-            lag.shown(started.elapsed().as_micros())
-        match lag.settle(started.elapsed().as_micros())
+                rate.shown(painted_us, drawn, painted_us - before_paint_us)
+            lag.shown(painted_us)
+        match lag.settle(parked)
             Some(r) => report_flick(@r)
             None => pass
-        if not changed
-            let parked: i64 = started.elapsed().as_micros()
-            match idle(keys, if sharing then SHARED_IDLE_MS else IDLE_MS)
-                Some(how) => lag.parked(parked, started.elapsed().as_micros(), how)
-                None => pass
+        # Parked after a paint too: the wait returns at once for a key or
+        # output that came meanwhile, so nothing is looked at twice for one
+        # change. A paced paint is due at the end of its frame interval.
+        var park: i64 = FRAME_MS - since_paint_ms
+        if not changed or not paced
+            park = park_ms(ws, @clock, @lag, sharing, wall)
+        match idle(ws, keys, park)
+            Some(how) => lag.parked(parked, started.elapsed().as_micros(), how)
+            None => pass
 
-# Wait IDLE_MS for something to do, woken early by a key or pointer record
-# when the session reads the input device, and say how the wait ended.
-# Without the device, or where the kernel refuses the wait, it sleeps, as a
-# poll loop, and says None.
-fn idle(keys: bool, ms: i64) -> Option<ParkEnd>
+# How long the loop may park: a short pause while something is polled or
+# animates, else until the workspace's next timer at the wall clock's
+# reading `wall`, at most PARK_MAX_MS.
+fn park_ms(
+    ws: @&Workspace, clock: @FrameClock, lag: @PointerLag, sharing: bool, wall: Option<i64>
+) -> i64
+    if sharing
+        return SHARED_IDLE_MS
+    if clock.holds() or ws.has_guest() or ws.shows_panda() or lag.settling()
+        return IDLE_MS
+    match ws.next_due_ms(wall)
+        Some(ms) =>
+            if ms < IDLE_MS
+                return IDLE_MS
+            if ms > PARK_MAX_MS then PARK_MAX_MS else ms
+        None => PARK_MAX_MS
+
+# Park up to `ms` for something to do, woken early by a key or pointer
+# record or a shell's output when the session reads the input device, and
+# say how the wait ended. A shell the wait cannot watch holds the park to
+# IDLE_MS. Without the device, or where the kernel refuses the wait, it
+# sleeps IDLE_MS at most, as a poll loop, and says None.
+fn idle(ws: @&Workspace, keys: bool, ms: i64) -> Option<ParkEnd>
+    let poll_ms: i64 = if ms < IDLE_MS then ms else IDLE_MS
     if not keys
-        sleep_ms(ms)
+        sleep_ms(poll_ms)
         return None
     var watch: Watch = Watch.new()
     watch.add_input()
-    match watch.wait(duration_ms(ms))
+    let wait_ms: i64 = if ws.watch_terminals(@&watch) then ms else poll_ms
+    match watch.wait(duration_ms(wait_ms))
         Ok(woke) => Some(if woke then ParkEnd.Input else ParkEnd.RanOut)
         Err(_) =>
-            sleep_ms(ms)
+            sleep_ms(poll_ms)
             None
 
 # A shared guest tile's frame rate over the last window, for COM1.

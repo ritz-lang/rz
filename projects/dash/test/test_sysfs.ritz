@@ -41,54 +41,54 @@ fn made_dir(root: StrView, name: StrView) -> String
             assert false, "make the fake directory"
     path
 
-# `n` as a /sys value: decimal and a newline.
-fn value(n: i64) -> String
+# One CPU's line of the fake `cpu/table`.
+struct FakeCpu
+    started: i64
+    busy_ns: i64
+    idle_ns: i64
+
+# `<root>/cpu/table` holding `cpus`, CPU 0 first.
+[[test_helper]]
+fn put_cpus(root: StrView, cpus: [FakeCpu])
     var text = string_new()
-    text.push_i64(n)
-    text.push('\n')
-    text
+    for i in 0..cpus.len
+        let c = cpus[i]
+        format_into(@&text, "{i}\t{i}\t{c.started}\t{c.busy_ns}\t{c.idle_ns}\n")
+    let dir = path_join(root, "cpu")
+    put_file(dir.as_view(), "table", text.as_view())
 
-# `<cpu_dir>/<index>`.
-fn cpu_dir_of(cpu_dir: StrView, index: i64) -> String
-    let name = string_from_i64(index)
-    path_join(cpu_dir, name.as_view())
-
-# CPU `index`'s counters under `cpu_dir`.
+# FAKE_CPUS started CPUs, each busy for `busy[i]` of one second.
 [[test_helper]]
-fn put_cpu(cpu_dir: StrView, index: i64, busy_ns: i64, idle_ns: i64)
-    let dir = cpu_dir_of(cpu_dir, index)
-    let busy = value(busy_ns)
-    let idle = value(idle_ns)
-    put_file(dir.as_view(), "busy_ns", busy.as_view())
-    put_file(dir.as_view(), "idle_ns", idle.as_view())
+fn put_busy_cpus(root: StrView, busy: [i64])
+    var cpus: [FAKE_CPUS]FakeCpu
+    for i in 0..FAKE_CPUS
+        cpus[i] = FakeCpu { started: 1, busy_ns: busy[i], idle_ns: SECOND_NS - busy[i] }
+    put_cpus(root, @cpus)
 
-# A process directory under `proc_dir`, in job `job`.
+# The fake `proc/table`: init in the root job and a shell in job 2, each
+# with `syscalls` (`-` for none) and no other counter.
 [[test_helper]]
-fn put_proc(proc_dir: StrView, pid: StrView, name: StrView, job: StrView, cmdline: StrView)
-    let dir = made_dir(proc_dir, pid)
-    put_file(dir.as_view(), "pid", pid)
-    put_file(dir.as_view(), "name", name)
-    put_file(dir.as_view(), "state", "RUNNING\n")
-    put_file(dir.as_view(), "job", job)
-    put_file(dir.as_view(), "cmdline", cmdline)
+fn put_procs(root: StrView, init_calls: StrView, shell_calls: StrView)
+    var text = string_new()
+    format_into(@&text, "1\t0\t1\tRUNNING\t-\t-\t-\t-\t{init_calls}\tinit\tinit\n")
+    format_into(@&text, "7\t1\t2\tRUNNING\t-\t-\t-\t-\t{shell_calls}\trzsh\trzsh -i\n")
+    let dir = path_join(root, "proc")
+    put_file(dir.as_view(), "table", text.as_view())
 
 # The kernel's tree: four started CPUs that have been idle, 64 MiB with
 # 48 MiB free, init in the root job and a shell in job 2.
 [[test_helper]]
-fn fake_sys(root: StrView) -> String
-    let cpu_dir = made_dir(root, "cpu")
+fn fake_sys(root: StrView)
+    let _cpu = made_dir(root, "cpu")
+    var idle: [FAKE_CPUS]FakeCpu
     for i in 0..FAKE_CPUS
-        let name = string_from_i64(i)
-        let dir = made_dir(cpu_dir.as_view(), name.as_view())
-        put_file(dir.as_view(), "started", "1\n")
-        put_cpu(cpu_dir.as_view(), i, 0, 0)
+        idle[i] = FakeCpu { started: 1, busy_ns: 0, idle_ns: 0 }
+    put_cpus(root, @idle)
     let mem = made_dir(root, "mem")
     put_file(mem.as_view(), "free_bytes", "50331648\n")
     put_file(mem.as_view(), "total_pages", "16384\n")
-    let proc_dir = made_dir(root, "proc")
-    put_proc(proc_dir.as_view(), "1", "init\n", "1\n", "init\n")
-    put_proc(proc_dir.as_view(), "7", "rzsh\n", "2\n", "rzsh\0-i\n")
-    cpu_dir
+    let _proc = made_dir(root, "proc")
+    put_procs(root, "-", "-")
 
 # What a 4-CPU Harland shows on the serial console after one second in
 # which the CPUs were 0%, 25%, 75% and 100% busy.
@@ -126,14 +126,12 @@ fn test_four_cpus_one_bar_each() -> i32
     let tmp: TempDir = match TempDir.new()
         Ok(d) => d
         Err(_) => return 1
-    let cpu_dir = fake_sys(tmp.path())
+    fake_sys(tmp.path())
     let first = Reading.of(tmp.path())
     assert first.cpus.len() == FAKE_CPUS, "four CPUs"
     assert first.procs.len() == 2, "two processes"
-    put_cpu(cpu_dir.as_view(), 0, 0, SECOND_NS)
-    put_cpu(cpu_dir.as_view(), 1, SECOND_NS / 4, SECOND_NS * 3 / 4)
-    put_cpu(cpu_dir.as_view(), 2, SECOND_NS * 3 / 4, SECOND_NS / 4)
-    put_cpu(cpu_dir.as_view(), 3, SECOND_NS, 0)
+    var busy: [FAKE_CPUS]i64 = [0, SECOND_NS / 4, SECOND_NS * 3 / 4, SECOND_NS]
+    put_busy_cpus(tmp.path(), @busy)
     let second = Reading.of(tmp.path())
     let view = take_snapshot(tmp.path(), @first, @second, 1000)
     assert view.cpus.len() == FAKE_CPUS, "a row per CPU"
@@ -152,13 +150,14 @@ fn test_unstarted_and_new_cpus() -> i32
     let tmp: TempDir = match TempDir.new()
         Ok(d) => d
         Err(_) => return 1
-    let cpu_dir = fake_sys(tmp.path())
+    fake_sys(tmp.path())
     let first = Reading.of(tmp.path())
-    let late = cpu_dir_of(cpu_dir.as_view(), 3)
-    put_file(late.as_view(), "started", "0\n")
-    let fifth = made_dir(cpu_dir.as_view(), "4")
-    put_file(fifth.as_view(), "started", "1\n")
-    put_cpu(cpu_dir.as_view(), 4, SECOND_NS, 0)
+    var cpus: [5]FakeCpu
+    for i in 0..5
+        cpus[i] = FakeCpu { started: 1, busy_ns: 0, idle_ns: 0 }
+    cpus[3].started = 0
+    cpus[4].busy_ns = SECOND_NS
+    put_cpus(tmp.path(), @cpus)
     let second = Reading.of(tmp.path())
     let view = take_snapshot(tmp.path(), @first, @second, 1000)
     assert view.cpus.len() == 5, "the new CPU is listed"
@@ -206,11 +205,7 @@ fn test_syscalls_column_matches_the_process_snapshot() -> i32
         Ok(d) => d
         Err(_) => return 1
     fake_sys(tmp.path())
-    let procs = path_join(tmp.path(), "proc")
-    let one = path_join(procs.as_view(), "1")
-    let seven = path_join(procs.as_view(), "7")
-    put_file(one.as_view(), "syscalls", "17\n")
-    put_file(seven.as_view(), "syscalls", "4\n")
+    put_procs(tmp.path(), "17", "4")
     let reading = Reading.of(tmp.path())
     let view = take_snapshot(tmp.path(), @reading, @reading, 1000)
     assert syscall_count(@view, 1) == 17, "init's own total"
@@ -237,4 +232,33 @@ fn test_syscalls_column_matches_the_process_snapshot() -> i32
             assert ends_at(@frame, at.row, cols.usage_end(4), "4"), "the shell's cell"
         None =>
             assert false, "the shell's row"
+    0
+
+# A table line is its cells in order; a line short of a cell is not one,
+# and `-` is an unknown counter.
+[[test]]
+fn test_table_lines_parse_by_column() -> i32
+    match parse_proc_line("12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash\tdash --pid 4")
+        Some(line) =>
+            assert line.counters.pid == 12, "pid"
+            assert line.counters.cpu_ns.unwrap_or(-1) == 500, "cpu_ns"
+            assert line.counters.mem_bytes.is_none(), "- is unknown"
+            assert line.counters.io_read.unwrap_or(-1) == 7, "io_read_bytes"
+            assert line.counters.io_write.unwrap_or(-1) == 8, "io_write_bytes"
+            assert line.counters.syscalls.unwrap_or(-1) == 99, "syscalls"
+            assert line.text.job.as_view().eq("3"), "job"
+            assert line.text.state.as_view().eq("BLOCKED"), "state"
+            assert line.text.name.as_view().eq("dash"), "name"
+            assert line.text.cmdline.as_view().eq("dash --pid 4"), "the arguments, spaces and all"
+        None =>
+            assert false, "a whole line parses"
+    assert parse_proc_line("12\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash").is_none(), "no cmdline cell"
+    assert parse_proc_line("x\t1\t3\tBLOCKED\t500\t-\t7\t8\t99\tdash\t").is_none(), "no pid"
+    match parse_cpu_line("2\t4\t1\t300\t700")
+        Some(cpu) =>
+            assert cpu.index == 2, "the index"
+            assert cpu.started.as_view().eq("1"), "started"
+        None =>
+            assert false, "a CPU line parses"
+    assert parse_cpu_line("2\t4\t1\t300").is_none(), "no idle_ns cell"
     0

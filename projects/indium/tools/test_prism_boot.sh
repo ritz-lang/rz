@@ -141,7 +141,9 @@
 #                        session (no serial port), serial (COM1 on a file),
 #                        ps2, vga (the std VGA's GOP fallback), resize
 #                        (the window resized live, smaller then larger),
-#                        vkcube, doom, dash, panda
+#                        vkcube, doom, dash, idle (dash and sysrate
+#                        in two panes: every idle process under its
+#                        syscall budget), panda
 #                        (/bin/panda's window over ivshmem), steven (a
 #                        scripted steven session makes, builds and runs
 #                        the weather app with the guest's rz), split (`-- mode=
@@ -223,7 +225,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash panda steven split gpu launch edit prismd home home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven split gpu launch edit prismd home home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu"
@@ -286,7 +288,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash panda steven vulkan vkcube-gpu m1 gpu launch edit home-write home-read; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle panda steven vulkan vkcube-gpu m1 gpu launch edit home-write home-read; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -565,6 +567,7 @@ boot() {
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     [ "$scenario" = "vga" ] && machine=("${qemu_vga[@]}")
     [ "$scenario" = "doom" ] && vk=(--doom)
+    [ "$scenario" = "idle" ] && vk=(--idle)
     [ "$scenario" = "dash" ] && vk=(--dash --kernel-elf "$KERNEL_ELF")
     [ "$scenario" = "dash" ] && [ "${PRISM_DASH_NET:-1}" = "1" ] \
         && vk+=(--dash-net "$PROJECTS_DIR/rperf/build/debug/rperf")
@@ -1193,6 +1196,27 @@ stage_dash() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: dash draws its measured columns and each process's command at the COMMAND column, refresh after refresh, a busy process shows CPU, rperf shows NET (unless PRISM_DASH_NET=0), and q returns to the prompt"
+}
+
+# The idle desktop: dash in one pane and /bin/sysrate in a second, over a
+# window in which nothing is typed. Every process (prism_session, the
+# shells, dash, netd and the services) stays under prism_session.py's
+# IDLE_BUDGET syscalls a second, or its allowance there: an idle process
+# parks in a blocking wait to its next real deadline.
+stage_idle() {
+    local rc=0 out marker
+    out="$(boot idle none idle)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "IDLE WINDOW" "IDLE BUDGET"; do
+            if ! printf '%s\n' "$out" | grep -qF "$marker"; then
+                echo "FAIL: the idle boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: the idle desktop, dash and netd each stay under their syscall budget"
 }
 
 # The panda boot: its ESP is the shared one's loader and

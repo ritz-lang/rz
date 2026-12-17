@@ -21,7 +21,8 @@ and this page name the same files, kinds, formats and one-line descriptions.
 |------|------|--------|-------|
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
-| `/sys/proc` | Dir | Dir | one directory per live process, named by pid |
+| `/sys/proc` | Dir | Dir | table, then one directory per live process, named by pid |
+| `/sys/proc/table` | File | ProcTable | one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space |
 | `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls |
 | `/sys/proc/<pid>/name` | File | ProcName | the process's name |
 | `/sys/proc/<pid>/pid` | File | ProcPid | the process's pid |
@@ -38,8 +39,9 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
 | `/sys/proc/<pid>/home` | File | ProcHome | the index of the CPU it is homed on, set at spawn; its user code runs only there |
 | `/sys/proc/<pid>/syscalls` | File | ProcSyscalls | syscalls it has made since it started; flat while it busy-polls |
-| `/sys/cpu` | Dir | Dir | one directory per CPU, plus count |
+| `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
+| `/sys/cpu/table` | File | CpuTable | one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated |
 | `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, isolated, forwards |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
 | `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
@@ -242,7 +244,9 @@ answer gives an `Errno`, never a hang. One owner per prefix, registered with
 [`VFS.md`](VFS.md).
 
 netd owns `/sys/net`: `eth0`'s `addr`, `mac`, `rx_packets`, `tx_packets`,
-`rx_bytes`, `tx_bytes` and `drops`, plus `arp`, `ndp` and `sockets`. Its formats
+`rx_bytes`, `tx_bytes` and `drops`, plus `arp`, `ndp`, `sockets`, `tcp`, `procs` and
+`links` (one `name rx_bytes rx_packets tx_bytes tx_packets drops` line per
+interface, for a monitor that reads them every refresh). Its formats
 are the table in [`VFS.md`](VFS.md). A registered prefix is a child of the
 directory above it, so `ls /sys` names `net` while netd serves it — the
 listing and the lookup read the same registry.

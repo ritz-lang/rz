@@ -23,6 +23,7 @@ import ritzlib.sys {
 import ritzlib.errno { Errno, errno_check }
 import ritzlib.result { Result }
 import ritzlib.cap { CapHandle }
+import ritzlib.fd { Fd }
 import ritzlib.option { Option }
 import ritzlib.instant { Instant }
 import ritzlib.time { Duration, duration_ms }
@@ -166,20 +167,27 @@ pub fn recv_within(from: @CapHandle, msg: @&Message, patience: Duration) -> Resu
 pub fn close(endpoint: @CapHandle) -> Result<(), Errno>
     errno_check(platform_close(endpoint.packed()))
 
-# The most endpoints one Watch holds: the kernel wait's source limit.
+# The most endpoints one Watch holds.
 pub const WAIT_ENDPOINTS_MAX: i64 = 8
+# The most fds one Watch holds: with WAIT_ENDPOINTS_MAX, the kernel wait's
+# 72 sources.
+pub const WAIT_FDS_MAX: i64 = 64
+# The most records one wait copies out: the kernel's limit.
+const WAIT_RECORDS_MAX: i64 = 8
 
-# What a wait watches: channel endpoints this process receives on, and
-# optionally the input device.
+# What a wait watches: channel endpoints this process receives on, its pipe
+# and pty fds, and optionally the input device.
 pub struct Watch
     endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
     count: i64
+    fds: [WAIT_FDS_MAX]i32
+    fd_count: i64
     input: bool
 
 impl Watch
     # A watch on nothing: its wait only times out.
     pub fn new() -> Watch
-        Watch { endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, input: false }
+        Watch { endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, fds: [0; WAIT_FDS_MAX], fd_count: 0, input: false }
 
     # Watch `endpoint` too. False, and nothing added, when the watch
     # already holds WAIT_ENDPOINTS_MAX.
@@ -190,6 +198,21 @@ impl Watch
         self.count += 1
         true
 
+    # Watch `fd` too, a pipe's read end or a pty end: bytes to read, or the
+    # other side gone, wakes the wait. False, and nothing added, when the
+    # watch already holds WAIT_FDS_MAX. Another kind of fd makes the wait
+    # Err(BadF).
+    pub fn add_fd(self: @&Watch, fd: @Fd) -> bool
+        if self.fd_count >= WAIT_FDS_MAX
+            return false
+        self.fds[self.fd_count] = fd.raw()
+        self.fd_count += 1
+        true
+
+    # How many fds the watch holds.
+    pub fn fds(self: @Watch) -> i64
+        self.fd_count
+
     # Watch the input device too: a key or pointer record wakes the wait.
     pub fn add_input(self: @&Watch)
         self.input = true
@@ -198,8 +221,9 @@ impl Watch
     pub fn endpoints(self: @Watch) -> i64
         self.count
 
-    # Park until a watched endpoint has a message or has lost its peer, the
-    # input device has a record, or `timeout` passes: Ok(true) when
+    # Park until a watched endpoint has a message or has lost its peer, a
+    # watched fd can be read, the input device has a record, or `timeout`
+    # passes: Ok(true) when
     # something is ready, Ok(false) at the timeout (a timeout of zero or
     # less checks once). The wait takes nothing: recv and input_poll do, and
     # what they leave keeps the next wait from parking. Err(Perm) for an
@@ -229,7 +253,11 @@ fn platform_close(handle: u64) -> i64
 struct WaitSource
     handle: u64
     mask: u32
-    _pad: u32
+    kind: u32               # SOURCE_CAP or SOURCE_FD
+
+# WaitSource.kind: a capability handle, or one of the caller's fds.
+const SOURCE_CAP: u32 = 0
+const SOURCE_FD: u32 = 1
 
 struct WaitEvent
     handle: u64
@@ -253,13 +281,15 @@ const WAIT_COLLECTED: i64 = 2
 
 [[target_os = "harland"]]
 fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
-    var sources: [WAIT_ENDPOINTS_MAX]WaitSource
+    var sources: [WAIT_ENDPOINTS_MAX + WAIT_FDS_MAX]WaitSource
     for i in 0..watch.count
-        sources[i] = WaitSource { handle: watch.endpoints[i], mask: 0, _pad: 0 }
-    var out: [WAIT_ENDPOINTS_MAX]WaitEvent
+        sources[i] = WaitSource { handle: watch.endpoints[i], mask: 0, kind: SOURCE_CAP }
+    for i in 0..watch.fd_count
+        sources[watch.count + i] = WaitSource { handle: watch.fds[i] as u64, mask: 0, kind: SOURCE_FD }
+    var out: [WAIT_RECORDS_MAX]WaitEvent
     var req: WaitRequest = WaitRequest {
-        sources: @sources[0], source_count: watch.count as u32,
-        out_cap: WAIT_ENDPOINTS_MAX as u32, out: @out[0],
+        sources: @sources[0], source_count: (watch.count + watch.fd_count) as u32,
+        out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
         deadline: deadline_ms, out_count: 0,
         flags: if watch.input then WAIT_INPUT else 0,
     }

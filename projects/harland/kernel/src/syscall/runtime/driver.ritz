@@ -71,7 +71,11 @@
 # Errno.Perm). WAIT_STDIN adds the caller's fd 0, {0, EVENT_STDIN} last,
 # while a read of it would not block (poll.ritz stdin_readable); console
 # input and any pipe or pty change wake the wait to look again. Any other
-# flag is Errno.Inval. A send, a close or a key wakes the wait, so a display
+# flag is Errno.Inval. A source of kind SOURCE_FD is the caller's fd, a
+# pipe's read end or a pty end (any other fd is Errno.BadF, any other kind
+# Errno.Inval): its record {fd, DATA} comes after fd 0's while a read of it
+# would not block, and any pipe or pty change wakes the wait to look again.
+# A send, a close or a key wakes the wait, so a display
 # server parks on its clients and the keyboard, and a terminal client on
 # its connection and its stdin, instead of polling them on a timer.
 #
@@ -111,14 +115,15 @@ import proc.waitset {
     irq_object_known, irq_object_domain, waitset_arm, waitset_disarm, waitset_watch_plan,
 }
 import proc.waitset {
-    WaitPlan, Collected, Notify, wait_plan_new, wait_plan_irq, wait_plan_add, waitset_collect,
-    waitset_pending, shm_notify, notify_bits_ok,
+    WaitPlan, PlanSource, SourceKind, Collected, Notify, wait_plan_new, wait_plan_irq,
+    wait_plan_add, waitset_collect, waitset_pending, shm_notify, notify_bits_ok,
 }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import syscall.runtime.input { input_records_pending }
-import syscall.runtime.poll { stdin_readable }
+import syscall.runtime.poll { stdin_readable, fd_source_ok, fd_readable }
 import driver_abi.wait {
-    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_INPUT, EVENT_STDIN, WAIT_FLAGS,
+    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_DATA, EVENT_INPUT, EVENT_STDIN,
+    WAIT_FLAGS, SOURCE_CAP, SOURCE_FD,
     WAIT_INPUT, WAIT_STDIN,
     WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
@@ -148,6 +153,8 @@ import net.ring { ring_seat_driver_is, ring_driver_gone }
 import syscall.runtime.queue { queue_revoke_owner, queue_revoke_device, queue_revoke_run }
 
 const US_PER_MS: u64 = 1000
+# The largest fd a SOURCE_FD may name: an fd table has 256 entries.
+const MAX_FD_SOURCE: u64 = 255
 
 # Parks DrvIrqWait and ShmWait have made, re-parks included (the
 # drv-irq-wait and shm-wait boot tests read it to see a wait park).
@@ -184,6 +191,37 @@ pub fn held_object(pid: u32, packed: u64, cap_type: u8) -> Option<u64>
     if entry == 0 as *CapEntry or entry.cap_type != cap_type
         return None
     Some(entry.object_id)
+
+# A SOURCE_FD's handle as the caller's fd, or None when it names no pipe
+# read end or pty end of the caller.
+fn fd_source(handle: u64) -> Option<i32>
+    if handle > MAX_FD_SOURCE
+        return None
+    let fd: i32 = handle as i32
+    if fd_source_ok(fd) then Some(fd) else None
+
+# Collect the record {fd, DATA} for each of the plan's fds a read of which
+# would not block, while `got` has room under `out_cap`.
+fn collect_fds(plan: @WaitPlan, got: @&Collected, out_cap: u32)
+    for s in 0..plan.source_count
+        let src: PlanSource = plan.sources[s as i32]
+        match src.kind
+            SourceKind.Fd =>
+                if fd_readable(src.handle as i32)
+                    if not got.add(src.handle, EVENT_DATA, out_cap)
+                        return
+            SourceKind.Shm | SourceKind.Channel => pass
+
+# Whether a read of any of the plan's fds would not block.
+fn fds_ready(plan: @WaitPlan) -> bool
+    for s in 0..plan.source_count
+        let src: PlanSource = plan.sources[s as i32]
+        match src.kind
+            SourceKind.Fd =>
+                if fd_readable(src.handle as i32)
+                    return true
+            SourceKind.Shm | SourceKind.Channel => pass
+    false
 
 # What copy_request found: the plan, with the listed sources resolved to
 # their objects, or the errno. Not a Result: VtdDma and goliath's
@@ -224,6 +262,15 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
     var i: u64 = 0
     while i < count
         let source: WaitSource = *(req.sources + i)
+        if source.kind == SOURCE_FD
+            match fd_source(source.handle)
+                Some(fd) =>
+                    let _listed: bool = checked.plan.add_fd(fd)
+                None => return RequestCheck.Refused(Errno.BadF)
+            i = i + 1
+            continue
+        if source.kind != SOURCE_CAP
+            return RequestCheck.Refused(Errno.Inval)
         # A shm object's latch, else a channel endpoint; neither is Perm.
         let listed: bool = match held_object(pid, source.handle, CAP_TYPE_SHM)
             Some(id) => wait_plan_add(@checked.plan, source.handle, id, source.mask)
@@ -292,6 +339,7 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
             let _ = got.add(0, EVENT_INPUT, checked.out_cap)
         if checked.plan.with_stdin and stdin_readable()
             let _ = got.add(0, EVENT_STDIN, checked.out_cap)
+        collect_fds(@checked.plan, @&got, checked.out_cap)
         if got.count > 0
             var i: u32 = 0
             while i < got.count
@@ -314,7 +362,7 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         proc_block(BLOCK_WAIT, 0)
         let input: bool = checked.plan.with_input and input_records_pending()
         let stdin: bool = checked.plan.with_stdin and stdin_readable()
-        if input or stdin or waitset_pending(@checked.plan, pid as u64)
+        if input or stdin or fds_ready(@checked.plan) or waitset_pending(@checked.plan, pid as u64)
             proc_unblock_current()
         sched_block()
     waitset_disarm(slot)
