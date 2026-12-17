@@ -69,7 +69,8 @@ import session.hold { FrameClock }
 import session.tile { CANVAS }
 import session.launches { forward_launches }
 import session.pointer_lag { FlickReport, POINTER_BUDGET_US, ParkEnd, PointerLag }
-import session.workspace { Workspace, workspace_paint, workspace_place_cursor }
+import session.paint_hold { PaintHold }
+import session.workspace { Pumped, Workspace, workspace_paint, workspace_place_cursor }
 import term.control { ControlChannel, ControlPort }
 import term.font { MONO_FONT_PATH, MonoFont, ScreenFaces }
 import types.picture { Picture }
@@ -100,7 +101,6 @@ const SHARED_IDLE_MS: i64 = 2
 # pump keeps draining between paints, so a fast producer costs one frame per
 # interval, not one per read.
 const FRAME_MS: i64 = 16
-const US_PER_MS: i64 = 1000
 
 # Paint the session and log the frame when it took long enough to notice.
 fn paint(s: @&Session, gop: @&Gop)
@@ -345,10 +345,13 @@ fn run_workspace<C: ControlPort>(
     clock.sample(epoch_word())
     let started: Instant = Instant.now()
     var frame_at: Instant = started
-    var painted_us: i64 = 0
+    var paint_hold: PaintHold = PaintHold.new(FRAME_MS)
     var panda_at: Instant = started
     var lag: PointerLag = PointerLag.new(POINTER_BUDGET_US)
     var rate: GuestRate = GuestRate.new(0)
+    # The loop reads the clock once a turn, as it wakes; a paint or an input
+    # event reads it again for its own time.
+    var woke_us: i64 = started.elapsed().as_micros()
     loop
         var changed: bool = false
         var fresh_guest: bool = false
@@ -363,9 +366,11 @@ fn run_workspace<C: ControlPort>(
             # A client the shell ran holds no input capability, so the
             # session reads the device even while the client owns the
             # frame: its keys reach the client through the pane's pty.
+            var handled: bool = false
             loop
                 match input_poll()
                     InputPoll.Event(event) =>
+                        handled = true
                         if follow_display(@&display, event, gop, art)
                             ws.resize(art.wallpaper.clone(), gop.mode.width, gop.mode.height)
                             changed = true
@@ -380,7 +385,7 @@ fn run_workspace<C: ControlPort>(
                             ws.key_event(event)
                             changed = true
                     InputPoll.Empty =>
-                        lag.drained(started.elapsed().as_micros())
+                        lag.drained(if handled then started.elapsed().as_micros() else woke_us)
                         break
                     InputPoll.NoDevice => break
         else
@@ -408,9 +413,16 @@ fn run_workspace<C: ControlPort>(
             workspace_place_cursor(ws, gop)
             show(gop)
             lag.shown(started.elapsed().as_micros())
-        if ws.pump()
-            changed = true
-            streaming = true
+        match ws.pump()
+            Pumped.Changed =>
+                changed = true
+                streaming = true
+                paint_hold.fed(woke_us, false)
+            Pumped.CutWrite =>
+                changed = true
+                streaming = true
+                paint_hold.fed(woke_us, true)
+            Pumped.Quiet => pass
         if ws.reap()
             changed = true
         let _forwarded: i64 = forward_launches(ws, control)
@@ -450,22 +462,22 @@ fn run_workspace<C: ControlPort>(
                         else if not sharing
                             frame_at = Instant.now()
                 None => pass
-        let before_paint_us: i64 = started.elapsed().as_micros()
+        let before_paint_us: i64 = if fresh_guest then started.elapsed().as_micros() else woke_us
         if sharing
             match rate.report(before_paint_us)
                 Some(r) => report_rate(@r)
                 None => pass
         else
             rate = GuestRate.new(before_paint_us)
-        # While output streams, the paint waits for the frame interval; the
+        # While output streams, or a write is cut off, the paint waits; the
         # workspace stays dirty, so the paint after the last burst still comes.
-        let since_paint_ms: i64 = (before_paint_us - painted_us) / US_PER_MS
-        let paced: bool = streaming and since_paint_ms < FRAME_MS
+        let held: Option<i64> = paint_hold.wait_ms(before_paint_us, streaming)
         var parked: i64 = before_paint_us
-        if changed and clock.paint_after_input() and not paced
+        if changed and clock.paint_after_input() and held.is_none()
             workspace_paint(ws, gop)
             show(gop)
-            painted_us = started.elapsed().as_micros()
+            let painted_us: i64 = started.elapsed().as_micros()
+            paint_hold.painted(painted_us)
             parked = painted_us
             if fresh_guest
                 let drawn: i64 = ws.shared_frame_micros().unwrap_or(0)
@@ -476,12 +488,14 @@ fn run_workspace<C: ControlPort>(
             None => pass
         # Parked after a paint too: the wait returns at once for a key or
         # output that came meanwhile, so nothing is looked at twice for one
-        # change. A paced paint is due at the end of its frame interval.
-        var park: i64 = FRAME_MS - since_paint_ms
-        if not changed or not paced
-            park = park_ms(ws, @clock, @lag, sharing, wall)
-        match idle(ws, keys, park)
-            Some(how) => lag.parked(parked, started.elapsed().as_micros(), how)
+        # change. A held paint is due when its wait is over.
+        let park: i64 = match held
+            Some(ms) => if changed then ms else park_ms(ws, @clock, @lag, sharing, wall)
+            None => park_ms(ws, @clock, @lag, sharing, wall)
+        let parked_how: Option<ParkEnd> = idle(ws, keys, park)
+        woke_us = started.elapsed().as_micros()
+        match parked_how
+            Some(how) => lag.parked(parked, woke_us, how)
             None => pass
 
 # How long the loop may park: a short pause while something is polled or

@@ -515,9 +515,26 @@ def idle_verdict(lines: list[str]) -> str | None:
     return None
 
 
+def idle_sections(lines: list[str]) -> tuple[list[str], list[str]]:
+    """sysrate's rate lines on the screen, split at its SYSCALLS heading:
+    the processes' `<pid> <name> <rate>/s` above it and the syscalls'
+    `<nr> <nr> <rate>/s` below, up to the verdict (an OVER verdict lists
+    processes again)."""
+    at = next((i for i, line in enumerate(lines) if line.strip() == "SYSCALLS"), len(lines))
+    end = next((i for i in range(at, len(lines)) if lines[i].startswith("SYSRATE")), len(lines))
+    return lines[:at], lines[at:end]
+
+
 def idle_rates(lines: list[str]) -> list[str]:
-    """Each `<pid> <name> <rate>/s` sysrate drew on the screen."""
-    return [" ".join(m.groups()) for line in lines for m in IDLE_RATE.finditer(line)]
+    """Each process's `<pid> <name> <rate>`, from sysrate's process section."""
+    procs, _ = idle_sections(lines)
+    return [" ".join(m.groups()) for line in procs for m in IDLE_RATE.finditer(line)]
+
+
+def idle_syscalls(lines: list[str]) -> list[str]:
+    """Each busiest syscall's `<nr> <rate>`, from sysrate's SYSCALLS section."""
+    _, calls = idle_sections(lines)
+    return [f"{m.group(1)} {m.group(3)}" for line in calls for m in IDLE_RATE.finditer(line)]
 DASH_NET_COMMAND = "rperf"
 # The guest surface (`--vkcube`): the line that splits the screen, the
 # resize key that swaps the split, and how long the spin must be seen over.
@@ -4859,6 +4876,8 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, phase, shot, text)
                     for rate in idle_rates(lines):
                         print(f"IDLE RATE {rate}")
+                    for call in idle_syscalls(lines):
+                        print(f"IDLE SYSCALL {call}")
                     if verdict_word == "OK":
                         print("IDLE BUDGET every process under its budget")
                         print("PASS")

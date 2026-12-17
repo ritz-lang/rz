@@ -895,8 +895,16 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     # resolvd's /sys/net/dns is a mount nested in netd's: it is
     # listed once resolvd is up, and the resolvd boot checks it.
-    fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs"},
-                 "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp and procs", out)
+    fails += _ok(entries - {"dns"} == {"eth0", "arp", "ndp", "sockets", "tcp", "procs", "links"},
+                 "`ls -1 /sys/net` lists eth0, arp, ndp, sockets, tcp, procs and links", out)
+    # links is every interface's counters in one read: "name rx_bytes
+    # rx_packets tx_bytes tx_packets drops", one line per interface.
+    con.type_line("cat /sys/net/links")
+    out = con.expect(PROMPT, timeout)
+    links = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    eth0 = [line.split() for line in links if line.startswith("eth0 ")]
+    fails += _ok(len(eth0) == 1 and len(eth0[0]) == 6 and all(f.isdigit() for f in eth0[0][1:]),
+                 "`cat /sys/net/links` holds eth0's five counters", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
