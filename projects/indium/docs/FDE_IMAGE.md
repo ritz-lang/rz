@@ -27,9 +27,31 @@ make -C projects/indium fde-test
 | `fde-test` | `build/fde/storage-test.raw` | `build/fde/test-passphrase` (generated, git-ignored) |
 
 Both run `tools/fde_image.py build` through the one Make variable
-`FDE_BUILD`; the only difference is `--output` and `--passphrase-file`. The
-ticket's DONE WHEN is that sameness, and
-`projects/ritz/tools/test_ci_indium_fde.py` pins it.
+`FDE_BUILD`; the only differences are `--output`, `--passphrase-file` and
+the test volume's fixed Argon2id cost below.
+`projects/ritz/tools/test_ci_indium_fde.py` pins that sameness.
+
+## The test volume's Argon2id cost
+
+Without a cost, the formatter calibrates its pass count on the build host
+(`fde_format -t`, 500 ms at 64 MiB). The guest re-derives the key with that
+cost under QEMU, where TCG is far slower than the host, so a calibrated
+known-key volume would make the boot gate's timing depend on whichever
+machine built it. `make fde-test` therefore passes `FDE_TEST_COST`:
+
+```text
+--kdf-memory-kib 8192 --kdf-passes 1 --kdf-lanes 1 --test-volume
+```
+
+which `fde_image.py` forwards as the formatter's `--memory-kib`, `--passes`
+and `--lanes`; the build prints `argon2id: 8192 KiB, 1 passes, 1 lanes`.
+**This cost is for the test volume only**, far below what a real volume
+needs to resist guessing. `make fde` passes no cost and keeps calibration.
+
+`fde_image.py` refuses any `--kdf-*` option without `--test-volume`, and
+`--test-volume` without all three, so a real volume cannot take the weak
+cost by accident and a test volume cannot fall back to a host-calibrated
+one.
 
 `FDE_SIZE` (default `512M`), `FDE_FORMAT` (the formatter path) and
 `FDE_TEST_PASSPHRASE` (an out-of-band key for CI) are Make variables.
@@ -71,6 +93,7 @@ result with the unlock client's code.
 
 ```text
 fde_format format --volume PATH --size BYTES --passphrase-stdin
+           [--memory-kib KIB --passes N --lanes N]
 ```
 
 * Reads the passphrase from stdin as one line. The trailing newline is a
@@ -79,12 +102,14 @@ fde_format format --volume PATH --size BYTES --passphrase-stdin
 * `PATH` is a raw image the recipe already created at exactly `BYTES`, with
   `BYTES` a multiple of 512 and at least 128 KiB + one sector.
 * Draws a random master key and volume uuid, derives the KEK with Argon2id
-  and its calibrated parameters, and writes the primary header at offset 0
+  (the given cost, else a pass count calibrated on the host), and writes
+  the primary header at offset 0
   and the backup at `BYTES - 65536` (`HEADER_REGION_BYTES` in
   `cryptosec/lib/fde_header.ritz`).
 * Refuses a volume that already holds a valid header unless given
   `--force`, and one whose header it cannot read even then.
-* Prints nothing secret. Exits 0 on success. `--recovery` adds a second
+* Prints nothing secret, so `fde_image.py` passes its report through
+  (the `argon2id:` line names the cost). Exits 0 on success. `--recovery` adds a second
   keyslot and prints its code, once; the recipe never passes it.
 
 After it returns, `fde_image.py` reads `RZFDE001` at both offsets. A

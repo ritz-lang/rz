@@ -308,7 +308,8 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # docs/FDE_IMAGE.md). It is a raw image with the FDE primary and backup
 # headers at either end; Goliath's payload sits between them once the guest
 # attaches the crypt layer. `make fde` and `make fde-test` run ONE recipe,
-# FDE_BUILD, and differ only in where the passphrase comes from.
+# FDE_BUILD, and differ only in where the passphrase comes from and in the
+# test volume's fixed Argon2id cost.
 #
 # The formatter is cryptosec's hosted `fde_format` from E3.1,
 # built by `./rz build cryptosec`; without it this target names the
@@ -327,6 +328,11 @@ FDE_PASSPHRASE_FILE ?=
 # reformatted (that would draw a new master key). To reformat on purpose,
 # remove the volume or run the tool with --force.
 FDE_BUILD = python3 tools/fde_image.py build --size $(FDE_SIZE) --formatter "$(FDE_FORMAT)"
+# The known-key volume's Argon2id cost: TEST-ONLY, far below a real volume's.
+# A fixed cost keeps the guest's unlock under QEMU (TCG in CI) independent
+# of the host that built the image; `make fde` passes none, so the
+# formatter calibrates. fde_image.py refuses a cost without --test-volume.
+FDE_TEST_COST = --kdf-memory-kib 8192 --kdf-passes 1 --kdf-lanes 1 --test-volume
 
 # ============================================================================
 # Phony targets
@@ -678,8 +684,8 @@ $(FDE_STORAGE): tools/fde_image.py
 # `make fde-test`: the deterministic known-key volume a boot gate unlocks.
 # The key is generated once into build/ (git-ignored) and reused, so it is
 # known to the test and appears in no committed file. CI can point
-# FDE_TEST_PASSPHRASE at a secret instead. Only the passphrase source
-# differs from `make fde` above.
+# FDE_TEST_PASSPHRASE at a secret instead. Only the passphrase source and
+# the fixed FDE_TEST_COST differ from `make fde` above.
 fde-test: $(FDE_TEST_STORAGE)
 
 $(FDE_TEST_PASSPHRASE):
@@ -688,7 +694,7 @@ $(FDE_TEST_PASSPHRASE):
 
 $(FDE_TEST_STORAGE): tools/fde_image.py $(FDE_TEST_PASSPHRASE)
 	@$(PHASE) "=== Building the known-key test data volume ==="
-	$(FDE_BUILD) --output $@ --passphrase-file "$(FDE_TEST_PASSPHRASE)"
+	$(FDE_BUILD) --output $@ --passphrase-file "$(FDE_TEST_PASSPHRASE)" $(FDE_TEST_COST)
 
 # The shell target's QEMU argv, without its serial port or display:
 # `shell` puts COM1 on the terminal, and `make print-shell-qemu`

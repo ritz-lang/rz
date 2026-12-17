@@ -19,6 +19,11 @@ This pins:
     and reuses it, so the key appears in no committed file;
   * the default developer image stays unencrypted: `shell-image` still
     creates the plain qcow2 Goliath disk and mentions no FDE target.
+  * the known-key test volume has a fixed small Argon2id cost:
+    `make fde-test` passes `--kdf-*` (the formatter's -m/-P/-l) so the
+    guest's unlock time does not depend on the build host, while `make
+    fde` passes none and the formatter calibrates; `fde_image.py` refuses a
+    cost unless the volume is declared a test volume.
 
 The formatter itself is E3.1 (#5608), cryptosec's hosted `fde_format`. These
 tests use a fake formatter implementing the documented contract
@@ -91,7 +96,13 @@ def _fake_formatter(tmp_path: Path) -> Path:
 import os, sys
 args = sys.argv[1:]
 assert args[0] == "format", args
-opts = dict(zip(args[1::2], args[2::2]))
+SWITCHES = ("--passphrase-stdin", "--force", "--recovery")
+opts, rest = {{}}, args[1:]
+while rest:
+    if rest[0] in SWITCHES:
+        rest = rest[1:]
+    else:
+        opts[rest[0]], rest = rest[1], rest[2:]
 vol = opts["--volume"]
 size = int(opts["--size"])
 secret = sys.stdin.buffer.read()
@@ -104,6 +115,11 @@ with open(vol, "r+b") as f:
     f.write(b"RZFDE001")
     f.seek(size - 65536)
     f.write(b"RZFDE001")
+# The real formatter's report line; "calibrated" stands for a host-chosen
+# pass count at the default memory and lanes.
+cost = [opts.get(k, "calibrated") for k in ("--memory-kib", "--passes", "--lanes")]
+print("fde_format: formatted " + vol)
+print("  argon2id: %s KiB, %s passes, %s lanes" % tuple(cost))
 """)
     path.chmod(0o755)
     return path
@@ -344,5 +360,123 @@ def test_the_default_developer_image_stays_unencrypted():
 def test_the_recipe_is_documented():
     text = DOC.read_text()
     for want in ("FDE_PASSPHRASE_FILE", "fde-test", "stdin",
-                 "passphrase-stdin", "#5608", "test-passphrase"):
+                 "passphrase-stdin", "#5608", "test-passphrase",
+                 "FDE_TEST_COST", "--kdf-memory-kib", "--test-volume"):
         assert want in text, f"{DOC.name} does not mention {want}"
+
+
+# --------------------------------------------------------------------------
+# The Argon2id cost: fixed and small for the test volume, calibrated for real
+# --------------------------------------------------------------------------
+
+TEST_COST = ("--kdf-memory-kib", "8192", "--kdf-passes", "1",
+             "--kdf-lanes", "1")
+COST_FLAGS = ("--memory-kib", "--passes", "--lanes", "--target-ms")
+
+
+def _formatter_argv(log: Path) -> list[str]:
+    argv = log.read_bytes().split(b"\n", 1)[0][len(b"ARGV "):]
+    return [os.fsdecode(w) for w in argv.split(b"\x00")]
+
+
+def _cost_options(words: list[str]) -> dict[str, str]:
+    """The formatter's cost flags: the valued options after the switch."""
+    after = words[words.index("--passphrase-stdin") + 1:]
+    return dict(zip(after[0::2], after[1::2]))
+
+
+@pytest.mark.integration
+def test_build_forwards_a_test_cost_as_the_formatter_cost_flags(tmp_path):
+    fmt = _fake_formatter(tmp_path)
+    pp = _passphrase_file(tmp_path)
+    out = tmp_path / "storage-test.raw"
+    log = tmp_path / "log"
+    r = _run_tool("build", "--output", str(out), "--size", "1M",
+                  "--formatter", str(fmt), "--passphrase-file", str(pp),
+                  *TEST_COST, "--test-volume", log=log)
+    assert r.returncode == 0, r.stderr
+    words = _formatter_argv(log)
+    assert _cost_options(words) == {"--memory-kib": "8192", "--passes": "1",
+                                    "--lanes": "1"}, words
+    # The formatter's report reaches the build log.
+    assert "argon2id: 8192 KiB, 1 passes, 1 lanes" in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_build_without_a_cost_leaves_the_formatter_to_calibrate(tmp_path):
+    fmt = _fake_formatter(tmp_path)
+    pp = _passphrase_file(tmp_path)
+    log = tmp_path / "log"
+    r = _run_tool("build", "--output", str(tmp_path / "storage.raw"),
+                  "--size", "1M", "--formatter", str(fmt),
+                  "--passphrase-file", str(pp), log=log)
+    assert r.returncode == 0, r.stderr
+    words = _formatter_argv(log)
+    assert not set(COST_FLAGS) & set(words), words
+    assert "argon2id: calibrated KiB" in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cost", [TEST_COST, ("--kdf-passes", "1")],
+                         ids=["full", "partial"])
+def test_build_refuses_a_cost_on_a_volume_not_declared_a_test_volume(
+        tmp_path, cost):
+    fmt = _fake_formatter(tmp_path)
+    pp = _passphrase_file(tmp_path)
+    out = tmp_path / "storage.raw"
+    log = tmp_path / "log"
+    r = _run_tool("build", "--output", str(out), "--size", "1M",
+                  "--formatter", str(fmt), "--passphrase-file", str(pp),
+                  *cost, log=log)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "for a test volume only" in r.stderr, r.stderr
+    assert not log.exists(), "the formatter must not run"
+    assert not out.exists()
+
+
+@pytest.mark.integration
+def test_build_refuses_a_partial_or_non_positive_test_cost(tmp_path):
+    fmt = _fake_formatter(tmp_path)
+    pp = _passphrase_file(tmp_path)
+    base = ("build", "--output", str(tmp_path / "v.raw"), "--size", "1M",
+            "--formatter", str(fmt), "--passphrase-file", str(pp),
+            "--test-volume")
+    partial = _run_tool(*base, "--kdf-memory-kib", "8192")
+    assert partial.returncode == 1, partial.stdout + partial.stderr
+    assert "all three" in partial.stderr, partial.stderr
+    zero = _run_tool(*base, "--kdf-memory-kib", "8192", "--kdf-passes", "0",
+                     "--kdf-lanes", "1")
+    assert zero.returncode == 2, zero.stdout + zero.stderr
+    # --test-volume alone is a test volume at the calibrated cost: refused,
+    # since the point of the flag is the fixed cost.
+    bare = _run_tool(*base)
+    assert bare.returncode == 1, bare.stdout + bare.stderr
+    assert "all three" in bare.stderr, bare.stderr
+
+
+@pytest.mark.integration
+def test_make_fde_test_passes_the_fixed_cost_and_make_fde_does_not():
+    fde = _build_lines(_make_n("fde", "FDE_PASSPHRASE_FILE=/outside/p",
+                               force=True))[0]
+    test = _build_lines(_make_n("fde-test", force=True))[0]
+    for flag in ("--kdf-memory-kib 8192", "--kdf-passes 1", "--kdf-lanes 1",
+                 "--test-volume"):
+        assert flag in test, test
+    assert "--kdf-" not in fde and "--test-volume" not in fde, fde
+
+
+@pytest.mark.integration
+def test_make_fde_test_prints_the_fixed_argon2id_cost(tmp_path):
+    # The recipe `make fde-test` prints, run as printed: a dry run plus a
+    # shell, since a tools/ test never runs a package's make.
+    fmt = _fake_formatter(tmp_path)
+    recipe = _make_n("fde-test", f"FDE_FORMAT={fmt}", "FDE_SIZE=1M",
+                     f"FDE_TEST_STORAGE={tmp_path / 'storage-test.raw'}",
+                     f"FDE_TEST_PASSPHRASE={tmp_path / 'test-passphrase'}",
+                     force=True)
+    lines = [ln for ln in recipe.splitlines() if "fde_image.py" in ln]
+    assert len(lines) == 2, recipe
+    r = subprocess.run(["sh", "-ec", "\n".join(lines)], capture_output=True,
+                       text=True, timeout=120, env=_env(), cwd=str(INDIUM))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "argon2id: 8192 KiB, 1 passes, 1 lanes" in r.stdout, r.stdout

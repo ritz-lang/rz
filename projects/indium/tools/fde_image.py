@@ -18,20 +18,27 @@ formatter, and it is the only place the passphrase is read:
     volume that only fails at boot;
   * `test-key` generates the known-key test passphrase once under build/
     (git-ignored) and reuses it, so a boot gate knows the key while no
-    committed file contains it.
+    committed file contains it;
+  * a fixed Argon2id cost (`--kdf-*`) is accepted only with `--test-volume`:
+    the known-key volume takes a small cost so the guest's unlock time does
+    not depend on the build host, and a real volume cannot get one by
+    accident. Without a cost the formatter calibrates on the host.
 
 Formatter contract (also projects/indium/docs/FDE_IMAGE.md):
 
     <formatter> format --volume PATH --size BYTES --passphrase-stdin
+                [--memory-kib KIB --passes N --lanes N]
 
 It reads the passphrase from stdin as one line (the trailing newline is a
 terminator, not part of the secret), writes the primary header at offset 0
 and the backup at BYTES - 65536, and exits 0 on success. Nothing secret is
-printed.
+printed, so its report (the cost it chose among it) is passed through.
 
 Usage:
     fde_image.py build --output PATH --size BYTES --formatter PATH
                        --passphrase-file PATH [--force]
+                       [--kdf-memory-kib KIB --kdf-passes N --kdf-lanes N
+                        --test-volume]
     fde_image.py test-key --output PATH
 
 Exit: 0 done; 1 a refused or failed build; 2 usage. Standard library only.
@@ -116,6 +123,37 @@ def _git_tracked(path: Path) -> bool:
     return listed.returncode == 0
 
 
+def positive_int(text: str) -> int:
+    """An argparse type: a whole number above zero."""
+    if not text.isdigit() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number above 0")
+    return int(text)
+
+
+def kdf_cost_args(args: argparse.Namespace) -> list[str]:
+    """The formatter's cost flags, or none to let it calibrate.
+
+    A fixed cost is for the known-key test volume only: it is refused
+    without --test-volume, and --test-volume is refused without all three
+    values, so neither half can be given alone.
+    """
+    cost = {"--memory-kib": args.kdf_memory_kib, "--passes": args.kdf_passes,
+            "--lanes": args.kdf_lanes}
+    given = [v for v in cost.values() if v is not None]
+    if not given and not args.test_volume:
+        return []
+    if not args.test_volume:
+        raise RecipeError(
+            "a fixed Argon2id cost is for a test volume only; pass "
+            "--test-volume to build one, or no --kdf-* option to let the "
+            "formatter calibrate a real volume's cost")
+    if len(given) != len(cost):
+        raise RecipeError(
+            "--test-volume takes all three of --kdf-memory-kib, --kdf-passes "
+            "and --kdf-lanes")
+    return [w for flag, v in cost.items() for w in (flag, str(v))]
+
+
 def read_passphrase(path: Path) -> bytes:
     """The secret, with one trailing newline removed. Never logged."""
     if not path.is_file():
@@ -177,6 +215,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "committed")
     passphrase = read_passphrase(pp_path)
     size = parse_size(args.size)
+    cost = kdf_cost_args(args)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.tmp.{os.getpid()}")
@@ -189,7 +228,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         cmd = [str(formatter), "format",
                "--volume", str(tmp), "--size", str(size),
-               "--passphrase-stdin"]
+               "--passphrase-stdin", *cost]
         try:
             done = subprocess.run(cmd, input=passphrase + b"\n",
                                   capture_output=True)
@@ -203,6 +242,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         verify_headers(tmp, size)
         os.replace(tmp, out)
+        sys.stdout.write(done.stdout.decode(errors="replace"))
         print(f"encrypted data volume: {out} ({size} bytes, "
               f"payload {size - 2 * HEADER_REGION_BYTES} bytes)")
         return 0
@@ -261,6 +301,15 @@ def main(argv: list[str]) -> int:
                        help="a file outside git holding the passphrase")
     build.add_argument("--force", action="store_true",
                        help="reformat an existing volume")
+    build.add_argument("--kdf-memory-kib", type=positive_int, metavar="KIB",
+                       help="fixed Argon2id memory (test volumes only)")
+    build.add_argument("--kdf-passes", type=positive_int, metavar="N",
+                       help="fixed Argon2id passes (test volumes only)")
+    build.add_argument("--kdf-lanes", type=positive_int, metavar="N",
+                       help="fixed Argon2id lanes (test volumes only)")
+    build.add_argument("--test-volume", action="store_true",
+                       help="a known-key test volume: allows the fixed "
+                            "--kdf-* cost, which it requires")
     build.set_defaults(func=cmd_build)
 
     key = sub.add_parser("test-key",
