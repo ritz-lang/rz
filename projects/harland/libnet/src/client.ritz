@@ -302,6 +302,14 @@ impl NetExchange
         for i in 0..MAX_ENDPOINTS as u64
             self.free_slot(i)
 
+    # The service retired this exchange: the kernel unmaps its region
+    # SHM_DETACH_TIMEOUT_MS later (RING2_NET.md "Ring-3 app exchange"), so
+    # no call reads or writes the rings again. Bytes already copied into a
+    # handle's queue can still be read; every call that needs the service
+    # fails with NetError.ServiceGone, and a release only frees its slot.
+    pub fn retire(self: @&NetExchange)
+        self.peer_closed = true
+
     # The slot holding `handle`, or (passing 0) the first free slot: 0 is
     # never a live handle, so both lookups are this one scan.
     fn find_handle(self: @NetExchange, handle: u32) -> Option<u32>
@@ -473,6 +481,8 @@ impl NetExchange
     # the read before those bytes were delivered. The reply itself is not
     # a stream byte, so it is still taken when it is the next event.
     fn drain(self: @&NetExchange) -> bool
+        if self.peer_closed
+            return self.pending_reply.is_some()
         var dst: AppBytes = [0; 2048]
         loop
             let full = self.queued_count() >= STREAM_QUEUE_LIMIT
@@ -794,7 +804,7 @@ impl NetExchange
     # finished; the stream's peer is the address asked for.
     pub fn tcp_connect(self: @&NetExchange, peer: SocketAddr) -> TcpConnectOutcome
         if self.peer_closed
-            return TcpConnectOutcome.Failed(NetError.Io)
+            return TcpConnectOutcome.Failed(NetError.ServiceGone)
         if self.outstanding_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
@@ -805,7 +815,7 @@ impl NetExchange
                 AppPublish.BadLength => return TcpConnectOutcome.Failed(NetError.Io)
                 AppPublish.Close(_) =>
                     self.peer_closed = true
-                    return TcpConnectOutcome.Failed(NetError.Io)
+                    return TcpConnectOutcome.Failed(NetError.ServiceGone)
             self.outstanding_id = id
         if not self.drain()
             return TcpConnectOutcome.Pending
@@ -831,7 +841,7 @@ impl NetExchange
     # `peer` asked for 0.
     pub fn tcp_listen(self: @&NetExchange, peer: SocketAddr) -> TcpListenOutcome
         if self.peer_closed
-            return TcpListenOutcome.Failed(NetError.Io)
+            return TcpListenOutcome.Failed(NetError.ServiceGone)
         if self.outstanding_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
@@ -842,7 +852,7 @@ impl NetExchange
                 AppPublish.BadLength => return TcpListenOutcome.Failed(NetError.Io)
                 AppPublish.Close(_) =>
                     self.peer_closed = true
-                    return TcpListenOutcome.Failed(NetError.Io)
+                    return TcpListenOutcome.Failed(NetError.ServiceGone)
             self.outstanding_id = id
         if not self.drain()
             return TcpListenOutcome.Pending
@@ -892,7 +902,7 @@ impl NetExchange
     # events have come. Some(outcome) when the call ends here.
     fn park_accept(self: @&NetExchange, idx: u64, listener: u32) -> Option<TcpAcceptOutcome>
         if self.peer_closed
-            return Some(TcpAcceptOutcome.Failed(NetError.Io))
+            return Some(TcpAcceptOutcome.Failed(NetError.ServiceGone))
         if self.handles[idx].accept_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
@@ -904,7 +914,7 @@ impl NetExchange
                 AppPublish.BadLength => return Some(TcpAcceptOutcome.Failed(NetError.Io))
                 AppPublish.Close(_) =>
                     self.peer_closed = true
-                    return Some(TcpAcceptOutcome.Failed(NetError.Io))
+                    return Some(TcpAcceptOutcome.Failed(NetError.ServiceGone))
             self.handles[idx].accept_id = id
         let _replied: bool = self.drain()
         None
@@ -943,7 +953,7 @@ impl NetExchange
     # until this copy finishes. Returns the new fill. Another handle's
     # slot is left where it is.
     fn copy_wide(self: @&NetExchange, hidx: u64, buf: [u8], at: i64) -> i64
-        if at >= buf.len
+        if at >= buf.len or self.peer_closed
             return at
         let desc = match self.ev.poll()
             AppPoll.Ready(d) => d
@@ -1008,6 +1018,8 @@ impl NetExchange
             return TcpReadOutcome.Data(filled)
         if self.handles[hidx].eof
             return TcpReadOutcome.Eof
+        if self.peer_closed
+            return TcpReadOutcome.Failed(NetError.ServiceGone)
         TcpReadOutcome.Empty
 
     # Queue `bytes` as APP_WRITE, one arena slot per request, until the
@@ -1026,7 +1038,7 @@ impl NetExchange
         if self.handles[hidx].half_closed
             return TcpWriteOutcome.Failed(NetError.Closed)
         if self.peer_closed
-            return TcpWriteOutcome.Failed(NetError.Io)
+            return TcpWriteOutcome.Failed(NetError.ServiceGone)
         var sent: i64 = 0
         let none = app_addr_none()
         loop
@@ -1044,7 +1056,7 @@ impl NetExchange
                 AppPublish.BadLength => return TcpWriteOutcome.Failed(NetError.Io)
                 AppPublish.Close(_) =>
                     self.peer_closed = true
-                    return TcpWriteOutcome.Failed(NetError.Io)
+                    return TcpWriteOutcome.Failed(NetError.ServiceGone)
         TcpWriteOutcome.Written(sent)
 
     # `APP_SHUTDOWN`: half-close, emit FIN, no more writes. Once published
@@ -1062,7 +1074,7 @@ impl NetExchange
         if self.handles[hidx].half_closed
             return TcpRequestOutcome.Sent
         if self.peer_closed
-            return TcpRequestOutcome.Failed(NetError.Io)
+            return TcpRequestOutcome.Failed(NetError.ServiceGone)
         let id = self.alloc_id()
         let empty: [0]u8 = []
         let none = app_addr_none()
@@ -1077,7 +1089,7 @@ impl NetExchange
                 outcome = TcpRequestOutcome.Failed(NetError.Io)
             AppPublish.Close(_) =>
                 self.peer_closed = true
-                outcome = TcpRequestOutcome.Failed(NetError.Io)
+                outcome = TcpRequestOutcome.Failed(NetError.ServiceGone)
         outcome
 
     # `APP_KEEPALIVE`: turn keepalive on or off for a stream, with `k` as
@@ -1092,7 +1104,7 @@ impl NetExchange
         if self.handles[hidx].reset
             return TcpRequestOutcome.Failed(NetError.Reset)
         if self.peer_closed
-            return TcpRequestOutcome.Failed(NetError.Io)
+            return TcpRequestOutcome.Failed(NetError.ServiceGone)
         let id = self.alloc_id()
         let payload = k.encode()
         match self.req.publish(APP_KEEPALIVE, id, handle, 0, 0, app_addr_none(), @payload)
@@ -1103,7 +1115,7 @@ impl NetExchange
             AppPublish.BadLength => TcpRequestOutcome.Failed(NetError.Io)
             AppPublish.Close(_) =>
                 self.peer_closed = true
-                TcpRequestOutcome.Failed(NetError.Io)
+                TcpRequestOutcome.Failed(NetError.ServiceGone)
 
     # Close `handle` locally and tell the service, best effort. Drop cannot
     # wait, so a full request ring loses the APP_CLOSE; the service reaps
@@ -1115,13 +1127,14 @@ impl NetExchange
         let hidx = idx as u64
         if self.handles[hidx].kind == EP_FREE
             return
-        let id = self.alloc_id()
-        let empty: [0]u8 = []
-        let none = app_addr_none()
-        match self.req.publish(APP_CLOSE, id, handle, 0, 0, none, @empty)
-            AppPublish.Done =>
-                self.published += 1
-            _ => pass
+        if not self.peer_closed
+            let id = self.alloc_id()
+            let empty: [0]u8 = []
+            let none = app_addr_none()
+            match self.req.publish(APP_CLOSE, id, handle, 0, 0, none, @empty)
+                AppPublish.Done =>
+                    self.published += 1
+                _ => pass
         self.free_slot(hidx)
 
     # ---- The lx0 bridge (docs/OCI.md section 5) ------------------------

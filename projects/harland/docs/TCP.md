@@ -402,6 +402,8 @@ pub enum NetError
     TimedOut
     Unreachable
     Closed                           # the peer closed, or this side half-closed
+    Full                             # netd's connection table is at its cap
+    ServiceGone                      # netd exited and the exchange was retired
     Io                               # the exchange ring failed validation
 
 pub struct TcpStream
@@ -458,6 +460,14 @@ full, and the caller waits for `EV_WRITABLE`; it is not an error.
 remote end. Dropping a stream or a listener publishes `APP_CLOSE` for its
 handle, best effort: a drop cannot wait on a full request ring, and the
 service reaps every handle when the attachment detaches.
+
+Once netd exits, the exchange is retired: the ring's close mark, or
+`PEER_CLOSE` on a park (`NetExchange.retire`), ends every use of its
+rings, because the kernel unmaps the region `SHM_DETACH_TIMEOUT_MS` after
+the exit and a later access faults. A read still returns bytes already
+copied into the stream's queue; every other stream call is
+`ServiceGone`, and a drop publishes nothing. `libnet.blocking` releases
+the handle at once, so the next `net_attach` attaches to the new netd.
 
 An app reaches its exchange through `libnet.session`: `Session.attach()`
 is NetAttach then ShmMap and returns a `Session` (the exchange handle and
