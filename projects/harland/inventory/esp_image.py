@@ -203,7 +203,7 @@ class _Fat32:
             raise ValueError("partition too small for FAT32: make the image at least 34 MiB")
         self.csize = self.spc * SECTOR
         self.fat = [0x0FFFFFF8, 0x0FFFFFFF] + [0] * clusters
-        self.data = {}                # cluster -> bytes
+        self.data = []                # (first cluster, payload) per extent
         self.next = 2
 
     def alloc(self, nbytes):
@@ -218,13 +218,20 @@ class _Fat32:
         return first, n
 
     def put(self, first, payload):
-        payload = memoryview(payload)      # cluster slices without copies
-        for i in range(0, max(len(payload), 1), self.csize):
-            self.data[first + i // self.csize] = payload[i:i + self.csize]
+        """Place payload at cluster `first`, on the clusters alloc() chained
+        after it: alloc hands out consecutive clusters."""
+        self.data.append((first, payload))
 
-    def render(self, label=VOLUME_LABEL, volume_id=VOLUME_ID):
+    def write(self, f, base, label=VOLUME_LABEL, volume_id=VOLUME_ID):
+        """Write the file system into f at byte offset `base`, over sectors
+        that read as zero: the payloads go straight from the caller's bytes,
+        so building an image holds no image-sized buffer."""
         data_start = self.rsvd + 2 * self.fatsz
-        out = bytearray(self.total * SECTOR)
+
+        def put_at(sector, data):
+            f.seek(base + sector * SECTOR)
+            f.write(data)
+
         bpb = bytearray(SECTOR)
         bpb[0:3] = b"\xEB\x58\x90"
         bpb[3:11] = b"RITZINV "
@@ -238,18 +245,14 @@ class _Fat32:
         struct.pack_into("<I", fsinfo, 0, 0x41615252)
         struct.pack_into("<III", fsinfo, 484, 0x61417272, free, self.next)
         struct.pack_into("<I", fsinfo, 508, 0xAA550000)
-        for base in (0, 6):           # boot sector + FSInfo, and their backups
-            out[base * SECTOR:(base + 1) * SECTOR] = bpb
-            out[(base + 1) * SECTOR:(base + 2) * SECTOR] = fsinfo
-            out[(base + 2) * SECTOR + 510:(base + 2) * SECTOR + 512] = b"\x55\xAA"
+        third = bytes(510) + b"\x55\xAA"
+        for at in (0, 6):             # boot sector + FSInfo, and their backups
+            put_at(at, bytes(bpb) + bytes(fsinfo) + third)
         fat = struct.pack(f"<{len(self.fat)}I", *self.fat)
         for i in range(2):
-            at = (self.rsvd + i * self.fatsz) * SECTOR
-            out[at:at + len(fat)] = fat
-        for c, payload in self.data.items():
-            at = (data_start + (c - 2) * self.spc) * SECTOR
-            out[at:at + len(payload)] = payload
-        return bytes(out)
+            put_at(self.rsvd + i * self.fatsz, fat)
+        for c, payload in self.data:
+            put_at(data_start + (c - 2) * self.spc, payload)
 
 
 def _tree(files):
@@ -370,7 +373,7 @@ def build_image(out, files, size_mib=64, label=VOLUME_LABEL, ids=DEFAULT_IDS):
     last_usable = last_lba - 1 - GPT_ENTRY_SECTORS
     part_sectors = _part_sectors(size_mib)
     part_end = PART_START + part_sectors - 1
-    part = _layout(part_sectors, files, label).render(label, ids.volume_id)
+    fs = _layout(part_sectors, files, label)
 
     entry = bytearray(GPT_ENTRY_SIZE)
     entry[0:16] = ESP_TYPE.bytes_le
@@ -385,16 +388,19 @@ def build_image(out, files, size_mib=64, label=VOLUME_LABEL, ids=DEFAULT_IDS):
                      1, min(total - 1, 0xFFFFFFFF))
     mbr[510:512] = b"\x55\xAA"
 
-    img = bytearray(total * SECTOR)
-    img[0:SECTOR] = mbr
-    img[SECTOR:2 * SECTOR] = _gpt_header(1, last_lba, 2, last_usable, crc, ids.disk_guid)
-    img[2 * SECTOR:2 * SECTOR + len(table)] = table
     back_entries = last_lba - GPT_ENTRY_SECTORS
-    img[back_entries * SECTOR:back_entries * SECTOR + len(table)] = table
-    img[last_lba * SECTOR:] = _gpt_header(last_lba, 1, back_entries, last_usable, crc,
-                                          ids.disk_guid)
-    img[PART_START * SECTOR:PART_START * SECTOR + len(part)] = part
-    Path(out).write_bytes(bytes(img))
+    # A zero-filled file of the image's size (sparse where the file system
+    # allows), then each structure written at its offset.
+    with open(out, "wb") as f:
+        f.truncate(total * SECTOR)
+        f.write(bytes(mbr))
+        f.write(_gpt_header(1, last_lba, 2, last_usable, crc, ids.disk_guid))
+        f.write(table)
+        f.seek(back_entries * SECTOR)
+        f.write(table)
+        f.seek(last_lba * SECTOR)
+        f.write(_gpt_header(last_lba, 1, back_entries, last_usable, crc, ids.disk_guid))
+        fs.write(f, PART_START * SECTOR, label, ids.volume_id)
 
 
 # --- reader -------------------------------------------------------------------
