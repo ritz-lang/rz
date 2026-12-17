@@ -24,13 +24,13 @@ match viewer.update(Msg.ZoomInAt(cursor))
 
 | Module | API |
 |---|---|
-| `imgview.app` | `ImgView` (`open`, `status`, `canvas`, `loader`, `wake_in`) as `App<Input>` and `AppImages`, `Input`, `Loader`, `FileLoader`, `LoadError`, `TOOLBAR_HEIGHT` |
+| `imgview.app` | `ImgView` (`open`, `status`, `canvas`, `image_view`, `loader`, `wake_in`) as `App<Input>` and `AppImages`, `Input`, `Loader`, `FileLoader`, `LoadError`, `canvas_point`, `TOOLBAR_HEIGHT` |
 | `imgview.playback` | `Playback` (`new(delays_ms, looping)`, `frame`, `advance(ms)`, `wake_in`): which frame of an animation shows |
 | `imgview.viewer` | `Viewer` (`new`, `update`, `view`, `folder`), `Msg`, `Then` |
-| `imgview.view` | `View`: `show`, `resize`, `fit`, `actual_size`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
+| `imgview.view` | `View`: `show`, `resize`, `fit`, `fitted`, `actual_size[_at]`, `zoom_in[_at]`, `zoom_out[_at]`, `pan`, `rotate_cw`, `rotate_ccw`, `flip_horizontal`, `flip_vertical`, `zoom`, `to_image`, `visible_rect`, `shown_rect`, `dest_rect`, `viewport`, `orientation`, `wider_than_viewport`; `MIN_ZOOM`, `MAX_ZOOM` |
 | `imgview.orientation` | `Orientation`: the eight turns and mirrors, `eq`, `apply_size`, `apply_image`, `to_display`, `to_source` |
 | `imgview.folder` | `folder_open(path)`, `folder_from(dir, @&names, current)`, `Folder` (`len`, `position`, `current_name`, `current_path`, `next`, `prev`), `NameSource`, `FolderError` |
-| `imgview.geometry` | `Extent`, `Coord`, `Region` |
+| `imgview.geometry` | `Extent`, `Coord`, `Region` (`empty`, `eq`) |
 
 ## The view
 
@@ -74,6 +74,16 @@ another file and back starts it again.
 | Left, Right | pan across a picture wider than the canvas; otherwise the previous / next file |
 | Up, Down | pan |
 | Escape | quit |
+
+The pointer, when the host delivers it (iris.ui does not route wheel and
+drag to a node yet). Its points are canvas-local; `canvas_point` converts a
+window's.
+
+| Pointer | Does |
+|---|---|
+| wheel up / down (`WheelAt`) | zoom in / out a step per notch, about the pointer |
+| drag (`DragStart`, `DragTo`, `DragEnd`) | pan by the pointer's move; a fitted picture stays put |
+| double-click (`ToggleFit`) | 1:1 about the pointer when fitted, else fit |
 
 The status line reads `name  2/3  50%`, or `name: why` for a file that
 does not load.

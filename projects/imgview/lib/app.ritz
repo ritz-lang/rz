@@ -2,8 +2,10 @@
 # paints the part of the current picture the engine's View shows, a status
 # line, and the keys: + - 0 1 zoom and fit, r and R turn, the arrows pan a
 # picture larger than the canvas and otherwise Left and Right page through
-# the folder, Escape quits. An animation plays as the host's Ticks say time
-# passes; `wake_in` says when the next is due.
+# the folder, Escape quits. The pointer zooms with the wheel about where it
+# points, drags to pan, and double-clicks between fit and 1:1. An animation
+# plays as the host's Ticks say time passes; `wake_in` says when the next is
+# due.
 #
 # The engine's Viewer owns the folder and the view; this module decodes the
 # file it asks for, through a `Loader`, and keeps the frame shown turned as
@@ -21,7 +23,7 @@ import ritzlib.strview { StrView }
 import imaging.decode { FrameLimits, ImageFrame, ImageFrames, decode_frames }
 import imaging.gif_decode { Looping }
 import imaging.image { Image, ImageError, MAX_PIXELS, RGBA_BYTES }
-import iris.core.geom { Length, Rect, Size }
+import iris.core.geom { Length, Point, Rect, Size }
 import iris.core.pixels { PixelRect }
 import iris.core.theme { Space, Surface }
 import iris.ui.app { App, AppImages, Effect, Preferred, Resize }
@@ -31,6 +33,7 @@ import imgview.folder { Folder }
 import imgview.geometry { Extent, Coord, Region }
 import imgview.orientation { Orientation }
 import imgview.playback { Playback }
+import imgview.view { View }
 import imgview.viewer { Msg, Then, Viewer }
 
 # The toolbar's height, in logical pixels; the canvas takes the rest.
@@ -49,7 +52,8 @@ const FRAME_LIMITS: FrameLimits = FrameLimits {
     max_frames: 10000
 }
 
-# What the user did.
+# What the user did. A pointer's Point is canvas-local, in logical pixels
+# from the canvas's top-left corner: `canvas_point` takes a window's.
 pub enum Input
     Fit
     ActualSize
@@ -63,6 +67,11 @@ pub enum Input
     Right
     Up
     Down
+    WheelAt(Point, i32)         # notches turned at a point: up (positive) zooms in
+    DragStart(Point)
+    DragTo(Point)               # pans by the move since the drag's last point
+    DragEnd
+    ToggleFit(Point)            # a double-click: 1:1 about the point when fitted, else fit
     Resized(Size)               # the window's new size, logical pixels
     Tick(i64)                   # this many milliseconds went by
     Quit
@@ -110,6 +119,7 @@ pub struct ImgView<L>
     turned_as: Orientation      # what the turned copy was turned for
     revision: u64               # bumped whenever the painted pixels change
     problem: Option<String>     # why the current file shows no picture
+    dragged_to: Option<Point>   # the drag's last point, while one is under way
 
 impl<L: Loader> ImgView<L>
     # A viewer of `folder`'s current file in a window `window` logical
@@ -123,7 +133,8 @@ impl<L: Loader> ImgView<L>
             playback: Playback.new(vec_new<i64>(), Looping.Once),
             turned_as: Orientation.upright(),
             revision: 0,
-            problem: None
+            problem: None,
+            dragged_to: None
         }
         app.load_current()
         app
@@ -131,6 +142,10 @@ impl<L: Loader> ImgView<L>
     # The loader, as the loads have left it.
     pub fn loader(self: @ImgView<L>) -> @L
         @self.loader
+
+    # The view of the current picture: its zoom and where it shows.
+    pub fn image_view(self: @ImgView<L>) -> @View
+        self.viewer.view()
 
     # The canvas's size, in its pixels.
     pub fn canvas(self: @ImgView<L>) -> Extent
@@ -209,6 +224,33 @@ impl<L: Loader> ImgView<L>
             return Msg.Pan(Coord { x: by, y: 0.0 })
         page
 
+    # Turns the wheel `notches` at `at`: a step in for each notch up, out
+    # for each down, until the zoom reaches its limit.
+    fn wheel(self: @&ImgView<L>, at: Coord, notches: i32)
+        let steps: i64 = if notches < 0 then -(notches as i64) else notches as i64
+        for _ in 0..steps
+            let was: f64 = self.viewer.view().zoom()
+            let step: Msg = if notches > 0 then Msg.ZoomInAt(at) else Msg.ZoomOutAt(at)
+            match self.viewer.update(step)
+                Then.Load => unreachable("a zoom keeps the file")
+                Then.Redraw => pass
+            if self.viewer.view().zoom() == was
+                return
+
+    # The pan a drag's move to `at` makes, or None when no drag is under way.
+    fn drag_to(self: @&ImgView<L>, at: Point) -> Option<Msg>
+        let from: Point = match self.dragged_to
+            Some(p) => p
+            None => return None
+        self.dragged_to = Some(at)
+        Some(Msg.Pan(Coord { x: (at.x - from.x) as f64, y: (at.y - from.y) as f64 }))
+
+    # A double-click at `at`: 1:1 about it when the picture is fitted, else fit.
+    fn toggle_fit(self: @ImgView<L>, at: Point) -> Msg
+        if self.viewer.view().fitted()
+            return Msg.ActualSizeAt(coord_of(at))
+        Msg.Fit
+
     # The canvas: the picture's visible part at its place, or nothing.
     fn canvas_node(self: @ImgView<L>) -> Node<Input>
         let name: StrView = self.viewer.folder().current_name()
@@ -282,6 +324,20 @@ impl<L: Loader> App<Input> for ImgView<L>
             Right => self.arrow_across(-PAN_STEP, Msg.Next)
             Up => Msg.Pan(Coord { x: 0.0, y: PAN_STEP })
             Down => Msg.Pan(Coord { x: 0.0, y: -PAN_STEP })
+            WheelAt(at, notches) =>
+                self.wheel(coord_of(at), notches)
+                return Effect.None
+            DragStart(at) =>
+                self.dragged_to = Some(at)
+                return Effect.None
+            DragTo(at) =>
+                match self.drag_to(at)
+                    Some(pan) => pan
+                    None => return Effect.None
+            DragEnd =>
+                self.dragged_to = None
+                return Effect.None
+            ToggleFit(at) => self.toggle_fit(at)
             Resized(window) => Msg.Resized(canvas_for(window))
             Tick(ms) =>
                 self.tick(ms)
@@ -303,6 +359,14 @@ impl<L: Loader> AppImages for ImgView<L>
 fn canvas_for(window: Size) -> Extent
     let height: f32 = window.height - TOOLBAR_HEIGHT
     Extent { w: window.width as i64, h: if height > 0.0 then height as i64 else 0 }
+
+# Where window point `window` is on the canvas, which starts under the toolbar.
+pub fn canvas_point(window: Point) -> Point
+    Point { x: window.x, y: window.y - TOOLBAR_HEIGHT }
+
+# A canvas point as the view measures it.
+fn coord_of(at: Point) -> Coord
+    Coord { x: at.x as f64, y: at.y as f64 }
 
 # The characters the keys type. `=` zooms in with `+`: it is the same key
 # unshifted.
