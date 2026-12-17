@@ -27,6 +27,16 @@ SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 # `make clean` or the explicit `make prism-reset-home` wipes it, same as
 # SHELL_STORAGE's existing guarantee.
 PRISM_STORAGE ?= $(BUILD_DIR)/prism-home.qcow2
+# The size every storage disk is created at (sparse: qcow2 allocates as the
+# guest writes). An existing disk keeps its size; README.md, "Sizes",
+# grows one.
+STORAGE_SIZE ?= 512M
+# `make indium-desktop`'s storage disk: one Goliath pool holding /home and
+# /var, as PRISM_STORAGE does, big enough to clone and build on. Its own
+# file, so `make prism` and its tests never see it.
+DESKTOP_STORAGE ?= $(BUILD_DIR)/desktop-home.qcow2
+DESKTOP_STORAGE_SIZE ?= 20G
+DESKTOP_RAM ?= 4G
 
 # The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
 # `make shell` and `make prism` both boot. They differ only in the boot
@@ -241,7 +251,11 @@ RDB_FIFOS = $(if $(RDB_PIPE),for f in $(RDB_PIPE).in $(RDB_PIPE).out; do [ -p "$
 # Raise it, for a larger host display, with GOP_WIDTH=1920 GOP_HEIGHT=1080.
 GOP_WIDTH ?= 1600
 GOP_HEIGHT ?= 900
-PRISM_RAM = 2G
+# Guest RAM: PRISM_RAM for `make prism`, SHELL_RAM for `make shell` and the
+# run-uefi and debug-uefi machines, ISO_RAM for the legacy BIOS ones.
+PRISM_RAM ?= 2G
+SHELL_RAM ?= 2G
+ISO_RAM ?= 4G
 
 # The guest's GPU. GPU=virtio (the default) is a 2D virtio-gpu at the GOP
 # mode above: the kernel's virtio-gpu driver scans the session's frame out,
@@ -342,7 +356,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -468,9 +482,10 @@ $(INITRAMFS): $(BUILD_DIR)/initramfs.tar
 		--test-dir $(INITRAMFS_TEST) \
 		--output $(INITRAMFS)
 
-$(STORAGE) $(SHELL_STORAGE) $(PRISM_STORAGE):
+$(DESKTOP_STORAGE): STORAGE_SIZE = $(DESKTOP_STORAGE_SIZE)
+$(sort $(STORAGE) $(SHELL_STORAGE) $(PRISM_STORAGE) $(DESKTOP_STORAGE)):
 	@mkdir -p "$(@D)"
-	qemu-img create -f qcow2 "$@" 512M
+	qemu-img create -f qcow2 "$@" $(STORAGE_SIZE)
 
 # Default run: the translating UEFI machine, so ring-3 networking works.
 # The legacy BIOS image (run-iso) cannot put the NIC behind an IOMMU.
@@ -491,7 +506,7 @@ run-iso: iso $(INITRAMFS) $(STORAGE) $(LIBSLIRP_SO)
 		-netdev $(NETDEV) \
 		-device virtio-keyboard-pci \
 		-device virtio-mouse-pci \
-		-m 4G \
+		-m $(ISO_RAM) \
 		-smp 4 \
 		$(SERIAL_MON) \
 		-no-reboot
@@ -511,7 +526,7 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE) $(LIBSLIRP_SO)
 		-netdev $(NETDEV) \
 		-device virtio-keyboard-pci \
 		-device virtio-mouse-pci \
-		-m 2G \
+		-m $(SHELL_RAM) \
 		-smp 4 \
 		$(SERIAL_MON) $(QEMU_DISPLAY) \
 		-no-reboot
@@ -699,7 +714,7 @@ $(FDE_TEST_STORAGE): tools/fde_image.py $(FDE_TEST_PASSPHRASE)
 # per line for a mapfile).
 # Harland uses the second VirtIO block device for Goliath. Attach the boot
 # disk first, so the shell only needs one other disk for persistent /var.
-SHELL_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+SHELL_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m $(SHELL_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=fat:$(SHELL_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
@@ -785,6 +800,21 @@ prism: prism-image $(PRISM_STORAGE) $(LIBSLIRP_SO)
 prism-reset-home:
 	rm -f $(PRISM_STORAGE)
 
+# `make indium-desktop`: `make prism`'s session on a machine to work on, the
+# Venus GPU (GPU=venus: 1920x1080 on a GL window, which needs a host GPU),
+# DESKTOP_RAM of RAM and DESKTOP_STORAGE as its persistent /home and /var.
+# Sound, keyboard, tablet and network are prism's. Size it with DESKTOP_RAM
+# and DESKTOP_STORAGE_SIZE, not PRISM_RAM and STORAGE_SIZE, which it sets.
+DESKTOP_VARS = GPU=venus PRISM_RAM=$(DESKTOP_RAM) PRISM_STORAGE=$(DESKTOP_STORAGE) \
+	STORAGE_SIZE=$(DESKTOP_STORAGE_SIZE)
+
+indium-desktop:
+	$(MAKE) prism $(DESKTOP_VARS)
+
+# Wipe the desktop's /home and /var, as prism-reset-home does prism's.
+indium-desktop-reset-home:
+	rm -f $(DESKTOP_STORAGE)
+
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
 # hostfwd, whose @PORT@ shell_session.py --net auto fills in.
@@ -820,7 +850,7 @@ debug: iso $(INITRAMFS) $(STORAGE) $(LIBSLIRP_SO)
 		-drive file=$(STORAGE),format=qcow2,if=none,id=storage \
 		-device virtio-net-pci,netdev=net0 \
 		-netdev $(NETDEV) \
-		-m 4G \
+		-m $(ISO_RAM) \
 		-smp 4 \
 		$(SERIAL_MON) \
 		-no-reboot \
@@ -839,7 +869,7 @@ debug-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE) $(LIBSLIRP_SO)
 		-drive file=$(STORAGE),format=qcow2,if=none,id=storage \
 		-device $(NET_DEV) \
 		-netdev $(NETDEV) \
-		-m 2G \
+		-m $(SHELL_RAM) \
 		-smp 4 \
 		$(SERIAL_MON) \
 		-no-reboot \
@@ -904,6 +934,9 @@ help:
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
 	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 (GOP_WIDTH/GOP_HEIGHT) on a virtio-gpu, so resizing the window resizes the guest; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=vga boots the std VGA's GOP framebuffer instead; GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window"
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
+	@echo "  indium-desktop - prism on the Venus GPU with DESKTOP_RAM (4G) and one sparse DESKTOP_STORAGE_SIZE (20G) disk for /home and /var (DESKTOP_STORAGE)"
+	@echo "  indium-desktop-reset-home - Wipe the desktop's /home and /var (deletes DESKTOP_STORAGE)"
+	@echo "  Sizes: PRISM_RAM, SHELL_RAM, ISO_RAM, STORAGE_SIZE (a new disk's size; README.md \"Sizes\" grows one)"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""

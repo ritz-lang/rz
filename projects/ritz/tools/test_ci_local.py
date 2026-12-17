@@ -1097,6 +1097,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_shell_lx_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/indium/tools/test_desktop_storage_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/rperf/tools/test_indium_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_resolvd_boot.sh",
@@ -2159,9 +2161,9 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     an igb PF with 2 SR-IOV VFs #6214, netd restarted from its
     guest build, signed #6210, and a service's app exchange handed
     over with the NIC #6205, and rperf on a NIC queue pair of its own
-    #6213)."""
+    #6213), and a 20G desktop disk whole on /home and /var #6748)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 63, names
+    assert len(names) == 64, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
