@@ -1092,7 +1092,13 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_grab_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_deckard_boot.sh",
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        'STAGES=install,reboot,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
+        "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
+        'STAGES=install,net,prism KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-net" '
+        "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
+        'STAGES=install,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm" '
+        "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-svm-all" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_lx_linux_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_linux_boot.sh",
@@ -1473,12 +1479,15 @@ RELEASE_SEED_STEP = "Bootstrap from the tree's release seed (no ritz0)"
 
 
 def test_release_only_steps_are_the_seed_checks_and_unit_suite():
-    """The release tier is the train gate plus exactly three steps: ritz0's
-    full suite (AGAST #5061), the ritz0/key seed cross-check (AGAST #5073)
-    and the release-seeded bootstrap (AGAST #5074).  The Tier-1 boot of the
-    gate's one image runs in every tier (AGAST #6107)."""
+    """The release tier is the train gate plus exactly four steps: every lx
+    stage on SVM under TCG (AGAST #6643; the train gate boots them on VMX and
+    SVM's runners in a smaller step), ritz0's full suite (AGAST #5061), the
+    ritz0/key seed cross-check (AGAST #5073) and the release-seeded bootstrap
+    (AGAST #5074).  The Tier-1 boot of the gate's one image runs in every
+    tier (AGAST #6107)."""
     release_only = [s for s in ci_local.load_steps() if ci_local.is_release_only(s)]
     assert [s.name for s in release_only] == [
+        "Boot harland and run Alpine's apk, curl, wget, git and nc -l under lx on SVM (every stage)",
         "Cross-check the ritz0-seeded and key-seeded bootstraps",
         RELEASE_SEED_STEP,
         ci_local.PYTEST_STEP,
@@ -2139,7 +2148,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 62 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 66 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2163,10 +2172,12 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     an igb PF with 2 SR-IOV VFs #6214, netd restarted from its
     guest build, signed #6210, and a service's app exchange handed
     over with the NIC #6205, rperf on a NIC queue pair of its own
-    #6213, a 20G desktop disk whole on /home and /var #6748, and one
-    boot of the smoke and core suites, a result per test #6720)."""
+    #6213, a 20G desktop disk whole on /home and /var #6748, one
+    boot of the smoke and core suites, a result per test #6720, and
+    Alpine under lx split into two VMX steps, an SVM runner step and the
+    release tier's every-stage SVM step #6643)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 65, names
+    assert len(names) == 68, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

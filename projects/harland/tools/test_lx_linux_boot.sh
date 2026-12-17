@@ -55,7 +55,14 @@
 # waits; the log has to show vCPUs entering on two APs and none on the BSP.
 #
 # A fifth boot logs in to Prism and repeats the clone and build from a tile.
+#
+# STAGES picks the boots, which run in the order above on one /home: the
+# gate runs `install,reboot,storm` and `install,net,prism` as two steps, each
+# on a disk of its own. reboot and net need install in the same run (the
+# repository it sets), and prism needs net (the tools it installs).
+#
 # Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
+#        STAGES=a,b,...   of install, reboot, net, storm, prism (default: all)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds each boot may take (default 1000; TCG: x4)
 #        KEEP_WORK=DIR    the serial logs (written as qemu runs) and the
@@ -112,6 +119,24 @@ case "$BACKEND" in
     svm|vmx) ;;
     *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
 esac
+
+STAGES="${STAGES:-install,reboot,net,storm,prism}"
+for stage in ${STAGES//,/ }; do
+    case "$stage" in
+        install|reboot|net|storm|prism) ;;
+        *) echo "usage: STAGES is a comma list of install, reboot, net, storm, prism (got '$stage')" >&2; exit 2 ;;
+    esac
+done
+# wants STAGE: STAGES names it.
+wants() { [[ ",$STAGES," == *",$1,"* ]]; }
+for needs_install in reboot net; do
+    if wants "$needs_install" && ! wants install; then
+        echo "usage: STAGES=$STAGES: $needs_install needs what install leaves on /home, so it needs install" >&2; exit 2
+    fi
+done
+if wants prism && ! wants net; then
+    echo "usage: STAGES=$STAGES: prism builds with what net installed, so it needs net" >&2; exit 2
+fi
 
 . "$SCRIPT_DIR/accel.sh"
 if [ "$BACKEND" = svm ]; then
@@ -270,7 +295,7 @@ boot() {
         -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
         -netdev "$netdev"
     local rc=$?
-    echo "--- boot $name took $((SECONDS - started))s"
+    echo "TIMING stage=$name secs=$((SECONDS - started))"
     stop_mirror
     if [ "$rc" -eq 124 ]; then
         echo "FAIL: boot $name timed out after ${TIMEOUT}s"
@@ -422,18 +447,29 @@ PY
     return "$status"
 }
 
-boot install install || exit 1
-check install install || exit 1
-echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
-boot reboot persisted || exit 1
-check reboot persisted || exit 1
-echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched again"
-boot net net || exit 1
-check net net || exit 1
-echo "PASS (net): apk add $NET_PACKAGES, HTTPS clone, make check, nc -l served the host"
-boot storm storm 4 || exit 1
-check storm storm || exit 1
-echo "PASS (storm): 200 vfork+execs with lx's vCPUs at once on two APs"
+if wants install; then
+    boot install install || exit 1
+    check install install || exit 1
+    echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
+fi
+if wants reboot; then
+    boot reboot persisted || exit 1
+    check reboot persisted || exit 1
+    echo "PASS (reboot): $PACKAGE ran from the persisted /home and was not fetched again"
+fi
+if wants net; then
+    boot net net || exit 1
+    check net net || exit 1
+    echo "PASS (net): apk add $NET_PACKAGES, HTTPS clone, make check, nc -l served the host"
+fi
+if wants storm; then
+    boot storm storm 4 || exit 1
+    check storm storm || exit 1
+    echo "PASS (storm): 200 vfork+execs with lx's vCPUs at once on two APs"
+fi
+if ! wants prism; then
+    exit 0
+fi
 
 # Boot the desktop against the same /home that apk populated. A separate
 # destination forces a fresh clone and build. Read the result from VGA.
@@ -465,5 +501,7 @@ prism_build() {
         -netdev user,id=net0 || return 1
     grep -q '^GET /repo.git/objects/.* 200 ' "$LOGDIR/fixture-prism.log"
 }
+PRISM_STARTED=$SECONDS
 prism_build || { echo "FAIL: Prism Linux build"; exit 1; }
+echo "TIMING stage=prism secs=$((SECONDS - PRISM_STARTED))"
 exit 0

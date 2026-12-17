@@ -35,7 +35,7 @@ import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_p
 import mm.uptr { uptr_check_read }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, vmm_pml4_phys, vmm_pte_in, phys_to_virt }
 import fs.stat { Stat, Timespec }
-import proc.sched { sched_forward, sched_return_home, sched_block }
+import proc.sched { sched_forward, sched_return_home, sched_block, sched_yield }
 import proc.forwards { Caller, forwards_note, forwards_caller }
 import trace.log { trace_note }
 import proc.table {
@@ -68,14 +68,14 @@ import vm.vmx {
     VmxGuest, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
-    vmx_guest_irq, vmx_redeliver,
+    vmx_guest_irq, vmx_redeliver, vmx_guest_cr4_now,
 }
 import vm.vmx_msr { vmx_release }
 import vm.gwalk { GuestPhys, guest_linear_to_phys, is_vmmcall }
 import vm.vmx_ctl {
     vmx_eptp, VMX_EPT_LEAF, VMX_EPT_TABLE, VMX_EXIT_HLT, VMX_EXIT_VMCALL,
     VMX_EXIT_EPT, VMX_EXIT_BASIC, VMX_EXIT_ENTRY_FAIL, VMX_EXIT_EXCEPTION, VMX_EXIT_EXTINT,
-    VMX_EXIT_INTR_WINDOW,
+    VMX_EXIT_INTR_WINDOW, VMX_EXIT_CPUID, vmx_guest_cpuid,
     VMX_VECTOR_UD, VMX_VECTOR_NMI,
 }
 
@@ -156,7 +156,6 @@ const SVM_EXIT_HLT: u32 = 0x78
 const SVM_EXIT_SHUTDOWN: u32 = 0x7F
 const SVM_EXIT_VMMCALL: u32 = 0x81
 const SVM_EXIT_NPF: u32 = 0x400
-const SVM_EXIT_INVALID: u32 = 0xFFFFFFFF
 const SVM_EVENT_VALID: u32 = 0x80000000
 
 # TLB_CONTROL: flush every ASID's entries on this VMRUN. All vCPUs share
@@ -203,6 +202,8 @@ const GPR_RDI: i64 = 1
 const GPR_RSI: i64 = 2
 const GPR_RDX: i64 = 3
 const GPR_R10: i64 = 4
+const GPR_RBX: i64 = 5
+const GPR_RCX: i64 = 6
 const GPR_COUNT: i64 = 15
 
 struct VmObj
@@ -1437,10 +1438,12 @@ fn run_loop(vi: i64) -> RunEnd
             ExitStep.Halted => return RunEnd.Halted
             ExitStep.Leave(event) => return RunEnd.Leave(event)
             ExitStep.End(errno) => return RunEnd.Failed(errno)
-    # The cap bounds one owner's run; a runner's vCPU runs on, requeued.
+    # The cap bounds one run; a runner's vCPU runs on, requeued, and an
+    # owner's run returns Again, so the owner runs it again (ritzlib
+    # vcpu_run) after taking its signals.
     if in_runner(vi)
         return RunEnd.Leave(RunnerEvent.Preempt)
-    RunEnd.Failed(end_vm(vi, vm, SVM_EXIT_INVALID))
+    RunEnd.Failed(Errno.Again as i64)
 
 # What one exit asks the run loop for.
 enum ExitStep
@@ -1635,7 +1638,8 @@ fn vmx_run_loop(vi: i64) -> i64
             ExitStep.Halted => return 0
             ExitStep.Leave(_) => unreachable("a VMX vCPU never runs from a runner")
             ExitStep.End(errno) => return errno
-    vmx_end(vm, 0, false)
+    # The cap bounds one run, as run_loop's: the owner runs it again.
+    Errno.Again as i64
 
 # The event VMX vCPU `vi` enters with, as arm_inject does for SVM: one an
 # exit cut short again, then a #UD, both whatever the guest's state; an
@@ -1659,12 +1663,36 @@ fn vmx_arm_inject(vi: i64) -> bool
             Delivery.Window => pass
     vmx_set_entry(vector, held)
 
+# CPUID, which VMX exits on whatever the controls say: the guest reads
+# the CPU's own leaves, as an SVM guest does, whose CPUID is not
+# intercepted (vmx_guest_cpuid). False when RIP cannot step past it.
+fn vmx_cpuid(vi: i64, length: u32) -> bool
+    let leaf: u32 = g_vcpu[vi].gpr[GPR_RAX] as u32
+    let subleaf: u32 = g_vcpu[vi].gpr[GPR_RCX] as u32
+    let regs: CpuidRegs = vmx_guest_cpuid(leaf, cpuid(leaf, subleaf), vmx_guest_cr4_now())
+    g_vcpu[vi].gpr[GPR_RAX] = regs.eax as u64
+    g_vcpu[vi].gpr[GPR_RBX] = regs.ebx as u64
+    g_vcpu[vi].gpr[GPR_RCX] = regs.ecx as u64
+    g_vcpu[vi].gpr[GPR_RDX] = regs.edx as u64
+    vmx_skip(length)
+
+# Give the BSP, which a VMX run holds until its guest halts, to the
+# processes and forwarded syscalls waiting for it, as an SVM runner leaves
+# its CPU: a guest that spins would otherwise starve the process that
+# writes its terminal. Another VMX run may load its own VMCS meanwhile, so
+# `vi`'s is made current again. False when it can't be.
+fn vmx_yield(vi: i64) -> bool
+    sched_yield()
+    vmx_current(g_vcpu[vi].vmcb_phys)
+
 # Handle the VMX exit `step` reports.
 fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
     let basic: u32 = step.reason & VMX_EXIT_BASIC
     if basic == VMX_EXIT_EXTINT
         # Not acknowledged on exit: it is still pending for the window.
         interrupt_window()
+        if runner_wanted(cpu_index()) and not vmx_yield(vi)
+            return ExitStep.End(vmx_end(vm, step.reason, false))
         return ExitStep.Host
     if basic == VMX_EXIT_INTR_WINDOW
         # The guest can take an interrupt: the next entry injects the
@@ -1687,6 +1715,10 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
                 return ExitStep.End(vmx_end(vm, step.reason, false))
         return ExitStep.Guest
     count_exit(vi)
+    if basic == VMX_EXIT_CPUID
+        if not vmx_cpuid(vi, step.length)
+            return ExitStep.End(vmx_end(vm, step.reason, false))
+        return ExitStep.Guest
     if basic == VMX_EXIT_HLT
         if not vmx_skip(step.length)
             return ExitStep.End(vmx_end(vm, step.reason, false))
