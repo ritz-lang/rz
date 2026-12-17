@@ -154,9 +154,10 @@ def test_linux_bins_selects_by_target_not_name():
     ids = {b.check for b in bins}
     assert "help:rzsh/rzsh.linux" in ids
     assert "help:rzsh/rzsh" not in ids              # harland rzsh.elf
-    # Harland and indium build for the kernel; the one Linux [[bin]] under
-    # them is netstack's host-side interop tool.
-    assert {c for c in ids if c.startswith("help:harland/")} == {"help:harland/netstack/tcp_interop"}
+    # Harland and indium build for the kernel; the Linux [[bin]]s under them
+    # are host-side tools: netstack's interop tool and pcap's savefile writer.
+    assert {c for c in ids if c.startswith("help:harland/")} == {
+        "help:harland/netstack/tcp_interop", "help:harland/pcap/pcap-write"}
     assert not any(c.startswith("help:indium/") for c in ids)
     assert "help:prism/prism" in ids                # Linux; its siblings are harland .elfs
     assert "help:prism/prism_demo" not in ids and "help:prism/hello_gfx" not in ids
