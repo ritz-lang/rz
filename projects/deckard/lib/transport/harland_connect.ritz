@@ -4,12 +4,17 @@
 # The connect is http.netd's TCP through netd to the first of the endpoint's
 # addresses that accepts; an https endpoint then runs TLS 1.3 over the
 # stream (http.tls). Host names resolve through resolvd
-# (libnet.resolve_client). A Harland process has no sockets, so only the
-# Harland binary links this module.
+# (libnet.resolve_client). An ssh remote runs its command through
+# ssh.harland.exec: ssh_config, known_hosts and the key files under HOME,
+# with no agent. A Harland process has no sockets, so only the Harland
+# binary links this module.
 
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
-import ritzlib.string { String, string_from }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import http.stream { Stream, StreamError }
@@ -17,40 +22,84 @@ import http.tls { TlsConn, Trust, secure_conn }
 
 import http.netd { NetdStream, netd_connect }
 import libnet.resolve_client { lookup_host }
+import ssh.cli { Invocation, ssh_spec }
+import ssh.exec { EnvVar, ExecError }
+import ssh.harland.exec { ExecChannel, exec_open }
 
 import lib.transport.dial { ConnectError, Connector, Endpoint }
 
-# One connection: the stream itself for http, TLS over it for https.
+# One connection: the stream itself for http, TLS over it for https, or the
+# stdin and stdout of a command run over ssh.
 pub enum HarlandConn
     Plain(NetdStream)
     Secure(TlsConn<NetdStream>)
+    Exec(ExecChannel)
 
 impl Stream for HarlandConn
     fn read(self: @&HarlandConn, buf: [u8]) -> Result<i64, StreamError>
         match @&*self
             Plain(tcp) => tcp.read(buf)
             Secure(tls) => tls.read(buf)
+            Exec(channel) =>
+                match channel.read(buf)
+                    Ok(n) => Ok(n)
+                    Err(e) => Err(exec_stream_error(e))
 
     fn write_all(self: @&HarlandConn, data: [u8]) -> Result<(), StreamError>
         match @&*self
             Plain(tcp) => tcp.write_all(data)
             Secure(tls) => tls.write_all(data)
+            Exec(channel) =>
+                match channel.write_all(data)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(exec_stream_error(e))
 
 # The Harland lookup and connect.
 pub fn harland_connector() -> Connector<HarlandConn>
     Connector<HarlandConn> {
         lookup: lookup_host,
         dial: connect_harland,
-        exec: no_ssh,
-        finish: no_finish
+        exec: exec_harland,
+        finish: finish_harland
     }
 
-# Harland has no ssh client yet: an ssh remote says so when it starts.
-fn no_ssh(args: Span<StrView>, command: StrView, v2: bool) -> Result<HarlandConn, String>
-    Err(string_from("ssh remotes are not supported on Harland yet"))
+fn exec_stream_error(e: ExecError) -> StreamError
+    match e
+        Lost => StreamError.Closed
+        _ => StreamError.Failed(Errno.Io)
 
-fn no_finish(conn: @&HarlandConn) -> Result<(), String>
-    Ok(())
+# `command` on the host the ssh command line `args` names, run as `ssh`
+# would on Harland: its configuration, known hosts and key files. The
+# reason, in ssh's words, when it cannot.
+pub fn exec_harland(args: Span<StrView>, command: StrView, v2: bool) -> Result<HarlandConn, String>
+    let spec: ArgSpec = ssh_spec()
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(found) => found
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "bad ssh command at '{e.dashes}{e.text}'")
+            return Err(why)
+    let inv: Invocation = match Invocation.from_args(@parsed)
+        Ok(found) => found
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "bad ssh command: {e.describe().as_view()}")
+            return Err(why)
+    var env: Vec<EnvVar> = vec_new<EnvVar>()
+    if v2
+        env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
+    match exec_open(@inv, command, span_from_vec<EnvVar>(@env))
+        Ok(channel) => Ok(HarlandConn.Exec(channel))
+        Err(e) => Err(e.describe())
+
+# End the command's input and wait for it to exit.
+pub fn finish_harland(conn: @&HarlandConn) -> Result<(), String>
+    match @&*conn
+        Exec(channel) =>
+            match channel.finish()
+                Ok(_) => Ok(())
+                Err(e) => Err(e.describe())
+        _ => Ok(())
 
 # A connection to the first of `at`'s addresses to answer, wrapped in TLS
 # when `at` is https. One ServiceGone re-attaches to netd and tries the

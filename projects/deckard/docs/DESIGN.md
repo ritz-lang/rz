@@ -387,7 +387,8 @@ first milestones need `init`, `add`, `rm`, `status`, `commit`,
 the function each platform's entry gives `run_cli`: `src/main.ritz` runs them
 over Linux's connections (`lib/transport/connect.ritz`), and
 `src/main_harland.ritz` over Harland's (`lib/transport/harland_connect.ritz`:
-libnet's TCP through netd, resolvd's DNS, TLS over the stream). `clone`, `fetch` and `pull` share one engine
+libnet's TCP through netd, resolvd's DNS, TLS over the stream, and ssh
+remotes through `ssh.harland.exec`, which has no agent). `clone`, `fetch` and `pull` share one engine
 (`src/remote_fetch.ritz`): no ref moves until the pack is verified and
 installed, then each moves only by fast-forward unless its refspec forces it.
 
