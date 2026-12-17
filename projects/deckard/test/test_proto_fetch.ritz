@@ -9,6 +9,7 @@
 # gitprotocol-v2, with hand-built answers.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.span
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -16,8 +17,9 @@ import ritzlib.strview { StrView, strview_from_bytes }
 import cryptosec.sha1 { sha1_plain }
 
 import lib.object.id { HashKind, ObjectId }
-import lib.proto.fetch { Acks, FetchEvent, FetchOptions, FetchReader, MAX_ACKS }
-import lib.proto.fetch { MAX_IN_VAIN, Negotiation, NegotiationState }
+import lib.proto.fetch { Acks, Deepen, FetchEvent, FetchOptions, FetchReader, MAX_ACKS }
+import lib.proto.fetch { MAX_IN_VAIN, MAX_SHALLOW_LINES, Negotiation, NegotiationState }
+import lib.proto.fetch { ShallowInfo }
 import lib.proto.pktline { Packet, PktReader, write_data, write_delim, write_flush, write_line }
 import lib.proto.v2 { ProtoError, RequestCaps }
 import test.support.transcript { error_kind, fixture, git_request, id_of, reader_over }
@@ -516,9 +518,9 @@ fn test_fetch_refuses_answers_out_of_grammar() -> i32
     put_line(@&nak_delim, "NAK")
     write_delim(@&nak_delim)
     assert answer_says(@nak_delim).eq("unexpected-packet"), "no ready, no packfile"
-    var shallow: Vec<u8> = vec_new<u8>()
-    put_line(@&shallow, "shallow-info")
-    assert answer_says(@shallow).eq("unexpected-section"), "a section never asked for"
+    var wanted: Vec<u8> = vec_new<u8>()
+    put_line(@&wanted, "wanted-refs")
+    assert answer_says(@wanted).eq("unexpected-section"), "a section never asked for"
     var flush_first: Vec<u8> = vec_new<u8>()
     write_flush(@&flush_first)
     assert answer_says(@flush_first).eq("unexpected-packet"), "no section"
@@ -637,4 +639,192 @@ fn test_fetch_answer_split_at_every_byte_reads_the_same() -> i32
     assert done, "the pack ended"
     assert fetch.acks.ready, "ready survived the split"
     assert_pack(@pack, 3)
+    0
+
+# ============================================================================
+# Shallow history
+# ============================================================================
+
+# A depth-1 clone deepened to 4, as git 2.53's `fetch --depth 4` sent and
+# was answered (GIT_TRACE_PACKET): its tip, its boundary, and the commit the
+# server named as the new boundary.
+const SHALLOW_TIP: StrView = "cc475a3d8c8e95708b94367f02ab03e76040e3a8"
+const BOUNDARY: StrView = "bd88b60a43fcf0b828f4c8b91ca33feec51b531f"
+const NEW_BOUNDARY: StrView = "0b1421462267219e892e8df08c61ca8d0ad55d48"
+const DEEPEN_REQUEST: [14]StrView = [
+    "data:command=fetch\n",
+    "data:agent=git/2.53.0-Linux\n",
+    "data:object-format=sha1\n",
+    "delim\n",
+    "data:thin-pack\n",
+    "data:no-progress\n",
+    "data:include-tag\n",
+    "data:ofs-delta\n",
+    "data:shallow bd88b60a43fcf0b828f4c8b91ca33feec51b531f\n",
+    "data:deepen 4\n",
+    "data:want cc475a3d8c8e95708b94367f02ab03e76040e3a8\n",
+    "data:have cc475a3d8c8e95708b94367f02ab03e76040e3a8\n",
+    "data:have bd88b60a43fcf0b828f4c8b91ca33feec51b531f\n",
+    "flush\n",
+]
+
+# A negotiation for SHALLOW_TIP from a client whose boundary is BOUNDARY.
+fn deepening(deepen: Option<Deepen>) -> Negotiation
+    var wants: [1]ObjectId = [id_of(SHALLOW_TIP)]
+    var neg = Negotiation.new(@wants)
+    var boundary: [1]ObjectId = [id_of(BOUNDARY)]
+    neg.set_shallow(@boundary, deepen)
+    neg
+
+# The answer git sent: the ACK and ready, then shallow-info naming the new
+# boundary and freeing the old one, then a one-frame packfile.
+fn deepen_answer() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    put_line(@&out, "acknowledgments")
+    put_line(@&out, "ACK cc475a3d8c8e95708b94367f02ab03e76040e3a8")
+    put_line(@&out, "ready")
+    write_delim(@&out)
+    put_line(@&out, "shallow-info")
+    put_line(@&out, "shallow 0b1421462267219e892e8df08c61ca8d0ad55d48")
+    put_line(@&out, "unshallow bd88b60a43fcf0b828f4c8b91ca33feec51b531f")
+    write_delim(@&out)
+    put_line(@&out, "packfile")
+    put_band(@&out, 1, "PACK")
+    write_flush(@&out)
+    out
+
+# The shallow-info `wire`, a whole answer, carries.
+[[test_helper]]
+fn shallow_info_of(wire: @Vec<u8>) -> ShallowInfo
+    var reader = reader_over(wire.as_view().as_bytes())
+    var fetch = FetchReader.new(HashKind.Sha1)
+    let round: Round = read_round(@&reader, @&fetch)
+    assert round.ended.eq("pack-done"), "the answer runs to the pack's end"
+    let info: @ShallowInfo = fetch.shallow_info()
+    var out: ShallowInfo = ShallowInfo.new()
+    for i in 0..info.shallow.len()
+        out.shallow.push(info.shallow[i])
+    for i in 0..info.unshallow.len()
+        out.unshallow.push(info.unshallow[i])
+    out
+
+[[test]]
+fn test_negotiation_deepen_request_matches_git() -> i32
+    var neg = deepening(Some(Deepen.Depth(4)))
+    neg.offer(id_of(SHALLOW_TIP))
+    neg.offer(id_of(BOUNDARY))
+    let options: FetchOptions = fetch_options()
+    let ours: String = next_round(@&neg, @options)
+    var theirs: String = string_new()
+    for line in DEEPEN_REQUEST
+        theirs.push_str(line)
+    assert ours.eq_string(@theirs), "the boundary, then deepen, before the wants"
+    assert neg.is_shallow(), "a request with a boundary is shallow"
+    0
+
+[[test]]
+fn test_negotiation_sends_deepen_since_and_a_bare_boundary() -> i32
+    let options: FetchOptions = no_options()
+    var since = deepening(Some(Deepen.Since(1700000000)))
+    let dated: String = next_round(@&since, @options)
+    var since_lines: String = string_new()
+    format_into(@&since_lines, "data:shallow {BOUNDARY}\ndata:deepen-since 1700000000\ndata:want ")
+    assert dated.as_view().contains(since_lines.as_view()), "deepen-since in seconds"
+    var plain = deepening(None)
+    let bare: String = next_round(@&plain, @options)
+    var bare_lines: String = string_new()
+    format_into(@&bare_lines, "data:shallow {BOUNDARY}\ndata:want ")
+    assert bare.as_view().contains(bare_lines.as_view()), "a shallow client sends its boundary"
+    assert not bare.as_view().contains("deepen"), "no deepening asked"
+    var wants: [1]ObjectId = [id_of(SHALLOW_TIP)]
+    var complete = Negotiation.new(@wants)
+    let full: String = next_round(@&complete, @options)
+    assert not complete.is_shallow(), "no boundary, no deepening"
+    assert not full.as_view().contains("shallow"), "a complete client sends no shallow line"
+    0
+
+[[test]]
+fn test_fetch_reads_shallow_info_after_ready_and_after_done() -> i32
+    let after_ready: Vec<u8> = deepen_answer()
+    let info: ShallowInfo = shallow_info_of(@after_ready)
+    assert info.shallow.len() == 1, "one new boundary"
+    assert info.shallow[0].same(id_of(NEW_BOUNDARY)), "the commit git named"
+    assert info.unshallow.len() == 1, "one boundary freed"
+    assert info.unshallow[0].same(id_of(BOUNDARY)), "the client's old boundary"
+    var after_done: Vec<u8> = vec_new<u8>()
+    put_line(@&after_done, "shallow-info")
+    put_line(@&after_done, "shallow 0b1421462267219e892e8df08c61ca8d0ad55d48")
+    write_delim(@&after_done)
+    put_line(@&after_done, "packfile")
+    put_band(@&after_done, 1, "PACK")
+    write_flush(@&after_done)
+    let clone_info: ShallowInfo = shallow_info_of(@after_done)
+    assert clone_info.shallow.len() == 1, "a done request's answer opens with shallow-info"
+    assert clone_info.unshallow.len() == 0, "nothing to free"
+    0
+
+[[test]]
+fn test_fetch_refuses_shallow_info_out_of_grammar() -> i32
+    var flushed: Vec<u8> = vec_new<u8>()
+    put_line(@&flushed, "shallow-info")
+    put_line(@&flushed, "shallow 0b1421462267219e892e8df08c61ca8d0ad55d48")
+    write_flush(@&flushed)
+    assert answer_says(@flushed).eq("unexpected-packet"), "shallow-info ends at a delim"
+    var odd: Vec<u8> = vec_new<u8>()
+    put_line(@&odd, "shallow-info")
+    put_line(@&odd, "deep 0b1421462267219e892e8df08c61ca8d0ad55d48")
+    assert answer_says(@odd).eq("bad-line"), "neither shallow nor unshallow"
+    var bad_hex: Vec<u8> = vec_new<u8>()
+    put_line(@&bad_hex, "shallow-info")
+    put_line(@&bad_hex, "unshallow zz")
+    assert answer_says(@bad_hex).eq("bad-id"), "not an ID"
+    var acks_after: Vec<u8> = vec_new<u8>()
+    put_line(@&acks_after, "shallow-info")
+    write_delim(@&acks_after)
+    put_line(@&acks_after, "acknowledgments")
+    assert answer_says(@acks_after).eq("unexpected-section"), "only the packfile follows"
+    0
+
+[[test]]
+fn test_negotiation_takes_shallow_info_only_when_it_asked() -> i32
+    let wire: Vec<u8> = deepen_answer()
+    let info: ShallowInfo = shallow_info_of(@wire)
+    var asked = deepening(Some(Deepen.Depth(4)))
+    match asked.on_shallow_info(@info)
+        Ok(_) =>
+            assert asked.shallow_info().shallow.len() == 1, "the new boundary is kept"
+        Err(_) =>
+            assert false, "a deepening request takes shallow-info"
+    var wants: [1]ObjectId = [id_of(SHALLOW_TIP)]
+    var complete = Negotiation.new(@wants)
+    match complete.on_shallow_info(@info)
+        Ok(_) =>
+            assert false, "a complete client never asked for a boundary"
+        Err(e) =>
+            assert error_kind(@e).eq("unexpected-section"), "unexpected-section"
+    let nothing: ShallowInfo = ShallowInfo.new()
+    assert complete.on_shallow_info(@nothing).is_ok(), "no section is no change"
+    var elsewhere = Negotiation.new(@wants)
+    var other: [1]ObjectId = [id_of(SHALLOW_TIP)]
+    elsewhere.set_shallow(@other, Some(Deepen.Depth(4)))
+    match elsewhere.on_shallow_info(@info)
+        Ok(_) =>
+            assert false, "BOUNDARY was never sent as shallow"
+        Err(e) =>
+            assert error_kind(@e).eq("unsolicited-unshallow"), "unsolicited-unshallow"
+    0
+
+[[test]]
+fn test_fetch_refuses_more_than_max_shallow_lines() -> i32
+    var at_cap: Vec<u8> = vec_new<u8>()
+    put_line(@&at_cap, "shallow-info")
+    for _ in 0..MAX_SHALLOW_LINES
+        put_line(@&at_cap, "shallow 0b1421462267219e892e8df08c61ca8d0ad55d48")
+    var over: Vec<u8> = at_cap.clone()
+    put_line(@&over, "unshallow bd88b60a43fcf0b828f4c8b91ca33feec51b531f")
+    write_delim(@&at_cap)
+    put_line(@&at_cap, "packfile")
+    write_flush(@&at_cap)
+    assert answer_says(@at_cap).eq("pack-done"), "exactly the cap"
+    assert answer_says(@over).eq("too-many"), "one past it"
     0

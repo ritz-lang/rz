@@ -1,8 +1,10 @@
-# cmd_fetch: `deckard fetch [<remote>] [<refspec>...]` and `deckard pull
-# [--rebase | --no-rebase] [<remote> [<refspec>...]]`.
+# cmd_fetch: `deckard fetch [--depth <n> | --shallow-since <date> |
+# --unshallow] [<remote>] [<refspec>...]` and `deckard pull [--rebase |
+# --no-rebase] [<remote> [<refspec>...]]`.
 #
 # fetch stores what the remote's refspecs map, or the command line's, and
-# writes FETCH_HEAD (src.remote_fetch). pull fetches, then merges the ref
+# writes FETCH_HEAD (src.remote_fetch). The shallow options deepen a shallow
+# repository's history, or make a complete one shallow. pull fetches, then merges the ref
 # FETCH_HEAD marks for a merge (src.cmd_merge), or rebases onto it with
 # --rebase, `branch.<b>.rebase` or `pull.rebase` (src.cmd_rebase). The
 # remote is the one named, else the current branch's upstream's, else
@@ -22,12 +24,14 @@ import lib.config { ConfigError, ConfigSet }
 import lib.object.id { ObjectId }
 import lib.remote.refspec { Refspec, parse_refspec }
 import lib.remote.remote { Remote, branch_upstream, is_url, read_remote, url_remote }
+import lib.proto.fetch { Deepen }
 import lib.transport.dial { Connector }
 
 import src.cmd_merge { MergeCmdError, MergeReport, MergeSource, Tip, head_tip, merge_commit }
 import src.cmd_merge { merge_message_into, state_exists }
 import src.cmd_rebase { rebase_exit, run_rebase }
 import src.cmd_repo { RepoContext, load_user_config, open_context }
+import src.deepen_args { DeepenArg, DeepenArgs, DeepenCommand }
 import src.objects { Repo, open_repo }
 import src.ref_report { Fetched, describe_ref }
 import src.ref_map { current_branch }
@@ -39,7 +43,11 @@ const EXIT_USAGE: i32 = 129
 const DEFAULT_REMOTE: StrView = "origin"
 const MERGE_HEAD_FILE: StrView = "MERGE_HEAD"
 
-const FETCH_USAGE: StrView = "usage: deckard fetch [<remote>] [<refspec>...]\n"
+const FETCH_USAGE: [2]StrView = [
+    "usage: deckard fetch [--depth <n> | --shallow-since <date> | --unshallow]\n",
+    "                     [<remote>] [<refspec>...]\n",
+]
+const UNSHALLOW_COMPLETE: StrView = "--unshallow on a complete repository does not make sense"
 const PULL_USAGE: StrView = "usage: deckard pull [--[no-]rebase] [<remote> [<refspec>...]]\n"
 const NO_TRACKING: [5]StrView = [
     "There is no tracking information for the current branch.\n",
@@ -105,7 +113,12 @@ fn parse_specs(texts: Span<StrView>, start: i64) -> Option<Vec<Refspec>>
 # The request for a fetch from `remote` of `specs` (the remote's own when
 # empty), logged as `action`. Tags are followed, as git follows them, unless
 # every command-line refspec only fills FETCH_HEAD.
-fn fetch_request(remote: Remote, specs: Vec<Refspec>, action: String) -> FetchRequest
+fn fetch_request(
+    remote: Remote,
+    specs: Vec<Refspec>,
+    action: String,
+    deepen: Option<Deepen>
+) -> FetchRequest
     let explicit: bool = specs.len() > 0
     var stores: bool = not explicit
     for i in 0..specs.len()
@@ -123,19 +136,32 @@ fn fetch_request(remote: Remote, specs: Vec<Refspec>, action: String) -> FetchRe
         follow_tags: stores,
         action: action,
         mode: FetchMode.Update,
+        deepen: deepen,
+        head_branch_only: false,
     }
 
-# Fetch as `fetch` or `pull` runs it: the outcome, its report already on
-# stderr, or the exit status once the failure is printed.
+# Fetch as `fetch` or `pull` runs it, from `args[start..]`, the remote and
+# refspecs, deepened as `shallow` asks, logged as `action`: the outcome, its
+# report already on stderr, or the exit status once the failure is printed.
 fn run_fetch_step<S: Stream>(
-    command: StrView,
+    action: String,
     args: Span<StrView>,
     start: i64,
+    shallow: @DeepenArgs,
     connector: Connector<S>
 ) -> Result<FetchOutcome, i32>
+    let deepen: Option<Deepen> = match shallow.deepen()
+        Ok(value) => value
+        Err(text) => return Err(fatal(text.as_view()))
     let ctx: RepoContext = match open_context()
         Ok(value) => value
         Err(e) => return Err(fatal(e.describe().as_view()))
+    if shallow.unshallow
+        match open_repo()
+            Ok(repo) =>
+                if repo.objects.shallow().is_empty()
+                    return Err(fatal(UNSHALLOW_COMPLETE))
+            Err(e) => return Err(fatal(e.describe().as_view()))
     let config: ConfigSet = match load_user_config(ctx.git_dir())
         Ok(value) => value
         Err(e) => return Err(fatal(e.describe().as_view()))
@@ -150,22 +176,45 @@ fn run_fetch_step<S: Stream>(
     let specs: Vec<Refspec> = match parse_specs(args, spec_start)
         Some(found) => found
         None => return Err(EXIT_FATAL)
-    let request: FetchRequest = fetch_request(remote, specs, reflog_action(command, args, start))
+    let request: FetchRequest = fetch_request(remote, specs, action, deepen)
     match fetch_into<S>(@ctx, @request, connector)
         Ok(outcome) =>
             eprints(outcome.report.as_view())
             Ok(outcome)
         Err(e) => Err(fatal(e.describe().as_view()))
 
-# `fetch [<remote>] [<refspec>...]`. Exit 1 when a ref was rejected.
+# `fetch [<shallow option>...] [<remote>] [<refspec>...]`. Exit 1 when a
+# ref was rejected.
 pub fn run_fetch_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
-    for i in start..args.len
+    var shallow: DeepenArgs = DeepenArgs.new()
+    var at: i64 = start
+    while at < args.len and args.get(at).starts_with("-")
+        match take_deepen(@&shallow, args, at)
+            Ok(n) =>
+                at += n
+            Err(status) => return status
+    for i in at..args.len
         if args.get(i).starts_with("-")
-            eprints(FETCH_USAGE)
-            return EXIT_USAGE
-    match run_fetch_step<S>("fetch", args, start, connector)
+            return fetch_usage()
+    let action: String = reflog_action("fetch", args, start)
+    match run_fetch_step<S>(action, args, at, @shallow, connector)
         Ok(outcome) => if outcome.rejected then EXIT_REJECTED else 0
         Err(status) => status
+
+# How many arguments the shallow option at `args[at]` spans, or the exit
+# status once usage or the bad value is printed.
+fn take_deepen(shallow: @&DeepenArgs, args: Span<StrView>, at: i64) -> Result<i64, i32>
+    match shallow.take(args, at, DeepenCommand.Fetch)
+        Ok(step) =>
+            match step
+                Taken(n) => Ok(n)
+                Other => Err(fetch_usage())
+        Err(text) => Err(fatal(text.as_view()))
+
+fn fetch_usage() -> i32
+    for line in FETCH_USAGE
+        eprints(line)
+    EXIT_USAGE
 
 # How a pull integrates what it fetched.
 enum Integrate
@@ -190,7 +239,9 @@ pub fn run_pull_command<S: Stream>(args: Span<StrView>, start: i64, connector: C
         Some(found) => found
         None => configured_integration()
     let action: String = reflog_action("pull", args, start)
-    let outcome: FetchOutcome = match run_fetch_step<S>("pull", args, at, connector)
+    let complete: DeepenArgs = DeepenArgs.new()
+    let pulled: String = reflog_action("pull", args, at)
+    let outcome: FetchOutcome = match run_fetch_step<S>(pulled, args, at, @complete, connector)
         Ok(found) => found
         Err(status) => return status
     if outcome.rejected

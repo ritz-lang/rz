@@ -6,9 +6,12 @@
 # every have the server acknowledged is sent again, then a batch of new ones
 # that starts at 16 and doubles, and `done` once there is nothing new to offer
 # or MAX_IN_VAIN haves have gone unacknowledged since the last ACK. A
-# `FetchReader` reads one answer: an acknowledgments section that either ends
-# the round at its flush or says `ready` and runs on into the packfile, whose
-# side-band frames it hands back as views. Sans-IO, as `proto/v2` is.
+# shallow client sends its boundary (`shallow` lines) and how far to deepen
+# it with every request, and takes the new boundary from the answer's
+# `shallow-info` section. A `FetchReader` reads one answer: an
+# acknowledgments section that either ends the round at its flush or says
+# `ready` and runs on into the packfile, whose side-band frames it hands back
+# as views. Sans-IO, as `proto/v2` is.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
@@ -27,10 +30,17 @@ import lib.proto.v2 { refuse_err_line, request_line, write_command }
 pub const MAX_ACKS: i64 = 65536
 # Unacknowledged haves, after the first ACK, before the client gives up.
 pub const MAX_IN_VAIN: i64 = 256
+# The deepest `deepen` request: upload-pack's infinite depth, what
+# `--unshallow` asks for.
+pub const MAX_DEPTH: i64 = 2147483647
+# The most shallow and unshallow lines one shallow-info section may carry.
+pub const MAX_SHALLOW_LINES: i64 = 262144
 
 const INITIAL_BATCH: i64 = 16
 const LARGE_BATCH: i64 = 16384
 const ACK_PREFIX: StrView = "ACK "
+const SHALLOW_PREFIX: StrView = "shallow "
+const UNSHALLOW_PREFIX: StrView = "unshallow "
 
 # The fetch arguments that do not change between rounds.
 pub struct FetchOptions
@@ -38,6 +48,34 @@ pub struct FetchOptions
     no_progress: bool           # no side-band 2 progress messages
     include_tag: bool           # send annotated tags that point into the pack
     ofs_delta: bool             # the pack may use offset deltas
+
+# How far a fetch deepens history from the tips it wants.
+pub enum Deepen
+    Depth(i64)                  # `deepen <n>`: n commits from each tip, 1..=MAX_DEPTH
+    Since(i64)                  # `deepen-since <t>`: commits made at or after t, Unix seconds
+
+# What an answer's shallow-info section said: the commits that are now
+# boundaries, and the client's boundaries whose parents the pack carries.
+pub struct ShallowInfo
+    shallow: Vec<ObjectId>
+    unshallow: Vec<ObjectId>
+
+impl ShallowInfo
+    # No section: the boundary stands.
+    pub fn new() -> ShallowInfo
+        ShallowInfo { shallow: vec_new<ObjectId>(), unshallow: vec_new<ObjectId>() }
+
+    # True when the section named no commit.
+    pub fn is_empty(self: @ShallowInfo) -> bool
+        self.shallow.len() == 0 and self.unshallow.len() == 0
+
+    fn copy(self: @ShallowInfo) -> ShallowInfo
+        var out: ShallowInfo = ShallowInfo.new()
+        for i in 0..self.shallow.len()
+            out.shallow.push(self.shallow[i])
+        for i in 0..self.unshallow.len()
+            out.unshallow.push(self.unshallow[i])
+        out
 
 # Where a negotiation stands.
 pub enum NegotiationState
@@ -56,6 +94,10 @@ pub struct Negotiation
     in_vain: i64                # haves sent since the last ACK
     seen_ack: bool
     state: NegotiationState
+    boundary: Vec<ObjectId>     # the client's shallow commits, sent every round
+    shallow_sent: HashMap<ObjectId, bool>   # the boundary, for unshallow lines to name
+    deepen: Option<Deepen>
+    shallow_info: ShallowInfo   # the answer's new boundary, once the pack came
 
 impl Negotiation
     # A negotiation for the objects `wants` names, with no haves yet.
@@ -72,8 +114,47 @@ impl Negotiation
             batch: INITIAL_BATCH,
             in_vain: 0,
             seen_ack: false,
-            state: NegotiationState.Negotiating
+            state: NegotiationState.Negotiating,
+            boundary: vec_new<ObjectId>(),
+            shallow_sent: hashmap_new<ObjectId, bool>(),
+            deepen: None,
+            shallow_info: ShallowInfo.new()
         }
+
+    # Send `boundary`, the commits this client holds without their parents,
+    # with every request, and ask the server to deepen history by `deepen`.
+    pub fn set_shallow(self: @&Negotiation, boundary: [ObjectId], deepen: Option<Deepen>)
+        self.boundary.clear()
+        self.shallow_sent.clear()
+        for id in boundary
+            self.boundary.push(id)
+            self.shallow_sent.insert(id, true)
+        self.deepen = deepen
+
+    # True when a request speaks of shallow history, so the server must
+    # advertise `fetch=shallow` and its answer may carry shallow-info.
+    pub fn is_shallow(self: @Negotiation) -> bool
+        self.boundary.len() > 0 or self.deepen.is_some()
+
+    # What the answer's shallow-info said: empty until the pack has come, or
+    # when the answer had no such section.
+    pub fn shallow_info(self: @Negotiation) -> @ShallowInfo
+        @self.shallow_info
+
+    # Take the shallow-info of the answer that carried the pack.
+    # Err(UnexpectedSection) when no request spoke of shallow history;
+    # Err(UnsolicitedUnshallow) when an unshallow line names a commit the
+    # client never sent as shallow.
+    pub fn on_shallow_info(self: @&Negotiation, info: @ShallowInfo) -> Result<(), ProtoError>
+        if info.is_empty()
+            return Ok(())
+        if not self.is_shallow()
+            return Err(ProtoError.UnexpectedSection)
+        for i in 0..info.unshallow.len()
+            if not self.shallow_sent.contains(info.unshallow[i])
+                return Err(ProtoError.UnsolicitedUnshallow)
+        self.shallow_info = info.copy()
+        Ok(())
 
     # Queue `id`, a commit the client has, to be offered in a later round.
     pub fn offer(self: @&Negotiation, id: ObjectId)
@@ -97,6 +178,7 @@ impl Negotiation
             Ready | Done => return Err(ProtoError.Finished)
         write_command(out, "fetch", caps)?
         write_options(out, options)?
+        self.write_shallow(out)?
         for i in 0..self.wants.len()
             put_id_line(out, "want", self.wants[i])?
         for i in 0..self.common.len()
@@ -138,6 +220,19 @@ impl Negotiation
         if acks.ready
             self.state = NegotiationState.Ready
         Ok(())
+
+    # Append the boundary and the deepen request, in fetch-pack's order.
+    fn write_shallow(self: @Negotiation, out: @&Vec<u8>) -> Result<(), ProtoError>
+        for i in 0..self.boundary.len()
+            put_id_line(out, "shallow", self.boundary[i])?
+        var line: String = string_new()
+        match self.deepen
+            Some(how) =>
+                match how
+                    Depth(n) => format_into(@&line, "deepen {n}")
+                    Since(t) => format_into(@&line, "deepen-since {t}")
+                request_line(out, line.as_view())
+            None => Ok(())
 
 # How many new haves the round after one of `batch` may carry: fetch-pack's
 # next_flush for a stateless connection, which every v2 request is.
@@ -187,7 +282,9 @@ pub enum FetchEvent
 enum Section
     Start                       # a section header is next
     Acknowledgments             # ACK, NAK and ready lines
-    AfterReady                  # the delim after `ready`; the packfile header is next
+    AfterReady                  # the delim after `ready`; shallow-info or packfile is next
+    Shallow                     # shallow and unshallow lines, until a delim
+    AfterShallow                # the delim after shallow-info; the packfile header is next
     Packfile                    # side-band frames until the flush
     Done
 
@@ -196,6 +293,7 @@ pub struct FetchReader
     hash: HashKind
     section: Section
     acks: Acks                  # the acknowledgments section, once read
+    shallow: ShallowInfo        # the shallow-info section, once read
 
 impl FetchReader
     # A reader for an answer whose object IDs are of `hash`.
@@ -203,13 +301,19 @@ impl FetchReader
         FetchReader {
             hash: hash,
             section: Section.Start,
-            acks: Acks { common: vec_new<ObjectId>(), nak: false, ready: false }
+            acks: Acks { common: vec_new<ObjectId>(), nak: false, ready: false },
+            shallow: ShallowInfo.new()
         }
 
     # The answer's acknowledgments section, as read so far: whole once
     # `on_packet` reported RoundOver.
     pub fn acks(self: @FetchReader) -> @Acks
         @self.acks
+
+    # The answer's shallow-info section, as read so far: whole once the
+    # packfile began; empty when the answer had none.
+    pub fn shallow_info(self: @FetchReader) -> @ShallowInfo
+        @self.shallow
 
     # Take the next packet of the answer.
     pub fn on_packet(self: @&FetchReader, pkt: Packet) -> Result<FetchEvent, ProtoError>
@@ -220,10 +324,13 @@ impl FetchReader
             Start => self.on_header(pkt, false)
             Acknowledgments => self.on_ack_packet(pkt)
             AfterReady => self.on_header(pkt, true)
+            Shallow => self.on_shallow_packet(pkt)
+            AfterShallow => self.on_pack_header(pkt)
             Packfile => on_pack_packet(@&self.section, pkt)
             Done => Err(ProtoError.UnexpectedPacket)
 
-    # A section header. After `ready` only the packfile may follow.
+    # A section header. After `ready` only shallow-info or the packfile may
+    # follow.
     fn on_header(
         self: @&FetchReader,
         pkt: Packet,
@@ -243,7 +350,48 @@ impl FetchReader
                     return Err(ProtoError.UnexpectedSection)
                 self.section = Section.Acknowledgments
                 Ok(FetchEvent.More)
+            "shallow-info" =>
+                self.section = Section.Shallow
+                Ok(FetchEvent.More)
             _ => Err(ProtoError.UnexpectedSection)
+
+    # The packfile header, the only section after shallow-info.
+    fn on_pack_header(self: @&FetchReader, pkt: Packet) -> Result<FetchEvent, ProtoError>
+        let payload: [u8] = match pkt
+            Data(bytes) => bytes
+            Flush | Delim | ResponseEnd | NeedMore => return Err(ProtoError.UnexpectedPacket)
+        let header: StrView = payload_text(payload)
+        refuse_err_line(header)?
+        if not header.eq("packfile")
+            return Err(ProtoError.UnexpectedSection)
+        self.section = Section.Packfile
+        Ok(FetchEvent.More)
+
+    # A line of the shallow-info section, or the delim that ends it.
+    fn on_shallow_packet(self: @&FetchReader, pkt: Packet) -> Result<FetchEvent, ProtoError>
+        match pkt
+            Data(payload) =>
+                self.on_shallow_line(payload_text(payload))?
+                Ok(FetchEvent.More)
+            Delim =>
+                self.section = Section.AfterShallow
+                Ok(FetchEvent.More)
+            Flush | ResponseEnd | NeedMore => Err(ProtoError.UnexpectedPacket)
+
+    # `shallow <id>` or `unshallow <id>`.
+    fn on_shallow_line(self: @&FetchReader, line: StrView) -> Result<(), ProtoError>
+        refuse_err_line(line)?
+        if self.shallow.shallow.len() + self.shallow.unshallow.len() >= MAX_SHALLOW_LINES
+            return Err(ProtoError.TooMany(MAX_SHALLOW_LINES))
+        if line.starts_with(SHALLOW_PREFIX)
+            let id: ObjectId = parse_wire_id(line.skip(SHALLOW_PREFIX.len), self.hash)?
+            self.shallow.shallow.push(id)
+            return Ok(())
+        if line.starts_with(UNSHALLOW_PREFIX)
+            let id: ObjectId = parse_wire_id(line.skip(UNSHALLOW_PREFIX.len), self.hash)?
+            self.shallow.unshallow.push(id)
+            return Ok(())
+        Err(ProtoError.BadLine)
 
     # A packet of the acknowledgments section: a line, the flush that ends the
     # round, or the delim after `ready`.

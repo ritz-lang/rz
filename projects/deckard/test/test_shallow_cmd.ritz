@@ -1,0 +1,270 @@
+# test/test_shallow_cmd.ritz - shallow `clone` and `fetch` (`--depth`,
+# `--shallow-since`, `--unshallow`, `--single-branch`, `-b`) against git's
+# own smart-HTTP server, twin tests as test_remote_cmd's are.
+#
+# A 50-commit history is served; deckard and git each run the same command
+# against it, and must leave the same refs, config, worktree and
+# `.git/shallow`. `git fsck --strict` and `git log` must accept what deckard
+# wrote, and deckard's own `log` and `fsck` must stop at the boundary.
+
+import ritzlib.fs { path_exists, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_contains, buf_eq }
+
+import test.support.history { commit_file, long_history_date, served_long_history }
+import test.support.served { Served, serve }
+import test.support.twin {
+    Twin,
+    deckard_ok,
+    deckard_try,
+    git_file_absent,
+    git_ok,
+    git_try,
+    same_git_answer,
+    same_git_file,
+    same_worktree_file,
+}
+
+const COMMITS: i64 = 50
+const EXIT_FATAL: i32 = 128
+
+# `args` run by deckard into `d` and by git into `g`, both under `root`.
+[[test_helper]]
+fn clone_twins(root: StrView, args: Span<StrView>) -> Twin
+    var ours: Vec<StrView> = vec_new<StrView>()
+    var theirs: Vec<StrView> = vec_new<StrView>()
+    theirs.push("clone")
+    theirs.push("-q")
+    ours.push("clone")
+    for i in 0..args.len
+        ours.push(args.get(i))
+        theirs.push(args.get(i))
+    ours.push("d")
+    theirs.push("g")
+    let said: Captured = deckard_try(root, span_from_vec<StrView>(@ours))
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard clones"
+    git_ok(root, span_from_vec<StrView>(@theirs))
+    Twin { ours: path_join(root, "d"), theirs: path_join(root, "g") }
+
+# True when refs, config, HEAD, the index, the worktree and the shallow
+# boundary are git's, and git accepts deckard's repository whole.
+[[test_helper]]
+fn same_clone(twin: @Twin) -> bool
+    let refs: [2]StrView = ["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]
+    let config: [3]StrView = ["config", "--get-regexp", "^(remote|branch)[.]"]
+    let stages: [2]StrView = ["ls-files", "-s"]
+    let log: [3]StrView = ["log", "--oneline", "--all"]
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    let clean: bool = git_try(twin.ours(), @fsck).status.exit_code == 0
+    if not same_git_answer(twin, @refs)
+        eprint("refs differ\n")
+        return false
+    if not same_git_answer(twin, @config)
+        eprint("config differs\n")
+        return false
+    if not same_git_file(twin, "HEAD") or not same_git_answer(twin, @stages)
+        eprint("HEAD or the index differs\n")
+        return false
+    if not same_boundary(twin)
+        eprint("the shallow boundary differs\n")
+        return false
+    if not same_git_answer(twin, @log)
+        eprint("git log differs\n")
+        return false
+    same_worktree_file(twin, "n.txt") and clean
+
+# True when `.git/shallow` is the same file in both, or absent from both.
+[[test_helper]]
+fn same_boundary(twin: @Twin) -> bool
+    if git_file_absent(twin.theirs(), "shallow")
+        return git_file_absent(twin.ours(), "shallow")
+    same_git_file(twin, "shallow")
+
+# True when deckard's `log --oneline` in ours prints what git's does in
+# theirs, and deckard's fsck finds nothing wrong.
+[[test_helper]]
+fn deckard_walks_like_git(twin: @Twin) -> bool
+    let log: [2]StrView = ["log", "--oneline"]
+    let ours: Captured = deckard_ok(twin.ours(), @log)
+    let theirs: Captured = git_ok(twin.theirs(), @log)
+    let fsck: [1]StrView = ["fsck"]
+    let checked: Captured = deckard_try(twin.ours(), @fsck)
+    if checked.status.exit_code != 0
+        eprint("deckard fsck said:\n{strview_from_bytes(checked.output())}")
+    buf_eq(ours.output(), theirs.output()) and checked.status.exit_code == 0
+
+# `fetch <args>` in both repositories, deckard's exiting 0.
+[[test_helper]]
+fn fetch_both(twin: @Twin, args: Span<StrView>)
+    var ours: Vec<StrView> = vec_new<StrView>()
+    var theirs: Vec<StrView> = vec_new<StrView>()
+    ours.push("fetch")
+    theirs.push("fetch")
+    theirs.push("-q")
+    for i in 0..args.len
+        ours.push(args.get(i))
+        theirs.push(args.get(i))
+    let said: Captured = deckard_try(twin.ours(), span_from_vec<StrView>(@ours))
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard fetches"
+    git_ok(twin.theirs(), span_from_vec<StrView>(@theirs))
+
+# ============================================================================
+# clone
+# ============================================================================
+
+[[test]]
+fn test_clone_depth_1_matches_git_and_keeps_one_commit() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-clone", COMMITS), None)
+    let url: String = served.url("repo.git")
+    let args: [3]StrView = ["--depth", "1", url.as_view()]
+    let twin: Twin = clone_twins(served.root(), @args)
+    assert same_clone(@twin), "the clone git makes"
+    assert not git_file_absent(twin.ours(), "shallow"), "a depth-1 clone is shallow"
+    let count: [3]StrView = ["rev-list", "--count", "HEAD"]
+    assert buf_eq(git_ok(twin.ours(), @count).output(), "1\n"), "one commit is here"
+    assert deckard_walks_like_git(@twin), "deckard's log and fsck stop at the boundary"
+    served.stop()
+    0
+
+[[test]]
+fn test_clone_shallow_since_matches_git() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-since", COMMITS), None)
+    let url: String = served.url("repo.git")
+    var since: String = string_new()
+    format_into(@&since, "--shallow-since=@{long_history_date(COMMITS - 4)}")
+    let args: [2]StrView = [since.as_view(), url.as_view()]
+    let twin: Twin = clone_twins(served.root(), @args)
+    assert same_clone(@twin), "the clone git makes"
+    let count: [3]StrView = ["rev-list", "--count", "HEAD"]
+    assert buf_eq(git_ok(twin.ours(), @count).output(), "5\n"), "the five newest commits"
+    assert deckard_walks_like_git(@twin), "deckard's log and fsck stop at the boundary"
+    served.stop()
+    0
+
+[[test]]
+fn test_clone_of_a_branch_matches_git_single_branch_or_not() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-branch", COMMITS), None)
+    let url: String = served.url("repo.git")
+    let shallow: [4]StrView = ["-b", "side", "--depth=2", url.as_view()]
+    let narrow: Twin = clone_twins(served.root(), @shallow)
+    assert same_clone(@narrow), "a shallow clone of side alone, no origin/HEAD"
+    narrow.remove()
+    let full: [3]StrView = ["--branch", "side", url.as_view()]
+    let wide: Twin = clone_twins(served.root(), @full)
+    assert same_clone(@wide), "every branch, side checked out, origin/HEAD at main"
+    wide.remove()
+    let deep: [4]StrView = ["--depth", "3", "--no-single-branch", url.as_view()]
+    let every: Twin = clone_twins(served.root(), @deep)
+    assert same_clone(@every), "every branch, each three deep"
+    served.stop()
+    0
+
+[[test]]
+fn test_clone_refuses_bad_shallow_options() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-refuse", 2), None)
+    let url: String = served.url("repo.git")
+    let zero: [5]StrView = ["clone", "--depth", "0", url.as_view(), "d"]
+    let said: Captured = deckard_try(served.root(), @zero)
+    assert said.status.exit_code == EXIT_FATAL, "depth 0 is fatal"
+    assert buf_eq(said.output(), "fatal: depth 0 is not a positive number\n"), "git's words"
+    let both: [6]StrView = ["clone", "--depth=1", "--shallow-since", "@0", url.as_view(), "d"]
+    let refused: Captured = deckard_try(served.root(), @both)
+    assert refused.status.exit_code == EXIT_FATAL, "depth and a since-date together"
+    assert buf_contains(refused.output(), "cannot be used together"), "names the clash"
+    let left: String = path_join(served.root(), "d")
+    assert not path_exists(left.as_view()), "no clone is begun"
+    let missing: [5]StrView = ["clone", "-b", "nope", url.as_view(), "d"]
+    let none: Captured = deckard_try(served.root(), @missing)
+    assert none.status.exit_code == EXIT_FATAL, "a branch the remote lacks"
+    let words: StrView = "Remote branch nope not found in upstream origin"
+    assert buf_contains(none.output(), words.as_bytes()), "git's words"
+    let odd: [6]StrView = ["clone", "--single-branch", "-b", "a:b", url.as_view(), "d"]
+    let refused_odd: Captured = deckard_try(served.root(), @odd)
+    assert refused_odd.status.exit_code == EXIT_FATAL, "a branch no refspec can name"
+    assert not path_exists(left.as_view()), "the refused clone leaves nothing"
+    served.stop()
+    0
+
+# ============================================================================
+# fetch
+# ============================================================================
+
+[[test]]
+fn test_fetch_depth_deepens_then_unshallow_completes_as_git_does() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-fetch", COMMITS), None)
+    let url: String = served.url("repo.git")
+    let args: [3]StrView = ["--depth", "1", url.as_view()]
+    let twin: Twin = clone_twins(served.root(), @args)
+    let deepen: [2]StrView = ["--depth", "3"]
+    fetch_both(@twin, @deepen)
+    assert same_clone(@twin), "three deep, as git's"
+    let tracked: [3]StrView = ["rev-list", "--count", "origin/main"]
+    assert buf_eq(git_ok(twin.ours(), @tracked).output(), "3\n"), "origin/main is three deep"
+    assert deckard_walks_like_git(@twin), "deckard walks the deeper history"
+    let complete: [1]StrView = ["--unshallow"]
+    fetch_both(@twin, @complete)
+    assert same_clone(@twin), "the whole history, as git's"
+    assert git_file_absent(twin.ours(), "shallow"), "no boundary is left"
+    var whole: String = string_new()
+    format_into(@&whole, "{COMMITS}\n")
+    let counted: Captured = git_ok(twin.ours(), @tracked)
+    assert buf_eq(counted.output(), whole.as_view().as_bytes()), "every commit"
+    assert deckard_walks_like_git(@twin), "deckard walks the whole history"
+    let again: [2]StrView = ["fetch", "--unshallow"]
+    let refused: Captured = deckard_try(twin.ours(), @again)
+    let theirs: Captured = git_try(twin.theirs(), @again)
+    assert refused.status.exit_code == EXIT_FATAL, "a complete repository refuses --unshallow"
+    assert buf_eq(refused.output(), theirs.output()), "in git's words"
+    served.stop()
+    0
+
+[[test]]
+fn test_fetch_into_a_shallow_clone_fast_forwards() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-ff", COMMITS), None)
+    let url: String = served.url("repo.git")
+    let args: [3]StrView = ["--depth", "1", url.as_view()]
+    let twin: Twin = clone_twins(served.root(), @args)
+    let src: String = path_join(served.root(), "src")
+    commit_file(src.as_view(), "n.txt", "upstream\n", "upstream")
+    let push: [4]StrView = ["push", "-q", "../repo.git", "main"]
+    git_ok(src.as_view(), @push)
+    let plain: [0]StrView = []
+    fetch_both(@twin, @plain)
+    assert same_clone(@twin), "origin/main fast-forwards; the boundary stands"
+    assert deckard_walks_like_git(@twin), "deckard's log and fsck stop at the boundary"
+    served.stop()
+    0
+
+# ============================================================================
+# push
+# ============================================================================
+
+[[test]]
+fn test_push_from_a_shallow_clone_fast_forwards_the_server() -> i32
+    var served: Served = serve(served_long_history("deckard-shallow-push", COMMITS), None)
+    let url: String = served.url("repo.git")
+    let args: [3]StrView = ["--depth", "1", url.as_view()]
+    let twin: Twin = clone_twins(served.root(), @args)
+    commit_file(twin.ours(), "n.txt", "pushed\n", "pushed")
+    let push: [3]StrView = ["push", "origin", "main"]
+    let said: Captured = deckard_try(twin.ours(), @push)
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "the fast-forward is accepted"
+    let bare: String = path_join(served.root(), "repo.git")
+    let ours_tip: [2]StrView = ["rev-parse", "HEAD"]
+    let server_tip: [2]StrView = ["rev-parse", "main"]
+    let mine: Captured = git_ok(twin.ours(), @ours_tip)
+    let theirs: Captured = git_ok(bare.as_view(), @server_tip)
+    assert buf_eq(mine.output(), theirs.output()), "the server's main is ours"
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    assert git_try(bare.as_view(), @fsck).status.exit_code == 0, "the server's history is whole"
+    served.stop()
+    0

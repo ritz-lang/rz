@@ -1,10 +1,14 @@
-# cmd_clone: `deckard clone <url> [<directory>]`.
+# cmd_clone: `deckard clone [--depth <n>] [--shallow-since <date>]
+# [--[no-]single-branch] [-b <branch>] <url> [<directory>]`.
 #
 # A clone is an init, a remote named `origin` with git's fetch refspec, a
 # fetch of every branch and tag (src.remote_fetch), and a checkout of the
-# branch the remote's HEAD names, which tracks its remote twin. The refs,
-# reflogs (`clone: from <url>`), config and messages are git's. A clone
-# that fails removes the directory it made.
+# branch `-b` names or else the remote's HEAD names, which tracks its remote
+# twin. A single-branch clone fetches that one branch and the tags that
+# point into it, and its refspec names only that branch; `--depth` and
+# `--shallow-since` make the clone shallow and imply `--single-branch`. The
+# refs, reflogs (`clone: from <url>`), config and messages are git's. A
+# clone that fails removes the directory it made.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { chdir, cwd, is_dir, list_dir, path_join }
@@ -21,19 +25,23 @@ import http.stream { Stream }
 
 import lib.config { ConfigError }
 import lib.object.id { ObjectId }
+import lib.proto.fetch { Deepen }
 import lib.refs { HeadValue, ReflogEntry }
 import lib.refs.error { RefError }
 import lib.remote.refspec { Refspec, parse_refspec }
-import lib.remote.remote { Remote, default_fetch_refspec, display_url, read_remote }
+import lib.remote.remote { Remote, branch_fetch_refspec, default_fetch_refspec, display_url }
+import lib.remote.remote { read_remote }
 import lib.repo { InitError, init_repository, remove_tree }
 import lib.transport.dial { Connector }
 
 import src.cmd_checkout { CheckoutCmdError, move_to }
 import src.cmd_remote { RemoteCmdError, add_local_config, set_local_config }
 import src.cmd_repo { CtxError, RepoContext, load_user_config, open_context }
+import src.deepen_args { DeepenArg, DeepenArgs, DeepenCommand }
 import src.ident { IdentError, IdentRole, Identity }
 import src.objects { DbError, Repo, open_repo }
-import src.remote_fetch { FetchCmdError, FetchMode, FetchOutcome, FetchRequest, fetch_into }
+import src.remote_fetch { FetchCmdError, FetchMode, FetchOutcome, FetchRequest, branch_name }
+import src.remote_fetch { fetch_into }
 
 const EXIT_FATAL: i32 = 128
 const EXIT_USAGE: i32 = 129
@@ -42,7 +50,11 @@ const INITIAL_BRANCH: StrView = "main"
 const HEADS_PREFIX: StrView = "refs/heads/"
 const ALL_TAGS: StrView = "+refs/tags/*:refs/tags/*"
 const GIT_SUFFIX: StrView = ".git"
-const CLONE_USAGE: StrView = "usage: deckard clone <url> [<directory>]\n"
+const BRANCH_EQUALS: StrView = "--branch="
+const CLONE_USAGE: [2]StrView = [
+    "usage: deckard clone [--depth <n>] [--shallow-since <date>] [--[no-]single-branch]\n",
+    "                     [-b <branch>] <url> [<directory>]\n",
+]
 const EMPTY_WARNING: StrView = "warning: You appear to have cloned an empty repository.\n"
 
 # Why a clone failed.
@@ -59,6 +71,7 @@ pub enum CloneError
     Ref(RefError)
     Ident(IdentError)
     Checkout(CheckoutCmdError)
+    NoRemoteBranch(String)          # `-b` names a branch the remote does not have
 
 impl CloneError
     # One sentence naming the failure, for `fatal:`.
@@ -80,7 +93,77 @@ impl CloneError
             Ref(e) => out = e.describe()
             Ident(e) => out = e.describe()
             Checkout(e) => out = e.describe()
+            NoRemoteBranch(name) =>
+                format_into(@&out, "Remote branch {name.as_view()} not found in upstream {ORIGIN}")
         out
+
+# What the clone's options ask for.
+struct CloneOptions
+    deepen: Option<Deepen>
+    single_branch: bool             # fetch one branch, and the tags that point into it
+    branch: Option<StrView>         # the branch to check out, not the remote HEAD's
+
+# The options and the arguments after them, or the exit status once the
+# failure is printed.
+struct CloneArgs
+    options: CloneOptions
+    positional: Vec<StrView>
+
+fn parse_clone_args(args: Span<StrView>, start: i64) -> Result<CloneArgs, i32>
+    var shallow: DeepenArgs = DeepenArgs.new()
+    var single: Option<bool> = None
+    var branch: Option<StrView> = None
+    var positional: Vec<StrView> = vec_new<StrView>()
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if not arg.starts_with("-")
+            positional.push(arg)
+            at += 1
+        else if arg.eq("--single-branch")
+            single = Some(true)
+            at += 1
+        else if arg.eq("--no-single-branch")
+            single = Some(false)
+            at += 1
+        else if arg.eq("--branch") or arg.eq("-b")
+            if at + 1 >= args.len
+                return Err(clone_usage())
+            branch = Some(args.get(at + 1))
+            at += 2
+        else if arg.starts_with(BRANCH_EQUALS)
+            branch = Some(arg.skip(BRANCH_EQUALS.len))
+            at += 1
+        else
+            at += take_deepen(@&shallow, args, at)?
+    let deepen: Option<Deepen> = match shallow.deepen()
+        Ok(value) => value
+        Err(text) =>
+            eprint("fatal: {text.as_view()}\n")
+            return Err(EXIT_FATAL)
+    let options = CloneOptions {
+        deepen: deepen,
+        single_branch: single.unwrap_or(shallow.deepens()),
+        branch: branch,
+    }
+    Ok(CloneArgs { options: options, positional: positional })
+
+# How many arguments the shallow option at `args[at]` spans, or the exit
+# status once usage or the bad value is printed.
+fn take_deepen(shallow: @&DeepenArgs, args: Span<StrView>, at: i64) -> Result<i64, i32>
+    match shallow.take(args, at, DeepenCommand.Clone)
+        Ok(step) =>
+            match step
+                Taken(n) => Ok(n)
+                Other => Err(clone_usage())
+        Err(text) =>
+            eprint("fatal: {text.as_view()}\n")
+            Err(EXIT_FATAL)
+
+fn clone_usage() -> i32
+    for line in CLONE_USAGE
+        eprints(line)
+    EXIT_USAGE
 
 # The directory git clones `url` into: the last path component, without a
 # `.git` suffix or trailing slashes, or the host when there is no path.
@@ -100,16 +183,18 @@ pub fn clone_directory(url: StrView) -> Option<String>
         return None
     Some(string_from(name))
 
-# `clone <url> [<directory>]`.
+# `clone [<option>...] <url> [<directory>]`.
 pub fn run_clone_command<S: Stream>(args: Span<StrView>, start: i64, connector: Connector<S>) -> i32
-    let count: i64 = args.len - start
-    if count < 1 or count > 2 or args.get(start).starts_with("-")
-        eprints(CLONE_USAGE)
-        return EXIT_USAGE
-    let url: StrView = args.get(start)
+    let parsed: CloneArgs = match parse_clone_args(args, start)
+        Ok(value) => value
+        Err(status) => return status
+    let count: i64 = parsed.positional.len()
+    if count < 1 or count > 2
+        return clone_usage()
+    let url: StrView = parsed.positional[0]
     var dir: String = string_new()
     if count == 2
-        dir = string_from(args.get(start + 1))
+        dir = string_from(parsed.positional[1])
     else
         match clone_directory(url)
             Some(found) => dir = found
@@ -121,7 +206,7 @@ pub fn run_clone_command<S: Stream>(args: Span<StrView>, start: i64, connector: 
         Ok(value) => value
         Err(e) => return fatal_clone(CloneError.Io(e))
     eprint("Cloning into '{dir.as_view()}'...\n")
-    match clone_into<S>(url, dir.as_view(), connector)
+    match clone_into<S>(url, dir.as_view(), @parsed.options, connector)
         Ok(_) => 0
         Err(e) =>
             discard(home.as_view(), dir.as_view(), made)
@@ -148,11 +233,13 @@ fn is_empty_dir(path: StrView) -> bool
         Ok(names) => names.len() == 0
         Err(_) => false
 
-# Make the repository in `dir`, fetch `url` into it, and check out the
-# remote's HEAD. The process's directory is `dir` afterwards.
+# Make the repository in `dir`, fetch `url` into it as `options` ask, and
+# check out the branch they name or the remote's HEAD. The process's
+# directory is `dir` afterwards.
 fn clone_into<S: Stream>(
     url: StrView,
     dir: StrView,
+    options: @CloneOptions,
     connector: Connector<S>
 ) -> Result<(), CloneError>
     match init_repository(dir, INITIAL_BRANCH)
@@ -164,36 +251,76 @@ fn clone_into<S: Stream>(
     var url_key: String = string_new()
     format_into(@&url_key, "remote.{ORIGIN}.url")
     remote_step(set_local_config(url_key.as_view(), url))?
-    var fetch_key: String = string_new()
-    format_into(@&fetch_key, "remote.{ORIGIN}.fetch")
-    let refspec: String = default_fetch_refspec(ORIGIN)
-    remote_step(add_local_config(fetch_key.as_view(), refspec.as_view()))?
+    if not options.single_branch
+        let refspec: String = default_fetch_refspec(ORIGIN)
+        set_fetch_refspec(refspec.as_view())?
 
     let ctx: RepoContext = match open_context()
         Ok(value) => value
         Err(e) => return Err(CloneError.Ctx(e))
     let remote: Remote = configured_origin(@ctx)?
     var specs: Vec<Refspec> = vec_new<Refspec>()
-    let own: @Vec<Refspec> = remote.fetch_specs()
-    for i in 0..own.len()
-        specs.push(own[i].clone())
-    match parse_refspec(ALL_TAGS)
-        Ok(tags) => specs.push(tags)
-        Err(_) => unreachable("ALL_TAGS is a refspec")
+    if options.single_branch
+        match options.branch
+            Some(branch) => specs.push(branch_spec(branch)?)
+            None =>
+                let every: String = default_fetch_refspec(ORIGIN)
+                specs.push(refspec_of(every.as_view()))
+    else
+        let own: @Vec<Refspec> = remote.fetch_specs()
+        for i in 0..own.len()
+            specs.push(own[i].clone())
+        specs.push(refspec_of(ALL_TAGS))
     var action: String = string_new()
     format_into(@&action, "clone: from {display_url(url).as_view()}")
     let request = FetchRequest {
         remote: remote,
         specs: specs,
         explicit: false,
-        follow_tags: false,
+        follow_tags: options.single_branch,
         action: action.clone(),
         mode: FetchMode.Clone,
+        deepen: options.deepen,
+        head_branch_only: options.single_branch and options.branch.is_none(),
     }
     let outcome: FetchOutcome = match fetch_into<S>(@ctx, @request, connector)
         Ok(value) => value
         Err(e) => return Err(CloneError.Fetch(e))
-    check_out_head(@ctx, @outcome, action.as_view())
+    if options.single_branch
+        let fetched_branch: Option<StrView> = match options.branch
+            Some(branch) => Some(branch)
+            None => branch_name(@outcome.head_target)
+        let refspec: String = match fetched_branch
+            Some(branch) => branch_fetch_refspec(ORIGIN, branch)
+            None => default_fetch_refspec(ORIGIN)
+        set_fetch_refspec(refspec.as_view())?
+    check_out_head(@ctx, @outcome, options.branch, action.as_view())
+
+# Add `refspec` as origin's fetch refspec.
+fn set_fetch_refspec(refspec: StrView) -> Result<(), CloneError>
+    var fetch_key: String = string_new()
+    format_into(@&fetch_key, "remote.{ORIGIN}.fetch")
+    remote_step(add_local_config(fetch_key.as_view(), refspec))
+
+# The refspec of a single-branch clone of `branch`. Err(NoRemoteBranch) for
+# a name no refspec can hold, which no remote branch has, as git says.
+fn branch_spec(branch: StrView) -> Result<Refspec, CloneError>
+    let text: String = branch_fetch_refspec(ORIGIN, branch)
+    match parse_refspec(text.as_view())
+        Ok(spec) => Ok(spec)
+        Err(_) => Err(CloneError.NoRemoteBranch(string_from(branch)))
+
+fn refspec_of(text: StrView) -> Refspec
+    match parse_refspec(text)
+        Ok(spec) => spec
+        Err(_) => unreachable("a clone's refspecs are well formed")
+
+# The commit the fetch brought for remote ref `name`.
+fn fetched_id(outcome: @FetchOutcome, name: StrView) -> Option<ObjectId>
+    for i in 0..outcome.fetched.len()
+        if outcome.fetched[i].name.as_view().eq(name)
+            return Some(outcome.fetched[i].id)
+    None
 
 fn remote_step(done: Result<(), RemoteCmdError>) -> Result<(), CloneError>
     match done
@@ -213,23 +340,36 @@ fn configured_origin(ctx: @RepoContext) -> Result<Remote, CloneError>
                     Err(CloneError.Remote(absent))
         Err(e) => Err(CloneError.Remote(RemoteCmdError.Remote(e)))
 
-# Point HEAD where the remote's HEAD points: the branch of that name,
-# tracking its remote twin, checked out; or, for a remote with no commits,
-# HEAD on its unborn branch. refs/remotes/origin/HEAD names the remote's
-# branch. Each move is logged `clone: from <url>`.
+# Point HEAD at `branch`, or else where the remote's HEAD points: the
+# branch of that name, tracking its remote twin, checked out; or, for a
+# remote with no commits, HEAD on its unborn branch.
+# refs/remotes/origin/HEAD names the remote HEAD's branch when the clone
+# fetched it. Each move is logged `clone: from <url>`.
 fn check_out_head(
     ctx: @RepoContext,
     outcome: @FetchOutcome,
+    branch: Option<StrView>,
     action: StrView
 ) -> Result<(), CloneError>
     var repo: Repo = match open_repo()
         Ok(value) => value
         Err(e) => return Err(CloneError.Db(e))
-    let target: Option<StrView> = match @outcome.head_target
+    let head_branch_ref: Option<StrView> = match @outcome.head_target
         Some(name) =>
             if name.as_view().starts_with(HEADS_PREFIX) then Some(name.as_view()) else None
         None => None
-    let id: ObjectId = match outcome.head_id
+    var named: String = string_new()
+    var target: Option<StrView> = head_branch_ref
+    var checkout_id: Option<ObjectId> = outcome.head_id
+    match branch
+        Some(name) =>
+            format_into(@&named, "{HEADS_PREFIX}{name}")
+            match fetched_id(outcome, named.as_view())
+                Some(found) => checkout_id = Some(found)
+                None => return Err(CloneError.NoRemoteBranch(string_from(name)))
+            target = Some(named.as_view())
+        None => pass
+    let id: ObjectId = match checkout_id
         Some(found) => found
         None =>
             match target
@@ -245,11 +385,19 @@ fn check_out_head(
         Err(e) => return Err(CloneError.Ident(e))
     let ident: String = who.ident_line()
     let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: action }
+    match head_branch_ref
+        Some(remote_head) =>
+            match outcome.head_id
+                Some(head_id) =>
+                    if fetched_id(outcome, remote_head).is_some()
+                        name_remote_head(@&repo, remote_head, head_id, @entry)?
+                None => pass
+        None => pass
     match target
         Some(branch_ref) =>
             ref_step(repo.refs.update(branch_ref, id, None, Some(entry)))?
             write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
-            track_remote_head(@&repo, branch_ref, id, @entry)?
+            track_upstream(branch_ref)?
         None =>
             write_head(@&repo, HeadValue.Detached(id))?
     ref_step(repo.refs.append_reflog("HEAD", None, id, @entry))?
@@ -263,9 +411,9 @@ fn check_out_head(
         Ok(_) => Ok(())
         Err(e) => Err(CloneError.Checkout(e))
 
-# refs/remotes/origin/HEAD naming the remote's branch `branch_ref`, logged
-# with `entry`, and the local branch tracking it.
-fn track_remote_head(
+# refs/remotes/origin/HEAD naming the remote's branch `branch_ref`, at
+# `id`, logged with `entry`.
+fn name_remote_head(
     repo: @&Repo,
     branch_ref: StrView,
     id: ObjectId,
@@ -277,7 +425,11 @@ fn track_remote_head(
     var origin_head: String = string_new()
     format_into(@&origin_head, "refs/remotes/{ORIGIN}/HEAD")
     ref_step(repo.refs.write_symbolic(origin_head.as_view(), tracking.as_view()))?
-    ref_step(repo.refs.append_reflog(origin_head.as_view(), None, id, entry))?
+    ref_step(repo.refs.append_reflog(origin_head.as_view(), None, id, entry))
+
+# The local branch `branch_ref` tracking its remote twin.
+fn track_upstream(branch_ref: StrView) -> Result<(), CloneError>
+    let branch: StrView = branch_ref.skip(HEADS_PREFIX.len)
     var remote_key: String = string_new()
     format_into(@&remote_key, "branch.{branch}.remote")
     remote_step(set_local_config(remote_key.as_view(), ORIGIN))?

@@ -1,0 +1,181 @@
+# test/test_shallow.ritz - lib/shallow: reading, changing and writing a
+# shallow clone's boundary, `.git/shallow`, in git's format.
+
+import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.span { span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.shallow { ShallowSet, ShallowWriteError }
+
+const DIR_MODE: i32 = 493          # 0755
+const LOW: StrView = "0b1421462267219e892e8df08c61ca8d0ad55d48"
+const MID: StrView = "bd88b60a43fcf0b828f4c8b91ca33feec51b531f"
+const HIGH: StrView = "cc475a3d8c8e95708b94367f02ab03e76040e3a8"
+const SHA256_ID: StrView = "0000000000000000000000000000000000000000000000000000000000000001"
+
+# A fresh empty directory standing in for a `.git`.
+[[test_helper]]
+fn git_dir(suffix: StrView) -> String
+    let dir: String = sandbox_path("shallow", suffix)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir(dir.as_view(), DIR_MODE).is_ok(), "the scratch directory is made"
+    dir
+
+[[test_helper]]
+fn id(hex: StrView) -> ObjectId
+    match ObjectId.parse(hex)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the test's ID parses"
+            ObjectId.zero(HashKind.Sha1)
+
+# The boundary read from `dir`, which must read.
+[[test_helper]]
+fn read_ok(dir: StrView) -> ShallowSet
+    match ShallowSet.read(dir, HashKind.Sha1)
+        Ok(set) => set
+        Err(_) =>
+            assert false, "the boundary reads"
+            ShallowSet.new()
+
+[[test_helper]]
+fn write_ok(set: @ShallowSet, dir: StrView)
+    match set.write(dir)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the boundary writes"
+
+# The text of `dir/shallow`.
+[[test_helper]]
+fn shallow_text(dir: StrView) -> String
+    let path: String = path_join(dir, "shallow")
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the shallow file exists"
+            String.new()
+
+[[test]]
+fn test_shallow_read_of_a_complete_repository_is_empty() -> i32
+    let dir: String = git_dir("complete")
+    let set: ShallowSet = read_ok(dir.as_view())
+    assert set.is_empty(), "no file, no boundary"
+    assert not set.has(id(MID)), "nothing is shallow"
+    0
+
+[[test]]
+fn test_shallow_writes_sorted_lines_and_reads_them_back() -> i32
+    let dir: String = git_dir("round-trip")
+    let added: [4]ObjectId = [id(HIGH), id(LOW), id(MID), id(LOW)]
+    let set: ShallowSet = ShallowSet.new().moved(@added, span_empty<ObjectId>())
+    write_ok(@set, dir.as_view())
+    let text: String = shallow_text(dir.as_view())
+    var expected: String = String.new()
+    format_into(@&expected, "{LOW}\n{MID}\n{HIGH}\n")
+    assert text.eq_string(@expected), "git's order, each once"
+    let back: ShallowSet = read_ok(dir.as_view())
+    assert back.ids().len() == 3, "three boundary commits"
+    assert back.has(id(LOW)) and back.has(id(MID)) and back.has(id(HIGH)), "each reads back"
+    let lock: String = path_join(dir.as_view(), "shallow.lock")
+    assert not path_exists(lock.as_view()), "the lock is gone"
+    0
+
+[[test]]
+fn test_shallow_remove_and_an_empty_write_deletes_the_file() -> i32
+    let dir: String = git_dir("unshallow")
+    let mid: [1]ObjectId = [id(MID)]
+    let low: [1]ObjectId = [id(LOW)]
+    let set: ShallowSet = ShallowSet.new().moved(@mid, span_empty<ObjectId>())
+    write_ok(@set, dir.as_view())
+    let same: ShallowSet = set.moved(span_empty<ObjectId>(), @low)
+    assert same.has(id(MID)), "unshallowing an absent ID changes nothing"
+    let both: ShallowSet = set.moved(@low, @low)
+    assert not both.has(id(LOW)) and both.has(id(MID)), "unshallow is applied after shallow"
+    let none: ShallowSet = set.moved(span_empty<ObjectId>(), @mid)
+    assert none.is_empty(), "the boundary is gone"
+    write_ok(@none, dir.as_view())
+    let path: String = path_join(dir.as_view(), "shallow")
+    assert not path_exists(path.as_view()), "a complete repository has no shallow file"
+    write_ok(@none, dir.as_view())
+    0
+
+[[test]]
+fn test_shallow_read_refuses_a_bad_line_and_the_other_hash() -> i32
+    let dir: String = git_dir("bad")
+    let path: String = path_join(dir.as_view(), "shallow")
+    var text: String = String.new()
+    format_into(@&text, "{MID}\nnot an id\n")
+    assert write_file(path.as_view(), text.as_view()).is_ok(), "the file writes"
+    match ShallowSet.read(dir.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a line that is not an ID"
+        Err(e) =>
+            match e
+                BadLine(line) =>
+                    assert line.as_view().eq("not an id"), "names the line"
+                _ =>
+                    assert false, "BadLine"
+    assert write_file(path.as_view(), SHA256_ID).is_ok(), "the file writes"
+    match ShallowSet.read(dir.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a SHA-256 ID in a SHA-1 repository"
+        Err(e) =>
+            match e
+                BadLine(_) => pass
+                _ =>
+                    assert false, "BadLine"
+    0
+
+[[test]]
+fn test_shallow_read_refuses_an_unreadable_file() -> i32
+    let dir: String = git_dir("unreadable")
+    let path: String = path_join(dir.as_view(), "shallow")
+    assert mkdir(path.as_view(), DIR_MODE).is_ok(), "a directory stands where the file goes"
+    match ShallowSet.read(dir.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a shallow file that cannot be read"
+        Err(e) =>
+            match e
+                Unreadable(_) => pass
+                _ =>
+                    assert false, "Unreadable"
+    0
+
+[[test]]
+fn test_shallow_write_refuses_a_held_lock_and_a_missing_directory() -> i32
+    let dir: String = git_dir("locked")
+    let lock: String = path_join(dir.as_view(), "shallow.lock")
+    assert write_file(lock.as_view(), "").is_ok(), "another writer's lock"
+    let mid: [1]ObjectId = [id(MID)]
+    let set: ShallowSet = ShallowSet.new().moved(@mid, span_empty<ObjectId>())
+    match set.write(dir.as_view())
+        Ok(_) =>
+            assert false, "the lock is held"
+        Err(e) =>
+            match e
+                Locked => pass
+                _ =>
+                    assert false, "Locked"
+    let path: String = path_join(dir.as_view(), "shallow")
+    assert not path_exists(path.as_view()), "nothing is written under a held lock"
+    let gone: String = path_join(dir.as_view(), "missing")
+    match set.write(gone.as_view())
+        Ok(_) =>
+            assert false, "no directory to write into"
+        Err(e) =>
+            match e
+                Io(_) => pass
+                _ =>
+                    assert false, "Io"
+    0
+
+[[test]]
+fn test_shallow_errors_describe_themselves() -> i32
+    let locked: ShallowWriteError = ShallowWriteError.Locked
+    assert locked.describe().as_view().contains("shallow.lock"), "names the lock"
+    0

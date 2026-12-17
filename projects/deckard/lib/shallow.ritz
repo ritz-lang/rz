@@ -1,0 +1,187 @@
+# shallow: a shallow clone's boundary, the commits `.git/shallow` names.
+#
+# A shallow commit is held without its parents: every history walk treats it
+# as a root. The file holds one hex ID per line, sorted by ID, as git writes
+# it; a repository with no boundary has no file. The set changes only by what
+# a server's `shallow-info` section says, and is written through
+# `shallow.lock`.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_EXCL, O_WRONLY, fd_open }
+import ritzlib.fs { path_join, read_file, rename, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+
+const SHALLOW_FILE: StrView = "shallow"
+const LOCK_FILE: StrView = "shallow.lock"
+const FILE_MODE: i32 = 420         # 0644
+
+# Why the boundary could not be read.
+pub enum ShallowError
+    Unreadable(Errno)           # the file exists but cannot be read
+    BadLine(String)             # a line that is not one of this repository's IDs
+
+impl ShallowError
+    # One sentence naming the failure, for `fatal:`.
+    pub fn describe(self: ShallowError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable(e) => format_into(@&out, "cannot read .git/shallow: {e.message()}")
+            BadLine(line) => format_into(@&out, "bad shallow line: {line.as_view()}")
+        out
+
+# Why the boundary could not be written.
+pub enum ShallowWriteError
+    Locked                      # `shallow.lock` exists: another writer holds it
+    Io(Errno)                   # the new file could not be written
+
+impl ShallowWriteError
+    # One sentence naming the failure, for `fatal:`.
+    pub fn describe(self: ShallowWriteError) -> String
+        var out: String = string_new()
+        match self
+            Locked => format_into(@&out, "unable to lock .git/shallow: shallow.lock exists")
+            Io(e) => format_into(@&out, "cannot write .git/shallow: {e.message()}")
+        out
+
+# The commits a repository holds without their parents, sorted by ID.
+pub struct ShallowSet
+    ids: Vec<ObjectId>
+
+impl ShallowSet
+    # No boundary: a complete repository.
+    pub fn new() -> ShallowSet
+        ShallowSet { ids: vec_new<ObjectId>() }
+
+    # The boundary `git_dir/shallow` names, every line an ID of `kind`; empty
+    # when there is no such file.
+    pub fn read(git_dir: StrView, kind: HashKind) -> Result<ShallowSet, ShallowError>
+        var ids: Vec<ObjectId> = vec_new<ObjectId>()
+        let path: String = path_join(git_dir, SHALLOW_FILE)
+        let text: String = match read_file(path.as_view())
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Ok(ShallowSet.new())
+                    _ => return Err(ShallowError.Unreadable(e))
+        var rest: StrView = text.as_view()
+        while not rest.is_empty()
+            let line: StrView = match rest.split_once('\n')
+                Some(pair) =>
+                    rest = pair.after
+                    pair.before
+                None =>
+                    let last: StrView = rest
+                    rest = ""
+                    last
+            match ObjectId.parse(line)
+                Ok(id) =>
+                    if id.kind() != kind
+                        return Err(ShallowError.BadLine(string_from(line)))
+                    ids.push(id)
+                Err(_) => return Err(ShallowError.BadLine(string_from(line)))
+        Ok(ShallowSet { ids: sorted_unique(ids, span_empty<ObjectId>()) })
+
+    # True when `id` is held without its parents.
+    pub fn has(self: @ShallowSet, id: ObjectId) -> bool
+        let at: i64 = self.position(id)
+        at < self.ids.len() and self.ids[at].same(id)
+
+    # True for a complete repository.
+    pub fn is_empty(self: @ShallowSet) -> bool
+        self.ids.len() == 0
+
+    # The boundary, sorted by ID: the order git writes and sends it in.
+    pub fn ids(self: @ShallowSet) -> @Vec<ObjectId>
+        @self.ids
+
+    # This boundary moved as a server's shallow-info says: `shallow` put on
+    # it, then `unshallow` taken off, their parents here now. One sort,
+    # however many IDs the server named.
+    pub fn moved(self: @ShallowSet, shallow: [ObjectId], unshallow: [ObjectId]) -> ShallowSet
+        var all: Vec<ObjectId> = vec_new<ObjectId>()
+        all.push_span(span_from_vec<ObjectId>(@self.ids))
+        all.push_span(shallow)
+        ShallowSet { ids: sorted_unique(all, unshallow) }
+
+    # Where `id` is, or would go: the first index whose ID is not less.
+    fn position(self: @ShallowSet, id: ObjectId) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.ids.len()
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            match self.ids[mid].compare(id)
+                Less => lo = mid + 1
+                Equal | Greater => hi = mid
+        lo
+
+    # Replace `git_dir/shallow` with this boundary, through `shallow.lock`;
+    # remove the file when the boundary is empty.
+    pub fn write(self: @ShallowSet, git_dir: StrView) -> Result<(), ShallowWriteError>
+        let path: String = path_join(git_dir, SHALLOW_FILE)
+        if self.is_empty()
+            return match unlink(path.as_view())
+                Ok(_) => Ok(())
+                Err(e) =>
+                    match e
+                        Errno.NoEnt => Ok(())
+                        _ => Err(ShallowWriteError.Io(e))
+        var text: String = string_new()
+        for i in 0..self.ids.len()
+            let hex: String = self.ids[i].to_hex()
+            text.push_str(hex.as_view())
+            text.push('\n')
+        let lock: String = path_join(git_dir, LOCK_FILE)
+        var file: Fd = match fd_open(lock.as_view(), O_WRONLY | O_CREAT | O_EXCL, FILE_MODE)
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.Exist => return Err(ShallowWriteError.Locked)
+                    _ => return Err(ShallowWriteError.Io(e))
+        let written: Result<(), Errno> = write_all_synced(@&file, text.as_view())
+        file.close()
+        let replaced: Result<(), Errno> = match written
+            Ok(_) => rename(lock.as_view(), path.as_view())
+            Err(e) => Err(e)
+        match replaced
+            Ok(_) => Ok(())
+            Err(e) =>
+                match unlink(lock.as_view())
+                    Ok(_) => pass
+                    Err(_) => pass
+                Err(ShallowWriteError.Io(e))
+
+# `ids` sorted, each once, without any of `removed`.
+fn sorted_unique(ids: Vec<ObjectId>, removed: [ObjectId]) -> Vec<ObjectId>
+    var all: Vec<ObjectId> = ids
+    var unused: i64 = 0
+    sort_by<ObjectId, i64>(@&all, @&unused, by_id)
+    var gone: Vec<ObjectId> = vec_new<ObjectId>()
+    gone.push_span(removed)
+    sort_by<ObjectId, i64>(@&gone, @&unused, by_id)
+    var out: Vec<ObjectId> = vec_new<ObjectId>()
+    var g: i64 = 0
+    for i in 0..all.len()
+        let id: ObjectId = all[i]
+        if i > 0 and all[i - 1].same(id)
+            continue
+        while g < gone.len() and gone[g].compare(id) == Ordering.Less
+            g += 1
+        if g < gone.len() and gone[g].same(id)
+            continue
+        out.push(id)
+    out
+
+fn by_id(unused: @&i64, a: @ObjectId, b: @ObjectId) -> Ordering
+    a.compare(*b)
+
+fn write_all_synced(file: @&Fd, text: StrView) -> Result<(), Errno>
+    file.write_all(text.as_bytes())?
+    file.fsync()

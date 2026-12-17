@@ -349,8 +349,14 @@ impl PktReader
 missing frame is. `v2.ritz` speaks protocol v2: the capability
 advertisement, the request header every command shares, and `ls-refs`.
 `fetch.ritz` holds the `fetch` command (`want`/`have`/`done`, `thin-pack`,
-`ofs-delta`, `include-tag`): a `Negotiation` that writes each round's request
-as git's fetch-pack does, and a `FetchReader` for the answer. `push.ritz`
+`ofs-delta`, `include-tag`, and for shallow history `shallow`, `deepen`,
+`deepen-since` and the answer's `shallow-info`): a `Negotiation` that
+writes each round's request as git's fetch-pack does, and a `FetchReader`
+for the answer. A shallow repository's boundary is `.git/shallow`
+(`lib/shallow.ritz`, git's format); the `ObjectDb` reads it, and every
+history walk (log, fsck, merge-base, a push's object walk, the haves a fetch
+offers) takes a boundary commit as a root through
+`ObjectStore.is_shallow`. `push.ritz`
 holds `push` (`update`/`delete`, `report-status-v2`) over receive-pack's
 protocol v0. Each reader takes one
 decoded packet at a time and caps every count the server controls. The
@@ -402,6 +408,10 @@ over Linux's connections (`lib/transport/connect.ritz`), and
 libnet's TCP through netd, resolvd's DNS, TLS over the stream). `clone`, `fetch` and `pull` share one engine
 (`src/remote_fetch.ritz`): no ref moves until the pack is verified and
 installed, then each moves only by fast-forward unless its refspec forces it.
+A fetch that deepens (`clone --depth`/`--shallow-since`, `fetch --depth`,
+`--unshallow`) wants every fetched tip, present or not, and writes the
+boundary the server answers before any ref moves; `--depth` implies
+`--single-branch`, whose refspec names only the branch it took, as git's.
 
 ## 2. Ownership and memory
 
@@ -484,6 +494,8 @@ Named caps:
 | `MAX_SYMREF_DEPTH` | 5 | symbolic-ref resolution |
 | `MAX_PATH_BYTES` | 4096 | a tree path before it reaches the filesystem |
 | `MAX_TREE_DEPTH` | 4096 | recursive tree walk depth |
+| `MAX_DEPTH` | 2147483647 | the deepest `--depth` a fetch may ask for: upload-pack's infinite depth, which `--unshallow` sends |
+| `MAX_SHALLOW_LINES` | 262144 | shallow and unshallow lines in one shallow-info section; each is a boundary commit the client must record |
 
 ### Path safety
 
