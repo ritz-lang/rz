@@ -91,10 +91,13 @@ def test_the_step_script_and_guest_keep_their_contract():
     step's timeout kills it, so the serial tail is printed.
 
     The script consumes out/ read-only, stages the dev-box inputs, builds the
-    host's reference from the same layer with the guest's plan, boots the
+    host's reference from the same layer with the guest's plan while the
+    guest boots, boots the
     guest program at the dev box's 2G, holds the boot's peak memory use (the
     kernel's free pages at boot less its low water) to a budget, gives it a
-    blank data disk as virtio-blk device 1, compares the guest's sha256 with
+    blank data disk as virtio-blk device 1, boots the ESP from a disk image
+    on virtio-blk device 0 (a vvfat directory on IDE spent 44 s of the
+    boot reading the initramfs), prints where its wall time went, compares the guest's sha256 with
     the reference's and reads the ELF off that disk; the guest builds ritz1
     with rz, prints its sha256 and saves it to /var with a sync."""
     script = (REPO / SCRIPT).read_text()
@@ -144,11 +147,14 @@ def test_the_step_script_and_guest_keep_their_contract():
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
             "data.img", "drive=data", '--goliath2 "$GOLIATH2"',
             "build --image-root", "SELFBUILD_SHA256",
-            "guest sha256 $guest_sha, host sha256 $REF_SHA")],
+            "guest sha256 $guest_sha, host sha256 $REF_SHA",
+            "inventory/esp_image.py", "drive=esp,disable-legacy=on,bootindex=0",
+            "selfbuild: phases", 'build_reference > "$WORK/ref.log" 2>&1 &', 'wait "$ref_pid"')],
         *[(f"guest {w}", (guest, w)) for w in (
             '"/bin/rz"', '"build"', '"--bin"', '"--release"', '"build/release"', '"/var"', "sync()",
             '"SELFBUILD_SHA256 {sha')],
     ])
+    assert "fat:rw:" not in script, "the ESP is a disk image, not a vvfat directory"
 
 
 def test_tier1_boot_reads_the_disk_through_goliath2():
