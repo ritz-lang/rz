@@ -649,13 +649,9 @@ draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
 the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
 marks nothing on a canvas never repaints it, and one that marks nothing at all
 commits nothing. `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
-`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. Two differences from §4 remain until the language catches up:
-
-- A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
-  call's type parameter is not yet inferred from the expected type.
-- `.on_key` and `.on_press` take the plain `fn(..) -> ..` of §4.5, but `Node`
-  stores each in a `KeyHandler<M>` or `PressHandler<M>` struct, because ritz1 cannot yet hold a fn type as a
-  generic argument (`Option<fn(..) -> ..>`, #6264).
+`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. One difference from §4 remains until the language catches up: a builder
+names its message type, `column<Msg>()`, `text<Msg>(..)`, because a generic
+call's type parameter is not yet inferred from the expected type.
 
 The runner on a prismd surface through `DisplayPort` is prism's
 `apphost/run.ritz`: it lays an app out at each size prismd configures,

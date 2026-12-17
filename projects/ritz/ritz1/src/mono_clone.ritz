@@ -1588,7 +1588,8 @@ fn collect_receiver_methods(mono: *MonoCtx, m: *Module, f: *FnDef)
 fn replace_param_component(mono: *MonoCtx, name_sv: StrView, type_param_sv: StrView, new_suffix_sv: StrView) -> StrView
     return subst_components(mono, name_sv, type_param_sv, new_suffix_sv, 1)
 
-# replace_param_component, or with plain == 0 only its tuple components.
+# replace_param_component, or with plain == 0 only its tuple components and
+# fn-type returns.
 fn subst_components(mono: *MonoCtx, name: StrView, type_param: StrView, new_suffix: StrView, plain: i32) -> StrView
     if name.ptr == null or type_param.ptr == null or new_suffix.len < 1
         return name
@@ -1606,6 +1607,11 @@ fn subst_components(mono: *MonoCtx, name: StrView, type_param: StrView, new_suff
         let piece: StrView = name.skip(pos).take(end - pos)
         if plain == 1 and end - pos == type_param.len and memcmp(name.ptr + pos, type_param.ptr, type_param.len) == 0
             hits = hits + 1
+            s.push_str(arg)
+        else if fn_type_returns(piece, type_param)
+            # `fn1_Point_ret_M` at M = `Msg` is `fn1_Point_ret_Msg`.
+            hits = hits + 1
+            s.push_str(piece.take(fn_type_ret_start(piece)))
             s.push_str(arg)
         else
             let tn_sv: StrView = tuple_subst(mono, piece, type_param, new_suffix)
@@ -1627,6 +1633,11 @@ fn subst_components(mono: *MonoCtx, name: StrView, type_param: StrView, new_suff
         s.deinit()
         return name
     s.into_view()
+
+# True when `piece` spells a fn type whose return type is the bare
+# `type_param`: spell_fn_type glues that return into the fn's own component.
+fn fn_type_returns(piece: StrView, type_param: StrView) -> bool
+    is_fn_type_spelling(piece) and piece.skip(fn_type_ret_start(piece)).eq(type_param)
 
 # The module being monomorphized.  Not mono.mono_module, which
 # is set only once a fn is specialised: a struct's `f: (T, i32)` is
@@ -2179,7 +2190,7 @@ pub fn substitute_type_param_in_name(mono: *MonoCtx, name: StrView, type_param: 
 
     # T as an inner component, `Result$T$i32` at T = i32 is
     # `Result$i32$i32` (one-parameter fn over `Result<T, i32>`).
-    if new_suffix_len > 0 and find_dollar_sign(name).is_some()
+    if new_suffix_len > 0 and (find_dollar_sign(name).is_some() or is_fn_type_spelling(name))
         let hit_sv: StrView = replace_param_component(mono, name, type_param, new_suffix)
         if hit_sv.ptr != name.ptr
             return hit_sv
@@ -3455,6 +3466,13 @@ pub fn fn_type_sig(mono: *MonoCtx, name: StrView) -> Option<*FnDef>
 # `name`'s component there.  None when the two differ in their fn part or in
 # their component count, or bind one parameter to two arguments.
 fn fn_type_instance_sig(mono: *MonoCtx, e: FnTypeName, name: StrView) -> Option<*FnDef>
+    match fn_type_ret_param(mono, e, name)
+        Some(at) =>
+            let suffix: StrView = compile_join2("$", name.skip(at.ret_start))
+            let arg_ty: TypeKind = parse_type_from_suffix(suffix)
+            let arg_name: StrView = get_type_name_from_suffix(suffix)
+            return Some(clone_fn_sig(mono, e.sig, at.param, arg_ty, arg_name, suffix))
+        None => pass
     let want: Vec<StrView> = dollar_components(name)
     let have: Vec<StrView> = dollar_components(e.name)
     if want.len() != have.len() or not want[0].eq(have[0])
@@ -3478,6 +3496,28 @@ fn fn_type_instance_sig(mono: *MonoCtx, e: FnTypeName, name: StrView) -> Option<
         let arg_ty: TypeKind = parse_type_from_suffix(suffix)
         sig = clone_fn_sig(mono, sig, params[k], arg_ty, get_type_name_from_suffix(suffix), suffix)
     Some(sig)
+
+# A fn type's bare type-parameter return, and where an instance's return
+# starts in its spelling.
+struct RetParam
+    param: StrView
+    ret_start: i64
+
+# `e` returns a bare type parameter its instance `name` binds: the two agree up
+# to `_ret_`, and `e`'s return is a name no struct or enum declares
+# (`fn1_Point_ret_M` against `fn1_Point_ret_Option$i64`).  None otherwise.
+fn fn_type_ret_param(mono: *MonoCtx, e: FnTypeName, name: StrView) -> Option<RetParam>
+    let at: i64 = fn_type_ret_start(e.name)
+    if at >= e.name.len or name.len <= at or not name.take(at).eq(e.name.take(at))
+        return None
+    let param: StrView = e.name.skip(at)
+    if param.find_byte('$') < param.len or param.eq(name.skip(at))
+        return None
+    if e.sig.return_type != TypeKind.Struct or not e.sig.return_type_name.eq(param)
+        return None
+    if si_is_struct(mono.tuple_module, param) or enum_find(mono.pctx, param).is_some()
+        return None
+    Some(RetParam { param: param, ret_start: at })
 
 # `name` split at each `$`: `Option$Vec$u8` is `Option`, `Vec`, `u8`.
 fn dollar_components(name: StrView) -> Vec<StrView>
