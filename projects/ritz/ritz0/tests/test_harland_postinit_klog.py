@@ -263,12 +263,13 @@ def test_kernel_main_keeps_the_boot_order():
     steps from the diagnostics on are kernel_tail's, which kernel_main runs
     on pid 1's kernel stack when the cutover made pid 1."""
     body = _body(_code(MAIN), "kernel_main") + _body(_code(MAIN), "kernel_tail")
-    assert re.search(r"^    if boot_test\n        boot_self_tests\(\)$", body, re.M), body
+    # The boot stack kernel_main painted at entry, for the boot-stack test.
+    assert re.search(r"^    if boot_test\n        boot_self_tests\(painted\)$", body, re.M), body
     # \harland\smp-user chooses one of the process tests.
     assert re.search(r"^    if boot_test\n        boot_process_tests\(boot_option\(HARLAND_BOOT_FLAG_SMP_USER\)\)$", body, re.M), body
     # \b: fs_syscall_init() runs earlier and must not match syscall_init().
     steps = [
-        r"\bboot_self_tests\(\)",
+        r"\bboot_self_tests\(painted\)",
         re.escape(r'klog("\nKernel initialized successfully.\n")'),
         r"\bsyscall_init\(\)",
         # The boot-test process phase needs SYSCALL set up.

@@ -1,0 +1,73 @@
+# The boot-stack self-test's probe (boot_stack.ritz): paint the stack
+# kernel_main runs on as the boot starts, and later report how deep the boot
+# went into it. Boot-test mode only; interrupts are still off when it paints.
+import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
+import boot_abi.handoff { HarlandBootInfo }
+import boot_stack { BootStack, PaintedStack, STACK_PAINT, boot_stack_from_loader, untouched_words }
+import klog { klog, klog_dec }
+import mm.heap { KERNEL_VIRT_BASE }
+import mm.pmm { BOOT_PROTOCOL_HARLAND, BOOT_PROTOCOL_MULTIBOOT2 }
+
+# Left unpainted below the painter's own stack pointer, for its own frame and
+# the fill's: a word painted there would be written at once and read as used.
+const PAINT_GAP: u64 = 4096
+
+# boot.s's stack for a multiboot2 boot, in its boot sections: linked at
+# physical addresses, run on through the higher half.
+extern var boot_stack_bottom: u8
+extern var boot_stack_top: u8
+
+# The stack kernel_main started on, from its boot protocol and the boot info
+# address it was handed: the loader's report on a Harland boot, boot.s's on a
+# multiboot2 one, None on any other.
+fn kernel_boot_stack(protocol: u32, boot_info_addr: u64) -> Option<BootStack>
+    match protocol
+        BOOT_PROTOCOL_HARLAND => boot_stack_from_loader(@*(boot_info_addr as *HarlandBootInfo))
+        BOOT_PROTOCOL_MULTIBOOT2 =>
+            let bottom: u64 = @boot_stack_bottom as u64 + KERNEL_VIRT_BASE
+            BootStack.new(bottom, @boot_stack_top as u64 + KERNEL_VIRT_BASE)
+        _ => None
+
+# The stack pointer, as this function sees it.
+fn stack_pointer() -> u64
+    var sp: u64 = 0
+    asm x86_64 (out sp):
+        movq %rsp, {sp}
+    sp
+
+# The words of `p` that were painted, lowest first.
+fn painted_words(p: @PaintedStack) -> [u64]
+    span_from_ptr<u64>(p.stack.bottom as *u64, p.word_count())
+
+# Paint the stack kernel_main started on (kernel_boot_stack) from its bottom
+# to a little below this frame: the painted stack, or None when the bounds
+# are unknown or are not the stack this code runs on, and nothing is written.
+pub fn boot_stack_paint(protocol: u32, boot_info_addr: u64) -> Option<PaintedStack>
+    match kernel_boot_stack(protocol, boot_info_addr)
+        Some(s) =>
+            let sp: u64 = stack_pointer()
+            if not s.holds(sp) or sp - s.bottom <= PAINT_GAP
+                klog("[boot-stack] the stack pointer is not on the boot stack: not painted\n")
+                return None
+            let painted: PaintedStack = PaintedStack { stack: s, painted_to: sp - PAINT_GAP }
+            painted_words(@painted).fill(STACK_PAINT)
+            Some(painted)
+        None =>
+            klog("[boot-stack] the boot stack's bounds are unknown: not painted\n")
+            None
+
+# The boot-stack self-test: true while the deepest write since the paint
+# leaves at least 1/HEADROOM_SHARE of the stack unused (boot_stack.ritz).
+# Logs the bytes used. False when nothing was painted.
+pub fn boot_stack_self_test(painted: Option<PaintedStack>) -> bool
+    match painted
+        Some(p) =>
+            let used: u64 = p.stack.used(untouched_words(painted_words(@p)))
+            klog("[boot-stack] ")
+            klog_dec(used as i64)
+            klog(" of ")
+            klog_dec(p.stack.size() as i64)
+            klog(" bytes used\n")
+            p.stack.has_headroom(used)
+        None => false

@@ -186,12 +186,12 @@ def test_clock_gettime_answers_realtime_from_the_rtc():
 @pytest.mark.unit
 def test_kernel_reads_the_rtc_once_after_acpi():
     main = _code(MAIN)
-    assert re.search(r"^import drivers\.rtc \{ rtc_init \}$", main, re.M), "main.ritz doesn't import rtc_init"
-    boot = _body(main, "init_wall_clock")
+    assert re.search(r"^import drivers\.rtc \{ rtc_boot \}$", main, re.M), "main.ritz doesn't import rtc_boot"
+    boot = _body(_code(RTC), "rtc_boot")
     assert "rtc_init()" in boot, boot
     kernel_main = _body(main, "kernel_main")
     # ACPI init parses the FADT (which names the century register) before the read
-    assert kernel_main.index("init_smp(boot_info_addr)") < kernel_main.index("init_wall_clock()"), kernel_main
+    assert kernel_main.index("init_smp(boot_info_addr)") < kernel_main.index("rtc_boot()"), kernel_main
 
 
 @pytest.mark.unit

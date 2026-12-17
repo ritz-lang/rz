@@ -22,6 +22,7 @@
 import ritzlib.strview { StrView }
 import boot_abi.handoff {
     HarlandBootInfo, HarlandMemEntry, HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION, HARLAND_CMDLINE_MAX,
+    HARLAND_BOOT_STACK_BYTES,
     HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER,
     HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_NETD_RESTART,
     HARLAND_BOOT_FLAG_PANIC_TEST, HARLAND_BOOT_FLAG_STORAGE_FORMAT,
@@ -728,19 +729,24 @@ fn load_page_tables()
 
 # The stack kernel_main starts on, as EfiLoaderData so the kernel's memory map
 # keeps it reserved. Firmware's stack, which the loader runs on, is
-# boot-services data: free RAM once boot services exit. 128 KiB, as deep as
-# OVMF's DXE stack.
-const KERNEL_STACK_PAGES: u64 = 32
-var kernel_stack_top: u64 = 0
+# boot-services data: free RAM once boot services exit. As big as a multiboot2
+# boot's: the Goliath 2 pool mounts and formats on it, and nothing guards its
+# bottom, so running past it overwrites this image, BootInfo included.
+var kernel_stack_base: u64 = 0
 
-# Allocate the kernel's stack: its top, or the EFI status firmware refused with.
+# Allocate the kernel's stack: its lowest byte, or the EFI status firmware
+# refused with.
 fn allocate_kernel_stack() -> Result<u64, u64>
     var addr: u64 = 0
-    let pages: u64 = KERNEL_STACK_PAGES
+    let pages: u64 = HARLAND_BOOT_STACK_BYTES / LOAD_PAGE_SIZE
     let status: u64 = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, @addr)
     if status != EFI_SUCCESS
         return Err(status)
-    Ok(addr + pages * LOAD_PAGE_SIZE)
+    Ok(addr)
+
+# Where kernel_main's stack pointer starts: the top of its stack.
+fn kernel_stack_top() -> u64
+    kernel_stack_base + HARLAND_BOOT_STACK_BYTES
 
 # The kernel file, read whole into kernel_buffer, is scratch once its
 # segments are copied out. Its pages go back to firmware before the final
@@ -1165,6 +1171,10 @@ fn build_boot_info()
     # The boot command line read from the ESP (0/0 if none)
     boot_info.cmdline_phys = cmdline_addr
     boot_info.cmdline_size = cmdline_size
+
+    # The stack kernel_main starts on, allocated before any BootInfo is built
+    boot_info.stack_phys = kernel_stack_base
+    boot_info.stack_size = HARLAND_BOOT_STACK_BYTES
 
     # Set framebuffer info (populated by init_graphics)
     boot_info.framebuffer_addr = fb_addr
@@ -2128,7 +2138,7 @@ fn jump_to_kernel()
     note("\n")
 
     note("  Kernel stack top: ")
-    note_hex(kernel_stack_top)
+    note_hex(kernel_stack_top())
     note("\n")
 
     # Jump to kernel with System V calling convention (RDI = boot_info)
@@ -2136,7 +2146,7 @@ fn jump_to_kernel()
     # So we use inline asm to set up the registers correctly. RSP moves last,
     # as the operands may be addressed through it; the pushed 0 stands for
     # a return address, so kernel_main starts with RSP + 8 16-byte aligned.
-    let stack_top: u64 = kernel_stack_top
+    let stack_top: u64 = kernel_stack_top()
     asm x86_64:
         movq {boot_info_addr}, %rdi
         movq {kernel_virt}, %rax
@@ -2228,7 +2238,7 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
     setup_page_tables()
     stage("page tables ready")
     match allocate_kernel_stack()
-        Ok(top) => kernel_stack_top = top
+        Ok(base) => kernel_stack_base = base
         Err(status) =>
             conout_say("harland loader FATAL: the kernel stack could not be allocated\n")
             note("FATAL: cannot allocate the kernel stack: EFI status ")

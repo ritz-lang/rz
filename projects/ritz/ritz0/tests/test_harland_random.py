@@ -385,7 +385,7 @@ def test_boot_reports_the_entropy_source():
     main = _code(MAIN)
     assert re.search(r"\brandom_init_and_report\(\)", main), \
         "boot must sample the feature bits"
-    assert main.index("random_init_and_report()") < main.index("boot_self_tests()"), \
+    assert main.index("random_init_and_report()") < main.index("boot_self_tests("), \
         "the source is sampled before the self-tests"
     code = _code(RANDOM)
     assert re.search(r"\brandom_init\(\)", code), "random.ritz samples the feature bits"

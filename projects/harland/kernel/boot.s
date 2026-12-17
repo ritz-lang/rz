@@ -9,8 +9,9 @@
 # Assembled with: as --32 (generates ELF32 with mixed 32/64 code)
 
 # The boot stack kernel_main runs on: the Goliath 2 pool opens and formats on it
-# (fs/g2.ritz), and its frames nest past 64 KiB.
-.set KERNEL_STACK_SIZE, 262144
+# (fs/g2.ritz). HARLAND_BOOT_STACK_BYTES (boot_abi/src/handoff.ritz), the size
+# the UEFI loader gives too; test/test_boot_stack.ritz holds the two equal.
+.set KERNEL_STACK_SIZE, 524288
 
 # Higher-half kernel virtual base address
 # Kernel is loaded at 1MB physical, mapped to this virtual address
@@ -476,8 +477,13 @@ stack32_bottom:
     .space 4096
 stack32_top:
 
-# Main 64-bit kernel stack
+# Main 64-bit kernel stack. boot_stack_bottom/top are its bounds for the
+# boot-stack self-test (kernel/src/main.ritz).
+.global boot_stack_bottom
+.global boot_stack_top
 .align 16
 stack_bottom:
+boot_stack_bottom:
     .space KERNEL_STACK_SIZE
 stack_top:
+boot_stack_top:

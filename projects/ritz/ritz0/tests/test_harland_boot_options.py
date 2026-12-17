@@ -97,8 +97,9 @@ def test_boot_info_v3_appends_the_network_self_test_flag():
     fields = _struct_fields(code, "pub struct HarlandBootInfo")
     # Appended after version 2's initramfs fields: an older loader's offset
     # for every field it knows must not move.
-    assert fields[-4:-2] == ["flags", "_pad3"]
-    assert fields.index("initramfs_size") < fields.index("flags")
+    at = fields.index("flags")
+    assert fields[at:at + 2] == ["flags", "_pad3"]
+    assert fields.index("initramfs_size") < at
 
 
 def test_boot_info_v4_appends_the_command_line():
@@ -108,7 +109,24 @@ def test_boot_info_v4_appends_the_command_line():
     code = _code(HANDOFF)
     assert _const(code, "HARLAND_BOOT_VERSION_CMDLINE") == 4
     fields = _struct_fields(code, "pub struct HarlandBootInfo")
-    assert fields[-2:] == ["cmdline_phys", "cmdline_size"]
+    at = fields.index("_pad3") + 1
+    assert fields[at:at + 2] == ["cmdline_phys", "cmdline_size"]
+
+
+def test_boot_info_v6_appends_the_boot_stack():
+    """Version 6 reports the stack the loader gave kernel_main, after version
+    4's command line, for the kernel's boot-stack self-test."""
+    code = _code(HANDOFF)
+    assert _const(code, "HARLAND_BOOT_VERSION_STACK") == 6
+    fields = _struct_fields(code, "pub struct HarlandBootInfo")
+    assert fields[-2:] == ["stack_phys", "stack_size"]
+    assert fields.index("cmdline_size") + 1 == fields.index("stack_phys")
+
+
+def test_loader_hands_over_the_stack_it_allocated():
+    build = _fn_body(_code(BOOT_MAIN), "build_boot_info")
+    assert "boot_info.stack_phys = kernel_stack_base" in build
+    assert "boot_info.stack_size = HARLAND_BOOT_STACK_BYTES" in build
 
 
 def test_loader_reads_the_command_line_and_hands_it_over():
@@ -138,7 +156,7 @@ def test_loader_writes_the_flags_version_and_both_options():
     loader = _imports_from(_code(BOOT_MAIN), "boot_abi.handoff")
     assert {"HARLAND_BOOT_VERSION", "HARLAND_BOOT_FLAG_NET_SELFTEST",
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= loader
-    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 5
+    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 6
     assert "boot_info.version = HARLAND_BOOT_VERSION" in _fn_body(_code(BOOT_MAIN), "build_boot_info")
 
 
