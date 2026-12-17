@@ -2,13 +2,19 @@
 # git under twin_env's fixed identity and dates.
 
 import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
-import ritzlib.string { String }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { sandbox_path }
+import ritzlib.testlib { exec_capture, sandbox_path }
 
-import test.support.twin { git_ok }
+import test.support.twin { git_ok, twin_env }
 
 const DIR_MODE: i32 = 493          # 0755
+const GIT: StrView = "/usr/bin/git"
+const LONG_HISTORY_EPOCH: i64 = 1700000000
+const LONG_HISTORY_STEP: i64 = 100
+const LONG_HISTORY_SIDE: i64 = 5
 
 # A new sandbox root holding `src`, a working repository on `main` with the
 # commits one and two, a branch `side` at one, an annotated tag `v1` and a
@@ -63,3 +69,59 @@ pub fn advance_upstream(root: StrView)
     git_ok(src.as_view(), @tag)
     let push: [7]StrView = ["push", "-q", "-f", "../repo.git", "main", "side", "v2"]
     git_ok(src.as_view(), @push)
+
+# The committer date of commit `n` (from 1) of served_long_history.
+pub fn long_history_date(n: i64) -> i64
+    LONG_HISTORY_EPOCH + n * LONG_HISTORY_STEP
+
+# A new sandbox root holding `src`, a working repository on `main` with
+# `commits` commits, each changing n.txt and each committed
+# LONG_HISTORY_STEP seconds after the one before (long_history_date), a
+# branch `side` at the fifth, and `repo.git`, a bare clone of it that
+# accepts pushes.
+[[test_helper]]
+pub fn served_long_history(prefix: StrView, commits: i64) -> String
+    let root: String = sandbox_path(prefix, "")
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    assert mkdir(root.as_view(), DIR_MODE).is_ok(), "the sandbox is created"
+    let init: [5]StrView = ["init", "-q", "-b", "main", "src"]
+    git_ok(root.as_view(), @init)
+    let src: String = path_join(root.as_view(), "src")
+    for n in 1..(commits + 1)
+        var text: String = string_new()
+        format_into(@&text, "{n}\n")
+        let path: String = path_join(src.as_view(), "n.txt")
+        assert write_file(path.as_view(), text.as_view()).is_ok(), "the file writes"
+        let add: [2]StrView = ["add", "n.txt"]
+        git_ok(src.as_view(), @add)
+        commit_dated(src.as_view(), n)
+        if n == LONG_HISTORY_SIDE
+            let side: [2]StrView = ["branch", "side"]
+            git_ok(src.as_view(), @side)
+    let bare: [5]StrView = ["clone", "-q", "--bare", "src", "repo.git"]
+    git_ok(root.as_view(), @bare)
+    let receive: [5]StrView = ["-C", "repo.git", "config", "http.receivepack", "true"]
+    git_ok(root.as_view(), @receive)
+    root
+
+# Commit what is staged in `dir` as commit `n`, dated long_history_date(n).
+[[test_helper]]
+fn commit_dated(dir: StrView, n: i64)
+    var date: String = string_new()
+    format_into(@&date, "GIT_COMMITTER_DATE={long_history_date(n)} +0000")
+    var message: String = string_new()
+    format_into(@&message, "commit {n}")
+    let fixed: [9]StrView = twin_env()
+    var env: Vec<StrView> = vec_new<StrView>()
+    for i in 0..fixed.len
+        if not fixed[i].starts_with("GIT_COMMITTER_DATE=")
+            env.push(fixed[i])
+    env.push(date.as_view())
+    let args: [6]StrView = ["-C", dir, "commit", "-q", "-m", message.as_view()]
+    match exec_capture(GIT, @args, span_from_vec<StrView>(@env), "")
+        Ok(c) =>
+            assert c.status.exit_code == 0, "git commits"
+        Err(_) =>
+            assert false, "git spawns"

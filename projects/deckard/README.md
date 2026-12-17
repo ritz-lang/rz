@@ -41,8 +41,10 @@
 #                                       lib/checkout's confined writes
 #     deckard -C <dir> ...              run as if started in <dir>
 #     deckard remote [-v|add|rm|get-url|set-url]  the configured remotes
-#     deckard clone <url> [<dir>]       copy a remote over http or https
-#     deckard fetch [<remote>] [<refspec>...]     download refs and objects
+#     deckard clone [--depth <n>] [--shallow-since <date>] [--[no-]single-branch]
+#                   [-b <branch>] <url> [<dir>]  copy a remote over http(s) or ssh
+#     deckard fetch [--depth <n> | --shallow-since <date> | --unshallow]
+#                   [<remote>] [<refspec>...]   download refs and objects
 #     deckard pull [--rebase] [<remote> ...]      fetch, then merge or rebase
 #     deckard push [-f] [-u] [<remote> [<refspec>...]]  update a remote
 #

@@ -17,14 +17,13 @@
 # prints nor ends the program. `exit_status` gives git's exit code, and the
 # dangling findings do not raise it, as `git fsck --no-dangling` does not.
 
-import ritzlib.errno { Errno }
-import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.fs { list_dir, path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.string { String, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.fsck.packs { check_packs }
@@ -37,9 +36,9 @@ import lib.object.tree { FileMode, Tree, parse_tree }
 import lib.odb.loose { LooseStore }
 import lib.odb.packed { PackedStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.shallow { ShallowSet }
 
 const OBJECTS_DIR: StrView = "objects"
-const SHALLOW_FILE: StrView = "shallow"
 const HEX_FANOUT: i64 = 2
 
 # One stored object that decoded, kept so an unreachable one can be named
@@ -393,30 +392,19 @@ fn walk(found: @Inventory, packed: @IdSet, tips: Span<ObjectId>, report: @&FsckR
         if not walker.visited.has(record.id) and not referenced.has(record.id)
             walker.report.add(Finding.Dangling(record.kind, record.id))
 
-# The commits `git_dir`'s shallow file names, one ID per line; none when
-# there is no such file, as in a full clone.
-fn read_shallow(git_dir: StrView) -> Result<IdSet, FsckError>
-    var ids: IdSet = IdSet.new()
-    let path: String = path_join(git_dir, SHALLOW_FILE)
-    let text: String = match read_file(path.as_view())
+# The commits `git_dir`'s shallow file names; none when there is no such
+# file, as in a full clone.
+fn read_shallow(git_dir: StrView, kind: HashKind) -> Result<IdSet, FsckError>
+    let boundary: ShallowSet = match ShallowSet.read(git_dir, kind)
         Ok(value) => value
         Err(e) =>
             match e
-                Errno.NoEnt => return Ok(ids)
-                _ => return Err(FsckError.ShallowUnreadable(e))
-    var rest: StrView = text.as_view()
-    while not rest.is_empty()
-        let line: StrView = match rest.split_once('\n')
-            Some(pair) =>
-                rest = pair.after
-                pair.before
-            None =>
-                let last: StrView = rest
-                rest = ""
-                last
-        match ObjectId.parse(line)
-            Ok(id) => ids.add(id)
-            Err(_) => return Err(FsckError.BadShallowLine(string_from(line)))
+                Unreadable(errno) => return Err(FsckError.ShallowUnreadable(errno))
+                BadLine(line) => return Err(FsckError.BadShallowLine(line))
+    var ids: IdSet = IdSet.new()
+    let listed: @Vec<ObjectId> = boundary.ids()
+    for i in 0..listed.len()
+        ids.add(listed[i])
     Ok(ids)
 
 # Check a repository opened at `git_dir`: every pack against its index, every
@@ -429,7 +417,7 @@ pub fn fsck(git_dir: StrView, kind: HashKind, tips: Span<ObjectId>) -> Result<Fs
         Err(_) => return Err(FsckError.NotARepository)
 
     var report: FsckReport = FsckReport.new()
-    var found: Inventory = Inventory.with_shallow(read_shallow(git_dir)?)
+    var found: Inventory = Inventory.with_shallow(read_shallow(git_dir, kind)?)
     let named: Vec<ObjectId> = check_packs(git_dir, kind, @&report)
     var packed: IdSet = IdSet.new()
     for i in 0..named.len

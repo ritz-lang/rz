@@ -7,7 +7,10 @@
 # Only after the pack is in place does a ref move: a fast-forward, a forced
 # update when the refspec allows it, else a rejection. Annotated and
 # lightweight tags that point into what the fetch brought are followed, as
-# git follows them. FETCH_HEAD, the reflogs and the report on stderr
+# git follows them. A fetch that deepens (`--depth`, `--shallow-since`,
+# `--unshallow`), or runs in a shallow repository, sends the shallow
+# boundary and writes the one the server answers to `.git/shallow` before
+# any ref moves. FETCH_HEAD, the reflogs and the report on stderr
 # (src.ref_report) are git's.
 
 import ritzlib.errno { Errno }
@@ -31,12 +34,13 @@ import lib.object.id { ObjectId }
 import lib.odb.db { ObjectDb }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.receive { PackReceiver, ReceiveError, receive_pack }
-import lib.proto.fetch { FetchOptions, Negotiation }
+import lib.proto.fetch { Deepen, FetchOptions, Negotiation, ShallowInfo }
 import lib.proto.v2 { Capabilities, LsRefsRequest, Ref, RequestCaps }
 import lib.refs { RefRecord, ReflogEntry }
 import lib.refs.error { RefError }
-import lib.remote.refspec { Refspec }
-import lib.remote.remote { Remote, fetch_head_url }
+import lib.remote.refspec { Refspec, parse_refspec }
+import lib.remote.remote { Remote, branch_fetch_refspec, fetch_head_url }
+import lib.shallow { ShallowSet, ShallowWriteError }
 import lib.transport.credential { CredentialError, find_credential }
 import lib.transport.dial { Connector, Verify }
 import lib.transport.error { TransportError }
@@ -79,6 +83,8 @@ pub enum FetchCmdError
     Base(MergeBaseError)                # the fast-forward check could not walk history
     Ident(IdentError)                   # the reflog's identity is unknown
     State(Errno)                        # FETCH_HEAD could not be written
+    NoShallow                           # the server cannot serve a shallow fetch
+    Shallow(ShallowWriteError)          # `.git/shallow` could not be written
 
 impl FetchCmdError
     # One sentence naming the failure, for `fatal:`.
@@ -100,6 +106,8 @@ impl FetchCmdError
             Base(e) => out = e.describe()
             Ident(e) => out = e.describe()
             State(e) => format_into(@&out, "cannot write FETCH_HEAD: {e.message()}")
+            NoShallow => format_into(@&out, "Server does not support shallow requests")
+            Shallow(e) => out = e.describe()
         out
 
 # Which command a fetch serves.
@@ -115,6 +123,8 @@ pub struct FetchRequest
     follow_tags: bool               # store tags that point into what is fetched
     action: String                  # what reflog messages open with: `fetch origin`
     mode: FetchMode
+    deepen: Option<Deepen>          # how far to deepen history from the fetched tips
+    head_branch_only: bool          # take only the branch the remote's HEAD names
 
 # What a fetch did.
 pub struct FetchOutcome
@@ -143,8 +153,8 @@ pub fn fetch_into<S: Stream>(
         Err(e) => return Err(FetchCmdError.Config(e))
     var session: Session<S> = open_session<S>(ctx, @config, request.remote.url(), connector)?
     let refs: Vec<Ref> = list_refs<S>(@&session, request)?
-    let specs: @Vec<Refspec> = @request.specs
-    var fetched: Vec<Fetched> = match map_refs(@refs, specs, @request.remote, request.explicit)
+    let specs: Vec<Refspec> = chosen_specs(request, @refs)
+    var fetched: Vec<Fetched> = match map_refs(@refs, @specs, @request.remote, request.explicit)
         Ok(found) => found
         Err(src) => return Err(FetchCmdError.Missing(src))
     if request.explicit
@@ -183,6 +193,41 @@ pub fn fetch_into<S: Stream>(
                 None => pass
     Ok(outcome)
 
+# The refspecs a fetch maps: the request's, or, when it takes only the
+# remote HEAD's branch and HEAD names one, that branch's alone.
+fn chosen_specs(request: @FetchRequest, refs: @Vec<Ref>) -> Vec<Refspec>
+    var out: Vec<Refspec> = vec_new<Refspec>()
+    if request.head_branch_only
+        match single_branch_spec(request, refs)
+            Some(spec) =>
+                out.push(spec)
+                return out
+            None => pass
+    for i in 0..request.specs.len()
+        out.push(request.specs[i].clone())
+    out
+
+# The refspec for the branch the remote's HEAD names; None when HEAD names
+# no branch, or one no refspec can name.
+fn single_branch_spec(request: @FetchRequest, refs: @Vec<Ref>) -> Option<Refspec>
+    for i in 0..refs.len()
+        if refs[i].name.as_view().eq(HEAD_NAME)
+            let branch: StrView = branch_name(@refs[i].symref_target)?
+            let text: String = branch_fetch_refspec(request.remote.name(), branch)
+            return match parse_refspec(text.as_view())
+                Ok(spec) => Some(spec)
+                Err(_) => None
+    None
+
+# The branch a symbolic ref's `target` names, without `refs/heads/`; None
+# when there is no target or it is not a branch.
+pub fn branch_name(target: @Option<String>) -> Option<StrView>
+    match target
+        Some(name) =>
+            let text: StrView = name.as_view()
+            if text.starts_with(HEADS_PREFIX) then Some(text.skip(HEADS_PREFIX.len)) else None
+        None => None
+
 # Connect to `url` and read what the server offers. Err(WrongHash) when
 # its object format is not this repository's.
 fn open_session<S: Stream>(
@@ -215,9 +260,11 @@ fn bring_objects<S: Stream>(
     var repo: Repo = open_db()?
     var wants: Vec<ObjectId> = vec_new<ObjectId>()
     for i in 0..fetched.len()
-        want_missing(@repo.objects, fetched[i].id, @&wants)?
+        match request.deepen
+            Some(_) => want_always(fetched[i].id, @&wants)
+            None => want_missing(@repo.objects, fetched[i].id, @&wants)?
     if wants.len() > 0
-        receive<S>(ctx, session, @&repo, @wants)?
+        receive<S>(ctx, session, @&repo, @wants, request.deepen)?
         repo = open_db()?
     if request.follow_tags
         follow_tags<S>(ctx, session, @&repo, refs, fetched)?
@@ -315,19 +362,30 @@ fn want_missing(store: @ObjectDb, id: ObjectId, wants: @&Vec<ObjectId>) -> Resul
             if present
                 return Ok(())
         Err(e) => return Err(FetchCmdError.Odb(e))
-    if not holds_id(wants, id)
-        wants.push(id)
+    want_always(id, wants)
     Ok(())
 
-# Negotiate `wants` against this repository's history, then receive the
-# pack, check it whole and install it.
+# Want `id` whether or not it is here: a deepening fetch asks for every tip,
+# as git's does, so the server walks back from each.
+fn want_always(id: ObjectId, wants: @&Vec<ObjectId>)
+    if not holds_id(wants, id)
+        wants.push(id)
+
+# Negotiate `wants` against this repository's history, deepened by
+# `deepen`, then receive the pack, check it whole, install it, and write
+# the shallow boundary the server answered.
 fn receive<S: Stream>(
     ctx: @RepoContext,
     session: @&Session<S>,
     repo: @&Repo,
-    wants: @Vec<ObjectId>
+    wants: @Vec<ObjectId>,
+    deepen: Option<Deepen>
 ) -> Result<(), FetchCmdError>
     var negotiation: Negotiation = Negotiation.new(span_from_vec<ObjectId>(wants))
+    let boundary: @ShallowSet = repo.objects.shallow()
+    negotiation.set_shallow(span_from_vec<ObjectId>(boundary.ids()), deepen)
+    if negotiation.is_shallow() and not session.server.supports("fetch", "shallow")
+        return Err(FetchCmdError.NoShallow)
     offer_history(repo, @&negotiation)?
     let options = FetchOptions {
         thin_pack: true, no_progress: true, include_tag: true, ofs_delta: true
@@ -338,11 +396,27 @@ fn receive<S: Stream>(
     ))?
     let pack_dir: String = path_join(ctx.git_dir(), PACK_DIR)
     match receive_pack(@received, pack_dir.as_view(), @repo.objects)
+        Ok(_) => pass
+        Err(e) => return Err(FetchCmdError.Receive(e))
+    update_boundary(ctx.git_dir(), boundary, negotiation.shallow_info())
+
+# Write `boundary` moved by what the server's shallow-info said, under
+# `git_dir`; nothing when it said nothing.
+fn update_boundary(
+    git_dir: StrView,
+    boundary: @ShallowSet,
+    info: @ShallowInfo
+) -> Result<(), FetchCmdError>
+    if info.is_empty()
+        return Ok(())
+    let shallow: [ObjectId] = span_from_vec<ObjectId>(@info.shallow)
+    let moved: ShallowSet = boundary.moved(shallow, span_from_vec<ObjectId>(@info.unshallow))
+    match moved.write(git_dir)
         Ok(_) => Ok(())
-        Err(e) => Err(FetchCmdError.Receive(e))
+        Err(e) => Err(FetchCmdError.Shallow(e))
 
 # Offer the commits this repository has, from every ref's tip back, as the
-# walk meets them, up to MAX_HAVES.
+# walk meets them, up to MAX_HAVES. The walk stops at the shallow boundary.
 fn offer_history(repo: @&Repo, negotiation: @&Negotiation) -> Result<(), FetchCmdError>
     let records: Vec<RefRecord> = match repo.refs.list()
         Ok(found) => found
@@ -359,6 +433,8 @@ fn offer_history(repo: @&Repo, negotiation: @&Negotiation) -> Result<(), FetchCm
         let id: ObjectId = queue[at]
         at += 1
         negotiation.offer(id)
+        if repo.objects.shallow().has(id)
+            continue
         let commit: CommitObject = match repo.commit(id, @&buf)
             Ok(value) => value
             Err(_) => continue
@@ -391,7 +467,7 @@ fn follow_tags<S: Stream>(
                 follow.push(r)
             None => pass
     if wants.len() > 0
-        receive<S>(ctx, session, repo, @wants)?
+        receive<S>(ctx, session, repo, @wants, None)?
     for i in 0..follow.len()
         let tag: @Ref = @refs[follow[i]]
         match tag.id
