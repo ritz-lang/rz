@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Drive /bin/deckard in a Harland shell over the serial console.
 
-    deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT CA_PORT BARE SRC -- QEMU_ARGV...
+    deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT BARE SRC -- QEMU_ARGV...
 
 Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt and netd's
 DHCP lease, then clones BARE, which `git http-backend` serves on the host's
 127.0.0.1 (the guest's 10.0.2.2 through slirp) over plain HTTP at HTTP_PORT
-and over TLS at TLS_PORT. The reference is git's own clone of the same
-server. Every command ends `; echo $?`, so each check reads deckard's exit
-code as well as what it printed:
+and over TLS at TLS_PORT, whose leaf names only git.corp.test. The guest
+dials git.corp.test, a name only its resolver knows (the boot script's DNS
+fixture through resolvd); OTHER_PORT is a TLS server whose leaf names
+another host. The reference is git's own clone of the same server. Every
+command ends `; echo $?`, so each check reads deckard's exit code as well
+as what it printed:
 
   clone over http                          0, every file's SHA-256 as git's,
                                            every symlink's target as git's
@@ -20,6 +23,8 @@ code as well as what it printed:
   clone over https, system roots only      128, unknown issuer (the throwaway CA)
   clone over https, http.sslCAInfo set     0, every file's SHA-256 as git's
   add, commit, push over https             as over http
+  clone from a leaf for another name       128, the host dialled named
+  clone from a name with no address        128, the name named
 
 The guest's author is the user.name and user.email of its own gitconfig.
 
@@ -44,7 +49,8 @@ from shell_session import (  # noqa: E402
     _listing, _ok,
 )
 
-HOST = "10.0.2.2"
+HOST = "git.corp.test"
+UNRESOLVABLE = "nxdomain.test"
 FILES_PER_COMMAND = 4
 DOC = "projects/deckard/docs/DESIGN.md"
 GUEST_NAME = "Harland Guest"
@@ -208,7 +214,7 @@ def git_refused_push(work: str, http_port: int) -> tuple[int, list[str]]:
 
 
 def deckard_checks(run, verdict, ports: tuple[int, int, int], bare: str, src: str, work: str) -> None:
-    http_port, tls_port, ca_port = ports
+    http_port, tls_port, other_port, ca_port = ports
     reference = os.path.join(work, "reference")
     git("clone", "-q", f"http://127.0.0.1:{http_port}/repo.git", reference)
     want = manifest(reference)
@@ -294,16 +300,26 @@ def deckard_checks(run, verdict, ports: tuple[int, int, int], bare: str, src: st
         "deckard push over verified https exits 0", lambda ls: _ends(ls, ["0"]))
     pushed_as_committed(verdict, bare, head, diff, "https")
 
+    run(f"deckard clone https://{HOST}:{other_port}/repo.git /tmp/elsewhere; echo $?",
+        "clone over https from a leaf for another name is refused naming the host (128)",
+        lambda ls: _ends(ls, [f"fatal: TLS: certificate does not match the host name '{HOST}'", "128"]))
+    run(f"deckard clone https://{UNRESOLVABLE}:{tls_port}/repo.git /tmp/nowhere; echo $?",
+        "clone from a name with no address is refused naming it (128)",
+        lambda ls: _ends(ls, [f"fatal: cannot resolve '{UNRESOLVABLE}': no address for this host", "128"]))
+    run("stat -c %N /tmp/elsewhere /tmp/nowhere; echo $?",
+        "the refused clones leave no directory",
+        lambda ls: ls[-1] != "0" and not any(l.startswith("'/tmp/") for l in ls))
+
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 9 or argv[7] != "--":
-        print("usage: deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT CA_PORT BARE SRC -- QEMU_ARGV...",
+    if len(argv) < 10 or argv[8] != "--":
+        print("usage: deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT BARE SRC -- QEMU_ARGV...",
               file=sys.stderr)
         return 2
     log_path, timeout = argv[0], float(argv[1])
-    ports = (int(argv[2]), int(argv[3]), int(argv[4]))
-    bare, src = argv[5], argv[6]
-    qemu = argv[8:]
+    ports = (int(argv[2]), int(argv[3]), int(argv[4]), int(argv[5]))
+    bare, src = argv[6], argv[7]
+    qemu = argv[9:]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
     sock_dir = tempfile.mkdtemp(prefix="rz_deckard_", dir=os.environ.get("SOCK_DIR", "/tmp"))
