@@ -6804,6 +6804,8 @@ out-of-range index and a value of another kind are all `None`):
 | `v.get_number()` | `fn() -> Option<i64>` | Number value |
 | `v.get_bool()` | `fn() -> Option<bool>` | Bool value |
 | `v.is_null()` | `fn() -> bool` | Is `Null` |
+| `v.is_array()` | `fn() -> bool` | Is an `Array`, empty or not |
+| `v.is_object()` | `fn() -> bool` | Is an `Object`, empty or not |
 | `v.items()` | `fn() -> Span<Json>` | Array elements; empty for any other value |
 | `v.members()` | `fn() -> Span<JsonMember>` | Object members in order; empty for any other value |
 | `v.array_len()` / `v.object_len()` | `fn() -> i64` | Element / member count; 0 for another kind |
