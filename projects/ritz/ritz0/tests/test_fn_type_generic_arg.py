@@ -6,6 +6,10 @@ mangled the fn type it passed to `Option$` / `Vec$` without its signature, so
 the field's type and the call through it disagreed and clang refused the IR.
 Each row calls the stored fn and exits with what it returned, so a lost
 signature shows as a refused compile and a wrong call as a wrong exit code.
+The `bare_*` rows store a fn returning the bare type parameter,
+`fn(Key) -> M`, whose spelling holds `M` inside its own component.
+The `move_only_*` rows return a move-only `M` out of a `match` on the call:
+the arm's binding takes the payload, so the match must not drop it too.
 """
 
 import pytest
@@ -45,10 +49,94 @@ fn fire_all<M>(n: @Node<M>, k: Key) -> Option<M>
         if answer.is_some()
             return answer
     None
+
+var DROPS: i64 = 0
+
+struct Tok
+    n: i64
+
+impl Drop for Tok
+    fn drop(self: @&Tok)
+        DROPS += 1
+
+fn token(k: Key) -> Option<Tok>
+    Some(Tok { n: k.code })
+
+fn fire_at<M>(n: @Node<M>, i: i64, k: Key) -> Option<M>
+    match (n.table[i])(k)
+        Some(m) => return Some(m)
+        None => pass
+    None
+
+fn triple(k: Key) -> i64
+    k.code * 3
+
+struct Pad<M>
+    one: Option<fn(Key) -> M>
+    all: Vec<fn(Key) -> M>
+
+fn pad<M>(h: fn(Key) -> M) -> Pad<M>
+    var p = Pad<M> { one: Some(h), all: vec_new<fn(Key) -> M>() }
+    p.all.push(h)
+    p
+
+fn pad_one<M>(p: @Pad<M>, k: Key) -> Option<M>
+    match p.one
+        Some(h) => Some(h(k))
+        None => None
+
+fn pad_at<M>(p: @Pad<M>, i: i64, k: Key) -> M
+    (p.all[i])(k)
+
+struct Pad2<M, G>
+    all: Vec<fn(Key) -> M>
+    tag: G
+
+fn pad2<M, G>(h: fn(Key) -> M, tag: G) -> Pad2<M, G>
+    var p = Pad2<M, G> { all: vec_new<fn(Key) -> M>(), tag: tag }
+    p.all.push(h)
+    p
+
+# The answer's code, plus 100 for each Tok dropped before it is read.
+fn tok_code(got: Option<Tok>) -> i32
+    let dropped: i64 = DROPS
+    match got
+        Some(t) => (t.n + dropped * 100) as i32
+        None => 1
 """
 
 # name -> (main's body, expected exit status)
 FORMS = {
+    # An `Option<fn(Key) -> M>` field, matched and called.
+    "bare_option": ("""\
+    let p = pad<i64>(triple)
+    pad_one<i64>(@p, Key { code: 4 }).unwrap_or(1) as i32
+""", 12),
+    # The same field in a struct of two type parameters.
+    "bare_vec_two_params": ("""\
+    let p = pad2<i64, i32>(triple, 1)
+    ((p.all[0])(Key { code: 6 }) + p.tag as i64) as i32
+""", 19),
+    # A `Vec<fn(Key) -> M>` field's element called.
+    "bare_vec": ("""\
+    let p = pad<i64>(triple)
+    pad_at<i64>(@p, 0, Key { code: 5 }) as i32
+""", 15),
+    # A Vec field's element called as a match scrutinee, its payload returned.
+    "move_only_vec_field": ("""\
+    var n = node<Tok>(None)
+    n.table.push(token)
+    tok_code(fire_at<Tok>(@n, 0, Key { code: 6 }))
+""", 6),
+    # The same through a Vec local.
+    "move_only_vec_local": ("""\
+    var v = vec_new<fn(Key) -> Option<Tok>>()
+    v.push(token)
+    let got: Option<Tok> = match (v[0])(Key { code: 8 })
+        Some(t) => Some(t)
+        None => None
+    tok_code(got)
+""", 8),
     # An `Option<fn ..>` local outside any generic, matched and called.
     "option_local": ("""\
     let o: Option<fn(Key) -> Option<i64>> = Some(double)
