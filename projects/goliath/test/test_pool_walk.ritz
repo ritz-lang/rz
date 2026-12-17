@@ -1,0 +1,463 @@
+# The pool walk (pool_check.ritz): stopped after any step and continued
+# by a fresh walk from its cursor, it visits every block the held states
+# hold exactly once and finds exactly what one walk to the end finds; a
+# rotted copy is reported once, by the step that reaches it; and a cursor
+# whose state, copy or spot is gone is refused by name.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_with_cap }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.chunk_map { ChunkMap }
+import goliath.txg { Groups, HELD_STATES }
+import goliath.uberblock { Uberblock }
+import goliath.pool { PoolError }
+import goliath.pool_mount { PoolDevices }
+import goliath.uberblock_ring { DeviceError }
+import goliath.pool_space { PoolSpace }
+import goliath.file_data { file_write, file_unlink }
+import goliath.file_records { extent_of }
+import goliath.directory { ROOT_INO, root_create, dir_mkdir, create }
+import goliath.names { SipNames }
+import goliath.reaper { NothingHeld, reap }
+import goliath.zil_record { LogOp, Made }
+import goliath.zil { IntentLog, log_run, log_sync, log_commit, log_replay }
+import goliath.pool_finding { Finding }
+import goliath.pool_check { pool_check, pool_walk }
+import goliath.pool_walk {
+    Held, PoolWalk, WalkCursor, WalkError, WalkStep, Reached, Spot, state_runs
+}
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.file_volume { owner, at, bytes_of }
+import test.support.sim_pool {
+    POOL_SECTORS, formatted_set, checks_clean, small_records, damage_copy
+}
+import test.support.gang_pool {
+    RECORD_128K, GANG_INO, records_128k, pool_write, pool_commit, fragmented, gang_edge
+}
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+type Walk = PoolWalk<SimLabels>
+
+const DIR_A: u64 = 20
+const DIR_B: u64 = 21
+const INLINE_INO: u64 = 22
+const RECORDS_INO: u64 = 23
+const LOGGED_INO: u64 = 30
+const INLINE_LEN: i64 = 100
+const RECORDS_LEN: i64 = 3 * 4096 + 100      # four records of SMALL_RECORDS
+const FIRST_EMPTY_INO: u64 = 100
+const EMPTY_FILES: i64 = 200             # enough items for more than one leaf
+const EVERYTHING: i64 = 1000000
+
+fn names() -> SipNames
+    SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
+
+[[test_helper]]
+fn group(log: @&IntentLog, g: @&Pool)
+    match log_commit(log, g)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the group commits"
+
+[[test_helper]]
+fn written(g: @&Pool, ino: u64, len: i64, seed: i64)
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(seed), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+# A pool on `devices` devices whose HELD_STATES held states share some
+# blocks and differ in others, the last committing no change, holding a
+# gang, a nested directory, an inline file, a file of several records and
+# a tree of more than one level, with a synced intent log tail no group
+# has committed.
+[[test_helper]]
+fn walked_pool(devices: i64) -> Pool
+    var g: Pool = fragmented(devices)
+    let gang: Vec<u8> = bytes_of(RECORD_128K, 3)
+    pool_write(@&g, GANG_INO, 0, @gang, records_128k())
+    assert gang_edge(@&g).hint.at.is_gang(), "the record is a gang"
+    for ino in 2..4
+        match file_unlink(@&g, ino as u64, at(4))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "unlink"
+    let h: SipNames = names()
+    let id: [16]u8 = g.device().pool_id()
+    var log: IntentLog = match log_replay(@&g, @h, id)
+        Ok(r) => r.log
+        Err(_) =>
+            assert false, "the log opens"
+            return g
+    group(@&log, @&g)
+    match reap(@&g, @NothingHeld {}, EVERYTHING)
+        Ok(r) =>
+            assert r.finished == 2, "both fillers reaped"
+        Err(_) =>
+            assert false, "reap"
+    for _ in 0..HELD_STATES
+        group(@&log, @&g)
+    assert root_create(@&g, @owner(), at(5)).is_ok(), "the root"
+    assert dir_mkdir(@&g, @h, ROOT_INO, "a", DIR_A, @owner(), at(5)).is_ok(), "a"
+    assert dir_mkdir(@&g, @h, DIR_A, "b", DIR_B, @owner(), at(5)).is_ok(), "a/b"
+    assert create(@&g, @h, DIR_B, "inline", INLINE_INO, @owner(), at(5)).is_ok(), "a/b/inline"
+    written(@&g, INLINE_INO, INLINE_LEN, 5)
+    for i in 0..EMPTY_FILES
+        var name: String = string_with_cap(8)
+        format_into(@&name, "e{i}")
+        let ino: u64 = FIRST_EMPTY_INO + i as u64
+        assert create(@&g, @h, DIR_A, name.as_view(), ino, @owner(), at(5)).is_ok(), "a/eN"
+    group(@&log, @&g)
+    assert create(@&g, @h, DIR_B, "records", RECORDS_INO, @owner(), at(6)).is_ok(), "a/b/records"
+    written(@&g, RECORDS_INO, RECORDS_LEN, 6)
+    group(@&log, @&g)
+    written(@&g, INLINE_INO, INLINE_LEN, 7)
+    group(@&log, @&g)
+    group(@&log, @&g)
+    let made: LogOp = LogOp.FileCreate(Made { ino: LOGGED_INO, owner: owner(), at: at(8) })
+    assert log_run(@&log, @&g, @h, @made).is_ok(), "the logged create runs"
+    assert log_sync(@&log, @&g).is_ok(), "the log syncs"
+    checks_clean(g.device().all())
+    g
+
+[[test_helper]]
+fn walk_from_start(devs: [SimLabels]) -> Walk
+    match pool_walk<SimLabels>(devs)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "the pool opens for a walk"
+            unreachable("the assert stops the test")
+
+# A fresh walk from the start over the states `like` walks.
+fn walk_like(devs: [SimLabels], like: @Walk) -> Walk
+    let map: @ChunkMap = @like.store.map
+    PoolWalk.new(devs, map.clone(), like.states.clone(), like.chunk_blocks, None, None)
+
+# A fresh walk over the states `like` walks, continued from `cursor`.
+[[test_helper]]
+fn walk_from(devs: [SimLabels], like: @Walk, cursor: @WalkCursor) -> Walk
+    var walk: Walk = walk_like(devs, like)
+    match walk.seek(cursor)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the walk continues from its cursor"
+    walk
+
+# What a walk in steps of `budget` found, and in which step.
+struct Walked
+    findings: Vec<Finding>
+    found_in: Vec<i64>          # the step of each finding
+    reached: Vec<Reached>
+    reached_in: Vec<i64>        # the step of each visit
+    steps: i64
+    visits: i64
+
+# Walk `devs` to the end in steps of `budget`; after every step, a fresh
+# walk continues from the cursor when `restart`.
+[[test_helper]]
+fn walk_in_steps(devs: [SimLabels], budget: i64, restart: bool) -> Walked
+    let first: Walk = walk_from_start(devs)
+    walk_states_in_steps(devs, @first, budget, restart)
+
+# `walk_in_steps` over the states `first` walks.
+[[test_helper]]
+fn walk_states_in_steps(devs: [SimLabels], first: @Walk, budget: i64, restart: bool) -> Walked
+    var out: Walked = Walked {
+        findings: vec_new<Finding>(),
+        found_in: vec_new<i64>(),
+        reached: vec_new<Reached>(),
+        reached_in: vec_new<i64>(),
+        steps: 0,
+        visits: 0,
+    }
+    var walk: Walk = walk_like(devs, first)
+    loop
+        let step: WalkStep = walk.step(budget)
+        assert step.visits <= budget, "a step stays in its budget"
+        for i in 0..step.findings.len()
+            out.findings.push(step.findings[i])
+            out.found_in.push(out.steps)
+        for i in 0..step.reached.len()
+            out.reached.push(step.reached[i])
+            out.reached_in.push(out.steps)
+        out.steps += 1
+        out.visits += step.visits
+        if step.cursor.is_end()
+            return out
+        assert step.visits == budget, "a step ends early only at the end"
+        if restart
+            walk = walk_from(devs, first, @step.cursor)
+
+fn same_visit(a: @Reached, b: @Reached) -> bool
+    match *a
+        Reached.Run(c, r) =>
+            match *b
+                Reached.Run(c2, r2) => c == c2 and r.start == r2.start and r.count == r2.count
+                Reached.Bitmap(_, _) => false
+        Reached.Bitmap(c, k) =>
+            match *b
+                Reached.Run(_, _) => false
+                Reached.Bitmap(c2, k2) => c == c2 and k == k2
+
+# True when `a` and `b` hold the same visits, each as often.
+fn same_visits(a: @Vec<Reached>, b: @Vec<Reached>) -> bool
+    if a.len() != b.len()
+        return false
+    var used: Vec<bool> = vec_new<bool>()
+    for _ in 0..b.len()
+        used.push(false)
+    for i in 0..a.len()
+        var matched: bool = false
+        for j in 0..b.len()
+            if not matched and not used[j] and same_visit(@a[i], @b[j])
+                used.set(j, true)
+                matched = true
+        if not matched
+            return false
+    true
+
+fn same_findings(a: @Vec<Finding>, b: @Vec<Finding>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if not a[i].message().as_view().eq(b[i].message().as_view())
+            return false
+    true
+
+fn visits_once(reached: @Vec<Reached>) -> bool
+    for i in 0..reached.len()
+        for j in i + 1..reached.len()
+            if same_visit(@reached[i], @reached[j])
+                return false
+    true
+
+# True when copy `c`'s runs in `reached` are the runs some held state of
+# `walk` holds, each state walked alone (`state_runs`).
+[[test_helper]]
+fn reaches_every_held_run(devs: [SimLabels], walk: @Walk, c: i64, reached: @Vec<Reached>) -> bool
+    var held: Held = Held.new()
+    var faults: Vec<Finding> = vec_new<Finding>()
+    for s in 0..walk.states.len()
+        state_runs<SimLabels>(devs, @walk.store.map, c, @walk.states[s], None, @&faults, @&held)
+    assert faults.len() == 0, "each state alone is clean"
+    var runs: i64 = 0
+    for i in 0..reached.len()
+        match reached[i]
+            Reached.Run(copy, r) =>
+                if copy == c
+                    runs += 1
+                    if not held.has(r.start)
+                        return false
+            Reached.Bitmap(_, _) => pass
+    runs == held.runs.len()
+
+[[test]]
+fn test_pool_walk_to_the_end_visits_each_held_block_once() -> i32
+    for devices in 1..3
+        var g: Pool = walked_pool(devices)
+        let devs: [SimLabels] = g.device().all()
+        let whole: Walked = walk_in_steps(devs, EVERYTHING, false)
+        assert whole.steps == 1, "one step"
+        assert whole.findings.len() == 0, "clean"
+        assert visits_once(@whole.reached), "no block twice"
+        let walk: Walk = walk_from_start(devs)
+        assert walk.states.len() as u64 == HELD_STATES, "several held states"
+        var bitmaps: i64 = 0
+        for c in 0..walk.store.map.max_copies()
+            assert reaches_every_held_run(devs, @walk, c, @whole.reached), "every held run, once"
+        for i in 0..whole.reached.len()
+            match whole.reached[i]
+                Reached.Bitmap(_, _) =>
+                    bitmaps += 1
+                Reached.Run(_, _) => pass
+        assert bitmaps > 0, "the bitmaps"
+        let spots: Spots = spots_stopped_at(devs)
+        assert spots.nodes > 0, "a tree of more than one level"
+        assert spots.items > 0, "records"
+        assert spots.logs > 0, "a log tail"
+    0
+
+# How often a walk in steps of one stops at each kind of spot.
+struct Spots
+    nodes: i64
+    items: i64
+    logs: i64
+
+fn spots_stopped_at(devs: [SimLabels]) -> Spots
+    var out: Spots = Spots { nodes: 0, items: 0, logs: 0 }
+    var walk: Walk = walk_from_start(devs)
+    loop
+        let step: WalkStep = walk.step(1)
+        match step.cursor.spot
+            Spot.Node(_) =>
+                out.nodes += 1
+            Spot.Item =>
+                out.items += 1
+            Spot.Log(_) =>
+                out.logs += 1
+            Spot.End => return out
+            _ => pass
+
+[[test]]
+fn test_pool_walk_continued_after_every_step_matches_one_walk() -> i32
+    for devices in 1..3
+        var g: Pool = walked_pool(devices)
+        let devs: [SimLabels] = g.device().all()
+        let whole: Walked = walk_in_steps(devs, EVERYTHING, false)
+        let ones: Walked = walk_in_steps(devs, 1, false)
+        assert ones.steps == whole.visits, "budget 1: a visit a step"
+        assert same_visits(@ones.reached, @whole.reached), "budget 1, one walk"
+        for budget in 1..whole.visits + 1
+            let parts: Walked = walk_in_steps(devs, budget, true)
+            assert parts.visits == whole.visits, "as many visits"
+            let full: i64 = (whole.visits + budget - 1) / budget
+            assert parts.steps == full, "every step full but the last"
+            assert same_visits(@parts.reached, @whole.reached), "the same blocks, each once"
+            assert same_findings(@parts.findings, @whole.findings), "the same findings"
+    0
+
+[[test]]
+fn test_pool_walk_reports_a_rotted_copy_once_in_the_step_that_reaches_it() -> i32
+    var g: Pool = walked_pool(2)
+    let devs: [SimLabels] = g.device().all()
+    let record: Laddr = match extent_of(@&g, RECORDS_INO, 1)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "record 1"
+                    return 1
+        Err(_) =>
+            assert false, "extent"
+            return 1
+    let map: ChunkMap = g.device().chunk_map()
+    damage_copy(devs, @map, 1, record, 7)
+    let checked: Vec<Finding> = match pool_check<SimLabels>(devs)
+        Ok(f) => f
+        Err(_) =>
+            assert false, "check reads the devices"
+            return 1
+    assert checked.len() == 1, "check finds the rot"
+    for budget in 1..4
+        let parts: Walked = walk_in_steps(devs, budget, true)
+        assert same_findings(@parts.findings, @checked), "reported once, as check reports it"
+        match parts.findings[0]
+            Finding.Record(d, found) =>
+                assert d == 1, "the rotted copy"
+                assert found.block == record.block, "the record"
+            _ =>
+                assert false, "a record finding"
+        var reached_there: bool = false
+        for i in 0..parts.reached.len()
+            match parts.reached[i]
+                Reached.Run(c, r) =>
+                    if c == 1 and r.start == record.block as i64
+                        reached_there = parts.reached_in[i] == parts.found_in[0]
+                Reached.Bitmap(_, _) => pass
+        assert reached_there, "in the step that reached it"
+    0
+
+# A state that commits no change shares its root, chunk table and log
+# with the state before it: a walk visits them once, as the newer state's.
+[[test]]
+fn test_pool_walk_visits_a_state_a_newer_one_shares_whole_once() -> i32
+    var g: Pool = walked_pool(1)
+    let devs: [SimLabels] = g.device().all()
+    let pool: Walk = walk_from_start(devs)
+    var newest: Vec<Uberblock> = vec_new<Uberblock>()
+    newest.push(pool.states[0])
+    var twins: Vec<Uberblock> = newest.clone()
+    var twin: Uberblock = pool.states[0]
+    twin.txg -= 1
+    twins.push(twin)
+    let map: @ChunkMap = @pool.store.map
+    let blocks: i64 = pool.chunk_blocks
+    let alone: Walk = PoolWalk.new(devs, map.clone(), newest, blocks, None, None)
+    let both: Walk = PoolWalk.new(devs, map.clone(), twins, blocks, None, None)
+    let once: Walked = walk_states_in_steps(devs, @alone, EVERYTHING, false)
+    for budget in 1..4
+        let parts: Walked = walk_states_in_steps(devs, @both, budget, true)
+        assert same_visits(@parts.reached, @once.reached), "the twin adds no visit"
+        assert parts.findings.len() == 0, "clean"
+    0
+
+# The cursor of a walk of `devs` stopped at its first visit of a tree item
+# or node below the root.
+[[test_helper]]
+fn cursor_in_tree(devs: [SimLabels]) -> WalkCursor
+    var walk: Walk = walk_from_start(devs)
+    loop
+        let step: WalkStep = walk.step(1)
+        assert not step.cursor.is_end(), "the tree has items to stop at"
+        match step.cursor.spot
+            Spot.Item => return step.cursor
+            Spot.Node(_) => return step.cursor
+            _ => pass
+
+[[test_helper]]
+fn refused(devs: [SimLabels], cursor: @WalkCursor) -> WalkError
+    var walk: Walk = walk_from_start(devs)
+    match walk.seek(cursor)
+        Ok(_) =>
+            assert false, "the cursor is refused"
+            WalkError.SpotGone
+        Err(why) => why
+
+[[test]]
+fn test_pool_walk_refuses_a_cursor_whose_state_copy_or_spot_is_gone() -> i32
+    var g: Pool = walked_pool(1)
+    let cursor: WalkCursor = cursor_in_tree(g.device().all())
+    var far: WalkCursor = cursor_in_tree(g.device().all())
+    far.copy = 7
+    match refused(g.device().all(), @far)
+        WalkError.CopyGone(c) =>
+            assert c == 7, "the copy named"
+        _ =>
+            assert false, "CopyGone"
+    var moved: WalkCursor = cursor_in_tree(g.device().all())
+    moved.key.push(0xff)
+    match refused(g.device().all(), @moved)
+        WalkError.SpotGone => pass
+        _ =>
+            assert false, "SpotGone"
+    for round in 0..HELD_STATES as i64
+        written(@&g, INLINE_INO, INLINE_LEN, 10 + round)
+        pool_commit(@&g)
+    match refused(g.device().all(), @cursor)
+        WalkError.StateGone(txg) =>
+            assert txg == cursor.txg, "the state named"
+        _ =>
+            assert false, "StateGone"
+    0
+
+[[test]]
+fn test_pool_walk_refuses_devices_it_cannot_walk() -> i32
+    var blank: Vec<SimLabels> = vec_new<SimLabels>()
+    blank.push(sim_labels(POOL_SECTORS))
+    match pool_walk<SimLabels>(span_from_vec<SimLabels>(@blank))
+        Ok(_) =>
+            assert false, "a blank device holds no pool"
+        Err(why) =>
+            match why
+                WalkError.NoState => pass
+                _ =>
+                    assert false, "NoState"
+    var devs: Vec<SimLabels> = formatted_set(1)
+    devs[0].sim.set_offline(true)
+    match pool_walk<SimLabels>(span_from_vec<SimLabels>(@devs))
+        Ok(_) =>
+            assert false, "nothing was read"
+        Err(why) =>
+            match why
+                WalkError.Pool(e) =>
+                    match e
+                        PoolError.Io(io) =>
+                            assert io == DeviceError.Offline, "the device is offline"
+                        _ =>
+                            assert false, "an i/o error"
+                _ =>
+                    assert false, "Pool"
+    0
