@@ -821,6 +821,8 @@ it is the compiler's, not for direct use.
 
 #### mapping
 
+**Module**: `ritzlib.mapping`
+
 `import ritzlib.mapping`: anonymous memory as a `Result`, the typed layer
 over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 `i32`). The `Span` from `mmap_anon` owns the mapping: pass it, whole, to
@@ -834,6 +836,8 @@ over `sys_mmap` / `sys_munmap` (which return `-errno` in a pointer and an
 
 #### file_mapping
 
+**Module**: `ritzlib.file_mapping`
+
 `import ritzlib.file_mapping`: a file's bytes mapped as a `Result`, apart
 from `mapping` so a program that maps only anonymous memory imports no
 `ritzlib.fd`. Release the `Span` with `mapping`'s `munmap`, or hold a
@@ -845,6 +849,10 @@ from `mapping` so a program that maps only anonymous memory imports no
 | `mmap_shared` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped shared and read-write (a memfd); `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
 | `map_read` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | `mmap_read`'s bytes owned by a `MappedFile`: `.bytes()` reads them, dropping it unmaps them. The form for callers outside ritzlib |
 | `MappedFile.release` | `fn(self: @MappedFile, start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
 
 ---
 
