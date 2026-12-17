@@ -1,0 +1,498 @@
+# Every operation's bound against what it really allocates: random
+# operation sequences over a pool of one device and over a Mirror(2), each
+# operation committed on its own so its blocks are its own, half the seeds
+# on a tree two levels taller than the namespace needs. On the other half
+# the items each operation changes are checked against the changes its
+# bound charges. A bound that is exceeded is a failing test, not a constant
+# to widen.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import goliath.ref { Laddr }
+import goliath.tree { Item }
+import goliath.inode { Inode, InodeKind }
+import goliath.names { SipNames }
+import goliath.directory {
+    ROOT_INO, root_create, create, dir_mkdir, dir_symlink, link, dir_unlink, dir_rmdir, dir_rename
+}
+import goliath.file_data {
+    Stamp, file_stat, file_write, file_truncate, inode_replace, symlink_write, truncate_drop_some
+}
+import goliath.file_records { FileError }
+import goliath.record { RecordSize }
+import goliath.reaper { next_intent }
+import goliath.damage { Damage, DamageWhy, damage_note, damage_list }
+import goliath.pool_space { Allocated }
+import goliath.txg { Groups }
+import goliath.reserve { Reserve, Bound, TreeChanges, write_records }
+import test.support.fuzz { fuzz_next }
+import test.support.sim_pool { formatted_set, opened, small_records, SMALL_RECORDS }
+import test.support.reserve_pool {
+    Pool, Op, OP_KINDS, Spent, sip, owner, reserve_of, committed_since, dir_ok, commit_ok,
+    items_of, changes_between, grown_to
+}
+
+# Random sequences run on each pool layout, and the operations of each.
+const SEEDS: i64 = 100
+const OPS_PER_SEED: i64 = 40
+
+# The records of a file a damage step marks damaged.
+const DAMAGED_RECORDS: i64 = 5
+
+# A name in the model: `name` is the decimal text of its number.
+struct Name
+    dir: u64
+    name: i64
+    ino: u64
+    kind: InodeKind
+
+# A random run over one pool: what the namespace holds, the worst cost seen
+# against each bound, and the stream that picks the next operation.
+struct Run
+    entries: Vec<Name>
+    next_ino: u64
+    next_name: i64
+    step: i64
+    rng: u64
+    seen: Vec<i64>              # per Op: times it ran and changed something
+    charged: Option<TreeChanges>    # the tree changes the last operation's bound charged
+    diffed: bool                # each operation's item changes are checked against its charge
+
+impl Run
+    fn new(seed: u64) -> Run
+        var seen: Vec<i64> = vec_zeroed<i64>(OP_KINDS)
+        Run {
+            entries: vec_new<Name>(),
+            next_ino: ROOT_INO + 1,
+            next_name: 0,
+            step: 1,
+            rng: seed,
+            seen: seen,
+            charged: None,
+            diffed: false,
+        }
+
+    fn below(self: @&Run, n: i64) -> i64
+        ((fuzz_next(@&self.rng) >> 33) % (n as u64)) as i64
+
+    fn stamp(self: @&Run) -> Stamp
+        self.step += 1
+        Stamp { time_ns: self.step * 1000, change: self.step as u64 }
+
+    fn take_ino(self: @&Run) -> u64
+        let ino: u64 = self.next_ino
+        self.next_ino += 1
+        ino
+
+    fn take_name(self: @&Run) -> i64
+        self.next_name += 1
+        self.next_name
+
+    # A random directory: the root or one the model holds.
+    fn any_dir(self: @&Run) -> u64
+        var dirs: Vec<u64> = vec_new<u64>()
+        dirs.push(ROOT_INO)
+        for i in 0..self.entries.len()
+            match self.entries[i].kind
+                InodeKind.Directory => dirs.push(self.entries[i].ino)
+                _ => pass
+        dirs[self.below(dirs.len())]
+
+    # The index of a random entry whose kind `want` accepts, if any.
+    fn any_entry(self: @&Run, want: Want) -> Option<i64>
+        var picks: Vec<i64> = vec_new<i64>()
+        for i in 0..self.entries.len()
+            let name: @Name = @self.entries[i]
+            if want.takes(name.kind) and (not want.empty or self.is_empty(name.ino))
+                picks.push(i)
+        if picks.len() == 0
+            return None
+        Some(picks[self.below(picks.len())])
+
+    fn is_empty(self: @Run, dir: u64) -> bool
+        for i in 0..self.entries.len()
+            if self.entries[i].dir == dir
+                return false
+        true
+
+    # Note the cost of one operation of `kind` against its bound.
+    [[test_helper]]
+    fn note(self: @&Run, kind: Op, spent: @Spent, charge: Charge)
+        let bound: Bound = charge.bound
+        let changes: TreeChanges = charge.changes
+        let commit_bound: i64 = charge.commit
+        assert spent.meta <= bound.meta, "an operation's nodes stay in their bound"
+        assert spent.data <= bound.data, "an operation's records stay in their bound"
+        self.charged = Some(changes)
+        assert spent.commit <= commit_bound, "a commit's own writes stay in their bound"
+        assert spent.log == 0, "an operation without a log writes no log block"
+        if spent.op() > 0
+            self.seen.set(kind as i64, self.seen[kind as i64] + 1)
+
+# What an operation's bound charges: its blocks, its tree changes, and its
+# commit's own blocks.
+struct Charge
+    bound: Bound
+    changes: TreeChanges
+    commit: i64
+
+fn charge(r: @Reserve, bound: Bound, changes: TreeChanges) -> Charge
+    Charge { bound: bound, changes: changes, commit: r.commit() }
+
+# Which entries an operation may pick.
+struct Want
+    files: bool                 # files and symbolic links
+    dirs: bool
+    empty: bool                 # only directories the model holds nothing in
+
+impl Want
+    fn takes(self: @Want, kind: InodeKind) -> bool
+        match kind
+            InodeKind.Directory => self.dirs
+            InodeKind.File | InodeKind.Symlink => self.files
+
+fn files() -> Want
+    Want { files: true, dirs: false, empty: false }
+
+fn empty_dirs() -> Want
+    Want { files: false, dirs: true, empty: true }
+
+fn anything() -> Want
+    Want { files: true, dirs: true, empty: false }
+
+# A random regular file of the model, if there is one.
+fn any_file(run: @&Run) -> Option<u64>
+    var picks: Vec<u64> = vec_new<u64>()
+    for i in 0..run.entries.len()
+        match run.entries[i].kind
+            InodeKind.File => picks.push(run.entries[i].ino)
+            _ => pass
+    if picks.len() == 0
+        return None
+    Some(picks[run.below(picks.len())])
+
+# Make a new entry of `kind` in a random directory, with the bound for it.
+[[test_helper]]
+fn run_make(run: @&Run, g: @&Pool, kind: Op)
+    let names: SipNames = sip()
+    let dir: u64 = run.any_dir()
+    let name: i64 = run.take_name()
+    let text: String = String.from_i64(name)
+    let ino: u64 = run.take_ino()
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    var made: InodeKind = InodeKind.File
+    var bound: Bound = r.create()
+    var changes: TreeChanges = TreeChanges.create()
+    match kind
+        Op.Mkdir =>
+            dir_ok(dir_mkdir(g, @names, dir, text.as_view(), ino, @owner(), at))
+            made = InodeKind.Directory
+            bound = r.mkdir()
+        Op.Symlink =>
+            dir_ok(dir_symlink(g, @names, dir, text.as_view(), ino, @owner(), at))
+            var target: Vec<u8> = vec_zeroed<u8>(1 + run.below(200))
+            match symlink_write(g, ino, target[0..target.len()], at)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the target is stored"
+            made = InodeKind.Symlink
+            bound = r.symlink()
+            changes = TreeChanges.symlink()
+        _ =>
+            dir_ok(create(g, @names, dir, text.as_view(), ino, @owner(), at))
+            bound = r.create()
+    run.entries.push(Name { dir: dir, name: name, ino: ino, kind: made })
+    run.note(kind, @committed_since(g, @before), charge(@r, bound, changes))
+
+# A second name for a random file.
+[[test_helper]]
+fn run_link(run: @&Run, g: @&Pool)
+    let i: i64 = match run.any_entry(files())
+        Some(found) => found
+        None => return
+    let target: Name = run.entries[i]
+    let dir: u64 = run.any_dir()
+    let name: i64 = run.take_name()
+    let text: String = String.from_i64(name)
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    dir_ok(link(g, @sip(), dir, text.as_view(), target.ino, at))
+    run.entries.push(Name { dir: dir, name: name, ino: target.ino, kind: target.kind })
+    run.note(Op.Link, @committed_since(g, @before), charge(@r, r.link(), TreeChanges.link()))
+
+# Drop a random file's name, or a random empty directory.
+[[test_helper]]
+fn run_drop(run: @&Run, g: @&Pool, kind: Op)
+    let want: Want = match kind
+        Op.Rmdir => empty_dirs()
+        _ => files()
+    let i: i64 = match run.any_entry(want)
+        Some(found) => found
+        None => return
+    let gone: Name = run.entries.remove(i)
+    let text: String = String.from_i64(gone.name)
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    var bound: Bound = r.unlink()
+    var changes: TreeChanges = TreeChanges.unlink()
+    match kind
+        Op.Rmdir =>
+            dir_ok(dir_rmdir(g, @sip(), gone.dir, text.as_view(), at))
+            bound = r.rmdir()
+            changes = TreeChanges.rmdir()
+        _ =>
+            dir_ok(dir_unlink(g, @sip(), gone.dir, text.as_view(), at))
+    run.note(kind, @committed_since(g, @before), charge(@r, bound, changes))
+
+# Move a random entry to a new name (Rename), or a random file over another
+# (RenameOver).
+[[test_helper]]
+fn run_rename(run: @&Run, g: @&Pool, kind: Op)
+    let over: bool = kind == Op.RenameOver
+    let i: i64 = match run.any_entry(anything())
+        Some(found) => found
+        None => return
+    let moving: Name = run.entries[i]
+    var victim: Option<i64> = None
+    if over
+        match moving.kind
+            InodeKind.Directory => return
+            _ => pass
+        match run.any_entry(files())
+            Some(v) =>
+                if run.entries[v].ino == moving.ino
+                    return
+                victim = Some(v)
+            None => return
+    var to_dir: u64 = moving.dir
+    var to_name: i64 = 0
+    match victim
+        Some(v) =>
+            to_dir = run.entries[v].dir
+            to_name = run.entries[v].name
+        None =>
+            match moving.kind
+                InodeKind.Directory => pass
+                _ => to_dir = run.any_dir()
+            to_name = run.take_name()
+    let from_text: String = String.from_i64(moving.name)
+    let to_text: String = String.from_i64(to_name)
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    let from: StrView = from_text.as_view()
+    dir_ok(dir_rename(g, @sip(), moving.dir, from, to_dir, to_text.as_view(), at))
+    run.entries.set(i, Name { dir: to_dir, name: to_name, ino: moving.ino, kind: moving.kind })
+    match victim
+        Some(v) => run.entries.remove(v)
+        None => pass
+    let spent: Spent = committed_since(g, @before)
+    if over
+        run.note(kind, @spent, charge(@r, r.rename_over(), TreeChanges.rename_over()))
+    else
+        run.note(kind, @spent, charge(@r, r.rename(), TreeChanges.rename()))
+
+# New times on a random inode.
+[[test_helper]]
+fn run_setattr(run: @&Run, g: @&Pool)
+    let i: i64 = match run.any_entry(anything())
+        Some(found) => found
+        None => return
+    let ino: u64 = run.entries[i].ino
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    var node: Inode = match file_stat(g, ino)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "stat"
+            return
+    node.mtime_ns = at.time_ns
+    node.change = at.change
+    match inode_replace(g, ino, @node)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "setattr"
+    let spent: Spent = committed_since(g, @before)
+    run.note(Op.SetAttr, @spent, charge(@r, r.setattr(), TreeChanges.setattr()))
+
+# Bytes at a random offset of a random file: within its inline bytes, across
+# records, past its end. A write a pending cut refuses changes nothing.
+[[test_helper]]
+fn run_write(run: @&Run, g: @&Pool)
+    let ino: u64 = match any_file(run)
+        Some(found) => found
+        None => return
+    let off: i64 = run.below(4 * SMALL_RECORDS)
+    let len: i64 = 1 + run.below(3 * SMALL_RECORDS)
+    var bytes: Vec<u8> = vec_zeroed<u8>(len)
+    for b in 0..len
+        bytes.set(b, (run.below(255) + 1) as u8)
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    let records: RecordSize = small_records()
+    let _wrote: Result<(), FileError> = file_write(g, ino, off as u64, bytes[0..len], at, records)
+    let changes: TreeChanges = TreeChanges.write(write_records(off, len, SMALL_RECORDS))
+    let bound: Bound = r.write(off, len, SMALL_RECORDS)
+    run.note(Op.Write, @committed_since(g, @before), charge(@r, bound, changes))
+
+# Cut or grow a random file to a random size.
+[[test_helper]]
+fn run_truncate(run: @&Run, g: @&Pool)
+    let ino: u64 = match any_file(run)
+        Some(found) => found
+        None => return
+    let size: i64 = run.below(5 * SMALL_RECORDS)
+    let past: u64 = ((size + SMALL_RECORDS - 1) / SMALL_RECORDS) as u64
+    let damaged: i64 = damaged_records(g, ino, past)
+    let at: Stamp = run.stamp()
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    let _cut: Result<(), FileError> = file_truncate(g, ino, size as u64, at, small_records())
+    let changes: TreeChanges = TreeChanges.truncate(damaged)
+    let bound: Bound = r.truncate(SMALL_RECORDS, damaged)
+    run.note(Op.Truncate, @committed_since(g, @before), charge(@r, bound, changes))
+
+# Damage records for the first records of a random file, committed, so that
+# later writes, cuts and drops clear them.
+[[test_helper]]
+fn run_damage(run: @&Run, g: @&Pool)
+    let ino: u64 = match any_file(run)
+        Some(found) => found
+        None => return
+    for index in 0..DAMAGED_RECORDS
+        let d: Damage = Damage {
+            ino: ino,
+            index: index as u64,
+            offset: (index * SMALL_RECORDS) as u64,
+            at: Laddr { block: 0 },
+            txg: 1,
+            why: DamageWhy.Mismatch,
+        }
+        match damage_note(g, @d)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the damage record goes in"
+    commit_ok(g)
+
+# The damage records of file `ino` from record `from` on.
+[[test_helper]]
+fn damaged_records(g: @&Pool, ino: u64, from: u64) -> i64
+    var n: i64 = 0
+    match damage_list(g)
+        Ok(all) =>
+            for i in 0..all.len()
+                if all[i].ino == ino and all[i].index >= from
+                    n += 1
+        Err(_) =>
+            assert false, "the damage records read"
+    n
+
+# One step of the first pending truncate's drop, a random budget of records.
+[[test_helper]]
+fn run_truncate_step(run: @&Run, g: @&Pool)
+    let ino: u64 = match next_intent(g, 0)
+        Ok(found) =>
+            match found
+                Some(i) => i
+                None => return
+        Err(_) =>
+            assert false, "the intents read"
+            return
+    let budget: i64 = 1 + run.below(3)
+    let r: Reserve = reserve_of(g)
+    let before: Allocated = g.space().allocated()
+    match truncate_drop_some(g, ino, budget)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the drop runs"
+    let changes: TreeChanges = TreeChanges.truncate_step(budget)
+    let bound: Bound = r.truncate_step(budget)
+    run.note(Op.TruncateStep, @committed_since(g, @before), charge(@r, bound, changes))
+
+# One random operation; on a run that diffs, its item changes checked
+# against those its bound charged.
+[[test_helper]]
+fn run_one(run: @&Run, g: @&Pool)
+    run.charged = None
+    var before: Vec<Item> = vec_new<Item>()
+    if run.diffed
+        before = items_of(g)
+    run_op(run, g)
+    if not run.diffed
+        return
+    match run.charged
+        Some(charged) =>
+            let after: Vec<Item> = items_of(g)
+            let made: TreeChanges = changes_between(@before, @after)
+            assert made.within(@charged), "an operation changes no more items than it is charged"
+        None => pass
+
+[[test_helper]]
+fn run_op(run: @&Run, g: @&Pool)
+    let pick: i64 = run.below(OP_KINDS + 1)
+    if pick == OP_KINDS
+        run_damage(run, g)
+        return
+    match Op.from(pick as u8)
+        Some(op) =>
+            match op
+                Op.Create | Op.Mkdir | Op.Symlink => run_make(run, g, op)
+                Op.Link => run_link(run, g)
+                Op.Unlink | Op.Rmdir => run_drop(run, g, op)
+                Op.Rename | Op.RenameOver => run_rename(run, g, op)
+                Op.SetAttr => run_setattr(run, g)
+                Op.Write => run_write(run, g)
+                Op.Truncate => run_truncate(run, g)
+                Op.TruncateStep => run_truncate_step(run, g)
+        None => unreachable("below OP_KINDS")
+
+# A pool on `devices` devices with its root directory, for seed `seed`: half
+# the seeds on a tree two levels taller than the namespace needs.
+[[test_helper]]
+fn pool_for(devices: i64, seed: i64) -> Pool
+    var g: Pool = opened(formatted_set(devices))
+    match root_create(@&g, @owner(), Stamp { time_ns: 0, change: 0 })
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the root directory"
+    if seed % 2 == 1
+        grown_to(@&g, 2)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    g
+
+# Every operation on `devices` devices, SEEDS random sequences.
+[[test_helper]]
+fn property_on(devices: i64)
+    var total: Run = Run.new(0)
+    for seed in 0..SEEDS
+        var g: Pool = pool_for(devices, seed)
+        var run: Run = Run.new(seed as u64 *% 0x9E3779B97F4A7C15 +% 1)
+        run.diffed = seed % 2 == 0
+        for _ in 0..OPS_PER_SEED
+            run_one(@&run, @&g)
+        for k in 0..OP_KINDS
+            total.seen.set(k, total.seen[k] + run.seen[k])
+    for k in 0..OP_KINDS
+        assert total.seen[k] > 0, "every operation ran"
+
+[[test]]
+fn test_reserve_bounds_every_operation_on_one_device() -> i32
+    property_on(1)
+    0
+
+[[test]]
+fn test_reserve_bounds_every_operation_on_a_mirror() -> i32
+    property_on(2)
+    0
