@@ -1,15 +1,21 @@
 # app: jamz's main window, an Iris app laid out after Winamp's: a display
 # with the clock, the visualiser and the scrolling title; the seek bar; the
-# transport buttons beside the volume bar; then the playlist.
+# transport buttons, the volume bar, shuffle and repeat; then the playlist,
+# whose selected row Enter plays, Delete removes and Alt+Up or Alt+Down
+# moves.
 #
 # The app owns the Player and the Deck. A control's message goes through
 # the deck to the Player, so the audio follows it at once. Its host sends
 # Pump as often as the sink needs topping up and Scroll at the title's own
-# rate, so the audio never waits for a frame. The deck plays into a
-# ScopeSink in front of the host's sink, and the visualiser shows its bars.
+# rate, so the audio never waits for a frame, and Tick with the time that
+# has passed: the app reads no clock of its own, so a test sets the shuffle
+# seed and the double-click's timing. The deck plays into a ScopeSink in
+# front of the host's sink, and the visualiser shows its bars.
+import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms, duration_ns }
 
 import hda_abi.pcm { PCM_RATE }
 import iris.core.geom { Length }
@@ -22,6 +28,7 @@ import iris.ui.window { Window, rows_around }
 import jamz.deck { Deck, DeckError, Pumped }
 import jamz.face { clock, marquee, remaining }
 import jamz.player { Msg, Player }
+import jamz.playlist { RepeatMode }
 import jamz.scope { ScopeSink, SCOPE_LEVELS }
 import jamz.sink { PcmSink }
 import jamz.source { SourceError, TrackOpener, TrackSource }
@@ -33,6 +40,9 @@ pub const SEEK_STEPS: i64 = 20
 pub const SEEK_STEP_SECONDS: i64 = 5
 # Percent per volume bar segment, and per Up or Down.
 pub const VOLUME_STEP: i64 = 10
+# The longest a second click on a playlist row may follow the first and
+# still play it.
+pub const DOUBLE_CLICK_MS: i64 = 500
 
 const SCOPE_BARS: i64 = 16
 const BAR_WIDTH: f32 = 4.0
@@ -47,6 +57,8 @@ const KEY_PLAY: u8 = 'x'
 const KEY_PAUSE: u8 = 'c'
 const KEY_STOP: u8 = 'v'
 const KEY_NEXT: u8 = 'b'
+const KEY_SHUFFLE: u8 = 's'
+const KEY_REPEAT: u8 = 'r'
 
 # What the window's controls and its host ask of it.
 pub enum Action
@@ -54,6 +66,13 @@ pub enum Action
     SeekTo(i64)                 # a seek bar step, 0 until SEEK_STEPS
     SeekBy(i64)                 # seconds on, or back when negative
     VolumeBy(i64)               # percent up, or down when negative
+    ToggleShuffle               # shuffle, seeded by the clock; or list order again
+    CycleRepeat                 # repeat off, then all, then one, then off
+    ClickRow(i64)               # select the row; a double-click plays it
+    PlaySelected
+    RemoveSelected
+    MoveSelected(i64)           # rows down, or up when negative
+    Tick(Duration)              # the time passed since the last Tick
     Pump                        # give the sink audio until it refuses more
     Scroll                      # move the title on a character
     Close
@@ -65,6 +84,20 @@ pub struct JamzApp<S, O, K>
     scrolled: i64               # characters the title has scrolled
     fault: Option<String>       # why the last control or pump failed
     ended: bool                 # the playlist played out, and no control since
+    selected: Option<i64>       # the playlist row the editing keys act on
+    clicked: Option<RowClick>   # the last click that only selected, for a double-click
+    clock: Duration             # the time every Tick has added up to
+
+# A click on a playlist row: which, and when by the app's clock.
+struct RowClick
+    row: i64
+    at: Duration
+
+impl RowClick
+    # True when a click on `row` at `now` makes this one a double-click.
+    fn doubled_by(self: @RowClick, row: i64, now: Duration) -> bool
+        let since: i64 = now.as_nanos() - self.at.as_nanos()
+        row == self.row and since <= duration_ms(DOUBLE_CLICK_MS).as_nanos()
 
 impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
     # A window on `player`, stopped, playing through `opener` into `sink`
@@ -76,11 +109,18 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
             scrolled: 0,
             fault: None,
             ended: false,
+            selected: None,
+            clicked: None,
+            clock: duration_ns(0),
         }
 
     # The playlist, transport and volume the window shows.
     pub fn player(self: @JamzApp<S, O, K>) -> @Player
         @self.player
+
+    # The time every Tick has added up to.
+    pub fn clock(self: @JamzApp<S, O, K>) -> Duration
+        self.clock
 
     # The sink the audio goes to.
     pub fn sink(self: @JamzApp<S, O, K>) -> @K
@@ -128,6 +168,65 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
         match self.deck.send(@&self.player, msg)
             Ok(_) => self.fault = None
             Err(e) => self.fault = Some(fault_text(self.current_title(), e))
+
+    # Play order shuffled by the clock, or back in list order.
+    fn toggle_shuffle(self: @&JamzApp<S, O, K>)
+        if self.player.playlist.is_shuffled()
+            self.control(Msg.Unshuffle)
+        else
+            self.control(Msg.Shuffle(self.clock.as_nanos() as u64))
+
+    fn cycle_repeat(self: @&JamzApp<S, O, K>)
+        let next: RepeatMode = match self.player.playlist.repeat()
+            Off => RepeatMode.All
+            All => RepeatMode.One
+            One => RepeatMode.Off
+        self.control(Msg.SetRepeat(next))
+
+    # Selects `row`, or plays it when this click follows one on it by no
+    # more than DOUBLE_CLICK_MS.
+    fn click_row(self: @&JamzApp<S, O, K>, row: i64)
+        let double: bool = match self.clicked
+            Some(first) => first.doubled_by(row, self.clock)
+            None => false
+        self.selected = Some(row)
+        if double
+            self.clicked = None
+            self.play_selected()
+        else
+            self.clicked = Some(RowClick { row: row, at: self.clock })
+
+    # Makes the selected track current and plays it from its start.
+    fn play_selected(self: @&JamzApp<S, O, K>)
+        let row: i64 = match self.selected
+            Some(r) => r
+            None => return
+        self.control(Msg.Select(row))
+        self.control(Msg.Play)
+
+    # Removes the selected track; the row that takes its place, or the one
+    # above at the end, is selected then.
+    fn remove_selected(self: @&JamzApp<S, O, K>)
+        let row: i64 = match self.selected
+            Some(r) => r
+            None => return
+        self.control(Msg.Remove(row))
+        let left: i64 = self.player.playlist.len()
+        self.selected = if left == 0 then None else Some(int_min(row, left - 1))
+        self.clicked = None
+
+    # Moves the selected track `by` rows, and the selection with it; a move
+    # past either end of the list does nothing.
+    fn move_selected(self: @&JamzApp<S, O, K>, by: i64)
+        let row: i64 = match self.selected
+            Some(r) => r
+            None => return
+        let to: i64 = row + by
+        if to < 0 or to >= self.player.playlist.len()
+            return
+        self.control(Msg.Move { from: row, to: to })
+        self.selected = Some(to)
+        self.clicked = None
 
     # Pumps until the sink refuses a block or the deck has nothing to give.
     # A playlist that runs out on the way has ended.
@@ -202,15 +301,49 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> JamzApp<S, O, K>
                 let level: i64 = (step + 1) * VOLUME_STEP
                 segment(level <= percent, Action.Control(Msg.SetVolume(level)))
 
-    # The tracks around the current one, it highlighted.
+    # Lit while the play order is a shuffle.
+    fn shuffle_button(self: @JamzApp<S, O, K>) -> Node<Action>
+        control_button("shuf", "Shuffle", Action.ToggleShuffle)
+            .selected(self.player.playlist.is_shuffled())
+
+    # Lit while anything repeats; it says which.
+    fn repeat_button(self: @JamzApp<S, O, K>) -> Node<Action>
+        let shown: StrView = match self.player.playlist.repeat()
+            Off | All => "rep"
+            One => "rep 1"
+        let on: bool = match self.player.playlist.repeat()
+            Off => false
+            All | One => true
+        control_button(shown, "Repeat", Action.CycleRepeat).selected(on)
+
+    # The tracks around the current one, it in strong ink and the selected
+    # row filled.
     fn playlist_pane(self: @JamzApp<S, O, K>) -> Node<Action>
         let current: i64 = self.player.playlist.current().unwrap_or(-1)
         let shown: Window = rows_around(self.player.playlist.len(), current, PLAYLIST_ROWS)
         column<Action>().surface(Surface.Sunken).pad(Space.S).grow(1.0)
             for i in shown.first..(shown.first + shown.count)
-                match self.player.playlist.track(i)
-                    Some(track) => playlist_row(track.title(), i, i == current)
-                    None => unreachable("rows_around keeps inside the playlist")
+                self.playlist_row(i)
+
+    # Playlist row `index`, numbered from 1 as Winamp numbers it.
+    fn playlist_row(self: @JamzApp<S, O, K>, index: i64) -> Node<Action>
+        let title: StrView = match self.player.playlist.track(index)
+            Some(track) => track.title()
+            None => unreachable("rows_around keeps inside the playlist")
+        let playing: bool = match self.player.playlist.current()
+            Some(c) => c == index
+            None => false
+        let selected: bool = match self.selected
+            Some(s) => s == index
+            None => false
+        var name: String = string_new()
+        format_into(@&name, "{index + 1}. {title}")
+        text<Action>(name.as_view())
+            .key(index)
+            .role(Role.Choice)
+            .selected(selected)
+            .tone(if playing then Tone.Strong else Tone.Normal)
+            .on_click(Action.ClickRow(index))
 
 impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O, K>
     fn view(self: @JamzApp<S, O, K>) -> Node<Action>
@@ -222,16 +355,18 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
             .on_key(window_keys)
             row<Action>().gap(Space.S)
                 text<Action>("jamz").tone(Tone.Muted).grow(1.0)
-                button<Action>("x", Action.Close).label("Close")
+                control_button("x", "Close", Action.Close)
             self.display()
             self.seek_bar()
             row<Action>().gap(Space.S).align(Align.Center)
-                button<Action>("|<", Action.Control(Msg.Prev)).label("Previous")
-                button<Action>(">", Action.Control(Msg.Play)).label("Play")
-                button<Action>("||", Action.Control(Msg.Pause)).label("Pause")
-                button<Action>("[]", Action.Control(Msg.Stop)).label("Stop")
-                button<Action>(">|", Action.Control(Msg.Next)).label("Next")
+                control_button("|<", "Previous", Action.Control(Msg.Prev))
+                control_button(">", "Play", Action.Control(Msg.Play))
+                control_button("||", "Pause", Action.Control(Msg.Pause))
+                control_button("[]", "Stop", Action.Control(Msg.Stop))
+                control_button(">|", "Next", Action.Control(Msg.Next))
                 self.volume_bar()
+                self.shuffle_button()
+                self.repeat_button()
             self.playlist_pane()
             match self.fault
                 Some(why) => text<Action>(why.as_view()).role(Role.Status).tone(Tone.Danger)
@@ -244,6 +379,14 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
             SeekTo(step) => self.control(Msg.Seek(transport.duration * step / SEEK_STEPS))
             SeekBy(seconds) => self.control(Msg.Seek(transport.position + seconds * PCM_RATE))
             VolumeBy(change) => self.control(Msg.SetVolume(self.player.volume.percent() + change))
+            ToggleShuffle => self.toggle_shuffle()
+            CycleRepeat => self.cycle_repeat()
+            ClickRow(row) => self.click_row(row)
+            PlaySelected => self.play_selected()
+            RemoveSelected => self.remove_selected()
+            MoveSelected(by) => self.move_selected(by)
+            Tick(passed) =>
+                self.clock = duration_ns(self.clock.as_nanos() + passed.as_nanos())
             Pump => self.pump()
             Scroll =>
                 self.scrolled += 1
@@ -260,6 +403,11 @@ impl<S: TrackSource, O: TrackOpener<S>, K: PcmSink> App<Action> for JamzApp<S, O
     fn on_close(self: @JamzApp<S, O, K>) -> Option<Action>
         None
 
+# A button showing `face`, named `name`. It never takes focus, so Enter
+# and the other keys always reach the window's own.
+fn control_button(face: StrView, name: StrView, pressed: Action) -> Node<Action>
+    button<Action>(face, pressed).label(name).unfocusable()
+
 # One clickable segment of a slider, filled when `lit`.
 fn segment(lit: bool, pressed: Action) -> Node<Action>
     spacer<Action>(1.0)
@@ -267,31 +415,24 @@ fn segment(lit: bool, pressed: Action) -> Node<Action>
         .surface(if lit then Surface.Selected else Surface.Raised)
         .on_click(pressed)
 
-# Playlist row `index`, numbered from 1 as Winamp numbers it.
-fn playlist_row(title: StrView, index: i64, current: bool) -> Node<Action>
-    var name: String = string_new()
-    format_into(@&name, "{index + 1}. {title}")
-    row<Action>()
-        .key(index)
-        .role(Role.Choice)
-        .label(name.as_view())
-        .selected(current)
-        .on_click(Action.Control(Msg.Select(index)))
-        text<Action>(name.as_view()).tone(if current then Tone.Strong else Tone.Normal)
-
 # The arrows seek and set the volume, Escape closes, and Winamp's z x c v b
-# are previous, play, pause, stop and next.
+# are previous, play, pause, stop and next, s shuffle and r repeat. Enter
+# plays the selected row, Delete removes it and Alt+Up or Alt+Down moves it.
 fn window_keys(key: Key) -> Option<Action>
     match key
         Left => Some(Action.SeekBy(-SEEK_STEP_SECONDS))
         Right => Some(Action.SeekBy(SEEK_STEP_SECONDS))
         Up => Some(Action.VolumeBy(VOLUME_STEP))
         Down => Some(Action.VolumeBy(-VOLUME_STEP))
+        AltUp => Some(Action.MoveSelected(-1))
+        AltDown => Some(Action.MoveSelected(1))
+        Enter => Some(Action.PlaySelected)
+        Delete => Some(Action.RemoveSelected)
         Escape => Some(Action.Close)
-        Char(c) => transport_key(c)
+        Char(c) => letter_key(c)
         _ => None
 
-fn transport_key(c: u32) -> Option<Action>
+fn letter_key(c: u32) -> Option<Action>
     if c == KEY_PREV as u32
         return Some(Action.Control(Msg.Prev))
     if c == KEY_PLAY as u32
@@ -302,6 +443,10 @@ fn transport_key(c: u32) -> Option<Action>
         return Some(Action.Control(Msg.Stop))
     if c == KEY_NEXT as u32
         return Some(Action.Control(Msg.Next))
+    if c == KEY_SHUFFLE as u32
+        return Some(Action.ToggleShuffle)
+    if c == KEY_REPEAT as u32
+        return Some(Action.CycleRepeat)
     None
 
 # What the window says when the deck fails on the track titled `title`.
