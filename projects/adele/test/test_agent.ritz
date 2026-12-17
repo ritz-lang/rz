@@ -1,0 +1,453 @@
+# The shipped `adele agent` against a local TLS peer and steven --scripted.
+#
+# A known chat sentence goes in. That sentence is Steven's user turn. The
+# assistant text comes back on the same socket. A supplied token is the
+# socket credential. A login mints a 365-day host token. Neither secret is
+# printed, and a second listener receives nothing.
+import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, TryRead, pipe }
+import ritzlib.fs { is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.time { sleep_ms }
+
+const SENTENCE: StrView = "The harbour bell rings at noon."
+const REPLY: StrView = "The bell was heard."
+const TOKEN: StrView = "adele-token-sentinel"
+const BEARER: StrView = "anthropic-bearer-sentinel"
+const MINTED: StrView = "aht_minted_for_test"
+const SHORT: StrView = "short-lived-test-token"
+const ROOM: StrView = "adele-steven-harland"
+const REPLIES: StrView = "[\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]"
+
+[[test]]
+fn test_agent_supplied_token_delivers_the_chat() -> i32
+    run_agent(false)
+
+[[test]]
+fn test_agent_login_asks_for_a_year() -> i32
+    run_agent(true)
+
+[[test_helper]]
+fn run_agent(login: bool) -> i32
+    let adele: String = built_bin("adele", "adele")
+    let steven: String = built_bin("steven", "steven")
+    if adele.len() == 0 or steven.len() == 0
+        assert false, "adele and steven were built"
+        return 0
+    let suffix: StrView = if login then "login" else "token"
+    let room_dir: String = sandbox_path("adele", suffix)
+    let trap_dir: String = sandbox_path("adeletrap", suffix)
+    defer remove_dir_all(room_dir.as_view())
+    defer remove_dir_all(trap_dir.as_view())
+    match mkdir_all(room_dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the room directory was created"
+            return 0
+    match mkdir_all(trap_dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the trap directory was created"
+            return 0
+    let replies: String = path_join(room_dir.as_view(), "replies.json")
+    let account: String = path_join(room_dir.as_view(), "account.env")
+    let requests: String = path_join(room_dir.as_view(), "requests.log")
+    let code_path: String = path_join(room_dir.as_view(), "code")
+    let state_path: String = path_join(room_dir.as_view(), "state")
+    match write_file(replies.as_view(), REPLIES)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scripted replies were written"
+            return 0
+    var account_text: String = string_from("CLAUDE_CODE_OAUTH_TOKEN=")
+    account_text.push_str(BEARER)
+    account_text.push('\n')
+    match write_file(account.as_view(), account_text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the account file was written"
+            return 0
+    let script: String = peer_script()
+    let python: String = python_bin()
+    var trap: Running = match spawn_peer(python.as_view(), script.as_view(), "trap", trap_dir.as_view(), "")
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "the trap peer started"
+            return 0
+    defer trap.cleanup()
+    var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), SENTENCE)
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "the room peer started"
+            return 0
+    defer room.cleanup()
+    let port: String = wait_text(path_join(room_dir.as_view(), "port").as_view(), 10000)
+    if port.len() == 0
+        assert false, "the room peer published a port"
+        return 0
+    let server: String = server_url(port.as_view())
+    var extra: Vec<String> = vec_new<String>()
+    push_kv(@&extra, "STEVEN_BIN", steven.as_view())
+    push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
+    push_kv(@&extra, "STEVEN_REQUEST_LOG", requests.as_view())
+    push_kv(@&extra, "STEVEN_ACCOUNT", account.as_view())
+    push_kv(@&extra, "STEVEN_WORKSPACE", room_dir.as_view())
+    push_kv(@&extra, "STEVEN_CONFIG_DIR", room_dir.as_view())
+    if login
+        push_kv(@&extra, "ADELE_LOGIN_CODE_FILE", code_path.as_view())
+        push_kv(@&extra, "ADELE_LOGIN_STATE_OUT", state_path.as_view())
+    else
+        push_kv(@&extra, "ADELE_TOKEN", TOKEN)
+    var env_text: Vec<String> = vec_new<String>()
+    merged_env(@extra, @&env_text)
+    var env_view: Vec<StrView> = vec_new<StrView>()
+    views_of(@env_text, @&env_view)
+    var bin_word: String = string_from(adele.as_view())
+    var agent_word: String = string_from("agent")
+    var room_flag: String = string_from("--room")
+    var room_name: String = string_from(ROOM)
+    var server_flag: String = string_from("--server")
+    var insecure: String = string_from("--insecure")
+    var argv: [7]StrView
+    argv[0] = bin_word.as_view()
+    argv[1] = agent_word.as_view()
+    argv[2] = room_flag.as_view()
+    argv[3] = room_name.as_view()
+    argv[4] = server_flag.as_view()
+    argv[5] = server.as_view()
+    argv[6] = insecure.as_view()
+    let child_env: Span<StrView> = span_from_vec<StrView>(@env_view)
+    var agent: Running = match start_child(adele.as_view(), @argv, Some(child_env))
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "adele agent started"
+            return 0
+    defer agent.cleanup()
+    agent.close_stdin()
+    match agent.set_nonblocking()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the agent pipes are nonblocking"
+            return 0
+    match room.set_nonblocking()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the peer pipes are nonblocking"
+            return 0
+    var log: String = string_new()
+    var peer_log: String = string_new()
+    let ok: bool = wait_agent(@&agent, @&room, @&log, @&peer_log, login, state_path.as_view(), code_path.as_view())
+    agent.kill()
+    room.kill()
+    trap.kill()
+    drain(@&agent, @&log)
+    drain(@&room, @&peer_log)
+    if not ok and clean(log.as_view()) and clean(peer_log.as_view())
+        eprint("adele log:\n{log.as_view()}\npeer:\n{peer_log.as_view()}\n")
+    assert ok, "the agent exited 0"
+    assert log.as_view().contains("adele: steven running"), "steven is running"
+    assert log.as_view().contains("adele: joined"), "the join was logged"
+    assert log.as_view().contains("/ws/adele-steven-harland/"), "the logged join names the room"
+    assert not log.as_view().contains("token="), "the logged join has no query"
+    assert log.as_view().contains("adele: heard The harbour bell rings at noon."), "the chat sentence was heard"
+    assert log.as_view().contains("adele: replied The bell was heard."), "the assistant text was delivered"
+    assert log.as_view().contains("adele: steven turn: The harbour bell rings at noon."), "steven received that sentence"
+    assert_clean(log.as_view())
+    let ws: String = read_file(path_join(room_dir.as_view(), "ws_target").as_view()).unwrap_or(string_new())
+    let frames: String = read_file(path_join(room_dir.as_view(), "frames").as_view()).unwrap_or(string_new())
+    let message: String = read_file(path_join(room_dir.as_view(), "room_message").as_view()).unwrap_or(string_new())
+    let asked: String = read_file(requests.as_view()).unwrap_or(string_new())
+    let trap_hit: String = read_file(path_join(trap_dir.as_view(), "trap_hit").as_view()).unwrap_or(string_new())
+    assert ws.as_view().contains("/ws/adele-steven-harland/"), "the socket path names the room"
+    assert ws.as_view().contains("token="), "the socket query carries a token"
+    assert ws.as_view().contains("peer_type=steven"), "the peer type is steven"
+    assert message.as_view().eq(REPLY), "the room message is the assistant text"
+    assert frames.as_view().contains(REPLY), "the reply frame carries the assistant text"
+    assert_clean(frames.as_view())
+    assert asked.as_view().contains(SENTENCE), "steven's request carries the sentence"
+    assert not asked.as_view().contains(TOKEN), "steven's request has no access token"
+    assert not asked.as_view().contains(BEARER), "steven's request has no bearer"
+    assert not asked.as_view().contains(MINTED), "steven's request has no host token"
+    assert not asked.as_view().contains(SHORT), "steven's request has no short token"
+    assert trap_hit.len() == 0, "a second host received nothing"
+    if login
+        let mint: String = read_file(path_join(room_dir.as_view(), "mint_body").as_view()).unwrap_or(string_new())
+        assert mint.as_view().contains("\"days\":365"), "the login asks for a 365-day token"
+        assert ws.as_view().contains(MINTED), "the socket credential is the host token"
+        assert not ws.as_view().contains(SHORT), "the short token is not put on the socket"
+        assert not ws.as_view().contains(TOKEN), "a login does not reuse the supplied sentinel"
+        assert log.as_view().contains("adele: open this URL"), "the login URL was shown"
+        assert log.as_view().contains("websocket"), "the login scope includes websocket"
+    else
+        assert ws.as_view().contains(TOKEN), "the supplied token is the socket credential"
+        assert not ws.as_view().contains(MINTED), "a supplied token is not replaced"
+        assert not log.as_view().contains("open this URL"), "a supplied token skips login"
+    0
+
+[[test_helper]]
+fn assert_clean(text: StrView)
+    assert not text.contains(TOKEN), "the access token is absent"
+    assert not text.contains(BEARER), "the bearer is absent"
+    assert not text.contains(MINTED), "the host token is absent"
+    assert not text.contains(SHORT), "the short token is absent"
+
+fn clean(text: StrView) -> bool
+    not text.contains(TOKEN) and not text.contains(BEARER) and not text.contains(MINTED) and not text.contains(SHORT)
+
+fn wait_agent(agent: @&Running, room: @&Running, log: @&String, peer_log: @&String, login: bool, state_path: StrView, code_path: StrView) -> bool
+    var waited: i64 = 0
+    var wrote: bool = not login
+    while waited < 90000
+        drain(agent, log)
+        drain(room, peer_log)
+        if login and not wrote
+            wrote = write_code(state_path, code_path)
+        match agent.try_wait()
+            Some(ok) =>
+                drain(agent, log)
+                if login and not wrote
+                    return false
+                return ok
+            None => pass
+        sleep_ms(50)
+        waited += 50
+    false
+
+fn write_code(state_path: StrView, code_path: StrView) -> bool
+    let text: String = match read_file(state_path)
+        Ok(got) => got
+        Err(_) => return false
+    let state: StrView = text.as_view().trim()
+    if state.len == 0
+        return false
+    var paste: String = string_from("testcode#")
+    paste.push_str(state)
+    paste.push('\n')
+    match write_file(code_path, paste.as_view())
+        Ok(_) => true
+        Err(_) => false
+
+fn drain(proc: @&Running, into: @&String)
+    take(proc, into, true)
+    take(proc, into, false)
+
+fn take(proc: @&Running, into: @&String, stdout: bool)
+    var buf: [2048]u8
+    loop
+        let n: i64 = match read_end(proc, @buf, stdout)
+            Ok(k) => k
+            Err(_) => return
+        if n <= 0
+            return
+        var i: i64 = 0
+        while i < n
+            into.push(buf[i])
+            i += 1
+
+fn read_end(proc: @&Running, buf: [u8], stdout: bool) -> Result<i64, Errno>
+    if stdout
+        proc.read_stdout(buf)
+    else
+        proc.read_stderr(buf)
+
+# A child with pipes on its standard streams.
+struct Running
+    child: Child
+    stdin: Fd
+    stdout: Fd
+    stderr: Fd
+
+impl Running
+    fn close_stdin(self: @&Running)
+        self.stdin.close_quiet()
+
+    fn set_nonblocking(self: @&Running) -> Result<(), Errno>
+        self.stdout.set_nonblocking(true)?
+        self.stderr.set_nonblocking(true)
+
+    fn read_stdout(self: @&Running, buf: [u8]) -> Result<i64, Errno>
+        read_ready(@self.stdout, buf)
+
+    fn read_stderr(self: @&Running, buf: [u8]) -> Result<i64, Errno>
+        read_ready(@self.stderr, buf)
+
+    # Some(true) is exit 0. Some(false) is any other exit, or a wait that failed.
+    fn try_wait(self: @&Running) -> Option<bool>
+        match self.child.try_wait()
+            Ok(status) =>
+                match status
+                    Some(code) => Some(code == 0)
+                    None => None
+            Err(_) => Some(false)
+
+    fn kill(self: @&Running)
+        match self.child.kill()
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn cleanup(self: @&Running)
+        self.kill()
+        match self.child.wait()
+            Ok(_) => pass
+            Err(_) => pass
+        self.stdin.close_quiet()
+        self.stdout.close_quiet()
+        self.stderr.close_quiet()
+
+# `env` None inherits this process's environment. Some replaces it.
+fn start_child(path: StrView, args: Span<StrView>, env: Option<Span<StrView>>) -> Result<Running, Errno>
+    var inbound: Pipe = pipe()?
+    var outbound: Pipe = pipe()?
+    var errors: Pipe = pipe()?
+    var spec: Command = command(path, args)
+    spec.stdin_from(@inbound.read)
+    spec.stdout_to(@outbound.write)
+    spec.stderr_to(@errors.write)
+    match env
+        Some(entries) => spec.environment(entries)
+        None => pass
+    var child: Child = match spec.spawn()
+        Ok(started) => started
+        Err(e) =>
+            inbound.close_quiet()
+            outbound.close_quiet()
+            errors.close_quiet()
+            return Err(e)
+    inbound.read.close_quiet()
+    outbound.write.close_quiet()
+    errors.write.close_quiet()
+    Ok(Running {
+        child: child,
+        stdin: inbound.write,
+        stdout: outbound.read,
+        stderr: errors.read,
+    })
+
+fn read_ready(fd: @Fd, buf: [u8]) -> Result<i64, Errno>
+    match fd.try_read(buf)
+        Ok(got) =>
+            match got
+                Data(n) => Ok(n)
+                Eof => Ok(0)
+                WouldBlock => Ok(0)
+        Err(e) => Err(e)
+
+fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, sentence: StrView) -> Result<Running, Errno>
+    var arg_bin: String = string_from(python)
+    var arg_script: String = string_from(script)
+    var arg_role: String = string_from("--role")
+    var arg_role_v: String = string_from(role)
+    var arg_dir: String = string_from("--dir")
+    var arg_dir_v: String = string_from(dir)
+    var arg_sentence: String = string_from("--sentence")
+    var arg_sentence_v: String = string_from(sentence)
+    var arg_minted: String = string_from("--minted")
+    var arg_minted_v: String = string_from(MINTED)
+    var arg_short: String = string_from("--short")
+    var arg_short_v: String = string_from(SHORT)
+    var argv: [12]StrView
+    argv[0] = arg_bin.as_view()
+    argv[1] = arg_script.as_view()
+    argv[2] = arg_role.as_view()
+    argv[3] = arg_role_v.as_view()
+    argv[4] = arg_dir.as_view()
+    argv[5] = arg_dir_v.as_view()
+    argv[6] = arg_sentence.as_view()
+    argv[7] = arg_sentence_v.as_view()
+    argv[8] = arg_minted.as_view()
+    argv[9] = arg_minted_v.as_view()
+    argv[10] = arg_short.as_view()
+    argv[11] = arg_short_v.as_view()
+    start_child(python, @argv, None)
+
+fn wait_text(path: StrView, limit_ms: i64) -> String
+    var waited: i64 = 0
+    while waited < limit_ms
+        match read_file(path)
+            Ok(text) =>
+                let trimmed: StrView = text.as_view().trim()
+                if trimmed.len != 0
+                    return string_from(trimmed)
+            Err(_) => pass
+        sleep_ms(50)
+        waited += 50
+    string_new()
+
+fn server_url(port: StrView) -> String
+    var out: String = string_from("wss://127.0.0.1:")
+    out.push_str(port)
+    out
+
+fn push_kv(out: @&Vec<String>, key: StrView, value: StrView)
+    var line: String = string_from(key)
+    line.push('=')
+    line.push_str(value)
+    out.push(line)
+
+fn merged_env(extra: @Vec<String>, out: @&Vec<String>)
+    let parent: Span<StrView> = env_iter()
+    var i: i64 = 0
+    while i < parent.len
+        if not overridden(parent[i], extra)
+            out.push(string_from(parent[i]))
+        i += 1
+    var j: i64 = 0
+    while j < extra.len
+        out.push(string_from(extra[j].as_view()))
+        j += 1
+
+fn overridden(entry: StrView, extra: @Vec<String>) -> bool
+    let eq: i64 = entry.find_byte('=')
+    if eq <= 0 or eq >= entry.len
+        return false
+    let key: StrView = entry.take(eq)
+    var j: i64 = 0
+    while j < extra.len
+        let line: StrView = extra[j].as_view()
+        if line.starts_with(key) and line.skip(key.len).starts_with("=")
+            return true
+        j += 1
+    false
+
+fn views_of(entries: @Vec<String>, into: @&Vec<StrView>)
+    var i: i64 = 0
+    while i < entries.len
+        into.push(entries[i].as_view())
+        i += 1
+
+fn built_bin(project: StrView, name: StrView) -> String
+    var direct: String = string_from("build/debug/")
+    direct.push_str(name)
+    if is_file(direct.as_view())
+        return direct
+    var nested: String = string_from("projects/")
+    nested.push_str(project)
+    nested.push_str("/build/debug/")
+    nested.push_str(name)
+    if is_file(nested.as_view())
+        return nested
+    var sibling: String = string_from("../")
+    sibling.push_str(project)
+    sibling.push_str("/build/debug/")
+    sibling.push_str(name)
+    if is_file(sibling.as_view())
+        return sibling
+    string_new()
+
+fn peer_script() -> String
+    if is_file("tools/tls_peer.py")
+        return string_from("tools/tls_peer.py")
+    string_from("projects/adele/tools/tls_peer.py")
+
+fn python_bin() -> String
+    match find_command("python3")
+        Some(path) => path
+        None => string_from("/usr/bin/python3")

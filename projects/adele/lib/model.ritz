@@ -1,0 +1,228 @@
+# One Steven process, spoken to in stream-json and answered in stream-json.
+#
+# The binary is the one the caller names. Stdout and stderr are read with a
+# zero timeout (poll, then one read) so the room loop can service the socket
+# between lines. Harland pipes have no O_NONBLOCK; poll is the wait both
+# targets share. The access token is not part of the child's environment.
+import ritzlib.command { Child, command, find_command }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { is_dir, is_file, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.os.env { env_get, env_iter }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { TimedRead, read_timeout }
+
+import lib.error { RunError, steven_err }
+
+const TOKEN_LINE: StrView = "CLAUDE_CODE_OAUTH_TOKEN="
+
+# The child and the parent's pipe ends.
+pub struct Model
+    child: Child
+    to_child: Fd
+    from_child: Fd
+    err_child: Fd
+
+impl Drop for Model
+    fn drop(self: @&Model)
+        self.child.stop()
+        self.to_child.close_quiet()
+        self.from_child.close_quiet()
+        self.err_child.close_quiet()
+
+# The steven binary: $STEVEN_BIN, else /bin/steven, else $PATH.
+pub fn steven_binary() -> Result<String, RunError>
+    match env_get("STEVEN_BIN")
+        Some(path) =>
+            if path.len != 0 and is_file(path)
+                return Ok(string_from(path))
+        None => pass
+    if is_file("/bin/steven")
+        return Ok(string_from("/bin/steven"))
+    match find_command("steven")
+        Some(path) => Ok(path)
+        None => Err(steven_err("steven is not installed"))
+
+# Start one steven. `scripted` empty means the live Messages transport.
+pub fn model_start(bin: StrView, scripted: StrView, env: Span<StrView>) -> Result<Model, RunError>
+    var inbound: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
+    var outbound: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
+    var errors: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return Err(steven_err("a pipe for steven could not be opened"))
+    var arg0: String = string_from(bin)
+    var a1: String = string_from("-p")
+    var a2: String = string_from("--input-format")
+    var a3: String = string_from("stream-json")
+    var a4: String = string_from("--output-format")
+    var a5: String = string_from("stream-json")
+    var a6: String = string_from("--scripted")
+    var a7: String = string_from(scripted)
+    var argv: [8]StrView
+    argv[0] = arg0.as_view()
+    argv[1] = a1.as_view()
+    argv[2] = a2.as_view()
+    argv[3] = a3.as_view()
+    argv[4] = a4.as_view()
+    argv[5] = a5.as_view()
+    var argc: i64 = 6
+    if scripted.len != 0
+        argv[6] = a6.as_view()
+        argv[7] = a7.as_view()
+        argc = 8
+    var spec = command(bin, span_from_ptr<StrView>(@argv[0], argc))
+    spec.stdin_from(@inbound.read)
+    spec.stdout_to(@outbound.write)
+    spec.stderr_to(@errors.write)
+    spec.environment(env)
+    var child: Child = match spec.spawn()
+        Ok(c) => c
+        Err(_) =>
+            inbound.close_quiet()
+            outbound.close_quiet()
+            errors.close_quiet()
+            return Err(steven_err("steven did not start"))
+    inbound.read.close_quiet()
+    outbound.write.close_quiet()
+    errors.write.close_quiet()
+    Ok(Model {
+        child: child,
+        to_child: inbound.write,
+        from_child: outbound.read,
+        err_child: errors.read,
+    })
+
+# Write one stream-json line, including its newline.
+pub fn model_write(self: @&Model, line: StrView) -> Result<(), RunError>
+    match self.to_child.write_str(line)
+        Ok(_) => Ok(())
+        Err(_) => Err(steven_err("steven did not take the turn"))
+
+# Read stdout. None means nothing is waiting. Some(0) is the end of the pipe.
+pub fn model_read(self: @&Model, buf: [u8]) -> Result<Option<i64>, RunError>
+    match read_timeout(@self.from_child, buf, 0)
+        Ok(got) =>
+            match got
+                TimedRead.Read(n) => Ok(Some(n))
+                TimedRead.TimedOut => Ok(None)
+        Err(_) => Err(steven_err("steven's output could not be read"))
+
+# Discard whatever stderr has queued, so a full pipe cannot stall steven.
+# A missing or closed stderr is the same as an empty one: the next stdout
+# read is what reports that steven is gone.
+pub fn model_drain(self: @&Model)
+    var buf: [1024]u8
+    loop
+        match read_timeout(@self.err_child, @buf, 0)
+            Ok(got) =>
+                match got
+                    TimedRead.Read(n) =>
+                        if n == 0
+                            return
+                    TimedRead.TimedOut => return
+            Err(_) => return
+
+# True once steven has exited.
+pub fn model_exited(self: @&Model) -> bool
+    match self.child.try_wait()
+        Ok(status) =>
+            match status
+                Some(_) => true
+                None => false
+        Err(_) => true
+
+# The child's environment: the caller's, without Adele credentials, plus the
+# workspace defaults steven needs when the shell did not set them.
+pub fn child_env(token: StrView, bearer: StrView) -> Vec<String>
+    let parent: Span<StrView> = env_iter()
+    var out: Vec<String> = vec_new<String>()
+    var i: i64 = 0
+    while i < parent.len
+        let entry: StrView = parent[i]
+        if keep_entry(entry, token, bearer)
+            out.push(string_from(entry))
+        i += 1
+    ensure(@&out, "STEVEN_WORKSPACE", "/tmp")
+    ensure(@&out, "STEVEN_CONFIG_DIR", "/tmp")
+    if is_dir("/usr/share/steven")
+        ensure(@&out, "STEVEN_SHARE_DIR", "/usr/share/steven")
+    out
+
+fn keep_entry(entry: StrView, token: StrView, bearer: StrView) -> bool
+    if entry.starts_with("ADELE_TOKEN=")
+        return false
+    if entry.starts_with("ADELE_TOKEN_FILE=")
+        return false
+    if entry.starts_with("ADELE_LOGIN_CODE_FILE=")
+        return false
+    if entry.starts_with("ADELE_LOGIN_STATE_OUT=")
+        return false
+    if token.len >= 8 and entry.contains(token)
+        return false
+    if bearer.len >= 8 and entry.contains(bearer)
+        return false
+    true
+
+fn ensure(out: @&Vec<String>, key: StrView, value: StrView)
+    var i: i64 = 0
+    while i < out.len
+        if out[i].as_view().starts_with(key) and out[i].as_view().skip(key.len).starts_with("=")
+            return
+        i += 1
+    var line: String = string_from(key)
+    line.push('=')
+    line.push_str(value)
+    out.push(line)
+
+# The bearer in the account file, or empty when there is none to redact.
+pub fn load_bearer() -> String
+    let path: String = account_path()
+    if path.len() == 0
+        return string_new()
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => return string_new()
+    bearer_line(text.as_view())
+
+fn account_path() -> String
+    match env_get("STEVEN_ACCOUNT")
+        Some(path) =>
+            if path.len != 0
+                return string_from(path)
+        None => pass
+    match env_get("STEVEN_CONFIG_DIR")
+        Some(dir) =>
+            if dir.len == 0
+                return string_new()
+            var out: String = string_from(dir)
+            if not dir.ends_with("/")
+                out.push('/')
+            out.push_str("account.env")
+            out
+        None => string_new()
+
+fn bearer_line(text: StrView) -> String
+    var rest: StrView = text
+    loop
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        let body: StrView = if line.starts_with("export ") then line.skip(7).trim() else line
+        if body.starts_with(TOKEN_LINE)
+            return string_from(body.skip(TOKEN_LINE.len).trim())
+        if nl >= rest.len
+            return string_new()
+        rest = rest.skip(nl + 1)
+
+# Views of `entries` for a spawn. The strings must outlive the spawn.
+pub fn env_views(entries: @Vec<String>, into: @&Vec<StrView>)
+    var i: i64 = 0
+    while i < entries.len
+        into.push(entries[i].as_view())
+        i += 1

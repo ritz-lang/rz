@@ -4568,6 +4568,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.write_all(data)` | `fn(data: Span<u8>) -> Result<(), Errno>` | Retry short writes; `Err(Pipe)` once the reader is gone (SIGPIPE ignored) |
 | `f.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | `write_all` of a StrView |
 | `f.close()` | `fn() -> Result<(), Errno>` | Close and mark closed; a second close is `Ok(())` |
+| `f.close_quiet()` | `fn()` | `close()` with the error dropped (close(2) releases the descriptor either way): for a caller with nothing to flush |
 | `f.dup()` | `fn() -> Result<Fd, Errno>` | A new owned descriptor for the same open file |
 | `f.write_errno(e)` | `fn(e: Errno) -> Result<i64, Errno>` | strerror(3)'s text for `e` in one write, no newline: Ok(bytes written); `Other(n)` gives `"Unknown error <n>"` |
 | `f.dup_to(target)` | `fn(target: i32) -> Result<(), Errno>` | dup2(2): make descriptor `target` (e.g. `1`) this file; `f` stays open |
@@ -4585,6 +4586,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `f.valid()` | `fn() -> bool` | Open? |
 | `f.poll_readable()` | `fn() -> PollFd` | A poll entry waiting for this Fd to be readable; a closed Fd's (-1) is skipped by `poll` |
 | `p.close()` (Pipe) | `fn() -> Result<(), Errno>` | Close both ends |
+| `p.close_quiet()` (Pipe) | `fn()` | Close both ends, the errors dropped |
 
 Every method on a closed `Fd` is `Err(BadF)` without a syscall.
 

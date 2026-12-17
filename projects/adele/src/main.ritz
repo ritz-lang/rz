@@ -1,0 +1,162 @@
+# adele agent on Linux: one Steven process on a TLS room socket.
+#
+# The token is read from the environment, or minted for 365 days. It is
+# placed on the websocket URL and nowhere else. A bearer found in Steven's
+# account file is kept only so a reply can be scrubbed of it.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.gvec { Vec }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import cryptosec.ca_store { CaStore }
+import cryptosec.tls13_stream {
+    Read, TlsError, TlsStream, Write, tls_stream_connect, tls_stream_connect_insecure,
+}
+import dns.system { lookup_host }
+
+import lib.cli { Options, is_help, parse_args }
+import lib.clock { SockClock }
+import lib.error { RunError, connect_err }
+import lib.httpio { HttpReply, Post, http_roundtrip }
+import lib.join { Dial, parse_server }
+import lib.session { Room, prepare_room, speak }
+
+const HANDSHAKE_MS: i32 = 30000
+const EXIT_OK: i32 = 0
+const EXIT_ERR: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# A connected TCP socket. The descriptor is closed when this drops.
+struct TcpConn
+    sock: Socket
+
+impl Drop for TcpConn
+    fn drop(self: @&TcpConn)
+        match self.sock.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+impl Read for TcpConn
+    fn read(self: @&TcpConn, buf: [u8]) -> Result<i64, Errno>
+        let fd: Fd = fd_borrow(self.sock.raw())
+        fd.read(buf)
+
+impl Write for TcpConn
+    fn write_all(self: @&TcpConn, data: [u8]) -> Result<(), Errno>
+        let fd: Fd = fd_borrow(self.sock.raw())
+        fd.write_all(data)
+
+impl SockClock for TcpConn
+    fn set_read_timeout(self: @&TcpConn, timeout_ms: i32) -> Result<(), Errno>
+        if timeout_ms <= 0
+            return Err(Errno.Inval)
+        self.sock.set_io_timeout(timeout_ms)
+
+# Every POST dials this host. A host named inside a request is not used.
+struct LinuxPost
+    ip: String
+    port: u16
+    sni: String
+    insecure: bool
+
+impl Post for LinuxPost
+    fn post(self: @&LinuxPost, request: StrView) -> Result<HttpReply, RunError>
+        var conn: TlsStream<TcpConn> = open_stream(self)?
+        http_roundtrip(@&conn, request)
+
+pub fn main(args: Span<StrView>) -> i32
+    finish(run(args))
+
+fn run(args: Span<StrView>) -> Result<(), RunError>
+    let opts: Options = parse_args(args)?
+    let dial: Dial = parse_server(opts.server.as_view())?
+    if not dial.use_tls
+        return Err(connect_err("the server URL must be wss"))
+    let ip: String = resolve_v4(dial.host.as_view())?
+    var poster: LinuxPost = LinuxPost {
+        ip: ip,
+        port: dial.port,
+        sni: string_from(dial.host.as_view()),
+        insecure: opts.insecure,
+    }
+    let room: Room = prepare_room(opts.room.as_view(), opts.name.as_view(), @dial, @&poster)?
+    var conn: TlsStream<TcpConn> = open_stream(@&poster)?
+    let host: String = dial.host_header()
+    speak(@&conn, @dial, @room, host.as_view())
+
+fn open_stream(post: @&LinuxPost) -> Result<TlsStream<TcpConn>, RunError>
+    let pipe: TcpConn = connect_pipe(post.ip.as_view(), post.port)?
+    if post.insecure
+        return match tls_stream_connect_insecure(pipe, post.sni.as_view())
+            Ok(stream) => Ok(stream)
+            Err(err) => Err(tls_connect(err))
+    let roots: CaStore = match CaStore.load_system()
+        Ok(store) => store
+        Err(err) =>
+            let why: String = err.describe()
+            return Err(connect_err(why.as_view()))
+    match tls_stream_connect(pipe, post.sni.as_view(), roots)
+        Ok(stream) => Ok(stream)
+        Err(err) => Err(tls_connect(err))
+
+fn connect_pipe(ip: StrView, port: u16) -> Result<TcpConn, RunError>
+    var sock: Socket = match socket_tcp()
+        Ok(opened) => opened
+        Err(_) => return Err(connect_err("a socket could not be opened"))
+    match sock.connect_timeout(ip, port as i32, HANDSHAKE_MS)
+        Ok(_) => pass
+        Err(_) =>
+            match sock.close()
+                Ok(_) => pass
+                Err(_) => pass
+            return Err(connect_err("the server did not accept a connection"))
+    match sock.set_io_timeout(HANDSHAKE_MS)
+        Ok(_) => pass
+        Err(_) =>
+            match sock.close()
+                Ok(_) => pass
+                Err(_) => pass
+            return Err(connect_err("the socket timeout could not be set"))
+    Ok(TcpConn { sock: sock })
+
+fn resolve_v4(name: StrView) -> Result<String, RunError>
+    let addrs: Vec<IpAddr> = match lookup_host(name)
+        Ok(found) => found
+        Err(err) =>
+            let why: String = err.describe()
+            return Err(connect_err(why.as_view()))
+    var i: i64 = 0
+    while i < addrs.len()
+        match addrs[i]
+            IpAddr.V4(v4) => return Ok(v4.to_string())
+            IpAddr.V6(_) => pass
+        i += 1
+    Err(connect_err("the server has no IPv4 address"))
+
+fn tls_connect(err: TlsError) -> RunError
+    let why: String = err.describe()
+    connect_err(why.as_view())
+
+fn finish(result: Result<(), RunError>) -> i32
+    match result
+        Ok(_) => EXIT_OK
+        Err(err) =>
+            if is_help(@err)
+                return EXIT_OK
+            let text: StrView = err.text()
+            if text.len != 0
+                eprint("{text}\n")
+            exit_code(@err)
+
+fn exit_code(err: @RunError) -> i32
+    match *err
+        Usage(_) => EXIT_USAGE
+        Login(_) => EXIT_ERR
+        Connect(_) => EXIT_ERR
+        Socket(_) => EXIT_ERR
+        Steven(_) => EXIT_ERR
