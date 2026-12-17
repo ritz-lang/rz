@@ -11,8 +11,9 @@ It is a step in main.yml's build-all job, after `./rz build --all`. ci_local.py
 parses main.yml, so every room's gate (build-all and the bootstrap jobs) boots
 harland too. These tests pin two things:
 
-  * the wiring: the step exists, gates for real, has a timeout, and its serial
-    logs are uploaded whether it passes or fails;
+  * the wiring: the steps exist (one per boot: native and
+    KVM, grub, grub-reboot), together boot every ESP, gate for real, have a
+    timeout, and their serial logs are uploaded whether they pass or fail;
   * the verdicts: a missing tool is a SETUP ERROR (ci_local's exit 3 -- no
     verdict, so neither a pass nor a regression), and a panic, an exception
     or a boot that never reports a verdict is a FAIL (exit 1). The script
@@ -66,12 +67,24 @@ def _index(steps: list[dict], pred) -> list[int]:
     return [i for i, s in enumerate(steps) if pred(s)]
 
 
-def _boot_index(steps: list[dict]) -> int:
+# The script's modes build-all's Tier-1 steps run between them: every boot
+# of `all` (native, grub, grub-reboot) and the KVM pair. As one step the
+# boots ran past its 10 minutes on a loaded gate host.
+TIER1_MODES = {"native", "kvm", "grub", "grub-reboot"}
+
+
+def _build_all_boot_indices(steps: list[dict]) -> list[int]:
     hits = _index(steps, lambda s: BOOT_SCRIPT in str(s.get("run", "")))
-    assert len(hits) == 1, (
-        f"want exactly one build-all step running {BOOT_SCRIPT}, got {len(hits)}"
+    assert len(hits) == 3, (
+        f"want three build-all steps running {BOOT_SCRIPT}, got {len(hits)}"
     )
-    return hits[0]
+    return hits
+
+
+def _modes(run: str) -> list[str]:
+    """The mode of each test_tier1_boot.sh call in a step's run ('all' bare)."""
+    return [m or "all" for m in re.findall(
+        re.escape(BOOT_SCRIPT) + r"[ \t]*([a-z-]*)", run)]
 
 
 def test_boot_script_exists():
@@ -81,21 +94,25 @@ def test_boot_script_exists():
 
 def test_build_all_boots_harland_after_building_the_workspace():
     steps = _raw_build_all()
-    boot = _boot_index(steps)
+    boots = _build_all_boot_indices(steps)
     builds = _index(steps, lambda s: "./rz build --all" in str(s.get("run", "")))
-    assert builds and builds[0] < boot
+    assert builds and builds[0] < min(boots)
 
 
-def test_build_all_boot_step_is_a_real_gate():
+def test_build_all_boot_steps_are_a_real_gate():
     """No continue-on-error, no `|| true`, from the repo root, and the
-    10-minute bound the ticket asks for (two boots take ~1 min locally)."""
-    step = _raw_build_all()[_boot_index(_raw_build_all())]
-    assert not step.get("continue-on-error", False)
-    assert "|| true" not in step["run"]
-    assert step.get("working-directory", ".") == "."
-    assert 0 < int(step.get("timeout-minutes", 0)) <= 10
-    # Both boots: native alone would let GRUB-EFI rot unseen.
-    assert not re.search(r"test_tier1_boot\.sh\s+(native|grub)\b", step["run"])
+    10-minute bound the ticket asks for, on each step."""
+    steps = _raw_build_all()
+    modes: list[str] = []
+    for i in _build_all_boot_indices(steps):
+        step = steps[i]
+        assert not step.get("continue-on-error", False)
+        assert "|| true" not in step["run"]
+        assert step.get("working-directory", ".") == "."
+        assert 0 < int(step.get("timeout-minutes", 0)) <= 10
+        modes += _modes(step["run"])
+    # Every boot, each once: native alone would let GRUB-EFI rot unseen.
+    assert sorted(modes) == sorted(TIER1_MODES), modes
 
 
 def test_boot_step_is_not_a_setup_step():
@@ -105,7 +122,7 @@ def test_boot_step_is_not_a_setup_step():
         for s in ci_local.load_steps()
         if s.job == "build-all" and BOOT_SCRIPT in s.run
     ]
-    assert len(boot) == 1 and not boot[0].is_setup
+    assert len(boot) == 3 and not any(s.is_setup for s in boot)
 
 
 def _script_default_timeout() -> int:
@@ -128,8 +145,9 @@ def _tier1_steps() -> list[tuple[str, dict]]:
 
 
 def test_tier1_boot_steps_are_found():
-    """build-all's boot of the gate's ritz1 image and ritz0-os's of ritz0's."""
-    assert len(_tier1_steps()) == 2, [s.get("name") for _, s in _tier1_steps()]
+    """build-all's three boot steps of the gate's ritz1 image and ritz0-os's
+    of ritz0's."""
+    assert len(_tier1_steps()) == 4, [s.get("name") for _, s in _tier1_steps()]
 
 
 def _check_boot_cap(job: str, step: dict) -> None:
@@ -156,7 +174,7 @@ def test_tier1_boot_steps_do_not_cut_a_loaded_boot_short():
 
 def test_boot_tools_are_installed_before_the_boot_as_a_setup_step():
     steps = _raw_build_all()
-    boot = _boot_index(steps)
+    boot = min(_build_all_boot_indices(steps))
     installs = _index(steps, lambda s: INSTALL_SCRIPT in str(s.get("run", "")))
     assert len(installs) == 1 and installs[0] < boot
     # ci_local must classify it as setup: running it locally would apt-get
@@ -174,20 +192,19 @@ def test_boot_tools_are_installed_before_the_boot_as_a_setup_step():
 
 def test_serial_logs_are_uploaded_on_pass_and_fail():
     steps = _raw_build_all()
-    boot = _boot_index(steps)
-    run = steps[boot]["run"]
-    assert "KEEP_WORK=" in run
+    boots = _build_all_boot_indices(steps)
+    for i in boots:
+        assert "KEEP_WORK=" in steps[i]["run"] and "boot-logs" in steps[i]["run"]
     uploads = _index(
         steps, lambda s: "actions/upload-artifact" in str(s.get("uses", ""))
     )
-    after = [i for i in uploads if i > boot]
+    after = [i for i in uploads if i > max(boots)]
     assert len(after) == 1, "want one upload-artifact step after the boot"
     up = steps[after[0]]
     assert up.get("if") == "always()", "logs matter most when the boot fails"
     assert "harland" in up["with"]["path"] and up["with"]["path"].rstrip("/").endswith(
         "boot-logs"
     )
-    assert "boot-logs" in run
 
 
 # --------------------------------------------------------------------------
@@ -1416,3 +1433,55 @@ def test_no_spread_line_fails(tree):
     r = _run(tree, PASSED.replace(SPREAD_OK, ""))
     assert r.returncode != 0, r.stdout + r.stderr
     assert "spread_test did not report PASS" in r.stdout
+
+
+# --------------------------------------------------------------------------
+# One mode per boot: build-all's three Tier-1 steps
+# --------------------------------------------------------------------------
+
+GOLIATH2_STUB = "#!/usr/bin/env bash\nexit 0\n"
+GRUB_STUB = """#!/usr/bin/env bash
+for a in "$@"; do case "$a" in -o) next=1 ;; *) [ "${next:-}" = 1 ] && { : > "$a"; next=; } ;; esac; done
+exit 0
+"""
+# The grub disk's QEMU options: the grub boot's writes are throttled.
+THROTTLED = "id=storage,throttling.bps-write=8192"
+
+
+def _booted(tree) -> list[tuple[str, bool]]:
+    """(boot name, storage throttled) per QEMU run, in order."""
+    out = []
+    for line in (tree["tmp"] / "stub.log").read_text().splitlines():
+        m = re.search(r"-serial file:\S*/([a-z0-9-]+)\.log", line)
+        if m:
+            out.append((m.group(1), THROTTLED in line))
+    return out
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not Path("/usr/lib/grub/x86_64-efi").is_dir(),
+                    reason="the grub modes check for GRUB's x86_64-efi modules")
+def test_each_mode_starts_only_its_own_boots(tree):
+    """`all` is the three steps' boots in one run, and each step's mode
+    starts its own: grub the throttled first boot of the grub disk, and
+    grub-reboot a disk of its own, formatted by an unthrottled grub boot,
+    then booted throttled and taken through the Goliath 1 conversion."""
+    _stub(tree["stubs"], "grub-mkstandalone", GRUB_STUB)
+    shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh",
+                tree["root"] / "projects/harland/tools/qemu_epoll.sh")
+    g2 = tree["root"] / "projects/goliath/build/debug"
+    g2.mkdir(parents=True)
+    _stub(g2, "goliath2", GOLIATH2_STUB)
+    want = {
+        "native": [("native", False)],
+        "grub": [("grub", True)],
+        "grub-reboot": [("grub", False), ("grub-reboot", True),
+                        ("grub-g1", False), ("grub-g1-reboot", False)],
+        "all": [("native", False), ("grub", True), ("grub-reboot", True),
+                ("grub-g1", False), ("grub-g1-reboot", False)],
+    }
+    for mode, boots in want.items():
+        (tree["tmp"] / "stub.log").unlink(missing_ok=True)
+        r = _run(tree, PASSED, mode=mode)
+        assert r.returncode in (0, 1), (mode, r.stdout + r.stderr)
+        assert _booted(tree) == boots, (mode, r.stdout + r.stderr)

@@ -103,7 +103,9 @@ def test_ap_boot_script_exists():
 def test_ap_boot_runs_after_the_tier1_boot_and_before_the_log_upload():
     steps = _build_all()
     ap = _step_index(steps, AP_SCRIPT)
-    assert ap > _step_index(steps, TIER1_SCRIPT)
+    # The Tier-1 boot is three steps, one per boot.
+    tier1 = [j for j, s in enumerate(steps) if TIER1_SCRIPT in str(s.get("run", ""))]
+    assert len(tier1) == 3 and ap > max(tier1)
     uploads = [i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
     assert uploads and min(uploads) > ap, "nvme-ap.log must be uploaded too"
 

@@ -1058,10 +1058,15 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         # The OS image, built once per compiler; every boot below
         # consumes it read-only (SKIP_BUILD=1).
         "bash projects/indium/tools/build_os.sh",
-        # The tier1 step ends with its KVM boot (SKIP, exit 0, without
-        # /dev/kvm; exit 3 only for the same missing tools).
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        # The Tier-1 boot, one step per boot. The native
+        # step ends with its KVM boot (SKIP, exit 0, without /dev/kvm;
+        # exit 3 only for the same missing tools).
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-native" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_tier1_boot.sh kvm",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-grub" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_tier1_boot.sh grub",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/tier1-grub-reboot" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_tier1_boot.sh grub-reboot",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/inventory" SKIP_BUILD=1 '
         "bash projects/harland/inventory/test.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -1507,7 +1512,7 @@ def test_release_only_steps_declare_the_marker_in_their_if_condition():
 def test_list_marks_release_only_steps(capsys):
     assert ci_local.main(["--list"]) == 0
     out = capsys.readouterr().out
-    boot = "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"
+    boot = "Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)"
     cross = "Cross-check the ritz0-seeded and key-seeded bootstraps"
     assert f"{boot}  (release)" not in out
     assert f"{cross}  (release)" in out
@@ -1593,7 +1598,9 @@ SPEC_TIER_STEPS = [
     ("build-all", "Smoke stack (start every server and CLI, real requests)"),
     ("build-all", "Build ritz1 for Harland (the initramfs's /bin/ritz1)"),
     ("build-all", "Build the OS image"),
-    ("build-all", "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"),
+    ("build-all", "Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)"),
+    ("build-all", "Boot harland under OVMF (GRUB-EFI, init Tier-1 suite)"),
+    ("build-all", "Boot harland under OVMF (GRUB-EFI reboot + Goliath 1 conversion, init Tier-1 suite)"),
     ("test-all", "Seed the toolchain job's build"),
     ("test-all", "Test workspace"),
     ("rz-parity", "Seed the toolchain job's build"),
@@ -2146,7 +2153,7 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 66 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    are 69 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
     #5115's Prism boots, seven steps since #6124, the self-host image boot
     #5233, the dig boot #5123, the resolvd boot #5130, the two-profile resolve boot #5131, the DNS
     acceptance boot on fakelan #5133, the guest's ritz1 build #5688 and its
@@ -2172,9 +2179,10 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     #6213, a 20G desktop disk whole on /home and /var #6748, one
     boot of the smoke and core suites, a result per test #6720, and
     Alpine under lx split into two VMX steps, an SVM runner step and the
-    release tier's every-stage SVM step #6643)."""
+    release tier's every-stage SVM step #6643, and the Tier-1 boot split
+    into a native, a grub and a grub-reboot step #6757)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 67, names
+    assert len(names) == 69, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -2603,9 +2611,12 @@ def test_build_all_boots_the_tier1_suite_in_every_tier():
     self-hosted job that used to boot ritz1's image is gone."""
     tier1 = [s for s in ci_local.load_steps()
              if s.job == "build-all" and "test_tier1_boot.sh" in s.run]
-    assert len(tier1) == 1 and ci_local.is_boot_step(tier1[0].name)
-    assert not ci_local.is_release_only(tier1[0]), tier1[0].if_
-    assert "COMPILER=" not in tier1[0].run, "it boots build-all's image"
+    # One step per boot: native (+ KVM), grub, grub-reboot.
+    assert len(tier1) == 3, [s.name for s in tier1]
+    for step in tier1:
+        assert ci_local.is_boot_step(step.name), step.name
+        assert not ci_local.is_release_only(step), step.if_
+        assert "COMPILER=" not in step.run, "it boots build-all's image"
 
 
 @pytest.mark.unit

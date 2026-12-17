@@ -39,7 +39,9 @@ def _step_index(steps: list[dict], script: str) -> int:
 def test_both_modes_run_on_the_built_image_after_the_tier1_boot_and_before_the_upload():
     steps = _build_all()
     i = _step_index(steps, SCRIPT)
-    assert i > _step_index(steps, TIER1_SCRIPT)
+    # The Tier-1 boot is three steps, one per boot.
+    tier1 = [j for j, s in enumerate(steps) if TIER1_SCRIPT in str(s.get("run", ""))]
+    assert len(tier1) == 3 and i > max(tier1)
     uploads = [j for j, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", ""))]
     assert uploads and min(uploads) > i, "the jamz logs must be uploaded too"
     step = steps[i]

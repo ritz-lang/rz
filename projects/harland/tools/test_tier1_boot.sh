@@ -74,9 +74,18 @@
 # qemu-system-x86_64, OVMF, grub-mkstandalone (x86_64-efi) and python3.
 # mtools, mkfs.vfat and xorriso are not needed.
 #
-# Usage: tools/test_tier1_boot.sh [native|grub|kvm|all]   (default: all)
-#        native, grub and all run under KVM where it works, else TCG
-#        (tools/accel.sh).
+# Usage: tools/test_tier1_boot.sh [native|grub|grub-reboot|kvm|all]
+#        (default: all)
+#        native: the native ESP's boot. grub: the grub disk's first boot,
+#             throttled. grub-reboot: a grub disk of its own, formatted by
+#             one unthrottled grub boot (checked only for its suite and
+#             boot 1), then grub-reboot, grub-g1 and grub-g1-reboot.
+#             main.yml runs each in a step of its own (as one,
+#             a loaded gate host took the boots past the step's 10
+#             minutes). all: native, grub and the grub disk's reboots, one
+#             disk for every grub boot.
+#        native, grub, grub-reboot and all run under KVM where it works,
+#        else TCG (tools/accel.sh).
 #        kvm: only the native ESP, and only under KVM. The
 #             host CPU usually has PCID and INVPCID, so this is the run that
 #             exercises the tagged-TLB path: it also checks
@@ -157,7 +166,16 @@ MODE="${1:-all}"
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
-case "$MODE" in native|grub|kvm|all) ;; *) echo "usage: $0 [native|grub|kvm|all]" >&2; exit 2 ;; esac
+case "$MODE" in native|grub|grub-reboot|kvm|all) ;; *) echo "usage: $0 [native|grub|grub-reboot|kvm|all]" >&2; exit 2 ;; esac
+# The modes that boot the native ESP, and the grub disk's first and later
+# boots. all is every one but kvm's.
+BOOT_NATIVE=0; BOOT_GRUB=0; BOOT_GRUB_REBOOT=0
+case "$MODE" in
+    native) BOOT_NATIVE=1 ;;
+    grub) BOOT_GRUB=1 ;;
+    grub-reboot) BOOT_GRUB_REBOOT=1 ;;
+    all) BOOT_NATIVE=1; BOOT_GRUB=1; BOOT_GRUB_REBOOT=1 ;;
+esac
 COMPILER="${COMPILER:-}"
 case "$COMPILER" in
     ""|ritz0|ritz1_bootstrap|ritz1) ;;
@@ -1210,7 +1228,7 @@ rc=0
 HIGH_MEM=0
 [ "$(mem_mib "$MEM")" -gt 4096 ] 2>/dev/null && HIGH_MEM=1
 
-if [ "$MODE" != grub ]; then
+if [ "$BOOT_NATIVE" = 1 ] || [ "$MODE" = kvm ]; then
     mkdir -p "$WORK/esp-native/EFI/BOOT" "$WORK/esp-native/harland"
     cp "$LOADER_EFI" "$WORK/esp-native/EFI/BOOT/BOOTX64.EFI"
     cp "$KERNEL_ELF" "$WORK/esp-native/harland/kernel.elf"
@@ -1267,7 +1285,7 @@ if [ "$MODE" = kvm ]; then
     exit $rc
 fi
 
-if [ "$MODE" != grub ]; then
+if [ "$BOOT_NATIVE" = 1 ]; then
     qemu-img create -q -f qcow2 -o size=64M "$WORK/native-storage.qcow2" \
         || { echo "FAIL: qemu-img create failed"; exit 1; }
     boot native "$WORK/esp-native" ",disable-legacy=on,queue-size=1024" \
@@ -1320,6 +1338,9 @@ EOF
     # slow mark, which throttled_writes needs.
     STORAGE=(-drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage,throttling.bps-write=8192"
              -device "virtio-blk-pci,drive=storage")
+fi
+
+if [ "$BOOT_GRUB" = 1 ]; then
     boot grub "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     # The framebuffer must come from the multiboot2 tag, not just be absent
     # and tolerated.
@@ -1357,6 +1378,20 @@ EOF
     saved_subtree grub || rc=1
     pool_clean grub || rc=1
     [ "$HIGH_MEM" = 1 ] && { high_memory grub || rc=1; }
+fi
+
+if [ "$BOOT_GRUB_REBOOT" = 1 ] && [ "$BOOT_GRUB" = 0 ]; then
+    # grub-reboot's own disk, formatted by a grub boot: the grub mode checks
+    # that boot in full and throttled, so here it is unthrottled (~50 s, not
+    # ~150) and only has to leave boot 1 and the /var mtime on the disk.
+    boot grub "$WORK/esp-grub" "" \
+        -drive "file=$WORK/storage.qcow2,format=qcow2,if=none,id=storage" \
+        -device "virtio-blk-pci,drive=storage" || rc=1
+    all_passed grub || rc=1
+    persisted grub 1 || rc=1
+fi
+
+if [ "$BOOT_GRUB_REBOOT" = 1 ]; then
     # The same storage disk, booted again: the image survives the reboot
     boot grub-reboot "$WORK/esp-grub" "" "${STORAGE[@]}" || rc=1
     all_passed grub-reboot || rc=1
