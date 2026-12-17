@@ -343,7 +343,7 @@ GENERIC_COPY = "fn g<X>(p: *X) -> X\n    *p\n\npub fn main() -> i32\n    var n: 
 # A pointer as an integer is a different question: this rule leaves it alone.
 INT_CONTROLS = {
     "pointer_of_another_width": ("fn a(n: i64) -> i32\n    0\n\npub fn main() -> i32\n"
-                                 "    var b: i32 = 3\n    a(@b)\n    b\n", 3),
+                                 "    var b: i32 = 3\n    let p: *i32 = @b\n    a(p)\n    b\n", 3),
 }
 
 # Two instances of one enum: `Some` means whichever the slot says, and the

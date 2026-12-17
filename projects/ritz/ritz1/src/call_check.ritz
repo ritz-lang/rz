@@ -542,10 +542,20 @@ pub struct SlotFit
     slot_pointee: TypeKind   # a pointer slot's pointee, TypeKind.Struct for a known struct
     value_pointee: TypeKind  # a pointer value's pointee
     value_depth: i32         # a pointer value's `*`s: 1 for `*T`, 2 for `**S`
+    value_ref: TypeKind      # a pointer value's own kind: Ptr, or Ref / MutRef for `@T` / `@&T`
 
 # A fit of nothing found yet: no class on either side, `pointee` the slot's.
 fn skf_new(pointee: TypeKind) -> SlotFit
-    SlotFit { misfit: SlotMisfit.Fits, slot_class: SlotClass.Unknown, value_class: ValueClass.Unknown, name: strview_empty(), slot_pointee: pointee, value_pointee: TypeKind.Void, value_depth: 1 }
+    SlotFit {
+        misfit: SlotMisfit.Fits,
+        slot_class: SlotClass.Unknown,
+        value_class: ValueClass.Unknown,
+        name: strview_empty(),
+        slot_pointee: pointee,
+        value_pointee: TypeKind.Void,
+        value_depth: 1,
+        value_ref: TypeKind.Ptr,
+    }
 
 # A value of class `class` whose type is named `name`.
 fn skf_named(class: ValueClass, name: StrView) -> SlotFit
@@ -586,8 +596,19 @@ fn skf_value(sm: *Sema, a: *Expr) -> SlotFit
             if cc_sure_int(sm, a) == 1
                 return skf_int_value(a, k)
             skf_struct_value(sm, a)
-        Ptr => skf_ptr_value(sm, a, k, @t)
+        Ptr => skf_ptr_value(sm, a, skf_ref_kind(a, k), @t)
         Unsure | Other | Bad => skf_struct_value(sm, a)
+
+# Ref or MutRef if `a` is a reference, as ritz0 types it: a `@T` / `@&T`
+# value, or `@x` / `@&x` lending one; Ptr for anything else.
+fn skf_ref_kind(a: *Expr, k: TypeKind) -> TypeKind
+    if a.kind == ExprKind.Unary and a.op == OpKind.Addr
+        return TypeKind.Ref
+    if a.kind == ExprKind.Unary and a.op == OpKind.AddrMut
+        return TypeKind.MutRef
+    if k == TypeKind.Ref or k == TypeKind.MutRef
+        return k
+    TypeKind.Ptr
 
 # An integer value `a` of kind `k`: an untyped literal is an i64.
 fn skf_int_value(a: *Expr, k: TypeKind) -> SlotFit
@@ -598,7 +619,8 @@ fn skf_int_value(a: *Expr, k: TypeKind) -> SlotFit
         return skf_new(TypeKind.Void)
     skf_named(ValueClass.Int, name)
 
-# A pointer value `a` of kind `k`, typed `t`.
+# A pointer value `a` of kind `k` (Ptr, or Ref / MutRef for a reference),
+# typed `t`.
 fn skf_ptr_value(sm: *Sema, a: *Expr, k: TypeKind, t: @SemaTy) -> SlotFit
     match cc_ptr_ptr_struct(sm, a)
         Some(pps) =>
@@ -607,11 +629,12 @@ fn skf_ptr_value(sm: *Sema, a: *Expr, k: TypeKind, t: @SemaTy) -> SlotFit
             pp.value_depth = 2
             return pp
         None => pass
-    if k != TypeKind.Ptr
+    if k != TypeKind.Ptr and k != TypeKind.Ref and k != TypeKind.MutRef
         return skf_new(TypeKind.Void)
     # The pointee is kept though the class stays Unknown below.
     var v: SlotFit = skf_new(TypeKind.Void)
     v.value_pointee = t.pointee
+    v.value_ref = k
     if t.pointee == TypeKind.Struct
         if t.name.ptr == null or t.name.len <= 0
             return v
@@ -668,7 +691,16 @@ fn skf_slot(sm: *Sema, t: TypeKind, name_sv: StrView, pointee: TypeKind) -> Slot
 
 # Slot `slot` with value `v`'s side, and the verdict `misfit`.
 fn skf_verdict(slot: SlotFit, v: SlotFit, misfit: SlotMisfit) -> SlotFit
-    SlotFit { misfit: misfit, slot_class: slot.slot_class, value_class: v.value_class, name: v.name, slot_pointee: slot.slot_pointee, value_pointee: v.value_pointee, value_depth: v.value_depth }
+    SlotFit {
+        misfit: misfit,
+        slot_class: slot.slot_class,
+        value_class: v.value_class,
+        name: v.name,
+        slot_pointee: slot.slot_pointee,
+        value_pointee: v.value_pointee,
+        value_depth: v.value_depth,
+        value_ref: v.value_ref,
+    }
 
 fn skf_wide_int(name: StrView) -> i32
     (name.eq("i64") or name.eq("u64")) as i32
@@ -779,9 +811,17 @@ fn skf_struct_into(slot: @SlotFit, v: @SlotFit, name_sv: StrView) -> SlotMisfit
 fn skf_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
     match v.value_class
         Float | Null => SlotMisfit.Num
-        # A pointer to the slot's own type is ref_value's ("write `*`").
-        Ptr => if v.value_pointee != t and ty_int_bits(t) != 64 then SlotMisfit.Num else SlotMisfit.Fits
+        Ptr => skf_ptr_into_int(v, t)
         Unknown | Struct | Int | Bool => SlotMisfit.Fits
+
+fn skf_ptr_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
+    # A pointer to the slot's own type is ref_value's ("write `*`").
+    if v.value_pointee == t
+        return SlotMisfit.Fits
+    # A raw pointer is an address an i64 / u64 holds; a reference is not.
+    if ty_int_bits(t) == 64 and v.value_ref == TypeKind.Ptr
+        return SlotMisfit.Fits
+    SlotMisfit.Num
 
 # A value into a pointer slot.
 fn skf_into_ptr(v: @SlotFit) -> SlotMisfit
@@ -815,6 +855,11 @@ pub fn sk_eprint_slot(t: TypeKind, name_sv: StrView, f: *SlotFit)
 pub fn sk_eprint_value(f: *SlotFit)
     if f.value_class == ValueClass.Ptr
         var d: i32 = 0
+        if f.value_ref == TypeKind.Ref or f.value_ref == TypeKind.MutRef
+            eprint_char('@')
+            if f.value_ref == TypeKind.MutRef
+                eprint_char('&')
+            d = 1
         while d < f.value_depth
             eprint_char('*')
             d += 1

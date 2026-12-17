@@ -88,8 +88,8 @@ ROWS = {
         "`Slot<...>` type", []),
     # const_scalar_addr_refused
     "const_addr": (
-        "const N: i32 = 5\n\nfn main() -> i32\n    let p: i64 = @N\n    return 0\n",
-        "4:18", "cannot take the address of const `N`; a const scalar has no storage", []),
+        "const N: i32 = 5\n\nfn main() -> i32\n    let p: *i32 = @N\n    return 0\n",
+        "4:19", "cannot take the address of const `N`; a const scalar has no storage", []),
     # emit_enum_to_int
     "enum_to_int": (
         _PAYLOAD_E + "fn main() -> i32\n    let e: E = E.B\n    let n: i32 = e as i32\n    return n\n",

@@ -484,11 +484,12 @@ class TypeQueriesMixin:
             if actual.name == 'void' or expected.name == 'void':
                 return True
 
-        # Pointer-to-integer and integer-to-pointer coercion (common for low-level code)
-        if isinstance(actual, (rast.PtrType, rast.RefType)) and isinstance(expected, rast.NamedType):
+        # A raw pointer is an address an i64 / u64 holds, and back; a
+        # reference (`@T`, `@&T`) is not, in either direction
+        if isinstance(actual, rast.PtrType) and isinstance(expected, rast.NamedType):
             if expected.name in {'i64', 'u64'}:
                 return True
-        if isinstance(actual, rast.NamedType) and isinstance(expected, (rast.PtrType, rast.RefType)):
+        if isinstance(actual, rast.NamedType) and isinstance(expected, rast.PtrType):
             if actual.name in {'i64', 'u64'}:
                 return True
 
