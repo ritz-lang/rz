@@ -2,30 +2,86 @@
 # already had. Ordinary files need no slot until a second name is made.
 import ritzlib.option { Option }
 
-const NAME_CAP: i64 = 512
+const STAMP_CAP: i64 = 512
 
-struct Alias
-    name: u64
-    ino: u64
+# Each map is open-addressed: a power of two of slots, found by linear
+# probing from a Fibonacci hash of the key.
+const SLOT_BITS: u64 = 12
+const SLOTS: i64 = 4096
+const FIBONACCI: u64 = 0x9E3779B97F4A7C15
+# A key no path or inode has (path_ino sets the high bit): a free slot.
+const FREE: u64 = 0
+
+# Names that may hold a slot at once. Three quarters of SLOTS keeps
+# probes short, and every inode with a slot has a name with one.
+pub const LINKED_NAMES_CAP: i64 = 3072
 
 struct AccessStamp
     ino: u64
     ns: u64
 
+struct Slot
+    key: u64
+    value: u64
+
+# Nonzero u64 keys to u64 values. A lookup reads only its key's run.
+struct SlotMap
+    slots: [SLOTS]Slot
+    count: i64
+
+fn home(key: u64) -> i64
+    ((key *% FIBONACCI) >> (64 - SLOT_BITS)) as i64
+
+fn next_slot(i: i64) -> i64
+    (i + 1) & (SLOTS - 1)
+
+impl SlotMap
+    # The slot holding `key`, or else the free slot that ends its run.
+    # Callers keep count below SLOTS, so a free slot exists.
+    fn probe(self: @SlotMap, key: u64) -> i64
+        var i: i64 = home(key)
+        while self.slots[i].key != key and self.slots[i].key != FREE
+            i = next_slot(i)
+        i
+
+    fn get(self: @SlotMap, key: u64) -> Option<u64>
+        let i: i64 = self.probe(key)
+        if self.slots[i].key == FREE then None else Some(self.slots[i].value)
+
+    fn put(self: @&SlotMap, key: u64, value: u64)
+        let i: i64 = self.probe(key)
+        if self.slots[i].key == FREE
+            self.count += 1
+        self.slots[i] = Slot { key: key, value: value }
+
+    # Backward-shift deletion: a later key of the run moves into the hole
+    # when the hole lies between its home and where it sits.
+    fn remove(self: @&SlotMap, key: u64)
+        var hole: i64 = self.probe(key)
+        if self.slots[hole].key == FREE
+            return
+        self.count -= 1
+        var j: i64 = next_slot(hole)
+        while self.slots[j].key != FREE
+            let from_home: i64 = (j - home(self.slots[j].key)) & (SLOTS - 1)
+            let from_hole: i64 = (j - hole) & (SLOTS - 1)
+            if from_home >= from_hole
+                self.slots[hole] = self.slots[j]
+                hole = j
+            j = next_slot(j)
+        self.slots[hole].key = FREE
+
+# All zero is empty, so a global FileNames needs no initialiser.
 pub struct FileNames
-    stamps: [NAME_CAP]AccessStamp
+    stamps: [STAMP_CAP]AccessStamp
     used: i64
     next: i64
-    entries: [NAME_CAP]Alias
-    count: i64
+    aliases: SlotMap            # a name with a slot -> its inode
+    groups: SlotMap             # an inode with a slot -> how many names it has
 
 impl FileNames
     pub fn empty() -> FileNames
-        var names: FileNames
-        names.count = 0
-        names.used = 0
-        names.next = 0
-        names
+        FileNames { used: 0, next: 0 }
 
     # Harland stores only mtime. Keep an inode's distinct access time
     # across calls in this VM, evicting in rotation at capacity.
@@ -43,12 +99,12 @@ impl FileNames
         let idx: i64 = match self.stamp(ino)
             Some(i) => i
             None =>
-                if self.used < NAME_CAP
+                if self.used < STAMP_CAP
                     self.used += 1
                     self.used - 1
                 else
                     let old: i64 = self.next
-                    self.next = (self.next + 1) % NAME_CAP
+                    self.next = (self.next + 1) % STAMP_CAP
                     old
         self.stamps[idx] = AccessStamp { ino: ino, ns: ns }
 
@@ -59,22 +115,18 @@ impl FileNames
                 self.stamps[i] = self.stamps[self.used]
             None => pass
 
-    fn index(self: @FileNames, name: u64) -> Option<i64>
-        for i in 0..self.count
-            if self.entries[i].name == name
-                return Some(i)
-        None
-
     fn references(self: @FileNames, ino: u64) -> u64
-        var n: u64 = 0
-        for i in 0..self.count
-            if self.entries[i].ino == ino
-                n += 1
-        n
+        self.groups.get(ino).unwrap_or(0)
+
+    # True when `name` has a slot only because its inode came from it.
+    fn is_origin(self: @FileNames, name: u64) -> bool
+        match self.aliases.get(name)
+            Some(ino) => ino == name
+            None => false
 
     pub fn inode(self: @FileNames, name: u64) -> u64
-        match self.index(name)
-            Some(i) => return self.entries[i].ino
+        match self.aliases.get(name)
+            Some(ino) => return ino
             None => pass
         # The old name may have been removed while an alias lives on.
         var ino: u64 = name
@@ -87,44 +139,45 @@ impl FileNames
         if n == 0 then 1 else n
 
     pub fn can_link(self: @FileNames, name: u64) -> bool
-        self.count + (if self.index(name).is_some() then 1 else 2) <= NAME_CAP
+        let needed: i64 = if self.aliases.get(name).is_some() then 1 else 2
+        self.aliases.count + needed <= LINKED_NAMES_CAP
 
     pub fn link(self: @&FileNames, src: u64, dst: u64) -> bool
-        if src == dst or self.index(dst).is_some() or not self.can_link(src)
+        if src == FREE or dst == FREE or src == dst
+            return false
+        if self.aliases.get(dst).is_some() or not self.can_link(src)
             return false
         let ino: u64 = self.inode(src)
-        if self.index(src).is_none()
-            self.entries[self.count] = Alias { name: src, ino: ino }
-            self.count += 1
-        self.entries[self.count] = Alias { name: dst, ino: ino }
-        self.count += 1
+        if self.aliases.get(src).is_none()
+            self.aliases.put(src, ino)
+            self.groups.put(ino, 1)
+        self.aliases.put(dst, ino)
+        self.groups.put(ino, self.references(ino) + 1)
         true
 
-    fn remove(self: @&FileNames, i: i64)
-        self.count -= 1
-        self.entries[i] = self.entries[self.count]
-
     pub fn unlink(self: @&FileNames, name: u64)
-        let i: i64 = match self.index(name)
+        let ino: u64 = match self.aliases.get(name)
             Some(found) => found
             None =>
                 self.forget(self.inode(name))
                 return
-        let ino: u64 = self.entries[i].ino
-        self.remove(i)
-        if self.references(ino) == 0
+        self.aliases.remove(name)
+        let left: u64 = self.references(ino) - 1
+        if left == 0
+            self.groups.remove(ino)
             self.forget(ino)
-        if self.references(ino) == 1
-            match self.index(ino)
-                Some(last) =>
-                    if self.entries[last].ino == ino
-                        self.remove(last)
-                None => pass
+        else if left == 1 and self.is_origin(ino)
+            self.aliases.remove(ino)
+            self.groups.remove(ino)
+        else
+            self.groups.put(ino, left)
 
     pub fn rename(self: @&FileNames, src: u64, dst: u64)
-        if self.inode(src) == self.inode(dst)
+        if dst == FREE or self.inode(src) == self.inode(dst)
             return
         self.unlink(dst)
-        match self.index(src)
-            Some(i) => self.entries[i].name = dst
+        match self.aliases.get(src)
+            Some(ino) =>
+                self.aliases.remove(src)
+                self.aliases.put(dst, ino)
             None => pass
