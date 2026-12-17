@@ -1,0 +1,112 @@
+# Boot self-test: files written and deleted give their memory back. A batch
+# of files is written through kfs, then unlinked, and the PMM's free pages
+# must come back to within the batch's slack of what was written: the
+# blobs, the directory copies above them and the heap blocks that held them
+# all return to the system, in the runtime tree and, with storage, in the
+# persistent one. The pool drops a deleted file's records a bounded number
+# per group (goliath.reaper), so the persistent tree is measured after
+# enough saves for the reaper to finish.
+
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.fmt.digits { fmt_u64_into }
+import klog { klog, klog_dec }
+import mm.pmm { PAGE_SIZE, pmm_get_free_pages }
+import mm.heap { kalloc, kfree, heap_grown_pages, heap_get_free }
+import fs.kfs { kfs_persist_write, kfs_unlink, kfs_has_storage, kfs_save }
+
+const MIB: u64 = 1048576
+const NAME_BYTES: i64 = 64
+
+# Files written and deleted together, and the saves after them.
+struct Batch
+    dir: StrView
+    files: u64
+    file_bytes: u64
+    saves: i64
+    slack_percent: u64      # of the bytes written, what may stay held
+
+# 300 MiB in the runtime tree.
+const RUNTIME_BATCH: Batch = Batch {
+    dir: "/tmp", files: 12, file_bytes: 25 * MIB, saves: 0, slack_percent: 5
+}
+# 24 MiB in the persistent tree, which the boot gate's 64 MiB pool holds
+# with room: 192 records of 128 KiB, reaped in one group, then the saves a
+# freed block waits for (goliath.txg FREE_DELAY). Its slack also covers
+# what the pool keeps of the metadata it grew (space map, log chain) and
+# the frees the arena leaves untrimmed (mm/heap_arena.ritz
+# ARENA_TRIM_BYTES).
+const PERSIST_BATCH: Batch = Batch {
+    dir: "/var", files: 6, file_bytes: 4 * MIB, saves: 4, slack_percent: 10
+}
+
+# `dir`/reclaim-<n> into `buf`.
+fn file_name(dir: StrView, n: u64, buf: [u8]) -> StrView
+    let prefix: StrView = "/reclaim-"
+    buf.slice(0, dir.len).copy_from(Span { ptr: dir.ptr, len: dir.len })
+    buf.slice(dir.len, dir.len + prefix.len).copy_from(Span { ptr: prefix.ptr, len: prefix.len })
+    var digits_buf: [20]u8
+    let digits: StrView = fmt_u64_into(@digits_buf, n)
+    let at: i64 = dir.len + prefix.len
+    buf.slice(at, at + digits.len).copy_from(Span { ptr: digits.ptr, len: digits.len })
+    StrView { ptr: buf.ptr, len: at + digits.len }
+
+# Write `b`'s files, each its own content, unlink them all, then save the
+# pool `b.saves` times. Every step runs whatever an earlier one did. Whether
+# every step succeeded and the PMM got back all but `b.slack_percent` of
+# what was written.
+fn write_and_delete(b: @Batch) -> bool
+    let before: u64 = pmm_get_free_pages()
+    let grown_before: i64 = heap_grown_pages()
+    let source: *u8 = kalloc(b.file_bytes)
+    if source == null
+        klog("  reclaim: no source buffer\n")
+        return false
+    let bytes: Span<u8> = Span { ptr: source, len: b.file_bytes as i64 }
+    bytes.fill(0x5A)
+    var name_buf: [64]u8            # NAME_BYTES
+    var failed: u64 = 0
+    for n in 0..b.files
+        # A word of its own, so no two files share a blob.
+        *(source as *u64) = n
+        let name: StrView = file_name(b.dir, n, Span { ptr: @name_buf[0], len: NAME_BYTES })
+        if kfs_persist_write(name, source, b.file_bytes) != 0
+            failed += 1
+    let full: u64 = pmm_get_free_pages()
+    for n in 0..b.files
+        let name: StrView = file_name(b.dir, n, Span { ptr: @name_buf[0], len: NAME_BYTES })
+        if kfs_unlink(name).is_err()
+            failed += 1
+    kfree(source)
+    let unlinked: u64 = pmm_get_free_pages()
+    for _ in 0..b.saves
+        if kfs_save() != 0
+            failed += 1
+    let after: u64 = pmm_get_free_pages()
+    let written_pages: u64 = b.files * b.file_bytes / PAGE_SIZE
+    let kept: i64 = before as i64 - after as i64
+    klog("  reclaim ")
+    klog(b.dir)
+    klog(": free pages ")
+    klog_dec(before as i64)
+    klog(" before, ")
+    klog_dec(full as i64)
+    klog(" written, ")
+    klog_dec(unlinked as i64)
+    klog(" deleted, ")
+    klog_dec(after as i64)
+    klog(" at the end; ")
+    klog_dec(failed as i64)
+    klog(" steps failed; arena grew ")
+    klog_dec(heap_grown_pages() - grown_before)
+    klog(" pages, holds ")
+    klog_dec(heap_get_free() as i64)
+    klog(" free bytes\n")
+    failed == 0 and kept * 100 <= (written_pages * b.slack_percent) as i64
+
+# The runtime tree's /tmp, then with storage the persistent /var.
+pub fn kfs_reclaim_self_test() -> bool
+    klog("\nTesting kfs reclaim...\n")
+    let runtime: bool = write_and_delete(@RUNTIME_BATCH)
+    let persistent: bool = not kfs_has_storage() or write_and_delete(@PERSIST_BATCH)
+    runtime and persistent

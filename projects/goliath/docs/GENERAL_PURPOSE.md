@@ -27,8 +27,25 @@ Goliath is the kernel filesystem. `kfs.ritz` keeps two in-memory stores:
 (`memory_store_put_borrowed` in `blob_store.ritz`). Only the `/var` namespace
 is written to the storage device.
 
-A blob is the SHA-256 of its bytes and lives in `MemoryBlobStore` until the
-store is freed. `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:28`). The durable
+A blob is the SHA-256 of its bytes and lives in `MemoryBlobStore` while
+anything holds it. Reclamation is by reference count, not mark and sweep: a
+blob's count is the entries in live directory blobs that name it, plus one
+for a namespace root and one for each open fd's `namespace_hold`, and the
+last `release` frees it and drops its children's (`namespace.ritz`). Every
+rewrite knows the root it replaced, so the dead path is freed at once, at the
+cost of that path; a sweep would walk the whole tree and keep the dead copies
+until it ran. A hard link is one blob under two entries (file identity), and
+a fork holds the root it copied, so neither breaks the count. Deleting,
+replacing or truncating a file hands its bytes, and the directory copies
+above it, back to the store's Allocator (`test/test_reclaim.ritz`). In the
+kernel that is kalloc/kfree: a block of 128 KiB or more (a file blob, a write
+buffer, a large directory) is pages of its own that kfree gives back to the
+PMM, and a smaller one merges with its free neighbours
+(`harland/kernel/src/mm/heap.ritz`). Frees run inside the kfs publish gate
+(`live_begin`), so an AP reader never walks a freed blob. Appends do not copy
+the file each time: an fd's writes go to a buffer that doubles as it grows
+and is committed once, at close or fsync (`harland/kernel/src/fs/wcommit.ritz`,
+`WriteBuffer.grown_cap`). `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:28`). The durable
 form is one image: `image_write` (`image.ritz:71`) walks every live slot and
 emits every live byte. `block_store_save` (`block_store.ritz:216`) writes
 that image into a hole beside the live image. If the new image does not fit

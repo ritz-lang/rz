@@ -1,0 +1,136 @@
+# The memory of a volume opened with its intent log, on the devices a kernel
+# gives one (CombinedWrites over each): as the reaper drops an unlinked
+# file's records group by group, the RAM the pool holds comes back, a commit
+# once the reaping is done costs nothing, and a volume dropped before its
+# changes are committed gives back the records its log buffered.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.memory { PageSource, page_source_get }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.combined_writes { CombinedWrites }
+import goliath.pool_mount { PoolDevices, Mounted, pool_mount }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups, FREE_DELAY }
+import goliath.reaper { REAP_RECORDS }
+import goliath.volume { Volume, VolumeError, volume_open_logged }
+import test.support.file_volume { bytes_of }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_on, formatted_set }
+
+type Disk = CombinedWrites<SimLabels>
+type Vol = Volume<PoolDevices<Disk>, PoolSpace>
+
+# 128 MiB: room for the files and their metadata on one device.
+const SECTORS: i64 = 262144
+# The default record size.
+const RECORD: i64 = 131072
+const MIB: i64 = 1048576
+const FILE_BYTES: i64 = 25 * MIB
+const FILES: i64 = 3
+const PATHS: [3]StrView = ["/a", "/b", "/c"]
+const UNSAVED_BYTES: i64 = 4 * MIB
+
+# The page source the counting one forwards to, and the bytes it has mapped
+# and not had back since it was installed.
+var g_inner: PageSource
+var g_mapped: i64 = 0
+
+fn counting_map(len: i64) -> *u8
+    let f: fn(i64) -> *u8 = g_inner.map
+    let p: *u8 = f(len)
+    if p as i64 > 0
+        g_mapped += len
+    p
+
+fn counting_unmap(p: *u8, len: i64) -> i32
+    g_mapped -= len
+    let f: fn(*u8, i64) -> i32 = g_inner.unmap
+    f(p, len)
+
+# The previous page source, the counting one installed in its place.
+fn counting() -> PageSource
+    g_inner = page_source_get()
+    PageSource { map: counting_map, unmap: counting_unmap }.set()
+
+# The logged volume on `sims`, each device behind CombinedWrites.
+[[test_helper]]
+fn logged(sims: Vec<SimLabels>) -> Vol
+    var from: Vec<SimLabels> = sims
+    var devs: Vec<Disk> = vec_new<Disk>()
+    while from.len() > 0
+        devs.push(CombinedWrites.new(from.pop()))
+    let mounted: Mounted<Disk> = match pool_mount<Disk>(devs)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the pool mounts"
+            unreachable("the assert stops the test")
+    var g: Groups<PoolDevices<Disk>, PoolSpace> = mounted.groups
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, 1000, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn ok(r: Result<(), VolumeError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the operation runs"
+
+[[test_helper]]
+fn commit(v: @&Vol)
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the volume commits"
+
+# Write `len` bytes as file `n`; the caller's copy is gone before this returns.
+[[test_helper]]
+fn write_file(v: @&Vol, n: i64, len: i64)
+    let data: Vec<u8> = bytes_of(len, n)
+    ok(v.write(PATHS[n], data[0..data.len()], None, false, 2000 + n))
+
+[[test]]
+fn test_reap_memory_comes_back_from_a_logged_volume() -> i32
+    let prev: PageSource = counting()
+    var v: Vol = logged(formatted_on(1, SECTORS))
+    commit(@&v)
+    let empty: i64 = g_mapped
+    for n in 0..FILES
+        write_file(@&v, n, FILE_BYTES)
+        commit(@&v)
+    for n in 0..FILES
+        ok(v.remove(PATHS[n], 3000 + n))
+    let records: i64 = FILES * FILE_BYTES / RECORD
+    let groups: i64 = (records + REAP_RECORDS - 1) / REAP_RECORDS + FREE_DELAY as i64
+    for _ in 0..groups
+        commit(@&v)
+    let reaped: i64 = g_mapped
+    commit(@&v)
+    commit(@&v)
+    let settled: i64 = g_mapped
+    prev.set()
+    assert reaped - empty < FILE_BYTES / 8
+    assert settled - reaped < RECORD
+    0
+
+# A logged volume holding a written file its log has buffered, dropped
+# without a commit.
+[[test_helper]]
+fn dropped_unsaved()
+    var v: Vol = logged(formatted_set(1))
+    commit(@&v)
+    write_file(@&v, 0, UNSAVED_BYTES)
+
+[[test]]
+fn test_reap_memory_dropped_volume_gives_back_its_log() -> i32
+    let prev: PageSource = counting()
+    let before: i64 = g_mapped
+    dropped_unsaved()
+    let after: i64 = g_mapped
+    prev.set()
+    assert after - before < UNSAVED_BYTES / 8
+    0

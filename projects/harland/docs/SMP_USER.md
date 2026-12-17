@@ -71,7 +71,7 @@ These are the globals an AP-resident process reaches through its syscalls, IRQs 
 | Frames | `mm/pmm.ritz` bitmap, `pmm_free_pages`, `pmm_next_free` | every map, spawn, exit, DMA | the global pool: none (leaf lock `pmm_lock`). The per-CPU caches: each CPU its own (below) |
 | Page tables | every user PML4 | map/unmap, spawn, exit, shm, DrvDma | the CPU its process is on |
 | | the kernel half (PML4[256..511]), `mm/vmm.ritz g_mmio_next` | boot, MMIO maps | BSP; changes broadcast (§3) |
-| Kernel heap | `mm/heap.ritz heap_free_list` | fs, drivers, channels | BSP. No path that runs locally on an AP allocates from it |
+| Kernel heap | `mm/heap.ritz g_arena`, `g_large` | fs, drivers, channels | BSP. No path that runs locally on an AP allocates from it |
 | DMA / IOMMU | `mm/dma.ritz`, `mm/dma_runs.ritz`, `drivers/iommu/vtd.ritz`, `amdvi.ritz` | DrvDma alloc/free, driver death | BSP |
 | Driver seats | `syscall/runtime/driver.ritz drv_devices` | DrvClaim, DrvIrqWait | BSP. DrvIrqWait reads only its own cap table and IRQ latch |
 | Net seat | `syscall/runtime/net.ritz`: `addr_snapshot`/`addr_generation` (NetAddr), `link_snapshot`, `exchanges[16]`, the service ids | NetPublish, NetAddr, NetInfo, the app exchange, netd restart | BSP |

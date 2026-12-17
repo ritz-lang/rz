@@ -103,7 +103,7 @@ are copies of the kernel half with the user bit clear
 | User stack | 2 MiB, top at `0x7FFF_FFFF_E000` |
 | Driver and shared-memory windows | PML4 slots 251-253 |
 | Kernel physmap, MMIO window | PML4 256, 257 |
-| Kernel heap | 1 GiB at `0xFFFF_FFFF_C000_0000` ([`K/mm/heap.ritz`](../kernel/src/mm/heap.ritz)) |
+| Kernel heap | 512 GiB at `0xFFFF_8100_0000_0000` (PML4[258]): a small-block arena that merges freed neighbours, and blocks of 128 KiB and up on pages of their own that kfree gives back to the PMM ([`K/mm/heap.ritz`](../kernel/src/mm/heap.ritz)) |
 
 Every user pointer a syscall takes is checked: canonical lower half, no
 wraparound, user (and, for writes, writable) on every page

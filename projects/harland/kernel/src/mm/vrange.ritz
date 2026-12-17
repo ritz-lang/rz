@@ -1,0 +1,111 @@
+# vrange: page runs of a fixed address window, handed out first fit and
+# given back with merging, so a window whose pages come and go is reused
+# rather than walked through.
+#
+# Below `top` the free runs are listed by address, no two touching; above
+# it the window is untouched. A run given back that ends at `top` lowers it
+# instead of being listed. The list has VRANGE_RUNS slots: a run given back
+# when they are all taken and it touches none is not reused (its addresses
+# only, never memory), and give says so.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const VRANGE_PAGE: u64 = 4096
+pub const VRANGE_RUNS: i64 = 1024
+
+struct VRun
+    start: u64
+    pages: u64
+
+# Why give could not list a run.
+pub enum VRangeError
+    Full                    # every slot is taken: the run's addresses are lost
+
+pub struct VRanges
+    base: u64
+    limit: u64              # past the window
+    top: u64                # past the highest page handed out
+    runs: [1024]VRun        # VRANGE_RUNS
+    count: i64
+
+fn run_end(r: @VRun) -> u64
+    r.start + r.pages * VRANGE_PAGE
+
+impl VRanges
+    # The window [base, limit), page-aligned, all of it free.
+    pub fn new(base: u64, limit: u64) -> VRanges
+        var v: VRanges
+        v.base = base
+        v.limit = limit
+        v.top = base
+        v.count = 0
+        v
+
+    # The free runs listed below `top`.
+    pub fn runs_listed(self: @VRanges) -> i64
+        self.count
+
+    # Past the highest page handed out and not given back.
+    pub fn high(self: @VRanges) -> u64
+        self.top
+
+    fn remove(self: @&VRanges, at: i64)
+        for i in at..self.count - 1
+            self.runs[i] = self.runs[i + 1]
+        self.count -= 1
+
+    # The start of `pages` free pages: the first listed run that holds
+    # them, else the untouched window above `top`. None when neither does.
+    pub fn take(self: @&VRanges, pages: u64) -> Option<u64>
+        if pages == 0
+            return None
+        for i in 0..self.count
+            if self.runs[i].pages >= pages
+                let start: u64 = self.runs[i].start
+                self.runs[i].start = start + pages * VRANGE_PAGE
+                self.runs[i].pages -= pages
+                if self.runs[i].pages == 0
+                    self.remove(i)
+                return Some(start)
+        if (self.limit - self.top) / VRANGE_PAGE < pages
+            return None
+        let start: u64 = self.top
+        self.top = start + pages * VRANGE_PAGE
+        Some(start)
+
+    # `pages` pages from `start`, which take handed out, are free again.
+    pub fn give(self: @&VRanges, start: u64, pages: u64) -> Result<(), VRangeError>
+        let end: u64 = start + pages * VRANGE_PAGE
+        if end == self.top
+            self.top = start
+            if self.count > 0 and run_end(@self.runs[self.count - 1]) == self.top
+                self.top = self.runs[self.count - 1].start
+                self.count -= 1
+            return Ok(())
+        # The first listed run past `start`.
+        var at: i64 = 0
+        while at < self.count and self.runs[at].start < start
+            at += 1
+        let joins_before: bool = at > 0 and run_end(@self.runs[at - 1]) == start
+        let joins_after: bool = at < self.count and self.runs[at].start == end
+        if joins_before and joins_after
+            self.runs[at - 1].pages += pages + self.runs[at].pages
+            self.remove(at)
+            return Ok(())
+        if joins_before
+            self.runs[at - 1].pages += pages
+            return Ok(())
+        if joins_after
+            self.runs[at].start = start
+            self.runs[at].pages += pages
+            return Ok(())
+        if self.count == VRANGE_RUNS
+            return Err(VRangeError.Full)
+        var i: i64 = self.count
+        while i > at
+            self.runs[i] = self.runs[i - 1]
+            i -= 1
+        self.runs[at] = VRun { start: start, pages: pages }
+        self.count += 1
+        Ok(())

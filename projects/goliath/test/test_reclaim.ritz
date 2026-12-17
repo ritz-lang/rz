@@ -1,0 +1,105 @@
+# Reclaiming the memory of files a namespace no longer names: deleting,
+# replacing and truncating a file gives back its blob and the directory
+# blobs above it, so a store's allocator holds what the live tree reaches
+# and no more.
+
+import ritzlib.memory { Allocator }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import goliath.alloc { allocator_alloc, allocator_free }
+import goliath.hosted { hosted_allocator }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_new_in, memory_store_free, memory_store_total_size
+}
+import goliath.namespace {
+    Namespace, namespace_new, namespace_mkdir, namespace_write, namespace_delete
+}
+import goliath.error { ErrorCode }
+
+const MIB: i64 = 1048576
+const BIG_FILE: i64 = 100 * MIB
+const DELETE_ROUNDS: i64 = 20
+const APPENDS: i64 = 10000
+const APPEND_PIECE: i64 = 4096
+
+# An Allocator over the hosted one that counts the bytes it has handed out
+# and not had back.
+struct CountingAlloc
+    inner: Allocator
+    live: i64           # bytes allocated and not yet freed
+    peak: i64
+
+fn counting_alloc(ctx: *u8, len: i64) -> *u8
+    let c: *CountingAlloc = ctx as *CountingAlloc
+    let p: *u8 = allocator_alloc(@c.inner, len)
+    if p != null
+        c.live += len
+        if c.live > c.peak
+            c.peak = c.live
+    p
+
+fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
+    let c: *CountingAlloc = ctx as *CountingAlloc
+    allocator_free(@c.inner, p, len)
+    c.live -= len
+    0
+
+var g_counter: CountingAlloc
+
+fn counted_store() -> MemoryBlobStore
+    g_counter = CountingAlloc { inner: hosted_allocator(), live: 0, peak: 0 }
+    let counted = Allocator { ctx: @g_counter as *u8, alloc: counting_alloc, free: counting_free }
+    memory_store_new_in(counted)
+
+# A namespace with /build/out, the directories a build writes under.
+[[test_helper]]
+fn build_tree(ns: *Namespace)
+    assert namespace_mkdir(ns, "/build") == ErrorCode.Ok, "mkdir /build"
+    assert namespace_mkdir(ns, "/build/out") == ErrorCode.Ok, "mkdir /build/out"
+
+# `len` bytes whose content depends on `seed`, so each round's file is a
+# blob of its own.
+fn fill(buf: Span<u8>, seed: i64)
+    for i in 0..buf.len
+        buf[i] = ((i / 4096 + seed) & 255) as u8
+
+[[test]]
+fn test_reclaim_delete_returns_store_to_baseline() -> i32
+    var store: MemoryBlobStore = counted_store()
+    var ns: Namespace = namespace_new(@store)
+    build_tree(@ns)
+    let baseline_live: i64 = g_counter.live
+    let baseline_size: u64 = memory_store_total_size(@store)
+    let buf: *u8 = allocator_alloc(@g_counter.inner, BIG_FILE)
+    assert buf != null, "a 100 MiB buffer"
+    let data: Span<u8> = span_from_ptr<u8>(buf, BIG_FILE)
+    for round in 0..DELETE_ROUNDS
+        fill(data, round)
+        assert namespace_write(@ns, "/build/out/big", @data) == ErrorCode.Ok, "write"
+        assert namespace_delete(@ns, "/build/out/big") == ErrorCode.Ok, "delete"
+    allocator_free(@g_counter.inner, buf, BIG_FILE)
+    assert memory_store_total_size(@store) == baseline_size, "the store's blobs are the ones before"
+    assert g_counter.live <= baseline_live + 4096, "the allocator holds what it did before"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_reclaim_replace_and_truncate_keep_one_copy() -> i32
+    var store: MemoryBlobStore = counted_store()
+    var ns: Namespace = namespace_new(@store)
+    build_tree(@ns)
+    let baseline_size: u64 = memory_store_total_size(@store)
+    let buf: *u8 = allocator_alloc(@g_counter.inner, BIG_FILE)
+    assert buf != null, "a 100 MiB buffer"
+    let data: Span<u8> = span_from_ptr<u8>(buf, BIG_FILE)
+    for round in 0..4
+        fill(data, round)
+        assert namespace_write(@ns, "/build/out/big", @data) == ErrorCode.Ok, "replace"
+        let one_copy: u64 = baseline_size + BIG_FILE as u64 + MIB as u64
+        assert memory_store_total_size(@store) < one_copy, "one copy of the file"
+    let empty: Span<u8> = span_from_ptr<u8>(buf, 0)
+    assert namespace_write(@ns, "/build/out/big", @empty) == ErrorCode.Ok, "truncate"
+    allocator_free(@g_counter.inner, buf, BIG_FILE)
+    assert memory_store_total_size(@store) <= baseline_size + 4096, "the truncated bytes are gone"
+    memory_store_free(@store)
+    0

@@ -1,40 +1,69 @@
-# Harland Kernel Heap Allocator (First-Fit Free List)
+# Harland kernel heap: kalloc and kfree
 #
-# Provides kalloc() and kfree() for dynamic memory allocation.
-# Uses a first-fit free list with block splitting.
+# Two kinds of block, by size:
 #
-# Depends on PMM for physical pages and VMM for mapping them.
+#   * small (under HEAP_LARGE_MIN): first fit from one arena
+#     (mm/heap_arena.ritz) at the bottom of the heap's window, grown a few
+#     pages at a time. A freed block merges with its free neighbours, so
+#     what a run of frees gives back serves a larger request instead of
+#     growing the arena, and every ARENA_TRIM_BYTES freed the whole pages
+#     inside free blocks go back to the PMM, mapped again when a block that
+#     covers them is taken.
+#   * large (HEAP_LARGE_MIN and up): pages of their own in the top half of
+#     the window, mapped at kalloc and given back to the PMM at kfree. These
+#     are the file blobs, write buffers and directories kfs holds, so a file
+#     deleted, replaced or truncated returns its memory to the system.
+#
+# A large kfree, and an arena trim, take their leaves out of every CPU's TLB
+# before a frame goes back: they quarantine the leaves, flush once
+# everywhere, then free the frames. The flush is this CPU's alone until
+# ap_boot_all (arch/x86_64/apic.ritz) registers mm/tlb.ritz's, which
+# reaches the APs (heap_set_kernel_flush): the heap sits below the SMP
+# layer. Like every shootdown that is the BSP's to send, so a callee an AP
+# runs on the BSP's behalf (arch/x86_64/apcall.ritz) frees only small
+# blocks.
+#
+# Depends on the PMM for frames and the VMM for mapping them.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import klog { klog, klog_hex, klog_dec }
+import klog { klog, klog_hex }
 import serial { StrView }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
-import mm.vmm { PTE_WRITABLE, vmm_map_page, vmm_init_kernel_slot }
+import mm.vmm {
+    PTE_WRITABLE, vmm_map_page, vmm_init_kernel_slot, vmm_kernel_pml4, vmm_quarantine_leaf_in,
+    vmm_take_quarantined_in, vmm_flush_tlb_all, vmm_virt_to_phys
+}
+import mm.heap_arena { HeapArena, ArenaPages, ARENA_HEADER }
+import mm.vrange { VRanges }
 
 # ============================================================================
 # Heap Configuration
 # ============================================================================
 
 # The heap owns PML4[258], 512 GiB, as much as the physmap reaches: RAM
-# bounds the heap, never its window. It is mapped 4 KiB at a time as it
-# grows, except the slot's last 2 MiB, past HEAP_END, which the VMM
-# self-test maps. kheap_init gives the slot its PDPT before any process
-# PML4 copies the kernel half, so every process sees the heap's growth.
+# bounds the heap, never its window. The small arena grows up from
+# HEAP_START, the large blocks live from HEAP_LARGE_BASE; each half is
+# 256 GiB. Pages are mapped 4 KiB at a time, except the slot's last 2 MiB,
+# past HEAP_END, which the VMM self-test maps. kheap_init gives the slot its
+# PDPT before any process PML4 copies the kernel half, so every process sees
+# the heap's mappings.
 
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFFFFFF80000000
 pub const HEAP_START: u64 = 0xFFFF810000000000
 pub const HEAP_MAX_SIZE: u64 = 0x7FFFE00000  # 512 GiB less 2 MiB
 pub const HEAP_END: u64 = HEAP_START + HEAP_MAX_SIZE
-const HEAP_BLOCK_MAGIC: u64 = 0x4845415042434B21
+pub const HEAP_LARGE_BASE: u64 = HEAP_START + 0x4000000000
+# The smallest request that gets pages of its own: a smaller one shares
+# arena pages, which go back only when a trim finds them free.
+pub const HEAP_LARGE_MIN: u64 = 0x20000            # 128 KiB
+const LARGE_MAGIC: u64 = 0x4C41524745424C4B
+const LARGE_ALLOCATED: u64 = 0
 
-# Block header (placed before each allocation)
-# next: pointer to next free block (0 if end or allocated)
-# size: size of this block including header (minimum 32 bytes)
-# magic: validation magic number
-# flags: bit 0 = free (1) or allocated (0)
-struct HeapBlock
-    next: u64
-    size: u64
+# A large block's header, at the start of its first page.
+struct LargeHeader
+    pages: u64
+    size: u64                   # the request
     magic: u64
     flags: u64
 
@@ -42,25 +71,39 @@ struct HeapBlock
 # Heap State
 # ============================================================================
 
-var heap_start: u64 = 0
-var heap_end: u64 = 0
-var heap_free_list: u64 = 0
+var heap_end: u64 = 0           # past the arena's last mapped page
 var heap_initialized: bool = false
-# PMM pages heap_expand has taken since kheap_init (heap_grown_pages).
-var heap_grown: u64 = 0
+var g_arena: HeapArena
+var g_large: VRanges
+# Pages the large blocks hold now.
+var g_large_pages: u64 = 0
+# Past the highest large page ever mapped: below it, page tables exist.
+var g_large_mapped_high: u64 = HEAP_LARGE_BASE
+# Flushes `pages` kernel-half pages from an address on every CPU that may
+# hold them (heap_set_kernel_flush); null until one is registered.
+var g_kernel_flush: fn(u64, u64) = null
+# PMM pages the heap holds beyond kheap_init's, large blocks aside: the
+# arena's frames and every page table either half has made
+# (heap_grown_pages). A trim makes it fall.
+var heap_grown: i64 = 0
+
+# A run of arena pages a trim released and has not yet settled.
+struct PageRun
+    start: u64
+    end: u64
+
+# The runs one settle gives back; a trim with more settles early.
+const RELEASED_RUNS: i64 = 64
+var g_released: [64]PageRun     # RELEASED_RUNS
+var g_released_count: i64 = 0
 
 # The spans one page table and one page directory map. Past kheap_init the
-# heap's growth allocates a table each time it enters a new span of either.
+# heap allocates a table each time it first maps a page in a new span.
 const PAGE_TABLE_SPAN: u64 = 0x200000
 const PAGE_DIRECTORY_SPAN: u64 = 0x40000000
 
-# Minimum block size (header + some data)
-# NOTE: Using larger minimum to avoid tight splits that may cause issues
-const HEAP_MIN_BLOCK: u64 = 128
-
-# The most free blocks a walk of the free list visits, so a corrupted list
-# that loops still ends.
-const FREE_LIST_WALK_LIMIT: i32 = 10000
+# The arena grows by at least this many pages at a time.
+const ARENA_GROWTH_MIN_PAGES: u64 = 4
 
 # ============================================================================
 # Heap Initialization
@@ -73,17 +116,14 @@ pub enum HeapInitError
     NoFrame                     # the PMM ran out before `initial_pages`
     NoMapping                   # the VMM could not map an initial page
 
-# Set the heap up with `initial_pages` mapped as one free block.
+# Set the heap up with `initial_pages` (at least one) mapped as the arena.
 pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
     if heap_initialized
         return Err(HeapInitError.AlreadyInitialized)
     if not vmm_init_kernel_slot(HEAP_START)
         return Err(HeapInitError.NoSlot)
-    heap_start = HEAP_START
-    heap_end = heap_start
-
-    var i: u64 = 0
-    while i < initial_pages
+    heap_end = HEAP_START
+    for i in 0..initial_pages
         let phys: u64 = pmm_alloc_page()
         if phys == 0
             return Err(HeapInitError.NoFrame)
@@ -91,30 +131,84 @@ pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
             pmm_free_page(phys)
             return Err(HeapInitError.NoMapping)
         heap_end = heap_end + PAGE_SIZE
-        i = i + 1
-
-    let block: *HeapBlock = heap_start as *HeapBlock
-    block.next = 0
-    block.size = heap_end - heap_start
-    block.magic = HEAP_BLOCK_MAGIC
-    block.flags = 1
-
-    heap_free_list = heap_start
+    let pages = ArenaPages { commit: arena_commit, release: arena_release, settle: arena_settle }
+    g_arena = HeapArena.over(HEAP_START, heap_end - HEAP_START, pages)
+    g_large = VRanges.new(HEAP_LARGE_BASE, HEAP_END)
     heap_initialized = true
     Ok(())
 
-# Pages the heap's window still has room for past heap_end.
-fn heap_window_pages_left() -> u64
-    (HEAP_END - heap_end) / PAGE_SIZE
+# Flush freed large blocks with `flush`, which takes a kernel-half address
+# and a page count off every CPU's TLB and returns once they all have.
+pub fn heap_set_kernel_flush(flush: fn(u64, u64))
+    g_kernel_flush = flush
 
-# Map up to `pages` new pages at heap_end; the count actually mapped. None
-# past the window or past the PMM's free frames, so a request RAM can't hold
-# takes nothing from it; fewer when the PMM or the VMM runs out part way.
+# Flush every kernel-half translation on every CPU that may hold one.
+fn flush_everywhere(start: u64, pages: u64)
+    if g_kernel_flush == null
+        vmm_flush_tlb_all()
+        return
+    let flush: fn(u64, u64) = g_kernel_flush
+    flush(start, pages)
+
+# Map a frame at each page of [start, end) the arena's trim released.
+# False when the PMM or the VMM runs out; the pages mapped so far stay.
+fn arena_commit(start: u64, end: u64) -> bool
+    for page in 0..(end - start) / PAGE_SIZE
+        let at: u64 = start + page * PAGE_SIZE
+        if vmm_virt_to_phys(at) == 0
+            let phys: u64 = pmm_alloc_page()
+            if phys == 0
+                return false
+            if vmm_map_page(at, phys, PTE_WRITABLE) != 0
+                pmm_free_page(phys)
+                return false
+            heap_grown += 1
+    true
+
+# Quarantine the mapped pages of [start, end), for arena_settle to free.
+fn arena_release(start: u64, end: u64)
+    if g_released_count == RELEASED_RUNS
+        arena_settle()
+    let pml4: u64 = vmm_kernel_pml4()
+    for page in 0..(end - start) / PAGE_SIZE
+        vmm_quarantine_leaf_in(pml4, start + page * PAGE_SIZE)
+    g_released[g_released_count] = PageRun { start: start, end: end }
+    g_released_count += 1
+
+# Flush once everywhere, then give the frames of every released run back.
+fn arena_settle()
+    if g_released_count == 0
+        return
+    flush_everywhere(HEAP_START, 0)
+    let pml4: u64 = vmm_kernel_pml4()
+    for r in 0..g_released_count
+        let run: PageRun = g_released[r]
+        for page in 0..(run.end - run.start) / PAGE_SIZE
+            match vmm_take_quarantined_in(pml4, run.start + page * PAGE_SIZE)
+                Some(phys) =>
+                    pmm_free_page(phys)
+                    heap_grown -= 1
+                None => pass
+    g_released_count = 0
+
+# The page tables mapping the page at `virt` (offset `from` its half's base)
+# makes, when no page there was mapped before.
+fn tables_for(virt: u64, from: u64) -> u64
+    var tables: u64 = 0
+    if (virt - from) % PAGE_TABLE_SPAN == 0
+        tables = tables + 1
+    if (virt - from) % PAGE_DIRECTORY_SPAN == 0
+        tables = tables + 1
+    tables
+
+# Map up to `pages` new pages at heap_end for the arena; the count actually
+# mapped. None past the arena's half or past the PMM's free frames, so a
+# request RAM can't hold takes nothing from it; fewer when the PMM or the
+# VMM runs out part way.
 fn heap_expand(pages: u64) -> u64
-    if pages > heap_window_pages_left() or pages > pmm_get_free_pages()
+    if pages > (HEAP_LARGE_BASE - heap_end) / PAGE_SIZE or pages > pmm_get_free_pages()
         return 0
-    var i: u64 = 0
-    while i < pages
+    for i in 0..pages
         let phys: u64 = pmm_alloc_page()
         if phys == 0
             return i
@@ -123,267 +217,152 @@ fn heap_expand(pages: u64) -> u64
             pmm_free_page(phys)
             return i
         heap_end = heap_end + PAGE_SIZE
-        heap_grown = heap_grown + 1
-        if (virt - HEAP_START) % PAGE_TABLE_SPAN == 0
-            heap_grown = heap_grown + 1
-        if (virt - HEAP_START) % PAGE_DIRECTORY_SPAN == 0
-            heap_grown = heap_grown + 1
-        i = i + 1
+        heap_grown += 1 + tables_for(virt, HEAP_START) as i64
     pages
 
-# Pages the heap's growth has taken from the PMM since kheap_init: its new
-# frames and the page tables that map them. The heap never gives a page
-# back, so a count of free pages compared across a window that grew the
-# heap is short by exactly the growth of this number.
-pub fn heap_grown_pages() -> u64
+# Pages the heap holds from the PMM beyond kheap_init's: the arena's frames
+# and the page tables of both halves. A large block's own frames are not
+# counted (heap_large_pages). So a count of free pages compared across a
+# window is short by exactly this number's change, plus the change in
+# large pages held; a trim makes it fall.
+pub fn heap_grown_pages() -> i64
     heap_grown
+
+# Pages the large blocks hold now, headers included.
+pub fn heap_large_pages() -> u64
+    g_large_pages
 
 # ============================================================================
 # Allocation
 # ============================================================================
 
-
-# Point the free list (or free block `prev`, when non-zero) at `next`.
-fn heap_link_after(prev: u64, next: u64)
-    if prev == 0
-        heap_free_list = next
-    else
-        let prev_block: *HeapBlock = prev as *HeapBlock
-        (*prev_block).next = next
-
-# Allocate `total_size` bytes from free block `curr` (preceded in the free list
-# by `prev`, 0 if it is the head): split off the remainder as a new free block
-# when it is big enough, unlink, mark allocated, and return its data pointer.
-fn heap_take_block(prev: u64, curr: u64, total_size: u64) -> *u8
-    let block: *HeapBlock = curr as *HeapBlock
-    let remaining: u64 = (*block).size - total_size
-
-    if remaining >= HEAP_MIN_BLOCK
-        # Split the block
-        let new_block_addr: u64 = curr + total_size
-
-        # Write directly using pointer arithmetic
-        let new_next_ptr: *u64 = new_block_addr as *u64
-        let new_size_ptr: *u64 = (new_block_addr + 8) as *u64
-        let new_magic_ptr: *u64 = (new_block_addr + 16) as *u64
-        let new_flags_ptr: *u64 = (new_block_addr + 24) as *u64
-
-        *new_next_ptr = (*block).next
-        *new_size_ptr = remaining
-        *new_magic_ptr = HEAP_BLOCK_MAGIC
-        *new_flags_ptr = 1
-
-        (*block).size = total_size
-        (*block).next = new_block_addr
-
-        # Update free list
-        heap_link_after(prev, new_block_addr)
-    else
-        # Use entire block
-        heap_link_after(prev, (*block).next)
-
-    # Mark as allocated
-    (*block).flags = 0
-    (*block).next = 0
-
-    # Return pointer to data (after header)
-    return (curr + 32) as *u8
-
-# `size` bytes from the heap, or null when the heap is not set up or can't
-# hold them: the PMM is out of frames or the heap's window is full.
+# `size` bytes from the heap, 8-byte aligned, or null when the heap is not
+# set up or can't hold them: the PMM is out of frames or the window is full.
 pub fn kalloc(size: u64) -> *u8
     if not heap_initialized or size > HEAP_MAX_SIZE
-        return 0 as *u8
+        return null
+    if size >= HEAP_LARGE_MIN
+        return large_alloc(size)
+    match g_arena.alloc(size)
+        Some(p) => return p
+        None => pass
+    # Grow by what the request needs; merging with a free last block may
+    # make that more than enough.
+    let needed: u64 = (size + 2 * ARENA_HEADER + PAGE_SIZE - 1) / PAGE_SIZE
+    let pages: u64 = if needed < ARENA_GROWTH_MIN_PAGES then ARENA_GROWTH_MIN_PAGES else needed
+    let grown: u64 = heap_expand(pages)
+    # The pages grown join the arena even when the PMM ran out part way, so
+    # they are not lost to the heap.
+    if grown > 0
+        g_arena.grow(grown * PAGE_SIZE)
+    match g_arena.alloc(size)
+        Some(p) => p
+        None => null
 
-    # Calculate actual size needed (header + data, aligned to 8 bytes)
-    let aligned_size: u64 = (size + 7) & 18446744073709551608
-    var total_size: u64 = aligned_size + 32
+# A large block: its own pages, mapped now, its header on the first.
+fn large_alloc(size: u64) -> *u8
+    let pages: u64 = (size + ARENA_HEADER + PAGE_SIZE - 1) / PAGE_SIZE
+    if pages > pmm_get_free_pages()
+        return null
+    let start: u64 = match g_large.take(pages)
+        Some(a) => a
+        None => return null
+    for i in 0..pages
+        let virt: u64 = start + i * PAGE_SIZE
+        let phys: u64 = pmm_alloc_page()
+        if phys == 0
+            large_release(start, i, pages)
+            return null
+        if vmm_map_page(virt, phys, PTE_WRITABLE) != 0
+            pmm_free_page(phys)
+            large_release(start, i, pages)
+            return null
+        if virt >= g_large_mapped_high
+            heap_grown += tables_for(virt, HEAP_LARGE_BASE) as i64
+            g_large_mapped_high = virt + PAGE_SIZE
+    g_large_pages = g_large_pages + pages
+    let h: *LargeHeader = start as *LargeHeader
+    h.pages = pages
+    h.size = size
+    h.magic = LARGE_MAGIC
+    h.flags = LARGE_ALLOCATED
+    (start + ARENA_HEADER) as *u8
 
-    if total_size < HEAP_MIN_BLOCK
-        total_size = HEAP_MIN_BLOCK
-
-    # Search free list (first fit)
-    var prev: u64 = 0
-    var curr: u64 = heap_free_list
-
-    while curr != 0
-        let block: *HeapBlock = curr as *HeapBlock
-
-        # Validate block
-        if (*block).magic != HEAP_BLOCK_MAGIC
-            klog("[heap] CORRUPTION: bad magic at " as StrView)
-            klog_hex(curr)
-            klog(" magic=" as StrView)
-            klog_hex((*block).magic)
-            klog("\n" as StrView)
-            return 0 as *u8
-
-        if ((*block).flags & 1) != 0 and (*block).size >= total_size
-            # Found a suitable block
-            return heap_take_block(prev, curr, total_size)
-
-        prev = curr
-        curr = (*block).next
-
-    # No suitable block found - expand heap
-    let pages_needed: u64 = (total_size + PAGE_SIZE - 1) / PAGE_SIZE
-
-    # Expand by at least 4 pages to reduce expansion frequency
-    var pages_to_expand: u64 = pages_needed
-    if pages_to_expand < 4
-        pages_to_expand = 4
-
-    let new_start: u64 = heap_end
-    let grown: u64 = heap_expand(pages_to_expand)
-    if grown == 0
-        return 0 as *u8
-
-    # The pages grown are a free block even when the PMM ran out part way,
-    # so they are not lost to the heap.
-    let new_block: *HeapBlock = new_start as *HeapBlock
-    new_block.next = 0
-    new_block.size = grown * PAGE_SIZE
-    new_block.magic = HEAP_BLOCK_MAGIC
-    new_block.flags = 1
-
-    # Add to free list
-    if heap_free_list == 0
-        heap_free_list = new_start
-    else
-        # Find end of free list
-        var curr2: u64 = heap_free_list
-        while curr2 != 0
-            let b: *HeapBlock = curr2 as *HeapBlock
-            if (*b).next == 0
-                (*b).next = new_start
-                break
-            curr2 = (*b).next
-
-    if grown < pages_needed
-        return 0 as *u8
-    return kalloc(size)
+# Give back a large block's `mapped` pages from `start`, out of every TLB,
+# and the `pages` of address space it took.
+fn large_release(start: u64, mapped: u64, pages: u64)
+    let pml4: u64 = vmm_kernel_pml4()
+    for i in 0..mapped
+        vmm_quarantine_leaf_in(pml4, start + i * PAGE_SIZE)
+    if mapped > 0
+        flush_everywhere(start, mapped)
+    for i in 0..mapped
+        match vmm_take_quarantined_in(pml4, start + i * PAGE_SIZE)
+            Some(phys) => pmm_free_page(phys)
+            None => pass
+    match g_large.give(start, pages)
+        Ok(_) => pass
+        Err(_) =>
+            klog("[heap] large window's free list is full; addresses lost at ")
+            klog_hex(start)
+            klog("\n")
 
 # ============================================================================
 # Deallocation
 # ============================================================================
 
-# Free allocated memory
+# Give back a block kalloc returned: 0, or -1 for null, a pointer the heap
+# did not hand out, or one already freed (nothing changes).
 pub fn kfree(ptr: *u8) -> i32
-    if ptr == (0 as *u8)
+    if ptr == null or not heap_initialized
         return -1
+    let addr: u64 = ptr as u64
+    if addr >= HEAP_LARGE_BASE and addr < HEAP_END
+        return large_free(addr)
+    match g_arena.free(ptr)
+        Ok(_) => pass
+        Err(_) => return -1
+    if g_arena.trim_due()
+        g_arena.trim()
+    0
 
-    if not heap_initialized
+fn large_free(addr: u64) -> i32
+    let start: u64 = addr - ARENA_HEADER
+    if start % PAGE_SIZE != 0
         return -1
-
-    # Get block header
-    let block_addr: u64 = (ptr as u64) - 32
-    let block: *HeapBlock = block_addr as *HeapBlock
-
-    # Validate
-    if (*block).magic != HEAP_BLOCK_MAGIC
+    let h: *LargeHeader = start as *LargeHeader
+    if h.magic != LARGE_MAGIC or h.flags != LARGE_ALLOCATED
         return -1
-
-    if ((*block).flags & 1) != 0
-        return -1
-
-    # Mark as free
-    (*block).flags = 1
-
-    # Add to free list (at head for simplicity)
-    (*block).next = heap_free_list
-    heap_free_list = block_addr
-
-    return 0
+    let pages: u64 = h.pages
+    h.magic = 0
+    g_large_pages = g_large_pages - pages
+    large_release(start, pages, pages)
+    0
 
 # ============================================================================
 # Statistics
 # ============================================================================
 
-# Get heap statistics
+# Bytes the heap has mapped: the arena and the large blocks.
 pub fn heap_get_used() -> u64
     if not heap_initialized
         return 0
-    return heap_end - heap_start
+    heap_end - HEAP_START + g_large_pages * PAGE_SIZE
 
+# Bytes the arena's free blocks hold: what small requests can have without
+# growing it.
 pub fn heap_get_free() -> u64
     if not heap_initialized
         return 0
+    g_arena.free_bytes()
 
-    var total_free: u64 = 0
-    var curr: u64 = heap_free_list
-    var block_count: i32 = 0
-
-    while curr != 0 and block_count < FREE_LIST_WALK_LIMIT
-        let block: *HeapBlock = curr as *HeapBlock
-        if (*block).magic == HEAP_BLOCK_MAGIC
-            if ((*block).flags & 1) != 0
-                total_free = total_free + (*block).size - 32
-        else
-            break
-        curr = (*block).next
-        block_count = block_count + 1
-
-    return total_free
-
-# Debug: dump heap state
-pub fn heap_dump()
+# Whether the arena's free list is whole (mm/heap_arena.ritz
+# HeapArena.check); a break is logged. An overrun that clobbers a free
+# neighbour's header, footer or links is caught here.
+pub fn heap_check() -> bool
     if not heap_initialized
-        klog("Heap not initialized\n" as StrView)
-        return
-
-    klog("Heap dump:\n" as StrView)
-    klog("  Start: " as StrView)
-    klog_hex(heap_start)
-    klog(" End: " as StrView)
-    klog_hex(heap_end)
-    klog(" FreeList: " as StrView)
-    klog_hex(heap_free_list)
-    klog("\n" as StrView)
-
-    var block_count: i32 = 0
-    var curr: u64 = heap_free_list
-    while curr != 0 and block_count < 10
-        let block: *HeapBlock = curr as *HeapBlock
-        klog("  Block at " as StrView)
-        klog_hex(curr)
-        klog(": size=" as StrView)
-        klog_dec((*block).size)
-        klog(" magic=" as StrView)
-        klog_hex((*block).magic as u64)
-        klog(" flags=" as StrView)
-        klog_hex((*block).flags as u64)
-        klog(" next=" as StrView)
-        klog_hex((*block).next)
-        klog("\n" as StrView)
-        curr = (*block).next
-        block_count = block_count + 1
-
-# Check the free list's integrity: returns 0 if OK, -1 (after logging the
-# bad block) if corrupted. Every free block carries the magic, is marked
-# free, lies inside [heap_start, heap_end) and is at least HEAP_MIN_BLOCK
-# bytes, so an overrun that clobbers a neighbour's next/size (and not its
-# magic) is caught too.
-pub fn heap_check() -> i32
-    if not heap_initialized
-        return -1
-
-    var curr: u64 = heap_free_list
-    var block_count: i32 = 0
-    while curr != 0 and block_count < FREE_LIST_WALK_LIMIT
-        if curr < heap_start or curr >= heap_end
-            klog("[heap_check] CORRUPTION: free-list link out of the heap: " as StrView)
-            klog_hex(curr)
-            klog("\n" as StrView)
-            return -1
-        let block: *HeapBlock = curr as *HeapBlock
-        let size: u64 = (*block).size
-        if (*block).magic != HEAP_BLOCK_MAGIC or ((*block).flags & 1) == 0 or size < HEAP_MIN_BLOCK or size > heap_end - curr
-            klog("[heap_check] CORRUPTION at " as StrView)
-            klog_hex(curr)
-            klog(" size=" as StrView)
-            klog_hex(size)
-            klog("\n" as StrView)
-            return -1
-        curr = (*block).next
-        block_count = block_count + 1
-    0
+        return false
+    if g_arena.check()
+        return true
+    klog("[heap_check] CORRUPTION in the arena's free list\n" as StrView)
+    false

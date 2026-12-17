@@ -20,6 +20,7 @@ import goliath.blob_store { MemoryBlobStore, memory_store_free }
 import goliath.namespace { Namespace, namespace_new, namespace_read, namespace_exists, namespace_stat, namespace_write, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_readlink, NsStat }
 import goliath.block_store { BlockDevice }
 import ritzlib.box { Box, box_empty, box_new }
+import ritzlib.memory { PageSource, page_source_get }
 import goliath.import_g1 { load_namespace }
 import fs.g2 { KernelVolume, g2_format, g2_open }
 import goliath.error { ErrorCode }
@@ -1525,3 +1526,51 @@ fn test_save_excludes_tmp() -> i32
     memory_store_free(@rstore)
     rig_end(r)
     0
+
+# The page source a test's counting one forwards to, and the bytes mapped
+# through it and not given back since it was installed.
+var g_pages_inner: PageSource
+var g_pages_mapped: i64 = 0
+
+fn counting_map(len: i64) -> *u8
+    let f: fn(i64) -> *u8 = g_pages_inner.map
+    let p: *u8 = f(len)
+    if p as i64 > 0
+        g_pages_mapped += len
+    p
+
+fn counting_unmap(p: *u8, len: i64) -> i32
+    g_pages_mapped -= len
+    let f: fn(*u8, i64) -> i32 = g_pages_inner.unmap
+    f(p, len)
+
+const RECOVERIES: i64 = 4
+const RECOVERY_FILE_BYTES: i64 = 1048576
+
+# A save of a diverged subtree opens the pool again in place of the volume
+# it had: the volume it replaces, and the log it buffered, are given back,
+# so recovering again and again costs no more memory than recovering once.
+[[test]]
+fn test_recovery_gives_back_the_volume_it_replaces() -> i32
+    g_pages_inner = page_source_get()
+    let prev: PageSource = PageSource { map: counting_map, unmap: counting_unmap }.set()
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    var big: Vec<u8> = vec_zeroed<u8>(RECOVERY_FILE_BYTES)
+    let c: FileCommit = file_commit("/big", big[0..RECOVERY_FILE_BYTES])
+    assert persist_commit(@p, @c).is_ok()
+    p.diverged = true
+    assert persist_save(@p).is_ok()
+    assert not p.diverged, "the save recovered"
+    let once: i64 = g_pages_mapped
+    for _ in 0..RECOVERIES
+        assert persist_commit(@p, @c).is_ok()
+        p.diverged = true
+        assert persist_save(@p).is_ok()
+    let again: i64 = g_pages_mapped
+    rig_end(r)
+    prev.set()
+    assert again - once < RECOVERY_FILE_BYTES
+    0
+
