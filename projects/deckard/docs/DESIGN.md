@@ -31,7 +31,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
 | remote | `lib/remote/refspec.ritz`, `remote.ritz` | refspecs (`+`, globs), `[remote]` and `[branch]` config, the URL forms git reports | `lib/config`, `lib/refs` |
-| transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, or one ssh command per service (upload-pack v2, receive-pack v0); the answer readers both share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
+| transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `daemon.ritz`, `daemon_url.ritz`, `pipe.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `resolve.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, one ssh command per service, or one git daemon connection per service (upload-pack v2, receive-pack v0); the stream a service keeps open, and the answer readers all share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
 | commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/remote_fetch.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
@@ -317,7 +317,7 @@ matching idx and its trailer; a pack it writes must pass `git verify-pack` and
 
 `lib/proto` is sans-IO. It is fed reply bytes and asked for request bytes; a
 transport performs the round trip: `lib/transport/http.ritz` for smart HTTP,
-`lib/transport/ssh.ritz` for SSH. This is
+`lib/transport/ssh.ritz` for SSH, `lib/transport/daemon.ritz` for git://. This is
 the same shape as `projects/ssh`'s layers.
 
 ```ritz
@@ -375,7 +375,19 @@ are the bytes the HTTP driver posts; answers go through the same readers
 grammar (`-i`, `-p`, `-o`, `-F`, `-l`). When ssh fails it says why on
 stderr and the command ends as git's does, with "Could not read from remote
 repository". Its tests are twins against git through a throwaway sshd on
-127.0.0.1 (`test/support/sshd.ritz`).
+127.0.0.1 (`test/support/sshd.ritz`). The git daemon driver takes
+`git://host[:port]/path` (`daemon_url.ritz`: port 9418 by default, the path
+percent-decoded and `/~user` home-relative as git reads it, control bytes
+and strange hosts refused) and opens one TCP connection per service through
+the same `Connector` dial as http, so Linux and Harland both carry it. Each
+opens with the request pkt-line `git-upload-pack /path\0host=<host>\0`
+(`\0version=2\0` after it for upload-pack); from there the service is the
+ssh driver's, on the shared `pipe.ritz`. A daemon's `ERR` refusal ends the
+command as git's does, `fatal: remote error: <why>`, exit 128. Its tests
+are twins against git through a throwaway `git daemon` on 127.0.0.1
+(`test/support/daemon.ritz`, `test/test_daemon_cmd.ritz`): clone, fetch, a
+glob refspec, a push round trip, a refused non-fast-forward and a refused
+repository, `git fsck --strict` on each result.
 
 ### Commands
 
@@ -541,8 +553,8 @@ The corpus is this monorepo's own objects (about 57,700 objects, 45 MiB packed
 when this was written), a synthetic SHA-256 repository, generated histories
 for merge-base, and deliberately corrupted or hostile repositories (truncated
 packs, oversized lengths, `..` and `.git` entries) for `fsck` and checkout.
-Tests are hermetic; a remote is a local `git http-backend` or a throwaway
-sshd, never a public server.
+Tests are hermetic; a remote is a local `git http-backend`, a throwaway
+sshd or a throwaway `git daemon`, never a public server.
 
 ## 6. Performance targets
 
@@ -576,7 +588,7 @@ id are the first work the milestone files when it starts.
 | DM2 packs | #5189 | K3 delta codec #5203; then idx v2 read, pack read (OFS/REF deltas, cache), pack writing, `gc`, `fsck` |
 | DM3 working tree | #5190 | P2 confined paths #5199 and D1 line diff #5198; then index, refs, config, `add`/`status`/`commit`/`checkout`/`branch`/`tag`/`log`/`diff`, path-safety tests |
 | DM4 merging | #5191 | merge-base (incl. criss-cross); tree-level 3-way merge; line-level merge with diff3 conflict markers and index stages 1/2/3; `rebase` and `cherry-pick` |
-| DM5 remotes | #5192 | pkt-line and protocol v2 library; smart-HTTP driver on grab; SSH driver; receive-pack verification before refs move; `clone`/`fetch`/`push`; credential and host-key checks |
+| DM5 remotes | #5192 | pkt-line and protocol v2 library; smart-HTTP driver on grab; SSH driver; git daemon driver; receive-pack verification before refs move; `clone`/`fetch`/`push`; credential and host-key checks |
 | DM6 Harland | #5193 | Deckard in Harland's `/bin`; TCP #5137, DNS #5116 and TLS wired through the same sans-IO core; `clone` on the guest matches a Linux checkout byte for byte |
 
 DM1's "done" is `hash-object`/`cat-file` matching real git and `git fsck`

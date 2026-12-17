@@ -1,0 +1,191 @@
+# transport/daemon_url: where a git:// remote points, and the request that
+# opens a service on it.
+#
+# `git://host[:port]/path`, port 9418 by default; an IPv6 host is
+# bracketed. The path is percent-decoded as git decodes it, and `/~user/...`
+# loses its leading slash, so the daemon resolves it under that user's home.
+# The request is one pkt-line (gitprotocol-pack(5)):
+# `git-upload-pack /path\0host=<host>[:<port>]\0`, the host as the URL
+# wrote it, and for protocol v2 the extra parameter `\0version=2\0`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { percent_decode }
+
+import lib.proto.pktline { PktError, write_data }
+
+const SCHEME: StrView = "git://"
+pub const DAEMON_PORT: u16 = 9418
+const MAX_PORT: i64 = 65535
+const VERSION_2: StrView = "version=2"
+const UPLOAD_PACK: StrView = "git-upload-pack"
+const RECEIVE_PACK: StrView = "git-receive-pack"
+const DELETE: u8 = 127
+const NUL: u8 = 0
+
+# Why a remote URL does not name a git daemon repository.
+pub enum DaemonUrlError
+    NotDaemon                   # another scheme
+    NoHost
+    NoPath
+    BadPort                     # not a number from 1 to 65535
+    StrangeHost                 # not a host name, an IPv4 address or a bracketed IPv6 one
+    ControlByte                 # a control byte in the URL or its decoded path: git's "forbidden"
+    BadEscape                   # a `%` not followed by two hex digits
+
+impl DaemonUrlError
+    # One sentence naming the failure.
+    pub fn describe(self: DaemonUrlError) -> StrView
+        match self
+            NotDaemon => "not a git:// URL"
+            NoHost => "no host in the git:// URL"
+            NoPath => "no path in the git:// URL"
+            BadPort => "the git:// URL's port is not a port number"
+            StrangeHost => "strange hostname blocked"
+            ControlByte => "a control byte is forbidden in git:// hosts and repo paths"
+            BadEscape => "a bad %-escape in the git:// URL's path"
+
+# The service a daemon connection asks for.
+pub enum GitService
+    UploadPack                  # fetch, over protocol v2
+    ReceivePack                 # push, over protocol v0
+
+impl GitService
+    # The program the daemon runs: `git-upload-pack` or `git-receive-pack`.
+    pub fn command(self: GitService) -> StrView
+        match self
+            UploadPack => UPLOAD_PACK
+            ReceivePack => RECEIVE_PACK
+
+    # True when the request asks for protocol v2.
+    pub fn speaks_v2(self: GitService) -> bool
+        match self
+            UploadPack => true
+            ReceivePack => false
+
+# A git daemon remote: the host to look up or the address to dial, the
+# port, the `host=` text the daemon is sent, and the repository's path.
+pub struct DaemonUrl
+    host: String                # a name to look up, or an address's text
+    addr: Option<IpAddr>        # the address when the URL gave one
+    port: u16
+    authority: String           # the host and port as the URL wrote them
+    path: String                # decoded, as the daemon is to see it
+
+# True when `url` names a git daemon remote.
+pub fn is_daemon_url(url: StrView) -> bool
+    url.starts_with(SCHEME)
+
+# The remote `url` names. Borrows `url`; the result owns its text.
+pub fn parse_daemon_url(url: StrView) -> Result<DaemonUrl, DaemonUrlError>
+    if not is_daemon_url(url)
+        return Err(DaemonUrlError.NotDaemon)
+    if has_control_byte(url)
+        return Err(DaemonUrlError.ControlByte)
+    let rest: StrView = url.skip(SCHEME.len)
+    let slash: i64 = rest.find_byte('/')
+    if slash >= rest.len
+        return Err(DaemonUrlError.NoPath)
+    let authority: StrView = rest.take(slash)
+    var raw_path: StrView = rest.skip(slash)
+    if raw_path.starts_with("/~")
+        raw_path = raw_path.skip(1)
+    let path: String = match percent_decode(raw_path)
+        Ok(decoded) => decoded
+        Err(_) => return Err(DaemonUrlError.BadEscape)
+    if has_control_byte(path.as_view())
+        return Err(DaemonUrlError.ControlByte)
+    var parsed: DaemonUrl = parse_authority(authority)?
+    parsed.path = path
+    Ok(parsed)
+
+impl DaemonUrl
+    # The pkt-line that asks the daemon for `service` on this repository,
+    # with protocol v2's extra parameter when the service speaks it. Err
+    # when it is too long for one pkt-line.
+    pub fn request(self: @DaemonUrl, service: GitService) -> Result<Vec<u8>, PktError>
+        var line: String = string_from(service.command())
+        line.push(' ')
+        line.push_str(self.path.as_view())
+        line.push(NUL)
+        line.push_str("host=")
+        line.push_str(self.authority.as_view())
+        line.push(NUL)
+        if service.speaks_v2()
+            line.push(NUL)
+            line.push_str(VERSION_2)
+            line.push(NUL)
+        var out: Vec<u8> = vec_new<u8>()
+        write_data(@&out, line.as_view().as_bytes())?
+        Ok(out)
+
+# `host`, `host:port`, `[v6]` or `[v6]:port`; the path is filled in after.
+fn parse_authority(text: StrView) -> Result<DaemonUrl, DaemonUrlError>
+    var host: StrView = text
+    var port_text: Option<StrView> = None
+    var addr: Option<IpAddr> = None
+    if text.starts_with("[")
+        let close: i64 = text.find_byte(']')
+        if close >= text.len
+            return Err(DaemonUrlError.StrangeHost)
+        host = text.slice(1, close)
+        let after: StrView = text.skip(close + 1)
+        if after.starts_with(":")
+            port_text = Some(after.skip(1))
+        else if after.len > 0
+            return Err(DaemonUrlError.StrangeHost)
+        match Ipv6Addr.parse(host)
+            Ok(v6) => addr = Some(IpAddr.V6(v6))
+            Err(_) => return Err(DaemonUrlError.StrangeHost)
+    else
+        let colon: i64 = text.find_byte(':')
+        if colon < text.len
+            host = text.take(colon)
+            port_text = Some(text.skip(colon + 1))
+        if host.len == 0
+            return Err(DaemonUrlError.NoHost)
+        if not is_host_name(host)
+            return Err(DaemonUrlError.StrangeHost)
+        match IpAddr.parse(host)
+            Ok(ip) => addr = Some(ip)
+            Err(_) => pass
+    let port: u16 = match port_text
+        Some(digits) => parse_port(digits)?
+        None => DAEMON_PORT
+    Ok(DaemonUrl {
+        host: string_from(host),
+        addr: addr,
+        port: port,
+        authority: string_from(text),
+        path: string_new()
+    })
+
+# Letters, digits, `.`, `-` and `_`, not starting with `-`: a name ssh or a
+# resolver would not take as anything else.
+fn is_host_name(host: StrView) -> bool
+    if host.starts_with("-")
+        return false
+    for byte in host
+        let letter: bool = (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+        let digit: bool = byte >= '0' and byte <= '9'
+        if not (letter or digit or byte == '.' or byte == '-' or byte == '_')
+            return false
+    true
+
+fn parse_port(text: StrView) -> Result<u16, DaemonUrlError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 1 or n > MAX_PORT
+                return Err(DaemonUrlError.BadPort)
+            Ok(n as u16)
+        None => Err(DaemonUrlError.BadPort)
+
+fn has_control_byte(text: StrView) -> bool
+    for byte in text
+        if byte < ' ' or byte == DELETE
+            return true
+    false
