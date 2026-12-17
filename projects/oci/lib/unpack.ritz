@@ -12,13 +12,13 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import squeeze.decompress { SqueezeError, gzip_decode }
+import squeeze.decompress { GunzipError, SqueezeError, gunzip_stream }
+import squeeze.inflate { ByteSink, ByteSource, Halt, SpanSource }
 
-import lib.tar { Item, ItemKind, Scanner, TarError, scanner_new, scanner_next }
+import lib.tar { Item, ItemKind, Stepped, TarError, TarReader, TarStep }
 
 const PERM_BITS: i64 = 4095
 const GZIP_SLACK: i64 = 1048576
@@ -67,6 +67,7 @@ pub enum UnpackError
     LinkTooDeep(i64)
     TooManyBytes(i64)
     Writer(String)
+    Unreadable                  # the layer's source failed to read
 
 impl UnpackError
     # One line a caller can print.
@@ -82,6 +83,7 @@ impl UnpackError
             PathTooLong(n) => counted("path is", n, "bytes")
             LinkTooDeep(n) => counted("link depth", n, "")
             TooManyBytes(n) => counted("", n, "bytes exceeds the cap")
+            Unreadable => string_from("the layer could not be read")
             Writer(text) =>
                 var out: String = string_new()
                 let shown: StrView = text.as_view()
@@ -118,9 +120,15 @@ pub enum Node
     Other
 
 # The rootfs a layer is applied to. Paths are relative and already checked.
+# A file arrives in pieces: begin_file, write_file for each piece in order,
+# then end_file, with no other call between.
 pub trait LayerFs
     fn kind(self: @Self, path: StrView) -> Node
-    fn put_file(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+    fn begin_file(
+        self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64
+    ) -> Result<(), WriteError>
+    fn write_file(self: @&Self, data: [u8]) -> Result<(), WriteError>
+    fn end_file(self: @&Self) -> Result<(), WriteError>
     fn put_dir(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
     fn put_symlink(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
     fn put_hardlink(self: @&Self, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), WriteError>
@@ -167,27 +175,91 @@ impl WalkFail
             TooLong(n) => UnpackError.PathTooLong(n)
             TooDeep(n) => UnpackError.LinkTooDeep(n)
 
-# `src` applied as one tar layer. Earlier members stay if a later one fails.
-pub fn unpack_tar<W: LayerFs>(src: [u8], fs: @&W, caps: Caps) -> Result<UnpackResult, UnpackError>
-    var scan: Scanner = scanner_new()
-    var budget: Budget = Budget { seen: 0, used: 0 }
-    var devices: Vec<String> = vec_new<String>()
+# A layer applied as its tar bytes arrive: the reader, the caps and what has
+# been applied. `left` counts the open file's bytes still to come; a file the
+# writer was not asked to store (a whiteout marker) is read past.
+pub struct Unpacker
+    reader: TarReader
+    caps: Caps
+    budget: Budget
+    devices: Vec<String>
+    writing: bool
+    left: i64
+
+impl Unpacker
+    pub fn new(caps: Caps) -> Unpacker
+        Unpacker {
+            reader: TarReader.new(),
+            caps: caps,
+            budget: Budget { seen: 0, used: 0 },
+            devices: vec_new<String>(),
+            writing: false,
+            left: 0,
+        }
+
+# Apply the next piece of the layer's tar bytes, of any size. Earlier members
+# stay if a later one fails.
+pub fn unpack_piece<W: LayerFs>(u: @&Unpacker, fs: @&W, piece: [u8]) -> Result<(), UnpackError>
+    var rest: [u8] = piece
     loop
-        let item: Option<Item> = match scanner_next(@&scan, src)
+        let stepped: Stepped = match u.reader.step(rest)
             Ok(found) => found
             Err(err) => return Err(UnpackError.BadTar(err.reason()))
-        match item
-            None => break
-            Some(found) => apply_item(found, src, fs, caps, @&budget, @&devices)?
-    Ok(UnpackResult { devices: devices })
+        rest = rest.slice(stepped.used, rest.len)
+        match stepped.step
+            More | End => return Ok(())
+            Member(item) => apply_item(item, fs, u)?
+            Data(bytes) => put_piece(fs, u, bytes)?
 
-# `src` is one gzip layer. The uncompressed tar is capped just above `caps.bytes`.
+# The layer has no more bytes. BadTar when it stopped inside a member.
+pub fn unpack_end(u: Unpacker) -> Result<UnpackResult, UnpackError>
+    match u.reader.finish()
+        Ok(_) => Ok(UnpackResult { devices: u.devices })
+        Err(err) => Err(UnpackError.BadTar(err.reason()))
+
+# `src` applied as one tar layer.
+pub fn unpack_tar<W: LayerFs>(src: [u8], fs: @&W, caps: Caps) -> Result<UnpackResult, UnpackError>
+    var u: Unpacker = Unpacker.new(caps)
+    unpack_piece(@&u, fs, src)?
+    unpack_end(u)
+
+# `src` is one gzip layer, held whole.
 pub fn unpack_gzip<W: LayerFs>(src: [u8], fs: @&W, caps: Caps) -> Result<UnpackResult, UnpackError>
-    let limit: i64 = caps.gzip_limit()
-    let tar: Vec<u8> = match gzip_decode(src, limit)
-        Ok(bytes) => bytes
-        Err(err) => return Err(gzip_failed(err, caps))
-    unpack_tar(span_from_vec<u8>(@tar), fs, caps)
+    var source: SpanSource = SpanSource.new(src)
+    unpack_gzip_from(@&source, fs, caps)
+
+# The gzip layer `src` reads, inflated and applied a chunk at a time: memory
+# is the decoder's fixed buffers and one tar header, whatever the layer's
+# size. The uncompressed tar is capped just above `caps.bytes`.
+pub fn unpack_gzip_from<S: ByteSource, W: LayerFs>(
+    src: @&S, fs: @&W, caps: Caps
+) -> Result<UnpackResult, UnpackError>
+    var sink: LayerSink<W> = LayerSink { fs: fs, unpacker: Unpacker.new(caps), failed: None }
+    match gunzip_stream(src, @&sink, caps.gzip_limit())
+        Ok(_) => pass
+        Err(err) => match err
+            Bad(why) => return Err(gzip_failed(why, caps))
+            Halted(halt) => match halt
+                Sink => match sink.failed
+                    Some(why) => return Err(why)
+                    None => unreachable("the sink halts only after recording why")
+                Source => return Err(UnpackError.Unreadable)
+    unpack_end(sink.unpacker)
+
+# The tar side of a gzip layer: each inflated piece goes to the unpacker.
+# `failed` keeps why it halted the decoder.
+pub struct LayerSink<W>
+    fs: @&W
+    unpacker: Unpacker
+    failed: Option<UnpackError>
+
+impl<W: LayerFs> ByteSink for LayerSink<W>
+    fn write(self: @&LayerSink<W>, data: [u8]) -> Result<(), Halt>
+        match unpack_piece<W>(@&self.unpacker, self.fs, data)
+            Ok(_) => Ok(())
+            Err(err) =>
+                self.failed = Some(err)
+                Err(Halt.Sink)
 
 # Map a gzip failure onto an unpack error. The output limit is the byte cap.
 pub fn gzip_failed(err: SqueezeError, caps: Caps) -> UnpackError
@@ -197,17 +269,11 @@ pub fn gzip_failed(err: SqueezeError, caps: Caps) -> UnpackError
             UnpackError.BadGzip(err.describe())
 
 # Apply one member: caps, the path policy, then the writer.
-pub fn apply_item<W: LayerFs>(
-    item: Item,
-    src: [u8],
-    fs: @&W,
-    caps: Caps,
-    budget: @&Budget,
-    devices: @&Vec<String>
-) -> Result<(), UnpackError>
-    if budget.seen >= caps.entries
+pub fn apply_item<W: LayerFs>(item: Item, fs: @&W, u: @&Unpacker) -> Result<(), UnpackError>
+    let caps: Caps = u.caps
+    if u.budget.seen >= caps.entries
         return Err(UnpackError.TooManyEntries)
-    budget.seen += 1
+    u.budget.seen += 1
     let rel: RelPath = match walk(item.path.as_view(), caps)
         Ok(path) => path
         Err(fail) => return Err(fail.entry_error(item.path.as_view()))
@@ -221,27 +287,38 @@ pub fn apply_item<W: LayerFs>(
         return Ok(())
     let mode: i64 = item.mode & PERM_BITS
     match item.kind
-        CharDevice | BlockDevice | Fifo => record_device(devices, rel.text.as_view())
+        CharDevice | BlockDevice | Fifo => record_device(@&u.devices, rel.text.as_view())
         Directory => wrote(fs.put_dir(rel.text.as_view(), item.uid, item.gid, mode))
         Symlink => put_link(fs, rel.text.as_view(), item.uid, item.gid, mode, item.link.as_view())
         Hardlink => put_hard(fs, @rel, item.uid, item.gid, mode, item.link.as_view(), caps)
-        File => put_bytes(fs, @rel, item, src, caps, budget)
+        File => open_file(fs, @rel, item, u)
 
-# Write a file if its bytes fit in the layer cap.
-pub fn put_bytes<W: LayerFs>(
-    fs: @&W,
-    rel: @RelPath,
-    item: Item,
-    src: [u8],
-    caps: Caps,
-    budget: @&Budget
-) -> Result<(), UnpackError>
-    if item.data_len < 0 or budget.used > caps.bytes or item.data_len > caps.bytes - budget.used
+# Start a file if its bytes fit in the layer cap. They follow as pieces.
+fn open_file<W: LayerFs>(fs: @&W, rel: @RelPath, item: Item, u: @&Unpacker) -> Result<(), UnpackError>
+    let caps: Caps = u.caps
+    if item.data_len < 0 or u.budget.used > caps.bytes or item.data_len > caps.bytes - u.budget.used
         return Err(UnpackError.TooManyBytes(item.data_len))
-    let data: [u8] = file_bytes(src, item.data_at, item.data_len)?
-    wrote(fs.put_file(rel.text.as_view(), item.uid, item.gid, item.mode & PERM_BITS, data))?
-    budget.used += item.data_len
+    wrote(fs.begin_file(rel.text.as_view(), item.uid, item.gid, item.mode & PERM_BITS))?
+    u.budget.used += item.data_len
+    u.writing = true
+    u.left = item.data_len
+    if u.left == 0
+        return close_file(fs, u)
     Ok(())
+
+# One piece of the open file. A piece of a file no one opened is read past.
+fn put_piece<W: LayerFs>(fs: @&W, u: @&Unpacker, bytes: [u8]) -> Result<(), UnpackError>
+    if not u.writing
+        return Ok(())
+    wrote(fs.write_file(bytes))?
+    u.left -= bytes.len
+    if u.left == 0
+        return close_file(fs, u)
+    Ok(())
+
+fn close_file<W: LayerFs>(fs: @&W, u: @&Unpacker) -> Result<(), UnpackError>
+    u.writing = false
+    wrote(fs.end_file())
 
 # Store a symlink. The target is kept as the archive spelled it.
 pub fn put_link<W: LayerFs>(fs: @&W, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView) -> Result<(), UnpackError>
@@ -271,12 +348,6 @@ pub fn put_hard<W: LayerFs>(
         Symlink => return Err(UnpackError.ThroughSymlink(string_from(dest.text.as_view())))
         Absent | File | Directory | Other => pass
     wrote(fs.put_hardlink(rel.text.as_view(), uid, gid, mode, dest.text.as_view()))
-
-# The file payload. A range outside `src` is a truncated archive.
-pub fn file_bytes(src: [u8], at: i64, n: i64) -> Result<[u8], UnpackError>
-    if at < 0 or n < 0 or at > src.len or n > src.len - at
-        return Err(UnpackError.BadTar("truncated"))
-    Ok(src.slice(at, at + n))
 
 # Remember a device or fifo path. Nothing is written for it.
 pub fn record_device(devices: @&Vec<String>, path: StrView) -> Result<(), UnpackError>

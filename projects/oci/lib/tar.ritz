@@ -1,12 +1,14 @@
 # tar: ustar headers, PAX extended records, and GNU long names.
 #
-# One entry at a time. The payload is a span of the archive the caller still
-# holds; names are owned because PAX and GNU replace the header fields. A
-# bad header is a TarError. Path policy lives in the unpacker.
+# Fed in pieces of any size, one step at a time. A file's payload comes back
+# as views of the pieces; names are owned because PAX and GNU replace the
+# header fields. A bad header is a TarError. Path policy lives in the unpacker.
 
-import ritzlib.int_ops { checked_add }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.int_ops { checked_add, int_min }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
 
@@ -62,8 +64,8 @@ pub enum ItemKind
     BlockDevice
     Fifo
 
-# One member. `data_at` / `data_len` view the caller's archive for a file;
-# other kinds leave `data_len` at 0. `link` is the symlink or hardlink target.
+# One member. A file's `data_len` bytes start `data_at` bytes into the
+# archive; other kinds leave `data_len` at 0. `link` is the symlink or hardlink target.
 pub struct Item
     kind: ItemKind
     path: String
@@ -100,96 +102,227 @@ struct Pax
     has_gid: bool
     gid: i64
 
-# A cursor over one archive, plus the PAX state that applies ahead of it.
-pub struct Scanner
-    at: i64
+# The largest PAX or GNU long-name payload kept, so a header cannot ask for an
+# unbounded buffer.
+pub const META_LIMIT: i64 = 1048576
+
+# What `step` found at the front of the bytes it was given.
+pub enum TarStep
+    Member(Item)        # a header; a file's `data_len` bytes follow as Data
+    Data([u8])          # the next piece of the current file: a view of the input
+    More                # the input is spent: step again with the next piece
+    End                 # the end block; nothing after it is read
+
+# A step and how many input bytes it consumed.
+pub struct Stepped
+    step: TarStep
+    used: i64
+
+enum Phase
+    Header              # filling `block`
+    Meta                # filling `meta` with a `meta_kind` payload
+    Body                # a file's bytes, `left` to go
+    Skip                # a payload no one reads, `left` to go
+    Pad                 # `left` bytes to the next block boundary
+    End
+
+# An archive read as its bytes arrive, in pieces of any size. Holds one
+# header block and at most META_LIMIT bytes of PAX or GNU payload; file
+# bytes are handed back as views of the input, never copied.
+pub struct TarReader
+    phase: Phase
+    block: Vec<u8>
+    filled: i64
+    meta: Vec<u8>
+    meta_kind: HeaderKind
+    left: i64
+    pad: i64
+    at: i64             # archive bytes consumed
     next: Pax
     global: Pax
 
-# A scanner at the first byte, with no PAX state.
-pub fn scanner_new() -> Scanner
-    Scanner { at: 0, next: pax_new(), global: pax_new() }
+impl TarReader
+    # A reader before the first byte, with no PAX state.
+    pub fn new() -> TarReader
+        TarReader {
+            phase: Phase.Header,
+            block: vec_zeroed<u8>(BLOCK),
+            filled: 0,
+            meta: vec_new<u8>(),
+            meta_kind: HeaderKind.Pax,
+            left: 0,
+            pad: 0,
+            at: 0,
+            next: pax_new(),
+            global: pax_new(),
+        }
 
-# The next member, or None at the end block. Meta headers are consumed here.
-pub fn scanner_next(self: @&Scanner, src: [u8]) -> Result<Option<Item>, TarError>
-    loop
-        if self.at == src.len
-            return Ok(None)
-        if self.at < 0 or self.at > src.len
-            return Err(TarError.Truncated)
-        if src.len - self.at < BLOCK
-            if is_zero(src.slice(self.at, src.len))
-                return Ok(None)
-            return Err(TarError.Truncated)
-        let block: [u8] = src.slice(self.at, self.at + BLOCK)
+    # The next step in `input`. Meta headers are consumed here; a member's
+    # header is reported once it is whole, wherever the pieces split it.
+    pub fn step(self: @&TarReader, input: [u8]) -> Result<Stepped, TarError>
+        var used: i64 = 0
+        loop
+            let found: Stepped = self.advance(input.slice(used, input.len))?
+            used += found.used
+            match found.step
+                More =>
+                    if used == input.len
+                        return Ok(Stepped { step: TarStep.More, used: used })
+                Member(item) => return Ok(Stepped { step: TarStep.Member(item), used: used })
+                Data(bytes) => return Ok(Stepped { step: TarStep.Data(bytes), used: used })
+                End => return Ok(Stepped { step: TarStep.End, used: used })
+
+    # What the current phase makes of the front of `rest`. More means it
+    # took what it could and has nothing to report yet.
+    fn advance(self: @&TarReader, rest: [u8]) -> Result<Stepped, TarError>
+        match self.phase
+            End => Ok(Stepped { step: TarStep.End, used: 0 })
+            Header => self.fill_header(rest)
+            Meta => self.fill_meta(rest)
+            Body =>
+                let n: i64 = int_min<i64>(self.left, rest.len)
+                self.consumed(n)
+                let step: TarStep = if n == 0 then TarStep.More else TarStep.Data(rest.slice(0, n))
+                Ok(Stepped { step: step, used: n })
+            Skip =>
+                let n: i64 = int_min<i64>(self.left, rest.len)
+                self.consumed(n)
+                Ok(Stepped { step: TarStep.More, used: n })
+            Pad =>
+                let n: i64 = int_min<i64>(self.pad, rest.len)
+                self.at += n
+                self.pad -= n
+                if self.pad == 0
+                    self.phase = Phase.Header
+                Ok(Stepped { step: TarStep.More, used: n })
+
+    fn fill_header(self: @&TarReader, rest: [u8]) -> Result<Stepped, TarError>
+        let n: i64 = int_min<i64>(BLOCK - self.filled, rest.len)
+        let dest: [u8] = self.block[self.filled..(self.filled + n)]
+        dest.copy_from(rest.slice(0, n))
+        self.filled += n
+        self.at += n
+        if self.filled < BLOCK
+            return Ok(Stepped { step: TarStep.More, used: n })
+        self.filled = 0
+        match self.header()?
+            Some(item) => Ok(Stepped { step: TarStep.Member(item), used: n })
+            None => Ok(Stepped { step: TarStep.More, used: n })
+
+    fn fill_meta(self: @&TarReader, rest: [u8]) -> Result<Stepped, TarError>
+        let n: i64 = int_min<i64>(self.left, rest.len)
+        if not self.meta.push_span(rest.slice(0, n))
+            return Err(TarError.BadSize)
+        self.consumed(n)
+        if self.left == 0
+            self.apply_meta()?
+        Ok(Stepped { step: TarStep.More, used: n })
+
+    # The input ended. Ok at a member boundary or after the end block; a
+    # partial block of zeros counts as the end. Truncated anywhere else.
+    pub fn finish(self: @TarReader) -> Result<(), TarError>
+        match self.phase
+            End => Ok(())
+            Header =>
+                if is_zero(self.block[0..self.filled])
+                    return Ok(())
+                Err(TarError.Truncated)
+            Meta | Body | Skip | Pad => Err(TarError.Truncated)
+
+    fn consumed(self: @&TarReader, n: i64)
+        self.at += n
+        self.left -= n
+        if self.left == 0
+            self.phase = if self.pad == 0 then Phase.Header else Phase.Pad
+
+    # The payload of `size` bytes after this header goes to `phase`.
+    fn expect(self: @&TarReader, phase: Phase, size: i64) -> Result<(), TarError>
+        if size < 0
+            return Err(TarError.BadSize)
+        self.pad = padded(size)? - size
+        self.left = size
+        self.phase = phase
+        if size == 0
+            self.phase = if self.pad == 0 then Phase.Header else Phase.Pad
+        Ok(())
+
+    # The whole block in `block`: a member, or None for a meta header or the
+    # end block.
+    fn header(self: @&TarReader) -> Result<Option<Item>, TarError>
+        let block: [u8] = self.block[0..BLOCK]
         if is_zero(block)
+            self.phase = Phase.End
             return Ok(None)
         let stored: i64 = parse_number(block.slice(CHKSUM_AT, CHKSUM_AT + CHKSUM_LEN))?
         if header_sum(block) != stored
             return Err(TarError.BadChecksum)
         let header_size: i64 = parse_number(block.slice(SIZE_AT, SIZE_AT + SIZE_LEN))?
         let kind: HeaderKind = classify(block[TYPE_AT])?
-        self.at += BLOCK
         match kind
-            Pax =>
-                let body: [u8] = take_payload(self, src, header_size)?
-                apply_pax(@&self.next, body)?
-            PaxGlobal =>
-                let body: [u8] = take_payload(self, src, header_size)?
-                apply_pax(@&self.global, body)?
+            Pax | PaxGlobal | GnuName | GnuLink =>
+                if header_size > META_LIMIT
+                    return Err(TarError.BadSize)
+                self.meta.truncate(0)
+                self.meta_kind = kind
+                self.expect(Phase.Meta, header_size)?
+                if header_size == 0
+                    self.apply_meta()?
+                Ok(None)
+            File => Ok(Some(self.member(block, ItemKind.File, header_size)?))
+            Directory => Ok(Some(self.member(block, ItemKind.Directory, header_size)?))
+            Symlink => Ok(Some(self.member(block, ItemKind.Symlink, header_size)?))
+            Hardlink => Ok(Some(self.member(block, ItemKind.Hardlink, header_size)?))
+            CharDevice => Ok(Some(self.member(block, ItemKind.CharDevice, header_size)?))
+            BlockDevice => Ok(Some(self.member(block, ItemKind.BlockDevice, header_size)?))
+            Fifo => Ok(Some(self.member(block, ItemKind.Fifo, header_size)?))
+
+    # A finished PAX or GNU payload applied to the state ahead of the next member.
+    fn apply_meta(self: @&TarReader) -> Result<(), TarError>
+        let body: [u8] = self.meta[0..self.meta.len]
+        match self.meta_kind
+            Pax => apply_pax(@&self.next, body)
+            PaxGlobal => apply_pax(@&self.global, body)
             GnuName =>
-                let body: [u8] = take_payload(self, src, header_size)?
                 self.next.has_path = true
                 self.next.path = c_payload(body)
+                Ok(())
             GnuLink =>
-                let body: [u8] = take_payload(self, src, header_size)?
                 self.next.has_link = true
                 self.next.link = c_payload(body)
-            File => return finish(self, src, block, ItemKind.File, header_size)
-            Directory => return finish(self, src, block, ItemKind.Directory, header_size)
-            Symlink => return finish(self, src, block, ItemKind.Symlink, header_size)
-            Hardlink => return finish(self, src, block, ItemKind.Hardlink, header_size)
-            CharDevice => return finish(self, src, block, ItemKind.CharDevice, header_size)
-            BlockDevice => return finish(self, src, block, ItemKind.BlockDevice, header_size)
-            Fifo => return finish(self, src, block, ItemKind.Fifo, header_size)
+                Ok(())
+            File | Directory | Symlink | Hardlink | CharDevice | BlockDevice | Fifo =>
+                unreachable("only meta headers fill `meta`")
 
-fn finish(self: @&Scanner, src: [u8], block: [u8], kind: ItemKind, header_size: i64) -> Result<Option<Item>, TarError>
-    let raw_path: String = header_path(block)
-    let path: String = chosen_text(self.next.has_path, @self.next.path, self.global.has_path, @self.global.path, raw_path)
-    let raw_link: String = c_field(block, LINK_AT, LINK_LEN)
-    let link: String = chosen_text(self.next.has_link, @self.next.link, self.global.has_link, @self.global.link, raw_link)
-    let uid_raw: i64 = parse_number(block.slice(UID_AT, UID_AT + UID_LEN))?
-    let uid: i64 = chosen_num(self.next.has_uid, self.next.uid, self.global.has_uid, self.global.uid, uid_raw)
-    let gid_raw: i64 = parse_number(block.slice(GID_AT, GID_AT + GID_LEN))?
-    let gid: i64 = chosen_num(self.next.has_gid, self.next.gid, self.global.has_gid, self.global.gid, gid_raw)
-    let size: i64 = chosen_num(self.next.has_size, self.next.size, self.global.has_size, self.global.size, header_size)
-    let mode_raw: i64 = parse_number(block.slice(MODE_AT, MODE_AT + MODE_LEN))?
-    let data_at: i64 = self.at
-    take_payload(self, src, size)?
-    let data_len: i64 = match kind
-        File => size
-        Directory | Symlink | Hardlink | CharDevice | BlockDevice | Fifo => 0
-    pax_clear(@&self.next)
-    Ok(Some(Item {
-        kind: kind,
-        path: path,
-        link: link,
-        uid: uid,
-        gid: gid,
-        mode: mode_raw & PERM_MASK,
-        data_at: data_at,
-        data_len: data_len,
-    }))
-
-fn take_payload(self: @&Scanner, src: [u8], size: i64) -> Result<[u8], TarError>
-    if size < 0
-        return Err(TarError.BadSize)
-    let step: i64 = padded(size)?
-    if self.at < 0 or self.at > src.len or step > src.len - self.at
-        return Err(TarError.Truncated)
-    let body: [u8] = src.slice(self.at, self.at + size)
-    self.at += step
-    Ok(body)
+    fn member(
+        self: @&TarReader, block: [u8], kind: ItemKind, header_size: i64
+    ) -> Result<Item, TarError>
+        let next: @Pax = @self.next
+        let global: @Pax = @self.global
+        let raw_path: String = header_path(block)
+        let path: String = chosen_text(next.has_path, @next.path, global.has_path, @global.path, raw_path)
+        let raw_link: String = c_field(block, LINK_AT, LINK_LEN)
+        let link: String = chosen_text(next.has_link, @next.link, global.has_link, @global.link, raw_link)
+        let uid_raw: i64 = parse_number(block.slice(UID_AT, UID_AT + UID_LEN))?
+        let uid: i64 = chosen_num(next.has_uid, next.uid, global.has_uid, global.uid, uid_raw)
+        let gid_raw: i64 = parse_number(block.slice(GID_AT, GID_AT + GID_LEN))?
+        let gid: i64 = chosen_num(next.has_gid, next.gid, global.has_gid, global.gid, gid_raw)
+        let size: i64 = chosen_num(next.has_size, next.size, global.has_size, global.size, header_size)
+        let mode_raw: i64 = parse_number(block.slice(MODE_AT, MODE_AT + MODE_LEN))?
+        let data_len: i64 = match kind
+            File => size
+            Directory | Symlink | Hardlink | CharDevice | BlockDevice | Fifo => 0
+        self.expect(if data_len > 0 then Phase.Body else Phase.Skip, size)?
+        pax_clear(@&self.next)
+        Ok(Item {
+            kind: kind,
+            path: path,
+            link: link,
+            uid: uid,
+            gid: gid,
+            mode: mode_raw & PERM_MASK,
+            data_at: self.at,
+            data_len: data_len,
+        })
 
 fn padded(size: i64) -> Result<i64, TarError>
     let rem: i64 = size % BLOCK

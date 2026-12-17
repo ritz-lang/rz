@@ -15,6 +15,7 @@
 # - inflate(input, input_len, output, output_cap) -> bytes written or
 #   INFLATE_ERR_*: the fixed-buffer form the streaming readers use.
 
+import ritzlib.crc32 { Crc32 }
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
@@ -536,3 +537,322 @@ fn decode_symbols(
             return Err(DeflateError.InvalidDistance)
         let distance: i64 = (DIST_BASE[dist_sym] as i64) + window.take(DIST_EXTRA[dist_sym])? as i64
         out.copy_back(distance, length)?
+
+
+# ============================================================================
+# Streaming: compressed bytes pulled from a source, output pushed to a sink
+# ============================================================================
+
+# Bytes the stream reads from its source at a time, and sends its sink at a
+# time. Both buffers are fixed at this size, whatever the stream's length.
+pub const STREAM_CHUNK: i64 = 65536
+
+# Back-references reach at most this far (RFC 1951 Section 3.2.5), so the
+# output keeps this much history after each flush.
+const HISTORY: i64 = 32768
+
+# Who stopped a stream: the source or the sink. Each keeps its own reason.
+pub enum Halt
+    Source
+    Sink
+
+# Where a streamed inflate pulls compressed bytes from.
+pub trait ByteSource
+    # Up to `buf.len` bytes into `buf`: how many, 0 at the end of the input.
+    fn read(self: @&Self, buf: [u8]) -> Result<i64, Halt>
+
+# Where a streamed inflate pushes what it decodes, a piece at a time.
+pub trait ByteSink
+    fn write(self: @&Self, data: [u8]) -> Result<(), Halt>
+
+# Why a streamed inflate stopped.
+pub enum StreamFail
+    Deflate(DeflateError)
+    Halted(Halt)
+
+# A source over bytes the caller already holds, read in STREAM_CHUNK pieces.
+pub struct SpanSource
+    bytes: [u8]
+    at: i64
+
+impl SpanSource
+    pub fn new(bytes: [u8]) -> SpanSource
+        SpanSource { bytes: bytes, at: 0 }
+
+impl ByteSource for SpanSource
+    fn read(self: @&SpanSource, buf: [u8]) -> Result<i64, Halt>
+        let left: i64 = self.bytes.len - self.at
+        let n: i64 = if left < buf.len then left else buf.len
+        buf.slice(0, n).copy_from(self.bytes.slice(self.at, self.at + n))
+        self.at += n
+        Ok(n)
+
+
+# The bit window of BitWindow, over input pulled from a source a chunk at a
+# time. `chunk[next..have]` is read but not yet loaded into `bits`.
+pub struct StreamBits
+    chunk: Vec<u8>
+    have: i64
+    next: i64
+    bits: u64
+    count: i64
+    ended: bool         # the source has said it has no more
+
+impl StreamBits
+    pub fn new() -> StreamBits
+        StreamBits {
+            chunk: vec_zeroed<u8>(STREAM_CHUNK), have: 0, next: 0, bits: 0, count: 0, ended: false
+        }
+
+    # Skips to the next byte boundary.
+    pub fn align(self: @&StreamBits)
+        let n: i64 = self.count % BYTE_BITS
+        self.bits = self.bits >> n as u64
+        self.count -= n
+
+fn stream_refill<S: ByteSource>(bits: @&StreamBits, src: @&S) -> Result<(), StreamFail>
+    while bits.count <= WINDOW_BITS - BYTE_BITS
+        if bits.next == bits.have
+            if bits.ended
+                return Ok(())
+            let got: i64 = match src.read(bits.chunk[0..bits.chunk.len()])
+                Ok(n) => n
+                Err(halt) => return Err(StreamFail.Halted(halt))
+            if got <= 0
+                bits.ended = true
+                return Ok(())
+            bits.have = if got > bits.chunk.len() then bits.chunk.len() else got
+            bits.next = 0
+        bits.bits = bits.bits | ((bits.chunk[bits.next] as u64) << bits.count as u64)
+        bits.next += 1
+        bits.count += BYTE_BITS
+    Ok(())
+
+# The next `n` (0-32) bits as a number, consumed. Truncated when the source
+# ends first.
+pub fn stream_take<S: ByteSource>(bits: @&StreamBits, src: @&S, n: i64) -> Result<u32, StreamFail>
+    if bits.count < n
+        stream_refill(bits, src)?
+        if bits.count < n
+            return Err(StreamFail.Deflate(DeflateError.Truncated))
+    let value: u64 = bits.bits & (((1 as u64) << n as u64) - 1)
+    bits.bits = bits.bits >> n as u64
+    bits.count -= n
+    Ok(value as u32)
+
+fn stream_decode<S: ByteSource>(
+    bits: @&StreamBits, src: @&S, table: @HuffmanTable
+) -> Result<i32, StreamFail>
+    stream_refill(bits, src)?
+    let entry: u32 = table.lookup[(bits.bits & LOOKUP_MASK) as i64]
+    var length: i64 = ((entry >> ENTRY_LENGTH_SHIFT) & ENTRY_LENGTH_MASK) as i64
+    var symbol: i32 = (entry & ENTRY_SYMBOL_MASK) as i32
+    if (entry & HUFFMAN_LONG_FLAG) != 0
+        let code: LongCode = match long_code(table, bits.bits, bits.count)
+            Ok(c) => c
+            Err(e) => return Err(StreamFail.Deflate(e))
+        length = code.length
+        symbol = code.symbol
+    else if length == 0
+        let why: DeflateError = if bits.count == 0 then DeflateError.Truncated else DeflateError.InvalidCode
+        return Err(StreamFail.Deflate(why))
+    else if length > bits.count
+        return Err(StreamFail.Deflate(DeflateError.Truncated))
+    bits.bits = bits.bits >> length as u64
+    bits.count -= length
+    Ok(symbol)
+
+
+# Decoded bytes on their way to a sink. `held` keeps the last HISTORY bytes
+# already sent, for back-references, then up to STREAM_CHUNK not yet sent,
+# from `sent` to `len`.
+pub struct StreamOut
+    held: Vec<u8>
+    len: i64
+    sent: i64
+    total: i64          # bytes decoded in all
+    limit: i64
+    crc: Crc32          # over the bytes sent
+
+impl StreamOut
+    # Output that is an error past `limit` bytes.
+    pub fn new(limit: i64) -> StreamOut
+        StreamOut {
+            held: vec_zeroed<u8>(HISTORY + STREAM_CHUNK),
+            len: 0,
+            sent: 0,
+            total: 0,
+            limit: if limit < 0 then 0 else limit,
+            crc: Crc32.new(),
+        }
+
+# Sends `out`'s unsent bytes to `sink`.
+pub fn stream_flush<K: ByteSink>(out: @&StreamOut, sink: @&K) -> Result<(), StreamFail>
+    if out.sent == out.len
+        return Ok(())
+    let piece: [u8] = out.held[out.sent..out.len]
+    out.crc.update(piece)
+    match sink.write(piece)
+        Ok(_) => pass
+        Err(halt) => return Err(StreamFail.Halted(halt))
+    out.sent = out.len
+    Ok(())
+
+# Room for `n` more bytes. Unsent bytes go to the sink before they would
+# pass STREAM_CHUNK; a full buffer is cut back to its history.
+fn stream_reserve<K: ByteSink>(out: @&StreamOut, sink: @&K, n: i64) -> Result<(), StreamFail>
+    if n > out.limit - out.total
+        return Err(StreamFail.Deflate(DeflateError.OutputFull))
+    if out.len - out.sent + n > STREAM_CHUNK
+        stream_flush(out, sink)?
+    if out.len + n <= out.held.len()
+        return Ok(())
+    stream_flush(out, sink)?
+    let keep: i64 = if out.len < HISTORY then out.len else HISTORY
+    let dest: [u8] = out.held[0..keep]
+    dest.copy_from(out.held[(out.len - keep)..out.len])
+    out.len = keep
+    out.sent = keep
+    Ok(())
+
+fn stream_put<K: ByteSink>(out: @&StreamOut, sink: @&K, byte: u8) -> Result<(), StreamFail>
+    stream_reserve(out, sink, 1)?
+    out.held[out.len] = byte
+    out.len += 1
+    out.total += 1
+    Ok(())
+
+# Appends the `length` bytes that start `distance` back; Inflated.copy_back
+# says why an overlapping run goes a byte at a time.
+fn stream_copy_back<K: ByteSink>(
+    out: @&StreamOut, sink: @&K, distance: i64, length: i64
+) -> Result<(), StreamFail>
+    if distance > out.total
+        return Err(StreamFail.Deflate(DeflateError.InvalidDistance))
+    stream_reserve(out, sink, length)?
+    let to: i64 = out.len
+    let from: i64 = to - distance
+    let buf: [u8] = out.held[0..(to + length)]
+    if distance >= length
+        let dest: [u8] = buf.slice(to, to + length)
+        dest.copy_from(buf.slice(from, from + length))
+    else
+        for i in 0..length
+            buf[to + i] = buf[from + i]
+    out.len = to + length
+    out.total += length
+    Ok(())
+
+
+# Decodes the raw deflate stream `bits` reads from `src` into `out`, which
+# sends it to `sink` a chunk at a time; the last piece stays in `out` until
+# the caller flushes it. Memory is the two fixed buffers, whatever the size.
+pub fn inflate_stream<S: ByteSource, K: ByteSink>(
+    bits: @&StreamBits,
+    src: @&S,
+    out: @&StreamOut,
+    sink: @&K,
+) -> Result<(), StreamFail>
+    var last: bool = false
+    while not last
+        last = stream_take(bits, src, 1)? == 1
+        let kind: u32 = stream_take(bits, src, 2)?
+        if kind == DEFLATE_BLOCK_STORED
+            stream_stored(bits, src, out, sink)?
+        else if kind == DEFLATE_BLOCK_FIXED
+            init_fixed_huffman_tables()
+            stream_huffman(bits, src, @g_fixed_litlen_table, @g_fixed_dist_table, out, sink)?
+        else if kind == DEFLATE_BLOCK_DYNAMIC
+            stream_dynamic(bits, src, out, sink)?
+        else
+            return Err(StreamFail.Deflate(DeflateError.InvalidBlock))
+    Ok(())
+
+
+fn stream_stored<S: ByteSource, K: ByteSink>(
+    bits: @&StreamBits, src: @&S, out: @&StreamOut, sink: @&K
+) -> Result<(), StreamFail>
+    bits.align()
+    let len: u32 = stream_take(bits, src, 16)?
+    let nlen: u32 = stream_take(bits, src, 16)?
+    if (len ^ nlen) != 0xFFFF
+        return Err(StreamFail.Deflate(DeflateError.NlenMismatch))
+    for i in 0..(len as i64)
+        stream_put(out, sink, stream_take(bits, src, 8)? as u8)?
+    Ok(())
+
+
+fn stream_dynamic<S: ByteSource, K: ByteSink>(
+    bits: @&StreamBits, src: @&S, out: @&StreamOut, sink: @&K
+) -> Result<(), StreamFail>
+    let hlit: i32 = stream_take(bits, src, 5)? as i32 + 257
+    let hdist: i32 = stream_take(bits, src, 5)? as i32 + 1
+    let hclen: i32 = stream_take(bits, src, 4)? as i32 + 4
+
+    var cl_lengths: [19]u8 = [0; 19]
+    for i in 0..hclen
+        cl_lengths[CODE_LENGTH_ORDER[i]] = stream_take(bits, src, 3)? as u8
+    var cl_table: HuffmanTable
+    huffman_build_decode_table(@cl_table, @cl_lengths[0], 19)
+
+    var lengths: [320]u8 = [0; 320]
+    let total: i64 = (hlit + hdist) as i64
+    let all: [u8] = @lengths
+    let lens: [u8] = all.slice(0, total)
+    var i: i64 = 0
+    while i < lens.len
+        let sym: i32 = stream_decode(bits, src, @cl_table)?
+        if sym < REPEAT_PREVIOUS
+            lens[i] = sym as u8
+            i += 1
+            continue
+        var value: u8 = 0
+        var repeat: i64 = 0
+        if sym == REPEAT_PREVIOUS
+            if i == 0
+                return Err(StreamFail.Deflate(DeflateError.InvalidCode))
+            value = lens[i - 1]
+            repeat = 3 + stream_take(bits, src, 2)? as i64
+        else if sym == REPEAT_ZERO_SHORT
+            repeat = 3 + stream_take(bits, src, 3)? as i64
+        else if sym == REPEAT_ZERO_LONG
+            repeat = 11 + stream_take(bits, src, 7)? as i64
+        else
+            return Err(StreamFail.Deflate(DeflateError.InvalidCode))
+        if i + repeat > lens.len
+            return Err(StreamFail.Deflate(DeflateError.InvalidCode))
+        for j in 0..repeat
+            lens[i + j] = value
+        i += repeat
+
+    var litlen_table: HuffmanTable
+    var dist_table: HuffmanTable
+    huffman_build_decode_table(@litlen_table, @lengths[0], hlit)
+    huffman_build_decode_table(@dist_table, @lengths[hlit], hdist)
+    stream_huffman(bits, src, @litlen_table, @dist_table, out, sink)
+
+
+fn stream_huffman<S: ByteSource, K: ByteSink>(
+    bits: @&StreamBits,
+    src: @&S,
+    litlen: @HuffmanTable,
+    dist: @HuffmanTable,
+    out: @&StreamOut,
+    sink: @&K,
+) -> Result<(), StreamFail>
+    loop
+        let sym: i32 = stream_decode(bits, src, litlen)?
+        if sym < END_OF_BLOCK
+            stream_put(out, sink, sym as u8)?
+            continue
+        if sym == END_OF_BLOCK
+            return Ok(())
+        let len_idx: i32 = sym - FIRST_LENGTH_SYMBOL
+        if len_idx >= LENGTH_CODES
+            return Err(StreamFail.Deflate(DeflateError.InvalidCode))
+        let length: i64 = (LENGTH_BASE[len_idx] as i64) + stream_take(bits, src, LENGTH_EXTRA[len_idx])? as i64
+        let dist_sym: i32 = stream_decode(bits, src, dist)?
+        if dist_sym >= DISTANCE_CODES
+            return Err(StreamFail.Deflate(DeflateError.InvalidDistance))
+        let distance: i64 = (DIST_BASE[dist_sym] as i64) + stream_take(bits, src, DIST_EXTRA[dist_sym])? as i64
+        stream_copy_back(out, sink, distance, length)?
