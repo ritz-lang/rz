@@ -366,8 +366,12 @@ So one thing that is easy to assume is not true:
    running the binary by hand does not).
 
 `build` and `run` take `--compiler ritz0`, `ritz1_bootstrap` or `ritz1`
-(the default, AGAST #5069); `./rz` builds ritz1 first when a command names no
-compiler and it is missing.
+(the default, AGAST #5069). Before a command that compiles (`build`, `test`,
+`run`, and rz0's `fuzz`, `bench` and `pack`), `./rz` brings the
+ritz1-family binary it names up to date through ritz1's Makefile: it
+bootstraps a missing ritz1, rebuilds one older than its sources (a no-op
+costs ~0.1 s), and fails the command if the rebuild fails, rather than run
+the old binary. Running `build/debug/rz` by hand skips that check.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, #2790

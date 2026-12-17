@@ -1108,6 +1108,148 @@ if [ $rc -eq 5 ] && ! grep -q '^RZ0 list' "$LOG"; then
 else
     echo "FAIL: dispatch-build-fail: rc=$rc: $out"; fails=$((fails+1))
 fi
+
+# A build, test or run asks ritz1's Makefile whether the compiler it hands
+# rz is current, even when the binary exists: a binary older than its
+# sources is rebuilt, never used. A fake `make` on PATH logs each call.
+D3=$TMP/dispatch-compiler
+mkdir -p "$D3/tools" "$D3/bin" "$D3/projects/ritz/ritz1/build" "$D3/projects/ritz/scripts"
+cp "$ROOT/projects/ritz/scripts/ritz1-jobs.sh" "$D3/projects/ritz/scripts/"
+cp "$ROOT/rz" "$D3/rz"
+cp "$ROOT/tools/rz-routes" "$D3/tools/rz-routes"
+chmod +x "$D3/rz"
+cp "$D/rz0" "$D3/rz0"
+: > "$D3/projects/ritz/ritz1/Makefile"
+cat >"$D3/bin/make" <<'EOF'
+#!/bin/sh
+echo "MAKE $*" >> "$DISPATCH_LOG"
+exit "${FAKE_MAKE_EXIT:-0}"
+EOF
+chmod +x "$D3/bin/make"
+RITZ1_BIN=$D3/projects/ritz/ritz1/build/ritz1
+compiler_dispatch() {
+    (cd "$D3" && DISPATCH_NATIVE="$D3/projects/rz/build/debug/rz" PATH="$D3/bin:$PATH" \
+        exec "$D3/rz" "$@")
+}
+dispatch_compiler_case() {
+    local name=$1 want=$2; shift 2
+    : > "$LOG"
+    out=$(compiler_dispatch "$@" 2>&1); rc=$?
+    local made
+    made=$(grep '^MAKE' "$LOG" | tr '\n' ';')
+    if [ $rc -eq 0 ] && grep -qx "NATIVE $*" <<<"$out" && [ "$made" = "$want" ]; then
+        echo "ok: $name"
+    else
+        echo "FAIL: $name: rc=$rc make='$made', want '$want': $out"; fails=$((fails+1))
+    fi
+}
+: > "$RITZ1_BIN"
+chmod +x "$RITZ1_BIN"
+J=$(sh "$ROOT/projects/ritz/scripts/ritz1-jobs.sh")
+FRESH="MAKE -s --no-print-directory -j$J -C projects/ritz/ritz1"
+for sub in build test run; do
+    dispatch_compiler_case "dispatch-$sub-checks-ritz1" "$FRESH build/ritz1;" "$sub" p
+done
+dispatch_compiler_case dispatch-checks-ritz1-named "$FRESH build/ritz1;" build p --compiler ritz1
+dispatch_compiler_case dispatch-checks-ritz1-alias "$FRESH build/ritz1;" \
+    build p --compiler=ritz1_selfhosted
+dispatch_compiler_case dispatch-checks-bootstrap "$FRESH build/ritz1_bootstrap;" \
+    build p --compiler ritz1_bootstrap
+dispatch_compiler_case dispatch-checks-bootstrap-eq "$FRESH build/ritz1_bootstrap;" \
+    test p --compiler=ritz1_bootstrap
+dispatch_compiler_case dispatch-ritz0-no-make "" build p --compiler ritz0
+dispatch_compiler_case dispatch-list-no-make "" list
+
+# The commands rz0 serves that compile check the same binary first.
+for args in "fuzz p" "bench p" "pack p" "bench p --compiler ritz1_bootstrap"; do
+    want="$FRESH build/ritz1;"
+    [[ $args == *ritz1_bootstrap ]] && want="$FRESH build/ritz1_bootstrap;"
+    : > "$LOG"
+    # shellcheck disable=SC2086 # the words of $args are the argv
+    out=$(compiler_dispatch $args 2>&1); rc=$?
+    made=$(grep '^MAKE' "$LOG" | tr '\n' ';')
+    if [ $rc -eq 0 ] && grep -qx "RZ0 $args" "$LOG" && [ "$made" = "$want" ]; then
+        echo "ok: dispatch-rz0-checks-compiler ($args)"
+    else
+        echo "FAIL: dispatch-rz0-checks-compiler ($args): rc=$rc make='$made', want '$want': $out"
+        fails=$((fails+1))
+    fi
+done
+
+# A compiler that cannot be brought up to date fails the command, loudly; rz
+# never runs with the binary that was there.
+: > "$LOG"
+out=$(FAKE_MAKE_EXIT=2 compiler_dispatch build p 2>&1); rc=$?
+if [ $rc -ne 0 ] && ! grep -q '^NATIVE' <<<"$out" \
+        && grep -q 'rz: rebuilding projects/ritz/ritz1/build/ritz1 failed' <<<"$out"; then
+    echo "ok: dispatch-stale-rebuild-fails"
+else
+    echo "FAIL: dispatch-stale-rebuild-fails: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# With no ritz1 at all, the bootstrap chain builds it, as before.
+mv "$RITZ1_BIN" "$TMP/ritz1.moved"
+dispatch_compiler_case dispatch-builds-missing-ritz1 \
+    "MAKE -C projects/ritz ritz1-bootstrap;" build p
+}
+
+# --- part stale-compiler: a ritz1 source edit reaches the next ./rz build
+# A copy of the tree whose ritz1 binary is current; then ritz1's check for a
+# statement with no effect is switched off in the copy's sources. A program
+# ritz1 refused must build at once, with no explicit rebuild: before the
+# freshness check, ./rz ran the old binary and refused it still.
+part_stale_compiler() {
+local exe ritz root_hash
+exe=$(readlink -f "$BIN")
+ritz=$(cd "$(dirname "$exe")/../../../ritz" && pwd -P)
+root_hash=$(printf '%s' "$ritz" | sha256sum | cut -c1-12)
+local producers=$ritz/build/producers/$root_hash
+if [ ! -x "$ritz/ritz1/build/ritz1" ] || [ ! -x "$producers/rllvm" ] \
+        || [ ! -x "$producers/rld" ]; then
+    echo "FAIL: stale-compiler: needs $ritz/ritz1/build/ritz1 and the producers in $producers"
+    fails=$((fails+1))
+    return
+fi
+local C=$TMP/stale-tree
+mkdir -p "$C/tools" "$C/projects/rz/build/debug" "$C/projects/ritz"
+cp "$ROOT/rz" "$ROOT/rz.toml" "$C/"
+cp "$ROOT/tools/rz-routes" "$C/tools/"
+cp "$exe" "$C/projects/rz/build/debug/rz"
+# Outside git the native key is `nogit`: the copied rz is reused as built.
+echo nogit > "$C/projects/rz/build/.native-key"
+(cd "$ritz" && git ls-files -z -- . ':!examples' ':!docs' ':!ucd' ':!fuzz' \
+    | cpio -0 -pdm --quiet "$C/projects/ritz")
+cp -a "$ritz/ritz1/build" "$C/projects/ritz/ritz1/build"
+rm -f "$C/projects/ritz/ritz1/build/.lock"
+local P=$C/projects/zzstale
+mkdir -p "$P/src"
+printf '[package]\nname = "zzstale"\nversion = "0.1.0"\n\n[[bin]]\nname = "zzstale"\npath = "src/main.ritz"\n' \
+    >"$P/ritz.toml"
+printf 'fn main() -> i32\n    42\n    0\n' >"$P/src/main.ritz"
+stale_build() {
+    (cd "$C" && GIT_CEILING_DIRECTORIES=$TMP RITZ_RLLVM=$producers/rllvm \
+        RITZ_RLD=$producers/rld exec ./rz build projects/zzstale) 2>&1
+}
+out=$(stale_build); rc=$?
+if [ $rc -ne 0 ] && grep -q 'statement has no effect' <<<"$out"; then
+    echo "ok: stale-compiler-refuses-first"
+else
+    echo "FAIL: stale-compiler-refuses-first: rc=$rc: $out"; fails=$((fails+1))
+    return
+fi
+local src=$C/projects/ritz/ritz1/src/no_effect.ritz
+sed -i 's/^    if not ne_refused(sm, e, k)$/    if ne_refused(sm, e, k) or not ne_refused(sm, e, k)/' "$src"
+if ! grep -q 'or not ne_refused' "$src"; then
+    echo "FAIL: stale-compiler: no_effect_check changed shape; update the mutation here"
+    fails=$((fails+1))
+    return
+fi
+out=$(stale_build); rc=$?
+if [ $rc -eq 0 ] && [ -x "$P/build/debug/zzstale" ]; then
+    echo "ok: stale-compiler-rebuilt"
+else
+    echo "FAIL: stale-compiler-rebuilt: rc=$rc (ritz1 ran stale): $out"; fails=$((fails+1))
+fi
 }
 
 # --- part parity: rz against rz0 on the fixture cases, and a broken rz caught
@@ -1258,7 +1400,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real jobs new plan guest-image closure-ref test-runner run dispatch clean cli)
+ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2
