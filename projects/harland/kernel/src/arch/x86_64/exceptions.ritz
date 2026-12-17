@@ -22,6 +22,7 @@ import drivers.usb.usb { usb_irq, usb_tick }
 import drivers.hda.stream { hda_irq, hda_tick }
 import drivers.virtio.gpu { virtio_gpu_tick }
 import syscall.runtime.process { process_kill_current, current_pid }
+import proc.table { OOM_KILL_STATUS }
 import syscall.stack { syscall_stack_guard_hit }
 import proc.sched { sched_tick, sched_deadline_fired, sched_user_safe_point }
 import proc.waitq { waitq_wake_irq }
@@ -231,25 +232,44 @@ const PF_VECTOR: u64 = 14
 const PF_ERR_PRESENT: u64 = 1
 const PAGE_OFFSET_MASK: u64 = 0xFFF
 
-# A #PF on an untouched demand page in the user half (mm/vmm.ritz,
-# "Demand-paged anonymous memory"), from the process or from the kernel
-# reaching a user buffer: the page gets its zeroed frame and the faulting
-# access is retried. False for any other fault, and when no frame is left,
-# which then takes the normal fault path (the process is killed).
-fn demand_page_fault(vector: u64, error_code: u64) -> bool
+# What a #PF on an untouched demand page in the user half (mm/vmm.ritz,
+# "Demand-paged anonymous memory") came to, from the process or from the
+# kernel reaching a user buffer.
+enum DemandFault
+    FaultedIn       # the page has its zeroed frame: retry the access
+    OutOfMemory     # no frame is left for it: the access can never complete
+    NotDemand       # any other fault, for the normal fault path
+
+fn demand_page_fault(vector: u64, error_code: u64) -> DemandFault
     if vector != PF_VECTOR or (error_code & PF_ERR_PRESENT) != 0
-        return false
+        return DemandFault.NotDemand
     let addr: u64 = read_cr2()
     if addr > USER_SPACE_END
-        return false
+        return DemandFault.NotDemand
     match vmm_fault_in(addr & ~PAGE_OFFSET_MASK)
-        Ok(_) => true
+        Ok(_) => DemandFault.FaultedIn
         Err(e) =>
             match e
-                NoFrame => klog("[fault] no free page for a demand page\n")
-                NoTable => pass
-                NotDemand => pass
-            false
+                NoFrame => DemandFault.OutOfMemory
+                NoTable => DemandFault.NotDemand
+                NotDemand => DemandFault.NotDemand
+
+# True when the interrupted code ran at a non-zero CPL: a ring-3 program or
+# a ring-1 driver (RING1_DRIVER.md section 3).
+fn from_process(cs: u64) -> bool
+    (cs & 3) != 0
+
+# The process whose page found no frame is ended as out of memory, not as a
+# crash: one "[oom]" line and OOM_KILL_STATUS. Never returns.
+fn kill_out_of_memory(rip: u64)
+    klog("[oom] PID ")
+    klog_dec(current_pid() as i64)
+    klog(": out of memory, no free page for CR2 ")
+    klog_hex(read_cr2())
+    klog(" at RIP ")
+    klog_hex(rip)
+    klog(", killing the process\n")
+    process_kill_current(OOM_KILL_STATUS)
 
 # The "[fault]" line for a user-mode exception. It must not print
 # "EXCEPTION" or "PANIC": the boot tests read those as a kernel failure.
@@ -305,8 +325,16 @@ pub fn exception_handler(frame: *InterruptFrame)
     if simd_trap_catch((*frame).vector, (*frame).cs)
         return
 
-    if demand_page_fault((*frame).vector, (*frame).error_code)
-        return
+    match demand_page_fault((*frame).vector, (*frame).error_code)
+        FaultedIn => return
+        OutOfMemory =>
+            # The kernel reaches a user buffer through mm/uptr.ritz, which
+            # faults it in first and fails the syscall when it can't: one
+            # that touched it directly may hold a lock, and panics below.
+            if from_process((*frame).cs)
+                kill_out_of_memory((*frame).rip)
+                return
+        NotDemand => pass
 
     # A #GP on the syscall exit's IRETQ to a non-canonical RIP is the
     # user's fault, though CS is still the kernel's.

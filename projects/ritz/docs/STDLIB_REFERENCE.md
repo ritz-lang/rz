@@ -638,6 +638,27 @@ Proper malloc/free with size classes (no need to track sizes when freeing).
 | `realloc` | `fn(ptr: *u8, new_size: i64) -> *u8` | Reallocate to new size |
 | `calloc` | `fn(count: i64, size: i64) -> *u8` | Allocate and zero-initialize; null if `count * size` overflows |
 | `malloc_count` | `fn() -> u64` | Blocks `malloc` has handed out in this process, `calloc`'s and a moving `realloc`'s included; a refused request, `free` and other `Allocator`s leave it alone |
+| `out_of_memory_hook_set` | `fn(hook: fn(i64))` | Call `hook(size)` whenever `malloc` (`realloc` and `calloc` too) is about to return null because the page source refused it; the hook ends the program or returns, and `malloc` then returns null. Not armed while it runs |
+| `out_of_memory_hook_clear` | `fn()` | Remove the hook: a refused `malloc` returns null and calls nothing |
+
+A program whose callers cannot report a null (a `Vec`'s grow, `heap e`)
+names the failure instead, before the null is used:
+
+```ritz
+import ritzlib.memory
+import ritzlib.sys
+
+const OUT_OF_MEMORY: i32 = 70
+
+fn out_of_memory(size: i64)
+    let why: StrView = "error: out of memory\n"
+    let _: i64 = sys_write(2, why.ptr, why.len)
+    sys_exit(OUT_OF_MEMORY)
+
+pub fn main() -> i32
+    out_of_memory_hook_set(out_of_memory)
+    0
+```
 
 A test that a stretch of code allocates nothing reads `malloc_count` on each
 side of it:
