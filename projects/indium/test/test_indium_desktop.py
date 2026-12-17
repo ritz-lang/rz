@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""`make indium-desktop`: the Prism session on a dev-desktop-sized machine.
+
+The fast pins read the Makefile's dry run, so they need no build and no guest:
+
+  * `make -n indium-desktop` boots `make prism`'s machine with 4 GB of RAM, the
+    Venus virtio-gpu at 1920x1080 on a GL window, the HD Audio controller on
+    the host's sound server, the virtio keyboard and tablet, slirp networking,
+    and DESKTOP_STORAGE as its one storage disk;
+  * that disk is created as a 20G qcow2 (sparse: qemu-img allocates nothing
+    up front), and every other storage disk at STORAGE_SIZE, 512M;
+  * every VM size is a `?=` variable: PRISM_RAM, SHELL_RAM, STORAGE_SIZE and
+    the desktop's own are taken from the environment.
+
+The integration test boots tools/test_desktop_storage_boot.sh (CI runs it
+too): a guest on a blank 20G disk claims it, and df on /home and /var reports
+its size; a 512M disk grown with `qemu-img resize` reports the new size and
+keeps its files.
+
+Run the fast pins:
+    python3 -m pytest projects/indium/test/test_indium_desktop.py -q -m "not integration"
+The real boot (builds the OS image unless SKIP_BUILD=1 is set):
+    python3 -m pytest projects/indium/test/test_indium_desktop.py -q -m integration
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[3]
+INDIUM = REPO / "projects" / "indium"
+BOOT_TEST = INDIUM / "tools" / "test_desktop_storage_boot.sh"
+
+# The make variables a caller's environment may set that would change what
+# the dry run prints.
+SCRUBBED = ("COMPILER", "MAKEFLAGS", "MAKELEVEL", "MFLAGS", "GPU", "AUDIO",
+            "PRISM_RAM", "SHELL_RAM", "STORAGE_SIZE", "DESKTOP_RAM",
+            "DESKTOP_STORAGE", "DESKTOP_STORAGE_SIZE", "QEMU_DISPLAY",
+            "PRISM_STORAGE", "SHELL_STORAGE", "NETDEV")
+
+
+def _env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
+    env.update(extra)
+    return env
+
+
+def _make_n(*args: str, env: dict[str, str] | None = None) -> str:
+    return subprocess.run(
+        ["make", "-n", "-C", str(INDIUM), "RITZ1_MAKE=echo MAKE-RITZ1",
+         "OVMF_CODE=/ovmf/OVMF_CODE.fd", *args],
+        env=env if env is not None else _env(), check=True,
+        capture_output=True, text=True, timeout=60).stdout
+
+
+def _qemu_argv(dry_run: str) -> list[str]:
+    """The QEMU argv of the one prism_qemu.sh line in a dry run."""
+    words = shlex.split(dry_run.replace("\\\n", " "), comments=False)
+    start = words.index("qemu-system-x86_64")
+    end = words.index("-no-reboot", start)
+    return words[start:end + 1]
+
+
+def _after(argv: list[str], flag: str) -> list[str]:
+    """Every value given to `flag` in argv, in order."""
+    return [argv[i + 1] for i, w in enumerate(argv[:-1]) if w == flag]
+
+
+def _desktop_argv(*args: str, env: dict[str, str] | None = None) -> list[str]:
+    return _qemu_argv(_make_n("indium-desktop", "AUDIO=pa", *args, env=env))
+
+
+@pytest.mark.unit
+def test_desktop_has_4g_of_ram():
+    assert _after(_desktop_argv(), "-m") == ["4G"]
+
+
+@pytest.mark.unit
+def test_desktop_boots_the_venus_gpu_on_a_gl_window():
+    argv = _desktop_argv()
+    devices = _after(argv, "-device")
+    gpus = [d for d in devices if d.startswith("virtio-gpu")]
+    assert gpus == ["virtio-gpu-gl-pci,edid=on,xres=1920,yres=1080,blob=on,"
+                    "hostmem=1024M,venus=on"]
+    assert _after(argv, "-vga") == ["none"]
+    assert _after(argv, "-display") == ["gtk,gl=on"]
+
+
+@pytest.mark.unit
+def test_desktop_guest_ram_is_not_a_memfd():
+    # Under Venus a memfd behind guest RAM crashes QEMU 10.2.1: the only
+    # memory backend is the Panda ivshmem region.
+    argv = _desktop_argv()
+    backends = _after(argv, "-object")
+    assert all("memfd" not in b for b in backends)
+    assert all(b.startswith("memory-backend-file,id=panda-mb,") for b in backends)
+    assert _after(argv, "-machine") == ["q35,kernel-irqchip=split"]
+
+
+@pytest.mark.unit
+def test_desktop_plays_sound_through_hda_on_the_host_server():
+    argv = _desktop_argv()
+    devices = _after(argv, "-device")
+    assert "ich9-intel-hda,id=hda" in devices
+    assert any(d.startswith("hda-output,audiodev=snd0,") for d in devices)
+    assert _after(argv, "-audiodev") == ["pa,id=snd0"]
+
+
+@pytest.mark.unit
+def test_desktop_has_keyboard_tablet_and_slirp():
+    argv = _desktop_argv()
+    devices = _after(argv, "-device")
+    assert "virtio-keyboard-pci,romfile=" in devices
+    assert "virtio-tablet-pci" in devices
+    assert _after(argv, "-netdev") == ["user,id=net0"]
+
+
+@pytest.mark.unit
+def test_desktop_has_one_storage_disk_its_own():
+    argv = _desktop_argv()
+    drives = [d for d in _after(argv, "-drive") if "id=storage" in d]
+    assert drives == ["file=build/desktop-home.qcow2,format=qcow2,if=none,id=storage"]
+
+
+@pytest.mark.unit
+def test_desktop_disk_is_created_at_20g(tmp_path):
+    disk = tmp_path / "desk.qcow2"
+    out = _make_n(str(disk), f"DESKTOP_STORAGE={disk}")
+    assert f'qemu-img create -f qcow2 "{disk}" 20G' in out
+
+
+@pytest.mark.unit
+def test_desktop_boot_creates_its_disk_at_20g(tmp_path):
+    disk = tmp_path / "desk.qcow2"
+    out = _make_n("indium-desktop", f"DESKTOP_STORAGE={disk}")
+    assert f'qemu-img create -f qcow2 "{disk}" 20G' in out
+
+
+@pytest.mark.unit
+def test_desktop_dry_run_warns_of_nothing(tmp_path):
+    # The sub-make's PRISM_STORAGE is DESKTOP_STORAGE: one disk, one rule.
+    proc = subprocess.run(
+        ["make", "-n", "-C", str(INDIUM), "indium-desktop", "AUDIO=none",
+         "OVMF_CODE=/x", f"DESKTOP_STORAGE={tmp_path / 'd.qcow2'}"],
+        env=_env(), check=True, capture_output=True, text=True, timeout=60)
+    assert [line for line in proc.stderr.splitlines()
+            if not line.startswith("audio: ")] == []
+
+
+@pytest.mark.unit
+def test_other_storage_disks_stay_512m(tmp_path):
+    disk = tmp_path / "prism.qcow2"
+    out = _make_n(str(disk), f"PRISM_STORAGE={disk}")
+    assert f'qemu-img create -f qcow2 "{disk}" 512M' in out
+
+
+@pytest.mark.unit
+def test_prism_and_shell_keep_2g():
+    prism = _qemu_argv(_make_n("prism", "AUDIO=none"))
+    assert _after(prism, "-m") == ["2G"]
+    shell = subprocess.run(
+        ["make", "-s", "-C", str(INDIUM), "print-shell-qemu", "OVMF_CODE=/x"],
+        env=_env(), check=True, capture_output=True, text=True,
+        timeout=60).stdout.splitlines()
+    assert _after(shell, "-m") == ["2G"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target", ["run-uefi", "debug-uefi"])
+def test_uefi_runs_take_shell_ram(target):
+    out = _make_n(target, env=_env(SHELL_RAM="3G"))
+    qemu = [line for line in out.splitlines() if line.startswith("qemu-system")]
+    assert qemu, out
+    argv = shlex.split(out[out.index("qemu-system"):].replace("\\\n", " "))
+    assert _after(argv, "-m") == ["3G"]
+
+
+@pytest.mark.unit
+def test_sizes_come_from_the_environment(tmp_path):
+    env = _env(PRISM_RAM="3G", SHELL_RAM="5G", STORAGE_SIZE="1G",
+               DESKTOP_RAM="8G", DESKTOP_STORAGE_SIZE="40G")
+    prism = _qemu_argv(_make_n("prism", "AUDIO=none", env=env))
+    assert _after(prism, "-m") == ["3G"]
+    shell = subprocess.run(
+        ["make", "-s", "-C", str(INDIUM), "print-shell-qemu", "OVMF_CODE=/x"],
+        env=env, check=True, capture_output=True, text=True,
+        timeout=60).stdout.splitlines()
+    assert _after(shell, "-m") == ["5G"]
+    assert _after(_desktop_argv(env=env), "-m") == ["8G"]
+    disk = tmp_path / "s.qcow2"
+    assert f'"{disk}" 1G' in _make_n(str(disk), f"SHELL_STORAGE={disk}", env=env)
+    desk = tmp_path / "d.qcow2"
+    assert f'"{desk}" 40G' in _make_n(str(desk), f"DESKTOP_STORAGE={desk}", env=env)
+
+
+@pytest.mark.unit
+def test_ci_boots_the_desktop_disk():
+    workflow = (REPO / ".github" / "workflows" / "main.yml").read_text()
+    assert "bash projects/indium/tools/test_desktop_storage_boot.sh" in workflow
+
+
+@pytest.mark.integration
+def test_a_20g_disk_is_claimed_and_df_shows_it():
+    proc = subprocess.run(["bash", str(BOOT_TEST)], capture_output=True,
+                          text=True, timeout=3600)
+    assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-2000:]
+    assert ("PASS: a 21474836480-byte desktop disk is claimed whole for /home and /var, "
+            "and a grown one keeps its files") in proc.stdout

@@ -45,6 +45,22 @@ Pass `QEMU_DISPLAY=` to show the framebuffer in a QEMU window alongside the seri
 
 `make -C projects/indium prism` is the graphics boot: QEMU's display opens on Indium (the Indium art as a splash, a translucent progress bar filling across it while startup finishes, then one password field for `harland` under the wordmark, then a terminal on the Indium wallpaper; the art is `assets/indium.png` and `assets/indium-wallpaper.png`, shipped at `/usr/share/indium`), with **no serial console**. It boots at a 1600x900 GOP mode by default: QEMU's VGA device advertises that mode in its EDID, and the loader walks the firmware's mode list and sets the largest direct-colour mode within 1920x1080 rather than the firmware's 1280x800 default. Indium draws its font 1:1 at that size, so the terminal grid is the frame's, not a doubled small grid. Raise it (or the boot test's mode) with `GOP_WIDTH=1920 GOP_HEIGHT=1080`; the boot test refuses a frame under 1400x900. Its boot volume's command line is `-- mode=prism`: `/bin/init` starts the v1 desktop, `/bin/prism_session` (the wallpaper, tiled terminals and the ALT chords), and stays alive. The split v2 session has no window manager yet (prism `ARCHITECTURE_V2.md`, M3), so it is `-- mode=prism-v2` until it reaches parity: `make -C projects/indium prism CMDLINE_prism='-- mode=prism-v2'` starts `/bin/prismd` with the display, input and a broker channel end, then `/bin/prism-session` with the other end, which runs the greeter, one fullscreen `/bin/prismterm` after a login, and the greeter again when the terminal exits, and falls back to `/bin/prism_session` when the v2 binaries or a grant are missing or either process exits. Close the QEMU window to quit. The machine is the same translating one as `shell` (q35 + Intel IOMMU + VirtIO NIC), so `/bin/netd` still starts. COM1 is absent (`-serial none`), which is the point: with no UART the kernel's console output goes to its ring buffer, and to the framebuffer until the session maps it, instead of a byte-at-a-time port write per character (each a VM exit) to a serial line nobody is reading in graphics mode. Under QEMU the 16550 is emulated with no baud limit, so a higher divisor would change nothing. Set `PRISM_LOG=1` to keep a transcript in `build/prism-serial.log` while debugging; it still never takes over the terminal. `QEMU_DISPLAY=` overrides the window target, e.g. `QEMU_DISPLAY="-display none"` for a headless run.
 
+### The desktop VM
+
+`make -C projects/indium indium-desktop` is `make prism` on a machine big enough to work on: the Venus virtio-gpu (`GPU=venus`, 1920x1080 in a GL window, so it needs a host GPU), 4 GB of RAM, sound, the virtio keyboard and tablet, and slirp networking. Its `/home` and `/var` share one Goliath pool on one sparse 20 GB qcow2, `build/desktop-home.qcow2` (`DESKTOP_STORAGE`), separate from `make prism`'s disk; it takes host space only as the guest writes. Set the sizes with `DESKTOP_RAM` and `DESKTOP_STORAGE_SIZE` (`make indium-desktop DESKTOP_RAM=8G`). `PRISM_RAM` doesn't apply here because the target sets it. `make indium-desktop-reset-home` wipes the disk. `tools/test_desktop_storage_boot.sh` boots a guest on a new desktop disk and checks that `df` on `/home` and `/var` shows the whole disk.
+
+#### Sizes
+
+Every machine's size is a make variable the environment or the command line overrides: `PRISM_RAM` (2G, `make prism`), `SHELL_RAM` (2G, `make shell`, `run-uefi`, `debug-uefi`), `ISO_RAM` (4G, `run-iso`, `debug`), `STORAGE_SIZE` (512M, the size a storage disk is created at), and the desktop's `DESKTOP_RAM` (4G) and `DESKTOP_STORAGE_SIZE` (20G).
+
+`STORAGE_SIZE` applies only when the disk is created. To grow an existing disk, power the guest off, then grow the qcow2:
+
+```sh
+qemu-img resize projects/indium/build/prism-home.qcow2 20G
+```
+
+The pool takes the larger device at the next boot. Goliath's slot headers record no device size: every save places its images against the device's current sector count, and `df` reports that count, so nothing is reformatted and `/home` and `/var` keep their files. Don't shrink a disk, and don't resize an encrypted volume (`make fde`): its backup header sits in the last region of the device. To start from an empty disk instead, run `make prism-reset-home` or `make indium-desktop-reset-home`.
+
 The shell VM boots the translating machine (q35 with an Intel IOMMU, and the VirtIO NIC behind it). Ring-3 networking then works: at the prompt,
 
 ```sh
@@ -105,6 +121,8 @@ make prism        # Boot straight into Indium: splash, compositor login, termina
 make prism GPU=vga    # The same on the std VGA's GOP framebuffer, the fallback real hardware is like: no live resize
 make prism GPU=venus  # The same on a Venus virtio-gpu (a GL window), so `vulkan-samples` runs in its terminal
 make prism-image  # Build the image and Prism's boot volume (-- mode=prism)
+make indium-desktop # The dev desktop: Venus GPU, sound, 4 GB RAM, one 20 GB disk for /home and /var
+make indium-desktop-reset-home # Wipe the desktop's /home and /var
 make test-uefi-gui # Boot with display (shows graphics)
 make debug        # Boot with GDB server on :1234 (BIOS; no ring-3 networking)
 make debug-uefi   # Boot with GDB server on :1234 (UEFI + IOMMU)
