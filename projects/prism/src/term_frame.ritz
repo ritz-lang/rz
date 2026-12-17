@@ -1,9 +1,9 @@
 # term_frame: the terminal's throughput and key-to-echo, with no display,
 # for the in-OS profiler (projects/harland/docs/PROFILING.md).
 #
-# Usage: term_frame cat|ls|scroll|key
+# Usage: term_frame cat|ls|scroll|key|v2cat|v2scroll
 #
-# The first three feed the terminal what a program's output would be and
+# cat, ls and scroll feed the terminal what a program's output would be and
 # time the parser, the grid and the renderer, with no pty and no shell in
 # the way:
 #
@@ -14,6 +14,12 @@
 #           way
 #   scroll  one line at the bottom of a full screen and a paint after each:
 #           every frame scrolls the whole screen
+#
+# They paint the grid into one frame, as the v1 session (prism_session)
+# does. v2cat and v2scroll are cat and scroll on the v2 path, prismterm on
+# prismd: each paint is TermApp's into one of the pane's two buffers in the
+# terminal's theme, then prismd's composite of the damage over a wallpaper
+# (bench/support/glass.ritz, the rig the bench and the budgets use).
 #
 # `key` runs the real thing: an interactive /bin/rzsh on a pty behind a
 # TermApp, a key typed into it and the frame that shows its echo, wall time
@@ -28,10 +34,12 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
+import backend.scanout { RamFrame }
+import bench.support.glass { CAT_LINE, Glass, cat_text, glass_frame, ls_text }
 import protocol.event { KeyCode, Modifiers }
 import term.app { TermApp }
 import term.display { KeyInput }
@@ -39,9 +47,8 @@ import term.font { MONO_FONT_PATH, Face, MonoFont, ScreenFaces }
 import term.render { Renderer, Surface, Theme, row_bytes }
 import term.screen { Cells }
 import term.terminal { Terminal, shell_start }
-import types.rect { Rect }
 
-const USAGE: StrView = "usage: term_frame cat|ls|scroll|key\n"
+const USAGE: StrView = "usage: term_frame cat|ls|scroll|key|v2cat|v2scroll\n"
 const EXIT_USAGE: i32 = 2
 const EXIT_FAILED: i32 = 1
 const RUN_MS: i64 = 4000
@@ -53,7 +60,6 @@ const READ_CHUNK: i64 = 4096
 const BATCH: i64 = 65536
 
 const STREAM_BYTES: i64 = 1024 * 1024
-const TEXT_LINE: StrView = "The quick brown fox jumps over the lazy dog; pack my box.\n"
 const SCROLL_LINES: i64 = 200
 # How long the shell gets to print its first prompt, and to answer a key.
 const PROMPT_MS: i64 = 2000
@@ -71,6 +77,62 @@ impl Canvas
     fn surface(self: @Canvas) -> Surface
         Surface.new(span_from_vec(@self.bytes), OUTPUT_W, OUTPUT_H, row_bytes(OUTPUT_W))
 
+# A terminal the stream and scroll modes write a program's output to and
+# paint.
+trait Pane
+    fn write(self: @&Self, text: StrView)
+    fn paint(self: @&Self)
+    fn rows(self: @Self) -> i64
+
+# The v1 session's terminal: the grid painted into one frame.
+struct V1Pane
+    cells: Cells
+    renderer: Renderer
+    canvas: Canvas
+
+impl V1Pane
+    fn new(faces: ScreenFaces) -> V1Pane
+        let face: Face = faces.for_width(OUTPUT_W)
+        V1Pane {
+            cells: grid_for(face),
+            renderer: Renderer.new(face, Theme.translucent()),
+            canvas: Canvas.new(),
+        }
+
+impl Pane for V1Pane
+    fn write(self: @&V1Pane, text: StrView)
+        self.cells.write(text)
+
+    fn paint(self: @&V1Pane)
+        let out: Surface = self.canvas.surface()
+        let _ = self.renderer.render(@&self.cells, @out)
+
+    fn rows(self: @V1Pane) -> i64
+        self.cells.rows()
+
+# prismterm on prismd: TermApp's paint into the pane's buffers and the
+# composite of its damage over the wallpaper into the frame.
+struct V2Pane
+    glass: Glass
+    frame: RamFrame
+
+impl V2Pane
+    fn new(faces: ScreenFaces) -> V2Pane
+        V2Pane {
+            glass: Glass.new(faces, OUTPUT_W, OUTPUT_H),
+            frame: RamFrame.new(OUTPUT_W, OUTPUT_H),
+        }
+
+impl Pane for V2Pane
+    fn write(self: @&V2Pane, text: StrView)
+        self.glass.show(text)
+
+    fn paint(self: @&V2Pane)
+        let _ = glass_frame(@&self.glass, @&self.frame)
+
+    fn rows(self: @V2Pane) -> i64
+        self.glass.rows()
+
 # What a run measured: its rounds, the wall time they took and the bytes the
 # terminal parsed.
 struct Run
@@ -83,6 +145,8 @@ enum Mode
     Ls
     Scroll
     Key
+    V2Cat
+    V2Scroll
 
 fn parse_mode(text: StrView) -> Option<Mode>
     if text.eq("cat")
@@ -93,75 +157,53 @@ fn parse_mode(text: StrView) -> Option<Mode>
         return Some(Mode.Scroll)
     if text.eq("key")
         return Some(Mode.Key)
+    if text.eq("v2cat")
+        return Some(Mode.V2Cat)
+    if text.eq("v2scroll")
+        return Some(Mode.V2Scroll)
     None
-
-# 58-byte lines of text, STREAM_BYTES of it.
-fn cat_text() -> String
-    var out: String = string_with_cap(STREAM_BYTES + TEXT_LINE.len())
-    while out.len() < STREAM_BYTES
-        out.push_str(TEXT_LINE)
-    out
-
-# What `ls -R /` prints: a directory header and short names, in a few
-# directories deep.
-fn ls_text() -> String
-    var out: String = string_with_cap(STREAM_BYTES + 256)
-    var dir: i64 = 0
-    while out.len() < STREAM_BYTES
-        format_into(@&out, "/usr/share/doc/pkg-{dir}:\n")
-        for entry in 0..24
-            format_into(@&out, "file-{entry}.txt  README  copyright\n")
-        out.push_str("\n")
-        dir += 1
-    out
 
 fn grid_for(face: Face) -> Cells
     Cells.new(OUTPUT_W / face.cell_w(), OUTPUT_H / face.cell_h())
 
-# `text` through the grid in READ_CHUNK reads and a paint per BATCH.
-fn stream_once(text: StrView, cells: @&Cells, renderer: @&Renderer, out: @Surface)
+# `text` written to `pane` in READ_CHUNK reads and a paint per BATCH.
+fn stream_once<P: Pane>(text: StrView, pane: @&P)
     var at: i64 = 0
     var batched: i64 = 0
     while at < text.len
         let n: i64 = if text.len - at < READ_CHUNK then text.len - at else READ_CHUNK
-        cells.write(text.slice(at, at + n))
+        pane.write(text.slice(at, at + n))
         at += n
         batched += n
         if batched >= BATCH or at >= text.len
-            let _ = renderer.render(cells, out)
+            pane.paint()
             batched = 0
 
-fn run_stream(text: String, faces: ScreenFaces, out: @Surface) -> Run
-    let face: Face = faces.for_width(OUTPUT_W)
-    var cells: Cells = grid_for(face)
-    var renderer: Renderer = Renderer.new(face, Theme.translucent())
+fn run_stream<P: Pane>(text: String, pane: @&P) -> Run
     let start: Instant = Instant.now()
     var rounds: i64 = 0
     while rounds == 0 or start.elapsed().as_millis() < RUN_MS
-        stream_once(text.as_view(), @&cells, @&renderer, out)
+        stream_once(text.as_view(), pane)
         rounds += 1
     Run { rounds: rounds, micros: start.elapsed().as_micros(), bytes: text.len() * rounds }
 
-# One line at the bottom of a full grid, painted: every frame scrolls the
+# One line at the bottom of a full screen, painted: every frame scrolls the
 # screen. A round is SCROLL_LINES of them.
-fn run_scroll(faces: ScreenFaces, out: @Surface) -> Run
-    let face: Face = faces.for_width(OUTPUT_W)
-    var cells: Cells = grid_for(face)
-    var renderer: Renderer = Renderer.new(face, Theme.translucent())
-    for _ in 0..cells.rows()
-        cells.write(TEXT_LINE)
-    let _ = renderer.render(@&cells, out)
+fn run_scroll<P: Pane>(pane: @&P) -> Run
+    for _ in 0..pane.rows()
+        pane.write(CAT_LINE)
+    pane.paint()
     let start: Instant = Instant.now()
     var rounds: i64 = 0
     while rounds == 0 or start.elapsed().as_millis() < RUN_MS
         for _ in 0..SCROLL_LINES
-            cells.write(TEXT_LINE)
-            let _ = renderer.render(@&cells, out)
+            pane.write(CAT_LINE)
+            pane.paint()
         rounds += 1
     Run {
         rounds: rounds * SCROLL_LINES,
         micros: start.elapsed().as_micros(),
-        bytes: rounds * SCROLL_LINES * TEXT_LINE.len(),
+        bytes: rounds * SCROLL_LINES * CAT_LINE.len,
     }
 
 # Pump and paint `app` until it drew something or `limit_ms` has passed;
@@ -210,6 +252,29 @@ fn run_key(faces: ScreenFaces, out: @Surface) -> Result<Run, String>
     app.stop()
     Ok(Run { rounds: rounds, micros: micros, bytes: 0 })
 
+# `mode` run on a fresh pane in `faces`.
+fn run_mode(mode: Mode, faces: ScreenFaces) -> Result<Run, String>
+    match mode
+        Cat =>
+            var pane: V1Pane = V1Pane.new(faces)
+            Ok(run_stream(cat_text(STREAM_BYTES), @&pane))
+        Ls =>
+            var pane: V1Pane = V1Pane.new(faces)
+            Ok(run_stream(ls_text(STREAM_BYTES), @&pane))
+        Scroll =>
+            var pane: V1Pane = V1Pane.new(faces)
+            Ok(run_scroll(@&pane))
+        Key =>
+            let canvas: Canvas = Canvas.new()
+            let out: Surface = canvas.surface()
+            run_key(faces, @out)
+        V2Cat =>
+            var pane: V2Pane = V2Pane.new(faces)
+            Ok(run_stream(cat_text(STREAM_BYTES), @&pane))
+        V2Scroll =>
+            var pane: V2Pane = V2Pane.new(faces)
+            Ok(run_scroll(@&pane))
+
 pub fn main(args: Span<StrView>) -> i32
     if args.len != 2
         eprint("{USAGE}")
@@ -227,13 +292,7 @@ pub fn main(args: Span<StrView>) -> i32
             eprint("term_frame: {MONO_FONT_PATH}: {text}\n")
             return EXIT_FAILED
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    let buffer: Canvas = Canvas.new()
-    let out: Surface = buffer.surface()
-    let ran: Result<Run, String> = match mode
-        Cat => Ok(run_stream(cat_text(), faces, @out))
-        Ls => Ok(run_stream(ls_text(), faces, @out))
-        Scroll => Ok(run_scroll(faces, @out))
-        Key => run_key(faces, @out)
+    let ran: Result<Run, String> = run_mode(mode, faces)
     match ran
         Ok(run) =>
             let each: i64 = run.micros / run.rounds

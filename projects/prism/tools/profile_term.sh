@@ -15,11 +15,14 @@
 #   scroll  one line at the bottom of a full screen and a paint after each
 #   key     a key typed into a real /bin/rzsh on a pty and the frame that
 #           shows its echo, then rubbed out
+#   v2cat, v2scroll  cat and scroll on the v2 path: TermApp's paint into the
+#           pane's buffer and prismd's composite of it over a wallpaper
 #
 # Usage: tools/profile_term.sh [OUT_DIR]
 #        OUT_DIR       where each run's serial log, rprof report and
 #                      callgrind file go (default: out/profile-term)
-#        MODES="cat ls scroll key"  the term_frame modes to profile
+#        MODES="cat ls scroll key v2cat v2scroll"  the term_frame modes to
+#                      profile
 #        ACCELS="tcg kvm"      the accelerators to profile under; kvm is
 #                              skipped, said up front, where QEMU can't start
 #                              under it
@@ -122,7 +125,7 @@ for accel in ${ACCELS:-tcg kvm}; do
         accel_tcg "profiling under emulation, TCG time is wall-clock emulation"
     fi
     TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-180}")
-    for mode in ${MODES:-cat ls scroll key}; do
+    for mode in ${MODES:-cat ls scroll key v2cat v2scroll}; do
         profile_one "$mode" || rc=1
     done
 done
