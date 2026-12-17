@@ -1,0 +1,400 @@
+# lib/vorbis_codebook.ritz - a Vorbis I codebook (spec §3.2.1): a Huffman
+# code over its entries, and the vector each entry stands for when it has a
+# VQ lookup; and the error every Vorbis header parser gives.
+#
+# A codebook is read from the setup header (vorbis_setup). Its codewords are
+# assigned from their lengths alone, so the decode tree is built here and the
+# lengths checked to make a complete prefix code before any audio is decoded.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.math.round { ldexp }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import vorbis_bits { VorbisBits, vorbis_ilog }
+
+const CODEBOOK_SYNC: i64 = 0x564342     # "BCV", stored low byte first
+const SYNC_BITS: i64 = 24
+const DIMENSIONS_BITS: i64 = 16
+const ENTRIES_BITS: i64 = 24
+const LOOKUP_TYPE_BITS: i64 = 4
+const VALUE_BITS_BITS: i64 = 4
+const FLOAT32_BITS: i64 = 32
+const MAX_CODEWORD_LEN: i64 = 32
+const CODEWORD_LEN_BITS: i64 = 5
+# The reference decoder refuses a codebook whose dimensions and entries take
+# more than 24 bits between them: it bounds what one codebook allocates.
+const MAX_BOOK_SIZE_BITS: i64 = 24
+const FLOAT32_MANTISSA: u32 = 0x1FFFFF
+const FLOAT32_SIGN: u32 = 0x80000000
+const FLOAT32_EXPONENT: u32 = 0x7FE00000
+const FLOAT32_EXPONENT_SHIFT: u32 = 21
+const FLOAT32_BIAS: i64 = 788
+
+
+# Why a header packet does not parse, or a codebook cannot answer.
+pub enum VorbisError
+    Truncated                   # the packet ends inside a field
+    BadPacketType               # not the header packet expected here
+    BadSignature                # no "vorbis" after the packet type
+    BadVersion                  # a Vorbis version other than 0
+    BadChannels                 # zero channels
+    BadRate                     # a zero sample rate
+    BadBlocksize                # a block size outside 64..8192, or short above long
+    BadFraming                  # the framing bit is clear
+    BadCodebookSync             # a codebook without its sync pattern
+    BadCodebookDimensions       # a codebook of zero dimensions
+    TooManyEntries              # more entries than the limit, or the packet, allows
+    BadCodebookLengths          # codeword lengths that run past the entries or 32 bits
+    OverspecifiedCodebook       # more codewords than a prefix code has room for
+    UnderspecifiedCodebook      # a prefix code with codewords left unassigned
+    BadLookupType               # a VQ lookup type other than 0, 1 or 2
+    EmptyCodebook               # a decode from a codebook with no codewords
+    NoVqLookup                  # a vector asked of a codebook with no lookup
+    BadVqEntry                  # a vector for an entry the codebook lacks, or too short a buffer
+    NonzeroTimeTransform        # a time-domain transform other than 0
+    UnsupportedFloor0           # a floor of type 0
+    BadFloorType                # a floor of type 2 or more
+    BadFloor                    # a floor 1 with over 65 X values, or one repeated
+    MissingCodebook             # a floor or residue naming a codebook that is not there
+    BadResidueType              # a residue of type 3 or more
+    BadResidue                  # a classbook too small for its classes, or a book without values
+    BadMappingType              # a mapping of a type other than 0
+    BadCoupling                 # a coupling step with a channel out of range, or one channel twice
+    BadMapping                  # nonzero reserved bits, or a channel muxed to a missing submap
+    MissingFloor                # a submap naming a floor that is not there
+    MissingResidue              # a submap naming a residue that is not there
+    BadMode                     # a mode whose window or transform type is not 0
+    MissingMapping              # a mode naming a mapping that is not there
+
+impl VorbisError
+    # One line for a person: what is wrong with the stream.
+    pub fn describe(self: VorbisError) -> StrView
+        match self
+            Truncated => "a header packet ends inside a field"
+            BadPacketType => "not the Vorbis header packet expected"
+            BadSignature => "no `vorbis` signature"
+            BadVersion => "not Vorbis version 0"
+            BadChannels => "no channels"
+            BadRate => "a sample rate of zero"
+            BadBlocksize => "a block size outside 64..8192, or short above long"
+            BadFraming => "a header's framing bit is clear"
+            BadCodebookSync => "a codebook without its sync pattern"
+            BadCodebookDimensions => "a codebook of zero dimensions"
+            TooManyEntries => "a codebook with more entries than allowed"
+            BadCodebookLengths => "codeword lengths past the entries or 32 bits"
+            OverspecifiedCodebook => "a codebook with more codewords than fit"
+            UnderspecifiedCodebook => "a codebook with codewords unassigned"
+            BadLookupType => "a codebook lookup type other than 0, 1 or 2"
+            EmptyCodebook => "a decode from a codebook with no codewords"
+            NoVqLookup => "a vector from a codebook with no lookup"
+            BadVqEntry => "a vector for an entry the codebook lacks"
+            NonzeroTimeTransform => "a time-domain transform other than 0"
+            UnsupportedFloor0 => "floor type 0 is not supported"
+            BadFloorType => "a floor type other than 0 or 1"
+            BadFloor => "a floor 1 with over 65 X values, or one repeated"
+            MissingCodebook => "a floor or residue names a missing codebook"
+            BadResidueType => "a residue type other than 0, 1 or 2"
+            BadResidue => "a residue whose books cannot code its classes"
+            BadMappingType => "a mapping type other than 0"
+            BadCoupling => "a coupling step with a bad channel"
+            BadMapping => "a mapping with reserved bits set or a bad submap"
+            MissingFloor => "a mapping names a missing floor"
+            MissingResidue => "a mapping names a missing residue"
+            BadMode => "a mode whose window or transform type is not 0"
+            MissingMapping => "a mode names a missing mapping"
+
+
+# What a codebook's entries stand for beyond their number (spec §3.2.1).
+pub enum VqLookup: u8
+    NoLookup = 0                # scalar entries only
+    Lattice = 1                 # each dimension picks from one shared value list
+    Listed = 2                  # every entry's values listed in full
+
+
+# One side of a Huffman tree node.
+enum HuffChild
+    Vacant
+    Inner(i64)                  # the index of a node in the tree
+    Leaf(i64)                   # the entry this codeword decodes to
+
+
+struct HuffNode
+    zero: HuffChild
+    one: HuffChild
+
+
+# One codebook: a Huffman code over its entries, and the VQ values of each
+# entry when it has a lookup.
+pub struct Codebook
+    dimensions: i64
+    entries: i64
+    lengths: Vec<u8>            # each entry's codeword length; 0 for an unused one
+    tree: Vec<HuffNode>         # the decode tree from node 0; empty with no codewords
+    lookup: VqLookup
+    minimum: f64
+    delta: f64
+    sequence: bool              # each value adds to the one before it
+    lookup_values: i64          # the multiplicands: shared by a Lattice book's dimensions
+    multiplicands: Vec<u32>
+
+
+impl Codebook
+    # The entry the next codeword in `r` decodes to. Truncated when the
+    # packet ends inside the codeword, which in an audio packet marks its end;
+    # EmptyCodebook when the codebook has no codewords to decode.
+    pub fn decode_scalar(self: @Codebook, r: @&VorbisBits) -> Result<i64, VorbisError>
+        if self.tree.len == 0
+            return Err(VorbisError.EmptyCodebook)
+        var node: i64 = 0
+        loop
+            let bit: bool = match r.flag()
+                Some(b) => b
+                None => return Err(VorbisError.Truncated)
+            let child: HuffChild = if bit then self.tree[node].one else self.tree[node].zero
+            match child
+                Inner(next) => node = next
+                Leaf(entry) => return Ok(entry)
+                Vacant => unreachable("a codebook's tree is checked complete when it is built")
+
+    # The `dimensions` values of `entry` (spec §3.2.1), into the front of
+    # `out`. NoVqLookup for a book without a lookup; BadVqEntry for an
+    # entry outside the book or an `out` shorter than its dimensions.
+    pub fn vector_into(self: @Codebook, entry: i64, out: [f32]) -> Result<(), VorbisError>
+        if entry < 0 or entry >= self.entries or out.len < self.dimensions
+            return Err(VorbisError.BadVqEntry)
+        var last: f64 = 0.0
+        var divisor: i64 = 1
+        for i in 0..self.dimensions
+            let at: i64 = match self.lookup
+                NoLookup => return Err(VorbisError.NoVqLookup)
+                Lattice => (entry / divisor) % self.lookup_values
+                Listed => entry * self.dimensions + i
+            let value: f64 = (self.multiplicands[at] as f64) * self.delta + self.minimum + last
+            out[i] = value as f32
+            if self.sequence
+                last = value
+            if i + 1 < self.dimensions
+                divisor = divisor * self.lookup_values
+        Ok(())
+
+
+# The next `n` bits of `r` as a number; Truncated when they are not there.
+pub fn vorbis_field(r: @&VorbisBits, n: i64) -> Result<i64, VorbisError>
+    match r.bits(n)
+        Some(v) => Ok(v as i64)
+        None => Err(VorbisError.Truncated)
+
+
+# The next bit as a flag; Truncated at the end of the packet.
+pub fn vorbis_flag(r: @&VorbisBits) -> Result<bool, VorbisError>
+    match r.flag()
+        Some(b) => Ok(b)
+        None => Err(VorbisError.Truncated)
+
+
+# Passes over `n` bits the decoder has no use for.
+pub fn vorbis_skip(r: @&VorbisBits, n: i64) -> Result<(), VorbisError>
+    match r.bits(n)
+        Some(_) => Ok(())
+        None => Err(VorbisError.Truncated)
+
+
+# The codebook at `r`, which is left after it (spec §3.2.1).
+pub fn parse_codebook(r: @&VorbisBits) -> Result<Codebook, VorbisError>
+    if vorbis_field(r, SYNC_BITS)? != CODEBOOK_SYNC
+        return Err(VorbisError.BadCodebookSync)
+    let dimensions: i64 = vorbis_field(r, DIMENSIONS_BITS)?
+    let entries: i64 = vorbis_field(r, ENTRIES_BITS)?
+    if dimensions == 0
+        return Err(VorbisError.BadCodebookDimensions)
+    if vorbis_ilog(dimensions) + vorbis_ilog(entries) > MAX_BOOK_SIZE_BITS
+        return Err(VorbisError.TooManyEntries)
+    let lengths: Vec<u8> = codeword_lengths(r, entries)?
+    let tree: Vec<HuffNode> = huffman_tree(@lengths)?
+    let lookup: VqLookup = match VqLookup.from(vorbis_field(r, LOOKUP_TYPE_BITS)? as u8)
+        Some(l) => l
+        None => return Err(VorbisError.BadLookupType)
+    let values: i64 = match lookup
+        NoLookup => 0
+        Lattice => lookup1_values(entries, dimensions)
+        Listed => entries * dimensions
+    var book = Codebook {
+        dimensions: dimensions,
+        entries: entries,
+        lengths: lengths,
+        tree: tree,
+        lookup: lookup,
+        minimum: 0.0,
+        delta: 0.0,
+        sequence: false,
+        lookup_values: values,
+        multiplicands: vec_new<u32>()
+    }
+    if lookup == VqLookup.NoLookup
+        return Ok(book)
+    book.minimum = float32_unpack(vorbis_field(r, FLOAT32_BITS)? as u32)
+    book.delta = float32_unpack(vorbis_field(r, FLOAT32_BITS)? as u32)
+    let value_bits: i64 = vorbis_field(r, VALUE_BITS_BITS)? + 1
+    book.sequence = vorbis_flag(r)?
+    if values > r.bits_left() / value_bits
+        return Err(VorbisError.Truncated)
+    book.multiplicands = vec_with_cap<u32>(values)
+    for _ in 0..values
+        book.multiplicands.push(vorbis_field(r, value_bits)? as u32)
+    Ok(book)
+
+
+# Each entry's codeword length, 0 for an unused entry, in whichever of the
+# three encodings the codebook uses.
+fn codeword_lengths(r: @&VorbisBits, entries: i64) -> Result<Vec<u8>, VorbisError>
+    if vorbis_flag(r)?
+        return ordered_lengths(r, entries)
+    let sparse: bool = vorbis_flag(r)?
+    let least_bits: i64 = if sparse then 1 else CODEWORD_LEN_BITS
+    if entries > r.bits_left() / least_bits
+        return Err(VorbisError.TooManyEntries)
+    var lengths: Vec<u8> = vec_zeroed<u8>(entries)
+    for i in 0..entries
+        var used: bool = true
+        if sparse
+            used = vorbis_flag(r)?
+        if used
+            lengths[i] = (vorbis_field(r, CODEWORD_LEN_BITS)? + 1) as u8
+    Ok(lengths)
+
+
+# Ordered lengths: runs of entries, each run one bit longer than the last.
+fn ordered_lengths(r: @&VorbisBits, entries: i64) -> Result<Vec<u8>, VorbisError>
+    var lengths: Vec<u8> = vec_zeroed<u8>(entries)
+    var length: i64 = vorbis_field(r, CODEWORD_LEN_BITS)? + 1
+    var at: i64 = 0
+    while at < entries
+        if length > MAX_CODEWORD_LEN
+            return Err(VorbisError.BadCodebookLengths)
+        let run: i64 = vorbis_field(r, vorbis_ilog(entries - at))?
+        if run > entries - at
+            return Err(VorbisError.BadCodebookLengths)
+        for i in at..(at + run)
+            lengths[i] = length as u8
+        at += run
+        length += 1
+    Ok(lengths)
+
+
+# The decode tree of the codewords `lengths` give, assigned as spec §3.2.1
+# says: each used entry, in order, takes the lowest codeword of its length
+# that no earlier one prefixes. `marker[n]` is the next free codeword of
+# length n. A code with no room for an entry is overspecified; one that
+# leaves a codeword free is underspecified, unless it has one entry alone,
+# which decodes from one bit of either value.
+fn huffman_tree(lengths: @Vec<u8>) -> Result<Vec<HuffNode>, VorbisError>
+    var tree: Vec<HuffNode> = vec_new<HuffNode>()
+    var used: i64 = 0
+    var only: i64 = 0
+    for i in 0..lengths.len
+        if lengths[i] != 0
+            used += 1
+            only = i
+    if used == 0
+        return Ok(tree)
+    if used == 1
+        tree.push(HuffNode { zero: HuffChild.Leaf(only), one: HuffChild.Leaf(only) })
+        return Ok(tree)
+    tree.push(HuffNode { zero: HuffChild.Vacant, one: HuffChild.Vacant })
+    var marker: [33]u64 = [0; 33]
+    for i in 0..lengths.len
+        let len: i64 = lengths[i] as i64
+        if len == 0
+            continue
+        let code: u64 = marker[len]
+        if (code >> (len as u64)) != 0
+            return Err(VorbisError.OverspecifiedCodebook)
+        var j: i64 = len
+        while j > 0
+            if (marker[j] & 1) == 1
+                if j == 1
+                    marker[1] += 1
+                else
+                    marker[j] = marker[j - 1] << 1
+                break
+            marker[j] += 1
+            j -= 1
+        # The longer markers hung from the codeword just taken: move them
+        # to hang from the next free one.
+        var taken: u64 = code
+        for k in (len + 1)..(MAX_CODEWORD_LEN + 1)
+            if (marker[k] >> 1) != taken
+                break
+            taken = marker[k]
+            marker[k] = marker[k - 1] << 1
+        insert_codeword(@&tree, code, len, i)?
+    for k in 1..(MAX_CODEWORD_LEN + 1)
+        if (marker[k] & ((1 << (k as u64)) - 1)) != 0
+            return Err(VorbisError.UnderspecifiedCodebook)
+    Ok(tree)
+
+
+# Hangs `entry` from the tree at the `len`-bit `code`, top bit first.
+fn insert_codeword(
+    tree: @&Vec<HuffNode>, code: u64, len: i64, entry: i64
+) -> Result<(), VorbisError>
+    var node: i64 = 0
+    for depth in 0..len
+        let one: bool = ((code >> ((len - 1 - depth) as u64)) & 1) == 1
+        let child: HuffChild = if one then tree[node].one else tree[node].zero
+        let last: bool = depth + 1 == len
+        match child
+            Inner(next) =>
+                if last
+                    return Err(VorbisError.OverspecifiedCodebook)
+                node = next
+            Leaf(_) => return Err(VorbisError.OverspecifiedCodebook)
+            Vacant =>
+                if last
+                    set_child(tree, node, one, HuffChild.Leaf(entry))
+                else
+                    let fresh: i64 = tree.len
+                    tree.push(HuffNode { zero: HuffChild.Vacant, one: HuffChild.Vacant })
+                    set_child(tree, node, one, HuffChild.Inner(fresh))
+                    node = fresh
+    Ok(())
+
+
+fn set_child(tree: @&Vec<HuffNode>, node: i64, one: bool, child: HuffChild)
+    if one
+        tree[node].one = child
+    else
+        tree[node].zero = child
+
+
+# The greatest r with r^dimensions <= entries (spec §9.2.3).
+pub fn lookup1_values(entries: i64, dimensions: i64) -> i64
+    if dimensions == 1
+        return entries
+    var r: i64 = 0
+    while power_at_most(r + 1, dimensions, entries)
+        r += 1
+    r
+
+
+# True when base^exp <= limit, for base and limit at most 2^24.
+fn power_at_most(base: i64, exp: i64, limit: i64) -> bool
+    var acc: i64 = 1
+    for _ in 0..exp
+        acc = acc * base
+        if acc > limit
+            return false
+    true
+
+
+# A codebook's packed float (spec §9.2.2): a 21-bit mantissa, a sign and a
+# 10-bit exponent biased by 788.
+pub fn float32_unpack(x: u32) -> f64
+    let mantissa: f64 = (x & FLOAT32_MANTISSA) as f64
+    let exponent: i64 = ((x & FLOAT32_EXPONENT) >> FLOAT32_EXPONENT_SHIFT) as i64
+    let signed_mantissa: f64 = if (x & FLOAT32_SIGN) != 0 then 0.0 - mantissa else mantissa
+    ldexp(signed_mantissa, exponent - FLOAT32_BIAS)
+
+
