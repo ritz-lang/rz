@@ -92,7 +92,7 @@ import prismd.framing { FrameRefusal, HeldNode, apply_frame }
 import prismd.gpu_composite { BootQueue, composite_gpu }
 import prismd.grabs { ClaimError, Grabs, KeyGrab }
 import prismd.handles { GrantError, Mode, parse_mode, read_granted }
-import prismd.conns { Conns }
+import prismd.conns { Conns, RecvFailure, recv_failure }
 import prismd.peers { BrokerLink, BrokerPoll, ClientEnd }
 import prismd.pointer_focus { PointerFocus, PointerStep }
 import prismd.pointer_sprite { PointerSprite }
@@ -483,8 +483,8 @@ impl Server
         for id in self.conns.ids()
             self.pump_connection(id)
 
-    # Read every message waiting on connection `id`. Any failure but an
-    # empty queue (a closed peer is Pipe) means its client is gone.
+    # Read every message waiting on connection `id`, until its queue is
+    # empty or the connection ends.
     fn pump_connection(self: @&Server, id: u32)
         let endpoint: CapHandle = match self.conns.end(id)
             Some(end) => end.endpoint
@@ -494,13 +494,22 @@ impl Server
             match recv(@endpoint, @&msg)
                 Ok(got) => self.dispatch(id, got.sender(), @msg, got.len())
                 Err(e) =>
-                    if drained(e)
-                        break
-                    print("prismd: the channel of connection {id} failed (errno {e.code()})\n")
-                    self.disconnect(id)
+                    self.refused(id, e)
                     break
             if self.conns.end(id).is_none()
                 break
+
+    # Connection `id`'s channel refused a receive with `e`. A handle
+    # prism-session withdrew ends the connection as its Revoke does; any
+    # other failure but an empty queue (a closed peer is Pipe) means its
+    # client is gone.
+    fn refused(self: @&Server, id: u32, e: Errno)
+        match recv_failure(e, self.broker.is_some())
+            Drained => pass
+            Revoked => self.revoke_connection(id)
+            Failed =>
+                print("prismd: the channel of connection {id} failed (errno {e.code()})\n")
+                self.disconnect(id)
 
     fn dispatch(self: @&Server, conn: u32, sender: u32, msg: @Message, len: i64)
         let owner: u32 = match self.conns.end(conn)
@@ -1328,12 +1337,6 @@ impl Visibility for Server
         match self.find(conn, surface)
             Some(i) => self.scene.is_shown(self.held.get(i).node)
             None => false
-
-# True when `e` is the empty-queue answer a poll always sees.
-fn drained(e: Errno) -> bool
-    match e
-        Again => true
-        _ => false
 
 # The wallpaper as decoded; empty, so the scene paints its background,
 # when it cannot be read.
