@@ -1108,6 +1108,68 @@ if [ $rc -eq 5 ] && ! grep -q '^RZ0 list' "$LOG"; then
 else
     echo "FAIL: dispatch-build-fail: rc=$rc: $out"; fails=$((fails+1))
 fi
+
+# The self-hosted compiler that build/test/run default to is rebuilt when
+# its sources change, not only when its binary is missing: a binary left by
+# an older checkout compiles today's sources with yesterday's rules. The
+# sandbox is a git repository (the key is its tree hashes), its native
+# binary comes from the fake rz0 above, and its `make ritz1-bootstrap`
+# logs RITZ1BUILD and writes a fake ritz1, failing with $FAKE_RITZ1_EXIT.
+D3=$TMP/dispatch-ritz1
+mkdir -p "$D3/tools" "$D3/projects/ritz/ritz1/src"
+cp "$ROOT/rz" "$D3/rz"
+cp "$ROOT/tools/rz-routes" "$D3/tools/rz-routes"
+cp "$D/rz0" "$D3/rz0"
+printf 'build/\n' > "$D3/.gitignore"
+printf 'ritz1-bootstrap:\n\t@echo RITZ1BUILD >> "$$DISPATCH_LOG"\n\t@mkdir -p ritz1/build\n\t@printf "#!/bin/sh\\n" > ritz1/build/ritz1\n\t@chmod +x ritz1/build/ritz1\n\t@exit $${FAKE_RITZ1_EXIT:-0}\n' \
+    > "$D3/projects/ritz/Makefile"
+: > "$D3/projects/ritz/ritz1/Makefile"
+echo 'fn a() -> i32' > "$D3/projects/ritz/ritz1/src/a.ritz"
+git_d3() { git -C "$D3" -c user.name=t -c user.email=t@t "$@"; }
+git_d3 init -q && git_d3 add -A && git_d3 commit -qm base
+dispatch3() { (cd "$D3" && DISPATCH_NATIVE="$D3/projects/rz/build/debug/rz" exec "$D3/rz" "$@"); }
+ritz1_builds() { grep -c '^RITZ1BUILD$' "$LOG" || true; }
+# check NAME WANT_BUILDS WANT_EXIT -- ARGS: run `./rz ARGS` in the sandbox.
+ritz1_case() {
+    local name=$1 want=$2 want_rc=$3; shift 4
+    local out rc
+    out=$(dispatch3 "$@" 2>&1); rc=$?
+    if [ $rc -eq "$want_rc" ] && [ "$(ritz1_builds)" -eq "$want" ]; then
+        echo "ok: $name"
+    else
+        echo "FAIL: $name: rc=$rc (want $want_rc) ritz1 builds=$(ritz1_builds) (want $want): $out"
+        fails=$((fails+1))
+    fi
+}
+: > "$LOG"
+ritz1_case dispatch-ritz1-missing 1 0 -- build p
+ritz1_case dispatch-ritz1-cached 1 0 -- test p
+echo 'fn b() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+git_d3 commit -qam change
+ritz1_case dispatch-ritz1-committed-change 2 0 -- test p
+echo 'fn c() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+ritz1_case dispatch-ritz1-uncommitted-change 3 0 -- run p
+ritz1_case dispatch-ritz1-change-cached 3 0 -- build p
+echo 'fn d() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+ritz1_case dispatch-ritz1-edited-again 4 0 -- build p
+echo 'fn e() -> i32' > "$D3/projects/ritz/ritz1/src/new.ritz"
+ritz1_case dispatch-ritz1-new-file 5 0 -- build p
+# Committing moves the tree hash: settle that rebuild before the next cases.
+git_d3 add -A && git_d3 commit -qm more
+dispatch3 build p >/dev/null 2>&1
+echo 'fn f() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+ritz1_case dispatch-ritz1-named 7 0 -- test p --compiler ritz1
+echo 'fn g() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+ritz1_case dispatch-ritz1-named-bootstrap 8 0 -- test p --compiler=ritz1_bootstrap
+echo 'fn h() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+ritz1_case dispatch-ritz1-not-for-ritz0 8 0 -- test p --compiler ritz0
+# After `--` the words are the program's, not a compiler rz was given.
+ritz1_case dispatch-ritz1-program-args 9 0 -- run p -- --compiler ritz0
+echo 'fn i() -> i32' >> "$D3/projects/ritz/ritz1/src/a.ritz"
+# A failed build is the result (make's status, 2), and the next command
+# tries it again.
+FAKE_RITZ1_EXIT=3 ritz1_case dispatch-ritz1-build-fails 10 2 -- test p
+ritz1_case dispatch-ritz1-retried-after-failure 11 0 -- test p
 }
 
 # --- part parity: rz against rz0 on the fixture cases, and a broken rz caught
