@@ -13,6 +13,7 @@
 # implements them over the endpoint init grants.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { int_clamp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -26,10 +27,12 @@ import api.display_protocol {
     CreateBuffer, Key, MAX_CONTROL_MESSAGE, MOD_ALT, MOD_CTRL, MOD_META,
     MOD_SHIFT, PROTOCOL_VERSION, Pointer, ServerMessage,
 }
+import api.pointer_buttons { POINTER_LEFT, POINTER_MIDDLE, POINTER_RIGHT }
 import input.key_event { keycode }
 import protocol.event { Modifiers }
 import term.display {
-    Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, PointerInput, SurfaceConfigure,
+    Buffer, DisplayError, DisplayEvent, DisplayPort, KeyInput, PointerButtons,
+    PointerInput, PointerSample, SurfaceConfigure,
 }
 import types.hints { SizeHints }
 import types.rect { Rect, Size }
@@ -95,6 +98,7 @@ pub struct DisplayLink<C: FrameChannel, M: BufferSource>
     buffers: Vec<BufferSlot>        # the buffers granted so far
     events: Vec<DisplayEvent>       # received, not yet returned by poll
     next: i64                       # the first unreturned event
+    pointer_in: bool                # an Enter was queued and no Leave since
 
 impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
     # A link that holds `channel` and `memory` but has not connected yet.
@@ -107,6 +111,7 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
             buffers: vec_new<BufferSlot>(),
             events: vec_new<DisplayEvent>(),
             next: 0,
+            pointer_in: false,
         }
 
     # Connect over the channel, wait for Welcome, and create the pane's
@@ -222,9 +227,15 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
                 if surface == self.surface
                     self.events.push(DisplayEvent.Close)
             Key(k) => self.push_key(@k)
-            Pointer(p) =>
-                let input: PointerInput = PointerInput { x: p.x, y: p.y, buttons: p.buttons }
-                self.events.push(DisplayEvent.Pointer(input))
+            Pointer(p) => self.push_pointer(@p)
+            SurfaceEnter(surface) =>
+                if surface == self.surface and not self.pointer_in
+                    self.pointer_in = true
+                    self.events.push(DisplayEvent.Pointer(PointerInput.Enter))
+            SurfaceLeave(surface) =>
+                if surface == self.surface and self.pointer_in
+                    self.pointer_in = false
+                    self.events.push(DisplayEvent.Pointer(PointerInput.Leave))
             _ => pass
 
     # Queue a key transition, dropping a code Prism has no name for.
@@ -240,6 +251,25 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
                     repeat: k.repeat,
                 }))
             None => pass
+
+    # Queue a sample while the pointer is on this surface, clipped to it.
+    # prismd sends a grabbed surface samples from past its edge; until the
+    # surface has a size there is no pixel to clip to.
+    fn push_pointer(self: @&DisplayLink<C, M>, p: @Pointer)
+        let size: Size = self.size()
+        if not self.pointer_in or size.width == 0 or size.height == 0
+            return
+        let last_x: i64 = size.width as i64 - 1
+        let last_y: i64 = size.height as i64 - 1
+        let x: i64 = int_clamp(p.x as i64, 0, last_x)
+        let y: i64 = int_clamp(p.y as i64, 0, last_y)
+        self.events.push(DisplayEvent.Pointer(PointerInput.Sample(PointerSample {
+            x: x,
+            y: y,
+            inside: x == p.x as i64 and y == p.y as i64,
+            buttons: buttons_from(p.buttons),
+            axis: p.axis,
+        })))
 
 # Wait until Welcome completes the handshake, polling the channel.
 fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C,
@@ -272,6 +302,14 @@ pub fn modifiers_from(bits: u32) -> Modifiers
     if (bits & MOD_META) != 0
         mods = mods.with_meta()
     mods
+
+# The buttons a wire bitmask holds. A bit Prism has no button for is dropped.
+pub fn buttons_from(bits: u32) -> PointerButtons
+    PointerButtons {
+        left: (bits & POINTER_LEFT) != 0,
+        right: (bits & POINTER_RIGHT) != 0,
+        middle: (bits & POINTER_MIDDLE) != 0,
+    }
 
 # A client failure as the seam reports it.
 fn display_error(e: ClientError) -> DisplayError
