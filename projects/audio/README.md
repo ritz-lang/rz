@@ -46,6 +46,7 @@ fn to_output(file: [u8]) -> Result<Vec<i16>, ConvertError>
 | `audio.probe` | `open_decoder(bytes) -> Result<AnyDecoder, DecodeError>`: the decoder the stream's signature names; `AnyDecoder` is a `Decoder`, with `format_name()` |
 | `audio.sample` | `SampleEncoding`, and each encoding's conversion to s16 |
 | `audio.filter` | `SincTable`, the resampler's kernel bank |
+| `audio.eq` | `Equaliser.new(settings)`, `set(settings)`, `apply(samples)`: Winamp's ten peaking bands and preamp on 48 kHz stereo s16, flat a bit-exact pass-through; `EqSettings` (`flat()`, `set_band`, `set_preamp`, `band`), `EqError`, `BAND_HZ` |
 
 `Decoder.read` fills the front of the buffer with whole frames and returns
 the number of samples written, 0 at the end; `seek` takes a frame index.
