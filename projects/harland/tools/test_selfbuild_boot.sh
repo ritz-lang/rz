@@ -25,10 +25,12 @@
 #
 # The TAR is \harland\initramfs.tar on the ESP, as `make shell` boots it: the
 # loader keeps it in boot memory and the kernel adopts its files in place.
+# The ESP is a GPT/FAT32 disk image (inventory/esp_image.py) on virtio-blk
+# device 0, never a vvfat directory on IDE: OVMF reads the ~400 MB TAR
+# through virtio in under a second, through IDE in most of a minute.
 # \harland\cmdline is `-- run=/test/selfbuild_check /src/rz/PACKAGE BIN
-# [release]`, so
-# init starts the program, prints "[init] run /test/selfbuild_check exited N"
-# and powers off.
+# [release]`, so init starts the program, prints "[init] run
+# /test/selfbuild_check exited N" and powers off.
 #
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) runs
 # `rz build /src/rz/PACKAGE --bin BIN [--release]`, prints the linked ELF's size and
@@ -38,8 +40,8 @@
 # unless it saw one and no ritz1, rllvm or rld is homed on the BSP
 # (/sys/proc/<pid>/home; "[selfbuild] placement N build steps sampled, M
 # homed on the BSP"). kfs saves /var to
-# virtio-blk device 1, a blank raw disk here (device 0 is an empty
-# placeholder: the initramfs comes from the ESP). After power-off
+# virtio-blk device 1, a blank raw disk here (device 0 is the ESP, which kfs
+# leaves alone). After power-off
 # tools/selfbuild_copyout.py takes the file out of the disk's Goliath 2 pool
 # with the host goliath2 tool and refuses a copy whose size or sha256 is not
 # the guest's. COM1 carries the log only: 12 MB over a 16550 cost one VM
@@ -53,8 +55,9 @@
 # the first byte where the guest's copy differs from the reference.
 #
 # What it measures, printed on the last lines: the guest's build time, the
-# time to save the ELF to /var, the ELF's size and both sha256s, and the
-# boot's wall time.
+# time to save the ELF to /var, the ELF's size and both sha256s, the boot's
+# wall time, and where the step's own wall time went (staging /src/rz, the
+# host's reference build, the image, the boot, the copy-out and checks).
 #
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
@@ -115,8 +118,8 @@ fi
 # shellcheck source=SCRIPTDIR/accel.sh
 . "$SCRIPT_DIR/accel.sh"
 accel_setup
-# A KVM boot builds ritz1 in 236-292 s and saves it to /var in seconds;
-# 600 s is twice the slowest build.
+# On an idle host a KVM boot builds ritz1 in 51-72 s and saves it to /var
+# in seconds; a loaded gate stretches that several times, so 600 s stays.
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 # ritz1 reserves far more address space than it touches: compiling
@@ -165,8 +168,15 @@ for f in "$HOST_RZ" "$HOST_COMPILER" "$HOST_RLLVM" "$HOST_RLD"; do
     [ -x "$f" ] || setup_error "the reference build's tool is not built: $f"
 done
 
+# Seconds since the step started, at each phase's end.
+PHASES=()
+phase() { PHASES+=("$1=${SECONDS}s"); }
+
 WORK="$(mktemp -d)" || setup_error "mktemp -d failed"
-trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/selfbuild.log "$WORK/$BIN.reference" "$WORK/$BIN" "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+# An early exit stops the reference build (below) before its directory goes.
+ref_pid=""
+trap '[ -n "$ref_pid" ] && kill "$ref_pid" 2>/dev/null && wait "$ref_pid" 2>/dev/null
+[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/selfbuild.log "$WORK/$BIN.reference" "$WORK/$BIN" "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
@@ -177,38 +187,48 @@ if [ "$src_rc" -ne 0 ]; then
     echo "FAIL: staging /src/rz failed"
     exit 1
 fi
+phase stage
 
 # The reference: the layer the guest boots with, unpacked under $REF as the
 # image has it (/src/rz, /share/ritzlib), with the Linux tools at the
-# image's /bin and /lib paths, built by the guest's plan.
+# image's /bin and /lib paths, built by the guest's plan. It runs while the
+# image is assembled and the guest boots, and is waited for after the boot;
+# $WORK/ref.log holds its output and why it failed.
 REF="$WORK/ref"
-mkdir -p "$REF/bin" "$REF/lib"
-tar -xf "$WORK/src/src.tar" -C "$REF" || { echo "FAIL: unpacking the /src/rz layer failed"; exit 1; }
-ln -s "$HOST_COMPILER" "$REF/bin/ritz1"
-ln -s "$HOST_RLLVM" "$REF/bin/rllvm"
-ln -s "$HOST_RLD" "$REF/bin/rld"
-ln -s "$SHIM" "$REF/lib/ritz_start.o"
-ln -s "$LINK_SCRIPT" "$REF/lib/linker_pie.ld"
 REFERENCE="$WORK/$BIN.reference"
-(cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN" "${RZ_PROFILE[@]}") \
-    > "$WORK/ref.log" 2>&1 \
-    || { cat "$WORK/ref.log"; echo "FAIL: the host's reference build of $BIN failed"; exit 1; }
-cp "$REF/src/rz/$PACKAGE/build/$PROFILE/$BIN" "$REFERENCE"
-rm -rf "$REF"
-REF_SHA="$(sha256sum "$REFERENCE" | cut -d' ' -f1)"
-echo "reference: $BIN ($PROFILE) $(stat -c %s "$REFERENCE") bytes sha256 $REF_SHA (host, the guest's plan)"
+build_reference() {
+    local began=$SECONDS
+    mkdir -p "$REF/bin" "$REF/lib"
+    tar -xf "$WORK/src/src.tar" -C "$REF" || { echo "unpacking the /src/rz layer failed"; return 1; }
+    ln -s "$HOST_COMPILER" "$REF/bin/ritz1"
+    ln -s "$HOST_RLLVM" "$REF/bin/rllvm"
+    ln -s "$HOST_RLD" "$REF/bin/rld"
+    ln -s "$SHIM" "$REF/lib/ritz_start.o"
+    ln -s "$LINK_SCRIPT" "$REF/lib/linker_pie.ld"
+    (cd "$REF/src/rz" && "$HOST_RZ" build --image-root "$REF" "$PACKAGE" --bin "$BIN" "${RZ_PROFILE[@]}") \
+        || { echo "the host's reference build of $BIN failed"; return 1; }
+    cp "$REF/src/rz/$PACKAGE/build/$PROFILE/$BIN" "$REFERENCE" || return 1
+    rm -rf "$REF"
+    echo "built in $(( SECONDS - began )) s"
+}
+build_reference > "$WORK/ref.log" 2>&1 &
+ref_pid=$!
 
-ESP="$WORK/esp"
-mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
+INITRAMFS="$WORK/initramfs.tar"
+printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
-    --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-echo "image: $(stat -c %s "$ESP/harland/initramfs.tar") bytes, /src/rz layer $(stat -c %s "$WORK/src/src.tar") bytes"
-cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
-cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
-printf '%s\n' "-- run=/test/selfbuild_check /src/rz/$PACKAGE $BIN$GUEST_PROFILE" > "$ESP/harland/cmdline"
+    --output "$INITRAMFS" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+echo "image: $(stat -c %s "$INITRAMFS") bytes, /src/rz layer $(stat -c %s "$WORK/src/src.tar") bytes"
+ESP_IMG="$WORK/esp.img"
+python3 "$HARLAND_DIR/inventory/esp_image.py" build "$ESP_IMG" --no-readme --label HARLAND \
+    --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
+    --file "harland/kernel.elf=$KERNEL_ELF" \
+    --file "harland/initramfs.tar=$INITRAMFS" \
+    --file "harland/cmdline=$WORK/cmdline" >/dev/null || { echo "FAIL: building the ESP image failed"; exit 1; }
+rm -f "$INITRAMFS"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -218,11 +238,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# kfs keeps /var on virtio-blk device 1; device 0 stands in for the
-# initramfs disk this boot doesn't use. Both sparse: the data disk needs
-# room for two images of /var (block_store.ritz).
-truncate -s 1M "$WORK/placeholder.img"
+# kfs keeps /var on virtio-blk device 1, sparse, with room for two images
+# of /var (block_store.ritz); device 0 is the ESP the firmware boots.
 truncate -s 256M "$WORK/data.img"
+phase image
 
 LOG="$WORK/selfbuild.log"
 echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
@@ -230,13 +249,25 @@ started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
-    -drive "format=raw,file=fat:rw:$ESP" \
-    -drive "file=$WORK/placeholder.img,format=raw,if=none,id=placeholder" \
-    -device virtio-blk-pci,drive=placeholder,disable-legacy=on \
+    -drive "file=$ESP_IMG,format=raw,if=none,id=esp" \
+    -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
     -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
     -device virtio-blk-pci,drive=data,disable-legacy=on
 qrc=$?
 wall=$(( $(date +%s) - started ))
+phase boot
+
+wait "$ref_pid"
+ref_rc=$?
+ref_pid=""
+if [ "$ref_rc" -ne 0 ]; then
+    cat "$WORK/ref.log"
+    echo "FAIL: the host's reference build of $BIN failed"
+    exit 1
+fi
+phase reference
+REF_SHA="$(sha256sum "$REFERENCE" | cut -d' ' -f1)"
+echo "reference: $BIN ($PROFILE) $(stat -c %s "$REFERENCE") bytes sha256 $REF_SHA (host, the guest's plan, $(tail -1 "$WORK/ref.log"), beside the boot)"
 
 rc=0
 echo "guest memory: -m $GUEST_MEM; the kernel's PMM at boot:"
@@ -312,7 +343,9 @@ else
         echo "first difference (byte offset, guest, host): $(cmp -l "$GUEST_ELF" "$REFERENCE" 2>&1 | head -1)"
     fi
 fi
+phase checks
 echo "selfbuild: $BIN boot wall ${wall}s ($ACCEL)"
+echo "selfbuild: phases (seconds since the start, at each end): ${PHASES[*]}"
 if [ "$rc" -ne 0 ]; then
     echo "----- serial tail -----"
     tail -c 3000 "$LOG" | tr -d '\r'

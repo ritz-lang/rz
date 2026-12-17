@@ -104,6 +104,24 @@ def test_build_without_a_size_fits_the_files_with_room_for_the_log(tmp_path):
     assert small.stat().st_size == esp_image.MIN_SIZE_MIB * MIB, "small payloads keep the floor"
 
 
+def test_build_writes_the_image_without_copies_of_its_payload(tmp_path):
+    # The selfbuild boot's ESP carries a ~400 MiB initramfs, and the gate
+    # builds three such images at once: building one holds its payload once
+    # (the caller's bytes), never an image-sized buffer beside it.
+    import tracemalloc
+    payload = bytes(48 * MIB)
+    files = {"harland/initramfs.tar": payload}
+    out = tmp_path / "big.img"
+    tracemalloc.start()
+    try:
+        esp_image.build_image(out, files, size_mib=esp_image.fit_size_mib(files))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * MIB, f"build_image allocated {peak // MIB} MiB for a 48 MiB payload"
+    assert esp_image.read_files(out)["harland/initramfs.tar"] == payload
+
+
 def test_an_explicit_size_too_small_is_refused_with_the_size_needed(tmp_path, capsys):
     src = tmp_path / "big.tar"
     src.write_bytes(bytes(80 * MIB))
