@@ -15,12 +15,12 @@ import api.display_protocol {
     Configure, CreateBuffer, Focus, FrameCallback, Key, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
     PROTOCOL_VERSION, Pointer, Role, ServerMessage, Welcome,
 }
-import api.pointer_buttons { POINTER_LEFT, POINTER_RIGHT }
+import api.pointer_buttons { POINTER_LEFT, POINTER_MIDDLE, POINTER_RIGHT }
 import protocol.event { KeyCode, Modifiers }
 import term.app { TermApp, step }
-import term.display { DisplayError, DisplayEvent }
+import term.display { DisplayError, DisplayEvent, PointerButtons, PointerInput, PointerSample }
 import term.display_link {
-    ChannelError, DisplayLink, LinkError, modifiers_from,
+    ChannelError, DisplayLink, LinkError, buttons_from, modifiers_from,
 }
 import term.font { MonoFont, ScreenFaces }
 import term.terminal { terminal_spawn }
@@ -566,39 +566,6 @@ fn test_focus_reaches_the_loop_only_for_this_surface() -> i32
     0
 
 [[test]]
-fn test_a_pointer_sample_reaches_the_loop_in_surface_pixels() -> i32
-    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
-    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
-    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
-    let _queued: bool = link.channel().deliver(ServerMessage.Pointer(Pointer {
-        x: -3, y: 17, buttons: POINTER_LEFT | POINTER_RIGHT, axis: 0,
-    }))
-    match link.poll()
-        Some(event) =>
-            match event
-                DisplayEvent.Pointer(p) =>
-                    assert p.x == -3, "x as prismd sent it, outside the surface under a grab"
-                    assert p.y == 17, "y as prismd sent it"
-                    assert p.left_held(), "the left button is held"
-                _ =>
-                    assert false, "a Pointer event"
-        None =>
-            assert false, "the Pointer arrives"
-    let _right: bool = link.channel().deliver(ServerMessage.Pointer(Pointer {
-        x: 0, y: 0, buttons: POINTER_RIGHT, axis: 0,
-    }))
-    match link.poll()
-        Some(event) =>
-            match event
-                DisplayEvent.Pointer(p) =>
-                    assert not p.left_held(), "the right button alone is not the left"
-                _ =>
-                    assert false, "a Pointer event"
-        None =>
-            assert false, "the second Pointer arrives"
-    0
-
-[[test]]
 fn test_a_frame_callback_reaches_the_loop_after_a_commit() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     let stride: u32 = memory.stride()
@@ -692,4 +659,132 @@ fn test_modifiers_from_reads_each_wire_bit() -> i32
     assert alt.alt and not (alt.shift or alt.ctrl or alt.meta), "the Alt bit alone"
     let all: Modifiers = modifiers_from(MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META)
     assert all.shift and all.ctrl and all.alt and all.meta, "every bit"
+    0
+
+# Queue prismd's pointer sample at surface-local (x, y).
+fn deliver_pointer(link: @&DisplayLink<MockChannel, MockMemory>, x: i32, y: i32,
+                   buttons: u32, axis: i32)
+    let _queued: bool = link.channel().deliver(ServerMessage.Pointer(Pointer {
+        x: x, y: y, buttons: buttons, axis: axis,
+    }))
+
+# The next event, when it is a pointer event.
+fn next_pointer(link: @&DisplayLink<MockChannel, MockMemory>) -> Option<PointerInput>
+    match link.poll()
+        Some(event) =>
+            match event
+                DisplayEvent.Pointer(p) => Some(p)
+                _ => None
+        None => None
+
+# The next event, when it is a pointer sample.
+fn next_sample(link: @&DisplayLink<MockChannel, MockMemory>) -> Option<PointerSample>
+    match next_pointer(link)
+        Some(p) =>
+            match p
+                PointerInput.Sample(s) => Some(s)
+                _ => None
+        None => None
+
+# True when the next event is the pointer entering the surface.
+fn next_is_enter(link: @&DisplayLink<MockChannel, MockMemory>) -> bool
+    match next_pointer(link)
+        Some(p) =>
+            match p
+                PointerInput.Enter => true
+                _ => false
+        None => false
+
+# True when the next event is the pointer leaving the surface.
+fn next_is_leave(link: @&DisplayLink<MockChannel, MockMemory>) -> bool
+    match next_pointer(link)
+        Some(p) =>
+            match p
+                PointerInput.Leave => true
+                _ => false
+        None => false
+
+[[test]]
+fn test_a_pointer_sample_arrives_in_surface_local_pixels() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _entered: bool = link.channel().deliver(ServerMessage.SurfaceEnter(1))
+    deliver_pointer(@&link, 12, 34, POINTER_LEFT | POINTER_MIDDLE, -2)
+    assert next_is_enter(@&link), "the pointer enters first"
+    match next_sample(@&link)
+        Some(s) =>
+            assert s.x == 12 and s.y == 34, "the position prismd sent"
+            assert s.inside, "a position on the surface"
+            assert s.buttons.left and s.buttons.middle, "the buttons held"
+            assert not s.buttons.right, "only the buttons held"
+            assert s.axis == -2, "the wheel notches"
+        None =>
+            assert false, "the sample arrives"
+    0
+
+[[test]]
+fn test_a_pointer_off_the_surface_is_clipped_to_its_edge() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _entered: bool = link.channel().deliver(ServerMessage.SurfaceEnter(1))
+    assert next_is_enter(@&link), "the pointer enters"
+    deliver_pointer(@&link, -5, -9, POINTER_LEFT, 0)
+    match next_sample(@&link)
+        Some(s) =>
+            assert s.x == 0 and s.y == 0, "negative coordinates clip to the origin"
+            assert not s.inside, "the pointer is off the surface"
+        None =>
+            assert false, "a dragged sample left of and above the surface arrives"
+    deliver_pointer(@&link, 640, 0x7FFFFFFF, POINTER_LEFT, 0)
+    match next_sample(@&link)
+        Some(s) =>
+            assert s.x == (SURFACE_W as i64) - 1, "x clips to the last column"
+            assert s.y == (SURFACE_H as i64) - 1, "y clips to the last row"
+            assert not s.inside, "the pointer is past the surface"
+        None =>
+            assert false, "a dragged sample past the surface arrives"
+    0
+
+[[test]]
+fn test_a_pointer_sample_reaches_the_loop_only_while_it_is_on_this_surface() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    deliver_pointer(@&link, 1, 1, 0, 0)
+    assert link.poll().is_none(), "a sample before any enter is dropped"
+    let _other: bool = link.channel().deliver(ServerMessage.SurfaceEnter(2))
+    deliver_pointer(@&link, 1, 1, 0, 0)
+    assert link.poll().is_none(), "another surface's enter and samples are ignored"
+    let _left_other: bool = link.channel().deliver(ServerMessage.SurfaceLeave(2))
+    assert link.poll().is_none(), "another surface's leave is ignored"
+    0
+
+[[test]]
+fn test_pointer_enter_and_leave_come_in_pairs() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _stray_leave: bool = link.channel().deliver(ServerMessage.SurfaceLeave(1))
+    assert link.poll().is_none(), "a leave with no enter before it is dropped"
+    let _entered: bool = link.channel().deliver(ServerMessage.SurfaceEnter(1))
+    let _again: bool = link.channel().deliver(ServerMessage.SurfaceEnter(1))
+    assert next_is_enter(@&link), "the enter arrives"
+    assert link.poll().is_none(), "a second enter while on the surface is dropped"
+    let _left: bool = link.channel().deliver(ServerMessage.SurfaceLeave(1))
+    deliver_pointer(@&link, 1, 1, 0, 0)
+    let _left_again: bool = link.channel().deliver(ServerMessage.SurfaceLeave(1))
+    assert next_is_leave(@&link), "the leave arrives"
+    assert link.poll().is_none(), "no sample and no second leave after it"
+    0
+
+[[test]]
+fn test_buttons_from_reads_each_wire_bit() -> i32
+    let none: PointerButtons = buttons_from(0)
+    assert not (none.left or none.right or none.middle), "no bit, no button"
+    let right: PointerButtons = buttons_from(POINTER_RIGHT)
+    assert right.right and not (right.left or right.middle), "the right bit alone"
+    let all: PointerButtons = buttons_from(POINTER_LEFT | POINTER_RIGHT | POINTER_MIDDLE | 0x80)
+    assert all.left and all.right and all.middle, "every bit, an unknown one dropped"
     0
