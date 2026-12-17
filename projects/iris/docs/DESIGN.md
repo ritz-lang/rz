@@ -431,6 +431,12 @@ it from the tree it already has. It serves two consumers:
 2. **Assistive technology**, through a prismd endpoint, later. The tree's
    shape is fixed now so that endpoint is a transport, not a redesign.
 
+A text field's node reports its text as its value (`ui.value(node)`). A
+password field's is a `Role.Password` node with no value: it reports only
+how many masks it shows (`ui.masks(node)`), and with no `.label` it has no
+name, never its text. `ui.describe()` prints the whole tree, a line a node,
+so a test can assert over everything the tree exposes.
+
 ### 7.4 IME and compose
 
 A text field holds a **pre-edit** span: text that is composed but not yet
@@ -442,7 +448,9 @@ text through its edit message.
 An input method (`iris.ui.compose`) turns key presses into `Composed`
 steps, which `Ui.compose` applies to the focused field: `Pass(key)` is an
 ordinary press, `Preedit(text)` replaces the pre-edit, `Commit(text)` inserts
-at the caret (within `.max_len`) and `Cancel` drops it. Focus leaving the
+at the caret (within `.max_len`) and `Cancel` drops it. A focused password
+field refuses every step but `Pass`: nothing composed reaches it, and it
+never shows a pre-edit. Focus leaving the
 field drops its pre-edit. `Ui.candidate_anchor()` is the pre-edit's box in
 physical surface pixels, which the runner sends to prismd as
 `set_text_anchor` whenever it changes, and clears when composing ends.
@@ -527,8 +535,12 @@ the launcher needed it to be shorter and clearer:
   needs scrolling that this does not give.
 - Up, Down and Enter are `Move(+-1)` and `Run` from one `on_key` on the card
   (the §4.1 shape), not a `list` that takes them while focus stays elsewhere.
-- `text_field(value, edited)` is real: typing and Backspace send the text the
-  field would hold, `.max_len` bounds it, `.placeholder` shows when empty.
+- `text_field(value, edited)` is real: typing, Backspace and `Ui.paste` send
+  the text the field would hold, `.max_len` bounds it, `.placeholder` shows
+  when empty (after the caret, in `.placeholder_tone`), and `Ui.copy` gives
+  its text. `password_field(value, edited)` edits the same way but draws one
+  `*` a character (a grapheme cluster, not a byte), gives no copy and takes
+  no pre-edit; the greeter asks for its password in one.
 - `.on_outside(msg)` replaces `.modal()`: a press outside the node's box.
 - `Panel<A, M>` (`prism/src/wm/iris_panel.ritz`) runs an app on the session's
   own frame: it maps session keys to Iris keys and blends the painted card

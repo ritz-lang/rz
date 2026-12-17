@@ -14,6 +14,8 @@
 # until committed, and `candidate_anchor` says where a candidate window goes.
 # A canvas node's pixels are kept here, at its box's size in physical
 # pixels, and lent to the app; only the boxes it marks are composited.
+# A password field takes edits and pastes as a text field does, but no
+# pre-edit and no copy, and draws and reports only its masks.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_with_cap }
@@ -22,6 +24,7 @@ import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.unicode.grapheme { GraphemeIter, graphemes }
 import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
@@ -61,7 +64,10 @@ const FIELD_KIND: u64 = 7
 const PICTURE_KIND: u64 = 8
 const PAGE_KIND: u64 = 9
 const CANVAS_KIND: u64 = 10
+const PASSWORD_KIND: u64 = 11
 const CARET: StrView = "|"
+# What a password field draws for each character of its text.
+const MASK: StrView = "*"
 
 # A node of the frame on show. It names the same node only until the next
 # `show`; find it again after one.
@@ -82,6 +88,8 @@ struct Element<M>
     role: Role
     name: String
     content: String             # the text it draws; empty for none
+    value: String               # a field's text, which a password field never draws or names
+    masks: Option<i64>          # a password field's character count, the masks it draws
     pad: Insets
     surface: Option<Surface>
     tone: Tone
@@ -94,6 +102,8 @@ struct Element<M>
     outside: Option<i64>        # its slot in `Ui.messages`
     limit: Option<i64>          # the most bytes a field takes
     hint: String                # what an empty field shows
+    hint_tone: Tone
+    caret: f32                  # how wide a field's caret draws, logical pixels
     ink: f32                    # how wide its text draws, logical pixels
     picture: Option<ImagePlacement>
     page: Option<TextPage>
@@ -180,6 +190,7 @@ impl<M, G: GlyphSource> Ui<M, G>
     # carried over by identity, its changed pixels added to the damage.
     pub fn show(self: @&Ui<M, G>, view: Node<M>)
         let was: HashMapI64 = self.indexes_by_id()
+        self.wipe_secrets()
         self.elements.clear()
         self.messages.clear()
         self.handlers.clear()
@@ -206,6 +217,12 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.settle_focus()
         self.drop_stale_preedit()
         self.repaint()
+
+    # Zeroes every password field's text before its frame is dropped.
+    fn wipe_secrets(self: @&Ui<M, G>)
+        for i in 0..self.elements.len()
+            if self.elements[i].masks.is_some()
+                self.elements[i].value.secure_clear()
 
     # True while a size message waits to be taken.
     pub fn has_resized(self: @Ui<M, G>) -> bool
@@ -431,9 +448,15 @@ impl<M, G: GlyphSource> Ui<M, G>
     # the caret and sends what the field's text would become, and a cancel
     # drops the pre-edit. With no text field focused a pre-edit is ignored
     # and a commit is pressed as its characters' keys, so an app that edits
-    # its own page gets them through `on_key`. Returns the message it made,
-    # if any: for a commit pressed as several keys, the last key's.
+    # its own page gets them through `on_key`. A focused password field
+    # refuses all but a passed key: nothing composed goes into it. Returns
+    # the message it made, if any: for a commit pressed as several keys,
+    # the last key's.
     pub fn compose(self: @&Ui<M, G>, step: Composed) -> Option<M>
+        if self.focus_is_password()
+            return match step
+                Pass(key) => self.key(key)
+                _ => None
         match step
             Pass(key) => self.key(key)
             Preedit(text) =>
@@ -441,18 +464,47 @@ impl<M, G: GlyphSource> Ui<M, G>
                 None
             Commit(text) =>
                 self.clear_preedit()
-                match self.focused_index()
-                    Some(f) =>
-                        match self.elements[f].edit
-                            Some(slot) =>
-                                let next: String = self.inserted(f, text.as_view())?
-                                return Some((self.editors[slot].handle)(next))
-                            None => pass
-                    None => pass
-                self.press_each(text.as_view())
+                match self.focused_edit()
+                    Some(_) => self.insert_at_caret(text.as_view())
+                    None => self.press_each(text.as_view())
             Cancel =>
                 self.clear_preedit()
                 None
+
+    # A paste of `text` into the focused field: what its text would become,
+    # sent through its edit handler. None when no field has focus or the
+    # paste would take it past its limit.
+    pub fn paste(self: @&Ui<M, G>, text: StrView) -> Option<M>
+        self.insert_at_caret(text)
+
+    # The focused text field's text, for a copy. None when no text field
+    # has focus: a password field gives nothing.
+    pub fn copy(self: @Ui<M, G>) -> Option<String>
+        let f: i64 = self.focused_edit()?
+        let el: @Element<M> = @self.elements[f]
+        if el.masks.is_some()
+            return None
+        Some(String.from(el.value.as_view()))
+
+    # The focused field's text with `text` inserted at the caret, sent
+    # through its edit handler; None when it would go past its limit.
+    fn insert_at_caret(self: @Ui<M, G>, text: StrView) -> Option<M>
+        let f: i64 = self.focused_edit()?
+        let slot: i64 = self.elements[f].edit?
+        let next: String = self.inserted(f, text)?
+        Some((self.editors[slot].handle)(next))
+
+    # The focused node, when it is a field that edits.
+    fn focused_edit(self: @Ui<M, G>) -> Option<i64>
+        let f: i64 = self.focused_index()?
+        if self.elements[f].edit.is_none()
+            return None
+        Some(f)
+
+    fn focus_is_password(self: @Ui<M, G>) -> bool
+        match self.focused_index()
+            Some(f) => self.elements[f].masks.is_some()
+            None => false
 
     # Presses the key of each character of `text`; the last message made.
     fn press_each(self: @&Ui<M, G>, text: StrView) -> Option<M>
@@ -559,6 +611,40 @@ impl<M, G: GlyphSource> Ui<M, G>
     pub fn name(self: @Ui<M, G>, node: UiNode) -> StrView
         self.elements[node.index].name.as_view()
 
+    # A text field's text, or None for any other node. A password field
+    # has none: it reports only `masks`.
+    pub fn value(self: @Ui<M, G>, node: UiNode) -> Option<StrView>
+        let el: @Element<M> = @self.elements[node.index]
+        if el.edit.is_none() or el.masks.is_some()
+            return None
+        Some(el.value.as_view())
+
+    # How many masks a password field shows, one a character; None for any
+    # other node.
+    pub fn masks(self: @Ui<M, G>, node: UiNode) -> Option<i64>
+        self.elements[node.index].masks
+
+    # The accessibility tree as text, a line a node in tree order, indented
+    # two spaces a level: its role, its name, then a text field's value or
+    # a password field's mask count.
+    pub fn describe(self: @Ui<M, G>) -> String
+        var out: String = String.new()
+        for i in 0..self.elements.len()
+            let node: UiNode = UiNode { index: i }
+            for _level in 0..self.elements[i].depth
+                let _indent: bool = out.push_str("  ")
+            let role: StrView = self.elements[i].role.describe()
+            let name: StrView = self.name(node)
+            format_into(@&out, "{role} \"{name}\"")
+            match self.value(node)
+                Some(v) => format_into(@&out, " value \"{v}\"")
+                None => pass
+            match self.masks(node)
+                Some(n) => format_into(@&out, " masks {n}")
+                None => pass
+            let _end: bool = out.push_str("\n")
+        out
+
     # The node `node` is a child of, or None for the root.
     pub fn parent(self: @Ui<M, G>, node: UiNode) -> Option<UiNode>
         let p: i64 = self.elements[node.index].parent?
@@ -621,11 +707,21 @@ impl<M, G: GlyphSource> Ui<M, G>
         let index: i64 = self.elements.len()
         let style: Style = self.resolved_style(@n)
         let name: String = String.from(n.name())
-        let content: String = String.from(n.content())
         let kind: u64 = widget_kind(@n.widget)
+        let is_field: bool = kind == FIELD_KIND or kind == PASSWORD_KIND
+        let value: String = String.from(field_text(@n))
+        var masks: Option<i64> = None
+        if kind == PASSWORD_KIND
+            masks = Some(character_count(value.as_view()))
+        let content: String = match masks
+            Some(count) => repeated(MASK, count)
+            None => String.from(n.content())
         var ink: Size = self.text_size(content.as_view(), n.type_role)
-        if kind == FIELD_KIND and ink.height == 0.0
-            ink.height = self.theme.line_height(n.type_role)
+        var caret: f32 = 0.0
+        if is_field
+            caret = self.text_size(CARET, n.type_role).width
+            if ink.height == 0.0
+                ink.height = self.theme.line_height(n.type_role)
         sizes.sizes.push(ink)
         let rounded: bool = kind == BUTTON_KIND
         let picture: Option<ImagePlacement> = n.picture()
@@ -636,6 +732,10 @@ impl<M, G: GlyphSource> Ui<M, G>
             Column => tree.column(style)
             Stack => tree.stack(style)
             Grid(cols, rows) => tree.grid(span_from_vec(@cols), span_from_vec(@rows), style)
+            Password(secret) =>
+                var dropped: String = secret
+                dropped.secure_clear()
+                tree.leaf(index, style)
             Spacer | Text | Button | Field | Picture | Page | Canvas => tree.leaf(index, style)
         match n.key
             Some(k) => tree.set_key(box, k)
@@ -686,6 +786,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             role: n.role,
             name: name,
             content: content,
+            value: value,
+            masks: masks,
             pad: style.pad,
             surface: n.surface,
             tone: n.tone,
@@ -698,6 +800,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             outside: outside,
             limit: n.max_len,
             hint: hint,
+            hint_tone: n.placeholder_tone,
+            caret: caret,
             ink: ink.width,
             picture: picture,
             page: page,
@@ -851,7 +955,7 @@ impl<M, G: GlyphSource> Ui<M, G>
     fn edited(self: @Ui<M, G>, f: i64, key: Key) -> Option<String>
         let el: @Element<M> = @self.elements[f]
         let _slot: i64 = el.edit?
-        let now: StrView = el.content.as_view()
+        let now: StrView = el.value.as_view()
         match key
             Backspace =>
                 if now.len == 0
@@ -871,7 +975,7 @@ impl<M, G: GlyphSource> Ui<M, G>
     fn inserted(self: @Ui<M, G>, f: i64, text: StrView) -> Option<String>
         let el: @Element<M> = @self.elements[f]
         let _slot: i64 = el.edit?
-        var next: String = String.from(el.content.as_view())
+        var next: String = String.from(el.value.as_view())
         let _ok: bool = next.push_str(text)
         match el.limit
             Some(most) =>
@@ -972,14 +1076,19 @@ impl<M, G: GlyphSource> Ui<M, G>
             Some(id) => self.paint_canvas(list, key, r, id)
             None => pass
         let inner: Rect = r.inset(@el.pad)
+        let has_caret: bool = el.edit.is_some() and self.is_focus(el.id)
         if el.content.len() > 0
             let content: String = String.from(el.content.as_view())
             list.push(key, inner, PaintOp.Text(content, el.tone, el.type_role))
         else
             if el.hint.len() > 0
+                # After the caret, so the caret does not cover its first character.
+                var at: Rect = inner
+                if has_caret
+                    at.x += el.caret
                 let hint: String = String.from(el.hint.as_view())
-                list.push(key, inner, PaintOp.Text(hint, Tone.Muted, el.type_role))
-        if el.edit.is_some() and self.is_focus(el.id)
+                list.push(key, at, PaintOp.Text(hint, el.hint_tone, el.type_role))
+        if has_caret
             self.paint_caret(list, key, inner, el)
 
     # Canvas `id` in `box`, if it has pixels.
@@ -1022,6 +1131,29 @@ pub fn paint_canvases<A: AppCanvas, M, G: GlyphSource>(ui: @&Ui<M, G>, app: @&A)
         app.paint_canvas(ui.canvases.id_at(slot), ui.canvases.at_mut(slot))
     ui.note_canvas_damage()
 
+# The text field `n` edits, or an empty view for a node that edits none.
+fn field_text<M>(n: @Node<M>) -> StrView
+    match n.widget
+        Field(s) => s.as_view()
+        Password(s) => s.as_view()
+        _ => ""
+
+# How many characters `text` has, as a reader counts them: its grapheme
+# clusters, so an accent typed after its letter makes no second one.
+fn character_count(text: StrView) -> i64
+    var n: i64 = 0
+    var each: GraphemeIter = graphemes(text)
+    while each.next().is_some()
+        n += 1
+    n
+
+# `part` `count` times over.
+fn repeated(part: StrView, count: i64) -> String
+    var out: String = String.new()
+    for _i in 0..count
+        let _ok: bool = out.push_str(part)
+    out
+
 fn empty_rect() -> Rect
     Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
 
@@ -1046,3 +1178,4 @@ fn widget_kind(widget: @Widget) -> u64
         Picture => PICTURE_KIND
         Page => PAGE_KIND
         Canvas => CANVAS_KIND
+        Password => PASSWORD_KIND
