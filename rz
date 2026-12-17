@@ -29,7 +29,7 @@ while [ -L "$self" ]; do
         *)  self=$(dirname -- "$self")/$link ;;
     esac
 done
-root=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P) || exit 2
+root=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd -P) || exit 2
 
 routes=$root/tools/rz-routes
 rz0=$root/rz0
@@ -55,6 +55,61 @@ if [ -z "$impl" ] && [ -f "$routes" ]; then
     impl=$(awk -v c="$cmd" 'NF >= 2 && $1 == c { print $2; exit }' "$routes")
 fi
 [ -n "$impl" ] || impl=rz0
+
+# The ritz1-family binary a command compiles with must be current with
+# its sources. rz runs whatever file it finds, and the shared module cache
+# keys off that file, so a binary older than ritz1/src (a fix arrived by
+# rebase, a local edit) would decide the result with the old compiler.
+#
+# The `--compiler` argument picks the binary: ritz1 (the default, also
+# spelled ritz1_selfhosted) or ritz1_bootstrap; ritz0 needs none. A missing
+# ritz1 is built by the bootstrap chain, as on a fresh checkout or in the
+# gate (which wipes ritz1/build). An existing binary is handed to ritz1's
+# Makefile as a file target, which rebuilds it only if a source is newer
+# (~0.1 s when nothing is). Not the `bootstrap` goal: in seed mode its
+# recipe re-runs the fixed-point check on every call. A failed rebuild fails
+# the command; the old binary is never used in its place.
+ensure_compiler() {
+    compiler=ritz1
+    want_value=0
+    for arg in "$@"; do
+        if [ "$want_value" -eq 1 ]; then
+            compiler=$arg
+            want_value=0
+            continue
+        fi
+        case $arg in
+            --compiler) want_value=1 ;;
+            --compiler=*) compiler=${arg#--compiler=} ;;
+        esac
+    done
+    case $compiler in
+        ritz1|ritz1_selfhosted) target=build/ritz1 ;;
+        ritz1_bootstrap) target=build/ritz1_bootstrap ;;
+        *) return 0 ;;
+    esac
+    ritz1_dir=projects/ritz/ritz1
+    [ -f "$root/$ritz1_dir/Makefile" ] || return 0
+    if [ "$target" = build/ritz1 ] && [ ! -x "$root/$ritz1_dir/$target" ]; then
+        echo "rz: building the self-hosted compiler ($ritz1_dir)..." >&2
+        ( cd "$root" && make -C projects/ritz ritz1-bootstrap ) >&2
+        return
+    fi
+    jobs=$(sh "$root/projects/ritz/scripts/ritz1-jobs.sh") && [ -n "$jobs" ] || jobs=1
+    if ! ( cd "$root" && make -s --no-print-directory -j"$jobs" -C "$ritz1_dir" "$target" ) >&2
+    then
+        echo "rz: rebuilding $ritz1_dir/$target failed; not running the old binary" >&2
+        return 1
+    fi
+}
+
+case $cmd in
+    build|test|run|fuzz|bench|pack)
+        ensure_compiler "$@"
+        rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
+        ;;
+esac
 
 if [ "$impl" = rz0 ]; then
     exec "$rz0" "$@"
@@ -108,35 +163,9 @@ ensure_native() {
     printf '%s\n' "$key" > "$native_stamp"
 }
 
-# The self-hosted compiler is the default for build, test and run (AGAST
-# #5069), so a command that names no `--compiler` needs ritz1 before rz can
-# drive a build. A fresh checkout and the gate (which wipes
-# ritz1/build for a verdict on the commit) both start without it: the
-# bootstrap chain builds it here. A command that names a compiler chooses
-# that one and is left alone.
-ensure_selfhosted() {
-    for arg in "$@"; do
-        case $arg in
-            --compiler|--compiler=*) return 0 ;;
-        esac
-    done
-    [ -f "$root/projects/ritz/ritz1/Makefile" ] || return 0
-    [ -x "$root/projects/ritz/ritz1/build/ritz1" ] && return 0
-    echo "rz: building the self-hosted compiler (projects/ritz/ritz1)..." >&2
-    ( cd "$root" && make -C projects/ritz ritz1-bootstrap ) >&2
-}
-
 ensure_native
 rc=$?
 [ "$rc" -eq 0 ] || exit "$rc"
-
-case $cmd in
-    build|test|run)
-        ensure_selfhosted "$@"
-        rc=$?
-        [ "$rc" -eq 0 ] || exit "$rc"
-        ;;
-esac
 
 # rz reads ./projects relative to its cwd, so it runs from the
 # workspace root whatever directory the caller typed ./rz in. `new` and its

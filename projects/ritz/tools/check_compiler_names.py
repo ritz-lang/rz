@@ -37,6 +37,10 @@ ALLOWED = frozenset(
         "projects/rz/src/build_one.ritz",
         "projects/rz/lib/cache_key.ritz",
         "projects/rz/test/test_build_one.ritz",
+        # ./rz maps each --compiler value to the binary it brings up to date
+        # before rz runs; test.sh pins the alias there.
+        "rz",
+        "projects/rz/test.sh",
         # A frozen capture from an earlier tree, the delta codec test's input;
         # its bytes are fixed by the precomputed delta and result beside it.
         "projects/deckard/test/fixtures/delta_git_0_base.bin",
