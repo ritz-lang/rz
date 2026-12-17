@@ -132,12 +132,12 @@ impl Surface
         let _moved: i64 = dest.copy_from(self.pixels.slice(start, total))
 
     # Codepoint `c`'s glyph in `face`, in the cell whose top-left corner is
-    # (x0, y0), drawn as `look` says over pixels already holding its paper.
+    # (x0, y0), drawn in `pen`'s look over pixels already holding its paper.
     # Only ink is written, clipped to the cell and the surface; a codepoint
-    # the face does not hold draws as U+FFFD. The 16 coverage levels are
-    # blended once per glyph and rows without ink are skipped whole, so the
+    # the face does not hold draws as U+FFFD. The pen holds the blended
+    # coverage levels and rows without ink are skipped whole, so the
     # per-pixel path neither blends nor divides.
-    pub fn glyph(self: @Surface, face: Face, c: u32, x0: i64, y0: i64, look: Lettering)
+    pub fn glyph(self: @Surface, face: Face, c: u32, x0: i64, y0: i64, pen: @Pen)
         let cell_w: i64 = face.cell_w()
         let cell_h: i64 = face.cell_h()
         let packed = face.glyph(c)
@@ -147,12 +147,11 @@ impl Surface
         let h: i64 = int_min(cell_h, self.height - y0)
         if w <= 0 or h <= 0
             return
-        let pen = Pen.for_look(look)
         for gy in 0..h
             let glyph_row = GlyphRow.of(packed, gy, cell_w)
             if not glyph_row.is_blank()
                 let words: Span<u32> = self.row_words(y0 + gy, x0, x0 + w)
-                pen.ink(words, glyph_row, lean_of(look.slant, gy, cell_h))
+                pen.ink(words, glyph_row, lean_of(pen.look.slant, gy, cell_h))
 
     # The pixels x0..x1 of row `y` as words, red in the low byte as a
     # little-endian load reads the buffer. The caller has clipped the span
@@ -171,27 +170,50 @@ fn lean_of(slant: Slant, gy: i64, cell_h: i64) -> i64
         Slant.Upright => 0
         Slant.Italic => (cell_h / 2 - gy) / ITALIC_RUN
 
-# How a glyph's coverage becomes words: the word each level paints, level 0
-# the paper and the top level the ink, and the weight of the strokes.
-struct Pen
+# How a glyph's coverage becomes words: a look, and the word each coverage
+# level paints in it, level 0 the paper and the top level the ink. A
+# renderer keeps one pen and hands it each cell's look; the levels are
+# blended again only when the paper or ink differ from the last look's.
+pub struct Pen
+    look: Lettering
     shades: [COVERAGE_LEVELS]u32
-    weight: Weight
+    blends: i64                 # how many times the shades were blended
 
 impl Pen
-    # The pen `look` draws with: its blends computed once, for every pixel
-    # of the glyph to look up.
-    fn for_look(look: Lettering) -> Pen
-        var shades: [COVERAGE_LEVELS]u32
+    # A pen in `look`, its shades blended.
+    pub fn new(look: Lettering) -> Pen
+        var pen = Pen { look: look, shades: [0; COVERAGE_LEVELS], blends: 0 }
+        pen.blend()
+        pen
+
+    # Draw in `look` from now on, blending the shades only if its paper or
+    # ink is not the current look's.
+    pub fn set_look(self: @&Pen, look: Lettering)
+        let same_colours: bool = look.paper == self.look.paper and look.ink == self.look.ink
+        self.look = look
+        if not same_colours
+            self.blend()
+
+    # The look the pen draws in.
+    pub fn look(self: @Pen) -> Lettering
+        self.look
+
+    # How many times the pen has blended its shades, the first included.
+    pub fn blends(self: @Pen) -> i64
+        self.blends
+
+    fn blend(self: @&Pen)
         for level in 0..COVERAGE_LEVELS
-            shades[level] = mix_premultiplied(look.paper, look.ink, (level * COVERAGE_STEP) as u8)
-        Pen { shades: shades, weight: look.weight }
+            let coverage: u8 = (level * COVERAGE_STEP) as u8
+            self.shades[level] = mix_premultiplied(self.look.paper, self.look.ink, coverage)
+        self.blends += 1
 
     # Ink `glyph_row` into `words`, `lean` pixels to the right. Bold, each
     # pixel takes the stronger of it and its left neighbour, so the stroke
     # reaches one pixel past the glyph's last column. Clear pixels and
     # pixels outside `words` are not written.
     fn ink(self: @Pen, words: Span<u32>, glyph_row: GlyphRow, lean: i64)
-        let bold: bool = self.weight == Weight.Bold
+        let bold: bool = self.look.weight == Weight.Bold
         let reach: i64 = if bold then glyph_row.width + 1 else glyph_row.width
         var left: u8 = 0
         for sx in 0..reach
@@ -283,7 +305,8 @@ fn test_surface_glyph_inks_exactly_the_full_coverage() -> i32
     let face: Face = font.face(SMALL_PX)
     var pixels: Vec<u8> = vec_new<u8>()
     let s = paper_surface(@&pixels, face.cell_w(), face.cell_h())
-    s.glyph(face, 'A' as u32, 0, 0, Lettering.plain(PAPER, INK))
+    let pen = Pen.new(Lettering.plain(PAPER, INK))
+    s.glyph(face, 'A' as u32, 0, 0, @pen)
     for y in 0..face.cell_h()
         for x in 0..face.cell_w()
             let cov: u8 = face.coverage('A' as u32, x, y)
@@ -299,8 +322,9 @@ fn test_surface_bold_glyph_takes_its_left_neighbours_ink() -> i32
     let face: Face = font.face(SMALL_PX)
     var pixels: Vec<u8> = vec_new<u8>()
     let s = paper_surface(@&pixels, face.cell_w(), face.cell_h())
-    let look = Lettering { paper: PAPER, ink: INK, weight: Weight.Bold, slant: Slant.Upright }
-    s.glyph(face, LIGHT_VERTICAL, 0, 0, look)
+    let bold = Lettering { paper: PAPER, ink: INK, weight: Weight.Bold, slant: Slant.Upright }
+    let pen = Pen.new(bold)
+    s.glyph(face, LIGHT_VERTICAL, 0, 0, @pen)
     var widened: i64 = 0
     for y in 0..face.cell_h()
         for x in 1..face.cell_w()
@@ -322,11 +346,13 @@ fn test_surface_italic_glyph_leans_right_at_the_top() -> i32
     let cell_h: i64 = face.cell_h()
     var upright_px: Vec<u8> = vec_new<u8>()
     let upright = paper_surface(@&upright_px, face.cell_w(), cell_h)
-    upright.glyph(face, '|' as u32, 0, 0, Lettering.plain(PAPER, INK))
+    let upright_pen = Pen.new(Lettering.plain(PAPER, INK))
+    upright.glyph(face, '|' as u32, 0, 0, @upright_pen)
     var italic_px: Vec<u8> = vec_new<u8>()
     let italic = paper_surface(@&italic_px, face.cell_w(), cell_h)
-    let look = Lettering { paper: PAPER, ink: INK, weight: Weight.Regular, slant: Slant.Italic }
-    italic.glyph(face, '|' as u32, 0, 0, look)
+    let leaning = Lettering { paper: PAPER, ink: INK, weight: Weight.Regular, slant: Slant.Italic }
+    let italic_pen = Pen.new(leaning)
+    italic.glyph(face, '|' as u32, 0, 0, @italic_pen)
     let mid: i64 = cell_h / 2
     # The bar's first inked row and last, upright.
     var top: i64 = 0
@@ -346,16 +372,16 @@ fn test_surface_italic_glyph_leans_right_at_the_top() -> i32
 fn test_surface_glyph_outside_the_face_draws_the_replacement() -> i32
     var font: MonoFont = repo_font()
     let face: Face = font.face(SMALL_PX)
-    let look = Lettering.plain(PAPER, INK)
+    let pen = Pen.new(Lettering.plain(PAPER, INK))
     var want_px: Vec<u8> = vec_new<u8>()
     let want = paper_surface(@&want_px, face.cell_w(), face.cell_h())
-    want.glyph(face, 0xFFFD, 0, 0, look)
+    want.glyph(face, 0xFFFD, 0, 0, @pen)
     var control_px: Vec<u8> = vec_new<u8>()
     let control = paper_surface(@&control_px, face.cell_w(), face.cell_h())
-    control.glyph(face, 7, 0, 0, look)
+    control.glyph(face, 7, 0, 0, @pen)
     var dingbat_px: Vec<u8> = vec_new<u8>()
     let dingbat = paper_surface(@&dingbat_px, face.cell_w(), face.cell_h())
-    dingbat.glyph(face, 0x2713, 0, 0, look)
+    dingbat.glyph(face, 0x2713, 0, 0, @pen)
     var inked: i64 = 0
     for y in 0..face.cell_h()
         for x in 0..face.cell_w()
@@ -373,7 +399,8 @@ fn test_surface_glyph_is_clipped_to_the_surface() -> i32
     var pixels: Vec<u8> = vec_new<u8>()
     # Half a cell wide and tall: the glyph's other half has nowhere to go.
     let s = paper_surface(@&pixels, face.cell_w() / 2, face.cell_h() / 2)
-    s.glyph(face, 'M' as u32, 0, 0, Lettering.plain(PAPER, INK))
+    let pen = Pen.new(Lettering.plain(PAPER, INK))
+    s.glyph(face, 'M' as u32, 0, 0, @pen)
     for y in 0..face.cell_h() / 2
         for x in 0..face.cell_w() / 2
             if face.coverage('M' as u32, x, y) == 255
@@ -446,15 +473,15 @@ fn modelled_pixel(face: Face, c: u32, x: i64, y: i64, look: Lettering) -> u32
             cov = left
     if cov == 0 then PAPER else mix_premultiplied(PAPER, look.ink, cov)
 
-# Codepoint `c`'s glyph drawn in `look` on a cell of paper over `pixels`
-# matches modelled_pixel at every pixel.
+# Codepoint `c`'s glyph drawn with `pen` on a cell of paper over `pixels`
+# matches modelled_pixel, in the pen's look, at every pixel.
 [[test_helper]]
-fn assert_paints_as_modelled(pixels: @&Vec<u8>, face: Face, c: u32, look: Lettering)
+fn assert_paints_as_modelled(pixels: @&Vec<u8>, face: Face, c: u32, pen: @Pen)
     let s = paper_surface(pixels, face.cell_w(), face.cell_h())
-    s.glyph(face, c, 0, 0, look)
+    s.glyph(face, c, 0, 0, pen)
     for y in 0..face.cell_h()
         for x in 0..face.cell_w()
-            assert s.pixel(x, y) == modelled_pixel(face, c, x, y, look)
+            assert s.pixel(x, y) == modelled_pixel(face, c, x, y, pen.look())
 
 [[test]]
 fn test_surface_glyph_paints_every_look_exactly_as_its_coverage_says() -> i32
@@ -465,11 +492,30 @@ fn test_surface_glyph_paints_every_look_exactly_as_its_coverage_says() -> i32
     let slants: [2]Slant = [Slant.Upright, Slant.Italic]
     let glyphs: [6]u32 = ['g' as u32, 'W' as u32, '@' as u32, LIGHT_VERTICAL, FULL_BLOCK, 0xFFFD]
     var pixels: Vec<u8> = vec_new<u8>()
+    # One pen through every look: each takes up the last one's shades.
+    var pen = Pen.new(Lettering.plain(PAPER, INK))
     for weight in weights
         for slant in slants
-            let look = Lettering { paper: PAPER, ink: ink, weight: weight, slant: slant }
+            pen.set_look(Lettering { paper: PAPER, ink: ink, weight: weight, slant: slant })
             for c in glyphs
-                assert_paints_as_modelled(@&pixels, face, c, look)
+                assert_paints_as_modelled(@&pixels, face, c, @pen)
+    assert pen.blends() == 2, "the looks share one paper and ink: one blend after the first"
+    0
+
+[[test]]
+fn test_pen_blends_again_only_when_its_paper_or_ink_change() -> i32
+    let other_ink: u32 = 0xFF3080C0
+    var pen = Pen.new(Lettering.plain(PAPER, INK))
+    assert pen.blends() == 1, "a new pen blends its shades"
+    pen.set_look(Lettering.plain(PAPER, INK))
+    assert pen.blends() == 1, "the same paper and ink keep them"
+    pen.set_look(Lettering { paper: PAPER, ink: INK, weight: Weight.Bold, slant: Slant.Italic })
+    assert pen.blends() == 1, "a weight or slant needs no blend"
+    assert pen.look().weight == Weight.Bold, "but the pen takes it up"
+    pen.set_look(Lettering.plain(PAPER, other_ink))
+    assert pen.blends() == 2, "new ink blends again"
+    pen.set_look(Lettering.plain(INK, other_ink))
+    assert pen.blends() == 3, "new paper blends again"
     0
 
 [[test]]
