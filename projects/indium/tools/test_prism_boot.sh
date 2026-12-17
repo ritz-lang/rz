@@ -37,7 +37,7 @@
 # deckard, grab) must be in the initramfs, and the first boot's shell runs
 # `deckard --help`, `grab --help` and `ssh-keygen -h`. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning. A DOOM boot runs `doom` from
+# the cube keeps spinning, and `Ctrl-Q` and `vkcube --off` close it. A DOOM boot runs `doom` from
 # the terminal: the session types the keyboard into its pty while it holds
 # the frame, Enter picks NEW GAME, frames advance, and Ctrl-C returns to a
 # prompt no DOOM key reached; held forward walks 35 tics a second of clock,
@@ -1148,14 +1148,15 @@ stage_resize() {
 
 # The guest-surface boot: `vkcube` splits the screen into the terminal and
 # the spinning cube, the resize key swaps the split and resizes the cube,
-# and the cube keeps turning. The screendump is read back through the same
+# the cube keeps turning, and the close key and `vkcube --off` each give the
+# pane back to the terminal alone. The screendump is read back through the same
 # QMP path, so this is a picture of the session, not a claim about it.
 stage_vkcube() {
     local rc=0 out marker
     out="$(boot vkcube none vkcube)" || rc=1
     printf '%s\n' "$out"
     if [ "$rc" -eq 0 ]; then
-        for marker in "VK SPLIT" "VK RESIZED" "VK SPIN turned"; do
+        for marker in "VK SPLIT" "VK RESIZED" "VK SPIN turned" "VK CLOSED" "VK REOPENED" "VK OFF"; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the guest-surface boot did not report '$marker' (AGAST #5465)" >&2
                 rc=1
@@ -1163,7 +1164,7 @@ stage_vkcube() {
         done
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
+    echo "PASS: vkcube splits the screen, resizes with the layout, spins, and closes by Ctrl-Q and by vkcube --off"
 }
 
 stage_doom() {
@@ -1345,7 +1346,7 @@ stage_vkcube_gpu() {
     mkdir -p "$WORK/vkcube-gpu"
     out="$(boot vkcube-gpu "file:$WORK/vkcube-gpu/serial.log" vkcube-gpu)" || rc=1
     printf '%s\n' "$out"
-    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED"; do
+    for marker in "VKGPU DEVICE" "VKGPU SPLIT" "VKGPU SPIN turned" "VKGPU RATE" "VKGPU FRAMES" "VKGPU RESIZED" "VKGPU CLOSED"; do
         if ! printf '%s\n' "$out" | grep -qF "$marker"; then
             echo "FAIL: the vkcube-gpu boot did not report '$marker' (AGAST #6359)" >&2
             rc=1
