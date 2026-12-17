@@ -107,7 +107,8 @@ cell through a bounds-checked `coverage_level` call (two for bold).
 It now skips a glyph row with no ink after one scan of its bytes
 (`GlyphRow.is_blank`), and reads each remaining pixel's nibble inline
 (`GlyphRow.level` is `[[always_inline]]`, which holds in the debug build the
-image uses). A `Pen` holds the 16 shades, blended once per glyph. The
+image uses). A `Pen` holds the 16 shades; the renderer keeps one and blends
+them again only when a glyph's paper or ink differs from the last one's. The
 pixels painted are unchanged; `surface.ritz`'s tests compare every look
 (regular, bold, italic, bold italic) pixel by pixel against a model built
 from `Face.coverage`.
@@ -126,6 +127,15 @@ is read from the `Surface.glyph -> [outside the program]` call edges at
 those lines. The per-glyph blend (`mix_premultiplied`, `div255`: 3.8%) is
 now the largest part of the blit: every cell of a `cat` has the same paper
 and ink, so a renderer that kept its `Pen` across cells would remove it.
+
+The renderers now keep their `Pen` (prism's `Renderer`, buddhafinger's
+`Raster`), so a `cat` in one colour blends once. Same method, runs taken one at
+a time on another host:
+
+| | per 1 MiB round | blend samples |
+|---|---|---|
+| a `Pen` per glyph | 1038 ms | 16 of 613 (`mix_premultiplied` 1.3% and its calls from outside the program) |
+| a kept `Pen` (2 runs) | 870, 902 ms | none |
 Runs vary by up to 5% on an idle host; a second VM on the host at the same
 time slows a run by 40%, so compare runs taken one at a time.
 
