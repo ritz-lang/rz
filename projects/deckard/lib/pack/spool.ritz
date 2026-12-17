@@ -1,0 +1,150 @@
+# pack/spool: where a received pack's bytes wait, and their checksum.
+#
+# A fetched pack is written as it arrives to a temporary `tmp_pack_<n>` in
+# the directory it will be published to, created O_EXCL so two receivers
+# never share one. No reader opens a `tmp_pack_` name, publishing is one
+# rename, and a spool dropped unpublished removes its file: whatever fails,
+# no file is left.
+#
+# The pack's checksum is taken as its bytes pass, so a received pack is not
+# read again to check its trailer. The trailer is the last checksum's worth
+# of bytes, which is not known to be the last until the pack ends, so that
+# many are held back unhashed.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_EXCL, O_RDWR, SEEK_SET, fd_open }
+import ritzlib.file_mapping { MappedFile, map_read }
+import ritzlib.fs { path_join, rename, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.sha1 { Sha1 }
+
+import lib.object.id { HashKind }
+import lib.pack.reader { bytes_equal }
+
+const SPOOL_PREFIX: StrView = "tmp_pack_"
+const FILE_MODE: i32 = 420       # 0644
+# How many names a spool tries before it gives up on a crowded directory.
+const MAX_SPOOL_NAMES: i64 = 4096
+
+# A pack checksum taken a run of bytes at a time.
+pub struct Checksum
+    kind: HashKind
+    sha1: Sha1
+    sha256: Sha256
+
+impl Checksum
+    pub fn new(kind: HashKind) -> Checksum
+        Checksum { kind: kind, sha1: Sha1.new(), sha256: Sha256.new() }
+
+    pub fn update(self: @&Checksum, bytes: [u8])
+        match self.kind
+            Sha1 => self.sha1.update(bytes)
+            Sha256 => self.sha256.update(bytes)
+
+    # The digest of everything absorbed, or None when SHA-1's collision check
+    # found half of a colliding pair: such a pack is refused, not trusted.
+    pub fn finish(self: @Checksum) -> Option<Vec<u8>>
+        var out: Vec<u8> = vec_new<u8>()
+        match self.kind
+            Sha1 =>
+                let sum: [20]u8 = match self.sha1.finish()
+                    Ok(value) => value
+                    Err(_) => return None
+                out.push_span(@sum)
+            Sha256 =>
+                let sum: [32]u8 = self.sha256.finish()
+                out.push_span(@sum)
+        Some(out)
+
+# The checksum of a pack's content, everything before its trailer, taken as
+# the pack arrives.
+pub struct ContentChecksum
+    sum: Checksum
+    held: Vec<u8>               # the latest bytes, one trailer long at most, unhashed
+
+impl ContentChecksum
+    pub fn new(kind: HashKind) -> ContentChecksum
+        ContentChecksum { sum: Checksum.new(kind), held: vec_new<u8>() }
+
+    # Take the next run of the pack's bytes.
+    pub fn feed(self: @&ContentChecksum, bytes: [u8])
+        let keep: i64 = self.sum.kind.raw_len()
+        let total: i64 = self.held.len + bytes.len
+        if total <= keep
+            self.held.push_span(bytes)
+            return
+        let release: i64 = total - keep
+        let from_held: i64 = if release < self.held.len then release else self.held.len
+        let from_bytes: i64 = release - from_held
+        var still_held: Vec<u8> = vec_new<u8>()
+        still_held.push_span(self.held.as_view().as_bytes().slice(from_held, self.held.len))
+        still_held.push_span(bytes.slice(from_bytes, bytes.len))
+        self.sum.update(self.held.as_view().as_bytes().slice(0, from_held))
+        self.sum.update(bytes.slice(0, from_bytes))
+        self.held = still_held
+
+    # True when `trailer` is the checksum of every byte fed before it.
+    pub fn matches(self: @ContentChecksum, trailer: [u8]) -> bool
+        match self.sum.finish()
+            Some(digest) => bytes_equal(digest.as_view().as_bytes(), trailer)
+            None => false
+
+# A temporary pack file, removed when dropped unless it was published.
+pub struct PackSpool
+    path: String
+    file: Fd
+    published: bool
+
+impl PackSpool
+    # A new, empty spool file in `dir`, under the first free `tmp_pack_<n>`.
+    pub fn create(dir: StrView) -> Result<PackSpool, Errno>
+        for n in 0..MAX_SPOOL_NAMES
+            var name: String = string_new()
+            format_into(@&name, "{SPOOL_PREFIX}{n}")
+            let path: String = path_join(dir, name.as_view())
+            match fd_open(path.as_view(), O_RDWR | O_CREAT | O_EXCL, FILE_MODE)
+                Ok(file) => return Ok(PackSpool { path: path, file: file, published: false })
+                Err(e) =>
+                    match e
+                        Exist => pass
+                        _ => return Err(e)
+        Err(Errno.Exist)
+
+    # Append `bytes` where the last write ended.
+    pub fn write(self: @PackSpool, bytes: [u8]) -> Result<(), Errno>
+        self.file.write_all(bytes)
+
+    # Overwrite the file from offset `at` with `bytes`.
+    pub fn write_at(self: @PackSpool, at: i64, bytes: [u8]) -> Result<(), Errno>
+        self.file.seek(at, SEEK_SET)?
+        self.file.write_all(bytes)
+
+    # The file's first `len` bytes, mapped read-only.
+    pub fn map(self: @PackSpool, len: i64) -> Result<MappedFile, Errno>
+        map_read(@self.file, len)
+
+    # Make the file durable and rename it to `final`, which it replaces. From
+    # then on dropping the spool leaves it where it is.
+    pub fn publish(self: @&PackSpool, final: StrView) -> Result<(), Errno>
+        self.file.fsync()?
+        self.file.close()?
+        rename(self.path.as_view(), final)?
+        self.published = true
+        Ok(())
+
+impl Drop for PackSpool
+    fn drop(self: @&PackSpool)
+        match self.file.close()
+            Ok(_) => pass
+            Err(_) => pass
+        if self.published
+            return
+        match unlink(self.path.as_view())
+            Ok(_) => pass
+            Err(_) => pass

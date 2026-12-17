@@ -27,6 +27,7 @@ import lib.pack.idx_write { hash_bytes }
 import lib.pack.reader { PackError }
 import lib.pack.receive { MAX_RECEIVED_PACK_BYTES, PackReceiver, ReceiveError, VerifiedPack }
 import lib.pack.receive { receive_fetch_answer, receive_pack, verify_pack }
+import lib.pack.receive { SPOOL_THRESHOLD_BYTES }
 import lib.pack.writer { append_whole_entry }
 import lib.proto.pktline { write_data, write_delim, write_flush, write_line }
 import test.support.twin { git_ok, twin_env }
@@ -38,6 +39,9 @@ const OFS_DELTA_TYPE: u8 = 0x60
 const BLOB_TYPE: u8 = 0x30
 const BAND_PACK: u8 = 1
 const BAND_FATAL: u8 = 3
+# A threshold small enough that every pack below passes it.
+const SMALL_THRESHOLD: i64 = 256
+const CHUNK: i64 = 100
 
 # A store with no objects: every outside base is missing.
 struct NoObjects
@@ -229,7 +233,38 @@ fn refused(bytes: [u8], suffix: StrView) -> ReceiveError
     var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
     assert receiver.feed(bytes).is_ok(), "the bytes are under the limit"
     let store: NoObjects = NoObjects {}
-    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(@receiver, dir.as_view(), @store)
+    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store)
+    let left: i64 = file_count(dir.as_view())
+    assert left == 0, "a refused pack leaves no file"
+    match outcome
+        Ok(_) =>
+            assert false, "the pack is refused"
+            ReceiveError.NoPack
+        Err(e) => e
+
+# A receiver spooling into `dir` past SMALL_THRESHOLD, fed `bytes` a chunk
+# at a time as a transport would.
+[[test_helper]]
+fn spooling_receiver(dir: StrView, bytes: [u8]) -> PackReceiver
+    let limit: i64 = MAX_RECEIVED_PACK_BYTES
+    var receiver: PackReceiver = PackReceiver.spooling(HashKind.Sha1, limit, dir, SMALL_THRESHOLD)
+    var at: i64 = 0
+    while at < bytes.len
+        let end: i64 = if bytes.len - at < CHUNK then bytes.len else at + CHUNK
+        assert receiver.feed(bytes.slice(at, end)).is_ok(), "the bytes are under the limit"
+        at = end
+    receiver
+
+# The error `receive_pack` gives for `bytes` received through a spool file,
+# checking that it leaves nothing in the pack directory.
+[[test_helper]]
+fn refused_spooled(bytes: [u8], suffix: StrView) -> ReceiveError
+    let dir: String = scratch_dir(suffix)
+    let receiver: PackReceiver = spooling_receiver(dir.as_view(), bytes)
+    assert receiver.is_spooled(), "the pack is past the threshold"
+    assert file_count(dir.as_view()) == 1, "the pack is in a spool file"
+    let store: NoObjects = NoObjects {}
+    let outcome: Result<VerifiedPack, ReceiveError> = receive_pack(receiver, dir.as_view(), @store)
     let left: i64 = file_count(dir.as_view())
     assert left == 0, "a refused pack leaves no file"
     match outcome
@@ -605,4 +640,70 @@ fn test_receive_fetch_answer_without_a_pack_is_refused() -> i32
                 NoPack => pass
                 _ =>
                     assert false, "NoPack"
+    0
+
+[[test]]
+fn test_pack_receiver_spools_a_pack_past_its_threshold_and_installs_it() -> i32
+    let server: String = server_with_history("spool-server")
+    let pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    assert pack.len > SMALL_THRESHOLD, "the pack passes the threshold"
+    assert pack.len < SPOOL_THRESHOLD_BYTES, "the default keeps this pack in memory"
+    let client: String = scratch_repo("spool-client")
+    let git_dir: String = path_join(client.as_view(), ".git")
+    let pack_dir: String = pack_dir_of(git_dir.as_view())
+    let receiver: PackReceiver = spooling_receiver(pack_dir.as_view(), pack.as_view().as_bytes())
+    assert receiver.is_spooled(), "the pack went to a file"
+    assert receiver.received() == pack.len, "every byte is counted"
+    assert file_count(pack_dir.as_view()) == 1, "one spool file while receiving"
+    let store: NoObjects = NoObjects {}
+    let verified: VerifiedPack = match receive_pack(receiver, pack_dir.as_view(), @store)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            eprintln("{why.as_view()}")
+            assert false, "the spooled pack is received"
+            return 1
+    assert verified.objects() == 9, "three commits, trees and blobs"
+    assert file_count(pack_dir.as_view()) == 2, "the pack and its index, no spool"
+    git_accepts(client.as_view(), git_dir.as_view(), @verified, rev_parse(server.as_view(), "HEAD"))
+    0
+
+# Feed the first half of `pack` to a receiver spooling into `dir`, then fail
+# as a transport does mid-pack: the receiver is dropped.
+[[test_helper]]
+fn receive_half(dir: StrView, pack: [u8])
+    let receiver: PackReceiver = spooling_receiver(dir, pack.slice(0, pack.len / 2))
+    assert receiver.is_spooled(), "half the pack is past the threshold"
+    assert file_count(dir) == 1, "the half is in a spool file"
+
+[[test]]
+fn test_pack_receiver_dropped_mid_pack_leaves_no_file() -> i32
+    let server: String = server_with_history("mid-pack")
+    let pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    let dir: String = scratch_dir("mid-pack-dir")
+    receive_half(dir.as_view(), pack.as_view().as_bytes())
+    assert file_count(dir.as_view()) == 0, "the spool is removed"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_spooled_pack_cut_short() -> i32
+    let server: String = server_with_history("spool-cut")
+    let pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    let whole: [u8] = pack.as_view().as_bytes()
+    match pack_error(refused_spooled(whole.slice(0, whole.len / 2), "spool-cut-dir"))
+        Truncated => pass
+        _ =>
+            assert false, "Truncated: the pack ends mid-entry"
+    0
+
+[[test]]
+fn test_receive_pack_refuses_a_spooled_pack_with_a_bad_trailer() -> i32
+    let server: String = server_with_history("spool-trailer")
+    var pack: Vec<u8> = git_pack(server.as_view(), "HEAD")
+    let last: i64 = pack.len - 1
+    pack.set(last, pack.get(last) ^ 1)
+    match pack_error(refused_spooled(pack.as_view().as_bytes(), "spool-trailer-dir"))
+        BadChecksum => pass
+        _ =>
+            assert false, "BadChecksum: the trailer does not hash the pack"
     0

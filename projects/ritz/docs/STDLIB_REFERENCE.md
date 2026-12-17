@@ -844,6 +844,7 @@ from `mapping` so a program that maps only anonymous memory imports no
 | `mmap_read` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped private and read-only; the fd may be read-only. `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
 | `mmap_shared` | `fn(fd: @Fd, len: i64) -> Result<Span<u8>, Errno>` | The first `len` bytes of `fd`, mapped shared and read-write (a memfd); `Err(Inval)` for `len <= 0`, the kernel's errno otherwise |
 | `map_read` | `fn(fd: @Fd, len: i64) -> Result<MappedFile, Errno>` | `mmap_read`'s bytes owned by a `MappedFile`: `.bytes()` reads them, dropping it unmaps them. The form for callers outside ritzlib |
+| `MappedFile.release` | `fn(self: @MappedFile, start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
 
 ---
 

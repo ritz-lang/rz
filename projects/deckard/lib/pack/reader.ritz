@@ -33,7 +33,7 @@ import lib.odb.store { ObjectBuf }
 import lib.pack.base_cache { BaseCache }
 import lib.pack.delta { DeltaError, apply }
 import lib.pack.idx { PackEntry }
-import lib.pack.mapped { MapError, map_whole_file }
+import lib.pack.mapped { MapError, ReadWindow, map_whole_file }
 import ritzlib.file_mapping { MappedFile }
 
 # Tells the first bytes of a pack from anything else.
@@ -84,6 +84,7 @@ pub struct PackFile
     entries: Vec<PackEntry>      # sorted by id, as the .idx lists them
     offsets: Vec<i64>            # every entry offset, ascending
     cache: BaseCache
+    window: ReadWindow
 
 # The type a pack entry's 3-bit header code names. A delta's entry header
 # carries the delta's own type; the object's type is its base chain's.
@@ -320,6 +321,7 @@ impl PackFile
         let body_end: i64 = self.entry_end(offset)?
         if body_end <= body_start
             return Err(PackError.BadObjectHeader(offset))
+        self.window.read(@self.file, body_end - offset)
         let compressed: Span<u8> = self.file.bytes().slice(body_start, body_end)
         let inflated: Vec<u8> = match zlib_decode(compressed, header.size)
             Ok(value) => value
@@ -547,6 +549,11 @@ fn parse_pack(
     let trailer: Span<u8> = map.slice(data_end, map.len)
     if not checksum_matches(kind, content, trailer)
         return Err(PackError.BadChecksum)
+    # The check read every page; give them back, so only the objects read
+    # from here on are resident. Advice only: a failure leaves them there.
+    match file.release(0, map.len)
+        Ok(_) => pass
+        Err(_) => pass
     if entries.len != count
         return Err(PackError.IndexCount(count, entries.len))
 
@@ -574,7 +581,8 @@ fn parse_pack(
         data_end: data_end,
         entries: entries,
         offsets: offsets,
-        cache: BaseCache.with_limit(DELTA_CACHE_BYTES)
+        cache: BaseCache.with_limit(DELTA_CACHE_BYTES),
+        window: ReadWindow.new()
     })
 
 # The object count of the pack header at the front of `map`, once its magic,
@@ -614,7 +622,8 @@ pub fn checksum_matches(kind: HashKind, content: [u8], trailer: [u8]) -> bool
             let digest: [32]u8 = hasher.finish()
             bytes_equal(@digest, trailer)
 
-fn bytes_equal(a: [u8], b: [u8]) -> bool
+# True when `a` and `b` hold the same bytes.
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool
     if a.len != b.len
         return false
     for i in 0..a.len
