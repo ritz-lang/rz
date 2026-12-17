@@ -1559,6 +1559,8 @@ fn counting_unmap(p: *u8, len: i64) -> i32
 
 const RECOVERIES: i64 = 4
 const RECOVERY_FILE_BYTES: i64 = 1048576
+# Spreads an index over every byte value, so no two blocks of a file match.
+const KNUTH_MULTIPLIER: i64 = 2654435761
 
 # A save of a diverged subtree opens the pool again in place of the volume
 # it had: the volume it replaces, and the log it buffered, are given back,
@@ -1587,3 +1589,88 @@ fn test_recovery_gives_back_the_volume_it_replaces() -> i32
     assert again - once < RECOVERY_FILE_BYTES
     0
 
+# Recoveries the deep runner ran, and whether it refuses to run them.
+var g_deep_runs: i64 = 0
+var g_deep_refuses: bool = false
+
+fn counting_deep(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
+    if g_deep_refuses
+        return Err(Errno.Again)
+    g_deep_runs += 1
+    body(p)
+    Ok(())
+
+# A diverged subtree's recovery reopens the pool through the Persist's deep
+# runner, once per save that recovers, and never for a save that has
+# nothing to recover.
+[[test]]
+fn test_recovery_runs_through_the_deep_runner() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    p.deep = counting_deep
+    g_deep_runs = 0
+    g_deep_refuses = false
+    assert plain(@p, "/f", "one").is_ok()
+    assert persist_save(@p).is_ok()
+    assert g_deep_runs == 0
+    p.diverged = true
+    assert plain(@p, "/f", "two").is_ok()
+    assert persist_save(@p).is_ok()
+    assert g_deep_runs == 1
+    assert not p.diverged, "the save recovered"
+    assert image_reads(@(*r).dev, "/f", "two")
+    rig_end(r)
+    0
+
+# A deep runner that can't run the recovery now: the save is its error and
+# changes nothing, and the subtree stays diverged until a save that can.
+[[test]]
+fn test_recovery_the_deep_runner_refuses_stays_diverged() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    p.deep = counting_deep
+    g_deep_runs = 0
+    g_deep_refuses = true
+    assert plain(@p, "/f", "one").is_ok()
+    assert persist_save(@p).is_ok()
+    p.diverged = true
+    assert plain(@p, "/f", "two").is_ok()
+    assert errno_of(persist_save(@p)) == Errno.Again as i32
+    assert p.diverged, "nothing recovered"
+    assert image_reads(@(*r).dev, "/f", "one")
+    g_deep_refuses = false
+    assert persist_save(@p).is_ok()
+    assert g_deep_runs == 1
+    assert not p.diverged, "the next save recovered"
+    assert image_reads(@(*r).dev, "/f", "two")
+    rig_end(r)
+    0
+
+# A file larger than the pool: the volume refuses it NoSpace, the subtree
+# diverges, a save while it is still there reopens the pool and fails, and
+# once it is removed the next save reopens the pool again and recovers.
+[[test]]
+fn test_a_file_larger_than_the_pool_diverges_and_its_removal_recovers() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@p, "/f", "kept").is_ok()
+    assert persist_save(@p).is_ok()
+    let size: i64 = (POOL_SECTORS * 512) as i64 + RECOVERY_FILE_BYTES
+    var big: Vec<u8> = vec_zeroed<u8>(size)
+    for i in 0..size
+        big[i] = ((i *% KNUTH_MULTIPLIER) >> 13) as u8
+    let c: FileCommit = file_commit("/big", big[0..size])
+    assert errno_of(persist_commit(@p, @c)) == Errno.NoSpc as i32
+    assert p.diverged, "the refusal parts the subtree from the disk"
+    assert errno_of(persist_save(@p)) == Errno.Io as i32
+    assert p.diverged, "the namespace still does not fit"
+    assert persist_remove(@p, "/big", RemoveKind.File).is_ok()
+    assert persist_save(@p).is_ok()
+    assert not p.diverged, "the save recovered"
+    assert image_reads(@(*r).dev, "/f", "kept")
+    assert image_reads(@(*r).dev, "/big", "")
+    rig_end(r)
+    0
