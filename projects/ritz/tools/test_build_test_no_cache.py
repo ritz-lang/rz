@@ -37,7 +37,7 @@ def seen(buildpy, monkeypatch):
     record = []
 
     def run_files(files, verbose=False, compiler="ritz0", update_snapshots=False,
-                  on_built=None):
+                  on_built=None, name_filter=None):
         record.extend(os.environ.get("RITZ_NO_CAS") for _ in files)
         print("1 passed, 0 failed")
         return 0

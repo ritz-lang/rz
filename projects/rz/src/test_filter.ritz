@@ -1,0 +1,115 @@
+# test_filter.ritz - the test files `rz test PKG PATTERN...` runs.
+#
+# A pattern names a test file by its stem (`test_connection`), its basename
+# (`test_connection.ritz`), its path below the package
+# (`test/test_connection.ritz`) or its full path; a shell glob
+# (`test_conn*`, ritzlib.glob) matches those same forms. The choice is the
+# same on Linux and on Harland. Test names within the files are ritzunit's
+# `-f` filter, which `-k` passes through.
+
+import ritzlib.fmt
+import ritzlib.fs { path_basename, path_stem }
+import ritzlib.glob { glob_match }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.path { path_below }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.args { Args }
+
+# Why a filter cannot be run.
+pub enum FilterError
+    NoMatch(StrView)        # a pattern that names none of the package's test files
+    NoExpression            # -k with no expression after it
+    NarrowedSweep           # a pattern or -k given with --all
+
+impl FilterError
+    # The failure as the one line the caller prints.
+    pub fn message(self: @FilterError) -> String
+        var out: String = string_new()
+        match self
+            NoMatch(pattern) =>
+                format_into(@&out, "no test file matches `{pattern}`")
+            NoExpression =>
+                out.push_str("-k needs a test name expression")
+            NarrowedSweep =>
+                out.push_str("test file patterns and -k take one project, not --all")
+        out
+
+# The files of `discovered` (full paths below `pkg_dir`, in discovery order)
+# that any of `patterns` names, each once and in discovery order. No pattern
+# keeps every file. A pattern that names no file is an error, so a typo
+# never quietly runs the rest.
+pub fn select_test_files(pkg_dir: StrView, discovered: Vec<String>,
+                         patterns: [StrView]) -> Result<Vec<String>, FilterError>
+    if patterns.len == 0
+        return Ok(discovered)
+    for p in 0..patterns.len
+        if not names_any(pkg_dir, @discovered, patterns[p])
+            return Err(FilterError.NoMatch(patterns[p]))
+    var chosen: Vec<String> = vec_new<String>()
+    for i in 0..discovered.len
+        let file: StrView = discovered[i].as_view()
+        for p in 0..patterns.len
+            if names_file(pkg_dir, file, patterns[p])
+                chosen.push(string_from(file))
+                break
+    Ok(chosen)
+
+fn names_any(pkg_dir: StrView, files: @Vec<String>, pattern: StrView) -> bool
+    for i in 0..files.len
+        if names_file(pkg_dir, files[i].as_view(), pattern)
+            return true
+    false
+
+# True when `pattern` names `file`, a full path below `pkg_dir`.
+fn names_file(pkg_dir: StrView, file: StrView, pattern: StrView) -> bool
+    var want: StrView = pattern
+    if want.starts_with("./")
+        want = want.skip(2)
+    if want.starts_with("/")
+        return glob_match(want, file)
+    let base: StrView = path_basename(file)
+    if glob_match(want, path_stem(base)) or glob_match(want, base)
+        return true
+    match path_below(pkg_dir, file)
+        Some(rel) => glob_match(want, rel)
+        None => false
+
+# What `rz test PKG [PATTERN...] [-k EXPR]` narrows a package's run to. A
+# narrowed run is its test files alone: no fuzz replay, benches or test.sh.
+pub struct TestSelection
+    patterns: [StrView]         # test files, as select_test_files reads them
+    names: Option<StrView>      # ritzunit's `-f EXPR` within each file
+
+impl TestSelection
+    # The selection `rz test PROJECT [PATTERN...] [-k EXPR]` names; views
+    # into `args`.
+    pub fn of(args: @Args) -> TestSelection
+        TestSelection { patterns: span_from_vec<StrView>(@args.patterns), names: args.names }
+
+    # Every test of the package.
+    pub fn everything() -> TestSelection
+        TestSelection { patterns: span_empty<StrView>(), names: None }
+
+    # True when a pattern or a name narrows the run.
+    pub fn is_narrowed(self: @TestSelection) -> bool
+        self.patterns.len > 0 or self.names.is_some()
+
+    # The files of `discovered` the patterns name (select_test_files).
+    pub fn files(self: @TestSelection, pkg_dir: StrView,
+                 discovered: Vec<String>) -> Result<Vec<String>, FilterError>
+        select_test_files(pkg_dir, discovered, self.patterns)
+
+# Ok when `args` names a selection a run can make: -k needs an expression,
+# and patterns and -k choose within one package, not across --all.
+pub fn check_selection(args: @Args) -> Result<(), FilterError>
+    match args.names
+        Some(expr) =>
+            if expr.len == 0
+                return Err(FilterError.NoExpression)
+        None => pass
+    if args.all_projects and (args.patterns.len > 0 or args.names.is_some())
+        return Err(FilterError.NarrowedSweep)
+    Ok(())

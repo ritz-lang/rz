@@ -40,6 +40,7 @@ import src.build_exec { PrecompileFailure }
 import src.test_objects { TestObjects, precompile_tests }
 import src.test_sweep { sweep_parallel }
 import src.test_discovery { SpecError, TestError, discover_test_files, tier_test_files }
+import src.test_filter { FilterError, TestSelection, check_selection }
 import src.test_report { FileOutcome, FileStatus, file_outcome, read_outcome,
                          summary_of }
 import src.workspace { discover_projects }
@@ -52,6 +53,10 @@ import src.workspace { discover_projects }
 # A `match` used as an expression cannot have an arm that prints and returns
 # through a multi-line block (the block is void, not the other arm's type), so
 # each failure that ends a command is a one-line `return <helper>(...)`.
+
+fn filter_failure(e: @FilterError, status: i32) -> i32
+    eprint("Error: {e.message().as_view()}\n")
+    status
 
 fn manifest_failure(e: @ManifestError) -> i32
     let rendered: String = e.render("ritz.toml")
@@ -86,12 +91,12 @@ fn project_failure(arg: StrView) -> i32
 
 # Run one file through the R7 stub and fold its outcome into `outcomes`.
 fn run_file(repo: StrView, pkg_dir: StrView, tfile: StrView, compiler: StrView,
-            no_cache: bool, update_snapshots: bool, env_kvs: @Vec<String>,
-            outcomes: @&Vec<FileOutcome>)
+            no_cache: bool, update_snapshots: bool, names: Option<StrView>,
+            env_kvs: @Vec<String>, outcomes: @&Vec<FileOutcome>)
     let result_path: String = scratch_result_path(0)
     let _gone: bool = discard_stale(result_path.as_view())
     let command: Vec<String> = test_file_command(repo, pkg_dir, tfile, result_path.as_view(),
-                                                 compiler, no_cache, update_snapshots)
+                                                 compiler, no_cache, update_snapshots, names)
     run_command(@command, env_kvs, None)
     match read_outcome(result_path.as_view())
         Some(outcome) => outcomes.push(outcome)
@@ -113,10 +118,10 @@ fn run_test_sh(pkg_dir: StrView, test_sh: StrView, compiler: StrView) -> bool
     print("  ✗ test.sh failed:\n")
     false
 
-# Run every discovered test file, print the Σ line, and return true when all
-# passed.
+# Run every discovered test file, in each the tests `names` selects, print
+# the Σ line, and return true when all passed.
 fn run_files(repo: StrView, pkg_dir: StrView, compiler: StrView, release: bool, no_cache: bool,
-             update_snapshots: bool, env_kvs: @Vec<String>,
+             update_snapshots: bool, names: Option<StrView>, env_kvs: @Vec<String>,
              files: @Vec<String>) -> bool
     let n_files: i64 = files.len
     print("  🧪 Running {n_files} .ritz test file(s)...\n")
@@ -135,7 +140,7 @@ fn run_files(repo: StrView, pkg_dir: StrView, compiler: StrView, release: bool, 
         Err(_) => pass
     for i in 0..files.len
         run_file(repo, pkg_dir, files[i].as_view(), compiler, no_cache,
-                 update_snapshots, @harness_env, @&outcomes)
+                 update_snapshots, names, @harness_env, @&outcomes)
     var all_passed: bool = true
     match @objects
         Ok(built) => built.discard()
@@ -160,7 +165,7 @@ fn run_spec_files(repo: StrView, pkg_dir: StrView, compiler: StrView, release: b
     if files.len == 0
         prints(SPEC_BUILD_ONLY)
         return finish(true, debug_keep)
-    finish(run_files(repo, pkg_dir, compiler, release, no_cache, update_snapshots,
+    finish(run_files(repo, pkg_dir, compiler, release, no_cache, update_snapshots, None,
                      env_kvs, files),
            debug_keep)
 
@@ -168,7 +173,7 @@ fn run_spec_files(repo: StrView, pkg_dir: StrView, compiler: StrView, release: b
 # Prints the same lines as `build.py test <pkg>` and returns its exit status.
 fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
                debug_keep: bool, no_cache: bool, update_snapshots: bool,
-               tier: TestTier, env_kvs: @Vec<String>) -> i32
+               tier: TestTier, selection: @TestSelection, env_kvs: @Vec<String>) -> i32
     var all_passed: bool = true
 
     let repo: String = match repo_root()
@@ -196,9 +201,17 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
     let discovered: Vec<String> = match discover_test_files(pkg_dir, pkg, doc)
         Ok(f) => f
         Err(e) => return discovery_failure(@e)
-    let files: Vec<String> = match tier_test_files(tier, pkg_dir, doc, discovered)
+    let tiered: Vec<String> = match tier_test_files(tier, pkg_dir, doc, discovered)
         Ok(f) => f
         Err(e) => return spec_failure(@e)
+    let files: Vec<String> = match selection.files(pkg_dir, tiered)
+        Ok(f) => f
+        Err(e) => return filter_failure(@e, 1)
+
+    if selection.is_narrowed()
+        return finish(run_files(repo.as_view(), pkg_dir, compiler, release, no_cache,
+                                update_snapshots, selection.names, env_kvs, @files),
+                      debug_keep)
 
     match tier
         TestTier.Spec =>
@@ -210,8 +223,8 @@ fn run_project(pkg_dir: StrView, compiler: StrView, release: bool,
 
     if files.len > 0
         tests_found = true
-        if not run_files(repo.as_view(), pkg_dir, compiler, release, no_cache, update_snapshots,
-                         env_kvs, @files)
+        if not run_files(repo.as_view(), pkg_dir, compiler, release, no_cache,
+                         update_snapshots, None, env_kvs, @files)
             all_passed = false
 
     let fuzz_count: i64 = count_fuzz_targets(pkg_dir)
@@ -298,6 +311,7 @@ fn test_all(args: Args, tier: TestTier) -> i32
     if jobs > 1 or args.jobs_file.is_some()
         return sweep_parallel(args, tier, jobs, compiler, @ran, @known)
 
+    let everything: TestSelection = TestSelection.everything()
     var failed: Vec<String> = vec_new<String>()
     for i in 0..ran.len
         let project: StrView = ran[i].as_view()
@@ -310,15 +324,16 @@ fn test_all(args: Args, tier: TestTier) -> i32
                                   args.release_mode, args.debug_keep,
                                   args.no_cache, args.update_snapshots,
                                   tier.for_package(args.full.unwrap_or(""), project),
-                                  @env_kvs)
+                                  @everything, @env_kvs)
         if rc != 0
             failed.push(string_from(project))
             print("✗ {project}: tests failed (exit {rc})\n")
 
     summarize_gate(@failed, @known, @ran, compiler)
 
-# `rz test [PROJECT]`: resolve, then run this package's tests.
-fn test_one(args: Args, tier: TestTier) -> i32
+# `rz test PROJECT [PATTERN...] [-k EXPR]`: resolve, then run this package's
+# tests, or the ones the patterns and EXPR choose.
+fn test_one(args: @Args, tier: TestTier) -> i32
     let arg: StrView = args.project.unwrap_or("")
     let pkg_dir: String = match resolve_package(arg)
         Some(d) => d
@@ -326,9 +341,10 @@ fn test_one(args: Args, tier: TestTier) -> i32
     let abs_dir: String = absolute(pkg_dir.as_view())
     let env_kvs: Vec<String> = test_env_kvs(abs_dir.as_view())
     let compiler: StrView = args.compiler.unwrap_or("ritz1")
+    let selection: TestSelection = TestSelection.of(args)
     run_project(abs_dir.as_view(), compiler, args.release_mode,
                 args.debug_keep, args.no_cache, args.update_snapshots, tier,
-                @env_kvs)
+                @selection, @env_kvs)
 
 # `rz test`: dispatch on --all / a project, with rz0's errors and statuses.
 pub fn cmd_test(args: Args) -> i32
@@ -348,9 +364,12 @@ pub fn cmd_test(args: Args) -> i32
                 Some(t) => t
                 None => return unknown_tier(name)
         None => TestTier.Train
+    match check_selection(@args)
+        Ok(_) => pass
+        Err(e) => return filter_failure(@e, 2)
     if args.all_projects
         return test_all(args, tier)
     if args.project.is_none()
         eprint("Error: Specify a project or use --all\n")
         return 1
-    test_one(args, tier)
+    test_one(@args, tier)

@@ -106,7 +106,6 @@ REJECT = {
     "catchswitch": (fn("  %c = catchswitch within none [label %entry] unwind to caller ; <-"), "instruction 'catchswitch'"),
     "frem": (fn("  %r = frem double 1.0, 2.0 ; <-"), "instruction 'frem'"),
     "fptoui": (fn("  %r = fptoui double 1.0 to i32 ; <-"), "instruction 'fptoui'"),
-    "freeze": (fn("  %r = freeze i32 0 ; <-"), "instruction 'freeze'"),
     "va_arg": (fn("  %r = va_arg ptr null, i32 ; <-"), "instruction 'va_arg'"),
     "unknown instruction": (fn("  %r = frob i32 0 ; <-"), "instruction 'frob'"),
     "atomicrmw nand": (fn("  %r = atomicrmw nand ptr null, i64 1 seq_cst ; <-"), "atomicrmw 'nand'"),

@@ -228,7 +228,8 @@ def cmd_test(args):
         if unit == "file":
             return unit_file(run_dir(pkg_dir, config, invoked_as), Path(args.unit_file),
                              Path(args.unit_result), compiler, use_cache=use_cache,
-                             update_snapshots=update_snapshots)
+                             update_snapshots=update_snapshots,
+                             name_filter=getattr(args, "unit_filter", None))
         if unit == "fuzz":
             return unit_fuzz(pkg_dir, compiler)
         if unit == "bench":
@@ -502,6 +503,8 @@ def build_parser():
     test_parser.add_argument("--unit-file", metavar="FILE",
                              help=argparse.SUPPRESS)
     test_parser.add_argument("--unit-result", metavar="PATH",
+                             help=argparse.SUPPRESS)
+    test_parser.add_argument("--unit-filter", metavar="EXPR",
                              help=argparse.SUPPRESS)
     test_parser.add_argument("--unit-test-sh", action="store_true",
                              help=argparse.SUPPRESS)

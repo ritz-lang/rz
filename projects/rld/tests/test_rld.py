@@ -525,3 +525,114 @@ def test_gc_sections_drops_an_unreferenced_function(rld, tmp_path):
     assert run(dropped).status == 0
     assert b"\xb8\xdf\x9b\x57\x13" not in dropped.read_bytes()
     assert "unused" not in read_executable(dropped).symbols
+
+
+# --- private inputs (main.ritz "--private") ---
+
+# The public program: exits with pick() * 10 + entry(), its own `pick`
+# (3) and the private object's `entry`.
+PUBLIC_PICK = (
+    "    .text\n"
+    "    .global _start\n"
+    "_start:\n"
+    "    call pick\n"
+    "    imul $10, %eax, %ebx\n"
+    "    call entry\n"
+    "    add %eax, %ebx\n"
+    "    mov %ebx, %edi\n"
+    "    mov $60, %eax\n"
+    "    syscall\n"
+    "    .global pick\n"
+    "pick:\n"
+    "    mov $3, %eax\n"
+    "    ret\n"
+    "    .global scale\n"
+    "scale:\n"
+    "    mov $10, %eax\n"
+    "    ret\n")
+# A private `entry` that returns its own pick() (4, or the public 3 when
+# its pick is weak) times the public-only `scale` (10).
+PRIVATE_PICK = (
+    "    .text\n"
+    "    .global entry\n"
+    "entry:\n"
+    "    call pick\n"
+    "    mov %eax, %ecx\n"
+    "    call scale\n"
+    "    imul %ecx, %eax\n"
+    "    ret\n"
+    "    .{bind} pick\n"
+    "pick:\n"
+    "    mov $4, %eax\n"
+    "    ret\n")
+# A second private object that also defines `pick` strongly.
+PRIVATE_PICK_AGAIN = "    .text\n    .global pick\npick:\n    mov $5, %eax\n    ret\n"
+# A layout for the scripted path: everything in one loaded .text.
+PRIVATE_SCRIPT = "ENTRY(_start)\nSECTIONS\n{\n  . = 0x400000;\n  .text : { *(.text*) }\n}\n"
+
+
+def assemble_text(tmp: Path, name: str, text: str) -> Path:
+    src = tmp / f"{name}.s"
+    src.write_text(text)
+    return assemble("as", src, tmp / f"{name}.o")
+
+
+def private_objects(tmp: Path, bind: str = "global") -> tuple[Path, Path]:
+    return (assemble_text(tmp, "public", PUBLIC_PICK),
+            assemble_text(tmp, "private", PRIVATE_PICK.replace("{bind}", bind)))
+
+
+def test_a_name_two_public_objects_define_is_a_duplicate(rld, tmp_path):
+    public, private = private_objects(tmp_path)
+    r = link_rld(rld, [public, private], tmp_path / "out")
+    assert r.returncode == 1, r
+    assert "duplicate symbol: pick" in r.stderr
+
+
+@pytest.mark.parametrize("flags", [[], ["--gc-sections"], ["script"]],
+                         ids=["exec", "gc", "scripted"])
+def test_a_private_definition_binds_only_its_own_references(rld, tmp_path, flags):
+    """Each `pick` serves its own side: 3 * 10 + 4 * 10. The private `entry`
+    nothing public defines reaches `_start`, and the private object's
+    reference to the public-only `scale` binds to it."""
+    public, private = private_objects(tmp_path)
+    if flags == ["script"]:
+        script = tmp_path / "private.ld"
+        script.write_text(PRIVATE_SCRIPT)
+        flags = ["-T", script]
+    out = tmp_path / "out"
+    r = link_rld(rld, [public], out, [*flags, "--private", private])
+    assert r.returncode == 0, f"rld: exit {r.returncode}: {r.stderr}"
+    assert run(out).status == 3 * 10 + 4 * 10
+
+
+def test_a_weak_private_definition_loses_to_the_strong_public_one(rld, tmp_path):
+    public, private = private_objects(tmp_path, bind="weak")
+    out = tmp_path / "out"
+    r = link_rld(rld, [public], out, ["--private", private])
+    assert r.returncode == 0, f"rld: exit {r.returncode}: {r.stderr}"
+    assert run(out).status == 3 * 10 + 3 * 10
+
+
+def test_two_private_definitions_are_a_duplicate(rld, tmp_path):
+    public, private = private_objects(tmp_path)
+    again = assemble_text(tmp_path, "again", PRIVATE_PICK_AGAIN)
+    r = link_rld(rld, [public], tmp_path / "out",
+                 ["--private", private, "--private", again])
+    assert r.returncode == 1, r
+    assert "duplicate symbol: pick" in r.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_private_takes_an_object_not_an_archive(rld, tmp_path):
+    public, _ = private_objects(tmp_path)
+    lib = archive(tmp_path, "lib.a", ["arc_answer.s"])
+    r = link_rld(rld, [public], tmp_path / "out", ["--private", lib])
+    assert r.returncode == 1, r
+    assert f"{lib}: --private takes an object, not an archive" in r.stderr
+
+
+def test_private_needs_a_path(rld):
+    r = run_tool([rld, "x.o", "--private"], cwd=CORPUS)
+    assert r.returncode == 1, r
+    assert "--private needs a path" in r.stderr

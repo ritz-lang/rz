@@ -42,7 +42,11 @@ pub import ritzlib.span
 pub import ritzlib.result
 pub import ritzlib.process
 import ritzlib.fd
+import ritzlib.fs { unlink, write_file_bytes_mode }
 import ritzlib.os.env
+
+# exec_capture's stdin file: 0600, read and written by this user only.
+const STDIN_FILE_MODE: i32 = 384
 
 # ============================================================================
 # Buffer primitives
@@ -154,26 +158,19 @@ impl Captured
 # never outlives the call.  Output is read until EOF, not one read(2): a
 # read returns on any data, and stopping early truncates (see the header).
 pub fn exec_capture(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Result<Captured, Errno>
-    var path: String = sandbox_path("stdin", "in")
-    let fd_w: i32 = sys_open3(path.as_ptr(), O_WRONLY + O_CREAT + O_TRUNC, 384)
-    if fd_w < 0
-        return Err(errno_from_raw(fd_w))
-    var done: i64 = 0
-    while done < stdin.len
-        let w: i64 = sys_write(fd_w, stdin.ptr + done, stdin.len - done)
-        if w <= 0
-            sys_close(fd_w)
-            sys_unlink(path.as_ptr())
-            return Err(errno_from_raw(w as i32))
-        done += w
-    sys_close(fd_w)
-    let fd_r: i32 = sys_open(path.as_ptr(), O_RDONLY)
-    sys_unlink(path.as_ptr())
-    if fd_r < 0
-        return Err(errno_from_raw(fd_r))
+    let path: String = sandbox_path("stdin", "in")
+    let written: Result<i64, Errno> = write_file_bytes_mode(path.as_view(), stdin, STDIN_FILE_MODE)
+    let opened: Result<Fd, Errno> = match written
+        Ok(_) => fd_open(path.as_view(), O_RDONLY, 0)
+        Err(e) => Err(e)
+    # The file is in the sandbox under this pid: one left behind when the
+    # unlink fails is harmless, and the run's outcome is what is reported.
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    var input: Fd = opened?
 
-    let spawned: Result<Process, Errno> = spawn_env_merged(bin, args, env, @fd_borrow(fd_r))
-    sys_close(fd_r)
+    let spawned: Result<Process, Errno> = spawn_env_merged(bin, args, env, @input)
+    # A read-only descriptor: its close has nothing to lose.
+    let _closed: Result<(), Errno> = input.close()
     match spawned
         Ok(p) =>
             var q: Process = p

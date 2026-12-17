@@ -61,12 +61,13 @@ def stub_ritz0(tmp_path, monkeypatch, buildpy):
     monkeypatch.setattr(buildpy, "RITZ0", stub)
 
     def run_files(files, verbose=False, compiler="ritz0", update_snapshots=False,
-                  on_built=None):
+                  on_built=None, name_filter=None):
         with open(log, "a") as f:
             for path in files:
                 f.write(f"--test {path}"
                         + ("" if compiler == "ritz0" else f" --compiler {compiler}")
-                        + (" --update-snapshots" if update_snapshots else "") + "\n")
+                        + (" --update-snapshots" if update_snapshots else "")
+                        + (f" --test-filter {name_filter}" if name_filter else "") + "\n")
         print("1 passed, 0 failed")
         return 0
     monkeypatch.setattr(buildpy._test_runner(), "run_files", run_files)
@@ -163,16 +164,18 @@ def test_normal_package_threads_compiler_to_run_tests(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("compiler, flags", [
-    ("ritz0", []),
-    ("ritz1_bootstrap", ["--update-snapshots"]),
+@pytest.mark.parametrize("compiler, flags, passed", [
+    ("ritz0", [], []),
+    ("ritz1_bootstrap", ["--update-snapshots"], ["--update-snapshots"]),
+    ("ritz0", ["--unit-filter", "alpha"], ["--test-filter", "alpha"]),
 ])
 def test_unit_file_entry_point_passes_its_flags_on(
-    buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler, flags
+    buildpy, stub_ritz0, test_only_pkg, tmp_path, monkeypatch, compiler, flags, passed
 ):
     # `rz test` runs every file through `--unit-file`; that entry
     # point must hand the harness the compiler (else rz's ritz1 runs are
-    # silently ritz0) and --update-snapshots (else no snapshot is written).
+    # silently ritz0), --update-snapshots (else no snapshot is written) and
+    # `rz test -k`'s filter (else every test runs).
     result = tmp_path / "result.json"
     tfile = test_only_pkg / "test" / "test_a.ritz"
     monkeypatch.setattr(sys, "argv", [
@@ -182,7 +185,7 @@ def test_unit_file_entry_point_passes_its_flags_on(
     assert (buildpy.main() or 0) == 0
     calls = stub_ritz0.read_text().splitlines()
     want = f"--test {tfile}" + ("" if compiler == "ritz0" else f" --compiler {compiler}")
-    assert calls == [" ".join([want, *flags])]
+    assert calls == [" ".join([want, *passed])]
 
 
 def _compiler_echo_test_sh(pkg: Path, out: Path) -> None:

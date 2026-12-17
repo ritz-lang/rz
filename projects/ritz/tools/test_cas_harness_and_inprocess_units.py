@@ -266,6 +266,22 @@ def test_unit_file_runs_no_ritz0_test_subprocess(tmp_path, monkeypatch, buildpy,
 
 @pytest.mark.integration
 @needs_clang
+def test_unit_filter_reaches_the_test_binary(tmp_path, monkeypatch, buildpy):
+    """`--unit-filter EXPR` (`rz test PKG -k EXPR`) runs only what `-f EXPR` selects."""
+    pkg, t = _pkg(tmp_path)
+    t.write_text("import b\n\n[[test]]\nfn test_seven() -> i32\n    assert seven() == 7\n    0\n"
+                 "\n[[test]]\nfn test_eight() -> i32\n    assert seven() == 8\n    0\n")
+    result = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", [
+        "build.py", "test", str(pkg), "--unit-file", str(t), "--unit-result", str(result),
+        "--unit-filter", "test_seven"])
+    assert (buildpy.main() or 0) == 0
+    got = json.loads(result.read_text())
+    assert (got["status"], got["passed"], got["failed"], got["skipped"]) == ("pass", 1, 0, 1)
+
+
+@pytest.mark.integration
+@needs_clang
 @pytest.mark.parametrize("src, status, line", [
     (TEST_SRC.format(want=8), "fail", "✗ test_b.ritz — 0 passed, 1 failed"),
     # A harness that does not compile is compile-failed: no
@@ -308,7 +324,7 @@ def test_in_process_unit_runs_in_the_package_with_the_test_env(tmp_path, monkeyp
     seen = {}
 
     def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
-             on_built=None):
+             on_built=None, name_filter=None):
         seen.update(cwd=os.getcwd(), ritz_path=os.environ.get("RITZ_PATH"),
                     marker=os.environ.get("RITZ_1915_MARKER"), path=path, compiler=compiler)
         return 1, 0, []
@@ -329,7 +345,7 @@ def _fake_file(build_s: float, run_s: float, built: bool = True):
     """A test_runner.run_test_file that "builds" for build_s, says so, then
     "runs" for run_s. built=False never reaches the run."""
     def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
-             on_built=None):
+             on_built=None, name_filter=None):
         time.sleep(build_s)
         if not built:
             return 1, 0, []
@@ -350,7 +366,7 @@ def test_in_process_unit_times_out(tmp_path, monkeypatch, buildpy, test_runner, 
     wedged.chmod(0o755)
 
     def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
-             on_built=None):
+             on_built=None, name_filter=None):
         time.sleep(1.5)   # the build, longer than the 1 s run budget
         on_built()
         return test_runner.run_test_binary(str(wedged))

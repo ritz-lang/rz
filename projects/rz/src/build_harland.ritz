@@ -14,14 +14,17 @@
 # package's build/ directory. `test` builds the package, then runs each test
 # file: compiled with --test-table, linked with ritzunit's main, and started
 # with --no-fork. Harland does not isolate a test in a child. A package with
-# no test files prints "No tests found".
+# no test files prints "No tests found". `test PROJECT PATTERN... -k EXPR`
+# runs only the files the patterns name and, in each, the tests EXPR selects
+# (src.test_filter), as on Linux. The run ends with each failed file named.
 
 import ritzlib.fmt
 import ritzlib.fs { is_dir, path_join, remove_dir_all }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.path { path_below }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_empty }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore }
@@ -31,7 +34,7 @@ import lib.object_cache { ObjectCache }
 import src.args { Args }
 import src.guest_build {
     GUEST_OS, Plan, RunError, RunReport, Toolchain, guest_object_cache, harland_toolchain,
-    plan_test_binary, run_program
+    plan_test_binary, run_program, run_program_in
 }
 import src.guest_packages {
     EXIT_USAGE, build_package, build_packages, chosen_packages, load, load_and_build,
@@ -39,11 +42,12 @@ import src.guest_packages {
 }
 import src.guest_progress { Progress }
 import src.test_discovery { discover_test_files }
+import src.test_filter { TestSelection, check_selection }
 
 # Build the package at `dir` when it has a Harland target, then run each
 # discovered test file. 0 when the build succeeds and every test passes, or
 # when there are no tests. A failed build returns 1 and does not run tests.
-fn test_package(dir: StrView, jobs: i64) -> i32
+fn test_package(dir: StrView, jobs: i64, selection: @TestSelection) -> i32
     let manifest: Manifest = match load(dir)
         Some(m) => m
         None => return 1
@@ -51,8 +55,14 @@ fn test_package(dir: StrView, jobs: i64) -> i32
     if has_harland_target(@manifest)
         if build_package(@manifest, @tools, "", jobs, None).is_none()
             return 1
-    match discover_test_files(dir, manifest.package(), manifest.document())
-        Ok(files) => run_test_files(@manifest, @tools, @files, jobs)
+    let discovered: Vec<String> = match discover_test_files(dir, manifest.package(),
+                                                            manifest.document())
+        Ok(files) => files
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return 1
+    match selection.files(dir, discovered)
+        Ok(files) => run_test_files(@manifest, @tools, @files, jobs, selection.names)
         Err(e) =>
             eprint("Error: {e.message().as_view()}\n")
             1
@@ -65,23 +75,35 @@ fn has_harland_target(manifest: @Manifest) -> bool
             return true
     manifest.package().libs().len != 0
 
-# Run each test file. No files is success, with the same line the host prints.
+# Run each test file, the tests `names` selects in each, then name every file
+# that failed. No files is success, with the same line the host prints.
 fn run_test_files(manifest: @Manifest, tools: @Toolchain, files: @Vec<String>,
-                  jobs: i64) -> i32
+                  jobs: i64, names: Option<StrView>) -> i32
     if files.len == 0
         print("No tests found\n")
         return 0
     let name: StrView = manifest.package().name()
-    var status: i32 = 0
+    var failed: Vec<StrView> = vec_new<StrView>()
     for i in 0..files.len
-        let code: i32 = run_test_file(manifest, tools, files[i].as_view(), jobs, name)
-        if code != 0
-            status = code
-    status
+        let source: StrView = files[i].as_view()
+        if run_test_file(manifest, tools, source, jobs, name, names) != 0
+            failed.push(source)
+    let total: i64 = files.len
+    if failed.len == 0
+        print("✓ {name}: {total} of {total} test file(s) passed\n")
+        return 0
+    let failures: i64 = failed.len
+    print("✗ {name}: {failures} of {total} test file(s) failed:\n")
+    let pkg_dir: StrView = manifest.package().dir()
+    for i in 0..failed.len
+        let file: StrView = path_below(pkg_dir, failed[i]).unwrap_or(failed[i])
+        print("    ✗ {file}\n")
+    1
 
-# Plan, build and run one test file with --no-fork. 0 when it exits 0.
+# Plan, build and run one test file with --no-fork, and `-f EXPR` when
+# `names` is Some(EXPR). 0 when it exits 0.
 fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: i64,
-                 name: StrView) -> i32
+                 name: StrView, names: Option<StrView>) -> i32
     let plan: Plan = match plan_test_binary(manifest, tools, source)
         Ok(p) => p
         Err(e) =>
@@ -92,8 +114,15 @@ fn run_test_file(manifest: @Manifest, tools: @Toolchain, source: StrView, jobs: 
     if plan.programs.len == 0
         eprint("Error: {name}: the test binary was not linked\n")
         return 1
-    let flag: [1]StrView = ["--no-fork"]
-    match run_program(plan.programs[0].as_view(), @flag)
+    var flags: Vec<StrView> = vec_new<StrView>()
+    flags.push("--no-fork")
+    match names
+        Some(expr) =>
+            flags.push("-f")
+            flags.push(expr)
+        None => pass
+    match run_program_in(manifest.package().dir(), plan.programs[0].as_view(),
+                         span_from_vec<StrView>(@flags))
         Ok(code) =>
             if code == 0
                 0
@@ -177,12 +206,18 @@ pub fn cmd_test(args: Args) -> i32
     let jobs: i64 = match step_jobs(@args)
         Some(n) => n
         None => return EXIT_USAGE
+    match check_selection(@args)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return EXIT_USAGE
     let dirs: Vec<String> = match chosen_packages(@args)
         Some(d) => d
         None => return 1
+    let selection: TestSelection = TestSelection.of(@args)
     var status: i32 = 0
     for i in 0..dirs.len
-        let code: i32 = test_package(dirs[i].as_view(), jobs)
+        let code: i32 = test_package(dirs[i].as_view(), jobs, @selection)
         if code != 0
             status = code
     status

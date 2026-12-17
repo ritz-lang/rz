@@ -9,7 +9,8 @@
 # parse_args collides with the runner's.
 
 import ritzlib.fs {
-    cwd, is_file, mkdir_all, path_dirname, path_exists, path_join, remove_dir_all, write_file
+    cwd, is_file, mkdir_all, path_dirname, path_exists, path_join, remove_dir_all, unlink,
+    write_file
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { span_empty, span_from_vec }
@@ -24,6 +25,11 @@ import src.guest_build { Step, Toolchain, harland_toolchain, plan_test_binary }
 import src.guest_progress { Progress }
 
 const REFUSAL: StrView = "no ritzunit runner"
+# A module with a [[test]] of its own, and a test file that imports it.
+const COUNT_SOURCE: StrView = "pub fn three() -> i32\n    3\n\n[[test]]\nfn test_three() -> i32\n    if three() == 3\n        return 0\n    1\n"
+# A test importing a module of its package's `sources` by its bare name.
+const BARE_SOURCE: StrView = "import helper { four }\n\n[[test]]\nfn test_four() -> i32\n    if four() == 4\n        return 0\n    1\n"
+const USE_SOURCE: StrView = "import src.count { three }\n\n[[test]]\nfn test_use_three() -> i32\n    if three() == 3\n        return 0\n    1\n"
 
 # `<root>/sample`, with one passing [[test]] and one failing [[test]].
 fn write_sample(root: StrView) -> String
@@ -202,4 +208,99 @@ fn test_harland_test_binary_links_one_start() -> i32
             eprint("{e.message()}\n")
             assert false, "the manifest loads"
     remove_dir_all(scratch.as_view())
+    0
+
+# Plan, build and link `source`'s test binary in the package at `dir` with
+# this checkout's Harland toolchain, the program linked afresh. The linker's
+# complaint, when there is one, is on stderr.
+fn links_for_harland(dir: StrView, source: StrView) -> bool
+    let root: String = repo_root()
+    let tools: Toolchain = host_harland_tools(root.as_view())
+    match manifest_load(dir)
+        Ok(manifest) =>
+            match plan_test_binary(@manifest, @tools, source)
+                Ok(plan) =>
+                    if plan.programs.len == 1
+                        match unlink(string_at(@plan.programs, 0))
+                            Ok(_) => pass
+                            Err(_) => pass
+                    var progress: Progress = Progress.start("harland")
+                    match plan.run(8, @&progress)
+                        Ok(_) => return plan.programs.len == 1
+                        Err(e) => eprint("{e.message().as_view()}\n")
+                Err(e) => eprint("{e.message().as_view()}\n")
+        Err(e) => eprint("{e.message()}\n")
+    false
+
+# `projects/<pkg>/<file>` links as a Harland test binary.
+fn workspace_test_links(pkg: StrView, file: StrView) -> bool
+    let root: String = repo_root()
+    let dir: String = path_join(root.as_view(), pkg)
+    let source: String = path_join(dir.as_view(), file)
+    links_for_harland(dir.as_view(), source.as_view())
+
+# A package whose src/count.ritz has a [[test]] of its own and is imported by
+# test/test_use.ritz.
+fn write_tabled(root: StrView) -> String
+    let dir: String = path_join(root, "tabled")
+    let src_dir: String = path_join(dir.as_view(), "src")
+    let test_dir: String = path_join(dir.as_view(), "test")
+    mkdir_all(src_dir.as_view())
+    mkdir_all(test_dir.as_view())
+    write_file(path_join(dir.as_view(), "ritz.toml").as_view(),
+               "[package]\nname = \"tabled\"\nversion = \"0.0.1\"\n")
+    write_file(path_join(src_dir.as_view(), "count.ritz").as_view(),
+               COUNT_SOURCE)
+    write_file(path_join(test_dir.as_view(), "test_use.ritz").as_view(),
+               USE_SOURCE)
+    dir
+
+# A module compiled plain (as another test's import) and then as a test
+# binary's entry keeps its [[test]] table: the two objects are not one file.
+[[test]]
+fn test_a_module_built_plain_first_still_links_its_test_table() -> i32
+    let scratch: String = sandbox_path("harland_ritzunit", "tabled")
+    remove_dir_all(scratch.as_view())
+    defer remove_dir_all(scratch.as_view())
+    let dir: String = write_tabled(scratch.as_view())
+    let user: String = path_join(dir.as_view(), "test/test_use.ritz")
+    let module: String = path_join(dir.as_view(), "src/count.ritz")
+    assert links_for_harland(dir.as_view(), user.as_view()), "the importing test links"
+    assert links_for_harland(dir.as_view(), module.as_view()), "the module's own test links"
+    0
+
+# ssh's test_driver reaches ssh's parse_args, and the runner has one of its
+# own: the runner's stays private to it.
+[[test]]
+fn test_a_test_of_a_program_with_parse_args_links() -> i32
+    assert workspace_test_links("projects/ssh", "test/test_driver.ritz"), "ssh test_driver links"
+    0
+
+# ritzlib.testlib compiles for Harland: ssh's test_escape imports it.
+[[test]]
+fn test_a_test_using_testlib_links() -> i32
+    assert workspace_test_links("projects/ssh", "test/test_escape.ritz"), "ssh test_escape links"
+    assert workspace_test_links("projects/ssh", "test/test_connection.ritz"), "test_connection"
+    assert workspace_test_links("projects/ritz/ritzlib/tests", "test_strview.ritz"), "test_strview"
+    0
+
+# A package whose `sources = ["lib"]` holds helper.ritz, imported by its bare
+# name from test/test_bare.ritz, as the host's harness resolves it.
+[[test]]
+fn test_a_bare_import_of_a_package_source_links() -> i32
+    let scratch: String = sandbox_path("harland_ritzunit", "bare")
+    remove_dir_all(scratch.as_view())
+    defer remove_dir_all(scratch.as_view())
+    let dir: String = path_join(scratch.as_view(), "bare")
+    let lib_dir: String = path_join(dir.as_view(), "lib")
+    let test_dir: String = path_join(dir.as_view(), "test")
+    mkdir_all(lib_dir.as_view())
+    mkdir_all(test_dir.as_view())
+    write_file(path_join(dir.as_view(), "ritz.toml").as_view(),
+               "[package]\nname = \"bare\"\nversion = \"0.0.1\"\nsources = [\"lib\"]\n")
+    write_file(path_join(lib_dir.as_view(), "helper.ritz").as_view(),
+               "pub fn four() -> i32\n    4\n")
+    let source: String = path_join(test_dir.as_view(), "test_bare.ritz")
+    write_file(source.as_view(), BARE_SOURCE)
+    assert links_for_harland(dir.as_view(), source.as_view()), "helper resolves under lib/"
     0
