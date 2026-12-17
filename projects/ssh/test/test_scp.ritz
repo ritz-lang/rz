@@ -1,7 +1,8 @@
 # projects/ssh/test/test_scp.ritz - the legacy scp protocol, sans-IO
 #
 # A Sink is fed what `scp -f` sends and must answer with the status bytes
-# `scp -f` waits for; a ReplyReader reads what a sender is told back.
+# `scp -f` waits for; a ReplyReader reads what a sender is told back. Modes
+# and times are what a copy keeps of a file besides its bytes.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -10,9 +11,24 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import ssh.scp {
-    Header, Reply, ReplyReader, Role, ScpError, Sink, SinkEvent, header_line,
-    remote_command, shell_quote, status_line
+    CopyOptions, FileTimes, Header, ModeRule, Reply, ReplyReader, Role, ScpError, Sink,
+    SinkEvent, header_line, remote_command, shell_quote, status_line
 }
+
+# Permission bits, written in octal beside each.
+const MODE_0600: i64 = 384
+const MODE_0644: i64 = 420
+const MODE_0666: i64 = 438
+const MODE_0755: i64 = 493
+const MODE_4755: i64 = 2541
+const MASK_022: i64 = 18
+const MASK_077: i64 = 63
+
+fn plain() -> CopyOptions
+    CopyOptions { recursive: false, preserve: false }
+
+fn recursive() -> CopyOptions
+    CopyOptions { recursive: true, preserve: false }
 
 # Feed `text` to the sink; it must take it.
 [[test_helper]]
@@ -41,7 +57,7 @@ fn header_of(sink: @&Sink) -> Header
                     assert false, "a header event"
         None =>
             assert false, "an event"
-    Header { mode: 0, size: 0, name: String.from("") }
+    Header { mode: 0, size: 0, name: String.from(""), times: None }
 
 # The bytes of the next Data event.
 [[test_helper]]
@@ -295,12 +311,92 @@ fn test_scp_shell_quote_survives_a_quote() -> i32
 fn test_scp_remote_command_names_the_role() -> i32
     let one: [1]StrView = ["/srv/x"]
     let two: [2]StrView = ["a b", "c"]
-    assert remote_command(Role.Sink, false, false, @one).eq("scp -t -- '/srv/x'"), "sink"
-    let into: String = remote_command(Role.Sink, true, true, @one)
+    assert remote_command(Role.Sink, plain(), false, @one).eq("scp -t -- '/srv/x'"), "sink"
+    let into: String = remote_command(Role.Sink, recursive(), true, @one)
     assert into.eq("scp -r -d -t -- '/srv/x'"), "sink into a directory"
-    assert remote_command(Role.Source, true, false, @one).eq("scp -r -f -- '/srv/x'"), "source"
-    let several: String = remote_command(Role.Source, false, false, @two)
+    let source: String = remote_command(Role.Source, recursive(), false, @one)
+    assert source.eq("scp -r -f -- '/srv/x'"), "source"
+    let several: String = remote_command(Role.Source, plain(), false, @two)
     assert several.eq("scp -f -- 'a b' 'c'"), "several paths"
+    0
+
+[[test]]
+fn test_scp_remote_command_passes_p_on() -> i32
+    let one: [1]StrView = ["/srv/x"]
+    let keep: CopyOptions = CopyOptions { recursive: true, preserve: true }
+    assert remote_command(Role.Source, keep, false, @one).eq("scp -r -p -f -- '/srv/x'"), "source"
+    assert remote_command(Role.Sink, keep, true, @one).eq("scp -r -p -d -t -- '/srv/x'"), "sink"
+    0
+
+[[test]]
+fn test_scp_times_line_carries_whole_seconds() -> i32
+    let times: FileTimes = FileTimes { mtime: 1700000000, atime: 1600000000 }
+    assert times.line().eq("T1700000000 0 1600000000 0\n"), "mtime, then atime"
+    0
+
+[[test]]
+fn test_scp_sink_gives_the_next_header_the_times_line() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "T1700000000 0 1600000000 0\n")
+    let after_times: Vec<u8> = sink.take_replies()
+    assert after_times.len() == 2, "the start byte, then an OK for the times"
+    assert after_times.get(1) == 0, "the times are accepted"
+    feed_ok(@&sink, "C0600 1 key\n")
+    let header: Header = header_of(@&sink)
+    assert header.mode == MODE_0600, "the mode travels"
+    match header.times
+        Some(times) =>
+            assert times.mtime == 1700000000, "mtime"
+            assert times.atime == 1600000000, "atime"
+        None =>
+            assert false, "the times belong to the header"
+    0
+
+[[test]]
+fn test_scp_sink_times_go_to_one_header_only() -> i32
+    var sink: Sink = Sink.new(false)
+    feed_ok(@&sink, "T5 0 7 0\nC0644 0 a\n")
+    let first: Header = header_of(@&sink)
+    assert first.times.is_some(), "the first header has times"
+    accept_ok(@&sink)
+    feed_ok(@&sink, "\0C0644 0 b\n")
+    expect_event_end(@&sink)
+    let second: Header = header_of(@&sink)
+    assert second.times.is_none(), "the next header has none"
+    0
+
+[[test]]
+fn test_scp_sink_refuses_a_bad_times_line() -> i32
+    let bad: [6]StrView = [
+        "Tx 0 1 0\n", "T1 0 1\n", "T1 0 1 0 9\n", "T 0 1 0\n", "T1 1000000 1 0\n",
+        "T99999999999 0 1 0\n"
+    ]
+    for line in bad
+        var sink: Sink = Sink.new(false)
+        match sink.feed(line.as_bytes())
+            Ok(_) =>
+                assert false, "a bad times line is refused"
+            Err(e) =>
+                match e
+                    BadTimes => pass
+                    _ =>
+                        assert false, "BadTimes"
+    0
+
+[[test]]
+fn test_scp_masked_mode_rule_keeps_the_rwx_bits_less_the_mask() -> i32
+    let usual: ModeRule = ModeRule.Masked(MASK_022)
+    assert usual.apply(MODE_0600) == MODE_0600, "a private key stays 0600"
+    assert usual.apply(MODE_0755) == MODE_0755, "an executable stays 0755"
+    assert usual.apply(MODE_0666) == MODE_0644, "the creation mask applies"
+    assert ModeRule.Masked(MASK_077).apply(MODE_0644) == MODE_0600, "a strict mask"
+    assert usual.apply(MODE_4755) == MODE_0755, "no set-id bit"
+    0
+
+[[test]]
+fn test_scp_exact_mode_rule_ignores_the_mask() -> i32
+    assert ModeRule.Exact.apply(MODE_0666) == MODE_0666, "the sender's bits exactly"
+    assert ModeRule.Exact.apply(MODE_4755) == MODE_0755, "still no set-id bit"
     0
 
 [[test]]

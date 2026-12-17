@@ -6,6 +6,8 @@
 #   words      foo  'single quoted'  "double $QUOTED"  back\ slash
 #   operators  |  >  >>  <     (';' separates items: see tokenize)
 #   expansion  $NAME  ${NAME}  $?   (no field splitting, no globbing)
+#   tilde      ~  ~/x  ~user  ~user/x   (unquoted, at a word's start or
+#              just after an assignment's `NAME=`)
 #   comments   # to end of line, at the start of a word
 #
 # An unquoted word that expands to nothing (`echo $UNSET`) is dropped, as in
@@ -17,13 +19,15 @@
 # overflows, no variable count fails, no export is left out of a child's
 # environment.
 
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, read_file }
 import ritzlib.gvec
 import ritzlib.memory
 import ritzlib.option
 import ritzlib.span { Span }
 import ritzlib.ptr { ptr_read }
 import ritzlib.string
-import ritzlib.strview { StrView }
+import ritzlib.strview { SplitIter, StrView }
 
 # ============================================================================
 # Tokens
@@ -103,6 +107,7 @@ struct Lexer
     word: String     # the word being built
     quoted: bool     # it had quotes or an escape, so it's kept even if empty
     out: Tokens
+    homes: HomeLookup
 
 # The byte `off` past the cursor; '\0' past the end of the line.
 fn at(lx: @Lexer, off: i64) -> u8
@@ -186,6 +191,96 @@ fn expand_dollar(lx: @&Lexer)
     lx.i += n + 1
 
 # ============================================================================
+# ~-expansion
+# ============================================================================
+
+const PASSWD_PATH: StrView = "/etc/passwd"
+const PASSWD_HOME_FIELD: i64 = 5
+# Where Harland keeps every account's home: it has no /etc/passwd.
+const ACCOUNT_HOME_ROOT: StrView = "/home/"
+
+# Finds the home directory of a named user for `~user`; None when there is
+# no such user.
+pub type HomeLookup = fn(StrView) -> Option<String>
+
+# The home directory the `/etc/passwd` text `passwd` gives `user`, a view
+# into `passwd`; None when no line names `user`.
+pub fn passwd_home(passwd: StrView, user: StrView) -> Option<StrView>
+    var lines: SplitIter = passwd.split('\n')
+    while true
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => return None
+        var fields: SplitIter = line.split(':')
+        let name: StrView = fields.next().unwrap_or("")
+        if name.eq(user)
+            for _ in 1..PASSWD_HOME_FIELD
+                let _ = fields.next()
+            return fields.next()
+
+# True when `c` may be in a `~user` prefix.
+fn is_user_char(c: u8) -> bool
+    is_name_char(c) or c == '-' or c == '.'
+
+# True when a `~` at the cursor starts a tilde prefix: unquoted, and either
+# the word's first byte or just after `NAME=`.
+fn at_tilde_start(lx: @Lexer) -> bool
+    if lx.quoted
+        return false
+    let so_far: StrView = lx.word.as_view()
+    so_far.len == 0 or (so_far.ends_with("=") and is_valid_name(so_far.take(so_far.len - 1)))
+
+# The home of `user` on this system: its /etc/passwd line, or, where there
+# is no /etc/passwd (Harland), its /home/<user> directory when that exists.
+fn system_home(user: StrView) -> Option<String>
+    match read_file(PASSWD_PATH)
+        Ok(passwd) =>
+            match passwd_home(passwd.as_view(), user)
+                Some(home) => Some(string_from(home))
+                None => None
+        Err(e) =>
+            match e
+                NoEnt =>
+                    var home: String = string_new()
+                    format_into(@&home, "{ACCOUNT_HOME_ROOT}{user}")
+                    if is_dir(home.as_view()) then Some(home) else None
+                _ => None
+
+# Emits the home of `user`, or $HOME for the empty name. False, emitting
+# nothing, when there is no such home. A name starting with `.` (`~.`,
+# `~..`) is never a user: it would name a directory beside the homes.
+fn emit_home(lx: @&Lexer, user: StrView) -> bool
+    if user.len == 0
+        match var_lookup("HOME")
+            Some(home) =>
+                emit_str(lx, home)
+                return true
+            None => return false
+    if user.starts_with(".")
+        return false
+    let lookup: HomeLookup = lx.homes
+    match lookup(user)
+        Some(home) =>
+            emit_str(lx, home.as_view())
+            true
+        None => false
+
+# lx is at an unquoted '~' at a word's start. Emits the home its prefix
+# names and moves past the prefix; a prefix that names no home, or holds a
+# quote, `$` or `\`, is kept literally.
+fn expand_tilde(lx: @&Lexer)
+    var n: i64 = 1
+    while is_user_char(at(lx, n))
+        n += 1
+    let end: u8 = at(lx, n)
+    let ends_prefix: bool = end == '\0' or end == '/' or is_blank(end) or is_operator(end)
+    if ends_prefix and emit_home(lx, rest(lx, 1).take(n - 1))
+        lx.i += n
+        return
+    emit(lx, '~')
+    lx.i += 1
+
+# ============================================================================
 # Word pieces
 # ============================================================================
 
@@ -247,6 +342,8 @@ fn lex_word(lx: @&Lexer) -> bool
             lex_escape(lx)
         else if w == '$'
             expand_dollar(lx)
+        else if w == '~' and at_tilde_start(lx)
+            expand_tilde(lx)
         else
             emit(lx, w)
             lx.i += 1
@@ -275,13 +372,19 @@ fn lex_operator(lx: @&Lexer) -> bool
 # Splits one list item of `line`, from `pos` up to the next unquoted ';', '&' or
 # the end. Items are tokenized one at a time, right before they run, so
 # `export X=5 ; echo $X` and `false ; echo $?` see the earlier item's effect.
-# The caller owns the result and frees it with tokens_drop.
+# The caller owns the result and frees it with tokens_drop. `~user` is
+# looked up with system_home.
 pub fn tokenize(line: StrView, pos: i64) -> Tokens
+    tokenize_with(line, pos, system_home)
+
+# tokenize, finding `~user` homes with `homes`.
+pub fn tokenize_with(line: StrView, pos: i64, homes: HomeLookup) -> Tokens
     var lx: Lexer
     lx.line = line
     lx.i = pos
     lx.word = string_new()
     lx.quoted = false
+    lx.homes = homes
     lx.out = Tokens { toks: vec_new<Token>(), words: vec_new<String>(), next: -1, err: 0, background: false }
 
     while true

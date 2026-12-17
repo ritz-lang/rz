@@ -2,25 +2,75 @@
 #
 # A scripted server confirms a session channel; each test plays the remote
 # scp's half of a transfer and checks the bytes the engine puts on the
-# channel and the files it reads or writes.
+# channel and the files it reads or writes, their modes and times included.
 
-import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file_bytes }
+import ritzlib.fs {
+    FileTime, chmod, mkdir, path_exists, path_join, read_file, remove_dir_all, set_times, stat,
+    write_file_bytes
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
+import ritzlib.timer { NANOS_PER_SEC }
 
 import ssh.connection { ChannelId, Connection, ConnectionError }
 import ssh.connection.messages {
     ConnectionMessage, encode_data, encode_open_confirmation, encode_window_adjust
 }
+import ssh.scp { CopyOptions, PERMISSION_BITS }
 import ssh.scp_transfer { Transfer, TransferError }
 import ssh.wire { WireError }
 
 const REMOTE: u32 = 7
 const PRIVATE: i32 = 448
+const MODE_0600: i32 = 384
+const MODE_0644: i32 = 420
+const MODE_0755: i32 = 493
+const SOME_SECOND: i64 = 1000000000
+
+fn plain() -> CopyOptions
+    CopyOptions { recursive: false, preserve: false }
+
+fn preserving() -> CopyOptions
+    CopyOptions { recursive: false, preserve: true }
+
+# The permission bits of the file at `path`, or -1 after failing the test.
+[[test_helper]]
+fn mode_of(path: StrView) -> i32
+    match stat(path)
+        Ok(found) => (found.type_mode() as i64 & PERMISSION_BITS) as i32
+        Err(_) =>
+            assert false, "the file exists"
+            -1
+
+# The modification time of the file at `path`, in seconds.
+[[test_helper]]
+fn mtime_of(path: StrView) -> i64
+    match stat(path)
+        Ok(found) => found.mtime_sec()
+        Err(_) =>
+            assert false, "the file exists"
+            -1
+
+# The text of the file at `path`, or "" after failing the test.
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file exists"
+            string_from("")
+
+# A file in `dir` holding `text` with permission bits `mode`.
+[[test_helper]]
+fn source_file(dir: StrView, name: StrView, text: StrView, mode: i32) -> String
+    let path: String = path_join(dir, name)
+    assert write_file_bytes(path.as_view(), text.as_bytes()).is_ok(), "the source"
+    assert chmod(path.as_view(), mode).is_ok(), "the source's mode"
+    path
 
 [[test_helper]]
 fn deliver(connection: @&Connection, message: Result<Vec<u8>, WireError>)
@@ -81,7 +131,7 @@ fn test_scp_download_writes_the_file_and_answers_each_step() -> i32
     defer remove_dir_all(dir.as_view())
     var connection: Connection = Connection.new()
     let channel: ChannelId = opened(@&connection, 1000)
-    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), false)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), plain())
     assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
     say(@&transfer, @&connection, channel, "C0640 5 got.txt\nhel")
     say(@&transfer, @&connection, channel, "lo\0")
@@ -106,7 +156,7 @@ fn test_scp_download_refuses_a_file_it_cannot_create() -> i32
     var connection: Connection = Connection.new()
     let channel: ChannelId = opened(@&connection, 1000)
     let missing: String = path_join(dir.as_view(), "no/such/dir")
-    var transfer: Transfer = Transfer.download(missing, false)
+    var transfer: Transfer = Transfer.download(missing, plain())
     assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
     say(@&transfer, @&connection, channel, "C0644 1 x\n")
     let answers: Vec<u8> = sent_data(@&connection)
@@ -129,7 +179,7 @@ fn test_scp_upload_waits_for_the_window_between_chunks() -> i32
     let channel: ChannelId = opened(@&connection, 100)
     var paths: Vec<String> = vec_new<String>()
     paths.push(source)
-    var transfer: Transfer = Transfer.upload(paths, false)
+    var transfer: Transfer = Transfer.upload(paths, plain())
     say(@&transfer, @&connection, channel, "\0")
     say(@&transfer, @&connection, channel, "\0")
     assert connection.unsent(channel).unwrap_or(0) > 0, "the window holds the file back"
@@ -155,7 +205,7 @@ fn test_scp_upload_skips_a_file_the_remote_refuses() -> i32
     let channel: ChannelId = opened(@&connection, 1000)
     var paths: Vec<String> = vec_new<String>()
     paths.push(source)
-    var transfer: Transfer = Transfer.upload(paths, false)
+    var transfer: Transfer = Transfer.upload(paths, plain())
     say(@&transfer, @&connection, channel, "\0")
     say(@&transfer, @&connection, channel, "\x01no space\n")
     assert transfer.failures() == 1, "the refusal is counted"
@@ -172,10 +222,114 @@ fn test_scp_upload_of_a_directory_needs_recursion() -> i32
     let channel: ChannelId = opened(@&connection, 1000)
     var paths: Vec<String> = vec_new<String>()
     paths.push(string_from(dir.as_view()))
-    var transfer: Transfer = Transfer.upload(paths, false)
+    var transfer: Transfer = Transfer.upload(paths, plain())
     say(@&transfer, @&connection, channel, "\0")
     assert transfer.failures() == 1, "a directory without -r is a failure"
     assert transfer.complete(), "the rest of the line was done"
     assert sent_data(@&connection).len() == 0, "nothing was announced"
     assert path_exists(dir.as_view()), "the directory is untouched"
+    0
+
+[[test]]
+fn test_scp_download_gives_a_new_file_the_header_mode() -> i32
+    let dir: String = scratch("scp_transfer_mode")
+    defer remove_dir_all(dir.as_view())
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), plain())
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "C0600 3 key\nnew\0")
+    say(@&transfer, @&connection, channel, "C0755 0 tool\n\0")
+    assert transfer.failures() == 0, "no failure"
+    let key: String = path_join(dir.as_view(), "key")
+    assert mode_of(key.as_view()) == MODE_0600, "a private key stays private"
+    let tool: String = path_join(dir.as_view(), "tool")
+    assert (mode_of(tool.as_view()) & MODE_0755) == mode_of(tool.as_view()), "nothing beyond 0755"
+    assert (mode_of(tool.as_view()) & PRIVATE) == PRIVATE, "the owner may run it"
+    0
+
+[[test]]
+fn test_scp_download_leaves_the_mode_of_a_replaced_file() -> i32
+    let dir: String = scratch("scp_transfer_keep_mode")
+    defer remove_dir_all(dir.as_view())
+    let replaced: String = source_file(dir.as_view(), "key", "old", MODE_0600)
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), plain())
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "C0644 3 key\nnew\0")
+    assert transfer.failures() == 0, "no failure"
+    assert text_of(replaced.as_view()).as_view().eq("new"), "the bytes are replaced"
+    assert mode_of(replaced.as_view()) == MODE_0600, "a C0644 header does not widen a 0600 file"
+    0
+
+[[test]]
+fn test_scp_download_with_p_sets_the_mode_of_a_replaced_file() -> i32
+    let dir: String = scratch("scp_transfer_p_mode")
+    defer remove_dir_all(dir.as_view())
+    let replaced: String = source_file(dir.as_view(), "key", "old", MODE_0644)
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), preserving())
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "C0600 3 key\nnew\0")
+    assert transfer.failures() == 0, "no failure"
+    assert mode_of(replaced.as_view()) == MODE_0600, "-p sets the header's mode exactly"
+    0
+
+[[test]]
+fn test_scp_download_with_p_sets_the_times_line() -> i32
+    let dir: String = scratch("scp_transfer_times")
+    defer remove_dir_all(dir.as_view())
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var transfer: Transfer = Transfer.download(string_from(dir.as_view()), preserving())
+    assert transfer.start(@&connection, channel).is_ok(), "the transfer starts"
+    say(@&transfer, @&connection, channel, "T1000000000 0 1000000000 0\nC0644 2 old\nhi\0")
+    assert transfer.failures() == 0, "no failure"
+    let written: String = path_join(dir.as_view(), "old")
+    assert mtime_of(written.as_view()) == SOME_SECOND, "the sender's modification time"
+    0
+
+[[test]]
+fn test_scp_upload_announces_the_source_mode() -> i32
+    let dir: String = scratch("scp_transfer_up_mode")
+    defer remove_dir_all(dir.as_view())
+    let key: String = source_file(dir.as_view(), "key", "abc", MODE_0600)
+    let tool: String = source_file(dir.as_view(), "tool", "abc", MODE_0755)
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(key)
+    paths.push(tool)
+    var transfer: Transfer = Transfer.upload(paths, plain())
+    say(@&transfer, @&connection, channel, "\0")
+    say(@&transfer, @&connection, channel, "\0")
+    say(@&transfer, @&connection, channel, "\0")
+    say(@&transfer, @&connection, channel, "\0")
+    let wire: Vec<u8> = sent_data(@&connection)
+    let text: StrView = span_from_vec<u8>(@wire).as_strview()
+    assert text.starts_with("C0600 3 key\nabc\0"), "the key is announced 0600"
+    assert text.contains("C0755 3 tool\nabc\0"), "the tool is announced 0755"
+    0
+
+[[test]]
+fn test_scp_upload_with_p_sends_the_times_first() -> i32
+    let dir: String = scratch("scp_transfer_up_times")
+    defer remove_dir_all(dir.as_view())
+    let source: String = source_file(dir.as_view(), "f", "abc", MODE_0644)
+    let at: FileTime = FileTime.At(SOME_SECOND * NANOS_PER_SEC)
+    assert set_times(source.as_view(), at, at).is_ok(), "the source's times"
+    var connection: Connection = Connection.new()
+    let channel: ChannelId = opened(@&connection, 1000)
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(source)
+    var transfer: Transfer = Transfer.upload(paths, preserving())
+    say(@&transfer, @&connection, channel, "\0")
+    let first: Vec<u8> = sent_data(@&connection)
+    let times: StrView = "T1000000000 0 1000000000 0\n"
+    assert span_from_vec<u8>(@first).as_strview().eq(times), "only the times, until answered"
+    say(@&transfer, @&connection, channel, "\0")
+    let second: Vec<u8> = sent_data(@&connection)
+    assert span_from_vec<u8>(@second).as_strview().eq("C0644 3 f\n"), "then the header"
     0

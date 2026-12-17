@@ -4,7 +4,8 @@
 # unlink and rmdir for files (stat by path is fs/stat.ritz stat_at),
 # sys_getdents64 for directory fds (open with O_DIRECTORY; the records are
 # fs/dirent.ritz's), and binds pipe ends (fs/pipe.ritz) to fds: pipe(2)'s
-# two, and a spawned child's 0-2.
+# two, and a spawned child's 0-2. An open of /dev/null (fs/route.ritz) is
+# an fd of FdKind.Null, which holds no state.
 # Integrates with the kernel namespace (fs/kfs.ritz) and the per-process fd tables (fs/fd.ritz).
 
 import klog { klog }
@@ -25,9 +26,9 @@ import fs.kfs { KFS_OK, kfs_get, kfs_persist_get, kfs_ns_for, kfs_is_persist, kf
 import fs.links { Follow }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
-import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
+import fs.stat { Stat, stat_of_entry, stat_console, stat_null, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill }
-import fs.route { route, Tree, route_is_sys }
+import fs.route { route, Tree, route_is_sys, route_is_null }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
     Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
@@ -205,7 +206,8 @@ fn fs_close_pipe(p: *FsProc, fd: i32)
         None => return
     fs_close_end(p, fd)
 
-# Close p's pipe or pty fd, whose end the caller has released.
+# Close p's pipe or pty fd, whose end the caller has released, or its fd on
+# the null device.
 fn fs_close_end(p: *FsProc, fd: i32)
     if fd >= 3
         fs_unopen(p, fd)
@@ -235,6 +237,10 @@ fn fs_bind_pty(p: *FsProc, fd: i32, end: PtyEnd) -> Result<(), Errno>
             d.pty = end
             Ok(())
         None => unreachable("set_kind found the fd open")
+
+# Whether fd is open in p and is the null device.
+fn fs_is_null(p: *FsProc, fd: i32) -> bool
+    p != 0 as *FsProc and fs_kind_is(p, fd, FdKind.Null)
 
 # Close p's pty fd: its end loses one fd. fds 0-2 are never freed (fs/fd.ritz):
 # a closed redirected stdio fd is the console again, as for a pipe.
@@ -283,6 +289,9 @@ pub fn fs_process_end() -> i32
             closed = closed + 1
         else if fs_is_pty(p, fd)
             fs_close_pty(p, fd)
+            closed = closed + 1
+        else if fs_is_null(p, fd)
+            fs_close_end(p, fd)
             closed = closed + 1
         else if fs_file(p, fd) != 0 as *FsFile
             fs_close_file(p, fd, CloseBy.Exit)
@@ -459,6 +468,11 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
     if not cap_ns_allows(p.pid as u32, path, open_rights(flags))
         return Errno.Perm as i64
 
+    if route_is_null(path)
+        return match fs_open_null(p, flags)
+            Ok(fd) => fd as i64
+            Err(e) => e as i64
+
     # /sys is the kernel's own view (fs/sysdata.ritz): generated on
     # read, never stored, and never written.
     if route(path, kfs_has_storage()) == Tree.Sys
@@ -568,6 +582,17 @@ fn sys_open_view(named: StrView, flags: i32, mode: u32) -> i64
         (*f).path_len = path.len as u64
 
     fd as i64
+
+# open(2) of the null device: an fd that reads nothing and drops what is
+# written to it, whatever O_CREAT, O_TRUNC or O_APPEND ask. Err(NotDir) for
+# O_DIRECTORY; the fd table's MFile or NoMem when it has no fd to give.
+fn fs_open_null(p: *FsProc, flags: i32) -> Result<i32, Errno>
+    if (flags & O_DIRECTORY) != 0
+        return Err(Errno.NotDir)
+    let fd: i32 = p.fds.alloc()?
+    match p.fds.set_kind(fd, FdKind.Null)
+        Ok(_) => Ok(fd)
+        Err(_) => unreachable("alloc opened the fd")
 
 # open(O_DIRECTORY): an fd on the directory at `path` in `ns`, for
 # getdents64. The fd or an Errno as i64, because it is sys_open's return
@@ -748,6 +773,8 @@ pub fn sys_fstat(fd: i32) -> Option<Stat>
         return Some(stat_pipe())
     if p != 0 as *FsProc and fs_is_pty(p, fd)
         return Some(stat_pty())
+    if fs_is_null(p, fd)
+        return Some(stat_null())
     if fd >= 0 and fd <= 2
         return Some(stat_console())
     None
@@ -782,6 +809,9 @@ pub fn sys_close(fd: i32) -> i64
         return 0
     if p != 0 as *FsProc and fs_is_pty(p, fd)
         fs_close_pty(p, fd)
+        return 0
+    if fs_is_null(p, fd)
+        fs_close_end(p, fd)
         return 0
     if fs_file(p, fd) == 0 as *FsFile
         return Errno.BadF as i64
@@ -1637,6 +1667,11 @@ pub fn fs_sync() -> i32
 pub fn is_fs_fd(fd: i32) -> bool
     fs_file(fs_current_proc(), fd) != 0 as *FsFile
 
+# Whether fd is the null device: a read of it ends at once, a write of it
+# is dropped whole.
+pub fn is_null_fd(fd: i32) -> bool
+    fs_is_null(fs_current_proc(), fd)
+
 # True when a write of `count` bytes to `fd` touches only this process's
 # FsFile: it is a file fd, and either it changes nothing (a rejected or
 # empty write) or the bytes fit the buffer the fd already has. A write
@@ -1898,14 +1933,15 @@ fn spawn_stdio_source(map: SpawnStdio, n: i32) -> i32
         return map.stdout
     map.stderr
 
-# Whether the current process's fd can be a child's stdio: a pipe end, or a
-# console stdio fd. A file is not (its FsFile, position and write buffer
+# Whether the current process's fd can be a child's stdio: a pipe or pty
+# end, the null device, or a console stdio fd. A file is not (its FsFile, position and write buffer
 # belong to one process).
 fn fs_stdio_source_ok(p: *FsProc, fd: i32) -> bool
-    fs_is_pipe(p, fd) or fs_is_pty(p, fd) or fs_kind_is(p, fd, FdKind.Stdio)
+    fs_is_pipe(p, fd) or fs_is_pty(p, fd) or fs_is_null(p, fd) or fs_kind_is(p, fd, FdKind.Stdio)
 
 # Hand child fd `n` from parent fd `src`: a pipe or pty end is shared (one
-# more fd on it); a console stdio fd leaves the child's console fd.
+# more fd on it), the null device is the null device there too, and a
+# console stdio fd leaves the child's console fd.
 fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     match fs_pipe_of(p, src)
@@ -1916,8 +1952,11 @@ fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
     match fs_pty_of(p, src)
         Some(end) =>
             pty_hold(end)
-            fs_bind_pty(c, n, end)
-        None => Ok(())
+            return fs_bind_pty(c, n, end)
+        None => pass
+    if fs_is_null(p, src)
+        return c.fds.set_kind(n, FdKind.Null)
+    Ok(())
 
 # Give process `child_pid` (just started by fs_process_start, nothing run
 # yet) its fds 0-2 from the current process under `map`: a pipe end is shared
