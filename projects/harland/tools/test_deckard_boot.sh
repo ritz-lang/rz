@@ -8,9 +8,14 @@
 # docs, grab's library) served
 # by `git http-backend` behind projects/deckard/test/http_backend_server.py,
 # plain and with TLS, on the host's loopback; QEMU's user network maps the
-# guest's 10.0.2.2 to it, so no internet is needed. Before the boot this
-# script makes a throwaway CA and a leaf issued to 10.0.2.2 with openssl; a
-# third server hands out the CA's bundle. tools/deckard_session.py then types
+# guest's 10.0.2.2 to it, so no internet is needed. The guest reaches the
+# servers by name: projects/dns's hermetic fixture (tools/dns_fixture.sh)
+# answers every *.corp.test A with 10.0.2.2, and the image's
+# /etc/resolve.toml makes it resolvd's only server, so git.corp.test
+# resolves only through the guest's resolver. Before the boot this script
+# makes a throwaway CA with openssl, a leaf whose only name is git.corp.test
+# (no IP SAN), and a leaf naming another host for a second TLS server; a
+# fourth server hands out the CA's bundle. tools/deckard_session.py then types
 # the deckard commands and checks each one's output, exit code and the files
 # it wrote: a clone over http, the same files' SHA-256 against git's own
 # clone, every symlink's target against git's, deckard's status, fsck and
@@ -20,7 +25,10 @@
 # fetch of a commit made after the clone; a non-fast-forward push refused
 # with git's message and exit code; a clone over https refused for an
 # untrusted certificate, then accepted with http.sslCAInfo set to the CA grab
-# fetched, and a commit pushed over it, checked as the http one. The served
+# fetched, and a commit pushed over it, checked as the http one; a clone
+# from the server whose leaf names another host, refused naming the host
+# dialled; a clone from a name the fixture says does not exist, refused
+# naming it, exiting 128 as git does. The served
 # repository accepts pushes (http.receivepack).
 #
 #   bash projects/harland/tools/test_deckard_boot.sh
@@ -60,6 +68,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/dns_fixture.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -68,8 +77,9 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 BACKEND="$PROJECTS_DIR/deckard/test/http_backend_server.py"
+FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" \
+         "$INITRAMFS_BIN/deckard.elf" "$INITRAMFS_BIN/grab.elf" "$INITRAMFS_BIN/resolvd.elf" "$FIXTURE" \
          "$INITRAMFS_BIN/sha256sum.elf" "$INITRAMFS_BIN/stat.elf" "$INITRAMFS_BIN/rzsh.elf" "$BACKEND"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -83,7 +93,14 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland" "$WORK/served" "$WORK/ca"
+
+# The guest's only DNS server: the fixture, which answers *.corp.test with
+# the host as slirp shows it. The image names its port, so it starts first.
+fixture_start "$WORK/dns.log" 10.0.2.2 || { echo "FAIL: the DNS fixture did not start"; exit 1; }
+SERVER_PIDS+=("$FIXTURE_PID")
+printf '[default]\nservers = ["10.0.2.2:%s"]\n' "$FIXTURE_PORT" > "$WORK/resolve.toml"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --file "$WORK/resolve.toml:/etc/resolve.toml" \
     --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
@@ -123,15 +140,21 @@ make_repo() {
 }
 make_repo >"$WORK/repo.log" 2>&1 || { echo "FAIL: could not build the served repository"; cat "$WORK/repo.log"; exit 1; }
 
-# A throwaway CA and a leaf for the address the guest dials.
+# A throwaway CA; a leaf whose only name is the one the guest dials (a DNS
+# SAN, no IP SAN); a leaf for another host under the same CA.
+make_leaf() {   # make_leaf STEM NAME SERIAL: $WORK/STEM.pem and .key
+    printf 'subjectAltName = DNS:%s\n' "$2" > "$WORK/$1.ext" &&
+    openssl genpkey -algorithm ed25519 -out "$WORK/$1.key" &&
+    openssl req -new -key "$WORK/$1.key" -out "$WORK/$1.csr" -subj "/CN=$2" &&
+    openssl x509 -req -in "$WORK/$1.csr" -CA "$WORK/ca/ca.pem" -CAkey "$WORK/ca.key" \
+        -set_serial "$3" -extfile "$WORK/$1.ext" -out "$WORK/$1.pem" -days 2
+}
 make_pki() {
     openssl genpkey -algorithm ed25519 -out "$WORK/ca.key" &&
     openssl req -new -x509 -key "$WORK/ca.key" -out "$WORK/ca/ca.pem" \
         -days 2 -subj "/CN=Ritz Deckard Boot CA" &&
-    openssl genpkey -algorithm ed25519 -out "$WORK/leaf.key" &&
-    openssl req -new -key "$WORK/leaf.key" -out "$WORK/leaf.csr" -subj "/CN=10.0.2.2" &&
-    openssl x509 -req -in "$WORK/leaf.csr" -CA "$WORK/ca/ca.pem" -CAkey "$WORK/ca.key" \
-        -set_serial 1 -out "$WORK/leaf.pem" -days 2
+    make_leaf leaf git.corp.test 1 &&
+    make_leaf other elsewhere.corp.test 2
 }
 make_pki >"$WORK/openssl.log" 2>&1 \
     || { echo "FAIL: openssl could not make the CA and leaf"; cat "$WORK/openssl.log"; exit 1; }
@@ -150,6 +173,8 @@ start_server() {   # start_server NAME ARGS... : sets PORT_<NAME>
 start_server http python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME"
 start_server tls python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
     --tls "$WORK/leaf.pem" "$WORK/leaf.key"
+start_server other python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
+    --tls "$WORK/other.pem" "$WORK/other.key"
 start_server ca python3 "$PROJECTS_DIR/harland/tools/static_server.py" "$WORK/ca" "$LIFETIME"
 
 case "$NIC" in
@@ -160,9 +185,9 @@ esac
 
 SERIAL="$WORK/serial.log"
 : > "$SERIAL"
-echo "=== Boot ($NIC): /bin/deckard against 127.0.0.1:$PORT_http (http), :$PORT_tls (https), CA on :$PORT_ca"
+echo "=== Boot ($NIC): /bin/deckard against git.corp.test (DNS on 127.0.0.1:$FIXTURE_PORT): :$PORT_http (http), :$PORT_tls (https), :$PORT_other (https, another name), CA on :$PORT_ca"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/deckard_session.py" \
-    "$SERIAL" "$TIMEOUT" "$PORT_http" "$PORT_tls" "$PORT_ca" "$WORK/served/repo.git" "$WORK/src" -- \
+    "$SERIAL" "$TIMEOUT" "$PORT_http" "$PORT_tls" "$PORT_other" "$PORT_ca" "$WORK/served/repo.git" "$WORK/src" -- \
     qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
@@ -177,14 +202,18 @@ rc=$?
 
 [ "$rc" -eq 3 ] && setup_error "QEMU could not be started"
 grep -aq "KERNEL PANIC\|EXCEPTION" "$SERIAL" && rc=1
+# The names reached the fixture: the guest resolved them, not a literal.
+for want in "query git.corp.test type 1 -> A" "query nxdomain.test type 1 -> NXDOMAIN"; do
+    grep -aqF "$want" "$WORK/dns.log" || { echo "FAIL: the DNS fixture saw no '$want'"; rc=1; }
+done
 if [ "$rc" -ne 0 ]; then
     echo "--- serial (tail) ---"
     tail -n 100 "$SERIAL" 2>/dev/null
-    for log in http tls ca; do
+    for log in http tls other ca dns; do
         echo "--- $log server ---"
         cat "$WORK/$log.log" 2>/dev/null
     done
     exit 1
 fi
-echo "PASS: /bin/deckard clones, fetches, commits and pushes over http and verified https on Harland, and host git agrees with every result"
+echo "PASS: /bin/deckard reaches git.corp.test through resolvd and clones, fetches, commits and pushes over http and https verified against that name on Harland; host git agrees with every result"
 exit 0

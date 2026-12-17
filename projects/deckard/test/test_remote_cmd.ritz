@@ -38,6 +38,8 @@ import test.support.twin {
 
 const DIR_MODE: i32 = 493          # 0755
 const DECKARD: StrView = "./deckard"
+# deckard's fatal line when https://localhost's leaf names another host.
+const WRONG_HOST: StrView = "fatal: TLS: certificate does not match the host name 'localhost'\n"
 const GIT: StrView = "/usr/bin/git"
 const TOKEN: StrView = "t0ken-6305"
 const REJECTED: StrView = "[rejected]"
@@ -490,9 +492,10 @@ fn run_openssl(bin: StrView, args: Span<StrView>)
         Err(_) =>
             assert false, "openssl runs"
 
-# A throwaway CA under `root`, and a leaf for `localhost` it signed.
+# A throwaway CA under `root`, and a leaf it signed whose only name is
+# `name`.
 [[test_helper]]
-fn test_certificates(root: StrView) -> TlsFiles
+fn test_certificates(root: StrView, name: StrView) -> TlsFiles
     let bin: String = openssl()
     let ca_key: String = path_join(root, "ca.key")
     let ca_pem: String = path_join(root, "ca.pem")
@@ -508,7 +511,11 @@ fn test_certificates(root: StrView) -> TlsFiles
     run_openssl(bin.as_view(), @ca_args)
     let key_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
     run_openssl(bin.as_view(), @key_args)
-    let csr_args: [8]StrView = ["req", "-new", "-key", key.as_view(), "-out", csr.as_view(), "-subj", "/CN=localhost"]
+    var subject: String = string_from("/CN=")
+    subject.push_str(name)
+    let csr_args: [8]StrView = [
+        "req", "-new", "-key", key.as_view(), "-out", csr.as_view(), "-subj", subject.as_view(),
+    ]
     run_openssl(bin.as_view(), @csr_args)
     let sign_args: [14]StrView = [
         "x509", "-req", "-in", csr.as_view(), "-CA", ca_pem.as_view(),
@@ -539,22 +546,29 @@ fn deckard_with_global(root: StrView, global: StrView, args: Span<StrView>) -> C
             assert false, "deckard runs"
             deckard_try(root, args)
 
+# A global config under `root` whose http.sslCAInfo is the test CA there;
+# returns its path.
+[[test_helper]]
+fn trusting_config(root: StrView) -> String
+    let global: String = path_join(root, "global.cfg")
+    let ca: String = path_join(root, "ca.pem")
+    var config: String = string_from("[http]\n\tsslCAInfo = ")
+    config.push_str(ca.as_view())
+    config.push('\n')
+    assert write_file(global.as_view(), config.as_view()).is_ok(), "the global config writes"
+    global
+
 [[test]]
 fn test_clone_over_https_checks_the_certificate() -> i32
     let root: String = served_history("deckard-https")
-    let tls: TlsFiles = test_certificates(root.as_view())
+    let tls: TlsFiles = test_certificates(root.as_view(), "localhost")
     var served: Served = serve_tls(root, @tls)
     let url: String = served.url("repo.git")
     let untrusted: [3]StrView = ["clone", url.as_view(), "bad"]
     let refused: Captured = deckard_try(served.root(), @untrusted)
     let bad: String = path_join(served.root(), "bad")
     let left: bool = read_file(path_join(bad.as_view(), ".git/HEAD").as_view()).is_ok()
-    let global: String = path_join(served.root(), "global.cfg")
-    let ca: String = path_join(served.root(), "ca.pem")
-    var config: String = string_from("[http]\n\tsslCAInfo = ")
-    config.push_str(ca.as_view())
-    config.push('\n')
-    assert write_file(global.as_view(), config.as_view()).is_ok(), "the global config writes"
+    let global: String = trusting_config(served.root())
     let trusted: [3]StrView = ["clone", url.as_view(), "d"]
     let cloned: Captured = deckard_with_global(served.root(), global.as_view(), @trusted)
     let local: [4]StrView = ["clone", "-q", "repo.git", "g"]
@@ -573,4 +587,22 @@ fn test_clone_over_https_checks_the_certificate() -> i32
     assert same_index, "the index git's clone has"
     assert same_a and same_b, "the worktree byte for byte"
     assert clean, "git fsck --strict accepts the clone"
+    0
+
+[[test]]
+fn test_clone_over_https_refuses_a_certificate_for_another_name() -> i32
+    let root: String = served_history("deckard-https-name")
+    let tls: TlsFiles = test_certificates(root.as_view(), "elsewhere.test")
+    var served: Served = serve_tls(root, @tls)
+    let url: String = served.url("repo.git")
+    let global: String = trusting_config(served.root())
+    let clone: [3]StrView = ["clone", url.as_view(), "d"]
+    let refused: Captured = deckard_with_global(served.root(), global.as_view(), @clone)
+    let left: bool = read_file(path_join(served.root(), "d/.git/HEAD").as_view()).is_ok()
+    served.stop()
+    assert refused.status.exit_code == 128, "a certificate for another name is refused"
+    var want: String = string_from("Cloning into 'd'...\n")
+    want.push_str(WRONG_HOST)
+    assert text_of(refused.output()).eq(want.as_view()), "git's first line, then the host asked for"
+    assert not left, "the refused clone leaves no directory"
     0
