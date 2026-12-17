@@ -1,0 +1,488 @@
+# lib/tags.ritz - a track's title, artist, album and number from its tags.
+#
+# Three places hold them: ID3v2.3 and ID3v2.4 tags at the front of a file
+# (id3.org, "ID3 tag version 2.3.0" and "ID3 tag version 2.4.0 - Main
+# structure"), the VORBIS_COMMENT block of a FLAC stream (RFC 9639 §8.6),
+# and an ID3v1 tag in the file's last 128 bytes. ID3v1 only fills in what
+# the others leave out: its fields are short and ISO-8859-1.
+#
+# Every text comes out as UTF-8, whatever its encoding was. The text is for
+# showing, so a malformed sequence becomes U+FFFD rather than an error.
+# Every length in a tag is checked against what holds it before it is used.
+
+import ritzlib.ascii { ascii_is_digit, ascii_is_upper }
+import ritzlib.endian {
+    endian_read_u16_be, endian_read_u16_le, endian_read_u32_be, endian_read_u32_le
+}
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.utf16 { utf16_to_string_lossy }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+const ID3_MAGIC: StrView = "ID3"
+const ID3_HEADER_LEN: i64 = 10
+const ID3_FOOTER_LEN: i64 = 10
+const ID3_VERSION_AT: i64 = 3
+const ID3_FLAGS_AT: i64 = 5
+const ID3_SIZE_AT: i64 = 6
+
+# Tag header flags.
+const TAG_UNSYNC: u8 = 0x80
+const TAG_EXTENDED: u8 = 0x40
+const TAG_FOOTER: u8 = 0x10
+
+const SYNCSAFE_BITS: i64 = 7
+const SYNCSAFE_LEN: i64 = 4
+
+const FRAME_ID_LEN: i64 = 4
+const FRAME_SIZE_AT: i64 = 4
+const FRAME_FORMAT_FLAGS_AT: i64 = 9
+const FRAME_HEADER_LEN: i64 = 10
+
+# Frame format flags, the frame header's second flag byte: in ID3v2.3,
+const V23_COMPRESSED: u8 = 0x80
+const V23_ENCRYPTED: u8 = 0x40
+const V23_GROUPED: u8 = 0x20
+# and in ID3v2.4.
+const V24_GROUPED: u8 = 0x40
+const V24_COMPRESSED: u8 = 0x08
+const V24_ENCRYPTED: u8 = 0x04
+const V24_UNSYNC: u8 = 0x02
+const V24_DATA_LEN: u8 = 0x01
+
+const GROUP_ID_LEN: i64 = 1
+const DATA_LEN_LEN: i64 = 4
+const EXTENDED_SIZE_LEN: i64 = 4
+
+const BOM_LEN: i64 = 2
+const UTF16_UNIT_LEN: i64 = 2
+const BOM_FIRST_LE: u8 = 0xFF
+const BOM_FIRST_BE: u8 = 0xFE
+
+# Unsynchronisation puts a 0x00 after a 0xFF.
+const SYNC_BYTE: u8 = 0xFF
+
+const FLAC_MAGIC: StrView = "fLaC"
+const FLAC_BLOCK_HEADER_LEN: i64 = 4
+const FLAC_LAST_BLOCK: u8 = 0x80
+const FLAC_BLOCK_TYPE: u8 = 0x7F
+const FLAC_BLOCK_LEN_MASK: u32 = 0xFFFFFF
+const FLAC_VORBIS_COMMENT: u8 = 4
+const VORBIS_LEN_LEN: i64 = 4
+
+const ID3V1_MAGIC: StrView = "TAG"
+const ID3V1_LEN: i64 = 128
+const ID3V1_TITLE_AT: i64 = 3
+const ID3V1_ARTIST_AT: i64 = 33
+const ID3V1_ALBUM_AT: i64 = 63
+const ID3V1_FIELD_LEN: i64 = 30
+# ID3v1.1: a zero byte, then the track number, ending the comment.
+const ID3V1_TRACK_MARK_AT: i64 = 125
+const ID3V1_TRACK_AT: i64 = 126
+
+# More digits than any release has tracks: not a track number.
+const MAX_TRACK_DIGITS: i64 = 6
+
+
+# What a file's tags say about the track. A field none of them gives, or
+# gives empty, is None.
+pub struct Tags
+    title: Option<String>
+    artist: Option<String>
+    album: Option<String>
+    track: Option<i64>          # its number on the release
+
+# Why a file's tags do not read.
+pub enum TagError
+    Truncated                   # a tag, frame, block or comment runs past what holds it
+    BadHeader                   # an ID3v2 size that is not syncsafe, or too short to be one
+    BadEncoding(u8)             # a text frame's encoding byte, not one ID3v2 defines
+
+# The fields a tag can name.
+enum Field
+    Title
+    Artist
+    Album
+    Track
+
+# The ID3v2 versions read: the header's major version byte.
+enum Id3Version: u8
+    V23 = 3
+    V24 = 4
+
+# A text frame's first byte: how the rest is encoded.
+enum TextEncoding: u8
+    Latin1 = 0                  # ISO-8859-1
+    Utf16 = 1                   # after a byte order mark
+    Utf16Be = 2
+    Utf8 = 3
+
+enum ByteOrder
+    Big
+    Little
+
+struct VorbisKey
+    key: StrView                # matched in any case
+    field: Field
+
+const VORBIS_KEYS: [4]VorbisKey = [
+    VorbisKey { key: "TITLE", field: Field.Title },
+    VorbisKey { key: "ARTIST", field: Field.Artist },
+    VorbisKey { key: "ALBUM", field: Field.Album },
+    VorbisKey { key: "TRACKNUMBER", field: Field.Track }
+]
+
+impl Tags
+    # Tags with nothing in them.
+    pub fn empty() -> Tags
+        Tags { title: None, artist: None, album: None, track: None }
+
+    # `text` as `field`, unless an earlier tag gave it already. Empty text
+    # and a track that is not a number give nothing.
+    fn fill(self: @&Tags, field: Field, text: String)
+        if text.len() == 0
+            return
+        match field
+            Title =>
+                if self.title.is_none()
+                    self.title = Some(text)
+            Artist =>
+                if self.artist.is_none()
+                    self.artist = Some(text)
+            Album =>
+                if self.album.is_none()
+                    self.album = Some(text)
+            Track =>
+                if self.track.is_none()
+                    self.track = track_number(text.as_view())
+
+
+# The tags of the file `bytes`: its ID3v2 tags, then a FLAC stream's
+# comments after them, then its ID3v1 tag for whatever is still missing.
+# A file with none gives Ok with every field None. Truncated when a length
+# in a tag runs past the tag or the file, BadHeader or BadEncoding when an
+# ID3v2 tag says something it cannot.
+pub fn read_tags(bytes: [u8]) -> Result<Tags, TagError>
+    var tags: Tags = Tags.empty()
+    let audio_at: i64 = read_id3v2_tags(bytes, @&tags)?
+    let stream: [u8] = bytes[audio_at..bytes.len]
+    if stream.as_strview().starts_with(FLAC_MAGIC)
+        read_flac_comments(stream, @&tags)?
+    read_id3v1(bytes, @&tags)
+    Ok(tags)
+
+
+# ---------------------------------------------------------------- ID3v2
+
+# Reads every ID3v2 tag at the front of `bytes` into `tags`: where the
+# tags end.
+fn read_id3v2_tags(bytes: [u8], tags: @&Tags) -> Result<i64, TagError>
+    var at: i64 = 0
+    while bytes.len - at >= ID3_HEADER_LEN
+        let tag: [u8] = bytes[at..bytes.len]
+        if not tag.as_strview().starts_with(ID3_MAGIC)
+            break
+        at += read_id3v2(tag, tags)?
+    Ok(at)
+
+# Reads the ID3v2 tag `tag` starts with, a header's length or more, into
+# `tags`: its whole length, header and footer included. A version other
+# than 2.3 and 2.4 is skipped whole.
+fn read_id3v2(tag: [u8], tags: @&Tags) -> Result<i64, TagError>
+    let flags: u8 = tag[ID3_FLAGS_AT]
+    let size: i64 = match syncsafe(tag, ID3_SIZE_AT)
+        Some(n) => n
+        None => return Err(TagError.BadHeader)
+    let footer: i64 = if (flags & TAG_FOOTER) != 0 then ID3_FOOTER_LEN else 0
+    if size > tag.len - ID3_HEADER_LEN or footer > tag.len - ID3_HEADER_LEN - size
+        return Err(TagError.Truncated)
+    let body: [u8] = tag[ID3_HEADER_LEN..(ID3_HEADER_LEN + size)]
+    match Id3Version.from(tag[ID3_VERSION_AT])
+        Some(version) =>
+            # 2.3 unsynchronises the whole tag after its header, frame
+            # headers and sizes too: undo that first. 2.4 unsynchronises
+            # frame data only, and its tag flag says every frame's is.
+            let whole_tag_unsynced: bool = (flags & TAG_UNSYNC) != 0 and version == Id3Version.V23
+            if whole_tag_unsynced
+                let plain: Vec<u8> = resync(body)
+                read_frames(span_from_vec<u8>(@plain), version, flags, tags)?
+            else
+                read_frames(body, version, flags, tags)?
+        None => pass
+    Ok(ID3_HEADER_LEN + size + footer)
+
+# Reads the frames of a tag's `body` into `tags`, past its extended
+# header, up to the end or the padding. `flags` are the tag header's.
+fn read_frames(body: [u8], version: Id3Version, flags: u8, tags: @&Tags) -> Result<(), TagError>
+    let extended: bool = (flags & TAG_EXTENDED) != 0
+    let all_unsynced: bool = (flags & TAG_UNSYNC) != 0 and version == Id3Version.V24
+    var at: i64 = if extended then extended_header_len(body, version)? else 0
+    while body.len - at >= FRAME_HEADER_LEN and is_frame_id(body[at..(at + FRAME_ID_LEN)])
+        let size: i64 = match version
+            V23 => endian_read_u32_be(body, at + FRAME_SIZE_AT) as i64
+            V24 =>
+                match syncsafe(body, at + FRAME_SIZE_AT)
+                    Some(n) => n
+                    None => return Err(TagError.BadHeader)
+        let data_at: i64 = at + FRAME_HEADER_LEN
+        if size > body.len - data_at
+            return Err(TagError.Truncated)
+        match field_of_frame(body[at..(at + FRAME_ID_LEN)].as_strview())
+            Some(field) =>
+                let frame: TextFrame = TextFrame {
+                    data: body[data_at..(data_at + size)],
+                    version: version,
+                    format: body[at + FRAME_FORMAT_FLAGS_AT],
+                    all_unsynced: all_unsynced,
+                }
+                read_text_frame(frame, field, tags)?
+            None => pass
+        at = data_at + size
+    Ok(())
+
+# The length of the extended header `body` starts with.
+fn extended_header_len(body: [u8], version: Id3Version) -> Result<i64, TagError>
+    if body.len < EXTENDED_SIZE_LEN
+        return Err(TagError.Truncated)
+    let len: i64 = match version
+        V23 => EXTENDED_SIZE_LEN + endian_read_u32_be(body, 0) as i64
+        V24 =>
+            match syncsafe(body, 0)
+                Some(n) => n
+                None => return Err(TagError.BadHeader)
+    if len < EXTENDED_SIZE_LEN
+        return Err(TagError.BadHeader)
+    if len > body.len
+        return Err(TagError.Truncated)
+    Ok(len)
+
+# One text frame of a tag, after its header.
+struct TextFrame
+    data: [u8]                  # a view into the tag
+    version: Id3Version
+    format: u8                  # the frame header's format flags
+    all_unsynced: bool          # the tag says every frame is unsynchronised
+
+# Reads one text `frame` into `tags` as `field`. A compressed or encrypted
+# frame is skipped: neither is worth it for a title.
+fn read_text_frame(frame: TextFrame, field: Field, tags: @&Tags) -> Result<(), TagError>
+    let flags: u8 = frame.format
+    let data: [u8] = frame.data
+    var skip: i64 = 0
+    var unsynced: bool = frame.all_unsynced
+    match frame.version
+        V23 =>
+            if (flags & (V23_COMPRESSED | V23_ENCRYPTED)) != 0
+                return Ok(())
+            if (flags & V23_GROUPED) != 0
+                skip += GROUP_ID_LEN
+        V24 =>
+            if (flags & (V24_COMPRESSED | V24_ENCRYPTED)) != 0
+                return Ok(())
+            if (flags & V24_GROUPED) != 0
+                skip += GROUP_ID_LEN
+            if (flags & V24_DATA_LEN) != 0
+                skip += DATA_LEN_LEN
+            if (flags & V24_UNSYNC) != 0
+                unsynced = true
+    if skip > data.len
+        return Err(TagError.Truncated)
+    let payload: [u8] = data[skip..data.len]
+    if unsynced
+        let plain: Vec<u8> = resync(payload)
+        tags.fill(field, decode_text(span_from_vec<u8>(@plain))?)
+    else
+        tags.fill(field, decode_text(payload)?)
+    Ok(())
+
+# The field a frame `id` names, or None for a frame read past.
+fn field_of_frame(id: StrView) -> Option<Field>
+    match id
+        "TIT2" => Some(Field.Title)
+        "TPE1" => Some(Field.Artist)
+        "TALB" => Some(Field.Album)
+        "TRCK" => Some(Field.Track)
+        _ => None
+
+# True for four of A-Z and 0-9; padding, or anything else, ends the frames.
+fn is_frame_id(id: [u8]) -> bool
+    for b in id
+        if not ascii_is_upper(b) and not ascii_is_digit(b)
+            return false
+    true
+
+# The 28-bit syncsafe integer at `at`, four bytes of seven bits; None when
+# a byte has its top bit set. `bytes` holds four bytes at `at`.
+fn syncsafe(bytes: [u8], at: i64) -> Option<i64>
+    var n: i64 = 0
+    for i in 0..SYNCSAFE_LEN
+        let b: u8 = bytes[at + i]
+        if (b & 0x80) != 0
+            return None
+        n = (n << SYNCSAFE_BITS) | (b as i64)
+    Some(n)
+
+# `data` with unsynchronisation undone: the 0x00 after each 0xFF removed.
+fn resync(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(data.len)
+    var after_sync: bool = false
+    for b in data
+        if not (after_sync and b == 0)
+            out.push(b)
+        after_sync = b == SYNC_BYTE
+    out
+
+# A text frame's text as UTF-8: its first value, when 2.4 gives several.
+fn decode_text(data: [u8]) -> Result<String, TagError>
+    if data.len == 0
+        return Ok(string_new())
+    let text: [u8] = data[1..data.len]
+    let encoding: TextEncoding = match TextEncoding.from(data[0])
+        Some(e) => e
+        None => return Err(TagError.BadEncoding(data[0]))
+    match encoding
+        Latin1 => Ok(latin1_to_string(first_value(text)))
+        Utf8 => Ok(utf8_to_string(first_value(text)))
+        Utf16Be => Ok(utf16_text(text, ByteOrder.Big))
+        Utf16 => Ok(utf16_with_bom(text))
+
+# UTF-16 `text` after its byte order mark, as UTF-8. Without a mark it is
+# big-endian, as Unicode has it.
+fn utf16_with_bom(text: [u8]) -> String
+    if text.len < BOM_LEN
+        return utf16_text(text, ByteOrder.Big)
+    if text[0] == BOM_FIRST_LE and text[1] == BOM_FIRST_BE
+        return utf16_text(text[BOM_LEN..text.len], ByteOrder.Little)
+    if text[0] == BOM_FIRST_BE and text[1] == BOM_FIRST_LE
+        return utf16_text(text[BOM_LEN..text.len], ByteOrder.Big)
+    utf16_text(text, ByteOrder.Big)
+
+# `text` up to its first NUL.
+fn first_value(text: [u8]) -> [u8]
+    text[0..text.as_strview().find_byte(0)]
+
+# UTF-16 `text` up to its first NUL unit, as UTF-8. An odd last byte is
+# not a unit and is dropped.
+fn utf16_text(text: [u8], order: ByteOrder) -> String
+    var units: Vec<u16> = vec_with_cap<u16>(text.len / UTF16_UNIT_LEN)
+    for i in 0..(text.len / UTF16_UNIT_LEN)
+        let unit: u16 = match order
+            Big => endian_read_u16_be(text, i * UTF16_UNIT_LEN)
+            Little => endian_read_u16_le(text, i * UTF16_UNIT_LEN)
+        if unit == 0
+            break
+        units.push(unit)
+    utf16_to_string_lossy(span_from_vec<u16>(@units))
+
+# ISO-8859-1 `text` as UTF-8: each byte is the code point of its value.
+fn latin1_to_string(text: [u8]) -> String
+    var out: String = string_with_cap(text.len)
+    for b in text
+        out.push_char(b as u32)
+    out
+
+# UTF-8 `text` with each malformed sequence replaced by U+FFFD.
+fn utf8_to_string(text: [u8]) -> String
+    var out: String = string_with_cap(text.len)
+    var i: i64 = 0
+    while i < text.len
+        let unit: Utf8Unit = utf8_unit_at(text, i)
+        # A malformed byte comes back as a lone surrogate, which push_char
+        # writes as U+FFFD.
+        out.push_char(unit.cp)
+        i += unit.len
+    out
+
+# The number `text` starts with, as `3` in TRCK's `3/12`.
+fn track_number(text: StrView) -> Option<i64>
+    let digits: StrView = text.trim().split_digits().before
+    if digits.len == 0 or digits.len > MAX_TRACK_DIGITS
+        return None
+    digits.parse_i64()
+
+
+# ---------------------------------------------------------------- FLAC
+
+# Reads the VORBIS_COMMENT block among the metadata blocks of the FLAC
+# `stream`, which starts with its `fLaC`, into `tags`.
+fn read_flac_comments(stream: [u8], tags: @&Tags) -> Result<(), TagError>
+    var at: i64 = FLAC_MAGIC.len
+    loop
+        if stream.len - at < FLAC_BLOCK_HEADER_LEN
+            return Err(TagError.Truncated)
+        let head: u8 = stream[at]
+        # The block's length: 24 bits, big-endian, after its type byte.
+        let len: i64 = (endian_read_u32_be(stream, at) & FLAC_BLOCK_LEN_MASK) as i64
+        let body_at: i64 = at + FLAC_BLOCK_HEADER_LEN
+        if len > stream.len - body_at
+            return Err(TagError.Truncated)
+        if (head & FLAC_BLOCK_TYPE) == FLAC_VORBIS_COMMENT
+            return read_vorbis_comments(stream[body_at..(body_at + len)], tags)
+        if (head & FLAC_LAST_BLOCK) != 0
+            return Ok(())
+        at = body_at + len
+
+# Reads a VORBIS_COMMENT block, a vendor string and `KEY=value` comments,
+# each length-prefixed (little-endian), into `tags`. Keys match in any case.
+fn read_vorbis_comments(block: [u8], tags: @&Tags) -> Result<(), TagError>
+    var at: i64 = 0
+    vorbis_field(block, @&at)?            # the vendor string, not a tag
+    if block.len - at < VORBIS_LEN_LEN
+        return Err(TagError.Truncated)
+    let count: i64 = endian_read_u32_le(block, at) as i64
+    at += VORBIS_LEN_LEN
+    for _ in 0..count
+        let comment: StrView = vorbis_field(block, @&at)?.as_strview()
+        match comment.split_once('=')
+            Some(pair) =>
+                match field_of_vorbis_key(pair.before)
+                    Some(f) => tags.fill(f, utf8_to_string(pair.after.as_bytes()))
+                    None => pass
+            None => pass
+    Ok(())
+
+# The length-prefixed field at `*at` in `block`; moves `*at` past it.
+fn vorbis_field(block: [u8], at: @&i64) -> Result<[u8], TagError>
+    if block.len - *at < VORBIS_LEN_LEN
+        return Err(TagError.Truncated)
+    let len: i64 = endian_read_u32_le(block, *at) as i64
+    let start: i64 = *at + VORBIS_LEN_LEN
+    if len > block.len - start
+        return Err(TagError.Truncated)
+    *at = start + len
+    Ok(block[start..(start + len)])
+
+# The field a comment's `key` names, or None for a comment read past.
+fn field_of_vorbis_key(key: StrView) -> Option<Field>
+    for k in VORBIS_KEYS
+        if key.eq_ignore_ascii_case(k.key)
+            return Some(k.field)
+    None
+
+
+# ---------------------------------------------------------------- ID3v1
+
+# Reads the ID3v1 tag in the last 128 bytes of `bytes`, when there is one,
+# into `tags`.
+fn read_id3v1(bytes: [u8], tags: @&Tags)
+    if bytes.len < ID3V1_LEN
+        return
+    let tag: [u8] = bytes[(bytes.len - ID3V1_LEN)..bytes.len]
+    if not tag.as_strview().starts_with(ID3V1_MAGIC)
+        return
+    tags.fill(Field.Title, id3v1_text(tag, ID3V1_TITLE_AT))
+    tags.fill(Field.Artist, id3v1_text(tag, ID3V1_ARTIST_AT))
+    tags.fill(Field.Album, id3v1_text(tag, ID3V1_ALBUM_AT))
+    let has_track: bool = tag[ID3V1_TRACK_MARK_AT] == 0 and tag[ID3V1_TRACK_AT] != 0
+    if has_track and tags.track.is_none()
+        tags.track = Some(tag[ID3V1_TRACK_AT] as i64)
+
+# The 30-byte field at `at` of an ID3v1 `tag`, without its NUL or space
+# padding, as UTF-8.
+fn id3v1_text(tag: [u8], at: i64) -> String
+    let field: [u8] = first_value(tag[at..(at + ID3V1_FIELD_LEN)])
+    latin1_to_string(field.as_strview().trim_end().as_bytes())

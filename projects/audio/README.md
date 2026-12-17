@@ -44,6 +44,7 @@ fn to_output(file: [u8]) -> Result<Vec<i16>, ConvertError>
 | `audio.resample` | `Resampler.new(rate, channels)`, `push(input, @&out)`, `finish(@&out)` (or `flush(@&out)`, which keeps it); `ResampleError`; `OUTPUT_RATE`, `OUTPUT_CHANNELS` |
 | `audio.convert` | `decode_to_output(@&decoder) -> Result<Vec<i16>, ConvertError>`; `OutputReader.new(decoder)`, `read(out)`, `seek(frame)`, `frames()`: the same output a buffer at a time |
 | `audio.probe` | `open_decoder(bytes) -> Result<AnyDecoder, DecodeError>`: the decoder the stream's signature names; `AnyDecoder` is a `Decoder`, with `format_name()` |
+| `audio.tags` | `read_tags(bytes) -> Result<Tags, TagError>`: the title, artist, album and track number from a file's ID3v2, FLAC VORBIS_COMMENT and ID3v1 tags |
 | `audio.sample` | `SampleEncoding`, and each encoding's conversion to s16 |
 | `audio.filter` | `SincTable`, the resampler's kernel bank |
 | `audio.eq` | `Equaliser.new(settings)`, `set(settings)`, `apply(samples)`: Winamp's ten peaking bands and preamp on 48 kHz stereo s16, flat a bit-exact pass-through; `EqSettings` (`flat()`, `set_band`, `set_preamp`, `band`), `EqError`, `BAND_HZ` |
@@ -123,6 +124,27 @@ Decoding is in f64 to the s16 rule above. Two corners follow ISO 13818-3
 rather than FFmpeg: an MPEG-2 intensity position at its field's largest
 value is not intensity coded, and positions above 15 are legal.
 
+## Tags
+
+`read_tags` reads a whole file's tags without decoding any audio: every
+ID3v2.3 and ID3v2.4 tag at the front (TIT2, TPE1, TALB, TRCK), then, when
+a FLAC stream follows them, its VORBIS_COMMENT block (TITLE, ARTIST,
+ALBUM, TRACKNUMBER, keys in any case), then the ID3v1 tag in the last 128
+bytes. A field takes the first value found, so ID3v1 only fills in what
+the others leave out. A file with no tags gives `Tags` with every field
+`None`.
+
+ID3v2 text comes in each of its four encodings (ISO-8859-1, UTF-16 with a
+byte order mark, UTF-16BE, UTF-8) and goes out as UTF-8; a malformed
+sequence becomes U+FFFD, since the text is for showing. Unsynchronisation
+is undone for the whole tag (2.3) or a frame (2.4), extended headers,
+grouping bytes and 2.4's data length indicator are skipped, and
+compressed or encrypted frames are read past. A tag of another ID3v2
+version is skipped whole. Every size a tag declares is checked against
+what holds it: a frame past its tag, a tag past the file, or a comment
+past its block is `Truncated`; a size that is not syncsafe is
+`BadHeader`; a text encoding ID3v2 does not define is `BadEncoding`.
+
 ## Resampling
 
 A polyphase windowed-sinc resampler: a Kaiser-windowed (beta 9) sinc
@@ -141,8 +163,10 @@ and `finish` brings the output to `ceil(frames * 48000 / rate)` frames.
 ./rz fuzz audio wav         # a fuzz campaign against the WAV parser
 ./rz fuzz audio flac        # ... and against the FLAC decoder
 ./rz fuzz audio mp3         # ... and against the MP3 decoder
+./rz fuzz audio tags        # ... and against the tag reader
 python3 projects/audio/tools/make_fixtures.py        # regenerate the WAV fixtures
 python3 projects/audio/tools/make_flac_fixtures.py   # ... and the FLAC ones (needs libFLAC)
+python3 projects/audio/tools/make_tag_fixtures.py    # ... and the tag ones
 ```
 
 The MP3 tables and fixtures need sources plain python3 lacks; each tool's
