@@ -1,0 +1,181 @@
+# WebSocket frames and the opening handshake (RFC 6455).
+#
+# Client frames are masked. A server frame with the mask bit set is refused:
+# the peer is not a server. Lengths above MAX_PAYLOAD are refused before a
+# buffer is grown to them.
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.sha1 { sha1_plain }
+
+# The largest payload this client accepts. A chat is far smaller.
+pub const MAX_PAYLOAD: i64 = 262144
+
+const OP_CONTINUATION: u8 = 0
+const OP_TEXT: u8 = 1
+const OP_BINARY: u8 = 2
+const OP_CLOSE: u8 = 8
+const OP_PING: u8 = 9
+const OP_PONG: u8 = 10
+
+const GUID: StrView = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# Why a frame was refused.
+pub enum FrameError
+    Masked
+    Reserved
+    TooBig
+    Fragment
+    Encode
+
+# One complete server frame. `payload` is a copy of its data bytes.
+pub struct Frame
+    opcode: u8
+    fin: bool
+    payload: Vec<u8>
+
+# `key` is the Sec-WebSocket-Key the client sent. The accept value is
+# base64(sha1(key + the GUID)).
+pub fn accept_value(key: StrView) -> String
+    var material: String = string_from(key)
+    material.push_str(GUID)
+    let digest: [20]u8 = sha1_plain(span_from_ptr<u8>(material.as_ptr(), material.len()))
+    base64_encode(span_from_ptr<u8>(@digest[0], 20), Alphabet.Standard)
+
+# A masked client frame. `mask` is four random bytes.
+pub fn client_frame(opcode: u8, payload: [u8], mask: [4]u8) -> Result<Vec<u8>, FrameError>
+    if payload.len > MAX_PAYLOAD
+        return Err(FrameError.TooBig)
+    var header: i64 = 6
+    if payload.len >= 126
+        header = 8
+    if payload.len >= 65536
+        header = 14
+    var out: Vec<u8> = vec_with_cap<u8>(header + payload.len)
+    out.push(0x80 | opcode)
+    if payload.len < 126
+        out.push(0x80 | (payload.len as u8))
+    else if payload.len < 65536
+        out.push(0x80 | 126)
+        out.push(((payload.len >> 8) & 255) as u8)
+        out.push((payload.len & 255) as u8)
+    else
+        out.push(0x80 | 127)
+        var shift: i64 = 56
+        while shift >= 0
+            out.push(((payload.len >> shift) & 255) as u8)
+            shift -= 8
+    var m: i64 = 0
+    while m < 4
+        out.push(mask[m])
+        m += 1
+    var i: i64 = 0
+    while i < payload.len
+        let mixed: u8 = payload[i] ^ mask[i & 3]
+        out.push(mixed)
+        i += 1
+    Ok(out)
+
+# A server frame at the front of `buf`, or None when more bytes are needed.
+# The mask bit, a reserved bit, or a length above MAX_PAYLOAD is an error
+# and consumes nothing.
+pub fn try_server_frame(buf: [u8]) -> Result<Option<Frame>, FrameError>
+    if buf.len < 2
+        return Ok(None)
+    let b0: u8 = buf[0]
+    let b1: u8 = buf[1]
+    if (b0 & 0x70) != 0
+        return Err(FrameError.Reserved)
+    if (b1 & 0x80) != 0
+        return Err(FrameError.Masked)
+    let opcode: u8 = b0 & 0x0f
+    let fin: bool = (b0 & 0x80) != 0
+    if not known_opcode(opcode)
+        return Err(FrameError.Reserved)
+    let llen: u8 = b1 & 0x7f
+    var header: i64 = 2
+    var payload_len: i64 = llen as i64
+    if llen == 126
+        if buf.len < 4
+            return Ok(None)
+        payload_len = ((buf[2] as i64) * 256) + (buf[3] as i64)
+        if payload_len < 126
+            return Err(FrameError.Fragment)
+        header = 4
+    else if llen == 127
+        if buf.len < 10
+            return Ok(None)
+        payload_len = wide_len(buf)
+        if payload_len < 0
+            return Err(FrameError.TooBig)
+        if payload_len < 65536
+            return Err(FrameError.Fragment)
+        header = 10
+    if payload_len > MAX_PAYLOAD
+        return Err(FrameError.TooBig)
+    if opcode >= OP_CLOSE and (not fin or payload_len > 125)
+        return Err(FrameError.Fragment)
+    let total: i64 = header + payload_len
+    if buf.len < total
+        return Ok(None)
+    var payload: Vec<u8> = vec_with_cap<u8>(payload_len)
+    var i: i64 = 0
+    while i < payload_len
+        payload.push(buf[header + i])
+        i += 1
+    Ok(Some(Frame { opcode: opcode, fin: fin, payload: payload }))
+
+fn known_opcode(opcode: u8) -> bool
+    opcode == OP_CONTINUATION or opcode == OP_TEXT or opcode == OP_BINARY or opcode == OP_CLOSE or opcode == OP_PING or opcode == OP_PONG
+
+# The 64-bit length, or -1 when it does not fit in the bytes this client allows.
+fn wide_len(buf: [u8]) -> i64
+    if buf[2] != 0 or buf[3] != 0 or buf[4] != 0 or buf[5] != 0
+        return -1
+    var len: i64 = (buf[6] as i64) * 16777216
+    len = len + ((buf[7] as i64) * 65536)
+    len = len + ((buf[8] as i64) * 256)
+    len + (buf[9] as i64)
+
+# How many bytes `frame` occupied at the front of the buffer it was parsed from.
+pub fn frame_size(frame: @Frame) -> i64
+    var header: i64 = 2
+    if frame.payload.len >= 126
+        header = 4
+    if frame.payload.len >= 65536
+        header = 10
+    header + frame.payload.len
+
+# True for a text or continuation opcode.
+pub fn is_data(opcode: u8) -> bool
+    opcode == OP_TEXT or opcode == OP_CONTINUATION or opcode == OP_BINARY
+
+pub fn is_text(opcode: u8) -> bool
+    opcode == OP_TEXT
+
+pub fn is_continuation(opcode: u8) -> bool
+    opcode == OP_CONTINUATION
+
+pub fn is_close(opcode: u8) -> bool
+    opcode == OP_CLOSE
+
+pub fn is_ping(opcode: u8) -> bool
+    opcode == OP_PING
+
+pub fn is_pong(opcode: u8) -> bool
+    opcode == OP_PONG
+
+# `payload` as text. Invalid sequences are still passed through: the room
+# text is bytes, and a later JSON parse rejects what is not JSON.
+pub fn payload_text(frame: @Frame) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < frame.payload.len
+        out.push(frame.payload[i])
+        i += 1
+    out

@@ -1,0 +1,206 @@
+# HTTP/1.1 on a TLS stream: one POST, and the WebSocket upgrade.
+#
+# The upgrade stays on the same stream. A POST reads its body and the caller
+# drops the stream, which closes the socket.
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr, span_from_strview }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.tls13_stream { Read, TlsError, TlsStream, Write }
+
+import lib.error { RunError, connect_err, login_err, socket_err }
+import lib.frame { accept_value }
+
+const MAX_HEAD: i64 = 16384
+const MAX_BODY: i64 = 65536
+
+# A finished HTTP response. `body` is the entity, not the headers.
+pub struct HttpReply
+    status: i64
+    body: String
+
+# Bytes that arrived after the upgrade response's header.
+pub struct Upgrade
+    rest: Vec<u8>
+
+pub trait Post
+    fn post(self: @&Self, request: StrView) -> Result<HttpReply, RunError>
+
+# A POST with an optional bearer. The caller clears the result if it holds a secret.
+pub fn post_request(host: StrView, target: StrView, content_type: StrView, body: StrView, bearer: StrView) -> String
+    var out: String = string_from("POST ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    if not out.push_i64(body.len)
+        pass
+    out.push_str("\r\nConnection: close\r\n")
+    if bearer.len != 0
+        out.push_str("Authorization: Bearer ")
+        out.push_str(bearer)
+        out.push_str("\r\n")
+    out.push_str("\r\n")
+    out.push_str(body)
+    out
+
+# Write `request` and read one response, including its body.
+pub fn http_roundtrip<S: Read + Write>(conn: @&TlsStream<S>, request: StrView) -> Result<HttpReply, RunError>
+    match conn.write(span_from_strview(request))
+        Ok(_) => pass
+        Err(_) => return Err(connect_err("the request was not sent"))
+    read_reply(conn)
+
+fn read_reply<S: Read + Write>(conn: @&TlsStream<S>) -> Result<HttpReply, RunError>
+    let head: Head = read_head(conn)?
+    let n: i64 = match content_length(head.header.as_view())
+        Some(v) => v
+        None => return Err(login_err("the response had no length"))
+    if n < 0 or n > MAX_BODY
+        return Err(login_err("the response was too large"))
+    var body: Vec<u8> = head.rest
+    while body.len < n
+        let got: i64 = pull(conn, @&body, n)?
+        if got == 0
+            return Err(login_err("the response ended early"))
+    body.truncate(n)
+    Ok(HttpReply { status: head.status, body: string_from_bytes(span_from_ptr<u8>(body.as_ptr(), body.len)) })
+
+# The opening handshake. `target` carries the token and must not be logged.
+pub fn upgrade<S: Read + Write>(conn: @&TlsStream<S>, host: StrView, target: StrView) -> Result<Upgrade, RunError>
+    let key: String = ws_key()?
+    let request: String = upgrade_request(host, target, key.as_view())
+    match conn.write(span_from_strview(request.as_view()))
+        Ok(_) => pass
+        Err(_) => return Err(socket_err("the websocket handshake was not sent"))
+    let head: Head = read_head(conn)?
+    if head.status != 101
+        return Err(socket_err("the websocket upgrade was refused"))
+    let want: String = accept_value(key.as_view())
+    match header_value(head.header.as_view(), "sec-websocket-accept")
+        Some(got) =>
+            if not got.eq(want.as_view())
+                return Err(socket_err("the websocket accept value was wrong"))
+        None => return Err(socket_err("the websocket accept value was missing"))
+    Ok(Upgrade { rest: head.rest })
+
+fn upgrade_request(host: StrView, target: StrView, key: StrView) -> String
+    var out: String = string_from("GET ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    out.push_str(key)
+    out.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    out
+
+fn ws_key() -> Result<String, RunError>
+    var buf: [16]u8
+    match random_fill(span_from_ptr<u8>(@buf[0], 16))
+        Ok(_) => pass
+        Err(_) => return Err(socket_err("the handshake could not draw random bytes"))
+    Ok(base64_encode(span_from_ptr<u8>(@buf[0], 16), Alphabet.Standard))
+
+struct Head
+    status: i64
+    header: String
+    rest: Vec<u8>
+
+fn read_head<S: Read + Write>(conn: @&TlsStream<S>) -> Result<Head, RunError>
+    var buf: Vec<u8> = vec_new<u8>()
+    loop
+        let end: i64 = header_end(@buf)
+        if end >= 0
+            return split_head(@buf, end)
+        if buf.len >= MAX_HEAD
+            return Err(socket_err("the response header was too large"))
+        let got: i64 = pull(conn, @&buf, MAX_HEAD)?
+        if got == 0
+            return Err(socket_err("the response ended during the header"))
+
+fn split_head(buf: @Vec<u8>, end: i64) -> Result<Head, RunError>
+    let header: String = string_from_bytes(span_from_ptr<u8>(buf.as_ptr(), end))
+    let status: i64 = match status_code(header.as_view())
+        Some(n) => n
+        None => return Err(socket_err("the response status was missing"))
+    var rest: Vec<u8> = vec_with_cap<u8>(buf.len - end)
+    var i: i64 = end
+    while i < buf.len
+        rest.push(buf[i])
+        i += 1
+    Ok(Head { status: status, header: header, rest: rest })
+
+fn pull<S: Read + Write>(conn: @&TlsStream<S>, buf: @&Vec<u8>, cap: i64) -> Result<i64, RunError>
+    if buf.len >= cap
+        return Ok(0)
+    var tmp: [4096]u8
+    let n: i64 = match conn.read(@tmp)
+        Ok(k) => k
+        Err(e) => return Err(read_failed(e))
+    var i: i64 = 0
+    let room: i64 = cap - buf.len
+    var take: i64 = n
+    if take > room
+        take = room
+    while i < take
+        buf.push(tmp[i])
+        i += 1
+    Ok(n)
+
+fn read_failed(e: TlsError) -> RunError
+    match e
+        TlsError.Io(_) => socket_err("the socket failed")
+        _ =>
+            let why: String = e.describe()
+            socket_err(why.as_view())
+
+fn header_end(buf: @Vec<u8>) -> i64
+    var i: i64 = 0
+    while i + 3 < buf.len
+        if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10
+            return i + 4
+        i += 1
+    -1
+
+fn status_code(header: StrView) -> Option<i64>
+    let sp: i64 = header.find_byte(' ')
+    if sp >= header.len
+        return None
+    let rest: StrView = header.skip(sp + 1)
+    let end: i64 = rest.find_byte(' ')
+    let token: StrView = if end < rest.len then rest.take(end) else rest
+    token.parse_i64()
+
+fn content_length(header: StrView) -> Option<i64>
+    match header_value(header, "content-length")
+        Some(v) => v.parse_i64()
+        None => None
+
+fn header_value(header: StrView, name: StrView) -> Option<StrView>
+    var rest: StrView = header
+    loop
+        let nl: i64 = rest.find("\r\n")
+        if nl >= rest.len
+            return None
+        let line: StrView = rest.take(nl)
+        rest = rest.skip(nl + 2)
+        if line.len == 0
+            return None
+        let colon: i64 = line.find_byte(':')
+        if colon < line.len
+            let key: StrView = line.take(colon).trim()
+            if key.eq_ignore_ascii_case(name)
+                return Some(line.skip(colon + 1).trim())
+
+# A 200 or 201 response. Anything else is a failed login step.
+pub fn require_ok(reply: HttpReply) -> Result<String, RunError>
+    if reply.status == 200 or reply.status == 201
+        return Ok(reply.body)
+    Err(login_err("the login request was refused"))

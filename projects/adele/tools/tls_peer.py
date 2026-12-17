@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# A TLS 1.3 peer for `adele agent`.
+#
+# `--role room` answers the host-token exchange and one room websocket.
+# `--role trap` records any TCP connection and speaks nothing else: the
+# agent is never given this port, so a hit is a request to a second host.
+# `--bridge PORT` splices stdin and stdout onto 127.0.0.1:PORT, which is
+# what a QEMU guestfwd process can run.
+#
+# The access token is written only to ws_target in the directory. Nothing
+# on stdout or stderr includes it.
+
+import hashlib
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+SENTENCE = "The harbour bell rings at noon."
+REPLY = "The bell was heard."
+MINTED = "aht_minted_for_test"
+SHORT = "short-lived-test-token"
+DEADLINE_S = 180
+
+
+def arg(name, default):
+    argv = sys.argv
+    if name in argv:
+        at = argv.index(name)
+        if at + 1 < len(argv):
+            return argv[at + 1]
+    return default
+
+
+def write_file(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def append_file(path, text):
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def ensure_cert(directory):
+    cert = os.path.join(directory, "cert.pem")
+    key = os.path.join(directory, "key.pem")
+    if os.path.isfile(cert) and os.path.isfile(key):
+        return cert, key
+    subprocess.check_call(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", key, "-out", cert,
+            "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return cert, key
+
+
+def header(head, name):
+    want = name.lower()
+    for line in head.split("\r\n")[1:]:
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip().lower() == want:
+            return value.strip()
+    return ""
+
+
+def content_length(head):
+    raw = header(head, "content-length")
+    if raw == "":
+        return 0
+    return int(raw)
+
+
+def read_http(conn):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        data += chunk
+        if len(data) > 65536:
+            return None
+    head_b, rest = data.split(b"\r\n\r\n", 1)
+    head = head_b.decode("latin1")
+    need = content_length(head)
+    while len(rest) < need:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return head, rest[:need], rest[need:]
+
+
+def send_http(conn, status, reason, body, extra):
+    raw = body.encode("utf-8")
+    lines = [
+        "HTTP/1.1 %d %s" % (status, reason),
+        "Content-Length: %d" % len(raw),
+        "Connection: close",
+    ]
+    if extra:
+        lines.append(extra)
+    conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + raw)
+
+
+def accept_value(key):
+    digest = hashlib.sha1(key.encode("ascii") + GUID).digest()
+    import base64
+    return base64.b64encode(digest).decode("ascii")
+
+
+def server_frame(opcode, payload):
+    n = len(payload)
+    if n < 126:
+        header = bytes([0x80 | opcode, n])
+    elif n < 65536:
+        header = bytes([0x80 | opcode, 126, (n >> 8) & 0xFF, n & 0xFF])
+    else:
+        header = bytes([0x80 | opcode, 127]) + n.to_bytes(8, "big")
+    return header + payload
+
+
+def take_frames(buf):
+    frames = []
+    i = 0
+    while i + 2 <= len(buf):
+        b0 = buf[i]
+        b1 = buf[i + 1]
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        n = b1 & 0x7F
+        h = 2
+        if n == 126:
+            if i + 4 > len(buf):
+                break
+            n = int.from_bytes(buf[i + 2:i + 4], "big")
+            h = 4
+        elif n == 127:
+            if i + 10 > len(buf):
+                break
+            n = int.from_bytes(buf[i + 2:i + 10], "big")
+            h = 10
+        if masked:
+            if i + h + 4 > len(buf):
+                break
+            mask = buf[i + h:i + h + 4]
+            h += 4
+        else:
+            mask = b""
+        if n < 0 or i + h + n > len(buf):
+            break
+        payload = buf[i + h:i + h + n]
+        if masked:
+            payload = bytes(payload[j] ^ mask[j % 4] for j in range(len(payload)))
+        frames.append((opcode, payload))
+        i += h + n
+    return frames, buf[i:]
+
+
+def chat_message(payload):
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    if value.get("type") != "chat":
+        return None
+    message = value.get("message")
+    if isinstance(message, str):
+        return message
+    return None
+
+
+def do_websocket(conn, head, target, directory, sentence):
+    write_file(os.path.join(directory, "ws_target"), target)
+    key = header(head, "sec-websocket-key")
+    accept = accept_value(key)
+    preface = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n"
+        "\r\n" % accept
+    )
+    conn.sendall(preface.encode("ascii"))
+    body = json.dumps({
+        "type": "chat",
+        "message": sentence,
+        "sender": "Browser",
+        "sender_type": "user",
+        "from": "browser-1",
+        "askClaude": True,
+    }).encode("utf-8")
+    conn.sendall(server_frame(1, body))
+    conn.settimeout(45)
+    pending = b""
+    frames_path = os.path.join(directory, "frames")
+    message_path = os.path.join(directory, "room_message")
+    while True:
+        try:
+            chunk = conn.recv(4096)
+        except socket.timeout:
+            return False
+        if not chunk:
+            return False
+        pending += chunk
+        frames, pending = take_frames(pending)
+        for opcode, payload in frames:
+            append_file(frames_path, payload.decode("utf-8", "replace") + "\n")
+            if opcode == 0x9:
+                conn.sendall(server_frame(0xA, payload))
+            if opcode == 0x1:
+                message = chat_message(payload)
+                if message is not None:
+                    write_file(message_path, message)
+                    conn.sendall(server_frame(0x8, b""))
+                    return True
+    return False
+
+
+def handle(conn, directory, sentence, minted, short):
+    parsed = read_http(conn)
+    if parsed is None:
+        return False
+    head, body, _extra = parsed
+    line = head.split("\r\n", 1)[0]
+    parts = line.split(" ")
+    if len(parts) < 2:
+        return False
+    method = parts[0]
+    target = parts[1]
+    path = target.split("?", 1)[0]
+    if method == "GET" and path.startswith("/ws/"):
+        return do_websocket(conn, head, target, directory, sentence)
+    if method == "POST" and path.startswith("/oauth/token"):
+        send_http(conn, 200, "OK",
+                  '{"access_token":"%s","token_type":"Bearer"}' % short, "")
+        return False
+    if method == "POST" and path.startswith("/api/host-tokens"):
+        write_file(os.path.join(directory, "mint_body"), body.decode("utf-8", "replace"))
+        send_http(conn, 201, "Created", '{"token":"%s"}' % minted, "")
+        return False
+    if method == "POST" and path.startswith("/oauth/revoke_token"):
+        send_http(conn, 200, "OK", "{}", "")
+        return False
+    send_http(conn, 404, "Not Found", "{}", "")
+    return False
+
+
+def listen(directory):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+    write_file(os.path.join(directory, "port"), "%d\n" % port)
+    sys.stdout.write("ready\n")
+    sys.stdout.flush()
+    return sock
+
+
+def serve_room(directory, sentence, minted, short, deadline_s):
+    cert, key = ensure_cert(directory)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    sock = listen(directory)
+    deadline = time.time() + deadline_s
+    done = False
+    try:
+        while not done and time.time() < deadline:
+            sock.settimeout(0.5)
+            try:
+                raw, _addr = sock.accept()
+            except socket.timeout:
+                continue
+            try:
+                tls = ctx.wrap_socket(raw, server_side=True)
+            except ssl.SSLError:
+                raw.close()
+                continue
+            try:
+                done = handle(tls, directory, sentence, minted, short)
+            finally:
+                try:
+                    tls.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                tls.close()
+    finally:
+        sock.close()
+
+
+def serve_trap(directory):
+    sock = listen(directory)
+    deadline = time.time() + DEADLINE_S
+    try:
+        while time.time() < deadline:
+            sock.settimeout(0.5)
+            try:
+                raw, _addr = sock.accept()
+            except socket.timeout:
+                continue
+            append_file(os.path.join(directory, "trap_hit"), "hit\n")
+            raw.close()
+    finally:
+        sock.close()
+
+
+def bridge(port):
+    remote = socket.create_connection(("127.0.0.1", port))
+    import fcntl
+    import select
+    local = sys.stdin.fileno()
+    out = sys.stdout.buffer
+    for fd in (local, remote.fileno()):
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    while True:
+        ready, _w, _x = select.select([local, remote], [], [], 30)
+        if not ready:
+            continue
+        if local in ready:
+            data = os.read(local, 65536)
+            if not data:
+                break
+            remote.sendall(data)
+        if remote in ready:
+            data = remote.recv(65536)
+            if not data:
+                break
+            out.write(data)
+            out.flush()
+    remote.close()
+
+
+def main():
+    bridge_port = arg("--bridge", "")
+    if bridge_port != "":
+        bridge(int(bridge_port))
+        return 0
+    directory = arg("--dir", "")
+    if directory == "":
+        sys.stderr.write("tls peer: --dir is required\n")
+        return 2
+    os.makedirs(directory, exist_ok=True)
+    role = arg("--role", "room")
+    if role == "trap":
+        serve_trap(directory)
+        return 0
+    sentence = arg("--sentence", SENTENCE)
+    minted = arg("--minted", MINTED)
+    short = arg("--short", SHORT)
+    raw_deadline = arg("--deadline", "")
+    deadline_s = DEADLINE_S if raw_deadline == "" else int(raw_deadline)
+    serve_room(directory, sentence, minted, short, deadline_s)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write("tls peer: %s\n" % type(exc).__name__)
+        sys.exit(1)
