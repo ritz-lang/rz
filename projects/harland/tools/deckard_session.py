@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive /bin/deckard in a Harland shell over the serial console.
 
-    deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT BARE SRC -- QEMU_ARGV...
+    deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT AUTH_PORT BARE SRC -- QEMU_ARGV...
 
 Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt and netd's
 DHCP lease, then clones BARE, which `git http-backend` serves on the host's
@@ -9,7 +9,11 @@ DHCP lease, then clones BARE, which `git http-backend` serves on the host's
 and over TLS at TLS_PORT, whose leaf names only git.corp.test. The guest
 dials git.corp.test, a name only its resolver knows (the boot script's DNS
 fixture through resolvd); OTHER_PORT is a TLS server whose leaf names
-another host. The reference is git's own clone of the same server. Every
+another host. AUTH_PORT serves BARE over HTTP behind Basic auth for the
+user `boot` and the password in $DECKARD_AUTH_SECRET; CA_PORT also serves
+`credential-answer`, a helper's answer naming them. The reference is git's
+own clone of the same server, and git's own words for a refused login.
+Every
 command ends `; echo $?`, so each check reads deckard's exit code as well
 as what it printed:
 
@@ -25,6 +29,13 @@ as what it printed:
   add, commit, push over https             as over http
   clone from a leaf for another name       128, the host dialled named
   clone from a name with no address        128, the name named
+  clone behind Basic auth, no credential   git's words with no prompt, 128
+  clone with a wrong password in the URL   git's refusal, 128
+  clone with the password in the URL,      0; ~/.git-credentials is the line
+    credential.helper store                git credential-store writes
+  clone with no userinfo, the same helper  0: the store supplies the login
+  clone with a helper program              0: the platform's shell runs it
+  the serial log                           the password only where typed
 
 The guest's author is the user.name and user.email of its own gitconfig.
 
@@ -56,6 +67,8 @@ DOC = "projects/deckard/docs/DESIGN.md"
 GUEST_NAME = "Harland Guest"
 GUEST_EMAIL = "guest@harland.example"
 GUEST_IDENT = f"{GUEST_NAME} <{GUEST_EMAIL}>"
+AUTH_USER = "boot"
+AUTH_SECRET_ENV = "DECKARD_AUTH_SECRET"
 COMMIT_LINE = re.compile(r"^commit ([0-9a-f]{40})\b")
 GIT_ENV = {
     **os.environ,
@@ -213,8 +226,87 @@ def git_refused_push(work: str, http_port: int) -> tuple[int, list[str]]:
     return push.returncode, _shown(push.stderr.replace(f"127.0.0.1:{http_port}", f"{HOST}:{http_port}"))
 
 
-def deckard_checks(run, verdict, ports: tuple[int, int, int], bare: str, src: str, work: str) -> None:
-    http_port, tls_port, other_port, ca_port = ports
+def git_auth_refusal(url: str, auth_port: int) -> tuple[int, str]:
+    """git's exit code and last word cloning `url` from the Basic server with
+    no prompt, the host named as the guest names it."""
+    env = {k: v for k, v in GIT_ENV.items() if k not in ("GIT_ASKPASS", "SSH_ASKPASS")}
+    clone = subprocess.run(["git", "-c", "credential.helper=", "-c", "core.askPass=", "clone", url,
+                            tempfile.mkdtemp(prefix="rz_deckard_denied_")],
+                           env={**env, "GIT_TERMINAL_PROMPT": "0"}, capture_output=True, text=True)
+    said = _shown(clone.stderr.replace(f"127.0.0.1:{auth_port}", f"{HOST}:{auth_port}"))
+    return clone.returncode, said[-1] if said else ""
+
+
+def git_stored_line_sha256(auth_port: int, secret: str, work: str) -> str:
+    """The SHA-256 of the file `git credential-store` writes for boot's login
+    to the Basic server, as the guest names it."""
+    path = os.path.join(work, "git-credentials")
+    subprocess.run(["git", "credential-store", f"--file={path}", "store"], env=GIT_ENV, check=True,
+                   input=f"protocol=http\nhost={HOST}:{auth_port}\nusername={AUTH_USER}\npassword={secret}\n\n",
+                   text=True, capture_output=True)
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def credential_checks(run, verdict, auth_port: int, ca_port: int, bare: str, work: str) -> None:
+    """Clones from the server behind Basic auth: refused as git refuses them,
+    then a login from the URL that the built-in store keeps and later
+    supplies, then one a helper program supplies through the platform's
+    shell."""
+    secret = os.environ[AUTH_SECRET_ENV]
+    head = git("-C", bare, "rev-parse", "--short=7", "refs/heads/main").strip()
+    site = f"http://{HOST}:{auth_port}"
+
+    def cloned(path: str, what: str) -> None:
+        run(f"deckard -C {path} log --oneline --max-count=1; echo $?",
+            f"{what}: the clone holds the served main",
+            lambda ls: len(ls) >= 2 and ls[-2].startswith(head) and ls[-1] == "0")
+
+    for userinfo, name, what in (("", "anonymous", "no credential"),
+                                 (f"{AUTH_USER}:wrong@", "denied", "a wrong password")):
+        rc, said = git_auth_refusal(f"http://{userinfo}127.0.0.1:{auth_port}/repo.git", auth_port)
+        verdict(rc == 128 and said.startswith("fatal: "), f"basic auth, {what}: host git refuses it (128)", said)
+        run(f"deckard clone http://{userinfo}{HOST}:{auth_port}/repo.git /tmp/{name}; echo $?",
+            f"basic auth, {what}: deckard refuses it in git's words and exit code",
+            lambda ls, said=said, rc=rc: _ends(ls, [said, str(rc)]))
+
+    run("export HOME=/tmp; echo $?", "HOME set", lambda ls: _ends(ls, ["0"]))
+    run("deckard config --file /tmp/gitconfig --set credential.helper store; echo $?",
+        "credential.helper store set", lambda ls: _ends(ls, ["0"]))
+    run(f"deckard clone http://{AUTH_USER}:{secret}@{HOST}:{auth_port}/repo.git /tmp/token; echo $?",
+        "basic auth, the password in the URL: deckard clone exits 0", lambda ls: _ends(ls, ["0"]))
+    cloned("/tmp/token", "basic auth, the password in the URL")
+    stored = git_stored_line_sha256(auth_port, secret, work)
+    run("sha256sum /tmp/.git-credentials",
+        "credential.helper store: ~/.git-credentials is the line git credential-store writes",
+        lambda ls: _ends(ls, [f"{stored}  /tmp/.git-credentials"]))
+    run(f"deckard clone {site}/repo.git /tmp/stored; echo $?",
+        "credential.helper store: a clone with no userinfo gets the stored login", lambda ls: _ends(ls, ["0"]))
+    cloned("/tmp/stored", "credential.helper store")
+
+    run(f"grab -s -o /tmp/credential-answer http://{HOST}:{ca_port}/credential-answer; echo $?",
+        "a helper program's answer is fetched over http", lambda ls: _ends(ls, ["0"]))
+    run('deckard config --file /tmp/gitconfig --set credential.helper "!cat /tmp/credential-answer; true"; echo $?',
+        "credential.helper set to a shell command line", lambda ls: _ends(ls, ["0"]))
+    run(f"deckard clone {site}/repo.git /tmp/program; echo $?",
+        "a helper program run by the platform's shell supplies the login", lambda ls: _ends(ls, ["0"]))
+    cloned("/tmp/program", "a helper program")
+    run("deckard config --file /tmp/gitconfig --unset credential.helper; echo $?",
+        "credential.helper unset", lambda ls: _ends(ls, ["0"]))
+
+
+def secret_only_where_typed(verdict, log_path: str) -> None:
+    """The password reaches the serial log only in the command typed with it."""
+    secret = os.environ[AUTH_SECRET_ENV].encode()
+    typed = f"deckard clone http://{AUTH_USER}:".encode()
+    with open(log_path, "rb") as f:
+        leaked = [ln for ln in f.read().split(b"\n") if secret in ln and typed not in ln]
+    verdict(leaked == [], "the password is on the serial log only where it was typed",
+            f"{len(leaked)} other line(s) carry it")
+
+
+def deckard_checks(run, verdict, ports: tuple[int, ...], bare: str, src: str, work: str) -> None:
+    http_port, tls_port, other_port, ca_port, auth_port = ports
     reference = os.path.join(work, "reference")
     git("clone", "-q", f"http://127.0.0.1:{http_port}/repo.git", reference)
     want = manifest(reference)
@@ -306,20 +398,21 @@ def deckard_checks(run, verdict, ports: tuple[int, int, int], bare: str, src: st
     run(f"deckard clone https://{UNRESOLVABLE}:{tls_port}/repo.git /tmp/nowhere; echo $?",
         "clone from a name with no address is refused naming it (128)",
         lambda ls: _ends(ls, [f"fatal: cannot resolve '{UNRESOLVABLE}': no address for this host", "128"]))
-    run("stat -c %N /tmp/elsewhere /tmp/nowhere; echo $?",
+    credential_checks(run, verdict, auth_port, ca_port, bare, work)
+    run("stat -c %N /tmp/elsewhere /tmp/nowhere /tmp/anonymous /tmp/denied; echo $?",
         "the refused clones leave no directory",
         lambda ls: ls[-1] != "0" and not any(l.startswith("'/tmp/") for l in ls))
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 10 or argv[8] != "--":
-        print("usage: deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT BARE SRC -- QEMU_ARGV...",
-              file=sys.stderr)
+    if len(argv) < 11 or argv[9] != "--" or AUTH_SECRET_ENV not in os.environ:
+        print("usage: DECKARD_AUTH_SECRET=... deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT"
+              " CA_PORT AUTH_PORT BARE SRC -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout = argv[0], float(argv[1])
-    ports = (int(argv[2]), int(argv[3]), int(argv[4]), int(argv[5]))
-    bare, src = argv[6], argv[7]
-    qemu = argv[9:]
+    ports = tuple(int(port) for port in argv[2:7])
+    bare, src = argv[7], argv[8]
+    qemu = argv[10:]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
     sock_dir = tempfile.mkdtemp(prefix="rz_deckard_", dir=os.environ.get("SOCK_DIR", "/tmp"))
@@ -380,6 +473,7 @@ def main(argv: list[str]) -> int:
 
             deckard_checks(run, verdict, ports, bare, src, work)
 
+            secret_only_where_typed(verdict, log_path)
             con.type_line("exit")
             tail = con.drain(timeout)
             try:
