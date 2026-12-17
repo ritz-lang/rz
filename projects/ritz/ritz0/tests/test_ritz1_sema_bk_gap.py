@@ -88,6 +88,8 @@ fn main() -> i32
         (w, 1)
     else
         (V, 2)
+    let u = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, V)
+    let (z0, z1, z2, z3, z4, z5, z6, z7, z8, z9, z10) = u
 """
 
 # One `if` per shape.  Both programs have every one: `KS[1]` of a `const [N]bool`
@@ -107,6 +109,8 @@ CONDITIONS = [
     "s.x",              # a struct element's field
     "g",                # `let (g, h) = n.0`, an element that is a tuple
     "c",                # an `if` of tuples: its first arm's, whose `w` is its own
+    "u.10",             # a tuple of any arity, each element judged
+    "z10",              # ...and destructured
 ]
 
 

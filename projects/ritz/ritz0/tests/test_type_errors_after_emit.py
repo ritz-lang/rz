@@ -294,6 +294,10 @@ FN_SLOT_REFUSED = {
                           "fn f(a: P) -> i32\n    0\n\n"
                           "fn main() -> i32\n    let h: fn(Q) -> i32 = f\n    0\n"),
                          11, 5, "cannot initialize fn(Q) -> i32 with fn(P) -> i32"),
+    # A param of five pointer levels is judged as one of two.
+    "let_five_levels": (("fn f(a: *****i32) -> i32\n    0\n\n"
+                         "fn main() -> i32\n    let h: fn(*****bool) -> i32 = f\n    0\n"),
+                        5, 5, "cannot initialize fn(*****bool) -> i32 with fn(*****i32) -> i32"),
     "let_fn_param": (("fn f(g: fn(i32) -> i32) -> i32\n    g(1)\n\n"
                       "fn main() -> i32\n    let h: fn(fn(i64, i32) -> i32) -> i32 = f\n    0\n"),
                      5, 5, ("cannot initialize fn(fn(i64, i32) -> i32) -> i32 with "
@@ -393,6 +397,8 @@ FN_SLOT_ACCEPTED = {
                         "fn pick() -> fn(i32) -> i32\n    if 1 > 2\n        return f\n    f\n\n"
                         "fn main() -> i32\n    var h: fn(i32) -> i32 = f\n    h = pick()\n"
                         "    let s = S { h: h }\n    call(s.h) - 1\n"),
+    "five_levels_fit": ("fn f(a: *****i32) -> i32\n    0\n\n"
+                        "fn main() -> i32\n    let h: fn(*****i32) -> i32 = f\n    0\n"),
     "unit_spelled_either_way": ("fn f(a: u64)\n    pass\n\n"
                                 "fn main() -> i32\n    let h: fn(u64) -> () = f\n    h(1)\n    0\n"),
     "lent_in_value_slot": ("fn f(a:& i32) -> i32\n    a\n\n"
