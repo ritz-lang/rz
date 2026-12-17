@@ -10365,9 +10365,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._evaluated_once = outer
         else:
             # The place (and its `deref_mut`), then `v`: LARB R61.
-            self._literal_into_slot(self._infer_ritz_type(target), value)
+            target_enum, target_slot = self._assign_target_types(stmt)
+            self._literal_into_slot(target_slot, value)
             ptr = place()
-            val = self._emit_into_array_slot(value, self._assign_slot(stmt))
+            val = self._emit_assign_value(stmt, target_enum, target_slot)
         self.builder.store(self._convert_type(val, ptr.type.pointee, value), ptr)
         return True
 
