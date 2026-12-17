@@ -1,0 +1,1184 @@
+# pool_walk: the blocks a pool's held states hold, walked in bounded,
+# resumable steps; the one invariant checker of pool_check and scrub
+# (docs/GOLIATH2_FORMAT.md sections 2, 3, 5 and 7)
+#
+# A walk goes copy by copy; in each copy the held states newest first, each
+# its chunk table, key table, tree (a node, then its children from the last
+# to the first, a leaf's items in key order) and intent log; then the copy's
+# bitmaps. In each copy it reads every node and file record against the Ref
+# that names it, and compares each bitmap with the blocks the states hold.
+# A block several states hold is visited once, by the newest. A walk
+# advances a bounded number of visits a step, and a WalkCursor, a position
+# in that order, lets a fresh walk over the same states continue it.
+# Whether a block is a newer state's is read from that state's tree, not
+# remembered, so a continued walk visits what the walk it continues had
+# left. The checks that span a copy (orphans, bitmaps against the blocks
+# held, damage records) are made by a walk that visited the whole copy.
+#
+# A state also holds its intent log's blocks (zil.ritz); the ones written
+# since the newest commit are not in its space map yet, and a mount holds
+# them, so the walk takes the bitmap with them held. A mount restores its
+# deferred frees from the runs each state holds (`state_runs`).
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_from_span, vec_zeroed }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.format { FormatError, BLOCK_SIZE }
+import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
+import goliath.record {
+    MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks, record_matches, orphan_key_decode
+}
+import goliath.inode { inode_key_decode, inode_decode }
+import goliath.damage { Damage, is_damage_key }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import goliath.chunk { ChunkItem }
+import goliath.chunk_map { ChunkMap, Striped, OneCopy, stripe_read, table_copy }
+import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
+import goliath.chunk_table { ChunkTable, chunk_table_open }
+import goliath.tree { NodeStore, NodeFault, StoreError, PlaceError, NODE_BLOCKS, gang_header_read }
+import goliath.gang { GangHeader, GangPiece }
+import goliath.zil_chain { LogWalk, log_walk }
+import goliath.zil_block { LogHead, log_head_key, log_head_decode }
+import goliath.tree_block { VerifiedNode }
+import goliath.node { NodeView }
+import goliath.pool_key { Sealer }
+import goliath.tree_body { BranchEntry, LeafEntry, key_order, decode_leaf_body, decode_branch_body }
+import goliath.pool { PoolError, POOL_TREE }
+import goliath.pool_read { node_verified }
+import goliath.pool_finding { Finding }
+
+# A step budget no walk reaches: the walk runs to its end.
+const UNBOUNDED: i64 = 9223372036854775807
+
+# The runs some states hold on one device, each once. A node already in
+# the set is not walked again: a state shares most of its tree with the one
+# before it.
+pub struct Held
+    runs: Vec<BlockRun>
+    starts: HashMapI64          # first block of each run, to its length
+    log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
+    unlinked: Vec<u64>          # inodes with no link, in the nodes walked
+    orphans: Vec<u64>           # objects the Orphan items walked name
+    damaged: Vec<Damage>        # the damage records walked
+    keys: Vec<u32>              # each key index a Ref walked names, once
+
+impl Held
+    pub fn new() -> Held
+        Held {
+            runs: vec_new<BlockRun>(),
+            starts: hashmap_i64_new(),
+            log_runs: vec_new<BlockRun>(),
+            unlinked: vec_new<u64>(),
+            orphans: vec_new<u64>(),
+            damaged: vec_new<Damage>(),
+            keys: vec_new<u32>(),
+        }
+
+    # True when a run starting at `block` is in the set.
+    pub fn has(self: @Held, block: i64) -> bool
+        self.starts.contains(block)
+
+    # Add the run; false when one starting there was already held.
+    fn add(self: @&Held, start: i64, count: i64) -> bool
+        if self.starts.contains(start)
+            return false
+        self.starts.insert(start, count)
+        self.runs.push(BlockRun { start: start, count: count })
+        true
+
+    # Add every run of `other` not held yet, log runs as such.
+    pub fn merge(self: @&Held, other: @Held)
+        for i in 0..other.runs.len()
+            self.add(other.runs[i].start, other.runs[i].count)
+        for i in 0..other.log_runs.len()
+            self.log_runs.push(other.log_runs[i])
+        for k in other.keys
+            self.note_key(k)
+
+    # Add the run, unless one starting there is held.
+    pub fn merge_run(self: @&Held, start: i64, count: i64)
+        self.add(start, count)
+
+    # Note the key index a Ref names; 0 names none.
+    fn note_key(self: @&Held, index: u32)
+        if index == 0
+            return
+        for k in self.keys
+            if k == index
+                return
+        self.keys.push(index)
+
+    # Add a block of the intent log.
+    fn add_log(self: @&Held, block: i64)
+        if self.add(block, 1)
+            self.log_runs.push(BlockRun { start: block, count: 1 })
+
+# What holding the block a Place names found.
+enum Hold
+    Seen                        # already held: walked before
+    Run                         # one run, now held
+    Gang(GangHeader)            # a gang, its header and every piece now held
+    Lost                        # a gang whose header does not verify, reported
+
+# Hold the `blocks`-block block `at` names in copy `d`: the run, or a
+# gang's header and each piece its header lists.
+fn hold_place<D: LabelDevice>(
+    store: @&OneCopy<D>,
+    d: i64,
+    at: Laddr,
+    blocks: i64,
+    findings: @&Vec<Finding>,
+    held: @&Held,
+) -> Hold
+    if not at.is_gang()
+        return if held.add(at.block as i64, blocks) then Hold.Run else Hold.Seen
+    if not held.add(at.base().block as i64, 1)
+        return Hold.Seen
+    match gang_header_read(store, 0, at, blocks as u64)
+        Ok(h) =>
+            for i in 0..h.pieces.len()
+                held.add(h.pieces[i].at.block as i64, h.pieces[i].blocks as i64)
+            Hold.Gang(h)
+        Err(why) =>
+            if store.owns(at)
+                match why
+                    PlaceError.Store(e) => findings.push(Finding.Unreadable(d, at, e))
+                    PlaceError.Gang(e) => findings.push(Finding.Gang(d, at, e))
+            Hold.Lost
+
+# The device a store fault names.
+fn device_fault(why: StoreError) -> DeviceError
+    match why
+        StoreError.OutOfRange => DeviceError.OutOfRange
+        StoreError.Io | StoreError.ReadOnly => DeviceError.Failed
+
+# Add to `all` each record of `found` it lacks: every device of a mirror
+# holds the same records, and each is one finding.
+fn damage_union(all: @&Vec<Damage>, found: @Vec<Damage>)
+    for i in 0..found.len()
+        var known: bool = false
+        for j in 0..all.len()
+            if all[j].ino == found[i].ino and all[j].index == found[i].index
+                known = true
+        if not known
+            all.push(found[i])
+
+# Why a walk cannot start, or continue from a cursor.
+pub enum WalkError
+    Pool(PoolError)             # the devices are not a pool a walk can read
+    NoState                     # no label or no state of the pool verifies
+    StateGone(u64)              # the cursor's state (its txg) is not one the pool holds
+    CopyGone(i64)               # the cursor's copy is not one the walk reads
+    SpotGone                    # the cursor's spot is not in its state as the copy reads now
+
+# Where in a walk's order the next visit is. A state's own blocks come
+# first, then its tree, then its intent log; a copy's bitmaps follow its
+# last state.
+pub enum Spot
+    Table                       # the state's chunk table
+    KeyTable                    # the state's key table
+    Root                        # the state's root node
+    Node(u8)                    # the node of this level whose subtree's lowest key is the cursor's
+    Item                        # the leaf item with the cursor's key, then the rest of its leaf
+    Log(i64)                    # the nth block the state's intent log reaches
+    Bitmap(i64)                 # the bitmap of the nth chunk
+    End                         # the walk is done
+
+# A position in a walk's order, as a value: a fresh walk over the same
+# states continues from it (`PoolWalk.seek`).
+pub struct WalkCursor
+    copy: i64
+    txg: u64                    # the state the spot is in; the newest for a bitmap
+    spot: Spot
+    key: Vec<u8>                # for Node and Item: the tree key; else empty
+
+impl WalkCursor
+    # True when the walk it names is done.
+    pub fn is_end(self: @WalkCursor) -> bool
+        match self.spot
+            Spot.End => true
+            _ => false
+
+# A block a walk visited.
+pub enum Reached
+    Run(i64, BlockRun)          # copy, a run some held state holds
+    Bitmap(i64, i64)            # copy, chunk: the chunk's bitmap pages
+
+# What one step of a walk found: the faults, in the order it met them, the
+# blocks it visited, and where the next step starts.
+pub struct WalkStep
+    findings: Vec<Finding>
+    reached: Vec<Reached>
+    visits: i64                 # of the budget: a node, record, gang, table, log block or bitmap
+    cursor: WalkCursor
+
+# What a lookup in a newer state's tree looks for.
+enum Target
+    Node(u8)                    # a node of this level
+    Item                        # the record an Extent item names
+
+# How a descent toward a key in one state's tree ended.
+enum Descent
+    Leaf(VerifiedNode)          # the leaf whose range holds the key
+    Met                         # an edge on the way names the block looked for
+    Lost                        # a node on the way does not verify, or no child holds the key
+
+# A node the tree walk has yet to visit.
+struct Pending
+    edge: Edge
+    level: u8                   # the level its parent says it has
+    key: Vec<u8>                # the lowest key of its subtree
+
+# Visits a step may still make.
+struct Budget
+    left: i64
+
+impl Budget
+    # Take one visit; false when none is left.
+    fn take(self: @&Budget) -> bool
+        if self.left == 0
+            return false
+        self.left -= 1
+        true
+
+# A walk of the blocks the held states hold, copy by copy (the module
+# header gives the order), a bounded number of visits a step.
+pub struct PoolWalk<D>
+    devs: [D]
+    store: OneCopy<D>           # the copy walked, and the chunk map placing it
+    states: Vec<Uberblock>      # newest first
+    chunk_blocks: i64
+    nodes: Option<@Sealer>      # opens the nodes of a sealed pool
+    space: Option<@Sealer>      # opens its chunk table and bitmap pages
+    first_copy: i64
+    end_copy: i64               # one past the last copy walked
+    checks: bool                # false: no orphan, bitmap or damage checks
+    state: i64
+    spot: Spot
+    todo: Vec<Pending>          # last first
+    leaf: Edge                  # the leaf the Item spot is in
+    key: Vec<u8>                # the key of the item the Item spot is at
+    log: Vec<Laddr>             # the blocks the state's log reaches
+    newer_log: Vec<Laddr>       # those the newer states' logs reach
+    items: Vec<ChunkItem>       # the chunk table, once the bitmaps are reached
+    placed: Vec<bool>           # each held run that lies in a chunk
+    held: Held                  # what this walk has held of the copy
+    whole: bool                 # this walk began the copy at its start
+    visited: i64                # nodes the state's tree walk visited
+    damaged: Vec<Damage>        # damage records of the copies walked whole
+    bad_damage: Vec<u64>        # nodes with a damage record reported as not decoding
+    reported: i64               # runs of `held` already returned as Reached
+
+impl<D: LabelDevice + NodeStore> PoolWalk<D>
+    # A walk from the start over every copy `map` keeps of `states`, newest
+    # first, sealed nodes opened with `nodes` and the space map with
+    # `space`, both borrowed for the walk's life.
+    pub fn new(
+        devs: [D],
+        map: ChunkMap,
+        states: Vec<Uberblock>,
+        chunk_blocks: i64,
+        nodes: Option<@Sealer>,
+        space: Option<@Sealer>,
+    ) -> PoolWalk<D>
+        let copies: i64 = map.max_copies()
+        var walk: PoolWalk<D> = walk_of<D>(devs, map, states, nodes, space, 0)
+        walk.chunk_blocks = chunk_blocks
+        walk.end_copy = copies
+        walk.checks = true
+        walk
+
+    # Advance by at most `budget` visits, at least one. Each fault is in
+    # the step that reached it; the cursor is where the next step starts.
+    pub fn step(self: @&PoolWalk<D>, budget: i64) -> WalkStep
+        var findings: Vec<Finding> = vec_new<Finding>()
+        var reached: Vec<Reached> = vec_new<Reached>()
+        let allowed: i64 = if budget < 1 then 1 else budget
+        var room: Budget = Budget { left: allowed }
+        while self.advance(@&room, @&findings, @&reached)
+            pass
+        self.report(@&reached)
+        let visits: i64 = allowed - room.left
+        WalkStep { findings: findings, reached: reached, visits: visits, cursor: self.cursor() }
+
+    # The rest of the walk, in one step.
+    pub fn finish(self: @&PoolWalk<D>) -> WalkStep
+        self.step(UNBOUNDED)
+
+    # Where the walk is.
+    pub fn cursor(self: @PoolWalk<D>) -> WalkCursor
+        var key: Vec<u8> = vec_new<u8>()
+        match self.spot
+            Spot.Node(_) => key = self.todo[self.todo.len() - 1].key.clone()
+            Spot.Item => key = self.key.clone()
+            _ => pass
+        let txg: u64 = self.states[self.state].txg
+        WalkCursor { copy: self.store.copy, txg: txg, spot: self.spot, key: key }
+
+    # Continue from `at`, the cursor of a walk over the same states. What
+    # the copy needs whole (`checks`) is checked from its next copy on,
+    # unless `at` is the copy's start. Err, the walk unchanged, when the
+    # copy or the state is not one this walk reads; SpotGone, the walk at
+    # its end, when the spot is not in the state as the copy reads now.
+    pub fn seek(self: @&PoolWalk<D>, at: @WalkCursor) -> Result<(), WalkError>
+        if at.copy < self.first_copy or at.copy >= self.end_copy
+            return Err(WalkError.CopyGone(at.copy))
+        var s: i64 = 0
+        while s < self.states.len() and self.states[s].txg != at.txg
+            s += 1
+        if s == self.states.len()
+            return Err(WalkError.StateGone(at.txg))
+        let spot: Spot = at.spot
+        let at_start: bool = match spot
+            Spot.Table => s == 0
+            _ => false
+        let was_copy: i64 = self.store.copy
+        let was_state: i64 = self.state
+        self.store.copy = at.copy
+        self.state = s
+        self.todo.clear()
+        self.log.clear()
+        self.newer_log.clear()
+        self.held = Held.new()
+        self.reported = 0
+        self.whole = at_start
+        self.visited = 0
+        self.spot = spot
+        let found: bool = match spot
+            Spot.Table | Spot.KeyTable | Spot.Root | Spot.End => true
+            Spot.Node(level) => self.seek_tree(Target.Node(level), at.key[0..at.key.len()])
+            Spot.Item => self.seek_tree(Target.Item, at.key[0..at.key.len()])
+            Spot.Log(i) =>
+                self.enter_log()
+                i <= self.log.len()
+            Spot.Bitmap(c) =>
+                var none: Vec<Finding> = vec_new<Finding>()
+                let last: bool = s == self.states.len() - 1
+                self.checks and last and self.open_space(@&none) and c <= self.items.len()
+        if not found
+            self.store.copy = was_copy
+            self.state = was_state
+            self.todo.clear()
+            self.spot = Spot.End
+            return Err(WalkError.SpotGone)
+        Ok(())
+
+    # The node `edge` names, read from the walk's copy and verified.
+    fn node_at(self: @&PoolWalk<D>, edge: @Edge) -> Result<VerifiedNode, NodeFault>
+        node_verified<OneCopy<D>>(@&self.store, edge, self.nodes)
+
+    # Make the next move: a visit, if the budget has one, or a step of the
+    # order that visits nothing. False when the budget or the walk is done.
+    fn advance(
+        self: @&PoolWalk<D>,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+        reached: @&Vec<Reached>,
+    ) -> bool
+        match self.spot
+            Spot.End => false
+            Spot.Table => self.at_table(room)
+            Spot.KeyTable => self.at_key_table(room, findings)
+            Spot.Root => self.at_root(room, findings)
+            Spot.Node(level) => self.at_node(level, room, findings, reached)
+            Spot.Item => self.at_item(room, findings)
+            Spot.Log(i) => self.at_log(i, room, findings, reached)
+            Spot.Bitmap(c) => self.at_bitmap(c, room, findings, reached)
+
+    fn at_table(self: @&PoolWalk<D>, room: @&Budget) -> bool
+        let uber: Uberblock = self.states[self.state]
+        if uber.bootstrap_count > 0
+            let block: i64 = uber.bootstrap[0].block as i64
+            if self.uber_block_fresh(block, true)
+                if not room.take()
+                    return false
+                self.held.add(block, 1)
+        self.spot = Spot.KeyTable
+        true
+
+    fn at_key_table(self: @&PoolWalk<D>, room: @&Budget, findings: @&Vec<Finding>) -> bool
+        let uber: Uberblock = self.states[self.state]
+        match uber.key_table
+            Some(e) =>
+                let block: i64 = e.hint.at.block as i64
+                if self.uber_block_fresh(block, false)
+                    if not room.take()
+                        return false
+                    self.held.add(block, 1)
+                    key_table_copy<D>(@&self.store, self.store.copy, @e, findings)
+            None => pass
+        self.held.note_key(uber.root.want.key_index)
+        self.spot = Spot.Root
+        true
+
+    fn at_root(self: @&PoolWalk<D>, room: @&Budget, findings: @&Vec<Finding>) -> bool
+        self.visited = 0
+        if not self.root_fresh()
+            self.next_in_tree()
+            return true
+        if not room.take()
+            return false
+        let root: Edge = self.states[self.state].root
+        self.visit_node(@root, None, room, findings)
+
+    fn at_node(
+        self: @&PoolWalk<D>,
+        level: u8,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+        reached: @&Vec<Reached>,
+    ) -> bool
+        if self.visited >= self.max_nodes()
+            findings.push(Finding.Revisits(self.store.copy, self.max_nodes()))
+            self.todo.clear()
+            self.end_state(findings, reached)
+            return true
+        let p: Pending = self.todo.pop()
+        if not self.fresh(Target.Node(level), p.key[0..p.key.len()], p.edge.hint.at)
+            self.next_in_tree()
+            return true
+        if not room.take()
+            self.todo.push(p)
+            return false
+        self.visit_node(@p.edge, Some(level), room, findings)
+
+    fn at_item(self: @&PoolWalk<D>, room: @&Budget, findings: @&Vec<Finding>) -> bool
+        let edge: Edge = self.leaf
+        match self.node_at(@edge)
+            Ok(node) => self.walk_items(@node, @edge, true, room, findings)
+            Err(_) =>
+                self.next_in_tree()
+                true
+
+    fn at_log(
+        self: @&PoolWalk<D>,
+        i: i64,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+        reached: @&Vec<Reached>,
+    ) -> bool
+        if i >= self.log.len()
+            self.end_state(findings, reached)
+            return true
+        let block: i64 = self.log[i].block as i64
+        if self.log_fresh(block)
+            if not room.take()
+                return false
+            self.held.add_log(block)
+        self.spot = Spot.Log(i + 1)
+        true
+
+    fn at_bitmap(
+        self: @&PoolWalk<D>,
+        c: i64,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+        reached: @&Vec<Reached>,
+    ) -> bool
+        if c == 0 and self.items.len() == 0
+            if not self.open_space(findings)
+                self.end_copy(findings, reached)
+                return true
+        if c >= self.items.len()
+            self.end_space(findings)
+            self.end_copy(findings, reached)
+            return true
+        if not self.visit_bitmap(c, room, findings, reached)
+            return false
+        self.spot = Spot.Bitmap(c + 1)
+        true
+
+    # Hold the node `edge` names, of the level its parent says when
+    # `level` is Some, and read it: a leaf's items are walked, a branch's
+    # children queued. False when the budget ends inside a leaf.
+    fn visit_node(
+        self: @&PoolWalk<D>,
+        edge: @Edge,
+        level: Option<u8>,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+    ) -> bool
+        let d: i64 = self.store.copy
+        let at: Laddr = edge.hint.at
+        match hold_place<D>(@&self.store, d, at, NODE_BLOCKS as i64, findings, @&self.held)
+            Hold.Run => pass
+            Hold.Gang(_) => pass
+            Hold.Seen | Hold.Lost =>
+                self.next_in_tree()
+                return true
+        self.visited += 1
+        let mine: bool = self.store.owns(at)
+        let node: VerifiedNode = match self.node_at(edge)
+            Ok(v) => v
+            Err(fault) =>
+                if mine
+                    match fault
+                        NodeFault.Unreadable(why) => findings.push(Finding.Unreadable(d, at, why))
+                        NodeFault.Damaged(why) => findings.push(Finding.Node(d, at, why))
+                        NodeFault.Gang(why) => findings.push(Finding.Gang(d, at, why))
+                self.next_in_tree()
+                return true
+        let view: NodeView = match node.view(POOL_TREE)
+            Ok(v) => v
+            Err(why) =>
+                if mine
+                    findings.push(Finding.Node(d, at, why))
+                self.next_in_tree()
+                return true
+        let found: u8 = view.header.level
+        if found != level.unwrap_or(found)
+            if mine
+                findings.push(Finding.Level(d, at, found))
+            self.next_in_tree()
+            return true
+        if found == 0
+            return self.walk_items(@node, edge, false, room, findings)
+        match decode_branch_body(view.body, view.places, view.header.count as i64)
+            Ok(children) =>
+                for i in 0..children.len()
+                    self.held.note_key(children[i].want.key_index)
+                    self.todo.push(pending_of(@children[i], found - 1))
+            Err(why) => findings.push(Finding.Body(d, at, why))
+        self.next_in_tree()
+        true
+
+    # Walk the items of the leaf `node`, from the first, or from the one
+    # the Item spot names when `resume`: each Extent item's record is a
+    # visit. False, the Item spot at the item, when the budget ends first.
+    fn walk_items(
+        self: @&PoolWalk<D>,
+        node: @VerifiedNode,
+        edge: @Edge,
+        resume: bool,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+    ) -> bool
+        let d: i64 = self.store.copy
+        let at: Laddr = edge.hint.at
+        let view: NodeView = match node.view(POOL_TREE)
+            Ok(v) => v
+            Err(_) =>
+                self.next_in_tree()
+                return true
+        let count: i64 = view.header.count as i64
+        let items: Vec<LeafEntry> = match decode_leaf_body(view.body, view.places, count)
+            Ok(found) => found
+            Err(why) =>
+                if not resume
+                    findings.push(Finding.Body(d, at, why))
+                self.next_in_tree()
+                return true
+        var first: i64 = 0
+        if resume
+            first = items.len()
+            for i in 0..items.len()
+                if key_order(items[i].key, self.key[0..self.key.len()]) == Ordering.Equal
+                    first = i
+        for i in first..items.len()
+            let item: @LeafEntry = @items[i]
+            if is_extent_key(item.key)
+                match extent_decode(item)
+                    Ok(record) =>
+                        self.held.note_key(record.want.key_index)
+                        match record_fits(@record)
+                            Ok(_) =>
+                                if self.fresh(Target.Item, item.key, record.hint.at)
+                                    if not room.take()
+                                        self.leaf = *edge
+                                        self.key = vec_from_span<u8>(item.key)
+                                        self.spot = Spot.Item
+                                        return false
+                                    let store: @&OneCopy<D> = @&self.store
+                                    record_visit<D>(store, d, at, @record, findings, @&self.held)
+                            Err(why) => findings.push(Finding.Extent(d, at, why))
+                    Err(why) => findings.push(Finding.Extent(d, at, why))
+            leaf_orphan(item, @&self.held)
+            self.leaf_damage(at, item, findings)
+            leaf_log_head(d, at, item, findings)
+        self.next_in_tree()
+        true
+
+    # Note the damage record a leaf item holds, when it is one. A record
+    # that does not decode is reported once: every copy of a node that
+    # verifies holds the same items.
+    fn leaf_damage(self: @&PoolWalk<D>, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>)
+        if not is_damage_key(item.key)
+            return
+        match Damage.decode(item.key, item.value)
+            Ok(lost) => self.held.damaged.push(lost)
+            Err(why) =>
+                for b in self.bad_damage
+                    if b == node.block
+                        return
+                self.bad_damage.push(node.block)
+                findings.push(Finding.DamageRecord(self.store.copy, node, why))
+
+    # Visit chunk `c`'s bitmap pages in the walk's copy and, when the walk
+    # holds the whole copy, compare them with the runs it holds. False when
+    # the budget is spent first.
+    fn visit_bitmap(
+        self: @&PoolWalk<D>,
+        c: i64,
+        room: @&Budget,
+        findings: @&Vec<Finding>,
+        reached: @&Vec<Reached>,
+    ) -> bool
+        let d: i64 = self.store.copy
+        let item: ChunkItem = self.items[c]
+        let start: i64 = item.stripes[0].block as i64
+        let chunk_blocks: i64 = self.chunk_blocks
+        var runs: Vec<BlockRun> = vec_new<BlockRun>()
+        if self.whole
+            for r in 0..self.held.runs.len()
+                let run_start: i64 = self.held.runs[r].start
+                if run_start >= start and run_start < start + chunk_blocks
+                    runs.push(BlockRun { start: run_start - start, count: self.held.runs[r].count })
+                    self.placed.set(r, true)
+        if d >= item.stripe_count as i64
+            return true
+        if not room.take()
+            return false
+        reached.push(Reached.Bitmap(d, c))
+        let header_len: i64 = bitmap_header_blocks(chunk_blocks) * BLOCK_SIZE
+        var header: Vec<u8> = vec_zeroed<u8>(header_len)
+        match stripe_read<D>(self.devs, item.stripes[d], header[0..header_len])
+            Ok(_) => pass
+            Err(why) =>
+                findings.push(Finding.BitmapUnreadable(d, c, device_fault(why)))
+                return true
+        match ChunkBitmap.load(chunk_blocks, @item, header[0..header_len], self.space)
+            Ok(loaded) =>
+                if not self.whole
+                    return true
+                var bm: ChunkBitmap = loaded
+                for r in 0..self.held.log_runs.len()
+                    let run: BlockRun = self.held.log_runs[r]
+                    if run.start >= start and run.start < start + chunk_blocks
+                        match bm.hold(run.start - start, run.count)
+                            Ok(_) => pass
+                            Err(why) => findings.push(Finding.Bitmap(d, c, why))
+                match bm.check(runs[0..runs.len()])
+                    Ok(_) => pass
+                    Err(why) => findings.push(Finding.Bitmap(d, c, why))
+            Err(why) => findings.push(Finding.Bitmap(d, c, why))
+        true
+
+    # Load the copy's chunk table, opened with the space sealer: copy `d`
+    # of it, or its last copy when it has none, whose faults are left to
+    # that copy's walk. False when none opens.
+    fn open_space(self: @&PoolWalk<D>, findings: @&Vec<Finding>) -> bool
+        let uber: Uberblock = self.states[0]
+        let entries: i64 = uber.bootstrap_count as i64
+        if entries == 0
+            return false
+        let d: i64 = self.store.copy
+        let e: i64 = if d < entries then d else entries - 1
+        var block: [4096]u8 = [0; 4096]
+        match stripe_read<D>(self.devs, table_copy(@uber, e), @block)
+            Ok(_) => pass
+            Err(why) =>
+                if d < entries
+                    findings.push(Finding.TableUnreadable(d, device_fault(why)))
+                return false
+        let table: ChunkTable = match chunk_table_open(@block, uber.txg, self.space)
+            Ok(t) => t
+            Err(why) =>
+                if d < entries
+                    findings.push(Finding.Table(d, why))
+                return false
+        self.items = table.items
+        self.placed = vec_zeroed<bool>(self.held.runs.len())
+        true
+
+    # Each held run in no chunk, once every bitmap is walked.
+    fn end_space(self: @&PoolWalk<D>, findings: @&Vec<Finding>)
+        if not self.whole
+            return
+        for r in 0..self.held.runs.len()
+            if not self.placed.get(r)
+                findings.push(Finding.Stray(self.store.copy, self.held.runs[r].start as u64))
+
+    # The next node of the tree, or the state's log when none is left.
+    fn next_in_tree(self: @&PoolWalk<D>)
+        if self.todo.len() > 0
+            self.spot = Spot.Node(self.todo[self.todo.len() - 1].level)
+            return
+        self.enter_log()
+        self.spot = Spot.Log(0)
+
+    # The blocks the state's log reaches, and those the newer states' logs
+    # reach when the walk did not walk them itself.
+    fn enter_log(self: @&PoolWalk<D>)
+        self.log = self.state_log(self.state)
+        self.newer_log.clear()
+        if self.whole
+            return
+        for j in 0..self.state
+            let theirs: Vec<Laddr> = self.state_log(j)
+            for i in 0..theirs.len()
+                self.newer_log.push(theirs[i])
+
+    # The state is walked: the checks of the newest state's leaves, then
+    # the next state, or the copy's bitmaps after the last.
+    fn end_state(self: @&PoolWalk<D>, findings: @&Vec<Finding>, reached: @&Vec<Reached>)
+        if self.state == 0 and self.checks and self.whole
+            check_orphans(self.store.copy, @self.held, findings)
+            damage_union(@&self.damaged, @self.held.damaged)
+        if self.state + 1 < self.states.len()
+            self.state += 1
+            self.spot = Spot.Table
+            return
+        if not self.checks
+            self.end_copy(findings, reached)
+            return
+        self.items.clear()
+        self.spot = Spot.Bitmap(0)
+
+    # The copy is walked: the next copy from its start, or the end, with the
+    # damage records of the copies walked whole.
+    fn end_copy(self: @&PoolWalk<D>, findings: @&Vec<Finding>, reached: @&Vec<Reached>)
+        self.report(reached)
+        if self.store.copy + 1 < self.end_copy
+            self.store.copy += 1
+            self.state = 0
+            self.held = Held.new()
+            self.reported = 0
+            self.whole = true
+            self.spot = Spot.Table
+            return
+        if self.checks
+            for i in 0..self.damaged.len()
+                findings.push(Finding.Damaged(self.damaged[i]))
+        self.spot = Spot.End
+
+    # The runs held since the last report, as visits of the copy.
+    fn report(self: @&PoolWalk<D>, reached: @&Vec<Reached>)
+        for r in self.reported..self.held.runs.len()
+            reached.push(Reached.Run(self.store.copy, self.held.runs[r]))
+        self.reported = self.held.runs.len()
+
+    # A tree that names more nodes than this stops a state's walk.
+    fn max_nodes(self: @PoolWalk<D>) -> i64
+        self.devs[0].byte_count() / (NODE_BLOCKS as i64 * BLOCK_SIZE)
+
+    # True when the block `at` names, found as `target` at `key`, is the
+    # walk's to visit: not held yet, and when the walk did not walk the
+    # newer states itself, reached by none of their trees.
+    fn fresh(self: @&PoolWalk<D>, target: Target, key: [u8], at: Laddr) -> bool
+        if self.held.has(at.base().block as i64)
+            return false
+        if self.whole
+            return true
+        for j in 0..self.state
+            if self.reaches(j, target, key, at)
+                return false
+        true
+
+    # `fresh` for the state's root, whose level is known only once read.
+    fn root_fresh(self: @&PoolWalk<D>) -> bool
+        let root: Edge = self.states[self.state].root
+        let at: Laddr = root.hint.at
+        if self.held.has(at.base().block as i64)
+            return false
+        if self.whole
+            return true
+        for j in 0..self.state
+            if self.states[j].root.hint.at.equals(@at)
+                return false
+        let node: VerifiedNode = match self.node_at(@root)
+            Ok(v) => v
+            Err(_) => return true
+        let view: NodeView = match node.view(POOL_TREE)
+            Ok(v) => v
+            Err(_) => return true
+        let level: u8 = view.header.level
+        let count: i64 = view.header.count as i64
+        var lowest: Vec<u8> = vec_new<u8>()
+        if level == 0
+            match decode_leaf_body(view.body, view.places, count)
+                Ok(items) =>
+                    if items.len() > 0
+                        lowest = vec_from_span<u8>(items[0].key)
+                Err(_) => return true
+        else
+            match decode_branch_body(view.body, view.places, count)
+                Ok(children) =>
+                    if children.len() > 0
+                        lowest = vec_from_span<u8>(children[0].key)
+                Err(_) => return true
+        for j in 0..self.state
+            if self.reaches(j, Target.Node(level), lowest[0..lowest.len()], at)
+                return false
+        true
+
+    # True when a chunk table (`table`) or key table block of the state is
+    # the walk's to visit.
+    fn uber_block_fresh(self: @PoolWalk<D>, block: i64, table: bool) -> bool
+        if self.held.has(block)
+            return false
+        if self.whole
+            return true
+        for j in 0..self.state
+            let theirs: Uberblock = self.states[j]
+            if table and theirs.bootstrap_count > 0 and theirs.bootstrap[0].block as i64 == block
+                return false
+            if not table
+                match theirs.key_table
+                    Some(e) =>
+                        if e.hint.at.block as i64 == block
+                            return false
+                    None => pass
+        true
+
+    # True when a log block is the walk's to visit.
+    fn log_fresh(self: @PoolWalk<D>, block: i64) -> bool
+        if self.held.has(block)
+            return false
+        for i in 0..self.newer_log.len()
+            if self.newer_log[i].block as i64 == block
+                return false
+        true
+
+    # True when state `j`'s tree, read from the walk's copy as its walk
+    # reads it, holds `at` as `target` at `key`.
+    fn reaches(self: @&PoolWalk<D>, j: i64, target: Target, key: [u8], at: Laddr) -> bool
+        match self.descend(j, key, target, at)
+            Descent.Met => true
+            Descent.Lost => false
+            Descent.Leaf(node) =>
+                match target
+                    Target.Node(_) => false
+                    Target.Item =>
+                        match leaf_item(@node, key)
+                            Some(item) => names_record(@item, at)
+                            None => false
+
+    # Descend state `j`'s tree toward `key` through nodes that verify, as
+    # its walk would descend: Met at an edge naming `at` when looking for a
+    # node, else the leaf.
+    fn descend(self: @&PoolWalk<D>, j: i64, key: [u8], target: Target, at: Laddr) -> Descent
+        var edge: Edge = self.states[j].root
+        var want: Option<u8> = None
+        loop
+            match target
+                Target.Node(_) =>
+                    if edge.hint.at.equals(@at)
+                        return Descent.Met
+                Target.Item => pass
+            let node: VerifiedNode = match self.node_at(@edge)
+                Ok(v) => v
+                Err(_) => return Descent.Lost
+            let view: NodeView = match node.view(POOL_TREE)
+                Ok(v) => v
+                Err(_) => return Descent.Lost
+            let level: u8 = view.header.level
+            if level != want.unwrap_or(level)
+                return Descent.Lost
+            if level == 0
+                return Descent.Leaf(node)
+            match target
+                Target.Node(l) =>
+                    if level <= l
+                        return Descent.Lost
+                Target.Item => pass
+            let count: i64 = view.header.count as i64
+            let children: Vec<BranchEntry> = match decode_branch_body(view.body, view.places, count)
+                Ok(c) => c
+                Err(_) => return Descent.Lost
+            let i: i64 = match child_for(@children, key)
+                Some(found) => found
+                None => return Descent.Lost
+            edge = Edge { want: children[i].want, hint: children[i].hint }
+            want = Some(level - 1)
+
+    # The log head of state `j`, as its walk finds it, and the blocks its
+    # log reaches from it.
+    fn state_log(self: @&PoolWalk<D>, j: i64) -> Vec<Laddr>
+        let wanted: [17]u8 = log_head_key()
+        let unused: Laddr = Laddr { block: 0 }
+        let head: LogHead = match self.descend(j, @wanted, Target.Item, unused)
+            Descent.Leaf(node) =>
+                match leaf_item(@node, @wanted)
+                    Some(item) =>
+                        match log_head_decode(item.value)
+                            Ok(found) => found
+                            Err(_) => return vec_new<Laddr>()
+                    None => return vec_new<Laddr>()
+            Descent.Met | Descent.Lost => return vec_new<Laddr>()
+        let map: @ChunkMap = @self.store.map
+        var copies: Striped<D> = Striped { devs: self.devs, map: map.clone() }
+        let walk: LogWalk = log_walk<Striped<D>>(@&copies, @self.states[j].pool_id, @head)
+        walk.reach(@head)
+
+    # Rebuild the queue a walk has when it comes to `target` at `key`: the
+    # nodes on the way read, not visited, and their earlier children
+    # queued. False when the way does not verify or the spot is not there.
+    fn seek_tree(self: @&PoolWalk<D>, target: Target, key: [u8]) -> bool
+        var edge: Edge = self.states[self.state].root
+        var want: Option<u8> = None
+        loop
+            let node: VerifiedNode = match self.node_at(@edge)
+                Ok(v) => v
+                Err(_) => return false
+            let view: NodeView = match node.view(POOL_TREE)
+                Ok(v) => v
+                Err(_) => return false
+            let level: u8 = view.header.level
+            if level != want.unwrap_or(level)
+                return false
+            let count: i64 = view.header.count as i64
+            if level == 0
+                match target
+                    Target.Node(_) => return false
+                    Target.Item => pass
+                if leaf_item(@node, key).is_none()
+                    return false
+                self.leaf = edge
+                self.key = vec_from_span<u8>(key)
+                self.spot = Spot.Item
+                return true
+            let children: Vec<BranchEntry> = match decode_branch_body(view.body, view.places, count)
+                Ok(c) => c
+                Err(_) => return false
+            let i: i64 = match child_for(@children, key)
+                Some(found) => found
+                None => return false
+            for k in 0..i
+                self.todo.push(pending_of(@children[k], level - 1))
+            match target
+                Target.Node(l) =>
+                    if level <= l
+                        return false
+                    if level == l + 1
+                        if key_order(children[i].key, key) != Ordering.Equal
+                            return false
+                        self.todo.push(pending_of(@children[i], l))
+                        self.spot = Spot.Node(l)
+                        return true
+                Target.Item => pass
+            edge = Edge { want: children[i].want, hint: children[i].hint }
+            want = Some(level - 1)
+
+# A walk of copy `copy` alone of `states`, with no space checks.
+fn walk_of<D: LabelDevice + NodeStore>(
+    devs: [D],
+    map: ChunkMap,
+    states: Vec<Uberblock>,
+    nodes: Option<@Sealer>,
+    space: Option<@Sealer>,
+    copy: i64,
+) -> PoolWalk<D>
+    let root: Edge = states[0].root
+    PoolWalk {
+        devs: devs,
+        store: OneCopy { devs: devs, map: map, copy: copy },
+        states: states,
+        chunk_blocks: 0,
+        nodes: nodes,
+        space: space,
+        first_copy: copy,
+        end_copy: copy + 1,
+        checks: false,
+        state: 0,
+        spot: Spot.Table,
+        todo: vec_new<Pending>(),
+        leaf: root,
+        key: vec_new<u8>(),
+        log: vec_new<Laddr>(),
+        newer_log: vec_new<Laddr>(),
+        items: vec_new<ChunkItem>(),
+        placed: vec_new<bool>(),
+        held: Held.new(),
+        whole: true,
+        visited: 0,
+        damaged: vec_new<Damage>(),
+        bad_damage: vec_new<u64>(),
+        reported: 0,
+    }
+
+# Add to `held` every run state `uber` holds, reading copy `d` of each
+# block through `map`: its chunk table and key table, each node and file
+# record its tree reaches, sealed nodes opened with `keys`, each verified
+# against the Ref that names it, and the blocks of its intent log, each
+# read from the first copy that continues the chain. A node that does not
+# verify is reported and not descended: nothing it names can be believed.
+# A block whose chunk keeps no copy `d` is read from its last copy and its
+# faults are left to that copy's walk. A tree that names more nodes than a
+# device holds revisits some, and the walk stops there.
+pub fn state_runs<D: LabelDevice + NodeStore>(
+    devs: [D],
+    map: @ChunkMap,
+    d: i64,
+    uber: @Uberblock,
+    keys: Option<@Sealer>,
+    findings: @&Vec<Finding>,
+    held: @&Held,
+)
+    var states: Vec<Uberblock> = vec_new<Uberblock>()
+    states.push(*uber)
+    var walk: PoolWalk<D> = walk_of<D>(devs, map.clone(), states, keys, None, d)
+    let step: WalkStep = walk.finish()
+    for i in 0..step.findings.len()
+        findings.push(step.findings[i])
+    held.merge(@walk.held)
+
+# The queue entry for a branch's child, of level `level`.
+fn pending_of(child: @BranchEntry, level: u8) -> Pending
+    let edge: Edge = Edge { want: child.want, hint: child.hint }
+    Pending { edge: edge, level: level, key: vec_from_span<u8>(child.key) }
+
+# The child of a branch whose subtree's range holds `key`: the last whose
+# lowest key is not past it.
+fn child_for(children: @Vec<BranchEntry>, key: [u8]) -> Option<i64>
+    var found: Option<i64> = None
+    for i in 0..children.len()
+        if key_order(children[i].key, key) == Ordering.Greater
+            return found
+        found = Some(i)
+    found
+
+# The item of leaf `node` with key `key`.
+fn leaf_item(node: @VerifiedNode, key: [u8]) -> Option<LeafEntry>
+    let view: NodeView = match node.view(POOL_TREE)
+        Ok(v) => v
+        Err(_) => return None
+    let count: i64 = view.header.count as i64
+    let items: Vec<LeafEntry> = match decode_leaf_body(view.body, view.places, count)
+        Ok(found) => found
+        Err(_) => return None
+    for i in 0..items.len()
+        if key_order(items[i].key, key) == Ordering.Equal
+            return Some(items[i])
+    None
+
+# The log head a leaf item holds, when it is the log head item.
+fn leaf_log_head(d: i64, node: Laddr, item: @LeafEntry, findings: @&Vec<Finding>) -> Option<LogHead>
+    let key: [17]u8 = log_head_key()
+    if item.key.len != 17
+        return None
+    for i in 0..17
+        if item.key[i] != key[i]
+            return None
+    match log_head_decode(item.value)
+        Ok(found) => Some(found)
+        Err(why) =>
+            findings.push(Finding.LogHead(d, node, why))
+            None
+
+# Note an inode with no link, or the object an Orphan item names.
+fn leaf_orphan(item: @LeafEntry, held: @&Held)
+    match orphan_key_decode(item.key)
+        Some(object) =>
+            held.orphans.push(object)
+            return
+        None => pass
+    let ino: u64 = match inode_key_decode(item.key)
+        Ok(n) => n
+        Err(_) => return
+    match inode_decode(item.value)
+        Ok(node) =>
+            if node.links == 0
+                held.unlinked.push(ino)
+        Err(_) => pass
+
+# Verify copy `d` of the key table `edge` names against its Ref. A key
+# table is not repaired in place: the next mount that writes replaces it.
+fn key_table_copy<D: LabelDevice>(
+    store: @&OneCopy<D>,
+    d: i64,
+    edge: @Edge,
+    findings: @&Vec<Finding>,
+)
+    let at: Laddr = edge.hint.at
+    if not store.owns(at)
+        return
+    var block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    if block.len() != BLOCK_SIZE
+        findings.push(Finding.KeyTable(PoolError.NoMemory))
+        return
+    let bytes: [u8] = block[0..BLOCK_SIZE]
+    match store.read_node(0, at, bytes)
+        Ok(_) => pass
+        Err(why) =>
+            findings.push(Finding.KeyTableUnreadable(d, device_fault(why)))
+            return
+    match record_matches(bytes, @edge.want)
+        Ok(same) =>
+            if not same
+                findings.push(Finding.KeyTableCopy(d))
+        Err(_) => findings.push(Finding.KeyTableCopy(d))
+
+# An inode with no link is reached only through its Orphan item, and an
+# Orphan item names an object whose inode is still there and unlinked.
+# `held` is of the newest state alone: its walk met every leaf.
+fn check_orphans(d: i64, held: @Held, findings: @&Vec<Finding>)
+    var named: HashMapI64 = hashmap_i64_new()
+    for i in 0..held.orphans.len()
+        named.insert(held.orphans[i] as i64, 1)
+    var unlinked: HashMapI64 = hashmap_i64_new()
+    for i in 0..held.unlinked.len()
+        let ino: u64 = held.unlinked[i]
+        unlinked.insert(ino as i64, 1)
+        if not named.contains(ino as i64)
+            findings.push(Finding.Unreaped(d, ino))
+    for i in 0..held.orphans.len()
+        if not unlinked.contains(held.orphans[i] as i64)
+            findings.push(Finding.Orphan(d, held.orphans[i]))
+
+# The Edge an Extent item holds.
+fn extent_decode(item: @LeafEntry) -> Result<Edge, FormatError>
+    if item.value.len != EDGE_SIZE
+        return Err(FormatError.BadLength(item.value.len as u32))
+    edge_decode(item.value)
+
+# Ok when the record `edge` names is one a record can be.
+fn record_fits(edge: @Edge) -> Result<(), FormatError>
+    record_check(@edge.want, edge.want.stored_len as i64, MAX_RECORD_SIZE)?
+    Ok(())
+
+# True when the Extent item `item` names a record, at `at`.
+fn names_record(item: @LeafEntry, at: Laddr) -> bool
+    match extent_decode(item)
+        Ok(record) => record_fits(@record).is_ok() and record.hint.at.equals(@at)
+        Err(_) => false
+
+# Hold and verify copy `d` of the record `edge`, of the leaf at `node`,
+# names.
+fn record_visit<D: LabelDevice + NodeStore>(
+    store: @&OneCopy<D>,
+    d: i64,
+    node: Laddr,
+    edge: @Edge,
+    findings: @&Vec<Finding>,
+    held: @&Held,
+)
+    let stored: i64 = edge.want.stored_len as i64
+    let at: Laddr = edge.hint.at
+    let blocks: i64 = record_blocks(@edge.want) as i64
+    var runs: Vec<GangPiece> = vec_new<GangPiece>()
+    match hold_place<D>(store, d, at, blocks, findings, held)
+        Hold.Run => runs.push(GangPiece { at: at, blocks: blocks as u64 })
+        Hold.Gang(h) => runs = h.pieces
+        Hold.Seen | Hold.Lost => return
+    if not store.owns(at)
+        return
+    var buf: Vec<u8> = vec_zeroed<u8>(blocks * BLOCK_SIZE)
+    var off: i64 = 0
+    for r in 0..runs.len()
+        let piece: GangPiece = runs[r]
+        let len: i64 = piece.blocks as i64 * BLOCK_SIZE
+        match store.read_node(0, piece.at, buf[off..off + len])
+            Ok(_) => pass
+            Err(why) =>
+                findings.push(Finding.RecordUnreadable(d, piece.at, device_fault(why)))
+                return
+        off += len
+    match record_matches(buf[0..stored], @edge.want)
+        Ok(same) =>
+            if not same
+                findings.push(Finding.Record(d, at))
+        Err(why) => findings.push(Finding.Extent(d, node, why))
+

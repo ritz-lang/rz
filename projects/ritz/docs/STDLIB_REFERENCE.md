@@ -983,6 +983,7 @@ struct Vec<T>
 |----------|-----------|-------------|
 | `vec_new` | `fn<T>() -> Vec<T>` | Create empty Vec |
 | `vec_with_cap` | `fn<T>(cap: i64) -> Vec<T>` | Create with pre-allocated capacity |
+| `vec_from_span` | `fn<T>(xs: Span<T>) -> Vec<T>` | An owned copy of `xs`, in order (plain-data T); empty if out of memory |
 | `vec_new_in` | `fn<T>(a: *Allocator) -> Vec<T>` | Empty, every grow from `a` (reserves 8 elements) |
 | `vec_with_cap_in` | `fn<T>(a: *Allocator, cap: i64) -> Vec<T>` | With capacity, from `a` |
 
