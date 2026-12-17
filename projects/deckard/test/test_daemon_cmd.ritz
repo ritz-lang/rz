@@ -1,0 +1,202 @@
+# test/test_daemon_cmd.ritz - `deckard clone`, `fetch` and `push` over
+# git://, twin tests against git.
+#
+# Each test serves bare repositories through a throwaway `git daemon` on
+# 127.0.0.1 (test/support/daemon). git and deckard run one command each
+# against twins of the same history, at the same git:// URL, and must leave
+# the same refs, reflogs, FETCH_HEAD, config and worktree, print the same
+# and exit the same. `git fsck --strict` must accept every repository
+# deckard wrote to.
+
+import ritzlib.fs { path_exists, path_join }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq }
+
+import test.support.daemon { DaemonServed, serve_daemon }
+import test.support.history { advance_upstream, commit_file, served_history }
+import test.support.twin { Twin, deckard_ok, deckard_try, git_file_absent, git_ok, git_try }
+import test.support.twin { replaced, same_git_answer, same_git_file, same_worktree_file }
+
+const EXIT_FATAL: i32 = 128
+const EXIT_REFUSED: i32 = 1
+
+# `d` cloned by deckard and `g` cloned by git, from `url`, under the root.
+[[test_helper]]
+fn clone_twins(served: @DaemonServed, url: StrView) -> Twin
+    let ours: [3]StrView = ["clone", url, "d"]
+    let said: Captured = deckard_try(served.root(), @ours)
+    if said.status.exit_code != 0
+        eprint("deckard said:\n{strview_from_bytes(said.output())}")
+    assert said.status.exit_code == 0, "deckard clones over git://"
+    let theirs: [4]StrView = ["clone", "-q", url, "g"]
+    git_ok(served.root(), @theirs)
+    Twin { ours: path_join(served.root(), "d"), theirs: path_join(served.root(), "g") }
+
+[[test_helper]]
+fn same_refs(twin: @Twin) -> bool
+    let args: [1]StrView = ["for-each-ref"]
+    same_git_answer(twin, @args)
+
+[[test_helper]]
+fn fsck_clean(dir: StrView) -> bool
+    let args: [2]StrView = ["fsck", "--strict"]
+    git_try(dir, @args).status.exit_code == 0
+
+# True when both printed the same bytes and exited the same.
+[[test_helper]]
+fn same_run(ours: @Captured, theirs: @Captured) -> bool
+    let same: bool = buf_eq(ours.output(), theirs.output())
+    if not same
+        eprint("deckard printed:\n{strview_from_bytes(ours.output())}")
+        eprint("git printed:\n{strview_from_bytes(theirs.output())}")
+    same and ours.status.exit_code == theirs.status.exit_code
+
+# `args` run by deckard in `twin.ours` and by git in `twin.theirs`.
+[[test_helper]]
+fn same_command(twin: @Twin, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    same_run(@ours, @theirs)
+
+[[test]]
+fn test_clone_over_git_daemon_matches_git_clone() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-clone"))
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(@served, url.as_view())
+    assert same_refs(@twin), "every branch, tag and remote-tracking ref"
+    assert same_git_file(@twin, "HEAD"), "HEAD on main"
+    assert same_git_file(@twin, "refs/remotes/origin/HEAD"), "origin/HEAD names origin/main"
+    assert same_git_file(@twin, "logs/HEAD"), "HEAD's reflog says clone: from <url>"
+    let config_args: [3]StrView = ["config", "--get-regexp", "^(remote|branch)[.]"]
+    assert same_git_answer(@twin, @config_args), "origin's git:// URL and main's upstream"
+    assert same_worktree_file(@twin, "a.txt"), "a.txt byte for byte"
+    assert same_worktree_file(@twin, "b.txt"), "b.txt byte for byte"
+    let stages: [2]StrView = ["ls-files", "-s"]
+    assert same_git_answer(@twin, @stages), "the same index"
+    assert git_file_absent(twin.ours(), "FETCH_HEAD"), "a clone writes no FETCH_HEAD"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the clone"
+    0
+
+[[test]]
+fn test_fetch_over_git_daemon_matches_git_fetch() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-fetch"))
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(@served, url.as_view())
+    advance_upstream(served.root())
+    let fetch: [1]StrView = ["fetch"]
+    assert same_command(@twin, @fetch), "the From line and one line per ref"
+    assert same_git_file(@twin, "FETCH_HEAD"), "FETCH_HEAD names the git:// URL"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/main"), "fetch: fast-forward"
+    assert same_refs(@twin), "the tracking refs and the followed tag v2"
+    assert same_command(@twin, @fetch), "an up-to-date fetch prints nothing"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the fetched objects"
+    0
+
+[[test]]
+fn test_fetch_of_a_glob_refspec_over_git_daemon_matches_git() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-glob"))
+    let url: String = served.url("repo.git")
+    let twin: Twin = clone_twins(@served, url.as_view())
+    advance_upstream(served.root())
+    let glob: [3]StrView = ["fetch", "origin", "+refs/heads/*:refs/remotes/mirror/*"]
+    assert same_command(@twin, @glob), "a line per mirrored branch and the opportunistic updates"
+    assert same_git_file(@twin, "FETCH_HEAD"), "a command-line refspec's refs are for merge"
+    assert same_refs(@twin), "mirror/main, mirror/side and the moved origin refs"
+    assert fsck_clean(twin.ours()), "git fsck --strict accepts the fetched objects"
+    0
+
+# Bare d.git and g.git beside repo.git, and git's clones of each over
+# git://, d and g: deckard pushes from d, git from g.
+[[test_helper]]
+fn push_twins(served: @DaemonServed) -> Twin
+    let root: StrView = served.root()
+    let bare_d: [5]StrView = ["clone", "-q", "--bare", "repo.git", "d.git"]
+    git_ok(root, @bare_d)
+    let bare_g: [5]StrView = ["clone", "-q", "--bare", "repo.git", "g.git"]
+    git_ok(root, @bare_g)
+    let url_d: String = served.url("d.git")
+    let url_g: String = served.url("g.git")
+    let clone_d: [4]StrView = ["clone", "-q", url_d.as_view(), "d"]
+    git_ok(root, @clone_d)
+    let clone_g: [4]StrView = ["clone", "-q", url_g.as_view(), "g"]
+    git_ok(root, @clone_g)
+    Twin { ours: path_join(root, "d"), theirs: path_join(root, "g") }
+
+# True when `args` prints the same under deckard (pushing to d.git) and git
+# (to g.git), but for the URL, and exits the same.
+[[test_helper]]
+fn same_push(served: @DaemonServed, twin: @Twin, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(twin.ours(), args)
+    let theirs: Captured = git_try(twin.theirs(), args)
+    let url_d: String = served.url("d.git")
+    let url_g: String = served.url("g.git")
+    let expected: String = replaced(theirs.output(), url_g.as_view(), url_d.as_view())
+    let printed: bool = buf_eq(ours.output(), expected.as_view().as_bytes())
+    if not printed
+        eprint("deckard printed:\n{strview_from_bytes(ours.output())}")
+        eprint("git printed:\n{expected.as_view()}")
+    printed and ours.status.exit_code == theirs.status.exit_code
+
+[[test_helper]]
+fn same_server_refs(served: @DaemonServed) -> bool
+    let args: [1]StrView = ["for-each-ref"]
+    let d: String = path_join(served.root(), "d.git")
+    let g: String = path_join(served.root(), "g.git")
+    buf_eq(git_ok(d.as_view(), @args).output(), git_ok(g.as_view(), @args).output())
+
+[[test]]
+fn test_push_over_git_daemon_matches_git_push() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-push"))
+    let twin: Twin = push_twins(@served)
+    commit_file(twin.ours(), "d.txt", "d\n", "four")
+    commit_file(twin.theirs(), "d.txt", "d\n", "four")
+    let push: [1]StrView = ["push"]
+    assert same_push(@served, @twin, @push), "a fast-forward of main"
+    assert same_server_refs(@served), "the server's main moved"
+    assert same_git_file(@twin, "logs/refs/remotes/origin/main"), "update by push"
+    let new_branch: [3]StrView = ["push", "origin", "main:refs/heads/newb"]
+    assert same_push(@served, @twin, @new_branch), "a new branch"
+    assert same_push(@served, @twin, @push), "Everything up-to-date, nothing sent"
+    let delete: [3]StrView = ["push", "origin", ":newb"]
+    assert same_push(@served, @twin, @delete), "the [deleted] line"
+    assert same_server_refs(@served), "newb is gone from the server"
+    let server_d: String = path_join(served.root(), "d.git")
+    assert fsck_clean(server_d.as_view()), "git fsck --strict accepts what deckard pushed"
+    0
+
+[[test]]
+fn test_push_of_a_non_fast_forward_over_git_daemon_is_refused_as_git_does() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-nonff"))
+    let twin: Twin = push_twins(@served)
+    let reset: [4]StrView = ["reset", "-q", "--hard", "HEAD~1"]
+    git_ok(twin.ours(), @reset)
+    git_ok(twin.theirs(), @reset)
+    commit_file(twin.ours(), "e.txt", "e\n", "five")
+    commit_file(twin.theirs(), "e.txt", "e\n", "five")
+    let push: [1]StrView = ["push"]
+    assert same_push(@served, @twin, @push), "the rejection, its error and hints"
+    let ours: Captured = deckard_try(twin.ours(), @push)
+    assert ours.status.exit_code == EXIT_REFUSED, "a refused update exits 1"
+    assert same_server_refs(@served), "nothing moved on the server"
+    0
+
+[[test]]
+fn test_clone_of_a_repository_the_daemon_refuses_fails_as_git_does() -> i32
+    let served: DaemonServed = serve_daemon(served_history("deckard-daemon-refused"))
+    let url: String = served.url("missing.git")
+    let ours_args: [3]StrView = ["clone", url.as_view(), "d"]
+    let ours: Captured = deckard_try(served.root(), @ours_args)
+    let theirs_args: [3]StrView = ["clone", url.as_view(), "g"]
+    let theirs: Captured = git_try(served.root(), @theirs_args)
+    let expected: String = replaced(theirs.output(), "'g'", "'d'")
+    if not buf_eq(ours.output(), expected.as_view().as_bytes())
+        eprint("deckard printed:\n{strview_from_bytes(ours.output())}")
+        eprint("git printed:\n{expected.as_view()}")
+    let printed: [u8] = expected.as_view().as_bytes()
+    assert buf_eq(ours.output(), printed), "fatal: remote error: <the daemon's words>"
+    assert ours.status.exit_code == EXIT_FATAL, "fatal, as git"
+    assert theirs.status.exit_code == EXIT_FATAL, "git's exit"
+    assert not path_exists(path_join(served.root(), "d").as_view()), "no clone is left behind"
+    0

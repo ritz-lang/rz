@@ -17,7 +17,7 @@
 # module is the same on every platform. gitprotocol-v2(5) and
 # gitprotocol-pack(5) are the grammar.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shlex { split }
@@ -28,31 +28,20 @@ import ritzlib.strview { StrView }
 import http.stream { Stream }
 
 import lib.object.id { HashKind }
-import lib.proto.fetch { FetchOptions, FetchReader, Negotiation }
-import lib.proto.pktline { PktReader, write_flush }
+import lib.proto.fetch { FetchOptions, Negotiation }
 import lib.proto.push { Advertisement, PushAdvertReader, PushCaps, RefUpdate }
 import lib.proto.push_report { Report, ReportReader }
 import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
 import lib.proto.v2 { Ref, RequestCaps, write_ls_refs }
-import lib.transport.answer { AnswerReader, Ended, FetchAnswer, ReportAnswer }
-import lib.transport.answer { require_command, take_packets }
+import lib.transport.answer { ReportAnswer, require_command }
 import lib.transport.dial { Connector }
 import lib.transport.error { TransportError }
+import lib.transport.pipe { Pipe, fetch_rounds, not_started, pipe_new, read_answer }
 import lib.transport.sink { PackSink }
 import lib.transport.ssh_url { SshUrl, parse_ssh_url, service_command }
 
 const UPLOAD_PACK: StrView = "git-upload-pack"
 const RECEIVE_PACK: StrView = "git-receive-pack"
-const READ_BYTES: i64 = 16384
-
-# One service's command and the packets it has sent that no answer has
-# taken yet.
-struct Pipe<S>
-    channel: S
-    finish: fn(@&S) -> Result<(), String>
-    packets: PktReader
-    answered: bool              # an answer has been read whole
-    requested: bool             # a request has been sent
 
 # An ssh remote: where it is, the ssh command line to reach it with, and
 # the services started on it so far.
@@ -79,7 +68,7 @@ pub fn ssh_remote<S: Stream>(
         Some(line) =>
             var all: Vec<String> = match split(line)
                 Ok(found) => found
-                Err(e) => return Err(TransportError.Ssh(bad_command(e.describe().as_view())))
+                Err(e) => return Err(TransportError.Channel(bad_command(e.describe().as_view())))
             for i in 1..all.len()
                 words.push(all[i].clone())
         None => pass
@@ -153,7 +142,7 @@ impl<S: Stream> SshRemote<S>
             None => pass
         match @&self.receive
             Some(pipe) =>
-                let idle: bool = not pipe.requested
+                let idle: bool = pipe.idle()
                 pipe.end(idle)?
             None => pass
         self.upload = None
@@ -187,9 +176,7 @@ impl<S: Stream> SshRemote<S>
             service.eq(UPLOAD_PACK)
         )
         match opened
-            Ok(channel) =>
-                let packets: PktReader = PktReader.new()
-                Ok(Pipe<S> { channel: channel, finish: self.connector.finish, packets: packets, answered: false, requested: false })
+            Ok(channel) => Ok(pipe_new<S>(channel, self.connector.finish))
             Err(why) =>
                 eprint("{why.as_view()}\n")
                 Err(TransportError.Hangup)
@@ -202,31 +189,6 @@ fn open_exec<S: Stream>(
 ) -> Result<S, String>
     let exec: fn(Span<StrView>, StrView, bool) -> Result<S, String> = connector.exec
     exec(args, command, v2)
-
-# End the command's input and wait for it to exit.
-fn close_input<S: Stream>(pipe: @&Pipe<S>) -> Result<(), TransportError>
-    let finish: fn(@&S) -> Result<(), String> = pipe.finish
-    let done: Result<(), String> = finish(@&pipe.channel)
-    match done
-        Ok(_) => Ok(())
-        Err(why) => Err(TransportError.Ssh(why))
-
-impl<S: Stream> Pipe<S>
-    # Write `request` to the command's stdin.
-    fn send(self: @&Pipe<S>, request: [u8]) -> Result<(), TransportError>
-        self.requested = true
-        match self.channel.write_all(request)
-            Ok(_) => Ok(())
-            Err(e) => Err(TransportError.Ssh(e.describe()))
-
-    # A flush first when `flush`, then the end of input; waits for the
-    # command to exit.
-    fn end(self: @&Pipe<S>, flush: bool) -> Result<(), TransportError>
-        if flush
-            var body: Vec<u8> = vec_new<u8>()
-            write_flush(@&body)
-            self.send(span_from_vec<u8>(@body))?
-        close_input<S>(self)
 
 # Negotiate and receive one pack into `sink`, a round per request on
 # upload-pack's stream, until the server sends the pack; then close the
@@ -247,67 +209,8 @@ pub fn ssh_fetch_pack<S: Stream, K: PackSink>(
         Some(pipe) => fetch_rounds<S, K>(pipe, caps, negotiation, options, sink)
         None => Err(not_started())
 
-# ssh_fetch_pack's rounds on upload-pack's pipe.
-fn fetch_rounds<S: Stream, K: PackSink>(
-    pipe: @&Pipe<S>,
-    caps: @RequestCaps,
-    negotiation: @&Negotiation,
-    options: @FetchOptions,
-    sink: K
-) -> Result<K, TransportError>
-    var answer = FetchAnswer { reader: FetchReader.new(caps.hash), sink: sink, ended: Ended.Round }
-    loop
-        var body: Vec<u8> = vec_new<u8>()
-        match negotiation.write_request(@&body, caps, options)
-            Ok(_) => pass
-            Err(e) => return Err(TransportError.Proto(e))
-        pipe.send(span_from_vec<u8>(@body))?
-        answer.reader = FetchReader.new(caps.hash)
-        read_answer<S, FetchAnswer<K>>(pipe, @&answer)?
-        match answer.ended
-            Pack => break
-            Round => pass
-        match negotiation.on_acks(answer.reader.acks())
-            Ok(_) => pass
-            Err(e) => return Err(TransportError.Proto(e))
-    match answer.sink.close()
-        Ok(_) => Ok(answer.sink)
-        Err(e) => Err(TransportError.Sink(e))
-
-# Feed what the command writes to `reader` until the answer is whole.
-# Bytes after it stay in the pipe for the next answer. A command that ends
-# before its first answer is a Hangup: git's "Could not read from remote
-# repository", after whatever the server said on stderr.
-fn read_answer<S: Stream, R: AnswerReader>(pipe: @&Pipe<S>, reader: @&R) -> Result<(), TransportError>
-    var buf: Vec<u8> = vec_zeroed<u8>(READ_BYTES)
-    loop
-        match take_packets<R>(@&pipe.packets, reader)?
-            Complete =>
-                pipe.answered = true
-                return Ok(())
-            More => pass
-        let got: i64 = match pipe.channel.read(span_from_vec<u8>(@buf))
-            Ok(n) => n
-            Err(e) => return Err(TransportError.Ssh(e.describe()))
-        if got == 0
-            pipe.packets.finish()
-            match take_packets<R>(@&pipe.packets, reader)?
-                Complete =>
-                    pipe.answered = true
-                    return Ok(())
-                More => pass
-            if pipe.answered
-                return Err(TransportError.Truncated)
-            return Err(TransportError.Hangup)
-        let bytes: [u8] = span_from_vec<u8>(@buf)
-        pipe.packets.feed(bytes[0..got])
-
 # The ssh command line's problem as one line.
 fn bad_command(why: StrView) -> String
     var out: String = string_new()
     format_into(@&out, "bad ssh command: {why}")
     out
-
-# A request before the advertisement that starts its service.
-fn not_started() -> TransportError
-    TransportError.Unsupported(string_from("a request before the server's advertisement"))
