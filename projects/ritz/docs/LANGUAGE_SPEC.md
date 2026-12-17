@@ -969,6 +969,27 @@ fn alias(p:& Point)
 A value never fits a reference type, and a reference never fits a by-value type.
 `@x` and `@&x` make a reference, `*r` reads through one (§13.2, §13.4).
 
+An integer slot is a by-value slot, whatever its width. A raw `*T` is an
+address, so it fits an `i64` or `u64`; an `@T` or `@&T` fits none of them, and
+the integer it stands for is read through it or by a method that returns it.
+
+```ritz expect-error="argument 1 ('raw'): expected i64, got @Fd"
+struct Fd
+    n: i32
+
+impl Fd
+    fn raw(self: @Fd) -> i32
+        self.n
+
+fn borrow(raw: i64) -> i64
+    raw
+
+fn main() -> i32
+    let fd: Fd = Fd { n: 3 }
+    let held: @Fd = @fd
+    borrow(held.raw() as i64) as i32 + borrow(held) as i32
+```
+
 **Removed in RERITZ:** `&T` and `&mut T` reference types. The compiler emits a
 migration diagnostic rather than a generic parse error:
 

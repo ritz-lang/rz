@@ -318,7 +318,7 @@ ALLOWED = {
     "a_value_read_through": ("fn g() -> i32\n    var d = C { x: 1 }\n    let r = @d\n    return r.x\n", "c.x = g()", 1),
     "a_copy_returned": ("fn g() -> C\n    var d = C { x: 2 }\n    let r = @d\n    return *r\n", "let r = g()\n    c.x = r.x", 2),
     # A pointer as an integer is a different question: the slot isn't a reference.
-    "an_integer_return": ("fn g() -> i64\n    var d = C { x: 1 }\n    return @d\n", "c.x = (g() - g()) as i32 + 3", 3),
+    "an_integer_return": ("fn g() -> i64\n    var d = C { x: 1 }\n    return @d as i64\n", "c.x = (g() - g()) as i32 + 3", 3),
 }
 
 # ritz1 stores a nested `-> @C` result as a `C`, which clang refuses.
@@ -344,7 +344,7 @@ NOT_CHECKED = {
     "an_arm_held": "fn f(b: i32, p: @C) -> @C\n" + C1 + "    let r: @C = if b > 0\n        @c\n    else\n        p\n    return r\n",
     "assigned_not_initialised": "fn f() -> @C\n" + C1 + "    var r: @C = null\n    r = @c\n    return r\n",
     "behind_a_held_reference": "fn f(w: W) -> @i32\n    let r = @w.c\n    return @r.x\n",
-    "a_pointer_as_an_integer": "fn f() -> *C\n" + C1 + "    let n: i64 = @c\n    return n\n",
+    "a_pointer_as_an_integer": "fn f() -> *C\n" + C1 + "    let n: i64 = @c as i64\n    return n\n",
     "a_fn_value": "fn f(g: fn(@C) -> @C) -> @C\n" + C1 + "    return g(@c)\n",
     "in_a_span": ("import ritzlib.span\n\nfn g(s: Span<i32>) -> Span<i32>\n    s\n\n"
                   "fn f() -> Span<i32>\n    var a: [2]i32 = [1, 2]\n    return g(@a)\n"),
