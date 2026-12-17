@@ -129,12 +129,12 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 # guest pays for the touched pages only, and the dev box's 2G is enough.
 # The kernel logs the fewest free pages it had; the most the boot used at
 # once, against the free pages at boot, must stay under PEAK_BUDGET_MIB.
-# open #6731: a ritz1 step holds up to 395 MiB on the guest, where the same
-# step touches at most 20 MiB on Linux, so rz's four parallel steps make
-# the peak 892-1073 MiB of the 1668 MiB free (KVM, -smp 4); the budget
-# goes back down once that is fixed.
+# The guest's processes have no HOME, so ritz1 keeps its imports' interface
+# texts in /var/cache/ritz/cas; without that store every step parses every
+# import whole (up to 400 MiB a step). With it the boot peaks at 425-459 MiB
+# (KVM, -smp 4); the budget leaves the run-to-run spread, about 180 MiB.
 GUEST_MEM=2G
-PEAK_BUDGET_MIB=1280
+PEAK_BUDGET_MIB=640
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
