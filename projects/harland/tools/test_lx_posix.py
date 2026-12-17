@@ -78,3 +78,90 @@ class PosixTests(unittest.TestCase):
             self.assertEqual(len(reports), 2)
             for at in reports:
                 self.assertEqual(lines[at + 1], "kill -KILL -1 2>/dev/null")
+
+
+def deb(members):
+    """A .deb: an ar archive whose data.tar.xz holds `members` (path -> bytes
+    or a symlink target str)."""
+    import io
+    import tarfile
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:xz") as tar:
+        for path, body in members.items():
+            info = tarfile.TarInfo("./" + path)
+            if isinstance(body, str):
+                info.type, info.linkname = tarfile.SYMTYPE, body
+                tar.addfile(info)
+            else:
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+    out = b"!<arch>\n"
+    for name, body in ((b"debian-binary", b"2.0\n"), (b"control.tar.xz", b"c"),
+                       (b"data.tar.xz", data.getvalue())):
+        out += name.ljust(16) + b"0".ljust(12) + b"0".ljust(6) * 2 + b"100644".ljust(8)
+        out += str(len(body)).encode().ljust(10) + b"`\n" + body + b"\n" * (len(body) % 2)
+    return out
+
+
+class GlibcTests(unittest.TestCase):
+    def test_deb_members_unpack_with_their_symlinks(self):
+        from lx_posix import unpack_deb
+        with tempfile.TemporaryDirectory() as work:
+            pkg = Path(work) / "p.deb"
+            pkg.write_bytes(deb({"usr/lib/x86_64-linux-gnu/libc.so.6": b"odd",
+                                 "usr/lib64/ld-linux-x86-64.so.2": "../lib/x86_64-linux-gnu/libc.so.6"}))
+            dest = Path(work) / "root"
+            unpack_deb(pkg, dest)
+            self.assertEqual((dest / "usr/lib/x86_64-linux-gnu/libc.so.6").read_bytes(), b"odd")
+            self.assertEqual((dest / "usr/lib64/ld-linux-x86-64.so.2").read_bytes(), b"odd")
+
+    def test_a_deb_without_data_is_an_error(self):
+        from lx_posix import unpack_deb
+        with tempfile.TemporaryDirectory() as work:
+            pkg = Path(work) / "p.deb"
+            pkg.write_bytes(b"!<arch>\n")
+            with self.assertRaises(ValueError):
+                unpack_deb(pkg, Path(work) / "root")
+
+    def test_member_outside_the_root_is_refused(self):
+        from lx_posix import unpack_deb
+        with tempfile.TemporaryDirectory() as work:
+            pkg = Path(work) / "p.deb"
+            pkg.write_bytes(deb({"../evil": b"x"}))
+            with self.assertRaises(ValueError):
+                unpack_deb(pkg, Path(work) / "root")
+
+    def test_glibc_is_the_pin_not_the_host(self):
+        import lx_posix
+        self.assertEqual({name for name, _, _ in lx_posix.GLIBC_DEBS},
+                         {"libc6", "libc-dev-bin", "libgcc-s1"})
+        for _, url, sha in lx_posix.GLIBC_DEBS:
+            self.assertTrue(url.startswith("https://snapshot.debian.org/archive/"), url)
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        source = Path(lx_posix.__file__).read_text()
+        self.assertNotIn('"/lib64/ld-linux', source)
+        self.assertNotIn('"/usr/bin/gencat"', source)
+
+    def test_a_suite_built_for_a_newer_glibc_is_refused(self):
+        from lx_posix import GLIBC_VERSION, newest_glibc
+        with tempfile.TemporaryDirectory() as work:
+            old, new = Path(work) / "old", Path(work) / "new"
+            old.write_bytes(b"\x00GLIBC_2.2.5\x00GLIBC_2.34\x00GLIBC_2.4\x00")
+            new.write_bytes(b"\x00GLIBC_2.34\x00GLIBC_2.43\x00GLIBC_PRIVATE\x00")
+            self.assertEqual(newest_glibc([old]), (2, 34))
+            self.assertEqual(newest_glibc([old, new]), (2, 43))
+            self.assertLess(newest_glibc([old]), GLIBC_VERSION)
+            self.assertGreater(newest_glibc([new]), GLIBC_VERSION)
+
+
+class JudgedTests(unittest.TestCase):
+    def test_a_diagnostic_run_judges_only_what_it_ran(self):
+        from lx_posix import judged
+        cases = ["a.run-test", "b.test", "c.run-test", "d.run-test"]
+        run = ["a.run-test", "c.run-test", "d.run-test"]
+        batches = [run[:2], run[2:]]
+        self.assertEqual(judged(cases, run, batches, None, False), cases)
+        self.assertEqual(judged(cases, run, batches, 1, False), ["d.run-test"])
+        only = ["c.run-test"]
+        self.assertEqual(judged(cases, only, [only], None, True), only)
+        self.assertEqual(judged(cases, only, [only], 0, True), only)
