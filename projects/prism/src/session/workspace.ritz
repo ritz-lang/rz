@@ -17,7 +17,7 @@
 # chord, and what it launches runs in a new pane on the shown desktop. A
 # registered app that is its own display client, and a file the launcher
 # found, go to prism-session as a `launch` or `open` control request
-# (`session.launches`). The resident file index (`index.indexer`) starts at
+# (`session.launches`). The resident file index (`index.host`) starts at
 # the launcher's first showing, walks a bounded step at a time in `pump` and
 # answers the launcher's file search.
 # Keys that reach a pane are encoded with the kitty keyboard flags its
@@ -52,9 +52,9 @@ import input.router { HotkeyAction, InputRouter }
 import launcher.executables { Executables, PATH_DIR }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
 import broker.request { ControlRequest }
-import index.indexer { IndexConfig, IndexStatus, Indexer }
-import index.launcher { FileSearch }
-import index.protocol { SearchReply, SearchRequest }
+import index.host { IndexAnswer, IndexHost }
+import index.indexer { IndexConfig }
+import index.protocol { SearchReply }
 import pump { DRAIN_BUDGET, Drained, drain }
 import protocol.event { KeyCode, KeyEvent, Modifiers }
 import session.art { paint_backdrop }
@@ -86,11 +86,6 @@ import wm.splits { SplitDir }
 const SHELL_READ_CHUNK: i64 = 4096
 # The console byte that arms a chord, as tmux's prefix: Ctrl-A.
 const CHORD_PREFIX: u8 = 0x01
-
-# How many entries the file index walks per pump, and the most files a
-# search lists.
-const INDEX_BUDGET: i64 = 256
-const FILE_ROWS: i64 = 8
 
 # The resize steps an arrow moves a border with Shift held.
 const RESIZE_SHIFT_STEPS: i64 = 4
@@ -144,7 +139,7 @@ pub struct Workspace
     router: InputRouter
     launcher: Panel<Launcher, Msg>
     launches: Vec<ControlRequest>   # what the launcher chose for prism-session, not yet sent on
-    indexer: Indexer        # the files the launcher finds
+    index: IndexHost        # the files the launcher finds
     osd: LayoutOsd          # the layout's name, just after a cycle
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     faces: ScreenFaces      # what every pane and overlay draws text with
@@ -214,7 +209,7 @@ impl Workspace
                 faces.for_width(width), width, height
             ),
             launches: vec_new<ControlRequest>(),
-            indexer: Indexer.new(IndexConfig.defaults()),
+            index: IndexHost.new(IndexConfig.defaults()),
             osd: LayoutOsd.new(),
             wallpaper: wallpaper,
             faces: faces,
@@ -441,7 +436,7 @@ impl Workspace
     # Index `config`'s roots from now on, in place of the ones indexed so
     # far; the walk starts at the launcher's next showing.
     pub fn index_files(self: @&Workspace, config: IndexConfig)
-        self.indexer = Indexer.new(config)
+        self.index = IndexHost.new(config)
 
     fn has_room(self: @Workspace) -> bool
         self.tiling.count_on(self.tiling.active()) < MAX_DESKTOP_PANES
@@ -449,20 +444,18 @@ impl Workspace
     # Walk the next step of the file index, and answer the launcher's file
     # search once the index can. True when the launcher's rows changed.
     fn pump_index(self: @&Workspace) -> bool
-        let _walked: i64 = self.indexer.pump(INDEX_BUDGET)
-        if not self.launcher.is_shown() or not self.launcher.app().file_search().is_pending()
+        let answer: IndexAnswer = match self.index.turn(self.launcher.app().file_search())
+            Some(a) => a
+            None => return false
+        if not self.launcher.is_shown()
             return false
-        match self.indexer.status()
-            IndexStatus.Ready => pass
-            IndexStatus.Empty | IndexStatus.Building => return false
-        let search: @FileSearch = self.launcher.app().file_search()
-        let generation: i64 = search.generation()
-        let request: SearchRequest = SearchRequest.new(search.prefix(), FILE_ROWS)
-        let reply: SearchReply = self.indexer.reply(@request)
         # The boot gate presses Enter on a file row once this line says the
         # row is listed.
-        print("prism: launcher files for {request.prefix()}: {reply.count()}\n")
-        let _shown: Effect = self.launcher.send(Msg.FilesFound(generation, reply))
+        let reply: @SearchReply = answer.reply()
+        let found: i64 = reply.count()
+        print("prism: launcher files for {self.launcher.app().file_search().prefix()}: {found}\n")
+        let generation: i64 = answer.generation()
+        let _shown: Effect = self.launcher.send(Msg.FilesFound(generation, answer.take_reply()))
         self.dirty = true
         true
 
@@ -472,7 +465,7 @@ impl Workspace
         if self.launcher.is_shown()
             self.launcher_closed()
         else
-            self.indexer.start()
+            self.index.show()
             let _opened: Effect = self.launcher.send(Msg.Open)
             self.launcher.set_shown(true)
             self.dirty = true

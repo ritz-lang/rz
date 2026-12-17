@@ -37,6 +37,11 @@ the framebuffer, not by trusting a process's word.
           Alt+Shift+Tab move the focus, Alt+Shift+[ and Alt+Shift+] move the
           focused pane, Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
+  FIND    Alt+` and `e1m1` list DOOM's WAD, /share/doom/e1m1.wad, from
+          prism-wm's file index (its line `prism-wm: launcher files for
+          e1m1: N`, N > 0).
+  OPEN    Enter on that row asks the session to `open /share/doom/e1m1.wad`;
+          the session launches doom, the WAD's app, and prismd connects it.
 
   prism_m1.py edit --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
@@ -409,8 +414,7 @@ CALC_READY = "calc: shows 0"
 CALC_SUM = "1 2 shift-8 3 ret"
 CALC_ANSWER = "calc: shows 36"
 # The image viewer, opened as prism-open does, by `open PATH` to the
-# session over the control endpoint a terminal is spawned with (the
-# launcher's file rows need the file index prism-wm does not run yet). The
+# session over the control endpoint a terminal is spawned with. The
 # picture's folder is
 # /share/imgview (imgview/tools/make_gate_fixtures.py: 160x120, solid, a
 # PNG then a JPEG), the viewer prints `imgview: NAME  N/M  ZOOM%` for each
@@ -434,6 +438,12 @@ VIEW_AREA_SLACK = 0.03
 _WM_CHORD = re.compile(r"prism-wm: chord (\d+)$", re.M)
 _WM_SHOWN = re.compile(r"prism-wm: desktop (\d+) (\w+), (\d+) panes(?:, focus (\d+) of (\d+))?")
 TERMINAL_ASKED = "prism-wm: asked the session: launch prismterm"
+# The launcher's file leg: prism-wm's line once its file index answered the
+# search for the typed text, and the request Enter on the WAD's row sends.
+FIND_QUERY = "e1m1"
+FIND_WAD = "/share/doom/e1m1.wad"
+FIND_ASKED = f"prism-wm: asked the session: open {FIND_WAD}"
+_WM_FILES = re.compile(r"prism-wm: launcher files for (\S*): (\d+)$", re.M)
 
 
 @dataclass(frozen=True)
@@ -534,6 +544,13 @@ def wm_screen(text: str) -> tuple[int, int] | None:
     """The screen prism-wm said it lays out, or None before it is up."""
     m = _WM_UP.search(text)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def files_listed(text: str, query: str) -> int | None:
+    """How many files prism-wm's index last listed for `query`, or None
+    before it has answered that search."""
+    counts = [int(m.group(2)) for m in _WM_FILES.finditer(text) if m.group(1) == query]
+    return counts[-1] if counts else None
 
 
 def float_verdict(screen: tuple[int, int], text: str) -> tuple[bool, str] | None:
@@ -1389,7 +1406,19 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _glass_selftest():
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area, edit window)")
+    files_cases = [
+        ("prism-wm: launcher files for e1m1: 1\n", 1),
+        ("prism-wm: launcher files for e1: 0\nprism-wm: launcher files for e1m1: 2\n", 2),
+        ("prism-wm: launcher files for e1m1: 0\n", 0),
+        ("prism-wm: launcher files for e1m: 3\n", None),
+        ("prism: launcher files for e1m1: 1\n", None),
+        ("", None),
+    ]
+    for text, want in files_cases:
+        if files_listed(text, FIND_QUERY) != want:
+            print(f"FAIL: selftest files listed {text!r}: got {files_listed(text, FIND_QUERY)}, want {want}")
+            return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area, edit window, launcher files)")
     return 0
 
 
@@ -2377,6 +2406,38 @@ def edit(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+def _find_and_open(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """FIND and OPEN: the WAD from prism-wm's file index, opened in DOOM."""
+    serial = state.serial_path
+    since = len(_serial(serial))
+    before = len(prismd_connections(_serial(serial)))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return False
+    state.send(qmp, type_keys(FIND_QUERY))
+    listed = state.wait(qmp, f"prism-wm's file index to list {FIND_QUERY}",
+                        lambda _q: (files_listed(_serial_since(state, since), FIND_QUERY) or None))
+    if listed is None:
+        return False
+    print(f"FIND {FIND_QUERY} listed {listed} files from prism-wm's file index")
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, FIND_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    launched = state.wait(qmp, "prism-session to launch doom",
+                          lambda _q: parse_launched(_serial_since(state, since), DOOM_APP))
+    if launched is None:
+        return False
+    conn = state.wait(
+        qmp, "prismd's connection for doom",
+        lambda _q: new_connection(prismd_connections(_serial(serial)), before, launched.pid),
+    )
+    if conn is None:
+        return False
+    print(f"OPEN Enter asked the session to open {FIND_WAD}: {launched.line}, "
+          f"prismd connection {conn.id} for pid {conn.pid}")
+    return True
+
+
 def launch(args: argparse.Namespace) -> int:
     state = _start(args)
     if state is None:
@@ -2392,10 +2453,13 @@ def launch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         if not _chords(state, qmp):
             return EXIT_FAIL
+        if not _find_and_open(state, qmp):
+            return EXIT_FAIL
         print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
               "and centred at its fixed size, and 12*3 showed 36; `open` showed a PNG in "
               "the image viewer, Right showed a JPEG, = zoomed and Escape quit it; every "
-              "M3 chord reached prism-wm once and tiled, focused, moved and switched")
+              "M3 chord reached prism-wm once and tiled, focused, moved and switched; "
+              "Alt+` and `e1m1` found DOOM's WAD in prism-wm's file index and Enter opened it in DOOM")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
