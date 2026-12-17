@@ -23,7 +23,6 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.url { Url }
 
 import http.stream { Stream }
 
@@ -41,7 +40,7 @@ import lib.refs.error { RefError }
 import lib.remote.refspec { Refspec, parse_refspec }
 import lib.remote.remote { Remote, branch_fetch_refspec, fetch_head_url }
 import lib.shallow { ShallowSet, ShallowWriteError }
-import lib.transport.credential { CredentialError, find_credential }
+import lib.transport.credential { CredentialError, Login, find_credential, settle_login }
 import lib.transport.dial { Connector, Verify }
 import lib.transport.error { TransportError }
 import lib.transport.options { RemoteOptions }
@@ -237,10 +236,13 @@ fn open_session<S: Stream>(
     connector: Connector<S>
 ) -> Result<Session<S>, FetchCmdError>
     let options: RemoteOptions = remote_options(config, url)?
+    let login: Option<Login> = options.login()
     var remote: GitRemote<S> = match open_remote<S>(url, options, connector)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Transport(e))
-    let server: Capabilities = transport<Capabilities>(remote.advertise())?
+    let advertised: Result<Capabilities, TransportError> = remote.advertise()
+    settle_or_warn<Capabilities>(config, login, @advertised)
+    let server: Capabilities = transport<Capabilities>(advertised)?
     let caps: RequestCaps = match RequestCaps.for_server(@server, AGENT)
         Ok(value) => value
         Err(e) => return Err(FetchCmdError.Transport(TransportError.Proto(e)))
@@ -293,16 +295,22 @@ pub fn remote_options(config: @ConfigSet, url: StrView) -> Result<RemoteOptions,
                     Some(line) => options.ssh_command = Some(string_from(line))
                     None => pass
         return Ok(options)
-    match Url.parse(url)
-        Ok(parsed) =>
-            let scheme: StrView = parsed.scheme().unwrap_or("")
-            let host: StrView = parsed.host_name().unwrap_or("")
-            match find_credential(config, scheme, host, parsed.path().skip(1))
-                Ok(found) => options.credential = found
-                Err(e) => return Err(FetchCmdError.Credential(e))
-        Err(_) => pass
+    match find_credential(config, url)
+        Ok(found) => options.credential = found
+        Err(e) => return Err(FetchCmdError.Credential(e))
     options.verify = configured_verify(config)?
     Ok(options)
+
+# Settle `login` with the helpers (credential.settle_login). A helper that
+# fails is a warning: the exchange's own outcome stands.
+pub fn settle_or_warn<T>(
+    config: @ConfigSet,
+    login: Option<Login>,
+    answered: @Result<T, TransportError>
+)
+    match settle_login<T>(config, login, answered)
+        Ok(_) => pass
+        Err(e) => eprint("warning: {e.describe().as_view()}\n")
 
 # `http.sslVerify = false` turns the check off; else `http.sslCAInfo`'s
 # roots, else the system's.

@@ -28,7 +28,13 @@
 # fetched, and a commit pushed over it, checked as the http one; a clone
 # from the server whose leaf names another host, refused naming the host
 # dialled; a clone from a name the fixture says does not exist, refused
-# naming it, exiting 128 as git does. The served
+# naming it, exiting 128 as git does. A fifth server serves the same
+# repository behind Basic auth for a password made per run: clones with no
+# credential and with a wrong password are refused as git refuses them, one
+# with the password in the URL succeeds and `credential.helper store` keeps
+# it in git's format, a clone with no userinfo then gets it from the store,
+# and one gets it from a helper program the guest's shell runs; the password
+# reaches the serial log only in the command typed with it. The served
 # repository accepts pushes (http.receivepack).
 #
 #   bash projects/harland/tools/test_deckard_boot.sh
@@ -175,6 +181,13 @@ start_server tls python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
     --tls "$WORK/leaf.pem" "$WORK/leaf.key"
 start_server other python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
     --tls "$WORK/other.pem" "$WORK/other.key"
+# The Basic server's password, and a credential helper's answer naming it
+# for the guest to fetch, so it is never typed.
+DECKARD_AUTH_SECRET="$(openssl rand -hex 16)" || setup_error "openssl could not make the Basic password"
+export DECKARD_AUTH_SECRET
+printf 'username=boot\npassword=%s\n' "$DECKARD_AUTH_SECRET" > "$WORK/ca/credential-answer"
+start_server auth python3 "$BACKEND" "$WORK/served" --lifetime "$LIFETIME" \
+    --basic "boot:$DECKARD_AUTH_SECRET"
 start_server ca python3 "$PROJECTS_DIR/harland/tools/static_server.py" "$WORK/ca" "$LIFETIME"
 
 case "$NIC" in
@@ -185,9 +198,9 @@ esac
 
 SERIAL="$WORK/serial.log"
 : > "$SERIAL"
-echo "=== Boot ($NIC): /bin/deckard against git.corp.test (DNS on 127.0.0.1:$FIXTURE_PORT): :$PORT_http (http), :$PORT_tls (https), :$PORT_other (https, another name), CA on :$PORT_ca"
+echo "=== Boot ($NIC): /bin/deckard against git.corp.test (DNS on 127.0.0.1:$FIXTURE_PORT): :$PORT_http (http), :$PORT_tls (https), :$PORT_other (https, another name), :$PORT_auth (http, Basic auth), CA on :$PORT_ca"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/deckard_session.py" \
-    "$SERIAL" "$TIMEOUT" "$PORT_http" "$PORT_tls" "$PORT_other" "$PORT_ca" "$WORK/served/repo.git" "$WORK/src" -- \
+    "$SERIAL" "$TIMEOUT" "$PORT_http" "$PORT_tls" "$PORT_other" "$PORT_ca" "$PORT_auth" "$WORK/served/repo.git" "$WORK/src" -- \
     qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
@@ -209,11 +222,11 @@ done
 if [ "$rc" -ne 0 ]; then
     echo "--- serial (tail) ---"
     tail -n 100 "$SERIAL" 2>/dev/null
-    for log in http tls other ca dns; do
+    for log in http tls other auth ca dns; do
         echo "--- $log server ---"
         cat "$WORK/$log.log" 2>/dev/null
     done
     exit 1
 fi
-echo "PASS: /bin/deckard reaches git.corp.test through resolvd and clones, fetches, commits and pushes over http and https verified against that name on Harland; host git agrees with every result"
+echo "PASS: /bin/deckard reaches git.corp.test through resolvd and clones, fetches, commits and pushes over http and https verified against that name on Harland, logs in from a URL, the credential store and a helper program; host git agrees with every result"
 exit 0

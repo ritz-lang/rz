@@ -2,18 +2,20 @@
 # test/http_backend_server.py - git http-backend behind a minimal CGI host.
 #
 # Usage: http_backend_server.py <project-root> [<token>] [--tls <cert> <key>]
-#                               [--lifetime <seconds>]
+#                               [--basic <user>:<password>] [--lifetime <seconds>]
 #
 # Binds 127.0.0.1 on an ephemeral port, prints the port as its first line,
 # then runs `git http-backend` as a CGI script for every request until killed
 # or --lifetime seconds (default 60) pass (so a failed test cannot leave a
 # server behind). With a
 # token, a request without `Authorization: Bearer <token>` is answered 401
-# before git sees it. With --tls, every connection is TLS with the given
+# before git sees it; with --basic, so is one without RFC 7617's
+# `Authorization: Basic` of that user and password. With --tls, every connection is TLS with the given
 # certificate chain and key (PEM). Every request's Authorization header is appended to
 # <project-root>/seen-authorization, so a test can prove what was sent.
 # No network beyond localhost, no files outside <project-root>.
 
+import base64
 import os
 import ssl
 import subprocess
@@ -35,6 +37,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     root = ""
     token = None
+    basic = None
     backend = ""
 
     def log_message(self, *args):
@@ -52,6 +55,9 @@ class Handler(BaseHTTPRequestHandler):
             log.write(auth + "\n")
         if self.token is not None and auth != "Bearer " + self.token:
             self.reply(401, [("WWW-Authenticate", 'Bearer realm="deckard"')], b"")
+            return
+        if self.basic is not None and auth != "Basic " + self.basic:
+            self.reply(401, [("WWW-Authenticate", 'Basic realm="deckard"')], b"")
             return
         path, _, query = self.path.partition("?")
         length = int(self.headers.get("Content-Length", "0"))
@@ -109,6 +115,10 @@ def main():
         at = args.index("--tls")
         tls = (args[at + 1], args[at + 2])
         args = args[:at] + args[at + 3:]
+    if "--basic" in args:
+        at = args.index("--basic")
+        Handler.basic = base64.b64encode(args[at + 1].encode()).decode()
+        args = args[:at] + args[at + 2:]
     lifetime = LIFETIME_SECONDS
     if "--lifetime" in args:
         at = args.index("--lifetime")
