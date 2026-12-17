@@ -35,6 +35,7 @@ import interp_text   # interp_split_literal: the print builtins
 import ritzlib.option
 import ritzlib.memory
 import ritzlib.hashmap
+import ritzlib.gvec      # Vec: a tuple note's elements
 import ritzlib.str
 
 # The kind of a TYPE_* with its struct name, which may name a primitive.
@@ -694,10 +695,10 @@ fn sbk_member(sm: *Sema, e: *Expr) -> BoolKind
     if e.ident.eq("len") and (sbk_is_array(sm, e.left) == 1 or sbk_is_array_ref(sm, e.left))
         return BoolKind.Int
     # `t.1` of a local bound to a nameless tuple.
-    let tn: *SemaTupleNote = sbk_tuple_of(sm, e.left)
-    let ti: i32 = sbk_tuple_index(tn, e.ident).unwrap_or(-1)
-    if ti >= 0
-        return tn.bk[ti]
+    match sbk_tuple_element(sbk_tuple_of(sm, e.left), e.ident)
+        Some(el) =>
+            return el.bk
+        None => pass
     var f: *StructField = sbk_field(sm, e)
     # `colors.ON`: a const reached through its module.
     if f == null and e.left.kind == ExprKind.Ident and sema_find_local(sm, e.left.ident) == null
@@ -1084,46 +1085,86 @@ pub fn bool_note_param(sm: *Sema, p: *Param)
             v.elem_bk = Some(BoolKind.Ptr)
         _ => pass
 
-# The two bindings of `let (a, b) = init` sema_walk just bound: the elements
+# The bindings of `let (a, b, ..) = init` sema_walk just bound: the elements
 # of the nameless tuple it destructures (sbk_tuple_of), else the fields of the
-# struct it does.
+# struct it does.  `init` is judged in the scope before them.
 pub fn bool_note_tuple(sm: *Sema, st: *Stmt)
-    if (sm.scope.len() as i32) < 2 or st.var_init == null
+    let elems: Vec<i64> = sbk_bound_elements(st)
+    let n: i64 = elems.len
+    if n == 0 or sm.scope.len() < n or st.var_init == null
         return
-    let hidden_b: SemaVar = sm.scope.pop()
-    let hidden_a: SemaVar = sm.scope.pop()
+    var hidden: Vec<SemaVar> = vec_with_cap<SemaVar>(n)
+    while hidden.len < n
+        let _: bool = hidden.push(sm.scope.pop())
     let note: *SemaTupleNote = sbk_tuple_of(sm, st.var_init)
-    var k0: BoolKind = BoolKind.Unsure
-    var k1: BoolKind = BoolKind.Unsure
-    if note != null
-        if note.n >= 2
-            k0 = note.bk[0]
-            k1 = note.bk[1]
-    else
-        var lit: *Expr = st.var_init
-        if lit.kind == ExprKind.If or lit.kind == ExprKind.Match
-            var arm: *MatchArm = lit.args as *MatchArm
-            while arm != null and (arm.is_pass or arm.body == null)
-                arm = arm.next
-            lit = null
-            if arm != null
-                lit = arm.body
-        if lit != null and (lit.kind != ExprKind.StructLit or lit.ident.len != 0)
-            var name: StrView = strview_empty()
-            sbk_receiver(sm, lit, @name)
-            let ts: *StructDef = sema_find_struct(sm, name)
-            if ts != null and ts.fields != null and ts.fields.next != null
-                k0 = bk_of_type(ts.fields.field_type, ts.fields.field_type_name)
-                k1 = bk_of_type(ts.fields.next.field_type, ts.fields.next.field_type_name)
-    let _: bool = sm.scope.push(hidden_a)
-    let _: bool = sm.scope.push(hidden_b)
-    let a: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 2) as i64)
-    a.bk = Some(k0)
-    let b: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
-    b.bk = Some(k1)
-    if note != null and note.n >= 2
-        sbk_tuple_bind(a, note, 0)
-        sbk_tuple_bind(b, note, 1)
+    var fields: *StructField = null
+    if note == null
+        fields = sbk_destructured_fields(sm, st.var_init)
+    while hidden.len > 0
+        let _: bool = sm.scope.push(hidden.pop())
+    let first: i64 = sm.scope.len() - n
+    var j: i64 = 0
+    while j < n
+        let v: *SemaVar = sm.scope.get_ptr(first + j)
+        let at: i64 = elems.get(j)
+        var k: BoolKind = BoolKind.Unsure
+        if note != null
+            if at < note.elems.len
+                let el: SemaTupleElem = note.elems.get(at)
+                k = el.bk
+                sbk_tuple_bind(v, el)
+        else
+            let f: *StructField = sbk_nth_field(fields, at)
+            if f != null
+                k = bk_of_type(f.field_type, f.field_type_name)
+        v.bk = Some(k)
+        j += 1
+
+# The element index of each name of `st`'s pattern that binds, in order
+# (sema_bind_ty binds no empty name).
+fn sbk_bound_elements(st: *Stmt) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    if st.var_name.len > 0
+        let _: bool = out.push(0)
+    if st.assign_target.len > 0
+        let _: bool = out.push(1)
+    var at: i64 = 2
+    var tn: *TupleName = st.tuple_more
+    while tn != null
+        if tn.name.len > 0
+            let _: bool = out.push(at)
+        at += 1
+        tn = tn.next
+    out
+
+# The fields of the named struct `init` (or an `if` / `match` of them, its
+# first arm's) is, for a destructure; null for anything else.
+fn sbk_destructured_fields(sm: *Sema, init: *Expr) -> *StructField
+    var lit: *Expr = init
+    if lit.kind == ExprKind.If or lit.kind == ExprKind.Match
+        var arm: *MatchArm = lit.args as *MatchArm
+        while arm != null and (arm.is_pass or arm.body == null)
+            arm = arm.next
+        if arm == null
+            return null
+        lit = arm.body
+    if lit.kind == ExprKind.StructLit and lit.ident.len == 0
+        return null
+    var name: StrView = strview_empty()
+    sbk_receiver(sm, lit, @name)
+    let ts: *StructDef = sema_find_struct(sm, name)
+    if ts == null
+        return null
+    ts.fields
+
+# Field `k` (from 0) of the list `field` starts, or null past its end.
+fn sbk_nth_field(field: *StructField, k: i64) -> *StructField
+    var f: *StructField = field
+    var i: i64 = 0
+    while f != null and i < k
+        f = f.next
+        i += 1
+    f
 
 # --- Nameless tuples ---------------------------------------------
 #
@@ -1144,23 +1185,18 @@ fn sbk_is_tuple_lit(e: *Expr) -> i32
 
 # The note on nameless tuple literal `e`, its elements judged in the scope now.
 fn sbk_tuple_lit(sm: *Sema, e: *Expr) -> *SemaTupleNote
-    var n: i32 = 0
-    var fi: *FieldInit = e.args as *FieldInit
-    while fi != null and n < SEMA_TUPLE_MAX
-        n += 1
-        fi = fi.next
     let note: *SemaTupleNote = compile_new<SemaTupleNote>()
-    note.n = n
-    var i: i32 = 0
-    fi = e.args as *FieldInit
-    while i < n
-        note.bk[i] = sema_bool_kind(sm, fi.value)
+    var fi: *FieldInit = e.args as *FieldInit
+    while fi != null
         var name: StrView = strview_empty()
         sbk_receiver(sm, fi.value, @name)
-        note.name[i] = name
-        note.sub[i] = sbk_tuple_of(sm, fi.value)
-        note.elem[i] = sbk_value_elem(sm, fi.value)
-        i += 1
+        let el: SemaTupleElem = SemaTupleElem {
+            bk: sema_bool_kind(sm, fi.value),
+            name: name,
+            sub: sbk_tuple_of(sm, fi.value),
+            elem: sbk_value_elem(sm, fi.value)
+        }
+        let _: bool = note.elems.push(el)
         fi = fi.next
     note
 
@@ -1195,11 +1231,11 @@ fn sbk_tuple_of(sm: *Sema, e: *Expr) -> *SemaTupleNote
                 return null
             return v.bk_tuple
         ExprKind.Member =>
-            let tn: *SemaTupleNote = sbk_tuple_of(sm, e.left)
-            let ti: i32 = sbk_tuple_index(tn, e.ident).unwrap_or(-1)
-            if ti < 0
-                return null
-            return tn.sub[ti]
+            match sbk_tuple_element(sbk_tuple_of(sm, e.left), e.ident)
+                Some(el) =>
+                    return el.sub
+                None =>
+                    return null
         _ => pass
     if e.kind != ExprKind.If and e.kind != ExprKind.Match
         return null
@@ -1228,29 +1264,32 @@ fn sbk_value_elem(sm: *Sema, x: *Expr) -> BoolKind
 # what `*m` / `m[i]` reads for `m` an element of a nameless
 # tuple (`t.0`), else BoolKind.Unsure.
 fn sbk_tuple_elem(sm: *Sema, m: *Expr) -> BoolKind
-    let tn: *SemaTupleNote = sbk_tuple_of(sm, m.left)
-    let ti: i32 = sbk_tuple_index(tn, m.ident).unwrap_or(-1)
-    if ti < 0
-        return BoolKind.Unsure
-    tn.elem[ti]
+    match sbk_tuple_element(sbk_tuple_of(sm, m.left), m.ident)
+        Some(el) =>
+            el.elem
+        None =>
+            BoolKind.Unsure
 
-# Element `name` ("0", "1", ..) of `tn`, or None.
-fn sbk_tuple_index(tn: *SemaTupleNote, name: StrView) -> Option<i32>
-    if tn == null or name.len != 1
+# Element `name` ("0", "1", .., "10", ..) of `tn`, or None.
+fn sbk_tuple_element(tn: *SemaTupleNote, name: StrView) -> Option<SemaTupleElem>
+    if tn == null
         return None
-    let i: i32 = name.get(0) as i32 - 48
-    if i < 0 or i >= tn.n
-        return None
-    Some(i)
+    match name.parse_i64()
+        Some(i) =>
+            if i < 0 or i >= tn.elems.len
+                return None
+            Some(tn.elems.get(i))
+        None =>
+            None
 
-# Binding `v` of a destructure takes element `i` of `tn`: the struct it names
-# (Sema binds it untyped) and its own note.
-fn sbk_tuple_bind(v: *SemaVar, tn: *SemaTupleNote, i: i32)
-    v.bk_tuple = tn.sub[i]
-    if tn.elem[i] != BoolKind.Unsure
-        v.elem_bk = Some(tn.elem[i])
-    if v.kind == TypeKind.Unknown and tn.name[i].ptr != null and tn.name[i].len > 0
-        v.type_name = tn.name[i]
+# Binding `v` of a destructure takes element `el`: the struct it names (Sema
+# binds it untyped) and its own note.
+fn sbk_tuple_bind(v: *SemaVar, el: SemaTupleElem)
+    v.bk_tuple = el.sub
+    if el.elem != BoolKind.Unsure
+        v.elem_bk = Some(el.elem)
+    if v.kind == TypeKind.Unknown and el.name.ptr != null and el.name.len > 0
+        v.type_name = el.name
 
 # A `for` variable: an integer over a range, an element over `for x in a`.
 pub fn bool_note_for(sm: *Sema, st: *Stmt)

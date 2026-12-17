@@ -43,6 +43,7 @@ import ritzlib.cstr
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.memory
+import ritzlib.gvec     # Vec: an FsTy's levels
 
 import ast
 import compile_arena   # compile_new: an FsTy lives for the compile
@@ -56,10 +57,7 @@ import bool_check      # sbk_global, sbk_value_fn_sig, sbk_member_field
 import trait_bound     # tb_eprint_type: a generic instance as written
 import ritzlib.strview
 
-# A `fn(..) -> T` base; no TYPE_* is this.
-const FS_MAX: i32 = 4
-
-# A type as ritz0 spells and judges it: `n` pointer / reference levels
+# A type as ritz0 spells and judges it: pointer / reference levels
 # (outermost first, each a TypeKind.Ptr / TypeKind.Ref / TypeKind.MutRef) over a base, a
 # primitive TYPE_* (TypeKind.Void for none), a TypeKind.Struct `name`, a TypeKind.Array
 # of `size` `elem`s, or an TypeKind.FnSig `sig`.  `lent` is a `name:& T` param, whose
@@ -67,8 +65,7 @@ const FS_MAX: i32 = 4
 # 0 when some part couldn't be decoded.
 struct FsTy
     ok: i32
-    n: i32
-    lv: [4]TypeKind
+    lv: Vec<TypeKind>
     base: TypeKind
     name: StrView
     size: i32
@@ -78,13 +75,35 @@ struct FsTy
 
 fn fs_clear(t: *FsTy)
     t.ok = 1
-    t.n = 0
+    t.lv.clear()
     t.base = TypeKind.Void
     t.name = strview_empty()
     t.size = 0
     t.elem = null
     t.sig = null
     t.lent = 0
+
+# A cleared FsTy for a local.
+fn fs_empty() -> FsTy
+    FsTy {
+        ok: 1,
+        lv: vec_new<TypeKind>(),
+        base: TypeKind.Void,
+        name: strview_empty(),
+        size: 0,
+        elem: null,
+        sig: null,
+        lent: 0
+    }
+
+impl FsTy
+    # How many pointer / reference levels are over the base.
+    fn levels(self: @FsTy) -> i32
+        self.lv.len as i32
+
+    # Level `i`, outermost first; `i` is in 0..levels().
+    fn level(self: @FsTy, i: i32) -> TypeKind
+        self.lv.get(i as i64)
 
 fn fs_new() -> *FsTy
     let t: *FsTy = compile_new<FsTy>()
@@ -102,11 +121,7 @@ fn fs_word(k: TypeKind) -> bool
     (ty_int_bits(k) == 64)
 
 fn fs_push(t: *FsTy, k: TypeKind)
-    if t.n >= FS_MAX
-        t.ok = 0
-        return
-    t.lv[t.n] = k
-    t.n = t.n + 1
+    let _: bool = t.lv.push(k)
 
 # A struct name ritz0 judges as written: not an alias, which ritz0 resolves
 # first.  A generic instance (`Box$u8`) is spelled back by tb_eprint_type.
@@ -193,14 +208,10 @@ fn fs_param(ctx: *ParseCtx, p: *Param, t: *FsTy)
                 t.ok = 0
     if p.is_borrow or p.is_self_borrow
         # `name:& T` is T to ritz0, with its own fit into a `@T` slot.
-        if t.n == 0
+        if t.levels() == 0
             t.ok = 0
             return
-        var j: i32 = 1
-        while j < t.n
-            t.lv[j - 1] = t.lv[j]
-            j = j + 1
-        t.n = t.n - 1
+        t.lv.remove_at(0)
         t.lent = 1
 
 # The type `fd` returns.
@@ -252,12 +263,12 @@ fn fs_sig_ok(sm: *Sema, fd: *FnDef) -> i32
         return 0
     var p: *Param = fd.params
     while p != null
-        var t: FsTy
+        var t: FsTy = fs_empty()
         fs_param(sm.pctx, p, @t)
         if fs_ok(sm, @t) == 0
             return 0
         p = p.next
-    var r: FsTy
+    var r: FsTy = fs_empty()
     fs_ret(sm, fd, @r)
     fs_ok(sm, @r)
 
@@ -275,12 +286,12 @@ fn fs_view_name(t: *FsTy) -> bool
 
 # `a` from level `ai` is a `*u8` exactly.
 fn fs_is_byte_ptr(a: *FsTy, ai: i32) -> i32
-    (a.n - ai == 1 and a.lv[ai] == TypeKind.Ptr and a.base == TypeKind.U8) as i32
+    (a.levels() - ai == 1 and a.level(ai) == TypeKind.Ptr and a.base == TypeKind.U8) as i32
 
 # Does `a` (from its level `ai`) fit where `e` (from `ei`) is wanted?
 fn fs_compat(sm: *Sema, a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> bool
-    let an: i32 = a.n - ai
-    let en: i32 = e.n - ei
+    let an: i32 = a.levels() - ai
+    let en: i32 = e.levels() - ei
     if fs_view_name(a) or fs_view_name(e)
         return true
     if an > 0 and en == 0
@@ -292,7 +303,7 @@ fn fs_compat(sm: *Sema, a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> bool
     if an > 0 and en > 0
         if fs_is_byte_ptr(e, ei) == 1
             return true
-        if fs_is_byte_ptr(a, ai) == 1 and e.lv[ei] == TypeKind.Ptr
+        if fs_is_byte_ptr(a, ai) == 1 and e.level(ei) == TypeKind.Ptr
             return true
         return fs_compat(sm, a, ai + 1, e, ei + 1)
     # Both bases, no levels left.
@@ -320,16 +331,16 @@ fn fs_compat(sm: *Sema, a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> bool
 fn fs_agree(a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> i32
     var i: i32 = ai
     var j: i32 = ei
-    while i < a.n and j < e.n
+    while i < a.levels() and j < e.levels()
         i = i + 1
         j = j + 1
-    if i < a.n or j < e.n or a.base != TypeKind.Array or e.base != TypeKind.Array
+    if i < a.levels() or j < e.levels() or a.base != TypeKind.Array or e.base != TypeKind.Array
         return 1
     if a.size != e.size
         return 0
     let x: *FsTy = a.elem
     let y: *FsTy = e.elem
-    if x.n == 0 and y.n == 0 and x.base != TypeKind.Array and y.base != TypeKind.Array and x.base != TypeKind.FnSig and y.base != TypeKind.FnSig
+    if x.levels() == 0 and y.levels() == 0 and x.base != TypeKind.Array and y.base != TypeKind.Array and x.base != TypeKind.FnSig and y.base != TypeKind.FnSig
         if x.base == TypeKind.Struct or y.base == TypeKind.Struct
             return (x.base == y.base and x.name.eq(y.name)) as i32
         return (x.base == y.base) as i32
@@ -338,7 +349,7 @@ fn fs_agree(a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> i32
 # Does a param or return `a` (from level `ai`) fit its slot's `e` (from
 # `ei`)?  No call converts it: a base named type fits only itself.
 fn fs_part_fits(sm: *Sema, a: *FsTy, ai: i32, e: *FsTy, ei: i32) -> bool
-    let behind_pointer: bool = a.n - ai > 0 or e.n - ei > 0
+    let behind_pointer: bool = a.levels() - ai > 0 or e.levels() - ei > 0
     if behind_pointer or a.base == TypeKind.FnSig or a.base == TypeKind.Array
         return fs_compat(sm, a, ai, e, ei) and fs_agree(a, ai, e, ei) == 1
     a.base == e.base and (a.base != TypeKind.Struct or a.name.eq(e.name))
@@ -348,13 +359,13 @@ fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
     var pa: *Param = a.params
     var pe: *Param = e.params
     while pa != null and pe != null
-        var x: FsTy
-        var y: FsTy
+        var x: FsTy = fs_empty()
+        var y: FsTy = fs_empty()
         fs_param(sm.pctx, pa, @x)
         fs_param(sm.pctx, pe, @y)
         var fits: bool = fs_part_fits(sm, @x, 0, @y, 0)
         # A `name:& T` param is physically a `*T`.
-        if not fits and x.lent == 1 and y.n > 0
+        if not fits and x.lent == 1 and y.levels() > 0
             fits = fs_part_fits(sm, @x, 0, @y, 1)
         if not fits
             return false
@@ -362,8 +373,8 @@ fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
         pe = pe.next
     if pa != null or pe != null
         return false
-    var ra: FsTy
-    var re: FsTy
+    var ra: FsTy = fs_empty()
+    var re: FsTy = fs_empty()
     fs_ret(sm, a, @ra)
     fs_ret(sm, e, @re)
     fs_part_fits(sm, @ra, 0, @re, 0)
@@ -372,8 +383,8 @@ fn fs_sig_fits(sm: *Sema, a: *FnDef, e: *FnDef) -> bool
 
 fn fs_print(sm: *Sema, t: *FsTy)
     var i: i32 = 0
-    while i < t.n
-        let k: TypeKind = t.lv[i]
+    while i < t.levels()
+        let k: TypeKind = t.level(i)
         match k
             TypeKind.Ptr =>
                 eprints("*")
@@ -399,14 +410,14 @@ fn fs_print_sig(sm: *Sema, fd: *FnDef)
     eprints("fn(")
     var p: *Param = fd.params
     while p != null
-        var t: FsTy
+        var t: FsTy = fs_empty()
         fs_param(sm.pctx, p, @t)
         fs_print(sm, @t)
         if p.next != null
             eprints(", ")
         p = p.next
     eprints(") -> ")
-    var r: FsTy
+    var r: FsTy = fs_empty()
     fs_ret(sm, fd, @r)
     fs_print(sm, @r)
 
