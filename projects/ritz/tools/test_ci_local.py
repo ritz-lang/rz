@@ -1140,8 +1140,6 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'PRISM_STAGES="vga gpu doom prismd" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/vidz" SKIP_BUILD=1 '
         'bash projects/vidz/tools/test_vidz_boot.sh',
-        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/calc" SKIP_BUILD=1 '
-        'bash projects/calc/tools/test_calc_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/imgview" SKIP_BUILD=1 '
         'bash projects/imgview/tools/test_imgview_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/richtext" SKIP_BUILD=1 '
@@ -2150,9 +2148,8 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     the SVM guest #6255, /bin/tempest-dump from rzsh #5977, less the second
     self-hosted image's Tier-1 boot #6107, plus the loader's splash under
     quiet #5957, svcd supervising a service from its manifest #6011, the
-    VMX guest #6044, vidz playing a clip in sync on Prism #5873, calc
-    showing 36 for 12*3 on prismd #5848, imgview showing a picture on
-    prismd #6496, Alpine
+    VMX guest #6044, vidz playing a clip in sync on Prism #5873, imgview
+    showing a picture on prismd #6496, Alpine
     under lx #6317, the console login through authd #5952,
     /bin/deckard cloning and fetching over TLS #6331, and `linux` on a
     booted Indium #6348, and svcd restarting netd and the NIC handed
@@ -2166,7 +2163,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     #6213, a 20G desktop disk whole on /home and /var #6748, and one
     boot of the smoke and core suites, a result per test #6720)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 65, names
+    assert len(names) == 64, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

@@ -26,6 +26,11 @@ the framebuffer, not by trusting a process's word.
           prismd places it centred on the screen, and calc is configured
           at exactly the size it fixed.
   CALC    12*3 and Enter in calc's window show 36.
+  CLICK   the virtio tablet clicks C, 1, 2, ×, 3 and = at their buttons'
+          centres (calc's placed rect and lib/view.ritz's grid, CalcPad):
+          calc says each number, then 36.
+  FOCUS   a click on the terminal beside calc takes the keyboard there:
+          `echo clicked` shows in the terminal and calc says nothing.
   VIEW    (first, from the shell's prompt) the shell asks the session to
           `open /share/imgview/gatea.png`, the request prism-open sends:
           the registry's image viewer shows the PNG (its pixels, counted
@@ -589,6 +594,115 @@ def placed_rect(text: str, surface: tuple[str, str] | None = None) -> tuple[int,
     (surface, client) named by `surface` when one is given."""
     found = [g for g in _PLACED.findall(text) if surface is None or tuple(g[:2]) == surface]
     return tuple(int(g) for g in found[-1][2:]) if found else None
+
+
+@dataclass(frozen=True)
+class CalcPad:
+    """calc's layout as its source declares it (calc lib/view.ritz over
+    iris's default theme): a column padded M with a gap of S, a display row
+    padded M around one Title line, then a COLUMNS x ROWS grid of equal
+    cells with a gap of S, filling the rest. Logical pixels, scale 1."""
+    columns: int
+    rows: int
+    labels: tuple[str, ...]             # row by row, as view.ritz adds them
+    space_s: float
+    space_m: float
+    title_line: float
+
+    def centre(self, rect: tuple[int, int, int, int], label: str) -> tuple[int, int]:
+        """The screen pixel at the centre of `label`'s button, calc's window
+        placed at `rect`."""
+        i = self.labels.index(label)
+        col, row = i % self.columns, i // self.columns
+        x, y, w, h = rect
+        s, m = self.space_s, self.space_m
+        grid_left = x + m
+        grid_top = y + m + (m + self.title_line + m) + s
+        grid_bottom = y + h - m
+        cell_w = (w - 2 * m - (self.columns - 1) * s) / self.columns
+        cell_h = (grid_bottom - grid_top - (self.rows - 1) * s) / self.rows
+        return (int(grid_left + col * (cell_w + s) + cell_w / 2),
+                int(grid_top + row * (cell_h + s) + cell_h / 2))
+
+
+CALC_VIEW_SRC = ROOT / "projects" / "calc" / "lib" / "view.ritz"
+IRIS_THEME_SRC = ROOT / "projects" / "iris" / "lib" / "core" / "theme.ritz"
+
+
+def _source_number(pattern: str, text: str, src: Path) -> float:
+    m = re.search(pattern, text, re.M)
+    if m is None:
+        raise SystemExit(f"no {pattern!r} in {src}")
+    return float(m.group(1))
+
+
+def calc_pad(view: Path = CALC_VIEW_SRC, theme: Path = IRIS_THEME_SRC) -> CalcPad:
+    """calc's button grid and the theme steps that space it, read from
+    their sources so the clicks follow the layout as it changes."""
+    v, t = view.read_text(), theme.read_text()
+    labels = tuple(re.findall(r'^\s+pad_button\("([^"]+)"', v, re.M))
+    columns = int(_source_number(r"^const COLUMNS: i64 = (\d+)$", v, view))
+    rows = int(_source_number(r"^const ROWS: i64 = (\d+)$", v, view))
+    if len(labels) != columns * rows:
+        raise SystemExit(f"{view}: {len(labels)} buttons for a {columns}x{rows} grid")
+    leading = _source_number(r"^const LEADING: f32 = ([\d.]+)$", t, theme)
+    return CalcPad(
+        columns, rows, labels,
+        _source_number(r"SpaceScale \{ s: ([\d.]+),", t, theme),
+        _source_number(r"SpaceScale \{ s: [\d.]+, m: ([\d.]+),", t, theme),
+        _source_number(r"TypeRamp \{ body: [\d.]+, small: [\d.]+, title: ([\d.]+),", t, theme) * leading,
+    )
+
+
+# The clicks of the CLICK step: C, then 12 x 3 =, with the line calc says
+# after each (None where the display does not change). The labels are
+# view.ritz's: × and not *.
+CALC_CLICKS: tuple[tuple[str, str | None], ...] = (
+    ("C", "calc: shows 0"),
+    ("1", "calc: shows 1"),
+    ("2", "calc: shows 12"),
+    ("×", None),
+    ("3", "calc: shows 3"),
+    ("=", CALC_ANSWER),
+)
+# After the clicks: the terminal clicked, then this typed. Its Enter is =
+# to calc, which repeats x 3 and would say `calc: shows 108`; any key that
+# reached calc says something.
+CLICKED_COMMAND = "echo clicked"
+CLICKED_TEXT = "clicked"
+CALC_SAYS = "calc: shows"
+# How long calc is given to say something after the terminal showed the echo.
+CALC_QUIET_S = 1.0
+# The click's pause between move, press and release, so prismd routes each
+# sample on its own.
+CLICK_STEP_S = 0.15
+TABLET_MAX = 32767
+
+
+def tablet_value(pixel: int, extent: int) -> int:
+    """The virtio tablet's axis value for `pixel` on an `extent`-pixel
+    axis, as prismd's axis_pixel maps it back."""
+    return round(pixel * TABLET_MAX / max(extent - 1, 1))
+
+
+def outside_point(screen: tuple[int, int], inside: tuple[int, int, int, int],
+                  avoid: tuple[int, int, int, int]) -> tuple[int, int] | None:
+    """A point inside `inside`, clipped to the screen, that is not in
+    `avoid`: the middle of the widest free band beside it, or None."""
+    sw, sh = screen
+    x0, y0 = max(inside[0], 0), max(inside[1], 0)
+    x1, y1 = min(inside[0] + inside[2], sw), min(inside[1] + inside[3], sh)
+    ax0, ay0, ax1, ay1 = avoid[0], avoid[1], avoid[0] + avoid[2], avoid[1] + avoid[3]
+    bands = [
+        (x0, y0, x1, min(ay0, y1)),         # above
+        (x0, max(ay1, y0), x1, y1),         # below
+        (x0, y0, min(ax0, x1), y1),         # left
+        (max(ax1, x0), y0, x1, y1),         # right
+    ]
+    best = max(bands, key=lambda b: max(b[2] - b[0], 0) * max(b[3] - b[1], 0))
+    if best[2] - best[0] <= 0 or best[3] - best[1] <= 0:
+        return None
+    return ((best[0] + best[2]) // 2, (best[1] + best[3]) // 2)
 
 
 def drawn_in(width: int, rgb: bytes, rect: tuple[int, int, int, int]) -> bool:
@@ -1333,6 +1447,32 @@ def selftest() -> int:
     if placed_rect(pane_after, ("1", "40")) != (664, 272, 272, 356):
         print(f"FAIL: selftest placed rect of calc behind a pane's {placed_rect(pane_after, ('1', '40'))}")
         return EXIT_FAIL
+    pad = CalcPad(4, 5, tuple("C CE ⌫ ÷ 7 8 9 × 4 5 6 − 1 2 3 + ± 0 . =".split()), 4.0, 8.0, 25.0)
+    calc_at = (664, 272, 272, 356)
+    centre_cases = [("C", (702, 352)), ("1", (702, 532)), ("×", (897, 412)), ("=", (897, 592))]
+    for label, want in centre_cases:
+        if pad.centre(calc_at, label) != want:
+            print(f"FAIL: selftest calc button {label}: got {pad.centre(calc_at, label)}, want {want}")
+            return EXIT_FAIL
+    source_pad = calc_pad()
+    missing = [label for label, _ in CALC_CLICKS if label not in source_pad.labels]
+    if missing or source_pad != pad:
+        print(f"FAIL: selftest calc pad from source {source_pad} (missing {missing})")
+        return EXIT_FAIL
+    if tablet_value(0, 1600) != 0 or tablet_value(1599, 1600) != TABLET_MAX or tablet_value(800, 1600) != 16394:
+        print(f"FAIL: selftest tablet value {tablet_value(800, 1600)}")
+        return EXIT_FAIL
+    beside_cases = [
+        (((0, 0, 1600, 900), calc_at), (332, 450)),       # the band left of calc is the largest
+        (((0, 0, 800, 900), (0, 0, 800, 600)), (400, 750)),
+        (((0, 0, 800, 900), (0, 0, 800, 900)), None),     # calc covers the terminal
+        (((-50, -50, 100, 100), (60, 0, 40, 40)), (25, 25)),
+    ]
+    for (inside, avoid), want in beside_cases:
+        got = outside_point((1600, 900), inside, avoid)
+        if got != want:
+            print(f"FAIL: selftest point in {inside} beside {avoid}: got {got}, want {want}")
+            return EXIT_FAIL
     wm_log = ("prism-wm: desktop 1 tiled, 1 panes, focus 1 of 12\n"
               "prism-wm: chord 1\nprism-wm: asked the session: launch prismterm\n"
               "prism-wm: desktop 1 tiled, 2 panes, focus 1 of 51\n"
@@ -1418,7 +1558,7 @@ def selftest() -> int:
         if files_listed(text, FIND_QUERY) != want:
             print(f"FAIL: selftest files listed {text!r}: got {files_listed(text, FIND_QUERY)}, want {want}")
             return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area, edit window, launcher files)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, edit window, launcher files)")
     return 0
 
 
@@ -2139,6 +2279,60 @@ def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         print(f"FAIL: CALC the screen shows nothing drawn at calc's place {rect}")
         return False
     print("CALC 12*3 and Enter in calc's window show 36, drawn where prismd placed it")
+    return _click_calc(state, qmp, screen, rect) and _click_terminal(state, qmp, screen, rect, floated)
+
+
+def click(qmp: fbcon_screen.Qmp, screen: tuple[int, int], at: tuple[int, int]) -> None:
+    """Move the virtio tablet to `at` and click the left button there."""
+    qmp.call("input-send-event", events=[
+        {"type": "abs", "data": {"axis": "x", "value": tablet_value(at[0], screen[0])}},
+        {"type": "abs", "data": {"axis": "y", "value": tablet_value(at[1], screen[1])}},
+    ])
+    for down in (True, False):
+        time.sleep(CLICK_STEP_S)
+        qmp.call("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+    time.sleep(CLICK_STEP_S)
+
+
+def _click_calc(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int],
+                rect: tuple[int, int, int, int]) -> bool:
+    """CLICK: C, then 1 2 × 3 = clicked at their buttons' centres."""
+    pad = calc_pad()
+    for label, says in CALC_CLICKS:
+        since = len(_serial(state.serial_path))
+        at = pad.centre(rect, label)
+        click(qmp, screen, at)
+        if says is not None and not _wait_line(state, qmp, says, since):
+            print(f"FAIL: CLICK {label} at {at[0]},{at[1]} did not make calc say {says!r}")
+            return False
+    print(f"CLICK C 1 2 × 3 = clicked on calc's buttons at {rect[0]},{rect[1]} show 36")
+    return True
+
+
+def _click_terminal(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int],
+                    rect: tuple[int, int, int, int], floated: re.Match | None) -> bool:
+    """FOCUS: a click on the terminal beside calc takes the keyboard there:
+    `echo clicked` shows in the terminal and no key reaches calc."""
+    text = _serial(state.serial_path)
+    calc_surface = floated.groups()[:2] if floated else None
+    others = [g for g in _PLACED.findall(text) if tuple(g[:2]) != calc_surface]
+    terminal = tuple(int(g) for g in others[-1][2:]) if others else (0, 0, screen[0], screen[1])
+    at = outside_point(screen, terminal, rect)
+    if at is None:
+        print(f"FAIL: FOCUS no point of the terminal at {terminal} is clear of calc at {rect}")
+        return False
+    since = len(text)
+    click(qmp, screen, at)
+    state.send(qmp, type_keys(CLICKED_COMMAND) + " ret")
+    if state.wait_screen(qmp, "echo clicked typed into the terminal after its click",
+                         lambda s: s.has(CLICKED_TEXT) and s.prompt_ready()) is None:
+        return False
+    time.sleep(CALC_QUIET_S)
+    stray = [line for line in _serial_since(state, since).splitlines() if CALC_SAYS in line]
+    if stray:
+        print(f"FAIL: FOCUS keys typed after the click on the terminal reached calc: {stray}")
+        return False
+    print(f"FOCUS a click at {at[0]},{at[1]} focused the terminal: echo clicked shows there, calc heard nothing")
     return True
 
 
@@ -2456,7 +2650,8 @@ def launch(args: argparse.Namespace) -> int:
         if not _find_and_open(state, qmp):
             return EXIT_FAIL
         print("PASS: Alt+` and `calc` launched calc from prism-wm's launcher, floating "
-              "and centred at its fixed size, and 12*3 showed 36; `open` showed a PNG in "
+              "and centred at its fixed size, and 12*3 showed 36, typed and clicked; a click "
+              "on the terminal took the keyboard back; `open` showed a PNG in "
               "the image viewer, Right showed a JPEG, = zoomed and Escape quit it; every "
               "M3 chord reached prism-wm once and tiled, focused, moved and switched; "
               "Alt+` and `e1m1` found DOOM's WAD in prism-wm's file index and Enter opened it in DOOM")

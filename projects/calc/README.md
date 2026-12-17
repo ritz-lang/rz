@@ -2,8 +2,8 @@
 
 The calculator app: its engine, its view on `iris.ui`, and `/bin/calc`,
 which Indium ships and the registry lists as Calculator (a `direct`
-toplevel). The launcher in the split session's window manager is to start
-it; until that runs, a boot gives prismd `/bin/calc` as its client.
+toplevel), started from the launcher of the split session's window
+manager.
 
 | Module | What it is |
 |---|---|
@@ -19,5 +19,5 @@ The calculator works to 34 digits and shows 16 (`DISPLAY_DIGITS`), so
 
 ```bash
 ./rz test calc
-bash projects/calc/tools/test_calc_boot.sh   # the QEMU gate: 12*3 and Enter show 36
+PRISM_STAGES=launch bash projects/indium/tools/test_prism_boot.sh   # the QEMU gate: 12*3 typed and clicked show 36
 ```

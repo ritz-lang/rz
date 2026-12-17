@@ -149,7 +149,9 @@
 #                        virtio-gpu machine: an app asks for the GPU),
 #                        launch (the split session: Alt+` and `calc` in
 #                        prism-wm's launcher start calc floating, centred
-#                        at its fixed size, and 12*3 shows 36; before it,
+#                        at its fixed size, and 12*3 shows 36, typed
+#                        and then clicked on its buttons, and a click on
+#                        the terminal takes the keyboard back; before it,
 #                        `open /share/imgview/gatea.png` to the session
 #                        shows a PNG in imgview, Right a JPEG, = zooms
 #                        and Escape quits; after it, each
@@ -1370,7 +1372,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "VIEW " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "VIEW " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
@@ -1379,12 +1381,12 @@ stage_launch() {
     fi
     if [ "$rc" -ne 0 ] && [ -f "$WORK/launch-serial.log" ]; then
         echo "----- launch boot serial log (tail) -----" >&2
-        grep -aE "prism-wm|calc:|doom:|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection)|session: (launched|control)" \
+        grep -aE "prism-wm|calc:|doom:|prismd: (placed|chord|surface|refused|FocusSurface|Assign|connection|focus)|session: (launched|control)" \
             "$WORK/launch-serial.log" | tail -40 | sed 's/^/  launch: /' >&2
         tail -20 "$WORK/launch-serial.log" | sed 's/^/  launch: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; Alt+\` and e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM"
+    echo "PASS: in the split session, Alt+\` and calc in prism-wm's launcher started calc floating, centred at its fixed size; 12*3 showed 36, typed and then clicked on its buttons; a click on the terminal took the keyboard back from calc; open showed a PNG in the image viewer, Right showed a JPEG, = zoomed, Escape quit it; each M3 chord reached prism-wm once and tiled, focused, moved and switched desktops; Alt+\` and e1m1 listed DOOM's WAD from prism-wm's file index and Enter opened it in DOOM"
 }
 
 stage_edit() {
