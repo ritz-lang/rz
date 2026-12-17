@@ -17,7 +17,14 @@
 # live directory blobs) naming it, plus one for the namespace's root.
 #
 # The store grows as needed: it starts with STORE_INITIAL_CAPACITY slots and
-# doubles when full.
+# doubles when full. Free slots are kept on a list, so a put takes one
+# without looking at the others.
+#
+# A draft (MemoryBlobStore.put_draft) is a blob named by a counter rather than
+# by its content: storing one hashes nothing, and its one holder may change
+# its bytes where they lie (MemoryBlobStore.edit). goliath.namespace keeps its
+# directories as drafts and names them by content only for an image
+# (namespace_seal); an image never carries a draft.
 #
 # Each blob also knows whether it is on the disk the store was last saved to
 # or loaded from (DiskState), so a save (goliath.block_store) can write only
@@ -26,6 +33,7 @@
 
 import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.memory { Allocator }
+import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free, allocator_bytes, allocator_free_bytes }
 import goliath.blob_id { BlobId, blob_id_eq, blob_id_zero, blob_id_compute, blob_id_copy }
 
@@ -58,6 +66,12 @@ struct BlobEntry
     # initramfs image), so the store never frees them, and `id` names the
     # blob with a counter rather than the content's hash
     borrowed: bool
+    # Named by a counter, not its content, and changeable by its one holder
+    draft: bool
+    # Bytes allocated for `bytes`: a draft keeps room to grow
+    room: i64
+    # For a free slot, the next free one (NO_SLOT ends the list)
+    next_free: i32
     disk: DiskState
 
 pub struct MemoryBlobStore
@@ -74,6 +88,12 @@ pub struct MemoryBlobStore
     index_capacity: i32
     # The last counter handed to a borrowed blob's name
     borrowed_next: u64
+    # The last counter handed to a draft's name
+    draft_next: u64
+    # The first free slot, or NO_SLOT
+    free_head: i32
+    # Bytes memory_store_put has hashed
+    hashed: u64
     # Which copy on disk the Saved blobs are in: a tag the saver chooses
     # (goliath.block_store: the slot header naming it), 0 for none
     synced: u64
@@ -81,6 +101,8 @@ pub struct MemoryBlobStore
 # Index cell values. Slots are >= 0.
 const INDEX_EMPTY: i32 = -1
 const INDEX_TOMBSTONE: i32 = -2
+
+const NO_SLOT: i32 = -1
 
 fn entries_bytes(capacity: i32) -> i64
     sizeof(BlobEntry) * capacity as i64
@@ -212,9 +234,33 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).bytes = span_empty<u8>()
         (*entry).holds_children = false
         (*entry).borrowed = false
+        (*entry).draft = false
+        (*entry).room = 0
+        (*entry).next_free = NO_SLOT
         (*entry).disk = DiskState.Unsaved
         i = i + 1
     entries
+
+# Put slot `slot` on the free list.
+fn free_slot(store: *MemoryBlobStore, slot: i32)
+    (*(store.entries + slot)).next_free = store.free_head
+    store.free_head = slot
+
+# Put the unused slots `first`..`end` on the free list, the lowest first off it.
+fn free_slots(store: *MemoryBlobStore, first: i32, end: i32)
+    var slot: i32 = end - 1
+    while slot >= first
+        free_slot(store, slot)
+        slot = slot - 1
+
+# A free slot, taken off the list (the store grows when there is none), or
+# NO_SLOT when out of memory.
+fn take_slot(store: *MemoryBlobStore) -> i32
+    if store.free_head == NO_SLOT and store_grow(store) == null
+        return NO_SLOT
+    let slot: i32 = store.free_head
+    store.free_head = (*(store.entries + slot)).next_free
+    slot
 
 # Double the entry array (and its index). The first new (free) slot, or null
 # when out of memory (the store is unchanged).
@@ -243,6 +289,7 @@ fn store_grow(store: *MemoryBlobStore) -> *BlobEntry
     (*store).index = index
     (*store).index_capacity = new_index_cap
     index_rebuild(store)
+    free_slots(store, old_cap, new_cap)
     entries + old_cap
 
 # An empty store whose memory all comes from `alloc`. (goliath.hosted's
@@ -258,7 +305,10 @@ pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
         index: null,
         index_capacity: 0,
         borrowed_next: 0,
-        synced: 0
+        synced: 0,
+        draft_next: 0,
+        free_head: NO_SLOT,
+        hashed: 0
     }
     let entries: *BlobEntry = entries_alloc(@store.alloc, STORE_INITIAL_CAPACITY)
     if entries != null
@@ -270,6 +320,7 @@ pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
             store.capacity = STORE_INITIAL_CAPACITY
             store.index = index
             store.index_capacity = STORE_INITIAL_CAPACITY * 2
+            free_slots(@store, 0, STORE_INITIAL_CAPACITY)
     store
 
 # The allocator this store (and its users: namespace, image) draws on
@@ -293,14 +344,21 @@ pub fn memory_store_find_probes(store: *MemoryBlobStore, id: *BlobId) -> i32
 fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     index_remove(store, @(*entry).id)
     if not (*entry).borrowed
-        allocator_free_bytes(@(*store).alloc, (*entry).bytes)
+        allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
     (*store).total_size = (*store).total_size - (*entry).bytes.len as u64
     (*store).count = (*store).count - 1
     (*entry).bytes = span_empty<u8>()
     (*entry).refs = 0
     (*entry).holds_children = false
     (*entry).borrowed = false
+    (*entry).draft = false
+    (*entry).room = 0
     (*entry).disk = DiskState.Unsaved
+    free_slot(store, slot_of(store, entry))
+
+# The slot `entry` is
+fn slot_of(store: *MemoryBlobStore, entry: *BlobEntry) -> i32
+    ((entry as u64 - store.entries as u64) / sizeof(BlobEntry) as u64) as i32
 
 pub fn memory_store_exists(store: *MemoryBlobStore, id: *BlobId) -> bool
     store_find(store, id) != null
@@ -332,59 +390,55 @@ pub fn memory_store_put(store: *MemoryBlobStore, data: *u8, size: u64) -> BlobId
     if size > BLOB_MAX_SIZE
         return blob_id_zero()
     var id: BlobId = blob_id_compute(data, size)
+    (*store).hashed = (*store).hashed + size
 
     let found: *BlobEntry = store_find(store, @id)
     if found != null
         (*found).refs = (*found).refs + 1
         return id
+    if put_copy(store, @id, span_from_ptr<u8>(data, size as i64), false)
+        return id
+    blob_id_zero()
 
-    var slot: *BlobEntry = null
-    var slot_index: i32 = -1
-    var i: i32 = 0
-    while i < (*store).capacity
-        let entry: *BlobEntry = (*store).entries + i
-        if (*entry).refs == 0
-            slot = entry
-            slot_index = i
-            break
-        i = i + 1
-    if slot == null
-        let old_cap: i32 = (*store).capacity
-        slot = store_grow(store)
-        if slot == null
-            return blob_id_zero()
-        slot_index = old_cap
-
+# A new blob named `id` holding a copy of `bytes`, with one reference: false
+# when out of memory.
+fn put_copy(store: *MemoryBlobStore, id: *BlobId, bytes: Span<u8>, draft: bool) -> bool
     var copy: Span<u8> = span_empty<u8>()
-    if size > 0
-        copy = allocator_bytes(@(*store).alloc, size as i64)
+    if bytes.len > 0
+        copy = allocator_bytes(@(*store).alloc, bytes.len)
         if copy.ptr == null
-            return blob_id_zero()
-        var j: i64 = 0
-        while j < copy.len
-            copy[j] = *(data + j)
-            j = j + 1
-
-    (*slot).id = blob_id_copy(@id)
+            return false
+        copy.copy_from(bytes)
+    let slot_index: i32 = take_slot(store)
+    if slot_index == NO_SLOT
+        allocator_free_bytes(@(*store).alloc, copy)
+        return false
+    let slot: *BlobEntry = (*store).entries + slot_index
+    (*slot).id = blob_id_copy(id)
     (*slot).bytes = copy
+    (*slot).room = copy.len
     (*slot).refs = 1
     (*slot).holds_children = false
+    (*slot).borrowed = false
+    (*slot).draft = draft
     (*slot).disk = DiskState.Unsaved
     (*store).count = (*store).count + 1
-    (*store).total_size = (*store).total_size + size
+    (*store).total_size = (*store).total_size + bytes.len as u64
     index_insert(store, @(*slot).id, slot_index)
-    id
+    true
 
 # The name of a borrowed blob: a fixed tag and a counter, not the content's
 # hash. Borrowed blobs are the initramfs's, held in the bootloader's reserved
 # memory; they are never written to an image, so nothing recomputes the name.
 const BORROWED_TAG: u8 = 0xBB
+const DRAFT_TAG: u8 = 0xD7
 const BLOB_ID_SIZE: i32 = 32
 
-fn borrowed_id(counter: u64) -> BlobId
+# A name of `tag` bytes ending in `counter`: never a content hash in practice
+fn counted_id(tag: u8, counter: u64) -> BlobId
     var id: BlobId
     for pos in 0..BLOB_ID_SIZE
-        id.hash[pos] = BORROWED_TAG
+        id.hash[pos] = tag
     var rest: u64 = counter
     var i: i32 = BLOB_ID_SIZE - 1
     while i >= BLOB_ID_SIZE - 8
@@ -402,32 +456,22 @@ pub fn memory_store_put_borrowed(store: *MemoryBlobStore, data: *u8, size: u64) 
     if size > BLOB_MAX_SIZE
         return blob_id_zero()
     (*store).borrowed_next = (*store).borrowed_next + 1
-    var id: BlobId = borrowed_id((*store).borrowed_next)
+    var id: BlobId = counted_id(BORROWED_TAG, (*store).borrowed_next)
 
-    var slot: *BlobEntry = null
-    var slot_index: i32 = -1
-    var i: i32 = 0
-    while i < (*store).capacity
-        let entry: *BlobEntry = (*store).entries + i
-        if (*entry).refs == 0
-            slot = entry
-            slot_index = i
-            break
-        i = i + 1
-    if slot == null
-        let old_cap: i32 = (*store).capacity
-        slot = store_grow(store)
-        if slot == null
-            return blob_id_zero()
-        slot_index = old_cap
-
+    let slot_index: i32 = take_slot(store)
+    if slot_index == NO_SLOT
+        return blob_id_zero()
+    let slot: *BlobEntry = (*store).entries + slot_index
     (*slot).id = blob_id_copy(@id)
     (*slot).bytes = span_empty<u8>()
     if size > 0
         (*slot).bytes = span_from_ptr<u8>(data, size as i64)
+    (*slot).room = 0
     (*slot).refs = 1
     (*slot).holds_children = false
     (*slot).borrowed = true
+    (*slot).draft = false
+    (*slot).disk = DiskState.Unsaved
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + size
     index_insert(store, @(*slot).id, slot_index)
@@ -498,7 +542,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
     while i < (*store).capacity
         let entry: *BlobEntry = (*store).entries + i
         if (*entry).refs > 0 and not (*entry).borrowed
-            allocator_free_bytes(@(*store).alloc, (*entry).bytes)
+            allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
         i = i + 1
     allocator_free(@(*store).alloc, (*store).entries as *u8, entries_bytes((*store).capacity))
     if (*store).index != null
@@ -507,6 +551,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
     (*store).index = null
     (*store).capacity = 0
     (*store).index_capacity = 0
+    (*store).free_head = NO_SLOT
     (*store).count = 0
     (*store).total_size = 0
     0
@@ -582,13 +627,66 @@ pub fn memory_store_slot_size(store: *MemoryBlobStore, slot: i32) -> u64
 # ============================================================================
 
 impl MemoryBlobStore
-    # Mark Writing the blobs a save of `kind` writes: every stored blob, or
-    # those not Saved. How many.
+    # Store a copy of `bytes` as a draft: named by a counter, so nothing is
+    # hashed and equal bytes stored twice are two blobs. One reference for
+    # the caller; the zero BlobId when out of memory or over BLOB_MAX_SIZE.
+    pub fn put_draft(self: @&MemoryBlobStore, bytes: [u8]) -> BlobId
+        if bytes.len as u64 > BLOB_MAX_SIZE
+            return blob_id_zero()
+        self.draft_next = self.draft_next + 1
+        let id: BlobId = counted_id(DRAFT_TAG, self.draft_next)
+        if put_copy(self, @id, bytes, true)
+            return id
+        blob_id_zero()
+
+    # Whether `id` is a stored draft
+    pub fn is_draft(self: @MemoryBlobStore, id: @BlobId) -> bool
+        let entry: *BlobEntry = store_find(self, id)
+        entry != null and entry.draft
+
+    # Whether slot `slot` holds a draft (which no image carries)
+    pub fn slot_draft(self: @MemoryBlobStore, slot: i32) -> bool
+        let entry: *BlobEntry = self.entries + slot
+        entry.refs > 0 and entry.draft
+
+    # The bytes of the draft `id`, resized to `len`, for its one holder to
+    # change where they lie. Bytes up to the old length are kept; bytes past
+    # it are unset. The span is good until the next call on this store. None
+    # when `id` is not a draft, has another holder, or can't grow (out of
+    # memory, or past BLOB_MAX_SIZE): the blob is then as it was.
+    pub fn edit(self: @&MemoryBlobStore, id: @BlobId, len: i64) -> Option<Span<u8>>
+        let entry: *BlobEntry = store_find(self, id)
+        if entry == null or not entry.draft or entry.refs != 1
+            return None
+        if len < 0 or len as u64 > BLOB_MAX_SIZE
+            return None
+        let old: Span<u8> = entry.bytes
+        if len > entry.room
+            let room: i64 = if entry.room * 2 < len then len else entry.room * 2
+            let grown: Span<u8> = allocator_bytes(@self.alloc, room)
+            if grown.ptr == null
+                return None
+            grown.slice(0, old.len).copy_from(old)
+            allocator_free(@self.alloc, old.ptr, entry.room)
+            entry.bytes = grown
+            entry.room = room
+        entry.bytes = span_from_ptr<u8>(entry.bytes.ptr, len)
+        self.total_size = self.total_size - old.len as u64 + len as u64
+        entry.disk = DiskState.Unsaved
+        Some(entry.bytes)
+
+    # Diagnostics (tests): bytes memory_store_put has hashed in this
+    # store's life
+    pub fn hashed_bytes(self: @MemoryBlobStore) -> u64
+        self.hashed
+
+    # Mark Writing the blobs a save of `kind` writes: every stored blob but
+    # the drafts, or those not Saved. How many.
     pub fn stage(self: @&MemoryBlobStore, kind: SaveKind) -> i32
         var staged: i32 = 0
         for slot in 0..self.capacity
             let entry: *BlobEntry = self.entries + slot
-            if entry.refs > 0
+            if entry.refs > 0 and not entry.draft
                 let take: bool = match kind
                     Whole => true
                     Changes => entry.disk != DiskState.Saved

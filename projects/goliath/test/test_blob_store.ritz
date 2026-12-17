@@ -6,10 +6,13 @@ import goliath.blob_store {
     MemoryBlobStore, SaveKind, memory_store_new_in, memory_store_put, memory_store_put_borrowed,
     memory_store_get, memory_store_get_size, memory_store_exists, memory_store_delete,
     memory_store_count, memory_store_total_size, memory_store_free, memory_store_refs,
-    memory_store_release, memory_store_find_probes, memory_store_capacity
+    memory_store_release, memory_store_find_probes, memory_store_capacity, memory_store_retain,
+    memory_store_slot_used, memory_store_slot_id
 }
 import goliath.hosted { memory_store_new }
 import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.option
 
 # Test: New store is empty
 [[test]]
@@ -456,5 +459,78 @@ fn test_store_stage_and_settle_track_what_the_disk_holds() -> i32
     put_text(@&store, "second")
     assert store.stage(SaveKind.Changes) == 1
     store.settle(true, 16)
+    memory_store_free(@store)
+    0
+
+# A draft of `text`'s bytes, one reference for the caller
+fn put_draft_text(store: @&MemoryBlobStore, text: StrView) -> BlobId
+    store.put_draft(span_from_strview(text))
+
+# Whether the slot holding `id` is a draft by slot
+fn slot_is_draft(store: @MemoryBlobStore, id: @BlobId) -> bool
+    for slot in 0..memory_store_capacity(store)
+        var held: BlobId = memory_store_slot_id(store, slot)
+        if memory_store_slot_used(store, slot) and blob_id_eq(@held, id)
+            return store.slot_draft(slot)
+    false
+
+# A draft is named by a counter, so equal bytes are two drafts and nothing
+# is hashed; a put of the same bytes is a content blob, hashed.
+[[test]]
+fn test_draft_is_named_by_a_counter_not_its_bytes() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    let a: BlobId = put_draft_text(@&store, "same")
+    let b: BlobId = put_draft_text(@&store, "same")
+    assert not blob_id_eq(@a, @b), "two drafts of equal bytes"
+    assert store.is_draft(@a) and store.is_draft(@b)
+    assert slot_is_draft(@store, @a)
+    assert store.hashed_bytes() == 0
+    let c: BlobId = put_text(@&store, "same")
+    assert not store.is_draft(@c) and not slot_is_draft(@store, @c)
+    assert store.hashed_bytes() == 4
+    assert memory_store_count(@store) == 3
+    assert store.stage(SaveKind.Whole) == 1, "a save never stages a draft"
+    store.settle(false, 0)
+    memory_store_free(@store)
+    0
+
+# Editing a draft resizes it where it lies, keeping its bytes.
+[[test]]
+fn test_edit_grows_and_shrinks_a_draft_keeping_its_bytes() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    let id: BlobId = put_draft_text(@&store, "abc")
+    match store.edit(@id, 6)
+        Some(bytes) =>
+            assert bytes.len == 6
+            assert bytes.slice(0, 3).as_strview().eq("abc")
+            bytes.slice(3, 6).copy_from(span_from_strview("def"))
+        None =>
+            assert false, "a sole draft grows"
+    assert memory_store_get_size(@store, @id) == 6
+    assert memory_store_total_size(@store) == 6
+    match store.edit(@id, 2)
+        Some(bytes) =>
+            assert bytes.as_strview().eq("ab")
+        None =>
+            assert false, "a sole draft shrinks"
+    assert memory_store_total_size(@store) == 2
+    memory_store_free(@store)
+    0
+
+# Only a draft with one holder is edited: a shared draft, a content blob, a
+# missing one and a negative length are refused.
+[[test]]
+fn test_edit_refuses_what_another_may_read() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    let draft: BlobId = put_draft_text(@&store, "draft")
+    memory_store_retain(@store, @draft)
+    assert store.edit(@draft, 8).is_none(), "a shared draft"
+    memory_store_release(@store, @draft)
+    assert store.edit(@draft, -1).is_none(), "a negative length"
+    let content: BlobId = put_text(@&store, "content")
+    assert store.edit(@content, 8).is_none(), "a content blob"
+    let missing: BlobId = blob_id_zero()
+    assert store.edit(@missing, 8).is_none(), "a missing blob"
+    assert memory_store_get_size(@store, @draft) == 5
     memory_store_free(@store)
     0

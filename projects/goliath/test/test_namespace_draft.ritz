@@ -1,0 +1,150 @@
+# A directory only one tree holds is a draft: named by a counter, changed in
+# place, hashed only when the tree is sealed for an image.
+
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+import ritzlib.option
+import goliath.blob_id { BlobId, blob_id_eq }
+import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_count }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_root, namespace_exists, namespace_mkdir, namespace_delete,
+    namespace_list, namespace_resolve, namespace_fork, namespace_drop, namespace_hold, namespace_unhold, namespace_dir_entry,
+    namespace_seal
+}
+import goliath.dir_entry { NsEntry, dir_entry_name }
+import goliath.error { ErrorCode }
+import test.support.ns_text { put_text, reads }
+
+const MANY_FILES: i64 = 500
+
+[[test_helper]]
+fn same_blob(a: BlobId, b: BlobId) -> bool
+    blob_id_eq(@a, @b)
+
+[[test]]
+fn test_create_in_an_owned_dir_keeps_its_blob() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put_text(@ns, "/d/a", "first") == ErrorCode.Ok
+    let dir: BlobId = namespace_resolve(@ns, "/d")
+    let root: BlobId = namespace_root(@ns)
+    let blobs: i32 = memory_store_count(@store)
+    assert put_text(@ns, "/d/b", "second") == ErrorCode.Ok
+    assert same_blob(namespace_resolve(@ns, "/d"), dir), "the directory is edited where it is"
+    assert same_blob(namespace_root(@ns), root), "no ancestor is rewritten"
+    assert memory_store_count(@store) == blobs + 1, "only the file's blob is new"
+    assert store.is_draft(@dir)
+    assert reads(@ns, "/d/a", "first") and reads(@ns, "/d/b", "second")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_filling_a_dir_hashes_no_directory() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/home") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/home/harland") == ErrorCode.Ok
+    let hashed: u64 = store.hashed_bytes()
+    for i in 0..MANY_FILES
+        var path: String = string_new()
+        format_into(@&path, "/home/harland/n{i}")
+        assert put_text(@ns, path.as_view(), "") == ErrorCode.Ok
+    assert store.hashed_bytes() == hashed, "empty files and drafts hash nothing"
+    var entries: [4]NsEntry
+    assert namespace_list(@ns, "/home/harland", @entries[0], 4) == MANY_FILES as i32
+    assert namespace_exists(@ns, "/home/harland/n499")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_held_dir_lists_as_it_was() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put_text(@ns, "/d/a", "a") == ErrorCode.Ok
+    var held: BlobId = namespace_resolve(@ns, "/d")
+    assert namespace_hold(@ns, @held)
+    assert put_text(@ns, "/d/b", "b") == ErrorCode.Ok
+    assert namespace_delete(@ns, "/d/a") == ErrorCode.Ok
+    assert not same_blob(namespace_resolve(@ns, "/d"), held), "a held directory is copied"
+    match namespace_dir_entry(@ns, @held, 0)
+        Some(e) =>
+            assert dir_entry_name(@e).eq("a"), "the held listing keeps a"
+        None =>
+            assert false, "the held listing keeps its entry"
+    assert namespace_dir_entry(@ns, @held, 1).is_none(), "the held listing gains nothing"
+    namespace_unhold(@ns, @held)
+    assert reads(@ns, "/d/b", "b") and not namespace_exists(@ns, "/d/a")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_change_under_a_fork_leaves_the_fork() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put_text(@ns, "/d/a", "a") == ErrorCode.Ok
+    var cand: Namespace = namespace_fork(@ns)
+    assert put_text(@ns, "/d/b", "b") == ErrorCode.Ok
+    assert namespace_delete(@ns, "/d/a") == ErrorCode.Ok
+    assert reads(@cand, "/d/a", "a") and not namespace_exists(@cand, "/d/b")
+    assert put_text(@cand, "/d/c", "c") == ErrorCode.Ok
+    assert not namespace_exists(@ns, "/d/c")
+    namespace_drop(@cand)
+    assert reads(@ns, "/d/b", "b")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_delete_in_place_keeps_order_and_frees_the_blob() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put_text(@ns, "/d/a", "a") == ErrorCode.Ok
+    assert put_text(@ns, "/d/b", "b") == ErrorCode.Ok
+    assert put_text(@ns, "/d/c", "c") == ErrorCode.Ok
+    let blobs: i32 = memory_store_count(@store)
+    assert namespace_delete(@ns, "/d/b") == ErrorCode.Ok
+    assert memory_store_count(@store) == blobs - 1
+    var entries: [4]NsEntry
+    assert namespace_list(@ns, "/d", @entries[0], 4) == 2
+    assert dir_entry_name(@entries[0]).eq("a") and dir_entry_name(@entries[1]).eq("c")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seal_names_every_dir_by_its_content() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put_text(@ns, "/d/f", "old") == ErrorCode.Ok
+    assert put_text(@ns, "/d/g", "gone") == ErrorCode.Ok
+    assert put_text(@ns, "/d/f", "new") == ErrorCode.Ok
+    assert namespace_delete(@ns, "/d/g") == ErrorCode.Ok
+
+    var other_store: MemoryBlobStore = memory_store_new()
+    var other: Namespace = namespace_new(@other_store)
+    assert namespace_mkdir(@other, "/d") == ErrorCode.Ok
+    assert put_text(@other, "/d/f", "new") == ErrorCode.Ok
+
+    var root: BlobId = namespace_root(@ns)
+    assert store.is_draft(@root)
+    assert namespace_seal(@&ns) == ErrorCode.Ok
+    assert namespace_seal(@&other) == ErrorCode.Ok
+    root = namespace_root(@ns)
+    assert not store.is_draft(@root)
+    var dir: BlobId = namespace_resolve(@ns, "/d")
+    assert not store.is_draft(@dir)
+    assert same_blob(root, namespace_root(@other)), "equal trees seal to one root"
+    assert memory_store_count(@store) == memory_store_count(@other_store), "the drafts are freed"
+
+    let hashed: u64 = store.hashed_bytes()
+    assert namespace_seal(@&ns) == ErrorCode.Ok
+    assert store.hashed_bytes() == hashed, "a sealed tree seals for free"
+    assert put_text(@ns, "/d/h", "h") == ErrorCode.Ok
+    assert reads(@ns, "/d/f", "new") and reads(@ns, "/d/h", "h")
+    memory_store_free(@other_store)
+    memory_store_free(@store)
+    0

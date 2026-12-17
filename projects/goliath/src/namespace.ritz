@@ -4,11 +4,18 @@
 # goliath.dir_entry for their format), so the whole tree is a Merkle tree
 # hanging off one root blob.
 #
-# Changing a file changes its directory's blob, which changes that
-# directory's entry in its parent, and so on up: every write, mkdir or delete
-# rewrites the directories from the changed entry up to the root and then
-# repoints the root. Rewriting only the parent, or repointing the root only
-# when the parent is the root, loses a write below the root.
+# A directory blob is a draft (goliath.blob_store): named by a counter, not
+# its content, so storing one hashes nothing. A change to a directory that
+# only this tree reaches (every directory from the root down to it a draft
+# with one holder) edits it where it lies, and nothing above it changes. A
+# directory something else also holds (a fork, a namespace_hold, a second
+# entry) is copied instead, and the copy is linked into its parent the same
+# way, up to the first directory only this tree reaches, or to a new root.
+# So a create costs the length of one directory's name search, not a rewrite
+# of the path, and a holder's view never changes under it.
+#
+# namespace_seal names every directory by its content again: the Merkle
+# tree an image carries (goliath.image, goliath.block_store).
 #
 # Reclamation is by reference count (goliath.blob_store): a blob is held once
 # per directory entry naming it (in a live directory blob) and the root once
@@ -28,14 +35,20 @@
 # A store holds one namespace.
 
 import ritzlib.strview { StrView, strview_empty }
-import ritzlib.span { Span, span_empty, span_from_strview }
+import ritzlib.span { Span, span_empty, span_from_strview, span_from_ptr }
 import ritzlib.memory { Allocator }
 import ritzlib.gvec { Vec, vec_new_in }
 import ritzlib.result
 import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
 import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
-import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span, memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain, memory_store_release, memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep, memory_store_hold_children, memory_store_holds_children }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span,
+    memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain,
+    memory_store_release,
+    memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep,
+    memory_store_hold_children, memory_store_holds_children
+}
 import goliath.dir_entry {
     DiskDirEntry, NsEntry, Metadata, EntryKind, ENTRY_FILE, ENTRY_DIRECTORY, ENTRY_SYMLINK,
     dir_entry_file, dir_entry_dir, dir_entry_symlink, dir_entry_is_dir, dir_entry_name,
@@ -45,8 +58,9 @@ import goliath.dir_entry {
 import goliath.path { path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new, path_iter_next }
 import goliath.error { ErrorCode }
 
-# Maximum entries per directory. A directory blob is rewritten whole on each
-# change, so this bounds that copy: 4096 entries are about 1.3 MB. A source
+# Maximum entries per directory. A directory blob is copied whole when it is
+# shared and sealed whole for an image, so this bounds that copy: 4096
+# entries are about 1.3 MB. A source
 # tree has directories of several hundred files, and the dev-box image ships
 # the monorepo's (indium's tools/src_layer.py refuses a tree past this).
 pub const MAX_DIR_ENTRIES: i32 = 4096
@@ -180,10 +194,21 @@ fn find_entry_in_dir(ns: *Namespace, dir_id: *BlobId, name: StrView) -> i32
         i = i + 1
     -1
 
-# Store a directory blob; the caller gets one reference. A directory blob not
-# stored before takes a reference on each blob its entries name.
+# Store a directory blob as a draft; the caller gets one reference, and the
+# draft one on each blob its entries name.
 fn put_dir(ns: *Namespace, data: *u8, size: u64) -> BlobId
-    var id: BlobId = memory_store_put((*ns).store, data, size)
+    let id: BlobId = ns.store.put_draft(span_from_ptr<u8>(data, size as i64))
+    hold_entries(ns, id)
+
+# Store a directory blob named by its content; the caller gets one reference.
+# A directory blob not stored before takes a reference on each blob its
+# entries name.
+fn put_sealed_dir(ns: *Namespace, data: *u8, size: u64) -> BlobId
+    hold_entries(ns, memory_store_put(ns.store, data, size))
+
+# `id`, after a directory blob just stored as `id` takes its entries'
+# references (if it holds none yet)
+fn hold_entries(ns: *Namespace, id: BlobId) -> BlobId
     if blob_id_is_zero(@id)
         return id
     if memory_store_hold_children((*ns).store, @id)
@@ -294,6 +319,67 @@ pub fn namespace_drop(fork: *Namespace)
     if not blob_id_is_zero(@root)
         release(fork, @root)
 
+# Name every directory of the tree by its content, so the root is the hash
+# of the whole tree (an image's root: goliath.image). Directories already
+# named so are kept; the drafts they replace are freed. OutOfSpace, with the
+# tree as it was, when a directory can't be stored.
+pub fn namespace_seal(ns: @&Namespace) -> ErrorCode
+    if not ns.store.is_draft(@ns.root)
+        return ErrorCode.Ok
+    live_begin(ns)
+    defer live_end(ns)
+    match sealed(ns, @ns.root)
+        Ok(root) =>
+            var old_root: BlobId = blob_id_copy(@ns.root)
+            ns.root = root
+            release(ns, @old_root)
+            ErrorCode.Ok
+        Err(e) => e
+
+# Directory `dir`, and every directory below it, named by content: one
+# reference for the caller. A directory named so already names only
+# directories named so, and is the answer as it is.
+fn sealed(ns: *Namespace, dir: *BlobId) -> Result<BlobId, ErrorCode>
+    if not ns.store.is_draft(dir)
+        memory_store_retain(ns.store, dir)
+        return Ok(blob_id_copy(dir))
+    let count: i32 = read_dir_count(ns, dir)
+    if count < 0
+        return Err(ErrorCode.CorruptBlob)
+    let alloc: *Allocator = memory_store_allocator(ns.store)
+    let size: u64 = dir_serialized_size(count as u32)
+    let buf: *u8 = allocator_alloc(alloc, size as i64)
+    if buf == null
+        return Err(ErrorCode.OutOfSpace)
+    defer allocator_free(alloc, buf, size as i64)
+    let copy: Span<u8> = span_from_ptr<u8>(buf, size as i64)
+    copy.copy_from(memory_store_get_span(ns.store, dir).slice(0, size as i64))
+    var subs: Vec<BlobId> = vec_new_in<BlobId>(alloc)
+    defer release_each(ns, @subs)
+    seal_entries(ns, buf, count, @&subs)?
+    let id: BlobId = put_sealed_dir(ns, buf, size)
+    if blob_id_is_zero(@id)
+        return Err(ErrorCode.OutOfSpace)
+    Ok(id)
+
+fn release_each(ns: *Namespace, ids: @Vec<BlobId>)
+    for i in 0..ids.len
+        release(ns, @ids[i])
+
+# Seal the subdirectories the `count` entries in `buf` name, renaming each
+# entry; `subs` takes the reference each sealed one comes with.
+fn seal_entries(ns: *Namespace, buf: *u8, count: i32, subs: @&Vec<BlobId>) -> Result<(), ErrorCode>
+    for i in 0..count
+        var entry: NsEntry = dir_entry_deserialize(dir_entry_at(buf, i))
+        if dir_entry_is_dir(@entry) and ns.store.is_draft(@entry.blob_id)
+            let sub: BlobId = sealed(ns, @entry.blob_id)?
+            if not subs.push(sub)
+                release(ns, @sub)
+                return Err(ErrorCode.OutOfSpace)
+            entry.blob_id = sub
+            dir_entry_serialize(@entry, dir_entry_at(buf, i))
+    Ok(())
+
 # A copy of directory `dir` with entry `name` set to `child` with metadata
 # `meta` (or removed, when `child` is null), stored, with one reference for
 # the caller. Zero and *err set on failure.
@@ -363,6 +449,52 @@ fn write_entry(buf: *u8, index: i32, name: StrView, child: *BlobId, kind: EntryK
     entry.metadata = *meta
     dir_entry_serialize(@entry, dir_entry_at(buf, index))
 
+# dir_with done in place, on a directory only this tree reaches: entry
+# `name` set to `child` (which gains the entry's reference) or removed, and
+# the blob it named released. NotFound, or OutOfSpace with `dir` as it was.
+fn dir_edit(
+    ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_kind: EntryKind,
+    meta: *Metadata
+) -> ErrorCode
+    let count: i32 = read_dir_count(ns, dir)
+    if count < 0
+        return ErrorCode.NotFound
+    let idx: i32 = find_entry_in_dir(ns, dir, name)
+    if child == null and idx < 0
+        return ErrorCode.NotFound
+    var new_count: i32 = count
+    if child == null
+        new_count = count - 1
+    else if idx < 0
+        new_count = count + 1
+    if new_count > MAX_DIR_ENTRIES
+        return ErrorCode.OutOfSpace
+    let largest: i32 = if new_count > count then new_count else count
+    let grown: i64 = dir_serialized_size(largest as u32) as i64
+    let bytes: Span<u8> = match ns.store.edit(dir, grown)
+        Some(b) => b
+        None => return ErrorCode.OutOfSpace
+    var gone: BlobId = blob_id_zero()
+    if idx >= 0
+        gone = read_dir_entry(ns, dir, idx).blob_id
+    if child != null
+        memory_store_retain(ns.store, child)
+        let at: i32 = if idx < 0 then count else idx
+        write_entry(bytes.ptr, at, name, child, child_kind, meta)
+    else
+        let from: i64 = dir_entry_at(bytes.ptr, idx + 1) as i64 - bytes.ptr as i64
+        let entry_size: i64 = dir_entry_disk_size()
+        for b in from..bytes.len
+            bytes[b - entry_size] = bytes[b]
+    *(bytes.ptr as *u32) = new_count as u32
+    if new_count < count
+        match ns.store.edit(dir, dir_serialized_size(new_count as u32) as i64)
+            Some(_) => pass
+            None => unreachable("shrinking a draft its one holder edits can't fail")
+    if not blob_id_is_zero(@gone)
+        release(ns, @gone)
+    ErrorCode.Ok
+
 # The metadata a new entry starts with: `size`, no identity, `modified`, `mode`.
 fn new_meta(size: u64, modified: u64, mode: u32) -> Metadata
     Metadata { size: size, file: 0, modified: modified, mode: mode }
@@ -396,10 +528,12 @@ struct Change
     file: u64       # OP_WRITE / OP_IDENTIFY: the identity the entry gets (0: none)
 
 # Relinking a directory changes its blob but preserves its metadata.
+# `owned`: only this tree reaches `dir`, so it is edited in place.
 struct Ancestor
     dir: BlobId
     name: StrView
     meta: Metadata
+    owned: bool
 
 # Live-tree publication (docs/SMP_USER.md §2). The kernel registers a pair
 # so every call that can put a blob into, or free one from, a store a live
@@ -432,10 +566,34 @@ fn live_end(ns: *Namespace)
     let end: fn(*Namespace) = g_publish_end
     end(ns)
 
-# Change the final component of a path.
-fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) -> Result<BlobId, ErrorCode>
-    let idx: i32 = find_entry_in_dir(ns, dir, name)
+# Whether `dir` has one holder and may be edited where it lies (when the
+# directory above it may be too)
+fn sole_draft(ns: *Namespace, dir: *BlobId) -> bool
+    ns.store.is_draft(dir) and memory_store_refs(ns.store, dir) == 1
+
+# Directory `dir` with entry `name` set (or removed, for a null `child`):
+# edited in place when `owned` (Ok(dir), no new reference), else a copy
+# with one reference for the caller.
+fn set_entry(
+    ns: *Namespace, dir: *BlobId, name: StrView, child: *BlobId, child_kind: EntryKind,
+    meta: *Metadata, owned: bool
+) -> Result<BlobId, ErrorCode>
+    if owned
+        let code: ErrorCode = dir_edit(ns, dir, name, child, child_kind, meta)
+        if code != ErrorCode.Ok
+            return Err(code)
+        return Ok(blob_id_copy(dir))
     var err: ErrorCode = ErrorCode.Ok
+    let id: BlobId = dir_with(ns, dir, name, child, child_kind, meta, @err)
+    if blob_id_is_zero(@id)
+        return Err(err)
+    Ok(id)
+
+# Change the final component of a path, in `dir` itself when `owned`.
+fn rewrite_leaf(
+    ns: *Namespace, dir: *BlobId, name: StrView, change: *Change, owned: bool
+) -> Result<BlobId, ErrorCode>
+    let idx: i32 = find_entry_in_dir(ns, dir, name)
     if change.op == OP_CHMOD or change.op == OP_IDENTIFY
         if idx < 0
             return Err(ErrorCode.NotFound)
@@ -444,10 +602,7 @@ fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) ->
             target.metadata.mode = change.mode & MODE_PERM_MASK
         else
             target.metadata.file = change.file
-        let id: BlobId = dir_with(ns, dir, name, @target.blob_id, target.kind, @target.metadata, @err)
-        if blob_id_is_zero(@id)
-            return Err(err)
-        return Ok(id)
+        return set_entry(ns, dir, name, @target.blob_id, target.kind, @target.metadata, owned)
     if (*change).op == OP_DELETE or (*change).op == OP_DETACH
         if idx < 0
             return Err(ErrorCode.NotFound)
@@ -456,10 +611,7 @@ fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) ->
         if must_be_empty and dir_entry_is_dir(@target) and read_dir_count(ns, @target.blob_id) != 0
             return Err(ErrorCode.DirectoryNotEmpty)
         var none: Metadata = new_meta(0, 0, 0)
-        let id: BlobId = dir_with(ns, dir, name, null, ENTRY_FILE, @none, @err)
-        if blob_id_is_zero(@id)
-            return Err(err)
-        return Ok(id)
+        return set_entry(ns, dir, name, null, ENTRY_FILE, @none, owned)
 
     var meta: Metadata = new_meta((*change).size, (*change).modified, (*change).mode)
     meta.file = change.file
@@ -471,16 +623,15 @@ fn rewrite_leaf(ns: *Namespace, dir: *BlobId, name: StrView, change: *Change) ->
             return Err(ErrorCode.NotAFile)
         if (*change).keep_mode
             meta.mode = existing.metadata.mode
-    let id: BlobId = dir_with(ns, dir, name, @change.id, change.kind, @meta, @err)
-    if blob_id_is_zero(@id)
-        return Err(err)
-    Ok(id)
+    set_entry(ns, dir, name, @change.id, change.kind, @meta, owned)
 
-# Descend once, then rebuild from leaf to root. Path depth consumes
-# allocator space instead of a kernel stack frame for each component.
-# The publication pair brackets the whole commit: the root swap and the
-# release of the old tree are the part a reader must not walk through,
-# and an early return still drops the pair.
+# Descend once, then change the leaf directory: in place when only this tree
+# reaches it, else copied and relinked upwards to the first directory that
+# is (edited in place) or to a new root. Path depth consumes allocator space
+# instead of a kernel stack frame for each component. The publication pair
+# brackets the whole commit: an edit in place, the root swap and the release
+# of the old tree are the part a reader must not walk through, and an early
+# return still drops the pair.
 fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
     live_begin(ns)
     defer live_end(ns)
@@ -492,6 +643,7 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
     if parents.cap == 0
         return ErrorCode.OutOfSpace
     var dir: BlobId = blob_id_copy(@ns.root)
+    var owned: bool = sole_draft(ns, @dir)
     var next: StrView = strview_empty()
     while path_iter_next(@iter, @next)
         let idx: i32 = find_entry_in_dir(ns, @dir, name)
@@ -500,23 +652,27 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
         let entry: NsEntry = read_dir_entry(ns, @dir, idx)
         if not dir_entry_is_dir(@entry)
             return ErrorCode.NotADirectory
-        if not parents.push(Ancestor { dir: dir, name: name, meta: entry.metadata })
+        if not parents.push(Ancestor { dir: dir, name: name, meta: entry.metadata, owned: owned })
             return ErrorCode.OutOfSpace
         dir = blob_id_copy(@entry.blob_id)
+        owned = owned and sole_draft(ns, @dir)
         name = next
-    var root: BlobId = match rewrite_leaf(ns, @dir, name, change)
+    var root: BlobId = match rewrite_leaf(ns, @dir, name, change, owned)
         Ok(id) => id
         Err(e) => return e
+    if owned
+        return ErrorCode.Ok
     while parents.len > 0
         var parent: Ancestor = parents.pop()
-        var err: ErrorCode = ErrorCode.Ok
-        let id: BlobId = dir_with(
-            ns, @parent.dir, parent.name, @root, ENTRY_DIRECTORY, @parent.meta, @err
+        let relinked: Result<BlobId, ErrorCode> = set_entry(
+            ns, @parent.dir, parent.name, @root, ENTRY_DIRECTORY, @parent.meta, parent.owned
         )
         release(ns, @root)
-        if blob_id_is_zero(@id)
-            return err
-        root = id
+        root = match relinked
+            Ok(id) => id
+            Err(e) => return e
+        if parent.owned
+            return ErrorCode.Ok
     var old_root: BlobId = blob_id_copy(@ns.root)
     ns.root = root
     release(ns, @old_root)
