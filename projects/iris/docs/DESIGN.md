@@ -318,7 +318,9 @@ Leaves measure themselves:
 
 - `text` asks angelo to shape the string at the theme's face and size, and
   returns the line box. Wrapping text measures at the available width.
-- `image` reports its decoded natural size (imaging), scaled per `fit`.
+- `image` reports its natural size, which its app gives with the image's
+  index, shrunk to the space offered and kept to its aspect. An `icon` is
+  a square as high as its type role's text.
 - `canvas(id)` takes a size from its props and the app draws it (a terminal
   grid, DOOM's framebuffer, a game). It is the only node that sees pixels.
 
@@ -639,9 +641,16 @@ The headless half of I3 is in `lib/ui/`: `Node<M>` and its builders and
 modifiers (`node.ritz`), `App<M>` and `Effect` (`app.ritz`), the frame runtime
 `Ui<M, G>` with pointer capture, hit testing, focus by identity, Tab order, key
 bubbling, the accessibility tree, paint and damage (`ui.ritz`), and `TestUi`
-(`testui.ritz`). Of §8's `image`, `image_part` is built: a rect of an image's
-pixels scaled into a rect of the node's box and cut to it (`PaintOp.ImagePart`),
-which the image viewer's canvas is; the natural-size `image` is not. `canvas(id)`
+(`testui.ritz`). Of §8's leaves, `image_part` is
+a rect of an image's pixels scaled into a rect of the node's box and cut to it
+(`PaintOp.ImagePart`), which the image viewer's canvas is. `image(index, size)`
+is a whole image at its natural size in logical pixels, painted through the
+same `ImagePart` at the output scale and shrunk to its room keeping its aspect.
+`icon(index)` is an image's alpha drawn as a mask in the node's `Tone`
+(`PaintOp.Icon`), a square its `TypeRole` high, so an icon beside a label
+takes the label's size and ink and draws over a selected fill as text does.
+Both are `Role.Image` nodes named by their `.label`; `ui.unlabelled()` finds a
+focusable node with no name, as an icon-only button with no `.label`. `canvas(id)`
 is built: a leaf sized by layout whose pixels the runtime keeps at its box's
 size in physical pixels (`iris.core.canvas`), tells the app through
 `.on_resize(fn(Size) -> M)` once per size, and lends to an `AppCanvas` app to
