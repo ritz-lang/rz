@@ -1,0 +1,259 @@
+# Host tests for the boot suites (src/boot_suite.ritz): the `suite=` list,
+# a suite's manifest, a test's verdict and how its time is printed.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ns }
+import boot_abi.cmdline { CmdlineWords }
+import boot_suite {
+    ManifestError, Secs, SuiteNames, SuiteTest, TestVerdict, builtin_suite_in, is_builtin_suite,
+    secs_of,
+    suite_list_error, suite_manifest_path, suite_names, suite_tests, verdict_of,
+}
+
+# The tests `text` lists; fails the calling test if the manifest is refused.
+[[test_helper]]
+fn tests_of(text: StrView) -> Vec<SuiteTest>
+    match suite_tests(text)
+        Ok(tests) => tests
+        Err(e) =>
+            assert false, "the manifest parses"
+            vec_new<SuiteTest>()
+
+# Why `text` is refused; fails the calling test if it parses.
+[[test_helper]]
+fn manifest_error(text: StrView) -> ManifestError
+    match suite_tests(text)
+        Ok(_) =>
+            assert false, "the manifest is refused"
+            ManifestError.Incomplete("")
+        Err(e) => e
+
+[[test]]
+fn test_suite_names_split_the_list_on_commas() -> i32
+    var names: SuiteNames = suite_names("tier1,core,smoke")
+    var got: [3]StrView
+    var n: i64 = 0
+    while true
+        match names.next()
+            Some(name) =>
+                assert n < 3, "three names"
+                got[n] = name
+                n += 1
+            None => break
+    assert n == 3
+    assert got[0].eq("tier1"), "first"
+    assert got[1].eq("core"), "second"
+    assert got[2].eq("smoke"), "third"
+    0
+
+[[test]]
+fn test_suite_list_error_names_the_bad_name() -> i32
+    assert suite_list_error("tier1").is_none(), "one built-in name"
+    assert suite_list_error("core,smoke_2,x-y").is_none(), "lower case, digits, _ and -"
+    match suite_list_error("core,,smoke")
+        Some(bad) =>
+            assert bad.len == 0, "an empty name between commas"
+        None =>
+            assert false, "an empty name is refused"
+    match suite_list_error("core,")
+        Some(bad) =>
+            assert bad.len == 0, "a trailing comma"
+        None =>
+            assert false, "a trailing comma is refused"
+    match suite_list_error("core,../etc")
+        Some(bad) =>
+            assert bad.eq("../etc"), "a path is not a name"
+        None =>
+            assert false, "a path is refused"
+    match suite_list_error("Core")
+        Some(bad) =>
+            assert bad.eq("Core"), "upper case"
+        None =>
+            assert false, "upper case is refused"
+    0
+
+[[test]]
+fn test_tier1_and_all_are_the_built_in_suite() -> i32
+    assert is_builtin_suite("tier1"), "tier1"
+    assert is_builtin_suite("all"), "all"
+    assert not is_builtin_suite("core"), "core is a manifest"
+    0
+
+[[test]]
+fn test_builtin_suite_in_finds_the_first_built_in_name() -> i32
+    match builtin_suite_in("core,all,tier1")
+        Some(name) =>
+            assert name.eq("all"), "the first of the two"
+        None =>
+            assert false, "all is the built-in suite"
+    assert builtin_suite_in("core,smoke").is_none(), "manifests only"
+    0
+
+[[test]]
+fn test_suite_manifest_path_is_under_etc_suites() -> i32
+    let path = suite_manifest_path("core")
+    assert path.as_view().eq("/etc/suites/core.suite")
+    0
+
+[[test]]
+fn test_suite_tests_reads_each_line_and_skips_comments() -> i32
+    let header: StrView = "# name  secs exit program\n\nhello 10 0 /test/hello\n"
+    var text: String = string_from(header)
+    text.push_str("  exitcode 5 42 /test/exitcode  # the 42 it exits with\n")
+    text.push_str("args 30 0 /test/span_args a b\n")
+    let tests: Vec<SuiteTest> = tests_of(text.as_view())
+    assert tests.len == 3
+    let hello: SuiteTest = tests.get(0)
+    assert hello.name.eq("hello"), "name"
+    assert hello.timeout_secs == 10
+    assert hello.expect == 0
+    assert hello.path.eq("/test/hello"), "path"
+    var none: CmdlineWords = hello.args
+    assert none.next().is_none(), "no arguments"
+    let exitcode: SuiteTest = tests.get(1)
+    assert exitcode.expect == 42
+    assert exitcode.timeout_secs == 5
+    var after: CmdlineWords = exitcode.args
+    assert after.next().is_none(), "a comment is not an argument"
+    var args: CmdlineWords = tests.get(2).args
+    match args.next()
+        Some(a) =>
+            assert a.eq("a"), "first argument"
+        None =>
+            assert false, "two arguments"
+    match args.next()
+        Some(b) =>
+            assert b.eq("b"), "second argument"
+        None =>
+            assert false, "two arguments"
+    assert args.next().is_none(), "only two"
+    0
+
+[[test]]
+fn test_an_empty_manifest_has_no_tests() -> i32
+    assert tests_of("# nothing yet\n").len == 0
+    assert tests_of("").len == 0
+    0
+
+[[test]]
+fn test_suite_tests_refuses_a_line_without_a_program() -> i32
+    match manifest_error("hello 10 0\n")
+        Incomplete(line) =>
+            assert line.eq("hello 10 0"), "the line at fault"
+        BadName | BadTimeout | BadExit | BadPath | Duplicate =>
+            assert false, "a missing program"
+    0
+
+[[test]]
+fn test_suite_tests_refuses_bad_fields() -> i32
+    match manifest_error("hello ten 0 /test/hello\n")
+        BadTimeout(w) =>
+            assert w.eq("ten"), "a word is not a timeout"
+        Incomplete | BadName | BadExit | BadPath | Duplicate =>
+            assert false, "BadTimeout"
+    match manifest_error("hello 0 0 /test/hello\n")
+        BadTimeout(w) =>
+            assert w.eq("0"), "no time at all"
+        Incomplete | BadName | BadExit | BadPath | Duplicate =>
+            assert false, "BadTimeout 0"
+    match manifest_error("hello 3601 0 /test/hello\n")
+        BadTimeout(w) =>
+            assert w.eq("3601"), "over an hour"
+        Incomplete | BadName | BadExit | BadPath | Duplicate =>
+            assert false, "BadTimeout 3601"
+    match manifest_error("hello 10 256 /test/hello\n")
+        BadExit(w) =>
+            assert w.eq("256"), "not an exit status"
+        Incomplete | BadName | BadTimeout | BadPath | Duplicate =>
+            assert false, "BadExit"
+    match manifest_error("hello 10 0 test/hello\n")
+        BadPath(w) =>
+            assert w.eq("test/hello"), "a relative program"
+        Incomplete | BadName | BadTimeout | BadExit | Duplicate =>
+            assert false, "BadPath"
+    match manifest_error("Hello 10 0 /test/hello\n")
+        BadName(w) =>
+            assert w.eq("Hello"), "a name the splitter cannot key on"
+        Incomplete | BadTimeout | BadExit | BadPath | Duplicate =>
+            assert false, "BadName"
+    0
+
+[[test]]
+fn test_suite_tests_refuses_a_name_used_twice() -> i32
+    match manifest_error("a 1 0 /test/hello\nb 1 0 /test/hello\na 1 0 /test/seq10\n")
+        Duplicate(w) =>
+            assert w.eq("a"), "the second a"
+        Incomplete | BadName | BadTimeout | BadExit | BadPath =>
+            assert false, "Duplicate"
+    0
+
+[[test]]
+fn test_manifest_error_says_what_and_where() -> i32
+    let e: ManifestError = ManifestError.BadExit("256")
+    assert e.word().eq("256"), "the word"
+    assert e.reason().len > 0, "a reason"
+    0
+
+[[test]]
+fn test_verdict_of_compares_the_exit_status() -> i32
+    match verdict_of(Some(0), 0)
+        Pass => pass
+        Fail | Timeout =>
+            assert false, "0 expecting 0 passes"
+    match verdict_of(Some(42), 42)
+        Pass => pass
+        Fail | Timeout =>
+            assert false, "42 expecting 42 passes"
+    match verdict_of(Some(42), 0)
+        Fail => pass
+        Pass | Timeout =>
+            assert false, "42 expecting 0 fails"
+    match verdict_of(None, 0)
+        Timeout => pass
+        Pass | Fail =>
+            assert false, "no status is a timeout"
+    assert TestVerdict.Pass.word().eq("PASS"), "PASS"
+    assert TestVerdict.Fail.word().eq("FAIL"), "FAIL"
+    assert TestVerdict.Timeout.word().eq("TIMEOUT"), "TIMEOUT"
+    0
+
+# `nanos` as init prints it after `secs=`, read back from a Secs.
+[[test_helper]]
+fn shown(nanos: i64, whole: i64, pad: StrView, millis: i64) -> bool
+    let s: Secs = secs_of(duration_ns(nanos))
+    assert s.whole == whole
+    assert s.pad().eq(pad), "the zeros before the milliseconds"
+    assert s.millis == millis
+    true
+
+[[test]]
+fn test_secs_of_gives_seconds_and_padded_milliseconds() -> i32
+    assert shown(0, 0, "00", 0), "0.000"
+    assert shown(1_234_567_890, 1, "", 234), "1.234, truncated to the ms"
+    assert shown(7_000_000, 0, "00", 7), "0.007"
+    assert shown(61_050_000_000, 61, "0", 50), "61.050"
+    assert shown(-5, 0, "00", 0), "a clock read backwards is 0.000"
+    0
+
+# The tests the image's manifest `path` lists; fails the calling test if it
+# can't be read or is refused.
+[[test_helper]]
+fn shipped(path: StrView) -> Vec<SuiteTest>
+    match read_file(path)
+        Ok(text) => tests_of(text.as_view())
+        Err(_) =>
+            assert false, "the manifest is in the package"
+            vec_new<SuiteTest>()
+
+[[test]]
+fn test_the_shipped_manifests_parse() -> i32
+    let smoke: Vec<SuiteTest> = shipped("suites/smoke.suite")
+    assert smoke.len == 2
+    assert smoke.get(0).name.eq("pass"), "smoke's first test passes"
+    assert smoke.get(1).name.eq("fail"), "smoke's second fails on purpose"
+    assert shipped("suites/core.suite").len >= 3
+    0

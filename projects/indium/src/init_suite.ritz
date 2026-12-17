@@ -1,0 +1,135 @@
+# init's boot suites: the manifest suites `mode=test suite=...` names
+# (src/boot_suite.ritz has the manifest and the lines printed). Each test
+# runs alone, from a clean cwd with an empty /tmp, and is stopped at its
+# timeout, so one test can neither see what another left nor hang the boot.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { chdir, is_dir, list_dir, read_file, remove_dir_all, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ns }
+import ritzlib.timer { now_nanos }
+import boot_abi.cmdline { CmdlineWords }
+import boot_files { read_boot_entry_ns }
+import boot_suite {
+    Secs, SuiteTest, TestVerdict, secs_of, suite_manifest_path, suite_tests, verdict_of,
+}
+import init_modes { exit_within }
+
+const TMP_DIR: StrView = "/tmp"
+const TEST_CWD: StrView = "/"
+const MILLIS_PER_SEC: i64 = 1000
+
+# Print suite `name`'s opening line: how long the boot took to reach it,
+# from the kernel's first instruction. Allocates nothing.
+pub fn print_suite_boot(name: StrView)
+    match read_boot_entry_ns()
+        Some(entry) =>
+            let s: Secs = secs_of(duration_ns(now_nanos() - entry))
+            print("SUITE {name} BOOT secs={s.whole}.{s.pad()}{s.millis}\n")
+        None => print("SUITE {name} BOOT secs=unknown\n")
+
+# Print test `name`'s closing line: its verdict and how long it `took`.
+pub fn print_test_verdict(name: StrView, verdict: TestVerdict, took: Duration)
+    let s: Secs = secs_of(took)
+    print("TEST {name} {verdict.word()} secs={s.whole}.{s.pad()}{s.millis}\n")
+
+# Run manifest suite `name` and return how many of its tests did not pass.
+# A suite whose manifest is missing or refused counts as one failure.
+pub fn run_manifest_suite(name: StrView) -> i32
+    print_suite_boot(name)
+    let failed: i32 = run_manifest_tests(name)
+    print("SUITE {name} DONE\n")
+    failed
+
+fn run_manifest_tests(name: StrView) -> i32
+    let path: String = suite_manifest_path(name)
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            print("SUITE {name} ERROR no manifest at {path.as_view()} (errno {e.code()})\n")
+            return 1
+    let tests: Vec<SuiteTest> = match suite_tests(text.as_view())
+        Ok(ts) => ts
+        Err(e) =>
+            print("SUITE {name} ERROR {e.reason()}: {e.word()}\n")
+            return 1
+    var failed: i32 = 0
+    for t in tests
+        match run_suite_test(@t)
+            Pass => pass
+            Fail | Timeout =>
+                failed += 1
+    failed
+
+# Run one test from a clean slate and print its START and verdict lines.
+fn run_suite_test(t: @SuiteTest) -> TestVerdict
+    empty_tmp()
+    match chdir(TEST_CWD)
+        Ok(_) => pass
+        Err(e) => print("[init] chdir {TEST_CWD} failed (errno {e.code()})\n")
+    print("TEST {t.name} START\n")
+    let start: Instant = Instant.now()
+    let verdict: TestVerdict = match run_bounded(t)
+        Ok(status) => verdict_of(status, t.expect)
+        Err(e) =>
+            print("[init] {t.path} did not start (errno {e.code()})\n")
+            TestVerdict.Fail
+    print_test_verdict(t.name, verdict, start.elapsed())
+    verdict
+
+# Run `t`'s program and wait for it until its timeout: its exit status, or
+# None when it was still running and init stopped it.
+fn run_bounded(t: @SuiteTest) -> Result<Option<i32>, Errno>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(t.path)
+    var rest: CmdlineWords = t.args
+    while true
+        match rest.next()
+            Some(arg) => argv.push(arg)
+            None => break
+    let cmd: Command = command(t.path, span_from_vec<StrView>(@argv))
+    var child: Child = cmd.spawn()?
+    match exit_within(@&child, t.timeout_secs * MILLIS_PER_SEC)
+        Some(code) => Ok(Some(code))
+        None =>
+            stop(@&child)
+            Ok(None)
+
+# Kill `child` and reap it, so a stopped test leaves no zombie.
+fn stop(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(e) => print("[init] could not stop pid {child.pid()} (errno {e.code()})\n")
+    match child.wait()
+        Ok(_) => pass
+        Err(e) => print("[init] lost pid {child.pid()} (errno {e.code()})\n")
+
+# Remove everything under /tmp, leaving the directory. What can't be
+# removed is reported; the test still runs.
+fn empty_tmp()
+    let names: Vec<String> = match list_dir(TMP_DIR)
+        Ok(ns) => ns
+        Err(e) =>
+            print("[init] cannot list {TMP_DIR} (errno {e.code()})\n")
+            return
+    for name in names
+        var path: String = String.from(TMP_DIR)
+        path.push('/')
+        path.push_str(name.as_view())
+        let removed: Result<(), Errno> = remove_path(path.as_view())
+        match removed
+            Ok(_) => pass
+            Err(e) => print("[init] cannot remove {path.as_view()} (errno {e.code()})\n")
+
+fn remove_path(path: StrView) -> Result<(), Errno>
+    if is_dir(path)
+        return remove_dir_all(path)
+    unlink(path)?
+    Ok(())

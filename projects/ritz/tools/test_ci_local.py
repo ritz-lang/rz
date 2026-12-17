@@ -1084,6 +1084,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_esp_initramfs_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_shell_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
+        "bash projects/harland/tools/boot_suite.sh smoke,core",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dig_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2160,10 +2162,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     richtext editing and saving Markdown on prismd #6590, netd on
     an igb PF with 2 SR-IOV VFs #6214, netd restarted from its
     guest build, signed #6210, and a service's app exchange handed
-    over with the NIC #6205, and rperf on a NIC queue pair of its own
-    #6213), and a 20G desktop disk whole on /home and /var #6748)."""
+    over with the NIC #6205, rperf on a NIC queue pair of its own
+    #6213, a 20G desktop disk whole on /home and /var #6748, and one
+    boot of the smoke and core suites, a result per test #6720)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 64, names
+    assert len(names) == 65, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -2434,6 +2437,52 @@ def test_one_failed_boot_fails_the_gate_and_the_rest_still_runs(
     out = capsys.readouterr().out
     assert "[build-all] Boot bad (exit 5)" in out
     assert "Boot good" in out
+
+
+# A boot suite's step: its boot writes suite-results.tsv into its KEEP_WORK
+# (projects/harland/tools/boot_suite.py), one row a test.
+SUITE_BOOT_WF = """\
+jobs:
+  build-all:
+    steps:
+      - name: Build the OS image (ritz0)
+        run: echo build
+      - name: Boot suites
+        run: KEEP_WORK="$PWD/logs" bash -c 'printf "smoke/pass\\tPASS\\t0.012\\tok\\ncore/stuck\\tTIMEOUT\\t10.001\\tbad\\n" > "$KEEP_WORK/suite-results.tsv"; exit {rc}'
+"""
+
+
+@pytest.mark.integration
+def test_a_boot_suite_reports_each_test_as_a_step(tmp_path, monkeypatch, capsys):
+    wf = tmp_path / "main.yml"
+    wf.write_text(SUITE_BOOT_WF.format(rc=1))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    assert ci_local.main(["--job", "build-all"]) == 1
+    out = capsys.readouterr().out
+    assert "[build-all] Boot suites / core/stuck (TIMEOUT)" in out
+    assert "Boot suites / smoke/pass (PASS)" not in out, "a pass is not a failure"
+    timing = [ln for ln in out.splitlines() if ln.strip().startswith("Boot suites / ")]
+    assert len(timing) == 2, out
+    assert re.search(r"Boot suites / smoke/pass\s+0\.0s\s+rc=0", out), out
+    assert re.search(r"Boot suites / core/stuck\s+10\.0s\s+rc=1", out), out
+
+
+@pytest.mark.integration
+def test_a_boot_suite_reports_no_rows_a_previous_run_left(tmp_path, monkeypatch, capsys):
+    wf = tmp_path / "main.yml"
+    wf.write_text(SUITE_BOOT_WF.replace("printf", "false && printf").format(rc=1))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    stale = tmp_path / "logs" / "00-boot-suites"
+    stale.mkdir(parents=True)
+    (stale / "suite-results.tsv").write_text("old/test\tFAIL\t1.000\tbad\n")
+    assert ci_local.main(["--job", "build-all"]) == 1
+    out = capsys.readouterr().out
+    assert "[build-all] Boot suites (exit 1)" in out
+    assert "old/test" not in out
 
 
 PARALLEL_BOOT_WF = """\
