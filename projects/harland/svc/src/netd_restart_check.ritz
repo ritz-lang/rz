@@ -28,7 +28,7 @@ import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 import libnet.blocking { BlockingTcp, net_attach, reconnect }
 import libnet.error { NetError }
-import supervised_netd { wait_for_supervised_netd }
+import supervised_netd { wait_for_handover }
 
 const PACKAGE: StrView = "/src/rz/projects/harland/system"
 const BUILT: StrView = "/src/rz/projects/harland/system/build/debug/netd"
@@ -52,7 +52,7 @@ const SVC_REFUSED: i32 = 1
 
 # Why the check failed.
 enum CheckFail
-    NoNetd                          # svcd started no netd within NETD_LIMIT_MS
+    NoNetd                          # svcd's netd did not take over within NETD_LIMIT_MS
     Attach(NetError)                # no attachment to netd
     Reconnect(NetError)             # no attachment to the new netd
     Connect(NetError)               # the connection to the host did not open
@@ -69,7 +69,8 @@ enum CheckFail
 impl CheckFail
     fn report(self: @CheckFail)
         match *self
-            NoNetd => print("[netd_restart] FAIL no netd under svcd within {NETD_LIMIT_MS} ms\n")
+            NoNetd =>
+                print("[netd_restart] FAIL svcd's netd did not take over in {NETD_LIMIT_MS} ms\n")
             Attach(e) => print("[netd_restart] FAIL attach: {e.message()}\n")
             Reconnect(e) => print("[netd_restart] FAIL reconnect: {e.message()}\n")
             Connect(e) => print("[netd_restart] FAIL connect: {e.message()}\n")
@@ -182,12 +183,22 @@ fn restart_while_connected() -> Result<Child, CheckFail>
     print("[netd_restart] dropped: network service gone\n")
     Ok(svc)
 
-fn run() -> Result<(), CheckFail>
-    if wait_for_supervised_netd(None, NETD_LIMIT_MS).is_none()
+# Attach to svcd's netd once it is the only netd, retrying until it has
+# published its service: the kernel's netd exits before svcd's has.
+fn attach_to_supervised() -> Result<(), CheckFail>
+    let started: i64 = now_millis()
+    if wait_for_handover(NETD_LIMIT_MS).is_none()
         return Err(CheckFail.NoNetd)
-    match net_attach()
-        Ok(_) => pass
-        Err(e) => return Err(CheckFail.Attach(e))
+    loop
+        match net_attach()
+            Ok(_) => return Ok(())
+            Err(e) =>
+                if now_millis() - started >= NETD_LIMIT_MS
+                    return Err(CheckFail.Attach(e))
+        sleep_ms(RETRY_MS)
+
+fn run() -> Result<(), CheckFail>
+    attach_to_supervised()?
     var svc: Child = restart_while_connected()?
     match reconnect()
         Ok(_) => pass
