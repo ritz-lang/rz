@@ -7,13 +7,16 @@
 # tag reaches, so layers two images share stay.
 
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, SEEK_SET, fd_open }
 import ritzlib.fs {
     file_size, list_dir, path_exists, path_join, read_file, rename, unlink, write_file,
 }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hex { hex_encode }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -21,6 +24,8 @@ import ritzlib.strview { StrView, strview_from_bytes }
 import lib.config { ImageConfig }
 import lib.error { PullError }
 import lib.manifest { descriptor_digest, layer_digests, parse_manifest, require_schema }
+import squeeze.inflate { ByteSource, Halt, STREAM_CHUNK }
+
 import lib.store { MAX_BLOB_BYTES, blob_path, digest_hex, digest_of, repositories_path }
 
 # The largest image config read; Docker Hub's are a few KiB.
@@ -153,6 +158,67 @@ pub fn read_blob(root: StrView, digest: StrView) -> Result<String, PullError>
     if not hashed.as_view().eq(digest)
         return Err(PullError.DigestMismatch(string_from(digest)))
     Ok(body)
+
+# A stored blob whose digest has been checked, read from its start a piece
+# at a time. The caller closes it.
+pub struct BlobReader
+    fd: Fd
+
+impl BlobReader
+    # Release the descriptor. Closing a file only read loses nothing, so a
+    # close error has nothing to report.
+    pub fn close(self: @&BlobReader)
+        match self.fd.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+impl ByteSource for BlobReader
+    fn read(self: @&BlobReader, buf: [u8]) -> Result<i64, Halt>
+        match self.fd.read(buf)
+            Ok(n) => Ok(n)
+            Err(_) => Err(Halt.Source)
+
+# The blob at `digest`, hashed again a chunk at a time and then handed back
+# from its first byte, so it is checked before any of it is used and never
+# held whole. Err as read_blob.
+pub fn open_blob(root: StrView, digest: StrView) -> Result<BlobReader, PullError>
+    let path: String = blob_path(root, digest)?
+    let size: i64 = match file_size(path.as_view())
+        Ok(n) => n
+        Err(e) => return Err(store_io("read blob", e))
+    if size > MAX_BLOB_BYTES
+        return Err(PullError.TooLarge(size))
+    var blob: BlobReader = match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(fd) => BlobReader { fd: fd }
+        Err(e) => return Err(store_io("open blob", e))
+    match streamed_digest(@blob.fd)
+        Ok(hashed) =>
+            if not hashed.as_view().eq(digest)
+                blob.close()
+                return Err(PullError.DigestMismatch(string_from(digest)))
+        Err(e) =>
+            blob.close()
+            return Err(store_io("read blob", e))
+    match blob.fd.seek(0, SEEK_SET)
+        Ok(_) => Ok(blob)
+        Err(e) =>
+            blob.close()
+            Err(store_io("rewind blob", e))
+
+# `sha256:` plus the hex of everything `fd` has left to read.
+fn streamed_digest(fd: @Fd) -> Result<String, Errno>
+    var hash: Sha256 = Sha256.new()
+    var chunk: Vec<u8> = vec_zeroed<u8>(STREAM_CHUNK)
+    loop
+        let n: i64 = fd.read(chunk[0..chunk.len()])?
+        if n == 0
+            break
+        hash.update(chunk[0..n])
+    let raw: [32]u8 = hash.finish()
+    let hex: String = hex_encode(@raw)
+    var out: String = string_from(DIGEST_PREFIX)
+    out.push_string(@hex)
+    Ok(out)
 
 # The config and layers of the image whose manifest is `manifest_digest`.
 pub fn stored_image(root: StrView, manifest_digest: StrView) -> Result<StoredImage, PullError>

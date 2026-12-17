@@ -3,6 +3,7 @@
 
 import ritzlib.fs { path_exists, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -11,10 +12,12 @@ import ritzlib.testlib { sandbox_path }
 import lib.config { ImageConfig }
 import lib.error { PullError }
 import lib.image {
-    StoredImage, Tagged, collect_blobs, find_tag, image_config_of, read_blob, read_tags,
-    remove_tag, stored_image,
+    BlobReader, StoredImage, Tagged, collect_blobs, find_tag, image_config_of, open_blob,
+    read_blob, read_tags, remove_tag, stored_image,
 }
 import lib.pull { parse_image }
+import squeeze.inflate { ByteSource, STREAM_CHUNK }
+
 import lib.store { blob_path, digest_of, prepare_store, record_tag, store_blob }
 
 const ALPINE_CONFIG: StrView = "{\"architecture\":\"amd64\",\"config\":{\"Env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\"Cmd\":[\"/bin/sh\"],\"WorkingDir\":\"\"},\"os\":\"linux\"}"
@@ -302,4 +305,75 @@ fn test_remove_tag_then_collect_frees_only_unshared_blobs() -> i32
             assert list.len == 1, "alpine remains"
         Err(_) =>
             assert false, "tags read"
+    0
+
+# Everything `blob` has left, read in pieces of `step` bytes.
+[[test_helper]]
+fn drained(blob: @&BlobReader, step: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    var piece: Vec<u8> = vec_new<u8>()
+    for i in 0..step
+        piece.push(0)
+    loop
+        match blob.read(piece[0..step])
+            Ok(n) =>
+                if n == 0
+                    break
+                let got: [u8] = piece[0..n]
+                out.push_span(got)
+            Err(_) =>
+                assert false, "the blob reads"
+                break
+    out
+
+[[test]]
+fn test_open_blob_checks_the_digest_then_reads_from_the_start() -> i32
+    let root: String = sandbox_path("oci", "openblob")
+    match prepare_store(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the store is made"
+    var text: String = string_new()
+    while text.len() < 2 * STREAM_CHUNK + 9
+        text.push_str("layer bytes ")
+    let digest: String = put_blob(root.as_view(), text.as_view())
+    let good: Result<BlobReader, PullError> = open_blob(root.as_view(), digest.as_view())
+    var read_back: Vec<u8> = vec_new<u8>()
+    match good
+        Ok(blob) =>
+            var reader: BlobReader = blob
+            read_back = drained(@&reader, 4000)
+            reader.close()
+        Err(_) =>
+            assert false, "an intact blob opens"
+    let path: String = match blob_path(root.as_view(), digest.as_view())
+        Ok(p) => p
+        Err(_) => string_new()
+    match write_file(path.as_view(), "tampered")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the blob is rewritten"
+    let bad: Result<BlobReader, PullError> = open_blob(root.as_view(), digest.as_view())
+    let absent: Result<BlobReader, PullError> = open_blob(root.as_view(), digest_of(span_from_strview("never stored")).as_view())
+    remove_dir_all(root.as_view())
+    assert read_back.len == text.len(), "every byte, from the first"
+    let want: [u8] = span_from_strview(text.as_view())
+    for i in 0..want.len
+        assert read_back[i] == want[i], "the same bytes"
+    match bad
+        Ok(_) =>
+            assert false, "a changed blob is refused"
+        Err(e) =>
+            match e
+                DigestMismatch(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | BadConfig | BadDigest | UnexpectedStatus | TooLarge | Store | Transport =>
+                    assert false, "DigestMismatch"
+    match absent
+        Ok(_) =>
+            assert false, "an absent blob is refused"
+        Err(e) =>
+            match e
+                Store(_) => pass
+                BadReference | BadAuth | Unauthorized | NoAmd64 | BadManifest | BadConfig | DigestMismatch | BadDigest | UnexpectedStatus | TooLarge | Transport =>
+                    assert false, "Store"
     0

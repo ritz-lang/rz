@@ -368,3 +368,91 @@ fn read_u32_be(input: [u8], at: i64) -> u32
     let b2: u32 = input.get(at + 2) as u32
     let b3: u32 = input.get(at + 3) as u32
     (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+
+# ============================================================================
+# Streaming gzip: compressed bytes pulled from a source, output to a sink
+# ============================================================================
+
+# Why a streamed gzip decode stopped: the stream itself, or the source or the
+# sink, which keep their own reason.
+pub enum GunzipError
+    Bad(SqueezeError)
+    Halted(Halt)
+
+# Decode the gzip member `src` gives and send its bytes to `sink`, at most
+# STREAM_CHUNK at a time; the result is how many. Memory stays two fixed
+# buffers whatever the stream's size. Output past `output_limit` is
+# Bad(OutputLimitExceeded). The trailer is checked after the last byte is
+# sent, so a sink sees a corrupt stream's bytes before the error. Bytes after
+# the member are not read.
+pub fn gunzip_stream<S: ByteSource, K: ByteSink>(
+    src: @&S, sink: @&K, output_limit: i64
+) -> Result<i64, GunzipError>
+    var bits: StreamBits = StreamBits.new()
+    var out: StreamOut = StreamOut.new(output_limit)
+    gzip_stream_header(@&bits, src)?
+    streamed(inflate_stream(@&bits, src, @&out, sink))?
+    streamed(stream_flush(@&out, sink))?
+    bits.align()
+    let expected_crc: u32 = stream_u32_le(@&bits, src)?
+    let expected_isize: u32 = stream_u32_le(@&bits, src)?
+    if out.crc.finish() != expected_crc
+        return Err(GunzipError.Bad(SqueezeError.BadChecksum))
+    if ((out.total & SIZE_MOD_32) as u32) != expected_isize
+        return Err(GunzipError.Bad(SqueezeError.BadChecksum))
+    Ok(out.total)
+
+
+fn streamed<T>(result: Result<T, StreamFail>) -> Result<T, GunzipError>
+    match result
+        Ok(value) => Ok(value)
+        Err(fail) => match fail
+            StreamFail.Deflate(e) => Err(GunzipError.Bad(squeeze_error(e)))
+            StreamFail.Halted(halt) => Err(GunzipError.Halted(halt))
+
+
+fn stream_byte<S: ByteSource>(bits: @&StreamBits, src: @&S) -> Result<u8, GunzipError>
+    let value: u32 = streamed(stream_take(bits, src, 8))?
+    Ok(value as u8)
+
+
+fn stream_u32_le<S: ByteSource>(bits: @&StreamBits, src: @&S) -> Result<u32, GunzipError>
+    var value: u32 = 0
+    for i in 0..4
+        value = value | ((stream_byte(bits, src)? as u32) << (8 * i) as u32)
+    Ok(value)
+
+
+# The gzip header (RFC 1952 Section 2.3), consumed.
+fn gzip_stream_header<S: ByteSource>(bits: @&StreamBits, src: @&S) -> Result<(), GunzipError>
+    let magic_1: u8 = stream_byte(bits, src)?
+    let magic_2: u8 = stream_byte(bits, src)?
+    if magic_1 != GZIP_MAGIC_1 or magic_2 != GZIP_MAGIC_2
+        return Err(GunzipError.Bad(SqueezeError.BadHeader))
+    if stream_byte(bits, src)? != GZIP_CM_DEFLATE
+        return Err(GunzipError.Bad(SqueezeError.BadHeader))
+    let flags: u8 = stream_byte(bits, src)?
+    if (flags & GZIP_RESERVED_FLAGS) != 0
+        return Err(GunzipError.Bad(SqueezeError.BadHeader))
+    for i in 4..GZIP_HEADER_SIZE
+        stream_byte(bits, src)?
+    if (flags & GZIP_FEXTRA) != 0
+        let lo: i64 = stream_byte(bits, src)? as i64
+        let hi: i64 = stream_byte(bits, src)? as i64
+        for i in 0..(lo | (hi << 8))
+            stream_byte(bits, src)?
+    if (flags & GZIP_FNAME) != 0
+        skip_stream_text(bits, src)?
+    if (flags & GZIP_FCOMMENT) != 0
+        skip_stream_text(bits, src)?
+    if (flags & GZIP_FHCRC) != 0
+        stream_byte(bits, src)?
+        stream_byte(bits, src)?
+    Ok(())
+
+
+fn skip_stream_text<S: ByteSource>(bits: @&StreamBits, src: @&S) -> Result<(), GunzipError>
+    while stream_byte(bits, src)? != 0
+        pass
+    Ok(())

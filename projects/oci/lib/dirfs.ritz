@@ -5,7 +5,11 @@
 # section 6).
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { chmod, hard_link, lstat, list_dir, mkdir_all, mode_is_dir, mode_is_file, mode_is_link, path_dirname, path_join, remove_dir_all, symlink, unlink, write_file_bytes }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_adopt, fd_open }
+import ritzlib.fs {
+    chmod, hard_link, lstat, list_dir, mkdir_all, mode_is_dir, mode_is_file, mode_is_link,
+    path_dirname, path_join, remove_dir_all, symlink, unlink,
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -21,12 +25,23 @@ pub struct Placed
     gid: i64
     mode: i64
 
+# The file begin_file opened, written piece by piece until end_file. `fd`
+# is closed when no file is open.
+struct OpenFile
+    fd: Fd
+    member: Placed
+
 pub struct DirFs
     root: String
     placed: Vec<Placed>
+    open: OpenFile
 
 pub fn dir_new(root: StrView) -> DirFs
-    DirFs { root: string_from(root), placed: vec_new<Placed>() }
+    DirFs {
+        root: string_from(root),
+        placed: vec_new<Placed>(),
+        open: OpenFile { fd: fd_adopt(CLOSED), member: placed_none() },
+    }
 
 pub fn placed_uid(fs: @DirFs, at: i64) -> i64
     let row: @Placed = @fs.placed[at]
@@ -63,17 +78,40 @@ impl LayerFs for DirFs
                 else
                     Node.Other
 
-    fn put_file(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64, data: [u8]) -> Result<(), WriteError>
+    fn begin_file(
+        self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64
+    ) -> Result<(), WriteError>
+        if self.open.fd.valid()
+            return Err(failed_text("a file is already open"))
         let abs: String = full(self, path)
         erase(abs.as_view())?
         ensure_parent(abs.as_view())?
-        match write_file_bytes(abs.as_view(), data)
+        self.open.fd = match fd_open(abs.as_view(), O_WRONLY | O_CREAT | O_TRUNC, NEW_FILE_MODE)
+            Ok(fd) => fd
+            Err(err) => return Err(failed("create", err))
+        self.open.member = Placed { path: string_from(path), uid: uid, gid: gid, mode: mode }
+        Ok(())
+
+    fn write_file(self: @&DirFs, data: [u8]) -> Result<(), WriteError>
+        match self.open.fd.write_all(data)
+            Ok(_) => Ok(())
+            Err(err) => Err(failed("write", err))
+
+    fn end_file(self: @&DirFs) -> Result<(), WriteError>
+        if not self.open.fd.valid()
+            return Err(failed_text("no file is open"))
+        match self.open.fd.close()
             Ok(_) => pass
-            Err(err) => return Err(failed("write", err))
+            Err(err) => return Err(failed("close", err))
+        let path: String = self.open.member.path.clone()
+        let uid: i64 = self.open.member.uid
+        let gid: i64 = self.open.member.gid
+        let mode: i64 = self.open.member.mode
+        let abs: String = full(self, path.as_view())
         match chmod(abs.as_view(), bits(mode))
             Ok(_) => pass
             Err(err) => return Err(failed("chmod", err))
-        note(self, path, uid, gid, mode)
+        note(self, path.as_view(), uid, gid, mode)
 
     fn put_dir(self: @&DirFs, path: StrView, uid: i64, gid: i64, mode: i64) -> Result<(), WriteError>
         let abs: String = full(self, path)
@@ -137,6 +175,22 @@ impl LayerFs for DirFs
                     erase(child.as_view())?
                     i += 1
                 Ok(())
+
+# A file a layer left open when it failed is closed with its writer.
+impl Drop for DirFs
+    fn drop(self: @&DirFs)
+        match self.open.fd.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+fn placed_none() -> Placed
+    Placed { path: string_new(), uid: 0, gid: 0, mode: 0 }
+
+# The raw number fd_adopt turns into an Fd with nothing open.
+const CLOSED: i32 = -1
+
+# Owner read and write until end_file applies the member's own mode.
+const NEW_FILE_MODE: i32 = 384
 
 fn full(fs: @DirFs, path: StrView) -> String
     if path.len == 0
