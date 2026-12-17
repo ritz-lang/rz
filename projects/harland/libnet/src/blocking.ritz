@@ -24,7 +24,7 @@ import libnet.tcp { TcpStream }
 var g_exchange: NetExchange
 # The attached session, which netd is woken and parked on.
 var g_net_session: Session
-# True after net_init, until reconnect releases the handle.
+# True after net_init, until detach releases the handle.
 var g_held: bool
 
 # One park lasts at most this long; every service event ends it sooner.
@@ -45,9 +45,7 @@ pub fn net_init(session: @Session)
 # lease. The old handle has to go first: a process that still holds one
 # cannot NetAttach. Err(NoDev) when no lease arrives, or the new attach fails.
 pub fn reconnect() -> Result<(), NetError>
-    if g_held
-        g_net_session.release()
-        g_held = false
+    detach()
     if not wait_for_service()
         return Err(NetError.NoDev)
     let session: Session = match Session.attach()
@@ -55,6 +53,15 @@ pub fn reconnect() -> Result<(), NetError>
         Err(_) => return Err(NetError.NoDev)
     net_init(@session)
     Ok(())
+
+# Let go of the attachment: the exchange touches its region no more, and the
+# handle is dropped. The kernel unmaps a retired region SHM_DETACH_TIMEOUT_MS
+# after netd's exit, so anything still on the old exchange must not read it.
+fn detach()
+    g_exchange.retire()
+    if g_held
+        g_net_session.release()
+        g_held = false
 
 # Attach this process to netd, once netd has a configured lease, unless it
 # is attached already. Every client in the process shares the one
@@ -100,7 +107,8 @@ fn wake()
 
 # Wake netd, then park until it answers, the exchange is retired, or
 # `deadline` passes. Err(TimedOut) when the deadline has passed.
-# Err(ServiceGone) when netd's exit retired the exchange.
+# Err(ServiceGone) when netd's exit retired the exchange, which is then
+# detached: the next net_attach attaches afresh.
 fn wait_for_event(deadline: Option<i64>) -> Result<(), NetError>
     wake()
     wait_notice(deadline, false)
@@ -116,7 +124,9 @@ fn wait_notice(deadline: Option<i64>, writer: bool) -> Result<(), NetError>
         None => return Err(NetError.TimedOut)
     let notice: ParkNotice = if writer then g_net_session.park_writer(ms) else g_net_session.park(ms)
     match notice
-        ParkNotice.ServiceGone => Err(NetError.ServiceGone)
+        ParkNotice.ServiceGone =>
+            detach()
+            Err(NetError.ServiceGone)
         ParkNotice.Inbox(_) => Ok(())
         ParkNotice.Woke => Ok(())
 

@@ -1143,3 +1143,115 @@ fn test_listener_accepts_an_ipv6_peer() -> i32
         Result.Err(_) =>
             assert false, "the accept succeeds"
     0
+
+# ---------------------------------------------------------------------------
+# A retired exchange: once the service is gone, the kernel unmaps the region
+# after SHM_DETACH_TIMEOUT_MS (RING2_NET.md), so no call reads or writes the
+# rings again. Bytes already copied out are still the app's to read.
+# ---------------------------------------------------------------------------
+
+# The event-ring slots the fake service published that the app has not
+# released.
+[[test_helper]]
+fn events_unread(svc: @AppProducer) -> u64
+    match svc.used()
+        Result.Ok(n) => n
+        Result.Err(_) =>
+            assert false, "the event ring is open"
+            0
+
+# A connected stream on a fresh exchange, as `establish` makes it.
+[[test_helper]]
+fn connected(svc: @&AppProducer, req: @&AppConsumer, handle: u32) -> TcpStream
+    match establish(svc, req, sa(10, 0, 2, 2, 8088), handle)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the handshake completes"
+            unreachable("assert false stops the test")
+
+[[test_helper]]
+fn is_service_gone(e: NetError) -> bool
+    match e
+        NetError.ServiceGone => true
+        _ => false
+
+[[test]]
+fn test_a_retired_exchange_leaves_the_event_ring_unread() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let stream = connected(@&svc, @&req, 21)
+    let payload: [3]u8 = [7, 8, 9]
+    assert svc_publish(@&svc, EV_STREAM, 0, 21, 0, 0, no_addr(), @payload), "service sends"
+    let unread: u64 = events_unread(@svc)
+
+    g_exchange.retire()
+    var buf: [8]u8 = [0; 8]
+    match stream.read(@buf)
+        Result.Ok(_) =>
+            assert false, "a retired exchange has no bytes for the read"
+        Result.Err(e) =>
+            assert is_service_gone(e), "the read names the service gone"
+    assert events_unread(@svc) == unread, "the event ring is not read after retire"
+    0
+
+[[test]]
+fn test_a_retired_exchange_publishes_no_request() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let stream = connected(@&svc, @&req, 22)
+
+    g_exchange.retire()
+    drop_stream(stream)
+    assert take_req(@&req).kind == 0, "the drop publishes no APP_CLOSE"
+    match TcpStream.connect(@&g_exchange, sa(10, 0, 2, 2, 80))
+        Result.Ok(_) =>
+            assert false, "a retired exchange connects nothing"
+        Result.Err(e) =>
+            assert is_service_gone(e), "the connect names the service gone"
+    assert take_req(@&req).kind == 0, "the connect publishes no APP_CONNECT"
+    0
+
+[[test]]
+fn test_bytes_copied_before_retire_are_still_read() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let stream = connected(@&svc, @&req, 23)
+    let payload: [5]u8 = [1, 2, 3, 4, 5]
+    assert svc_publish(@&svc, EV_STREAM, 0, 23, 0, 0, no_addr(), @payload), "service sends"
+    var two: [2]u8 = [0; 2]
+    assert read_now(@stream, @two) == 2, "the first read copies the slot out"
+
+    g_exchange.retire()
+    var rest: [8]u8 = [0; 8]
+    assert read_now(@stream, @rest) == 3, "the queued tail is read"
+    assert rest[0] == 3 and rest[2] == 5, "in order"
+    match stream.read(@rest)
+        Result.Ok(_) =>
+            assert false, "nothing is left once the tail is read"
+        Result.Err(e) =>
+            assert is_service_gone(e), "then the service is gone"
+    0
+
+[[test]]
+fn test_a_retired_exchange_leaves_a_half_read_jumbo_slot() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let stream = connected(@&svc, @&req, 24)
+    var body: [3000]u8 = [0; 3000]
+    assert svc_publish(@&svc, EV_STREAM, 0, 24, 0, 0, no_addr(), @body), "the jumbo event publishes"
+    var piece: [1000]u8 = [0; 1000]
+    assert read_now(@stream, @piece) == 1000, "a prefix of the slot"
+    let unread: u64 = events_unread(@svc)
+
+    g_exchange.retire()
+    match stream.read(@piece)
+        Result.Ok(_) =>
+            assert false, "the rest of the slot is on the retired ring"
+        Result.Err(e) =>
+            assert is_service_gone(e), "the read names the service gone"
+    assert events_unread(@svc) == unread, "the slot is not read after retire"
+    0
