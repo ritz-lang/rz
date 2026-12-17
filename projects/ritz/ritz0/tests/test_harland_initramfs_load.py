@@ -207,8 +207,23 @@ pub fn realtime_ns_now() -> Option<u64>
     None
 """
 
+# kfs.ritz opens a pool on the kernel's deep stack (syscall/deep_stack.ritz);
+# a host process's stack holds it, so the body runs in place.
+DEEP_STACK_STUB = """\
+import ritzlib.result { Result }
+
+pub enum DeepStackError
+    Busy
+    NoMemory
+
+pub fn on_deep_stack<T>(body: fn(@&T), arg: @&T) -> Result<(), DeepStackError>
+    body(arg)
+    Ok(())
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
+    "syscall/deep_stack.ritz": DEEP_STACK_STUB,
     "klog.ritz": KLOG_STUB,
     "io.ritz": IO_STUB,
     "mm/heap.ritz": HEAP_STUB,

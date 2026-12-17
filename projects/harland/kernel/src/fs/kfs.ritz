@@ -30,6 +30,7 @@ import mm.heap { kalloc, kfree, heap_get_free }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
 import io { disable_interrupts, enable_interrupts, cpu_pause }
 import syscall.errno { Errno }
+import syscall.deep_stack { DeepStackError, on_deep_stack }
 import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
@@ -143,6 +144,19 @@ fn kfs_gate_wake()
 
 fn kfs_gate() -> SaveGate
     SaveGate { held: false, waits: 0, park: kfs_gate_park, wake: kfs_gate_wake }
+
+# A pool's open is deeper than a syscall stack: kfs_mount (BlockKeyInstall)
+# and a save's recovery run it on the deep stack (syscall/deep_stack.ritz).
+fn deep_errno(why: DeepStackError) -> Errno
+    match why
+        DeepStackError.Busy => Errno.Again
+        DeepStackError.NoMemory => Errno.NoMem
+
+# The Persist's `deep`.
+fn kfs_deep(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
+    match on_deep_stack<Persist>(body, p)
+        Ok(_) => Ok(())
+        Err(why) => Err(deep_errno(why))
 
 # Result<(), Errno> as the i32 the syscalls return
 fn kfs_rc(r: Result<(), Errno>) -> i32
@@ -284,8 +298,20 @@ pub fn kfs_key_installed()
 # be recoverable, unless `format` (the storage-format boot option) asks to
 # format it. 0; Errno.Inval before kfs_init; Errno.Perm for an encrypted
 # volume whose key is not installed; -1 if a mount point can't be made; 0
-# with no device or a layout that fails (logged).
+# with no device or a layout that fails (logged). Errno.Again while another
+# caller's pool open is parked on the deep stack; Errno.NoMem when there is
+# no deep stack.
 pub fn kfs_mount() -> i32
+    var rc: i32 = KFS_OK
+    match on_deep_stack<i32>(mount_into, @&rc)
+        Ok(_) => rc
+        Err(why) => deep_errno(why) as i32
+
+# kfs_mount's body, on the deep stack: its result into `rc`.
+fn mount_into(rc: @&i32)
+    *rc = mount_attach()
+
+fn mount_attach() -> i32
     if not g_kfs_initialized
         return Errno.Inval as i32
     if g_kfs_mounted
@@ -332,6 +358,7 @@ pub fn kfs_mount() -> i32
                 klog(" operations\n")
         None => pass
     g_kfs_persist = persist_new(@g_kfs_pns, g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns)
+    g_kfs_persist.deep = kfs_deep
     if g_kfs_has_dev
         kfs_lay_out()
     g_kfs_persist.fault_persist = g_kfs_fault_persist
@@ -507,6 +534,13 @@ pub fn kfs_inject_faults(persist: bool, sync: bool)
         klog("kfs: fault-persist set: /var commits fail\n" as StrView)
     if sync
         klog("kfs: fault-sync set: saves to the storage device fail\n" as StrView)
+
+# Part the persistent subtree from its volume, as a change the volume
+# refused (a full pool) parts it: the next save reopens the pool and
+# rewrites it from the namespace. The boot self-test's way to that save
+# without filling the device.
+pub fn kfs_diverge()
+    g_kfs_persist.diverged = true
 
 # ============================================================================
 # The file clock: what a file's modified time is

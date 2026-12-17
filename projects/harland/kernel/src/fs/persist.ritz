@@ -131,6 +131,10 @@ pub struct Persist
     pending: bool               # a commit is published but not yet saved
     saved_at: Option<u64>       # when the last save ended, Ok or not
     clock: fn() -> u64          # ns on a monotonic clock
+    # Runs a recovery's body: the pool's reopen is deeper than a syscall
+    # stack holds, so kfs runs it on a stack of its own. Its Err is the
+    # save's, the body not run.
+    deep: fn(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
     sync_failures: u64          # syncs that failed, for each handle's SyncMark
@@ -151,12 +155,18 @@ pub fn persist_new(ns: *Namespace, vol: *KernelVolume, dev: *BlockDevice, gate: 
         pending: false,
         saved_at: None,
         clock: clock,
+        deep: run_here,
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         written_at_save: g2_bytes_written(),
         sync_failures: 0,
         fault_persist: false,
         fault_sync: false
     }
+
+# A Persist's `deep` until its owner gives it another: `body` on this stack.
+fn run_here(body: fn(@&Persist), p: @&Persist) -> Result<(), Errno>
+    body(p)
+    Ok(())
 
 # One file's new contents: what a written fd's close commits. `path` is in
 # the subtree ("/x" for /var/x). `excl`: the commit creates the file and
@@ -248,23 +258,30 @@ impl Persist
 
 # Bring a diverged subtree's volume back in step with the namespace: the pool
 # opened again at its last committed state, then made to hold exactly the
-# namespace and committed. Err leaves the subtree diverged for the next try.
+# namespace and committed, on the Persist's `deep` stack. Err leaves the
+# subtree diverged for the next try.
 fn recover(p: *Persist) -> Result<(), Errno>
     if not (*p).diverged
         return Ok(())
-    let vol: *KernelVolume = (*p).vol
-    match g2_open((*p).dev, stamp(p))
+    let deep = p.deep
+    deep(reopen, @&*p)?
+    if p.diverged
+        return Err(Errno.Io)
+    Ok(())
+
+# recover's body: clears `diverged` when the volume holds the namespace.
+fn reopen(p: @&Persist)
+    let vol: *KernelVolume = p.vol
+    match g2_open(p.dev, stamp(p))
         Ok(fresh) =>
             # Stored through a borrow, so the volume it replaces is dropped
             # with the log it buffered: a store through `vol` drops nothing.
             let live: @&KernelVolume = @&*vol
             *live = fresh
-        Err(_) => return Err(Errno.Io)
-    match replace_from_namespace((*p).ns, @&(*vol).v)
-        Ok(_) =>
-            (*p).diverged = false
-            Ok(())
-        Err(_) => Err(Errno.Io)
+        Err(_) => return
+    match replace_from_namespace(p.ns, @&vol.v)
+        Ok(_) => p.diverged = false
+        Err(_) => pass
 
 # The Errno a refused volume operation reports.
 fn volume_errno(why: VolumeError) -> Errno
