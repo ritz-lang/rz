@@ -79,6 +79,12 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   CLEAR   `clear` leaves the screen blank but for one fresh prompt.
   COLOUR  `printf '\033[31mRED\033[0m\n'` draws RED in a red ink: the gate
           samples the glyph pixels of that row and requires red ones.
+  GLASS   prismterm's translucent background shows the wallpaper: every
+          blank cell is Theme.translucent()'s glass over the Indium
+          wallpaper as prismd covers the screen with it (within 2 a
+          channel), the darkest and lightest of them differ, and
+          `printf '\033[44mBLUE\033[0m\n'`'s row, on a background of its
+          own, is that blue, opaque.
   LOCK    `printf "\033]5466;$PRISM_CONTROL_TOKEN;lock\007"` in the shell
           asks the session to lock: prismd logs `locked`, prism-session
           starts an unlock prompt for the login's job, and after the lock
@@ -198,6 +204,100 @@ def _authd_reject_delay_ms(src: Path = AUTHD_SRC) -> int:
 
 
 AUTHD_REJECT_DELAY_MS = _authd_reject_delay_ms()
+
+Rgb = tuple[int, int, int]
+
+# prismterm's glass. Theme.terminal() is Theme.translucent()
+# (projects/prism/src/term/render.ritz): its background is the palette's
+# TERM_BACKGROUND at the theme's GLASS_ALPHA, premultiplied, and prismd
+# blends it over the wallpaper it covers the screen with (prismd/scene.ritz).
+# Ink and a cell that names its own background are opaque. The constants are
+# read from the Ritz sources so the gate and the terminal cannot drift.
+TERM_THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
+GLASS_TOLERANCE = prism_session.PAPER_TOLERANCE
+# Two places show different wallpaper through the glass when a channel of
+# their colours differs by more than the tolerance allows either way.
+GLASS_APART = 2 * GLASS_TOLERANCE + 1
+# The row the gate prints on a background of its own: ANSI blue.
+PAPER_SGR = 44
+PAPER_TEXT = "BLUE"
+PAPER_PRINTF = f"printf '\\033[{PAPER_SGR}m{PAPER_TEXT}\\033[0m\\n'"
+
+
+def _glass_alpha(src: Path = TERM_THEME_SRC) -> int:
+    m = re.search(r"^pub const GLASS_ALPHA: u8 = (0x[0-9A-Fa-f]+|\d+)$", src.read_text(), re.M)
+    if m is None:
+        raise SystemExit(f"no GLASS_ALPHA in {src}")
+    return int(m.group(1), 0)
+
+
+def _ansi_16(src: Path = prism_session.PALETTE_SRC) -> list[Rgb]:
+    m = re.search(r"pub const TERM_ANSI_16: \[16\]u32 = \[(.*?)\]", src.read_text(), re.S)
+    words = [] if m is None else re.findall(r"0x([0-9A-Fa-f]{6})\b", m.group(1))
+    if len(words) != 16:
+        raise SystemExit(f"no 16-colour TERM_ANSI_16 in {src}")
+    return [(int(w[0:2], 16), int(w[2:4], 16), int(w[4:6], 16)) for w in words]
+
+
+GLASS_ALPHA = _glass_alpha()
+TERM_BACKGROUND = prism_session.colour_const("TERM_BACKGROUND", prism_session.PALETTE_SRC.read_text())
+PAPER_RGB = _ansi_16()[PAPER_SGR - 40]
+
+
+def _div255(n: int) -> int:
+    """n / 255, rounded to nearest."""
+    return (n + 127) // 255
+
+
+def glass_word() -> int:
+    """Theme.translucent()'s background as prismterm's buffer stores it:
+    premultiplied RGBA8888, red in the low byte, alpha in the high."""
+    r, g, b = (_div255(c * GLASS_ALPHA) for c in TERM_BACKGROUND)
+    return (GLASS_ALPHA << 24) | (b << 16) | (g << 8) | r
+
+
+def glass_over(wall: Rgb) -> Rgb:
+    """The glass over the opaque wallpaper pixel `wall`: each channel the
+    glass's own plus the wallpaper's at (255 - alpha) / 255."""
+    word = glass_word()
+    glass = (word & 0xFF, (word >> 8) & 0xFF, (word >> 16) & 0xFF)
+    keep = 255 - (word >> 24)
+    r, g, b = (min(c + _div255(w * keep), 255) for c, w in zip(glass, wall))
+    return r, g, b
+
+
+_GLASS_PAPERS: dict[tuple[int, int], bytes] = {}
+
+
+def glass_paper(width: int, height: int) -> bytes:
+    """What a blank prismterm cell shows at each pixel of a width-by-height
+    screen, as RGB: the glass over the wallpaper covering the screen."""
+    key = (width, height)
+    if key not in _GLASS_PAPERS:
+        pic = prism_art.load_picture(prism_art.WALLPAPER_PNG)
+        cover = prism_art.Cover.new(pic.width, pic.height, width, height)
+        out = bytearray(width * height * 3)
+        seen: dict[Rgb, Rgb] = {}
+        at = 0
+        for y in range(height):
+            for x in range(width):
+                wall = cover.sample(pic, x, y)
+                shown = seen.get(wall)
+                if shown is None:
+                    shown = seen[wall] = glass_over(wall)
+                out[at:at + 3] = bytes(shown)
+                at += 3
+        _GLASS_PAPERS[key] = bytes(out)
+    return _GLASS_PAPERS[key]
+
+
+def near(got: Rgb, want: Rgb, tolerance: int) -> bool:
+    return all(abs(g - w) <= tolerance for g, w in zip(got, want))
+
+
+def _rgb_at(rgb: bytes, width: int, x: int, y: int) -> Rgb:
+    i = (y * width + x) * 3
+    return rgb[i], rgb[i + 1], rgb[i + 2]
 
 # prismd's readiness announcement, as init reads it. One line, naming both
 # the server and the state; init's own chatter ("starting prismd") is not.
@@ -769,6 +869,53 @@ class Screen:
     def prompt_ready(self) -> bool:
         return any(line.startswith("rzsh>") for line in self.lines)
 
+    def blank_cells(self) -> list[tuple[int, int]]:
+        """The centre pixel of every cell on a row with no text."""
+        fw, fh, _ = self.face
+        ox, oy = self.origin
+        out = []
+        for row, line in enumerate(self.lines):
+            y = oy + row * fh + fh // 2
+            if line or y >= self.height:
+                continue
+            for col in range((self.width - ox) // fw):
+                out.append((ox + col * fw + fw // 2, y))
+        return out
+
+    def glass_verdict(self, paper: bytes) -> tuple[bool, str]:
+        """Whether prismterm's background is the glass over the wallpaper:
+        every blank cell shows `paper` there, two of them far enough apart
+        to show different wallpaper, and the PAPER_TEXT row, on a background
+        of its own, hides the wallpaper. The line says what was seen."""
+        cells = self.blank_cells()
+        if not cells:
+            return False, "no blank cell on screen"
+        want = {c: _rgb_at(paper, self.width, *c) for c in cells}
+        got = {c: _rgb_at(self.rgb, self.width, *c) for c in cells}
+        wrong = [c for c in cells if not near(got[c], want[c], GLASS_TOLERANCE)]
+        if wrong:
+            x, y = wrong[0]
+            return False, (f"{len(wrong)} of {len(cells)} blank cells are not the glass over the "
+                           f"wallpaper: ({x},{y}) is {got[(x, y)]}, want {want[(x, y)]}")
+        dark = min(cells, key=lambda c: sum(want[c]))
+        light = max(cells, key=lambda c: sum(want[c]))
+        if near(got[dark], got[light], GLASS_APART - 1):
+            return False, (f"the wallpaper does not show: the darkest and lightest blank cells, "
+                           f"{dark} and {light}, are {got[dark]} and {got[light]}")
+        row = self.row_with(PAPER_TEXT)
+        if row is None:
+            return False, f"no {PAPER_TEXT} row on screen"
+        fw, fh, _ = self.face
+        ox, oy = self.origin
+        y = oy + row * fh
+        corners = [(ox + col * fw + dx, y) for col in range(len(PAPER_TEXT)) for dx in (0, fw - 1)]
+        seen = [_rgb_at(self.rgb, self.width, *c) for c in corners]
+        if any(px != PAPER_RGB for px in seen):
+            return False, f"the {PAPER_TEXT} row's background is {seen}, not the opaque {PAPER_RGB}"
+        return True, (f"{len(cells)} blank cells are the glass over the wallpaper, "
+                      f"{got[dark]} at {dark} and {got[light]} at {light}; "
+                      f"the {PAPER_TEXT} row is opaque {PAPER_RGB}")
+
     def has_red_text(self, want: str, min_pixels: int = 4) -> bool:
         """Whether `want`'s row is drawn in red ink, by sampling its glyph
         pixels. Anti-aliased edges are included; the count is over the
@@ -810,7 +957,8 @@ class Frame:
 
         A fullscreen prismterm may inset its grid like the old tile or fill
         the frame; the gate accepts either and picks the one that decodes,
-        so it does not bake in a padding decision made elsewhere."""
+        so it does not bake in a padding decision made elsewhere. Its blank
+        cells are the glass over the wallpaper, which the decoder is told."""
         large_at, faces = _faces()
         face = faces["LARGE" if self.width > large_at else "SMALL"]
         fw, fh, _ = face
@@ -822,6 +970,7 @@ class Frame:
             lines = prism_session.decode(
                 self.width, self.height, self.rgb, face,
                 origin=origin, cols=cols, rows=rows,
+                paper=glass_paper(self.width, self.height),
             )
             scored = Screen(self.width, self.height, self.rgb, face, origin, lines)
             if best is None or len([l for l in lines if l]) > len([l for l in best.lines if l]):
@@ -1238,8 +1387,86 @@ def selftest() -> int:
             or not area_is(VIEW_ZOOMED_AREA - 100, VIEW_ZOOMED_AREA):
         print("FAIL: selftest area_is: an edge apart is the picture, a zoom step is not")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area, edit window)")
+    if not _glass_selftest():
+        return EXIT_FAIL
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, picture area, edit window)")
     return 0
+
+
+def _glass_selftest() -> bool:
+    """The glass maths against the terminal's own numbers, the decoder over
+    a paper that is not one colour, and the glass verdict both ways."""
+    # Theme.translucent()'s word and its blend over test_translucent_term's
+    # sky, as the Ritz tests state them.
+    if glass_word() != 0xE01A1A1A:
+        print(f"FAIL: selftest glass word {glass_word():#010x}, want 0xe01a1a1a")
+        return False
+    if glass_over((0xC0, 0x60, 0x30)) != (0x31, 0x26, 0x20):
+        print(f"FAIL: selftest glass over the sky {glass_over((0xC0, 0x60, 0x30))}")
+        return False
+    if PAPER_RGB != (0x24, 0x72, 0xC8):
+        print(f"FAIL: selftest ANSI blue {PAPER_RGB}")
+        return False
+
+    face = _faces()[1]["SMALL"]
+    fw, fh, _ = face
+    width, height = 16 * fw, 3 * fh
+    # A paper with a hard edge through the middle of each cell, the glass
+    # over a wallpaper's dark and light halves, swapped from cell to cell.
+    dark, light = glass_over((0x10, 0x20, 0x40)), glass_over((0xF0, 0xE0, 0xD0))
+    paper = bytearray()
+    for _y in range(height):
+        for x in range(width):
+            left = x % fw < fw // 2
+            paper += bytes(dark if left != (x // fw % 2 == 1) else light)
+    paper = bytes(paper)
+    plain = prism_session.decode(width, height, paper, face, origin=(0, 0), cols=16, rows=3)
+    papered = prism_session.decode(width, height, paper, face, origin=(0, 0), cols=16, rows=3,
+                                   paper=paper)
+    if all(line == "" for line in plain) or any(papered):
+        print(f"FAIL: selftest decode over a paper: {plain} without it, {papered} with it")
+        return False
+
+    # The screen the gate sees: glass on rows 0 and 2, the opaque row 1.
+    def frame_of(blank: bytes, corner: Rgb) -> bytes:
+        rgb = bytearray(blank)
+        for col in range(len(PAPER_TEXT)):
+            for dx in (0, fw - 1):
+                i = (fh * width + col * fw + dx) * 3
+                rgb[i:i + 3] = bytes(corner)
+        return bytes(rgb)
+
+    lines = ["", PAPER_TEXT, ""]
+
+    def verdict(rgb: bytes, under: bytes = paper) -> bool:
+        return Screen(width, height, rgb, face, (0, 0), lines).glass_verdict(under)[0]
+
+    nudged = bytearray(paper)
+    centre = ((fh // 2) * width + fw // 2) * 3
+    nudged[centre] = min(nudged[centre] + GLASS_TOLERANCE, 255)
+    pushed = bytearray(paper)
+    pushed[centre] = min(pushed[centre] + GLASS_TOLERANCE + 1, 255)
+    opaque_theme = bytes(TERM_BACKGROUND) * (width * height)
+    flat = bytes(dark) * (width * height)
+    cases = [
+        ("the glass over the wallpaper, an opaque row", frame_of(paper, PAPER_RGB), paper, True),
+        ("a pixel within the tolerance", frame_of(bytes(nudged), PAPER_RGB), paper, True),
+        ("a pixel past the tolerance", frame_of(bytes(pushed), PAPER_RGB), paper, False),
+        ("an opaque theme", frame_of(opaque_theme, PAPER_RGB), paper, False),
+        ("a wallpaper of one colour", frame_of(flat, PAPER_RGB), flat, False),
+        ("the coloured row's glass", frame_of(paper, dark), paper, False),
+    ]
+    for label, rgb, under, want in cases:
+        if verdict(rgb, under) != want:
+            print(f"FAIL: selftest glass verdict, {label}: want {want}")
+            return False
+    # A blank terminal over the real wallpaper, which the decoder alone
+    # reads as noise where the wallpaper has an edge, reads blank.
+    glass_frame = Frame(320, 96, glass_paper(320, 96))
+    if any(glass_frame.screen().lines):
+        print(f"FAIL: selftest a blank terminal over the wallpaper reads {glass_frame.screen().lines}")
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -1732,6 +1959,17 @@ def watch(args: argparse.Namespace) -> int:
         ) is None:
             return EXIT_FAIL
         print("COLOUR printed RED in red ink")
+
+        state.send(qmp, type_keys(PAPER_PRINTF) + " ret")
+        papered = state.wait_screen(qmp, f"{PAPER_TEXT} on a background of its own",
+                                    lambda s: s.has(PAPER_TEXT))
+        if papered is None:
+            return EXIT_FAIL
+        ok, line = papered.glass_verdict(glass_paper(papered.width, papered.height))
+        if not ok:
+            print(f"FAIL: prismterm's background: {line}")
+            return EXIT_FAIL
+        print(f"GLASS {line}")
 
         if not _lock(state, qmp):
             return EXIT_FAIL
