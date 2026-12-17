@@ -519,70 +519,151 @@ fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
     let y: [u8] = b[0..b.len()]
     x.eq(@y)
 
-# Cut the script after each write of the device at `side`, then the power,
-# and check every state the cut leaves.
+# The crash state `devs` of cut `k` of `total`, `acked` points acknowledged,
+# must mount, replay its log and hold the files of the acknowledged point or
+# the one after; it checks clean, and reaping to the end changes no file and
+# leaves it clean.
 [[test_helper]]
-fn enumerate(devices: i64, side: i64, cut: Cut)
+fn mounts_whole(devs: Vec<SimLabels>, states: @Vec<Vec<u8>>, acked: i64, k: i64, total: i64)
+    var mounted = match pool_open<SimLabels>(devs)
+        Ok(m) => m
+        Err(why) =>
+            let text = why.message()
+            eprint("cut after write {k} of {total}: {text.as_view()}\n")
+            assert false, "every crash state mounts"
+            return
+    log_of(@&mounted)
+    let found: Vec<u8> = mounted_state(@&mounted)
+    let at_acked: bool = same_bytes(@found, @states[acked])
+    let at_next: bool = acked < POINTS and same_bytes(@found, @states[acked + 1])
+    if not at_acked and not at_next
+        eprintln("cut after write {k} of {total}: {acked} acknowledged, neither state")
+    assert at_acked or at_next, "the acknowledged point or the one after"
+    if k == total
+        assert acked == POINTS and at_acked, "with no fault every point is durable"
+    checks_clean(mounted.device().all())
+    reaped_to_the_end(@&mounted)
+    assert same_bytes(@mounted_state(@&mounted), @found), "reaping changes no file"
+    checks_clean(mounted.device().all())
+
+# Run the script on a fresh pool with the device at `side` cut after its
+# write `k`, then the power, and check the state it leaves.
+[[test_helper]]
+fn cut_after(devices: i64, side: i64, k: i64, total: i64, cut: Cut, states: @Vec<Vec<u8>>)
+    var g = opened(formatted_set(devices))
+    g.device().device(side).sim.set_write_calls(k)
+    let acked: i64 = run_script(@&g)
+    var devs: Vec<SimLabels> = g.close().close()
+    for d in 0..devs.len()
+        match cut
+            Cut.LosesUnflushed => devs[d].sim.power_loss()
+            Cut.KeepsEverything => devs[d].sim.power_loss_keeping_all()
+        devs[d].sim.set_write_calls(SIM_UNLIMITED)
+    mounts_whole(devs, states, acked, k, total)
+
+# Cut the script after every write of the device at `side` whose index is
+# `part` modulo CRASH_PARTS, once losing every unflushed write and once
+# keeping them all. The cuts are split over CRASH_PARTS tests because each
+# state's mount and checks read the whole pool.
+[[test_helper]]
+fn crash_cuts(devices: i64, side: i64, part: i64)
     let states: Vec<Vec<u8>> = expected_states()
     let total: i64 = writes_of_script(devices, side)
     assert total > 20, "the script writes nodes, records, bitmaps, tables and rings"
-    for k in 0..total + 1
-        var g = opened(formatted_set(devices))
-        g.device().device(side).sim.set_write_calls(k)
-        let acked: i64 = run_script(@&g)
-        var devs: Vec<SimLabels> = g.close().close()
-        for d in 0..devs.len()
-            match cut
-                Cut.LosesUnflushed => devs[d].sim.power_loss()
-                Cut.KeepsEverything => devs[d].sim.power_loss_keeping_all()
-            devs[d].sim.set_write_calls(SIM_UNLIMITED)
-        var mounted = match pool_open<SimLabels>(devs)
-            Ok(m) => m
-            Err(why) =>
-                let text = why.message()
-                eprint("cut after write {k} of {total}: {text.as_view()}\n")
-                assert false, "every crash state mounts"
-                return
-        log_of(@&mounted)
-        let found: Vec<u8> = mounted_state(@&mounted)
-        let at_acked: bool = same_bytes(@found, @states[acked])
-        let at_next: bool = acked < POINTS and same_bytes(@found, @states[acked + 1])
-        if not at_acked and not at_next
-            eprintln("cut after write {k} of {total}: {acked} acknowledged, neither state")
-        assert at_acked or at_next, "the acknowledged point or the one after"
-        if k == total
-            assert acked == POINTS and at_acked, "with no fault every point is durable"
-        checks_clean(mounted.device().all())
-        reaped_to_the_end(@&mounted)
-        assert same_bytes(@mounted_state(@&mounted), @found), "reaping changes no file"
-        checks_clean(mounted.device().all())
+    var k: i64 = part
+    while k <= total
+        cut_after(devices, side, k, total, Cut.LosesUnflushed, @states)
+        cut_after(devices, side, k, total, Cut.KeepsEverything, @states)
+        k += CRASH_PARTS
+
+const CRASH_PARTS: i64 = 6
 
 [[test]]
-fn test_crash_enum_single_device_losing_unflushed_writes() -> i32
-    enumerate(1, 0, Cut.LosesUnflushed)
+fn test_crash_enum_single_device_cuts_1_of_6() -> i32
+    crash_cuts(1, 0, 0)
     0
 
 [[test]]
-fn test_crash_enum_single_device_keeping_every_write() -> i32
-    enumerate(1, 0, Cut.KeepsEverything)
+fn test_crash_enum_single_device_cuts_2_of_6() -> i32
+    crash_cuts(1, 0, 1)
     0
 
 [[test]]
-fn test_crash_enum_mirror_first_device_dropping_writes_losing_unflushed() -> i32
-    enumerate(2, 0, Cut.LosesUnflushed)
+fn test_crash_enum_single_device_cuts_3_of_6() -> i32
+    crash_cuts(1, 0, 2)
     0
 
 [[test]]
-fn test_crash_enum_mirror_first_device_dropping_writes_keeping_the_rest() -> i32
-    enumerate(2, 0, Cut.KeepsEverything)
+fn test_crash_enum_single_device_cuts_4_of_6() -> i32
+    crash_cuts(1, 0, 3)
     0
 
 [[test]]
-fn test_crash_enum_mirror_second_device_dropping_writes_losing_unflushed() -> i32
-    enumerate(2, 1, Cut.LosesUnflushed)
+fn test_crash_enum_single_device_cuts_5_of_6() -> i32
+    crash_cuts(1, 0, 4)
     0
 
 [[test]]
-fn test_crash_enum_mirror_second_device_dropping_writes_keeping_the_rest() -> i32
-    enumerate(2, 1, Cut.KeepsEverything)
+fn test_crash_enum_single_device_cuts_6_of_6() -> i32
+    crash_cuts(1, 0, 5)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_1_of_6() -> i32
+    crash_cuts(2, 0, 0)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_2_of_6() -> i32
+    crash_cuts(2, 0, 1)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_3_of_6() -> i32
+    crash_cuts(2, 0, 2)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_4_of_6() -> i32
+    crash_cuts(2, 0, 3)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_5_of_6() -> i32
+    crash_cuts(2, 0, 4)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_first_device_dropping_writes_cuts_6_of_6() -> i32
+    crash_cuts(2, 0, 5)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_1_of_6() -> i32
+    crash_cuts(2, 1, 0)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_2_of_6() -> i32
+    crash_cuts(2, 1, 1)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_3_of_6() -> i32
+    crash_cuts(2, 1, 2)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_4_of_6() -> i32
+    crash_cuts(2, 1, 3)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_5_of_6() -> i32
+    crash_cuts(2, 1, 4)
+    0
+
+[[test]]
+fn test_crash_enum_mirror_second_device_dropping_writes_cuts_6_of_6() -> i32
+    crash_cuts(2, 1, 5)
     0
