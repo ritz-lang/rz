@@ -63,8 +63,10 @@ denial (the main scenario's wrong password would hide one). After login, typing
 `vkcube` at the shell prompt makes rzsh ask the session for a guest tile;
 the tile is read back by its face colours, `Ctrl-T` swaps the split and
 must move and shrink the cube into the new pane, and two screendumps a
-second apart must differ, so the cube is turning. Prints `VK SPLIT`,
-`VK RESIZED`, `VK SPIN turned` and `PASS`.
+second apart must differ, so the cube is turning. `Ctrl-Q` then closes the
+tile, `vkcube` opens it again and `vkcube --off` closes it: each close must
+leave one terminal tile with the prompt and no cube on the screen. Prints
+`VK SPLIT`, `VK RESIZED`, `VK SPIN turned`, `VK CLOSED`, `VK OFF` and `PASS`.
 
 `--doom` runs the fullscreen-client scenario instead: after the login,
 `doom` at the prompt maps the frame. Once its menu is up (not the solid
@@ -89,9 +91,10 @@ blank) from one frame (none torn: the renderer stamps its frame number into
 the square's top-left and bottom-right pixels, and the two must agree), and
 the session's own
 `prism: guest tile ... fps` lines must show at least VKGPU_MIN_FPS. After
-the resize key the stacked tile must still show the GPU's cube. Prints
-`VKGPU DEVICE`, `VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`, `VKGPU FRAMES`,
-`VKGPU RESIZED` and `PASS`.
+the resize key the stacked tile must still show the GPU's cube, and after
+`Ctrl-C` stops the renderer the tile must close. Prints `VKGPU DEVICE`,
+`VKGPU SPLIT`, `VKGPU SPIN`, `VKGPU RATE`, `VKGPU FRAMES`, `VKGPU RESIZED`,
+`VKGPU CLOSED` and `PASS`.
 
 `--vulkan-sweep` runs the GPU scenario instead, on a machine with a Venus
 virtio-gpu (test_prism_boot.sh's vulkan stage): after the login,
@@ -520,6 +523,9 @@ DASH_NET_COMMAND = "rperf"
 # resize key that swaps the split, and how long the spin must be seen over.
 VKCUBE = "v k c u b e ret"
 VK_RESIZE = "ctrl-t"
+# The key that closes the tile, and the line that closes it from the shell.
+VK_CLOSE = "ctrl-q"
+VKCUBE_OFF = "v k c u b e spc minus minus o f f ret"
 VK_SPIN_HOLD_S = 1.2
 # The stacked pane's cube is under this fraction of the side-by-side one's.
 # (The cube's silhouette grows up to sqrt(2) as it turns, so the two frames
@@ -5185,14 +5191,34 @@ def watch(args: argparse.Namespace) -> int:
                 if gpu_drawn(tile):
                     save(shots, "vkgpu-resized", shot, note)
                     print(f"VKGPU RESIZED clear {tile[0]} colours {tile[1]}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase_at = time.monotonic()
+                    phase = "vkgpu-closed"
+                    continue
+                if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
+                    save(shots, "vkgpu-resized", shot, note)
+                    why = (f"after the resize key the stacked tile showed no GPU cube within "
+                           f"{VKGPU_TIMEOUT_S:.0f} s (clear {tile[0]}, colours {tile[1]})")
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "vkgpu-closed":
+                # The renderer is gone: rzsh closes its tile, and the pane is
+                # one terminal tile with its prompt again.
+                whole = content_rect(pane_rect("single", 0, width, height))
+                tile = gpu_tile(rgb, width, whole)
+                single = decode_pane(width, height, rgb, face, "single", 0)
+                if not gpu_drawn(tile) and terminal_ready(single):
+                    save(shots, "vkgpu-closed", shot, note)
+                    print("VKGPU CLOSED with its renderer")
                     print("PASS")
                     rc = 0
                     why = "pass"
                     break
                 if time.monotonic() - phase_at >= VKGPU_TIMEOUT_S:
-                    save(shots, "vkgpu-resized", shot, note)
-                    why = (f"after the resize key the stacked tile showed no GPU cube within "
-                           f"{VKGPU_TIMEOUT_S:.0f} s (clear {tile[0]}, colours {tile[1]})")
+                    save(shots, "vkgpu-closed", shot, note)
+                    why = (f"the tile stayed up {VKGPU_TIMEOUT_S:.0f} s after Ctrl-C stopped "
+                           f"the renderer (clear {tile[0]}, colours {tile[1]})")
                     break
                 time.sleep(0.1)
                 continue
@@ -5411,11 +5437,39 @@ def watch(args: argparse.Namespace) -> int:
                     if sig != vk_spin_sig:
                         save(shots, "vk-spin", shot, note)
                         print("VK SPIN turned")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VK_CLOSE))
+                        phase = "vk-closed"
+                        continue
+                    vk_spin_at = time.monotonic()
+                time.sleep(0.1)
+                continue
+            if phase in ("vk-closed", "vk-off"):
+                # One terminal tile with its prompt, and no face of the cube
+                # anywhere on it.
+                whole = pane_rect("single", 0, width, height)
+                single = decode_pane(width, height, rgb, face, "single", 0)
+                if cube_bounds(rgb, width, whole) is None and terminal_ready(single):
+                    save(shots, phase, shot, note)
+                    if phase == "vk-closed":
+                        print("VK CLOSED by the close key")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VKCUBE))
+                        phase = "vk-reopen"
+                    else:
+                        print("VK OFF by vkcube --off")
                         print("PASS")
                         rc = 0
                         why = "pass"
                         break
-                    vk_spin_at = time.monotonic()
+                time.sleep(0.1)
+                continue
+            if phase == "vk-reopen":
+                pane = pane_rect("columns", 1, width, height)
+                cube = cube_bounds(rgb, width, pane)
+                if cube is not None and cube_inside(cube, content_rect(pane)):
+                    save(shots, "vk-reopen", shot, note)
+                    print("VK REOPENED")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VKCUBE_OFF))
+                    phase = "vk-off"
                 time.sleep(0.1)
                 continue
             if phase == "echo":
@@ -5717,7 +5771,8 @@ def main(argv: list[str]) -> int:
         "--vkcube",
         action="store_true",
         help="the guest-surface scenario: vkcube splits the screen, the "
-             "resize key moves the cube, and the cube keeps spinning",
+             "resize key moves the cube, the cube keeps spinning, and the "
+             "close key and vkcube --off close it",
     )
     w.add_argument(
         "--doom",

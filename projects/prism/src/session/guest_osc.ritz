@@ -4,7 +4,8 @@
 # (ESC backslash). It is how a command running on the shell's pty asks the
 # session for a tile beside the terminal; `vkcube` names the cube, and
 # `vkcube-gpu;<handle>` the cube a renderer draws into the shared frame
-# (protocol/guest_frame) it granted the session at that handle. `panda`
+# (protocol/guest_frame) it granted the session at that handle, and
+# `vkcube-off` closes the tile, whichever cube it shows. `panda`
 # puts the panda window up and `panda-close` takes it down. `linux` and
 # `native` say who holds the terminal's foreground: sent just before a Linux
 # guest takes it and just after it gives it back. Every other byte, including
@@ -21,6 +22,7 @@ const ESC: u8 = 0x1B
 const OSC_PREFIX: StrView = "\e]5465;"
 const VKCUBE: StrView = "vkcube"
 const VKCUBE_GPU: StrView = "vkcube-gpu;"
+const VKCUBE_OFF: StrView = "vkcube-off"
 const PANDA: StrView = "panda"
 const PANDA_CLOSE: StrView = "panda-close"
 const LINUX: StrView = "linux"
@@ -36,6 +38,11 @@ enum Scan
     Name        # collecting the guest name
     NameEsc     # an ESC in the name: an ST's first byte, or not ours
 
+# What a cube request asks of the guest tile.
+pub enum CubeChange
+    Opened
+    Closed
+
 # What a panda request asks of the window.
 pub enum PandaChange
     Opened
@@ -50,6 +57,7 @@ pub enum Foreground
 enum Request
     Cube        # `vkcube`: a tile for the cube beside the terminal
     SharedCube(i64)     # `vkcube-gpu;<handle>`: the tile shows that shared frame
+    CubeOff     # `vkcube-off`: the tile closes
     Panda(PandaChange)  # `panda` / `panda-close`: the panda window
     Linux       # `linux`: a Linux guest takes the foreground
     Native      # `native`: the native shell has it back
@@ -111,29 +119,30 @@ impl GuestOsc
             Scan.NameEsc => 0
 
     # One byte of terminal output. Bytes that are not a request are written
-    # to `cells` in order; true when this byte completed a `vkcube` or
+    # to `cells` in order. Opened when this byte completed a `vkcube` or
     # `vkcube-gpu` request, which the caller answers by giving the cube a
-    # tile (and, for the second, the frame take_frame hands it).
-    pub fn feed(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+    # tile (and, for the second, the frame take_frame hands it); Closed for
+    # `vkcube-off`, which the caller answers by closing it; None otherwise.
+    pub fn feed(self: @&GuestOsc, cells: @&Cells, b: u8) -> Option<CubeChange>
         match self.scan
             Plain => self.feed_plain(cells, b)
             Prefix => self.feed_prefix(cells, b)
             Name => self.feed_name(cells, b)
             NameEsc => self.feed_name_esc(cells, b)
 
-    fn feed_plain(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+    fn feed_plain(self: @&GuestOsc, cells: @&Cells, b: u8) -> Option<CubeChange>
         if b != ESC
             cells.write_byte(b)
-            return false
+            return None
         self.buf[0] = b
         self.len = 1
         self.scan = Scan.Prefix
-        false
+        None
 
     # A byte of the prefix. A mismatch hands the terminal the bytes before
     # the longest suffix that could still start a request, so an unrelated
     # escape sequence is neither eaten nor reordered.
-    fn feed_prefix(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+    fn feed_prefix(self: @&GuestOsc, cells: @&Cells, b: u8) -> Option<CubeChange>
         self.buf[self.len] = b
         self.len += 1
         loop
@@ -141,12 +150,12 @@ impl GuestOsc
                 if self.len == OSC_PREFIX.len
                     self.scan = Scan.Name
                     self.len = 0
-                return false
+                return None
             cells.write_byte(self.buf[0])
             self.shift()
             if self.len == 0
                 self.scan = Scan.Plain
-                return false
+                return None
 
     fn prefix_matches(self: @GuestOsc) -> bool
         for i in 0..self.len
@@ -160,20 +169,20 @@ impl GuestOsc
             self.buf[i] = self.buf[i + 1]
         self.len -= 1
 
-    fn feed_name(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+    fn feed_name(self: @&GuestOsc, cells: @&Cells, b: u8) -> Option<CubeChange>
         if b == BEL
             return self.finish(cells, End.Bel)
         if b == ESC
             self.scan = Scan.NameEsc
-            return false
+            return None
         if self.len >= NAME_MAX
             self.flush(cells)
-            return false
+            return None
         self.buf[self.len] = b
         self.len += 1
-        false
+        None
 
-    fn feed_name_esc(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+    fn feed_name_esc(self: @&GuestOsc, cells: @&Cells, b: u8) -> Option<CubeChange>
         if b == '\\'
             return self.finish(cells, End.St)
         # Not an ST: give the terminal the ESC too, then read this byte as
@@ -182,12 +191,13 @@ impl GuestOsc
         cells.write_byte(ESC)
         self.feed(cells, b)
 
-    # The name is complete. `vkcube` is the request the caller answers with
-    # a split; `panda` and `panda-close` are remembered for take_panda;
+    # The name is complete. `vkcube` and `vkcube-off` are the requests the
+    # caller answers by opening and closing the split; `panda` and
+    # `panda-close` are remembered for take_panda;
     # `linux` and `native` set the foreground. None of those is drawn.
     # Anything else is another program's use of the number and is left to
     # the terminal.
-    fn finish(self: @&GuestOsc, cells: @&Cells, end: End) -> bool
+    fn finish(self: @&GuestOsc, cells: @&Cells, end: End) -> Option<CubeChange>
         match self.request()
             Some(request) =>
                 self.scan = Scan.Plain
@@ -200,29 +210,33 @@ impl GuestOsc
                     St =>
                         cells.write_byte(ESC)
                         cells.write_byte('\\')
-                false
+                None
 
-    # Act on a recognised request; true for the cube's.
-    fn take_request(self: @&GuestOsc, request: Request) -> bool
+    # Act on a recognised request. A cube request is handed back for the
+    # caller to answer; the others are kept here.
+    fn take_request(self: @&GuestOsc, request: Request) -> Option<CubeChange>
         match request
-            Request.Cube => true
+            Request.Cube => Some(CubeChange.Opened)
             Request.SharedCube(handle) =>
                 self.frame = Some(handle)
-                true
+                Some(CubeChange.Opened)
+            Request.CubeOff => Some(CubeChange.Closed)
             Request.Panda(change) =>
                 self.panda = Some(change)
-                false
+                None
             Request.Linux =>
                 self.foreground = Foreground.Linux
-                false
+                None
             Request.Native =>
                 self.foreground = Foreground.Native
-                false
+                None
 
     # The request the collected name makes, or None for a name not ours.
     fn request(self: @GuestOsc) -> Option<Request>
         if self.name_is(VKCUBE)
             return Some(Request.Cube)
+        if self.name_is(VKCUBE_OFF)
+            return Some(Request.CubeOff)
         if self.name_is(PANDA)
             return Some(Request.Panda(PandaChange.Opened))
         if self.name_is(PANDA_CLOSE)

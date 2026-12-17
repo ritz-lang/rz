@@ -65,10 +65,12 @@ terminal keeps one tile and the spinning cube takes the other
 (`src/session/cube_surface.ritz`, drawn by the software device the host
 `prism_vk` uses). The cube's surface gets a resize event when the layout
 changes, so its viewport follows the tile. `Ctrl-T` swaps the split between
-side-by-side and stacked.
+side-by-side and stacked, and `Ctrl-Q` or `vkcube --off` closes the tile,
+giving the pane back to the terminal.
 `vkcube --gpu` shows the same cube drawn by the host GPU instead: rzsh runs
 `vulkan-samples cube`, which draws each frame through Venus, reads it back
-and publishes it in a shared frame the session's tile shows
+and publishes it in a shared frame the session's tile shows; once the
+renderer exits, rzsh closes the tile
 (`src/protocol/guest_frame.ritz`, `src/session/shared_guest.ritz`;
 [docs/VULKAN.md](docs/VULKAN.md)).
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images

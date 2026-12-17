@@ -14,8 +14,8 @@
 #
 # The shell can also ask for a guest tile: a private OSC names the guest,
 # and the session splits the screen into the terminal and that guest's
-# surface. A layout change resizes the guest, as a window's resize event
-# does.
+# surface, until a key or another OSC closes it. A layout change resizes the
+# guest, as a window's resize event does.
 
 import ritzlib.int_ops { int_clamp }
 import ritzlib.instant { Instant }
@@ -35,7 +35,7 @@ import session.counters { FrameCounters }
 import session.cube_surface { CubeSurface, square_paint }
 import term.font { Face, ScreenFaces, px_for }
 import term.zoom { Zoom, ZoomStep }
-import session.guest_osc { Foreground, GuestOsc, PandaChange }
+import session.guest_osc { CubeChange, Foreground, GuestOsc, PandaChange }
 import term.painted { Painted }
 import session.shared_guest { SharedGuest, ShownFrame }
 import session.strips { CellLook, ColSpan, StripRing, paint_row_span }
@@ -92,6 +92,8 @@ const KEY_DEL: u8 = 0x7F
 # Ctrl-T swaps the split's orientation while a guest tile is up. The
 # compositor reads it before the shell does (boot's forward_keys).
 const KEY_LAYOUT: u8 = 0x14
+# Ctrl-Q closes the guest tile, read before the shell as Ctrl-T is.
+const KEY_CLOSE_GUEST: u8 = 0x11
 
 # The screen that is up.
 pub enum Phase
@@ -346,6 +348,21 @@ impl Session
         self.guest.set_yaw(0.0)
         self.reflow()
 
+    # Close the guest tile: the terminal has the pane to itself again, and a
+    # renderer's frame the tile showed is released. False when no tile was up.
+    pub fn stop_guest(self: @&Session) -> bool
+        if not self.guest_on
+            return false
+        match self.shared
+            Some(old) => old.release()
+            None => pass
+        self.shared = None
+        self.guest_on = false
+        self.guest_dirty = false
+        self.layout = Layout.Single
+        self.reflow()
+        true
+
     # Show `guest`, a renderer's shared frame, in the guest tile instead of
     # the session's own cube, opening the tile if it is not up. A frame the
     # tile showed before is released.
@@ -371,13 +388,18 @@ impl Session
             Some(shared) => Some(shared.frame_micros())
             None => None
 
-    # The compositor's key while a guest tile is up: Ctrl-T swaps the split.
-    # True when consumed, so boot does not forward it to the shell.
+    # The compositor's keys while a guest tile is up: Ctrl-T swaps the split
+    # and Ctrl-Q closes it. True when consumed, so boot does not forward it
+    # to the shell.
     pub fn guest_key(self: @&Session, b: u8) -> bool
-        if b == KEY_LAYOUT and self.guest_on
+        if not self.guest_on
+            return false
+        if b == KEY_LAYOUT
             self.layout = self.layout.cycled()
             self.reflow()
             return true
+        if b == KEY_CLOSE_GUEST
+            return self.stop_guest()
         false
 
     # Turn the cube to `yaw` and draw it: true when the tile must be painted
@@ -565,7 +587,7 @@ impl Session
 
     # Raw bytes from the shell on the pty: drawn as a terminal draws them,
     # escape sequences and all, except a guest request, which names a guest
-    # and is answered with a split tile. The caller paints.
+    # and is answered with a split tile, or closes it. The caller paints.
     pub fn show_stream(self: @&Session, output: StrView)
         self.counters.add_parsed(output.len())
         var rest: StrView = output
@@ -575,12 +597,23 @@ impl Session
                 self.cells.write(rest.take(run))
                 rest = rest.skip(run)
             else
-                if self.osc.feed(@&self.cells, rest.get(0)) and self.phase == Phase.Terminal
-                    self.start_guest()
-                    match self.osc.take_frame()
-                        Some(handle) => self.attach_shared(handle)
-                        None => pass
+                match self.osc.feed(@&self.cells, rest.get(0))
+                    Some(change) => self.change_cube(change)
+                    None => pass
                 rest = rest.skip(1)
+
+    # Answer the shell's cube request. Only the terminal has a tile to split.
+    fn change_cube(self: @&Session, change: CubeChange)
+        if self.phase != Phase.Terminal
+            return
+        match change
+            CubeChange.Opened =>
+                self.start_guest()
+                match self.osc.take_frame()
+                    Some(handle) => self.attach_shared(handle)
+                    None => pass
+            CubeChange.Closed =>
+                let _closed: bool = self.stop_guest()
 
     # Show the frame a renderer granted this process at `handle`. One that
     # does not map leaves the tile on the session's own cube.
