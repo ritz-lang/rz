@@ -278,6 +278,7 @@ struct Walked
 struct Known
     id: ObjectId
     kind: ObjectKind
+    depth: i64                      # deltas between it and a whole object
 
 # A thin pack's base, read from the store.
 struct Outside
@@ -342,7 +343,7 @@ impl Indexer
             match entry.form
                 Whole(kind) =>
                     let body: [u8] = walked.data.as_view().as_bytes()
-                    self.record(self.entries.len - 1, kind, body)?
+                    self.record(self.entries.len - 1, kind, body, 0)?
                 OfsDelta(_) => pass
                 RefDelta(_) => pass
         if at < entries_end
@@ -413,16 +414,22 @@ impl Indexer
             Ok(value) => Ok(value.bytes)
             Err(why) => Err(inflate_error(entry.offset, why))
 
-    # Hash entry `index`'s resolved body and remember its id; a second entry
-    # with the same id is refused.
-    fn record(self: @&Indexer, index: i64, kind: ObjectKind, body: [u8]) -> Result<(), ReceiveError>
+    # Hash entry `index`'s resolved body, `depth` deltas from a whole object,
+    # and remember its id; a second entry with the same id is refused.
+    fn record(
+        self: @&Indexer,
+        index: i64,
+        kind: ObjectKind,
+        body: [u8],
+        depth: i64
+    ) -> Result<(), ReceiveError>
         let id: ObjectId = match hash_object(self.kind, kind, body)
             Ok(value) => value
             Err(_) => return Err(ReceiveError.Pack(PackError.Collision))
         if self.by_id.contains(id)
             return Err(ReceiveError.DuplicateObject(id))
         self.by_id.insert(id, index)
-        self.known.set(index, Some(Known { id: id, kind: kind }))
+        self.known.set(index, Some(Known { id: id, kind: kind, depth: depth }))
         Ok(())
 
     # True once entry `index`'s base has an id, so the entry can resolve.
@@ -435,14 +442,34 @@ impl Indexer
                     None => false
             RefDelta(id) => self.by_id.contains(id) or self.outside_by_id.contains(id)
 
+    # How many deltas lie between entry `index`, whose base is ready, and a
+    # whole object: one more than its base. A base from outside the pack is
+    # whole.
+    fn chain_depth(self: @Indexer, index: i64) -> i64
+        let base: Option<i64> = match self.entries.get(index).form
+            Whole(_) => return 0
+            OfsDelta(offset) => self.offset_index(offset)
+            RefDelta(id) => self.by_id.get(id)
+        match base
+            Some(at) =>
+                match self.known.get(at)
+                    Some(known) => known.depth + 1
+                    None => unreachable("chain_depth is asked only once the base is resolved")
+            None => 1
+
     # Resolve one pass: every unresolved entry whose base is ready. Returns
-    # how many resolved.
+    # how many resolved. A chain deeper than MAX_DELTA_DEPTH is refused
+    # however its entries are ordered, so the passes are bounded by the cap,
+    # not by the pack.
     fn resolve_pass(self: @&Indexer) -> Result<i64, ReceiveError>
         var resolved: i64 = 0
         for i in 0..self.entries.len
             if self.known.get(i).is_none() and self.base_ready(i)
+                let depth: i64 = self.chain_depth(i)
+                if depth > MAX_DELTA_DEPTH
+                    return Err(ReceiveError.Pack(PackError.DeltaTooDeep(MAX_DELTA_DEPTH)))
                 let object: Resolved = self.body_of(i, 0)?
-                self.record(i, object.kind, object.body.as_view().as_bytes())?
+                self.record(i, object.kind, object.body.as_view().as_bytes(), depth)?
                 resolved += 1
         Ok(resolved)
 

@@ -56,6 +56,7 @@ const CLONE_USAGE: [2]StrView = [
     "                     [-b <branch>] <url> [<directory>]\n",
 ]
 const EMPTY_WARNING: StrView = "warning: You appear to have cloned an empty repository.\n"
+const NO_HEAD: StrView = "warning: remote HEAD refers to nonexistent ref, unable to checkout\n"
 
 # Why a clone failed.
 pub enum CloneError
@@ -354,28 +355,18 @@ fn check_out_head(
     var repo: Repo = match open_repo()
         Ok(value) => value
         Err(e) => return Err(CloneError.Db(e))
-    let head_branch_ref: Option<StrView> = match @outcome.head_target
-        Some(name) =>
-            if name.as_view().starts_with(HEADS_PREFIX) then Some(name.as_view()) else None
+    let head_branch_ref: Option<StrView> = remote_head_branch(outcome)
+    let plan: CloneCheckout = clone_checkout(outcome, branch)?
+    let target: Option<StrView> = match @plan.target
+        Some(name) => Some(name.as_view())
         None => None
-    var named: String = string_new()
-    var target: Option<StrView> = head_branch_ref
-    var checkout_id: Option<ObjectId> = outcome.head_id
-    match branch
-        Some(name) =>
-            format_into(@&named, "{HEADS_PREFIX}{name}")
-            match fetched_id(outcome, named.as_view())
-                Some(found) => checkout_id = Some(found)
-                None => return Err(CloneError.NoRemoteBranch(string_from(name)))
-            target = Some(named.as_view())
-        None => pass
-    let id: ObjectId = match checkout_id
+    let id: ObjectId = match plan.id
         Some(found) => found
         None =>
             match target
                 Some(branch_ref) => write_head(@&repo, HeadValue.Symbolic(string_from(branch_ref)))?
                 None => pass
-            eprints(EMPTY_WARNING)
+            eprints(if outcome.head_id.is_some() then NO_HEAD else EMPTY_WARNING)
             return Ok(())
     let config = match load_user_config(ctx.git_dir())
         Ok(value) => value
@@ -387,10 +378,8 @@ fn check_out_head(
     let entry = ReflogEntry { ident: ident.as_view(), date: who.date, message: action }
     match head_branch_ref
         Some(remote_head) =>
-            match outcome.head_id
-                Some(head_id) =>
-                    if fetched_id(outcome, remote_head).is_some()
-                        name_remote_head(@&repo, remote_head, head_id, @entry)?
+            match fetched_id(outcome, remote_head)
+                Some(head_id) => name_remote_head(@&repo, remote_head, head_id, @entry)?
                 None => pass
         None => pass
     match target
@@ -410,6 +399,50 @@ fn check_out_head(
     match move_to(@reopened, @&fresh, None, id)
         Ok(_) => Ok(())
         Err(e) => Err(CloneError.Checkout(e))
+
+# What a clone checks out: the branch HEAD is to name, and its commit.
+pub struct CloneCheckout
+    target: Option<String>          # refs/heads/<name>; None leaves HEAD detached
+    id: Option<ObjectId>            # None when there is no commit to check out
+
+# The branch the remote's HEAD names, when it names one.
+fn remote_head_branch(outcome: @FetchOutcome) -> Option<StrView>
+    match @outcome.head_target
+        Some(name) =>
+            if name.as_view().starts_with(HEADS_PREFIX) then Some(name.as_view()) else None
+        None => None
+
+# What a clone of `outcome` checks out: `branch` when it is named, else the
+# remote HEAD's branch. The commit is always one a fetched ref holds, never
+# the ID the server wrote on its HEAD line: that line is not what the fetch
+# verified. Err(NoRemoteBranch) when `branch` was not fetched.
+pub fn clone_checkout(
+    outcome: @FetchOutcome,
+    branch: Option<StrView>
+) -> Result<CloneCheckout, CloneError>
+    match branch
+        Some(name) =>
+            var named: String = string_new()
+            format_into(@&named, "{HEADS_PREFIX}{name}")
+            match fetched_id(outcome, named.as_view())
+                Some(found) => Ok(CloneCheckout { target: Some(named), id: Some(found) })
+                None => Err(CloneError.NoRemoteBranch(string_from(name)))
+        None =>
+            match remote_head_branch(outcome)
+                Some(name) =>
+                    let id: Option<ObjectId> = fetched_id(outcome, name)
+                    Ok(CloneCheckout { target: Some(string_from(name)), id: id })
+                None => Ok(CloneCheckout { target: None, id: fetched_head(outcome) })
+
+# The remote's detached HEAD, when a ref the fetch took holds that commit.
+fn fetched_head(outcome: @FetchOutcome) -> Option<ObjectId>
+    let id: ObjectId = match outcome.head_id
+        Some(found) => found
+        None => return None
+    for i in 0..outcome.fetched.len()
+        if outcome.fetched[i].id.same(id)
+            return Some(id)
+    None
 
 # refs/remotes/origin/HEAD naming the remote's branch `branch_ref`, at
 # `id`, logged with `entry`.

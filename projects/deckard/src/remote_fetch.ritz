@@ -53,7 +53,8 @@ import src.cmd_merge { holds_id }
 import src.cmd_repo { RepoContext, load_user_config }
 import src.ident { IdentError, IdentRole, Identity }
 import src.objects { DbError, Repo, open_repo }
-import src.ref_map { map_refs, mark_listed_for_merge, mark_upstream_for_merge, push_fetched }
+import src.ref_map { Destinations, map_refs, mark_listed_for_merge, mark_upstream_for_merge }
+import src.ref_map { push_fetched }
 import src.ref_report { Change, Fetched, Refusal, fetch_head_text, fetch_report }
 
 pub const AGENT: StrView = "deckard/0.1"
@@ -258,13 +259,13 @@ fn bring_objects<S: Stream>(
     fetched: @&Vec<Fetched>
 ) -> Result<Repo, FetchCmdError>
     var repo: Repo = open_db()?
-    var wants: Vec<ObjectId> = vec_new<ObjectId>()
+    var wants: Wants = Wants.new()
     for i in 0..fetched.len()
         match request.deepen
-            Some(_) => want_always(fetched[i].id, @&wants)
+            Some(_) => wants.add(fetched[i].id)
             None => want_missing(@repo.objects, fetched[i].id, @&wants)?
-    if wants.len() > 0
-        receive<S>(ctx, session, @&repo, @wants, request.deepen)?
+    if wants.ids.len() > 0
+        receive<S>(ctx, session, @&repo, @wants.ids, request.deepen)?
         repo = open_db()?
     if request.follow_tags
         follow_tags<S>(ctx, session, @&repo, refs, fetched)?
@@ -356,20 +357,31 @@ fn list_refs<S: Stream>(
     }
     transport<Vec<Ref>>(session.remote.ls_refs(@session.server, @session.caps, @req))
 
-fn want_missing(store: @ObjectDb, id: ObjectId, wants: @&Vec<ObjectId>) -> Result<(), FetchCmdError>
+# The objects a fetch asks for, each once, in the order first wanted. The
+# set keeps a server's list of a million refs from costing a scan per ref.
+struct Wants
+    ids: Vec<ObjectId>
+    seen: HashMap<ObjectId, bool>
+
+impl Wants
+    fn new() -> Wants
+        Wants { ids: vec_new<ObjectId>(), seen: hashmap_new<ObjectId, bool>() }
+
+    # Want `id` whether or not it is here: a deepening fetch asks for every
+    # tip, as git's does, so the server walks back from each.
+    fn add(self: @&Wants, id: ObjectId)
+        if not self.seen.contains(id)
+            self.seen.insert(id, true)
+            self.ids.push(id)
+
+fn want_missing(store: @ObjectDb, id: ObjectId, wants: @&Wants) -> Result<(), FetchCmdError>
     match store.contains(id)
         Ok(present) =>
             if present
                 return Ok(())
         Err(e) => return Err(FetchCmdError.Odb(e))
-    want_always(id, wants)
+    wants.add(id)
     Ok(())
-
-# Want `id` whether or not it is here: a deepening fetch asks for every tip,
-# as git's does, so the server walks back from each.
-fn want_always(id: ObjectId, wants: @&Vec<ObjectId>)
-    if not holds_id(wants, id)
-        wants.push(id)
 
 # Negotiate `wants` against this repository's history, deepened by
 # `deepen`, then receive the pack, check it whole, install it, and write
@@ -459,21 +471,24 @@ fn follow_tags<S: Stream>(
     fetched: @&Vec<Fetched>
 ) -> Result<(), FetchCmdError>
     var follow: Vec<i64> = vec_new<i64>()
-    var wants: Vec<ObjectId> = vec_new<ObjectId>()
+    var wants: Wants = Wants.new()
+    let names: HashMap<StrView, bool> = fetched_names(fetched)
     for r in 0..refs.len()
-        match follows(repo, @refs[r], fetched)?
+        match follows(repo, @refs[r], @names)?
             Some(id) =>
                 want_missing(@repo.objects, id, @&wants)?
                 follow.push(r)
             None => pass
-    if wants.len() > 0
-        receive<S>(ctx, session, repo, @wants, None)?
+    if wants.ids.len() > 0
+        receive<S>(ctx, session, repo, @wants.ids, None)?
+    var taken: Destinations = Destinations.of(fetched)
     for i in 0..follow.len()
         let tag: @Ref = @refs[follow[i]]
         match tag.id
             Some(id) =>
                 let name: StrView = tag.name.as_view()
-                push_fetched(fetched, Fetched.listed(name, id, Some(string_from(name)), false))
+                let item: Fetched = Fetched.listed(name, id, Some(string_from(name)), false)
+                push_fetched(fetched, @&taken, item)
             None => pass
     Ok(())
 
@@ -482,10 +497,10 @@ fn follow_tags<S: Stream>(
 fn follows(
     repo: @&Repo,
     tag: @Ref,
-    fetched: @Vec<Fetched>
+    fetched: @HashMap<StrView, bool>
 ) -> Result<Option<ObjectId>, FetchCmdError>
     let name: StrView = tag.name.as_view()
-    if not name.starts_with(TAGS_PREFIX) or names_fetched(fetched, name)
+    if not name.starts_with(TAGS_PREFIX) or fetched.contains(name)
         return Ok(None)
     let id: ObjectId = match tag.id
         Some(found) => found
@@ -499,11 +514,13 @@ fn follows(
         Ok(present) => Ok(if present then Some(id) else None)
         Err(e) => Err(FetchCmdError.Odb(e))
 
-fn names_fetched(fetched: @Vec<Fetched>, name: StrView) -> bool
+# The remote names `fetched` takes. The keys view its names, which outlive
+# the set: nothing in `fetched` changes while the set is read.
+fn fetched_names(fetched: @Vec<Fetched>) -> HashMap<StrView, bool>
+    var names: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
     for i in 0..fetched.len()
-        if fetched[i].name.as_view().eq(name)
-            return true
-    false
+        names.insert(fetched[i].name.as_view(), true)
+    names
 
 # Move `item`'s destination to its id, or say why not. A new ref is created;
 # a tag that exists is never moved unless forced; anything else moves when

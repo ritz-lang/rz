@@ -1,0 +1,159 @@
+# test/test_sec_receive.ritz - the security suite of lib/pack/receive: a
+# fetched pack's delta chains are held to MAX_DELTA_DEPTH whatever order
+# its entries come in, so no order makes resolving them cost more than a
+# bounded number of passes.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import squeeze.compress { Level, zlib_encode }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind, hash_object }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx_write { hash_bytes }
+import lib.pack.reader { MAX_DELTA_DEPTH, PackError }
+import lib.pack.receive { PackReceiver, ReceiveError, VerifiedPack, verify_pack }
+
+const BLOB_TYPE: u8 = 0x30
+const REF_DELTA_TYPE: u8 = 0x70
+const SMALL_SIZE_MAX: i64 = 15
+const INSERT_MAX: i64 = 127
+
+# A chain long enough that one link resolved per pass over every entry runs
+# past the test's deadline.
+const LONG_CHAIN: i64 = 30000
+
+# A store with no objects: the pack must stand alone.
+struct NoObjects
+
+impl ObjectStore for NoObjects
+    fn read(self: @NoObjects, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        Err(OdbError.NotFound(id))
+
+    fn contains(self: @NoObjects, id: ObjectId) -> Result<bool, OdbError>
+        Ok(false)
+
+    fn is_shallow(self: @NoObjects, id: ObjectId) -> bool
+        false
+
+# The body of blob `k` of the chain: `v<k>`, short enough for one insert.
+fn blob_body(k: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "v{k}")
+    out
+
+[[test_helper]]
+fn blob_id(k: i64) -> ObjectId
+    let body: String = blob_body(k)
+    match hash_object(HashKind.Sha1, ObjectKind.Blob, body.as_view().as_bytes())
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a blob hashes"
+            ObjectId.Sha1([0; 20])
+
+# Append an entry header for `type_bits` and a size below 16, then `data`
+# deflated.
+[[test_helper]]
+fn put_entry(out: @&Vec<u8>, type_bits: u8, size: i64, base: Option<ObjectId>, data: [u8])
+    assert size <= SMALL_SIZE_MAX, "a one-byte entry header"
+    out.push(type_bits | (size as u8))
+    match base
+        Some(id) => id.write_raw(out)
+        None => pass
+    match zlib_encode(data, Level.Default)
+        Ok(stream) => out.push_span(stream.as_view().as_bytes())
+        Err(_) =>
+            assert false, "the entry deflates"
+
+# A pack holding blob 0 whole and blobs 1..=links as REF_DELTAs, each on the
+# blob before it, listed tip first: blob `links` comes first, blob 0 last.
+[[test_helper]]
+fn reversed_chain(links: i64) -> Vec<u8>
+    var entries: Vec<u8> = vec_new<u8>()
+    var k: i64 = links
+    while k >= 1
+        let base: String = blob_body(k - 1)
+        let target: String = blob_body(k)
+        assert target.len() <= INSERT_MAX, "one insert carries the target"
+        var delta: Vec<u8> = vec_new<u8>()
+        delta.push(base.len() as u8)
+        delta.push(target.len() as u8)
+        delta.push(target.len() as u8)
+        delta.push_view(target.as_view())
+        let base_id: ObjectId = blob_id(k - 1)
+        put_entry(@&entries, REF_DELTA_TYPE, delta.len, Some(base_id), delta.as_view().as_bytes())
+        k -= 1
+    let first: String = blob_body(0)
+    put_entry(@&entries, BLOB_TYPE, first.len(), None, first.as_view().as_bytes())
+    pack_of(links + 1, entries.as_view().as_bytes())
+
+# `entries` behind a version 2 pack header of `count`, then the SHA-1
+# trailer over both.
+fn pack_of(count: i64, entries: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_view("PACK")
+    for b in [0 as u8, 0, 0, 2]
+        out.push(b)
+    out.push(((count >> 24) & 0xff) as u8)
+    out.push(((count >> 16) & 0xff) as u8)
+    out.push(((count >> 8) & 0xff) as u8)
+    out.push((count & 0xff) as u8)
+    out.push_span(entries)
+    let trailer: Vec<u8> = hash_bytes(HashKind.Sha1, out.as_view().as_bytes())
+    out.push_span(trailer.as_view().as_bytes())
+    out
+
+# What checking `pack` comes to, with nothing outside it.
+[[test_helper]]
+fn verified(pack: @Vec<u8>) -> Result<VerifiedPack, ReceiveError>
+    var receiver: PackReceiver = PackReceiver.new(HashKind.Sha1)
+    assert receiver.feed(pack.as_view().as_bytes()).is_ok(), "the pack is under the limit"
+    let store: NoObjects = NoObjects {}
+    verify_pack(@receiver, @store)
+
+[[test_helper]]
+fn assert_too_deep(outcome: Result<VerifiedPack, ReceiveError>)
+    match outcome
+        Ok(_) =>
+            assert false, "a chain past the cap is refused"
+        Err(e) =>
+            match e
+                Pack(inner) =>
+                    match inner
+                        DeltaTooDeep(cap) =>
+                            assert cap == MAX_DELTA_DEPTH, "the cap is named"
+                        _ =>
+                            assert false, "DeltaTooDeep"
+                _ =>
+                    assert false, "a pack error"
+
+# A chain of exactly the cap, tip first, is a pack git writes.
+[[test]]
+fn test_receive_pack_takes_a_chain_at_the_depth_cap_in_any_order() -> i32
+    let pack: Vec<u8> = reversed_chain(MAX_DELTA_DEPTH)
+    match verified(@pack)
+        Ok(done) =>
+            assert done.objects() == MAX_DELTA_DEPTH + 1, "every link resolves"
+        Err(_) =>
+            assert false, "a chain at the cap is taken"
+    0
+
+# One link past the cap, tip first, so each base was resolved in an
+# earlier pass and is found in the cache.
+[[test]]
+fn test_receive_pack_refuses_a_reversed_chain_past_the_depth_cap() -> i32
+    let pack: Vec<u8> = reversed_chain(MAX_DELTA_DEPTH + 1)
+    assert_too_deep(verified(@pack))
+    0
+
+# A chain of LONG_CHAIN links tip first: refused at the cap, not resolved a
+# link per pass over every entry.
+[[test]]
+fn test_receive_pack_refuses_a_long_reversed_chain_in_bounded_time() -> i32
+    let pack: Vec<u8> = reversed_chain(LONG_CHAIN)
+    assert_too_deep(verified(@pack))
+    0

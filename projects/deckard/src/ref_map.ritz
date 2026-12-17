@@ -8,6 +8,7 @@
 # own refspecs map, as git's opportunistic update does.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty, span_from_vec }
@@ -45,30 +46,38 @@ pub fn map_refs(
     if explicit
         opportunistic = span_from_vec<Refspec>(tracking)
     var out: Vec<Fetched> = vec_new<Fetched>()
+    var taken: Destinations = Destinations.new()
     for s in 0..specs.len()
         let spec: @Refspec = @specs[s]
         if spec.is_glob()
-            map_glob(@&out, refs, spec, opportunistic)
+            map_glob(@&out, @&taken, refs, spec, opportunistic)
         else
-            map_named(@&out, refs, spec, opportunistic)?
+            map_named(@&out, @&taken, refs, spec, opportunistic)?
     Ok(out)
 
 # Every listed ref a pattern refspec matches.
-fn map_glob(out: @&Vec<Fetched>, refs: @Vec<Ref>, spec: @Refspec, opportunistic: [Refspec])
+fn map_glob(
+    out: @&Vec<Fetched>,
+    taken: @&Destinations,
+    refs: @Vec<Ref>,
+    spec: @Refspec,
+    opportunistic: [Refspec]
+)
     for r in 0..refs.len()
         let name: StrView = refs[r].name.as_view()
         if not spec.matches(name)
             continue
         match refs[r].id
             Some(id) =>
-                push_fetched(out, Fetched.listed(name, id, spec.map(name), spec.force()))
-                track_opportunistically(out, opportunistic, name, id)
+                push_fetched(out, taken, Fetched.listed(name, id, spec.map(name), spec.force()))
+                track_opportunistically(out, taken, opportunistic, name, id)
             None => pass
 
 # The one ref a name refspec's source names. Err is the source when none
 # does.
 fn map_named(
     out: @&Vec<Fetched>,
+    taken: @&Destinations,
     refs: @Vec<Ref>,
     spec: @Refspec,
     opportunistic: [Refspec]
@@ -83,18 +92,25 @@ fn map_named(
     let local: Option<String> = match spec.dst()
         Some(dst) => Some(full_destination(dst, name))
         None => None
-    push_fetched(out, Fetched.listed(name, id, local, spec.force()))
-    track_opportunistically(out, opportunistic, name, id)
+    push_fetched(out, taken, Fetched.listed(name, id, local, spec.force()))
+    track_opportunistically(out, taken, opportunistic, name, id)
     Ok(())
 
 # The update of the remote-tracking ref the first of `specs`, the remote's
 # own refspecs, maps `name` to, forced when that refspec is. It is not a
 # FETCH_HEAD line.
-fn track_opportunistically(out: @&Vec<Fetched>, specs: [Refspec], name: StrView, id: ObjectId)
+fn track_opportunistically(
+    out: @&Vec<Fetched>,
+    taken: @&Destinations,
+    specs: [Refspec],
+    name: StrView,
+    id: ObjectId
+)
     for i in 0..specs.len
         match specs[i].map(name)
             Some(tracking) =>
-                push_fetched(out, Fetched.opportunistic(name, id, tracking, specs[i].force()))
+                let item: Fetched = Fetched.opportunistic(name, id, tracking, specs[i].force())
+                push_fetched(out, taken, item)
                 return
             None => pass
 
@@ -122,23 +138,41 @@ fn full_destination(dst: StrView, src: StrView) -> String
     out.push_str(dst)
     out
 
-# Add `item` unless an earlier ref already stores into its destination.
-pub fn push_fetched(out: @&Vec<Fetched>, item: Fetched)
+# The local refs a list of Fetched stores into, so that adding one more
+# costs a look-up rather than a scan of the list: a server may list a
+# million refs. The keys view the `local` names of that list. A String's
+# bytes stay where they are when the list grows, and no listed name changes
+# or goes while the index is in use.
+pub struct Destinations
+    taken: HashMap<StrView, bool>
+
+impl Destinations
+    # An index of no destinations, for an empty list.
+    pub fn new() -> Destinations
+        Destinations { taken: hashmap_new<StrView, bool>() }
+
+    # The destinations `fetched` already stores into.
+    pub fn of(fetched: @Vec<Fetched>) -> Destinations
+        var index: Destinations = Destinations.new()
+        for i in 0..fetched.len()
+            index.note(@fetched[i])
+        index
+
+    fn note(self: @&Destinations, item: @Fetched)
+        match @item.local
+            Some(dst) => self.taken.insert(dst.as_view(), true)
+            None => pass
+
+# Add `item` to `out`, whose destinations `taken` indexes, unless an earlier
+# ref already stores into its destination.
+pub fn push_fetched(out: @&Vec<Fetched>, taken: @&Destinations, item: Fetched)
     match @item.local
         Some(dst) =>
-            if stores_into(out, dst.as_view())
+            if taken.taken.contains(dst.as_view())
                 return
         None => pass
     out.push(item)
-
-fn stores_into(fetched: @Vec<Fetched>, dst: StrView) -> bool
-    for i in 0..fetched.len()
-        match @fetched[i].local
-            Some(taken) =>
-                if taken.as_view().eq(dst)
-                    return true
-            None => pass
-    false
+    taken.note(@out[out.len() - 1])
 
 # A command-line fetch offers FETCH_HEAD's every listed ref for a merge.
 pub fn mark_listed_for_merge(fetched: @&Vec<Fetched>)
