@@ -1,0 +1,331 @@
+# test/test_eq.ritz - the ten-band equaliser: each band's gain at its centre
+# against the RBJ cookbook's, flat as a bit-exact pass-through, the preamp,
+# and a gain change mid-stream with no click.
+
+import ritzlib.math.bits { sqrt }
+import ritzlib.math.exp { log10 }
+import ritzlib.math.trig { cos, sin }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.int_ops { int_min }
+
+import audio.eq {
+    BAND_HZ, EQ_BANDS, EqError, EqSettings, Equaliser, GAIN_MAX_DB, GAIN_MIN_DB
+}
+
+const RATE: f64 = 48000.0
+const PI: f64 = 3.14159265358979323846
+# A tone quiet enough that +12 dB (four times) still fits an s16.
+const TONE_AMPLITUDE: f64 = 6000.0
+# Frames the filter settles for before a measurement, and frames measured:
+# 0.1 s holds a whole number of periods of every centre frequency.
+const SETTLE_FRAMES: i64 = 9600
+const MEASURE_FRAMES: i64 = 4800
+# Blocks the stream goes through, as the deck sends them.
+const BLOCK_FRAMES: i64 = 480
+const GAIN_TOLERANCE_DB: f64 = 0.5
+# A gain change may make no sample step larger than this many times the
+# largest step the louder setting makes on its own: a click would.
+const CLICK_BOUND: f64 = 1.1
+# The tone the click tests play, band 4's centre; frames between their
+# switches, a whole number of its periods; and the frame of its first crest.
+const TEST_HZ: f64 = 1000.0
+const SEGMENT_FRAMES: i64 = 4800
+const CREST_FRAME: i64 = 12
+
+
+# `frames` stereo frames of a sine at `hz`, the left and right the same.
+fn tone(hz: f64, frames: i64) -> Vec<i16>
+    var out: Vec<i16> = vec_zeroed<i16>(frames * 2)
+    for f in 0..frames
+        let v: f64 = TONE_AMPLITUDE * sin(2.0 * PI * hz * (f as f64) / RATE)
+        out.set(f * 2, v as i16)
+        out.set(f * 2 + 1, v as i16)
+    out
+
+
+# Runs `samples` through `eq` a block at a time.
+fn run(eq: @&Equaliser, samples: [i16])
+    var at: i64 = 0
+    while at < samples.len
+        let end: i64 = int_min(at + BLOCK_FRAMES * 2, samples.len)
+        eq.apply(samples[at..end])
+        at = end
+
+
+# The amplitude of the `hz` component of the left channel of `samples`
+# from frame `first` on, by its correlation with a sine and a cosine.
+fn amplitude(samples: [i16], first: i64, hz: f64) -> f64
+    var in_phase: f64 = 0.0
+    var quadrature: f64 = 0.0
+    let frames: i64 = samples.len / 2 - first
+    for f in first..(first + frames)
+        let t: f64 = 2.0 * PI * hz * (f as f64) / RATE
+        in_phase += (samples[f * 2] as f64) * sin(t)
+        quadrature += (samples[f * 2] as f64) * cos(t)
+    2.0 * sqrt(in_phase * in_phase + quadrature * quadrature) / (frames as f64)
+
+
+# The gain the equaliser gives a tone at band `band`'s centre with only
+# that band at `db`, in dB.
+[[test_helper]]
+fn measured_gain_db(band: i64, db: i64) -> f64
+    var settings: EqSettings = EqSettings.flat()
+    settings.on = true
+    match settings.set_band(band, db)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "every band in 0..EQ_BANDS is a band"
+    var eq: Equaliser = Equaliser.new(settings)
+    let hz: f64 = BAND_HZ[band]
+    var through: Vec<i16> = tone(hz, SETTLE_FRAMES + MEASURE_FRAMES)
+    let dry: Vec<i16> = tone(hz, SETTLE_FRAMES + MEASURE_FRAMES)
+    run(@&eq, @through)
+    let wet_amplitude: f64 = amplitude(@through, SETTLE_FRAMES, hz)
+    let dry_amplitude: f64 = amplitude(@dry, SETTLE_FRAMES, hz)
+    20.0 * log10(wet_amplitude / dry_amplitude)
+
+
+[[test_helper]]
+fn assert_near_db(got: f64, want: f64)
+    let off: f64 = got - want
+    assert off < GAIN_TOLERANCE_DB and off > -GAIN_TOLERANCE_DB, "the cookbook's gain at the centre"
+
+
+[[test]]
+fn test_eq_each_band_boosts_its_centre_by_its_gain() -> i32
+    for band in 0..EQ_BANDS
+        assert_near_db(measured_gain_db(band, GAIN_MAX_DB), GAIN_MAX_DB as f64)
+    0
+
+
+[[test]]
+fn test_eq_each_band_cuts_its_centre_by_its_gain() -> i32
+    for band in 0..EQ_BANDS
+        assert_near_db(measured_gain_db(band, GAIN_MIN_DB), GAIN_MIN_DB as f64)
+    0
+
+
+[[test]]
+fn test_eq_flat_is_a_bit_exact_pass_through() -> i32
+    var settings: EqSettings = EqSettings.flat()
+    settings.on = true
+    var eq: Equaliser = Equaliser.new(settings)
+    var through: Vec<i16> = tone(1000.0, BLOCK_FRAMES * 3)
+    let dry: Vec<i16> = tone(1000.0, BLOCK_FRAMES * 3)
+    run(@&eq, @through)
+    for i in 0..dry.len()
+        assert through[i] == dry[i], "every sample as it came"
+    0
+
+
+[[test]]
+fn test_eq_switched_off_is_a_bit_exact_pass_through() -> i32
+    var settings: EqSettings = EqSettings.flat()
+    match settings.set_band(4, GAIN_MAX_DB)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "band 4 is a band"
+    settings.on = false
+    var eq: Equaliser = Equaliser.new(settings)
+    var through: Vec<i16> = tone(1000.0, BLOCK_FRAMES * 3)
+    let dry: Vec<i16> = tone(1000.0, BLOCK_FRAMES * 3)
+    run(@&eq, @through)
+    for i in 0..dry.len()
+        assert through[i] == dry[i], "every sample as it came"
+    0
+
+
+[[test]]
+fn test_eq_preamp_scales_by_its_gain() -> i32
+    var settings: EqSettings = EqSettings.flat()
+    settings.on = true
+    settings.set_preamp(-6)
+    var eq: Equaliser = Equaliser.new(settings)
+    var through: Vec<i16> = tone(1000.0, SETTLE_FRAMES)
+    let dry: Vec<i16> = tone(1000.0, SETTLE_FRAMES)
+    run(@&eq, @through)
+    let db: f64 = 20.0 * log10(amplitude(@through, 0, 1000.0) / amplitude(@dry, 0, 1000.0))
+    assert_near_db(db, -6.0)
+    0
+
+
+[[test]]
+fn test_eq_holds_gains_inside_the_range_and_refuses_a_band_past_the_last() -> i32
+    var settings: EqSettings = EqSettings.flat()
+    match settings.set_band(0, GAIN_MAX_DB + 5)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "band 0 is a band"
+    assert gain(@settings, 0) == GAIN_MAX_DB, "clamped to the top"
+    match settings.set_band(9, GAIN_MIN_DB - 5)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "band 9 is a band"
+    assert gain(@settings, 9) == GAIN_MIN_DB, "clamped to the bottom"
+    settings.set_preamp(GAIN_MAX_DB + 1)
+    assert settings.preamp_db == GAIN_MAX_DB, "the preamp is clamped too"
+    match settings.set_band(EQ_BANDS, 3)
+        Ok(_) =>
+            assert false, "there are only EQ_BANDS bands"
+        Err(e) =>
+            match e
+                NoSuchBand(b) =>
+                    assert b == EQ_BANDS, "names the band"
+    match settings.set_band(-1, 3)
+        Ok(_) =>
+            assert false, "no band before the first"
+        Err(_) => pass
+    assert settings.band(EQ_BANDS).is_none(), "no gain past the last band"
+    assert settings.band(-1).is_none(), "nor before the first"
+    0
+
+
+# Band `band`'s gain in `settings`; the test fails when there is no such band.
+[[test_helper]]
+fn gain(settings: @EqSettings, band: i64) -> i64
+    match settings.band(band)
+        Some(db) => db
+        None =>
+            assert false, "the band exists"
+            0
+
+
+# The largest step between neighbouring left samples from frame `first` on.
+fn largest_step(samples: [i16], first: i64) -> i64
+    var largest: i64 = 0
+    for f in (first + 1)..(samples.len / 2)
+        var step: i64 = (samples[f * 2] as i64) - (samples[(f - 1) * 2] as i64)
+        if step < 0
+            step = -step
+        if step > largest
+            largest = step
+    largest
+
+
+# The settings `boost_db` on band 4 alone gives, with the preamp at
+# `preamp_db`.
+[[test_helper]]
+fn band_4_at(boost_db: i64, preamp_db: i64) -> EqSettings
+    var settings: EqSettings = EqSettings.flat()
+    settings.on = true
+    settings.set_preamp(preamp_db)
+    match settings.set_band(4, boost_db)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "band 4 is a band"
+    settings
+
+
+# The largest step a 1 kHz tone takes through `settings` once settled,
+# times CLICK_BOUND.
+fn click_bound(settings: EqSettings) -> f64
+    var steady: Equaliser = Equaliser.new(settings)
+    var reference: Vec<i16> = tone(TEST_HZ, SETTLE_FRAMES)
+    run(@&steady, @reference)
+    (largest_step(@reference, SETTLE_FRAMES / 2) as f64) * CLICK_BOUND
+
+
+# A 1 kHz tone through `eq`, switched to each of `changes` in turn a
+# SEGMENT_FRAMES apart, each switch on a crest of the tone, where a jump in
+# gain moves the output furthest. The largest step the output takes.
+fn largest_step_through(eq: @&Equaliser, changes: [EqSettings]) -> i64
+    let first: i64 = SEGMENT_FRAMES + CREST_FRAME
+    var stream: Vec<i16> = tone(TEST_HZ, first + changes.len * SEGMENT_FRAMES)
+    let samples: [i16] = @stream
+    run(eq, samples[0..first * 2])
+    for i in 0..changes.len
+        eq.set(changes[i])
+        let at: i64 = (first + i * SEGMENT_FRAMES) * 2
+        run(eq, samples[at..(at + SEGMENT_FRAMES * 2)])
+    largest_step(samples, 0)
+
+
+# A band boosted, cut, flattened and switched off mid-stream, each on a
+# crest: no sample steps further than the boosted tone does on its own.
+[[test]]
+fn test_eq_a_gain_change_mid_stream_does_not_click() -> i32
+    let boosted: EqSettings = band_4_at(GAIN_MAX_DB, 0)
+    var off: EqSettings = boosted
+    off.on = false
+    let changes: [5]EqSettings = [
+        boosted, band_4_at(GAIN_MIN_DB, 0), band_4_at(0, 0), boosted, off
+    ]
+    var eq: Equaliser = Equaliser.new(band_4_at(0, 0))
+    let got: f64 = largest_step_through(@&eq, @changes) as f64
+    assert got <= click_bound(boosted), "no step past the boosted tone's own"
+    0
+
+
+# The preamp raised by 12 dB and dropped back, each on a crest: it ramps
+# across a block instead of jumping.
+[[test]]
+fn test_eq_a_preamp_change_mid_stream_does_not_click() -> i32
+    let raised: EqSettings = band_4_at(0, GAIN_MAX_DB)
+    let changes: [2]EqSettings = [raised, band_4_at(0, 0)]
+    var eq: Equaliser = Equaliser.new(band_4_at(0, 0))
+    let got: f64 = largest_step_through(@&eq, @changes) as f64
+    assert got <= click_bound(raised), "no step past the raised tone's own"
+    0
+
+
+# A band boosted and then flattened rings down and is then skipped again:
+# the samples go through bit-exact once more.
+[[test]]
+fn test_eq_flattened_settles_back_to_a_bit_exact_pass_through() -> i32
+    var eq: Equaliser = Equaliser.new(band_4_at(GAIN_MAX_DB, 0))
+    var stream: Vec<i16> = tone(TEST_HZ, SETTLE_FRAMES * 2)
+    let dry: Vec<i16> = tone(TEST_HZ, SETTLE_FRAMES * 2)
+    let samples: [i16] = @stream
+    run(@&eq, samples[0..SETTLE_FRAMES])
+    eq.set(band_4_at(0, 0))
+    run(@&eq, samples[SETTLE_FRAMES..samples.len])
+    for i in SETTLE_FRAMES * 3..samples.len
+        assert samples[i] == dry[i], "every sample as it came, once settled"
+    0
+
+
+# A band set during silence that followed a tone, the equaliser flattened
+# and bypassed, stays silent: the delay
+# lines followed the audio while the equaliser was bypassed, so nothing of
+# the tone is left in them to ring.
+[[test]]
+fn test_eq_a_band_set_in_silence_after_a_bypass_stays_silent() -> i32
+    var eq: Equaliser = Equaliser.new(band_4_at(GAIN_MAX_DB, 0))
+    var loud: Vec<i16> = tone(TEST_HZ, SETTLE_FRAMES * 2 + CREST_FRAME)
+    let tune: [i16] = @loud
+    run(@&eq, tune[0..SETTLE_FRAMES * 2])
+    eq.set(band_4_at(0, 0))
+    run(@&eq, tune[(SETTLE_FRAMES * 2)..tune.len])
+    var silence: Vec<i16> = vec_zeroed<i16>(BLOCK_FRAMES * 2 * 2)
+    let quiet: [i16] = @silence
+    run(@&eq, quiet[0..BLOCK_FRAMES * 2])
+    eq.set(band_4_at(GAIN_MAX_DB, 0))
+    run(@&eq, quiet[(BLOCK_FRAMES * 2)..quiet.len])
+    for sample in quiet
+        assert sample == 0, "silence"
+    0
+
+
+# A change of gain moves the output to the new response: the filter keeps
+# its state and recomputes only its coefficients.
+[[test]]
+fn test_eq_set_takes_effect_on_the_next_block() -> i32
+    let hz: f64 = BAND_HZ[4]
+    var flat: EqSettings = EqSettings.flat()
+    flat.on = true
+    var eq: Equaliser = Equaliser.new(flat)
+    var boosted: EqSettings = flat
+    match boosted.set_band(4, GAIN_MAX_DB)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "band 4 is a band"
+    var stream: Vec<i16> = tone(hz, SETTLE_FRAMES + MEASURE_FRAMES)
+    let dry: Vec<i16> = tone(hz, SETTLE_FRAMES + MEASURE_FRAMES)
+    let samples: [i16] = @stream
+    run(@&eq, samples[0..BLOCK_FRAMES * 2])
+    eq.set(boosted)
+    run(@&eq, samples[(BLOCK_FRAMES * 2)..samples.len])
+    let wet_amplitude: f64 = amplitude(samples, SETTLE_FRAMES, hz)
+    let db: f64 = 20.0 * log10(wet_amplitude / amplitude(@dry, SETTLE_FRAMES, hz))
+    assert_near_db(db, GAIN_MAX_DB as f64)
+    0
