@@ -496,6 +496,12 @@ Named caps:
 | `MAX_TREE_DEPTH` | 4096 | recursive tree walk depth |
 | `MAX_DEPTH` | 2147483647 | the deepest `--depth` a fetch may ask for: upload-pack's infinite depth, which `--unshallow` sends |
 | `MAX_SHALLOW_LINES` | 262144 | shallow and unshallow lines in one shallow-info section; each is a boundary commit the client must record |
+| `MAX_REFS` | 1048576 | refs in an ls-refs answer or a receive-pack advertisement; every step a fetch takes per ref is a look-up, not a scan, so this many costs time in proportion |
+| `MAX_CAPABILITIES` | 256 | capability lines or words a server advertises |
+| `MAX_ACKS` | 65536 | ACK lines in one acknowledgments section |
+| `MAX_REASON_LEN` | 1024 | an `unpack` or `ng` reason in a push report |
+| `MAX_REPORT_OPTIONS` | 4 | report-status-v2 option lines after one ref |
+| `MAX_RECEIVED_PACK_BYTES` | 4 GiB | the pack a fetch buffers before it is checked; refused as it arrives, past the limit |
 
 ### Path safety
 
@@ -528,6 +534,22 @@ the command, `test/test_pathsafe.ritz` for the rule):
 Credentials (an HTTPS token, an SSH passphrase) are held only for the round
 trip and wiped with `secure_zero` on the way out; a failure names the step, not
 the secret.
+
+### Wire and remote safety
+
+The server, and the URL that names it, are untrusted too. The HTTP driver
+follows no redirect: any status but 200 is an error, so a credential never
+travels to a host the user did not name. The attacks, each with its test
+(`test/test_sec_<module>.ritz`):
+
+| Attack | Rule | Test |
+|---|---|---|
+| a server's `ERR`, side-band 3, `ng` or `unpack` text carrying terminal escapes (CVE-2024-52005's class) | `server_text` masks each control byte but TAB and LF as `?`, as git's vreportf, where the reader keeps the text; progress (band 2) is never shown | `test_refuse_err_line_refuses_control_bytes_in_the_message`, `test_fetch_reader_refuses_control_bytes_in_a_fatal_band`, `test_report_reader_refuses_control_bytes_in_an_ng_reason` |
+| an ssh URL whose login or path reads as an option: `-oProxyCommand=..@host:r`, `host:--upload-pack=..` (CVE-2017-1000117) | a login or an scp-like path starting with `-` is refused: git's "strange hostname" and "strange pathname" | `test_parse_ssh_url_refuses_a_user_that_reads_as_an_option`, `test_parse_ssh_url_refuses_a_path_that_reads_as_an_option` |
+| a HEAD line that claims a commit its branch's own line does not hold | a clone checks out only a commit a fetched ref holds | `test_clone_checkout_refuses_a_head_id_its_branch_does_not_hold`, `test_clone_checkout_refuses_a_detached_head_nothing_fetched` |
+| a delta chain listed tip first, so each base comes from the cache and a chain of n costs n passes over the pack | each entry's depth is its base's plus one, refused past `MAX_DELTA_DEPTH`, so the passes are bounded by the cap | `test_receive_pack_refuses_a_reversed_chain_past_the_depth_cap`, `test_receive_pack_refuses_a_long_reversed_chain_in_bounded_time` |
+| `MAX_REFS` refs, each checked against every earlier one | destinations, wants and followed tags are hash sets | `test_map_refs_survives_the_most_branches_a_server_lists` |
+| a password in a remote URL that does not parse | the error names the part of the URL, never its text | `test_http_remote_refuses_a_bad_url_without_quoting_its_password` |
 
 ## 5. Compatibility bar
 

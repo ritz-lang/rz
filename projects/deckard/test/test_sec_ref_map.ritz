@@ -1,0 +1,76 @@
+# test/test_sec_ref_map.ritz - the security suite of src/ref_map: mapping a
+# server's ref list costs time in proportion to the list, so the most refs
+# an ls-refs answer may carry cannot hold the client.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { ObjectId }
+import lib.proto.v2 { Ref }
+import lib.remote.refspec { Refspec, parse_refspec }
+import lib.remote.remote { Remote }
+
+import src.ref_map { Destinations, map_refs, push_fetched }
+import src.ref_report { Fetched }
+import test.support.transcript { id_of }
+
+# Enough branches that a check of each against every earlier one runs past
+# the test's deadline, while one look-up each takes a fraction of it.
+const BRANCHES: i64 = 100000
+const TIP: StrView = "1111111111111111111111111111111111111111"
+
+# A remote with git's default refspec.
+[[test_helper]]
+fn origin() -> Remote
+    var specs: Vec<Refspec> = vec_new<Refspec>()
+    match parse_refspec("+refs/heads/*:refs/remotes/origin/*")
+        Ok(spec) => specs.push(spec)
+        Err(_) =>
+            assert false, "the default refspec parses"
+    Remote { name: string_from("origin"), url: string_from("https://git.test/r"), fetch: specs }
+
+# A server that advertises BRANCHES branches, all at one commit.
+[[test]]
+fn test_map_refs_survives_the_most_branches_a_server_lists() -> i32
+    let tip: ObjectId = id_of(TIP)
+    var refs: Vec<Ref> = vec_new<Ref>()
+    for i in 0..BRANCHES
+        var name: String = string_new()
+        format_into(@&name, "refs/heads/b{i}")
+        refs.push(Ref { name: name, id: Some(tip), symref_target: None, peeled: None })
+    let remote: Remote = origin()
+    match map_refs(@refs, remote.fetch_specs(), @remote, false)
+        Ok(fetched) =>
+            assert fetched.len() == BRANCHES, "every branch is mapped once"
+            match @fetched[BRANCHES - 1].local
+                Some(dst) =>
+                    assert dst.as_view().eq("refs/remotes/origin/b99999"), "the last one's"
+                None =>
+                    assert false, "a tracking ref"
+        Err(_) =>
+            assert false, "the glob names no missing ref"
+    0
+
+# refs/tags/v1 stored into itself, forced when `force`.
+fn tag_v1(tip: ObjectId, force: bool) -> Fetched
+    Fetched.listed("refs/tags/v1", tip, Some(string_from("refs/tags/v1")), force)
+
+# Two refs that store into one local ref, as a followed tag a refspec also
+# took: the first to name it is kept, whether the index was built empty or
+# from the list.
+[[test]]
+fn test_push_fetched_keeps_the_first_ref_for_each_destination() -> i32
+    let tip: ObjectId = id_of(TIP)
+    var fetched: Vec<Fetched> = vec_new<Fetched>()
+    var taken: Destinations = Destinations.new()
+    push_fetched(@&fetched, @&taken, tag_v1(tip, true))
+    push_fetched(@&fetched, @&taken, tag_v1(tip, false))
+    push_fetched(@&fetched, @&taken, Fetched.listed("refs/heads/main", tip, None, false))
+    assert fetched.len() == 2, "the second v1 is dropped; a ref with no destination is kept"
+    assert fetched[0].force, "the first v1 is the one kept"
+    var rebuilt: Destinations = Destinations.of(@fetched)
+    push_fetched(@&fetched, @&rebuilt, tag_v1(tip, false))
+    assert fetched.len() == 2, "an index built from the list knows its destinations"
+    0
