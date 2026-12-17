@@ -33,21 +33,20 @@ import iris.core.diff { reconcile }
 import iris.core.geom { Insets, Point, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout, measure_node }
 import iris.core.page { TextPage }
-import iris.core.paint { Damage, ImagePart, PaintKey, PaintList, PaintOp }
+import iris.core.paint { Damage, PaintKey, PaintList, PaintOp }
 import iris.core.pixels { PixelBuffer, PixelRect }
 import iris.core.raster { GlyphMask, GlyphSource, paint_into }
 import iris.core.style { Style }
 import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
 import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
 import iris.ui.app { AppCanvas }
+import iris.ui.art { Art, LeafSize }
 import iris.ui.canvases { Canvases, LaidCanvas }
 import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
 import iris.ui.preedit { Preedit }
-import iris.ui.node {
-    ImagePlacement, Node, Role, Truncate, Widget
-}
+import iris.ui.node { Node, Role, Truncate, Widget }
 import iris.ui.sizes { SizeReports }
 
 # A line box is this many times its type size tall.
@@ -65,6 +64,8 @@ const PICTURE_KIND: u64 = 8
 const PAGE_KIND: u64 = 9
 const CANVAS_KIND: u64 = 10
 const PASSWORD_KIND: u64 = 11
+const IMAGE_KIND: u64 = 12
+const ICON_KIND: u64 = 13
 const CARET: StrView = "|"
 # What a password field draws for each character of its text.
 const MASK: StrView = "*"
@@ -105,20 +106,20 @@ struct Element<M>
     hint_tone: Tone
     caret: f32                  # how wide a field's caret draws, logical pixels
     ink: f32                    # how wide its text draws, logical pixels
-    picture: Option<ImagePlacement>
+    art: Option<Art>            # the picture it draws in its box
     page: Option<TextPage>
     canvas: Option<i64>         # the id of the canvas it is
     focusable: bool
     autofocus: bool
     truncate: Option<Truncate>  # how `content` is elided to fit its box after layout
 
-# Each leaf's measured size, by element index: what layout asks a leaf.
+# Each leaf's measure, by element index: what layout asks a leaf.
 struct LeafSizes
-    sizes: Vec<Size>
+    sizes: Vec<LeafSize>
 
 impl Measure for LeafSizes
     fn measure(self: @&LeafSizes, content: i64, available: Size) -> Size
-        self.sizes.get(content)
+        self.sizes[content].within(available)
 
 # What the shown root needs, in logical pixels.
 pub struct ContentSize
@@ -167,7 +168,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             sizes: SizeReports.new(),
             resizes: SizeReports.new(),
             canvases: Canvases.new(),
-            leaves: LeafSizes { sizes: vec_new<Size>() },
+            leaves: LeafSizes { sizes: vec_new<LeafSize>() },
             tree: layout_tree_new(),
             root: None,
             focus: None,
@@ -199,7 +200,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.sizes.clear()
         self.resizes.clear()
         var next: LayoutTree = layout_tree_new()
-        var sizes: LeafSizes = LeafSizes { sizes: vec_new<Size>() }
+        var sizes: LeafSizes = LeafSizes { sizes: vec_new<LeafSize>() }
         let next_root: NodeId = self.lower(@&next, @&sizes, view, None, ROOT_ID, 0)
         match self.root
             Some(last_root) =>
@@ -302,9 +303,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             let old: i64 = match was.get(self.elements[i].id as i64)
                 Some(at) => at
                 None => continue
-            let now: Size = sizes.sizes.get(i)
-            let before: Size = self.leaves.sizes.get(old)
-            if now.width != before.width or now.height != before.height
+            if not sizes.sizes[i].eq(@self.leaves.sizes[old])
                 tree.mark_dirty(self.elements[i].layout)
 
     # What the root on show needs: `min` is its min-content size (measured
@@ -664,6 +663,15 @@ impl<M, G: GlyphSource> Ui<M, G>
             Some(id) => id == self.elements[node.index].id
             None => false
 
+    # The first node in tree order a user can focus that has no accessible
+    # name, as an icon-only button with no `.label`; None when every one has
+    # a name.
+    pub fn unlabelled(self: @Ui<M, G>) -> Option<UiNode>
+        for i in 0..self.elements.len()
+            if self.elements[i].focusable and self.elements[i].name.len() == 0
+                return Some(UiNode { index: i })
+        None
+
     # True when `node` is a stop of Tab's focus order.
     pub fn is_focusable(self: @Ui<M, G>, node: UiNode) -> bool
         self.elements[node.index].focusable
@@ -722,9 +730,12 @@ impl<M, G: GlyphSource> Ui<M, G>
             caret = self.text_size(CARET, n.type_role).width
             if ink.height == 0.0
                 ink.height = self.theme.line_height(n.type_role)
-        sizes.sizes.push(ink)
+        let art: Option<Art> = Art.of(@n.widget)
+        let leaf: LeafSize = match art
+            Some(a) => a.leaf_size(self.theme.type_size(n.type_role), ink)
+            None => LeafSize.Fixed(ink)
+        sizes.sizes.push(leaf)
         let rounded: bool = kind == BUTTON_KIND
-        let picture: Option<ImagePlacement> = n.picture()
         let page: Option<TextPage> = n.page()
         let canvas: Option<i64> = n.canvas_id()
         let box: NodeId = match n.widget
@@ -736,7 +747,8 @@ impl<M, G: GlyphSource> Ui<M, G>
                 var dropped: String = secret
                 dropped.secure_clear()
                 tree.leaf(index, style)
-            Spacer | Text | Button | Field | Picture | Page | Canvas => tree.leaf(index, style)
+            Spacer | Text | Button | Field | Picture | Image | Icon | Page | Canvas =>
+                tree.leaf(index, style)
         match n.key
             Some(k) => tree.set_key(box, k)
             None => pass
@@ -803,7 +815,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             hint_tone: n.placeholder_tone,
             caret: caret,
             ink: ink.width,
-            picture: picture,
+            art: art,
             page: page,
             canvas: canvas,
             focusable: n.focusable,
@@ -1066,8 +1078,8 @@ impl<M, G: GlyphSource> Ui<M, G>
                 else
                     list.push(key, r, PaintOp.Fill(shade))
             None => pass
-        match el.picture
-            Some(shown) => paint_picture(list, key, r, shown)
+        match el.art
+            Some(art) => art.paint(list, key, r, el.tone)
             None => pass
         match el.page
             Some(p) => list.push(key, r, PaintOp.Page(p.clone()))
@@ -1107,20 +1119,6 @@ impl<M, G: GlyphSource> Ui<M, G>
             None => inner.x + el.ink
         let at: Rect = Rect { x: x, y: inner.y, width: inner.width, height: inner.height }
         list.push(key, at, PaintOp.Text(String.from(CARET), Tone.Accent, el.type_role))
-
-# `shown`'s pixels at its dest, measured from the top-left of `box`, its
-# node's box, and cut to it.
-fn paint_picture(list: @&PaintList, key: PaintKey, box: Rect, shown: ImagePlacement)
-    let dest: Rect = Rect {
-        x: box.x + shown.dest.x,
-        y: box.y + shown.dest.y,
-        width: shown.dest.width,
-        height: shown.dest.height
-    }
-    let part: ImagePart = ImagePart {
-        index: shown.index, source: shown.source, clip: box, revision: shown.revision
-    }
-    list.push(key, dest, PaintOp.ImagePart(part))
 
 # standard-exempt: free-fn-method: an impl's AppCanvas bound would bind every Ui (§11.5)
 # Lends `app` each canvas of the frame on `ui` to draw into, in tree order,
@@ -1179,3 +1177,5 @@ fn widget_kind(widget: @Widget) -> u64
         Page => PAGE_KIND
         Canvas => CANVAS_KIND
         Password => PASSWORD_KIND
+        Image => IMAGE_KIND
+        Icon => ICON_KIND
