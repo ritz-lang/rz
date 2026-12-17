@@ -14,6 +14,8 @@
 #   - harland/harland reaches `rzsh> `; login and the session name one job,
 #     rzsh is the shell the session started, and the session's view has no
 #     /sys (`cat /sys/proc/<pid>/job` is refused);
+#   - the shell has the account's HOME, USER, LOGNAME and SHELL;
+#   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
 #   - `exit` ends the session (`authd: session job J ended`) and `login: `
 #     comes back.
 #
@@ -118,5 +120,5 @@ if [ "$rc" -ne 0 ]; then
     echo
     exit 1
 fi
-echo "PASS: log in on the console through authd, run rzsh in the session's job, log out to the prompt"
+echo "PASS: log in on the console through authd, run rzsh in the session's job with the account's environment and /dev/null, log out to the prompt"
 exit 0

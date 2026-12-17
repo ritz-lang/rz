@@ -14,7 +14,8 @@ The shell provides basic interactive use: a prompt, command history, line editin
 
 - Interactive line editing with backspace
 - Built-in commands: help, exit, cd, pwd, export, unset, pid, echo, clear, ls
-- Shell variables (`N=V`, `export N=V`) and expansion: `$N`, `${N}`, `$?`
+- Shell variables (`N=V`, `export N=V`) and expansion: `$N`, `${N}`, `$?`,
+  and `~`, `~/path`, `~user` at the start of a word
 - Quoting (`'...'`, `"..."`, `\x`), `;` lists, `#` comments
 - Redirection (`>`, `>>`, `<`) and pipelines (`a | b`): Linux only for now;
   harland has no fork/pipe/dup2 yet, so rzsh.elf reports them as unsupported

@@ -2,13 +2,14 @@
 #
 # OpenSSH private-key files read into AuthIdentity values, a passphrase
 # asked for through the terminal when a section is encrypted: the files a
-# target names (-i, then IdentityFile), then the default
-# ~/.ssh/id_ed25519.
+# target names (-i, then IdentityFile), or, when it names none, OpenSSH's
+# default keys under `~`. Every client (ssh and scp on Linux and Harland,
+# and deckard through ssh.linux.exec) takes its keys from here.
 
 import ritzlib.fs { is_file, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.span { span_from_strview }
+import ritzlib.span { span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
@@ -18,8 +19,9 @@ import ssh.target { Target }
 import ssh.terminal { Tty }
 import ssh.userauth { AuthIdentity }
 
-# The key a client offers when it exists, whatever else is named.
-const DEFAULT_IDENTITY: StrView = "~/.ssh/id_ed25519"
+# The key files a client tries when none is named, in OpenSSH's order. Only
+# Ed25519 keys load; a file of another type is skipped like a missing one.
+const DEFAULT_IDENTITIES: [3]StrView = [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"]
 
 # `dir` and `name` joined with a slash.
 pub fn join_path(dir: StrView, name: StrView) -> String
@@ -74,17 +76,54 @@ pub fn load_identity<T: Tty>(tty: @&T, path: StrView, home: StrView) -> Option<A
                 Err(_) => None
         None => None
 
-# The key files `target` names (-i, then IdentityFile), then the default
-# ~/.ssh/id_ed25519 when it exists, as identities. A named file that cannot
-# be used is said on stderr and skipped.
-pub fn target_identities<T: Tty>(tty: @&T, target: @Target, home: StrView) -> Vec<AuthIdentity>
-    var keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
-    for i in 0..target.identity_files.len()
-        let path: StrView = target.identity_files[i]
-        match load_identity(tty, path, home)
-            Some(identity) => keys.push(identity)
-            None => eprint("ssh: cannot use the identity file {path}\n")
-    match load_identity(tty, DEFAULT_IDENTITY, home)
-        Some(identity) => keys.push(identity)
-        None => pass
-    keys
+# The default key files under `home`, in the order they are tried; none
+# when there is no home directory to look in.
+pub fn default_identity_paths(home: StrView) -> Vec<String>
+    var paths: Vec<String> = vec_new<String>()
+    if home.len == 0
+        return paths
+    for name in DEFAULT_IDENTITIES
+        paths.push(join_path(home, name))
+    paths
+
+# What a client's key files gave: the identities to offer, and the files it
+# named that could not be used, for it to report.
+pub struct LoadedIdentities
+    keys: Vec<AuthIdentity>
+    unusable: Vec<StrView>      # views of the names the caller gave
+
+impl LoadedIdentities
+    # One `{program}: cannot use the identity file {path}` line per named
+    # file that could not be used; empty when every one loaded.
+    pub fn describe(self: @LoadedIdentities, program: StrView) -> String
+        var out: String = string_new()
+        for i in 0..self.unusable.len()
+            let path: StrView = self.unusable[i]
+            format_into(@&out, "{program}: cannot use the identity file {path}\n")
+        out
+
+# The identities in the key files `named` (-i, then IdentityFile), with each
+# one that cannot be used listed as unusable; or, when `named` is empty,
+# those of the default key files under `home` that exist and load, a missing
+# or unusable default not being worth a report.
+pub fn load_identities<T: Tty>(tty: @&T, named: [StrView], home: StrView) -> LoadedIdentities
+    var loaded: LoadedIdentities = LoadedIdentities {
+        keys: vec_new<AuthIdentity>(),
+        unusable: vec_new<StrView>()
+    }
+    if named.len > 0
+        for path in named
+            match load_identity(tty, path, home)
+                Some(identity) => loaded.keys.push(identity)
+                None => loaded.unusable.push(path)
+        return loaded
+    let defaults: Vec<String> = default_identity_paths(home)
+    for i in 0..defaults.len()
+        match load_identity(tty, defaults[i].as_view(), home)
+            Some(identity) => loaded.keys.push(identity)
+            None => pass
+    loaded
+
+# The identities `target` names, or the default ones: load_identities.
+pub fn target_identities<T: Tty>(tty: @&T, target: @Target, home: StrView) -> LoadedIdentities
+    load_identities(tty, span_from_vec<StrView>(@target.identity_files), home)

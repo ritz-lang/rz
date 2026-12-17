@@ -7,7 +7,10 @@
 # Without sshd, ssh-keygen or scp a test reports SKIPPED with the reason.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file_bytes }
+import ritzlib.fs {
+    FileTime, chmod, mkdir, path_exists, path_join, read_file, remove_dir_all, set_times, stat,
+    write_file_bytes
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket }
 import ritzlib.option { Option }
@@ -17,6 +20,9 @@ import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import ritzlib.timer { NANOS_PER_SEC }
+
+import ssh.scp { PERMISSION_BITS }
 
 import test.support.sshd {
     PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, start_publickey_sshd
@@ -27,6 +33,8 @@ const EXIT_FAILED: i32 = 1
 # More than the 2 MiB window a session grants, so the upload must wait for
 # the peer between chunks.
 const BIG_FILE_BYTES: i64 = 3 * 1024 * 1024
+const MODE_0600: i32 = 384
+const SOME_SECOND: i64 = 1000000000
 
 fn our_scp() -> StrView
     "build/debug/scp"
@@ -138,6 +146,23 @@ fn text_of(path: StrView) -> String
         Err(_) =>
             assert false, "the file exists"
             string_new()
+
+# The permission bits of the file at `path`, or -1 after failing the test.
+[[test_helper]]
+fn mode_of(path: StrView) -> i32
+    match stat(path)
+        Ok(found) => (found.type_mode() as i64 & PERMISSION_BITS) as i32
+        Err(_) =>
+            assert false, "the file exists"
+            -1
+
+# A private file at `path`, 0600, last changed at SOME_SECOND.
+[[test_helper]]
+fn private_file(path: StrView)
+    assert write_file_bytes(path, "secret\n".as_bytes()).is_ok(), "the source is written"
+    assert chmod(path, MODE_0600).is_ok(), "the source is 0600"
+    let at: FileTime = FileTime.At(SOME_SECOND * NANOS_PER_SEC)
+    assert set_times(path, at, at).is_ok(), "the source's times"
 
 # `size` bytes of a pattern that differs at every offset mod 251.
 fn pattern(size: i64) -> Vec<u8>
@@ -262,4 +287,55 @@ fn test_scp_refuses_a_directory_without_r() -> i32
     let run: Captured = run_scp(@fx, span_empty<StrView>(), @paths)
     assert run.status.exit_code == EXIT_FAILED, "exit 1"
     assert scp_said(@run, "not a regular file"), "says why"
+    0
+
+[[test]]
+fn test_scp_keeps_a_private_file_private_both_ways() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_mode")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "key")
+    private_file(source.as_view())
+    let uploaded: String = path_join(fx.dir.as_view(), "uploaded")
+    let to: String = remote(uploaded.as_view())
+    let up: [2]StrView = [source.as_view(), to.as_view()]
+    let sent: Captured = run_scp(@fx, span_empty<StrView>(), @up)
+    assert sent.status.exit_code == 0, "the upload succeeds"
+    assert mode_of(uploaded.as_view()) == MODE_0600, "the remote copy is 0600"
+    let fetched: String = path_join(fx.dir.as_view(), "fetched")
+    let from: String = remote(source.as_view())
+    let down: [2]StrView = [from.as_view(), fetched.as_view()]
+    let got: Captured = run_scp(@fx, span_empty<StrView>(), @down)
+    assert got.status.exit_code == 0, "the download succeeds"
+    assert mode_of(fetched.as_view()) == MODE_0600, "the local copy is 0600"
+    0
+
+[[test]]
+fn test_scp_p_keeps_the_modification_time_both_ways() -> i32
+    let fx: Fixture = match fixture_or_skip("scp_times")
+        Some(value) => value
+        None => return SKIP_STATUS
+    let source: String = path_join(fx.dir.as_view(), "dated")
+    private_file(source.as_view())
+    let flags: [1]StrView = ["-p"]
+    let uploaded: String = path_join(fx.dir.as_view(), "uploaded")
+    let to: String = remote(uploaded.as_view())
+    let up: [2]StrView = [source.as_view(), to.as_view()]
+    let sent: Captured = run_scp(@fx, @flags, @up)
+    assert sent.status.exit_code == 0, "the upload succeeds"
+    let fetched: String = path_join(fx.dir.as_view(), "fetched")
+    let from: String = remote(source.as_view())
+    let down: [2]StrView = [from.as_view(), fetched.as_view()]
+    let got: Captured = run_scp(@fx, @flags, @down)
+    assert got.status.exit_code == 0, "the download succeeds"
+    match stat(uploaded.as_view())
+        Ok(found) =>
+            assert found.mtime_sec() == SOME_SECOND, "the remote copy has the source's time"
+        Err(_) =>
+            assert false, "the remote copy exists"
+    match stat(fetched.as_view())
+        Ok(found) =>
+            assert found.mtime_sec() == SOME_SECOND, "the local copy has the source's time"
+        Err(_) =>
+            assert false, "the local copy exists"
     0

@@ -2,9 +2,10 @@
 #
 # What `scp -t` (the sink, receiving) and `scp -f` (the source, sending) say
 # over a session channel. Every transfer is lock-step: the sender writes a
-# control line (`C0644 5 name\n`, `D0755 0 name\n`, `E\n`) or a file's bytes
-# plus one NUL, and the receiver answers each with one status byte, 0 for
-# yes, 1 plus a message line for a warning, 2 plus one for a fatal error.
+# control line (`C0644 5 name\n`, `D0755 0 name\n`, `E\n`, and with -p a
+# `T<mtime> 0 <atime> 0\n` before a header) or a file's bytes plus one NUL,
+# and the receiver answers each with one status byte, 0 for yes, 1 plus a
+# message line for a warning, 2 plus one for a fatal error.
 #
 # `Sink` is the receiving end: it is fed what the peer sent, queues events
 # and the status bytes to send back, and holds each file or directory header
@@ -30,6 +31,13 @@ const STATUS_OK: u8 = 0
 const STATUS_WARNING: u8 = 1
 const STATUS_FATAL: u8 = 2
 const LARGEST_MODE: i64 = 4095
+# rwx for owner, group and other: what a copy may set. Set-id and sticky
+# bits are read off the wire but never applied.
+pub const PERMISSION_BITS: i64 = 511
+const TIMES_FIELDS: i64 = 4
+const LARGEST_MICROSECONDS: i64 = 999999
+# The latest second a nanosecond i64 clock can hold, about the year 2262.
+const LARGEST_SECONDS: i64 = 9223372035
 const MODE_DIGITS: i64 = 4
 const OCTAL: i32 = 8
 const MAX_SIZE_DIGITS: i64 = 18
@@ -41,6 +49,7 @@ pub enum ScpError
     BadLine                 # not a control line the protocol has
     BadMode
     BadSize
+    BadTimes                # a `T` line that is not four numbers
     BadName                 # not a single path component
     Unexpected              # a header the protocol does not allow here
     Remote(String)          # the peer's fatal message
@@ -53,17 +62,50 @@ impl ScpError
             BadLine => format_into(@&out, "the peer sent a line scp does not know")
             BadMode => format_into(@&out, "the peer sent a bad file mode")
             BadSize => format_into(@&out, "the peer sent a bad file size")
+            BadTimes => format_into(@&out, "the peer sent bad file times")
             BadName =>
                 format_into(@&out, "the peer sent a file name that is not one path component")
             Unexpected => format_into(@&out, "the peer sent a header out of turn")
             Remote(text) => format_into(@&out, "{text.as_view()}")
         out
 
+# A file's times as a `T` line carries them: whole seconds since the epoch.
+pub struct FileTimes
+    mtime: i64
+    atime: i64
+
+impl FileTimes
+    # `T<mtime> 0 <atime> 0\n`, sent before a header under -p.
+    pub fn line(self: FileTimes) -> String
+        var out: String = string_with_cap(48)
+        format_into(@&out, "T{self.mtime} 0 {self.atime} 0\n")
+        out
+
+# How a received file's permission bits follow its header's.
+pub enum ModeRule
+    Exact                   # -p: the header's rwx bits as they are
+    Masked(i64)             # without -p: less this creation mask
+
+impl ModeRule
+    # The permission bits a file whose header carries `header_mode` is
+    # given. Set-id and sticky bits are never applied.
+    pub fn apply(self: ModeRule, header_mode: i64) -> i64
+        let wanted: i64 = header_mode & PERMISSION_BITS
+        match self
+            Exact => wanted
+            Masked(mask) => wanted & ~mask
+
+# What both ends of a copy are told to do.
+pub struct CopyOptions
+    recursive: bool         # -r: directories too
+    preserve: bool          # -p: times travel, modes are kept exactly
+
 # The header of one file or directory.
 pub struct Header
     mode: i64               # permission bits, 0..=0o7777
     size: i64               # bytes of file data; 0 for a directory
     name: String            # one path component
+    times: Option<FileTimes>    # from the `T` line just before it, under -p
 
 # What a source tells a sink, and a sink the caller about.
 pub enum SinkEvent
@@ -86,6 +128,7 @@ pub struct Sink
     recursive: bool
     state: SinkState
     held: Header            # the header waiting for a decision
+    times: Option<FileTimes>    # a `T` line's, for the next header
     input: Vec<u8>
     line: Vec<u8>
     depth: i64
@@ -128,6 +171,53 @@ fn parse_size(text: StrView) -> Result<i64, ScpError>
         Some(n) => Ok(n)
         None => Err(ScpError.BadSize)
 
+# A `T` line's number: decimal digits, no sign.
+fn parse_number(text: StrView) -> Result<i64, ScpError>
+    if text.len == 0 or text.len > MAX_SIZE_DIGITS
+        return Err(ScpError.BadTimes)
+    for b in text
+        if not ascii_is_digit(b)
+            return Err(ScpError.BadTimes)
+    match text.parse_i64()
+        Some(n) => Ok(n)
+        None => Err(ScpError.BadTimes)
+
+# A `T` line's time in seconds since the epoch.
+fn parse_time(text: StrView) -> Result<i64, ScpError>
+    let seconds: i64 = parse_number(text)?
+    if seconds > LARGEST_SECONDS
+        return Err(ScpError.BadTimes)
+    Ok(seconds)
+
+# A `T` line's microseconds field, which a copy does not keep.
+fn check_microseconds(text: StrView) -> Result<(), ScpError>
+    if parse_number(text)? > LARGEST_MICROSECONDS
+        return Err(ScpError.BadTimes)
+    Ok(())
+
+# The `1700000000 0 1600000000 0` after a T: mtime, its microseconds,
+# atime, its microseconds.
+fn parse_times(rest: StrView) -> Result<FileTimes, ScpError>
+    var fields: [4]StrView = ["", "", "", ""]
+    var count: i64 = 0
+    var left: StrView = rest
+    loop
+        let space: i64 = left.find_byte(' ')
+        if count == TIMES_FIELDS
+            return Err(ScpError.BadTimes)
+        fields[count] = left.take(space)
+        count += 1
+        if space >= left.len
+            break
+        left = left.skip(space + 1)
+    if count != TIMES_FIELDS
+        return Err(ScpError.BadTimes)
+    let mtime: i64 = parse_time(fields[0])?
+    check_microseconds(fields[1])?
+    let atime: i64 = parse_time(fields[2])?
+    check_microseconds(fields[3])?
+    Ok(FileTimes { mtime: mtime, atime: atime })
+
 # The `0644 5 name` after a C or D.
 fn parse_header(rest: StrView) -> Result<Header, ScpError>
     let first: i64 = rest.find_byte(' ')
@@ -142,7 +232,7 @@ fn parse_header(rest: StrView) -> Result<Header, ScpError>
     let name: StrView = after_mode.skip(second + 1)
     if not valid_name(name)
         return Err(ScpError.BadName)
-    Ok(Header { mode: mode, size: size, name: string_from(name) })
+    Ok(Header { mode: mode, size: size, name: string_from(name), times: None })
 
 # `C0644 5 name\n` for a file, or `D0755 0 name\n` for a directory.
 pub fn header_line(is_dir: bool, mode: i64, size: i64, name: StrView) -> String
@@ -183,11 +273,13 @@ pub enum Role
 # The command that starts the remote end for `paths`. `into_dir` asks a sink
 # to insist that its one path is a directory, as OpenSSH does for more than
 # one file.
-pub fn remote_command(role: Role, recursive: bool, into_dir: bool, paths: [StrView]) -> String
+pub fn remote_command(role: Role, options: CopyOptions, into_dir: bool, paths: [StrView]) -> String
     var out: String = string_with_cap(64)
     out.push_str("scp")
-    if recursive
+    if options.recursive
         out.push_str(" -r")
+    if options.preserve
+        out.push_str(" -p")
     match role
         Sink =>
             if into_dir
@@ -209,7 +301,8 @@ impl Sink
         Sink {
             recursive: recursive,
             state: SinkState.Line,
-            held: Header { mode: 0, size: 0, name: string_new() },
+            held: Header { mode: 0, size: 0, name: string_new(), times: None },
+            times: None,
             input: vec_new<u8>(),
             line: vec_new<u8>(),
             depth: 0,
@@ -333,12 +426,14 @@ impl Sink
         match kind
             'C' =>
                 self.held = parse_header(text.as_view().skip(1))?
+                self.held.times = self.take_times()
                 self.state = SinkState.Decision(false)
                 self.events.push(SinkEvent.File(self.held.clone()))
             'D' =>
                 if not self.recursive
                     return Err(ScpError.Unexpected)
                 self.held = parse_header(text.as_view().skip(1))?
+                self.held.times = self.take_times()
                 self.state = SinkState.Decision(true)
                 self.events.push(SinkEvent.Dir(self.held.clone()))
             'E' =>
@@ -347,13 +442,21 @@ impl Sink
                 self.depth -= 1
                 self.events.push(SinkEvent.EndDir)
                 self.replies.push(STATUS_OK)
-            'T' => self.replies.push(STATUS_OK)
+            'T' =>
+                self.times = Some(parse_times(text.as_view().skip(1))?)
+                self.replies.push(STATUS_OK)
             _ => return Err(ScpError.BadLine)
         Ok(())
 
+    # The times a `T` line gave, once: they belong to one header.
+    fn take_times(self: @&Sink) -> Option<FileTimes>
+        let times: Option<FileTimes> = self.times
+        self.times = None
+        times
+
 impl Header
     pub fn clone(self: @Header) -> Header
-        Header { mode: self.mode, size: self.size, name: self.name.clone() }
+        Header { mode: self.mode, size: self.size, name: self.name.clone(), times: self.times }
 
 # What a sender got back for something it sent.
 pub enum Reply

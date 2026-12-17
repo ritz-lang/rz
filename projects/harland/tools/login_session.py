@@ -15,7 +15,12 @@ shell_session.py does (its Console types a byte at a time). The session:
   4. `pid`: the shell is the pid the session started
      (`session: shell is pid P`); `cat /sys/proc/P/job` is refused, as the
      session's filesystem view has no /sys.
-  5. `exit`: authd reports `authd: session job J ended`, and `login: `
+  5. The shell has the account's environment: `echo $HOME $USER $LOGNAME
+     $SHELL` prints `/home/harland harland harland /bin/rzsh`.
+  6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
+     `echo discarded > /dev/null` is accepted and prints nothing, and a
+     second `cat /dev/null` still prints nothing.
+  7. `exit`: authd reports `authd: session job J ended`, and `login: `
      comes back.
 
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
@@ -45,10 +50,25 @@ SHELL = re.compile(rb"session: shell is pid (\d+)")
 PID = re.compile(rb"PID: (\d+)")
 USER = "harland"
 PASSWORD = "harland"
+LOGIN_ENV = f"/home/{USER} {USER} {USER} /bin/rzsh"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _tail(out: bytes | None) -> str:
     return (out or b"")[-300:].decode(errors="replace")
+
+
+def _printed(out: bytes | None) -> list[str] | None:
+    """The non-empty lines a command printed, without its echoed command
+    line, the prompt that followed or colour escapes; None when the prompt
+    never came."""
+    if out is None:
+        return None
+    text = ANSI.sub("", out.decode(errors="replace").replace("\r", ""))
+    lines = [ln.strip() for ln in text.split("\n")[1:]]
+    if lines and lines[-1].endswith(PROMPT.decode().strip()):
+        lines = lines[:-1]
+    return [ln for ln in lines if ln]
 
 
 class Session:
@@ -67,6 +87,13 @@ class Session:
 
     def expect(self, marker: bytes) -> bytes | None:
         return self.con.expect(marker, self.timeout)
+
+    def run_line(self, line: str, ok, what: str) -> None:
+        """Type `line` at the shell and check what it printed with `ok`."""
+        self.con.type_line(line)
+        out = self.expect(PROMPT)
+        printed = _printed(out)
+        self.check(printed is not None and ok(printed), f"`{line}`: {what}", out)
 
     def answer(self, name: str, password: str) -> float | None:
         """Type name and password at the prompts; the time the password's
@@ -126,6 +153,17 @@ class Session:
             out = self.expect(PROMPT)
             self.check(out is not None and b"Operation not permitted" in out,
                        f"`{cat}`: refused, the session's view has no /sys", out)
+
+        self.run_line("echo $HOME $USER $LOGNAME $SHELL",
+                      lambda p: p == [LOGIN_ENV],
+                      f"the shell has the account's HOME, USER, LOGNAME and SHELL ({LOGIN_ENV})")
+        self.run_line("ls /dev", lambda p: "null" in " ".join(p).split(),
+                      "lists null")
+        self.run_line("cat /dev/null", lambda p: p == [], "prints nothing")
+        self.run_line("echo discarded > /dev/null", lambda p: p == [],
+                      "accepted, and prints nothing")
+        self.run_line("cat /dev/null", lambda p: p == [],
+                      "/dev/null kept nothing of the write")
 
         self.con.type_line("exit")
         ended = f"authd: session job {job.decode() if job else '?'} ended".encode()
