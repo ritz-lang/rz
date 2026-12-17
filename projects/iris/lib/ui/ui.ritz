@@ -12,6 +12,8 @@
 # method's steps (iris.ui.compose) reach the focused field through
 # `compose`: its pre-edit is held here and drawn underlined at the caret
 # until committed, and `candidate_anchor` says where a candidate window goes.
+# A canvas node's pixels are kept here, at its box's size in physical
+# pixels, and lent to the app; only the boxes it marks are composited.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.hashmap { HashMapI64, hashmap_i64_with_cap }
@@ -23,6 +25,7 @@ import ritzlib.strview { StrView }
 import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
 import imaging.image { Image }
+import iris.core.canvas { CanvasPixels }
 import iris.core.diff { reconcile }
 import iris.core.geom { Insets, Point, Rect, Size, larger, smaller }
 import iris.core.layout { Measure, layout, measure_node }
@@ -33,6 +36,8 @@ import iris.core.raster { GlyphMask, GlyphSource, paint_into }
 import iris.core.style { Style }
 import iris.core.theme { Radius, Surface, Theme, Tone, TypeRole }
 import iris.core.tree { LayoutTree, NodeId, layout_tree_new }
+import iris.ui.app { AppCanvas }
+import iris.ui.canvases { Canvases, LaidCanvas }
 import iris.ui.compose { Composed }
 import iris.ui.elide { elided, ink_width, last_char_start }
 import iris.ui.key { Key }
@@ -55,6 +60,7 @@ const BUTTON_KIND: u64 = 6
 const FIELD_KIND: u64 = 7
 const PICTURE_KIND: u64 = 8
 const PAGE_KIND: u64 = 9
+const CANVAS_KIND: u64 = 10
 const CARET: StrView = "|"
 
 # A node of the frame on show. It names the same node only until the next
@@ -91,6 +97,7 @@ struct Element<M>
     ink: f32                    # how wide its text draws, logical pixels
     picture: Option<ImagePlacement>
     page: Option<TextPage>
+    canvas: Option<i64>         # the id of the canvas it is
     focusable: bool
     autofocus: bool
     truncate: Option<Truncate>  # how `content` is elided to fit its box after layout
@@ -121,6 +128,8 @@ pub struct Ui<M, G>
     pressers: Vec<PressHandler<M>>  # each `on_press` element's handler
     editors: Vec<EditHandler<M>>    # each text field's handler
     sizes: SizeReports<M>       # the `on_size` nodes and what they were told
+    resizes: SizeReports<M>     # the `on_resize` canvases and what they were told
+    canvases: Canvases
     leaves: LeafSizes           # each leaf's measure, for probing the tree
     tree: LayoutTree
     root: Option<NodeId>        # None before the first frame
@@ -146,6 +155,8 @@ impl<M, G: GlyphSource> Ui<M, G>
             pressers: vec_new<PressHandler<M>>(),
             editors: vec_new<EditHandler<M>>(),
             sizes: SizeReports.new(),
+            resizes: SizeReports.new(),
+            canvases: Canvases.new(),
             leaves: LeafSizes { sizes: vec_new<Size>() },
             tree: layout_tree_new(),
             root: None,
@@ -175,6 +186,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.pressers.clear()
         self.editors.clear()
         self.sizes.clear()
+        self.resizes.clear()
         var next: LayoutTree = layout_tree_new()
         var sizes: LeafSizes = LeafSizes { sizes: vec_new<Size>() }
         let next_root: NodeId = self.lower(@&next, @&sizes, view, None, ROOT_ID, 0)
@@ -188,6 +200,7 @@ impl<M, G: GlyphSource> Ui<M, G>
         self.tree = next
         self.leaves = sizes
         self.root = Some(next_root)
+        self.keep_canvases()
         self.note_sizes()
         self.elide()
         self.settle_focus()
@@ -196,14 +209,18 @@ impl<M, G: GlyphSource> Ui<M, G>
 
     # True while a size message waits to be taken.
     pub fn has_resized(self: @Ui<M, G>) -> bool
-        self.sizes.has_pending()
+        self.sizes.has_pending() or self.resizes.has_pending()
 
-    # The oldest size message no one has taken, or None.
+    # The oldest size message no one has taken, or None: an `on_size`
+    # node's before a canvas's `on_resize`.
     pub fn take_resized(self: @&Ui<M, G>) -> Option<M>
-        self.sizes.take()
+        match self.sizes.take()
+            Some(msg) => Some(msg)
+            None => self.resizes.take()
 
     # Queues a message for each `on_size` node laid out at a size it was
-    # not last told.
+    # not last told, and for each `on_resize` canvas whose pixels are kept
+    # at a size it was not last told.
     fn note_sizes(self: @&Ui<M, G>)
         var laid: Vec<Size> = vec_with_cap<Size>(self.sizes.count())
         for w in 0..self.sizes.count()
@@ -211,6 +228,46 @@ impl<M, G: GlyphSource> Ui<M, G>
             let r: Rect = self.tree.rect(box).unwrap_or(empty_rect())
             laid.push(Size { width: r.width, height: r.height })
         self.sizes.settle(span_from_vec(@laid))
+        var kept: Vec<Size> = vec_with_cap<Size>(self.resizes.count())
+        for w in 0..self.resizes.count()
+            let box: PixelRect = self.device_box(self.resizes.element(w))
+            kept.push(Size { width: box.width() as f32, height: box.height() as f32 })
+        self.resizes.settle(span_from_vec(@kept))
+
+    # Element `i`'s box in physical pixels: the pixels whose centres it
+    # covers, as a fill of it paints.
+    fn device_box(self: @Ui<M, G>, i: i64) -> PixelRect
+        let r: Rect = self.tree.rect(self.elements[i].layout).unwrap_or(empty_rect())
+        PixelRect.inside(@r, self.scale)
+
+    # Gives each canvas of the frame its pixels at its box's size: those
+    # it had when its size holds, else new ones. A canvas that left the
+    # frame lets its pixels go.
+    fn keep_canvases(self: @&Ui<M, G>)
+        var laid: Vec<LaidCanvas> = vec_new<LaidCanvas>()
+        for i in 0..self.elements.len()
+            match self.elements[i].canvas
+                Some(id) => laid.push(LaidCanvas { id: id, box: self.device_box(i) })
+                None => pass
+        self.canvases.settle(span_from_vec(@laid))
+
+    # ---- canvases ------------------------------------------------------------
+
+    # Canvas `id`'s pixels, or None when no canvas of the frame has `id`.
+    pub fn canvas(self: @Ui<M, G>, id: i64) -> Option<@CanvasPixels>
+        self.canvases.get(id)
+
+    # Canvas `id`'s pixels lent to be drawn into, or None when no canvas of
+    # the frame has `id`. What is drawn is composited at the next `render`
+    # once it is marked.
+    pub fn canvas_mut(self: @&Ui<M, G>, id: i64) -> Option<@&CanvasPixels>
+        self.canvases.get_mut(id)
+
+    # Adds what the canvases marked since the last call to the damage.
+    fn note_canvas_damage(self: @&Ui<M, G>)
+        let marked: Damage = self.canvases.take_damage()
+        for k in 0..marked.len()
+            self.pending.add(marked.get(k))
 
     # Each element's index in the frame on show, by its identity.
     fn indexes_by_id(self: @Ui<M, G>) -> HashMapI64
@@ -256,6 +313,10 @@ impl<M, G: GlyphSource> Ui<M, G>
             }
         })
 
+    # Physical pixels per logical pixel.
+    pub fn scale(self: @Ui<M, G>) -> f32
+        self.scale
+
     # The physical pixel size of the surface.
     pub fn pixel_width(self: @Ui<M, G>) -> i64
         ceil((self.viewport.width * self.scale) as f64) as i64
@@ -275,7 +336,9 @@ impl<M, G: GlyphSource> Ui<M, G>
     # pixels as the last render left them, and returns that damage: what a
     # commit tells the compositor.
     pub fn render(self: @&Ui<M, G>, images: [Image], out: @&PixelBuffer) -> Damage
-        paint_into(@self.paint, @self.theme, images, @&self.glyphs, @self.pending, out)
+        self.note_canvas_damage()
+        let canvases: [CanvasPixels] = self.canvases.pixels()
+        paint_into(@self.paint, @self.theme, images, canvases, @&self.glyphs, @self.pending, out)
         var done: Damage = Damage.none()
         for k in 0..self.pending.len()
             done.add(self.pending.get(k))
@@ -554,12 +617,13 @@ impl<M, G: GlyphSource> Ui<M, G>
         let rounded: bool = kind == BUTTON_KIND
         let picture: Option<ImagePlacement> = n.picture()
         let page: Option<TextPage> = n.page()
+        let canvas: Option<i64> = n.canvas_id()
         let box: NodeId = match n.widget
             Row => tree.row(style)
             Column => tree.column(style)
             Stack => tree.stack(style)
             Grid(cols, rows) => tree.grid(span_from_vec(@cols), span_from_vec(@rows), style)
-            Spacer | Text | Button | Field | Picture | Page => tree.leaf(index, style)
+            Spacer | Text | Button | Field | Picture | Page | Canvas => tree.leaf(index, style)
         match n.key
             Some(k) => tree.set_key(box, k)
             None => pass
@@ -587,6 +651,12 @@ impl<M, G: GlyphSource> Ui<M, G>
             None => pass
         match n.on_size
             Some(handler) => self.sizes.watch(index, id, handler)
+            None => pass
+        match n.on_resize
+            Some(handler) =>
+                match canvas
+                    Some(_) => self.resizes.watch(index, id, handler)
+                    None => pass
             None => pass
         var outside: Option<i64> = None
         if n.on_outside.is_some()
@@ -618,6 +688,7 @@ impl<M, G: GlyphSource> Ui<M, G>
             ink: ink.width,
             picture: picture,
             page: page,
+            canvas: canvas,
             focusable: n.focusable,
             autofocus: n.autofocus,
             truncate: n.truncate
@@ -884,6 +955,9 @@ impl<M, G: GlyphSource> Ui<M, G>
         match el.page
             Some(p) => list.push(key, r, PaintOp.Page(p.clone()))
             None => pass
+        match el.canvas
+            Some(id) => self.paint_canvas(list, key, r, id)
+            None => pass
         let inner: Rect = r.inset(@el.pad)
         if el.content.len() > 0
             let content: String = String.from(el.content.as_view())
@@ -894,6 +968,12 @@ impl<M, G: GlyphSource> Ui<M, G>
                 list.push(key, inner, PaintOp.Text(hint, Tone.Muted, el.type_role))
         if el.edit.is_some() and self.is_focus(el.id)
             self.paint_caret(list, key, inner, el)
+
+    # Canvas `id` in `box`, if it has pixels.
+    fn paint_canvas(self: @Ui<M, G>, list: @&PaintList, key: PaintKey, box: Rect, id: i64)
+        match self.canvases.slot(id)
+            Some(slot) => list.push(key, box, PaintOp.Canvas(slot))
+            None => pass
 
     # The focused field `el`'s pre-edit, if it has one, and its caret after
     # it, in its text box `inner`.
@@ -920,6 +1000,15 @@ fn paint_picture(list: @&PaintList, key: PaintKey, box: Rect, shown: ImagePlacem
     }
     list.push(key, dest, PaintOp.ImagePart(part))
 
+# standard-exempt: free-fn-method: an impl's AppCanvas bound would bind every Ui (§11.5)
+# Lends `app` each canvas of the frame on `ui` to draw into, in tree order,
+# then adds what it marked to `ui`'s damage: an empty damage after this is a
+# frame with nothing to commit.
+pub fn paint_canvases<A: AppCanvas, M, G: GlyphSource>(ui: @&Ui<M, G>, app: @&A)
+    for slot in 0..ui.canvases.len()
+        app.paint_canvas(ui.canvases.id_at(slot), ui.canvases.at_mut(slot))
+    ui.note_canvas_damage()
+
 fn empty_rect() -> Rect
     Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
 
@@ -943,3 +1032,4 @@ fn widget_kind(widget: @Widget) -> u64
         Field => FIELD_KIND
         Picture => PICTURE_KIND
         Page => PAGE_KIND
+        Canvas => CANVAS_KIND

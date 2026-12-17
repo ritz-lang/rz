@@ -319,7 +319,7 @@ Leaves measure themselves:
 - `text` asks angelo to shape the string at the theme's face and size, and
   returns the line box. Wrapping text measures at the available width.
 - `image` reports its decoded natural size (imaging), scaled per `fit`.
-- `canvas(fn ...)` takes a size from its props and paints itself (a terminal
+- `canvas(id)` takes a size from its props and the app draws it (a terminal
   grid, DOOM's framebuffer, a game). It is the only node that sees pixels.
 
 ### 5.6 prism-wm on the same engine
@@ -629,7 +629,15 @@ modifiers (`node.ritz`), `App<M>` and `Effect` (`app.ritz`), the frame runtime
 bubbling, the accessibility tree, paint and damage (`ui.ritz`), and `TestUi`
 (`testui.ritz`). Of §8's `image`, `image_part` is built: a rect of an image's
 pixels scaled into a rect of the node's box and cut to it (`PaintOp.ImagePart`),
-which the image viewer's canvas is; the natural-size `image` is not. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. Two differences from §4 remain until the language catches up:
+which the image viewer's canvas is; the natural-size `image` is not. `canvas(id)`
+is built: a leaf sized by layout whose pixels the runtime keeps at its box's
+size in physical pixels (`iris.core.canvas`), tells the app through
+`.on_resize(fn(Size) -> M)` once per size, and lends to an `AppCanvas` app to
+draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
+the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
+marks nothing on a canvas never repaints it, and one that marks nothing at all
+commits nothing. `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
+`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a letter reaches an app as `Key.Ctrl` of the lower-case letter. Two differences from §4 remain until the language catches up:
 
 - A builder names its message type, `column<Msg>()`, `text<Msg>(..)`: a generic
   call's type parameter is not yet inferred from the expected type.

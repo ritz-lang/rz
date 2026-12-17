@@ -4,22 +4,29 @@
 # A TestUi owns the app and a surface with no display behind it. A test
 # finds a node by its role and accessible name, clicks it or presses keys as
 # a user would, and reads the app's state, the effects its updates asked
-# for, and the accessibility tree of the frame they produced.
+# for, and the accessibility tree of the frame they produced. Its surface
+# holds the last `render`, and its canvases are the app's to draw into as a
+# host lends them.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
 
+import imaging.image { Image }
+import iris.core.canvas { CanvasPixels }
+import iris.core.color { Color }
 import iris.core.geom { Point, Rect, Size }
+import iris.core.paint { Damage }
+import iris.core.pixels { PixelBuffer, RGBA_BYTES }
 import iris.core.raster { GlyphMask, GlyphSource }
 import iris.core.theme { Theme }
-import iris.ui.app { App, Effect }
+import iris.ui.app { App, AppCanvas, Effect }
 import iris.ui.compose { ComposeKey }
 import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.show { show_app }
-import iris.ui.ui { Ui, UiNode }
+import iris.ui.ui { Ui, UiNode, paint_canvases }
 
 # The surface a TestUi lays its app out on, in logical pixels.
 pub const TEST_WIDTH: f32 = 320.0
@@ -60,6 +67,7 @@ pub struct TestUi<A, M>
     app: A
     ui: Ui<M, BlockGlyphs>
     method: ComposeKey
+    surface: Vec<u8>            # the last render, tight premultiplied RGBA rows
 
 impl<A: App<M>, M> TestUi<A, M>
     # `app` shown on a TEST_WIDTH by TEST_HEIGHT surface in the default theme.
@@ -71,14 +79,56 @@ impl<A: App<M>, M> TestUi<A, M>
         var ui: Ui<M, BlockGlyphs> = Ui.new(BlockGlyphs.new(), Theme.default(), viewport, 1.0)
         var shown: A = app
         let _sized: Effect = show_app(@&ui, @&shown)
-        TestUi { app: shown, ui: ui, method: ComposeKey.new() }
+        let surface: Vec<u8> = vec_zeroed<u8>(ui.pixel_width() * ui.pixel_height() * RGBA_BYTES)
+        TestUi { app: shown, ui: ui, method: ComposeKey.new(), surface: surface }
 
     # Makes the surface `viewport` logical pixels big, as a window manager
     # resizing the window would, and shows the app at it. Returns the effect
     # of the size messages that sent, or Effect.None.
     pub fn resize(self: @&TestUi<A, M>, viewport: Size) -> Effect
-        self.ui.resize(viewport, 1.0)
+        self.resize_at(viewport, 1.0)
+
+    # Makes the surface `viewport` logical pixels big at `scale` physical
+    # pixels per logical one, as moving the window to another output would,
+    # and shows the app at it. Returns the effect of the size messages that
+    # sent, or Effect.None.
+    pub fn resize_at(self: @&TestUi<A, M>, viewport: Size, scale: f32) -> Effect
+        self.ui.resize(viewport, scale)
+        self.surface = vec_zeroed<u8>(self.ui.pixel_width() * self.ui.pixel_height() * RGBA_BYTES)
         show_app(@&self.ui, @&self.app)
+
+    # Paints what changed since the last render into the surface, as a host
+    # does before a commit, and returns that damage: what the commit sends.
+    pub fn render(self: @&TestUi<A, M>) -> Damage
+        let w: i64 = self.ui.pixel_width()
+        let h: i64 = self.ui.pixel_height()
+        let images: Vec<Image> = vec_new<Image>()
+        match PixelBuffer.lend(self.surface[0..self.surface.len()], w, h, self.ui.scale())
+            Ok(lent) =>
+                var out: PixelBuffer = lent
+                self.ui.render(images[0..0], @&out)
+            Err(_) => Damage.none()
+
+    # The surface's colour at physical pixel (x, y) as the last render left
+    # it, or None off the surface.
+    pub fn surface_pixel(self: @TestUi<A, M>, x: i64, y: i64) -> Option<Color>
+        let w: i64 = self.ui.pixel_width()
+        let h: i64 = self.ui.pixel_height()
+        if x < 0 or y < 0 or x >= w or y >= h
+            return None
+        let i: i64 = (y * w + x) * RGBA_BYTES
+        let p: [u8] = self.surface[i..(i + RGBA_BYTES)]
+        Some(Color { r: p[0], g: p[1], b: p[2], a: p[3] })
+
+    # Canvas `id`'s pixels as the app last drew them, or None when no
+    # canvas of the frame has `id`.
+    pub fn canvas(self: @TestUi<A, M>, id: i64) -> Option<@CanvasPixels>
+        self.ui.canvas(id)
+
+    # Canvas `id`'s pixels lent to be drawn into as its app would, or None
+    # when no canvas of the frame has `id`.
+    pub fn canvas_mut(self: @&TestUi<A, M>, id: i64) -> Option<@&CanvasPixels>
+        self.ui.canvas_mut(id)
 
     # The app, as its updates have left it.
     pub fn app(self: @TestUi<A, M>) -> @A
@@ -193,6 +243,12 @@ impl<A: App<M>, M> TestUi<A, M>
     fn send(self: @&TestUi<A, M>, msg: M) -> Effect
         let effect: Effect = self.app.update(msg)
         effect.and_then(show_app(@&self.ui, @&self.app))
+
+# standard-exempt: free-fn-method: an impl's AppCanvas bound would bind every TestUi (§11.5)
+# Lends the app of `t` each of its canvases to draw into, as its host does
+# after an update; what it marks is the next `render`'s damage.
+pub fn paint_test_canvases<A: App<M> + AppCanvas, M>(t: @&TestUi<A, M>)
+    paint_canvases(@&t.ui, @&t.app)
 
 # `second` unless it is Effect.None, else `first`.
 fn later(first: Effect, second: Effect) -> Effect

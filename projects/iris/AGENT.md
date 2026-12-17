@@ -20,8 +20,8 @@ It is a library (`[[lib]] iris`), with two layers:
 
 | Layer | Directory | What it is |
 |---|---|---|
-| `iris.ui` | `lib/ui/` | The app toolkit: `Node<M>` and its builders and modifiers (`node`), `App<M>` and `Effect` (`app`), the frame runtime `Ui<M, G>` with hit testing, focus, keys and the accessibility tree (`ui`), the compose-key input method and pre-edit (`compose`, `preedit`), and `TestUi` (`testui`) |
-| `iris.core` | `lib/core/` | The engine: the node arena (`tree`), geometry and `Style` (`geom`, `style`), flex, grid and the measure protocol (`flex`, `grid`, `layout`), diff by key (`diff`), the paint list and damage (`paint`), rasterising into a lent RGBA buffer (`raster`, `pixels`, `color`), text through angelo (`text`, `page`) and theme roles (`theme`) |
+| `iris.ui` | `lib/ui/` | The app toolkit: `Node<M>` and its builders and modifiers (`node`), `App<M>`, `AppCanvas` and `Effect` (`app`), the frame runtime `Ui<M, G>` with hit testing, focus, keys and the accessibility tree (`ui`), the compose-key input method and pre-edit (`compose`, `preedit`), and `TestUi` (`testui`) |
+| `iris.core` | `lib/core/` | The engine: the node arena (`tree`), geometry and `Style` (`geom`, `style`), flex, grid and the measure protocol (`flex`, `grid`, `layout`), diff by key (`diff`), the paint list and damage (`paint`), a canvas leaf's pixels (`canvas`), rasterising into a lent RGBA buffer (`raster`, `pixels`, `color`), text through angelo (`text`, `page`) and theme roles (`theme`) |
 
 `iris.ui` builds on `iris.core`; `iris.core` never imports `iris.ui`. Text is
 measured and drawn through angelo, images decoded by imaging.
