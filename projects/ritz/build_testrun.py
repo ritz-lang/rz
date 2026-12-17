@@ -262,7 +262,8 @@ class _TimedOut:
 
 def _ritz0_test_subprocess(tfile: Path, pkg_dir: Path, test_env: dict,
                            timeout: int, compiler: str,
-                           update_snapshots: bool = False) -> _TestRun | _TimedOut:
+                           update_snapshots: bool = False,
+                           name_filter: Optional[str] = None) -> _TestRun | _TimedOut:
     """`ritz0 --test <tfile>` as a child process.
 
     The child bounds its binary's run with `timeout` itself; this bound
@@ -274,6 +275,8 @@ def _ritz0_test_subprocess(tfile: Path, pkg_dir: Path, test_env: dict,
         cmd += ["--compiler", compiler]
     if update_snapshots:
         cmd.append("--update-snapshots")
+    if name_filter:
+        cmd += ["--test-filter", name_filter]
     try:
         r = subprocess.run(cmd, cwd=pkg_dir, env=test_env, capture_output=True,
                            text=True, timeout=bound)
@@ -317,7 +320,8 @@ class _TestFileTimeout(BaseException):
 
 def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
                            timeout: int, compiler: str,
-                           update_snapshots: bool = False) -> _TestRun | _TimedOut:
+                           update_snapshots: bool = False,
+                           name_filter: Optional[str] = None) -> _TestRun | _TimedOut:
     """What `ritz0 --test <tfile>` would print, without starting it.
 
     AGAST #1915: the subprocess cost a second interpreter, ritz0.py's imports
@@ -361,7 +365,7 @@ def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = tr.run_files([str(tfile)], compiler=compiler,
                                   update_snapshots=update_snapshots,
-                                  on_built=on_built)
+                                  on_built=on_built, name_filter=name_filter)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _TestFileTimeout:
@@ -388,7 +392,8 @@ def relay_snapshot_lines(stderr: str) -> None:
 
 def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
                   timeout: int, compiler: str = "ritz0",
-                  update_snapshots: bool = False) -> dict:
+                  update_snapshots: bool = False,
+                  name_filter: Optional[str] = None) -> dict:
     """Run one `ritz0 --test <tfile>` and print its verdict line(s).
 
     In-process on the main thread (AGAST #1915), as a `ritz0.py --test` child
@@ -411,7 +416,7 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
     t0 = time.perf_counter()
     run = _ritz0_test_in_process if _can_run_in_process() else _ritz0_test_subprocess
     result = run(Path(tfile), Path(pkg_dir), test_env, timeout, compiler,
-                 update_snapshots)
+                 update_snapshots, name_filter)
     wall_ms = int(round((time.perf_counter() - t0) * 1000))
     if isinstance(result, _TimedOut):
         print(f"    ⏱  {tfile.name} — {result.why}{_timing_suffix(wall_ms, None)}")
@@ -863,12 +868,15 @@ def unit_plan(pkg_dir: Path, config: dict, plan_path: Path, *,
 
 def unit_file(run_dir: Path, tfile: Path, result_path: Path,
               compiler: str = "ritz0", use_cache: bool = True,
-              update_snapshots: bool = False) -> int:
+              update_snapshots: bool = False,
+              name_filter: Optional[str] = None) -> int:
     """Run one test file with cwd `run_dir` (test_run_dir); write its
-    run_test_file outcome as JSON."""
+    run_test_file outcome as JSON. `name_filter` (`--unit-filter`) runs only
+    the tests ritzunit's `-f` selects."""
     import json
     outcome = run_test_file(tfile, run_dir, test_env_for_files(use_cache),
-                            per_file_timeout(), compiler, update_snapshots)
+                            per_file_timeout(), compiler, update_snapshots,
+                            name_filter)
     result_path.write_text(json.dumps(outcome))
     return 0 if outcome["status"] == "pass" else 1
 

@@ -2493,6 +2493,7 @@ directory. Every failure is an `Errno`.
 | `path_resolve` | `fn(cwd: StrView, path: StrView) -> Result<String, Errno>` | `path` against `cwd`, normal and absolute; no syscall |
 | `path_absolute` | `fn(path: StrView) -> Result<String, Errno>` | `path` against the working directory |
 | `current_dir` | `fn() -> Result<String, Errno>` | the working directory, absolute, without a NUL |
+| `path_below` | `fn(dir: StrView, path: StrView) -> Option<StrView>` | the part of `path` under `dir`, a view; None when it is not below |
 
 ```ritz
 import ritzlib.errno

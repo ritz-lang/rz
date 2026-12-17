@@ -749,6 +749,8 @@ def main():
     parser.add_argument('--test', action='store_true', help='Run tests for specified file')
     parser.add_argument('--update-snapshots', action='store_true',
                         help='With --test: rewrite changed snapshot files instead of failing')
+    parser.add_argument('--test-filter', metavar='EXPR',
+                        help="With --test: run only the tests ritzunit's -f EXPR selects")
     parser.add_argument('--test-all', action='store_true', help='Discover and run all tests in test/ directory')
     parser.add_argument('--compiler', default='ritz0',
                         choices=('ritz0', 'ritz1_bootstrap', 'ritz1'),
@@ -829,7 +831,8 @@ def main():
 
         # Shared with build.py's in-process test unit.
         sys.exit(run_files(test_files, args.verbose, args.compiler,
-                           update_snapshots=args.update_snapshots))
+                           update_snapshots=args.update_snapshots,
+                           name_filter=args.test_filter))
 
     # Compile mode
     else:

@@ -79,6 +79,7 @@ BOOT_CONSUMERS = tuple(
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
         "test_toolchain_boot.sh", "test_selfhost_boot.sh", "test_selfbuild_boot.sh",
+        "test_rz_test_boot.sh",
         "test_netd_restart_boot.sh",
         "test_prof_boot.sh", "test_intent_log_boot.sh",
         "build_selfhost_image.sh",

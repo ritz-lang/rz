@@ -1251,6 +1251,100 @@ def test_select_matches_clang(rllvm_bin, tmp_path):
     assert ours == oracle
 
 
+# --- freeze ---------------------------------------------------------------
+
+# freeze of a value that is not poison is that value: an integer of each
+# width, a pointer, a double, a vector and a constant each come back
+# unchanged, at -O0 (a copy) and -O2 (an alias the optimizer folds).
+FREEZE_IR = r"""
+declare void @rt_hex(...)
+
+@vin = internal global <2 x i64> <i64 16, i64 33>
+
+define i32 @add_frozen(i32 %a, i32 %b) {
+entry:
+  %fa = freeze i32 %a
+  %s = add i32 %fa, %b
+  ret i32 %s
+}
+
+define i8 @narrow(i8 %a) {
+entry:
+  %f = freeze i8 %a
+  %r = add i8 %f, 1
+  ret i8 %r
+}
+
+define i64 @through_ptr(ptr %p) {
+entry:
+  %fp = freeze ptr %p
+  %v = load i64, ptr %fp
+  ret i64 %v
+}
+
+define double @twice(double %d) {
+entry:
+  %fd = freeze double %d
+  %r = fadd double %fd, %fd
+  ret double %r
+}
+
+define <2 x i64> @lanes(<2 x i64> %v) {
+entry:
+  %fv = freeze <2 x i64> %v
+  %r = add <2 x i64> %fv, %v
+  ret <2 x i64> %r
+}
+
+define i32 @main() {
+entry:
+  %a = call i32 @add_frozen(i32 40, i32 2)
+  %a64 = sext i32 %a to i64
+  call void (...) @rt_hex(i64 %a64)
+  %n = call i8 @narrow(i8 255)
+  %n64 = zext i8 %n to i64
+  call void (...) @rt_hex(i64 %n64)
+  %slot = alloca i64
+  store i64 81985529216486895, ptr %slot
+  %p = call i64 @through_ptr(ptr %slot)
+  call void (...) @rt_hex(i64 %p)
+  %d = call double @twice(double 1.25)
+  %db = bitcast double %d to i64
+  call void (...) @rt_hex(i64 %db)
+  %vl = load <2 x i64>, ptr @vin
+  %v = call <2 x i64> @lanes(<2 x i64> %vl)
+  %v0 = extractelement <2 x i64> %v, i32 0
+  %v1 = extractelement <2 x i64> %v, i32 1
+  call void (...) @rt_hex(i64 %v0)
+  call void (...) @rt_hex(i64 %v1)
+  %k = freeze i64 7
+  call void (...) @rt_hex(i64 %k)
+  ret i32 0
+}
+"""
+
+
+@pytest.mark.parametrize("opt", ["-O0", "-O2"])
+def test_freeze_is_its_operand(rllvm_bin, tmp_path, opt):
+    src = tmp_path / "freeze.ll"
+    src.write_text(HEAD + FREEZE_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    flags = [f for f in c.PROFILE_FLAGS["hosted"] if not f.startswith("-O")]
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"freeze.{Path(tool[0]).name}.o"
+        p = run([*tool, *flags, opt, str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"freeze.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 7
+    assert ours == oracle
+
+
 # --- float and vector constants in data ----------------------------------
 
 # ritzlib.math's coefficient tables and Prism's float struct initialisers:

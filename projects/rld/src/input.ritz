@@ -3,6 +3,8 @@
 # resolved across them (../razm/DESIGN.md "rld", "Inputs"). An `ar` archive's
 # members join the link only when one defines a symbol something wants, as
 # ld.lld's lazy members do: the archives resolve as one group, in any order.
+# A private object (main.ritz "--private") keeps to itself each name it and
+# a public object both define strongly.
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hashmap { HashMap, hashmap_new }
@@ -32,6 +34,9 @@ pub const UNRESOLVED: i64 = -1
 pub const SHF_X86_64_LARGE: i64 = 0x10000000
 # The `file` of a symbol a linker script defines.
 pub const SCRIPT_FILE: i64 = -1
+# Appended to a name a private object keeps to itself: no Ritz or C
+# identifier contains a '@', so the scoped name meets no other.
+const PRIVATE_SUFFIX: StrView = "@private"
 
 pub enum LinkError
     Unreadable(StrView)                 # path
@@ -46,6 +51,11 @@ pub enum LinkError
     Unwritable(StrView)                 # output path
     Script(StrView, i64, StrView, StrView)  # script path, line, what is wrong, the word it is about
     Discarded(StrView)                  # a symbol in a section a script discarded
+
+# Whom an object's strong definitions serve when a name has two.
+pub enum Scope
+    Public
+    Private             # its own references only
 
 # One input section, in file order.
 pub struct InSection
@@ -96,6 +106,8 @@ pub struct Linker
     files: Vec<String>              # each input file's bytes, objects' and archives': every view here is into one
     labels: Vec<String>             # each archive member's `lib.a(name)`
     paths: Vec<StrView>             # per object in the link, its path or label
+    scopes: Vec<Scope>              # per object in the link
+    scoped: Vec<String>             # each name a private object keeps, with PRIVATE_SUFFIX
     first_section: Vec<i64>         # per file, its section 0 in `sections`
     first_symbol: Vec<i64>          # per file, its symbol 0 in `symbols`
     sections: Vec<InSection>
@@ -117,6 +129,8 @@ pub fn linker_new() -> Linker
         files: vec_new<String>(),
         labels: vec_new<String>(),
         paths: vec_new<StrView>(),
+        scopes: vec_new<Scope>(),
+        scoped: vec_new<String>(),
         first_section: vec_new<i64>(),
         first_symbol: vec_new<i64>(),
         sections: vec_new<InSection>(),
@@ -228,13 +242,18 @@ fn mark_live(sections: @Vec<InSection>, live: @&Vec<i64>, work: @&Vec<i64>, sec:
     work.push(sec)
 
 impl Linker
-    # Read every input at `paths` in order, objects and archives, and resolve
-    # the objects' symbols. Then pull each archive member that defines a
-    # symbol something wants, until none does: a member's own references can
-    # want a member of an archive before it.
-    pub fn add_inputs(self: @&Linker, paths: Span<StrView>) -> Result<(), LinkError>
+    # Read every input at `paths` in order, objects and archives, then each
+    # object at `private`, and resolve the objects' symbols. Then pull
+    # each archive member that defines a symbol something wants, until none
+    # does: a member's own references can want a member of an archive
+    # before it. A pulled member is public, and a name it and a private
+    # object both define strongly is a duplicate.
+    pub fn add_inputs(self: @&Linker, paths: Span<StrView>, private: Span<StrView>) -> Result<(), LinkError>
         for i in 0..paths.len
             self.add_file(paths[i])?
+        for p in 0..private.len
+            self.add_private(private[p])?
+        self.scope_private_names()
         self.resolve()?
         var pulled: bool = true
         while pulled
@@ -250,18 +269,27 @@ impl Linker
     # COMDAT groups and relocations join the link; an archive's members wait
     # in `members` until add_inputs pulls them.
     pub fn add_file(self: @&Linker, path: StrView) -> Result<(), LinkError>
+        let owned: i64 = self.read_input(path)?
+        if self.file_text(owned).starts_with(ARCHIVE_MAGIC)
+            return self.add_archive(path, owned)
+        self.add_object(path, self.file_text(owned), Scope.Public)
+
+    # Read the object at `path` into the link as a private one.
+    fn add_private(self: @&Linker, path: StrView) -> Result<(), LinkError>
+        let owned: i64 = self.read_input(path)?
+        if self.file_text(owned).starts_with(ARCHIVE_MAGIC)
+            return Err(malformed(path, "--private takes an object, not an archive"))
+        self.add_object(path, self.file_text(owned), Scope.Private)
+
+    # Read the file at `path` into `files`: its index there.
+    fn read_input(self: @&Linker, path: StrView) -> Result<i64, LinkError>
         let content: String = match read_file(path)
             Ok(c) => c
             Err(_) => return Err(LinkError.Unreadable(path))
-        let archive: bool = content.as_view().starts_with(ARCHIVE_MAGIC)
-        let thin: bool = content.as_view().starts_with(THIN_MAGIC)
-        let owned: i64 = self.files.len
-        self.files.push(content)
-        if thin
+        if content.as_view().starts_with(THIN_MAGIC)
             return Err(malformed(path, "thin archives are not supported"))
-        if archive
-            return self.add_archive(path, owned)
-        self.add_object(path, self.file_text(owned))
+        self.files.push(content)
+        Ok(self.files.len - 1)
 
     # Each member of the archive whose bytes are files[owned], with the
     # globals it defines. The symbol index (`/`, `/SYM64/`) is not read:
@@ -331,13 +359,14 @@ impl Linker
         member.pulled = true
         self.members[m] = member
         let text: StrView = self.file_text(member.archive).slice(member.start, member.start + member.size)
-        self.add_object(self.label_text(member.label), text)?
+        self.add_object(self.label_text(member.label), text, Scope.Public)?
         self.resolve()
 
     # Add the object `text` (bytes owned by `files`), read from `path`.
-    fn add_object(self: @&Linker, path: StrView, text: StrView) -> Result<(), LinkError>
+    fn add_object(self: @&Linker, path: StrView, text: StrView, scope: Scope) -> Result<(), LinkError>
         let file: i64 = self.paths.len
         self.paths.push(path)
+        self.scopes.push(scope)
         let bytes: Span<u8> = span_from_strview(text)
         let headers: Vec<SectionHeader> = section_headers(path, text)?
         var symtab: i64 = -1
@@ -505,6 +534,48 @@ impl Linker
             return true
         let sec: i64 = self.symbol_section(sym)
         sec >= 0 and not self.sections[sec].discarded
+
+    fn is_private(self: @Linker, file: i64) -> bool
+        match self.scopes[file]
+            Public => false
+            Private => true
+
+    # Rename, in the private objects, each name a public and a private
+    # object both define strongly to its scoped name, so that each side's
+    # references bind to its own definition. Every other name, weak ones
+    # included, stays shared. Runs before the first resolve().
+    fn scope_private_names(self: @&Linker)
+        var public_defs: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+        var private_defs: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+        for i in 0..self.symbols.len
+            let s: InSymbol = self.symbols[i]
+            if s.bind != STB_GLOBAL or not self.defines(i)
+                continue
+            if self.is_private(s.file)
+                private_defs.insert(s.name, true)
+            else
+                public_defs.insert(s.name, true)
+        var renamed: HashMap<StrView, StrView> = hashmap_new<StrView, StrView>()
+        for i in 0..self.symbols.len
+            var s: InSymbol = self.symbols[i]
+            if s.bind == STB_LOCAL or not self.is_private(s.file)
+                continue
+            if not public_defs.contains(s.name) or not private_defs.contains(s.name)
+                continue
+            let scoped: StrView = match renamed.get(s.name)
+                Some(n) => n
+                None => self.scoped_name(s.name)
+            renamed.insert(s.name, scoped)
+            s.name = scoped
+            self.symbols[i] = s
+
+    # `name` with PRIVATE_SUFFIX, held in `scoped` for the link.
+    fn scoped_name(self: @&Linker, name: StrView) -> StrView
+        var scoped: String = string_from(name)
+        scoped.push_str(PRIVATE_SUFFIX)
+        self.scoped.push(scoped)
+        let held: @String = @self.scoped[self.scoped.len - 1]
+        held.as_view()
 
     # Resolve every global and weak symbol: a strong definition over a weak
     # one, the first of several weak ones, and two strong ones an error. A

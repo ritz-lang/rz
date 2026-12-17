@@ -426,3 +426,12 @@ def test_runner_arguments_reach_the_runner(package, tmp_path):
     report = json.loads(filtered.stdout)
     assert [t["name"] for t in report["tests"]] == ["alpha"]
     assert filtered.returncode == 0
+
+
+@pytest.mark.unit
+def test_runner_args_hand_the_test_filter_to_ritzunit():
+    """`rz test PKG -k NAME` reaches every test binary as `-f NAME`."""
+    assert "-f" not in test_runner.runner_args()
+    args = test_runner.runner_args(name_filter="handshake")
+    assert args[args.index("-f") + 1] == "handshake"
+    assert "-f" not in test_runner.runner_args(name_filter="")

@@ -833,13 +833,19 @@ def _report_timings(report: dict):
 
 
 def runner_args(update_snapshots: bool = False,
-                snapshot_state: Optional[str] = None) -> List[str]:
+                snapshot_state: Optional[str] = None,
+                name_filter: Optional[str] = None) -> List[str]:
     """ritzunit's flags: the JSON report is what passes or fails the file.
+
+    `name_filter` is ritzunit's `-f` expression (`rz test PKG -k EXPR`): the
+    binary runs only the tests it selects. None or empty runs them all.
 
     `--snapshot-state` is a scratch file the binary appends the snapshots it
     used and wrote to; report_snapshots reads it after the run.
     """
     args = ["--json", "--no-color", "-t", str(TEST_TIMEOUT_MS)]
+    if name_filter:
+        args += ["-f", name_filter]
     if update_snapshots:
         args.append("--update-snapshots")
     if snapshot_state:
@@ -1215,7 +1221,8 @@ def run_timeout() -> int:
 def run_test_binary(exe_path: str, cwd: Optional[str] = None,
                     update_snapshots: bool = False,
                     snapshot_state: Optional[str] = None,
-                    test_names=()) -> FileResult:
+                    test_names=(),
+                    name_filter: Optional[str] = None) -> FileResult:
     """Run a test binary once; return (passed, failed, failure_messages).
 
     ritzunit exits 0 when every test passed and 1 otherwise; anything else, or
@@ -1229,7 +1236,7 @@ def run_test_binary(exe_path: str, cwd: Optional[str] = None,
     timeout = run_timeout()
     try:
         result = subprocess.run(
-            [exe_path] + runner_args(update_snapshots, snapshot_state),
+            [exe_path] + runner_args(update_snapshots, snapshot_state, name_filter),
             capture_output=True, timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return FileResult(0, 1, [f"test binary timed out after {timeout}s"],
@@ -1293,7 +1300,8 @@ def first_diagnostic(error: str) -> str:
 
 def run_test_file(source_path: str, verbose: bool = False,
                   compiler: str = "ritz0", update_snapshots: bool = False,
-                  on_built: Callable[[], None] | None = None) -> FileResult:
+                  on_built: Callable[[], None] | None = None,
+                  name_filter: Optional[str] = None) -> FileResult:
     """Build `source_path`'s test binary with `compiler` and run it.
 
     Returns (passed, failed, failure_messages), with `binary_ms` and `slow`
@@ -1303,7 +1311,7 @@ def run_test_file(source_path: str, verbose: bool = False,
     `update_snapshots` lets the binary rewrite its snapshots; the scratch
     state file in the build directory is what report_snapshots reads.
     `on_built` is called between the build and the run, so a caller can give
-    each its own time budget.
+    each its own time budget. `name_filter` is runner_args'.
     """
     tests = find_test_functions(source_path)
     if not tests:
@@ -1321,7 +1329,8 @@ def run_test_file(source_path: str, verbose: bool = False,
             on_built()
         result = run_test_binary(exe_path, update_snapshots=update_snapshots,
                                  snapshot_state=os.path.join(tmpdir, "snapshot-state"),
-                                 test_names=[name for name, _ in tests])
+                                 test_names=[name for name, _ in tests],
+                                 name_filter=name_filter)
         if verbose:
             for f in result[2]:
                 print(f"  FAIL {f}")
@@ -1363,7 +1372,8 @@ def _print_timings(result) -> None:
 
 def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0",
               update_snapshots: bool = False,
-              on_built: Callable[[], None] | None = None) -> int:
+              on_built: Callable[[], None] | None = None,
+              name_filter: Optional[str] = None) -> int:
     """Run test files; print the report `ritz0 --test` prints; its exit code.
 
     The report ends with "N passed, M failed[, K errored]", which build.py's
@@ -1384,7 +1394,7 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0",
             print(f"\n{file_path}:")
         try:
             result = run_test_file(file_path, verbose, compiler, update_snapshots,
-                                   on_built=on_built)
+                                   on_built=on_built, name_filter=name_filter)
             passed, failed, failures = result
             _print_timings(result)
             total_passed += passed
@@ -1422,13 +1432,16 @@ def main():
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
     parser.add_argument('--update-snapshots', action='store_true',
                         help='Rewrite changed snapshot files instead of failing')
+    parser.add_argument('--test-filter', metavar='EXPR',
+                        help="Run only the tests ritzunit's -f EXPR selects")
     args = parser.parse_args()
 
     # Turn SIGTERM/SIGINT into an unwind so the `finally` blocks
     # below actually run. Installed after argument parsing so `--help` and a
     # usage error still behave like an ordinary CLI.
     install_signal_handlers()
-    sys.exit(run_files(args.files, args.verbose, update_snapshots=args.update_snapshots))
+    sys.exit(run_files(args.files, args.verbose, update_snapshots=args.update_snapshots,
+                       name_filter=args.test_filter))
 
 
 if __name__ == '__main__':
