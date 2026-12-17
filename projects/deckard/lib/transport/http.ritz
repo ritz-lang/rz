@@ -10,13 +10,16 @@
 # command's reader. The connection comes from the caller's Connector, which
 # also resolves a host name, so the same code runs over Linux's sockets or
 # another platform's; https is the Connector's TLS over the same exchange.
+# A request goes without a helper's credential until the server answers
+# 401; then the credential helpers are asked, the request is sent once more,
+# and the helpers are told whether it worked (lib.transport.credential).
 # gitprotocol-http(5) is the grammar.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { span_empty, span_from_vec }
 import ritzlib.string { String, string_from, string_new, strview_to_lower }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url, UrlError }
@@ -32,9 +35,10 @@ import lib.proto.push { Advertisement, PushAdvertReader, PushCaps, RefUpdate }
 import lib.proto.push_report { Report, ReportReader }
 import lib.proto.v2 { AdvertReader, Capabilities, LsRefsReader, LsRefsRequest }
 import lib.proto.v2 { ProtoError, Ref, RequestCaps, Step, payload_text, write_ls_refs }
+import lib.remote.remote { display_url }
 import lib.transport.answer { AnswerReader, Ended, FetchAnswer, ReportAnswer }
 import lib.transport.answer { require_command, take_packets }
-import lib.transport.credential { Credential }
+import lib.transport.credential { CredentialError, HttpAuth, Renewal }
 import lib.transport.dial { ConnectError, Connector, Endpoint, Verify }
 import lib.transport.error { TransportError }
 import lib.transport.options { RemoteOptions }
@@ -80,12 +84,13 @@ impl Service
             ReceivePack => "application/x-git-receive-pack-result"
 
 # A smart-HTTP remote: where to connect, the repository's path, the
-# credential each request carries, and the platform's connect.
+# credentials a request may carry, and the platform's connect.
 pub struct HttpRemote<S: Stream>
     endpoint: Endpoint
     host: String                # the Host field's value
     path: String                # the repository's path, no trailing slash
-    credential: Option<Credential>
+    display: String             # the URL as an error names it: no userinfo, a trailing `/`
+    auth: HttpAuth
     connector: Connector<S>
 
 # Why a URL does not parse, naming the part and never quoting it: a password
@@ -149,13 +154,22 @@ pub fn http_remote<S: Stream>(
         endpoint: Endpoint { host: name, addrs: addrs, tls: tls },
         host: host,
         path: string_from(path),
-        credential: options.credential,
+        display: auth_display_url(url_text),
+        auth: options.auth,
         connector: connector
     })
 
+# `url_text` as git's `Authentication failed for` names it: displayed, with
+# a trailing `/`.
+fn auth_display_url(url_text: StrView) -> String
+    var out: String = display_url(url_text)
+    if not out.as_view().ends_with("/")
+        out.push('/')
+    out
+
 impl<S: Stream> HttpRemote<S>
     # The server's fetch capabilities, from `<url>/info/refs`.
-    pub fn advertise(self: @HttpRemote<S>) -> Result<Capabilities, TransportError>
+    pub fn advertise(self: @&HttpRemote<S>) -> Result<Capabilities, TransportError>
         var client: Client<S> = self.get_advert(Service.UploadPack)?
         var advert = SmartAdvert { reader: AdvertReader.new(), stage: AdvertStage.Start }
         read_answer<S, SmartAdvert>(@&client, @&advert)?
@@ -164,7 +178,7 @@ impl<S: Stream> HttpRemote<S>
     # The refs an ls-refs request lists, in the server's order.
     # Err(Unsupported) unless `server` advertised ls-refs.
     pub fn ls_refs(
-        self: @HttpRemote<S>,
+        self: @&HttpRemote<S>,
         server: @Capabilities,
         caps: @RequestCaps,
         req: @LsRefsRequest
@@ -182,7 +196,7 @@ impl<S: Stream> HttpRemote<S>
     # The refs and capabilities receive-pack advertises for a push of
     # `hash` objects.
     pub fn push_advertise(
-        self: @HttpRemote<S>,
+        self: @&HttpRemote<S>,
         hash: HashKind
     ) -> Result<Advertisement, TransportError>
         var client: Client<S> = self.get_advert(Service.ReceivePack)?
@@ -193,7 +207,7 @@ impl<S: Stream> HttpRemote<S>
     # Send a push request (`proto/push`'s write_push_request for `updates`
     # with `caps`) and read receive-pack's report of it.
     pub fn push(
-        self: @HttpRemote<S>,
+        self: @&HttpRemote<S>,
         hash: HashKind,
         caps: @PushCaps,
         updates: [RefUpdate],
@@ -206,93 +220,144 @@ impl<S: Stream> HttpRemote<S>
 
     # GET `<url>/info/refs?service=<service>`: the client, its body still
     # on the stream.
-    fn get_advert(self: @HttpRemote<S>, service: Service) -> Result<Client<S>, TransportError>
+    fn get_advert(self: @&HttpRemote<S>, service: Service) -> Result<Client<S>, TransportError>
         var suffix: String = string_new()
         format_into(@&suffix, "/info/refs?service={service.name()}")
-        let request: Request = self.request(service, Method.Get, suffix.as_view(), "*/*")
-        self.exchange(@request, service.advert_type())
+        let call = Call.new(service, Method.Get, suffix.as_view(), "*/*")
+        self.exchange(@call, span_empty<u8>(), service.advert_type())
 
     # POST `body` to `<url>/<service>`: the client, its response head read
     # and its body still on the stream.
     fn post_command(
-        self: @HttpRemote<S>,
+        self: @&HttpRemote<S>,
         service: Service,
         body: [u8]
     ) -> Result<Client<S>, TransportError>
         var suffix: String = string_new()
         format_into(@&suffix, "/{service.name()}")
         let accept: StrView = service.result_type()
-        var request: Request = self.request(service, Method.Post, suffix.as_view(), accept)
-        request.add_header("Content-Type", service.request_type())
-        request.set_body(body)
-        self.exchange(@request, service.result_type())
+        let call = Call.new(service, Method.Post, suffix.as_view(), accept)
+        self.exchange(@call, body, service.result_type())
 
-    # Connect, send `request` and read the response head: Ok when it is a
-    # 200 of `content_type`, with the body left on the stream.
+    # Send `call` and read the response head: Ok when it is a 200 of
+    # `content_type`, with the body left on the stream. A 401 asks the
+    # credential helpers and sends the request once more with their answer;
+    # a 401 to that answer has the helpers erase it. A 200 to it has them
+    # store it.
     fn exchange(
-        self: @HttpRemote<S>,
-        request: @Request,
+        self: @&HttpRemote<S>,
+        call: @Call,
+        body: [u8],
         content_type: StrView
     ) -> Result<Client<S>, TransportError>
+        loop
+            var client: Client<S> = self.send(call, body)?
+            let response: Response = match client.receive()
+                Ok(head) => head
+                Err(e) => return Err(TransportError.Http(e))
+            let status: u16 = response.status()
+            if status == SMART_UNAUTHORIZED
+                self.reauthenticate()?
+                continue
+            if status != SMART_OK
+                return Err(TransportError.Status(status))
+            match @&self.auth
+                Helpers(helpers) => helpers.approve()
+                _ => pass
+            check_type(@response, content_type)?
+            return Ok(client)
+
+    # After a 401: Ok when the helpers have a credential to send the request
+    # again with. Else the refusal as git words it: Unauthorized when a
+    # credential was sent, NoCredential or NoPassword when nothing could
+    # name one and no terminal may be asked.
+    fn reauthenticate(self: @&HttpRemote<S>) -> Result<(), TransportError>
+        let renewed: Result<Renewal, CredentialError> = match @&self.auth
+            Helpers(helpers) => helpers.retry()
+            Header(_) => Ok(Renewal.Refused)
+            Anonymous => Ok(Renewal.NoUsername)
+        let renewal: Renewal = match renewed
+            Ok(found) => found
+            Err(e) => return Err(TransportError.Credential(e))
+        match renewal
+            Ready => Ok(())
+            Refused => Err(TransportError.Unauthorized(string_from(self.display.as_view())))
+            NoUsername => Err(TransportError.NoCredential(self.site(None)))
+            NoPassword(user) => Err(TransportError.NoPassword(self.site(Some(user.as_view()))))
+
+    # `scheme://[user@]host[:port]`, the site git names when it cannot
+    # prompt for a credential.
+    fn site(self: @HttpRemote<S>, user: Option<StrView>) -> String
+        let scheme: StrView = match @self.endpoint.tls
+            Some(_) => "https"
+            None => "http"
+        var out: String = string_from(scheme)
+        out.push_str("://")
+        match user
+            Some(name) => format_into(@&out, "{name}@")
+            None => pass
+        out.push_str(self.host.as_view())
+        out
+
+    # Connect and send `call` with `body`: the client, its response unread.
+    fn send(self: @HttpRemote<S>, call: @Call, body: [u8]) -> Result<Client<S>, TransportError>
+        var request: Request = self.request(call)
+        match call.method
+            Post =>
+                request.add_header("Content-Type", call.service.request_type())
+                request.set_body(body)
+            _ => pass
         let dial: fn(@Endpoint) -> Result<S, ConnectError> = self.connector.dial
         let stream: S = match dial(@self.endpoint)
             Ok(connected) => connected
             Err(e) => return Err(TransportError.Connect(e))
         var client: Client<S> = client_new(stream)
-        match client.send(request)
+        match client.send(@request)
             Ok(_) => pass
             Err(e) => return Err(TransportError.Http(e))
-        let response: Response = match client.receive()
-            Ok(head) => head
-            Err(e) => return Err(TransportError.Http(e))
-        let status: u16 = response.status()
-        if status == SMART_UNAUTHORIZED
-            return Err(self.refusal())
-        if status != SMART_OK
-            return Err(TransportError.Status(status))
-        let field: StrView = match response.header("content-type")
-            Some(found) => found
-            None => return Err(TransportError.NotSmart)
-        if not strview_to_lower(media_type(field)).as_view().eq(content_type)
-            return Err(TransportError.NotSmart)
         Ok(client)
 
-    # A request to `<path><suffix>` with the fields every exchange carries.
-    # A 401 as git reports it: the repository's URL when a credential was
-    # refused, the site's when none was sent. Neither carries userinfo.
-    fn refusal(self: @HttpRemote<S>) -> TransportError
-        let scheme: StrView = match @self.endpoint.tls
-            Some(_) => "https"
-            None => "http"
-        var url: String = string_new()
-        format_into(@&url, "{scheme}://{self.host.as_view()}")
-        match @self.credential
-            Some(_) =>
-                format_into(@&url, "{self.path.as_view()}/")
-                TransportError.Unauthorized(url)
-            None => TransportError.NoCredential(url)
-
-    fn request(
-        self: @HttpRemote<S>,
-        service: Service,
-        method: Method,
-        suffix: StrView,
-        accept: StrView
-    ) -> Request
+    # A request for `call` with the fields every exchange carries, and the
+    # Authorization `auth` has for it.
+    fn request(self: @HttpRemote<S>, call: @Call) -> Request
         var target: String = string_new()
-        format_into(@&target, "{self.path.as_view()}{suffix}")
-        var request: Request = Request.new(method, target.as_view())
+        format_into(@&target, "{self.path.as_view()}{call.suffix}")
+        var request: Request = Request.new(call.method, target.as_view())
         request.add_header("Host", self.host.as_view())
         request.add_header("User-Agent", SMART_USER_AGENT)
-        request.add_header("Accept", accept)
-        match service
+        request.add_header("Accept", call.accept)
+        match call.service
             UploadPack => request.add_header("Git-Protocol", "version=2")
             ReceivePack => pass
         request.add_header("Connection", "close")
-        match @self.credential
-            Some(credential) => request.add_header("Authorization", credential.header_value())
-            None => pass
+        match @self.auth
+            Header(credential) => request.add_header("Authorization", credential.header_value())
+            Helpers(helpers) =>
+                match helpers.header_value()
+                    Some(value) => request.add_header("Authorization", value)
+                    None => pass
+            Anonymous => pass
         request
+
+# One request an exchange makes: GET or POST `<path><suffix>` for `service`.
+struct Call
+    service: Service
+    method: Method
+    suffix: StrView
+    accept: StrView
+
+impl Call
+    fn new(service: Service, method: Method, suffix: StrView, accept: StrView) -> Call
+        Call { service: service, method: method, suffix: suffix, accept: accept }
+
+# Ok when `response` is git's `content_type`, else NotSmart.
+fn check_type(response: @Response, content_type: StrView) -> Result<(), TransportError>
+    let field: StrView = match response.header("content-type")
+        Some(found) => found
+        None => return Err(TransportError.NotSmart)
+    if not strview_to_lower(media_type(field)).as_view().eq(content_type)
+        return Err(TransportError.NotSmart)
+    Ok(())
 
 # Negotiate and receive one pack into `sink`, a round per POST, until the
 # server sends the pack; then close the sink and give it back. The caller
@@ -300,7 +365,7 @@ impl<S: Stream> HttpRemote<S>
 # advertised fetch. A free function because it is generic over the sink as
 # well as the stream, and a method cannot add a type parameter.
 pub fn fetch_pack<S: Stream, K: PackSink>(
-    remote: @HttpRemote<S>,
+    remote: @&HttpRemote<S>,
     server: @Capabilities,
     caps: @RequestCaps,
     negotiation: @&Negotiation,

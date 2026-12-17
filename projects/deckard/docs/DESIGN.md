@@ -502,6 +502,7 @@ Named caps:
 | `MAX_REASON_LEN` | 1024 | an `unpack` or `ng` reason in a push report |
 | `MAX_REPORT_OPTIONS` | 4 | report-status-v2 option lines after one ref |
 | `MAX_RECEIVED_PACK_BYTES` | 4 GiB | the pack a fetch buffers before it is checked; refused as it arrives, past the limit |
+| `MAX_HELPER_ANSWER` | 65536 | the bytes a credential helper's answer may hold (`lib/transport/credential.ritz`); a few `key=value` lines are an answer, more is refused and the helper killed |
 
 ### Path safety
 
@@ -527,13 +528,35 @@ the command, `test/test_pathsafe.ritz` for the rule):
 | a symlink that points out of the worktree, then a write through it (CVE-2021-21300, CVE-2022-39253) | a name listed twice is refused; a non-directory where a parent goes is refused; every write walks with `O_NOFOLLOW` | `test_checkout_refuses_symlink_then_write_through`, `test_checkout_refuses_write_through_a_planted_symlink` |
 | two entries that collide only by case | reject when `core.ignorecase` is set | `test_checkout_rejects_case_collision` |
 | a repository whose `.git` belongs to another user (CVE-2022-24765) | refuse unless the path is in `safe.directory` | `test_open_rejects_foreign_owner` |
-| a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error | `test_url_rejects_control_bytes`, `test_http_credential_is_sent_and_never_described` |
+| a URL, host or ref from a server carrying control bytes (CVE-2020-11008, CVE-2024-52006) | reject control bytes; a credential is read from a helper, never echoed, and a secret is never in an error; a helper value holding a control byte is refused by its key | `test_url_rejects_control_bytes`, `test_http_credential_is_sent_and_never_described`, `test_credential_helpers_refuse_a_control_byte_and_never_name_it` |
 | an inflate or delta "bomb" | every declared size checked against its cap before allocating | `test_object_size_cap`, `test_pack_length_caps` |
 | an unknown repository format version or extension | refuse the repository rather than guess | `test_open_rejects_unknown_extension` |
 
 Credentials (an HTTPS token, an SSH passphrase) are held only for the round
 trip and wiped with `secure_zero` on the way out; a failure names the step, not
 the secret.
+
+An HTTPS credential follows git's credential protocol (gitcredentials(7)).
+`http.extraHeader`'s Authorization goes on every request; nothing else does
+until the server answers 401. Then the URL's own `user:password`
+(percent-decoded) is the credential when it names both; else the helpers
+`credential.helper` and the `credential.<url>.helper` entries matching the
+remote (git's urlmatch: scheme, host with `*` labels, port, path prefix,
+user) list, in config order with an empty value clearing the list, are
+asked `get` until one answers a username and password, or an authtype and
+credential. The request names `protocol`, `host` (with `:port` when the
+URL gives one), the URL's username (else `credential.username`) and the
+path only under `credential.useHttpPath`. The request is sent once more; a
+200 sends `store` to every helper, a second 401 sends `erase` and fails with
+git's `Authentication failed for '<url>/'`, exit 128. With nothing to ask, a
+401 fails as git does without a terminal: `could not read Username for
+'<site>': terminal prompts disabled`. `store [--file <path>]` is built in,
+with git-credential-store(1)'s file (`~/.git-credentials`, mode 0600), line
+format and match rules, so it works where there is no git (Harland). Any
+other helper runs in the platform's shell (`/bin/sh` on Linux, `/bin/rzsh`
+on Harland, which ships no `/bin/sh`) through `ritzlib.command`: `!cmd` as
+`cmd`, an absolute path as is, any other name as `git credential-<name>`.
+A public remote never starts a helper.
 
 ### Wire and remote safety
 
