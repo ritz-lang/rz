@@ -1,0 +1,161 @@
+# flock(2) locks: which operations are legal, who conflicts, and the rows
+# a table is given.
+import ritzlib.strview { StrView }
+
+import lib.fd { FD_CAP }
+import lib.flock {
+    flock_op, FlockOp, FlockResult, FlockRow, FlockTable, FLOCK_EX, FLOCK_NB, FLOCK_ROWS, FLOCK_SH,
+    FLOCK_UN,
+}
+import lib.layout { LINUX_FLOCK }
+
+[[test]]
+fn test_flock_accepts_one_mode() -> i32
+    assert LINUX_FLOCK == 73, "flock"
+    assert (FLOCK_EX | FLOCK_NB) == 6, "non-blocking exclusive"
+    match flock_op(FLOCK_EX | FLOCK_NB)
+        Some(op) =>
+            match op
+                FlockOp.Exclusive => pass
+                FlockOp.Shared | FlockOp.Unlock =>
+                    assert false, "exclusive"
+        None =>
+            assert false, "exclusive"
+    match flock_op(FLOCK_EX)
+        Some(op) =>
+            match op
+                FlockOp.Exclusive => pass
+                FlockOp.Shared | FlockOp.Unlock =>
+                    assert false, "blocking exclusive"
+        None =>
+            assert false, "blocking exclusive"
+    match flock_op(FLOCK_SH)
+        Some(op) =>
+            match op
+                FlockOp.Shared => pass
+                FlockOp.Exclusive | FlockOp.Unlock =>
+                    assert false, "shared"
+        None =>
+            assert false, "shared"
+    match flock_op(FLOCK_UN)
+        Some(op) =>
+            match op
+                FlockOp.Unlock => pass
+                FlockOp.Shared | FlockOp.Exclusive =>
+                    assert false, "unlock"
+        None =>
+            assert false, "unlock"
+    assert flock_op(FLOCK_NB).is_none(), "non-blocking alone"
+    assert flock_op(FLOCK_SH | FLOCK_EX).is_none(), "both modes"
+    assert flock_op(0).is_none(), "no mode"
+    assert flock_op(16).is_none(), "an unknown bit"
+    0
+
+[[test]]
+fn test_flock_exclusive_is_one_holder_per_path() -> i32
+    var rows: [FLOCK_ROWS]FlockRow
+    var locks: FlockTable = FlockTable.over(@&rows)
+    var lockp: [16]u8
+    var other: [16]u8
+    let name: StrView = "lib/apk/db/lock"
+    let other_name: StrView = "lib/apk/db/other"
+    for i in 0..name.len
+        lockp[i] = name.get(i)
+    for i in 0..other_name.len
+        other[i] = other_name.get(i)
+    match locks.apply(3, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the first exclusive lock"
+    match locks.apply(3, @lockp, name.len, FLOCK_EX)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the holder may lock again"
+    match locks.apply(4, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Again => pass
+        FlockResult.Granted | FlockResult.BadOp =>
+            assert false, "a second holder is busy"
+    match locks.apply(5, @other, other_name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "another path"
+    match locks.apply(3, @lockp, name.len, FLOCK_UN)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "unlock"
+    match locks.apply(4, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the lock is free"
+    locks.clear(4)
+    match locks.apply(7, @lockp, name.len, FLOCK_SH)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "a shared lock"
+    match locks.apply(8, @lockp, name.len, FLOCK_SH)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "a second shared lock"
+    match locks.apply(9, @lockp, name.len, FLOCK_EX | FLOCK_NB)
+        FlockResult.Again => pass
+        FlockResult.Granted | FlockResult.BadOp =>
+            assert false, "exclusive waits for the shared holders"
+    0
+
+[[test]]
+fn test_flock_locks_the_last_descriptor_and_refuses_past_it() -> i32
+    var rows: [FLOCK_ROWS]FlockRow
+    var locks: FlockTable = FlockTable.over(@&rows)
+    var path: [8]u8 = [0; 8]
+    path[0] = '/' as u8
+    match locks.apply(FD_CAP - 1, @path, 1, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the last descriptor locks"
+    match locks.apply(FD_CAP, @path, 1, FLOCK_EX | FLOCK_NB)
+        FlockResult.BadOp => pass
+        FlockResult.Granted | FlockResult.Again =>
+            assert false, "no descriptor past the table"
+    0
+
+[[test]]
+fn test_flock_table_over_used_rows_starts_unlocked() -> i32
+    var rows: [4]FlockRow
+    var path: [8]u8 = [0; 8]
+    path[0] = '/' as u8
+    for slot in 0..4
+        rows[slot].held = true
+        rows[slot].exclusive = true
+        rows[slot].path_n = 1
+        rows[slot].path[0] = '/' as u8
+    var locks: FlockTable = FlockTable.over(@&rows)
+    match locks.apply(0, @path, 1, FLOCK_EX | FLOCK_NB)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "no row the table was given is held"
+    assert rows[0].held, "the lock is in the caller's row"
+    assert not rows[1].held, "the other rows are cleared"
+    0
+
+[[test]]
+fn test_flock_refuses_a_slot_past_its_rows() -> i32
+    var rows: [4]FlockRow
+    var path: [8]u8 = [0; 8]
+    path[0] = '/' as u8
+    var locks: FlockTable = FlockTable.over(@&rows)
+    match locks.apply(3, @path, 1, FLOCK_SH)
+        FlockResult.Granted => pass
+        FlockResult.Again | FlockResult.BadOp =>
+            assert false, "the last row locks"
+    match locks.apply(4, @path, 1, FLOCK_SH)
+        FlockResult.BadOp => pass
+        FlockResult.Granted | FlockResult.Again =>
+            assert false, "no slot past the rows"
+    locks.clear(4)
+    assert rows[3].held, "clearing past the rows touches none of them"
+    0
+
+[[test]]
+fn test_flock_rows_cover_every_descriptor() -> i32
+    assert FLOCK_ROWS == FD_CAP, "a row per descriptor slot"
+    0
