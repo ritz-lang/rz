@@ -408,22 +408,7 @@ class StmtEmitter:
             root = root.expr
         if root is not stmt.target and isinstance(root, rast.Index):
             self._struct_index(root, "m[k].f = x")
-        # `x = Some(v)` must build the variant for the *target's* enum.
-        # Variant names are global (`Some` -> whichever Option was
-        # specialized last), so without the target type an assignment to
-        # `Option<CmapTable>` could be handed an `Option<Glyph>`.  So must a
-        # variant in a tail of the value, `x = if c then f() else None`, as
-        # `let x: T = ...` builds it.
-        target_ritz_type = self._infer_ritz_type(stmt.target)
-        while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
-            target_ritz_type = target_ritz_type.inner
-        target_enum = None
-        if isinstance(target_ritz_type, rast.NamedType):
-            target_enum = self._resolve_enum_type_name(target_ritz_type)
-            if target_enum is None and target_ritz_type.args:
-                target_enum = self._ensure_builtin_generic_specialization(
-                    target_ritz_type)
-        target_slot = self._infer_ritz_type(stmt.target)
+        target_enum, target_slot = self._assign_target_types(stmt)
         self._literal_into_slot(target_slot, stmt.value)
         if isinstance(stmt.target, rast.Ident):
             self._emit_assign_to_ident(stmt, target_enum, target_slot)
@@ -437,6 +422,28 @@ class StmtEmitter:
             raise NotImplementedError(f"Assignment to: {type(stmt.target)}")
         return None
 
+    def _assign_target_types(self, stmt: rast.AssignStmt):
+        """The enum `stmt`'s value builds a variant of, and the slot it
+        lands in.
+
+        `x = Some(v)` must build the variant for the *target's* enum.
+        Variant names are global (`Some` -> whichever Option was
+        specialized last), so without the target type an assignment to
+        `Option<CmapTable>` could be handed an `Option<Glyph>`.  So must a
+        variant in a tail of the value, `x = if c then f() else None`, as
+        `let x: T = ...` builds it."""
+        target_slot = self._infer_ritz_type(stmt.target)
+        target_ritz_type = target_slot
+        while isinstance(target_ritz_type, (rast.PtrType, rast.RefType)):
+            target_ritz_type = target_ritz_type.inner
+        target_enum = None
+        if isinstance(target_ritz_type, rast.NamedType):
+            target_enum = self._resolve_enum_type_name(target_ritz_type)
+            if target_enum is None and target_ritz_type.args:
+                target_enum = self._ensure_builtin_generic_specialization(
+                    target_ritz_type)
+        return target_enum, target_slot
+
     def _emit_assign_value(self, stmt: rast.AssignStmt, target_enum,
                            target_slot) -> ir.Value:
         """Emit the assignment's value, in the target's enum/slot context."""
@@ -446,14 +453,19 @@ class StmtEmitter:
         else:
             # A variant in a tail of the value (an `if`/`match`/block arm) is
             # built for the target's enum (`_emit_expr_with_expected_enum`).
+            # The value lands in the target's slot, as a let's does: a Vec
+            # slice into a Span place is a view of the Vec (_emit_for_slot).
             saved = getattr(self, '_expected_enum_name', None)
+            saved_slot = self.expected_ritz_type
             if target_enum is not None:
                 self._expected_enum_name = target_enum
+            self.expected_ritz_type = target_slot
             try:
                 with self._int_slot_context(target_slot, stmt.value):
                     v = self._emit_into_array_slot(stmt.value, self._assign_slot(stmt))
             finally:
                 self._expected_enum_name = saved
+                self.expected_ritz_type = saved_slot
         self._reject_enum_assign(stmt.target, v, getattr(stmt, 'span', None))
         self._expect_assign_narrowing(stmt.target, stmt.value, v,
                                       getattr(stmt, 'lowered_let', None),
