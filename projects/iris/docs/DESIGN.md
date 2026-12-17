@@ -417,6 +417,18 @@ focused, so keys after a click go where they went before it: a calculator's
 Enter stays =. The focus ring is drawn by Iris from the theme, so no app
 forgets it.
 
+A `Key` is a press after the layout: `Char(c)` for a key that types, the
+rest by name. Modifiers are carried only where an app has a use for them,
+each as its own variant, so a widget that matches `Left` never sees
+Shift+Left: Shift+Tab is `BackTab`, Alt+Up and Alt+Down are `AltUp` and
+`AltDown`, Ctrl with a letter or digit is `Ctrl(c)`, and Shift with a
+navigation key is `Shift(nav)`. `Nav` is the eight navigation keys (Up,
+Down, Left, Right, Home, End, PageUp, PageDown), so a shifted key is one an
+editor can extend a selection with, and nothing else, by construction;
+`nav.key()` is the same key unshifted, for an app that moves the caret the
+same way and only keeps the anchor. The runner maps prismd's key codes and
+modifiers to these; `TestUi.press` takes them directly.
+
 ### 7.3 The accessibility tree
 
 Every node has a role (`Button`, `TextField`, `List`, `Option`, `Heading`, `Image`,
