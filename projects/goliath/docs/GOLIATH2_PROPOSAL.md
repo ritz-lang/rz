@@ -780,6 +780,21 @@ so each lookup is a random read of an index that outgrows memory.
   metadata falls back to `Data` chunks (5.3) and a block falls back to a
   gang (6.4). So a write that returned success cannot fail later for lack
   of space.
+- **Counting the worst case** (`src/reserve.ritz`). An operation changes
+  tree items three ways, and each leaves at most these nodes newly dirty:
+  an *insert* (a new item, or a value grown) copies its path, splits every
+  node of it and adds a root; a *rewrite* to a value no larger copies its
+  path and splits nothing; a *remove* copies its path, and a merge replaces
+  a path node by its sibling's copy, adding none. The root is copied once a
+  group. A root that splits is replaced by one of two branches, which takes
+  at most one branch an insert, so it cannot split again for
+  `ROOT_SPLIT_GAP` inserts: an operation of n inserts grows the tree at
+  most 1 + (n - 1) / `ROOT_SPLIT_GAP` levels, and every node above the
+  levels it started with is one it made. Each dirty node takes
+  `NODE_BLOCKS` blocks, or a gang of them and a header, in each metadata
+  copy; a record its blocks and a header the same way. The bound is
+  reached, within a small stated factor, on a tree whose path to the
+  operation's first insert is full to the root (`test/test_reserve_worst.ritz`).
 - The pool holds back a reserve (about 1/64 of its size) in three tiers.
   Ordinary writes stop at the first. Unlink and truncate may use the
   second. Snapshot and dataset destruction may use the third, and are

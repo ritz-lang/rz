@@ -1,0 +1,274 @@
+# reserve: the most pool blocks each operation can allocate, its worst case,
+# reserved before it changes anything (docs/GOLIATH2_PROPOSAL.md 6.11,
+# "Counting the worst case", which derives the node counts).
+#
+# An operation allocates the records it writes, as it runs, and the tree
+# nodes it leaves dirty, which the commit gives addresses. Every bound is a
+# function of the tree's height as the operation starts, its arguments and
+# the copies kept of each metadata block, and holds on a tree of any shape.
+
+import goliath.format { BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT, TAG_LEN }
+import goliath.ref { PLACE_SIZE, REF_SIZE }
+import goliath.node { NODE_HEADER_LEN, NODE_TRAILER_LEN }
+import goliath.tree { NODE_BLOCKS }
+import goliath.tree_body { TREE_KEY_MAX, BRANCH_ITEM_HEAD }
+import goliath.zil_record { LOG_WRITE_MAX }
+
+# The blocks of one gang header.
+pub const GANG_HEADER_BLOCKS: i64 = 1
+
+# The most bytes one branch takes in a node: the longest key and its Ref,
+# its Place, and the Ref copy a sealed node keeps.
+const BRANCH_MAX_BYTES: i64 = BRANCH_ITEM_HEAD + TREE_KEY_MAX + 2 * REF_SIZE + PLACE_SIZE
+
+# The bytes a sealed node has for its branches.
+const NODE_BRANCH_ROOM: i64 = NODE_SIZE - NODE_HEADER_LEN - NODE_TRAILER_LEN - TAG_LEN
+
+# Branches of the longest kind that fit one node.
+const LONGEST_BRANCHES: i64 = NODE_BRANCH_ROOM / BRANCH_MAX_BYTES
+
+# Inserts after a root split before the new root, made with two branches and
+# taking at most one more per insert, can itself split.
+pub const ROOT_SPLIT_GAP: i64 = LONGEST_BRANCHES + 1 - 2
+
+# The blocks of one node written as it is, or as a gang of its blocks.
+pub fn node_place_blocks() -> i64
+    NODE_BLOCKS as i64 + GANG_HEADER_BLOCKS
+
+# Blocks `bytes` take on the device.
+fn blocks_of(bytes: i64) -> i64
+    (bytes + BLOCK_SIZE - 1) / BLOCK_SIZE
+
+# What an operation does to the tree: items it inserts or grows, and items
+# it rewrites no larger or removes.
+pub struct TreeChanges
+    inserts: i64
+    shrinks: i64
+
+impl TreeChanges
+    pub fn of(inserts: i64, shrinks: i64) -> TreeChanges
+        TreeChanges { inserts: inserts, shrinks: shrinks }
+
+    # Create a regular file or a directory: its inode and the two link
+    # items, and the parent's times.
+    pub fn create() -> TreeChanges
+        TreeChanges.of(3, 1)
+
+    # Create a symbolic link: a create, and the target stored inline.
+    pub fn symlink() -> TreeChanges
+        TreeChanges.of(4, 1)
+
+    # A new name for a file: the two link items, its inode and the
+    # directory's times.
+    pub fn link() -> TreeChanges
+        TreeChanges.of(2, 2)
+
+    # Drop a name: the file's inode and, with its last link, its Orphan
+    # item; the two link items shrink or go; the directory's times.
+    pub fn unlink() -> TreeChanges
+        TreeChanges.of(1, 4)
+
+    # Remove an empty directory: its inode, two link items, the parent's
+    # times.
+    pub fn rmdir() -> TreeChanges
+        TreeChanges.of(0, 4)
+
+    # Move a name: its two link items dropped and added, the inode, both
+    # directories' times.
+    pub fn rename() -> TreeChanges
+        TreeChanges.of(2, 5)
+
+    # Move a name over one that exists, which goes as an unlink (the larger)
+    # or an rmdir drops it.
+    pub fn rename_over() -> TreeChanges
+        TreeChanges.rename().with(TreeChanges.of(1, 3))
+
+    # New times or permission bits for an inode.
+    pub fn setattr() -> TreeChanges
+        TreeChanges.of(0, 1)
+
+    # Rewrite `records` records of a file: each one's Extent item and the
+    # damage record it clears, and the inode. A file that stays inline
+    # stores one item, which costs less.
+    pub fn write(records: i64) -> TreeChanges
+        if records <= 0
+            return TreeChanges.of(0, 0)
+        TreeChanges.of(records, records + 1)
+
+    # Cut or grow a file: the record that straddles the new end rewritten
+    # and its damage record, the inode, the Intent item that leaves the
+    # records past the end to the reaper, and the `damaged` damage records
+    # past the cut cleared. The one insert is the Intent item, or, when an
+    # inline file's bytes move to record 0, that record's Extent item, and
+    # then nothing is past the end.
+    pub fn truncate(damaged: i64) -> TreeChanges
+        TreeChanges.of(1, 3 + damaged)
+
+    # One step of a pending truncate's drop, at most `budget` records: each
+    # record's Extent and damage items removed, the inode's bytes used, and
+    # the Intent item at the end.
+    pub fn truncate_step(budget: i64) -> TreeChanges
+        TreeChanges.of(0, 2 * budget + 2)
+
+    # These changes and `other`'s, made by one operation.
+    pub fn with(self: TreeChanges, other: TreeChanges) -> TreeChanges
+        TreeChanges.of(self.inserts + other.inserts, self.shrinks + other.shrinks)
+
+    # True when every change of `self` is one `bound` charges for: no more
+    # inserts, and no more changes.
+    pub fn within(self: @TreeChanges, bound: @TreeChanges) -> bool
+        let all: i64 = self.inserts + self.shrinks
+        self.inserts <= bound.inserts and all <= bound.inserts + bound.shrinks
+
+# The most blocks an operation allocates: tree nodes and their gang
+# headers, which the commit allocates, and records, which the operation
+# writes as it runs.
+pub struct Bound
+    meta: i64
+    data: i64
+
+impl Bound
+    pub fn total(self: @Bound) -> i64
+        self.meta + self.data
+
+# Whether a pool seals what it writes under a machine key: a sealed record
+# carries a tag, and a sealed pool's first commit writes its key table.
+pub enum PoolSeal
+    Plain
+    Sealed
+
+# The worst cases of the operations on one tree, as one starts.
+pub struct Reserve
+    levels: i64             # the tree's levels: Tree.height() + 1
+    meta_copies: i64        # copies of each metadata block: 1, or 2 where metadata is duplicated
+    seal: PoolSeal
+
+impl Reserve
+    # The bounds for a tree whose root is at level `height` (Tree.height).
+    pub fn new(height: i64, meta_copies: i64, seal: PoolSeal) -> Reserve
+        let levels: i64 = if height + 1 > MAX_HEIGHT then MAX_HEIGHT else height + 1
+        Reserve { levels: levels, meta_copies: meta_copies, seal: seal }
+
+    fn sealed(self: @Reserve) -> bool
+        match self.seal
+            PoolSeal.Plain => false
+            PoolSeal.Sealed => true
+
+    # The most nodes `changes` leave dirty that were clean before.
+    pub fn nodes(self: @Reserve, changes: TreeChanges) -> i64
+        if changes.inserts + changes.shrinks == 0
+            return 0
+        let below_root: i64 = self.levels - 1
+        let copies: i64 = 1 + (changes.inserts + changes.shrinks) * below_root
+        var splits: i64 = 0
+        for j in 0..changes.inserts
+            splits += self.levels_after(j) - 1
+        copies + splits + 2 * grown(changes.inserts)
+
+    # The tree's levels, at most, after `inserts` inserts.
+    fn levels_after(self: @Reserve, inserts: i64) -> i64
+        let levels: i64 = self.levels + grown(inserts)
+        if levels > MAX_HEIGHT then MAX_HEIGHT else levels
+
+    # The blocks of the nodes `changes` leave dirty.
+    pub fn meta(self: @Reserve, changes: TreeChanges) -> i64
+        self.nodes(changes) * node_place_blocks() * self.meta_copies
+
+    # An operation that writes no record.
+    fn tree_only(self: @Reserve, changes: TreeChanges) -> Bound
+        Bound { meta: self.meta(changes), data: 0 }
+
+    # The blocks one record of at most `record_bytes` bytes takes.
+    pub fn record(self: @Reserve, record_bytes: i64) -> i64
+        let stored: i64 = if self.sealed() then record_bytes + TAG_LEN else record_bytes
+        let blocks: i64 = blocks_of(stored)
+        if blocks > 1 then blocks + GANG_HEADER_BLOCKS else blocks
+
+    pub fn create(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.create())
+
+    pub fn mkdir(self: @Reserve) -> Bound
+        self.create()
+
+    pub fn symlink(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.symlink())
+
+    pub fn link(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.link())
+
+    pub fn unlink(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.unlink())
+
+    pub fn rmdir(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.rmdir())
+
+    pub fn rename(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.rename())
+
+    pub fn rename_over(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.rename_over())
+
+    pub fn setattr(self: @Reserve) -> Bound
+        self.tree_only(TreeChanges.setattr())
+
+    # Write `len` bytes at `offset` to a file of `record_bytes`-byte records
+    # (the record size a file that is inline now would take).
+    pub fn write(self: @Reserve, offset: i64, len: i64, record_bytes: i64) -> Bound
+        let records: i64 = write_records(offset, len, record_bytes)
+        Bound {
+            meta: self.meta(TreeChanges.write(records)),
+            data: records * self.record(record_bytes),
+        }
+
+    # Cut or grow a file of `record_bytes`-byte records, `damaged` of whose
+    # records past the new end have damage records.
+    pub fn truncate(self: @Reserve, record_bytes: i64, damaged: i64) -> Bound
+        let meta: i64 = self.meta(TreeChanges.truncate(damaged))
+        Bound { meta: meta, data: self.record(record_bytes) }
+
+    # One step of a pending truncate's drop; the records it drops allocate
+    # nothing.
+    pub fn truncate_step(self: @Reserve, budget: i64) -> Bound
+        self.tree_only(TreeChanges.truncate_step(budget))
+
+    # The commit's own writes: a new chunk table, and the mount's key table
+    # the first time a sealed pool's space map is sealed. Bitmap pages go to
+    # their chunk's own slots and allocate nothing.
+    pub fn commit(self: @Reserve) -> i64
+        let tables: i64 = if self.sealed() then 2 else 1
+        tables * self.meta_copies
+
+    # The commit of a volume with an intent log, its own blocks: the head
+    # item's nodes, a fresh first block when the chain failed, and the
+    # commit's own writes.
+    pub fn log_commit(self: @Reserve) -> i64
+        self.meta(TreeChanges.of(1, 0)) + log_blocks(1) + self.commit()
+
+# The records a write of `len` bytes at `offset` rewrites, over records of
+# `record_bytes` bytes: each one the bytes reach, and record 0 when an
+# inline file's bytes move to it first.
+pub fn write_records(offset: i64, len: i64, record_bytes: i64) -> i64
+    if len <= 0
+        return 0
+    let first: i64 = offset / record_bytes
+    let last: i64 = (offset + len - 1) / record_bytes
+    let reached: i64 = last - first + 1
+    if first > 0 then reached + 1 else reached
+
+# The records the intent log takes for a write of `len` bytes; any other
+# operation takes one.
+pub fn log_records(len: i64) -> i64
+    if len <= 0
+        return 0
+    (len + LOG_WRITE_MAX - 1) / LOG_WRITE_MAX
+
+# The log blocks a batch of `records` records takes: each record fits a
+# block, and a block holds at least one.
+pub fn log_blocks(records: i64) -> i64
+    records
+
+# Levels `inserts` inserts can add to the tree.
+fn grown(inserts: i64) -> i64
+    if inserts <= 0
+        return 0
+    1 + (inserts - 1) / ROOT_SPLIT_GAP

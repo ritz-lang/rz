@@ -1,0 +1,188 @@
+# The pool the reserve tests run operations on, and what they measure: the
+# blocks each committed group allocated, and the item changes an operation
+# made, against what reserve.ritz charges it.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import goliath.tree { Item }
+import goliath.tree_body { TREE_KEY_MAX, leaf_value_max, key_order }
+import goliath.names { SipNames }
+import goliath.directory { DirError }
+import goliath.file_data { Owner }
+import goliath.file_records { FileError }
+import goliath.txg { Groups }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace, Allocated }
+import goliath.reserve { Reserve, PoolSeal, TreeChanges }
+import test.support.sim_labels { SimLabels }
+
+pub type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+
+# Copies of each metadata block the pool writes today.
+pub const META_COPIES: i64 = 1
+
+# Filler items that make a tree taller sort after every dataset key.
+const FILLER_LEAD: u8 = 0xFF
+
+# The operations the property runs; each has its own bound.
+pub enum Op: u8
+    Create = 0
+    Mkdir = 1
+    Symlink = 2
+    Link = 3
+    Unlink = 4
+    Rmdir = 5
+    Rename = 6
+    RenameOver = 7
+    SetAttr = 8
+    Write = 9
+    Truncate = 10
+    TruncateStep = 11
+
+pub const OP_KINDS: i64 = 12
+
+pub fn sip() -> SipNames
+    SipNames { k0: 0x0706050403020100, k1: 0x0F0E0D0C0B0A0908 }
+
+pub fn owner() -> Owner
+    Owner { mode: 0x1A4, uid: 1000, gid: 100 }
+
+# The bounds for the next operation on `g`.
+pub fn reserve_of(g: @&Pool) -> Reserve
+    Reserve.new(g.tree().height() as i64, META_COPIES, PoolSeal.Plain)
+
+# What one committed group allocated, its commit's own writes apart.
+pub struct Spent
+    meta: i64                   # tree nodes
+    data: i64                   # records
+    commit: i64                 # chunk and key tables
+    log: i64
+
+impl Spent
+    pub fn op(self: @Spent) -> i64
+        self.meta + self.data
+
+# Commit `g` and say what it allocated since `before`.
+[[test_helper]]
+pub fn committed_since(g: @&Pool, before: @Allocated) -> Spent
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    let used: Allocated = g.space().allocated().since(before)
+    Spent { meta: used.meta, data: used.data, commit: used.system, log: used.log }
+
+[[test_helper]]
+pub fn dir_ok(r: Result<(), DirError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the namespace operation runs"
+
+[[test_helper]]
+pub fn file_ok(r: Result<(), FileError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file operation runs"
+
+[[test_helper]]
+pub fn commit_ok(g: @&Pool)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+# Every item of `g`'s tree, in key order.
+[[test_helper]]
+pub fn items_of(g: @&Pool) -> Vec<Item>
+    var out: Vec<Item> = vec_new<Item>()
+    var from: Vec<u8> = vec_new<u8>()
+    loop
+        let item: Item = match g.seek(from[0..from.len()])
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => return out
+            Err(_) =>
+                assert false, "the tree reads"
+                return out
+        from = item.key.clone()
+        from.push(0)
+        out.push(item)
+
+# The item changes from `before` to `after`: a key added or a value grown is
+# an insert; a key gone or a value changed and no larger is a shrink.
+pub fn changes_between(before: @Vec<Item>, after: @Vec<Item>) -> TreeChanges
+    var made: TreeChanges = TreeChanges.of(0, 0)
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < before.len() or j < after.len()
+        let order: Ordering = if i == before.len()
+            Ordering.Greater
+        else if j == after.len()
+            Ordering.Less
+        else
+            key_order(before[i].key[0..before[i].key.len()], after[j].key[0..after[j].key.len()])
+        match order
+            Ordering.Less =>
+                made.shrinks += 1
+                i += 1
+            Ordering.Greater =>
+                made.inserts += 1
+                j += 1
+            Ordering.Equal =>
+                let old: @Vec<u8> = @before[i].value
+                let new: @Vec<u8> = @after[j].value
+                if new.len() > old.len()
+                    made.inserts += 1
+                else if not same_bytes(old, new)
+                    made.shrinks += 1
+                i += 1
+                j += 1
+    made
+
+fn same_bytes(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    if a.len() != b.len()
+        return false
+    for k in 0..a.len()
+        if a[k] != b[k]
+            return false
+    true
+
+# A filler item `n`: the longest key, sorting after every dataset key, and
+# a value near the largest an item holds, so few make a tall tree.
+fn filler_key(n: i64) -> Vec<u8>
+    var key: Vec<u8> = vec_zeroed<u8>(TREE_KEY_MAX)
+    key.set(0, FILLER_LEAD)
+    for b in 0..8
+        key.set(1 + b, ((n >> ((7 - b) * 8)) & 255) as u8)
+    key
+
+[[test_helper]]
+pub fn filler(g: @&Pool, n: i64)
+    let key: Vec<u8> = filler_key(n)
+    var value: Vec<u8> = vec_zeroed<u8>(leaf_value_max(TREE_KEY_MAX))
+    value.set(0, 1)
+    match g.insert(key[0..key.len()], value[0..value.len()])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a filler item goes in"
+
+# Append filler items until the tree's root is at level `height`.
+[[test_helper]]
+pub fn grown_to(g: @&Pool, height: i64)
+    var n: i64 = 0
+    while (g.tree().height() as i64) < height
+        filler(g, n)
+        n += 1
+        if n % 16 == 0
+            match g.commit()
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "commit"
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
