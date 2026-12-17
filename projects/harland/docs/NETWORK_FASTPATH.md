@@ -119,8 +119,10 @@ fastest:
 (`lib/netmap.ritz`) and stays on 1g if the host refuses. `LX_NET=1g` keeps it
 on the hypercall path, and `LX_EXITS=1` prints the VM exits the guest made
 and the tier its sockets took. `tools/test_lx_net2g_boot.sh` sends 256 MiB
-from a guest over each tier, serves a host client from the guest on each,
-and requires 2g to make at most a quarter of 1g's exits.
+from a guest over each tier, serves a host's TCP client and UDP
+request/response client from the guest on each, checks that an idle guest
+UDP receive times out at its `SO_RCVTIMEO`, and requires 2g to make at most
+a quarter of 1g's exits.
 
 The same `netstack` source runs inside lxk in 3g. A Ritz stack in a Ritz guest
 kernel needs no extra layer.

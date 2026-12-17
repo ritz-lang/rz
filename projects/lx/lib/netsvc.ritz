@@ -112,14 +112,38 @@ enum Health
     Ended                   # the peer closed
     Failed(i64)             # the negative errno
 
+# Input a Wait read ahead: `len` bytes from `at` in the socket's part of
+# NetService.pend. A datagram is held even when it is empty.
+struct Ahead
+    at: i64
+    len: i64
+    from: Inet4
+
+# Whether a socket holds read-ahead. Empty first, so a zeroed socket has none.
+enum ReadAhead
+    Empty
+    Held(Ahead)
+
 struct HostSock
     state: HostState
     health: Health
-    pend_at: i64
-    pend_len: i64
-    pend_from: Inet4
+    ahead: ReadAhead
     route: DnsRoute
     backlog: Option<Conn>
+
+impl HostSock
+    fn is_datagram(self: @HostSock) -> bool
+        match self.state
+            HostState.Udp(_) => true
+            HostState.Fresh => false
+            HostState.Tcp(_) => false
+            HostState.Listener(_) => false
+
+    # True while it holds read-ahead or a connection to accept.
+    fn holds_input(self: @HostSock) -> bool
+        match self.ahead
+            ReadAhead.Held(_) => true
+            ReadAhead.Empty => self.backlog.is_some()
 
 # How a Wait ended: how many of its sockets have input, and the
 # milliseconds of its limit still to wait.
@@ -138,9 +162,7 @@ fn fresh_sock() -> HostSock
     HostSock {
         state: HostState.Fresh,
         health: Health.Fine,
-        pend_at: 0,
-        pend_len: 0,
-        pend_from: Inet4.any(),
+        ahead: ReadAhead.Empty,
         route: DnsRoute { asked: Inet4.any(), routed: Inet4.any() },
         backlog: None,
     }
@@ -258,23 +280,23 @@ fn pend_of(svc: @&NetService, id: i64) -> [u8]
     let all: [u8] = @svc.pend
     all[id * PEND_CAP..(id + 1) * PEND_CAP]
 
-# Take what a Wait read ahead. A datagram goes whole: what does not fit
-# `out` is dropped, as Linux drops it.
-fn take_pending(svc: @&NetService, id: i64, out: [u8]) -> Got
-    let have: i64 = svc.socks[id].pend_len
-    let n: i64 = if out.len < have then out.len else have
-    let at: i64 = svc.socks[id].pend_at
+# Take `ahead`, what a Wait read ahead. A datagram goes whole: what does
+# not fit `out` is dropped, as Linux drops it.
+fn take_ahead(svc: @&NetService, id: i64, ahead: Ahead, out: [u8]) -> Got
+    let n: i64 = if out.len < ahead.len then out.len else ahead.len
     let pend: [u8] = pend_of(svc, id)
     for i in 0..n
-        out[i] = pend[at + i]
+        out[i] = pend[ahead.at + i]
+    svc.socks[id].ahead = ReadAhead.Empty
     match svc.socks[id].state
-        HostState.Udp(_) => svc.socks[id].pend_len = 0
         HostState.Tcp(_) =>
-            svc.socks[id].pend_at = at + n
-            svc.socks[id].pend_len = have - n
-        HostState.Fresh => svc.socks[id].pend_len = 0
-        HostState.Listener(_) => svc.socks[id].pend_len = 0
-    Got { n: n, from: svc.socks[id].pend_from }
+            if n < ahead.len
+                let rest: Ahead = Ahead { at: ahead.at + n, len: ahead.len - n, from: ahead.from }
+                svc.socks[id].ahead = ReadAhead.Held(rest)
+        HostState.Udp(_) => pass
+        HostState.Fresh => pass
+        HostState.Listener(_) => pass
+    Got { n: n, from: ahead.from }
 
 # One look at the socket's input, into `out`.
 fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnce
@@ -299,8 +321,9 @@ fn read_once<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> Re
 
 # What the socket has now, without waiting.
 fn recv<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnce
-    if svc.socks[id].pend_len > 0
-        return ReadOnce.Got(take_pending(svc, id, out))
+    match svc.socks[id].ahead
+        ReadAhead.Held(ahead) => return ReadOnce.Got(take_ahead(svc, id, ahead, out))
+        ReadAhead.Empty => pass
     match svc.socks[id].health
         Health.Ended => return ReadOnce.Got(Got { n: 0, from: Inet4.any() })
         Health.Failed(e) => return ReadOnce.Failed(e)
@@ -315,7 +338,7 @@ fn recv<L: NetLink>(svc: @&NetService, link: @&L, id: i64, out: [u8]) -> ReadOnc
     read_once(svc, link, id, out)
 
 fn ready_bits(svc: @&NetService, id: i64) -> i64
-    if svc.socks[id].pend_len > 0 or svc.socks[id].backlog.is_some()
+    if svc.socks[id].holds_input()
         return READY_IN
     match svc.socks[id].health
         Health.Ended => READY_IN | READY_HUP
@@ -340,9 +363,9 @@ fn read_ahead<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
     let pend: [u8] = pend_of(svc, id)
     match read_once(svc, link, id, pend)
         ReadOnce.Got(g) =>
-            svc.socks[id].pend_at = 0
-            svc.socks[id].pend_len = g.n
-            svc.socks[id].pend_from = g.from
+            # A stream's zero read is its end, which `health` holds.
+            if g.n > 0 or svc.socks[id].is_datagram()
+                svc.socks[id].ahead = ReadAhead.Held(Ahead { at: 0, len: g.n, from: g.from })
         ReadOnce.Failed(e) => svc.socks[id].health = Health.Failed(e)
         ReadOnce.Nothing => pass
 
