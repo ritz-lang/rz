@@ -69,6 +69,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
 | `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
 | `/sys/boot/version` | File | BootVersion | the kernel's image version line: `Harland <version> (<build id>)` |
+| `/sys/boot/entry_ns` | File | BootEntryNs | CLOCK_MONOTONIC's reading, in ns, when the loader handed over to the kernel |
 | `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |
@@ -137,6 +138,14 @@ prints (`build_version.ritz`). The image build stamps it into harland.elf
 kernel reports `Harland 0.0.0-unstamped (unstamped)`. `uname` reads it, and
 init compares it with `/etc/os-release`, so a kernel from another build
 than the initramfs shows.
+
+`/sys/boot/entry_ns` is CLOCK_MONOTONIC's reading, in nanoseconds, when the
+kernel reached its loader stage (`boot_stage_loader`, right after its banner).
+The monotonic clock counts from the CPU's reset, so the reading is the
+firmware's and the loader's time; a later reading less this one is the time
+since the kernel started. init's boot
+suites print it as each suite's `BOOT secs=` (projects/indium
+`src/boot_suite.ritz`).
 
 `/sys/storage` counts the saves of the persistent subtrees (`/var` and
 `/home`, two directories of one pool, which `subtrees` names) to the

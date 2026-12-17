@@ -19,7 +19,9 @@
 #                                 (harland docs/SUPERVISOR.md)
 #     mode=unlock                 the FDE boot order: the unlock client, the
 #                                 storage mount, then the split Prism session
-#     mode=test [suite=NAME]      the Tier-1 suite, then power off
+#     mode=test [suite=NAME,...]  each suite in turn, then power off: tier1
+#                                 (or all) is init's own, any other a
+#                                 manifest in the image (src/boot_suite.ritz)
 #     run=PATH [ARG...]           PATH with its arguments, then power off
 #     sshd=on|off                 with a kept-alive mode, start /bin/sshd
 #                                 under its own svcd (the EC2 image's line)
@@ -32,14 +34,15 @@
 # inherits it. svcd and the services it starts never do. Of the programs
 # `run=` starts, `/bin/vulkan-samples` alone is given it (run_gets_gpu).
 #
-# No mode word is the suite: the boot tests boot /bin/init with no command
-# line and expect it.
+# No mode word is the tier1 suite: the boot tests boot /bin/init with no
+# command line and expect it.
 #
 # Pure, so test/test_boot_mode.ritz runs it on the host.
 
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import boot_abi.cmdline { CmdlineWords, cmdline_init_words, cmdline_words, word_value }
+import boot_suite { suite_list_error }
 
 const MODE_KEY: StrView = "mode"
 const SUITE_KEY: StrView = "suite"
@@ -51,9 +54,8 @@ const SWITCH_OFF: StrView = "off"
 const PRISM_CLIENT: StrView = "/bin/prism_client"     # mode=prismd's client
 const VULKAN_SAMPLES: StrView = "/bin/vulkan-samples"
 
-# The one suite there is, under its name and as "all".
-const SUITE_TIER1: StrView = "tier1"
-const SUITE_ALL: StrView = "all"
+# The suite a boot runs when no `suite=` names one.
+const DEFAULT_SUITES: StrView = "tier1"
 
 # A program to run as the boot's one job: `path`, then `args`' words.
 pub struct RunCommand
@@ -62,7 +64,7 @@ pub struct RunCommand
 
 # What init does this boot.
 pub enum BootMode
-    Suite                       # the Tier-1 suite, then power off
+    Suite(StrView)              # the suites `suite=` lists, then power off
     Shell                       # rzsh on the console, kept alive
     Login                       # authd and the console's login prompt, kept alive
     Prism                       # the v1 Prism desktop, kept alive
@@ -75,7 +77,7 @@ pub enum BootMode
 # Why init's words name no mode. Each carries the word at fault.
 pub enum BootModeError
     UnknownMode(StrView)        # mode=<this> is not a mode
-    UnknownSuite(StrView)       # suite=<this> is not a suite
+    UnknownSuite(StrView)       # suite=<this> is not a suite name
     UnknownWord(StrView)        # a word init does not read
     EmptyRun                    # run= with no path
     EmptyClient                 # client= with no path
@@ -94,7 +96,7 @@ impl BootModeError
     pub fn reason(self: @BootModeError) -> StrView
         match *self
             UnknownMode(_) => "no such mode"
-            UnknownSuite(_) => "no such suite"
+            UnknownSuite(_) => "not a suite name"
             UnknownWord(_) => "init does not read this word"
             EmptyRun => "run= names no program"
             EmptyClient => "client= names no program"
@@ -121,14 +123,24 @@ fn mode_named(name: StrView) -> Result<BootMode, BootModeError>
     if name.eq("unlock")
         return Ok(BootMode.Unlock)
     if name.eq("test")
-        return Ok(BootMode.Suite)
+        return Ok(BootMode.Suite(DEFAULT_SUITES))
     Err(BootModeError.UnknownMode(name))
+
+# `list`, the value of the `suite=` word `word`, when each name in it is a
+# suite name; an empty name is reported as the whole word.
+fn checked_suites(word: StrView, list: StrView) -> Result<StrView, BootModeError>
+    match suite_list_error(list)
+        Some(bad) =>
+            let named: StrView = if bad.len == 0 then word else bad
+            Err(BootModeError.UnknownSuite(named))
+        None => Ok(list)
 
 # The mode init's words on `cmdline` choose. `run=` and `client=` end the
 # words init reads: the rest are the program's arguments.
 pub fn boot_mode(cmdline: StrView) -> Result<BootMode, BootModeError>
     var words: CmdlineWords = cmdline_init_words(cmdline)
-    var mode: BootMode = BootMode.Suite
+    var mode: BootMode = BootMode.Suite(DEFAULT_SUITES)
+    var suites: StrView = DEFAULT_SUITES
     while true
         let word: StrView = match words.next()
             Some(w) => w
@@ -157,11 +169,11 @@ pub fn boot_mode(cmdline: StrView) -> Result<BootMode, BootModeError>
                 continue
             None => pass
         match word_value(word, SUITE_KEY)
-            Some(name) =>
-                if not name.eq(SUITE_TIER1) and not name.eq(SUITE_ALL)
-                    return Err(BootModeError.UnknownSuite(name))
+            Some(list) => suites = checked_suites(word, list)?
             None => return Err(BootModeError.UnknownWord(word))
-    Ok(mode)
+    match mode
+        Suite(_) => Ok(BootMode.Suite(suites))
+        Shell | Login | Prism | PrismV2 | Prismd | Services | Unlock | Run => Ok(mode)
 
 # True when init's words on `cmdline` turn sshd on: the last `sshd=` word
 # before any `run=` or `client=` is `sshd=on`. boot_mode refuses any other

@@ -1090,12 +1090,46 @@ def boot_lane(step: Step) -> str | None:
     return None
 
 
+# What a boot-suite boot (projects/harland/tools/boot_suite.sh) leaves in
+# its KEEP_WORK: one row a test, `suite/test<TAB>VERDICT<TAB>secs|-<TAB>ok|bad`
+# (boot_suite.py's RESULTS_NAME and write_results).
+SUITE_RESULTS = "suite-results.tsv"
+
+
+def suite_results(step: Step, log_dir: str | None
+                  ) -> tuple[list[tuple[str, float, int]], list[str]]:
+    """The tests of the boot suite `step` ran, each reported as a step of
+    its own: a timing row each (rc 1 for one that did not do what it
+    should) and a failure entry naming each such test.  Nothing for a step
+    that left no results."""
+    if log_dir is None:
+        return [], []
+    path = Path(log_dir) / SUITE_RESULTS
+    if not path.is_file():
+        return [], []
+    rows: list[tuple[str, float, int]] = []
+    failed: list[str] = []
+    for line in path.read_text(errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        key, verdict, secs, ok = parts
+        name = f"{step.name} / {key}"
+        rows.append((name, 0.0 if secs == "-" else float(secs), 0 if ok == "ok" else 1))
+        if ok != "ok":
+            failed.append(f"[{step.job}] {name} ({verdict})")
+    return rows, failed
+
+
 def pool_boot_jobs(group: list[Step], start: int = 0,
                    dry_run: bool = False) -> list[boot_pool.BootJob]:
-    """One `BootJob` per boot step, each with its private log directory."""
+    """One `BootJob` per boot step, each with its private log directory,
+    cleared of the boot-suite results a previous run left."""
     jobs: list[boot_pool.BootJob] = []
     for i, step in enumerate(group):
         to_run, log_dir = private_keep_work(step, start + i)
+        if log_dir is not None:
+            (log_dir / SUITE_RESULTS).unlink(missing_ok=True)
         jobs.append(boot_pool.BootJob(
             name=step.name,
             run=lambda s=to_run: timed_step(
@@ -1198,6 +1232,9 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
                                f"boot failed)")
                 continue
             timings.append((s.name, r.secs, r.rc))
+            tests, failed_tests = suite_results(s, r.job.log)
+            timings.extend(tests)
+            failures.extend(failed_tests)
             verdict = classify(s, r.rc)
             if verdict == "setup":
                 setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")
@@ -1994,6 +2031,9 @@ def _run_selected(args, steps: list[Step], selected: list[str],
                                f"boot failed)")
                 continue
             timings.append((s.name, r.secs, r.rc))
+            tests, failed_tests = suite_results(s, r.job.log)
+            timings.extend(tests)
+            failures.extend(failed_tests)
             verdict = classify(s, r.rc)
             if verdict == "setup":
                 setup_errors.append(f"[{s.job}] {s.name} (exit {r.rc})")

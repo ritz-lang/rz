@@ -119,6 +119,7 @@ LOCAL_MODULES = {
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder
     "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
+    "boot_suite",  # projects/harland/tools/, the boot-suite log splitter
     "esp_image",  # projects/harland/inventory/, the ESP image tool
     "prism_session",  # projects/indium/tools/, the Prism boot driver
     "prism_art",  # projects/indium/tools/, what the Prism session draws from its art

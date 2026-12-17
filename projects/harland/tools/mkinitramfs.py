@@ -46,6 +46,12 @@ SSHD_MANIFEST_PATH = (Path(__file__).resolve().parent.parent.parent
                       / "ssh" / "etc" / "sshd.toml")
 SSHD_MANIFEST_DEST = "./etc/sshd/sshd.toml"
 
+# indium's boot-suite manifests, shipped at /etc/suites/NAME.suite: the boot
+# word suite=NAME runs one (indium's src/boot_suite.ritz).
+SUITES_DIR = (Path(__file__).resolve().parent.parent.parent
+              / "indium" / "suites")
+SUITES_DEST = "./etc/suites"
+
 # The terminal's face, which prism's session, terminal and unlock prompt
 # rasterize at run time (angelo's MonoFont; prism term/font.ritz
 # MONO_FONT_PATH), from angelo's copy (SIL OFL, angelo/fonts/OFL.txt).
@@ -331,6 +337,15 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                 added.add("./etc/sshd")
                 tar.add(str(SSHD_MANIFEST_PATH), arcname=SSHD_MANIFEST_DEST,
                         filter=_reproducible_mode(0o644))
+
+            # The boot suites' manifests.
+            suites = sorted(SUITES_DIR.glob("*.suite"))
+            if suites:
+                add_dir(SUITES_DEST)
+                added.add(SUITES_DEST)
+                for manifest in suites:
+                    tar.add(str(manifest), arcname=f"{SUITES_DEST}/{manifest.name}",
+                            filter=_reproducible_mode(0o644))
 
             # The terminal face, readable by every user job.
             if MONO_FONT_PATH.is_file():
