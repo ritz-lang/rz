@@ -110,7 +110,8 @@
 # and login, each key of a wrong password timed from send-key to the frame
 # that shows it (KEYLAG: all but the slowest under 250 ms on TCG, 100 ms on KVM), the password
 # denied, a PPM framebuffer readback decoded to
-# text, tab/echo/clear/colour assertions, the second-connection verdict,
+# text, tab/echo/clear/colour assertions, prismterm's blank cells the
+# glass over the wallpaper and a coloured cell opaque, the second-connection verdict,
 # then `exit` back to the greeter under the same prismd and a second login.
 # Before DOOM the session is locked from the shell: a wrong password leaves
 # it locked, the login password unlocks it, and nothing typed while locked
@@ -857,7 +858,7 @@ run_split_stage() {
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
         for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "JOB login 1" "JOB login 2" "TAB " "ECHO " \
-                      "CLEAR " "COLOUR " "LOCK " "WRONG " "UNLOCK " "NOLEAK " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
+                      "CLEAR " "COLOUR " "GLASS " "LOCK " "WRONG " "UNLOCK " "NOLEAK " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2
@@ -1332,6 +1333,7 @@ stage_split() {
     run_split_stage || return 1
     boot_times m1 "$WORK/m1-serial.log"
     echo "PASS: -- mode=prism-v2 runs the greeter then prismterm on prismd: tab, echo, clear and colour in the readback, exit back to the greeter under the same prismd, no v1 fallback"
+    echo "PASS: prismterm's translucent background shows the wallpaper"
 }
 
 stage_gpu() {

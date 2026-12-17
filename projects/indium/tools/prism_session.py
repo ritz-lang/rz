@@ -1805,20 +1805,27 @@ def decode(
     origin: tuple[int, int] | None = None,
     cols: int | None = None,
     rows: int | None = None,
+    paper: bytes | None = None,
 ) -> list[str]:
     """Session text, one glyph pixel per screen pixel.
 
     A cell's own light and dark extremes set the threshold, so anti-aliased
     edges and reverse video both read cleanly. The grid starts at the
     terminal tile's inner origin unless `origin`, `cols` or `rows` name
-    another surface, as the login form does."""
+    another surface, as the login form does.
+
+    `paper` is the frame's background where it is not one colour (a
+    translucent terminal over the wallpaper), RGB pixel for pixel: a cell
+    whose every pixel is within PAPER_TOLERANCE of it is blank, whatever the
+    wallpaper beneath does inside it. Ink outshines any edge the glass lets
+    through, so the other cells read as they always do."""
     font_w, font_h, glyphs = face
     if cols is None or rows is None:
         grid_cols, grid_rows = grid_size(width, height, font_w, font_h)
         cols = grid_cols if cols is None else cols
         rows = grid_rows if rows is None else rows
     ox, oy = tile_origin(width, height) if origin is None else origin
-    known = _cell_cache(glyphs)
+    known = _cell_cache(glyphs) if paper is None else _paper_cache(glyphs)
     stride = width * 3
     span = font_w * 3
 
@@ -1842,13 +1849,19 @@ def decode(
                 continue
             at = y0 * stride + x0 * 3
             cell = b"".join(rgb[at + gy * stride : at + gy * stride + span] for gy in range(font_h))
-            char = known.get(cell)
+            under = None if paper is None else \
+                b"".join(paper[at + gy * stride : at + gy * stride + span] for gy in range(font_h))
+            key = cell if under is None else cell + under
+            char = known.get(key)
             if char is None:
-                samples = [(299 * cell[i] + 587 * cell[i + 1] + 114 * cell[i + 2]) // 1000
-                           for i in range(0, len(cell), 3)]
-                char = cell_glyph(samples, font_w * font_h, glyphs)
+                if under is not None and on_paper(cell, under):
+                    char = " "
+                else:
+                    samples = [(299 * cell[i] + 587 * cell[i + 1] + 114 * cell[i + 2]) // 1000
+                               for i in range(0, len(cell), 3)]
+                    char = cell_glyph(samples, font_w * font_h, glyphs)
                 if len(known) < CELL_CACHE_MAX:
-                    known[cell] = char
+                    known[key] = char
             chars.append(char)
         lines.append("".join(chars).rstrip())
     return lines
@@ -1862,13 +1875,36 @@ CELL_CACHE_MAX = 1 << 16
 _CELL_CACHES: dict[int, tuple[dict[int, str], dict[bytes, str]]] = {}
 
 
-def _cell_cache(glyphs: dict[int, str]) -> dict[bytes, str]:
+def _cell_cache(glyphs: dict[int, str],
+                caches: dict[int, tuple[dict[int, str], dict[bytes, str]]] | None = None,
+                ) -> dict[bytes, str]:
     """The cell cache for the face whose glyph table is `glyphs`."""
-    entry = _CELL_CACHES.get(id(glyphs))
+    caches = _CELL_CACHES if caches is None else caches
+    entry = caches.get(id(glyphs))
     if entry is None or entry[0] is not glyphs:
         entry = (glyphs, {})
-        _CELL_CACHES[id(glyphs)] = entry
+        caches[id(glyphs)] = entry
     return entry[1]
+
+
+# Cells read over a paper, keyed by the cell's bytes and the paper's under
+# it: the same pixels are a glyph over one paper and background over another.
+_PAPER_CACHES: dict[int, tuple[dict[int, str], dict[bytes, str]]] = {}
+
+
+def _paper_cache(glyphs: dict[int, str]) -> dict[bytes, str]:
+    return _cell_cache(glyphs, _PAPER_CACHES)
+
+
+# How far, per channel, a pixel may be from the paper and still be paper:
+# the compositor's rounding.
+PAPER_TOLERANCE = 2
+
+
+def on_paper(cell: bytes, under: bytes) -> bool:
+    """Whether every byte of `cell` is within PAPER_TOLERANCE of the
+    paper's `under` it."""
+    return cell == under or all(abs(a - b) <= PAPER_TOLERANCE for a, b in zip(cell, under))
 
 
 def cell_glyph(samples: list[int], area: int, glyphs: dict[int, str]) -> str:
