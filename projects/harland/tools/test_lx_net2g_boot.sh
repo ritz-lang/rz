@@ -92,14 +92,15 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-# A free host port for the hostfwd to the guest's server (5201).
+# Free host ports for the hostfwds to the guest's servers: TCP 5201, UDP 5202.
 FWD=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+FWD_UDP=$(python3 -c 'import socket; s = socket.socket(type=socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 
 SERIAL="$WORK/lx-net2g.log"
 : > "$SERIAL"
 echo "=== Boot: /bin/lx rperf sends $BYTES bytes over 2g, then 1g (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 timeout "$TIMEOUT" python3 "$SCRIPT_DIR/lx_net2g_session.py" \
-    "$SERIAL" "$TIMEOUT" "$HOST_RPERF" "$GUEST_RPERF" "$BYTES" "$RESULTS" "$FWD" -- \
+    "$SERIAL" "$TIMEOUT" "$HOST_RPERF" "$GUEST_RPERF" "$BYTES" "$RESULTS" "$FWD" "$FWD_UDP" -- \
     qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
@@ -109,7 +110,7 @@ timeout "$TIMEOUT" python3 "$SCRIPT_DIR/lx_net2g_session.py" \
     -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
     -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$FWD-:5201"
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$FWD-:5201,hostfwd=udp:127.0.0.1:$FWD_UDP-:5202"
 rc=$?
 
 [ "$rc" -eq 3 ] && setup_error "QEMU could not be started"
@@ -119,5 +120,5 @@ if [ "$rc" -ne 0 ] || grep -aq "KERNEL PANIC\|EXCEPTION\|\[vm\] exit" "$SERIAL";
     echo "FAIL: lx over the mapped exchange"
     exit 1
 fi
-echo "PASS: lx's rperf sent $BYTES bytes and served over 2g and over 1g; 2g made a fraction of 1g's exits"
+echo "PASS: lx's rperf sent $BYTES bytes and served TCP and UDP over 2g and over 1g; 2g made a fraction of 1g's exits"
 exit 0
