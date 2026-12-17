@@ -1,0 +1,130 @@
+# transport/pipe: one git service on a byte stream, for the transports that
+# keep a service's stream open for the remote's life: ssh (a command's stdin
+# and stdout) and git daemon (a TCP connection). Requests are written to the
+# stream; answers are read packet by packet as they arrive, and bytes after
+# one answer wait in the pipe for the next.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+
+import http.stream { Stream }
+
+import lib.proto.fetch { FetchOptions, FetchReader, Negotiation }
+import lib.proto.pktline { PktReader, write_flush }
+import lib.proto.v2 { RequestCaps }
+import lib.transport.answer { AnswerReader, Ended, FetchAnswer, take_packets }
+import lib.transport.error { TransportError }
+import lib.transport.sink { PackSink }
+
+const READ_BYTES: i64 = 16384
+
+# One service's stream, how to end it, and the packets it has sent that no
+# answer has taken yet.
+pub struct Pipe<S>
+    channel: S
+    finish: fn(@&S) -> Result<(), String>   # end the input; wait for the far end
+    packets: PktReader
+    answered: bool              # an answer has been read whole
+    requested: bool             # a request has been sent
+
+# A pipe over `channel`, nothing sent or read yet.
+pub fn pipe_new<S: Stream>(channel: S, finish: fn(@&S) -> Result<(), String>) -> Pipe<S>
+    Pipe<S> {
+        channel: channel,
+        finish: finish,
+        packets: PktReader.new(),
+        answered: false,
+        requested: false
+    }
+
+impl<S: Stream> Pipe<S>
+    # Write `request` to the stream.
+    pub fn send(self: @&Pipe<S>, request: [u8]) -> Result<(), TransportError>
+        self.requested = true
+        match self.channel.write_all(request)
+            Ok(_) => Ok(())
+            Err(e) => Err(TransportError.Channel(e.describe()))
+
+    # A flush first when `flush`, then the end of input; waits for the far
+    # end as `finish` does.
+    pub fn end(self: @&Pipe<S>, flush: bool) -> Result<(), TransportError>
+        if flush
+            var body: Vec<u8> = vec_new<u8>()
+            write_flush(@&body)
+            self.send(span_from_vec<u8>(@body))?
+        let finish: fn(@&S) -> Result<(), String> = self.finish
+        match finish(@&self.channel)
+            Ok(_) => Ok(())
+            Err(why) => Err(TransportError.Channel(why))
+
+    # True when no request has been sent: a receive-pack that only
+    # advertised still expects its first command.
+    pub fn idle(self: @Pipe<S>) -> bool
+        not self.requested
+
+# Feed what the stream carries to `reader` until the answer is whole.
+# Bytes after it stay in the pipe for the next answer. A stream that ends
+# before its first answer is a Hangup: git's "Could not read from remote
+# repository"; one that ends inside a later answer is Truncated. A free
+# function, as fetch_rounds is, because it is generic over the reader.
+pub fn read_answer<S: Stream, R: AnswerReader>(
+    pipe: @&Pipe<S>,
+    reader: @&R
+) -> Result<(), TransportError>
+    var buf: Vec<u8> = vec_zeroed<u8>(READ_BYTES)
+    loop
+        match take_packets<R>(@&pipe.packets, reader)?
+            Complete =>
+                pipe.answered = true
+                return Ok(())
+            More => pass
+        let got: i64 = match pipe.channel.read(span_from_vec<u8>(@buf))
+            Ok(n) => n
+            Err(e) => return Err(TransportError.Channel(e.describe()))
+        if got == 0
+            pipe.packets.finish()
+            match take_packets<R>(@&pipe.packets, reader)?
+                Complete =>
+                    pipe.answered = true
+                    return Ok(())
+                More => pass
+            if pipe.answered
+                return Err(TransportError.Truncated)
+            return Err(TransportError.Hangup)
+        let bytes: [u8] = span_from_vec<u8>(@buf)
+        pipe.packets.feed(bytes[0..got])
+
+# Negotiate and receive one pack into `sink`, a round per request on
+# upload-pack's stream, until the server sends the pack; then close the
+# sink and give it back. The caller has offered its haves on `negotiation`.
+pub fn fetch_rounds<S: Stream, K: PackSink>(
+    pipe: @&Pipe<S>,
+    caps: @RequestCaps,
+    negotiation: @&Negotiation,
+    options: @FetchOptions,
+    sink: K
+) -> Result<K, TransportError>
+    var answer = FetchAnswer { reader: FetchReader.new(caps.hash), sink: sink, ended: Ended.Round }
+    loop
+        var body: Vec<u8> = vec_new<u8>()
+        match negotiation.write_request(@&body, caps, options)
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Proto(e))
+        pipe.send(span_from_vec<u8>(@body))?
+        answer.reader = FetchReader.new(caps.hash)
+        read_answer<S, FetchAnswer<K>>(pipe, @&answer)?
+        match answer.ended
+            Pack => break
+            Round => pass
+        match negotiation.on_acks(answer.reader.acks())
+            Ok(_) => pass
+            Err(e) => return Err(TransportError.Proto(e))
+    match answer.sink.close()
+        Ok(_) => Ok(answer.sink)
+        Err(e) => Err(TransportError.Sink(e))
+
+# A request before the advertisement that opens its service.
+pub fn not_started() -> TransportError
+    TransportError.Unsupported(string_from("a request before the server's advertisement"))
