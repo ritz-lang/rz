@@ -50,7 +50,7 @@ import ritzlib.sys { sys_getpid }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
 import ritzlib.time { duration_ms, sleep_ms }
-import ritzlib.timer { CLOCK_REALTIME, clock_gettime }
+import ritzlib.timer { CLOCK_REALTIME, NANOS_PER_MICRO, NANOS_PER_SEC, clock_gettime }
 
 import auth.account { BUILTIN_ACCOUNT }
 import backend.gop { Gop }
@@ -65,8 +65,9 @@ import ritzlib.input { input_poll }
 import session.art { SPLASH_ART, Scenery, WALLPAPER_ART, load_picture, scenery_for, wallpaper_for }
 import session.desk { LoginOutcome, Phase, SPLASH, Session, session_paint }
 import session.guest_rate { GuestRate, RateReport }
-import session.hold { FrameClock }
+import session.hold { FrameClock, clock_stale }
 import session.tile { CANVAS }
+import session.wall { WallClock }
 import session.launches { forward_launches }
 import session.pointer_lag { FlickReport, POINTER_BUDGET_US, ParkEnd, PointerLag }
 import session.paint_hold { PaintHold }
@@ -343,6 +344,7 @@ fn run_workspace<C: ControlPort>(
     let chunk: Span<u8> = @buf
     var clock: FrameClock = FrameClock.new()
     clock.sample(epoch_word())
+    var wall_clock: WallClock = WallClock.new()
     let started: Instant = Instant.now()
     var frame_at: Instant = started
     var paint_hold: PaintHold = PaintHold.new(FRAME_MS)
@@ -426,9 +428,6 @@ fn run_workspace<C: ControlPort>(
         let _forwarded: i64 = forward_launches(ws, control)
         if ws.expire_overlays()
             changed = true
-        let wall: Option<i64> = wall_seconds()
-        if ws.tick_clock(wall)
-            changed = true
         if ws.logged_out()
             return Ok(DesktopEnd.LoggedOut)
         if ws.needs_paint()
@@ -471,9 +470,17 @@ fn run_workspace<C: ControlPort>(
         # workspace stays dirty, so the paint after the last burst still comes.
         let held: Option<i64> = paint_hold.wait_ms(before_paint_us, streaming)
         var parked: i64 = before_paint_us
-        # The turn may have run long enough for a client to take the frame:
-        # read the clock again so the paint does not land on the client's.
-        if clock.released(epoch_word())
+        # One reading just before the paint gives the wall clock's time and
+        # how long the turn ran since the epoch word was read at woke_us.
+        let now_us: i64 = started.elapsed().as_micros()
+        if wall_clock.due(now_us)
+            wall_clock.take(now_us, realtime_us())
+        let wall: Option<i64> = wall_clock.seconds(now_us)
+        if ws.tick_clock(wall)
+            changed = true
+        # A turn that long may have let a client take the frame: read the
+        # word again so the paint does not land on the client's.
+        if clock_stale(woke_us, now_us) and clock.released(epoch_word())
             ws.invalidate()
             changed = true
         if changed and clock.paint_after_input() and held.is_none()
@@ -551,11 +558,11 @@ fn report_flick(r: @FlickReport)
     let text: StrView = lines.as_view()
     print("{text}")
 
-# The wall clock's seconds since the epoch, or None before the kernel has
-# read the RTC.
-fn wall_seconds() -> Option<i64>
+# CLOCK_REALTIME in microseconds since the epoch, or None before the kernel
+# has read the RTC.
+fn realtime_us() -> Option<i64>
     match clock_gettime(CLOCK_REALTIME)
-        Ok(ts) => Some(ts.tv_sec)
+        Ok(ts) => Some((ts.tv_sec * NANOS_PER_SEC + ts.tv_nsec) / NANOS_PER_MICRO)
         Err(_) => None
 
 # Seconds from `start` to now, for the guest's angle.

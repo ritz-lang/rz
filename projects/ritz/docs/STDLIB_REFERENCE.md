@@ -310,6 +310,7 @@ a package needs no `min_i64` / `clamp_u8` of its own.
 | `checked_sub` | `fn<T>(a: T, b: T) -> Option<T>` | The difference, or None on overflow |
 | `checked_mul` | `fn<T>(a: T, b: T) -> Option<T>` | The product, or None on overflow |
 | `checked_div` | `fn<T>(a: T, b: T) -> Option<T>` | The quotient, or None on zero / MIN over -1 |
+| `div_floor` | `fn<T>(a: T, b: T) -> T` | `a / b` rounded toward minus infinity; stops where `/` does |
 | `checked_rem` | `fn<T>(a: T, b: T) -> Option<T>` | The remainder, or None on zero / MIN over -1 |
 | `checked_neg` | `fn<T>(a: T) -> Option<T>` | The negation, or None when it leaves T |
 | `checked_shl` | `fn<T>(a: T, n: i64) -> Option<T>` | `a << n`, or None for a count outside `0..bits-1` |
