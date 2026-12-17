@@ -348,6 +348,15 @@ FDE_BUILD = python3 tools/fde_image.py build --size $(FDE_SIZE) --formatter "$(F
 # formatter calibrates. fde_image.py refuses a cost without --test-volume.
 FDE_TEST_COST = --kdf-memory-kib 8192 --kdf-passes 1 --kdf-lanes 1 --test-volume
 
+# The machine that boots an encrypted volume (`make fde-shell`,
+# `make print-fde-qemu`): FDE_VOLUME is its storage disk, FDE_BOOT the boot
+# volume. FDE_BOOT is the FDE boot order's (mode=unlock) until the shell mode
+# runs the unlock stage too. FDE_QMP is the socket a test sends keys and takes
+# screendumps through.
+FDE_VOLUME ?= $(FDE_STORAGE)
+FDE_BOOT ?= $(UNLOCK_BOOT)
+FDE_QMP ?= $(abspath $(BUILD_DIR)/fde.qmp)
+
 # ============================================================================
 # Phony targets
 # ============================================================================
@@ -362,7 +371,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
+.PHONY: all clean release compiler kernel userspace initramfs-bin iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-prism-cmdline print-prism-video help
 
 all: iso
 
@@ -821,6 +830,41 @@ indium-desktop:
 indium-desktop-reset-home:
 	rm -f $(DESKTOP_STORAGE)
 
+# The FDE machine: SHELL_QEMU's, with the encrypted volume as the storage
+# disk, attached raw (docs/FDE_IMAGE.md, "Why a raw image"), and what the
+# unlock client needs: the std VGA, whose GOP mode the loader sets and the
+# prompt draws on, and the virtio keyboard it reads. The QMP socket lets a
+# test type the passphrase (send-key) and read the prompt back (screendump);
+# the passphrase is never a word of this line. Like SHELL_QEMU it carries no
+# serial port or display: `fde-shell` adds them, and a script reading
+# `print-fde-qemu` adds its own.
+FDE_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+	$(PRISM_VIDEO_vga) -device $(PRISM_KEYBOARD) \
+	-qmp unix:$(FDE_QMP),server=on,wait=off \
+	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	-drive file=fat:$(FDE_BOOT),format=raw,if=none,id=boot,readonly=on \
+	-device virtio-blk-pci,drive=boot,bootindex=1 \
+	-drive file=$(FDE_VOLUME),format=raw,if=none,id=storage \
+	-device virtio-blk-pci,drive=storage \
+	-device $(NET_DEV) \
+	-netdev $(NETDEV) \
+	$(HDA_DEVICES)
+
+# `make fde-shell FDE_VOLUME=build/fde/storage-test.raw`: boot the encrypted
+# volume, COM1 on this terminal and a window to type the passphrase in
+# (QEMU_DISPLAY overrides it). FDE_VOLUME's own recipe builds a missing
+# `make fde` or `make fde-test` volume first. Ctrl-A x quits QEMU.
+fde-shell: $(FDE_BOOT) $(FDE_VOLUME) $(LIBSLIRP_SO)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
+	@$(PHASE) "=== Booting the encrypted volume $(FDE_VOLUME) (Ctrl-A x quits QEMU) ==="
+	rm -f $(FDE_QMP)
+	$(FDE_QEMU) $(call audiodev,$(AUDIO_BACKEND)) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
+
+# The FDE machine's argv, one word per line, silent, for a script's
+# `mapfile -t qemu < <(make -s -C projects/indium print-fde-qemu ...)`.
+print-fde-qemu:
+	@for a in $(FDE_QEMU) $(call audiodev,none); do echo "$$a"; done
+
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
 # gives shell_session.py the shell machine's argv; NETDEV adds QEMU's UDP
 # hostfwd, whose @PORT@ shell_session.py --net auto fills in.
@@ -935,6 +979,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
+	@echo "  fde-shell   - Boot the encrypted volume (FDE_VOLUME, default build/fde/storage.raw) to the unlock prompt: serial on this terminal, a window to type the passphrase; QMP socket FDE_QMP"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"

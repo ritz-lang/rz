@@ -24,6 +24,10 @@ This pins:
     guest's unlock time does not depend on the build host, while `make
     fde` passes none and the formatter calibrates; `fde_image.py` refuses a
     cost unless the volume is declared a test volume.
+  * the machine that boots it: `make print-fde-qemu` and
+    `make fde-shell` attach FDE_VOLUME raw as the second virtio-blk drive,
+    behind the unlock boot volume, with the std VGA, the virtio keyboard
+    and a QMP socket, and never a passphrase in argv.
 
 The formatter itself is E3.1 (#5608), cryptosec's hosted `fde_format`. These
 tests use a fake formatter implementing the documented contract
@@ -480,3 +484,107 @@ def test_make_fde_test_prints_the_fixed_argon2id_cost(tmp_path):
                        text=True, timeout=120, env=_env(), cwd=str(INDIUM))
     assert r.returncode == 0, r.stdout + r.stderr
     assert "argon2id: 8192 KiB, 1 passes, 1 lanes" in r.stdout, r.stdout
+
+
+# --------------------------------------------------------------------------
+# The FDE machine: `make fde-shell` and `make print-fde-qemu`
+# --------------------------------------------------------------------------
+
+
+def _print_fde_qemu(*args: str) -> list[str]:
+    cmd = ["make", "--no-print-directory", "-s", "-C", str(INDIUM),
+           "print-fde-qemu", "ACCEL=tcg", *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                       env=_env())
+    assert r.returncode == 0, r.stderr
+    return r.stdout.splitlines()
+
+
+def _drives(argv: list[str]) -> dict[str, str]:
+    """Each `-drive` by its id, so a test reads a drive's options by name."""
+    out = {}
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "-drive" and "id=" in value:
+            opts = dict(o.split("=", 1) for o in value.split(",") if "=" in o)
+            out[opts["id"]] = value
+    return out
+
+
+def _blk_order(argv: list[str]) -> list[str]:
+    """The virtio-blk devices' drives, in the order the guest enumerates them."""
+    return [re.search(r"drive=([^,]+)", v).group(1)
+            for flag, v in zip(argv, argv[1:])
+            if flag == "-device" and v.startswith("virtio-blk-pci,")]
+
+
+@pytest.mark.integration
+def test_print_fde_qemu_attaches_the_raw_fde_volume_as_the_storage_drive():
+    argv = _print_fde_qemu("FDE_VOLUME=build/fde/storage-test.raw")
+    drives = _drives(argv)
+    # Harland's Goliath reads the second virtio-blk device: the boot volume
+    # first, the encrypted volume second, as raw, never qcow2.
+    assert _blk_order(argv) == ["boot", "storage"], argv
+    storage = drives["storage"].split(",")
+    assert "file=build/fde/storage-test.raw" in storage, storage
+    assert "format=raw" in storage, storage
+    assert "readonly=on" not in storage, "the unlocked volume is written"
+    assert "shell-storage.qcow2" not in " ".join(argv)
+
+
+@pytest.mark.integration
+def test_print_fde_qemu_defaults_to_make_fde_volume_and_the_unlock_boot():
+    argv = _print_fde_qemu()
+    drives = _drives(argv)
+    assert "file=build/fde/storage.raw" in drives["storage"].split(","), drives
+    # The FDE boot order (mode=unlock) until the shell mode unlocks too.
+    assert "file=fat:build/boot/unlock" in drives["boot"].split(","), drives
+    shell = _print_fde_qemu("FDE_BOOT=build/boot/shell")
+    assert "file=fat:build/boot/shell" in _drives(shell)["boot"].split(",")
+
+
+@pytest.mark.integration
+def test_print_fde_qemu_has_a_display_a_keyboard_and_a_qmp_socket():
+    argv = _print_fde_qemu("FDE_QMP=/tmp/fde-pin.qmp")
+    pairs = list(zip(argv, argv[1:]))
+    # The unlock client draws on the GOP the loader sets up on the std VGA,
+    # and reads the virtio keyboard QMP send-key types into.
+    assert any(f == "-device" and v.startswith("VGA,") for f, v in pairs), argv
+    assert ("-device", "virtio-keyboard-pci,romfile=") in pairs, argv
+    qmp = [v for f, v in pairs if f == "-qmp"]
+    assert qmp == ["unix:/tmp/fde-pin.qmp,server=on,wait=off"], argv
+    # The caller picks the serial port and the display; the scripted machine
+    # is silent, like print-shell-qemu's.
+    assert "-display" not in argv and "-serial" not in argv, argv
+    assert ("-audiodev", "none,id=snd0") in pairs, argv
+    assert all(" " not in a for a in argv), "one word per line"
+
+
+@pytest.mark.integration
+def test_fde_shell_boots_the_volume_interactively_without_the_passphrase():
+    secret = "/outside/the/repo/fde-passphrase"
+    argv = _print_fde_qemu(f"FDE_PASSPHRASE_FILE={secret}",
+                           f"FDE_TEST_PASSPHRASE={secret}")
+    assert not any("passphrase" in a for a in argv), argv
+    recipe = _make_n("fde-shell", "FDE_VOLUME=build/fde/storage-test.raw",
+                     f"FDE_TEST_PASSPHRASE={secret}",
+                     "RITZ1_BIN=/nonexistent/ritz1", "ACCEL=tcg",
+                     "AUDIO=none", force=True)
+    qemu = [ln for ln in recipe.splitlines() if "qemu-system-x86_64" in ln
+            and "fat:" in ln]
+    assert len(qemu) == 1, recipe
+    assert "passphrase" not in qemu[0], qemu[0]
+    # Interactive: COM1 on this terminal, the QMP socket fresh each boot,
+    # the known-key volume built by its own recipe first.
+    assert "-chardev stdio" in qemu[0], qemu[0]
+    assert "file=build/fde/storage-test.raw,format=raw" in qemu[0], qemu[0]
+    assert "-display none" not in qemu[0], "fde-shell opens a window"
+    assert re.search(r"rm -f \S*fde\.qmp", recipe), recipe
+    assert "fde_image.py test-key" in recipe, recipe
+
+
+def test_booting_the_fde_volume_is_documented():
+    text = DOC.read_text()
+    assert "## Booting it" in text, DOC.name
+    for want in ("make fde-shell", "print-fde-qemu", "FDE_VOLUME",
+                 "FDE_QMP", "format=raw"):
+        assert want in text, f"{DOC.name} does not mention {want}"
