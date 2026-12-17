@@ -14,7 +14,8 @@
 # centred (wmd/placer). Alt+` shows the launcher (wm/launcher.ritz) on a
 # surface of its own, which holds the keyboard while it is up; the row chosen
 # there goes to the session as a request (wmd/launch), and the launcher goes
-# away.
+# away. Its file rows come from the file index (index/host), walked a
+# bounded step each turn; Enter on a file asks the session to `open` it.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
@@ -33,6 +34,9 @@ import api.display_protocol {
 }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
 import broker.request { ControlRequest }
+import index.host { IndexAnswer, IndexHost }
+import index.indexer { IndexConfig }
+import index.protocol { SearchReply }
 import input.chords { ChordAction }
 import input.key_event { keycode }
 import launcher.executables { Executables, PATH_DIR }
@@ -56,8 +60,9 @@ const LAUNCHER_H: u32 = 480
 const LAUNCHER_BUFFERS: u8 = 2
 # How many 1 ms turns prismd gets to answer Connect.
 const HANDSHAKE_TRIES: i64 = 2000
-# The longest the loop parks with nothing to do.
+# The longest the loop parks idle, and while the file index walks.
 const IDLE_MS: i64 = 100
+const WALK_MS: i64 = 1
 const EXIT_NO_DISPLAY: i32 = 1
 const EXIT_USAGE: i32 = 2
 const EXIT_NO_FONT: i32 = 3
@@ -86,12 +91,14 @@ struct Wm
     desk: Desk
     font: MonoFont                  # the launcher's face views into it
     panel: Panel<Launcher, Msg>
+    index: IndexHost                # the files the launcher finds
     surface: Option<u32>            # the launcher's, while it is up
     buffers: Vec<Mapped>            # that surface's buffers
     dirty: bool                     # it changed since the last commit
 
 impl Wm
-    # Handle every frame prismd sent, then draw the launcher if it changed.
+    # Handle every frame prismd sent, walk the file index a step, then draw
+    # the launcher if it changed.
     fn turn(self: @&Wm)
         loop
             var frame: [MAX_CONTROL_MESSAGE]u8
@@ -104,7 +111,25 @@ impl Wm
             match self.client.receive(received[0..n])
                 Ok(msg) => self.handle(msg)
                 Err(_) => pass
+        self.pump_index()
         self.draw()
+
+    fn idle_ms(self: @Wm) -> i64
+        if self.index.is_walking() then WALK_MS else IDLE_MS
+
+    # Walk the file index a step; give the launcher its file search's answer.
+    fn pump_index(self: @&Wm)
+        let answer: IndexAnswer = match self.index.turn(self.panel.app().file_search())
+            Some(a) => a
+            None => return
+        if self.surface.is_none()
+            return
+        let reply: @SearchReply = answer.reply()
+        let found: i64 = reply.count()
+        print("prism-wm: launcher files for {self.panel.app().file_search().prefix()}: {found}\n")
+        let generation: i64 = answer.generation()
+        let _ = self.panel.send(Msg.FilesFound(generation, answer.take_reply()))
+        self.dirty = true
 
     fn handle(self: @&Wm, msg: ServerMessage)
         match msg
@@ -188,8 +213,10 @@ impl Wm
             Some(_) => self.dismiss()
             None => self.show()
 
-    # Put the launcher up, its list fresh, on a new surface of its own.
+    # Put the launcher up, its list fresh, on a new surface of its own. Its
+    # first showing starts the file index.
     fn show(self: @&Wm)
+        self.index.show()
         let _ = self.panel.send(Msg.Open)
         var frame: [MAX_CONTROL_MESSAGE]u8
         let out: [u8] = @frame
@@ -434,6 +461,7 @@ pub fn main(args: Span<StrView>) -> i32
         desk: Desk.new(area),
         font: font,
         panel: Panel.new(launcher, face, LAUNCHER_W as i64, LAUNCHER_H as i64),
+        index: IndexHost.new(IndexConfig.defaults()),
         surface: None,
         buffers: vec_new<Mapped>(),
         dirty: false,
@@ -442,4 +470,4 @@ pub fn main(args: Span<StrView>) -> i32
     print("prism-wm: up on a {area.width}x{area.height} screen, chords under Alt\n")
     loop
         wm.turn()
-        wm.channel.wait(duration_ms(IDLE_MS))
+        wm.channel.wait(duration_ms(wm.idle_ms()))
