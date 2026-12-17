@@ -26,6 +26,7 @@ Every case runs ritz0 and both ritz1 binaries, compiles each file to its own
 object as build.py does, links and runs.
 """
 
+import hashlib
 import os
 import re
 import subprocess
@@ -204,6 +205,27 @@ def a_generic_instance_over_each_twin_is_its_own(compiler, tmp_path):
          "    let b = pick<Box>(Box { w: 7, v: 3 }, Box { w: 9, v: 4 }, true)\n"
          "    (b.w as i32) * 10 + b.v + fa()\n")
     assert _run(compiler, tmp_path, {"ta": TA, "w": pick, "ea": ea, "t": t}) == 96
+
+
+@_row
+def a_renamed_twin_is_named_alike_wherever_the_tree_is(compiler, tmp_path):
+    """A renamed twin carries the hash of its file's symbol key, as a private
+    fn's symbol does, not of its absolute path: the same tree built at two
+    paths (a guest's /src/rz and the host's copy of it) emits the same
+    names, `Box__` and the first 8 hex digits of sha256("ta.ritz"), the key
+    of ta.ritz below its search-path entry."""
+    files = {"ta": TA, "ea": EA, "t": T_OWN}
+    names = []
+    for where in ("here", "a/longer/way/there"):
+        tree = tmp_path / where
+        tree.mkdir(parents=True)
+        _write(tree, files)
+        proc, ll = _compile(compiler, tree, "t")
+        assert proc.returncode == 0, f"{compiler} rejected t:\n{proc.stderr + proc.stdout}"
+        names.append(sorted(set(re.findall(r"\b(?:Tag|Box)__\w+", ll.read_text()))))
+    tag = hashlib.sha256(b"ta.ritz").hexdigest()[:8]
+    assert names[0] == [f"Box__{tag}", f"Tag__{tag}"], names
+    assert names[1] == names[0], names
 
 
 @_row
