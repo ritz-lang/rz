@@ -340,6 +340,15 @@ so it must be rebindable and the serial path needs either a prefix key
 Repeats of a chord are ignored; in `full`, `Alt+]` and `Alt+[` change which
 pane is shown.
 
+Resize mode follows the focused pane. Hovering does not move the focus
+while it is on (nor during a border drag), so the selected border stays
+put while the pointer wanders; a click still focuses the pane it lands on.
+When the focus moves, by a click or because the focused pane closed, the
+new pane's first border is selected (bottom, else top, right, left), and
+closing a pane that took the selected border away selects the focused
+pane's first one. A pane with no border left ends resize mode, and keys
+reach it again.
+
 The mouse resizes too: within a few pixels of the gap between two tiles
 (`tiled`, `vsplit`, `hsplit`) the pointer turns into a double arrow across
 it, and a left drag from there moves that border with the pointer, stopping
