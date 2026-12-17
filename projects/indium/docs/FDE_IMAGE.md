@@ -99,5 +99,36 @@ machine attaches it with `format=raw`. The payload between the headers is
 what the guest's crypt block layer encrypts; Goliath still sees a device
 that starts at zero.
 
-Building the guest-side attach (`make fde` booting to a shell) is E2
-(AGAST #5603), not this target.
+## Booting it
+
+```sh
+make -C projects/indium fde-test
+make -C projects/indium fde-shell FDE_VOLUME=build/fde/storage-test.raw
+```
+
+`make fde-shell` boots a machine whose storage disk is the encrypted volume:
+COM1 on the terminal (Ctrl-A x quits QEMU) and a window showing the unlock
+prompt, where the passphrase is typed. It builds a missing `FDE_VOLUME`
+(default `build/fde/storage.raw`) by that volume's own recipe above, so the
+passphrase still only ever comes from a file.
+
+| Variable | Default | What it is |
+|---|---|---|
+| `FDE_VOLUME` | `build/fde/storage.raw` | the storage disk, attached `format=raw` |
+| `FDE_BOOT` | `build/boot/unlock` | the boot volume (`mode=unlock`, `make unlock-image`) |
+| `FDE_QMP` | `build/fde.qmp` | the QMP socket |
+| `QEMU_DISPLAY` | a window | `-display none` for a headless run |
+
+The machine is `make shell`'s, with three differences: the second
+virtio-blk device (the one Goliath reads) is `FDE_VOLUME`, raw, not the
+qcow2 `SHELL_STORAGE`; the display is the std VGA, whose GOP mode the
+loader sets and the unlock client draws on, with the virtio keyboard it
+reads; and a QMP socket at `FDE_QMP`, through which a test types the
+passphrase (`send-key`) and reads the prompt back (`screendump`), as
+`tools/test_prism_boot.sh` does. The passphrase is never a word of the
+QEMU command line.
+
+`make -s print-fde-qemu` prints the same argv one word per line, silent
+and with no serial port or display, for a boot script's
+`mapfile -t qemu < <(...)`; `print-shell-qemu` is its plain-disk twin.
+`projects/ritz/tools/test_ci_indium_fde.py` pins both.
