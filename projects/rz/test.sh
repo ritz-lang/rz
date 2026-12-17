@@ -1159,6 +1159,9 @@ dispatch_compiler_case dispatch-checks-bootstrap-eq "$FRESH build/ritz1_bootstra
     test p --compiler=ritz1_bootstrap
 dispatch_compiler_case dispatch-ritz0-no-make "" build p --compiler ritz0
 dispatch_compiler_case dispatch-list-no-make "" list
+# After `--` the words are the program's argv, not a compiler rz was given.
+dispatch_compiler_case dispatch-program-args-not-compiler "$FRESH build/ritz1;" \
+    run p -- --compiler ritz0
 
 # The commands rz0 serves that compile check the same binary first.
 for args in "fuzz p" "bench p" "pack p" "bench p --compiler ritz1_bootstrap"; do
@@ -1191,6 +1194,42 @@ fi
 mv "$RITZ1_BIN" "$TMP/ritz1.moved"
 dispatch_compiler_case dispatch-builds-missing-ritz1 \
     "MAKE -C projects/ritz ritz1-bootstrap;" build p
+
+# The native binary's key follows the content of uncommitted work, not only
+# which files are dirty: a second edit of an already edited file, and a new
+# file, rebuild it too. The sandbox is a git repository (the key is its tree
+# hashes plus what differs from them) with no ritz1 to check.
+D4=$TMP/dispatch-native-git
+mkdir -p "$D4/tools" "$D4/projects/rz/src"
+cp "$ROOT/rz" "$D4/rz"
+cp "$ROOT/tools/rz-routes" "$D4/tools/rz-routes"
+cp "$D/rz0" "$D4/rz0"
+printf 'build/\n' > "$D4/.gitignore"
+echo 'fn a() -> i32' > "$D4/projects/rz/src/main.ritz"
+git_d4() { git -C "$D4" -c user.name=t -c user.email=t@t "$@"; }
+git_d4 init -q && git_d4 add -A && git_d4 commit -qm base
+# native_key_case NAME WANT_BUILDS: run `./rz build p` in the sandbox.
+native_key_case() {
+    local out rc
+    out=$(cd "$D4" && DISPATCH_NATIVE="$D4/projects/rz/build/debug/rz" "$D4/rz" build p 2>&1); rc=$?
+    if [ $rc -eq 0 ] && [ "$(builds)" -eq "$2" ]; then
+        echo "ok: $1"
+    else
+        echo "FAIL: $1: rc=$rc builds=$(builds) (want $2): $out"; fails=$((fails+1))
+    fi
+}
+: > "$LOG"
+native_key_case dispatch-key-first-build 1
+native_key_case dispatch-key-cached 1
+echo 'fn b() -> i32' >> "$D4/projects/rz/src/main.ritz"
+native_key_case dispatch-key-edit 2
+echo 'fn c() -> i32' >> "$D4/projects/rz/src/main.ritz"
+native_key_case dispatch-key-edited-again 3
+native_key_case dispatch-key-edit-cached 3
+echo 'fn d() -> i32' > "$D4/projects/rz/src/new.ritz"
+native_key_case dispatch-key-new-file 4
+echo 'fn e() -> i32' >> "$D4/projects/rz/src/new.ritz"
+native_key_case dispatch-key-new-file-edited 5
 }
 
 # --- part stale-compiler: a ritz1 source edit reaches the next ./rz build
