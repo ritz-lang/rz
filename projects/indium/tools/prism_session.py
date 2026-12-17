@@ -1766,12 +1766,13 @@ class Art:
                 and pixel(rgb, width, fx + 2, fy + 2) == self.k.field_bg)
 
     def field_line(self, width: int, height: int, rgb: bytes, face) -> str:
-        """The text in the login field."""
+        """The text in the login field, without the caret Iris draws in a
+        focused field: before an empty field's prompt, after typed text."""
         stage = self.stage(width, height, face)
         lines = decode(width, height, rgb, face,
                        origin=stage.field_text(self.k.field_pad),
                        cols=self.k.field_cols, rows=1)
-        return lines[0]
+        return lines[0].removeprefix(FIELD_CARET).removesuffix(FIELD_CARET)
 
     def wallpaper_shown(self, width: int, height: int, rgb: bytes, clock_w: int) -> bool:
         """Around the terminal tile the screen is the wallpaper, but for the
@@ -1871,6 +1872,8 @@ def decode(
 # function of its cell's pixels alone, and most of a frame's cells (the blank
 # background above all) repeat within a frame and from frame to frame. Without
 # it a 1920x1080 frame takes a second of Python to read, every poll.
+# The caret Iris draws in a focused text field (iris.ui.ui CARET).
+FIELD_CARET = "|"
 CELL_CACHE_MAX = 1 << 16
 _CELL_CACHES: dict[int, tuple[dict[int, str], dict[bytes, str]]] = {}
 
