@@ -1141,6 +1141,19 @@ def login_field(frame: "Frame") -> str | None:
     return art.field_line(frame.width, frame.height, frame.rgb, face)
 
 
+def greeter_screen(frame: "Frame") -> str | None:
+    """The greeter's screen: "splash", "login", or None when the frame is
+    neither. A boot that finished before the greeter's first frame shows the
+    splash only for its fade (SPLASH_FADE_MS, 250 ms) before the login, a
+    window a loaded host's screendumps can miss; the login is the same art
+    and translucent bar, full, with its field under it."""
+    if splash_shown(frame):
+        return "splash"
+    if login_field(frame) is not None:
+        return "login"
+    return None
+
+
 _FACES_CACHE: tuple[int, dict[str, tuple[int, int, dict[int, str]]]] | None = None
 
 
@@ -1546,6 +1559,19 @@ def selftest() -> int:
         return EXIT_FAIL
     if not _glass_selftest():
         return EXIT_FAIL
+    if greeter_screen(Frame(64, 48, bytes(_blank_rgb(64, 48, prism_session.FBCON_BG)))) is not None:
+        print("FAIL: selftest greeter_screen: a bare console is neither the splash nor the login")
+        return EXIT_FAIL
+    # Two shots of the old desktop before prismd composites the new one are
+    # not the new desktop settled.
+    settle = Settle(unlike=1)
+    if [settle.see(s) for s in (1, 1, 2, 2)] != [None, None, None, 2]:
+        print("FAIL: selftest Settle: the old screen twice is not the new one settled")
+        return EXIT_FAIL
+    settle = Settle()
+    if [settle.see(s) for s in (3, 4, 4)] != [None, None, 4]:
+        print("FAIL: selftest Settle: two shots in a row that agree are settled")
+        return EXIT_FAIL
     files_cases = [
         ("prism-wm: launcher files for e1m1: 1\n", 1),
         ("prism-wm: launcher files for e1: 0\nprism-wm: launcher files for e1m1: 2\n", 2),
@@ -1834,9 +1860,14 @@ def _to_prompt(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         return False
     print(f"READY {ready.strip()}")
 
-    if state.wait_frame(qmp, "the greeter's splash", splash_shown) is None:
+    first = state.wait_frame(qmp, "the greeter's splash", greeter_screen)
+    if first is None:
         return False
-    print("SPLASH the Indium art with a translucent bar")
+    if greeter_screen(first) == "splash":
+        print("SPLASH the Indium art with a translucent bar")
+    else:
+        print("SPLASH the Indium art with a translucent bar, already full: "
+              "the login replaced the splash before a screendump saw it")
 
     if not state.login(qmp, "GREETER"):
         return False
@@ -2390,19 +2421,33 @@ def _view_images(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def _settled(state: Watch, qmp: fbcon_screen.Qmp, what: str) -> int | None:
-    """The signature of the screen once two shots in a row agree."""
-    last: list[int | None] = [None]
+class Settle:
+    """Screen signatures, shot by shot, until two in a row agree and differ
+    from `unlike`: a chord's change reaches prism-wm's log before prismd has
+    composited it, so on a loaded host two shots of the old screen agree."""
+
+    def __init__(self, unlike: int | None = None):
+        self.unlike = unlike
+        self.last: int | None = None
+
+    def see(self, sig: int) -> int | None:
+        """The settled signature, or None while the screen may still change."""
+        settled = sig == self.last and sig != self.unlike
+        self.last = sig
+        return sig if settled else None
+
+
+def _settled(state: Watch, qmp: fbcon_screen.Qmp, what: str, unlike: int | None = None) -> int | None:
+    """The signature of the screen once two shots in a row agree and differ
+    from `unlike`; None when it never does."""
+    settle = Settle(unlike)
 
     def check(_q):
         frame = state.shot(qmp)
         if frame is None:
             return None
-        sig = _signature(frame)
-        if sig == last[0]:
-            return (sig,)
-        last[0] = sig
-        return None
+        sig = settle.see(_signature(frame))
+        return None if sig is None else (sig,)
 
     got = state.wait(qmp, what, check)
     return got[0] if got else None
@@ -2459,14 +2504,14 @@ def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         focus = f", focus {now.focus[0]} of {now.focus[1]}" if now.focus else ""
         print(f"CHORD {step.label}: desktop {now.desktop} {now.layout}, {now.panes} panes{focus}")
         if step.label == "Alt+2":
-            empty = _settled(state, qmp, "desktop 2 to settle")
-            if empty is None or empty == desktop_one:
+            empty = _settled(state, qmp, "desktop 2 to settle", unlike=desktop_one)
+            if empty is None:
                 print("FAIL: CHORD Alt+2 left the screen as desktop 1 showed it")
                 return False
             print("CHORD Alt+2 changed the screen: desktop 1's panes are gone")
         if step.label == "Alt+1":
-            back = _settled(state, qmp, "desktop 1 to settle again")
-            if back is None or back == empty:
+            back = _settled(state, qmp, "desktop 1 to settle again", unlike=empty)
+            if back is None:
                 print("FAIL: CHORD Alt+1 left the screen empty")
                 return False
             print("CHORD Alt+1 changed the screen: desktop 1's panes are back")
