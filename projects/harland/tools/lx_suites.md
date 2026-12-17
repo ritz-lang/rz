@@ -29,6 +29,17 @@ the existing Linux binaries. A diagnostic group only reports that group.
 
 ## Open POSIX and Alpine utilities
 
+The guest runs the suite on a pinned Debian trixie glibc (`GLIBC_DEBS` in
+`lx_posix.py`), not the host's: a host ld.so may use instructions the guest
+CPU lacks. The runner refuses a suite that needs a newer glibc than the pin,
+so on a newer host build it in the same release:
+
+```sh
+docker run --rm -v "$PWD/$tools:/tools:ro" -v "$work:/out" debian:trixie \
+    sh -c 'apt-get update && apt-get install -y gcc make curl xz-utils ca-certificates &&
+           bash /tools/build_lx_posix.sh /out/ltp'
+```
+
 ```sh
 suite="$work/ltp/testcases/open_posix_testsuite"
 python3 "$tools/lx_posix.py" "$suite" "$work/posix"

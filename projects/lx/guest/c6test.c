@@ -692,6 +692,20 @@ static void test_dev(void) {
     check("open /dev/tty", tty >= 0, tty);
     if (tty >= 0) {
         check("write /dev/tty", sys3(SYS_write, tty, "", 0) == 0, 0);
+        /* TCGETS and TCSETS move the kernel's struct termios: four flag
+         * words, c_line and c_cc[19], 36 bytes. glibc's tcgetattr passes
+         * exactly that on its stack, so a byte more is a smashed canary. */
+        unsigned char term[64];
+        for (int i = 0; i < 64; i++)
+            term[i] = 0xAA;
+        r = sys3(SYS_ioctl, tty, 0x5401, term);
+        int end = 0;
+        for (int i = 0; i < 64; i++)
+            if (term[i] != 0xAA)
+                end = i + 1;
+        check("ioctl TCGETS writes 36 bytes", r == 0 && end <= 36 && term[36] == 0xAA, end);
+        r = sys3(SYS_ioctl, tty, 0x5402, term);
+        check("ioctl TCSETS", r == 0, r);
         sys1(SYS_close, tty);
     }
 }

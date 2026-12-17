@@ -6,6 +6,88 @@ from pathlib import Path
 
 import lx_gate
 
+# The glibc the suite runs on: Debian trixie's, which targets the baseline
+# x86-64 the guest CPU has. The host's may not (Ubuntu 26.04's ld.so uses
+# AVX unconditionally). Build the suite against this release too (see
+# lx_suites.md), or a newer host glibc's symbol versions will not resolve.
+SNAPSHOT = "https://snapshot.debian.org/archive/debian/"
+GLIBC_DEBS = (
+    ("libc6", SNAPSHOT + "20261214T144816Z/pool/main/g/glibc/libc6_2.41-12%2Bdeb13u6_amd64.deb",
+     "e9bb3497fa0def62266ef6300d07ce830ef52d52922352723417d3719ef87f0e"),
+    # gencat: fork 7-1 builds its message catalog with it.
+    ("libc-dev-bin", SNAPSHOT + "20261214T144816Z/pool/main/g/glibc/libc-dev-bin_2.41-12%2Bdeb13u6_amd64.deb",
+     "6078b0dd67c9a542fef737e8a1ddff540cddceb8d122a71191e1d7f402a1786e"),
+    # pthread_exit loads the GCC unwinder dynamically.
+    ("libgcc-s1", SNAPSHOT + "20250315T204837Z/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_amd64.deb",
+     "3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150"),
+)
+
+
+def unpack_deb(deb, dest):
+    """Extract a .deb's data archive into `dest`, symlinks and all."""
+    import tarfile
+    blob = deb.read_bytes()
+    if not blob.startswith(b"!<arch>\n"):
+        raise ValueError(f"{deb} is not a Debian package")
+    at = 8
+    while at + 60 <= len(blob):
+        name = blob[at:at + 16].decode().strip().rstrip("/")
+        size = int(blob[at + 48:at + 58].decode())
+        if name.startswith("data.tar"):
+            import io
+            with tarfile.open(fileobj=io.BytesIO(blob[at + 60:at + 60 + size])) as tar:
+                try:
+                    tar.extractall(dest, filter="data")
+                except tarfile.FilterError as e:
+                    raise ValueError(f"{deb}: {e}") from e
+            return
+        at += 60 + size + size % 2
+    raise ValueError(f"{deb} has no data archive")
+
+
+GLIBC_VERSION = (2, 41)
+
+
+def newest_glibc(binaries):
+    """The newest GLIBC_x.y symbol version any of `binaries` names."""
+    newest = (0, 0)
+    for path in binaries:
+        for major, minor in re.findall(rb"GLIBC_(\d+)\.(\d+)", path.read_bytes()):
+            newest = max(newest, (int(major), int(minor)))
+    return newest
+
+
+# What the guest needs of those packages, from the guest's root: the suite's
+# ELF interpreter, the libraries its programs name, and gencat.
+GLIBC_FILES = {
+    "lib64/ld-linux-x86-64.so.2": "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "lib/x86_64-linux-gnu/libc.so.6": "usr/lib/x86_64-linux-gnu/libc.so.6",
+    "lib/x86_64-linux-gnu/libm.so.6": "usr/lib/x86_64-linux-gnu/libm.so.6",
+    "lib/x86_64-linux-gnu/libgcc_s.so.1": "usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "usr/bin/gencat": "usr/bin/gencat",
+}
+
+
+def stage_glibc(tree):
+    """Copy the pinned glibc's GLIBC_FILES into the guest tree."""
+    import hashlib
+    import tempfile
+    import alpine_tree
+    cache = Path(alpine_tree.cache_dir()).parent / "debian"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as temp:
+        unpacked = Path(temp)
+        for _, url, sha in GLIBC_DEBS:
+            deb = Path(alpine_tree.fetch(url, str(cache / url.rpartition("/")[2])))
+            if hashlib.sha256(deb.read_bytes()).hexdigest() != sha:
+                deb.unlink()
+                raise ValueError(f"{url} does not hash to its pin")
+            unpack_deb(deb, unpacked)
+        for guest, packaged in GLIBC_FILES.items():
+            target = tree / guest
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(unpacked / packaged, target)
+
 
 def inventory(root):
     """Use the generated build rules so a failed compilation cannot disappear."""
@@ -87,6 +169,14 @@ def results(cases, log):
     return observed
 
 
+def judged(cases, run, batches, batch, only):
+    """The cases a run's verdict covers: the whole inventory, unless it ran
+    one batch or only the cases named with --only."""
+    if batch is not None:
+        return batches[batch]
+    return run if only else cases
+
+
 def stage(root, dest, cases):
     """Stage one batch with the upstream process-group timeout and case arguments.
     Whatever a case leaves running is killed after it (kill(-1) spares only
@@ -146,6 +236,10 @@ def main():
         missing = wanted - {Path(n).name.split(".")[0] for n in run}
         if missing:
             parser.error(f"no such case: {' '.join(sorted(missing))}")
+    needed = newest_glibc(root / n for n in run)
+    if needed > GLIBC_VERSION:
+        raise SystemExit(f"the suite needs glibc {needed[0]}.{needed[1]}, newer than the pinned "
+                         f"{GLIBC_VERSION[0]}.{GLIBC_VERSION[1]}: build it on that release (lx_suites.md)")
     batches = [run[i:i + args.batch_size] for i in range(0, len(run), args.batch_size)]
     if args.batch is not None and not 0 <= args.batch < len(batches):
         parser.error("batch outside suite")
@@ -173,16 +267,7 @@ def main():
             (tree / "tmp").mkdir(exist_ok=True)
             (tree / "dev/shm").mkdir(parents=True, exist_ok=True)
             # The tests use glibc. Alpine ash keeps its own musl interpreter.
-            # pthread_exit loads the GCC unwinder dynamically.
-            for lib in ("/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/libc.so.6",
-                        "/lib/x86_64-linux-gnu/libm.so.6", "/lib/x86_64-linux-gnu/libgcc_s.so.1"):
-                target = tree / lib.lstrip("/")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(lib, target)
-            # fork 7-1 builds its message catalog with gencat, a glibc tool
-            # Alpine does not ship.
-            (tree / "usr/bin").mkdir(parents=True, exist_ok=True)
-            shutil.copy2("/usr/bin/gencat", tree / "usr/bin/gencat")
+            stage_glibc(tree)
             stage(root, tree / "suite", batch)
             # Many cases need root (clock_settime, realtime policies); the
             # suite runs as the island's root, as upstream expects.
@@ -205,7 +290,7 @@ def main():
                 finished = results(batch, log)
             summary.update(finished)
             report.write_text(json.dumps(summary, indent=2) + "\n")
-    selected = cases if args.batch is None else batches[args.batch]
+    selected = judged(cases, run, batches, args.batch, bool(args.only))
     statuses = {name: status(summary[name], want[name])
                 for name in selected if isinstance(summary[name], int)}
     verdict = lx_gate.check("posix", statuses)
