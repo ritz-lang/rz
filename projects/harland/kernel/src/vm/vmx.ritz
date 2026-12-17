@@ -6,15 +6,19 @@
 # the MSR areas. EPT is a 4-level table because the host is in long mode,
 # and the exit controls ask for a 64-bit host.
 
+import ritzlib.option { Option }
 import ritzlib.span { span_from_ptr }
 
 import ritzlib.cpu { cpuid }
 import io { rdmsr, wrmsr, read_cr4, write_cr4 }
+import klog { klog, klog_hex }
+import arch.x86_64.percpu { cpu_index }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm { phys_to_virt }
 import vm.map { VM_PAGE }
 import vm.vmx_msr { vmx_msr_pages, vmx_msr_bitmap, vmx_host_msrs, vmx_host_msrs_now, vmx_guest_msrs }
 import vm.vmx_ctl {
+    VmcsPark, VmcsRetire, vmcs_retire,
     vmx_feature, vmx_adjust, vmx_basic_revision, vmx_guest_cr0,
     vmx_guest_cr4, vmx_intr_past, vmx_tss_base, vmx_cr0_mask, vmx_cr4_mask, VmcsWrite,
     vmx_entry_writes, VMX_PROC_INTR_WINDOW,
@@ -97,6 +101,8 @@ struct LaunchIo
     resume: u64
 
 var g_on: bool = false
+var g_cpu: i32 = 0             # the CPU that ran VMXON, once g_on
+var g_parked: VmcsPark         # zeroed: empty
 var g_revision: u32 = 0
 var g_vmxon: u64 = 0
 var g_basic: u64 = 0
@@ -216,15 +222,15 @@ fn stamp(virt: u64, revision: u32)
     span_from_ptr<u8>(virt as *u8, VM_PAGE as i64).zero()
     *(virt as *u32) = revision
 
-fn tss_base_of(gdt: u64, limit: u16, sel: u16) -> u64
+fn tss_base_of(table: u64, limit: u16, sel: u16) -> u64
     let off: u64 = (sel & 0xFFF8) as u64
     let last: u64 = limit as u64
     # A 64-bit TSS descriptor is 16 bytes. `limit` is the last valid byte.
     if off > last or last - off < 15
         return 0
-    if gdt > U64_MAX - off
+    if table > U64_MAX - off
         return 0
-    let p: *u8 = (gdt + off) as *u8
+    let p: *u8 = (table + off) as *u8
     var bytes: [16]u8 = [0; 16]
     for i in 0..16
         bytes[i] = *(p + i)
@@ -257,6 +263,7 @@ pub fn vmx_host_on() -> bool
         pmm_free_page(page)
         return false
     g_vmxon = page
+    g_cpu = cpu_index()
     g_on = true
     true
 
@@ -264,10 +271,42 @@ pub fn vmx_host_on() -> bool
 pub fn vmx_prepare(phys: u64, virt: u64) -> bool
     if not g_on
         return false
+    free_parked()
     stamp(virt, g_revision)
     if not vmx_mem(phys, OP_VMCLEAR)
         return false
     vmx_mem(phys, OP_VMPTRLD)
+
+# Give back the page of VMCS `phys`, which no vCPU runs again, once no CPU
+# can write it (VmcsRetire). The caller holds g_vm_lock, as vmx_prepare's
+# does, so the park has one user at a time.
+pub fn vmx_free_vmcs(phys: u64)
+    let vmx_cpu: Option<i32> = if g_on then Some(g_cpu) else None
+    match vmcs_retire(vmx_cpu, cpu_index())
+        VmcsRetire.Free => pmm_free_page(phys)
+        VmcsRetire.Clear =>
+            free_parked()
+            clear_and_free(phys)
+        VmcsRetire.Park =>
+            if not g_parked.push(phys)
+                klog("[vmx] VMCS park full: page ")
+                klog_hex(phys)
+                klog(" is kept, never freed\n")
+
+# VMCLEAR, then free. A VMCLEAR that fails names no VMCS this CPU holds.
+fn clear_and_free(phys: u64)
+    if not vmx_mem(phys, OP_VMCLEAR)
+        klog("[vmx] VMCLEAR failed for page ")
+        klog_hex(phys)
+        klog("\n")
+    pmm_free_page(phys)
+
+# Clear and free the pages parked off the VMX CPU. Runs on the VMX CPU.
+fn free_parked()
+    while true
+        match g_parked.take()
+            Some(page) => clear_and_free(page)
+            None => return
 
 # Make `phys` the current VMCS. Later vmwrites land there.
 pub fn vmx_current(phys: u64) -> bool
@@ -398,8 +437,8 @@ impl VmxGuest
 
 fn vmx_host_state() -> bool
     let seg: HostSeg = read_segs()
-    let gdt: Dtr = read_dtr(0)
-    let idt: Dtr = read_dtr(1)
+    let gdtr: Dtr = read_dtr(0)
+    let idtr: Dtr = read_dtr(1)
     if not wr(VMX_F_HOST_CR0, read_cr0()) or not wr(VMX_F_HOST_CR3, read_cr3())
         return false
     if not wr(VMX_F_HOST_CR4, read_cr4())
@@ -412,9 +451,9 @@ fn vmx_host_state() -> bool
         return false
     if not wr(VMX_F_HOST_TR, seg.tr as u64)
         return false
-    if not wr(VMX_F_HOST_TR_BASE, tss_base_of(gdt.base, gdt.limit, seg.tr))
+    if not wr(VMX_F_HOST_TR_BASE, tss_base_of(gdtr.base, gdtr.limit, seg.tr))
         return false
-    if not wr(VMX_F_HOST_GDTR, gdt.base) or not wr(VMX_F_HOST_IDTR, idt.base)
+    if not wr(VMX_F_HOST_GDTR, gdtr.base) or not wr(VMX_F_HOST_IDTR, idtr.base)
         return false
     if not wr(VMX_F_HOST_FS_BASE, rdmsr(VMX_MSR_FS_BASE))
         return false
