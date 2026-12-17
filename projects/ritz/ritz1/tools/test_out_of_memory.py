@@ -14,7 +14,6 @@ The suite lives in ritz1/tools because it drives the built compiler, which
 
 from __future__ import annotations
 
-import resource
 import subprocess
 from pathlib import Path
 
@@ -28,7 +27,6 @@ COMPILERS = (
 )
 
 OUT_OF_MEMORY_STATUS = 70
-MIB = 1 << 20
 # From too little for the IR arena's smallest share (128 MiB) to enough for
 # the whole compile, in steps fine enough to land a refusal in each phase.
 LIMITS_MIB = range(64, 320, 2)
@@ -49,10 +47,17 @@ def program() -> str:
     return "\n".join(lines) + "\n"
 
 
-def limit_as(limit: int):
-    def apply() -> None:
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    return apply
+def under_limit(mib: int, argv: list[str]) -> list[str]:
+    """argv run by a shell that first caps RLIMIT_AS at `mib` MiB.
+
+    Not `preexec_fn`: with one, CPython runs the parent's at-fork hooks in
+    the child before exec, so whatever the host loaded into pytest runs
+    there too. ddtrace (loaded by pytest-django's settings or its own
+    plugin) restarts its tokio runtime in the child, and the runtime panics
+    onto the child's stderr when the fork closes its fds. The shell sets
+    the limit and execs, and no Python runs in between.
+    """
+    return ["/bin/sh", "-c", f'ulimit -v {mib * 1024} && exec "$0" "$@"', *argv]
 
 
 @pytest.mark.parametrize("compiler", COMPILERS, ids=lambda p: p.name)
@@ -68,9 +73,9 @@ def test_out_of_memory_is_named_at_every_limit(compiler: Path, tmp_path: Path):
         src = tmp_path / f"oom_{mib}.ritz"
         src.write_text(program())
         try:
-            r = subprocess.run([str(compiler), str(src), "-o", str(tmp_path / f"oom_{mib}.ll")],
-                               capture_output=True, text=True, timeout=STEP_TIMEOUT_S, env=env,
-                               preexec_fn=limit_as(mib * MIB))
+            argv = [str(compiler), str(src), "-o", str(tmp_path / f"oom_{mib}.ll")]
+            r = subprocess.run(under_limit(mib, argv), capture_output=True, text=True,
+                               timeout=STEP_TIMEOUT_S, env=env)
         except subprocess.TimeoutExpired:
             pytest.fail(f"{mib} MiB: still running after {STEP_TIMEOUT_S} s")
         outcomes[mib] = r.returncode
