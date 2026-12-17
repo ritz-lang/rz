@@ -10,9 +10,12 @@
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
-import ritzlib.span { span_from_vec }
+import ritzlib.span { Span, span_from_vec }
 
 import lib.object.object { ObjectKind }
+
+# The fraction of the limit past which the buffer is sized to the limit.
+const RESERVE_WHOLE_FROM: i64 = 4
 
 # One cached body: its pack offset and kind, and where it sits in the buffer.
 pub struct CachedBase
@@ -60,13 +63,24 @@ impl BaseCache
             return
         if self.bytes.len + body.len > self.limit
             self.keep_newest(keep)
+        self.reserve(self.bytes.len + body.len)
         let start: i64 = self.bytes.len
         self.bytes.push_span(body)
         self.by_offset.insert(offset, self.bases.len)
         self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
 
+    # Room for `needed` bytes. Past a quarter of the limit the buffer grows
+    # straight to the limit, once, so it is never copied from a large buffer
+    # into a larger one with both held.
+    fn reserve(self: @&BaseCache, needed: i64)
+        if needed <= self.bytes.cap()
+            return
+        let target: i64 = if needed > self.limit / RESERVE_WHOLE_FROM then self.limit else needed
+        self.bytes.ensure_cap(target)
+
     # Drop the oldest bodies until those left take at most `budget` bytes,
-    # moving the survivors to the front of a new buffer.
+    # moving the survivors to the front of the buffer, so eviction never
+    # holds a second buffer beside the first.
     fn keep_newest(self: @&BaseCache, budget: i64)
         var first: i64 = self.bases.len
         var kept: i64 = 0
@@ -75,8 +89,10 @@ impl BaseCache
             kept += self.bases.get(first).len
         let cut: i64 = self.bytes.len - kept
 
-        var bytes: Vec<u8> = vec_with_cap<u8>(self.bytes.cap())
-        bytes.push_span(span_from_vec<u8>(@self.bytes).slice(cut, self.bytes.len))
+        let buffer: Span<u8> = span_from_vec<u8>(@self.bytes)
+        let front: Span<u8> = buffer.slice(0, kept)
+        front.copy_from(buffer.slice(cut, self.bytes.len))
+        self.bytes.truncate(kept)
         var bases: Vec<CachedBase> = vec_with_cap<CachedBase>(self.bases.len - first)
         self.by_offset.clear()
         for i in first..self.bases.len
@@ -84,5 +100,4 @@ impl BaseCache
             moved.start -= cut
             self.by_offset.insert(moved.offset, bases.len)
             bases.push(moved)
-        self.bytes = bytes
         self.bases = bases

@@ -22,7 +22,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 |---|---|---|---|
 | object | `lib/object/id.ritz`, `tree.ritz`, `commit.ritz`, `tag.ritz` | `ObjectId`, the four kinds, byte-exact codecs | cryptosec (K1 #5184, SHA-256), `ritzlib` |
 | odb | `lib/odb/store.ritz`, `loose.ritz`, `packed.ritz`, `db.ritz` | one `ObjectStore` trait over loose and packed stores; `ObjectDb` reads loose, then packed | `lib/object`, squeeze (G3 #5174) |
-| pack | `lib/pack/idx.ritz`, `reader.ritz`, `base_cache.ritz`, `delta.ritz`, `writer.ritz` | idx v2 lookup, pack read, the bounded delta-base cache, delta codec, pack writing | `lib/object`, `ritzlib.mapping` |
+| pack | `lib/pack/idx.ritz`, `reader.ritz`, `base_cache.ritz`, `delta.ritz`, `writer.ritz`, `receive.ritz`, `spool.ritz`, `mapped.ritz`, `install.ritz` | idx v2 lookup, pack read, the bounded delta-base cache, delta codec, pack writing, a fetched pack's check and its spool file, mapping and installing | `lib/object`, `ritzlib.mapping` |
 | index | `lib/index.ritz` | `.git/index` v2/v3/v4 read and write, extensions preserved | `lib/object` |
 | merge | `lib/merge/base.ritz`, `tree.ritz` | merge bases (criss-cross included); the tree-level 3-way merge into index stages 1-3 | `lib/object`, `lib/odb`, `lib/index` |
 | refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
@@ -424,7 +424,13 @@ boundary the server answers before any ref moves; `--depth` implies
 - **Pack bytes are mapped, not read.** `PackFile` owns an `mmap` `Span` and
   unmaps in `Drop`; its bytes are copied into the caller's `ObjectBuf` only
   when an object is decoded. A platform without `mmap` uses bounded `pread`
-  into a fixed buffer, with the same length checks.
+  into a fixed buffer, with the same length checks. Pages read are given
+  back every 16 MiB (`ReadWindow`, `MappedFile.release`), so a pack read at
+  random does not stay resident whole.
+- **A fetched pack is spooled, not held.** Past 1 MiB a received pack goes
+  to a `tmp_pack_<n>` file in `objects/pack` as it arrives, checksummed on
+  the way, and is verified from a mapping of it; the spool is renamed into
+  place once verified and removed by its `Drop` otherwise.
 - **No raw pointers outside the owning type.** `Span` construction from a
   `Vec` happens once, in `ObjectBuf::view`, and the `mmap`/`munmap` pair lives
   in `ritzlib.mapping`. Every other signature takes `[u8]`, `StrView`,
@@ -627,6 +633,19 @@ beside the number:
 | `log -n 1000` | 2x |
 | `cat-file --batch-all-objects` over the pack | 2x |
 | `clone` of a local packed repository | 2x |
+
+Measured, a clone of this monorepo from its Gitea over HTTPS (one 99 MB
+pack, ~92,000 objects; release build, skronk-3, 2026-12-17, one run each):
+
+| Command | deckard | git 2.53 |
+|---|---|---|
+| `clone` | 43.0 s, 179 MB peak RSS | 26.4 s, 133 MB |
+| `fsck` on the result | 18.2 s, 314 MB | |
+| no-op `fetch` | 2.9 s, 118 MB | |
+
+Before the pack was spooled (DM5i) the clone peaked at 387 MB: the pack
+held in a growing `Vec`, copied again to install it, every pack page left
+resident, and a second delta-cache buffer during eviction.
 
 The design choices that earn them: memory-mapped packs with an idx binary
 search, the bounded delta cache, one reused `ObjectBuf`, zero-copy tree and
