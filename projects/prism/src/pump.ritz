@@ -18,23 +18,33 @@ pub const DRAIN_BUDGET: i64 = 65536
 # What one drain call found.
 pub enum Drained
     Fed(i64)    # this many bytes went to the session
+    Cut(i64)    # this many, and the last read filled the buffer before the
+                # terminal ran dry: its writer is blocked mid-write and has more
     Idle        # nothing was ready
     Ended       # the terminal closed
 
 # Read what `src` has ready into `s` through `buf`, without waiting, until
 # nothing more is ready or `budget` bytes have been fed. The caller paints
-# once afterwards. Ended only when the close came before any byte, so the
-# last burst is painted before the next call reports it.
+# once afterwards, or, for Cut, once the rest of the write has come: a buffer
+# as large as the terminal's holds all it had, so a full last read means its
+# writer filled it and waits to write more. Ended only when the close came
+# before any byte, so the last burst is painted before the next call reports
+# it.
 pub fn drain<R: OutputSource>(s: @&Session, src: @&R, buf: Span<u8>, budget: i64) -> Drained
     if buf.len() == 0
         return Drained.Idle
     var total: i64 = 0
+    var last: i64 = 0
     loop
         match src.read_output(buf)
             TerminalRead.Bytes(n) =>
                 s.show_stream(StrView { ptr: buf.ptr, len: n })
                 total += n
-            TerminalRead.Idle => return fed_or(total, Drained.Idle)
+                last = n
+            TerminalRead.Idle =>
+                if total > 0 and last == buf.len()
+                    return Drained.Cut(total)
+                return fed_or(total, Drained.Idle)
             TerminalRead.Ended => return fed_or(total, Drained.Ended)
         if total >= budget
             return Drained.Fed(total)
@@ -59,6 +69,9 @@ pub fn frame_once<R: OutputSource, S: Scanout>(
     s.begin_frame()
     match drain(s, src, buf, budget)
         Drained.Fed(_) =>
+            session_paint(s, out)
+            Frame.Painted
+        Drained.Cut(_) =>
             session_paint(s, out)
             Frame.Painted
         Drained.Idle => Frame.Idle

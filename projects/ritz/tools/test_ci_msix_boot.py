@@ -196,7 +196,9 @@ def run(cmd):
     if argv == ["ip", "-4", "neigh"]:
         return ["10.0.2.2 dev eth0 lladdr 52:55:0a:00:02:02 REACHABLE"], 0
     if argv == ["ls", "-1", "/sys/net"]:
-        return ["arp", "eth0", "ndp", "procs", "sockets", "tcp"], 0
+        return ["arp", "eth0", "links", "ndp", "procs", "sockets", "tcp"], 0
+    if argv == ["cat", "/sys/net/links"]:
+        return ["eth0 1680 14 1024 12 0"], 0
     if argv == ["ls", "-1", "/sys"]:
         # The parent lists netd's prefix (AGAST #5439): every child that
         # opens, net included.
@@ -673,6 +675,7 @@ def _make_tree(tmp_path: Path) -> dict:
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh", tools / "qemu_epoll.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(
         REPO / "projects/indium/tools/os_build.py",

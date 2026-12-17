@@ -84,6 +84,8 @@ import wm.layout { Place }
 import wm.splits { SplitDir }
 
 # One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
+# As large as the kernel's pty output buffer, so a read that fills it took
+# all the pty held: a writer with more was blocked (pump's Drained.Cut).
 const SHELL_READ_CHUNK: i64 = 4096
 # The console byte that arms a chord, as tmux's prefix: Ctrl-A.
 const CHORD_PREFIX: u8 = 0x01
@@ -128,6 +130,12 @@ impl Chrome
                     Chrome.Rims => Chrome.Rims
                     Chrome.Clean => Chrome.Rims
             Chrome.Clean => other
+
+# What one pump of the shells and the file index did.
+pub enum Pumped
+    Quiet       # nothing changed
+    Changed     # a pane or the launcher changed
+    CutWrite    # changed, and a shell's write was cut off: the rest is coming
 
 pub struct Workspace
     width: i64
@@ -576,10 +584,12 @@ impl Workspace
         self.dirty = true
 
     # Read every running shell's ready output into its pane, a burst at a
-    # time, and answer a query it asked; walk the file index a step. True
-    # when any pane or the launcher changed.
-    pub fn pump(self: @&Workspace) -> bool
+    # time, and answer a query it asked; walk the file index a step. Says
+    # whether any pane or the launcher changed, and whether a shell was cut
+    # off mid-write, so the paint can wait for the rest of it.
+    pub fn pump(self: @&Workspace) -> Pumped
         var changed: bool = self.pump_index()
+        var cut: bool = false
         var buf: [SHELL_READ_CHUNK]u8
         let chunk: Span<u8> = @buf
         for j in 0..self.terminals.len()
@@ -590,6 +600,9 @@ impl Workspace
             let had_guest: bool = p.session.has_guest()
             match drain(@&p.session, t, chunk, DRAIN_BUDGET)
                 Drained.Fed(_) => changed = true
+                Drained.Cut(_) =>
+                    changed = true
+                    cut = true
                 Drained.Idle => pass
                 Drained.Ended => pass
             # A split or a swapped layout changed the terminal pane's grid;
@@ -607,9 +620,10 @@ impl Workspace
                 self.redraw(Chrome.Rims)
             if had_guest and not p.session.has_guest()
                 self.redraw(Chrome.Whole)
-        if changed
-            self.dirty = true
-        changed
+        if not changed
+            return Pumped.Quiet
+        self.dirty = true
+        if cut then Pumped.CutWrite else Pumped.Changed
 
     # Close every shell that has exited: its pane closes (an `exit`) and its
     # desktop retiles. True when the layout changed.
