@@ -40,6 +40,8 @@ import goliath.inode { InodeKind }
 import goliath.uberblock_ring { RingState }
 import goliath.salvage { SalvageError, Salvaged, salvage_states, salvage_export }
 import goliath.block_scan { ScanMode }
+import goliath.scrub { ScrubError, ScrubTotals, scrub_pass }
+import goliath.pool_text { space_error_text }
 
 # Why a pool tool did not run on its images.
 pub enum ImageError
@@ -56,6 +58,7 @@ pub enum ImageError
     KeyFile(i64)                # the key file's length, read up to MACHINE_KEY_LEN + 1
     Random(Errno)               # the host gave no randomness for a salt
     Salvage(SalvageError)       # a salvage stopped
+    Scrub(ScrubError)           # the scrub stopped, or its repairs did not commit
 
 impl ImageError
     # One line naming why the tool stopped.
@@ -88,6 +91,19 @@ impl ImageError
             ImageError.Random(why) =>
                 format_into(@&out, "no randomness for a key salt (errno {why.code()})")
             ImageError.Salvage(why) => format_into(@&out, "{why.message().as_view()}")
+            ImageError.Scrub(stopped) =>
+                match stopped
+                    ScrubError.ReadOnly =>
+                        format_into(@&out, "the pool mounts read-only: a scrub writes its repairs")
+                    ScrubError.NoSpace =>
+                        format_into(@&out, "the pool has no room for the scrub's own items")
+                    ScrubError.Txg(_) =>
+                        format_into(@&out, "the scrub could not read or write the pool's tree")
+                    ScrubError.File(_) =>
+                        format_into(@&out, "the scrub could not note a damaged record")
+                    ScrubError.Space(fault) =>
+                        let text: String = space_error_text(fault)
+                        format_into(@&out, "the scrub could not mend a bitmap: {text.as_view()}")
         out
 
 # Why a path of an open tree did not resolve, as a tool prints it.
@@ -293,6 +309,35 @@ pub fn image_cat(
             match why
                 VolumeError.Damaged(offset) => Err(ImageError.Damaged(offset))
                 _ => Err(ImageError.Path(why))
+
+# Blocks a scrub of the images visits before it writes its cursor: the
+# whole pass in a few steps.
+const IMAGE_SCRUB_BUDGET: i64 = 4096
+
+# What a scrub of a pool's images did.
+pub struct Scrubbed
+    totals: ScrubTotals
+    findings: Vec<Finding>      # each fault the scrub met
+    damaged: Vec<DamagedPath>   # each damaged range the pool records after it
+
+# Scrub the pool whose devices are the images at `paths` to the end of a
+# pass, commit its repairs, and list the damage it then records by path.
+pub fn image_scrub(paths: [StrView], key: Option<@MachineKey>) -> Result<Scrubbed, ImageError>
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    for path in paths
+        match ImageDevice.open(path, Access.ReadWrite)
+            Ok(d) => devs.push(d)
+            Err(why) => return Err(ImageError.File(why))
+    var g: Groups<PoolDevices<ImageDevice>, PoolSpace> = mount(devs, key)?
+    let step = match scrub_pass<ImageDevice>(@&g, IMAGE_SCRUB_BUDGET)
+        Ok(s) => s
+        Err(why) => return Err(ImageError.Scrub(why))
+    match g.commit()
+        Ok(_) => pass
+        Err(why) => return Err(ImageError.Scrub(ScrubError.Txg(why)))
+    g.close().close()
+    let damaged: Vec<DamagedPath> = image_damage(paths, key)?
+    Ok(Scrubbed { totals: step.totals, findings: step.findings, damaged: damaged })
 
 # Every damaged range the pool at `paths` records, each named by its file's
 # path. The images are opened read-only.

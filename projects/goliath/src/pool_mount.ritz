@@ -30,7 +30,9 @@
 # Each state, the chunk table and each bitmap are read from the first copy
 # that verifies, and a device whose own labels are older than the newest
 # state (it missed groups) is resilvered before the newest state is written
-# to its labels (pool_copies.ritz).
+# to its labels (pool_copies.ritz). A block of the newest state's intent log
+# that a crash left on some of its copies only is written to the others
+# before anything else is.
 #
 # `PoolDevices.salvaging` is the device set of salvage's read-only mount
 # (salvage_mount.ritz), which finds by hash, when asked, a block no copy at
@@ -48,7 +50,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import cryptosec.hash { HashId }
-import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT, Hash256 }
 import goliath.ref { Edge, Laddr }
 import goliath.label { PoolLabel, label_verify }
 import goliath.uberblock { Uberblock }
@@ -79,9 +81,10 @@ import goliath.pool_text { key_error_name }
 import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer }
 import goliath.pool_finding { Finding }
 import goliath.pool_check { held_states }
-import goliath.pool_walk { Held }
+import goliath.pool_walk { Held, ChainBlock }
 import goliath.pool_copies { PageCopy, StateRuns, finding_copy, runs_of, lagging, resilver }
 import goliath.zil_chain { CopySource }
+import goliath.zil_block { log_block_open }
 
 # Why a pool could not be opened.
 pub enum MountError
@@ -166,6 +169,12 @@ fn store_io(r: Result<(), DeviceError>) -> Result<(), StoreError>
             match why
                 DeviceError.OutOfRange => Err(StoreError.OutOfRange)
                 _ => Err(StoreError.Io)
+
+# What checking one copy of a block found.
+pub enum CopyHeal
+    Sound                       # the copy holds the block
+    Queued                      # it does not: its rewrite from a copy that does is queued
+    Lost                        # it does not, and no copy does
 
 # A copy that did not verify, and the bytes a copy that did holds, to
 # write over it before the next flush. The block is one a committed state
@@ -262,6 +271,9 @@ impl<D: LabelDevice> PoolDevices<D>
     # How many blocks the scans have found.
     pub fn relocated_count(self: @PoolDevices<D>) -> i64
         self.scan.found_count()
+    # The newest state on the devices: the one the last commit wrote.
+    pub fn newest(self: @PoolDevices<D>) -> Uberblock
+        self.next
 
     # Read `into` from copy `copy` alone of the blocks at `at`.
     fn read_one(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
@@ -323,6 +335,42 @@ impl<D: LabelDevice> PoolDevices<D>
         var owned: Vec<u8> = vec_with_cap<u8>(bytes.len)
         owned.push_span(bytes)
         self.repairs.push(Repair { copy: copy, at: at, bytes: owned })
+
+    # Check copy `copy` of the intent log block at `at`, which its chain
+    # verified by the hash `want`, and when it does not hold that block
+    # queue its rewrite from the first copy that does.
+    pub fn log_copy_heal(self: @&PoolDevices<D>, copy: i64, at: Laddr, want: @Hash256) -> CopyHeal
+        var mine: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        if self.log_copy_sound(copy, at, want, mine[0..BLOCK_SIZE])
+            return CopyHeal.Sound
+        var other: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+        let good: [u8] = other[0..BLOCK_SIZE]
+        let finding: Finding = Finding.LogBlock(copy, at)
+        for c in 0..self.map.copies(at)
+            if c != copy and self.log_copy_sound(c, at, want, good)
+                self.copy_failed(copy, at, finding, Some(good))
+                return CopyHeal.Queued
+        self.copy_failed(copy, at, finding, None)
+        CopyHeal.Lost
+
+    # True when copy `copy` of the log block at `at`, read into `block`,
+    # opens and carries the hash `want`.
+    fn log_copy_sound(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        want: @Hash256,
+        block: [u8],
+    ) -> bool
+        match self.read_one(copy, at, block)
+            Ok(_) => pass
+            Err(_) => return false
+        match log_block_open(block, @self.next.pool_id)
+            Ok(header) =>
+                let found: [u8] = @header.hash.bytes
+                let wanted: [u8] = @want.bytes
+                found.eq(@wanted)
+            Err(_) => false
 
     # Write every queued repair over its copy, in place.
     fn write_repairs(self: @&PoolDevices<D>) -> Result<(), StoreError>
@@ -947,8 +995,40 @@ fn mount_under<D: LabelDevice + NodeStore>(
         key_table: uber.key_table_at(),
         salt: salt,
     }
-    let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
+    let chain: Vec<ChainBlock> = newest_chain(@reach)
+    var groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
+    heal_log<D>(groups.device(), @chain)?
     Ok(Mounted<D> { groups: groups, mode: MountMode.ReadWrite })
+
+# The intent log blocks the newest state of `reach` holds that its chain
+# verified.
+fn newest_chain(reach: @Reach) -> Vec<ChainBlock>
+    var out: Vec<ChainBlock> = vec_new<ChainBlock>()
+    let newest: @Held = @reach.held[0].held
+    for i in 0..newest.chain.len()
+        out.push(newest.chain[i])
+    out
+
+# Complete on every copy each block of the newest state's intent log that a
+# crash left written on only some. The chain is read from whichever copy
+# continues it; a copy it passed over is rewritten from one it read, and
+# flushed, before anything else is written.
+fn heal_log<D: LabelDevice>(
+    pool: @&PoolDevices<D>,
+    chain: @Vec<ChainBlock>,
+) -> Result<(), MountError>
+    var queued: bool = false
+    for i in 0..chain.len()
+        let at: Laddr = chain[i].at
+        for c in 0..pool.map.copies(at)
+            match pool.log_copy_heal(c, at, @chain[i].hash)
+                CopyHeal.Queued => queued = true
+                CopyHeal.Sound | CopyHeal.Lost => pass
+    if not queued
+        return Ok(())
+    match pool.flush()
+        Ok(_) => Ok(())
+        Err(why) => Err(MountError.Pool(PoolError.Io(device_fault(why))))
 
 # Return the pool on `devs` to read-write at the state of group `to`, one of
 # the held states older than the newest: commit a group numbered the highest

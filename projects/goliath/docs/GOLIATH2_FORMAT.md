@@ -519,9 +519,10 @@ MAC. `Intent` is kind 10, keyed (0, 10, ino); its
 value (`src/intent.ritz`) is 16 bytes: the intent's kind at 0 (u8; 1 is
 Truncate), seven reserved zero bytes, and at 8 the first record index
 still to drop (u64, little-endian). A value of another length, an unknown
-kind or a reserved byte set is refused. The other kinds take their numbers
-when the dataset tree first encodes them, and that change adds them to
-this table.
+kind or a reserved byte set is refused. `Scrub` is kind 11, the one item
+keyed (0, 11, 0): the cursor of a scrub pass in progress ("Scrub", below).
+The other kinds take their numbers when the dataset tree first encodes
+them, and that change adds them to this table.
 
 **Damage records.** A file record no copy holds (every copy failed to
 read, hash or, for a gang, verify its header) is damage. The read that
@@ -550,6 +551,46 @@ Replay records the damage an operation meets and carries on (section 8).
 `goliath2 damage` lists the records by path, through the Parent items of
 the file and each directory above it, and `goliath2 check` reports each
 once (`Damaged`), and one that does not decode (`DamageRecord`).
+
+**Scrub.** A scrub (`src/scrub.ritz`) is the pool walk of `pool_check`
+(`src/pool_walk.ritz`) on a mounted pool, a budget of blocks a step. In
+each copy it reads every node, file record, gang, table, intent log block
+and bitmap page the held states reach, each against what names it, and
+reports what `pool_check` would. A copy that does not verify is rewritten
+in place, by the next commit, from a copy that does; a record no copy of
+which verifies is recorded as damage; a bitmap page that does not load is
+written again, every page of its chunk into its other slot; and a bitmap
+that lacks a block the held states reach is given it. A bitmap holding a
+block nothing reaches is reported and left. After each step the cursor
+and the pass's totals are written to the Scrub item in the open group, so
+the next commit keeps them with the repairs, and a pass ends by removing
+it. A pass resumes from the item after a remount: a cursor in the newest
+state continues in the newest state then, and what a commit replaced
+behind it is that commit's to have verified; a cursor in an older state
+continues there, among the states older than the copy's walk began at. A
+spot that no longer exists (the tree changed around it) starts its copy
+again. The value is little-endian, 99 bytes and the key:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | copy: the stripe being walked |
+| 8 | 8 | the txg of the state the spot is in |
+| 16 | 8 | since: the newest txg when the copy's walk began |
+| 24 | 1 | spot: Table 0, KeyTable 1, Root 2, Node 3, Item 4, Log 5, Bitmap 6, End 7 |
+| 25 | 8 | the spot's level (Node), log block (Log) or chunk (Bitmap) |
+| 33 | 8 | blocks visited |
+| 41 | 8 | bytes visited |
+| 49 | 16 | copies repaired, on device 0 and device 1 |
+| 65 | 8 | nodes and log blocks no copy of which verifies |
+| 73 | 8 | records recorded as damage |
+| 81 | 8 | chunk bitmaps rewritten or given blocks |
+| 89 | 8 | restarts: copies whose walk began again |
+| 97 | 2 | key length |
+| 99 | n | the tree key of a Node or Item spot |
+
+A value that does not decode starts a new pass. `goliath2 scrub` runs a
+pass to its end, commits, and prints what it found, the copies it repaired
+by device and the damage by path.
 
 Unlinking the last name of a file or symbolic link sets its link count to
 zero and adds its Orphan item in the same group; the inode keeps its bytes
@@ -852,7 +893,11 @@ id, decodes, and carries the sequence and previous hash the chain expects
 (the head's for the first block, and for each later one the sequence after
 its predecessor's and its predecessor's hash). A stale block at a reused
 address therefore ends the chain. The walk ends at the first block that no
-device's copy holds that way.
+device's copy holds that way. A crash can leave a block on some of its
+copies only; a read-write mount writes it to the others, and flushes them,
+before it writes anything else. So `pool_check` of a pool not mounted since
+does not name such a copy, and a scrub of a mounted one names it as a
+fault (`LogBlock`).
 
 **A record** is a kind byte, a body length (u16), the group it changed
 (u64) and the body. A body holds every input of its operation, the time
@@ -1004,8 +1049,16 @@ what it has been shown not to do.
   is torn or rotted or the side is offline; they fall back to the state
   before only when no side holds a good copy, refuse a commit with a side
   offline or torn, and run the model's snapshots and rollback through the
-  mirror with one side failing. Scrub and resilver, which repair the bad
-  side, are later stages (proposal section 14) and not tested here.
+  mirror with one side failing. `test/test_scrub.ritz` flips one copy of
+  a node, a record, a log block and a bitmap page of a mounted pool, on
+  one device (Meta Dup) and on a Mirror(2), for 50 seeds each: the scrub
+  names each by copy and block, the next commit repairs it, a second scrub
+  finds nothing and the files read the same. A record flipped in every
+  copy is recorded as damage and named by path, and the pool stays
+  mounted; a scrub stopped after every block and remounted visits each
+  block older than its pass once, in every copy; and a bitmap lacking a
+  block the states reach is given it, one holding a block none reaches
+  reported.
 
 - **The tree and its groups.** `test/test_tree_body.ritz` checks the
   item encoding and each refusal; `test/test_tree_block.ritz` checks that
@@ -1193,8 +1246,8 @@ slots. The 170 entries bound the mounts whose blocks are still reachable,
 not the mounts over the pool's life.
 
 **Scrub without the key.** A Ref hashes the stored bytes, the ciphertext,
-so `pool_check` and `scrub_records` (`src/scrub.ritz`) verify every copy
-of a record whose key they do not hold, and a scrub rewrites a damaged copy
+so `pool_check` and a scrub (`src/scrub.ritz`) verify every copy of a
+record whose key they do not hold, and a scrub rewrites a damaged copy
 from one that verifies. A Groups whose data key is not loaded
 (`load_data_key(None)`) is locked: a sealed record reads as
 `FileError.Sealed` and a write is refused (`KeyError.Locked`).

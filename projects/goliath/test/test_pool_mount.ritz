@@ -4,14 +4,14 @@
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { span_from_vec }
-import goliath.format { BLOCK_SIZE, LABEL_COUNT }
+import goliath.format { BLOCK_SIZE, LABEL_COUNT, Hash256 }
 import goliath.ref { Laddr }
-import goliath.pool { PoolError, FIRST_TXG, pool_devices }
+import goliath.pool { PoolError, FIRST_TXG, pool_devices, format_map }
 import goliath.pool_finding { Finding }
 import goliath.pool_check { held_states }
 import goliath.pool_walk { Held, state_runs }
 import goliath.chunk_map { ChunkMap }
-import goliath.pool_mount { PoolDevices, MountError, pool_open }
+import goliath.pool_mount { PoolDevices, MountError, CopyHeal, pool_open }
 import goliath.pool_space { PoolSpace }
 import goliath.txg { Groups }
 import goliath.tree_block { BlockFault }
@@ -27,6 +27,7 @@ import test.support.sim_pool {
     POOL_SECTORS, formatted_set, opened, findings, checks_clean, contents, small_records,
     damage_copy
 }
+import test.support.walked_pool { walked_pool_on }
 
 # A file `len` bytes long as inode `ino`, written in the open group.
 [[test_helper]]
@@ -391,4 +392,45 @@ fn test_pool_reads_of_a_side_gone_stale_under_an_open_pool_fail_verification_and
                 assert d == 0, "only the stale side"
             _ =>
                 assert false, "a copy that does not verify"
+    0
+
+[[test]]
+fn test_pool_mount_completes_a_log_block_written_on_one_copy_only() -> i32
+    let devs: Vec<SimLabels> = walked_pool_on(2, POOL_SECTORS).close().close()
+    let newest: Uberblock = match ring_import<SimLabels>(span_from_vec<SimLabels>(@devs), None)
+        Ok(scan) =>
+            match scan.choice()
+                Ok(u) => u
+                Err(_) =>
+                    assert false, "a state"
+                    return 1
+        Err(_) =>
+            assert false, "the ring imports"
+            return 1
+    let map: ChunkMap = match format_map(POOL_SECTORS * SIM_SECTOR_SIZE, 2)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the map of the format"
+            return 1
+    var seen: Vec<Finding> = vec_new<Finding>()
+    var held: Held = Held.new()
+    state_runs<SimLabels>(span_from_vec<SimLabels>(@devs), @map, 0, @newest, None, @&seen, @&held)
+    assert held.log_runs.len() >= 2, "a log block and the one reserved after it"
+    let written: Laddr = Laddr { block: held.log_runs[0].start as u64 }
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, 1, written, BLOCK_SIZE / 2)
+    checks_clean(span_from_vec<SimLabels>(@devs))
+    assert held.chain.len() >= 1, "the chain verified the block"
+    let want: Hash256 = held.chain[0].hash
+    var g: Groups<PoolDevices<SimLabels>, PoolSpace> = opened(devs)
+    match g.device().log_copy_heal(1, written, @want)
+        CopyHeal.Sound => pass
+        _ =>
+            assert false, "the mount wrote copy 1"
+    damage_copy(g.device().all(), @map, 0, written, BLOCK_SIZE / 2)
+    match g.device().log_copy_heal(0, written, @want)
+        CopyHeal.Queued => pass
+        _ =>
+            assert false, "copy 0 is rewritten from copy 1"
+    commit(@&g)
+    checks_clean(g.device().all())
     0

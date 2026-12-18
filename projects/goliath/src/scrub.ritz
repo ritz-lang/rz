@@ -1,92 +1,570 @@
-# scrub: read every copy of every file record, and rewrite each copy that
-# does not verify from one that does (docs/GOLIATH2_FORMAT.md section 12)
+# scrub: every copy of every block the pool's held states reach, read and
+# verified, and each copy that does not verify rewritten from one that does
+# (docs/GOLIATH2_FORMAT.md sections 6 and 10)
 #
-# A record's Ref hashes its bytes as stored, the ciphertext of a sealed
-# one, so a scrub needs no key: the records of a locked dataset are checked
-# and repaired like any other. A repair writes over a damaged copy the
-# bytes the record's Ref names, so the scrub flushes its repairs itself,
-# outside any group.
+# A scrub is a pool walk (pool_walk.ritz) of a mounted pool, taken a step
+# at a time: each step visits at most a budget of blocks, so a scrub runs
+# beside the writer and is throttled by how often it is stepped. Committed
+# blocks never change while a state holds them, so a step reads them from
+# the devices with no lock. Its cursor and its running totals are an item
+# of the pool's tree, written in the open group: the next commit keeps
+# them with the repairs, and a scrub of the pool after a remount continues
+# where the last committed step left off (`PoolWalk.resume`). The cursor
+# and each damage record reserve their nodes first (reserve.ritz); a
+# repair rewrites blocks in place and allocates nothing.
+#
+# A copy that does not read or verify is checked against the Ref, or the
+# chain hash, that names it, and queued to be rewritten in place from a
+# copy that does (`PoolDevices.copy_failed`): the next commit's flush
+# writes it. A file record no copy of which verifies is noted in the damage
+# log (damage.ritz), so it is reported by path; a node or log block none of
+# which verifies is counted lost. A chunk bitmap page that does not load is
+# written again, every page into its other slot, at the next commit; a
+# bitmap that lacks a block the held states reach is given it, read from
+# their trees. A bitmap that holds a block no state reaches is reported:
+# freeing it is a mount's work (pool_mount.ritz), not a live pool's.
+#
+# Records hash as stored, the ciphertext of a sealed one, so a scrub needs
+# no data key: a locked dataset's records are verified and repaired too.
 
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le
+}
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import goliath.format { FormatError, BLOCK_SIZE }
-import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
-import goliath.record { MAX_RECORD_SIZE, is_extent_key, record_check, record_blocks }
-import goliath.tree { NodeStore, Item }
-import goliath.txg { Groups, Space, RootSink, RecordStore, RecordFault }
-import goliath.file_records { FileError, record_copy_fault }
+import goliath.format { Hash256, BLOCK_SIZE, format_fits }
+import goliath.ref { Edge, Laddr }
+import goliath.record {
+    MAX_RECORD_SIZE, ExtentKey, record_check, record_blocks, link_key, extent_key_decode
+}
+import goliath.inode { Inode }
+import goliath.damage { Damage, damage_key }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { LabelDevice }
+import goliath.chunk { Stripe }
+import goliath.chunk_map { ChunkMap, device_index }
+import goliath.chunk_bitmap { SpaceError }
+import goliath.tree { NodeStore, NodeFault, read_verified }
+import goliath.txg { Groups, RecordStore, RecordFault, TxgError }
+import goliath.reserve { TreeChanges, groups_reserve }
+import goliath.zil_block { LOG_OBJECT }
+import goliath.file_data { file_stat }
+import goliath.file_records { FileError, FailedRecord, record_copy_fault, record_lost, lost_why }
+import goliath.pool { POOL_TREE, MIRROR_DEVICES }
+import goliath.pool_key { Sealer }
+import goliath.pool_finding { Finding }
+import goliath.pool_check { held_states }
+import goliath.pool_copies { StateRuns, runs_of }
+import goliath.pool_mount { PoolDevices, CopyHeal }
+import goliath.pool_space { PoolSpace }
+import goliath.pool_walk { PoolWalk, WalkCursor, WalkStep, Spot, Resumed, Reached, Fault, Faulted }
 
-# What a scrub did.
-pub struct ScrubReport
-    records: i64                # records whose every copy was read
-    repaired: i64               # copies queued for rewrite from a copy that verifies
-    lost: i64                   # records of which no copy verifies
+# The kind of the scrub cursor item, keyed (LOG_OBJECT, KIND_SCRUB, 0).
+pub const KIND_SCRUB: u8 = 11
 
-struct BadCopy
-    copy: i64
-    why: RecordFault
+# The cursor item's value, little-endian: where the walk is, then the
+# totals of the pass so far, then the cursor's tree key.
+const CURSOR_COPY_OFF: i64 = 0
+const CURSOR_TXG_OFF: i64 = 8
+const CURSOR_SINCE_OFF: i64 = 16
+const CURSOR_SPOT_OFF: i64 = 24         # u8 SpotKind
+const CURSOR_SPOT_ARG_OFF: i64 = 25     # the level, log block or chunk the spot names
+const CURSOR_VISITED_OFF: i64 = 33
+const CURSOR_BYTES_OFF: i64 = 41
+const CURSOR_REPAIRED_OFF: i64 = 49     # MIRROR_DEVICES u64s, one a device
+const CURSOR_LOST_OFF: i64 = 65
+const CURSOR_DAMAGED_OFF: i64 = 73
+const CURSOR_BITMAPS_OFF: i64 = 81
+const CURSOR_RESTARTS_OFF: i64 = 89
+const CURSOR_KEY_LEN_OFF: i64 = 97      # u16
+const CURSOR_KEY_OFF: i64 = 99
 
-# Read every copy of every record the tree's Extent items name, in key
-# order. Each copy that does not verify is reported to the device with
-# the bytes of one that does, or with none when no copy verifies, and the
-# repairs are written and flushed before it returns. Err when an Extent
-# item does not decode, a read fails outright or the flush fails.
-pub fn scrub_records<D: NodeStore + RootSink + RecordStore, A: Space>(
-    g: @&Groups<D, A>,
-) -> Result<ScrubReport, FileError>
-    var report: ScrubReport = ScrubReport { records: 0, repaired: 0, lost: 0 }
-    var from: Vec<u8> = vec_new<u8>()
+# A walk spot as the cursor item stores it.
+enum SpotKind: u8
+    Table = 0
+    KeyTable = 1
+    Root = 2
+    Node = 3
+    Item = 4
+    Log = 5
+    Bitmap = 6
+    End = 7
+
+# Why a scrub step could not run.
+pub enum ScrubError
+    ReadOnly                    # the pool takes no writes: no repair, and no cursor, can be kept
+    NoSpace                     # no room to reserve the cursor's or a damage record's nodes
+    Txg(TxgError)               # the cursor or a damage record could not be read or written
+    File(FileError)             # a damaged record could not be noted
+    Space(SpaceError)           # a block the states reach could not be held in its bitmap
+
+# What a scrub pass has done so far.
+pub struct ScrubTotals
+    visited: i64                # blocks visited: runs of the held states, and bitmaps
+    bytes: i64                  # the bytes of those blocks
+    repaired: [2]i64            # copies queued for rewrite, by device
+    lost: i64                   # nodes and log blocks no copy of which verifies
+    damaged: i64                # file records no copy of which verifies, noted as damage
+    bitmaps: i64                # chunk bitmaps rewritten, or given blocks they lacked
+    restarts: i64               # times a copy's walk began again: its spot was gone
+
+impl ScrubTotals
+    pub fn new() -> ScrubTotals
+        ScrubTotals {
+            visited: 0,
+            bytes: 0,
+            repaired: [0; 2],
+            lost: 0,
+            damaged: 0,
+            bitmaps: 0,
+            restarts: 0,
+        }
+
+    # Copies queued for rewrite on every device.
+    pub fn repaired_copies(self: @ScrubTotals) -> i64
+        var n: i64 = 0
+        for d in 0..MIRROR_DEVICES
+            n += self.repaired[d]
+        n
+
+    # True when the pass found nothing wrong: nothing repaired, lost or
+    # damaged, and no bitmap rewritten.
+    pub fn is_clean(self: @ScrubTotals) -> bool
+        self.repaired_copies() == 0 and self.lost == 0 and self.damaged == 0 and self.bitmaps == 0
+
+# What one scrub step did.
+pub struct ScrubStep
+    findings: Vec<Finding>      # each fault the step met, as pool_check names it
+    damaged: Vec<Damage>        # the records the step noted as damage
+    reached: Vec<Reached>       # the blocks the step visited
+    totals: ScrubTotals         # of the pass, this step included
+    done: bool                  # the pass ended with this step: the next starts another
+
+# Where a scrub is, as its cursor item holds it.
+struct Saved
+    cursor: WalkCursor
+    totals: ScrubTotals
+
+# Visit at most `budget` blocks of the scrub of the pool `g` holds, from
+# where the last step left off, verifying every copy and queuing the
+# repair of each that does not verify; the cursor and totals go in the
+# open group, the repairs out with its commit. ReadOnly for a pool that
+# takes no writes.
+pub fn scrub_step<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    budget: i64,
+) -> Result<ScrubStep, ScrubError>
+    if g.is_read_only()
+        return Err(ScrubError.ReadOnly)
+    reserve_item<D>(g)?
+    let key: [17]u8 = scrub_key()
+    var saved: Option<Saved> = None
+    match g.get(@key)
+        Ok(found) =>
+            match found
+                Some(value) => saved = saved_decode(value[0..value.len()])
+                None => pass
+        Err(why) => return Err(ScrubError.Txg(why))
+    var totals: ScrubTotals = ScrubTotals.new()
+    match @saved
+        Some(s) => totals = s.totals
+        None => pass
+    let walked: WalkStep = walk_step<D>(g, @saved, budget, @&totals)
+    for i in 0..walked.reached.len()
+        count_visit(g.space(), @walked.reached[i], @&totals)
+    var damaged: Vec<Damage> = vec_new<Damage>()
+    for i in 0..walked.faults.len()
+        heal<D>(g, @walked.faults[i], @&totals, @&damaged)?
+    renew_bitmaps<D>(g, @walked.findings, @&totals)?
+    let done: bool = walked.cursor.is_end()
+    if done
+        match g.remove(@key)
+            Ok(_) => pass
+            Err(why) => return Err(ScrubError.Txg(why))
+    else
+        let value: Vec<u8> = saved_encode(@walked.cursor, @totals)
+        match g.insert(@key, value[0..value.len()])
+            Ok(_) => pass
+            Err(why) => return Err(ScrubError.Txg(why))
+    Ok(ScrubStep {
+        findings: walked.findings,
+        damaged: damaged,
+        reached: walked.reached,
+        totals: totals,
+        done: done,
+    })
+
+# Step the scrub of `g` to the end of its pass, `budget` blocks a step:
+# what the steps found, together, the totals the last one ended with.
+pub fn scrub_pass<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    budget: i64,
+) -> Result<ScrubStep, ScrubError>
+    var findings: Vec<Finding> = vec_new<Finding>()
+    var damaged: Vec<Damage> = vec_new<Damage>()
+    var reached: Vec<Reached> = vec_new<Reached>()
     loop
-        let item: Item = match g.seek(from[0..from.len()])
-            Ok(found) =>
-                match found
-                    Some(it) => it
-                    None => break
-            Err(e) => return Err(FileError.Txg(e))
-        if is_extent_key(item.key[0..item.key.len()])
-            scrub_record(g, @item, @&report)?
-        from = item.key
-        from.push(0)
-    match g.device().flush()
-        Ok(_) => Ok(report)
-        Err(e) => Err(FileError.Store(e))
+        let step: ScrubStep = scrub_step<D>(g, budget)?
+        for f in step.findings
+            findings.push(f)
+        for d in step.damaged
+            damaged.push(d)
+        for r in step.reached
+            reached.push(r)
+        if step.done
+            return Ok(ScrubStep {
+                findings: findings,
+                damaged: damaged,
+                reached: reached,
+                totals: step.totals,
+                done: true,
+            })
 
-fn scrub_record<D: NodeStore + RootSink + RecordStore, A: Space>(
-    g: @&Groups<D, A>,
-    item: @Item,
-    report: @&ScrubReport,
-) -> Result<(), FileError>
-    if item.value.len() != EDGE_SIZE
-        return Err(FileError.Format(FormatError.BadLength(item.value.len() as u32)))
-    let edge: Edge = match edge_decode(item.value[0..EDGE_SIZE])
-        Ok(e) => e
-        Err(why) => return Err(FileError.Format(why))
+# The key of the scrub cursor item.
+pub fn scrub_key() -> [17]u8
+    link_key(LOG_OBJECT, KIND_SCRUB, 0)
+
+# One step of a walk of the states `g` holds now, continued from `saved`.
+fn walk_step<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    saved: @Option<Saved>,
+    budget: i64,
+    totals: @&ScrubTotals,
+) -> WalkStep
+    let devs: [D] = g.device().all()
+    let newest: Uberblock = g.device().newest()
+    let map: ChunkMap = g.device().chunk_map()
+    let chunk_blocks: i64 = g.space().chunk_blocks
+    let space: Option<@Sealer> = g.space().opener()
+    let nodes: Option<@Sealer> = g.tree().sealer()
+    let states: Vec<Uberblock> = held_states<D>(devs, @newest)
+    var walk: PoolWalk<D> = PoolWalk.new(devs, map, states, chunk_blocks, nodes, space)
+    walk.verify_log_copies()
+    match saved
+        Some(s) =>
+            match walk.resume(@s.cursor)
+                Ok(how) =>
+                    match how
+                        Resumed.Continued => pass
+                        Resumed.Restarted =>
+                            totals.restarts += 1
+                Err(_) =>
+                    totals.restarts += 1
+        None => pass
+    walk.step(budget)
+
+# Count a block the walk visited, and its bytes.
+fn count_visit(space: @PoolSpace, seen: @Reached, totals: @&ScrubTotals)
+    totals.visited += 1
+    match *seen
+        Reached.Run(_, run) =>
+            totals.bytes += run.count * BLOCK_SIZE
+        Reached.Bitmap(_, c) =>
+            if c < space.bitmaps.len()
+                totals.bytes += space.bitmaps[c].page_count() * BLOCK_SIZE
+
+# The device copy `copy` of the block at `at` lies on.
+fn device_of(map: @ChunkMap, copy: i64, at: Laddr) -> Option<i64>
+    let stripe: Stripe = map.place(copy, at)?
+    let d: i64 = device_index(stripe.device)?
+    if d >= MIRROR_DEVICES
+        return None
+    Some(d)
+
+# Count a copy queued for rewrite against its device.
+fn count_repair(map: @ChunkMap, copy: i64, at: Laddr, totals: @&ScrubTotals)
+    match device_of(map, copy, at)
+        Some(d) =>
+            totals.repaired[d] += 1
+        None => pass
+
+# Check the faulted copy again and queue its rewrite from another copy
+# that verifies; with none, a record is noted as damage and anything else
+# counted lost.
+fn heal<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    fault: @Fault,
+    totals: @&ScrubTotals,
+    damaged: @&Vec<Damage>,
+) -> Result<(), ScrubError>
+    match fault.block
+        Faulted.Node(edge) => heal_node<D>(g, fault.copy, @edge, totals)
+        Faulted.Record(edge, key) => heal_record<D>(g, fault.copy, @edge, key, totals, damaged)?
+        Faulted.Log(at, want) => heal_log<D>(g, fault.copy, at, @want, totals)
+    Ok(())
+
+fn heal_node<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    copy: i64,
+    edge: @Edge,
+    totals: @&ScrubTotals,
+)
+    let at: Laddr = edge.hint.at
+    let keys: Option<@Sealer> = g.tree().sealer()
+    let dev: @&PoolDevices<D> = g.device()
+    let why: NodeFault = match read_verified(dev, copy, edge, POOL_TREE, keys)
+        Ok(_) => return
+        Err(fault) => fault
+    for c in 0..dev.node_copies(at)
+        if c == copy
+            continue
+        match read_verified(dev, c, edge, POOL_TREE, keys)
+            Ok(node) =>
+                dev.node_copy_failed(copy, at, why, Some(node.bytes()))
+                count_repair(@dev.map, copy, at, totals)
+                return
+            Err(_) => pass
+    dev.node_copy_failed(copy, at, why, None)
+    totals.lost += 1
+
+fn heal_record<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    copy: i64,
+    edge: @Edge,
+    key: [17]u8,
+    totals: @&ScrubTotals,
+    damaged: @&Vec<Damage>,
+) -> Result<(), ScrubError>
     let stored_len: i64 = edge.want.stored_len as i64
     match record_check(@edge.want, stored_len, MAX_RECORD_SIZE)
         Ok(_) => pass
-        Err(why) => return Err(FileError.Format(why))
+        Err(_) => return Ok(())
     let at: Laddr = edge.hint.at
-    var buf: Vec<u8> = vec_zeroed<u8>(record_blocks(@edge.want) as i64 * BLOCK_SIZE)
-    let blocks: [u8] = buf[0..buf.len()]
-    var good: Vec<u8> = vec_new<u8>()
-    var bad: Vec<BadCopy> = vec_new<BadCopy>()
-    let dev: @&D = g.device()
+    let len: i64 = record_blocks(@edge.want) as i64 * BLOCK_SIZE
+    var mine: Vec<u8> = vec_zeroed<u8>(len)
+    var other: Vec<u8> = vec_zeroed<u8>(len)
+    let held: [u8] = mine[0..len]
+    let good: [u8] = other[0..len]
+    let dev: @&PoolDevices<D> = g.device()
+    var failed: Vec<FailedRecord> = vec_new<FailedRecord>()
+    let fault: RecordFault = match record_fault<D>(dev, copy, edge, held)?
+        Some(f) => f
+        None => return Ok(())
+    failed.push(FailedRecord { copy: copy, why: fault })
     for c in 0..dev.record_copies(at)
-        match record_copy_fault(dev, c, at, @edge.want, blocks, blocks[0..stored_len])?
-            Some(why) => bad.push(BadCopy { copy: c, why: why })
+        if c == copy
+            continue
+        match record_fault<D>(dev, c, edge, good)?
+            Some(f) => failed.push(FailedRecord { copy: c, why: f })
             None =>
-                if good.len() == 0
-                    good.push_span(blocks)
-    report.records += 1
-    if bad.len() == 0
-        return Ok(())
-    if good.len() == 0
-        report.lost += 1
-        for i in 0..bad.len()
-            dev.record_copy_failed(bad[i].copy, at, bad[i].why, None)
-        return Ok(())
-    for i in 0..bad.len()
-        dev.record_copy_failed(bad[i].copy, at, bad[i].why, Some(good[0..good.len()]))
-    report.repaired += bad.len()
+                dev.record_copy_failed(copy, at, fault, Some(good))
+                count_repair(@dev.map, copy, at, totals)
+                return Ok(())
+    dev.record_copy_failed(copy, at, fault, None)
+    let extent: ExtentKey = match extent_key_decode(@key)
+        Ok(k) => k
+        Err(_) => return Ok(())
+    let noted: [25]u8 = damage_key(extent.ino, extent.index)
+    match g.get(@noted)
+        Ok(found) =>
+            if found.is_some()
+                return Ok(())
+        Err(why) => return Err(ScrubError.Txg(why))
+    let inode: Inode = match file_stat(g, extent.ino)
+        Ok(node) => node
+        Err(why) => return Err(ScrubError.File(why))
+    let r: i64 = inode.record_size as i64
+    reserve_item<D>(g)?
+    match record_lost(g, extent.ino, edge, extent.index, r, lost_why(@failed))
+        Ok(lost) =>
+            damaged.push(lost)
+            totals.damaged += 1
+            Ok(())
+        Err(why) => Err(ScrubError.File(why))
+
+# Reserve the nodes one more tree item dirties, the cursor or a damage
+# record, before it is written: NoSpace, holding nothing, without room.
+fn reserve_item<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+) -> Result<(), ScrubError>
+    match g.reserve(groups_reserve(g).meta(TreeChanges.of(1, 0)))
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                TxgError.NoSpace => Err(ScrubError.NoSpace)
+                _ => Err(ScrubError.Txg(why))
+
+# Why copy `copy` of the record `edge` names, read into `blocks`, is not
+# believed; None when it hashes to its Ref.
+fn record_fault<D: LabelDevice + NodeStore>(
+    dev: @&PoolDevices<D>,
+    copy: i64,
+    edge: @Edge,
+    blocks: [u8],
+) -> Result<Option<RecordFault>, ScrubError>
+    let stored: [u8] = blocks[0..edge.want.stored_len as i64]
+    match record_copy_fault(dev, copy, edge.hint.at, @edge.want, blocks, stored)
+        Ok(found) => Ok(found)
+        Err(why) => Err(ScrubError.File(why))
+
+fn heal_log<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    copy: i64,
+    at: Laddr,
+    want: @Hash256,
+    totals: @&ScrubTotals,
+)
+    let dev: @&PoolDevices<D> = g.device()
+    match dev.log_copy_heal(copy, at, want)
+        CopyHeal.Sound => pass
+        CopyHeal.Queued => count_repair(@dev.map, copy, at, totals)
+        CopyHeal.Lost =>
+            totals.lost += 1
+
+# Rewrite each chunk bitmap a copy of which does not load, and give each
+# that lacks a block the held states reach the blocks it lacks.
+fn renew_bitmaps<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    findings: @Vec<Finding>,
+    totals: @&ScrubTotals,
+) -> Result<(), ScrubError>
+    var done: Vec<i64> = vec_new<i64>()
+    for i in 0..findings.len()
+        match bitmap_fix(@findings[i])
+            Some(fix) =>
+                if not chunk_listed(@done, fix.chunk)
+                    done.push(fix.chunk)
+                    if fix.hold
+                        hold_reached<D>(g, fix.chunk)?
+                    else
+                        g.space().renew_bitmap(fix.chunk)
+                    totals.bitmaps += 1
+            None => pass
     Ok(())
+
+# How a chunk's bitmap is mended: given the blocks it lacks (`hold`), or
+# written again.
+struct BitmapFix
+    chunk: i64
+    hold: bool
+
+# The mending a finding calls for; None for one about no bitmap, or about
+# a bitmap that only holds more than the states reach.
+fn bitmap_fix(f: @Finding) -> Option<BitmapFix>
+    match *f
+        Finding.BitmapUnreadable(_, c, _) => Some(BitmapFix { chunk: c, hold: false })
+        Finding.Bitmap(_, c, why) =>
+            match why
+                SpaceError.Leaked(_) => None
+                SpaceError.Unrecorded(_) => Some(BitmapFix { chunk: c, hold: true })
+                _ => Some(BitmapFix { chunk: c, hold: false })
+        _ => None
+
+fn chunk_listed(done: @Vec<i64>, c: i64) -> bool
+    for i in 0..done.len()
+        if done[i] == c
+            return true
+    false
+
+# Hold in chunk `c`'s bitmap every run the held states reach there, each
+# state read from the first copy all of which verifies. A state no copy of
+# which verifies whole names runs no copy can be believed about; its
+# faults are the walk's findings.
+fn hold_reached<D: LabelDevice + NodeStore>(
+    g: @&Groups<PoolDevices<D>, PoolSpace>,
+    c: i64,
+) -> Result<(), ScrubError>
+    let devs: [D] = g.device().all()
+    let newest: Uberblock = g.device().newest()
+    let map: ChunkMap = g.device().chunk_map()
+    let keys: Option<@Sealer> = g.tree().sealer()
+    let start: i64 = g.space().chunk_start(c)
+    let end: i64 = start + g.space().chunk_blocks
+    let states: Vec<Uberblock> = held_states<D>(devs, @newest)
+    for s in 0..states.len()
+        let runs: StateRuns = match runs_of<D>(devs, @map, @states[s], keys)
+            Ok(r) => r
+            Err(_) => continue
+        for run in runs.held.runs
+            if run.start >= start and run.start < end
+                match g.space().hold(Laddr { block: run.start as u64 }, run.count as u64)
+                    Ok(_) => pass
+                    Err(why) => return Err(ScrubError.Space(why))
+    Ok(())
+
+# The cursor item's value for `cursor` and `totals`.
+fn saved_encode(cursor: @WalkCursor, totals: @ScrubTotals) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(CURSOR_KEY_OFF + cursor.key.len())
+    saved_write(out[0..out.len()], cursor, totals)
+    out
+
+# Write the cursor item's value into `bytes`, CURSOR_KEY_OFF and the key's
+# length long.
+fn saved_write(bytes: [u8], cursor: @WalkCursor, totals: @ScrubTotals)
+    let key_len: i64 = cursor.key.len()
+    var kind: SpotKind = SpotKind.End
+    var arg: u64 = 0
+    match cursor.spot
+        Spot.Table => kind = SpotKind.Table
+        Spot.KeyTable => kind = SpotKind.KeyTable
+        Spot.Root => kind = SpotKind.Root
+        Spot.Node(level) =>
+            kind = SpotKind.Node
+            arg = level as u64
+        Spot.Item => kind = SpotKind.Item
+        Spot.Log(i) =>
+            kind = SpotKind.Log
+            arg = i as u64
+        Spot.Bitmap(c) =>
+            kind = SpotKind.Bitmap
+            arg = c as u64
+        Spot.End => kind = SpotKind.End
+    endian_write_u64_le(bytes, CURSOR_COPY_OFF, cursor.copy as u64)
+    endian_write_u64_le(bytes, CURSOR_TXG_OFF, cursor.txg)
+    endian_write_u64_le(bytes, CURSOR_SINCE_OFF, cursor.since)
+    bytes[CURSOR_SPOT_OFF] = kind as u8
+    endian_write_u64_le(bytes, CURSOR_SPOT_ARG_OFF, arg)
+    endian_write_u64_le(bytes, CURSOR_VISITED_OFF, totals.visited as u64)
+    endian_write_u64_le(bytes, CURSOR_BYTES_OFF, totals.bytes as u64)
+    for d in 0..MIRROR_DEVICES
+        endian_write_u64_le(bytes, CURSOR_REPAIRED_OFF + d * 8, totals.repaired[d] as u64)
+    endian_write_u64_le(bytes, CURSOR_LOST_OFF, totals.lost as u64)
+    endian_write_u64_le(bytes, CURSOR_DAMAGED_OFF, totals.damaged as u64)
+    endian_write_u64_le(bytes, CURSOR_BITMAPS_OFF, totals.bitmaps as u64)
+    endian_write_u64_le(bytes, CURSOR_RESTARTS_OFF, totals.restarts as u64)
+    endian_write_u16_le(bytes, CURSOR_KEY_LEN_OFF, key_len as u16)
+    for i in 0..key_len
+        bytes[CURSOR_KEY_OFF + i] = cursor.key[i]
+
+# The cursor and totals a cursor item's value holds; None for one that
+# does not decode, which a scrub takes as no cursor: it starts a pass.
+fn saved_decode(value: [u8]) -> Option<Saved>
+    if not format_fits(value, 0, CURSOR_KEY_OFF)
+        return None
+    let key_len: i64 = endian_read_u16_le(value, CURSOR_KEY_LEN_OFF) as i64
+    if value.len != CURSOR_KEY_OFF + key_len
+        return None
+    let arg: u64 = endian_read_u64_le(value, CURSOR_SPOT_ARG_OFF)
+    let kind: SpotKind = SpotKind.from(value[CURSOR_SPOT_OFF])?
+    let spot: Spot = match kind
+        SpotKind.Table => Spot.Table
+        SpotKind.KeyTable => Spot.KeyTable
+        SpotKind.Root => Spot.Root
+        SpotKind.Node =>
+            if arg > 255
+                return None
+            Spot.Node(arg as u8)
+        SpotKind.Item => Spot.Item
+        SpotKind.Log => Spot.Log(arg as i64)
+        SpotKind.Bitmap => Spot.Bitmap(arg as i64)
+        SpotKind.End => Spot.End
+    var key: Vec<u8> = vec_new<u8>()
+    key.push_span(value[CURSOR_KEY_OFF..CURSOR_KEY_OFF + key_len])
+    var totals: ScrubTotals = ScrubTotals.new()
+    totals.visited = endian_read_u64_le(value, CURSOR_VISITED_OFF) as i64
+    totals.bytes = endian_read_u64_le(value, CURSOR_BYTES_OFF) as i64
+    for d in 0..MIRROR_DEVICES
+        totals.repaired[d] = endian_read_u64_le(value, CURSOR_REPAIRED_OFF + d * 8) as i64
+    totals.lost = endian_read_u64_le(value, CURSOR_LOST_OFF) as i64
+    totals.damaged = endian_read_u64_le(value, CURSOR_DAMAGED_OFF) as i64
+    totals.bitmaps = endian_read_u64_le(value, CURSOR_BITMAPS_OFF) as i64
+    totals.restarts = endian_read_u64_le(value, CURSOR_RESTARTS_OFF) as i64
+    let cursor: WalkCursor = WalkCursor {
+        copy: endian_read_u64_le(value, CURSOR_COPY_OFF) as i64,
+        txg: endian_read_u64_le(value, CURSOR_TXG_OFF),
+        since: endian_read_u64_le(value, CURSOR_SINCE_OFF),
+        spot: spot,
+        key: key,
+    }
+    Some(Saved { cursor: cursor, totals: totals })
