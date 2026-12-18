@@ -14,7 +14,11 @@
 #   4. mounts /sys/net/dns and answers its reads (dns_sys.ritz) from the
 #      resolver's status, between client requests;
 #   5. between requests, follows the DHCP lease: when the lease names other
-#      DNS servers, they become the default servers, with no restart.
+#      DNS servers, they become the default servers, with no restart;
+#   6. lists netd's exchange in the same wait, and exits EXIT_NETD_GONE
+#      when it is retired (netd restarted, or replaced by svcd's), before
+#      a client's query touches the unmapped exchange. The supervisor
+#      starts it again at once, outside the crash budget.
 #
 # A client's profile comes from the grant word the kernel stamped on its
 # ATTACH, never from the client. A client resolvd cannot serve (no free
@@ -56,6 +60,7 @@ import dns.transport { Clock, Random }
 import libnet.attach { Attached, link_mtu, net_addr_snapshot, net_attach, take_pending_inbox }
 import libnet.dns_transport { HarlandTcpTransport, HarlandTransport, init_exchange }
 import libnet.records { lease_dns_servers }
+import libnet.session { Session }
 import libnet.resolver_channel {
     notify_data, release, resolver_serve, shm_map, slot_copy,
     wait_events,
@@ -78,6 +83,10 @@ const FIRST_BACKOFF_MS: i64 = 250
 const EXIT_OK: i32 = 0
 const EXIT_NO_SERVICE: i32 = 1
 const EXIT_NO_RANDOM: i32 = 2
+const EXIT_NETD_GONE: i32 = 3            # netd's exchange was retired: attach again
+
+# The clients one wait lists, beside netd's exchange.
+const MAX_CLIENTS: i64 = WAIT_SOURCE_CAP as i64 - 1
 
 # =============================================================================
 # The resolver's clock and randomness
@@ -148,10 +157,12 @@ struct Client
     grant: u32                  # the kernel's grant word: profile and admin right
     served: u64                 # the seq of the last request answered
 
-# The service: the resolver core, its clients (at most WAIT_SOURCE_CAP, so
-# one wait lists them all) and the lease it follows.
+# The service: the resolver core, its clients (at most MAX_CLIENTS, so one
+# wait lists them all and netd's exchange) and the lease it follows.
 struct Resolvd
     core: Resolver<HarlandTransport, HarlandTcpTransport, HarlandClock, HarlandRandom>
+    netd: Session               # the exchange the core's transports use
+    netd_gone: bool             # a wait reported that exchange retired
     clients: Vec<Client>
     watch: LeaseWatch
     follows_lease: bool         # the file names no [default] servers
@@ -165,6 +176,8 @@ fn resolvd_new(attached: @Attached, file: ResolveFile) -> Resolvd
         file.config())
     var service = Resolvd {
         core: core,
+        netd: attached.session,
+        netd_gone: false,
         clients: vec_new<Client>(),
         watch: lease_watch_new(),
         follows_lease: file.uses_dhcp(),
@@ -211,7 +224,7 @@ impl Resolvd
     # Take the exchange an ATTACH record names. One that cannot be mapped,
     # or one over the limit, is released, which the client sees as Closed.
     fn attach(self: @&Resolvd, event: WaitEvent)
-        if self.clients.len >= WAIT_SOURCE_CAP as i64
+        if self.clients.len >= MAX_CLIENTS
             release(event.handle)
             return
         match shm_map(event.handle)
@@ -230,9 +243,12 @@ impl Resolvd
                 self.clients.remove(i)
                 return
 
-    # Take one record: a new client, a /sys read, a closed client.
+    # Take one record: netd's exchange retired, a new client, a /sys read,
+    # a closed client.
     fn take_event(self: @&Resolvd, event: WaitEvent)
-        if (event.bits & EVENT_ATTACH) != 0
+        if self.netd.retired_by(event)
+            self.netd_gone = true
+        else if (event.bits & EVENT_ATTACH) != 0
             self.attach(event)
         else if (event.bits & EVENT_SYS) != 0
             self.serve_sys(event.handle)
@@ -254,11 +270,13 @@ impl Resolvd
                 dns_sys_serve(page, @status)
             Err(_) => pass
 
-    # The wait sources for every client, into `sources`; their count.
+    # The wait sources for every client and netd's exchange, into
+    # `sources`; their count.
     fn sources(self: @Resolvd, sources: @&[WAIT_SOURCE_CAP]WaitSource) -> i64
         for i in 0..self.clients.len
             sources[i] = WaitSource.of(self.clients[i].handle, EVENT_DATA)
-        self.clients.len
+        sources[self.clients.len] = self.netd.gone_source()
+        self.clients.len + 1
 
     # The reply to a request `body` from a client holding `grant`.
     fn reply_for(self: @&Resolvd, grant: u32, body: Vec<u8>) -> Vec<u8>
@@ -294,7 +312,7 @@ impl Resolvd
 
     # The loop: wait for a client or the lease poll, take the records,
     # answer every client with a new request, follow the lease. Returns
-    # only when a wait fails.
+    # when a wait fails, or EXIT_NETD_GONE once netd's exchange is retired.
     fn run(self: @&Resolvd) -> i32
         self.follow_lease()
         var sources: [WAIT_SOURCE_CAP]WaitSource
@@ -312,6 +330,9 @@ impl Resolvd
                 match take_pending_inbox()
                     Some(event) => self.take_event(event)
                     None => break
+            if self.netd_gone
+                print("[resolvd] netd's exchange was retired: attaching again\n")
+                return EXIT_NETD_GONE
             for i in 0..self.clients.len
                 self.serve_client(i)
             self.follow_lease()
@@ -340,7 +361,8 @@ fn run_service() -> Result<i32, Errno>
     var child: Child = cmd.spawn()?
     child.wait()
 
-# `resolvd`: run the service, and run it again after a failure.
+# `resolvd`: run the service, run it again at once when netd's exchange
+# was retired, and after a failure up to RESTARTS times.
 fn supervise() -> i32
     var backoff: i64 = FIRST_BACKOFF_MS
     var restarts: i64 = 0
@@ -349,6 +371,8 @@ fn supervise() -> i32
             Ok(code) =>
                 if code == EXIT_OK
                     return EXIT_OK
+                if code == EXIT_NETD_GONE
+                    continue
                 print("[resolvd] the service exited with {code}\n")
             Err(e) =>
                 print("[resolvd] the service did not start: {e.message()}\n")

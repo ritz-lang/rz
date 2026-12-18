@@ -49,6 +49,11 @@ pub fn park_notice(r: i64, out_count: u32, event: WaitEvent) -> ParkNotice
         return ParkNotice.Inbox(event)
     ParkNotice.Woke
 
+# True when `event` retires the exchange on `handle`: the service or the
+# driver behind it exited, so the exchange will not answer again.
+pub fn exchange_retired(handle: u64, event: WaitEvent) -> bool
+    event.handle == handle and (event.bits & SERVICE_GONE) != 0
+
 # Which attach step failed, and why.
 pub enum SessionError
     NetAttach(Errno)                 # no service, or no exchange left
@@ -71,14 +76,19 @@ pub struct Session
 
 [[target_os = "harland"]]
 impl Session
-    # NetAttach then ShmMap. Nothing is published either way.
+    # NetAttach then ShmMap. Nothing is published either way. A map that
+    # fails gives the exchange back: the kernel answers a process still
+    # holding one Exist on every later attach.
     pub fn attach() -> Result<Session, SessionError>
-        let handle: u64 = match net_exchange()
-            Ok(cap) => cap.packed()
+        let cap: CapHandle = match net_exchange()
+            Ok(c) => c
             Err(e) => return Err(SessionError.NetAttach(e))
+        let handle: u64 = cap.packed()
         let region: u64 = match shm_map_handle(handle)
             Ok(addr) => addr
-            Err(e) => return Err(SessionError.ShmMap(e))
+            Err(e) =>
+                let _ = cap.revoke()
+                return Err(SessionError.ShmMap(e))
         Ok(Session { handle: handle, region: region })
 
     # Post DATA for `published` new requests (NetExchange.take_published);
@@ -89,6 +99,17 @@ impl Session
             match shm_notify(self.handle, EVENT_DATA)
                 Ok(_) => pass
                 Err(_) => pass
+
+    # A source for a wait over other handles that reports only this
+    # exchange's retirement: its mask asks for no user bit, and the kernel
+    # copies the close bits whatever the mask. `retired_by` reads the record.
+    pub fn gone_source(self: @Session) -> WaitSource
+        WaitSource.of(self.handle, 0)
+
+    # True when `event`, from a wait listing gone_source, retires this
+    # exchange.
+    pub fn retired_by(self: @Session, event: WaitEvent) -> bool
+        exchange_retired(self.handle, event)
 
     # Drop this process's handle. The next NetAttach can open a new exchange;
     # until then a second attach is Errno.Exist while this handle is held.

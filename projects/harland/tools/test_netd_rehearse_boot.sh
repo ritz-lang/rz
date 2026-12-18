@@ -70,13 +70,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-files=()
-for m in "$MANIFESTS"/*.toml; do
-    files+=(--file "$m:/etc/services/$(basename "$m")")
-done
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
+    --services "$MANIFESTS" --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
