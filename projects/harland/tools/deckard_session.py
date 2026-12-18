@@ -465,13 +465,15 @@ def boot_and_check(log_path: str, timeout: float, qemu: list[str], checks) -> in
                 return 1
             time.sleep(1.0)          # let the lease line and its prompt redraw land
 
-            def run(command: str, what: str, check) -> list[str]:
-                """Type `command`, check what it printed; returns those lines."""
+            def run(command: str, what: str, check, wait: float | None = None) -> list[str]:
+                """Type `command`, check what it printed; returns those lines.
+                `wait` overrides the boot's timeout for a long command."""
                 nonlocal rc
+                limit = timeout if wait is None else wait
                 con.type_line(command)
-                out = con.expect(PROMPT, timeout)
+                out = con.expect(PROMPT, limit)
                 if out is None:
-                    print(f"FAIL: `{command}`: no prompt afterwards within {timeout:.0f}s")
+                    print(f"FAIL: `{command}`: no prompt afterwards within {limit:.0f}s")
                     rc = 1
                     return []
                 lines = _listing(_lines(out[: -len(PROMPT)]))
