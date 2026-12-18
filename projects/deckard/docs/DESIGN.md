@@ -31,7 +31,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | worktree | `lib/checkout.ritz`, `lib/checkout_plan.ritz`, `lib/pathsafe.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
 | remote | `lib/remote/refspec.ritz`, `remote.ritz` | refspecs (`+`, globs), `[remote]` and `[branch]` config, the URL forms git reports | `lib/config`, `lib/refs` |
-| transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `daemon.ritz`, `daemon_url.ritz`, `pipe.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `resolve.ritz`, `connect.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, one ssh command per service, or one git daemon connection per service (upload-pack v2, receive-pack v0); the stream a service keeps open, and the answer readers all share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
+| transport | `lib/transport/remote.ritz`, `http.ritz`, `ssh.ritz`, `ssh_url.ritz`, `daemon.ritz`, `daemon_url.ritz`, `pipe.ritz`, `answer.ritz`, `error.ritz`, `options.ritz`, `dial.ritz`, `resolve.ritz`, `connect.ritz`, `harland_connect.ritz`, `ssh_exec.ritz`, `credential.ritz`, `sink.ritz` | a remote over the transport its URL names: smart-HTTP round trips over http or https, one ssh command per service, or one git daemon connection per service (upload-pack v2, receive-pack v0); the stream a service keeps open, and the answer readers all share; the platform's lookup and connect; the Authorization a request carries; the pack's receiver | `lib/proto`, `projects/http` (grab's client, `http.tls`), `projects/dns`, `projects/ssh` (`ssh.linux.exec`) |
 | commands | `src/cli.ritz`, `src/main.ritz`, `src/main_harland.ritz`, `src/cmd_*.ritz`, `src/remote_fetch.ritz` | argv, wiring, exit codes; each platform's entry hands the network commands its connections | `lib/*`, ssh #5136 |
 
 A file that outgrows one job splits along a named seam (S-ORG-3); the table's
@@ -378,9 +378,12 @@ channel each, kept open for the remote's life (`ssh.linux.exec`: ssh_config,
 known_hosts, the agent and key files, as `ssh` reaches a host). Requests
 are the bytes the HTTP driver posts; answers go through the same readers
 (`answer.ritz`). GIT_SSH_COMMAND or `core.sshCommand` is read with ssh's own
-grammar (`-i`, `-p`, `-o`, `-F`, `-l`). When ssh fails it says why on
-stderr and the command ends as git's does, with "Could not read from remote
-repository". Its tests are twins against git through a throwaway sshd on
+grammar (`-i`, `-p`, `-o`, `-F`, `-l`). When ssh fails to start the
+command it says why on stderr and the command ends as git's does, with
+"Could not read from remote repository"; when the channel fails later, the
+fatal message is ssh's reason, which the connection keeps (`ssh_exec.ritz`,
+shared by Linux's `ssh.linux.exec` and Harland's `ssh.harland.exec`) and
+the `Connector`'s `failure` hands the pipe. Its tests are twins against git through a throwaway sshd on
 127.0.0.1 (`test/support/sshd.ritz`). The git daemon driver takes
 `git://host[:port]/path` (`daemon_url.ritz`: port 9418 by default, the path
 percent-decoded and `/~user` home-relative as git reads it, control bytes

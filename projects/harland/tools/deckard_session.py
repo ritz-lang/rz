@@ -412,8 +412,20 @@ def main(argv: list[str]) -> int:
     log_path, timeout = argv[0], float(argv[1])
     ports = tuple(int(port) for port in argv[2:7])
     bare, src = argv[7], argv[8]
-    qemu = argv[10:]
 
+    def checks(run, verdict, work: str) -> None:
+        deckard_checks(run, verdict, ports, bare, src, work)
+        secret_only_where_typed(verdict, log_path)
+
+    return boot_and_check(log_path, timeout, argv[10:], checks)
+
+
+def boot_and_check(log_path: str, timeout: float, qemu: list[str], checks) -> int:
+    """Boot `qemu` with COM1 on a socket, wait for rzsh and netd's lease,
+    then call `checks(run, verdict, work)`: `run` types a command and checks
+    its output, `verdict` reports a host-side check, `work` is a scratch
+    directory. Ends with `exit` and the VM's power-off. 0 when every check
+    passed, 1 otherwise, 3 when QEMU could not be started."""
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
     sock_dir = tempfile.mkdtemp(prefix="rz_deckard_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
@@ -471,9 +483,7 @@ def main(argv: list[str]) -> int:
                 nonlocal rc
                 rc |= _ok(cond, what, detail.encode())
 
-            deckard_checks(run, verdict, ports, bare, src, work)
-
-            secret_only_where_typed(verdict, log_path)
+            checks(run, verdict, work)
             con.type_line("exit")
             tail = con.drain(timeout)
             try:

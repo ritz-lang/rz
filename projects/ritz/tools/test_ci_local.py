@@ -1098,6 +1098,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_grab_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_deckard_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_deckard_ssh_boot.sh",
         'STAGES=install,reboot,storm KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
         "SKIP_BUILD=1 bash projects/harland/tools/test_lx_linux_boot.sh vmx",
         'STAGES=install,net,prism KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-net" '
@@ -2184,10 +2186,11 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     Alpine under lx split into two VMX steps, an SVM runner step and the
     release tier's every-stage SVM step #6643, and the Tier-1 boot split
     into a native, a grub and a grub-reboot step #6757, jamz-window
-    playing that playlist from its window on Prism #6617, and the suites'
-    boot run as two shards #6724)."""
+    playing that playlist from its window on Prism #6617, the suites'
+    boot run as two shards #6724, and /bin/deckard cloning, fetching and
+    pushing over ssh #6632)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 71, names
+    assert len(names) == 72, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

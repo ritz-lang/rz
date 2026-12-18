@@ -9,12 +9,10 @@
 # with no agent. A Harland process has no sockets, so only the Harland
 # binary links this module.
 
-import ritzlib.argspec { ArgSpec, ParsedArgs }
-import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.span { Span }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import http.stream { Stream, StreamError }
@@ -22,37 +20,30 @@ import http.tls { TlsConn, Trust, secure_conn }
 
 import http.netd { NetdStream, netd_connect }
 import libnet.resolve_client { lookup_host }
-import ssh.cli { Invocation, ssh_spec }
-import ssh.exec { EnvVar, ExecError }
 import ssh.harland.exec { ExecChannel, exec_open }
 
 import lib.transport.dial { ConnectError, Connector, Endpoint }
+import lib.transport.ssh_exec { ExecStream, exec_stream }
 
 # One connection: the stream itself for http and git://, TLS over it for
 # https, or the stdin and stdout of a command run over ssh.
 pub enum HarlandConn
     Plain(NetdStream)
     Secure(TlsConn<NetdStream>)
-    Exec(ExecChannel)
+    Exec(ExecStream<ExecChannel>)
 
 impl Stream for HarlandConn
     fn read(self: @&HarlandConn, buf: [u8]) -> Result<i64, StreamError>
         match @&*self
             Plain(tcp) => tcp.read(buf)
             Secure(tls) => tls.read(buf)
-            Exec(channel) =>
-                match channel.read(buf)
-                    Ok(n) => Ok(n)
-                    Err(e) => Err(exec_stream_error(e))
+            Exec(command) => command.read(buf)
 
     fn write_all(self: @&HarlandConn, data: [u8]) -> Result<(), StreamError>
         match @&*self
             Plain(tcp) => tcp.write_all(data)
             Secure(tls) => tls.write_all(data)
-            Exec(channel) =>
-                match channel.write_all(data)
-                    Ok(_) => Ok(())
-                    Err(e) => Err(exec_stream_error(e))
+            Exec(command) => command.write_all(data)
 
 # The Harland lookup and connect.
 pub fn harland_connector() -> Connector<HarlandConn>
@@ -60,46 +51,29 @@ pub fn harland_connector() -> Connector<HarlandConn>
         lookup: lookup_host,
         dial: connect_harland,
         exec: exec_harland,
-        finish: finish_harland
+        finish: finish_harland,
+        failure: failure_harland
     }
-
-fn exec_stream_error(e: ExecError) -> StreamError
-    match e
-        Lost => StreamError.Closed
-        _ => StreamError.Failed(Errno.Io)
 
 # `command` on the host the ssh command line `args` names, run as `ssh`
 # would on Harland: its configuration, known hosts and key files. The
 # reason, in ssh's words, when it cannot.
 pub fn exec_harland(args: Span<StrView>, command: StrView, v2: bool) -> Result<HarlandConn, String>
-    let spec: ArgSpec = ssh_spec()
-    let parsed: ParsedArgs = match spec.parse(args)
-        Ok(found) => found
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "bad ssh command at '{e.dashes}{e.text}'")
-            return Err(why)
-    let inv: Invocation = match Invocation.from_args(@parsed)
-        Ok(found) => found
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "bad ssh command: {e.describe().as_view()}")
-            return Err(why)
-    var env: Vec<EnvVar> = vec_new<EnvVar>()
-    if v2
-        env.push(EnvVar { name: "GIT_PROTOCOL", value: "version=2" })
-    match exec_open(@inv, command, span_from_vec<EnvVar>(@env))
-        Ok(channel) => Ok(HarlandConn.Exec(channel))
-        Err(e) => Err(e.describe())
+    let started: ExecStream<ExecChannel> = exec_stream<ExecChannel>(args, command, v2, exec_open)?
+    Ok(HarlandConn.Exec(started))
 
 # End the command's input and wait for it to exit.
 pub fn finish_harland(conn: @&HarlandConn) -> Result<(), String>
     match @&*conn
-        Exec(channel) =>
-            match channel.finish()
-                Ok(_) => Ok(())
-                Err(e) => Err(e.describe())
+        Exec(command) => command.finish()
         _ => Ok(())
+
+# Why `conn`'s last read or write failed, when ssh said more than its
+# StreamError does.
+fn failure_harland(conn: @HarlandConn) -> Option<String>
+    match @*conn
+        Exec(command) => command.failure()
+        _ => None
 
 # A connection to the first of `at`'s addresses to answer, wrapped in TLS
 # when `at` is https. One ServiceGone re-attaches to netd and tries the
