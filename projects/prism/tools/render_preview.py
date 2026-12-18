@@ -5,7 +5,7 @@ Two renderers live here:
 
   * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
     pixel for pixel: the geometry and colours are read from the Ritz sources
-    (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs rasterized by
+    (``src/session/tile.ritz``, ``desk_paint.ritz``) and the glyphs rasterized by
     angelo's ``mono-face`` tool, the face prism paints. It needs only the
     standard library and the workspace's ``rz``, and writes
     ``output/session_preview.ppm`` and ``.png``.
@@ -75,13 +75,13 @@ def mono_face(px):
 class Session:
     """The geometry and glyphs of the Prism session, read from the sources.
 
-    Mirrors src/session/tile.ritz, desk.ritz and angelo's mono.ritz; a change to any
+    Mirrors src/session/tile.ritz, desk_paint.ritz and angelo's mono.ritz; a change to any
     of them is picked up here without a second copy of the numbers.
     """
 
     def __init__(self, width, height):
         tile = read_source("tile.ritz")
-        desk = read_source("desk.ritz")
+        desk = read_source("desk_paint.ritz")
         font = read_source("mono.ritz", "", ANGELO)
 
         with open(PALETTE, encoding="utf-8") as f:

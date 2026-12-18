@@ -1,7 +1,7 @@
 """What the Prism session draws from Indium's art, pixel for pixel.
 
 The session (projects/prism/src/types/picture.ritz, session/art.ritz,
-session/desk.ritz) decodes the PNG art the image ships from
+session/login_field.ritz) decodes the PNG art the image ships from
 projects/indium/assets and covers the screen with its splash art and its
 wallpaper in integer arithmetic. This decodes the same files and repeats
 that arithmetic, with the constants read from the Ritz sources, so the boot
@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SESSION_SRC = ROOT / "projects" / "prism" / "src" / "session"
 ART_SRC = SESSION_SRC / "art.ritz"
-DESK_SRC = SESSION_SRC / "desk.ritz"
+FIELD_SRC = SESSION_SRC / "login_field.ritz"
 
 ASSETS = ROOT / "projects" / "indium" / "assets"
 SPLASH_PNG = ASSETS / "indium.png"
@@ -95,9 +95,9 @@ class Consts:
     name_prompt: str
 
 
-def load_consts(art_src: Path = ART_SRC, desk_src: Path = DESK_SRC) -> Consts:
+def load_consts(art_src: Path = ART_SRC, field_src: Path = FIELD_SRC) -> Consts:
     art = art_src.read_text()
-    desk = desk_src.read_text()
+    field = field_src.read_text()
     return Consts(
         word_top=_const_int(art, "WORD_TOP_PERMILLE"),
         word_bottom=_const_int(art, "WORD_BOTTOM_PERMILLE"),
@@ -113,9 +113,9 @@ def load_consts(art_src: Path = ART_SRC, desk_src: Path = DESK_SRC) -> Consts:
         track_alpha=_const_int(art, "TRACK_ALPHA"),
         field_bg=_const_rgb(art, "FIELD_BG"),
         field_border=_const_rgb(art, "FIELD_BORDER"),
-        placeholder=_const_text(desk, "PLACEHOLDER"),
-        denied=_const_text(desk, "DENIED"),
-        name_prompt=_const_text(desk, "NAME_PROMPT"),
+        placeholder=_const_text(field, "PLACEHOLDER"),
+        denied=_const_text(field, "DENIED"),
+        name_prompt=_const_text(field, "NAME_PROMPT"),
     )
 
 
