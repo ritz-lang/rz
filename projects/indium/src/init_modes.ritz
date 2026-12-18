@@ -24,7 +24,9 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
 import boot_mode { BootMode, RunCommand, run_gets_gpu }
+import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
+import libnet.attach { net_addr_snapshot }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
 # order. A handle packs index | generation << 32: POWER is the first insert
@@ -66,6 +68,13 @@ const INIT_QUEUE_HANDLE: u64 = (12 << 32) | 11
 const SVCD_PATH: StrView = "/bin/svcd"
 # Where sshd=on's svcd reads its manifests.
 const SSHD_SERVICES_DIR: StrView = "/etc/sshd"
+# Where the services' svcd beside a developer's mode reads its manifests.
+const SERVICES_DIR: StrView = "/etc/services"
+# How long init waits for svcd's netd to take the NIC from the kernel's,
+# and then for its lease, before it starts the mode anyway.
+const HANDOVER_WAIT_MS: i64 = 5000
+const LEASE_WAIT_MS: i64 = 5000
+const LEASE_POLL_MS: i64 = 20
 pub const AUTHD_PATH: StrView = "/bin/authd"
 
 # How long prismd gets to map the frame and enter its loop before init
@@ -516,30 +525,66 @@ fn spawn_svcd(system: @Job) -> Result<i32, Errno>
 # powers off after one program has no use for it.
 pub fn start_sshd_beside(mode: @BootMode)
     match *mode
-        Shell | Login | Prism | PrismV2 | Services | Unlock => start_sshd_services()
+        Shell | Login | Prism | PrismV2 | Services | Unlock =>
+            let _ = start_svcd_beside(SSHD_SERVICES_DIR, "sshd's svcd")
         Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
 
-# The sshd=on boot word: a second svcd, in a `system` job of its own,
-# supervising the manifests in /etc/sshd (sshd's, shipped in every image)
-# beside whatever the mode runs. init does not wait for it, and a failure to
-# start it leaves the mode running without sshd.
-fn start_sshd_services()
+# Start svcd on /etc/services beside `mode` when the mode asks for it:
+# the image's services (netd first) under a supervisor that restarts them.
+# When the kernel's netd runs, svcd's takes the NIC from it: init waits for
+# that and for the new lease, so the console and resolvd start on the
+# network as it stays, not on the netd about to go.
+pub fn start_services_beside(mode: @BootMode)
+    if not mode.starts_services()
+        return
+    let hands_over: bool = kernel_netd_runs()
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd")
+        return
+    if hands_over
+        settle_network()
+
+# Wait for svcd's netd to hold the NIC alone, then for its lease; each wait
+# is bounded, and one that runs out is logged.
+fn settle_network()
+    match wait_for_handover(HANDOVER_WAIT_MS)
+        Some(_) => pass
+        None =>
+            print("[init] svcd's netd did not take the NIC within {HANDOVER_WAIT_MS} ms\n")
+            return
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < LEASE_WAIT_MS
+        match net_addr_snapshot()
+            Some(lease) =>
+                if lease.configured != 0
+                    return
+            None => pass
+        sleep_ms(LEASE_POLL_MS)
+    print("[init] svcd's netd has no lease after {LEASE_WAIT_MS} ms\n")
+
+# A svcd, `what` in its log lines, in a `system` job of its own, supervising
+# the manifests in `dir` beside whatever the mode runs. init does not wait
+# for it, and a failure to start it (logged; false) leaves the mode running
+# without it.
+fn start_svcd_beside(dir: StrView, what: StrView) -> bool
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let system: Job = match root.create_child()
         Ok(j) => j
         Err(e) =>
-            print("[init] no job for sshd's svcd (errno {e.code()})\n")
-            return
-    let args: [2]StrView = [SVCD_PATH, SSHD_SERVICES_DIR]
+            print("[init] no job for {what} (errno {e.code()})\n")
+            return false
+    let args: [2]StrView = [SVCD_PATH, dir]
     var cmd: Command = match svcd_command(@system, @args)
         Ok(c) => c
         Err(e) =>
-            print("[init] sshd's svcd did not start (errno {e.code()})\n")
-            return
-    let started: Result<Child, Errno> = cmd.spawn()
-    match started
-        Ok(child) => print("[init] sshd's svcd started (pid {child.pid()})\n")
-        Err(e) => print("[init] sshd's svcd did not start (errno {e.code()})\n")
+            print("[init] {what} did not start (errno {e.code()})\n")
+            return false
+    match cmd.spawn()
+        Ok(child) =>
+            print("[init] {what} started (pid {child.pid()})\n")
+            true
+        Err(e) =>
+            print("[init] {what} did not start (errno {e.code()})\n")
+            false
 
 # svcd's command line `args` in `system`, holding the job with every right
 # and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE and QUEUE, and nothing

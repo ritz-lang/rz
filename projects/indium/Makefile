@@ -577,7 +577,7 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # (mkinitramfs.py packs reproducibly), so a mode that finds the image current
 # replaces nothing. $(1): mkinitramfs.py's arguments beyond /bin and the
 # dev-box layer.
-IMAGE_INPUTS = initramfs-bin $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+IMAGE_INPUTS = initramfs-bin $(wildcard services/*.toml) $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
 define PACK_IMAGE
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
@@ -595,8 +595,13 @@ IMGVIEW_GATE_DIR = $(REPO_ROOT)/projects/imgview/test/gate
 IMGVIEW_GATE_FIXTURES = $(wildcard $(IMGVIEW_GATE_DIR)/*)
 IMGVIEW_GATE_FILES = --dir $(IMGVIEW_GATE_DIR):/share/imgview
 
+# The developer image's signing chain (harland tools/pkgkeys.py dev-root):
+# made once per build directory and reused, so the image stays reproducible.
+# svcd trusts a binary signed with it, and /bin/pkgsign signs with it.
+DEV_KEYS_DIR = $(BUILD_DIR)/dev-keys
+
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES)
-	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES))
+	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) --dev-keys $(DEV_KEYS_DIR))
 
 $(RELEASE_TAR): $(IMAGE_INPUTS)
 	$(call PACK_IMAGE,)

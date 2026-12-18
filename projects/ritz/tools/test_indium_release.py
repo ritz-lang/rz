@@ -190,8 +190,9 @@ def test_release_disk_ids_follow_the_version(tmp_path):
 
 @pytest.mark.integration
 def test_release_pack_refuses_a_bad_initramfs(repo, tmp_path):
-    """The test layer, another version's os-release, a layer over budget:
-    each refused, and no dist left behind."""
+    """The test layer, the development signing chain, another version's
+    os-release, a layer over budget: each refused, and no dist left
+    behind."""
 
     def check(extra, budgets, want):
         inputs = _inputs(tmp_path, repo, extra)
@@ -210,6 +211,9 @@ def test_release_pack_refuses_a_bad_initramfs(repo, tmp_path):
     assert_rows(check, [
         ("test-layer", ({"./test/hello": b"t"}, {}, r"test layer")),
         ("test-dir", ({"./test/": b""}, {}, r"test layer")),
+        ("dev-root", ({"./etc/keys/dev/root.pub": b"r"}, {}, r"development signing chain")),
+        ("dev-signer", ({"./etc/keys/dev-signer/release.key": b"k"}, {},
+                        r"development signing chain")),
         ("os-release", ({"./etc/os-release": other}, {}, r"os-release is not version")),
         ("budget", ({}, {"src": 512}, r"layer src: 1024 bytes, budget 512")),
     ])
@@ -305,9 +309,12 @@ def test_release_make_wiring():
     assert _recipe(text, "$(RELEASE_TAR)") == "\t$(call PACK_IMAGE,)\n"
     # The test tar adds the test layer and the image viewer gate's fixture
     # pictures; the shipped tar carries neither.
+    # The developer image also ships the development signing chain.
     assert _recipe(text, "$(INDIUM_TAR)") == (
-        "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES))\n"
+        "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) "
+        "--dev-keys $(DEV_KEYS_DIR))\n"
     )
+    assert "DEV_KEYS" not in pack
     assert "IMGVIEW_GATE" not in pack
     assert "IMGVIEW_GATE" not in text.split("\n$(RELEASE_TAR):", 1)[1].split("\n\n", 1)[0]
     assert "$(RELEASE_TAR)" in _recipe(text, "$(EC2_DISK)")

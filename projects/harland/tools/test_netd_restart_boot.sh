@@ -14,10 +14,11 @@
 #     through the new one;
 #   - no panic, exception or fault.
 #
-# The development chain is made fresh for each boot (tools/pkgkeys.py
-# dev-root): its root record goes to /etc/keys/dev/, which is what lets
-# svcd trust a DEV chain, and its release key and cert to
-# /etc/keys/dev-signer/ for pkgsign. Neither is in any other image.
+# The development chain is made fresh for each boot (mkinitramfs.py
+# --dev-keys, which the developer image packs too): its root record goes to
+# /etc/keys/dev/, which is what lets svcd trust a DEV chain, and its release
+# key and cert to /etc/keys/dev-signer/ for pkgsign. A release ships
+# neither.
 #
 # The host listens on 127.0.0.1:8088, the guest's 10.0.2.2: it holds the
 # first connection open and answers every later GET with a short page.
@@ -85,9 +86,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 "$HARLAND_DIR/tools/pkgkeys.py" dev-root --dir "$WORK/keys" >/dev/null \
-    || { echo "FAIL: pkgkeys.py dev-root failed"; exit 1; }
-
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
 src_rc=$?
@@ -101,13 +99,9 @@ fi
 files=(
     --file "$SHIM:/lib/ritz_start.o"
     --file "$LINK_SCRIPT:/lib/linker_pie.ld"
-    --file "$WORK/keys/root.pub:/etc/keys/dev/root.pub"
-    --file "$WORK/keys/release.cert:/etc/keys/dev-signer/release.cert"
-    --file "$WORK/keys/release.key:/etc/keys/dev-signer/release.key"
+    --services "$MANIFESTS"
+    --dev-keys "$WORK/keys"
 )
-for m in "$MANIFESTS"/*.toml; do
-    files+=(--file "$m:/etc/services/$(basename "$m")")
-done
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \

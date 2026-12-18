@@ -12,6 +12,10 @@ Creates a TAR archive containing:
   bundle (AGAST #6082)
 - /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
 - /usr/share/fonts/JetBrainsMonoNL-Regular.ttf - the face prism rasterizes
+- /etc/services/*.toml - the services init's svcd supervises
+  (projects/indium/services, or --services DIR)
+- /etc/keys/dev/, /etc/keys/dev-signer/ - with --dev-keys only: the
+  development signing chain (tools/pkgkeys.py dev-root)
 - each --layer: a prebuilt tar segment appended as is (the Indium image's
   src layer, projects/indium/tools/src_layer.py)
 """
@@ -51,6 +55,22 @@ SSHD_MANIFEST_DEST = "./etc/sshd/sshd.toml"
 SUITES_DIR = (Path(__file__).resolve().parent.parent.parent
               / "indium" / "suites")
 SUITES_DEST = "./etc/suites"
+
+# The image's service manifests, shipped at /etc/services/NAME.toml: the svcd
+# init starts beside mode=shell, mode=prism and mode=prism-v2 supervises them
+# (indium's src/init_modes.ritz). `--services DIR` ships DIR's instead.
+SERVICES_DIR = (Path(__file__).resolve().parent.parent.parent
+                / "indium" / "services")
+SERVICES_DEST = "./etc/services"
+
+# Where `--dev-keys` puts the development chain (tools/pkgkeys.py dev-root):
+# the root record svcd trusts a DEV-signed binary on, and the release key
+# and cert /bin/pkgsign signs with. The root's secret key is not shipped.
+DEV_KEY_DESTS = (
+    ("root.pub", "/etc/keys/dev/root.pub"),
+    ("release.cert", "/etc/keys/dev-signer/release.cert"),
+    ("release.key", "/etc/keys/dev-signer/release.key"),
+)
 
 # The terminal's face, which prism's session, terminal and unlock prompt
 # rasterize at run time (angelo's MonoFont; prism term/font.ritz
@@ -205,6 +225,17 @@ def _append_layers(tar_path: Path, body_end: int, layers: list[Path]) -> None:
         out.write(bytes(size - out.tell()))
 
 
+def _dev_key_files(keys: Path) -> list[str]:
+    """`--dev-keys DIR`'s files as `SRC:DEST` specs, after making the chain
+    in DIR if it holds none. Made once and reused, so two packs of one tree
+    give the same image."""
+    if not (keys / "root.pub").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import pkgkeys
+        print(f"  {pkgkeys.make_dev_root(keys)}")
+    return [f"{keys / name}:{dest}" for name, dest in DEV_KEY_DESTS]
+
+
 def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      init: str | None = None, test_dir: Path | None = None,
                      files: list[str] = (), dirs: list[str] = (),
@@ -213,7 +244,9 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      ca_bundle: Path | None = None,
                      layers: list[Path] = (),
                      version: "indium_version.Version | None" = None,
-                     suites_dir: Path = SUITES_DIR):
+                     suites_dir: Path = SUITES_DIR,
+                     services: Path | None = None,
+                     dev_keys: Path | None = None):
     """Create an initramfs TAR archive.
 
     Args:
@@ -243,12 +276,24 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
         version: The Indium version /etc/os-release and the motd name; None
                  means indium_version.py's for this repository.
         suites_dir: The boot-suite manifests shipped at /etc/suites.
+        services: Directory whose *.toml are installed at /etc/services;
+                  None means the image's own (SERVICES_DIR), none when that
+                  is missing; an explicit path that is not a directory is
+                  an error.
+        dev_keys: Directory holding the development chain, made there by
+                  pkgkeys.py when it holds none; its public root and its
+                  release key and cert are installed under /etc/keys. None:
+                  no keys (every image but the developer's).
     """
     if version is None:
         try:
             version = indium_version.compute(indium_version.default_root())
         except indium_version.VersionError as e:
             raise SystemExit(f"mkinitramfs: no image version: {e}")
+    if services is not None and not services.is_dir():
+        raise SystemExit(f"mkinitramfs: --services {services}: not a directory")
+    services = SERVICES_DIR if services is None else services
+    dev_key_files = [] if dev_keys is None else _dev_key_files(dev_keys)
     search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
     if init:
@@ -348,6 +393,16 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                 for manifest in suites:
                     tar.add(str(manifest), arcname=f"{SUITES_DEST}/{manifest.name}",
                             filter=_reproducible_mode(0o644))
+
+            # The service manifests the services' svcd reads.
+            add_dir(SERVICES_DEST)
+            added.add(SERVICES_DEST)
+            for manifest in sorted(services.glob("*.toml")):
+                tar.add(str(manifest), arcname=f"{SERVICES_DEST}/{manifest.name}",
+                        filter=_reproducible_mode(0o644))
+
+            # The development chain, for the developer image.
+            _add_extra(tar, dev_key_files, added, directory=False)
 
             # The terminal face, readable by every user job.
             if MONO_FONT_PATH.is_file():
@@ -485,6 +540,13 @@ def main():
                         help="the boot-suite manifests shipped at /etc/suites "
                              "(default: projects/indium/suites; boot_suite.sh "
                              "passes one shard's)")
+    parser.add_argument("--services", type=Path, metavar="DIR",
+                        help="install DIR/*.toml at /etc/services (default: "
+                             "the image's own, projects/indium/services)")
+    parser.add_argument("--dev-keys", type=Path, metavar="DIR",
+                        help="install the development signing chain kept in "
+                             "DIR under /etc/keys, making it there first if "
+                             "DIR holds none (the developer image's)")
 
     args = parser.parse_args()
 
@@ -493,7 +555,8 @@ def main():
                      files=args.file, dirs=args.dir,
                      zoneinfo=args.zoneinfo_dir, localtime=args.localtime,
                      ca_bundle=args.ca_bundle,
-                     layers=args.layer, suites_dir=args.suites_dir)
+                     layers=args.layer, suites_dir=args.suites_dir,
+                     services=args.services, dev_keys=args.dev_keys)
     return 0
 
 
