@@ -10,9 +10,10 @@
 # same way, behind an Intent item keyed (0, Intent, ino), and from the same
 # budget, before any orphan's. Everything the reaper needs is in the tree, so
 # after a crash it carries on from the Intent and Orphan items the mounted
-# state holds.
+# state holds. Each step reserves its worst case first (reserve.ritz), and
+# a step with no room for even one record is left to a later group.
 
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -21,12 +22,18 @@ import goliath.record {
     intent_key_decode
 }
 import goliath.tree { NodeStore, Item }
-import goliath.txg { Groups, Space, RootSink }
+import goliath.txg { Groups, Space, RootSink, TxgError }
+import goliath.reserve { TreeChanges, groups_reserve }
 import goliath.file_records { FileError, Plan, Remaining, plan_drop_some, plan_apply }
 import goliath.file_data { DropStep, truncate_drop_some }
 
 # Records the reaper drops in one group.
 pub const REAP_RECORDS: i64 = 256
+
+# Records one step drops: each step reserves its own worst case, against
+# the nodes the steps before it left dirty, so steps along one file cost
+# the room of the nodes they really share.
+const REAP_STEP: i64 = 16
 
 # The objects held open, which the reaper passes over.
 pub trait Holds
@@ -43,6 +50,7 @@ impl Holds for NothingHeld
 pub struct Reaped
     records: i64            # records dropped
     finished: i64           # objects gone with their Orphan item
+    starved: bool           # a step found no room for its reservation and stopped
 
 # The first orphan at `from` or past it.
 pub fn next_orphan<D: NodeStore + RootSink, A: Space>(
@@ -82,12 +90,23 @@ fn reap_truncates<D: NodeStore + RootSink, A: Space>(
         let ino: u64 = match next_intent(g, from)?
             Some(i) => i
             None => break
-        let step: DropStep = truncate_drop_some(g, ino, budget - done.records)?
+        let room: i64 = affordable(g, step_of(budget - done.records))?
+        if room == 0
+            done.starved = true
+            return Ok(())
+        let step: DropStep = truncate_drop_some(g, ino, room)?
         done.records += step.records
+        match step.left
+            Remaining.More => continue
+            Remaining.Nothing => pass
         from = match checked_add(ino, 1)
             Some(next) => next
             None => break
     Ok(())
+
+# The records of the next step, `left` of the budget remaining.
+fn step_of(left: i64) -> i64
+    if left < REAP_STEP then left else REAP_STEP
 
 # Drop, in the open group, at most `budget` records: first those past the
 # end of pending truncates, then those of the orphans `held` does not hold,
@@ -97,34 +116,92 @@ pub fn reap<D: NodeStore + RootSink, A: Space, H: Holds>(
     held: @H,
     budget: i64,
 ) -> Result<Reaped, FileError>
-    var done: Reaped = Reaped { records: 0, finished: 0 }
+    var done: Reaped = Reaped { records: 0, finished: 0, starved: false }
     reap_truncates(g, budget, @&done)?
     var from: u64 = 0
-    while done.records < budget
+    while done.records < budget and not done.starved
         let object: u64 = match next_orphan(g, from)?
             Some(o) => o
             None => break
         if not held.holds(object)
+            let room: i64 = affordable(g, step_of(budget - done.records))?
+            if room == 0
+                done.starved = true
+                break
             var plan: Plan = Plan.new()
-            let left: Remaining = plan_drop_some(@&plan, g, object, 0, budget - done.records)?
+            let left: Remaining = plan_drop_some(@&plan, g, object, 0, room)?
             plan_apply(@plan, g, object)?
             done.records += plan.changes.len()
             match left
                 Remaining.Nothing =>
-                    object_remove(g, object)?
-                    done.finished += 1
-                Remaining.More => pass
+                    if object_remove(g, object)?
+                        done.finished += 1
+                    else
+                        done.starved = true
+                Remaining.More => continue
         from = match checked_add(object, 1)
             Some(next) => next
             None => break
     Ok(done)
 
+# Reserve the worst case of `changes`: false, holding nothing, when there is
+# no room for it.
+fn reserved<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    changes: TreeChanges,
+) -> Result<bool, FileError>
+    let blocks: i64 = groups_reserve(g).meta(changes)
+    match g.reserve(blocks)
+        Ok(_) => Ok(true)
+        Err(why) =>
+            match why
+                TxgError.NoSpace => Ok(false)
+                _ => Err(FileError.Txg(why))
+
+# The most records, `want` at most and halving from it, whose drop `g` has
+# room to reserve; 0 when there is no room for one.
+fn affordable<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    want: i64,
+) -> Result<i64, FileError>
+    var n: i64 = want
+    while n > 0
+        if reserved(g, TreeChanges.truncate_step(n))?
+            return Ok(n)
+        n = n / 2
+    Ok(0)
+
+# The items of `object`, its Orphan item apart.
+fn object_items<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    object: u64,
+) -> Result<i64, FileError>
+    let first: [17]u8 = link_key(object, 0, 0)
+    var from: Vec<u8> = vec_new<u8>()
+    from.push_span(@first)
+    var n: i64 = 0
+    loop
+        let item: Item = match g.seek(from[0..from.len()])
+            Ok(found) =>
+                match found
+                    Some(it) => it
+                    None => return Ok(n)
+            Err(e) => return Err(FileError.Txg(e))
+        if not of_object(@item.key, @first)
+            return Ok(n)
+        n += 1
+        from = item.key.clone()
+        from.push(0)
+
 # Remove every item of `object`, which holds no record any more, and then
-# its Orphan item.
+# its Orphan item; false, changing nothing, when there is no room to.
 fn object_remove<D: NodeStore + RootSink, A: Space>(
     g: @&Groups<D, A>,
     object: u64,
-) -> Result<(), FileError>
+) -> Result<bool, FileError>
+    let items: i64 = object_items(g, object)?
+    if not reserved(g, TreeChanges.of(0, items + 1))?
+        return Ok(false)
     let first: [17]u8 = link_key(object, 0, 0)
     loop
         let item: Item = match g.seek(@first)
@@ -140,7 +217,7 @@ fn object_remove<D: NodeStore + RootSink, A: Space>(
             Err(e) => return Err(FileError.Txg(e))
     let orphan: [17]u8 = orphan_key(object)
     match g.remove(@orphan)
-        Ok(_) => Ok(())
+        Ok(_) => Ok(true)
         Err(e) => Err(FileError.Txg(e))
 
 # True when `key` is a dataset key of the object `prefix` names.

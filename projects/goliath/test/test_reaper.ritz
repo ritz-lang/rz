@@ -22,6 +22,7 @@ import goliath.intent { truncate_pending, truncate_busy, truncate_defer, truncat
 import goliath.file_records { FileError, extent_of }
 import goliath.reaper { Reaped, NothingHeld, REAP_RECORDS, reap, next_orphan, next_intent }
 import goliath.volume { Volume, VolumeError, FileHandle }
+import goliath.reserve { TreeChanges, groups_reserve }
 import test.support.file_volume { owner, at, bytes_of, same }
 import test.support.sim_labels { SimLabels }
 import test.support.sim_pool {
@@ -68,7 +69,7 @@ fn reaped(g: @&Pool, budget: i64) -> Reaped
         Ok(r) => r
         Err(_) =>
             assert false, "reap"
-            Reaped { records: 0, finished: 0 }
+            Reaped { records: 0, finished: 0, starved: false }
 
 [[test_helper]]
 fn orphan_at(g: @&Pool, from: u64) -> Option<u64>
@@ -149,6 +150,56 @@ fn test_reaper_drops_at_most_its_budget_and_finishes_with_the_last_record() -> i
     assert orphan_at(@&g, 0).is_none(), "and its Orphan item"
     commit(@&g)
     checks_clean(g.device().all())
+    0
+
+# With no room to reserve a step, the reaper drops nothing, says it was
+# starved, and leaves the orphan and the pending truncate for a later group.
+[[test]]
+fn test_reaper_with_no_room_drops_nothing_and_says_so() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 4)
+    file_of(@&g, INO + 1, 4)
+    commit(@&g)
+    unlinked(@&g, INO)
+    match file_truncate(@&g, INO + 1, 0, at(4), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "cut"
+    commit(@&g)
+    g.promise(g.headroom())
+    let starved: Reaped = reaped(@&g, 4)
+    assert starved.starved, "no room for a step"
+    assert starved.records == 0, "nothing dropped"
+    assert has_record(@&g, INO, 0), "the orphan keeps its records"
+    assert has_record(@&g, INO + 1, 3), "the cut file keeps its records past the end"
+    g.promise(0)
+    let fed: Reaped = reaped(@&g, 8)
+    assert not fed.starved, "room again"
+    assert fed.records == 8, "both files' records go"
+    assert fed.finished == 1, "and the orphan with them"
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+# A step is cut, halving, to the records whose worst case the room holds.
+[[test]]
+fn test_reaper_halves_its_step_to_fit_the_room() -> i32
+    var g: Pool = opened(formatted_set(1))
+    file_of(@&g, INO, 4)
+    var other: u64 = INO + 1
+    while g.tree().height() == 0
+        file_of(@&g, other, 4)
+        other += 1
+    commit(@&g)
+    unlinked(@&g, INO)
+    commit(@&g)
+    let one: i64 = groups_reserve(@g).meta(TreeChanges.truncate_step(1))
+    assert one < groups_reserve(@g).meta(TreeChanges.truncate_step(2)), "two cost more"
+    g.promise(g.headroom() - one)
+    let r: Reaped = reaped(@&g, 4)
+    assert r.records == 1, "room for one record's step"
+    assert has_record(@&g, INO, 1), "the rest wait"
+    g.promise(0)
     0
 
 [[test]]

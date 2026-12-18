@@ -43,7 +43,7 @@ import goliath.tree {
     gang_header_any, gang_header_write
 }
 import goliath.pool_key { KeyError, Sealer, SealTag }
-import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES }
+import goliath.gang { GangHeader, GangPiece, GangError, GANG_MAX_PIECES, GANG_HEADER_BLOCKS }
 
 # Groups between a free and the reuse of the block.
 pub const FREE_DELAY: u64 = 3
@@ -59,6 +59,10 @@ pub const DIRTY_LIMIT: i64 = 64 * 1024 * 1024
 
 # The length of each run a SpaceSeal retires: a table it replaces.
 pub const SEAL_RETIRED_BLOCKS: u64 = 1
+
+# The blocks of one tree node written as it is, or as a gang of its blocks.
+pub fn node_place_blocks() -> i64
+    NODE_BLOCKS as i64 + GANG_HEADER_BLOCKS
 
 # A run of blocks to give back.
 pub struct FreeRun
@@ -93,10 +97,14 @@ impl SpaceSeal
 # `seal` allocates whatever its own record of group `txg` needs, then
 # releases `due`, then returns the blocks to write before the group's flush:
 # the record shows `due` free and holds the group's last allocation.
+# `free_blocks` is what `alloc` can still hand out (a block waiting in a
+# deferred free is not); `seal_blocks`, what the next `seal` allocates.
 pub trait Space
     fn alloc(self: @&Self, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
     fn release(self: @&Self, at: Laddr, blocks: u64)
     fn seal(self: @&Self, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
+    fn free_blocks(self: @Self) -> i64
+    fn seal_blocks(self: @Self) -> i64
 
 # Why one copy of a record could not be believed.
 pub enum RecordFault
@@ -263,6 +271,7 @@ pub struct Groups<D, A>
     last: Option<Committed>
     frees: Vec<DeferredFree>
     dirty_bytes: i64
+    promised: i64           # blocks promised to the intent log, beside the tree's
     poisoned: bool
     read_only: bool
     locked: bool            # the tree is wiped; only `unlock` reads it again
@@ -295,6 +304,7 @@ pub fn groups_create<D: NodeStore + RootSink, A: Space>(
         last: None,
         frees: vec_new<DeferredFree>(),
         dirty_bytes: 0,
+        promised: 0,
         poisoned: false,
         read_only: false,
         locked: false,
@@ -345,6 +355,7 @@ fn groups_open_under<D: NodeStore + RootSink, A: Space>(
         last: Some(last),
         frees: vec_new<DeferredFree>(),
         dirty_bytes: 0,
+        promised: 0,
         poisoned: false,
         read_only: false,
         locked: false,
@@ -457,6 +468,42 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # before it left pending.
     pub fn free_made_in(self: @&Groups<D, A>, txg: u64, at: Laddr, blocks: u64)
         self.frees.push(DeferredFree { txg: txg, at: at, blocks: blocks })
+
+    # Blocks promised beside the tree: what the intent log will write for
+    # the operations it buffered, and its head item's nodes. Each promise
+    # replaces the one before.
+    pub fn promise(self: @&Groups<D, A>, blocks: i64)
+        self.promised = blocks
+
+    # The blocks an operation may still reserve: the free blocks less what
+    # the open and quiesced groups' commits allocate (their dirty nodes, as
+    # gangs at worst, and their seals), what is promised, and the seals of
+    # the HELD_STATES groups after them, whose tables come back only then.
+    # Negative when more is owed than is free.
+    pub fn headroom(self: @Groups<D, A>) -> i64
+        var nodes: i64 = self.dirty_nodes(self.tree.root())
+        var seals: i64 = 1 + HELD_STATES as i64
+        match self.frozen
+            Some(f) =>
+                nodes += self.dirty_nodes(f.root)
+                seals += 1
+            None => pass
+        let owed: i64 = nodes * node_place_blocks() + seals * self.space.seal_blocks()
+        self.space.free_blocks() - owed - self.promised
+
+    fn dirty_nodes(self: @Groups<D, A>, root: NodeId) -> i64
+        if self.locked then 0 else self.tree.dirty_postorder(root).len()
+
+    # Reserve `blocks`, the most an operation can allocate and dirty, before
+    # it changes anything: NoSpace, holding nothing, past the headroom. What
+    # the operation allocates or dirties then leaves the headroom by itself,
+    # so a grant is never given back.
+    pub fn reserve(self: @&Groups<D, A>, blocks: i64) -> Result<(), TxgError>
+        self.check_writable()?
+        self.check_usable()?
+        if blocks > self.headroom()
+            return Err(TxgError.NoSpace)
+        Ok(())
 
     # True when the open group should close: it holds a change and is
     # `age_ns` old past the interval, or its changes passed the limit.
