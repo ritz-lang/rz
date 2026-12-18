@@ -554,7 +554,165 @@ fn main() -> i32
         _ => pass
     n as i32
 """, "expected i64, " + _AS_INT.format("Errno"), "t.ritz:17"),
+    # A struct literal's integer field is a place a value meets a declared
+    # type too; ritz0 words it as for any field of another type.
+    "enum_as_int_struct_lit": (_ST + """\
+fn main() -> i32
+    let b = Box { n: St.B }
+    b.n as i32
+""", "field `n` of `Box` is `i64`, not `St`", "t.ritz:15"),
 })
+
+# A generic enum's instance (`Result<i64, E>`, `Option<i64>`) is an enum
+# value like any other: `let x: i64 = f()` of a Result-returning f is refused,
+# not bound with the Result's type.  The method calls are refused for a
+# concrete enum as well.  ritz0 and ritz1 mangle the instance's name each
+# their own way (`Result$i64_E`, `Result$i64$E`), so the needle stops at
+# the first argument.
+_RES = """\
+import ritzlib.result
+import ritzlib.option
+
+enum E
+    Bad
+
+enum St
+    A
+
+struct S
+    v: i64
+
+impl S
+    fn get(self: @S) -> Result<i64, E>
+        Ok(self.v)
+    fn st(self: @S) -> St
+        St.A
+
+struct Box
+    n: i64
+
+fn seven() -> Result<i64, E>
+    Ok(7)
+
+fn maybe() -> Option<i64>
+    Some(3)
+
+fn mk() -> Result<S, E>
+    Ok(S { v: 7 })
+
+fn take(x: i64) -> i64
+    x
+
+"""
+_RESULT = "expected i64, found enum 'Result$i64"
+REJECTS.update({
+    "result_as_int_let": (_RES + """\
+fn run() -> Result<i64, E>
+    let x: i64 = seven()
+    Ok(x)
+
+fn main() -> i32
+    match run()
+        Ok(n) => n as i32
+        Err(_) => 2
+""", _RESULT, "t.ritz:35"),
+    "result_as_int_method": (_RES + """\
+fn main() -> i32
+    let s: S = S { v: 7 }
+    let x: i64 = s.get()
+    x as i32
+""", _RESULT, "t.ritz:36"),
+    "result_as_int_try_method": (_RES + """\
+fn run() -> Result<i64, E>
+    let x: i64 = mk()?.get()
+    Ok(x)
+
+fn main() -> i32
+    match run()
+        Ok(n) => n as i32
+        Err(_) => 2
+""", _RESULT, "t.ritz:35"),
+    "enum_as_int_method": (_RES + """\
+fn main() -> i32
+    let s: S = S { v: 7 }
+    let x: i64 = s.st()
+    x as i32
+""", "expected i64, " + _AS_INT.format("St"), "t.ritz:36"),
+    "result_as_int_var": (_RES + """\
+fn main() -> i32
+    var x: i64 = seven()
+    x as i32
+""", _RESULT, "t.ritz:35"),
+    "result_as_int_assign": (_RES + """\
+fn main() -> i32
+    var x: i64 = 0
+    x = seven()
+    x as i32
+""", _RESULT, "t.ritz:36"),
+    "result_as_int_assign_field": (_RES + """\
+fn main() -> i32
+    var b = Box { n: 0 }
+    b.n = seven()
+    b.n as i32
+""", _RESULT, "t.ritz:36"),
+    "result_as_int_argument": (_RES + """\
+fn main() -> i32
+    take(seven()) as i32
+""", "argument 1 of `take`: " + _RESULT, "t.ritz:35"),
+    "result_as_int_return": (_RES + """\
+fn f() -> i64
+    return seven()
+
+fn main() -> i32
+    f() as i32
+""", _RESULT, "t.ritz:35"),
+    "result_as_int_tail": (_RES + """\
+fn f() -> i64
+    seven()
+
+fn main() -> i32
+    f() as i32
+""", _RESULT, "t.ritz:35"),
+    "result_as_int_struct_lit": (_RES + """\
+fn main() -> i32
+    let b = Box { n: seven() }
+    b.n as i32
+""", "field `n` of `Box` is `i64`, not `Result$i64$E`", "t.ritz:35"),
+    "option_as_int_let": (_RES + """\
+fn main() -> i32
+    let x: i64 = maybe()
+    x as i32
+""", "expected i64, " + _AS_INT.format("Option$i64"), "t.ritz:35"),
+})
+
+# The controls: a Result or Option where one is expected, unwrapped with `?`
+# or `unwrap_or`, matched, or passed on, still compiles and runs.
+RESULT_POSITIONS_OK = _RES + """\
+fn keep(r: Result<i64, E>) -> Result<i64, E>
+    r
+
+fn run() -> Result<i64, E>
+    let s: S = S { v: 10 }
+    let a: i64 = seven()?
+    let b: i64 = s.get()?
+    let c: i64 = mk()?.get()?
+    let d: i64 = maybe().unwrap_or(0)
+    let r: Result<i64, E> = keep(seven())
+    let e: i64 = r?
+    let bx = Box { n: seven()? }
+    Ok(a + b + c + d + e + bx.n)
+
+fn main() -> i32
+    match run()
+        Ok(n) => n as i32 - 1
+        Err(_) => 2
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_result_positions_ok(compiler, tmp_path):
+    assert _run(compiler, tmp_path, RESULT_POSITIONS_OK) == 7 + 10 + 7 + 3 + 7 + 7 - 1
 
 # The controls: an enum where an enum is expected and an explicit `as` still
 # compile and run.  (A bare `St.A` tail of a procedure is discarded, so it has
