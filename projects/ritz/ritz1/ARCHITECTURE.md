@@ -17,7 +17,10 @@ make arch-report    # modules, sizes, import graph and cycles, where each check 
 The gate (`make tools-unit`) holds this file to `tools/ritz1_arch.py
 --check`: every module in `ritz1/src` has an entry under
 [Module responsibilities](#module-responsibilities), every Sema check is in
-its **Checks** list, and `ritz1/src` has no import cycle. The script's
+its **Checks** list, `ritz1/src` has no import cycle, and every fixed-size
+array (`[N]T` field, global or local) is listed in
+`tools/ritz1_capacity.toml` with how its N holds: a located error, a
+language bound, or a value that can't exceed it. The script's
 docstring states the rules and the counting rules; `tools/test_ritz1_arch.py`
 pins them.
 

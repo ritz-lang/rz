@@ -772,3 +772,20 @@ def list_deps_renames_a_twin_without_llvmlite(compiler, tmp_path):
         capture_output=True, text=True, env=env, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "ta.ritz" in proc.stdout
+
+
+@_row
+def any_number_of_private_twins_coexist(compiler, tmp_path):
+    """Seventeen files each with a private `Box`: seventeen definitions of
+    one name, none seen beside another.  Each file's code reaches its own;
+    ritz1 holds no fixed number of them."""
+    n = 17
+    files = {
+        f"m{k}": (f"struct Box\n    v: i32\n\npub fn f{k}() -> i32\n"
+                  f"    let b = Box {{ v: {k} }}\n    b.v\n")
+        for k in range(n)
+    }
+    imports = "".join(f"import m{k} {{ f{k} }}\n" for k in range(n))
+    calls = " + ".join(f"f{k}()" for k in range(n))
+    files["main"] = f"{imports}\nfn main() -> i32\n    {calls}\n"
+    assert _run(compiler, tmp_path, files) == sum(range(n))
