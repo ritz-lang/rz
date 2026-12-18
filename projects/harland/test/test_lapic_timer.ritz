@@ -2,7 +2,10 @@
 # (kernel/src/arch/x86_64/lapic_timer.ritz): the timer programming each
 # change asks for, applied to a fake timer.
 
-import arch.x86_64.lapic_timer { TimerOp, Watchdog, TickPhase, Fired, CpuTimer, counts_until, shot_counts }
+import arch.x86_64.lapic_timer {
+    TimerOp, Watchdog, TickPhase, Fired, CpuTimer, Due, counts_until, shot_counts, cycles_for,
+    counts_left
+}
 
 const TICK: u32 = 1000                      # bus/16 counts per tick period
 
@@ -49,7 +52,7 @@ fn fake() -> FakeTimer
     FakeTimer { mode: Mode.Masked, count: 0, current: 0, writes: 0 }
 
 fn idle_cpu() -> CpuTimer
-    CpuTimer { tick_initial: 0, watchdog: Watchdog.Off, phase: TickPhase.Steady }
+    CpuTimer { tick_initial: 0, watchdog: Watchdog.Off, phase: TickPhase.Steady, aimed: 0 }
 
 fn is_periodic(hw: @FakeTimer, initial: u32) -> bool
     match hw.mode
@@ -242,6 +245,85 @@ fn test_a_deadline_at_or_after_the_tick_is_left_to_the_tick() -> i32
     assert is_keep(cpu.deadline_arm(600, hw.current)), "due with the tick"
     assert is_keep(cpu.deadline_arm(5000, hw.current)), "due ticks away"
     assert fire(@&cpu, @&hw), "the tick is a tick"
+    0
+
+const TSC_HZ: u64 = 3000000000             # a 3 GHz TSC
+const TIMER_HZ: u64 = 62500000             # a 1 GHz bus clock / 16
+
+[[test]]
+fn test_cycles_for_converts_counts_to_tsc_cycles() -> i32
+    assert cycles_for(TIMER_HZ, TSC_HZ, TIMER_HZ) == TSC_HZ, "a second's counts are a second"
+    assert cycles_for(625000, TSC_HZ, TIMER_HZ) == 30000000, "a 10 ms tick"
+    let largest: u64 = cycles_for(0xFFFFFFFF, TSC_HZ, TIMER_HZ)
+    assert largest == 206158430160, "the largest count, without overflow"
+    assert cycles_for(625000, TSC_HZ, 0) == 0, "no rate yet"
+    0
+
+[[test]]
+fn test_counts_left_reads_as_the_timer_would() -> i32
+    let fires_at: u64 = 1000000 + cycles_for(625000, TSC_HZ, TIMER_HZ)
+    let set: u32 = counts_left(fires_at, 1000000, TSC_HZ, TIMER_HZ)
+    assert set == 625000, "the whole count just after it is set"
+    assert counts_left(fires_at, fires_at - 48, TSC_HZ, TIMER_HZ) == 1, "a part count rounds up"
+    assert counts_left(fires_at, fires_at, TSC_HZ, TIMER_HZ) == 0, "0 as it fires"
+    assert counts_left(fires_at, fires_at + 5, TSC_HZ, TIMER_HZ) == 0, "and after"
+    0
+
+# The timer arm_deadline reads: it reads 600, and counts its reads.
+var g_reads: i64
+const READ_CURRENT: u32 = 600
+
+fn read_current() -> u32
+    g_reads += 1
+    READ_CURRENT
+
+[[test]]
+fn test_arm_deadline_shoots_as_deadline_arm_does() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    g_reads = 0
+    hw.apply(cpu.arm_deadline(Due { at: 7, counts: 200 }, read_current))
+    assert is_tick_shot(@hw, 200), "a one-shot to the deadline"
+    assert g_reads == 1, "read once"
+    assert not fire(@&cpu, @&hw), "the deadline's shot"
+    assert is_tick_shot(@hw, READ_CURRENT - 200), "then the tick where the timer said"
+    0
+
+[[test]]
+fn test_arm_deadline_reads_no_timer_for_a_deadline_a_tick_away() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    g_reads = 0
+    let period: Due = Due { at: 7, counts: TICK as u64 }
+    assert is_keep(cpu.arm_deadline(period, read_current)), "a whole period away"
+    assert is_keep(cpu.arm_deadline(Due { at: 8, counts: 5000 }, read_current)), "ticks away"
+    assert g_reads == 0, "the timer is not read"
+    0
+
+[[test]]
+fn test_arm_deadline_reads_no_timer_for_a_deadline_an_armed_shot_meets() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    var hw: FakeTimer = fake()
+    hw.apply(cpu.tick_start(TICK))
+    hw.apply(cpu.arm_deadline(Due { at: 7, counts: 300 }, read_current))
+    g_reads = 0
+    let again: Due = Due { at: 7, counts: 250 }
+    assert is_keep(cpu.arm_deadline(again, read_current)), "the shot already armed for it"
+    assert is_keep(cpu.arm_deadline(Due { at: 8, counts: 260 }, read_current)), "a later one"
+    assert g_reads == 0, "the timer is not read"
+    hw.apply(cpu.arm_deadline(Due { at: 6, counts: 100 }, read_current))
+    assert is_tick_shot(@hw, 100), "an earlier deadline still moves the shot"
+    assert g_reads == 1, "reading the timer"
+    0
+
+[[test]]
+fn test_arm_deadline_with_no_tick_reads_no_timer() -> i32
+    var cpu: CpuTimer = idle_cpu()
+    g_reads = 0
+    assert is_keep(cpu.arm_deadline(Due { at: 7, counts: 10 }, read_current)), "nothing to borrow"
+    assert g_reads == 0, "the timer is not read"
     0
 
 # A deadline already passed fires at once, one count from now.

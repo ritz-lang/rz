@@ -1,0 +1,131 @@
+# dir_index: find a directory blob's entry by name without reading every
+# entry.
+#
+# A DirIndex is an open-addressed table of cells, each a name's hash and the
+# index of the entry that bears it. A hit is only a candidate: two names may
+# share a hash, so the caller confirms it against the entry. The table is at
+# most half full, so every probe ends at an empty cell. goliath.namespace
+# keeps one with each large directory blob (MemoryBlobStore.keep_names).
+
+import ritzlib.memory { Allocator }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import goliath.alloc { allocator_alloc, allocator_free }
+
+const EMPTY: u64 = 0
+const MIN_CELLS: i64 = 16
+const CELL_BYTES: i64 = 8
+const HASH_SHIFT: u64 = 32
+const ENTRY_MASK: u64 = 0xFFFFFFFF
+# FNV-1a's 64-bit offset basis and prime.
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+
+# The hash a name is placed by.
+pub fn name_hash(name: StrView) -> u32
+    var h: u64 = FNV_OFFSET
+    for b in name
+        h = (h ^ (b as u64)) *% FNV_PRIME
+    ((h >> HASH_SHIFT) ^ (h & ENTRY_MASK)) as u32
+
+# A cell for entry `entry` (below 2^32 - 1) under `hash`: never EMPTY.
+fn pack(hash: u32, entry: i64) -> u64
+    ((hash as u64) << HASH_SHIFT) | ((entry + 1) as u64)
+
+fn hash_of(cell: u64) -> u32
+    (cell >> HASH_SHIFT) as u32
+
+fn entry_of(cell: u64) -> i64
+    ((cell & ENTRY_MASK) as i64) - 1
+
+pub struct DirIndex
+    cells: Span<u64>        # a power of two of them: EMPTY, or pack(hash, entry)
+
+impl DirIndex
+    # An empty index with room for `entries` names, its cells from `alloc`;
+    # None when out of memory.
+    pub fn with_room(alloc: *Allocator, entries: i64) -> Option<DirIndex>
+        var count: i64 = MIN_CELLS
+        while count < entries * 2
+            count = count * 2
+        let at: *u8 = allocator_alloc(alloc, count * CELL_BYTES)
+        if at == null
+            return None
+        let cells: Span<u64> = span_from_ptr<u64>(at as *u64, count)
+        for i in 0..count
+            cells[i] = EMPTY
+        Some(DirIndex { cells: cells })
+
+    # Give the cells back to `alloc`, the allocator with_room took them from.
+    pub fn release(self, alloc: *Allocator)
+        allocator_free(alloc, self.cells.ptr as *u8, self.cells.len * CELL_BYTES)
+
+    # Whether an index of `entries` names keeps an empty cell for every probe
+    # to end at: at most half the cells taken.
+    pub fn fits(self: @DirIndex, entries: i64) -> bool
+        entries * 2 <= self.cells.len
+
+    fn home(self: @DirIndex, hash: u32) -> i64
+        (hash as i64) & (self.cells.len - 1)
+
+    fn after(self: @DirIndex, at: i64) -> i64
+        (at + 1) & (self.cells.len - 1)
+
+    # Entry `entry` bears a name hashing to `hash`. The index must fit one
+    # more name (fits).
+    pub fn add(self: @&DirIndex, hash: u32, entry: i64)
+        var at: i64 = self.home(hash)
+        while self.cells[at] != EMPTY
+            at = self.after(at)
+        self.cells[at] = pack(hash, entry)
+
+    # Entry `entry`, whose name hashes to `hash`, is gone, and each entry
+    # after it has moved down one place, as a directory blob's entries do.
+    pub fn remove(self: @&DirIndex, hash: u32, entry: i64)
+        let gone: u64 = pack(hash, entry)
+        var at: i64 = self.home(hash)
+        while self.cells[at] != gone and self.cells[at] != EMPTY
+            at = self.after(at)
+        if self.cells[at] == gone
+            self.close_hole(at)
+        for i in 0..self.cells.len
+            let cell: u64 = self.cells[i]
+            if cell != EMPTY and entry_of(cell) > entry
+                self.cells[i] = cell - 1
+
+    # Empty cell `hole`, moving back each later cell of its run that probing
+    # from its home would no longer reach past the hole.
+    fn close_hole(self: @&DirIndex, hole: i64)
+        var free: i64 = hole
+        var at: i64 = self.after(hole)
+        while self.cells[at] != EMPTY
+            let home: i64 = self.home(hash_of(self.cells[at]))
+            let after_free: bool = free < home
+            let by_at: bool = home <= at
+            let stays: bool = if free > at then after_free or by_at else after_free and by_at
+            if not stays
+                self.cells[free] = self.cells[at]
+                free = at
+            at = self.after(at)
+        self.cells[free] = EMPTY
+
+    # The entries whose names may hash to `hash`, each once, for the caller
+    # to confirm.
+    pub fn probe(self: @DirIndex, hash: u32) -> Probe
+        Probe { index: *self, hash: hash, at: self.home(hash) }
+
+# The candidates DirIndex.probe found, walked in probe order.
+pub struct Probe
+    index: DirIndex
+    hash: u32
+    at: i64                     # the next cell to look at
+
+impl Probe
+    pub fn next(self: @&Probe) -> Option<i64>
+        while self.index.cells[self.at] != EMPTY
+            let cell: u64 = self.index.cells[self.at]
+            self.at = self.index.after(self.at)
+            if hash_of(cell) == self.hash
+                return Some(entry_of(cell))
+        None

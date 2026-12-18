@@ -47,7 +47,7 @@ import goliath.blob_store {
     memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain,
     memory_store_release,
     memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep,
-    memory_store_hold_children, memory_store_holds_children
+    memory_store_hold_children, memory_store_holds_children, NamedBlob
 }
 import goliath.dir_entry {
     DiskDirEntry, NsEntry, Metadata, EntryKind, ENTRY_FILE, ENTRY_DIRECTORY, ENTRY_SYMLINK,
@@ -55,6 +55,7 @@ import goliath.dir_entry {
     dir_entry_serialize, dir_entry_deserialize, dir_serialized_size, dir_entry_at,
     dir_entry_disk_size, DIR_HEADER_SIZE
 }
+import goliath.dir_index { DirIndex, Probe, name_hash }
 import goliath.path { path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new, path_iter_next }
 import goliath.error { ErrorCode }
 
@@ -64,6 +65,10 @@ import goliath.error { ErrorCode }
 # tree has directories of several hundred files, and the dev-box image ships
 # the monorepo's (indium's tools/src_layer.py refuses a tree past this).
 pub const MAX_DIR_ENTRIES: i32 = 4096
+
+# A directory of this many entries is searched through an index of its names
+# (goliath.dir_index), kept with its blob, rather than entry by entry.
+const INDEXED_ENTRIES: i32 = 8
 
 pub struct Namespace
     store: *MemoryBlobStore
@@ -151,19 +156,54 @@ pub fn namespace_root(ns: *Namespace) -> BlobId
 # Directory blobs
 # ============================================================================
 
+# A directory blob's entries, read where they lie, and the index of their
+# names if it has one: good until the next change to the store.
+struct DirView
+    bytes: Span<u8>         # the blob: at least its `count` entries
+    count: i32
+    names: Option<DirIndex>
+
+impl DirView
+    # Entry `i`, below `count`, where it lies.
+    fn entry(self: @DirView, i: i32) -> *DiskDirEntry
+        dir_entry_at(self.bytes.ptr, i) as *DiskDirEntry
+
+    # The index of the entry called `name`, reading each in turn.
+    fn scan(self: @DirView, name: StrView) -> Option<i32>
+        for i in 0..self.count
+            if self.entry(i).is_named(name)
+                return Some(i)
+        None
+
+    # The index of the entry called `name`, among the candidates `index`
+    # gives for it.
+    fn indexed(self: @DirView, index: @DirIndex, name: StrView) -> Option<i32>
+        var probe: Probe = index.probe(name_hash(name))
+        loop
+            match probe.next()
+                Some(i) =>
+                    if i < self.count as i64 and self.entry(i as i32).is_named(name)
+                        return Some(i as i32)
+                None => return None
+
+# Directory blob `dir` as it lies: None if it isn't stored or is too short to
+# hold its entries.
+fn dir_view(ns: *Namespace, dir: *BlobId) -> Option<DirView>
+    let blob: NamedBlob = ns.store.with_names(dir)?
+    let size: u64 = blob.bytes.len as u64
+    if blob.bytes.ptr == null or size < DIR_HEADER_SIZE as u64
+        return None
+    let count: u32 = *(blob.bytes.ptr as *u32)
+    if count > MAX_DIR_ENTRIES as u32 or dir_serialized_size(count) > size
+        return None
+    Some(DirView { bytes: blob.bytes, count: count as i32, names: blob.names })
+
 # Entry count of a directory blob; -1 if it isn't stored or is too short to
 # hold its entries.
 fn read_dir_count(ns: *Namespace, dir_id: *BlobId) -> i32
-    let data: *u8 = memory_store_get(ns.store, dir_id)
-    if data == null
-        return -1
-    let size: u64 = memory_store_get_size((*ns).store, dir_id)
-    if size < DIR_HEADER_SIZE as u64
-        return -1
-    let count: u32 = *(data as *u32)
-    if count > MAX_DIR_ENTRIES as u32 or dir_serialized_size(count) > size
-        return -1
-    count as i32
+    match dir_view(ns, dir_id)
+        Some(view) => view.count
+        None => -1
 
 # Entry `index` (< read_dir_count) of a directory blob
 fn read_dir_entry(ns: *Namespace, dir_id: *BlobId, index: i32) -> NsEntry
@@ -182,17 +222,72 @@ pub fn namespace_dir_entry(ns: *Namespace, dir: *BlobId, index: i32) -> Option<N
 
 # Index of the entry called `name`, or -1
 fn find_entry_in_dir(ns: *Namespace, dir_id: *BlobId, name: StrView) -> i32
-    let count: i32 = read_dir_count(ns, dir_id)
-    if count <= 0
-        return -1
-    let data: *u8 = memory_store_get(ns.store, dir_id)
-    var i: i32 = 0
-    while i < count
-        let stored: *DiskDirEntry = dir_entry_at(data, i) as *DiskDirEntry
-        if stored.is_named(name)
-            return i
-        i = i + 1
-    -1
+    match dir_view(ns, dir_id)
+        Some(view) => view_find(ns, dir_id, @view, name).unwrap_or(-1)
+        None => -1
+
+# The entry called `name` in directory blob `dir`: None when it has none, or
+# `dir` is not a directory blob.
+fn lookup_entry(ns: *Namespace, dir: *BlobId, name: StrView) -> Option<NsEntry>
+    let stored: *DiskDirEntry = lookup_stored(ns, dir, name)?
+    Some(dir_entry_deserialize(stored as *u8))
+
+# lookup_entry's entry where it lies, good until the next change to the store.
+fn lookup_stored(ns: *Namespace, dir: *BlobId, name: StrView) -> Option<*DiskDirEntry>
+    let view: DirView = dir_view(ns, dir)?
+    let idx: i32 = view_find(ns, dir, @view, name)?
+    Some(view.entry(idx))
+
+# The index of the entry called `name` in `view`, directory blob `dir`'s,
+# through the index of its names when it is large.
+fn view_find(ns: *Namespace, dir: *BlobId, view: @DirView, name: StrView) -> Option<i32>
+    if view.count < INDEXED_ENTRIES
+        return view.scan(name)
+    let index: Option<DirIndex> = match view.names
+        Some(i) => Some(i)
+        None => build_names(ns, dir, view)
+    match index
+        Some(i) => view.indexed(@i, name)
+        None => view.scan(name)
+
+# An index of the names in `view`, directory blob `dir`'s, built and kept
+# with the blob. None when out of memory.
+fn build_names(ns: *Namespace, dir: *BlobId, view: @DirView) -> Option<DirIndex>
+    var index: DirIndex = DirIndex.with_room(memory_store_allocator(ns.store), view.count as i64)?
+    for i in 0..view.count
+        index.add(name_hash(view.entry(i).name_view()), i as i64)
+    if not ns.store.keep_names(dir, index)
+        return None
+    Some(index)
+
+# What dir_edit did to a directory's entries, for the index of their names.
+enum EntryEdit
+    Replaced            # an entry kept its name and place
+    Added(i32)          # a new entry, at this index: the last
+    Removed(i32)        # the entry at this index; those after it moved down
+
+# The edit dir_edit made of entry `idx` (-1 for none) among `count`:
+# `removing` it, or setting it.
+fn edit_of(idx: i32, count: i32, removing: bool) -> EntryEdit
+    if removing
+        return EntryEdit.Removed(idx)
+    if idx < 0 then EntryEdit.Added(count) else EntryEdit.Replaced
+
+# Bring the name index of directory `dir`, if it has one, up to `edit` of
+# entry `name`. An index too full for one more name is dropped, for the
+# next lookup to build at the new size.
+fn names_after_edit(ns: *Namespace, dir: *BlobId, name: StrView, edit: EntryEdit)
+    var index: DirIndex = match ns.store.names(dir)
+        Some(i) => i
+        None => return
+    match edit
+        Replaced => pass
+        Added(at) =>
+            if index.fits(at as i64 + 1)
+                index.add(name_hash(name), at as i64)
+            else
+                ns.store.drop_names(dir)
+        Removed(at) => index.remove(name_hash(name), at as i64)
 
 # Store a directory blob as a draft; the caller gets one reference, and the
 # draft one on each blob its entries name.
@@ -488,6 +583,7 @@ fn dir_edit(
         for b in from..bytes.len
             bytes[b - entry_size] = bytes[b]
     *(bytes.ptr as *u32) = new_count as u32
+    names_after_edit(ns, dir, name, edit_of(idx, count, child == null))
     if new_count < count
         match ns.store.edit(dir, dir_serialized_size(new_count as u32) as i64)
             Some(_) => pass
@@ -647,10 +743,9 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
     var owned: bool = sole_draft(ns, @dir)
     var next: StrView = strview_empty()
     while path_iter_next(@iter, @next)
-        let idx: i32 = find_entry_in_dir(ns, @dir, name)
-        if idx < 0
-            return ErrorCode.NotFound
-        let entry: NsEntry = read_dir_entry(ns, @dir, idx)
+        let entry: NsEntry = match lookup_entry(ns, @dir, name)
+            Some(e) => e
+            None => return ErrorCode.NotFound
         if not dir_entry_is_dir(@entry)
             return ErrorCode.NotADirectory
         if not parents.push(Ancestor { dir: dir, name: name, meta: entry.metadata, owned: owned })
@@ -705,12 +800,11 @@ fn resolve_kind(ns: *Namespace, path: StrView, is_dir_out: *bool) -> BlobId
     while path_iter_next(@iter, @name)
         if not current_is_dir
             return blob_id_zero()
-        let idx: i32 = find_entry_in_dir(ns, @current, name)
-        if idx < 0
-            return blob_id_zero()
-        var entry: NsEntry = read_dir_entry(ns, @current, idx)
-        current = blob_id_copy(@entry.blob_id)
-        current_is_dir = dir_entry_is_dir(@entry)
+        let stored: *DiskDirEntry = match lookup_stored(ns, @current, name)
+            Some(e) => e
+            None => return blob_id_zero()
+        current = stored.blob()
+        current_is_dir = stored.kind == ENTRY_DIRECTORY
     *is_dir_out = current_is_dir
     current
 
@@ -1019,10 +1113,9 @@ fn find_entry(ns: *Namespace, path: StrView) -> Result<NsEntry, ErrorCode>
                 if not dir_entry_is_dir(@e)
                     return Err(ErrorCode.NotADirectory)
             None => pass
-        let idx: i32 = find_entry_in_dir(ns, @current, name)
-        if idx < 0
-            return Err(ErrorCode.NotFound)
-        var entry: NsEntry = read_dir_entry(ns, @current, idx)
+        var entry: NsEntry = match lookup_entry(ns, @current, name)
+            Some(e) => e
+            None => return Err(ErrorCode.NotFound)
         current = blob_id_copy(@entry.blob_id)
         found = Some(entry)
     match found
@@ -1075,19 +1168,16 @@ pub fn namespace_first_link(ns: *Namespace, path: StrView, follow_last: bool) ->
     var iter: PathIter = path_iter_new(path)
     var name: StrView = strview_empty()
     while path_iter_next(@iter, @name)
-        let idx: i32 = find_entry_in_dir(ns, @current, name)
-        if idx < 0
-            return None
-        var entry: NsEntry = read_dir_entry(ns, @current, idx)
-        if entry.kind == ENTRY_SYMLINK
+        let stored: *DiskDirEntry = lookup_stored(ns, @current, name)?
+        current = stored.blob()
+        if stored.kind == ENTRY_SYMLINK
             let end: i64 = (name.ptr as u64 - path.ptr as u64) as i64 + name.len
             if end < path.len or follow_last
-                let bytes: Span<u8> = memory_store_get_span((*ns).store, @entry.blob_id)
+                let bytes: Span<u8> = memory_store_get_span((*ns).store, @current)
                 return Some(LinkHit { end: end, target: StrView { ptr: bytes.ptr, len: bytes.len } })
             return None
-        if not dir_entry_is_dir(@entry)
+        if stored.kind != ENTRY_DIRECTORY
             return None
-        current = blob_id_copy(@entry.blob_id)
     None
 
 # ============================================================================
@@ -1300,23 +1390,31 @@ pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode
     var current: BlobId = blob_id_copy(@(*ns).root)
     var iter: PathIter = path_iter_new(path)
     var name: StrView = strview_empty()
+    var last: Option<*DiskDirEntry> = None
     while path_iter_next(@iter, @name)
-        if not st.is_dir
-            return Err(ErrorCode.NotADirectory)
-        let idx: i32 = find_entry_in_dir(ns, @current, name)
-        if idx < 0
-            return Err(ErrorCode.NotFound)
-        var entry: NsEntry = read_dir_entry(ns, @current, idx)
-        current = blob_id_copy(@entry.blob_id)
-        st = NsStat {
-            is_dir: dir_entry_is_dir(@entry),
-            is_link: entry.kind == ENTRY_SYMLINK,
-            size: entry.metadata.size,
-            modified: entry.metadata.modified,
-            mode: entry.metadata.mode,
-            file: if dir_entry_is_dir(@entry) then 0 else entry.metadata.file,
-            links: 1
-        }
+        match last
+            Some(at) =>
+                if at.kind != ENTRY_DIRECTORY
+                    return Err(ErrorCode.NotADirectory)
+            None => pass
+        let stored: *DiskDirEntry = match lookup_stored(ns, @current, name)
+            Some(e) => e
+            None => return Err(ErrorCode.NotFound)
+        current = stored.blob()
+        last = Some(stored)
+    match last
+        Some(at) =>
+            let entry: NsEntry = dir_entry_deserialize(at as *u8)
+            st = NsStat {
+                is_dir: dir_entry_is_dir(@entry),
+                is_link: entry.kind == ENTRY_SYMLINK,
+                size: entry.metadata.size,
+                modified: entry.metadata.modified,
+                mode: entry.metadata.mode,
+                file: if dir_entry_is_dir(@entry) then 0 else entry.metadata.file,
+                links: 1
+            }
+        None => pass
     if st.file != 0
         st.links = count_names(ns, @ns.root, st.file)
     Ok(st)
