@@ -1114,7 +1114,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_shell_boot.sh",
         # Its two shards.
         *2 * ['KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 EXPECT_FAIL=smoke/fail '
-              "bash projects/harland/tools/boot_suite.sh smoke,core"],
+              "EXPECT_CRASH=crash/panic KERNEL_WORDS=panic-on-request "
+              "bash projects/harland/tools/boot_suite.sh smoke,core,crash"],
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_dig_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -3482,7 +3483,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with a VMX guest (hypercalls, timer, EPT)',
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
     'Boot harland to an rzsh prompt (scripted serial session)',
-    'Boot harland once and run the smoke and core suites (a result per test)',
+    'Boot harland and run the smoke, core and crash suites (a result per test)',
     'Boot harland and run /bin/dig against a hermetic DNS fixture',
     'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
     'Boot harland and clone and fetch with /bin/deckard',

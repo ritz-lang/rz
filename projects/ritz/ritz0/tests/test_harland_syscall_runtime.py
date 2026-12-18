@@ -55,7 +55,7 @@ AREAS = {
         "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_wait_any_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
-        "sys_reboot_handler",
+        "sys_reboot_handler", "sys_panic_test_handler",
         "sys_boot_progress_handler",
     ],
     "file": [
@@ -364,8 +364,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0x11F, 0x120); 131 with BlockHeaderRead (0xB12, the unlock client's
     # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
     # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
-    # events).
-    assert len(regs) == 133, regs
+    # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
+    # suite).
+    assert len(regs) == 134, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
