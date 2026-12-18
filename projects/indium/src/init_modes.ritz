@@ -23,8 +23,9 @@ import ritzlib.span { Span, span_from_vec, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
-import boot_mode { BootMode, RunCommand, run_gets_gpu }
+import boot_mode { BootMode, RunCommand, ServicesLog, run_gets_gpu }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
+import svc.svc_log { SERVICES_LOG }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import libnet.attach { net_addr_snapshot }
 
@@ -66,6 +67,7 @@ pub const INIT_BLOCK_HANDLE: u64 = (11 << 32) | 10
 const INIT_QUEUE_HANDLE: u64 = (12 << 32) | 11
 
 const SVCD_PATH: StrView = "/bin/svcd"
+const SVCLOG_PATH: StrView = "/bin/svclog"
 # Where sshd=on's svcd reads its manifests.
 const SSHD_SERVICES_DIR: StrView = "/etc/sshd"
 # Where the services' svcd beside a developer's mode reads its manifests.
@@ -526,19 +528,19 @@ fn spawn_svcd(system: @Job) -> Result<i32, Errno>
 pub fn start_sshd_beside(mode: @BootMode)
     match *mode
         Shell | Login | Prism | PrismV2 | Services | Unlock =>
-            let _ = start_svcd_beside(SSHD_SERVICES_DIR, "sshd's svcd")
+            let _ = start_svcd_beside(SSHD_SERVICES_DIR, "sshd's svcd", ServicesLog.Console)
         Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
 
 # Start svcd on /etc/services beside `mode` when the mode asks for it:
-# the image's services (netd first) under a supervisor that restarts them.
-# When the kernel's netd runs, svcd's takes the NIC from it: init waits for
-# that and for the new lease, so the console and resolvd start on the
-# network as it stays, not on the netd about to go.
-pub fn start_services_beside(mode: @BootMode)
+# the image's services (netd first) under a supervisor that restarts them,
+# their lines to `log`. When the kernel's netd runs, svcd's takes the NIC
+# from it: init waits for that and for the new lease, so the console and
+# resolvd start on the network as it stays, not on the netd about to go.
+pub fn start_services_beside(mode: @BootMode, log: ServicesLog)
     if not mode.starts_services()
         return
     let hands_over: bool = kernel_netd_runs()
-    if not start_svcd_beside(SERVICES_DIR, "the services' svcd")
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", log)
         return
     if hands_over
         settle_network()
@@ -562,10 +564,10 @@ fn settle_network()
     print("[init] svcd's netd has no lease after {LEASE_WAIT_MS} ms\n")
 
 # A svcd, `what` in its log lines, in a `system` job of its own, supervising
-# the manifests in `dir` beside whatever the mode runs. init does not wait
-# for it, and a failure to start it (logged; false) leaves the mode running
-# without it.
-fn start_svcd_beside(dir: StrView, what: StrView) -> bool
+# the manifests in `dir` beside whatever the mode runs, it and its services
+# writing to `log`. init does not wait for it, and a failure to start it
+# (logged; false) leaves the mode running without it.
+fn start_svcd_beside(dir: StrView, what: StrView, log: ServicesLog) -> bool
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let system: Job = match root.create_child()
         Ok(j) => j
@@ -578,13 +580,54 @@ fn start_svcd_beside(dir: StrView, what: StrView) -> bool
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
             return false
-    match cmd.spawn()
+    var feed: Option<Fd> = match log
+        File => log_to_file(@&cmd)
+        Console => None
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    match feed
+        Some(write_end) =>
+            var ours: Fd = write_end
+            let _ = ours.close()
+        None => pass
+    match spawned
         Ok(child) =>
             print("[init] {what} started (pid {child.pid()})\n")
             true
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
             false
+
+# Send `cmd`'s stdout and stderr down a pipe to a new svclog, which adds
+# them to SERVICES_LOG: the pipe's write end, for init to close once `cmd`
+# has started. None, the reason on the console, when there is no pipe or no
+# svclog: `cmd` then writes to the console.
+fn log_to_file(cmd: @&Command) -> Option<Fd>
+    var p: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            print("[init] no pipe for {SERVICES_LOG} (errno {e.code()}): the services log to the console\n")
+            return None
+    let started: Result<Child, Errno> = start_svclog(@p.read)
+    let _ = p.read.close()
+    match started
+        Ok(_) =>
+            cmd.stdout_to(@p.write)
+            cmd.stderr_to(@p.write)
+            Some(p.write)
+        Err(e) =>
+            print("[init] svclog did not start (errno {e.code()}): the services log to the console\n")
+            let _ = p.write.close()
+            None
+
+# svclog on `input`, holding only the namespace it writes its log through.
+fn start_svclog(input: @Fd) -> Result<Child, Errno>
+    let args: [2]StrView = [SVCLOG_PATH, SERVICES_LOG]
+    var cmd: Command = command(SVCLOG_PATH, @args)
+    cmd.stdin_from(input)
+    cmd.exact_caps()
+    let namespace: CapHandle = CapHandle.from_packed(INIT_NAMESPACE_HANDLE)
+    cmd.seed_cap(@namespace)?
+    cmd.spawn()
 
 # svcd's command line `args` in `system`, holding the job with every right
 # and init's CHANNEL, NAMESPACE, RESOLVER, DEVICE and QUEUE, and nothing

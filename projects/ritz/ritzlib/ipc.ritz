@@ -176,18 +176,22 @@ pub const WAIT_FDS_MAX: i64 = 64
 const WAIT_RECORDS_MAX: i64 = 8
 
 # What a wait watches: channel endpoints this process receives on, its pipe
-# and pty fds, and optionally the input device.
+# and pty fds, and optionally the input device and its children's exits.
 pub struct Watch
     endpoints: [WAIT_ENDPOINTS_MAX]u64     # packed handles
     count: i64
     fds: [WAIT_FDS_MAX]i32
     fd_count: i64
     input: bool
+    children: bool
 
 impl Watch
     # A watch on nothing: its wait only times out.
     pub fn new() -> Watch
-        Watch { endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, fds: [0; WAIT_FDS_MAX], fd_count: 0, input: false }
+        Watch {
+            endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0, fds: [0; WAIT_FDS_MAX], fd_count: 0,
+            input: false, children: false,
+        }
 
     # Watch `endpoint` too. False, and nothing added, when the watch
     # already holds WAIT_ENDPOINTS_MAX.
@@ -217,13 +221,19 @@ impl Watch
     pub fn add_input(self: @&Watch)
         self.input = true
 
+    # Watch this process's children too: a child's exit wakes the wait,
+    # once for every exit since the last wait it woke. The wait reaps
+    # nothing: Child.try_wait collects each exited child.
+    pub fn add_children(self: @&Watch)
+        self.children = true
+
     # How many endpoints the watch holds.
     pub fn endpoints(self: @Watch) -> i64
         self.count
 
     # Park until a watched endpoint has a message or has lost its peer, a
-    # watched fd can be read, the input device has a record, or `timeout`
-    # passes: Ok(true) when
+    # watched fd can be read, the input device has a record, a watched
+    # child has exited, or `timeout` passes: Ok(true) when
     # something is ready, Ok(false) at the timeout (a timeout of zero or
     # less checks once). The wait takes nothing: recv and input_poll do, and
     # what they leave keeps the next wait from parking. Err(Perm) for an
@@ -274,8 +284,10 @@ struct WaitRequest
     out_count: u32
     flags: u32
 
-# WaitRequest.flags: the input device is a source.
+# WaitRequest.flags: the input device is a source; the caller's children's
+# exits are a source.
 const WAIT_INPUT: u32 = 1
+const WAIT_CHILD: u32 = 4
 # The wait's answer when it copied records out; 1 is the deadline.
 const WAIT_COLLECTED: i64 = 2
 
@@ -291,9 +303,18 @@ fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64
         sources: @sources[0], source_count: (watch.count + watch.fd_count) as u32,
         out_cap: WAIT_RECORDS_MAX as u32, out: @out[0],
         deadline: deadline_ms, out_count: 0,
-        flags: if watch.input then WAIT_INPUT else 0,
+        flags: wait_flags(watch),
     }
     syscall1(SYS_SHM_WAIT, @&req as i64)
+
+# The WaitRequest.flags `watch` asks for.
+fn wait_flags(watch: @Watch) -> u32
+    var flags: u32 = 0
+    if watch.input
+        flags = flags | WAIT_INPUT
+    if watch.children
+        flags = flags | WAIT_CHILD
+    flags
 
 [[target_os = "linux"]]
 fn platform_wait(watch: @Watch, deadline_ms: u64) -> i64

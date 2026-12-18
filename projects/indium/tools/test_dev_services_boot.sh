@@ -94,9 +94,10 @@ qemu-img convert -f raw -O qcow2 "$WORK/initramfs.tar" "$WORK/initramfs.qcow2" \
     || { echo "FAIL: qemu-img convert failed"; exit 1; }
 
 # True when resolvd announced it was serving after svcd's last netd start
-# in serial log $1: it reattached to the netd running now.
+# in serial log $1: it reattached to the netd running now. A service's line
+# may follow the shell's prompt on its line, so neither is anchored.
 serving_on_last_netd() {
-    awk '/^\[svcd\] started netd pid/ { serving = 0 } /^\[resolvd\] serving/ { serving = 1 }
+    awk '/\[svcd\] started netd pid/ { serving = 0 } /\[resolvd\] serving/ { serving = 1 }
          END { exit !serving }' "$1"
 }
 
@@ -109,7 +110,9 @@ boot() {
     mkdir -p "$dir/esp/EFI/BOOT" "$dir/esp/harland"
     cp "$LOADER_EFI" "$dir/esp/EFI/BOOT/BOOTX64.EFI"
     cp "$KERNEL_ELF" "$dir/esp/harland/kernel.elf"
-    printf '%s\n' "-- mode=$mode" > "$dir/esp/harland/cmdline"
+    # services-log=console: svcd's and netd_check's lines on the serial log
+    # these checks read, not in /run/svcd.log.
+    printf '%s\n' "-- mode=$mode services-log=console" > "$dir/esp/harland/cmdline"
     local vars=()
     for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
         if [ -f "$p" ]; then
@@ -136,8 +139,8 @@ boot() {
     local qemu=$!
     local waited=0
     while kill -0 "$qemu" 2>/dev/null; do
-        grep -aqE "^\[netd_check\] FAIL" "$serial" && break
-        grep -aqE "^\[netd_check\] done" "$serial" && serving_on_last_netd "$serial" && break
+        grep -aqE "\[netd_check\] FAIL" "$serial" && break
+        grep -aqE "\[netd_check\] done" "$serial" && serving_on_last_netd "$serial" && break
         grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$serial" && break
         [ "$waited" -ge "$TIMEOUT" ] && break
         sleep 1
@@ -171,10 +174,10 @@ check_mode() {
     has "[init] the services' svcd started" || mfail "init did not start the services' svcd"
     has "[svcd] supervising 2 service(s)" || mfail "svcd does not supervise the image's netd and netd_check"
     has "[netd_check] done" || mfail "netd_check gave no verdict"
-    grep -a "^\[netd_check\] FAIL" "$log" | while read -r line; do echo "FAIL: mode=$mode: $line"; done
+    grep -a "\[netd_check\] FAIL" "$log" | while read -r line; do echo "FAIL: mode=$mode: $line"; done
     has "[netd_check] FAIL" && mode_ok=0
     local pids
-    mapfile -t pids < <(sed -n 's/^\[svcd\] started netd pid \([0-9]*\) .*/\1/p' "$log")
+    mapfile -t pids < <(sed -n 's/.*\[svcd\] started netd pid \([0-9]*\) .*/\1/p' "$log")
     if [ "${#pids[@]}" -lt 2 ]; then
         mfail "svcd started netd ${#pids[@]} time(s), not twice"
     elif [ "${pids[0]}" = "${pids[1]}" ]; then

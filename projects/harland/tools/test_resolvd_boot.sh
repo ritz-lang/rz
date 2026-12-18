@@ -92,7 +92,9 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
-printf '%s\n' "-- mode=shell" > "$WORK/esp/harland/cmdline"
+# services-log=console: the lines of svcd's netd on the serial log, beside
+# the kernel's netd's, for the control-page count below.
+printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp/harland/cmdline"
 
 vars=()
 if [ -n "$OVMF_VARS" ]; then

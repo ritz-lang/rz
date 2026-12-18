@@ -284,6 +284,10 @@ SESSION = [
      lambda ls: _listing(ls) == ["init"]),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
+    # The services' svcd beside mode=shell writes to its log, through
+    # svclog, and not over the shell.
+    ("cat /run/svcd.log", "the services' svcd logs to /run/svcd.log",
+     lambda ls: "[svcd] supervising 1 service(s)" in _listing(ls)),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",

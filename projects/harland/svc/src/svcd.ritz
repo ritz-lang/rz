@@ -46,6 +46,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { list_dir, path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
+import ritzlib.ipc { Watch }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.job { Job, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
@@ -54,7 +55,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms, sleep_ms }
 import svc_control {
     ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
 }
@@ -66,14 +67,12 @@ import svcd_trial {
     digest_of, finish_request, make_requests_dir, next_request, start_candidate,
 }
 import svcd_binary { BinaryError, drop_copy, make_binary_dir, verified_copy }
+import svcd_wake { REQUEST_POLL_MS, earliest, park_ms }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
 # it and passing that on to them, never ending or listing it.
 const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DERIVE
-const POLL_MS: i64 = 100
-# Ticks between looks at the request queue.
-const REQUEST_TICKS: i64 = 5
 const EXIT_NO_SYSTEM_JOB: i32 = 2
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
@@ -206,6 +205,13 @@ impl Service
             Up(running) => Ok(running.child.pid())
             Waiting(_) => Err(RestartError.NotStarted)
             Stopped | Failed => Err(RestartError.NotStarted)
+
+    # When the service starts again, if it is waiting out its backoff.
+    fn due_ms(self: @Service) -> Option<i64>
+        match self.state
+            Waiting(at_ms) => Some(at_ms)
+            Up(_) => None
+            Stopped | Failed => None
 
     # Move the service on: notice an exit, or start it once its wait ends.
     fn tick(self: @&Service, holdings: @Holdings, now_ms: i64)
@@ -931,13 +937,43 @@ pub fn main(args: Span<StrView>) -> i32
     make_binary_dir()
     var desk: Desk = Desk { dir: dir, ledger: ledger_new(), trials: vec_new<Trial>() }
     let clock: Instant = Instant.now()
-    var ticks: i64 = 0
+    let parking: Parking = parking_new()
+    var requests_ms: i64 = 0
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
+        var due: Option<i64> = None
         for i in 0..services.len()
             let service: @&Service = @&services[i]
             service.tick(@holdings, now_ms)
-        if ticks % REQUEST_TICKS == 0 or desk.trials.len() > 0
+            due = earliest(due, service.due_ms())
+        if desk.trials.len() > 0 or now_ms >= requests_ms
             serve_requests(@&desk, @&services, @holdings, now_ms)
-        ticks += 1
-        sleep_ms(POLL_MS)
+            requests_ms = now_ms + REQUEST_POLL_MS
+        parking.park(park_ms(now_ms, requests_ms, due, desk.trials.len() > 0))
+
+# How svcd parks between rounds: woken by a child's exit, or, on a kernel
+# that will not wait on children, only by the clock.
+enum Parking
+    OnChildren(Watch)
+    Sleeping
+
+impl Parking
+    # Park `ms`, or until a child exits.
+    fn park(self: @Parking, ms: i64)
+        match *self
+            OnChildren(watch) =>
+                match watch.wait(duration_ms(ms))
+                    Ok(_) => pass
+                    Err(_) => sleep_ms(ms)
+            Sleeping => sleep_ms(ms)
+
+# A Watch on svcd's children if the kernel takes one, else Sleeping, named
+# on the console.
+fn parking_new() -> Parking
+    var watch: Watch = Watch.new()
+    watch.add_children()
+    match watch.wait(duration_ms(0))
+        Ok(_) => Parking.OnChildren(watch)
+        Err(e) =>
+            print("[svcd] cannot wait on its children (errno {e.code()}): polling them\n")
+            Parking.Sleeping

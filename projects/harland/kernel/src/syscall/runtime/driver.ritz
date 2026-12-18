@@ -106,7 +106,11 @@ import cap.table {
     cap_irq_owner_move,
 }
 import mm.shm { shm_live, shm_detach_expired }
-import proc.table { BLOCK_WAIT, PROC_BSP_CPU, proc_current, proc_current_pid, proc_current_slot, proc_block, proc_unblock_current, proc_reap_pending, proc_on_cpu }
+import proc.table {
+    BLOCK_WAIT, PROC_BSP_CPU, WAIT_SET_CHILDREN, proc_current, proc_current_pid, proc_current_slot,
+    proc_block, proc_unblock_current, proc_reap_pending, proc_on_cpu, proc_child_exit_pending,
+    proc_take_child_exit,
+}
 import arch.x86_64.percpu { cpu_index }
 import mm.tlb { TLB_CLEAR, TLB_QUARANTINE, tlb_unmap_on }
 import proc.sched { sched_block }
@@ -123,8 +127,9 @@ import syscall.runtime.input { input_records_pending }
 import syscall.runtime.poll { stdin_readable, fd_source_ok, fd_readable }
 import driver_abi.wait {
     WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_DATA, EVENT_INPUT, EVENT_STDIN,
+    EVENT_CHILD,
     WAIT_FLAGS, SOURCE_CAP, SOURCE_FD,
-    WAIT_INPUT, WAIT_STDIN,
+    WAIT_INPUT, WAIT_STDIN, WAIT_CHILD,
     WAIT_SOURCE_CAP, WAIT_OUT_CAP, WAIT_NOTIFY_CAP, DEVICE_WAIT_MS,
 }
 import mm.pmm { PAGE_SIZE }
@@ -287,6 +292,8 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: WaitPlan) -> RequestCheck
         checked.plan.add_input()
     if (req.flags & WAIT_STDIN) != 0
         checked.plan.add_stdin()
+    if (req.flags & WAIT_CHILD) != 0
+        checked.plan.add_children()
     if uptr_check_write(req.out as *u8, req.out_cap as u64 * sizeof(WaitEvent) as u64) != 0
         return RequestCheck.Refused(Errno.Fault)
     checked.out = req.out
@@ -339,6 +346,8 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
             let _ = got.add(0, EVENT_INPUT, checked.out_cap)
         if checked.plan.with_stdin and stdin_readable()
             let _ = got.add(0, EVENT_STDIN, checked.out_cap)
+        if checked.plan.with_children and proc_take_child_exit()
+            let _ = got.add(0, EVENT_CHILD, checked.out_cap)
         collect_fds(@checked.plan, @&got, checked.out_cap)
         if got.count > 0
             var i: u32 = 0
@@ -359,10 +368,12 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, checked: *CheckedRequest, deadline
         # The eventcount sleep (SMP_USER.md §4): announce BLOCKED with a
         # locked xchg, then re-check; a post that landed after the collect
         # above keeps it running ("sleep.announce", "sleep.recheck").
-        proc_block(BLOCK_WAIT, 0)
+        proc_block(BLOCK_WAIT, if checked.plan.with_children then WAIT_SET_CHILDREN else 0)
         let input: bool = checked.plan.with_input and input_records_pending()
         let stdin: bool = checked.plan.with_stdin and stdin_readable()
-        if input or stdin or fds_ready(@checked.plan) or waitset_pending(@checked.plan, pid as u64)
+        let child: bool = checked.plan.with_children and proc_child_exit_pending()
+        let sources: bool = fds_ready(@checked.plan) or waitset_pending(@checked.plan, pid as u64)
+        if input or stdin or child or sources
             proc_unblock_current()
         sched_block()
     waitset_disarm(slot)

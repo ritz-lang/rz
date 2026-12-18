@@ -3710,6 +3710,7 @@ pub struct Received
 | `w.add_endpoint(h)` | `fn(@CapHandle) -> bool` | Watch an endpoint too; false past `WAIT_ENDPOINTS_MAX` (8) |
 | `w.add_fd(fd)` | `fn(@Fd) -> bool` | Watch a pipe's read end or a pty end too; false past `WAIT_FDS_MAX` (64) |
 | `w.add_input()` | `fn()` | Watch the input device too (needs the input capability) |
+| `w.add_children()` | `fn()` | Watch this process's children too: an exit wakes the wait once; `Child.try_wait` reaps |
 | `w.endpoints()` | `fn() -> i64` | How many endpoints are watched |
 | `w.fds()` | `fn() -> i64` | How many fds are watched |
 | `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd can be read (bytes, or the other side gone), or input has a record (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing. `Err(Perm)` for an endpoint without RECV or input without the capability, `Err(BadF)` for an fd that is no pipe read end or pty |

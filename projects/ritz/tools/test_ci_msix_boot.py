@@ -1858,7 +1858,7 @@ def test_vtd_shell_boots_init_in_shell_mode_with_a_udp_hostfwd(tree):
     cmdlines = (tree["tmp"] / "stub.log.cmdline").read_text().splitlines()
     shell_boots = {"vtd-shell", "e1000e-shell", "e1000e-msi-shell"}
     assert cmdlines == [
-        "-- mode=shell" if b in shell_boots else "(none)" for b in ALL_BOOTS.split()
+        "-- mode=shell services-log=console" if b in shell_boots else "(none)" for b in ALL_BOOTS.split()
     ]
     assert "--init" not in (tree["tmp"] / "mkinitramfs.argv").read_text()
 

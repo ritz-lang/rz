@@ -199,6 +199,7 @@ REPLIES = {
     # /sys, the kernel's read-only view.
     "cat /sys/proc/1/name": "init\n",
     "ps": "PID\tPPID\tSTATE\tNAME\n1\t0\tRUNNING\tinit\n2\t1\tRUNNING\trzsh\n",
+    "cat /run/svcd.log": "[svcd] supervising 1 service(s)\n[svcd] started netd pid 4 job 3 from /bin/netd\n",
     "ls -1 /sys/pci": "0000:00:03.0\n0000:00:04.0\n",
     "ping --help": "Usage: ping [-6] [-c N] [-i secs] [-W secs] <addr|host>\n",
     "ping 1.1.1.1": "ping: NetAttach: Errno.NoDev (no network service) (-19)\n",

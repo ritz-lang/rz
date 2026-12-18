@@ -289,7 +289,9 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 cp -r "$WORK/esp" "$WORK/esp-shell"
-printf '%s\n' "-- mode=shell" > "$WORK/esp-shell/harland/cmdline"
+# services-log=console: the lines of svcd's netd on the serial log the
+# netd checks read.
+printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp-shell/harland/cmdline"
 # This ESP asks for the kernel's pre-init network self-tests:
 # the boot option is the presence of this marker on the boot volume. Every
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from

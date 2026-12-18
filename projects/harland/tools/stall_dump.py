@@ -44,7 +44,7 @@ PROC_LAYOUT = {
     "on": 68,
     "name": 76,
     "name_len": 108,
-    "stride": 696,
+    "stride": 712,
 }
 PROC_NAME_MAX = 32
 

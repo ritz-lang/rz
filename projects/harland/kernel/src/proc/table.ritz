@@ -111,6 +111,9 @@ pub const BLOCK_VCPU: u8 = 8        # for one of its vCPUs to park (vm/svm.ritz 
 # BLOCK_CHILD's wait_pid when the process waits on a set of its children
 # (wait_any): any child's exit wakes it, and it looks at its set again.
 pub const WAIT_ANY_CHILD: u64 = 0
+# BLOCK_WAIT's wait_pid when its wait set is under WAIT_CHILD: a child's
+# exit wakes it as well as the set's sources. 0 otherwise.
+pub const WAIT_SET_CHILDREN: u64 = 1
 
 # Proc.flags
 pub const PROC_REAP: u8 = 1         # exit at the next return to user (proc_mark_exit)
@@ -169,6 +172,13 @@ pub struct IoBytes
     read: u64
     written: u64
 
+# A process's children's exits, latched for a wait under WAIT_CHILD: each
+# exit adds one to `posted` (atomic only, from the child's CPU); a wait
+# that reports it sets `seen` to it, so one exit is reported once.
+pub struct ChildExits
+    posted: u64
+    seen: u64
+
 pub struct Proc
     pid: u64
     word: u64               # the state word: generation << 32 | state (above); atomic only
@@ -193,6 +203,7 @@ pub struct Proc
     run: RunClock           # its time on a CPU (proc/runclock.ritz)
     io: IoBytes
     syscalls: u64           # syscalls it has made (/sys/proc/<pid>/syscalls); atomic loads and stores
+    child_exits: ChildExits
 
 var procs: [MAX_PROCS]Proc
 # This CPU's current slot plus one, by CPU index: 0 is none (before init, or
@@ -276,6 +287,7 @@ fn proc_free(i: i32)
     procs[i].run = RunClock.new()
     procs[i].io = IoBytes { read: 0, written: 0 }
     atomic_store(@procs[i].syscalls, 0)
+    procs[i].child_exits = ChildExits { posted: 0, seen: 0 }
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -409,6 +421,7 @@ pub fn proc_enter_init(pml4: u64) -> i32
     p.run = RunClock.new()
     p.io = IoBytes { read: 0, written: 0 }
     atomic_store(@p.syscalls, 0)
+    p.child_exits = ChildExits { posted: 0, seen: 0 }
     (*p).exit_code = 0
     (*p).home = PROC_BSP_CPU
     atomic_store(@(*p).on, PROC_BSP_CPU as u32)
@@ -452,6 +465,7 @@ pub fn proc_new_child() -> i32
     c.run = RunClock.new()
     c.io = IoBytes { read: 0, written: 0 }
     atomic_store(@c.syscalls, 0)
+    c.child_exits = ChildExits { posted: 0, seen: 0 }
     (*c).exit_code = 0
     # The BSP, whatever the parent's home: only the kernel places a process
     # elsewhere (proc_set_home).
@@ -660,15 +674,44 @@ pub fn proc_exit_current(code: i64) -> i32
         return 0
     set_state(me, PROC_ZOMBIE)
     let pi: i32 = (*c).parent
+    # Posted before the parent's word is read: either this sees it BLOCKED
+    # or its re-check after proc_block sees the post.
+    atomic_fetch_add(@procs[pi].child_exits.posted, 1)
     let pw: u64 = word_of(pi)
-    let waiting: bool = procs[pi].block == BLOCK_CHILD and waits_for(procs[pi].wait_pid, (*c).pid)
-    if word_state(pw) == PROC_BLOCKED and waiting
+    let woken: bool = woken_by_exit(procs[pi].block, procs[pi].wait_pid, c.pid)
+    if word_state(pw) == PROC_BLOCKED and woken
         wake_word(pi, pw)
     0
+
+# True when a parent blocked for `block` on `wait_pid` is woken by child
+# `pid`'s exit: a wait for it or for any child, or a wait set under
+# WAIT_CHILD.
+fn woken_by_exit(block: u8, wait_pid: u64, pid: u64) -> bool
+    if block == BLOCK_CHILD
+        return waits_for(wait_pid, pid)
+    block == BLOCK_WAIT and wait_pid == WAIT_SET_CHILDREN
 
 # True when a parent blocked on child `wait_pid` is woken by child `pid`'s exit.
 fn waits_for(wait_pid: u64, pid: u64) -> bool
     wait_pid == pid or wait_pid == WAIT_ANY_CHILD
+
+# True when a child of the running process has exited since its last
+# WAIT_CHILD wait reported one, without taking it: a sleeper's re-check.
+pub fn proc_child_exit_pending() -> bool
+    let me: i32 = cur()
+    me >= 0 and atomic_load(@procs[me].child_exits.posted) != procs[me].child_exits.seen
+
+# proc_child_exit_pending, and take what it saw: the next call is false
+# until another child exits.
+pub fn proc_take_child_exit() -> bool
+    let me: i32 = cur()
+    if me < 0
+        return false
+    let posted: u64 = atomic_load(@procs[me].child_exits.posted)
+    if posted == procs[me].child_exits.seen
+        return false
+    procs[me].child_exits.seen = posted
+    true
 
 # The running process's child `pid`: PROC_CHILD_EXITED with its exit code in
 # *code (not reaped), PROC_CHILD_LIVE while it runs or blocks, or
