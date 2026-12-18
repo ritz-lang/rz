@@ -39,7 +39,7 @@ import goliath.ref {
     Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, REF_SIZE, place_encode, ref_encode
 }
 import goliath.node {
-    NodeHeader, NodeView, TreeKind, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
+    NodeHeader, NodeView, TreeKind, decode_node, NODE_HEADER_LEN, NODE_TRAILER_LEN, NODE_MAX_ITEMS
 }
 import goliath.tree_body {
     BodyError, LeafEntry, BranchEntry, TREE_KEY_MAX, key_order, leaf_item_len, branch_item_len,
@@ -89,6 +89,11 @@ pub trait NodeStore
     # Copy `copy` of the node at `at` was not believed, for `why`. `good`
     # is the node's bytes from a copy that verified, or None when none did.
     fn node_copy_failed(self: @&Self, copy: i64, at: Laddr, why: NodeFault, good: Option<[u8]>)
+    # After no copy at its Place verified: read into `into` the block `want`
+    # names from wherever a scan by hash found it, and say true. False for
+    # a store that does not scan, or has not found it yet; a salvage store
+    # notes the want for its next scan (block_scan.ritz).
+    fn relocated(self: @&Self, want: @Ref, into: [u8]) -> bool
 
 # Why a tree operation did not complete.
 pub enum TreeError
@@ -588,7 +593,39 @@ fn fetch_node<S: NodeStore>(
                 failed.push(FailedCopy { copy: c, why: why })
     for i in 0..failed.len()
         store.node_copy_failed(failed[i].copy, at, failed[i].why, None)
-    Err(lost_node(at, @failed))
+    match relocated_node(store, edge, kind, keys)
+        Some(node) => Ok(Fetched { node: node, fresh: false })
+        None => Err(lost_node(at, @failed))
+
+# The node `edge` names, from the first of its copies that verifies or,
+# failing those, from where the store's scan found it (`relocated`).
+pub fn node_fetch<S: NodeStore>(
+    store: @&S,
+    edge: @Edge,
+    kind: TreeKind,
+    keys: Option<@Sealer>,
+) -> Result<VerifiedNode, TreeError>
+    let fetched: Fetched = fetch_node(store, edge, kind, keys)?
+    Ok(fetched.node)
+
+# The node `edge` names from where the store's scan found it, verified at
+# the address its own trailer names: a node is written where it says it is,
+# so one found elsewhere moved whole, Place and all.
+fn relocated_node<S: NodeStore>(
+    store: @&S,
+    edge: @Edge,
+    kind: TreeKind,
+    keys: Option<@Sealer>,
+) -> Option<VerifiedNode>
+    var buf: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    if not store.relocated(@edge.want, buf[0..NODE_SIZE])
+        return None
+    let own: Laddr = match decode_node(buf[0..NODE_SIZE])
+        Ok(view) => Laddr { block: view.address }
+        Err(_) => return None
+    match node_verify(buf, @edge.want, own, kind, keys)
+        Ok(node) => Some(node)
+        Err(_) => None
 
 struct Fetched
     node: VerifiedNode

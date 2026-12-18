@@ -1,0 +1,138 @@
+# salvage_mount: a read-only mount of any state a label slot still holds
+# (docs/GOLIATH2_PROPOSAL.md 6.12)
+#
+# A normal mount takes the newest state, or one of the held states before
+# it. Salvage takes any state the rings still name: its tree is read through
+# the chunk map of the first state whose chunk table opens, since a chunk's
+# stripes never change, and nothing is allocated, freed or committed. What
+# it reads is only as whole as the blocks later groups have not reused.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import cryptosec.hash { HashId }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.label { PoolLabel }
+import goliath.uberblock { Uberblock }
+import goliath.uberblock_ring { LabelDevice, RingError, RingState, ring_states }
+import goliath.block_scan { ScanMode }
+import goliath.chunk { ChunkItem, ChunkUse }
+import goliath.chunk_map { ChunkMap, table_of }
+import goliath.tree { NodeStore, node_fetch }
+import goliath.txg {
+    Groups, Committed, Space, SpaceSeal, FreeRun, TxgError, groups_open, groups_open_sealed
+}
+import goliath.pool { PoolError, POOL_TREE, pool_devices }
+import goliath.pool_key { MachineKey, PoolKeys, Sealer }
+import goliath.pool_read { node_sealer, space_sealer }
+import goliath.pool_mount { PoolDevices, MountError, pool_label, mount_keys, ring_step }
+
+
+# The space of a salvage mount: nothing is allocated, freed or sealed.
+pub struct FrozenSpace
+
+impl Space for FrozenSpace
+    fn alloc(self: @&FrozenSpace, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
+        None
+
+    fn release(self: @&FrozenSpace, at: Laddr, blocks: u64)
+        pass
+
+    fn seal(self: @&FrozenSpace, txg: u64, due: [FreeRun]) -> Result<SpaceSeal, TxgError>
+        Err(TxgError.ReadOnly)
+
+# The state of group `txg` on `devs`, mounted read-only for salvage: any
+# state a label slot of a device still holds, not only the held states;
+# NoState when none does, Diverged when two different states claim it. The
+# tree is read through the chunk map of the first state, `txg`'s then the
+# newest down, whose chunk table opens, or each device read as a whole copy
+# when none does. Under ScanMode.ByHash, a block no copy at its Place verifies is
+# looked for by hash (`PoolDevices.rescan`). Nothing is written: the space
+# refuses every allocation and the groups every commit.
+pub fn pool_mount_at<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    txg: u64,
+    key: Option<@MachineKey>,
+    mode: ScanMode,
+) -> Result<Groups<PoolDevices<D>, FrozenSpace>, MountError>
+    let set: [D] = span_from_vec<D>(@devs)
+    match pool_devices<D>(set)
+        Ok(_) => pass
+        Err(why) => return Err(MountError.Pool(why))
+    let label: PoolLabel = pool_label<D>(set)?
+    let states: Vec<RingState> = ring_step(ring_states<D>(set))?
+    let target: Uberblock = state_of(@states, txg)?
+    let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @target, key)?
+    let map: ChunkMap = salvage_map<D>(set, @states, @target, @label, space_sealer(@readers))
+    var pool: PoolDevices<D> = PoolDevices.salvaging(devs, map, target, mode)
+    match mode
+        ByHash => find_root<D>(@&pool, @target.root, node_sealer(@readers))?
+        Off => pass
+    let space: FrozenSpace = FrozenSpace {}
+    let last: Committed = Committed { txg: target.txg, root: target.root }
+    let opened = match readers
+        Some(r) => groups_open_sealed(pool, space, POOL_TREE, HashId.Blake3, last, r.node, r.data)
+        None => groups_open(pool, space, POOL_TREE, HashId.Blake3, last)
+    var g: Groups<PoolDevices<D>, FrozenSpace> = match opened
+        Ok(o) => o
+        Err(why) => return Err(MountError.Txg(why))
+    g.refuse_writes()
+    Ok(g)
+
+# Scan for the root `root` names when no copy at its Place verifies, so
+# the groups opened after find it where it is. A device that refuses the
+# scan's read fails the mount; a root found nowhere fails it when the
+# groups open.
+fn find_root<D: LabelDevice>(
+    pool: @&PoolDevices<D>,
+    root: @Edge,
+    keys: Option<@Sealer>,
+) -> Result<(), MountError>
+    match node_fetch<PoolDevices<D>>(pool, root, POOL_TREE, keys)
+        Ok(_) => return Ok(())
+        Err(_) => pass
+    if not pool.scan_due()
+        return Ok(())
+    match pool.rescan()
+        Ok(_) => Ok(())
+        Err(why) => Err(MountError.Pool(PoolError.Io(why)))
+
+# The one state of group `txg` among `states`.
+fn state_of(states: @Vec<RingState>, txg: u64) -> Result<Uberblock, MountError>
+    var found: Option<Uberblock> = None
+    for i in 0..states.len()
+        if states[i].state.txg == txg
+            if found.is_some()
+                return Err(MountError.Pool(PoolError.Ring(RingError.Diverged(txg))))
+            found = Some(states[i].state)
+    match found
+        Some(u) => Ok(u)
+        None => Err(MountError.NoState(txg))
+
+# The chunk map of the first of `target` and then `states`, newest first,
+# whose chunk table opens: a chunk's stripes never change, so any state's
+# table places the blocks of every other. Each device as one whole copy
+# when no table opens.
+fn salvage_map<D: LabelDevice>(
+    set: [D],
+    states: @Vec<RingState>,
+    target: @Uberblock,
+    label: @PoolLabel,
+    keys: Option<@Sealer>,
+) -> ChunkMap
+    let chunk_blocks: i64 = label.chunk_blocks as i64
+    match table_of<D>(set, target, keys)
+        Some(t) => return ChunkMap.of(span_from_vec<ChunkItem>(@t.items), chunk_blocks)
+        None => pass
+    for i in 0..states.len()
+        match table_of<D>(set, @states[i].state, keys)
+            Some(t) => return ChunkMap.of(span_from_vec<ChunkItem>(@t.items), chunk_blocks)
+            None => pass
+    var blocks: i64 = set[0].byte_count() / BLOCK_SIZE
+    for d in 1..set.len
+        let own: i64 = set[d].byte_count() / BLOCK_SIZE
+        if own < blocks
+            blocks = own
+    ChunkMap.whole(set.len, blocks)

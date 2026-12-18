@@ -1,0 +1,193 @@
+# block_scan: find a block by its hash when no copy at its Place verifies
+# (docs/GOLIATH2_PROPOSAL.md 6.12, salvage)
+#
+# A Ref names its block by hash, so a block whose address is wrong, or whose
+# chunk's stripe map is lost, is still somewhere on the devices. A salvage
+# read that finds no copy notes the Ref it wanted; a pass then reads every
+# device once, hashes the run starting at each block against every wanted
+# Ref of that length and hash id, and keeps where each one was found. The
+# reads that wanted them are retried and read from there.
+#
+# Memory is bounded: a pass looks for at most MAX_WANTED Refs, and a want
+# noted past that is dropped and noted again by the retry, for the next
+# pass. A Ref a pass did not find is not looked for again.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.hash { hash_256 }
+import goliath.format { Hash256, BLOCK_SIZE, HASH_LEN }
+import goliath.ref { Ref }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+
+# Whether a salvage read looks for a block by hash when no copy at its
+# Place verifies.
+pub enum ScanMode
+    Off
+    ByHash
+
+# The most Refs one pass looks for.
+pub const MAX_WANTED: i64 = 256
+
+# The blocks a pass reads from a device at a time, past the longest run.
+const WINDOW_BLOCKS: i64 = 256
+
+# Where a pass found the stored bytes of a Ref: a device of the set, by
+# index, and the byte its run starts at.
+pub struct Found
+    device: i64
+    byte: i64
+
+struct Located
+    hash: Hash256
+    stored_len: u32
+    at: Found
+
+# A run length and hash id that some wanted Ref has: each is hashed once at
+# every block of a device.
+struct Shape
+    stored_len: u32
+    hash_alg: u8
+
+fn same_hash(a: @Hash256, b: @Hash256) -> bool
+    for i in 0..HASH_LEN
+        if a.bytes[i] != b.bytes[i]
+            return false
+    true
+
+fn names(want: @Ref, hash: @Hash256, stored_len: u32) -> bool
+    want.stored_len == stored_len and same_hash(@want.hash, hash)
+
+# The Refs a salvage read wanted and did not find, and where a pass found
+# the ones it did.
+pub struct BlockScan
+    wanted: Vec<Ref>
+    located: Vec<Located>
+    missed: Vec<Ref>            # looked for by a pass, not found
+    dropped: bool               # a want did not fit the pass: another is due
+
+impl BlockScan
+    pub fn new() -> BlockScan
+        BlockScan {
+            wanted: vec_new<Ref>(),
+            located: vec_new<Located>(),
+            missed: vec_new<Ref>(),
+            dropped: false,
+        }
+
+    # Where a pass found the block `want` names; None when none has.
+    pub fn find(self: @BlockScan, want: @Ref) -> Option<Found>
+        for i in 0..self.located.len()
+            let l: @Located = @self.located[i]
+            if names(want, @l.hash, l.stored_len)
+                return Some(l.at)
+        None
+
+    # Note that a read wanted `want` and found no copy: the next pass looks
+    # for it, unless a pass already did or it is noted already.
+    pub fn note(self: @&BlockScan, want: @Ref)
+        if self.find(want).is_some() or self.has(@self.missed, want) or self.has(@self.wanted, want)
+            return
+        if self.wanted.len() >= MAX_WANTED
+            self.dropped = true
+            return
+        self.wanted.push(*want)
+
+    # True when a pass is due: some want is noted and not yet looked for.
+    pub fn is_due(self: @BlockScan) -> bool
+        self.wanted.len() > 0 or self.dropped
+
+    # How many Refs a pass has found.
+    pub fn found_count(self: @BlockScan) -> i64
+        self.located.len()
+
+    fn has(self: @BlockScan, list: @Vec<Ref>, want: @Ref) -> bool
+        for i in 0..list.len()
+            if names(want, @list[i].hash, list[i].stored_len)
+                return true
+        false
+
+    fn shapes(self: @BlockScan) -> Vec<Shape>
+        var out: Vec<Shape> = vec_new<Shape>()
+        for i in 0..self.wanted.len()
+            let w: @Ref = @self.wanted[i]
+            var seen: bool = false
+            for s in 0..out.len()
+                if out[s].stored_len == w.stored_len and out[s].hash_alg == w.hash_alg
+                    seen = true
+            if not seen
+                out.push(Shape { stored_len: w.stored_len, hash_alg: w.hash_alg })
+        out
+
+    # The blocks of the longest wanted run.
+    fn longest_blocks(self: @BlockScan) -> i64
+        var most: i64 = 1
+        for i in 0..self.wanted.len()
+            let blocks: i64 = (self.wanted[i].stored_len as i64 + BLOCK_SIZE - 1) / BLOCK_SIZE
+            if blocks > most
+                most = blocks
+        most
+
+    # Every wanted Ref of `shape` whose hash is `digest` is found at `at`.
+    fn offer(self: @&BlockScan, shape: @Shape, digest: @Hash256, at: Found)
+        var i: i64 = 0
+        while i < self.wanted.len()
+            let w: @Ref = @self.wanted[i]
+            if w.hash_alg == shape.hash_alg and names(w, digest, shape.stored_len)
+                self.located.push(Located { hash: w.hash, stored_len: w.stored_len, at: at })
+                self.wanted.remove_at(i)
+            else
+                i += 1
+
+    # The pass is over: what it did not find is not looked for again.
+    fn settle(self: @&BlockScan)
+        for i in 0..self.wanted.len()
+            self.missed.push(self.wanted[i])
+        self.wanted.clear()
+        self.dropped = false
+
+# One pass over every device of `devs`: each wanted Ref found is kept with
+# where it is. Returns how many were found. A device that refuses a read
+# fails the pass, and every want stays for the next. A free function: a
+# method cannot be generic over the device.
+pub fn block_scan_pass<D: LabelDevice>(scan: @&BlockScan, devs: [D]) -> Result<i64, DeviceError>
+    let before: i64 = scan.found_count()
+    if scan.wanted.len() == 0
+        scan.settle()
+        return Ok(0)
+    let shapes: Vec<Shape> = scan.shapes()
+    let tail: i64 = scan.longest_blocks()
+    var window: Vec<u8> = vec_zeroed<u8>((WINDOW_BLOCKS + tail) * BLOCK_SIZE)
+    for d in 0..devs.len
+        let blocks: i64 = devs[d].byte_count() / BLOCK_SIZE
+        var first: i64 = 0
+        while first < blocks and scan.wanted.len() > 0
+            var span_blocks: i64 = WINDOW_BLOCKS + tail
+            if first + span_blocks > blocks
+                span_blocks = blocks - first
+            let bytes: [u8] = window[0..span_blocks * BLOCK_SIZE]
+            devs[d].read_at(first * BLOCK_SIZE, bytes)?
+            scan_window(scan, @shapes, bytes, d, first)
+            first += WINDOW_BLOCKS
+    scan.settle()
+    Ok(scan.found_count() - before)
+
+# Offer the run at each of the first WINDOW_BLOCKS blocks of `bytes`, which
+# starts at block `first` of device `device`, under every shape that fits.
+fn scan_window(scan: @&BlockScan, shapes: @Vec<Shape>, bytes: [u8], device: i64, first: i64)
+    var digest: [32]u8 = [0; 32]
+    for b in 0..WINDOW_BLOCKS
+        let off: i64 = b * BLOCK_SIZE
+        if off >= bytes.len
+            return
+        for s in 0..shapes.len()
+            let shape: @Shape = @shapes[s]
+            let end: i64 = off + shape.stored_len as i64
+            if end > bytes.len
+                continue
+            match hash_256(shape.hash_alg, bytes[off..end], @digest)
+                Ok(_) => pass
+                Err(_) => continue
+            let h: Hash256 = Hash256 { bytes: digest }
+            let at: Found = Found { device: device, byte: (first + b) * BLOCK_SIZE }
+            scan.offer(shape, @h, at)

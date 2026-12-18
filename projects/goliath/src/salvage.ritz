@@ -1,0 +1,211 @@
+# salvage: the offline tool for a pool that will not mount
+# (docs/GOLIATH2_PROPOSAL.md 6.12)
+#
+# `salvage_states` lists every state any label slot of any device still
+# holds, not only the states a mount keeps. `salvage_export` mounts one of
+# them read-only (pool_mount_at) and copies every file, directory and link
+# it can read into a new host directory, naming each path it could not.
+# With the scan, a block whose Place holds no copy that verifies is looked
+# for by hash on the devices (block_scan.ritz), a batch of them per pass:
+# the tree is read through, writing nothing, until no block is left to
+# look for, and only then copied out. Nothing is
+# ever written to the devices: the mount refuses every write, and the image
+# tools open them read-only.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { lstat, mkdir, symlink, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import goliath.tree { NodeStore }
+import goliath.txg { Groups, Space, RootSink, RecordStore }
+import goliath.uberblock_ring { DeviceError, LabelDevice, RingError, RingState, ring_states }
+import goliath.pool_key { MachineKey }
+import goliath.block_scan { ScanMode }
+import goliath.pool_mount { PoolDevices, MountError }
+import goliath.salvage_mount { FrozenSpace, pool_mount_at }
+import goliath.volume { Volume, VolumeError, VolumeEntry }
+
+# rwxr-xr-x, for each directory an export makes.
+const DIR_MODE: i32 = 493
+
+# The deepest directory an export descends into: a directory deeper, or a
+# damaged tree whose names loop, is named damaged instead.
+const MAX_DEPTH: i64 = 256
+
+# Why a salvage did not run.
+pub enum SalvageError
+    Ring(RingError)             # the labels could not be read
+    Mount(MountError)           # the state asked for does not open
+    Volume(VolumeError)         # the state's directory tree does not open
+    Output(Errno)               # the host refused the export directory or a file in it
+    Scan(DeviceError)           # a device refused the scan's read
+
+impl SalvageError
+    # One line naming why the salvage stopped.
+    pub fn message(self: @SalvageError) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            SalvageError.Ring(_) => format_into(@&out, "the labels could not be read")
+            SalvageError.Mount(why) => format_into(@&out, "{why.message().as_view()}")
+            SalvageError.Volume(_) => format_into(@&out, "the state's directory tree does not open")
+            SalvageError.Output(why) =>
+                format_into(@&out, "the export directory refused a write (errno {why.code()})")
+            SalvageError.Scan(_) => format_into(@&out, "a device refused the scan")
+        out
+
+# What an export copied out, and what it could not.
+pub struct Salvaged
+    files: i64
+    dirs: i64
+    links: i64
+    bytes: i64
+    damaged: Vec<String>        # each path not copied whole, in the order met
+    relocated: i64              # blocks the scan found away from their Place
+
+impl Salvaged
+    fn new() -> Salvaged
+        Salvaged { files: 0, dirs: 0, links: 0, bytes: 0, damaged: vec_new<String>(), relocated: 0 }
+
+# Every distinct state the label slots of `devs` hold, newest first, with
+# the slots holding each.
+pub fn salvage_states<D: LabelDevice>(devs: [D]) -> Result<Vec<RingState>, SalvageError>
+    match ring_states<D>(devs)
+        Ok(states) => Ok(states)
+        Err(why) => Err(SalvageError.Ring(why))
+
+# Mount the state of group `txg` on `devs` read-only, under `key` for a
+# sealed pool, and copy its tree into the directory `out`, which the export
+# makes: it must not exist, so nothing of the host's is written through.
+# Under ScanMode.ByHash, the tree is read through, a scan pass after each read that
+# noted a block no copy at its Place holds, until none is left to look
+# for; only then is it copied out. A file, directory or
+# link that cannot be read whole is named in `damaged` and the export goes
+# on; a host write that fails stops it.
+pub fn salvage_export<D: LabelDevice + NodeStore>(
+    devs: Vec<D>,
+    txg: u64,
+    key: Option<@MachineKey>,
+    mode: ScanMode,
+    out: StrView,
+) -> Result<Salvaged, SalvageError>
+    let groups: Groups<PoolDevices<D>, FrozenSpace> = match pool_mount_at<D>(devs, txg, key, mode)
+        Ok(g) => g
+        Err(why) => return Err(SalvageError.Mount(why))
+    var v: Volume<PoolDevices<D>, FrozenSpace> = match Volume.open(groups, 0)
+        Ok(opened) => opened
+        Err(why) => return Err(SalvageError.Volume(why))
+    loop
+        if not v.groups().device().scanning()
+            break
+        var probe: Salvaged = Salvaged.new()
+        export_below(@&v, "/", out, Pass.Probe, 0, @&probe)?
+        let pool: @&PoolDevices<D> = v.groups().device()
+        if not pool.scan_due()
+            break
+        match pool.rescan()
+            Ok(_) => pass
+            Err(why) => return Err(SalvageError.Scan(why))
+    match mkdir(out, DIR_MODE)
+        Ok(_) => pass
+        Err(why) => return Err(SalvageError.Output(why))
+    var done: Salvaged = Salvaged.new()
+    export_below(@&v, "/", out, Pass.Copy, 0, @&done)?
+    done.relocated = v.groups().device().relocated_count()
+    Ok(done)
+
+# What a walk of the tree does with what it reads.
+enum Pass
+    Probe                       # reads everything, so the scan learns what is lost
+    Copy                        # writes each entry under the export directory
+
+# A name from the pool that is safe to join to a host path: not empty, not
+# `.` or `..`, and holding no `/` or NUL, so it cannot leave the export.
+fn host_safe(name: [u8]) -> bool
+    if name.len == 0
+        return false
+    if name.len <= 2
+        var dots: bool = true
+        for b in name
+            if b != '.'
+                dots = false
+        if dots
+            return false
+    for b in name
+        if b == '/' or b == 0
+            return false
+    true
+
+# `dir` of the pool, a path ending in a name or the root's `/`, with
+# `name` below it.
+fn child_path(dir: StrView, name: [u8]) -> String
+    var path: String = string_from(dir)
+    if dir.len > 1
+        path.push('/')
+    path.push_bytes(name)
+    path
+
+# Copy everything below `dir` of `v` to the same path under `out`, or only
+# read it for a probe. An entry whose host path is already taken (two
+# entries of one name in a damaged directory) is not written through.
+fn export_below<D: NodeStore + RootSink + RecordStore, A: Space>(
+    v: @&Volume<D, A>,
+    dir: StrView,
+    out: StrView,
+    mode: Pass,
+    depth: i64,
+    done: @&Salvaged,
+) -> Result<(), SalvageError>
+    if depth >= MAX_DEPTH
+        done.damaged.push(string_from(dir))
+        return Ok(())
+    let found: Vec<VolumeEntry> = match v.entries(dir)
+        Ok(e) => e
+        Err(_) =>
+            done.damaged.push(string_from(dir))
+            return Ok(())
+    for i in 0..found.len()
+        let name: [u8] = span_from_vec<u8>(@found[i].name)
+        let path: String = child_path(dir, name)
+        if not host_safe(name)
+            done.damaged.push(path)
+            continue
+        var target: String = string_from(out)
+        target.push_str(path.as_view())
+        let copying: bool = match mode
+            Copy => true
+            Probe => false
+        if copying and lstat(target.as_view()).is_ok()
+            done.damaged.push(path)
+            continue
+        match found[i].stat.kind
+            Directory =>
+                if copying
+                    host_step(mkdir(target.as_view(), DIR_MODE))?
+                done.dirs += 1
+                export_below(v, path.as_view(), out, mode, depth + 1, done)?
+            File =>
+                match v.read(path.as_view())
+                    Ok(data) =>
+                        if copying
+                            let bytes: [u8] = span_from_vec<u8>(@data)
+                            host_step(write_file_bytes(target.as_view(), bytes))?
+                        done.files += 1
+                        done.bytes += data.len()
+                    Err(_) => done.damaged.push(path)
+            Symlink =>
+                match v.read_link(path.as_view())
+                    Ok(to) =>
+                        if copying
+                            host_step(symlink(to.as_view(), target.as_view()))?
+                        done.links += 1
+                    Err(_) => done.damaged.push(path)
+    Ok(())
+
+fn host_step<T>(r: Result<T, Errno>) -> Result<(), SalvageError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) => Err(SalvageError.Output(why))

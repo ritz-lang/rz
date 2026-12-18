@@ -32,6 +32,10 @@
 # state (it missed groups) is resilvered before the newest state is written
 # to its labels (pool_copies.ritz).
 #
+# `PoolDevices.salvaging` is the device set of salvage's read-only mount
+# (salvage_mount.ritz), which finds by hash, when asked, a block no copy at
+# its Place holds (block_scan.ritz).
+#
 # A pool sealed under a machine key mounts only with it (`pool_mount_sealed`).
 # The mount reads the key table the uberblock names, keeps the entries some
 # block it reaches still names, and adds one for its own salt: everything
@@ -52,6 +56,7 @@ import goliath.uberblock_ring {
     DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit,
     ring_rewrite
 }
+import goliath.block_scan { BlockScan, Found, ScanMode, block_scan_pass }
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
 import goliath.chunk { ChunkItem }
 import goliath.chunk_map {
@@ -89,6 +94,7 @@ pub enum MountError
     KeyRefused                  # the machine key given does not open the pool
     Key(KeyError)               # the mount's keys could not be made
     NoRollback(u64)             # no state of this txg that a rollback may return to
+    NoState(u64)                # no label slot holds a state of this txg
 
 impl MountError
     # One line naming why the pool did not open.
@@ -115,6 +121,8 @@ impl MountError
                 format_into(@&out, "machine key: {key_error_name(why)}")
             MountError.NoRollback(txg) =>
                 format_into(@&out, "no state at group {txg} to roll back to")
+            MountError.NoState(txg) =>
+                format_into(@&out, "no label slot holds a state of group {txg}")
         out
 
 # Why a pool mounted read-only: the newest state's tree did not verify.
@@ -145,7 +153,8 @@ pub struct Mounted<D>
     groups: Groups<PoolDevices<D>, PoolSpace>
     mode: MountMode
 
-fn ring_step<T>(r: Result<T, RingError>) -> Result<T, MountError>
+# A ring's error as a mount's.
+pub fn ring_step<T>(r: Result<T, RingError>) -> Result<T, MountError>
     match r
         Ok(v) => Ok(v)
         Err(why) => Err(MountError.Pool(PoolError.Ring(why)))
@@ -185,8 +194,30 @@ pub struct PoolDevices<D>
     repairs: Vec<Repair>        # written ahead of the next flush
     read_only: bool             # nothing is written: a damaged newest state is not built on
     renew_lineage: bool         # the next commit forks history: its lineage is the next one
+    scanning: bool              # a block no copy holds is looked for by hash (salvage)
+    scan: BlockScan
 
 impl<D: LabelDevice> PoolDevices<D>
+    # The devices of a salvage mount of state `next`, its blocks placed by
+    # `map`: nothing is written, and under ScanMode.ByHash a block no copy
+    # at its Place holds is noted for `rescan` to find.
+    pub fn salvaging(devs: Vec<D>, map: ChunkMap, next: Uberblock, mode: ScanMode) -> PoolDevices<D>
+        let scanning: bool = match mode
+            ByHash => true
+            Off => false
+        PoolDevices {
+            devs: devs,
+            map: map,
+            ring: Ring.new(),
+            next: next,
+            findings: vec_new<Finding>(),
+            repairs: vec_new<Repair>(),
+            read_only: true,
+            renew_lineage: false,
+            scanning: scanning,
+            scan: BlockScan.new(),
+        }
+
     pub fn count(self: @PoolDevices<D>) -> i64
         self.devs.len()
 
@@ -214,6 +245,23 @@ impl<D: LabelDevice> PoolDevices<D>
     # The id of the pool the devices hold.
     pub fn pool_id(self: @PoolDevices<D>) -> [16]u8
         self.next.pool_id
+
+    # True when a read that finds no copy looks for the block by hash.
+    pub fn scanning(self: @PoolDevices<D>) -> bool
+        self.scanning
+
+    # True when a read noted a block for a scan to find: `rescan` is due.
+    pub fn scan_due(self: @PoolDevices<D>) -> bool
+        self.scanning and self.scan.is_due()
+
+    # One pass over every device for the blocks reads noted and found no
+    # copy of; how many it found. Reads retried after it use them.
+    pub fn rescan(self: @&PoolDevices<D>) -> Result<i64, DeviceError>
+        block_scan_pass<D>(@&self.scan, span_from_vec<D>(@self.devs))
+
+    # How many blocks the scans have found.
+    pub fn relocated_count(self: @PoolDevices<D>) -> i64
+        self.scan.found_count()
 
     # Read `into` from copy `copy` alone of the blocks at `at`.
     fn read_one(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
@@ -318,6 +366,19 @@ impl<D: LabelDevice> NodeStore for PoolDevices<D>
             NodeFault.Gang(e) => Finding.Gang(copy, at, e)
         self.copy_failed(copy, at, finding, good)
 
+    # From where a scan found `want`; else the want is noted for the next.
+    fn relocated(self: @&PoolDevices<D>, want: @Ref, into: [u8]) -> bool
+        if not self.scanning
+            return false
+        let found: Found = match self.scan.find(want)
+            Some(f) => f
+            None =>
+                self.scan.note(want)
+                return false
+        if found.device < 0 or found.device >= self.devs.len()
+            return false
+        self.devs[found.device].read_at(found.byte, into).is_ok()
+
 impl<D: LabelDevice> CopySource for PoolDevices<D>
     fn copy_count(self: @&PoolDevices<D>, at: Laddr) -> i64
         self.map.copies(at)
@@ -412,7 +473,7 @@ fn device_label<D: LabelDevice>(dev: @&D) -> Result<Option<PoolLabel>, MountErro
     Ok(None)
 
 # The first of any device's labels that verifies.
-fn pool_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, MountError>
+pub fn pool_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, MountError>
     for d in 0..devs.len
         match device_label<D>(@&devs[d])?
             Some(found) => return Ok(found)
@@ -633,7 +694,7 @@ struct Opening
 # what the label says; None for a plain pool mounted without one. The
 # space map, loaded with them before any tree is read, is where another key
 # is refused: a node that does not open under it would look like damage.
-fn mount_keys<D: LabelDevice>(
+pub fn mount_keys<D: LabelDevice>(
     set: [D],
     label: @PoolLabel,
     uber: @Uberblock,
@@ -718,6 +779,8 @@ fn open_with<D: LabelDevice + NodeStore>(
         repairs: vec_new<Repair>(),
         read_only: opening.read_only,
         renew_lineage: opening.forked,
+        scanning: false,
+        scan: BlockScan.new(),
     }
     let opened = match sealers
         Some(w) =>
@@ -992,3 +1055,4 @@ fn keys_in_use(reach: @Vec<StateRuns>, table: @ChunkTable) -> Vec<u32>
         for p in 0..table.items[c].bitmap_page_count as i64
             used.push(table.items[c].bitmap_pages[p].key_index)
     used
+
