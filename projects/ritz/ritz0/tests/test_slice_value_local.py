@@ -298,6 +298,69 @@ def a_view_of_a_vec_of_move_only_elements_takes_no_copy():
     return Run(HEADER + MOVE_ONLY_VIEW, 21)
 
 
+# Every other Span slot takes the view too: a tail or `return` of a `-> [P]`
+# fn (a field of `self` among them), a typed let, an assignment, a struct
+# field, a payload, an if arm, and a generic method's instance at a move-only T.
+# richtext's Document lent its Vec<Block> one block at a time for want of the
+# method's tail. Each row's program adds up to 1.
+MOVE_ONLY_SLOT_DECLS = """\
+struct P
+    bytes: Vec<u8>
+
+struct Bag
+    items: Vec<P>
+
+struct View
+    ps: [P]
+
+struct Box<T>
+    items: Vec<T>
+
+impl Bag
+    pub fn as_span(self: @Bag) -> [P]
+        self.items[0..self.items.len]
+
+impl<T> Box<T>
+    pub fn as_span(self: @Box<T>) -> [T]
+        self.items[0..self.items.len]
+
+fn tail(v: @Vec<P>) -> [P]
+    v[0..v.len]
+
+fn early(v: @Vec<P>) -> [P]
+    return v[0..v.len]
+
+fn pick(v: @Vec<P>, all: bool) -> [P]
+    if all then v[0..v.len] else v[0..0]
+
+fn some(v: @Vec<P>) -> Option<[P]>
+    Some(v[0..v.len])
+
+"""
+MOVE_ONLY_SLOT_SETUP = ("    var v: Vec<P> = vec_new<P>()\n"
+                        "    v.push(P { bytes: vec_new<u8>() })\n")
+MOVE_ONLY_SLOTS = {
+    "fn_tail": "    tail(@v).len as i32\n",
+    "return": "    early(@v).len as i32\n",
+    "method_tail_of_a_self_field": ("    let b = Bag { items: v }\n"
+                                    "    b.as_span().len as i32\n"),
+    "typed_let": "    let s: [P] = v[0..1]\n    s.len as i32\n",
+    "assignment": "    var s: [P] = v[0..0]\n    s = v[0..1]\n    s.len as i32\n",
+    "struct_field": "    let w = View { ps: v[0..1] }\n    w.ps.len as i32\n",
+    "payload": ("    match some(@v)\n        Some(s) => s.len as i32\n"
+                "        None => 9\n"),
+    "if_arm": "    pick(@v, true).len as i32\n",
+    "generic_method": ("    let b = Box<P> { items: v }\n"
+                       "    b.as_span().len as i32\n"),
+}
+
+
+@case(row=sorted(MOVE_ONLY_SLOTS))
+def every_span_slot_takes_a_view_of_move_only_elements(row):
+    return Run(f"{HEADER}{MOVE_ONLY_SLOT_DECLS}pub fn main() -> i32\n"
+               f"{MOVE_ONLY_SLOT_SETUP}{MOVE_ONLY_SLOTS[row]}", 1)
+
+
 # `lo` is in both of the view's fields; a call there runs once, as for a let.
 @case()
 def a_call_in_the_low_bound_of_a_returned_view_runs_once():
