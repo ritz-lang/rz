@@ -30,7 +30,7 @@
 #   timeout  an off-link peer gives up with NetError.TimedOut
 #   bulk     16 MiB up and 16 MiB down through the lossy proxy, every byte
 #            checked at both ends; the fixture logs each direction's rate
-#   <check> table, after echo, reset, refused and timeout: netd's table
+#   <check> table, after echo, http, reset, refused and timeout: netd's table
 #            holds no connection still in use (TIME_WAIT aside)
 #
 # Passive open, tier1's tcp_serve_test as /bin/init:
@@ -169,7 +169,7 @@ print(*(x.getsockname()[1] for x in s))')
     fail() { echo "FAIL ($name): $*"; ok=0; }
     grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && fail "kernel panic or exception"
     for check in echo bulk http reset refused timeout \
-        "echo table" "reset table" "refused table" "timeout table"; do
+        "echo table" "http table" "reset table" "refused table" "timeout table"; do
         grep -aqF "[tcp_test] $check PASS" "$serial" || fail "guest did not report $check PASS"
     done
     grep -aqF "[tcp_test] ALL PASSED" "$serial" || fail "the guest did not finish ALL PASSED (qemu exit $qrc)"
