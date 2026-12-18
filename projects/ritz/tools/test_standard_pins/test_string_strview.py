@@ -60,4 +60,4 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 126}
     assert tree["ptr-len-param"] == {"violations": 0, "exempt": 30}
     assert tree["null-return"] == {"violations": 0, "exempt": 10}  # + Allocator.calloc
-    assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}
+    assert tree["sentinel-return"] == {"violations": 0, "exempt": 2}

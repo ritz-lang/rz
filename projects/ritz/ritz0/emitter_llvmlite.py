@@ -7708,7 +7708,25 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 getattr(lit, "span", None) or span)
 
         # The sink is evaluated once, before any placeholder.
-        push = self._format_sink(sink_expr, span)
+        push, result_ty = self._format_sink(sink_expr, span)
+        slot = done = None
+        if result_ty is not None:
+            # A Result-returning push_bytes: each push is checked as it is
+            # made, and the first Err is the call's value (LANGUAGE_SPEC
+            # §2.6). The slot starts as Ok(()): tag 0, zeroed payload.
+            slot = self.builder._entry_alloca(result_ty, "fmt.into")
+            self.builder.store(ir.Constant(result_ty, None), slot)
+            done = self.current_fn.append_basic_block("fmt.into.done")
+            unchecked = push
+
+            def push(ptr, length):
+                self.builder.store(unchecked(ptr, length), slot)
+                tag_ptr = self.builder.gep(slot, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
+                is_ok = self.builder.icmp_unsigned(
+                    '==', self.builder.load(tag_ptr), ir.Constant(self.i8, 0))
+                cont = self.current_fn.append_basic_block("fmt.into.ok")
+                self.builder.cbranch(is_ok, cont, done)
+                self.builder.position_at_end(cont)
 
         if isinstance(lit, rast.InterpString):
             self._refuse_format_specs(lit)
@@ -7726,10 +7744,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 push(ptr, ir.Constant(self.i64, len(part.encode('utf-8'))))
             if i < len(exprs):
                 self._emit_format_value(push, exprs[i], span)
-        return ir.Constant(self.i64, 0)
+        if slot is None:
+            return ir.Constant(self.i64, 0)
+        self.builder.branch(done)
+        self.builder.position_at_end(done)
+        return self.builder.load(slot)
 
     def _format_sink(self, sink_expr: rast.Expr, span):
-        """Evaluate the sink; return push(ptr, len) appending through push_bytes."""
+        """Evaluate the sink; return (push, result_ty).
+
+        push(ptr, len) appends through push_bytes and returns its value;
+        result_ty is that value's LLVM type when push_bytes returns a
+        Result, else None.
+        """
         sink = self._emit_expr(sink_expr)
         if not isinstance(sink.type, ir.PointerType):
             raise EmitError(
@@ -7761,8 +7788,36 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             agg = ir.Constant(ptys[1], ir.Undefined)
             agg = self.builder.insert_value(agg, ptr, 0)
             agg = self.builder.insert_value(agg, length, 1)
-            self.builder.call(fn, [recv, agg])
-        return push
+            return self.builder.call(fn, [recv, agg])
+        result_ty = (fn.function_type.return_type
+                     if self._is_result_type(fn_def.ret_type) else None)
+        return push, result_ty
+
+    @staticmethod
+    def _is_result_type(ty) -> bool:
+        """True for a Result<T, E> type, generic or already mangled."""
+        return isinstance(ty, rast.NamedType) and ty.name.split('$')[0] == 'Result'
+
+    def _format_into_push_fn(self, call: rast.Call) -> str | None:
+        """The push_bytes a format_into call appends through, when it
+        returns a Result (the call's value is then that Result); else None.
+        """
+        if len(call.args) != 2:
+            return None
+        ty = self._infer_ritz_type(call.args[0])
+        if ty is None:
+            return None
+        ty = resolve_alias_in(ty, self.type_aliases)
+        if isinstance(ty, (rast.RefType, rast.PtrType)):
+            ty = resolve_alias_in(ty.inner, self.type_aliases)
+        if not isinstance(ty, rast.NamedType):
+            return None
+        name = mangle_generic_name(ty.name, ty.args) if ty.args else ty.name
+        mangled = self.method_lookup.get((name, 'push_bytes'))
+        if mangled is None or mangled not in self.functions:
+            return None
+        _, fn_def = self.functions[mangled]
+        return mangled if self._is_result_type(fn_def.ret_type) else None
 
     def _emit_format_value(self, push, expr: rast.Expr, span):
         """Append the formatted value of placeholder `expr`."""
@@ -8056,7 +8111,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         name (LANGUAGE_SPEC §4.3), so no fn types its call (None): its own
         type does. A print builtin is lowered ahead of any fn of its name
         (emitter/calls.py), so that fn says nothing about it: its value is
-        `errno_check`'s, and format_into has none (None). Any other call is
+        `errno_check`'s, and format_into's is its sink's push_bytes's
+        Result, or none (None). Any other call is
         typed by `fname` itself.
         """
         if isinstance(self.ritz_types.get(fname), rast.FnType):
@@ -8071,7 +8127,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 and isinstance(args[1], rast.InterpString)):
             return 'errno_check'
         if fname == 'format_into':
-            return None
+            return self._format_into_push_fn(call)
         return fname
 
     def _print_is_procedure(self, call: rast.Call, fname: str) -> None:
@@ -8192,9 +8248,36 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             self.ritz_types[recv_name] = rty
         arg = self._display_writer_arg(sink, span)
         call = rast.MethodCall(span, rast.Ident(span, recv_name), method, [arg])
-        got = self._emit_method_call(call)
+        if self._display_returns_result(type_name, method, span):
+            # ritzlib's show is Result<i64, FmtError>; __fmt_status makes
+            # it the print's status: the count, or the -errno.
+            call = rast.Call(span, rast.Ident(span, '__fmt_status'), [call])
+        got = self._emit_method_call(call) if isinstance(call, rast.MethodCall) \
+            else self._emit_expr(call)
         self._fmt_check(sink, got)
         return got
+
+    def _display_returns_result(self, type_name: str, method: str, span) -> bool:
+        """True when `type_name`'s `method` returns a Result (ritzlib's
+        Display / Debug), which needs `__fmt_status` to become a count.
+
+        A self-contained program's own trait may still return the i64
+        count; that is used as it is.
+        """
+        mangled = self.method_lookup.get((type_name, method))
+        entry = self.functions.get(mangled) if mangled else None
+        if entry is None:
+            return False
+        ret = resolve_alias_in(entry[1].ret_type, self.type_aliases) \
+            if entry[1].ret_type is not None else None
+        if not (isinstance(ret, rast.NamedType)
+                and ret.name.split('$')[0] == 'Result'):
+            return False
+        if '__fmt_status' not in self.functions:
+            raise EmitError(
+                f"`{type_name}.{method}` returns a Result, so a print needs "
+                f"ritzlib.fmt's __fmt_status in scope: import ritzlib.fmt", span)
+        return True
 
     # ------------------------------------------------------------------
     # Debug's auto-derive: a struct with no `impl Debug` prints as

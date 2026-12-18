@@ -2665,7 +2665,7 @@ byte accepted. A Writer is a `format_into` sink: it has `push_bytes`.
 | `w.write_str(s)` | `fn(s: StrView) -> Result<(), Errno>` | A view's bytes |
 | `w.write_byte(b)` | `fn(b: u8) -> Result<(), Errno>` | One byte |
 | `w.write_fill(b, n)` | `fn(b: u8, n: i64) -> Result<(), Errno>` | `b`, `n` times; an error may leave a prefix written |
-| `w.push_bytes(data)` | `fn(data: Span<u8>) -> i32` | The `format_into` sink: 0 if every byte was accepted, else -1 |
+| `w.push_bytes(data)` | `fn(data: Span<u8>) -> Result<(), FmtError>` | The `format_into` sink: every byte, or `FmtError.Io` with the sink's errno |
 | `w.len()` | `fn() -> i64` | Bytes accepted so far |
 | `w.view()` | `fn() -> StrView` | What a `span_writer` holds |
 
@@ -2679,11 +2679,18 @@ them, and `fmt_show_with` pads any Display type to a spec's width.
 import ritzlib.fmt.writer
 
 pub trait Display
-    fn show(self: @Self, w: @&Writer) -> i64
+    fn show(self: @Self, w: @&Writer) -> Result<i64, FmtError>
 
 pub trait Debug
-    fn show_debug(self: @Self, w: @&Writer) -> i64
+    fn show_debug(self: @Self, w: @&Writer) -> Result<i64, FmtError>
 ```
+
+`show` returns the bytes it wrote. `FmtError.Io(errno)` is a Writer that
+refused a write (a full `span_writer` is `Io(NoSpc)`); `FmtError.BadSpec` is
+a format spec outside the v1 set, or `?` given to `fmt_show_with`. A show
+body propagates with `?`; `fmt_io` turns a Writer method's
+`Result<(), Errno>` into one. A print stops at the first `Err`, whose errno
+is the print's `Err` (`BadSpec` is `Errno.Inval`).
 
 ```ritz
 import ritzlib.fmt
@@ -2694,10 +2701,10 @@ struct Point
     y: i64
 
 impl Display for Point
-    fn show(self: @Point, w: @&Writer) -> i64
-        let before: i64 = w.len
-        format_into(w, "({self.x}, {self.y})")
-        w.len - before
+    fn show(self: @Point, w: @&Writer) -> Result<i64, FmtError>
+        var n: i64 = fmt_show_strview("(", w)?
+        n = n + fmt_show_i64(self.x, w)? + fmt_show_strview(", ", w)?
+        Ok(n + fmt_show_i64(self.y, w)? + fmt_show_strview(")", w)?)
 
 fn main() -> i32
     var buf: [32]u8
