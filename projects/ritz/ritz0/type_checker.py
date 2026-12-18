@@ -134,6 +134,11 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         self._carrier_in_slot: Optional[rast.Expr] = None
         # Its slot, whose type arguments type the carrier's payload.
         self._carrier_slot: Optional[rast.Type] = None
+        # id() of each arm tail named like a carrier ctor whose ambiguity
+        # waits on its if / match joining the arms, with the error it owes.
+        self._held_ambiguity: Dict[int, Optional[Tuple[str, Optional[rast.Span]]]] = {}
+        # id() of each tail _carrier_join made its carrier's.
+        self._joined_tails: Set[int] = set()
         # The `if`, `match` or block next inferred is dropped (_infer_discarded).
         self._discarding = False
         # id() of each untyped let / var's value: a generic variant there
@@ -1751,44 +1756,6 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                 return field_type.inner
         return None
 
-    def _check_if(self, expr: rast.If) -> rast.Type:
-        """Type check if expression."""
-        slot, discarded = self._take_tail_slot(), self._take_discarding()
-        cond_type = self._infer_type(expr.cond)
-        if not self._is_bool_or_opaque(cond_type):
-            self._error(f"if condition must be bool, got {self._type_str(cond_type)}",
-                      expr.cond.span)
-
-        self._push_scope()
-        then_type = rast.NamedType(expr.span, 'void', [])
-        for stmt in expr.then_block.stmts:
-            self._check_stmt(stmt)
-        if expr.then_block.expr:
-            then_type = self._infer_arm(expr.then_block.expr, slot, discarded)
-        self._pop_scope()
-
-        if expr.else_block:
-            self._push_scope()
-            else_type = rast.NamedType(expr.span, 'void', [])
-            for stmt in expr.else_block.stmts:
-                self._check_stmt(stmt)
-            if expr.else_block.expr:
-                else_type = self._infer_arm(expr.else_block.expr, slot, discarded)
-            self._pop_scope()
-
-            # Both branches should have same type
-            if self._value_fits(expr.else_block.expr, else_type, then_type):
-                return then_type
-            if self._value_fits(expr.then_block.expr, then_type, else_type):
-                return else_type
-            if not discarded:   # a dropped if's branches needn't agree
-                self._error(f"if branches have different types: {self._type_str(then_type)} "
-                            f"and {self._type_str(else_type)}",
-                            (expr.else_block.expr or expr).span)
-            return then_type
-
-        return then_type
-
     def _check_struct_lit(self, expr: rast.StructLit) -> rast.Type:
         """Type check struct literal."""
         struct_info = self.structs.get(expr.name)
@@ -1856,7 +1823,15 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         """Type check match expression."""
         slot, discarded = self._take_tail_slot(), self._take_discarding()
         match_type = self._infer_type(expr.expr)
+        held = self._hold_carrier_ambiguity([arm.body for arm in expr.arms], slot, discarded)
+        try:
+            return self._check_match_arms(expr, match_type, slot, discarded)
+        finally:
+            self._release_carrier_ambiguity(held)
 
+    def _check_match_arms(self, expr: rast.Match, match_type: rast.Type,
+                          slot: Optional[rast.Type], discarded: bool) -> rast.Type:
+        """A match's type: its arms', joined."""
         result_type, result_leaves = None, False
         in_place = None if expr.lends_payload else self._in_place_origin(expr.expr)
         for arm in expr.arms:
@@ -1873,9 +1848,14 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             # The first arm that yields a known type decides (as the
             # emitter's _note_match_result_type does): an `unknown` arm
             # (`s[1..3]` of a generic's Span) or one that leaves (a block
-            # ending in `return`, typed void) says nothing.
+            # ending in `return`, typed void) says nothing.  Before that, an
+            # arm building a carrier names it for a bare `None` beside it.
             leaves = arm_diverges(arm.body)
-            if result_type is None or (
+            if result_type is not None and self._carrier_join(arm.body, result_body, result_type):
+                pass
+            elif result_type is not None and self._carrier_join(result_body, arm.body, arm_type):
+                result_type, result_body = arm_type, arm.body
+            elif result_type is None or (
                     (self._is_unknown(result_type) or result_leaves)
                     and not self._is_unknown(arm_type) and not leaves):
                 result_type, result_body, result_leaves = arm_type, arm.body, leaves

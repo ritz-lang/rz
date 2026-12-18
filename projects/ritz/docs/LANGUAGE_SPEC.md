@@ -5236,7 +5236,10 @@ against an `S` is `S.B`. An enum reached twice through an import cycle is
 still one enum. A carrier's constructor is the other exception: `Some` /
 `None` / `Ok` / `Err` in an `Option` / `Result` slot is that carrier's,
 however many user enums declare the name, and `Ok(())`, with a payload, is
-never a user enum's unit `Ok` (AGAST #4945).
+never a user enum's unit `Ok` (AGAST #4945). So is one that is an arm of an
+untyped `if` or `match` whose other arm builds that carrier: in
+`let x = if c then Some(3) else None` the `Some(3)` names the `Option`, as a
+slot would (AGAST #6742).
 
 A variant may share its name with a type, as `Value(Value)` does. A bare
 **receiver** names the type: `Value.zero()` and `Value.Num` reach the type

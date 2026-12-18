@@ -158,6 +158,10 @@ NOT_TESTS = {
     "test_impl_attrs_lib":
         "target-gated impls and methods imported by test_impl_attrs.ritz, "
         "which checks the importer sees only the target's variants",
+    "test_bare_none_untyped_lib":
+        "an enum with a `None` variant, imported by test_bare_none_untyped.ritz "
+        "and test_bare_none_untyped_ambiguous.ritz, "
+        "whose bare `None` must still be Option's",
 }
 
 # A failing file's units are run one process each, selected by a one-byte
