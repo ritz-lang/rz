@@ -28,6 +28,7 @@ ritzlib and ritzunit with their packed trees (AGAST #4867).
 
 from __future__ import annotations
 
+import os
 import posixpath
 import shutil
 import sys
@@ -132,6 +133,24 @@ SKIP_DIRS = {"test", "tests", "docs", "doc", "bench", "benchmarks", "build",
 ALWAYS = ["projects/ritzunit", "projects/harland", "projects/rllvm", "projects/razm",
           "projects/rld"]
 
+# Directories the checkout's .gitignore names as build output, anywhere in
+# the tree. Tests build temporary packages under them (build/linked/...)
+# and delete them while another test scans, so the scan never enters one.
+BUILD_OUTPUT_DIRS = {"build", "out", "dist"}
+
+
+def checkout_manifests(root: Path) -> list[str]:
+    """Every ritz.toml under root/projects as a root-relative posix path,
+    not descending into build output or hidden directories (.git,
+    .ritz-cache*), which hold no package a checkout ships."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root / "projects"):
+        dirnames[:] = [d for d in dirnames
+                       if d not in BUILD_OUTPUT_DIRS and not d.startswith(".")]
+        if "ritz.toml" in filenames:
+            found.append((Path(dirpath) / "ritz.toml").relative_to(root).as_posix())
+    return found
+
 
 def library_packages(
     root: Path,
@@ -141,12 +160,13 @@ def library_packages(
     """Every package dir named as a path dependency by some ritz.toml under
     projects/ (archive and examples excluded), plus ALWAYS, sorted.
 
-    `manifests` is every ritz.toml under projects/ as a root-relative posix
+    `manifests` is every ritz.toml under projects/ (checkout_manifests:
+    none from build output) as a root-relative posix
     path and `read` returns one's text; both default to the files on disk.
     builder_src_key.py passes a commit's tree (AGAST #5035), so a key never
     reads the work tree."""
     if manifests is None:
-        manifests = [m.relative_to(root).as_posix() for m in (root / "projects").rglob("ritz.toml")]
+        manifests = checkout_manifests(root)
 
         def read(rel: str) -> str:
             return (root / rel).read_text()
