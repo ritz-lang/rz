@@ -154,8 +154,9 @@ an entry here, and every entry names a module that exists (`--check`).
 | `async_try` | `?` in an async fn (AGAST #5022): before `async_lower` builds the state machine, each `e?` in an async fn's body becomes the §14.2 match (`Ok(v) => v`, `Err(e) => return Err(e)`; the `Some` / `None` form for an Option-returning fn), in place, so its `return` is the future's Ready through the active defers. Its first arm carries the declared result type, which `emitter_try_check` checks the scrutinee's carrier against. |
 | `async_ast` | `async_lower`'s node builders and names: the AST nodes the lowering writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names it makes (`<f>$Future`, `<f>$poll`, `__poll_<k>`). Leaf code, reading only `ast`. |
 | `named_variants` | A struct variant's named forms (§10.3, #4187): `V { b, a } =>` gets its bindings in field order and the literal `V { a: 1, b: 2 }` becomes the call `V(1, 2)`, in place, from the forms the parser noted (`named_form_note`); a missing, unknown or repeated field is refused at the name. Run by main once, after imports merge. |
-| `interp` | Parses one `{expr}` placeholder of a print string: re-enters the lexer/parser for its text. Called by Sema (`call_check`, which notes each parse on its literal as `Expr.interp`) and by monomorphisation through `MonoCtx.interp_parse` (set by `main`); no emitter module reaches it (AGAST #4697). |
+| `interp` | Parses one `{expr}` placeholder of a print string: re-enters the lexer/parser for its text. Called by Sema (`interp_check`, which notes each parse on its literal as `Expr.interp`) and by monomorphisation through `MonoCtx.interp_parse` (set by `main`); no emitter module reaches it (AGAST #4697). |
 | `interp_text` | The placeholder text rules every pass shares: where a placeholder is (`interp_next_slot`, `interp_match_brace`), its spec, which call's literal is split (`interp_split_literal`), and Sema's parse noted on it (`interp_parsed_at`). Imports no parser, so the emitter reads placeholders through it (AGAST #4697). |
+| `interp_check` | Sema's pass over a print literal's `{expr}` placeholders: each one parsed (`interp`) and noted on the literal, and judged as a written expression is (the **Checks** entry). Called by `sema_walk` after `call_check_call`. |
 
 **Driver and caching**
 
@@ -270,6 +271,10 @@ empty. A note that belongs to a move goes on that check's own entry.
   `(*p)[i]` of a scalar or a struct without `Index`, `*v` of a value, a whole
   array stored into `p[i]`. On Sema, its locals typed as the emitter's
   (`rs_local`), at every index and `*` the walk visits.
+
+- `interp_check` — a print literal's `{expr}` placeholder is one expression,
+  and holds what a written expression may: known names, and no `*v` of a
+  value (`deref_value_check`), reported at the literal as ritz0 reports it.
 
 - `intrinsic_check` — the AES-NI, SHA-NI, `simd_add` / `simd_xor` /
   `simd_rotl` and `xgetbv` intrinsics as one table (#4657): each one's arity,

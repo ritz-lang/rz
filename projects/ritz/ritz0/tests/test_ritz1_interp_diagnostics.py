@@ -7,7 +7,7 @@
 passed: a program with a Sema error as well never heard about the
 placeholder.
 
-Sema parses the placeholders now (call_check.ritz, `cc_interp_names`) and
+Sema parses the placeholders now (interp_check.ritz, `ic_literal`) and
 notes each parse on the literal (`Expr.interp`), which the emitter and
 nothing else reads.  So the diagnostic moved, and these rows pin where:
 
