@@ -1,0 +1,340 @@
+# A pool on simulated devices, damaged where an input says, then mounted
+# and driven through a fixed script of operations: the whole-pool fuzz
+# target (fuzz/pool.ritz) and its deterministic rounds (test/test_fuzz.ritz).
+#
+# The pool is built the same way every time: a few files, a directory, a
+# committed state and a synced log tail past it, on one device or a
+# Mirror(2). The input picks the layout and then edits bytes of the blocks
+# the build wrote. The property a round checks: nothing traps, every
+# failure is a named error, the devices see at most POOL_STEP_BUDGET reads,
+# writes and flushes, and every byte a read returns is a byte that file held
+# at that offset in some version the script wrote.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Laddr }
+import goliath.pool { pool_format }
+import goliath.pool_check { pool_check }
+import goliath.pool_mount { Mounted, MountMode, PoolDevices, pool_mount }
+import goliath.pool_space { PoolSpace }
+import goliath.tree { NodeStore, NodeFault, StoreError }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import goliath.volume { Volume, VolumeError, MODE_DIR, volume_open_logged }
+import test.support.file_volume { bytes_of }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.sim_pool { pool_sectors, pool_options }
+
+# Reads, writes and flushes a round may make after the build; an undamaged
+# round makes under a quarter of it.
+pub const POOL_STEP_BUDGET: i64 = 20000
+
+# An edit is six input bytes: a written block (two bytes, taken modulo the
+# blocks the build wrote), a byte within it (two bytes), a value, and how
+# the value applies (low bit clear: xor it in; set: store it).
+pub const POOL_EDIT_SIZE: i64 = 6
+pub const POOL_EDITS_MAX: i64 = 256
+
+# The layout byte's low bit: a Mirror(2), else one device.
+pub const POOL_MIRROR: u8 = 1
+
+const T_BUILD: i64 = 1000
+const T_TAIL: i64 = 2000
+const T_ROUND: i64 = 3000
+
+# Device operations since the round began. A global, not a field of the
+# devices: a refused mount drops them, and the count must outlive that.
+var g_pool_steps: i64 = 0
+
+# What a round found wrong.
+pub enum PoolFinding
+    Unbuilt                 # the undamaged pool did not build: the harness is broken
+    Foreign(StrView)        # a read of this path returned bytes the file never held
+    Overrun                 # the devices saw more than POOL_STEP_BUDGET operations
+
+impl PoolFinding
+    # The finding, for a report.
+    pub fn message(self: @PoolFinding) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            PoolFinding.Unbuilt =>
+                format_into(@&out, "the undamaged pool did not build")
+            PoolFinding.Foreign(path) =>
+                format_into(@&out, "a read of {path} returned bytes it never held")
+            PoolFinding.Overrun =>
+                format_into(@&out, "the devices passed {POOL_STEP_BUDGET} operations")
+        out
+
+# A simulated device that counts each operation against the round's budget,
+# failing those past it, and remembers which blocks were ever written.
+struct FuzzDevice
+    sim: SimLabels
+    written: Vec<u8>            # 1 for each block a write touched
+
+fn fuzz_device(sectors: i64) -> FuzzDevice
+    let sim: SimLabels = sim_labels(sectors)
+    let blocks: i64 = sim.sim.byte_count() / BLOCK_SIZE
+    FuzzDevice { sim: sim, written: vec_zeroed<u8>(blocks) }
+
+fn spend_step() -> Result<(), DeviceError>
+    g_pool_steps += 1
+    if g_pool_steps > POOL_STEP_BUDGET
+        return Err(DeviceError.Failed)
+    Ok(())
+
+fn store_step() -> Result<(), StoreError>
+    match spend_step()
+        Ok(_) => Ok(())
+        Err(_) => Err(StoreError.Io)
+
+impl FuzzDevice
+    fn mark(self: @&FuzzDevice, byte: i64, len: i64)
+        if byte < 0 or len <= 0
+            return
+        let last: i64 = (byte + len - 1) / BLOCK_SIZE
+        for b in byte / BLOCK_SIZE..last + 1
+            if b < self.written.len()
+                self.written.set(b, 1)
+
+impl LabelDevice for FuzzDevice
+    fn byte_count(self: @FuzzDevice) -> i64
+        self.sim.byte_count()
+
+    fn read_at(self: @&FuzzDevice, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        spend_step()?
+        self.sim.read_at(byte, into)
+
+    fn write_at(self: @&FuzzDevice, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        spend_step()?
+        let wrote: Result<(), DeviceError> = self.sim.write_at(byte, from)
+        self.mark(byte, from.len)
+        wrote
+
+    fn flush(self: @&FuzzDevice) -> Result<(), DeviceError>
+        spend_step()?
+        self.sim.flush()
+
+impl NodeStore for FuzzDevice
+    fn node_copies(self: @&FuzzDevice, at: Laddr) -> i64
+        1
+
+    fn node_copy_failed(
+        self: @&FuzzDevice,
+        copy: i64,
+        at: Laddr,
+        why: NodeFault,
+        good: Option<[u8]>,
+    )
+        pass
+
+    fn read_node(self: @&FuzzDevice, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        store_step()?
+        self.sim.read_node(copy, at, into)
+
+    fn write_node(self: @&FuzzDevice, at: Laddr, from: [u8]) -> Result<(), StoreError>
+        store_step()?
+        self.mark(at.block as i64 * BLOCK_SIZE, from.len)
+        self.sim.write_node(at, from)
+
+# One file the script writes, and every version of it a write offered.
+struct ModelFile
+    path: StrView
+    versions: Vec<Vec<u8>>
+
+pub struct PoolModel
+    files: Vec<ModelFile>
+
+pub fn pool_model_new() -> PoolModel
+    PoolModel { files: vec_new<ModelFile>() }
+
+impl PoolModel
+    # Note `data` as a version of `path`.
+    pub fn offer(self: @&PoolModel, path: StrView, data: @Vec<u8>)
+        for i in 0..self.files.len()
+            if self.files[i].path.eq(path)
+                self.files[i].versions.push(data.clone())
+                return
+        var versions: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+        versions.push(data.clone())
+        self.files.push(ModelFile { path: path, versions: versions })
+
+    # True when byte `i` of `data` is byte `i` of some version of file `f`:
+    # a log replayed part of the way may leave one write's bytes beside
+    # another's, but never a byte no write put there.
+    pub fn held(self: @PoolModel, path: StrView, data: [u8]) -> bool
+        for f in 0..self.files.len()
+            if self.files[f].path.eq(path)
+                return self.held_by(f, data)
+        data.len == 0
+
+    fn held_by(self: @PoolModel, f: i64, data: [u8]) -> bool
+        let versions: @Vec<Vec<u8>> = @self.files[f].versions
+        for i in 0..data.len
+            var found: bool = false
+            for k in 0..versions.len()
+                if i < versions[k].len() and versions[k].get(i) == data[i]
+                    found = true
+                    break
+            if not found
+                return false
+        true
+
+type FuzzVolume = Volume<PoolDevices<FuzzDevice>, PoolSpace>
+
+# Write `path` through `v`, offering its bytes to `model` first: a write
+# that fails part of the way may still have put some of them down.
+fn put(
+    v: @&FuzzVolume,
+    model: @&PoolModel,
+    path: StrView,
+    len: i64,
+    seed: i64,
+) -> Result<(), VolumeError>
+    let data: Vec<u8> = bytes_of(len, seed)
+    model.offer(path, @data)
+    v.write(path, data[0..data.len()], None, false, T_BUILD)
+
+# The pool every round starts from, on `devices` devices: three files and a
+# directory committed, then a rewrite, a new file and an unlink synced to
+# the log past that state.
+fn build(devices: i64, model: @&PoolModel) -> Result<Vec<FuzzDevice>, VolumeError>
+    var devs: Vec<FuzzDevice> = vec_new<FuzzDevice>()
+    for _ in 0..devices
+        devs.push(fuzz_device(pool_sectors(devices)))
+    match pool_format<FuzzDevice>(span_from_vec<FuzzDevice>(@devs), @pool_options())
+        Ok(_) => pass
+        Err(_) => return Err(VolumeError.Io)
+    var mounted: Mounted<FuzzDevice> = match pool_mount<FuzzDevice>(devs)
+        Ok(m) => m
+        Err(_) => return Err(VolumeError.Io)
+    let id: [16]u8 = mounted.groups.device().pool_id()
+    var v: FuzzVolume = volume_open_logged(mounted.groups, T_BUILD, id)?
+    v.make_dir("/d", MODE_DIR, T_BUILD)?
+    put(@&v, model, "/a", 100, 1)?
+    put(@&v, model, "/d/b", 9000, 2)?
+    put(@&v, model, "/d/k", 300, 4)?
+    v.commit()?
+    put(@&v, model, "/d/b", 12000, 3)?
+    put(@&v, model, "/e", 500, 5)?
+    v.remove("/d/k", T_TAIL)?
+    v.sync()?
+    Ok(v.into_groups().close().close())
+
+# A block the build wrote: its device and its block number there.
+struct WrittenBlock
+    device: i64
+    block: i64
+
+fn byte_pair(input: [u8], at: i64) -> i64
+    (input[at] as i64) * 256 + input[at + 1] as i64
+
+# Apply the input's edits, after its layout byte, to the blocks the build
+# wrote, on the media and in the cache alike.
+fn mutate(devs: @&Vec<FuzzDevice>, input: [u8])
+    var written: Vec<WrittenBlock> = vec_new<WrittenBlock>()
+    for d in 0..devs.len()
+        for b in 0..devs[d].written.len()
+            if devs[d].written.get(b) != 0
+                written.push(WrittenBlock { device: d, block: b })
+    if written.len() == 0
+        return
+    var at: i64 = 1
+    var edits: i64 = 0
+    while at + POOL_EDIT_SIZE <= input.len and edits < POOL_EDITS_MAX
+        let place: WrittenBlock = written[byte_pair(input, at) % written.len()]
+        let byte: i64 = place.block * BLOCK_SIZE + byte_pair(input, at + 2) % BLOCK_SIZE
+        let value: u8 = input[at + 4]
+        let dev: @&SimLabels = @&devs[place.device].sim
+        let mask: u8 = if (input[at + 5] & 1) == 0 then value else dev.sim.cache.get(byte) ^ value
+        if mask != 0
+            dev.sim.damage_byte(byte, mask)
+        at += POOL_EDIT_SIZE
+        edits += 1
+
+# Read every file the model knows through `v`; the reads that returned
+# bytes, each checked against the model. A refusal is a named error and
+# passes.
+fn reads_held(v: @&FuzzVolume, model: @PoolModel) -> Result<i64, PoolFinding>
+    var returned: i64 = 0
+    for f in 0..model.files.len()
+        match v.read(model.files[f].path)
+            Ok(data) =>
+                if not model.held_by(f, data[0..data.len()])
+                    return Err(PoolFinding.Foreign(model.files[f].path))
+                returned += 1
+            Err(_) => pass
+    Ok(returned)
+
+# Mount `devs` and open its volume, read-write with its log replayed or
+# read-only at the state it fell back to; None when either is refused.
+fn mounted_volume(devs: Vec<FuzzDevice>) -> Option<FuzzVolume>
+    var mounted: Mounted<FuzzDevice> = match pool_mount<FuzzDevice>(devs)
+        Ok(m) => m
+        Err(_) => return None
+    let opened: Result<FuzzVolume, VolumeError> = match mounted.mode
+        MountMode.ReadWrite =>
+            let id: [16]u8 = mounted.groups.device().pool_id()
+            volume_open_logged(mounted.groups, T_ROUND, id)
+        MountMode.ReadOnly(_) => Volume.open(mounted.groups, T_ROUND)
+    match opened
+        Ok(v) => Some(v)
+        Err(_) => None
+
+# The script a damaged pool runs: read everything, list, ask for damage,
+# write a file, unlink one, commit, read again, check the devices, then
+# mount them again and read everything once more. The reads that returned
+# bytes.
+fn drive(devs: Vec<FuzzDevice>, model: @&PoolModel) -> Result<i64, PoolFinding>
+    var v: FuzzVolume = match mounted_volume(devs)
+        Some(found) => found
+        None => return Ok(0)
+    var returned: i64 = reads_held(@&v, model)?
+    match v.entries("/d")
+        Ok(_) => pass
+        Err(_) => pass
+    match v.damage()
+        Ok(_) => pass
+        Err(_) => pass
+    match put(@&v, model, "/n", 700, 6)
+        Ok(_) => pass
+        Err(_) => pass
+    match v.remove("/a", T_ROUND)
+        Ok(_) => pass
+        Err(_) => pass
+    match v.commit()
+        Ok(_) => pass
+        Err(_) => pass
+    returned += reads_held(@&v, model)?
+    let back: Vec<FuzzDevice> = v.into_groups().close().close()
+    match pool_check<FuzzDevice>(span_from_vec<FuzzDevice>(@back))
+        Ok(_) => pass
+        Err(_) => pass
+    var again: FuzzVolume = match mounted_volume(back)
+        Some(found) => found
+        None => return Ok(returned)
+    Ok(returned + reads_held(@&again, model)?)
+
+# What a round did.
+pub struct PoolRound
+    steps: i64                  # device operations after the build
+    returned: i64               # reads that returned bytes, all of them held
+
+# One round: the layout byte and edits in `input` applied to a fresh pool,
+# then the script. Err names what the round found wrong.
+pub fn pool_round(input: [u8]) -> Result<PoolRound, PoolFinding>
+    let devices: i64 = if input.len > 0 and (input[0] & POOL_MIRROR) != 0 then 2 else 1
+    var model: PoolModel = pool_model_new()
+    g_pool_steps = 0
+    var devs: Vec<FuzzDevice> = match build(devices, @&model)
+        Ok(built) => built
+        Err(_) => return Err(PoolFinding.Unbuilt)
+    mutate(@&devs, input)
+    g_pool_steps = 0
+    let returned: i64 = drive(devs, @&model)?
+    if g_pool_steps > POOL_STEP_BUDGET
+        return Err(PoolFinding.Overrun)
+    Ok(PoolRound { steps: g_pool_steps, returned: returned })

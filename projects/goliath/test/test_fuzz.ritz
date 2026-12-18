@@ -8,7 +8,7 @@
 # the ordinary test suite on every change.
 
 import ritzlib.result { Result }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_zeroed, vec_from_span }
 import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
 import goliath.format { Hash256 }
 import goliath.ref { Ref, Codec, HASH_ALG_BLAKE2B, ref_decode, place_decode, edge_decode }
@@ -26,6 +26,10 @@ import goliath.zil_block { LOG_PAYLOAD_MAX, log_head_decode, log_block_open }
 import goliath.zil_record { LogEntry, LogOp, LogRecords, Written, LOG_WRITE_MAX }
 import goliath.damage { Damage, DAMAGE_KEY_SIZE, DAMAGE_VALUE_SIZE, DAMAGE_WHY_OFF, damage_key }
 import test.support.fuzz { fuzz_next, fuzz_fill, fuzz_fill_all_ones }
+import test.support.pool_fuzz {
+    PoolRound, PoolModel, POOL_STEP_BUDGET, POOL_EDIT_SIZE, POOL_EDITS_MAX, POOL_MIRROR,
+    pool_round, pool_model_new
+}
 
 const SEED: u64 = 0x9E3779B97F4A7C15
 const REF_FUZZ_ROUNDS: i64 = 2000
@@ -39,6 +43,12 @@ const INODE_FUZZ_ROUNDS: i64 = 1000
 const LOG_FUZZ_ROUNDS: i64 = 1000
 const DAMAGE_FUZZ_ROUNDS: i64 = 1000
 const INTENT_FUZZ_ROUNDS: i64 = 1000
+const POOL_FUZZ_ROUNDS: i64 = 24
+const POOL_FUZZ_EDITS: i64 = 8
+
+# The reads an undamaged round returns: /a, /d/b and /e; then /d/b, /e and
+# /n after /a is unlinked; then those three again after the second mount.
+const POOL_UNDAMAGED_READS: i64 = 9
 
 fn random_ref(state: @&u64) -> Ref
     var hb: [32]u8
@@ -457,4 +467,72 @@ fn test_fuzz_damage_never_traps() -> i32
             assert false, "an all-ones key is no damage key"
         Err(_) =>
             pass
+    0
+
+# The round `input` drives, which must find nothing.
+[[test_helper]]
+fn pool_round_clean(input: [u8]) -> PoolRound
+    match pool_round(input)
+        Ok(r) => r
+        Err(why) =>
+            eprintln("{why.message().as_view()}")
+            assert false, "the round finds nothing"
+            PoolRound { steps: 0, returned: 0 }
+
+[[test]]
+fn test_fuzz_pool_undamaged_round_reads_every_file_within_budget() -> i32
+    let layouts: [2]u8 = [0, POOL_MIRROR]
+    for layout in layouts
+        let input: [1]u8 = [layout]
+        let r: PoolRound = pool_round_clean(@input)
+        assert r.returned == POOL_UNDAMAGED_READS
+        assert r.steps * 4 < POOL_STEP_BUDGET, "an undamaged round is well inside the budget"
+    0
+
+[[test]]
+fn test_fuzz_pool_damaged_rounds_never_trap_or_return_foreign_bytes() -> i32
+    var state: u64 = SEED + 10
+    var buf: Vec<u8> = vec_zeroed<u8>(1 + POOL_EDIT_SIZE * POOL_FUZZ_EDITS)
+    for round in 0..POOL_FUZZ_ROUNDS
+        let edits: i64 = 1 + (fuzz_next(@&state) % POOL_FUZZ_EDITS as u64) as i64
+        let len: i64 = 1 + edits * POOL_EDIT_SIZE
+        fill_prefix(@&buf, len, @&state)
+        pool_round_clean(buf[0..len])
+    0
+
+# POOL_EDITS_MAX edits, each at its own offset, over the blocks the build
+# wrote (fewer than that), so every one of them is hit: no label, uberblock
+# or node is left whole, no file reads, and the refusals are named errors.
+[[test]]
+fn test_fuzz_pool_round_that_damages_every_block_reads_nothing() -> i32
+    let len: i64 = 1 + POOL_EDIT_SIZE * POOL_EDITS_MAX
+    for layout in 0..2
+        var buf: Vec<u8> = vec_zeroed<u8>(len)
+        buf.set(0, layout as u8)
+        for e in 0..POOL_EDITS_MAX
+            let at: i64 = 1 + e * POOL_EDIT_SIZE
+            buf.set(at + 1, e as u8)
+            buf.set(at + 3, e as u8)
+            buf.set(at + 4, 0x5A)
+        let r: PoolRound = pool_round_clean(buf[0..len])
+        assert r.returned == 0
+    0
+
+[[test]]
+fn test_fuzz_pool_model_holds_only_bytes_some_version_had() -> i32
+    var model: PoolModel = pool_model_new()
+    let one: [3]u8 = [1, 2, 3]
+    let two: [2]u8 = [4, 5]
+    let first: Vec<u8> = vec_from_span<u8>(@one)
+    let second: Vec<u8> = vec_from_span<u8>(@two)
+    model.offer("/f", @first)
+    model.offer("/f", @second)
+    let mixed: [2]u8 = [1, 5]
+    let longer: [4]u8 = [1, 2, 3, 4]
+    let foreign: [1]u8 = [9]
+    assert model.held("/f", @mixed), "each byte is some version's at its offset"
+    assert model.held("/f", @one), "a whole version"
+    assert not model.held("/f", @longer), "no version reached byte 3"
+    assert not model.held("/f", @foreign), "no version held 9"
+    assert not model.held("/g", @foreign), "no version of /g at all"
     0
