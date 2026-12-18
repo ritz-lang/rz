@@ -601,8 +601,44 @@ Truncate), seven reserved zero bytes, and at 8 the first record index
 still to drop (u64, little-endian). A value of another length, an unknown
 kind or a reserved byte set is refused. `Scrub` is kind 11, the one item
 keyed (0, 11, 0): the cursor of a scrub pass in progress ("Scrub", below).
-The other kinds take their numbers when the dataset tree first encodes
-them, and that change adds them to this table.
+Kinds 12 to 16 are a shared dataset's and a drop box's items ("Share
+items", below). The other kinds take their numbers when the dataset tree
+first encodes them, and that change adds them to this table.
+
+**Share items** (`src/share.ritz`, proposal 6.16 "How a master key is
+stored" and "Rotation"). Each is of object 0, its key (0, kind, offset)
+17 bytes, big-endian; integers in values are little-endian, and every
+value starts with a version u16 (1) that a reader checks. They are read
+while the dataset is locked, and a drop box's entries are written then.
+
+| Kind | Key offset | Value |
+|---|---|---|
+| 12 Share head | 0 | version u16, reserved u16 (zero): 4 bytes. The key generation is the dataset record's |
+| 13 Member slot | the member's X25519 public key, first 8 bytes | version u16, reserved u16, generation u32, the public key (32), and the master key sealed to it (80): 120 bytes |
+| 14 Drop slot | 0 | version u16, reserved u16 and u32 (zero), the drop public key (32), a nonce (12), the drop private key under the wrap key (32) and its tag (16): 100 bytes |
+| 15 Drop entry | seq × 65,536 + part | part 0: version u16, name length u16, parts u32, size u64, the entry's data key sealed to the drop key (80), the name under the data key and its tag. Parts 1 to `parts`: up to 3,968 bytes of the entry under the data key, and its tag |
+| 16 Re-key cursor | 0 | version u16, reserved u16, the generation being retired u32, the next record's inode u64 and index u64: 24 bytes |
+
+A sealed key is a `cryptosec.sealed_box`: the sender's ephemeral X25519
+public key (32), the ciphertext, and the ChaCha20-Poly1305 tag (16), under
+a key HKDF-SHA256 derives from the shared secret, salted with both public
+keys. A member slot's associated data is `goliath2 member slot 1`, the
+generation and the member's public key. The drop private key is wrapped
+under HKDF-SHA256 of the master key, salted with the drop public key, info
+`goliath2 drop key 1`, with the drop public key as associated data. A drop
+entry's name is sealed with nonce 0 and part *i* with nonce *i*, each under
+the entry's own data key, with the entry's sequence number in the
+associated data.
+
+Removing a member deletes its slot, seals a new master key of the next
+generation to every member left, rewraps the drop private key under it,
+gives it to the dataset record with the retiring key (section 12.2), loads
+it under a new entry and starts the re-key cursor, all in one commit. Each
+re-key step writes the records after the cursor again, under the data key
+loaded now, and moves the cursor in the same commit; the last step removes
+it, drops the retiring key and loads the key under a new entry. A member is
+not removed while a pass runs (`ShareError.Rotating`). A locked dataset whose intent log holds operations takes no drop entry
+(`VolumeError.ReplayDue`): the log replays on the state it was made on.
 
 **Damage records.** A file record no copy holds (every copy failed to
 read, hash or, for a gang, verify its header) is damage. The read that
@@ -1273,7 +1309,7 @@ test in the same commit (section 10).
 | F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
 | F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
-| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet. Until the root tree exists, the record, with the family's key table inside it, is the dataset tree's item (0, 9, 0) (section 12.2) | K2 #6004 (record, key table), K5 #6006 (member and drop slots, rotation cursor) |
+| F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. G1 encodes no root-tree item yet. Until the root tree exists, the record, with the family's key table inside it, is the dataset tree's item (0, 9, 0) (section 12.2) | K2 #6004 (record, key table). K5 #6006: member and drop slots, drop entries and the re-key cursor are encoded (section 6, "Share items"), items of the dataset tree until the root tree exists; the record carries the generation and, during a rotation, the retiring key |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and its items after it, 11 to a block. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the counter, the ciphertext and a 16-byte tag, the key index is in the header's word at 12 and its flag in bit 1, and the hash covers the stored bytes. | Yes. The word at 12 and bit 1 were refused when set | K2 #6004 |
 
@@ -1369,14 +1405,20 @@ little-endian:
 | 4 | 2 | version, 1 |
 | 6 | 2 | entry count, at most 64 |
 | 8 | 4 | key family id (1 until K5 gives each family its own) |
-| 12 | 4 | master key generation, 1 |
+| 12 | 4 | master key generation: 1, raised by each rotation |
 | 16 | 32 | key check: HMAC-SHA256 under the master key of `goliath2 dataset key check 1` |
 | 48 | 24 × count | entries: key index u32, master key generation u32, salt [16]u8 |
-| 48 + 24 × count | 32 | MAC: HMAC-SHA256 under the master key of every byte before it |
+| 48 + 24 × count | 40 | only while a rotation runs: the retiring generation u32 (the record's less one), reserved u32 (zero), and the retiring master key XORed with HMAC-SHA256 under the master key of `goliath2 retiring key 1` and the retiring generation (u32) |
+| end | 32 | MAC: HMAC-SHA256 under the master key of every byte before it |
 
 `dataset_record_decode` refuses a wrong magic or version, a count past 64
-or a length that is not the count's, and indices below `0x8000_0000` or
-not strictly increasing. A dataset table's indices start at `0x8000_0000`
+or a length that is neither form's for the count, indices below
+`0x8000_0000` or not strictly increasing, and a retiring key of another
+generation or with its reserved field set. While the retiring key is held,
+an entry of its generation opens under keys derived from it: a rotation's
+records read until the re-key pass has written them again, across mounts.
+New entries name the record's generation, and the pass's last step drops
+the retiring key and every entry of another generation. A dataset table's indices start at `0x8000_0000`
 and a machine table's stay below it, so the index a Ref or log block
 names says which table holds its salt. `load_key` refuses a key whose
 check does not match (`WrongKey`) and, with the right key, a record whose

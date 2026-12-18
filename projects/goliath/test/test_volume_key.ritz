@@ -12,10 +12,11 @@ import goliath.dataset_key {
     DatasetKey, DatasetKeyError, DatasetRecord, KeyCheck, RecordRefusal, DATASET_KEY_LEN,
     KEY_CHECK_LEN, KIND_DATASET, DATASET_MAGIC, DATASET_VERSION, DATASET_MAGIC_OFF,
     DATASET_VERSION_OFF, DATASET_COUNT_OFF, DATASET_FAMILY_OFF, DATASET_GENERATION_OFF,
-    DATASET_CHECK_OFF, DATASET_ENTRIES_OFF, DATASET_MAX_KEYS, RECORD_MAC_LEN, dataset_record_key,
+    DATASET_CHECK_OFF, DATASET_ENTRIES_OFF, DATASET_MAX_KEYS, RECORD_MAC_LEN, RETIRING_LEN,
+    dataset_record_key,
     dataset_record_decode
 }
-import goliath.pool_key { KeyError, DATASET_INDEX_BIT }
+import goliath.pool_key { KeyError, RecordKeys, SealTag, DATASET_INDEX_BIT }
 import goliath.file_data { file_create, file_write, file_truncate }
 import goliath.file_records { FileError }
 import goliath.inode { Inode }
@@ -525,6 +526,160 @@ fn test_dataset_record_refuses_a_reused_salt_and_a_full_table() -> i32
                 KeyError.TableFull => pass
                 _ =>
                     assert false, "TableFull"
+    0
+
+# What `keys` seals of PLAIN_BLOCK: the tag and the ciphertext.
+struct Sealed
+    tag: SealTag
+    ct: [8]u8
+
+const PLAIN_BLOCK: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+
+[[test_helper]]
+fn sealed_by(keys: @&RecordKeys) -> Sealed
+    var out: Sealed = Sealed { tag: SealTag { key_index: 0, counter: 0, tag: [0; 16] }, ct: [0; 8] }
+    let pt: [8]u8 = PLAIN_BLOCK
+    let aad: [4]u8 = [0; 4]
+    match keys.data.seal(@aad, @pt, @out.ct)
+        Ok(tag) => out.tag = tag
+        Err(_) =>
+            assert false, "a writer seals"
+    out
+
+# True when `keys` opens `block` back to PLAIN_BLOCK.
+fn opens_block(keys: @RecordKeys, block: @Sealed) -> bool
+    var pt: [8]u8 = [0; 8]
+    let aad: [4]u8 = [0; 4]
+    match keys.data.open(@block.tag, @aad, @block.ct, @pt)
+        Ok(_) =>
+            let want: [8]u8 = PLAIN_BLOCK
+            let want_view: [u8] = @want
+            let got: [u8] = @pt
+            got.eq(@want_view)
+        Err(_) => false
+
+[[test_helper]]
+fn writers_of(record: @DatasetRecord, key: @DatasetKey, index: u32) -> RecordKeys
+    match record.writers(key, index)
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the record's writers"
+            unreachable("asserted")
+
+[[test_helper]]
+fn readers_of(record: @DatasetRecord, key: @DatasetKey) -> RecordKeys
+    match record.readers(key)
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the record's readers"
+            unreachable("asserted")
+
+# key_of(0)'s record rotated to key_of(1), with a load of each generation:
+# the block the first sealed.
+[[test_helper]]
+fn rotated_record(record: @&DatasetRecord) -> Sealed
+    let k0: DatasetKey = key_of(0)
+    let k1: DatasetKey = key_of(1)
+    var first: RecordKeys = writers_of(record, @k0, DATASET_INDEX_BIT)
+    let block: Sealed = sealed_by(@&first)
+    match record.rotate(@k0, @k1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a record rotates"
+    match record.add_load(salt(2))
+        Ok(index) =>
+            assert index == DATASET_INDEX_BIT + 1, "the next index"
+        Err(_) =>
+            assert false, "a rotated record takes a load"
+    block
+
+[[test]]
+fn test_dataset_record_rotation_keeps_the_retiring_key_for_old_records() -> i32
+    let k0: DatasetKey = key_of(0)
+    let k1: DatasetKey = key_of(1)
+    var record: DatasetRecord = one_load_record()
+    let block: Sealed = rotated_record(@&record)
+    assert record.generation == 2, "the next generation"
+    assert record.is_rotating()
+    assert record.table.entries[1].generation == 2, "a load after names the new generation"
+    let value: Vec<u8> = record.encode(@k1)
+    assert value.len() == 48 + 2 * 24 + RETIRING_LEN + 32, "the retiring key before the MAC"
+    let tail: i64 = DATASET_ENTRIES_OFF + 2 * 24
+    assert value.get(tail) == 1, "the retiring generation"
+    let back: DatasetRecord = decoded(@value)
+    assert back.verify(@k1).is_ok(), "the new key opens it"
+    refused_as(back.verify(@k0), false)
+    assert back.is_rotating(), "the retiring key survives a round trip"
+    let readers: RecordKeys = readers_of(@back, @k1)
+    assert opens_block(@readers, @block), "the new key reads the old block"
+    var now: RecordKeys = writers_of(@back, @k1, DATASET_INDEX_BIT + 1)
+    let fresh: Sealed = sealed_by(@&now)
+    assert fresh.tag.key_index == DATASET_INDEX_BIT + 1, "new blocks seal under the new generation"
+    assert opens_block(@now, @block), "a writer reads the old block too"
+    var stored: [32]u8 = [0; 32]
+    for i in 0..32
+        stored[i] = value.get(tail + 8 + i)
+    let stored_view: [u8] = @stored
+    let old_view: [u8] = k0.secret()
+    assert not stored_view.eq(@old_view), "the retiring key is not stored plain"
+    var forged: Vec<u8> = value.clone()
+    forged.set(tail + 8, forged.get(tail + 8) ^ 1)
+    let changed: DatasetRecord = decoded(@forged)
+    refused_as(changed.verify(@k1), true)
+    0
+
+[[test]]
+fn test_dataset_record_rotates_once_until_it_retires() -> i32
+    let k1: DatasetKey = key_of(1)
+    let k2: DatasetKey = key_of(2)
+    var record: DatasetRecord = one_load_record()
+    let block: Sealed = rotated_record(@&record)
+    match record.rotate(@k1, @k2)
+        Ok(_) =>
+            assert false, "a second rotation would lose the first's key"
+        Err(why) =>
+            match why
+                KeyError.Rotating => pass
+                _ =>
+                    assert false, "Rotating"
+    match record.writers(@k1, DATASET_INDEX_BIT)
+        Ok(_) =>
+            assert false, "the retiring generation's entry takes no new block"
+        Err(why) =>
+            match why
+                KeyError.Generation(g) =>
+                    assert g == 1
+                _ =>
+                    assert false, "Generation"
+    record.retire()
+    assert not record.is_rotating()
+    assert record.table.len() == 1, "only the new generation's entry is left"
+    assert record.table.entries[0].index == DATASET_INDEX_BIT + 1
+    let value: Vec<u8> = record.encode(@k1)
+    assert value.len() == 48 + 24 + 32, "no retiring key"
+    let readers: RecordKeys = readers_of(@record, @k1)
+    assert not opens_block(@readers, @block), "the old block no longer reads"
+    match record.rotate(@k1, @k2)
+        Ok(_) =>
+            assert record.generation == 3
+        Err(_) =>
+            assert false, "a retired record rotates again"
+    0
+
+[[test]]
+fn test_dataset_record_decode_refuses_a_bad_retiring_key() -> i32
+    let k1: DatasetKey = key_of(1)
+    var record: DatasetRecord = one_load_record()
+    rotated_record(@&record)
+    let value: Vec<u8> = record.encode(@k1)
+    let tail: i64 = DATASET_ENTRIES_OFF + 2 * 24
+    var gen: Vec<u8> = value.clone()
+    gen.set(tail, 2)
+    assert dataset_record_decode(gen[0..gen.len()]).is_err(), "another retiring generation"
+    var reserved: Vec<u8> = value.clone()
+    reserved.set(tail + 4, 1)
+    assert dataset_record_decode(reserved[0..reserved.len()]).is_err(), "a reserved byte set"
+    assert dataset_record_decode(value[0..value.len() - 1]).is_err(), "a length neither form has"
     0
 
 # The dataset record `v` holds now.
