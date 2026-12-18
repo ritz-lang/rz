@@ -8,17 +8,24 @@
 # whether the hours are 24-hour or 12-hour (bit 1). drivers/cmos_calc.ritz
 # turns the agreed registers into Unix seconds.
 #
-# CLOCK_REALTIME is the resulting (realtime_at_boot, monotonic_at_boot) pair
-# plus the monotonic elapsed time, so it never has to touch the chip again.
-# set_realtime rebases it to a new instant: the kernel's SNTP client will call
-# that, and nothing in userspace can.
+# CLOCK_REALTIME is the monotonic clock plus one published offset
+# (cmos_calc.ritz wall_clock_offset), so it never touches the chip again.
+# set_realtime rebases it to a new instant: netd's SNTP client sets it
+# through ClockSettime, which needs the clock capability.
+#
+# Only the BSP writes the offset (boot, and ClockSettime, which is
+# forwarded); any CPU reads it. The writer stores the offset, then the set
+# flag; a reader loads the flag, then the offset. Each is one atomic word,
+# so a reader sees the old instant or the new one, never a mix, and never
+# waits (docs/SMP_USER.md §2).
 
 import ritzlib.option { Option }
 import io { inb, outb }
 import klog { klog, klog_dec }
 import arch.x86_64.tsc { time_ns }
 import drivers.cmos_calc {
-    decode_value, hour_24, unix_seconds, fields_valid, wall_clock_ns
+    decode_value, hour_24, unix_seconds, fields_valid, wall_clock_offset,
+    wall_clock_at
 }
 import drivers.acpi.tables { acpi_fadt_century }
 
@@ -58,10 +65,9 @@ struct RawTime
     year: u8
     century: u8
 
-# The (realtime, monotonic) pair CLOCK_REALTIME is measured from.
-var realtime_base_ns: u64 = 0
-var monotonic_base_ns: u64 = 0
-var wall_clock_set: bool = false
+# CLOCK_REALTIME less the monotonic clock, and 1 once a source has set it.
+var wall_offset_ns: u64 = 0
+var wall_clock_set: u32 = 0
 
 fn cmos_read(reg: u8) -> u8
     outb(CMOS_ADDR, reg)
@@ -143,9 +149,7 @@ pub fn rtc_init() -> bool
         None =>
             klog("[rtc] CMOS time is not a valid date\n")
             return false
-    realtime_base_ns = seconds as u64 * NS_PER_SEC
-    monotonic_base_ns = time_ns()
-    wall_clock_set = true
+    set_realtime(seconds as u64 * NS_PER_SEC)
     klog("[rtc] CMOS wall clock ")
     klog_dec(seconds)
     klog(" s since the epoch\n")
@@ -161,15 +165,14 @@ pub fn rtc_boot()
         klog("\r  [..] Wall clock (no CMOS RTC)\n")
 
 # Set the wall clock to `unix_ns` now, still advancing with the monotonic
-# clock. The kernel's SNTP client calls this; userspace cannot.
+# clock. On the BSP only: boot, and ClockSettime with the clock capability.
 pub fn set_realtime(unix_ns: u64)
-    realtime_base_ns = unix_ns
-    monotonic_base_ns = time_ns()
-    wall_clock_set = true
+    atomic_store(@wall_offset_ns, wall_clock_offset(unix_ns, time_ns()))
+    atomic_store(@wall_clock_set, 1)
 
-# The wall clock in nanoseconds since the Unix epoch: the boot base plus the
-# elapsed monotonic time, or None until a source has set it.
+# The wall clock in nanoseconds since the Unix epoch, or None until a source
+# has set it. Safe on any CPU.
 pub fn realtime_ns_now() -> Option<u64>
-    if not wall_clock_set
+    if atomic_load(@wall_clock_set) == 0
         return None
-    Some(wall_clock_ns(realtime_base_ns, monotonic_base_ns, time_ns()))
+    Some(wall_clock_at(atomic_load(@wall_offset_ns), time_ns()))

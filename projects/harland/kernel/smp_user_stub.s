@@ -28,7 +28,7 @@
 #
 # MODE_CLOCK: RSI 0 reads CLOCK_MONOTONIC twice and reports each sample
 # (OP_CLOCK, RSI seconds, RDX nanoseconds), exiting 0 when both reads
-# succeed. RSI 1 reads CLOCK_REALTIME once and exits 0.
+# succeed. RSI 1 reads CLOCK_REALTIME once and reports it the same way.
 #
 # MODE_FS: Lstats /tmp/smp-fs four times, then Reads the open file four
 # times. A read of zero (EOF) is success. Exits 0 when open, every lstat
@@ -260,9 +260,9 @@ smp_user_stub_start:
     orq %rax, %r14
     ret
 
-# Two CLOCK_MONOTONIC reads (RSI 0), or one CLOCK_REALTIME (RSI 1).
-# The timespec is the 16 bytes at rbx. The monotonic path calls
-# .Lsmp_clock_mono, and that call pushes its return address under the
+# Two CLOCK_MONOTONIC reads (RSI 0), or one CLOCK_REALTIME (RSI 1), each
+# reported. The timespec is the 16 bytes at rbx. Each read calls
+# .Lsmp_clock_read, and that call pushes its return address under the
 # buffer: a write through %rsp would store tv_sec over the return address
 # and ret would fetch it.
 .Lsmp_clock:
@@ -270,20 +270,21 @@ smp_user_stub_start:
     movq %rsp, %rbx
     testq %r13, %r13
     jnz .Lsmp_clock_real
-    call .Lsmp_clock_mono
+    movl $CLOCK_MONOTONIC, %edi
+    call .Lsmp_clock_read
     testq %rax, %rax
     jnz .Lsmp_clock_bad
-    call .Lsmp_clock_mono
+    movl $CLOCK_MONOTONIC, %edi
+    call .Lsmp_clock_read
     testq %rax, %rax
     jnz .Lsmp_clock_bad
-    addq $16, %rsp
-    xorl %r14d, %r14d
-    jmp .Lsmp_user_exit
+    jmp .Lsmp_clock_ok
 .Lsmp_clock_real:
-    movl $SYS_CLOCK_GETTIME, %eax
     movl $CLOCK_REALTIME, %edi
-    movq %rbx, %rsi
-    syscall
+    call .Lsmp_clock_read
+    testq %rax, %rax
+    jnz .Lsmp_clock_bad
+.Lsmp_clock_ok:
     addq $16, %rsp
     xorl %r14d, %r14d
     jmp .Lsmp_user_exit
@@ -292,23 +293,22 @@ smp_user_stub_start:
     movl $1, %r14d
     jmp .Lsmp_user_exit
 
-# One CLOCK_MONOTONIC read into the timespec at %rbx, reported with
+# One read of clock %edi into the timespec at %rbx, reported with
 # OP_CLOCK. Returns 0, or the clock_gettime error. rbx is callee-saved
 # across syscall, so the buffer pointer survives the read.
-.Lsmp_clock_mono:
+.Lsmp_clock_read:
     movl $SYS_CLOCK_GETTIME, %eax
-    movl $CLOCK_MONOTONIC, %edi
     movq %rbx, %rsi
     syscall
     testq %rax, %rax
-    jnz .Lsmp_clock_mono_ret
+    jnz .Lsmp_clock_read_ret
     movq 0(%rbx), %rsi
     movq 8(%rbx), %rdx
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_CLOCK, %edi
     syscall
     xorl %eax, %eax
-.Lsmp_clock_mono_ret:
+.Lsmp_clock_read_ret:
     ret
 
 # Four Lstats of /tmp/smp-fs, then four Reads of that open file.
