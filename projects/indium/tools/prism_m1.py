@@ -22,6 +22,11 @@ the framebuffer, not by trusting a process's word.
           names the screen's size.
   LAUNCHER Alt+` puts the launcher up; `calc` and Enter ask the session
           for `launch calc` and take the launcher down.
+  RESIDENT (before LAUNCHER) the launcher's surface is kept between
+          shows: Alt+` shows it and a second Alt+` hides it; a third Alt+`
+          commits its first frame within one frame (FRAME_US) of prism-wm
+          receiving the chord (the number is printed), and a press outside
+          it hides it.
   FLOAT   calc's toplevel told its fixed size hint: prism-wm floats it
           framed, its title strip directly above it, prismd places it so
           the strip and calc are centred on the screen as one column, and
@@ -435,6 +440,13 @@ _CALC_WINDOW = re.compile(r"calc: window (\d+)x(\d+), fixed (\d+)x(\d+)")
 LAUNCHER_CHORD = "alt-grave_accent"
 LAUNCHER_UP = "prism-wm: the launcher is up"
 LAUNCHER_DOWN = "prism-wm: the launcher is down"
+# The launcher's first frame after a show: prism-wm's time from the chord to
+# the commit. One frame at 60 Hz.
+_LAUNCHER_FRAME = re.compile(r"prism-wm: the launcher's frame committed (\d+) us after Alt\+`")
+FRAME_US = 16_667
+POPUP_PRESSED_OUT = "prismd: a press outside popup"
+# A corner the centred launcher does not cover.
+OUTSIDE_LAUNCHER = (4, 4)
 CALC_APP = "calc"
 CALC_ASKED = "prism-wm: asked the session: launch calc"
 CALC_READY = "calc: shows 0"
@@ -1772,11 +1784,21 @@ def selftest() -> int:
         ("prism: launcher files for e1m1: 1\n", None),
         ("", None),
     ]
+    frame_cases = [
+        ("prism-wm: the launcher's frame committed 812 us after Alt+`\n", 812),
+        ("prism-wm: the launcher's frame committed 9 us after Alt+`\n"
+         "prism-wm: the launcher's frame committed 20000 us after Alt+`\n", 20000),
+        ("prism-wm: the launcher is up\n", None),
+    ]
+    for text, want in frame_cases:
+        if launcher_frame_us(text) != want:
+            print(f"FAIL: selftest launcher frame {text!r}: got {launcher_frame_us(text)}, want {want}")
+            return EXIT_FAIL
     for text, want in files_cases:
         if files_listed(text, FIND_QUERY) != want:
             print(f"FAIL: selftest files listed {text!r}: got {files_listed(text, FIND_QUERY)}, want {want}")
             return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, second connection, key budget, gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, the GIF's frames, edit window, launcher files, launcher frame)")
     return 0
 
 
@@ -2539,12 +2561,47 @@ def _wait_line(state: Watch, qmp: fbcon_screen.Qmp, line: str, since: int) -> bo
     return state.wait(qmp, repr(line), lambda _q: line in _serial_since(state, since) or None) is not None
 
 
+def launcher_frame_us(text: str) -> int | None:
+    """The microseconds the last launcher first-frame line in `text` names."""
+    found = _LAUNCHER_FRAME.findall(text)
+    return int(found[-1]) if found else None
+
+
+def _resident_launcher(state: Watch, qmp: fbcon_screen.Qmp, screen: tuple[int, int]) -> bool:
+    """RESIDENT: Alt+` shows and hides; the second show within one frame; a press outside hides."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_UP, since):
+        return False
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    if not _wait_line(state, qmp, LAUNCHER_DOWN, since):
+        return False
+    since = len(_serial(state.serial_path))
+    state.send(qmp, LAUNCHER_CHORD)
+    took = state.wait(qmp, "the launcher's first frame on its second show",
+                      lambda _q: launcher_frame_us(_serial_since(state, since)))
+    if took is None:
+        return False
+    if took > FRAME_US:
+        print(f"FAIL: RESIDENT the second show's first frame took {took} us, over one frame ({FRAME_US} us)")
+        return False
+    click(qmp, screen, OUTSIDE_LAUNCHER)
+    if not (_wait_line(state, qmp, POPUP_PRESSED_OUT, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    print(f"RESIDENT the second show committed the launcher's first frame {took} us after Alt+` "
+          f"(one frame is {FRAME_US} us); Alt+` and a press outside hid it")
+    return True
+
+
 def _launch_calc(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """WM, LAUNCHER, FLOAT and CALC."""
     screen = state.wait(qmp, "prism-wm's start", lambda _q: wm_screen(_serial(state.serial_path)))
     if screen is None:
         return False
     print(f"WM prism-wm holds the chords on a {screen[0]}x{screen[1]} screen")
+    if not _resident_launcher(state, qmp, screen):
+        return False
     since = len(_serial(state.serial_path))
     state.send(qmp, LAUNCHER_CHORD)
     if not _wait_line(state, qmp, LAUNCHER_UP, since):
