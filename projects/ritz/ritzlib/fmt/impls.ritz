@@ -11,8 +11,8 @@
 # (Span<u8>). f64 has no radix or zero-pad spec, so it has no `_with` form;
 # `fmt_show_with` still applies a width. A C string (*u8) has no fns of its
 # own: its Display and Debug impls in ritzlib.fmt.display view it with
-# strview_from_cstr. Each returns the bytes written, or a negative value
-# from the Writer (or -1 for a spec outside the v1 set).
+# strview_from_cstr. Each returns the bytes written, Err(Io) when the Writer
+# fails, or Err(BadSpec) for a spec outside the v1 set.
 #
 # These fns are still the bodies.  R36's revisit (Aaron, 2026-11-20)
 # makes `impl Display for i64` legal in the file that declares
@@ -36,20 +36,23 @@ import ritzlib.string
 import ritzlib.strview
 
 # ============================================================================
-# The Display protocol's count
+# Counted writes
 # ============================================================================
 
-# A Writer write of n bytes as `show`'s count: n, or the -errno (
-# the Writer reports a Result; Display.show still reports i64 counts).
-# standard-exempt: status-return: Display protocol: `show` reports i64 byte counts and a negative one is its error channel; this is the one place a Writer Result becomes that count
-pub fn fmt_count(r: Result<(), Errno>, n: i64) -> i64
-    match r
-        Ok(_) => n
-        Err(e) => -(e.code() as i64)
+# Every byte of text, counted.
+fn fmt_put_str(w: @&Writer, text: StrView) -> Result<i64, FmtError>
+    fmt_io(w.write_str(text))?
+    Ok(text.len)
 
-# One byte, as a count.
-fn fmt_put(w: @&Writer, b: u8) -> i64
-    fmt_count(w.write_byte(b), 1)
+# One byte, counted.
+fn fmt_put(w: @&Writer, b: u8) -> Result<i64, FmtError>
+    fmt_io(w.write_byte(b))?
+    Ok(1)
+
+# `b` n times, counted.
+fn fmt_put_fill(w: @&Writer, b: u8, n: i64) -> Result<i64, FmtError>
+    fmt_io(w.write_fill(b, n))?
+    Ok(n)
 
 # ============================================================================
 # Padding
@@ -58,21 +61,16 @@ fn fmt_put(w: @&Writer, b: u8) -> i64
 # Write body padded to spec.width. `sign` leading bytes of the body
 # (a '-') go before zero padding. `dflt` is the alignment when the spec has
 # none: right for numbers, left for text.
-fn fmt_write_padded(w: @&Writer, body: StrView, sign: i64, spec: @FmtSpec, dflt: u8) -> i64
+fn fmt_write_padded(w: @&Writer, body: StrView, sign: i64,
+                    spec: @FmtSpec, dflt: u8) -> Result<i64, FmtError>
     let pad: i64 = spec.width - body.len
     if pad <= 0
-        return w.write(body)
+        return fmt_put_str(w, body)
     if spec.zero
-        let a: i64 = w.write(body.take(sign))
-        if a < 0
-            return a
-        let z: i64 = fmt_count(w.write_fill(48, pad), pad)
-        if z < 0
-            return z
-        let b: i64 = w.write(body.skip(sign))
-        if b < 0
-            return b
-        return spec.width
+        fmt_put_str(w, body.take(sign))?
+        fmt_put_fill(w, 48, pad)?
+        fmt_put_str(w, body.skip(sign))?
+        return Ok(spec.width)
     var align: u8 = spec.align
     if align == FMT_ALIGN_NONE
         align = dflt
@@ -81,25 +79,19 @@ fn fmt_write_padded(w: @&Writer, body: StrView, sign: i64, spec: @FmtSpec, dflt:
         before = pad
     else if align == FMT_ALIGN_CENTER
         before = pad / 2
-    let x: i64 = fmt_count(w.write_fill(32, before), before)
-    if x < 0
-        return x
-    let y: i64 = w.write(body)
-    if y < 0
-        return y
-    let z: i64 = fmt_count(w.write_fill(32, pad - before), pad - before)
-    if z < 0
-        return z
-    spec.width
+    fmt_put_fill(w, 32, before)?
+    fmt_put_str(w, body)?
+    fmt_put_fill(w, 32, pad - before)?
+    Ok(spec.width)
 
 # ============================================================================
 # Integers
 # ============================================================================
 
 # mag in the spec's radix, after a '-' when neg.
-fn fmt_write_int(w: @&Writer, neg: bool, mag: u64, spec: @FmtSpec) -> i64
+fn fmt_write_int(w: @&Writer, neg: bool, mag: u64, spec: @FmtSpec) -> Result<i64, FmtError>
     if not spec.ok
-        return -1
+        return Err(FmtError.BadSpec)
     var buf: [65]u8
     var sign: i64 = 0
     if neg
@@ -111,7 +103,7 @@ fn fmt_write_int(w: @&Writer, neg: bool, mag: u64, spec: @FmtSpec) -> i64
 
 # A signed value `bits` wide. Decimal is signed; x X b o print the value's
 # two's complement in `bits` bits.
-fn fmt_write_signed(w: @&Writer, v: i64, bits: u64, spec: @FmtSpec) -> i64
+fn fmt_write_signed(w: @&Writer, v: i64, bits: u64, spec: @FmtSpec) -> Result<i64, FmtError>
     if spec.radix != 10
         var raw: u64 = v as u64
         if bits < 64
@@ -124,87 +116,87 @@ fn fmt_write_signed(w: @&Writer, v: i64, bits: u64, spec: @FmtSpec) -> i64
         return fmt_write_int(w, true, mag, spec)
     fmt_write_int(w, false, v as u64, spec)
 
-fn fmt_signed_with(w: @&Writer, v: i64, bits: u64, spec: StrView) -> i64
+fn fmt_signed_with(w: @&Writer, v: i64, bits: u64, spec: StrView) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_parse(spec)
     fmt_write_signed(w, v, bits, @s)
 
-fn fmt_unsigned_with(w: @&Writer, v: u64, spec: StrView) -> i64
+fn fmt_unsigned_with(w: @&Writer, v: u64, spec: StrView) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_parse(spec)
     fmt_write_int(w, false, v, @s)
 
-pub fn fmt_show_i64(v: i64, w: @&Writer) -> i64
+pub fn fmt_show_i64(v: i64, w: @&Writer) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_default()
     fmt_write_signed(w, v, 64, @s)
 
-pub fn fmt_show_i32(v: i32, w: @&Writer) -> i64
+pub fn fmt_show_i32(v: i32, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_show_i16(v: i16, w: @&Writer) -> i64
+pub fn fmt_show_i16(v: i16, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_show_i8(v: i8, w: @&Writer) -> i64
+pub fn fmt_show_i8(v: i8, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_show_u64(v: u64, w: @&Writer) -> i64
+pub fn fmt_show_u64(v: u64, w: @&Writer) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_default()
     fmt_write_int(w, false, v, @s)
 
-pub fn fmt_show_u32(v: u32, w: @&Writer) -> i64
+pub fn fmt_show_u32(v: u32, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
-pub fn fmt_show_u16(v: u16, w: @&Writer) -> i64
+pub fn fmt_show_u16(v: u16, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
-pub fn fmt_show_u8(v: u8, w: @&Writer) -> i64
+pub fn fmt_show_u8(v: u8, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
-pub fn fmt_show_i64_with(v: i64, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_i64_with(v: i64, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_signed_with(w, v, 64, spec)
 
-pub fn fmt_show_i32_with(v: i32, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_i32_with(v: i32, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_signed_with(w, v as i64, 32, spec)
 
-pub fn fmt_show_i16_with(v: i16, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_i16_with(v: i16, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_signed_with(w, v as i64, 16, spec)
 
-pub fn fmt_show_i8_with(v: i8, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_i8_with(v: i8, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_signed_with(w, v as i64, 8, spec)
 
-pub fn fmt_show_u64_with(v: u64, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_u64_with(v: u64, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_unsigned_with(w, v, spec)
 
-pub fn fmt_show_u32_with(v: u32, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_u32_with(v: u32, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_unsigned_with(w, v as u64, spec)
 
-pub fn fmt_show_u16_with(v: u16, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_u16_with(v: u16, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_unsigned_with(w, v as u64, spec)
 
-pub fn fmt_show_u8_with(v: u8, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_u8_with(v: u8, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_unsigned_with(w, v as u64, spec)
 
 # An integer's Debug is its Display.
-pub fn fmt_debug_i64(v: i64, w: @&Writer) -> i64
+pub fn fmt_debug_i64(v: i64, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v, w)
 
-pub fn fmt_debug_i32(v: i32, w: @&Writer) -> i64
+pub fn fmt_debug_i32(v: i32, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_debug_i16(v: i16, w: @&Writer) -> i64
+pub fn fmt_debug_i16(v: i16, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_debug_i8(v: i8, w: @&Writer) -> i64
+pub fn fmt_debug_i8(v: i8, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_i64(v as i64, w)
 
-pub fn fmt_debug_u64(v: u64, w: @&Writer) -> i64
+pub fn fmt_debug_u64(v: u64, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v, w)
 
-pub fn fmt_debug_u32(v: u32, w: @&Writer) -> i64
+pub fn fmt_debug_u32(v: u32, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
-pub fn fmt_debug_u16(v: u16, w: @&Writer) -> i64
+pub fn fmt_debug_u16(v: u16, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
-pub fn fmt_debug_u8(v: u8, w: @&Writer) -> i64
+pub fn fmt_debug_u8(v: u8, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_u64(v as u64, w)
 
 # ============================================================================
@@ -213,12 +205,12 @@ pub fn fmt_debug_u8(v: u8, w: @&Writer) -> i64
 
 # f64 as the shortest text that reads back as the same value. `{x}` and
 # `{x:?}` print the same form; a width spec still pads it (fmt_show_with).
-pub fn fmt_show_f64(v: f64, w: @&Writer) -> i64
+pub fn fmt_show_f64(v: f64, w: @&Writer) -> Result<i64, FmtError>
     var buf: [FLOAT_TEXT_MAX]u8
     let text: StrView = format_f64_into(@buf, v)
-    fmt_count(w.write_str(text), text.len)
+    fmt_put_str(w, text)
 
-pub fn fmt_debug_f64(v: f64, w: @&Writer) -> i64
+pub fn fmt_debug_f64(v: f64, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_f64(v, w)
 
 # ============================================================================
@@ -227,78 +219,64 @@ pub fn fmt_debug_f64(v: f64, w: @&Writer) -> i64
 
 # Bytes under a spec: width and alignment apply (left by default); a radix
 # letter has no meaning for text and is ignored.
-fn fmt_text_with(w: @&Writer, text: StrView, spec: @FmtSpec) -> i64
+fn fmt_text_with(w: @&Writer, text: StrView, spec: @FmtSpec) -> Result<i64, FmtError>
     if not spec.ok
-        return -1
+        return Err(FmtError.BadSpec)
     var s: FmtSpec = *spec
     s.zero = false
     fmt_write_padded(w, text, 0, @s, FMT_ALIGN_LEFT)
 
-pub fn fmt_show_bool(v: bool, w: @&Writer) -> i64
+pub fn fmt_show_bool(v: bool, w: @&Writer) -> Result<i64, FmtError>
     if v
         return fmt_show_strview("true", w)
     fmt_show_strview("false", w)
 
-pub fn fmt_show_bool_with(v: bool, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_bool_with(v: bool, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_parse(spec)
     var t: StrView = "false"
     if v
         t = "true"
     fmt_text_with(w, t, @s)
 
-pub fn fmt_debug_bool(v: bool, w: @&Writer) -> i64
+pub fn fmt_debug_bool(v: bool, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_bool(v, w)
 
-pub fn fmt_show_strview(v: StrView, w: @&Writer) -> i64
-    w.write(v)
+pub fn fmt_show_strview(v: StrView, w: @&Writer) -> Result<i64, FmtError>
+    fmt_put_str(w, v)
 
-pub fn fmt_show_strview_with(v: StrView, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_strview_with(v: StrView, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_parse(spec)
     if s.ok and s.debug
         return fmt_debug_strview(v, w)
     fmt_text_with(w, v, @s)
 
-pub fn fmt_show_string(v: @String, w: @&Writer) -> i64
+pub fn fmt_show_string(v: @String, w: @&Writer) -> Result<i64, FmtError>
     fmt_show_strview(v.as_view(), w)
 
-pub fn fmt_show_string_with(v: @String, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_string_with(v: @String, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     fmt_show_strview_with(v.as_view(), w, spec)
 
-pub fn fmt_debug_string(v: @String, w: @&Writer) -> i64
+pub fn fmt_debug_string(v: @String, w: @&Writer) -> Result<i64, FmtError>
     fmt_debug_strview(v.as_view(), w)
 
 # A Span<u8>'s bytes, as they are.
-pub fn fmt_show_bytes(v: Span<u8>, w: @&Writer) -> i64
-    w.write(strview_from_bytes(v))
+pub fn fmt_show_bytes(v: Span<u8>, w: @&Writer) -> Result<i64, FmtError>
+    fmt_put_str(w, strview_from_bytes(v))
 
-pub fn fmt_show_bytes_with(v: Span<u8>, w: @&Writer, spec: StrView) -> i64
+pub fn fmt_show_bytes_with(v: Span<u8>, w: @&Writer, spec: StrView) -> Result<i64, FmtError>
     let s: FmtSpec = fmt_spec_parse(spec)
     if s.ok and s.debug
         return fmt_debug_bytes(v, w)
     fmt_text_with(w, strview_from_bytes(v), @s)
 
 # `[1, 2, 255]`
-# standard-exempt: status-return: Display protocol: Debug's body, an i64 byte count or a negative error like every show
-pub fn fmt_debug_bytes(v: Span<u8>, w: @&Writer) -> i64
-    var total: i64 = fmt_put(w, 91)   # '['
-    if total < 0
-        return total
-    var i: i64 = 0
-    while i < v.len
+pub fn fmt_debug_bytes(v: Span<u8>, w: @&Writer) -> Result<i64, FmtError>
+    var total: i64 = fmt_put(w, '[')?
+    for i in 0..v.len
         if i > 0
-            let c: i64 = fmt_show_strview(", ", w)
-            if c < 0
-                return c
-            total = total + c
-        let n: i64 = fmt_show_u64(*(v.ptr + i) as u64, w)
-        if n < 0
-            return n
-        total = total + n
-        i += 1
-    let e: i64 = fmt_put(w, 93)        # ']'
-    if e < 0
-        return e
-    total + e
+            total = total + fmt_put_str(w, ", ")?
+        total = total + fmt_show_u64(v.get(i) as u64, w)?
+    Ok(total + fmt_put(w, ']')?)
 
 # The escape for byte c inside Debug quotes, into esc; 0 when c prints as
 # itself.
@@ -328,32 +306,20 @@ fn fmt_escape(c: u8, esc: *u8) -> i64
 
 # `"a\"b\n"`: quoted; '"', '\\', \n \t \r escaped, other bytes outside
 # ' '..'~' as \xNN. Runs of plain bytes go to the Writer in one write.
-# standard-exempt: status-return: Display protocol: Debug's body, an i64 byte count or a negative error like every show
-pub fn fmt_debug_strview(v: StrView, w: @&Writer) -> i64
-    var total: i64 = fmt_put(w, 34)
-    if total < 0
-        return total
+pub fn fmt_debug_strview(v: StrView, w: @&Writer) -> Result<i64, FmtError>
+    var total: i64 = fmt_put(w, '"')?
     var esc: [4]u8
     var run: i64 = 0
     var i: i64 = 0
     while i <= v.len
         var n: i64 = 0
         if i < v.len
-            n = fmt_escape(*(v.ptr + i), @esc[0] as *u8)
+            n = fmt_escape(v.get(i), @esc[0] as *u8)
         if n > 0 or i == v.len
             if i > run
-                let a: i64 = w.write(v.slice(run, i))
-                if a < 0
-                    return a
-                total = total + a
+                total = total + fmt_put_str(w, v.slice(run, i))?
             if n > 0
-                let b: i64 = w.write(StrView { ptr: @esc[0], len: n })
-                if b < 0
-                    return b
-                total = total + b
+                total = total + fmt_put_str(w, StrView { ptr: @esc[0], len: n })?
             run = i + 1
         i += 1
-    let e: i64 = fmt_put(w, 34)
-    if e < 0
-        return e
-    total + e
+    Ok(total + fmt_put(w, '"')?)
