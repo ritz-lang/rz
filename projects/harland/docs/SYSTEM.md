@@ -200,7 +200,10 @@ serve, parks it; the owner's `VcpuWait` serves the call and reports the halt. A 
 `VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU; like every injected
 vector it waits for the guest's IF) and `VmIdle` (sleep until one comes) are served on
 the vCPU's own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
-lx runs each of its vCPUs this way.
+lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
+a new thread takes the next vCPU, and lxk's page-table changes reach a sibling running
+the same tables by IPI before the call returns (`test_lx_smp_boot.sh`: four threads on
+four vCPUs, a futex ping-pong, an mprotect against a writer on another vCPU).
 
 ## 2. Isolation and capabilities
 

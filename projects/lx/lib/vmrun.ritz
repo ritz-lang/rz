@@ -14,6 +14,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 import ritzlib.timedread { wait_readable }
 import ritzlib.vm {
     vm_create, vcpu_create, vm_destroy, vm_map, vcpu_exits, vcpu_set_rip, vcpu_run, vcpu_start,
@@ -27,7 +28,7 @@ import lib.hyring {
     WAIT_FOREVER,
 }
 import lib.layout {
-    ARG_BYTES, ARG_GPA, CPU_GPA, EFAULT, ELF_FILE_GPA,
+    ARG_BYTES, ARG_GPA, CPU_GPA, CPU_TAKEN, EFAULT, ELF_FILE_GPA,
     ELF_FILE_MAX, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, GDTR_GPA, KSTACK_GPA,
     LXK_GPA, LXK_LIMIT, MAIL_GPA, MAIL_LEN, PAGE, PARK_GPA, PARK_SLICE,
     PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE,
@@ -402,11 +403,6 @@ fn guest_code(window: Span<u8>) -> i32
         return code as i32
     -1
 
-# The guest's vCPU count whose vCPUs may run at once. vCPU 0 boots alone
-# and the host starts the sibling through the one vCPU stub and CPU_GPA,
-# which name a single vCPU at a time: with one sibling that start is once.
-pub const AT_ONCE_VCPUS: i64 = 2
-
 # How the guest's vCPUs run.
 pub enum Drive
     AtOnce              # each on a runner CPU of its own, at once (VcpuStart, VcpuWait)
@@ -414,13 +410,13 @@ pub enum Drive
     Here                # one at a time on this process's CPU (VcpuRun): no runners (VMX)
 
 # The drive for a guest of `vcpus` vCPUs, from the host's answer to the
-# first vcpu_start. They run at once only for AT_ONCE_VCPUS on 2 runner
-# CPUs or more: on one shared CPU a vCPU that waits for its sibling (lxk's
-# lock) waits until the host preempts it. Err is any refusal but NoSys.
+# first vcpu_start. Two or more run at once only on a runner CPU each: on
+# a shared CPU a vCPU that waits for a sibling (lxk's lock) waits until the
+# host preempts it. Err is any refusal but NoSys.
 pub fn drive_for(started: Result<i64, Errno>, vcpus: i64) -> Result<Drive, Errno>
     match started
         Ok(spread) =>
-            if vcpus == AT_ONCE_VCPUS and spread >= 2
+            if vcpus >= 2 and spread >= vcpus
                 return Ok(Drive.AtOnce)
             Ok(Drive.InTurn)
         Err(e) =>
@@ -514,31 +510,44 @@ fn take_park(window: Span<u8>, k: i64) -> u64
     put_u64_at(window, PARK_GPA, 0)
     why
 
-# Start vCPU 1 for the first time, into lxk at `resume` through the vCPU
-# stub.
-fn start_sibling(window: Span<u8>, guest: @Guest, resume: u64) -> Result<(), RunError>
-    put_u64_at(window, CPU_GPA, 1)
+# How long a sibling may take to read its number at CPU_GPA, in polls a
+# millisecond apart.
+const TAKE_POLLS: i64 = 30000
+
+# Start every vCPU but 0 for the first time, into lxk at `resume` through
+# the vCPU stub. CPU_GPA names one vCPU at a time: each is started once the
+# last has taken its number (CPU_TAKEN).
+fn start_siblings(window: Span<u8>, guest: @Guest, resume: u64) -> Result<(), RunError>
     let stub: Span<u8> = at_gpa(window, VCPU_STUB_GPA, STUB_LEN)
     match write_stub(stub, GDTR_GPA, PT_GPA, resume)
         Ok(_) => pass
         Err(_) => return Err(RunError.Guest("vcpu stub"))
-    match vcpu_set_rip(guest.vcpus[1], VCPU_STUB_GPA)
-        Ok(_) => pass
-        Err(e) => return Err(RunError.Host("rip", e))
-    guest.start(1)
+    for k in 1..guest.vcpus.len
+        put_u64_at(window, CPU_GPA, k as u64)
+        match vcpu_set_rip(guest.vcpus[k], VCPU_STUB_GPA)
+            Ok(_) => pass
+            Err(e) => return Err(RunError.Host("rip", e))
+        guest.start(k)?
+        var polls: i64 = 0
+        while u64_at(window, CPU_GPA) != CPU_TAKEN
+            if polls == TAKE_POLLS
+                return Err(RunError.Guest("a sibling did not take its number"))
+            sleep_ms(1)
+            polls += 1
+    Ok(())
 
-# Both vCPUs run at once, each on its runner: each park is served and that
-# vCPU restarted while the other runs on. The sibling starts at vCPU 0's
+# The vCPUs run at once, each on its runner: each park is served and that
+# vCPU restarted while the others run on. The siblings start at vCPU 0's
 # first park. vCPU 0 has just halted.
 fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i32, RunError>
     var spins: i64 = 0
-    var sibling_started: bool = false
+    var siblings_started: bool = false
     var k: i64 = 0
     loop
         let coded: i32 = guest_code(window)
         if coded >= 0
             return Ok(coded)
-        if args.len == 0 or k < 0 or k >= AT_ONCE_VCPUS
+        if args.len == 0 or k < 0 or k >= guest.vcpus.len
             return Err(RunError.Guest("guest halted"))
         let why: u64 = take_park(window, k)
         if why == 0
@@ -546,9 +555,9 @@ fn resumed_at_once(window: Span<u8>, args: [StrView], guest: @Guest) -> Result<i
         let resume: u64 = u64_at(window, RESUME_GPA)
         if resume == 0
             return Err(RunError.Guest("guest halted"))
-        if not sibling_started
-            start_sibling(window, guest, resume)?
-            sibling_started = true
+        if not siblings_started
+            start_siblings(window, guest, resume)?
+            siblings_started = true
         # A completed request is progress, and so is a slice that ran out;
         # a park spent waiting for input is not a spin.
         let pass: RingPass = service_ring(window, guest.vm, InputWait.Slice)
