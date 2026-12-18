@@ -34,6 +34,12 @@
 # that a crash left on some of its copies only is written to the others
 # before anything else is.
 #
+# A Mirror(2) keeps committing with one device absent, offline at mount or
+# failing a write or flush since: everything goes to the present device and
+# each commit's markers record which devices took it (format section 2). A
+# device that returns behind is resilvered from its marker before the mount
+# writes anything.
+#
 # `PoolDevices.salvaging` is the device set of salvage's read-only mount
 # (salvage_mount.ritz), which finds by hash, when asked, a block no copy at
 # its Place holds (block_scan.ritz).
@@ -52,17 +58,17 @@ import ritzlib.span { span_from_vec }
 import cryptosec.hash { HashId }
 import goliath.format { BLOCK_SIZE, LABEL_COUNT, Hash256 }
 import goliath.ref { Edge, Laddr }
-import goliath.label { PoolLabel, label_verify }
+import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, label_verify }
 import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring {
-    DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit,
-    ring_rewrite
+    DeviceError, LabelDevice, RingError, Ring, RingScan, label_byte, ring_import, ring_commit_on,
+    ring_rewrite_on
 }
 import goliath.block_scan { BlockScan, Found, ScanMode, block_scan_pass }
 import goliath.chunk_bitmap { ChunkBitmap, BlockRun, bitmap_header_blocks }
-import goliath.chunk { ChunkItem }
+import goliath.chunk { ChunkItem, Stripe }
 import goliath.chunk_map {
-    ChunkMap, map_read, map_write, map_write_copy, stripe_read, table_copy
+    ChunkMap, device_index, map_read, map_write_copy, stripe_read, table_copy
 }
 import goliath.chunk_table { ChunkTable, TableError, chunk_table_open }
 import goliath.tree { NodeStore, NodeFault, StoreError, gang_header_any }
@@ -75,7 +81,7 @@ import goliath.txg {
 }
 import ritzlib.string { String, string_with_cap }
 import goliath.pool {
-    PoolError, POOL_TREE, pool_capacity, pool_devices, pool_growth, pool_relabel
+    PoolError, POOL_TREE, device_id, pool_capacity, pool_devices, pool_growth, pool_relabel
 }
 import goliath.pool_space { Allocated, PoolSpace, SpaceKeys }
 import goliath.pool_read { key_fits_label, key_table_read, node_sealer, space_sealer }
@@ -84,7 +90,9 @@ import goliath.pool_key { MachineKey, KeyTable, KeyError, PoolKeys, Sealer }
 import goliath.pool_finding { Finding }
 import goliath.pool_check { held_states }
 import goliath.pool_walk { Held, ChainBlock }
-import goliath.pool_copies { PageCopy, StateRuns, finding_copy, runs_of, lagging, resilver }
+import goliath.pool_copies {
+    PageCopy, Resilvered, StateRuns, finding_copy, runs_of, own_txg, resilver
+}
 import goliath.zil_chain { CopySource }
 import goliath.zil_block { log_block_open }
 
@@ -92,6 +100,7 @@ import goliath.zil_block { log_block_open }
 pub enum MountError
     Pool(PoolError)
     NoLabel                     # no label of any device verifies
+    NoDevices                   # every device of the pool is offline
     Damaged(Finding)            # a state the mount reads does not verify
     Txg(TxgError)
     NeedsKey                    # the pool is sealed under a machine key, and none was given
@@ -111,6 +120,8 @@ impl MountError
                 format_into(@&out, "{text.as_view()}")
             MountError.NoLabel =>
                 format_into(@&out, "no label of any device verifies")
+            MountError.NoDevices =>
+                format_into(@&out, "no device of the pool is present")
             MountError.Damaged(fault) =>
                 let text: String = fault.message()
                 format_into(@&out, "damaged: {text.as_view()}")
@@ -177,6 +188,7 @@ pub enum CopyHeal
     Sound                       # the copy holds the block
     Queued                      # it does not: its rewrite from a copy that does is queued
     Lost                        # it does not, and no copy does
+    Absent                      # it is on an absent device, which a resilver brings back
 
 # A copy that did not verify, and the bytes a copy that did holds, to
 # write over it before the next flush. The block is one a committed state
@@ -185,6 +197,18 @@ struct Repair
     copy: i64
     at: Laddr
     bytes: Vec<u8>
+
+fn store_io_error(why: DeviceError) -> StoreError
+    match why
+        DeviceError.OutOfRange => StoreError.OutOfRange
+        _ => StoreError.Io
+
+# `count` flags, each `value`.
+fn all_of(count: i64, value: bool) -> Vec<bool>
+    var out: Vec<bool> = vec_with_cap<bool>(count)
+    for _ in 0..count
+        out.push(value)
+    out
 
 fn device_fault(why: StoreError) -> DeviceError
     match why
@@ -204,6 +228,9 @@ pub struct PoolDevices<D>
     findings: Vec<Finding>      # each copy a read did not believe, once
     repairs: Vec<Repair>        # written ahead of the next flush
     read_only: bool             # nothing is written: a damaged newest state is not built on
+    present: Vec<bool>          # per device: false once it is missing or has failed a write
+    markers: bool               # each commit records the devices present (FEATURE_COMMIT_MARKERS)
+    resilvered: Resilvered      # what the mount's resilver of devices behind did
     renew_lineage: bool         # the next commit forks history: its lineage is the next one
     scanning: bool              # a block no copy holds is looked for by hash (salvage)
     scan: BlockScan
@@ -216,6 +243,7 @@ impl<D: LabelDevice> PoolDevices<D>
         let scanning: bool = match mode
             ByHash => true
             Off => false
+        let present: Vec<bool> = all_of(devs.len(), true)
         PoolDevices {
             devs: devs,
             map: map,
@@ -224,6 +252,9 @@ impl<D: LabelDevice> PoolDevices<D>
             findings: vec_new<Finding>(),
             repairs: vec_new<Repair>(),
             read_only: true,
+            present: present,
+            markers: false,
+            resilvered: Resilvered { examined: 0, copied: 0 },
             renew_lineage: false,
             scanning: scanning,
             scan: BlockScan.new(),
@@ -244,6 +275,76 @@ impl<D: LabelDevice> PoolDevices<D>
     # opened, once, in the order found.
     pub fn read_findings(self: @PoolDevices<D>) -> [Finding]
         span_from_vec<Finding>(@self.findings)
+
+    # The device ids of the devices absent from the pool, missing at mount
+    # or failed since, in device-set order.
+    pub fn absent_ids(self: @PoolDevices<D>) -> Vec<u64>
+        var out: Vec<u64> = vec_new<u64>()
+        for d in 0..self.present.len()
+            if not self.present[d]
+                out.push(device_id(d))
+        out
+
+    # What the mount's resilver of the devices behind the newest state did.
+    pub fn resilvered(self: @PoolDevices<D>) -> Resilvered
+        self.resilvered
+
+    fn present_count(self: @PoolDevices<D>) -> i64
+        var n: i64 = 0
+        for p in self.present
+            if p
+                n += 1
+        n
+
+    # The set index of the device holding copy `copy` of the block at `at`.
+    fn copy_device(self: @PoolDevices<D>, copy: i64, at: Laddr) -> Option<i64>
+        let stripe: Stripe = self.map.place(copy, at)?
+        let d: i64 = device_index(stripe.device)?
+        if d >= self.present.len()
+            return None
+        Some(d)
+
+    fn copy_absent(self: @PoolDevices<D>, copy: i64, at: Laddr) -> bool
+        match self.copy_device(copy, at)
+            Some(d) => not self.present[d]
+            None => false
+
+    # Device `d` failed `why`: absent from now on while another device is
+    # present, so the pool carries on degraded; else the failure is the
+    # caller's.
+    fn device_failed(self: @&PoolDevices<D>, d: i64, why: StoreError) -> Result<(), StoreError>
+        match why
+            StoreError.Io =>
+                if self.present[d] and self.present_count() > 1
+                    self.present[d] = false
+                    return Ok(())
+                Err(why)
+            _ => Err(why)
+
+    # A write of copy `copy` of `at` failed `why`, as device_failed.
+    fn copy_write_failed(
+        self: @&PoolDevices<D>,
+        copy: i64,
+        at: Laddr,
+        why: StoreError,
+    ) -> Result<(), StoreError>
+        match self.copy_device(copy, at)
+            Some(d) => self.device_failed(d, why)
+            None => Err(why)
+
+    # Flush each present device; one that fails is dropped as device_failed
+    # says. True when a device was dropped.
+    fn drop_unflushable(self: @&PoolDevices<D>) -> Result<bool, StoreError>
+        var dropped: bool = false
+        for d in 0..self.devs.len()
+            if not self.present[d]
+                continue
+            match self.devs[d].flush()
+                Ok(_) => pass
+                Err(e) =>
+                    self.device_failed(d, store_io_error(e))?
+                    dropped = true
+        Ok(dropped)
 
     # Give the devices back.
     pub fn close(self: PoolDevices<D>) -> Vec<D>
@@ -279,13 +380,27 @@ impl<D: LabelDevice> PoolDevices<D>
 
     # Read `into` from copy `copy` alone of the blocks at `at`.
     fn read_one(self: @&PoolDevices<D>, copy: i64, at: Laddr, into: [u8]) -> Result<(), StoreError>
+        if self.copy_absent(copy, at)
+            return Err(StoreError.Io)
         map_read<D>(@self.map, span_from_vec<D>(@self.devs), copy, at, into)
 
-    # Write `from` to every copy of the blocks at `at`.
+    # Write `from` to every copy of the blocks at `at` on a present device.
+    # A device that fails is dropped while another holds the block; Io when
+    # no copy landed.
     fn write_every(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         if self.read_only
             return Err(StoreError.ReadOnly)
-        map_write<D>(@self.map, span_from_vec<D>(@self.devs), at, from)
+        var landed: i64 = 0
+        for c in 0..self.map.copies(at)
+            if self.copy_absent(c, at)
+                continue
+            match map_write_copy<D>(@self.map, span_from_vec<D>(@self.devs), c, at, from)
+                Ok(_) =>
+                    landed += 1
+                Err(why) => self.copy_write_failed(c, at, why)?
+        if landed == 0
+            return Err(StoreError.Io)
+        Ok(())
 
     # True when a finding names copy `copy` of the block at `at`.
     fn has_finding(self: @PoolDevices<D>, copy: i64, at: Laddr) -> bool
@@ -308,6 +423,8 @@ impl<D: LabelDevice> PoolDevices<D>
         finding: Finding,
         good: Option<[u8]>,
     )
+        if self.copy_absent(copy, at)
+            return
         if not self.has_finding(copy, at)
             self.findings.push(finding)
         let bytes: [u8] = match good
@@ -342,6 +459,8 @@ impl<D: LabelDevice> PoolDevices<D>
     # verified by the hash `want`, and when it does not hold that block
     # queue its rewrite from the first copy that does.
     pub fn log_copy_heal(self: @&PoolDevices<D>, copy: i64, at: Laddr, want: @Hash256) -> CopyHeal
+        if self.copy_absent(copy, at)
+            return CopyHeal.Absent
         var mine: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
         if self.log_copy_sound(copy, at, want, mine[0..BLOCK_SIZE])
             return CopyHeal.Sound
@@ -376,10 +495,16 @@ impl<D: LabelDevice> PoolDevices<D>
 
     # Write every queued repair over its copy, in place.
     fn write_repairs(self: @&PoolDevices<D>) -> Result<(), StoreError>
-        let devs: [D] = span_from_vec<D>(@self.devs)
         for i in 0..self.repairs.len()
+            let copy: i64 = self.repairs[i].copy
+            let at: Laddr = self.repairs[i].at
+            if self.copy_absent(copy, at)
+                continue
+            let devs: [D] = span_from_vec<D>(@self.devs)
             let r: @Repair = @self.repairs[i]
-            map_write_copy<D>(@self.map, devs, r.copy, r.at, r.bytes[0..r.bytes.len()])?
+            match map_write_copy<D>(@self.map, devs, copy, at, r.bytes[0..r.bytes.len()])
+                Ok(_) => pass
+                Err(why) => self.copy_write_failed(copy, at, why)?
         self.repairs.clear()
         Ok(())
 
@@ -465,18 +590,19 @@ impl<D: LabelDevice> RecordStore for PoolDevices<D>
         self.copy_failed(copy, at, finding, good)
 
 impl<D: LabelDevice> RootSink for PoolDevices<D>
-    # The queued repairs, then a flush of every device.
+    # The queued repairs, then a flush of every present device.
     fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
         self.write_repairs()?
-        for i in 0..self.devs.len()
-            store_io(self.devs[i].flush())?
+        self.drop_unflushable()?
         Ok(())
 
     fn write_block(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
         self.write_every(at, from)
 
     # The uberblock of `txg`, naming `root`, the chunk table at `table` and
-    # the key table `keys`, to every label of every device.
+    # the key table `keys`, to every label of every present device, its
+    # commit marker advanced to `txg` for each of them. A device that fails
+    # during the commit is dropped and the commit retried on the rest.
     fn commit_root(
         self: @&PoolDevices<D>,
         txg: u64,
@@ -497,12 +623,23 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         match table
             Some(run) => self.map.name_table(@&u, run.at, run.blocks as i64)
             None => pass
-        match ring_commit<D>(@&self.ring, span_from_vec<D>(@self.devs), @u)
-            Ok(_) => pass
-            Err(why) =>
-                match why
-                    RingError.Io(e) => return store_io(Err(e))
-                    _ => return Err(StoreError.Io)
+        var markers: [16]u64 = self.next.markers
+        while true
+            if self.markers
+                u.markers = markers
+                for d in 0..self.present.len()
+                    if self.present[d]
+                        u.markers[d] = txg
+            let devs: [D] = span_from_vec<D>(@self.devs)
+            let present: [bool] = span_from_vec<bool>(@self.present)
+            match ring_commit_on<D>(@&self.ring, devs, present, @u)
+                Ok(_) => break
+                Err(why) =>
+                    match why
+                        RingError.Io(e) =>
+                            if not self.drop_unflushable()?
+                                return store_io(Err(e))
+                        _ => return Err(StoreError.Io)
         self.next = u
         self.renew_lineage = false
         Ok(())
@@ -521,6 +658,52 @@ fn device_label<D: LabelDevice>(dev: @&D) -> Result<Option<PoolLabel>, MountErro
             Some(found) => return Ok(Some(found))
             None => pass
     Ok(None)
+
+# Which devices of `devs` are present: those with a label that verifies.
+# NoDevices when none is and some device is offline, NoLabel when none is
+# and every device reads.
+fn presence<D: LabelDevice>(devs: [D]) -> Result<Vec<bool>, MountError>
+    var present: Vec<bool> = vec_new<bool>()
+    var found: bool = false
+    var offline: bool = false
+    for d in 0..devs.len
+        let labelled: bool = device_label<D>(@&devs[d])?.is_some()
+        if labelled
+            found = true
+        else if device_offline<D>(@&devs[d])
+            offline = true
+        present.push(labelled)
+    if found
+        return Ok(present)
+    if offline
+        return Err(MountError.NoDevices)
+    Err(MountError.NoLabel)
+
+# True when the device refuses to read its first label as offline.
+fn device_offline<D: LabelDevice>(dev: @&D) -> bool
+    let at: i64 = match label_byte(dev.byte_count(), 0)
+        Some(b) => b
+        None => return false
+    var block: [4096]u8 = [0; 4096]
+    match dev.read_at(at, @block)
+        Ok(_) => false
+        Err(why) =>
+            match why
+                DeviceError.Offline => true
+                _ => false
+
+fn markers_differ(a: @[16]u64, b: @[16]u64) -> bool
+    for i in 0..16
+        if a[i] != b[i]
+            return true
+    false
+
+fn present_count(present: @Vec<bool>) -> i64
+    var n: i64 = 0
+    for i in 0..present.len()
+        if present[i]
+            n += 1
+    n
 
 # The first of any device's labels that verifies.
 pub fn pool_label<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, MountError>
@@ -739,6 +922,9 @@ struct Opening
     keep: Vec<FreeRun>          # a rollback: the abandoned newest state's tables
     key_table: Option<Laddr>    # the key table the mount's first commit replaces
     salt: [16]u8                # the salt of the mount's key table entry, under a machine key
+    present: Vec<bool>          # per device: its labels verified at mount
+    markers: bool               # the pool records commit markers
+    resilvered: Resilvered      # what the mount's resilver of devices behind did
 
 # The readers of a pool mounted under `key`: Some for a sealed pool, from
 # the key table the newest state `uber` names, after checking `key` against
@@ -829,6 +1015,9 @@ fn open_with<D: LabelDevice + NodeStore>(
         findings: vec_new<Finding>(),
         repairs: vec_new<Repair>(),
         read_only: opening.read_only,
+        present: opening.present,
+        markers: opening.markers,
+        resilvered: opening.resilvered,
         renew_lineage: opening.forked,
         scanning: false,
         scan: BlockScan.new(),
@@ -879,26 +1068,45 @@ fn previous_state<D: LabelDevice + NodeStore>(
             Err(_) => pass
         bound = older.txg
 
-# Bring each device whose labels lag `newest` up to the states `reach`
-# holds and the bitmap pages `loaded` believes, before anything is written
-# to its labels: a mount cut part-way finds it lagging still.
-fn resilver_lagging<D: LabelDevice>(
+# The last group present device `d` holds every block of: the newest
+# state its own labels hold and, when the pool records them, no later than
+# its commit marker in `newest`.
+fn device_since<D: LabelDevice>(set: [D], d: i64, newest: @Uberblock, markers: bool) -> u64
+    let own: u64 = own_txg<D>(set, d)
+    if markers and newest.markers[d] < own
+        return newest.markers[d]
+    own
+
+# Bring each present device that is behind `newest` up to the states `reach`
+# holds and the bitmap pages `loaded` believes, copying only what was
+# written after the last group it holds, and credit it in `newest`'s
+# markers; nothing is written to its labels here, so a mount cut part-way
+# finds it behind still. What the resilvers did, summed.
+fn resilver_behind<D: LabelDevice>(
     set: [D],
     map: @ChunkMap,
-    newest: @Uberblock,
+    newest: @&Uberblock,
     reach: @Reach,
     loaded: @SpaceLoad,
-) -> Result<(), MountError>
-    let behind: Vec<bool> = lagging<D>(set, newest.txg)
+    opening: @Opening,
+) -> Result<Resilvered, MountError>
     let pages: Vec<PageCopy> = loaded.pages()
     let states: [StateRuns] = span_from_vec<StateRuns>(@reach.held)
-    for d in 0..behind.len()
-        if behind[d]
-            let copied = resilver<D>(set, map, d, states, span_from_vec<PageCopy>(@pages))
-            match copied
-                Ok(_) => pass
-                Err(why) => return Err(MountError.Pool(PoolError.Io(why)))
-    Ok(())
+    var total: Resilvered = Resilvered { examined: 0, copied: 0 }
+    for d in 0..set.len
+        if not opening.present[d]
+            continue
+        let since: u64 = device_since<D>(set, d, newest, opening.markers)
+        if since >= newest.txg
+            continue
+        match resilver<D>(set, map, d, since, states, span_from_vec<PageCopy>(@pages))
+            Ok(done) =>
+                total.examined += done.examined
+                total.copied += done.copied
+                if opening.markers
+                    newest.markers[d] = newest.txg
+            Err(why) => return Err(MountError.Pool(PoolError.Io(why)))
+    Ok(total)
 
 # Mount the pool on `devs` at its newest state, for reading and writing. A
 # state some labels lack is first written to every label. When the newest
@@ -952,9 +1160,11 @@ fn mount_under<D: LabelDevice + NodeStore>(
     match pool_devices<D>(set)
         Ok(_) => pass
         Err(why) => return Err(MountError.Pool(why))
+    let present: Vec<bool> = presence<D>(set)?
     let label: PoolLabel = pool_label<D>(set)?
+    let markers: bool = (label.incompat & FEATURE_COMMIT_MARKERS) != 0
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
-    let uber: Uberblock = ring_step(scan.choice())?
+    var uber: Uberblock = ring_step(scan.choice())?
     let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @uber, key)?
     var loaded: SpaceLoad = load_space<D>(set, @uber, @label, space_sealer(@readers))?
     let map: ChunkMap = loaded.space.chunk_map()
@@ -981,16 +1191,15 @@ fn mount_under<D: LabelDevice + NodeStore>(
                 keep: vec_new<FreeRun>(),
                 key_table: uber.key_table_at(),
                 salt: salt,
+                present: present.clone(),
+                markers: markers,
+                resilvered: Resilvered { examined: 0, copied: 0 },
             }
             let groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
             let why: Fallback = Fallback { damaged: uber.txg, fault: fault }
             return Ok(Mounted<D> { groups: groups, mode: MountMode.ReadOnly(why) })
     let reach: Reach = held_reach<D>(set, @map, @uber, newest_runs, nodes)?
-    resilver_lagging<D>(set, @map, @uber, @reach, @loaded)?
-    let grown: bool = grow_space<D>(set, @&loaded.space)?
-    if grown or scan.copies() < LABEL_COUNT * set.len
-        ring_step(ring_rewrite<D>(set, @uber))?
-    let opening: Opening = Opening {
+    var opening: Opening = Opening {
         newest: uber,
         last: Committed { txg: uber.txg, root: uber.root },
         read_only: false,
@@ -998,7 +1207,17 @@ fn mount_under<D: LabelDevice + NodeStore>(
         keep: vec_new<FreeRun>(),
         key_table: uber.key_table_at(),
         salt: salt,
+        present: present.clone(),
+        markers: markers,
+        resilvered: Resilvered { examined: 0, copied: 0 },
     }
+    let markers_before: [16]u64 = uber.markers
+    opening.resilvered = resilver_behind<D>(set, @map, @&uber, @reach, @loaded, @opening)?
+    opening.newest = uber
+    let credited: bool = markers_differ(@markers_before, @uber.markers)
+    let grown: bool = grow_space<D>(set, @&loaded.space)?
+    if grown or credited or scan.copies() < LABEL_COUNT * present_count(@present)
+        ring_step(ring_rewrite_on<D>(set, span_from_vec<bool>(@present), @uber))?
     let chain: Vec<ChainBlock> = newest_chain(@reach)
     var groups = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     heal_log<D>(groups.device(), @chain)?
@@ -1051,7 +1270,7 @@ fn heal_log<D: LabelDevice>(
         for c in 0..pool.map.copies(at)
             match pool.log_copy_heal(c, at, @chain[i].hash)
                 CopyHeal.Queued => queued = true
-                CopyHeal.Sound | CopyHeal.Lost => pass
+                CopyHeal.Sound | CopyHeal.Lost | CopyHeal.Absent => pass
     if not queued
         return Ok(())
     match pool.flush()
@@ -1089,9 +1308,11 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     match pool_devices<D>(set)
         Ok(_) => pass
         Err(why) => return Err(MountError.Pool(why))
+    let present: Vec<bool> = presence<D>(set)?
     let label: PoolLabel = pool_label<D>(set)?
+    let markers: bool = (label.incompat & FEATURE_COMMIT_MARKERS) != 0
     let scan: RingScan = ring_step(ring_import<D>(set, None))?
-    let newest: Uberblock = ring_step(scan.choice())?
+    var newest: Uberblock = ring_step(scan.choice())?
     let readers: Option<PoolKeys> = mount_keys<D>(set, @label, @newest, key)?
     if to >= newest.txg or newest.txg - to >= HELD_STATES
         return Err(MountError.NoRollback(to))
@@ -1115,7 +1336,7 @@ fn rollback_under<D: LabelDevice + NodeStore>(
     var held: Vec<StateRuns> = vec_new<StateRuns>()
     held.push(first)
     let reach: Reach = Reach { states: states, held: held }
-    let opening: Opening = Opening {
+    var opening: Opening = Opening {
         newest: newest,
         last: Committed { txg: newest.txg, root: target.root },
         read_only: false,
@@ -1123,8 +1344,12 @@ fn rollback_under<D: LabelDevice + NodeStore>(
         keep: keep,
         key_table: None,
         salt: salt,
+        present: present.clone(),
+        markers: markers,
+        resilvered: Resilvered { examined: 0, copied: 0 },
     }
-    resilver_lagging<D>(set, @map, @newest, @reach, @loaded)?
+    opening.resilvered = resilver_behind<D>(set, @map, @&newest, @reach, @loaded, @opening)?
+    opening.newest = newest
     var g = open_with<D>(devs, loaded, scan.ring(), opening, reach, key, readers)?
     g.free_made_in(0, abandoned.at, abandoned.blocks)
     for k in 0..key_tables.len()

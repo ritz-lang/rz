@@ -83,12 +83,19 @@ is `LABEL_BLOCK_SIZE = 4096` bytes (`src/label.ritz`):
 The block is zero past byte 112. `label_decode` refuses a short block, a
 wrong magic (`BadMagic`) or version (`BadVersion`), a hash id other than
 1 or 2, an incompatible feature bit this reader does not know
-(`BadFeature`; none is defined yet), a device smaller than
+(`BadFeature`), a device smaller than
 `MIN_DEVICE_BYTES` or past `i64` and a chunk size that is not a power of
 two in [4,096, 131,072] blocks (16 MiB to the 512 MiB four bitmap pages
 map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
+
+Two incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+the pool is sealed under a machine key (section 12). Bit 1
+(`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
+(below). `format` sets bit 1 on every new pool; a reader that does not know
+it refuses the pool rather than misread an uberblock whose marker region it
+takes for a non-zero reserved one.
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
 the hash id the label names, so a pool keeps verifying under the hash it
@@ -124,7 +131,9 @@ The uberblock is the root of one committed state. Its block is
 | 272 | 128 | bootstrap map | 8 × {device u64, block u64} |
 | 400 | 80 | key table | the Edge to the machine key's key table (section 12.1); zero for a plain pool |
 | 480 | 2 | table tail | the chunk table's blocks after its first |
-| 482 | 478 | reserved | zero |
+| 482 | 6 | reserved | zero |
+| 488 | 128 | commit markers | 16 × u64: entry i, the txg of the last group device-set entry i committed; zero without `FEATURE_COMMIT_MARKERS` |
+| 616 | 344 | reserved | zero |
 | 960 | 32 | hash | the pool hash, BLAKE3-256 |
 | 992 | 64 | signature | optional Ed25519 over the hash |
 
@@ -143,6 +152,61 @@ is not newer than the newest on disk, or whose slot holds one of the three
 newest states (invariant I3). A commit cut part way leaves the set at the
 new state, if one whole copy landed after the first flush, or at the state
 before it; a retry with the same txg is allowed.
+
+**Degraded commits and the commit marker.** A device is *present* for a
+group when every write and flush of that group to it returned Ok, and
+*absent* otherwise: missing or offline at mount, its labels not verifying
+or naming another pool, or refusing a write or flush during the mount. A
+group commits when at least one device holding a copy of every block it
+writes is present; on a `Mirror(2)` that is either device. The group's
+blocks, bitmap pages, chunk table and uberblock go to the present devices
+only. A device that refuses a write or flush is absent from then until the
+mount ends: nothing more is written to it, and the open group commits on
+the survivor. Since a device takes the uberblock only after its own flush
+returned Ok (steps 4 to 6 of section 8), an absent device never holds a
+state some of whose blocks it lacks. When no device is present the mount
+fails with `MountError.NoDevices`, and a commit with `StoreError.Io`.
+
+The commit markers record, in every state, how far each device has got.
+State T sets the marker of each device present for T to T, and carries
+the marker of each absent device over from the state before it unchanged.
+The newest state, read from any present device, so names each device that
+missed groups and the last group it holds. A device is *behind* when its
+marker is below the newest state's txg.
+
+A behind device that returns (present at mount) is resilvered before the
+mount writes anything: every block of the held states (section 8) whose
+Place records `written` above the device's marker is copied to it from a
+copy on an up-to-date device, and so are the bitmap pages, the chunk table
+and the intent log blocks the newest state names, which carry no Place of
+their own. A block written at or before the marker was on the device when
+it last committed, and a block freed and reused since then carries the
+newer `written`, so nothing else differs. Reads during the resilver come
+from up-to-date devices only. Once the resilver is flushed the mount writes
+the newest state again, to every present label, with the device's marker
+advanced to it: the same txg, lineage and root, so the same state, and a
+copy torn or left with the old markers only makes the next mount resilver
+again, comparing before it writes. The full
+resilver, every reachable block compared on every copy, is the scrub's
+(section 8, G4).
+
+A pool without `FEATURE_COMMIT_MARKERS`, written before the marker
+existed, has zero in every entry, and its mount writes none. Each device's
+marker is read as the txg of the newest state its own labels hold, which a
+degraded commit leaves behind too, since an absent device takes no
+uberblock. On a pool with markers the resilver takes the lower of the two,
+so a device whose ring took a state its marker does not credit is still
+resilvered (`device_since` in `src/pool_mount.ritz`). A pool without the
+feature mounts and commits degraded as above, but its newest state does not
+name an absent device: only the mount that sees it absent does.
+
+A mount names the absent devices by device id (`PoolDevices.absent_ids`)
+and counts what its resilver read and copied (`PoolDevices.resilvered`).
+`goliath2 dump` prints each state's markers (`committed <device id>:<txg>`),
+and `goliath2 check` reports an offline device (`Finding.Absent`), walks
+the copies the present devices keep, and reports a present device whose
+marker is behind the newest state (`Finding.Behind`) until a mount
+resilvers it.
 
 **Choosing a state at mount** (section 5.2):
 
@@ -318,7 +382,10 @@ when there is any.
 its own labels (device ids 1 and 2) and every other block is the same on
 both, at the same address: the chunks are laid out for the smaller
 device, each chunk item is `Mirror` with `mirror_n` 2 and a stripe per
-device, and the uberblock names both devices. `dump` prints the labels,
+device, and the uberblock names both devices. A Mirror(2) stays writable
+with one device absent (section 2, degraded commits): every block goes to
+the present stripe only, and the absent device's stripe is brought back by
+the resilver its commit marker bounds. `dump` prints the labels,
 the valid ring slots, each chunk's use, profile and stripes (`--chunks`),
 and the tree in a stable text form (`test/snapshots/test_pool_dump_*`).
 

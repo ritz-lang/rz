@@ -274,20 +274,46 @@ pub fn ring_scan<D: LabelDevice>(dev: @&D, scan: @&RingScan) -> Result<(), RingE
     Ok(())
 
 # Read the rings of every device in the set. Take the state with
-# `scan.choice()`; `below` bounds it as RingScan.older_than does.
+# `scan.choice()`; `below` bounds it as RingScan.older_than does. A device
+# that is offline is absent: its rings are skipped, and the import fails
+# only when every device is.
 pub fn ring_import<D: LabelDevice>(devs: [D], below: Option<u64>) -> Result<RingScan, RingError>
     if devs.len == 0
         return Err(RingError.NoDevice)
     var scan: RingScan = match below
         Some(txg) => RingScan.older_than(txg)
         None => RingScan.new()
+    var scanned: i64 = 0
     for i in 0..devs.len
-        ring_scan<D>(@&devs[i], @&scan)?
+        match ring_scan<D>(@&devs[i], @&scan)
+            Ok(_) =>
+                scanned += 1
+            Err(why) =>
+                if not is_offline(why)
+                    return Err(why)
+    if scanned == 0
+        return Err(RingError.Io(DeviceError.Offline))
     Ok(scan)
 
-fn flush_all<D: LabelDevice>(devs: [D]) -> Result<(), RingError>
+fn is_offline(why: RingError) -> bool
+    match why
+        RingError.Io(e) =>
+            match e
+                DeviceError.Offline => true
+                _ => false
+        _ => false
+
+# True for each of `count` devices: every device present.
+fn all_present(count: i64) -> Vec<bool>
+    var out: Vec<bool> = vec_new<bool>()
+    for _ in 0..count
+        out.push(true)
+    out
+
+fn flush_present<D: LabelDevice>(devs: [D], present: [bool]) -> Result<(), RingError>
     for i in 0..devs.len
-        device_io(devs[i].flush())?
+        if present[i]
+            device_io(devs[i].flush())?
     Ok(())
 
 # Make `u` the committed state of the device set. The caller has written
@@ -296,44 +322,70 @@ fn flush_all<D: LabelDevice>(devs: [D]) -> Result<(), RingError>
 # durable. On an error the device set holds `u` or the state before it, and
 # a retry with the same txg is allowed.
 pub fn ring_commit<D: LabelDevice>(ring: @&Ring, devs: [D], u: @Uberblock) -> Result<(), RingError>
+    let every: Vec<bool> = all_present(devs.len)
+    ring_commit_on<D>(ring, devs, every[0..every.len()], u)
+
+# `ring_commit` to the devices `present` marks, one flag per device, only:
+# NoDevice when it marks none.
+pub fn ring_commit_on<D: LabelDevice>(
+    ring: @&Ring,
+    devs: [D],
+    present: [bool],
+    u: @Uberblock,
+) -> Result<(), RingError>
     ring.check(u.txg)?
-    if devs.len == 0
+    if not any_present(devs, present)
         return Err(RingError.NoDevice)
+    for i in 0..devs.len
+        if present[i] and label_byte(devs[i].byte_count(), 0).is_none()
+            return Err(RingError.TooSmall)
+    flush_present<D>(devs, present)?
+    write_slots<D>(devs, present, u)?
+    flush_present<D>(devs, present)?
+    ring.note(u.txg)
+    Ok(())
+
+fn any_present<D>(devs: [D], present: [bool]) -> bool
+    if present.len != devs.len
+        return false
+    for p in present
+        if p
+            return true
+    false
+
+# `u` to its slot in every label of each device `present` marks.
+fn write_slots<D: LabelDevice>(devs: [D], present: [bool], u: @Uberblock) -> Result<(), RingError>
     var block: [4096]u8
     uberblock_seal(u, @block)?
     let slot: i64 = uberblock_slot(u.txg) as i64
     for i in 0..devs.len
-        if label_byte(devs[i].byte_count(), 0).is_none()
-            return Err(RingError.TooSmall)
-    flush_all<D>(devs)?
-    for i in 0..devs.len
+        if not present[i]
+            continue
         let bytes: i64 = devs[i].byte_count()
         for label in 0..LABEL_COUNT
             let at: i64 = match ring_slot_byte(bytes, label, slot)
                 Some(b) => b
                 None => return Err(RingError.TooSmall)
             device_io(devs[i].write_at(at, @block))?
-    flush_all<D>(devs)?
-    ring.note(u.txg)
     Ok(())
 
 # Write `u`, the newest state on the device set, to its slot in every label
 # of every device, then flush: a mount finishing a commit that was cut after
 # some copies landed, so every copy of the state is there again.
 pub fn ring_rewrite<D: LabelDevice>(devs: [D], u: @Uberblock) -> Result<(), RingError>
-    if devs.len == 0
+    let every: Vec<bool> = all_present(devs.len)
+    ring_rewrite_on<D>(devs, every[0..every.len()], u)
+
+# `ring_rewrite` to the devices `present` marks only.
+pub fn ring_rewrite_on<D: LabelDevice>(
+    devs: [D],
+    present: [bool],
+    u: @Uberblock,
+) -> Result<(), RingError>
+    if not any_present(devs, present)
         return Err(RingError.NoDevice)
-    var block: [4096]u8
-    uberblock_seal(u, @block)?
-    let slot: i64 = uberblock_slot(u.txg) as i64
-    for i in 0..devs.len
-        let bytes: i64 = devs[i].byte_count()
-        for label in 0..LABEL_COUNT
-            let at: i64 = match ring_slot_byte(bytes, label, slot)
-                Some(b) => b
-                None => return Err(RingError.TooSmall)
-            device_io(devs[i].write_at(at, @block))?
-    flush_all<D>(devs)
+    write_slots<D>(devs, present, u)?
+    flush_present<D>(devs, present)
 
 # A label ring slot: a device of the set, by index, and one of its labels.
 pub struct SlotAt

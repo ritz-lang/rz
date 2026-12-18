@@ -32,7 +32,7 @@ import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import goliath.format { FormatError, BLOCK_SIZE, Hash256 }
-import goliath.ref { Edge, Laddr, EDGE_SIZE, edge_decode }
+import goliath.ref { Edge, Laddr, Place, EDGE_SIZE, edge_decode }
 import goliath.record {
     MAX_RECORD_SIZE, EXTENT_KEY_SIZE, is_extent_key, record_check, record_blocks, record_matches,
     orphan_key_decode
@@ -65,6 +65,7 @@ const UNBOUNDED: i64 = 9223372036854775807
 # before it.
 pub struct Held
     runs: Vec<BlockRun>
+    written: Vec<u64>           # per run, the group its Place says it was written; 0 for none
     starts: HashMapI64          # first block of each run, to its length
     log_runs: Vec<BlockRun>     # the runs of `runs` that are intent log blocks
     chain: Vec<ChainBlock>      # the log blocks of `log_runs` their chain verified
@@ -77,6 +78,7 @@ impl Held
     pub fn new() -> Held
         Held {
             runs: vec_new<BlockRun>(),
+            written: vec_new<u64>(),
             starts: hashmap_i64_new(),
             log_runs: vec_new<BlockRun>(),
             chain: vec_new<ChainBlock>(),
@@ -92,16 +94,21 @@ impl Held
 
     # Add the run; false when one starting there was already held.
     fn add(self: @&Held, start: i64, count: i64) -> bool
+        self.add_written(start, count, 0)
+
+    # Add the run, written in group `written`; false as `add`.
+    fn add_written(self: @&Held, start: i64, count: i64, written: u64) -> bool
         if self.starts.contains(start)
             return false
         self.starts.insert(start, count)
         self.runs.push(BlockRun { start: start, count: count })
+        self.written.push(written)
         true
 
     # Add every run of `other` not held yet, log runs as such.
     pub fn merge(self: @&Held, other: @Held)
         for i in 0..other.runs.len()
-            self.add(other.runs[i].start, other.runs[i].count)
+            self.add_written(other.runs[i].start, other.runs[i].count, other.written[i])
         for i in 0..other.log_runs.len()
             self.log_runs.push(other.log_runs[i])
         for i in 0..other.chain.len()
@@ -139,24 +146,27 @@ enum Hold
     Gang(GangHeader)            # a gang, its header and every piece now held
     Lost                        # a gang whose header does not verify, reported
 
-# Hold the `blocks`-block block `at` names in copy `d`: the run, or a
-# gang's header and each piece its header lists.
+# Hold the `blocks`-block block `place` names in copy `d`: the run, or a
+# gang's header and each piece its header lists, each as written when
+# `place` says.
 fn hold_place<D: LabelDevice>(
     store: @&OneCopy<D>,
     d: i64,
-    at: Laddr,
+    place: @Place,
     blocks: i64,
     findings: @&Vec<Finding>,
     held: @&Held,
 ) -> Hold
+    let at: Laddr = place.at
+    let written: u64 = place.written.raw
     if not at.is_gang()
-        return if held.add(at.block as i64, blocks) then Hold.Run else Hold.Seen
-    if not held.add(at.base().block as i64, 1)
+        return if held.add_written(at.block as i64, blocks, written) then Hold.Run else Hold.Seen
+    if not held.add_written(at.base().block as i64, 1, written)
         return Hold.Seen
     match gang_header_read(store, 0, at, blocks as u64)
         Ok(h) =>
             for i in 0..h.pieces.len()
-                held.add(h.pieces[i].at.block as i64, h.pieces[i].blocks as i64)
+                held.add_written(h.pieces[i].at.block as i64, h.pieces[i].blocks as i64, written)
             Hold.Gang(h)
         Err(why) =>
             if store.owns(at)
@@ -343,6 +353,13 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         walk.end_copy = copies
         walk.checks = true
         walk
+
+    # Walk only copies `first` to `end`, one past the last: a check of a
+    # mirror with a device absent walks the copies the others keep.
+    pub fn within(self: @&PoolWalk<D>, first: i64, end: i64)
+        self.store.copy = first
+        self.first_copy = first
+        self.end_copy = end
 
     # Verify each copy of each intent log block too. A copy that does not
     # hold its chain's block is, before a mount, a log write a crash cut
@@ -655,7 +672,7 @@ impl<D: LabelDevice + NodeStore> PoolWalk<D>
         let at: Laddr = edge.hint.at
         let mine: bool = self.store.owns(at)
         var lost: bool = false
-        match hold_place<D>(@&self.store, d, at, NODE_BLOCKS as i64, findings, @&self.held)
+        match hold_place<D>(@&self.store, d, @edge.hint, NODE_BLOCKS as i64, findings, @&self.held)
             Hold.Run => pass
             Hold.Gang(_) => pass
             Hold.Seen =>
@@ -1355,7 +1372,7 @@ fn record_visit<D: LabelDevice + NodeStore>(
     let blocks: i64 = record_blocks(@edge.want) as i64
     let fault: Fault = Fault { copy: d, block: Faulted.Record(*edge, extent_key_of(key)) }
     var runs: Vec<GangPiece> = vec_new<GangPiece>()
-    match hold_place<D>(store, d, at, blocks, findings, held)
+    match hold_place<D>(store, d, @edge.hint, blocks, findings, held)
         Hold.Run => runs.push(GangPiece { at: at, blocks: blocks as u64 })
         Hold.Gang(h) => runs = h.pieces
         Hold.Seen => return

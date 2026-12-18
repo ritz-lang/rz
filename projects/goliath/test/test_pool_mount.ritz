@@ -6,16 +6,20 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { span_from_vec }
 import goliath.format { BLOCK_SIZE, LABEL_COUNT, Hash256 }
 import goliath.ref { Laddr }
-import goliath.pool { PoolError, FIRST_TXG, SMALL_CHUNK_BLOCKS, pool_devices, format_map }
+import goliath.pool {
+    PoolError, FIRST_TXG, SMALL_CHUNK_BLOCKS, pool_devices, format_map, device_id
+}
 import goliath.pool_finding { Finding }
-import goliath.pool_check { held_states }
+import goliath.pool_check { held_states, pool_check }
 import goliath.pool_walk { Held, state_runs }
 import goliath.chunk_map { ChunkMap }
 import goliath.pool_mount { PoolDevices, MountError, CopyHeal, pool_open }
+import goliath.pool_copies { Resilvered }
 import goliath.pool_space { PoolSpace }
 import goliath.txg { Groups }
 import goliath.tree_block { BlockFault }
-import goliath.uberblock_ring { LabelDevice, ring_slot_byte }
+import goliath.uberblock_ring { LabelDevice, label_byte, ring_rewrite, ring_slot_byte }
+import goliath.label { PoolLabel, FEATURE_COMMIT_MARKERS, label_verify }
 import goliath.uberblock { Uberblock, uberblock_slot }
 import goliath.uberblock_ring { ring_import }
 import goliath.file_data { file_create, file_write, file_unlink }
@@ -449,4 +453,194 @@ fn test_pool_mount_completes_a_log_block_written_on_one_copy_only() -> i32
             assert false, "copy 0 is rewritten from copy 1"
     commit(@&g)
     checks_clean(g.device().all())
+    0
+
+# Groups a mirror commits with one device gone.
+const DEGRADED_GROUPS: i64 = 3
+
+[[test]]
+fn test_pool_mirror_mounts_read_write_on_either_survivor_and_keeps_committing() -> i32
+    for side in 0..2
+        var devs: Vec<SimLabels> = formatted_set(2)
+        devs[side].sim.set_offline(true)
+        var g = opened(devs)
+        let absent: Vec<u64> = g.device().absent_ids()
+        assert absent.len() == 1, "one device is absent"
+        assert absent[0] == device_id(side), "named by its label's device id"
+        var txg: u64 = 0
+        for round in 0..DEGRADED_GROUPS
+            file_of(@&g, 10 + round as u64, 5000, round)
+            txg = commit(@&g)
+        for round in 0..DEGRADED_GROUPS
+            same(@contents(@&g, 10 + round as u64), @bytes_of(5000, round))
+        let newest: Uberblock = g.device().newest()
+        assert newest.txg == txg, "the survivor took every group"
+        assert newest.markers[1 - side] == txg, "the survivor's marker advances"
+        assert newest.markers[side] == FIRST_TXG, "the absent device's does not"
+    0
+
+[[test]]
+fn test_pool_mirror_commits_the_open_group_on_the_survivor_when_a_device_fails() -> i32
+    for side in 0..2
+        var g = opened(formatted_set(2))
+        file_of(@&g, 2, 9000, 0)
+        let before: u64 = commit(@&g)
+        file_of(@&g, 3, 9000, 1)
+        g.device().device(side).sim.set_offline(true)
+        let failed_at: u64 = commit(@&g)
+        assert failed_at == before + 1, "the open group committed"
+        file_of(@&g, 4, 9000, 2)
+        commit(@&g)
+        let absent: Vec<u64> = g.device().absent_ids()
+        assert absent.len() == 1, "the failed device is absent"
+        assert absent[0] == device_id(side), "and named"
+        let newest: Uberblock = g.device().newest()
+        assert newest.markers[side] == before, "its marker stays at its last whole group"
+        g.device().device(side).sim.set_offline(false)
+        same(@contents(@&g, 2), @bytes_of(9000, 0))
+        same(@contents(@&g, 3), @bytes_of(9000, 1))
+        same(@contents(@&g, 4), @bytes_of(9000, 2))
+        assert g.device().read_findings().len == 0, "an absent device is not read, back or not"
+    0
+
+[[test]]
+fn test_pool_mirror_with_both_devices_gone_fails_naming_it() -> i32
+    var devs: Vec<SimLabels> = formatted_set(2)
+    devs[0].sim.set_offline(true)
+    devs[1].sim.set_offline(true)
+    match pool_open<SimLabels>(devs)
+        Ok(_) =>
+            assert false, "no device is present"
+        Err(why) =>
+            match why
+                MountError.NoDevices => pass
+                _ =>
+                    assert false, "NoDevices"
+            assert why.message().eq("no device of the pool is present"), "named"
+    0
+
+# Files written before a mirror side goes away, and their size: together
+# many more blocks than the groups it misses write.
+const BEFORE_FILES: i64 = 32
+const BEFORE_BYTES: i64 = 32768
+
+# A Mirror(2) pool whose device 1 went away after BEFORE_FILES files and
+# missed DEGRADED_GROUPS groups, each writing one more file, then returned.
+[[test_helper]]
+fn returned_mirror() -> Vec<SimLabels>
+    var g = opened(formatted_set(2))
+    for f in 0..BEFORE_FILES
+        file_of(@&g, 100 + f as u64, BEFORE_BYTES, f)
+    commit(@&g)
+    g.device().device(1).sim.set_offline(true)
+    for round in 0..DEGRADED_GROUPS
+        file_of(@&g, 10 + round as u64, 5000, round)
+        commit(@&g)
+    var devs: Vec<SimLabels> = g.close().close()
+    devs[1].sim.set_offline(false)
+    devs
+
+# Every file `returned_mirror` wrote reads back byte for byte.
+[[test_helper]]
+fn reads_every_file(g: @&Groups<PoolDevices<SimLabels>, PoolSpace>)
+    for f in 0..BEFORE_FILES
+        same(@contents(g, 100 + f as u64), @bytes_of(BEFORE_BYTES, f))
+    for round in 0..DEGRADED_GROUPS
+        same(@contents(g, 10 + round as u64), @bytes_of(5000, round))
+
+[[test]]
+fn test_pool_mirror_resilvers_a_returned_device_from_its_marker_only() -> i32
+    var g = opened(returned_mirror())
+    let done: Resilvered = g.device().resilvered()
+    assert done.copied > 0, "the groups it missed are copied"
+    let held_before: i64 = BEFORE_FILES * BEFORE_BYTES / BLOCK_SIZE
+    assert done.examined < held_before, "what it held is not read again"
+    assert g.device().absent_ids().len() == 0, "both devices present"
+    checks_clean(g.device().all())
+    assert g.device().newest().markers[1] == g.device().newest().txg, "credited once resilvered"
+    reads_every_file(@&g)
+    let txg: u64 = commit(@&g)
+    let newest: Uberblock = g.device().newest()
+    assert newest.markers[0] == txg, "device 0 current"
+    assert newest.markers[1] == txg, "the returned device's marker advances"
+    var devs: Vec<SimLabels> = g.close().close()
+    for alone in 0..2
+        devs[1 - alone].sim.set_offline(true)
+        var single = opened(devs)
+        reads_every_file(@&single)
+        devs = single.close().close()
+        devs[1 - alone].sim.set_offline(false)
+    0
+
+# `devs` as a pool written before commit markers existed: labels without
+# FEATURE_COMMIT_MARKERS and the newest state's markers zero.
+[[test_helper]]
+fn without_markers(devs: @&Vec<SimLabels>)
+    var block: [4096]u8 = [0; 4096]
+    for d in 0..devs.len()
+        let bytes: i64 = devs[d].byte_count()
+        for l in 0..LABEL_COUNT
+            let at: i64 = label_byte(bytes, l).unwrap()
+            assert devs[d].read_at(at, @block).is_ok(), "the label reads"
+            var label: PoolLabel = label_verify(@block).unwrap()
+            label.incompat = label.incompat & ~FEATURE_COMMIT_MARKERS
+            assert label.seal(@block).is_ok(), "the label seals"
+            assert devs[d].write_at(at, @block).is_ok(), "the label writes"
+    let set: [SimLabels] = span_from_vec<SimLabels>(devs)
+    var newest: Uberblock = ring_import<SimLabels>(set, None).unwrap().choice().unwrap()
+    newest.markers = [0; 16]
+    assert ring_rewrite<SimLabels>(set, @newest).is_ok(), "the state without markers"
+
+[[test]]
+fn test_pool_written_before_markers_mounts_commits_degraded_and_resilvers() -> i32
+    var devs: Vec<SimLabels> = formatted_set(2)
+    without_markers(@&devs)
+    devs[1].sim.set_offline(true)
+    var g = opened(devs)
+    for round in 0..DEGRADED_GROUPS
+        file_of(@&g, 10 + round as u64, 5000, round)
+        commit(@&g)
+    assert g.device().newest().markers[0] == 0, "no marker is written to such a pool"
+    var back: Vec<SimLabels> = g.close().close()
+    back[1].sim.set_offline(false)
+    var again = opened(back)
+    assert again.device().resilvered().copied > 0, "the side that missed groups is resilvered"
+    checks_clean(again.device().all())
+    for round in 0..DEGRADED_GROUPS
+        same(@contents(@&again, 10 + round as u64), @bytes_of(5000, round))
+    0
+
+# The findings a check of `devs` makes.
+[[test_helper]]
+fn checked(devs: [SimLabels]) -> Vec<Finding>
+    match pool_check<SimLabels>(devs)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the check reads the pool"
+            vec_new<Finding>()
+
+[[test]]
+fn test_pool_check_of_a_degraded_mirror_names_only_the_absent_device() -> i32
+    for side in 0..2
+        var g = opened(formatted_set(2))
+        g.device().device(side).sim.set_offline(true)
+        for round in 0..DEGRADED_GROUPS
+            file_of(@&g, 10 + round as u64, 5000, round)
+            commit(@&g)
+        let found: Vec<Finding> = checked(g.device().all())
+        assert found.len() == 1, "one finding"
+        match found[0]
+            Finding.Absent(d) =>
+                assert d == side, "the offline device"
+            _ =>
+                assert false, "the device is absent"
+        g.device().device(side).sim.set_offline(false)
+        var named: bool = false
+        for f in checked(g.device().all())
+            match f
+                Finding.Behind(d, marker, newest) =>
+                    let txg: u64 = FIRST_TXG + DEGRADED_GROUPS as u64
+                    named = d == side and marker == FIRST_TXG and newest == txg
+                _ => pass
+        assert named, "back, it is behind from its marker"
     0
