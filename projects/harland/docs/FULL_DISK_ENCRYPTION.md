@@ -306,13 +306,16 @@ exits),
 and its memory is freed at exit. It is the first real user of the
 capability model and can be built before Prism M1.
 
-Indium boots this order as `mode=unlock` (`make unlock-image`,
-`projects/indium/src/init_unlock.ritz`): init seeds `/bin/fde_unlock` with
-narrowed DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them
-when it exits, checks
-that the kernel mounted the volume (the mount counts the boot in
-`/var/boots`), and only then starts
-`prismd` and `prism-session`. Every other mode skips the stage. Three
+Indium runs this stage before every disk-backed mode (`mode=shell`,
+`login`, `prism` and `prism-v2`; `mode=unlock`, `make unlock-image`, is
+`prism-v2`'s alias), in `projects/indium/src/init_unlock.ritz`. Init reads
+`/sys/storage/state`. On `locked` it seeds `/bin/fde_unlock` with narrowed
+DISPLAY, INPUT and BLOCK (READ and WRITE) copies and revokes them when it
+exits, checks that the state now reads `mounted`, and only then starts the
+mode. `none`, `plain` and `mounted` start the mode with no stage;
+`unusable`, or a state init cannot read, halts with a line naming it,
+since an unread state may hide a locked volume. The suite, `run=`,
+`prismd` and `services` boots never run the stage. Three
 wrong passphrases (`MAX_ATTEMPTS`, cryptsetup's default; prism
 `src/fde_attempts.ritz`) end the client with `fde_unlock: wrong passphrase
 3 times; halting` and a non-zero exit, and init powers off with no key

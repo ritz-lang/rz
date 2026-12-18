@@ -394,8 +394,11 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
     assert 'name.eq("prism") or name.eq("prism-session")' in boot_mode, boot_mode
     assert 'name.eq("prism-v2")' in boot_mode, boot_mode
     init = (INDIUM / "src" / "init.ritz").read_text()
-    assert "Prism => prism_mode()" in init, init
-    assert "PrismV2 => prism_v2_mode()" in init, init
+    assert "Prism => DiskMode.Prism.boot()" in init, init
+    assert "PrismV2 => DiskMode.PrismV2.boot()" in init, init
+    unlock = (INDIUM / "src" / "init_unlock.ritz").read_text()
+    assert "Prism => prism_mode()" in unlock, unlock
+    assert "PrismV2 => prism_v2_mode()" in unlock, unlock
 
 
 @pytest.mark.unit

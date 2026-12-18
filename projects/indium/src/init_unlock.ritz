@@ -1,20 +1,24 @@
-# mode=unlock: the full-disk-encryption boot order (harland
-# docs/FULL_DISK_ENCRYPTION.md, "Unlock, and why it comes before Prism").
-# The unlock client reads the volume's header, prompts on the frame and
-# reads the keyboard; once it has installed the volume key the kernel mounts the volume, and only then does
-# the split Prism session start. A failure at either step ends the boot
-# before the compositor, so a session never runs over a locked volume.
+# The unlock stage on Harland (harland docs/FULL_DISK_ENCRYPTION.md, "Unlock,
+# and why it comes before Prism"): every disk-backed mode starts here. When
+# /sys/storage/state reads `locked`, the unlock client reads the volume's
+# header, prompts on the frame and reads the keyboard; once it has installed
+# the volume key the kernel mounts the volume, and only then does the mode
+# start. A failure ends the boot before the mode, so a session never runs
+# over a locked volume.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fs { path_exists }
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import init_login { login_mode }
 import init_modes { INIT_BLOCK_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE }
+import init_modes { prism_mode, shell_mode }
 import init_split { prism_v2_mode }
-import unlock_order { UnlockFailure, UnlockSteps, unlock_volume }
+import unlock_order { DiskSession, UnlockSteps, VolumeHalt, VolumeState, start_on_volume }
 
 const UNLOCK_CLIENT: StrView = "/bin/fde_unlock"
 # The prompt draws on the frame and reads the keyboard, nothing more. SEED
@@ -23,8 +27,7 @@ const UNLOCK_DISPLAY_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_SEED
 const UNLOCK_INPUT_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_SEED
 # The volume: READ copies its header regions, WRITE installs the key.
 const UNLOCK_BLOCK_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_SEED
-# kfs counts each boot in /var once the volume is mounted.
-const VAR_BOOTS: StrView = "/var/boots"
+const STORAGE_STATE: StrView = "/sys/storage/state"
 
 # A narrowed copy of one of init's capabilities, lent to the unlock client.
 # Dropping it revokes it, and with it the copy seeded into the client.
@@ -62,22 +65,39 @@ impl UnlockSteps for HarlandUnlock
         var child: Child = cmd.spawn()?
         child.wait()
 
-    fn volume_mounted(self: @&HarlandUnlock) -> bool
-        path_exists(VAR_BOOTS)
+    fn volume_state(self: @&HarlandUnlock) -> Option<VolumeState>
+        match read_file(STORAGE_STATE)
+            Ok(text) => VolumeState.parse(text.as_view())
+            Err(_) => None
 
-# mode=unlock: the unlock stage, then the split session, which keeps init
-# alive. 1 when the stage stops the boot, which powers the machine off.
-pub fn unlock_mode() -> i32
-    print("\n[init_unlock] unlocking the storage volume...\n")
-    var boot: HarlandUnlock = HarlandUnlock {}
-    match unlock_volume(@&boot)
-        Ok(_) =>
-            print("[init_unlock] the volume is mounted; starting Prism\n")
-            prism_v2_mode()
-        Err(failure) =>
-            report(@failure)
-            1
+# The modes that run over the storage volume.
+pub enum DiskMode
+    Shell
+    Login
+    Prism
+    PrismV2
 
-fn report(failure: @UnlockFailure)
-    let text: String = failure.describe()
+impl DiskSession for DiskMode
+    fn start(self: @&DiskMode) -> i32
+        match *self
+            Shell => shell_mode()
+            Login => login_mode()
+            Prism => prism_mode()
+            PrismV2 => prism_v2_mode()
+
+impl DiskMode
+    # Start the mode once the volume is ready for it, unlocking a locked
+    # volume first: the mode's status, or 1 when the boot halts, which powers
+    # the machine off.
+    pub fn boot(self: DiskMode) -> i32
+        var unlock: HarlandUnlock = HarlandUnlock {}
+        var session: DiskMode = self
+        match start_on_volume(@&unlock, @&session)
+            Ok(status) => status
+            Err(halt) =>
+                report(@halt)
+                1
+
+fn report(halt: @VolumeHalt)
+    let text: String = halt.describe()
     print("[init_unlock] {text.as_view()}; halting\n")

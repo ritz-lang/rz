@@ -536,7 +536,7 @@ def test_print_fde_qemu_defaults_to_make_fde_volume_and_the_unlock_boot():
     argv = _print_fde_qemu()
     drives = _drives(argv)
     assert "file=build/fde/storage.raw" in drives["storage"].split(","), drives
-    # The FDE boot order (mode=unlock) until the shell mode unlocks too.
+    # The split session (mode=unlock); FDE_BOOT=build/boot/shell unlocks into rzsh.
     assert "file=fat:build/boot/unlock" in drives["boot"].split(","), drives
     shell = _print_fde_qemu("FDE_BOOT=build/boot/shell")
     assert "file=fat:build/boot/shell" in _drives(shell)["boot"].split(",")
