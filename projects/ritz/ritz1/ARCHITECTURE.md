@@ -302,7 +302,9 @@ empty. A note that belongs to a move goes on that check's own entry.
   each exit it runs on. sema_walk calls its `own_check_*` hooks where the
   emitter used to, so the move state flows through the same steps (`if` and
   arm merges, loop shadows, `defer` replays at every exit, match ownership).
-  Its errors wait until the walk ends and print only if no other check
+  A print placeholder is checked by `own_check_interp`, after `call_check`
+  has parsed it (`Expr.interp`), since the statement's own walk runs before
+  the parse. Its errors wait until the walk ends and print only if no other check
   failed. It annotates each fn with the bindings that own a move-only value
   (`FnDef.own_binds`), which `ownership` gives drop flags.
 
