@@ -1,0 +1,353 @@
+#!/bin/bash
+# Boot Harland in mode=services with a virtio-net NIC: svcd starts netd with
+# a control page, and three /test/swap_check services beside it, and netd is
+# swapped live three times (docs/NETD_LIVE_SWAP.md sections 3 and 9) while
+# two connections through it carry traffic:
+#
+#   - stream: the host sends STREAM_BYTES (1 GiB; 256 MiB on TCG) of a pattern
+#     (byte i is i mod 251) on 10.0.2.2:8091, and the guest checks every
+#     byte and the count;
+#   - echo: the host's ticker on 10.0.2.2:8092 sends a line every 100 ms
+#     and times each line's echo: the longest wait is what a terminal
+#     session through netd would see.
+#
+# Once the stream runs, swap_check asks `svc swap netd --binary /bin/netd
+# --skip-rehearsal` three times, a second apart. Each swap freezes the live
+# netd, which writes its state and its virtio-net queues into a buffer svcd
+# granted; the successor takes the frozen device whole (no reset), every app
+# exchange with it, restores, and serves on. svcd logs each blackout, from
+# Freeze to the successor's answer to Adopt.
+#
+# The checks: three swaps, each logged with its blackout; every byte of the
+# stream as sent, and the host saw no reset; every tick echoed, and no echo
+# waited longer than the longest blackout plus 250 ms of slack (the echo
+# shares the guest's CPUs with the stream's checker);
+# netd was started once and never restarted, and no adopt failed. Under
+# KVM each blackout is under the 20 ms budget; under TCG the freeze limit
+# is looser and the budget is not checked, only logged.
+#
+#   bash projects/harland/tools/test_netd_swap_live_boot.sh
+#   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   KEEP_WORK=DIR ...         keep the serial and fixture logs there
+#   COMPILER=ritz1 ...        which OS image (default ritz1)
+#   STREAM_BYTES=N            the stream's length (default 1 GiB; TCG: 256 MiB)
+#   FREEZE_MS=N               the live netd's freeze limit (default 5; TCG: 200)
+#   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
+#
+# Exit: 0 = every check passed; 1 = a check failed; 3 = a required tool is
+# missing (a SETUP ERROR).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+EXIT_SETUP=3
+setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
+
+command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
+command -v qemu-img >/dev/null || setup_error "qemu-img not found (qemu-utils)"
+command -v python3 >/dev/null || setup_error "python3 not found"
+if [ -n "${OVMF_CODE:-}" ]; then
+    [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
+else
+    for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+        if [ -f "$p" ]; then OVMF_CODE="$p"; break; fi
+    done
+    [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
+fi
+. "$SCRIPT_DIR/accel.sh"
+accel_setup
+TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
+
+SWAPS="${SWAPS:-3}"
+ECHO_SLACK_MS=250
+# The live netd's freeze limit (section 3: 5 ms), and the blackout budget
+# (section 9: under 20 ms on KVM). TCG runs every instruction in software.
+if [ "$ACCEL" = "kvm" ]; then
+    FREEZE_MS="${FREEZE_MS:-5}"
+    BUDGET_US=20000
+    STREAM_BYTES="${STREAM_BYTES:-1073741824}"
+else
+    FREEZE_MS="${FREEZE_MS:-200}"
+    BUDGET_US=""
+    STREAM_BYTES="${STREAM_BYTES:-268435456}"
+fi
+
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
+         "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/netd.elf" \
+         "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/swap_check.elf"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+QEMU_PID=""
+FIXTURE_PID=""
+cleanup() {
+    [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
+    [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
+    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; }
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# The manifests: netd with its device and a control page, and swap_check's
+# three roles. The swap role starts /bin/svc in its own job with its
+# namespace; the stream role writes its marks under /tmp.
+MANIFESTS="$WORK/services"
+mkdir -p "$MANIFESTS"
+cat >"$MANIFESTS/netd.toml" <<'TOML'
+name = "netd"
+exec = "/bin/netd"
+restart = "always"
+control = true
+
+[[cap]]
+kind = "device"
+rights = ["assign"]
+TOML
+role() {
+    local name="$1" args="$2" spawns="$3"
+    cat >"$MANIFESTS/$name.toml" <<TOML
+name = "$name"
+exec = "/test/swap_check"
+args = [$args]
+restart = "never"
+spawns = $spawns
+
+[[cap]]
+kind = "namespace"
+path = "/"
+rights = ["read", "write", "execute", "create", "delete", "list"]
+TOML
+}
+role swap_stream "\"stream\", \"$STREAM_BYTES\"" false
+role swap_echo "\"echo\"" false
+role swap_swap "\"swap\", \"$SWAPS\", \"$FREEZE_MS\"" true
+
+files=()
+for m in "$MANIFESTS"/*.toml; do
+    files+=(--file "$m:/etc/services/$(basename "$m")")
+done
+mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    "${files[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
+    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "-- mode=services" > "$WORK/esp/harland/cmdline"
+
+vars=()
+for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+    if [ -f "$p" ]; then
+        cp "$p" "$WORK/vars.fd"
+        vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
+        break
+    fi
+done
+
+# The host's ends, through QEMU's user network (the guest's 10.0.2.2 is
+# the host's loopback): the stream on 8091 and the ticker on 8092. The
+# ticker runs until $WORK/stop exists, then reports.
+python3 - "$WORK" "$STREAM_BYTES" <<'PY' &
+import socket, sys, threading, time, os
+work, total = sys.argv[1], int(sys.argv[2])
+def log(name, line):
+    with open(os.path.join(work, name), "a") as f:
+        f.write(line + "\n")
+def listener(port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(2)
+    return s
+PERIOD = 251
+chunk = bytes(i % PERIOD for i in range(PERIOD * 4096))
+def stream(s):
+    conn, _ = s.accept()
+    log("stream.log", "accepted")
+    sent = 0
+    began = time.monotonic()
+    try:
+        while sent < total:
+            n = min(len(chunk), total - sent)
+            conn.sendall(chunk[:n])
+            sent += n
+            if sent % (64 << 20) < n:
+                log("stream.log", "%.3f s: %d bytes" % (time.monotonic() - began, sent))
+        conn.shutdown(socket.SHUT_WR)
+        conn.recv(1)
+        log("stream.log", "sent %d bytes" % sent)
+    except OSError as e:
+        log("stream.log", "error after %d bytes: %s" % (sent, e))
+    conn.close()
+def ticker(s):
+    conn, _ = s.accept()
+    log("ticker.log", "accepted")
+    sent_at = {}
+    waits = []
+    stop = threading.Event()
+    def reader():
+        buf = b""
+        while True:
+            try:
+                data = conn.recv(4096)
+            except OSError as e:
+                log("ticker.log", "read error: %s" % e)
+                return
+            if not data:
+                return
+            now = time.monotonic()
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                n = int(line.split()[1])
+                waits.append((n, now - sent_at[n]))
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    n = 0
+    try:
+        while not os.path.exists(os.path.join(work, "stop")):
+            sent_at[n] = time.monotonic()
+            conn.sendall(b"tick %06d\n" % n)
+            n += 1
+            time.sleep(0.1)
+    except OSError as e:
+        log("ticker.log", "send error after %d ticks: %s" % (n, e))
+    time.sleep(1)
+    conn.shutdown(socket.SHUT_WR)
+    t.join(5)
+    conn.close()
+    worst = max((w for _, w in waits), default=0.0)
+    log("ticker.log", "ticks %d echoed %d longest %d ms" % (n, len(waits), int(worst * 1000)))
+try:
+    st, tk = listener(8091), listener(8092)
+except OSError as e:
+    log("stream.log", "bind failed: %s" % e)
+    sys.exit(1)
+log("stream.log", "listening")
+a = threading.Thread(target=stream, args=(st,))
+b = threading.Thread(target=ticker, args=(tk,))
+a.start(); b.start(); a.join(); b.join()
+PY
+FIXTURE_PID=$!
+for _ in $(seq 1 25); do
+    grep -q listening "$WORK/stream.log" 2>/dev/null && break
+    sleep 0.2
+done
+grep -q listening "$WORK/stream.log" 2>/dev/null || { echo "FAIL: the host fixtures did not listen"; cat "$WORK/stream.log" 2>/dev/null; exit 1; }
+
+SERIAL="$WORK/serial.log"
+: >"$SERIAL"
+echo "=== Boot: mode=services, $SWAPS live swaps of netd under a ${STREAM_BYTES}-byte stream, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
+qemu-system-x86_64 -audio none \
+    -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+    -smp 4 -m 2G \
+    -device intel-iommu,intremap=on,eim=on \
+    -display none -no-reboot -monitor none \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+    -drive "format=raw,file=fat:rw:$WORK/esp" \
+    -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
+    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+    -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
+    -netdev user,id=net0 \
+    -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
+QEMU_PID=$!
+
+# mode=services never powers off: wait for the swap role's verdict and the
+# stream's, for QEMU to exit early, or for the boot cap.
+waited=0
+while kill -0 "$QEMU_PID" 2>/dev/null; do
+    if grep -aqE "^\[swap_check\] (done|FAIL)" "$SERIAL"; then
+        grep -aqE "^\[swap_check\] (stream: [0-9]+ bytes, every|FAIL)" "$SERIAL" && break
+    fi
+    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
+    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: no verdict from swap_check within ${TIMEOUT}s"; break; }
+    sleep 1
+    waited=$((waited + 1))
+done
+# Stop the ticker and let it report while the guest still echoes.
+: >"$WORK/stop"
+for _ in $(seq 1 30); do
+    grep -q "longest" "$WORK/ticker.log" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 1
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
+LOG="$WORK/serial.clean.log"
+
+ok=1
+fail() { echo "FAIL: $*"; ok=0; }
+has() { grep -aqF -- "$1" "$LOG"; }
+
+grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or panic"
+bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || ok=0
+has "[init] svcd started" || fail "init did not start svcd"
+grep -a "^\[swap_check\] FAIL" "$LOG" | while read -r line; do echo "FAIL: $line"; done
+has "[swap_check] FAIL" && ok=0
+grep -aE "^\[netd\] (not adopted|adopt failed)" "$LOG" | while read -r line; do echo "FAIL: $line"; done
+grep -aqE "^\[netd\] (not adopted|adopt failed)" "$LOG" && ok=0
+
+# Three swaps, each with its blackout.
+swapped=$(grep -acE "^\[svcd\] swapped netd pid [0-9]+ for pid [0-9]+: blackout [0-9]+ us" "$LOG")
+[ "$swapped" -eq "$SWAPS" ] || fail "svcd swapped netd $swapped time(s), not $SWAPS"
+for k in $(seq 1 "$SWAPS"); do
+    has "[swap_check] swap $k passed" || fail "swap $k did not pass"
+done
+blackouts=$(grep -aoE "^\[svcd\] swapped netd .*: blackout [0-9]+ us" "$LOG" | grep -oE "[0-9]+ us$" | grep -oE "[0-9]+")
+worst_us=0
+for b in $blackouts; do
+    [ "$b" -gt "$worst_us" ] && worst_us=$b
+    if [ -n "$BUDGET_US" ] && [ "$b" -ge "$BUDGET_US" ]; then
+        fail "a blackout of $b us is over the ${BUDGET_US} us budget"
+    fi
+done
+grep -aE "^\[svcd\] swapped netd" "$LOG" | sed 's/^/  /'
+
+# netd started once by svcd and never restarted: each successor took over.
+started=$(grep -ac "^\[svcd\] started netd pid " "$LOG")
+[ "$started" -eq 1 ] || fail "svcd started netd $started time(s), not once"
+grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restarted netd"
+
+# The stream: every byte as sent, and the host saw no reset.
+has "[swap_check] stream: $STREAM_BYTES bytes, every byte as sent" || fail "the stream did not arrive whole"
+grep -q "^sent $STREAM_BYTES bytes" "$WORK/stream.log" 2>/dev/null || fail "the host's stream did not end cleanly: $(tail -n1 "$WORK/stream.log" 2>/dev/null)"
+
+# The ticker: every tick echoed, none waiting past the worst blackout and
+# ECHO_SLACK_MS: the echo service shares the guest's CPUs with the stream's
+# checker, which runs flat out, so a wait can include a scheduler quantum
+# that has nothing to do with netd.
+ticker=$(grep "longest" "$WORK/ticker.log" 2>/dev/null)
+echo "  ticker: ${ticker:-no report}"
+if [ -z "$ticker" ]; then
+    fail "the ticker did not report"
+else
+    sent=$(echo "$ticker" | awk '{print $2}')
+    echoed=$(echo "$ticker" | awk '{print $4}')
+    longest=$(echo "$ticker" | awk '{print $6}')
+    [ "$sent" -gt 0 ] && [ "$sent" -eq "$echoed" ] || fail "the ticker sent $sent ticks and $echoed came back"
+    limit_ms=$(( worst_us / 1000 + ECHO_SLACK_MS ))
+    [ "$longest" -le "$limit_ms" ] || fail "an echo waited $longest ms, past the worst blackout plus ${ECHO_SLACK_MS} ms ($limit_ms ms)"
+fi
+grep -q "error" "$WORK/ticker.log" 2>/dev/null && fail "the ticker's connection failed: $(grep error "$WORK/ticker.log")"
+
+if [ "$ok" -eq 0 ]; then
+    echo "--- serial (svcd, netd, swap_check, svc, device) ---"
+    grep -aE "^\[(svcd|netd|swap_check|svc|device|init)\]" "$LOG" | tail -n 100
+    echo "--- host ---"
+    cat "$WORK/stream.log" "$WORK/ticker.log" 2>/dev/null
+    echo "--- serial (tail) ---"
+    tail -n 40 "$LOG"
+    echo "--- qemu ---"
+    tail -n 20 "$WORK/qemu.log" 2>/dev/null
+    exit 1
+fi
+echo "PASS: netd swapped live $SWAPS times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL)"
+echo "PASS: $STREAM_BYTES bytes streamed through the swaps, every byte as sent, no reset"
+echo "PASS: every tick echoed, the longest wait $longest ms"
+exit 0

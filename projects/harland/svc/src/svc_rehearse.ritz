@@ -12,6 +12,7 @@
 #     binary = "/test/netd"       # the candidate; a restart may name none
 #     state = true                # rehearse: dry-run a copy of the live state
 #     skip_rehearsal = false      # swap: allowed without a passed rehearsal
+#     freeze_ms = 5               # swap: how long the live service has to freeze
 #
 # A restart stops the service and starts it at once, from `binary` if one
 # is named and its signature holds (src/svc_trust.ritz), else from what it
@@ -37,6 +38,8 @@ import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse 
 pub const REQUESTS_SUBDIR: StrView = "requests"
 pub const REQUEST_SUFFIX: StrView = ".toml"
 pub const VERDICT_SUFFIX: StrView = ".verdict"
+# The loosest freeze limit a swap may ask for, in ms.
+pub const FREEZE_MS_MAX: i64 = 60000
 
 # What a request asks.
 pub enum Action
@@ -48,6 +51,7 @@ pub struct Request
     action: Action
     service: String
     binary: Option<String>      # None only for a restart
+    freeze_ms: Option<i64>      # a swap's freeze limit; None for svcd's own
 
 # Why a request is refused. Each carries the key or value at fault.
 pub enum RequestError
@@ -59,6 +63,7 @@ pub enum RequestError
     BadName(String)                     # empty, or holds a '/'
     BadPath(String)                     # not absolute, or holds ".."
     NotFor(StrView, StrView)            # a key the action has no use for: key, action
+    OutOfRange(StrView)                 # a number outside its key's range
 
 impl RequestError
     pub fn describe(self: @RequestError) -> String
@@ -74,6 +79,7 @@ impl RequestError
             BadPath(p) =>
                 format_into(@&out, "binary `{p.as_view()}` is not an absolute path without ..")
             NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
+            OutOfRange(k) => format_into(@&out, "`{k}` must be 1 to {FREEZE_MS_MAX}")
         out
 
 # The request `text` holds, or why it is refused.
@@ -94,7 +100,25 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
         Restart => optional_path(@doc)?
         Rehearse(_) => Some(path_of(required_text(@doc, "binary")?)?)
         Swap(_) => Some(path_of(required_text(@doc, "binary")?)?)
-    Ok(Request { action: action, service: string_from(service), binary: binary })
+    let freeze_ms: Option<i64> = match action
+        Swap(_) => freeze_limit(@doc)?
+        Rehearse(_) => None
+        Restart => None
+    Ok(Request {
+        action: action, service: string_from(service), binary: binary, freeze_ms: freeze_ms,
+    })
+
+# A swap's `freeze_ms`, when it names one.
+fn freeze_limit(doc: @TomlDocument) -> Result<Option<i64>, RequestError>
+    match doc.get("freeze_ms")
+        Some(v) =>
+            match v.get_integer()
+                Some(ms) =>
+                    if ms < 1 or ms > FREEZE_MS_MAX
+                        return Err(RequestError.OutOfRange("freeze_ms"))
+                    Ok(Some(ms))
+                None => Err(RequestError.WrongType("freeze_ms"))
+        None => Ok(None)
 
 # The absolute path `text` names, refused with "..".
 fn path_of(text: StrView) -> Result<String, RequestError>
@@ -113,6 +137,7 @@ fn optional_path(doc: @TomlDocument) -> Result<Option<String>, RequestError>
 fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
     if word.eq("rehearse")
         refuse_key(doc, "skip_rehearsal", "rehearse")?
+        refuse_key(doc, "freeze_ms", "rehearse")?
         return Ok(Action.Rehearse(flag(doc, "state")?))
     if word.eq("swap")
         refuse_key(doc, "state", "swap")?
@@ -120,6 +145,7 @@ fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
     if word.eq("restart")
         refuse_key(doc, "state", "restart")?
         refuse_key(doc, "skip_rehearsal", "restart")?
+        refuse_key(doc, "freeze_ms", "restart")?
         return Ok(Action.Restart)
     Err(RequestError.BadAction(string_from(word)))
 
@@ -140,6 +166,9 @@ impl Request
             Rehearse(state) => format_into(@&out, "state = {state}\n")
             Swap(skip) => format_into(@&out, "skip_rehearsal = {skip}\n")
             Restart => pass
+        match self.freeze_ms
+            Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
+            None => pass
         out
 
     # The binary the request names, if any.
@@ -150,7 +179,7 @@ impl Request
 
 fn is_request_key(key: StrView) -> bool
     key.eq("action") or key.eq("service") or key.eq("binary") or key.eq("state") or
-        key.eq("skip_rehearsal")
+        key.eq("skip_rehearsal") or key.eq("freeze_ms")
 
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, RequestError>
     match doc.get(key)
@@ -282,6 +311,7 @@ pub enum UsageError
     NoService
     NoBinary
     NoValue(StrView)            # a flag that takes a value, given none
+    NotANumber(StrView)         # a flag that takes a number of ms, given other text
     NotFor(StrView, StrView)    # a flag the action has no use for: flag, action
     Unknown(StrView)
 
@@ -294,12 +324,13 @@ impl UsageError
             NoService => format_into(@&out, "no service named")
             NoBinary => format_into(@&out, "no --binary")
             NoValue(f) => format_into(@&out, "{f} takes a value")
+            NotANumber(f) => format_into(@&out, "{f} takes a number of ms")
             NotFor(f, a) => format_into(@&out, "{f} is not a flag of {a}")
             Unknown(a) => format_into(@&out, "unknown argument `{a}`")
         out
 
 pub const USAGE_REHEARSE: StrView = "usage: svc rehearse SERVICE --binary PATH [--state] [--dir DIR]"
-pub const USAGE_SWAP: StrView = "       svc swap SERVICE --binary PATH [--skip-rehearsal] [--dir DIR]"
+pub const USAGE_SWAP: StrView = "       svc swap SERVICE --binary PATH [--skip-rehearsal] [--freeze-ms MS] [--dir DIR]"
 pub const USAGE_RESTART: StrView = "       svc restart SERVICE [--binary PATH] [--dir DIR]"
 
 # `svc ACTION SERVICE [--binary PATH] [flags]` as the request it makes. The
@@ -319,9 +350,20 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     var dir: StrView = default_dir
     var state: bool = false
     var skip: bool = false
+    var freeze_ms: Option<i64> = None
     var i: i64 = 3
     while i < args.len
         let flag: StrView = args[i]
+        if flag.eq("--freeze-ms")
+            if rehearse or restart
+                return Err(UsageError.NotFor(flag, word))
+            if i + 1 >= args.len
+                return Err(UsageError.NoValue(flag))
+            match args[i + 1].parse_i64()
+                Some(ms) => freeze_ms = Some(ms)
+                None => return Err(UsageError.NotANumber(flag))
+            i += 2
+            continue
         if flag.eq("--binary") or flag.eq("--dir")
             if i + 1 >= args.len
                 return Err(UsageError.NoValue(flag))
@@ -354,5 +396,5 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     else if restart
         action = Action.Restart
     let service: String = string_from(args[2])
-    let request = Request { action: action, service: service, binary: path }
+    let request = Request { action: action, service: service, binary: path, freeze_ms: freeze_ms }
     Ok(Invocation { request: request, dir: dir })

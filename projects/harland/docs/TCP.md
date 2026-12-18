@@ -645,7 +645,11 @@ window waited out the 200 ms delayed-ACK timer, the fixture's 200 ms RTO
 fired first, and every window repeated that stall. The receiver now
 ACKs at once a segment that leaves less than one MSS of window, and the
 fixture no longer counts a window update as a duplicate ACK
-(RFC 5681 section 2). Up runs the guest's core as the sender; TCG makes
+(RFC 5681 section 2). An app's reads move the window too: once they can
+move its right edge a segment past where the last ACK put it, a bare ACK
+says so (RFC 9293 section 3.8.6.2.2, `Conn.on_consumed`). Without it a
+reader through libnet saw 0.33 MB/s down under KVM, a 64 KiB window per
+200 ms delayed ACK; with it, 33 MB/s (`tools/test_netd_swap_live_boot.sh`). Up runs the guest's core as the sender; TCG makes
 it vary between runs. The e1000e
 clean row still predates the estimator, NewReno and SACK. The faulted
 rows are with them, and no better than the earlier 158 s and 148 s up,
