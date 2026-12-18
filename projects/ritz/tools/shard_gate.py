@@ -278,8 +278,19 @@ main() {
     esac
 }
 set +e
+echo "@@rz-shard-out@@"; echo "@@rz-shard-out@@" >&2
 ( set -euo pipefail; main "$@" ) </dev/null
 '''
+
+# Printed (to both streams) just before main runs: whatever a host's login
+# profile writes first (bangerang's pyenv.sh: "pyenv: cannot rehash") is cut.
+OUT_MARK = "@@rz-shard-out@@\n"
+
+
+def after_mark(text: str) -> str:
+    """`text` past the first OUT_MARK; all of it when the mark is missing."""
+    _, mark, rest = text.partition(OUT_MARK)
+    return rest if mark else text
 
 Ssh = Callable[..., tuple[int, str]]
 
@@ -295,7 +306,8 @@ def ssh_call(ssh_cmd: list[str], timeout_s: int = WAIT_SLICE_S + 120) -> Ssh:
                                capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             return 255, ""
-        return p.returncode, p.stdout if p.returncode == 0 else p.stdout + p.stderr
+        out = after_mark(p.stdout)
+        return p.returncode, out if p.returncode == 0 else out + after_mark(p.stderr)
     return call
 
 

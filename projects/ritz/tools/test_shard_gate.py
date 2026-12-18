@@ -311,9 +311,12 @@ def test_exit_codes_are_ci_locals():
 
 @pytest.fixture
 def fake_ssh(tmp_path):
-    """An `ssh` that drops the host and runs the command here, stdin and all."""
+    """An `ssh` that drops the host and runs the command here, stdin and all.
+    It prints what a host's login profile may (bangerang's pyenv.sh: "pyenv:
+    cannot rehash ..."), which must never reach a verb's output."""
     ssh = tmp_path / "ssh"
-    ssh.write_text('#!/usr/bin/env bash\nshift\nexec bash -c "$1"\n')
+    ssh.write_text('#!/usr/bin/env bash\nshift\necho "pyenv: cannot rehash"\n'
+                   'echo "motd noise" >&2\nexec bash -c "$1"\n')
     ssh.chmod(0o755)
     return shard_gate.ssh_call([str(ssh)], timeout_s=30)
 
