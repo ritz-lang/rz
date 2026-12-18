@@ -10,32 +10,35 @@
 # Alt+Enter and Alt+Shift+Enter ask the session for a terminal, the other
 # chords cycle the layout, move the focus and the panes, and switch desktops,
 # each answered with the Assign, Place and FocusSurface messages that show it.
-# Any other toplevel that sets a fixed size hint is floated at that size,
-# centred (wmd/placer). Alt+` shows the launcher (wm/launcher.ritz) on a
-# surface of its own, which holds the keyboard while it is up; the row chosen
-# there goes to the session as a request (wmd/launch), and the launcher goes
-# away. Its file rows come from the file index (index/host), walked a
-# bounded step each turn; Enter on a file asks the session to `open` it.
-# Ctrl+Enter on a file, or Enter on one no app is registered for, puts the
-# "Open with" chooser (open/chooser.ritz) up in the launcher's place, on a
-# surface of its own that holds the keyboard the same way; the app chosen
-# there goes to the session as `open --with APP PATH`, and Escape takes it
-# down.
+# Any other toplevel that sets a fixed size hint is floated at that size and
+# framed (wmd/frames): a title strip, an Iris app on a surface of the WM's
+# own, sits directly above it, the two centred as one column, and prismd
+# rings it (SetFrame). The strip's close button asks the client to close; a
+# close left unanswered turns it into force-quit, which asks the session to
+# `force-quit` the client. The frame goes when the toplevel does. Alt+`
+# shows the launcher (wm/launcher.ritz) on a surface of its own, which holds
+# the keyboard while it is up; the row chosen there goes to the session as a
+# request (wmd/launch), and the launcher goes away. Its file rows come from
+# the file index (index/host), walked a bounded step each turn; Enter on a
+# file asks the session to `open` it. Ctrl+Enter on a file, or Enter on one
+# no app is registered for, puts the "Open with" chooser (open/chooser.ritz)
+# up in the launcher's place, on a surface of its own that holds the keyboard
+# the same way; the app chosen there goes to the session as
+# `open --with APP PATH`, and Escape takes it down.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.shm { Shm }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
-import api.display_client { BufferStatus, DisplayClient, SurfaceSpec }
+import api.display_client { DisplayClient, SurfaceSpec }
 import api.display_protocol {
     ClientMessage, CreateBuffer, GrabChord, Key, MAX_CONTROL_MESSAGE, MOD_ALT,
-    PROTOCOL_VERSION, Role, ServerMessage, SurfacePlace, ToplevelHint, client_encode,
+    PROTOCOL_VERSION, Pointer, Role, ServerMessage, ToplevelHint,
 }
 import broker.registry { APPS_CONF, Registry, builtin_registry, load_registry }
 import broker.request { ControlRequest }
@@ -56,8 +59,9 @@ import types.rect { Rect }
 import wm.iris_panel { Panel, panel_pixels }
 import wm.launcher { Launcher, Msg }
 import wmd.desk { Chorded, Desk }
+import wmd.framer { Framer }
 import wmd.launch { LaunchAsk, chooser_ask, launch_ask }
-import wmd.placer { place_for }
+import wmd.link { Link, Mapped, map_grant, revoke_all }
 
 # A panel's surface, the launcher's or the chooser's, physical pixels: room
 # for the field and a page of rows.
@@ -72,7 +76,6 @@ const WALK_MS: i64 = 1
 const EXIT_NO_DISPLAY: i32 = 1
 const EXIT_USAGE: i32 = 2
 const EXIT_NO_FONT: i32 = 3
-const BYTES_PER_PIXEL: i64 = 4
 # The widest evdev code a Key may carry for `keycode`.
 const MAX_KEY_CODE: u32 = 0xFFFF
 # How many turns the WM waits for prismd to say the screen's size.
@@ -80,24 +83,17 @@ const SCREEN_TRIES: i64 = 2000
 # The registered app a terminal chord launches.
 const TERMINAL_APP: StrView = "prismterm"
 
-# A buffer prismd granted the panel's surface, mapped.
-struct Mapped
-    id: u32
-    stride: i64
-    shm: Shm
-    pixels: Span<u8>
-
-# The WM's state: its connection, the screen, the tiled panes, and the
-# launcher and the chooser, one up at a time on a surface that exists while
-# it is up.
+# The WM's state: its connection, the screen, the tiled panes, the framed
+# windows, and the launcher and the chooser, one up at a time on a surface
+# that exists while it is up.
 struct Wm
-    client: DisplayClient
-    channel: EndpointChannel
+    link: Link
     control: ControlChannel
     area: Rect
     desk: Desk
-    font: MonoFont                  # the panels' face views into it
+    font: MonoFont                  # the panels' and the strips' face views into it
     face: Face
+    framer: Framer
     panel: Panel<Launcher, Msg>
     chooser: Panel<Chooser, ChooserMsg>     # shown while it is the one up
     index: IndexHost                # the files the launcher finds
@@ -107,21 +103,23 @@ struct Wm
 
 impl Wm
     # Handle every frame prismd sent, walk the file index a step, then draw
-    # the panel if it changed.
+    # the panel and the strips that changed.
     fn turn(self: @&Wm)
         loop
             var frame: [MAX_CONTROL_MESSAGE]u8
             let received: [u8] = @frame
-            let n: i64 = match self.channel.poll(received)
+            let n: i64 = match self.link.channel.poll(received)
                 Some(n) => n
                 None => break
             if n == 0
                 continue
-            match self.client.receive(received[0..n])
+            match self.link.client.receive(received[0..n])
                 Ok(msg) => self.handle(msg)
                 Err(_) => pass
+        self.framer.pump(@&self.link)
         self.pump_index()
         self.draw()
+        self.framer.draw(@&self.link)
 
     fn idle_ms(self: @Wm) -> i64
         if self.index.is_walking() then WALK_MS else IDLE_MS
@@ -144,14 +142,19 @@ impl Wm
             GrabChord(g) => self.chord(@g)
             ToplevelHint(h) => self.hinted(@h)
             PaneMapped(r) => self.tiled(self.desk.mapped(r.client, r.surface))
-            PaneGone(r) => self.tiled(self.desk.gone(r.client, r.surface))
+            PaneGone(r) =>
+                self.framer.unframe(@&self.link, r)
+                self.tiled(self.desk.gone(r.client, r.surface))
+            ToplevelTitle(t) => self.framer.titled(@t)
+            ToplevelGone(r) => self.framer.unframe(@&self.link, r)
+            Pointer(p) => self.pointer(@p)
             DisplayChanged(d) =>
                 self.area = d.area()
                 self.tiled(self.desk.resized(self.area))
             CreateBuffer(b) => self.map(@b)
             Configure(c) =>
-                if self.is_panel(c.surface)
-                    self.send_ack(c.surface)
+                if self.is_panel(c.surface) or self.framer.owns(c.surface)
+                    self.link.ack(c.surface)
             Key(k) => self.key(@k)
             Close(surface) =>
                 if self.is_panel(surface)
@@ -182,12 +185,19 @@ impl Wm
             Chorded.Ignored => print("prism-wm: chord {g.action} does nothing in this session\n")
 
     # Send prismd the Desk's messages, then say what the shown desktop holds.
+    # A pane given the keyboard takes it from every framed window.
     fn tiled(self: @&Wm, out: Vec<ClientMessage>)
         if out.len() == 0
             return
         var left: Vec<ClientMessage> = out
+        var refocused: bool = false
         while left.len() > 0
-            self.send(left.remove(0))
+            let msg: ClientMessage = left.remove(0)
+            if moves_focus(@msg)
+                refocused = true
+            self.link.send(msg)
+        if refocused
+            self.framer.unfocus(@&self.link)
         let desktop: i64 = self.desk.active() + 1
         let panes: i64 = self.desk.shown_panes()
         let layout: StrView = self.desk.preset().name()
@@ -198,23 +208,22 @@ impl Wm
         print("prism-wm: desktop {desktop} {layout}, {panes} panes{focus.as_view()}\n")
 
     # A toplevel's size hint: the Desk's pane, or any other toplevel, which
-    # floats when the hint fixes its size.
+    # floats, framed, when the hint fixes its size.
     fn hinted(self: @&Wm, h: @ToplevelHint)
         if self.desk.tiles(h.client, h.surface)
             self.tiled(self.desk.hinted(h.client, h.surface, h.hints))
             return
-        self.place(h)
+        let _floated: bool = self.framer.float(@&self.link, h, self.area)
 
-    # Float a toplevel whose hint fixes its size; leave any other alone.
-    fn place(self: @&Wm, h: @ToplevelHint)
-        let place: SurfacePlace = match place_for(h.client, h.surface, @h.hints, self.area)
-            Some(p) => p
+    # A pointer sample on one of the WM's surfaces; a strip's force-quit
+    # click goes to the session.
+    fn pointer(self: @&Wm, p: @Pointer)
+        let surface: u32 = match self.link.client.pointer_surface()
+            Some(s) => s
             None => return
-        let r: Rect = place.rect
-        let client: u32 = h.client
-        let id: u32 = h.surface
-        print("prism-wm: floats surface {id} of {client} at {r.x},{r.y} {r.width}x{r.height}\n")
-        self.send(ClientMessage.Place(place))
+        match self.framer.pointer(@&self.link, surface, p)
+            Some(request) => self.ask_session(request)
+            None => pass
 
     fn toggle(self: @&Wm)
         match self.surface
@@ -238,18 +247,15 @@ impl Wm
 
     # A new surface for the panel about to be up, `named` in the log.
     fn raise(self: @&Wm, app_id: StrView, title: StrView, named: StrView)
-        var frame: [MAX_CONTROL_MESSAGE]u8
-        let out: [u8] = @frame
         let spec: SurfaceSpec = SurfaceSpec.new(
             app_id, title, Role.Toplevel, PANEL_W, PANEL_H,
         ).with_buffers(PANEL_BUFFERS)
-        match self.client.create_surface(out[0..MAX_CONTROL_MESSAGE], spec)
-            Ok(created) =>
-                let _ = self.channel.send(out[0..created.frame_len()])
-                self.surface = Some(created.surface())
+        match self.link.create(spec)
+            Some(surface) =>
+                self.surface = Some(surface)
                 self.dirty = true
                 print("prism-wm: {named} is up\n")
-            Err(_) =>
+            None =>
                 self.chooser.set_shown(false)
                 print("prism-wm: {named} has no surface\n")
 
@@ -258,40 +264,26 @@ impl Wm
         let surface: u32 = match self.surface
             Some(s) => s
             None => return
-        var frame: [MAX_CONTROL_MESSAGE]u8
-        let out: [u8] = @frame
-        match self.client.destroy_surface(out[0..MAX_CONTROL_MESSAGE], surface)
-            Ok(n) =>
-                let _ = self.channel.send(out[0..n])
-            Err(_) => pass
-        for i in 0..self.buffers.len()
-            var mapped: Mapped = self.buffers.get(i)
-            let _ = mapped.shm.revoke()
-        self.buffers.clear()
+        self.link.destroy(surface)
+        revoke_all(@&self.buffers)
         self.surface = None
         let named: StrView = if self.chooser.is_shown() then "the chooser" else "the launcher"
         self.chooser.set_shown(false)
         print("prism-wm: {named} is down\n")
 
-    # Map a buffer prismd granted the panel's surface.
+    # Map a buffer prismd granted one of the WM's surfaces: the panel's
+    # while it waits for its buffers and the grant holds it, else a strip's.
     fn map(self: @&Wm, grant: @CreateBuffer)
-        if self.surface.is_none()
+        let up: bool = self.surface.is_some()
+        let waits: bool = up and self.buffers.len() < PANEL_BUFFERS as i64
+        if not waits or grant.width < PANEL_W or grant.height < PANEL_H
+            let _taken: bool = self.framer.map(grant)
             return
-        let rows: i64 = grant.stride as i64 * grant.height as i64
-        if grant.bytes as i64 < rows or grant.handle == 0
-            return
-        if grant.width < PANEL_W or grant.height < PANEL_H
-            return
-        let shm: Shm = match Shm.from_handle(grant.handle as i64, grant.bytes as i64)
-            Ok(s) => s
-            Err(_) => return
-        let pixels: Span<u8> = match shm.map()
-            Ok(m) => m
-            Err(_) => return
-        self.buffers.push(Mapped {
-            id: grant.buffer, stride: grant.stride as i64, shm: shm, pixels: pixels,
-        })
-        self.dirty = true
+        match map_grant(grant)
+            Some(m) =>
+                self.buffers.push(m)
+                self.dirty = true
+            None => pass
 
     # One key while a panel is up, to the one that is: what it asks for,
     # done.
@@ -323,35 +315,24 @@ impl Wm
                 let asked: StrView = action.as_view()
                 print("prism-wm: the panel asked `{asked}`, which prism-wm has no answer for\n")
 
-    # Draw the panel that is up into an idle buffer and commit it, when it
-    # changed and prismd is not still showing the last frame.
+    # Draw the panel that is up and commit it, when it changed.
     fn draw(self: @&Wm)
         let surface: u32 = match self.surface
             Some(s) => s
             None => return
-        if not self.dirty or self.client.awaiting_frame(surface).is_some()
+        if not self.dirty
             return
-        let target: Mapped = match idle_buffer(@self.client, @self.buffers)
-            Some(m) => m
-            None => return
+        let pixels: Span<u8> = self.shown_pixels()
+        let w: i64 = PANEL_W as i64
+        let h: i64 = PANEL_H as i64
+        if self.link.present(surface, @self.buffers, pixels, w, h)
+            self.dirty = false
+
+    # The pixels of the panel that is up, drawn fresh.
+    fn shown_pixels(self: @&Wm) -> Span<u8>
         if self.chooser.is_shown()
-            copy_rows(panel_pixels(@&self.chooser), target)
-        else
-            copy_rows(panel_pixels(@&self.panel), target)
-        var frame: [MAX_CONTROL_MESSAGE]u8
-        let out: [u8] = @frame
-        let whole: [0]Rect = []
-        let message: [u8] = out[0..MAX_CONTROL_MESSAGE]
-        let attached = match self.client.attach(message, surface, target.id, @whole)
-            Ok(a) => a
-            Err(_) => return
-        let _ = self.channel.send(out[0..attached.frame_len()])
-        match self.client.commit(out[0..MAX_CONTROL_MESSAGE], surface)
-            Ok(n) =>
-                let _ = self.channel.send(out[0..n])
-                self.dirty = false
-            Err(_) =>
-                let _ = self.client.detach(surface)
+            return panel_pixels(@&self.chooser)
+        panel_pixels(@&self.panel)
 
     # Send the session `request` on the session-control line.
     fn ask_session(self: @&Wm, request: ControlRequest)
@@ -362,43 +343,10 @@ impl Wm
                 let why: StrView = e.describe()
                 print("prism-wm: `{text.as_view()}` was not sent: {why}\n")
 
-    fn send_ack(self: @&Wm, surface: u32)
-        var frame: [MAX_CONTROL_MESSAGE]u8
-        let out: [u8] = @frame
-        match self.client.ack_configure(out[0..MAX_CONTROL_MESSAGE], surface)
-            Ok(n) =>
-                let _ = self.channel.send(out[0..n])
-            Err(_) => pass
-
-    # Send a WM message, which DisplayClient does not track.
-    fn send(self: @&Wm, msg: ClientMessage)
-        var frame: [MAX_CONTROL_MESSAGE]u8
-        let out: [u8] = @frame
-        match client_encode(msg, out[0..MAX_CONTROL_MESSAGE])
-            Ok(n) =>
-                let _ = self.channel.send(out[0..n])
-            Err(_) => print("prism-wm: a message too long for the channel\n")
-
-# The first granted buffer prismd is not holding, or None.
-fn idle_buffer(client: @DisplayClient, buffers: @Vec<Mapped>) -> Option<Mapped>
-    for i in 0..buffers.len()
-        let mapped: Mapped = buffers.get(i)
-        match client.buffer_status(mapped.id)
-            Some(status) =>
-                match status
-                    BufferStatus.Idle => return Some(mapped)
-                    _ => pass
-            None => pass
-    None
-
-# The panel's tight rows into `target`'s strided ones.
-fn copy_rows(pixels: Span<u8>, target: Mapped)
-    let row: i64 = PANEL_W as i64 * BYTES_PER_PIXEL
-    for y in 0..PANEL_H as i64
-        let to: i64 = y * target.stride
-        if to + row > target.pixels.len or (y + 1) * row > pixels.len
-            return
-        let _ = target.pixels.slice(to, to + row).copy_from(pixels.slice(y * row, (y + 1) * row))
+fn moves_focus(msg: @ClientMessage) -> bool
+    match msg
+        FocusSurface(_) => true
+        _ => false
 
 # The apps the launcher ranks: the registry, or the built-in table.
 fn session_apps() -> Registry
@@ -493,13 +441,13 @@ pub fn main(args: Span<StrView>) -> i32
     let chooser: Chooser = Chooser.new(@apps, "")
     let launcher: Launcher = Launcher.new(apps, listed_programs())
     var wm: Wm = Wm {
-        client: client,
-        channel: channel,
+        link: Link.new(client, channel),
         control: control,
         area: area,
         desk: Desk.new(area),
         font: font,
         face: face,
+        framer: Framer.new(face),
         panel: Panel.new(launcher, face, PANEL_W as i64, PANEL_H as i64),
         chooser: Panel.new(chooser, face, PANEL_W as i64, PANEL_H as i64),
         index: IndexHost.new(IndexConfig.defaults()),
@@ -507,8 +455,8 @@ pub fn main(args: Span<StrView>) -> i32
         buffers: vec_new<Mapped>(),
         dirty: false,
     }
-    wm.send(ClientMessage.ClaimChords(MOD_ALT))
+    wm.link.send(ClientMessage.ClaimChords(MOD_ALT))
     print("prism-wm: up on a {area.width}x{area.height} screen, chords under Alt\n")
     loop
         wm.turn()
-        wm.channel.wait(duration_ms(wm.idle_ms()))
+        wm.link.channel.wait(duration_ms(wm.idle_ms()))

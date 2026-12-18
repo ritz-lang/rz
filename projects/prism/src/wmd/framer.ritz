@@ -1,0 +1,280 @@
+# wmd/framer: prism-wm's framed windows on its display connection. A
+# toplevel the layout floats gets a title strip (wm/chrome) on a surface of
+# the WM's own, placed with it as wmd/frames decides, and a ring; a click on
+# the strip's button closes the window or, once offered, asks for the
+# force-quit; the strip goes when the window does.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import api.display_client { SurfaceSpec }
+import api.display_protocol {
+    ClientMessage, CloseAcked, CreateBuffer, Pointer, Role, SurfaceFrame, SurfacePlace,
+    SurfaceRef, ToplevelHint, ToplevelTitle,
+}
+import api.pointer_buttons { POINTER_LEFT }
+import broker.request { ControlRequest }
+import iris.core.theme { Theme }
+import term.font { Face }
+import types.rect { Rect }
+import wm.chrome { CLOSE_NAME, TitleStrip, WmMsg, ring, strip_height, strip_width }
+import wm.iris_panel { Panel, panel_pixels, panel_theme }
+import wmd.frames { CloseStep, FrameRects, Frames, framed_float }
+import wmd.link { Link, Mapped, map_grant, revoke_all }
+import wmd.placer { place_for }
+
+const STRIP_BUFFERS: u8 = 2
+const STRIP_APP_ID: StrView = "prism-wm-strip"
+
+# A framed window's title strip: the WM's surface it is drawn on, where
+# that is on the screen, the buffers prismd granted it, and the app.
+struct Strip
+    surface: u32
+    rect: Rect
+    buffers: Vec<Mapped>
+    panel: Panel<TitleStrip, WmMsg>
+    held: bool                      # the left button went down on it
+    dirty: bool                     # it changed since the last commit
+
+# The framed windows, their strips, and what they are drawn in.
+pub struct Framer
+    face: Face                      # a view into the WM's font, which outlives it
+    theme: Theme
+    frames: Frames
+    strips: Vec<Strip>
+    started: Instant                # the clock a close's answer is timed on
+
+impl Framer
+    # No framed window yet; strips drawn in `face`.
+    pub fn new(face: Face) -> Framer
+        Framer {
+            face: face,
+            theme: panel_theme(face),
+            frames: Frames.new(),
+            strips: vec_new<Strip>(),
+            started: Instant.now(),
+        }
+
+    # True when `surface` is one of the WM's strips.
+    pub fn owns(self: @Framer, surface: u32) -> bool
+        self.strip_index(surface).is_some()
+
+    # Float the toplevel `h` hints a fixed size for, framed, in the screen
+    # `area`. False when the layout does not float it.
+    pub fn float(self: @&Framer, link: @&Link, h: @ToplevelHint, area: Rect) -> bool
+        let place: SurfacePlace = match place_for(h.client, h.surface, @h.hints, area)
+            Some(p) => p
+            None => return false
+        let window: SurfaceRef = SurfaceRef { client: h.client, surface: h.surface }
+        let title: StrView = self.frames.title(window).unwrap_or("")
+        let needs: i64 = strip_width(self.face, title)
+        let strip_h: i64 = strip_height(@self.theme)
+        let rects: FrameRects = framed_float(place.rect, area, strip_h, needs)
+        let r: Rect = rects.client
+        let client: u32 = h.client
+        let id: u32 = h.surface
+        print("prism-wm: floats surface {id} of {client} at {r.x},{r.y} {r.width}x{r.height}\n")
+        link.send(ClientMessage.Place(SurfacePlace { client: client, surface: id, rect: r }))
+        let strip: u32 = match self.frames.strip_of(window)
+            Some(s) => s
+            None =>
+                match self.add_strip(link, window, rects.strip)
+                    Some(s) => s
+                    None => return true
+        self.place_strip(link, strip, rects.strip)
+        self.focus(link, window)
+        true
+
+    # Make the strip framing `window` at `rect` on a new surface of the
+    # WM's own. None when the surface cannot be asked for.
+    fn add_strip(self: @&Framer, link: @&Link, window: SurfaceRef, rect: Rect) -> Option<u32>
+        let spec: SurfaceSpec = SurfaceSpec.new(
+            STRIP_APP_ID, "", Role.Toplevel, rect.width, rect.height,
+        ).with_buffers(STRIP_BUFFERS)
+        let surface: u32 = match link.create(spec)
+            Some(s) => s
+            None =>
+                print("prism-wm: no strip for surface {window.surface} of {window.client}\n")
+                return None
+        let title: StrView = self.frames.title(window).unwrap_or("")
+        let panel: Panel<TitleStrip, WmMsg> = Panel.new(
+            TitleStrip.new(title), self.face, rect.width as i64, rect.height as i64,
+        )
+        self.strips.push(Strip {
+            surface: surface, rect: rect, buffers: vec_new<Mapped>(), panel: panel,
+            held: false, dirty: true,
+        })
+        self.frames.add(window, surface)
+        Some(surface)
+
+    # Put strip `strip` at `rect` on the screen, and say where it and its
+    # close button are.
+    fn place_strip(self: @&Framer, link: @&Link, strip: u32, rect: Rect)
+        let i: i64 = match self.strip_index(strip)
+            Some(found) => found
+            None => return
+        self.strips[i].rect = rect
+        let placed: SurfacePlace = SurfacePlace { client: link.me(), surface: strip, rect: rect }
+        link.send(ClientMessage.Place(placed))
+        let window: SurfaceRef = match self.frames.window_of(strip)
+            Some(w) => w
+            None => return
+        let title: StrView = self.frames.title(window).unwrap_or("")
+        var line: String = string_new()
+        format_into(@&line, "prism-wm: frames surface {window.surface} of {window.client}")
+        format_into(@&line, " \"{title}\" with strip {strip}")
+        format_into(@&line, " at {rect.x},{rect.y} {rect.width}x{rect.height}\n")
+        print("{line.as_view()}")
+        match self.strips[i].panel.button_box(CLOSE_NAME)
+            Some(b) =>
+                let x: i64 = rect.x as i64 + (b.x0 + b.x1) / 2
+                let y: i64 = rect.y as i64 + (b.y0 + b.y1) / 2
+                print("prism-wm: surface {window.surface} of {window.client} closes at {x},{y}\n")
+            None => pass
+
+    # Give `window` the keyboard and the focused ring, every other framed
+    # window the muted one.
+    fn focus(self: @Framer, link: @&Link, window: SurfaceRef)
+        link.send(ClientMessage.FocusSurface(window))
+        self.ring(link, Some(window))
+
+    # The keyboard went to a window that is not framed: every ring muted.
+    pub fn unfocus(self: @Framer, link: @&Link)
+        self.ring(link, None)
+
+    # Ring every framed window: `focused` in the focus colour, the rest muted.
+    fn ring(self: @Framer, link: @&Link, focused: Option<SurfaceRef>)
+        for window in self.frames.windows()
+            let is_focused: bool = match focused
+                Some(f) => f.client == window.client and f.surface == window.surface
+                None => false
+            link.send(ClientMessage.SetFrame(SurfaceFrame {
+                client: window.client, surface: window.surface,
+                frame: ring(@self.theme, is_focused),
+            }))
+
+    # A toplevel's title: kept, and shown on its strip when it is framed.
+    pub fn titled(self: @&Framer, t: @ToplevelTitle)
+        let window: SurfaceRef = SurfaceRef { client: t.client, surface: t.surface }
+        match self.frames.titled(window, t.title)
+            Some(strip) => self.tell_strip(strip, WmMsg.Retitle(String.from(t.title)))
+            None => pass
+
+    # A toplevel went: its frame goes with it.
+    pub fn unframe(self: @&Framer, link: @&Link, window: SurfaceRef)
+        let strip: u32 = match self.frames.gone(window)
+            Some(s) => s
+            None => return
+        match self.strip_index(strip)
+            Some(i) =>
+                link.destroy(strip)
+                revoke_all(@&self.strips[i].buffers)
+                self.strips.remove_at(i)
+            None => pass
+        print("prism-wm: surface {window.surface} of {window.client} went, its frame with it\n")
+
+    # A pointer sample on the WM's surface `surface`: on a strip, the left
+    # button going down focuses its window and presses the button under it,
+    # and coming up clicks it. The request a force-quit click makes of the
+    # session, else None.
+    pub fn pointer(
+        self: @&Framer, link: @&Link, surface: u32, p: @Pointer,
+    ) -> Option<ControlRequest>
+        let i: i64 = self.strip_index(surface)?
+        let held: bool = (p.buttons & POINTER_LEFT) != 0
+        if held == self.strips[i].held
+            return None
+        self.strips[i].held = held
+        self.strips[i].dirty = true
+        if held
+            match self.frames.window_of(surface)
+                Some(window) => self.focus(link, window)
+                None => pass
+        let msg: WmMsg = self.strips[i].panel.pointer(p.x as i64, p.y as i64, held)?
+        match msg
+            Close =>
+                self.close_clicked(link, surface)
+                None
+            ForceQuit => self.frames.force_quit(surface)
+            OfferForceQuit => None
+            Retitle(_) => None
+
+    # The close button on `strip`: ask the window's client to close, or,
+    # when it is at its prompt, offer the force-quit.
+    fn close_clicked(self: @&Framer, link: @&Link, strip: u32)
+        match self.frames.close(strip, self.now_ms())
+            Ask(window) =>
+                print("prism-wm: asked surface {window.surface} of {window.client} to close\n")
+                link.send(ClientMessage.RequestClose(window))
+            Offer => self.offer_force_quit(strip)
+            Unframed => pass
+
+    # Every close the clients answered, and the force-quit for each close
+    # that has gone unanswered too long.
+    pub fn pump(self: @&Framer, link: @&Link)
+        loop
+            let acked: CloseAcked = match link.client.take_close_acked()
+                Some(a) => a
+                None => break
+            self.frames.acked(SurfaceRef { client: acked.client, surface: acked.surface })
+        for strip in self.frames.hung(self.now_ms())
+            self.offer_force_quit(strip)
+
+    # Turn `strip`'s close button into force-quit.
+    fn offer_force_quit(self: @&Framer, strip: u32)
+        self.tell_strip(strip, WmMsg.OfferForceQuit)
+        match self.frames.window_of(strip)
+            Some(w) =>
+                let id: u32 = w.surface
+                print("prism-wm: surface {id} of {w.client} did not close: force-quit offered\n")
+            None => pass
+
+    # Map a buffer prismd granted, when it is for the first strip still
+    # waiting for one of exactly its size: prismd grants a surface's
+    # buffers in the order the surfaces were made. False when no strip
+    # takes it.
+    pub fn map(self: @&Framer, grant: @CreateBuffer) -> bool
+        for i in 0..self.strips.len()
+            let r: Rect = self.strips[i].rect
+            let waits: bool = self.strips[i].buffers.len() < STRIP_BUFFERS as i64
+            if waits and grant.width == r.width and grant.height == r.height
+                match map_grant(grant)
+                    Some(m) =>
+                        self.strips[i].buffers.push(m)
+                        self.strips[i].dirty = true
+                    None => pass
+                return true
+        false
+
+    # Draw and commit each strip that changed.
+    pub fn draw(self: @&Framer, link: @&Link)
+        for i in 0..self.strips.len()
+            if not self.strips[i].dirty
+                continue
+            let r: Rect = self.strips[i].rect
+            let pixels = panel_pixels(@&self.strips[i].panel)
+            let surface: u32 = self.strips[i].surface
+            let w: i64 = r.width as i64
+            let h: i64 = r.height as i64
+            if link.present(surface, @self.strips[i].buffers, pixels, w, h)
+                self.strips[i].dirty = false
+
+    # Give strip `strip`'s app `msg`.
+    fn tell_strip(self: @&Framer, strip: u32, msg: WmMsg)
+        match self.strip_index(strip)
+            Some(i) =>
+                let _ = self.strips[i].panel.send(msg)
+                self.strips[i].dirty = true
+            None => pass
+
+    fn now_ms(self: @Framer) -> i64
+        self.started.elapsed().as_millis()
+
+    fn strip_index(self: @Framer, surface: u32) -> Option<i64>
+        for i in 0..self.strips.len()
+            if self.strips[i].surface == surface
+                return Some(i)
+        None

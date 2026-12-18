@@ -150,10 +150,13 @@
 #                        prism-v2`), gpu (the split session on the
 #                        virtio-gpu machine: an app asks for the GPU),
 #                        launch (the split session: Alt+` and `calc` in
-#                        prism-wm's launcher start calc floating, centred
-#                        at its fixed size, and 12*3 shows 36, typed
-#                        and then clicked on its buttons, and a click on
-#                        the terminal takes the keyboard back; before it,
+#                        prism-wm's launcher start calc floating, framed
+#                        under its title strip, the two centred at its
+#                        fixed size, and 12*3 shows 36, typed and then
+#                        clicked on its buttons, a click on the terminal
+#                        takes the keyboard back, the strip reads
+#                        Calculator and its close button ends calc and
+#                        takes the frame away; before it,
 #                        `open /share/imgview/gatea.png` to the session
 #                        shows a PNG in imgview, Right a JPEG, = zooms,
 #                        Right a BMP and an animated GIF that plays, Left
@@ -1398,7 +1401,7 @@ stage_launch() {
     printf '%s\n' "$out"
     boot_times launch "$WORK/launch-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
+        for marker in "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " "CHORD Alt+Enter" "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 20 chords" "FIND " "OPEN "; do
             if ! printf '%s\n' "$out" | grep -qF "$marker"; then
                 echo "FAIL: the launch boot did not report '$marker'" >&2
                 rc=1
