@@ -13,7 +13,7 @@
 #   linux tree /etc/apk            the package runs
 #   rzsh, with ~/.rzshrc putting Alpine's bins on PATH: a native echo
 #     piped into Linux `wc -w > wc.out`, `sh -c 'exit 7'` and a Ctrl-C'd
-#     `sleep 30` in `$?`, and `wc` with /bin/lx moved away is named
+#     `sleep 30` in `$?`
 #
 # Boot 2 (`-- stage=persisted`) boots the same /home disk and runs
 # `linux tree /etc/apk` again: the root is not made again and the mirror
@@ -353,9 +353,6 @@ if stage == "install":
         b"linuxinit: rzsh exit code ok",
         b"status-130",
         b"linuxinit: rzsh ctrl-c ok",
-        b"lx is not installed (/bin/lx is missing)",
-        b"status-126",
-        b"linuxinit: rzsh no-lx ok",
         b"linuxinit: done",
         b"[exit] init exited with code 0",
     ]

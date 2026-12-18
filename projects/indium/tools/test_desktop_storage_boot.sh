@@ -8,9 +8,10 @@
 #                               both: at most 3 GiB of the disk (goliath's
 #                               pool_cover_bytes), never the disk's size
 #   echo ... > /home/..., /var/...; cat -> both persistent trees take writes
-#   55 MB to /home, then 55 MB to /tmp, df -P / /home after each -> the
-#                               pool's used moves with /home, memory's
-#                               with /tmp, and the pool's not with /tmp
+#   55 MB to /home, df -P / /home -> the pool's used moves with /home
+#   55 MB to /tmp, df -P /tmp /home -> /tmp's used (its cap's count, on
+#                               the row for memory at /) moves, and the
+#                               pool's does not
 #
 # Then README.md's grown disk: a STORAGE_SIZE (512M) disk takes a file in
 # /home and in /var, `qemu-img resize` grows it to the desktop's size, and
@@ -175,13 +176,16 @@ def df_used(ls):
     return {r[-1]: int(r[2]) for r in rows if len(r) == 6 and r[2].isdigit()}
 
 
-# The used KiB the last df -P / /home showed.
+# The used KiB the last df -P showed.
 seen = {}
 MOVED_KIB = 50 * 1024       # what 55 MB written must move, at least
 STILL_KIB = 5 * 1024        # what a tree not written to may drift
 
 
-# df -P / /home: one row each, memory's at / and the pool's at /home.
+# df -P / /home (or /tmp /home): one row each, memory's at / and the
+# pool's at /home. df -P /tmp puts /tmp's own space, its cap and what its
+# files hold, on the row for /: an exact count, where / is all of RAM and
+# moves with whatever the kernel frees or allocates meanwhile.
 def remember(ls):
     used = df_used(ls)
     seen.clear()
@@ -189,7 +193,7 @@ def remember(ls):
     return set(used) == {"/", "/home"}
 
 
-# df -P / /home after a write to `grew`: its used is up MOVED_KIB or more,
+# df -P after a write to `grew`: its used is up MOVED_KIB or more,
 # and `still`'s (when given) has stayed within STILL_KIB.
 def moved(grew, still):
     def check(ls):
@@ -210,8 +214,9 @@ SPACE = [
     ("df -P / /home", "df shows memory at / and the pool at /home", remember),
     (f"cat {EIGHT_CHUNKS} > /home/big", "/home takes 55 MB", ss._no_error("cat:")),
     ("df -P / /home", "55 MB written to /home moves the pool's used", moved("/home", None)),
+    ("df -P /tmp /home", "df shows /tmp's count and the pool", remember),
     (f"cat {EIGHT_CHUNKS} > /tmp/big", "/tmp takes 55 MB", ss._no_error("cat:")),
-    ("df -P / /home", "55 MB written to /tmp moves memory's used and not the pool's",
+    ("df -P /tmp /home", "55 MB written to /tmp moves /tmp's used and not the pool's",
      moved("/", "/home")),
     ("rm /tmp/big /tmp/chunk /home/big", "rm removes the big files", ss._no_error("rm:")),
 ]
